@@ -15,7 +15,7 @@ cargo tree --locked -p vaeljs-dts -e normal
 
 ## Profiles
 
-* `Profile::V8` (`vjs` / `vaeljs`, `Vael.engine === "vael"`, 43 modules total):
+* `Profile::V8` (`vjs` / `vaeljs`, `Vael.engine === "vael"`, 57 modules total):
   * `console`: `log`, `debug`, `info`, `warn`, `error`
   * 32 `vael:*` built-in modules: `vael:age`, `vael:ansi`, `vael:archive`,
     `vael:assert`, `vael:chars`, `vael:console`, `vael:cron`, `vael:crypto`,
@@ -25,10 +25,14 @@ cargo tree --locked -p vaeljs-dts -e normal
     `vael:os`, `vael:os/dirs`, `vael:path`, `vael:slices`, `vael:ssh`,
     `vael:stdio`, `vael:strings`, `vael:template`, `vael:test`, `vael:uuid`,
     `vael:uuid/v4`, `vael:uuid/v7`
-  * 11 `node:*` compatibility modules: `node:buffer`, `node:child_process`,
-    `node:crypto`, `node:fs`, `node:fs/promises`, `node:os`, `node:path`,
-    `node:path/posix`, `node:path/win32`, `node:process`, `node:url`
-* `Profile::Lite` (`vjs-lite` / `vaeljs-lite`, `Vael.engine === "vael-lite"`, 37 modules total):
+  * 25 `node:*` compatibility modules: `node:assert`, `node:assert/strict`,
+    `node:buffer`, `node:child_process`, `node:crypto`, `node:events`,
+    `node:fs`, `node:fs/promises`, `node:os`, `node:path`, `node:path/posix`,
+    `node:path/win32`, `node:process`, `node:querystring`, `node:stream`,
+    `node:stream/consumers`, `node:stream/promises`, `node:stream/web`,
+    `node:string_decoder`, `node:timers`, `node:timers/promises`, `node:url`,
+    `node:util`, `node:util/types`, `node:zlib`
+* `Profile::Lite` (`vjs-lite` / `vaeljs-lite`, `Vael.engine === "vael-lite"`, 49 modules total):
   * `console`: `log`, `debug`, `info`, `warn`, `error`
   * 27 `vael:*` built-in modules: `vael:ansi`, `vael:archive` (8 synchronous
     exports only), `vael:assert`, `vael:chars`, `vael:console`, `vael:crypto`
@@ -38,9 +42,13 @@ cargo tree --locked -p vaeljs-dts -e normal
     `vael:fmt/strip-ansi-code`, `vael:fs`, `vael:fs/acl`, `vael:os`,
     `vael:os/dirs`, `vael:path`, `vael:slices`, `vael:ssh`, `vael:strings`,
     `vael:template`, `vael:test`, `vael:uuid`, `vael:uuid/v4`, `vael:uuid/v7`
-  * 10 `node:*` compatibility modules: `node:buffer`, `node:child_process`
-    (sync only), `node:crypto`, `node:fs` (sync only), `node:os`, `node:path`,
-    `node:path/posix`, `node:path/win32`, `node:process`, `node:url`
+  * 22 `node:*` compatibility modules: `node:assert`, `node:assert/strict`,
+    `node:buffer`, `node:child_process` (sync only), `node:crypto` (sync +
+    webcrypto only), `node:events`, `node:fs` (sync only), `node:os`,
+    `node:path`, `node:path/posix`, `node:path/win32`, `node:process`,
+    `node:querystring`, `node:stream`, `node:stream/consumers`,
+    `node:stream/promises`, `node:stream/web`, `node:string_decoder`,
+    `node:url`, `node:util`, `node:util/types`, `node:zlib` (sync + crc32 only)
 
 ## Public API
 

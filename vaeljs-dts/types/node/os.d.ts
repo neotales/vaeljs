@@ -186,6 +186,24 @@ declare module "node:os" {
    */
   export function type(): string;
   /**
+   * Operating system constants exposed on `os.constants`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface OsConstants {
+    /** POSIX/platform signal numbers (`SIGINT`, `SIGTERM`, etc.). @since 0.0.0-alpha.2 */
+    readonly signals: Readonly<Record<string, number>>;
+    /** POSIX/platform `errno` error codes (`ENOENT`, `EACCES`, etc.). @since 0.0.0-alpha.2 */
+    readonly errno: Readonly<Record<string, number>>;
+    /** Process scheduling priority constants (`PRIORITY_LOW`, `PRIORITY_NORMAL`, etc.). @since 0.0.0-alpha.2 */
+    readonly priority: Readonly<Record<string, number>>;
+    /** Dynamic linker flags (`RTLD_LAZY`, `RTLD_NOW`, etc.). @since 0.0.0-alpha.2 */
+    readonly dlopen: Readonly<Record<string, number>>;
+    /** Socket address reuse constant (`UV_UDP_REUSEADDR`). @since 0.0.0-alpha.2 */
+    readonly UV_UDP_REUSEADDR: number;
+  }
+
+  /**
    * Return the machine type string.
    *
    * @returns Machine hardware identifier such as `"x86_64"` or `"arm64"`.
@@ -198,6 +216,32 @@ declare module "node:os" {
    * @since 0.0.0-alpha.0
    */
   export function machine(): string;
+  /**
+   * Return an estimate of the default amount of parallelism a program should use.
+   *
+   * @returns Positive integer count of available parallel execution units.
+   * @since 0.0.0-alpha.2
+   */
+  export function availableParallelism(): number;
+  /**
+   * Return the operating system release string.
+   *
+   * @returns OS release version string (for example `"6.8.0"` or `"23.4.0"`).
+   * @since 0.0.0-alpha.2
+   */
+  export function release(): string;
+  /**
+   * Platform-specific path to the null device (`"/dev/null"` on POSIX, `"\\\\.\\nul"` on Windows).
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export const devNull: "/dev/null" | "\\\\.\\nul";
+  /**
+   * Operating system signal, errno, priority, and dlopen constants.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export const constants: OsConstants;
 
   /**
    * Default export mirroring `node:os` named exports.
@@ -225,6 +269,14 @@ declare module "node:os" {
     type: typeof type;
     /** Return the machine hardware type string. @since 0.0.0-alpha.0 */
     machine: typeof machine;
+    /** Return estimated default parallelism count. @since 0.0.0-alpha.2 */
+    availableParallelism: typeof availableParallelism;
+    /** Return the operating system release string. @since 0.0.0-alpha.2 */
+    release: typeof release;
+    /** Platform-specific path to the null device. @since 0.0.0-alpha.2 */
+    readonly devNull: typeof devNull;
+    /** Operating system constants. @since 0.0.0-alpha.2 */
+    readonly constants: OsConstants;
   };
   /**
    * Default export object providing all `node:os` functions and `EOL`.

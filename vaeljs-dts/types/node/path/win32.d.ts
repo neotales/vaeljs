@@ -203,6 +203,25 @@ declare module "node:path/win32" {
      */
     isAbsolute(path: string): boolean;
     /**
+     * Return `true` if `path` matches the glob `pattern` using Windows rules.
+     *
+     * @param path Windows path string to test.
+     * @param pattern Glob pattern string.
+     * @returns `true` if `path` matches `pattern`, otherwise `false`.
+     * @throws {TypeError} when `path` or `pattern` is not a string.
+     * @since 0.0.0-alpha.2
+     */
+    matchesGlob(path: string, pattern: string): boolean;
+    /**
+     * Return an equivalent Windows namespace-prefixed path (`\\?\...` or `\\?\UNC\...`).
+     *
+     * @param path Windows path string to convert.
+     * @returns Namespace-prefixed path string.
+     * @throws {TypeError} when `path` is not a string.
+     * @since 0.0.0-alpha.2
+     */
+    toNamespacedPath(path: string): string;
+    /**
      * POSIX-specific implementation of `PlatformPath`.
      *
      * @since 0.0.0-alpha.0
@@ -326,6 +345,25 @@ declare module "node:path/win32" {
    * @since 0.0.0-alpha.0
    */
   export function isAbsolute(path: string): boolean;
+  /**
+   * Return `true` if `path` matches the glob `pattern` using Windows rules.
+   *
+   * @param path Windows path string to test.
+   * @param pattern Glob pattern string.
+   * @returns `true` if `path` matches `pattern`, otherwise `false`.
+   * @throws {TypeError} when `path` or `pattern` is not a string.
+   * @since 0.0.0-alpha.2
+   */
+  export function matchesGlob(path: string, pattern: string): boolean;
+  /**
+   * Return an equivalent Windows namespace-prefixed path (`\\?\...` or `\\?\UNC\...`).
+   *
+   * @param path Windows path string to convert.
+   * @returns Namespace-prefixed path string.
+   * @throws {TypeError} when `path` is not a string.
+   * @since 0.0.0-alpha.2
+   */
+  export function toNamespacedPath(path: string): string;
   /**
    * POSIX path utilities.
    *

@@ -1,0 +1,386 @@
+/**
+ * Node-compatible WHATWG Streams API (`node:stream/web`).
+ *
+ * Available in both `vjs` and `vjs-lite` runtimes. Enabled by default unless
+ * `--no-node-compat` is passed.
+ *
+ * @example
+ * ```ts
+ * import { ReadableStream, TransformStream } from "node:stream/web";
+ *
+ * const stream = new ReadableStream<string>({
+ *   start(controller) {
+ *     controller.enqueue("hello");
+ *     controller.close();
+ *   },
+ * });
+ * for await (const chunk of stream) {
+ *   console.log(chunk);
+ * }
+ * ```
+ *
+ * @since 0.0.0-alpha.2
+ */
+declare module "node:stream/web" {
+  /**
+   * Minimal abort-signal contract exposed on stream controllers.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface AbortSignalLike {
+    /** Whether the signal has already been aborted. @since 0.0.0-alpha.2 */
+    readonly aborted: boolean;
+    /** Optional abort reason value. @since 0.0.0-alpha.2 */
+    readonly reason?: unknown;
+    /**
+     * Register an `"abort"` listener.
+     *
+     * @param type Event type (`"abort"`).
+     * @param listener Callback invoked on abort.
+     * @param options Optional listener options.
+     * @since 0.0.0-alpha.2
+     */
+    addEventListener(type: string, listener: (...args: any[]) => void, options?: { once?: boolean }): void;
+    /**
+     * Unregister an `"abort"` listener.
+     *
+     * @param type Event type (`"abort"`).
+     * @param listener Callback to remove.
+     * @since 0.0.0-alpha.2
+     */
+    removeEventListener?(type: string, listener: (...args: any[]) => void): void;
+  }
+
+  /**
+   * Queuing strategy contract measuring chunk size and high-water mark.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface QueuingStrategy<T = any> {
+    /** Desired buffer size before applying backpressure. @since 0.0.0-alpha.2 */
+    highWaterMark?: number;
+    /** Compute the byte or unit size of a single chunk. @since 0.0.0-alpha.2 */
+    size?: (chunk: T) => number;
+  }
+
+  /**
+   * Underlying source callbacks for constructing a `ReadableStream`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface UnderlyingSource<R = any> {
+    /** Invoked immediately upon stream construction. @since 0.0.0-alpha.2 */
+    start?: (controller: ReadableStreamDefaultController<R>) => void | PromiseLike<void>;
+    /** Invoked when the internal queue drops below `highWaterMark`. @since 0.0.0-alpha.2 */
+    pull?: (controller: ReadableStreamDefaultController<R>) => void | PromiseLike<void>;
+    /** Invoked when the stream is canceled. @since 0.0.0-alpha.2 */
+    cancel?: (reason?: any) => void | PromiseLike<void>;
+    /** Stream source type (`undefined` for default). @since 0.0.0-alpha.2 */
+    type?: undefined;
+  }
+
+  /**
+   * Underlying sink callbacks for constructing a `WritableStream`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface UnderlyingSink<W = any> {
+    /** Invoked immediately upon stream construction. @since 0.0.0-alpha.2 */
+    start?: (controller: WritableStreamDefaultController) => void | PromiseLike<void>;
+    /** Invoked for each chunk written to the stream. @since 0.0.0-alpha.2 */
+    write?: (chunk: W, controller: WritableStreamDefaultController) => void | PromiseLike<void>;
+    /** Invoked when the writer closes the stream. @since 0.0.0-alpha.2 */
+    close?: () => void | PromiseLike<void>;
+    /** Invoked when the stream aborts. @since 0.0.0-alpha.2 */
+    abort?: (reason?: any) => void | PromiseLike<void>;
+  }
+
+  /**
+   * Transformer callbacks for constructing a `TransformStream`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface Transformer<I = any, O = any> {
+    /** Invoked immediately upon stream construction. @since 0.0.0-alpha.2 */
+    start?: (controller: TransformStreamDefaultController<O>) => void | PromiseLike<void>;
+    /** Transform one incoming chunk `chunk`. @since 0.0.0-alpha.2 */
+    transform?: (chunk: I, controller: TransformStreamDefaultController<O>) => void | PromiseLike<void>;
+    /** Flush any buffered output before closing the readable side. @since 0.0.0-alpha.2 */
+    flush?: (controller: TransformStreamDefaultController<O>) => void | PromiseLike<void>;
+  }
+
+  /**
+   * Options accepted by `ReadableStream.pipeTo()` and `ReadableStream.pipeThrough()`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface StreamPipeOptions {
+    /** Keep the destination open when the source closes. @since 0.0.0-alpha.2 */
+    preventClose?: boolean;
+    /** Do not abort the destination when the source errors. @since 0.0.0-alpha.2 */
+    preventAbort?: boolean;
+    /** Do not cancel the source when the destination errors. @since 0.0.0-alpha.2 */
+    preventCancel?: boolean;
+    /** Optional abort signal cancelling the pipe operation. @since 0.0.0-alpha.2 */
+    signal?: AbortSignalLike;
+  }
+
+  /**
+   * Result yielded by `ReadableStreamDefaultReader.read()`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export type ReadableStreamReadResult<T> =
+    | { value: T; done: false }
+    | { value: undefined; done: true };
+
+  /**
+   * Controller passed to `UnderlyingSource` methods on a `ReadableStream`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export class ReadableStreamDefaultController<R = any> {
+    /** Desired queue size to fill up to the high-water mark (`null` if closed/errored). @since 0.0.0-alpha.2 */
+    readonly desiredSize: number | null;
+    /** Close the controlled `ReadableStream`. @since 0.0.0-alpha.2 */
+    close(): void;
+    /** Enqueue `chunk` into the stream's internal queue. @since 0.0.0-alpha.2 */
+    enqueue(chunk?: R): void;
+    /** Transition the controlled `ReadableStream` into an errored state. @since 0.0.0-alpha.2 */
+    error(e?: any): void;
+  }
+
+  /**
+   * Default reader returned by `ReadableStream.getReader()`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export class ReadableStreamDefaultReader<R = any> {
+    /** Promise resolving when the stream closes or rejecting if it errors. @since 0.0.0-alpha.2 */
+    readonly closed: Promise<void>;
+    /** Construct a reader locked to `stream`. @since 0.0.0-alpha.2 */
+    constructor(stream: ReadableStream<R>);
+    /** Cancel the underlying stream with `reason`. @since 0.0.0-alpha.2 */
+    cancel(reason?: any): Promise<void>;
+    /** Read the next chunk from the stream. @since 0.0.0-alpha.2 */
+    read(): Promise<ReadableStreamReadResult<R>>;
+    /** Release the reader's lock on the stream. @since 0.0.0-alpha.2 */
+    releaseLock(): void;
+  }
+
+  /**
+   * WHATWG `ReadableStream` implementation.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export class ReadableStream<R = any> {
+    /** Whether the stream is currently locked to a reader. @since 0.0.0-alpha.2 */
+    readonly locked: boolean;
+    /**
+     * Construct a `ReadableStream`.
+     *
+     * @param underlyingSource Optional source callbacks.
+     * @param strategy Optional queuing strategy.
+     * @since 0.0.0-alpha.2
+     */
+    constructor(
+      underlyingSource?: UnderlyingSource<R>,
+      strategy?: QueuingStrategy<R>,
+    );
+    /** Cancel the stream with optional `reason`. @since 0.0.0-alpha.2 */
+    cancel(reason?: any): Promise<void>;
+    /** Acquire a reader and lock the stream. @since 0.0.0-alpha.2 */
+    getReader(): ReadableStreamDefaultReader<R>;
+    /** Pipe chunks through a readable/writable transform pair. @since 0.0.0-alpha.2 */
+    pipeThrough<T>(
+      transform: { readable: ReadableStream<T>; writable: WritableStream<R> },
+      options?: StreamPipeOptions,
+    ): ReadableStream<T>;
+    /** Pipe all chunks to `destination`. @since 0.0.0-alpha.2 */
+    pipeTo(destination: WritableStream<R>, options?: StreamPipeOptions): Promise<void>;
+    /** Split the stream into two independent readable branches. @since 0.0.0-alpha.2 */
+    tee(): [ReadableStream<R>, ReadableStream<R>];
+    /** Return an async iterator over chunks in the stream. @since 0.0.0-alpha.2 */
+    values(options?: { preventCancel?: boolean }): AsyncIterableIterator<R>;
+    /** Default async iterator yielding chunks from the stream. @since 0.0.0-alpha.2 */
+    [Symbol.asyncIterator](): AsyncIterableIterator<R>;
+    /** Create a `ReadableStream` from an iterable or async iterable. @since 0.0.0-alpha.2 */
+    static from<T>(iterable: Iterable<T> | AsyncIterable<T>): ReadableStream<T>;
+  }
+
+  /**
+   * Controller passed to `UnderlyingSink` methods on a `WritableStream`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export class WritableStreamDefaultController {
+    /** Abort signal aborted when the stream is aborted. @since 0.0.0-alpha.2 */
+    readonly signal: AbortSignalLike;
+    /** Error the controlled `WritableStream`. @since 0.0.0-alpha.2 */
+    error(e?: any): void;
+  }
+
+  /**
+   * Writer returned by `WritableStream.getWriter()`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export class WritableStreamDefaultWriter<W = any> {
+    /** Promise resolving when the stream finishes closing. @since 0.0.0-alpha.2 */
+    readonly closed: Promise<void>;
+    /** Desired queue size before backpressure applies (`null` if closed/errored). @since 0.0.0-alpha.2 */
+    readonly desiredSize: number | null;
+    /** Promise resolving when backpressure clears. @since 0.0.0-alpha.2 */
+    readonly ready: Promise<void>;
+    /** Construct a writer locked to `stream`. @since 0.0.0-alpha.2 */
+    constructor(stream: WritableStream<W>);
+    /** Abort the stream with `reason`. @since 0.0.0-alpha.2 */
+    abort(reason?: any): Promise<void>;
+    /** Close the writable stream after pending writes complete. @since 0.0.0-alpha.2 */
+    close(): Promise<void>;
+    /** Release the writer's lock on the stream. @since 0.0.0-alpha.2 */
+    releaseLock(): void;
+    /** Write `chunk` to the stream. @since 0.0.0-alpha.2 */
+    write(chunk?: W): Promise<void>;
+  }
+
+  /**
+   * WHATWG `WritableStream` implementation.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export class WritableStream<W = any> {
+    /** Whether the stream is currently locked to a writer. @since 0.0.0-alpha.2 */
+    readonly locked: boolean;
+    /**
+     * Construct a `WritableStream`.
+     *
+     * @param underlyingSink Optional sink callbacks.
+     * @param strategy Optional queuing strategy.
+     * @since 0.0.0-alpha.2
+     */
+    constructor(
+      underlyingSink?: UnderlyingSink<W>,
+      strategy?: QueuingStrategy<W>,
+    );
+    /** Abort the stream with optional `reason`. @since 0.0.0-alpha.2 */
+    abort(reason?: any): Promise<void>;
+    /** Close the stream. @since 0.0.0-alpha.2 */
+    close(): Promise<void>;
+    /** Acquire a writer and lock the stream. @since 0.0.0-alpha.2 */
+    getWriter(): WritableStreamDefaultWriter<W>;
+  }
+
+  /**
+   * Controller passed to `Transformer` methods on a `TransformStream`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export class TransformStreamDefaultController<O = any> {
+    /** Desired queue size on the readable side (`null` if closed/errored). @since 0.0.0-alpha.2 */
+    readonly desiredSize: number | null;
+    /** Enqueue `chunk` to the readable side. @since 0.0.0-alpha.2 */
+    enqueue(chunk?: O): void;
+    /** Error both sides of the `TransformStream`. @since 0.0.0-alpha.2 */
+    error(reason?: any): void;
+    /** Close the readable side and error the writable side. @since 0.0.0-alpha.2 */
+    terminate(): void;
+  }
+
+  /**
+   * WHATWG `TransformStream` pairing a `WritableStream` and `ReadableStream`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export class TransformStream<I = any, O = any> {
+    /** Readable output side of the transform stream. @since 0.0.0-alpha.2 */
+    readonly readable: ReadableStream<O>;
+    /** Writable input side of the transform stream. @since 0.0.0-alpha.2 */
+    readonly writable: WritableStream<I>;
+    /**
+     * Construct a `TransformStream`.
+     *
+     * @param transformer Optional transform callbacks.
+     * @param writableStrategy Optional writable-side queuing strategy.
+     * @param readableStrategy Optional readable-side queuing strategy.
+     * @since 0.0.0-alpha.2
+     */
+    constructor(
+      transformer?: Transformer<I, O>,
+      writableStrategy?: QueuingStrategy<I>,
+      readableStrategy?: QueuingStrategy<O>,
+    );
+  }
+
+  /**
+   * Queuing strategy measuring chunk size via `chunk.byteLength`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export class ByteLengthQueuingStrategy {
+    /** Desired byte high-water mark. @since 0.0.0-alpha.2 */
+    readonly highWaterMark: number;
+    /**
+     * Construct a `ByteLengthQueuingStrategy`.
+     *
+     * @param init Configuration containing `highWaterMark`.
+     * @since 0.0.0-alpha.2
+     */
+    constructor(init: { highWaterMark: number });
+    /** Return `chunk.byteLength`. @since 0.0.0-alpha.2 */
+    size(chunk: ArrayBufferView): number;
+  }
+
+  /**
+   * Queuing strategy counting each chunk as size `1`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export class CountQueuingStrategy {
+    /** Desired chunk count high-water mark. @since 0.0.0-alpha.2 */
+    readonly highWaterMark: number;
+    /**
+     * Construct a `CountQueuingStrategy`.
+     *
+     * @param init Configuration containing `highWaterMark`.
+     * @since 0.0.0-alpha.2
+     */
+    constructor(init: { highWaterMark: number });
+    /** Return `1` for every chunk. @since 0.0.0-alpha.2 */
+    size(): 1;
+  }
+
+  /**
+   * Default export mirroring `node:stream/web` named exports.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  const _default: {
+    /** WHATWG `ReadableStream` class. @since 0.0.0-alpha.2 */
+    ReadableStream: typeof ReadableStream;
+    /** WHATWG `ReadableStreamDefaultReader` class. @since 0.0.0-alpha.2 */
+    ReadableStreamDefaultReader: typeof ReadableStreamDefaultReader;
+    /** WHATWG `ReadableStreamDefaultController` class. @since 0.0.0-alpha.2 */
+    ReadableStreamDefaultController: typeof ReadableStreamDefaultController;
+    /** WHATWG `WritableStream` class. @since 0.0.0-alpha.2 */
+    WritableStream: typeof WritableStream;
+    /** WHATWG `WritableStreamDefaultWriter` class. @since 0.0.0-alpha.2 */
+    WritableStreamDefaultWriter: typeof WritableStreamDefaultWriter;
+    /** WHATWG `WritableStreamDefaultController` class. @since 0.0.0-alpha.2 */
+    WritableStreamDefaultController: typeof WritableStreamDefaultController;
+    /** WHATWG `TransformStream` class. @since 0.0.0-alpha.2 */
+    TransformStream: typeof TransformStream;
+    /** WHATWG `TransformStreamDefaultController` class. @since 0.0.0-alpha.2 */
+    TransformStreamDefaultController: typeof TransformStreamDefaultController;
+    /** Byte-length queuing strategy class. @since 0.0.0-alpha.2 */
+    ByteLengthQueuingStrategy: typeof ByteLengthQueuingStrategy;
+    /** Chunk-count queuing strategy class. @since 0.0.0-alpha.2 */
+    CountQueuingStrategy: typeof CountQueuingStrategy;
+  };
+  /**
+   * Default export object providing all `node:stream/web` classes.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export default _default;
+}

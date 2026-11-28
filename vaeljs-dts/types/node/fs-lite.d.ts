@@ -44,6 +44,24 @@ declare module "node:fs" {
      */
     readonly size: number;
     /**
+     * POSIX file type and permissions bitmask.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    readonly mode: number;
+    /**
+     * Last access timestamp in milliseconds since the Unix epoch.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    readonly atimeMs: number;
+    /**
+     * Last access timestamp as a `Date` instance.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    readonly atime: Date;
+    /**
      * Last modification timestamp in milliseconds since the Unix epoch.
      *
      * @since 0.0.0-alpha.0
@@ -55,6 +73,30 @@ declare module "node:fs" {
      * @since 0.0.0-alpha.0
      */
     readonly mtime: Date;
+    /**
+     * Last status change timestamp in milliseconds since the Unix epoch.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    readonly ctimeMs: number;
+    /**
+     * Last status change timestamp as a `Date` instance.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    readonly ctime: Date;
+    /**
+     * File creation (birthtime) timestamp in milliseconds since the Unix epoch.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    readonly birthtimeMs: number;
+    /**
+     * File creation (birthtime) timestamp as a `Date` instance.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    readonly birthtime: Date;
     /**
      * Return `true` if the entry is a regular file.
      *
@@ -76,6 +118,34 @@ declare module "node:fs" {
      * @since 0.0.0-alpha.0
      */
     isSymbolicLink(): boolean;
+    /**
+     * Return `true` if the entry is a FIFO (named pipe).
+     *
+     * @returns `true` for a FIFO, otherwise `false`.
+     * @since 0.0.0-alpha.2
+     */
+    isFIFO(): boolean;
+    /**
+     * Return `true` if the entry is a socket.
+     *
+     * @returns `true` for a socket, otherwise `false`.
+     * @since 0.0.0-alpha.2
+     */
+    isSocket(): boolean;
+    /**
+     * Return `true` if the entry is a block device.
+     *
+     * @returns `true` for a block device, otherwise `false`.
+     * @since 0.0.0-alpha.2
+     */
+    isBlockDevice(): boolean;
+    /**
+     * Return `true` if the entry is a character device.
+     *
+     * @returns `true` for a character device, otherwise `false`.
+     * @since 0.0.0-alpha.2
+     */
+    isCharacterDevice(): boolean;
   }
 
   /**
@@ -90,6 +160,12 @@ declare module "node:fs" {
      * @since 0.0.0-alpha.0
      */
     readonly name: string;
+    /**
+     * Path to the parent directory containing this entry.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    readonly parentPath: string;
     /**
      * Return `true` if the entry is a regular file.
      *
@@ -161,6 +237,42 @@ declare module "node:fs" {
      * @since 0.0.0-alpha.0
      */
     readonly COPYFILE_FICLONE_FORCE: number;
+  }
+
+  /**
+   * Options accepted by `readSync()`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface ReadSyncOptions {
+    /** Byte offset within `buffer` to start writing (default `0`). @since 0.0.0-alpha.2 */
+    offset?: number;
+    /** Maximum number of bytes to read (default `buffer.byteLength - offset`). @since 0.0.0-alpha.2 */
+    length?: number;
+    /** File position to read from (`null` uses current file offset). @since 0.0.0-alpha.2 */
+    position?: number | null;
+  }
+
+  /**
+   * Options accepted by `cpSync()`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface CpOptions {
+    /** Dereference symbolic links during copy. @since 0.0.0-alpha.2 */
+    dereference?: boolean;
+    /** Throw `ERR_FS_CP_EEXIST` when `force` is `false` and target exists. @since 0.0.0-alpha.2 */
+    errorOnExist?: boolean;
+    /** Synchronous filter predicate `(src, dest) => boolean`. @since 0.0.0-alpha.2 */
+    filter?: (source: string, destination: string) => boolean;
+    /** Overwrite existing files (default `true`). @since 0.0.0-alpha.2 */
+    force?: boolean;
+    /** Copy directories recursively (default `false`). @since 0.0.0-alpha.2 */
+    recursive?: boolean;
+    /** Preserve file timestamps when `true`. @since 0.0.0-alpha.2 */
+    preserveTimestamps?: boolean;
+    /** Preserve symlink behavior without following links. @since 0.0.0-alpha.2 */
+    verbatimSymlinks?: boolean;
   }
 
   /**
@@ -375,6 +487,186 @@ declare module "node:fs" {
    */
   export function mkdtempSync(prefix: string): string;
   /**
+   * Synchronously open `path` and return a numeric file descriptor.
+   *
+   * @param path Filesystem path or `file://` URL.
+   * @param flags Open flags string or numeric bitmask (default `"r"`).
+   * @param mode POSIX file permissions when creating a file (default `0o666`).
+   * @returns Numeric file descriptor.
+   * @since 0.0.0-alpha.2
+   */
+  export function openSync(
+    path: PathInput,
+    flags?: string | number,
+    mode?: string | number,
+  ): number;
+  /**
+   * Synchronously read bytes from file descriptor `fd` into `buffer`.
+   *
+   * @param fd Open file descriptor returned by `openSync`.
+   * @param buffer Destination `ArrayBufferView`.
+   * @param offset Byte offset in `buffer` to start writing (default `0`).
+   * @param length Number of bytes to read.
+   * @param position File position to read from (`null` uses current offset).
+   * @returns Number of bytes read (`0` at EOF).
+   * @since 0.0.0-alpha.2
+   */
+  export function readSync(
+    fd: number,
+    buffer: ArrayBufferView,
+    offset?: number,
+    length?: number,
+    position?: number | null,
+  ): number;
+  /**
+   * Synchronously read bytes from file descriptor `fd` into `buffer` using `options`.
+   *
+   * @param fd Open file descriptor returned by `openSync`.
+   * @param buffer Destination `ArrayBufferView`.
+   * @param options Read offset, length, and position options.
+   * @returns Number of bytes read (`0` at EOF).
+   * @since 0.0.0-alpha.2
+   */
+  export function readSync(
+    fd: number,
+    buffer: ArrayBufferView,
+    options?: ReadSyncOptions,
+  ): number;
+  /**
+   * Synchronously write bytes from `buffer` to file descriptor `fd`.
+   *
+   * @param fd Open file descriptor returned by `openSync`.
+   * @param buffer Source `ArrayBufferView`.
+   * @param offset Byte offset in `buffer` to start reading (default `0`).
+   * @param length Number of bytes to write.
+   * @param position File position to write at (`null` uses current offset).
+   * @returns Number of bytes written.
+   * @since 0.0.0-alpha.2
+   */
+  export function writeSync(
+    fd: number,
+    buffer: ArrayBufferView,
+    offset?: number,
+    length?: number,
+    position?: number | null,
+  ): number;
+  /**
+   * Synchronously write string `data` to file descriptor `fd`.
+   *
+   * @param fd Open file descriptor returned by `openSync`.
+   * @param data String to write.
+   * @param position File position to write at (`null` uses current offset).
+   * @param encoding Character encoding for `data` (default `"utf8"`).
+   * @returns Number of bytes written.
+   * @since 0.0.0-alpha.2
+   */
+  export function writeSync(
+    fd: number,
+    data: string,
+    position?: number | null,
+    encoding?: TextEncoding,
+  ): number;
+  /**
+   * Synchronously close an open file descriptor `fd`.
+   *
+   * @param fd Open file descriptor returned by `openSync`.
+   * @since 0.0.0-alpha.2
+   */
+  export function closeSync(fd: number): void;
+  /**
+   * Synchronously return `Stats` for open file descriptor `fd`.
+   *
+   * @param fd Open file descriptor returned by `openSync`.
+   * @returns `Stats` metadata for `fd`.
+   * @since 0.0.0-alpha.2
+   */
+  export function fstatSync(fd: number): Stats;
+  /**
+   * Synchronously flush all modified file data and metadata for `fd` to storage.
+   *
+   * @param fd Open file descriptor returned by `openSync`.
+   * @since 0.0.0-alpha.2
+   */
+  export function fsyncSync(fd: number): void;
+  /**
+   * Synchronously truncate (or extend) the file referenced by `fd` to `len` bytes.
+   *
+   * @param fd Open file descriptor returned by `openSync`.
+   * @param len Target byte length (default `0`).
+   * @since 0.0.0-alpha.2
+   */
+  export function ftruncateSync(fd: number, len?: number): void;
+  /**
+   * Synchronously truncate (or extend) the file at `path` to `len` bytes.
+   *
+   * @param path Filesystem path or `file://` URL.
+   * @param len Target byte length (default `0`).
+   * @since 0.0.0-alpha.2
+   */
+  export function truncateSync(path: PathInput, len?: number): void;
+  /**
+   * Synchronously test user permissions for `path`, throwing if inaccessible.
+   *
+   * @param path Filesystem path or `file://` URL.
+   * @param mode Optional accessibility bitmask (`F_OK`, `R_OK`, `W_OK`, `X_OK`, default `F_OK`).
+   * @since 0.0.0-alpha.2
+   */
+  export function accessSync(path: PathInput, mode?: number): void;
+  /**
+   * Synchronously create a symbolic link at `path` pointing to `target`.
+   *
+   * @param target Link target path.
+   * @param path Symbolic link path to create.
+   * @param type Optional Windows symlink hint (`"dir"`, `"file"`, or `"junction"`).
+   * @since 0.0.0-alpha.2
+   */
+  export function symlinkSync(
+    target: PathInput,
+    path: PathInput,
+    type?: "dir" | "file" | "junction",
+  ): void;
+  /**
+   * Synchronously read the target of the symbolic link at `path` as a string.
+   *
+   * @param path Symbolic link path or `file://` URL.
+   * @param options Optional encoding (`"utf8"` default).
+   * @returns Symlink target string.
+   * @since 0.0.0-alpha.2
+   */
+  export function readlinkSync(
+    path: PathInput,
+    options?: TextEncoding | { encoding?: TextEncoding } | null,
+  ): string;
+  /**
+   * Synchronously read the target of the symbolic link at `path` as raw bytes.
+   *
+   * @param path Symbolic link path or `file://` URL.
+   * @param options `{ encoding: "buffer" }`.
+   * @returns Symlink target as `Uint8Array`.
+   * @since 0.0.0-alpha.2
+   */
+  export function readlinkSync(
+    path: PathInput,
+    options: "buffer" | { encoding: "buffer" },
+  ): Uint8Array;
+  /**
+   * Synchronously change the permissions of `path`.
+   *
+   * @param path Filesystem path or `file://` URL.
+   * @param mode Numeric or octal string file mode.
+   * @since 0.0.0-alpha.2
+   */
+  export function chmodSync(path: PathInput, mode: string | number): void;
+  /**
+   * Synchronously copy files or directories from `src` to `dest`.
+   *
+   * @param src Source file or directory path.
+   * @param dest Destination path.
+   * @param options Optional copy behavior (`recursive`, `force`, `filter`, etc.).
+   * @since 0.0.0-alpha.2
+   */
+  export function cpSync(src: PathInput, dest: PathInput, options?: CpOptions): void;
+  /**
    * Filesystem access and copy mode constants.
    *
    * @since 0.0.0-alpha.0
@@ -415,6 +707,32 @@ declare module "node:fs" {
     realpathSync: typeof realpathSync;
     /** Synchronously create a unique temporary directory. @since 0.0.0-alpha.0 */
     mkdtempSync: typeof mkdtempSync;
+    /** Synchronously open a file descriptor. @since 0.0.0-alpha.2 */
+    openSync: typeof openSync;
+    /** Synchronously read from a file descriptor. @since 0.0.0-alpha.2 */
+    readSync: typeof readSync;
+    /** Synchronously write to a file descriptor. @since 0.0.0-alpha.2 */
+    writeSync: typeof writeSync;
+    /** Synchronously close a file descriptor. @since 0.0.0-alpha.2 */
+    closeSync: typeof closeSync;
+    /** Synchronously stat an open file descriptor. @since 0.0.0-alpha.2 */
+    fstatSync: typeof fstatSync;
+    /** Synchronously flush a file descriptor to disk. @since 0.0.0-alpha.2 */
+    fsyncSync: typeof fsyncSync;
+    /** Synchronously truncate an open file descriptor. @since 0.0.0-alpha.2 */
+    ftruncateSync: typeof ftruncateSync;
+    /** Synchronously truncate a file path. @since 0.0.0-alpha.2 */
+    truncateSync: typeof truncateSync;
+    /** Synchronously test file accessibility. @since 0.0.0-alpha.2 */
+    accessSync: typeof accessSync;
+    /** Synchronously create a symbolic link. @since 0.0.0-alpha.2 */
+    symlinkSync: typeof symlinkSync;
+    /** Synchronously read a symbolic link target. @since 0.0.0-alpha.2 */
+    readlinkSync: typeof readlinkSync;
+    /** Synchronously change file permissions. @since 0.0.0-alpha.2 */
+    chmodSync: typeof chmodSync;
+    /** Synchronously copy files or directories. @since 0.0.0-alpha.2 */
+    cpSync: typeof cpSync;
     /** Filesystem access and copy mode constants. @since 0.0.0-alpha.0 */
     readonly constants: FsConstants;
   };
