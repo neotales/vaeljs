@@ -1,0 +1,353 @@
+{
+  // Authoritative VaelJS Node.js compatibility manifest (must match UPSTREAM.lock).
+  "upstream": {
+    "nodeVersion": "22.14.0",
+    "nodeCommit": "5d2feb257bcee090e57900eb51720171a6aa92f3",
+    "wptCommit": "f420e4b755c5545f8751dbde5e8b70985e4b09f5"
+  },
+  // Explicit security and architectural divergences enforced by VaelJS.
+  "policyDivergences": [
+    {
+      "id": "shell-free-child-process",
+      "module": "node:child_process",
+      "policy": "Reject truthy options.shell with ERR_UNSUPPORTED (no implicit sh -c / cmd /c)",
+      "verifiedBy": "policy_divergences.test.js"
+    },
+    {
+      "id": "sha2-only-crypto",
+      "module": "node:crypto",
+      "policy": "Reject MD5, SHA-1, SHA-224, and RIPEMD digests; allow SHA-2 family (sha256, sha384, sha512)",
+      "verifiedBy": "policy_divergences.test.js"
+    },
+    {
+      "id": "strict-buffer-hex",
+      "module": "node:buffer",
+      "policy": "Buffer.from(..., 'hex') fails closed on odd-length or non-hex input instead of truncating",
+      "verifiedBy": "policy_divergences.test.js"
+    },
+    {
+      "id": "bounded-nul-free-url",
+      "module": "node:url",
+      "policy": "Enforce MAX_URL_BYTES (64 KiB) and reject NUL bytes in URL inputs",
+      "verifiedBy": "wpt_url.test.js"
+    },
+    {
+      "id": "zero-ambient-globals",
+      "module": "globalThis",
+      "policy": "Never install process, Buffer, URL, setTimeout, or TextEncoder on globalThis",
+      "verifiedBy": "wpt_url.test.js"
+    }
+  ],
+  "tests": {
+    "wpt_url.test.js": {
+      "module": "node:url",
+      "mode": "vael-test",
+      "vjs": "pass",
+      "vjsLite": "pass"
+    },
+    "policy_divergences.test.js": {
+      "module": "policy",
+      "mode": "vael-test",
+      "vjs": "pass",
+      "vjsLite": "pass",
+      "category": "policy-divergence",
+      "reason": "Enforces intentional VaelJS security policies (shell: true rejected, MD5/SHA-1 rejected, strict hex fail-closed)"
+    },
+    "parallel/test-assert-typedarray-deepequal.mjs": {
+      "module": "node:assert",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "unsupported-module",
+      "reason": "Depends on node:test (Not Planned; use vael:test) and unmerged Tier 1 node:assert"
+    },
+    "parallel/test-buffer-compare.mjs": {
+      "module": "node:buffer",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:assert (not yet merged into dev) and Buffer.compare"
+    },
+    "parallel/test-buffer-concat.mjs": {
+      "module": "node:buffer",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:assert (not yet merged into dev)"
+    },
+    "parallel/test-buffer-equals.mjs": {
+      "module": "node:buffer",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:assert (not yet merged into dev)"
+    },
+    "parallel/test-buffer-indexof.mjs": {
+      "module": "node:buffer",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:assert (not yet merged into dev) and Buffer.prototype.indexOf/lastIndexOf"
+    },
+    "parallel/test-buffer-swap.mjs": {
+      "module": "node:buffer",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:assert (not yet merged into dev) and Buffer.prototype.swap16/32/64"
+    },
+    "parallel/test-crypto-hash.mjs": {
+      "module": "node:crypto",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "policy-divergence",
+      "reason": "VaelJS intentionally rejects MD5/SHA-1 (also uses SHAKE XOF and fs.createReadStream)"
+    },
+    "parallel/test-crypto-hkdf.mjs": {
+      "module": "node:crypto",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:assert and unimplemented crypto.hkdf/hkdfSync/createSecretKey"
+    },
+    "parallel/test-events-once.mjs": {
+      "module": "node:events",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "unsupported-module",
+      "reason": "Requires --expose-internals (internal/event_target) and unmerged Tier 1 node:events/node:assert"
+    },
+    "parallel/test-fs-access.mjs": {
+      "module": "node:fs",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "unsupported-module",
+      "reason": "Requires --expose-internals (internal/test/binding) and unimplemented fs.access/accessSync"
+    },
+    "parallel/test-fs-mkdtemp.mjs": {
+      "module": "node:fs",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:assert/node:util (not yet merged into dev) and callback fs.mkdtemp"
+    },
+    "parallel/test-fs-realpath.mjs": {
+      "module": "node:fs",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "unsupported-module",
+      "reason": "Imports node:worker_threads (Not Planned) and unvendored fixtures"
+    },
+    "parallel/test-os-eol.mjs": {
+      "module": "node:os",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:assert (not yet merged into dev)"
+    },
+    "parallel/test-path-basename.mjs": {
+      "module": "node:path",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:assert (not yet merged into dev)"
+    },
+    "parallel/test-path-dirname.mjs": {
+      "module": "node:path",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:assert (not yet merged into dev)"
+    },
+    "parallel/test-path-extname.mjs": {
+      "module": "node:path",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:assert (not yet merged into dev)"
+    },
+    "parallel/test-path-isabsolute.mjs": {
+      "module": "node:path",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:assert (not yet merged into dev)"
+    },
+    "parallel/test-path-join.mjs": {
+      "module": "node:path",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:assert (not yet merged into dev)"
+    },
+    "parallel/test-path-normalize.mjs": {
+      "module": "node:path",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:assert (not yet merged into dev)"
+    },
+    "parallel/test-path-parse-format.mjs": {
+      "module": "node:path",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:assert (not yet merged into dev)"
+    },
+    "parallel/test-path-relative.mjs": {
+      "module": "node:path",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:assert (not yet merged into dev)"
+    },
+    "parallel/test-path-resolve.mjs": {
+      "module": "node:path",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:assert (not yet merged into dev)"
+    },
+    "parallel/test-querystring.mjs": {
+      "module": "node:querystring",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "unsupported-module",
+      "reason": "Depends on Tier 1 node:querystring/node:util/node:assert (not yet merged) and node:vm (Not Planned)"
+    },
+    "parallel/test-stream-pipeline-queued-end-in-destroy.mjs": {
+      "module": "node:stream",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:stream, node:timers, and node:assert (not yet merged into dev)"
+    },
+    "parallel/test-stream-readable-ended.mjs": {
+      "module": "node:stream",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:stream and node:assert (not yet merged into dev)"
+    },
+    "parallel/test-stream-transform-callback-twice.mjs": {
+      "module": "node:stream",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:stream (not yet merged into dev)"
+    },
+    "parallel/test-stream-writable-ended-state.mjs": {
+      "module": "node:stream",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:stream and node:assert (not yet merged into dev)"
+    },
+    "parallel/test-string-decoder.mjs": {
+      "module": "node:string_decoder",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:string_decoder, node:util, and node:assert (not yet merged into dev)"
+    },
+    "parallel/test-timers-promises.mjs": {
+      "module": "node:timers/promises",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "unsupported-module",
+      "reason": "Depends on node:test (Not Planned) and unmerged Tier 1 node:timers/node:timers/promises (V8-only)"
+    },
+    "parallel/test-url-format.mjs": {
+      "module": "node:url",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "unsupported-module",
+      "reason": "Depends on node:test (Not Planned), unmerged Tier 1 node:assert, and legacy url.format"
+    },
+    "parallel/test-url-parse-invalid-input.mjs": {
+      "module": "node:url",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:assert (not yet merged) and legacy url.parse"
+    },
+    "parallel/test-util-callbackify.mjs": {
+      "module": "node:util",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:util and node:assert (not yet merged into dev)"
+    },
+    "parallel/test-util-format.mjs": {
+      "module": "node:util",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:util and node:assert (not yet merged into dev)"
+    },
+    "parallel/test-util-promisify.mjs": {
+      "module": "node:util",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "unsupported-module",
+      "reason": "Requires --expose-internals (internal/util), node:vm (Not Planned), and unmerged Tier 1 node:util/node:assert"
+    },
+    "parallel/test-util-types.mjs": {
+      "module": "node:util/types",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "unsupported-module",
+      "reason": "Requires --expose-internals (internal/test/binding), node:vm (Not Planned), and unmerged Tier 1 node:util/node:assert"
+    },
+    "parallel/test-zlib-const.mjs": {
+      "module": "node:zlib",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:zlib and node:assert (not yet merged into dev)"
+    },
+    "parallel/test-zlib-crc32.mjs": {
+      "module": "node:zlib",
+      "mode": "adapted-esm",
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "category": "missing-api",
+      "reason": "Depends on Tier 1 node:zlib and node:assert (not yet merged into dev)"
+    }
+  }
+}
