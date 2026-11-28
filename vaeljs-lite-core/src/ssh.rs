@@ -417,6 +417,10 @@ fn parse_connect_options<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Conn
         "privateKey must be a Uint8Array",
         MAX_PRIVATE_KEY_BYTES,
     )?;
+    let agent_explicit_false = fields
+        .agent
+        .as_ref()
+        .is_some_and(|v| v.as_bool() == Some(false));
     let agent = optional_bool(ctx, fields.agent.as_ref(), false, "agent must be a boolean")?;
     let agent_socket = optional_string(
         ctx,
@@ -430,6 +434,9 @@ fn parse_connect_options<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Conn
         "passphrase must be a string",
         MAX_PASSPHRASE_BYTES,
     )?;
+    if agent_explicit_false && agent_socket.is_some() {
+        return Err(throw_ssh_error(ctx, SshError::AuthMethod));
+    }
     let auth = AuthConfig::from_parts_with_agent_socket(
         password,
         private_key,
