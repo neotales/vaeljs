@@ -113,9 +113,11 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
         return Some(crate::template::SPECIFIER);
     }
     #[cfg(any(
+        feature = "vael-ansi",
         feature = "vael-assert",
         feature = "vael-chars",
         feature = "vael-console",
+        feature = "vael-fmt",
         feature = "vael-os",
         feature = "vael-path",
         feature = "vael-slices",
@@ -857,6 +859,10 @@ impl Loader for FileLoader {
         ))]
         if let Some(builtin) = vaeljs_builtins::module(name) {
             match builtin.specifier {
+                #[cfg(feature = "vael-ansi")]
+                vaeljs_builtins::ansi::SPECIFIER => {
+                    return Module::declare(ctx.clone(), name, vaeljs_builtins::ansi::ESM_SOURCE);
+                }
                 #[cfg(feature = "vael-assert")]
                 vaeljs_builtins::assert::SPECIFIER => {
                     return Module::declare(ctx.clone(), name, vaeljs_builtins::assert::ESM_SOURCE);
@@ -871,6 +877,50 @@ impl Loader for FileLoader {
                         ctx.clone(),
                         name,
                         vaeljs_builtins::console::ESM_SOURCE,
+                    );
+                }
+                #[cfg(feature = "vael-fmt")]
+                vaeljs_builtins::fmt::SPECIFIER => {
+                    return Module::declare(ctx.clone(), name, vaeljs_builtins::fmt::ESM_SOURCE);
+                }
+                #[cfg(feature = "vael-fmt")]
+                vaeljs_builtins::fmt::PRINTF_SPECIFIER => {
+                    return Module::declare(
+                        ctx.clone(),
+                        name,
+                        vaeljs_builtins::fmt::PRINTF_ESM_SOURCE,
+                    );
+                }
+                #[cfg(feature = "vael-fmt")]
+                vaeljs_builtins::fmt::INSPECT_SPECIFIER => {
+                    return Module::declare(
+                        ctx.clone(),
+                        name,
+                        vaeljs_builtins::fmt::INSPECT_ESM_SOURCE,
+                    );
+                }
+                #[cfg(feature = "vael-fmt")]
+                vaeljs_builtins::fmt::STRIP_ANSI_CODE_SPECIFIER => {
+                    return Module::declare(
+                        ctx.clone(),
+                        name,
+                        vaeljs_builtins::fmt::STRIP_ANSI_CODE_ESM_SOURCE,
+                    );
+                }
+                #[cfg(feature = "vael-fmt")]
+                vaeljs_builtins::fmt::BYTES_SPECIFIER => {
+                    return Module::declare(
+                        ctx.clone(),
+                        name,
+                        vaeljs_builtins::fmt::BYTES_ESM_SOURCE,
+                    );
+                }
+                #[cfg(feature = "vael-fmt")]
+                vaeljs_builtins::fmt::DURATION_SPECIFIER => {
+                    return Module::declare(
+                        ctx.clone(),
+                        name,
+                        vaeljs_builtins::fmt::DURATION_ESM_SOURCE,
                     );
                 }
                 #[cfg(feature = "vael-os")]
