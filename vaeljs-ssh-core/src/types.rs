@@ -52,6 +52,28 @@ pub const MAX_KNOWN_HOSTS_BYTES: usize = 1024 * 1024;
 /// [`crate::SshErrorCode::Agent`] error rather than an unbounded attempt set.
 pub const MAX_AGENT_IDENTITIES: usize = 16;
 
+/// Largest accepted explicit agent socket or named-pipe path, in bytes.
+pub const MAX_AGENT_SOCKET_BYTES: usize = 4_096;
+
+/// Largest accepted SFTP remote path, in bytes.
+pub const MAX_SFTP_PATH_BYTES: usize = 4_096;
+
+/// Default maximum transfer byte limit for [`crate::Connection::sftp_upload`]
+/// and [`crate::Connection::sftp_download`] (64 MiB).
+pub const DEFAULT_SFTP_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Hard upper bound on `max_bytes` for SFTP file transfers (512 MiB).
+pub const HARD_MAX_SFTP_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Maximum number of entries returned by [`crate::Connection::sftp_read_dir`].
+pub const MAX_SFTP_DIR_ENTRIES: usize = 100_000;
+
+/// Default deadline for one SFTP operation, in milliseconds.
+pub const DEFAULT_SFTP_TIMEOUT_MS: u64 = 60_000;
+
+/// Largest accepted `sftpTimeoutMs`.
+pub const MAX_SFTP_TIMEOUT_MS: u64 = 600_000;
+
 /// Largest accepted host-key pin blob, in bytes.
 ///
 /// An Ed25519 blob is 51 bytes. This bound covers the complete SSH string
@@ -163,31 +185,71 @@ pub enum AuthConfig {
         /// Optional passphrase for OpenSSH containers; rejected for PKCS#8.
         passphrase: Option<Zeroizing<String>>,
     },
-    /// Explicit Unix-only `SSH_AUTH_SOCK` agent opt-in.
+    /// Explicit SSH agent authentication.
     ///
-    /// The agent socket is never read before server host-key verification
+    /// On Unix, connects to `socket` if provided or `SSH_AUTH_SOCK` from the
+    /// environment. On Windows, connects to `socket` if provided or the standard
+    /// OpenSSH agent named pipe `\\.\pipe\openssh-ssh-agent`.
+    ///
+    /// The agent socket is never contacted before server host-key verification
     /// succeeds, and agent forwarding is never enabled.
-    Agent,
+    Agent {
+        /// Optional explicit agent socket or named-pipe path.
+        socket: Option<String>,
+    },
 }
 
 impl AuthConfig {
+    /// Constructs an [`AuthConfig::Agent`] using the platform default agent
+    /// endpoint (`SSH_AUTH_SOCK` on Unix, `\\.\pipe\openssh-ssh-agent` on Windows).
+    #[must_use]
+    pub const fn agent() -> Self {
+        Self::Agent { socket: None }
+    }
+
+    /// Constructs an [`AuthConfig::Agent`] targeting an explicit Unix socket
+    /// or Windows named-pipe path.
+    #[must_use]
+    pub fn agent_socket(path: impl Into<String>) -> Self {
+        Self::Agent {
+            socket: Some(path.into()),
+        }
+    }
+
+    /// Validates and constructs an [`AuthConfig`] from optional binding inputs
+    /// without an explicit `agentSocket`.
+    ///
+    /// See [`AuthConfig::from_parts_with_agent_socket`] for full validation rules.
+    pub fn from_parts(
+        password: Option<Zeroizing<String>>,
+        private_key: Option<Zeroizing<Vec<u8>>>,
+        agent: bool,
+        passphrase: Option<Zeroizing<String>>,
+    ) -> Result<Self, SshError> {
+        Self::from_parts_with_agent_socket(password, private_key, agent, None, passphrase)
+    }
+
     /// Validates and constructs an [`AuthConfig`] from optional binding inputs.
     ///
     /// Enforces that:
     /// * secrets respect [`MAX_PASSWORD_BYTES`], [`MAX_PRIVATE_KEY_BYTES`], and
     ///   [`MAX_PASSPHRASE_BYTES`];
-    /// * exactly one of `password`, `private_key`, or `agent == true` is set
-    ///   (otherwise [`crate::SshErrorCode::AuthMethod`]);
+    /// * `agent_socket`, if supplied, is non-empty, at most
+    ///   [`MAX_AGENT_SOCKET_BYTES`] bytes, and free of NUL bytes;
+    /// * exactly one of `password`, `private_key`, or agent (`agent == true` or
+    ///   `agent_socket.is_some()`) is set (otherwise
+    ///   [`crate::SshErrorCode::AuthMethod`]);
     /// * `passphrase` is only supplied with `private_key` (otherwise
     ///   [`crate::SshErrorCode::Argument`]);
     /// * `private_key` is non-empty (otherwise
     ///   [`crate::SshErrorCode::Credential`]).
     ///
     /// Any owned secrets passed in are wiped via [`Zeroizing`] on error.
-    pub fn from_parts(
+    pub fn from_parts_with_agent_socket(
         password: Option<Zeroizing<String>>,
         private_key: Option<Zeroizing<Vec<u8>>>,
         agent: bool,
+        agent_socket: Option<String>,
         passphrase: Option<Zeroizing<String>>,
     ) -> Result<Self, SshError> {
         if let Some(ref password) = password
@@ -206,17 +268,23 @@ impl AuthConfig {
             return Err(SshError::default_limit());
         }
 
+        let use_agent = agent || agent_socket.is_some();
         let auth_count = usize::from(password.is_some())
             + usize::from(private_key.is_some())
-            + usize::from(agent);
+            + usize::from(use_agent);
         if auth_count != 1 {
             return Err(SshError::AuthMethod);
         }
-        if agent && passphrase.is_some() {
+        if use_agent && passphrase.is_some() {
             return Err(SshError::default_argument());
         }
-        if agent {
-            return Ok(Self::Agent);
+        if let Some(ref socket) = agent_socket {
+            validate_agent_socket(socket)?;
+        }
+        if use_agent {
+            return Ok(Self::Agent {
+                socket: agent_socket,
+            });
         }
         match (password, private_key) {
             (Some(password), None) => {
@@ -236,6 +304,18 @@ impl AuthConfig {
     }
 }
 
+pub(crate) fn validate_agent_socket(socket: &str) -> Result<(), SshError> {
+    if socket.len() > MAX_AGENT_SOCKET_BYTES {
+        return Err(SshError::default_limit());
+    }
+    if socket.is_empty() || socket.as_bytes().contains(&0) {
+        return Err(SshError::argument(
+            "agentSocket must be a non-empty path without NUL bytes",
+        ));
+    }
+    Ok(())
+}
+
 impl fmt::Debug for AuthConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -252,7 +332,17 @@ impl fmt::Debug for AuthConfig {
                     },
                 )
                 .finish(),
-            Self::Agent => f.write_str("AuthConfig::Agent"),
+            Self::Agent { socket } => f
+                .debug_struct("AuthConfig::Agent")
+                .field(
+                    "socket",
+                    &if socket.is_some() {
+                        "Some(<redacted>)"
+                    } else {
+                        "None"
+                    },
+                )
+                .finish(),
         }
     }
 }
@@ -278,11 +368,14 @@ pub struct ConnectOptions {
     /// Budget covering each later [`crate::Connection::exec`] call
     /// (`1ms..=MAX_EXEC_TIMEOUT_MS`).
     pub exec_timeout: Duration,
+    /// Budget covering each SFTP operation (`1ms..=MAX_SFTP_TIMEOUT_MS`).
+    pub sftp_timeout: Duration,
 }
 
 impl ConnectOptions {
-    /// Creates options with the documented default connect and exec timeouts
-    /// ([`DEFAULT_CONNECT_TIMEOUT_MS`] and [`DEFAULT_EXEC_TIMEOUT_MS`]).
+    /// Creates options with the documented default connect, exec, and SFTP timeouts
+    /// ([`DEFAULT_CONNECT_TIMEOUT_MS`], [`DEFAULT_EXEC_TIMEOUT_MS`], and
+    /// [`DEFAULT_SFTP_TIMEOUT_MS`]).
     #[must_use]
     pub fn new(
         host: impl Into<String>,
@@ -299,6 +392,7 @@ impl ConnectOptions {
             trust,
             connect_timeout: Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
             exec_timeout: Duration::from_millis(DEFAULT_EXEC_TIMEOUT_MS),
+            sftp_timeout: Duration::from_millis(DEFAULT_SFTP_TIMEOUT_MS),
         }
     }
 
@@ -315,6 +409,13 @@ impl ConnectOptions {
         self.exec_timeout = timeout;
         self
     }
+
+    /// Sets [`ConnectOptions::sftp_timeout`].
+    #[must_use]
+    pub const fn with_sftp_timeout(mut self, timeout: Duration) -> Self {
+        self.sftp_timeout = timeout;
+        self
+    }
 }
 
 /// Captured result of one synchronous SSH command execution.
@@ -324,4 +425,72 @@ pub struct ExecOutput {
     pub stdout: Vec<u8>,
     /// Exit status reported by the remote process.
     pub status: u32,
+}
+
+/// Metadata returned for a remote path by [`crate::Connection::sftp_stat`] or
+/// [`crate::Connection::sftp_read_dir`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SftpStat {
+    /// File size in bytes (0 if omitted by server).
+    pub size: u64,
+    /// Whether POSIX mode bits indicate a regular file.
+    pub is_file: bool,
+    /// Whether POSIX mode bits indicate a directory.
+    pub is_dir: bool,
+    /// Whether POSIX mode bits indicate a symbolic link.
+    pub is_symlink: bool,
+    /// Raw POSIX `st_mode` permissions word when provided by the server.
+    pub permissions: Option<u32>,
+    /// Owning user ID when provided by the server.
+    pub uid: Option<u32>,
+    /// Owning group ID when provided by the server.
+    pub gid: Option<u32>,
+    /// Last access timestamp (Unix seconds) when provided by the server.
+    pub atime: Option<u32>,
+    /// Last modification timestamp (Unix seconds) when provided by the server.
+    pub mtime: Option<u32>,
+}
+
+/// One entry returned by [`crate::Connection::sftp_read_dir`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SftpDirEntry {
+    /// Entry file or directory name (excluding `"."` and `".."`).
+    pub name: String,
+    /// Long listing string supplied by the SFTP server.
+    pub long_name: String,
+    /// Entry metadata attributes.
+    pub stat: SftpStat,
+}
+
+/// Options controlling [`crate::Connection::sftp_upload`] and
+/// [`crate::Connection::sftp_download`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SftpTransferOptions {
+    /// Maximum bytes allowed to transfer (`1..=HARD_MAX_SFTP_BYTES`).
+    pub max_bytes: u64,
+    /// Whether an existing destination file may be overwritten.
+    pub overwrite: bool,
+    /// Optional POSIX permission bits (`0o7777` mask) applied to the destination file.
+    pub mode: Option<u32>,
+    /// Whether symbolic links are followed on the local/remote source path.
+    pub follow_symlinks: bool,
+}
+
+impl Default for SftpTransferOptions {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_SFTP_MAX_BYTES,
+            overwrite: true,
+            mode: None,
+            follow_symlinks: false,
+        }
+    }
+}
+
+/// Summary returned by [`crate::Connection::sftp_upload`] and
+/// [`crate::Connection::sftp_download`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SftpTransferResult {
+    /// Total number of payload bytes transferred.
+    pub bytes_transferred: u64,
 }

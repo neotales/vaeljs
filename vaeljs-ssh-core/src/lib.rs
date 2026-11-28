@@ -77,16 +77,19 @@
 
 mod client;
 mod error;
+mod sftp;
 mod types;
 
 pub use client::{Connection, SshState, connect, validate_host, validate_username};
 pub use error::{SshError, SshErrorCode};
 pub use types::{
-    AuthConfig, ConnectOptions, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_EXEC_TIMEOUT_MS, ExecOutput,
-    HostTrust, MAX_AGENT_IDENTITIES, MAX_COMMAND_BYTES, MAX_CONNECT_TIMEOUT_MS,
+    AuthConfig, ConnectOptions, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_EXEC_TIMEOUT_MS,
+    DEFAULT_SFTP_MAX_BYTES, DEFAULT_SFTP_TIMEOUT_MS, ExecOutput, HARD_MAX_SFTP_BYTES, HostTrust,
+    MAX_AGENT_IDENTITIES, MAX_AGENT_SOCKET_BYTES, MAX_COMMAND_BYTES, MAX_CONNECT_TIMEOUT_MS,
     MAX_EXEC_TIMEOUT_MS, MAX_HOST_BYTES, MAX_HOST_KEY_BYTES, MAX_KNOWN_HOSTS_BYTES,
     MAX_OPEN_CONNECTIONS, MAX_OUTPUT_BYTES, MAX_PASSPHRASE_BYTES, MAX_PASSWORD_BYTES,
-    MAX_PRIVATE_KEY_BYTES, MAX_USERNAME_BYTES,
+    MAX_PRIVATE_KEY_BYTES, MAX_SFTP_DIR_ENTRIES, MAX_SFTP_PATH_BYTES, MAX_SFTP_TIMEOUT_MS,
+    MAX_USERNAME_BYTES, SftpDirEntry, SftpStat, SftpTransferOptions, SftpTransferResult,
 };
 pub use zeroize::Zeroizing;
 

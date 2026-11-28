@@ -5,6 +5,7 @@ use std::collections::btree_map::Entry;
 use std::io;
 use std::net::TcpStream;
 use std::net::ToSocketAddrs;
+use std::path::Path;
 use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
@@ -26,6 +27,7 @@ use neotales_ssh::transport::TransportError;
 use zeroize::Zeroizing;
 
 use crate::error::SshError;
+use crate::sftp;
 use crate::types::AuthConfig;
 use crate::types::ConnectOptions;
 use crate::types::ExecOutput;
@@ -38,8 +40,14 @@ use crate::types::MAX_OUTPUT_BYTES;
 use crate::types::MAX_PASSPHRASE_BYTES;
 use crate::types::MAX_PASSWORD_BYTES;
 use crate::types::MAX_PRIVATE_KEY_BYTES;
+use crate::types::MAX_SFTP_TIMEOUT_MS;
 use crate::types::MAX_USERNAME_BYTES;
+use crate::types::SftpDirEntry;
+use crate::types::SftpStat;
+use crate::types::SftpTransferOptions;
+use crate::types::SftpTransferResult;
 use crate::types::TrustInner;
+use crate::types::validate_agent_socket;
 
 /// Test-only switch for the next peer-close reply. Compiled only with
 /// `test-support`.
@@ -47,9 +55,9 @@ use crate::types::TrustInner;
 pub(crate) static FAIL_NEXT_PEER_CLOSE_REPLY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-struct ActiveConnection {
-    sessions: ClientSessions<ClientTransport<TcpStream>>,
-    stream: TcpStream,
+pub(crate) struct ActiveConnection {
+    pub(crate) sessions: ClientSessions<ClientTransport<TcpStream>>,
+    pub(crate) stream: TcpStream,
 }
 
 /// One authenticated SSH connection and the socket handle used to apply
@@ -66,6 +74,7 @@ pub struct Connection {
     /// `None` once the connection has closed or failed after being engaged.
     active: Option<ActiveConnection>,
     exec_timeout: Duration,
+    sftp_timeout: Duration,
 }
 
 impl Connection {
@@ -109,8 +118,92 @@ impl Connection {
         }
     }
 
+    /// Queries metadata (`SSH_FXP_STAT`, following symbolic links) for `remote_path`.
+    ///
+    /// Pre-flight argument validation errors and SFTP protocol status errors
+    /// ([`crate::SshErrorCode::Sftp`]) leave the connection open. Fatal
+    /// transport, timeout, or channel errors close the connection fail-closed.
+    pub fn sftp_stat(&mut self, remote_path: &str) -> Result<SftpStat, SshError> {
+        sftp::stat(&mut self.active, self.sftp_timeout, remote_path)
+    }
+
+    /// Lists directory entries at `remote_path`, omitting `"."` and `".."`.
+    ///
+    /// Entry count is capped at
+    /// `max_entries.unwrap_or(MAX_SFTP_DIR_ENTRIES).min(MAX_SFTP_DIR_ENTRIES)`.
+    /// Exceeding the cap returns [`crate::SshErrorCode::Limit`] while closing
+    /// the SFTP channel cleanly and keeping the connection open.
+    pub fn sftp_read_dir(
+        &mut self,
+        remote_path: &str,
+        max_entries: Option<usize>,
+    ) -> Result<Vec<SftpDirEntry>, SshError> {
+        sftp::read_dir(
+            &mut self.active,
+            self.sftp_timeout,
+            remote_path,
+            max_entries,
+        )
+    }
+
+    /// Creates a remote directory at `remote_path` with optional POSIX permissions.
+    pub fn sftp_mkdir(&mut self, remote_path: &str, mode: Option<u32>) -> Result<(), SshError> {
+        sftp::mkdir(&mut self.active, self.sftp_timeout, remote_path, mode)
+    }
+
+    /// Removes a remote file or symbolic link at `remote_path`.
+    pub fn sftp_remove(&mut self, remote_path: &str) -> Result<(), SshError> {
+        sftp::remove(&mut self.active, self.sftp_timeout, remote_path)
+    }
+
+    /// Removes an empty remote directory at `remote_path`.
+    pub fn sftp_rmdir(&mut self, remote_path: &str) -> Result<(), SshError> {
+        sftp::rmdir(&mut self.active, self.sftp_timeout, remote_path)
+    }
+
+    /// Streams a local file at `local_path` to `remote_path` in 32 KiB chunks.
+    ///
+    /// Enforces [`SftpTransferOptions::max_bytes`] (`1..=HARD_MAX_SFTP_BYTES`),
+    /// symlink protection when `!options.follow_symlinks`, and non-clobbering
+    /// `CREAT | EXCL` when `!options.overwrite`.
+    pub fn sftp_upload(
+        &mut self,
+        local_path: &Path,
+        remote_path: &str,
+        options: &SftpTransferOptions,
+    ) -> Result<SftpTransferResult, SshError> {
+        sftp::upload(
+            &mut self.active,
+            self.sftp_timeout,
+            local_path,
+            remote_path,
+            options,
+        )
+    }
+
+    /// Streams a remote file at `remote_path` into a sibling temporary file
+    /// and atomically commits it to `local_path`.
+    ///
+    /// Enforces [`SftpTransferOptions::max_bytes`] strictly on received bytes,
+    /// cleans up the temporary file on any error, and uses atomic non-clobbering
+    /// `hard_link` placement when `!options.overwrite`.
+    pub fn sftp_download(
+        &mut self,
+        remote_path: &str,
+        local_path: &Path,
+        options: &SftpTransferOptions,
+    ) -> Result<SftpTransferResult, SshError> {
+        sftp::download(
+            &mut self.active,
+            self.sftp_timeout,
+            remote_path,
+            local_path,
+            options,
+        )
+    }
+
     /// Returns `true` once this connection has been closed or aborted by a
-    /// fatal `exec` error.
+    /// fatal error.
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.active.is_none()
@@ -224,6 +317,96 @@ impl SshState {
         self.connections.remove(&id).is_some()
     }
 
+    /// Runs [`Connection::sftp_stat`] on connection `id`.
+    ///
+    /// Removes connection `id` only if the connection closed due to a fatal error.
+    pub fn sftp_stat(&mut self, id: u32, remote_path: &str) -> Result<SftpStat, SshError> {
+        self.with_sftp_connection(id, |conn| conn.sftp_stat(remote_path))
+    }
+
+    /// Runs [`Connection::sftp_read_dir`] on connection `id`.
+    ///
+    /// Removes connection `id` only if the connection closed due to a fatal error.
+    pub fn sftp_read_dir(
+        &mut self,
+        id: u32,
+        remote_path: &str,
+        max_entries: Option<usize>,
+    ) -> Result<Vec<SftpDirEntry>, SshError> {
+        self.with_sftp_connection(id, |conn| conn.sftp_read_dir(remote_path, max_entries))
+    }
+
+    /// Runs [`Connection::sftp_mkdir`] on connection `id`.
+    ///
+    /// Removes connection `id` only if the connection closed due to a fatal error.
+    pub fn sftp_mkdir(
+        &mut self,
+        id: u32,
+        remote_path: &str,
+        mode: Option<u32>,
+    ) -> Result<(), SshError> {
+        self.with_sftp_connection(id, |conn| conn.sftp_mkdir(remote_path, mode))
+    }
+
+    /// Runs [`Connection::sftp_remove`] on connection `id`.
+    ///
+    /// Removes connection `id` only if the connection closed due to a fatal error.
+    pub fn sftp_remove(&mut self, id: u32, remote_path: &str) -> Result<(), SshError> {
+        self.with_sftp_connection(id, |conn| conn.sftp_remove(remote_path))
+    }
+
+    /// Runs [`Connection::sftp_rmdir`] on connection `id`.
+    ///
+    /// Removes connection `id` only if the connection closed due to a fatal error.
+    pub fn sftp_rmdir(&mut self, id: u32, remote_path: &str) -> Result<(), SshError> {
+        self.with_sftp_connection(id, |conn| conn.sftp_rmdir(remote_path))
+    }
+
+    /// Runs [`Connection::sftp_upload`] on connection `id`.
+    ///
+    /// Removes connection `id` only if the connection closed due to a fatal error.
+    pub fn sftp_upload(
+        &mut self,
+        id: u32,
+        local_path: &Path,
+        remote_path: &str,
+        options: &SftpTransferOptions,
+    ) -> Result<SftpTransferResult, SshError> {
+        self.with_sftp_connection(id, |conn| {
+            conn.sftp_upload(local_path, remote_path, options)
+        })
+    }
+
+    /// Runs [`Connection::sftp_download`] on connection `id`.
+    ///
+    /// Removes connection `id` only if the connection closed due to a fatal error.
+    pub fn sftp_download(
+        &mut self,
+        id: u32,
+        remote_path: &str,
+        local_path: &Path,
+        options: &SftpTransferOptions,
+    ) -> Result<SftpTransferResult, SshError> {
+        self.with_sftp_connection(id, |conn| {
+            conn.sftp_download(remote_path, local_path, options)
+        })
+    }
+
+    fn with_sftp_connection<R>(
+        &mut self,
+        id: u32,
+        op: impl FnOnce(&mut Connection) -> Result<R, SshError>,
+    ) -> Result<R, SshError> {
+        let Some(connection) = self.connections.get_mut(&id) else {
+            return Err(SshError::Closed);
+        };
+        let result = op(connection);
+        if connection.is_closed() {
+            self.connections.remove(&id);
+        }
+        result
+    }
+
     fn insert(&mut self, connection: Connection) -> Result<u32, SshError> {
         if self.connections.len() >= usize::try_from(u32::MAX).unwrap_or(usize::MAX) {
             return Err(SshError::limit("SSH handle space exhausted"));
@@ -252,15 +435,20 @@ pub fn connect(options: ConnectOptions) -> Result<Connection, SshError> {
     connect_validated(validated)
 }
 
+enum ValidatedAuth {
+    Method(ClientAuthMethod),
+    Agent { socket: Option<String> },
+}
+
 struct ValidatedConnect {
     host: String,
     port: u16,
     username: Vec<u8>,
-    method: Option<ClientAuthMethod>,
-    agent_auth: bool,
+    auth: ValidatedAuth,
     trust: TrustInner,
     connect_timeout: Duration,
     exec_timeout: Duration,
+    sftp_timeout: Duration,
 }
 
 fn validate_options(options: ConnectOptions) -> Result<ValidatedConnect, SshError> {
@@ -271,18 +459,18 @@ fn validate_options(options: ConnectOptions) -> Result<ValidatedConnect, SshErro
     validate_username(&options.username)?;
     validate_timeout(options.connect_timeout, MAX_CONNECT_TIMEOUT_MS)?;
     validate_timeout(options.exec_timeout, MAX_EXEC_TIMEOUT_MS)?;
+    validate_timeout(options.sftp_timeout, MAX_SFTP_TIMEOUT_MS)?;
 
     // Validate password/key bounds and decode private-key material before
     // dialing: a malformed key or a passphrase supplied for PKCS#8 is a local
     // error and must not open a socket. Agent methods are deferred until after
     // host-key verification.
-    let agent_auth = matches!(&options.auth, AuthConfig::Agent);
-    let method = match options.auth {
+    let auth = match options.auth {
         AuthConfig::Password(password) => {
             if password.len() > MAX_PASSWORD_BYTES {
                 return Err(SshError::default_limit());
             }
-            Some(ClientAuthMethod::Password(password))
+            ValidatedAuth::Method(ClientAuthMethod::Password(password))
         }
         AuthConfig::PrivateKey { bytes, passphrase } => {
             if bytes.len() > MAX_PRIVATE_KEY_BYTES {
@@ -300,20 +488,25 @@ fn validate_options(options: ConnectOptions) -> Result<ValidatedConnect, SshErro
                 }
                 None => Zeroizing::new(Vec::new()),
             };
-            Some(import_identity(&bytes, &mut passphrase_bytes)?)
+            ValidatedAuth::Method(import_identity(&bytes, &mut passphrase_bytes)?)
         }
-        AuthConfig::Agent => None,
+        AuthConfig::Agent { socket } => {
+            if let Some(ref sock) = socket {
+                validate_agent_socket(sock)?;
+            }
+            ValidatedAuth::Agent { socket }
+        }
     };
 
     Ok(ValidatedConnect {
         host: options.host,
         port: options.port,
         username: options.username.into_bytes(),
-        method,
-        agent_auth,
+        auth,
         trust: options.trust.inner,
         connect_timeout: options.connect_timeout,
         exec_timeout: options.exec_timeout,
+        sftp_timeout: options.sftp_timeout,
     })
 }
 
@@ -349,9 +542,10 @@ fn connect_validated(options: ValidatedConnect) -> Result<Connection, SshError> 
     }
     set_socket_deadline(&io, deadline)?;
 
-    let methods = match options.method {
-        Some(method) => vec![method],
-        None => agent_methods(deadline)?,
+    let agent_auth = matches!(options.auth, ValidatedAuth::Agent { .. });
+    let methods = match options.auth {
+        ValidatedAuth::Method(method) => vec![method],
+        ValidatedAuth::Agent { socket } => agent_methods(socket.as_deref(), deadline)?,
     };
     if Instant::now() >= deadline {
         return Err(SshError::Timeout);
@@ -359,7 +553,7 @@ fn connect_validated(options: ValidatedConnect) -> Result<Connection, SshError> 
     set_socket_deadline(&io, deadline)?;
     let attempts = methods.len().saturating_mul(2).max(1);
     neotales_ssh::authenticate_client(&mut transport, &options.username, &methods, attempts)
-        .map_err(|error| map_auth_error(error, deadline, options.agent_auth))?;
+        .map_err(|error| map_auth_error(error, deadline, agent_auth))?;
 
     if Instant::now() >= deadline {
         return Err(SshError::Timeout);
@@ -371,6 +565,7 @@ fn connect_validated(options: ValidatedConnect) -> Result<Connection, SshError> 
             stream: io,
         }),
         exec_timeout: options.exec_timeout,
+        sftp_timeout: options.sftp_timeout,
     })
 }
 
@@ -499,7 +694,7 @@ fn run_exec(
 /// A channel request cannot be sent until the peer's channel-open confirmation
 /// has been dispatched, because the remote channel identifier is not known
 /// before then.
-fn open_session<T: ChannelTransport>(
+pub(crate) fn open_session<T: ChannelTransport>(
     sessions: &mut ClientSessions<T>,
     stream: &TcpStream,
     deadline: Instant,
@@ -543,7 +738,7 @@ fn finish_peer_close<T: ChannelTransport>(
         .map_err(|error| map_session_error(error, deadline))
 }
 
-fn return_credit<T: ChannelTransport>(
+pub(crate) fn return_credit<T: ChannelTransport>(
     sessions: &mut ClientSessions<T>,
     session: u32,
     bytes: usize,
@@ -559,7 +754,7 @@ fn return_credit<T: ChannelTransport>(
     Ok(())
 }
 
-fn set_socket_deadline(stream: &TcpStream, deadline: Instant) -> Result<(), SshError> {
+pub(crate) fn set_socket_deadline(stream: &TcpStream, deadline: Instant) -> Result<(), SshError> {
     let now = Instant::now();
     if now >= deadline {
         return Err(SshError::Timeout);
@@ -576,14 +771,14 @@ fn set_socket_deadline(stream: &TcpStream, deadline: Instant) -> Result<(), SshE
     Ok(())
 }
 
-fn is_timeout(error: &io::Error) -> bool {
+pub(crate) fn is_timeout(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
     )
 }
 
-fn map_session_error(error: SessionError, deadline: Instant) -> SshError {
+pub(crate) fn map_session_error(error: SessionError, deadline: Instant) -> SshError {
     match error {
         SessionError::Channel(ChannelError::Transport) => {
             if Instant::now() >= deadline {
@@ -681,29 +876,75 @@ impl io::Write for DeadlineUnixStream {
     }
 }
 
+/// Enumerates an explicitly opted-in SSH agent and constructs signing methods,
+/// capping enumeration at [`crate::types::MAX_AGENT_IDENTITIES`].
+#[cfg(any(unix, windows))]
+fn collect_agent_methods<T, F>(
+    mut client: neotales_ssh::agent::AgentClient<T>,
+    deadline: Instant,
+    mut make_client: F,
+) -> Result<Vec<ClientAuthMethod>, SshError>
+where
+    T: io::Read + io::Write + Send + 'static,
+    F: FnMut() -> Result<neotales_ssh::agent::AgentClient<T>, SshError>,
+{
+    use neotales_ssh::AgentKeySigner;
+    use neotales_ssh::agent::AgentError;
+
+    use crate::types::MAX_AGENT_IDENTITIES;
+
+    let identities = client.identities().map_err(|err| match err {
+        AgentError::Io(ref io_err) if is_timeout(io_err) => SshError::Timeout,
+        _ if Instant::now() >= deadline => SshError::Timeout,
+        _ => SshError::agent("the SSH agent did not list identities"),
+    })?;
+    if identities.is_empty() {
+        return Err(SshError::agent("the SSH agent has no identities"));
+    }
+    if identities.len() > MAX_AGENT_IDENTITIES {
+        return Err(SshError::agent(
+            "the SSH agent has more identities than this slice tries",
+        ));
+    }
+    let mut methods = Vec::new();
+    for identity in identities {
+        let signer_client = make_client()?;
+        if let Ok(signer) = AgentKeySigner::new(signer_client, identity.key_blob()) {
+            methods.push(ClientAuthMethod::agent(signer));
+        }
+    }
+    if methods.is_empty() {
+        return Err(SshError::agent("the SSH agent has no supported identities"));
+    }
+    Ok(methods)
+}
+
 /// Enumerates an explicitly opted-in Unix agent and builds its auth methods.
 ///
-/// Called only after server host-key verification succeeds. Reads
-/// `SSH_AUTH_SOCK` only here, never in password or private-key mode.
+/// Called only after server host-key verification succeeds. Connects to
+/// `socket` when provided, or reads `SSH_AUTH_SOCK` otherwise.
 #[cfg(unix)]
-fn agent_methods(deadline: Instant) -> Result<Vec<ClientAuthMethod>, SshError> {
+fn agent_methods(
+    socket: Option<&str>,
+    deadline: Instant,
+) -> Result<Vec<ClientAuthMethod>, SshError> {
+    if let Some(explicit) = socket {
+        return agent_methods_from_path(Path::new(explicit), deadline);
+    }
     let path = std::env::var_os("SSH_AUTH_SOCK")
         .filter(|value| !value.is_empty())
         .ok_or_else(|| SshError::agent("SSH_AUTH_SOCK is not set"))?;
-    agent_methods_from_path(std::path::Path::new(&path), deadline)
+    agent_methods_from_path(Path::new(&path), deadline)
 }
 
 #[cfg(unix)]
 fn agent_methods_from_path(
-    path: &std::path::Path,
+    path: &Path,
     deadline: Instant,
 ) -> Result<Vec<ClientAuthMethod>, SshError> {
     use std::os::unix::net::UnixStream;
 
-    use neotales_ssh::AgentKeySigner;
-    use neotales_ssh::agent::{AgentClient, AgentError};
-
-    use crate::types::MAX_AGENT_IDENTITIES;
+    use neotales_ssh::agent::AgentClient;
 
     if Instant::now() >= deadline {
         return Err(SshError::Timeout);
@@ -720,44 +961,60 @@ fn agent_methods_from_path(
     let enum_stream = stream
         .try_clone()
         .map_err(|_| SshError::agent("the SSH agent socket could not be duplicated"))?;
-    let mut client = AgentClient::new(DeadlineUnixStream {
+    let client = AgentClient::new(DeadlineUnixStream {
         stream: enum_stream,
         deadline,
     });
-    let identities = client.identities().map_err(|err| match err {
-        AgentError::Io(ref io_err) if is_timeout(io_err) => SshError::Timeout,
-        _ if Instant::now() >= deadline => SshError::Timeout,
-        _ => SshError::agent("the SSH agent did not list identities"),
-    })?;
-    if identities.is_empty() {
-        return Err(SshError::agent("the SSH agent has no identities"));
-    }
-    if identities.len() > MAX_AGENT_IDENTITIES {
-        return Err(SshError::agent(
-            "the SSH agent has more identities than this slice tries",
-        ));
-    }
-    let mut methods = Vec::new();
-    for identity in identities {
+    collect_agent_methods(client, deadline, || {
         let clone = stream
             .try_clone()
             .map_err(|_| SshError::agent("the SSH agent socket could not be duplicated"))?;
-        let client = AgentClient::new(DeadlineUnixStream {
+        Ok(AgentClient::new(DeadlineUnixStream {
             stream: clone,
             deadline,
-        });
-        if let Ok(signer) = AgentKeySigner::new(client, identity.key_blob()) {
-            methods.push(ClientAuthMethod::agent(signer));
-        }
-    }
-    if methods.is_empty() {
-        return Err(SshError::agent("the SSH agent has no supported identities"));
-    }
-    Ok(methods)
+        }))
+    })
 }
 
-#[cfg(not(unix))]
-fn agent_methods(_deadline: Instant) -> Result<Vec<ClientAuthMethod>, SshError> {
+/// Enumerates an explicitly opted-in Windows OpenSSH named-pipe agent.
+///
+/// Called only after server host-key verification succeeds. Uses `socket` if
+/// supplied, or the standard OpenSSH Windows agent pipe otherwise.
+#[cfg(windows)]
+fn agent_methods(
+    socket: Option<&str>,
+    deadline: Instant,
+) -> Result<Vec<ClientAuthMethod>, SshError> {
+    use neotales_ssh::agent::{AgentClient, AgentError, connect_pipe};
+
+    const DEFAULT_WINDOWS_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
+
+    if Instant::now() >= deadline {
+        return Err(SshError::Timeout);
+    }
+    let pipe_path = socket.unwrap_or(DEFAULT_WINDOWS_AGENT_PIPE);
+    let client = connect_pipe(pipe_path).map_err(|err| match err {
+        AgentError::InvalidFrame => SshError::agent("the SSH agent pipe path is invalid"),
+        AgentError::Io(ref io_err) if is_timeout(io_err) => SshError::Timeout,
+        _ => SshError::agent("the SSH agent pipe is unavailable"),
+    })?;
+    let pipe = client.into_inner();
+    let enum_pipe = pipe
+        .try_clone()
+        .map_err(|_| SshError::agent("the SSH agent pipe could not be duplicated"))?;
+    collect_agent_methods(AgentClient::new(enum_pipe), deadline, || {
+        let clone = pipe
+            .try_clone()
+            .map_err(|_| SshError::agent("the SSH agent pipe could not be duplicated"))?;
+        Ok(AgentClient::new(clone))
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn agent_methods(
+    _socket: Option<&str>,
+    _deadline: Instant,
+) -> Result<Vec<ClientAuthMethod>, SshError> {
     Err(SshError::agent(
         "the SSH agent is unsupported on this platform",
     ))
