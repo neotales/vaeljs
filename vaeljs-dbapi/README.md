@@ -7,16 +7,18 @@ By [NeoTales](https://github.com/neotales).
 
 ## Status
 
-| Driver | Configuration | Binding compiler | Provider | End-to-end test |
+| Driver | Feature | Configuration | Binding compiler | Provider |
 | --- | --- | --- | --- | --- |
-| SQLite | yes | yes | `neotales-dbapi-sqlite` | yes, real temp databases |
-| PostgreSQL | yes | yes | none | no |
-| MySQL | yes | yes | none | no |
-| Microsoft SQL Server | yes | yes | none | no |
+| SQLite | `sqlite` (default) | yes | yes | `neotales-dbapi-sqlite` |
+| PostgreSQL | `postgres` | yes | yes | `sqlx` (`postgres`, `rustls-ring`) |
+| MySQL | `mysql` | yes | yes | `sqlx` (`mysql`, `rustls-ring`) |
+| MariaDB | `mariadb` | yes | yes | `sqlx` (`mysql`, `rustls-ring`) |
+| Microsoft SQL Server | `mssql` | yes | yes | `tiberius` (`rustls-webpki-roots`) |
 
-Only SQLite is implemented end to end. A PostgreSQL, MySQL, or Microsoft SQL Server
-configuration parses, but `Db::open` returns `DriverUnavailable` without opening a socket.
-There is no placeholder provider behind those names.
+`sqlite` is enabled by default. Network drivers (`postgres`, `mysql`, `mariadb`, `mssql`, or
+`all-drivers`) are opt-in Cargo features. When a driver's feature is not enabled in the current
+build, its configuration still parses and validates strictly, and `Db::open` returns
+`DriverUnavailable` without opening a socket.
 
 There is no JavaScript or Node adapter in this crate yet. The default dependency graph contains
 no V8, `deno_core`, or `vaeljs-core` dependency. See the [Database API architecture note](https://vaeljs.com/architecture/db-api/) for the
@@ -91,9 +93,11 @@ SQLite:
 | `busy_timeout_ms` | no | 1 to 2147483647, default 5000 |
 | `max_connections` | no | 1 to 1024, default 5 |
 
-Network drivers accept `host`, `port`, `database`, `user`, optional `password`, and optional
-`tls`. Defaults are 5432, 3306, and 1433. They are parsed for a uniform schema but are unavailable
-in this build. `password` is redacted from `Debug` and has no public accessor.
+Network drivers (`postgres`, `mysql`, `mariadb`, `mssql`) accept `host`, `port`, `database`,
+`user`, optional `password`, optional `tls` (default `false`; when `true`, enforces fail-closed
+certificate and hostname verification), optional `max_connections` (`1..=1024`, default `5`),
+and optional `connect_timeout_ms` (`1..=300000`, default `15000`). Default ports are 5432, 3306,
+3306, and 1433. `password` is redacted from `Debug` and has no public accessor.
 
 ## Parameters
 

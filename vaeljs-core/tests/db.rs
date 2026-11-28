@@ -411,6 +411,7 @@ if (!errAfterScope || errAfterScope.code !== "CLOSED") {
     );
 }
 
+#[cfg(not(feature = "vael-db-all"))]
 #[test]
 fn unsupported_network_driver_and_provider_errors_are_redacted() {
     run_js(
@@ -422,27 +423,28 @@ const secretUser = "super_secret_user";
 const secretPass = "super_secret_password_987";
 const secretDbName = "secret_prod_db";
 
-let netErr = null;
-try {
-    await open({
-        driver: "postgres",
-        host: secretHost,
-        port: 5432,
-        database: secretDbName,
-        user: secretUser,
-        password: secretPass,
-        tls: true,
-    });
-} catch (e) {
-    netErr = e;
-}
-if (!(netErr instanceof DbError)) throw new Error(`expected DbError, got ${netErr}`);
-if (netErr.code !== "DRIVER_UNAVAILABLE") {
-    throw new Error(`expected DRIVER_UNAVAILABLE, got ${netErr.code}`);
-}
-for (const secret of [secretHost, secretUser, secretPass, secretDbName]) {
-    if (netErr.message.includes(secret) || String(netErr).includes(secret)) {
-        throw new Error(`network error leaked secret: ${secret}`);
+for (const driver of ["postgres", "mysql", "mariadb", "mssql"]) {
+    let netErr = null;
+    try {
+        await open({
+            driver,
+            host: secretHost,
+            database: secretDbName,
+            user: secretUser,
+            password: secretPass,
+            tls: true,
+        });
+    } catch (e) {
+        netErr = e;
+    }
+    if (!(netErr instanceof DbError)) throw new Error(`${driver}: expected DbError, got ${netErr}`);
+    if (netErr.code !== "DRIVER_UNAVAILABLE") {
+        throw new Error(`${driver}: expected DRIVER_UNAVAILABLE, got ${netErr.code}`);
+    }
+    for (const secret of [secretHost, secretUser, secretPass, secretDbName]) {
+        if (netErr.message.includes(secret) || String(netErr).includes(secret)) {
+            throw new Error(`${driver}: network error leaked secret: ${secret}`);
+        }
     }
 }
 
@@ -491,6 +493,84 @@ for (const sensitive of ["uniq", "leaked_param_xyz", "INSERT"]) {
 await db.close();
 "#,
     );
+}
+
+#[cfg(feature = "vael-db-all")]
+#[test]
+fn enabled_network_drivers_attempt_wire_connect_and_redact_errors() {
+    use std::io::Write as _;
+    use std::net::TcpListener;
+
+    let mut ports = Vec::new();
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        ports.push(port);
+        handles.push(std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(b"NOT_VALID_SQL_HANDSHAKE\r\n");
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }));
+    }
+
+    run_js(&format!(
+        r#"
+import {{ DbError, open }} from "vael:db";
+
+const secretUser = "super_secret_user";
+const secretPass = "super_secret_password_987";
+const secretDbName = "secret_prod_db";
+const cases = [
+    ["postgres", {pg_port}],
+    ["mysql", {mysql_port}],
+    ["mariadb", {maria_port}],
+    ["mssql", {mssql_port}],
+];
+
+for (const [driver, port] of cases) {{
+    let err = null;
+    try {{
+        await open({{
+            driver,
+            host: "127.0.0.1",
+            port,
+            database: secretDbName,
+            user: secretUser,
+            password: secretPass,
+            tls: false,
+            max_connections: 2,
+            connect_timeout_ms: 2000,
+        }});
+    }} catch (e) {{
+        err = e;
+    }}
+    if (!(err instanceof DbError)) {{
+        throw new Error(`${{driver}}: expected DbError, got ${{err}}`);
+    }}
+    if (err.code !== "DATABASE") {{
+        throw new Error(`${{driver}}: expected DATABASE, got ${{err.code}} (${{err.message}})`);
+    }}
+    if (err.databaseKind !== "Connection" && err.databaseKind !== "Timeout") {{
+        throw new Error(`${{driver}}: unexpected databaseKind ${{err.databaseKind}}`);
+    }}
+    for (const secret of ["127.0.0.1", String(port), secretUser, secretPass, secretDbName]) {{
+        if (err.message.includes(secret) || String(err).includes(secret)) {{
+            throw new Error(`${{driver}}: error leaked secret: ${{secret}}`);
+        }}
+    }}
+}}
+"#,
+        pg_port = ports[0],
+        mysql_port = ports[1],
+        maria_port = ports[2],
+        mssql_port = ports[3],
+    ));
+
+    for handle in handles {
+        handle.join().expect("server thread");
+    }
 }
 
 #[test]

@@ -1,5 +1,7 @@
+#[cfg(any(feature = "sqlite", not(feature = "mysql")))]
+use vaeljs_dbapi::Db;
 use vaeljs_dbapi::{
-    Db, DbConfig, Dialect, Driver, ErrorKind, NetworkConfig, Param, Params, SqliteConfig, compile,
+    DbConfig, Dialect, Driver, ErrorKind, NetworkConfig, Param, Params, SqliteConfig, compile,
 };
 
 #[test]
@@ -121,6 +123,7 @@ fn network_driver_defaults_are_available() {
     assert_eq!(Driver::Sqlite.default_port(), None);
 }
 
+#[cfg(not(feature = "mysql"))]
 #[tokio::test]
 async fn network_driver_is_reported_unavailable_without_echoing_config() {
     let config = DbConfig::from_json(

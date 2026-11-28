@@ -18,11 +18,21 @@ categories = ["database"]
 # a plain Rust database library.
 default = ["sqlite"]
 sqlite = ["dep:neotales-dbapi-sqlite"]
+postgres = ["dep:sqlx", "sqlx/postgres", "dep:futures-util", "dep:tokio"]
+mysql = ["dep:sqlx", "sqlx/mysql", "dep:futures-util", "dep:tokio"]
+mariadb = ["mysql"]
+mssql = ["dep:tiberius", "dep:tokio-util", "dep:futures-util", "dep:tokio"]
+all-drivers = ["sqlite", "postgres", "mysql", "mariadb", "mssql"]
 
 [dependencies]
 neotales-dbapi.workspace = true
 serde_json.workspace = true
 neotales-dbapi-sqlite = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+sqlx = { workspace = true, optional = true }
+tiberius = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

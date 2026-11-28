@@ -1,12 +1,13 @@
-//! Async SQLite and driver-neutral database ops for `vael:db` on V8.
+//! Async SQLite and multi-driver database ops for `vael:db` on V8.
 //!
 //! All strict JSON configuration parsing, portable `@name`/`?` placeholder
-//! compilation, SQLite pooling, transaction management, and error redaction
-//! live in the engine-neutral [`vaeljs_dbapi`] crate. This module validates V8
-//! values, manages per-isolate database and transaction handles in
-//! `OpState.resource_table`, converts [`vaeljs_dbapi::Params`] and
-//! [`neotales_dbapi::Row`] values, and builds null-prototype result objects for
-//! [`crate::builtins`].
+//! compilation, connection pooling (SQLite by default, with PostgreSQL,
+//! MySQL/MariaDB, and Microsoft SQL Server behind opt-in Cargo features),
+//! transaction management, and error redaction live in the engine-neutral
+//! [`vaeljs_dbapi`] crate. This module validates V8 values, manages per-isolate
+//! database and transaction handles in `OpState.resource_table`, converts
+//! [`vaeljs_dbapi::Params`] and [`neotales_dbapi::Row`] values, and builds
+//! null-prototype result objects for [`crate::builtins`].
 
 use std::borrow::Cow;
 use std::cell::RefCell;
