@@ -14,7 +14,65 @@ use crate::error::{NodeCoreError, NodeCoreErrorCode, map_io_error};
 ///
 /// Evaluated once per runtime context in both `vaeljs-core` (V8) and
 /// `vaeljs-lite-core` (QuickJS) when `node-compat` is enabled. Installs nothing
-/// onto `globalThis` or `Vael`.
+/// onto the global object.
+///
+/// # Tier 2 Host Callbacks
+///
+/// In addition to the Tier 1 `host.*` callbacks, runtimes wire the following
+/// callbacks for the 14 Tier 2 `node:*` modules:
+///
+/// ## Shared (V8 & Lite)
+/// - `host.ttyIsatty(fd: number) -> boolean`: Delegates to [`crate::tty::isatty`].
+///
+/// ## V8-Only Optional TTY & Async Hooks
+/// - `host.ttyWindowSize?(fd: number) -> [number, number] | null`: Terminal `(columns, rows)`.
+/// - `host.ttySetRawMode?(fd: number, raw: boolean) -> void`: Configures raw terminal mode.
+/// - `host.asyncContextHook?(hooks: { capture: () => any, restore: (state: any) => any }) -> void`:
+///   Optional native V8 Promise/continuation context hook; when omitted, `node:async_hooks`
+///   falls back to `Promise.prototype.then`, `process.nextTick`, and `node:timers` wrapping.
+///
+/// ## V8-Only Net (`node:net`)
+/// - `host.netIsIP(input: string) -> number`: Delegates to [`crate::net::is_ip`] (`0 | 4 | 6`).
+/// - `host.netIpInSubnet(ip: string, net: string, prefix: number) -> boolean`: Delegates to [`crate::net::ip_in_subnet`].
+/// - `host.netIpInRange(ip: string, start: string, end: string) -> boolean`: Delegates to [`crate::net::ip_in_range`].
+/// - `host.netTcpConnect(host: string, port: number, options?: object) -> Promise<number>`: Opens TCP socket, returning `socketId`.
+/// - `host.netUnixConnect(path: string) -> Promise<number>`: Opens Unix domain socket, returning `socketId`.
+/// - `host.netSocketRead(socketId: number) -> Promise<Uint8Array | null>`: Reads next chunk or `null` on EOF.
+/// - `host.netSocketWrite(socketId: number, data: Uint8Array) -> Promise<number>`: Writes bytes, returning count written.
+/// - `host.netSocketEnd(socketId: number) -> Promise<void>`: Half-closes the write half of the socket.
+/// - `host.netSocketDestroy(socketId: number) -> void`: Immediately closes/aborts the socket.
+/// - `host.netSocketSetNoDelay(socketId: number, noDelay: boolean) -> void`: Toggles `TCP_NODELAY`.
+/// - `host.netSocketSetKeepAlive(socketId: number, enable: boolean, initialDelayMs: number) -> void`: Configures TCP keepalive.
+/// - `host.netSocketAddress(socketId: number) -> { localAddress?, localPort?, localFamily?, remoteAddress?, remotePort?, remoteFamily? }`.
+/// - `host.netSocketRef?(socketId: number) -> void` / `host.netSocketUnref?(socketId: number) -> void`.
+/// - `host.netTcpListen(host: string, port: number, backlog: number, options?: { ipv6Only?: boolean }) -> Promise<number>`: Binds TCP listener, returning `serverId`.
+/// - `host.netUnixListen(path: string, backlog: number) -> Promise<number>`: Binds Unix domain listener, returning `serverId`.
+/// - `host.netServerAccept(serverId: number) -> Promise<number | null>`: Accepts next connection `socketId`, or `null` when closed.
+/// - `host.netServerClose(serverId: number) -> void`: Closes listener and unblocks pending accept.
+/// - `host.netServerAddress(serverId: number) -> { address: string, family: string, port: number } | string | null`.
+/// - `host.netServerRef?(serverId: number) -> void` / `host.netServerUnref?(serverId: number) -> void`.
+///
+/// ## V8-Only TLS (`node:tls`)
+/// - `host.tlsRootCertificates() -> string[]`: PEM-encoded trusted root CAs.
+/// - `host.tlsConnect(host: string, port: number, options: object) -> Promise<number>`: Establishes TLS connection, returning `tlsId`.
+/// - `host.tlsUpgrade?(socketId: number, options: object) -> Promise<number>`: Optional TLS upgrade over existing TCP `socketId`.
+/// - `host.tlsListen(host: string, port: number, backlog: number, options: object) -> Promise<number>`: Binds TLS listener, returning `tlsServerId`.
+/// - `host.tlsAccept(tlsServerId: number) -> Promise<number | null>`: Accepts TLS connection `tlsId`, or `null` when closed.
+/// - `host.tlsRead(tlsId: number) -> Promise<Uint8Array | null>`: Reads decrypted bytes or `null` on EOF.
+/// - `host.tlsWrite(tlsId: number, data: Uint8Array) -> Promise<number>`: Encrypts and writes bytes.
+/// - `host.tlsClose(tlsId: number) -> void`: Closes TLS session.
+/// - `host.tlsServerClose(tlsServerId: number) -> void`: Closes TLS listener.
+/// - `host.tlsGetPeerCertificate?(tlsId: number) -> object | null`: Returns peer certificate metadata.
+/// - `host.tlsGetAlpnProtocol?(tlsId: number) -> string | false`: Returns negotiated ALPN protocol.
+/// - `host.tlsGetProtocol?(tlsId: number) -> string | null`: Returns negotiated TLS version string.
+/// - `host.tlsSocketAddress?(tlsId: number) -> { localAddress?, localPort?, localFamily?, remoteAddress?, remotePort?, remoteFamily? }`.
+/// - `host.tlsServerAddress?(tlsServerId: number) -> { address: string, family: string, port: number } | null`.
+///
+/// ## V8-Only DNS (`node:dns` & `node:dns/promises`)
+/// - `host.dnsLookup(hostname: string, options: { family?: number, hints?: number, all?: boolean, order?: string }) -> Promise<Array<{ address: string, family: number }>>`: OS resolver lookup.
+/// - `host.dnsLookupService(address: string, port: number) -> Promise<{ hostname: string, service: string }>`: Reverse host/service lookup.
+/// - `host.dnsUdpQuery(hostname: string, rrtype: string, servers?: string[]) -> Promise<Array<any>>`: Wire DNS query backed by [`crate::net::build_dns_query`] and [`crate::net::parse_dns_response`].
+/// - `host.dnsGetServers?() -> string[]`: Optional host DNS server list.
 pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
     include_str!("node_compat.js"),
     "\n",
@@ -35,6 +93,30 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
     include_str!("js/assert.js"),
     "\n",
     include_str!("js/zlib.js"),
+    "\n",
+    include_str!("js/async_hooks.js"),
+    "\n",
+    include_str!("js/diagnostics_channel.js"),
+    "\n",
+    include_str!("js/perf_hooks.js"),
+    "\n",
+    include_str!("js/module.js"),
+    "\n",
+    include_str!("js/console.js"),
+    "\n",
+    include_str!("js/net.js"),
+    "\n",
+    include_str!("js/tty.js"),
+    "\n",
+    include_str!("js/tls.js"),
+    "\n",
+    include_str!("js/http.js"),
+    "\n",
+    include_str!("js/https.js"),
+    "\n",
+    include_str!("js/dns.js"),
+    "\n",
+    include_str!("js/readline.js"),
     "\n",
     r#"
     const result = {
@@ -60,6 +142,11 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
         "node:string_decoder": stringDecoderMod,
         "node:querystring": querystringMod,
         "node:zlib": zlibMod,
+        "node:diagnostics_channel": diagnosticsChannelMod,
+        "node:perf_hooks": perfHooksMod,
+        "node:tty": ttyMod,
+        "node:module": moduleMod,
+        "node:console": consoleMod,
     };
     if (hasFsPromises) {
         result["node:fs/promises"] = fsPromisesMod;
@@ -67,6 +154,17 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
     if (hasTimers) {
         result["node:timers"] = timersMod;
         result["node:timers/promises"] = timersPromisesMod;
+    }
+    if (isV8) {
+        result["node:net"] = netMod;
+        result["node:tls"] = tlsMod;
+        result["node:http"] = httpMod;
+        result["node:https"] = httpsMod;
+        result["node:dns"] = dnsMod;
+        result["node:dns/promises"] = dnsPromisesMod;
+        result["node:readline"] = readlineMod;
+        result["node:readline/promises"] = readlinePromisesMod;
+        result["node:async_hooks"] = asyncHooksMod;
     }
     return result;
 }
@@ -262,6 +360,233 @@ mod tests {
                 src.contains(&format!("\"{specifier}\"")),
                 "factory source missing {specifier}"
             );
+        }
+        for specifier in crate::canonical::SUPPORTED_LITE_NODE_MODULES {
+            assert!(
+                src.contains(&format!("\"{specifier}\"")),
+                "factory source missing Lite specifier {specifier}"
+            );
+        }
+    }
+
+    #[test]
+    fn node_compat_factory_source_contains_all_tier2_exports() {
+        let tier2_checks: &[(&str, &[&str])] = &[
+            (
+                include_str!("js/diagnostics_channel.js"),
+                &[
+                    "Channel",
+                    "TracingChannel",
+                    "channel",
+                    "hasSubscribers",
+                    "subscribe",
+                    "unsubscribe",
+                    "tracingChannel",
+                ],
+            ),
+            (
+                include_str!("js/perf_hooks.js"),
+                &[
+                    "PerformanceEntry",
+                    "PerformanceMark",
+                    "PerformanceMeasure",
+                    "PerformanceObserver",
+                    "constants",
+                    "performance",
+                    "monitorEventLoopDelay",
+                ],
+            ),
+            (
+                include_str!("js/tty.js"),
+                &["isatty", "ReadStream", "WriteStream"],
+            ),
+            (
+                include_str!("js/module.js"),
+                &[
+                    "builtinModules",
+                    "createRequire",
+                    "findPackageJSON",
+                    "isBuiltin",
+                    "syncBuiltinESMExports",
+                ],
+            ),
+            (
+                include_str!("js/console.js"),
+                &[
+                    "Console",
+                    "assert",
+                    "clear",
+                    "count",
+                    "countReset",
+                    "debug",
+                    "dir",
+                    "error",
+                    "group",
+                    "groupCollapsed",
+                    "groupEnd",
+                    "info",
+                    "log",
+                    "table",
+                    "time",
+                    "timeEnd",
+                    "timeLog",
+                    "trace",
+                    "warn",
+                ],
+            ),
+            (
+                include_str!("js/net.js"),
+                &[
+                    "BlockList",
+                    "Server",
+                    "Socket",
+                    "SocketAddress",
+                    "connect",
+                    "createConnection",
+                    "createServer",
+                    "getDefaultAutoSelectFamily",
+                    "getDefaultAutoSelectFamilyAttemptTimeout",
+                    "isIP",
+                    "isIPv4",
+                    "isIPv6",
+                    "setDefaultAutoSelectFamily",
+                    "setDefaultAutoSelectFamilyAttemptTimeout",
+                ],
+            ),
+            (
+                include_str!("js/tls.js"),
+                &[
+                    "DEFAULT_CIPHERS",
+                    "DEFAULT_ECDH_CURVE",
+                    "DEFAULT_MAX_VERSION",
+                    "DEFAULT_MIN_VERSION",
+                    "Server",
+                    "TLSSocket",
+                    "checkServerIdentity",
+                    "connect",
+                    "createSecureContext",
+                    "createServer",
+                    "getCiphers",
+                    "rootCertificates",
+                ],
+            ),
+            (
+                include_str!("js/http.js"),
+                &[
+                    "Agent",
+                    "ClientRequest",
+                    "IncomingMessage",
+                    "METHODS",
+                    "OutgoingMessage",
+                    "STATUS_CODES",
+                    "Server",
+                    "ServerResponse",
+                    "createServer",
+                    "get",
+                    "globalAgent",
+                    "maxHeaderSize",
+                    "request",
+                    "validateHeaderName",
+                    "validateHeaderValue",
+                ],
+            ),
+            (
+                include_str!("js/https.js"),
+                &[
+                    "Agent",
+                    "Server",
+                    "createServer",
+                    "get",
+                    "globalAgent",
+                    "request",
+                ],
+            ),
+            (
+                include_str!("js/dns.js"),
+                &[
+                    "ADDRCONFIG",
+                    "ALL",
+                    "BADFAMILY",
+                    "BADFLAGS",
+                    "BADHINTS",
+                    "BADNAME",
+                    "BADQUERY",
+                    "BADRESP",
+                    "BADSTR",
+                    "CANCELLED",
+                    "CONNREFUSED",
+                    "DESTRUCTION",
+                    "EOF",
+                    "FILE",
+                    "FORMERR",
+                    "LOADIPHLPAPI",
+                    "NODATA",
+                    "NOMEM",
+                    "NONAME",
+                    "NOTFOUND",
+                    "NOTIMP",
+                    "NOTINITIALIZED",
+                    "REFUSED",
+                    "Resolver",
+                    "SERVFAIL",
+                    "TIMEOUT",
+                    "V4MAPPED",
+                    "ADDRGETNETWORKPARAMS",
+                    "getDefaultResultOrder",
+                    "getServers",
+                    "lookup",
+                    "lookupService",
+                    "promises",
+                    "resolve",
+                    "resolve4",
+                    "resolve6",
+                    "resolveAny",
+                    "resolveCname",
+                    "resolveMx",
+                    "resolveNaptr",
+                    "resolveNs",
+                    "resolvePtr",
+                    "resolveSoa",
+                    "resolveSrv",
+                    "resolveTxt",
+                    "reverse",
+                    "setDefaultResultOrder",
+                    "setServers",
+                ],
+            ),
+            (
+                include_str!("js/readline.js"),
+                &[
+                    "Interface",
+                    "Readline",
+                    "clearLine",
+                    "clearScreenDown",
+                    "createInterface",
+                    "cursorTo",
+                    "emitKeypressEvents",
+                    "moveCursor",
+                    "promises",
+                ],
+            ),
+            (
+                include_str!("js/async_hooks.js"),
+                &[
+                    "AsyncLocalStorage",
+                    "AsyncResource",
+                    "executionAsyncId",
+                    "triggerAsyncId",
+                ],
+            ),
+        ];
+
+        for (src, symbols) in tier2_checks {
+            assert!(
+                !src.contains("globalThis"),
+                "Tier 2 JS must not reference globalThis"
+            );
+            for sym in *symbols {
+                assert!(src.contains(sym), "Tier 2 JS source missing export {sym}");
+            }
         }
     }
 }

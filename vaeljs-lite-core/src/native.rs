@@ -320,8 +320,7 @@ pub(super) fn throw_coded_error(
     feature = "vael-archive",
     feature = "vael-exec",
     feature = "vael-fetch",
-    feature = "vael-fs",
-    feature = "node-compat"
+    feature = "vael-fs"
 ))]
 pub(super) fn with_uint8_array_bytes<'js, T>(
     ctx: &Ctx<'js>,

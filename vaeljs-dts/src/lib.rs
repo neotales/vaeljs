@@ -10,12 +10,13 @@
 //! # Profiles
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
-//!   `console.{log,debug,info,warn,error}`, 32 `vael:*` built-in modules, and
-//!   25 `node:*` compatibility modules — 57 modules total).
+//!   `console.{log,debug,info,warn,error}`, 35 `vael:*` built-in modules — 32 default
+//!   plus 3 opt-in messaging modules — and 39 `node:*` compatibility modules — 74
+//!   modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   27 `vael:*` built-in modules, and 22 `node:*` compatibility modules —
-//!   49 modules total).
+//!   27 `vael:*` built-in modules, and 27 `node:*` compatibility modules —
+//!   54 modules total).
 //!
 //! # Example
 //!
@@ -45,12 +46,12 @@ use std::path::{Component, Path, PathBuf};
 #[non_exhaustive]
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
-    /// methods, 32 `vael:*` built-ins, and 25 `node:*` compatibility modules —
-    /// 57 modules total).
+    /// methods, 35 `vael:*` built-ins — 32 default + 3 opt-in messaging — and
+    /// 39 `node:*` compatibility modules — 74 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 27 `vael:*` built-ins, and 22
-    /// `node:*` compatibility modules — 49 modules total).
+    /// `console.{log,debug,info,warn,error}`, 27 `vael:*` built-ins, and 27
+    /// `node:*` compatibility modules — 54 modules total).
     Lite,
 }
 
@@ -181,12 +182,19 @@ impl DeclaredModuleExports {
     }
 }
 
+/// Opt-in `vael:*` messaging module specifiers included in [`Profile::V8`]
+/// declarations for IDE typing, which are only present at runtime when their
+/// corresponding Cargo feature (`vael-redis`, `vael-nats`, `vael-amqp`, or
+/// `vael-messaging`) is enabled.
+pub const OPTIONAL_V8_VAEL_MODULES: &[&str] = &["vael:redis", "vael:nats", "vael:amqp"];
+
 const V8_GLOBALS_DTS: &str = include_str!("../types/v8/globals.d.ts");
 const V8_INDEX_DTS: &str = include_str!("../types/v8/index.d.ts");
 const LITE_GLOBALS_DTS: &str = include_str!("../types/lite/globals.d.ts");
 const LITE_INDEX_DTS: &str = include_str!("../types/lite/index.d.ts");
 
 const VAEL_AGE_DTS: &str = include_str!("../types/vael/age.d.ts");
+const VAEL_AMQP_DTS: &str = include_str!("../types/vael/amqp.d.ts");
 const VAEL_ANSI_DTS: &str = include_str!("../types/vael/ansi.d.ts");
 const VAEL_ARCHIVE_DTS: &str = include_str!("../types/vael/archive.d.ts");
 const VAEL_ARCHIVE_LITE_DTS: &str = include_str!("../types/vael/archive.lite.d.ts");
@@ -210,9 +218,11 @@ const VAEL_FMT_STRIP_ANSI_CODE_DTS: &str = include_str!("../types/vael/fmt/strip
 const VAEL_FS_DTS: &str = include_str!("../types/vael/fs.d.ts");
 const VAEL_FS_ACL_DTS: &str = include_str!("../types/vael/fs/acl.d.ts");
 const VAEL_HTTP_DTS: &str = include_str!("../types/vael/http.d.ts");
+const VAEL_NATS_DTS: &str = include_str!("../types/vael/nats.d.ts");
 const VAEL_OS_DTS: &str = include_str!("../types/vael/os.d.ts");
 const VAEL_OS_DIRS_DTS: &str = include_str!("../types/vael/os/dirs.d.ts");
 const VAEL_PATH_DTS: &str = include_str!("../types/vael/path.d.ts");
+const VAEL_REDIS_DTS: &str = include_str!("../types/vael/redis.d.ts");
 const VAEL_SLICES_DTS: &str = include_str!("../types/vael/slices.d.ts");
 const VAEL_SSH_DTS: &str = include_str!("../types/vael/ssh.d.ts");
 const VAEL_STDIO_DTS: &str = include_str!("../types/vael/stdio.d.ts");
@@ -225,21 +235,34 @@ const VAEL_UUID_V7_DTS: &str = include_str!("../types/vael/uuid/v7.d.ts");
 
 const NODE_ASSERT_DTS: &str = include_str!("../types/node/assert.d.ts");
 const NODE_ASSERT_STRICT_DTS: &str = include_str!("../types/node/assert/strict.d.ts");
+const NODE_ASYNC_HOOKS_DTS: &str = include_str!("../types/node/async_hooks.d.ts");
 const NODE_BUFFER_DTS: &str = include_str!("../types/node/buffer.d.ts");
 const NODE_CHILD_PROCESS_DTS: &str = include_str!("../types/node/child_process.d.ts");
 const NODE_CHILD_PROCESS_LITE_DTS: &str = include_str!("../types/node/child_process-lite.d.ts");
+const NODE_CONSOLE_DTS: &str = include_str!("../types/node/console.d.ts");
 const NODE_CRYPTO_DTS: &str = include_str!("../types/node/crypto.d.ts");
 const NODE_CRYPTO_LITE_DTS: &str = include_str!("../types/node/crypto-lite.d.ts");
+const NODE_DIAGNOSTICS_CHANNEL_DTS: &str = include_str!("../types/node/diagnostics_channel.d.ts");
+const NODE_DNS_DTS: &str = include_str!("../types/node/dns.d.ts");
+const NODE_DNS_PROMISES_DTS: &str = include_str!("../types/node/dns/promises.d.ts");
 const NODE_EVENTS_DTS: &str = include_str!("../types/node/events.d.ts");
 const NODE_FS_DTS: &str = include_str!("../types/node/fs.d.ts");
 const NODE_FS_LITE_DTS: &str = include_str!("../types/node/fs-lite.d.ts");
 const NODE_FS_PROMISES_DTS: &str = include_str!("../types/node/fs-promises.d.ts");
+const NODE_HTTP_DTS: &str = include_str!("../types/node/http.d.ts");
+const NODE_HTTPS_DTS: &str = include_str!("../types/node/https.d.ts");
+const NODE_MODULE_DTS: &str = include_str!("../types/node/module.d.ts");
+const NODE_NET_DTS: &str = include_str!("../types/node/net.d.ts");
 const NODE_OS_DTS: &str = include_str!("../types/node/os.d.ts");
 const NODE_PATH_DTS: &str = include_str!("../types/node/path.d.ts");
 const NODE_PATH_POSIX_DTS: &str = include_str!("../types/node/path/posix.d.ts");
 const NODE_PATH_WIN32_DTS: &str = include_str!("../types/node/path/win32.d.ts");
+const NODE_PERF_HOOKS_DTS: &str = include_str!("../types/node/perf_hooks.d.ts");
+const NODE_PERF_HOOKS_LITE_DTS: &str = include_str!("../types/node/perf_hooks-lite.d.ts");
 const NODE_PROCESS_DTS: &str = include_str!("../types/node/process.d.ts");
 const NODE_QUERYSTRING_DTS: &str = include_str!("../types/node/querystring.d.ts");
+const NODE_READLINE_DTS: &str = include_str!("../types/node/readline.d.ts");
+const NODE_READLINE_PROMISES_DTS: &str = include_str!("../types/node/readline/promises.d.ts");
 const NODE_STREAM_DTS: &str = include_str!("../types/node/stream.d.ts");
 const NODE_STREAM_CONSUMERS_DTS: &str = include_str!("../types/node/stream/consumers.d.ts");
 const NODE_STREAM_PROMISES_DTS: &str = include_str!("../types/node/stream/promises.d.ts");
@@ -247,6 +270,9 @@ const NODE_STREAM_WEB_DTS: &str = include_str!("../types/node/stream/web.d.ts");
 const NODE_STRING_DECODER_DTS: &str = include_str!("../types/node/string_decoder.d.ts");
 const NODE_TIMERS_DTS: &str = include_str!("../types/node/timers.d.ts");
 const NODE_TIMERS_PROMISES_DTS: &str = include_str!("../types/node/timers/promises.d.ts");
+const NODE_TLS_DTS: &str = include_str!("../types/node/tls.d.ts");
+const NODE_TTY_DTS: &str = include_str!("../types/node/tty.d.ts");
+const NODE_TTY_LITE_DTS: &str = include_str!("../types/node/tty-lite.d.ts");
 const NODE_URL_DTS: &str = include_str!("../types/node/url.d.ts");
 const NODE_UTIL_DTS: &str = include_str!("../types/node/util.d.ts");
 const NODE_UTIL_TYPES_DTS: &str = include_str!("../types/node/util/types.d.ts");
@@ -268,6 +294,11 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/age.d.ts",
         specifier: Some("vael:age"),
         content: VAEL_AGE_DTS,
+    },
+    DtsFile {
+        path: "vael/amqp.d.ts",
+        specifier: Some("vael:amqp"),
+        content: VAEL_AMQP_DTS,
     },
     DtsFile {
         path: "vael/ansi.d.ts",
@@ -365,6 +396,11 @@ const V8_FILES: &[DtsFile] = &[
         content: VAEL_HTTP_DTS,
     },
     DtsFile {
+        path: "vael/nats.d.ts",
+        specifier: Some("vael:nats"),
+        content: VAEL_NATS_DTS,
+    },
+    DtsFile {
         path: "vael/os.d.ts",
         specifier: Some("vael:os"),
         content: VAEL_OS_DTS,
@@ -378,6 +414,11 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/path.d.ts",
         specifier: Some("vael:path"),
         content: VAEL_PATH_DTS,
+    },
+    DtsFile {
+        path: "vael/redis.d.ts",
+        specifier: Some("vael:redis"),
+        content: VAEL_REDIS_DTS,
     },
     DtsFile {
         path: "vael/slices.d.ts",
@@ -435,6 +476,11 @@ const V8_FILES: &[DtsFile] = &[
         content: NODE_ASSERT_STRICT_DTS,
     },
     DtsFile {
+        path: "node/async_hooks.d.ts",
+        specifier: Some("node:async_hooks"),
+        content: NODE_ASYNC_HOOKS_DTS,
+    },
+    DtsFile {
         path: "node/buffer.d.ts",
         specifier: Some("node:buffer"),
         content: NODE_BUFFER_DTS,
@@ -445,9 +491,29 @@ const V8_FILES: &[DtsFile] = &[
         content: NODE_CHILD_PROCESS_DTS,
     },
     DtsFile {
+        path: "node/console.d.ts",
+        specifier: Some("node:console"),
+        content: NODE_CONSOLE_DTS,
+    },
+    DtsFile {
         path: "node/crypto.d.ts",
         specifier: Some("node:crypto"),
         content: NODE_CRYPTO_DTS,
+    },
+    DtsFile {
+        path: "node/diagnostics_channel.d.ts",
+        specifier: Some("node:diagnostics_channel"),
+        content: NODE_DIAGNOSTICS_CHANNEL_DTS,
+    },
+    DtsFile {
+        path: "node/dns.d.ts",
+        specifier: Some("node:dns"),
+        content: NODE_DNS_DTS,
+    },
+    DtsFile {
+        path: "node/dns/promises.d.ts",
+        specifier: Some("node:dns/promises"),
+        content: NODE_DNS_PROMISES_DTS,
     },
     DtsFile {
         path: "node/events.d.ts",
@@ -463,6 +529,26 @@ const V8_FILES: &[DtsFile] = &[
         path: "node/fs-promises.d.ts",
         specifier: Some("node:fs/promises"),
         content: NODE_FS_PROMISES_DTS,
+    },
+    DtsFile {
+        path: "node/http.d.ts",
+        specifier: Some("node:http"),
+        content: NODE_HTTP_DTS,
+    },
+    DtsFile {
+        path: "node/https.d.ts",
+        specifier: Some("node:https"),
+        content: NODE_HTTPS_DTS,
+    },
+    DtsFile {
+        path: "node/module.d.ts",
+        specifier: Some("node:module"),
+        content: NODE_MODULE_DTS,
+    },
+    DtsFile {
+        path: "node/net.d.ts",
+        specifier: Some("node:net"),
+        content: NODE_NET_DTS,
     },
     DtsFile {
         path: "node/os.d.ts",
@@ -485,6 +571,11 @@ const V8_FILES: &[DtsFile] = &[
         content: NODE_PATH_WIN32_DTS,
     },
     DtsFile {
+        path: "node/perf_hooks.d.ts",
+        specifier: Some("node:perf_hooks"),
+        content: NODE_PERF_HOOKS_DTS,
+    },
+    DtsFile {
         path: "node/process.d.ts",
         specifier: Some("node:process"),
         content: NODE_PROCESS_DTS,
@@ -493,6 +584,16 @@ const V8_FILES: &[DtsFile] = &[
         path: "node/querystring.d.ts",
         specifier: Some("node:querystring"),
         content: NODE_QUERYSTRING_DTS,
+    },
+    DtsFile {
+        path: "node/readline.d.ts",
+        specifier: Some("node:readline"),
+        content: NODE_READLINE_DTS,
+    },
+    DtsFile {
+        path: "node/readline/promises.d.ts",
+        specifier: Some("node:readline/promises"),
+        content: NODE_READLINE_PROMISES_DTS,
     },
     DtsFile {
         path: "node/stream.d.ts",
@@ -528,6 +629,16 @@ const V8_FILES: &[DtsFile] = &[
         path: "node/timers/promises.d.ts",
         specifier: Some("node:timers/promises"),
         content: NODE_TIMERS_PROMISES_DTS,
+    },
+    DtsFile {
+        path: "node/tls.d.ts",
+        specifier: Some("node:tls"),
+        content: NODE_TLS_DTS,
+    },
+    DtsFile {
+        path: "node/tty.d.ts",
+        specifier: Some("node:tty"),
+        content: NODE_TTY_DTS,
     },
     DtsFile {
         path: "node/url.d.ts",
@@ -718,9 +829,19 @@ const LITE_FILES: &[DtsFile] = &[
         content: NODE_CHILD_PROCESS_LITE_DTS,
     },
     DtsFile {
+        path: "node/console.d.ts",
+        specifier: Some("node:console"),
+        content: NODE_CONSOLE_DTS,
+    },
+    DtsFile {
         path: "node/crypto.d.ts",
         specifier: Some("node:crypto"),
         content: NODE_CRYPTO_LITE_DTS,
+    },
+    DtsFile {
+        path: "node/diagnostics_channel.d.ts",
+        specifier: Some("node:diagnostics_channel"),
+        content: NODE_DIAGNOSTICS_CHANNEL_DTS,
     },
     DtsFile {
         path: "node/events.d.ts",
@@ -731,6 +852,11 @@ const LITE_FILES: &[DtsFile] = &[
         path: "node/fs.d.ts",
         specifier: Some("node:fs"),
         content: NODE_FS_LITE_DTS,
+    },
+    DtsFile {
+        path: "node/module.d.ts",
+        specifier: Some("node:module"),
+        content: NODE_MODULE_DTS,
     },
     DtsFile {
         path: "node/os.d.ts",
@@ -751,6 +877,11 @@ const LITE_FILES: &[DtsFile] = &[
         path: "node/path/win32.d.ts",
         specifier: Some("node:path/win32"),
         content: NODE_PATH_WIN32_DTS,
+    },
+    DtsFile {
+        path: "node/perf_hooks.d.ts",
+        specifier: Some("node:perf_hooks"),
+        content: NODE_PERF_HOOKS_LITE_DTS,
     },
     DtsFile {
         path: "node/process.d.ts",
@@ -788,6 +919,11 @@ const LITE_FILES: &[DtsFile] = &[
         content: NODE_STRING_DECODER_DTS,
     },
     DtsFile {
+        path: "node/tty.d.ts",
+        specifier: Some("node:tty"),
+        content: NODE_TTY_LITE_DTS,
+    },
+    DtsFile {
         path: "node/url.d.ts",
         specifier: Some("node:url"),
         content: NODE_URL_DTS,
@@ -817,6 +953,12 @@ const AGE_EXPORTS: ModuleExports = ModuleExports {
         "encrypt",
         "decrypt",
     ],
+    has_default: false,
+};
+
+const AMQP_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:amqp",
+    exports: &["AmqpError", "connect"],
     has_default: false,
 };
 
@@ -1272,6 +1414,12 @@ const HTTP_EXPORTS: ModuleExports = ModuleExports {
     has_default: false,
 };
 
+const NATS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:nats",
+    exports: &["NatsError", "connect"],
+    has_default: false,
+};
+
 const OS_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:os",
     exports: &["platform", "arch", "release"],
@@ -1320,6 +1468,12 @@ const PATH_EXPORTS: ModuleExports = ModuleExports {
         "DELIMITER",
         "SEPARATOR_PATTERN",
     ],
+    has_default: false,
+};
+
+const REDIS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:redis",
+    exports: &["RedisError", "connect"],
     has_default: false,
 };
 
@@ -1453,6 +1607,17 @@ const NODE_ASSERT_STRICT_EXPORTS: ModuleExports = ModuleExports {
     has_default: true,
 };
 
+const NODE_ASYNC_HOOKS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:async_hooks",
+    exports: &[
+        "AsyncLocalStorage",
+        "AsyncResource",
+        "executionAsyncId",
+        "triggerAsyncId",
+    ],
+    has_default: true,
+};
+
 const NODE_BUFFER_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:buffer",
     exports: &[
@@ -1476,6 +1641,32 @@ const NODE_CHILD_PROCESS_EXPORTS: ModuleExports = ModuleExports {
 const NODE_CHILD_PROCESS_LITE_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:child_process",
     exports: &["spawnSync", "execFileSync"],
+    has_default: true,
+};
+
+const NODE_CONSOLE_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:console",
+    exports: &[
+        "Console",
+        "assert",
+        "clear",
+        "count",
+        "countReset",
+        "debug",
+        "dir",
+        "error",
+        "group",
+        "groupCollapsed",
+        "groupEnd",
+        "info",
+        "log",
+        "table",
+        "time",
+        "timeEnd",
+        "timeLog",
+        "trace",
+        "warn",
+    ],
     has_default: true,
 };
 
@@ -1525,6 +1716,130 @@ const NODE_CRYPTO_LITE_EXPORTS: ModuleExports = ModuleExports {
         "getHashes",
         "webcrypto",
         "constants",
+    ],
+    has_default: true,
+};
+
+const NODE_DIAGNOSTICS_CHANNEL_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:diagnostics_channel",
+    exports: &[
+        "Channel",
+        "TracingChannel",
+        "channel",
+        "hasSubscribers",
+        "subscribe",
+        "unsubscribe",
+        "tracingChannel",
+    ],
+    has_default: true,
+};
+
+const NODE_DNS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:dns",
+    exports: &[
+        "Resolver",
+        "ADDRCONFIG",
+        "ALL",
+        "V4MAPPED",
+        "BADFAMILY",
+        "BADFLAGS",
+        "BADHINTS",
+        "BADNAME",
+        "BADQUERY",
+        "BADRESP",
+        "BADSTR",
+        "CANCELLED",
+        "CONNREFUSED",
+        "DESTRUCTION",
+        "EOF",
+        "FILE",
+        "FORMERR",
+        "LOADIPHLPAPI",
+        "NODATA",
+        "NOMEM",
+        "NONAME",
+        "NOTFOUND",
+        "NOTIMP",
+        "NOTINITIALIZED",
+        "REFUSED",
+        "SERVFAIL",
+        "TIMEOUT",
+        "ADDRGETNETWORKPARAMS",
+        "getDefaultResultOrder",
+        "setDefaultResultOrder",
+        "getServers",
+        "setServers",
+        "lookup",
+        "lookupService",
+        "resolve",
+        "resolve4",
+        "resolve6",
+        "resolveAny",
+        "resolveCname",
+        "resolveMx",
+        "resolveNaptr",
+        "resolveNs",
+        "resolvePtr",
+        "resolveSoa",
+        "resolveSrv",
+        "resolveTxt",
+        "reverse",
+        "promises",
+    ],
+    has_default: true,
+};
+
+const NODE_DNS_PROMISES_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:dns/promises",
+    exports: &[
+        "Resolver",
+        "ADDRCONFIG",
+        "ALL",
+        "V4MAPPED",
+        "BADFAMILY",
+        "BADFLAGS",
+        "BADHINTS",
+        "BADNAME",
+        "BADQUERY",
+        "BADRESP",
+        "BADSTR",
+        "CANCELLED",
+        "CONNREFUSED",
+        "DESTRUCTION",
+        "EOF",
+        "FILE",
+        "FORMERR",
+        "LOADIPHLPAPI",
+        "NODATA",
+        "NOMEM",
+        "NONAME",
+        "NOTFOUND",
+        "NOTIMP",
+        "NOTINITIALIZED",
+        "REFUSED",
+        "SERVFAIL",
+        "TIMEOUT",
+        "ADDRGETNETWORKPARAMS",
+        "getDefaultResultOrder",
+        "setDefaultResultOrder",
+        "getServers",
+        "setServers",
+        "lookup",
+        "lookupService",
+        "resolve",
+        "resolve4",
+        "resolve6",
+        "resolveAny",
+        "resolveCname",
+        "resolveMx",
+        "resolveNaptr",
+        "resolveNs",
+        "resolvePtr",
+        "resolveSoa",
+        "resolveSrv",
+        "resolveTxt",
+        "reverse",
+        "promises",
     ],
     has_default: true,
 };
@@ -1650,6 +1965,74 @@ const NODE_FS_PROMISES_EXPORTS: ModuleExports = ModuleExports {
     has_default: true,
 };
 
+const NODE_HTTP_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:http",
+    exports: &[
+        "Agent",
+        "IncomingMessage",
+        "OutgoingMessage",
+        "ServerResponse",
+        "ClientRequest",
+        "Server",
+        "METHODS",
+        "STATUS_CODES",
+        "globalAgent",
+        "maxHeaderSize",
+        "createServer",
+        "request",
+        "get",
+        "validateHeaderName",
+        "validateHeaderValue",
+    ],
+    has_default: true,
+};
+
+const NODE_HTTPS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:https",
+    exports: &[
+        "Agent",
+        "Server",
+        "globalAgent",
+        "createServer",
+        "request",
+        "get",
+    ],
+    has_default: true,
+};
+
+const NODE_MODULE_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:module",
+    exports: &[
+        "builtinModules",
+        "createRequire",
+        "findPackageJSON",
+        "isBuiltin",
+        "syncBuiltinESMExports",
+    ],
+    has_default: true,
+};
+
+const NODE_NET_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:net",
+    exports: &[
+        "SocketAddress",
+        "BlockList",
+        "Socket",
+        "Server",
+        "createServer",
+        "createConnection",
+        "connect",
+        "isIP",
+        "isIPv4",
+        "isIPv6",
+        "getDefaultAutoSelectFamily",
+        "setDefaultAutoSelectFamily",
+        "getDefaultAutoSelectFamilyAttemptTimeout",
+        "setDefaultAutoSelectFamilyAttemptTimeout",
+    ],
+    has_default: true,
+};
+
 const NODE_OS_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:os",
     exports: &[
@@ -1740,6 +2123,33 @@ const NODE_PATH_WIN32_EXPORTS: ModuleExports = ModuleExports {
     has_default: true,
 };
 
+const NODE_PERF_HOOKS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:perf_hooks",
+    exports: &[
+        "PerformanceEntry",
+        "PerformanceMark",
+        "PerformanceMeasure",
+        "PerformanceObserver",
+        "constants",
+        "performance",
+        "monitorEventLoopDelay",
+    ],
+    has_default: true,
+};
+
+const NODE_PERF_HOOKS_LITE_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:perf_hooks",
+    exports: &[
+        "PerformanceEntry",
+        "PerformanceMark",
+        "PerformanceMeasure",
+        "PerformanceObserver",
+        "constants",
+        "performance",
+    ],
+    has_default: true,
+};
+
 const NODE_PROCESS_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:process",
     exports: &[
@@ -1786,6 +2196,27 @@ const NODE_QUERYSTRING_EXPORTS: ModuleExports = ModuleExports {
         "decode",
         "encode",
     ],
+    has_default: true,
+};
+
+const NODE_READLINE_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:readline",
+    exports: &[
+        "Interface",
+        "clearLine",
+        "clearScreenDown",
+        "createInterface",
+        "cursorTo",
+        "emitKeypressEvents",
+        "moveCursor",
+        "promises",
+    ],
+    has_default: true,
+};
+
+const NODE_READLINE_PROMISES_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:readline/promises",
+    exports: &["Interface", "Readline", "createInterface"],
     has_default: true,
 };
 
@@ -1863,6 +2294,37 @@ const NODE_TIMERS_EXPORTS: ModuleExports = ModuleExports {
 const NODE_TIMERS_PROMISES_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:timers/promises",
     exports: &["setTimeout", "setInterval", "setImmediate", "scheduler"],
+    has_default: true,
+};
+
+const NODE_TLS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:tls",
+    exports: &[
+        "TLSSocket",
+        "Server",
+        "DEFAULT_CIPHERS",
+        "DEFAULT_ECDH_CURVE",
+        "DEFAULT_MAX_VERSION",
+        "DEFAULT_MIN_VERSION",
+        "rootCertificates",
+        "checkServerIdentity",
+        "connect",
+        "createSecureContext",
+        "createServer",
+        "getCiphers",
+    ],
+    has_default: true,
+};
+
+const NODE_TTY_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:tty",
+    exports: &["ReadStream", "WriteStream", "isatty"],
+    has_default: true,
+};
+
+const NODE_TTY_LITE_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:tty",
+    exports: &["isatty"],
     has_default: true,
 };
 
@@ -1988,6 +2450,7 @@ const NODE_ZLIB_LITE_EXPORTS: ModuleExports = ModuleExports {
 
 const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     AGE_EXPORTS,
+    AMQP_EXPORTS,
     ANSI_EXPORTS,
     ARCHIVE_EXPORTS,
     ASSERT_EXPORTS,
@@ -2007,9 +2470,11 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     FS_EXPORTS,
     FS_ACL_EXPORTS,
     HTTP_EXPORTS,
+    NATS_EXPORTS,
     OS_EXPORTS,
     OS_DIRS_EXPORTS,
     PATH_EXPORTS,
+    REDIS_EXPORTS,
     SLICES_EXPORTS,
     SSH_EXPORTS,
     STDIO_EXPORTS,
@@ -2021,18 +2486,30 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     UUID_V7_EXPORTS,
     NODE_ASSERT_EXPORTS,
     NODE_ASSERT_STRICT_EXPORTS,
+    NODE_ASYNC_HOOKS_EXPORTS,
     NODE_BUFFER_EXPORTS,
     NODE_CHILD_PROCESS_EXPORTS,
+    NODE_CONSOLE_EXPORTS,
     NODE_CRYPTO_EXPORTS,
+    NODE_DIAGNOSTICS_CHANNEL_EXPORTS,
+    NODE_DNS_EXPORTS,
+    NODE_DNS_PROMISES_EXPORTS,
     NODE_EVENTS_EXPORTS,
     NODE_FS_EXPORTS,
     NODE_FS_PROMISES_EXPORTS,
+    NODE_HTTP_EXPORTS,
+    NODE_HTTPS_EXPORTS,
+    NODE_MODULE_EXPORTS,
+    NODE_NET_EXPORTS,
     NODE_OS_EXPORTS,
     NODE_PATH_EXPORTS,
     NODE_PATH_POSIX_EXPORTS,
     NODE_PATH_WIN32_EXPORTS,
+    NODE_PERF_HOOKS_EXPORTS,
     NODE_PROCESS_EXPORTS,
     NODE_QUERYSTRING_EXPORTS,
+    NODE_READLINE_EXPORTS,
+    NODE_READLINE_PROMISES_EXPORTS,
     NODE_STREAM_EXPORTS,
     NODE_STREAM_CONSUMERS_EXPORTS,
     NODE_STREAM_PROMISES_EXPORTS,
@@ -2040,6 +2517,8 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_STRING_DECODER_EXPORTS,
     NODE_TIMERS_EXPORTS,
     NODE_TIMERS_PROMISES_EXPORTS,
+    NODE_TLS_EXPORTS,
+    NODE_TTY_EXPORTS,
     NODE_URL_EXPORTS,
     NODE_UTIL_EXPORTS,
     NODE_UTIL_TYPES_EXPORTS,
@@ -2078,13 +2557,17 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_ASSERT_STRICT_EXPORTS,
     NODE_BUFFER_EXPORTS,
     NODE_CHILD_PROCESS_LITE_EXPORTS,
+    NODE_CONSOLE_EXPORTS,
     NODE_CRYPTO_LITE_EXPORTS,
+    NODE_DIAGNOSTICS_CHANNEL_EXPORTS,
     NODE_EVENTS_EXPORTS,
     NODE_FS_LITE_EXPORTS,
+    NODE_MODULE_EXPORTS,
     NODE_OS_EXPORTS,
     NODE_PATH_EXPORTS,
     NODE_PATH_POSIX_EXPORTS,
     NODE_PATH_WIN32_EXPORTS,
+    NODE_PERF_HOOKS_LITE_EXPORTS,
     NODE_PROCESS_EXPORTS,
     NODE_QUERYSTRING_EXPORTS,
     NODE_STREAM_EXPORTS,
@@ -2092,6 +2575,7 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_STREAM_PROMISES_EXPORTS,
     NODE_STREAM_WEB_EXPORTS,
     NODE_STRING_DECODER_EXPORTS,
+    NODE_TTY_LITE_EXPORTS,
     NODE_URL_EXPORTS,
     NODE_UTIL_EXPORTS,
     NODE_UTIL_TYPES_EXPORTS,

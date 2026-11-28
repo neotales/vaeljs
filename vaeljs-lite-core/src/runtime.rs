@@ -981,6 +981,9 @@ impl Runtime {
         })?;
         context
             .with(|ctx| -> rquickjs::Result<()> {
+                // QuickJS-NG's `Context::full` installs `globalThis.performance`,
+                // which must remain absent on `globalThis` (use `node:perf_hooks`).
+                let _ = ctx.globals().remove("performance");
                 #[cfg(feature = "vael-console")]
                 {
                     let console_obj = Object::new(ctx.clone())?;

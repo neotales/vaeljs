@@ -1,0 +1,136 @@
+/**
+ * Node-compatible module metadata and CommonJS loader helpers (`node:module`).
+ *
+ * Available in both `vjs` and `vjs-lite` runtimes. Enabled by default unless
+ * `--no-node-compat` is passed.
+ *
+ * @example
+ * ```ts
+ * import { builtinModules, createRequire, isBuiltin } from "node:module";
+ *
+ * console.log(isBuiltin("node:fs"));
+ * console.log(builtinModules.includes("fs"));
+ * const cjsLoader = createRequire(import.meta.url);
+ * console.log(typeof cjsLoader.resolve);
+ * ```
+ *
+ * @since 0.0.0-alpha.2
+ */
+declare module "node:module" {
+  /**
+   * Resolution function attached as `.resolve` on the loader returned by `createRequire()`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface RequireResolve {
+    /**
+     * Resolve a module specifier relative to the base path of `createRequire()`.
+     *
+     * @param request Module specifier or relative path.
+     * @param options Optional search path overrides.
+     * @returns Resolved filesystem path or built-in specifier.
+     * @since 0.0.0-alpha.2
+     */
+    (request: string, options?: { paths?: string[] }): string;
+
+    /**
+     * Return candidate search directories for resolving `request`, or `null`
+     * when `request` is a core module.
+     *
+     * @param request Module specifier.
+     * @returns Array of lookup paths, or `null`.
+     * @since 0.0.0-alpha.2
+     */
+    paths(request: string): string[] | null;
+  }
+
+  /**
+   * CommonJS module loader returned by `createRequire()`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface NodeRequire {
+    /**
+     * Synchronously load a CommonJS module, JSON file, or built-in module.
+     *
+     * @param id Module specifier or path.
+     * @returns Exported module value.
+     * @since 0.0.0-alpha.2
+     */
+    (id: string): any;
+    /** Module path resolver. @since 0.0.0-alpha.2 */
+    resolve: RequireResolve;
+    /** Cached module records keyed by resolved filename. @since 0.0.0-alpha.2 */
+    readonly cache: Record<string, unknown>;
+    /** Deprecated extension handlers map. @since 0.0.0-alpha.2 */
+    readonly extensions: Record<string, unknown>;
+    /** Entry-point module metadata, if available. @since 0.0.0-alpha.2 */
+    readonly main: unknown;
+  }
+
+  /**
+   * List of bare Node built-in module names supported by this runtime.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export const builtinModules: readonly string[];
+
+  /**
+   * Construct a CommonJS loader function bound to `filename`.
+   *
+   * @param filename File path or `file://` URL used as the resolution anchor.
+   * @returns A `NodeRequire` loader function with `.resolve` and `.cache`.
+   * @since 0.0.0-alpha.2
+   */
+  export function createRequire(filename: string | URL): NodeRequire;
+
+  /**
+   * Locate the nearest `package.json` file starting from `specifier`.
+   *
+   * @param specifier Starting file path, directory path, or `file://` URL.
+   * @param base Optional base path or URL when `specifier` is a package name.
+   * @returns Path to the nearest `package.json`, or `undefined` if none is found.
+   * @since 0.0.0-alpha.2
+   */
+  export function findPackageJSON(specifier: string | URL, base?: string | URL): string | undefined;
+
+  /**
+   * Return `true` if `moduleName` names a built-in module (with or without `"node:"`).
+   *
+   * @param moduleName Module specifier to test.
+   * @returns `true` if built-in, otherwise `false`.
+   * @since 0.0.0-alpha.2
+   */
+  export function isBuiltin(moduleName: string): boolean;
+
+  /**
+   * Synchronize live bindings between ESM and CommonJS views of built-in modules.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export function syncBuiltinESMExports(): void;
+
+  /**
+   * Default export mirroring `node:module` named exports.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  const _default: {
+    /** Built-in module name list. @since 0.0.0-alpha.2 */
+    readonly builtinModules: readonly string[];
+    /** Create a CommonJS loader anchored at `filename`. @since 0.0.0-alpha.2 */
+    createRequire: typeof createRequire;
+    /** Locate the nearest `package.json`. @since 0.0.0-alpha.2 */
+    findPackageJSON: typeof findPackageJSON;
+    /** Test whether a specifier refers to a built-in module. @since 0.0.0-alpha.2 */
+    isBuiltin: typeof isBuiltin;
+    /** Sync ESM/CJS built-in exports. @since 0.0.0-alpha.2 */
+    syncBuiltinESMExports: typeof syncBuiltinESMExports;
+  };
+  /**
+   * Default export object providing the `node:module` API.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export default _default;
+}
