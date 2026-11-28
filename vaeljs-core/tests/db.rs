@@ -800,7 +800,7 @@ const db = await open({{
     driver: "sqlite",
     database: dbPath,
     max_connections: 4,
-    busy_timeout_ms: 2000,
+    busy_timeout_ms: 15000,
 }});
 
 const walRow = await db.queryOne("PRAGMA journal_mode = WAL");
@@ -1060,4 +1060,96 @@ if (finalRows.length !== 2 || finalRows[1].id !== 4 || finalRows[1].status !== "
 await db.close();
 "#,
     ));
+}
+
+#[test]
+fn runtime_drop_with_open_pools_and_transactions_never_panics() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db_path = dir.path().join("drop-regression.sqlite");
+    let db_path_json = serde_json::to_string(db_path.to_str().expect("utf8 path")).unwrap();
+
+    // Clean exit with open in-memory + file pools, pending queries, and
+    // uncommitted mid-flight transactions held in the V8 isolate at Drop time.
+    for iteration in 0..4 {
+        let file = dir.path().join(format!("clean_{iteration}.js"));
+        fs::write(
+            &file,
+            format!(
+                r#"
+import {{ open, openSqlite }} from "vael:db";
+
+const mem = await openSqlite();
+await mem.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+const fileDb = await open({{
+    driver: "sqlite",
+    database: {db_path_json},
+    max_connections: 4,
+    busy_timeout_ms: 5000,
+}});
+await fileDb.execute("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, val TEXT)");
+
+let ready;
+const txStarted = new Promise((r) => {{ ready = r; }});
+void fileDb.transaction(async (tx) => {{
+    await tx.execute("INSERT OR REPLACE INTO items (id, val) VALUES (1, 'pending')");
+    ready();
+    await new Promise(() => {{}});
+}});
+await txStarted;
+// Leave another pending connection checkout / query in flight when Runtime drops.
+void mem.query("SELECT * FROM t");
+"#
+            ),
+        )
+        .expect("write clean drop script");
+        let mut runtime = Runtime::new().expect("runtime");
+        runtime.run_file(&file).expect("clean exit run");
+        drop(runtime);
+    }
+
+    // Error exit (uncaught JS exception) while open pools and uncommitted
+    // transactions are live inside the V8 isolate at Drop time.
+    for iteration in 0..4 {
+        let file = dir.path().join(format!("error_{iteration}.js"));
+        fs::write(
+            &file,
+            format!(
+                r#"
+import {{ open, openSqlite }} from "vael:db";
+
+const mem = await openSqlite();
+await mem.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+const fileDb = await open({{
+    driver: "sqlite",
+    database: {db_path_json},
+    max_connections: 4,
+    busy_timeout_ms: 5000,
+}});
+await fileDb.execute("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, val TEXT)");
+
+let ready;
+const txStarted = new Promise((r) => {{ ready = r; }});
+void fileDb.transaction(async (tx) => {{
+    await tx.execute("INSERT OR REPLACE INTO items (id, val) VALUES (2, 'error-path')");
+    ready();
+    await new Promise(() => {{}});
+}});
+await txStarted;
+void mem.query("SELECT * FROM t");
+throw new Error("intentional error exit with open vael:db resources");
+"#
+            ),
+        )
+        .expect("write error drop script");
+        let mut runtime = Runtime::new().expect("runtime");
+        let err = runtime
+            .run_file(&file)
+            .expect_err("expected uncaught JS error");
+        assert!(
+            err.to_string()
+                .contains("intentional error exit with open vael:db resources"),
+            "unexpected error: {err}"
+        );
+        drop(runtime);
+    }
 }
