@@ -50,6 +50,7 @@ pub mod os;
 pub mod path;
 pub mod process;
 pub mod url;
+pub mod zlib;
 
 pub use error::{NodeCoreError, NodeCoreErrorCode};
 pub use helpers::NODE_COMPAT_FACTORY_SOURCE;

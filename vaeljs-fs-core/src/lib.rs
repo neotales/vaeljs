@@ -45,17 +45,23 @@
 
 pub mod acl;
 mod error;
+mod fd;
 mod ops;
 mod types;
 
 pub use error::{FsError, FsErrorCode};
+pub use fd::{
+    FIRST_VIRTUAL_FD, FdTable, MAX_OPEN_FDS, O_ACCMODE, O_APPEND, O_CREAT, O_EXCL, O_RDONLY,
+    O_RDWR, O_TRUNC, O_WRONLY, parse_open_flags,
+};
 pub use ops::{
-    copy_file, exists, lstat, mkdir, read_dir, read_file, read_text_file, realpath, remove, rename,
-    stat, write_file, write_file_atomic, write_text_file,
+    F_OK, MAX_CP_DEPTH, MAX_CP_ENTRIES, R_OK, W_OK, X_OK, access, chmod, copy_file, cp, exists,
+    lstat, mkdir, read_dir, read_file, read_text_file, readlink, realpath, remove, rename, stat,
+    symlink, truncate, write_file, write_file_atomic, write_text_file,
 };
 pub use types::{
-    AtomicWriteOptions, CopyOptions, DirEntry, FileInfo, MkdirOptions, ReadOptions, RemoveOptions,
-    WriteOptions,
+    AtomicWriteOptions, CopyOptions, CpOptions, DirEntry, FileInfo, FsStat, MkdirOptions,
+    ReadOptions, RemoveOptions, SymlinkKind, WriteOptions,
 };
 
 /// The canonical `vael:fs` import specifier and module registry key.

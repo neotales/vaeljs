@@ -287,9 +287,97 @@ fn non_empty_env_utf8(name: &str) -> Result<Option<String>, NodeCoreError> {
 /// ```
 #[must_use]
 pub fn cpus_count() -> usize {
+    available_parallelism()
+}
+
+/// Returns the estimated default amount of parallelism a program should use,
+/// matching Node.js `os.availableParallelism()`.
+#[must_use]
+pub fn available_parallelism() -> usize {
     std::thread::available_parallelism()
         .map(NonZeroUsize::get)
         .unwrap_or(1)
+}
+
+/// Returns the platform null device path (`"/dev/null"` on Unix, `"\\\\.\\nul"` on Windows),
+/// matching Node.js `os.devNull`.
+#[must_use]
+pub const fn dev_null() -> &'static str {
+    if cfg!(windows) {
+        "\\\\.\\nul"
+    } else {
+        "/dev/null"
+    }
+}
+
+/// Returns the operating system kernel release string (matching Node.js `os.release()`)
+/// without using `unsafe` FFI.
+#[must_use]
+pub fn release() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(rel) = read_bounded_trimmed_file("/proc/sys/kernel/osrelease", 256) {
+            return rel;
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let opts = crate::child_process::SpawnOptions {
+            timeout_ms: Some(1_000),
+            max_buffer: 512,
+            ..crate::child_process::SpawnOptions::default()
+        };
+        let args = ["-r".to_owned()];
+        if let Ok(output) = crate::child_process::spawn_sync("uname", &args, &opts)
+            && !output.timed_out
+            && output.status == Some(0)
+            && let Ok(text) = String::from_utf8(output.stdout)
+        {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        String::new()
+    }
+
+    #[cfg(windows)]
+    {
+        let opts = crate::child_process::SpawnOptions {
+            timeout_ms: Some(1_000),
+            max_buffer: 512,
+            ..crate::child_process::SpawnOptions::default()
+        };
+        let args = ["/c".to_owned(), "ver".to_owned()];
+        if let Ok(output) = crate::child_process::spawn_sync("cmd", &args, &opts)
+            && !output.timed_out
+            && output.status == Some(0)
+            && let Ok(text) = String::from_utf8(output.stdout)
+            && let Some(start) = text.find("[Version ")
+        {
+            let rest = &text[start + "[Version ".len()..];
+            if let Some(end) = rest.find(']') {
+                return rest[..end].trim().to_owned();
+            }
+        }
+        String::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_bounded_trimmed_file(path: &str, max_bytes: u64) -> Option<String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8(buf).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
 }
 
 /// Returns the CPU endianness as `"LE"` or `"BE"`, matching `node:os`.
@@ -411,5 +499,12 @@ mod tests {
         assert!(!machine().is_empty());
         assert!(!tmpdir().as_os_str().is_empty());
         assert!(!hostname().unwrap().is_empty());
+        assert!(available_parallelism() >= 1);
+        assert!(!release().is_empty());
+        if cfg!(windows) {
+            assert_eq!(dev_null(), "\\\\.\\nul");
+        } else {
+            assert_eq!(dev_null(), "/dev/null");
+        }
     }
 }

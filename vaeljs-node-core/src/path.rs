@@ -370,6 +370,76 @@ pub fn is_absolute(style: Style, path: &str) -> Result<bool, NodeCoreError> {
     })
 }
 
+/// Converts `path` into an equivalent Windows namespace-prefixed path when
+/// applicable (`node:path`'s `toNamespacedPath`).
+///
+/// * Under [`Style::Posix`], returns `path` unchanged.
+/// * Under [`Style::Win32`]:
+///   * Empty, relative, drive-relative (`C:foo`), and already-namespaced
+///     (`\\?\...`, `\\.\...`) paths are returned unchanged.
+///   * Drive-rooted paths (`C:\foo`) become `\\?\C:\foo`.
+///   * UNC paths (`\\server\share\foo`) become `\\?\UNC\server\share\foo`.
+pub fn to_namespaced_path(style: Style, path: &str) -> Result<String, NodeCoreError> {
+    validate_single(path)?;
+    if style == Style::Posix || path.is_empty() {
+        return Ok(path.to_owned());
+    }
+
+    let bytes = path.as_bytes();
+    if has_namespace_prefix(bytes) {
+        return Ok(path.to_owned());
+    }
+
+    if bytes.len() >= 2 && is_win32_sep(bytes[0]) && is_win32_sep(bytes[1]) {
+        let server_end = win32_component_end(bytes, 2);
+        let share_start = skip_win32_seps(bytes, server_end);
+        let share_end = win32_component_end(bytes, share_start);
+        if server_end > 2 && share_end > share_start {
+            let normalized = normalize_win32(path);
+            if let Some(rest) = normalized.strip_prefix("\\\\") {
+                return Ok(format!("\\\\?\\UNC\\{rest}"));
+            }
+        }
+        return Ok(path.to_owned());
+    }
+
+    if bytes.len() >= 3 && is_device_root(bytes[0]) && bytes[1] == b':' && is_win32_sep(bytes[2]) {
+        let normalized = normalize_win32(path);
+        return Ok(format!("\\\\?\\{normalized}"));
+    }
+
+    Ok(path.to_owned())
+}
+
+/// Matches `path` against glob `pattern` using Node.js `path.matchesGlob` semantics.
+///
+/// Supports `*`, `**` (directory-spanning wildcard when a full segment), `?`,
+/// character classes (`[abc]`, `[!a-z]`, `[^a-z]`), and bounded brace expansion
+/// (`{a,b}`). Normalizes `\` and `/` separators under [`Style::Win32`], and
+/// uses polynomial-time two-pointer matching with strict expansion and step caps
+/// to prevent exponential backtracking (ReDoS).
+pub fn matches_glob(style: Style, path: &str, pattern: &str) -> Result<bool, NodeCoreError> {
+    validate_pair(path, pattern)?;
+
+    let (norm_path, norm_pattern, allow_escape) = match style {
+        Style::Posix => (path.to_owned(), pattern.to_owned(), true),
+        Style::Win32 => (path.replace('\\', "/"), pattern.replace('\\', "/"), false),
+    };
+
+    let expanded = expand_glob_braces(&norm_pattern, allow_escape)?;
+    let path_segs: Vec<&str> = norm_path.split('/').collect();
+    let mut steps = 0usize;
+
+    for pat in expanded {
+        let pat_segs: Vec<&str> = pat.split('/').collect();
+        if match_glob_segments(&pat_segs, &path_segs, allow_escape, &mut steps)? {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
 fn validate_single(value: &str) -> Result<(), NodeCoreError> {
     if value.as_bytes().contains(&0) {
         return Err(NodeCoreError::InvalidPath {
@@ -1462,6 +1532,368 @@ fn relative_win32(from: &str, to: &str) -> Result<String, NodeCoreError> {
     ))
 }
 
+const MAX_GLOB_BRACE_DEPTH: usize = 4;
+const MAX_GLOB_BRACE_EXPANSIONS: usize = 256;
+const MAX_GLOB_STEPS: usize = 500_000;
+
+fn step_glob(steps: &mut usize) -> Result<(), NodeCoreError> {
+    *steps = steps.saturating_add(1);
+    if *steps > MAX_GLOB_STEPS {
+        return Err(NodeCoreError::InputTooLarge {
+            limit: MAX_GLOB_STEPS,
+            actual: Some(*steps),
+        });
+    }
+    Ok(())
+}
+
+fn expand_glob_braces(pattern: &str, allow_escape: bool) -> Result<Vec<String>, NodeCoreError> {
+    expand_braces_inner(pattern, allow_escape, 0)
+}
+
+fn expand_braces_inner(
+    pattern: &str,
+    allow_escape: bool,
+    depth: usize,
+) -> Result<Vec<String>, NodeCoreError> {
+    if depth > MAX_GLOB_BRACE_DEPTH {
+        return Err(NodeCoreError::InvalidInput {
+            reason: "glob brace nesting exceeds maximum depth",
+        });
+    }
+
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+    let mut in_class = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if allow_escape && b == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'[' && !in_class {
+            in_class = true;
+            i += 1;
+            continue;
+        }
+        if b == b']' && in_class {
+            in_class = false;
+            i += 1;
+            continue;
+        }
+        if b == b'{'
+            && !in_class
+            && let Some((end, parts)) = find_brace_group(pattern, i, allow_escape)
+        {
+            let prefix = &pattern[..i];
+            let suffix_expanded = expand_braces_inner(&pattern[end + 1..], allow_escape, depth)?;
+            let mut results = Vec::new();
+            for part in parts {
+                let expanded_part = expand_braces_inner(part, allow_escape, depth + 1)?;
+                for mid in &expanded_part {
+                    for suf in &suffix_expanded {
+                        if results.len() >= MAX_GLOB_BRACE_EXPANSIONS {
+                            return Err(NodeCoreError::InputTooLarge {
+                                limit: MAX_GLOB_BRACE_EXPANSIONS,
+                                actual: None,
+                            });
+                        }
+                        let mut combined =
+                            String::with_capacity(prefix.len() + mid.len() + suf.len());
+                        combined.push_str(prefix);
+                        combined.push_str(mid);
+                        combined.push_str(suf);
+                        results.push(combined);
+                    }
+                }
+            }
+            return Ok(results);
+        }
+        i += 1;
+    }
+
+    Ok(vec![pattern.to_owned()])
+}
+
+fn find_brace_group(
+    pattern: &str,
+    open_idx: usize,
+    allow_escape: bool,
+) -> Option<(usize, Vec<&str>)> {
+    let bytes = pattern.as_bytes();
+    let mut i = open_idx + 1;
+    let mut brace_depth = 1usize;
+    let mut in_class = false;
+    let mut parts = Vec::new();
+    let mut part_start = open_idx + 1;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if allow_escape && b == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'[' && !in_class {
+            in_class = true;
+            i += 1;
+            continue;
+        }
+        if b == b']' && in_class {
+            in_class = false;
+            i += 1;
+            continue;
+        }
+        if !in_class {
+            if b == b'{' {
+                brace_depth += 1;
+            } else if b == b'}' {
+                brace_depth -= 1;
+                if brace_depth == 0 {
+                    if parts.is_empty() {
+                        // Single-item `{foo}` without comma is literal in Node/glob.
+                        return None;
+                    }
+                    parts.push(&pattern[part_start..i]);
+                    return Some((i, parts));
+                }
+            } else if b == b',' && brace_depth == 1 {
+                parts.push(&pattern[part_start..i]);
+                part_start = i + 1;
+            }
+        }
+        i += 1;
+    }
+
+    None
+}
+
+#[derive(Clone, Debug)]
+enum ClassItem {
+    Single(char),
+    Range(char, char),
+}
+
+#[derive(Clone, Debug)]
+enum SegToken {
+    Star,
+    AnyChar,
+    Literal(char),
+    CharClass {
+        negated: bool,
+        items: Vec<ClassItem>,
+    },
+}
+
+fn tokenize_segment(pat: &str, allow_escape: bool) -> Vec<SegToken> {
+    let chars: Vec<char> = pat.chars().collect();
+    let mut tokens = Vec::with_capacity(chars.len());
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        match chars[i] {
+            '\\' if allow_escape && i + 1 < chars.len() => {
+                tokens.push(SegToken::Literal(chars[i + 1]));
+                i += 2;
+            }
+            '*' => {
+                if !matches!(tokens.last(), Some(SegToken::Star)) {
+                    tokens.push(SegToken::Star);
+                }
+                i += 1;
+            }
+            '?' => {
+                tokens.push(SegToken::AnyChar);
+                i += 1;
+            }
+            '[' => {
+                if let Some((next_idx, negated, items)) =
+                    parse_char_class(&chars, i + 1, allow_escape)
+                {
+                    tokens.push(SegToken::CharClass { negated, items });
+                    i = next_idx;
+                } else {
+                    tokens.push(SegToken::Literal('['));
+                    i += 1;
+                }
+            }
+            ch => {
+                tokens.push(SegToken::Literal(ch));
+                i += 1;
+            }
+        }
+    }
+
+    tokens
+}
+
+fn parse_char_class(
+    chars: &[char],
+    start: usize,
+    allow_escape: bool,
+) -> Option<(usize, bool, Vec<ClassItem>)> {
+    let mut i = start;
+    if i >= chars.len() {
+        return None;
+    }
+    let negated = if chars[i] == '!' || chars[i] == '^' {
+        i += 1;
+        true
+    } else {
+        false
+    };
+
+    let mut items = Vec::new();
+    let mut first = true;
+    while i < chars.len() {
+        if chars[i] == ']' && !first {
+            return Some((i + 1, negated, items));
+        }
+        first = false;
+        let ch = if allow_escape && chars[i] == '\\' && i + 1 < chars.len() {
+            let escaped = chars[i + 1];
+            i += 2;
+            escaped
+        } else {
+            let c = chars[i];
+            i += 1;
+            c
+        };
+
+        if i + 1 < chars.len() && chars[i] == '-' && chars[i + 1] != ']' {
+            let end_ch = if allow_escape && chars[i + 1] == '\\' && i + 2 < chars.len() {
+                let escaped = chars[i + 2];
+                i += 3;
+                escaped
+            } else {
+                let c = chars[i + 1];
+                i += 2;
+                c
+            };
+            items.push(ClassItem::Range(ch, end_ch));
+        } else {
+            items.push(ClassItem::Single(ch));
+        }
+    }
+
+    None
+}
+
+fn char_in_class(ch: char, negated: bool, items: &[ClassItem]) -> bool {
+    let matched = items.iter().any(|item| match *item {
+        ClassItem::Single(c) => ch == c,
+        ClassItem::Range(lo, hi) => lo <= hi && (lo..=hi).contains(&ch),
+    });
+    matched ^ negated
+}
+
+fn match_segment(
+    pat_seg: &str,
+    text_seg: &str,
+    allow_escape: bool,
+    steps: &mut usize,
+) -> Result<bool, NodeCoreError> {
+    let tokens = tokenize_segment(pat_seg, allow_escape);
+    let chars: Vec<char> = text_seg.chars().collect();
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < chars.len() {
+        step_glob(steps)?;
+        if pi < tokens.len() {
+            match &tokens[pi] {
+                SegToken::Star => {
+                    star_pi = Some(pi);
+                    star_ti = ti;
+                    pi += 1;
+                    continue;
+                }
+                SegToken::AnyChar => {
+                    pi += 1;
+                    ti += 1;
+                    continue;
+                }
+                SegToken::Literal(c) if *c == chars[ti] => {
+                    pi += 1;
+                    ti += 1;
+                    continue;
+                }
+                SegToken::CharClass { negated, items }
+                    if char_in_class(chars[ti], *negated, items) =>
+                {
+                    pi += 1;
+                    ti += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return Ok(false);
+        }
+    }
+
+    while pi < tokens.len() && matches!(tokens[pi], SegToken::Star) {
+        pi += 1;
+    }
+
+    Ok(pi == tokens.len())
+}
+
+fn match_glob_segments(
+    pat_segs: &[&str],
+    path_segs: &[&str],
+    allow_escape: bool,
+    steps: &mut usize,
+) -> Result<bool, NodeCoreError> {
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    loop {
+        step_glob(steps)?;
+        if pi < pat_segs.len() && pat_segs[pi] == "**" {
+            while pi + 1 < pat_segs.len() && pat_segs[pi + 1] == "**" {
+                pi += 1;
+            }
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+            continue;
+        }
+
+        if pi == pat_segs.len() && ti == path_segs.len() {
+            return Ok(true);
+        }
+
+        if pi < pat_segs.len()
+            && ti < path_segs.len()
+            && match_segment(pat_segs[pi], path_segs[ti], allow_escape, steps)?
+        {
+            pi += 1;
+            ti += 1;
+            continue;
+        }
+
+        if let Some(sp) = star_pi
+            && star_ti < path_segs.len()
+        {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+            continue;
+        }
+
+        return Ok(false);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1556,6 +1988,78 @@ mod tests {
         let chunk = "a".repeat(MAX_SINGLE_PATH_BYTES);
         assert_eq!(
             join(Style::Posix, &[&chunk, &chunk, &chunk, &chunk, "x"])
+                .unwrap_err()
+                .code(),
+            NodeCoreErrorCode::InputTooLarge
+        );
+    }
+
+    #[test]
+    fn to_namespaced_path_handles_posix_and_win32() {
+        assert_eq!(
+            to_namespaced_path(Style::Posix, "/usr/local/bin").unwrap(),
+            "/usr/local/bin"
+        );
+        assert_eq!(to_namespaced_path(Style::Win32, "").unwrap(), "");
+        assert_eq!(
+            to_namespaced_path(Style::Win32, "foo\\bar").unwrap(),
+            "foo\\bar"
+        );
+        assert_eq!(to_namespaced_path(Style::Win32, "C:foo").unwrap(), "C:foo");
+        assert_eq!(
+            to_namespaced_path(Style::Win32, "\\foo\\bar").unwrap(),
+            "\\foo\\bar"
+        );
+        assert_eq!(
+            to_namespaced_path(Style::Win32, "C:\\foo\\bar").unwrap(),
+            "\\\\?\\C:\\foo\\bar"
+        );
+        assert_eq!(
+            to_namespaced_path(Style::Win32, "C:/foo/bar").unwrap(),
+            "\\\\?\\C:\\foo\\bar"
+        );
+        assert_eq!(
+            to_namespaced_path(Style::Win32, "\\\\server\\share\\file.txt").unwrap(),
+            "\\\\?\\UNC\\server\\share\\file.txt"
+        );
+        assert_eq!(
+            to_namespaced_path(Style::Win32, "//server/share/file.txt").unwrap(),
+            "\\\\?\\UNC\\server\\share\\file.txt"
+        );
+        assert_eq!(
+            to_namespaced_path(Style::Win32, "\\\\?\\C:\\already").unwrap(),
+            "\\\\?\\C:\\already"
+        );
+        assert_eq!(
+            to_namespaced_path(Style::Win32, "\\\\.\\pipe\\name").unwrap(),
+            "\\\\.\\pipe\\name"
+        );
+    }
+
+    #[test]
+    fn matches_glob_supports_wildcards_globstar_classes_braces_and_linear_time() {
+        assert!(matches_glob(Style::Posix, "/src/a/b.ts", "/src/**/*.ts").unwrap());
+        assert!(matches_glob(Style::Posix, "/src/b.ts", "/src/**/*.ts").unwrap());
+        assert!(!matches_glob(Style::Posix, "/src/b.js", "/src/**/*.ts").unwrap());
+
+        assert!(matches_glob(Style::Posix, "file1.js", "file?.{js,ts}").unwrap());
+        assert!(matches_glob(Style::Posix, "fileA.ts", "file[A-Z].{js,ts}").unwrap());
+        assert!(!matches_glob(Style::Posix, "file1.ts", "file[!0-9].{js,ts}").unwrap());
+        assert!(matches_glob(Style::Posix, "filex.ts", "file[!0-9].{js,ts}").unwrap());
+
+        assert!(matches_glob(Style::Win32, "C:\\src\\app\\index.ts", "C:/src/**/*.ts").unwrap());
+        assert!(matches_glob(Style::Win32, "a\\b\\c.txt", "a/*/c.txt").unwrap());
+        assert!(!matches_glob(Style::Win32, "a\\b\\d\\c.txt", "a/*/c.txt").unwrap());
+
+        // Adversarial ReDoS pattern must finish immediately without exponential backtracking.
+        let evil_pat = "*a".repeat(40) + "*b";
+        let evil_input = "a".repeat(200) + "c";
+        assert!(!matches_glob(Style::Posix, &evil_input, &evil_pat).unwrap());
+
+        // Excessive brace expansion fails closed cleanly.
+        let too_many_braces = "{a,b}".repeat(9);
+        assert_eq!(
+            matches_glob(Style::Posix, "aaaaaaaaa", &too_many_braces)
                 .unwrap_err()
                 .code(),
             NodeCoreErrorCode::InputTooLarge

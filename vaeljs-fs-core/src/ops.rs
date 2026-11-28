@@ -6,13 +6,27 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{FsError, map_getrandom_error, map_io_error};
 use crate::types::{
-    AtomicWriteOptions, CopyOptions, DirEntry, FileInfo, MkdirOptions, ReadOptions, RemoveOptions,
-    WriteOptions,
+    AtomicWriteOptions, CopyOptions, CpOptions, DirEntry, FileInfo, MkdirOptions, ReadOptions,
+    RemoveOptions, SymlinkKind, WriteOptions,
 };
 
 const MAX_PREALLOC_BYTES: usize = 1024 * 1024;
 const MAX_TEMP_ATTEMPTS: usize = 16;
 const TEMP_RANDOM_BYTES: usize = 16;
+
+/// `access` flag testing existence (`F_OK`).
+pub const F_OK: u32 = 0;
+/// `access` flag testing execute permission (`X_OK`).
+pub const X_OK: u32 = 1;
+/// `access` flag testing write permission (`W_OK`).
+pub const W_OK: u32 = 2;
+/// `access` flag testing read permission (`R_OK`).
+pub const R_OK: u32 = 4;
+
+/// Maximum directory recursion depth permitted by [`cp`].
+pub const MAX_CP_DEPTH: usize = 64;
+/// Maximum total entries copied by a single [`cp`] call.
+pub const MAX_CP_ENTRIES: usize = 100_000;
 
 /// RAII guard that removes a newly created temporary or partial destination file
 /// on drop unless disarmed after commit.
@@ -48,7 +62,7 @@ fn is_path_sep(byte: u8) -> bool {
     byte == b'/' || (cfg!(windows) && byte == b'\\')
 }
 
-fn validate_path(path: &Path) -> Result<(), FsError> {
+pub(crate) fn validate_path(path: &Path) -> Result<(), FsError> {
     let os = path.as_os_str();
     if os.is_empty() {
         return Err(FsError::InvalidPath {
@@ -94,7 +108,7 @@ fn normalize_no_follow_path(path: &Path) -> Result<Cow<'_, Path>, FsError> {
     Ok(Cow::Borrowed(path))
 }
 
-fn map_open_file_error(path: &Path, err: io::Error) -> FsError {
+pub(crate) fn map_open_file_error(path: &Path, err: io::Error) -> FsError {
     // On Windows, opening a directory as a file (or copying over one) reports
     // `PermissionDenied` rather than `IsADirectory`.
     #[cfg(windows)]
@@ -224,15 +238,69 @@ fn system_time_to_ms(time: SystemTime) -> Option<i64> {
     }
 }
 
-fn file_info_from_metadata(meta: &Metadata) -> FileInfo {
+fn system_time_to_ms_f64(time: SystemTime) -> Option<f64> {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => Some(duration.as_secs_f64() * 1000.0),
+        Err(err) => Some(-(err.duration().as_secs_f64() * 1000.0)),
+    }
+}
+
+pub(crate) fn file_info_from_metadata(meta: &Metadata) -> FileInfo {
     let file_type = meta.file_type();
+    let modified_ms = meta.modified().ok().and_then(system_time_to_ms);
+
+    #[cfg(unix)]
+    let (mode, ctime_ms, is_fifo, is_socket, is_block_device, is_char_device) = {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let ctime_ms =
+            Some((meta.ctime() as f64) * 1000.0 + (meta.ctime_nsec() as f64) / 1_000_000.0);
+        (
+            meta.mode(),
+            ctime_ms,
+            file_type.is_fifo(),
+            file_type.is_socket(),
+            file_type.is_block_device(),
+            file_type.is_char_device(),
+        )
+    };
+
+    #[cfg(not(unix))]
+    let (mode, ctime_ms, is_fifo, is_socket, is_block_device, is_char_device) = {
+        let readonly = meta.permissions().readonly();
+        let base_mode = if file_type.is_dir() {
+            if readonly { 0o040_555 } else { 0o040_755 }
+        } else if file_type.is_symlink() {
+            0o120_777
+        } else if readonly {
+            0o100_444
+        } else {
+            0o100_644
+        };
+        (
+            base_mode,
+            modified_ms.map(|ms| ms as f64),
+            false,
+            false,
+            false,
+            false,
+        )
+    };
+
     FileInfo {
         is_file: file_type.is_file(),
         is_directory: file_type.is_dir(),
         is_symlink: file_type.is_symlink(),
         size: meta.len(),
-        modified_ms: meta.modified().ok().and_then(system_time_to_ms),
+        modified_ms,
         readonly: meta.permissions().readonly(),
+        mode,
+        atime_ms: meta.accessed().ok().and_then(system_time_to_ms_f64),
+        ctime_ms,
+        birthtime_ms: meta.created().ok().and_then(system_time_to_ms_f64),
+        is_fifo,
+        is_socket,
+        is_block_device,
+        is_char_device,
     }
 }
 
@@ -1042,4 +1110,494 @@ pub fn realpath(path: impl AsRef<Path>) -> Result<PathBuf, FsError> {
     validate_path(path)?;
 
     fs::canonicalize(path).map_err(map_io_error)
+}
+
+/// Checks caller accessibility for `path` against a bitmask of [`F_OK`],
+/// [`R_OK`], [`W_OK`], and [`X_OK`] without using `unsafe`.
+pub fn access(path: impl AsRef<Path>, mode: u32) -> Result<(), FsError> {
+    let path = path.as_ref();
+    validate_path(path)?;
+
+    if (mode & !(F_OK | R_OK | W_OK | X_OK)) != 0 {
+        return Err(FsError::InvalidArgument {
+            reason: "invalid access mode flags",
+        });
+    }
+
+    let meta = fs::metadata(path).map_err(map_io_error)?;
+    if mode == F_OK {
+        return Ok(());
+    }
+
+    if (mode & R_OK) != 0 {
+        if meta.is_file() {
+            File::open(path).map_err(map_io_error)?;
+        } else if meta.is_dir() {
+            fs::read_dir(path).map_err(map_io_error)?;
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if (meta.mode() & 0o444) == 0 {
+                    return Err(FsError::PermissionDenied {
+                        source: io::Error::from(io::ErrorKind::PermissionDenied),
+                    });
+                }
+            }
+        }
+    }
+
+    if (mode & W_OK) != 0 {
+        if meta.is_file() {
+            OpenOptions::new()
+                .write(true)
+                .open(path)
+                .map_err(map_io_error)?;
+        } else if meta.permissions().readonly() {
+            return Err(FsError::PermissionDenied {
+                source: io::Error::from(io::ErrorKind::PermissionDenied),
+            });
+        }
+    }
+
+    if (mode & X_OK) != 0 {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (meta.mode() & 0o111) == 0 {
+                return Err(FsError::PermissionDenied {
+                    source: io::Error::from(io::ErrorKind::PermissionDenied),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Creates a symbolic link at `link_path` pointing to `target`.
+///
+/// On Unix, `kind` is ignored and a standard POSIX symlink is created.
+/// On Windows, `kind` selects file vs directory symlink creation.
+pub fn symlink(
+    target: impl AsRef<Path>,
+    link_path: impl AsRef<Path>,
+    kind: SymlinkKind,
+) -> Result<(), FsError> {
+    let target = target.as_ref();
+    let link_path = link_path.as_ref();
+    validate_path(target)?;
+    validate_path(link_path)?;
+
+    #[cfg(unix)]
+    {
+        let _ = kind;
+        std::os::unix::fs::symlink(target, link_path).map_err(map_io_error)
+    }
+
+    #[cfg(windows)]
+    {
+        match kind {
+            SymlinkKind::File => {
+                std::os::windows::fs::symlink_file(target, link_path).map_err(map_io_error)
+            }
+            SymlinkKind::Dir | SymlinkKind::Junction => {
+                std::os::windows::fs::symlink_dir(target, link_path).map_err(map_io_error)
+            }
+        }
+    }
+}
+
+/// Reads the target of the symbolic link at `path` as a UTF-8 string.
+pub fn readlink(path: impl AsRef<Path>) -> Result<String, FsError> {
+    let path = path.as_ref();
+    validate_path(path)?;
+
+    let target = fs::read_link(path).map_err(map_io_error)?;
+    target
+        .into_os_string()
+        .into_string()
+        .map_err(|_| FsError::InvalidUtf8 {
+            reason: "symbolic link target is not valid UTF-8",
+        })
+}
+
+/// Changes permissions of `path` to `mode`.
+///
+/// On Unix, applies `mode & 0o7777`. On Windows, sets or clears the read-only
+/// attribute based on owner write permission (`mode & 0o200 == 0`).
+pub fn chmod(path: impl AsRef<Path>, mode: u32) -> Result<(), FsError> {
+    let path = path.as_ref();
+    validate_path(path)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(mode & 0o7777);
+        fs::set_permissions(path, perms).map_err(map_io_error)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let mut perms = fs::metadata(path).map_err(map_io_error)?.permissions();
+        perms.set_readonly((mode & 0o200) == 0);
+        fs::set_permissions(path, perms).map_err(map_io_error)
+    }
+}
+
+/// Truncates or extends the regular file at `path` to `len` bytes.
+pub fn truncate(path: impl AsRef<Path>, len: u64) -> Result<(), FsError> {
+    let path = path.as_ref();
+    validate_path(path)?;
+
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|err| map_open_file_error(path, err))?;
+    if file.metadata().map_err(map_io_error)?.is_dir() {
+        return Err(FsError::IsADirectory {
+            source: io::Error::from(io::ErrorKind::IsADirectory),
+        });
+    }
+    file.set_len(len).map_err(map_io_error)
+}
+
+fn resolve_path_for_descendant_check(path: &Path) -> Result<PathBuf, FsError> {
+    let abs = std::path::absolute(path).map_err(map_io_error)?;
+    let mut probe = abs.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+
+    loop {
+        match fs::symlink_metadata(probe) {
+            Ok(_) => {
+                let mut resolved = fs::canonicalize(probe).map_err(map_io_error)?;
+                for component in tail.into_iter().rev() {
+                    if component == ".." {
+                        resolved.pop();
+                    } else if component != "." {
+                        resolved.push(component);
+                    }
+                }
+                return Ok(resolved);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let Some(name) = probe.file_name() else {
+                    return Ok(abs);
+                };
+                tail.push(name.to_os_string());
+                let Some(parent) = probe.parent() else {
+                    return Ok(abs);
+                };
+                probe = parent;
+            }
+            Err(err) => return Err(map_io_error(err)),
+        }
+    }
+}
+
+/// Copies a file, symbolic link, or directory tree from `src` to `dest`
+/// according to `options`.
+///
+/// Enforces [`MAX_CP_DEPTH`] (`64`) and [`MAX_CP_ENTRIES`] (`100_000`), and
+/// refuses copying a directory into itself or any of its own descendants.
+pub fn cp(
+    src: impl AsRef<Path>,
+    dest: impl AsRef<Path>,
+    options: &CpOptions,
+) -> Result<(), FsError> {
+    let src = src.as_ref();
+    let dest = dest.as_ref();
+    validate_path(src)?;
+    validate_path(dest)?;
+
+    let src_meta = if options.dereference {
+        fs::metadata(src)
+    } else {
+        fs::symlink_metadata(src)
+    }
+    .map_err(map_io_error)?;
+
+    if src_meta.is_dir() {
+        if !options.recursive {
+            return Err(FsError::IsADirectory {
+                source: io::Error::from(io::ErrorKind::IsADirectory),
+            });
+        }
+        let src_canon = fs::canonicalize(src).map_err(map_io_error)?;
+        let dest_resolved = resolve_path_for_descendant_check(dest)?;
+        if dest_resolved == src_canon || dest_resolved.starts_with(&src_canon) {
+            return Err(FsError::InvalidArgument {
+                reason: "cannot copy a directory into itself or its own descendant",
+            });
+        }
+    } else if let Ok(dest_meta) = fs::symlink_metadata(dest)
+        && !dest_meta.file_type().is_symlink()
+        && is_same_file(src, &src_meta, dest)?
+    {
+        return Err(FsError::InvalidArgument {
+            reason: "cannot copy an entry onto itself",
+        });
+    }
+
+    let mut entries = 0usize;
+    cp_recursive(src, dest, options, 0, &mut entries)
+}
+
+fn cp_recursive(
+    src: &Path,
+    dest: &Path,
+    options: &CpOptions,
+    depth: usize,
+    entries: &mut usize,
+) -> Result<(), FsError> {
+    if depth > MAX_CP_DEPTH {
+        return Err(FsError::InvalidArgument {
+            reason: "cp exceeded maximum directory depth",
+        });
+    }
+    *entries = entries.saturating_add(1);
+    if *entries > MAX_CP_ENTRIES {
+        return Err(FsError::TooLarge {
+            limit: MAX_CP_ENTRIES as u64,
+            actual: Some(*entries as u64),
+        });
+    }
+
+    let src_meta = if options.dereference {
+        fs::metadata(src)
+    } else {
+        fs::symlink_metadata(src)
+    }
+    .map_err(map_io_error)?;
+
+    let src_ft = src_meta.file_type();
+
+    if src_ft.is_symlink() {
+        return cp_symlink(src, dest, options);
+    }
+
+    if src_ft.is_dir() {
+        if !options.recursive {
+            return Err(FsError::IsADirectory {
+                source: io::Error::from(io::ErrorKind::IsADirectory),
+            });
+        }
+        match fs::symlink_metadata(dest) {
+            Ok(dest_meta) => {
+                if !dest_meta.is_dir() {
+                    if !options.force {
+                        if options.error_on_exist {
+                            return Err(FsError::AlreadyExists {
+                                source: io::Error::from(io::ErrorKind::AlreadyExists),
+                            });
+                        }
+                        return Ok(());
+                    }
+                    fs::remove_file(dest).map_err(map_io_error)?;
+                    fs::create_dir(dest).map_err(map_io_error)?;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(dest).map_err(map_io_error)?;
+            }
+            Err(err) => return Err(map_io_error(err)),
+        }
+
+        for item in fs::read_dir(src).map_err(map_io_error)? {
+            let item = item.map_err(map_io_error)?;
+            let name = item.file_name();
+            cp_recursive(
+                &src.join(&name),
+                &dest.join(&name),
+                options,
+                depth + 1,
+                entries,
+            )?;
+        }
+        return Ok(());
+    }
+
+    match fs::symlink_metadata(dest) {
+        Ok(dest_meta) => {
+            if dest_meta.is_dir() {
+                return Err(FsError::IsADirectory {
+                    source: io::Error::from(io::ErrorKind::IsADirectory),
+                });
+            }
+            if !options.force {
+                if options.error_on_exist {
+                    return Err(FsError::AlreadyExists {
+                        source: io::Error::from(io::ErrorKind::AlreadyExists),
+                    });
+                }
+                return Ok(());
+            }
+            if dest_meta.file_type().is_symlink() {
+                fs::remove_file(dest).map_err(map_io_error)?;
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(map_io_error(err)),
+    }
+
+    copy_file(
+        src,
+        dest,
+        CopyOptions {
+            overwrite: options.force,
+        },
+    )
+}
+
+fn cp_symlink(src: &Path, dest: &Path, options: &CpOptions) -> Result<(), FsError> {
+    match fs::symlink_metadata(dest) {
+        Ok(dest_meta) => {
+            if dest_meta.is_dir() {
+                return Err(FsError::IsADirectory {
+                    source: io::Error::from(io::ErrorKind::IsADirectory),
+                });
+            }
+            if !options.force {
+                if options.error_on_exist {
+                    return Err(FsError::AlreadyExists {
+                        source: io::Error::from(io::ErrorKind::AlreadyExists),
+                    });
+                }
+                return Ok(());
+            }
+            fs::remove_file(dest).map_err(map_io_error)?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(map_io_error(err)),
+    }
+
+    let raw_target = fs::read_link(src).map_err(map_io_error)?;
+    let target = if !options.verbatim_symlinks && raw_target.is_relative() {
+        let parent = src.parent().unwrap_or_else(|| Path::new("."));
+        std::path::absolute(parent.join(&raw_target)).map_err(map_io_error)?
+    } else {
+        raw_target
+    };
+    let kind = if fs::metadata(src).is_ok_and(|m| m.is_dir()) {
+        SymlinkKind::Dir
+    } else {
+        SymlinkKind::File
+    };
+    symlink(target, dest, kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FsErrorCode;
+
+    #[test]
+    fn access_chmod_truncate_symlink_and_readlink_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.txt");
+        fs::write(&file, b"hello world").unwrap();
+
+        access(&file, F_OK).unwrap();
+        access(&file, R_OK | W_OK).unwrap();
+
+        chmod(&file, 0o444).unwrap();
+        let err = access(&file, W_OK).unwrap_err();
+        assert_eq!(err.code(), FsErrorCode::PermissionDenied);
+
+        chmod(&file, 0o644).unwrap();
+        access(&file, W_OK).unwrap();
+
+        truncate(&file, 5).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"hello");
+
+        let link = dir.path().join("sample.link");
+        symlink(&file, &link, SymlinkKind::File).unwrap();
+        assert_eq!(readlink(&link).unwrap(), file.to_string_lossy());
+        let st = stat(&link).unwrap();
+        assert!(st.is_file);
+        assert!(!st.is_symlink);
+        assert_eq!(st.size, 5);
+        assert!(st.atime_ms.is_some());
+        assert!(st.ctime_ms.is_some());
+    }
+
+    #[test]
+    fn cp_copies_trees_and_refuses_descendant_loops() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let sub = src.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(src.join("a.txt"), b"alpha").unwrap();
+        fs::write(sub.join("b.txt"), b"beta").unwrap();
+
+        // Non-recursive copy of a directory fails cleanly.
+        assert_eq!(
+            cp(&src, dir.path().join("dst_fail"), &CpOptions::default())
+                .unwrap_err()
+                .code(),
+            FsErrorCode::IsADirectory
+        );
+
+        let dst = dir.path().join("dst");
+        cp(
+            &src,
+            &dst,
+            &CpOptions {
+                recursive: true,
+                ..CpOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(fs::read(dst.join("sub/b.txt")).unwrap(), b"beta");
+
+        // Copying a directory into its own descendant or onto itself must fail.
+        let descendant = src.join("sub/nested_copy");
+        assert_eq!(
+            cp(
+                &src,
+                &descendant,
+                &CpOptions {
+                    recursive: true,
+                    ..CpOptions::default()
+                },
+            )
+            .unwrap_err()
+            .code(),
+            FsErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            cp(
+                &src,
+                &src,
+                &CpOptions {
+                    recursive: true,
+                    ..CpOptions::default()
+                },
+            )
+            .unwrap_err()
+            .code(),
+            FsErrorCode::InvalidArgument
+        );
+
+        // error_on_exist with force = false fails when target exists.
+        let file_src = dir.path().join("one.txt");
+        let file_dst = dir.path().join("two.txt");
+        fs::write(&file_src, b"1").unwrap();
+        fs::write(&file_dst, b"2").unwrap();
+        assert_eq!(
+            cp(
+                &file_src,
+                &file_dst,
+                &CpOptions {
+                    force: false,
+                    error_on_exist: true,
+                    ..CpOptions::default()
+                },
+            )
+            .unwrap_err()
+            .code(),
+            FsErrorCode::AlreadyExists
+        );
+    }
 }
