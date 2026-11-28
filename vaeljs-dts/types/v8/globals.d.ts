@@ -86,6 +86,8 @@ interface VaelBuiltInModuleMap {
   "vael:age": typeof import("vael:age");
   /** Built-in `vael:ansi` module object. @since 0.0.0-alpha.2 */
   "vael:ansi": typeof import("vael:ansi");
+  /** Built-in `vael:archive` module object. @since 0.0.0-alpha.2 */
+  "vael:archive": typeof import("vael:archive");
   /** Built-in `vael:assert` callable assertion object. @since 0.0.0-alpha.0 */
   "vael:assert": typeof import("vael:assert")["default"];
   /** Built-in `vael:chars` module object. @since 0.0.0-alpha.0 */
@@ -116,10 +118,14 @@ interface VaelBuiltInModuleMap {
   "vael:fmt/strip-ansi-code": typeof import("vael:fmt/strip-ansi-code");
   /** Built-in `vael:fs` module object. @since 0.0.0-alpha.0 */
   "vael:fs": typeof import("vael:fs");
+  /** Built-in `vael:fs/acl` module object. @since 0.0.0-alpha.2 */
+  "vael:fs/acl": typeof import("vael:fs/acl");
   /** Built-in `vael:http` module object. @since 0.0.0-alpha.0 */
   "vael:http": typeof import("vael:http");
   /** Built-in `vael:os` module object. @since 0.0.0-alpha.0 */
   "vael:os": typeof import("vael:os");
+  /** Built-in `vael:os/dirs` module object. @since 0.0.0-alpha.2 */
+  "vael:os/dirs": typeof import("vael:os/dirs");
   /** Built-in `vael:path` module object. @since 0.0.0-alpha.0 */
   "vael:path": typeof import("vael:path");
   /** Built-in `vael:slices` module object. @since 0.0.0-alpha.0 */

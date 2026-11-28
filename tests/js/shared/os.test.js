@@ -1,7 +1,7 @@
 import test from "vael:test";
 import assert from "vael:assert";
 import * as os from "vael:os";
-import { arch, platform } from "vael:os";
+import { arch, platform, release } from "vael:os";
 
 // Documented Deno.build.os and normalized OCI/Go-style target arch vocabulary.
 const DENO_OS_VOCABULARY = new Set([
@@ -28,6 +28,13 @@ const NORMALIZED_ARCH_VOCABULARY = new Set([
     "loong64",
 ]);
 
+const OS_VARIANT_VOCABULARY = new Set([
+    "desktop",
+    "server",
+    "domain-controller",
+    "unknown",
+]);
+
 test("vael:os registry, list, and module namespace share frozen identity", async () => {
     const list = Vael.getBuiltInModulesList();
     assert.ok(list.includes("vael:os"), `vael:os missing from list: ${JSON.stringify(list)}`);
@@ -48,13 +55,16 @@ test("vael:os registry, list, and module namespace share frozen identity", async
 
     const exported = Object.keys(os).sort();
     const registered = Object.keys(registry).sort();
-    assert.equals(exported, ["arch", "platform"]);
-    assert.equals(registered, ["arch", "platform"]);
+    assert.equals(exported, ["arch", "platform", "release"]);
+    assert.equals(registered, ["arch", "platform", "release"]);
 
     assert.strictEquals(platform, os.platform);
     assert.strictEquals(arch, os.arch);
+    assert.strictEquals(release, os.release);
+    assert.strictEquals(typeof release, "function");
     assert.strictEquals(os.platform, registry.platform);
     assert.strictEquals(os.arch, registry.arch);
+    assert.strictEquals(os.release, registry.release);
 });
 
 test("vael:os exposes non-empty strings in normalized target vocabulary", () => {
@@ -79,10 +89,43 @@ test("vael:os exposes non-empty strings in normalized target vocabulary", () => 
     );
 });
 
+test("vael:os.release returns frozen OsRelease metadata with valid variant", () => {
+    const info = release();
+    assert.ok(info !== null && typeof info === "object");
+    assert.strictEquals(Object.isFrozen(info), true);
+
+    const expectedFields = [
+        "id",
+        "name",
+        "prettyName",
+        "version",
+        "versionId",
+        "codename",
+        "build",
+        "edition",
+        "variant",
+    ];
+    for (const field of expectedFields) {
+        assert.strictEquals(typeof info[field], "string", `${field} must be a string`);
+    }
+
+    assert.ok(info.id.length > 0, "release().id must not be empty");
+    assert.ok(info.name.length > 0, "release().name must not be empty");
+    assert.ok(info.prettyName.length > 0, "release().prettyName must not be empty");
+    assert.ok(
+        OS_VARIANT_VOCABULARY.has(info.variant),
+        `unexpected release().variant: ${info.variant}`,
+    );
+
+    assert.throws(() => {
+        info.id = "mutated";
+    }, TypeError);
+});
+
 test("vael:os resists mutation and rejects bare specifiers", async () => {
     const registry = Vael.getBuiltInModule("vael:os");
 
-    for (const name of ["platform", "arch"]) {
+    for (const name of ["platform", "arch", "release"]) {
         assert.throws(() => {
             os[name] = "replaced";
         }, TypeError);

@@ -32,6 +32,7 @@ const VAEL_AND_GLOBAL_FORBIDDEN: &[&str] = &[
 const V8_SPECIFIERS: &[&str] = &[
     "vael:age",
     "vael:ansi",
+    "vael:archive",
     "vael:assert",
     "vael:chars",
     "vael:console",
@@ -47,8 +48,10 @@ const V8_SPECIFIERS: &[&str] = &[
     "vael:fmt/printf",
     "vael:fmt/strip-ansi-code",
     "vael:fs",
+    "vael:fs/acl",
     "vael:http",
     "vael:os",
+    "vael:os/dirs",
     "vael:path",
     "vael:slices",
     "vael:ssh",
@@ -74,6 +77,7 @@ const V8_SPECIFIERS: &[&str] = &[
 
 const LITE_SPECIFIERS: &[&str] = &[
     "vael:ansi",
+    "vael:archive",
     "vael:assert",
     "vael:chars",
     "vael:console",
@@ -87,7 +91,9 @@ const LITE_SPECIFIERS: &[&str] = &[
     "vael:fmt/printf",
     "vael:fmt/strip-ansi-code",
     "vael:fs",
+    "vael:fs/acl",
     "vael:os",
+    "vael:os/dirs",
     "vael:path",
     "vael:slices",
     "vael:ssh",
@@ -510,6 +516,40 @@ fn globals_and_index_match_profile_surfaces() {
         assert!(
             v8_crypto.contains(async_name),
             "Profile::V8 vael:crypto must declare `{async_name}`"
+        );
+    }
+    for blake_name in [
+        "export function blake3(",
+        "export function blake3Keyed(",
+        "export function blake3DeriveKey(",
+        "export function blake2b(",
+        "export function blake2s(",
+    ] {
+        assert!(
+            lite_crypto.contains(blake_name),
+            "Profile::Lite vael:crypto must declare `{blake_name}`"
+        );
+        assert!(
+            v8_crypto.contains(blake_name),
+            "Profile::V8 vael:crypto must declare `{blake_name}`"
+        );
+    }
+
+    let lite_archive = module_dts(Profile::Lite, "vael:archive").expect("Lite vael:archive dts");
+    let v8_archive = module_dts(Profile::V8, "vael:archive").expect("V8 vael:archive dts");
+    for async_name in [
+        "export function create(",
+        "export function extract(",
+        "export function list(",
+        "export function readEntry(",
+    ] {
+        assert!(
+            !lite_archive.contains(async_name),
+            "Profile::Lite vael:archive must not declare `{async_name}`"
+        );
+        assert!(
+            v8_archive.contains(async_name),
+            "Profile::V8 vael:archive must declare `{async_name}`"
         );
     }
 

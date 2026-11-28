@@ -15,27 +15,29 @@ cargo tree --locked -p vaeljs-dts -e normal
 
 ## Profiles
 
-* `Profile::V8` (`vjs` / `vaeljs`, `Vael.engine === "vael"`, 40 modules total):
+* `Profile::V8` (`vjs` / `vaeljs`, `Vael.engine === "vael"`, 43 modules total):
   * `console`: `log`, `debug`, `info`, `warn`, `error`
-  * 29 `vael:*` built-in modules: `vael:age`, `vael:ansi`, `vael:assert`,
-    `vael:chars`, `vael:console`, `vael:cron`, `vael:crypto`, `vael:db`,
-    `vael:exec`, `vael:fetch`, `vael:fmt`, `vael:fmt/bytes`,
+  * 32 `vael:*` built-in modules: `vael:age`, `vael:ansi`, `vael:archive`,
+    `vael:assert`, `vael:chars`, `vael:console`, `vael:cron`, `vael:crypto`,
+    `vael:db`, `vael:exec`, `vael:fetch`, `vael:fmt`, `vael:fmt/bytes`,
     `vael:fmt/duration`, `vael:fmt/inspect`, `vael:fmt/printf`,
-    `vael:fmt/strip-ansi-code`, `vael:fs`, `vael:http`, `vael:os`,
-    `vael:path`, `vael:slices`, `vael:ssh`, `vael:stdio`, `vael:strings`,
-    `vael:template`, `vael:test`, `vael:uuid`, `vael:uuid/v4`, `vael:uuid/v7`
+    `vael:fmt/strip-ansi-code`, `vael:fs`, `vael:fs/acl`, `vael:http`,
+    `vael:os`, `vael:os/dirs`, `vael:path`, `vael:slices`, `vael:ssh`,
+    `vael:stdio`, `vael:strings`, `vael:template`, `vael:test`, `vael:uuid`,
+    `vael:uuid/v4`, `vael:uuid/v7`
   * 11 `node:*` compatibility modules: `node:buffer`, `node:child_process`,
     `node:crypto`, `node:fs`, `node:fs/promises`, `node:os`, `node:path`,
     `node:path/posix`, `node:path/win32`, `node:process`, `node:url`
-* `Profile::Lite` (`vjs-lite` / `vaeljs-lite`, `Vael.engine === "vael-lite"`, 34 modules total):
+* `Profile::Lite` (`vjs-lite` / `vaeljs-lite`, `Vael.engine === "vael-lite"`, 37 modules total):
   * `console`: `log`, `debug`, `info`, `warn`, `error`
-  * 24 `vael:*` built-in modules: `vael:ansi`, `vael:assert`, `vael:chars`,
-    `vael:console`, `vael:crypto` (13 synchronous exports only), `vael:exec` (11
-    synchronous exports only), `vael:fetch` (3 synchronous exports only),
-    `vael:fmt`, `vael:fmt/bytes`, `vael:fmt/duration`, `vael:fmt/inspect`,
-    `vael:fmt/printf`, `vael:fmt/strip-ansi-code`, `vael:fs`, `vael:os`,
-    `vael:path`, `vael:slices`, `vael:ssh`, `vael:strings`, `vael:template`,
-    `vael:test`, `vael:uuid`, `vael:uuid/v4`, `vael:uuid/v7`
+  * 27 `vael:*` built-in modules: `vael:ansi`, `vael:archive` (8 synchronous
+    exports only), `vael:assert`, `vael:chars`, `vael:console`, `vael:crypto`
+    (18 synchronous exports only), `vael:exec` (11 synchronous exports only),
+    `vael:fetch` (3 synchronous exports only), `vael:fmt`, `vael:fmt/bytes`,
+    `vael:fmt/duration`, `vael:fmt/inspect`, `vael:fmt/printf`,
+    `vael:fmt/strip-ansi-code`, `vael:fs`, `vael:fs/acl`, `vael:os`,
+    `vael:os/dirs`, `vael:path`, `vael:slices`, `vael:ssh`, `vael:strings`,
+    `vael:template`, `vael:test`, `vael:uuid`, `vael:uuid/v4`, `vael:uuid/v7`
   * 10 `node:*` compatibility modules: `node:buffer`, `node:child_process`
     (sync only), `node:crypto`, `node:fs` (sync only), `node:os`, `node:path`,
     `node:path/posix`, `node:path/win32`, `node:process`, `node:url`
