@@ -2,6 +2,7 @@
     "use strict";
 
     const NativeError = Error;
+    const NativeRangeError = RangeError;
     const NativeTypeError = TypeError;
     const create = Object.create;
     const freeze = Object.freeze;
@@ -1229,6 +1230,51 @@
     // bytes
     // -------------------------------------------------------------------------
 
+    const LOCALE_SUPPORTS_FRACTION_DIGITS =
+        numberToLocaleString(1, "en-US", { minimumFractionDigits: 2 }) === "1.00";
+
+    function formatFixedFraction(num, options) {
+        const min =
+            options.minimumFractionDigits === undefined ? 0 : options.minimumFractionDigits;
+        const max =
+            options.maximumFractionDigits === undefined
+                ? min > 3
+                    ? min
+                    : 3
+                : options.maximumFractionDigits;
+        if (
+            typeof min !== "number" ||
+            typeof max !== "number" ||
+            !numberIsFinite(min) ||
+            !numberIsFinite(max) ||
+            min < 0 ||
+            min > 20 ||
+            max < 0 ||
+            max > 20 ||
+            min > max
+        ) {
+            throw new NativeRangeError("Invalid fraction digits option");
+        }
+        let str = numberToFixed(num, max);
+        if (max > min) {
+            const dot = strIndexOf(str, ".");
+            if (dot !== -1) {
+                let end = str.length;
+                const keepEnd = dot + 1 + min;
+                while (end > keepEnd && str[end - 1] === "0") {
+                    end--;
+                }
+                if (end === dot + 1) {
+                    end = dot;
+                }
+                if (end < str.length) {
+                    str = strSlice(str, 0, end);
+                }
+            }
+        }
+        return str;
+    }
+
     function getBytesLocaleOptions(opts) {
         const max = opts.maximumFractionDigits;
         const min = opts.minimumFractionDigits;
@@ -1241,10 +1287,19 @@
 
     function formatBytesLocale(num, locale, options) {
         if (typeof locale === "string" || isArray(locale)) {
-            return numberToLocaleString(num, locale, options);
+            if (options === undefined || LOCALE_SUPPORTS_FRACTION_DIGITS) {
+                return numberToLocaleString(num, locale, options);
+            }
+            return formatFixedFraction(num, options);
         }
-        if (locale === true || options !== undefined) {
-            return numberToLocaleString(num, undefined, options);
+        if (locale === true) {
+            if (options === undefined || LOCALE_SUPPORTS_FRACTION_DIGITS) {
+                return numberToLocaleString(num, undefined, options);
+            }
+            return formatFixedFraction(num, options);
+        }
+        if (options !== undefined) {
+            return formatFixedFraction(num, options);
         }
         return numberToString(num);
     }

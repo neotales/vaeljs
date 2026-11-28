@@ -250,7 +250,8 @@ test("vael:ansi constants and enum objects have exact values and are frozen", ()
     assert.strictEquals(RESET, "\x1b[0m");
 
     assert.strictEquals(Object.isFrozen(ColorLevel), true);
-    assert.equals(ColorLevel, {
+    assert.strictEquals(Object.getPrototypeOf(ColorLevel), null);
+    assert.equals({ ...ColorLevel }, {
         NONE: 0,
         BASIC: 1,
         ANSI256: 2,
@@ -258,7 +259,8 @@ test("vael:ansi constants and enum objects have exact values and are frozen", ()
     });
 
     assert.strictEquals(Object.isFrozen(CursorShape), true);
-    assert.equals(CursorShape, {
+    assert.strictEquals(Object.getPrototypeOf(CursorShape), null);
+    assert.equals({ ...CursorShape }, {
         DEFAULT: 0,
         BLOCK_BLINK: 1,
         BLOCK: 2,
@@ -459,6 +461,8 @@ test("cursor movement, erase/clear, scroll, alt-screen, line-wrap, title, hyperl
     assert.ok(!dirtyTitle.slice(4, -1).includes("\x07"));
     assert.ok(!dirtyTitle.slice(4, -1).includes("\x1b"));
     assert.ok(!dirtyTitle.slice(4, -1).includes("\n"));
+    assert.ok(!dirtyTitle.includes("[31m"));
+    assert.strictEquals(dirtyTitle, "\x1b]0;SafeTitle\x07");
 
     // hyperlink (OSC 8) strips embedded control characters from url and id
     const link = hyperlink("VaelJS", "https://vaeljs.com");
@@ -470,6 +474,8 @@ test("cursor movement, erase/clear, scroll, alt-screen, line-wrap, title, hyperl
     const dirtyLink = hyperlink("Click", "https://example.com/\x07\x1b[31m\npath", "bad\x1b\x07id");
     assert.ok(!dirtyLink.includes("[31m"));
     assert.ok(!dirtyLink.includes("\n"));
+    assert.ok(dirtyLink.includes("id=badid"));
+    assert.ok(dirtyLink.includes("https://example.com/path"));
 
     assert.strictEquals(syncOutputStart(), "\x1b[?2026h");
     assert.strictEquals(syncOutputEnd(), "\x1b[?2026l");

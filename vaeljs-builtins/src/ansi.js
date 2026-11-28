@@ -650,17 +650,18 @@
     }
 
     function sanitizeOscText(str) {
+        const stripped = stripAnsi(str);
         let out = "";
         let start = 0;
-        for (let i = 0; i < str.length; i++) {
-            const code = charCodeAt(str, i);
+        for (let i = 0; i < stripped.length; i++) {
+            const code = charCodeAt(stripped, i);
             if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
-                if (i > start) out += strSlice(str, start, i);
+                if (i > start) out += strSlice(stripped, start, i);
                 start = i + 1;
             }
         }
-        if (start === 0) return str;
-        if (start < str.length) out += strSlice(str, start, str.length);
+        if (start === 0) return stripped;
+        if (start < stripped.length) out += strSlice(stripped, start, stripped.length);
         return out;
     }
 

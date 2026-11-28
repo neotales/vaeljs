@@ -11,7 +11,6 @@ const BEGIN_MARKER: &str = "<<VAEL_ANSI_FMT_BEGIN>>";
 #[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]
 const END_MARKER: &str = "<<VAEL_ANSI_FMT_END>>";
 
-#[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]
 fn run_js(source: &str) {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");
@@ -22,17 +21,41 @@ fn run_js(source: &str) {
 
 /// Child entry invoked by [`run_isolated_env`] so environment variables and
 /// piped stdout (`std::io::stdout()`) are tested cleanly without mutating the
-/// parent test process environment.
+/// parent test process environment. Returns immediately when invoked in a
+/// normal test run without `VAEL_ANSI_FMT_CHILD_SCRIPT`.
+#[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]
 #[test]
-#[ignore]
 fn child_runner() {
-    let script = std::env::var("VAEL_ANSI_FMT_CHILD_SCRIPT")
-        .expect("VAEL_ANSI_FMT_CHILD_SCRIPT must be set for child_runner");
+    let Ok(script) = std::env::var("VAEL_ANSI_FMT_CHILD_SCRIPT") else {
+        return;
+    };
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("child.js");
     fs::write(&file, script).expect("write child script");
     let mut runtime = Runtime::new().expect("runtime");
     runtime.run_file(&file).expect("child script failed");
+}
+
+#[cfg(not(any(feature = "vael-ansi", feature = "vael-fmt")))]
+#[test]
+fn ansi_and_fmt_absent_when_features_disabled() {
+    run_js(
+        r#"
+const list = Vael.getBuiltInModulesList();
+for (const spec of [
+    "vael:ansi",
+    "vael:fmt",
+    "vael:fmt/bytes",
+    "vael:fmt/duration",
+    "vael:fmt/inspect",
+    "vael:fmt/printf",
+    "vael:fmt/strip-ansi-code",
+]) {
+    if (list.includes(spec)) throw new Error(`unexpected ${spec}`);
+    if (Vael.getBuiltInModule(spec) !== undefined) throw new Error(`unexpected registry ${spec}`);
+}
+"#,
+    );
 }
 
 /// Runs `script` in a clean child test process with the specified environment
@@ -42,8 +65,7 @@ fn child_runner() {
 fn run_isolated_env(script: &str, set_env: &[(&str, &str)], unset_env: &[&str]) -> String {
     let exe = std::env::current_exe().expect("current test binary");
     let mut cmd = Command::new(exe);
-    cmd.arg("--ignored")
-        .arg("--exact")
+    cmd.arg("--exact")
         .arg("child_runner")
         .arg("--nocapture")
         .env("VAEL_ANSI_FMT_CHILD_SCRIPT", script);

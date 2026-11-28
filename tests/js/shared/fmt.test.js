@@ -140,7 +140,8 @@ test("sprintf supports core POSIX/Go verbs, flags, width, precision, and positio
         sprintf("dec[%d]=%d hex[%[1]d]=%#x oct[%[1]d]=%#o %s", 1, 255, "Third"),
         "dec[1]=255 hex[1]=0xff oct[1]=0377 Third",
     );
-    assert.strictEquals(sprintf("%[2]*.[1]*d", 3, 5, 9), "  009");
+    assert.strictEquals(sprintf("%[2]*.[1]*[3]d", 3, 5, 9), "  009");
+    assert.strictEquals(sprintf("%[2]*.[1]*d", 3, 5), "  005");
     assert.strictEquals(sprintf("%<.2f", [1.2345, 0.98765]), "[ 1.23, 0.99 ]");
 });
 
@@ -165,11 +166,13 @@ test("setNoColor toggles %i / %I output cleanly", () => {
         assert.ok(!plain.includes("\x1b["));
 
         const multiline = sprintf("%i", { a: 1 });
-        assert.strictEquals(multiline, "{ a: 1 }");
+        assert.strictEquals(multiline, "{\n  a: 1\n}");
 
         setNoColor(false);
-        const after = sprintf("%I", { a: 1 });
-        assert.strictEquals(stripAnsiCode(after), "{ a: 1 }");
+        const afterCompact = sprintf("%I", { a: 1 });
+        assert.strictEquals(stripAnsiCode(afterCompact), "{ a: 1 }");
+        const afterMultiline = sprintf("%i", { a: 1 });
+        assert.strictEquals(stripAnsiCode(afterMultiline), "{\n  a: 1\n}");
     } finally {
         setNoColor(false);
     }
