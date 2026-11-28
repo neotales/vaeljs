@@ -28,7 +28,7 @@ use vaeljs_ssh_core::{
 };
 
 use crate::native::{
-    freeze_native, parse_options, set_null_proto, throw_coded_error, with_uint8_array_bytes,
+    freeze_native, parse_options, set_null_proto, throw_coded_error, with_uint8_array_bytes_ex,
 };
 
 /// Creates the frozen public registry object for `vael:ssh`.
@@ -126,10 +126,18 @@ fn copy_string<'js>(
     })
 }
 
+fn require_string_arg<'js>(ctx: &Ctx<'js>, value: &Value<'js>, type_msg: &str) -> Result<()> {
+    if !value.is_string() {
+        return Err(Exception::throw_type(ctx, type_msg));
+    }
+    Ok(())
+}
+
 fn read_sftp_path<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
     type_msg: &str,
+    on_too_long: fn(&Ctx<'js>) -> rquickjs::Error,
     invalid_reason: &'static str,
 ) -> Result<String> {
     let text = read_string_inner(
@@ -137,7 +145,7 @@ fn read_sftp_path<'js>(
         value,
         type_msg,
         MAX_SFTP_PATH_BYTES,
-        |ctx| throw_ssh_error(ctx, SshError::argument(invalid_reason)),
+        on_too_long,
         |text| {
             let mut out = String::new();
             out.try_reserve_exact(text.len())
@@ -152,21 +160,25 @@ fn read_sftp_path<'js>(
     Ok(text)
 }
 
-fn read_remote_path<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<String> {
+fn copy_remote_path<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<String> {
+    const REASON: &str =
+        "remotePath must be a non-empty path of at most 4096 bytes without NUL bytes";
     read_sftp_path(
         ctx,
         value,
         "remotePath must be a string",
-        "remotePath must be a non-empty path of at most 4096 bytes without NUL bytes",
+        |ctx| throw_ssh_error(ctx, SshError::argument(REASON)),
+        REASON,
     )
 }
 
-fn read_local_path<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<String> {
+fn copy_local_path<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<String> {
     read_sftp_path(
         ctx,
         value,
         "localPath must be a string",
-        "localPath must be a non-empty path of at most 4096 bytes without NUL bytes",
+        limit_error,
+        "localPath must be a non-empty path without NUL bytes",
     )
 }
 
@@ -221,16 +233,28 @@ fn copy_bytes<'js>(
     type_msg: &str,
     max: usize,
 ) -> Result<Vec<u8>> {
-    with_uint8_array_bytes(ctx, value, type_msg, |slice| {
-        if slice.len() > max {
-            return Err(limit_error(ctx));
-        }
-        let mut out = Vec::new();
-        out.try_reserve_exact(slice.len())
-            .map_err(|_| limit_error(ctx))?;
-        out.extend_from_slice(slice);
-        Ok(out)
-    })
+    with_uint8_array_bytes_ex(
+        ctx,
+        value,
+        type_msg,
+        |ctx| Exception::throw_type(ctx, "Uint8Array buffer is detached or out of bounds"),
+        |slice, is_shared| {
+            if is_shared {
+                return Err(Exception::throw_type(
+                    ctx,
+                    "SharedArrayBuffer-backed Uint8Array is not supported",
+                ));
+            }
+            if slice.len() > max {
+                return Err(limit_error(ctx));
+            }
+            let mut out = Vec::new();
+            out.try_reserve_exact(slice.len())
+                .map_err(|_| limit_error(ctx))?;
+            out.extend_from_slice(slice);
+            Ok(out)
+        },
+    )
 }
 
 fn optional_bytes<'js>(
@@ -260,16 +284,28 @@ fn optional_secret_bytes<'js>(
     if value.is_undefined() {
         return Ok(None);
     }
-    with_uint8_array_bytes(ctx, value, type_msg, |slice| {
-        if slice.len() > max {
-            return Err(limit_error(ctx));
-        }
-        let mut out = Zeroizing::new(Vec::new());
-        out.try_reserve_exact(slice.len())
-            .map_err(|_| limit_error(ctx))?;
-        out.extend_from_slice(slice);
-        Ok(Some(out))
-    })
+    with_uint8_array_bytes_ex(
+        ctx,
+        value,
+        type_msg,
+        |ctx| Exception::throw_type(ctx, "Uint8Array buffer is detached or out of bounds"),
+        |slice, is_shared| {
+            if is_shared {
+                return Err(Exception::throw_type(
+                    ctx,
+                    "SharedArrayBuffer-backed Uint8Array is not supported",
+                ));
+            }
+            if slice.len() > max {
+                return Err(limit_error(ctx));
+            }
+            let mut out = Zeroizing::new(Vec::new());
+            out.try_reserve_exact(slice.len())
+                .map_err(|_| limit_error(ctx))?;
+            out.extend_from_slice(slice);
+            Ok(Some(out))
+        },
+    )
 }
 
 fn optional_bool<'js>(
@@ -608,7 +644,12 @@ fn opt_u32_to_js<'js>(ctx: &Ctx<'js>, value: Option<u32>) -> Value<'js> {
     }
 }
 
+const MAX_SAFE_INTEGER_U64: u64 = 9_007_199_254_740_991;
+
 fn sftp_stat_to_js<'js>(ctx: &Ctx<'js>, stat: SftpStat) -> Result<Object<'js>> {
+    if stat.size > MAX_SAFE_INTEGER_U64 {
+        return Err(limit_error(ctx));
+    }
     let obj = Object::new(ctx.clone())?;
     set_null_proto(ctx, &obj)?;
     define_prop(&obj, "size", stat.size as f64)?;
@@ -664,8 +705,9 @@ fn sftp_stat<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<Obj
             "sftp.stat takes exactly one argument",
         ));
     }
+    require_string_arg(ctx, &args.0[0], "remotePath must be a string")?;
     ensure_connection_open(ctx, id)?;
-    let remote_path = read_remote_path(ctx, &args.0[0])?;
+    let remote_path = copy_remote_path(ctx, &args.0[0])?;
     let stat = {
         let state = ctx
             .userdata::<super::vael::VaelState>()
@@ -685,8 +727,7 @@ fn sftp_read_dir<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result
             "sftp.readDir takes one or two arguments",
         ));
     }
-    ensure_connection_open(ctx, id)?;
-    let remote_path = read_remote_path(ctx, &args.0[0])?;
+    require_string_arg(ctx, &args.0[0], "remotePath must be a string")?;
     let mut max_entries_val: Option<Value<'js>> = None;
     parse_options(
         ctx,
@@ -716,6 +757,8 @@ fn sftp_read_dir<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result
         )? as usize),
         _ => None,
     };
+    ensure_connection_open(ctx, id)?;
+    let remote_path = copy_remote_path(ctx, &args.0[0])?;
     let entries = {
         let state = ctx
             .userdata::<super::vael::VaelState>()
@@ -735,8 +778,7 @@ fn sftp_mkdir<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<()
             "sftp.mkdir takes one or two arguments",
         ));
     }
-    ensure_connection_open(ctx, id)?;
-    let remote_path = read_remote_path(ctx, &args.0[0])?;
+    require_string_arg(ctx, &args.0[0], "remotePath must be a string")?;
     let mut mode_val: Option<Value<'js>> = None;
     parse_options(
         ctx,
@@ -756,6 +798,8 @@ fn sftp_mkdir<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<()
         },
     )?;
     let mode = optional_mode(ctx, mode_val.as_ref())?;
+    ensure_connection_open(ctx, id)?;
+    let remote_path = copy_remote_path(ctx, &args.0[0])?;
     let state = ctx
         .userdata::<super::vael::VaelState>()
         .ok_or(rquickjs::Error::Unknown)?;
@@ -772,8 +816,9 @@ fn sftp_remove<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<(
             "sftp.remove takes exactly one argument",
         ));
     }
+    require_string_arg(ctx, &args.0[0], "remotePath must be a string")?;
     ensure_connection_open(ctx, id)?;
-    let remote_path = read_remote_path(ctx, &args.0[0])?;
+    let remote_path = copy_remote_path(ctx, &args.0[0])?;
     let state = ctx
         .userdata::<super::vael::VaelState>()
         .ok_or(rquickjs::Error::Unknown)?;
@@ -790,8 +835,9 @@ fn sftp_rmdir<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<()
             "sftp.rmdir takes exactly one argument",
         ));
     }
+    require_string_arg(ctx, &args.0[0], "remotePath must be a string")?;
     ensure_connection_open(ctx, id)?;
-    let remote_path = read_remote_path(ctx, &args.0[0])?;
+    let remote_path = copy_remote_path(ctx, &args.0[0])?;
     let state = ctx
         .userdata::<super::vael::VaelState>()
         .ok_or(rquickjs::Error::Unknown)?;
@@ -808,9 +854,8 @@ fn sftp_upload<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<O
             "sftp.upload takes two or three arguments",
         ));
     }
-    ensure_connection_open(ctx, id)?;
-    let local_path = read_local_path(ctx, &args.0[0])?;
-    let remote_path = read_remote_path(ctx, &args.0[1])?;
+    require_string_arg(ctx, &args.0[0], "localPath must be a string")?;
+    require_string_arg(ctx, &args.0[1], "remotePath must be a string")?;
     let mut max_bytes_val: Option<Value<'js>> = None;
     let mut overwrite_val: Option<Value<'js>> = None;
     let mut mode_val: Option<Value<'js>> = None;
@@ -858,6 +903,9 @@ fn sftp_upload<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<O
             "followSymlinks must be a boolean",
         )?,
     };
+    ensure_connection_open(ctx, id)?;
+    let local_path = copy_local_path(ctx, &args.0[0])?;
+    let remote_path = copy_remote_path(ctx, &args.0[1])?;
     let result = {
         let state = ctx
             .userdata::<super::vael::VaelState>()
@@ -877,9 +925,8 @@ fn sftp_download<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result
             "sftp.download takes two or three arguments",
         ));
     }
-    ensure_connection_open(ctx, id)?;
-    let remote_path = read_remote_path(ctx, &args.0[0])?;
-    let local_path = read_local_path(ctx, &args.0[1])?;
+    require_string_arg(ctx, &args.0[0], "remotePath must be a string")?;
+    require_string_arg(ctx, &args.0[1], "localPath must be a string")?;
     let mut max_bytes_val: Option<Value<'js>> = None;
     let mut overwrite_val: Option<Value<'js>> = None;
     parse_options(
@@ -917,6 +964,9 @@ fn sftp_download<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result
         )?,
         ..SftpTransferOptions::default()
     };
+    ensure_connection_open(ctx, id)?;
+    let remote_path = copy_remote_path(ctx, &args.0[0])?;
+    let local_path = copy_local_path(ctx, &args.0[1])?;
     let result = {
         let state = ctx
             .userdata::<super::vael::VaelState>()

@@ -1229,11 +1229,21 @@ const conn = connect({{
 
 const sftp = conn.sftp;
 if (conn.sftp !== sftp) throw Error("conn.sftp getter is not stable");
+if (!Object.isFrozen(conn)) throw Error("conn is not frozen");
 if (Object.getPrototypeOf(sftp) !== null) throw Error("conn.sftp prototype is not null");
 if (!Object.isFrozen(sftp)) throw Error("conn.sftp is not frozen");
 const sftpKeys = Object.keys(sftp).sort().join(",");
 if (sftpKeys !== "download,mkdir,readDir,remove,rmdir,stat,upload") {{
     throw Error("unexpected sftp keys: " + sftpKeys);
+}}
+if (sftp.stat.length !== 1 || sftp.readDir.length !== 1 || sftp.mkdir.length !== 1) {{
+    throw Error("unexpected sftp 1-arg .length");
+}}
+if (sftp.remove.length !== 1 || sftp.rmdir.length !== 1) {{
+    throw Error("unexpected sftp remove/rmdir .length");
+}}
+if (sftp.upload.length !== 2 || sftp.download.length !== 2) {{
+    throw Error("unexpected sftp upload/download .length");
 }}
 
 function expectType(fn, label) {{
@@ -1300,8 +1310,23 @@ expectCode("VAEL_SSH_ARGUMENT", () => sftp.stat("a".repeat(4097)), "stat >4096")
 expectCode("VAEL_SSH_ARGUMENT", () => sftp.stat("\uD800"), "stat surrogate");
 expectCode("VAEL_SSH_ARGUMENT", () => sftp.upload("", "/r"), "upload empty localPath");
 expectCode("VAEL_SSH_ARGUMENT", () => sftp.upload("a\0b", "/r"), "upload NUL localPath");
+expectCode("VAEL_SSH_LIMIT", () => sftp.upload("a".repeat(4097), "/r"), "upload >4096 localPath");
 expectCode("VAEL_SSH_ARGUMENT", () => sftp.download("/r", ""), "download empty localPath");
 expectCode("VAEL_SSH_ARGUMENT", () => sftp.download("/r", "a\0b"), "download NUL localPath");
+expectCode("VAEL_SSH_LIMIT", () => sftp.download("/r", "a".repeat(4097)), "download >4096 localPath");
+
+// Validation order parity: JS types/options before path content validation
+expectType(() => sftp.readDir("", {{ badOpt: 1 }}), "readDir empty path + unknown option");
+expectRange(() => sftp.readDir("", {{ maxEntries: 0 }}), "readDir empty path + range option");
+expectType(() => sftp.mkdir("", {{ badOpt: 1 }}), "mkdir empty path + unknown option");
+expectRange(() => sftp.mkdir("", {{ mode: -1 }}), "mkdir empty path + range option");
+expectType(() => sftp.upload("", "/r", {{ badOpt: 1 }}), "upload empty path + unknown option");
+expectRange(() => sftp.download("/r", "", {{ maxBytes: 0 }}), "download empty path + range option");
+
+// SharedArrayBuffer-backed Uint8Array must be rejected with TypeError
+const sab = new SharedArrayBuffer(16);
+const sabView = new Uint8Array(sab);
+expectType(() => conn.exec(sabView), "exec SharedArrayBuffer");
 
 // Option validation
 expectType(() => sftp.readDir("/a", null), "readDir null opts");
@@ -1357,11 +1382,16 @@ if (conn.closed) throw Error("validation error closed connection");
 const okExec = conn.exec("still-open");
 if (okExec.status !== 0) throw Error("exec failed after validation errors");
 
-// Explicit close makes every sftp method (even detached) throw VAEL_SSH_CLOSED
+// Explicit close makes every sftp method (even detached) throw VAEL_SSH_CLOSED,
+// while JS argument type/option errors still surface before VAEL_SSH_CLOSED.
 const {{ stat, readDir, mkdir, remove, rmdir, upload, download }} = conn.sftp;
 conn.close();
 if (!conn.closed) throw Error("conn.closed not true after close()");
 
+expectType(() => stat(123), "closed stat non-string");
+expectType(() => readDir("/a", {{ badOpt: 1 }}), "closed readDir unknown option");
+expectRange(() => mkdir("/a", {{ mode: -1 }}), "closed mkdir range option");
+expectCode("VAEL_SSH_CLOSED", () => stat(""), "closed stat empty string");
 expectCode("VAEL_SSH_CLOSED", () => stat("/a"), "detached stat after close");
 expectCode("VAEL_SSH_CLOSED", () => readDir("/a"), "detached readDir after close");
 expectCode("VAEL_SSH_CLOSED", () => mkdir("/a"), "detached mkdir after close");
@@ -1504,16 +1534,62 @@ fn sshd_and_ssh_agent_end_to_end_sftp_and_exec() {
     use std::process::{Child, Command, Stdio};
     use std::time::Instant;
 
-    let required_bins = [
-        "/usr/bin/sshd",
-        "/usr/bin/ssh-agent",
-        "/usr/bin/ssh-keygen",
-        "/usr/bin/ssh-add",
-    ];
-    if required_bins.iter().any(|p| !Path::new(p).exists()) {
+    fn find_binary(name: &str, fallbacks: &[&str]) -> Option<PathBuf> {
+        for candidate in fallbacks {
+            let path = Path::new(candidate);
+            if path.is_file() {
+                return Some(path.to_path_buf());
+            }
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    let (Some(sshd_bin), Some(ssh_agent_bin), Some(ssh_keygen_bin), Some(ssh_add_bin)) = (
+        find_binary(
+            "sshd",
+            &[
+                "/usr/sbin/sshd",
+                "/usr/bin/sshd",
+                "/opt/homebrew/sbin/sshd",
+                "/usr/local/sbin/sshd",
+            ],
+        ),
+        find_binary(
+            "ssh-agent",
+            &[
+                "/usr/bin/ssh-agent",
+                "/opt/homebrew/bin/ssh-agent",
+                "/usr/local/bin/ssh-agent",
+            ],
+        ),
+        find_binary(
+            "ssh-keygen",
+            &[
+                "/usr/bin/ssh-keygen",
+                "/opt/homebrew/bin/ssh-keygen",
+                "/usr/local/bin/ssh-keygen",
+            ],
+        ),
+        find_binary(
+            "ssh-add",
+            &[
+                "/usr/bin/ssh-add",
+                "/opt/homebrew/bin/ssh-add",
+                "/usr/local/bin/ssh-add",
+            ],
+        ),
+    ) else {
         eprintln!("skipping sshd/ssh-agent V8 e2e test: required OpenSSH binaries not present");
         return;
-    }
+    };
 
     struct ChildGuard(Child);
     impl Drop for ChildGuard {
@@ -1529,7 +1605,7 @@ fn sshd_and_ssh_agent_end_to_end_sftp_and_exec() {
     let host_key_path = tmp.path().join("ssh_host_ed25519_key");
     let client_key_path = tmp.path().join("id_ed25519");
     for key_path in [&host_key_path, &client_key_path] {
-        let status = Command::new("/usr/bin/ssh-keygen")
+        let status = Command::new(&ssh_keygen_bin)
             .args(["-t", "ed25519", "-N", "", "-q", "-f"])
             .arg(key_path)
             .status()
@@ -1586,7 +1662,7 @@ fn sshd_and_ssh_agent_end_to_end_sftp_and_exec() {
     fs::write(&config_path, config).expect("write sshd_config");
 
     let mut sshd = ChildGuard(
-        Command::new("/usr/bin/sshd")
+        Command::new(&sshd_bin)
             .args(["-D", "-e", "-f"])
             .arg(&config_path)
             .stdin(Stdio::null())
@@ -1615,7 +1691,7 @@ fn sshd_and_ssh_agent_end_to_end_sftp_and_exec() {
 
     let socket_path: PathBuf = tmp.path().join("agent.sock");
     let mut agent = ChildGuard(
-        Command::new("/usr/bin/ssh-agent")
+        Command::new(&ssh_agent_bin)
             .arg("-D")
             .arg("-a")
             .arg(&socket_path)
@@ -1640,7 +1716,7 @@ fn sshd_and_ssh_agent_end_to_end_sftp_and_exec() {
         );
         thread::sleep(Duration::from_millis(15));
     }
-    let add_out = Command::new("/usr/bin/ssh-add")
+    let add_out = Command::new(&ssh_add_bin)
         .arg(&client_key_path)
         .env("SSH_AUTH_SOCK", &socket_path)
         .output()

@@ -1240,7 +1240,10 @@ expectRange(() => conn.sftp.upload("/a", "/b", {{ maxBytes: 1.5 }}), "upload max
 expectRange(() => conn.sftp.upload("/a", "/b", {{ mode: -1 }}), "upload mode -1");
 expectRange(() => conn.sftp.upload("/a", "/b", {{ mode: 0o10000 }}), "upload mode > 0o7777");
 expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.upload("", "/b"), "upload empty local");
+expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.upload("a\0b", "/b"), "upload NUL local");
+expectCode("VAEL_SSH_LIMIT", () => conn.sftp.upload("a".repeat(4097), "/b"), "upload >4096 local");
 expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.upload("/a", ""), "upload empty remote");
+expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.upload("/a", "b".repeat(4097)), "upload >4096 remote");
 
 // download arity & options validation
 expectType(() => conn.sftp.download(), "download 0 args");
@@ -1258,13 +1261,33 @@ expectRange(() => conn.sftp.download("/a", "/b", {{ maxBytes: 0 }}), "download m
 expectRange(() => conn.sftp.download("/a", "/b", {{ maxBytes: 536870913 }}), "download maxBytes > 512MiB");
 expectRange(() => conn.sftp.download("/a", "/b", {{ maxBytes: 1.5 }}), "download maxBytes float");
 expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.download("", "/b"), "download empty remote");
+expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.download("a".repeat(4097), "/b"), "download >4096 remote");
 expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.download("/a", ""), "download empty local");
+expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.download("/a", "b\0c"), "download NUL local");
+expectCode("VAEL_SSH_LIMIT", () => conn.sftp.download("/a", "b".repeat(4097)), "download >4096 local");
+
+// Validation order parity: JS types/options before path content validation
+expectType(() => conn.sftp.readDir("", {{ unknown: 1 }}), "readDir empty path + unknown opt");
+expectRange(() => conn.sftp.readDir("", {{ maxEntries: 0 }}), "readDir empty path + range opt");
+expectType(() => conn.sftp.mkdir("", {{ unknown: 1 }}), "mkdir empty path + unknown opt");
+expectRange(() => conn.sftp.mkdir("", {{ mode: -1 }}), "mkdir empty path + range opt");
+expectType(() => conn.sftp.upload("", "/b", {{ unknown: 1 }}), "upload empty local + unknown opt");
+expectRange(() => conn.sftp.download("/a", "", {{ maxBytes: 0 }}), "download empty local + range opt");
+
+// SharedArrayBuffer-backed Uint8Array rejected with TypeError
+const sab = new SharedArrayBuffer(16);
+const sabView = new Uint8Array(sab);
+expectType(() => conn.exec(sabView), "exec SharedArrayBuffer");
 
 if (conn.closed !== false) throw Error("validation errors closed connection");
 
 conn.close();
 if (conn.closed !== true) throw Error("conn.close did not close");
 
+expectType(() => conn.sftp.stat(123), "closed stat non-string");
+expectType(() => conn.sftp.readDir("/a", {{ unknown: 1 }}), "closed readDir unknown opt");
+expectRange(() => conn.sftp.mkdir("/a", {{ mode: -1 }}), "closed mkdir range opt");
+expectCode("VAEL_SSH_CLOSED", () => conn.sftp.stat(""), "closed stat empty path");
 expectCode("VAEL_SSH_CLOSED", () => conn.sftp.stat("/a"), "stat after close");
 expectCode("VAEL_SSH_CLOSED", () => conn.sftp.readDir("/a"), "readDir after close");
 expectCode("VAEL_SSH_CLOSED", () => conn.sftp.mkdir("/a"), "mkdir after close");
@@ -1292,16 +1315,64 @@ expectCode("VAEL_SSH_CLOSED", () => conn.sftp.download("/a", "/b"), "download af
         use std::process::{Child, Command, Stdio};
         use std::sync::atomic::AtomicU64;
 
-        for bin in [
-            "/usr/bin/sshd",
-            "/usr/bin/ssh-agent",
-            "/usr/bin/ssh-add",
-            "/usr/bin/ssh-keygen",
-        ] {
-            if !Path::new(bin).exists() {
-                return;
+        fn find_binary(name: &str, fallbacks: &[&str]) -> Option<PathBuf> {
+            for candidate in fallbacks {
+                let path = Path::new(candidate);
+                if path.is_file() {
+                    return Some(path.to_path_buf());
+                }
             }
+            if let Some(path_var) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&path_var) {
+                    let candidate = dir.join(name);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+            None
         }
+
+        let (Some(sshd_bin), Some(ssh_agent_bin), Some(ssh_add_bin), Some(ssh_keygen_bin)) = (
+            find_binary(
+                "sshd",
+                &[
+                    "/usr/sbin/sshd",
+                    "/usr/bin/sshd",
+                    "/opt/homebrew/sbin/sshd",
+                    "/usr/local/sbin/sshd",
+                ],
+            ),
+            find_binary(
+                "ssh-agent",
+                &[
+                    "/usr/bin/ssh-agent",
+                    "/opt/homebrew/bin/ssh-agent",
+                    "/usr/local/bin/ssh-agent",
+                ],
+            ),
+            find_binary(
+                "ssh-add",
+                &[
+                    "/usr/bin/ssh-add",
+                    "/opt/homebrew/bin/ssh-add",
+                    "/usr/local/bin/ssh-add",
+                ],
+            ),
+            find_binary(
+                "ssh-keygen",
+                &[
+                    "/usr/bin/ssh-keygen",
+                    "/opt/homebrew/bin/ssh-keygen",
+                    "/usr/local/bin/ssh-keygen",
+                ],
+            ),
+        ) else {
+            eprintln!(
+                "skipping sshd/ssh-agent Lite e2e test: required OpenSSH binaries not present"
+            );
+            return;
+        };
 
         static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1338,7 +1409,7 @@ expectCode("VAEL_SSH_CLOSED", () => conn.sftp.download("/a", "/b"), "download af
         let host_key_path = dir.path.join("ssh_host_ed25519_key");
         let client_key_path = dir.path.join("id_ed25519");
         for key in [&host_key_path, &client_key_path] {
-            let status = Command::new("/usr/bin/ssh-keygen")
+            let status = Command::new(&ssh_keygen_bin)
                 .args(["-t", "ed25519", "-N", "", "-q", "-f"])
                 .arg(key)
                 .status()
@@ -1385,14 +1456,14 @@ expectCode("VAEL_SSH_CLOSED", () => conn.sftp.download("/a", "/b"), "download af
         fs::write(&config_path, config).expect("write sshd_config");
 
         let mut sshd = ChildGuard(
-            Command::new("/usr/bin/sshd")
+            Command::new(&sshd_bin)
                 .args(["-D", "-e", "-f"])
                 .arg(&config_path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
-                .expect("spawn /usr/bin/sshd"),
+                .expect("spawn sshd"),
         );
 
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("socket addr");
@@ -1414,7 +1485,7 @@ expectCode("VAEL_SSH_CLOSED", () => conn.sftp.download("/a", "/b"), "download af
 
         let agent_sock = dir.path.join("agent.sock");
         let mut agent = ChildGuard(
-            Command::new("/usr/bin/ssh-agent")
+            Command::new(&ssh_agent_bin)
                 .arg("-D")
                 .arg("-a")
                 .arg(&agent_sock)
@@ -1422,7 +1493,7 @@ expectCode("VAEL_SSH_CLOSED", () => conn.sftp.download("/a", "/b"), "download af
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
-                .expect("spawn /usr/bin/ssh-agent"),
+                .expect("spawn ssh-agent"),
         );
         let agent_deadline = Instant::now() + Duration::from_secs(5);
         while !agent_sock.exists() {
@@ -1440,7 +1511,7 @@ expectCode("VAEL_SSH_CLOSED", () => conn.sftp.download("/a", "/b"), "download af
             thread::sleep(Duration::from_millis(15));
         }
 
-        let add_out = Command::new("/usr/bin/ssh-add")
+        let add_out = Command::new(&ssh_add_bin)
             .arg(&client_key_path)
             .env("SSH_AUTH_SOCK", &agent_sock)
             .output()

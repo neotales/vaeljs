@@ -13,7 +13,9 @@ use sqlx::postgres::{
 use sqlx::{Column as _, Row as _, TypeInfo as _, ValueRef as _};
 
 use crate::bind::CompiledSql;
-use crate::common::{BoundedRows, civil_from_unix_days, map_sqlx_common_error};
+use crate::common::{
+    BoundedRows, DiscardGuard, Discardable, civil_from_unix_days, map_sqlx_common_error,
+};
 use crate::config::NetworkConfig;
 use crate::error::Error;
 
@@ -71,7 +73,8 @@ impl PostgresPool {
         compiled: &CompiledSql,
         limit: RowLimit,
     ) -> Result<Vec<Row>, Error> {
-        fetch_on(&self.pool, compiled, limit).await
+        let mut conn = self.acquire().await?;
+        conn.fetch(compiled, limit).await
     }
 
     pub(crate) async fn acquire(&self) -> Result<PostgresConnection, Error> {
@@ -80,14 +83,21 @@ impl PostgresPool {
     }
 }
 
+impl Discardable for PoolConnection<sqlx::Postgres> {
+    fn discard(&mut self) {
+        self.close_on_drop();
+    }
+}
+
 pub(crate) struct PostgresConnection {
     conn: Option<PoolConnection<sqlx::Postgres>>,
 }
 
 impl PostgresConnection {
-    fn conn_mut(&mut self) -> Result<&mut PoolConnection<sqlx::Postgres>, Error> {
+    fn take_guard(&mut self) -> Result<DiscardGuard<PoolConnection<sqlx::Postgres>>, Error> {
         self.conn
-            .as_mut()
+            .take()
+            .map(DiscardGuard::new)
             .ok_or_else(|| Error::from(DbError::new(ProviderErrorKind::Connection)))
     }
 
@@ -98,14 +108,10 @@ impl PostgresConnection {
     }
 
     pub(crate) async fn execute(&mut self, compiled: &CompiledSql) -> Result<u64, Error> {
-        let result = {
-            let conn = self.conn_mut()?;
-            execute_on(&mut **conn, compiled).await
-        };
-        if result.is_err() {
-            self.invalidate();
-        }
-        result
+        let mut guard = self.take_guard()?;
+        let total = execute_on(&mut **guard.inner_mut(), compiled).await?;
+        self.conn = Some(guard.disarm());
+        Ok(total)
     }
 
     pub(crate) async fn fetch(
@@ -113,24 +119,18 @@ impl PostgresConnection {
         compiled: &CompiledSql,
         limit: RowLimit,
     ) -> Result<Vec<Row>, Error> {
-        let result = {
-            let conn = self.conn_mut()?;
-            fetch_on(&mut **conn, compiled, limit).await
-        };
-        if result.is_err() {
-            self.invalidate();
-        }
-        result
+        let mut guard = self.take_guard()?;
+        let rows = fetch_on(&mut **guard.inner_mut(), compiled, limit).await?;
+        self.conn = Some(guard.disarm());
+        Ok(rows)
     }
 
     pub(crate) async fn begin(&mut self) -> Result<PostgresTransaction<'_>, Error> {
-        {
-            let conn = self.conn_mut()?;
-            if let Err(err) = sqlx::Executor::execute(&mut **conn, sqlx::query("BEGIN")).await {
-                self.invalidate();
-                return Err(map_error(err));
-            }
-        }
+        let mut guard = self.take_guard()?;
+        sqlx::Executor::execute(&mut **guard.inner_mut(), sqlx::query("BEGIN"))
+            .await
+            .map_err(map_error)?;
+        self.conn = Some(guard.disarm());
         Ok(PostgresTransaction {
             conn: Some(self),
             poisoned: false,
@@ -185,17 +185,18 @@ impl PostgresTransaction<'_> {
     }
 
     pub(crate) async fn commit(mut self) -> Result<(), Error> {
-        if self.poisoned {
-            return Err(Error::from(DbError::new(ProviderErrorKind::Connection)));
-        }
         let Some(conn) = self.conn.take() else {
             return Err(Error::from(DbError::new(ProviderErrorKind::Connection)));
         };
-        let pg_conn = conn.conn_mut()?;
-        if let Err(err) = sqlx::Executor::execute(&mut **pg_conn, sqlx::query("COMMIT")).await {
+        if self.poisoned {
             conn.invalidate();
-            return Err(map_error(err));
+            return Err(Error::from(DbError::new(ProviderErrorKind::Connection)));
         }
+        let mut guard = conn.take_guard()?;
+        sqlx::Executor::execute(&mut **guard.inner_mut(), sqlx::query("COMMIT"))
+            .await
+            .map_err(map_error)?;
+        conn.conn = Some(guard.disarm());
         Ok(())
     }
 
@@ -203,11 +204,15 @@ impl PostgresTransaction<'_> {
         let Some(conn) = self.conn.take() else {
             return Err(Error::from(DbError::new(ProviderErrorKind::Connection)));
         };
-        let pg_conn = conn.conn_mut()?;
-        if let Err(err) = sqlx::Executor::execute(&mut **pg_conn, sqlx::query("ROLLBACK")).await {
+        if self.poisoned {
             conn.invalidate();
-            return Err(map_error(err));
+            return Err(Error::from(DbError::new(ProviderErrorKind::Connection)));
         }
+        let mut guard = conn.take_guard()?;
+        sqlx::Executor::execute(&mut **guard.inner_mut(), sqlx::query("ROLLBACK"))
+            .await
+            .map_err(map_error)?;
+        conn.conn = Some(guard.disarm());
         Ok(())
     }
 }

@@ -22,14 +22,16 @@
 // for binary age v1 X25519 encryption; `stdio` calls four
 // private host ops that copy or encode bytes, copy a byte range out of a private
 // snapshot, and write to the current process's standard output and standard
-// error. `ssh` calls three private host ops that dial one host, verify an
-// explicit host-key pin or known-hosts document, authenticate, and run one
-// command at a time. None of them is a permission or sandbox
-// and none is gated on a secure context or TLS. `stdio` adds no filesystem,
-// process, environment, or stdin capability. `ssh` adds outbound TCP and SSH
-// command execution; an explicit Unix agent opt-in reads SSH_AUTH_SOCK after
-// host verification, but other modes read no environment and no agent. It adds
-// no filesystem, stdin, or permission capability and never forwards an agent.
+// error. `ssh` calls ten private host ops that dial one host, verify an
+// explicit host-key pin or known-hosts document, authenticate (via password,
+// in-memory private key, or explicit Unix/Windows SSH agent opt-in), run one
+// command at a time, and perform bounded synchronous SFTP operations. None of
+// them is a permission or sandbox and none is gated on a secure context or TLS.
+// `stdio` adds no filesystem, process, environment, or stdin capability. `ssh`
+// adds outbound TCP, SSH command execution, and SFTP file transfer; explicit
+// agent opt-in (`agent: true` or `agentSocket`) contacts the agent only after
+// host verification, while other modes read no environment and no agent. It adds
+// no ambient stdin or permission capability and never forwards an agent.
 // `uuid` calls two private host ops that generate RFC 9562 version 4 and
 // version 7 UUIDs from the operating system CSPRNG and return canonical
 // lowercase text; it has no insecure fallback and promises no monotonic order.
@@ -2137,56 +2139,50 @@
                     if (arguments.length !== 1) {
                         throw new makeTypeError("sftp.stat takes exactly one argument");
                     }
-                    conn.#ensureOpen();
                     return conn.#finishSftp(opSshSftpStat(conn.#id, remotePath));
                 },
-                readDir(remotePath, options) {
+                readDir(remotePath, options = undefined) {
                     if (arguments.length < 1 || arguments.length > 2) {
                         throw new makeTypeError("sftp.readDir takes one or two arguments");
                     }
-                    conn.#ensureOpen();
                     return conn.#finishSftp(opSshSftpReadDir(conn.#id, remotePath, options));
                 },
-                mkdir(remotePath, options) {
+                mkdir(remotePath, options = undefined) {
                     if (arguments.length < 1 || arguments.length > 2) {
                         throw new makeTypeError("sftp.mkdir takes one or two arguments");
                     }
-                    conn.#ensureOpen();
                     conn.#finishSftp(opSshSftpMkdir(conn.#id, remotePath, options));
                 },
                 remove(remotePath) {
                     if (arguments.length !== 1) {
                         throw new makeTypeError("sftp.remove takes exactly one argument");
                     }
-                    conn.#ensureOpen();
                     conn.#finishSftp(opSshSftpRemove(conn.#id, remotePath));
                 },
                 rmdir(remotePath) {
                     if (arguments.length !== 1) {
                         throw new makeTypeError("sftp.rmdir takes exactly one argument");
                     }
-                    conn.#ensureOpen();
                     conn.#finishSftp(opSshSftpRmdir(conn.#id, remotePath));
                 },
-                upload(localPath, remotePath, options) {
+                upload(localPath, remotePath, options = undefined) {
                     if (arguments.length < 2 || arguments.length > 3) {
                         throw new makeTypeError("sftp.upload takes two or three arguments");
                     }
-                    conn.#ensureOpen();
                     return conn.#finishSftp(
                         opSshSftpUpload(conn.#id, localPath, remotePath, options),
                     );
                 },
-                download(remotePath, localPath, options) {
+                download(remotePath, localPath, options = undefined) {
                     if (arguments.length < 2 || arguments.length > 3) {
                         throw new makeTypeError("sftp.download takes two or three arguments");
                     }
-                    conn.#ensureOpen();
                     return conn.#finishSftp(
                         opSshSftpDownload(conn.#id, remotePath, localPath, options),
                     );
                 },
             });
+            freeze(this);
         }
 
         #ensureOpen() {

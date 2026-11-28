@@ -1,13 +1,13 @@
-//! Engine-neutral synchronous SSH core for `vael:ssh`.
+//! Engine-neutral synchronous SSH and SFTP core for `vael:ssh`.
 //!
-//! This crate provides synchronous, fail-closed SSH command execution shared
-//! by both the V8 runtime (`vaeljs-core`) and the QuickJS runtime
-//! (`vaeljs-lite-core`). It carries zero JavaScript engine dependencies and zero
-//! `tokio` dependencies.
+//! This crate provides synchronous, fail-closed SSH command execution and SFTP
+//! operations shared by both the V8 runtime (`vaeljs-core`) and the QuickJS
+//! runtime (`vaeljs-lite-core`). It carries zero JavaScript engine dependencies
+//! and zero `tokio` dependencies.
 //!
 //! The SSH protocol, key exchange, authentication, transport protection,
-//! session channels, and host-key verification are provided by the
-//! MIT-licensed `neotales-ssh` crate.
+//! session channels, SFTP framing, and host-key verification are provided by
+//! the MIT-licensed `neotales-ssh` crate.
 //!
 //! # Security and resource contract
 //!
@@ -19,18 +19,27 @@
 //! * **Explicit credentials & zeroization**: [`AuthConfig`] requires exactly
 //!   one of a password, an in-memory private key (PKCS#8 DER/PEM or OpenSSH
 //!   binary/PEM, with an optional passphrase for OpenSSH containers only), or
-//!   an explicit Unix-only `Agent` opt-in. Secrets are held in [`Zeroizing`]
-//!   buffers so validation failures and drops wipe Rust copies, and error
-//!   strings never echo credentials, keys, commands, stdout, or peer banners.
-//! * **Agent isolation**: [`AuthConfig::Agent`] reads `SSH_AUTH_SOCK` only
-//!   after server host-key verification succeeds, caps enumeration at
-//!   [`MAX_AGENT_IDENTITIES`] (16) identities, and never forwards the agent.
-//! * **Bounded deadlines and sizes**: TCP dial, handshake/auth, and `exec`
-//!   sessions enforce configured deadlines ([`DEFAULT_CONNECT_TIMEOUT_MS`] /
-//!   [`DEFAULT_EXEC_TIMEOUT_MS`]) and documented bounds ([`MAX_COMMAND_BYTES`],
-//!   [`MAX_OUTPUT_BYTES`], [`MAX_OPEN_CONNECTIONS`]).
+//!   an explicit `Agent` opt-in (`agent: true` or `agentSocket`). Secrets are
+//!   held in [`Zeroizing`] buffers so validation failures and drops wipe Rust
+//!   copies, and error strings never echo credentials, keys, commands, stdout,
+//!   paths, or peer banners.
+//! * **Agent isolation**: [`AuthConfig::Agent`] connects only after server
+//!   host-key verification succeeds (using an explicit `socket` path if given,
+//!   or `SSH_AUTH_SOCK` on Unix / `\\.\pipe\openssh-ssh-agent` on Windows),
+//!   caps enumeration at [`MAX_AGENT_IDENTITIES`] (16) identities, bounds
+//!   explicit socket paths at [`MAX_AGENT_SOCKET_BYTES`] (4096), and never
+//!   forwards the agent.
+//! * **Bounded deadlines and sizes**: TCP dial, handshake/auth, `exec`, and
+//!   SFTP sessions enforce configured deadlines ([`DEFAULT_CONNECT_TIMEOUT_MS`],
+//!   [`DEFAULT_EXEC_TIMEOUT_MS`], [`DEFAULT_SFTP_TIMEOUT_MS`]) and documented
+//!   bounds ([`MAX_COMMAND_BYTES`], [`MAX_OUTPUT_BYTES`],
+//!   [`MAX_SFTP_PATH_BYTES`], [`HARD_MAX_SFTP_BYTES`], [`MAX_SFTP_DIR_ENTRIES`],
+//!   [`MAX_OPEN_CONNECTIONS`]).
 //! * **Fail-closed connection lifecycle**: any `exec` error after borrowing a
-//!   connection closes and drops the transport.
+//!   connection, or any fatal transport/session/timeout error during SFTP,
+//!   closes and drops the transport; recoverable [`SshErrorCode::Sftp`],
+//!   [`SshErrorCode::Argument`], [`SshErrorCode::Limit`], and local
+//!   [`SshErrorCode::Io`] errors keep the connection open.
 //!
 //! # Example
 //!

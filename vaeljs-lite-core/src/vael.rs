@@ -63,7 +63,6 @@ pub(super) struct VaelState {
     #[cfg(feature = "vael-crypto")]
     pub(super) digest_table: RefCell<vaeljs_crypto_core::hash::DigestTable>,
     /// Internal QuickJS class ID for `SharedArrayBuffer`, if available.
-    #[cfg(feature = "vael-crypto")]
     pub(super) shared_array_buffer_class_id: Option<rquickjs::qjs::JSClassID>,
     /// The frozen public `vael:exec` object, when the feature is selected.
     #[cfg(feature = "vael-exec")]
@@ -218,7 +217,6 @@ pub(super) fn install<'js>(
     let cipher_proto: Option<Object<'js>> = Some(super::crypto::build_cipher_proto(ctx)?);
     #[cfg(feature = "vael-crypto")]
     let hash_proto: Option<Object<'js>> = Some(super::crypto::build_hash_proto(ctx)?);
-    #[cfg(feature = "vael-crypto")]
     let shared_array_buffer_class_id: Option<rquickjs::qjs::JSClassID> = {
         let sab_val: Value<'js> = ctx.eval(
             "typeof SharedArrayBuffer === 'function' ? new SharedArrayBuffer(0) : undefined",
@@ -469,7 +467,6 @@ pub(super) fn install<'js>(
         cipher_table: RefCell::new(vaeljs_crypto_core::cipher::CipherTable::default()),
         #[cfg(feature = "vael-crypto")]
         digest_table: RefCell::new(vaeljs_crypto_core::hash::DigestTable::default()),
-        #[cfg(feature = "vael-crypto")]
         shared_array_buffer_class_id,
         #[cfg(feature = "vael-exec")]
         exec: exec.map(|exec| Persistent::save(ctx, exec)),

@@ -78,8 +78,73 @@ fn free_loopback_port() -> u16 {
     listener.local_addr().expect("local addr").port()
 }
 
-fn generate_ed25519_keypair(path: &Path) {
-    let status = Command::new("/usr/bin/ssh-keygen")
+struct SshTools {
+    sshd: PathBuf,
+    ssh_agent: PathBuf,
+    ssh_keygen: PathBuf,
+    ssh_add: PathBuf,
+}
+
+fn find_binary(name: &str, fallbacks: &[&str]) -> Option<PathBuf> {
+    for candidate in fallbacks {
+        let path = Path::new(candidate);
+        if path.is_file() {
+            return Some(path.to_path_buf());
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+impl SshTools {
+    fn find() -> Option<Self> {
+        Some(Self {
+            sshd: find_binary(
+                "sshd",
+                &[
+                    "/usr/sbin/sshd",
+                    "/usr/bin/sshd",
+                    "/opt/homebrew/sbin/sshd",
+                    "/usr/local/sbin/sshd",
+                ],
+            )?,
+            ssh_agent: find_binary(
+                "ssh-agent",
+                &[
+                    "/usr/bin/ssh-agent",
+                    "/opt/homebrew/bin/ssh-agent",
+                    "/usr/local/bin/ssh-agent",
+                ],
+            )?,
+            ssh_keygen: find_binary(
+                "ssh-keygen",
+                &[
+                    "/usr/bin/ssh-keygen",
+                    "/opt/homebrew/bin/ssh-keygen",
+                    "/usr/local/bin/ssh-keygen",
+                ],
+            )?,
+            ssh_add: find_binary(
+                "ssh-add",
+                &[
+                    "/usr/bin/ssh-add",
+                    "/opt/homebrew/bin/ssh-add",
+                    "/usr/local/bin/ssh-add",
+                ],
+            )?,
+        })
+    }
+}
+
+fn generate_ed25519_keypair(ssh_keygen: &Path, path: &Path) {
+    let status = Command::new(ssh_keygen)
         .args(["-t", "ed25519", "-N", "", "-q", "-f"])
         .arg(path)
         .status()
@@ -107,12 +172,12 @@ struct TestSshd {
 }
 
 impl TestSshd {
-    fn start(prefix: &str) -> Self {
+    fn start(tools: &SshTools, prefix: &str) -> Self {
         let dir = TempDir::new(prefix);
         let host_key_path = dir.path().join("ssh_host_ed25519_key");
         let client_key_path = dir.path().join("id_ed25519");
-        generate_ed25519_keypair(&host_key_path);
-        generate_ed25519_keypair(&client_key_path);
+        generate_ed25519_keypair(&tools.ssh_keygen, &host_key_path);
+        generate_ed25519_keypair(&tools.ssh_keygen, &client_key_path);
         fs::set_permissions(&host_key_path, fs::Permissions::from_mode(0o600))
             .expect("chmod host key");
         fs::set_permissions(&client_key_path, fs::Permissions::from_mode(0o600))
@@ -146,14 +211,14 @@ impl TestSshd {
         );
         fs::write(&config_path, config).expect("write sshd_config");
 
-        let child = Command::new("/usr/bin/sshd")
+        let child = Command::new(&tools.sshd)
             .args(["-D", "-e", "-f"])
             .arg(&config_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn /usr/bin/sshd");
+            .expect("spawn sshd");
         let mut sshd = ChildGuard::new(child);
 
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("socket addr");
@@ -198,9 +263,9 @@ struct TestAgent {
 }
 
 impl TestAgent {
-    fn start(dir: &Path, key_path: &Path) -> Self {
+    fn start(tools: &SshTools, dir: &Path, key_path: &Path) -> Self {
         let socket_path = dir.join("agent.sock");
-        let child = Command::new("/usr/bin/ssh-agent")
+        let child = Command::new(&tools.ssh_agent)
             .arg("-D")
             .arg("-a")
             .arg(&socket_path)
@@ -208,7 +273,7 @@ impl TestAgent {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn /usr/bin/ssh-agent");
+            .expect("spawn ssh-agent");
         let mut agent = ChildGuard::new(child);
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -227,7 +292,7 @@ impl TestAgent {
             thread::sleep(Duration::from_millis(15));
         }
 
-        let add_output = Command::new("/usr/bin/ssh-add")
+        let add_output = Command::new(&tools.ssh_add)
             .arg(key_path)
             .env("SSH_AUTH_SOCK", &socket_path)
             .output()
@@ -247,7 +312,13 @@ impl TestAgent {
 
 #[test]
 fn sshd_key_auth_exec_and_host_key_pin_verification() {
-    let sshd = TestSshd::start("key-exec");
+    let Some(tools) = SshTools::find() else {
+        eprintln!(
+            "skipping sshd_key_auth_exec_and_host_key_pin_verification: OpenSSH binaries not present"
+        );
+        return;
+    };
+    let sshd = TestSshd::start(&tools, "key-exec");
 
     let mut wrong_seed = [99_u8; 32];
     let wrong_blob = neotales_ssh::hostkey::Ed25519Signer::from_seed(&mut wrong_seed)
@@ -296,8 +367,14 @@ fn sshd_key_auth_exec_and_host_key_pin_verification() {
 
 #[test]
 fn sshd_explicit_agent_socket_authenticates_without_process_env() {
-    let sshd = TestSshd::start("agent-sock");
-    let agent = TestAgent::start(sshd.work_dir(), &sshd.client_key_path);
+    let Some(tools) = SshTools::find() else {
+        eprintln!(
+            "skipping sshd_explicit_agent_socket_authenticates_without_process_env: OpenSSH binaries not present"
+        );
+        return;
+    };
+    let sshd = TestSshd::start(&tools, "agent-sock");
+    let agent = TestAgent::start(&tools, sshd.work_dir(), &sshd.client_key_path);
     let sock_str = agent.socket_path.to_str().expect("utf8 socket path");
 
     // Confirm our process environment does NOT point SSH_AUTH_SOCK at this ephemeral agent.
@@ -424,7 +501,13 @@ fn sshd_explicit_agent_socket_authenticates_without_process_env() {
 
 #[test]
 fn sshd_sftp_full_roundtrip_limits_atomicity_and_error_recovery() {
-    let sshd = TestSshd::start("sftp-roundtrip");
+    let Some(tools) = SshTools::find() else {
+        eprintln!(
+            "skipping sshd_sftp_full_roundtrip_limits_atomicity_and_error_recovery: OpenSSH binaries not present"
+        );
+        return;
+    };
+    let sshd = TestSshd::start(&tools, "sftp-roundtrip");
     let local_dir = sshd.work_dir().join("local");
     let remote_root = sshd.work_dir().join("remote-area");
     fs::create_dir_all(&local_dir).expect("create local dir");

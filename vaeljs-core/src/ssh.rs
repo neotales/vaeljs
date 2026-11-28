@@ -258,6 +258,9 @@ fn optional_secret_bytes(
     if buffer.was_detached() {
         return Err(argument_error());
     }
+    if buffer.get_backing_store().is_shared() {
+        return Err(type_error());
+    }
     let length = view.byte_length();
     if length > max {
         return Err(limit_error());
@@ -288,6 +291,9 @@ fn optional_bytes(
     };
     if buffer.was_detached() {
         return Err(argument_error());
+    }
+    if buffer.get_backing_store().is_shared() {
+        return Err(type_error());
     }
     let length = view.byte_length();
     if length > max {
@@ -341,29 +347,35 @@ fn required_string(
     optional_string(scope, value, max)?.ok_or_else(type_error)
 }
 
-fn read_remote_path(
+fn require_string_value<'s>(
+    value: v8::Local<'s, v8::Value>,
+) -> Result<v8::Local<'s, v8::String>, BindingError> {
+    v8::Local::<v8::String>::try_from(value).map_err(|_| type_error())
+}
+
+fn copy_remote_path(
     scope: &v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
+    string: v8::Local<'_, v8::String>,
 ) -> Result<String, BindingError> {
-    let Ok(string) = v8::Local::<v8::String>::try_from(value) else {
-        return Err(type_error());
-    };
     if string.utf8_length(scope) > MAX_SFTP_PATH_BYTES {
         return Err(BindingError::Ssh(SshError::argument(
             "remotePath must be a non-empty path of at most 4096 bytes without NUL bytes",
         )));
     }
-    copy_string(scope, string, MAX_SFTP_PATH_BYTES)
+    let path = copy_string(scope, string, MAX_SFTP_PATH_BYTES)?;
+    if path.is_empty() || path.as_bytes().contains(&0) {
+        return Err(BindingError::Ssh(SshError::argument(
+            "remotePath must be a non-empty path of at most 4096 bytes without NUL bytes",
+        )));
+    }
+    Ok(path)
 }
 
-fn read_local_path(
+fn copy_local_path(
     scope: &v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
+    string: v8::Local<'_, v8::String>,
 ) -> Result<String, BindingError> {
-    let Ok(string) = v8::Local::<v8::String>::try_from(value) else {
-        return Err(type_error());
-    };
-    let path = copy_string(scope, string, 65_536)?;
+    let path = copy_string(scope, string, MAX_SFTP_PATH_BYTES)?;
     if path.is_empty() || path.as_bytes().contains(&0) {
         return Err(BindingError::Ssh(SshError::argument(
             "localPath must be a non-empty path without NUL bytes",
@@ -513,10 +525,15 @@ fn opt_u32<'s>(scope: &mut v8::PinScope<'s, '_>, value: Option<u32>) -> v8::Loca
     }
 }
 
+const MAX_SAFE_INTEGER_U64: u64 = 9_007_199_254_740_991;
+
 fn stat_to_v8<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     stat: &SftpStat,
 ) -> Result<v8::Local<'s, v8::Value>, BindingError> {
+    if stat.size > MAX_SAFE_INTEGER_U64 {
+        return Err(limit_error());
+    }
     let object = response(scope);
     set(
         scope,
@@ -865,12 +882,19 @@ fn op_vael_ssh_sftp_stat<'s, 'i>(
     #[smi] id: u32,
     remote_path: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
-    let remote_path = match read_remote_path(scope, remote_path) {
-        Ok(path) => path,
+    let remote_str = match require_string_value(remote_path) {
+        Ok(s) => s,
         Err(error) => return failure(scope, error),
     };
     let Some(state) = op_state.try_borrow_mut::<SshState>() else {
         return failure_closed(scope, internal_error());
+    };
+    if !state.is_open(id) {
+        return failure_closed(scope, SshError::Closed.into());
+    }
+    let remote_path = match copy_remote_path(scope, remote_str) {
+        Ok(path) => path,
+        Err(error) => return failure(scope, error),
     };
     match state.sftp_stat(id, &remote_path) {
         Ok(stat) => match stat_to_v8(scope, &stat) {
@@ -889,8 +913,8 @@ fn op_vael_ssh_sftp_read_dir<'s, 'i>(
     remote_path: v8::Local<'s, v8::Value>,
     options: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
-    let parsed: Result<(String, Option<usize>), BindingError> = (|| {
-        let remote_path = read_remote_path(scope, remote_path)?;
+    let parsed: Result<(v8::Local<'s, v8::String>, Option<usize>), BindingError> = (|| {
+        let remote_str = require_string_value(remote_path)?;
         let mut max_entries_val = None;
         parse_optional_options(scope, options, |_scope, key, val| match key {
             "maxEntries" => {
@@ -905,15 +929,22 @@ fn op_vael_ssh_sftp_read_dir<'s, 'i>(
             }
             None => None,
         };
-        Ok((remote_path, max_entries))
+        Ok((remote_str, max_entries))
     })();
 
-    let (remote_path, max_entries) = match parsed {
+    let (remote_str, max_entries) = match parsed {
         Ok(pair) => pair,
         Err(error) => return failure(scope, error),
     };
     let Some(state) = op_state.try_borrow_mut::<SshState>() else {
         return failure_closed(scope, internal_error());
+    };
+    if !state.is_open(id) {
+        return failure_closed(scope, SshError::Closed.into());
+    }
+    let remote_path = match copy_remote_path(scope, remote_str) {
+        Ok(path) => path,
+        Err(error) => return failure(scope, error),
     };
     match state.sftp_read_dir(id, &remote_path, max_entries) {
         Ok(entries) => match dir_entries_to_v8(scope, &entries) {
@@ -932,8 +963,8 @@ fn op_vael_ssh_sftp_mkdir<'s, 'i>(
     remote_path: v8::Local<'s, v8::Value>,
     options: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
-    let parsed: Result<(String, Option<u32>), BindingError> = (|| {
-        let remote_path = read_remote_path(scope, remote_path)?;
+    let parsed: Result<(v8::Local<'s, v8::String>, Option<u32>), BindingError> = (|| {
+        let remote_str = require_string_value(remote_path)?;
         let mut mode_val = None;
         parse_optional_options(scope, options, |_scope, key, val| match key {
             "mode" => {
@@ -946,15 +977,22 @@ fn op_vael_ssh_sftp_mkdir<'s, 'i>(
             Some(v) => optional_integer_in_range(v, 0, 0o7777)?.map(|n| n as u32),
             None => None,
         };
-        Ok((remote_path, mode))
+        Ok((remote_str, mode))
     })();
 
-    let (remote_path, mode) = match parsed {
+    let (remote_str, mode) = match parsed {
         Ok(pair) => pair,
         Err(error) => return failure(scope, error),
     };
     let Some(state) = op_state.try_borrow_mut::<SshState>() else {
         return failure_closed(scope, internal_error());
+    };
+    if !state.is_open(id) {
+        return failure_closed(scope, SshError::Closed.into());
+    }
+    let remote_path = match copy_remote_path(scope, remote_str) {
+        Ok(path) => path,
+        Err(error) => return failure(scope, error),
     };
     let res = state.sftp_mkdir(id, &remote_path, mode);
     sftp_unit_response(scope, state, id, res)
@@ -967,12 +1005,19 @@ fn op_vael_ssh_sftp_remove<'s, 'i>(
     #[smi] id: u32,
     remote_path: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
-    let remote_path = match read_remote_path(scope, remote_path) {
-        Ok(path) => path,
+    let remote_str = match require_string_value(remote_path) {
+        Ok(s) => s,
         Err(error) => return failure(scope, error),
     };
     let Some(state) = op_state.try_borrow_mut::<SshState>() else {
         return failure_closed(scope, internal_error());
+    };
+    if !state.is_open(id) {
+        return failure_closed(scope, SshError::Closed.into());
+    }
+    let remote_path = match copy_remote_path(scope, remote_str) {
+        Ok(path) => path,
+        Err(error) => return failure(scope, error),
     };
     let res = state.sftp_remove(id, &remote_path);
     sftp_unit_response(scope, state, id, res)
@@ -985,12 +1030,19 @@ fn op_vael_ssh_sftp_rmdir<'s, 'i>(
     #[smi] id: u32,
     remote_path: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
-    let remote_path = match read_remote_path(scope, remote_path) {
-        Ok(path) => path,
+    let remote_str = match require_string_value(remote_path) {
+        Ok(s) => s,
         Err(error) => return failure(scope, error),
     };
     let Some(state) = op_state.try_borrow_mut::<SshState>() else {
         return failure_closed(scope, internal_error());
+    };
+    if !state.is_open(id) {
+        return failure_closed(scope, SshError::Closed.into());
+    }
+    let remote_path = match copy_remote_path(scope, remote_str) {
+        Ok(path) => path,
+        Err(error) => return failure(scope, error),
     };
     let res = state.sftp_rmdir(id, &remote_path);
     sftp_unit_response(scope, state, id, res)
@@ -1005,9 +1057,16 @@ fn op_vael_ssh_sftp_upload<'s, 'i>(
     remote_path: v8::Local<'s, v8::Value>,
     options: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
-    let parsed: Result<(String, String, SftpTransferOptions), BindingError> = (|| {
-        let local_path = read_local_path(scope, local_path)?;
-        let remote_path = read_remote_path(scope, remote_path)?;
+    let parsed: Result<
+        (
+            v8::Local<'s, v8::String>,
+            v8::Local<'s, v8::String>,
+            SftpTransferOptions,
+        ),
+        BindingError,
+    > = (|| {
+        let local_str = require_string_value(local_path)?;
+        let remote_str = require_string_value(remote_path)?;
         let mut max_bytes_val = None;
         let mut overwrite_val = None;
         let mut mode_val = None;
@@ -1043,15 +1102,26 @@ fn op_vael_ssh_sftp_upload<'s, 'i>(
             }
             .unwrap_or(false),
         };
-        Ok((local_path, remote_path, opts))
+        Ok((local_str, remote_str, opts))
     })();
 
-    let (local_path, remote_path, opts) = match parsed {
+    let (local_str, remote_str, opts) = match parsed {
         Ok(tuple) => tuple,
         Err(error) => return failure(scope, error),
     };
     let Some(state) = op_state.try_borrow_mut::<SshState>() else {
         return failure_closed(scope, internal_error());
+    };
+    if !state.is_open(id) {
+        return failure_closed(scope, SshError::Closed.into());
+    }
+    let local_path = match copy_local_path(scope, local_str) {
+        Ok(path) => path,
+        Err(error) => return failure(scope, error),
+    };
+    let remote_path = match copy_remote_path(scope, remote_str) {
+        Ok(path) => path,
+        Err(error) => return failure(scope, error),
     };
     match state.sftp_upload(id, Path::new(&local_path), &remote_path, &opts) {
         Ok(result) => match transfer_result_to_v8(scope, result) {
@@ -1071,9 +1141,16 @@ fn op_vael_ssh_sftp_download<'s, 'i>(
     local_path: v8::Local<'s, v8::Value>,
     options: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
-    let parsed: Result<(String, String, SftpTransferOptions), BindingError> = (|| {
-        let remote_path = read_remote_path(scope, remote_path)?;
-        let local_path = read_local_path(scope, local_path)?;
+    let parsed: Result<
+        (
+            v8::Local<'s, v8::String>,
+            v8::Local<'s, v8::String>,
+            SftpTransferOptions,
+        ),
+        BindingError,
+    > = (|| {
+        let remote_str = require_string_value(remote_path)?;
+        let local_str = require_string_value(local_path)?;
         let mut max_bytes_val = None;
         let mut overwrite_val = None;
         parse_optional_options(scope, options, |_scope, key, val| {
@@ -1098,15 +1175,26 @@ fn op_vael_ssh_sftp_download<'s, 'i>(
             mode: None,
             follow_symlinks: false,
         };
-        Ok((remote_path, local_path, opts))
+        Ok((remote_str, local_str, opts))
     })();
 
-    let (remote_path, local_path, opts) = match parsed {
+    let (remote_str, local_str, opts) = match parsed {
         Ok(tuple) => tuple,
         Err(error) => return failure(scope, error),
     };
     let Some(state) = op_state.try_borrow_mut::<SshState>() else {
         return failure_closed(scope, internal_error());
+    };
+    if !state.is_open(id) {
+        return failure_closed(scope, SshError::Closed.into());
+    }
+    let remote_path = match copy_remote_path(scope, remote_str) {
+        Ok(path) => path,
+        Err(error) => return failure(scope, error),
+    };
+    let local_path = match copy_local_path(scope, local_str) {
+        Ok(path) => path,
+        Err(error) => return failure(scope, error),
     };
     match state.sftp_download(id, &remote_path, Path::new(&local_path), &opts) {
         Ok(result) => match transfer_result_to_v8(scope, result) {

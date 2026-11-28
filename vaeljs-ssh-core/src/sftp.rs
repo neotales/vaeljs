@@ -199,17 +199,19 @@ impl Read for SftpChannelStream<'_> {
             self.dispatch_one()?;
         }
         let count = buf.len().min(self.incoming.len());
-        if let Err(err) = set_socket_deadline(self.stream, self.deadline) {
-            return Err(self.fail(err));
-        }
-        if let Err(err) = return_credit(self.sessions, self.session, count, self.deadline) {
-            return Err(self.fail(err));
-        }
         for dst in &mut buf[..count] {
             *dst = self
                 .incoming
                 .pop_front()
                 .ok_or_else(|| io::Error::other("missing buffered SFTP byte"))?;
+        }
+        if !self.peer_eof && !self.peer_closed {
+            if let Err(err) = set_socket_deadline(self.stream, self.deadline) {
+                return Err(self.fail(err));
+            }
+            if let Err(err) = return_credit(self.sessions, self.session, count, self.deadline) {
+                return Err(self.fail(err));
+            }
         }
         Ok(count)
     }
@@ -562,8 +564,24 @@ fn open_local_upload_file(
             "local path must not be a symbolic link",
         )));
     }
-    let file = File::open(local_path).map_err(SshError::io)?;
+    let file = {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        if !follow_symlinks {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        opts.open(local_path).map_err(SshError::io)?
+    };
     let fmeta = file.metadata().map_err(SshError::io)?;
+    if !follow_symlinks && fmeta.file_type().is_symlink() {
+        return Err(SshError::io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "local path must not be a symbolic link",
+        )));
+    }
     if !fmeta.is_file() {
         return Err(SshError::io(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -820,7 +838,7 @@ pub(crate) fn download(
         if let Some(perm) = options.mode {
             use std::os::unix::fs::PermissionsExt as _;
             let perms = std::fs::Permissions::from_mode(perm & 0o7777);
-            if let Err(err) = std::fs::set_permissions(tmp_guard.path(), perms) {
+            if let Err(err) = tmp_file.set_permissions(perms) {
                 drop(tmp_file);
                 drop(tmp_guard);
                 return Err(OpError::NonFatal(SshError::io(err)));
@@ -853,4 +871,111 @@ pub(crate) fn download(
             bytes_transferred: offset,
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::thread;
+
+    use neotales_ssh::hostkey::Ed25519Signer;
+    use neotales_ssh::session::{SessionDecision, SessionRequest};
+    use neotales_ssh::{
+        ClientAuthMethod, ClientConfig, ServerAuthPolicy, ServerConfig, ServerSessions,
+        authenticate_client, authenticate_server,
+    };
+
+    use super::*;
+
+    #[test]
+    fn sftp_channel_stream_drains_buffered_data_after_peer_close_without_error() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut key_seed = [21_u8; 32];
+            let config = ServerConfig::new(Ed25519Signer::from_seed(&mut key_seed));
+            let mut transport = config.accept(stream).expect("server accept");
+            let policy = ServerAuthPolicy::new(4)
+                .expect("policy")
+                .with_password_verifier(|cand: &str| cand == "pw");
+            authenticate_server(&mut transport, &policy).expect("server auth");
+
+            let mut sessions = ServerSessions::with_policy(transport, |req| {
+                if matches!(req, SessionRequest::Subsystem { name } if name == b"sftp") {
+                    SessionDecision::accept(0)
+                } else {
+                    SessionDecision::reject()
+                }
+            });
+            loop {
+                match sessions.dispatch_one() {
+                    Ok(SessionEvent::Request {
+                        session,
+                        accepted: true,
+                        ..
+                    }) => {
+                        sessions
+                            .send_data(session, b"buffered-sftp-reply")
+                            .expect("send data");
+                        sessions
+                            .send_exit_status(session)
+                            .expect("send exit status");
+                        sessions.send_eof(session).expect("send eof");
+                        sessions.send_close(session).expect("send close");
+                    }
+                    Ok(SessionEvent::Close { .. }) => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let mut key_seed = [21_u8; 32];
+        let host_pub = *Ed25519Signer::from_seed(&mut key_seed).public_key();
+        let mut transport = ClientConfig::new()
+            .connect(stream.try_clone().expect("clone"), move |key| {
+                if *key == host_pub { Ok(()) } else { Err(()) }
+            })
+            .expect("connect");
+        authenticate_client(
+            &mut transport,
+            "user",
+            &[ClientAuthMethod::password("pw".to_owned())],
+            2,
+        )
+        .expect("client auth");
+
+        let mut sessions = ClientSessions::new(transport);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let session = open_sftp_channel(&mut sessions, &stream, deadline).expect("open sftp");
+
+        let mut sftp_stream = SftpChannelStream::new(&mut sessions, &stream, session, deadline);
+        // Dispatch until both the payload and the peer's EOF+CLOSE have arrived
+        // before draining `incoming`, reproducing the buffered-close window.
+        while !sftp_stream.peer_closed {
+            sftp_stream.dispatch_one().expect("dispatch");
+        }
+        assert!(sftp_stream.peer_eof);
+        assert!(sftp_stream.peer_closed);
+        assert_eq!(sftp_stream.incoming.len(), b"buffered-sftp-reply".len());
+
+        let mut drained = Vec::new();
+        let mut chunk = [0_u8; 5];
+        loop {
+            let n = sftp_stream
+                .read(&mut chunk)
+                .expect("read after peer close must not send return_credit/InvalidMessage");
+            if n == 0 {
+                break;
+            }
+            drained.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(drained, b"buffered-sftp-reply");
+        assert!(sftp_stream.take_fatal_error().is_none());
+        sftp_stream.finish().expect("finish clean");
+        server.join().expect("server thread");
+    }
 }

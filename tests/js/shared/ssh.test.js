@@ -379,3 +379,17 @@ test("vael:ssh connection failure on closed loopback port reports VAEL_SSH_CONNE
     assert.ok(!pwRendered.includes(secretPassword), "error must not leak password");
     assert.ok(!pwRendered.includes(secretPassphrase), "error must not leak passphrase");
 });
+
+test("vael:ssh rejects SharedArrayBuffer-backed Uint8Array inputs with TypeError", () => {
+    const sab = new SharedArrayBuffer(64);
+    const sabHostKey = new Uint8Array(sab, 0, 51);
+    const sabPrivKey = new Uint8Array(sab, 0, 32);
+    assertTypeError(
+        () => connect(baseOptions({ hostKey: sabHostKey })),
+        "SharedArrayBuffer-backed hostKey",
+    );
+    assertTypeError(
+        () => connect(baseOptions({ password: undefined, privateKey: sabPrivKey })),
+        "SharedArrayBuffer-backed privateKey",
+    );
+});

@@ -976,6 +976,76 @@ fn agent_methods_from_path(
     })
 }
 
+#[cfg(any(windows, test))]
+fn run_with_deadline<T, F>(deadline: Instant, op: F) -> io::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> io::Result<T> + Send + 'static,
+{
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "SSH operation exceeded its deadline",
+        ));
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(op());
+    });
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "SSH operation exceeded its deadline",
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(io::Error::other("SSH worker thread exited unexpectedly"))
+        }
+    }
+}
+
+#[cfg(windows)]
+struct DeadlineWindowsPipe {
+    file: std::fs::File,
+    deadline: Instant,
+}
+
+#[cfg(windows)]
+impl io::Read for DeadlineWindowsPipe {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let max_len = buf.len();
+        let mut pipe = self.file.try_clone()?;
+        let data = run_with_deadline(self.deadline, move || {
+            let mut tmp = vec![0_u8; max_len];
+            let n = pipe.read(&mut tmp)?;
+            tmp.truncate(n);
+            Ok(tmp)
+        })?;
+        buf[..data.len()].copy_from_slice(&data);
+        Ok(data.len())
+    }
+}
+
+#[cfg(windows)]
+impl io::Write for DeadlineWindowsPipe {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut pipe = self.file.try_clone()?;
+        let data = buf.to_vec();
+        run_with_deadline(self.deadline, move || pipe.write(&data))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Enumerates an explicitly opted-in Windows OpenSSH named-pipe agent.
 ///
 /// Called only after server host-key verification succeeds. Uses `socket` if
@@ -992,21 +1062,43 @@ fn agent_methods(
     if Instant::now() >= deadline {
         return Err(SshError::Timeout);
     }
-    let pipe_path = socket.unwrap_or(DEFAULT_WINDOWS_AGENT_PIPE);
-    let client = connect_pipe(pipe_path).map_err(|err| match err {
-        AgentError::InvalidFrame => SshError::agent("the SSH agent pipe path is invalid"),
-        AgentError::Io(ref io_err) if is_timeout(io_err) => SshError::Timeout,
-        _ => SshError::agent("the SSH agent pipe is unavailable"),
+    let pipe_path = socket.unwrap_or(DEFAULT_WINDOWS_AGENT_PIPE).to_owned();
+    let pipe = run_with_deadline(deadline, move || {
+        connect_pipe(&pipe_path)
+            .map(AgentClient::into_inner)
+            .map_err(|err| match err {
+                AgentError::InvalidFrame => io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the SSH agent pipe path is invalid",
+                ),
+                AgentError::Io(io_err) => io_err,
+                _ => io::Error::other("the SSH agent pipe is unavailable"),
+            })
+    })
+    .map_err(|err| {
+        if is_timeout(&err) {
+            SshError::Timeout
+        } else if err.kind() == io::ErrorKind::InvalidInput {
+            SshError::agent("the SSH agent pipe path is invalid")
+        } else {
+            SshError::agent("the SSH agent pipe is unavailable")
+        }
     })?;
-    let pipe = client.into_inner();
     let enum_pipe = pipe
         .try_clone()
         .map_err(|_| SshError::agent("the SSH agent pipe could not be duplicated"))?;
-    collect_agent_methods(AgentClient::new(enum_pipe), deadline, || {
+    let client = AgentClient::new(DeadlineWindowsPipe {
+        file: enum_pipe,
+        deadline,
+    });
+    collect_agent_methods(client, deadline, || {
         let clone = pipe
             .try_clone()
             .map_err(|_| SshError::agent("the SSH agent pipe could not be duplicated"))?;
-        Ok(AgentClient::new(clone))
+        Ok(AgentClient::new(DeadlineWindowsPipe {
+            file: clone,
+            deadline,
+        }))
     })
 }
 
@@ -1320,5 +1412,21 @@ mod tests {
 
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_with_deadline_enforces_timeout_and_returns_ok_result() {
+        let ok = run_with_deadline(Instant::now() + Duration::from_secs(2), || Ok(42_u32))
+            .expect("fast op succeeds");
+        assert_eq!(ok, 42);
+
+        let start = Instant::now();
+        let err = run_with_deadline(start + Duration::from_millis(80), || {
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(0_u32)
+        })
+        .expect_err("stalled op must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

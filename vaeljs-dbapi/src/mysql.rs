@@ -12,7 +12,7 @@ use sqlx::pool::PoolConnection;
 use sqlx::{Column as _, Row as _, TypeInfo as _, ValueRef as _};
 
 use crate::bind::CompiledSql;
-use crate::common::{BoundedRows, map_sqlx_common_error};
+use crate::common::{BoundedRows, DiscardGuard, Discardable, map_sqlx_common_error};
 use crate::config::NetworkConfig;
 use crate::error::Error;
 
@@ -64,7 +64,8 @@ impl MySqlBackendPool {
         compiled: &CompiledSql,
         limit: RowLimit,
     ) -> Result<Vec<Row>, Error> {
-        fetch_on(&self.pool, compiled, limit).await
+        let mut conn = self.acquire().await?;
+        conn.fetch(compiled, limit).await
     }
 
     pub(crate) async fn acquire(&self) -> Result<MySqlConnection, Error> {
@@ -73,14 +74,21 @@ impl MySqlBackendPool {
     }
 }
 
+impl Discardable for PoolConnection<sqlx::MySql> {
+    fn discard(&mut self) {
+        self.close_on_drop();
+    }
+}
+
 pub(crate) struct MySqlConnection {
     conn: Option<PoolConnection<sqlx::MySql>>,
 }
 
 impl MySqlConnection {
-    fn conn_mut(&mut self) -> Result<&mut PoolConnection<sqlx::MySql>, Error> {
+    fn take_guard(&mut self) -> Result<DiscardGuard<PoolConnection<sqlx::MySql>>, Error> {
         self.conn
-            .as_mut()
+            .take()
+            .map(DiscardGuard::new)
             .ok_or_else(|| Error::from(DbError::new(ProviderErrorKind::Connection)))
     }
 
@@ -91,14 +99,10 @@ impl MySqlConnection {
     }
 
     pub(crate) async fn execute(&mut self, compiled: &CompiledSql) -> Result<u64, Error> {
-        let result = {
-            let conn = self.conn_mut()?;
-            execute_on(&mut **conn, compiled).await
-        };
-        if result.is_err() {
-            self.invalidate();
-        }
-        result
+        let mut guard = self.take_guard()?;
+        let total = execute_on(&mut **guard.inner_mut(), compiled).await?;
+        self.conn = Some(guard.disarm());
+        Ok(total)
     }
 
     pub(crate) async fn fetch(
@@ -106,24 +110,18 @@ impl MySqlConnection {
         compiled: &CompiledSql,
         limit: RowLimit,
     ) -> Result<Vec<Row>, Error> {
-        let result = {
-            let conn = self.conn_mut()?;
-            fetch_on(&mut **conn, compiled, limit).await
-        };
-        if result.is_err() {
-            self.invalidate();
-        }
-        result
+        let mut guard = self.take_guard()?;
+        let rows = fetch_on(&mut **guard.inner_mut(), compiled, limit).await?;
+        self.conn = Some(guard.disarm());
+        Ok(rows)
     }
 
     pub(crate) async fn begin(&mut self) -> Result<MySqlTransaction<'_>, Error> {
-        {
-            let conn = self.conn_mut()?;
-            if let Err(err) = sqlx::Executor::execute(&mut **conn, sqlx::query("BEGIN")).await {
-                self.invalidate();
-                return Err(map_error(err));
-            }
-        }
+        let mut guard = self.take_guard()?;
+        sqlx::Executor::execute(&mut **guard.inner_mut(), sqlx::query("BEGIN"))
+            .await
+            .map_err(map_error)?;
+        self.conn = Some(guard.disarm());
         Ok(MySqlTransaction {
             conn: Some(self),
             poisoned: false,
@@ -178,17 +176,18 @@ impl MySqlTransaction<'_> {
     }
 
     pub(crate) async fn commit(mut self) -> Result<(), Error> {
-        if self.poisoned {
-            return Err(Error::from(DbError::new(ProviderErrorKind::Connection)));
-        }
         let Some(conn) = self.conn.take() else {
             return Err(Error::from(DbError::new(ProviderErrorKind::Connection)));
         };
-        let mysql_conn = conn.conn_mut()?;
-        if let Err(err) = sqlx::Executor::execute(&mut **mysql_conn, sqlx::query("COMMIT")).await {
+        if self.poisoned {
             conn.invalidate();
-            return Err(map_error(err));
+            return Err(Error::from(DbError::new(ProviderErrorKind::Connection)));
         }
+        let mut guard = conn.take_guard()?;
+        sqlx::Executor::execute(&mut **guard.inner_mut(), sqlx::query("COMMIT"))
+            .await
+            .map_err(map_error)?;
+        conn.conn = Some(guard.disarm());
         Ok(())
     }
 
@@ -196,12 +195,15 @@ impl MySqlTransaction<'_> {
         let Some(conn) = self.conn.take() else {
             return Err(Error::from(DbError::new(ProviderErrorKind::Connection)));
         };
-        let mysql_conn = conn.conn_mut()?;
-        if let Err(err) = sqlx::Executor::execute(&mut **mysql_conn, sqlx::query("ROLLBACK")).await
-        {
+        if self.poisoned {
             conn.invalidate();
-            return Err(map_error(err));
+            return Err(Error::from(DbError::new(ProviderErrorKind::Connection)));
         }
+        let mut guard = conn.take_guard()?;
+        sqlx::Executor::execute(&mut **guard.inner_mut(), sqlx::query("ROLLBACK"))
+            .await
+            .map_err(map_error)?;
+        conn.conn = Some(guard.disarm());
         Ok(())
     }
 }
@@ -285,10 +287,48 @@ fn null_type_for_mysql(type_name: &str) -> DbType {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MysqlNumericKind {
+    SignedI64,
+    YearU16,
+    UnsignedU64,
+}
+
+fn mysql_numeric_kind(type_name: &str) -> Option<MysqlNumericKind> {
+    match type_name {
+        "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "BIGINT" => {
+            Some(MysqlNumericKind::SignedI64)
+        }
+        "YEAR" => Some(MysqlNumericKind::YearU16),
+        "TINYINT UNSIGNED" | "SMALLINT UNSIGNED" | "MEDIUMINT UNSIGNED" | "INT UNSIGNED"
+        | "BIGINT UNSIGNED" | "BIT" => Some(MysqlNumericKind::UnsignedU64),
+        _ => None,
+    }
+}
+
 fn decode_mysql_cell(mysql_row: &MySqlRow, idx: usize, type_name: &str) -> Result<Value, DbError> {
     let raw = mysql_row.try_get_raw(idx).map_err(map_sqlx_to_db_error)?;
     if raw.is_null() {
         return Ok(Value::Null(null_type_for_mysql(type_name)));
+    }
+
+    if let Some(kind) = mysql_numeric_kind(type_name) {
+        return match kind {
+            MysqlNumericKind::SignedI64 => mysql_row
+                .try_get::<i64, usize>(idx)
+                .map(Value::I64)
+                .map_err(map_sqlx_to_db_error),
+            MysqlNumericKind::YearU16 => mysql_row
+                .try_get::<u16, usize>(idx)
+                .map(|v| Value::I64(i64::from(v)))
+                .map_err(map_sqlx_to_db_error),
+            MysqlNumericKind::UnsignedU64 => {
+                let value: u64 = mysql_row.try_get(idx).map_err(map_sqlx_to_db_error)?;
+                i64::try_from(value)
+                    .map(Value::I64)
+                    .map_err(|_| DbError::new(ProviderErrorKind::Overflow))
+            }
+        };
     }
 
     match type_name {
@@ -296,17 +336,6 @@ fn decode_mysql_cell(mysql_row: &MySqlRow, idx: usize, type_name: &str) -> Resul
             .try_get::<bool, usize>(idx)
             .map(Value::Bool)
             .map_err(map_sqlx_to_db_error),
-        "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "BIGINT" | "YEAR" => mysql_row
-            .try_get::<i64, usize>(idx)
-            .map(Value::I64)
-            .map_err(map_sqlx_to_db_error),
-        "TINYINT UNSIGNED" | "SMALLINT UNSIGNED" | "MEDIUMINT UNSIGNED" | "INT UNSIGNED"
-        | "BIGINT UNSIGNED" | "BIT" => {
-            let value: u64 = mysql_row.try_get(idx).map_err(map_sqlx_to_db_error)?;
-            i64::try_from(value)
-                .map(Value::I64)
-                .map_err(|_| DbError::new(ProviderErrorKind::Overflow))
-        }
         "FLOAT" => {
             let v: f32 = mysql_row.try_get(idx).map_err(map_sqlx_to_db_error)?;
             let f = f64::from(v);
@@ -472,5 +501,16 @@ mod tests {
             ProviderErrorKind::InvalidArgument
         );
         assert_eq!(classify_mysql_code(2006), ProviderErrorKind::Connection);
+    }
+
+    #[test]
+    fn mysql_year_column_classifies_as_u16_integer() {
+        assert_eq!(null_type_for_mysql("YEAR"), DbType::I64);
+        assert_eq!(mysql_numeric_kind("YEAR"), Some(MysqlNumericKind::YearU16));
+        assert_eq!(mysql_numeric_kind("INT"), Some(MysqlNumericKind::SignedI64));
+        assert_eq!(
+            mysql_numeric_kind("INT UNSIGNED"),
+            Some(MysqlNumericKind::UnsignedU64)
+        );
     }
 }

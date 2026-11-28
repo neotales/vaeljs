@@ -93,3 +93,91 @@ pub(crate) fn map_sqlx_common_error(error: &sqlx::Error) -> ProviderErrorKind {
         _ => ProviderErrorKind::Connection,
     }
 }
+
+/// Resource that can be explicitly discarded instead of returned to a pool.
+#[cfg(any(feature = "postgres", feature = "mysql", test))]
+pub(crate) trait Discardable {
+    fn discard(&mut self);
+}
+
+/// Drop guard that discards a borrowed pooled connection if an async operation
+/// errors or its future is cancelled/dropped before [`DiscardGuard::disarm`].
+#[cfg(any(feature = "postgres", feature = "mysql", test))]
+pub(crate) struct DiscardGuard<T: Discardable>(Option<T>);
+
+#[cfg(any(feature = "postgres", feature = "mysql", test))]
+impl<T: Discardable> DiscardGuard<T> {
+    pub(crate) fn new(inner: T) -> Self {
+        Self(Some(inner))
+    }
+
+    #[cfg(any(feature = "postgres", feature = "mysql"))]
+    pub(crate) fn inner_mut(&mut self) -> &mut T {
+        self.0.as_mut().expect("DiscardGuard connection missing")
+    }
+
+    pub(crate) fn disarm(mut self) -> T {
+        self.0.take().expect("DiscardGuard connection missing")
+    }
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql", test))]
+impl<T: Discardable> Drop for DiscardGuard<T> {
+    fn drop(&mut self) {
+        if let Some(mut inner) = self.0.take() {
+            inner.discard();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct MockConn(Arc<AtomicBool>);
+
+    impl Discardable for MockConn {
+        fn discard(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn discard_guard_discards_when_dropped_or_cancelled_and_preserves_when_disarmed() {
+        let discarded = Arc::new(AtomicBool::new(false));
+        let conn = MockConn(Arc::clone(&discarded));
+        let mut slot = Some(conn);
+
+        // Future takes the connection into DiscardGuard and suspends forever.
+        let mut fut = Box::pin(async {
+            let taken = slot.take().expect("slot");
+            let _guard = DiscardGuard::new(taken);
+            std::future::pending::<()>().await;
+        });
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Pending));
+        assert!(!discarded.load(Ordering::SeqCst));
+
+        // Cancelling (dropping) the pending future must discard the connection.
+        drop(fut);
+        assert!(discarded.load(Ordering::SeqCst));
+        assert!(slot.is_none());
+
+        // Disarming on success returns the connection without discarding it.
+        let preserved = Arc::new(AtomicBool::new(false));
+        let guard = DiscardGuard::new(MockConn(Arc::clone(&preserved)));
+        let returned = guard.disarm();
+        assert!(!preserved.load(Ordering::SeqCst));
+        drop(returned);
+        assert!(!preserved.load(Ordering::SeqCst));
+    }
+}

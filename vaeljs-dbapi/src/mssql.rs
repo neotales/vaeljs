@@ -27,6 +27,12 @@ const YEAR_1900_TO_UNIX_DAYS: i64 = 25_567;
 
 type MssqlTcpClient = Client<Compat<TcpStream>>;
 
+fn normalize_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 /// Builds a `tiberius::Config` from a validated [`NetworkConfig`].
 ///
 /// When `tls` is enabled, [`EncryptionLevel::Required`] and `webpki-roots`
@@ -34,7 +40,7 @@ type MssqlTcpClient = Client<Compat<TcpStream>>;
 /// and hostname verification are fail-closed.
 pub(crate) fn build_tiberius_config(config: &NetworkConfig) -> Config {
     let mut cfg = Config::new();
-    cfg.host(config.host());
+    cfg.host(normalize_host(config.host()));
     cfg.port(config.port());
     cfg.database(config.database());
     cfg.authentication(AuthMethod::sql_server(
@@ -51,22 +57,30 @@ pub(crate) fn build_tiberius_config(config: &NetworkConfig) -> Config {
     cfg
 }
 
-async fn connect_client(cfg: &Config, timeout: Duration) -> Result<MssqlTcpClient, Error> {
-    let addr = cfg.get_addr();
-    let tcp = tokio::time::timeout(timeout, TcpStream::connect(&addr))
+async fn connect_client(
+    cfg: &Config,
+    host: &str,
+    port: u16,
+    deadline: tokio::time::Instant,
+) -> Result<MssqlTcpClient, Error> {
+    let connect_host = normalize_host(host);
+    let tcp = tokio::time::timeout_at(deadline, TcpStream::connect((connect_host, port)))
         .await
         .map_err(|_| Error::from(DbError::new(ProviderErrorKind::Timeout)))?
         .map_err(map_io_error)?;
     let _ = tcp.set_nodelay(true);
-    let client = tokio::time::timeout(timeout, Client::connect(cfg.clone(), tcp.compat_write()))
-        .await
-        .map_err(|_| Error::from(DbError::new(ProviderErrorKind::Timeout)))?
-        .map_err(map_tiberius_error)?;
+    let client =
+        tokio::time::timeout_at(deadline, Client::connect(cfg.clone(), tcp.compat_write()))
+            .await
+            .map_err(|_| Error::from(DbError::new(ProviderErrorKind::Timeout)))?
+            .map_err(map_tiberius_error)?;
     Ok(client)
 }
 
 pub(crate) struct MssqlPool {
     config: Arc<Config>,
+    host: String,
+    port: u16,
     connect_timeout: Duration,
     semaphore: Arc<Semaphore>,
     idle: Arc<Mutex<Vec<MssqlTcpClient>>>,
@@ -76,11 +90,15 @@ impl MssqlPool {
     pub(crate) async fn connect(config: &NetworkConfig) -> Result<Self, Error> {
         let tiberius_config = build_tiberius_config(config);
         let connect_timeout = config.connect_timeout();
-        let initial_client = connect_client(&tiberius_config, connect_timeout).await?;
+        let deadline = tokio::time::Instant::now() + connect_timeout;
+        let initial_client =
+            connect_client(&tiberius_config, config.host(), config.port(), deadline).await?;
         let max_connections = usize::try_from(config.max_connections()).unwrap_or(usize::MAX);
         let idle = Arc::new(Mutex::new(vec![initial_client]));
         Ok(Self {
             config: Arc::new(tiberius_config),
+            host: config.host().to_owned(),
+            port: config.port(),
             connect_timeout,
             semaphore: Arc::new(Semaphore::new(max_connections)),
             idle,
@@ -88,18 +106,16 @@ impl MssqlPool {
     }
 
     pub(crate) async fn acquire(&self) -> Result<MssqlConnection, Error> {
-        let permit = tokio::time::timeout(
-            self.connect_timeout,
-            Arc::clone(&self.semaphore).acquire_owned(),
-        )
-        .await
-        .map_err(|_| Error::from(DbError::new(ProviderErrorKind::Timeout)))?
-        .map_err(|_| Error::from(DbError::new(ProviderErrorKind::Connection)))?;
+        let deadline = tokio::time::Instant::now() + self.connect_timeout;
+        let permit = tokio::time::timeout_at(deadline, Arc::clone(&self.semaphore).acquire_owned())
+            .await
+            .map_err(|_| Error::from(DbError::new(ProviderErrorKind::Timeout)))?
+            .map_err(|_| Error::from(DbError::new(ProviderErrorKind::Connection)))?;
 
         let cached = self.idle.lock().ok().and_then(|mut guard| guard.pop());
         let client = match cached {
             Some(client) => client,
-            None => connect_client(&self.config, self.connect_timeout).await?,
+            None => connect_client(&self.config, &self.host, self.port, deadline).await?,
         };
         Ok(MssqlConnection {
             client: Some(client),
@@ -540,5 +556,12 @@ mod tests {
             format_tds_date(-YEAR_1900_TO_UNIX_DAYS).unwrap(),
             "1900-01-01"
         );
+    }
+
+    #[test]
+    fn normalize_host_unbrackets_ipv6_literals() {
+        assert_eq!(normalize_host("::1"), "::1");
+        assert_eq!(normalize_host("[::1]"), "::1");
+        assert_eq!(normalize_host("db.example"), "db.example");
     }
 }

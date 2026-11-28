@@ -12,15 +12,18 @@
 // `vaeljs-core/tests/ssh.rs` asserts that the two lists are identical and that
 // each export is identity-equal to the registry property.
 //
-// This is the synchronous command-execution slice only. It is not a shell, PTY,
-// SCP, SFTP, port forwarder, or agent-forwarding client, and it does not read
-// `ssh_config`, identity files, or `~/.ssh/known_hosts`. Host trust is
-// mandatory: `connect` requires exactly one of `hostKey` (an Ed25519 SSH key
-// blob as a Uint8Array) or `knownHosts` (the text of a known-hosts document).
-// Authentication is exactly one of a password, an in-memory private key, or an
-// explicit Unix `agent: true`; only that opt-in reads `SSH_AUTH_SOCK`, and only
-// after the host key is trusted. There is no insecure default and no
-// asynchronous or callback form.
+// This is the synchronous SSH command-execution and SFTP slice (`conn.exec`,
+// `conn.sftp.{stat,readDir,mkdir,remove,rmdir,upload,download}`, `conn.close`).
+// It is not a shell, PTY, SCP, port forwarder, or agent-forwarding client, and
+// it does not read `ssh_config`, identity files, or `~/.ssh/known_hosts`. Host
+// trust is mandatory: `connect` requires exactly one of `hostKey` (an Ed25519
+// SSH key blob as a Uint8Array) or `knownHosts` (the text of a known-hosts
+// document). Authentication is exactly one of a password, an in-memory private
+// key, or an explicit agent opt-in (`agent: true` or `agentSocket`); only that
+// opt-in contacts `agentSocket`, `SSH_AUTH_SOCK` (Unix), or the Windows OpenSSH
+// agent named pipe (`\\.\pipe\openssh-ssh-agent`), and only after the host key
+// is trusted. There is no insecure default and no asynchronous or callback
+// form.
 //
 // The module namespace object is immutable by the language, and the module
 // object behind it is frozen, so neither path can replace `connect` or a
