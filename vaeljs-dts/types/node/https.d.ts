@@ -1,0 +1,356 @@
+/**
+ * Node-compatible HTTPS (HTTP/1.1 over TLS) client and server APIs (`node:https`).
+ *
+ * Available in `vjs` only (not available in `vjs-lite`). Enabled by default
+ * unless `--no-node-compat` is passed.
+ *
+ * @example
+ * ```ts
+ * import { createServer } from "node:https";
+ *
+ * const server = createServer({ key: "...", cert: "..." }, (_req, res) => {
+ *   res.end("secure ok");
+ * });
+ * server.listen(0, "127.0.0.1");
+ * ```
+ *
+ * @since 0.0.0-alpha.2
+ */
+declare module "node:https" {
+  /**
+   * Minimal abort-signal contract accepted by HTTPS request options.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface AbortSignalLike {
+    /** Whether the signal has already been aborted. @since 0.0.0-alpha.2 */
+    readonly aborted: boolean;
+    /** Optional abort reason value. @since 0.0.0-alpha.2 */
+    readonly reason?: unknown;
+    /** Register an `"abort"` listener. @since 0.0.0-alpha.2 */
+    addEventListener(type: string, listener: (...args: any[]) => void, options?: { once?: boolean }): void;
+    /** Unregister an `"abort"` listener. @since 0.0.0-alpha.2 */
+    removeEventListener?(type: string, listener: (...args: any[]) => void): void;
+  }
+
+  /**
+   * HTTPS request listener callback signature.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export type RequestListener = (
+    req: import("node:http").IncomingMessage,
+    res: import("node:http").ServerResponse,
+  ) => void;
+
+  /**
+   * Options accepted by `new https.Agent(options)`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface AgentOptions extends import("node:http").AgentOptions {
+    /** Trusted CA certificates (PEM string or bytes). @since 0.0.0-alpha.2 */
+    ca?: string | Uint8Array | Array<string | Uint8Array>;
+    /** Client certificate chain in PEM format. @since 0.0.0-alpha.2 */
+    cert?: string | Uint8Array | Array<string | Uint8Array>;
+    /** Client private key in PEM format. @since 0.0.0-alpha.2 */
+    key?: string | Uint8Array | Array<string | Uint8Array>;
+    /** Passphrase for encrypted private keys or PKCS#12 bundles. @since 0.0.0-alpha.2 */
+    passphrase?: string;
+    /** PKCS#12 certificate/key bundle. @since 0.0.0-alpha.2 */
+    pfx?: string | Uint8Array | Array<string | Uint8Array>;
+    /** Cipher suite specification string. @since 0.0.0-alpha.2 */
+    ciphers?: string;
+    /** Reject peers whose certificate fails trust verification (default `true`). @since 0.0.0-alpha.2 */
+    rejectUnauthorized?: boolean;
+    /** SNI server name override. @since 0.0.0-alpha.2 */
+    servername?: string;
+    /** Maximum number of TLS sessions cached by this agent. @since 0.0.0-alpha.2 */
+    maxCachedSessions?: number;
+    /** Minimum allowed TLS protocol version. @since 0.0.0-alpha.2 */
+    minVersion?: import("node:tls").SecureVersion;
+    /** Maximum allowed TLS protocol version. @since 0.0.0-alpha.2 */
+    maxVersion?: import("node:tls").SecureVersion;
+  }
+
+  /**
+   * Options accepted by `https.request()`, `https.get()`, and `https.createServer()`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface RequestOptions {
+    /** URL protocol scheme (`"https:"`). @since 0.0.0-alpha.2 */
+    protocol?: string | null;
+    /** Target host or IP address. @since 0.0.0-alpha.2 */
+    host?: string | null;
+    /** Target hostname (preferred over `host`). @since 0.0.0-alpha.2 */
+    hostname?: string | null;
+    /** IP address family (`4` or `6`). @since 0.0.0-alpha.2 */
+    family?: number;
+    /** Target TCP port (default `443`). @since 0.0.0-alpha.2 */
+    port?: number | string | null;
+    /** Local interface IP address to bind. @since 0.0.0-alpha.2 */
+    localAddress?: string;
+    /** HTTP method (`"GET"`, `"POST"`, etc.). @since 0.0.0-alpha.2 */
+    method?: string;
+    /** Request path and query string (default `"/"`). @since 0.0.0-alpha.2 */
+    path?: string | null;
+    /** Outgoing HTTP headers. @since 0.0.0-alpha.2 */
+    headers?: import("node:http").OutgoingHttpHeaders;
+    /** Basic authentication `"user:password"` string. @since 0.0.0-alpha.2 */
+    auth?: string | null;
+    /** Connection-pooling `Agent`, or `false` to bypass pooling. @since 0.0.0-alpha.2 */
+    agent?: Agent | boolean;
+    /** Socket inactivity timeout in milliseconds. @since 0.0.0-alpha.2 */
+    timeout?: number;
+    /** Optional abort signal cancelling the in-flight request. @since 0.0.0-alpha.2 */
+    signal?: AbortSignalLike;
+    /** Trusted CA certificates (PEM string or bytes). @since 0.0.0-alpha.2 */
+    ca?: string | Uint8Array | Array<string | Uint8Array>;
+    /** Client certificate chain in PEM format. @since 0.0.0-alpha.2 */
+    cert?: string | Uint8Array | Array<string | Uint8Array>;
+    /** Client private key in PEM format. @since 0.0.0-alpha.2 */
+    key?: string | Uint8Array | Array<string | Uint8Array>;
+    /** Passphrase protecting private keys. @since 0.0.0-alpha.2 */
+    passphrase?: string;
+    /** PKCS#12 certificate/key bundle. @since 0.0.0-alpha.2 */
+    pfx?: string | Uint8Array | Array<string | Uint8Array>;
+    /** Cipher suite specification string. @since 0.0.0-alpha.2 */
+    ciphers?: string;
+    /** Reject invalid server certificates (default `true`). @since 0.0.0-alpha.2 */
+    rejectUnauthorized?: boolean;
+    /** SNI server name for TLS handshake and verification. @since 0.0.0-alpha.2 */
+    servername?: string;
+    /** Minimum allowed TLS protocol version. @since 0.0.0-alpha.2 */
+    minVersion?: import("node:tls").SecureVersion;
+    /** Maximum allowed TLS protocol version. @since 0.0.0-alpha.2 */
+    maxVersion?: import("node:tls").SecureVersion;
+    /** Custom hostname/certificate verification callback. @since 0.0.0-alpha.2 */
+    checkServerIdentity?: typeof import("node:tls").checkServerIdentity;
+  }
+
+  /**
+   * Options accepted by `https.createServer()` and `new https.Server()`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface ServerOptions
+    extends import("node:http").ServerOptions,
+      import("node:tls").TlsOptions {}
+
+  /**
+   * HTTPS connection-pooling agent managing TLS sockets.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export class Agent {
+    /** Maximum concurrent sockets per host key. @since 0.0.0-alpha.2 */
+    maxSockets: number;
+    /** Maximum total concurrent sockets across all hosts. @since 0.0.0-alpha.2 */
+    maxTotalSockets: number;
+    /** Maximum idle keep-alive sockets retained per host key. @since 0.0.0-alpha.2 */
+    maxFreeSockets: number;
+    /** Active sockets keyed by destination string. @since 0.0.0-alpha.2 */
+    readonly sockets: Record<string, unknown[]>;
+    /** Idle keep-alive sockets keyed by destination string. @since 0.0.0-alpha.2 */
+    readonly freeSockets: Record<string, unknown[]>;
+    /** Queued pending requests keyed by destination string. @since 0.0.0-alpha.2 */
+    readonly requests: Record<string, import("node:http").ClientRequest[]>;
+
+    /**
+     * Construct a new HTTPS `Agent`.
+     *
+     * @param options Optional pooling and TLS configuration.
+     * @since 0.0.0-alpha.2
+     */
+    constructor(options?: AgentOptions);
+
+    /** Destroy all sockets currently managed by this agent. @since 0.0.0-alpha.2 */
+    destroy(): void;
+    /** Return the canonical pool key string for `options`. @since 0.0.0-alpha.2 */
+    getName(options?: RequestOptions): string;
+  }
+
+  /**
+   * HTTPS server accepting TLS connections and dispatching HTTP/1.1 requests.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export class Server {
+    /** `true` while the server is listening for connections. @since 0.0.0-alpha.2 */
+    readonly listening: boolean;
+    /** Maximum milliseconds to wait for incoming headers. @since 0.0.0-alpha.2 */
+    headersTimeout: number;
+    /** Keep-alive timeout in milliseconds. @since 0.0.0-alpha.2 */
+    keepAliveTimeout: number;
+    /** Maximum number of headers parsed per request. @since 0.0.0-alpha.2 */
+    maxHeadersCount: number | null;
+    /** Request timeout in milliseconds. @since 0.0.0-alpha.2 */
+    requestTimeout: number;
+    /** Inactivity socket timeout in milliseconds. @since 0.0.0-alpha.2 */
+    timeout: number;
+
+    /**
+     * Construct an HTTPS `Server` with an optional `"request"` listener.
+     *
+     * @param requestListener Callback invoked for each HTTPS request.
+     * @since 0.0.0-alpha.2
+     */
+    constructor(requestListener?: RequestListener);
+    /**
+     * Construct an HTTPS `Server` with TLS `options` and optional listener.
+     *
+     * @param options TLS certificates and HTTP server configuration.
+     * @param requestListener Callback invoked for each HTTPS request.
+     * @since 0.0.0-alpha.2
+     */
+    constructor(options: ServerOptions, requestListener?: RequestListener);
+
+    /** Start listening for HTTPS connections on `port`. @since 0.0.0-alpha.2 */
+    listen(port?: number, hostname?: string, listeningListener?: () => void): this;
+    /** Start listening on `port` with optional listener. @since 0.0.0-alpha.2 */
+    listen(port?: number, listeningListener?: () => void): this;
+    /** Start listening using explicit options. @since 0.0.0-alpha.2 */
+    listen(
+      options: { port?: number; host?: string; backlog?: number; path?: string },
+      listeningListener?: () => void,
+    ): this;
+    /** Stop accepting new connections and close once active requests finish. @since 0.0.0-alpha.2 */
+    close(callback?: (err?: Error) => void): this;
+    /** Immediately close all connected sockets. @since 0.0.0-alpha.2 */
+    closeAllConnections(): void;
+    /** Close all idle keep-alive sockets. @since 0.0.0-alpha.2 */
+    closeIdleConnections(): void;
+    /** Set default socket inactivity timeout. @since 0.0.0-alpha.2 */
+    setTimeout(msecs?: number, callback?: () => void): this;
+    /** Replace the server's default TLS credentials and options. @since 0.0.0-alpha.2 */
+    setSecureContext(options: import("node:tls").SecureContextOptions): void;
+    /** Register an SNI hostname-specific `SecureContextOptions`. @since 0.0.0-alpha.2 */
+    addContext(hostname: string, context: import("node:tls").SecureContextOptions): void;
+    /** Return bound local address metadata or `null`. @since 0.0.0-alpha.2 */
+    address(): { address: string; family: string; port: number } | string | null;
+    /** Keep the event loop active while listening. @since 0.0.0-alpha.2 */
+    ref(): this;
+    /** Allow the event loop to exit if the server is the only active handle. @since 0.0.0-alpha.2 */
+    unref(): this;
+    /** Register an event listener. @since 0.0.0-alpha.2 */
+    on(eventName: string | symbol, listener: (...args: any[]) => void): this;
+    /** Register a one-time event listener. @since 0.0.0-alpha.2 */
+    once(eventName: string | symbol, listener: (...args: any[]) => void): this;
+    /** Remove an event listener. @since 0.0.0-alpha.2 */
+    off(eventName: string | symbol, listener: (...args: any[]) => void): this;
+    /** Synchronously emit an event. @since 0.0.0-alpha.2 */
+    emit(eventName: string | symbol, ...args: any[]): boolean;
+    /** Close the server asynchronously when disposed via `await using`. @since 0.0.0-alpha.2 */
+    [Symbol.asyncDispose](): Promise<void>;
+  }
+
+  /**
+   * Default global HTTPS `Agent` used when no custom `agent` is supplied.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export const globalAgent: Agent;
+
+  /**
+   * Create a new HTTPS `Server`.
+   *
+   * @param options TLS certificates and HTTP server configuration.
+   * @param requestListener Optional `"request"` event listener.
+   * @returns New HTTPS `Server`.
+   * @since 0.0.0-alpha.2
+   */
+  export function createServer(
+    options: ServerOptions,
+    requestListener?: RequestListener,
+  ): Server;
+  /**
+   * Create a new HTTPS `Server` with an optional `"request"` listener.
+   *
+   * @param requestListener Optional `"request"` event listener.
+   * @returns New HTTPS `Server`.
+   * @since 0.0.0-alpha.2
+   */
+  export function createServer(requestListener?: RequestListener): Server;
+
+  /**
+   * Initiate an HTTPS request using `options`.
+   *
+   * @param options Request options or URL string.
+   * @param callback Optional `"response"` listener.
+   * @returns Outgoing `ClientRequest`.
+   * @since 0.0.0-alpha.2
+   */
+  export function request(
+    options: RequestOptions | string | URL,
+    callback?: (res: import("node:http").IncomingMessage) => void,
+  ): import("node:http").ClientRequest;
+  /**
+   * Initiate an HTTPS request to `url` with explicit `options`.
+   *
+   * @param url Target URL string or `URL`.
+   * @param options Request options merged over `url`.
+   * @param callback Optional `"response"` listener.
+   * @returns Outgoing `ClientRequest`.
+   * @since 0.0.0-alpha.2
+   */
+  export function request(
+    url: string | URL,
+    options: RequestOptions,
+    callback?: (res: import("node:http").IncomingMessage) => void,
+  ): import("node:http").ClientRequest;
+
+  /**
+   * Convenience wrapper around `request()` that forces method `"GET"` and
+   * automatically calls `.end()`.
+   *
+   * @param options Request options or URL string.
+   * @param callback Optional `"response"` listener.
+   * @returns Outgoing `ClientRequest`.
+   * @since 0.0.0-alpha.2
+   */
+  export function get(
+    options: RequestOptions | string | URL,
+    callback?: (res: import("node:http").IncomingMessage) => void,
+  ): import("node:http").ClientRequest;
+  /**
+   * Convenience `"GET"` request to `url` with explicit `options`.
+   *
+   * @param url Target URL string or `URL`.
+   * @param options Request options merged over `url`.
+   * @param callback Optional `"response"` listener.
+   * @returns Outgoing `ClientRequest`.
+   * @since 0.0.0-alpha.2
+   */
+  export function get(
+    url: string | URL,
+    options: RequestOptions,
+    callback?: (res: import("node:http").IncomingMessage) => void,
+  ): import("node:http").ClientRequest;
+
+  /**
+   * Default export mirroring `node:https` named exports.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  const _default: {
+    /** `Agent` constructor. @since 0.0.0-alpha.2 */
+    Agent: typeof Agent;
+    /** `Server` constructor. @since 0.0.0-alpha.2 */
+    Server: typeof Server;
+    /** Create an HTTPS server. @since 0.0.0-alpha.2 */
+    createServer: typeof createServer;
+    /** Issue an HTTPS GET request. @since 0.0.0-alpha.2 */
+    get: typeof get;
+    /** Default global HTTPS `Agent`. @since 0.0.0-alpha.2 */
+    readonly globalAgent: Agent;
+    /** Issue an HTTPS request. @since 0.0.0-alpha.2 */
+    request: typeof request;
+  };
+  /**
+   * Default export object providing the `node:https` API.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export default _default;
+}

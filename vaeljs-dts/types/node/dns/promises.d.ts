@@ -1,0 +1,361 @@
+/**
+ * Node-compatible promise-based DNS resolution and `Resolver` APIs
+ * (`node:dns/promises`).
+ *
+ * Available in `vjs` only (not available in `vjs-lite`). Enabled by default
+ * unless `--no-node-compat` is passed.
+ *
+ * @example
+ * ```ts
+ * import { lookup, resolve4 } from "node:dns/promises";
+ *
+ * const entry = await lookup("localhost");
+ * console.log(entry.address, entry.family);
+ * ```
+ *
+ * @since 0.0.0-alpha.2
+ */
+declare module "node:dns/promises" {
+  /**
+   * Independent promise-based DNS resolver instance.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export class Resolver {
+    /**
+     * Construct a promise-based DNS `Resolver`.
+     *
+     * @param options Optional timeout and retry configuration.
+     * @since 0.0.0-alpha.2
+     */
+    constructor(options?: import("node:dns").ResolverOptions);
+
+    /** Cancel all outstanding DNS queries on this resolver. @since 0.0.0-alpha.2 */
+    cancel(): void;
+    /** Return the list of configured DNS server IP addresses. @since 0.0.0-alpha.2 */
+    getServers(): string[];
+    /** Set the DNS server IP addresses used by this resolver. @since 0.0.0-alpha.2 */
+    setServers(servers: readonly string[]): void;
+    /** Set local source IPv4/IPv6 addresses for outgoing DNS queries. @since 0.0.0-alpha.2 */
+    setLocalAddress(ipv4?: string, ipv6?: string): void;
+    /** Resolve DNS records of `rrtype` (default `"A"`) for `hostname`. @since 0.0.0-alpha.2 */
+    resolve(hostname: string, rrtype?: string): Promise<unknown>;
+    /** Resolve IPv4 (`A`) records for `hostname`. @since 0.0.0-alpha.2 */
+    resolve4(hostname: string): Promise<string[]>;
+    /** Resolve IPv4 (`A`) records with TTL metadata when `options.ttl` is `true`. @since 0.0.0-alpha.2 */
+    resolve4(
+      hostname: string,
+      options: import("node:dns").ResolveOptions & { ttl: true },
+    ): Promise<import("node:dns").RecordWithTtl[]>;
+    /** Resolve IPv4 (`A`) records with options for `hostname`. @since 0.0.0-alpha.2 */
+    resolve4(
+      hostname: string,
+      options?: import("node:dns").ResolveOptions,
+    ): Promise<string[] | import("node:dns").RecordWithTtl[]>;
+    /** Resolve IPv6 (`AAAA`) records for `hostname`. @since 0.0.0-alpha.2 */
+    resolve6(hostname: string): Promise<string[]>;
+    /** Resolve IPv6 (`AAAA`) records with TTL metadata when `options.ttl` is `true`. @since 0.0.0-alpha.2 */
+    resolve6(
+      hostname: string,
+      options: import("node:dns").ResolveOptions & { ttl: true },
+    ): Promise<import("node:dns").RecordWithTtl[]>;
+    /** Resolve IPv6 (`AAAA`) records with options for `hostname`. @since 0.0.0-alpha.2 */
+    resolve6(
+      hostname: string,
+      options?: import("node:dns").ResolveOptions,
+    ): Promise<string[] | import("node:dns").RecordWithTtl[]>;
+    /** Resolve `ANY` records for `hostname`. @since 0.0.0-alpha.2 */
+    resolveAny(hostname: string): Promise<import("node:dns").AnyRecord[]>;
+    /** Resolve `CNAME` records for `hostname`. @since 0.0.0-alpha.2 */
+    resolveCname(hostname: string): Promise<string[]>;
+    /** Resolve `MX` records for `hostname`. @since 0.0.0-alpha.2 */
+    resolveMx(hostname: string): Promise<import("node:dns").MxRecord[]>;
+    /** Resolve `NAPTR` records for `hostname`. @since 0.0.0-alpha.2 */
+    resolveNaptr(hostname: string): Promise<import("node:dns").NaptrRecord[]>;
+    /** Resolve `NS` records for `hostname`. @since 0.0.0-alpha.2 */
+    resolveNs(hostname: string): Promise<string[]>;
+    /** Resolve `PTR` records for `hostname`. @since 0.0.0-alpha.2 */
+    resolvePtr(hostname: string): Promise<string[]>;
+    /** Resolve `SOA` record for `hostname`. @since 0.0.0-alpha.2 */
+    resolveSoa(hostname: string): Promise<import("node:dns").SoaRecord>;
+    /** Resolve `SRV` records for `hostname`. @since 0.0.0-alpha.2 */
+    resolveSrv(hostname: string): Promise<import("node:dns").SrvRecord[]>;
+    /** Resolve `TXT` records for `hostname`. @since 0.0.0-alpha.2 */
+    resolveTxt(hostname: string): Promise<string[][]>;
+    /** Reverse-resolve IP address `ip` to hostnames. @since 0.0.0-alpha.2 */
+    reverse(ip: string): Promise<string[]>;
+  }
+
+  /** `getaddrinfo` hint flag limiting results to configured address families. @since 0.0.0-alpha.2 */
+  export const ADDRCONFIG: number;
+  /** `getaddrinfo` hint flag returning both IPv4-mapped and IPv6 addresses. @since 0.0.0-alpha.2 */
+  export const ALL: number;
+  /** `getaddrinfo` hint flag returning IPv4-mapped IPv6 addresses when no native IPv6 exists. @since 0.0.0-alpha.2 */
+  export const V4MAPPED: number;
+
+  /** DNS error code: address family not supported. @since 0.0.0-alpha.2 */
+  export const BADFAMILY: string;
+  /** DNS error code: invalid flags passed to query. @since 0.0.0-alpha.2 */
+  export const BADFLAGS: string;
+  /** DNS error code: invalid hints value. @since 0.0.0-alpha.2 */
+  export const BADHINTS: string;
+  /** DNS error code: malformed hostname. @since 0.0.0-alpha.2 */
+  export const BADNAME: string;
+  /** DNS error code: malformed DNS query. @since 0.0.0-alpha.2 */
+  export const BADQUERY: string;
+  /** DNS error code: malformed DNS reply. @since 0.0.0-alpha.2 */
+  export const BADRESP: string;
+  /** DNS error code: malformed IP string. @since 0.0.0-alpha.2 */
+  export const BADSTR: string;
+  /** DNS error code: query cancelled. @since 0.0.0-alpha.2 */
+  export const CANCELLED: string;
+  /** DNS error code: could not contact DNS servers. @since 0.0.0-alpha.2 */
+  export const CONNREFUSED: string;
+  /** DNS error code: channel is being destroyed. @since 0.0.0-alpha.2 */
+  export const DESTRUCTION: string;
+  /** DNS error code: end of file. @since 0.0.0-alpha.2 */
+  export const EOF: string;
+  /** DNS error code: error reading configuration file. @since 0.0.0-alpha.2 */
+  export const FILE: string;
+  /** DNS error code: DNS server reports query format error. @since 0.0.0-alpha.2 */
+  export const FORMERR: string;
+  /** DNS error code: error loading `iphlpapi.dll` on Windows. @since 0.0.0-alpha.2 */
+  export const LOADIPHLPAPI: string;
+  /** DNS error code: DNS server returned no data. @since 0.0.0-alpha.2 */
+  export const NODATA: string;
+  /** DNS error code: out of memory. @since 0.0.0-alpha.2 */
+  export const NOMEM: string;
+  /** DNS error code: non-existent host name. @since 0.0.0-alpha.2 */
+  export const NONAME: string;
+  /** DNS error code: domain name not found (`ENOTFOUND`). @since 0.0.0-alpha.2 */
+  export const NOTFOUND: string;
+  /** DNS error code: DNS server does not implement requested operation. @since 0.0.0-alpha.2 */
+  export const NOTIMP: string;
+  /** DNS error code: resolver library not initialized. @since 0.0.0-alpha.2 */
+  export const NOTINITIALIZED: string;
+  /** DNS error code: DNS server refused query. @since 0.0.0-alpha.2 */
+  export const REFUSED: string;
+  /** DNS error code: DNS server returned general failure. @since 0.0.0-alpha.2 */
+  export const SERVFAIL: string;
+  /** DNS error code: timeout contacting DNS servers. @since 0.0.0-alpha.2 */
+  export const TIMEOUT: string;
+  /** DNS error code: error finding network parameters on Windows. @since 0.0.0-alpha.2 */
+  export const ADDRGETNETWORKPARAMS: string;
+
+  /** Return the default result ordering used by `lookup()`. @since 0.0.0-alpha.2 */
+  export function getDefaultResultOrder(): import("node:dns").ResultOrder;
+
+  /** Set the default result ordering used by `lookup()`. @since 0.0.0-alpha.2 */
+  export function setDefaultResultOrder(order: import("node:dns").ResultOrder): void;
+
+  /** Return the array of configured DNS server IP strings. @since 0.0.0-alpha.2 */
+  export function getServers(): string[];
+
+  /** Replace the array of configured DNS server IP strings. @since 0.0.0-alpha.2 */
+  export function setServers(servers: readonly string[]): void;
+
+  /**
+   * Resolve `hostname` into all matching addresses via OS `getaddrinfo`.
+   *
+   * @param hostname Hostname or IP literal.
+   * @param options Lookup options with `all: true`.
+   * @returns Promise resolving to an array of `LookupAddress` objects.
+   * @since 0.0.0-alpha.2
+   */
+  export function lookup(
+    hostname: string,
+    options: import("node:dns").LookupOptions & { all: true },
+  ): Promise<import("node:dns").LookupAddress[]>;
+  /**
+   * Resolve `hostname` into the first matching `{ address, family }` via OS `getaddrinfo`.
+   *
+   * @param hostname Hostname or IP literal.
+   * @param options Optional family integer or `LookupOptions`.
+   * @returns Promise resolving to a `LookupAddress`.
+   * @since 0.0.0-alpha.2
+   */
+  export function lookup(
+    hostname: string,
+    options?: number | import("node:dns").LookupOptions,
+  ): Promise<import("node:dns").LookupAddress>;
+
+  /**
+   * Reverse-resolve `(address, port)` to `{ hostname, service }` via OS `getnameinfo`.
+   *
+   * @param address IPv4 or IPv6 address string.
+   * @param port Numeric port (`0..=65535`).
+   * @returns Promise resolving to `{ hostname, service }`.
+   * @since 0.0.0-alpha.2
+   */
+  export function lookupService(
+    address: string,
+    port: number,
+  ): Promise<{ hostname: string; service: string }>;
+
+  /** Resolve DNS records of `rrtype` (default `"A"`) for `hostname`. @since 0.0.0-alpha.2 */
+  export function resolve(hostname: string, rrtype?: string): Promise<unknown>;
+
+  /** Resolve IPv4 (`A`) records for `hostname`. @since 0.0.0-alpha.2 */
+  export function resolve4(hostname: string): Promise<string[]>;
+  /** Resolve IPv4 (`A`) records with TTL metadata when `options.ttl` is `true`. @since 0.0.0-alpha.2 */
+  export function resolve4(
+    hostname: string,
+    options: import("node:dns").ResolveOptions & { ttl: true },
+  ): Promise<import("node:dns").RecordWithTtl[]>;
+  /** Resolve IPv4 (`A`) records with options for `hostname`. @since 0.0.0-alpha.2 */
+  export function resolve4(
+    hostname: string,
+    options?: import("node:dns").ResolveOptions,
+  ): Promise<string[] | import("node:dns").RecordWithTtl[]>;
+
+  /** Resolve IPv6 (`AAAA`) records for `hostname`. @since 0.0.0-alpha.2 */
+  export function resolve6(hostname: string): Promise<string[]>;
+  /** Resolve IPv6 (`AAAA`) records with TTL metadata when `options.ttl` is `true`. @since 0.0.0-alpha.2 */
+  export function resolve6(
+    hostname: string,
+    options: import("node:dns").ResolveOptions & { ttl: true },
+  ): Promise<import("node:dns").RecordWithTtl[]>;
+  /** Resolve IPv6 (`AAAA`) records with options for `hostname`. @since 0.0.0-alpha.2 */
+  export function resolve6(
+    hostname: string,
+    options?: import("node:dns").ResolveOptions,
+  ): Promise<string[] | import("node:dns").RecordWithTtl[]>;
+
+  /** Resolve `ANY` records for `hostname`. @since 0.0.0-alpha.2 */
+  export function resolveAny(hostname: string): Promise<import("node:dns").AnyRecord[]>;
+  /** Resolve `CNAME` records for `hostname`. @since 0.0.0-alpha.2 */
+  export function resolveCname(hostname: string): Promise<string[]>;
+  /** Resolve `MX` records for `hostname`. @since 0.0.0-alpha.2 */
+  export function resolveMx(hostname: string): Promise<import("node:dns").MxRecord[]>;
+  /** Resolve `NAPTR` records for `hostname`. @since 0.0.0-alpha.2 */
+  export function resolveNaptr(hostname: string): Promise<import("node:dns").NaptrRecord[]>;
+  /** Resolve `NS` records for `hostname`. @since 0.0.0-alpha.2 */
+  export function resolveNs(hostname: string): Promise<string[]>;
+  /** Resolve `PTR` records for `hostname`. @since 0.0.0-alpha.2 */
+  export function resolvePtr(hostname: string): Promise<string[]>;
+  /** Resolve `SOA` record for `hostname`. @since 0.0.0-alpha.2 */
+  export function resolveSoa(hostname: string): Promise<import("node:dns").SoaRecord>;
+  /** Resolve `SRV` records for `hostname`. @since 0.0.0-alpha.2 */
+  export function resolveSrv(hostname: string): Promise<import("node:dns").SrvRecord[]>;
+  /** Resolve `TXT` records for `hostname`. @since 0.0.0-alpha.2 */
+  export function resolveTxt(hostname: string): Promise<string[][]>;
+  /** Reverse-resolve IP address `ip` to hostnames. @since 0.0.0-alpha.2 */
+  export function reverse(ip: string): Promise<string[]>;
+
+  /**
+   * Self-reference to the `node:dns/promises` namespace.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export const promises: import("node:dns").DnsPromises;
+
+  /**
+   * Default export mirroring `node:dns/promises` named exports.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  const _default: {
+    /** Lookup hint constant `ADDRCONFIG`. @since 0.0.0-alpha.2 */
+    readonly ADDRCONFIG: number;
+    /** Lookup hint constant `ALL`. @since 0.0.0-alpha.2 */
+    readonly ALL: number;
+    /** Error constant `BADFAMILY`. @since 0.0.0-alpha.2 */
+    readonly BADFAMILY: string;
+    /** Error constant `BADFLAGS`. @since 0.0.0-alpha.2 */
+    readonly BADFLAGS: string;
+    /** Error constant `BADHINTS`. @since 0.0.0-alpha.2 */
+    readonly BADHINTS: string;
+    /** Error constant `BADNAME`. @since 0.0.0-alpha.2 */
+    readonly BADNAME: string;
+    /** Error constant `BADQUERY`. @since 0.0.0-alpha.2 */
+    readonly BADQUERY: string;
+    /** Error constant `BADRESP`. @since 0.0.0-alpha.2 */
+    readonly BADRESP: string;
+    /** Error constant `BADSTR`. @since 0.0.0-alpha.2 */
+    readonly BADSTR: string;
+    /** Error constant `CANCELLED`. @since 0.0.0-alpha.2 */
+    readonly CANCELLED: string;
+    /** Error constant `CONNREFUSED`. @since 0.0.0-alpha.2 */
+    readonly CONNREFUSED: string;
+    /** Error constant `DESTRUCTION`. @since 0.0.0-alpha.2 */
+    readonly DESTRUCTION: string;
+    /** Error constant `EOF`. @since 0.0.0-alpha.2 */
+    readonly EOF: string;
+    /** Error constant `FILE`. @since 0.0.0-alpha.2 */
+    readonly FILE: string;
+    /** Error constant `FORMERR`. @since 0.0.0-alpha.2 */
+    readonly FORMERR: string;
+    /** Error constant `LOADIPHLPAPI`. @since 0.0.0-alpha.2 */
+    readonly LOADIPHLPAPI: string;
+    /** Error constant `NODATA`. @since 0.0.0-alpha.2 */
+    readonly NODATA: string;
+    /** Error constant `NOMEM`. @since 0.0.0-alpha.2 */
+    readonly NOMEM: string;
+    /** Error constant `NONAME`. @since 0.0.0-alpha.2 */
+    readonly NONAME: string;
+    /** Error constant `NOTFOUND`. @since 0.0.0-alpha.2 */
+    readonly NOTFOUND: string;
+    /** Error constant `NOTIMP`. @since 0.0.0-alpha.2 */
+    readonly NOTIMP: string;
+    /** Error constant `NOTINITIALIZED`. @since 0.0.0-alpha.2 */
+    readonly NOTINITIALIZED: string;
+    /** Error constant `REFUSED`. @since 0.0.0-alpha.2 */
+    readonly REFUSED: string;
+    /** `Resolver` constructor. @since 0.0.0-alpha.2 */
+    Resolver: typeof Resolver;
+    /** Error constant `SERVFAIL`. @since 0.0.0-alpha.2 */
+    readonly SERVFAIL: string;
+    /** Error constant `TIMEOUT`. @since 0.0.0-alpha.2 */
+    readonly TIMEOUT: string;
+    /** Lookup hint constant `V4MAPPED`. @since 0.0.0-alpha.2 */
+    readonly V4MAPPED: number;
+    /** Error constant `ADDRGETNETWORKPARAMS`. @since 0.0.0-alpha.2 */
+    readonly ADDRGETNETWORKPARAMS: string;
+    /** Get default `lookup()` result order. @since 0.0.0-alpha.2 */
+    getDefaultResultOrder: typeof getDefaultResultOrder;
+    /** Get configured DNS servers. @since 0.0.0-alpha.2 */
+    getServers: typeof getServers;
+    /** Resolve hostname via OS `getaddrinfo`. @since 0.0.0-alpha.2 */
+    lookup: typeof lookup;
+    /** Reverse-resolve address and port via OS `getnameinfo`. @since 0.0.0-alpha.2 */
+    lookupService: typeof lookupService;
+    /** Self-reference to `node:dns/promises`. @since 0.0.0-alpha.2 */
+    readonly promises: import("node:dns").DnsPromises;
+    /** Resolve DNS records by type. @since 0.0.0-alpha.2 */
+    resolve: typeof resolve;
+    /** Resolve IPv4 (`A`) records. @since 0.0.0-alpha.2 */
+    resolve4: typeof resolve4;
+    /** Resolve IPv6 (`AAAA`) records. @since 0.0.0-alpha.2 */
+    resolve6: typeof resolve6;
+    /** Resolve `ANY` records. @since 0.0.0-alpha.2 */
+    resolveAny: typeof resolveAny;
+    /** Resolve `CNAME` records. @since 0.0.0-alpha.2 */
+    resolveCname: typeof resolveCname;
+    /** Resolve `MX` records. @since 0.0.0-alpha.2 */
+    resolveMx: typeof resolveMx;
+    /** Resolve `NAPTR` records. @since 0.0.0-alpha.2 */
+    resolveNaptr: typeof resolveNaptr;
+    /** Resolve `NS` records. @since 0.0.0-alpha.2 */
+    resolveNs: typeof resolveNs;
+    /** Resolve `PTR` records. @since 0.0.0-alpha.2 */
+    resolvePtr: typeof resolvePtr;
+    /** Resolve `SOA` record. @since 0.0.0-alpha.2 */
+    resolveSoa: typeof resolveSoa;
+    /** Resolve `SRV` records. @since 0.0.0-alpha.2 */
+    resolveSrv: typeof resolveSrv;
+    /** Resolve `TXT` records. @since 0.0.0-alpha.2 */
+    resolveTxt: typeof resolveTxt;
+    /** Reverse-resolve IP address to hostnames. @since 0.0.0-alpha.2 */
+    reverse: typeof reverse;
+    /** Set default `lookup()` result order. @since 0.0.0-alpha.2 */
+    setDefaultResultOrder: typeof setDefaultResultOrder;
+    /** Configure DNS servers. @since 0.0.0-alpha.2 */
+    setServers: typeof setServers;
+  };
+  /**
+   * Default export object providing the `node:dns/promises` API.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export default _default;
+}

@@ -84,6 +84,8 @@ interface VaelConsole {
 interface VaelBuiltInModuleMap {
   /** Built-in `vael:age` module object. @since 0.0.0-alpha.0 */
   "vael:age": typeof import("vael:age");
+  /** Opt-in built-in `vael:amqp` module object (requires Cargo feature `vael-amqp`). @since 0.0.0-alpha.2 */
+  "vael:amqp": typeof import("vael:amqp");
   /** Built-in `vael:ansi` module object. @since 0.0.0-alpha.2 */
   "vael:ansi": typeof import("vael:ansi");
   /** Built-in `vael:archive` module object. @since 0.0.0-alpha.2 */
@@ -122,12 +124,16 @@ interface VaelBuiltInModuleMap {
   "vael:fs/acl": typeof import("vael:fs/acl");
   /** Built-in `vael:http` module object. @since 0.0.0-alpha.0 */
   "vael:http": typeof import("vael:http");
+  /** Opt-in built-in `vael:nats` module object (requires Cargo feature `vael-nats`). @since 0.0.0-alpha.2 */
+  "vael:nats": typeof import("vael:nats");
   /** Built-in `vael:os` module object. @since 0.0.0-alpha.0 */
   "vael:os": typeof import("vael:os");
   /** Built-in `vael:os/dirs` module object. @since 0.0.0-alpha.2 */
   "vael:os/dirs": typeof import("vael:os/dirs");
   /** Built-in `vael:path` module object. @since 0.0.0-alpha.0 */
   "vael:path": typeof import("vael:path");
+  /** Opt-in built-in `vael:redis` module object (requires Cargo feature `vael-redis`). @since 0.0.0-alpha.2 */
+  "vael:redis": typeof import("vael:redis");
   /** Built-in `vael:slices` module object. @since 0.0.0-alpha.0 */
   "vael:slices": typeof import("vael:slices");
   /** Built-in `vael:ssh` module object. @since 0.0.0-alpha.0 */
