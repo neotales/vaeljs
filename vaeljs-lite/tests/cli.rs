@@ -51,6 +51,7 @@ console.log(Object.isFrozen(Vael.getBuiltInModulesList()));
 console.log(typeof Vael.getBuiltInModule("vael:age"));
 console.log(typeof Vael.getBuiltInModule("age"));
 console.log(typeof Vael.getBuiltInModule("vael:ansi"));
+console.log(typeof Vael.getBuiltInModule("vael:archive"));
 console.log(typeof Vael.getBuiltInModule("vael:chars"));
 console.log(typeof Vael.getBuiltInModule("vael:console"));
 console.log(typeof Vael.getBuiltInModule("vael:crypto"));
@@ -63,7 +64,9 @@ console.log(typeof Vael.getBuiltInModule("vael:fmt/inspect"));
 console.log(typeof Vael.getBuiltInModule("vael:fmt/printf"));
 console.log(typeof Vael.getBuiltInModule("vael:fmt/strip-ansi-code"));
 console.log(typeof Vael.getBuiltInModule("vael:fs"));
+console.log(typeof Vael.getBuiltInModule("vael:fs/acl"));
 console.log(typeof Vael.getBuiltInModule("vael:os"));
+console.log(typeof Vael.getBuiltInModule("vael:os/dirs"));
 console.log(typeof Vael.getBuiltInModule("vael:path"));
 console.log(typeof Vael.getBuiltInModule("vael:slices"));
 console.log(typeof Vael.getBuiltInModule("vael:ssh"));
@@ -76,13 +79,19 @@ console.log(typeof Vael.getBuiltInModule("vael:uuid"));
 
     let output = run(&[file.as_os_str()]);
     assert!(output.status.success(), "{}", stderr(&output));
-    let expected_count = 14
+    let expected_count = 16
         + usize::from(cfg!(feature = "vael-ansi"))
+        + usize::from(cfg!(feature = "vael-archive"))
         + usize::from(cfg!(feature = "vael-exec"))
         + usize::from(cfg!(feature = "vael-fetch"))
         + 6 * usize::from(cfg!(feature = "vael-fmt"))
         + usize::from(cfg!(feature = "vael-template"));
     let expected_ansi = if cfg!(feature = "vael-ansi") {
+        "object"
+    } else {
+        "undefined"
+    };
+    let expected_archive = if cfg!(feature = "vael-archive") {
         "object"
     } else {
         "undefined"
@@ -108,7 +117,7 @@ console.log(typeof Vael.getBuiltInModule("vael:uuid"));
         "undefined"
     };
     let expected = format!(
-        "vael-lite\n{expected_count}\ntrue\nundefined\nundefined\n{expected_ansi}\nobject\nobject\nobject\n{expected_exec}\n{expected_fetch}\n{expected_fmt}\nobject\nobject\nobject\nobject\nobject\nobject\n{expected_template}\nobject\n"
+        "vael-lite\n{expected_count}\ntrue\nundefined\nundefined\n{expected_ansi}\n{expected_archive}\nobject\nobject\nobject\n{expected_exec}\n{expected_fetch}\n{expected_fmt}\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\n{expected_template}\nobject\n"
     );
     assert_eq!(stdout(&output), expected);
     assert_eq!(stderr(&output), "");
@@ -1750,5 +1759,35 @@ if (sprintf("%s", "ok") !== "ok") throw new Error("sprintf mismatch");
     let out = run(&[file.as_os_str()]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stdout(&out), "a=1|b=2|c 3\nd=1 kiB|1s 500ms|{ x: 1 }|hi\n");
+    assert_eq!(stderr(&out), "");
+}
+
+#[cfg(feature = "vael-archive")]
+#[test]
+fn cli_runs_m5_os_archive_acl_and_blake_modules() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(
+        &dir,
+        "m5.js",
+        r#"
+import { release } from "vael:os";
+import { tempDir } from "vael:os/dirs";
+import { packBytesSync, unpackBytesSync } from "vael:archive";
+import { capabilities } from "vael:fs/acl";
+import { blake3 } from "vael:crypto";
+
+const rel = release();
+const packed = packBytesSync([{ path: "hi.txt", data: "m5" }], { format: "zip" });
+const unpacked = unpackBytesSync(packed);
+const caps = capabilities();
+const digest = blake3("m5");
+console.log(`${typeof rel.id}:${tempDir().length > 0}:${unpacked[0].path}:${typeof caps.platform}:${digest.length}`);
+"#,
+    );
+    let file = dir.path().join("m5.js");
+
+    let out = run(&[file.as_os_str()]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "string:true:hi.txt:string:32\n");
     assert_eq!(stderr(&out), "");
 }

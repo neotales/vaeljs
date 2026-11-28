@@ -694,16 +694,18 @@ impl Runtime {
     /// Creates a QuickJS runtime, installs the file loader, and installs
     /// `console` and the native `Vael` introspection global.
     ///
-    /// `Vael.engine` is `"vael-lite"`. With the default `vael-ansi`, `vael-assert`,
-    /// `vael-chars`, `vael-console`, `vael-crypto`, `vael-exec`, `vael-fetch`,
-    /// `vael-fmt`, `vael-fs`, `vael-os`, `vael-path`, `vael-slices`, `vael-ssh`,
-    /// `vael-strings`, `vael-template`, `vael-test`, and `vael-uuid` features
-    /// the registry contains the canonical modules `vael:ansi`, `vael:assert`,
-    /// `vael:chars`, `vael:console`, `vael:crypto`, `vael:exec`, `vael:fetch`,
-    /// `vael:fmt`, `vael:fmt/bytes`, `vael:fmt/duration`, `vael:fmt/inspect`,
-    /// `vael:fmt/printf`, `vael:fmt/strip-ansi-code`, `vael:fs`, `vael:os`,
-    /// `vael:path`, `vael:slices`, `vael:ssh`, `vael:strings`, `vael:template`,
-    /// `vael:test`, `vael:uuid`, `vael:uuid/v4`, and `vael:uuid/v7`. `Vael.getBuiltInModulesList()` returns
+    /// `Vael.engine` is `"vael-lite"`. With the default `vael-ansi`,
+    /// `vael-archive`, `vael-assert`, `vael-chars`, `vael-console`,
+    /// `vael-crypto`, `vael-exec`, `vael-fetch`, `vael-fmt`, `vael-fs`,
+    /// `vael-os`, `vael-path`, `vael-slices`, `vael-ssh`, `vael-strings`,
+    /// `vael-template`, `vael-test`, and `vael-uuid` features the registry
+    /// contains the canonical modules `vael:ansi`, `vael:archive`,
+    /// `vael:assert`, `vael:chars`, `vael:console`, `vael:crypto`, `vael:exec`,
+    /// `vael:fetch`, `vael:fmt`, `vael:fmt/bytes`, `vael:fmt/duration`,
+    /// `vael:fmt/inspect`, `vael:fmt/printf`, `vael:fmt/strip-ansi-code`,
+    /// `vael:fs`, `vael:fs/acl`, `vael:os`, `vael:os/dirs`, `vael:path`,
+    /// `vael:slices`, `vael:ssh`, `vael:strings`, `vael:template`, `vael:test`,
+    /// `vael:uuid`, `vael:uuid/v4`, and `vael:uuid/v7`. `Vael.getBuiltInModulesList()` returns
     /// one frozen array of canonical specifiers, and
     /// `Vael.getBuiltInModule(specifier)` returns the cached registry object
     /// (frozen for every module except `vael:console`, which is the live mutable

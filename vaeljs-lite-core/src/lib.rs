@@ -53,14 +53,15 @@
 //!   stdout/stderr (when `vael-console` is enabled; minimal `log`/`error` when
 //!   opted out).
 //! * A minimal `Vael` global reports `engine` `"vael-lite"`. With the default
-//!   `vael-ansi`, `vael-assert`, `vael-chars`, `vael-console`, `vael-crypto`,
-//!   `vael-exec`, `vael-fetch`, `vael-fmt`, `vael-fs`, `vael-os`, `vael-path`,
-//!   `vael-slices`, `vael-ssh`, `vael-strings`, `vael-template`, `vael-test`, and
-//!   `vael-uuid` features the registry contains the canonical shared modules
-//!   `vael:ansi`, `vael:assert`, `vael:chars`, `vael:console`, `vael:crypto`,
-//!   `vael:exec`, `vael:fetch`, `vael:fmt`, `vael:fmt/bytes`,
-//!   `vael:fmt/duration`, `vael:fmt/inspect`, `vael:fmt/printf`,
-//!   `vael:fmt/strip-ansi-code`, `vael:fs`, `vael:os`, `vael:path`,
+//!   `vael-ansi`, `vael-archive`, `vael-assert`, `vael-chars`, `vael-console`,
+//!   `vael-crypto`, `vael-exec`, `vael-fetch`, `vael-fmt`, `vael-fs`,
+//!   `vael-os`, `vael-path`, `vael-slices`, `vael-ssh`, `vael-strings`,
+//!   `vael-template`, `vael-test`, and `vael-uuid` features the registry
+//!   contains the canonical shared modules `vael:ansi`, `vael:archive`,
+//!   `vael:assert`, `vael:chars`, `vael:console`, `vael:crypto`, `vael:exec`,
+//!   `vael:fetch`, `vael:fmt`, `vael:fmt/bytes`, `vael:fmt/duration`,
+//!   `vael:fmt/inspect`, `vael:fmt/printf`, `vael:fmt/strip-ansi-code`,
+//!   `vael:fs`, `vael:fs/acl`, `vael:os`, `vael:os/dirs`, `vael:path`,
 //!   `vael:slices`, `vael:ssh`, `vael:strings`, `vael:template`, `vael:test`,
 //!   `vael:uuid`, `vael:uuid/v4`, and `vael:uuid/v7`.
 //!   `Vael.getBuiltInModulesList()` returns one frozen array of canonical
@@ -94,13 +95,15 @@
 //!   an external event fails with an error instead of hanging, and
 //!   `test(..., { timeout })` is rejected explicitly.
 //! * **Most V8-only async/platform `vael:` modules are absent.** With their
-//!   features enabled this crate implements the shared `vael:ansi`, `vael:assert`,
-//!   `vael:chars`, `vael:console`, `vael:crypto` (13 synchronous exports only),
-//!   `vael:exec` (synchronous exports only), `vael:fetch` (synchronous exports
-//!   only), `vael:fmt`, `vael:fmt/bytes`, `vael:fmt/duration`, `vael:fmt/inspect`,
-//!   `vael:fmt/printf`, `vael:fmt/strip-ansi-code`, `vael:fs`, `vael:os`,
-//!   `vael:path`, `vael:slices`, `vael:ssh`, `vael:strings`, `vael:template`,
-//!   `vael:test`, `vael:uuid`, `vael:uuid/v4`, and `vael:uuid/v7` modules only.
+//!   features enabled this crate implements the shared `vael:ansi`,
+//!   `vael:archive`, `vael:assert`, `vael:chars`, `vael:console`, `vael:crypto`
+//!   (18 synchronous exports only), `vael:exec` (synchronous exports only),
+//!   `vael:fetch` (synchronous exports only), `vael:fmt`, `vael:fmt/bytes`,
+//!   `vael:fmt/duration`, `vael:fmt/inspect`, `vael:fmt/printf`,
+//!   `vael:fmt/strip-ansi-code`, `vael:fs`, `vael:fs/acl`, `vael:os`,
+//!   `vael:os/dirs`, `vael:path`, `vael:slices`, `vael:ssh`, `vael:strings`,
+//!   `vael:template`, `vael:test`, `vael:uuid`, `vael:uuid/v4`, and
+//!   `vael:uuid/v7` modules only.
 //!   Other V8 modules (`vael:age`, `vael:cron`, `vael:stdio`, and `*Async`
 //!   crypto helpers) are not importable here, and the `Vael` list does not
 //!   claim them.
@@ -113,6 +116,8 @@
 mod loader;
 mod runtime;
 
+#[cfg(feature = "vael-archive")]
+mod archive;
 #[cfg(feature = "vael-chars")]
 mod chars;
 #[cfg(feature = "vael-crypto")]
@@ -123,11 +128,15 @@ mod exec;
 mod fetch;
 #[cfg(feature = "vael-fs")]
 mod fs;
+#[cfg(feature = "vael-fs")]
+mod fs_acl;
 #[cfg(any(
+    feature = "vael-archive",
     feature = "vael-crypto",
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
+    feature = "vael-os",
     feature = "vael-ssh",
     feature = "vael-template",
     feature = "node-compat"

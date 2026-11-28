@@ -16,9 +16,11 @@ name = "vjs-lite"
 path = "src/main.rs"
 
 [features]
-default = ["vael-ansi", "vael-exec", "vael-fetch", "vael-fmt", "vael-template", "node-compat", "remote", "npm"]
+default = ["vael-ansi", "vael-archive", "vael-exec", "vael-fetch", "vael-fmt", "vael-template", "node-compat", "remote", "npm"]
 # Enables `vael:ansi` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 vael-ansi = ["vaeljs-lite-core/vael-ansi"]
+# Enables `vael:archive` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
+vael-archive = ["vaeljs-lite-core/vael-archive"]
 # Enables `vael:exec` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 vael-exec = ["vaeljs-lite-core/vael-exec"]
 # Enables `vael:fetch` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
