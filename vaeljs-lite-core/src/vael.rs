@@ -3,9 +3,11 @@
 //! The registry, the module list, and the native `vael:chars`, `vael:crypto`,
 //! `vael:fs`, `vael:os`, `vael:ssh`, `vael:strings`, and `vael:uuid` (`vael:uuid`,
 //! `vael:uuid/v4`, `vael:uuid/v7`) objects are Rust values. Shared ECMAScript
-//! modules (`vael:assert`, `vael:console`, `vael:path`, `vael:slices`, and
-//! `vael:test`) are constructed once per context from their shared factories in
-//! `vaeljs-builtins` with native QuickJS host hooks.
+//! modules (`vael:ansi`, `vael:assert`, `vael:console`, `vael:fmt`,
+//! `vael:fmt/bytes`, `vael:fmt/duration`, `vael:fmt/inspect`, `vael:fmt/printf`,
+//! `vael:fmt/strip-ansi-code`, `vael:path`, `vael:slices`, and `vael:test`) are
+//! constructed once per context from their shared factories in `vaeljs-builtins`
+//! with native QuickJS host hooks.
 
 #[cfg(any(
     feature = "vael-crypto",
@@ -28,6 +30,9 @@ use rquickjs::{
 /// objects between runtime creation and a later import. The persistent roots are
 /// released when the context is dropped, while the runtime is still alive.
 pub(super) struct VaelState {
+    /// The frozen public `vael:ansi` object, when selected.
+    #[cfg(feature = "vael-ansi")]
+    pub(super) ansi: Option<Persistent<Object<'static>>>,
     /// The frozen public `vael:assert` callable function, when selected.
     #[cfg(feature = "vael-assert")]
     pub(super) assert: Option<Persistent<Value<'static>>>,
@@ -66,6 +71,24 @@ pub(super) struct VaelState {
     /// The frozen public `vael:fetch` object, when the feature is selected.
     #[cfg(feature = "vael-fetch")]
     pub(super) fetch: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:fmt` object, when the feature is selected.
+    #[cfg(feature = "vael-fmt")]
+    pub(super) fmt: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:fmt/bytes` object, when the feature is selected.
+    #[cfg(feature = "vael-fmt")]
+    pub(super) fmt_bytes: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:fmt/duration` object, when the feature is selected.
+    #[cfg(feature = "vael-fmt")]
+    pub(super) fmt_duration: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:fmt/inspect` object, when the feature is selected.
+    #[cfg(feature = "vael-fmt")]
+    pub(super) fmt_inspect: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:fmt/printf` object, when the feature is selected.
+    #[cfg(feature = "vael-fmt")]
+    pub(super) fmt_printf: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:fmt/strip-ansi-code` object, when the feature is selected.
+    #[cfg(feature = "vael-fmt")]
+    pub(super) fmt_strip_ansi_code: Option<Persistent<Object<'static>>>,
     /// The frozen public `vael:fs` object, when the feature is selected.
     #[cfg(feature = "vael-fs")]
     pub(super) fs: Option<Persistent<Object<'static>>>,
@@ -162,8 +185,13 @@ unsafe impl<'js> JsLifetime<'js> for VaelState {
 /// `TypeError`.
 pub(super) fn install<'js>(
     ctx: &Ctx<'js>,
+    stdout: Option<&crate::runtime::StdoutSink>,
     #[cfg(feature = "vael-test")] rejections: &Rc<RefCell<crate::runtime::RejectionState>>,
 ) -> Result<()> {
+    #[cfg(not(any(feature = "vael-ansi", feature = "vael-fmt", feature = "vael-test")))]
+    let _ = stdout;
+    #[cfg(feature = "vael-ansi")]
+    let ansi: Option<Object<'js>> = Some(build_ansi(ctx, stdout)?);
     #[cfg(feature = "vael-assert")]
     let assert: Option<Value<'js>> = Some(build_assert(ctx)?);
     #[cfg(feature = "vael-chars")]
@@ -193,6 +221,8 @@ pub(super) fn install<'js>(
     let exec: Option<Object<'js>> = Some(super::exec::object(ctx, &exec_locks)?);
     #[cfg(feature = "vael-fetch")]
     let fetch: Option<Object<'js>> = Some(super::fetch::object(ctx)?);
+    #[cfg(feature = "vael-fmt")]
+    let fmt_objects = build_fmt(ctx, stdout)?;
     #[cfg(feature = "vael-fs")]
     let fs: Option<Object<'js>> = Some(super::fs::object(ctx)?);
     #[cfg(any(
@@ -253,19 +283,21 @@ pub(super) fn install<'js>(
         Persistent::save(ctx, ctor)
     };
     #[cfg(feature = "vael-test")]
-    let (test_module, test_ensure_handler) = build_test(ctx, rejections)?;
+    let (test_module, test_ensure_handler) = build_test(ctx, stdout, rejections)?;
     #[cfg(feature = "vael-uuid")]
     let uuid_objects = super::uuid::objects(ctx)?;
 
     let list = Array::new(ctx.clone())?;
     #[cfg_attr(
         not(any(
+            feature = "vael-ansi",
             feature = "vael-assert",
             feature = "vael-chars",
             feature = "vael-console",
             feature = "vael-crypto",
             feature = "vael-exec",
             feature = "vael-fetch",
+            feature = "vael-fmt",
             feature = "vael-fs",
             feature = "vael-os",
             feature = "vael-path",
@@ -279,6 +311,11 @@ pub(super) fn install<'js>(
         allow(unused_mut)
     )]
     let mut index = 0;
+    #[cfg(feature = "vael-ansi")]
+    if ansi.is_some() {
+        list.set(index, vaeljs_builtins::ansi::SPECIFIER)?;
+        index += 1;
+    }
     #[cfg(feature = "vael-assert")]
     if assert.is_some() {
         list.set(index, vaeljs_builtins::assert::SPECIFIER)?;
@@ -307,6 +344,21 @@ pub(super) fn install<'js>(
     #[cfg(feature = "vael-fetch")]
     if fetch.is_some() {
         list.set(index, super::fetch::SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(feature = "vael-fmt")]
+    {
+        list.set(index, vaeljs_builtins::fmt::SPECIFIER)?;
+        index += 1;
+        list.set(index, vaeljs_builtins::fmt::BYTES_SPECIFIER)?;
+        index += 1;
+        list.set(index, vaeljs_builtins::fmt::DURATION_SPECIFIER)?;
+        index += 1;
+        list.set(index, vaeljs_builtins::fmt::INSPECT_SPECIFIER)?;
+        index += 1;
+        list.set(index, vaeljs_builtins::fmt::PRINTF_SPECIFIER)?;
+        index += 1;
+        list.set(index, vaeljs_builtins::fmt::STRIP_ANSI_CODE_SPECIFIER)?;
         index += 1;
     }
     #[cfg(feature = "vael-fs")]
@@ -362,6 +414,8 @@ pub(super) fn install<'js>(
     freeze(ctx, list.as_object())?;
 
     ctx.store_userdata(VaelState {
+        #[cfg(feature = "vael-ansi")]
+        ansi: ansi.map(|ansi| Persistent::save(ctx, ansi)),
         #[cfg(feature = "vael-assert")]
         assert: assert.map(|value| Persistent::save(ctx, value)),
         #[cfg(feature = "vael-chars")]
@@ -386,6 +440,18 @@ pub(super) fn install<'js>(
         exec_locks,
         #[cfg(feature = "vael-fetch")]
         fetch: fetch.map(|fetch| Persistent::save(ctx, fetch)),
+        #[cfg(feature = "vael-fmt")]
+        fmt: Some(Persistent::save(ctx, fmt_objects.fmt)),
+        #[cfg(feature = "vael-fmt")]
+        fmt_bytes: Some(Persistent::save(ctx, fmt_objects.bytes)),
+        #[cfg(feature = "vael-fmt")]
+        fmt_duration: Some(Persistent::save(ctx, fmt_objects.duration)),
+        #[cfg(feature = "vael-fmt")]
+        fmt_inspect: Some(Persistent::save(ctx, fmt_objects.inspect)),
+        #[cfg(feature = "vael-fmt")]
+        fmt_printf: Some(Persistent::save(ctx, fmt_objects.printf)),
+        #[cfg(feature = "vael-fmt")]
+        fmt_strip_ansi_code: Some(Persistent::save(ctx, fmt_objects.strip_ansi_code)),
         #[cfg(feature = "vael-fs")]
         fs: fs.map(|fs| Persistent::save(ctx, fs)),
         #[cfg(any(
@@ -451,6 +517,80 @@ pub(super) fn install<'js>(
     Ok(())
 }
 
+#[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]
+fn host_get_env<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> {
+    let Some(value) = name.0 else {
+        return Ok(Value::new_undefined(ctx));
+    };
+    if !value.is_string() {
+        return Ok(Value::new_undefined(ctx));
+    }
+    let Ok(name) = JsString::from_value(value).and_then(|s| s.to_string()) else {
+        return Ok(Value::new_undefined(ctx));
+    };
+    if name.is_empty() || name.contains('=') || name.contains('\0') {
+        return Ok(Value::new_undefined(ctx));
+    }
+    match std::env::var(&name) {
+        Ok(val) => Ok(JsString::from_str(ctx, &val)?.into_value()),
+        Err(_) => Ok(Value::new_undefined(ctx)),
+    }
+}
+
+#[cfg(feature = "vael-ansi")]
+fn build_ansi<'js>(
+    ctx: &Ctx<'js>,
+    stdout: Option<&crate::runtime::StdoutSink>,
+) -> Result<Object<'js>> {
+    let factory: Function<'js> = ctx.eval(vaeljs_builtins::ansi::INSTALLER_SOURCE)?;
+    let host = Object::new(ctx.clone())?;
+    host.set("getEnv", Function::new(ctx.clone(), host_get_env)?)?;
+    let tty_sink = stdout.cloned();
+    host.set(
+        "isStdoutTty",
+        Function::new(ctx.clone(), move || -> bool {
+            crate::runtime::is_stdout_tty(tty_sink.as_ref())
+        })?,
+    )?;
+    factory.call((host,))
+}
+
+#[cfg(feature = "vael-fmt")]
+struct FmtObjects<'js> {
+    fmt: Object<'js>,
+    bytes: Object<'js>,
+    duration: Object<'js>,
+    inspect: Object<'js>,
+    printf: Object<'js>,
+    strip_ansi_code: Object<'js>,
+}
+
+#[cfg(feature = "vael-fmt")]
+fn build_fmt<'js>(
+    ctx: &Ctx<'js>,
+    stdout: Option<&crate::runtime::StdoutSink>,
+) -> Result<FmtObjects<'js>> {
+    let factory: Function<'js> = ctx.eval(vaeljs_builtins::fmt::INSTALLER_SOURCE)?;
+    let host = Object::new(ctx.clone())?;
+    let write_sink = stdout.cloned();
+    host.set(
+        "writeStdout",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: Opt<Value<'js>>| {
+            crate::runtime::write_stdout_arg(&ctx, write_sink.as_ref(), text)
+        })?,
+    )?;
+    host.set("getEnv", Function::new(ctx.clone(), host_get_env)?)?;
+    let bundle: Object<'js> = factory.call((host,))?;
+    Ok(FmtObjects {
+        fmt: bundle.get(vaeljs_builtins::fmt::SPECIFIER)?,
+        bytes: bundle.get(vaeljs_builtins::fmt::BYTES_SPECIFIER)?,
+        duration: bundle.get(vaeljs_builtins::fmt::DURATION_SPECIFIER)?,
+        inspect: bundle.get(vaeljs_builtins::fmt::INSPECT_SPECIFIER)?,
+        printf: bundle.get(vaeljs_builtins::fmt::PRINTF_SPECIFIER)?,
+        strip_ansi_code: bundle.get(vaeljs_builtins::fmt::STRIP_ANSI_CODE_SPECIFIER)?,
+    })
+}
+
 #[cfg(feature = "vael-assert")]
 fn build_assert<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
     let factory: Function<'js> = ctx.eval(vaeljs_builtins::assert::FACTORY_SOURCE)?;
@@ -497,6 +637,7 @@ fn build_slices<'js>(ctx: &Ctx<'js>, chars: &Object<'js>) -> Result<Object<'js>>
 #[cfg(feature = "vael-test")]
 fn build_test<'js>(
     ctx: &Ctx<'js>,
+    stdout: Option<&crate::runtime::StdoutSink>,
     rejections: &Rc<RefCell<crate::runtime::RejectionState>>,
 ) -> Result<(Object<'js>, Function<'js>)> {
     let factory: Function<'js> = ctx.eval(vaeljs_builtins::test::FACTORY_SOURCE)?;
@@ -509,9 +650,12 @@ fn build_test<'js>(
         "observePromise",
         Function::new(ctx.clone(), crate::promise::observe_promise)?,
     )?;
+    let print_sink = stdout.cloned();
     host.set(
         "print",
-        Function::new(ctx.clone(), crate::runtime::host_print)?,
+        Function::new(ctx.clone(), move |ctx, text, is_error| {
+            crate::runtime::host_print(&ctx, print_sink.as_ref(), text, is_error)
+        })?,
     )?;
     host.set(
         "setUnhandledRejectionHandler",
@@ -563,6 +707,13 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
     let state = ctx
         .userdata::<VaelState>()
         .ok_or(rquickjs::Error::Unknown)?;
+    #[cfg(feature = "vael-ansi")]
+    if name == vaeljs_builtins::ansi::SPECIFIER {
+        let Some(ansi) = state.ansi.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(ansi.clone().restore(&ctx)?.into_value());
+    }
     #[cfg(feature = "vael-assert")]
     if name == vaeljs_builtins::assert::SPECIFIER {
         let Some(assert) = state.assert.as_ref() else {
@@ -604,6 +755,18 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
             return Ok(Value::new_undefined(ctx.clone()));
         };
         return Ok(fetch.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(feature = "vael-fmt")]
+    if let Some(fmt_obj) = match name.as_str() {
+        vaeljs_builtins::fmt::SPECIFIER => state.fmt.as_ref(),
+        vaeljs_builtins::fmt::BYTES_SPECIFIER => state.fmt_bytes.as_ref(),
+        vaeljs_builtins::fmt::DURATION_SPECIFIER => state.fmt_duration.as_ref(),
+        vaeljs_builtins::fmt::INSPECT_SPECIFIER => state.fmt_inspect.as_ref(),
+        vaeljs_builtins::fmt::PRINTF_SPECIFIER => state.fmt_printf.as_ref(),
+        vaeljs_builtins::fmt::STRIP_ANSI_CODE_SPECIFIER => state.fmt_strip_ansi_code.as_ref(),
+        _ => None,
+    } {
+        return Ok(fmt_obj.clone().restore(&ctx)?.into_value());
     }
     #[cfg(feature = "vael-fs")]
     if name == vaeljs_fs_core::SPECIFIER {
@@ -695,12 +858,14 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
         return Ok(uuid_v7.clone().restore(&ctx)?.into_value());
     }
     #[cfg(not(any(
+        feature = "vael-ansi",
         feature = "vael-assert",
         feature = "vael-chars",
         feature = "vael-console",
         feature = "vael-crypto",
         feature = "vael-exec",
         feature = "vael-fetch",
+        feature = "vael-fmt",
         feature = "vael-fs",
         feature = "vael-os",
         feature = "vael-path",

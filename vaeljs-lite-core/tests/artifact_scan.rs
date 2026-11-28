@@ -39,6 +39,14 @@ const PATH_SEQUENCE_ONE_HEX: &str = "70726f7669646520616e206162736f6c75746520576
 const SLICES_SEQUENCE_ONE_HEX: &str =
     "636f6e737420434841525f5354415445203d2053796d626f6c282263686172536c696365537461746522293b";
 
+/// `vael:ansi host.isStdoutTty must be a function` from `vaeljs-builtins/src/ansi.js`.
+const ANSI_SEQUENCE_ONE_HEX: &str =
+    "7661656c3a616e736920686f73742e69735374646f7574547479206d75737420626520612066756e6374696f6e";
+
+/// `vael:fmt host.writeStdout must be a function` from `vaeljs-builtins/src/fmt.js`.
+const FMT_SEQUENCE_ONE_HEX: &str =
+    "7661656c3a666d7420686f73742e77726974655374646f7574206d75737420626520612066756e6374696f6e";
+
 /// `create_new and append cannot both be enabled` from `vaeljs-fs-core/src/ops.rs`.
 const FS_SEQUENCE_ONE_HEX: &str =
     "6372656174655f6e657720616e6420617070656e642063616e6e6f7420626f746820626520656e61626c6564";
@@ -185,4 +193,16 @@ fn shared_source_bytes_follow_the_features() {
     assert_sequences(&artifact, &slices_seqs, true, "vael-slices is enabled");
     #[cfg(not(feature = "vael-slices"))]
     assert_sequences(&artifact, &slices_seqs, false, "vael-slices is disabled");
+
+    let ansi_seqs = [ANSI_SEQUENCE_ONE_HEX];
+    #[cfg(feature = "vael-ansi")]
+    assert_sequences(&artifact, &ansi_seqs, true, "vael-ansi is enabled");
+    #[cfg(not(feature = "vael-ansi"))]
+    assert_sequences(&artifact, &ansi_seqs, false, "vael-ansi is disabled");
+
+    let fmt_seqs = [FMT_SEQUENCE_ONE_HEX];
+    #[cfg(feature = "vael-fmt")]
+    assert_sequences(&artifact, &fmt_seqs, true, "vael-fmt is enabled");
+    #[cfg(not(feature = "vael-fmt"))]
+    assert_sequences(&artifact, &fmt_seqs, false, "vael-fmt is disabled");
 }

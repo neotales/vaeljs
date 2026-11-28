@@ -52,6 +52,40 @@ const FALLBACK_CONSOLE_SHIM: &str = r#"
 })
 "#;
 
+/// Shared writer handle for capturing or redirecting `Runtime` stdout.
+#[derive(Clone)]
+pub(super) struct StdoutSink(std::sync::Arc<std::sync::Mutex<dyn io::Write + Send>>);
+
+impl std::fmt::Debug for StdoutSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StdoutSink(..)")
+    }
+}
+
+/// Writes raw UTF-8 text to the configured stdout sink (or process stdout)
+/// without appending a newline, and flushes.
+pub(super) fn write_stdout_text(sink: Option<&StdoutSink>, text: &str) {
+    use std::io::Write;
+
+    if let Some(sink) = sink {
+        let mut writer = sink.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _ = writer.write_all(text.as_bytes());
+        let _ = writer.flush();
+    } else {
+        print!("{text}");
+        let _ = std::io::stdout().flush();
+    }
+}
+
+/// Returns whether stdout is an interactive terminal (`false` when redirected
+/// to a custom sink).
+#[cfg(feature = "vael-ansi")]
+pub(super) fn is_stdout_tty(sink: Option<&StdoutSink>) -> bool {
+    use std::io::IsTerminal as _;
+
+    sink.is_none() && std::io::stdout().is_terminal()
+}
+
 /// Writes text to stdout or stderr without an added newline and flushes.
 ///
 /// Decodes QuickJS string primitives lossily via `JS_ToCStringLen2` +
@@ -59,7 +93,8 @@ const FALLBACK_CONSOLE_SHIM: &str = r#"
 /// instead of failing UTF-8 conversion. Used by `vael:console`, `vael:test`, and
 /// the `--no-default-features` fallback console.
 pub(super) fn host_print(
-    ctx: Ctx<'_>,
+    ctx: &Ctx<'_>,
+    sink: Option<&StdoutSink>,
     text: Opt<Value<'_>>,
     is_error: Opt<Value<'_>>,
 ) -> rquickjs::Result<()> {
@@ -71,7 +106,7 @@ pub(super) fn host_print(
     if !value.is_string() {
         return Ok(());
     }
-    let Some(text) = string_primitive(&ctx, value.as_raw()) else {
+    let Some(text) = string_primitive(ctx, value.as_raw()) else {
         return Ok(());
     };
     let is_error = is_error
@@ -82,9 +117,29 @@ pub(super) fn host_print(
         eprint!("{text}");
         let _ = std::io::stderr().flush();
     } else {
-        print!("{text}");
-        let _ = std::io::stdout().flush();
+        write_stdout_text(sink, &text);
     }
+    Ok(())
+}
+
+/// Writes raw UTF-8 text from `vael:fmt` (`printf`, `print`, `echo`, `echof`)
+/// to Lite's configured stdout sink without appending a newline.
+#[cfg(feature = "vael-fmt")]
+pub(super) fn write_stdout_arg(
+    ctx: &Ctx<'_>,
+    sink: Option<&StdoutSink>,
+    text: Opt<Value<'_>>,
+) -> rquickjs::Result<()> {
+    let Some(value) = text.0 else {
+        return Ok(());
+    };
+    if !value.is_string() {
+        return Ok(());
+    }
+    let Some(text) = string_primitive(ctx, value.as_raw()) else {
+        return Ok(());
+    };
+    write_stdout_text(sink, &text);
     Ok(())
 }
 
@@ -527,6 +582,7 @@ pub struct RuntimeOptions {
     #[cfg(feature = "npm")]
     npm: NpmOptions,
     node_compat: bool,
+    stdout: Option<StdoutSink>,
 }
 
 impl Default for RuntimeOptions {
@@ -547,7 +603,19 @@ impl RuntimeOptions {
             #[cfg(feature = "npm")]
             npm: NpmOptions::default(),
             node_compat: true,
+            stdout: None,
         }
+    }
+
+    /// Redirects stdout writes from `console`, `vael:test`, and `vael:fmt` to `writer`.
+    ///
+    /// By default stdout writes go to the process standard output.
+    pub fn with_stdout<W: io::Write + Send + 'static>(
+        mut self,
+        writer: std::sync::Arc<std::sync::Mutex<W>>,
+    ) -> Self {
+        self.stdout = Some(StdoutSink(writer));
+        self
     }
 
     /// Enables remote `https:`, `gh:`/`github:`, and `jsr:` module loading
@@ -626,13 +694,16 @@ impl Runtime {
     /// Creates a QuickJS runtime, installs the file loader, and installs
     /// `console` and the native `Vael` introspection global.
     ///
-    /// `Vael.engine` is `"vael-lite"`. With the default `vael-assert`, `vael-chars`,
-    /// `vael-console`, `vael-crypto`, `vael-fs`, `vael-os`, `vael-path`,
-    /// `vael-slices`, `vael-ssh`, `vael-strings`, `vael-test`, and `vael-uuid`
-    /// features the registry contains the canonical modules `vael:assert`,
-    /// `vael:chars`, `vael:console`, `vael:crypto`, `vael:fs`, `vael:os`, `vael:path`,
-    /// `vael:slices`, `vael:ssh`, `vael:strings`, `vael:test`, `vael:uuid`,
-    /// `vael:uuid/v4`, and `vael:uuid/v7`. `Vael.getBuiltInModulesList()` returns
+    /// `Vael.engine` is `"vael-lite"`. With the default `vael-ansi`, `vael-assert`,
+    /// `vael-chars`, `vael-console`, `vael-crypto`, `vael-exec`, `vael-fetch`,
+    /// `vael-fmt`, `vael-fs`, `vael-os`, `vael-path`, `vael-slices`, `vael-ssh`,
+    /// `vael-strings`, `vael-template`, `vael-test`, and `vael-uuid` features
+    /// the registry contains the canonical modules `vael:ansi`, `vael:assert`,
+    /// `vael:chars`, `vael:console`, `vael:crypto`, `vael:exec`, `vael:fetch`,
+    /// `vael:fmt`, `vael:fmt/bytes`, `vael:fmt/duration`, `vael:fmt/inspect`,
+    /// `vael:fmt/printf`, `vael:fmt/strip-ansi-code`, `vael:fs`, `vael:os`,
+    /// `vael:path`, `vael:slices`, `vael:ssh`, `vael:strings`, `vael:template`,
+    /// `vael:test`, `vael:uuid`, `vael:uuid/v4`, and `vael:uuid/v7`. `Vael.getBuiltInModulesList()` returns
     /// one frozen array of canonical specifiers, and
     /// `Vael.getBuiltInModule(specifier)` returns the cached registry object
     /// (frozen for every module except `vael:console`, which is the live mutable
@@ -716,6 +787,7 @@ impl Runtime {
             #[cfg(feature = "npm")]
             options.npm,
             options.node_compat,
+            options.stdout,
         )
     }
 
@@ -832,6 +904,7 @@ impl Runtime {
             #[cfg(feature = "npm")]
             options.npm,
             options.node_compat,
+            options.stdout,
         )
     }
 
@@ -847,6 +920,7 @@ impl Runtime {
         #[cfg(feature = "remote")] remote_cache_dir: Option<PathBuf>,
         #[cfg(feature = "npm")] npm_options: NpmOptions,
         node_compat: bool,
+        stdout: Option<StdoutSink>,
     ) -> Result<Self, Error> {
         #[cfg(feature = "npm")]
         let npm = {
@@ -912,18 +986,28 @@ impl Runtime {
                     let installer: Function<'_> =
                         ctx.eval(vaeljs_builtins::console::INSTALLER_SOURCE)?;
                     let host = Object::new(ctx.clone())?;
-                    host.set("print", Function::new(ctx.clone(), host_print)?)?;
+                    let print_sink = stdout.clone();
+                    host.set(
+                        "print",
+                        Function::new(ctx.clone(), move |ctx, text, is_error| {
+                            host_print(&ctx, print_sink.as_ref(), text, is_error)
+                        })?,
+                    )?;
                     host.set("target", console_obj)?;
                     let _: Value<'_> = installer.call((host,))?;
                 }
                 #[cfg(not(feature = "vael-console"))]
                 {
-                    let print = Function::new(ctx.clone(), host_print)?;
+                    let print_sink = stdout.clone();
+                    let print = Function::new(ctx.clone(), move |ctx, text, is_error| {
+                        host_print(&ctx, print_sink.as_ref(), text, is_error)
+                    })?;
                     let installer: Function<'_> = ctx.eval(FALLBACK_CONSOLE_SHIM)?;
                     let _: Value<'_> = installer.call((print,))?;
                 }
                 crate::vael::install(
                     &ctx,
+                    stdout.as_ref(),
                     #[cfg(feature = "vael-test")]
                     &rejections,
                 )?;

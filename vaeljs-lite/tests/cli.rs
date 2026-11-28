@@ -50,11 +50,18 @@ console.log(Vael.getBuiltInModulesList().length);
 console.log(Object.isFrozen(Vael.getBuiltInModulesList()));
 console.log(typeof Vael.getBuiltInModule("vael:age"));
 console.log(typeof Vael.getBuiltInModule("age"));
+console.log(typeof Vael.getBuiltInModule("vael:ansi"));
 console.log(typeof Vael.getBuiltInModule("vael:chars"));
 console.log(typeof Vael.getBuiltInModule("vael:console"));
 console.log(typeof Vael.getBuiltInModule("vael:crypto"));
 console.log(typeof Vael.getBuiltInModule("vael:exec"));
 console.log(typeof Vael.getBuiltInModule("vael:fetch"));
+console.log(typeof Vael.getBuiltInModule("vael:fmt"));
+console.log(typeof Vael.getBuiltInModule("vael:fmt/bytes"));
+console.log(typeof Vael.getBuiltInModule("vael:fmt/duration"));
+console.log(typeof Vael.getBuiltInModule("vael:fmt/inspect"));
+console.log(typeof Vael.getBuiltInModule("vael:fmt/printf"));
+console.log(typeof Vael.getBuiltInModule("vael:fmt/strip-ansi-code"));
 console.log(typeof Vael.getBuiltInModule("vael:fs"));
 console.log(typeof Vael.getBuiltInModule("vael:os"));
 console.log(typeof Vael.getBuiltInModule("vael:path"));
@@ -70,9 +77,16 @@ console.log(typeof Vael.getBuiltInModule("vael:uuid"));
     let output = run(&[file.as_os_str()]);
     assert!(output.status.success(), "{}", stderr(&output));
     let expected_count = 14
+        + usize::from(cfg!(feature = "vael-ansi"))
         + usize::from(cfg!(feature = "vael-exec"))
         + usize::from(cfg!(feature = "vael-fetch"))
+        + 6 * usize::from(cfg!(feature = "vael-fmt"))
         + usize::from(cfg!(feature = "vael-template"));
+    let expected_ansi = if cfg!(feature = "vael-ansi") {
+        "object"
+    } else {
+        "undefined"
+    };
     let expected_exec = if cfg!(feature = "vael-exec") {
         "object"
     } else {
@@ -83,13 +97,18 @@ console.log(typeof Vael.getBuiltInModule("vael:uuid"));
     } else {
         "undefined"
     };
+    let expected_fmt = if cfg!(feature = "vael-fmt") {
+        "object\nobject\nobject\nobject\nobject\nobject"
+    } else {
+        "undefined\nundefined\nundefined\nundefined\nundefined\nundefined"
+    };
     let expected_template = if cfg!(feature = "vael-template") {
         "object"
     } else {
         "undefined"
     };
     let expected = format!(
-        "vael-lite\n{expected_count}\ntrue\nundefined\nundefined\nobject\nobject\nobject\n{expected_exec}\n{expected_fetch}\nobject\nobject\nobject\nobject\nobject\nobject\n{expected_template}\nobject\n"
+        "vael-lite\n{expected_count}\ntrue\nundefined\nundefined\n{expected_ansi}\nobject\nobject\nobject\n{expected_exec}\n{expected_fetch}\n{expected_fmt}\nobject\nobject\nobject\nobject\nobject\nobject\n{expected_template}\nobject\n"
     );
     assert_eq!(stdout(&output), expected);
     assert_eq!(stderr(&output), "");
@@ -1666,4 +1685,70 @@ fn no_default_features_cli_rejects_remote_and_npm_flags() {
         "{}",
         stderr(&url_out)
     );
+}
+
+#[cfg(feature = "vael-ansi")]
+#[test]
+fn cli_ansi_detects_color_level_from_env() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(
+        &dir,
+        "ansi.js",
+        r#"
+import { detectColorLevel, isColorEnabled, red, stripAnsi } from "vael:ansi";
+console.log(`${detectColorLevel()}:${isColorEnabled()}:${stripAnsi(red("ok"))}`);
+"#,
+    );
+    let file = dir.path().join("ansi.js");
+
+    let forced_truecolor = Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
+        .env("FORCE_COLOR", "3")
+        .env_remove("NO_COLOR")
+        .arg(&file)
+        .output()
+        .expect("run ansi.js with FORCE_COLOR=3");
+    assert!(
+        forced_truecolor.status.success(),
+        "{}",
+        stderr(&forced_truecolor)
+    );
+    assert_eq!(stdout(&forced_truecolor), "3:true:ok\n");
+
+    let no_color = Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
+        .env_remove("FORCE_COLOR")
+        .env("NO_COLOR", "1")
+        .arg(&file)
+        .output()
+        .expect("run ansi.js with NO_COLOR=1");
+    assert!(no_color.status.success(), "{}", stderr(&no_color));
+    assert_eq!(stdout(&no_color), "0:false:ok\n");
+}
+
+#[cfg(feature = "vael-fmt")]
+#[test]
+fn cli_fmt_writes_raw_stdout_for_printf_print_echo_echof() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(
+        &dir,
+        "fmt.js",
+        r#"
+import { echo, echof, print, printf, sprintf } from "vael:fmt";
+import { format as formatBytes } from "vael:fmt/bytes";
+import { format as formatDuration } from "vael:fmt/duration";
+import { inspect } from "vael:fmt/inspect";
+import { stripAnsiCode } from "vael:fmt/strip-ansi-code";
+
+printf("a=%d|", 1);
+print("b=", 2, "|");
+echo("c", 3);
+echof("d=%s|%s|%s|%s", formatBytes(1024, { binary: true }), formatDuration(1500, { ignoreZero: true }), inspect({ x: 1 }), stripAnsiCode("\x1b[31mhi\x1b[0m"));
+if (sprintf("%s", "ok") !== "ok") throw new Error("sprintf mismatch");
+"#,
+    );
+    let file = dir.path().join("fmt.js");
+
+    let out = run(&[file.as_os_str()]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "a=1|b=2|c 3\nd=1 kiB|1s 500ms|{ x: 1 }|hi\n");
+    assert_eq!(stderr(&out), "");
 }

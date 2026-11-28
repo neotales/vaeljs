@@ -11,17 +11,23 @@ authors.workspace = true
 readme = "README.md"
 
 [features]
-# A default Lite build keeps the shared `vael:assert`, `vael:chars`, `vael:console`,
-# `vael:crypto`, `vael:fs`, `vael:os`, `vael:path`, `vael:slices`, `vael:ssh`,
-# `vael:strings`, `vael:test`, and `vael:uuid` (`vael:uuid`, `vael:uuid/v4`,
-# `vael:uuid/v7`) modules plus erasable TypeScript stripping (`typescript`). A
-# stripping (`typescript`). A consumer that wants the smallest QuickJS runtime
-# can disable default features; the CLI below selects the features explicitly
-# so a change to these defaults cannot silently change what the command
-# advertises. Cargo features are additive and unify across the dependency graph:
-# a feature is present whenever any dependent enables it. Selection is
-# compile-time surface selection, not a sandbox.
-default = ["vael-assert", "vael-chars", "vael-console", "vael-crypto", "vael-exec", "vael-fetch", "vael-fs", "vael-os", "vael-path", "vael-slices", "vael-ssh", "vael-strings", "vael-template", "vael-test", "vael-uuid", "node-compat", "typescript", "remote", "npm"]
+# A default Lite build keeps the shared `vael:ansi`, `vael:assert`, `vael:chars`,
+# `vael:console`, `vael:crypto`, `vael:exec`, `vael:fetch`, `vael:fmt`
+# (`vael:fmt`, `vael:fmt/bytes`, `vael:fmt/duration`, `vael:fmt/inspect`,
+# `vael:fmt/printf`, `vael:fmt/strip-ansi-code`), `vael:fs`, `vael:os`,
+# `vael:path`, `vael:slices`, `vael:ssh`, `vael:strings`, `vael:template`,
+# `vael:test`, and `vael:uuid` (`vael:uuid`, `vael:uuid/v4`, `vael:uuid/v7`)
+# modules plus erasable TypeScript stripping (`typescript`). A consumer that
+# wants the smallest QuickJS runtime can disable default features; the CLI
+# below selects the features explicitly so a change to these defaults cannot
+# silently change what the command advertises. Cargo features are additive and
+# unify across the dependency graph: a feature is present whenever any
+# dependent enables it. Selection is compile-time surface selection, not a
+# sandbox.
+default = ["vael-ansi", "vael-assert", "vael-chars", "vael-console", "vael-crypto", "vael-exec", "vael-fetch", "vael-fmt", "vael-fs", "vael-os", "vael-path", "vael-slices", "vael-ssh", "vael-strings", "vael-template", "vael-test", "vael-uuid", "node-compat", "typescript", "remote", "npm"]
+# The shared `ansi` (`vael:ansi`) terminal ANSI escape codes, styling, and color
+# detection module. Enables `vaeljs-builtins/ansi`.
+vael-ansi = ["dep:vaeljs-builtins", "vaeljs-builtins/ansi"]
 # The shared `assert` module and its Promise observation host hooks. This
 # enables the optional `vaeljs-builtins` dependency and its `assert` module.
 vael-assert = ["dep:vaeljs-builtins", "vaeljs-builtins/assert"]
@@ -45,6 +51,10 @@ vael-exec = ["dep:vaeljs-exec-core"]
 # module backed by `vaeljs-fetch-core` (zero Tokio/hyper). `--no-default-features`
 # keeps it and `ureq`/`rustls` out.
 vael-fetch = ["dep:vaeljs-fetch-core", "dep:serde_json"]
+# The shared `fmt` (`vael:fmt`, `vael:fmt/bytes`, `vael:fmt/duration`,
+# `vael:fmt/inspect`, `vael:fmt/printf`, `vael:fmt/strip-ansi-code`) formatting,
+# inspection, and stdout helpers. Enables `vaeljs-builtins/fmt`.
+vael-fmt = ["dep:vaeljs-builtins", "vaeljs-builtins/fmt"]
 # The shared `fs` (`vael:fs`) core filesystem operations, native registry object,
 # native module declaration, and introspection list entry. This enables the
 # optional `vaeljs-fs-core` dependency (and its fallible `getrandom` dependency);

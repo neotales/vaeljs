@@ -16,11 +16,15 @@ name = "vjs-lite"
 path = "src/main.rs"
 
 [features]
-default = ["vael-exec", "vael-fetch", "vael-template", "node-compat", "remote", "npm"]
+default = ["vael-ansi", "vael-exec", "vael-fetch", "vael-fmt", "vael-template", "node-compat", "remote", "npm"]
+# Enables `vael:ansi` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
+vael-ansi = ["vaeljs-lite-core/vael-ansi"]
 # Enables `vael:exec` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 vael-exec = ["vaeljs-lite-core/vael-exec"]
 # Enables `vael:fetch` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 vael-fetch = ["vaeljs-lite-core/vael-fetch"]
+# Enables `vael:fmt` and its 5 subpaths in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
+vael-fmt = ["vaeljs-lite-core/vael-fmt"]
 # Enables `vael:template` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 vael-template = ["vaeljs-lite-core/vael-template"]
 # Enables `node:*` compatibility modules in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.

@@ -47,6 +47,9 @@ console.error("x\uDFFFy");
 #[cfg(feature = "vael-chars")]
 fn expected_list() -> (String, usize) {
     let mut entries = Vec::new();
+    if cfg!(feature = "vael-ansi") {
+        entries.push(r#""vael:ansi""#);
+    }
     if cfg!(feature = "vael-assert") {
         entries.push(r#""vael:assert""#);
     }
@@ -64,6 +67,14 @@ fn expected_list() -> (String, usize) {
     }
     if cfg!(feature = "vael-fetch") {
         entries.push(r#""vael:fetch""#);
+    }
+    if cfg!(feature = "vael-fmt") {
+        entries.push(r#""vael:fmt""#);
+        entries.push(r#""vael:fmt/bytes""#);
+        entries.push(r#""vael:fmt/duration""#);
+        entries.push(r#""vael:fmt/inspect""#);
+        entries.push(r#""vael:fmt/printf""#);
+        entries.push(r#""vael:fmt/strip-ansi-code""#);
     }
     if cfg!(feature = "vael-fs") {
         entries.push(r#""vael:fs""#);
@@ -125,10 +136,13 @@ if (Vael.getBuiltInModule("vael:chars") !== chars) {
 }
 
 for (const name of [
-    "age", "assert", "chars", "console", "cron", "crypto", "os", "path", "slices",
-    "ssh", "stdio", "strings", "test", "uuid", "uuid/v4", "uuid/v7",
-    "vael:age", "vael:cron", "node:test", "node:fs", "fs",
-    "", "__proto__", "constructor", "vael:chars?x", "vael:chars#x",
+    "age", "ansi", "assert", "chars", "console", "cron", "crypto", "fmt",
+    "fmt/bytes", "fmt/duration", "fmt/inspect", "fmt/printf",
+    "fmt/strip-ansi-code", "os", "path", "slices", "ssh", "stdio", "strings",
+    "test", "uuid", "uuid/v4", "uuid/v7", "vael:age", "vael:cron",
+    "vael:fmt/unknown", "node:test", "node:fs", "fs", "", "__proto__",
+    "constructor", "vael:ansi?x", "vael:ansi#x", "vael:chars?x", "vael:chars#x",
+    "vael:fmt?x", "vael:fmt#x",
 ]) {
     if (Vael.getBuiltInModule(name) !== undefined) {
         throw new Error(`Vael claimed ${name}`);
