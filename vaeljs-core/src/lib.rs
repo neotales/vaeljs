@@ -396,12 +396,15 @@
 mod age;
 #[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]
 mod ansi_fmt;
+#[cfg(feature = "vael-archive")]
+mod archive;
 mod assert;
 mod builtins;
 #[cfg(feature = "vael-chars")]
 mod chars;
 mod cron;
 mod crypto;
+mod crypto_blake;
 mod crypto_cipher;
 mod crypto_hash;
 mod crypto_shamir;
@@ -413,6 +416,7 @@ mod exec;
 #[cfg(feature = "vael-fetch")]
 mod fetch;
 mod fs;
+mod fs_acl;
 #[cfg(feature = "vael-http")]
 mod http;
 // The transport-backed loader for the private JSR resolver. `Runtime::new` does
@@ -425,6 +429,7 @@ mod loader;
 mod node_compat;
 #[cfg(feature = "npm")]
 mod npm_loader;
+mod os;
 mod path;
 mod remote_redact;
 mod runtime;

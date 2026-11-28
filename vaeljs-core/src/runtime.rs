@@ -33,12 +33,14 @@ use crate::assert::vaeljs_assert;
 use crate::builtins::vael_shim;
 use crate::cron::vaeljs_cron;
 use crate::crypto::vaeljs_crypto;
+use crate::crypto_blake::vaeljs_crypto_blake;
 use crate::crypto_cipher::vaeljs_crypto_cipher;
 use crate::crypto_hash::vaeljs_crypto_hash;
 use crate::crypto_shamir::vaeljs_crypto_shamir;
 #[cfg(feature = "vael-db")]
 use crate::db::vaeljs_db;
 use crate::fs::vaeljs_fs;
+use crate::fs_acl::vaeljs_fs_acl;
 use crate::jsr_loader::JsrModuleLoader;
 use crate::jsr_loader::Limits as JsrLimits;
 use crate::jsr_loader::RemoteRegistry;
@@ -48,6 +50,7 @@ use crate::loader::PreparedEntry;
 use crate::loader::module_format;
 #[cfg(feature = "npm")]
 use crate::npm_loader::NpmOptions;
+use crate::os::vaeljs_os;
 use crate::path::vaeljs_path;
 use crate::remote_redact::redact_core_error;
 use crate::ssh::vaeljs_ssh;
@@ -736,15 +739,20 @@ impl Runtime {
             vaeljs_assert::init(),
             vaeljs_cron::init(),
             vaeljs_crypto::init(),
+            vaeljs_crypto_blake::init(),
             vaeljs_crypto_cipher::init(),
             vaeljs_crypto_hash::init(),
             vaeljs_crypto_shamir::init(),
             vaeljs_fs::init(),
+            vaeljs_fs_acl::init(),
+            vaeljs_os::init(),
             vaeljs_path::init(),
             vaeljs_ssh::init(),
             vaeljs_stdio::init(),
             vaeljs_uuid::init(),
         ];
+        #[cfg(feature = "vael-archive")]
+        extensions.push(crate::archive::vaeljs_archive::init());
         #[cfg(feature = "vael-db")]
         extensions.push(vaeljs_db::init());
         #[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]

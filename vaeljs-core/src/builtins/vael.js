@@ -175,6 +175,11 @@
     const opShamirCombineAsync = cryptoOps.op_vael_crypto_shamir_combine_async_submit;
     const opShamirJoin = cryptoOps.op_vael_crypto_shamir_async_join;
     const opShamirTake = cryptoOps.op_vael_crypto_shamir_take_result;
+    const opBlake3 = cryptoOps.op_vael_crypto_blake3;
+    const opBlake3Keyed = cryptoOps.op_vael_crypto_blake3_keyed;
+    const opBlake3DeriveKey = cryptoOps.op_vael_crypto_blake3_derive_key;
+    const opBlake2b = cryptoOps.op_vael_crypto_blake2b;
+    const opBlake2s = cryptoOps.op_vael_crypto_blake2s;
 
     // The age host ops are captured here for the same reason: replacing
     // `Deno.core.ops` later does not change what the age module calls. The ops
@@ -1542,6 +1547,41 @@
         return unwrapCrypto(response);
     }
 
+    function blake3(data, options) {
+        if (arguments.length < 1 || arguments.length > 2) {
+            throw new makeTypeError("blake3 takes one or two arguments");
+        }
+        return unwrapCrypto(opBlake3(data, options));
+    }
+
+    function blake3Keyed(key, data, options) {
+        if (arguments.length < 2 || arguments.length > 3) {
+            throw new makeTypeError("blake3Keyed takes two or three arguments");
+        }
+        return unwrapCrypto(opBlake3Keyed(key, data, options));
+    }
+
+    function blake3DeriveKey(context, keyMaterial, options) {
+        if (arguments.length < 2 || arguments.length > 3) {
+            throw new makeTypeError("blake3DeriveKey takes two or three arguments");
+        }
+        return unwrapCrypto(opBlake3DeriveKey(context, keyMaterial, options));
+    }
+
+    function blake2b(data, options) {
+        if (arguments.length < 1 || arguments.length > 2) {
+            throw new makeTypeError("blake2b takes one or two arguments");
+        }
+        return unwrapCrypto(opBlake2b(data, options));
+    }
+
+    function blake2s(data, options) {
+        if (arguments.length < 1 || arguments.length > 2) {
+            throw new makeTypeError("blake2s takes one or two arguments");
+        }
+        return unwrapCrypto(opBlake2s(data, options));
+    }
+
     // A frozen module object, like `chars`: the properties cannot be replaced,
     // but the function objects themselves are shared with the imports.
     const crypto = Object.freeze({
@@ -1565,6 +1605,11 @@
         shamirSplitAsync,
         shamirCombine,
         shamirCombineAsync,
+        blake3,
+        blake3Keyed,
+        blake3DeriveKey,
+        blake2b,
+        blake2s,
     });
 
     /**
@@ -2943,9 +2988,153 @@
         });
     })();
 
+    const osOps = Deno.core.ops;
+    const opOsRelease = osOps.op_vael_os_release;
+    const opOsDirsHome = osOps.op_vael_os_dirs_home;
+    const opOsDirsConfig = osOps.op_vael_os_dirs_config;
+    const opOsDirsData = osOps.op_vael_os_dirs_data;
+    const opOsDirsLocalData = osOps.op_vael_os_dirs_local_data;
+    const opOsDirsCache = osOps.op_vael_os_dirs_cache;
+    const opOsDirsState = osOps.op_vael_os_dirs_state;
+    const opOsDirsRuntime = osOps.op_vael_os_dirs_runtime;
+    const opOsDirsTemp = osOps.op_vael_os_dirs_temp;
+    const opOsDirsDesktop = osOps.op_vael_os_dirs_desktop;
+    const opOsDirsDocuments = osOps.op_vael_os_dirs_documents;
+    const opOsDirsDownloads = osOps.op_vael_os_dirs_downloads;
+    const opOsDirsPictures = osOps.op_vael_os_dirs_pictures;
+    const opOsDirsSpecialFolder = osOps.op_vael_os_dirs_special_folder;
+    const opOsDirsXdg = osOps.op_vael_os_dirs_xdg;
+
+    function osRelease() {
+        if (arguments.length !== 0) {
+            throw new makeTypeError("release takes no arguments");
+        }
+        return opOsRelease();
+    }
+
     const os = Object.freeze({
         platform: __VAEL_OS_PLATFORM__,
         arch: __VAEL_OS_ARCH__,
+        release: osRelease,
+    });
+
+    function homeDir() {
+        if (arguments.length !== 0) {
+            throw new makeTypeError("homeDir takes no arguments");
+        }
+        return opOsDirsHome();
+    }
+
+    function configDir() {
+        if (arguments.length !== 0) {
+            throw new makeTypeError("configDir takes no arguments");
+        }
+        return opOsDirsConfig();
+    }
+
+    function dataDir() {
+        if (arguments.length !== 0) {
+            throw new makeTypeError("dataDir takes no arguments");
+        }
+        return opOsDirsData();
+    }
+
+    function localDataDir() {
+        if (arguments.length !== 0) {
+            throw new makeTypeError("localDataDir takes no arguments");
+        }
+        return opOsDirsLocalData();
+    }
+
+    function cacheDir() {
+        if (arguments.length !== 0) {
+            throw new makeTypeError("cacheDir takes no arguments");
+        }
+        return opOsDirsCache();
+    }
+
+    function stateDir() {
+        if (arguments.length !== 0) {
+            throw new makeTypeError("stateDir takes no arguments");
+        }
+        return opOsDirsState();
+    }
+
+    function runtimeDir() {
+        if (arguments.length !== 0) {
+            throw new makeTypeError("runtimeDir takes no arguments");
+        }
+        return opOsDirsRuntime();
+    }
+
+    function tempDir() {
+        if (arguments.length !== 0) {
+            throw new makeTypeError("tempDir takes no arguments");
+        }
+        return opOsDirsTemp();
+    }
+
+    function desktopDir() {
+        if (arguments.length !== 0) {
+            throw new makeTypeError("desktopDir takes no arguments");
+        }
+        return opOsDirsDesktop();
+    }
+
+    function documentsDir() {
+        if (arguments.length !== 0) {
+            throw new makeTypeError("documentsDir takes no arguments");
+        }
+        return opOsDirsDocuments();
+    }
+
+    function downloadsDir() {
+        if (arguments.length !== 0) {
+            throw new makeTypeError("downloadsDir takes no arguments");
+        }
+        return opOsDirsDownloads();
+    }
+
+    function picturesDir() {
+        if (arguments.length !== 0) {
+            throw new makeTypeError("picturesDir takes no arguments");
+        }
+        return opOsDirsPictures();
+    }
+
+    function specialFolder(folder) {
+        if (arguments.length !== 1) {
+            throw new makeTypeError("specialFolder takes exactly one argument");
+        }
+        const outcome = opOsDirsSpecialFolder(folder);
+        if (!outcome.ok) {
+            throw new makeTypeError(outcome.message);
+        }
+        return outcome.value;
+    }
+
+    function xdgDirs() {
+        if (arguments.length !== 0) {
+            throw new makeTypeError("xdgDirs takes no arguments");
+        }
+        return opOsDirsXdg();
+    }
+
+    const osDirs = Object.freeze({
+        cacheDir,
+        configDir,
+        dataDir,
+        desktopDir,
+        documentsDir,
+        downloadsDir,
+        homeDir,
+        localDataDir,
+        picturesDir,
+        runtimeDir,
+        specialFolder,
+        stateDir,
+        tempDir,
+        xdgDirs,
     });
 
     // The `vael:path` built-in module object.
@@ -3001,11 +3190,13 @@
         observePromise: cryptoOps.op_vael_assert_observe_promise,
     });
     // __VAEL_ANSI_IMPL__
+    // __VAEL_ARCHIVE_IMPL__
     // __VAEL_SLICES_IMPL__
     // __VAEL_DB_IMPL__
     // __VAEL_EXEC_IMPL__
     // __VAEL_FETCH_IMPL__
     // __VAEL_FMT_IMPL__
+    // __VAEL_FS_ACL_IMPL__
     // __VAEL_TEMPLATE_IMPL__
 
     const testCore = Deno.core;
@@ -3030,6 +3221,7 @@
     const modules = new Map([
         ["vael:age", age],
         // __VAEL_ANSI_REGISTRY_ENTRY__
+        // __VAEL_ARCHIVE_REGISTRY_ENTRY__
         ["vael:assert", assert],
         // __VAEL_NATIVE_ENTRIES__
         ["vael:console", consoleModule],
@@ -3040,8 +3232,10 @@
         // __VAEL_FETCH_REGISTRY_ENTRY__
         // __VAEL_FMT_REGISTRY_ENTRIES__
         ["vael:fs", fs],
+        ["vael:fs/acl", fsAcl],
         // __VAEL_HTTP_REGISTRY_ENTRY__
         ["vael:os", os],
+        ["vael:os/dirs", osDirs],
         ["vael:path", path],
         // __VAEL_SLICES_REGISTRY_ENTRY__
         ["vael:ssh", ssh],
