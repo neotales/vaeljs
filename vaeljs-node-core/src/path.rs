@@ -427,12 +427,15 @@ pub fn matches_glob(style: Style, path: &str, pattern: &str) -> Result<bool, Nod
     };
 
     let expanded = expand_glob_braces(&norm_pattern, allow_escape)?;
-    let path_segs: Vec<&str> = norm_path.split('/').collect();
+    let path_chars: Vec<Vec<char>> = norm_path
+        .split('/')
+        .map(|seg| seg.chars().collect())
+        .collect();
     let mut steps = 0usize;
 
     for pat in expanded {
-        let pat_segs: Vec<&str> = pat.split('/').collect();
-        if match_glob_segments(&pat_segs, &path_segs, allow_escape, &mut steps)? {
+        let pat_segs = tokenize_glob_pattern(&pat, allow_escape, &mut steps)?;
+        if match_glob_segments(&pat_segs, &path_chars, &mut steps)? {
             return Ok(true);
         }
     }
@@ -728,6 +731,9 @@ fn dirname_posix(path: &str) -> String {
         };
     };
 
+    if absolute && end == 1 {
+        return "//".to_owned();
+    }
     strip_trailing_separators(&path[..end], is_posix_sep, usize::from(absolute)).to_owned()
 }
 
@@ -1562,70 +1568,66 @@ fn expand_braces_inner(
         });
     }
 
+    let mut prefixes = vec![String::new()];
+    let mut remaining = pattern;
+
+    while let Some((open, close, comma_offsets)) = find_brace_group(remaining, allow_escape) {
+        let prefix = &remaining[..open];
+        let mut expanded_parts = Vec::new();
+        let mut part_start = open + 1;
+        for comma_idx in comma_offsets.iter().copied().chain(std::iter::once(close)) {
+            let part = &remaining[part_start..comma_idx];
+            let sub = expand_braces_inner(part, allow_escape, depth + 1)?;
+            if expanded_parts.len().saturating_add(sub.len()) > MAX_GLOB_BRACE_EXPANSIONS {
+                return Err(NodeCoreError::InputTooLarge {
+                    limit: MAX_GLOB_BRACE_EXPANSIONS,
+                    actual: None,
+                });
+            }
+            expanded_parts.extend(sub);
+            part_start = comma_idx + 1;
+        }
+
+        let total = prefixes.len().saturating_mul(expanded_parts.len());
+        if total > MAX_GLOB_BRACE_EXPANSIONS {
+            return Err(NodeCoreError::InputTooLarge {
+                limit: MAX_GLOB_BRACE_EXPANSIONS,
+                actual: None,
+            });
+        }
+
+        let mut next_prefixes = Vec::with_capacity(total);
+        for pre in &prefixes {
+            for mid in &expanded_parts {
+                let mut combined = String::with_capacity(pre.len() + prefix.len() + mid.len());
+                combined.push_str(pre);
+                combined.push_str(prefix);
+                combined.push_str(mid);
+                next_prefixes.push(combined);
+            }
+        }
+        prefixes = next_prefixes;
+        remaining = &remaining[close + 1..];
+    }
+
+    if !remaining.is_empty() {
+        for pre in &mut prefixes {
+            pre.push_str(remaining);
+        }
+    }
+    Ok(prefixes)
+}
+
+type BraceGroup = (usize, usize, Vec<usize>);
+type BraceFrame = (usize, Vec<usize>, Option<BraceGroup>);
+
+/// Finds the leftmost valid `{a,b}` brace group in `pattern` in a single O(N) pass.
+fn find_brace_group(pattern: &str, allow_escape: bool) -> Option<BraceGroup> {
     let bytes = pattern.as_bytes();
     let mut i = 0usize;
     let mut in_class = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if allow_escape && b == b'\\' {
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        if b == b'[' && !in_class {
-            in_class = true;
-            i += 1;
-            continue;
-        }
-        if b == b']' && in_class {
-            in_class = false;
-            i += 1;
-            continue;
-        }
-        if b == b'{'
-            && !in_class
-            && let Some((end, parts)) = find_brace_group(pattern, i, allow_escape)
-        {
-            let prefix = &pattern[..i];
-            let suffix_expanded = expand_braces_inner(&pattern[end + 1..], allow_escape, depth)?;
-            let mut results = Vec::new();
-            for part in parts {
-                let expanded_part = expand_braces_inner(part, allow_escape, depth + 1)?;
-                for mid in &expanded_part {
-                    for suf in &suffix_expanded {
-                        if results.len() >= MAX_GLOB_BRACE_EXPANSIONS {
-                            return Err(NodeCoreError::InputTooLarge {
-                                limit: MAX_GLOB_BRACE_EXPANSIONS,
-                                actual: None,
-                            });
-                        }
-                        let mut combined =
-                            String::with_capacity(prefix.len() + mid.len() + suf.len());
-                        combined.push_str(prefix);
-                        combined.push_str(mid);
-                        combined.push_str(suf);
-                        results.push(combined);
-                    }
-                }
-            }
-            return Ok(results);
-        }
-        i += 1;
-    }
-
-    Ok(vec![pattern.to_owned()])
-}
-
-fn find_brace_group(
-    pattern: &str,
-    open_idx: usize,
-    allow_escape: bool,
-) -> Option<(usize, Vec<&str>)> {
-    let bytes = pattern.as_bytes();
-    let mut i = open_idx + 1;
-    let mut brace_depth = 1usize;
-    let mut in_class = false;
-    let mut parts = Vec::new();
-    let mut part_start = open_idx + 1;
+    // Stack frames: (open_idx, top_level_commas, earliest_valid_descendant).
+    let mut stack: Vec<BraceFrame> = Vec::new();
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -1645,25 +1647,40 @@ fn find_brace_group(
         }
         if !in_class {
             if b == b'{' {
-                brace_depth += 1;
-            } else if b == b'}' {
-                brace_depth -= 1;
-                if brace_depth == 0 {
-                    if parts.is_empty() {
-                        // Single-item `{foo}` without comma is literal in Node/glob.
-                        return None;
-                    }
-                    parts.push(&pattern[part_start..i]);
-                    return Some((i, parts));
+                stack.push((i, Vec::new(), None));
+            } else if b == b',' {
+                if let Some(top) = stack.last_mut() {
+                    top.1.push(i);
                 }
-            } else if b == b',' && brace_depth == 1 {
-                parts.push(&pattern[part_start..i]);
-                part_start = i + 1;
+            } else if b == b'}'
+                && let Some((open_idx, commas, best_child)) = stack.pop()
+            {
+                let valid = if !commas.is_empty() {
+                    Some((open_idx, i, commas))
+                } else {
+                    best_child
+                };
+                if stack.is_empty() {
+                    if valid.is_some() {
+                        return valid;
+                    }
+                } else if let Some(v) = valid {
+                    stack
+                        .last_mut()
+                        .expect("non-empty stack")
+                        .2
+                        .get_or_insert(v);
+                }
             }
         }
         i += 1;
     }
 
+    for (_, _, best_child) in stack {
+        if best_child.is_some() {
+            return best_child;
+        }
+    }
     None
 }
 
@@ -1684,12 +1701,42 @@ enum SegToken {
     },
 }
 
-fn tokenize_segment(pat: &str, allow_escape: bool) -> Vec<SegToken> {
+#[derive(Clone, Debug)]
+enum PatSeg {
+    GlobStar,
+    Tokens(Vec<SegToken>),
+}
+
+fn tokenize_glob_pattern(
+    pat: &str,
+    allow_escape: bool,
+    steps: &mut usize,
+) -> Result<Vec<PatSeg>, NodeCoreError> {
+    let mut segs = Vec::new();
+    for seg in pat.split('/') {
+        step_glob(steps)?;
+        if seg == "**" {
+            if !matches!(segs.last(), Some(PatSeg::GlobStar)) {
+                segs.push(PatSeg::GlobStar);
+            }
+        } else {
+            segs.push(PatSeg::Tokens(tokenize_segment(seg, allow_escape, steps)?));
+        }
+    }
+    Ok(segs)
+}
+
+fn tokenize_segment(
+    pat: &str,
+    allow_escape: bool,
+    steps: &mut usize,
+) -> Result<Vec<SegToken>, NodeCoreError> {
     let chars: Vec<char> = pat.chars().collect();
     let mut tokens = Vec::with_capacity(chars.len());
     let mut i = 0usize;
 
     while i < chars.len() {
+        step_glob(steps)?;
         match chars[i] {
             '\\' if allow_escape && i + 1 < chars.len() => {
                 tokens.push(SegToken::Literal(chars[i + 1]));
@@ -1707,7 +1754,7 @@ fn tokenize_segment(pat: &str, allow_escape: bool) -> Vec<SegToken> {
             }
             '[' => {
                 if let Some((next_idx, negated, items)) =
-                    parse_char_class(&chars, i + 1, allow_escape)
+                    parse_char_class(&chars, i + 1, allow_escape, steps)?
                 {
                     tokens.push(SegToken::CharClass { negated, items });
                     i = next_idx;
@@ -1723,17 +1770,18 @@ fn tokenize_segment(pat: &str, allow_escape: bool) -> Vec<SegToken> {
         }
     }
 
-    tokens
+    Ok(tokens)
 }
 
 fn parse_char_class(
     chars: &[char],
     start: usize,
     allow_escape: bool,
-) -> Option<(usize, bool, Vec<ClassItem>)> {
+    steps: &mut usize,
+) -> Result<Option<(usize, bool, Vec<ClassItem>)>, NodeCoreError> {
     let mut i = start;
     if i >= chars.len() {
-        return None;
+        return Ok(None);
     }
     let negated = if chars[i] == '!' || chars[i] == '^' {
         i += 1;
@@ -1745,8 +1793,9 @@ fn parse_char_class(
     let mut items = Vec::new();
     let mut first = true;
     while i < chars.len() {
+        step_glob(steps)?;
         if chars[i] == ']' && !first {
-            return Some((i + 1, negated, items));
+            return Ok(Some((i + 1, negated, items)));
         }
         first = false;
         let ch = if allow_escape && chars[i] == '\\' && i + 1 < chars.len() {
@@ -1775,7 +1824,7 @@ fn parse_char_class(
         }
     }
 
-    None
+    Ok(None)
 }
 
 fn char_in_class(ch: char, negated: bool, items: &[ClassItem]) -> bool {
@@ -1786,14 +1835,12 @@ fn char_in_class(ch: char, negated: bool, items: &[ClassItem]) -> bool {
     matched ^ negated
 }
 
-fn match_segment(
-    pat_seg: &str,
-    text_seg: &str,
-    allow_escape: bool,
+fn match_segment_tokens(
+    tokens: &[SegToken],
+    chars: &[char],
     steps: &mut usize,
 ) -> Result<bool, NodeCoreError> {
-    let tokens = tokenize_segment(pat_seg, allow_escape);
-    let chars: Vec<char> = text_seg.chars().collect();
+    step_glob(steps)?;
     let mut pi = 0usize;
     let mut ti = 0usize;
     let mut star_pi: Option<usize> = None;
@@ -1839,6 +1886,7 @@ fn match_segment(
     }
 
     while pi < tokens.len() && matches!(tokens[pi], SegToken::Star) {
+        step_glob(steps)?;
         pi += 1;
     }
 
@@ -1846,9 +1894,8 @@ fn match_segment(
 }
 
 fn match_glob_segments(
-    pat_segs: &[&str],
-    path_segs: &[&str],
-    allow_escape: bool,
+    pat_segs: &[PatSeg],
+    path_chars: &[Vec<char>],
     steps: &mut usize,
 ) -> Result<bool, NodeCoreError> {
     let mut pi = 0usize;
@@ -1858,23 +1905,21 @@ fn match_glob_segments(
 
     loop {
         step_glob(steps)?;
-        if pi < pat_segs.len() && pat_segs[pi] == "**" {
-            while pi + 1 < pat_segs.len() && pat_segs[pi + 1] == "**" {
-                pi += 1;
-            }
+        if pi < pat_segs.len() && matches!(pat_segs[pi], PatSeg::GlobStar) {
             star_pi = Some(pi);
             star_ti = ti;
             pi += 1;
             continue;
         }
 
-        if pi == pat_segs.len() && ti == path_segs.len() {
+        if pi == pat_segs.len() && ti == path_chars.len() {
             return Ok(true);
         }
 
         if pi < pat_segs.len()
-            && ti < path_segs.len()
-            && match_segment(pat_segs[pi], path_segs[ti], allow_escape, steps)?
+            && ti < path_chars.len()
+            && let PatSeg::Tokens(tokens) = &pat_segs[pi]
+            && match_segment_tokens(tokens, &path_chars[ti], steps)?
         {
             pi += 1;
             ti += 1;
@@ -1882,7 +1927,7 @@ fn match_glob_segments(
         }
 
         if let Some(sp) = star_pi
-            && star_ti < path_segs.len()
+            && star_ti < path_chars.len()
         {
             star_ti += 1;
             ti = star_ti;
@@ -1906,6 +1951,7 @@ mod tests {
         assert_eq!(normalize(Style::Posix, "/a/b/..///c/").unwrap(), "/a/c/");
         assert_eq!(normalize(Style::Posix, "../a/../b").unwrap(), "../b");
         assert_eq!(dirname(Style::Posix, "/a/b/").unwrap(), "/a");
+        assert_eq!(dirname(Style::Posix, "//a").unwrap(), "//");
         assert_eq!(dirname(Style::Posix, "/").unwrap(), "/");
         assert_eq!(dirname(Style::Posix, "a").unwrap(), ".");
         assert_eq!(
@@ -2064,5 +2110,22 @@ mod tests {
                 .code(),
             NodeCoreErrorCode::InputTooLarge
         );
+
+        // Regression: 64 KiB repeated `{,}` must reject iteratively without stack overflow.
+        let max_empty_braces = "{,}".repeat(21_845);
+        assert_eq!(
+            matches_glob(Style::Posix, "a", &max_empty_braces)
+                .unwrap_err()
+                .code(),
+            NodeCoreErrorCode::InputTooLarge
+        );
+
+        // Regression: 64 KiB unclosed `{` must finish in linear O(N) time without rescanning.
+        let unclosed_braces = "{".repeat(MAX_SINGLE_PATH_BYTES);
+        assert!(!matches_glob(Style::Posix, "a", &unclosed_braces).unwrap());
+
+        // Regression: empty-segment bracket backtracking stays bounded/metered.
+        let bracket_globstar = "**/[a-z]/".repeat(16) + "x";
+        assert!(!matches_glob(Style::Posix, &"/".repeat(64), &bracket_globstar).unwrap());
     }
 }

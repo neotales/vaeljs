@@ -137,9 +137,9 @@ Canonical `vael:` (including ASCII case-insensitive `VAEL:` scheme) and `node:`
 built-in specifiers are never shadowed by `vael.jsonc` or `package.json`.
 
 This is not the V8 runtime's full built-in surface. Other V8 modules (`vael:age`,
-`vael:cron`, `vael:db`, `vael:http`, `vael:stdio`, `node:fs/promises`, and
-`*Async` crypto helpers) are not importable, and the `Vael` list does not claim
-them. See
+`vael:cron`, `vael:db`, `vael:http`, `vael:stdio`, `node:fs/promises`,
+`node:timers`, `node:timers/promises`, async `node:zlib`, and `*Async` crypto
+helpers) are not importable, and the `Vael` list does not claim them. See
 [`vaeljs-archive-core/README.md`](../vaeljs-archive-core/README.md),
 [`vaeljs-builtins/README.md`](../vaeljs-builtins/README.md),
 [`vaeljs-crypto-core/README.md`](../vaeljs-crypto-core/README.md),

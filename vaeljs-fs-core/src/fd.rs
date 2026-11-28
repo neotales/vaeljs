@@ -306,6 +306,23 @@ impl FdTable {
         entry.file.set_len(len).map_err(map_io_error)
     }
 
+    /// Updates permissions on the open file referenced by `fd` without re-resolving its path.
+    pub fn fchmod(&self, fd: u32, mode: u32) -> Result<(), FsError> {
+        let entry = self.get(fd)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = std::fs::Permissions::from_mode(mode & 0o7777);
+            entry.file.set_permissions(perms).map_err(map_io_error)
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = entry.file.metadata().map_err(map_io_error)?.permissions();
+            perms.set_readonly((mode & 0o222) == 0);
+            entry.file.set_permissions(perms).map_err(map_io_error)
+        }
+    }
+
     /// Closes `fd` and releases its slot in the descriptor table.
     pub fn close(&mut self, fd: u32) -> Result<(), FsError> {
         if self.entries.remove(&fd).is_none() {
@@ -391,5 +408,24 @@ mod tests {
             FsErrorCode::InvalidArgument
         );
         table.close(rfd).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fd_table_fchmod_updates_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("chmod.bin");
+
+        let mut table = FdTable::new();
+        let flags = parse_open_flags("w+").unwrap();
+        let fd = table.open(&file, flags, 0o644).unwrap();
+        table.fchmod(fd, 0o600).unwrap();
+        let st = table.fstat(fd).unwrap();
+        assert_eq!(st.mode & 0o777, 0o600);
+        let meta = std::fs::metadata(&file).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        table.close(fd).unwrap();
     }
 }

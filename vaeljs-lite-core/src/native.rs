@@ -338,6 +338,30 @@ pub(super) fn with_uint8_array_bytes<'js, T>(
     )
 }
 
+#[cfg(feature = "node-compat")]
+pub(super) fn with_uint8_array_bytes_non_shared<'js, T>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    type_msg: &str,
+    f: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
+    with_uint8_array_bytes_ex(
+        ctx,
+        value,
+        type_msg,
+        |ctx| Exception::throw_type(ctx, "Uint8Array buffer is detached or out of bounds"),
+        |slice, is_shared| {
+            if is_shared {
+                return Err(Exception::throw_type(
+                    ctx,
+                    "SharedArrayBuffer-backed inputs are not supported",
+                ));
+            }
+            f(slice)
+        },
+    )
+}
+
 #[cfg(any(
     feature = "vael-archive",
     feature = "vael-crypto",
@@ -489,6 +513,12 @@ pub(super) fn with_uint8_array_bytes_mut<'js, T>(
     let resolved = resolve_uint8_array_buffer(ctx, value, type_msg, |ctx| {
         Exception::throw_type(ctx, "Uint8Array buffer is detached or out of bounds")
     })?;
+    if resolved.is_shared {
+        return Err(Exception::throw_type(
+            ctx,
+            "SharedArrayBuffer-backed inputs are not supported",
+        ));
+    }
     // SAFETY: `resolved.ptr` is valid for `resolved.buf_size` bytes, `resolved.end <= resolved.buf_size`,
     // QuickJS is single-threaded here, and no JavaScript executes while `slice` is alive.
     let slice = unsafe {

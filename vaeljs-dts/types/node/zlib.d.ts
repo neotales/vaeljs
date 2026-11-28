@@ -445,6 +445,13 @@ declare module "node:zlib" {
   export const constants: ZlibConstants;
 
   /**
+   * Bidirectional zlib status code map (`Z_OK` -> `0`, `"0"` -> `"Z_OK"`, etc.).
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export const codes: Readonly<Record<string, number | string>>;
+
+  /**
    * Default export mirroring `node:zlib` named exports.
    *
    * @since 0.0.0-alpha.2
@@ -496,6 +503,8 @@ declare module "node:zlib" {
     createUnzip: typeof createUnzip;
     /** Zlib numeric constants. @since 0.0.0-alpha.2 */
     readonly constants: ZlibConstants;
+    /** Bidirectional zlib status code map. @since 0.0.0-alpha.2 */
+    readonly codes: Readonly<Record<string, number | string>>;
   };
   /**
    * Default export object providing all `node:zlib` functions, stream factories, and constants.

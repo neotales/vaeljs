@@ -982,6 +982,11 @@ pub fn copy_file(
             source: io::Error::from(io::ErrorKind::IsADirectory),
         });
     }
+    if !src_meta.file_type().is_file() {
+        return Err(FsError::InvalidArgument {
+            reason: "copy_file only supports regular files",
+        });
+    }
 
     if options.overwrite {
         if is_same_file(from, &src_meta, to)? {
@@ -1262,8 +1267,23 @@ pub fn truncate(path: impl AsRef<Path>, len: u64) -> Result<(), FsError> {
     file.set_len(len).map_err(map_io_error)
 }
 
+fn lexical_normalize_abs(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn resolve_path_for_descendant_check(path: &Path) -> Result<PathBuf, FsError> {
-    let abs = std::path::absolute(path).map_err(map_io_error)?;
+    let abs = lexical_normalize_abs(&std::path::absolute(path).map_err(map_io_error)?);
     let mut probe = abs.as_path();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
 
@@ -1282,7 +1302,15 @@ fn resolve_path_for_descendant_check(path: &Path) -> Result<PathBuf, FsError> {
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 let Some(name) = probe.file_name() else {
-                    return Ok(abs);
+                    let mut resolved = abs.clone();
+                    for component in tail.into_iter().rev() {
+                        if component == ".." {
+                            resolved.pop();
+                        } else if component != "." {
+                            resolved.push(component);
+                        }
+                    }
+                    return Ok(resolved);
                 };
                 tail.push(name.to_os_string());
                 let Some(parent) = probe.parent() else {
@@ -1340,7 +1368,8 @@ pub fn cp(
     }
 
     let mut entries = 0usize;
-    cp_recursive(src, dest, options, 0, &mut entries)
+    let mut active_dirs = std::collections::HashSet::new();
+    cp_recursive(src, dest, options, 0, &mut entries, &mut active_dirs)
 }
 
 fn cp_recursive(
@@ -1349,6 +1378,7 @@ fn cp_recursive(
     options: &CpOptions,
     depth: usize,
     entries: &mut usize,
+    active_dirs: &mut std::collections::HashSet<PathBuf>,
 ) -> Result<(), FsError> {
     if depth > MAX_CP_DEPTH {
         return Err(FsError::InvalidArgument {
@@ -1382,39 +1412,63 @@ fn cp_recursive(
                 source: io::Error::from(io::ErrorKind::IsADirectory),
             });
         }
-        match fs::symlink_metadata(dest) {
-            Ok(dest_meta) => {
-                if !dest_meta.is_dir() {
-                    if !options.force {
-                        if options.error_on_exist {
-                            return Err(FsError::AlreadyExists {
-                                source: io::Error::from(io::ErrorKind::AlreadyExists),
-                            });
+        let canon_dir = if options.dereference {
+            let canon = fs::canonicalize(src).map_err(map_io_error)?;
+            if !active_dirs.insert(canon.clone()) {
+                return Err(FsError::InvalidArgument {
+                    reason: "cp detected directory symlink cycle",
+                });
+            }
+            Some(canon)
+        } else {
+            None
+        };
+        let copy_res = (|| -> Result<(), FsError> {
+            match fs::symlink_metadata(dest) {
+                Ok(dest_meta) => {
+                    if !dest_meta.is_dir() {
+                        if !options.force {
+                            if options.error_on_exist {
+                                return Err(FsError::AlreadyExists {
+                                    source: io::Error::from(io::ErrorKind::AlreadyExists),
+                                });
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
+                        fs::remove_file(dest).map_err(map_io_error)?;
+                        fs::create_dir(dest).map_err(map_io_error)?;
                     }
-                    fs::remove_file(dest).map_err(map_io_error)?;
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     fs::create_dir(dest).map_err(map_io_error)?;
                 }
+                Err(err) => return Err(map_io_error(err)),
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir(dest).map_err(map_io_error)?;
-            }
-            Err(err) => return Err(map_io_error(err)),
-        }
 
-        for item in fs::read_dir(src).map_err(map_io_error)? {
-            let item = item.map_err(map_io_error)?;
-            let name = item.file_name();
-            cp_recursive(
-                &src.join(&name),
-                &dest.join(&name),
-                options,
-                depth + 1,
-                entries,
-            )?;
+            for item in fs::read_dir(src).map_err(map_io_error)? {
+                let item = item.map_err(map_io_error)?;
+                let name = item.file_name();
+                cp_recursive(
+                    &src.join(&name),
+                    &dest.join(&name),
+                    options,
+                    depth + 1,
+                    entries,
+                    active_dirs,
+                )?;
+            }
+            Ok(())
+        })();
+        if let Some(canon) = canon_dir {
+            active_dirs.remove(&canon);
         }
-        return Ok(());
+        return copy_res;
+    }
+
+    if !src_ft.is_file() {
+        return Err(FsError::InvalidArgument {
+            reason: "cp only supports regular files, directories, and symbolic links",
+        });
     }
 
     match fs::symlink_metadata(dest) {

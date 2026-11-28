@@ -64,6 +64,7 @@ import zlibDefault, {
     unzipSync,
     crc32,
     constants as zlibConstants,
+    codes as zlibCodes,
 } from "node:zlib";
 
 import path from "node:path";
@@ -100,6 +101,8 @@ test("zero ambient globals on globalThis for all Tier 1 Node surfaces", () => {
 
 test("node:events EventEmitter, once, on, getEventListeners", async () => {
     vaelAssert.strictEquals(eventsDefault.EventEmitter, EventEmitter);
+    vaelAssert.strictEquals(eventsDefault.errorMonitor, Symbol.for("nodejs.errorMonitor"));
+    vaelAssert.strictEquals(EventEmitter.errorMonitor, Symbol.for("nodejs.errorMonitor"));
     const ee = new EventEmitter();
     const seen = [];
     ee.on("data", (v) => seen.push(v));
@@ -288,6 +291,7 @@ test("node:string_decoder, node:querystring, node:zlib sync + crc32", () => {
 
     vaelAssert.strictEquals(zlibDefault.crc32, crc32);
     vaelAssert.strictEquals(zlibConstants.Z_OK, 0);
+    vaelAssert.strictEquals(zlibCodes.Z_OK, 0);
     vaelAssert.strictEquals(zlibDefault.codes.Z_OK, 0);
     const payload = Buffer.from("vaeljs-zlib-roundtrip-payload".repeat(4));
     vaelAssert.strictEquals(gunzipSync(gzipSync(payload)).equals(payload), true);

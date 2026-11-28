@@ -139,6 +139,8 @@
     };
 
     if (hasAsyncZlib) {
+        const MAX_ZLIB_STREAM_BYTES = 64 * 1024 * 1024;
+
         class ZlibTransformStream extends Transform {
             constructor(opAsync, opSync, options, isCompress) {
                 super(options);
@@ -150,6 +152,14 @@
             }
             _transform(chunk, encoding, callback) {
                 const bytes = toBytes(chunk, encoding);
+                if (this.bytesWritten + bytes.length > MAX_ZLIB_STREAM_BYTES) {
+                    callback(makeNodeError(
+                        makeRangeError,
+                        "ERR_OUT_OF_RANGE",
+                        `Zlib stream buffered input exceeds maximum (${MAX_ZLIB_STREAM_BYTES} bytes)`,
+                    ));
+                    return;
+                }
                 this._chunks.push(bytes);
                 this.bytesWritten += bytes.length;
                 callback(null);
@@ -162,6 +172,7 @@
                     offset += this._chunks[i].length;
                 }
                 this._chunks.length = 0;
+                this.bytesWritten = 0;
                 const arg = this._parsed.arg;
                 const promise = typeof this._opAsync === "function"
                     ? this._opAsync(combined, arg)
@@ -176,7 +187,14 @@
             }
             flush(kindOrCb, maybeCb) {
                 const cb = typeof kindOrCb === "function" ? kindOrCb : maybeCb;
-                if (typeof cb === "function") scheduleMicrotask(() => cb(null));
+                if (this._chunks.length > 0) {
+                    this._flush((err) => {
+                        if (typeof cb === "function") cb(err ?? null);
+                        else if (err) this.emit("error", err);
+                    });
+                } else if (typeof cb === "function") {
+                    scheduleMicrotask(() => cb(null));
+                }
             }
             close(cb) {
                 this.destroy();

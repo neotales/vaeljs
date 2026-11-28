@@ -9,7 +9,7 @@ const __filename = __vaelFileURLToPath(import.meta.url);
 
 
 assert.strictEqual(path.dirname(__filename).slice(-13),
-                   common.isWindows ? 'node\\parallel' : 'node/parallel' // ESM path adaptation);
+                   common.isWindows ? 'node\\parallel' : 'node/parallel'); // ESM path adaptation
 
 assert.strictEqual(path.posix.dirname('/a/b/'), '/a');
 assert.strictEqual(path.posix.dirname('/a/b'), '/a');

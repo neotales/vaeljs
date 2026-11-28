@@ -116,7 +116,14 @@ declare module "node:stream" {
    *
    * @since 0.0.0-alpha.2
    */
-  export interface DuplexOptions extends ReadableOptions, WritableOptions {
+  export interface DuplexOptions
+    extends Omit<ReadableOptions, "construct" | "destroy">,
+      Omit<WritableOptions, "construct" | "destroy">
+  {
+    /** Custom `_construct(callback)` hook invoked before I/O. @since 0.0.0-alpha.2 */
+    construct?(this: Duplex, callback: (error?: Error | null) => void): void;
+    /** Custom `_destroy(err, callback)` implementation. @since 0.0.0-alpha.2 */
+    destroy?(this: Duplex, error: Error | null, callback: (error?: Error | null) => void): void;
     /** Allow the readable side to stay open after the writable side ends (default `true`). @since 0.0.0-alpha.2 */
     allowHalfOpen?: boolean;
     /** High-water mark for the readable side. @since 0.0.0-alpha.2 */

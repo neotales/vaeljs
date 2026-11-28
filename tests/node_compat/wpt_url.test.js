@@ -18,8 +18,6 @@ const REASON_RUST_URL_EDGE =
     "Upstream rust-url 2.5.9 WHATWG edge-case divergence (file: hosts/paths, non-special opaque spaces, IDNA xn--, or /// relative base)";
 const REASON_SETTER_UPDATE_URL =
     "VaelJS update_url / rust-url 2.5.9 setter divergence (u16 port parsing, opaque path set_path, empty ?/# clearing, or file:/non-special host rules)";
-const REASON_RUST_URL_PANIC =
-    'Upstream rust-url 2.5.9 panics in Url::set_host("") on non-special scheme with port (sc://test:12/)';
 
 /**
  * Explicit, individually keyed WPT `urltestdata.json` divergences.
@@ -137,9 +135,6 @@ const KNOWN_SETTER_DIVERGENCES = new Map([
     ["host#43:\"http://example.net:8080/test\"=>\"[::1]\"", { reason: REASON_SETTER_UPDATE_URL }],
     ["host#51:\"file://y/\"=>\"x:123\"", { reason: REASON_SETTER_UPDATE_URL }],
     ["host#52:\"file://y/\"=>\"loc%41lhost\"", { reason: REASON_SETTER_UPDATE_URL }],
-    ["host#53:\"file://hi/x\"=>\"\"", { reason: REASON_SETTER_UPDATE_URL }],
-    ["host#55:\"sc://test@test/\"=>\"\"", { reason: REASON_SETTER_UPDATE_URL }],
-    ["host#56:\"sc://test:12/\"=>\"\"", { reason: REASON_RUST_URL_PANIC, panics: true }],
     ["host#58:\"sc://example.com/\"=>\"///bad.com\"", { reason: REASON_SETTER_UPDATE_URL }],
     ["host#62:\"https://example.com/\"=>\"xn--\"", { reason: REASON_SETTER_UPDATE_URL }],
     ["host#65:\"https://test.invalid/\"=>\"foo\\t\\r\\nbar\"", { reason: REASON_SETTER_UPDATE_URL }],
@@ -153,7 +148,6 @@ const KNOWN_SETTER_DIVERGENCES = new Map([
     ["hostname#5:\"sc://x/\"=>\"#\"", { reason: REASON_SETTER_UPDATE_URL }],
     ["hostname#6:\"sc://x/\"=>\"/\"", { reason: REASON_SETTER_UPDATE_URL }],
     ["hostname#7:\"sc://x/\"=>\"?\"", { reason: REASON_SETTER_UPDATE_URL }],
-    ["hostname#13:\"view-source+http://example.net/foo\"=>\"\"", { reason: REASON_SETTER_UPDATE_URL }],
     ["hostname#17:\"http://example.net/path\"=>\"example.com:8080\"", { reason: REASON_SETTER_UPDATE_URL }],
     ["hostname#18:\"http://example.net:8080/path\"=>\"example.com:\"", { reason: REASON_SETTER_UPDATE_URL }],
     ["hostname#19:\"http://example.net/path\"=>\"example.com/stuff\"", { reason: REASON_SETTER_UPDATE_URL }],
@@ -162,8 +156,6 @@ const KNOWN_SETTER_DIVERGENCES = new Map([
     ["hostname#22:\"http://example.net/path\"=>\"example.com\\\\stuff\"", { reason: REASON_SETTER_UPDATE_URL }],
     ["hostname#29:\"file://y/\"=>\"x:123\"", { reason: REASON_SETTER_UPDATE_URL }],
     ["hostname#30:\"file://y/\"=>\"loc%41lhost\"", { reason: REASON_SETTER_UPDATE_URL }],
-    ["hostname#33:\"sc://test@test/\"=>\"\"", { reason: REASON_SETTER_UPDATE_URL }],
-    ["hostname#34:\"sc://test:12/\"=>\"\"", { reason: REASON_SETTER_UPDATE_URL }],
     ["hostname#35:\"non-spec:/.//p\"=>\"h\"", { reason: REASON_SETTER_UPDATE_URL }],
     ["hostname#36:\"non-spec:/.//p\"=>\"\"", { reason: REASON_SETTER_UPDATE_URL }],
     ["hostname#38:\"sc://example.com/\"=>\"///bad.com\"", { reason: REASON_SETTER_UPDATE_URL }],
@@ -355,10 +347,6 @@ test("WPT setters_tests.json conformance", () => {
             const entry = list[i];
             const key = formatSetterKey(attr, i, entry);
             const known = KNOWN_SETTER_DIVERGENCES.get(key);
-            if (known && known.panics) {
-                knownDiverged++;
-                continue;
-            }
 
             let failureMsg = null;
             try {

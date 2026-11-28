@@ -22,16 +22,16 @@ use rquickjs::{
     qjs,
 };
 use vaeljs_node_core::buffer::{
-    Encoding, byte_length as buf_byte_length, decode as buf_decode, encode as buf_encode,
-    is_ascii as buf_is_ascii, is_utf8 as buf_is_utf8,
+    Encoding, byte_length as buf_byte_length, decode as buf_decode, is_ascii as buf_is_ascii,
+    is_utf8 as buf_is_utf8, try_encode as buf_try_encode,
 };
 use vaeljs_node_core::child_process::{
     DEFAULT_MAX_BUFFER, MAX_MAX_BUFFER, SpawnOptions, spawn_sync,
 };
 use vaeljs_node_core::crypto::Zeroizing;
 use vaeljs_node_core::crypto::cipher::{
-    CipherAlgorithm, CipherBudget, CipherDirection, CipherError, CipherErrorCode, CipherLimits,
-    CipherTable, MAX_OPEN_CIPHER_BYTES,
+    CipherBudget, CipherDirection, CipherError, CipherErrorCode, CipherLimits, CipherTable,
+    MAX_OPEN_CIPHER_BYTES, SymmetricAlgorithm,
 };
 use vaeljs_node_core::crypto::envelope::{EnvelopeErrorCode, random_bytes, random_int};
 use vaeljs_node_core::crypto::hash::{DigestTable, HashAlgorithm, HashErrorCode, OutputEncoding};
@@ -72,7 +72,8 @@ use vaeljs_node_core::zlib::{
 use vaeljs_node_core::{NodeCoreError, NodeCoreErrorCode};
 
 use crate::native::{
-    own_array_element, throw_coded_error, with_uint8_array_bytes, with_uint8_array_bytes_mut,
+    own_array_element, throw_coded_error, with_uint8_array_bytes_mut,
+    with_uint8_array_bytes_non_shared,
 };
 use crate::runtime::ProcessExitState;
 
@@ -350,6 +351,7 @@ const ZLIB_EXPORTS: &[&str] = &[
     "unzipSync",
     "crc32",
     "constants",
+    "codes",
 ];
 
 /// Context-local native state holding the cached `node:*` module objects,
@@ -603,7 +605,13 @@ fn parse_encoding(ctx: &Ctx<'_>, name: &str) -> Result<Encoding> {
 }
 
 fn read_bytes<'js>(ctx: &Ctx<'js>, value: &Value<'js>, msg: &str) -> Result<Vec<u8>> {
-    with_uint8_array_bytes(ctx, value, msg, |slice| Ok(slice.to_vec()))
+    with_uint8_array_bytes_non_shared(ctx, value, msg, |slice| {
+        let mut out = Vec::new();
+        out.try_reserve_exact(slice.len())
+            .map_err(|_| Exception::throw_range(ctx, "buffer allocation failed"))?;
+        out.extend_from_slice(slice);
+        Ok(out)
+    })
 }
 
 fn parse_safe_i64(ctx: &Ctx<'_>, value: f64, name: &str) -> Result<i64> {
@@ -873,8 +881,8 @@ fn host_process_hrtime_nanos() -> String {
 
 fn host_buffer_encode<'js>(ctx: Ctx<'js>, bytes: Value<'js>, encoding: String) -> Result<String> {
     let enc = parse_encoding(&ctx, &encoding)?;
-    with_uint8_array_bytes(&ctx, &bytes, "expected Uint8Array", |slice| {
-        Ok(buf_encode(slice, enc))
+    with_uint8_array_bytes_non_shared(&ctx, &bytes, "expected Uint8Array", |slice| {
+        buf_try_encode(slice, enc).map_err(|e| throw_core_error(&ctx, e))
     })
 }
 
@@ -894,13 +902,13 @@ fn host_buffer_byte_length(ctx: Ctx<'_>, input: String, encoding: String) -> Res
 }
 
 fn host_buffer_is_utf8<'js>(ctx: Ctx<'js>, bytes: Value<'js>) -> Result<bool> {
-    with_uint8_array_bytes(&ctx, &bytes, "expected Uint8Array", |slice| {
+    with_uint8_array_bytes_non_shared(&ctx, &bytes, "expected Uint8Array", |slice| {
         Ok(buf_is_utf8(slice))
     })
 }
 
 fn host_buffer_is_ascii<'js>(ctx: Ctx<'js>, bytes: Value<'js>) -> Result<bool> {
-    with_uint8_array_bytes(&ctx, &bytes, "expected Uint8Array", |slice| {
+    with_uint8_array_bytes_non_shared(&ctx, &bytes, "expected Uint8Array", |slice| {
         Ok(buf_is_ascii(slice))
     })
 }
@@ -1125,7 +1133,7 @@ fn host_fs_write_sync<'js>(
         Some(v) => parse_opt_non_neg_u64(&ctx, v, "position")?,
         None => None,
     };
-    with_uint8_array_bytes(&ctx, &data, "expected Uint8Array", |slice| {
+    with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
         let state = ctx
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
@@ -1658,7 +1666,7 @@ fn host_crypto_cipher_create<'js>(
     iv: Value<'js>,
     padding: bool,
 ) -> Result<u32> {
-    let alg = CipherAlgorithm::parse(&algorithm)
+    let alg = SymmetricAlgorithm::parse(&algorithm)
         .ok_or_else(|| throw_cipher_error(&ctx, CipherError::new(CipherErrorCode::Algorithm)))?;
     let direction = if is_encrypt {
         CipherDirection::Encrypt
@@ -1672,7 +1680,7 @@ fn host_crypto_cipher_create<'js>(
         .ok_or(rquickjs::Error::Unknown)?;
     let mut table = state.cipher_table.borrow_mut();
     table
-        .create(direction, alg, &key_bytes, &iv_bytes, padding)
+        .create_symmetric(direction, alg, &key_bytes, &iv_bytes, padding)
         .map_err(|e| throw_cipher_error(&ctx, e))
 }
 
@@ -1696,19 +1704,32 @@ fn host_crypto_cipher_update<'js>(
     TypedArray::<u8>::new(ctx, Vec::new())
 }
 
-fn host_crypto_cipher_final<'js>(ctx: Ctx<'js>, handle: u32) -> Result<TypedArray<'js, u8>> {
-    let out = Zeroizing::new({
-        let state = ctx
-            .userdata::<NodeCompatState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let mut table = state.cipher_table.borrow_mut();
-        table
+fn host_crypto_cipher_final<'js>(ctx: Ctx<'js>, handle: u32) -> Result<Object<'js>> {
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let mut table = state.cipher_table.borrow_mut();
+    type CipherFinalPair = (Zeroizing<Vec<u8>>, Option<Zeroizing<[u8; 16]>>);
+    let res: Result<CipherFinalPair> = (|| {
+        let cipher = table
             .get_mut(handle)
-            .map_err(|e| throw_cipher_error(&ctx, e))?
-            .finalize()
-            .map_err(|e| throw_cipher_error(&ctx, e))?
-    });
-    TypedArray::<u8>::new_copy(ctx, &out)
+            .map_err(|e| throw_cipher_error(&ctx, e))?;
+        let data = Zeroizing::new(cipher.finalize().map_err(|e| throw_cipher_error(&ctx, e))?);
+        let auth_tag = cipher.auth_tag().ok().map(Zeroizing::new);
+        Ok((data, auth_tag))
+    })();
+    table.close(handle);
+    drop(table);
+    drop(state);
+    let (data, auth_tag) = res?;
+    let obj = Object::new(ctx.clone())?;
+    obj.set("data", TypedArray::<u8>::new_copy(ctx.clone(), &data)?)?;
+    if let Some(tag) = auth_tag {
+        obj.set("authTag", TypedArray::<u8>::new_copy(ctx, &tag[..])?)?;
+    } else {
+        obj.set("authTag", Value::new_undefined(ctx))?;
+    }
+    Ok(obj)
 }
 
 fn host_crypto_cipher_set_padding(ctx: Ctx<'_>, handle: u32, auto_padding: bool) -> Result<()> {
@@ -1802,7 +1823,7 @@ fn zlib_compress<'js>(
     op: ZlibCompressFn,
 ) -> Result<TypedArray<'js, u8>> {
     let level = parse_zlib_level(&ctx, arg)?;
-    let out = with_uint8_array_bytes(&ctx, &data, "expected Uint8Array", |slice| {
+    let out = with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
         op(slice, level).map_err(|e| throw_core_error(&ctx, e))
     })?;
     TypedArray::<u8>::new(ctx, out)
@@ -1815,7 +1836,7 @@ fn zlib_decompress<'js>(
     op: ZlibDecompressFn,
 ) -> Result<TypedArray<'js, u8>> {
     let max_output = parse_zlib_max_output(&ctx, arg)?;
-    let out = with_uint8_array_bytes(&ctx, &data, "expected Uint8Array", |slice| {
+    let out = with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
         op(slice, max_output).map_err(|e| throw_core_error(&ctx, e))
     })?;
     TypedArray::<u8>::new(ctx, out)
@@ -1892,7 +1913,7 @@ fn host_zlib_crc32<'js>(ctx: Ctx<'js>, data: Value<'js>, init: Opt<Value<'js>>) 
         None => None,
     }
     .transpose()?;
-    with_uint8_array_bytes(&ctx, &data, "expected Uint8Array", |slice| {
+    with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
         Ok(f64::from(zlib_crc32(slice, seed)))
     })
 }

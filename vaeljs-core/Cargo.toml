@@ -58,9 +58,14 @@ vael-strings = ["vaeljs-builtins/strings"]
 # The `vael:template` Go text/template + Sprig module backed by
 # `vaeljs-template-core`. Opt-outable with `--no-default-features`.
 vael-template = ["dep:vaeljs-template-core", "dep:serde_json"]
-# Node.js compatibility modules (`node:path`, `node:os`, `node:process`,
-# `node:fs`, `node:fs/promises`, `node:child_process`, `node:buffer`, `node:url`,
-# `node:crypto`). Enabled by default; opt-outable at compile time via
+# Node.js compatibility modules (25 `node:*` specifiers: `node:assert`,
+# `node:assert/strict`, `node:buffer`, `node:child_process`, `node:crypto`,
+# `node:events`, `node:fs`, `node:fs/promises`, `node:os`, `node:path`,
+# `node:path/posix`, `node:path/win32`, `node:process`, `node:querystring`,
+# `node:stream`, `node:stream/consumers`, `node:stream/promises`,
+# `node:stream/web`, `node:string_decoder`, `node:timers`,
+# `node:timers/promises`, `node:url`, `node:util`, `node:util/types`, and
+# `node:zlib`). Enabled by default; opt-outable at compile time via
 # `--no-default-features` and at runtime via `RuntimeOptions::with_node_compat(false)`.
 node-compat = ["dep:vaeljs-node-core", "dep:serde"]
 # Opt-outable `npm:` and `package.json` CAS-backed module resolution.

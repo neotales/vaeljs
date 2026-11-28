@@ -21,7 +21,7 @@
     "node/parallel/test-fs-realpath.mjs": "48e02fa853e6ae22aee2559e8e756731d8093a3aac95a0770e6b3c3f9c0eed37",
     "node/parallel/test-os-eol.mjs": "e0fe50ce36d715d7783ab29a52cf772cb7397af8cf744fe958adbdc250700297",
     "node/parallel/test-path-basename.mjs": "7a0ff8bd80d422f5042e80081f4e5d48c20d57828048a6888a9e02f451500fbb",
-    "node/parallel/test-path-dirname.mjs": "74c596a4ab86a45dd2cad269aea66c21de37a4812eb6039bad496176cfa5804d",
+    "node/parallel/test-path-dirname.mjs": "959184d6c1b854b758cd38dde87cea54a756ff7b456a77704ae8b63b1c3c7d58",
     "node/parallel/test-path-extname.mjs": "f4a6c8a782e69a57aaeb54c1524b63581535ef9712d56bf0c2869e54191a1c5c",
     "node/parallel/test-path-isabsolute.mjs": "1ca53e634417b777819d64029eab44595506ae06d9357f762137b408b6ad63b8",
     "node/parallel/test-path-join.mjs": "3344c33283766175340b4997f477ab078e0936bb66fcd702566ea5ceca944f07",

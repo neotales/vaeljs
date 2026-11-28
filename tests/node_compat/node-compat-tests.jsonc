@@ -160,10 +160,8 @@
     "parallel/test-path-dirname.mjs": {
       "module": "node:path",
       "mode": "adapted-esm",
-      "vjs": "skip",
-      "vjsLite": "skip",
-      "category": "unsupported-module",
-      "reason": "Vendored upstream adaptation has a comment typo on line 12 (preserved unmodified per UPSTREAM.lock)"
+      "vjs": "pass",
+      "vjsLite": "pass"
     },
     "parallel/test-path-extname.mjs": {
       "module": "node:path",

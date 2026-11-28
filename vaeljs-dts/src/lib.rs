@@ -1964,6 +1964,7 @@ const NODE_ZLIB_EXPORTS: ModuleExports = ModuleExports {
         "createInflateRaw",
         "createUnzip",
         "constants",
+        "codes",
     ],
     has_default: true,
 };
@@ -1980,6 +1981,7 @@ const NODE_ZLIB_LITE_EXPORTS: ModuleExports = ModuleExports {
         "unzipSync",
         "crc32",
         "constants",
+        "codes",
     ],
     has_default: true,
 };

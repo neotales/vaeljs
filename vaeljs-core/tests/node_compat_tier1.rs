@@ -688,9 +688,9 @@ assert.throws(() => crypto.createCipheriv("aes-256-gcm", sabView, iv12), TypeErr
 assert.throws(() => crypto.scryptSync(sabView, "salt", 16), TypeError);
 assert.throws(() => crypto.hkdfSync("sha256", sabView, "salt", "info", 16), TypeError);
 
-// 6. CipherTable cap (MAX_OPEN_CIPHERS = 1024; 1 GCM encryptor above stays open for getAuthTag())
+// 6. CipherTable cap (MAX_OPEN_CIPHERS = 1024; previous finalized GCM slot was closed on final())
 const openCiphers = [];
-for (let i = 0; i < 1023; i++) {
+for (let i = 0; i < 1024; i++) {
     openCiphers.push(crypto.createCipheriv("aes-256-cbc", key, iv16));
 }
 assert.throws(() => crypto.createCipheriv("aes-256-cbc", key, iv16));
@@ -702,4 +702,233 @@ const extra = crypto.createCipheriv("aes-256-cbc", key, iv16);
 extra.final();
 "#)
     .expect("Tier 1 crypto works");
+}
+
+#[test]
+fn v8_tier1_security_and_compat_regressions() {
+    run(r#"
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import events from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import stream, { Duplex, Readable, Writable, pipeline } from "node:stream";
+import { ReadableStream } from "node:stream/web";
+import { setTimeout as delay } from "node:timers/promises";
+import { URL } from "node:url";
+import { Buffer, isAscii, isUtf8 } from "node:buffer";
+import { TextEncoder } from "node:util";
+import zlib, { codes as zlibCodes } from "node:zlib";
+
+// 1. Spoofed `.buffer` getter on SharedArrayBuffer-backed TypedArray & DataView must still reject!
+const sab = new SharedArrayBuffer(32);
+const spoofedU8 = new Uint8Array(sab);
+Object.defineProperty(spoofedU8, "buffer", { value: new ArrayBuffer(0), configurable: true });
+assert.throws(() => Buffer.prototype.toString.call(spoofedU8, "hex"), TypeError);
+assert.throws(() => isUtf8(spoofedU8), TypeError);
+assert.throws(() => isAscii(spoofedU8), TypeError);
+assert.throws(() => crypto.scryptSync(spoofedU8, "salt", 16), TypeError);
+assert.throws(() => crypto.hkdfSync("sha256", spoofedU8, "salt", "info", 16), TypeError);
+assert.throws(() => zlib.gzipSync(spoofedU8), TypeError);
+assert.throws(() => zlib.crc32(spoofedU8), TypeError);
+
+const spoofedDv = new DataView(sab);
+Object.defineProperty(spoofedDv, "buffer", { value: new ArrayBuffer(0), configurable: true });
+assert.throws(() => crypto.createHash("sha256").update(spoofedDv), TypeError);
+
+// 2. CipherTable slots must not leak across 1,100 sequential AES-CBC & AES-GCM encrypt/decrypt ops
+const k256 = crypto.randomBytes(32);
+const iv12 = crypto.randomBytes(12);
+const iv16 = crypto.randomBytes(16);
+for (let i = 0; i < 1100; i++) {
+    const c = crypto.createCipheriv("aes-256-cbc", k256, iv16);
+    const ct = Buffer.concat([c.update("msg"), c.final()]);
+    const d = crypto.createDecipheriv("aes-256-cbc", k256, iv16);
+    assert.strictEqual(Buffer.concat([d.update(ct), d.final()]).toString("utf8"), "msg");
+
+    const gc = crypto.createCipheriv("aes-256-gcm", k256, iv12);
+    const gct = Buffer.concat([gc.update("gcm"), gc.final()]);
+    const tag = gc.getAuthTag();
+    const gd = crypto.createDecipheriv("aes-256-gcm", k256, iv12);
+    gd.setAuthTag(tag);
+    assert.strictEqual(Buffer.concat([gd.update(gct), gd.final()]).toString("utf8"), "gcm");
+}
+
+// 3. WebCrypto AES-GCM 128/192/256 + disallowed key.usages enforcement + 1,100 sequential ops
+for (const bits of [128, 192, 256]) {
+    const wcKey = await crypto.webcrypto.subtle.generateKey(
+        { name: "AES-GCM", length: bits },
+        false,
+        ["encrypt", "decrypt"],
+    );
+    const pt = new TextEncoder().encode(`aes-${bits}`);
+    const ct = await crypto.webcrypto.subtle.encrypt({ name: "AES-GCM", iv: iv12 }, wcKey, pt);
+    const dec = await crypto.webcrypto.subtle.decrypt({ name: "AES-GCM", iv: iv12 }, wcKey, ct);
+    assert.deepStrictEqual(new Uint8Array(dec), pt);
+}
+const encryptOnlyKey = await crypto.webcrypto.subtle.generateKey(
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt"],
+);
+const sampleCt = await crypto.webcrypto.subtle.encrypt(
+    { name: "AES-GCM", iv: iv12 },
+    encryptOnlyKey,
+    new TextEncoder().encode("only"),
+);
+await assert.rejects(() =>
+    crypto.webcrypto.subtle.decrypt({ name: "AES-GCM", iv: iv12 }, encryptOnlyKey, sampleCt),
+);
+
+const signOnlyHmac = await crypto.webcrypto.subtle.generateKey(
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+);
+const hmacSig = await crypto.webcrypto.subtle.sign(
+    "HMAC",
+    signOnlyHmac,
+    new TextEncoder().encode("payload"),
+);
+await assert.rejects(() =>
+    crypto.webcrypto.subtle.verify("HMAC", signOnlyHmac, hmacSig, new TextEncoder().encode("payload")),
+);
+
+const loopKey = await crypto.webcrypto.subtle.importKey(
+    "raw",
+    k256,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+);
+for (let i = 0; i < 1100; i++) {
+    const c = await crypto.webcrypto.subtle.encrypt(
+        { name: "AES-GCM", iv: iv12 },
+        loopKey,
+        new TextEncoder().encode("x"),
+    );
+    const p = await crypto.webcrypto.subtle.decrypt({ name: "AES-GCM", iv: iv12 }, loopKey, c);
+    assert.strictEqual(p.byteLength, 1);
+}
+
+// 4. URL empty-host special/port guard (`sc://test:12/` stays untouched)
+const u = new URL("sc://test:12/");
+u.host = "";
+assert.strictEqual(u.href, "sc://test:12/");
+
+// 5. events.errorMonitor, node:zlib { codes }, Duplex.writableLength, Readable.unpipe & Readable.fromWeb
+assert.strictEqual(events.errorMonitor, Symbol.for("nodejs.errorMonitor"));
+assert.strictEqual(zlibCodes.Z_OK, 0);
+
+const duplex = new Duplex({
+    read() {},
+    write(_chunk, _enc, cb) {
+        cb();
+    },
+});
+assert.strictEqual(typeof duplex.writableLength, "number");
+
+const src = Readable.from(["a", "b"]);
+const destChunks = [];
+const dst = new Writable({
+    write(chunk, _enc, cb) {
+        destChunks.push(chunk.toString("utf8"));
+        cb();
+    },
+});
+src.pipe(dst);
+src.unpipe(dst);
+assert.strictEqual(destChunks.length, 0);
+
+const webReadable = new ReadableStream({
+    start(ctrl) {
+        ctrl.enqueue(new Uint8Array([65, 66]));
+        ctrl.close();
+    },
+});
+const fromWebChunks = [];
+await new Promise((resolve, reject) => {
+    const r = Readable.fromWeb(webReadable);
+    r.on("data", (c) => fromWebChunks.push(Buffer.from(c).toString("utf8")));
+    r.on("end", resolve);
+    r.on("error", reject);
+});
+assert.strictEqual(fromWebChunks.join(""), "AB");
+
+// 6. Flowing multi-chunk fs.createReadStream (>64 KiB), pipeline + gzip, pre-open destroy() FD cleanup, single "close"
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vael-reg-"));
+try {
+    const largeFile = path.join(tmpDir, "large.bin");
+    const gzFile = path.join(tmpDir, "large.bin.gz");
+    const outFile = path.join(tmpDir, "out.bin");
+    const payload = Buffer.alloc(150 * 1024, 0x6b);
+    fs.writeFileSync(largeFile, payload);
+
+    const readChunks = [];
+    let closeCount = 0;
+    await new Promise((resolve, reject) => {
+        const rs = fs.createReadStream(largeFile, { highWaterMark: 16 * 1024 });
+        rs.on("data", (chunk) => readChunks.push(chunk));
+        rs.on("close", () => {
+            closeCount++;
+            resolve();
+        });
+        rs.on("error", reject);
+    });
+    assert.strictEqual(closeCount, 1);
+    assert.ok(readChunks.length > 1);
+    assert.strictEqual(Buffer.concat(readChunks).length, payload.length);
+
+    await new Promise((resolve, reject) => {
+        pipeline(
+            fs.createReadStream(largeFile),
+            zlib.createGzip(),
+            fs.createWriteStream(gzFile),
+            (err) => (err ? reject(err) : resolve()),
+        );
+    });
+    assert.deepStrictEqual(zlib.gunzipSync(fs.readFileSync(gzFile)), payload);
+
+    // Pre-open destroy() must not leak FDs across repeated iterations.
+    for (let i = 0; i < 300; i++) {
+        const rs = fs.createReadStream(largeFile);
+        rs.on("error", () => {});
+        rs.destroy();
+        const ws = fs.createWriteStream(outFile);
+        ws.on("error", () => {});
+        ws.destroy();
+        if ((i % 32) === 31) {
+            await delay(5);
+        }
+    }
+    await delay(30);
+    const allFds = [];
+    try {
+        for (let i = 0; i < 256; i++) {
+            allFds.push(fs.openSync(largeFile, "r"));
+        }
+    } finally {
+        for (const fd of allFds) {
+            fs.closeSync(fd);
+        }
+    }
+
+    // fs.cpSync depth/cycle/special-file guards & filter preservation
+    const cpDir = path.join(tmpDir, "cp-src");
+    const cpDst = path.join(tmpDir, "cp-dst");
+    fs.mkdirSync(path.join(cpDir, "sub"), { recursive: true });
+    fs.writeFileSync(path.join(cpDir, "keep.txt"), "ok");
+    fs.writeFileSync(path.join(cpDir, "skip.txt"), "no");
+    fs.cpSync(cpDir, cpDst, {
+        recursive: true,
+        filter: (s) => !s.endsWith("skip.txt"),
+    });
+    assert.strictEqual(fs.readFileSync(path.join(cpDst, "keep.txt"), "utf8"), "ok");
+    assert.strictEqual(fs.existsSync(path.join(cpDst, "skip.txt")), false);
+} finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+}
+"#)
+    .expect("Tier 1 V8 security and compat regressions pass");
 }

@@ -19,7 +19,9 @@ cargo tree --locked -p vaeljs-fs-core -e normal
 
 * **`vael:fs`** (`SPECIFIER` / `EXPORTS`): `readFile`, `readTextFile`,
   `writeFile`, `writeTextFile`, `writeFileAtomic`, `exists`, `stat`, `lstat`,
-  `readDir`, `mkdir`, `remove`, `rename`, `copyFile`, `realpath`.
+  `readDir`, `mkdir`, `remove`, `rename`, `copyFile`, `realpath`, plus
+  bounded `FdTable`, `access`, `chmod`, `truncate`, `symlink`, `readlink`, and
+  `cp` primitives backing `node:fs` and `node:fs/promises`.
 * **`vael:fs/acl`** (`acl` module): POSIX permission modes (`get_mode`,
   `set_mode`), POSIX.1e ACLs (`system.posix_acl_access` on Linux) and Windows
   DACLs (`get_acl`, `set_acl`), extended attributes (`list_xattrs`, `get_xattr`,

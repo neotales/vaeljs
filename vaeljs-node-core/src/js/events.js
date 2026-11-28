@@ -1,7 +1,7 @@
     // -------------------------------------------------------------------------
     // node:events
     // -------------------------------------------------------------------------
-    const errorMonitor = Symbol.for("nodejs.rejection.errorMonitor");
+    const errorMonitor = Symbol.for("nodejs.errorMonitor");
     const captureRejectionSymbol = Symbol.for("nodejs.rejection");
     const kEvents = Symbol("kEvents");
     const kMaxListeners = Symbol("kMaxListeners");

@@ -19,8 +19,13 @@ cargo tree --locked -p vaeljs-crypto-core -e normal
 * **`envelope`**: NEO1 AES-256-GCM authenticated envelope (`encrypt`, `decrypt`)
   and fallible OS CSPRNG (`generate_envelope_key`, `random_bytes`).
 * **`cipher`**: Stateful, bounded `Encryptor` / `Decryptor`, `CipherState`,
-  `CipherTable`, and `CipherBudget` for `aes-256-cbc` (PKCS#7 or strict
-  no-padding) and `aes-256-gcm` (AAD and 16-byte authentication tag).
+  `CipherTable`, and `CipherBudget` for `aes-128-cbc`, `aes-192-cbc`,
+  `aes-256-cbc` (PKCS#7 or strict no-padding), and `aes-128-gcm`, `aes-192-gcm`,
+  `aes-256-gcm` (AAD and 16-byte authentication tag).
+* **`hkdf`**: RFC 5869 HKDF (`hkdf`) over `sha256`, `sha384`, and `sha512` with
+  `Zeroizing` intermediate PRK/block/OKM buffers and bounded inputs/outputs.
+* **`scrypt`**: Password-based KDF (`scrypt_derive`) with configurable `log_n`,
+  `r`, `p`, and `maxmem` bounds and `Zeroizing` key material.
 * **`hash`**: Incremental `Hasher` / `HmacHasher`, `DigestState`,
   `DigestTable`, and single-shot `digest` / `hmac` over `sha256`, `sha384`, and
   `sha512`, with `binary`, `hex`, `base64`, `base64url`, and `latin1` outputs.

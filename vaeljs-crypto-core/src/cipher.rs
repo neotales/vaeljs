@@ -412,6 +412,15 @@ impl CipherAlgorithm {
     }
 }
 
+impl From<CipherAlgorithm> for SymmetricAlgorithm {
+    fn from(algorithm: CipherAlgorithm) -> Self {
+        match algorithm {
+            CipherAlgorithm::Aes256Cbc => Self::Aes256Cbc,
+            CipherAlgorithm::Aes256Gcm => Self::Aes256Gcm,
+        }
+    }
+}
+
 /// Cipher operation direction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum CipherDirection {
@@ -726,9 +735,9 @@ impl Drop for Buffered {
 /// Core stateful cipher machine shared by [`Encryptor`], [`Decryptor`],
 /// [`CipherTable`], and runtime resource wrappers.
 pub struct CipherState {
-    algorithm: CipherAlgorithm,
+    algorithm: SymmetricAlgorithm,
     direction: CipherDirection,
-    key: Zeroizing<[u8; KEY_LEN]>,
+    key: Zeroizing<Vec<u8>>,
     iv: Zeroizing<Vec<u8>>,
     padding: bool,
     stage: Stage,
@@ -751,14 +760,34 @@ impl CipherState {
         limits: CipherLimits,
         budget: Arc<CipherBudget>,
     ) -> Result<Self, CipherError> {
-        if key.len() != KEY_LEN {
+        Self::new_symmetric(
+            direction,
+            algorithm.into(),
+            key,
+            iv,
+            padding,
+            limits,
+            budget,
+        )
+    }
+
+    /// Construct a new stateful cipher supporting AES-128/192/256 GCM and CBC.
+    pub fn new_symmetric(
+        direction: CipherDirection,
+        algorithm: SymmetricAlgorithm,
+        key: &[u8],
+        iv: &[u8],
+        padding: bool,
+        limits: CipherLimits,
+        budget: Arc<CipherBudget>,
+    ) -> Result<Self, CipherError> {
+        if key.len() != algorithm.key_len() {
             return Err(CipherError::new(CipherErrorCode::Key));
         }
         if iv.len() != algorithm.iv_len() {
             return Err(CipherError::new(CipherErrorCode::Iv));
         }
-        let mut key_bytes = Zeroizing::new([0u8; KEY_LEN]);
-        key_bytes.copy_from_slice(key);
+        let key_bytes = Zeroizing::new(key.to_vec());
         let iv_bytes = Zeroizing::new(iv.to_vec());
         Ok(Self {
             algorithm,
@@ -776,9 +805,22 @@ impl CipherState {
         })
     }
 
-    /// Configured algorithm.
+    /// Configured legacy 256-bit algorithm.
     #[must_use]
     pub const fn algorithm(&self) -> CipherAlgorithm {
+        match self.algorithm {
+            SymmetricAlgorithm::Aes128Cbc
+            | SymmetricAlgorithm::Aes192Cbc
+            | SymmetricAlgorithm::Aes256Cbc => CipherAlgorithm::Aes256Cbc,
+            SymmetricAlgorithm::Aes128Gcm
+            | SymmetricAlgorithm::Aes192Gcm
+            | SymmetricAlgorithm::Aes256Gcm => CipherAlgorithm::Aes256Gcm,
+        }
+    }
+
+    /// Configured symmetric algorithm (AES-128/192/256 GCM or CBC).
+    #[must_use]
+    pub const fn symmetric_algorithm(&self) -> SymmetricAlgorithm {
         self.algorithm
     }
 
@@ -814,7 +856,7 @@ impl CipherState {
     /// Set GCM associated data once, before any [`Self::update`] or
     /// [`Self::finalize`].
     pub fn set_aad(&mut self, aad: Vec<u8>) -> Result<(), CipherError> {
-        if self.algorithm != CipherAlgorithm::Aes256Gcm {
+        if !self.algorithm.is_gcm() {
             return Err(CipherError::new(CipherErrorCode::Unsupported));
         }
         if self.stage != Stage::Buffering || self.saw_update || self.aad.is_some() {
@@ -834,9 +876,7 @@ impl CipherState {
     /// Set the 16-byte authentication tag for GCM decryption before
     /// [`Self::finalize`].
     pub fn set_tag(&mut self, tag: &[u8]) -> Result<(), CipherError> {
-        if self.algorithm != CipherAlgorithm::Aes256Gcm
-            || self.direction != CipherDirection::Decrypt
-        {
+        if !self.algorithm.is_gcm() || self.direction != CipherDirection::Decrypt {
             return Err(CipherError::new(CipherErrorCode::Unsupported));
         }
         if self.stage != Stage::Buffering {
@@ -856,7 +896,7 @@ impl CipherState {
 
     /// Enable or disable PKCS#7 padding for CBC before [`Self::finalize`].
     pub fn set_padding(&mut self, padding: bool) -> Result<(), CipherError> {
-        if self.algorithm != CipherAlgorithm::Aes256Cbc {
+        if self.algorithm.is_gcm() {
             return Err(CipherError::new(CipherErrorCode::Unsupported));
         }
         if self.stage != Stage::Buffering {
@@ -868,9 +908,7 @@ impl CipherState {
 
     /// Retrieve the 16-byte GCM authentication tag after [`Self::finalize`].
     pub fn auth_tag(&self) -> Result<[u8; TAG_LEN], CipherError> {
-        if self.algorithm != CipherAlgorithm::Aes256Gcm
-            || self.direction != CipherDirection::Encrypt
-        {
+        if !self.algorithm.is_gcm() || self.direction != CipherDirection::Encrypt {
             return Err(CipherError::new(CipherErrorCode::Unsupported));
         }
         if self.stage != Stage::Finalized {
@@ -891,33 +929,52 @@ impl CipherState {
             .take()
             .ok_or_else(|| CipherError::new(CipherErrorCode::State))?;
         let aad = self.aad.take();
-        if self.algorithm == CipherAlgorithm::Aes256Gcm
+        if self.algorithm.is_gcm()
             && self.direction == CipherDirection::Decrypt
             && self.tag.is_none()
         {
             drop(input);
             return Err(CipherError::new(CipherErrorCode::MissingTag));
         }
-        let aad_bytes = aad.as_ref().map(Buffered::as_slice).unwrap_or(&[]);
-        match (self.algorithm, self.direction) {
-            (CipherAlgorithm::Aes256Cbc, CipherDirection::Encrypt) => {
-                cbc_encrypt(&*self.key, &self.iv, self.padding, &input.into_bytes())
+        let aad_opt = self
+            .algorithm
+            .is_gcm()
+            .then(|| aad.as_ref().map(Buffered::as_slice).unwrap_or(&[]));
+        let input_bytes = input.into_bytes();
+        match self.direction {
+            CipherDirection::Encrypt => {
+                let result = cipher_encrypt(
+                    self.algorithm,
+                    &self.key,
+                    &self.iv,
+                    aad_opt,
+                    self.padding,
+                    &input_bytes,
+                )?;
+                if self.algorithm.is_gcm() {
+                    self.tag = result.tag;
+                }
+                Ok(result.ciphertext)
             }
-            (CipherAlgorithm::Aes256Cbc, CipherDirection::Decrypt) => {
-                cbc_decrypt(&*self.key, &self.iv, self.padding, &input.into_bytes())
-            }
-            (CipherAlgorithm::Aes256Gcm, CipherDirection::Encrypt) => {
-                let (output, tag) =
-                    gcm_encrypt_zeroizing(&*self.key, &self.iv, aad_bytes, input.into_bytes())?;
-                self.tag = Some(tag);
-                Ok(output)
-            }
-            (CipherAlgorithm::Aes256Gcm, CipherDirection::Decrypt) => {
-                let tag = self
-                    .tag
-                    .take()
-                    .ok_or_else(|| CipherError::new(CipherErrorCode::MissingTag))?;
-                gcm_decrypt_zeroizing(&*self.key, &self.iv, aad_bytes, input.into_bytes(), &tag)
+            CipherDirection::Decrypt => {
+                let tag_bytes = if self.algorithm.is_gcm() {
+                    Some(
+                        self.tag
+                            .take()
+                            .ok_or_else(|| CipherError::new(CipherErrorCode::MissingTag))?,
+                    )
+                } else {
+                    None
+                };
+                cipher_decrypt(
+                    self.algorithm,
+                    &self.key,
+                    &self.iv,
+                    aad_opt,
+                    tag_bytes.as_ref().map(|tag| &tag[..]),
+                    self.padding,
+                    &input_bytes,
+                )
             }
         }
     }
@@ -1224,8 +1281,20 @@ impl CipherTable {
         iv: &[u8],
         padding: bool,
     ) -> Result<u32, CipherError> {
+        self.create_symmetric(direction, algorithm.into(), key, iv, padding)
+    }
+
+    /// Create and insert a new AES-128/192/256 GCM or CBC cipher handle.
+    pub fn create_symmetric(
+        &mut self,
+        direction: CipherDirection,
+        algorithm: SymmetricAlgorithm,
+        key: &[u8],
+        iv: &[u8],
+        padding: bool,
+    ) -> Result<u32, CipherError> {
         let open = self.budget.reserve_open()?;
-        let state = CipherState::new(
+        let state = CipherState::new_symmetric(
             direction,
             algorithm,
             key,

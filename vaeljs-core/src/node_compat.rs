@@ -31,15 +31,15 @@ use deno_error::PropertyValue;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use vaeljs_node_core::buffer::{
-    Encoding, byte_length as buf_byte_length, decode as buf_decode, encode as buf_encode,
-    is_ascii as buf_is_ascii, is_utf8 as buf_is_utf8,
+    Encoding, byte_length as buf_byte_length, decode as buf_decode, is_ascii as buf_is_ascii,
+    is_utf8 as buf_is_utf8, try_encode as buf_try_encode,
 };
 use vaeljs_node_core::child_process::{
     DEFAULT_MAX_BUFFER, MAX_MAX_BUFFER, SpawnOptions, spawn_sync,
 };
 use vaeljs_node_core::crypto::cipher::{
-    CipherAlgorithm, CipherBudget, CipherDirection, CipherError, CipherErrorCode, CipherLimits,
-    CipherTable, MAX_OPEN_CIPHER_BYTES,
+    CipherBudget, CipherDirection, CipherError, CipherErrorCode, CipherLimits, CipherTable,
+    MAX_OPEN_CIPHER_BYTES, SymmetricAlgorithm,
 };
 use vaeljs_node_core::crypto::envelope::{EnvelopeErrorCode, random_bytes, random_int};
 use vaeljs_node_core::crypto::hash::{DigestState, HashAlgorithm, MAX_OPEN_DIGESTS};
@@ -78,6 +78,7 @@ use vaeljs_node_core::zlib::{
     inflate_raw as zlib_inflate_raw, unzip as zlib_unzip,
 };
 use vaeljs_node_core::{NodeCoreError, NodeCoreErrorCode};
+use zeroize::Zeroizing;
 
 use crate::runtime::ProcessExitState;
 
@@ -199,20 +200,11 @@ impl Resource for NodeDigestResource {
     }
 }
 
-/// Per-isolate virtual file descriptor table (`MAX_OPEN_FDS = 256`) plus
-/// resolved paths for `FileHandle.chmod`, closed automatically when `OpState` drops.
+/// Per-isolate virtual file descriptor table (`MAX_OPEN_FDS = 256`), closed
+/// automatically when `OpState` drops.
+#[derive(Default)]
 struct FdTableState {
     table: FdTable,
-    paths: HashMap<u32, PathBuf>,
-}
-
-impl Default for FdTableState {
-    fn default() -> Self {
-        Self {
-            table: FdTable::new(),
-            paths: HashMap::new(),
-        }
-    }
 }
 
 struct NodeFdTable(Arc<Mutex<FdTableState>>);
@@ -1075,14 +1067,42 @@ fn op_node_process_exit<'s, 'i>(
 // buffer ops
 // ---------------------------------------------------------------------------
 
+#[op2(fast)]
+fn op_node_reject_sab<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<(), NodeOpError> {
+    if value.is_shared_array_buffer() {
+        return Err(NodeOpError::type_err(
+            "SharedArrayBuffer-backed inputs are not supported",
+        ));
+    }
+    if let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) {
+        let Some(buffer) = view.buffer(scope) else {
+            return Err(NodeOpError::type_err("ArrayBufferView buffer is detached"));
+        };
+        if buffer.was_detached() {
+            return Err(NodeOpError::type_err("ArrayBufferView buffer is detached"));
+        }
+        if buffer.get_backing_store().is_shared() {
+            return Err(NodeOpError::type_err(
+                "SharedArrayBuffer-backed inputs are not supported",
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[op2]
 #[string]
-fn op_node_buffer_encode(
-    #[buffer] bytes: &[u8],
+fn op_node_buffer_encode<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    bytes: v8::Local<'s, v8::Value>,
     #[string] encoding: String,
 ) -> Result<String, NodeOpError> {
     let enc = parse_encoding(&encoding)?;
-    Ok(buf_encode(bytes, enc))
+    let bytes = read_v8_bytes(scope, bytes, "bytes must be a TypedArray or DataView")?;
+    buf_try_encode(&bytes, enc).map_err(NodeOpError::from_core)
 }
 
 #[op2]
@@ -1106,13 +1126,21 @@ fn op_node_buffer_byte_length(
 }
 
 #[op2(fast)]
-fn op_node_buffer_is_utf8(#[buffer] bytes: &[u8]) -> bool {
-    buf_is_utf8(bytes)
+fn op_node_buffer_is_utf8<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    bytes: v8::Local<'s, v8::Value>,
+) -> Result<bool, NodeOpError> {
+    let bytes = read_v8_bytes(scope, bytes, "bytes must be a TypedArray or DataView")?;
+    Ok(buf_is_utf8(&bytes))
 }
 
 #[op2(fast)]
-fn op_node_buffer_is_ascii(#[buffer] bytes: &[u8]) -> bool {
-    buf_is_ascii(bytes)
+fn op_node_buffer_is_ascii<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    bytes: v8::Local<'s, v8::Value>,
+) -> Result<bool, NodeOpError> {
+    let bytes = read_v8_bytes(scope, bytes, "bytes must be a TypedArray or DataView")?;
+    Ok(buf_is_ascii(&bytes))
 }
 
 // ---------------------------------------------------------------------------
@@ -1188,21 +1216,16 @@ fn open_in_table(
     flags: u32,
     mode: u32,
 ) -> Result<u32, NodeOpError> {
-    let abs = std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path));
     let mut guard = fd_table.lock().unwrap_or_else(|p| p.into_inner());
-    let fd = guard
+    guard
         .table
         .open(path, flags, mode)
-        .map_err(NodeOpError::from_fs)?;
-    guard.paths.insert(fd, abs);
-    Ok(fd)
+        .map_err(NodeOpError::from_fs)
 }
 
 fn close_in_table(fd_table: &Arc<Mutex<FdTableState>>, fd: u32) -> Result<(), NodeOpError> {
     let mut guard = fd_table.lock().unwrap_or_else(|p| p.into_inner());
-    guard.table.close(fd).map_err(NodeOpError::from_fs)?;
-    guard.paths.remove(&fd);
-    Ok(())
+    guard.table.close(fd).map_err(NodeOpError::from_fs)
 }
 
 fn map_readdir_entries(path: &str) -> Result<Vec<DirEntryDto>, NodeOpError> {
@@ -1803,15 +1826,8 @@ async fn op_node_fs_fchmod_async(
     let mode = parse_nonneg_u32(mode, "mode")?;
     let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
     run_blocking(move || {
-        let path =
-            {
-                let guard = fd_table.lock().unwrap_or_else(|p| p.into_inner());
-                let _ = guard.table.fstat(fd).map_err(NodeOpError::from_fs)?;
-                guard.paths.get(&fd).cloned().ok_or_else(|| {
-                    NodeOpError::new("Error", Some("EBADF"), "bad file descriptor")
-                })?
-            };
-        chmod(path, mode).map_err(NodeOpError::from_fs)
+        let guard = fd_table.lock().unwrap_or_else(|p| p.into_inner());
+        guard.table.fchmod(fd, mode).map_err(NodeOpError::from_fs)
     })
     .await
 }
@@ -2423,8 +2439,16 @@ fn op_node_crypto_pbkdf2_sync<'s, 'i>(
     let iterations = parse_nonneg_u32(iterations, "iterations")?;
     let keylen = parse_nonneg_usize(keylen, "keylen")?;
     let alg = parse_hash_alg_for_kdf(&digest)?;
-    let pw_bytes = read_v8_bytes(scope, password, "password must be a TypedArray or DataView")?;
-    let salt_bytes = read_v8_bytes(scope, salt, "salt must be a TypedArray or DataView")?;
+    let pw_bytes = Zeroizing::new(read_v8_bytes(
+        scope,
+        password,
+        "password must be a TypedArray or DataView",
+    )?);
+    let salt_bytes = Zeroizing::new(read_v8_bytes(
+        scope,
+        salt,
+        "salt must be a TypedArray or DataView",
+    )?);
     pbkdf2_impl(alg, &pw_bytes, &salt_bytes, iterations, keylen)
 }
 
@@ -2437,6 +2461,8 @@ async fn op_node_crypto_pbkdf2_async(
     keylen: f64,
     #[string] digest: String,
 ) -> Result<Vec<u8>, NodeOpError> {
+    let password = Zeroizing::new(password);
+    let salt = Zeroizing::new(salt);
     let iterations = parse_nonneg_u32(iterations, "iterations")?;
     let keylen = parse_nonneg_usize(keylen, "keylen")?;
     let alg = parse_hash_alg_for_kdf(&digest)?;
@@ -2476,8 +2502,16 @@ fn op_node_crypto_scrypt_sync<'s, 'i>(
     let r = parse_nonneg_u32(r, "r")?;
     let p = parse_nonneg_u32(p, "p")?;
     let maxmem = parse_opt_nonneg_usize(maxmem, "maxmem")?;
-    let pw_bytes = read_v8_bytes(scope, password, "password must be a TypedArray or DataView")?;
-    let salt_bytes = read_v8_bytes(scope, salt, "salt must be a TypedArray or DataView")?;
+    let pw_bytes = Zeroizing::new(read_v8_bytes(
+        scope,
+        password,
+        "password must be a TypedArray or DataView",
+    )?);
+    let salt_bytes = Zeroizing::new(read_v8_bytes(
+        scope,
+        salt,
+        "salt must be a TypedArray or DataView",
+    )?);
     core_scrypt_derive(&pw_bytes, &salt_bytes, keylen, log_n, r, p, maxmem)
         .map_err(NodeOpError::from_scrypt)
 }
@@ -2493,6 +2527,8 @@ async fn op_node_crypto_scrypt_async(
     p: f64,
     maxmem: Option<f64>,
 ) -> Result<Vec<u8>, NodeOpError> {
+    let password = Zeroizing::new(password);
+    let salt = Zeroizing::new(salt);
     let keylen = parse_nonneg_usize(keylen, "keylen")?;
     let log_n_u32 = parse_nonneg_u32(log_n, "logN")?;
     let log_n = u8::try_from(log_n_u32)
@@ -2519,9 +2555,21 @@ fn op_node_crypto_hkdf_sync<'s, 'i>(
 ) -> Result<Vec<u8>, NodeOpError> {
     let alg = parse_hash_alg_for_kdf(&digest)?;
     let keylen = parse_nonneg_usize(keylen, "keylen")?;
-    let ikm_bytes = read_v8_bytes(scope, ikm, "ikm must be a TypedArray or DataView")?;
-    let salt_bytes = read_v8_bytes(scope, salt, "salt must be a TypedArray or DataView")?;
-    let info_bytes = read_v8_bytes(scope, info, "info must be a TypedArray or DataView")?;
+    let ikm_bytes = Zeroizing::new(read_v8_bytes(
+        scope,
+        ikm,
+        "ikm must be a TypedArray or DataView",
+    )?);
+    let salt_bytes = Zeroizing::new(read_v8_bytes(
+        scope,
+        salt,
+        "salt must be a TypedArray or DataView",
+    )?);
+    let info_bytes = Zeroizing::new(read_v8_bytes(
+        scope,
+        info,
+        "info must be a TypedArray or DataView",
+    )?);
     core_hkdf(alg, &ikm_bytes, &salt_bytes, &info_bytes, keylen).map_err(NodeOpError::from_hkdf)
 }
 
@@ -2534,6 +2582,9 @@ async fn op_node_crypto_hkdf_async(
     #[buffer(copy)] info: Vec<u8>,
     keylen: f64,
 ) -> Result<Vec<u8>, NodeOpError> {
+    let ikm = Zeroizing::new(ikm);
+    let salt = Zeroizing::new(salt);
+    let info = Zeroizing::new(info);
     let alg = parse_hash_alg_for_kdf(&digest)?;
     let keylen = parse_nonneg_usize(keylen, "keylen")?;
     run_blocking(move || core_hkdf(alg, &ikm, &salt, &info, keylen).map_err(NodeOpError::from_hkdf))
@@ -2550,7 +2601,7 @@ fn op_node_crypto_cipher_create<'s, 'i>(
     iv: v8::Local<'s, v8::Value>,
     padding: bool,
 ) -> Result<u32, NodeOpError> {
-    let alg = CipherAlgorithm::parse(&algorithm).ok_or_else(|| {
+    let alg = SymmetricAlgorithm::parse(&algorithm).ok_or_else(|| {
         NodeOpError::new(
             "Error",
             Some(CipherErrorCode::Algorithm.as_str()),
@@ -2562,12 +2613,20 @@ fn op_node_crypto_cipher_create<'s, 'i>(
     } else {
         CipherDirection::Decrypt
     };
-    let key_bytes = read_v8_bytes(scope, key, "key must be a TypedArray or DataView")?;
-    let iv_bytes = read_v8_bytes(scope, iv, "iv must be a TypedArray or DataView")?;
+    let key_bytes = Zeroizing::new(read_v8_bytes(
+        scope,
+        key,
+        "key must be a TypedArray or DataView",
+    )?);
+    let iv_bytes = Zeroizing::new(read_v8_bytes(
+        scope,
+        iv,
+        "iv must be a TypedArray or DataView",
+    )?);
     state
         .borrow_mut::<NodeCipherTable>()
         .0
-        .create(dir, alg, &key_bytes, &iv_bytes, padding)
+        .create_symmetric(dir, alg, &key_bytes, &iv_bytes, padding)
         .map_err(NodeOpError::from_cipher)
 }
 
@@ -2580,7 +2639,11 @@ fn op_node_crypto_cipher_update<'s, 'i>(
     data: v8::Local<'s, v8::Value>,
 ) -> Result<Vec<u8>, NodeOpError> {
     let id = parse_nonneg_u32(handle, "handle")?;
-    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let bytes = Zeroizing::new(read_v8_bytes(
+        scope,
+        data,
+        "data must be a TypedArray or DataView",
+    )?);
     state
         .borrow_mut::<NodeCipherTable>()
         .0
@@ -2591,24 +2654,34 @@ fn op_node_crypto_cipher_update<'s, 'i>(
     Ok(Vec::new())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CipherFinalDto {
+    data: deno_core::ToJsBuffer,
+    auth_tag: Option<deno_core::ToJsBuffer>,
+}
+
 #[op2]
-#[buffer]
-fn op_node_crypto_cipher_final(state: &mut OpState, handle: f64) -> Result<Vec<u8>, NodeOpError> {
+#[serde]
+fn op_node_crypto_cipher_final(
+    state: &mut OpState,
+    handle: f64,
+) -> Result<CipherFinalDto, NodeOpError> {
     let id = parse_nonneg_u32(handle, "handle")?;
     let table = &mut state.borrow_mut::<NodeCipherTable>().0;
-    let cipher = table.get_mut(id).map_err(NodeOpError::from_cipher)?;
-    let alg = cipher.algorithm();
-    let res = cipher.finalize().map_err(NodeOpError::from_cipher);
-    // For CBC, no getAuthTag() call is valid after final(); close immediately so
-    // buffered slots are freed and key material is zeroized. For GCM, keep the
-    // finalized entry only if encryption succeeded (so getAuthTag() can read it).
-    let should_close = match (alg, &res) {
-        (CipherAlgorithm::Aes256Cbc, _) | (_, Err(_)) => true,
-        (CipherAlgorithm::Aes256Gcm, Ok(_)) => cipher.auth_tag().is_err(),
-    };
-    if should_close {
-        table.close(id);
-    }
+    let res = (|| {
+        let cipher = table.get_mut(id).map_err(NodeOpError::from_cipher)?;
+        let data = cipher.finalize().map_err(NodeOpError::from_cipher)?;
+        let auth_tag = cipher
+            .auth_tag()
+            .ok()
+            .map(|tag| deno_core::ToJsBuffer::from(tag.to_vec()));
+        Ok(CipherFinalDto {
+            data: deno_core::ToJsBuffer::from(data),
+            auth_tag,
+        })
+    })();
+    table.close(id);
     res
 }
 
@@ -2868,10 +2941,11 @@ async fn op_node_timer_wait(state: Rc<RefCell<OpState>>, #[smi] id: u32, delay_m
         (Arc::clone(&entry.cancel), Arc::clone(&entry.cancelled))
     };
 
+    const TIMEOUT_MAX_MS: f64 = 2_147_483_647.0;
     let ms = if !delay_ms.is_finite() || delay_ms <= 0.0 {
         0u64
-    } else if delay_ms >= u64::MAX as f64 {
-        u64::MAX
+    } else if delay_ms >= TIMEOUT_MAX_MS {
+        TIMEOUT_MAX_MS as u64
     } else {
         delay_ms as u64
     };
@@ -2937,6 +3011,7 @@ deno_core::extension!(
         op_node_process_get_exit_code,
         op_node_process_set_exit_code,
         op_node_process_exit,
+        op_node_reject_sab,
         op_node_buffer_encode,
         op_node_buffer_decode,
         op_node_buffer_byte_length,
@@ -3416,6 +3491,7 @@ const ZLIB_EXPORTS: &[FastStaticString] = &[
     ascii_str!("createInflateRaw"),
     ascii_str!("createUnzip"),
     ascii_str!("constants"),
+    ascii_str!("codes"),
 ];
 
 const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
@@ -3453,12 +3529,32 @@ fn build_v8_node_bootstrap() -> String {
     const refOpPromise = Deno.core.refOpPromise;
     const unrefOpPromise = Deno.core.unrefOpPromise;
     const isSab = Deno.core.isSharedArrayBuffer;
+    const fnCallBind = Function.prototype.call.bind(Function.prototype.bind);
+    const taProto = Object.getPrototypeOf(Uint8Array.prototype);
+    const getTaBuffer = fnCallBind(
+        Function.prototype.call,
+        Object.getOwnPropertyDescriptor(taProto, "buffer").get,
+    );
+    const getDvBuffer = fnCallBind(
+        Function.prototype.call,
+        Object.getOwnPropertyDescriptor(DataView.prototype, "buffer").get,
+    );
+    const getBackingBuffer = (v) => {{
+        try {{ return getTaBuffer(v); }} catch {{}}
+        try {{ return getDvBuffer(v); }} catch {{}}
+        return undefined;
+    }};
 
     const rejectSab = (v) => {{
         if (v !== null && v !== undefined && typeof v === "object") {{
-            if (isSab(v) || (ArrayBuffer.isView(v) && isSab(v.buffer))) {{
+            if (isSab(v)) {{
                 throw new TypeError("SharedArrayBuffer-backed inputs are not supported");
             }}
+            const buf = getBackingBuffer(v);
+            if (buf !== undefined && isSab(buf)) {{
+                throw new TypeError("SharedArrayBuffer-backed inputs are not supported");
+            }}
+            ops.op_node_reject_sab(v);
         }}
         return v;
     }};
@@ -3491,9 +3587,9 @@ fn build_v8_node_bootstrap() -> String {
                     }}
                 }}
             }} finally {{
-                if (entry.cancelled) {{
-                    activeTimers.delete(id);
-                }}
+                entry.cancelled = true;
+                activeTimers.delete(id);
+                ops.op_node_timer_cancel(id);
             }}
         }})();
         return id;
@@ -3534,30 +3630,39 @@ fn build_v8_node_bootstrap() -> String {
         const entry = {{ closed: false, hasRef: persistent, promise: null }};
         activeWatchers.set(id, entry);
         (async () => {{
-            while (!entry.closed) {{
-                const p = ops.op_node_fs_watch_poll(id);
-                entry.promise = p;
-                if (!entry.hasRef) {{
-                    unrefOpPromise(p);
-                }}
-                let events;
-                try {{
-                    events = await p;
-                }} catch (err) {{
-                    if (!entry.closed) {{
-                        entry.closed = true;
-                        activeWatchers.delete(id);
-                        onEvent(undefined, undefined, err);
+            try {{
+                while (!entry.closed) {{
+                    const p = ops.op_node_fs_watch_poll(id);
+                    entry.promise = p;
+                    if (!entry.hasRef) {{
+                        unrefOpPromise(p);
                     }}
-                    return;
+                    let events;
+                    try {{
+                        events = await p;
+                    }} catch (err) {{
+                        if (!entry.closed) {{
+                            entry.closed = true;
+                            activeWatchers.delete(id);
+                            ops.op_node_fs_watch_close(id);
+                            onEvent(undefined, undefined, err);
+                        }}
+                        return;
+                    }}
+                    if (events === null || events === undefined || entry.closed) {{
+                        return;
+                    }}
+                    for (let i = 0; i < events.length; i++) {{
+                        if (entry.closed) return;
+                        const ev = events[i];
+                        onEvent(ev.eventType, ev.filename, undefined);
+                    }}
                 }}
-                if (events === null || events === undefined || entry.closed) {{
-                    return;
-                }}
-                for (let i = 0; i < events.length; i++) {{
-                    if (entry.closed) return;
-                    const ev = events[i];
-                    onEvent(ev.eventType, ev.filename, undefined);
+            }} finally {{
+                if (!entry.closed) {{
+                    entry.closed = true;
+                    activeWatchers.delete(id);
+                    ops.op_node_fs_watch_close(id);
                 }}
             }}
         }})();
@@ -3700,10 +3805,12 @@ fn build_v8_node_bootstrap() -> String {
         fsWatchRef,
         fsWatchUnref,
         childSpawnSync: (cmd, args, opts) => ops.op_node_child_spawn_sync(cmd, args, opts, opts?.input),
-        childExecFileAsync: (cmd, args, opts) =>
-            (opts?.input !== undefined && opts?.input !== null)
-                ? ops.op_node_child_exec_file_async(cmd, args, opts, true, rejectSab(opts.input))
-                : ops.op_node_child_exec_file_async(cmd, args, opts, false, new Uint8Array(0)),
+        childExecFileAsync: (cmd, args, opts) => {{
+            const input = opts?.input;
+            return (input !== undefined && input !== null)
+                ? ops.op_node_child_exec_file_async(cmd, args, opts, true, rejectSab(input))
+                : ops.op_node_child_exec_file_async(cmd, args, opts, false, new Uint8Array(0));
+        }},
         cryptoRandomBytes: ops.op_node_crypto_random_bytes,
         cryptoRandomBytesAsync: ops.op_node_crypto_random_bytes_async,
         cryptoRandomUUID: ops.op_node_crypto_random_uuid,

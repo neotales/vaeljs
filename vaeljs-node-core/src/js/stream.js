@@ -39,8 +39,17 @@
                     dest.removeListener("drain", ondrain);
                     dest.removeListener("close", onclose);
                 }
+                const rs = src[kReadableState];
+                if (rs && rs.pipes) {
+                    const idx = rs.pipes.findIndex((p) => p.dest === dest && p.cleanup === cleanup);
+                    if (idx !== -1) rs.pipes.splice(idx, 1);
+                }
             }
 
+            const rs = src[kReadableState];
+            if (rs && rs.pipes) {
+                rs.pipes.push({ dest, cleanup });
+            }
             src.on("data", ondata);
             if (typeof dest.on === "function") {
                 dest.on("drain", ondrain);
@@ -83,9 +92,11 @@
                     stream.emit("error", finalErr);
                 }
                 const emitClose = (rs && rs.emitClose) || (ws && ws.emitClose);
-                if (emitClose !== false) {
+                const alreadyClosed = (rs && rs.closed) || (ws && ws.closed) || stream._closeEmitted;
+                if (emitClose !== false && !alreadyClosed) {
                     if (rs) rs.closed = true;
                     if (ws) ws.closed = true;
+                    stream._closeEmitted = true;
                     stream.emit("close");
                 }
             });
@@ -241,15 +252,25 @@
             }
             if (rs.flowing === true && rs.buffer.length === 0) {
                 this.emit("data", item);
-            } else {
-                rs.buffer.push(item);
-                if (rs.flowing !== true) {
+                const canMore = this.readableLength < rs.highWaterMark;
+                if (canMore && rs.flowing === true && !rs.reading && !rs.ended && !rs.destroyed && !rs.pullScheduled) {
+                    rs.pullScheduled = true;
                     scheduleMicrotask(() => {
-                        if (!rs.destroyed && rs.buffer.length > 0) {
-                            this.emit("readable");
+                        rs.pullScheduled = false;
+                        if (rs.flowing === true && !rs.reading && !rs.ended && !rs.destroyed && this.readableLength < rs.highWaterMark) {
+                            triggerRead(this, rs);
                         }
                     });
                 }
+                return canMore;
+            }
+            rs.buffer.push(item);
+            if (rs.flowing !== true) {
+                scheduleMicrotask(() => {
+                    if (!rs.destroyed && rs.buffer.length > 0) {
+                        this.emit("readable");
+                    }
+                });
             }
             return this.readableLength < rs.highWaterMark;
         }
@@ -349,6 +370,28 @@
         }
 
         unpipe(destination) {
+            const rs = this[kReadableState];
+            const pipes = rs && rs.pipes;
+            if (!pipes || pipes.length === 0) return this;
+            if (destination === undefined) {
+                const all = pipes.splice(0);
+                for (let i = 0; i < all.length; i++) {
+                    all[i].cleanup();
+                    if (typeof all[i].dest.emit === "function") {
+                        all[i].dest.emit("unpipe", this);
+                    }
+                }
+                return this;
+            }
+            for (let i = pipes.length - 1; i >= 0; i--) {
+                if (pipes[i].dest === destination) {
+                    const [entry] = pipes.splice(i, 1);
+                    entry.cleanup();
+                    if (typeof destination.emit === "function") {
+                        destination.emit("unpipe", this);
+                    }
+                }
+            }
             return this;
         }
 
@@ -458,7 +501,7 @@
         }
     }
 
-    function initWritableState(stream, options) {
+    function initWritableState(stream, options, skipSignal = false) {
         const opts = options && typeof options === "object" ? options : {};
         stream._writableState = {
             objectMode: Boolean(opts.objectMode || opts.writableObjectMode),
@@ -722,7 +765,7 @@
             super(options);
             const opts = options && typeof options === "object" ? options : {};
             this.allowHalfOpen = opts.allowHalfOpen !== false;
-            initWritableState(this, opts);
+            initWritableState(this, opts, true);
         }
 
         get writable() { return !this._writableState.destroyed && !this._writableState.ended && !this._writableState.ending; }
@@ -730,7 +773,6 @@
         get writableFinished() { return this._writableState.finished; }
         get writableHighWaterMark() { return this._writableState.highWaterMark; }
         get writableObjectMode() { return this._writableState.objectMode; }
-        get writableLength() { return Writable.prototype.__lookupGetter__ ? 0 : 0; }
         get writableCorked() { return this._writableState.corked; }
 
         _write(chunk, encoding, callback) { callback(); }

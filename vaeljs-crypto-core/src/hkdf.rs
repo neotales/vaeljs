@@ -9,7 +9,7 @@ use std::fmt;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Sha256, Sha384, Sha512};
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::hash::HashAlgorithm;
 
@@ -163,6 +163,7 @@ pub fn hkdf(
         let ctr = [u8::try_from(counter).map_err(|_| HkdfError::new(HkdfErrorCode::Range))?];
         let block = Zeroizing::new(hmac_bytes(alg, &prk, &[&prev, info, &ctr])?);
         okm.extend_from_slice(&block);
+        prev.zeroize();
         *prev = (*block).clone();
     }
 

@@ -153,6 +153,28 @@ pub fn parse_url(input: &str, base: Option<&str>) -> Result<ParsedUrl, NodeCoreE
     Ok(to_parsed_url(&parsed))
 }
 
+fn is_non_file_special_scheme(scheme: &str) -> bool {
+    matches!(scheme, "http" | "https" | "ws" | "wss" | "ftp")
+}
+
+fn can_clear_host(parsed: &Url) -> bool {
+    parsed.port().is_none()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && !is_non_file_special_scheme(parsed.scheme())
+}
+
+fn clear_host(parsed: &mut Url) -> bool {
+    if !can_clear_host(parsed) {
+        return false;
+    }
+    if parsed.scheme() == "file" {
+        parsed.set_host(None).is_ok()
+    } else {
+        parsed.set_host(Some("")).is_ok()
+    }
+}
+
 /// Updates one component on `href` and returns the re-serialized [`ParsedUrl`].
 pub fn update_url(
     href: &str,
@@ -186,12 +208,24 @@ pub fn update_url(
             {
                 let host_part = &value[..colon];
                 let port_part = &value[colon + 1..];
-                if parsed.set_host(Some(host_part)).is_ok() {
+                if host_part.is_empty() {
+                    if clear_host(&mut parsed) {
+                        if port_part.is_empty() {
+                            let _ = parsed.set_port(None);
+                        } else if let Ok(p) = port_part.parse::<u16>() {
+                            let _ = parsed.set_port(Some(p));
+                        }
+                    }
+                } else if parsed.set_host(Some(host_part)).is_ok() {
                     if port_part.is_empty() {
                         let _ = parsed.set_port(None);
                     } else if let Ok(p) = port_part.parse::<u16>() {
                         let _ = parsed.set_port(Some(p));
                     }
+                }
+            } else if value.is_empty() {
+                if clear_host(&mut parsed) {
+                    let _ = parsed.set_port(None);
                 }
             } else {
                 let _ = parsed.set_host(Some(value));
@@ -199,8 +233,11 @@ pub fn update_url(
             }
         }
         UrlComponent::Hostname => {
-            let host_opt = if value.is_empty() { None } else { Some(value) };
-            let _ = parsed.set_host(host_opt);
+            if value.is_empty() {
+                clear_host(&mut parsed);
+            } else {
+                let _ = parsed.set_host(Some(value));
+            }
         }
         UrlComponent::Port => {
             if value.is_empty() {
@@ -477,5 +514,26 @@ mod tests {
                 .code(),
             NodeCoreErrorCode::InvalidUrl
         );
+    }
+
+    #[test]
+    fn empty_host_and_hostname_updates_ignore_ports_credentials_and_special_schemes() {
+        let res = update_url("sc://test:12/", UrlComponent::Host, "").unwrap();
+        assert_eq!(res.href, "sc://test:12/");
+
+        let res_hn = update_url("sc://test:12/", UrlComponent::Hostname, "").unwrap();
+        assert_eq!(res_hn.href, "sc://test:12/");
+
+        let res_auth = update_url("sc://user@test/", UrlComponent::Host, "").unwrap();
+        assert_eq!(res_auth.href, "sc://user@test/");
+
+        let res_http = update_url("http://example.com/", UrlComponent::Host, "").unwrap();
+        assert_eq!(res_http.href, "http://example.com/");
+
+        let res_clear = update_url("sc://test/path", UrlComponent::Host, "").unwrap();
+        assert_eq!(res_clear.href, "sc:///path");
+
+        let res_file = update_url("file://hi/x", UrlComponent::Host, "").unwrap();
+        assert_eq!(res_file.href, "file:///x");
     }
 }

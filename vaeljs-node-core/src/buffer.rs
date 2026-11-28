@@ -17,6 +17,9 @@ use crate::error::NodeCoreError;
 /// Maximum input byte length accepted by [`decode`] (`16 MiB`).
 pub const MAX_DECODE_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum input byte length accepted by [`try_encode`] (`64 MiB`).
+pub const MAX_ENCODE_INPUT_BYTES: usize = 64 * 1024 * 1024;
+
 const BASE64_LENIENT_PAD: GeneralPurpose = GeneralPurpose::new(
     &alphabet::STANDARD,
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
@@ -99,7 +102,8 @@ pub fn encode(bytes: &[u8], enc: Encoding) -> String {
     match enc {
         Encoding::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
         Encoding::Hex => {
-            let mut out = String::with_capacity(bytes.len() * 2);
+            let cap = bytes.len().min(MAX_ENCODE_INPUT_BYTES).saturating_mul(2);
+            let mut out = String::with_capacity(cap);
             for &b in bytes {
                 let _ = write!(out, "{b:02x}");
             }
@@ -127,6 +131,18 @@ pub fn encode(bytes: &[u8], enc: Encoding) -> String {
             String::from_utf16_lossy(&units)
         }
     }
+}
+
+/// Encodes `bytes` into text according to `enc`, failing closed if `bytes.len()`
+/// exceeds [`MAX_ENCODE_INPUT_BYTES`] (`64 MiB`).
+pub fn try_encode(bytes: &[u8], enc: Encoding) -> Result<String, NodeCoreError> {
+    if bytes.len() > MAX_ENCODE_INPUT_BYTES {
+        return Err(NodeCoreError::InputTooLarge {
+            limit: MAX_ENCODE_INPUT_BYTES,
+            actual: Some(bytes.len()),
+        });
+    }
+    Ok(encode(bytes, enc))
 }
 
 /// Decodes `input` into raw bytes according to `enc`.

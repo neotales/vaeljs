@@ -575,8 +575,8 @@ assert.strictEqual(
     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
 );
 
-// CipherTable cap at 1024 (4 ciphers opened above remain in table until runtime drop)
-let openedCiphers = 4;
+// CipherTable cap at 1024 (finalized ciphers above already released their slots)
+let openedCiphers = 0;
 let cipherCapErr;
 try {{
     for (let i = 0; i < 1100; i++) {{
@@ -594,4 +594,113 @@ assert.strictEqual(cipherCapErr.code, "VAEL_CRYPTO_TOO_MANY_OBJECTS");
 
     run(&script).expect("shipped upgrades and caps");
     assert!(fs::metadata(tmp.path()).is_ok());
+}
+
+#[test]
+fn lite_tier1_security_and_compat_regressions() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let root = serde_json::to_string(&tmp.path().display().to_string()).expect("json");
+    let script = format!(
+        r#"
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import events from "node:events";
+import fs from "node:fs";
+import path from "node:path";
+import {{ Buffer, isAscii, isUtf8 }} from "node:buffer";
+import {{ TextEncoder }} from "node:util";
+import zlib, {{ codes as zlibCodes }} from "node:zlib";
+
+// 1. Spoofed `.buffer` getter on SharedArrayBuffer-backed TypedArray & DataView must reject on Lite!
+const sab = new SharedArrayBuffer(32);
+const spoofedU8 = new Uint8Array(sab);
+Object.defineProperty(spoofedU8, "buffer", {{ value: new ArrayBuffer(0), configurable: true }});
+assert.throws(() => Buffer.prototype.toString.call(spoofedU8, "hex"), TypeError);
+assert.throws(() => isUtf8(spoofedU8), TypeError);
+assert.throws(() => isAscii(spoofedU8), TypeError);
+assert.throws(() => crypto.scryptSync(spoofedU8, "salt", 16), TypeError);
+assert.throws(() => crypto.hkdfSync("sha256", spoofedU8, "salt", "info", 16), TypeError);
+assert.throws(() => zlib.gzipSync(spoofedU8), TypeError);
+assert.throws(() => zlib.crc32(spoofedU8), TypeError);
+
+const root = {root};
+const tmpFd = fs.openSync(path.join(root, "sab.bin"), "w+");
+try {{
+    assert.throws(() => fs.writeSync(tmpFd, spoofedU8), TypeError);
+}} finally {{
+    fs.closeSync(tmpFd);
+}}
+
+const spoofedDv = new DataView(sab);
+Object.defineProperty(spoofedDv, "buffer", {{ value: new ArrayBuffer(0), configurable: true }});
+assert.throws(() => crypto.createHash("sha256").update(spoofedDv), TypeError);
+
+// 2. 1,100 sequential AES-CBC & AES-GCM encrypt/decrypt ops without hitting CipherTable cap
+const k256 = crypto.randomBytes(32);
+const iv12 = crypto.randomBytes(12);
+const iv16 = crypto.randomBytes(16);
+for (let i = 0; i < 1100; i++) {{
+    const c = crypto.createCipheriv("aes-256-cbc", k256, iv16);
+    const ct = Buffer.concat([c.update("msg"), c.final()]);
+    const d = crypto.createDecipheriv("aes-256-cbc", k256, iv16);
+    assert.strictEqual(Buffer.concat([d.update(ct), d.final()]).toString("utf8"), "msg");
+
+    const gc = crypto.createCipheriv("aes-256-gcm", k256, iv12);
+    const gct = Buffer.concat([gc.update("gcm"), gc.final()]);
+    const tag = gc.getAuthTag();
+    const gd = crypto.createDecipheriv("aes-256-gcm", k256, iv12);
+    gd.setAuthTag(tag);
+    assert.strictEqual(Buffer.concat([gd.update(gct), gd.final()]).toString("utf8"), "gcm");
+}}
+
+// 3. WebCrypto AES-GCM 128/192/256 + disallowed key.usages enforcement + 1,100 sequential ops
+for (const bits of [128, 192, 256]) {{
+    const wcKey = await crypto.webcrypto.subtle.generateKey(
+        {{ name: "AES-GCM", length: bits }},
+        false,
+        ["encrypt", "decrypt"],
+    );
+    const pt = new TextEncoder().encode(`aes-${{bits}}`);
+    const ct = await crypto.webcrypto.subtle.encrypt({{ name: "AES-GCM", iv: iv12 }}, wcKey, pt);
+    const dec = await crypto.webcrypto.subtle.decrypt({{ name: "AES-GCM", iv: iv12 }}, wcKey, ct);
+    assert.deepStrictEqual(new Uint8Array(dec), pt);
+}}
+const encryptOnlyKey = await crypto.webcrypto.subtle.generateKey(
+    {{ name: "AES-GCM", length: 256 }},
+    false,
+    ["encrypt"],
+);
+const sampleCt = await crypto.webcrypto.subtle.encrypt(
+    {{ name: "AES-GCM", iv: iv12 }},
+    encryptOnlyKey,
+    new TextEncoder().encode("only"),
+);
+await assert.rejects(() =>
+    crypto.webcrypto.subtle.decrypt({{ name: "AES-GCM", iv: iv12 }}, encryptOnlyKey, sampleCt),
+);
+
+const loopKey = await crypto.webcrypto.subtle.importKey(
+    "raw",
+    k256,
+    {{ name: "AES-GCM", length: 256 }},
+    false,
+    ["encrypt", "decrypt"],
+);
+for (let i = 0; i < 1100; i++) {{
+    const c = await crypto.webcrypto.subtle.encrypt(
+        {{ name: "AES-GCM", iv: iv12 }},
+        loopKey,
+        new TextEncoder().encode("x"),
+    );
+    const p = await crypto.webcrypto.subtle.decrypt({{ name: "AES-GCM", iv: iv12 }}, loopKey, c);
+    assert.strictEqual(p.byteLength, 1);
+}}
+
+// 4. events.errorMonitor & node:zlib {{ codes }}
+assert.strictEqual(events.errorMonitor, Symbol.for("nodejs.errorMonitor"));
+assert.strictEqual(zlibCodes.Z_OK, 0);
+"#
+    );
+
+    run(&script).expect("Lite security and compat regressions");
 }

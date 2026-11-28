@@ -1355,9 +1355,9 @@
         if (obj === null || typeof obj !== "object") {
             throw new TypeError("The \"pathObject\" argument must be of type object");
         }
-        const out = {};
+        const out = objectCreate(null);
         for (const key of ["root", "dir", "base", "ext", "name"]) {
-            const val = obj[key];
+            const val = ownOpt(obj, key);
             if (val !== undefined) {
                 if (typeof val !== "string") {
                     throw new TypeError(`pathObject.${key} must be a string`);
@@ -1977,34 +1977,147 @@
         COPYFILE_FICLONE_FORCE: 4,
     });
 
-    function cpSyncWithFilter(src, dest, nativeOpts, filter) {
+    const MAX_CP_DEPTH = 64;
+    const MAX_CP_ENTRIES = 100000;
+    const MAX_FS_READ_BYTES = 64 * 1024 * 1024;
+
+    function validateCpStep(state, depth) {
+        if (depth > MAX_CP_DEPTH) {
+            throw makeNodeError(makeError, "ERR_FS_CP_EINVAL", "cp exceeded maximum directory depth");
+        }
+        state.entries += 1;
+        if (state.entries > MAX_CP_ENTRIES) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `cp exceeded maximum entry count (${MAX_CP_ENTRIES})`);
+        }
+    }
+
+    function isSameOrDescendantPath(srcCanon, destResolved) {
+        const isWin = osMeta.platform === "win32";
+        const s = isWin ? srcCanon.toLowerCase() : srcCanon;
+        const d = isWin ? destResolved.toLowerCase() : destResolved;
+        if (d === s) return true;
+        const prefix = s.endsWith(pathMod.sep) ? s : s + pathMod.sep;
+        return d.startsWith(prefix);
+    }
+
+    function assertCpCopyableType(st) {
+        if (!st.isFile && !st.isDirectory && !st.isSymbolicLink) {
+            throw makeNodeError(makeError, "EINVAL", "cp only supports regular files, directories, and symbolic links");
+        }
+    }
+
+    function lstatMaybeSync(p) {
+        try {
+            return host.fsStatSync(p, false);
+        } catch (err) {
+            if (err && err.code === "ENOENT") return null;
+            throw err;
+        }
+    }
+
+    function resolveCpDescendantSync(p) {
+        let probe = pathMod.resolve(p);
+        const tail = [];
+        while (true) {
+            if (lstatMaybeSync(probe) !== null) {
+                let resolved = host.fsRealpathSync(probe);
+                for (let i = tail.length - 1; i >= 0; i--) {
+                    resolved = pathMod.join(resolved, tail[i]);
+                }
+                return resolved;
+            }
+            const parent = pathMod.dirname(probe);
+            if (parent === probe) return probe;
+            tail.push(pathMod.basename(probe));
+            probe = parent;
+        }
+    }
+
+    function checkCpPreflightSync(src, dest, nativeOpts) {
+        const st = nativeOpts.dereference ? host.fsStatSync(src, true) : host.fsStatSync(src, false);
+        if (st.isDirectory) {
+            if (!nativeOpts.recursive) {
+                throw makeNodeError(makeError, "EISDIR", `Cannot copy directory without recursive: true: ${src}`);
+            }
+            const srcCanon = host.fsRealpathSync(src);
+            const destResolved = resolveCpDescendantSync(dest);
+            if (isSameOrDescendantPath(srcCanon, destResolved)) {
+                throw makeNodeError(makeError, "ERR_FS_CP_EINVAL", "cannot copy a directory into itself or its own descendant");
+            }
+        } else {
+            const destMeta = lstatMaybeSync(dest);
+            if (destMeta !== null && !destMeta.isSymbolicLink) {
+                const srcCanon = host.fsRealpathSync(src);
+                const destCanon = host.fsRealpathSync(dest);
+                if (srcCanon === destCanon) {
+                    throw makeNodeError(makeError, "ERR_FS_CP_EINVAL", "cannot copy an entry onto itself");
+                }
+            }
+        }
+    }
+
+    function cpSyncWithFilter(src, dest, nativeOpts, filter, state, depth) {
+        validateCpStep(state, depth);
         if (!filter(src, dest)) return;
         const st = nativeOpts.dereference ? host.fsStatSync(src, true) : host.fsStatSync(src, false);
         if (st.isDirectory) {
             if (!nativeOpts.recursive) {
                 throw makeNodeError(makeError, "EISDIR", `Cannot copy directory without recursive: true: ${src}`);
             }
-            host.fsMkdirSync(dest, true);
-            const entries = host.fsReaddirSync(src);
-            for (let i = 0; i < entries.length; i++) {
-                const name = entries[i].name;
-                cpSyncWithFilter(pathMod.join(src, name), pathMod.join(dest, name), nativeOpts, filter);
+            let canonDir = null;
+            if (nativeOpts.dereference) {
+                canonDir = host.fsRealpathSync(src);
+                if (state.activeDirs.has(canonDir)) {
+                    throw makeNodeError(makeError, "ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY", `cp detected directory symlink cycle: ${src}`);
+                }
+                state.activeDirs.add(canonDir);
+            }
+            try {
+                const destMeta = lstatMaybeSync(dest);
+                if (destMeta !== null) {
+                    if (!destMeta.isDirectory) {
+                        if (!nativeOpts.force) {
+                            if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", `Destination exists: ${dest}`);
+                            return;
+                        }
+                        host.fsUnlinkSync(dest);
+                        host.fsMkdirSync(dest, false);
+                    }
+                } else {
+                    host.fsMkdirSync(dest, true);
+                }
+                const entries = host.fsReaddirSync(src);
+                for (let i = 0; i < entries.length; i++) {
+                    const name = entries[i].name;
+                    cpSyncWithFilter(pathMod.join(src, name), pathMod.join(dest, name), nativeOpts, filter, state, depth + 1);
+                }
+            } finally {
+                if (canonDir !== null) state.activeDirs.delete(canonDir);
             }
             return;
         }
         if (st.isSymbolicLink && !nativeOpts.dereference) {
             const target = host.fsReadlinkSync(src);
-            if (host.fsExistsSync(dest)) {
+            const destMeta = lstatMaybeSync(dest);
+            if (destMeta !== null) {
                 if (!nativeOpts.force) {
                     if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", `Destination exists: ${dest}`);
                     return;
                 }
                 host.fsUnlinkSync(dest);
             }
-            host.fsSymlinkSync(target, dest, undefined);
+            let symType = "file";
+            try {
+                if (host.fsStatSync(src, true).isDirectory) symType = "dir";
+            } catch {
+                symType = "file";
+            }
+            host.fsSymlinkSync(target, dest, symType);
             return;
         }
-        if (!nativeOpts.force && host.fsExistsSync(dest)) {
+        assertCpCopyableType(st);
+        const destMeta = lstatMaybeSync(dest);
+        if (!nativeOpts.force && destMeta !== null) {
             if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", `Destination exists: ${dest}`);
             return;
         }
@@ -2112,7 +2225,8 @@
             const destPath = toFsPath(dest);
             const { nativeOpts, filter } = normalizeCpOptions(options);
             if (filter !== null) {
-                cpSyncWithFilter(srcPath, destPath, nativeOpts, filter);
+                checkCpPreflightSync(srcPath, destPath, nativeOpts);
+                cpSyncWithFilter(srcPath, destPath, nativeOpts, filter, { entries: 0, activeDirs: new Set() }, 0);
             } else {
                 host.fsCpSync(srcPath, destPath, nativeOpts);
             }
@@ -2156,6 +2270,13 @@
                 while (true) {
                     const n = await host.fsReadAsync(this._fd, chunkBuf, null);
                     if (n === 0) break;
+                    if (total + n > MAX_FS_READ_BYTES) {
+                        throw makeNodeError(
+                            makeRangeError,
+                            "ERR_OUT_OF_RANGE",
+                            `File size exceeds maximum read limit (${MAX_FS_READ_BYTES} bytes)`,
+                        );
+                    }
                     const copy = chunkBuf.slice(0, n);
                     chunks.push(copy);
                     total += n;
@@ -2216,34 +2337,118 @@
             }
         }
 
-        async function cpAsyncWithFilter(src, dest, nativeOpts, filter) {
+        async function lstatMaybeAsync(p) {
+            try {
+                return await host.fsStatAsync(p, false);
+            } catch (err) {
+                if (err && err.code === "ENOENT") return null;
+                throw err;
+            }
+        }
+
+        async function resolveCpDescendantAsync(p) {
+            let probe = pathMod.resolve(p);
+            const tail = [];
+            while (true) {
+                if ((await lstatMaybeAsync(probe)) !== null) {
+                    let resolved = await host.fsRealpathAsync(probe);
+                    for (let i = tail.length - 1; i >= 0; i--) {
+                        resolved = pathMod.join(resolved, tail[i]);
+                    }
+                    return resolved;
+                }
+                const parent = pathMod.dirname(probe);
+                if (parent === probe) return probe;
+                tail.push(pathMod.basename(probe));
+                probe = parent;
+            }
+        }
+
+        async function checkCpPreflightAsync(src, dest, nativeOpts) {
+            const st = nativeOpts.dereference ? await host.fsStatAsync(src, true) : await host.fsStatAsync(src, false);
+            if (st.isDirectory) {
+                if (!nativeOpts.recursive) {
+                    throw makeNodeError(makeError, "EISDIR", `Cannot copy directory without recursive: true: ${src}`);
+                }
+                const srcCanon = await host.fsRealpathAsync(src);
+                const destResolved = await resolveCpDescendantAsync(dest);
+                if (isSameOrDescendantPath(srcCanon, destResolved)) {
+                    throw makeNodeError(makeError, "ERR_FS_CP_EINVAL", "cannot copy a directory into itself or its own descendant");
+                }
+            } else {
+                const destMeta = await lstatMaybeAsync(dest);
+                if (destMeta !== null && !destMeta.isSymbolicLink) {
+                    const srcCanon = await host.fsRealpathAsync(src);
+                    const destCanon = await host.fsRealpathAsync(dest);
+                    if (srcCanon === destCanon) {
+                        throw makeNodeError(makeError, "ERR_FS_CP_EINVAL", "cannot copy an entry onto itself");
+                    }
+                }
+            }
+        }
+
+        async function cpAsyncWithFilter(src, dest, nativeOpts, filter, state, depth) {
+            validateCpStep(state, depth);
             if (!(await filter(src, dest))) return;
             const st = nativeOpts.dereference ? await host.fsStatAsync(src, true) : await host.fsStatAsync(src, false);
             if (st.isDirectory) {
                 if (!nativeOpts.recursive) {
                     throw makeNodeError(makeError, "EISDIR", `Cannot copy directory without recursive: true: ${src}`);
                 }
-                await host.fsMkdirAsync(dest, true);
-                const entries = await host.fsReaddirAsync(src);
-                for (let i = 0; i < entries.length; i++) {
-                    const name = entries[i].name;
-                    await cpAsyncWithFilter(pathMod.join(src, name), pathMod.join(dest, name), nativeOpts, filter);
+                let canonDir = null;
+                if (nativeOpts.dereference) {
+                    canonDir = await host.fsRealpathAsync(src);
+                    if (state.activeDirs.has(canonDir)) {
+                        throw makeNodeError(makeError, "ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY", `cp detected directory symlink cycle: ${src}`);
+                    }
+                    state.activeDirs.add(canonDir);
+                }
+                try {
+                    const destMeta = await lstatMaybeAsync(dest);
+                    if (destMeta !== null) {
+                        if (!destMeta.isDirectory) {
+                            if (!nativeOpts.force) {
+                                if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", `Destination exists: ${dest}`);
+                                return;
+                            }
+                            await host.fsUnlinkAsync(dest);
+                            await host.fsMkdirAsync(dest, false);
+                        }
+                    } else {
+                        await host.fsMkdirAsync(dest, true);
+                    }
+                    const entries = await host.fsReaddirAsync(src);
+                    for (let i = 0; i < entries.length; i++) {
+                        const name = entries[i].name;
+                        await cpAsyncWithFilter(pathMod.join(src, name), pathMod.join(dest, name), nativeOpts, filter, state, depth + 1);
+                    }
+                } finally {
+                    if (canonDir !== null) state.activeDirs.delete(canonDir);
                 }
                 return;
             }
             if (st.isSymbolicLink && !nativeOpts.dereference) {
                 const target = await host.fsReadlinkAsync(src);
-                if (host.fsExistsSync(dest)) {
+                const destMeta = await lstatMaybeAsync(dest);
+                if (destMeta !== null) {
                     if (!nativeOpts.force) {
                         if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", `Destination exists: ${dest}`);
                         return;
                     }
                     await host.fsUnlinkAsync(dest);
                 }
-                await host.fsSymlinkAsync(target, dest, undefined);
+                let symType = "file";
+                try {
+                    if ((await host.fsStatAsync(src, true)).isDirectory) symType = "dir";
+                } catch {
+                    symType = "file";
+                }
+                await host.fsSymlinkAsync(target, dest, symType);
                 return;
             }
-            if (!nativeOpts.force && host.fsExistsSync(dest)) {
+            assertCpCopyableType(st);
+            const destMeta = await lstatMaybeAsync(dest);
+            if (!nativeOpts.force && destMeta !== null) {
                 if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", `Destination exists: ${dest}`);
                 return;
             }
@@ -2348,7 +2553,8 @@
                 const destPath = toFsPath(dest);
                 const { nativeOpts, filter } = normalizeCpOptions(options);
                 if (filter !== null) {
-                    await cpAsyncWithFilter(srcPath, destPath, nativeOpts, filter);
+                    await checkCpPreflightAsync(srcPath, destPath, nativeOpts);
+                    await cpAsyncWithFilter(srcPath, destPath, nativeOpts, filter, { entries: 0, activeDirs: new Set() }, 0);
                 } else {
                     await host.fsCpAsync(srcPath, destPath, nativeOpts);
                 }
@@ -2456,6 +2662,8 @@
                     super({
                         highWaterMark: ownOpt(opts, "highWaterMark") ?? 65536,
                         encoding: ownOpt(opts, "encoding") ?? null,
+                        autoDestroy: ownOpt(opts, "autoClose") !== false,
+                        emitClose: ownOpt(opts, "emitClose") !== false,
                     });
                     this.path = path;
                     this.bytesRead = 0;
@@ -2470,20 +2678,33 @@
                     this._ownsFd = this._fd === null;
                     this.pending = this._fd === null;
                     this._closed = false;
+                    this._closeEmitted = false;
                     if (this._fd === null) {
                         host.fsOpenAsync(toFsPath(path), parseOpenFlagsArg(this._flags), parseModeArg(this._mode, 0o666))
                             .then((fd) => {
+                                if (this._closed || this.destroyed) {
+                                    this.pending = false;
+                                    return host.fsCloseAsync(fd).catch(() => {});
+                                }
                                 this._fd = fd;
                                 this.pending = false;
                                 this.emit("open", fd);
                                 this.emit("ready");
-                                if (this._reading) this._doRead(this._readSize || 65536);
+                                if (this._reading) {
+                                    this._reading = false;
+                                    this._doRead(this._readSize || 65536);
+                                }
                             })
-                            .catch((err) => this.destroy(err));
+                            .catch((err) => {
+                                this.pending = false;
+                                this.destroy(err);
+                            });
                     } else {
                         scheduleMicrotask(() => {
-                            this.emit("open", this._fd);
-                            this.emit("ready");
+                            if (!this._closed && !this.destroyed) {
+                                this.emit("open", this._fd);
+                                this.emit("ready");
+                            }
                         });
                     }
                 }
@@ -2497,14 +2718,13 @@
                     this._doRead(size);
                 }
                 _doRead(size) {
-                    if (this._closed || this._fd === null) return;
+                    if (this._closed || this.destroyed || this._fd === null) return;
                     let toRead = size;
                     if (this._end !== Infinity) {
                         const curPos = this._pos ?? 0;
                         const remaining = this._end - curPos + 1;
                         if (remaining <= 0) {
                             this.push(null);
-                            if (this._autoClose) this.close();
                             return;
                         }
                         if (toRead > remaining) toRead = remaining;
@@ -2512,9 +2732,9 @@
                     const buf = Buffer.allocUnsafe(toRead);
                     host.fsReadAsync(this._fd, buf, this._pos)
                         .then((n) => {
+                            if (this._closed || this.destroyed) return;
                             if (n === 0) {
                                 this.push(null);
-                                if (this._autoClose) this.close();
                                 return;
                             }
                             this.bytesRead += n;
@@ -2530,7 +2750,10 @@
                     }
                     this._closed = true;
                     const finish = (err) => {
-                        if (this._emitClose) this.emit("close");
+                        if (this._emitClose && !this._closeEmitted) {
+                            this._closeEmitted = true;
+                            this.emit("close");
+                        }
                         if (typeof cb === "function") cb(err ?? null);
                     };
                     if (this._fd !== null && this._ownsFd) {
@@ -2562,6 +2785,8 @@
                     super({
                         highWaterMark: ownOpt(opts, "highWaterMark") ?? 16384,
                         defaultEncoding: ownOpt(opts, "encoding") ?? "utf8",
+                        autoDestroy: ownOpt(opts, "autoClose") !== false,
+                        emitClose: ownOpt(opts, "emitClose") !== false,
                     });
                     this.path = path;
                     this.bytesWritten = 0;
@@ -2575,20 +2800,37 @@
                     this._ownsFd = this._fd === null;
                     this.pending = this._fd === null;
                     this._closed = false;
+                    this._closeEmitted = false;
+                    this._openError = null;
                     this._openPromise = this._fd === null
                         ? host.fsOpenAsync(toFsPath(path), parseOpenFlagsArg(this._flags), parseModeArg(this._mode, 0o666))
                             .then((fd) => {
+                                if (this._closed || this.destroyed) {
+                                    this.pending = false;
+                                    if (this._ownsFd) {
+                                        return host.fsCloseAsync(fd).catch(() => {}).then(() => null);
+                                    }
+                                    return null;
+                                }
                                 this._fd = fd;
                                 this.pending = false;
                                 this.emit("open", fd);
                                 this.emit("ready");
                                 return fd;
                             })
+                            .catch((err) => {
+                                this.pending = false;
+                                this._openError = err;
+                                this.destroy(err);
+                                return null;
+                            })
                         : Promise.resolve(this._fd);
                     if (this._fd !== null) {
                         scheduleMicrotask(() => {
-                            this.emit("open", this._fd);
-                            this.emit("ready");
+                            if (!this._closed && !this.destroyed) {
+                                this.emit("open", this._fd);
+                                this.emit("ready");
+                            }
                         });
                     }
                 }
@@ -2596,6 +2838,10 @@
                     const bytes = toBytes(chunk, encoding);
                     this._openPromise
                         .then(async (fd) => {
+                            if (fd === null || this._closed || this.destroyed) {
+                                callback(this._openError || null);
+                                return;
+                            }
                             let off = 0;
                             while (off < bytes.length) {
                                 const n = await host.fsWriteAsync(fd, typedArraySubarray(bytes, off), this._pos);
@@ -2611,10 +2857,11 @@
                 _final(callback) {
                     this._openPromise
                         .then(async (fd) => {
-                            if (this._flush) await host.fsFsyncAsync(fd);
-                            if (this._autoClose) {
-                                await new Promise((resolve, reject) => this.close((err) => (err ? reject(err) : resolve())));
+                            if (fd === null) {
+                                callback(this._openError || null);
+                                return;
                             }
+                            if (this._flush && !this._closed) await host.fsFsyncAsync(fd);
                             callback(null);
                         })
                         .catch((err) => callback(err));
@@ -2626,7 +2873,10 @@
                     }
                     this._closed = true;
                     const finish = (err) => {
-                        if (this._emitClose) this.emit("close");
+                        if (this._emitClose && !this._closeEmitted) {
+                            this._closeEmitted = true;
+                            this.emit("close");
+                        }
                         if (typeof cb === "function") cb(err ?? null);
                     };
                     if (this._fd !== null && this._ownsFd) {
@@ -2789,6 +3039,7 @@
             }
             this._isEncrypt = isEncrypt;
             this._finalized = false;
+            this._authTag = null;
             this._handle = host.cryptoCipherCreate(isEncrypt, alg, keyBytes, ivBytes, true);
         }
         update(data, inputEncoding, outputEncoding) {
@@ -2806,8 +3057,14 @@
             if (this._finalized) {
                 throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_STATE", "Cipher already finalized");
             }
-            this._finalized = true;
-            const bytes = host.cryptoCipherFinal(this._handle);
+            let res;
+            try {
+                res = host.cryptoCipherFinal(this._handle);
+            } finally {
+                this._finalized = true;
+            }
+            const bytes = res && res.data !== undefined ? res.data : res;
+            this._authTag = res && res.authTag ? res.authTag : null;
             if (outputEncoding !== undefined && outputEncoding !== null && outputEncoding !== "buffer") {
                 return host.bufferEncode(bytes, normalizeEncoding(outputEncoding));
             }
@@ -2828,7 +3085,10 @@
             super(true, algorithm, key, iv, options);
         }
         getAuthTag() {
-            return toBuffer(host.cryptoCipherAuthTag(this._handle));
+            if (!this._finalized || this._authTag === null) {
+                throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_STATE", "Unable to get auth tag");
+            }
+            return toBuffer(this._authTag.slice());
         }
     }
 
@@ -3063,6 +3323,31 @@
         }
     }
 
+    function assertKeyUsage(key, usage) {
+        if (!key || !webCryptoKeys.has(key)) {
+            throw makeNodeError(makeError, "InvalidAccessError", "Invalid CryptoKey");
+        }
+        if (!key.usages.includes(usage)) {
+            throw makeNodeError(makeError, "InvalidAccessError", `CryptoKey does not support usage: ${usage}`);
+        }
+    }
+
+    function aesCipherName(mode, rawKey) {
+        const bits = rawKey.byteLength * 8;
+        if (bits !== 128 && bits !== 192 && bits !== 256) {
+            throw makeNodeError(makeError, "DataError", `Invalid AES key length: ${bits} bits`);
+        }
+        return `aes-${bits}-${mode}`;
+    }
+
+    function validateAesLengthBits(algorithm) {
+        const len = typeof algorithm === "object" && algorithm !== null ? ownOpt(algorithm, "length") : undefined;
+        if (len !== 128 && len !== 192 && len !== 256) {
+            throw makeNodeError(makeError, "OperationError", "AES key length must be 128, 192, or 256 bits");
+        }
+        return len;
+    }
+
     const webcryptoMod = Object.freeze({
         randomUUID: randomUUIDFn,
         getRandomValues(typedArray) {
@@ -3095,6 +3380,12 @@
                 }
                 const algName = normalizeWebAlgName(algorithm);
                 const raw = toBytes(keyData, "utf8").slice();
+                if (algName === "AES-GCM" || algName === "AES-CBC") {
+                    const bits = raw.byteLength * 8;
+                    if (bits !== 128 && bits !== 192 && bits !== 256) {
+                        throw makeNodeError(makeError, "DataError", `Invalid AES key length: ${bits} bits`);
+                    }
+                }
                 const meta = typeof algorithm === "string" ? { name: algName } : { ...algorithm, name: algName };
                 const key = new CryptoKey("secret", Boolean(extractable), meta, Array.from(keyUsages));
                 webCryptoKeys.set(key, raw);
@@ -3112,8 +3403,13 @@
             async generateKey(algorithm, extractable, keyUsages) {
                 const algName = normalizeWebAlgName(algorithm);
                 let byteLen = 32;
-                if (typeof algorithm === "object" && typeof algorithm.length === "number") {
-                    byteLen = Math.ceil(algorithm.length / 8);
+                if (algName === "AES-GCM" || algName === "AES-CBC") {
+                    byteLen = validateAesLengthBits(algorithm) / 8;
+                } else if (typeof algorithm === "object" && algorithm !== null && typeof algorithm.length === "number") {
+                    if (!numberIsInteger(algorithm.length) || algorithm.length <= 0 || (algorithm.length % 8) !== 0) {
+                        throw makeNodeError(makeError, "OperationError", "Invalid key length");
+                    }
+                    byteLen = algorithm.length / 8;
                 }
                 const raw = host.cryptoRandomBytes(byteLen);
                 const meta = typeof algorithm === "string" ? { name: algName } : { ...algorithm, name: algName };
@@ -3123,7 +3419,8 @@
             },
             async sign(algorithm, key, data) {
                 const algName = normalizeWebAlgName(algorithm);
-                if (algName !== "HMAC" || !webCryptoKeys.has(key)) {
+                assertKeyUsage(key, "sign");
+                if (algName !== "HMAC") {
                     throw makeNodeError(makeError, "NotSupportedError", `Unsupported sign algorithm: ${algName}`);
                 }
                 const hashAlg = normalizeWebHashName(key.algorithm.hash);
@@ -3131,19 +3428,25 @@
                 return toArrayBufferCopy(mac);
             },
             async verify(algorithm, key, signature, data) {
-                const expected = new makeUint8Array(await this.sign(algorithm, key, data));
+                const algName = normalizeWebAlgName(algorithm);
+                assertKeyUsage(key, "verify");
+                if (algName !== "HMAC") {
+                    throw makeNodeError(makeError, "NotSupportedError", `Unsupported verify algorithm: ${algName}`);
+                }
+                const hashAlg = normalizeWebHashName(key.algorithm.hash);
+                const expected = createHmacFn(hashAlg, webCryptoKeys.get(key)).update(toBytes(data, "utf8")).digest();
                 const actual = toBytes(signature, "utf8");
                 if (expected.length !== actual.length) return false;
                 return host.cryptoTimingSafeEqual(expected, actual);
             },
             async encrypt(algorithm, key, data) {
                 const algName = normalizeWebAlgName(algorithm);
-                if (!webCryptoKeys.has(key)) throw makeNodeError(makeError, "InvalidAccessError", "Invalid key");
+                assertKeyUsage(key, "encrypt");
                 const rawKey = webCryptoKeys.get(key);
                 const iv = toBytes(algorithm.iv, "utf8");
                 const pt = toBytes(data, "utf8");
                 if (algName === "AES-GCM") {
-                    const c = new Cipher("aes-256-gcm", rawKey, iv);
+                    const c = new Cipher(aesCipherName("gcm", rawKey), rawKey, iv);
                     if (algorithm.additionalData !== undefined) c.setAAD(algorithm.additionalData);
                     c.update(pt);
                     const ct = c.final();
@@ -3154,7 +3457,7 @@
                     return toArrayBufferCopy(combined);
                 }
                 if (algName === "AES-CBC") {
-                    const c = new Cipher("aes-256-cbc", rawKey, iv);
+                    const c = new Cipher(aesCipherName("cbc", rawKey), rawKey, iv);
                     c.update(pt);
                     return toArrayBufferCopy(c.final());
                 }
@@ -3162,7 +3465,7 @@
             },
             async decrypt(algorithm, key, data) {
                 const algName = normalizeWebAlgName(algorithm);
-                if (!webCryptoKeys.has(key)) throw makeNodeError(makeError, "InvalidAccessError", "Invalid key");
+                assertKeyUsage(key, "decrypt");
                 const rawKey = webCryptoKeys.get(key);
                 const iv = toBytes(algorithm.iv, "utf8");
                 const ctAll = toBytes(data, "utf8");
@@ -3171,14 +3474,14 @@
                     if (ctAll.length < tagBytes) throw makeNodeError(makeError, "OperationError", "Ciphertext too short");
                     const ct = typedArraySubarray(ctAll, 0, ctAll.length - tagBytes);
                     const tag = typedArraySubarray(ctAll, ctAll.length - tagBytes);
-                    const d = new Decipher("aes-256-gcm", rawKey, iv);
+                    const d = new Decipher(aesCipherName("gcm", rawKey), rawKey, iv);
                     if (algorithm.additionalData !== undefined) d.setAAD(algorithm.additionalData);
                     d.setAuthTag(tag);
                     d.update(ct);
                     return toArrayBufferCopy(d.final());
                 }
                 if (algName === "AES-CBC") {
-                    const d = new Decipher("aes-256-cbc", rawKey, iv);
+                    const d = new Decipher(aesCipherName("cbc", rawKey), rawKey, iv);
                     d.update(ctAll);
                     return toArrayBufferCopy(d.final());
                 }
@@ -3186,7 +3489,7 @@
             },
             async deriveBits(algorithm, baseKey, length) {
                 const algName = normalizeWebAlgName(algorithm);
-                if (!webCryptoKeys.has(baseKey)) throw makeNodeError(makeError, "InvalidAccessError", "Invalid key");
+                assertKeyUsage(baseKey, "deriveBits");
                 const keylen = Math.floor(length / 8);
                 if (algName === "HKDF") {
                     return hkdfSyncFn(
@@ -3210,10 +3513,34 @@
                 throw makeNodeError(makeError, "NotSupportedError", `Unsupported deriveBits algorithm: ${algName}`);
             },
             async deriveKey(algorithm, baseKey, derivedKeyType, extractable, keyUsages) {
-                const bitsLen = typeof derivedKeyType === "object" && typeof derivedKeyType.length === "number"
-                    ? derivedKeyType.length
-                    : 256;
-                const bits = await this.deriveBits(algorithm, baseKey, bitsLen);
+                assertKeyUsage(baseKey, "deriveKey");
+                const derivedAlg = normalizeWebAlgName(derivedKeyType);
+                const bitsLen = (derivedAlg === "AES-GCM" || derivedAlg === "AES-CBC")
+                    ? validateAesLengthBits(derivedKeyType)
+                    : (typeof derivedKeyType === "object" && typeof derivedKeyType.length === "number" ? derivedKeyType.length : 256);
+                const keylen = Math.floor(bitsLen / 8);
+                const algName = normalizeWebAlgName(algorithm);
+                let bits;
+                if (algName === "HKDF") {
+                    bits = hkdfSyncFn(
+                        normalizeWebHashName(algorithm.hash),
+                        webCryptoKeys.get(baseKey),
+                        algorithm.salt,
+                        algorithm.info,
+                        keylen,
+                    );
+                } else if (algName === "PBKDF2") {
+                    const out = pbkdf2SyncFn(
+                        webCryptoKeys.get(baseKey),
+                        algorithm.salt,
+                        algorithm.iterations,
+                        keylen,
+                        normalizeWebHashName(algorithm.hash),
+                    );
+                    bits = toArrayBufferCopy(out);
+                } else {
+                    throw makeNodeError(makeError, "NotSupportedError", `Unsupported deriveKey algorithm: ${algName}`);
+                }
                 return this.importKey("raw", bits, derivedKeyType, extractable, keyUsages);
             },
         }),

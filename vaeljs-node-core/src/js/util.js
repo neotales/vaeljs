@@ -813,7 +813,7 @@
         const tokens = [];
 
         function recordOption(name, rawName, index, value, inlineValue) {
-            const spec = options[name];
+            const spec = ownOpt(options, name);
             const multiple = spec && spec.multiple;
             if (multiple) {
                 if (!arrayIsArray(values[name])) values[name] = [];
@@ -880,7 +880,7 @@
                 for (let j = 0; j < shorts.length; j++) {
                     const ch = shorts[j];
                     const longName = shortMap.get(ch);
-                    const spec = longName ? options[longName] : undefined;
+                    const spec = longName ? ownOpt(options, longName) : undefined;
                     if (!spec && strict) {
                         throw makeNodeError(makeTypeError, "ERR_PARSE_ARGS_UNKNOWN_OPTION", `Unknown option '-${ch}'`);
                     }
