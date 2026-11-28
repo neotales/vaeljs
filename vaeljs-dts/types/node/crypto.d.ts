@@ -124,6 +124,206 @@ declare module "node:crypto" {
   }
 
   /**
+   * Options accepted by `createCipheriv` and `createDecipheriv`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface CipherOptions {
+    /** Authentication tag byte length for AEAD ciphers (for example `16` for GCM). @since 0.0.0-alpha.2 */
+    authTagLength?: number;
+  }
+
+  /**
+   * Symmetric encryption cipher instance returned by `createCipheriv`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface Cipher {
+    /** Encrypt `data` as raw bytes. @since 0.0.0-alpha.2 */
+    update(data: BinaryLike, inputEncoding?: string): Uint8Array;
+    /** Encrypt `data` and encode ciphertext as a string. @since 0.0.0-alpha.2 */
+    update(
+      data: BinaryLike,
+      inputEncoding: string | undefined,
+      outputEncoding: DigestEncoding,
+    ): string;
+    /** Finalize encryption and return remaining ciphertext bytes. @since 0.0.0-alpha.2 */
+    final(): Uint8Array;
+    /** Finalize encryption and encode remaining ciphertext as a string. @since 0.0.0-alpha.2 */
+    final(outputEncoding: DigestEncoding): string;
+    /** Enable or disable PKCS#7 automatic padding for block ciphers. @since 0.0.0-alpha.2 */
+    setAutoPadding(autoPadding?: boolean): this;
+    /** Supply additional authenticated data (AAD) for AEAD ciphers (GCM). @since 0.0.0-alpha.2 */
+    setAAD?(buffer: ArrayBufferView, options?: { plaintextLength?: number }): this;
+    /** Return the AEAD authentication tag after `final()`. @since 0.0.0-alpha.2 */
+    getAuthTag?(): Uint8Array;
+  }
+
+  /**
+   * Symmetric decryption decipher instance returned by `createDecipheriv`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface Decipher {
+    /** Decrypt `data` as raw bytes. @since 0.0.0-alpha.2 */
+    update(data: BinaryLike, inputEncoding?: string): Uint8Array;
+    /** Decrypt `data` and decode plaintext as a string. @since 0.0.0-alpha.2 */
+    update(
+      data: BinaryLike,
+      inputEncoding: string | undefined,
+      outputEncoding: string,
+    ): string;
+    /** Finalize decryption and return remaining plaintext bytes. @since 0.0.0-alpha.2 */
+    final(): Uint8Array;
+    /** Finalize decryption and decode remaining plaintext as a string. @since 0.0.0-alpha.2 */
+    final(outputEncoding: string): string;
+    /** Enable or disable PKCS#7 automatic padding for block ciphers. @since 0.0.0-alpha.2 */
+    setAutoPadding(autoPadding?: boolean): this;
+    /** Supply additional authenticated data (AAD) for AEAD ciphers (GCM). @since 0.0.0-alpha.2 */
+    setAAD?(buffer: ArrayBufferView, options?: { plaintextLength?: number }): this;
+    /** Set the expected AEAD authentication tag before calling `final()`. @since 0.0.0-alpha.2 */
+    setAuthTag?(buffer: ArrayBufferView): this;
+  }
+
+  /**
+   * Cost parameters accepted by `scrypt()` and `scryptSync()`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface ScryptOptions {
+    /** CPU/memory cost parameter (power of two, default `16384`). @since 0.0.0-alpha.2 */
+    N?: number;
+    /** Alias for `N`. @since 0.0.0-alpha.2 */
+    cost?: number;
+    /** Block size parameter (default `8`). @since 0.0.0-alpha.2 */
+    r?: number;
+    /** Alias for `r`. @since 0.0.0-alpha.2 */
+    blockSize?: number;
+    /** Parallelization parameter (default `1`). @since 0.0.0-alpha.2 */
+    p?: number;
+    /** Alias for `p`. @since 0.0.0-alpha.2 */
+    parallelization?: number;
+    /** Upper memory limit in bytes (default `32 * 1024 * 1024`). @since 0.0.0-alpha.2 */
+    maxmem?: number;
+  }
+
+  /**
+   * Cryptographic key descriptor used by `webcrypto.subtle`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface WebCryptoKey {
+    /** Key type (`"secret"`, `"private"`, or `"public"`). @since 0.0.0-alpha.2 */
+    readonly type: "secret" | "private" | "public";
+    /** Whether raw key material can be exported. @since 0.0.0-alpha.2 */
+    readonly extractable: boolean;
+    /** Algorithm metadata associated with this key. @since 0.0.0-alpha.2 */
+    readonly algorithm: Record<string, unknown>;
+    /** Permitted key usages (`"encrypt"`, `"decrypt"`, `"sign"`, `"verify"`, etc.). @since 0.0.0-alpha.2 */
+    readonly usages: readonly string[];
+  }
+
+  /**
+   * Key pair returned by `webcrypto.subtle.generateKey` for asymmetric algorithms.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface WebCryptoKeyPair {
+    /** Public key handle. @since 0.0.0-alpha.2 */
+    readonly publicKey: WebCryptoKey;
+    /** Private key handle. @since 0.0.0-alpha.2 */
+    readonly privateKey: WebCryptoKey;
+  }
+
+  /**
+   * WebCrypto `SubtleCrypto` interface exposed on `webcrypto.subtle`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface WebSubtleCrypto {
+    /** Compute a cryptographic digest. @since 0.0.0-alpha.2 */
+    digest(algorithm: string | { name: string }, data: ArrayBufferView | ArrayBuffer): Promise<ArrayBuffer>;
+    /** Encrypt data using `key` and `algorithm`. @since 0.0.0-alpha.2 */
+    encrypt(
+      algorithm: string | Record<string, unknown>,
+      key: WebCryptoKey,
+      data: ArrayBufferView | ArrayBuffer,
+    ): Promise<ArrayBuffer>;
+    /** Decrypt data using `key` and `algorithm`. @since 0.0.0-alpha.2 */
+    decrypt(
+      algorithm: string | Record<string, unknown>,
+      key: WebCryptoKey,
+      data: ArrayBufferView | ArrayBuffer,
+    ): Promise<ArrayBuffer>;
+    /** Generate a digital signature. @since 0.0.0-alpha.2 */
+    sign(
+      algorithm: string | Record<string, unknown>,
+      key: WebCryptoKey,
+      data: ArrayBufferView | ArrayBuffer,
+    ): Promise<ArrayBuffer>;
+    /** Verify a digital signature. @since 0.0.0-alpha.2 */
+    verify(
+      algorithm: string | Record<string, unknown>,
+      key: WebCryptoKey,
+      signature: ArrayBufferView | ArrayBuffer,
+      data: ArrayBufferView | ArrayBuffer,
+    ): Promise<boolean>;
+    /** Derive raw bits from a base key. @since 0.0.0-alpha.2 */
+    deriveBits(
+      algorithm: string | Record<string, unknown>,
+      baseKey: WebCryptoKey,
+      length: number,
+    ): Promise<ArrayBuffer>;
+    /** Derive a `WebCryptoKey` from a base key. @since 0.0.0-alpha.2 */
+    deriveKey(
+      algorithm: string | Record<string, unknown>,
+      baseKey: WebCryptoKey,
+      derivedKeyType: string | Record<string, unknown>,
+      extractable: boolean,
+      keyUsages: readonly string[],
+    ): Promise<WebCryptoKey>;
+    /** Generate a symmetric key or asymmetric key pair. @since 0.0.0-alpha.2 */
+    generateKey(
+      algorithm: string | Record<string, unknown>,
+      extractable: boolean,
+      keyUsages: readonly string[],
+    ): Promise<WebCryptoKey | WebCryptoKeyPair>;
+    /** Import raw, PKCS#8, SPKI, or JWK key material. @since 0.0.0-alpha.2 */
+    importKey(
+      format: "raw" | "pkcs8" | "spki" | "jwk",
+      keyData: ArrayBufferView | ArrayBuffer | Record<string, unknown>,
+      algorithm: string | Record<string, unknown>,
+      extractable: boolean,
+      keyUsages: readonly string[],
+    ): Promise<WebCryptoKey>;
+    /** Export key material in raw, PKCS#8, SPKI, or JWK format. @since 0.0.0-alpha.2 */
+    exportKey(format: "raw" | "pkcs8" | "spki", key: WebCryptoKey): Promise<ArrayBuffer>;
+    /** Export key material in JWK format. @since 0.0.0-alpha.2 */
+    exportKey(format: "jwk", key: WebCryptoKey): Promise<Record<string, unknown>>;
+  }
+
+  /**
+   * Web Cryptography API object exposed as `crypto.webcrypto`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface WebCrypto {
+    /** Subtle cryptographic primitives interface. @since 0.0.0-alpha.2 */
+    readonly subtle: WebSubtleCrypto;
+    /** Fill `typedArray` with cryptographically strong random values. @since 0.0.0-alpha.2 */
+    getRandomValues<T extends ArrayBufferView>(typedArray: T): T;
+    /** Generate a random RFC 4122/9562 v4 UUID string. @since 0.0.0-alpha.2 */
+    randomUUID(): string;
+  }
+
+  /**
+   * Cryptographic constants exposed on `crypto.constants`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export type CryptoConstants = Readonly<Record<string, number | string>>;
+
+  /**
    * Generate `size` cryptographically strong pseudo-random bytes.
    *
    * Backed by the operating system CSPRNG and bounded to 8 MiB per call.
@@ -252,6 +452,273 @@ declare module "node:crypto" {
    * @since 0.0.0-alpha.0
    */
   export function timingSafeEqual(a: ArrayBufferView, b: ArrayBufferView): boolean;
+  /**
+   * Create a symmetric `Cipher` object using `algorithm`, `key`, and `iv`.
+   *
+   * @param algorithm Cipher algorithm name (for example `"aes-256-gcm"` or `"aes-256-cbc"`).
+   * @param key Raw key bytes or UTF-8 string.
+   * @param iv Initialization vector (or `null` for ECB modes).
+   * @param options Optional cipher configuration (`authTagLength`).
+   * @returns Symmetric `Cipher` instance.
+   * @since 0.0.0-alpha.2
+   */
+  export function createCipheriv(
+    algorithm: string,
+    key: BinaryLike,
+    iv: BinaryLike | null,
+    options?: CipherOptions,
+  ): Cipher;
+  /**
+   * Create a symmetric `Decipher` object using `algorithm`, `key`, and `iv`.
+   *
+   * @param algorithm Cipher algorithm name (for example `"aes-256-gcm"` or `"aes-256-cbc"`).
+   * @param key Raw key bytes or UTF-8 string.
+   * @param iv Initialization vector (or `null` for ECB modes).
+   * @param options Optional cipher configuration (`authTagLength`).
+   * @returns Symmetric `Decipher` instance.
+   * @since 0.0.0-alpha.2
+   */
+  export function createDecipheriv(
+    algorithm: string,
+    key: BinaryLike,
+    iv: BinaryLike | null,
+    options?: CipherOptions,
+  ): Decipher;
+  /**
+   * Synchronously derive a key using `scrypt`.
+   *
+   * @param password Input password bytes or UTF-8 string.
+   * @param salt Salt bytes or UTF-8 string.
+   * @param keylen Derived key length in bytes.
+   * @param options Optional cost parameters (`N`, `r`, `p`, `maxmem`).
+   * @returns Derived key bytes as a `Buffer` (`Uint8Array` subclass).
+   * @since 0.0.0-alpha.2
+   */
+  export function scryptSync(
+    password: BinaryLike,
+    salt: BinaryLike,
+    keylen: number,
+    options?: ScryptOptions,
+  ): Uint8Array;
+  /**
+   * Asynchronously derive a key using `scrypt` and invoke `callback`.
+   *
+   * Available in `vjs` only (`vjs-lite` provides synchronous `scryptSync` only).
+   *
+   * @param password Input password bytes or UTF-8 string.
+   * @param salt Salt bytes or UTF-8 string.
+   * @param keylen Derived key length in bytes.
+   * @param callback Callback receiving `(err, derivedKey)`.
+   * @since 0.0.0-alpha.2
+   */
+  export function scrypt(
+    password: BinaryLike,
+    salt: BinaryLike,
+    keylen: number,
+    callback: (err: Error | null, derivedKey: Uint8Array) => void,
+  ): void;
+  /**
+   * Asynchronously derive a key using `scrypt` with `options` and invoke `callback`.
+   *
+   * Available in `vjs` only (`vjs-lite` provides synchronous `scryptSync` only).
+   *
+   * @param password Input password bytes or UTF-8 string.
+   * @param salt Salt bytes or UTF-8 string.
+   * @param keylen Derived key length in bytes.
+   * @param options Cost parameters (`N`, `r`, `p`, `maxmem`).
+   * @param callback Callback receiving `(err, derivedKey)`.
+   * @since 0.0.0-alpha.2
+   */
+  export function scrypt(
+    password: BinaryLike,
+    salt: BinaryLike,
+    keylen: number,
+    options: ScryptOptions,
+    callback: (err: Error | null, derivedKey: Uint8Array) => void,
+  ): void;
+  /**
+   * Synchronously derive a key using HKDF (RFC 5869).
+   *
+   * @param digest Hash algorithm name (`"sha256"`, `"sha384"`, or `"sha512"`).
+   * @param ikm Input keying material.
+   * @param salt Salt bytes or UTF-8 string.
+   * @param info Context/application-specific info bytes or UTF-8 string.
+   * @param keylen Derived key length in bytes.
+   * @returns `ArrayBuffer` containing the derived key.
+   * @since 0.0.0-alpha.2
+   */
+  export function hkdfSync(
+    digest: string,
+    ikm: BinaryLike,
+    salt: BinaryLike,
+    info: BinaryLike,
+    keylen: number,
+  ): ArrayBuffer;
+  /**
+   * Asynchronously derive a key using HKDF (RFC 5869) and invoke `callback`.
+   *
+   * Available in `vjs` only (`vjs-lite` provides synchronous `hkdfSync` only).
+   *
+   * @param digest Hash algorithm name (`"sha256"`, `"sha384"`, or `"sha512"`).
+   * @param ikm Input keying material.
+   * @param salt Salt bytes or UTF-8 string.
+   * @param info Context/application-specific info bytes or UTF-8 string.
+   * @param keylen Derived key length in bytes.
+   * @param callback Callback receiving `(err, derivedKey)`.
+   * @since 0.0.0-alpha.2
+   */
+  export function hkdf(
+    digest: string,
+    ikm: BinaryLike,
+    salt: BinaryLike,
+    info: BinaryLike,
+    keylen: number,
+    callback: (err: Error | null, derivedKey: ArrayBuffer) => void,
+  ): void;
+  /**
+   * Asynchronously derive a key using PBKDF2-HMAC and invoke `callback`.
+   *
+   * Available in `vjs` only (`vjs-lite` provides synchronous `pbkdf2Sync` only).
+   *
+   * @param password Input password bytes or UTF-8 string.
+   * @param salt Cryptographic salt bytes or UTF-8 string.
+   * @param iterations Iteration count.
+   * @param keylen Derived key length in bytes.
+   * @param digest Hash algorithm name (`"sha256"`, `"sha384"`, or `"sha512"`).
+   * @param callback Callback receiving `(err, derivedKey)`.
+   * @since 0.0.0-alpha.2
+   */
+  export function pbkdf2(
+    password: BinaryLike,
+    salt: BinaryLike,
+    iterations: number,
+    keylen: number,
+    digest: string,
+    callback: (err: Error | null, derivedKey: Uint8Array) => void,
+  ): void;
+  /**
+   * One-shot cryptographic hash returning an encoded string (default `"hex"`).
+   *
+   * @param algorithm Hash algorithm name (`"sha256"`, `"sha384"`, or `"sha512"`).
+   * @param data Input bytes or UTF-8 string.
+   * @param outputEncoding Output encoding (default `"hex"`).
+   * @returns Encoded digest string.
+   * @since 0.0.0-alpha.2
+   */
+  export function hash(
+    algorithm: string,
+    data: BinaryLike,
+    outputEncoding?: DigestEncoding,
+  ): string;
+  /**
+   * One-shot cryptographic hash returning raw digest bytes (`outputEncoding: "buffer"`).
+   *
+   * @param algorithm Hash algorithm name (`"sha256"`, `"sha384"`, or `"sha512"`).
+   * @param data Input bytes or UTF-8 string.
+   * @param outputEncoding `"buffer"`.
+   * @returns Raw digest bytes as a `Buffer` (`Uint8Array` subclass).
+   * @since 0.0.0-alpha.2
+   */
+  export function hash(
+    algorithm: string,
+    data: BinaryLike,
+    outputEncoding: "buffer",
+  ): Uint8Array;
+  /**
+   * Return a cryptographically random integer `n` in `0 <= n < max`.
+   *
+   * @param max Exclusive upper bound.
+   * @returns Uniformly distributed random integer.
+   * @since 0.0.0-alpha.2
+   */
+  export function randomInt(max: number): number;
+  /**
+   * Return a cryptographically random integer `n` in `min <= n < max`.
+   *
+   * @param min Inclusive lower bound.
+   * @param max Exclusive upper bound.
+   * @returns Uniformly distributed random integer.
+   * @since 0.0.0-alpha.2
+   */
+  export function randomInt(min: number, max: number): number;
+  /**
+   * Synchronously fill `buffer` (or sub-range `[offset, offset + size)`) with random bytes.
+   *
+   * @param buffer Destination `ArrayBufferView`.
+   * @param offset Element/byte offset to start filling (default `0`).
+   * @param size Number of elements/bytes to fill.
+   * @returns The mutated `buffer`.
+   * @since 0.0.0-alpha.2
+   */
+  export function randomFillSync<T extends ArrayBufferView>(
+    buffer: T,
+    offset?: number,
+    size?: number,
+  ): T;
+  /**
+   * Asynchronously fill `buffer` with cryptographically strong random bytes.
+   *
+   * Available in `vjs` only (`vjs-lite` provides synchronous `randomFillSync` only).
+   *
+   * @param buffer Destination `ArrayBufferView`.
+   * @param callback Callback receiving `(err, buf)`.
+   * @since 0.0.0-alpha.2
+   */
+  export function randomFill<T extends ArrayBufferView>(
+    buffer: T,
+    callback: (err: Error | null, buf: T) => void,
+  ): void;
+  /**
+   * Asynchronously fill `buffer` starting at `offset` with random bytes.
+   *
+   * Available in `vjs` only (`vjs-lite` provides synchronous `randomFillSync` only).
+   *
+   * @param buffer Destination `ArrayBufferView`.
+   * @param offset Byte/element offset.
+   * @param callback Callback receiving `(err, buf)`.
+   * @since 0.0.0-alpha.2
+   */
+  export function randomFill<T extends ArrayBufferView>(
+    buffer: T,
+    offset: number,
+    callback: (err: Error | null, buf: T) => void,
+  ): void;
+  /**
+   * Asynchronously fill `size` units of `buffer` starting at `offset` with random bytes.
+   *
+   * Available in `vjs` only (`vjs-lite` provides synchronous `randomFillSync` only).
+   *
+   * @param buffer Destination `ArrayBufferView`.
+   * @param offset Byte/element offset.
+   * @param size Number of elements/bytes to fill.
+   * @param callback Callback receiving `(err, buf)`.
+   * @since 0.0.0-alpha.2
+   */
+  export function randomFill<T extends ArrayBufferView>(
+    buffer: T,
+    offset: number,
+    size: number,
+    callback: (err: Error | null, buf: T) => void,
+  ): void;
+  /**
+   * Return an array of supported hash algorithm names.
+   *
+   * @returns Array of hash algorithm identifiers (such as `["sha256", "sha384", "sha512"]`).
+   * @since 0.0.0-alpha.2
+   */
+  export function getHashes(): string[];
+  /**
+   * Web Cryptography API interface (`subtle`, `getRandomValues`, `randomUUID`).
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export const webcrypto: WebCrypto;
+  /**
+   * Cryptographic constants map.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export const constants: CryptoConstants;
 
   /**
    * Default export mirroring `node:crypto` named exports.
@@ -271,6 +738,34 @@ declare module "node:crypto" {
     pbkdf2Sync: typeof pbkdf2Sync;
     /** Compare two equal-length buffers in constant time. @since 0.0.0-alpha.0 */
     timingSafeEqual: typeof timingSafeEqual;
+    /** Create a symmetric encryption cipher. @since 0.0.0-alpha.2 */
+    createCipheriv: typeof createCipheriv;
+    /** Create a symmetric decryption decipher. @since 0.0.0-alpha.2 */
+    createDecipheriv: typeof createDecipheriv;
+    /** Synchronously derive a key using scrypt. @since 0.0.0-alpha.2 */
+    scryptSync: typeof scryptSync;
+    /** Asynchronously derive a key using scrypt. @since 0.0.0-alpha.2 */
+    scrypt: typeof scrypt;
+    /** Synchronously derive a key using HKDF. @since 0.0.0-alpha.2 */
+    hkdfSync: typeof hkdfSync;
+    /** Asynchronously derive a key using HKDF. @since 0.0.0-alpha.2 */
+    hkdf: typeof hkdf;
+    /** Asynchronously derive a key using PBKDF2-HMAC. @since 0.0.0-alpha.2 */
+    pbkdf2: typeof pbkdf2;
+    /** Compute a one-shot cryptographic hash. @since 0.0.0-alpha.2 */
+    hash: typeof hash;
+    /** Generate a uniformly distributed random integer. @since 0.0.0-alpha.2 */
+    randomInt: typeof randomInt;
+    /** Synchronously fill a buffer with random bytes. @since 0.0.0-alpha.2 */
+    randomFillSync: typeof randomFillSync;
+    /** Asynchronously fill a buffer with random bytes. @since 0.0.0-alpha.2 */
+    randomFill: typeof randomFill;
+    /** List supported hash algorithm names. @since 0.0.0-alpha.2 */
+    getHashes: typeof getHashes;
+    /** Web Cryptography API interface. @since 0.0.0-alpha.2 */
+    readonly webcrypto: WebCrypto;
+    /** Cryptographic constants. @since 0.0.0-alpha.2 */
+    readonly constants: CryptoConstants;
   };
   /**
    * Default export object providing all `node:crypto` functions.

@@ -62,9 +62,12 @@ const V8_SPECIFIERS: &[&str] = &[
     "vael:uuid",
     "vael:uuid/v4",
     "vael:uuid/v7",
+    "node:assert",
+    "node:assert/strict",
     "node:buffer",
     "node:child_process",
     "node:crypto",
+    "node:events",
     "node:fs",
     "node:fs/promises",
     "node:os",
@@ -72,7 +75,18 @@ const V8_SPECIFIERS: &[&str] = &[
     "node:path/posix",
     "node:path/win32",
     "node:process",
+    "node:querystring",
+    "node:stream",
+    "node:stream/consumers",
+    "node:stream/promises",
+    "node:stream/web",
+    "node:string_decoder",
+    "node:timers",
+    "node:timers/promises",
     "node:url",
+    "node:util",
+    "node:util/types",
+    "node:zlib",
 ];
 
 const LITE_SPECIFIERS: &[&str] = &[
@@ -103,16 +117,28 @@ const LITE_SPECIFIERS: &[&str] = &[
     "vael:uuid",
     "vael:uuid/v4",
     "vael:uuid/v7",
+    "node:assert",
+    "node:assert/strict",
     "node:buffer",
     "node:child_process",
     "node:crypto",
+    "node:events",
     "node:fs",
     "node:os",
     "node:path",
     "node:path/posix",
     "node:path/win32",
     "node:process",
+    "node:querystring",
+    "node:stream",
+    "node:stream/consumers",
+    "node:stream/promises",
+    "node:stream/web",
+    "node:string_decoder",
     "node:url",
+    "node:util",
+    "node:util/types",
+    "node:zlib",
 ];
 
 const V8_ONLY_SPECIFIERS: &[&str] = &[
@@ -122,6 +148,8 @@ const V8_ONLY_SPECIFIERS: &[&str] = &[
     "vael:http",
     "vael:stdio",
     "node:fs/promises",
+    "node:timers",
+    "node:timers/promises",
 ];
 
 /// Validates balanced delimiters `{}` / `()` / `[]` and closed comments/strings
@@ -238,6 +266,12 @@ fn strip_vael_fetch_module_exports(source: &str) -> String {
         .replace("`fetch` and `fetchSync`", "`fetchSync`")
 }
 
+fn strip_node_timers_module_exports(source: &str) -> String {
+    // Strip only explicit ESM `setTimeout` exports and documented examples inside
+    // `node:timers` and `node:timers/promises`, never ambient/global `setTimeout`.
+    source.replace("setTimeout", "")
+}
+
 fn assert_no_forbidden_globals(label: &str, source: &str, is_node_module: bool) {
     // `ServeMux.fetch` is an instance method on `ServeMux` inside `vael:http`,
     // not a global `fetch` function. Strip those exact member occurrences
@@ -266,6 +300,27 @@ fn assert_no_forbidden_globals(label: &str, source: &str, is_node_module: bool) 
         let block_end = start + rel_end + 3;
         let scrubbed = strip_vael_fetch_module_exports(&sanitized[block_start..block_end]);
         sanitized.replace_range(block_start..block_end, &scrubbed);
+    }
+
+    // Exempt `node:timers` and `node:timers/promises` ONLY for their explicit
+    // ESM `setTimeout` export, keeping `setTimeout` strictly forbidden in
+    // `globals.d.ts` and every other module.
+    if label.ends_with("::node/timers.d.ts") || label.ends_with("::node/timers/promises.d.ts") {
+        sanitized = strip_node_timers_module_exports(&sanitized);
+    } else if label == "vjs" {
+        for needle in [
+            "declare module \"node:timers\"",
+            "declare module \"node:timers/promises\"",
+        ] {
+            if let Some(start) = sanitized.find(needle)
+                && let Some(rel_end) = sanitized[start..].find("\n}\n")
+            {
+                let block_start = sanitized[..start].rfind("/**").unwrap_or(start);
+                let block_end = start + rel_end + 3;
+                let scrubbed = strip_node_timers_module_exports(&sanitized[block_start..block_end]);
+                sanitized.replace_range(block_start..block_end, &scrubbed);
+            }
+        }
     }
 
     let list = if is_node_module {
@@ -442,6 +497,21 @@ fn globals_and_index_match_profile_surfaces() {
             && !v8_globals.contains("declare const fetch"),
         "V8 globals.d.ts must never declare ambient global fetch"
     );
+    let v8_globals_sanitized = v8_globals.replace("vael:crypto", "vael:");
+    for forbidden_node_global in [
+        "process",
+        "Buffer",
+        "URL",
+        "setTimeout",
+        "ReadableStream",
+        "TextEncoder",
+        "crypto",
+    ] {
+        assert!(
+            !contains_identifier_word(&v8_globals_sanitized, forbidden_node_global),
+            "V8 globals.d.ts must never declare `{forbidden_node_global}`"
+        );
+    }
     for method in ["log(", "debug(", "info(", "warn(", "error("] {
         assert!(
             v8_globals.contains(method),
@@ -470,6 +540,21 @@ fn globals_and_index_match_profile_surfaces() {
             && !lite_globals.contains("declare const fetch"),
         "Lite globals.d.ts must never declare ambient global fetch"
     );
+    let lite_globals_sanitized = lite_globals.replace("vael:crypto", "vael:");
+    for forbidden_node_global in [
+        "process",
+        "Buffer",
+        "URL",
+        "setTimeout",
+        "ReadableStream",
+        "TextEncoder",
+        "crypto",
+    ] {
+        assert!(
+            !contains_identifier_word(&lite_globals_sanitized, forbidden_node_global),
+            "Lite globals.d.ts must never declare `{forbidden_node_global}`"
+        );
+    }
     for method in ["log(", "debug(", "info(", "warn(", "error("] {
         assert!(
             lite_globals.contains(method),
@@ -584,6 +669,60 @@ fn globals_and_index_match_profile_surfaces() {
         assert!(
             v8_exec.contains(v8_only_decl),
             "Profile::V8 vael:exec must declare `{v8_only_decl}`"
+        );
+    }
+
+    let lite_node_crypto = module_dts(Profile::Lite, "node:crypto").expect("Lite node:crypto dts");
+    let v8_node_crypto = module_dts(Profile::V8, "node:crypto").expect("V8 node:crypto dts");
+    for async_decl in [
+        "export function scrypt(",
+        "export function hkdf(",
+        "export function pbkdf2(",
+        "export function randomFill<",
+    ] {
+        assert!(
+            !lite_node_crypto.contains(async_decl),
+            "Profile::Lite node:crypto must not declare `{async_decl}`"
+        );
+        assert!(
+            v8_node_crypto.contains(async_decl),
+            "Profile::V8 node:crypto must declare `{async_decl}`"
+        );
+    }
+
+    let lite_node_zlib = module_dts(Profile::Lite, "node:zlib").expect("Lite node:zlib dts");
+    let v8_node_zlib = module_dts(Profile::V8, "node:zlib").expect("V8 node:zlib dts");
+    for v8_only_zlib in [
+        "export function gzip(",
+        "export function gunzip(",
+        "export function createGzip(",
+        "export function createUnzip(",
+    ] {
+        assert!(
+            !lite_node_zlib.contains(v8_only_zlib),
+            "Profile::Lite node:zlib must not declare `{v8_only_zlib}`"
+        );
+        assert!(
+            v8_node_zlib.contains(v8_only_zlib),
+            "Profile::V8 node:zlib must declare `{v8_only_zlib}`"
+        );
+    }
+
+    let lite_node_fs = module_dts(Profile::Lite, "node:fs").expect("Lite node:fs dts");
+    let v8_node_fs = module_dts(Profile::V8, "node:fs").expect("V8 node:fs dts");
+    for v8_only_fs in [
+        "export function createReadStream(",
+        "export function createWriteStream(",
+        "export function watch(",
+        "export const promises:",
+    ] {
+        assert!(
+            !lite_node_fs.contains(v8_only_fs),
+            "Profile::Lite node:fs must not declare `{v8_only_fs}`"
+        );
+        assert!(
+            v8_node_fs.contains(v8_only_fs),
+            "Profile::V8 node:fs must declare `{v8_only_fs}`"
         );
     }
 

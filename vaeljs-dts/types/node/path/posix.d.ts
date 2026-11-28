@@ -203,6 +203,25 @@ declare module "node:path/posix" {
      */
     isAbsolute(path: string): boolean;
     /**
+     * Return `true` if `path` matches the glob `pattern` using POSIX rules.
+     *
+     * @param path Path string to test.
+     * @param pattern Glob pattern string.
+     * @returns `true` if `path` matches `pattern`, otherwise `false`.
+     * @throws {TypeError} when `path` or `pattern` is not a string.
+     * @since 0.0.0-alpha.2
+     */
+    matchesGlob(path: string, pattern: string): boolean;
+    /**
+     * Return `path` unchanged on POSIX.
+     *
+     * @param path Path string to convert.
+     * @returns `path` unchanged.
+     * @throws {TypeError} when `path` is not a string.
+     * @since 0.0.0-alpha.2
+     */
+    toNamespacedPath(path: string): string;
+    /**
      * POSIX-specific implementation of `PlatformPath`.
      *
      * @since 0.0.0-alpha.0
@@ -326,6 +345,25 @@ declare module "node:path/posix" {
    * @since 0.0.0-alpha.0
    */
   export function isAbsolute(path: string): boolean;
+  /**
+   * Return `true` if `path` matches the glob `pattern` using POSIX rules.
+   *
+   * @param path POSIX path string to test.
+   * @param pattern Glob pattern string.
+   * @returns `true` if `path` matches `pattern`, otherwise `false`.
+   * @throws {TypeError} when `path` or `pattern` is not a string.
+   * @since 0.0.0-alpha.2
+   */
+  export function matchesGlob(path: string, pattern: string): boolean;
+  /**
+   * Return `path` unchanged using POSIX rules.
+   *
+   * @param path POSIX path string.
+   * @returns `path` unchanged.
+   * @throws {TypeError} when `path` is not a string.
+   * @since 0.0.0-alpha.2
+   */
+  export function toNamespacedPath(path: string): string;
   /**
    * POSIX path utilities.
    *
