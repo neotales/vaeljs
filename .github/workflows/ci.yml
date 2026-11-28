@@ -105,6 +105,8 @@ jobs:
             -p vaeljs-fs-core \
             -p vaeljs-ssh-core \
             -p vaeljs-crypto-core \
+            -p vaeljs-os-core \
+            -p vaeljs-archive-core \
             -p vaeljs-manifest \
             -p vaeljs-module-policy \
             -p vaeljs-remote \
@@ -199,7 +201,9 @@ jobs:
             -p vaeljs-http-core \
             -p vaeljs-node-core \
             -p vaeljs-template-core \
-            -p vaeljs-dbapi
+            -p vaeljs-dbapi \
+            -p vaeljs-os-core \
+            -p vaeljs-archive-core
 
       - name: Test vaeljs-lite-core and vaeljs-lite (default features)
         run: cargo test --locked -p vaeljs-lite-core -p vaeljs-lite
@@ -209,6 +213,18 @@ jobs:
 
       - name: Test vaeljs-lite-core (--no-default-features)
         run: cargo test --locked -p vaeljs-lite-core --no-default-features
+
+      - name: Verify vaeljs-lite-core solo-feature compilation
+        run: |
+          set -euo pipefail
+          for feat in vael-fs node-compat vael-archive vael-os vael-crypto; do
+            cargo check --locked -p vaeljs-lite-core --no-default-features --features "${feat}" --all-targets
+          done
+
+      - name: Test vaeljs-lite-core without vael-archive
+        run: |
+          cargo test --locked -p vaeljs-lite-core --no-default-features \
+            --features "vael-ansi,vael-assert,vael-chars,vael-console,vael-crypto,vael-exec,vael-fetch,vael-fmt,vael-fs,vael-os,vael-path,vael-slices,vael-ssh,vael-strings,vael-template,vael-test,vael-uuid,node-compat,typescript,remote,npm"
 
       - name: Run shared JS/TS tests on vjs-lite
         run: |
@@ -288,11 +304,13 @@ jobs:
           set -euo pipefail
           js_engines='deno_core|deno_v8|v8|rquickjs|rquickjs-core|rquickjs-sys'
           for pkg in \
+            vaeljs-archive-core \
             vaeljs-builtins \
             vaeljs-crypto-core \
             vaeljs-fs-core \
             vaeljs-http-core \
             vaeljs-node-core \
+            vaeljs-os-core \
             vaeljs-ssh-core \
             vaeljs-template-core; do
             tree=$(cargo tree --locked -e normal -p "${pkg}" --prefix none)

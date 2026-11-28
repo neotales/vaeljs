@@ -88,6 +88,10 @@ pub(super) fn resolve_vael_builtin(name: &str) -> Option<&'static str> {
 }
 
 fn exact_vael_builtin(name: &str) -> Option<&'static str> {
+    #[cfg(feature = "vael-archive")]
+    if name == crate::archive::SPECIFIER {
+        return Some(crate::archive::SPECIFIER);
+    }
     #[cfg(feature = "vael-crypto")]
     if name == crate::crypto::SPECIFIER {
         return Some(crate::crypto::SPECIFIER);
@@ -104,6 +108,18 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
     if name == vaeljs_fs_core::SPECIFIER {
         return Some(vaeljs_fs_core::SPECIFIER);
     }
+    #[cfg(feature = "vael-fs")]
+    if name == crate::fs_acl::SPECIFIER {
+        return Some(crate::fs_acl::SPECIFIER);
+    }
+    #[cfg(feature = "vael-os")]
+    if name == crate::os::SPECIFIER {
+        return Some(crate::os::SPECIFIER);
+    }
+    #[cfg(feature = "vael-os")]
+    if name == crate::os::DIRS_SPECIFIER {
+        return Some(crate::os::DIRS_SPECIFIER);
+    }
     #[cfg(feature = "vael-ssh")]
     if name == vaeljs_ssh_core::SPECIFIER {
         return Some(vaeljs_ssh_core::SPECIFIER);
@@ -118,7 +134,6 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
         feature = "vael-chars",
         feature = "vael-console",
         feature = "vael-fmt",
-        feature = "vael-os",
         feature = "vael-path",
         feature = "vael-slices",
         feature = "vael-strings",
@@ -822,6 +837,10 @@ impl Loader for FileLoader {
         {
             return crate::node_compat::declare_module(ctx, canonical);
         }
+        #[cfg(feature = "vael-archive")]
+        if name == crate::archive::SPECIFIER {
+            return Module::declare_def::<crate::archive::ArchiveModule, _>(ctx.clone(), name);
+        }
         #[cfg(feature = "vael-crypto")]
         if name == crate::crypto::SPECIFIER {
             return Module::declare_def::<crate::crypto::CryptoModule, _>(ctx.clone(), name);
@@ -838,6 +857,18 @@ impl Loader for FileLoader {
         if name == vaeljs_fs_core::SPECIFIER {
             return Module::declare_def::<crate::fs::FsModule, _>(ctx.clone(), name);
         }
+        #[cfg(feature = "vael-fs")]
+        if name == crate::fs_acl::SPECIFIER {
+            return Module::declare_def::<crate::fs_acl::FsAclModule, _>(ctx.clone(), name);
+        }
+        #[cfg(feature = "vael-os")]
+        if name == crate::os::SPECIFIER {
+            return Module::declare_def::<crate::os::OsModule, _>(ctx.clone(), name);
+        }
+        #[cfg(feature = "vael-os")]
+        if name == crate::os::DIRS_SPECIFIER {
+            return Module::declare_def::<crate::os::OsDirsModule, _>(ctx.clone(), name);
+        }
         #[cfg(feature = "vael-ssh")]
         if name == vaeljs_ssh_core::SPECIFIER {
             return Module::declare_def::<crate::ssh::SshModule, _>(ctx.clone(), name);
@@ -852,7 +883,6 @@ impl Loader for FileLoader {
             feature = "vael-chars",
             feature = "vael-console",
             feature = "vael-fmt",
-            feature = "vael-os",
             feature = "vael-path",
             feature = "vael-slices",
             feature = "vael-strings",
@@ -924,10 +954,6 @@ impl Loader for FileLoader {
                         name,
                         vaeljs_builtins::fmt::DURATION_ESM_SOURCE,
                     );
-                }
-                #[cfg(feature = "vael-os")]
-                vaeljs_builtins::os::SPECIFIER => {
-                    return Module::declare_def::<crate::os::OsModule, _>(ctx.clone(), name);
                 }
                 #[cfg(feature = "vael-path")]
                 vaeljs_builtins::path::SPECIFIER => {

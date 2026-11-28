@@ -1,12 +1,13 @@
 //! Native `vael:crypto` synchronous bindings for QuickJS.
 //!
 //! All pure cryptographic primitives, bounded stateful `CipherTable` /
-//! `DigestTable` handle tables, password hashing, and Shamir secret sharing
-//! live in [`vaeljs_crypto_core`]. This module exposes the 13 synchronous
-//! exports in [`EXPORTS`] on one frozen registry object per context and serves
-//! those exact function objects from both `Vael.getBuiltInModule("vael:crypto")`
-//! and `import ... from "vael:crypto"`.
+//! `DigestTable` handle tables, BLAKE2/BLAKE3, password hashing, and Shamir
+//! secret sharing live in [`vaeljs_crypto_core`]. This module exposes the 18
+//! synchronous exports in [`EXPORTS`] on one frozen registry object per context
+//! and serves those exact function objects from both
+//! `Vael.getBuiltInModule("vael:crypto")` and `import ... from "vael:crypto"`.
 
+mod blake;
 mod cipher;
 mod hash;
 mod password;
@@ -36,6 +37,11 @@ pub(super) const SPECIFIER: &str = "vael:crypto";
 pub(super) const EXPORTS: &[&str] = &[
     "bcryptHash",
     "bcryptVerify",
+    "blake2b",
+    "blake2s",
+    "blake3",
+    "blake3DeriveKey",
+    "blake3Keyed",
     "createDecryptor",
     "createEncryptor",
     "createHash",
@@ -77,6 +83,36 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         "bcryptVerify",
         Function::new(ctx.clone(), password::bcrypt_verify)?,
         2,
+    )?;
+    define_method(
+        &object,
+        "blake2b",
+        Function::new(ctx.clone(), blake::blake2b)?,
+        2,
+    )?;
+    define_method(
+        &object,
+        "blake2s",
+        Function::new(ctx.clone(), blake::blake2s)?,
+        2,
+    )?;
+    define_method(
+        &object,
+        "blake3",
+        Function::new(ctx.clone(), blake::blake3)?,
+        2,
+    )?;
+    define_method(
+        &object,
+        "blake3DeriveKey",
+        Function::new(ctx.clone(), blake::blake3_derive_key)?,
+        3,
+    )?;
+    define_method(
+        &object,
+        "blake3Keyed",
+        Function::new(ctx.clone(), blake::blake3_keyed)?,
+        3,
     )?;
     define_method(
         &object,

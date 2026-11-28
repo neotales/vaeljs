@@ -3,10 +3,9 @@
 //! The JavaScript modules assert on their own and throw on failure, so a test
 //! is one module plus the Rust call that runs it.
 //!
-//! These tests cover only `platform` and `arch`, the two values this slice
-//! implements. `version`, `codename`, `variant`, user, keyring, and scheduler
-//! surfaces are deliberately absent; the module reads no environment variable
-//! or operating-system file, and vaeljs installs no `os` global.
+//! These tests cover `platform`, `arch`, and `release()` (`vael:os` v2).
+//! `vael:os` installs no `os` global; `vael:os/dirs` is covered separately in
+//! `vaeljs-core/tests/os_dirs.rs`.
 
 use std::fs;
 
@@ -39,7 +38,7 @@ if ("default" in os) throw new Error("unexpected default export");
 
 const exported = Object.keys(os).sort();
 const registered = Object.keys(registry).sort();
-if (JSON.stringify(exported) !== JSON.stringify(["arch", "platform"])) {
+if (JSON.stringify(exported) !== JSON.stringify(["arch", "platform", "release"])) {
     throw new Error(`unexpected exports: ${JSON.stringify(exported)}`);
 }
 if (JSON.stringify(exported) !== JSON.stringify(registered)) {
@@ -47,11 +46,28 @@ if (JSON.stringify(exported) !== JSON.stringify(registered)) {
 }
 for (const name of exported) {
     if (os[name] !== registry[name]) throw new Error(`${name} is not the registry value`);
-    if (typeof os[name] !== "string") throw new Error(`${name} is not a string`);
+}
+if (typeof os.platform !== "string" || typeof os.arch !== "string" || typeof os.release !== "function") {
+    throw new Error("unexpected export types");
 }
 if (os.platform.length === 0 || os.arch.length === 0) {
     throw new Error("a constant is empty");
 }
+const rel = os.release();
+if (!Object.isFrozen(rel)) throw new Error("release() result is not frozen");
+if (JSON.stringify(Object.keys(rel).sort()) !== JSON.stringify(["build", "codename", "edition", "id", "name", "prettyName", "variant", "version", "versionId"])) {
+    throw new Error(`unexpected release() keys: ${JSON.stringify(Object.keys(rel).sort())}`);
+}
+if (!["desktop", "server", "domain-controller", "unknown"].includes(rel.variant)) {
+    throw new Error(`unexpected variant: ${rel.variant}`);
+}
+let releaseExtraThrew = false;
+try {
+    os.release("extra");
+} catch (error) {
+    releaseExtraThrew = error instanceof TypeError;
+}
+if (!releaseExtraThrew) throw new Error("release(extra) did not throw TypeError");
 
 if (import.meta.resolve("vael:os") !== "vael:os") throw new Error("canonical os specifier");
 if (import.meta.resolve("VAEL:os") !== "vael:os") throw new Error("scheme is not case-insensitive");

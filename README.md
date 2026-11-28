@@ -42,7 +42,7 @@ Remote loading (`https:`, `gh:`, `github:`, `jsr:`, and network `npm:` fetches) 
 | **Rust `Vael.engine`** | `"vael"` | `"vael-lite"` |
 | **Erasable `.ts` / `.mts`** | Yes (`deno_ast`) | Yes (`deno_ast`, opt-outable) |
 | **Async I/O, Timers & Server** | Yes (Tokio + Hyper + `vael:http` / `vael:db` / `vael:cron`) | Job queue only (no host timers or TCP server) |
-| **Built-in Modules** | 31 total (`20 vael:*` + `11 node:*`) | 25 sync total (`15 vael:*` + `10 node:*`, opt-outable) |
+| **Built-in Modules** | 43 total (`32 vael:*` + `11 node:*`) | 37 total (`27 vael:*` + `10 node:*`, opt-outable) |
 | **`npm:`, Remote & `vael.jsonc`** | Yes (`npm:`, `jsr:`, `gh:`/`github:`, `https:`, `vael.jsonc`; remote opt-in) | Yes (`npm:`, `jsr:`, `gh:`/`github:`, `https:`, `vael.jsonc`; blocking `ureq` + `rustls`, opt-outable) |
 | **Embedding Footprint** | Full V8 + Tokio + Hyper (`vaeljs-core`) | Small, zero-V8 / zero-Tokio / zero-Hyper (`vaeljs-lite-core`, `--no-default-features`) |
 
@@ -57,11 +57,12 @@ Built-ins are imported strictly by canonical `vael:*` or `node:*` specifiers (ba
 | `vael:http` | Go 1.22+ `ServeMux`, middleware, `.static()`, `serve()`, zero-socket `.fetch()` | `vjs` | [vael:http](https://vaeljs.com/modules/vael-http/) |
 | `vael:db` | SQLite (`openSqlite`), `@name`/`?` bindings, `transaction()` | `vjs` | [vael:db](https://vaeljs.com/modules/vael-db/) |
 | `vael:template` | Go `text/template` + Sprig helpers with `htmlEscape` | Both | [vael:template](https://vaeljs.com/modules/vael-template/) |
-| `vael:fs` | Bounded sync filesystem ops & `writeFileAtomic` | Both | [vael:fs](https://vaeljs.com/modules/vael-fs/) |
+| `vael:archive` | Hardened `tar`, `tar.gz`, `tar.zst`, and `zip` pack/unpack/list/read/extract/create (8 sync; +4 async on `vjs`) | Both | [vael:archive](https://vaeljs.com/modules/vael-archive/) |
+| `vael:fs`, `vael:fs/acl` | Bounded sync filesystem ops, `writeFileAtomic`, POSIX modes/ACLs, xattrs, and Windows DACLs | Both | [vael:fs](https://vaeljs.com/modules/vael-fs/) |
 | `vael:ssh` | Sync SSH exec with mandatory host trust (`hostKey` / `knownHosts`) | Both | [vael:ssh](https://vaeljs.com/modules/vael-ssh/) |
-| `vael:crypto` | AES-GCM/CBC, SHA-2, HMAC, PBKDF2, bcrypt, Shamir (13 sync; +7 async on `vjs`) | Both | [vael:crypto](https://vaeljs.com/modules/vael-crypto/) |
+| `vael:crypto` | AES-GCM/CBC, SHA-2, HMAC, BLAKE2b/2s/3, PBKDF2, bcrypt, Shamir (18 sync; +7 async on `vjs`) | Both | [vael:crypto](https://vaeljs.com/modules/vael-crypto/) |
 | `vael:age` | X25519 binary age v1 encryption & decryption | `vjs` | [vael:age](https://vaeljs.com/modules/vael-age/) |
-| `vael:os`, `vael:path` | Host target constants and lexical POSIX/Win32 path utilities | Both | [vael:os](https://vaeljs.com/modules/vael-os/), [vael:path](https://vaeljs.com/modules/vael-path/) |
+| `vael:os`, `vael:os/dirs`, `vael:path` | Host target constants, OS release probe, XDG/SpecialFolder dirs, and lexical POSIX/Win32 paths | Both | [vael:os](https://vaeljs.com/modules/vael-os/), [vael:path](https://vaeljs.com/modules/vael-path/) |
 | `vael:chars`, `vael:strings`, `vael:slices` | Unicode char classes, Unicode 16.0 case-folding, live array/char slices | Both | [vael:chars](https://vaeljs.com/modules/vael-chars/), [vael:strings](https://vaeljs.com/modules/vael-strings/), [vael:slices](https://vaeljs.com/modules/vael-slices/) |
 | `vael:test`, `vael:assert` | Registration test runner and structural/Promise assertions | Both | [vael:test](https://vaeljs.com/modules/vael-test/), [vael:assert](https://vaeljs.com/modules/vael-assert/) |
 | `vael:cron`, `vael:console`, `vael:stdio`, `vael:uuid` | UTC cron (`vjs`), formatted console, stdio (`vjs`), UUID v4/v7 | Both / `vjs` | [vael:cron](https://vaeljs.com/modules/vael-cron/), [vael:console](https://vaeljs.com/modules/vael-console/), [vael:stdio](https://vaeljs.com/modules/vael-stdio/), [vael:uuid](https://vaeljs.com/modules/vael-uuid/) |

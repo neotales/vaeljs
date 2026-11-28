@@ -33,12 +33,14 @@ use crate::assert::vaeljs_assert;
 use crate::builtins::vael_shim;
 use crate::cron::vaeljs_cron;
 use crate::crypto::vaeljs_crypto;
+use crate::crypto_blake::vaeljs_crypto_blake;
 use crate::crypto_cipher::vaeljs_crypto_cipher;
 use crate::crypto_hash::vaeljs_crypto_hash;
 use crate::crypto_shamir::vaeljs_crypto_shamir;
 #[cfg(feature = "vael-db")]
 use crate::db::vaeljs_db;
 use crate::fs::vaeljs_fs;
+use crate::fs_acl::vaeljs_fs_acl;
 use crate::jsr_loader::JsrModuleLoader;
 use crate::jsr_loader::Limits as JsrLimits;
 use crate::jsr_loader::RemoteRegistry;
@@ -48,6 +50,7 @@ use crate::loader::PreparedEntry;
 use crate::loader::module_format;
 #[cfg(feature = "npm")]
 use crate::npm_loader::NpmOptions;
+use crate::os::vaeljs_os;
 use crate::path::vaeljs_path;
 use crate::remote_redact::redact_core_error;
 use crate::ssh::vaeljs_ssh;
@@ -270,28 +273,27 @@ impl RuntimeOptions {
 impl Runtime {
     /// Creates a runtime and installs the console and built-in module shims.
     ///
-    /// The runtime has one realm. The `age`, `assert`, `chars`, `console`,
-    /// `cron`, `crypto`, `fs`, `os`, `path`, `slices`, `ssh`, `stdio`,
-    /// `strings`, `test`, and `uuid`
-    /// built-in modules are cached in that realm, and only their canonical
-    /// `vael:` import specifiers resolve to them; a bare name such as `age` is
-    /// not a built-in module specifier. A new `Runtime` creates a new realm,
-    /// new functions, and new module instances. The global `Vael` reports
-    /// `engine` `"vael"`, and `Vael.getBuiltInModulesList` returns one frozen
-    /// array of the canonical `vael:` specifiers in registration order. The
-    /// `age`, `cron`, `crypto`, `fs`, `path`, `ssh`, `stdio`, and `uuid` modules
-    /// register their private host ops in that realm before user code runs;
-    /// `chars` and `strings` are native Rust modules with no ECMAScript source,
-    /// `os`, `slices`, and `test` are plain ECMAScript, and `assert` calls one
-    /// private Promise-observation host op. The `cron` ops
-    /// take the runtime's own Tokio timer and resource table, so an undisposed
-    /// job keeps the event loop alive. The `console`
-    /// module's object is the console object the runtime installed: its default
-    /// export's value is that object, and its
-    /// named exports are that object's method values when the module is
-    /// evaluated. Importing it shares function identity and stream behaviour at
-    /// that point, and does not follow a replacement of the whole global
-    /// property.
+    /// The runtime has one realm. The core built-in modules (`age`, `assert`,
+    /// `chars`, `console`, `cron`, `crypto`, `fs`, `fs/acl`, `os`, `os/dirs`,
+    /// `path`, `slices`, `ssh`, `stdio`, `strings`, `test`, `uuid`) plus
+    /// enabled feature modules (`ansi`, `archive`, `db`, `exec`, `fetch`,
+    /// `fmt`, `http`, `template`, and `node:*` compatibility modules) are cached
+    /// in that realm, and only their canonical `vael:`/`node:` import
+    /// specifiers resolve to them; a bare name such as `age` is not a built-in
+    /// module specifier. A new `Runtime` creates a new realm, new functions,
+    /// and new module instances. The global `Vael` reports `engine` `"vael"`,
+    /// and `Vael.getBuiltInModulesList` returns one frozen array of the
+    /// canonical `vael:` specifiers in registration order. Native Rust ops are
+    /// registered in that realm before user code runs; `chars` and `strings` are
+    /// native Rust modules with no ECMAScript source, `slices` and `test` are
+    /// plain ECMAScript, and `assert` calls one private Promise-observation host
+    /// op. The `cron` ops take the runtime's own Tokio timer and resource table,
+    /// so an undisposed job keeps the event loop alive. The `console` module's
+    /// object is the console object the runtime installed: its default export's
+    /// value is that object, and its named exports are that object's method
+    /// values when the module is evaluated. Importing it shares function
+    /// identity and stream behaviour at that point, and does not follow a
+    /// replacement of the whole global property.
     ///
     /// This creates the V8 isolate inside a Tokio driver runtime with one worker
     /// thread, which stays alive for the life of the `Runtime` and services V8's
@@ -736,15 +738,20 @@ impl Runtime {
             vaeljs_assert::init(),
             vaeljs_cron::init(),
             vaeljs_crypto::init(),
+            vaeljs_crypto_blake::init(),
             vaeljs_crypto_cipher::init(),
             vaeljs_crypto_hash::init(),
             vaeljs_crypto_shamir::init(),
             vaeljs_fs::init(),
+            vaeljs_fs_acl::init(),
+            vaeljs_os::init(),
             vaeljs_path::init(),
             vaeljs_ssh::init(),
             vaeljs_stdio::init(),
             vaeljs_uuid::init(),
         ];
+        #[cfg(feature = "vael-archive")]
+        extensions.push(crate::archive::vaeljs_archive::init());
         #[cfg(feature = "vael-db")]
         extensions.push(vaeljs_db::init());
         #[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]

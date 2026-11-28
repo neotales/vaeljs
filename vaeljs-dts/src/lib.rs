@@ -10,12 +10,12 @@
 //! # Profiles
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
-//!   `console.{log,debug,info,warn,error}`, 29 `vael:*` built-in modules, and
-//!   11 `node:*` compatibility modules — 40 modules total).
+//!   `console.{log,debug,info,warn,error}`, 32 `vael:*` built-in modules, and
+//!   11 `node:*` compatibility modules — 43 modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   24 `vael:*` built-in modules, and 10 `node:*` compatibility modules —
-//!   34 modules total).
+//!   27 `vael:*` built-in modules, and 10 `node:*` compatibility modules —
+//!   37 modules total).
 //!
 //! # Example
 //!
@@ -45,12 +45,12 @@ use std::path::{Component, Path, PathBuf};
 #[non_exhaustive]
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
-    /// methods, 29 `vael:*` built-ins, and 11 `node:*` compatibility modules —
-    /// 40 modules total).
+    /// methods, 32 `vael:*` built-ins, and 11 `node:*` compatibility modules —
+    /// 43 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 24 `vael:*` built-ins, and 10
-    /// `node:*` compatibility modules — 34 modules total).
+    /// `console.{log,debug,info,warn,error}`, 27 `vael:*` built-ins, and 10
+    /// `node:*` compatibility modules — 37 modules total).
     Lite,
 }
 
@@ -188,6 +188,8 @@ const LITE_INDEX_DTS: &str = include_str!("../types/lite/index.d.ts");
 
 const VAEL_AGE_DTS: &str = include_str!("../types/vael/age.d.ts");
 const VAEL_ANSI_DTS: &str = include_str!("../types/vael/ansi.d.ts");
+const VAEL_ARCHIVE_DTS: &str = include_str!("../types/vael/archive.d.ts");
+const VAEL_ARCHIVE_LITE_DTS: &str = include_str!("../types/vael/archive.lite.d.ts");
 const VAEL_ASSERT_DTS: &str = include_str!("../types/vael/assert.d.ts");
 const VAEL_CHARS_DTS: &str = include_str!("../types/vael/chars.d.ts");
 const VAEL_CONSOLE_DTS: &str = include_str!("../types/vael/console.d.ts");
@@ -206,8 +208,10 @@ const VAEL_FMT_INSPECT_DTS: &str = include_str!("../types/vael/fmt/inspect.d.ts"
 const VAEL_FMT_PRINTF_DTS: &str = include_str!("../types/vael/fmt/printf.d.ts");
 const VAEL_FMT_STRIP_ANSI_CODE_DTS: &str = include_str!("../types/vael/fmt/strip-ansi-code.d.ts");
 const VAEL_FS_DTS: &str = include_str!("../types/vael/fs.d.ts");
+const VAEL_FS_ACL_DTS: &str = include_str!("../types/vael/fs/acl.d.ts");
 const VAEL_HTTP_DTS: &str = include_str!("../types/vael/http.d.ts");
 const VAEL_OS_DTS: &str = include_str!("../types/vael/os.d.ts");
+const VAEL_OS_DIRS_DTS: &str = include_str!("../types/vael/os/dirs.d.ts");
 const VAEL_PATH_DTS: &str = include_str!("../types/vael/path.d.ts");
 const VAEL_SLICES_DTS: &str = include_str!("../types/vael/slices.d.ts");
 const VAEL_SSH_DTS: &str = include_str!("../types/vael/ssh.d.ts");
@@ -253,6 +257,11 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/ansi.d.ts",
         specifier: Some("vael:ansi"),
         content: VAEL_ANSI_DTS,
+    },
+    DtsFile {
+        path: "vael/archive.d.ts",
+        specifier: Some("vael:archive"),
+        content: VAEL_ARCHIVE_DTS,
     },
     DtsFile {
         path: "vael/assert.d.ts",
@@ -330,6 +339,11 @@ const V8_FILES: &[DtsFile] = &[
         content: VAEL_FS_DTS,
     },
     DtsFile {
+        path: "vael/fs/acl.d.ts",
+        specifier: Some("vael:fs/acl"),
+        content: VAEL_FS_ACL_DTS,
+    },
+    DtsFile {
         path: "vael/http.d.ts",
         specifier: Some("vael:http"),
         content: VAEL_HTTP_DTS,
@@ -338,6 +352,11 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/os.d.ts",
         specifier: Some("vael:os"),
         content: VAEL_OS_DTS,
+    },
+    DtsFile {
+        path: "vael/os/dirs.d.ts",
+        specifier: Some("vael:os/dirs"),
+        content: VAEL_OS_DIRS_DTS,
     },
     DtsFile {
         path: "vael/path.d.ts",
@@ -463,6 +482,11 @@ const LITE_FILES: &[DtsFile] = &[
         content: VAEL_ANSI_DTS,
     },
     DtsFile {
+        path: "vael/archive.d.ts",
+        specifier: Some("vael:archive"),
+        content: VAEL_ARCHIVE_LITE_DTS,
+    },
+    DtsFile {
         path: "vael/assert.d.ts",
         specifier: Some("vael:assert"),
         content: VAEL_ASSERT_DTS,
@@ -528,9 +552,19 @@ const LITE_FILES: &[DtsFile] = &[
         content: VAEL_FS_DTS,
     },
     DtsFile {
+        path: "vael/fs/acl.d.ts",
+        specifier: Some("vael:fs/acl"),
+        content: VAEL_FS_ACL_DTS,
+    },
+    DtsFile {
         path: "vael/os.d.ts",
         specifier: Some("vael:os"),
         content: VAEL_OS_DTS,
+    },
+    DtsFile {
+        path: "vael/os/dirs.d.ts",
+        specifier: Some("vael:os/dirs"),
+        content: VAEL_OS_DIRS_DTS,
     },
     DtsFile {
         path: "vael/path.d.ts",
@@ -747,6 +781,40 @@ const ANSI_EXPORTS: ModuleExports = ModuleExports {
     has_default: false,
 };
 
+const ARCHIVE_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:archive",
+    exports: &[
+        "ArchiveError",
+        "create",
+        "createSync",
+        "detectFormat",
+        "extract",
+        "extractSync",
+        "list",
+        "listSync",
+        "packBytesSync",
+        "readEntry",
+        "readEntrySync",
+        "unpackBytesSync",
+    ],
+    has_default: false,
+};
+
+const ARCHIVE_LITE_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:archive",
+    exports: &[
+        "ArchiveError",
+        "createSync",
+        "detectFormat",
+        "extractSync",
+        "listSync",
+        "packBytesSync",
+        "readEntrySync",
+        "unpackBytesSync",
+    ],
+    has_default: false,
+};
+
 const ASSERT_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:assert",
     exports: &[
@@ -822,6 +890,11 @@ const CRYPTO_EXPORTS: ModuleExports = ModuleExports {
         "shamirSplitAsync",
         "shamirCombine",
         "shamirCombineAsync",
+        "blake3",
+        "blake3Keyed",
+        "blake3DeriveKey",
+        "blake2b",
+        "blake2s",
     ],
     has_default: false,
 };
@@ -842,6 +915,11 @@ const CRYPTO_LITE_EXPORTS: ModuleExports = ModuleExports {
         "bcryptVerify",
         "shamirSplit",
         "shamirCombine",
+        "blake3",
+        "blake3Keyed",
+        "blake3DeriveKey",
+        "blake2b",
+        "blake2s",
     ],
     has_default: false,
 };
@@ -996,6 +1074,23 @@ const FS_EXPORTS: ModuleExports = ModuleExports {
     has_default: false,
 };
 
+const FS_ACL_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:fs/acl",
+    exports: &[
+        "AclError",
+        "capabilities",
+        "getAclSync",
+        "getModeSync",
+        "getXattrSync",
+        "listXattrsSync",
+        "removeXattrSync",
+        "setAclSync",
+        "setModeSync",
+        "setXattrSync",
+    ],
+    has_default: false,
+};
+
 const HTTP_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:http",
     exports: &[
@@ -1033,7 +1128,28 @@ const HTTP_EXPORTS: ModuleExports = ModuleExports {
 
 const OS_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:os",
-    exports: &["platform", "arch"],
+    exports: &["platform", "arch", "release"],
+    has_default: false,
+};
+
+const OS_DIRS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:os/dirs",
+    exports: &[
+        "cacheDir",
+        "configDir",
+        "dataDir",
+        "desktopDir",
+        "documentsDir",
+        "downloadsDir",
+        "homeDir",
+        "localDataDir",
+        "picturesDir",
+        "runtimeDir",
+        "specialFolder",
+        "stateDir",
+        "tempDir",
+        "xdgDirs",
+    ],
     has_default: false,
 };
 
@@ -1334,6 +1450,7 @@ const NODE_URL_EXPORTS: ModuleExports = ModuleExports {
 const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     AGE_EXPORTS,
     ANSI_EXPORTS,
+    ARCHIVE_EXPORTS,
     ASSERT_EXPORTS,
     CHARS_EXPORTS,
     CONSOLE_EXPORTS,
@@ -1349,8 +1466,10 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     FMT_PRINTF_EXPORTS,
     FMT_STRIP_ANSI_CODE_EXPORTS,
     FS_EXPORTS,
+    FS_ACL_EXPORTS,
     HTTP_EXPORTS,
     OS_EXPORTS,
+    OS_DIRS_EXPORTS,
     PATH_EXPORTS,
     SLICES_EXPORTS,
     SSH_EXPORTS,
@@ -1376,6 +1495,7 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
 
 const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     ANSI_EXPORTS,
+    ARCHIVE_LITE_EXPORTS,
     ASSERT_EXPORTS,
     CHARS_EXPORTS,
     CONSOLE_EXPORTS,
@@ -1389,7 +1509,9 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     FMT_PRINTF_EXPORTS,
     FMT_STRIP_ANSI_CODE_EXPORTS,
     FS_EXPORTS,
+    FS_ACL_EXPORTS,
     OS_EXPORTS,
+    OS_DIRS_EXPORTS,
     PATH_EXPORTS,
     SLICES_EXPORTS,
     SSH_EXPORTS,

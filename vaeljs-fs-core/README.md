@@ -15,12 +15,16 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked -p vaeljs-fs-core --no-deps
 cargo tree --locked -p vaeljs-fs-core -e normal
 ```
 
-## Module surface
+## Module surfaces
 
-* `SPECIFIER`: `"vael:fs"`
-* `EXPORTS`: `readFile`, `readTextFile`, `writeFile`, `writeTextFile`,
-  `writeFileAtomic`, `exists`, `stat`, `lstat`, `readDir`, `mkdir`, `remove`,
-  `rename`, `copyFile`, `realpath`
+* **`vael:fs`** (`SPECIFIER` / `EXPORTS`): `readFile`, `readTextFile`,
+  `writeFile`, `writeTextFile`, `writeFileAtomic`, `exists`, `stat`, `lstat`,
+  `readDir`, `mkdir`, `remove`, `rename`, `copyFile`, `realpath`.
+* **`vael:fs/acl`** (`acl` module): POSIX permission modes (`get_mode`,
+  `set_mode`), POSIX.1e ACLs (`system.posix_acl_access` on Linux) and Windows
+  DACLs (`get_acl`, `set_acl`), extended attributes (`list_xattrs`, `get_xattr`,
+  `set_xattr`, `remove_xattr`), and `capabilities()`, with `AclErrorCode`
+  (`VAEL_FS_ACL_*`).
 
 ## Guarantees and error model
 

@@ -124,6 +124,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
 name = "ascii"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -339,6 +348,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "blake2"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b5d4d889834ee8ecfc0f8426ad30faf7cdcb10f741a8e6d7224d95325479f6f"
+dependencies = [
+ "digest 0.11.3",
+]
+
+[[package]]
+name = "blake3"
+version = "1.8.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64c0e36294adc8db531500e3f2b8ec75c4af9177271e9c6d33f93609d56e57cd"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq",
+ "cpufeatures 0.3.1",
+ "zeroize",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -472,6 +504,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "02f0e023adb368345ce0ca6cdfc0f24a06554468d0e8503e14a0841de79bfa69"
 dependencies = [
  "find-msvc-tools",
+ "jobserver",
+ "libc",
  "shlex 2.0.1",
 ]
 
@@ -578,6 +612,15 @@ name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
+
+[[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "cooked-waker"
@@ -1905,6 +1948,16 @@ name = "ixdtf"
 version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4754a1731458af0443709c9667302793d3f63cc90ec4ba4c8259f2b9515478e5"
+
+[[package]]
+name = "jobserver"
+version = "0.1.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+dependencies = [
+ "getrandom 0.4.3",
+ "libc",
+]
 
 [[package]]
 name = "js-sys"
@@ -4437,6 +4490,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "vaeljs-archive-core"
+version = "0.0.0-alpha.1"
+dependencies = [
+ "flate2",
+ "getrandom 0.4.3",
+ "libc",
+ "tempfile",
+ "thiserror",
+ "zstd",
+]
+
+[[package]]
 name = "vaeljs-builtins"
 version = "0.0.0-alpha.1"
 dependencies = [
@@ -4468,6 +4533,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "vaeljs-archive-core",
  "vaeljs-builtins",
  "vaeljs-crypto-core",
  "vaeljs-dbapi",
@@ -4480,6 +4546,7 @@ dependencies = [
  "vaeljs-module-policy",
  "vaeljs-node-core",
  "vaeljs-npm",
+ "vaeljs-os-core",
  "vaeljs-remote",
  "vaeljs-ssh-core",
  "vaeljs-template-core",
@@ -4493,6 +4560,8 @@ dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.10.3",
  "bcrypt",
+ "blake2",
+ "blake3",
  "cbc",
  "getrandom 0.4.3",
  "hmac",
@@ -4545,8 +4614,10 @@ name = "vaeljs-fs-core"
 version = "0.0.0-alpha.1"
 dependencies = [
  "getrandom 0.4.3",
+ "libc",
  "tempfile",
  "thiserror",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4585,6 +4656,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "url",
+ "vaeljs-archive-core",
  "vaeljs-builtins",
  "vaeljs-crypto-core",
  "vaeljs-dts",
@@ -4595,6 +4667,7 @@ dependencies = [
  "vaeljs-module-policy",
  "vaeljs-node-core",
  "vaeljs-npm",
+ "vaeljs-os-core",
  "vaeljs-remote",
  "vaeljs-ssh-core",
  "vaeljs-template-core",
@@ -4652,6 +4725,13 @@ dependencies = [
  "vaeljs-module-policy",
  "vaeljs-remote",
  "zeroize",
+]
+
+[[package]]
+name = "vaeljs-os-core"
+version = "0.0.0-alpha.1"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5171,4 +5251,32 @@ dependencies = [
  "potential_utf",
  "resb",
  "serde",
+]
+
+[[package]]
+name = "zstd"
+version = "0.14.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "8.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+dependencies = [
+ "cc",
+ "pkg-config",
 ]

@@ -50,6 +50,9 @@ fn expected_list() -> (String, usize) {
     if cfg!(feature = "vael-ansi") {
         entries.push(r#""vael:ansi""#);
     }
+    if cfg!(feature = "vael-archive") {
+        entries.push(r#""vael:archive""#);
+    }
     if cfg!(feature = "vael-assert") {
         entries.push(r#""vael:assert""#);
     }
@@ -78,9 +81,11 @@ fn expected_list() -> (String, usize) {
     }
     if cfg!(feature = "vael-fs") {
         entries.push(r#""vael:fs""#);
+        entries.push(r#""vael:fs/acl""#);
     }
     if cfg!(feature = "vael-os") {
         entries.push(r#""vael:os""#);
+        entries.push(r#""vael:os/dirs""#);
     }
     if cfg!(feature = "vael-path") {
         entries.push(r#""vael:path""#);
@@ -1157,4 +1162,433 @@ test("deep thenable chain", () => {
         "{:?}",
         report.failures
     );
+}
+
+#[cfg(feature = "vael-os")]
+#[test]
+fn os_release_and_dirs_work_end_to_end() {
+    let mut runtime = Runtime::new().expect("runtime");
+    runtime
+        .run_source(
+            "os_dirs.js",
+            r#"
+import { arch, platform, release } from "vael:os";
+import * as dirs from "vael:os/dirs";
+
+if (typeof arch !== "string" || typeof platform !== "string") {
+    throw new Error("arch/platform must be strings");
+}
+const rel = release();
+if (!Object.isFrozen(rel)) throw new Error("release() must return a frozen object");
+for (const key of ["id", "name", "prettyName", "version", "versionId", "codename", "build", "edition", "variant"]) {
+    if (typeof rel[key] !== "string") throw new Error(`release.${key} must be a string`);
+}
+if (!["desktop", "server", "domain-controller", "unknown"].includes(rel.variant)) {
+    throw new Error(`unexpected variant: ${rel.variant}`);
+}
+
+if (typeof dirs.tempDir() !== "string" || dirs.tempDir().length === 0) {
+    throw new Error("tempDir() must return a non-empty string");
+}
+for (const fnName of [
+    "homeDir", "configDir", "dataDir", "localDataDir", "cacheDir",
+    "stateDir", "runtimeDir", "desktopDir", "documentsDir", "downloadsDir", "picturesDir",
+]) {
+    const val = dirs[fnName]();
+    if (val !== null && typeof val !== "string") {
+        throw new Error(`${fnName}() must return string | null`);
+    }
+}
+
+const xdg = dirs.xdgDirs();
+if (!Object.isFrozen(xdg) || !Object.isFrozen(xdg.dataDirs) || !Object.isFrozen(xdg.configDirs)) {
+    throw new Error("xdgDirs() and its arrays must be frozen");
+}
+for (const k of ["configHome", "dataHome", "cacheHome", "stateHome", "runtimeDir"]) {
+    if (xdg[k] !== null && typeof xdg[k] !== "string") {
+        throw new Error(`xdgDirs().${k} must be string | null`);
+    }
+}
+
+if (dirs.specialFolder("Temp") !== dirs.tempDir()) {
+    throw new Error("specialFolder('Temp') must match tempDir()");
+}
+if (dirs.specialFolder("user-profile") !== dirs.homeDir()) {
+    throw new Error("specialFolder('user-profile') must match homeDir()");
+}
+
+for (const bad of [123, null, undefined, {}, "NotARealSpecialFolder"]) {
+    let threwType = false;
+    try {
+        dirs.specialFolder(bad);
+    } catch (err) {
+        threwType = err instanceof TypeError;
+    }
+    if (!threwType) throw new Error(`specialFolder(${String(bad)}) did not throw TypeError`);
+}
+"#,
+        )
+        .expect("os release and dirs");
+}
+
+#[cfg(feature = "vael-archive")]
+#[test]
+fn archive_roundtrip_limits_zip_bomb_and_primordial_safety() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let dir_str = dir.path().to_str().expect("utf8").replace('\\', "\\\\");
+    let mut runtime = Runtime::new().expect("runtime");
+    let source = format!(
+        r#"
+import {{
+    ArchiveError,
+    createSync,
+    detectFormat,
+    extractSync,
+    listSync,
+    packBytesSync,
+    readEntrySync,
+    unpackBytesSync,
+}} from "vael:archive";
+
+function decodeAscii(bytes) {{
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 1) out += String.fromCharCode(bytes[i]);
+    return out;
+}}
+
+if (detectFormat("bundle.tar.gz") !== "tar.gz") throw new Error("detectFormat .tar.gz");
+if (detectFormat("bundle.tzst") !== "tar.zst") throw new Error("detectFormat .tzst");
+if (detectFormat("bundle.zip") !== "zip") throw new Error("detectFormat .zip");
+if (detectFormat("notes.txt") !== null) throw new Error("detectFormat unknown");
+
+for (const fmt of ["tar", "tar.gz", "tar.zst", "zip"]) {{
+    const packed = packBytesSync(
+        [
+            {{ path: "pkg", isDir: true }},
+            {{ path: "pkg/hello.txt", data: "hello " + fmt, mode: 0o644 }},
+        ],
+        {{ format: fmt }},
+    );
+    if (detectFormat(packed) !== fmt) throw new Error(`magic detect failed for ${{fmt}}`);
+    const unpacked = unpackBytesSync(packed);
+    if (unpacked.length !== 2 || !unpacked[0].isDir || unpacked[1].path !== "pkg/hello.txt") {{
+        throw new Error(`unpack mismatch for ${{fmt}}`);
+    }}
+    if (decodeAscii(unpacked[1].data) !== "hello " + fmt) {{
+        throw new Error(`payload mismatch for ${{fmt}}`);
+    }}
+}}
+
+// Zip bomb detection maps to VAEL_ARCHIVE_ZIP_BOMB
+const zeros = new Uint8Array(1200 * 1024);
+const bomb = packBytesSync([{{ path: "zeros.bin", data: zeros }}], {{ format: "tar.gz" }});
+let bombCode = null;
+try {{
+    unpackBytesSync(bomb, {{ limits: {{ maxCompressionRatio: 5 }} }});
+}} catch (err) {{
+    if (!(err instanceof ArchiveError) || !(err instanceof Error) || err.name !== "ArchiveError") {{
+        throw new Error("bomb error must be ArchiveError");
+    }}
+    bombCode = err.code;
+}}
+if (bombCode !== "VAEL_ARCHIVE_ZIP_BOMB") {{
+    throw new Error(`expected VAEL_ARCHIVE_ZIP_BOMB, got ${{bombCode}}`);
+}}
+
+// Traversal rejection
+let traversalCode = null;
+try {{
+    packBytesSync([{{ path: "../evil.txt", data: "x" }}], {{ format: "tar" }});
+}} catch (err) {{
+    traversalCode = err instanceof ArchiveError ? err.code : null;
+}}
+if (traversalCode !== "VAEL_ARCHIVE_UNSAFE_PATH") {{
+    throw new Error(`expected VAEL_ARCHIVE_UNSAFE_PATH, got ${{traversalCode}}`);
+}}
+
+// Strict plain-object option validation
+for (const badOpts of [null, [], "tar", {{ format: "tar", unknownKey: 1 }}, {{ get format() {{ return "tar"; }} }}]) {{
+    let threwType = false;
+    try {{
+        packBytesSync([{{ path: "a.txt", data: "a" }}], badOpts);
+    }} catch (err) {{
+        threwType = err instanceof TypeError;
+    }}
+    if (!threwType) throw new Error("bad pack options did not throw TypeError");
+}}
+
+// Disk createSync / listSync / readEntrySync / extractSync
+const root = "{dir_str}";
+const srcFile = `${{root}}/src.txt`;
+// Create a zip from a directory containing src_sub/hello.txt via extractSync first or write via createSync
+const archivePath = `${{root}}/out.tar.zst`;
+const created = createSync(
+    archivePath,
+    [{{ path: `${{root}}`, archivePath: "empty_root" }}],
+    {{ format: "tar.zst", overwrite: false }},
+);
+if (created.path !== archivePath || created.entriesWritten < 1 || created.archiveBytes === 0) {{
+    throw new Error(`unexpected createSync result: ${{JSON.stringify(created)}}`);
+}}
+
+const listed = listSync(archivePath);
+if (!Array.isArray(listed) || listed.length === 0) throw new Error("listSync failed");
+
+const extractDir = `${{root}}/extracted`;
+const extRes = extractSync(archivePath, extractDir, {{ overwrite: true }});
+if (extRes.dirsCreated < 1) throw new Error("extractSync dirsCreated mismatch");
+
+let missingCode = null;
+try {{
+    readEntrySync(archivePath, "does-not-exist.txt");
+}} catch (err) {{
+    missingCode = err instanceof ArchiveError ? err.code : null;
+}}
+if (missingCode !== "VAEL_ARCHIVE_ENTRY_NOT_FOUND") {{
+    throw new Error(`expected VAEL_ARCHIVE_ENTRY_NOT_FOUND, got ${{missingCode}}`);
+}}
+
+// Verify ArchiveError survives global Error poisoning
+const OrigArchiveError = ArchiveError;
+globalThis.Error = function () {{ throw new Error("poisoned Error"); }};
+try {{
+    unpackBytesSync(new Uint8Array([1, 2, 3]), {{ format: "zip" }});
+    throw new Error("expected invalid archive error");
+}} catch (err) {{
+    if (!(err instanceof OrigArchiveError) || err.code !== "VAEL_ARCHIVE_INVALID_ARCHIVE") {{
+        throw new Error(`poisoned ArchiveError check failed: ${{err}}`);
+    }}
+}}
+let existsCode = null;
+try {{
+    createSync(archivePath, [{{ path: `${{root}}`, archivePath: "dup" }}], {{ format: "tar.zst" }});
+}} catch (err) {{
+    existsCode = err instanceof OrigArchiveError ? err.code : null;
+}}
+if (existsCode !== "VAEL_ARCHIVE_ALREADY_EXISTS") {{
+    throw new Error(`expected VAEL_ARCHIVE_ALREADY_EXISTS, got ${{existsCode}}`);
+}}
+const _unusedSrc = srcFile;
+"#
+    );
+    runtime
+        .run_source("archive_e2e.js", &source)
+        .expect("archive e2e");
+}
+
+#[cfg(feature = "vael-fs")]
+#[test]
+fn fs_acl_mode_acl_and_xattr_work_end_to_end() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file_path = dir.path().join("target.txt");
+    fs::write(&file_path, b"acl-test").expect("write target");
+    let file_str = file_path.to_str().expect("utf8").replace('\\', "\\\\");
+    let missing_str = dir
+        .path()
+        .join("missing.txt")
+        .to_str()
+        .expect("utf8")
+        .replace('\\', "\\\\");
+
+    let mut runtime = Runtime::new().expect("runtime");
+    let source = format!(
+        r#"
+import {{
+    AclError,
+    capabilities,
+    getAclSync,
+    getModeSync,
+    getXattrSync,
+    listXattrsSync,
+    removeXattrSync,
+    setAclSync,
+    setModeSync,
+    setXattrSync,
+}} from "vael:fs/acl";
+
+function decodeAscii(bytes) {{
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 1) out += String.fromCharCode(bytes[i]);
+    return out;
+}}
+
+const caps = capabilities();
+if (!Object.isFrozen(caps) || typeof caps.platform !== "string" || typeof caps.posixMode !== "boolean") {{
+    throw new Error("capabilities() contract mismatch");
+}}
+
+const target = "{file_str}";
+setModeSync(target, 0o640);
+const m = getModeSync(target);
+if (!Object.isFrozen(m)) throw new Error("getModeSync must return frozen object");
+if (caps.posixMode && m.permissions !== 0o640) {{
+    throw new Error(`expected 0o640, got ${{m.permissions}}`);
+}}
+
+const acl = getAclSync(target);
+if (!Object.isFrozen(acl) || !Array.isArray(acl.entries) || acl.entries.length === 0) {{
+    throw new Error("getAclSync contract mismatch");
+}}
+if (caps.posixMode) {{
+    setAclSync(target, [
+        {{ principal: "owner", allow: true, read: true, write: true, execute: false }},
+        {{ principal: "group", allow: true, read: true, write: false, execute: false }},
+        {{ principal: "other", allow: true, read: false, write: false, execute: false }},
+    ]);
+}}
+
+// Missing file throws AclError with VAEL_FS_ACL_NOT_FOUND
+let notFoundCode = null;
+try {{
+    getModeSync("{missing_str}");
+}} catch (err) {{
+    if (!(err instanceof AclError) || !(err instanceof Error) || err.name !== "AclError") {{
+        throw new Error("expected AclError");
+    }}
+    notFoundCode = err.code;
+}}
+if (notFoundCode !== "VAEL_FS_ACL_NOT_FOUND") {{
+    throw new Error(`expected VAEL_FS_ACL_NOT_FOUND, got ${{notFoundCode}}`);
+}}
+
+// Strict option validation
+for (const bad of [null, [], {{ unknown: true }}, {{ followSymlinks: "yes" }}]) {{
+    let threwType = false;
+    try {{
+        getModeSync(target, bad);
+    }} catch (err) {{
+        threwType = err instanceof TypeError;
+    }}
+    if (!threwType) throw new Error("bad acl options did not throw TypeError");
+}}
+
+// Xattr check (handles ENOTSUP/EOPNOTSUPP cleanly if tmpfs disallows user.* xattrs)
+if (caps.xattr) {{
+    try {{
+        setXattrSync(target, "user.vael_test", "hello-xattr");
+        const list = listXattrsSync(target);
+        if (!list.includes("user.vael_test")) throw new Error("xattr missing after set");
+        const val = getXattrSync(target, "user.vael_test");
+        if (!(val instanceof Uint8Array) || decodeAscii(val) !== "hello-xattr") {{
+            throw new Error("xattr value mismatch");
+        }}
+        removeXattrSync(target, "user.vael_test");
+        if (getXattrSync(target, "user.vael_test") !== null) {{
+            throw new Error("xattr still present after remove");
+        }}
+    }} catch (err) {{
+        if (!(err instanceof AclError) || err.code !== "VAEL_FS_ACL_UNSUPPORTED") {{
+            throw err;
+        }}
+    }}
+}}
+"#
+    );
+    runtime.run_source("acl_e2e.js", &source).expect("acl e2e");
+}
+
+#[cfg(feature = "vael-crypto")]
+#[test]
+fn crypto_blake2_and_blake3_vectors_and_validation() {
+    let mut runtime = Runtime::new().expect("runtime");
+    runtime
+        .run_source(
+            "blake.js",
+            r#"
+import {
+    blake2b,
+    blake2s,
+    blake3,
+    blake3DeriveKey,
+    blake3Keyed,
+} from "vael:crypto";
+
+function toHex(bytes) {
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 1) {
+        out += bytes[i].toString(16).padStart(2, "0");
+    }
+    return out;
+}
+
+// Official BLAKE3 empty string vector (32 bytes)
+const b3Empty = blake3("");
+if (!(b3Empty instanceof Uint8Array) || b3Empty.length !== 32) {
+    throw new Error("blake3 default output length must be 32");
+}
+if (toHex(b3Empty) !== "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262") {
+    throw new Error(`blake3 empty vector mismatch: ${toHex(b3Empty)}`);
+}
+const b3Xof = blake3(new Uint8Array(0), { outputLength: 64 });
+if (b3Xof.length !== 64 || !toHex(b3Xof).startsWith(toHex(b3Empty))) {
+    throw new Error("blake3 XOF prefix mismatch");
+}
+
+// Keyed BLAKE3 empty input with official test key
+const keyStr = "whats the Elvish word for friend";
+const key32 = new Uint8Array(keyStr.length);
+for (let i = 0; i < keyStr.length; i += 1) key32[i] = keyStr.charCodeAt(i);
+const b3Keyed = blake3Keyed(key32, "");
+if (toHex(b3Keyed) !== "92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26") {
+    throw new Error(`blake3Keyed mismatch: ${toHex(b3Keyed)}`);
+}
+
+// BLAKE3 deriveKey with official test context
+const b3Derived = blake3DeriveKey("BLAKE3 2019-12-27 16:29:52 test vectors context", "");
+if (toHex(b3Derived) !== "2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d") {
+    throw new Error(`blake3DeriveKey mismatch: ${toHex(b3Derived)}`);
+}
+
+// Official RFC 7693 BLAKE2b("abc") and BLAKE2s("abc")
+const b2bAbc = blake2b("abc");
+if (b2bAbc.length !== 64 || toHex(b2bAbc) !== "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923") {
+    throw new Error(`blake2b('abc') mismatch: ${toHex(b2bAbc)}`);
+}
+const b2sAbc = blake2s("abc");
+if (b2sAbc.length !== 32 || toHex(b2sAbc) !== "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982") {
+    throw new Error(`blake2s('abc') mismatch: ${toHex(b2sAbc)}`);
+}
+
+// Keyed BLAKE2b / BLAKE2s & empty key equivalence
+const k16 = new Uint8Array(16).fill(7);
+if (blake2b("data", { key: k16, outputLength: 32 }).length !== 32) {
+    throw new Error("blake2b keyed length mismatch");
+}
+if (toHex(blake2s("abc", { key: new Uint8Array(0) })) !== toHex(b2sAbc)) {
+    throw new Error("blake2s empty key must match unkeyed");
+}
+
+// Bad key length throws VAEL_CRYPTO_KEY
+let keyErrCode = null;
+try {
+    blake3Keyed(new Uint8Array(31), "x");
+} catch (err) {
+    keyErrCode = err.code;
+}
+if (keyErrCode !== "VAEL_CRYPTO_KEY") {
+    throw new Error(`expected VAEL_CRYPTO_KEY, got ${keyErrCode}`);
+}
+
+// Out-of-range outputLength throws RangeError; bad options throw TypeError
+for (const badLen of [0, 65]) {
+    let threwRange = false;
+    try {
+        blake2b("x", { outputLength: badLen });
+    } catch (err) {
+        threwRange = err instanceof RangeError;
+    }
+    if (!threwRange) throw new Error(`blake2b outputLength ${badLen} did not throw RangeError`);
+}
+for (const badOpts of [null, [], { extra: 1 }, { outputLength: "32" }]) {
+    let threwType = false;
+    try {
+        blake3("x", badOpts);
+    } catch (err) {
+        threwType = err instanceof TypeError;
+    }
+    if (!threwType) throw new Error("blake3 bad options did not throw TypeError");
+}
+"#,
+        )
+        .expect("crypto blake2/3");
 }

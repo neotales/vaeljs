@@ -678,3 +678,64 @@ for (const spec of specs) {
 "#)
     .expect("fmt absent");
 }
+
+#[test]
+#[cfg(feature = "vael-archive")]
+fn archive_is_present_when_its_feature_is_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (!list.includes("vael:archive")) {
+    throw new Error(`archive is missing from the list: ${JSON.stringify(list)}`);
+}
+if (list.includes("archive")) {
+    throw new Error(`a bare archive name is listed: ${JSON.stringify(list)}`);
+}
+const registry = Vael.getBuiltInModule("vael:archive");
+if (registry === undefined || typeof registry !== "object" || !Object.isFrozen(registry)) {
+    throw new Error("the archive registry object is missing or unfrozen");
+}
+if (Vael.getBuiltInModule("archive") !== undefined) {
+    throw new Error("the registry accepted a bare archive name");
+}
+const namespace = await import("vael:archive");
+if (namespace === registry) {
+    throw new Error("the ES module namespace must be distinct from the registry object");
+}
+if ("default" in namespace) {
+    throw new Error("vael:archive must not have a default export");
+}
+if (namespace.packBytesSync !== registry.packBytesSync || namespace.ArchiveError !== registry.ArchiveError) {
+    throw new Error("the namespace export is not the registry export");
+}
+if (namespace.detectFormat("hello.tar.zst") !== "tar.zst") {
+    throw new Error("vael:archive detectFormat failed");
+}
+"#)
+    .expect("archive feature");
+}
+
+#[test]
+#[cfg(not(feature = "vael-archive"))]
+fn archive_is_absent_when_its_feature_is_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (list.includes("vael:archive") || list.includes("archive")) {
+    throw new Error(`archive is still listed: ${JSON.stringify(list)}`);
+}
+if (Vael.getBuiltInModule("vael:archive") !== undefined) {
+    throw new Error("the canonical archive registry object is still present");
+}
+if (Vael.getBuiltInModule("archive") !== undefined) {
+    throw new Error("a bare archive name returned a module");
+}
+let imported = false;
+try {
+    await import("vael:archive");
+    imported = true;
+} catch {
+    // Expected: the loader has no archive entry.
+}
+if (imported) throw new Error("vael:archive was importable while disabled");
+"#)
+    .expect("archive absent");
+}

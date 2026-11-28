@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "vaeljs-archive-core",
     "vaeljs-builtins",
     "vaeljs-core",
     "vaeljs-crypto-core",
@@ -14,6 +15,7 @@ members = [
     "vaeljs-manifest",
     "vaeljs-module-policy",
     "vaeljs-node-core",
+    "vaeljs-os-core",
     "vaeljs-remote",
     "vaeljs-npm",
     "vaeljs-ssh-core",
@@ -30,6 +32,7 @@ exclude = ["vendor/deno_core", "vendor/neotales-dbapi"]
 # `vaeljs-builtins` is engine-neutral and has no engine dependency; it is part of
 # the default test and lint set.
 default-members = [
+    "vaeljs-archive-core",
     "vaeljs-builtins",
     "vaeljs-core",
     "vaeljs-crypto-core",
@@ -43,6 +46,7 @@ default-members = [
     "vaeljs-manifest",
     "vaeljs-module-policy",
     "vaeljs-node-core",
+    "vaeljs-os-core",
     "vaeljs-remote",
     "vaeljs-npm",
     "vaeljs-ssh-core",
@@ -90,6 +94,8 @@ bcrypt = { version = "0.19.3" }
 deno_ast = { version = "0.53.3", default-features = false, features = ["type_strip"] }
 deno_core = "0.413.0"
 deno_error = "0.7"
+# Engine-neutral archive core for `vael:archive` (`tar`, `tar.gz`, `tar.zst`, `zip`).
+vaeljs-archive-core = { version = "0.0.0-alpha.1", path = "vaeljs-archive-core" }
 # Engine-neutral Vael built-in source and metadata. Shared by the V8 and QuickJS
 # runtimes; it has no engine dependency. Each dependent selects modules through
 # its features.
@@ -114,6 +120,9 @@ vaeljs-http-core = { version = "0.0.0-alpha.1", path = "vaeljs-http-core" }
 vaeljs-manifest = { version = "0.0.0-alpha.1", path = "vaeljs-manifest" }
 # Engine-neutral shared Rust backend for `node:*` built-in modules.
 vaeljs-node-core = { version = "0.0.0-alpha.1", path = "vaeljs-node-core" }
+# Engine-neutral OS release metadata, XDG Base Directory, and .NET SpecialFolder core
+# for `vael:os` and `vael:os/dirs`. Has no JS engine, Tokio, or Hyper dependency.
+vaeljs-os-core = { version = "0.0.0-alpha.1", path = "vaeljs-os-core" }
 # Engine-neutral npm specifier, SemVer, package.json, exports, CAS tarball, lockfile,
 # and virtual graph resolver.
 vaeljs-npm = { version = "0.0.0-alpha.1", path = "vaeljs-npm" }
@@ -143,6 +152,9 @@ hyper-util = { version = "0.1", features = ["tokio", "http1"] }
 # SHA-2 and HMAC are the RustCrypto crates already linked transitively by the
 # neotales age and SSH backends. The `vael:crypto` hash surface uses the same
 # reviewed versions directly.
+# SIMD BLAKE3 and RustCrypto BLAKE2b/BLAKE2s (reusing workspace digest 0.11.3 and zeroize 1.9.0).
+blake2 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
+blake3 = { version = "1.8.8", features = ["zeroize"] }
 hmac = { version = "0.13.0", default-features = false }
 pbkdf2 = { version = "0.13.0", default-features = false, features = ["sha2"] }
 # JSR resolver groundwork: SemVer requirement matching and registry JSON. All
@@ -189,6 +201,8 @@ url = "2"
 # Unicode General_Category lookup for `vaeljs-builtins::chars`. The crate ships
 # the Unicode 16.0 tables, is `no_std`, and has no dependencies of its own.
 unicode-general-category = "1.1.0"
+# Zstandard compression/decompression for `.tar.zst` / `.tzst` archives.
+zstd = { version = "0.14.5", default-features = false }
 
 # Strip symbol tables from shipped release binaries (`vjs` and `vjs-lite`) across
 # all 6 release targets while preserving unwind tables for clean panics.

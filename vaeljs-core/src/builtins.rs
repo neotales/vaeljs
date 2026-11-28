@@ -171,6 +171,22 @@ const ANSI_IMPL_TOKEN: &str = "// __VAEL_ANSI_IMPL__";
 /// The marker replaced with the `ansi` registry entry.
 const ANSI_REGISTRY_TOKEN: &str = "// __VAEL_ANSI_REGISTRY_ENTRY__";
 
+/// The marker replaced with the `archive` implementation source.
+const ARCHIVE_IMPL_TOKEN: &str = "// __VAEL_ARCHIVE_IMPL__";
+
+/// The marker replaced with the `archive` registry entry.
+const ARCHIVE_REGISTRY_TOKEN: &str = "// __VAEL_ARCHIVE_REGISTRY_ENTRY__";
+
+/// The `vael:archive` factory source, compiled in only when `vael-archive` is enabled.
+#[cfg(feature = "vael-archive")]
+const ARCHIVE_IMPL_SOURCE: &str = include_str!("builtins/archive.js");
+
+/// The marker replaced with the `fs/acl` implementation source.
+const FS_ACL_IMPL_TOKEN: &str = "// __VAEL_FS_ACL_IMPL__";
+
+/// The `vael:fs/acl` factory source.
+const FS_ACL_IMPL_SOURCE: &str = include_str!("builtins/fs-acl.js");
+
 /// The marker replaced with the `fmt` implementation source.
 const FMT_IMPL_TOKEN: &str = "// __VAEL_FMT_IMPL__";
 
@@ -270,7 +286,23 @@ pub(crate) fn vael_shim() -> String {
         .replace(OS_ARCH_TOKEN, &js_string(vaeljs_builtins::os::arch()))
         .replace(ASSERT_IMPL_TOKEN, vaeljs_builtins::assert::FACTORY_SOURCE)
         .replace(PATH_IMPL_TOKEN, vaeljs_builtins::path::FACTORY_SOURCE)
-        .replace(TEST_IMPL_TOKEN, vaeljs_builtins::test::FACTORY_SOURCE);
+        .replace(TEST_IMPL_TOKEN, vaeljs_builtins::test::FACTORY_SOURCE)
+        .replace(
+            FS_ACL_IMPL_TOKEN,
+            &format!("const fsAcl = (\n{FS_ACL_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"),
+        );
+
+    #[cfg(feature = "vael-archive")]
+    let shim = shim
+        .replace(
+            ARCHIVE_IMPL_TOKEN,
+            &format!("const archive = (\n{ARCHIVE_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"),
+        )
+        .replace(ARCHIVE_REGISTRY_TOKEN, "[\"vael:archive\", archive],");
+    #[cfg(not(feature = "vael-archive"))]
+    let shim = shim
+        .replace(ARCHIVE_IMPL_TOKEN, "")
+        .replace(ARCHIVE_REGISTRY_TOKEN, "");
 
     #[cfg(feature = "vael-ansi")]
     let shim = shim
@@ -394,6 +426,9 @@ pub(crate) fn vael_shim() -> String {
     debug_assert!(!shim.contains(ASSERT_IMPL_TOKEN));
     debug_assert!(!shim.contains(ANSI_IMPL_TOKEN));
     debug_assert!(!shim.contains(ANSI_REGISTRY_TOKEN));
+    debug_assert!(!shim.contains(ARCHIVE_IMPL_TOKEN));
+    debug_assert!(!shim.contains(ARCHIVE_REGISTRY_TOKEN));
+    debug_assert!(!shim.contains(FS_ACL_IMPL_TOKEN));
     debug_assert!(!shim.contains(FMT_IMPL_TOKEN));
     debug_assert!(!shim.contains(FMT_REGISTRY_TOKEN));
     debug_assert!(!shim.contains(PATH_IMPL_TOKEN));
@@ -464,6 +499,17 @@ pub(crate) const ANSI_SPECIFIER: &str = vaeljs_builtins::ansi::SPECIFIER;
 /// The ECMAScript module source served for [`ANSI_SPECIFIER`].
 #[cfg(feature = "vael-ansi")]
 const ANSI_MODULE: &str = vaeljs_builtins::ansi::ESM_SOURCE;
+
+/// The canonical module specifier for the `archive` built-in.
+///
+/// Only `vael:archive` resolves to this URL. With `vael-archive` off, the
+/// specifier is absent from the name and source tables and the loader rejects it.
+#[cfg(feature = "vael-archive")]
+pub(crate) const ARCHIVE_SPECIFIER: &str = vaeljs_archive_core::SPECIFIER;
+
+/// The ECMAScript module source served for [`ARCHIVE_SPECIFIER`].
+#[cfg(feature = "vael-archive")]
+const ARCHIVE_MODULE: &str = include_str!("builtins/archive.esm.js");
 
 /// The canonical module specifier for the `assert` built-in.
 ///
@@ -635,6 +681,12 @@ pub(crate) const FS_SPECIFIER: &str = vaeljs_fs_core::SPECIFIER;
 /// call host ops registered by [`crate::fs`].
 const FS_MODULE: &str = include_str!("builtins/fs.esm.js");
 
+/// The canonical module specifier for the `fs/acl` built-in.
+pub(crate) const FS_ACL_SPECIFIER: &str = vaeljs_fs_core::acl::SPECIFIER;
+
+/// The ECMAScript module source served for [`FS_ACL_SPECIFIER`].
+const FS_ACL_MODULE: &str = include_str!("builtins/fs-acl.esm.js");
+
 /// The canonical module specifier for the `http` built-in.
 ///
 /// Only `vael:http` resolves to this URL. With `vael-http` off, the specifier is
@@ -655,11 +707,17 @@ pub(crate) const OS_SPECIFIER: &str = vaeljs_builtins::os::SPECIFIER;
 
 /// The ECMAScript module source served for [`OS_SPECIFIER`].
 ///
-/// It re-exports the two build-target constants from the public `os` module
+/// Re-exports `platform`, `arch`, and `release` from the public `os` module
 /// object, so the module and `Vael.getBuiltInModule("vael:os")` share identity.
-/// The values are substituted into [`vael_shim`]; the module calls no host op and
-/// reads no environment variable or operating-system file.
+/// `platform` and `arch` are substituted into [`vael_shim`]; `release()` is
+/// backed by [`crate::os`].
 const OS_MODULE: &str = include_str!("builtins/os.esm.js");
+
+/// The canonical module specifier for the `os/dirs` built-in.
+pub(crate) const OS_DIRS_SPECIFIER: &str = "vael:os/dirs";
+
+/// The ECMAScript module source served for [`OS_DIRS_SPECIFIER`].
+const OS_DIRS_MODULE: &str = include_str!("builtins/os-dirs.esm.js");
 
 /// The canonical module specifier for the `ssh` built-in.
 ///
@@ -825,6 +883,8 @@ const BUILTINS: &[(&str, &str)] = &[
     ("age", AGE_SPECIFIER),
     #[cfg(feature = "vael-ansi")]
     ("ansi", ANSI_SPECIFIER),
+    #[cfg(feature = "vael-archive")]
+    ("archive", ARCHIVE_SPECIFIER),
     ("assert", ASSERT_SPECIFIER),
     #[cfg(feature = "vael-chars")]
     ("chars", CHARS_SPECIFIER),
@@ -850,9 +910,11 @@ const BUILTINS: &[(&str, &str)] = &[
     #[cfg(feature = "vael-fmt")]
     ("fmt/strip-ansi-code", FMT_STRIP_ANSI_CODE_SPECIFIER),
     ("fs", FS_SPECIFIER),
+    ("fs/acl", FS_ACL_SPECIFIER),
     #[cfg(feature = "vael-http")]
     ("http", HTTP_SPECIFIER),
     ("os", OS_SPECIFIER),
+    ("os/dirs", OS_DIRS_SPECIFIER),
     ("path", PATH_SPECIFIER),
     #[cfg(feature = "vael-slices")]
     ("slices", SLICES_SPECIFIER),
@@ -907,6 +969,8 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         AGE_SPECIFIER => Some(AGE_MODULE),
         #[cfg(feature = "vael-ansi")]
         ANSI_SPECIFIER => Some(ANSI_MODULE),
+        #[cfg(feature = "vael-archive")]
+        ARCHIVE_SPECIFIER => Some(ARCHIVE_MODULE),
         ASSERT_SPECIFIER => Some(ASSERT_MODULE),
         // `vael:chars` is registered natively before the shim runs. The loader
         // still has to answer a load request for it, so it returns an empty
@@ -936,9 +1000,11 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         #[cfg(feature = "vael-fmt")]
         FMT_STRIP_ANSI_CODE_SPECIFIER => Some(FMT_STRIP_ANSI_CODE_MODULE),
         FS_SPECIFIER => Some(FS_MODULE),
+        FS_ACL_SPECIFIER => Some(FS_ACL_MODULE),
         #[cfg(feature = "vael-http")]
         HTTP_SPECIFIER => Some(HTTP_MODULE),
         OS_SPECIFIER => Some(OS_MODULE),
+        OS_DIRS_SPECIFIER => Some(OS_DIRS_MODULE),
         PATH_SPECIFIER => Some(PATH_MODULE),
         #[cfg(feature = "vael-slices")]
         SLICES_SPECIFIER => Some(SLICES_MODULE),
@@ -979,11 +1045,12 @@ mod tests {
     use super::resolve_name;
     use super::vael_shim;
     use super::{
-        ANSI_IMPL_TOKEN, ANSI_REGISTRY_TOKEN, ASSERT_IMPL_TOKEN, DB_IMPL_TOKEN, DB_REGISTRY_TOKEN,
-        EXEC_IMPL_TOKEN, EXEC_REGISTRY_TOKEN, FETCH_IMPL_TOKEN, FETCH_REGISTRY_TOKEN,
-        FMT_IMPL_TOKEN, FMT_REGISTRY_TOKEN, NATIVE_ENTRIES_TOKEN, NATIVE_STRINGS_TOKEN,
-        PATH_IMPL_TOKEN, SLICES_IMPL_TOKEN, SLICES_REGISTRY_TOKEN, TEMPLATE_IMPL_TOKEN,
-        TEMPLATE_REGISTRY_TOKEN, TEST_IMPL_TOKEN,
+        ANSI_IMPL_TOKEN, ANSI_REGISTRY_TOKEN, ARCHIVE_IMPL_TOKEN, ARCHIVE_REGISTRY_TOKEN,
+        ASSERT_IMPL_TOKEN, DB_IMPL_TOKEN, DB_REGISTRY_TOKEN, EXEC_IMPL_TOKEN, EXEC_REGISTRY_TOKEN,
+        FETCH_IMPL_TOKEN, FETCH_REGISTRY_TOKEN, FMT_IMPL_TOKEN, FMT_REGISTRY_TOKEN,
+        FS_ACL_IMPL_TOKEN, NATIVE_ENTRIES_TOKEN, NATIVE_STRINGS_TOKEN, PATH_IMPL_TOKEN,
+        SLICES_IMPL_TOKEN, SLICES_REGISTRY_TOKEN, TEMPLATE_IMPL_TOKEN, TEMPLATE_REGISTRY_TOKEN,
+        TEST_IMPL_TOKEN,
     };
     use deno_core::url::Url;
 
@@ -1022,10 +1089,14 @@ mod tests {
     #[test]
     fn implemented_specifiers_lists_canonical_names_only() {
         let list = implemented_specifiers();
-        #[cfg(feature = "vael-ansi")]
-        assert!(list.starts_with("vael:age, vael:ansi, vael:assert"));
-        #[cfg(not(feature = "vael-ansi"))]
-        assert!(list.starts_with("vael:age, vael:assert"));
+        match (cfg!(feature = "vael-ansi"), cfg!(feature = "vael-archive")) {
+            (true, true) => {
+                assert!(list.starts_with("vael:age, vael:ansi, vael:archive, vael:assert"))
+            }
+            (true, false) => assert!(list.starts_with("vael:age, vael:ansi, vael:assert")),
+            (false, true) => assert!(list.starts_with("vael:age, vael:archive, vael:assert")),
+            (false, false) => assert!(list.starts_with("vael:age, vael:assert")),
+        }
         assert!(list.ends_with("vael:uuid/v4, vael:uuid/v7"));
         assert!(!list.contains(", age"));
     }
@@ -1037,6 +1108,9 @@ mod tests {
         assert!(!shim.contains(OS_ARCH_TOKEN));
         assert!(!shim.contains(ANSI_IMPL_TOKEN));
         assert!(!shim.contains(ANSI_REGISTRY_TOKEN));
+        assert!(!shim.contains(ARCHIVE_IMPL_TOKEN));
+        assert!(!shim.contains(ARCHIVE_REGISTRY_TOKEN));
+        assert!(!shim.contains(FS_ACL_IMPL_TOKEN));
         assert!(!shim.contains(ASSERT_IMPL_TOKEN));
         assert!(!shim.contains(FMT_IMPL_TOKEN));
         assert!(!shim.contains(FMT_REGISTRY_TOKEN));
@@ -1347,6 +1421,23 @@ mod tests {
             assert_eq!(super::resolve("vael:ansi"), None);
             assert!(super::source(&ansi).is_none());
             assert!(!super::implemented_specifiers().contains("vael:ansi"));
+        }
+
+        let archive = Url::parse("vael:archive").expect("valid archive specifier");
+        #[cfg(feature = "vael-archive")]
+        {
+            assert_eq!(
+                super::resolve("vael:archive"),
+                Some(super::ARCHIVE_SPECIFIER)
+            );
+            assert!(super::source(&archive).is_some());
+            assert!(super::implemented_specifiers().contains("vael:archive"));
+        }
+        #[cfg(not(feature = "vael-archive"))]
+        {
+            assert_eq!(super::resolve("vael:archive"), None);
+            assert!(super::source(&archive).is_none());
+            assert!(!super::implemented_specifiers().contains("vael:archive"));
         }
 
         let fmt_specs = [

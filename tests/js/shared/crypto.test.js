@@ -4,6 +4,11 @@ import * as cryptoNs from "vael:crypto";
 import {
     bcryptHash,
     bcryptVerify,
+    blake2b,
+    blake2s,
+    blake3,
+    blake3DeriveKey,
+    blake3Keyed,
     createDecryptor,
     createEncryptor,
     createHash,
@@ -20,6 +25,11 @@ import {
 const SYNC_EXPORTS = [
     "bcryptHash",
     "bcryptVerify",
+    "blake2b",
+    "blake2s",
+    "blake3",
+    "blake3DeriveKey",
+    "blake3Keyed",
     "createDecryptor",
     "createEncryptor",
     "createHash",
@@ -90,6 +100,11 @@ test("vael:crypto exposes frozen module and identical synchronous function refer
     const namedMap = {
         bcryptHash,
         bcryptVerify,
+        blake2b,
+        blake2s,
+        blake3,
+        blake3DeriveKey,
+        blake3Keyed,
         createDecryptor,
         createEncryptor,
         createHash,
@@ -562,4 +577,148 @@ test("regression guards: verify length >60, huge shamir array, Object.prototype 
         () => shamirCombine([shares[0], { index: shares[1].index, value: sharedView }]),
         "VAEL_CRYPTO_SHAMIR_SHARED",
     );
+});
+
+function utf8Bytes(text) {
+    const bytes = new Uint8Array(text.length);
+    for (let i = 0; i < text.length; i += 1) {
+        bytes[i] = text.charCodeAt(i);
+    }
+    return bytes;
+}
+
+test("blake3, blake3Keyed, blake3DeriveKey, blake2b, and blake2s match official vectors", () => {
+    // Official BLAKE3 unkeyed vectors
+    const blake3Empty32 = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
+    const blake3Empty64 =
+        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262e00f03e7b69af26b7faaf09fcd333050338ddfe085b8cc869ca98b206c08243a";
+    const blake3Abc32 = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85";
+    const blake3Abc64 =
+        "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d851fb250ae7393f5d02813b65d521a0d492d9ba09cf7ce7f4cffd900f23374bf0b";
+
+    const b3Empty = blake3("");
+    assert.ok(b3Empty instanceof Uint8Array);
+    assert.strictEquals(b3Empty.length, 32);
+    assert.strictEquals(toHex(b3Empty), blake3Empty32);
+    assert.strictEquals(toHex(blake3(new Uint8Array(0))), blake3Empty32);
+    assert.strictEquals(toHex(blake3("abc")), blake3Abc32);
+    assert.strictEquals(toHex(blake3(utf8Bytes("abc"))), blake3Abc32);
+
+    const b3Xof = blake3("", { outputLength: 64 });
+    assert.strictEquals(b3Xof.length, 64);
+    assert.strictEquals(toHex(b3Xof), blake3Empty64);
+    assert.strictEquals(toHex(blake3("abc", { outputLength: 64 })), blake3Abc64);
+
+    assert.throws(() => blake3("abc", { outputLength: 0 }), RangeError);
+    assert.throws(() => blake3("abc", { outputLength: 65537 }), RangeError);
+
+    // Official BLAKE3 keyed vector (32-byte key: "whats the Elvish word for friend")
+    const elvishKey = utf8Bytes("whats the Elvish word for friend");
+    assert.strictEquals(elvishKey.length, 32);
+    assert.strictEquals(
+        toHex(blake3Keyed(elvishKey, "")),
+        "92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26",
+    );
+    assert.strictEquals(
+        toHex(blake3Keyed(elvishKey, "", { outputLength: 64 })),
+        "92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26b18171a2f22a4b94822c701f107153dba24918c4bae4d2945c20ece13387627d",
+    );
+    expectCryptoError(() => blake3Keyed(new Uint8Array(0), "abc"), "VAEL_CRYPTO_KEY");
+    expectCryptoError(() => blake3Keyed(new Uint8Array(31), "abc"), "VAEL_CRYPTO_KEY");
+    expectCryptoError(() => blake3Keyed(new Uint8Array(33), "abc"), "VAEL_CRYPTO_KEY");
+    assert.throws(() => blake3Keyed(elvishKey, "abc", { outputLength: 0 }), RangeError);
+
+    // Official BLAKE3 derive-key vector
+    const b3Context = "BLAKE3 2019-12-27 16:29:52 test vectors context";
+    assert.strictEquals(
+        toHex(blake3DeriveKey(b3Context, "")),
+        "2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d",
+    );
+    assert.strictEquals(
+        toHex(blake3DeriveKey(b3Context, "", { outputLength: 64 })),
+        "2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d905630c8be290dfcf3e6842f13bddd573c098c3f17361f1f206b8cad9d088aa4",
+    );
+    assert.throws(() => blake3DeriveKey(b3Context, "", { outputLength: 0 }), RangeError);
+
+    // Official RFC 7693 BLAKE2b vectors (default 64, variable outputLength 32, and keyed)
+    const b2bEmpty64 =
+        "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce";
+    const b2bAbc64 =
+        "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923";
+    assert.strictEquals(toHex(blake2b("")), b2bEmpty64);
+    assert.strictEquals(toHex(blake2b("abc")), b2bAbc64);
+    assert.strictEquals(
+        toHex(blake2b("", { outputLength: 32 })),
+        "0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8",
+    );
+    assert.strictEquals(
+        toHex(blake2b("abc", { outputLength: 32 })),
+        "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319",
+    );
+    assert.strictEquals(
+        toHex(blake2b("abc", { key: new Uint8Array(0) })),
+        b2bAbc64,
+    );
+    assert.strictEquals(
+        toHex(blake2b("hello blake2b", { key: utf8Bytes("secret-key"), outputLength: 32 })),
+        "8eda83f2d50d176e33cecba8ef8f6122e3ef632665eba00f888336f406c0f0e2",
+    );
+    assert.throws(() => blake2b("abc", { outputLength: 0 }), RangeError);
+    assert.throws(() => blake2b("abc", { outputLength: 65 }), RangeError);
+    expectCryptoError(() => blake2b("abc", { key: new Uint8Array(65) }), "VAEL_CRYPTO_KEY");
+
+    // Official RFC 7693 BLAKE2s vectors (default 32, outputLength 16, and keyed)
+    assert.strictEquals(
+        toHex(blake2s("")),
+        "69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9",
+    );
+    assert.strictEquals(
+        toHex(blake2s("abc")),
+        "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982",
+    );
+    assert.strictEquals(
+        toHex(blake2s("", { outputLength: 16 })),
+        "64550d6ffe2c0a01a14aba1eade0200c",
+    );
+    assert.strictEquals(
+        toHex(blake2s("hello blake2s", { key: utf8Bytes("secret-key"), outputLength: 20 })),
+        "cea6908e122bf1f2f42e9e1facd9dbc9d65bb0df",
+    );
+    assert.throws(() => blake2s("abc", { outputLength: 0 }), RangeError);
+    assert.throws(() => blake2s("abc", { outputLength: 33 }), RangeError);
+    expectCryptoError(() => blake2s("abc", { key: new Uint8Array(33) }), "VAEL_CRYPTO_KEY");
+
+    // Detached buffer rejection across BLAKE primitives
+    const ab = new ArrayBuffer(32);
+    const detached = new Uint8Array(ab);
+    ab.transfer();
+    expectCryptoError(() => blake3(detached), "VAEL_CRYPTO_DETACHED");
+    expectCryptoError(() => blake3Keyed(detached, "abc"), "VAEL_CRYPTO_DETACHED");
+    expectCryptoError(() => blake3DeriveKey("ctx", detached), "VAEL_CRYPTO_DETACHED");
+    expectCryptoError(() => blake2b(detached), "VAEL_CRYPTO_DETACHED");
+    expectCryptoError(() => blake2s(detached), "VAEL_CRYPTO_DETACHED");
+
+    // SharedArrayBuffer rejection parity + validation order + >16 MiB key error code
+    const sharedView = new Uint8Array(new SharedArrayBuffer(32));
+    assert.throws(() => blake3(sharedView), TypeError);
+    assert.throws(() => blake3Keyed(sharedView, "abc"), TypeError);
+    assert.throws(() => blake3Keyed(elvishKey, sharedView), TypeError);
+    assert.throws(() => blake3DeriveKey("ctx", sharedView), TypeError);
+    assert.throws(() => blake2b(sharedView), TypeError);
+    assert.throws(() => blake2b("abc", { key: sharedView }), TypeError);
+    assert.throws(() => blake2s(sharedView), TypeError);
+    assert.throws(() => blake2s("abc", { key: sharedView }), TypeError);
+
+    let errMsg = "";
+    try {
+        blake3DeriveKey(123, new Uint8Array(4), 456);
+    } catch (err) {
+        assert.ok(err instanceof TypeError);
+        errMsg = err.message;
+    }
+    assert.ok(errMsg.includes("context"), `expected context validation first, got: ${errMsg}`);
+
+    const oversizedKey = new Uint8Array(16 * 1024 * 1024 + 1);
+    expectCryptoError(() => blake2b("abc", { key: oversizedKey }), "VAEL_CRYPTO_KEY");
+    expectCryptoError(() => blake3Keyed(oversizedKey, "abc"), "VAEL_CRYPTO_KEY");
 });

@@ -18,6 +18,9 @@ fn expected_specifiers() -> String {
     if cfg!(feature = "vael-ansi") {
         entries.push("vael:ansi");
     }
+    if cfg!(feature = "vael-archive") {
+        entries.push("vael:archive");
+    }
     entries.push("vael:assert");
     if cfg!(feature = "vael-chars") {
         entries.push("vael:chars");
@@ -42,11 +45,11 @@ fn expected_specifiers() -> String {
             "vael:fmt/strip-ansi-code",
         ]);
     }
-    entries.push("vael:fs");
+    entries.extend(["vael:fs", "vael:fs/acl"]);
     if cfg!(feature = "vael-http") {
         entries.push("vael:http");
     }
-    entries.extend(["vael:os", "vael:path"]);
+    entries.extend(["vael:os", "vael:os/dirs", "vael:path"]);
     if cfg!(feature = "vael-slices") {
         entries.push("vael:slices");
     }

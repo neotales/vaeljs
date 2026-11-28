@@ -7,22 +7,40 @@
 
 use std::mem::MaybeUninit;
 
-#[cfg(any(feature = "vael-crypto", feature = "vael-fetch", feature = "vael-exec"))]
+#[cfg(any(
+    feature = "vael-archive",
+    feature = "vael-crypto",
+    feature = "vael-fetch",
+    feature = "vael-exec",
+    feature = "vael-fs",
+    feature = "node-compat"
+))]
 use rquickjs::Array;
 #[cfg(any(
+    feature = "vael-archive",
     feature = "vael-crypto",
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
-    feature = "vael-ssh"
+    feature = "vael-ssh",
+    feature = "node-compat"
+))]
+use rquickjs::Function;
+#[cfg(any(
+    feature = "vael-archive",
+    feature = "vael-crypto",
+    feature = "vael-exec",
+    feature = "vael-fetch",
+    feature = "vael-fs",
+    feature = "vael-ssh",
+    feature = "node-compat"
 ))]
 use rquickjs::TypedArray;
-use rquickjs::{
-    Ctx, Exception, Function, Object, Result, String as JsString, Value, object::Property, qjs,
-};
+use rquickjs::{Ctx, Exception, Object, Result, String as JsString, Value, object::Property, qjs};
 
 #[cfg_attr(
     not(any(
+        feature = "vael-archive",
         feature = "vael-crypto",
         feature = "vael-exec",
         feature = "vael-fetch",
@@ -47,14 +65,33 @@ impl Drop for PropertyEnumGuard {
     }
 }
 
+/// Sets `object`'s internal `[[Prototype]]` to `null`.
+#[cfg_attr(
+    not(any(feature = "vael-archive", feature = "vael-fs", feature = "vael-os")),
+    allow(dead_code)
+)]
+pub(super) fn set_null_proto<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Result<()> {
+    let rc = unsafe { qjs::JS_SetPrototype(ctx.as_raw().as_ptr(), object.as_raw(), qjs::JS_NULL) };
+    if rc < 0 {
+        return Err(if ctx.has_exception() {
+            rquickjs::Error::Exception
+        } else {
+            rquickjs::Error::Unknown
+        });
+    }
+    Ok(())
+}
+
 /// Freezes `object` using QuickJS's native `JS_FreezeObject` without
 /// consulting `globalThis.Object.freeze`.
 #[cfg_attr(
     not(any(
+        feature = "vael-archive",
         feature = "vael-crypto",
         feature = "vael-exec",
         feature = "vael-fetch",
         feature = "vael-fs",
+        feature = "vael-os",
         feature = "vael-ssh"
     )),
     allow(dead_code)
@@ -72,6 +109,19 @@ pub(super) fn freeze_native<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Result
 }
 
 /// Returns the internal `[[Prototype]]` of `val` via `JS_GetPrototype`.
+#[cfg_attr(
+    not(any(
+        feature = "vael-archive",
+        feature = "vael-crypto",
+        feature = "vael-exec",
+        feature = "vael-fetch",
+        feature = "vael-fs",
+        feature = "vael-ssh",
+        feature = "vael-template",
+        feature = "node-compat"
+    )),
+    allow(dead_code)
+)]
 pub(super) fn get_prototype<'js>(ctx: &Ctx<'js>, val: qjs::JSValue) -> Result<Value<'js>> {
     let proto_raw = unsafe { qjs::JS_GetPrototype(ctx.as_raw().as_ptr(), val) };
     if proto_raw.tag == i64::from(qjs::JS_TAG_EXCEPTION) {
@@ -116,9 +166,11 @@ pub(super) fn own_data_property<'js>(
 /// Reads an own array element data property at `index` without walking
 /// `Array.prototype` or invoking getters/proxy traps.
 #[cfg(any(
+    feature = "vael-archive",
     feature = "vael-crypto",
     feature = "vael-exec",
     feature = "vael-fetch",
+    feature = "vael-fs",
     feature = "node-compat"
 ))]
 pub(super) fn own_array_element<'js>(
@@ -136,9 +188,11 @@ pub(super) fn own_array_element<'js>(
 }
 
 #[cfg(any(
+    feature = "vael-archive",
     feature = "vael-crypto",
     feature = "vael-exec",
     feature = "vael-fetch",
+    feature = "vael-fs",
     feature = "node-compat"
 ))]
 fn own_data_property_by_atom<'js>(
@@ -172,11 +226,13 @@ fn own_data_property_by_atom<'js>(
 
 /// Reads an own getter function from `object` without invoking user traps.
 #[cfg(any(
+    feature = "vael-archive",
     feature = "vael-crypto",
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
-    feature = "vael-ssh"
+    feature = "vael-ssh",
+    feature = "node-compat"
 ))]
 pub(super) fn own_getter<'js>(
     ctx: &Ctx<'js>,
@@ -210,6 +266,18 @@ pub(super) fn own_getter<'js>(
 /// Throws an intrinsic `Error` with own data properties `message`, `code`, and
 /// optional `name` defined via `[[DefineOwnProperty]]` so hostile setters on
 /// `Error.prototype` or `Object.prototype` cannot intercept them.
+#[cfg_attr(
+    not(any(
+        feature = "vael-crypto",
+        feature = "vael-exec",
+        feature = "vael-fetch",
+        feature = "vael-fs",
+        feature = "vael-ssh",
+        feature = "vael-template",
+        feature = "node-compat"
+    )),
+    allow(dead_code)
+)]
 pub(super) fn throw_coded_error(
     ctx: &Ctx<'_>,
     name: Option<&str>,
@@ -248,16 +316,14 @@ pub(super) fn throw_coded_error(
 /// Validates a `Uint8Array` view (including resizable-`ArrayBuffer` views) and
 /// passes its live byte slice to `f` without executing JavaScript while the
 /// slice is alive.
-#[cfg_attr(
-    not(any(
-        feature = "vael-exec",
-        feature = "vael-fetch",
-        feature = "vael-fs",
-        feature = "vael-ssh",
-        feature = "node-compat"
-    )),
-    allow(dead_code)
-)]
+#[cfg(any(
+    feature = "vael-archive",
+    feature = "vael-exec",
+    feature = "vael-fetch",
+    feature = "vael-fs",
+    feature = "vael-ssh",
+    feature = "node-compat"
+))]
 pub(super) fn with_uint8_array_bytes<'js, T>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
@@ -278,11 +344,13 @@ pub(super) fn with_uint8_array_bytes<'js, T>(
 /// byte slice and `is_shared` flag (`SharedArrayBuffer`-backed) to `f` without
 /// executing JavaScript while the slice is alive.
 #[cfg(any(
+    feature = "vael-archive",
     feature = "vael-crypto",
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
-    feature = "vael-ssh"
+    feature = "vael-ssh",
+    feature = "node-compat"
 ))]
 pub(super) fn with_uint8_array_bytes_ex<'js, T>(
     ctx: &Ctx<'js>,
@@ -370,6 +438,7 @@ pub(super) fn with_uint8_array_bytes_ex<'js, T>(
 /// passes each own enumerable string property to `on_field`.
 #[cfg_attr(
     not(any(
+        feature = "vael-archive",
         feature = "vael-crypto",
         feature = "vael-exec",
         feature = "vael-fetch",
