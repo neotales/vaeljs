@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "vaeljs-archive-core",
     "vaeljs-builtins",
     "vaeljs-core",
     "vaeljs-crypto-core",
@@ -30,6 +31,7 @@ exclude = ["vendor/deno_core", "vendor/neotales-dbapi"]
 # `vaeljs-builtins` is engine-neutral and has no engine dependency; it is part of
 # the default test and lint set.
 default-members = [
+    "vaeljs-archive-core",
     "vaeljs-builtins",
     "vaeljs-core",
     "vaeljs-crypto-core",
@@ -90,6 +92,8 @@ bcrypt = { version = "0.19.3" }
 deno_ast = { version = "0.53.3", default-features = false, features = ["type_strip"] }
 deno_core = "0.413.0"
 deno_error = "0.7"
+# Engine-neutral archive core for `vael:archive` (`tar`, `tar.gz`, `tar.zst`, `zip`).
+vaeljs-archive-core = { version = "0.0.0-alpha.1", path = "vaeljs-archive-core" }
 # Engine-neutral Vael built-in source and metadata. Shared by the V8 and QuickJS
 # runtimes; it has no engine dependency. Each dependent selects modules through
 # its features.
@@ -189,6 +193,8 @@ url = "2"
 # Unicode General_Category lookup for `vaeljs-builtins::chars`. The crate ships
 # the Unicode 16.0 tables, is `no_std`, and has no dependencies of its own.
 unicode-general-category = "1.1.0"
+# Zstandard compression/decompression for `.tar.zst` / `.tzst` archives.
+zstd = { version = "0.14.5", default-features = false }
 
 # Strip symbol tables from shipped release binaries (`vjs` and `vjs-lite`) across
 # all 6 release targets while preserving unwind tables for clean panics.
