@@ -1247,14 +1247,17 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
     let message = stderr(&output);
     assert!(message.contains("vael:nope"), "{message}");
     assert!(message.contains("not implemented"), "{message}");
-    let mut expected_specifiers = vec![
-        "vael:age",
+    let mut expected_specifiers = vec!["vael:age"];
+    if cfg!(feature = "vael-ansi") {
+        expected_specifiers.push("vael:ansi");
+    }
+    expected_specifiers.extend([
         "vael:assert",
         "vael:chars",
         "vael:console",
         "vael:cron",
         "vael:crypto",
-    ];
+    ]);
     if cfg!(feature = "vael-db") {
         expected_specifiers.push("vael:db");
     }
@@ -1263,6 +1266,16 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
     }
     if cfg!(feature = "vael-fetch") {
         expected_specifiers.push("vael:fetch");
+    }
+    if cfg!(feature = "vael-fmt") {
+        expected_specifiers.extend([
+            "vael:fmt",
+            "vael:fmt/bytes",
+            "vael:fmt/duration",
+            "vael:fmt/inspect",
+            "vael:fmt/printf",
+            "vael:fmt/strip-ansi-code",
+        ]);
     }
     expected_specifiers.push("vael:fs");
     if cfg!(feature = "vael-http") {
@@ -5571,4 +5584,87 @@ fn help_and_usage_use_symlink_program_name() {
         stdout(&version),
         format!("vjs {}\n", env!("CARGO_PKG_VERSION"))
     );
+}
+
+#[cfg(feature = "vael-ansi")]
+#[test]
+fn cli_runs_vael_ansi_with_env_color_controls() {
+    let project = Project::new();
+    let file = project.write(
+        "ansi_env.js",
+        r#"
+import { ColorLevel, detectColorLevel, isColorEnabled, red, stripAnsi } from "vael:ansi";
+console.log(
+    detectColorLevel(),
+    isColorEnabled(),
+    stripAnsi(red("hello")) === "hello",
+    ColorLevel.TRUECOLOR,
+);
+"#,
+    );
+
+    let piped = Command::new(env!("CARGO_BIN_EXE_vjs"))
+        .env_remove("VAELJS_ALLOW_REMOTE")
+        .env_remove("NO_COLOR")
+        .env_remove("FORCE_COLOR")
+        .arg(&file)
+        .output()
+        .expect("run vjs");
+    assert_eq!(piped.status.code(), Some(0), "{}", stderr(&piped));
+    assert_eq!(stdout(&piped), "0 false true 3\n");
+
+    let forced = Command::new(env!("CARGO_BIN_EXE_vjs"))
+        .env_remove("VAELJS_ALLOW_REMOTE")
+        .env("NO_COLOR", "1")
+        .env("FORCE_COLOR", "3")
+        .arg(&file)
+        .output()
+        .expect("run vjs FORCE_COLOR=3");
+    assert_eq!(forced.status.code(), Some(0), "{}", stderr(&forced));
+    assert_eq!(stdout(&forced), "3 true true 3\n");
+
+    let disabled = Command::new(env!("CARGO_BIN_EXE_vjs"))
+        .env_remove("VAELJS_ALLOW_REMOTE")
+        .env_remove("FORCE_COLOR")
+        .env("NO_COLOR", "1")
+        .arg(&file)
+        .output()
+        .expect("run vjs NO_COLOR=1");
+    assert_eq!(disabled.status.code(), Some(0), "{}", stderr(&disabled));
+    assert_eq!(stdout(&disabled), "0 false true 3\n");
+}
+
+#[cfg(feature = "vael-fmt")]
+#[test]
+fn cli_runs_vael_fmt_and_subpaths_capturing_raw_stdout() {
+    let project = Project::new();
+    let file = project.write(
+        "fmt_out.js",
+        r#"
+import { echo, echof, inspect, print, printf, sprintf, stripAnsiCode } from "vael:fmt";
+import { printf as subPrintf } from "vael:fmt/printf";
+import { inspect as subInspect } from "vael:fmt/inspect";
+import { stripAnsiCode as subStrip } from "vael:fmt/strip-ansi-code";
+import { format as formatBytes } from "vael:fmt/bytes";
+import { format as formatDuration } from "vael:fmt/duration";
+
+if (printf !== subPrintf || inspect !== subInspect || stripAnsiCode !== subStrip) {
+    throw new Error("subpath identity mismatch");
+}
+printf("%s=", "a");
+print(1, 2);
+echo("!", "ok");
+echof("%s|%s", formatBytes(1024, { binary: true }), formatDuration(1500, { ignoreZero: true }));
+printf("%s", sprintf("[%s]", stripAnsiCode("\x1b[31mhi\x1b[0m")));
+"#,
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_vjs"))
+        .env_remove("VAELJS_ALLOW_REMOTE")
+        .env("NO_COLOR", "1")
+        .arg(&file)
+        .output()
+        .expect("run vjs fmt");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "a=12! ok\n1 kiB|1s 500ms\n[hi]");
 }

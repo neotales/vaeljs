@@ -165,6 +165,18 @@ const NATIVE_STRINGS_TOKEN: &str = "// __VAEL_NATIVE_STRINGS_ENTRY__";
 /// The marker replaced with the shared `vael:assert` factory source.
 const ASSERT_IMPL_TOKEN: &str = "// __VAEL_ASSERT_IMPL__";
 
+/// The marker replaced with the `ansi` implementation source.
+const ANSI_IMPL_TOKEN: &str = "// __VAEL_ANSI_IMPL__";
+
+/// The marker replaced with the `ansi` registry entry.
+const ANSI_REGISTRY_TOKEN: &str = "// __VAEL_ANSI_REGISTRY_ENTRY__";
+
+/// The marker replaced with the `fmt` implementation source.
+const FMT_IMPL_TOKEN: &str = "// __VAEL_FMT_IMPL__";
+
+/// The marker replaced with the `fmt` registry entries.
+const FMT_REGISTRY_TOKEN: &str = "// __VAEL_FMT_REGISTRY_ENTRIES__";
+
 /// The marker replaced with the shared `vael:path` factory source.
 const PATH_IMPL_TOKEN: &str = "// __VAEL_PATH_IMPL__";
 
@@ -260,6 +272,39 @@ pub(crate) fn vael_shim() -> String {
         .replace(PATH_IMPL_TOKEN, vaeljs_builtins::path::FACTORY_SOURCE)
         .replace(TEST_IMPL_TOKEN, vaeljs_builtins::test::FACTORY_SOURCE);
 
+    #[cfg(feature = "vael-ansi")]
+    let shim = shim
+        .replace(
+            ANSI_IMPL_TOKEN,
+            &format!(
+                "const ansi = (\n{}\n)({{\n        getEnv: Deno.core.ops.op_vael_ansi_fmt_get_env,\n        isStdoutTty: Deno.core.ops.op_vael_ansi_is_stdout_tty,\n    }});",
+                vaeljs_builtins::ansi::INSTALLER_SOURCE,
+            ),
+        )
+        .replace(ANSI_REGISTRY_TOKEN, "[\"vael:ansi\", ansi],");
+    #[cfg(not(feature = "vael-ansi"))]
+    let shim = shim
+        .replace(ANSI_IMPL_TOKEN, "")
+        .replace(ANSI_REGISTRY_TOKEN, "");
+
+    #[cfg(feature = "vael-fmt")]
+    let shim = shim
+        .replace(
+            FMT_IMPL_TOKEN,
+            &format!(
+                "const fmtBundle = (\n{}\n)({{\n        writeStdout: Deno.core.ops.op_vael_fmt_write_stdout,\n        getEnv: Deno.core.ops.op_vael_ansi_fmt_get_env,\n    }});",
+                vaeljs_builtins::fmt::INSTALLER_SOURCE,
+            ),
+        )
+        .replace(
+            FMT_REGISTRY_TOKEN,
+            "[\"vael:fmt\", fmtBundle[\"vael:fmt\"]],\n        [\"vael:fmt/bytes\", fmtBundle[\"vael:fmt/bytes\"]],\n        [\"vael:fmt/duration\", fmtBundle[\"vael:fmt/duration\"]],\n        [\"vael:fmt/inspect\", fmtBundle[\"vael:fmt/inspect\"]],\n        [\"vael:fmt/printf\", fmtBundle[\"vael:fmt/printf\"]],\n        [\"vael:fmt/strip-ansi-code\", fmtBundle[\"vael:fmt/strip-ansi-code\"]],",
+        );
+    #[cfg(not(feature = "vael-fmt"))]
+    let shim = shim
+        .replace(FMT_IMPL_TOKEN, "")
+        .replace(FMT_REGISTRY_TOKEN, "");
+
     #[cfg(feature = "vael-chars")]
     let shim = shim.replace(
         NATIVE_ENTRIES_TOKEN,
@@ -347,6 +392,10 @@ pub(crate) fn vael_shim() -> String {
         .replace(TEMPLATE_REGISTRY_TOKEN, "");
 
     debug_assert!(!shim.contains(ASSERT_IMPL_TOKEN));
+    debug_assert!(!shim.contains(ANSI_IMPL_TOKEN));
+    debug_assert!(!shim.contains(ANSI_REGISTRY_TOKEN));
+    debug_assert!(!shim.contains(FMT_IMPL_TOKEN));
+    debug_assert!(!shim.contains(FMT_REGISTRY_TOKEN));
     debug_assert!(!shim.contains(PATH_IMPL_TOKEN));
     debug_assert!(!shim.contains(TEST_IMPL_TOKEN));
     debug_assert!(!shim.contains(NATIVE_ENTRIES_TOKEN));
@@ -404,6 +453,17 @@ pub(crate) const AGE_SPECIFIER: &str = "vael:age";
 /// the module and `Vael.getBuiltInModule("vael:age")` share identity. The
 /// functions call host ops registered by [`crate::age`].
 const AGE_MODULE: &str = include_str!("builtins/age.esm.js");
+
+/// The canonical module specifier for the `ansi` built-in.
+///
+/// Only `vael:ansi` resolves to this URL. With `vael-ansi` off, the specifier
+/// is absent from the name and source tables and the loader rejects it.
+#[cfg(feature = "vael-ansi")]
+pub(crate) const ANSI_SPECIFIER: &str = vaeljs_builtins::ansi::SPECIFIER;
+
+/// The ECMAScript module source served for [`ANSI_SPECIFIER`].
+#[cfg(feature = "vael-ansi")]
+const ANSI_MODULE: &str = vaeljs_builtins::ansi::ESM_SOURCE;
 
 /// The canonical module specifier for the `assert` built-in.
 ///
@@ -511,6 +571,55 @@ pub(crate) const FETCH_SPECIFIER: &str = vaeljs_fetch_core::MODULE_SPECIFIER;
 /// The ECMAScript module source served for [`FETCH_SPECIFIER`].
 #[cfg(feature = "vael-fetch")]
 const FETCH_MODULE: &str = include_str!("builtins/fetch.esm.js");
+
+/// The canonical module specifier for the `fmt` built-in.
+#[cfg(feature = "vael-fmt")]
+pub(crate) const FMT_SPECIFIER: &str = vaeljs_builtins::fmt::SPECIFIER;
+
+/// The ECMAScript module source served for [`FMT_SPECIFIER`].
+#[cfg(feature = "vael-fmt")]
+const FMT_MODULE: &str = vaeljs_builtins::fmt::ESM_SOURCE;
+
+/// The canonical module specifier for the `fmt/bytes` subpath built-in.
+#[cfg(feature = "vael-fmt")]
+pub(crate) const FMT_BYTES_SPECIFIER: &str = vaeljs_builtins::fmt::BYTES_SPECIFIER;
+
+/// The ECMAScript module source served for [`FMT_BYTES_SPECIFIER`].
+#[cfg(feature = "vael-fmt")]
+const FMT_BYTES_MODULE: &str = vaeljs_builtins::fmt::BYTES_ESM_SOURCE;
+
+/// The canonical module specifier for the `fmt/duration` subpath built-in.
+#[cfg(feature = "vael-fmt")]
+pub(crate) const FMT_DURATION_SPECIFIER: &str = vaeljs_builtins::fmt::DURATION_SPECIFIER;
+
+/// The ECMAScript module source served for [`FMT_DURATION_SPECIFIER`].
+#[cfg(feature = "vael-fmt")]
+const FMT_DURATION_MODULE: &str = vaeljs_builtins::fmt::DURATION_ESM_SOURCE;
+
+/// The canonical module specifier for the `fmt/inspect` subpath built-in.
+#[cfg(feature = "vael-fmt")]
+pub(crate) const FMT_INSPECT_SPECIFIER: &str = vaeljs_builtins::fmt::INSPECT_SPECIFIER;
+
+/// The ECMAScript module source served for [`FMT_INSPECT_SPECIFIER`].
+#[cfg(feature = "vael-fmt")]
+const FMT_INSPECT_MODULE: &str = vaeljs_builtins::fmt::INSPECT_ESM_SOURCE;
+
+/// The canonical module specifier for the `fmt/printf` subpath built-in.
+#[cfg(feature = "vael-fmt")]
+pub(crate) const FMT_PRINTF_SPECIFIER: &str = vaeljs_builtins::fmt::PRINTF_SPECIFIER;
+
+/// The ECMAScript module source served for [`FMT_PRINTF_SPECIFIER`].
+#[cfg(feature = "vael-fmt")]
+const FMT_PRINTF_MODULE: &str = vaeljs_builtins::fmt::PRINTF_ESM_SOURCE;
+
+/// The canonical module specifier for the `fmt/strip-ansi-code` subpath built-in.
+#[cfg(feature = "vael-fmt")]
+pub(crate) const FMT_STRIP_ANSI_CODE_SPECIFIER: &str =
+    vaeljs_builtins::fmt::STRIP_ANSI_CODE_SPECIFIER;
+
+/// The ECMAScript module source served for [`FMT_STRIP_ANSI_CODE_SPECIFIER`].
+#[cfg(feature = "vael-fmt")]
+const FMT_STRIP_ANSI_CODE_MODULE: &str = vaeljs_builtins::fmt::STRIP_ANSI_CODE_ESM_SOURCE;
 
 /// The canonical module specifier for the `fs` built-in.
 ///
@@ -714,6 +823,8 @@ const UUID_V7_MODULE: &str = include_str!("builtins/uuid-v7.esm.js");
 /// specifier and `Vael.getBuiltInModule` requires the canonical form.
 const BUILTINS: &[(&str, &str)] = &[
     ("age", AGE_SPECIFIER),
+    #[cfg(feature = "vael-ansi")]
+    ("ansi", ANSI_SPECIFIER),
     ("assert", ASSERT_SPECIFIER),
     #[cfg(feature = "vael-chars")]
     ("chars", CHARS_SPECIFIER),
@@ -726,6 +837,18 @@ const BUILTINS: &[(&str, &str)] = &[
     ("exec", EXEC_SPECIFIER),
     #[cfg(feature = "vael-fetch")]
     ("fetch", FETCH_SPECIFIER),
+    #[cfg(feature = "vael-fmt")]
+    ("fmt", FMT_SPECIFIER),
+    #[cfg(feature = "vael-fmt")]
+    ("fmt/bytes", FMT_BYTES_SPECIFIER),
+    #[cfg(feature = "vael-fmt")]
+    ("fmt/duration", FMT_DURATION_SPECIFIER),
+    #[cfg(feature = "vael-fmt")]
+    ("fmt/inspect", FMT_INSPECT_SPECIFIER),
+    #[cfg(feature = "vael-fmt")]
+    ("fmt/printf", FMT_PRINTF_SPECIFIER),
+    #[cfg(feature = "vael-fmt")]
+    ("fmt/strip-ansi-code", FMT_STRIP_ANSI_CODE_SPECIFIER),
     ("fs", FS_SPECIFIER),
     #[cfg(feature = "vael-http")]
     ("http", HTTP_SPECIFIER),
@@ -782,6 +905,8 @@ pub(crate) fn is_registry_name(name: &str) -> bool {
 pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
     match specifier.as_str() {
         AGE_SPECIFIER => Some(AGE_MODULE),
+        #[cfg(feature = "vael-ansi")]
+        ANSI_SPECIFIER => Some(ANSI_MODULE),
         ASSERT_SPECIFIER => Some(ASSERT_MODULE),
         // `vael:chars` is registered natively before the shim runs. The loader
         // still has to answer a load request for it, so it returns an empty
@@ -798,6 +923,18 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         EXEC_SPECIFIER => Some(EXEC_MODULE),
         #[cfg(feature = "vael-fetch")]
         FETCH_SPECIFIER => Some(FETCH_MODULE),
+        #[cfg(feature = "vael-fmt")]
+        FMT_SPECIFIER => Some(FMT_MODULE),
+        #[cfg(feature = "vael-fmt")]
+        FMT_BYTES_SPECIFIER => Some(FMT_BYTES_MODULE),
+        #[cfg(feature = "vael-fmt")]
+        FMT_DURATION_SPECIFIER => Some(FMT_DURATION_MODULE),
+        #[cfg(feature = "vael-fmt")]
+        FMT_INSPECT_SPECIFIER => Some(FMT_INSPECT_MODULE),
+        #[cfg(feature = "vael-fmt")]
+        FMT_PRINTF_SPECIFIER => Some(FMT_PRINTF_MODULE),
+        #[cfg(feature = "vael-fmt")]
+        FMT_STRIP_ANSI_CODE_SPECIFIER => Some(FMT_STRIP_ANSI_CODE_MODULE),
         FS_SPECIFIER => Some(FS_MODULE),
         #[cfg(feature = "vael-http")]
         HTTP_SPECIFIER => Some(HTTP_MODULE),
@@ -842,8 +979,9 @@ mod tests {
     use super::resolve_name;
     use super::vael_shim;
     use super::{
-        ASSERT_IMPL_TOKEN, DB_IMPL_TOKEN, DB_REGISTRY_TOKEN, EXEC_IMPL_TOKEN, EXEC_REGISTRY_TOKEN,
-        FETCH_IMPL_TOKEN, FETCH_REGISTRY_TOKEN, NATIVE_ENTRIES_TOKEN, NATIVE_STRINGS_TOKEN,
+        ANSI_IMPL_TOKEN, ANSI_REGISTRY_TOKEN, ASSERT_IMPL_TOKEN, DB_IMPL_TOKEN, DB_REGISTRY_TOKEN,
+        EXEC_IMPL_TOKEN, EXEC_REGISTRY_TOKEN, FETCH_IMPL_TOKEN, FETCH_REGISTRY_TOKEN,
+        FMT_IMPL_TOKEN, FMT_REGISTRY_TOKEN, NATIVE_ENTRIES_TOKEN, NATIVE_STRINGS_TOKEN,
         PATH_IMPL_TOKEN, SLICES_IMPL_TOKEN, SLICES_REGISTRY_TOKEN, TEMPLATE_IMPL_TOKEN,
         TEMPLATE_REGISTRY_TOKEN, TEST_IMPL_TOKEN,
     };
@@ -884,6 +1022,9 @@ mod tests {
     #[test]
     fn implemented_specifiers_lists_canonical_names_only() {
         let list = implemented_specifiers();
+        #[cfg(feature = "vael-ansi")]
+        assert!(list.starts_with("vael:age, vael:ansi, vael:assert"));
+        #[cfg(not(feature = "vael-ansi"))]
         assert!(list.starts_with("vael:age, vael:assert"));
         assert!(list.ends_with("vael:uuid/v4, vael:uuid/v7"));
         assert!(!list.contains(", age"));
@@ -894,7 +1035,11 @@ mod tests {
         let shim = vael_shim();
         assert!(!shim.contains(OS_PLATFORM_TOKEN));
         assert!(!shim.contains(OS_ARCH_TOKEN));
+        assert!(!shim.contains(ANSI_IMPL_TOKEN));
+        assert!(!shim.contains(ANSI_REGISTRY_TOKEN));
         assert!(!shim.contains(ASSERT_IMPL_TOKEN));
+        assert!(!shim.contains(FMT_IMPL_TOKEN));
+        assert!(!shim.contains(FMT_REGISTRY_TOKEN));
         assert!(!shim.contains(PATH_IMPL_TOKEN));
         assert!(!shim.contains(TEST_IMPL_TOKEN));
         assert!(!shim.contains(NATIVE_ENTRIES_TOKEN));
@@ -1078,6 +1223,52 @@ mod tests {
                 "the disabled fetch registry entry is present"
             );
         }
+
+        #[cfg(feature = "vael-ansi")]
+        {
+            assert!(
+                shim.contains("op_vael_ansi_is_stdout_tty"),
+                "the ansi implementation is missing"
+            );
+            assert!(
+                shim.contains("[\"vael:ansi\", ansi],"),
+                "the ansi registry entry is missing"
+            );
+        }
+        #[cfg(not(feature = "vael-ansi"))]
+        {
+            assert!(
+                !shim.contains("op_vael_ansi_is_stdout_tty"),
+                "the disabled ansi implementation is present"
+            );
+            assert!(
+                !shim.contains("[\"vael:ansi\", ansi],"),
+                "the disabled ansi registry entry is present"
+            );
+        }
+
+        #[cfg(feature = "vael-fmt")]
+        {
+            assert!(
+                shim.contains("op_vael_fmt_write_stdout"),
+                "the fmt implementation is missing"
+            );
+            assert!(
+                shim.contains("[\"vael:fmt\", fmtBundle[\"vael:fmt\"]],"),
+                "the fmt registry entry is missing"
+            );
+        }
+        #[cfg(not(feature = "vael-fmt"))]
+        {
+            assert!(
+                !shim.contains("op_vael_fmt_write_stdout"),
+                "the disabled fmt implementation is present"
+            );
+            assert!(
+                !shim.contains("[\"vael:fmt\", fmtBundle[\"vael:fmt\"]],"),
+                "the disabled fmt registry entry is present"
+            );
+        }
     }
 
     /// A disabled module must be absent from both the name table the loader
@@ -1142,6 +1333,44 @@ mod tests {
             assert_eq!(super::resolve("vael:db"), None);
             assert!(super::source(&db).is_none());
             assert!(!super::implemented_specifiers().contains("vael:db"));
+        }
+
+        let ansi = Url::parse("vael:ansi").expect("valid ansi specifier");
+        #[cfg(feature = "vael-ansi")]
+        {
+            assert_eq!(super::resolve("vael:ansi"), Some(super::ANSI_SPECIFIER));
+            assert!(super::source(&ansi).is_some());
+            assert!(super::implemented_specifiers().contains("vael:ansi"));
+        }
+        #[cfg(not(feature = "vael-ansi"))]
+        {
+            assert_eq!(super::resolve("vael:ansi"), None);
+            assert!(super::source(&ansi).is_none());
+            assert!(!super::implemented_specifiers().contains("vael:ansi"));
+        }
+
+        let fmt_specs = [
+            "vael:fmt",
+            "vael:fmt/bytes",
+            "vael:fmt/duration",
+            "vael:fmt/inspect",
+            "vael:fmt/printf",
+            "vael:fmt/strip-ansi-code",
+        ];
+        for spec in fmt_specs {
+            let url = Url::parse(spec).expect("valid fmt specifier");
+            #[cfg(feature = "vael-fmt")]
+            {
+                assert_eq!(super::resolve(spec), Some(spec));
+                assert!(super::source(&url).is_some());
+                assert!(super::implemented_specifiers().contains(spec));
+            }
+            #[cfg(not(feature = "vael-fmt"))]
+            {
+                assert_eq!(super::resolve(spec), None);
+                assert!(super::source(&url).is_none());
+                assert!(!super::implemented_specifiers().contains(spec));
+            }
         }
     }
 }

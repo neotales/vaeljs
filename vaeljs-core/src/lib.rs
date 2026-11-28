@@ -394,6 +394,8 @@
 //! ```
 
 mod age;
+#[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]
+mod ansi_fmt;
 mod assert;
 mod builtins;
 #[cfg(feature = "vael-chars")]
