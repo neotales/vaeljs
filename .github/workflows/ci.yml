@@ -209,13 +209,21 @@ jobs:
             -p vaeljs-template-core \
             -p vaeljs-dbapi \
             -p vaeljs-os-core \
-            -p vaeljs-archive-core
+            -p vaeljs-archive-core \
+            -p vaeljs-ssh-core
 
       - name: Test vaeljs-dbapi (all features and no default features)
         run: |
           set -euo pipefail
           cargo test --locked -p vaeljs-dbapi --all-features
           cargo test --locked -p vaeljs-dbapi --no-default-features
+
+      - name: Verify vaeljs-dbapi solo-feature compilation
+        run: |
+          set -euo pipefail
+          for feat in postgres mysql mariadb mssql; do
+            cargo check --locked -p vaeljs-dbapi --no-default-features --features "${feat}" --all-targets
+          done
 
       - name: Clippy vaeljs-dbapi (all features)
         run: cargo clippy --locked -p vaeljs-dbapi --all-features --all-targets -- -D warnings
@@ -232,7 +240,7 @@ jobs:
       - name: Verify vaeljs-lite-core solo-feature compilation
         run: |
           set -euo pipefail
-          for feat in vael-fs node-compat vael-archive vael-os vael-crypto; do
+          for feat in vael-fs node-compat vael-archive vael-os vael-crypto vael-ssh; do
             cargo check --locked -p vaeljs-lite-core --no-default-features --features "${feat}" --all-targets
           done
 
