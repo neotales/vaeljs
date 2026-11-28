@@ -24,12 +24,13 @@ specifier, exact export names, and `Backend` (`Backend::Rust` or
   implementations with total predicates, target constants, or explicit error
   results. V8 binds native V8 function objects or host ops; QuickJS exports
   native QuickJS values and functions from native modules.
-* **`Backend::Ecmascript` (`assert`, `console`, `path`, `slices`, `test`)**:
-  shared ECMAScript factory functions (`assert.js`, `console.js`, `path.js`,
-  `slices.js`, `test.js`) and `.esm.js` re-export wrappers parameterized by
-  engine-supplied host hooks (`isNativePromise`, `observePromise`, `print`,
-  `isWindows`, `readCwd`, `chars` case mappers, rejection tracking,
-  job/event-loop checks, and optional timers).
+* **`Backend::Ecmascript` (`ansi`, `assert`, `console`, `fmt`, `path`, `slices`, `test`)**:
+  shared ECMAScript factory functions (`ansi.js`, `assert.js`, `console.js`,
+  `fmt.js`, `path.js`, `slices.js`, `test.js`) and `.esm.js` re-export wrappers
+  parameterized by engine-supplied host hooks (`getEnv`, `isStdoutTty`,
+  `writeStdout`, `isNativePromise`, `observePromise`, `print`, `isWindows`,
+  `readCwd`, `chars` case mappers, rejection tracking, job/event-loop checks,
+  and optional timers).
 
 In both engines, the registry entry and the ES module exports share function and
 class identity while the ES module namespace remains a distinct object (for
@@ -38,9 +39,12 @@ object).
 
 ## Module selection
 
-Every shared module has its own Cargo feature: `assert`, `chars`, `console`,
-`os`, `path`, `slices`, `strings`, `test`, and `uuid` (`uuid` registers
-`vael:uuid`, `vael:uuid/v4`, and `vael:uuid/v7`; `slices` implies `chars`).
+Every shared module has its own Cargo feature: `ansi`, `assert`, `chars`,
+`console`, `fmt`, `os`, `path`, `slices`, `strings`, `test`, and `uuid` (`fmt`
+registers `vael:fmt`, `vael:fmt/printf`, `vael:fmt/inspect`,
+`vael:fmt/strip-ansi-code`, `vael:fmt/bytes`, and `vael:fmt/duration`; `uuid`
+registers `vael:uuid`, `vael:uuid/v4`, and `vael:uuid/v7`; `slices` implies
+`chars`).
 
 * `vaeljs-core` enables `assert`, `console`, `os`, `path`, `test`, and `uuid`
   unconditionally and `chars`, `slices`, and `strings` in its default feature
@@ -56,6 +60,28 @@ Every shared module has its own Cargo feature: `assert`, `chars`, `console`,
 
 Cargo features are additive and unify across the dependency graph. Module
 selection is compile-time surface selection, not a sandbox.
+
+## `vael:ansi`
+
+The canonical specifier and registry key is `vael:ansi` (`ansi` feature). It
+exports 100 frozen, primordial-safe symbols (constants `BEL`, `CSI`, `ESC`,
+`OSC`, `RESET`, `ST`, frozen `ColorLevel` and `CursorShape` enums, SGR
+modifiers and 16/256/24-bit/hex color helpers, `style`, cursor/erase/scroll/DEC
+sequences, sanitized `setTitle` and `hyperlink`, `syncOutput*`, `beep`,
+`detectColorLevel`, `isColorEnabled`, `stripAnsi`, `visibleWidth`, `truncate`,
+and `wrap`). Host hooks are optional `{ getEnv(name), isStdoutTty() }`, falling
+back to `undefined` and `false` when omitted.
+
+## `vael:fmt`
+
+Canonical specifiers and registry keys (`fmt` feature): `vael:fmt` (`echo`,
+`echof`, `errorf`, `inspect`, `print`, `printf`, `setNoColor`, `sprintf`,
+`stripAnsiCode`), `vael:fmt/printf` (`echo`, `echof`, `errorf`, `print`,
+`printf`, `setNoColor`, `sprintf`), `vael:fmt/inspect` (`inspect`),
+`vael:fmt/strip-ansi-code` (`stripAnsiCode`), `vael:fmt/bytes` (`format`), and
+`vael:fmt/duration` (`format`). Matches `@neotales/fmt@0.0.0` formatting and
+parsing behavior with primordial-safe ECMAScript and optional host hooks
+`{ writeStdout(text), getEnv(name) }`.
 
 ## `vael:assert` and `vael:test`
 

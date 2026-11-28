@@ -12,6 +12,10 @@ readme = "README.md"
 
 [features]
 default = []
+# The shared `vael:ansi` ECMAScript installer, ESM wrapper, and descriptor.
+# Zero engine dependencies and zero I/O; each engine supplies optional
+# `getEnv` and `isStdoutTty` hooks.
+ansi = []
 # The shared `vael:assert` ECMAScript implementation and descriptor. Zero engine
 # dependencies and zero I/O; each engine supplies Promise observation hooks.
 assert = []
@@ -23,6 +27,11 @@ chars = ["dep:unicode-general-category"]
 # The shared `vael:console` ECMAScript installer, ESM wrapper, and descriptor.
 # Zero engine dependencies and zero I/O; each engine supplies a print hook.
 console = []
+# The shared `vael:fmt` (`vael:fmt`, `vael:fmt/printf`, `vael:fmt/inspect`,
+# `vael:fmt/strip-ansi-code`, `vael:fmt/bytes`, `vael:fmt/duration`) ECMAScript
+# installer, ESM wrappers, and descriptors. Zero engine dependencies and zero
+# I/O; each engine supplies `writeStdout` and `getEnv` hooks.
+fmt = []
 # The shared `vael:os` Rust implementation and descriptor. Zero dependencies and
 # zero I/O; exposes the compilation-target `platform` and `arch` constants.
 os = []
