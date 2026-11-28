@@ -2,6 +2,11 @@
     "use strict";
 
     const isV8 = Boolean(host.isV8);
+    const hasTimers = host.hasTimers !== undefined ? Boolean(host.hasTimers) : isV8;
+    const hasFsPromises = host.hasFsPromises !== undefined ? Boolean(host.hasFsPromises) : isV8;
+    const hasAsyncZlib = host.hasAsyncZlib !== undefined ? Boolean(host.hasAsyncZlib) : isV8;
+    const hasAsyncCrypto = host.hasAsyncCrypto !== undefined ? Boolean(host.hasAsyncCrypto) : isV8;
+
     const MAX_CHILD_ARGS = 4096;
     const MAX_CHILD_ENV = 4096;
     const MAX_MAX_BUFFER = 64 * 1024 * 1024;
@@ -53,6 +58,32 @@
         desc.enumerable = true;
         desc.configurable = true;
         objectDefineProperty(obj, name, desc);
+    }
+
+    function makeNodeError(Ctor, code, message) {
+        const err = new Ctor(message);
+        defineDataProp(err, "code", code);
+        return err;
+    }
+
+    function formatArgTypeReceived(val) {
+        if (val === undefined) return " Received undefined";
+        if (val === null) return " Received null";
+        if (typeof val === "string") return ` Received type string ('${val}')`;
+        if (typeof val === "function" && val.name) return ` Received function ${val.name}`;
+        if (typeof val === "object") {
+            const ctorName = val.constructor && val.constructor.name;
+            return ctorName ? ` Received an instance of ${ctorName}` : " Received an instance of Object";
+        }
+        return ` Received type ${typeof val} (${String(val)})`;
+    }
+
+    function scheduleMicrotask(fn) {
+        if (typeof queueMicrotask === "function") {
+            queueMicrotask(fn);
+        } else {
+            Promise.resolve().then(fn);
+        }
     }
 
     function isRealArrayBuffer(val) {
@@ -109,6 +140,11 @@
             case "utf8":
             case "utf-8":
                 return "utf8";
+            case "utf16le":
+            case "utf-16le":
+            case "ucs2":
+            case "ucs-2":
+                return "utf16le";
             case "hex":
                 return "hex";
             case "base64":
@@ -120,11 +156,8 @@
                 return "latin1";
             case "ascii":
                 return "ascii";
-            default: {
-                const err = new makeTypeError(`Unknown encoding: ${enc}`);
-                defineDataProp(err, "code", "ERR_UNKNOWN_ENCODING");
-                throw err;
-            }
+            default:
+                throw makeNodeError(makeTypeError, "ERR_UNKNOWN_ENCODING", `Unknown encoding: ${enc}`);
         }
     }
 
@@ -133,6 +166,10 @@
         switch (enc.toLowerCase()) {
             case "utf8":
             case "utf-8":
+            case "utf16le":
+            case "utf-16le":
+            case "ucs2":
+            case "ucs-2":
             case "hex":
             case "base64":
             case "base64url":
@@ -156,12 +193,138 @@
         if (isRealArrayBuffer(input)) {
             return new makeUint8Array(input);
         }
-        throw new makeTypeError("data must be a string, TypedArray, DataView, or ArrayBuffer");
+        throw makeNodeError(
+            makeTypeError,
+            "ERR_INVALID_ARG_TYPE",
+            "data must be a string, TypedArray, DataView, or ArrayBuffer",
+        );
     }
 
     // -------------------------------------------------------------------------
     // node:buffer
     // -------------------------------------------------------------------------
+    const BUFFER_CONSTANTS = Object.freeze({
+        MAX_LENGTH: 4294967296,
+        MAX_STRING_LENGTH: 536870888,
+    });
+
+    function checkBufferOffset(buf, offset, byteLen) {
+        if (typeof offset !== "number" || !numberIsInteger(offset)) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"offset\" argument must be of type number");
+        }
+        if (offset < 0 || offset + byteLen > buf.length) {
+            throw makeNodeError(
+                makeRangeError,
+                "ERR_OUT_OF_RANGE",
+                `The value of "offset" is out of range. It must be >= 0 and <= ${buf.length - byteLen}. Received ${offset}`,
+            );
+        }
+    }
+
+    function checkIntRange(value, min, max) {
+        if (typeof value !== "number" || !numberIsInteger(value)) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"value\" argument must be of type number");
+        }
+        if (value < min || value > max) {
+            throw makeNodeError(
+                makeRangeError,
+                "ERR_OUT_OF_RANGE",
+                `The value of "value" is out of range. It must be >= ${min} and <= ${max}. Received ${value}`,
+            );
+        }
+    }
+
+    function checkBigIntRange(value, min, max) {
+        if (typeof value !== "bigint") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"value\" argument must be of type bigint");
+        }
+        if (value < min || value > max) {
+            throw makeNodeError(
+                makeRangeError,
+                "ERR_OUT_OF_RANGE",
+                `The value of "value" is out of range. It must be >= ${min} and <= ${max}. Received ${value}`,
+            );
+        }
+    }
+
+    function bufferSliceIndex(idx, len, defaultVal) {
+        if (idx === undefined) return defaultVal;
+        let n = Number(idx);
+        if (Number.isNaN(n)) return 0;
+        n = mathTrunc(n);
+        if (n < 0) n += len;
+        if (n < 0) return 0;
+        if (n > len) return len;
+        return n;
+    }
+
+    function compareByteSlices(a, aStart, aEnd, b, bStart, bEnd) {
+        const aLen = aEnd - aStart;
+        const bLen = bEnd - bStart;
+        const minLen = aLen < bLen ? aLen : bLen;
+        for (let i = 0; i < minLen; i++) {
+            const av = a[aStart + i];
+            const bv = b[bStart + i];
+            if (av < bv) return -1;
+            if (av > bv) return 1;
+        }
+        if (aLen < bLen) return -1;
+        if (aLen > bLen) return 1;
+        return 0;
+    }
+
+    function searchBufferBytes(haystack, needle, byteOffset, dir, isUcs2) {
+        const hLen = haystack.length;
+        const nLen = needle.length;
+        if (nLen === 0) {
+            if (byteOffset === undefined) return dir > 0 ? 0 : hLen;
+            let pos = mathTrunc(Number(byteOffset));
+            if (Number.isNaN(pos)) pos = 0;
+            if (pos < 0) pos = hLen + pos;
+            if (pos < 0) return 0;
+            if (pos > hLen) return hLen;
+            return isUcs2 ? pos - (pos % 2) : pos;
+        }
+        if (nLen > hLen) return -1;
+        const step = isUcs2 ? 2 : 1;
+        if (dir > 0) {
+            let start = byteOffset === undefined ? 0 : mathTrunc(Number(byteOffset));
+            if (Number.isNaN(start)) start = 0;
+            if (start < 0) start = hLen + start;
+            if (start < 0) start = 0;
+            if (isUcs2 && (start % 2) !== 0) start += 1;
+            const limit = hLen - nLen;
+            for (let i = start; i <= limit; i += step) {
+                let matched = true;
+                for (let j = 0; j < nLen; j++) {
+                    if (haystack[i + j] !== needle[j]) {
+                        matched = false;
+                        break;
+                    }
+                }
+                if (matched) return i;
+            }
+            return -1;
+        }
+        let start = byteOffset === undefined ? hLen - nLen : mathTrunc(Number(byteOffset));
+        if (Number.isNaN(start)) start = hLen - nLen;
+        if (start < 0) start = hLen + start;
+        if (start > hLen - nLen) start = hLen - nLen;
+        if (isUcs2 && (start % 2) !== 0) start -= 1;
+        if (start < 0) return -1;
+        for (let i = start; i >= 0; i -= step) {
+            let matched = true;
+            for (let j = 0; j < nLen; j++) {
+                if (haystack[i + j] !== needle[j]) {
+                    matched = false;
+                    break;
+                }
+            }
+            if (matched) return i;
+        }
+        return -1;
+    }
+
     class Buffer extends Uint8Array {
         static from(value, encodingOrOffset, length) {
             if (typeof value === "string") {
@@ -191,41 +354,30 @@
         }
 
         static alloc(size, fill, encoding) {
-            if (!Number.isInteger(size) || size < 0) {
-                throw new RangeError("Buffer size must be a non-negative integer");
+            if (!numberIsInteger(size) || size < 0) {
+                throw new makeRangeError("Buffer size must be a non-negative integer");
             }
             const buf = new Buffer(size);
             if (fill !== undefined && size > 0) {
-                if (typeof fill === "number") {
-                    buf.fill(fill & 0xff);
-                } else {
-                    const fillBytes = typeof fill === "string"
-                        ? host.bufferDecode(fill, normalizeEncoding(encoding, "utf8"))
-                        : Buffer.from(fill);
-                    if (fillBytes.length > 0) {
-                        for (let offset = 0; offset < size; offset += fillBytes.length) {
-                            const remaining = size - offset;
-                            buf.set(
-                                remaining >= fillBytes.length ? fillBytes : fillBytes.subarray(0, remaining),
-                                offset,
-                            );
-                        }
-                    }
-                }
+                buf.fill(fill, 0, size, encoding);
             }
             return buf;
         }
 
         static allocUnsafe(size) {
-            if (!Number.isInteger(size) || size < 0) {
-                throw new RangeError("Buffer size must be a non-negative integer");
+            if (!numberIsInteger(size) || size < 0) {
+                throw new makeRangeError("Buffer size must be a non-negative integer");
             }
             return new Buffer(size);
         }
 
         static concat(list, totalLength) {
             if (!arrayIsArray(list)) {
-                throw new makeTypeError("The \"list\" argument must be an instance of Array");
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    `The "list" argument must be an instance of Array.${formatArgTypeReceived(list)}`,
+                );
             }
             let total = 0;
             for (let i = 0; i < list.length; i++) {
@@ -237,7 +389,11 @@
                     isU8 = false;
                 }
                 if (!isU8) {
-                    throw new makeTypeError("The \"list\" argument elements must be instances of Buffer or Uint8Array");
+                    throw makeNodeError(
+                        makeTypeError,
+                        "ERR_INVALID_ARG_TYPE",
+                        `The "list[${i}]" argument must be an instance of Buffer or Uint8Array.${formatArgTypeReceived(item)}`,
+                    );
                 }
                 total += taByteLengthOf(item);
             }
@@ -246,6 +402,9 @@
                     throw new makeRangeError("totalLength must be a non-negative integer");
                 }
                 total = totalLength;
+            }
+            if (list.length === 0) {
+                return new Buffer(0);
             }
             const out = new Buffer(total);
             let offset = 0;
@@ -276,24 +435,56 @@
             if (typeof input === "string") {
                 return host.bufferByteLength(input, normalizeEncoding(encoding, "utf8"));
             }
-            if (ArrayBuffer.isView(input) || input instanceof ArrayBuffer || (typeof SharedArrayBuffer === "function" && input instanceof SharedArrayBuffer)) {
+            if (ArrayBuffer.isView(input) || isRealArrayBuffer(input)) {
                 return input.byteLength;
             }
-            throw new TypeError("The \"string\" argument must be of type string or an instance of Buffer or ArrayBuffer");
+            throw new makeTypeError("The \"string\" argument must be of type string or an instance of Buffer or ArrayBuffer");
+        }
+
+        static compare(buf1, buf2) {
+            const v1 = readViewSlice(buf1);
+            if (v1 === null || !(buf1 instanceof makeUint8Array)) {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    `The "buf1" argument must be an instance of Buffer or Uint8Array.${formatArgTypeReceived(buf1)}`,
+                );
+            }
+            const v2 = readViewSlice(buf2);
+            if (v2 === null || !(buf2 instanceof makeUint8Array)) {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    `The "buf2" argument must be an instance of Buffer or Uint8Array.${formatArgTypeReceived(buf2)}`,
+                );
+            }
+            return compareByteSlices(v1, 0, v1.length, v2, 0, v2.length);
+        }
+
+        static copyBytesFrom(view, offset = 0, length) {
+            if (!ArrayBuffer.isView(view)) {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"view\" argument must be an instance of ArrayBufferView");
+            }
+            const bpe = view.BYTES_PER_ELEMENT || 1;
+            const totalUnits = Math.floor(view.byteLength / bpe);
+            let startUnit = mathTrunc(Number(offset));
+            if (Number.isNaN(startUnit) || startUnit < 0) startUnit = 0;
+            if (startUnit > totalUnits) startUnit = totalUnits;
+            let countUnits = length === undefined ? totalUnits - startUnit : mathTrunc(Number(length));
+            if (Number.isNaN(countUnits) || countUnits < 0) countUnits = 0;
+            if (startUnit + countUnits > totalUnits) countUnits = totalUnits - startUnit;
+            const byteStart = view.byteOffset + startUnit * bpe;
+            const byteLen = countUnits * bpe;
+            const copy = new makeUint8Array(view.buffer, byteStart, byteLen);
+            const out = new Buffer(byteLen);
+            out.set(copy);
+            return out;
         }
 
         toString(encoding = "utf8", start = 0, end = this.length) {
             const len = this.length;
-            let s = Number(start);
-            if (Number.isNaN(s)) s = 0;
-            if (s < 0) s = Math.max(len + s, 0);
-            if (s > len) s = len;
-
-            let e = end === undefined ? len : Number(end);
-            if (Number.isNaN(e)) e = 0;
-            if (e < 0) e = Math.max(len + e, 0);
-            if (e > len) e = len;
-
+            const s = bufferSliceIndex(start, len, 0);
+            const e = bufferSliceIndex(end, len, len);
             const enc = normalizeEncoding(encoding, "utf8");
             if (s >= e) return "";
             return host.bufferEncode(this.subarray(s, e), enc);
@@ -304,8 +495,12 @@
         }
 
         equals(other) {
-            if (!(other instanceof Uint8Array)) {
-                throw new TypeError("The \"otherBuffer\" argument must be an instance of Buffer or Uint8Array");
+            if (!(other instanceof makeUint8Array)) {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    `The "otherBuffer" argument must be an instance of Buffer or Uint8Array.${formatArgTypeReceived(other)}`,
+                );
             }
             if (this.length !== other.length) return false;
             for (let i = 0; i < this.length; i++) {
@@ -313,14 +508,556 @@
             }
             return true;
         }
+
+        write(str, offsetOrEnc, lengthOrEnc, encoding) {
+            if (typeof str !== "string") {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"string\" argument must be of type string");
+            }
+            let offset = 0;
+            let length = this.length;
+            let enc = "utf8";
+            if (offsetOrEnc === undefined) {
+                // defaults
+            } else if (typeof offsetOrEnc === "string") {
+                enc = offsetOrEnc;
+            } else if (typeof lengthOrEnc === "string" || lengthOrEnc === undefined) {
+                offset = mathTrunc(Number(offsetOrEnc));
+                if (encoding !== undefined) {
+                    enc = encoding;
+                } else if (typeof lengthOrEnc === "string") {
+                    enc = lengthOrEnc;
+                }
+            } else {
+                offset = mathTrunc(Number(offsetOrEnc));
+                length = mathTrunc(Number(lengthOrEnc));
+                if (encoding !== undefined) enc = encoding;
+            }
+            if (!numberIsInteger(offset) || offset < 0 || offset > this.length) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `The value of "offset" is out of range`);
+            }
+            if (!numberIsInteger(length) || length < 0) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `The value of "length" is out of range`);
+            }
+            const normalizedEnc = normalizeEncoding(enc, "utf8");
+            const remaining = this.length - offset;
+            const maxBytes = length < remaining ? length : remaining;
+            if (maxBytes <= 0 || str.length === 0) return 0;
+            const encoded = host.bufferDecode(str, normalizedEnc);
+            if (encoded.length <= maxBytes) {
+                this.set(encoded, offset);
+                return encoded.length;
+            }
+            let writeLen = maxBytes;
+            if (normalizedEnc === "utf8") {
+                while (writeLen > 0 && (encoded[writeLen] & 0xc0) === 0x80) {
+                    writeLen -= 1;
+                }
+            } else if (normalizedEnc === "utf16le") {
+                writeLen -= writeLen % 2;
+            }
+            if (writeLen <= 0) return 0;
+            this.set(encoded.subarray(0, writeLen), offset);
+            return writeLen;
+        }
+
+        copy(target, targetStart = 0, sourceStart = 0, sourceEnd = this.length) {
+            if (!(target instanceof makeUint8Array)) {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"target\" argument must be an instance of Buffer or Uint8Array");
+            }
+            let tStart = targetStart === undefined ? 0 : mathTrunc(Number(targetStart));
+            let sStart = sourceStart === undefined ? 0 : mathTrunc(Number(sourceStart));
+            let sEnd = sourceEnd === undefined ? this.length : mathTrunc(Number(sourceEnd));
+            if (Number.isNaN(tStart) || tStart < 0) tStart = 0;
+            if (Number.isNaN(sStart) || sStart < 0) sStart = 0;
+            if (Number.isNaN(sEnd) || sEnd > this.length) sEnd = this.length;
+            if (tStart >= target.length || sStart >= sEnd || sStart >= this.length) return 0;
+            const count = Math.min(sEnd - sStart, target.length - tStart);
+            target.set(this.subarray(sStart, sStart + count), tStart);
+            return count;
+        }
+
+        compare(target, targetStart = 0, targetEnd, sourceStart = 0, sourceEnd) {
+            if (!(target instanceof makeUint8Array)) {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    `The "target" argument must be an instance of Buffer or Uint8Array.${formatArgTypeReceived(target)}`,
+                );
+            }
+            const tLen = target.length;
+            const sLen = this.length;
+            const tStart = targetStart === undefined ? 0 : mathTrunc(Number(targetStart));
+            const tEnd = targetEnd === undefined ? tLen : mathTrunc(Number(targetEnd));
+            const sStart = sourceStart === undefined ? 0 : mathTrunc(Number(sourceStart));
+            const sEnd = sourceEnd === undefined ? sLen : mathTrunc(Number(sourceEnd));
+            if (tStart < 0 || tEnd > tLen || sStart < 0 || sEnd > sLen) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "compare range out of bounds");
+            }
+            return compareByteSlices(this, sStart, sEnd, target, tStart, tEnd);
+        }
+
+        includes(value, byteOffset, encoding) {
+            return this.indexOf(value, byteOffset, encoding) !== -1;
+        }
+
+        subarray(begin, end) {
+            const view = typedArraySubarray(this, begin, end);
+            return new Buffer(taBufferOf(view), taByteOffsetOf(view), taByteLengthOf(view));
+        }
+
+        slice(start, end) {
+            return this.subarray(start, end);
+        }
+
+        fill(value, offset = 0, end = this.length, encoding = "utf8") {
+            let startIdx = offset;
+            let endIdx = end;
+            let enc = encoding;
+            if (typeof offset === "string") {
+                enc = offset;
+                startIdx = 0;
+                endIdx = this.length;
+            } else if (typeof end === "string") {
+                enc = end;
+                endIdx = this.length;
+            }
+            const s = bufferSliceIndex(startIdx, this.length, 0);
+            const e = bufferSliceIndex(endIdx, this.length, this.length);
+            if (s >= e) return this;
+            if (typeof value === "number") {
+                super.fill(value & 0xff, s, e);
+                return this;
+            }
+            if (typeof value === "boolean") {
+                super.fill(value ? 1 : 0, s, e);
+                return this;
+            }
+            const pattern = typeof value === "string"
+                ? host.bufferDecode(value, normalizeEncoding(enc, "utf8"))
+                : (value instanceof makeUint8Array ? value : Buffer.from(String(value), normalizeEncoding(enc, "utf8")));
+            if (pattern.length === 0) {
+                super.fill(0, s, e);
+                return this;
+            }
+            if (pattern.length === 1) {
+                super.fill(pattern[0], s, e);
+                return this;
+            }
+            for (let pos = s; pos < e; pos += pattern.length) {
+                const rem = e - pos;
+                this.set(rem >= pattern.length ? pattern : pattern.subarray(0, rem), pos);
+            }
+            return this;
+        }
+
+        readUInt8(offset = 0) {
+            checkBufferOffset(this, offset, 1);
+            return this[offset];
+        }
+        readInt8(offset = 0) {
+            checkBufferOffset(this, offset, 1);
+            return (this[offset] << 24) >> 24;
+        }
+        readUInt16BE(offset = 0) {
+            checkBufferOffset(this, offset, 2);
+            return new DataView(this.buffer, this.byteOffset, this.byteLength).getUint16(offset, false);
+        }
+        readUInt16LE(offset = 0) {
+            checkBufferOffset(this, offset, 2);
+            return new DataView(this.buffer, this.byteOffset, this.byteLength).getUint16(offset, true);
+        }
+        readInt16BE(offset = 0) {
+            checkBufferOffset(this, offset, 2);
+            return new DataView(this.buffer, this.byteOffset, this.byteLength).getInt16(offset, false);
+        }
+        readInt16LE(offset = 0) {
+            checkBufferOffset(this, offset, 2);
+            return new DataView(this.buffer, this.byteOffset, this.byteLength).getInt16(offset, true);
+        }
+        readUInt32BE(offset = 0) {
+            checkBufferOffset(this, offset, 4);
+            return new DataView(this.buffer, this.byteOffset, this.byteLength).getUint32(offset, false);
+        }
+        readUInt32LE(offset = 0) {
+            checkBufferOffset(this, offset, 4);
+            return new DataView(this.buffer, this.byteOffset, this.byteLength).getUint32(offset, true);
+        }
+        readInt32BE(offset = 0) {
+            checkBufferOffset(this, offset, 4);
+            return new DataView(this.buffer, this.byteOffset, this.byteLength).getInt32(offset, false);
+        }
+        readInt32LE(offset = 0) {
+            checkBufferOffset(this, offset, 4);
+            return new DataView(this.buffer, this.byteOffset, this.byteLength).getInt32(offset, true);
+        }
+        readBigUInt64BE(offset = 0) {
+            checkBufferOffset(this, offset, 8);
+            return new DataView(this.buffer, this.byteOffset, this.byteLength).getBigUint64(offset, false);
+        }
+        readBigUInt64LE(offset = 0) {
+            checkBufferOffset(this, offset, 8);
+            return new DataView(this.buffer, this.byteOffset, this.byteLength).getBigUint64(offset, true);
+        }
+        readBigInt64BE(offset = 0) {
+            checkBufferOffset(this, offset, 8);
+            return new DataView(this.buffer, this.byteOffset, this.byteLength).getBigInt64(offset, false);
+        }
+        readBigInt64LE(offset = 0) {
+            checkBufferOffset(this, offset, 8);
+            return new DataView(this.buffer, this.byteOffset, this.byteLength).getBigInt64(offset, true);
+        }
+        readFloatBE(offset = 0) {
+            checkBufferOffset(this, offset, 4);
+            return new DataView(this.buffer, this.byteOffset, this.byteLength).getFloat32(offset, false);
+        }
+        readFloatLE(offset = 0) {
+            checkBufferOffset(this, offset, 4);
+            return new DataView(this.buffer, this.byteOffset, this.byteLength).getFloat32(offset, true);
+        }
+        readDoubleBE(offset = 0) {
+            checkBufferOffset(this, offset, 8);
+            return new DataView(this.buffer, this.byteOffset, this.byteLength).getFloat64(offset, false);
+        }
+        readDoubleLE(offset = 0) {
+            checkBufferOffset(this, offset, 8);
+            return new DataView(this.buffer, this.byteOffset, this.byteLength).getFloat64(offset, true);
+        }
+
+        writeUInt8(value, offset = 0) {
+            checkIntRange(value, 0, 255);
+            checkBufferOffset(this, offset, 1);
+            this[offset] = value;
+            return offset + 1;
+        }
+        writeInt8(value, offset = 0) {
+            checkIntRange(value, -128, 127);
+            checkBufferOffset(this, offset, 1);
+            this[offset] = value & 0xff;
+            return offset + 1;
+        }
+        writeUInt16BE(value, offset = 0) {
+            checkIntRange(value, 0, 65535);
+            checkBufferOffset(this, offset, 2);
+            new DataView(this.buffer, this.byteOffset, this.byteLength).setUint16(offset, value, false);
+            return offset + 2;
+        }
+        writeUInt16LE(value, offset = 0) {
+            checkIntRange(value, 0, 65535);
+            checkBufferOffset(this, offset, 2);
+            new DataView(this.buffer, this.byteOffset, this.byteLength).setUint16(offset, value, true);
+            return offset + 2;
+        }
+        writeInt16BE(value, offset = 0) {
+            checkIntRange(value, -32768, 32767);
+            checkBufferOffset(this, offset, 2);
+            new DataView(this.buffer, this.byteOffset, this.byteLength).setInt16(offset, value, false);
+            return offset + 2;
+        }
+        writeInt16LE(value, offset = 0) {
+            checkIntRange(value, -32768, 32767);
+            checkBufferOffset(this, offset, 2);
+            new DataView(this.buffer, this.byteOffset, this.byteLength).setInt16(offset, value, true);
+            return offset + 2;
+        }
+        writeUInt32BE(value, offset = 0) {
+            checkIntRange(value, 0, 4294967295);
+            checkBufferOffset(this, offset, 4);
+            new DataView(this.buffer, this.byteOffset, this.byteLength).setUint32(offset, value, false);
+            return offset + 4;
+        }
+        writeUInt32LE(value, offset = 0) {
+            checkIntRange(value, 0, 4294967295);
+            checkBufferOffset(this, offset, 4);
+            new DataView(this.buffer, this.byteOffset, this.byteLength).setUint32(offset, value, true);
+            return offset + 4;
+        }
+        writeInt32BE(value, offset = 0) {
+            checkIntRange(value, -2147483648, 2147483647);
+            checkBufferOffset(this, offset, 4);
+            new DataView(this.buffer, this.byteOffset, this.byteLength).setInt32(offset, value, false);
+            return offset + 4;
+        }
+        writeInt32LE(value, offset = 0) {
+            checkIntRange(value, -2147483648, 2147483647);
+            checkBufferOffset(this, offset, 4);
+            new DataView(this.buffer, this.byteOffset, this.byteLength).setInt32(offset, value, true);
+            return offset + 4;
+        }
+        writeBigUInt64BE(value, offset = 0) {
+            checkBigIntRange(value, 0n, 18446744073709551615n);
+            checkBufferOffset(this, offset, 8);
+            new DataView(this.buffer, this.byteOffset, this.byteLength).setBigUint64(offset, value, false);
+            return offset + 8;
+        }
+        writeBigUInt64LE(value, offset = 0) {
+            checkBigIntRange(value, 0n, 18446744073709551615n);
+            checkBufferOffset(this, offset, 8);
+            new DataView(this.buffer, this.byteOffset, this.byteLength).setBigUint64(offset, value, true);
+            return offset + 8;
+        }
+        writeBigInt64BE(value, offset = 0) {
+            checkBigIntRange(value, -9223372036854775808n, 9223372036854775807n);
+            checkBufferOffset(this, offset, 8);
+            new DataView(this.buffer, this.byteOffset, this.byteLength).setBigInt64(offset, value, false);
+            return offset + 8;
+        }
+        writeBigInt64LE(value, offset = 0) {
+            checkBigIntRange(value, -9223372036854775808n, 9223372036854775807n);
+            checkBufferOffset(this, offset, 8);
+            new DataView(this.buffer, this.byteOffset, this.byteLength).setBigInt64(offset, value, true);
+            return offset + 8;
+        }
+        writeFloatBE(value, offset = 0) {
+            checkBufferOffset(this, offset, 4);
+            new DataView(this.buffer, this.byteOffset, this.byteLength).setFloat32(offset, Number(value), false);
+            return offset + 4;
+        }
+        writeFloatLE(value, offset = 0) {
+            checkBufferOffset(this, offset, 4);
+            new DataView(this.buffer, this.byteOffset, this.byteLength).setFloat32(offset, Number(value), true);
+            return offset + 4;
+        }
+        writeDoubleBE(value, offset = 0) {
+            checkBufferOffset(this, offset, 8);
+            new DataView(this.buffer, this.byteOffset, this.byteLength).setFloat64(offset, Number(value), false);
+            return offset + 8;
+        }
+        writeDoubleLE(value, offset = 0) {
+            checkBufferOffset(this, offset, 8);
+            new DataView(this.buffer, this.byteOffset, this.byteLength).setFloat64(offset, Number(value), true);
+            return offset + 8;
+        }
+
+        swap16() {
+            const len = this.length;
+            if ((len % 2) !== 0) {
+                throw makeNodeError(makeRangeError, "ERR_INVALID_BUFFER_SIZE", "Buffer size must be a multiple of 16-bits");
+            }
+            for (let i = 0; i < len; i += 2) {
+                const a = this[i];
+                this[i] = this[i + 1];
+                this[i + 1] = a;
+            }
+            return this;
+        }
+
+        swap32() {
+            const len = this.length;
+            if ((len % 4) !== 0) {
+                throw makeNodeError(makeRangeError, "ERR_INVALID_BUFFER_SIZE", "Buffer size must be a multiple of 32-bits");
+            }
+            for (let i = 0; i < len; i += 4) {
+                const b0 = this[i];
+                const b1 = this[i + 1];
+                this[i] = this[i + 3];
+                this[i + 1] = this[i + 2];
+                this[i + 2] = b1;
+                this[i + 3] = b0;
+            }
+            return this;
+        }
+
+        swap64() {
+            const len = this.length;
+            if ((len % 8) !== 0) {
+                throw makeNodeError(makeRangeError, "ERR_INVALID_BUFFER_SIZE", "Buffer size must be a multiple of 64-bits");
+            }
+            for (let i = 0; i < len; i += 8) {
+                for (let j = 0; j < 4; j++) {
+                    const tmp = this[i + j];
+                    this[i + j] = this[i + 7 - j];
+                    this[i + 7 - j] = tmp;
+                }
+            }
+            return this;
+        }
     }
+
+    function bufferSearch(self, value, byteOffset, encoding, dir) {
+        const haystack = readViewSlice(self);
+        if (haystack === null) {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "buffer" argument must be an instance of Buffer, TypedArray, or DataView.${formatArgTypeReceived(self)}`,
+            );
+        }
+        let enc = "utf8";
+        let offset = byteOffset;
+        if (typeof byteOffset === "string") {
+            enc = byteOffset;
+            offset = dir > 0 ? 0 : undefined;
+        } else if (encoding !== undefined) {
+            enc = encoding;
+        }
+        if (typeof value === "number") {
+            const needle = new makeUint8Array([value & 0xff]);
+            return searchBufferBytes(haystack, needle, offset, dir, false);
+        }
+        if (typeof value === "string") {
+            const normEnc = normalizeEncoding(enc, "utf8");
+            const needle = host.bufferDecode(value, normEnc);
+            return searchBufferBytes(haystack, needle, offset, dir, normEnc === "utf16le");
+        }
+        if (value instanceof makeUint8Array) {
+            const normEnc = normalizeEncoding(enc, "utf8");
+            return searchBufferBytes(haystack, value, offset, dir, normEnc === "utf16le");
+        }
+        throw makeNodeError(
+            makeTypeError,
+            "ERR_INVALID_ARG_TYPE",
+            `The "value" argument must be one of type number or string or an instance of Buffer or Uint8Array.${formatArgTypeReceived(value)}`,
+        );
+    }
+
+    Buffer.prototype.indexOf = function indexOf(value, byteOffset, encoding) {
+        return bufferSearch(this, value, byteOffset, encoding, 1);
+    };
+
+    Buffer.prototype.lastIndexOf = function lastIndexOf(value, byteOffset, encoding) {
+        return bufferSearch(this, value, byteOffset, encoding, -1);
+    };
+
+    // Lowercase Uint aliases on Buffer.prototype for Node 22 parity.
+    Buffer.prototype.readUint8 = Buffer.prototype.readUInt8;
+    Buffer.prototype.readUint16BE = Buffer.prototype.readUInt16BE;
+    Buffer.prototype.readUint16LE = Buffer.prototype.readUInt16LE;
+    Buffer.prototype.readUint32BE = Buffer.prototype.readUInt32BE;
+    Buffer.prototype.readUint32LE = Buffer.prototype.readUInt32LE;
+    Buffer.prototype.readBigUint64BE = Buffer.prototype.readBigUInt64BE;
+    Buffer.prototype.readBigUint64LE = Buffer.prototype.readBigUInt64LE;
+    Buffer.prototype.writeUint8 = Buffer.prototype.writeUInt8;
+    Buffer.prototype.writeUint16BE = Buffer.prototype.writeUInt16BE;
+    Buffer.prototype.writeUint16LE = Buffer.prototype.writeUInt16LE;
+    Buffer.prototype.writeUint32BE = Buffer.prototype.writeUInt32BE;
+    Buffer.prototype.writeUint32LE = Buffer.prototype.writeUInt32LE;
+    Buffer.prototype.writeBigUint64BE = Buffer.prototype.writeBigUInt64BE;
+    Buffer.prototype.writeBigUint64LE = Buffer.prototype.writeBigUInt64LE;
 
     function toBuffer(u8) {
         if (u8 instanceof Buffer) return u8;
         return new Buffer(u8.buffer, u8.byteOffset, u8.byteLength);
     }
 
-    const bufferMod = Object.freeze({ Buffer });
+    const BLOB_BYTES = Symbol("blobBytes");
+
+    class Blob {
+        constructor(sources = [], options = {}) {
+            if (sources !== undefined && sources !== null && typeof sources[Symbol.iterator] !== "function") {
+                throw new makeTypeError("Blob sources must be iterable");
+            }
+            const opts = options && typeof options === "object" ? options : {};
+            const rawType = opts.type === undefined ? "" : String(opts.type).toLowerCase();
+            this._type = /^[\x20-\x7e]*$/.test(rawType) ? rawType : "";
+            const parts = [];
+            let total = 0;
+            if (sources) {
+                for (const part of sources) {
+                    let bytes;
+                    if (part instanceof Blob) {
+                        bytes = part[BLOB_BYTES];
+                    } else if (typeof part === "string") {
+                        bytes = host.bufferDecode(part, "utf8");
+                    } else {
+                        const view = readViewSlice(part);
+                        if (view !== null) {
+                            bytes = new makeUint8Array(taByteLengthOf(view));
+                            typedArraySet(bytes, view);
+                        } else if (isRealArrayBuffer(part)) {
+                            bytes = new makeUint8Array(part.slice(0));
+                        } else {
+                            bytes = host.bufferDecode(String(part), "utf8");
+                        }
+                    }
+                    parts.push(bytes);
+                    total += bytes.length;
+                }
+            }
+            const merged = new makeUint8Array(total);
+            let offset = 0;
+            for (let i = 0; i < parts.length; i++) {
+                merged.set(parts[i], offset);
+                offset += parts[i].length;
+            }
+            this[BLOB_BYTES] = merged;
+        }
+
+        get size() {
+            return this[BLOB_BYTES].length;
+        }
+
+        get type() {
+            return this._type;
+        }
+
+        async arrayBuffer() {
+            return this[BLOB_BYTES].slice(0).buffer;
+        }
+
+        async bytes() {
+            return this[BLOB_BYTES].slice(0);
+        }
+
+        async text() {
+            return host.bufferEncode(this[BLOB_BYTES], "utf8");
+        }
+
+        slice(start = 0, end = this.size, contentType = "") {
+            const len = this.size;
+            let s = start === undefined ? 0 : mathTrunc(Number(start));
+            let e = end === undefined ? len : mathTrunc(Number(end));
+            if (s < 0) s = Math.max(len + s, 0);
+            else if (s > len) s = len;
+            if (e < 0) e = Math.max(len + e, 0);
+            else if (e > len) e = len;
+            const sub = s < e ? this[BLOB_BYTES].subarray(s, e) : new makeUint8Array(0);
+            return new Blob([sub], { type: contentType });
+        }
+    }
+
+    function atobFn(data) {
+        const str = String(data).replace(/[\t\n\f\r ]+/g, "");
+        if ((str.length % 4) === 1) {
+            throw makeNodeError(makeError, "ERR_INVALID_CHARACTER", "Invalid character in base64 string");
+        }
+        const bytes = host.bufferDecode(str, "base64");
+        return host.bufferEncode(bytes, "latin1");
+    }
+
+    function btoaFn(data) {
+        const str = String(data);
+        for (let i = 0; i < str.length; i++) {
+            if (str.charCodeAt(i) > 0xff) {
+                throw makeNodeError(makeError, "ERR_INVALID_CHARACTER", "The string to be encoded contains characters outside of the Latin1 range.");
+            }
+        }
+        const bytes = host.bufferDecode(str, "latin1");
+        return host.bufferEncode(bytes, "base64");
+    }
+
+    function isUtf8(input) {
+        const view = readViewSlice(input);
+        if (view !== null) return host.bufferIsUtf8(view);
+        if (isRealArrayBuffer(input)) return host.bufferIsUtf8(new makeUint8Array(input));
+        throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"input\" argument must be an instance of ArrayBuffer or ArrayBufferView");
+    }
+
+    function isAscii(input) {
+        const view = readViewSlice(input);
+        if (view !== null) return host.bufferIsAscii(view);
+        if (isRealArrayBuffer(input)) return host.bufferIsAscii(new makeUint8Array(input));
+        throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"input\" argument must be an instance of ArrayBuffer or ArrayBufferView");
+    }
+
+    const bufferMod = Object.freeze({
+        Buffer,
+        Blob,
+        atob: atobFn,
+        btoa: btoaFn,
+        isUtf8,
+        isAscii,
+        constants: BUFFER_CONSTANTS,
+    });
 
     // -------------------------------------------------------------------------
     // node:url
@@ -618,9 +1355,9 @@
         if (obj === null || typeof obj !== "object") {
             throw new TypeError("The \"pathObject\" argument must be of type object");
         }
-        const out = {};
+        const out = objectCreate(null);
         for (const key of ["root", "dir", "base", "ext", "name"]) {
-            const val = obj[key];
+            const val = ownOpt(obj, key);
             if (val !== undefined) {
                 if (typeof val !== "string") {
                     throw new TypeError(`pathObject.${key} must be a string`);
@@ -679,6 +1416,12 @@
             isAbsolute(p) {
                 return host.pathIsAbsolute(isWin, assertString(p, "path"));
             },
+            matchesGlob(p, pattern) {
+                return host.pathMatchesGlob(isWin, assertString(p, "path"), assertString(pattern, "pattern"));
+            },
+            toNamespacedPath(p) {
+                return host.pathToNamespacedPath(isWin, assertString(p, "path"));
+            },
         };
     }
 
@@ -696,6 +1439,82 @@
     // node:os
     // -------------------------------------------------------------------------
     const osMeta = host.osInfo();
+    const osConstants = Object.freeze({
+        UV_UDP_REUSEADDR: 4,
+        signals: Object.freeze({
+            SIGHUP: 1,
+            SIGINT: 2,
+            SIGQUIT: 3,
+            SIGILL: 4,
+            SIGTRAP: 5,
+            SIGABRT: 6,
+            SIGBUS: 7,
+            SIGFPE: 8,
+            SIGKILL: 9,
+            SIGUSR1: 10,
+            SIGSEGV: 11,
+            SIGUSR2: 12,
+            SIGPIPE: 13,
+            SIGALRM: 14,
+            SIGTERM: 15,
+            SIGCHLD: 17,
+            SIGCONT: 18,
+            SIGSTOP: 19,
+            SIGTSTP: 20,
+        }),
+        errno: Object.freeze({
+            EPERM: 1,
+            ENOENT: 2,
+            ESRCH: 3,
+            EINTR: 4,
+            EIO: 5,
+            ENXIO: 6,
+            E2BIG: 7,
+            ENOEXEC: 8,
+            EBADF: 9,
+            ECHILD: 10,
+            EAGAIN: 11,
+            ENOMEM: 12,
+            EACCES: 13,
+            EFAULT: 14,
+            EBUSY: 16,
+            EEXIST: 17,
+            EXDEV: 18,
+            ENODEV: 19,
+            ENOTDIR: 20,
+            EISDIR: 21,
+            EINVAL: 22,
+            ENFILE: 23,
+            EMFILE: 24,
+            ENOTTY: 25,
+            EFBIG: 27,
+            ENOSPC: 28,
+            ESPIPE: 29,
+            EROFS: 30,
+            EPIPE: 32,
+            ERANGE: 34,
+            ENOSYS: 38,
+            ENOTEMPTY: 39,
+            ELOOP: 40,
+            ETIMEDOUT: 110,
+            ECONNREFUSED: 111,
+        }),
+        priority: Object.freeze({
+            PRIORITY_LOW: 19,
+            PRIORITY_BELOW_NORMAL: 10,
+            PRIORITY_NORMAL: 0,
+            PRIORITY_ABOVE_NORMAL: -7,
+            PRIORITY_HIGH: -14,
+            PRIORITY_HIGHEST: -20,
+        }),
+        dlopen: Object.freeze({
+            RTLD_LAZY: 1,
+            RTLD_NOW: 2,
+            RTLD_GLOBAL: 256,
+            RTLD_LOCAL: 0,
+        }),
+    });
+
     const osMod = Object.freeze({
         platform: () => osMeta.platform,
         arch: () => osMeta.arch,
@@ -711,123 +1530,14 @@
         endianness: () => osMeta.endianness,
         type: () => osMeta.type,
         machine: () => osMeta.machine,
+        availableParallelism: () => host.osAvailableParallelism(),
+        release: () => host.osRelease(),
+        devNull: host.osDevNull(),
+        constants: osConstants,
     });
 
     // -------------------------------------------------------------------------
-    // node:process
-    // -------------------------------------------------------------------------
-    const procMeta = host.processInfo();
-    const envOverrides = new Map();
-    const envDeleted = new Set();
-
-    const processEnv = new Proxy(Object.create(null), {
-        get(_target, prop) {
-            if (typeof prop === "symbol") return undefined;
-            if (envOverrides.has(prop)) return envOverrides.get(prop);
-            if (envDeleted.has(prop)) return undefined;
-            return host.processEnvGet(prop);
-        },
-        set(_target, prop, value) {
-            if (typeof prop === "symbol") return false;
-            envDeleted.delete(prop);
-            envOverrides.set(prop, String(value));
-            return true;
-        },
-        has(_target, prop) {
-            if (typeof prop === "symbol") return false;
-            if (envOverrides.has(prop)) return true;
-            if (envDeleted.has(prop)) return false;
-            return host.processEnvGet(prop) !== undefined;
-        },
-        deleteProperty(_target, prop) {
-            if (typeof prop === "symbol") return false;
-            envOverrides.delete(prop);
-            envDeleted.add(prop);
-            return true;
-        },
-        ownKeys() {
-            const keys = new Set();
-            for (const [k] of host.processEnvEntries()) {
-                if (!envDeleted.has(k)) keys.add(k);
-            }
-            for (const k of envOverrides.keys()) {
-                keys.add(k);
-            }
-            return Array.from(keys);
-        },
-        getOwnPropertyDescriptor(_target, prop) {
-            if (typeof prop === "symbol") return undefined;
-            let value;
-            if (envOverrides.has(prop)) {
-                value = envOverrides.get(prop);
-            } else if (envDeleted.has(prop)) {
-                return undefined;
-            } else {
-                value = host.processEnvGet(prop);
-                if (value === undefined) return undefined;
-            }
-            return {
-                value,
-                writable: true,
-                enumerable: true,
-                configurable: true,
-            };
-        },
-    });
-
-    function hrtime(prev) {
-        let nanos = BigInt(host.processHrtimeNanos());
-        if (prev !== undefined) {
-            if (!Array.isArray(prev) || prev.length !== 2) {
-                throw new TypeError("The \"time\" argument must be an array of [seconds, nanoseconds]");
-            }
-            const prevNanos = BigInt(Math.trunc(prev[0])) * 1000000000n + BigInt(Math.trunc(prev[1]));
-            nanos -= prevNanos;
-        }
-        const secs = nanos / 1000000000n;
-        const rem = nanos % 1000000000n;
-        return [Number(secs), Number(rem)];
-    }
-    hrtime.bigint = () => BigInt(host.processHrtimeNanos());
-
-    function normalizeExitCode(code) {
-        if (code === undefined || code === null) return undefined;
-        const n = Number(code);
-        if (!Number.isFinite(n)) {
-            throw new TypeError("exitCode must be a finite integer");
-        }
-        return n | 0;
-    }
-
-    const processMod = {
-        argv: Object.freeze(procMeta.argv.slice()),
-        cwd: () => host.processCwd(),
-        chdir: (dir) => host.processChdir(assertString(dir, "directory")),
-        env: processEnv,
-        exit: (code) => {
-            const normalized = code === undefined ? undefined : normalizeExitCode(code);
-            host.processExit(normalized);
-        },
-        platform: procMeta.platform,
-        arch: procMeta.arch,
-        pid: procMeta.pid,
-        version: procMeta.version,
-        versions: Object.freeze({ ...procMeta.versions }),
-        hrtime,
-    };
-    Object.defineProperty(processMod, "exitCode", {
-        enumerable: true,
-        configurable: false,
-        get() {
-            return host.processGetExitCode();
-        },
-        set(val) {
-            host.processSetExitCode(normalizeExitCode(val));
-        },
-    });
-
-    // -------------------------------------------------------------------------
-    // node:fs & node:fs/promises
+    // node:child_process
     // -------------------------------------------------------------------------
     function toFsPath(pathLike) {
         if (pathLike instanceof URL) {
@@ -836,190 +1546,6 @@
         return assertString(pathLike, "path");
     }
 
-    function readEncodingOption(options) {
-        if (options === undefined || options === null) return null;
-        if (typeof options === "string") return normalizeEncoding(options);
-        if (typeof options === "object") {
-            const rawEnc = ownOpt(options, "encoding");
-            return rawEnc === undefined || rawEnc === null
-                ? null
-                : normalizeEncoding(rawEnc);
-        }
-        throw new TypeError("options must be a string or an object");
-    }
-
-    function writeOptions(options, defaultAppend) {
-        if (options === undefined || options === null) {
-            return { encoding: "utf8", append: defaultAppend };
-        }
-        if (typeof options === "string") {
-            return { encoding: normalizeEncoding(options), append: defaultAppend };
-        }
-        if (typeof options === "object") {
-            const rawEnc = ownOpt(options, "encoding");
-            const encoding = rawEnc === undefined || rawEnc === null
-                ? "utf8"
-                : normalizeEncoding(rawEnc);
-            const append = defaultAppend || ownOpt(options, "flag") === "a";
-            return { encoding, append };
-        }
-        throw new TypeError("options must be a string or an object");
-    }
-
-    class Stats {
-        constructor(raw) {
-            this.size = raw.size;
-            this.mtimeMs = raw.mtimeMs ?? 0;
-            this.mtime = new Date(this.mtimeMs);
-            this._isFile = raw.isFile;
-            this._isDirectory = raw.isDirectory;
-            this._isSymbolicLink = raw.isSymbolicLink;
-        }
-        isFile() { return this._isFile; }
-        isDirectory() { return this._isDirectory; }
-        isSymbolicLink() { return this._isSymbolicLink; }
-    }
-
-    class Dirent {
-        constructor(raw) {
-            this.name = raw.name;
-            this._isFile = raw.isFile;
-            this._isDirectory = raw.isDirectory;
-            this._isSymbolicLink = raw.isSymbolicLink;
-        }
-        isFile() { return this._isFile; }
-        isDirectory() { return this._isDirectory; }
-        isSymbolicLink() { return this._isSymbolicLink; }
-    }
-
-    const fsConstants = Object.freeze({
-        F_OK: 0,
-        R_OK: 4,
-        W_OK: 2,
-        X_OK: 1,
-        COPYFILE_EXCL: 1,
-        COPYFILE_FICLONE: 2,
-        COPYFILE_FICLONE_FORCE: 4,
-    });
-
-    const fsSyncFields = {
-        readFileSync(path, options) {
-            const enc = readEncodingOption(options);
-            const bytes = host.fsReadFileSync(toFsPath(path));
-            return enc === null ? toBuffer(bytes) : host.bufferEncode(bytes, enc);
-        },
-        writeFileSync(path, data, options) {
-            const opts = writeOptions(options, false);
-            host.fsWriteFileSync(toFsPath(path), toBytes(data, opts.encoding), opts.append);
-        },
-        appendFileSync(path, data, options) {
-            const opts = writeOptions(options, true);
-            host.fsWriteFileSync(toFsPath(path), toBytes(data, opts.encoding), opts.append);
-        },
-        existsSync(path) {
-            return host.fsExistsSync(toFsPath(path));
-        },
-        statSync(path) {
-            return new Stats(host.fsStatSync(toFsPath(path), true));
-        },
-        lstatSync(path) {
-            return new Stats(host.fsStatSync(toFsPath(path), false));
-        },
-        readdirSync(path, options) {
-            const withFileTypes = Boolean(options && typeof options === "object" && ownOpt(options, "withFileTypes"));
-            const entries = host.fsReaddirSync(toFsPath(path));
-            return withFileTypes ? entries.map((e) => new Dirent(e)) : entries.map((e) => e.name);
-        },
-        mkdirSync(path, options) {
-            const recursive = Boolean(options && typeof options === "object" && ownOpt(options, "recursive"));
-            host.fsMkdirSync(toFsPath(path), recursive);
-        },
-        rmSync(path, options) {
-            const recursive = Boolean(options && typeof options === "object" && ownOpt(options, "recursive"));
-            const force = Boolean(options && typeof options === "object" && ownOpt(options, "force"));
-            host.fsRmSync(toFsPath(path), recursive, force);
-        },
-        unlinkSync(path) {
-            host.fsUnlinkSync(toFsPath(path));
-        },
-        renameSync(oldPath, newPath) {
-            host.fsRenameSync(toFsPath(oldPath), toFsPath(newPath));
-        },
-        copyFileSync(src, dest, mode = 0) {
-            const overwrite = (Number(mode) & fsConstants.COPYFILE_EXCL) === 0;
-            host.fsCopyFileSync(toFsPath(src), toFsPath(dest), overwrite);
-        },
-        realpathSync(path) {
-            return host.fsRealpathSync(toFsPath(path));
-        },
-        mkdtempSync(prefix) {
-            return host.fsMkdtempSync(assertString(prefix, "prefix"));
-        },
-        constants: fsConstants,
-    };
-
-    let fsPromisesMod;
-    if (isV8) {
-        fsPromisesMod = Object.freeze({
-            async readFile(path, options) {
-                const enc = readEncodingOption(options);
-                const bytes = await host.fsReadFileAsync(toFsPath(path));
-                return enc === null ? toBuffer(bytes) : host.bufferEncode(bytes, enc);
-            },
-            async writeFile(path, data, options) {
-                const opts = writeOptions(options, false);
-                await host.fsWriteFileAsync(toFsPath(path), toBytes(data, opts.encoding), opts.append);
-            },
-            async appendFile(path, data, options) {
-                const opts = writeOptions(options, true);
-                await host.fsWriteFileAsync(toFsPath(path), toBytes(data, opts.encoding), opts.append);
-            },
-            async stat(path) {
-                return new Stats(await host.fsStatAsync(toFsPath(path), true));
-            },
-            async lstat(path) {
-                return new Stats(await host.fsStatAsync(toFsPath(path), false));
-            },
-            async readdir(path, options) {
-                const withFileTypes = Boolean(options && typeof options === "object" && ownOpt(options, "withFileTypes"));
-                const entries = await host.fsReaddirAsync(toFsPath(path));
-                return withFileTypes ? entries.map((e) => new Dirent(e)) : entries.map((e) => e.name);
-            },
-            async mkdir(path, options) {
-                const recursive = Boolean(options && typeof options === "object" && ownOpt(options, "recursive"));
-                await host.fsMkdirAsync(toFsPath(path), recursive);
-            },
-            async rm(path, options) {
-                const recursive = Boolean(options && typeof options === "object" && ownOpt(options, "recursive"));
-                const force = Boolean(options && typeof options === "object" && ownOpt(options, "force"));
-                await host.fsRmAsync(toFsPath(path), recursive, force);
-            },
-            async unlink(path) {
-                await host.fsUnlinkAsync(toFsPath(path));
-            },
-            async rename(oldPath, newPath) {
-                await host.fsRenameAsync(toFsPath(oldPath), toFsPath(newPath));
-            },
-            async copyFile(src, dest, mode = 0) {
-                const overwrite = (Number(mode) & fsConstants.COPYFILE_EXCL) === 0;
-                await host.fsCopyFileAsync(toFsPath(src), toFsPath(dest), overwrite);
-            },
-            async realpath(path) {
-                return await host.fsRealpathAsync(toFsPath(path));
-            },
-            async mkdtemp(prefix) {
-                return await host.fsMkdtempAsync(assertString(prefix, "prefix"));
-            },
-            constants: fsConstants,
-        });
-        fsSyncFields.promises = fsPromisesMod;
-    }
-
-    const fsMod = Object.freeze(fsSyncFields);
-
-    // -------------------------------------------------------------------------
-    // node:child_process
-    // -------------------------------------------------------------------------
     function parseChildArgs(file, argsOrOpts, maybeOpts) {
         const command = assertString(file, "command");
         const args = [];
@@ -1221,6 +1747,1290 @@
     const childProcessMod = Object.freeze(childSyncFields);
 
     // -------------------------------------------------------------------------
+    // node:fs & node:fs/promises
+    // -------------------------------------------------------------------------
+    function readEncodingOption(options) {
+        if (options === undefined || options === null) return null;
+        if (typeof options === "string") return normalizeEncoding(options);
+        if (typeof options === "object") {
+            const rawEnc = ownOpt(options, "encoding");
+            return rawEnc === undefined || rawEnc === null
+                ? null
+                : normalizeEncoding(rawEnc);
+        }
+        throw new makeTypeError("options must be a string or an object");
+    }
+
+    function writeOptions(options, defaultAppend) {
+        if (options === undefined || options === null) {
+            return { encoding: "utf8", append: defaultAppend };
+        }
+        if (typeof options === "string") {
+            return { encoding: normalizeEncoding(options), append: defaultAppend };
+        }
+        if (typeof options === "object") {
+            const rawEnc = ownOpt(options, "encoding");
+            const encoding = rawEnc === undefined || rawEnc === null
+                ? "utf8"
+                : normalizeEncoding(rawEnc);
+            const append = defaultAppend || ownOpt(options, "flag") === "a";
+            return { encoding, append };
+        }
+        throw new makeTypeError("options must be a string or an object");
+    }
+
+    function validateNonNegInt(value, name) {
+        if (typeof value !== "number" || !numberIsInteger(value) || value < 0) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `${name} must be a non-negative integer`);
+        }
+        return value;
+    }
+
+    function parseFd(fd) {
+        if (typeof fd !== "number" || !numberIsInteger(fd) || fd < 0) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "fd must be a non-negative integer");
+        }
+        return fd;
+    }
+
+    function parseOpenFlagsArg(flags) {
+        if (flags === undefined || flags === null) return "r";
+        if (typeof flags === "string" || (typeof flags === "number" && numberIsInteger(flags) && flags >= 0)) {
+            return flags;
+        }
+        throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "flags must be a string or non-negative integer");
+    }
+
+    function parseModeArg(mode, fallback) {
+        if (mode === undefined || mode === null) {
+            if (fallback !== undefined) return fallback;
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "mode must be a number or octal string");
+        }
+        if (typeof mode === "number") {
+            if (!numberIsInteger(mode) || mode < 0) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "mode must be a non-negative integer");
+            }
+            return mode;
+        }
+        if (typeof mode === "string") {
+            const parsed = Number.parseInt(mode, 8);
+            if (!numberIsInteger(parsed) || parsed < 0) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "mode must be a valid octal string");
+            }
+            return parsed;
+        }
+        throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "mode must be a number or octal string");
+    }
+
+    function parsePositionArg(pos) {
+        if (pos === undefined || pos === null) return null;
+        return validateNonNegInt(pos, "position");
+    }
+
+    function parseReadBufferArgs(buffer, offsetOrOpts, length, position) {
+        const view = readViewSlice(buffer);
+        if (view === null) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "buffer must be an ArrayBufferView");
+        }
+        let off = 0;
+        let len;
+        let pos = null;
+        if (offsetOrOpts !== undefined && offsetOrOpts !== null && typeof offsetOrOpts === "object") {
+            off = ownOpt(offsetOrOpts, "offset") ?? 0;
+            len = ownOpt(offsetOrOpts, "length");
+            pos = parsePositionArg(ownOpt(offsetOrOpts, "position"));
+        } else {
+            if (offsetOrOpts !== undefined && offsetOrOpts !== null) off = offsetOrOpts;
+            len = length;
+            pos = parsePositionArg(position);
+        }
+        validateNonNegInt(off, "offset");
+        if (off > view.byteLength) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "offset is out of range");
+        }
+        const resolvedLen = len === undefined || len === null ? view.byteLength - off : validateNonNegInt(len, "length");
+        if (off + resolvedLen > view.byteLength) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "length extends beyond buffer");
+        }
+        return { slice: typedArraySubarray(view, off, off + resolvedLen), position: pos };
+    }
+
+    function parseWriteBufferArgs(dataOrBuf, offsetOrPos, lengthOrEnc, position) {
+        if (typeof dataOrBuf === "string") {
+            const pos = parsePositionArg(offsetOrPos);
+            const enc = lengthOrEnc === undefined || lengthOrEnc === null ? "utf8" : lengthOrEnc;
+            const bytes = host.bufferDecode(dataOrBuf, normalizeEncoding(enc));
+            return { slice: bytes, position: pos, isString: true };
+        }
+        const view = readViewSlice(dataOrBuf);
+        if (view === null) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "buffer must be a string or ArrayBufferView");
+        }
+        const off = offsetOrPos === undefined || offsetOrPos === null ? 0 : validateNonNegInt(offsetOrPos, "offset");
+        if (off > view.byteLength) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "offset is out of range");
+        }
+        const resolvedLen = lengthOrEnc === undefined || lengthOrEnc === null
+            ? view.byteLength - off
+            : validateNonNegInt(lengthOrEnc, "length");
+        if (off + resolvedLen > view.byteLength) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "length extends beyond buffer");
+        }
+        return {
+            slice: typedArraySubarray(view, off, off + resolvedLen),
+            position: parsePositionArg(position),
+            isString: false,
+        };
+    }
+
+    function formatReadlinkTarget(target, options) {
+        if (options === undefined || options === null) return target;
+        let enc = null;
+        if (typeof options === "string") {
+            enc = options;
+        } else if (typeof options === "object") {
+            enc = ownOpt(options, "encoding") ?? null;
+        } else {
+            throw new makeTypeError("options must be a string or an object");
+        }
+        if (enc === null || enc === "utf8" || enc === "utf-8") return target;
+        const bytes = host.bufferDecode(target, "utf8");
+        if (enc === "buffer") return toBuffer(bytes);
+        return host.bufferEncode(bytes, normalizeEncoding(enc));
+    }
+
+    function normalizeCpOptions(options) {
+        if (options === undefined || options === null) {
+            return {
+                nativeOpts: { recursive: false, force: true, errorOnExist: false, dereference: false, verbatimSymlinks: false },
+                filter: null,
+            };
+        }
+        if (typeof options !== "object") {
+            throw new makeTypeError("options must be an object");
+        }
+        const filter = ownOpt(options, "filter");
+        if (filter !== undefined && typeof filter !== "function") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "options.filter must be a function");
+        }
+        return {
+            nativeOpts: {
+                recursive: Boolean(ownOpt(options, "recursive")),
+                force: ownOpt(options, "force") === undefined ? true : Boolean(ownOpt(options, "force")),
+                errorOnExist: Boolean(ownOpt(options, "errorOnExist")),
+                dereference: Boolean(ownOpt(options, "dereference")),
+                verbatimSymlinks: Boolean(ownOpt(options, "verbatimSymlinks")),
+            },
+            filter: filter ?? null,
+        };
+    }
+
+    class Stats {
+        constructor(raw) {
+            this.size = raw.size ?? 0;
+            this.mode = raw.mode ?? 0;
+            this.atimeMs = raw.atimeMs ?? 0;
+            this.atime = new Date(this.atimeMs);
+            this.mtimeMs = raw.mtimeMs ?? 0;
+            this.mtime = new Date(this.mtimeMs);
+            this.ctimeMs = raw.ctimeMs ?? 0;
+            this.ctime = new Date(this.ctimeMs);
+            this.birthtimeMs = raw.birthtimeMs ?? 0;
+            this.birthtime = new Date(this.birthtimeMs);
+            this._isFile = Boolean(raw.isFile);
+            this._isDirectory = Boolean(raw.isDirectory);
+            this._isSymbolicLink = Boolean(raw.isSymbolicLink);
+            this._isFIFO = Boolean(raw.isFIFO);
+            this._isSocket = Boolean(raw.isSocket);
+            this._isBlockDevice = Boolean(raw.isBlockDevice);
+            this._isCharacterDevice = Boolean(raw.isCharacterDevice);
+        }
+        isFile() { return this._isFile; }
+        isDirectory() { return this._isDirectory; }
+        isSymbolicLink() { return this._isSymbolicLink; }
+        isFIFO() { return this._isFIFO; }
+        isSocket() { return this._isSocket; }
+        isBlockDevice() { return this._isBlockDevice; }
+        isCharacterDevice() { return this._isCharacterDevice; }
+    }
+
+    class Dirent {
+        constructor(raw, parentPath) {
+            this.name = raw.name;
+            this.parentPath = raw.parentPath ?? parentPath;
+            this._isFile = Boolean(raw.isFile);
+            this._isDirectory = Boolean(raw.isDirectory);
+            this._isSymbolicLink = Boolean(raw.isSymbolicLink);
+        }
+        isFile() { return this._isFile; }
+        isDirectory() { return this._isDirectory; }
+        isSymbolicLink() { return this._isSymbolicLink; }
+    }
+
+    const fsConstants = Object.freeze({
+        F_OK: 0,
+        R_OK: 4,
+        W_OK: 2,
+        X_OK: 1,
+        COPYFILE_EXCL: 1,
+        COPYFILE_FICLONE: 2,
+        COPYFILE_FICLONE_FORCE: 4,
+    });
+
+    const MAX_CP_DEPTH = 64;
+    const MAX_CP_ENTRIES = 100000;
+    const MAX_FS_READ_BYTES = 64 * 1024 * 1024;
+
+    function validateCpStep(state, depth) {
+        if (depth > MAX_CP_DEPTH) {
+            throw makeNodeError(makeError, "ERR_FS_CP_EINVAL", "cp exceeded maximum directory depth");
+        }
+        state.entries += 1;
+        if (state.entries > MAX_CP_ENTRIES) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `cp exceeded maximum entry count (${MAX_CP_ENTRIES})`);
+        }
+    }
+
+    function isSameOrDescendantPath(srcCanon, destResolved) {
+        const isWin = osMeta.platform === "win32";
+        const s = isWin ? srcCanon.toLowerCase() : srcCanon;
+        const d = isWin ? destResolved.toLowerCase() : destResolved;
+        if (d === s) return true;
+        const prefix = s.endsWith(pathMod.sep) ? s : s + pathMod.sep;
+        return d.startsWith(prefix);
+    }
+
+    function assertCpCopyableType(st) {
+        if (!st.isFile && !st.isDirectory && !st.isSymbolicLink) {
+            throw makeNodeError(makeError, "EINVAL", "cp only supports regular files, directories, and symbolic links");
+        }
+    }
+
+    function lstatMaybeSync(p) {
+        try {
+            return host.fsStatSync(p, false);
+        } catch (err) {
+            if (err && err.code === "ENOENT") return null;
+            throw err;
+        }
+    }
+
+    function resolveCpDescendantSync(p) {
+        let probe = pathMod.resolve(p);
+        const tail = [];
+        while (true) {
+            if (lstatMaybeSync(probe) !== null) {
+                let resolved = host.fsRealpathSync(probe);
+                for (let i = tail.length - 1; i >= 0; i--) {
+                    resolved = pathMod.join(resolved, tail[i]);
+                }
+                return resolved;
+            }
+            const parent = pathMod.dirname(probe);
+            if (parent === probe) return probe;
+            tail.push(pathMod.basename(probe));
+            probe = parent;
+        }
+    }
+
+    function checkCpPreflightSync(src, dest, nativeOpts) {
+        const st = nativeOpts.dereference ? host.fsStatSync(src, true) : host.fsStatSync(src, false);
+        if (st.isDirectory) {
+            if (!nativeOpts.recursive) {
+                throw makeNodeError(makeError, "EISDIR", `Cannot copy directory without recursive: true: ${src}`);
+            }
+            const srcCanon = host.fsRealpathSync(src);
+            const destResolved = resolveCpDescendantSync(dest);
+            if (isSameOrDescendantPath(srcCanon, destResolved)) {
+                throw makeNodeError(makeError, "ERR_FS_CP_EINVAL", "cannot copy a directory into itself or its own descendant");
+            }
+        } else {
+            const destMeta = lstatMaybeSync(dest);
+            if (destMeta !== null && !destMeta.isSymbolicLink) {
+                const srcCanon = host.fsRealpathSync(src);
+                const destCanon = host.fsRealpathSync(dest);
+                if (srcCanon === destCanon) {
+                    throw makeNodeError(makeError, "ERR_FS_CP_EINVAL", "cannot copy an entry onto itself");
+                }
+            }
+        }
+    }
+
+    function cpSyncWithFilter(src, dest, nativeOpts, filter, state, depth) {
+        validateCpStep(state, depth);
+        if (!filter(src, dest)) return;
+        const st = nativeOpts.dereference ? host.fsStatSync(src, true) : host.fsStatSync(src, false);
+        if (st.isDirectory) {
+            if (!nativeOpts.recursive) {
+                throw makeNodeError(makeError, "EISDIR", `Cannot copy directory without recursive: true: ${src}`);
+            }
+            let canonDir = null;
+            if (nativeOpts.dereference) {
+                canonDir = host.fsRealpathSync(src);
+                if (state.activeDirs.has(canonDir)) {
+                    throw makeNodeError(makeError, "ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY", `cp detected directory symlink cycle: ${src}`);
+                }
+                state.activeDirs.add(canonDir);
+            }
+            try {
+                const destMeta = lstatMaybeSync(dest);
+                if (destMeta !== null) {
+                    if (!destMeta.isDirectory) {
+                        if (!nativeOpts.force) {
+                            if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", `Destination exists: ${dest}`);
+                            return;
+                        }
+                        host.fsUnlinkSync(dest);
+                        host.fsMkdirSync(dest, false);
+                    }
+                } else {
+                    host.fsMkdirSync(dest, true);
+                }
+                const entries = host.fsReaddirSync(src);
+                for (let i = 0; i < entries.length; i++) {
+                    const name = entries[i].name;
+                    cpSyncWithFilter(pathMod.join(src, name), pathMod.join(dest, name), nativeOpts, filter, state, depth + 1);
+                }
+            } finally {
+                if (canonDir !== null) state.activeDirs.delete(canonDir);
+            }
+            return;
+        }
+        if (st.isSymbolicLink && !nativeOpts.dereference) {
+            const target = host.fsReadlinkSync(src);
+            const destMeta = lstatMaybeSync(dest);
+            if (destMeta !== null) {
+                if (!nativeOpts.force) {
+                    if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", `Destination exists: ${dest}`);
+                    return;
+                }
+                host.fsUnlinkSync(dest);
+            }
+            let symType = "file";
+            try {
+                if (host.fsStatSync(src, true).isDirectory) symType = "dir";
+            } catch {
+                symType = "file";
+            }
+            host.fsSymlinkSync(target, dest, symType);
+            return;
+        }
+        assertCpCopyableType(st);
+        const destMeta = lstatMaybeSync(dest);
+        if (!nativeOpts.force && destMeta !== null) {
+            if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", `Destination exists: ${dest}`);
+            return;
+        }
+        host.fsCopyFileSync(src, dest, nativeOpts.force);
+    }
+
+    const fsSyncFields = {
+        readFileSync(path, options) {
+            const enc = readEncodingOption(options);
+            const bytes = host.fsReadFileSync(toFsPath(path));
+            return enc === null ? toBuffer(bytes) : host.bufferEncode(bytes, enc);
+        },
+        writeFileSync(path, data, options) {
+            const opts = writeOptions(options, false);
+            host.fsWriteFileSync(toFsPath(path), toBytes(data, opts.encoding), opts.append);
+        },
+        appendFileSync(path, data, options) {
+            const opts = writeOptions(options, true);
+            host.fsWriteFileSync(toFsPath(path), toBytes(data, opts.encoding), opts.append);
+        },
+        existsSync(path) {
+            return host.fsExistsSync(toFsPath(path));
+        },
+        statSync(path) {
+            return new Stats(host.fsStatSync(toFsPath(path), true));
+        },
+        lstatSync(path) {
+            return new Stats(host.fsStatSync(toFsPath(path), false));
+        },
+        readdirSync(path, options) {
+            const resolved = toFsPath(path);
+            const withFileTypes = Boolean(options && typeof options === "object" && ownOpt(options, "withFileTypes"));
+            const entries = host.fsReaddirSync(resolved);
+            return withFileTypes ? entries.map((e) => new Dirent(e, resolved)) : entries.map((e) => e.name);
+        },
+        mkdirSync(path, options) {
+            const recursive = Boolean(options && typeof options === "object" && ownOpt(options, "recursive"));
+            host.fsMkdirSync(toFsPath(path), recursive);
+        },
+        rmSync(path, options) {
+            const recursive = Boolean(options && typeof options === "object" && ownOpt(options, "recursive"));
+            const force = Boolean(options && typeof options === "object" && ownOpt(options, "force"));
+            host.fsRmSync(toFsPath(path), recursive, force);
+        },
+        unlinkSync(path) {
+            host.fsUnlinkSync(toFsPath(path));
+        },
+        renameSync(oldPath, newPath) {
+            host.fsRenameSync(toFsPath(oldPath), toFsPath(newPath));
+        },
+        copyFileSync(src, dest, mode = 0) {
+            const overwrite = (Number(mode) & fsConstants.COPYFILE_EXCL) === 0;
+            host.fsCopyFileSync(toFsPath(src), toFsPath(dest), overwrite);
+        },
+        realpathSync(path) {
+            return host.fsRealpathSync(toFsPath(path));
+        },
+        mkdtempSync(prefix) {
+            return host.fsMkdtempSync(assertString(prefix, "prefix"));
+        },
+        openSync(path, flags, mode) {
+            return host.fsOpenSync(toFsPath(path), parseOpenFlagsArg(flags), parseModeArg(mode, 0o666));
+        },
+        readSync(fd, buffer, offsetOrOpts, length, position) {
+            const parsed = parseReadBufferArgs(buffer, offsetOrOpts, length, position);
+            return host.fsReadSync(parseFd(fd), parsed.slice, parsed.position);
+        },
+        writeSync(fd, data, offsetOrPos, lengthOrEnc, position) {
+            const parsed = parseWriteBufferArgs(data, offsetOrPos, lengthOrEnc, position);
+            return host.fsWriteSync(parseFd(fd), parsed.slice, parsed.position);
+        },
+        closeSync(fd) {
+            host.fsCloseSync(parseFd(fd));
+        },
+        fstatSync(fd) {
+            return new Stats(host.fsFstatSync(parseFd(fd)));
+        },
+        fsyncSync(fd) {
+            host.fsFsyncSync(parseFd(fd));
+        },
+        ftruncateSync(fd, len = 0) {
+            host.fsFtruncateSync(parseFd(fd), validateNonNegInt(len ?? 0, "len"));
+        },
+        truncateSync(path, len = 0) {
+            host.fsTruncateSync(toFsPath(path), validateNonNegInt(len ?? 0, "len"));
+        },
+        accessSync(path, mode = fsConstants.F_OK) {
+            host.fsAccessSync(toFsPath(path), parseModeArg(mode, fsConstants.F_OK));
+        },
+        symlinkSync(target, path, type) {
+            host.fsSymlinkSync(
+                toFsPath(target),
+                toFsPath(path),
+                type === undefined || type === null ? undefined : assertString(type, "type"),
+            );
+        },
+        readlinkSync(path, options) {
+            return formatReadlinkTarget(host.fsReadlinkSync(toFsPath(path)), options);
+        },
+        chmodSync(path, mode) {
+            host.fsChmodSync(toFsPath(path), parseModeArg(mode));
+        },
+        cpSync(src, dest, options) {
+            const srcPath = toFsPath(src);
+            const destPath = toFsPath(dest);
+            const { nativeOpts, filter } = normalizeCpOptions(options);
+            if (filter !== null) {
+                checkCpPreflightSync(srcPath, destPath, nativeOpts);
+                cpSyncWithFilter(srcPath, destPath, nativeOpts, filter, { entries: 0, activeDirs: new Set() }, 0);
+            } else {
+                host.fsCpSync(srcPath, destPath, nativeOpts);
+            }
+        },
+        constants: fsConstants,
+    };
+
+    let fsPromisesMod;
+    if (hasFsPromises) {
+        class FileHandle {
+            constructor(fd) {
+                this._fd = fd;
+                this._closed = false;
+            }
+            get fd() {
+                return this._fd;
+            }
+            _ensureOpen() {
+                if (this._closed) {
+                    throw makeNodeError(makeError, "EBADF", "file closed");
+                }
+            }
+            async read(buffer, offset, length, position) {
+                this._ensureOpen();
+                const parsed = parseReadBufferArgs(buffer, offset, length, position);
+                const bytesRead = await host.fsReadAsync(this._fd, parsed.slice, parsed.position);
+                return { bytesRead, buffer };
+            }
+            async write(data, offsetOrPos, lengthOrEnc, position) {
+                this._ensureOpen();
+                const parsed = parseWriteBufferArgs(data, offsetOrPos, lengthOrEnc, position);
+                const bytesWritten = await host.fsWriteAsync(this._fd, parsed.slice, parsed.position);
+                return { bytesWritten, buffer: data };
+            }
+            async readFile(options) {
+                this._ensureOpen();
+                const enc = readEncodingOption(options);
+                const chunks = [];
+                let total = 0;
+                const chunkBuf = new makeUint8Array(65536);
+                while (true) {
+                    const n = await host.fsReadAsync(this._fd, chunkBuf, null);
+                    if (n === 0) break;
+                    if (total + n > MAX_FS_READ_BYTES) {
+                        throw makeNodeError(
+                            makeRangeError,
+                            "ERR_OUT_OF_RANGE",
+                            `File size exceeds maximum read limit (${MAX_FS_READ_BYTES} bytes)`,
+                        );
+                    }
+                    const copy = chunkBuf.slice(0, n);
+                    chunks.push(copy);
+                    total += n;
+                }
+                const out = new makeUint8Array(total);
+                let pos = 0;
+                for (let i = 0; i < chunks.length; i++) {
+                    typedArraySet(out, chunks[i], pos);
+                    pos += chunks[i].length;
+                }
+                return enc === null ? toBuffer(out) : host.bufferEncode(out, enc);
+            }
+            async writeFile(data, options) {
+                this._ensureOpen();
+                const opts = writeOptions(options, false);
+                const bytes = toBytes(data, opts.encoding);
+                let offset = 0;
+                while (offset < bytes.length) {
+                    const n = await host.fsWriteAsync(this._fd, typedArraySubarray(bytes, offset), null);
+                    if (n === 0) break;
+                    offset += n;
+                }
+            }
+            async appendFile(data, options) {
+                await this.writeFile(data, options);
+            }
+            async stat() {
+                this._ensureOpen();
+                return new Stats(await host.fsFstatAsync(this._fd));
+            }
+            async sync() {
+                this._ensureOpen();
+                await host.fsFsyncAsync(this._fd);
+            }
+            async datasync() {
+                this._ensureOpen();
+                if (typeof host.fsFdatasyncAsync === "function") {
+                    await host.fsFdatasyncAsync(this._fd);
+                } else {
+                    await host.fsFsyncAsync(this._fd);
+                }
+            }
+            async truncate(len = 0) {
+                this._ensureOpen();
+                await host.fsFtruncateAsync(this._fd, validateNonNegInt(len ?? 0, "len"));
+            }
+            async chmod(mode) {
+                this._ensureOpen();
+                await host.fsFchmodAsync(this._fd, parseModeArg(mode));
+            }
+            async close() {
+                if (this._closed) return;
+                this._closed = true;
+                await host.fsCloseAsync(this._fd);
+            }
+            async [Symbol.asyncDispose]() {
+                await this.close();
+            }
+        }
+
+        async function lstatMaybeAsync(p) {
+            try {
+                return await host.fsStatAsync(p, false);
+            } catch (err) {
+                if (err && err.code === "ENOENT") return null;
+                throw err;
+            }
+        }
+
+        async function resolveCpDescendantAsync(p) {
+            let probe = pathMod.resolve(p);
+            const tail = [];
+            while (true) {
+                if ((await lstatMaybeAsync(probe)) !== null) {
+                    let resolved = await host.fsRealpathAsync(probe);
+                    for (let i = tail.length - 1; i >= 0; i--) {
+                        resolved = pathMod.join(resolved, tail[i]);
+                    }
+                    return resolved;
+                }
+                const parent = pathMod.dirname(probe);
+                if (parent === probe) return probe;
+                tail.push(pathMod.basename(probe));
+                probe = parent;
+            }
+        }
+
+        async function checkCpPreflightAsync(src, dest, nativeOpts) {
+            const st = nativeOpts.dereference ? await host.fsStatAsync(src, true) : await host.fsStatAsync(src, false);
+            if (st.isDirectory) {
+                if (!nativeOpts.recursive) {
+                    throw makeNodeError(makeError, "EISDIR", `Cannot copy directory without recursive: true: ${src}`);
+                }
+                const srcCanon = await host.fsRealpathAsync(src);
+                const destResolved = await resolveCpDescendantAsync(dest);
+                if (isSameOrDescendantPath(srcCanon, destResolved)) {
+                    throw makeNodeError(makeError, "ERR_FS_CP_EINVAL", "cannot copy a directory into itself or its own descendant");
+                }
+            } else {
+                const destMeta = await lstatMaybeAsync(dest);
+                if (destMeta !== null && !destMeta.isSymbolicLink) {
+                    const srcCanon = await host.fsRealpathAsync(src);
+                    const destCanon = await host.fsRealpathAsync(dest);
+                    if (srcCanon === destCanon) {
+                        throw makeNodeError(makeError, "ERR_FS_CP_EINVAL", "cannot copy an entry onto itself");
+                    }
+                }
+            }
+        }
+
+        async function cpAsyncWithFilter(src, dest, nativeOpts, filter, state, depth) {
+            validateCpStep(state, depth);
+            if (!(await filter(src, dest))) return;
+            const st = nativeOpts.dereference ? await host.fsStatAsync(src, true) : await host.fsStatAsync(src, false);
+            if (st.isDirectory) {
+                if (!nativeOpts.recursive) {
+                    throw makeNodeError(makeError, "EISDIR", `Cannot copy directory without recursive: true: ${src}`);
+                }
+                let canonDir = null;
+                if (nativeOpts.dereference) {
+                    canonDir = await host.fsRealpathAsync(src);
+                    if (state.activeDirs.has(canonDir)) {
+                        throw makeNodeError(makeError, "ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY", `cp detected directory symlink cycle: ${src}`);
+                    }
+                    state.activeDirs.add(canonDir);
+                }
+                try {
+                    const destMeta = await lstatMaybeAsync(dest);
+                    if (destMeta !== null) {
+                        if (!destMeta.isDirectory) {
+                            if (!nativeOpts.force) {
+                                if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", `Destination exists: ${dest}`);
+                                return;
+                            }
+                            await host.fsUnlinkAsync(dest);
+                            await host.fsMkdirAsync(dest, false);
+                        }
+                    } else {
+                        await host.fsMkdirAsync(dest, true);
+                    }
+                    const entries = await host.fsReaddirAsync(src);
+                    for (let i = 0; i < entries.length; i++) {
+                        const name = entries[i].name;
+                        await cpAsyncWithFilter(pathMod.join(src, name), pathMod.join(dest, name), nativeOpts, filter, state, depth + 1);
+                    }
+                } finally {
+                    if (canonDir !== null) state.activeDirs.delete(canonDir);
+                }
+                return;
+            }
+            if (st.isSymbolicLink && !nativeOpts.dereference) {
+                const target = await host.fsReadlinkAsync(src);
+                const destMeta = await lstatMaybeAsync(dest);
+                if (destMeta !== null) {
+                    if (!nativeOpts.force) {
+                        if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", `Destination exists: ${dest}`);
+                        return;
+                    }
+                    await host.fsUnlinkAsync(dest);
+                }
+                let symType = "file";
+                try {
+                    if ((await host.fsStatAsync(src, true)).isDirectory) symType = "dir";
+                } catch {
+                    symType = "file";
+                }
+                await host.fsSymlinkAsync(target, dest, symType);
+                return;
+            }
+            assertCpCopyableType(st);
+            const destMeta = await lstatMaybeAsync(dest);
+            if (!nativeOpts.force && destMeta !== null) {
+                if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", `Destination exists: ${dest}`);
+                return;
+            }
+            await host.fsCopyFileAsync(src, dest, nativeOpts.force);
+        }
+
+        function parseWatchOptions(options) {
+            let persistent = true;
+            let recursive = false;
+            let encoding = "utf8";
+            let signal = null;
+            if (typeof options === "string") {
+                encoding = options === "buffer" ? "buffer" : normalizeEncoding(options);
+            } else if (options !== undefined && options !== null) {
+                if (typeof options !== "object") {
+                    throw new makeTypeError("options must be a string or an object");
+                }
+                if (ownOpt(options, "persistent") !== undefined) persistent = Boolean(ownOpt(options, "persistent"));
+                if (ownOpt(options, "recursive") !== undefined) recursive = Boolean(ownOpt(options, "recursive"));
+                const rawEnc = ownOpt(options, "encoding");
+                if (rawEnc !== undefined && rawEnc !== null) {
+                    encoding = rawEnc === "buffer" ? "buffer" : normalizeEncoding(rawEnc);
+                }
+                signal = ownOpt(options, "signal") ?? null;
+            }
+            return { persistent, recursive, encoding, signal };
+        }
+
+        fsPromisesMod = Object.freeze({
+            async readFile(path, options) {
+                const enc = readEncodingOption(options);
+                const bytes = await host.fsReadFileAsync(toFsPath(path));
+                return enc === null ? toBuffer(bytes) : host.bufferEncode(bytes, enc);
+            },
+            async writeFile(path, data, options) {
+                const opts = writeOptions(options, false);
+                await host.fsWriteFileAsync(toFsPath(path), toBytes(data, opts.encoding), opts.append);
+            },
+            async appendFile(path, data, options) {
+                const opts = writeOptions(options, true);
+                await host.fsWriteFileAsync(toFsPath(path), toBytes(data, opts.encoding), opts.append);
+            },
+            async stat(path) {
+                return new Stats(await host.fsStatAsync(toFsPath(path), true));
+            },
+            async lstat(path) {
+                return new Stats(await host.fsStatAsync(toFsPath(path), false));
+            },
+            async readdir(path, options) {
+                const resolved = toFsPath(path);
+                const withFileTypes = Boolean(options && typeof options === "object" && ownOpt(options, "withFileTypes"));
+                const entries = await host.fsReaddirAsync(resolved);
+                return withFileTypes ? entries.map((e) => new Dirent(e, resolved)) : entries.map((e) => e.name);
+            },
+            async mkdir(path, options) {
+                const recursive = Boolean(options && typeof options === "object" && ownOpt(options, "recursive"));
+                await host.fsMkdirAsync(toFsPath(path), recursive);
+            },
+            async rm(path, options) {
+                const recursive = Boolean(options && typeof options === "object" && ownOpt(options, "recursive"));
+                const force = Boolean(options && typeof options === "object" && ownOpt(options, "force"));
+                await host.fsRmAsync(toFsPath(path), recursive, force);
+            },
+            async unlink(path) {
+                await host.fsUnlinkAsync(toFsPath(path));
+            },
+            async rename(oldPath, newPath) {
+                await host.fsRenameAsync(toFsPath(oldPath), toFsPath(newPath));
+            },
+            async copyFile(src, dest, mode = 0) {
+                const overwrite = (Number(mode) & fsConstants.COPYFILE_EXCL) === 0;
+                await host.fsCopyFileAsync(toFsPath(src), toFsPath(dest), overwrite);
+            },
+            async realpath(path) {
+                return await host.fsRealpathAsync(toFsPath(path));
+            },
+            async mkdtemp(prefix) {
+                return await host.fsMkdtempAsync(assertString(prefix, "prefix"));
+            },
+            async open(path, flags, mode) {
+                const fd = await host.fsOpenAsync(toFsPath(path), parseOpenFlagsArg(flags), parseModeArg(mode, 0o666));
+                return new FileHandle(fd);
+            },
+            async access(path, mode = fsConstants.F_OK) {
+                await host.fsAccessAsync(toFsPath(path), parseModeArg(mode, fsConstants.F_OK));
+            },
+            async symlink(target, path, type) {
+                await host.fsSymlinkAsync(
+                    toFsPath(target),
+                    toFsPath(path),
+                    type === undefined || type === null ? undefined : assertString(type, "type"),
+                );
+            },
+            async readlink(path, options) {
+                return formatReadlinkTarget(await host.fsReadlinkAsync(toFsPath(path)), options);
+            },
+            async chmod(path, mode) {
+                await host.fsChmodAsync(toFsPath(path), parseModeArg(mode));
+            },
+            async cp(src, dest, options) {
+                const srcPath = toFsPath(src);
+                const destPath = toFsPath(dest);
+                const { nativeOpts, filter } = normalizeCpOptions(options);
+                if (filter !== null) {
+                    await checkCpPreflightAsync(srcPath, destPath, nativeOpts);
+                    await cpAsyncWithFilter(srcPath, destPath, nativeOpts, filter, { entries: 0, activeDirs: new Set() }, 0);
+                } else {
+                    await host.fsCpAsync(srcPath, destPath, nativeOpts);
+                }
+            },
+            async truncate(path, len = 0) {
+                await host.fsTruncateAsync(toFsPath(path), validateNonNegInt(len ?? 0, "len"));
+            },
+            watch(filename, options) {
+                const targetPath = toFsPath(filename);
+                const opts = parseWatchOptions(options);
+                const queue = [];
+                const waiters = [];
+                let closed = false;
+                let watcherId = null;
+
+                const settle = (err, item) => {
+                    if (waiters.length > 0) {
+                        const w = waiters.shift();
+                        if (err) w.reject(err);
+                        else w.resolve(item);
+                    } else {
+                        queue.push(err ? { err } : { item });
+                    }
+                };
+
+                const closeWatcher = () => {
+                    if (closed) return;
+                    closed = true;
+                    if (watcherId !== null) {
+                        host.fsWatchClose(watcherId);
+                        watcherId = null;
+                    }
+                    while (waiters.length > 0) {
+                        waiters.shift().resolve({ value: undefined, done: true });
+                    }
+                };
+
+                if (opts.signal && opts.signal.aborted) {
+                    const err = opts.signal.reason !== undefined
+                        ? opts.signal.reason
+                        : makeNodeError(makeError, "ABORT_ERR", "The operation was aborted");
+                    return {
+                        async next() { throw err; },
+                        async return() { return { value: undefined, done: true }; },
+                        [Symbol.asyncIterator]() { return this; },
+                    };
+                }
+
+                watcherId = host.fsWatch(targetPath, { persistent: opts.persistent, recursive: opts.recursive }, (eventType, changedFile, err) => {
+                    if (closed) return;
+                    if (err) {
+                        settle(err, null);
+                        closeWatcher();
+                        return;
+                    }
+                    let formattedName = changedFile ?? null;
+                    if (formattedName !== null && opts.encoding !== "utf8") {
+                        const bytes = host.bufferDecode(formattedName, "utf8");
+                        formattedName = opts.encoding === "buffer" ? toBuffer(bytes) : host.bufferEncode(bytes, opts.encoding);
+                    }
+                    settle(null, { value: { eventType, filename: formattedName }, done: false });
+                });
+
+                if (opts.signal && typeof opts.signal.addEventListener === "function") {
+                    opts.signal.addEventListener("abort", () => {
+                        const err = opts.signal.reason !== undefined
+                            ? opts.signal.reason
+                            : makeNodeError(makeError, "ABORT_ERR", "The operation was aborted");
+                        settle(err, null);
+                        closeWatcher();
+                    }, { once: true });
+                }
+
+                return {
+                    next() {
+                        if (queue.length > 0) {
+                            const entry = queue.shift();
+                            return entry.err ? Promise.reject(entry.err) : Promise.resolve(entry.item);
+                        }
+                        if (closed) return Promise.resolve({ value: undefined, done: true });
+                        return new Promise((resolve, reject) => waiters.push({ resolve, reject }));
+                    },
+                    return() {
+                        closeWatcher();
+                        return Promise.resolve({ value: undefined, done: true });
+                    },
+                    [Symbol.asyncIterator]() { return this; },
+                };
+            },
+            constants: fsConstants,
+        });
+        fsSyncFields.promises = fsPromisesMod;
+
+        let ReadStreamCtor = null;
+        let WriteStreamCtor = null;
+        let FsWatcherCtor = null;
+
+        function getReadStreamCtor() {
+            if (ReadStreamCtor !== null) return ReadStreamCtor;
+            ReadStreamCtor = class ReadStream extends Readable {
+                constructor(path, options) {
+                    const opts = typeof options === "string"
+                        ? { encoding: options }
+                        : (options && typeof options === "object" ? options : {});
+                    super({
+                        highWaterMark: ownOpt(opts, "highWaterMark") ?? 65536,
+                        encoding: ownOpt(opts, "encoding") ?? null,
+                        autoDestroy: ownOpt(opts, "autoClose") !== false,
+                        emitClose: ownOpt(opts, "emitClose") !== false,
+                    });
+                    this.path = path;
+                    this.bytesRead = 0;
+                    this._flags = ownOpt(opts, "flags") ?? "r";
+                    this._mode = ownOpt(opts, "mode") ?? 0o666;
+                    this._autoClose = ownOpt(opts, "autoClose") !== false;
+                    this._emitClose = ownOpt(opts, "emitClose") !== false;
+                    this._start = ownOpt(opts, "start");
+                    this._end = ownOpt(opts, "end") ?? Infinity;
+                    this._pos = this._start !== undefined ? this._start : null;
+                    this._fd = ownOpt(opts, "fd") ?? null;
+                    this._ownsFd = this._fd === null;
+                    this.pending = this._fd === null;
+                    this._closed = false;
+                    this._closeEmitted = false;
+                    this._readInFlight = false;
+                    this._readPending = false;
+                    this._readPendingSize = 0;
+                    this._eof = false;
+                    if (this._fd === null) {
+                        host.fsOpenAsync(toFsPath(path), parseOpenFlagsArg(this._flags), parseModeArg(this._mode, 0o666))
+                            .then((fd) => {
+                                if (this._closed || this.destroyed) {
+                                    this.pending = false;
+                                    return host.fsCloseAsync(fd).catch(() => {});
+                                }
+                                this._fd = fd;
+                                this.pending = false;
+                                this.emit("open", fd);
+                                this.emit("ready");
+                                if (this._reading) {
+                                    this._reading = false;
+                                    this._doRead(this._readSize || 65536);
+                                }
+                            })
+                            .catch((err) => {
+                                this.pending = false;
+                                this.destroy(err);
+                            });
+                    } else {
+                        scheduleMicrotask(() => {
+                            if (!this._closed && !this.destroyed) {
+                                this.emit("open", this._fd);
+                                this.emit("ready");
+                            }
+                        });
+                    }
+                }
+                _read(size) {
+                    if (this._closed || this.destroyed || this._eof) return;
+                    if (this._fd === null) {
+                        this._reading = true;
+                        this._readSize = size;
+                        return;
+                    }
+                    this._reading = false;
+                    this._doRead(size);
+                }
+                _doRead(size) {
+                    if (this._closed || this.destroyed || this._fd === null || this._eof) return;
+                    if (this._readInFlight) {
+                        this._readPending = true;
+                        this._readPendingSize = size;
+                        return;
+                    }
+                    let toRead = size;
+                    if (this._end !== Infinity) {
+                        const curPos = this._pos ?? this.bytesRead;
+                        const remaining = this._end - curPos + 1;
+                        if (remaining <= 0) {
+                            this._eof = true;
+                            this.push(null);
+                            return;
+                        }
+                        if (toRead > remaining) toRead = remaining;
+                    }
+                    this._readInFlight = true;
+                    const buf = Buffer.allocUnsafe(toRead);
+                    host.fsReadAsync(this._fd, buf, this._pos)
+                        .then((n) => {
+                            if (this._closed || this.destroyed) {
+                                this._readInFlight = false;
+                                this._readPending = false;
+                                return;
+                            }
+                            if (n === 0) {
+                                this._eof = true;
+                                this._readInFlight = false;
+                                this._readPending = false;
+                                this.push(null);
+                                return;
+                            }
+                            this.bytesRead += n;
+                            if (this._pos !== null) this._pos += n;
+                            this._readInFlight = false;
+                            this.push(buf.subarray(0, n));
+                            if (this._readPending && !this._closed && !this.destroyed && !this._eof) {
+                                const nextSize = this._readPendingSize || size;
+                                this._readPending = false;
+                                scheduleMicrotask(() => {
+                                    if (!this._closed && !this.destroyed && !this._eof) {
+                                        this._doRead(nextSize);
+                                    }
+                                });
+                            } else {
+                                this._readPending = false;
+                            }
+                        })
+                        .catch((err) => {
+                            this._readInFlight = false;
+                            this._readPending = false;
+                            this.destroy(err);
+                        });
+                }
+                close(cb) {
+                    if (this._closed) {
+                        if (typeof cb === "function") scheduleMicrotask(() => cb(null));
+                        return;
+                    }
+                    this._closed = true;
+                    const finish = (err) => {
+                        if (this._emitClose && !this._closeEmitted) {
+                            this._closeEmitted = true;
+                            this.emit("close");
+                        }
+                        if (typeof cb === "function") cb(err ?? null);
+                    };
+                    if (this._fd !== null && this._ownsFd) {
+                        const fd = this._fd;
+                        this._fd = null;
+                        host.fsCloseAsync(fd).then(() => finish(null), (err) => finish(err));
+                    } else {
+                        scheduleMicrotask(() => finish(null));
+                    }
+                }
+                _destroy(err, cb) {
+                    if (this._autoClose && !this._closed) {
+                        this.close((closeErr) => cb(err || closeErr));
+                    } else {
+                        cb(err);
+                    }
+                }
+            };
+            return ReadStreamCtor;
+        }
+
+        function getWriteStreamCtor() {
+            if (WriteStreamCtor !== null) return WriteStreamCtor;
+            WriteStreamCtor = class WriteStream extends Writable {
+                constructor(path, options) {
+                    const opts = typeof options === "string"
+                        ? { encoding: options }
+                        : (options && typeof options === "object" ? options : {});
+                    super({
+                        highWaterMark: ownOpt(opts, "highWaterMark") ?? 16384,
+                        defaultEncoding: ownOpt(opts, "encoding") ?? "utf8",
+                        autoDestroy: ownOpt(opts, "autoClose") !== false,
+                        emitClose: ownOpt(opts, "emitClose") !== false,
+                    });
+                    this.path = path;
+                    this.bytesWritten = 0;
+                    this._flags = ownOpt(opts, "flags") ?? "w";
+                    this._mode = ownOpt(opts, "mode") ?? 0o666;
+                    this._autoClose = ownOpt(opts, "autoClose") !== false;
+                    this._emitClose = ownOpt(opts, "emitClose") !== false;
+                    this._flush = Boolean(ownOpt(opts, "flush"));
+                    this._pos = ownOpt(opts, "start") ?? null;
+                    this._fd = ownOpt(opts, "fd") ?? null;
+                    this._ownsFd = this._fd === null;
+                    this.pending = this._fd === null;
+                    this._closed = false;
+                    this._closeEmitted = false;
+                    this._openError = null;
+                    this._openPromise = this._fd === null
+                        ? host.fsOpenAsync(toFsPath(path), parseOpenFlagsArg(this._flags), parseModeArg(this._mode, 0o666))
+                            .then((fd) => {
+                                if (this._closed || this.destroyed) {
+                                    this.pending = false;
+                                    if (this._ownsFd) {
+                                        return host.fsCloseAsync(fd).catch(() => {}).then(() => null);
+                                    }
+                                    return null;
+                                }
+                                this._fd = fd;
+                                this.pending = false;
+                                this.emit("open", fd);
+                                this.emit("ready");
+                                return fd;
+                            })
+                            .catch((err) => {
+                                this.pending = false;
+                                this._openError = err;
+                                this.destroy(err);
+                                return null;
+                            })
+                        : Promise.resolve(this._fd);
+                    if (this._fd !== null) {
+                        scheduleMicrotask(() => {
+                            if (!this._closed && !this.destroyed) {
+                                this.emit("open", this._fd);
+                                this.emit("ready");
+                            }
+                        });
+                    }
+                }
+                _write(chunk, encoding, callback) {
+                    const bytes = toBytes(chunk, encoding);
+                    this._openPromise
+                        .then(async (fd) => {
+                            if (fd === null || this._closed || this.destroyed) {
+                                callback(this._openError || null);
+                                return;
+                            }
+                            let off = 0;
+                            while (off < bytes.length) {
+                                const n = await host.fsWriteAsync(fd, typedArraySubarray(bytes, off), this._pos);
+                                if (n === 0) break;
+                                off += n;
+                                this.bytesWritten += n;
+                                if (this._pos !== null) this._pos += n;
+                            }
+                            callback(null);
+                        })
+                        .catch((err) => callback(err));
+                }
+                _final(callback) {
+                    this._openPromise
+                        .then(async (fd) => {
+                            if (fd === null) {
+                                callback(this._openError || null);
+                                return;
+                            }
+                            if (this._flush && !this._closed) await host.fsFsyncAsync(fd);
+                            callback(null);
+                        })
+                        .catch((err) => callback(err));
+                }
+                close(cb) {
+                    if (this._closed) {
+                        if (typeof cb === "function") scheduleMicrotask(() => cb(null));
+                        return;
+                    }
+                    this._closed = true;
+                    const finish = (err) => {
+                        if (this._emitClose && !this._closeEmitted) {
+                            this._closeEmitted = true;
+                            this.emit("close");
+                        }
+                        if (typeof cb === "function") cb(err ?? null);
+                    };
+                    if (this._fd !== null && this._ownsFd) {
+                        const fd = this._fd;
+                        this._fd = null;
+                        host.fsCloseAsync(fd).then(() => finish(null), (err) => finish(err));
+                    } else {
+                        scheduleMicrotask(() => finish(null));
+                    }
+                }
+                _destroy(err, cb) {
+                    if (this._autoClose && !this._closed) {
+                        this.close((closeErr) => cb(err || closeErr));
+                    } else {
+                        cb(err);
+                    }
+                }
+            };
+            return WriteStreamCtor;
+        }
+
+        function getFsWatcherCtor() {
+            if (FsWatcherCtor !== null) return FsWatcherCtor;
+            FsWatcherCtor = class FSWatcher extends EventEmitter {
+                constructor(filename, options, listener) {
+                    super();
+                    const opts = parseWatchOptions(options);
+                    this._closed = false;
+                    if (typeof listener === "function") {
+                        this.on("change", listener);
+                    }
+                    if (opts.signal && opts.signal.aborted) {
+                        this._watcherId = null;
+                        scheduleMicrotask(() => {
+                            const err = opts.signal.reason !== undefined
+                                ? opts.signal.reason
+                                : makeNodeError(makeError, "ABORT_ERR", "The operation was aborted");
+                            this.emit("error", err);
+                            this.close();
+                        });
+                        return;
+                    }
+                    this._watcherId = host.fsWatch(
+                        toFsPath(filename),
+                        { persistent: opts.persistent, recursive: opts.recursive },
+                        (eventType, changedFile, err) => {
+                            if (this._closed) return;
+                            if (err) {
+                                this.emit("error", err);
+                                return;
+                            }
+                            let formatted = changedFile ?? null;
+                            if (formatted !== null && opts.encoding !== "utf8") {
+                                const bytes = host.bufferDecode(formatted, "utf8");
+                                formatted = opts.encoding === "buffer"
+                                    ? toBuffer(bytes)
+                                    : host.bufferEncode(bytes, opts.encoding);
+                            }
+                            this.emit("change", eventType, formatted);
+                        },
+                    );
+                    if (opts.signal && typeof opts.signal.addEventListener === "function") {
+                        opts.signal.addEventListener("abort", () => {
+                            const err = opts.signal.reason !== undefined
+                                ? opts.signal.reason
+                                : makeNodeError(makeError, "ABORT_ERR", "The operation was aborted");
+                            this.emit("error", err);
+                            this.close();
+                        }, { once: true });
+                    }
+                }
+                close() {
+                    if (this._closed) return;
+                    this._closed = true;
+                    if (this._watcherId !== null) {
+                        host.fsWatchClose(this._watcherId);
+                        this._watcherId = null;
+                    }
+                    this.emit("close");
+                }
+                ref() {
+                    if (!this._closed && this._watcherId !== null && typeof host.fsWatchRef === "function") {
+                        host.fsWatchRef(this._watcherId);
+                    }
+                    return this;
+                }
+                unref() {
+                    if (!this._closed && this._watcherId !== null && typeof host.fsWatchUnref === "function") {
+                        host.fsWatchUnref(this._watcherId);
+                    }
+                    return this;
+                }
+            };
+            return FsWatcherCtor;
+        }
+
+        fsSyncFields.createReadStream = function createReadStream(path, options) {
+            const Ctor = getReadStreamCtor();
+            return new Ctor(path, options);
+        };
+        fsSyncFields.createWriteStream = function createWriteStream(path, options) {
+            const Ctor = getWriteStreamCtor();
+            return new Ctor(path, options);
+        };
+        fsSyncFields.watch = function watch(filename, optionsOrListener, maybeListener) {
+            let options = optionsOrListener;
+            let listener = maybeListener;
+            if (typeof optionsOrListener === "function") {
+                listener = optionsOrListener;
+                options = undefined;
+            }
+            const Ctor = getFsWatcherCtor();
+            return new Ctor(filename, options, listener);
+        };
+    }
+
+    const fsMod = Object.freeze(fsSyncFields);
+
+    // -------------------------------------------------------------------------
     // node:crypto
     // -------------------------------------------------------------------------
     class Hash {
@@ -1230,14 +3040,14 @@
         }
         update(data, inputEncoding) {
             if (this._digested) {
-                throw new Error("Digest already called");
+                throw new makeError("Digest already called");
             }
             host.cryptoHashUpdate(this._handle, toBytes(data, inputEncoding));
             return this;
         }
         digest(encoding) {
             if (this._digested) {
-                throw new Error("Digest already called");
+                throw new makeError("Digest already called");
             }
             this._digested = true;
             const bytes = host.cryptoHashDigest(this._handle);
@@ -1248,28 +3058,597 @@
         }
     }
 
-    const cryptoMod = Object.freeze({
-        randomBytes(size, callback) {
-            if (!Number.isInteger(size) || size < 0) {
-                throw new RangeError("The value of \"size\" is out of range");
+    class CipherBase {
+        constructor(isEncrypt, algorithm, key, iv, options) {
+            const alg = assertString(algorithm, "algorithm");
+            const keyBytes = toBytes(key, "utf8");
+            const ivBytes = iv === null ? new makeUint8Array(0) : toBytes(iv, "utf8");
+            if (options !== undefined && options !== null) {
+                if (typeof options !== "object") {
+                    throw new makeTypeError("options must be an object");
+                }
+                const authTagLength = ownOpt(options, "authTagLength");
+                if (authTagLength !== undefined && authTagLength !== 16) {
+                    throw makeNodeError(makeRangeError, "ERR_CRYPTO_INVALID_AUTH_TAG", "Invalid authentication tag length");
+                }
             }
-            const buf = toBuffer(host.cryptoRandomBytes(size));
-            if (typeof callback === "function") {
-                Promise.resolve().then(() => callback(null, buf));
-                return undefined;
+            this._isEncrypt = isEncrypt;
+            this._finalized = false;
+            this._authTag = null;
+            this._handle = host.cryptoCipherCreate(isEncrypt, alg, keyBytes, ivBytes, true);
+        }
+        update(data, inputEncoding, outputEncoding) {
+            if (this._finalized) {
+                throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_STATE", "Cipher already finalized");
             }
-            return buf;
+            const out = host.cryptoCipherUpdate(this._handle, toBytes(data, inputEncoding));
+            const bytes = out ? out : new makeUint8Array(0);
+            if (outputEncoding !== undefined && outputEncoding !== null && outputEncoding !== "buffer") {
+                return host.bufferEncode(bytes, normalizeEncoding(outputEncoding));
+            }
+            return toBuffer(bytes);
+        }
+        final(outputEncoding) {
+            if (this._finalized) {
+                throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_STATE", "Cipher already finalized");
+            }
+            let res;
+            try {
+                res = host.cryptoCipherFinal(this._handle);
+            } finally {
+                this._finalized = true;
+            }
+            const bytes = res && res.data !== undefined ? res.data : res;
+            this._authTag = res && res.authTag ? res.authTag : null;
+            if (outputEncoding !== undefined && outputEncoding !== null && outputEncoding !== "buffer") {
+                return host.bufferEncode(bytes, normalizeEncoding(outputEncoding));
+            }
+            return toBuffer(bytes);
+        }
+        setAutoPadding(autoPadding = true) {
+            host.cryptoCipherSetPadding(this._handle, Boolean(autoPadding));
+            return this;
+        }
+        setAAD(buffer) {
+            host.cryptoCipherSetAad(this._handle, toBytes(buffer, "utf8"));
+            return this;
+        }
+    }
+
+    class Cipher extends CipherBase {
+        constructor(algorithm, key, iv, options) {
+            super(true, algorithm, key, iv, options);
+        }
+        getAuthTag() {
+            if (!this._finalized || this._authTag === null) {
+                throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_STATE", "Unable to get auth tag");
+            }
+            return toBuffer(this._authTag.slice());
+        }
+    }
+
+    class Decipher extends CipherBase {
+        constructor(algorithm, key, iv, options) {
+            super(false, algorithm, key, iv, options);
+        }
+        setAuthTag(buffer) {
+            host.cryptoCipherSetTag(this._handle, toBytes(buffer, "utf8"));
+            return this;
+        }
+    }
+
+    function parseScryptParams(password, salt, keylen, options) {
+        if (!numberIsInteger(keylen) || keylen < 0) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "keylen must be a non-negative integer");
+        }
+        let nVal = 16384;
+        let rVal = 8;
+        let pVal = 1;
+        let maxmem;
+        if (options !== undefined && options !== null) {
+            if (typeof options !== "object") throw new makeTypeError("options must be an object");
+            const optN = ownOpt(options, "N") ?? ownOpt(options, "cost");
+            if (optN !== undefined) nVal = optN;
+            const optR = ownOpt(options, "r") ?? ownOpt(options, "blockSize");
+            if (optR !== undefined) rVal = optR;
+            const optP = ownOpt(options, "p") ?? ownOpt(options, "parallelization");
+            if (optP !== undefined) pVal = optP;
+            const optMaxmem = ownOpt(options, "maxmem");
+            if (optMaxmem !== undefined) {
+                validateNonNegInt(optMaxmem, "maxmem");
+                maxmem = optMaxmem;
+            }
+        }
+        if (!numberIsInteger(nVal) || nVal <= 1 || (nVal & (nVal - 1)) !== 0) {
+            throw makeNodeError(makeRangeError, "ERR_CRYPTO_INVALID_SCRYPT_PARAMS", "N must be a power of 2 greater than 1");
+        }
+        const logN = Math.round(Math.log2(nVal));
+        if (!numberIsInteger(rVal) || rVal <= 0 || !numberIsInteger(pVal) || pVal <= 0) {
+            throw makeNodeError(makeRangeError, "ERR_CRYPTO_INVALID_SCRYPT_PARAMS", "r and p must be positive integers");
+        }
+        return {
+            pwBytes: toBytes(password, "utf8"),
+            saltBytes: toBytes(salt, "utf8"),
+            keylen,
+            logN,
+            r: rVal,
+            p: pVal,
+            maxmem,
+        };
+    }
+
+    function parseRandomFillRange(buffer, offset, size) {
+        const view = readViewSlice(buffer);
+        if (view === null) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "buffer must be an ArrayBufferView");
+        }
+        const bpe = typeof buffer.BYTES_PER_ELEMENT === "number" ? buffer.BYTES_PER_ELEMENT : 1;
+        const totalUnits = Math.floor(view.byteLength / bpe);
+        const offUnits = offset === undefined || offset === null ? 0 : validateNonNegInt(offset, "offset");
+        if (offUnits > totalUnits) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "offset is out of range");
+        }
+        const sizeUnits = size === undefined || size === null
+            ? totalUnits - offUnits
+            : validateNonNegInt(size, "size");
+        if (offUnits + sizeUnits > totalUnits) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "size extends beyond buffer");
+        }
+        return {
+            slice: typedArraySubarray(view, offUnits * bpe, (offUnits + sizeUnits) * bpe),
+            byteLength: sizeUnits * bpe,
+        };
+    }
+
+    function parseRandomIntRange(minOrMax, maybeMax) {
+        let min = 0;
+        let max;
+        if (maybeMax === undefined) {
+            max = minOrMax;
+        } else {
+            min = minOrMax;
+            max = maybeMax;
+        }
+        if (typeof min !== "number" || !Number.isSafeInteger(min)) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "min must be a safe integer");
+        }
+        if (typeof max !== "number" || !Number.isSafeInteger(max)) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "max must be a safe integer");
+        }
+        if (max <= min) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "max must be greater than min");
+        }
+        if (max - min > 281474976710655) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "range exceeds 2^48 - 1");
+        }
+        return { min, max };
+    }
+
+    const cryptoConstants = Object.freeze({
+        OPENSSL_VERSION_NUMBER: 0x30000000,
+        SSL_OP_ALL: 0x80000bff,
+        SSL_OP_NO_SSLv2: 0x00000000,
+        SSL_OP_NO_SSLv3: 0x02000000,
+        SSL_OP_NO_TLSv1: 0x04000000,
+        SSL_OP_NO_TLSv1_1: 0x10000000,
+        SSL_OP_NO_TLSv1_2: 0x08000000,
+        SSL_OP_NO_TLSv1_3: 0x20000000,
+        RSA_PKCS1_PADDING: 1,
+        RSA_PKCS1_OAEP_PADDING: 4,
+        RSA_PKCS1_PSS_PADDING: 6,
+        POINT_CONVERSION_COMPRESSED: 2,
+        POINT_CONVERSION_UNCOMPRESSED: 4,
+        defaultCoreCipherList: "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256",
+        defaultCipherList: "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256",
+    });
+
+    const SUPPORTED_HASHES = Object.freeze(["sha256", "sha384", "sha512"]);
+
+    function randomBytesFn(size, callback) {
+        if (!numberIsInteger(size) || size < 0) {
+            throw new makeRangeError("The value of \"size\" is out of range");
+        }
+        const buf = toBuffer(host.cryptoRandomBytes(size));
+        if (typeof callback === "function") {
+            scheduleMicrotask(() => callback(null, buf));
+            return undefined;
+        }
+        return buf;
+    }
+
+    function randomUUIDFn() {
+        return host.cryptoRandomUUID();
+    }
+
+    function createHashFn(algorithm) {
+        return new Hash(host.cryptoHashCreate(assertString(algorithm, "algorithm")));
+    }
+
+    function createHmacFn(algorithm, key) {
+        return new Hash(host.cryptoHmacCreate(assertString(algorithm, "algorithm"), toBytes(key, "utf8")));
+    }
+
+    function pbkdf2SyncFn(password, salt, iterations, keylen, digest) {
+        if (!numberIsInteger(iterations) || iterations <= 0 || iterations > 0xffffffff) {
+            throw new makeRangeError("iterations must be a positive 32-bit integer");
+        }
+        if (!numberIsInteger(keylen) || keylen < 0) {
+            throw new makeRangeError("keylen must be a non-negative integer");
+        }
+        const pwBytes = toBytes(password, "utf8");
+        const saltBytes = toBytes(salt, "utf8");
+        const alg = assertString(digest, "digest");
+        return toBuffer(host.cryptoPbkdf2Sync(pwBytes, saltBytes, iterations, keylen, alg));
+    }
+
+    function timingSafeEqualFn(a, b) {
+        const va = readViewSlice(a);
+        const vb = readViewSlice(b);
+        if (va === null || vb === null) {
+            throw new makeTypeError("The \"buf1\" and \"buf2\" arguments must be TypedArray or DataView instances");
+        }
+        const sa = new makeUint8Array(taByteLengthOf(va));
+        typedArraySet(sa, va);
+        const sb = new makeUint8Array(taByteLengthOf(vb));
+        typedArraySet(sb, vb);
+        return host.cryptoTimingSafeEqual(sa, sb);
+    }
+
+    function scryptSyncFn(password, salt, keylen, options) {
+        const p = parseScryptParams(password, salt, keylen, options);
+        return toBuffer(host.cryptoScryptSync(p.pwBytes, p.saltBytes, p.keylen, p.logN, p.r, p.p, p.maxmem));
+    }
+
+    function hkdfSyncFn(digest, ikm, salt, info, keylen) {
+        if (!numberIsInteger(keylen) || keylen < 0) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "keylen must be a non-negative integer");
+        }
+        const out = host.cryptoHkdfSync(
+            assertString(digest, "digest"),
+            toBytes(ikm, "utf8"),
+            toBytes(salt, "utf8"),
+            toBytes(info, "utf8"),
+            keylen,
+        );
+        return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+    }
+
+    function hashOneShotFn(algorithm, data, outputEncoding = "hex") {
+        const h = createHashFn(algorithm);
+        h.update(data);
+        return outputEncoding === "buffer" ? h.digest() : h.digest(outputEncoding);
+    }
+
+    function randomIntFn(minOrMax, maybeMax) {
+        const { min, max } = parseRandomIntRange(minOrMax, maybeMax);
+        return host.cryptoRandomInt(min, max);
+    }
+
+    function randomFillSyncFn(buffer, offset, size) {
+        const { slice, byteLength } = parseRandomFillRange(buffer, offset, size);
+        if (byteLength > 0) {
+            typedArraySet(slice, host.cryptoRandomBytes(byteLength));
+        }
+        return buffer;
+    }
+
+    const webCryptoKeys = new WeakMap();
+
+    function normalizeWebAlgName(alg) {
+        if (typeof alg === "string") return alg.toUpperCase();
+        if (alg && typeof alg === "object" && typeof alg.name === "string") return alg.name.toUpperCase();
+        throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "algorithm must be a string or object with name");
+    }
+
+    function normalizeWebHashName(hashAlg) {
+        const name = normalizeWebAlgName(hashAlg).replace("-", "").toLowerCase();
+        return name;
+    }
+
+    function toArrayBufferCopy(u8) {
+        return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+    }
+
+    class CryptoKey {
+        constructor(type, extractable, algorithm, usages) {
+            this.type = type;
+            this.extractable = extractable;
+            this.algorithm = Object.freeze({ ...algorithm });
+            this.usages = Object.freeze(usages.slice());
+        }
+    }
+
+    function assertKeyUsage(key, usage) {
+        if (!key || !webCryptoKeys.has(key)) {
+            throw makeNodeError(makeError, "InvalidAccessError", "Invalid CryptoKey");
+        }
+        if (!key.usages.includes(usage)) {
+            throw makeNodeError(makeError, "InvalidAccessError", `CryptoKey does not support usage: ${usage}`);
+        }
+    }
+
+    function aesCipherName(mode, rawKey) {
+        const bits = rawKey.byteLength * 8;
+        if (bits !== 128 && bits !== 192 && bits !== 256) {
+            throw makeNodeError(makeError, "DataError", `Invalid AES key length: ${bits} bits`);
+        }
+        return `aes-${bits}-${mode}`;
+    }
+
+    function validateAesLengthBits(algorithm) {
+        const len = typeof algorithm === "object" && algorithm !== null ? ownOpt(algorithm, "length") : undefined;
+        if (len !== 128 && len !== 192 && len !== 256) {
+            throw makeNodeError(makeError, "OperationError", "AES key length must be 128, 192, or 256 bits");
+        }
+        return len;
+    }
+
+    const webcryptoMod = Object.freeze({
+        randomUUID: randomUUIDFn,
+        getRandomValues(typedArray) {
+            const view = readViewSlice(typedArray);
+            if (view === null || typeof typedArray.BYTES_PER_ELEMENT !== "number") {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "Expected an integer TypedArray");
+            }
+            const tag = taTagOf(typedArray);
+            if (tag === "Float32Array" || tag === "Float64Array") {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "Floating point TypedArrays are not supported");
+            }
+            if (view.byteLength > 65536) {
+                throw makeNodeError(makeRangeError, "QuotaExceededError", "Byte length exceeds 65536");
+            }
+            if (view.byteLength > 0) {
+                typedArraySet(view, host.cryptoRandomBytes(view.byteLength));
+            }
+            return typedArray;
         },
-        randomUUID() {
-            return host.cryptoRandomUUID();
+        subtle: Object.freeze({
+            async digest(algorithm, data) {
+                const alg = normalizeWebHashName(algorithm);
+                const bytes = toBytes(data, "utf8");
+                const out = createHashFn(alg).update(bytes).digest();
+                return toArrayBufferCopy(out);
+            },
+            async importKey(format, keyData, algorithm, extractable, keyUsages) {
+                if (format !== "raw") {
+                    throw makeNodeError(makeError, "NotSupportedError", `Key format ${format} is not supported`);
+                }
+                const algName = normalizeWebAlgName(algorithm);
+                const raw = toBytes(keyData, "utf8").slice();
+                if (algName === "AES-GCM" || algName === "AES-CBC") {
+                    const bits = raw.byteLength * 8;
+                    if (bits !== 128 && bits !== 192 && bits !== 256) {
+                        throw makeNodeError(makeError, "DataError", `Invalid AES key length: ${bits} bits`);
+                    }
+                }
+                const meta = typeof algorithm === "string" ? { name: algName } : { ...algorithm, name: algName };
+                const key = new CryptoKey("secret", Boolean(extractable), meta, Array.from(keyUsages));
+                webCryptoKeys.set(key, raw);
+                return key;
+            },
+            async exportKey(format, key) {
+                if (format !== "raw") {
+                    throw makeNodeError(makeError, "NotSupportedError", `Export format ${format} is not supported`);
+                }
+                if (!key || !key.extractable || !webCryptoKeys.has(key)) {
+                    throw makeNodeError(makeError, "InvalidAccessError", "Key is not extractable");
+                }
+                return toArrayBufferCopy(webCryptoKeys.get(key));
+            },
+            async generateKey(algorithm, extractable, keyUsages) {
+                const algName = normalizeWebAlgName(algorithm);
+                let byteLen = 32;
+                if (algName === "AES-GCM" || algName === "AES-CBC") {
+                    byteLen = validateAesLengthBits(algorithm) / 8;
+                } else if (typeof algorithm === "object" && algorithm !== null && typeof algorithm.length === "number") {
+                    if (!numberIsInteger(algorithm.length) || algorithm.length <= 0 || (algorithm.length % 8) !== 0) {
+                        throw makeNodeError(makeError, "OperationError", "Invalid key length");
+                    }
+                    byteLen = algorithm.length / 8;
+                }
+                const raw = host.cryptoRandomBytes(byteLen);
+                const meta = typeof algorithm === "string" ? { name: algName } : { ...algorithm, name: algName };
+                const key = new CryptoKey("secret", Boolean(extractable), meta, Array.from(keyUsages));
+                webCryptoKeys.set(key, raw);
+                return key;
+            },
+            async sign(algorithm, key, data) {
+                const algName = normalizeWebAlgName(algorithm);
+                assertKeyUsage(key, "sign");
+                if (algName !== "HMAC") {
+                    throw makeNodeError(makeError, "NotSupportedError", `Unsupported sign algorithm: ${algName}`);
+                }
+                const hashAlg = normalizeWebHashName(key.algorithm.hash);
+                const mac = createHmacFn(hashAlg, webCryptoKeys.get(key)).update(toBytes(data, "utf8")).digest();
+                return toArrayBufferCopy(mac);
+            },
+            async verify(algorithm, key, signature, data) {
+                const algName = normalizeWebAlgName(algorithm);
+                assertKeyUsage(key, "verify");
+                if (algName !== "HMAC") {
+                    throw makeNodeError(makeError, "NotSupportedError", `Unsupported verify algorithm: ${algName}`);
+                }
+                const hashAlg = normalizeWebHashName(key.algorithm.hash);
+                const expected = createHmacFn(hashAlg, webCryptoKeys.get(key)).update(toBytes(data, "utf8")).digest();
+                const actual = toBytes(signature, "utf8");
+                if (expected.length !== actual.length) return false;
+                return host.cryptoTimingSafeEqual(expected, actual);
+            },
+            async encrypt(algorithm, key, data) {
+                const algName = normalizeWebAlgName(algorithm);
+                assertKeyUsage(key, "encrypt");
+                const rawKey = webCryptoKeys.get(key);
+                const iv = toBytes(algorithm.iv, "utf8");
+                const pt = toBytes(data, "utf8");
+                if (algName === "AES-GCM") {
+                    const c = new Cipher(aesCipherName("gcm", rawKey), rawKey, iv);
+                    if (algorithm.additionalData !== undefined) c.setAAD(algorithm.additionalData);
+                    c.update(pt);
+                    const ct = c.final();
+                    const tag = c.getAuthTag();
+                    const combined = new makeUint8Array(ct.length + tag.length);
+                    typedArraySet(combined, ct, 0);
+                    typedArraySet(combined, tag, ct.length);
+                    return toArrayBufferCopy(combined);
+                }
+                if (algName === "AES-CBC") {
+                    const c = new Cipher(aesCipherName("cbc", rawKey), rawKey, iv);
+                    c.update(pt);
+                    return toArrayBufferCopy(c.final());
+                }
+                throw makeNodeError(makeError, "NotSupportedError", `Unsupported encrypt algorithm: ${algName}`);
+            },
+            async decrypt(algorithm, key, data) {
+                const algName = normalizeWebAlgName(algorithm);
+                assertKeyUsage(key, "decrypt");
+                const rawKey = webCryptoKeys.get(key);
+                const iv = toBytes(algorithm.iv, "utf8");
+                const ctAll = toBytes(data, "utf8");
+                if (algName === "AES-GCM") {
+                    const tagBytes = (algorithm.tagLength ?? 128) / 8;
+                    if (ctAll.length < tagBytes) throw makeNodeError(makeError, "OperationError", "Ciphertext too short");
+                    const ct = typedArraySubarray(ctAll, 0, ctAll.length - tagBytes);
+                    const tag = typedArraySubarray(ctAll, ctAll.length - tagBytes);
+                    const d = new Decipher(aesCipherName("gcm", rawKey), rawKey, iv);
+                    if (algorithm.additionalData !== undefined) d.setAAD(algorithm.additionalData);
+                    d.setAuthTag(tag);
+                    d.update(ct);
+                    return toArrayBufferCopy(d.final());
+                }
+                if (algName === "AES-CBC") {
+                    const d = new Decipher(aesCipherName("cbc", rawKey), rawKey, iv);
+                    d.update(ctAll);
+                    return toArrayBufferCopy(d.final());
+                }
+                throw makeNodeError(makeError, "NotSupportedError", `Unsupported decrypt algorithm: ${algName}`);
+            },
+            async deriveBits(algorithm, baseKey, length) {
+                const algName = normalizeWebAlgName(algorithm);
+                assertKeyUsage(baseKey, "deriveBits");
+                const keylen = Math.floor(length / 8);
+                if (algName === "HKDF") {
+                    return hkdfSyncFn(
+                        normalizeWebHashName(algorithm.hash),
+                        webCryptoKeys.get(baseKey),
+                        algorithm.salt,
+                        algorithm.info,
+                        keylen,
+                    );
+                }
+                if (algName === "PBKDF2") {
+                    const out = pbkdf2SyncFn(
+                        webCryptoKeys.get(baseKey),
+                        algorithm.salt,
+                        algorithm.iterations,
+                        keylen,
+                        normalizeWebHashName(algorithm.hash),
+                    );
+                    return toArrayBufferCopy(out);
+                }
+                throw makeNodeError(makeError, "NotSupportedError", `Unsupported deriveBits algorithm: ${algName}`);
+            },
+            async deriveKey(algorithm, baseKey, derivedKeyType, extractable, keyUsages) {
+                assertKeyUsage(baseKey, "deriveKey");
+                const derivedAlg = normalizeWebAlgName(derivedKeyType);
+                const bitsLen = (derivedAlg === "AES-GCM" || derivedAlg === "AES-CBC")
+                    ? validateAesLengthBits(derivedKeyType)
+                    : (typeof derivedKeyType === "object" && typeof derivedKeyType.length === "number" ? derivedKeyType.length : 256);
+                const keylen = Math.floor(bitsLen / 8);
+                const algName = normalizeWebAlgName(algorithm);
+                let bits;
+                if (algName === "HKDF") {
+                    bits = hkdfSyncFn(
+                        normalizeWebHashName(algorithm.hash),
+                        webCryptoKeys.get(baseKey),
+                        algorithm.salt,
+                        algorithm.info,
+                        keylen,
+                    );
+                } else if (algName === "PBKDF2") {
+                    const out = pbkdf2SyncFn(
+                        webCryptoKeys.get(baseKey),
+                        algorithm.salt,
+                        algorithm.iterations,
+                        keylen,
+                        normalizeWebHashName(algorithm.hash),
+                    );
+                    bits = toArrayBufferCopy(out);
+                } else {
+                    throw makeNodeError(makeError, "NotSupportedError", `Unsupported deriveKey algorithm: ${algName}`);
+                }
+                return this.importKey("raw", bits, derivedKeyType, extractable, keyUsages);
+            },
+        }),
+    });
+
+    const cryptoFields = {
+        randomBytes: randomBytesFn,
+        randomUUID: randomUUIDFn,
+        createHash: createHashFn,
+        createHmac: createHmacFn,
+        pbkdf2Sync: pbkdf2SyncFn,
+        timingSafeEqual: timingSafeEqualFn,
+        createCipheriv(algorithm, key, iv, options) {
+            return new Cipher(algorithm, key, iv, options);
         },
-        createHash(algorithm) {
-            return new Hash(host.cryptoHashCreate(assertString(algorithm, "algorithm")));
+        createDecipheriv(algorithm, key, iv, options) {
+            return new Decipher(algorithm, key, iv, options);
         },
-        createHmac(algorithm, key) {
-            return new Hash(host.cryptoHmacCreate(assertString(algorithm, "algorithm"), toBytes(key, "utf8")));
+        scryptSync: scryptSyncFn,
+        hkdfSync: hkdfSyncFn,
+        hash: hashOneShotFn,
+        randomInt: randomIntFn,
+        randomFillSync: randomFillSyncFn,
+        getHashes() {
+            return SUPPORTED_HASHES.slice();
         },
-        pbkdf2Sync(password, salt, iterations, keylen, digest) {
+        webcrypto: webcryptoMod,
+        constants: cryptoConstants,
+    };
+
+    if (hasAsyncCrypto) {
+        cryptoFields.scrypt = function scrypt(password, salt, keylen, optionsOrCb, maybeCb) {
+            let options = optionsOrCb;
+            let callback = maybeCb;
+            if (typeof optionsOrCb === "function") {
+                callback = optionsOrCb;
+                options = undefined;
+            }
+            if (typeof callback !== "function") {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "callback must be a function");
+            }
+            const p = parseScryptParams(password, salt, keylen, options);
+            const promise = typeof host.cryptoScryptAsync === "function"
+                ? host.cryptoScryptAsync(p.pwBytes, p.saltBytes, p.keylen, p.logN, p.r, p.p, p.maxmem)
+                : Promise.resolve().then(() => host.cryptoScryptSync(p.pwBytes, p.saltBytes, p.keylen, p.logN, p.r, p.p, p.maxmem));
+            promise.then(
+                (bytes) => callback(null, toBuffer(bytes)),
+                (err) => callback(err),
+            );
+        };
+        cryptoFields.hkdf = function hkdf(digest, ikm, salt, info, keylen, callback) {
+            if (typeof callback !== "function") {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "callback must be a function");
+            }
+            if (!numberIsInteger(keylen) || keylen < 0) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "keylen must be a non-negative integer");
+            }
+            const alg = assertString(digest, "digest");
+            const ikmBytes = toBytes(ikm, "utf8");
+            const saltBytes = toBytes(salt, "utf8");
+            const infoBytes = toBytes(info, "utf8");
+            const promise = typeof host.cryptoHkdfAsync === "function"
+                ? host.cryptoHkdfAsync(alg, ikmBytes, saltBytes, infoBytes, keylen)
+                : Promise.resolve().then(() => host.cryptoHkdfSync(alg, ikmBytes, saltBytes, infoBytes, keylen));
+            promise.then(
+                (bytes) => callback(null, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)),
+                (err) => callback(err),
+            );
+        };
+        cryptoFields.pbkdf2 = function pbkdf2(password, salt, iterations, keylen, digest, callback) {
+            if (typeof callback !== "function") {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "callback must be a function");
+            }
             if (!numberIsInteger(iterations) || iterations <= 0 || iterations > 0xffffffff) {
                 throw new makeRangeError("iterations must be a positive 32-bit integer");
             }
@@ -1279,36 +3658,43 @@
             const pwBytes = toBytes(password, "utf8");
             const saltBytes = toBytes(salt, "utf8");
             const alg = assertString(digest, "digest");
-            return toBuffer(host.cryptoPbkdf2Sync(pwBytes, saltBytes, iterations, keylen, alg));
-        },
-        timingSafeEqual(a, b) {
-            const va = readViewSlice(a);
-            const vb = readViewSlice(b);
-            if (va === null || vb === null) {
-                throw new makeTypeError("The \"buf1\" and \"buf2\" arguments must be TypedArray or DataView instances");
+            const promise = typeof host.cryptoPbkdf2Async === "function"
+                ? host.cryptoPbkdf2Async(pwBytes, saltBytes, iterations, keylen, alg)
+                : Promise.resolve().then(() => host.cryptoPbkdf2Sync(pwBytes, saltBytes, iterations, keylen, alg));
+            promise.then(
+                (bytes) => callback(null, toBuffer(bytes)),
+                (err) => callback(err),
+            );
+        };
+        cryptoFields.randomFill = function randomFill(buffer, offsetOrCb, sizeOrCb, maybeCb) {
+            let offset = offsetOrCb;
+            let size = sizeOrCb;
+            let callback = maybeCb;
+            if (typeof offsetOrCb === "function") {
+                callback = offsetOrCb;
+                offset = undefined;
+                size = undefined;
+            } else if (typeof sizeOrCb === "function") {
+                callback = sizeOrCb;
+                size = undefined;
             }
-            const sa = new makeUint8Array(taByteLengthOf(va));
-            typedArraySet(sa, va);
-            const sb = new makeUint8Array(taByteLengthOf(vb));
-            typedArraySet(sb, vb);
-            return host.cryptoTimingSafeEqual(sa, sb);
-        },
-    });
-
-    const result = {
-        "node:path": pathMod,
-        "node:path/posix": pathPosix,
-        "node:path/win32": pathWin32,
-        "node:os": osMod,
-        "node:process": processMod,
-        "node:fs": fsMod,
-        "node:child_process": childProcessMod,
-        "node:buffer": bufferMod,
-        "node:url": urlMod,
-        "node:crypto": cryptoMod,
-    };
-    if (isV8) {
-        result["node:fs/promises"] = fsPromisesMod;
+            if (typeof callback !== "function") {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "callback must be a function");
+            }
+            const { slice, byteLength } = parseRandomFillRange(buffer, offset, size);
+            const promise = byteLength === 0
+                ? Promise.resolve(new makeUint8Array(0))
+                : (typeof host.cryptoRandomBytesAsync === "function"
+                    ? host.cryptoRandomBytesAsync(byteLength)
+                    : Promise.resolve().then(() => host.cryptoRandomBytes(byteLength)));
+            promise.then(
+                (bytes) => {
+                    if (byteLength > 0) typedArraySet(slice, bytes);
+                    callback(null, buffer);
+                },
+                (err) => callback(err),
+            );
+        };
     }
-    return result;
-}
+
+    const cryptoMod = Object.freeze(cryptoFields);

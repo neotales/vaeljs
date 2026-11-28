@@ -338,10 +338,30 @@ pub(super) fn with_uint8_array_bytes<'js, T>(
     )
 }
 
-/// Validates a `Uint8Array` view (including resizable-`ArrayBuffer` views),
-/// reports detached/OOB views via `on_detached_or_oob`, and passes its live
-/// byte slice and `is_shared` flag (`SharedArrayBuffer`-backed) to `f` without
-/// executing JavaScript while the slice is alive.
+#[cfg(feature = "node-compat")]
+pub(super) fn with_uint8_array_bytes_non_shared<'js, T>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    type_msg: &str,
+    f: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
+    with_uint8_array_bytes_ex(
+        ctx,
+        value,
+        type_msg,
+        |ctx| Exception::throw_type(ctx, "Uint8Array buffer is detached or out of bounds"),
+        |slice, is_shared| {
+            if is_shared {
+                return Err(Exception::throw_type(
+                    ctx,
+                    "SharedArrayBuffer-backed inputs are not supported",
+                ));
+            }
+            f(slice)
+        },
+    )
+}
+
 #[cfg(any(
     feature = "vael-archive",
     feature = "vael-crypto",
@@ -351,13 +371,30 @@ pub(super) fn with_uint8_array_bytes<'js, T>(
     feature = "vael-ssh",
     feature = "node-compat"
 ))]
-pub(super) fn with_uint8_array_bytes_ex<'js, T>(
+struct ResolvedUint8Buffer<'js> {
+    _buf: Value<'js>,
+    ptr: *mut u8,
+    buf_size: usize,
+    offset: usize,
+    end: usize,
+    is_shared: bool,
+}
+
+#[cfg(any(
+    feature = "vael-archive",
+    feature = "vael-crypto",
+    feature = "vael-exec",
+    feature = "vael-fetch",
+    feature = "vael-fs",
+    feature = "vael-ssh",
+    feature = "node-compat"
+))]
+fn resolve_uint8_array_buffer<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
     type_msg: &str,
     on_detached_or_oob: impl Fn(&Ctx<'js>) -> rquickjs::Error,
-    f: impl FnOnce(&[u8], bool) -> Result<T>,
-) -> Result<T> {
+) -> Result<ResolvedUint8Buffer<'js>> {
     let Ok(ta) = TypedArray::<u8>::from_value(value.clone()) else {
         return Err(Exception::throw_type(ctx, type_msg));
     };
@@ -420,13 +457,75 @@ pub(super) fn with_uint8_array_bytes_ex<'js, T>(
         }
         return Err(on_detached_or_oob(ctx));
     }
-    if end > buf_size as usize {
+    let buf_size = buf_size as usize;
+    if end > buf_size {
         return Err(on_detached_or_oob(ctx));
     }
-    // SAFETY: `buf_ptr` is valid for `buf_size` bytes, `end <= buf_size`, and no
-    // JavaScript executes while `slice` is alive.
-    let slice = unsafe { &std::slice::from_raw_parts(buf_ptr, buf_size as usize)[offset..end] };
-    f(slice, is_shared)
+    Ok(ResolvedUint8Buffer {
+        _buf: buf,
+        ptr: buf_ptr,
+        buf_size,
+        offset,
+        end,
+        is_shared,
+    })
+}
+
+/// Validates a `Uint8Array` view (including resizable-`ArrayBuffer` views),
+/// reports detached/OOB views via `on_detached_or_oob`, and passes its live
+/// byte slice and `is_shared` flag (`SharedArrayBuffer`-backed) to `f` without
+/// executing JavaScript while the slice is alive.
+#[cfg(any(
+    feature = "vael-archive",
+    feature = "vael-crypto",
+    feature = "vael-exec",
+    feature = "vael-fetch",
+    feature = "vael-fs",
+    feature = "vael-ssh",
+    feature = "node-compat"
+))]
+pub(super) fn with_uint8_array_bytes_ex<'js, T>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    type_msg: &str,
+    on_detached_or_oob: impl Fn(&Ctx<'js>) -> rquickjs::Error,
+    f: impl FnOnce(&[u8], bool) -> Result<T>,
+) -> Result<T> {
+    let resolved = resolve_uint8_array_buffer(ctx, value, type_msg, on_detached_or_oob)?;
+    // SAFETY: `resolved.ptr` is valid for `resolved.buf_size` bytes, `resolved.end <= resolved.buf_size`,
+    // and no JavaScript executes while `slice` is alive.
+    let slice = unsafe {
+        &std::slice::from_raw_parts(resolved.ptr, resolved.buf_size)[resolved.offset..resolved.end]
+    };
+    f(slice, resolved.is_shared)
+}
+
+/// Validates a `Uint8Array` view (including resizable-`ArrayBuffer` views) and
+/// passes its live mutable byte slice to `f` without executing JavaScript while
+/// the slice is alive.
+#[cfg(feature = "node-compat")]
+pub(super) fn with_uint8_array_bytes_mut<'js, T>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    type_msg: &str,
+    f: impl FnOnce(&mut [u8]) -> Result<T>,
+) -> Result<T> {
+    let resolved = resolve_uint8_array_buffer(ctx, value, type_msg, |ctx| {
+        Exception::throw_type(ctx, "Uint8Array buffer is detached or out of bounds")
+    })?;
+    if resolved.is_shared {
+        return Err(Exception::throw_type(
+            ctx,
+            "SharedArrayBuffer-backed inputs are not supported",
+        ));
+    }
+    // SAFETY: `resolved.ptr` is valid for `resolved.buf_size` bytes, `resolved.end <= resolved.buf_size`,
+    // QuickJS is single-threaded here, and no JavaScript executes while `slice` is alive.
+    let slice = unsafe {
+        &mut std::slice::from_raw_parts_mut(resolved.ptr, resolved.buf_size)
+            [resolved.offset..resolved.end]
+    };
+    f(slice)
 }
 
 /// Validates that `value` (when `Some` and not `undefined`) is a plain object

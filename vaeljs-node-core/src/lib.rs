@@ -6,18 +6,20 @@
 //!
 //! * [`path`]: POSIX and Win32 lexical path manipulation (`join`, `resolve`,
 //!   `normalize`, `relative`, `dirname`, `basename`, `extname`, `parse`, `format`,
-//!   `is_absolute`, `sep`, `delimiter`) with bounded input lengths.
+//!   `is_absolute`, `matches_glob`, `to_namespaced_path`, `sep`, `delimiter`) with bounded input lengths.
 //! * [`os`]: Node-vocabulary operating system metadata (`platform`, `arch`,
 //!   `eol`, `homedir`, `tmpdir`, `hostname`, `cpus_count`, `endianness`,
-//!   `os_type`, `machine`).
+//!   `os_type`, `machine`, `available_parallelism`, `release`, `dev_null`).
 //! * [`process`]: Current working directory, environment inspection, process
-//!   identifier, and monotonic nanosecond clock.
+//!   identifier, `exec_path`, stdio helpers, and monotonic nanosecond clock.
 //! * [`child_process`]: Safe, shell-free synchronous process execution with
 //!   concurrent bounded pipe draining and timeout reaping.
 //! * [`url`]: Hardened `file:` URL to local path conversion and formatting.
 //! * [`buffer`]: Bounded encoding and decoding for `utf8`, `hex`, `base64`,
-//!   `base64url`, `latin1`, and `ascii`.
-//! * [`canonical`]: Supported `node:*` module list and bare-name guard.
+//!   `base64url`, `latin1`, `ascii`, and `utf16le`.
+//! * [`zlib`]: Bounded synchronous gzip/deflate/deflate-raw/unzip compression and
+//!   IEEE CRC-32 checksums (`crc32`).
+//! * [`canonical`]: Supported `node:*` module lists (25 V8 / 22 Lite) and bare-name guard.
 //! * [`fs`] and [`crypto`]: Direct re-exports of [`vaeljs_fs_core`] and
 //!   [`vaeljs_crypto_core`] for `node:fs`, `node:fs/promises`, and `node:crypto`.
 //!
@@ -50,6 +52,7 @@ pub mod os;
 pub mod path;
 pub mod process;
 pub mod url;
+pub mod zlib;
 
 pub use error::{NodeCoreError, NodeCoreErrorCode};
 pub use helpers::NODE_COMPAT_FACTORY_SOURCE;

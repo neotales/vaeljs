@@ -151,20 +151,92 @@ declare module "node:process" {
    */
   export const versions: Readonly<Record<string, string>>;
   /**
-   * High-resolution timer function with `.bigint()`.
+   * Standard input stream interface exposed as `process.stdin`.
    *
-   * @since 0.0.0-alpha.0
+   * @since 0.0.0-alpha.2
    */
-  export const hrtime: HrTime;
+  export interface ProcessReadableStream {
+    /** File descriptor number (`0` for stdin). @since 0.0.0-alpha.2 */
+    readonly fd: number;
+    /** Whether the stream is connected to an interactive terminal (TTY). @since 0.0.0-alpha.2 */
+    readonly isTTY?: boolean;
+    /** Set character encoding for decoded data events. @since 0.0.0-alpha.2 */
+    setEncoding(encoding: string): this;
+    /** Read buffered data synchronously if available. @since 0.0.0-alpha.2 */
+    read(size?: number): unknown;
+    /** Pause data events. @since 0.0.0-alpha.2 */
+    pause(): this;
+    /** Resume data events. @since 0.0.0-alpha.2 */
+    resume(): this;
+    /** Register a stream event listener. @since 0.0.0-alpha.2 */
+    on(eventName: string | symbol, listener: (...args: any[]) => void): this;
+    /** Register a one-time stream event listener. @since 0.0.0-alpha.2 */
+    once(eventName: string | symbol, listener: (...args: any[]) => void): this;
+    /** Remove a stream event listener. @since 0.0.0-alpha.2 */
+    off(eventName: string | symbol, listener: (...args: any[]) => void): this;
+    /** Iterate asynchronously over stdin chunks. @since 0.0.0-alpha.2 */
+    [Symbol.asyncIterator](): AsyncIterableIterator<any>;
+  }
 
   /**
-   * Default export mirroring `node:process` named exports.
+   * Standard output/error stream interface exposed as `process.stdout` and `process.stderr`.
    *
-   * @since 0.0.0-alpha.0
+   * @since 0.0.0-alpha.2
    */
-  const _default: {
+  export interface ProcessWritableStream {
+    /** File descriptor number (`1` for stdout, `2` for stderr). @since 0.0.0-alpha.2 */
+    readonly fd: number;
+    /** Whether the stream is connected to an interactive terminal (TTY). @since 0.0.0-alpha.2 */
+    readonly isTTY?: boolean;
+    /** Terminal column width when `isTTY` is `true`. @since 0.0.0-alpha.2 */
+    readonly columns?: number;
+    /** Terminal row height when `isTTY` is `true`. @since 0.0.0-alpha.2 */
+    readonly rows?: number;
+    /**
+     * Write string or byte data to the stream.
+     *
+     * @param chunk String or byte view to write.
+     * @param callback Optional completion callback.
+     * @returns `true` if flushed immediately, `false` under backpressure.
+     * @since 0.0.0-alpha.2
+     */
+    write(chunk: string | Uint8Array | ArrayBufferView, callback?: (err?: Error | null) => void): boolean;
+    /**
+     * Write string data with an explicit encoding to the stream.
+     *
+     * @param chunk String to write.
+     * @param encoding Character encoding.
+     * @param callback Optional completion callback.
+     * @returns `true` if flushed immediately, `false` under backpressure.
+     * @since 0.0.0-alpha.2
+     */
+    write(
+      chunk: string,
+      encoding: string,
+      callback?: (err?: Error | null) => void,
+    ): boolean;
+    /** Register a stream event listener. @since 0.0.0-alpha.2 */
+    on(eventName: string | symbol, listener: (...args: any[]) => void): this;
+    /** Register a one-time stream event listener. @since 0.0.0-alpha.2 */
+    once(eventName: string | symbol, listener: (...args: any[]) => void): this;
+    /** Remove a stream event listener. @since 0.0.0-alpha.2 */
+    off(eventName: string | symbol, listener: (...args: any[]) => void): this;
+  }
+
+  /**
+   * Full `process` object type exported as the default export of `"node:process"`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface ProcessObject {
     /** Command-line arguments passed to the runtime. @since 0.0.0-alpha.0 */
     readonly argv: typeof argv;
+    /** Original value of `argv[0]` passed at startup. @since 0.0.0-alpha.2 */
+    readonly argv0: typeof argv0;
+    /** Absolute pathname of the executable that started the runtime. @since 0.0.0-alpha.2 */
+    readonly execPath: typeof execPath;
+    /** Runtime-specific command-line flags passed before the script path. @since 0.0.0-alpha.2 */
+    readonly execArgv: typeof execArgv;
     /** Return the current working directory. @since 0.0.0-alpha.0 */
     cwd: typeof cwd;
     /** Change the current working directory. @since 0.0.0-alpha.0 */
@@ -187,7 +259,201 @@ declare module "node:process" {
     readonly versions: typeof versions;
     /** High-resolution timer function with `.bigint()`. @since 0.0.0-alpha.0 */
     readonly hrtime: typeof hrtime;
-  };
+    /** Standard input stream. @since 0.0.0-alpha.2 */
+    readonly stdin: typeof stdin;
+    /** Standard output stream. @since 0.0.0-alpha.2 */
+    readonly stdout: typeof stdout;
+    /** Standard error stream. @since 0.0.0-alpha.2 */
+    readonly stderr: typeof stderr;
+    /** Schedule a callback on the next-tick queue. @since 0.0.0-alpha.2 */
+    nextTick: typeof nextTick;
+    /** Return process uptime in seconds. @since 0.0.0-alpha.2 */
+    uptime: typeof uptime;
+    /** Register a process event listener. @since 0.0.0-alpha.2 */
+    on: typeof on;
+    /** Register a one-time process event listener. @since 0.0.0-alpha.2 */
+    once: typeof once;
+    /** Remove a process event listener. @since 0.0.0-alpha.2 */
+    off: typeof off;
+    /** Emit an event on `process`. @since 0.0.0-alpha.2 */
+    emit: typeof emit;
+    /** Alias for `on`. @since 0.0.0-alpha.2 */
+    addListener: typeof addListener;
+    /** Alias for `off`. @since 0.0.0-alpha.2 */
+    removeListener: typeof removeListener;
+    /** Remove all listeners for an event or all events. @since 0.0.0-alpha.2 */
+    removeAllListeners: typeof removeAllListeners;
+    /** Return registered listeners for an event. @since 0.0.0-alpha.2 */
+    listeners: typeof listeners;
+    /** Return listener count for an event. @since 0.0.0-alpha.2 */
+    listenerCount: typeof listenerCount;
+  }
+
+  /**
+   * High-resolution timer function with `.bigint()`.
+   *
+   * @since 0.0.0-alpha.0
+   */
+  export const hrtime: HrTime;
+  /**
+   * Standard input stream (`fd 0`).
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export const stdin: ProcessReadableStream;
+  /**
+   * Standard output stream (`fd 1`).
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export const stdout: ProcessWritableStream;
+  /**
+   * Standard error stream (`fd 2`).
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export const stderr: ProcessWritableStream;
+  /**
+   * Original value of `argv[0]` passed when the runtime started.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export const argv0: string;
+  /**
+   * Absolute pathname of the executable that started the runtime.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export const execPath: string;
+  /**
+   * Runtime-specific command-line options passed before the script path.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export const execArgv: readonly string[];
+  /**
+   * Schedule `callback` to run on the next-tick queue after the current synchronous turn.
+   *
+   * @param callback Function invoked on the next tick.
+   * @param args Additional arguments forwarded to `callback`.
+   * @throws {TypeError} when `callback` is not a function.
+   * @since 0.0.0-alpha.2
+   */
+  export function nextTick<TArgs extends any[]>(
+    callback: (...args: TArgs) => void,
+    ...args: TArgs
+  ): void;
+  /**
+   * Return the number of seconds the current process has been running.
+   *
+   * @returns Process uptime in seconds.
+   * @since 0.0.0-alpha.2
+   */
+  export function uptime(): number;
+  /**
+   * Register a listener for process event `eventName`.
+   *
+   * @param eventName Event name or symbol.
+   * @param listener Callback invoked when `eventName` is emitted.
+   * @returns The `process` object for chaining.
+   * @since 0.0.0-alpha.2
+   */
+  export function on(
+    eventName: string | symbol,
+    listener: (...args: any[]) => void,
+  ): ProcessObject;
+  /**
+   * Register a one-time listener for process event `eventName`.
+   *
+   * @param eventName Event name or symbol.
+   * @param listener Callback invoked at most once.
+   * @returns The `process` object for chaining.
+   * @since 0.0.0-alpha.2
+   */
+  export function once(
+    eventName: string | symbol,
+    listener: (...args: any[]) => void,
+  ): ProcessObject;
+  /**
+   * Remove `listener` from process event `eventName`.
+   *
+   * @param eventName Event name or symbol.
+   * @param listener Listener function to remove.
+   * @returns The `process` object for chaining.
+   * @since 0.0.0-alpha.2
+   */
+  export function off(
+    eventName: string | symbol,
+    listener: (...args: any[]) => void,
+  ): ProcessObject;
+  /**
+   * Synchronously emit process event `eventName` with `args`.
+   *
+   * @param eventName Event name or symbol.
+   * @param args Arguments passed to listeners.
+   * @returns `true` if any listeners ran, otherwise `false`.
+   * @since 0.0.0-alpha.2
+   */
+  export function emit(eventName: string | symbol, ...args: any[]): boolean;
+  /**
+   * Alias for `on(eventName, listener)`.
+   *
+   * @param eventName Event name or symbol.
+   * @param listener Callback invoked when `eventName` is emitted.
+   * @returns The `process` object for chaining.
+   * @since 0.0.0-alpha.2
+   */
+  export function addListener(
+    eventName: string | symbol,
+    listener: (...args: any[]) => void,
+  ): ProcessObject;
+  /**
+   * Alias for `off(eventName, listener)`.
+   *
+   * @param eventName Event name or symbol.
+   * @param listener Listener function to remove.
+   * @returns The `process` object for chaining.
+   * @since 0.0.0-alpha.2
+   */
+  export function removeListener(
+    eventName: string | symbol,
+    listener: (...args: any[]) => void,
+  ): ProcessObject;
+  /**
+   * Remove all listeners, or all listeners for `eventName`, from `process`.
+   *
+   * @param eventName Optional event name or symbol.
+   * @returns The `process` object for chaining.
+   * @since 0.0.0-alpha.2
+   */
+  export function removeAllListeners(eventName?: string | symbol): ProcessObject;
+  /**
+   * Return a copy of the array of listeners for `eventName` on `process`.
+   *
+   * @param eventName Event name or symbol.
+   * @returns Array of registered listener functions.
+   * @since 0.0.0-alpha.2
+   */
+  export function listeners(eventName: string | symbol): Array<(...args: any[]) => void>;
+  /**
+   * Return the number of listeners registered for `eventName` on `process`.
+   *
+   * @param eventName Event name or symbol.
+   * @param listener Optional specific listener to count.
+   * @returns Number of matching listeners.
+   * @since 0.0.0-alpha.2
+   */
+  export function listenerCount(
+    eventName: string | symbol,
+    listener?: (...args: any[]) => void,
+  ): number;
+
+  /**
+   * Default export mirroring `node:process` named exports.
+   *
+   * @since 0.0.0-alpha.0
+   */
+  const _default: ProcessObject;
   /**
    * Default export object providing the `node:process` API.
    *

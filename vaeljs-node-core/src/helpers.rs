@@ -15,7 +15,63 @@ use crate::error::{NodeCoreError, NodeCoreErrorCode, map_io_error};
 /// Evaluated once per runtime context in both `vaeljs-core` (V8) and
 /// `vaeljs-lite-core` (QuickJS) when `node-compat` is enabled. Installs nothing
 /// onto `globalThis` or `Vael`.
-pub const NODE_COMPAT_FACTORY_SOURCE: &str = include_str!("node_compat.js");
+pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
+    include_str!("node_compat.js"),
+    "\n",
+    include_str!("js/events.js"),
+    "\n",
+    include_str!("js/querystring.js"),
+    "\n",
+    include_str!("js/string_decoder.js"),
+    "\n",
+    include_str!("js/stream.js"),
+    "\n",
+    include_str!("js/stream_web.js"),
+    "\n",
+    include_str!("js/timers.js"),
+    "\n",
+    include_str!("js/util.js"),
+    "\n",
+    include_str!("js/assert.js"),
+    "\n",
+    include_str!("js/zlib.js"),
+    "\n",
+    r#"
+    const result = {
+        "node:path": pathMod,
+        "node:path/posix": pathPosix,
+        "node:path/win32": pathWin32,
+        "node:os": osMod,
+        "node:process": processMod,
+        "node:fs": fsMod,
+        "node:child_process": childProcessMod,
+        "node:buffer": bufferMod,
+        "node:url": urlMod,
+        "node:crypto": cryptoMod,
+        "node:events": eventsMod,
+        "node:util": utilMod,
+        "node:util/types": utilTypesMod,
+        "node:assert": assertCallable,
+        "node:assert/strict": assertStrictCallable,
+        "node:stream": streamMod,
+        "node:stream/promises": streamPromisesMod,
+        "node:stream/web": streamWebMod,
+        "node:stream/consumers": streamConsumersMod,
+        "node:string_decoder": stringDecoderMod,
+        "node:querystring": querystringMod,
+        "node:zlib": zlibMod,
+    };
+    if (hasFsPromises) {
+        result["node:fs/promises"] = fsPromisesMod;
+    }
+    if (hasTimers) {
+        result["node:timers"] = timersMod;
+        result["node:timers/promises"] = timersPromisesMod;
+    }
+    return result;
+}
+"#,
+);
 
 /// Default maximum file size read by `node:fs` `readFileSync` / `promises.readFile` (`64 MiB`).
 pub const DEFAULT_MAX_FS_READ_BYTES: u64 = 64 * 1024 * 1024;
@@ -193,5 +249,19 @@ mod tests {
             timing_safe_equal(b"abc", b"ab").unwrap_err().code(),
             NodeCoreErrorCode::InvalidInput
         );
+    }
+
+    #[test]
+    fn node_compat_factory_source_registers_all_modules_without_globals() {
+        let src = NODE_COMPAT_FACTORY_SOURCE.trim();
+        assert!(src.starts_with("(host) =>"));
+        assert!(src.ends_with('}'));
+        assert!(!src.contains("globalThis"));
+        for specifier in crate::canonical::SUPPORTED_NODE_MODULES {
+            assert!(
+                src.contains(&format!("\"{specifier}\"")),
+                "factory source missing {specifier}"
+            );
+        }
     }
 }

@@ -46,6 +46,8 @@ pub const MAX_ASSOCIATED_DATA_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_ENVELOPE_BYTES: usize = MAX_PLAINTEXT_BYTES + OVERHEAD;
 /// Largest byte count accepted by one [`random_bytes`] call.
 pub const MAX_RANDOM_BYTES: usize = 8 * 1024 * 1024;
+/// Largest range (`max - min`) accepted by [`random_int`] (`2^48 - 1`).
+pub const MAX_RANDOM_INT_RANGE: u64 = (1u64 << 48) - 1;
 
 /// Size bounds used by [`encrypt`] and [`decrypt`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -398,6 +400,40 @@ pub fn random_bytes(length: usize) -> Result<Vec<u8>, EnvelopeError> {
     bytes.resize(length, 0);
     fill_random(&mut bytes)?;
     Ok(std::mem::take(&mut *bytes))
+}
+
+/// Returns a cryptographically random integer uniformly sampled in `[min, max)`
+/// using rejection sampling with zero modulo bias.
+///
+/// Requires `max > min` and `max - min <= 2^48 - 1` ([`MAX_RANDOM_INT_RANGE`]).
+/// Rejects invalid bounds with [`EnvelopeErrorCode::Limit`] and OS CSPRNG
+/// failures with [`EnvelopeErrorCode::Random`].
+pub fn random_int(min: i64, max: i64) -> Result<i64, EnvelopeError> {
+    if max <= min {
+        return Err(EnvelopeError::new(EnvelopeErrorCode::Limit));
+    }
+    let range = max.abs_diff(min);
+    if range > MAX_RANDOM_INT_RANGE {
+        return Err(EnvelopeError::new(EnvelopeErrorCode::Limit));
+    }
+    if range == 1 {
+        return Ok(min);
+    }
+
+    let range_u128 = u128::from(range);
+    let space: u128 = 1u128 << 64;
+    let limit = space - (space % range_u128);
+
+    loop {
+        let mut buf = [0u8; 8];
+        fill_random(&mut buf)?;
+        let sample = u128::from(u64::from_le_bytes(buf));
+        if sample < limit {
+            let offset = (sample % range_u128) as u64;
+            let val = i128::from(min) + i128::from(offset);
+            return Ok(val as i64);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -810,6 +846,26 @@ mod tests {
         let key = generate_envelope_key().unwrap();
         assert_eq!(key.len(), KEY_LEN);
         assert_ne!(key, [0u8; KEY_LEN]);
+
+        assert_eq!(
+            random_int(10, 10).unwrap_err().code(),
+            EnvelopeErrorCode::Limit
+        );
+        assert_eq!(
+            random_int(10, 9).unwrap_err().code(),
+            EnvelopeErrorCode::Limit
+        );
+        assert_eq!(
+            random_int(0, 1i64 << 48).unwrap_err().code(),
+            EnvelopeErrorCode::Limit
+        );
+        assert_eq!(random_int(42, 43).unwrap(), 42);
+        for _ in 0..64 {
+            let v = random_int(-5, 5).unwrap();
+            assert!((-5..5).contains(&v));
+        }
+        let max_valid = random_int(0, MAX_RANDOM_INT_RANGE as i64).unwrap();
+        assert!((0..MAX_RANDOM_INT_RANGE as i64).contains(&max_valid));
     }
 
     // Unit test: exact error code strings and message invariants.

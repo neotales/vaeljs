@@ -3,57 +3,84 @@
 //! All pure logic lives in [`vaeljs_node_core`]; this module wires synchronous
 //! QuickJS host functions into [`vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE`],
 //! stores the resulting module objects in context-local [`NodeCompatState`]
-//! userdata, and serves the 10 Lite-supported `node:*` modules (`node:path`,
-//! `node:path/posix`, `node:path/win32`, `node:os`, `node:process`, `node:fs`,
-//! `node:child_process`, `node:buffer`, `node:url`, `node:crypto`) via
-//! `Module::declare_def`. `node:fs/promises` is V8-only and excluded here.
+//! userdata, and serves the 22 Lite-supported `node:*` modules via
+//! `Module::declare_def`. `node:fs/promises`, `node:timers`, and
+//! `node:timers/promises` are V8-only and excluded here.
 
 use std::cell::RefCell;
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use rquickjs::{
     Array, Ctx, Exception, Function, JsLifetime, Object, Persistent, Result, String as JsString,
     TypedArray, Value,
-    function::Opt,
+    function::{Opt, Rest},
     module::{Declarations, Exports, ModuleDef},
     object::Property,
     qjs,
 };
-use vaeljs_node_core::buffer::{Encoding, decode as buf_decode, encode as buf_encode};
+use vaeljs_node_core::buffer::{
+    Encoding, byte_length as buf_byte_length, decode as buf_decode, is_ascii as buf_is_ascii,
+    is_utf8 as buf_is_utf8, try_encode as buf_try_encode,
+};
 use vaeljs_node_core::child_process::{
     DEFAULT_MAX_BUFFER, MAX_MAX_BUFFER, SpawnOptions, spawn_sync,
 };
+use vaeljs_node_core::crypto::Zeroizing;
+use vaeljs_node_core::crypto::cipher::{
+    CipherBudget, CipherDirection, CipherError, CipherErrorCode, CipherLimits, CipherTable,
+    MAX_OPEN_CIPHER_BYTES, SymmetricAlgorithm,
+};
+use vaeljs_node_core::crypto::envelope::{EnvelopeErrorCode, random_bytes, random_int};
 use vaeljs_node_core::crypto::hash::{DigestTable, HashAlgorithm, HashErrorCode, OutputEncoding};
+use vaeljs_node_core::crypto::hkdf::{HkdfError, HkdfErrorCode, hkdf as core_hkdf};
 use vaeljs_node_core::crypto::password::pbkdf2_zeroizing as core_pbkdf2_zeroizing;
+use vaeljs_node_core::crypto::scrypt::{
+    ScryptError, ScryptErrorCode, scrypt_derive as core_scrypt_derive,
+};
 use vaeljs_node_core::fs::{
-    CopyOptions, DirEntry, FileInfo, FsError, FsErrorCode, MkdirOptions, ReadOptions,
-    RemoveOptions, WriteOptions, copy_file, exists, lstat, mkdir, read_dir, read_file, realpath,
-    remove, rename, stat, write_file,
+    CopyOptions, CpOptions, DirEntry, FdTable, FileInfo, FsError, FsErrorCode, MkdirOptions,
+    ReadOptions, RemoveOptions, SymlinkKind, WriteOptions, access, chmod, copy_file, cp, exists,
+    lstat, mkdir, parse_open_flags, read_dir, read_file, readlink, realpath, remove, rename, stat,
+    symlink, truncate, write_file,
 };
 use vaeljs_node_core::helpers::{
     DEFAULT_MAX_FS_READ_BYTES, fs_error_code_str, mkdtemp, node_error_code_str, random_uuid,
     timing_safe_equal,
 };
 use vaeljs_node_core::os::{
-    arch as os_arch, cpus_count, endianness, eol, homedir, hostname, machine, os_type,
-    platform as os_platform, tmpdir,
+    arch as os_arch, available_parallelism, cpus_count, dev_null, endianness, eol, homedir,
+    hostname, machine, os_type, platform as os_platform, release as os_release, tmpdir,
 };
 use vaeljs_node_core::path::{
-    ParsedPath, Style, basename, delimiter, dirname, extname, format, is_absolute, join, normalize,
-    parse, relative, resolve, sep,
+    ParsedPath, Style, basename, delimiter, dirname, extname, format, is_absolute, join,
+    matches_glob, normalize, parse, relative, resolve, sep, to_namespaced_path,
 };
-use vaeljs_node_core::process::{chdir, cwd, env_entries, env_get, hrtime_nanos, pid};
+use vaeljs_node_core::process::{
+    chdir, cwd, env_entries, env_get, exec_path, hrtime_nanos, pid, write_stderr, write_stdout,
+};
 use vaeljs_node_core::url::{
     ParsedUrl, UrlComponent, file_url_to_path, parse_url, path_to_file_url, update_url,
 };
+use vaeljs_node_core::zlib::{
+    crc32 as zlib_crc32, deflate as zlib_deflate, deflate_raw as zlib_deflate_raw,
+    gunzip as zlib_gunzip, gzip as zlib_gzip, inflate as zlib_inflate,
+    inflate_raw as zlib_inflate_raw, unzip as zlib_unzip,
+};
 use vaeljs_node_core::{NodeCoreError, NodeCoreErrorCode};
 
-use crate::native::{own_array_element, throw_coded_error, with_uint8_array_bytes};
+use crate::native::{
+    own_array_element, throw_coded_error, with_uint8_array_bytes_mut,
+    with_uint8_array_bytes_non_shared,
+};
 use crate::runtime::ProcessExitState;
 
 const MAX_CHILD_ARGS: usize = 4096;
 const MAX_CHILD_ENV: usize = 4096;
+const MAX_OPEN_LITE_CIPHERS: usize = 1024;
+const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 
 const PATH_EXPORTS: &[&str] = &[
     "sep",
@@ -68,6 +95,8 @@ const PATH_EXPORTS: &[&str] = &[
     "parse",
     "format",
     "isAbsolute",
+    "matchesGlob",
+    "toNamespacedPath",
     "posix",
     "win32",
 ];
@@ -83,11 +112,42 @@ const OS_EXPORTS: &[&str] = &[
     "endianness",
     "type",
     "machine",
+    "availableParallelism",
+    "release",
+    "devNull",
+    "constants",
 ];
 
 const PROCESS_EXPORTS: &[&str] = &[
-    "argv", "cwd", "chdir", "env", "exit", "exitCode", "platform", "arch", "pid", "version",
-    "versions", "hrtime",
+    "argv",
+    "cwd",
+    "chdir",
+    "env",
+    "exit",
+    "exitCode",
+    "platform",
+    "arch",
+    "pid",
+    "version",
+    "versions",
+    "hrtime",
+    "stdin",
+    "stdout",
+    "stderr",
+    "argv0",
+    "execPath",
+    "execArgv",
+    "nextTick",
+    "uptime",
+    "on",
+    "once",
+    "off",
+    "emit",
+    "addListener",
+    "removeListener",
+    "removeAllListeners",
+    "listeners",
+    "listenerCount",
 ];
 
 const FS_EXPORTS: &[&str] = &[
@@ -105,11 +165,32 @@ const FS_EXPORTS: &[&str] = &[
     "copyFileSync",
     "realpathSync",
     "mkdtempSync",
+    "openSync",
+    "readSync",
+    "writeSync",
+    "closeSync",
+    "fstatSync",
+    "fsyncSync",
+    "ftruncateSync",
+    "truncateSync",
+    "accessSync",
+    "symlinkSync",
+    "readlinkSync",
+    "chmodSync",
+    "cpSync",
     "constants",
 ];
 
 const CHILD_PROCESS_EXPORTS: &[&str] = &["spawnSync", "execFileSync"];
-const BUFFER_EXPORTS: &[&str] = &["Buffer"];
+const BUFFER_EXPORTS: &[&str] = &[
+    "Buffer",
+    "Blob",
+    "atob",
+    "btoa",
+    "isUtf8",
+    "isAscii",
+    "constants",
+];
 const URL_EXPORTS: &[&str] = &["fileURLToPath", "pathToFileURL", "URL", "URLSearchParams"];
 const CRYPTO_EXPORTS: &[&str] = &[
     "randomBytes",
@@ -118,10 +199,164 @@ const CRYPTO_EXPORTS: &[&str] = &[
     "createHmac",
     "pbkdf2Sync",
     "timingSafeEqual",
+    "createCipheriv",
+    "createDecipheriv",
+    "scryptSync",
+    "hkdfSync",
+    "hash",
+    "randomInt",
+    "randomFillSync",
+    "getHashes",
+    "webcrypto",
+    "constants",
+];
+const EVENTS_EXPORTS: &[&str] = &[
+    "defaultMaxListeners",
+    "errorMonitor",
+    "captureRejectionSymbol",
+    "captureRejections",
+    "EventEmitter",
+    "once",
+    "on",
+    "getEventListeners",
+    "setMaxListeners",
+    "addAbortListener",
+    "listenerCount",
+];
+const UTIL_EXPORTS: &[&str] = &[
+    "format",
+    "formatWithOptions",
+    "inspect",
+    "promisify",
+    "callbackify",
+    "deprecate",
+    "inherits",
+    "parseArgs",
+    "styleText",
+    "stripVTControlCharacters",
+    "TextEncoder",
+    "TextDecoder",
+    "isDeepStrictEqual",
+    "types",
+];
+const UTIL_TYPES_EXPORTS: &[&str] = &[
+    "isAnyArrayBuffer",
+    "isArgumentsObject",
+    "isArrayBuffer",
+    "isArrayBufferView",
+    "isAsyncFunction",
+    "isBigInt64Array",
+    "isBigUint64Array",
+    "isBooleanObject",
+    "isBoxedPrimitive",
+    "isDataView",
+    "isDate",
+    "isFloat32Array",
+    "isFloat64Array",
+    "isGeneratorFunction",
+    "isGeneratorObject",
+    "isInt8Array",
+    "isInt16Array",
+    "isInt32Array",
+    "isMap",
+    "isMapIterator",
+    "isModuleNamespaceObject",
+    "isNativeError",
+    "isNumberObject",
+    "isPromise",
+    "isProxy",
+    "isRegExp",
+    "isSet",
+    "isSetIterator",
+    "isSharedArrayBuffer",
+    "isStringObject",
+    "isSymbolObject",
+    "isTypedArray",
+    "isUint8Array",
+    "isUint8ClampedArray",
+    "isUint16Array",
+    "isUint32Array",
+    "isWeakMap",
+    "isWeakSet",
+];
+const ASSERT_EXPORTS: &[&str] = &[
+    "AssertionError",
+    "ok",
+    "equal",
+    "notEqual",
+    "strictEqual",
+    "notStrictEqual",
+    "deepEqual",
+    "notDeepEqual",
+    "deepStrictEqual",
+    "notDeepStrictEqual",
+    "throws",
+    "doesNotThrow",
+    "rejects",
+    "doesNotReject",
+    "match",
+    "doesNotMatch",
+    "ifError",
+    "fail",
+    "strict",
+];
+const STREAM_EXPORTS: &[&str] = &[
+    "Stream",
+    "Readable",
+    "Writable",
+    "Duplex",
+    "Transform",
+    "PassThrough",
+    "pipeline",
+    "finished",
+    "compose",
+    "addAbortSignal",
+    "isErrored",
+    "isReadable",
+    "isWritable",
+    "promises",
+    "consumers",
+];
+const STREAM_PROMISES_EXPORTS: &[&str] = &["pipeline", "finished"];
+const STREAM_WEB_EXPORTS: &[&str] = &[
+    "ReadableStreamDefaultController",
+    "ReadableStreamDefaultReader",
+    "ReadableStream",
+    "WritableStreamDefaultController",
+    "WritableStreamDefaultWriter",
+    "WritableStream",
+    "TransformStreamDefaultController",
+    "TransformStream",
+    "ByteLengthQueuingStrategy",
+    "CountQueuingStrategy",
+];
+const STREAM_CONSUMERS_EXPORTS: &[&str] =
+    &["arrayBuffer", "blob", "buffer", "bytes", "json", "text"];
+const STRING_DECODER_EXPORTS: &[&str] = &["StringDecoder"];
+const QUERYSTRING_EXPORTS: &[&str] = &[
+    "parse",
+    "stringify",
+    "escape",
+    "unescape",
+    "decode",
+    "encode",
+];
+const ZLIB_EXPORTS: &[&str] = &[
+    "gzipSync",
+    "gunzipSync",
+    "deflateSync",
+    "inflateSync",
+    "deflateRawSync",
+    "inflateRawSync",
+    "unzipSync",
+    "crc32",
+    "constants",
+    "codes",
 ];
 
-/// Context-local native state holding the cached `node:*` module objects and
-/// open incremental digest table.
+/// Context-local native state holding the cached `node:*` module objects,
+/// bounded open file descriptor table, open incremental digest table, and open
+/// symmetric cipher table.
 pub(super) struct NodeCompatState {
     pub(super) path: Persistent<Object<'static>>,
     pub(super) path_posix: Persistent<Object<'static>>,
@@ -133,21 +368,32 @@ pub(super) struct NodeCompatState {
     pub(super) buffer: Persistent<Object<'static>>,
     pub(super) url: Persistent<Object<'static>>,
     pub(super) crypto: Persistent<Object<'static>>,
+    pub(super) events: Persistent<Object<'static>>,
+    pub(super) util: Persistent<Object<'static>>,
+    pub(super) util_types: Persistent<Object<'static>>,
+    pub(super) assert: Persistent<Object<'static>>,
+    pub(super) assert_strict: Persistent<Object<'static>>,
+    pub(super) stream: Persistent<Object<'static>>,
+    pub(super) stream_promises: Persistent<Object<'static>>,
+    pub(super) stream_web: Persistent<Object<'static>>,
+    pub(super) stream_consumers: Persistent<Object<'static>>,
+    pub(super) string_decoder: Persistent<Object<'static>>,
+    pub(super) querystring: Persistent<Object<'static>>,
+    pub(super) zlib: Persistent<Object<'static>>,
+    pub(super) fd_table: RefCell<FdTable>,
     pub(super) digest_table: RefCell<DigestTable>,
+    pub(super) cipher_table: RefCell<CipherTable>,
 }
 
 unsafe impl<'js> JsLifetime<'js> for NodeCompatState {
     type Changed<'to> = NodeCompatState;
 }
 
-/// Resolves a Lite-supported `node:*` specifier (excluding V8-only `node:fs/promises`).
 /// Resolves an exact canonical `node:*` specifier supported by QuickJS
-/// (lowercase `node:` prefix only, excluding V8-only `node:fs/promises`).
+/// (lowercase `node:` prefix only, excluding V8-only `node:fs/promises`,
+/// `node:timers`, and `node:timers/promises`).
 pub(super) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
-    if specifier == "node:fs/promises" {
-        return None;
-    }
-    vaeljs_node_core::canonical::SUPPORTED_NODE_MODULES
+    vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES
         .iter()
         .copied()
         .find(|&canonical| canonical == specifier)
@@ -299,24 +545,46 @@ fn parsed_url_to_js<'js>(ctx: &Ctx<'js>, u: ParsedUrl) -> Result<Object<'js>> {
     Ok(obj)
 }
 
+fn set_opt_f64<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Object<'js>,
+    key: &str,
+    value: Option<f64>,
+) -> Result<()> {
+    match value {
+        Some(v) => obj.set(key, v),
+        None => obj.set(key, Value::new_null(ctx.clone())),
+    }
+}
+
 fn stat_to_js<'js>(ctx: &Ctx<'js>, info: FileInfo) -> Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
     obj.set("isFile", info.is_file)?;
     obj.set("isDirectory", info.is_directory)?;
     obj.set("isSymbolicLink", info.is_symlink)?;
+    obj.set("isFIFO", info.is_fifo)?;
+    obj.set("isSocket", info.is_socket)?;
+    obj.set("isBlockDevice", info.is_block_device)?;
+    obj.set("isCharacterDevice", info.is_char_device)?;
     obj.set("size", info.size as f64)?;
-    match info.modified_ms {
-        Some(ms) => obj.set("mtimeMs", ms as f64)?,
-        None => obj.set("mtimeMs", Value::new_null(ctx.clone()))?,
-    }
+    obj.set("mode", info.mode)?;
+    set_opt_f64(ctx, &obj, "atimeMs", info.atime_ms)?;
+    set_opt_f64(ctx, &obj, "mtimeMs", info.modified_ms.map(|ms| ms as f64))?;
+    set_opt_f64(ctx, &obj, "ctimeMs", info.ctime_ms)?;
+    set_opt_f64(ctx, &obj, "birthtimeMs", info.birthtime_ms)?;
     Ok(obj)
 }
 
-fn dir_entries_to_js<'js>(ctx: &Ctx<'js>, entries: Vec<DirEntry>) -> Result<Array<'js>> {
+fn dir_entries_to_js<'js>(
+    ctx: &Ctx<'js>,
+    entries: Vec<DirEntry>,
+    parent_path: &str,
+) -> Result<Array<'js>> {
     let arr = Array::new(ctx.clone())?;
     for (idx, entry) in entries.into_iter().enumerate() {
         let item = Object::new(ctx.clone())?;
         item.set("name", entry.name)?;
+        item.set("parentPath", parent_path)?;
         item.set("isFile", entry.is_file)?;
         item.set("isDirectory", entry.is_directory)?;
         item.set("isSymbolicLink", entry.is_symlink)?;
@@ -326,24 +594,74 @@ fn dir_entries_to_js<'js>(ctx: &Ctx<'js>, entries: Vec<DirEntry>) -> Result<Arra
 }
 
 fn parse_encoding(ctx: &Ctx<'_>, name: &str) -> Result<Encoding> {
-    match name {
-        "utf8" | "utf-8" => Ok(Encoding::Utf8),
-        "hex" => Ok(Encoding::Hex),
-        "base64" => Ok(Encoding::Base64),
-        "base64url" => Ok(Encoding::Base64Url),
-        "latin1" | "binary" => Ok(Encoding::Latin1),
-        "ascii" => Ok(Encoding::Ascii),
-        _ => Err(throw_with_code(
+    Encoding::parse(name).ok_or_else(|| {
+        throw_with_code(
             ctx,
             Some("TypeError"),
             Some("ERR_UNKNOWN_ENCODING"),
             "unknown encoding",
-        )),
-    }
+        )
+    })
 }
 
 fn read_bytes<'js>(ctx: &Ctx<'js>, value: &Value<'js>, msg: &str) -> Result<Vec<u8>> {
-    with_uint8_array_bytes(ctx, value, msg, |slice| Ok(slice.to_vec()))
+    with_uint8_array_bytes_non_shared(ctx, value, msg, |slice| {
+        let mut out = Vec::new();
+        out.try_reserve_exact(slice.len())
+            .map_err(|_| Exception::throw_range(ctx, "buffer allocation failed"))?;
+        out.extend_from_slice(slice);
+        Ok(out)
+    })
+}
+
+fn parse_safe_i64(ctx: &Ctx<'_>, value: f64, name: &str) -> Result<i64> {
+    if !value.is_finite()
+        || value.fract() != 0.0
+        || !(-MAX_SAFE_INTEGER_F64..=MAX_SAFE_INTEGER_F64).contains(&value)
+    {
+        return Err(throw_with_code(
+            ctx,
+            Some("RangeError"),
+            Some("ERR_OUT_OF_RANGE"),
+            &format!("{name} must be a safe integer"),
+        ));
+    }
+    Ok(value as i64)
+}
+
+fn parse_non_neg_u64(ctx: &Ctx<'_>, value: f64, name: &str) -> Result<u64> {
+    if !value.is_finite() || value.fract() != 0.0 || value < 0.0 || value > MAX_SAFE_INTEGER_F64 {
+        return Err(throw_with_code(
+            ctx,
+            Some("RangeError"),
+            Some("ERR_OUT_OF_RANGE"),
+            &format!("{name} must be a non-negative safe integer"),
+        ));
+    }
+    Ok(value as u64)
+}
+
+fn parse_opt_non_neg_u64<'js>(
+    ctx: &Ctx<'js>,
+    value: Value<'js>,
+    name: &str,
+) -> Result<Option<u64>> {
+    if value.is_undefined() || value.is_null() {
+        return Ok(None);
+    }
+    let Some(num) = value.as_number() else {
+        return Err(Exception::throw_type(
+            ctx,
+            &format!("{name} must be a number"),
+        ));
+    };
+    parse_non_neg_u64(ctx, num, name).map(Some)
+}
+
+fn parse_fd_arg(ctx: &Ctx<'_>, fd: f64) -> Result<u32> {
+    let raw = parse_non_neg_u64(ctx, fd, "fd")?;
+    u32::try_from(raw)
+        .map_err(|_| throw_with_code(ctx, None, Some("EINVAL"), "bad file descriptor"))
 }
 
 // ---------------------------------------------------------------------------
@@ -431,6 +749,14 @@ fn host_path_is_absolute(ctx: Ctx<'_>, is_win: bool, p: String) -> Result<bool> 
     is_absolute(style(is_win), &p).map_err(|e| throw_core_error(&ctx, e))
 }
 
+fn host_path_matches_glob(ctx: Ctx<'_>, is_win: bool, p: String, pattern: String) -> Result<bool> {
+    matches_glob(style(is_win), &p, &pattern).map_err(|e| throw_core_error(&ctx, e))
+}
+
+fn host_path_to_namespaced_path(ctx: Ctx<'_>, is_win: bool, p: String) -> Result<String> {
+    to_namespaced_path(style(is_win), &p).map_err(|e| throw_core_error(&ctx, e))
+}
+
 fn host_os_info<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
     let obj = Object::new(ctx)?;
     obj.set("platform", os_platform())?;
@@ -457,6 +783,18 @@ fn host_os_hostname(ctx: Ctx<'_>) -> Result<String> {
     hostname().map_err(|e| throw_core_error(&ctx, e))
 }
 
+fn host_os_available_parallelism() -> usize {
+    available_parallelism()
+}
+
+fn host_os_release() -> String {
+    os_release()
+}
+
+fn host_os_dev_null() -> &'static str {
+    dev_null()
+}
+
 fn host_process_info<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
     let argv = Array::new(ctx.clone())?;
@@ -466,21 +804,44 @@ fn host_process_info<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
     if args.is_empty() {
         args.push("vjs-lite".to_owned());
     }
+    let argv0 = args[0].clone();
+    let exec_path_val = exec_path().unwrap_or_else(|_| argv0.clone());
     for (idx, arg) in args.into_iter().enumerate() {
         argv.set(idx, arg)?;
     }
+    let exec_argv = Array::new(ctx.clone())?;
     let versions = Object::new(ctx)?;
     versions.set("node", "22.0.0")?;
     versions.set("vaeljs", env!("CARGO_PKG_VERSION"))?;
     versions.set("quickjs", "quickjs-ng")?;
 
     obj.set("argv", argv)?;
+    obj.set("argv0", argv0)?;
+    obj.set("execPath", exec_path_val)?;
+    obj.set("execArgv", exec_argv)?;
+    obj.set("stdinIsTTY", std::io::stdin().is_terminal())?;
+    obj.set("stdoutIsTTY", std::io::stdout().is_terminal())?;
+    obj.set("stderrIsTTY", std::io::stderr().is_terminal())?;
     obj.set("pid", pid())?;
     obj.set("platform", os_platform())?;
     obj.set("arch", os_arch())?;
     obj.set("version", "v22.0.0")?;
     obj.set("versions", versions)?;
     Ok(obj)
+}
+
+fn host_process_exec_path(ctx: Ctx<'_>) -> Result<String> {
+    exec_path().map_err(|e| throw_core_error(&ctx, e))
+}
+
+fn host_process_write_stdout<'js>(ctx: Ctx<'js>, data: Value<'js>) -> Result<usize> {
+    let bytes = read_bytes(&ctx, &data, "expected Uint8Array")?;
+    write_stdout(&bytes).map_err(|e| throw_core_error(&ctx, e))
+}
+
+fn host_process_write_stderr<'js>(ctx: Ctx<'js>, data: Value<'js>) -> Result<usize> {
+    let bytes = read_bytes(&ctx, &data, "expected Uint8Array")?;
+    write_stderr(&bytes).map_err(|e| throw_core_error(&ctx, e))
 }
 
 fn host_process_cwd(ctx: Ctx<'_>) -> Result<String> {
@@ -520,8 +881,8 @@ fn host_process_hrtime_nanos() -> String {
 
 fn host_buffer_encode<'js>(ctx: Ctx<'js>, bytes: Value<'js>, encoding: String) -> Result<String> {
     let enc = parse_encoding(&ctx, &encoding)?;
-    with_uint8_array_bytes(&ctx, &bytes, "expected Uint8Array", |slice| {
-        Ok(buf_encode(slice, enc))
+    with_uint8_array_bytes_non_shared(&ctx, &bytes, "expected Uint8Array", |slice| {
+        buf_try_encode(slice, enc).map_err(|e| throw_core_error(&ctx, e))
     })
 }
 
@@ -537,14 +898,19 @@ fn host_buffer_decode<'js>(
 
 fn host_buffer_byte_length(ctx: Ctx<'_>, input: String, encoding: String) -> Result<usize> {
     let enc = parse_encoding(&ctx, &encoding)?;
-    match enc {
-        Encoding::Utf8 => Ok(input.len()),
-        Encoding::Latin1 | Encoding::Ascii => Ok(input.encode_utf16().count()),
-        Encoding::Hex => Ok(input.len() / 2),
-        Encoding::Base64 | Encoding::Base64Url => buf_decode(&input, enc)
-            .map(|v| v.len())
-            .map_err(|e| throw_core_error(&ctx, e)),
-    }
+    buf_byte_length(&input, enc).map_err(|e| throw_core_error(&ctx, e))
+}
+
+fn host_buffer_is_utf8<'js>(ctx: Ctx<'js>, bytes: Value<'js>) -> Result<bool> {
+    with_uint8_array_bytes_non_shared(&ctx, &bytes, "expected Uint8Array", |slice| {
+        Ok(buf_is_utf8(slice))
+    })
+}
+
+fn host_buffer_is_ascii<'js>(ctx: Ctx<'js>, bytes: Value<'js>) -> Result<bool> {
+    with_uint8_array_bytes_non_shared(&ctx, &bytes, "expected Uint8Array", |slice| {
+        Ok(buf_is_ascii(slice))
+    })
 }
 
 fn host_url_file_to_path(ctx: Ctx<'_>, url_str: String) -> Result<String> {
@@ -632,8 +998,8 @@ fn host_fs_stat_sync<'js>(ctx: Ctx<'js>, path: String, follow: bool) -> Result<O
 }
 
 fn host_fs_readdir_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<Array<'js>> {
-    let entries = read_dir(path).map_err(|e| throw_fs_error(&ctx, e))?;
-    dir_entries_to_js(&ctx, entries)
+    let entries = read_dir(&path).map_err(|e| throw_fs_error(&ctx, e))?;
+    dir_entries_to_js(&ctx, entries, &path)
 }
 
 fn host_fs_mkdir_sync(ctx: Ctx<'_>, path: String, recursive: bool) -> Result<()> {
@@ -679,6 +1045,218 @@ fn host_fs_mkdtemp_sync(ctx: Ctx<'_>, prefix: String) -> Result<String> {
     mkdtemp(&prefix)
         .map_err(|e| throw_core_error(&ctx, e))
         .and_then(|p| path_to_string(&ctx, p))
+}
+
+fn host_fs_open_sync<'js>(
+    ctx: Ctx<'js>,
+    path: String,
+    flags: Value<'js>,
+    mode: Opt<Value<'js>>,
+) -> Result<u32> {
+    let flag_bits = if let Some(s) = flags.as_string() {
+        parse_open_flags(&s.to_string()?).map_err(|e| throw_fs_error(&ctx, e))?
+    } else if let Some(n) = flags.as_number() {
+        let val = parse_non_neg_u64(&ctx, n, "flags")?;
+        u32::try_from(val).map_err(|_| {
+            throw_with_code(
+                &ctx,
+                Some("RangeError"),
+                Some("ERR_OUT_OF_RANGE"),
+                "flags out of range",
+            )
+        })?
+    } else {
+        return Err(Exception::throw_type(
+            &ctx,
+            "flags must be a string or integer",
+        ));
+    };
+
+    let mode_bits = match mode.0 {
+        None => 0o666,
+        Some(v) if v.is_undefined() || v.is_null() => 0o666,
+        Some(v) => {
+            let num = v
+                .as_number()
+                .ok_or_else(|| Exception::throw_type(&ctx, "mode must be a number"))?;
+            let val = parse_non_neg_u64(&ctx, num, "mode")?;
+            u32::try_from(val).map_err(|_| {
+                throw_with_code(
+                    &ctx,
+                    Some("RangeError"),
+                    Some("ERR_OUT_OF_RANGE"),
+                    "mode out of range",
+                )
+            })?
+        }
+    };
+
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let mut table = state.fd_table.borrow_mut();
+    table
+        .open(path, flag_bits, mode_bits)
+        .map_err(|e| throw_fs_error(&ctx, e))
+}
+
+fn host_fs_read_sync<'js>(
+    ctx: Ctx<'js>,
+    fd: f64,
+    target_view: Value<'js>,
+    position: Opt<Value<'js>>,
+) -> Result<usize> {
+    let fd = parse_fd_arg(&ctx, fd)?;
+    let pos = match position.0 {
+        Some(v) => parse_opt_non_neg_u64(&ctx, v, "position")?,
+        None => None,
+    };
+    with_uint8_array_bytes_mut(&ctx, &target_view, "expected Uint8Array", |slice| {
+        let state = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let mut table = state.fd_table.borrow_mut();
+        table
+            .read(fd, slice, pos)
+            .map_err(|e| throw_fs_error(&ctx, e))
+    })
+}
+
+fn host_fs_write_sync<'js>(
+    ctx: Ctx<'js>,
+    fd: f64,
+    data: Value<'js>,
+    position: Opt<Value<'js>>,
+) -> Result<usize> {
+    let fd = parse_fd_arg(&ctx, fd)?;
+    let pos = match position.0 {
+        Some(v) => parse_opt_non_neg_u64(&ctx, v, "position")?,
+        None => None,
+    };
+    with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
+        let state = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let mut table = state.fd_table.borrow_mut();
+        table
+            .write(fd, slice, pos)
+            .map_err(|e| throw_fs_error(&ctx, e))
+    })
+}
+
+fn host_fs_close_sync(ctx: Ctx<'_>, fd: f64) -> Result<()> {
+    let fd = parse_fd_arg(&ctx, fd)?;
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let mut table = state.fd_table.borrow_mut();
+    table.close(fd).map_err(|e| throw_fs_error(&ctx, e))
+}
+
+fn host_fs_fstat_sync<'js>(ctx: Ctx<'js>, fd: f64) -> Result<Object<'js>> {
+    let fd = parse_fd_arg(&ctx, fd)?;
+    let info = {
+        let state = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let table = state.fd_table.borrow();
+        table.fstat(fd).map_err(|e| throw_fs_error(&ctx, e))?
+    };
+    stat_to_js(&ctx, info)
+}
+
+fn host_fs_fsync_sync(ctx: Ctx<'_>, fd: f64) -> Result<()> {
+    let fd = parse_fd_arg(&ctx, fd)?;
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let table = state.fd_table.borrow();
+    table.fsync(fd).map_err(|e| throw_fs_error(&ctx, e))
+}
+
+fn host_fs_ftruncate_sync(ctx: Ctx<'_>, fd: f64, len: f64) -> Result<()> {
+    let fd = parse_fd_arg(&ctx, fd)?;
+    let len = parse_non_neg_u64(&ctx, len, "len")?;
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let mut table = state.fd_table.borrow_mut();
+    table
+        .ftruncate(fd, len)
+        .map_err(|e| throw_fs_error(&ctx, e))
+}
+
+fn host_fs_truncate_sync(ctx: Ctx<'_>, path: String, len: f64) -> Result<()> {
+    let len = parse_non_neg_u64(&ctx, len, "len")?;
+    truncate(path, len).map_err(|e| throw_fs_error(&ctx, e))
+}
+
+fn host_fs_access_sync(ctx: Ctx<'_>, path: String, mode: f64) -> Result<()> {
+    let raw = parse_non_neg_u64(&ctx, mode, "mode")?;
+    let mode_u32 = u32::try_from(raw).map_err(|_| {
+        throw_with_code(
+            &ctx,
+            Some("RangeError"),
+            Some("ERR_OUT_OF_RANGE"),
+            "mode out of range",
+        )
+    })?;
+    access(path, mode_u32).map_err(|e| throw_fs_error(&ctx, e))
+}
+
+fn host_fs_symlink_sync(
+    ctx: Ctx<'_>,
+    target: String,
+    path: String,
+    kind: Opt<Option<String>>,
+) -> Result<()> {
+    let symlink_kind = match kind.0.flatten().as_deref() {
+        None | Some("file") => SymlinkKind::File,
+        Some("dir") => SymlinkKind::Dir,
+        Some("junction") => SymlinkKind::Junction,
+        Some(_) => {
+            return Err(throw_with_code(
+                &ctx,
+                Some("TypeError"),
+                Some("ERR_FS_INVALID_SYMLINK_TYPE"),
+                "symlink type must be 'file', 'dir', or 'junction'",
+            ));
+        }
+    };
+    symlink(target, path, symlink_kind).map_err(|e| throw_fs_error(&ctx, e))
+}
+
+fn host_fs_readlink_sync(ctx: Ctx<'_>, path: String) -> Result<String> {
+    readlink(path).map_err(|e| throw_fs_error(&ctx, e))
+}
+
+fn host_fs_chmod_sync(ctx: Ctx<'_>, path: String, mode: f64) -> Result<()> {
+    let raw = parse_non_neg_u64(&ctx, mode, "mode")?;
+    let mode_u32 = u32::try_from(raw).map_err(|_| {
+        throw_with_code(
+            &ctx,
+            Some("RangeError"),
+            Some("ERR_OUT_OF_RANGE"),
+            "mode out of range",
+        )
+    })?;
+    chmod(path, mode_u32).map_err(|e| throw_fs_error(&ctx, e))
+}
+
+fn host_fs_cp_sync<'js>(
+    ctx: Ctx<'js>,
+    src: String,
+    dest: String,
+    opts_obj: Object<'js>,
+) -> Result<()> {
+    let cp_opts = CpOptions {
+        recursive: opts_obj.get("recursive")?,
+        force: opts_obj.get("force")?,
+        error_on_exist: opts_obj.get("errorOnExist")?,
+        dereference: opts_obj.get("dereference")?,
+        verbatim_symlinks: opts_obj.get("verbatimSymlinks")?,
+    };
+    cp(src, dest, &cp_opts).map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn host_child_spawn_sync<'js>(
@@ -830,10 +1408,36 @@ fn host_child_spawn_sync<'js>(
     }
 }
 
+fn throw_cipher_error(ctx: &Ctx<'_>, err: CipherError) -> rquickjs::Error {
+    let kind = match err.code() {
+        CipherErrorCode::Limit | CipherErrorCode::TooManyObjects | CipherErrorCode::Busy => {
+            Some("RangeError")
+        }
+        _ => None,
+    };
+    throw_with_code(ctx, kind, Some(err.code().as_str()), err.message())
+}
+
+fn throw_scrypt_error(ctx: &Ctx<'_>, err: ScryptError) -> rquickjs::Error {
+    let kind = match err.code() {
+        ScryptErrorCode::Limit | ScryptErrorCode::Range => Some("RangeError"),
+        _ => None,
+    };
+    throw_with_code(ctx, kind, err.code().as_str(), err.message())
+}
+
+fn throw_hkdf_error(ctx: &Ctx<'_>, err: HkdfError) -> rquickjs::Error {
+    let kind = match err.code() {
+        HkdfErrorCode::Limit | HkdfErrorCode::Range => Some("RangeError"),
+        _ => None,
+    };
+    throw_with_code(ctx, kind, err.code().as_str(), err.message())
+}
+
 fn host_crypto_random_bytes<'js>(ctx: Ctx<'js>, size: usize) -> Result<TypedArray<'js, u8>> {
-    let bytes = vaeljs_node_core::crypto::envelope::random_bytes(size).map_err(|err| {
+    let bytes = random_bytes(size).map_err(|err| {
         let kind = match err.code() {
-            vaeljs_node_core::crypto::envelope::EnvelopeErrorCode::Limit => Some("RangeError"),
+            EnvelopeErrorCode::Limit => Some("RangeError"),
             _ => None,
         };
         throw_with_code(&ctx, kind, Some(err.code().as_str()), &err.to_string())
@@ -843,6 +1447,19 @@ fn host_crypto_random_bytes<'js>(ctx: Ctx<'js>, size: usize) -> Result<TypedArra
 
 fn host_crypto_random_uuid(ctx: Ctx<'_>) -> Result<String> {
     random_uuid().map_err(|e| throw_core_error(&ctx, e))
+}
+
+fn host_crypto_random_int(ctx: Ctx<'_>, min: f64, max: f64) -> Result<f64> {
+    let min_i = parse_safe_i64(&ctx, min, "min")?;
+    let max_i = parse_safe_i64(&ctx, max, "max")?;
+    let val = random_int(min_i, max_i).map_err(|err| {
+        let kind = match err.code() {
+            EnvelopeErrorCode::Limit => Some("RangeError"),
+            _ => None,
+        };
+        throw_with_code(&ctx, kind, Some(err.code().as_str()), &err.to_string())
+    })?;
+    Ok(val as f64)
 }
 
 fn host_crypto_hash_create(ctx: Ctx<'_>, algorithm: String) -> Result<u32> {
@@ -872,7 +1489,7 @@ fn host_crypto_hmac_create<'js>(ctx: Ctx<'js>, algorithm: String, key: Value<'js
             "Digest method not supported",
         )
     })?;
-    let key_bytes = read_bytes(&ctx, &key, "key must be a Uint8Array")?;
+    let key_bytes = Zeroizing::new(read_bytes(&ctx, &key, "key must be a Uint8Array")?);
     let state = ctx
         .userdata::<NodeCompatState>()
         .ok_or(rquickjs::Error::Unknown)?;
@@ -927,27 +1544,104 @@ fn host_crypto_pbkdf2_sync<'js>(
             "Invalid digest",
         )
     })?;
-    let pw_bytes = vaeljs_node_core::crypto::Zeroizing::new(read_bytes(
+    let pw_bytes = Zeroizing::new(read_bytes(
         &ctx,
         &password,
         "password must be a Uint8Array",
     )?);
-    let salt_bytes = vaeljs_node_core::crypto::Zeroizing::new(read_bytes(
-        &ctx,
-        &salt,
-        "salt must be a Uint8Array",
-    )?);
+    let salt_bytes = Zeroizing::new(read_bytes(&ctx, &salt, "salt must be a Uint8Array")?);
     if keylen == 0 {
         return TypedArray::<u8>::new(ctx, Vec::new());
     }
-    let out =
+    let out = Zeroizing::new(
         core_pbkdf2_zeroizing(alg, &pw_bytes, &salt_bytes, iterations, keylen).map_err(|e| {
             let kind = match e.code() {
                 vaeljs_node_core::crypto::password::PasswordErrorCode::Range => Some("RangeError"),
                 _ => None,
             };
             throw_with_code(&ctx, kind, e.code().as_str(), e.message())
-        })?;
+        })?,
+    );
+    TypedArray::<u8>::new_copy(ctx, &out)
+}
+
+fn host_crypto_scrypt_sync<'js>(
+    ctx: Ctx<'js>,
+    args: Rest<Value<'js>>,
+) -> Result<TypedArray<'js, u8>> {
+    if args.0.len() < 6 || args.0.len() > 7 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "cryptoScryptSync expects 6 or 7 arguments",
+        ));
+    }
+    let pw_bytes = Zeroizing::new(read_bytes(
+        &ctx,
+        &args.0[0],
+        "password must be a Uint8Array",
+    )?);
+    let salt_bytes = Zeroizing::new(read_bytes(&ctx, &args.0[1], "salt must be a Uint8Array")?);
+    let keylen_num = args.0[2]
+        .as_number()
+        .ok_or_else(|| Exception::throw_type(&ctx, "keylen must be a number"))?;
+    let keylen_u64 = parse_non_neg_u64(&ctx, keylen_num, "keylen")?;
+    let keylen_usize = usize::try_from(keylen_u64).unwrap_or(usize::MAX);
+    let parse_u32_arg = |val: &Value<'js>, name: &str| -> Result<u32> {
+        let num = val
+            .as_number()
+            .ok_or_else(|| Exception::throw_type(&ctx, &format!("{name} must be a number")))?;
+        let raw = parse_non_neg_u64(&ctx, num, name)?;
+        Ok(u32::try_from(raw).unwrap_or(u32::MAX))
+    };
+    let log_n = parse_u32_arg(&args.0[3], "logN")?;
+    let r = parse_u32_arg(&args.0[4], "r")?;
+    let p = parse_u32_arg(&args.0[5], "p")?;
+    let maxmem_opt = match args.0.get(6) {
+        Some(v) => parse_opt_non_neg_u64(&ctx, v.clone(), "maxmem")?
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+        None => None,
+    };
+    let log_n_u8 = u8::try_from(log_n).unwrap_or(u8::MAX);
+    let out = Zeroizing::new(
+        core_scrypt_derive(
+            &pw_bytes,
+            &salt_bytes,
+            keylen_usize,
+            log_n_u8,
+            r,
+            p,
+            maxmem_opt,
+        )
+        .map_err(|e| throw_scrypt_error(&ctx, e))?,
+    );
+    TypedArray::<u8>::new_copy(ctx, &out)
+}
+
+fn host_crypto_hkdf_sync<'js>(
+    ctx: Ctx<'js>,
+    digest: String,
+    ikm: Value<'js>,
+    salt: Value<'js>,
+    info: Value<'js>,
+    keylen: f64,
+) -> Result<TypedArray<'js, u8>> {
+    let alg = HashAlgorithm::parse(&digest).ok_or_else(|| {
+        throw_with_code(
+            &ctx,
+            Some("TypeError"),
+            Some("ERR_CRYPTO_INVALID_DIGEST"),
+            "Invalid digest",
+        )
+    })?;
+    let keylen_u64 = parse_non_neg_u64(&ctx, keylen, "keylen")?;
+    let keylen_usize = usize::try_from(keylen_u64).unwrap_or(usize::MAX);
+    let ikm_bytes = Zeroizing::new(read_bytes(&ctx, &ikm, "ikm must be a Uint8Array")?);
+    let salt_bytes = Zeroizing::new(read_bytes(&ctx, &salt, "salt must be a Uint8Array")?);
+    let info_bytes = Zeroizing::new(read_bytes(&ctx, &info, "info must be a Uint8Array")?);
+    let out = Zeroizing::new(
+        core_hkdf(alg, &ikm_bytes, &salt_bytes, &info_bytes, keylen_usize)
+            .map_err(|e| throw_hkdf_error(&ctx, e))?,
+    );
     TypedArray::<u8>::new_copy(ctx, &out)
 }
 
@@ -964,6 +1658,270 @@ fn host_crypto_timing_safe_equal<'js>(ctx: Ctx<'js>, a: Value<'js>, b: Value<'js
     })
 }
 
+fn host_crypto_cipher_create<'js>(
+    ctx: Ctx<'js>,
+    is_encrypt: bool,
+    algorithm: String,
+    key: Value<'js>,
+    iv: Value<'js>,
+    padding: bool,
+) -> Result<u32> {
+    let alg = SymmetricAlgorithm::parse(&algorithm)
+        .ok_or_else(|| throw_cipher_error(&ctx, CipherError::new(CipherErrorCode::Algorithm)))?;
+    let direction = if is_encrypt {
+        CipherDirection::Encrypt
+    } else {
+        CipherDirection::Decrypt
+    };
+    let key_bytes = Zeroizing::new(read_bytes(&ctx, &key, "key must be a Uint8Array")?);
+    let iv_bytes = Zeroizing::new(read_bytes(&ctx, &iv, "iv must be a Uint8Array")?);
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let mut table = state.cipher_table.borrow_mut();
+    table
+        .create_symmetric(direction, alg, &key_bytes, &iv_bytes, padding)
+        .map_err(|e| throw_cipher_error(&ctx, e))
+}
+
+fn host_crypto_cipher_update<'js>(
+    ctx: Ctx<'js>,
+    handle: u32,
+    data: Value<'js>,
+) -> Result<TypedArray<'js, u8>> {
+    let bytes = Zeroizing::new(read_bytes(&ctx, &data, "data must be a Uint8Array")?);
+    {
+        let state = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let mut table = state.cipher_table.borrow_mut();
+        table
+            .get_mut(handle)
+            .map_err(|e| throw_cipher_error(&ctx, e))?
+            .update(&bytes)
+            .map_err(|e| throw_cipher_error(&ctx, e))?;
+    }
+    TypedArray::<u8>::new(ctx, Vec::new())
+}
+
+fn host_crypto_cipher_final<'js>(ctx: Ctx<'js>, handle: u32) -> Result<Object<'js>> {
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let mut table = state.cipher_table.borrow_mut();
+    type CipherFinalPair = (Zeroizing<Vec<u8>>, Option<Zeroizing<[u8; 16]>>);
+    let res: Result<CipherFinalPair> = (|| {
+        let cipher = table
+            .get_mut(handle)
+            .map_err(|e| throw_cipher_error(&ctx, e))?;
+        let data = Zeroizing::new(cipher.finalize().map_err(|e| throw_cipher_error(&ctx, e))?);
+        let auth_tag = cipher.auth_tag().ok().map(Zeroizing::new);
+        Ok((data, auth_tag))
+    })();
+    table.close(handle);
+    drop(table);
+    drop(state);
+    let (data, auth_tag) = res?;
+    let obj = Object::new(ctx.clone())?;
+    obj.set("data", TypedArray::<u8>::new_copy(ctx.clone(), &data)?)?;
+    if let Some(tag) = auth_tag {
+        obj.set("authTag", TypedArray::<u8>::new_copy(ctx, &tag[..])?)?;
+    } else {
+        obj.set("authTag", Value::new_undefined(ctx))?;
+    }
+    Ok(obj)
+}
+
+fn host_crypto_cipher_set_padding(ctx: Ctx<'_>, handle: u32, auto_padding: bool) -> Result<()> {
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let mut table = state.cipher_table.borrow_mut();
+    table
+        .get_mut(handle)
+        .map_err(|e| throw_cipher_error(&ctx, e))?
+        .set_padding(auto_padding)
+        .map_err(|e| throw_cipher_error(&ctx, e))
+}
+
+fn host_crypto_cipher_set_aad<'js>(ctx: Ctx<'js>, handle: u32, aad: Value<'js>) -> Result<()> {
+    let aad_bytes = read_bytes(&ctx, &aad, "aad must be a Uint8Array")?;
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let mut table = state.cipher_table.borrow_mut();
+    table
+        .get_mut(handle)
+        .map_err(|e| throw_cipher_error(&ctx, e))?
+        .set_aad(aad_bytes)
+        .map_err(|e| throw_cipher_error(&ctx, e))
+}
+
+fn host_crypto_cipher_set_tag<'js>(ctx: Ctx<'js>, handle: u32, tag: Value<'js>) -> Result<()> {
+    let tag_bytes = read_bytes(&ctx, &tag, "tag must be a Uint8Array")?;
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let mut table = state.cipher_table.borrow_mut();
+    table
+        .get_mut(handle)
+        .map_err(|e| throw_cipher_error(&ctx, e))?
+        .set_tag(&tag_bytes)
+        .map_err(|e| throw_cipher_error(&ctx, e))
+}
+
+fn host_crypto_cipher_auth_tag<'js>(ctx: Ctx<'js>, handle: u32) -> Result<TypedArray<'js, u8>> {
+    let tag = Zeroizing::new({
+        let state = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let table = state.cipher_table.borrow();
+        table
+            .get(handle)
+            .map_err(|e| throw_cipher_error(&ctx, e))?
+            .auth_tag()
+            .map_err(|e| throw_cipher_error(&ctx, e))?
+    });
+    TypedArray::<u8>::new_copy(ctx, &tag)
+}
+
+fn parse_zlib_level<'js>(ctx: &Ctx<'js>, arg: Opt<Value<'js>>) -> Result<Option<u32>> {
+    match arg.0 {
+        None => Ok(None),
+        Some(v) if v.is_undefined() || v.is_null() => Ok(None),
+        Some(v) => {
+            let num = v
+                .as_number()
+                .ok_or_else(|| Exception::throw_type(ctx, "level must be a number"))?;
+            let raw = parse_non_neg_u64(ctx, num, "level")?;
+            Ok(Some(u32::try_from(raw).unwrap_or(u32::MAX)))
+        }
+    }
+}
+
+fn parse_zlib_max_output<'js>(ctx: &Ctx<'js>, arg: Opt<Value<'js>>) -> Result<Option<usize>> {
+    match arg.0 {
+        None => Ok(None),
+        Some(v) if v.is_undefined() || v.is_null() => Ok(None),
+        Some(v) => {
+            let num = v
+                .as_number()
+                .ok_or_else(|| Exception::throw_type(ctx, "maxOutputLength must be a number"))?;
+            let raw = parse_non_neg_u64(ctx, num, "maxOutputLength")?;
+            Ok(Some(usize::try_from(raw).unwrap_or(usize::MAX)))
+        }
+    }
+}
+
+type ZlibCompressFn = fn(&[u8], Option<u32>) -> std::result::Result<Vec<u8>, NodeCoreError>;
+type ZlibDecompressFn = fn(&[u8], Option<usize>) -> std::result::Result<Vec<u8>, NodeCoreError>;
+
+fn zlib_compress<'js>(
+    ctx: Ctx<'js>,
+    data: Value<'js>,
+    arg: Opt<Value<'js>>,
+    op: ZlibCompressFn,
+) -> Result<TypedArray<'js, u8>> {
+    let level = parse_zlib_level(&ctx, arg)?;
+    let out = with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
+        op(slice, level).map_err(|e| throw_core_error(&ctx, e))
+    })?;
+    TypedArray::<u8>::new(ctx, out)
+}
+
+fn zlib_decompress<'js>(
+    ctx: Ctx<'js>,
+    data: Value<'js>,
+    arg: Opt<Value<'js>>,
+    op: ZlibDecompressFn,
+) -> Result<TypedArray<'js, u8>> {
+    let max_output = parse_zlib_max_output(&ctx, arg)?;
+    let out = with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
+        op(slice, max_output).map_err(|e| throw_core_error(&ctx, e))
+    })?;
+    TypedArray::<u8>::new(ctx, out)
+}
+
+fn host_zlib_gzip_sync<'js>(
+    ctx: Ctx<'js>,
+    data: Value<'js>,
+    arg: Opt<Value<'js>>,
+) -> Result<TypedArray<'js, u8>> {
+    zlib_compress(ctx, data, arg, zlib_gzip)
+}
+
+fn host_zlib_gunzip_sync<'js>(
+    ctx: Ctx<'js>,
+    data: Value<'js>,
+    arg: Opt<Value<'js>>,
+) -> Result<TypedArray<'js, u8>> {
+    zlib_decompress(ctx, data, arg, zlib_gunzip)
+}
+
+fn host_zlib_deflate_sync<'js>(
+    ctx: Ctx<'js>,
+    data: Value<'js>,
+    arg: Opt<Value<'js>>,
+) -> Result<TypedArray<'js, u8>> {
+    zlib_compress(ctx, data, arg, zlib_deflate)
+}
+
+fn host_zlib_inflate_sync<'js>(
+    ctx: Ctx<'js>,
+    data: Value<'js>,
+    arg: Opt<Value<'js>>,
+) -> Result<TypedArray<'js, u8>> {
+    zlib_decompress(ctx, data, arg, zlib_inflate)
+}
+
+fn host_zlib_deflate_raw_sync<'js>(
+    ctx: Ctx<'js>,
+    data: Value<'js>,
+    arg: Opt<Value<'js>>,
+) -> Result<TypedArray<'js, u8>> {
+    zlib_compress(ctx, data, arg, zlib_deflate_raw)
+}
+
+fn host_zlib_inflate_raw_sync<'js>(
+    ctx: Ctx<'js>,
+    data: Value<'js>,
+    arg: Opt<Value<'js>>,
+) -> Result<TypedArray<'js, u8>> {
+    zlib_decompress(ctx, data, arg, zlib_inflate_raw)
+}
+
+fn host_zlib_unzip_sync<'js>(
+    ctx: Ctx<'js>,
+    data: Value<'js>,
+    arg: Opt<Value<'js>>,
+) -> Result<TypedArray<'js, u8>> {
+    zlib_decompress(ctx, data, arg, zlib_unzip)
+}
+
+fn host_zlib_crc32<'js>(ctx: Ctx<'js>, data: Value<'js>, init: Opt<Value<'js>>) -> Result<f64> {
+    let seed = match init.0 {
+        Some(v) => parse_opt_non_neg_u64(&ctx, v, "value")?.map(|raw| {
+            u32::try_from(raw).map_err(|_| {
+                throw_with_code(
+                    &ctx,
+                    Some("RangeError"),
+                    Some("ERR_OUT_OF_RANGE"),
+                    "value must be an unsigned 32-bit integer",
+                )
+            })
+        }),
+        None => None,
+    }
+    .transpose()?;
+    with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
+        Ok(f64::from(zlib_crc32(slice, seed)))
+    })
+}
+
+fn host_util_is_proxy(value: Value<'_>) -> bool {
+    value.is_proxy()
+}
+
 /// Evaluates [`vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE`] with QuickJS host
 /// bindings and stores the resulting module objects in context userdata.
 pub(super) fn install<'js>(
@@ -972,6 +1930,10 @@ pub(super) fn install<'js>(
 ) -> Result<()> {
     let host = Object::new(ctx.clone())?;
     host.set("isV8", false)?;
+    host.set("hasTimers", false)?;
+    host.set("hasFsPromises", false)?;
+    host.set("hasAsyncZlib", false)?;
+    host.set("hasAsyncCrypto", false)?;
 
     host.set("pathInfo", Function::new(ctx.clone(), host_path_info)?)?;
     host.set("pathJoin", Function::new(ctx.clone(), host_path_join)?)?;
@@ -1005,15 +1967,41 @@ pub(super) fn install<'js>(
         "pathIsAbsolute",
         Function::new(ctx.clone(), host_path_is_absolute)?,
     )?;
+    host.set(
+        "pathMatchesGlob",
+        Function::new(ctx.clone(), host_path_matches_glob)?,
+    )?;
+    host.set(
+        "pathToNamespacedPath",
+        Function::new(ctx.clone(), host_path_to_namespaced_path)?,
+    )?;
 
     host.set("osInfo", Function::new(ctx.clone(), host_os_info)?)?;
     host.set("osHomedir", Function::new(ctx.clone(), host_os_homedir)?)?;
     host.set("osTmpdir", Function::new(ctx.clone(), host_os_tmpdir)?)?;
     host.set("osHostname", Function::new(ctx.clone(), host_os_hostname)?)?;
+    host.set(
+        "osAvailableParallelism",
+        Function::new(ctx.clone(), host_os_available_parallelism)?,
+    )?;
+    host.set("osRelease", Function::new(ctx.clone(), host_os_release)?)?;
+    host.set("osDevNull", Function::new(ctx.clone(), host_os_dev_null)?)?;
 
     host.set(
         "processInfo",
         Function::new(ctx.clone(), host_process_info)?,
+    )?;
+    host.set(
+        "processExecPath",
+        Function::new(ctx.clone(), host_process_exec_path)?,
+    )?;
+    host.set(
+        "processWriteStdout",
+        Function::new(ctx.clone(), host_process_write_stdout)?,
+    )?;
+    host.set(
+        "processWriteStderr",
+        Function::new(ctx.clone(), host_process_write_stderr)?,
     )?;
     host.set("processCwd", Function::new(ctx.clone(), host_process_cwd)?)?;
     host.set(
@@ -1080,6 +2068,14 @@ pub(super) fn install<'js>(
         "bufferByteLength",
         Function::new(ctx.clone(), host_buffer_byte_length)?,
     )?;
+    host.set(
+        "bufferIsUtf8",
+        Function::new(ctx.clone(), host_buffer_is_utf8)?,
+    )?;
+    host.set(
+        "bufferIsAscii",
+        Function::new(ctx.clone(), host_buffer_is_ascii)?,
+    )?;
 
     host.set(
         "urlFileToPath",
@@ -1134,6 +2130,49 @@ pub(super) fn install<'js>(
         "fsMkdtempSync",
         Function::new(ctx.clone(), host_fs_mkdtemp_sync)?,
     )?;
+    host.set("fsOpenSync", Function::new(ctx.clone(), host_fs_open_sync)?)?;
+    host.set("fsReadSync", Function::new(ctx.clone(), host_fs_read_sync)?)?;
+    host.set(
+        "fsWriteSync",
+        Function::new(ctx.clone(), host_fs_write_sync)?,
+    )?;
+    host.set(
+        "fsCloseSync",
+        Function::new(ctx.clone(), host_fs_close_sync)?,
+    )?;
+    host.set(
+        "fsFstatSync",
+        Function::new(ctx.clone(), host_fs_fstat_sync)?,
+    )?;
+    host.set(
+        "fsFsyncSync",
+        Function::new(ctx.clone(), host_fs_fsync_sync)?,
+    )?;
+    host.set(
+        "fsFtruncateSync",
+        Function::new(ctx.clone(), host_fs_ftruncate_sync)?,
+    )?;
+    host.set(
+        "fsTruncateSync",
+        Function::new(ctx.clone(), host_fs_truncate_sync)?,
+    )?;
+    host.set(
+        "fsAccessSync",
+        Function::new(ctx.clone(), host_fs_access_sync)?,
+    )?;
+    host.set(
+        "fsSymlinkSync",
+        Function::new(ctx.clone(), host_fs_symlink_sync)?,
+    )?;
+    host.set(
+        "fsReadlinkSync",
+        Function::new(ctx.clone(), host_fs_readlink_sync)?,
+    )?;
+    host.set(
+        "fsChmodSync",
+        Function::new(ctx.clone(), host_fs_chmod_sync)?,
+    )?;
+    host.set("fsCpSync", Function::new(ctx.clone(), host_fs_cp_sync)?)?;
 
     host.set(
         "childSpawnSync",
@@ -1147,6 +2186,10 @@ pub(super) fn install<'js>(
     host.set(
         "cryptoRandomUUID",
         Function::new(ctx.clone(), host_crypto_random_uuid)?,
+    )?;
+    host.set(
+        "cryptoRandomInt",
+        Function::new(ctx.clone(), host_crypto_random_int)?,
     )?;
     host.set(
         "cryptoHashCreate",
@@ -1169,8 +2212,79 @@ pub(super) fn install<'js>(
         Function::new(ctx.clone(), host_crypto_pbkdf2_sync)?,
     )?;
     host.set(
+        "cryptoScryptSync",
+        Function::new(ctx.clone(), host_crypto_scrypt_sync)?,
+    )?;
+    host.set(
+        "cryptoHkdfSync",
+        Function::new(ctx.clone(), host_crypto_hkdf_sync)?,
+    )?;
+    host.set(
         "cryptoTimingSafeEqual",
         Function::new(ctx.clone(), host_crypto_timing_safe_equal)?,
+    )?;
+    host.set(
+        "cryptoCipherCreate",
+        Function::new(ctx.clone(), host_crypto_cipher_create)?,
+    )?;
+    host.set(
+        "cryptoCipherUpdate",
+        Function::new(ctx.clone(), host_crypto_cipher_update)?,
+    )?;
+    host.set(
+        "cryptoCipherFinal",
+        Function::new(ctx.clone(), host_crypto_cipher_final)?,
+    )?;
+    host.set(
+        "cryptoCipherSetPadding",
+        Function::new(ctx.clone(), host_crypto_cipher_set_padding)?,
+    )?;
+    host.set(
+        "cryptoCipherSetAad",
+        Function::new(ctx.clone(), host_crypto_cipher_set_aad)?,
+    )?;
+    host.set(
+        "cryptoCipherSetTag",
+        Function::new(ctx.clone(), host_crypto_cipher_set_tag)?,
+    )?;
+    host.set(
+        "cryptoCipherAuthTag",
+        Function::new(ctx.clone(), host_crypto_cipher_auth_tag)?,
+    )?;
+
+    host.set(
+        "zlibGzipSync",
+        Function::new(ctx.clone(), host_zlib_gzip_sync)?,
+    )?;
+    host.set(
+        "zlibGunzipSync",
+        Function::new(ctx.clone(), host_zlib_gunzip_sync)?,
+    )?;
+    host.set(
+        "zlibDeflateSync",
+        Function::new(ctx.clone(), host_zlib_deflate_sync)?,
+    )?;
+    host.set(
+        "zlibInflateSync",
+        Function::new(ctx.clone(), host_zlib_inflate_sync)?,
+    )?;
+    host.set(
+        "zlibDeflateRawSync",
+        Function::new(ctx.clone(), host_zlib_deflate_raw_sync)?,
+    )?;
+    host.set(
+        "zlibInflateRawSync",
+        Function::new(ctx.clone(), host_zlib_inflate_raw_sync)?,
+    )?;
+    host.set(
+        "zlibUnzipSync",
+        Function::new(ctx.clone(), host_zlib_unzip_sync)?,
+    )?;
+    host.set("zlibCrc32", Function::new(ctx.clone(), host_zlib_crc32)?)?;
+
+    host.set(
+        "utilIsProxy",
+        Function::new(ctx.clone(), host_util_is_proxy)?,
     )?;
 
     let factory_src = format!("({})", vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE);
@@ -1181,6 +2295,11 @@ pub(super) fn install<'js>(
         let obj: Object<'js> = root.get(key)?;
         Ok(Persistent::save(ctx, obj))
     };
+
+    let cipher_budget = Arc::new(CipherBudget::with_limits(
+        MAX_OPEN_LITE_CIPHERS,
+        MAX_OPEN_CIPHER_BYTES,
+    ));
 
     let state = NodeCompatState {
         path: get_mod("node:path")?,
@@ -1193,7 +2312,21 @@ pub(super) fn install<'js>(
         buffer: get_mod("node:buffer")?,
         url: get_mod("node:url")?,
         crypto: get_mod("node:crypto")?,
+        events: get_mod("node:events")?,
+        util: get_mod("node:util")?,
+        util_types: get_mod("node:util/types")?,
+        assert: get_mod("node:assert")?,
+        assert_strict: get_mod("node:assert/strict")?,
+        stream: get_mod("node:stream")?,
+        stream_promises: get_mod("node:stream/promises")?,
+        stream_web: get_mod("node:stream/web")?,
+        stream_consumers: get_mod("node:stream/consumers")?,
+        string_decoder: get_mod("node:string_decoder")?,
+        querystring: get_mod("node:querystring")?,
+        zlib: get_mod("node:zlib")?,
+        fd_table: RefCell::new(FdTable::new()),
         digest_table: RefCell::new(DigestTable::default()),
+        cipher_table: RefCell::new(CipherTable::new(CipherLimits::default(), cipher_budget)),
     };
     let _ = ctx.store_userdata(state);
     Ok(())
@@ -1203,6 +2336,7 @@ fn export_module<'js>(
     ctx: &Ctx<'js>,
     exports: &Exports<'js>,
     names: &[&str],
+    default_prop: Option<&str>,
     select: impl FnOnce(&NodeCompatState) -> &Persistent<Object<'static>>,
 ) -> Result<()> {
     let state = ctx
@@ -1213,12 +2347,20 @@ fn export_module<'js>(
         let value: Value<'js> = obj.get(*name)?;
         exports.export(*name, value)?;
     }
-    exports.export("default", obj)?;
+    if let Some(prop_name) = default_prop {
+        let default_val: Value<'js> = obj.get(prop_name)?;
+        exports.export("default", default_val)?;
+    } else {
+        exports.export("default", obj)?;
+    }
     Ok(())
 }
 
 macro_rules! node_module_def {
     ($struct_name:ident, $exports:expr, $field:ident) => {
+        node_module_def!($struct_name, $exports, $field, None);
+    };
+    ($struct_name:ident, $exports:expr, $field:ident, $default_prop:expr) => {
         pub(super) struct $struct_name;
 
         impl ModuleDef for $struct_name {
@@ -1231,7 +2373,7 @@ macro_rules! node_module_def {
             }
 
             fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
-                export_module(ctx, exports, $exports, |s| &s.$field)
+                export_module(ctx, exports, $exports, $default_prop, |s| &s.$field)
             }
         }
     };
@@ -1247,6 +2389,35 @@ node_module_def!(NodeChildProcessModule, CHILD_PROCESS_EXPORTS, child_process);
 node_module_def!(NodeBufferModule, BUFFER_EXPORTS, buffer);
 node_module_def!(NodeUrlModule, URL_EXPORTS, url);
 node_module_def!(NodeCryptoModule, CRYPTO_EXPORTS, crypto);
+node_module_def!(
+    NodeEventsModule,
+    EVENTS_EXPORTS,
+    events,
+    Some("EventEmitter")
+);
+node_module_def!(NodeUtilModule, UTIL_EXPORTS, util);
+node_module_def!(NodeUtilTypesModule, UTIL_TYPES_EXPORTS, util_types);
+node_module_def!(NodeAssertModule, ASSERT_EXPORTS, assert);
+node_module_def!(NodeAssertStrictModule, ASSERT_EXPORTS, assert_strict);
+node_module_def!(NodeStreamModule, STREAM_EXPORTS, stream, Some("Stream"));
+node_module_def!(
+    NodeStreamPromisesModule,
+    STREAM_PROMISES_EXPORTS,
+    stream_promises
+);
+node_module_def!(NodeStreamWebModule, STREAM_WEB_EXPORTS, stream_web);
+node_module_def!(
+    NodeStreamConsumersModule,
+    STREAM_CONSUMERS_EXPORTS,
+    stream_consumers
+);
+node_module_def!(
+    NodeStringDecoderModule,
+    STRING_DECODER_EXPORTS,
+    string_decoder
+);
+node_module_def!(NodeQuerystringModule, QUERYSTRING_EXPORTS, querystring);
+node_module_def!(NodeZlibModule, ZLIB_EXPORTS, zlib);
 
 pub(super) fn declare_module<'js>(
     ctx: &Ctx<'js>,
@@ -1266,6 +2437,28 @@ pub(super) fn declare_module<'js>(
         "node:buffer" => Module::declare_def::<NodeBufferModule, _>(ctx.clone(), canonical),
         "node:url" => Module::declare_def::<NodeUrlModule, _>(ctx.clone(), canonical),
         "node:crypto" => Module::declare_def::<NodeCryptoModule, _>(ctx.clone(), canonical),
+        "node:events" => Module::declare_def::<NodeEventsModule, _>(ctx.clone(), canonical),
+        "node:util" => Module::declare_def::<NodeUtilModule, _>(ctx.clone(), canonical),
+        "node:util/types" => Module::declare_def::<NodeUtilTypesModule, _>(ctx.clone(), canonical),
+        "node:assert" => Module::declare_def::<NodeAssertModule, _>(ctx.clone(), canonical),
+        "node:assert/strict" => {
+            Module::declare_def::<NodeAssertStrictModule, _>(ctx.clone(), canonical)
+        }
+        "node:stream" => Module::declare_def::<NodeStreamModule, _>(ctx.clone(), canonical),
+        "node:stream/promises" => {
+            Module::declare_def::<NodeStreamPromisesModule, _>(ctx.clone(), canonical)
+        }
+        "node:stream/web" => Module::declare_def::<NodeStreamWebModule, _>(ctx.clone(), canonical),
+        "node:stream/consumers" => {
+            Module::declare_def::<NodeStreamConsumersModule, _>(ctx.clone(), canonical)
+        }
+        "node:string_decoder" => {
+            Module::declare_def::<NodeStringDecoderModule, _>(ctx.clone(), canonical)
+        }
+        "node:querystring" => {
+            Module::declare_def::<NodeQuerystringModule, _>(ctx.clone(), canonical)
+        }
+        "node:zlib" => Module::declare_def::<NodeZlibModule, _>(ctx.clone(), canonical),
         _ => Err(rquickjs::Error::new_loading_message(
             canonical,
             "Node.js built-in module is not implemented",

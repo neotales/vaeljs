@@ -4,7 +4,7 @@
 //! and [`is_known_bare_node_module`] to guarantee that bare Node module names
 //! (such as `"fs"` or `"path"`) are never silently aliased to `vael:*` modules.
 
-/// Canonical `node:*` module specifiers backed by `vaeljs-node-core`.
+/// Canonical `node:*` module specifiers backed by `vaeljs-node-core` in the V8 runtime.
 pub const SUPPORTED_NODE_MODULES: &[&str] = &[
     "node:path",
     "node:path/posix",
@@ -17,6 +17,49 @@ pub const SUPPORTED_NODE_MODULES: &[&str] = &[
     "node:url",
     "node:buffer",
     "node:crypto",
+    "node:events",
+    "node:util",
+    "node:util/types",
+    "node:assert",
+    "node:assert/strict",
+    "node:timers",
+    "node:timers/promises",
+    "node:stream",
+    "node:stream/promises",
+    "node:stream/web",
+    "node:stream/consumers",
+    "node:string_decoder",
+    "node:querystring",
+    "node:zlib",
+];
+
+/// Canonical `node:*` module specifiers supported in the QuickJS (`vaeljs-lite`) runtime.
+///
+/// Includes all synchronous/Web-compatible entries from [`SUPPORTED_NODE_MODULES`]
+/// except `"node:fs/promises"`, `"node:timers"`, and `"node:timers/promises"`.
+pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = &[
+    "node:path",
+    "node:path/posix",
+    "node:path/win32",
+    "node:os",
+    "node:fs",
+    "node:process",
+    "node:child_process",
+    "node:url",
+    "node:buffer",
+    "node:crypto",
+    "node:events",
+    "node:util",
+    "node:util/types",
+    "node:assert",
+    "node:assert/strict",
+    "node:stream",
+    "node:stream/promises",
+    "node:stream/web",
+    "node:stream/consumers",
+    "node:string_decoder",
+    "node:querystring",
+    "node:zlib",
 ];
 
 /// Bare Node.js built-in module names (sorted for binary search).
@@ -102,6 +145,22 @@ pub fn is_supported_node_module(specifier: &str) -> bool {
     SUPPORTED_NODE_MODULES.contains(&specifier)
 }
 
+/// Returns `true` if `specifier` is in [`SUPPORTED_LITE_NODE_MODULES`].
+///
+/// # Example
+///
+/// ```
+/// use vaeljs_node_core::canonical::is_supported_lite_node_module;
+///
+/// assert!(is_supported_lite_node_module("node:zlib"));
+/// assert!(!is_supported_lite_node_module("node:fs/promises"));
+/// assert!(!is_supported_lite_node_module("node:timers"));
+/// ```
+#[must_use]
+pub fn is_supported_lite_node_module(specifier: &str) -> bool {
+    SUPPORTED_LITE_NODE_MODULES.contains(&specifier)
+}
+
 /// Returns `true` when `specifier` is a known bare Node.js built-in module
 /// name (for example `"fs"`, `"path"`, `"child_process"`, or `"fs/promises"`).
 ///
@@ -161,5 +220,21 @@ mod tests {
     fn recognizes_sea_as_known_bare_node_module() {
         assert!(is_known_bare_node_module("sea"));
         assert!(!is_known_bare_node_module("node:sea"));
+    }
+
+    #[test]
+    fn lite_supported_list_matches_v8_minus_async_only_modules() {
+        assert_eq!(SUPPORTED_NODE_MODULES.len(), 25);
+        assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 22);
+        for spec in SUPPORTED_LITE_NODE_MODULES {
+            assert!(is_supported_node_module(spec));
+            assert!(is_supported_lite_node_module(spec));
+            assert_ne!(*spec, "node:fs/promises");
+            assert_ne!(*spec, "node:timers");
+            assert_ne!(*spec, "node:timers/promises");
+        }
+        assert!(!is_supported_lite_node_module("node:fs/promises"));
+        assert!(!is_supported_lite_node_module("node:timers"));
+        assert!(!is_supported_lite_node_module("node:timers/promises"));
     }
 }

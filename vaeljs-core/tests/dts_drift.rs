@@ -155,9 +155,12 @@ for (const specifier of list) {{
 }}
 
 const nodeList = [
+    "node:assert",
+    "node:assert/strict",
     "node:buffer",
     "node:child_process",
     "node:crypto",
+    "node:events",
     "node:fs",
     "node:fs/promises",
     "node:os",
@@ -165,7 +168,18 @@ const nodeList = [
     "node:path/posix",
     "node:path/win32",
     "node:process",
+    "node:querystring",
+    "node:stream",
+    "node:stream/consumers",
+    "node:stream/promises",
+    "node:stream/web",
+    "node:string_decoder",
+    "node:timers",
+    "node:timers/promises",
     "node:url",
+    "node:util",
+    "node:util/types",
+    "node:zlib",
 ];
 const nodeModules = [];
 for (const specifier of nodeList) {{

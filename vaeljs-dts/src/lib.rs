@@ -11,11 +11,11 @@
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
 //!   `console.{log,debug,info,warn,error}`, 32 `vael:*` built-in modules, and
-//!   11 `node:*` compatibility modules — 43 modules total).
+//!   25 `node:*` compatibility modules — 57 modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   27 `vael:*` built-in modules, and 10 `node:*` compatibility modules —
-//!   37 modules total).
+//!   27 `vael:*` built-in modules, and 22 `node:*` compatibility modules —
+//!   49 modules total).
 //!
 //! # Example
 //!
@@ -45,12 +45,12 @@ use std::path::{Component, Path, PathBuf};
 #[non_exhaustive]
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
-    /// methods, 32 `vael:*` built-ins, and 11 `node:*` compatibility modules —
-    /// 43 modules total).
+    /// methods, 32 `vael:*` built-ins, and 25 `node:*` compatibility modules —
+    /// 57 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 27 `vael:*` built-ins, and 10
-    /// `node:*` compatibility modules — 37 modules total).
+    /// `console.{log,debug,info,warn,error}`, 27 `vael:*` built-ins, and 22
+    /// `node:*` compatibility modules — 49 modules total).
     Lite,
 }
 
@@ -223,10 +223,14 @@ const VAEL_UUID_DTS: &str = include_str!("../types/vael/uuid.d.ts");
 const VAEL_UUID_V4_DTS: &str = include_str!("../types/vael/uuid/v4.d.ts");
 const VAEL_UUID_V7_DTS: &str = include_str!("../types/vael/uuid/v7.d.ts");
 
+const NODE_ASSERT_DTS: &str = include_str!("../types/node/assert.d.ts");
+const NODE_ASSERT_STRICT_DTS: &str = include_str!("../types/node/assert/strict.d.ts");
 const NODE_BUFFER_DTS: &str = include_str!("../types/node/buffer.d.ts");
 const NODE_CHILD_PROCESS_DTS: &str = include_str!("../types/node/child_process.d.ts");
 const NODE_CHILD_PROCESS_LITE_DTS: &str = include_str!("../types/node/child_process-lite.d.ts");
 const NODE_CRYPTO_DTS: &str = include_str!("../types/node/crypto.d.ts");
+const NODE_CRYPTO_LITE_DTS: &str = include_str!("../types/node/crypto-lite.d.ts");
+const NODE_EVENTS_DTS: &str = include_str!("../types/node/events.d.ts");
 const NODE_FS_DTS: &str = include_str!("../types/node/fs.d.ts");
 const NODE_FS_LITE_DTS: &str = include_str!("../types/node/fs-lite.d.ts");
 const NODE_FS_PROMISES_DTS: &str = include_str!("../types/node/fs-promises.d.ts");
@@ -235,7 +239,19 @@ const NODE_PATH_DTS: &str = include_str!("../types/node/path.d.ts");
 const NODE_PATH_POSIX_DTS: &str = include_str!("../types/node/path/posix.d.ts");
 const NODE_PATH_WIN32_DTS: &str = include_str!("../types/node/path/win32.d.ts");
 const NODE_PROCESS_DTS: &str = include_str!("../types/node/process.d.ts");
+const NODE_QUERYSTRING_DTS: &str = include_str!("../types/node/querystring.d.ts");
+const NODE_STREAM_DTS: &str = include_str!("../types/node/stream.d.ts");
+const NODE_STREAM_CONSUMERS_DTS: &str = include_str!("../types/node/stream/consumers.d.ts");
+const NODE_STREAM_PROMISES_DTS: &str = include_str!("../types/node/stream/promises.d.ts");
+const NODE_STREAM_WEB_DTS: &str = include_str!("../types/node/stream/web.d.ts");
+const NODE_STRING_DECODER_DTS: &str = include_str!("../types/node/string_decoder.d.ts");
+const NODE_TIMERS_DTS: &str = include_str!("../types/node/timers.d.ts");
+const NODE_TIMERS_PROMISES_DTS: &str = include_str!("../types/node/timers/promises.d.ts");
 const NODE_URL_DTS: &str = include_str!("../types/node/url.d.ts");
+const NODE_UTIL_DTS: &str = include_str!("../types/node/util.d.ts");
+const NODE_UTIL_TYPES_DTS: &str = include_str!("../types/node/util/types.d.ts");
+const NODE_ZLIB_DTS: &str = include_str!("../types/node/zlib.d.ts");
+const NODE_ZLIB_LITE_DTS: &str = include_str!("../types/node/zlib-lite.d.ts");
 
 const V8_FILES: &[DtsFile] = &[
     DtsFile {
@@ -409,6 +425,16 @@ const V8_FILES: &[DtsFile] = &[
         content: VAEL_UUID_V7_DTS,
     },
     DtsFile {
+        path: "node/assert.d.ts",
+        specifier: Some("node:assert"),
+        content: NODE_ASSERT_DTS,
+    },
+    DtsFile {
+        path: "node/assert/strict.d.ts",
+        specifier: Some("node:assert/strict"),
+        content: NODE_ASSERT_STRICT_DTS,
+    },
+    DtsFile {
         path: "node/buffer.d.ts",
         specifier: Some("node:buffer"),
         content: NODE_BUFFER_DTS,
@@ -422,6 +448,11 @@ const V8_FILES: &[DtsFile] = &[
         path: "node/crypto.d.ts",
         specifier: Some("node:crypto"),
         content: NODE_CRYPTO_DTS,
+    },
+    DtsFile {
+        path: "node/events.d.ts",
+        specifier: Some("node:events"),
+        content: NODE_EVENTS_DTS,
     },
     DtsFile {
         path: "node/fs.d.ts",
@@ -459,9 +490,64 @@ const V8_FILES: &[DtsFile] = &[
         content: NODE_PROCESS_DTS,
     },
     DtsFile {
+        path: "node/querystring.d.ts",
+        specifier: Some("node:querystring"),
+        content: NODE_QUERYSTRING_DTS,
+    },
+    DtsFile {
+        path: "node/stream.d.ts",
+        specifier: Some("node:stream"),
+        content: NODE_STREAM_DTS,
+    },
+    DtsFile {
+        path: "node/stream/consumers.d.ts",
+        specifier: Some("node:stream/consumers"),
+        content: NODE_STREAM_CONSUMERS_DTS,
+    },
+    DtsFile {
+        path: "node/stream/promises.d.ts",
+        specifier: Some("node:stream/promises"),
+        content: NODE_STREAM_PROMISES_DTS,
+    },
+    DtsFile {
+        path: "node/stream/web.d.ts",
+        specifier: Some("node:stream/web"),
+        content: NODE_STREAM_WEB_DTS,
+    },
+    DtsFile {
+        path: "node/string_decoder.d.ts",
+        specifier: Some("node:string_decoder"),
+        content: NODE_STRING_DECODER_DTS,
+    },
+    DtsFile {
+        path: "node/timers.d.ts",
+        specifier: Some("node:timers"),
+        content: NODE_TIMERS_DTS,
+    },
+    DtsFile {
+        path: "node/timers/promises.d.ts",
+        specifier: Some("node:timers/promises"),
+        content: NODE_TIMERS_PROMISES_DTS,
+    },
+    DtsFile {
         path: "node/url.d.ts",
         specifier: Some("node:url"),
         content: NODE_URL_DTS,
+    },
+    DtsFile {
+        path: "node/util.d.ts",
+        specifier: Some("node:util"),
+        content: NODE_UTIL_DTS,
+    },
+    DtsFile {
+        path: "node/util/types.d.ts",
+        specifier: Some("node:util/types"),
+        content: NODE_UTIL_TYPES_DTS,
+    },
+    DtsFile {
+        path: "node/zlib.d.ts",
+        specifier: Some("node:zlib"),
+        content: NODE_ZLIB_DTS,
     },
 ];
 
@@ -612,6 +698,16 @@ const LITE_FILES: &[DtsFile] = &[
         content: VAEL_UUID_V7_DTS,
     },
     DtsFile {
+        path: "node/assert.d.ts",
+        specifier: Some("node:assert"),
+        content: NODE_ASSERT_DTS,
+    },
+    DtsFile {
+        path: "node/assert/strict.d.ts",
+        specifier: Some("node:assert/strict"),
+        content: NODE_ASSERT_STRICT_DTS,
+    },
+    DtsFile {
         path: "node/buffer.d.ts",
         specifier: Some("node:buffer"),
         content: NODE_BUFFER_DTS,
@@ -624,7 +720,12 @@ const LITE_FILES: &[DtsFile] = &[
     DtsFile {
         path: "node/crypto.d.ts",
         specifier: Some("node:crypto"),
-        content: NODE_CRYPTO_DTS,
+        content: NODE_CRYPTO_LITE_DTS,
+    },
+    DtsFile {
+        path: "node/events.d.ts",
+        specifier: Some("node:events"),
+        content: NODE_EVENTS_DTS,
     },
     DtsFile {
         path: "node/fs.d.ts",
@@ -657,9 +758,54 @@ const LITE_FILES: &[DtsFile] = &[
         content: NODE_PROCESS_DTS,
     },
     DtsFile {
+        path: "node/querystring.d.ts",
+        specifier: Some("node:querystring"),
+        content: NODE_QUERYSTRING_DTS,
+    },
+    DtsFile {
+        path: "node/stream.d.ts",
+        specifier: Some("node:stream"),
+        content: NODE_STREAM_DTS,
+    },
+    DtsFile {
+        path: "node/stream/consumers.d.ts",
+        specifier: Some("node:stream/consumers"),
+        content: NODE_STREAM_CONSUMERS_DTS,
+    },
+    DtsFile {
+        path: "node/stream/promises.d.ts",
+        specifier: Some("node:stream/promises"),
+        content: NODE_STREAM_PROMISES_DTS,
+    },
+    DtsFile {
+        path: "node/stream/web.d.ts",
+        specifier: Some("node:stream/web"),
+        content: NODE_STREAM_WEB_DTS,
+    },
+    DtsFile {
+        path: "node/string_decoder.d.ts",
+        specifier: Some("node:string_decoder"),
+        content: NODE_STRING_DECODER_DTS,
+    },
+    DtsFile {
         path: "node/url.d.ts",
         specifier: Some("node:url"),
         content: NODE_URL_DTS,
+    },
+    DtsFile {
+        path: "node/util.d.ts",
+        specifier: Some("node:util"),
+        content: NODE_UTIL_DTS,
+    },
+    DtsFile {
+        path: "node/util/types.d.ts",
+        specifier: Some("node:util/types"),
+        content: NODE_UTIL_TYPES_DTS,
+    },
+    DtsFile {
+        path: "node/zlib.d.ts",
+        specifier: Some("node:zlib"),
+        content: NODE_ZLIB_LITE_DTS,
     },
 ];
 
@@ -1255,9 +1401,69 @@ const UUID_V7_EXPORTS: ModuleExports = ModuleExports {
     has_default: true,
 };
 
+const NODE_ASSERT_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:assert",
+    exports: &[
+        "AssertionError",
+        "ok",
+        "equal",
+        "notEqual",
+        "strictEqual",
+        "notStrictEqual",
+        "deepEqual",
+        "notDeepEqual",
+        "deepStrictEqual",
+        "notDeepStrictEqual",
+        "throws",
+        "doesNotThrow",
+        "rejects",
+        "doesNotReject",
+        "match",
+        "doesNotMatch",
+        "ifError",
+        "fail",
+        "strict",
+    ],
+    has_default: true,
+};
+
+const NODE_ASSERT_STRICT_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:assert/strict",
+    exports: &[
+        "AssertionError",
+        "ok",
+        "equal",
+        "notEqual",
+        "strictEqual",
+        "notStrictEqual",
+        "deepEqual",
+        "notDeepEqual",
+        "deepStrictEqual",
+        "notDeepStrictEqual",
+        "throws",
+        "doesNotThrow",
+        "rejects",
+        "doesNotReject",
+        "match",
+        "doesNotMatch",
+        "ifError",
+        "fail",
+        "strict",
+    ],
+    has_default: true,
+};
+
 const NODE_BUFFER_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:buffer",
-    exports: &["Buffer"],
+    exports: &[
+        "Buffer",
+        "Blob",
+        "atob",
+        "btoa",
+        "isUtf8",
+        "isAscii",
+        "constants",
+    ],
     has_default: true,
 };
 
@@ -1282,6 +1488,61 @@ const NODE_CRYPTO_EXPORTS: ModuleExports = ModuleExports {
         "createHmac",
         "pbkdf2Sync",
         "timingSafeEqual",
+        "createCipheriv",
+        "createDecipheriv",
+        "scryptSync",
+        "scrypt",
+        "hkdfSync",
+        "hkdf",
+        "pbkdf2",
+        "hash",
+        "randomInt",
+        "randomFillSync",
+        "randomFill",
+        "getHashes",
+        "webcrypto",
+        "constants",
+    ],
+    has_default: true,
+};
+
+const NODE_CRYPTO_LITE_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:crypto",
+    exports: &[
+        "randomBytes",
+        "randomUUID",
+        "createHash",
+        "createHmac",
+        "pbkdf2Sync",
+        "timingSafeEqual",
+        "createCipheriv",
+        "createDecipheriv",
+        "scryptSync",
+        "hkdfSync",
+        "hash",
+        "randomInt",
+        "randomFillSync",
+        "getHashes",
+        "webcrypto",
+        "constants",
+    ],
+    has_default: true,
+};
+
+const NODE_EVENTS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:events",
+    exports: &[
+        "defaultMaxListeners",
+        "errorMonitor",
+        "captureRejectionSymbol",
+        "captureRejections",
+        "EventEmitter",
+        "once",
+        "on",
+        "getEventListeners",
+        "setMaxListeners",
+        "addAbortListener",
+        "listenerCount",
     ],
     has_default: true,
 };
@@ -1303,6 +1564,22 @@ const NODE_FS_EXPORTS: ModuleExports = ModuleExports {
         "copyFileSync",
         "realpathSync",
         "mkdtempSync",
+        "openSync",
+        "readSync",
+        "writeSync",
+        "closeSync",
+        "fstatSync",
+        "fsyncSync",
+        "ftruncateSync",
+        "truncateSync",
+        "accessSync",
+        "symlinkSync",
+        "readlinkSync",
+        "chmodSync",
+        "cpSync",
+        "createReadStream",
+        "createWriteStream",
+        "watch",
         "constants",
         "promises",
     ],
@@ -1326,6 +1603,19 @@ const NODE_FS_LITE_EXPORTS: ModuleExports = ModuleExports {
         "copyFileSync",
         "realpathSync",
         "mkdtempSync",
+        "openSync",
+        "readSync",
+        "writeSync",
+        "closeSync",
+        "fstatSync",
+        "fsyncSync",
+        "ftruncateSync",
+        "truncateSync",
+        "accessSync",
+        "symlinkSync",
+        "readlinkSync",
+        "chmodSync",
+        "cpSync",
         "constants",
     ],
     has_default: true,
@@ -1347,6 +1637,14 @@ const NODE_FS_PROMISES_EXPORTS: ModuleExports = ModuleExports {
         "copyFile",
         "realpath",
         "mkdtemp",
+        "open",
+        "access",
+        "symlink",
+        "readlink",
+        "chmod",
+        "cp",
+        "truncate",
+        "watch",
         "constants",
     ],
     has_default: true,
@@ -1365,6 +1663,10 @@ const NODE_OS_EXPORTS: ModuleExports = ModuleExports {
         "endianness",
         "type",
         "machine",
+        "availableParallelism",
+        "release",
+        "devNull",
+        "constants",
     ],
     has_default: true,
 };
@@ -1384,6 +1686,8 @@ const NODE_PATH_EXPORTS: ModuleExports = ModuleExports {
         "parse",
         "format",
         "isAbsolute",
+        "matchesGlob",
+        "toNamespacedPath",
         "posix",
         "win32",
     ],
@@ -1405,6 +1709,8 @@ const NODE_PATH_POSIX_EXPORTS: ModuleExports = ModuleExports {
         "parse",
         "format",
         "isAbsolute",
+        "matchesGlob",
+        "toNamespacedPath",
         "posix",
         "win32",
     ],
@@ -1426,6 +1732,8 @@ const NODE_PATH_WIN32_EXPORTS: ModuleExports = ModuleExports {
         "parse",
         "format",
         "isAbsolute",
+        "matchesGlob",
+        "toNamespacedPath",
         "posix",
         "win32",
     ],
@@ -1435,15 +1743,246 @@ const NODE_PATH_WIN32_EXPORTS: ModuleExports = ModuleExports {
 const NODE_PROCESS_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:process",
     exports: &[
-        "argv", "cwd", "chdir", "env", "exit", "exitCode", "platform", "arch", "pid", "version",
-        "versions", "hrtime",
+        "argv",
+        "cwd",
+        "chdir",
+        "env",
+        "exit",
+        "exitCode",
+        "platform",
+        "arch",
+        "pid",
+        "version",
+        "versions",
+        "hrtime",
+        "stdin",
+        "stdout",
+        "stderr",
+        "argv0",
+        "execPath",
+        "execArgv",
+        "nextTick",
+        "uptime",
+        "on",
+        "once",
+        "off",
+        "emit",
+        "addListener",
+        "removeListener",
+        "removeAllListeners",
+        "listeners",
+        "listenerCount",
     ],
+    has_default: true,
+};
+
+const NODE_QUERYSTRING_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:querystring",
+    exports: &[
+        "parse",
+        "stringify",
+        "escape",
+        "unescape",
+        "decode",
+        "encode",
+    ],
+    has_default: true,
+};
+
+const NODE_STREAM_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:stream",
+    exports: &[
+        "Stream",
+        "Readable",
+        "Writable",
+        "Duplex",
+        "Transform",
+        "PassThrough",
+        "pipeline",
+        "finished",
+        "compose",
+        "addAbortSignal",
+        "isErrored",
+        "isReadable",
+        "isWritable",
+        "promises",
+        "consumers",
+    ],
+    has_default: true,
+};
+
+const NODE_STREAM_CONSUMERS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:stream/consumers",
+    exports: &["arrayBuffer", "blob", "buffer", "bytes", "json", "text"],
+    has_default: true,
+};
+
+const NODE_STREAM_PROMISES_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:stream/promises",
+    exports: &["pipeline", "finished"],
+    has_default: true,
+};
+
+const NODE_STREAM_WEB_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:stream/web",
+    exports: &[
+        "ReadableStreamDefaultController",
+        "ReadableStreamDefaultReader",
+        "ReadableStream",
+        "WritableStreamDefaultController",
+        "WritableStreamDefaultWriter",
+        "WritableStream",
+        "TransformStreamDefaultController",
+        "TransformStream",
+        "ByteLengthQueuingStrategy",
+        "CountQueuingStrategy",
+    ],
+    has_default: true,
+};
+
+const NODE_STRING_DECODER_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:string_decoder",
+    exports: &["StringDecoder"],
+    has_default: true,
+};
+
+const NODE_TIMERS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:timers",
+    exports: &[
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "setImmediate",
+        "clearImmediate",
+        "promises",
+    ],
+    has_default: true,
+};
+
+const NODE_TIMERS_PROMISES_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:timers/promises",
+    exports: &["setTimeout", "setInterval", "setImmediate", "scheduler"],
     has_default: true,
 };
 
 const NODE_URL_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:url",
     exports: &["fileURLToPath", "pathToFileURL", "URL", "URLSearchParams"],
+    has_default: true,
+};
+
+const NODE_UTIL_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:util",
+    exports: &[
+        "format",
+        "formatWithOptions",
+        "inspect",
+        "promisify",
+        "callbackify",
+        "deprecate",
+        "inherits",
+        "parseArgs",
+        "styleText",
+        "stripVTControlCharacters",
+        "TextEncoder",
+        "TextDecoder",
+        "isDeepStrictEqual",
+        "types",
+    ],
+    has_default: true,
+};
+
+const NODE_UTIL_TYPES_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:util/types",
+    exports: &[
+        "isAnyArrayBuffer",
+        "isArgumentsObject",
+        "isArrayBuffer",
+        "isArrayBufferView",
+        "isAsyncFunction",
+        "isBigInt64Array",
+        "isBigUint64Array",
+        "isBooleanObject",
+        "isBoxedPrimitive",
+        "isDataView",
+        "isDate",
+        "isFloat32Array",
+        "isFloat64Array",
+        "isGeneratorFunction",
+        "isGeneratorObject",
+        "isInt8Array",
+        "isInt16Array",
+        "isInt32Array",
+        "isMap",
+        "isMapIterator",
+        "isModuleNamespaceObject",
+        "isNativeError",
+        "isNumberObject",
+        "isPromise",
+        "isProxy",
+        "isRegExp",
+        "isSet",
+        "isSetIterator",
+        "isSharedArrayBuffer",
+        "isStringObject",
+        "isSymbolObject",
+        "isTypedArray",
+        "isUint8Array",
+        "isUint8ClampedArray",
+        "isUint16Array",
+        "isUint32Array",
+        "isWeakMap",
+        "isWeakSet",
+    ],
+    has_default: true,
+};
+
+const NODE_ZLIB_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:zlib",
+    exports: &[
+        "gzipSync",
+        "gunzipSync",
+        "deflateSync",
+        "inflateSync",
+        "deflateRawSync",
+        "inflateRawSync",
+        "unzipSync",
+        "crc32",
+        "gzip",
+        "gunzip",
+        "deflate",
+        "inflate",
+        "deflateRaw",
+        "inflateRaw",
+        "unzip",
+        "createGzip",
+        "createGunzip",
+        "createDeflate",
+        "createInflate",
+        "createDeflateRaw",
+        "createInflateRaw",
+        "createUnzip",
+        "constants",
+        "codes",
+    ],
+    has_default: true,
+};
+
+const NODE_ZLIB_LITE_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:zlib",
+    exports: &[
+        "gzipSync",
+        "gunzipSync",
+        "deflateSync",
+        "inflateSync",
+        "deflateRawSync",
+        "inflateRawSync",
+        "unzipSync",
+        "crc32",
+        "constants",
+        "codes",
+    ],
     has_default: true,
 };
 
@@ -1480,9 +2019,12 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     UUID_EXPORTS,
     UUID_V4_EXPORTS,
     UUID_V7_EXPORTS,
+    NODE_ASSERT_EXPORTS,
+    NODE_ASSERT_STRICT_EXPORTS,
     NODE_BUFFER_EXPORTS,
     NODE_CHILD_PROCESS_EXPORTS,
     NODE_CRYPTO_EXPORTS,
+    NODE_EVENTS_EXPORTS,
     NODE_FS_EXPORTS,
     NODE_FS_PROMISES_EXPORTS,
     NODE_OS_EXPORTS,
@@ -1490,7 +2032,18 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_PATH_POSIX_EXPORTS,
     NODE_PATH_WIN32_EXPORTS,
     NODE_PROCESS_EXPORTS,
+    NODE_QUERYSTRING_EXPORTS,
+    NODE_STREAM_EXPORTS,
+    NODE_STREAM_CONSUMERS_EXPORTS,
+    NODE_STREAM_PROMISES_EXPORTS,
+    NODE_STREAM_WEB_EXPORTS,
+    NODE_STRING_DECODER_EXPORTS,
+    NODE_TIMERS_EXPORTS,
+    NODE_TIMERS_PROMISES_EXPORTS,
     NODE_URL_EXPORTS,
+    NODE_UTIL_EXPORTS,
+    NODE_UTIL_TYPES_EXPORTS,
+    NODE_ZLIB_EXPORTS,
 ];
 
 const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
@@ -1521,16 +2074,28 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     UUID_EXPORTS,
     UUID_V4_EXPORTS,
     UUID_V7_EXPORTS,
+    NODE_ASSERT_EXPORTS,
+    NODE_ASSERT_STRICT_EXPORTS,
     NODE_BUFFER_EXPORTS,
     NODE_CHILD_PROCESS_LITE_EXPORTS,
-    NODE_CRYPTO_EXPORTS,
+    NODE_CRYPTO_LITE_EXPORTS,
+    NODE_EVENTS_EXPORTS,
     NODE_FS_LITE_EXPORTS,
     NODE_OS_EXPORTS,
     NODE_PATH_EXPORTS,
     NODE_PATH_POSIX_EXPORTS,
     NODE_PATH_WIN32_EXPORTS,
     NODE_PROCESS_EXPORTS,
+    NODE_QUERYSTRING_EXPORTS,
+    NODE_STREAM_EXPORTS,
+    NODE_STREAM_CONSUMERS_EXPORTS,
+    NODE_STREAM_PROMISES_EXPORTS,
+    NODE_STREAM_WEB_EXPORTS,
+    NODE_STRING_DECODER_EXPORTS,
     NODE_URL_EXPORTS,
+    NODE_UTIL_EXPORTS,
+    NODE_UTIL_TYPES_EXPORTS,
+    NODE_ZLIB_LITE_EXPORTS,
 ];
 
 /// Returns all embedded `.d.ts` files for `profile`, suitable for release

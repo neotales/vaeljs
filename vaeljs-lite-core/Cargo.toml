@@ -95,9 +95,10 @@ vael-test = ["dep:vaeljs-builtins", "vaeljs-builtins/test"]
 # entries. This enables `vaeljs-builtins/uuid` (and its fallible `getrandom` +
 # `uuid::Builder` dependencies); `--no-default-features` keeps all of them out.
 vael-uuid = ["dep:vaeljs-builtins", "vaeljs-builtins/uuid"]
-# Node.js compatibility modules (`node:path`, `node:os`, `node:process`,
-# `node:fs`, `node:child_process`, `node:buffer`, `node:url`, `node:crypto`).
-# Enables `vaeljs-node-core` (`--no-default-features` keeps it out).
+# Node.js compatibility modules (22 synchronous/pure-JS `node:*` specifiers;
+# excludes V8-only `node:fs/promises`, `node:timers`, `node:timers/promises`,
+# async `node:zlib`, and async `node:crypto`). Enables `vaeljs-node-core`
+# (`--no-default-features` keeps it out).
 node-compat = ["dep:vaeljs-node-core"]
 # `vael.jsonc` `ImportResolver` integration for local `imports` and workspace
 # packages. Opt-in so `--no-default-features` stays free of manifest/glob deps.

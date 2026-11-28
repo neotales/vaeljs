@@ -17,6 +17,9 @@ use crate::error::NodeCoreError;
 /// Maximum input byte length accepted by [`decode`] (`16 MiB`).
 pub const MAX_DECODE_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum input byte length accepted by [`try_encode`] (`64 MiB`).
+pub const MAX_ENCODE_INPUT_BYTES: usize = 64 * 1024 * 1024;
+
 const BASE64_LENIENT_PAD: GeneralPurpose = GeneralPurpose::new(
     &alphabet::STANDARD,
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
@@ -42,6 +45,36 @@ pub enum Encoding {
     Latin1,
     /// 7-bit ASCII (`"ascii"`).
     Ascii,
+    /// Little-endian UTF-16 (`"utf16le"` / `"utf-16le"` / `"ucs2"` / `"ucs-2"`).
+    Utf16Le,
+}
+
+impl Encoding {
+    /// Parses a Node.js buffer encoding name case-insensitively.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("utf8") || name.eq_ignore_ascii_case("utf-8") {
+            Some(Self::Utf8)
+        } else if name.eq_ignore_ascii_case("hex") {
+            Some(Self::Hex)
+        } else if name.eq_ignore_ascii_case("base64") {
+            Some(Self::Base64)
+        } else if name.eq_ignore_ascii_case("base64url") {
+            Some(Self::Base64Url)
+        } else if name.eq_ignore_ascii_case("latin1") || name.eq_ignore_ascii_case("binary") {
+            Some(Self::Latin1)
+        } else if name.eq_ignore_ascii_case("ascii") {
+            Some(Self::Ascii)
+        } else if name.eq_ignore_ascii_case("utf16le")
+            || name.eq_ignore_ascii_case("utf-16le")
+            || name.eq_ignore_ascii_case("ucs2")
+            || name.eq_ignore_ascii_case("ucs-2")
+        {
+            Some(Self::Utf16Le)
+        } else {
+            None
+        }
+    }
 }
 
 /// Encodes raw bytes into a [`String`] using `enc`.
@@ -52,6 +85,8 @@ pub enum Encoding {
 /// * [`Encoding::Base64Url`] emits URL-safe Base64 without padding.
 /// * [`Encoding::Latin1`] maps each byte `0x00..=0xFF` to Unicode `U+0000..=U+00FF`.
 /// * [`Encoding::Ascii`] masks each byte with `0x7F`, matching Node.js `Buffer.toString('ascii')`.
+/// * [`Encoding::Utf16Le`] decodes complete 2-byte little-endian UTF-16 code units,
+///   ignoring any trailing odd byte (matching Node.js `Buffer.toString('utf16le')`).
 ///
 /// # Example
 ///
@@ -67,7 +102,8 @@ pub fn encode(bytes: &[u8], enc: Encoding) -> String {
     match enc {
         Encoding::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
         Encoding::Hex => {
-            let mut out = String::with_capacity(bytes.len() * 2);
+            let cap = bytes.len().min(MAX_ENCODE_INPUT_BYTES).saturating_mul(2);
+            let mut out = String::with_capacity(cap);
             for &b in bytes {
                 let _ = write!(out, "{b:02x}");
             }
@@ -89,7 +125,24 @@ pub fn encode(bytes: &[u8], enc: Encoding) -> String {
             }
             out
         }
+        Encoding::Utf16Le => {
+            let (pairs, _) = bytes.as_chunks::<2>();
+            let units: Vec<u16> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+            String::from_utf16_lossy(&units)
+        }
     }
+}
+
+/// Encodes `bytes` into text according to `enc`, failing closed if `bytes.len()`
+/// exceeds [`MAX_ENCODE_INPUT_BYTES`] (`64 MiB`).
+pub fn try_encode(bytes: &[u8], enc: Encoding) -> Result<String, NodeCoreError> {
+    if bytes.len() > MAX_ENCODE_INPUT_BYTES {
+        return Err(NodeCoreError::InputTooLarge {
+            limit: MAX_ENCODE_INPUT_BYTES,
+            actual: Some(bytes.len()),
+        });
+    }
+    Ok(encode(bytes, enc))
 }
 
 /// Decodes `input` into raw bytes according to `enc`.
@@ -149,7 +202,46 @@ pub fn decode(input: &str, enc: Encoding) -> Result<Vec<u8>, NodeCoreError> {
             }
             Ok(input.as_bytes().to_vec())
         }
+        Encoding::Utf16Le => {
+            let mut out = Vec::with_capacity(input.len() * 2);
+            for unit in input.encode_utf16() {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+            Ok(out)
+        }
     }
+}
+
+/// Computes the byte length of `input` when encoded with `enc`.
+///
+/// Enforces [`MAX_DECODE_INPUT_BYTES`].
+pub fn byte_length(input: &str, enc: Encoding) -> Result<usize, NodeCoreError> {
+    if input.len() > MAX_DECODE_INPUT_BYTES {
+        return Err(NodeCoreError::InputTooLarge {
+            limit: MAX_DECODE_INPUT_BYTES,
+            actual: Some(input.len()),
+        });
+    }
+
+    match enc {
+        Encoding::Utf8 => Ok(input.len()),
+        Encoding::Latin1 | Encoding::Ascii => Ok(input.encode_utf16().count()),
+        Encoding::Hex => Ok(input.len() / 2),
+        Encoding::Base64 | Encoding::Base64Url => decode(input, enc).map(|v| v.len()),
+        Encoding::Utf16Le => Ok(input.encode_utf16().count() * 2),
+    }
+}
+
+/// Returns `true` if `bytes` is valid UTF-8 (`node:buffer`'s `isUtf8`).
+#[must_use]
+pub fn is_utf8(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok()
+}
+
+/// Returns `true` if every byte in `bytes` is 7-bit ASCII (`<= 0x7F`, `node:buffer`'s `isAscii`).
+#[must_use]
+pub fn is_ascii(bytes: &[u8]) -> bool {
+    bytes.is_ascii()
 }
 
 fn decode_hex(input: &str) -> Result<Vec<u8>, NodeCoreError> {
@@ -234,5 +326,32 @@ mod tests {
             decode("é", Encoding::Ascii).unwrap_err().code(),
             NodeCoreErrorCode::InvalidEncoding
         );
+    }
+
+    #[test]
+    fn utf16le_handles_bmp_surrogate_pairs_and_odd_length_buffers() {
+        assert_eq!(Encoding::parse("utf16le"), Some(Encoding::Utf16Le));
+        assert_eq!(Encoding::parse("UTF-16LE"), Some(Encoding::Utf16Le));
+        assert_eq!(Encoding::parse("ucs2"), Some(Encoding::Utf16Le));
+        assert_eq!(Encoding::parse("ucs-2"), Some(Encoding::Utf16Le));
+
+        let text = "Aé🚀";
+        let bytes = decode(text, Encoding::Utf16Le).unwrap();
+        // 'A' -> 0x41 0x00, 'é' (U+00E9) -> 0xe9 0x00, '🚀' (U+1F680) -> D83D DE80
+        assert_eq!(bytes, vec![0x41, 0x00, 0xe9, 0x00, 0x3d, 0xd8, 0x80, 0xde]);
+        assert_eq!(byte_length(text, Encoding::Utf16Le).unwrap(), 8);
+        assert_eq!(encode(&bytes, Encoding::Utf16Le), text);
+
+        // Trailing odd byte is truncated on decode-to-string (`Buffer.toString('utf16le')`).
+        assert_eq!(encode(&[0x41, 0x00, 0x42], Encoding::Utf16Le), "A");
+        assert_eq!(encode(&[0xff], Encoding::Utf16Le), "");
+    }
+
+    #[test]
+    fn checks_is_utf8_and_is_ascii() {
+        assert!(is_utf8(b"hello \xf0\x9f\x9a\x80"));
+        assert!(!is_utf8(&[0xff, 0xfe]));
+        assert!(is_ascii(b"hello 123\x7f"));
+        assert!(!is_ascii(b"hello \x80"));
     }
 }
