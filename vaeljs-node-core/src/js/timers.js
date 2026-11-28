@@ -27,12 +27,13 @@
 
             _schedule() {
                 if (this._destroyed) return;
+                const cb = wrapAsyncCallback ? wrapAsyncCallback(this._callback) : this._callback;
                 this._id = host.timerSchedule(this._delay, this._isRepeat, () => {
                     if (this._destroyed) return;
                     if (!this._isRepeat) {
                         this._destroyed = true;
                     }
-                    this._callback(...this._args);
+                    cb(...this._args);
                 });
                 if (!this._hasRef && typeof host.timerUnref === "function") {
                     host.timerUnref(this._id);
@@ -78,10 +79,11 @@
             constructor(callback, args) {
                 this._destroyed = false;
                 this._hasRef = true;
+                const cb = wrapAsyncCallback ? wrapAsyncCallback(callback) : callback;
                 this._id = host.timerImmediate(() => {
                     if (this._destroyed) return;
                     this._destroyed = true;
-                    callback(...args);
+                    cb(...args);
                 });
             }
 

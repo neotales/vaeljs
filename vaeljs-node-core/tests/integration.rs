@@ -3,7 +3,8 @@ use std::sync::Mutex;
 
 use vaeljs_node_core::buffer::{Encoding, MAX_DECODE_INPUT_BYTES, decode, encode};
 use vaeljs_node_core::canonical::{
-    SUPPORTED_NODE_MODULES, is_known_bare_node_module, is_supported_node_module,
+    SUPPORTED_LITE_NODE_MODULES, SUPPORTED_NODE_MODULES, is_known_bare_node_module,
+    is_supported_lite_node_module, is_supported_node_module,
 };
 use vaeljs_node_core::child_process::{SpawnOptions, spawn_sync};
 use vaeljs_node_core::error::NodeCoreErrorCode;
@@ -298,6 +299,72 @@ fn canonical_supported_and_bare_node_modules() {
     assert!(!is_known_bare_node_module("vael:fs"));
     assert!(!is_known_bare_node_module("./fs"));
     assert!(!is_known_bare_node_module("lodash"));
+
+    assert_eq!(SUPPORTED_NODE_MODULES.len(), 39);
+    assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 27);
+    for spec in [
+        "node:diagnostics_channel",
+        "node:perf_hooks",
+        "node:tty",
+        "node:module",
+        "node:console",
+    ] {
+        assert!(is_supported_node_module(spec));
+        assert!(is_supported_lite_node_module(spec));
+    }
+    for spec in [
+        "node:net",
+        "node:tls",
+        "node:http",
+        "node:https",
+        "node:dns",
+        "node:dns/promises",
+        "node:readline",
+        "node:readline/promises",
+        "node:async_hooks",
+    ] {
+        assert!(is_supported_node_module(spec));
+        assert!(!is_supported_lite_node_module(spec));
+    }
+}
+
+#[test]
+fn tty_and_net_public_api_work() {
+    use std::net::IpAddr;
+    use vaeljs_node_core::net::{
+        DnsRecordType, build_dns_query, ip_in_range, ip_in_subnet, is_ip, is_ipv4, is_ipv6,
+        parse_dns_response,
+    };
+    use vaeljs_node_core::tty::isatty;
+
+    assert!(!isatty(-1));
+    assert!(!isatty(42));
+
+    assert_eq!(is_ip("192.0.2.1"), 4);
+    assert_eq!(is_ip("2001:db8::1"), 6);
+    assert_eq!(is_ip("192.0.2.1:80"), 0);
+    assert!(is_ipv4("127.0.0.1"));
+    assert!(is_ipv6("::1"));
+
+    let ip: IpAddr = "192.0.2.55".parse().unwrap();
+    let net: IpAddr = "192.0.2.0".parse().unwrap();
+    assert!(ip_in_subnet(ip, net, 24).unwrap());
+    assert!(!ip_in_subnet(ip, net, 27).unwrap());
+    assert!(
+        ip_in_range(
+            ip,
+            "192.0.2.50".parse().unwrap(),
+            "192.0.2.60".parse().unwrap(),
+        )
+        .unwrap()
+    );
+
+    let query = build_dns_query(0x9988, "example.org", DnsRecordType::A.as_u16()).unwrap();
+    assert!(query.len() > 16);
+    assert_eq!(
+        parse_dns_response(&query, 0x9988, 1).unwrap_err().code(),
+        NodeCoreErrorCode::InvalidInput
+    );
 }
 
 #[test]

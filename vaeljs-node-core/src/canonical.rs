@@ -31,12 +31,29 @@ pub const SUPPORTED_NODE_MODULES: &[&str] = &[
     "node:string_decoder",
     "node:querystring",
     "node:zlib",
+    "node:diagnostics_channel",
+    "node:perf_hooks",
+    "node:tty",
+    "node:module",
+    "node:console",
+    "node:net",
+    "node:tls",
+    "node:http",
+    "node:https",
+    "node:dns",
+    "node:dns/promises",
+    "node:readline",
+    "node:readline/promises",
+    "node:async_hooks",
 ];
 
 /// Canonical `node:*` module specifiers supported in the QuickJS (`vaeljs-lite`) runtime.
 ///
-/// Includes all synchronous/Web-compatible entries from [`SUPPORTED_NODE_MODULES`]
-/// except `"node:fs/promises"`, `"node:timers"`, and `"node:timers/promises"`.
+/// Includes all synchronous/Web-compatible entries from [`SUPPORTED_NODE_MODULES`],
+/// excluding async-only Tier 1 modules (`"node:fs/promises"`, `"node:timers"`,
+/// `"node:timers/promises"`) and V8-only Tier 2 modules (`"node:net"`, `"node:tls"`,
+/// `"node:http"`, `"node:https"`, `"node:dns"`, `"node:dns/promises"`,
+/// `"node:readline"`, `"node:readline/promises"`, `"node:async_hooks"`).
 pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = &[
     "node:path",
     "node:path/posix",
@@ -60,6 +77,11 @@ pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = &[
     "node:string_decoder",
     "node:querystring",
     "node:zlib",
+    "node:diagnostics_channel",
+    "node:perf_hooks",
+    "node:tty",
+    "node:module",
+    "node:console",
 ];
 
 /// Bare Node.js built-in module names (sorted for binary search).
@@ -223,18 +245,40 @@ mod tests {
     }
 
     #[test]
-    fn lite_supported_list_matches_v8_minus_async_only_modules() {
-        assert_eq!(SUPPORTED_NODE_MODULES.len(), 25);
-        assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 22);
+    fn lite_supported_list_matches_v8_minus_v8_only_modules() {
+        assert_eq!(SUPPORTED_NODE_MODULES.len(), 39);
+        assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 27);
+        let v8_only = [
+            "node:fs/promises",
+            "node:timers",
+            "node:timers/promises",
+            "node:net",
+            "node:tls",
+            "node:http",
+            "node:https",
+            "node:dns",
+            "node:dns/promises",
+            "node:readline",
+            "node:readline/promises",
+            "node:async_hooks",
+        ];
         for spec in SUPPORTED_LITE_NODE_MODULES {
             assert!(is_supported_node_module(spec));
             assert!(is_supported_lite_node_module(spec));
-            assert_ne!(*spec, "node:fs/promises");
-            assert_ne!(*spec, "node:timers");
-            assert_ne!(*spec, "node:timers/promises");
+            assert!(!v8_only.contains(spec), "{spec} must not be in Lite list");
         }
-        assert!(!is_supported_lite_node_module("node:fs/promises"));
-        assert!(!is_supported_lite_node_module("node:timers"));
-        assert!(!is_supported_lite_node_module("node:timers/promises"));
+        for spec in v8_only {
+            assert!(is_supported_node_module(spec));
+            assert!(!is_supported_lite_node_module(spec));
+        }
+        for spec in [
+            "node:diagnostics_channel",
+            "node:perf_hooks",
+            "node:tty",
+            "node:module",
+            "node:console",
+        ] {
+            assert!(is_supported_lite_node_module(spec));
+        }
     }
 }
