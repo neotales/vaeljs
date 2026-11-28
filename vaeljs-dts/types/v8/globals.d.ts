@@ -84,6 +84,8 @@ interface VaelConsole {
 interface VaelBuiltInModuleMap {
   /** Built-in `vael:age` module object. @since 0.0.0-alpha.0 */
   "vael:age": typeof import("vael:age");
+  /** Built-in `vael:ansi` module object. @since 0.0.0-alpha.2 */
+  "vael:ansi": typeof import("vael:ansi");
   /** Built-in `vael:assert` callable assertion object. @since 0.0.0-alpha.0 */
   "vael:assert": typeof import("vael:assert")["default"];
   /** Built-in `vael:chars` module object. @since 0.0.0-alpha.0 */
@@ -100,6 +102,18 @@ interface VaelBuiltInModuleMap {
   "vael:exec": typeof import("vael:exec");
   /** Built-in `vael:fetch` module object. @since 0.0.0-alpha.2 */
   "vael:fetch": typeof import("vael:fetch");
+  /** Built-in `vael:fmt` module object. @since 0.0.0-alpha.2 */
+  "vael:fmt": typeof import("vael:fmt");
+  /** Built-in `vael:fmt/bytes` module object. @since 0.0.0-alpha.2 */
+  "vael:fmt/bytes": typeof import("vael:fmt/bytes");
+  /** Built-in `vael:fmt/duration` module object. @since 0.0.0-alpha.2 */
+  "vael:fmt/duration": typeof import("vael:fmt/duration");
+  /** Built-in `vael:fmt/inspect` module object. @since 0.0.0-alpha.2 */
+  "vael:fmt/inspect": typeof import("vael:fmt/inspect");
+  /** Built-in `vael:fmt/printf` module object. @since 0.0.0-alpha.2 */
+  "vael:fmt/printf": typeof import("vael:fmt/printf");
+  /** Built-in `vael:fmt/strip-ansi-code` module object. @since 0.0.0-alpha.2 */
+  "vael:fmt/strip-ansi-code": typeof import("vael:fmt/strip-ansi-code");
   /** Built-in `vael:fs` module object. @since 0.0.0-alpha.0 */
   "vael:fs": typeof import("vael:fs");
   /** Built-in `vael:http` module object. @since 0.0.0-alpha.0 */

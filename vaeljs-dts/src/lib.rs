@@ -10,12 +10,12 @@
 //! # Profiles
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
-//!   `console.{log,debug,info,warn,error}`, 22 `vael:*` built-in modules, and
-//!   11 `node:*` compatibility modules — 33 modules total).
+//!   `console.{log,debug,info,warn,error}`, 29 `vael:*` built-in modules, and
+//!   11 `node:*` compatibility modules — 40 modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   17 `vael:*` built-in modules, and 10 `node:*` compatibility modules —
-//!   27 modules total).
+//!   24 `vael:*` built-in modules, and 10 `node:*` compatibility modules —
+//!   34 modules total).
 //!
 //! # Example
 //!
@@ -45,12 +45,12 @@ use std::path::{Component, Path, PathBuf};
 #[non_exhaustive]
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
-    /// methods, 22 `vael:*` built-ins, and 11 `node:*` compatibility modules —
-    /// 33 modules total).
+    /// methods, 29 `vael:*` built-ins, and 11 `node:*` compatibility modules —
+    /// 40 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 17 `vael:*` built-ins, and 10
-    /// `node:*` compatibility modules — 27 modules total).
+    /// `console.{log,debug,info,warn,error}`, 24 `vael:*` built-ins, and 10
+    /// `node:*` compatibility modules — 34 modules total).
     Lite,
 }
 
@@ -187,6 +187,7 @@ const LITE_GLOBALS_DTS: &str = include_str!("../types/lite/globals.d.ts");
 const LITE_INDEX_DTS: &str = include_str!("../types/lite/index.d.ts");
 
 const VAEL_AGE_DTS: &str = include_str!("../types/vael/age.d.ts");
+const VAEL_ANSI_DTS: &str = include_str!("../types/vael/ansi.d.ts");
 const VAEL_ASSERT_DTS: &str = include_str!("../types/vael/assert.d.ts");
 const VAEL_CHARS_DTS: &str = include_str!("../types/vael/chars.d.ts");
 const VAEL_CONSOLE_DTS: &str = include_str!("../types/vael/console.d.ts");
@@ -198,6 +199,12 @@ const VAEL_EXEC_DTS: &str = include_str!("../types/vael/exec.d.ts");
 const VAEL_EXEC_LITE_DTS: &str = include_str!("../types/vael/exec.lite.d.ts");
 const VAEL_FETCH_DTS: &str = include_str!("../types/vael/fetch.d.ts");
 const VAEL_FETCH_LITE_DTS: &str = include_str!("../types/vael/fetch.lite.d.ts");
+const VAEL_FMT_DTS: &str = include_str!("../types/vael/fmt.d.ts");
+const VAEL_FMT_BYTES_DTS: &str = include_str!("../types/vael/fmt/bytes.d.ts");
+const VAEL_FMT_DURATION_DTS: &str = include_str!("../types/vael/fmt/duration.d.ts");
+const VAEL_FMT_INSPECT_DTS: &str = include_str!("../types/vael/fmt/inspect.d.ts");
+const VAEL_FMT_PRINTF_DTS: &str = include_str!("../types/vael/fmt/printf.d.ts");
+const VAEL_FMT_STRIP_ANSI_CODE_DTS: &str = include_str!("../types/vael/fmt/strip-ansi-code.d.ts");
 const VAEL_FS_DTS: &str = include_str!("../types/vael/fs.d.ts");
 const VAEL_HTTP_DTS: &str = include_str!("../types/vael/http.d.ts");
 const VAEL_OS_DTS: &str = include_str!("../types/vael/os.d.ts");
@@ -243,6 +250,11 @@ const V8_FILES: &[DtsFile] = &[
         content: VAEL_AGE_DTS,
     },
     DtsFile {
+        path: "vael/ansi.d.ts",
+        specifier: Some("vael:ansi"),
+        content: VAEL_ANSI_DTS,
+    },
+    DtsFile {
         path: "vael/assert.d.ts",
         specifier: Some("vael:assert"),
         content: VAEL_ASSERT_DTS,
@@ -281,6 +293,36 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/fetch.d.ts",
         specifier: Some("vael:fetch"),
         content: VAEL_FETCH_DTS,
+    },
+    DtsFile {
+        path: "vael/fmt.d.ts",
+        specifier: Some("vael:fmt"),
+        content: VAEL_FMT_DTS,
+    },
+    DtsFile {
+        path: "vael/fmt/bytes.d.ts",
+        specifier: Some("vael:fmt/bytes"),
+        content: VAEL_FMT_BYTES_DTS,
+    },
+    DtsFile {
+        path: "vael/fmt/duration.d.ts",
+        specifier: Some("vael:fmt/duration"),
+        content: VAEL_FMT_DURATION_DTS,
+    },
+    DtsFile {
+        path: "vael/fmt/inspect.d.ts",
+        specifier: Some("vael:fmt/inspect"),
+        content: VAEL_FMT_INSPECT_DTS,
+    },
+    DtsFile {
+        path: "vael/fmt/printf.d.ts",
+        specifier: Some("vael:fmt/printf"),
+        content: VAEL_FMT_PRINTF_DTS,
+    },
+    DtsFile {
+        path: "vael/fmt/strip-ansi-code.d.ts",
+        specifier: Some("vael:fmt/strip-ansi-code"),
+        content: VAEL_FMT_STRIP_ANSI_CODE_DTS,
     },
     DtsFile {
         path: "vael/fs.d.ts",
@@ -416,6 +458,11 @@ const LITE_FILES: &[DtsFile] = &[
         content: LITE_GLOBALS_DTS,
     },
     DtsFile {
+        path: "vael/ansi.d.ts",
+        specifier: Some("vael:ansi"),
+        content: VAEL_ANSI_DTS,
+    },
+    DtsFile {
         path: "vael/assert.d.ts",
         specifier: Some("vael:assert"),
         content: VAEL_ASSERT_DTS,
@@ -444,6 +491,36 @@ const LITE_FILES: &[DtsFile] = &[
         path: "vael/fetch.d.ts",
         specifier: Some("vael:fetch"),
         content: VAEL_FETCH_LITE_DTS,
+    },
+    DtsFile {
+        path: "vael/fmt.d.ts",
+        specifier: Some("vael:fmt"),
+        content: VAEL_FMT_DTS,
+    },
+    DtsFile {
+        path: "vael/fmt/bytes.d.ts",
+        specifier: Some("vael:fmt/bytes"),
+        content: VAEL_FMT_BYTES_DTS,
+    },
+    DtsFile {
+        path: "vael/fmt/duration.d.ts",
+        specifier: Some("vael:fmt/duration"),
+        content: VAEL_FMT_DURATION_DTS,
+    },
+    DtsFile {
+        path: "vael/fmt/inspect.d.ts",
+        specifier: Some("vael:fmt/inspect"),
+        content: VAEL_FMT_INSPECT_DTS,
+    },
+    DtsFile {
+        path: "vael/fmt/printf.d.ts",
+        specifier: Some("vael:fmt/printf"),
+        content: VAEL_FMT_PRINTF_DTS,
+    },
+    DtsFile {
+        path: "vael/fmt/strip-ansi-code.d.ts",
+        specifier: Some("vael:fmt/strip-ansi-code"),
+        content: VAEL_FMT_STRIP_ANSI_CODE_DTS,
     },
     DtsFile {
         path: "vael/fs.d.ts",
@@ -559,6 +636,113 @@ const AGE_EXPORTS: ModuleExports = ModuleExports {
         "identityToRecipient",
         "encrypt",
         "decrypt",
+    ],
+    has_default: false,
+};
+
+const ANSI_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:ansi",
+    exports: &[
+        "BEL",
+        "CSI",
+        "ColorLevel",
+        "CursorShape",
+        "ESC",
+        "OSC",
+        "RESET",
+        "ST",
+        "beep",
+        "bgBlack",
+        "bgBlue",
+        "bgBrightBlack",
+        "bgBrightBlue",
+        "bgBrightCyan",
+        "bgBrightGreen",
+        "bgBrightMagenta",
+        "bgBrightRed",
+        "bgBrightWhite",
+        "bgBrightYellow",
+        "bgCyan",
+        "bgGreen",
+        "bgHex",
+        "bgMagenta",
+        "bgRed",
+        "bgRgb24",
+        "bgRgb256",
+        "bgWhite",
+        "bgYellow",
+        "black",
+        "blink",
+        "blue",
+        "bold",
+        "brightBlack",
+        "brightBlue",
+        "brightCyan",
+        "brightGreen",
+        "brightMagenta",
+        "brightRed",
+        "brightWhite",
+        "brightYellow",
+        "clearScreen",
+        "cursorBack",
+        "cursorDown",
+        "cursorForward",
+        "cursorHide",
+        "cursorHome",
+        "cursorHorizontalAbsolute",
+        "cursorMove",
+        "cursorNextLine",
+        "cursorPrevLine",
+        "cursorRestore",
+        "cursorSave",
+        "cursorShape",
+        "cursorShow",
+        "cursorTo",
+        "cursorUp",
+        "cyan",
+        "detectColorLevel",
+        "dim",
+        "disableLineWrap",
+        "enableLineWrap",
+        "enterAltScreen",
+        "eraseLine",
+        "eraseLineToEnd",
+        "eraseLineToStart",
+        "eraseLines",
+        "eraseScreen",
+        "eraseScreenToEnd",
+        "eraseScreenToStart",
+        "eraseScrollback",
+        "exitAltScreen",
+        "gray",
+        "green",
+        "hex",
+        "hidden",
+        "hyperlink",
+        "inverse",
+        "isColorEnabled",
+        "italic",
+        "magenta",
+        "overline",
+        "red",
+        "reset",
+        "rgb24",
+        "rgb256",
+        "scrollDown",
+        "scrollUp",
+        "setTitle",
+        "strikethrough",
+        "stripAnsi",
+        "style",
+        "syncOutput",
+        "syncOutputEnd",
+        "syncOutputStart",
+        "truncate",
+        "underline",
+        "visibleWidth",
+        "white",
+        "wrap",
+        "yellow",
     ],
     has_default: false,
 };
@@ -734,6 +918,60 @@ const FETCH_EXPORTS: ModuleExports = ModuleExports {
 const FETCH_LITE_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:fetch",
     exports: &["FetchError", "fetchSync", "downloadSync"],
+    has_default: false,
+};
+
+const FMT_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:fmt",
+    exports: &[
+        "echo",
+        "echof",
+        "errorf",
+        "inspect",
+        "print",
+        "printf",
+        "setNoColor",
+        "sprintf",
+        "stripAnsiCode",
+    ],
+    has_default: false,
+};
+
+const FMT_BYTES_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:fmt/bytes",
+    exports: &["format"],
+    has_default: false,
+};
+
+const FMT_DURATION_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:fmt/duration",
+    exports: &["format"],
+    has_default: false,
+};
+
+const FMT_INSPECT_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:fmt/inspect",
+    exports: &["inspect"],
+    has_default: false,
+};
+
+const FMT_PRINTF_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:fmt/printf",
+    exports: &[
+        "echo",
+        "echof",
+        "errorf",
+        "print",
+        "printf",
+        "setNoColor",
+        "sprintf",
+    ],
+    has_default: false,
+};
+
+const FMT_STRIP_ANSI_CODE_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:fmt/strip-ansi-code",
+    exports: &["stripAnsiCode"],
     has_default: false,
 };
 
@@ -1095,6 +1333,7 @@ const NODE_URL_EXPORTS: ModuleExports = ModuleExports {
 
 const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     AGE_EXPORTS,
+    ANSI_EXPORTS,
     ASSERT_EXPORTS,
     CHARS_EXPORTS,
     CONSOLE_EXPORTS,
@@ -1103,6 +1342,12 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     DB_EXPORTS,
     EXEC_EXPORTS,
     FETCH_EXPORTS,
+    FMT_EXPORTS,
+    FMT_BYTES_EXPORTS,
+    FMT_DURATION_EXPORTS,
+    FMT_INSPECT_EXPORTS,
+    FMT_PRINTF_EXPORTS,
+    FMT_STRIP_ANSI_CODE_EXPORTS,
     FS_EXPORTS,
     HTTP_EXPORTS,
     OS_EXPORTS,
@@ -1130,12 +1375,19 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
 ];
 
 const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
+    ANSI_EXPORTS,
     ASSERT_EXPORTS,
     CHARS_EXPORTS,
     CONSOLE_EXPORTS,
     CRYPTO_LITE_EXPORTS,
     EXEC_LITE_EXPORTS,
     FETCH_LITE_EXPORTS,
+    FMT_EXPORTS,
+    FMT_BYTES_EXPORTS,
+    FMT_DURATION_EXPORTS,
+    FMT_INSPECT_EXPORTS,
+    FMT_PRINTF_EXPORTS,
+    FMT_STRIP_ANSI_CODE_EXPORTS,
     FS_EXPORTS,
     OS_EXPORTS,
     PATH_EXPORTS,
