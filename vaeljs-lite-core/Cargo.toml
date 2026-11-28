@@ -24,10 +24,14 @@ readme = "README.md"
 # unify across the dependency graph: a feature is present whenever any
 # dependent enables it. Selection is compile-time surface selection, not a
 # sandbox.
-default = ["vael-ansi", "vael-assert", "vael-chars", "vael-console", "vael-crypto", "vael-exec", "vael-fetch", "vael-fmt", "vael-fs", "vael-os", "vael-path", "vael-slices", "vael-ssh", "vael-strings", "vael-template", "vael-test", "vael-uuid", "node-compat", "typescript", "remote", "npm"]
+default = ["vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-console", "vael-crypto", "vael-exec", "vael-fetch", "vael-fmt", "vael-fs", "vael-os", "vael-path", "vael-slices", "vael-ssh", "vael-strings", "vael-template", "vael-test", "vael-uuid", "node-compat", "typescript", "remote", "npm"]
 # The shared `ansi` (`vael:ansi`) terminal ANSI escape codes, styling, and color
 # detection module. Enables `vaeljs-builtins/ansi`.
 vael-ansi = ["dep:vaeljs-builtins", "vaeljs-builtins/ansi"]
+# The shared `archive` (`vael:archive`) hardened synchronous archive module
+# (`tar`, `tar.gz`, `tar.zst`, `zip`) backed by `vaeljs-archive-core` (zero
+# Tokio/hyper/`tar` crate). `--no-default-features` keeps it out.
+vael-archive = ["dep:vaeljs-archive-core"]
 # The shared `assert` module and its Promise observation host hooks. This
 # enables the optional `vaeljs-builtins` dependency and its `assert` module.
 vael-assert = ["dep:vaeljs-builtins", "vaeljs-builtins/assert"]
@@ -60,9 +64,10 @@ vael-fmt = ["dep:vaeljs-builtins", "vaeljs-builtins/fmt"]
 # optional `vaeljs-fs-core` dependency (and its fallible `getrandom` dependency);
 # `--no-default-features` keeps all of them out.
 vael-fs = ["dep:vaeljs-fs-core"]
-# The shared `os` Rust constants (`platform`, `arch`), native registry object,
-# native module declaration, and introspection list entry.
-vael-os = ["dep:vaeljs-builtins", "vaeljs-builtins/os"]
+# The shared `os` (`vael:os`, `vael:os/dirs`) build constants, host release
+# metadata, XDG base dirs, and .NET SpecialFolder bindings backed by
+# `vaeljs-builtins/os` and `vaeljs-os-core`.
+vael-os = ["dep:vaeljs-builtins", "vaeljs-builtins/os", "dep:vaeljs-os-core"]
 # The shared `path` (`vael:path`) lexical path implementation, host cwd helper,
 # and ESM wrapper. Enables `vaeljs-builtins/path`.
 vael-path = ["dep:vaeljs-builtins", "vaeljs-builtins/path"]
@@ -114,6 +119,7 @@ test-support = ["vaeljs-remote?/test-support"]
 
 [dependencies]
 # The shared `vael:chars` Rust logic is enabled by the `vael-chars` feature.
+vaeljs-archive-core = { workspace = true, optional = true }
 vaeljs-builtins = { workspace = true, optional = true }
 vaeljs-crypto-core = { workspace = true, optional = true }
 vaeljs-exec-core = { workspace = true, optional = true }
@@ -123,6 +129,7 @@ vaeljs-manifest = { workspace = true, optional = true }
 vaeljs-module-policy = { version = "0.0.0-alpha.1", path = "../vaeljs-module-policy" }
 vaeljs-node-core = { workspace = true, optional = true }
 vaeljs-npm = { workspace = true, optional = true }
+vaeljs-os-core = { workspace = true, optional = true }
 vaeljs-remote = { workspace = true, optional = true }
 vaeljs-ssh-core = { workspace = true, optional = true }
 vaeljs-template-core = { workspace = true, optional = true }

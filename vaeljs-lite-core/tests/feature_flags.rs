@@ -17,6 +17,9 @@ fn expected_list() -> String {
     if cfg!(feature = "vael-ansi") {
         entries.push(r#""vael:ansi""#);
     }
+    if cfg!(feature = "vael-archive") {
+        entries.push(r#""vael:archive""#);
+    }
     if cfg!(feature = "vael-assert") {
         entries.push(r#""vael:assert""#);
     }
@@ -45,9 +48,11 @@ fn expected_list() -> String {
     }
     if cfg!(feature = "vael-fs") {
         entries.push(r#""vael:fs""#);
+        entries.push(r#""vael:fs/acl""#);
     }
     if cfg!(feature = "vael-os") {
         entries.push(r#""vael:os""#);
+        entries.push(r#""vael:os/dirs""#);
     }
     if cfg!(feature = "vael-path") {
         entries.push(r#""vael:path""#);
@@ -306,25 +311,80 @@ if (imported) throw new Error("vael:test was importable while disabled");
 fn os_is_present_when_its_feature_is_enabled() {
     run(r#"
 const list = Vael.getBuiltInModulesList();
-if (!list.includes("vael:os")) {
-    throw new Error(`os is missing from the list: ${JSON.stringify(list)}`);
+for (const spec of ["vael:os", "vael:os/dirs"]) {
+    if (!list.includes(spec)) {
+        throw new Error(`${spec} is missing from the list: ${JSON.stringify(list)}`);
+    }
 }
-if (list.includes("os")) {
-    throw new Error(`a bare os name is listed: ${JSON.stringify(list)}`);
+for (const bare of ["os", "os/dirs"]) {
+    if (list.includes(bare) || Vael.getBuiltInModule(bare) !== undefined) {
+        throw new Error(`bare ${bare} leaked into list/registry`);
+    }
 }
 const registry = Vael.getBuiltInModule("vael:os");
 if (registry === undefined || typeof registry !== "object" || !Object.isFrozen(registry)) {
     throw new Error("the os registry object is missing or unfrozen");
 }
-if (Vael.getBuiltInModule("os") !== undefined) {
-    throw new Error("the registry accepted a bare os name");
-}
 const namespace = await import("vael:os");
 if (namespace === registry) {
     throw new Error("the ES module namespace must be distinct from the registry object");
 }
-if (namespace.platform !== registry.platform || namespace.arch !== registry.arch) {
+if ("default" in namespace) {
+    throw new Error("vael:os must not have a default export");
+}
+const expectedOs = ["arch", "platform", "release"];
+if (JSON.stringify(Object.keys(namespace).sort()) !== JSON.stringify(expectedOs)) {
+    throw new Error(`unexpected vael:os keys: ${JSON.stringify(Object.keys(namespace).sort())}`);
+}
+if (JSON.stringify(Object.keys(registry).sort()) !== JSON.stringify(expectedOs)) {
+    throw new Error(`unexpected vael:os registry keys: ${JSON.stringify(Object.keys(registry).sort())}`);
+}
+if (
+    namespace.platform !== registry.platform ||
+    namespace.arch !== registry.arch ||
+    namespace.release !== registry.release
+) {
     throw new Error("the namespace exports do not match the registry");
+}
+const rel = namespace.release();
+if (!Object.isFrozen(rel) || typeof rel.id !== "string" || typeof rel.variant !== "string") {
+    throw new Error("vael:os.release() returned unexpected object");
+}
+
+const dirsReg = Vael.getBuiltInModule("vael:os/dirs");
+if (dirsReg === undefined || typeof dirsReg !== "object" || !Object.isFrozen(dirsReg)) {
+    throw new Error("the os/dirs registry object is missing or unfrozen");
+}
+const dirsNs = await import("vael:os/dirs");
+if (dirsNs === dirsReg || "default" in dirsNs) {
+    throw new Error("vael:os/dirs namespace contract mismatch");
+}
+const expectedDirs = [
+    "cacheDir",
+    "configDir",
+    "dataDir",
+    "desktopDir",
+    "documentsDir",
+    "downloadsDir",
+    "homeDir",
+    "localDataDir",
+    "picturesDir",
+    "runtimeDir",
+    "specialFolder",
+    "stateDir",
+    "tempDir",
+    "xdgDirs",
+];
+if (JSON.stringify(Object.keys(dirsNs).sort()) !== JSON.stringify(expectedDirs)) {
+    throw new Error(`unexpected vael:os/dirs keys: ${JSON.stringify(Object.keys(dirsNs).sort())}`);
+}
+if (JSON.stringify(Object.keys(dirsReg).sort()) !== JSON.stringify(expectedDirs)) {
+    throw new Error(`unexpected vael:os/dirs registry keys: ${JSON.stringify(Object.keys(dirsReg).sort())}`);
+}
+for (const name of expectedDirs) {
+    if (dirsNs[name] !== dirsReg[name]) {
+        throw new Error(`vael:os/dirs.${name} namespace/registry identity mismatch`);
+    }
 }
 "#)
     .expect("os feature");
@@ -335,23 +395,24 @@ if (namespace.platform !== registry.platform || namespace.arch !== registry.arch
 fn os_is_absent_when_its_feature_is_disabled() {
     run(r#"
 const list = Vael.getBuiltInModulesList();
-if (list.includes("vael:os") || list.includes("os")) {
-    throw new Error(`os is still listed: ${JSON.stringify(list)}`);
+for (const spec of ["vael:os", "vael:os/dirs", "os", "os/dirs"]) {
+    if (list.includes(spec)) {
+        throw new Error(`${spec} is still listed: ${JSON.stringify(list)}`);
+    }
+    if (Vael.getBuiltInModule(spec) !== undefined) {
+        throw new Error(`${spec} registry object is still present`);
+    }
 }
-if (Vael.getBuiltInModule("vael:os") !== undefined) {
-    throw new Error("the canonical os registry object is still present");
+for (const spec of ["vael:os", "vael:os/dirs"]) {
+    let imported = false;
+    try {
+        await import(spec);
+        imported = true;
+    } catch {
+        // Expected: the loader has no os entry.
+    }
+    if (imported) throw new Error(`${spec} was importable while disabled`);
 }
-if (Vael.getBuiltInModule("os") !== undefined) {
-    throw new Error("a bare os name returned a module");
-}
-let imported = false;
-try {
-    await import("vael:os");
-    imported = true;
-} catch {
-    // Expected: the loader has no os entry.
-}
-if (imported) throw new Error("vael:os was importable while disabled");
 "#)
     .expect("os absent");
 }
@@ -361,18 +422,19 @@ if (imported) throw new Error("vael:os was importable while disabled");
 fn fs_is_present_when_its_feature_is_enabled() {
     run(r#"
 const list = Vael.getBuiltInModulesList();
-if (!list.includes("vael:fs")) {
-    throw new Error(`fs is missing from the list: ${JSON.stringify(list)}`);
+for (const spec of ["vael:fs", "vael:fs/acl"]) {
+    if (!list.includes(spec)) {
+        throw new Error(`${spec} is missing from the list: ${JSON.stringify(list)}`);
+    }
 }
-if (list.includes("fs")) {
-    throw new Error(`a bare fs name is listed: ${JSON.stringify(list)}`);
+for (const bare of ["fs", "fs/acl"]) {
+    if (list.includes(bare) || Vael.getBuiltInModule(bare) !== undefined) {
+        throw new Error(`bare ${bare} leaked into list/registry`);
+    }
 }
 const registry = Vael.getBuiltInModule("vael:fs");
 if (registry === undefined || typeof registry !== "object" || !Object.isFrozen(registry)) {
     throw new Error("the fs registry object is missing or unfrozen");
-}
-if (Vael.getBuiltInModule("fs") !== undefined) {
-    throw new Error("the registry accepted a bare fs name");
 }
 const namespace = await import("vael:fs");
 if (namespace === registry) {
@@ -380,6 +442,38 @@ if (namespace === registry) {
 }
 if (namespace.readFile !== registry.readFile || namespace.exists !== registry.exists) {
     throw new Error("the namespace exports do not match the registry");
+}
+
+const aclReg = Vael.getBuiltInModule("vael:fs/acl");
+if (aclReg === undefined || typeof aclReg !== "object" || !Object.isFrozen(aclReg)) {
+    throw new Error("the fs/acl registry object is missing or unfrozen");
+}
+const aclNs = await import("vael:fs/acl");
+if (aclNs === aclReg || "default" in aclNs) {
+    throw new Error("vael:fs/acl namespace contract mismatch");
+}
+const expectedAcl = [
+    "AclError",
+    "capabilities",
+    "getAclSync",
+    "getModeSync",
+    "getXattrSync",
+    "listXattrsSync",
+    "removeXattrSync",
+    "setAclSync",
+    "setModeSync",
+    "setXattrSync",
+];
+if (JSON.stringify(Object.keys(aclNs).sort()) !== JSON.stringify(expectedAcl)) {
+    throw new Error(`unexpected vael:fs/acl keys: ${JSON.stringify(Object.keys(aclNs).sort())}`);
+}
+if (JSON.stringify(Object.keys(aclReg).sort()) !== JSON.stringify(expectedAcl)) {
+    throw new Error(`unexpected vael:fs/acl registry keys: ${JSON.stringify(Object.keys(aclReg).sort())}`);
+}
+for (const name of expectedAcl) {
+    if (aclNs[name] !== aclReg[name]) {
+        throw new Error(`vael:fs/acl.${name} namespace/registry identity mismatch`);
+    }
 }
 "#)
     .expect("fs feature");
@@ -390,23 +484,24 @@ if (namespace.readFile !== registry.readFile || namespace.exists !== registry.ex
 fn fs_is_absent_when_its_feature_is_disabled() {
     run(r#"
 const list = Vael.getBuiltInModulesList();
-if (list.includes("vael:fs") || list.includes("fs")) {
-    throw new Error(`fs is still listed: ${JSON.stringify(list)}`);
+for (const spec of ["vael:fs", "vael:fs/acl", "fs", "fs/acl"]) {
+    if (list.includes(spec)) {
+        throw new Error(`${spec} is still listed: ${JSON.stringify(list)}`);
+    }
+    if (Vael.getBuiltInModule(spec) !== undefined) {
+        throw new Error(`${spec} registry object is still present`);
+    }
 }
-if (Vael.getBuiltInModule("vael:fs") !== undefined) {
-    throw new Error("the canonical fs registry object is still present");
+for (const spec of ["vael:fs", "vael:fs/acl"]) {
+    let imported = false;
+    try {
+        await import(spec);
+        imported = true;
+    } catch {
+        // Expected: the loader has no fs entry.
+    }
+    if (imported) throw new Error(`${spec} was importable while disabled`);
 }
-if (Vael.getBuiltInModule("fs") !== undefined) {
-    throw new Error("a bare fs name returned a module");
-}
-let imported = false;
-try {
-    await import("vael:fs");
-    imported = true;
-} catch {
-    // Expected: the loader has no fs entry.
-}
-if (imported) throw new Error("vael:fs was importable while disabled");
 "#)
     .expect("fs absent");
 }
@@ -622,6 +717,11 @@ if (namespace === registry) {
 const expected = [
     "bcryptHash",
     "bcryptVerify",
+    "blake2b",
+    "blake2s",
+    "blake3",
+    "blake3DeriveKey",
+    "blake3Keyed",
     "createDecryptor",
     "createEncryptor",
     "createHash",
@@ -1206,4 +1306,79 @@ for (const spec of specs) {
 }
 "#)
     .expect("fmt absent");
+}
+
+#[test]
+#[cfg(feature = "vael-archive")]
+fn archive_is_present_when_its_feature_is_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (!list.includes("vael:archive") || list.includes("archive")) {
+    throw new Error(`unexpected archive list entries: ${JSON.stringify(list)}`);
+}
+const registry = Vael.getBuiltInModule("vael:archive");
+if (!registry || typeof registry !== "object" || !Object.isFrozen(registry)) {
+    throw new Error("the archive registry object is missing or unfrozen");
+}
+if (Vael.getBuiltInModule("archive") !== undefined) {
+    throw new Error("the registry accepted a bare archive name");
+}
+const namespace = await import("vael:archive");
+if (namespace === registry || "default" in namespace) {
+    throw new Error("vael:archive namespace contract mismatch");
+}
+const expected = [
+    "ArchiveError",
+    "createSync",
+    "detectFormat",
+    "extractSync",
+    "listSync",
+    "packBytesSync",
+    "readEntrySync",
+    "unpackBytesSync",
+];
+if (JSON.stringify(Object.keys(registry).sort()) !== JSON.stringify(expected)) {
+    throw new Error(`unexpected archive registry keys: ${JSON.stringify(Object.keys(registry).sort())}`);
+}
+if (JSON.stringify(Object.keys(namespace).sort()) !== JSON.stringify(expected)) {
+    throw new Error(`unexpected archive namespace keys: ${JSON.stringify(Object.keys(namespace).sort())}`);
+}
+for (const name of expected) {
+    if (namespace[name] !== registry[name]) {
+        throw new Error(`vael:archive.${name} namespace/registry identity mismatch`);
+    }
+}
+const packed = namespace.packBytesSync(
+    [{ path: "hello.txt", data: "hello archive" }],
+    { format: "tar.gz" },
+);
+const unpacked = namespace.unpackBytesSync(packed);
+if (unpacked.length !== 1 || unpacked[0].path !== "hello.txt") {
+    throw new Error("vael:archive roundtrip failed in solo feature test");
+}
+"#)
+    .expect("archive feature");
+}
+
+#[test]
+#[cfg(not(feature = "vael-archive"))]
+fn archive_is_absent_when_its_feature_is_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (list.includes("vael:archive") || list.includes("archive")) {
+    throw new Error(`archive is still listed: ${JSON.stringify(list)}`);
+}
+if (Vael.getBuiltInModule("vael:archive") !== undefined || Vael.getBuiltInModule("archive") !== undefined) {
+    throw new Error("archive registry entry is still present");
+}
+let imported = false;
+try {
+    await import("vael:archive");
+    imported = true;
+} catch {
+    // Expected: the loader has no archive entry.
+}
+if (imported) throw new Error("vael:archive was importable while disabled");
+"#)
+    .expect("archive absent");
 }
