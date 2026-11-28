@@ -31,6 +31,7 @@ const VAEL_AND_GLOBAL_FORBIDDEN: &[&str] = &[
 
 const V8_SPECIFIERS: &[&str] = &[
     "vael:age",
+    "vael:ansi",
     "vael:assert",
     "vael:chars",
     "vael:console",
@@ -39,6 +40,12 @@ const V8_SPECIFIERS: &[&str] = &[
     "vael:db",
     "vael:exec",
     "vael:fetch",
+    "vael:fmt",
+    "vael:fmt/bytes",
+    "vael:fmt/duration",
+    "vael:fmt/inspect",
+    "vael:fmt/printf",
+    "vael:fmt/strip-ansi-code",
     "vael:fs",
     "vael:http",
     "vael:os",
@@ -66,12 +73,19 @@ const V8_SPECIFIERS: &[&str] = &[
 ];
 
 const LITE_SPECIFIERS: &[&str] = &[
+    "vael:ansi",
     "vael:assert",
     "vael:chars",
     "vael:console",
     "vael:crypto",
     "vael:exec",
     "vael:fetch",
+    "vael:fmt",
+    "vael:fmt/bytes",
+    "vael:fmt/duration",
+    "vael:fmt/inspect",
+    "vael:fmt/printf",
+    "vael:fmt/strip-ansi-code",
     "vael:fs",
     "vael:os",
     "vael:path",

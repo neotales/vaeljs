@@ -1,8 +1,12 @@
 #![cfg(all(
+    feature = "vael-ansi",
     feature = "vael-assert",
     feature = "vael-chars",
     feature = "vael-console",
     feature = "vael-crypto",
+    feature = "vael-exec",
+    feature = "vael-fetch",
+    feature = "vael-fmt",
     feature = "vael-fs",
     feature = "vael-os",
     feature = "vael-path",

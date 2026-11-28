@@ -72,12 +72,16 @@ pub struct BuiltinModule {
     pub backend: Backend,
 }
 
+#[cfg(feature = "ansi")]
+pub mod ansi;
 #[cfg(feature = "assert")]
 pub mod assert;
 #[cfg(feature = "chars")]
 pub mod chars;
 #[cfg(feature = "console")]
 pub mod console;
+#[cfg(feature = "fmt")]
+pub mod fmt;
 #[cfg(feature = "os")]
 pub mod os;
 #[cfg(feature = "path")]
@@ -93,12 +97,26 @@ pub mod uuid;
 
 /// Every shared module this build selected, in registration order.
 pub static MODULES: &[BuiltinModule] = &[
+    #[cfg(feature = "ansi")]
+    ansi::MODULE,
     #[cfg(feature = "assert")]
     assert::MODULE,
     #[cfg(feature = "chars")]
     chars::MODULE,
     #[cfg(feature = "console")]
     console::MODULE,
+    #[cfg(feature = "fmt")]
+    fmt::MODULE,
+    #[cfg(feature = "fmt")]
+    fmt::PRINTF_MODULE,
+    #[cfg(feature = "fmt")]
+    fmt::INSPECT_MODULE,
+    #[cfg(feature = "fmt")]
+    fmt::STRIP_ANSI_CODE_MODULE,
+    #[cfg(feature = "fmt")]
+    fmt::BYTES_MODULE,
+    #[cfg(feature = "fmt")]
+    fmt::DURATION_MODULE,
     #[cfg(feature = "os")]
     os::MODULE,
     #[cfg(feature = "path")]
@@ -134,6 +152,24 @@ mod tests {
 
     #[test]
     fn the_registry_is_canonical_and_exact() {
+        #[cfg(feature = "ansi")]
+        {
+            assert_eq!(
+                module("vael:ansi").map(|builtin| builtin.specifier),
+                Some("vael:ansi")
+            );
+            assert!(module("ansi").is_none());
+            assert!(module("VAEL:ansi").is_none());
+            assert!(module("vael:ansi?x").is_none());
+            assert!(module("vael:ansi#x").is_none());
+            assert_eq!(ansi::MODULE.specifier, "vael:ansi");
+            assert_eq!(ansi::MODULE.backend, Backend::Ecmascript);
+        }
+        #[cfg(not(feature = "ansi"))]
+        {
+            assert!(module("vael:ansi").is_none());
+        }
+
         #[cfg(feature = "assert")]
         {
             assert_eq!(
@@ -186,6 +222,57 @@ mod tests {
         #[cfg(not(feature = "console"))]
         {
             assert!(module("vael:console").is_none());
+        }
+
+        #[cfg(feature = "fmt")]
+        {
+            for specifier in [
+                "vael:fmt",
+                "vael:fmt/printf",
+                "vael:fmt/inspect",
+                "vael:fmt/strip-ansi-code",
+                "vael:fmt/bytes",
+                "vael:fmt/duration",
+            ] {
+                assert_eq!(
+                    module(specifier).map(|builtin| builtin.specifier),
+                    Some(specifier)
+                );
+            }
+            for invalid in [
+                "fmt",
+                "fmt/printf",
+                "VAEL:fmt",
+                "vael:fmt?x",
+                "vael:fmt#x",
+                "vael:fmt/unknown",
+            ] {
+                assert!(module(invalid).is_none(), "{invalid}");
+            }
+            assert_eq!(fmt::MODULE.specifier, "vael:fmt");
+            assert_eq!(fmt::MODULE.backend, Backend::Ecmascript);
+            assert_eq!(fmt::PRINTF_MODULE.specifier, "vael:fmt/printf");
+            assert_eq!(fmt::PRINTF_MODULE.backend, Backend::Ecmascript);
+            assert_eq!(fmt::INSPECT_MODULE.specifier, "vael:fmt/inspect");
+            assert_eq!(fmt::INSPECT_MODULE.backend, Backend::Ecmascript);
+            assert_eq!(
+                fmt::STRIP_ANSI_CODE_MODULE.specifier,
+                "vael:fmt/strip-ansi-code"
+            );
+            assert_eq!(fmt::STRIP_ANSI_CODE_MODULE.backend, Backend::Ecmascript);
+            assert_eq!(fmt::BYTES_MODULE.specifier, "vael:fmt/bytes");
+            assert_eq!(fmt::BYTES_MODULE.backend, Backend::Ecmascript);
+            assert_eq!(fmt::DURATION_MODULE.specifier, "vael:fmt/duration");
+            assert_eq!(fmt::DURATION_MODULE.backend, Backend::Ecmascript);
+        }
+        #[cfg(not(feature = "fmt"))]
+        {
+            assert!(module("vael:fmt").is_none());
+            assert!(module("vael:fmt/printf").is_none());
+            assert!(module("vael:fmt/inspect").is_none());
+            assert!(module("vael:fmt/strip-ansi-code").is_none());
+            assert!(module("vael:fmt/bytes").is_none());
+            assert!(module("vael:fmt/duration").is_none());
         }
 
         #[cfg(feature = "os")]
@@ -311,9 +398,11 @@ mod tests {
         }
 
         #[cfg(not(any(
+            feature = "ansi",
             feature = "assert",
             feature = "chars",
             feature = "console",
+            feature = "fmt",
             feature = "os",
             feature = "path",
             feature = "slices",
@@ -334,7 +423,18 @@ mod tests {
                 | "vael:uuid/v7" => {
                     assert_eq!(builtin.backend, Backend::Rust)
                 }
-                "vael:assert" | "vael:console" | "vael:path" | "vael:slices" | "vael:test" => {
+                "vael:ansi"
+                | "vael:assert"
+                | "vael:console"
+                | "vael:fmt"
+                | "vael:fmt/printf"
+                | "vael:fmt/inspect"
+                | "vael:fmt/strip-ansi-code"
+                | "vael:fmt/bytes"
+                | "vael:fmt/duration"
+                | "vael:path"
+                | "vael:slices"
+                | "vael:test" => {
                     assert_eq!(builtin.backend, Backend::Ecmascript)
                 }
                 other => panic!("unexpected built-in module: {other}"),

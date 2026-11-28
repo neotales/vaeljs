@@ -747,6 +747,12 @@ impl Runtime {
         ];
         #[cfg(feature = "vael-db")]
         extensions.push(vaeljs_db::init());
+        #[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]
+        extensions.push(crate::ansi_fmt::vaeljs_ansi_fmt_env::init());
+        #[cfg(feature = "vael-ansi")]
+        extensions.push(crate::ansi_fmt::vaeljs_ansi::init());
+        #[cfg(feature = "vael-fmt")]
+        extensions.push(crate::ansi_fmt::vaeljs_fmt::init());
         #[cfg(feature = "vael-exec")]
         extensions.push(crate::exec::vaeljs_exec::init());
         #[cfg(feature = "vael-fetch")]
@@ -1086,13 +1092,19 @@ fn handle_run_result(
 impl Drop for Runtime {
     /// Stops the isolate and then the driver without blocking.
     ///
-    /// The isolate goes first, so it unregisters itself and V8 cannot post new
-    /// delayed tasks while the drivers are stopping. Dropping a Tokio runtime
-    /// waits for its worker threads, and Tokio panics when that happens inside an
+    /// The isolate goes first while `driver` is entered, so any pending futures
+    /// or resources (such as `vael:db` / `sqlx` pool connections) that spawn
+    /// cleanup work on drop see a live Tokio context. Entering `driver` also
+    /// ensures the isolate unregisters before either runtime stops so V8 cannot
+    /// post new delayed tasks during teardown. Dropping a Tokio runtime waits
+    /// for its worker threads, and Tokio panics when that happens inside an
     /// asynchronous context; a `Runtime` may be dropped from one, so both
     /// runtimes are shut down in the background instead.
     fn drop(&mut self) {
-        drop(self.js.take());
+        {
+            let _guard = self.driver.as_ref().map(tokio::runtime::Runtime::enter);
+            drop(self.js.take());
+        }
         if let Some(ops) = self.ops.take() {
             ops.shutdown_background();
         }

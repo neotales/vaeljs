@@ -53,12 +53,16 @@
 //!   stdout/stderr (when `vael-console` is enabled; minimal `log`/`error` when
 //!   opted out).
 //! * A minimal `Vael` global reports `engine` `"vael-lite"`. With the default
-//!   `vael-assert`, `vael-chars`, `vael-console`, `vael-crypto`, `vael-fs`, `vael-os`,
-//!   `vael-path`, `vael-slices`, `vael-ssh`, `vael-strings`, `vael-test`, and
+//!   `vael-ansi`, `vael-assert`, `vael-chars`, `vael-console`, `vael-crypto`,
+//!   `vael-exec`, `vael-fetch`, `vael-fmt`, `vael-fs`, `vael-os`, `vael-path`,
+//!   `vael-slices`, `vael-ssh`, `vael-strings`, `vael-template`, `vael-test`, and
 //!   `vael-uuid` features the registry contains the canonical shared modules
-//!   `vael:assert`, `vael:chars`, `vael:console`, `vael:crypto`, `vael:fs`, `vael:os`,
-//!   `vael:path`, `vael:slices`, `vael:ssh`, `vael:strings`, `vael:test`, `vael:uuid`,
-//!   `vael:uuid/v4`, and `vael:uuid/v7`.
+//!   `vael:ansi`, `vael:assert`, `vael:chars`, `vael:console`, `vael:crypto`,
+//!   `vael:exec`, `vael:fetch`, `vael:fmt`, `vael:fmt/bytes`,
+//!   `vael:fmt/duration`, `vael:fmt/inspect`, `vael:fmt/printf`,
+//!   `vael:fmt/strip-ansi-code`, `vael:fs`, `vael:os`, `vael:path`,
+//!   `vael:slices`, `vael:ssh`, `vael:strings`, `vael:template`, `vael:test`,
+//!   `vael:uuid`, `vael:uuid/v4`, and `vael:uuid/v7`.
 //!   `Vael.getBuiltInModulesList()` returns one frozen array of canonical
 //!   specifiers, and `Vael.getBuiltInModule(specifier)` returns the cached
 //!   registry object (frozen for every module except `vael:console`, which is
@@ -69,9 +73,9 @@
 //!   `TypeError`. With `default-features = false` the registry and list are
 //!   empty and no module source is compiled in. The implementations come from
 //!   `vaeljs-builtins` (`chars`, `os`, `strings`, and `uuid` bound as native
-//!   QuickJS modules; `assert`, `console`, `path`, `slices`, and `test`
-//!   evaluated from the shared ECMAScript factories with native QuickJS host
-//!   hooks), `vaeljs-crypto-core`
+//!   QuickJS modules; `ansi`, `assert`, `console`, `fmt`, `path`, `slices`,
+//!   and `test` evaluated from the shared ECMAScript factories with native
+//!   QuickJS host hooks), `vaeljs-crypto-core`
 //!   (`crypto` synchronous exports bound as a native QuickJS module),
 //!   `vaeljs-fs-core` (`fs` bound as a native QuickJS module), and
 //!   `vaeljs-ssh-core` (`ssh` bound as a native QuickJS module).
@@ -90,12 +94,16 @@
 //!   an external event fails with an error instead of hanging, and
 //!   `test(..., { timeout })` is rejected explicitly.
 //! * **Most V8-only async/platform `vael:` modules are absent.** With their
-//!   features enabled this crate implements the shared `vael:assert`, `vael:chars`,
-//!   `vael:console`, `vael:crypto` (13 synchronous exports only), `vael:fs`,
-//!   `vael:os`, `vael:path`, `vael:slices`, `vael:ssh`, `vael:strings`, `vael:test`,
-//!   `vael:uuid`, `vael:uuid/v4`, and `vael:uuid/v7` modules only. Other V8
-//!   modules (`vael:age`, `vael:cron`, `vael:stdio`, and `*Async` crypto helpers)
-//!   are not importable here, and the `Vael` list does not claim them.
+//!   features enabled this crate implements the shared `vael:ansi`, `vael:assert`,
+//!   `vael:chars`, `vael:console`, `vael:crypto` (13 synchronous exports only),
+//!   `vael:exec` (synchronous exports only), `vael:fetch` (synchronous exports
+//!   only), `vael:fmt`, `vael:fmt/bytes`, `vael:fmt/duration`, `vael:fmt/inspect`,
+//!   `vael:fmt/printf`, `vael:fmt/strip-ansi-code`, `vael:fs`, `vael:os`,
+//!   `vael:path`, `vael:slices`, `vael:ssh`, `vael:strings`, `vael:template`,
+//!   `vael:test`, `vael:uuid`, `vael:uuid/v4`, and `vael:uuid/v7` modules only.
+//!   Other V8 modules (`vael:age`, `vael:cron`, `vael:stdio`, and `*Async`
+//!   crypto helpers) are not importable here, and the `Vael` list does not
+//!   claim them.
 //! * **No sandbox.** Permissions, host capabilities, and isolation are not
 //!   implemented.
 //!

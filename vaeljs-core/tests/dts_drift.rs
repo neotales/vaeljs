@@ -1,6 +1,10 @@
 #![cfg(all(
+    feature = "vael-ansi",
     feature = "vael-chars",
     feature = "vael-db",
+    feature = "vael-exec",
+    feature = "vael-fetch",
+    feature = "vael-fmt",
     feature = "vael-http",
     feature = "vael-slices",
     feature = "vael-strings",

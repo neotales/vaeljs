@@ -537,3 +537,144 @@ if (imported) throw new Error("vael:exec was importable while disabled");
 "#)
     .expect("exec absent");
 }
+
+#[test]
+#[cfg(feature = "vael-ansi")]
+fn ansi_is_present_when_its_feature_is_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (!list.includes("vael:ansi")) {
+    throw new Error(`ansi is missing from the list: ${JSON.stringify(list)}`);
+}
+if (list.includes("ansi")) {
+    throw new Error(`a bare ansi name is listed: ${JSON.stringify(list)}`);
+}
+const registry = Vael.getBuiltInModule("vael:ansi");
+if (registry === undefined || typeof registry !== "object" || !Object.isFrozen(registry)) {
+    throw new Error("the ansi registry object is missing or unfrozen");
+}
+if (Vael.getBuiltInModule("ansi") !== undefined) {
+    throw new Error("the registry accepted a bare ansi name");
+}
+const namespace = await import("vael:ansi");
+if (namespace === registry) {
+    throw new Error("the ES module namespace must be distinct from the registry object");
+}
+if (namespace.red !== registry.red || namespace.detectColorLevel !== registry.detectColorLevel) {
+    throw new Error("the namespace export is not the registry function");
+}
+if (namespace.stripAnsi(namespace.red("ok")) !== "ok") {
+    throw new Error("vael:ansi stripAnsi/red round-trip failed");
+}
+"#)
+    .expect("ansi feature");
+}
+
+#[test]
+#[cfg(not(feature = "vael-ansi"))]
+fn ansi_is_absent_when_its_feature_is_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (list.includes("vael:ansi") || list.includes("ansi")) {
+    throw new Error(`ansi is still listed: ${JSON.stringify(list)}`);
+}
+if (Vael.getBuiltInModule("vael:ansi") !== undefined) {
+    throw new Error("the canonical ansi registry object is still present");
+}
+if (Vael.getBuiltInModule("ansi") !== undefined) {
+    throw new Error("a bare ansi name returned a module");
+}
+let imported = false;
+try {
+    await import("vael:ansi");
+    imported = true;
+} catch {
+    // Expected: the loader has no ansi entry.
+}
+if (imported) throw new Error("vael:ansi was importable while disabled");
+"#)
+    .expect("ansi absent");
+}
+
+#[test]
+#[cfg(feature = "vael-fmt")]
+fn fmt_is_present_when_its_feature_is_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+const specs = [
+    "vael:fmt",
+    "vael:fmt/bytes",
+    "vael:fmt/duration",
+    "vael:fmt/inspect",
+    "vael:fmt/printf",
+    "vael:fmt/strip-ansi-code",
+];
+for (const spec of specs) {
+    if (!list.includes(spec)) {
+        throw new Error(`${spec} is missing from the list: ${JSON.stringify(list)}`);
+    }
+    const bare = spec.slice("vael:".length);
+    if (list.includes(bare)) {
+        throw new Error(`a bare ${bare} name is listed: ${JSON.stringify(list)}`);
+    }
+    const registry = Vael.getBuiltInModule(spec);
+    if (registry === undefined || typeof registry !== "object" || !Object.isFrozen(registry)) {
+        throw new Error(`${spec} registry object is missing or unfrozen`);
+    }
+    if (Vael.getBuiltInModule(bare) !== undefined) {
+        throw new Error(`the registry accepted bare name ${bare}`);
+    }
+    const namespace = await import(spec);
+    if (namespace === registry) {
+        throw new Error(`${spec} ES module namespace must be distinct from the registry object`);
+    }
+}
+const fmt = await import("vael:fmt");
+if (fmt.sprintf("%s:%d", "n", 7) !== "n:7") {
+    throw new Error("vael:fmt sprintf failed");
+}
+const bytes = await import("vael:fmt/bytes");
+if (bytes.format(1000) !== "1 kB") {
+    throw new Error(`vael:fmt/bytes format failed: ${bytes.format(1000)}`);
+}
+const duration = await import("vael:fmt/duration");
+if (typeof duration.format(1500) !== "string") {
+    throw new Error("vael:fmt/duration format failed");
+}
+"#)
+    .expect("fmt feature");
+}
+
+#[test]
+#[cfg(not(feature = "vael-fmt"))]
+fn fmt_is_absent_when_its_feature_is_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+const specs = [
+    "vael:fmt",
+    "vael:fmt/bytes",
+    "vael:fmt/duration",
+    "vael:fmt/inspect",
+    "vael:fmt/printf",
+    "vael:fmt/strip-ansi-code",
+];
+for (const spec of specs) {
+    const bare = spec.slice("vael:".length);
+    if (list.includes(spec) || list.includes(bare)) {
+        throw new Error(`${spec} is still listed: ${JSON.stringify(list)}`);
+    }
+    if (Vael.getBuiltInModule(spec) !== undefined || Vael.getBuiltInModule(bare) !== undefined) {
+        throw new Error(`${spec} registry entry is still present`);
+    }
+    let imported = false;
+    try {
+        await import(spec);
+        imported = true;
+    } catch {
+        // Expected: the loader has no fmt entry.
+    }
+    if (imported) throw new Error(`${spec} was importable while disabled`);
+}
+"#)
+    .expect("fmt absent");
+}

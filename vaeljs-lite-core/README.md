@@ -115,9 +115,11 @@ Promises, or disabled `vael-test` builds return `Error::TestRunner`.
 
 The runtime installs a minimal `Vael` global. Its `engine` property is
 `"vael-lite"`. With default features enabled, the registry contains the
-canonical shared modules `vael:assert`, `vael:chars`, `vael:console`, `vael:crypto`
-(13 synchronous exports only), `vael:exec` (synchronous exports only), `vael:fs`,
-`vael:fetch` (synchronous exports only), `vael:os`, `vael:path`, `vael:slices`,
+canonical shared modules `vael:ansi`, `vael:assert`, `vael:chars`, `vael:console`,
+`vael:crypto` (13 synchronous exports only), `vael:exec` (synchronous exports
+only), `vael:fetch` (synchronous exports only), `vael:fmt`, `vael:fmt/bytes`,
+`vael:fmt/duration`, `vael:fmt/inspect`, `vael:fmt/printf`,
+`vael:fmt/strip-ansi-code`, `vael:fs`, `vael:os`, `vael:path`, `vael:slices`,
 `vael:ssh`, `vael:strings`, `vael:template`, `vael:test`, `vael:uuid`,
 `vael:uuid/v4`, and `vael:uuid/v7`.
 `Vael.getBuiltInModulesList()` returns one frozen array of canonical specifiers,
@@ -190,11 +192,12 @@ WebAssembly, and native addons are the same.
 
 ## Build features
 
-A default build enables `vael-assert`, `vael-chars`, `vael-console`, `vael-crypto`,
-`vael-exec`, `vael-fetch`, `vael-fs`, `vael-os`, `vael-path`, `vael-slices`,
-`vael-ssh`, `vael-strings`, `vael-template`, `vael-test`, `vael-uuid`,
-`node-compat`, `typescript`, `remote`, and `npm`. The opt-in `manifest` feature
-enables `vaeljs-manifest` and `Runtime::with_import_resolver`.
+A default build enables `vael-ansi`, `vael-assert`, `vael-chars`, `vael-console`,
+`vael-crypto`, `vael-exec`, `vael-fetch`, `vael-fmt`, `vael-fs`, `vael-os`,
+`vael-path`, `vael-slices`, `vael-ssh`, `vael-strings`, `vael-template`,
+`vael-test`, `vael-uuid`, `node-compat`, `typescript`, `remote`, and `npm`. The
+opt-in `manifest` feature enables `vaeljs-manifest` and
+`Runtime::with_import_resolver`.
 
 With `default-features = false`, all optional runtime dependencies
 (`vaeljs-builtins`, `vaeljs-crypto-core`, `vaeljs-exec-core`, `vaeljs-fetch-core`,
@@ -216,8 +219,8 @@ cargo test --offline --locked -p vaeljs-lite-core --features "manifest,test-supp
 Cargo features are additive and unify across the dependency graph. Selection is
 compile-time surface selection, not a security boundary or sandbox. `vaeljs-lite`
 selects its base features from `vaeljs-lite-core` with `default-features = false`
-and exposes opt-outable `vael-template`, `node-compat`, `remote`, and `npm`
-features.
+and exposes opt-outable `vael-ansi`, `vael-exec`, `vael-fetch`, `vael-fmt`,
+`vael-template`, `node-compat`, `remote`, and `npm` features.
 
 ## Build isolation
 

@@ -3000,10 +3000,12 @@
         isNativePromise: Deno.core.isPromise,
         observePromise: cryptoOps.op_vael_assert_observe_promise,
     });
+    // __VAEL_ANSI_IMPL__
     // __VAEL_SLICES_IMPL__
     // __VAEL_DB_IMPL__
     // __VAEL_EXEC_IMPL__
     // __VAEL_FETCH_IMPL__
+    // __VAEL_FMT_IMPL__
     // __VAEL_TEMPLATE_IMPL__
 
     const testCore = Deno.core;
@@ -3027,6 +3029,7 @@
     // registry name is never a key: bare imports are not built-in modules.
     const modules = new Map([
         ["vael:age", age],
+        // __VAEL_ANSI_REGISTRY_ENTRY__
         ["vael:assert", assert],
         // __VAEL_NATIVE_ENTRIES__
         ["vael:console", consoleModule],
@@ -3035,6 +3038,7 @@
         // __VAEL_DB_REGISTRY_ENTRY__
         // __VAEL_EXEC_REGISTRY_ENTRY__
         // __VAEL_FETCH_REGISTRY_ENTRY__
+        // __VAEL_FMT_REGISTRY_ENTRIES__
         ["vael:fs", fs],
         // __VAEL_HTTP_REGISTRY_ENTRY__
         ["vael:os", os],

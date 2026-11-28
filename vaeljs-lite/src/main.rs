@@ -1082,10 +1082,42 @@ Examples:
     )
 }
 
-#[cfg(feature = "vael-template")]
-const VAEL_MODULES_HELP: &str = "  vael:assert, vael:chars, vael:console, vael:crypto, vael:fs, vael:os, vael:path, vael:slices, vael:ssh, vael:strings, vael:template, vael:test, vael:uuid, vael:uuid/v4, vael:uuid/v7";
-#[cfg(not(feature = "vael-template"))]
-const VAEL_MODULES_HELP: &str = "  vael:assert, vael:chars, vael:console, vael:crypto, vael:fs, vael:os, vael:path, vael:slices, vael:ssh, vael:strings, vael:test, vael:uuid, vael:uuid/v4, vael:uuid/v7";
+fn vael_modules_help() -> String {
+    let mut modules = Vec::new();
+    if cfg!(feature = "vael-ansi") {
+        modules.push("vael:ansi");
+    }
+    modules.extend_from_slice(&["vael:assert", "vael:chars", "vael:console", "vael:crypto"]);
+    if cfg!(feature = "vael-exec") {
+        modules.push("vael:exec");
+    }
+    if cfg!(feature = "vael-fetch") {
+        modules.push("vael:fetch");
+    }
+    if cfg!(feature = "vael-fmt") {
+        modules.extend_from_slice(&[
+            "vael:fmt",
+            "vael:fmt/bytes",
+            "vael:fmt/duration",
+            "vael:fmt/inspect",
+            "vael:fmt/printf",
+            "vael:fmt/strip-ansi-code",
+        ]);
+    }
+    modules.extend_from_slice(&[
+        "vael:fs",
+        "vael:os",
+        "vael:path",
+        "vael:slices",
+        "vael:ssh",
+        "vael:strings",
+    ]);
+    if cfg!(feature = "vael-template") {
+        modules.push("vael:template");
+    }
+    modules.extend_from_slice(&["vael:test", "vael:uuid", "vael:uuid/v4", "vael:uuid/v7"]);
+    format!("  {}", modules.join(", "))
+}
 
 #[cfg(feature = "node-compat")]
 const NODE_MODULES_HELP: &str = "\n  node:buffer, node:child_process, node:crypto, node:fs, node:os, node:path, node:path/posix, node:path/win32, node:process, node:url (unless --no-node-compat)";
@@ -1206,7 +1238,7 @@ Exit codes:
      not be expanded
 ",
         env!("CARGO_PKG_VERSION"),
-        VAEL_MODULES_HELP,
+        vael_modules_help(),
         NODE_MODULES_HELP
     )
 }
