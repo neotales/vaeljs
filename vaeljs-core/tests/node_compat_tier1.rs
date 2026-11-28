@@ -969,6 +969,22 @@ try {
         assert.strictEqual(gotData.length, expectedLen, `on-data iter ${iter} length`);
         assert.strictEqual(gotData.equals(expected), true, `on-data iter ${iter} bytes`);
     }
+
+    // 8. Early break in `for await` must destroy ReadStream & release FDs (300 iterations > 256 MAX_OPEN_FDS)
+    for (let i = 0; i < 300; i++) {
+        for await (const _chunk of fs.createReadStream(patternFile)) {
+            break;
+        }
+    }
+    await delay(30);
+    const verifyFd = fs.openSync(patternFile, "r");
+    fs.closeSync(verifyFd);
+
+    // 9. `end: 5` without `start` stops accurately at byte 5 inclusive ("012345")
+    const endFile = path.join(tmpDir, "end-slice.txt");
+    fs.writeFileSync(endFile, "0123456789abcdefghij");
+    const sliced = await consumeBuffer(fs.createReadStream(endFile, { end: 5 }));
+    assert.strictEqual(sliced.toString("utf8"), "012345");
 } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
 }

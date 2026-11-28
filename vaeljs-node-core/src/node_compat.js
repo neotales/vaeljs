@@ -2731,7 +2731,7 @@
                     }
                     let toRead = size;
                     if (this._end !== Infinity) {
-                        const curPos = this._pos ?? 0;
+                        const curPos = this._pos ?? this.bytesRead;
                         const remaining = this._end - curPos + 1;
                         if (remaining <= 0) {
                             this._eof = true;
@@ -2836,10 +2836,6 @@
                     this.pending = this._fd === null;
                     this._closed = false;
                     this._closeEmitted = false;
-                    this._readInFlight = false;
-                    this._readPending = false;
-                    this._readPendingSize = 0;
-                    this._eof = false;
                     this._openError = null;
                     this._openPromise = this._fd === null
                         ? host.fsOpenAsync(toFsPath(path), parseOpenFlagsArg(this._flags), parseModeArg(this._mode, 0o666))

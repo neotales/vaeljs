@@ -340,6 +340,10 @@
                         drainReadable(this, rs);
                     }
                 });
+            } else if (rs.buffer.length > 0 && this.listenerCount("data") > 0) {
+                scheduleMicrotask(() => {
+                    drainReadable(this, rs);
+                });
             }
             return this;
         }
@@ -454,8 +458,9 @@
                 this.removeListener("end", onEnd);
                 this.removeListener("close", onClose);
                 this.removeListener("error", onError);
-                if (this.listenerCount("data") === 0 && !rs.destroyed && !rs.endEmitted) {
-                    this.pause();
+                if (!rs.destroyed && !rs.endEmitted) {
+                    if (rs.autoDestroy) this.destroy();
+                    else if (this.listenerCount("data") === 0) this.pause();
                 }
             };
 
