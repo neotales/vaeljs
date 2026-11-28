@@ -160,6 +160,12 @@ jobs:
           fi
           cargo run --locked -p vaeljs --bin vjs -- test "${shared_tests[@]}"
 
+      - name: Run WPT URL and Node.js conformance suite on vjs
+        run: |
+          set -euo pipefail
+          target/debug/vjs test tests/node_compat/wpt_url.test.js tests/node_compat/policy_divergences.test.js
+          target/debug/vjs tests/node_compat/run.mjs --bin target/debug/vjs
+
       - name: Run webapp example tests on vjs
         run: cargo run --locked -p vaeljs --bin vjs -- test examples/webapp/app.test.ts
 
@@ -259,6 +265,12 @@ jobs:
             exit 1
           fi
           cargo run --locked -p vaeljs-lite --bin vjs-lite -- test "${shared_tests[@]}"
+
+      - name: Run WPT URL and Node.js conformance suite on vjs-lite
+        run: |
+          set -euo pipefail
+          target/debug/vjs-lite test tests/node_compat/wpt_url.test.js tests/node_compat/policy_divergences.test.js
+          target/debug/vjs-lite tests/node_compat/run.mjs --lite-bin target/debug/vjs-lite
 
   engine-isolation:
     name: Engine Graph Isolation
