@@ -1251,6 +1251,9 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
     if cfg!(feature = "vael-ansi") {
         expected_specifiers.push("vael:ansi");
     }
+    if cfg!(feature = "vael-archive") {
+        expected_specifiers.push("vael:archive");
+    }
     expected_specifiers.extend([
         "vael:assert",
         "vael:chars",
@@ -1277,12 +1280,13 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
             "vael:fmt/strip-ansi-code",
         ]);
     }
-    expected_specifiers.push("vael:fs");
+    expected_specifiers.extend(["vael:fs", "vael:fs/acl"]);
     if cfg!(feature = "vael-http") {
         expected_specifiers.push("vael:http");
     }
     expected_specifiers.extend([
         "vael:os",
+        "vael:os/dirs",
         "vael:path",
         "vael:slices",
         "vael:ssh",
