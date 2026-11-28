@@ -258,6 +258,13 @@ const TEMPLATE_IMPL_TOKEN: &str = "// __VAEL_TEMPLATE_IMPL__";
 /// The marker replaced with the `template` registry entry.
 const TEMPLATE_REGISTRY_TOKEN: &str = "// __VAEL_TEMPLATE_REGISTRY_ENTRY__";
 
+const REDIS_IMPL_TOKEN: &str = "// __VAEL_REDIS_IMPL__";
+const REDIS_REGISTRY_TOKEN: &str = "// __VAEL_REDIS_REGISTRY_ENTRY__";
+const NATS_IMPL_TOKEN: &str = "// __VAEL_NATS_IMPL__";
+const NATS_REGISTRY_TOKEN: &str = "// __VAEL_NATS_REGISTRY_ENTRY__";
+const AMQP_IMPL_TOKEN: &str = "// __VAEL_AMQP_IMPL__";
+const AMQP_REGISTRY_TOKEN: &str = "// __VAEL_AMQP_REGISTRY_ENTRY__";
+
 /// Returns the shim with the build target's `os` constants substituted and the
 /// selected built-in source and registration spliced in.
 ///
@@ -423,6 +430,33 @@ pub(crate) fn vael_shim() -> String {
         .replace(TEMPLATE_IMPL_TOKEN, "")
         .replace(TEMPLATE_REGISTRY_TOKEN, "");
 
+    #[cfg(feature = "vael-redis")]
+    let shim = shim
+        .replace(REDIS_IMPL_TOKEN, crate::messaging::REDIS_IMPL_SOURCE)
+        .replace(REDIS_REGISTRY_TOKEN, "[\"vael:redis\", redis],");
+    #[cfg(not(feature = "vael-redis"))]
+    let shim = shim
+        .replace(REDIS_IMPL_TOKEN, "")
+        .replace(REDIS_REGISTRY_TOKEN, "");
+
+    #[cfg(feature = "vael-nats")]
+    let shim = shim
+        .replace(NATS_IMPL_TOKEN, crate::messaging::NATS_IMPL_SOURCE)
+        .replace(NATS_REGISTRY_TOKEN, "[\"vael:nats\", nats],");
+    #[cfg(not(feature = "vael-nats"))]
+    let shim = shim
+        .replace(NATS_IMPL_TOKEN, "")
+        .replace(NATS_REGISTRY_TOKEN, "");
+
+    #[cfg(feature = "vael-amqp")]
+    let shim = shim
+        .replace(AMQP_IMPL_TOKEN, crate::messaging::AMQP_IMPL_SOURCE)
+        .replace(AMQP_REGISTRY_TOKEN, "[\"vael:amqp\", amqp],");
+    #[cfg(not(feature = "vael-amqp"))]
+    let shim = shim
+        .replace(AMQP_IMPL_TOKEN, "")
+        .replace(AMQP_REGISTRY_TOKEN, "");
+
     debug_assert!(!shim.contains(ASSERT_IMPL_TOKEN));
     debug_assert!(!shim.contains(ANSI_IMPL_TOKEN));
     debug_assert!(!shim.contains(ANSI_REGISTRY_TOKEN));
@@ -447,6 +481,12 @@ pub(crate) fn vael_shim() -> String {
     debug_assert!(!shim.contains(HTTP_REGISTRY_TOKEN));
     debug_assert!(!shim.contains(TEMPLATE_IMPL_TOKEN));
     debug_assert!(!shim.contains(TEMPLATE_REGISTRY_TOKEN));
+    debug_assert!(!shim.contains(REDIS_IMPL_TOKEN));
+    debug_assert!(!shim.contains(REDIS_REGISTRY_TOKEN));
+    debug_assert!(!shim.contains(NATS_IMPL_TOKEN));
+    debug_assert!(!shim.contains(NATS_REGISTRY_TOKEN));
+    debug_assert!(!shim.contains(AMQP_IMPL_TOKEN));
+    debug_assert!(!shim.contains(AMQP_REGISTRY_TOKEN));
     shim
 }
 
@@ -595,6 +635,30 @@ pub(crate) const DB_SPECIFIER: &str = "vael:db";
 /// The ECMAScript module source served for [`DB_SPECIFIER`].
 #[cfg(feature = "vael-db")]
 const DB_MODULE: &str = include_str!("builtins/db.esm.js");
+
+/// The canonical module specifier for the `redis` built-in.
+#[cfg(feature = "vael-redis")]
+pub(crate) const REDIS_SPECIFIER: &str = "vael:redis";
+
+/// The ECMAScript module source served for [`REDIS_SPECIFIER`].
+#[cfg(feature = "vael-redis")]
+const REDIS_MODULE: &str = include_str!("builtins/redis.esm.js");
+
+/// The canonical module specifier for the `nats` built-in.
+#[cfg(feature = "vael-nats")]
+pub(crate) const NATS_SPECIFIER: &str = "vael:nats";
+
+/// The ECMAScript module source served for [`NATS_SPECIFIER`].
+#[cfg(feature = "vael-nats")]
+const NATS_MODULE: &str = include_str!("builtins/nats.esm.js");
+
+/// The canonical module specifier for the `amqp` built-in.
+#[cfg(feature = "vael-amqp")]
+pub(crate) const AMQP_SPECIFIER: &str = "vael:amqp";
+
+/// The ECMAScript module source served for [`AMQP_SPECIFIER`].
+#[cfg(feature = "vael-amqp")]
+const AMQP_MODULE: &str = include_str!("builtins/amqp.esm.js");
 
 /// The canonical module specifier for the `exec` built-in.
 ///
@@ -886,6 +950,8 @@ const BUILTINS: &[(&str, &str)] = &[
     #[cfg(feature = "vael-archive")]
     ("archive", ARCHIVE_SPECIFIER),
     ("assert", ASSERT_SPECIFIER),
+    #[cfg(feature = "vael-amqp")]
+    ("amqp", AMQP_SPECIFIER),
     #[cfg(feature = "vael-chars")]
     ("chars", CHARS_SPECIFIER),
     ("console", CONSOLE_SPECIFIER),
@@ -913,9 +979,13 @@ const BUILTINS: &[(&str, &str)] = &[
     ("fs/acl", FS_ACL_SPECIFIER),
     #[cfg(feature = "vael-http")]
     ("http", HTTP_SPECIFIER),
+    #[cfg(feature = "vael-nats")]
+    ("nats", NATS_SPECIFIER),
     ("os", OS_SPECIFIER),
     ("os/dirs", OS_DIRS_SPECIFIER),
     ("path", PATH_SPECIFIER),
+    #[cfg(feature = "vael-redis")]
+    ("redis", REDIS_SPECIFIER),
     #[cfg(feature = "vael-slices")]
     ("slices", SLICES_SPECIFIER),
     ("ssh", SSH_SPECIFIER),
@@ -967,6 +1037,8 @@ pub(crate) fn is_registry_name(name: &str) -> bool {
 pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
     match specifier.as_str() {
         AGE_SPECIFIER => Some(AGE_MODULE),
+        #[cfg(feature = "vael-amqp")]
+        AMQP_SPECIFIER => Some(AMQP_MODULE),
         #[cfg(feature = "vael-ansi")]
         ANSI_SPECIFIER => Some(ANSI_MODULE),
         #[cfg(feature = "vael-archive")]
@@ -1003,9 +1075,13 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         FS_ACL_SPECIFIER => Some(FS_ACL_MODULE),
         #[cfg(feature = "vael-http")]
         HTTP_SPECIFIER => Some(HTTP_MODULE),
+        #[cfg(feature = "vael-nats")]
+        NATS_SPECIFIER => Some(NATS_MODULE),
         OS_SPECIFIER => Some(OS_MODULE),
         OS_DIRS_SPECIFIER => Some(OS_DIRS_MODULE),
         PATH_SPECIFIER => Some(PATH_MODULE),
+        #[cfg(feature = "vael-redis")]
+        REDIS_SPECIFIER => Some(REDIS_MODULE),
         #[cfg(feature = "vael-slices")]
         SLICES_SPECIFIER => Some(SLICES_MODULE),
         SSH_SPECIFIER => Some(SSH_MODULE),

@@ -4976,6 +4976,7 @@ dependencies = [
  "vaeljs-fs-core",
  "vaeljs-http-core",
  "vaeljs-manifest",
+ "vaeljs-messaging-core",
  "vaeljs-module-policy",
  "vaeljs-node-core",
  "vaeljs-npm",
@@ -5122,6 +5123,22 @@ dependencies = [
  "thiserror",
  "url",
  "vaeljs-module-policy",
+]
+
+[[package]]
+name = "vaeljs-messaging-core"
+version = "0.0.0-alpha.1"
+dependencies = [
+ "getrandom 0.4.3",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots 1.0.12",
+ "zeroize",
 ]
 
 [[package]]

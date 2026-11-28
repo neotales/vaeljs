@@ -1,0 +1,32 @@
+[package]
+name = "vaeljs-messaging-core"
+description = "Engine-neutral pure-Rust async messaging core (Redis RESP2/RESP3, NATS + JetStream, AMQP 0-9-1) over TCP and rustls TLS"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+redis = []
+nats = ["dep:getrandom", "dep:serde", "dep:serde_json"]
+amqp = []
+all = ["redis", "nats", "amqp"]
+
+[dependencies]
+getrandom = { workspace = true, optional = true }
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros"] }
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread"] }

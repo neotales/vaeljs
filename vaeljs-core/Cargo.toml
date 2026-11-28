@@ -49,6 +49,11 @@ vael-fmt = ["vaeljs-builtins/fmt"]
 # The `vael:http` HTTP/1.1 server, router, static file, and cookie surface
 # backed by `vaeljs-http-core`, `hyper`, and `tokio`.
 vael-http = ["dep:http", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:vaeljs-http-core"]
+# Opt-in messaging clients (`vael:redis`, `vael:nats`, `vael:amqp`) backed by `vaeljs-messaging-core`.
+vael-redis = ["dep:vaeljs-messaging-core", "vaeljs-messaging-core/redis", "dep:serde_json"]
+vael-nats = ["dep:vaeljs-messaging-core", "vaeljs-messaging-core/nats", "dep:serde_json"]
+vael-amqp = ["dep:vaeljs-messaging-core", "vaeljs-messaging-core/amqp", "dep:serde_json"]
+vael-messaging = ["vael-redis", "vael-nats", "vael-amqp"]
 # `slices` and its loader/registry entries. It cannot be built without `chars`:
 # `CharSlice` captures `chars.toUpper` and `chars.toLower`.
 vael-slices = ["vael-chars", "vaeljs-builtins/slices"]
@@ -91,6 +96,7 @@ vaeljs-fetch-core = { workspace = true, optional = true }
 vaeljs-fs-core.workspace = true
 vaeljs-http-core = { workspace = true, optional = true }
 vaeljs-manifest.workspace = true
+vaeljs-messaging-core = { workspace = true, optional = true }
 vaeljs-module-policy = { version = "0.0.0-alpha.1", path = "../vaeljs-module-policy", features = ["typescript"] }
 vaeljs-node-core = { workspace = true, optional = true }
 vaeljs-npm = { workspace = true, optional = true }
