@@ -152,6 +152,9 @@ hyper-util = { version = "0.1", features = ["tokio", "http1"] }
 # SHA-2 and HMAC are the RustCrypto crates already linked transitively by the
 # neotales age and SSH backends. The `vael:crypto` hash surface uses the same
 # reviewed versions directly.
+# SIMD BLAKE3 and RustCrypto BLAKE2b/BLAKE2s (reusing workspace digest 0.11.3 and zeroize 1.9.0).
+blake2 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
+blake3 = { version = "1.8.8", features = ["zeroize"] }
 hmac = { version = "0.13.0", default-features = false }
 pbkdf2 = { version = "0.13.0", default-features = false, features = ["sha2"] }
 # JSR resolver groundwork: SemVer requirement matching and registry JSON. All
