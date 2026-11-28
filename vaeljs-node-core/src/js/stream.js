@@ -134,7 +134,8 @@
         rs.endEmitted = true;
         rs.flowing = false;
         stream.emit("end");
-        if (rs.autoDestroy && !rs.destroyed) {
+        const ws = stream._writableState;
+        if (rs.autoDestroy && !rs.destroyed && (!ws || ws.finished)) {
             stream.destroy();
         }
     }
@@ -512,7 +513,8 @@
                         while (ws.finishCallbacks.length > 0) {
                             ws.finishCallbacks.shift()();
                         }
-                        if (ws.autoDestroy && !ws.destroyed) {
+                        const rs = stream[kReadableState];
+                        if (ws.autoDestroy && !ws.destroyed && (!rs || rs.endEmitted)) {
                             stream.destroy();
                         }
                     }

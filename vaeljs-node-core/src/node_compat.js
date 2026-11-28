@@ -66,6 +66,18 @@
         return err;
     }
 
+    function formatArgTypeReceived(val) {
+        if (val === undefined) return " Received undefined";
+        if (val === null) return " Received null";
+        if (typeof val === "string") return ` Received type string ('${val}')`;
+        if (typeof val === "function" && val.name) return ` Received function ${val.name}`;
+        if (typeof val === "object") {
+            const ctorName = val.constructor && val.constructor.name;
+            return ctorName ? ` Received an instance of ${ctorName}` : " Received an instance of Object";
+        }
+        return ` Received type ${typeof val} (${String(val)})`;
+    }
+
     function scheduleMicrotask(fn) {
         if (typeof queueMicrotask === "function") {
             queueMicrotask(fn);
@@ -181,7 +193,11 @@
         if (isRealArrayBuffer(input)) {
             return new makeUint8Array(input);
         }
-        throw new makeTypeError("data must be a string, TypedArray, DataView, or ArrayBuffer");
+        throw makeNodeError(
+            makeTypeError,
+            "ERR_INVALID_ARG_TYPE",
+            "data must be a string, TypedArray, DataView, or ArrayBuffer",
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -291,7 +307,7 @@
             return -1;
         }
         let start = byteOffset === undefined ? hLen - nLen : mathTrunc(Number(byteOffset));
-        if (Number.isNaN(start)) start = 0;
+        if (Number.isNaN(start)) start = hLen - nLen;
         if (start < 0) start = hLen + start;
         if (start > hLen - nLen) start = hLen - nLen;
         if (isUcs2 && (start % 2) !== 0) start -= 1;
@@ -357,7 +373,11 @@
 
         static concat(list, totalLength) {
             if (!arrayIsArray(list)) {
-                throw new makeTypeError("The \"list\" argument must be an instance of Array");
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    `The "list" argument must be an instance of Array.${formatArgTypeReceived(list)}`,
+                );
             }
             let total = 0;
             for (let i = 0; i < list.length; i++) {
@@ -369,7 +389,11 @@
                     isU8 = false;
                 }
                 if (!isU8) {
-                    throw new makeTypeError("The \"list\" argument elements must be instances of Buffer or Uint8Array");
+                    throw makeNodeError(
+                        makeTypeError,
+                        "ERR_INVALID_ARG_TYPE",
+                        `The "list[${i}]" argument must be an instance of Buffer or Uint8Array.${formatArgTypeReceived(item)}`,
+                    );
                 }
                 total += taByteLengthOf(item);
             }
@@ -378,6 +402,9 @@
                     throw new makeRangeError("totalLength must be a non-negative integer");
                 }
                 total = totalLength;
+            }
+            if (list.length === 0) {
+                return new Buffer(0);
             }
             const out = new Buffer(total);
             let offset = 0;
@@ -416,9 +443,20 @@
 
         static compare(buf1, buf2) {
             const v1 = readViewSlice(buf1);
+            if (v1 === null || !(buf1 instanceof makeUint8Array)) {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    `The "buf1" argument must be an instance of Buffer or Uint8Array.${formatArgTypeReceived(buf1)}`,
+                );
+            }
             const v2 = readViewSlice(buf2);
-            if (v1 === null || v2 === null || !(buf1 instanceof makeUint8Array) || !(buf2 instanceof makeUint8Array)) {
-                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"buf1\" and \"buf2\" arguments must be instances of Buffer or Uint8Array");
+            if (v2 === null || !(buf2 instanceof makeUint8Array)) {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    `The "buf2" argument must be an instance of Buffer or Uint8Array.${formatArgTypeReceived(buf2)}`,
+                );
             }
             return compareByteSlices(v1, 0, v1.length, v2, 0, v2.length);
         }
@@ -458,7 +496,11 @@
 
         equals(other) {
             if (!(other instanceof makeUint8Array)) {
-                throw new makeTypeError("The \"otherBuffer\" argument must be an instance of Buffer or Uint8Array");
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    `The "otherBuffer" argument must be an instance of Buffer or Uint8Array.${formatArgTypeReceived(other)}`,
+                );
             }
             if (this.length !== other.length) return false;
             for (let i = 0; i < this.length; i++) {
@@ -536,7 +578,11 @@
 
         compare(target, targetStart = 0, targetEnd, sourceStart = 0, sourceEnd) {
             if (!(target instanceof makeUint8Array)) {
-                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"target\" argument must be an instance of Buffer or Uint8Array");
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    `The "target" argument must be an instance of Buffer or Uint8Array.${formatArgTypeReceived(target)}`,
+                );
             }
             const tLen = target.length;
             const sLen = this.length;
@@ -548,54 +594,6 @@
                 throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "compare range out of bounds");
             }
             return compareByteSlices(this, sStart, sEnd, target, tStart, tEnd);
-        }
-
-        indexOf(value, byteOffset, encoding) {
-            let enc = "utf8";
-            let offset = byteOffset;
-            if (typeof byteOffset === "string") {
-                enc = byteOffset;
-                offset = 0;
-            } else if (encoding !== undefined) {
-                enc = encoding;
-            }
-            if (typeof value === "number") {
-                const needle = new makeUint8Array([value & 0xff]);
-                return searchBufferBytes(this, needle, offset, 1, false);
-            }
-            if (typeof value === "string") {
-                const normEnc = normalizeEncoding(enc, "utf8");
-                const needle = host.bufferDecode(value, normEnc);
-                return searchBufferBytes(this, needle, offset, 1, normEnc === "utf16le");
-            }
-            if (value instanceof makeUint8Array) {
-                return searchBufferBytes(this, value, offset, 1, false);
-            }
-            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"value\" argument must be of type string, number, Buffer, or Uint8Array");
-        }
-
-        lastIndexOf(value, byteOffset, encoding) {
-            let enc = "utf8";
-            let offset = byteOffset;
-            if (typeof byteOffset === "string") {
-                enc = byteOffset;
-                offset = undefined;
-            } else if (encoding !== undefined) {
-                enc = encoding;
-            }
-            if (typeof value === "number") {
-                const needle = new makeUint8Array([value & 0xff]);
-                return searchBufferBytes(this, needle, offset, -1, false);
-            }
-            if (typeof value === "string") {
-                const normEnc = normalizeEncoding(enc, "utf8");
-                const needle = host.bufferDecode(value, normEnc);
-                return searchBufferBytes(this, needle, offset, -1, normEnc === "utf16le");
-            }
-            if (value instanceof makeUint8Array) {
-                return searchBufferBytes(this, value, offset, -1, false);
-            }
-            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"value\" argument must be of type string, number, Buffer, or Uint8Array");
         }
 
         includes(value, byteOffset, encoding) {
@@ -639,6 +637,10 @@
                 : (value instanceof makeUint8Array ? value : Buffer.from(String(value), normalizeEncoding(enc, "utf8")));
             if (pattern.length === 0) {
                 super.fill(0, s, e);
+                return this;
+            }
+            if (pattern.length === 1) {
+                super.fill(pattern[0], s, e);
                 return this;
             }
             for (let pos = s; pos < e; pos += pattern.length) {
@@ -870,6 +872,51 @@
             return this;
         }
     }
+
+    function bufferSearch(self, value, byteOffset, encoding, dir) {
+        const haystack = readViewSlice(self);
+        if (haystack === null) {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "buffer" argument must be an instance of Buffer, TypedArray, or DataView.${formatArgTypeReceived(self)}`,
+            );
+        }
+        let enc = "utf8";
+        let offset = byteOffset;
+        if (typeof byteOffset === "string") {
+            enc = byteOffset;
+            offset = dir > 0 ? 0 : undefined;
+        } else if (encoding !== undefined) {
+            enc = encoding;
+        }
+        if (typeof value === "number") {
+            const needle = new makeUint8Array([value & 0xff]);
+            return searchBufferBytes(haystack, needle, offset, dir, false);
+        }
+        if (typeof value === "string") {
+            const normEnc = normalizeEncoding(enc, "utf8");
+            const needle = host.bufferDecode(value, normEnc);
+            return searchBufferBytes(haystack, needle, offset, dir, normEnc === "utf16le");
+        }
+        if (value instanceof makeUint8Array) {
+            const normEnc = normalizeEncoding(enc, "utf8");
+            return searchBufferBytes(haystack, value, offset, dir, normEnc === "utf16le");
+        }
+        throw makeNodeError(
+            makeTypeError,
+            "ERR_INVALID_ARG_TYPE",
+            `The "value" argument must be one of type number or string or an instance of Buffer or Uint8Array.${formatArgTypeReceived(value)}`,
+        );
+    }
+
+    Buffer.prototype.indexOf = function indexOf(value, byteOffset, encoding) {
+        return bufferSearch(this, value, byteOffset, encoding, 1);
+    };
+
+    Buffer.prototype.lastIndexOf = function lastIndexOf(value, byteOffset, encoding) {
+        return bufferSearch(this, value, byteOffset, encoding, -1);
+    };
 
     // Lowercase Uint aliases on Buffer.prototype for Node 22 parity.
     Buffer.prototype.readUint8 = Buffer.prototype.readUInt8;

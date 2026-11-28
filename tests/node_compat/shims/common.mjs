@@ -323,6 +323,9 @@ export function invalidArgTypeHelper(input) {
             return ` Received an instance of ${tag}`;
         }
     }
+    if (typeof input === "string") {
+        return ` Received type string ('${input}')`;
+    }
     return ` Received type ${typeof input} (${String(input)})`;
 }
 

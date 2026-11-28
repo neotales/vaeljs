@@ -93,13 +93,37 @@
         const bytes = toBytes(data, "utf8");
         let init;
         if (value !== undefined) {
-            if (typeof value !== "number" || !numberIsInteger(value) || value < 0 || value > 0xffffffff) {
+            if (typeof value !== "number") {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"value\" argument must be of type number");
+            }
+            if (!numberIsInteger(value) || value < 0 || value > 0xffffffff) {
                 throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "value must be an unsigned 32-bit integer");
             }
             init = value;
         }
         return host.zlibCrc32(bytes, init);
     }
+
+    const zlibCodes = Object.freeze({
+        Z_OK: 0,
+        Z_STREAM_END: 1,
+        Z_NEED_DICT: 2,
+        Z_ERRNO: -1,
+        Z_STREAM_ERROR: -2,
+        Z_DATA_ERROR: -3,
+        Z_MEM_ERROR: -4,
+        Z_BUF_ERROR: -5,
+        Z_VERSION_ERROR: -6,
+        "0": "Z_OK",
+        "1": "Z_STREAM_END",
+        "2": "Z_NEED_DICT",
+        "-1": "Z_ERRNO",
+        "-2": "Z_STREAM_ERROR",
+        "-3": "Z_DATA_ERROR",
+        "-4": "Z_MEM_ERROR",
+        "-5": "Z_BUF_ERROR",
+        "-6": "Z_VERSION_ERROR",
+    });
 
     const zlibFields = {
         gzipSync: gzipSyncFn,
@@ -111,6 +135,7 @@
         unzipSync: unzipSyncFn,
         crc32: crc32Fn,
         constants: zlibConstants,
+        codes: zlibCodes,
     };
 
     if (hasAsyncZlib) {

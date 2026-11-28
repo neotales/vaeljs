@@ -618,15 +618,39 @@
                     case 115: // %s
                         replacement = String(args[i++]);
                         break;
-                    case 100: // %d
-                        replacement = typeof args[i] === "bigint" ? `${args[i++]}n` : String(Number(args[i++]));
+                    case 100: { // %d
+                        const v = args[i++];
+                        if (typeof v === "bigint") {
+                            replacement = `${v}n`;
+                        } else if (typeof v === "symbol") {
+                            replacement = "NaN";
+                        } else {
+                            const n = Number(v);
+                            replacement = Object.is(n, -0) ? "-0" : String(n);
+                        }
                         break;
-                    case 105: // %i
-                        replacement = typeof args[i] === "bigint" ? `${args[i++]}n` : String(parseInt(args[i++], 10));
+                    }
+                    case 105: { // %i
+                        const v = args[i++];
+                        if (typeof v === "bigint") {
+                            replacement = `${v}n`;
+                        } else if (typeof v === "symbol") {
+                            replacement = "NaN";
+                        } else {
+                            replacement = String(parseInt(v, 10));
+                        }
                         break;
-                    case 102: // %f
-                        replacement = String(parseFloat(args[i++]));
+                    }
+                    case 102: { // %f
+                        const v = args[i++];
+                        if (typeof v === "symbol") {
+                            replacement = "NaN";
+                        } else {
+                            const n = parseFloat(v);
+                            replacement = Object.is(n, -0) ? "-0" : String(n);
+                        }
                         break;
+                    }
                     case 106: // %j
                         try {
                             replacement = JSON.stringify(args[i++]);
