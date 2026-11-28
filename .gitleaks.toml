@@ -130,3 +130,16 @@ regexTarget = "match"
 regexes = [
   '''(?:KEYS_H|KEYS_CC|API_CC)_SHA=[0-9a-f]{64}''',
 ]
+
+[[allowlists]]
+description = "BLAKE3 keyed/deriveKey builtin re-exports and host-op bindings in vaeljs-core"
+condition = "AND"
+paths = [
+  '''^vaeljs-core/src/builtins/crypto\.esm\.js$''',
+  '''^vaeljs-core/src/builtins/vael\.js$''',
+]
+regexTarget = "line"
+regexes = [
+  '''^\s*export const blake3(?:Keyed|DeriveKey) = crypto\.blake3(?:Keyed|DeriveKey);$''',
+  '''^\s*const opBlake3(?:Keyed|DeriveKey) = cryptoOps\.op_vael_crypto_blake3_(?:keyed|derive_key);$''',
+]
