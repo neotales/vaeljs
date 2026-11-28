@@ -4545,8 +4545,10 @@ name = "vaeljs-fs-core"
 version = "0.0.0-alpha.1"
 dependencies = [
  "getrandom 0.4.3",
+ "libc",
  "tempfile",
  "thiserror",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -40,9 +40,10 @@
 //! assert_eq!(err.code(), FsErrorCode::InvalidPath);
 //! ```
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod acl;
 mod error;
 mod ops;
 mod types;
