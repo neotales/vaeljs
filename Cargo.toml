@@ -179,6 +179,14 @@ neotales-ssh = "=0.0.0-alpha.1"
 # Both are alpha releases of the same version, so they are pinned exactly.
 neotales-dbapi = "=0.0.0-alpha.0"
 neotales-dbapi-sqlite = "=0.0.0-alpha.0"
+# Pure-rustls async SQL drivers for opt-in `vael:db` network backends.
+# `sqlx` 0.9.1 is already present in the lock graph via `neotales-dbapi-sqlite`
+# (with `runtime-tokio` and `tls-rustls-ring`); `futures-util` 0.3.34 is also
+# already locked. `tiberius` and `tokio-util` provide pure-rustls TDS/MSSQL.
+futures-util = "0.3.34"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring"] }
+tiberius = { version = "0.13.0", default-features = false, features = ["rustls", "rustls-webpki-roots", "tds73", "tds80"] }
+tokio-util = { version = "0.7", features = ["compat"] }
 # Pure Go text/template engine and deterministic Sprig helper library. Both are
 # alpha releases with unstable Rust APIs, so they are pinned exactly.
 neotales-gotmpl = "=0.0.0-alpha.1"

@@ -1,15 +1,16 @@
 //! Strict JSON configuration.
 //!
 //! The parser is intentionally conservative: the top-level document must be an
-//! object, `driver` must be one of four exact lower-case names, every field is
+//! object, `driver` must be one of five exact lower-case names, every field is
 //! type-checked, out-of-range numbers are rejected, and unknown fields are an
 //! error rather than being ignored. Error values contain a fixed description
 //! and never echo a configuration value.
 //!
-//! Only SQLite has a linked provider in this build. PostgreSQL, MySQL, and
-//! Microsoft SQL Server configurations are parsed so the JSON shape is uniform,
-//! but [`crate::Db::open`] returns [`crate::ErrorKind::DriverUnavailable`] for
-//! them without opening a socket.
+//! SQLite is enabled by default (`sqlite`). Network providers (`postgres`,
+//! `mysql`, `mariadb`, and `mssql`) are opt-in via Cargo features; when a
+//! driver's feature is not enabled, [`crate::Db::open`] parses and validates the
+//! configuration and returns [`crate::ErrorKind::DriverUnavailable`] without
+//! opening a socket.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -19,14 +20,20 @@ use serde_json::{Map, Value as JsonValue};
 
 use crate::error::Error;
 
-/// Maximum accepted SQLite connection count.
-const MAX_SQLITE_CONNECTIONS: u32 = 1_024;
+/// Maximum accepted connection pool size.
+const MAX_CONNECTIONS: u32 = 1_024;
 
 /// Default SQLite lock wait in milliseconds, matching the provider default.
 const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
 
-/// Default SQLite pool size, matching the provider default.
+/// Default pool size across drivers.
 const DEFAULT_MAX_CONNECTIONS: u32 = 5;
+
+/// Default network connect/acquire timeout in milliseconds (15 seconds).
+const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 15_000;
+
+/// Maximum accepted network connect/acquire timeout in milliseconds (300 seconds).
+const MAX_CONNECT_TIMEOUT_MS: u64 = 300_000;
 
 /// A database family understood by the configuration schema.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,8 +42,10 @@ pub enum Driver {
     Sqlite,
     /// PostgreSQL.
     Postgres,
-    /// MySQL (and MariaDB, which shares the wire protocol).
+    /// MySQL.
     MySql,
+    /// MariaDB (uses the MySQL wire protocol and SQL dialect).
+    MariaDb,
     /// Microsoft SQL Server.
     Mssql,
 }
@@ -49,6 +58,7 @@ impl Driver {
             Self::Sqlite => "sqlite",
             Self::Postgres => "postgres",
             Self::MySql => "mysql",
+            Self::MariaDb => "mariadb",
             Self::Mssql => "mssql",
         }
     }
@@ -61,7 +71,7 @@ impl Driver {
         match self {
             Self::Sqlite => None,
             Self::Postgres => Some(5_432),
-            Self::MySql => Some(3_306),
+            Self::MySql | Self::MariaDb => Some(3_306),
             Self::Mssql => Some(1_433),
         }
     }
@@ -196,7 +206,7 @@ impl SqliteConfig {
                 "busy_timeout must be between 1 millisecond and the SQLite maximum",
             ));
         }
-        if self.max_connections == 0 || self.max_connections > MAX_SQLITE_CONNECTIONS {
+        if self.max_connections == 0 || self.max_connections > MAX_CONNECTIONS {
             return Err(Error::config("max_connections must be between 1 and 1024"));
         }
         Ok(())
@@ -214,11 +224,10 @@ impl fmt::Debug for SqliteConfig {
     }
 }
 
-/// Configuration for a network database driver.
+/// Configuration for a network database driver (`postgres`, `mysql`, `mariadb`,
+/// or `mssql`).
 ///
-/// This build parses the shape but links no network provider. No connection is
-/// attempted, and the password is never displayed or exposed by a public
-/// accessor.
+/// The password is never displayed or exposed by a public accessor.
 #[derive(Clone)]
 pub struct NetworkConfig {
     host: String,
@@ -227,11 +236,15 @@ pub struct NetworkConfig {
     user: String,
     password: Option<Secret>,
     tls: bool,
+    max_connections: u32,
+    connect_timeout: Duration,
 }
 
 impl NetworkConfig {
-    /// Creates network configuration. The [`DbConfig`] variant supplies the
-    /// driver; there is no second driver field that could disagree with it.
+    /// Creates network configuration with safe defaults (`tls: false`,
+    /// `max_connections: 5`, `connect_timeout: 15s`). The [`DbConfig`] variant
+    /// supplies the driver; there is no second driver field that could disagree
+    /// with it.
     #[must_use]
     pub fn new(
         host: impl Into<String>,
@@ -246,6 +259,8 @@ impl NetworkConfig {
             user: user.into(),
             password: None,
             tls: false,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            connect_timeout: Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
         }
     }
 
@@ -260,6 +275,20 @@ impl NetworkConfig {
     #[must_use]
     pub const fn tls(mut self, enabled: bool) -> Self {
         self.tls = enabled;
+        self
+    }
+
+    /// Replaces the maximum pooled connection count (`1..=1024`).
+    #[must_use]
+    pub const fn with_max_connections(mut self, count: u32) -> Self {
+        self.max_connections = count;
+        self
+    }
+
+    /// Replaces the connect/acquire timeout (`1ms..=300_000ms`).
+    #[must_use]
+    pub const fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
         self
     }
 
@@ -299,6 +328,23 @@ impl NetworkConfig {
         self.tls
     }
 
+    /// Returns the configured maximum pooled connection count.
+    #[must_use]
+    pub const fn max_connections(&self) -> u32 {
+        self.max_connections
+    }
+
+    /// Returns the configured connect/acquire timeout.
+    #[must_use]
+    pub const fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
+    }
+
+    #[cfg(any(feature = "postgres", feature = "mysql", feature = "mssql"))]
+    pub(crate) fn password_secret(&self) -> Option<&str> {
+        self.password.as_ref().map(Secret::expose)
+    }
+
     pub(crate) fn validate(&self) -> Result<(), Error> {
         if !valid_text(&self.host) {
             return Err(Error::config("host must be a non-empty string without NUL"));
@@ -319,6 +365,15 @@ impl NetworkConfig {
         {
             return Err(Error::config("password must not contain NUL"));
         }
+        if self.max_connections == 0 || self.max_connections > MAX_CONNECTIONS {
+            return Err(Error::config("max_connections must be between 1 and 1024"));
+        }
+        let timeout_ms = self.connect_timeout.as_millis();
+        if timeout_ms == 0 || timeout_ms > u128::from(MAX_CONNECT_TIMEOUT_MS) {
+            return Err(Error::config(
+                "connect_timeout_ms must be between 1 and 300000",
+            ));
+        }
         Ok(())
     }
 }
@@ -333,6 +388,8 @@ impl fmt::Debug for NetworkConfig {
             .field("user", &"[redacted]")
             .field("has_password", &self.has_password())
             .field("tls", &self.tls)
+            .field("max_connections", &self.max_connections)
+            .field("connect_timeout", &self.connect_timeout)
             .finish()
     }
 }
@@ -344,8 +401,10 @@ pub enum DbConfig {
     Sqlite(SqliteConfig),
     /// PostgreSQL.
     Postgres(NetworkConfig),
-    /// MySQL or MariaDB.
+    /// MySQL.
     MySql(NetworkConfig),
+    /// MariaDB.
+    MariaDb(NetworkConfig),
     /// Microsoft SQL Server.
     Mssql(NetworkConfig),
 }
@@ -369,6 +428,12 @@ impl DbConfig {
         Self::MySql(config)
     }
 
+    /// Creates MariaDB configuration.
+    #[must_use]
+    pub const fn mariadb(config: NetworkConfig) -> Self {
+        Self::MariaDb(config)
+    }
+
     /// Creates Microsoft SQL Server configuration.
     #[must_use]
     pub const fn mssql(config: NetworkConfig) -> Self {
@@ -382,6 +447,7 @@ impl DbConfig {
             Self::Sqlite(_) => Driver::Sqlite,
             Self::Postgres(_) => Driver::Postgres,
             Self::MySql(_) => Driver::MySql,
+            Self::MariaDb(_) => Driver::MariaDb,
             Self::Mssql(_) => Driver::Mssql,
         }
     }
@@ -391,7 +457,7 @@ impl DbConfig {
     pub const fn sqlite_options(&self) -> Option<&SqliteConfig> {
         match self {
             Self::Sqlite(config) => Some(config),
-            Self::Postgres(_) | Self::MySql(_) | Self::Mssql(_) => None,
+            Self::Postgres(_) | Self::MySql(_) | Self::MariaDb(_) | Self::Mssql(_) => None,
         }
     }
 
@@ -400,7 +466,10 @@ impl DbConfig {
     pub const fn network_options(&self) -> Option<&NetworkConfig> {
         match self {
             Self::Sqlite(_) => None,
-            Self::Postgres(config) | Self::MySql(config) | Self::Mssql(config) => Some(config),
+            Self::Postgres(config)
+            | Self::MySql(config)
+            | Self::MariaDb(config)
+            | Self::Mssql(config) => Some(config),
         }
     }
 
@@ -425,6 +494,7 @@ impl DbConfig {
             "sqlite" => Self::parse_sqlite(object)?,
             "postgres" => Self::parse_network(object, Driver::Postgres)?,
             "mysql" => Self::parse_network(object, Driver::MySql)?,
+            "mariadb" => Self::parse_network(object, Driver::MariaDb)?,
             "mssql" => Self::parse_network(object, Driver::Mssql)?,
             _ => return Err(Error::config("driver is not recognized")),
         };
@@ -439,7 +509,10 @@ impl DbConfig {
     pub fn validate(&self) -> Result<(), Error> {
         match self {
             Self::Sqlite(config) => config.validate(),
-            Self::Postgres(config) | Self::MySql(config) | Self::Mssql(config) => config.validate(),
+            Self::Postgres(config)
+            | Self::MySql(config)
+            | Self::MariaDb(config)
+            | Self::Mssql(config) => config.validate(),
         }
     }
 
@@ -466,7 +539,15 @@ impl DbConfig {
         ensure_only(
             object,
             &[
-                "driver", "host", "port", "database", "user", "password", "tls",
+                "driver",
+                "host",
+                "port",
+                "database",
+                "user",
+                "password",
+                "tls",
+                "max_connections",
+                "connect_timeout_ms",
             ],
         )?;
         let host = required_text(object, "host")?;
@@ -490,12 +571,21 @@ impl DbConfig {
             Some(_) => return Err(Error::config("tls must be a boolean")),
             None => false,
         };
-        let mut config = NetworkConfig::new(host, port, database, user);
+        let max_connections =
+            optional_u64(object, "max_connections")?.unwrap_or(u64::from(DEFAULT_MAX_CONNECTIONS));
+        let max_connections = u32::try_from(max_connections)
+            .map_err(|_| Error::config("max_connections must fit in 32 bits"))?;
+        let connect_timeout_ms =
+            optional_u64(object, "connect_timeout_ms")?.unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS);
+        let mut config = NetworkConfig::new(host, port, database, user)
+            .tls(tls)
+            .with_max_connections(max_connections)
+            .with_connect_timeout(Duration::from_millis(connect_timeout_ms));
         config.password = password;
-        config.tls = tls;
         let config = match driver {
             Driver::Postgres => Self::Postgres(config),
             Driver::MySql => Self::MySql(config),
+            Driver::MariaDb => Self::MariaDb(config),
             Driver::Mssql => Self::Mssql(config),
             Driver::Sqlite => return Err(Error::config("driver has no network port")),
         };

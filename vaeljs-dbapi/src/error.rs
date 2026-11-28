@@ -72,6 +72,7 @@ impl Error {
 
     /// Creates the error returned when a configured driver is not linked.
     #[must_use]
+    #[allow(dead_code)]
     pub(crate) const fn driver_unavailable() -> Self {
         Self::new(
             ErrorKind::DriverUnavailable,

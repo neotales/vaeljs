@@ -31,8 +31,8 @@
 //!   rejected in both the statement and the trailing-terminator scan.
 //!
 //! PostgreSQL uses `$1`, `$2`; MySQL and SQLite use `?`; Microsoft SQL Server
-//! uses `@p1`, `@p2`. Only the SQLite output is wired to a provider in this
-//! build.
+//! uses `@p1`, `@p2`. Providers are feature-gated (`sqlite` by default;
+//! `postgres`, `mysql`, `mariadb`, and `mssql` opt-in).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -76,7 +76,7 @@ impl From<Driver> for Dialect {
         match driver {
             Driver::Sqlite => Self::Sqlite,
             Driver::Postgres => Self::Postgres,
-            Driver::MySql => Self::MySql,
+            Driver::MySql | Driver::MariaDb => Self::MySql,
             Driver::Mssql => Self::Mssql,
         }
     }
@@ -284,6 +284,20 @@ impl fmt::Debug for CompiledSql {
 /// [`crate::ErrorKind::Parameter`] for a missing, unused, or invalid parameter.
 /// No value is ever inserted into the SQL.
 pub fn compile(sql: &str, params: &Params, dialect: Dialect) -> Result<CompiledSql, Error> {
+    compile_inner(sql, params, dialect, false)
+}
+
+#[cfg(feature = "mssql")]
+pub(crate) fn compile_mssql_tds(sql: &str, params: &Params) -> Result<CompiledSql, Error> {
+    compile_inner(sql, params, Dialect::Mssql, true)
+}
+
+fn compile_inner(
+    sql: &str,
+    params: &Params,
+    dialect: Dialect,
+    mssql_uppercase: bool,
+) -> Result<CompiledSql, Error> {
     if sql.as_bytes().contains(&0) {
         return Err(Error::sql("SQL must not contain NUL"));
     }
@@ -291,6 +305,7 @@ pub fn compile(sql: &str, params: &Params, dialect: Dialect) -> Result<CompiledS
         sql,
         bytes: sql.as_bytes(),
         dialect,
+        mssql_uppercase,
         params,
         out: String::with_capacity(sql.len()),
         parameters: Vec::new(),
@@ -311,6 +326,7 @@ struct Compiler<'a> {
     sql: &'a str,
     bytes: &'a [u8],
     dialect: Dialect,
+    mssql_uppercase: bool,
     params: &'a Params,
     out: String,
     parameters: Vec<Parameter>,
@@ -724,7 +740,7 @@ impl Compiler<'_> {
                     .named_indices
                     .entry(name.to_owned())
                     .or_insert(next_index);
-                push_indexed(&mut self.out, self.dialect, index);
+                push_indexed(&mut self.out, self.dialect, index, self.mssql_uppercase);
                 if index == next_index {
                     self.parameters.push(parameter);
                 }
@@ -748,7 +764,12 @@ impl Compiler<'_> {
         match self.dialect {
             Dialect::Sqlite | Dialect::MySql => self.out.push('?'),
             Dialect::Postgres | Dialect::Mssql => {
-                push_indexed(&mut self.out, self.dialect, self.parameters.len() + 1);
+                push_indexed(
+                    &mut self.out,
+                    self.dialect,
+                    self.parameters.len() + 1,
+                    self.mssql_uppercase,
+                );
             }
         }
         self.parameters.push(parameter);
@@ -812,14 +833,14 @@ impl Compiler<'_> {
     }
 }
 
-fn push_indexed(out: &mut String, dialect: Dialect, index: usize) {
+fn push_indexed(out: &mut String, dialect: Dialect, index: usize, mssql_uppercase: bool) {
     match dialect {
         Dialect::Postgres => {
             out.push('$');
             out.push_str(&index.to_string());
         }
         Dialect::Mssql => {
-            out.push_str("@p");
+            out.push_str(if mssql_uppercase { "@P" } else { "@p" });
             out.push_str(&index.to_string());
         }
         Dialect::Sqlite | Dialect::MySql => out.push('?'),

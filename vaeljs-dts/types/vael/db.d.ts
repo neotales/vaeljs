@@ -1,9 +1,12 @@
 /**
- * Bounded SQLite database queries, transactions, and strict JSON configuration.
+ * Bounded SQL database queries, transactions, and strict JSON configuration.
  *
  * Available in the `vjs` (`vaeljs`) runtime only; absent in `vjs-lite`.
- * Provides async SQLite queries, parameterized execution, and transactions with
- * bounded row limits and automatic `COMMIT`/`ROLLBACK` handling.
+ * Provides async SQLite queries by default, plus optional feature-gated
+ * PostgreSQL (`vael-db-postgres`), MySQL (`vael-db-mysql`), MariaDB
+ * (`vael-db-mariadb`), and Microsoft SQL Server (`vael-db-mssql`) providers
+ * with parameterized execution, bounded row limits, and automatic
+ * `COMMIT`/`ROLLBACK` handling.
  *
  * @example
  * ```ts
@@ -93,16 +96,22 @@ declare module "vael:db" {
   }
 
   /**
-   * Network database configuration (parsed strictly; no network provider is linked in this build).
+   * Network database configuration for feature-gated PostgreSQL, MySQL, MariaDB,
+   * and Microsoft SQL Server providers.
+   *
+   * When the build does not enable the requested driver feature (`vael-db-postgres`,
+   * `vael-db-mysql`, `vael-db-mariadb`, `vael-db-mssql`, or `vael-db-all`),
+   * `open()` validates the configuration strictly and rejects with
+   * `DbError` (`code === "DRIVER_UNAVAILABLE"`).
    *
    * @since 0.0.0-alpha.0
    */
   export interface NetworkDbConfig {
     /** Network SQL driver name. @since 0.0.0-alpha.0 */
-    driver: "postgres" | "mysql" | "mssql";
+    driver: "postgres" | "mysql" | "mariadb" | "mssql";
     /** Database server hostname or IP address. @since 0.0.0-alpha.0 */
     host: string;
-    /** Database server TCP port. @since 0.0.0-alpha.0 */
+    /** Database server TCP port (defaults to `5432`, `3306`, `3306`, or `1433`). @since 0.0.0-alpha.0 */
     port?: number;
     /** Database or catalog name. @since 0.0.0-alpha.0 */
     database: string;
@@ -110,8 +119,12 @@ declare module "vael:db" {
     user: string;
     /** Optional password credential. @since 0.0.0-alpha.0 */
     password?: string;
-    /** Whether to enable TLS for the connection. @since 0.0.0-alpha.0 */
+    /** Whether to enable fail-closed TLS verification for the connection (defaults to `false`). @since 0.0.0-alpha.0 */
     tls?: boolean;
+    /** Maximum connection pool size (`1..=1024`, defaults to `5`). @since 0.0.0-alpha.2 */
+    max_connections?: number;
+    /** Connect/acquire timeout in milliseconds (`1..=300000`, defaults to `15000`). @since 0.0.0-alpha.2 */
+    connect_timeout_ms?: number;
   }
 
   /**
