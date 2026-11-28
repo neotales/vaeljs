@@ -153,7 +153,7 @@
 
     function drainReadable(stream, rs) {
         if (rs.destroyed || rs.endEmitted) return;
-        while (rs.flowing === true && rs.buffer.length > 0) {
+        while (rs.flowing === true && rs.buffer.length > 0 && stream.listenerCount("data") > 0) {
             const chunk = rs.buffer.shift();
             if (chunk === null) {
                 emitReadableEnd(stream, rs);
@@ -250,7 +250,7 @@
                     item = item.toString(rs.encoding);
                 }
             }
-            if (rs.flowing === true && rs.buffer.length === 0) {
+            if (rs.flowing === true && rs.buffer.length === 0 && this.listenerCount("data") > 0) {
                 this.emit("data", item);
                 const canMore = this.readableLength < rs.highWaterMark;
                 if (canMore && rs.flowing === true && !rs.reading && !rs.ended && !rs.destroyed && !rs.pullScheduled) {
@@ -381,6 +381,9 @@
                         all[i].dest.emit("unpipe", this);
                     }
                 }
+                if (this.listenerCount("data") === 0) {
+                    this.pause();
+                }
                 return this;
             }
             for (let i = pipes.length - 1; i >= 0; i--) {
@@ -392,6 +395,9 @@
                     }
                 }
             }
+            if (this.listenerCount("data") === 0) {
+                this.pause();
+            }
             return this;
         }
 
@@ -401,39 +407,85 @@
 
         async *[Symbol.asyncIterator]() {
             const rs = this[kReadableState];
-            while (true) {
-                if (rs.errored) throw rs.errored;
-                if (rs.buffer.length > 0) {
-                    const chunk = rs.buffer.shift();
-                    if (chunk === null) return;
-                    yield chunk;
-                    continue;
+            if (rs.errored) throw rs.errored;
+            const queue = [];
+            let ended = Boolean(rs.endEmitted || rs.destroyed);
+            let failure = null;
+            let waiter = null;
+
+            while (rs.buffer.length > 0) {
+                const chunk = rs.buffer.shift();
+                if (chunk === null) {
+                    ended = true;
+                    break;
                 }
-                if (rs.endEmitted || rs.destroyed) return;
-                if (!rs.ended) triggerRead(this, rs);
-                if (rs.buffer.length > 0) continue;
-                if (rs.ended) {
-                    emitReadableEnd(this, rs);
-                    return;
+                queue.push(chunk);
+            }
+            if (queue.length === 0 && !ended && rs.ended && rs.buffer.length === 0) {
+                emitReadableEnd(this, rs);
+                ended = true;
+            }
+
+            const wake = () => {
+                if (waiter !== null) {
+                    const resolve = waiter;
+                    waiter = null;
+                    resolve();
                 }
-                const next = await new Promise((resolve, reject) => {
-                    const cleanup = () => {
-                        this.removeListener("data", onData);
-                        this.removeListener("end", onEnd);
-                        this.removeListener("error", onErr);
-                        this.removeListener("close", onClose);
-                    };
-                    const onData = (c) => { cleanup(); resolve({ done: false, value: c }); };
-                    const onEnd = () => { cleanup(); resolve({ done: true }); };
-                    const onErr = (e) => { cleanup(); reject(e); };
-                    const onClose = () => { cleanup(); resolve({ done: true }); };
-                    this.on("data", onData);
-                    this.on("end", onEnd);
-                    this.on("error", onErr);
-                    this.on("close", onClose);
-                });
-                if (next.done) return;
-                yield next.value;
+            };
+            const onData = (chunk) => {
+                queue.push(chunk);
+                wake();
+            };
+            const onEnd = () => {
+                ended = true;
+                wake();
+            };
+            const onClose = () => {
+                ended = true;
+                wake();
+            };
+            const onError = (err) => {
+                failure = err || new makeError("Stream error");
+                wake();
+            };
+            const cleanup = () => {
+                this.removeListener("data", onData);
+                this.removeListener("end", onEnd);
+                this.removeListener("close", onClose);
+                this.removeListener("error", onError);
+                if (this.listenerCount("data") === 0 && !rs.destroyed && !rs.endEmitted) {
+                    this.pause();
+                }
+            };
+
+            if (!ended) {
+                this.on("end", onEnd);
+                this.on("close", onClose);
+                this.on("error", onError);
+                this.on("data", onData);
+            }
+            try {
+                while (true) {
+                    if (queue.length > 0) {
+                        yield queue.shift();
+                        continue;
+                    }
+                    if (failure !== null) {
+                        throw failure;
+                    }
+                    if (ended || rs.endEmitted || rs.destroyed) {
+                        return;
+                    }
+                    if (rs.errored) {
+                        throw rs.errored;
+                    }
+                    await new Promise((resolve) => {
+                        waiter = resolve;
+                    });
+                }
+            } finally {
+                cleanup();
             }
         }
 

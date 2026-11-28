@@ -2679,6 +2679,10 @@
                     this.pending = this._fd === null;
                     this._closed = false;
                     this._closeEmitted = false;
+                    this._readInFlight = false;
+                    this._readPending = false;
+                    this._readPendingSize = 0;
+                    this._eof = false;
                     if (this._fd === null) {
                         host.fsOpenAsync(toFsPath(path), parseOpenFlagsArg(this._flags), parseModeArg(this._mode, 0o666))
                             .then((fd) => {
@@ -2709,6 +2713,7 @@
                     }
                 }
                 _read(size) {
+                    if (this._closed || this.destroyed || this._eof) return;
                     if (this._fd === null) {
                         this._reading = true;
                         this._readSize = size;
@@ -2718,30 +2723,60 @@
                     this._doRead(size);
                 }
                 _doRead(size) {
-                    if (this._closed || this.destroyed || this._fd === null) return;
+                    if (this._closed || this.destroyed || this._fd === null || this._eof) return;
+                    if (this._readInFlight) {
+                        this._readPending = true;
+                        this._readPendingSize = size;
+                        return;
+                    }
                     let toRead = size;
                     if (this._end !== Infinity) {
                         const curPos = this._pos ?? 0;
                         const remaining = this._end - curPos + 1;
                         if (remaining <= 0) {
+                            this._eof = true;
                             this.push(null);
                             return;
                         }
                         if (toRead > remaining) toRead = remaining;
                     }
+                    this._readInFlight = true;
                     const buf = Buffer.allocUnsafe(toRead);
                     host.fsReadAsync(this._fd, buf, this._pos)
                         .then((n) => {
-                            if (this._closed || this.destroyed) return;
+                            if (this._closed || this.destroyed) {
+                                this._readInFlight = false;
+                                this._readPending = false;
+                                return;
+                            }
                             if (n === 0) {
+                                this._eof = true;
+                                this._readInFlight = false;
+                                this._readPending = false;
                                 this.push(null);
                                 return;
                             }
                             this.bytesRead += n;
                             if (this._pos !== null) this._pos += n;
+                            this._readInFlight = false;
                             this.push(buf.subarray(0, n));
+                            if (this._readPending && !this._closed && !this.destroyed && !this._eof) {
+                                const nextSize = this._readPendingSize || size;
+                                this._readPending = false;
+                                scheduleMicrotask(() => {
+                                    if (!this._closed && !this.destroyed && !this._eof) {
+                                        this._doRead(nextSize);
+                                    }
+                                });
+                            } else {
+                                this._readPending = false;
+                            }
                         })
-                        .catch((err) => this.destroy(err));
+                        .catch((err) => {
+                            this._readInFlight = false;
+                            this._readPending = false;
+                            this.destroy(err);
+                        });
                 }
                 close(cb) {
                     if (this._closed) {
@@ -2801,6 +2836,10 @@
                     this.pending = this._fd === null;
                     this._closed = false;
                     this._closeEmitted = false;
+                    this._readInFlight = false;
+                    this._readPending = false;
+                    this._readPendingSize = 0;
+                    this._eof = false;
                     this._openError = null;
                     this._openPromise = this._fd === null
                         ? host.fsOpenAsync(toFsPath(path), parseOpenFlagsArg(this._flags), parseModeArg(this._mode, 0o666))

@@ -714,6 +714,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import stream, { Duplex, Readable, Writable, pipeline } from "node:stream";
+import { buffer as consumeBuffer } from "node:stream/consumers";
 import { ReadableStream } from "node:stream/web";
 import { setTimeout as delay } from "node:timers/promises";
 import { URL } from "node:url";
@@ -926,6 +927,48 @@ try {
     });
     assert.strictEqual(fs.readFileSync(path.join(cpDst, "keep.txt"), "utf8"), "ok");
     assert.strictEqual(fs.existsSync(path.join(cpDst, "skip.txt")), false);
+
+    // 7. 30-iteration ReadStream asyncIterator / consumers.buffer / .on("data") stress test (> 3 * 64 KiB)
+    const patternFile = path.join(tmpDir, "pattern-225280.bin");
+    const expectedLen = 225_280;
+    const expected = Buffer.allocUnsafe(expectedLen);
+    for (let i = 0; i < expectedLen; i++) {
+        expected[i] = (i * 131 + (i >> 8)) & 0xff;
+    }
+    fs.writeFileSync(patternFile, expected);
+
+    for (let iter = 0; iter < 30; iter++) {
+        const iterChunks = [];
+        for await (const chunk of fs.createReadStream(patternFile)) {
+            iterChunks.push(chunk);
+        }
+        const gotIter = Buffer.concat(iterChunks);
+        assert.strictEqual(gotIter.length, expectedLen, `for-await iter ${iter} length`);
+        assert.strictEqual(gotIter.equals(expected), true, `for-await iter ${iter} bytes`);
+
+        const startChunks = [];
+        for await (const chunk of fs.createReadStream(patternFile, { start: 0 })) {
+            startChunks.push(chunk);
+        }
+        const gotStart = Buffer.concat(startChunks);
+        assert.strictEqual(gotStart.length, expectedLen, `for-await start:0 iter ${iter} length`);
+        assert.strictEqual(gotStart.equals(expected), true, `for-await start:0 iter ${iter} bytes`);
+
+        const gotConsumer = await consumeBuffer(fs.createReadStream(patternFile, { start: 0 }));
+        assert.strictEqual(gotConsumer.length, expectedLen, `consumer iter ${iter} length`);
+        assert.strictEqual(gotConsumer.equals(expected), true, `consumer iter ${iter} bytes`);
+
+        const dataChunks = [];
+        await new Promise((resolve, reject) => {
+            const rs = fs.createReadStream(patternFile);
+            rs.on("data", (chunk) => dataChunks.push(chunk));
+            rs.on("end", resolve);
+            rs.on("error", reject);
+        });
+        const gotData = Buffer.concat(dataChunks);
+        assert.strictEqual(gotData.length, expectedLen, `on-data iter ${iter} length`);
+        assert.strictEqual(gotData.equals(expected), true, `on-data iter ${iter} bytes`);
+    }
 } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
 }
