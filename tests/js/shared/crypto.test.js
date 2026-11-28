@@ -621,7 +621,7 @@ test("blake3, blake3Keyed, blake3DeriveKey, blake2b, and blake2s match official 
     );
     assert.strictEquals(
         toHex(blake3Keyed(elvishKey, "", { outputLength: 64 })),
-        "92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26b18171a2f22a4b94822c701f107153dba24918c4bae4d2945c20ece13387627",
+        "92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26b18171a2f22a4b94822c701f107153dba24918c4bae4d2945c20ece13387627d",
     );
     expectCryptoError(() => blake3Keyed(new Uint8Array(0), "abc"), "VAEL_CRYPTO_KEY");
     expectCryptoError(() => blake3Keyed(new Uint8Array(31), "abc"), "VAEL_CRYPTO_KEY");
