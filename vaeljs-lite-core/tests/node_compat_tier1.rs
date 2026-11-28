@@ -1,0 +1,597 @@
+#![cfg(feature = "node-compat")]
+
+use std::fs;
+use std::path::Path;
+
+use vaeljs_lite_core::Runtime;
+
+fn run(source: &str) -> Result<(), vaeljs_lite_core::Error> {
+    let mut rt = Runtime::new()?;
+    rt.run_source("node_compat_tier1_test.js", source)
+}
+
+fn escape_js_str(path: &Path) -> String {
+    path.to_str()
+        .expect("UTF-8 path")
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+}
+
+#[test]
+fn all_22_lite_modules_import_and_rejects_v8_only_and_globals() {
+    run(r#"
+import assertDefault, { strictEqual } from "node:assert";
+import assertStrictDefault from "node:assert/strict";
+import bufferMod from "node:buffer";
+import childMod from "node:child_process";
+import cryptoMod from "node:crypto";
+import EventEmitter, { once as eventsOnce } from "node:events";
+import fsMod from "node:fs";
+import osMod from "node:os";
+import pathMod from "node:path";
+import pathPosix from "node:path/posix";
+import pathWin32 from "node:path/win32";
+import procMod from "node:process";
+import qsMod from "node:querystring";
+import Stream, { Readable } from "node:stream";
+import streamConsumers from "node:stream/consumers";
+import streamPromises from "node:stream/promises";
+import streamWeb from "node:stream/web";
+import sdMod from "node:string_decoder";
+import urlMod from "node:url";
+import utilMod from "node:util";
+import utilTypesMod from "node:util/types";
+import zlibMod from "node:zlib";
+
+strictEqual(typeof assertDefault, "function");
+strictEqual(typeof assertStrictDefault, "function");
+strictEqual(typeof bufferMod.Buffer, "function");
+strictEqual(typeof childMod.spawnSync, "function");
+strictEqual(typeof cryptoMod.createCipheriv, "function");
+strictEqual(typeof EventEmitter, "function");
+strictEqual(typeof eventsOnce, "function");
+strictEqual(typeof fsMod.openSync, "function");
+strictEqual(typeof osMod.availableParallelism, "function");
+strictEqual(typeof pathMod.matchesGlob, "function");
+strictEqual(typeof pathPosix.toNamespacedPath, "function");
+strictEqual(typeof pathWin32.toNamespacedPath, "function");
+strictEqual(typeof procMod.execPath, "string");
+strictEqual(typeof qsMod.parse, "function");
+strictEqual(typeof Stream, "function");
+strictEqual(typeof Readable, "function");
+strictEqual(typeof streamConsumers.text, "function");
+strictEqual(typeof streamPromises.pipeline, "function");
+strictEqual(typeof streamWeb.ReadableStream, "function");
+strictEqual(typeof sdMod.StringDecoder, "function");
+strictEqual(typeof urlMod.URL, "function");
+strictEqual(typeof utilMod.inspect, "function");
+strictEqual(typeof utilTypesMod.isProxy, "function");
+strictEqual(typeof zlibMod.gzipSync, "function");
+
+// Zero ambient global leakage
+for (const key of ["process", "Buffer", "URL", "setTimeout", "ReadableStream", "TextEncoder", "crypto"]) {
+    strictEqual(globalThis[key], undefined, `globalThis.${key} must be undefined`);
+}
+
+// Dynamic import of all 22 supported modules
+const all22 = [
+    "node:assert",
+    "node:assert/strict",
+    "node:buffer",
+    "node:child_process",
+    "node:crypto",
+    "node:events",
+    "node:fs",
+    "node:os",
+    "node:path",
+    "node:path/posix",
+    "node:path/win32",
+    "node:process",
+    "node:querystring",
+    "node:stream",
+    "node:stream/consumers",
+    "node:stream/promises",
+    "node:stream/web",
+    "node:string_decoder",
+    "node:url",
+    "node:util",
+    "node:util/types",
+    "node:zlib",
+];
+for (const spec of all22) {
+    const ns = await import(spec);
+    if (!ns || ns.default === undefined) {
+        throw new Error(`dynamic import(${spec}) missing default export`);
+    }
+}
+
+// V8-only modules must be rejected on Lite
+for (const v8Only of ["node:fs/promises", "node:timers", "node:timers/promises"]) {
+    let loaded = false;
+    try {
+        await import(v8Only);
+        loaded = true;
+    } catch {
+        // expected
+    }
+    strictEqual(loaded, false, `${v8Only} must be rejected on Lite`);
+}
+"#)
+    .expect("all 22 modules and rejections");
+
+    for v8_only in ["node:fs/promises", "node:timers", "node:timers/promises"] {
+        let mut rt = Runtime::new().expect("runtime");
+        let err = rt
+            .run_source("v8_only_static.js", &format!("import '{v8_only}';\n"))
+            .expect_err(&format!("static import '{v8_only}' must fail on Lite"));
+        assert!(err.to_string().contains("node:"), "{err}");
+    }
+}
+
+#[test]
+fn tier1_events_util_assert_querystring_string_decoder() {
+    run(r#"
+import assert from "node:assert";
+import assertStrict from "node:assert/strict";
+import EventEmitter, { once, on, getEventListeners, setMaxListeners, addAbortListener, listenerCount } from "node:events";
+import util, { format, inspect, promisify, callbackify, parseArgs, stripVTControlCharacters, TextEncoder, TextDecoder, isDeepStrictEqual } from "node:util";
+import types from "node:util/types";
+import qs from "node:querystring";
+import { StringDecoder } from "node:string_decoder";
+
+// node:events
+const ee = new EventEmitter();
+const seen = [];
+ee.on("ping", (v) => seen.push(v));
+ee.once("ping", (v) => seen.push(v * 10));
+assert.strictEqual(listenerCount(ee, "ping"), 2);
+assert.strictEqual(getEventListeners(ee, "ping").length, 2);
+ee.emit("ping", 3);
+ee.emit("ping", 4);
+assert.deepStrictEqual(seen, [3, 30, 4]);
+setMaxListeners(5, ee);
+assert.strictEqual(ee.getMaxListeners(), 5);
+
+queueMicrotask(() => ee.emit("done", "ok"));
+const [doneVal] = await once(ee, "done");
+assert.strictEqual(doneVal, "ok");
+
+// on() async iterator + break
+const iter = on(ee, "tick");
+queueMicrotask(() => ee.emit("tick", 1));
+const first = await iter.next();
+assert.deepStrictEqual(first.value, [1]);
+await iter.return();
+
+// addAbortListener with AbortSignal-compatible object
+let abortCb = null;
+const signal = {
+    aborted: false,
+    addEventListener(name, fn) {
+        if (name === "abort") abortCb = fn;
+    },
+    removeEventListener(name, fn) {
+        if (name === "abort" && abortCb === fn) abortCb = null;
+    },
+};
+let aborted = 0;
+const disp1 = addAbortListener(signal, () => { aborted += 1; });
+disp1[Symbol.dispose]();
+assert.strictEqual(abortCb, null);
+
+const disp2 = addAbortListener(signal, () => { aborted += 1; });
+signal.aborted = true;
+abortCb({ type: "abort" });
+assert.strictEqual(aborted, 1);
+disp2[Symbol.dispose]();
+
+// node:util & node:util/types
+assert.strictEqual(format("hi %s #%d %j", "vael", 7, { a: 1 }), 'hi vael #7 {"a":1}');
+assert.ok(inspect({ nested: [1, 2] }).includes("nested"));
+assert.strictEqual(stripVTControlCharacters("\x1b[31mred\x1b[39m"), "red");
+assert.strictEqual(isDeepStrictEqual({ a: [1, 2n] }, { a: [1, 2n] }), true);
+assert.strictEqual(isDeepStrictEqual({ a: 1 }, { a: "1" }), false);
+
+const parsedArgs = parseArgs({
+    args: ["--port", "8080", "-v", "entry.js"],
+    options: {
+        port: { type: "string", short: "p" },
+        verbose: { type: "boolean", short: "v" },
+    },
+    allowPositionals: true,
+});
+assert.strictEqual(parsedArgs.values.port, "8080");
+assert.strictEqual(parsedArgs.values.verbose, true);
+assert.deepStrictEqual(parsedArgs.positionals, ["entry.js"]);
+
+const pFn = promisify((x, cb) => cb(null, x + 1));
+assert.strictEqual(await pFn(41), 42);
+const cFn = callbackify(async (x) => x * 2);
+const cRes = await new Promise((res, rej) => cFn(21, (e, v) => (e ? rej(e) : res(v))));
+assert.strictEqual(cRes, 42);
+
+const enc = new TextEncoder();
+const dec = new TextDecoder("utf-8", { fatal: true });
+assert.strictEqual(dec.decode(enc.encode("hello 🚀")), "hello 🚀");
+assert.throws(() => dec.decode(new Uint8Array([0xff, 0xfe])));
+
+// util.types including utilIsProxy
+const target = { x: 1 };
+const proxy = new Proxy(target, {});
+assert.strictEqual(types.isProxy(proxy), true);
+assert.strictEqual(types.isProxy(target), false);
+assert.strictEqual(util.types.isProxy(proxy), true);
+assert.strictEqual(types.isUint8Array(new Uint8Array(2)), true);
+assert.strictEqual(types.isDate(new Date()), true);
+assert.strictEqual(types.isRegExp(/abc/), true);
+assert.strictEqual(types.isMap(new Map()), true);
+assert.strictEqual(types.isSet(new Set()), true);
+assert.strictEqual(types.isPromise(Promise.resolve()), true);
+
+// node:assert & node:assert/strict
+assert(true);
+assert.equal(1, "1");
+assert.throws(() => assertStrict.equal(1, "1"), assertStrict.AssertionError);
+assert.throws(() => assert.strict.equal(1, "1"), assert.AssertionError);
+await assert.rejects(async () => { throw new Error("boom"); }, /boom/);
+await assert.doesNotReject(Promise.resolve(123));
+assert.match("vaeljs-lite", /lite$/);
+
+// node:querystring (returns null-prototype object matching Node.js)
+assert.deepStrictEqual(
+    qs.parse("a=1&b=two&b=three"),
+    Object.assign(Object.create(null), { a: "1", b: ["two", "three"] }),
+);
+assert.strictEqual(qs.stringify({ a: "1", b: ["two", "three"] }), "a=1&b=two&b=three");
+assert.strictEqual(qs.unescape(qs.escape("a b&c")), "a b&c");
+
+// node:string_decoder
+const sd = new StringDecoder("utf8");
+const rocket = new Uint8Array([0xf0, 0x9f, 0x9a, 0x80]);
+assert.strictEqual(sd.write(rocket.subarray(0, 2)), "");
+assert.strictEqual(sd.write(rocket.subarray(2)), "🚀");
+assert.strictEqual(sd.end(), "");
+"#)
+    .expect("events/util/assert/querystring/string_decoder");
+}
+
+#[test]
+fn tier1_node_streams_and_zlib_sync() {
+    run(r#"
+import assert from "node:assert/strict";
+import Stream, { Readable, Writable, Transform, PassThrough, pipeline, finished } from "node:stream";
+import { pipeline as pipelineAsync, finished as finishedAsync } from "node:stream/promises";
+import zlib from "node:zlib";
+
+// node:stream & stream/promises
+const pt = new PassThrough({ autoDestroy: false });
+const upper = new Transform({
+    autoDestroy: false,
+    transform(chunk, _enc, cb) {
+        cb(null, chunk.toString("utf8").toUpperCase());
+    },
+});
+const outChunks = [];
+const out = new Writable({
+    write(chunk, _enc, cb) {
+        outChunks.push(chunk.toString("utf8"));
+        cb();
+    },
+});
+const p = pipelineAsync(pt, upper, out);
+pt.end("hello stream");
+await p;
+assert.strictEqual(outChunks.join(""), "HELLO STREAM");
+
+// callback pipeline & finished
+const src = Readable.from(["abc"]);
+const chunks = [];
+const dst = new Writable({
+    write(chunk, _enc, cb) {
+        chunks.push(chunk.toString("utf8"));
+        cb();
+    },
+});
+await new Promise((resolve, reject) => {
+    pipeline(src, dst, (err) => (err ? reject(err) : resolve()));
+});
+assert.deepStrictEqual(chunks, ["abc"]);
+
+const finStream = new Writable({
+    write(_chunk, _enc, cb) { cb(); },
+});
+const finP = finishedAsync(finStream);
+finStream.end("bye");
+await finP;
+assert.strictEqual(typeof Stream, "function");
+assert.strictEqual(typeof finished, "function");
+
+// node:zlib (sync only)
+const payload = "vaeljs zlib tier 1 payload ".repeat(10);
+const gz = zlib.gzipSync(payload, { level: 6 });
+assert.strictEqual(zlib.gunzipSync(gz).toString("utf8"), payload);
+assert.strictEqual(zlib.unzipSync(gz).toString("utf8"), payload);
+
+const def = zlib.deflateSync(payload);
+assert.strictEqual(zlib.inflateSync(def).toString("utf8"), payload);
+assert.strictEqual(zlib.unzipSync(def).toString("utf8"), payload);
+
+const raw = zlib.deflateRawSync(payload);
+assert.strictEqual(zlib.inflateRawSync(raw).toString("utf8"), payload);
+
+const infoOut = zlib.gzipSync("abc", { info: true });
+assert.strictEqual(zlib.gunzipSync(infoOut.buffer).toString("utf8"), "abc");
+
+assert.strictEqual(zlib.crc32("123456789"), 0xcbf43926);
+assert.strictEqual(zlib.crc32("56789", zlib.crc32("1234")), 0xcbf43926);
+assert.strictEqual(typeof zlib.constants.Z_BEST_COMPRESSION, "number");
+
+// Async zlib and stream constructors are V8-only and absent on Lite
+for (const asyncKey of ["gzip", "gunzip", "deflate", "inflate", "createGzip", "createGunzip"]) {
+    assert.strictEqual(zlib[asyncKey], undefined, `zlib.${asyncKey} must be undefined on Lite`);
+}
+"#)
+    .expect("node streams and zlib sync");
+}
+
+#[test]
+fn tier1_web_streams_and_consumers() {
+    run(r#"
+import assert from "node:assert/strict";
+import { ReadableStream, WritableStream, TransformStream } from "node:stream/web";
+import consumers from "node:stream/consumers";
+
+const rJson = new ReadableStream({
+    start(c) {
+        c.enqueue('{"ok":');
+        c.enqueue("true}");
+        c.close();
+    },
+});
+assert.deepStrictEqual(await consumers.json(rJson), { ok: true });
+
+const webReadable = new ReadableStream({
+    start(controller) {
+        controller.enqueue("a");
+        controller.enqueue("b");
+        controller.close();
+    },
+});
+const webTransform = new TransformStream({
+    transform(chunk, controller) {
+        controller.enqueue(chunk.toUpperCase());
+    },
+});
+const collected = [];
+const webWritable = new WritableStream({
+    write(chunk) {
+        collected.push(chunk);
+    },
+});
+await webReadable.pipeThrough(webTransform).pipeTo(webWritable);
+assert.deepStrictEqual(collected, ["A", "B"]);
+"#)
+    .expect("web streams and consumers");
+}
+
+#[test]
+fn shipped_upgrades_buffer_path_os_process_fs_crypto_and_caps() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root_str = escape_js_str(tmp.path());
+
+    let script = format!(
+        r#"
+import assert from "node:assert/strict";
+import bufferMod, {{ Buffer, Blob, isUtf8, isAscii, atob, btoa }} from "node:buffer";
+import path from "node:path";
+import os from "node:os";
+import process from "node:process";
+import fs from "node:fs";
+import crypto from "node:crypto";
+
+// node:buffer utf16le + isUtf8 + isAscii + Blob + atob/btoa
+const u16 = Buffer.from("Aé🚀", "utf16le");
+assert.strictEqual(Buffer.byteLength("Aé🚀", "utf16le"), 8);
+assert.strictEqual(u16.toString("utf16le"), "Aé🚀");
+assert.strictEqual(isUtf8(Buffer.from("valid utf8 🚀")), true);
+assert.strictEqual(isUtf8(new Uint8Array([0xff, 0xfe])), false);
+assert.strictEqual(isAscii(Buffer.from("ascii 123")), true);
+assert.strictEqual(isAscii(Buffer.from("é", "utf8")), false);
+assert.strictEqual(atob(btoa("hello")), "hello");
+const blob = new Blob(["hi ", "blob"]);
+assert.strictEqual(await blob.text(), "hi blob");
+assert.strictEqual(typeof bufferMod.constants.MAX_LENGTH, "number");
+
+// node:path matchesGlob + toNamespacedPath
+assert.strictEqual(path.posix.matchesGlob("/src/a/b.ts", "/src/**/*.ts"), true);
+assert.strictEqual(path.posix.matchesGlob("/src/a/b.js", "/src/**/*.ts"), false);
+assert.strictEqual(path.win32.toNamespacedPath("C:\\foo\\bar"), "\\\\?\\C:\\foo\\bar");
+assert.strictEqual(path.posix.toNamespacedPath("/foo/bar"), "/foo/bar");
+
+// node:os availableParallelism, release, devNull
+assert.ok(os.availableParallelism() >= 1);
+assert.strictEqual(typeof os.release(), "string");
+assert.ok(os.devNull === "/dev/null" || os.devNull === "\\\\.\\nul");
+
+// node:process extended fields
+assert.ok(typeof process.argv0 === "string" && process.argv0.length > 0);
+assert.ok(typeof process.execPath === "string" && process.execPath.length > 0);
+assert.ok(Array.isArray(process.execArgv));
+assert.strictEqual(process.stdin.fd, 0);
+assert.strictEqual(process.stdout.fd, 1);
+assert.strictEqual(process.stderr.fd, 2);
+assert.strictEqual(typeof process.stdin.isTTY, "boolean");
+assert.strictEqual(typeof process.stdout.isTTY, "boolean");
+assert.strictEqual(typeof process.stderr.isTTY, "boolean");
+assert.strictEqual(typeof process.uptime(), "number");
+let tickRan = false;
+process.nextTick(() => {{ tickRan = true; }});
+await Promise.resolve();
+assert.strictEqual(tickRan, true);
+
+// node:fs sync upgrades + FdTable cap (256)
+assert.strictEqual(fs.promises, undefined);
+assert.strictEqual(fs.watch, undefined);
+assert.strictEqual(fs.createReadStream, undefined);
+assert.strictEqual(fs.createWriteStream, undefined);
+
+const root = "{root_str}";
+const fdFile = path.join(root, "fd-test.bin");
+const fd = fs.openSync(fdFile, "w+", 0o644);
+assert.ok(fd >= 3);
+const wrote = fs.writeSync(fd, Buffer.from("hello world"), 0, 11, 0);
+assert.strictEqual(wrote, 11);
+fs.fsyncSync(fd);
+const fst = fs.fstatSync(fd);
+assert.strictEqual(fst.isFile(), true);
+assert.strictEqual(fst.size, 11);
+assert.strictEqual(typeof fst.mode, "number");
+assert.strictEqual(typeof fst.atimeMs, "number");
+assert.strictEqual(typeof fst.ctimeMs, "number");
+assert.strictEqual(typeof fst.birthtimeMs, "number");
+assert.strictEqual(fst.isFIFO(), false);
+assert.strictEqual(fst.isSocket(), false);
+assert.strictEqual(fst.isBlockDevice(), false);
+assert.strictEqual(fst.isCharacterDevice(), false);
+
+// In-place readSync into target slice
+const readBuf = Buffer.alloc(16, 0x2e); // '................'
+const nRead = fs.readSync(fd, readBuf, 2, 5, 6); // read "world" into readBuf[2..7]
+assert.strictEqual(nRead, 5);
+assert.strictEqual(readBuf.toString("utf8", 0, 9), "..world..");
+
+// Zero-byte readSync/writeSync edge case
+assert.strictEqual(fs.readSync(fd, Buffer.alloc(0), 0, 0, 0), 0);
+assert.strictEqual(fs.writeSync(fd, Buffer.alloc(0), 0, 0, 0), 0);
+
+fs.ftruncateSync(fd, 5);
+assert.strictEqual(fs.fstatSync(fd).size, 5);
+fs.closeSync(fd);
+assert.throws(() => fs.fstatSync(fd));
+
+fs.truncateSync(fdFile, 3);
+assert.strictEqual(fs.readFileSync(fdFile, "utf8"), "hel");
+fs.accessSync(fdFile, fs.constants.R_OK | fs.constants.W_OK);
+fs.chmodSync(fdFile, 0o600);
+
+const linkPath = path.join(root, "link.bin");
+fs.symlinkSync(fdFile, linkPath);
+assert.strictEqual(fs.readlinkSync(linkPath), fdFile);
+assert.strictEqual(Buffer.isBuffer(fs.readlinkSync(linkPath, "buffer")), true);
+assert.strictEqual(fs.lstatSync(linkPath).isSymbolicLink(), true);
+
+const cpSrc = path.join(root, "cp-src");
+const cpDst = path.join(root, "cp-dst");
+fs.mkdirSync(path.join(cpSrc, "nested"), {{ recursive: true }});
+fs.writeFileSync(path.join(cpSrc, "nested", "a.txt"), "AAA");
+fs.cpSync(cpSrc, cpDst, {{ recursive: true }});
+assert.strictEqual(fs.readFileSync(path.join(cpDst, "nested", "a.txt"), "utf8"), "AAA");
+
+const dirents = fs.readdirSync(path.join(cpDst, "nested"), {{ withFileTypes: true }});
+assert.strictEqual(dirents.length, 1);
+assert.strictEqual(dirents[0].name, "a.txt");
+assert.strictEqual(dirents[0].parentPath, path.join(cpDst, "nested"));
+
+// FdTable cap at 256
+const openFds = [];
+let fdCapHit = false;
+try {{
+    for (let i = 0; i < 300; i++) {{
+        openFds.push(fs.openSync(fdFile, "r"));
+    }}
+}} catch {{
+    fdCapHit = true;
+}} finally {{
+    for (const h of openFds) fs.closeSync(h);
+}}
+assert.strictEqual(openFds.length, 256);
+assert.strictEqual(fdCapHit, true);
+
+// node:crypto sync upgrades + CipherTable cap (1024)
+assert.strictEqual(crypto.scrypt, undefined);
+assert.strictEqual(crypto.hkdf, undefined);
+assert.strictEqual(crypto.pbkdf2, undefined);
+assert.strictEqual(crypto.randomFill, undefined);
+
+const key = crypto.randomBytes(32);
+const ivGcm = crypto.randomBytes(12);
+const aad = Buffer.from("header");
+const cipher = crypto.createCipheriv("aes-256-gcm", key, ivGcm);
+cipher.setAAD(aad);
+cipher.update(Buffer.from("secret "));
+cipher.update(Buffer.from("msg"));
+const ct = cipher.final();
+const tag = cipher.getAuthTag();
+assert.strictEqual(tag.length, 16);
+
+const decipher = crypto.createDecipheriv("aes-256-gcm", key, ivGcm);
+decipher.setAAD(aad);
+decipher.setAuthTag(tag);
+decipher.update(ct);
+assert.strictEqual(decipher.final("utf8"), "secret msg");
+
+// AES-256-CBC with setAutoPadding
+const ivCbc = crypto.randomBytes(16);
+const cbcEnc = crypto.createCipheriv("aes-256-cbc", key, ivCbc);
+cbcEnc.setAutoPadding(true);
+cbcEnc.update("cbc-data");
+const cbcCt = cbcEnc.final();
+const cbcDec = crypto.createDecipheriv("aes-256-cbc", key, ivCbc);
+cbcDec.update(cbcCt);
+assert.strictEqual(cbcDec.final("utf8"), "cbc-data");
+
+// scryptSync & hkdfSync & hash & randomInt & randomFillSync
+const scryptKey = crypto.scryptSync("password", "NaCl", 64, {{ N: 1024, r: 8, p: 16 }});
+assert.strictEqual(scryptKey.length, 64);
+assert.strictEqual(
+    scryptKey.toString("hex"),
+    "fdbabe1c9d3472007856e7190d01e9fe7c6ad7cbc8237830e77376634b3731622eaf30d92e22a3886ff109279d9830dac727afb94a83ee6d8360cbdfa2cc0640",
+);
+
+const hkdfAb = crypto.hkdfSync("sha256", "ikm", "salt", "info", 32);
+assert.ok(hkdfAb instanceof ArrayBuffer);
+assert.strictEqual(hkdfAb.byteLength, 32);
+
+assert.strictEqual(
+    crypto.hash("sha256", "abc"),
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+);
+
+for (let i = 0; i < 20; i++) {{
+    const r = crypto.randomInt(10, 20);
+    assert.ok(Number.isInteger(r) && r >= 10 && r < 20);
+}}
+
+const fillTarget = new Uint8Array(12);
+assert.strictEqual(crypto.randomFillSync(fillTarget, 2, 6), fillTarget);
+assert.strictEqual(fillTarget[0], 0);
+assert.strictEqual(fillTarget[1], 0);
+assert.strictEqual(fillTarget[8], 0);
+
+// webcrypto digest & AES-GCM
+const webDigest = await crypto.webcrypto.subtle.digest("SHA-256", Buffer.from("abc"));
+assert.strictEqual(
+    Buffer.from(webDigest).toString("hex"),
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+);
+
+// CipherTable cap at 1024 (4 ciphers opened above remain in table until runtime drop)
+let openedCiphers = 4;
+let cipherCapErr;
+try {{
+    for (let i = 0; i < 1100; i++) {{
+        crypto.createCipheriv("aes-256-gcm", key, ivGcm);
+        openedCiphers++;
+    }}
+}} catch (err) {{
+    cipherCapErr = err;
+}}
+assert.strictEqual(openedCiphers, 1024);
+assert.ok(cipherCapErr instanceof Error);
+assert.strictEqual(cipherCapErr.code, "VAEL_CRYPTO_TOO_MANY_OBJECTS");
+"#
+    );
+
+    run(&script).expect("shipped upgrades and caps");
+    assert!(fs::metadata(tmp.path()).is_ok());
+}

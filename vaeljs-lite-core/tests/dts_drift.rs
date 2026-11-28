@@ -183,16 +183,28 @@ for (const specifier of list) {{
 }}
 
 const nodeList = [
+    "node:assert",
+    "node:assert/strict",
     "node:buffer",
     "node:child_process",
     "node:crypto",
+    "node:events",
     "node:fs",
     "node:os",
     "node:path",
     "node:path/posix",
     "node:path/win32",
     "node:process",
+    "node:querystring",
+    "node:stream",
+    "node:stream/consumers",
+    "node:stream/promises",
+    "node:stream/web",
+    "node:string_decoder",
     "node:url",
+    "node:util",
+    "node:util/types",
+    "node:zlib",
 ];
 for (const specifier of nodeList) {{
     if (Vael.getBuiltInModule(specifier) !== undefined) {{
