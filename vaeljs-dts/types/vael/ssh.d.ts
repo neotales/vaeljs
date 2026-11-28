@@ -1,9 +1,13 @@
 /**
- * Synchronous SSH command execution with mandatory host-key verification.
+ * Synchronous SSH command execution and native SFTP (`conn.sftp.*`) with
+ * mandatory host-key verification.
  *
  * Available in both `vjs` (`vaeljs`) and `vjs-lite` (`vaeljs-lite`) runtimes.
- * Enforces explicit host-key pinning via `hostKey` or in-memory `knownHosts`
- * and never reads user `~/.ssh/` configuration or identity files.
+ * Enforces explicit host-key pinning via `hostKey` or in-memory `knownHosts`,
+ * supports password, in-memory private-key, and explicit SSH agent
+ * authentication (including `agentSocket` for Unix sockets and Windows OpenSSH
+ * named pipes such as `\\.\pipe\openssh-ssh-agent`), and never reads user
+ * `~/.ssh/` configuration or identity files.
  *
  * @example
  * ```ts
@@ -19,6 +23,8 @@
  * try {
  *   const res = conn.exec("uname -a");
  *   console.log(res.status, res.stdout.byteLength);
+ *   const entries = conn.sftp.readDir("/tmp");
+ *   console.log(entries.length);
  * } finally {
  *   conn.close();
  * }
@@ -58,6 +64,8 @@ declare module "vael:ssh" {
   /**
    * Error codes reported on `SshError.code` (`name = "SshError"`).
    *
+   * `"VAEL_SSH_SFTP"` was added in `0.0.0-alpha.2`.
+   *
    * @since 0.0.0-alpha.0
    */
   export type SshErrorCode =
@@ -76,6 +84,8 @@ declare module "vael:ssh" {
     | "VAEL_SSH_LIMIT"
     | "VAEL_SSH_CLOSED"
     | "VAEL_SSH_IO"
+    /** SFTP protocol or remote filesystem error. @since 0.0.0-alpha.2 */
+    | "VAEL_SSH_SFTP"
     | "VAEL_SSH_INTERNAL";
 
   /**
@@ -99,7 +109,7 @@ declare module "vael:ssh" {
 
   /**
    * Authentication method: supply **exactly one** of `password`, `privateKey`,
-   * or `agent: true`.
+   * or SSH agent (`agent: true` and/or `agentSocket`).
    *
    * @since 0.0.0-alpha.0
    */
@@ -113,6 +123,8 @@ declare module "vael:ssh" {
         passphrase?: undefined;
         /** Must be omitted or `false` for password authentication. @since 0.0.0-alpha.0 */
         agent?: false;
+        /** Must be omitted for password authentication. @since 0.0.0-alpha.2 */
+        agentSocket?: undefined;
       }
     | {
         /**
@@ -128,15 +140,54 @@ declare module "vael:ssh" {
         password?: undefined;
         /** Must be omitted or `false` for key authentication. @since 0.0.0-alpha.0 */
         agent?: false;
+        /** Must be omitted for key authentication. @since 0.0.0-alpha.2 */
+        agentSocket?: undefined;
       }
     | {
         /**
-         * Explicit Unix-only opt-in to authenticate via `SSH_AUTH_SOCK` after
+         * Explicit opt-in to authenticate via the platform SSH agent after
          * host-key verification (tries up to 16 identities).
+         *
+         * When `agentSocket` is omitted, uses `SSH_AUTH_SOCK` on Unix or the
+         * Windows OpenSSH agent named pipe (`\\.\pipe\openssh-ssh-agent`).
          *
          * @since 0.0.0-alpha.0
          */
         agent: true;
+        /**
+         * Optional explicit Unix socket path or Windows OpenSSH named pipe
+         * (`\\.\pipe\openssh-ssh-agent`), max 4096 bytes. Overrides
+         * `SSH_AUTH_SOCK` on Unix and the default named pipe on Windows.
+         *
+         * @since 0.0.0-alpha.2
+         */
+        agentSocket?: string;
+        /** Must be omitted for agent authentication. @since 0.0.0-alpha.0 */
+        password?: undefined;
+        /** Must be omitted for agent authentication. @since 0.0.0-alpha.0 */
+        privateKey?: undefined;
+        /** Must be omitted for agent authentication. @since 0.0.0-alpha.0 */
+        passphrase?: undefined;
+      }
+    | {
+        /**
+         * Optional explicit opt-in to authenticate via the platform SSH agent
+         * after host-key verification (tries up to 16 identities).
+         *
+         * When `agentSocket` is supplied, `agent` may be `true` or omitted;
+         * `agent: false` is rejected.
+         *
+         * @since 0.0.0-alpha.0
+         */
+        agent?: true;
+        /**
+         * Explicit Unix socket path or Windows OpenSSH named pipe
+         * (`\\.\pipe\openssh-ssh-agent`), max 4096 bytes. Overrides
+         * `SSH_AUTH_SOCK` on Unix and the default named pipe on Windows.
+         *
+         * @since 0.0.0-alpha.2
+         */
+        agentSocket: string;
         /** Must be omitted for agent authentication. @since 0.0.0-alpha.0 */
         password?: undefined;
         /** Must be omitted for agent authentication. @since 0.0.0-alpha.0 */
@@ -161,6 +212,8 @@ declare module "vael:ssh" {
     connectTimeoutMs?: number;
     /** Per-command execution timeout in ms (`1..=600_000`, default `30_000`). @since 0.0.0-alpha.0 */
     execTimeoutMs?: number;
+    /** Per-operation SFTP timeout in ms (`1..=600_000`, default `60_000`). @since 0.0.0-alpha.2 */
+    sftpTimeoutMs?: number;
   } & SshHostTrustOptions &
     SshAuthOptions;
 
@@ -177,14 +230,240 @@ declare module "vael:ssh" {
   }
 
   /**
-   * Synchronous, authenticated SSH command-execution connection returned by
-   * `connect(options)`.
+   * Remote file or directory metadata returned by `SshSftp.stat` and
+   * `SshSftp.readDir`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface SftpStat {
+    /** File size in bytes (`0` when omitted by the server). @since 0.0.0-alpha.2 */
+    readonly size: number;
+    /** Whether POSIX mode bits indicate a regular file. @since 0.0.0-alpha.2 */
+    readonly isFile: boolean;
+    /** Whether POSIX mode bits indicate a directory. @since 0.0.0-alpha.2 */
+    readonly isDir: boolean;
+    /** Whether POSIX mode bits indicate a symbolic link. @since 0.0.0-alpha.2 */
+    readonly isSymlink: boolean;
+    /** Raw POSIX `st_mode` permissions word when provided by the server, or `null`. @since 0.0.0-alpha.2 */
+    readonly permissions: number | null;
+    /** Owning user ID when provided by the server, or `null`. @since 0.0.0-alpha.2 */
+    readonly uid: number | null;
+    /** Owning group ID when provided by the server, or `null`. @since 0.0.0-alpha.2 */
+    readonly gid: number | null;
+    /** Last access timestamp (Unix seconds) when provided by the server, or `null`. @since 0.0.0-alpha.2 */
+    readonly atime: number | null;
+    /** Last modification timestamp (Unix seconds) when provided by the server, or `null`. @since 0.0.0-alpha.2 */
+    readonly mtime: number | null;
+  }
+
+  /**
+   * One directory entry returned by `SshSftp.readDir`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface SftpDirEntry {
+    /** Entry name (excluding `"."` and `".."`). @since 0.0.0-alpha.2 */
+    readonly name: string;
+    /** Long listing string supplied by the SFTP server. @since 0.0.0-alpha.2 */
+    readonly longName: string;
+    /** Entry metadata attributes. @since 0.0.0-alpha.2 */
+    readonly stat: SftpStat;
+  }
+
+  /**
+   * Options accepted by `SshSftp.readDir`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface SftpReadDirOptions {
+    /** Maximum number of directory entries to return (`1..=100_000`, default `100_000`). @since 0.0.0-alpha.2 */
+    maxEntries?: number;
+  }
+
+  /**
+   * Options accepted by `SshSftp.mkdir`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface SftpMkdirOptions {
+    /** POSIX permission bits (`0..=0o7777`) applied to the new directory. @since 0.0.0-alpha.2 */
+    mode?: number;
+  }
+
+  /**
+   * Options accepted by `SshSftp.upload`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface SftpUploadOptions {
+    /** Maximum bytes allowed to transfer (`1..=536_870_912`, default `67_108_864`). @since 0.0.0-alpha.2 */
+    maxBytes?: number;
+    /** Whether an existing remote file may be overwritten (default `true`). @since 0.0.0-alpha.2 */
+    overwrite?: boolean;
+    /** Optional POSIX permission bits (`0..=0o7777`) applied to the remote file. @since 0.0.0-alpha.2 */
+    mode?: number;
+    /** Whether symbolic links are followed on the local source path (default `false`). @since 0.0.0-alpha.2 */
+    followSymlinks?: boolean;
+  }
+
+  /**
+   * Options accepted by `SshSftp.download`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface SftpDownloadOptions {
+    /** Maximum bytes allowed to transfer (`1..=536_870_912`, default `67_108_864`). @since 0.0.0-alpha.2 */
+    maxBytes?: number;
+    /** Whether an existing local destination file may be overwritten (default `true`). @since 0.0.0-alpha.2 */
+    overwrite?: boolean;
+  }
+
+  /**
+   * Summary returned by `SshSftp.upload` and `SshSftp.download`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface SftpTransferResult {
+    /** Total number of payload bytes transferred. @since 0.0.0-alpha.2 */
+    readonly bytesTransferred: number;
+  }
+
+  /**
+   * Synchronous SFTP v3 client scoped to an authenticated `SshConnection`.
+   *
+   * Pre-flight validation errors and SFTP protocol status errors
+   * (`"VAEL_SSH_SFTP"`) leave the parent `SshConnection` open. Fatal transport,
+   * session, or `sftpTimeoutMs` deadline errors close the connection.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface SshSftp {
+    /**
+     * Query metadata (following symbolic links) for a remote path.
+     *
+     * @param remotePath Remote file or directory path (non-empty, max 4096 bytes, no NUL bytes).
+     * @returns Remote metadata attributes.
+     * @throws {TypeError} on wrong argument count or non-string `remotePath`.
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`,
+     * `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_SFTP"`, `"VAEL_SSH_TIMEOUT"`,
+     * `"VAEL_SSH_IO"`, `"VAEL_SSH_SESSION"`, or `"VAEL_SSH_INTERNAL"`.
+     * @since 0.0.0-alpha.2
+     */
+    stat(remotePath: string): SftpStat;
+
+    /**
+     * List directory entries at `remotePath` (excluding `"."` and `".."`).
+     *
+     * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
+     * @param options Optional directory listing limits.
+     * @returns Array of directory entries and their metadata.
+     * @throws {TypeError} on invalid arguments or unknown option keys.
+     * @throws {RangeError} on out-of-range `maxEntries`.
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`,
+     * `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_LIMIT"`, `"VAEL_SSH_SFTP"`,
+     * `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_IO"`, `"VAEL_SSH_SESSION"`, or
+     * `"VAEL_SSH_INTERNAL"`.
+     * @since 0.0.0-alpha.2
+     */
+    readDir(remotePath: string, options?: SftpReadDirOptions): readonly SftpDirEntry[];
+
+    /**
+     * Create a remote directory at `remotePath`.
+     *
+     * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
+     * @param options Optional POSIX directory permissions.
+     * @throws {TypeError} on invalid arguments or unknown option keys.
+     * @throws {RangeError} on out-of-range `mode`.
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`,
+     * `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_SFTP"`, `"VAEL_SSH_TIMEOUT"`,
+     * `"VAEL_SSH_IO"`, `"VAEL_SSH_SESSION"`, or `"VAEL_SSH_INTERNAL"`.
+     * @since 0.0.0-alpha.2
+     */
+    mkdir(remotePath: string, options?: SftpMkdirOptions): void;
+
+    /**
+     * Remove a remote file or symbolic link at `remotePath`.
+     *
+     * @param remotePath Remote file or symlink path (non-empty, max 4096 bytes, no NUL bytes).
+     * @throws {TypeError} on wrong argument count or non-string `remotePath`.
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`,
+     * `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_SFTP"`, `"VAEL_SSH_TIMEOUT"`,
+     * `"VAEL_SSH_IO"`, `"VAEL_SSH_SESSION"`, or `"VAEL_SSH_INTERNAL"`.
+     * @since 0.0.0-alpha.2
+     */
+    remove(remotePath: string): void;
+
+    /**
+     * Remove an empty remote directory at `remotePath`.
+     *
+     * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
+     * @throws {TypeError} on wrong argument count or non-string `remotePath`.
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`,
+     * `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_SFTP"`, `"VAEL_SSH_TIMEOUT"`,
+     * `"VAEL_SSH_IO"`, `"VAEL_SSH_SESSION"`, or `"VAEL_SSH_INTERNAL"`.
+     * @since 0.0.0-alpha.2
+     */
+    rmdir(remotePath: string): void;
+
+    /**
+     * Upload a local file to `remotePath` over SFTP.
+     *
+     * @param localPath Local source file path.
+     * @param remotePath Remote destination file path (non-empty, max 4096 bytes, no NUL bytes).
+     * @param options Optional transfer size, overwrite, mode, and symlink settings.
+     * @returns Transfer summary containing `bytesTransferred`.
+     * @throws {TypeError} on invalid arguments or unknown option keys.
+     * @throws {RangeError} on out-of-range `maxBytes` or `mode`.
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`,
+     * `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_LIMIT"`, `"VAEL_SSH_SFTP"`,
+     * `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_IO"`, `"VAEL_SSH_SESSION"`, or
+     * `"VAEL_SSH_INTERNAL"`.
+     * @since 0.0.0-alpha.2
+     */
+    upload(
+      localPath: string,
+      remotePath: string,
+      options?: SftpUploadOptions,
+    ): SftpTransferResult;
+
+    /**
+     * Download a remote file at `remotePath` to `localPath` over SFTP.
+     *
+     * @param remotePath Remote source file path (non-empty, max 4096 bytes, no NUL bytes).
+     * @param localPath Local destination file path.
+     * @param options Optional transfer size and overwrite settings.
+     * @returns Transfer summary containing `bytesTransferred`.
+     * @throws {TypeError} on invalid arguments or unknown option keys.
+     * @throws {RangeError} on out-of-range `maxBytes`.
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`,
+     * `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_LIMIT"`, `"VAEL_SSH_SFTP"`,
+     * `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_IO"`, `"VAEL_SSH_SESSION"`, or
+     * `"VAEL_SSH_INTERNAL"`.
+     * @since 0.0.0-alpha.2
+     */
+    download(
+      remotePath: string,
+      localPath: string,
+      options?: SftpDownloadOptions,
+    ): SftpTransferResult;
+  }
+
+  /**
+   * Synchronous, authenticated SSH command-execution and SFTP connection
+   * returned by `connect(options)`.
    *
    * @since 0.0.0-alpha.0
    */
   export interface SshConnection {
-    /** Whether this connection is closed and can no longer run commands. @since 0.0.0-alpha.0 */
+    /** Whether this connection is closed and can no longer run commands or SFTP operations. @since 0.0.0-alpha.0 */
     readonly closed: boolean;
+
+    /**
+     * Synchronous SFTP v3 client bound to this connection.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    readonly sftp: SshSftp;
 
     /**
      * Synchronously execute a single command on the remote host.
@@ -219,7 +498,7 @@ declare module "vael:ssh" {
 
     /**
      * Close the underlying socket. Idempotent; does not send an SSH disconnect
-     * packet. Subsequent `exec` calls throw `VAEL_SSH_CLOSED`.
+     * packet. Subsequent `exec` and `sftp` calls throw `VAEL_SSH_CLOSED`.
      *
      * @since 0.0.0-alpha.0
      */
