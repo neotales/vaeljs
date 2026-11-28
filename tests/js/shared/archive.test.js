@@ -1,0 +1,468 @@
+import test from "vael:test";
+import assert from "vael:assert";
+import { tmpdir } from "node:os";
+import { join } from "vael:path";
+import { exists, mkdir, readFile, readTextFile, remove, writeFile, writeTextFile } from "vael:fs";
+import { v4 } from "vael:uuid";
+import * as archiveMod from "vael:archive";
+import {
+    ArchiveError,
+    createSync,
+    detectFormat,
+    extractSync,
+    listSync,
+    packBytesSync,
+    readEntrySync,
+    unpackBytesSync,
+} from "vael:archive";
+
+const EXPECTED_LITE_EXPORTS = [
+    "ArchiveError",
+    "createSync",
+    "detectFormat",
+    "extractSync",
+    "listSync",
+    "packBytesSync",
+    "readEntrySync",
+    "unpackBytesSync",
+];
+
+const EXPECTED_V8_EXPORTS = [
+    "ArchiveError",
+    "create",
+    "createSync",
+    "detectFormat",
+    "extract",
+    "extractSync",
+    "list",
+    "listSync",
+    "packBytesSync",
+    "readEntry",
+    "readEntrySync",
+    "unpackBytesSync",
+];
+
+const ALL_FORMATS = ["tar", "tar.gz", "tar.zst", "zip"];
+
+function withTempDir(fn) {
+    const root = join(tmpdir(), `vaeljs-archive-test-${v4()}`);
+    mkdir(root, { recursive: true });
+    let threw = false;
+    try {
+        return fn(root);
+    } catch (err) {
+        threw = true;
+        throw err;
+    } finally {
+        if (exists(root)) {
+            if (threw) {
+                try {
+                    remove(root, { recursive: true });
+                } catch {
+                    // Never mask the original failure thrown by `fn`.
+                }
+            } else {
+                remove(root, { recursive: true });
+            }
+        }
+    }
+}
+
+async function withTempDirAsync(fn) {
+    const root = join(tmpdir(), `vaeljs-archive-async-test-${v4()}`);
+    mkdir(root, { recursive: true });
+    let threw = false;
+    try {
+        return await fn(root);
+    } catch (err) {
+        threw = true;
+        throw err;
+    } finally {
+        if (exists(root)) {
+            if (threw) {
+                try {
+                    remove(root, { recursive: true });
+                } catch {
+                    // Never mask the original failure thrown by `fn`.
+                }
+            } else {
+                remove(root, { recursive: true });
+            }
+        }
+    }
+}
+
+function assertArchiveError(fn, expectedCode) {
+    let caught;
+    try {
+        fn();
+    } catch (err) {
+        caught = err;
+    }
+    assert.ok(caught instanceof Error, `expected Error (${expectedCode}), got ${caught}`);
+    assert.ok(
+        caught instanceof ArchiveError,
+        `expected ArchiveError, got ${caught?.constructor?.name}`,
+    );
+    assert.strictEquals(caught.name, "ArchiveError");
+    assert.strictEquals(
+        caught.code,
+        expectedCode,
+        `expected ${expectedCode}, got ${caught.code} (${caught.message})`,
+    );
+    assert.strictEquals(typeof caught.message, "string");
+    assert.ok(caught.message.length > 0, "ArchiveError message must not be empty");
+    return caught;
+}
+
+function utf8Bytes(text) {
+    const out = new Uint8Array(text.length);
+    for (let i = 0; i < text.length; i += 1) {
+        out[i] = text.charCodeAt(i);
+    }
+    return out;
+}
+
+function asciiWrite(buf, offset, text) {
+    for (let i = 0; i < text.length; i += 1) {
+        buf[offset + i] = text.charCodeAt(i);
+    }
+}
+
+function buildMaliciousTarEntry(entryPath, payloadText) {
+    const payload = utf8Bytes(payloadText);
+    const header = new Uint8Array(512);
+    asciiWrite(header, 0, entryPath);
+    asciiWrite(header, 100, "0000644\0");
+    asciiWrite(header, 108, "0000000\0");
+    asciiWrite(header, 116, "0000000\0");
+    asciiWrite(header, 124, `${payload.length.toString(8).padStart(11, "0")}\0`);
+    asciiWrite(header, 136, "00000000000\0");
+    header.fill(0x20, 148, 156);
+    header[156] = 0x30; // '0' regular file
+    asciiWrite(header, 257, "ustar\0");
+    asciiWrite(header, 263, "00");
+
+    let csum = 0;
+    for (let i = 0; i < 512; i += 1) {
+        csum += header[i];
+    }
+    asciiWrite(header, 148, `${csum.toString(8).padStart(6, "0")}\0 `);
+
+    const dataPaddedLen = Math.ceil(payload.length / 512) * 512;
+    const out = new Uint8Array(512 + dataPaddedLen + 1024);
+    out.set(header, 0);
+    out.set(payload, 512);
+    return out;
+}
+
+function crc32(bytes) {
+    let crc = 0xffffffff;
+    for (let i = 0; i < bytes.length; i += 1) {
+        crc ^= bytes[i];
+        for (let b = 0; b < 8; b += 1) {
+            crc = (crc & 1) !== 0 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1;
+        }
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+}
+
+function writeU16Le(buf, offset, val) {
+    buf[offset] = val & 0xff;
+    buf[offset + 1] = (val >>> 8) & 0xff;
+}
+
+function writeU32Le(buf, offset, val) {
+    buf[offset] = val & 0xff;
+    buf[offset + 1] = (val >>> 8) & 0xff;
+    buf[offset + 2] = (val >>> 16) & 0xff;
+    buf[offset + 3] = (val >>> 24) & 0xff;
+}
+
+function buildMaliciousZipEntry(entryPath, payloadText) {
+    const name = utf8Bytes(entryPath);
+    const payload = utf8Bytes(payloadText);
+    const crc = crc32(payload);
+
+    const lfh = new Uint8Array(30 + name.length + payload.length);
+    writeU32Le(lfh, 0, 0x04034b50);
+    writeU16Le(lfh, 4, 20);
+    writeU16Le(lfh, 6, 0x0800);
+    writeU16Le(lfh, 8, 0); // Stored
+    writeU32Le(lfh, 14, crc);
+    writeU32Le(lfh, 18, payload.length);
+    writeU32Le(lfh, 22, payload.length);
+    writeU16Le(lfh, 26, name.length);
+    lfh.set(name, 30);
+    lfh.set(payload, 30 + name.length);
+
+    const cdOffset = lfh.length;
+    const cd = new Uint8Array(46 + name.length);
+    writeU32Le(cd, 0, 0x02014b50);
+    writeU16Le(cd, 4, (3 << 8) | 20);
+    writeU16Le(cd, 6, 20);
+    writeU16Le(cd, 8, 0x0800);
+    writeU16Le(cd, 10, 0); // Stored
+    writeU32Le(cd, 16, crc);
+    writeU32Le(cd, 20, payload.length);
+    writeU32Le(cd, 24, payload.length);
+    writeU16Le(cd, 28, name.length);
+    writeU32Le(cd, 38, 0o100644 << 16);
+    writeU32Le(cd, 42, 0);
+    cd.set(name, 46);
+
+    const eocd = new Uint8Array(22);
+    writeU32Le(eocd, 0, 0x06054b50);
+    writeU16Le(eocd, 8, 1);
+    writeU16Le(eocd, 10, 1);
+    writeU32Le(eocd, 12, cd.length);
+    writeU32Le(eocd, 16, cdOffset);
+
+    const out = new Uint8Array(lfh.length + cd.length + eocd.length);
+    out.set(lfh, 0);
+    out.set(cd, lfh.length);
+    out.set(eocd, lfh.length + cd.length);
+    return out;
+}
+
+test("vael:archive exposes frozen module shape matching profile", async () => {
+    const list = Vael.getBuiltInModulesList();
+    assert.ok(list.includes("vael:archive"), "vael:archive missing from Vael.getBuiltInModulesList()");
+    assert.ok(!list.includes("archive"), "bare archive must not be listed");
+    assert.strictEquals(Vael.getBuiltInModule("archive"), undefined);
+
+    const reg = Vael.getBuiltInModule("vael:archive");
+    assert.ok(reg !== undefined && typeof reg === "object" && reg !== null);
+    assert.strictEquals(Vael.getBuiltInModule("vael:archive"), reg);
+    assert.strictEquals(Object.isFrozen(reg), true);
+    assert.strictEquals(Object.isExtensible(archiveMod), false);
+    assert.ok(!("default" in archiveMod), "vael:archive must not have a default export");
+
+    const dyn = await import("vael:archive");
+    assert.strictEquals(dyn, archiveMod);
+    assert.ok(archiveMod !== reg, "module namespace must be distinct from registry");
+
+    const expected = Vael.engine === "vael" ? EXPECTED_V8_EXPORTS : EXPECTED_LITE_EXPORTS;
+    assert.equals(Object.keys(archiveMod).sort(), expected);
+    assert.equals(Object.keys(reg).sort(), expected);
+
+    const syncMap = {
+        ArchiveError,
+        createSync,
+        detectFormat,
+        extractSync,
+        listSync,
+        packBytesSync,
+        readEntrySync,
+        unpackBytesSync,
+    };
+    for (const [name, fn] of Object.entries(syncMap)) {
+        assert.strictEquals(fn, reg[name], `${name} named import mismatch`);
+        assert.strictEquals(archiveMod[name], reg[name], `${name} namespace mismatch`);
+        assert.strictEquals(dyn[name], reg[name], `${name} dynamic import mismatch`);
+    }
+
+    assert.ok(ArchiveError.prototype instanceof Error);
+    const err = new ArchiveError("VAEL_ARCHIVE_INVALID_FORMAT", "bad format");
+    assert.ok(err instanceof Error);
+    assert.ok(err instanceof ArchiveError);
+    assert.strictEquals(err.name, "ArchiveError");
+    assert.strictEquals(err.code, "VAEL_ARCHIVE_INVALID_FORMAT");
+});
+
+test("vael:archive detectFormat recognizes all 4 formats from paths and bytes", () => {
+    assert.strictEquals(detectFormat("bundle.tar"), "tar");
+    assert.strictEquals(detectFormat("bundle.tar.gz"), "tar.gz");
+    assert.strictEquals(detectFormat("bundle.tgz"), "tar.gz");
+    assert.strictEquals(detectFormat("bundle.tar.zst"), "tar.zst");
+    assert.strictEquals(detectFormat("bundle.tzst"), "tar.zst");
+    assert.strictEquals(detectFormat("bundle.zip"), "zip");
+    assert.strictEquals(detectFormat("bundle.txt"), null);
+    assert.strictEquals(detectFormat(new Uint8Array(0)), null);
+    assert.strictEquals(detectFormat(Uint8Array.from([1, 2, 3, 4])), null);
+});
+
+test("vael:archive packBytesSync and unpackBytesSync round-trip across all 4 formats", () => {
+    const entries = [
+        { path: "pkg", isDir: true },
+        { path: "pkg/hello.txt", data: "hello vael archive\n" },
+        { path: "pkg/bin.dat", data: Uint8Array.from([0, 1, 127, 128, 255]) },
+    ];
+
+    for (const format of ALL_FORMATS) {
+        const packed = packBytesSync(entries, { format });
+        assert.ok(packed instanceof Uint8Array && packed.length > 0, `${format} packed empty`);
+        assert.strictEquals(detectFormat(packed), format, `detectFormat mismatch for ${format}`);
+
+        const unpacked = unpackBytesSync(packed);
+        assert.strictEquals(unpacked.length, 3, `${format} entry count mismatch`);
+
+        assert.strictEquals(unpacked[0].path, "pkg");
+        assert.strictEquals(unpacked[0].isDir, true);
+        assert.strictEquals(unpacked[0].size, 0);
+        assert.strictEquals(unpacked[0].data.length, 0);
+
+        assert.strictEquals(unpacked[1].path, "pkg/hello.txt");
+        assert.strictEquals(unpacked[1].isDir, false);
+        assert.strictEquals(unpacked[1].size, 19);
+        assert.equals(Array.from(unpacked[1].data), Array.from(utf8Bytes("hello vael archive\n")));
+
+        assert.strictEquals(unpacked[2].path, "pkg/bin.dat");
+        assert.strictEquals(unpacked[2].isDir, false);
+        assert.strictEquals(unpacked[2].size, 5);
+        assert.equals(Array.from(unpacked[2].data), [0, 1, 127, 128, 255]);
+    }
+});
+
+test("vael:archive createSync, listSync, readEntrySync, and extractSync round-trip across all 4 formats", () => {
+    withTempDir((root) => {
+        const srcDir = join(root, "src");
+        const subDir = join(srcDir, "nested");
+        mkdir(subDir, { recursive: true });
+        writeTextFile(join(srcDir, "readme.txt"), "archive disk round-trip");
+        writeFile(join(subDir, "bytes.bin"), Uint8Array.from([10, 20, 30, 40]));
+
+        for (const format of ALL_FORMATS) {
+            const ext = format;
+            const archivePath = join(root, `bundle.${ext}`);
+            const outDir = join(root, `out-${ext.replace(".", "_")}`);
+            mkdir(outDir, { recursive: true });
+
+            const created = createSync(
+                archivePath,
+                [{ path: srcDir, archivePath: "pkg" }],
+                { format },
+            );
+            assert.strictEquals(created.path, archivePath);
+            assert.ok(created.entriesWritten >= 3);
+            assert.ok(created.archiveBytes > 0);
+            assert.ok(exists(archivePath));
+
+            const listing = listSync(archivePath);
+            const paths = listing.map((e) => e.path);
+            assert.ok(paths.includes("pkg/readme.txt"), `${format} listing missing pkg/readme.txt`);
+            assert.ok(paths.includes("pkg/nested/bytes.bin"), `${format} listing missing pkg/nested/bytes.bin`);
+
+            const readmeBytes = readEntrySync(archivePath, "pkg/readme.txt");
+            assert.equals(Array.from(readmeBytes), Array.from(utf8Bytes("archive disk round-trip")));
+
+            const extracted = extractSync(archivePath, outDir);
+            assert.strictEquals(extracted.filesExtracted, 2);
+            assert.ok(extracted.totalBytes >= 27);
+            assert.strictEquals(readTextFile(join(outDir, "pkg", "readme.txt")), "archive disk round-trip");
+            assert.equals(
+                Array.from(readFile(join(outDir, "pkg", "nested", "bytes.bin"))),
+                [10, 20, 30, 40],
+            );
+        }
+    });
+});
+
+if (Vael.engine === "vael") {
+    test("vael:archive async create, list, readEntry, and extract round-trip on V8", async () => {
+        await withTempDirAsync(async (root) => {
+            const srcDir = join(root, "src");
+            mkdir(srcDir, { recursive: true });
+            writeTextFile(join(srcDir, "async.txt"), "async archive payload");
+
+            const archivePath = join(root, "async.tar.zst");
+            const outDir = join(root, "out");
+            mkdir(outDir, { recursive: true });
+
+            const created = await archiveMod.create(
+                archivePath,
+                [{ path: srcDir, archivePath: "app" }],
+                { format: "tar.zst" },
+            );
+            assert.ok(created.entriesWritten >= 2);
+
+            const listing = await archiveMod.list(archivePath);
+            assert.ok(listing.some((entry) => entry.path === "app/async.txt"));
+
+            const bytes = await archiveMod.readEntry(archivePath, "app/async.txt");
+            assert.equals(Array.from(bytes), Array.from(utf8Bytes("async archive payload")));
+
+            const extracted = await archiveMod.extract(archivePath, outDir);
+            assert.strictEquals(extracted.filesExtracted, 1);
+            assert.strictEquals(readTextFile(join(outDir, "app", "async.txt")), "async archive payload");
+        });
+    });
+}
+
+test("vael:archive blocks zip-slip ../escape traversal and enforces overwrite: false", () => {
+    assertArchiveError(
+        () => packBytesSync([{ path: "../escape.txt", data: "evil" }], { format: "tar" }),
+        "VAEL_ARCHIVE_UNSAFE_PATH",
+    );
+
+    const maliciousTar = buildMaliciousTarEntry("../escape.txt", "evil");
+    const maliciousZip = buildMaliciousZipEntry("../escape.txt", "evil");
+
+    assertArchiveError(() => unpackBytesSync(maliciousTar), "VAEL_ARCHIVE_UNSAFE_PATH");
+    assertArchiveError(() => unpackBytesSync(maliciousZip), "VAEL_ARCHIVE_UNSAFE_PATH");
+
+    withTempDir((root) => {
+        const evilTarPath = join(root, "evil.tar");
+        const evilZipPath = join(root, "evil.zip");
+        const extractDir = join(root, "nested", "extract");
+        mkdir(extractDir, { recursive: true });
+        writeFile(evilTarPath, maliciousTar);
+        writeFile(evilZipPath, maliciousZip);
+
+        assertArchiveError(() => extractSync(evilTarPath, extractDir), "VAEL_ARCHIVE_UNSAFE_PATH");
+        assertArchiveError(() => extractSync(evilZipPath, extractDir), "VAEL_ARCHIVE_UNSAFE_PATH");
+        assert.strictEquals(exists(join(root, "nested", "escape.txt")), false);
+
+        // overwrite: false -> VAEL_ARCHIVE_ALREADY_EXISTS on createSync and extractSync
+        const srcFile = join(root, "hello.txt");
+        writeTextFile(srcFile, "hello");
+        const archivePath = join(root, "exists.tar.gz");
+        createSync(archivePath, [{ path: srcFile, archivePath: "hello.txt" }], { format: "tar.gz" });
+
+        assertArchiveError(
+            () =>
+                createSync(archivePath, [{ path: srcFile, archivePath: "hello.txt" }], {
+                    format: "tar.gz",
+                    overwrite: false,
+                }),
+            "VAEL_ARCHIVE_ALREADY_EXISTS",
+        );
+
+        const destDir = join(root, "dest");
+        mkdir(destDir, { recursive: true });
+        extractSync(archivePath, destDir);
+        assertArchiveError(
+            () => extractSync(archivePath, destDir, { overwrite: false }),
+            "VAEL_ARCHIVE_ALREADY_EXISTS",
+        );
+
+        // overwrite: true succeeds
+        const overwritten = extractSync(archivePath, destDir, { overwrite: true });
+        assert.strictEquals(overwritten.filesExtracted, 1);
+    });
+});
+
+test("vael:archive rejects maxTotalBytes and maxCompressionRatio bombs", () => {
+    const payload = packBytesSync(
+        [{ path: "big.txt", data: "a".repeat(1024) }],
+        { format: "tar" },
+    );
+    assertArchiveError(
+        () => unpackBytesSync(payload, { limits: { maxTotalBytes: 64 } }),
+        "VAEL_ARCHIVE_LIMIT_EXCEEDED",
+    );
+
+    // 1.2 MiB of zeros exceeds the 1 MiB compression-bomb check floor with > 100x ratio
+    const zeros = new Uint8Array(1_200_000);
+    const gzBomb = packBytesSync([{ path: "zeros.bin", data: zeros }], { format: "tar.gz" });
+    const zipBomb = packBytesSync([{ path: "zeros.bin", data: zeros }], { format: "zip" });
+
+    assertArchiveError(
+        () => unpackBytesSync(gzBomb, { limits: { maxCompressionRatio: 10 } }),
+        "VAEL_ARCHIVE_ZIP_BOMB",
+    );
+    assertArchiveError(
+        () => unpackBytesSync(zipBomb, { limits: { maxCompressionRatio: 10 } }),
+        "VAEL_ARCHIVE_ZIP_BOMB",
+    );
+});

@@ -64,6 +64,43 @@ declare module "vael:crypto" {
   }
 
   /**
+   * Options accepted by `blake3`, `blake3Keyed`, and `blake3DeriveKey`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface Blake3Options {
+    /**
+     * Output XOF digest length in bytes (`1..=65_536`, default: `32`).
+     *
+     * @since 0.0.0-alpha.2
+     */
+    outputLength?: number;
+  }
+
+  /**
+   * Options accepted by `blake2b` and `blake2s`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface Blake2Options {
+    /**
+     * Output digest length in bytes (`1..=64` for `blake2b`, default `64`;
+     * `1..=32` for `blake2s`, default `32`).
+     *
+     * @since 0.0.0-alpha.2
+     */
+    outputLength?: number;
+
+    /**
+     * Optional MAC key bytes (`0..=64` for `blake2b`, `0..=32` for `blake2s`;
+     * an empty `Uint8Array` behaves as unkeyed per RFC 7693 Section 2.5).
+     *
+     * @since 0.0.0-alpha.2
+     */
+    key?: Uint8Array;
+  }
+
+  /**
    * Frozen share record produced by `shamirSplit` / `shamirSplitAsync` and
    * consumed by `shamirCombine` / `shamirCombineAsync`.
    *
@@ -724,4 +761,89 @@ declare module "vael:crypto" {
     shares: readonly ShamirShare[],
     threshold?: number,
   ): Promise<Uint8Array>;
+
+  /**
+   * Compute a synchronous BLAKE3 digest or extendable output (XOF) of `data`.
+   *
+   * @param data Input bytes or UTF-8 string.
+   * @param options Optional XOF output length (`1..=65_536`, default `32`).
+   * @returns Digest bytes of length `options?.outputLength ?? 32`.
+   * @throws {TypeError} on invalid argument types or arity.
+   * @throws {RangeError} when `outputLength` is outside `1..=65_536`.
+   * @throws {Error} with `code` `"VAEL_CRYPTO_DETACHED"` or `"VAEL_CRYPTO_LIMIT"`.
+   * @example
+   * ```ts
+   * import { blake3 } from "vael:crypto";
+   *
+   * const digest = blake3("hello");
+   * const xof = blake3("hello", { outputLength: 64 });
+   * console.log(digest.byteLength, xof.byteLength);
+   * ```
+   * @since 0.0.0-alpha.2
+   */
+  export function blake3(data: Uint8Array | string, options?: Blake3Options): Uint8Array;
+
+  /**
+   * Compute a synchronous keyed BLAKE3 MAC/PRF over `data` using a 32-byte
+   * `key`.
+   *
+   * @param key Exactly 32 key bytes.
+   * @param data Input bytes or UTF-8 string.
+   * @param options Optional XOF output length (`1..=65_536`, default `32`).
+   * @returns Keyed digest bytes of length `options?.outputLength ?? 32`.
+   * @throws {TypeError} on invalid argument types or arity.
+   * @throws {RangeError} when `outputLength` is outside `1..=65_536`.
+   * @throws {Error} with `code` `"VAEL_CRYPTO_KEY"`, `"VAEL_CRYPTO_DETACHED"`, or `"VAEL_CRYPTO_LIMIT"`.
+   * @since 0.0.0-alpha.2
+   */
+  export function blake3Keyed(
+    key: Uint8Array,
+    data: Uint8Array | string,
+    options?: Blake3Options,
+  ): Uint8Array;
+
+  /**
+   * Synchronously derive key material from `keyMaterial` using BLAKE3 key
+   * derivation with domain-separation `context`.
+   *
+   * @param context Domain-separation context string.
+   * @param keyMaterial Input key material bytes or UTF-8 string.
+   * @param options Optional XOF output length (`1..=65_536`, default `32`).
+   * @returns Derived key bytes of length `options?.outputLength ?? 32`.
+   * @throws {TypeError} on invalid argument types or arity.
+   * @throws {RangeError} when `outputLength` is outside `1..=65_536`.
+   * @throws {Error} with `code` `"VAEL_CRYPTO_DETACHED"` or `"VAEL_CRYPTO_LIMIT"`.
+   * @since 0.0.0-alpha.2
+   */
+  export function blake3DeriveKey(
+    context: string,
+    keyMaterial: Uint8Array | string,
+    options?: Blake3Options,
+  ): Uint8Array;
+
+  /**
+   * Compute a synchronous BLAKE2b digest or keyed MAC over `data`.
+   *
+   * @param data Input bytes or UTF-8 string.
+   * @param options Optional `outputLength` (`1..=64`, default `64`) and `key` (`0..=64` bytes).
+   * @returns Digest bytes of length `options?.outputLength ?? 64`.
+   * @throws {TypeError} on invalid argument types or arity.
+   * @throws {RangeError} when `outputLength` is outside `1..=64`.
+   * @throws {Error} with `code` `"VAEL_CRYPTO_KEY"`, `"VAEL_CRYPTO_DETACHED"`, or `"VAEL_CRYPTO_LIMIT"`.
+   * @since 0.0.0-alpha.2
+   */
+  export function blake2b(data: Uint8Array | string, options?: Blake2Options): Uint8Array;
+
+  /**
+   * Compute a synchronous BLAKE2s digest or keyed MAC over `data`.
+   *
+   * @param data Input bytes or UTF-8 string.
+   * @param options Optional `outputLength` (`1..=32`, default `32`) and `key` (`0..=32` bytes).
+   * @returns Digest bytes of length `options?.outputLength ?? 32`.
+   * @throws {TypeError} on invalid argument types or arity.
+   * @throws {RangeError} when `outputLength` is outside `1..=32`.
+   * @throws {Error} with `code` `"VAEL_CRYPTO_KEY"`, `"VAEL_CRYPTO_DETACHED"`, or `"VAEL_CRYPTO_LIMIT"`.
+   * @since 0.0.0-alpha.2
+   */
+  export function blake2s(data: Uint8Array | string, options?: Blake2Options): Uint8Array;
 }
