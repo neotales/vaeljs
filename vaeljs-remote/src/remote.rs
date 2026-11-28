@@ -4345,13 +4345,17 @@ mod tests {
             use rustls::pki_types::PrivateKeyDer;
             use rustls::pki_types::PrivatePkcs8KeyDer;
 
-            let config = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![CertificateDer::from(cert_der)],
-                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
-                )
-                .expect("server config");
+            let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("server protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert_der)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
+            )
+            .expect("server config");
             let config = Arc::new(config);
             let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
             let port = listener.local_addr().expect("addr").port();
@@ -4386,13 +4390,17 @@ mod tests {
             use rustls::pki_types::PrivateKeyDer;
             use rustls::pki_types::PrivatePkcs8KeyDer;
 
-            let config = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![CertificateDer::from(cert_der)],
-                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
-                )
-                .expect("server config");
+            let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("server protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert_der)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
+            )
+            .expect("server config");
             let config = Arc::new(config);
             let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
             listener
@@ -4448,9 +4456,13 @@ mod tests {
                 .add(CertificateDer::from(cert_der.to_vec()))
                 .expect("trust test certificate");
             Arc::new(
-                rustls::ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth(),
+                rustls::ClientConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .expect("client protocol versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
             )
         }
 

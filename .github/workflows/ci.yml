@@ -143,6 +143,12 @@ jobs:
       - name: Test vaeljs-core and vaeljs (--no-default-features)
         run: cargo test --locked -p vaeljs-core -p vaeljs --no-default-features
 
+      - name: Test vaeljs-core db integration (vael-db-all)
+        run: cargo test --locked -p vaeljs-core --features vael-db-all --test db
+
+      - name: Check vaeljs CLI (vael-db-all)
+        run: cargo check --locked -p vaeljs --features vael-db-all
+
       - name: Run shared JS/TS tests on vjs
         run: |
           set -euo pipefail
@@ -168,7 +174,7 @@ jobs:
       - name: Install pinned Rust toolchain
         run: |
           set -euo pipefail
-          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component clippy
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Cache Cargo dependencies and build artifacts
@@ -203,7 +209,24 @@ jobs:
             -p vaeljs-template-core \
             -p vaeljs-dbapi \
             -p vaeljs-os-core \
-            -p vaeljs-archive-core
+            -p vaeljs-archive-core \
+            -p vaeljs-ssh-core
+
+      - name: Test vaeljs-dbapi (all features and no default features)
+        run: |
+          set -euo pipefail
+          cargo test --locked -p vaeljs-dbapi --all-features
+          cargo test --locked -p vaeljs-dbapi --no-default-features
+
+      - name: Verify vaeljs-dbapi solo-feature compilation
+        run: |
+          set -euo pipefail
+          for feat in postgres mysql mariadb mssql; do
+            cargo check --locked -p vaeljs-dbapi --no-default-features --features "${feat}" --all-targets
+          done
+
+      - name: Clippy vaeljs-dbapi (all features)
+        run: cargo clippy --locked -p vaeljs-dbapi --all-features --all-targets -- -D warnings
 
       - name: Test vaeljs-lite-core and vaeljs-lite (default features)
         run: cargo test --locked -p vaeljs-lite-core -p vaeljs-lite
@@ -217,7 +240,7 @@ jobs:
       - name: Verify vaeljs-lite-core solo-feature compilation
         run: |
           set -euo pipefail
-          for feat in vael-fs node-compat vael-archive vael-os vael-crypto; do
+          for feat in vael-fs node-compat vael-archive vael-os vael-crypto vael-ssh; do
             cargo check --locked -p vaeljs-lite-core --no-default-features --features "${feat}" --all-targets
           done
 

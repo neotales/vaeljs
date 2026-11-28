@@ -47,6 +47,8 @@ pub enum SshErrorCode {
     Closed,
     /// The protected transport reported an I/O failure.
     Io,
+    /// An SFTP protocol or remote filesystem operation failed.
+    Sftp,
     /// An unexpected host-side failure occurred.
     Internal,
 }
@@ -71,6 +73,7 @@ impl SshErrorCode {
             Self::Limit => "VAEL_SSH_LIMIT",
             Self::Closed => "VAEL_SSH_CLOSED",
             Self::Io => "VAEL_SSH_IO",
+            Self::Sftp => "VAEL_SSH_SFTP",
             Self::Internal => "VAEL_SSH_INTERNAL",
         }
     }
@@ -96,6 +99,7 @@ impl SshErrorCode {
             Self::Limit => "SSH data exceeds a documented size limit",
             Self::Closed => "the SSH connection is closed",
             Self::Io => "the SSH transport failed",
+            Self::Sftp => "the SFTP operation failed",
             Self::Internal => "the SSH module encountered an internal error",
         }
     }
@@ -191,6 +195,12 @@ pub enum SshError {
         #[source]
         source: Option<io::Error>,
     },
+    /// An SFTP protocol or remote filesystem operation failed.
+    #[error("{reason}")]
+    Sftp {
+        /// Fixed human-readable description of the SFTP failure.
+        reason: &'static str,
+    },
     /// An unexpected host-side failure occurred.
     #[error("the SSH module encountered an internal error")]
     Internal,
@@ -216,6 +226,7 @@ impl SshError {
             Self::Limit { .. } => SshErrorCode::Limit,
             Self::Closed => SshErrorCode::Closed,
             Self::Io { .. } => SshErrorCode::Io,
+            Self::Sftp { .. } => SshErrorCode::Sftp,
             Self::Internal => SshErrorCode::Internal,
         }
     }
@@ -269,5 +280,10 @@ impl SshError {
         Self::Io {
             source: Some(source),
         }
+    }
+
+    /// Constructs a [`SshErrorCode::Sftp`] error with a fixed reason string.
+    pub(crate) const fn sftp(reason: &'static str) -> Self {
+        Self::Sftp { reason }
     }
 }

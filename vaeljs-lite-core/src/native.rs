@@ -321,7 +321,6 @@ pub(super) fn throw_coded_error(
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
-    feature = "vael-ssh",
     feature = "node-compat"
 ))]
 pub(super) fn with_uint8_array_bytes<'js, T>(
@@ -381,7 +380,6 @@ pub(super) fn with_uint8_array_bytes_ex<'js, T>(
     }
     let buf = unsafe { Value::from_raw(ctx.clone(), buf_raw) };
 
-    #[cfg(feature = "vael-crypto")]
     let is_shared = {
         let state = ctx
             .userdata::<super::vael::VaelState>()
@@ -390,8 +388,6 @@ pub(super) fn with_uint8_array_bytes_ex<'js, T>(
             .shared_array_buffer_class_id
             .is_some_and(|sab_id| unsafe { qjs::JS_GetClassID(buf.as_raw()) } == sab_id)
     };
-    #[cfg(not(feature = "vael-crypto"))]
-    let is_shared = false;
 
     let byte_length_getter = {
         let state = ctx

@@ -30,6 +30,12 @@ vael-archive = ["dep:vaeljs-archive-core"]
 vael-chars = ["vaeljs-builtins/chars"]
 # The `vael:db` built-in module backed by `vaeljs-dbapi` (SQLite by default).
 vael-db = ["dep:vaeljs-dbapi", "dep:serde_json"]
+# Opt-in network SQL drivers for `vael:db`.
+vael-db-postgres = ["vael-db", "vaeljs-dbapi/postgres"]
+vael-db-mysql = ["vael-db", "vaeljs-dbapi/mysql"]
+vael-db-mariadb = ["vael-db", "vaeljs-dbapi/mariadb"]
+vael-db-mssql = ["vael-db", "vaeljs-dbapi/mssql"]
+vael-db-all = ["vael-db-postgres", "vael-db-mysql", "vael-db-mariadb", "vael-db-mssql"]
 # The `vael:exec` argv-only process execution, PATH lookup, and advisory file
 # locking module backed by `vaeljs-exec-core`.
 vael-exec = ["dep:vaeljs-exec-core"]

@@ -9,12 +9,16 @@ use std::fmt;
 
 #[cfg(feature = "sqlite")]
 use neotales_dbapi::Pool as _;
-use neotales_dbapi::{
-    QueryOptions, Row, RowLimit, Session as DbSession, Transaction as DbTransaction, TxOptions,
-};
+#[cfg(feature = "sqlite")]
+use neotales_dbapi::{QueryOptions, Session as DbSession, Transaction as DbTransaction, TxOptions};
+use neotales_dbapi::{Row, RowLimit};
 
 use crate::Params;
-use crate::bind::{CompiledSql, Dialect, compile};
+#[cfg(feature = "sqlite")]
+use crate::bind::CompiledSql;
+use crate::bind::Dialect;
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+use crate::bind::compile;
 use crate::config::{DbConfig, Driver};
 use crate::error::Error;
 
@@ -23,8 +27,9 @@ use neotales_dbapi_sqlite::{SqliteConfig as ProviderSqliteConfig, SqlitePoolProv
 
 /// A provider pool with one configured driver.
 ///
-/// Only SQLite is linked in this build. Opening a PostgreSQL, MySQL, or
-/// Microsoft SQL Server configuration returns
+/// SQLite (`sqlite`) is linked by default. PostgreSQL (`postgres`), MySQL
+/// (`mysql`), MariaDB (`mariadb`), and Microsoft SQL Server (`mssql`) are
+/// opt-in Cargo features; opening a driver whose feature is not linked returns
 /// [`crate::ErrorKind::DriverUnavailable`] without attempting a connection.
 ///
 /// # Cancellation and uncertain outcomes
@@ -53,13 +58,30 @@ use neotales_dbapi_sqlite::{SqliteConfig as ProviderSqliteConfig, SqlitePoolProv
 pub struct Db {
     driver: Driver,
     dialect: Dialect,
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(
+        feature = "sqlite",
+        feature = "postgres",
+        feature = "mysql",
+        feature = "mssql"
+    ))]
     backend: Backend,
 }
 
-#[cfg(feature = "sqlite")]
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mssql"
+))]
 enum Backend {
+    #[cfg(feature = "sqlite")]
     Sqlite(SqlitePoolProvider),
+    #[cfg(feature = "postgres")]
+    Postgres(crate::postgres::PostgresPool),
+    #[cfg(feature = "mysql")]
+    MySql(crate::mysql::MySqlBackendPool),
+    #[cfg(feature = "mssql")]
+    Mssql(crate::mssql::MssqlPool),
 }
 
 impl Db {
@@ -95,8 +117,69 @@ impl Db {
                     Err(Error::driver_unavailable())
                 }
             }
-            DbConfig::Postgres(_) | DbConfig::MySql(_) | DbConfig::Mssql(_) => {
-                Err(Error::driver_unavailable())
+            DbConfig::Postgres(options) => {
+                #[cfg(feature = "postgres")]
+                {
+                    let pool = crate::postgres::PostgresPool::connect(options).await?;
+                    Ok(Self {
+                        driver: Driver::Postgres,
+                        dialect: Dialect::Postgres,
+                        backend: Backend::Postgres(pool),
+                    })
+                }
+                #[cfg(not(feature = "postgres"))]
+                {
+                    let _ = options;
+                    Err(Error::driver_unavailable())
+                }
+            }
+            DbConfig::MySql(options) => {
+                #[cfg(feature = "mysql")]
+                {
+                    let pool = crate::mysql::MySqlBackendPool::connect(options).await?;
+                    Ok(Self {
+                        driver: Driver::MySql,
+                        dialect: Dialect::MySql,
+                        backend: Backend::MySql(pool),
+                    })
+                }
+                #[cfg(not(feature = "mysql"))]
+                {
+                    let _ = options;
+                    Err(Error::driver_unavailable())
+                }
+            }
+            DbConfig::MariaDb(options) => {
+                #[cfg(feature = "mariadb")]
+                {
+                    let pool = crate::mysql::MySqlBackendPool::connect(options).await?;
+                    Ok(Self {
+                        driver: Driver::MariaDb,
+                        dialect: Dialect::MySql,
+                        backend: Backend::MySql(pool),
+                    })
+                }
+                #[cfg(not(feature = "mariadb"))]
+                {
+                    let _ = options;
+                    Err(Error::driver_unavailable())
+                }
+            }
+            DbConfig::Mssql(options) => {
+                #[cfg(feature = "mssql")]
+                {
+                    let pool = crate::mssql::MssqlPool::connect(options).await?;
+                    Ok(Self {
+                        driver: Driver::Mssql,
+                        dialect: Dialect::Mssql,
+                        backend: Backend::Mssql(pool),
+                    })
+                }
+                #[cfg(not(feature = "mssql"))]
+                {
+                    let _ = options;
+                    Err(Error::driver_unavailable())
+                }
             }
         }
     }
@@ -132,19 +215,45 @@ impl Db {
     /// # Errors
     /// Returns a SQL, parameter, or provider error.
     pub async fn execute(&self, sql: &str, params: &Params) -> Result<u64, Error> {
-        let compiled = compile(sql, params, self.dialect)?;
-        #[cfg(feature = "sqlite")]
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mssql"
+        ))]
         {
-            let Backend::Sqlite(provider) = &self.backend;
-            let options = QueryOptions::new().bind_all(compiled.parameters());
-            provider
-                .execute_async(compiled.sql(), options)
-                .await
-                .map_err(Error::from)
+            match &self.backend {
+                #[cfg(feature = "sqlite")]
+                Backend::Sqlite(provider) => {
+                    let compiled = compile(sql, params, self.dialect)?;
+                    let options = QueryOptions::new().bind_all(compiled.parameters());
+                    provider
+                        .execute_async(compiled.sql(), options)
+                        .await
+                        .map_err(Error::from)
+                }
+                #[cfg(feature = "postgres")]
+                Backend::Postgres(pool) => {
+                    let compiled = compile(sql, params, self.dialect)?;
+                    pool.execute(&compiled).await
+                }
+                #[cfg(feature = "mysql")]
+                Backend::MySql(pool) => {
+                    let compiled = compile(sql, params, self.dialect)?;
+                    pool.execute(&compiled).await
+                }
+                #[cfg(feature = "mssql")]
+                Backend::Mssql(pool) => pool.execute(sql, params).await,
+            }
         }
-        #[cfg(not(feature = "sqlite"))]
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mssql"
+        )))]
         {
-            let _ = compiled;
+            let _ = (sql, params);
             Err(Error::driver_unavailable())
         }
     }
@@ -180,8 +289,43 @@ impl Db {
         params: &Params,
         limit: RowLimit,
     ) -> Result<Vec<Row>, Error> {
-        let compiled = compile(sql, params, self.dialect)?;
-        self.fetch(&compiled, limit).await
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mssql"
+        ))]
+        {
+            match &self.backend {
+                #[cfg(feature = "sqlite")]
+                Backend::Sqlite(provider) => {
+                    let compiled = compile(sql, params, self.dialect)?;
+                    fetch_sqlite(provider, &compiled, limit).await
+                }
+                #[cfg(feature = "postgres")]
+                Backend::Postgres(pool) => {
+                    let compiled = compile(sql, params, self.dialect)?;
+                    pool.fetch(&compiled, limit).await
+                }
+                #[cfg(feature = "mysql")]
+                Backend::MySql(pool) => {
+                    let compiled = compile(sql, params, self.dialect)?;
+                    pool.fetch(&compiled, limit).await
+                }
+                #[cfg(feature = "mssql")]
+                Backend::Mssql(pool) => pool.fetch(sql, params, limit).await,
+            }
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mssql"
+        )))]
+        {
+            let _ = (sql, params, limit);
+            Err(Error::driver_unavailable())
+        }
     }
 
     /// Fetches a statement whose result set must contain at most one row.
@@ -213,37 +357,65 @@ impl Db {
     /// linked, or [`crate::ErrorKind::Database`] when the pool cannot acquire
     /// a connection.
     pub async fn connection(&self) -> Result<Connection, Error> {
-        #[cfg(feature = "sqlite")]
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mssql"
+        ))]
         {
-            let Backend::Sqlite(provider) = &self.backend;
-            let session = provider.acquire_async().await.map_err(Error::from)?;
+            let inner = match &self.backend {
+                #[cfg(feature = "sqlite")]
+                Backend::Sqlite(provider) => {
+                    let session = provider.acquire_async().await.map_err(Error::from)?;
+                    ConnectionInner::Sqlite(session)
+                }
+                #[cfg(feature = "postgres")]
+                Backend::Postgres(pool) => {
+                    let conn = pool.acquire().await?;
+                    ConnectionInner::Postgres(conn)
+                }
+                #[cfg(feature = "mysql")]
+                Backend::MySql(pool) => {
+                    let conn = pool.acquire().await?;
+                    ConnectionInner::MySql(conn)
+                }
+                #[cfg(feature = "mssql")]
+                Backend::Mssql(pool) => {
+                    let conn = pool.acquire().await?;
+                    ConnectionInner::Mssql(Box::new(conn))
+                }
+            };
             Ok(Connection {
-                inner: session,
+                inner,
                 dialect: self.dialect,
             })
         }
-        #[cfg(not(feature = "sqlite"))]
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mssql"
+        )))]
         {
             Err(Error::driver_unavailable())
         }
     }
+}
 
-    #[cfg(feature = "sqlite")]
-    async fn fetch(&self, compiled: &CompiledSql, limit: RowLimit) -> Result<Vec<Row>, Error> {
-        let Backend::Sqlite(provider) = &self.backend;
-        let options = QueryOptions::new()
-            .bind_all(compiled.parameters())
-            .limit(limit);
-        provider
-            .fetch_all_async(compiled.sql(), options)
-            .await
-            .map_err(Error::from)
-    }
-
-    #[cfg(not(feature = "sqlite"))]
-    async fn fetch(&self, _compiled: &CompiledSql, _limit: RowLimit) -> Result<Vec<Row>, Error> {
-        Err(Error::driver_unavailable())
-    }
+#[cfg(feature = "sqlite")]
+async fn fetch_sqlite(
+    provider: &SqlitePoolProvider,
+    compiled: &CompiledSql,
+    limit: RowLimit,
+) -> Result<Vec<Row>, Error> {
+    let options = QueryOptions::new()
+        .bind_all(compiled.parameters())
+        .limit(limit);
+    provider
+        .fetch_all_async(compiled.sql(), options)
+        .await
+        .map_err(Error::from)
 }
 
 impl fmt::Debug for Db {
@@ -255,6 +427,25 @@ impl fmt::Debug for Db {
     }
 }
 
+enum ConnectionInner {
+    #[cfg(feature = "sqlite")]
+    Sqlite(Box<dyn DbSession>),
+    #[cfg(feature = "postgres")]
+    Postgres(crate::postgres::PostgresConnection),
+    #[cfg(feature = "mysql")]
+    MySql(crate::mysql::MySqlConnection),
+    #[cfg(feature = "mssql")]
+    Mssql(Box<crate::mssql::MssqlConnection>),
+    #[cfg(not(any(
+        feature = "sqlite",
+        feature = "postgres",
+        feature = "mysql",
+        feature = "mssql"
+    )))]
+    #[allow(dead_code)]
+    Unavailable,
+}
+
 /// An exclusive session acquired from [`Db`].
 ///
 /// Dropping a connection returns it to the pool. A session that a failed or
@@ -264,7 +455,7 @@ impl fmt::Debug for Db {
 /// function, VFS call, or busy handler, and `busy_timeout` bounds lock waits
 /// rather than promising prompt cancellation.
 pub struct Connection {
-    inner: Box<dyn DbSession>,
+    inner: ConnectionInner,
     dialect: Dialect,
 }
 
@@ -280,12 +471,39 @@ impl Connection {
     /// # Errors
     /// Returns a SQL, parameter, or provider error.
     pub async fn execute(&mut self, sql: &str, params: &Params) -> Result<u64, Error> {
-        let compiled = compile(sql, params, self.dialect)?;
-        let options = QueryOptions::new().bind_all(compiled.parameters());
-        self.inner
-            .execute_async(compiled.sql(), options)
-            .await
-            .map_err(Error::from)
+        match &mut self.inner {
+            #[cfg(feature = "sqlite")]
+            ConnectionInner::Sqlite(session) => {
+                let compiled = compile(sql, params, self.dialect)?;
+                let options = QueryOptions::new().bind_all(compiled.parameters());
+                session
+                    .execute_async(compiled.sql(), options)
+                    .await
+                    .map_err(Error::from)
+            }
+            #[cfg(feature = "postgres")]
+            ConnectionInner::Postgres(conn) => {
+                let compiled = compile(sql, params, self.dialect)?;
+                conn.execute(&compiled).await
+            }
+            #[cfg(feature = "mysql")]
+            ConnectionInner::MySql(conn) => {
+                let compiled = compile(sql, params, self.dialect)?;
+                conn.execute(&compiled).await
+            }
+            #[cfg(feature = "mssql")]
+            ConnectionInner::Mssql(conn) => conn.execute(sql, params).await,
+            #[cfg(not(any(
+                feature = "sqlite",
+                feature = "postgres",
+                feature = "mysql",
+                feature = "mssql"
+            )))]
+            ConnectionInner::Unavailable => {
+                let _ = (sql, params);
+                Err(Error::driver_unavailable())
+            }
+        }
     }
 
     /// Fetches one bounded batch on this connection.
@@ -316,14 +534,41 @@ impl Connection {
         params: &Params,
         limit: RowLimit,
     ) -> Result<Vec<Row>, Error> {
-        let compiled = compile(sql, params, self.dialect)?;
-        let options = QueryOptions::new()
-            .bind_all(compiled.parameters())
-            .limit(limit);
-        self.inner
-            .fetch_all_async(compiled.sql(), options)
-            .await
-            .map_err(Error::from)
+        match &mut self.inner {
+            #[cfg(feature = "sqlite")]
+            ConnectionInner::Sqlite(session) => {
+                let compiled = compile(sql, params, self.dialect)?;
+                let options = QueryOptions::new()
+                    .bind_all(compiled.parameters())
+                    .limit(limit);
+                session
+                    .fetch_all_async(compiled.sql(), options)
+                    .await
+                    .map_err(Error::from)
+            }
+            #[cfg(feature = "postgres")]
+            ConnectionInner::Postgres(conn) => {
+                let compiled = compile(sql, params, self.dialect)?;
+                conn.fetch(&compiled, limit).await
+            }
+            #[cfg(feature = "mysql")]
+            ConnectionInner::MySql(conn) => {
+                let compiled = compile(sql, params, self.dialect)?;
+                conn.fetch(&compiled, limit).await
+            }
+            #[cfg(feature = "mssql")]
+            ConnectionInner::Mssql(conn) => conn.fetch(sql, params, limit).await,
+            #[cfg(not(any(
+                feature = "sqlite",
+                feature = "postgres",
+                feature = "mysql",
+                feature = "mssql"
+            )))]
+            ConnectionInner::Unavailable => {
+                let _ = (sql, params, limit);
+                Err(Error::driver_unavailable())
+            }
+        }
     }
 
     /// Fetches at most one row and drains the bounded batch.
@@ -353,15 +598,53 @@ impl Connection {
     /// Returns a provider error. SQLite does not accept isolation-level or
     /// read-only requests here; this method requests neither.
     pub async fn begin(&mut self) -> Result<Transaction<'_>, Error> {
-        let inner = self
-            .inner
-            .begin_async(TxOptions::default())
-            .await
-            .map_err(Error::from)?;
-        Ok(Transaction {
-            inner,
-            dialect: self.dialect,
-        })
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mssql"
+        ))]
+        {
+            let inner = match &mut self.inner {
+                #[cfg(feature = "sqlite")]
+                ConnectionInner::Sqlite(session) => {
+                    let tx = session
+                        .begin_async(TxOptions::default())
+                        .await
+                        .map_err(Error::from)?;
+                    TransactionInner::Sqlite(tx)
+                }
+                #[cfg(feature = "postgres")]
+                ConnectionInner::Postgres(conn) => {
+                    let tx = conn.begin().await?;
+                    TransactionInner::Postgres(tx)
+                }
+                #[cfg(feature = "mysql")]
+                ConnectionInner::MySql(conn) => {
+                    let tx = conn.begin().await?;
+                    TransactionInner::MySql(tx)
+                }
+                #[cfg(feature = "mssql")]
+                ConnectionInner::Mssql(conn) => {
+                    let tx = conn.begin().await?;
+                    TransactionInner::Mssql(Box::new(tx))
+                }
+            };
+            Ok(Transaction {
+                inner,
+                dialect: self.dialect,
+            })
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mssql"
+        )))]
+        {
+            let _ = &self.inner;
+            Err(Error::driver_unavailable())
+        }
     }
 }
 
@@ -372,6 +655,25 @@ impl fmt::Debug for Connection {
             .field("dialect", &self.dialect)
             .finish_non_exhaustive()
     }
+}
+
+enum TransactionInner<'a> {
+    #[cfg(feature = "sqlite")]
+    Sqlite(Box<dyn DbTransaction<'a> + 'a>),
+    #[cfg(feature = "postgres")]
+    Postgres(crate::postgres::PostgresTransaction<'a>),
+    #[cfg(feature = "mysql")]
+    MySql(crate::mysql::MySqlTransaction<'a>),
+    #[cfg(feature = "mssql")]
+    Mssql(Box<crate::mssql::MssqlTransaction<'a>>),
+    #[cfg(not(any(
+        feature = "sqlite",
+        feature = "postgres",
+        feature = "mysql",
+        feature = "mssql"
+    )))]
+    #[allow(dead_code)]
+    Unavailable(std::marker::PhantomData<&'a ()>),
 }
 
 /// A transaction borrowed from a [`Connection`].
@@ -390,7 +692,7 @@ impl fmt::Debug for Connection {
 /// particular any error from a fetch that can write, may still leave the write's
 /// effects uncertain; it is not proof of no effect.
 pub struct Transaction<'a> {
-    inner: Box<dyn DbTransaction<'a> + 'a>,
+    inner: TransactionInner<'a>,
     dialect: Dialect,
 }
 
@@ -406,12 +708,38 @@ impl Transaction<'_> {
     /// # Errors
     /// Returns a SQL, parameter, or provider error.
     pub async fn execute(&mut self, sql: &str, params: &Params) -> Result<u64, Error> {
-        let compiled = compile(sql, params, self.dialect)?;
-        let options = QueryOptions::new().bind_all(compiled.parameters());
-        self.inner
-            .execute_async(compiled.sql(), options)
-            .await
-            .map_err(Error::from)
+        match &mut self.inner {
+            #[cfg(feature = "sqlite")]
+            TransactionInner::Sqlite(tx) => {
+                let compiled = compile(sql, params, self.dialect)?;
+                let options = QueryOptions::new().bind_all(compiled.parameters());
+                tx.execute_async(compiled.sql(), options)
+                    .await
+                    .map_err(Error::from)
+            }
+            #[cfg(feature = "postgres")]
+            TransactionInner::Postgres(tx) => {
+                let compiled = compile(sql, params, self.dialect)?;
+                tx.execute(&compiled).await
+            }
+            #[cfg(feature = "mysql")]
+            TransactionInner::MySql(tx) => {
+                let compiled = compile(sql, params, self.dialect)?;
+                tx.execute(&compiled).await
+            }
+            #[cfg(feature = "mssql")]
+            TransactionInner::Mssql(tx) => tx.execute(sql, params).await,
+            #[cfg(not(any(
+                feature = "sqlite",
+                feature = "postgres",
+                feature = "mysql",
+                feature = "mssql"
+            )))]
+            TransactionInner::Unavailable(_) => {
+                let _ = (sql, params);
+                Err(Error::driver_unavailable())
+            }
+        }
     }
 
     /// Fetches one bounded batch inside this transaction.
@@ -442,14 +770,40 @@ impl Transaction<'_> {
         params: &Params,
         limit: RowLimit,
     ) -> Result<Vec<Row>, Error> {
-        let compiled = compile(sql, params, self.dialect)?;
-        let options = QueryOptions::new()
-            .bind_all(compiled.parameters())
-            .limit(limit);
-        self.inner
-            .fetch_all_async(compiled.sql(), options)
-            .await
-            .map_err(Error::from)
+        match &mut self.inner {
+            #[cfg(feature = "sqlite")]
+            TransactionInner::Sqlite(tx) => {
+                let compiled = compile(sql, params, self.dialect)?;
+                let options = QueryOptions::new()
+                    .bind_all(compiled.parameters())
+                    .limit(limit);
+                tx.fetch_all_async(compiled.sql(), options)
+                    .await
+                    .map_err(Error::from)
+            }
+            #[cfg(feature = "postgres")]
+            TransactionInner::Postgres(tx) => {
+                let compiled = compile(sql, params, self.dialect)?;
+                tx.fetch(&compiled, limit).await
+            }
+            #[cfg(feature = "mysql")]
+            TransactionInner::MySql(tx) => {
+                let compiled = compile(sql, params, self.dialect)?;
+                tx.fetch(&compiled, limit).await
+            }
+            #[cfg(feature = "mssql")]
+            TransactionInner::Mssql(tx) => tx.fetch(sql, params, limit).await,
+            #[cfg(not(any(
+                feature = "sqlite",
+                feature = "postgres",
+                feature = "mysql",
+                feature = "mssql"
+            )))]
+            TransactionInner::Unavailable(_) => {
+                let _ = (sql, params, limit);
+                Err(Error::driver_unavailable())
+            }
+        }
     }
 
     /// Fetches at most one row and drains the bounded batch.
@@ -481,7 +835,23 @@ impl Transaction<'_> {
     /// # Errors
     /// Returns a provider error, including `CommitOutcomeUnknown`.
     pub async fn commit(self) -> Result<(), Error> {
-        self.inner.commit_async().await.map_err(Error::from)
+        match self.inner {
+            #[cfg(feature = "sqlite")]
+            TransactionInner::Sqlite(tx) => tx.commit_async().await.map_err(Error::from),
+            #[cfg(feature = "postgres")]
+            TransactionInner::Postgres(tx) => tx.commit().await,
+            #[cfg(feature = "mysql")]
+            TransactionInner::MySql(tx) => tx.commit().await,
+            #[cfg(feature = "mssql")]
+            TransactionInner::Mssql(tx) => tx.commit().await,
+            #[cfg(not(any(
+                feature = "sqlite",
+                feature = "postgres",
+                feature = "mysql",
+                feature = "mssql"
+            )))]
+            TransactionInner::Unavailable(_) => Err(Error::driver_unavailable()),
+        }
     }
 
     /// Rolls the transaction back and returns the borrowed connection.
@@ -495,7 +865,23 @@ impl Transaction<'_> {
     /// # Errors
     /// Returns a provider error.
     pub async fn rollback(self) -> Result<(), Error> {
-        self.inner.rollback_async().await.map_err(Error::from)
+        match self.inner {
+            #[cfg(feature = "sqlite")]
+            TransactionInner::Sqlite(tx) => tx.rollback_async().await.map_err(Error::from),
+            #[cfg(feature = "postgres")]
+            TransactionInner::Postgres(tx) => tx.rollback().await,
+            #[cfg(feature = "mysql")]
+            TransactionInner::MySql(tx) => tx.rollback().await,
+            #[cfg(feature = "mssql")]
+            TransactionInner::Mssql(tx) => tx.rollback().await,
+            #[cfg(not(any(
+                feature = "sqlite",
+                feature = "postgres",
+                feature = "mysql",
+                feature = "mssql"
+            )))]
+            TransactionInner::Unavailable(_) => Err(Error::driver_unavailable()),
+        }
     }
 }
 

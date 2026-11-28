@@ -8,12 +8,13 @@
 //!
 //! # Status
 //!
-//! SQLite is implemented end to end through the published
-//! `neotales-dbapi-sqlite` provider. PostgreSQL, MySQL, and Microsoft SQL
-//! Server configurations are parsed, and their placeholder forms are
-//! implemented and unit-tested, but **no network provider is linked**. Opening
-//! one returns [`ErrorKind::DriverUnavailable`]; it does not label a stub as a
-//! working driver.
+//! SQLite is enabled by default through the published `neotales-dbapi-sqlite`
+//! provider (`sqlite` feature). PostgreSQL (`postgres`), MySQL (`mysql`),
+//! MariaDB (`mariadb`), and Microsoft SQL Server (`mssql`) providers are
+//! opt-in Cargo features (all enabled together by `all-drivers`). Configurations
+//! and placeholder forms for all five drivers are always parsed and validated;
+//! opening a driver whose feature is not enabled returns
+//! [`ErrorKind::DriverUnavailable`] without opening a socket.
 //!
 //! A JavaScript/Node adapter is deliberately not part of this crate. The
 //! default dependency graph contains no V8, `deno_core`, or `vaeljs-core`
@@ -78,9 +79,17 @@
 #![forbid(unsafe_code)]
 
 mod bind;
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "mssql"))]
+mod common;
 mod config;
 mod db;
 mod error;
+#[cfg(feature = "mssql")]
+mod mssql;
+#[cfg(feature = "mysql")]
+mod mysql;
+#[cfg(feature = "postgres")]
+mod postgres;
 
 pub use bind::{CompiledSql, Dialect, Param, Params, compile};
 pub use config::{DbConfig, Driver, NetworkConfig, SqliteConfig};

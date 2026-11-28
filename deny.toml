@@ -103,6 +103,8 @@ skip = [
   { name = "pkcs8", version = "0.10.2" },
   { name = "spki", version = "0.7.3" },
   { name = "signature", version = "2.2.0" },
+  # ureq 2.12.1 compat shim re-exporting webpki-roots 1.0.12 (no duplicate root store).
+  { name = "webpki-roots", version = "0.26.11" },
   { name = "windows-sys", version = "0.52.0" },
   { name = "windows-sys", version = "0.59.0" },
   { name = "linux-raw-sys", version = "0.4.15" },

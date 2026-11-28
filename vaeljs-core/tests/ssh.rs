@@ -1072,3 +1072,842 @@ fn public_key_server(seed: u8, authorized: Vec<u8>, reply: Reply) -> Fixture {
         handle,
     }
 }
+
+#[test]
+fn agent_socket_and_sftp_timeout_validation_and_own_data_properties() {
+    let blob = js_bytes(&host_key_blob(7));
+    run_js(&format!(
+        r#"
+import {{ connect }} from "vael:ssh";
+
+const base = {{
+    host: "127.0.0.1",
+    port: 1,
+    username: "fixture",
+    hostKey: {blob},
+}};
+
+function expectType(fn, label) {{
+    try {{ fn(); }} catch (error) {{
+        if (!(error instanceof TypeError)) throw error;
+        if ("code" in error) throw Error(label + ": unexpected code");
+        return;
+    }}
+    throw Error(label + ": expected TypeError");
+}}
+
+function expectRange(fn, label) {{
+    try {{ fn(); }} catch (error) {{
+        if (!(error instanceof RangeError)) throw error;
+        return;
+    }}
+    throw Error(label + ": expected RangeError");
+}}
+
+function expectCode(code, fn, label) {{
+    try {{ fn(); }} catch (error) {{
+        if (error.name !== "SshError" || error.code !== code) {{
+            throw Error(`${{label}}: expected ${{code}}, got ${{error.name}}:${{error.code}} (${{error.message}})`);
+        }}
+        return error;
+    }}
+    throw Error(label + ": expected " + code);
+}}
+
+// agentSocket type & content validation
+expectType(() => connect({{ ...base, agentSocket: 123 }}), "agentSocket number");
+expectType(() => connect({{ ...base, agentSocket: null }}), "agentSocket null");
+expectType(() => connect({{ ...base, agentSocket: true }}), "agentSocket boolean");
+expectType(() => connect({{ ...base, agentSocket: {{}} }}), "agentSocket object");
+expectCode("VAEL_SSH_ARGUMENT", () => connect({{ ...base, agentSocket: "" }}), "agentSocket empty");
+expectCode("VAEL_SSH_ARGUMENT", () => connect({{ ...base, agentSocket: "bad\0sock" }}), "agentSocket NUL");
+expectCode("VAEL_SSH_ARGUMENT", () => connect({{ ...base, agentSocket: "\uD800" }}), "agentSocket surrogate");
+expectCode("VAEL_SSH_LIMIT", () => connect({{ ...base, agentSocket: "a".repeat(4097) }}), "agentSocket >4096");
+
+// agentSocket conflicts
+expectCode("VAEL_SSH_AUTH_METHOD", () => connect({{ ...base, password: "pw", agentSocket: "/tmp/sock" }}), "agentSocket + password");
+expectCode("VAEL_SSH_AUTH_METHOD", () => connect({{ ...base, privateKey: Uint8Array.from([1, 2, 3]), agentSocket: "/tmp/sock" }}), "agentSocket + privateKey");
+expectCode("VAEL_SSH_AUTH_METHOD", () => connect({{ ...base, agent: false, agentSocket: "/tmp/sock" }}), "agentSocket + agent: false");
+expectCode("VAEL_SSH_ARGUMENT", () => connect({{ ...base, agentSocket: "/tmp/sock", passphrase: "secret" }}), "agentSocket + passphrase");
+
+// agentSocket path must never leak in error messages
+const secretSock = "/tmp/unique-secret-agent-sock-9c41";
+const errMissingHostKey = expectCode("VAEL_SSH_HOST_KEY_REQUIRED", () => connect({{
+    host: "127.0.0.1",
+    port: 1,
+    username: "fixture",
+    agentSocket: secretSock,
+}}), "missing hostKey with agentSocket");
+if (String(errMissingHostKey.message).includes(secretSock)) {{
+    throw Error("error leaked agentSocket path");
+}}
+const errConflict = expectCode("VAEL_SSH_AUTH_METHOD", () => connect({{
+    ...base,
+    password: "pw",
+    agentSocket: secretSock,
+}}), "conflict with agentSocket");
+if (String(errConflict.message).includes(secretSock)) {{
+    throw Error("conflict error leaked agentSocket path");
+}}
+
+// sftpTimeoutMs type & range validation
+expectType(() => connect({{ ...base, password: "pw", sftpTimeoutMs: "1000" }}), "sftpTimeoutMs string");
+expectType(() => connect({{ ...base, password: "pw", sftpTimeoutMs: null }}), "sftpTimeoutMs null");
+expectType(() => connect({{ ...base, password: "pw", sftpTimeoutMs: true }}), "sftpTimeoutMs boolean");
+expectRange(() => connect({{ ...base, password: "pw", sftpTimeoutMs: 0 }}), "sftpTimeoutMs 0");
+expectRange(() => connect({{ ...base, password: "pw", sftpTimeoutMs: -1 }}), "sftpTimeoutMs -1");
+expectRange(() => connect({{ ...base, password: "pw", sftpTimeoutMs: 600001 }}), "sftpTimeoutMs 600001");
+expectRange(() => connect({{ ...base, password: "pw", sftpTimeoutMs: 1.5 }}), "sftpTimeoutMs fraction");
+expectRange(() => connect({{ ...base, password: "pw", sftpTimeoutMs: NaN }}), "sftpTimeoutMs NaN");
+expectRange(() => connect({{ ...base, password: "pw", sftpTimeoutMs: Infinity }}), "sftpTimeoutMs Infinity");
+
+// Own-data-property enforcement (no accessor invocation, no prototype walks)
+let getterInvoked = false;
+const withGetter = {{ ...base, password: "pw" }};
+Object.defineProperty(withGetter, "sftpTimeoutMs", {{
+    enumerable: true,
+    get() {{
+        getterInvoked = true;
+        return 1000;
+    }},
+}});
+expectType(() => connect(withGetter), "connect getter must throw TypeError");
+if (getterInvoked) throw Error("connect invoked accessor getter");
+
+const withAgentGetter = {{ ...base }};
+Object.defineProperty(withAgentGetter, "agentSocket", {{
+    enumerable: true,
+    get() {{
+        getterInvoked = true;
+        return "/tmp/sock";
+    }},
+}});
+expectType(() => connect(withAgentGetter), "connect agentSocket getter must throw TypeError");
+if (getterInvoked) throw Error("connect invoked agentSocket getter");
+
+const nonEnum = {{ ...base, password: "pw" }};
+Object.defineProperty(nonEnum, "sftpTimeoutMs", {{ enumerable: false, value: 1000 }});
+expectType(() => connect(nonEnum), "non-enumerable option");
+
+const withSym = {{ ...base, password: "pw", [Symbol("extra")]: 1 }};
+expectType(() => connect(withSym), "symbol option");
+
+expectType(() => connect(Object.create({{ ...base, password: "pw" }})), "inherited options object");
+expectType(() => connect(new Proxy({{ ...base, password: "pw" }}, {{}})), "proxy options object");
+
+// Prototype pollution on Object.prototype must not be consulted by connect()
+Object.prototype.agentSocket = "/tmp/polluted-sock";
+Object.prototype.sftpTimeoutMs = "bad";
+try {{
+    expectCode("VAEL_SSH_AUTH_METHOD", () => connect({{ ...base }}), "polluted Object.prototype ignored");
+}} finally {{
+    delete Object.prototype.agentSocket;
+    delete Object.prototype.sftpTimeoutMs;
+}}
+"#
+    ));
+}
+
+#[test]
+fn sftp_namespace_arity_option_validation_and_closed_handling() {
+    let fixture = password_server(7, TEST_PASSWORD, Reply::Fixed(b"ok\n"));
+    let blob = js_bytes(&host_key_blob(7));
+    run_js(&format!(
+        r#"
+import {{ connect }} from "vael:ssh";
+
+const conn = connect({{
+    host: "127.0.0.1",
+    port: {port},
+    username: "fixture",
+    password: {password},
+    hostKey: {blob},
+    connectTimeoutMs: 5000,
+    execTimeoutMs: 5000,
+    sftpTimeoutMs: 5000,
+}});
+
+const sftp = conn.sftp;
+if (conn.sftp !== sftp) throw Error("conn.sftp getter is not stable");
+if (!Object.isFrozen(conn)) throw Error("conn is not frozen");
+if (Object.getPrototypeOf(sftp) !== null) throw Error("conn.sftp prototype is not null");
+if (!Object.isFrozen(sftp)) throw Error("conn.sftp is not frozen");
+const sftpKeys = Object.keys(sftp).sort().join(",");
+if (sftpKeys !== "download,mkdir,readDir,remove,rmdir,stat,upload") {{
+    throw Error("unexpected sftp keys: " + sftpKeys);
+}}
+if (sftp.stat.length !== 1 || sftp.readDir.length !== 1 || sftp.mkdir.length !== 1) {{
+    throw Error("unexpected sftp 1-arg .length");
+}}
+if (sftp.remove.length !== 1 || sftp.rmdir.length !== 1) {{
+    throw Error("unexpected sftp remove/rmdir .length");
+}}
+if (sftp.upload.length !== 2 || sftp.download.length !== 2) {{
+    throw Error("unexpected sftp upload/download .length");
+}}
+
+function expectType(fn, label) {{
+    try {{ fn(); }} catch (error) {{
+        if (!(error instanceof TypeError)) throw Error(`${{label}}: expected TypeError, got ${{error}}`);
+        if ("code" in error) throw Error(label + ": unexpected code");
+        return;
+    }}
+    throw Error(label + ": expected TypeError");
+}}
+
+function expectRange(fn, label) {{
+    try {{ fn(); }} catch (error) {{
+        if (!(error instanceof RangeError)) throw Error(`${{label}}: expected RangeError, got ${{error}}`);
+        return;
+    }}
+    throw Error(label + ": expected RangeError");
+}}
+
+function expectCode(code, fn, label) {{
+    try {{ fn(); }} catch (error) {{
+        if (error.name !== "SshError" || error.code !== code) {{
+            throw Error(`${{label}}: expected ${{code}}, got ${{error.name}}:${{error.code}}`);
+        }}
+        return;
+    }}
+    throw Error(label + ": expected " + code);
+}}
+
+// Arity checks
+expectType(() => sftp.stat(), "stat 0");
+expectType(() => sftp.stat("/a", "/b"), "stat 2");
+expectType(() => sftp.readDir(), "readDir 0");
+expectType(() => sftp.readDir("/a", {{}}, 1), "readDir 3");
+expectType(() => sftp.mkdir(), "mkdir 0");
+expectType(() => sftp.mkdir("/a", {{}}, 1), "mkdir 3");
+expectType(() => sftp.remove(), "remove 0");
+expectType(() => sftp.remove("/a", "/b"), "remove 2");
+expectType(() => sftp.rmdir(), "rmdir 0");
+expectType(() => sftp.rmdir("/a", "/b"), "rmdir 2");
+expectType(() => sftp.upload(), "upload 0");
+expectType(() => sftp.upload("/a"), "upload 1");
+expectType(() => sftp.upload("/a", "/b", {{}}, 1), "upload 4");
+expectType(() => sftp.download(), "download 0");
+expectType(() => sftp.download("/a"), "download 1");
+expectType(() => sftp.download("/a", "/b", {{}}, 1), "download 4");
+
+// Path type & validation checks
+for (const bad of [123, null, undefined, {{}}, []]) {{
+    expectType(() => sftp.stat(bad), "stat path type");
+    expectType(() => sftp.readDir(bad), "readDir path type");
+    expectType(() => sftp.mkdir(bad), "mkdir path type");
+    expectType(() => sftp.remove(bad), "remove path type");
+    expectType(() => sftp.rmdir(bad), "rmdir path type");
+    expectType(() => sftp.upload(bad, "/r"), "upload localPath type");
+    expectType(() => sftp.upload("/l", bad), "upload remotePath type");
+    expectType(() => sftp.download(bad, "/l"), "download remotePath type");
+    expectType(() => sftp.download("/r", bad), "download localPath type");
+}}
+
+expectCode("VAEL_SSH_ARGUMENT", () => sftp.stat(""), "stat empty");
+expectCode("VAEL_SSH_ARGUMENT", () => sftp.stat("a\0b"), "stat NUL");
+expectCode("VAEL_SSH_ARGUMENT", () => sftp.stat("a".repeat(4097)), "stat >4096");
+expectCode("VAEL_SSH_ARGUMENT", () => sftp.stat("\uD800"), "stat surrogate");
+expectCode("VAEL_SSH_ARGUMENT", () => sftp.upload("", "/r"), "upload empty localPath");
+expectCode("VAEL_SSH_ARGUMENT", () => sftp.upload("a\0b", "/r"), "upload NUL localPath");
+expectCode("VAEL_SSH_LIMIT", () => sftp.upload("a".repeat(4097), "/r"), "upload >4096 localPath");
+expectCode("VAEL_SSH_ARGUMENT", () => sftp.download("/r", ""), "download empty localPath");
+expectCode("VAEL_SSH_ARGUMENT", () => sftp.download("/r", "a\0b"), "download NUL localPath");
+expectCode("VAEL_SSH_LIMIT", () => sftp.download("/r", "a".repeat(4097)), "download >4096 localPath");
+
+// Validation order parity: JS types/options before path content validation
+expectType(() => sftp.readDir("", {{ badOpt: 1 }}), "readDir empty path + unknown option");
+expectRange(() => sftp.readDir("", {{ maxEntries: 0 }}), "readDir empty path + range option");
+expectType(() => sftp.mkdir("", {{ badOpt: 1 }}), "mkdir empty path + unknown option");
+expectRange(() => sftp.mkdir("", {{ mode: -1 }}), "mkdir empty path + range option");
+expectType(() => sftp.upload("", "/r", {{ badOpt: 1 }}), "upload empty path + unknown option");
+expectRange(() => sftp.download("/r", "", {{ maxBytes: 0 }}), "download empty path + range option");
+
+// SharedArrayBuffer-backed Uint8Array must be rejected with TypeError
+const sab = new SharedArrayBuffer(16);
+const sabView = new Uint8Array(sab);
+expectType(() => conn.exec(sabView), "exec SharedArrayBuffer");
+
+// Option validation
+expectType(() => sftp.readDir("/a", null), "readDir null opts");
+expectType(() => sftp.readDir("/a", []), "readDir array opts");
+expectType(() => sftp.readDir("/a", {{ extra: 1 }}), "readDir unknown key");
+expectType(() => sftp.readDir("/a", {{ maxEntries: "10" }}), "readDir maxEntries type");
+expectRange(() => sftp.readDir("/a", {{ maxEntries: 0 }}), "readDir maxEntries 0");
+expectRange(() => sftp.readDir("/a", {{ maxEntries: 100001 }}), "readDir maxEntries >100000");
+expectRange(() => sftp.readDir("/a", {{ maxEntries: 1.5 }}), "readDir maxEntries fraction");
+
+expectType(() => sftp.mkdir("/a", null), "mkdir null opts");
+expectType(() => sftp.mkdir("/a", {{ extra: 1 }}), "mkdir unknown key");
+expectType(() => sftp.mkdir("/a", {{ mode: "755" }}), "mkdir mode type");
+expectRange(() => sftp.mkdir("/a", {{ mode: -1 }}), "mkdir mode -1");
+expectRange(() => sftp.mkdir("/a", {{ mode: 0o10000 }}), "mkdir mode >0o7777");
+expectRange(() => sftp.mkdir("/a", {{ mode: 1.5 }}), "mkdir mode fraction");
+
+expectType(() => sftp.upload("/l", "/r", null), "upload null opts");
+expectType(() => sftp.upload("/l", "/r", {{ extra: 1 }}), "upload unknown key");
+expectType(() => sftp.upload("/l", "/r", {{ maxBytes: "10" }}), "upload maxBytes type");
+expectRange(() => sftp.upload("/l", "/r", {{ maxBytes: 0 }}), "upload maxBytes 0");
+expectRange(() => sftp.upload("/l", "/r", {{ maxBytes: 536870913 }}), "upload maxBytes >512MiB");
+expectType(() => sftp.upload("/l", "/r", {{ overwrite: 1 }}), "upload overwrite type");
+expectType(() => sftp.upload("/l", "/r", {{ mode: "644" }}), "upload mode type");
+expectRange(() => sftp.upload("/l", "/r", {{ mode: 0o10000 }}), "upload mode >0o7777");
+expectType(() => sftp.upload("/l", "/r", {{ followSymlinks: "yes" }}), "upload followSymlinks type");
+
+expectType(() => sftp.download("/r", "/l", null), "download null opts");
+expectType(() => sftp.download("/r", "/l", {{ mode: 0o600 }}), "download rejects mode");
+expectType(() => sftp.download("/r", "/l", {{ followSymlinks: true }}), "download rejects followSymlinks");
+expectType(() => sftp.download("/r", "/l", {{ maxBytes: "10" }}), "download maxBytes type");
+expectRange(() => sftp.download("/r", "/l", {{ maxBytes: 0 }}), "download maxBytes 0");
+expectRange(() => sftp.download("/r", "/l", {{ maxBytes: 536870913 }}), "download maxBytes >512MiB");
+expectType(() => sftp.download("/r", "/l", {{ overwrite: 1 }}), "download overwrite type");
+
+// Own-data-property checks on SFTP options (getters/proxies/prototypes rejected)
+let getterCalled = false;
+const getterOpts = {{}};
+Object.defineProperty(getterOpts, "maxEntries", {{
+    enumerable: true,
+    get() {{
+        getterCalled = true;
+        return 10;
+    }},
+}});
+expectType(() => sftp.readDir("/a", getterOpts), "readDir getter rejected");
+if (getterCalled) throw Error("readDir invoked option getter");
+expectType(() => sftp.mkdir("/a", new Proxy({{}}, {{}})), "mkdir proxy rejected");
+expectType(() => sftp.upload("/l", "/r", Object.create({{ overwrite: false }})), "upload inherited rejected");
+
+// Validation failures never close the connection
+if (conn.closed) throw Error("validation error closed connection");
+const okExec = conn.exec("still-open");
+if (okExec.status !== 0) throw Error("exec failed after validation errors");
+
+// Explicit close makes every sftp method (even detached) throw VAEL_SSH_CLOSED,
+// while JS argument type/option errors still surface before VAEL_SSH_CLOSED.
+const {{ stat, readDir, mkdir, remove, rmdir, upload, download }} = conn.sftp;
+conn.close();
+if (!conn.closed) throw Error("conn.closed not true after close()");
+
+expectType(() => stat(123), "closed stat non-string");
+expectType(() => readDir("/a", {{ badOpt: 1 }}), "closed readDir unknown option");
+expectRange(() => mkdir("/a", {{ mode: -1 }}), "closed mkdir range option");
+expectCode("VAEL_SSH_CLOSED", () => stat(""), "closed stat empty string");
+expectCode("VAEL_SSH_CLOSED", () => stat("/a"), "detached stat after close");
+expectCode("VAEL_SSH_CLOSED", () => readDir("/a"), "detached readDir after close");
+expectCode("VAEL_SSH_CLOSED", () => mkdir("/a"), "detached mkdir after close");
+expectCode("VAEL_SSH_CLOSED", () => remove("/a"), "detached remove after close");
+expectCode("VAEL_SSH_CLOSED", () => rmdir("/a"), "detached rmdir after close");
+expectCode("VAEL_SSH_CLOSED", () => upload("/l", "/r"), "detached upload after close");
+expectCode("VAEL_SSH_CLOSED", () => download("/r", "/l"), "detached download after close");
+"#,
+        port = fixture.port,
+        password = js_string(TEST_PASSWORD),
+        blob = blob,
+    ));
+    let finished = fixture.finish();
+    assert_eq!(finished.commands, vec![b"still-open".to_vec()]);
+    assert_eq!(finished.attempts, 1);
+}
+
+#[test]
+fn fatal_sftp_session_rejection_and_timeout_close_connection() {
+    let fixture = password_server(7, TEST_PASSWORD, Reply::Fixed(b"ok\n"));
+    let blob = js_bytes(&host_key_blob(7));
+    run_js(&format!(
+        r#"
+import {{ connect }} from "vael:ssh";
+
+const conn = connect({{
+    host: "127.0.0.1",
+    port: {port},
+    username: "fixture",
+    password: {password},
+    hostKey: {blob},
+    connectTimeoutMs: 5000,
+    execTimeoutMs: 5000,
+    sftpTimeoutMs: 5000,
+}});
+
+// Loopback fixture rejects Subsystem requests -> VAEL_SSH_SESSION (fatal transport close)
+let failed = false;
+try {{
+    conn.sftp.stat("/etc/hosts");
+}} catch (error) {{
+    if (error.name !== "SshError" || error.code !== "VAEL_SSH_SESSION") throw error;
+    failed = true;
+}}
+if (!failed) throw Error("expected VAEL_SSH_SESSION");
+if (!conn.closed) throw Error("fatal SFTP error must mark connection closed");
+
+try {{
+    conn.sftp.rmdir("/tmp");
+    throw Error("sftp after fatal error succeeded");
+}} catch (error) {{
+    if (error.code !== "VAEL_SSH_CLOSED") throw error;
+}}
+try {{
+    conn.exec("echo hi");
+    throw Error("exec after fatal SFTP error succeeded");
+}} catch (error) {{
+    if (error.code !== "VAEL_SSH_CLOSED") throw error;
+}}
+"#,
+        port = fixture.port,
+        password = js_string(TEST_PASSWORD),
+        blob = blob,
+    ));
+    let _ = fixture.finish();
+
+    // Also verify sftpTimeoutMs triggers VAEL_SSH_TIMEOUT and closes the connection.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+    let silent_port = listener.local_addr().expect("local address").port();
+    let silent_handle = thread::spawn(move || {
+        let Ok((stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+        let mut key_seed = [7_u8; 32];
+        let config = ServerConfig::new(Ed25519Signer::from_seed(&mut key_seed));
+        let Ok(mut transport) = config.accept(stream) else {
+            return;
+        };
+        let Ok(policy) = ServerAuthPolicy::new(4)
+            .map(|p| p.with_password_verifier(|cand: &str| cand == TEST_PASSWORD))
+        else {
+            return;
+        };
+        if authenticate_server(&mut transport, &policy).is_err() {
+            return;
+        }
+        let mut sessions = ServerSessions::with_policy(transport, |_| SessionDecision::accept(0));
+        serve(&mut sessions, Reply::Silent);
+    });
+
+    let blob = js_bytes(&host_key_blob(7));
+    run_js(&format!(
+        r#"
+import {{ connect }} from "vael:ssh";
+
+const conn = connect({{
+    host: "127.0.0.1",
+    port: {port},
+    username: "fixture",
+    password: {password},
+    hostKey: {blob},
+    connectTimeoutMs: 5000,
+    execTimeoutMs: 5000,
+    sftpTimeoutMs: 150,
+}});
+
+let timedOut = false;
+try {{
+    conn.sftp.stat("/etc/hosts");
+}} catch (error) {{
+    if (error.name !== "SshError" || error.code !== "VAEL_SSH_TIMEOUT") throw error;
+    timedOut = true;
+}}
+if (!timedOut) throw Error("expected VAEL_SSH_TIMEOUT");
+if (!conn.closed) throw Error("sftp timeout must mark connection closed");
+try {{
+    conn.sftp.stat("/etc/hosts");
+    throw Error("sftp after timeout succeeded");
+}} catch (error) {{
+    if (error.code !== "VAEL_SSH_CLOSED") throw error;
+}}
+"#,
+        port = silent_port,
+        password = js_string(TEST_PASSWORD),
+        blob = blob,
+    ));
+    silent_handle.join().expect("silent sftp server thread");
+}
+
+#[cfg(unix)]
+#[test]
+fn sshd_and_ssh_agent_end_to_end_sftp_and_exec() {
+    use std::io::Write as _;
+    use std::net::SocketAddr;
+    use std::net::TcpStream;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::time::Instant;
+
+    fn find_binary(name: &str, fallbacks: &[&str]) -> PathBuf {
+        for candidate in fallbacks {
+            let path = Path::new(candidate);
+            if path.is_file() {
+                return path.to_path_buf();
+            }
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        panic!(
+            "OpenSSH binary `{name}` not found in {fallbacks:?} or PATH; install openssh-server / openssh-client to run SSH integration tests"
+        );
+    }
+
+    let (sshd_bin, ssh_agent_bin, ssh_keygen_bin, ssh_add_bin) = (
+        find_binary(
+            "sshd",
+            &[
+                "/usr/sbin/sshd",
+                "/usr/bin/sshd",
+                "/opt/homebrew/sbin/sshd",
+                "/usr/local/sbin/sshd",
+            ],
+        ),
+        find_binary(
+            "ssh-agent",
+            &[
+                "/usr/bin/ssh-agent",
+                "/opt/homebrew/bin/ssh-agent",
+                "/usr/local/bin/ssh-agent",
+            ],
+        ),
+        find_binary(
+            "ssh-keygen",
+            &[
+                "/usr/bin/ssh-keygen",
+                "/opt/homebrew/bin/ssh-keygen",
+                "/usr/local/bin/ssh-keygen",
+            ],
+        ),
+        find_binary(
+            "ssh-add",
+            &[
+                "/usr/bin/ssh-add",
+                "/opt/homebrew/bin/ssh-add",
+                "/usr/local/bin/ssh-add",
+            ],
+        ),
+    );
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("temp dir");
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).expect("chmod tmp");
+
+    let host_key_path = tmp.path().join("ssh_host_ed25519_key");
+    let client_key_path = tmp.path().join("id_ed25519");
+    for key_path in [&host_key_path, &client_key_path] {
+        let status = Command::new(&ssh_keygen_bin)
+            .args(["-t", "ed25519", "-N", "", "-q", "-f"])
+            .arg(key_path)
+            .status()
+            .expect("ssh-keygen");
+        assert!(status.success(), "ssh-keygen failed");
+        fs::set_permissions(key_path, fs::Permissions::from_mode(0o600)).expect("chmod key");
+    }
+
+    let host_pub_text =
+        fs::read_to_string(tmp.path().join("ssh_host_ed25519_key.pub")).expect("read host pub");
+    let host_pub_b64 = host_pub_text
+        .split_whitespace()
+        .nth(1)
+        .expect("host pub b64");
+    let host_key_blob =
+        neotales_ssh::known_hosts::decode_base64(host_pub_b64).expect("decode host key blob");
+
+    let client_pub = fs::read(tmp.path().join("id_ed25519.pub")).expect("read client pub");
+    let auth_keys_path = tmp.path().join("authorized_keys");
+    fs::write(&auth_keys_path, client_pub).expect("write authorized_keys");
+    fs::set_permissions(&auth_keys_path, fs::Permissions::from_mode(0o600))
+        .expect("chmod authorized_keys");
+
+    let user_out = Command::new("id").arg("-un").output().expect("id -un");
+    assert!(user_out.status.success());
+    let username = String::from_utf8(user_out.stdout)
+        .expect("utf8 username")
+        .trim()
+        .to_owned();
+
+    let port = TcpListener::bind(("127.0.0.1", 0))
+        .expect("bind port")
+        .local_addr()
+        .expect("local addr")
+        .port();
+
+    let config_path = tmp.path().join("sshd_config");
+    let config = format!(
+        "Port {port}\n\
+         ListenAddress 127.0.0.1\n\
+         HostKey {}\n\
+         AuthorizedKeysFile {}\n\
+         Subsystem sftp internal-sftp\n\
+         StrictModes no\n\
+         UsePAM no\n\
+         PidFile none\n\
+         PasswordAuthentication no\n\
+         PubkeyAuthentication yes\n\
+         KbdInteractiveAuthentication no\n\
+         LogLevel ERROR\n",
+        host_key_path.display(),
+        auth_keys_path.display(),
+    );
+    fs::write(&config_path, config).expect("write sshd_config");
+
+    let mut sshd = ChildGuard(
+        Command::new(&sshd_bin)
+            .args(["-D", "-e", "-f"])
+            .arg(&config_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sshd"),
+    );
+
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(Some(status)) = sshd.0.try_wait() {
+            let mut err = String::new();
+            if let Some(mut stderr) = sshd.0.stderr.take() {
+                let _ = stderr.read_to_string(&mut err);
+            }
+            panic!("sshd exited early ({status}): {err}");
+        }
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for sshd");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let socket_path: PathBuf = tmp.path().join("agent.sock");
+    let mut agent = ChildGuard(
+        Command::new(&ssh_agent_bin)
+            .arg("-D")
+            .arg("-a")
+            .arg(&socket_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn ssh-agent"),
+    );
+    let agent_deadline = Instant::now() + Duration::from_secs(5);
+    while !socket_path.exists() {
+        if let Ok(Some(status)) = agent.0.try_wait() {
+            let mut err = String::new();
+            if let Some(mut stderr) = agent.0.stderr.take() {
+                let _ = stderr.read_to_string(&mut err);
+            }
+            panic!("ssh-agent exited early ({status}): {err}");
+        }
+        assert!(
+            Instant::now() < agent_deadline,
+            "timed out waiting for ssh-agent socket"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+    let add_out = Command::new(&ssh_add_bin)
+        .arg(&client_key_path)
+        .env("SSH_AUTH_SOCK", &socket_path)
+        .output()
+        .expect("ssh-add");
+    assert!(
+        add_out.status.success(),
+        "ssh-add failed: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+
+    let local_dir = tmp.path().join("local");
+    let remote_parent = tmp.path().join("remote");
+    fs::create_dir_all(&local_dir).expect("create local dir");
+    fs::create_dir_all(&remote_parent).expect("create remote parent");
+
+    let local_src = local_dir.join("src.bin");
+    let payload: Vec<u8> = (0..4096_u32).map(|i| (i % 251) as u8).collect();
+    {
+        let mut f = fs::File::create(&local_src).expect("create local src");
+        f.write_all(&payload).expect("write local src");
+    }
+
+    let remote_dir = remote_parent.join("sftp-v8-dir");
+    let remote_file = remote_dir.join("payload.bin");
+    let local_dst = local_dir.join("downloaded.bin");
+    let missing_remote = remote_dir.join("missing-secret-file-name.bin");
+
+    run_js(&format!(
+        r#"
+import {{ connect }} from "vael:ssh";
+
+const conn = connect({{
+    host: "127.0.0.1",
+    port: {port},
+    username: {username},
+    agentSocket: {agent_socket},
+    hostKey: {host_key},
+    connectTimeoutMs: 5000,
+    execTimeoutMs: 5000,
+    sftpTimeoutMs: 5000,
+}});
+
+// exec via agentSocket auth
+const exec1 = conn.exec("printf 'hello-v8'");
+if (exec1.status !== 0) throw Error("exec1 status");
+if (String.fromCharCode(...exec1.stdout) !== "hello-v8") throw Error("exec1 stdout");
+
+// sftp.mkdir
+conn.sftp.mkdir({remote_dir}, {{ mode: 0o750 }});
+
+// sftp.upload
+const upRes = conn.sftp.upload({local_src}, {remote_file}, {{ mode: 0o640 }});
+if (Object.getPrototypeOf(upRes) !== null) throw Error("upload result proto not null");
+if (!Object.isFrozen(upRes)) throw Error("upload result not frozen");
+if (upRes.bytesTransferred !== {payload_len}) throw Error("upload bytesTransferred mismatch");
+
+// sftp.upload overwrite: false -> VAEL_SSH_SFTP, leaves connection open
+let overwriteErr = null;
+try {{
+    conn.sftp.upload({local_src}, {remote_file}, {{ overwrite: false }});
+}} catch (e) {{
+    overwriteErr = e;
+}}
+if (!overwriteErr || overwriteErr.name !== "SshError" || overwriteErr.code !== "VAEL_SSH_SFTP") {{
+    throw Error("expected VAEL_SSH_SFTP on overwrite: false, got " + overwriteErr);
+}}
+if (conn.closed) throw Error("overwrite error closed connection");
+
+// sftp.upload maxBytes exceeded -> VAEL_SSH_LIMIT, leaves connection open
+let upLimitErr = null;
+try {{
+    conn.sftp.upload({local_src}, {remote_file}, {{ maxBytes: 512 }});
+}} catch (e) {{
+    upLimitErr = e;
+}}
+if (!upLimitErr || upLimitErr.code !== "VAEL_SSH_LIMIT") {{
+    throw Error("expected VAEL_SSH_LIMIT on upload maxBytes");
+}}
+if (conn.closed) throw Error("upload limit closed connection");
+
+// sftp.stat -> frozen null-prototype SftpStat
+const st = conn.sftp.stat({remote_file});
+if (Object.getPrototypeOf(st) !== null) throw Error("stat proto not null");
+if (!Object.isFrozen(st)) throw Error("stat not frozen");
+if (st.size !== {payload_len}) throw Error("stat.size");
+if (st.isFile !== true || st.isDir !== false || st.isSymlink !== false) throw Error("stat flags");
+if (typeof st.permissions !== "number" || (st.permissions & 0o777) !== 0o640) throw Error("stat permissions");
+if (typeof st.uid !== "number" || typeof st.gid !== "number") throw Error("stat uid/gid");
+if (typeof st.atime !== "number" || typeof st.mtime !== "number") throw Error("stat atime/mtime");
+
+// sftp.readDir -> frozen Array of frozen null-prototype SftpDirEntry
+const entries = conn.sftp.readDir({remote_dir}, {{ maxEntries: 10 }});
+if (!Array.isArray(entries)) throw Error("readDir not array");
+if (!Object.isFrozen(entries)) throw Error("readDir array not frozen");
+if (entries.length !== 1) throw Error("readDir length: " + entries.length);
+const entry = entries[0];
+if (Object.getPrototypeOf(entry) !== null || !Object.isFrozen(entry)) throw Error("entry not frozen null-proto");
+if (Object.getPrototypeOf(entry.stat) !== null || !Object.isFrozen(entry.stat)) throw Error("entry.stat not frozen null-proto");
+if (entry.name !== "payload.bin") throw Error("entry.name: " + entry.name);
+if (typeof entry.longName !== "string" || entry.longName.length === 0) throw Error("entry.longName");
+if (entry.stat.size !== {payload_len}) throw Error("entry.stat.size");
+
+// sftp.download
+const dlRes = conn.sftp.download({remote_file}, {local_dst});
+if (Object.getPrototypeOf(dlRes) !== null || !Object.isFrozen(dlRes)) throw Error("download result not frozen null-proto");
+if (dlRes.bytesTransferred !== {payload_len}) throw Error("download bytesTransferred");
+
+// sftp.download overwrite: false on existing local file -> VAEL_SSH_IO, leaves connection open
+let dlNoClobber = null;
+try {{
+    conn.sftp.download({remote_file}, {local_dst}, {{ overwrite: false }});
+}} catch (e) {{
+    dlNoClobber = e;
+}}
+if (!dlNoClobber || dlNoClobber.code !== "VAEL_SSH_IO") {{
+    throw Error("expected VAEL_SSH_IO on download overwrite: false, got " + dlNoClobber);
+}}
+if (conn.closed) throw Error("download no-clobber closed connection");
+
+// sftp.download maxBytes limit -> VAEL_SSH_LIMIT, leaves connection open
+let dlLimitErr = null;
+try {{
+    conn.sftp.download({remote_file}, {local_dst}, {{ maxBytes: 512, overwrite: true }});
+}} catch (e) {{
+    dlLimitErr = e;
+}}
+if (!dlLimitErr || dlLimitErr.code !== "VAEL_SSH_LIMIT") {{
+    throw Error("expected VAEL_SSH_LIMIT on download maxBytes");
+}}
+if (conn.closed) throw Error("download limit closed connection");
+
+// Non-fatal VAEL_SSH_SFTP recovery + path non-leakage + follow-up exec
+let missingErr = null;
+try {{
+    conn.sftp.stat({missing_remote});
+}} catch (e) {{
+    missingErr = e;
+}}
+if (!missingErr || missingErr.name !== "SshError" || missingErr.code !== "VAEL_SSH_SFTP") {{
+    throw Error("expected VAEL_SSH_SFTP on missing file");
+}}
+if (String(missingErr.message).includes("missing-secret-file-name")) {{
+    throw Error("VAEL_SSH_SFTP leaked path");
+}}
+if (conn.closed) throw Error("VAEL_SSH_SFTP closed connection");
+
+const exec2 = conn.exec("printf 'still-alive'");
+if (exec2.status !== 0) throw Error("exec2 status");
+if (String.fromCharCode(...exec2.stdout) !== "still-alive") throw Error("exec2 stdout");
+
+// sftp.remove & sftp.rmdir
+conn.sftp.remove({remote_file});
+conn.sftp.rmdir({remote_dir});
+
+let afterRmErr = null;
+try {{
+    conn.sftp.stat({remote_dir});
+}} catch (e) {{
+    afterRmErr = e;
+}}
+if (!afterRmErr || afterRmErr.code !== "VAEL_SSH_SFTP") {{
+    throw Error("expected VAEL_SSH_SFTP after rmdir");
+}}
+if (conn.closed) throw Error("stat after rmdir closed connection");
+
+conn.close();
+if (!conn.closed) throw Error("close() did not mark closed");
+let closedErr = null;
+try {{
+    conn.sftp.stat({remote_dir});
+}} catch (e) {{
+    closedErr = e;
+}}
+if (!closedErr || closedErr.code !== "VAEL_SSH_CLOSED") {{
+    throw Error("expected VAEL_SSH_CLOSED after close()");
+}}
+"#,
+        port = port,
+        username = js_string(&username),
+        agent_socket = js_string(socket_path.to_str().expect("utf8 socket path")),
+        host_key = js_bytes(&host_key_blob),
+        remote_dir = js_string(remote_dir.to_str().expect("utf8 remote_dir")),
+        local_src = js_string(local_src.to_str().expect("utf8 local_src")),
+        remote_file = js_string(remote_file.to_str().expect("utf8 remote_file")),
+        local_dst = js_string(local_dst.to_str().expect("utf8 local_dst")),
+        missing_remote = js_string(missing_remote.to_str().expect("utf8 missing_remote")),
+        payload_len = payload.len(),
+    ));
+
+    assert_eq!(
+        fs::read(&local_dst).expect("read downloaded file"),
+        payload,
+        "downloaded file bytes did not match uploaded payload"
+    );
+}
