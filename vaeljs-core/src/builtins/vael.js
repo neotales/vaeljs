@@ -206,12 +206,18 @@
     // The ssh host ops are captured here for the same reason: replacing
     // `Deno.core.ops` later does not change what the module calls. They dial
     // one host, verify an explicit host-key pin or known-hosts document,
-    // authenticate, and run one command at a time. They add no filesystem,
-    // environment, agent, or stdin access.
+    // authenticate, and run commands or SFTP operations synchronously.
     const sshOps = Deno.core.ops;
     const opSshConnect = sshOps.op_vael_ssh_connect;
     const opSshExec = sshOps.op_vael_ssh_exec;
     const opSshClose = sshOps.op_vael_ssh_close;
+    const opSshSftpStat = sshOps.op_vael_ssh_sftp_stat;
+    const opSshSftpReadDir = sshOps.op_vael_ssh_sftp_read_dir;
+    const opSshSftpMkdir = sshOps.op_vael_ssh_sftp_mkdir;
+    const opSshSftpRemove = sshOps.op_vael_ssh_sftp_remove;
+    const opSshSftpRmdir = sshOps.op_vael_ssh_sftp_rmdir;
+    const opSshSftpUpload = sshOps.op_vael_ssh_sftp_upload;
+    const opSshSftpDownload = sshOps.op_vael_ssh_sftp_download;
 
     // The uuid host ops are captured here for the same reason: replacing
     // `Deno.core.ops` later does not change what the module calls. They draw
@@ -2051,9 +2057,7 @@
         realpath: fsRealpath,
     });
 
-    // The ssh module is a synchronous command-execution slice. It is not a
-    // shell, PTY, SCP, SFTP, port forwarder, or agent client, and it never
-    // reads a file, environment variable, or default known-hosts path. Host
+    // The ssh module provides synchronous command execution and SFTP. Host
     // trust is mandatory and fail-closed: exactly one of `hostKey` or
     // `knownHosts` is required, and there is no unknown-host mode. The limits
     // below must match the constants in `vaeljs-core/src/ssh.rs`; the boundary
@@ -2062,24 +2066,6 @@
     const MAX_OUTPUT_BYTES = 8388608;
     const DEFAULT_CONNECT_TIMEOUT_MS = 15000;
     const DEFAULT_EXEC_TIMEOUT_MS = 30000;
-
-    // The option names `connect` accepts. An unknown name is rejected rather
-    // than ignored, so a misspelled or invented option cannot silently weaken
-    // host verification or authentication. Keep this list in step with the
-    // documentation in `vaeljs-core/src/ssh.rs`.
-    const SSH_OPTION_KEYS = Object.freeze([
-        "host",
-        "port",
-        "username",
-        "password",
-        "privateKey",
-        "agent",
-        "passphrase",
-        "hostKey",
-        "knownHosts",
-        "connectTimeoutMs",
-        "execTimeoutMs",
-    ]);
 
     // The token that makes `SshConnection` constructible only by this shim.
     // It is module-private, so a caller cannot fabricate a connection handle.
@@ -2126,14 +2112,16 @@
      * One synchronous, authenticated SSH connection.
      *
      * Returned by `connect`, not constructible by user code. `exec` runs one
-     * command and returns `{ stdout, status }`; stderr is discarded. Both
-     * methods block the isolate. `close` is idempotent and closes the socket by
+     * command and returns `{ stdout, status }`; stderr is discarded. `sftp`
+     * exposes synchronous SFTP operations sharing this connection handle. Both
+     * block the isolate. `close` is idempotent and closes the socket by
      * dropping the native connection; it does not send a graceful SSH
-     * disconnect. A fatal `exec` failure also closes the connection.
+     * disconnect. A fatal `exec` or SFTP failure also closes the connection.
      */
     class SshConnection {
         #id;
         #closed = false;
+        #sftp;
 
         constructor(token, id) {
             if (token !== sshConnectionToken) {
@@ -2142,11 +2130,87 @@
                 );
             }
             this.#id = id;
+            const conn = this;
+            this.#sftp = freeze({
+                __proto__: null,
+                stat(remotePath) {
+                    if (arguments.length !== 1) {
+                        throw new makeTypeError("sftp.stat takes exactly one argument");
+                    }
+                    conn.#ensureOpen();
+                    return conn.#finishSftp(opSshSftpStat(conn.#id, remotePath));
+                },
+                readDir(remotePath, options) {
+                    if (arguments.length < 1 || arguments.length > 2) {
+                        throw new makeTypeError("sftp.readDir takes one or two arguments");
+                    }
+                    conn.#ensureOpen();
+                    return conn.#finishSftp(opSshSftpReadDir(conn.#id, remotePath, options));
+                },
+                mkdir(remotePath, options) {
+                    if (arguments.length < 1 || arguments.length > 2) {
+                        throw new makeTypeError("sftp.mkdir takes one or two arguments");
+                    }
+                    conn.#ensureOpen();
+                    conn.#finishSftp(opSshSftpMkdir(conn.#id, remotePath, options));
+                },
+                remove(remotePath) {
+                    if (arguments.length !== 1) {
+                        throw new makeTypeError("sftp.remove takes exactly one argument");
+                    }
+                    conn.#ensureOpen();
+                    conn.#finishSftp(opSshSftpRemove(conn.#id, remotePath));
+                },
+                rmdir(remotePath) {
+                    if (arguments.length !== 1) {
+                        throw new makeTypeError("sftp.rmdir takes exactly one argument");
+                    }
+                    conn.#ensureOpen();
+                    conn.#finishSftp(opSshSftpRmdir(conn.#id, remotePath));
+                },
+                upload(localPath, remotePath, options) {
+                    if (arguments.length < 2 || arguments.length > 3) {
+                        throw new makeTypeError("sftp.upload takes two or three arguments");
+                    }
+                    conn.#ensureOpen();
+                    return conn.#finishSftp(
+                        opSshSftpUpload(conn.#id, localPath, remotePath, options),
+                    );
+                },
+                download(remotePath, localPath, options) {
+                    if (arguments.length < 2 || arguments.length > 3) {
+                        throw new makeTypeError("sftp.download takes two or three arguments");
+                    }
+                    conn.#ensureOpen();
+                    return conn.#finishSftp(
+                        opSshSftpDownload(conn.#id, remotePath, localPath, options),
+                    );
+                },
+            });
         }
 
-        /** Whether this connection can no longer run a command. */
+        #ensureOpen() {
+            if (this.#closed) {
+                throw sshError("VAEL_SSH_CLOSED", "the SSH connection is closed");
+            }
+        }
+
+        #finishSftp(response) {
+            if (!response.ok) {
+                if (response.closed === true) this.#closed = true;
+                throwSsh(response);
+            }
+            return response.value;
+        }
+
+        /** Whether this connection can no longer run a command or SFTP operation. */
         get closed() {
             return this.#closed;
+        }
+
+        /** Frozen null-prototype SFTP client namespace bound to this connection. */
+        get sftp() {
+            return this.#sftp;
         }
 
         /**
@@ -2174,9 +2238,7 @@
             if (arguments.length !== 1) {
                 throw new makeTypeError("exec takes exactly one argument");
             }
-            if (this.#closed) {
-                throw sshError("VAEL_SSH_CLOSED", "the SSH connection is closed");
-            }
+            this.#ensureOpen();
             const response = opSshExec(this.#id, command);
             if (!response.ok) {
                 if (response.closed === true) this.#closed = true;
@@ -2189,7 +2251,7 @@
          * Close this connection. Idempotent.
          *
          * Dropping the native connection closes its TCP socket; no SSH
-         * disconnect message is sent. Later `exec` calls throw
+         * disconnect message is sent. Later `exec` and `sftp` calls throw
          * `VAEL_SSH_CLOSED`.
          *
          * @throws {TypeError} when any argument is supplied.
@@ -2212,38 +2274,13 @@
      * required. There is no insecure default, no first-use acceptance, and no
      * fallback to a file: a missing or mismatched host key refuses to connect.
      *
-     * Exactly one of `password`, `privateKey`, or `agent: true` is required.
-     * `privateKey` is an in-memory `Uint8Array` containing unencrypted PKCS#8
-     * DER, a PKCS#8 PEM block, a binary `openssh-key-v1` container, or an
-     * OpenSSH PEM block. A `passphrase` is accepted only with `privateKey`, is
-     * used only for OpenSSH containers, and is wiped by the SSH backend after
-     * parsing; supplying one with a PKCS#8 key is refused. Encrypted PKCS#8 is
-     * not supported.
-     *
-     * `agent` is an explicit opt-in and is supported on Unix only. When true,
-     * `SSH_AUTH_SOCK` is read and its identities are tried, at most 16, after
-     * the server host key has been verified. At most two authentication
-     * requests are made per identity, 32 total. The agent timeout is not a
-     * hard wall clock: `UnixStream::connect` may block before any timeout is
-     * installed, and the backend's 30-second read/write timeout is
-     * inactivity-based, so a peer that trickles bytes can prolong enumeration
-     * or a signing request beyond 30 seconds. It is independent of
-     * `connectTimeoutMs`; this slice rejects Windows named pipes rather than
-     * claiming a bounded pipe timeout. There is no agent forwarding and no
-     * implicit agent use: other modes never read `SSH_AUTH_SOCK`. Apart from
-     * that opt-in, this module never reads a file, environment variable, agent,
-     * or terminal.
-     *
-     * `connectTimeoutMs` (1..120000, default 15000) bounds each TCP connect
-     * attempt and is the socket inactivity timeout during the blocking
-     * handshake and authentication; DNS resolution is outside it. The
-     * handshake is one library call without an incremental deadline, so a
-     * peer that stalls fails but one that trickles bytes can extend it.
-     * `execTimeoutMs` (1..600000, default 30000) is checked between session
-     * events and before their socket I/O for each later `exec`.
-     *
-     * The call blocks the isolate until the handshake and authentication
-     * finish. It returns no `Promise` and takes no callback.
+     * Exactly one of `password`, `privateKey`, or agent (`agent: true` or
+     * `agentSocket`) is required. `privateKey` is an in-memory `Uint8Array`
+     * containing unencrypted PKCS#8 DER, a PKCS#8 PEM block, a binary
+     * `openssh-key-v1` container, or an OpenSSH PEM block. A `passphrase` is
+     * accepted only with `privateKey`, is used only for OpenSSH containers, and
+     * is wiped by the SSH backend after parsing; supplying one with a PKCS#8
+     * key is refused. Encrypted PKCS#8 is not supported.
      *
      * @param {object} options
      * @param {string} options.host
@@ -2252,50 +2289,20 @@
      * @param {string} [options.password]
      * @param {Uint8Array} [options.privateKey]
      * @param {boolean} [options.agent]
+     * @param {string} [options.agentSocket]
      * @param {string} [options.passphrase]
      * @param {Uint8Array} [options.hostKey]
      * @param {string} [options.knownHosts]
      * @param {number} [options.connectTimeoutMs=15000]
      * @param {number} [options.execTimeoutMs=30000]
+     * @param {number} [options.sftpTimeoutMs=60000]
      * @returns {SshConnection}
-     * @throws {TypeError} when the argument count is not one, `options` is not
-     * a plain object, an unknown option name is supplied, or a value has the
-     * wrong type.
-     * @throws {RangeError} when a number is not an integer in its documented
-     * range.
-     * @throws {Error} with `code` `VAEL_SSH_HOST_KEY_REQUIRED`,
-     * `VAEL_SSH_HOST_KEY`, `VAEL_SSH_KNOWN_HOSTS`, `VAEL_SSH_AUTH_METHOD`,
-     * `VAEL_SSH_CREDENTIAL`, `VAEL_SSH_AGENT`, `VAEL_SSH_CONNECT`,
-     * `VAEL_SSH_TIMEOUT`, `VAEL_SSH_HANDSHAKE`, `VAEL_SSH_AUTH`, `VAEL_SSH_LIMIT`,
-     * or `VAEL_SSH_INTERNAL`.
      */
     function sshConnect(options) {
         if (arguments.length !== 1) {
             throw new makeTypeError("connect takes exactly one argument");
         }
-        if (options === null || typeof options !== "object" || arrayIsArray(options)) {
-            throw new makeTypeError("connect takes one options object");
-        }
-        const keys = objectKeys(options);
-        for (let index = 0; index < keys.length; index += 1) {
-            const key = keys[index];
-            if (!arrayIncludes(SSH_OPTION_KEYS, key)) {
-                throw new makeTypeError(`unknown SSH option \`${key}\``);
-            }
-        }
-        const response = opSshConnect(
-            options.host,
-            options.port,
-            options.username,
-            options.password,
-            options.privateKey,
-            options.agent,
-            options.passphrase,
-            options.hostKey,
-            options.knownHosts,
-            options.connectTimeoutMs,
-            options.execTimeoutMs,
-        );
+        const response = opSshConnect(options);
         if (!response.ok) throwSsh(response);
         if (typeof response.id !== "number") {
             throw sshError(
