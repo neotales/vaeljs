@@ -1315,25 +1315,27 @@ expectCode("VAEL_SSH_CLOSED", () => conn.sftp.download("/a", "/b"), "download af
         use std::process::{Child, Command, Stdio};
         use std::sync::atomic::AtomicU64;
 
-        fn find_binary(name: &str, fallbacks: &[&str]) -> Option<PathBuf> {
+        fn find_binary(name: &str, fallbacks: &[&str]) -> PathBuf {
             for candidate in fallbacks {
                 let path = Path::new(candidate);
                 if path.is_file() {
-                    return Some(path.to_path_buf());
+                    return path.to_path_buf();
                 }
             }
             if let Some(path_var) = std::env::var_os("PATH") {
                 for dir in std::env::split_paths(&path_var) {
                     let candidate = dir.join(name);
                     if candidate.is_file() {
-                        return Some(candidate);
+                        return candidate;
                     }
                 }
             }
-            None
+            panic!(
+                "OpenSSH binary `{name}` not found in {fallbacks:?} or PATH; install openssh-server / openssh-client to run SSH integration tests"
+            );
         }
 
-        let (Some(sshd_bin), Some(ssh_agent_bin), Some(ssh_add_bin), Some(ssh_keygen_bin)) = (
+        let (sshd_bin, ssh_agent_bin, ssh_add_bin, ssh_keygen_bin) = (
             find_binary(
                 "sshd",
                 &[
@@ -1367,12 +1369,7 @@ expectCode("VAEL_SSH_CLOSED", () => conn.sftp.download("/a", "/b"), "download af
                     "/usr/local/bin/ssh-keygen",
                 ],
             ),
-        ) else {
-            eprintln!(
-                "skipping sshd/ssh-agent Lite e2e test: required OpenSSH binaries not present"
-            );
-            return;
-        };
+        );
 
         static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 

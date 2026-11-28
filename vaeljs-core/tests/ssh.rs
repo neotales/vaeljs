@@ -1534,25 +1534,27 @@ fn sshd_and_ssh_agent_end_to_end_sftp_and_exec() {
     use std::process::{Child, Command, Stdio};
     use std::time::Instant;
 
-    fn find_binary(name: &str, fallbacks: &[&str]) -> Option<PathBuf> {
+    fn find_binary(name: &str, fallbacks: &[&str]) -> PathBuf {
         for candidate in fallbacks {
             let path = Path::new(candidate);
             if path.is_file() {
-                return Some(path.to_path_buf());
+                return path.to_path_buf();
             }
         }
         if let Some(path_var) = std::env::var_os("PATH") {
             for dir in std::env::split_paths(&path_var) {
                 let candidate = dir.join(name);
                 if candidate.is_file() {
-                    return Some(candidate);
+                    return candidate;
                 }
             }
         }
-        None
+        panic!(
+            "OpenSSH binary `{name}` not found in {fallbacks:?} or PATH; install openssh-server / openssh-client to run SSH integration tests"
+        );
     }
 
-    let (Some(sshd_bin), Some(ssh_agent_bin), Some(ssh_keygen_bin), Some(ssh_add_bin)) = (
+    let (sshd_bin, ssh_agent_bin, ssh_keygen_bin, ssh_add_bin) = (
         find_binary(
             "sshd",
             &[
@@ -1586,10 +1588,7 @@ fn sshd_and_ssh_agent_end_to_end_sftp_and_exec() {
                 "/usr/local/bin/ssh-add",
             ],
         ),
-    ) else {
-        eprintln!("skipping sshd/ssh-agent V8 e2e test: required OpenSSH binaries not present");
-        return;
-    };
+    );
 
     struct ChildGuard(Child);
     impl Drop for ChildGuard {

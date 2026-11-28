@@ -56,7 +56,8 @@ impl MySqlBackendPool {
     }
 
     pub(crate) async fn execute(&self, compiled: &CompiledSql) -> Result<u64, Error> {
-        execute_on(&self.pool, compiled).await
+        let mut conn = self.acquire().await?;
+        conn.execute(compiled).await
     }
 
     pub(crate) async fn fetch(

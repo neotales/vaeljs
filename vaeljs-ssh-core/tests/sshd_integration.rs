@@ -1,5 +1,6 @@
-//! End-to-end integration tests against real `/usr/bin/sshd` and
-//! `/usr/bin/ssh-agent` processes on Unix.
+//! End-to-end integration tests against real `sshd` and `ssh-agent`
+//! processes on Unix (discovered across `/usr/sbin/sshd`, `/usr/bin/sshd`,
+//! Homebrew/local prefixes, and `PATH`).
 
 #![cfg(unix)]
 
@@ -85,27 +86,29 @@ struct SshTools {
     ssh_add: PathBuf,
 }
 
-fn find_binary(name: &str, fallbacks: &[&str]) -> Option<PathBuf> {
+fn find_binary(name: &str, fallbacks: &[&str]) -> PathBuf {
     for candidate in fallbacks {
         let path = Path::new(candidate);
         if path.is_file() {
-            return Some(path.to_path_buf());
+            return path.to_path_buf();
         }
     }
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(name);
             if candidate.is_file() {
-                return Some(candidate);
+                return candidate;
             }
         }
     }
-    None
+    panic!(
+        "OpenSSH binary `{name}` not found in {fallbacks:?} or PATH; install openssh-server / openssh-client to run SSH integration tests"
+    );
 }
 
 impl SshTools {
-    fn find() -> Option<Self> {
-        Some(Self {
+    fn find() -> Self {
+        Self {
             sshd: find_binary(
                 "sshd",
                 &[
@@ -114,7 +117,7 @@ impl SshTools {
                     "/opt/homebrew/sbin/sshd",
                     "/usr/local/sbin/sshd",
                 ],
-            )?,
+            ),
             ssh_agent: find_binary(
                 "ssh-agent",
                 &[
@@ -122,7 +125,7 @@ impl SshTools {
                     "/opt/homebrew/bin/ssh-agent",
                     "/usr/local/bin/ssh-agent",
                 ],
-            )?,
+            ),
             ssh_keygen: find_binary(
                 "ssh-keygen",
                 &[
@@ -130,7 +133,7 @@ impl SshTools {
                     "/opt/homebrew/bin/ssh-keygen",
                     "/usr/local/bin/ssh-keygen",
                 ],
-            )?,
+            ),
             ssh_add: find_binary(
                 "ssh-add",
                 &[
@@ -138,8 +141,8 @@ impl SshTools {
                     "/opt/homebrew/bin/ssh-add",
                     "/usr/local/bin/ssh-add",
                 ],
-            )?,
-        })
+            ),
+        }
     }
 }
 
@@ -312,12 +315,7 @@ impl TestAgent {
 
 #[test]
 fn sshd_key_auth_exec_and_host_key_pin_verification() {
-    let Some(tools) = SshTools::find() else {
-        eprintln!(
-            "skipping sshd_key_auth_exec_and_host_key_pin_verification: OpenSSH binaries not present"
-        );
-        return;
-    };
+    let tools = SshTools::find();
     let sshd = TestSshd::start(&tools, "key-exec");
 
     let mut wrong_seed = [99_u8; 32];
@@ -367,12 +365,7 @@ fn sshd_key_auth_exec_and_host_key_pin_verification() {
 
 #[test]
 fn sshd_explicit_agent_socket_authenticates_without_process_env() {
-    let Some(tools) = SshTools::find() else {
-        eprintln!(
-            "skipping sshd_explicit_agent_socket_authenticates_without_process_env: OpenSSH binaries not present"
-        );
-        return;
-    };
+    let tools = SshTools::find();
     let sshd = TestSshd::start(&tools, "agent-sock");
     let agent = TestAgent::start(&tools, sshd.work_dir(), &sshd.client_key_path);
     let sock_str = agent.socket_path.to_str().expect("utf8 socket path");
@@ -501,12 +494,7 @@ fn sshd_explicit_agent_socket_authenticates_without_process_env() {
 
 #[test]
 fn sshd_sftp_full_roundtrip_limits_atomicity_and_error_recovery() {
-    let Some(tools) = SshTools::find() else {
-        eprintln!(
-            "skipping sshd_sftp_full_roundtrip_limits_atomicity_and_error_recovery: OpenSSH binaries not present"
-        );
-        return;
-    };
+    let tools = SshTools::find();
     let sshd = TestSshd::start(&tools, "sftp-roundtrip");
     let local_dir = sshd.work_dir().join("local");
     let remote_root = sshd.work_dir().join("remote-area");
