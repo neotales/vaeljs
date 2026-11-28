@@ -173,17 +173,31 @@ if (cbResult.stdout !== "cb-ok" || cbResult.stderr !== "") {
 #[cfg(feature = "node-compat")]
 fn v8_runtime_options_no_node_compat_refuses_all_node_specifiers() {
     for spec in [
+        "node:assert",
+        "node:assert/strict",
+        "node:buffer",
+        "node:child_process",
+        "node:crypto",
+        "node:events",
+        "node:fs",
+        "node:fs/promises",
+        "node:os",
         "node:path",
         "node:path/posix",
         "node:path/win32",
-        "node:os",
         "node:process",
-        "node:fs",
-        "node:fs/promises",
-        "node:child_process",
-        "node:buffer",
+        "node:querystring",
+        "node:stream",
+        "node:stream/consumers",
+        "node:stream/promises",
+        "node:stream/web",
+        "node:string_decoder",
+        "node:timers",
+        "node:timers/promises",
         "node:url",
-        "node:crypto",
+        "node:util",
+        "node:util/types",
+        "node:zlib",
     ] {
         let err = run_with_options(
             &format!("import \"{spec}\";\n"),
@@ -308,7 +322,16 @@ try {
 #[test]
 #[cfg(not(feature = "node-compat"))]
 fn v8_node_compat_is_absent_when_feature_is_disabled() {
-    for spec in ["node:path", "node:fs", "node:fs/promises", "node:process"] {
+    for spec in [
+        "node:path",
+        "node:fs",
+        "node:fs/promises",
+        "node:process",
+        "node:events",
+        "node:timers",
+        "node:zlib",
+        "node:stream",
+    ] {
         let err = run_with_options(&format!("import \"{spec}\";\n"), RuntimeOptions::new())
             .expect_err("node:* must fail when node-compat feature is disabled");
         assert!(
