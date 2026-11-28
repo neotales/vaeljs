@@ -14,6 +14,7 @@ members = [
     "vaeljs-manifest",
     "vaeljs-module-policy",
     "vaeljs-node-core",
+    "vaeljs-os-core",
     "vaeljs-remote",
     "vaeljs-npm",
     "vaeljs-ssh-core",
@@ -43,6 +44,7 @@ default-members = [
     "vaeljs-manifest",
     "vaeljs-module-policy",
     "vaeljs-node-core",
+    "vaeljs-os-core",
     "vaeljs-remote",
     "vaeljs-npm",
     "vaeljs-ssh-core",
@@ -114,6 +116,9 @@ vaeljs-http-core = { version = "0.0.0-alpha.1", path = "vaeljs-http-core" }
 vaeljs-manifest = { version = "0.0.0-alpha.1", path = "vaeljs-manifest" }
 # Engine-neutral shared Rust backend for `node:*` built-in modules.
 vaeljs-node-core = { version = "0.0.0-alpha.1", path = "vaeljs-node-core" }
+# Engine-neutral OS release metadata, XDG Base Directory, and .NET SpecialFolder core
+# for `vael:os` and `vael:os/dirs`. Has no JS engine, Tokio, or Hyper dependency.
+vaeljs-os-core = { version = "0.0.0-alpha.1", path = "vaeljs-os-core" }
 # Engine-neutral npm specifier, SemVer, package.json, exports, CAS tarball, lockfile,
 # and virtual graph resolver.
 vaeljs-npm = { version = "0.0.0-alpha.1", path = "vaeljs-npm" }
