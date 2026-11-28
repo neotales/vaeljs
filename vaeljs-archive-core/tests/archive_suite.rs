@@ -782,3 +782,102 @@ fn error_messages_never_echo_host_paths() {
         "error echoed host path: {msg}"
     );
 }
+
+#[test]
+fn security_hardening_ads_case_dup_limits_trailing_slash_and_gzip_header() {
+    use vaeljs_archive_core::{HARD_MAX_COMPRESSION_RATIO, HARD_MAX_DEPTH, HARD_MAX_PATH_LEN};
+
+    // 1. Colon / ADS / device-stream paths blocked
+    for bad in ["CON:stream", "notes.txt:hidden:$DATA", "dir/sub:ads"] {
+        let err = pack_bytes(
+            &[PackEntry::file(bad, b"x".to_vec())],
+            ArchiveFormat::Tar,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), ArchiveErrorCode::UnsafePath, "for {bad}");
+    }
+
+    // 2. Case-folded duplicate rejection across pack & unpack
+    for fmt in [ArchiveFormat::Tar, ArchiveFormat::Zip] {
+        let dup_err = pack_bytes(
+            &[
+                PackEntry::file("foo.txt", b"a".to_vec()),
+                PackEntry::file("FOO.TXT", b"b".to_vec()),
+            ],
+            fmt,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(dup_err.code(), ArchiveErrorCode::DuplicateEntry);
+    }
+
+    // 3. Hard ArchiveLimits ceilings enforced
+    assert_eq!(
+        ArchiveLimits {
+            max_path_len: HARD_MAX_PATH_LEN + 1,
+            ..Default::default()
+        }
+        .validate()
+        .unwrap_err()
+        .code(),
+        ArchiveErrorCode::LimitExceeded
+    );
+    assert_eq!(
+        ArchiveLimits {
+            max_depth: HARD_MAX_DEPTH + 1,
+            ..Default::default()
+        }
+        .validate()
+        .unwrap_err()
+        .code(),
+        ArchiveErrorCode::LimitExceeded
+    );
+    assert_eq!(
+        ArchiveLimits {
+            max_compression_ratio: HARD_MAX_COMPRESSION_RATIO + 1,
+            ..Default::default()
+        }
+        .validate()
+        .unwrap_err()
+        .code(),
+        ArchiveErrorCode::LimitExceeded
+    );
+
+    // 4. Trailing slash on directory archivePath works without //
+    let tmp = tempdir().unwrap();
+    let src_dir = tmp.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join("hello.txt"), b"hi").unwrap();
+    let arch = tmp.path().join("pkg.tar");
+    create_file(
+        &arch,
+        &[CreateSource {
+            source_path: src_dir,
+            archive_path: Some("pkg/".to_owned()),
+        }],
+        &CreateOptions {
+            format: Some(ArchiveFormat::Tar),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let listed = list_file(&arch, None, &ArchiveLimits::default()).unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|e| e.path == "pkg" && e.kind == ArchiveEntryKind::Directory)
+    );
+    assert!(listed.iter().any(|e| e.path == "pkg/hello.txt"));
+
+    // 5. Unterminated > 64 KiB gzip FNAME header rejected cleanly without OOM
+    let mut bad_gz = vec![0x1f, 0x8b, 0x08, 0x08, 0, 0, 0, 0, 0, 3];
+    bad_gz.resize(10 + 70 * 1024, b'A');
+    let gz_err = unpack_bytes(
+        &bad_gz,
+        Some(ArchiveFormat::TarGz),
+        &ArchiveLimits::default(),
+    )
+    .unwrap_err();
+    assert_eq!(gz_err.code(), ArchiveErrorCode::InvalidArchive);
+}

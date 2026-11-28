@@ -4,40 +4,106 @@
 //! cleanup (`LocalFree`) and `// SAFETY:` invariants.
 
 use std::ffi::c_void;
-use std::fs;
 use std::os::windows::ffi::OsStrExt as _;
 use std::path::Path;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GetLastError,
-    HLOCAL, LocalFree,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+    GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
-    SetNamedSecurityInfoW,
+    ConvertSidToStringSidW, ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT,
+    SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
     AclSizeInformation, AddAccessAllowedAce, AddAccessDeniedAce, DACL_SECURITY_INFORMATION, GetAce,
-    GetAclInformation, GetLengthSid, InitializeAcl, IsValidSid, PSECURITY_DESCRIPTOR, PSID,
+    GetAclInformation, GetLengthSid, INHERITED_ACE, InitializeAcl, IsValidSid,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_EXECUTE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_DATA,
-    FILE_WRITE_DATA,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
 };
-use windows_sys::Win32::System::SystemServices::{
-    ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, GENERIC_ALL, GENERIC_EXECUTE, GENERIC_READ,
-    GENERIC_WRITE,
-};
+use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 
-use crate::acl::error::{AclError, map_io_error};
+use crate::acl::error::AclError;
 use crate::acl::{
-    AclEntry, AclInfo, AclScheme, SetAclOptions, is_symlink_or_reparse, normalize_no_follow_path,
-    validate_path,
+    AclEntry, AclInfo, AclScheme, SetAclOptions, canonical_windows_ace_partition,
+    decode_windows_access_mask, normalize_no_follow_path, validate_path,
 };
 
-const MAX_WINDOWS_ACL_BYTES: usize = 64 * 1024;
+/// Win32 `ACL.AclSize` is a `u16` aligned to 4 bytes (`65_532` max aligned size).
+const MAX_WINDOWS_ACL_BYTES: usize = 65_532;
+
+struct HandleGuard(HANDLE);
+
+impl Drop for HandleGuard {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: `self.0` is an owned Win32 handle opened via `CreateFileW`.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+fn open_security_handle(
+    path: &Path,
+    desired_access: u32,
+    follow_symlinks: bool,
+) -> Result<HandleGuard, AclError> {
+    let target = if follow_symlinks {
+        std::borrow::Cow::Borrowed(path)
+    } else {
+        normalize_no_follow_path(path)?
+    };
+    let wide = to_wide_z(target.as_ref());
+    let flags = FILE_FLAG_BACKUP_SEMANTICS
+        | if follow_symlinks {
+            0
+        } else {
+            FILE_FLAG_OPEN_REPARSE_POINT
+        };
+    // SAFETY: `wide` is NUL-terminated UTF-16; handle is immediately wrapped in `HandleGuard`.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            desired_access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        // SAFETY: Reads thread-local Win32 last error from `CreateFileW`.
+        return Err(map_win32_error(unsafe { GetLastError() }));
+    }
+    let guard = HandleGuard(handle);
+    if !follow_symlinks {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `guard.0` is a valid open file/directory handle and `info` is valid writable memory.
+        let ok = unsafe { GetFileInformationByHandle(guard.0, &raw mut info) };
+        if ok == 0 {
+            // SAFETY: Reads thread-local Win32 last error from `GetFileInformationByHandle`.
+            return Err(map_win32_error(unsafe { GetLastError() }));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(AclError::symlink_refused(
+                "refusing to access Windows DACL through symbolic link or reparse point",
+            ));
+        }
+    }
+    Ok(guard)
+}
 
 struct LocalFreeGuard(*mut c_void);
 
@@ -110,10 +176,7 @@ fn sid_to_string(sid: PSID) -> Result<String, AclError> {
 }
 
 fn entry_from_mask(principal: String, allow: bool, mask: u32) -> AclEntry {
-    let read = (mask & (FILE_GENERIC_READ | FILE_READ_DATA | GENERIC_READ | GENERIC_ALL)) != 0;
-    let write = (mask & (FILE_GENERIC_WRITE | FILE_WRITE_DATA | GENERIC_WRITE | GENERIC_ALL)) != 0;
-    let execute =
-        (mask & (FILE_GENERIC_EXECUTE | FILE_EXECUTE | GENERIC_EXECUTE | GENERIC_ALL)) != 0;
+    let (read, write, execute) = decode_windows_access_mask(mask);
     AclEntry {
         principal,
         allow,
@@ -122,6 +185,11 @@ fn entry_from_mask(principal: String, allow: bool, mask: u32) -> AclEntry {
         execute,
         raw_mask: Some(mask),
     }
+}
+
+struct WindowsAce {
+    entry: AclEntry,
+    inherited: bool,
 }
 
 fn mask_from_entry(entry: &AclEntry) -> u32 {
@@ -142,30 +210,15 @@ fn mask_from_entry(entry: &AclEntry) -> u32 {
 }
 
 #[allow(unsafe_code)]
-pub(crate) fn get_acl_windows(path: &Path, follow_symlinks: bool) -> Result<AclInfo, AclError> {
-    validate_path(path)?;
-    let target = if follow_symlinks {
-        std::borrow::Cow::Borrowed(path)
-    } else {
-        let norm = normalize_no_follow_path(path)?;
-        let meta = fs::symlink_metadata(norm.as_ref()).map_err(map_io_error)?;
-        if is_symlink_or_reparse(&meta) {
-            return Err(AclError::symlink_refused(
-                "refusing to inspect Windows DACL through symbolic link",
-            ));
-        }
-        norm
-    };
-
-    let wide = to_wide_z(target.as_ref());
+fn read_dacl_from_handle(handle: HANDLE) -> Result<Vec<WindowsAce>, AclError> {
     let mut dacl: *mut ACL = ptr::null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
 
-    // SAFETY: `wide` is NUL-terminated UTF-16; `dacl` and `sd` receive output
-    // pointers where `sd` must be freed via `LocalFree`.
+    // SAFETY: `handle` is an open file/dir handle with `READ_CONTROL`; `dacl` and `sd`
+    // receive output pointers where `sd` must be freed via `LocalFree`.
     let rc = unsafe {
-        GetNamedSecurityInfoW(
-            wide.as_ptr(),
+        GetSecurityInfo(
+            handle,
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
@@ -181,11 +234,7 @@ pub(crate) fn get_acl_windows(path: &Path, follow_symlinks: bool) -> Result<AclI
     }
 
     if dacl.is_null() {
-        return Ok(AclInfo {
-            scheme: AclScheme::Windows,
-            mode: None,
-            entries: Vec::new(),
-        });
+        return Ok(Vec::new());
     }
 
     let mut size_info = ACL_SIZE_INFORMATION::default();
@@ -205,7 +254,7 @@ pub(crate) fn get_acl_windows(path: &Path, follow_symlinks: bool) -> Result<AclI
         return Err(map_win32_error(unsafe { GetLastError() }));
     }
 
-    let mut entries = Vec::with_capacity(usize::try_from(size_info.AceCount).unwrap_or(0));
+    let mut aces = Vec::with_capacity(usize::try_from(size_info.AceCount).unwrap_or(0));
     for idx in 0..size_info.AceCount {
         let mut ace_ptr: *mut c_void = ptr::null_mut();
         // SAFETY: `idx < size_info.AceCount` and `dacl` is valid for `_sd_guard`'s lifetime.
@@ -216,26 +265,41 @@ pub(crate) fn get_acl_windows(path: &Path, follow_symlinks: bool) -> Result<AclI
         }
         // SAFETY: Every Win32 ACE begins with `ACE_HEADER`.
         let header = unsafe { *ace_ptr.cast::<ACE_HEADER>() };
+        let inherited = (u32::from(header.AceFlags) & INHERITED_ACE) != 0;
         let ace_type = u32::from(header.AceType);
         if ace_type == ACCESS_ALLOWED_ACE_TYPE {
             // SAFETY: `AceType == ACCESS_ALLOWED_ACE_TYPE` guarantees `ACCESS_ALLOWED_ACE` layout.
             let ace = unsafe { &*ace_ptr.cast::<ACCESS_ALLOWED_ACE>() };
             let sid = (&raw const ace.SidStart).cast::<c_void>().cast_mut();
             let principal = sid_to_string(sid)?;
-            entries.push(entry_from_mask(principal, true, ace.Mask));
+            aces.push(WindowsAce {
+                entry: entry_from_mask(principal, true, ace.Mask),
+                inherited,
+            });
         } else if ace_type == ACCESS_DENIED_ACE_TYPE {
             // SAFETY: `AceType == ACCESS_DENIED_ACE_TYPE` guarantees `ACCESS_DENIED_ACE` layout.
             let ace = unsafe { &*ace_ptr.cast::<ACCESS_DENIED_ACE>() };
             let sid = (&raw const ace.SidStart).cast::<c_void>().cast_mut();
             let principal = sid_to_string(sid)?;
-            entries.push(entry_from_mask(principal, false, ace.Mask));
+            aces.push(WindowsAce {
+                entry: entry_from_mask(principal, false, ace.Mask),
+                inherited,
+            });
         }
     }
 
+    Ok(aces)
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn get_acl_windows(path: &Path, follow_symlinks: bool) -> Result<AclInfo, AclError> {
+    validate_path(path)?;
+    let handle = open_security_handle(path, READ_CONTROL, follow_symlinks)?;
+    let aces = read_dacl_from_handle(handle.0)?;
     Ok(AclInfo {
         scheme: AclScheme::Windows,
         mode: None,
-        entries,
+        entries: aces.into_iter().map(|ace| ace.entry).collect(),
     })
 }
 
@@ -252,23 +316,23 @@ pub(crate) fn set_acl_windows(
         ));
     }
 
-    let target = if opts.follow_symlinks {
-        std::borrow::Cow::Borrowed(path)
+    let desired_access = if opts.replace {
+        WRITE_DAC
     } else {
-        let norm = normalize_no_follow_path(path)?;
-        let meta = fs::symlink_metadata(norm.as_ref()).map_err(map_io_error)?;
-        if is_symlink_or_reparse(&meta) {
-            return Err(AclError::symlink_refused(
-                "refusing to set Windows DACL on symbolic link",
-            ));
-        }
-        norm
+        READ_CONTROL | WRITE_DAC
     };
+    let handle = open_security_handle(path, desired_access, opts.follow_symlinks)?;
 
-    let combined: Vec<AclEntry> = if opts.replace {
+    let raw_combined: Vec<AclEntry> = if opts.replace {
         entries.to_vec()
     } else {
-        let mut current = get_acl_windows(target.as_ref(), opts.follow_symlinks)?.entries;
+        // Keep only explicit (non-inherited) ACEs when rewriting the explicit DACL so
+        // inherited ACEs are not promoted ahead of explicit deny ACEs.
+        let mut current: Vec<AclEntry> = read_dacl_from_handle(handle.0)?
+            .into_iter()
+            .filter(|ace| !ace.inherited)
+            .map(|ace| ace.entry)
+            .collect();
         for incoming in entries {
             if let Some(slot) = current
                 .iter_mut()
@@ -281,6 +345,9 @@ pub(crate) fn set_acl_windows(
         }
         current
     };
+
+    // Enforce canonical Windows NT DACL ordering: all explicit deny ACEs precede all allow ACEs.
+    let combined = canonical_windows_ace_partition(raw_combined);
 
     struct ParsedSid {
         guard: LocalFreeGuard,
@@ -367,13 +434,18 @@ pub(crate) fn set_acl_windows(
         }
     }
 
-    let wide_path = to_wide_z(target.as_ref());
-    // SAFETY: `wide_path` is NUL-terminated UTF-16 and `acl_ptr` is a valid initialized `ACL`.
+    let sec_info = if opts.replace {
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        DACL_SECURITY_INFORMATION
+    };
+    // SAFETY: `handle.0` is a valid file/directory handle opened with `WRITE_DAC` and
+    // `acl_ptr` is a valid initialized `ACL`.
     let rc = unsafe {
-        SetNamedSecurityInfoW(
-            wide_path.as_ptr(),
+        SetSecurityInfo(
+            handle.0,
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
+            sec_info,
             ptr::null_mut(),
             ptr::null_mut(),
             acl_ptr,

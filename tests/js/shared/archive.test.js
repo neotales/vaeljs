@@ -466,3 +466,93 @@ test("vael:archive rejects maxTotalBytes and maxCompressionRatio bombs", () => {
         "VAEL_ARCHIVE_ZIP_BOMB",
     );
 });
+
+test("vael:archive cross-engine parity, createSync options, sparse arrays, getters, and bounds", () => {
+    withTempDir((root) => {
+        const pkgDir = join(root, "pkg");
+        mkdir(pkgDir, { recursive: true });
+        writeTextFile(join(pkgDir, "hello.txt"), "hello parity");
+
+        // 1. Two-arg createSync infers format from destination extension
+        const twoArgPath = join(root, "inferred.tar");
+        const twoArgRes = createSync(twoArgPath, [pkgDir]);
+        assert.strictEquals(Object.getPrototypeOf(twoArgRes), null);
+        assert.strictEquals(twoArgRes.path, twoArgPath);
+        assert.ok(listSync(twoArgPath).some((e) => e.path === "pkg/hello.txt"));
+
+        // 2. Trailing slash on directory archivePath works cleanly
+        const trailingPath = join(root, "trailing.tar.gz");
+        createSync(trailingPath, [{ path: pkgDir, archivePath: "pkg/" }], {
+            overwrite: true,
+            limits: { maxEntries: 100 },
+            followSymlinks: false,
+        });
+        const listedTrailing = listSync(trailingPath);
+        assert.ok(listedTrailing.some((e) => e.path === "pkg" && e.isDir));
+        assert.ok(listedTrailing.some((e) => e.path === "pkg/hello.txt"));
+        assert.strictEquals(Object.getPrototypeOf(listedTrailing[0]), null);
+
+        // 3. mode: null and mtime: null rejected with TypeError
+        assert.throws(
+            () => packBytesSync([{ path: "a.txt", data: "hi", mode: null }], { format: "tar" }),
+            TypeError,
+        );
+        assert.throws(
+            () => packBytesSync([{ path: "a.txt", data: "hi", mtime: null }], { format: "tar" }),
+            TypeError,
+        );
+
+        // 4. Compression level range parity across formats
+        for (const bad of [-1, 10, 1.5, NaN]) {
+            assert.throws(
+                () => packBytesSync([], { format: "tar.gz", level: bad }),
+                RangeError,
+            );
+            assert.throws(
+                () => packBytesSync([], { format: "zip", level: bad }),
+                RangeError,
+            );
+        }
+        assert.throws(() => packBytesSync([], { format: "tar.zst", level: 23 }), RangeError);
+        assert.throws(() => createSync(join(root, "bad.tgz"), [pkgDir], { level: 10 }), RangeError);
+
+        // 5. Sparse array OOM guard (must not SIGABRT)
+        const sparse5k = [];
+        sparse5k.length = 5000;
+        assert.throws(() => packBytesSync(sparse5k, { format: "tar" }), TypeError);
+
+        const sparseHuge = [];
+        sparseHuge.length = 0x7fffffff;
+        assertArchiveError(() => packBytesSync(sparseHuge, { format: "tar" }), "VAEL_ARCHIVE_LIMIT_EXCEEDED");
+        assertArchiveError(
+            () => createSync(join(root, "huge.tar"), sparseHuge),
+            "VAEL_ARCHIVE_LIMIT_EXCEEDED",
+        );
+
+        // 6. Array getter trap rejection without invoking the getter
+        let getterCalled = 0;
+        const trapEntries = [];
+        Object.defineProperty(trapEntries, "0", {
+            enumerable: true,
+            configurable: true,
+            get() {
+                getterCalled += 1;
+                return { path: "trap.txt", data: "boom" };
+            },
+        });
+        assert.throws(() => packBytesSync(trapEntries, { format: "tar" }), TypeError);
+        assert.strictEquals(getterCalled, 0);
+
+        const trapSources = [];
+        Object.defineProperty(trapSources, "0", {
+            enumerable: true,
+            configurable: true,
+            get() {
+                getterCalled += 1;
+                return pkgDir;
+            },
+        });
+        assert.throws(() => createSync(join(root, "trap.tar"), trapSources), TypeError);
+        assert.strictEquals(getterCalled, 0);
+    });
+});

@@ -35,7 +35,7 @@ cargo tree --offline -p vaeljs-archive-core
   truncated huge-size headers allocate negligible memory.
 * **Compression bomb defense**: monitors decompression ratios across `tar.gz`,
   `tar.zst`, and `zip` (`Deflate`) streams once output crosses 1 MiB and aborts
-  immediately with `VAEL_ARCHIVE_ZIP_BOMB_DETECTED`.
+  immediately with `VAEL_ARCHIVE_ZIP_BOMB`.
 * **Extraction filesystem safety**: verifies every directory component via
   `symlink_metadata` + canonical containment inside `dest_dir`, opens extracted
   files with `O_NOFOLLOW` (Unix) / `FILE_FLAG_OPEN_REPARSE_POINT` (Windows),

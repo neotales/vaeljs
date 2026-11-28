@@ -15,7 +15,7 @@ use rquickjs::{
 use vaeljs_builtins::os as logic;
 use vaeljs_os_core as os_core;
 
-use crate::native::freeze_native;
+use crate::native::{freeze_native, set_null_proto};
 
 /// Canonical module specifier for `vael:os`.
 pub(super) const SPECIFIER: &str = logic::SPECIFIER;
@@ -101,6 +101,7 @@ fn release_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>>
     }
     let info = os_core::release();
     let obj = Object::new(ctx.clone())?;
+    set_null_proto(&ctx, &obj)?;
     define_prop(&obj, "id", info.id.as_str())?;
     define_prop(&obj, "name", info.name.as_str())?;
     define_prop(&obj, "prettyName", info.pretty_name.as_str())?;
@@ -164,6 +165,7 @@ fn xdg_dirs_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>
     }
     let dirs = os_core::xdg_dirs();
     let obj = Object::new(ctx.clone())?;
+    set_null_proto(&ctx, &obj)?;
     define_prop(&obj, "configHome", opt_path_to_js(&ctx, dirs.config_home)?)?;
     define_prop(&obj, "dataHome", opt_path_to_js(&ctx, dirs.data_home)?)?;
     define_prop(&obj, "cacheHome", opt_path_to_js(&ctx, dirs.cache_home)?)?;

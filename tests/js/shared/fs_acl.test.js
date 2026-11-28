@@ -301,3 +301,46 @@ test("vael:fs/acl xattr operations round-trip or report VAEL_FS_ACL_UNSUPPORTED 
         assertAclError(() => removeXattrSync(file, attrName), "VAEL_FS_ACL_NOT_FOUND");
     });
 });
+
+test("vael:fs/acl frozen entries, required booleans, sparse OOM guard, and getter rejection", () => {
+    withTempDir((root) => {
+        const file = join(root, "acl-parity.txt");
+        writeTextFile(file, "parity");
+
+        const caps = capabilities();
+        const modeInfo = getModeSync(file);
+        const aclInfo = getAclSync(file);
+        assert.strictEquals(Object.getPrototypeOf(caps), null);
+        assert.strictEquals(Object.getPrototypeOf(modeInfo), null);
+        assert.strictEquals(Object.getPrototypeOf(aclInfo), null);
+        assert.strictEquals(Object.isFrozen(aclInfo.entries), true);
+        if (aclInfo.entries.length > 0) {
+            assert.strictEquals(Object.getPrototypeOf(aclInfo.entries[0]), null);
+        }
+
+        // Required read/write/execute booleans
+        assert.throws(() => setAclSync(file, [{ principal: "owner" }]), TypeError);
+
+        // Sparse array OOM guard (5000 & 0x7fffffff > 4096)
+        const sparse5k = [];
+        sparse5k.length = 5000;
+        assertAclError(() => setAclSync(file, sparse5k), "VAEL_FS_ACL_LIMIT_EXCEEDED");
+        const sparseHuge = [];
+        sparseHuge.length = 0x7fffffff;
+        assertAclError(() => setAclSync(file, sparseHuge), "VAEL_FS_ACL_LIMIT_EXCEEDED");
+
+        // Getter rejection on input entries array without invoking getter
+        let getterCalled = 0;
+        const trapEntries = [];
+        Object.defineProperty(trapEntries, "0", {
+            enumerable: true,
+            configurable: true,
+            get() {
+                getterCalled += 1;
+                return { principal: "owner", allow: true, read: true, write: false, execute: false };
+            },
+        });
+        assert.throws(() => setAclSync(file, trapEntries), TypeError);
+        assert.strictEquals(getterCalled, 0);
+    });
+});

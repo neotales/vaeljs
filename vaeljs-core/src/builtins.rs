@@ -707,10 +707,10 @@ pub(crate) const OS_SPECIFIER: &str = vaeljs_builtins::os::SPECIFIER;
 
 /// The ECMAScript module source served for [`OS_SPECIFIER`].
 ///
-/// It re-exports the two build-target constants from the public `os` module
+/// Re-exports `platform`, `arch`, and `release` from the public `os` module
 /// object, so the module and `Vael.getBuiltInModule("vael:os")` share identity.
-/// The values are substituted into [`vael_shim`]; the module calls no host op and
-/// reads no environment variable or operating-system file.
+/// `platform` and `arch` are substituted into [`vael_shim`]; `release()` is
+/// backed by [`crate::os`].
 const OS_MODULE: &str = include_str!("builtins/os.esm.js");
 
 /// The canonical module specifier for the `os/dirs` built-in.

@@ -11,7 +11,9 @@ use std::mem::MaybeUninit;
     feature = "vael-archive",
     feature = "vael-crypto",
     feature = "vael-fetch",
-    feature = "vael-exec"
+    feature = "vael-exec",
+    feature = "vael-fs",
+    feature = "node-compat"
 ))]
 use rquickjs::Array;
 #[cfg(any(
@@ -20,7 +22,8 @@ use rquickjs::Array;
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
-    feature = "vael-ssh"
+    feature = "vael-ssh",
+    feature = "node-compat"
 ))]
 use rquickjs::Function;
 #[cfg(any(
@@ -29,7 +32,8 @@ use rquickjs::Function;
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
-    feature = "vael-ssh"
+    feature = "vael-ssh",
+    feature = "node-compat"
 ))]
 use rquickjs::TypedArray;
 use rquickjs::{Ctx, Exception, Object, Result, String as JsString, Value, object::Property, qjs};
@@ -59,6 +63,23 @@ impl Drop for PropertyEnumGuard {
             unsafe { qjs::JS_FreePropertyEnum(self.raw, self.tab, self.len) };
         }
     }
+}
+
+/// Sets `object`'s internal `[[Prototype]]` to `null`.
+#[cfg_attr(
+    not(any(feature = "vael-archive", feature = "vael-fs", feature = "vael-os")),
+    allow(dead_code)
+)]
+pub(super) fn set_null_proto<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Result<()> {
+    let rc = unsafe { qjs::JS_SetPrototype(ctx.as_raw().as_ptr(), object.as_raw(), qjs::JS_NULL) };
+    if rc < 0 {
+        return Err(if ctx.has_exception() {
+            rquickjs::Error::Exception
+        } else {
+            rquickjs::Error::Unknown
+        });
+    }
+    Ok(())
 }
 
 /// Freezes `object` using QuickJS's native `JS_FreezeObject` without
@@ -210,7 +231,8 @@ fn own_data_property_by_atom<'js>(
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
-    feature = "vael-ssh"
+    feature = "vael-ssh",
+    feature = "node-compat"
 ))]
 pub(super) fn own_getter<'js>(
     ctx: &Ctx<'js>,

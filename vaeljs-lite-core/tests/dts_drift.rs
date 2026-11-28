@@ -1,5 +1,6 @@
 #![cfg(all(
     feature = "vael-ansi",
+    feature = "vael-archive",
     feature = "vael-assert",
     feature = "vael-chars",
     feature = "vael-console",

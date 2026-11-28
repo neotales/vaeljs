@@ -266,7 +266,8 @@ where
                 continue;
             }
             b'L' => {
-                let data = read_meta_payload(stream, header_size, limits.max_path_len + 1)?;
+                let data =
+                    read_meta_payload(stream, header_size, limits.max_path_len.saturating_add(1))?;
                 let trimmed = data.split(|&b| b == 0).next().unwrap_or(&[]);
                 let name = std::str::from_utf8(trimmed).map_err(|_| ArchiveError::UnsafePath {
                     reason: "GNU longname is not valid UTF-8".to_owned(),
@@ -310,17 +311,6 @@ where
             });
         }
 
-        let Some(norm_path) = validate_and_normalize_archive_path(
-            &raw_path,
-            is_dir,
-            limits.max_path_len,
-            limits.max_depth,
-        )?
-        else {
-            // Root `.` / `./` directory entry: safe no-op (size verified 0 above).
-            continue;
-        };
-
         entry_count = entry_count.saturating_add(1);
         if entry_count > limits.max_entries {
             return Err(ArchiveError::LimitExceeded {
@@ -331,7 +321,19 @@ where
             });
         }
 
-        if !limits.allow_duplicate_entries && !seen_paths.insert(norm_path.clone()) {
+        let Some(norm_path) = validate_and_normalize_archive_path(
+            &raw_path,
+            is_dir,
+            limits.max_path_len,
+            limits.max_depth,
+        )?
+        else {
+            // Root `.` / `./` directory entry: safe no-op (size verified 0 above),
+            // still counted against `max_entries`.
+            continue;
+        };
+
+        if !limits.allow_duplicate_entries && !seen_paths.insert(norm_path.to_lowercase()) {
             return Err(ArchiveError::DuplicateEntry);
         }
 

@@ -1,13 +1,14 @@
 //! Native `Vael` introspection object for the QuickJS runtime.
 //!
 //! The registry, the module list, and the native `vael:chars`, `vael:crypto`,
-//! `vael:fs`, `vael:os`, `vael:ssh`, `vael:strings`, and `vael:uuid` (`vael:uuid`,
-//! `vael:uuid/v4`, `vael:uuid/v7`) objects are Rust values. Shared ECMAScript
-//! modules (`vael:ansi`, `vael:assert`, `vael:console`, `vael:fmt`,
+//! `vael:fs`, `vael:os`, `vael:os/dirs`, `vael:ssh`, `vael:strings`, and
+//! `vael:uuid` (`vael:uuid`, `vael:uuid/v4`, `vael:uuid/v7`) objects are Rust
+//! values. Shared ECMAScript and factory modules (`vael:ansi`, `vael:archive`,
+//! `vael:assert`, `vael:console`, `vael:exec`, `vael:fetch`, `vael:fmt`,
 //! `vael:fmt/bytes`, `vael:fmt/duration`, `vael:fmt/inspect`, `vael:fmt/printf`,
-//! `vael:fmt/strip-ansi-code`, `vael:path`, `vael:slices`, and `vael:test`) are
-//! constructed once per context from their shared factories in `vaeljs-builtins`
-//! with native QuickJS host hooks.
+//! `vael:fmt/strip-ansi-code`, `vael:fs/acl`, `vael:path`, `vael:slices`,
+//! `vael:template`, and `vael:test`) are constructed once per context from
+//! their factories with native QuickJS host hooks.
 
 #[cfg(any(
     feature = "vael-crypto",

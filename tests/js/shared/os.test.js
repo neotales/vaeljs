@@ -92,7 +92,9 @@ test("vael:os exposes non-empty strings in normalized target vocabulary", () => 
 test("vael:os.release returns frozen OsRelease metadata with valid variant", () => {
     const info = release();
     assert.ok(info !== null && typeof info === "object");
+    assert.strictEquals(Object.getPrototypeOf(info), null);
     assert.strictEquals(Object.isFrozen(info), true);
+    assert.strictEquals(release.name, "release");
 
     const expectedFields = [
         "id",

@@ -49,10 +49,12 @@
 // local-time, DST, time-zone, or fake-timer surface, and it is not Deno's
 // `Deno.cron`, Bun's `Bun.cron`, or `node-cron`.
 //
-// The `os` module exposes only the build target's `platform` and `arch`. They
-// are Rust's `std::env::consts` values substituted before this script runs; the
-// module calls no host op, reads no environment or operating-system file, and
-// installs no global.
+// The `os` module exposes the build target's `platform` and `arch` constants
+// (Rust's `std::env::consts` substituted before this script runs) plus
+// `release()`, backed by a private host op from `vaeljs-os-core`. The sibling
+// `os/dirs` module exposes standard user directories, `xdgDirs()`, and
+// `specialFolder()` backed by `vaeljs-os-core` host ops. Neither installs any
+// global.
 //
 // The `chars` and `strings` modules are native Rust bindings shared with VaelJS
 // Lite through the engine-neutral `vaeljs-builtins` crate. The runtime creates the
@@ -2675,15 +2677,11 @@
     // `platform` uses Deno's `Deno.build.os` target vocabulary (`darwin`,
     // `linux`, `windows`, etc.), and `arch` uses normalized OCI/Go-style short
     // names (`amd64`, `arm64`, `386`, etc., not Rust's `x86_64`/`aarch64` or
-    // Node's `x64`/`ia32`) for the target this runtime was compiled for. The two
-    // placeholders are replaced by `vaeljs-core/src/builtins.rs` before this
-    // script is evaluated; they are compilation-target constants, not a runtime
-    // probe. macOS is `darwin` (not Rust's `macos`).
-    //
-    // This module calls no host op. It reads no environment variable,
-    // OS-release file, registry, sysctl value, file, or process table, and it
-    // installs no global. `version`, `codename`, `variant`, user, keyring, and
-    // scheduler surfaces are not implemented here.
+    // Node's `x64`/`ia32`) for the target this runtime was compiled for.
+    // `release()` probes the host OS release metadata (`id`, `name`,
+    // `prettyName`, `version`, `versionId`, `codename`, `build`, `edition`,
+    // `variant`) via `vaeljs_os_core::release()`. vaeljs installs no `os`
+    // global. User, keyring, and scheduler surfaces are not implemented here.
     // The `vael:cron` built-in module object.
     //
     // This is a UTC five-field cron parser and an in-process scheduler. The
@@ -3005,7 +3003,7 @@
     const opOsDirsSpecialFolder = osOps.op_vael_os_dirs_special_folder;
     const opOsDirsXdg = osOps.op_vael_os_dirs_xdg;
 
-    function osRelease() {
+    function release() {
         if (arguments.length !== 0) {
             throw new makeTypeError("release takes no arguments");
         }
@@ -3015,7 +3013,7 @@
     const os = Object.freeze({
         platform: __VAEL_OS_PLATFORM__,
         arch: __VAEL_OS_ARCH__,
-        release: osRelease,
+        release,
     });
 
     function homeDir() {

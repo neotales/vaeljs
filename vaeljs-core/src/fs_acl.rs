@@ -492,11 +492,44 @@ fn parse_set_acl_options(
     Ok(opts)
 }
 
+fn own_array_element<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    array: v8::Local<'s, v8::Array>,
+    index: u32,
+    missing_msg: &'static str,
+    accessor_msg: &'static str,
+) -> Result<v8::Local<'s, v8::Value>, AclBindingError> {
+    if array.is_proxy() {
+        return Err(AclBindingError::Type(missing_msg));
+    }
+    let key_str = index.to_string();
+    let name: v8::Local<'_, v8::Name> = v8::String::new(scope, &key_str)
+        .ok_or(AclBindingError::Type(missing_msg))?
+        .into();
+    let obj: v8::Local<'_, v8::Object> = array.into();
+    let Some(desc_val) = obj.get_own_property_descriptor(scope, name) else {
+        return Err(AclBindingError::Type(missing_msg));
+    };
+    if desc_val.is_undefined() {
+        return Err(AclBindingError::Type(missing_msg));
+    }
+    let Ok(desc) = v8::Local::<v8::Object>::try_from(desc_val) else {
+        return Err(AclBindingError::Type(missing_msg));
+    };
+    if own_descriptor_field(scope, desc, "get", accessor_msg)?.is_some()
+        || own_descriptor_field(scope, desc, "set", accessor_msg)?.is_some()
+    {
+        return Err(AclBindingError::Type(accessor_msg));
+    }
+    own_descriptor_field(scope, desc, "value", missing_msg)?
+        .ok_or(AclBindingError::Type(missing_msg))
+}
+
 fn parse_acl_entries(
     scope: &v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
 ) -> Result<Vec<AclEntry>, AclBindingError> {
-    if !value.is_array() {
+    if value.is_proxy() || !value.is_array() {
         return Err(AclBindingError::Type("entries must be an array"));
     }
     let array = v8::Local::<v8::Array>::try_from(value)
@@ -509,16 +542,18 @@ fn parse_acl_entries(
     }
     let mut entries = Vec::with_capacity(len);
     for i in 0..array.length() {
-        let Some(elem) = array.get_index(scope, i) else {
-            return Err(AclBindingError::Type(
-                "each ACL entry must be a plain object",
-            ));
-        };
+        let elem = own_array_element(
+            scope,
+            array,
+            i,
+            "each ACL entry must be a plain object",
+            "entry element must not use an accessor",
+        )?;
         let mut principal: Option<String> = None;
         let mut allow = true;
-        let mut read = false;
-        let mut write = false;
-        let mut execute = false;
+        let mut read: Option<bool> = None;
+        let mut write: Option<bool> = None;
+        let mut execute: Option<bool> = None;
         let mut raw_mask: Option<u32> = None;
 
         visit_plain_object_own(
@@ -540,9 +575,27 @@ fn parse_acl_entries(
                     Ok(())
                 }
                 "allow" => opt_bool(scope, val, &mut allow, "entry.allow must be a boolean"),
-                "read" => opt_bool(scope, val, &mut read, "entry.read must be a boolean"),
-                "write" => opt_bool(scope, val, &mut write, "entry.write must be a boolean"),
-                "execute" => opt_bool(scope, val, &mut execute, "entry.execute must be a boolean"),
+                "read" => {
+                    if !val.is_boolean() {
+                        return Err(AclBindingError::Type("entry.read must be a boolean"));
+                    }
+                    read = Some(val.boolean_value(scope));
+                    Ok(())
+                }
+                "write" => {
+                    if !val.is_boolean() {
+                        return Err(AclBindingError::Type("entry.write must be a boolean"));
+                    }
+                    write = Some(val.boolean_value(scope));
+                    Ok(())
+                }
+                "execute" => {
+                    if !val.is_boolean() {
+                        return Err(AclBindingError::Type("entry.execute must be a boolean"));
+                    }
+                    execute = Some(val.boolean_value(scope));
+                    Ok(())
+                }
                 "rawMask" => {
                     if !val.is_undefined() && !val.is_null() {
                         raw_mask = Some(parse_u32(
@@ -560,6 +613,15 @@ fn parse_acl_entries(
 
         let Some(principal) = principal else {
             return Err(AclBindingError::Type("entry.principal is required"));
+        };
+        let Some(read) = read else {
+            return Err(AclBindingError::Type("entry.read must be a boolean"));
+        };
+        let Some(write) = write else {
+            return Err(AclBindingError::Type("entry.write must be a boolean"));
+        };
+        let Some(execute) = execute else {
+            return Err(AclBindingError::Type("entry.execute must be a boolean"));
         };
         entries.push(AclEntry {
             principal,
@@ -613,6 +675,12 @@ fn acl_info_to_v8<'s>(
         entry_vals.push(item.into());
     }
     let entries_arr = v8::Array::new_with_elements(scope, &entry_vals);
+    if entries_arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen) != Some(true) {
+        return Err(AclBindingError::Acl(AclError::io(
+            "failed to freeze ACL entries array",
+            None,
+        )));
+    }
 
     let obj = response(scope);
     set_string(scope, obj, "scheme", info.scheme.as_str());
@@ -762,6 +830,13 @@ fn op_vael_fs_acl_set_xattr<'s, 'i>(
         let path = read_path(scope, path, "path must be a string")?;
         let name = read_name(scope, name, "name must be a string")?;
         let bytes = if value.is_string() {
+            let str_val = v8::Local::<v8::String>::try_from(value)
+                .map_err(|_| AclBindingError::Type("value must be a Uint8Array or string"))?;
+            if str_val.utf8_length(scope) > MAX_XATTR_SIZE {
+                return Err(AclBindingError::Acl(AclError::limit_exceeded(
+                    "extended attribute value exceeds 64 KiB limit",
+                )));
+            }
             let text =
                 copy_strict_string(scope, value, "value must be a Uint8Array or string", || {
                     AclError::invalid_argument(

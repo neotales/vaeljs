@@ -402,14 +402,15 @@ declare module "vael:archive" {
   export interface CreateOptions {
     /**
      * Target archive format (`"tar"`, `"tar.gz"`, `"tar.zst"`, or `"zip"`,
-     * plus `"tgz"` / `"tzst"` aliases).
+     * plus `"tgz"` / `"tzst"` aliases). When omitted, inferred from the
+     * `destPath` file extension.
      *
      * @since 0.0.0-alpha.2
      */
-    format: ArchiveFormat | "tgz" | "tzst";
+    format?: ArchiveFormat | "tgz" | "tzst";
 
     /**
-     * Optional compression level (`0..=9` for gzip/zip, `0..=22` for zstd).
+     * Optional compression level (`0..=9` for `tar`/`tar.gz`/`zip`, `0..=22` for `tar.zst`).
      *
      * @since 0.0.0-alpha.2
      */
@@ -422,6 +423,22 @@ declare module "vael:archive" {
      * @since 0.0.0-alpha.2
      */
     overwrite?: boolean;
+
+    /**
+     * Whether to follow symbolic links in host source paths (default `false`,
+     * skipping symlinks inside directories and refusing direct symlink sources).
+     *
+     * @since 0.0.0-alpha.2
+     */
+    followSymlinks?: boolean;
+
+    /**
+     * Optional entry count, byte size, path length, depth, and duplicate-entry
+     * bounds enforced while collecting host sources.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    limits?: ArchiveLimits;
   }
 
   /**
@@ -585,7 +602,7 @@ declare module "vael:archive" {
    *
    * @param destPath Destination archive file path.
    * @param sources Host file/directory paths or `CreateSource` mappings.
-   * @param options Format, optional compression level, and overwrite flag.
+   * @param options Optional format, compression level, overwrite, symlink, and limit options.
    * @returns `CreateResult` summary.
    * @throws {TypeError} on invalid argument types.
    * @throws {ArchiveError} on existing destination (`overwrite: false`), unsafe path, or I/O error.
@@ -594,6 +611,6 @@ declare module "vael:archive" {
   export function createSync(
     destPath: string,
     sources: readonly (string | CreateSource)[],
-    options: CreateOptions,
+    options?: CreateOptions,
   ): CreateResult;
 }

@@ -697,4 +697,28 @@ test("blake3, blake3Keyed, blake3DeriveKey, blake2b, and blake2s match official 
     expectCryptoError(() => blake3DeriveKey("ctx", detached), "VAEL_CRYPTO_DETACHED");
     expectCryptoError(() => blake2b(detached), "VAEL_CRYPTO_DETACHED");
     expectCryptoError(() => blake2s(detached), "VAEL_CRYPTO_DETACHED");
+
+    // SharedArrayBuffer rejection parity + validation order + >16 MiB key error code
+    const sharedView = new Uint8Array(new SharedArrayBuffer(32));
+    assert.throws(() => blake3(sharedView), TypeError);
+    assert.throws(() => blake3Keyed(sharedView, "abc"), TypeError);
+    assert.throws(() => blake3Keyed(elvishKey, sharedView), TypeError);
+    assert.throws(() => blake3DeriveKey("ctx", sharedView), TypeError);
+    assert.throws(() => blake2b(sharedView), TypeError);
+    assert.throws(() => blake2b("abc", { key: sharedView }), TypeError);
+    assert.throws(() => blake2s(sharedView), TypeError);
+    assert.throws(() => blake2s("abc", { key: sharedView }), TypeError);
+
+    let errMsg = "";
+    try {
+        blake3DeriveKey(123, new Uint8Array(4), 456);
+    } catch (err) {
+        assert.ok(err instanceof TypeError);
+        errMsg = err.message;
+    }
+    assert.ok(errMsg.includes("context"), `expected context validation first, got: ${errMsg}`);
+
+    const oversizedKey = new Uint8Array(16 * 1024 * 1024 + 1);
+    expectCryptoError(() => blake2b("abc", { key: oversizedKey }), "VAEL_CRYPTO_KEY");
+    expectCryptoError(() => blake3Keyed(oversizedKey, "abc"), "VAEL_CRYPTO_KEY");
 });

@@ -89,6 +89,12 @@ pub(crate) fn validate_and_normalize_archive_path(
                 reason: "archive path contains empty, `.`, or `..` segment".to_owned(),
             });
         }
+        if seg.contains(':') {
+            return Err(ArchiveError::UnsafePath {
+                reason: "archive path segment contains ':' (drive prefix or alternate data stream)"
+                    .to_owned(),
+            });
+        }
         if has_windows_drive_prefix(seg) {
             return Err(ArchiveError::UnsafePath {
                 reason: "archive path segment contains a Windows drive prefix".to_owned(),
@@ -309,7 +315,9 @@ pub(crate) fn open_safe_extract_file(
 
     let mut opts = OpenOptions::new();
     if overwrite {
-        opts.write(true).create(true).truncate(true);
+        // Do NOT pass `.truncate(true)` here: defer truncation until after
+        // verifying the opened handle is a non-symlink regular file inside `canon_dest`.
+        opts.write(true).create(true);
     } else {
         opts.write(true).create_new(true);
     }
@@ -347,11 +355,22 @@ pub(crate) fn open_safe_extract_file(
         map_io_error(err)
     })?;
 
+    let post_canon_parent = fs::canonicalize(parent_dir).map_err(map_io_error)?;
+    if !post_canon_parent.starts_with(canon_dest) {
+        return Err(ArchiveError::UnsafePath {
+            reason: "extracted file parent escaped destination root".to_owned(),
+        });
+    }
+
     let post_meta = file.metadata().map_err(map_io_error)?;
     if is_symlink_or_reparse(&post_meta) || !post_meta.is_file() {
         return Err(ArchiveError::UnsafePath {
             reason: "extraction target is not a regular file".to_owned(),
         });
+    }
+
+    if overwrite {
+        file.set_len(0).map_err(map_io_error)?;
     }
 
     Ok(file)

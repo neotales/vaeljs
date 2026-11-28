@@ -413,15 +413,12 @@ fn parse_blake2_options(
         }
         "key" => {
             if !val.is_undefined() {
-                let raw = Zeroizing::new(read_strict_uint8_array(
+                let raw = Zeroizing::new(read_blake_key_bytes(
                     scope,
                     val,
                     "options.key must be a Uint8Array",
-                    MAX_HASH_INPUT_BYTES,
+                    |len| len <= max_key,
                 )?);
-                if raw.len() > max_key {
-                    return Err(BlakeError::new(BlakeErrorCode::Key).into());
-                }
                 key_bytes = Some(raw);
             }
             Ok(())
@@ -432,6 +429,47 @@ fn parse_blake2_options(
         output_length,
         key: key_bytes,
     })
+}
+
+fn read_blake_key_bytes(
+    scope: &v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+    type_msg: &'static str,
+    valid_len: impl FnOnce(usize) -> bool,
+) -> Result<Vec<u8>, BlakeBindingError> {
+    let Ok(view) = v8::Local::<v8::Uint8Array>::try_from(value) else {
+        return Err(BlakeBindingError::type_err(type_msg));
+    };
+    let Some(buffer) = view.buffer(scope) else {
+        return Err(BlakeBindingError::detached());
+    };
+    if buffer.was_detached() {
+        return Err(BlakeBindingError::detached());
+    }
+    let store = buffer.get_backing_store();
+    if store.is_shared() {
+        return Err(BlakeBindingError::type_err(
+            "SharedArrayBuffer-backed Uint8Array is not supported",
+        ));
+    }
+    if store.is_resizable_by_user_javascript() {
+        return Err(BlakeBindingError::type_err(
+            "ResizableArrayBuffer-backed Uint8Array is not supported",
+        ));
+    }
+    let length = view.byte_length();
+    if !valid_len(length) {
+        return Err(BlakeError::new(BlakeErrorCode::Key).into());
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| BlakeBindingError::limit())?;
+    bytes.resize(length, 0);
+    if length > 0 && view.copy_contents(&mut bytes) != length {
+        return Err(BlakeBindingError::detached());
+    }
+    Ok(bytes)
 }
 
 #[op2]
@@ -457,15 +495,12 @@ fn op_vael_crypto_blake3_keyed<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let result = (|| {
         let output_length = parse_blake3_options(scope, options)?;
-        let key_bytes = Zeroizing::new(read_strict_uint8_array(
+        let key_bytes = Zeroizing::new(read_blake_key_bytes(
             scope,
             key,
             "key must be a Uint8Array",
-            MAX_HASH_INPUT_BYTES,
+            |len| len == BLAKE3_KEY_LEN,
         )?);
-        if key_bytes.len() != BLAKE3_KEY_LEN {
-            return Err(BlakeError::new(BlakeErrorCode::Key).into());
-        }
         let input = read_input_bytes(scope, data, "data must be a Uint8Array or string")?;
         Ok(blake3_keyed(&key_bytes, &input, output_length)?)
     })();
@@ -488,12 +523,12 @@ fn op_vael_crypto_blake3_derive_key<'s, 'i>(
         let ctx_bytes = Zeroizing::new(read_string_bytes(scope, ctx_v8, MAX_HASH_INPUT_BYTES)?);
         let ctx = std::str::from_utf8(&ctx_bytes)
             .map_err(|_| BlakeBindingError::type_err("context must be valid UTF-8"))?;
-        let output_length = parse_blake3_options(scope, options)?;
         let material = Zeroizing::new(read_input_bytes(
             scope,
             key_material,
             "keyMaterial must be a Uint8Array or string",
         )?);
+        let output_length = parse_blake3_options(scope, options)?;
         Ok(blake3_derive_key(ctx, &material, output_length)?)
     })();
     outcome(scope, result)

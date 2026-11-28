@@ -96,8 +96,8 @@
     }
 
     function createSync(destPath, sources, options) {
-        if (arguments.length !== 3) {
-            throw new makeTypeError("createSync takes exactly three arguments");
+        if (arguments.length < 2 || arguments.length > 3) {
+            throw new makeTypeError("createSync takes two or three arguments");
         }
         return unwrapResult(hostCreateSync(destPath, sources, options));
     }

@@ -50,7 +50,7 @@ impl ArchiveErrorCode {
             Self::UnsupportedEntryType => "VAEL_ARCHIVE_UNSUPPORTED_ENTRY_TYPE",
             Self::DuplicateEntry => "VAEL_ARCHIVE_DUPLICATE_ENTRY",
             Self::LimitExceeded => "VAEL_ARCHIVE_LIMIT_EXCEEDED",
-            Self::ZipBombDetected => "VAEL_ARCHIVE_ZIP_BOMB_DETECTED",
+            Self::ZipBombDetected => "VAEL_ARCHIVE_ZIP_BOMB",
             Self::EntryNotFound => "VAEL_ARCHIVE_ENTRY_NOT_FOUND",
             Self::AlreadyExists => "VAEL_ARCHIVE_ALREADY_EXISTS",
             Self::Io => "VAEL_ARCHIVE_IO",

@@ -62,8 +62,8 @@ pub use limits::{
     ArchiveEntryInfo, ArchiveEntryKind, ArchiveLimits, COMPRESSION_RATIO_CHECK_FLOOR_BYTES,
     CreateOptions, CreateResult, CreateSource, DEFAULT_MAX_COMPRESSION_RATIO, DEFAULT_MAX_DEPTH,
     DEFAULT_MAX_ENTRIES, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_PATH_LEN, DEFAULT_MAX_TOTAL_BYTES,
-    ExtractOptions, ExtractResult, HARD_MAX_ENTRIES, HARD_MAX_FILE_BYTES, HARD_MAX_TOTAL_BYTES,
-    PackEntry, UnpackedEntry,
+    ExtractOptions, ExtractResult, HARD_MAX_COMPRESSION_RATIO, HARD_MAX_DEPTH, HARD_MAX_ENTRIES,
+    HARD_MAX_FILE_BYTES, HARD_MAX_PATH_LEN, HARD_MAX_TOTAL_BYTES, PackEntry, UnpackedEntry,
 };
 pub use ops::{create_file, extract_file, list_file, pack_bytes, read_entry_file, unpack_bytes};
 

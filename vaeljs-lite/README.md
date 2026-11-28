@@ -97,14 +97,17 @@ This command does **not** claim parity with `vaeljs` (V8):
   loop beyond QuickJS's own job queue. A top-level `await` works only when
   QuickJS's own job queue can settle it, and `test(..., { timeout })` is
   rejected explicitly.
-* **Most V8-only async/platform `vael:` modules are absent.** Only the shared
-  `vael:assert`, `vael:chars`, `vael:console`, `vael:crypto` (13 synchronous exports;
-  no `*Async` helpers), `vael:fs`, `vael:os`, `vael:path`, `vael:slices`, `vael:ssh`,
-  `vael:strings`, `vael:template`, `vael:test`, `vael:uuid`, `vael:uuid/v4`, and
-  `vael:uuid/v7` modules and synchronous `node:*` compatibility modules are
-  implemented. Other V8 modules (`vael:age`, `vael:cron`, `vael:db`, `vael:http`,
-  `vael:stdio`, `node:fs/promises`) are not importable, and the `Vael` list does
-  not claim them.
+* **Most V8-only async/server `vael:` modules are absent.** Only the shared
+  `vael:ansi`, `vael:archive` (8 synchronous exports; no async worker APIs),
+  `vael:assert`, `vael:chars`, `vael:console`, `vael:crypto` (18 synchronous
+  exports including BLAKE2b/2s/3; no `*Async` helpers), `vael:exec`,
+  `vael:fetch`, `vael:fmt` (and 5 `vael:fmt/*` subpaths), `vael:fs`,
+  `vael:fs/acl`, `vael:os`, `vael:os/dirs`, `vael:path`, `vael:slices`,
+  `vael:ssh`, `vael:strings`, `vael:template`, `vael:test`, `vael:uuid`,
+  `vael:uuid/v4`, and `vael:uuid/v7` modules and 10 synchronous `node:*`
+  compatibility modules are implemented. Other V8 modules (`vael:age`,
+  `vael:cron`, `vael:db`, `vael:http`, `vael:stdio`, `node:fs/promises`) are
+  not importable, and the `Vael` list does not claim them.
 * **No permissions or sandbox.** None are implemented.
 
 Both runtimes share `vaeljs-module-policy` for executable-extension decisions and
@@ -118,10 +121,9 @@ WebAssembly, and native addons are the same.
 `vael-chars`, `vael-console`, `vael-crypto`, `vael-fs`, `vael-os`, `vael-path`,
 `vael-slices`, `vael-ssh`, `vael-strings`, `vael-test`, `vael-uuid`,
 `typescript`) explicitly from `vaeljs-lite-core` with `default-features = false`
-and exposes opt-outable `default = ["vael-template", "node-compat", "remote", "npm"]`
-features (`--no-default-features` excludes `vaeljs-template-core`,
-`vaeljs-node-core`, `vaeljs-remote`, and `vaeljs-npm`, and causes remote/npm
-CLI flags to fail cleanly with a feature-disabled startup error).
+and exposes opt-outable `default = ["vael-ansi", "vael-archive", "vael-exec", "vael-fetch", "vael-fmt", "vael-template", "node-compat", "remote", "npm"]`
+features (`--no-default-features` excludes those optional modules and causes
+remote/npm CLI flags to fail cleanly with a feature-disabled startup error).
 
 ## Build isolation
 

@@ -8,7 +8,9 @@ use flate2::write::DeflateEncoder;
 use flate2::{Compression, Crc};
 
 use crate::error::{ArchiveError, map_io_error};
-use crate::limits::{ArchiveEntryKind, ArchiveLimits, STREAM_CHUNK_BYTES, check_compression_ratio};
+use crate::limits::{
+    ArchiveEntryKind, ArchiveLimits, HARD_MAX_PATH_LEN, STREAM_CHUNK_BYTES, check_compression_ratio,
+};
 use crate::path_guard::validate_and_normalize_archive_path;
 
 const LOCAL_HEADER_SIG: u32 = 0x0403_4b50;
@@ -137,7 +139,12 @@ pub(crate) fn read_zip_index<R: Read + Seek>(
             let loc_disk = le_u32(&loc[4..8]);
             let zip64_eocd_off = le_u64(&loc[8..16]);
             let total_disks = le_u32(&loc[16..20]);
-            if loc_disk != 0 || total_disks != 1 || zip64_eocd_off + 56 > locator_offset {
+            if loc_disk != 0
+                || total_disks != 1
+                || zip64_eocd_off
+                    .checked_add(56)
+                    .is_none_or(|end| end > locator_offset)
+            {
                 return Err(ArchiveError::InvalidArchive {
                     reason: "invalid Zip64 EOCD locator".to_owned(),
                 });
@@ -318,7 +325,7 @@ pub(crate) fn read_zip_index<R: Read + Seek>(
             continue;
         };
 
-        if !limits.allow_duplicate_entries && !seen_paths.insert(norm_path.clone()) {
+        if !limits.allow_duplicate_entries && !seen_paths.insert(norm_path.to_lowercase()) {
             return Err(ArchiveError::DuplicateEntry);
         }
 
@@ -408,8 +415,24 @@ pub(crate) fn stream_zip_entry<R: Read + Seek, W: Write>(
         });
     }
 
+    let local_flags = le_u16(&lfh[6..8]);
+    let local_method = le_u16(&lfh[8..10]);
+    if (local_flags & FLAG_ENCRYPTED) != 0 || local_method != entry.method {
+        return Err(ArchiveError::InvalidArchive {
+            reason:
+                "ZIP local file header flags or compression method mismatches central directory"
+                    .to_owned(),
+        });
+    }
+
     let local_name_len = u64::from(le_u16(&lfh[26..28]));
     let local_extra_len = u64::from(le_u16(&lfh[28..30]));
+    let max_lfh_name_bytes = u64::try_from(HARD_MAX_PATH_LEN.saturating_add(256)).unwrap_or(4352);
+    if local_name_len > max_lfh_name_bytes {
+        return Err(ArchiveError::LimitExceeded {
+            reason: "ZIP local file header filename exceeds path limit".to_owned(),
+        });
+    }
     let data_start = entry
         .local_header_offset
         .checked_add(30)
@@ -426,6 +449,34 @@ pub(crate) fn stream_zip_entry<R: Read + Seek, W: Write>(
     if data_end > cd_offset {
         return Err(ArchiveError::InvalidArchive {
             reason: "ZIP entry payload overlaps central directory".to_owned(),
+        });
+    }
+
+    // Cross-check Local File Header filename against Central Directory normalized path.
+    let mut local_name_buf = vec![0u8; usize::try_from(local_name_len).unwrap_or(0)];
+    reader
+        .read_exact(&mut local_name_buf)
+        .map_err(|_| ArchiveError::InvalidArchive {
+            reason: "unexpected EOF reading ZIP local file header filename".to_owned(),
+        })?;
+    let local_name_str =
+        std::str::from_utf8(&local_name_buf).map_err(|_| ArchiveError::UnsafePath {
+            reason: "ZIP local file header path is not valid UTF-8".to_owned(),
+        })?;
+    let Some(local_norm) = validate_and_normalize_archive_path(
+        local_name_str,
+        false,
+        limits.max_path_len,
+        limits.max_depth,
+    )?
+    else {
+        return Err(ArchiveError::InvalidArchive {
+            reason: "ZIP local file header path mismatches central directory".to_owned(),
+        });
+    };
+    if local_norm != entry.path {
+        return Err(ArchiveError::InvalidArchive {
+            reason: "ZIP local file header path mismatches central directory".to_owned(),
         });
     }
 
@@ -645,27 +696,40 @@ impl<W: Write + Seek> ZipWriter<W> {
         let mut uncompressed_size: u64 = 0;
 
         if kind == ArchiveEntryKind::File {
+            let mut bounded_reader = reader.take(expected_size.saturating_add(1));
             let mut buf = [0u8; STREAM_CHUNK_BYTES];
             if let Some(comp) = self.compression.filter(|_| use_deflate) {
                 let mut encoder = DeflateEncoder::new(&mut self.writer, comp);
                 loop {
-                    let n = reader.read(&mut buf).map_err(map_io_error)?;
+                    let n = bounded_reader.read(&mut buf).map_err(map_io_error)?;
                     if n == 0 {
                         break;
                     }
-                    crc.update(&buf[..n]);
                     uncompressed_size = uncompressed_size.saturating_add(n as u64);
+                    if uncompressed_size > expected_size {
+                        return Err(ArchiveError::LimitExceeded {
+                            reason: "source file grew past expected size while writing zip entry"
+                                .to_owned(),
+                        });
+                    }
+                    crc.update(&buf[..n]);
                     encoder.write_all(&buf[..n]).map_err(map_io_error)?;
                 }
                 encoder.finish().map_err(map_io_error)?;
             } else {
                 loop {
-                    let n = reader.read(&mut buf).map_err(map_io_error)?;
+                    let n = bounded_reader.read(&mut buf).map_err(map_io_error)?;
                     if n == 0 {
                         break;
                     }
-                    crc.update(&buf[..n]);
                     uncompressed_size = uncompressed_size.saturating_add(n as u64);
+                    if uncompressed_size > expected_size {
+                        return Err(ArchiveError::LimitExceeded {
+                            reason: "source file grew past expected size while writing zip entry"
+                                .to_owned(),
+                        });
+                    }
+                    crc.update(&buf[..n]);
                     self.writer.write_all(&buf[..n]).map_err(map_io_error)?;
                 }
             }

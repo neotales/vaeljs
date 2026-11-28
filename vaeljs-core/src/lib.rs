@@ -60,19 +60,19 @@
 //! fragments are rejected. GitHub is not an allowlist: any `https:` URL is still
 //! allowed, and remote code is not sandboxed.
 //!
-//! It provides the `age`, `assert`, `chars`, `console`, `cron`, `crypto`, `fs`,
-//! `http` (when `vael-http` is enabled), `os`, `path`, `slices`, `ssh`, `stdio`,
-//! `strings`, `test`, and `uuid` built-in modules through
-//! `Vael.getBuiltInModule("vael:name")` and through the canonical module
-//! specifiers `vael:age`, `vael:assert`, `vael:chars`, `vael:console`, `vael:cron`,
-//! `vael:crypto`, `vael:fs`, `vael:http`, `vael:os`, `vael:path`, `vael:slices`,
-//! `vael:ssh`, `vael:stdio`, `vael:strings`, `vael:test`, `vael:uuid`,
-//! `vael:uuid/v4`, and `vael:uuid/v7`. A bare name is not a built-in module specifier and does not
-//! resolve. The `uuid/v4` and `uuid/v7` subpaths are thin modules whose named
-//! and default exports are the same functions as `uuid.v4` and `uuid.v7`. The
-//! global `Vael` reports `engine` `"vael"`; `Vael.getBuiltInModulesList` returns
-//! one frozen array of those canonical specifiers, including both UUID
-//! subpaths.
+//! It provides the `age`, `ansi`, `archive` (when `vael-archive` is enabled),
+//! `assert`, `chars`, `console`, `cron`, `crypto`, `db` (when `vael-db` is
+//! enabled), `exec` (when `vael-exec` is enabled), `fetch` (when `vael-fetch`
+//! is enabled), `fmt` (when `vael-fmt` is enabled), `fs`, `fs/acl`, `http`
+//! (when `vael-http` is enabled), `os`, `os/dirs`, `path`, `slices`, `ssh`,
+//! `stdio`, `strings`, `template` (when `vael-template` is enabled), `test`,
+//! and `uuid` built-in modules through `Vael.getBuiltInModule("vael:name")`
+//! and their canonical `vael:*` module specifiers (including `vael:fmt/*` and
+//! `vael:uuid/v4`, `vael:uuid/v7` subpaths; plus `node:*` compatibility modules
+//! when `node-compat` is enabled). A bare name is not a built-in module
+//! specifier and does not resolve. The global `Vael` reports `engine`
+//! `"vael"`; `Vael.getBuiltInModulesList` returns one frozen array of the
+//! enabled canonical `vael:*` specifiers.
 //!
 //! `cron` parses standard five-field UTC cron expressions and runs a callback
 //! on the schedule. `cron(expression, callback, options?)` returns a frozen
@@ -215,16 +215,14 @@
 //! accepts the bytes or reports an error. See `vaeljs-core/src/stdio.rs` for the
 //! ownership, partial-read, end-of-file, close, error, and size contracts.
 //!
-//! `os` is two frozen strings describing the target the runtime was compiled
-//! for: `platform` uses Deno's `Deno.build.os` target vocabulary (`"darwin"` on
-//! macOS, `"linux"`, `"windows"`, etc.), and `arch` uses normalized short
-//! architecture names (`"amd64"`, `"arm64"`, `"386"`, etc., not Rust's
-//! `"x86_64"`/`"aarch64"` or Node's `"x64"`/`"ia32"`). They describe
-//! the build target rather than probing the running host. The module
-//! calls no host op and reads no environment variable, OS-release file,
-//! registry, sysctl value, file, or process table. vaeljs installs no `os`
-//! global. `version`, `codename`, `variant`, user, keyring, and scheduler
-//! surfaces are not implemented.
+//! `os` exposes frozen target strings `platform` (`"darwin"` on macOS,
+//! `"linux"`, `"windows"`, etc.) and `arch` (`"amd64"`, `"arm64"`, `"386"`,
+//! etc.) alongside `release()` probing host OS release metadata (`id`, `name`,
+//! `prettyName`, `version`, `versionId`, `codename`, `build`, `edition`,
+//! `variant`) via `vaeljs-os-core`. The companion `os/dirs` module exposes
+//! standard user directories, `xdgDirs()`, and `specialFolder()`. `vaeljs`
+//! installs no `os` global. User, keyring, and scheduler surfaces are not
+//! implemented.
 //!
 //! `uuid` generates RFC 9562 version 4 and version 7 UUIDs as canonical
 //! lowercase text. `v4` is 122 random bits with no timestamp or order. `v7`

@@ -22,10 +22,10 @@ use deno_core::v8;
 use deno_error::JsErrorBox;
 use vaeljs_archive_core::{
     ArchiveEntryInfo, ArchiveEntryKind, ArchiveError, ArchiveErrorCode, ArchiveFormat,
-    ArchiveLimits, CreateOptions, CreateResult, CreateSource, ExtractOptions, ExtractResult,
-    HARD_MAX_ENTRIES, HARD_MAX_FILE_BYTES, PackEntry, UnpackedEntry, create_file,
-    detect_format_from_bytes, detect_format_from_path, extract_file, list_file, pack_bytes,
-    read_entry_file, unpack_bytes,
+    ArchiveLimits, CreateOptions, CreateResult, CreateSource, DEFAULT_MAX_FILE_BYTES,
+    DEFAULT_MAX_TOTAL_BYTES, ExtractOptions, ExtractResult, HARD_MAX_ENTRIES, PackEntry,
+    UnpackedEntry, create_file, detect_format_from_bytes, detect_format_from_path, extract_file,
+    list_file, pack_bytes, read_entry_file, unpack_bytes,
 };
 
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
@@ -791,11 +791,66 @@ fn parse_pack_options(
     Ok(PackOpts { format, level })
 }
 
+fn own_array_element<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    array: v8::Local<'s, v8::Array>,
+    index: u32,
+    missing_msg: &'static str,
+    accessor_msg: &'static str,
+) -> Result<v8::Local<'s, v8::Value>, ArchiveBindingError> {
+    if array.is_proxy() {
+        return Err(ArchiveBindingError::Type(missing_msg));
+    }
+    let key_str = index.to_string();
+    let name: v8::Local<'_, v8::Name> = v8::String::new(scope, &key_str)
+        .ok_or(ArchiveBindingError::Type(missing_msg))?
+        .into();
+    let obj: v8::Local<'_, v8::Object> = array.into();
+    let Some(desc_val) = obj.get_own_property_descriptor(scope, name) else {
+        return Err(ArchiveBindingError::Type(missing_msg));
+    };
+    if desc_val.is_undefined() {
+        return Err(ArchiveBindingError::Type(missing_msg));
+    }
+    let Ok(desc) = v8::Local::<v8::Object>::try_from(desc_val) else {
+        return Err(ArchiveBindingError::Type(missing_msg));
+    };
+    if own_descriptor_field(scope, desc, "get", accessor_msg)?.is_some()
+        || own_descriptor_field(scope, desc, "set", accessor_msg)?.is_some()
+    {
+        return Err(ArchiveBindingError::Type(accessor_msg));
+    }
+    own_descriptor_field(scope, desc, "value", missing_msg)?
+        .ok_or(ArchiveBindingError::Type(missing_msg))
+}
+
+fn validate_level_for_format(
+    format: ArchiveFormat,
+    level: Option<i32>,
+) -> Result<(), ArchiveBindingError> {
+    let Some(lvl) = level else {
+        return Ok(());
+    };
+    match format {
+        ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::Zip
+            if !(0..=9).contains(&lvl) =>
+        {
+            Err(ArchiveBindingError::Range(
+                "options.level must be an integer in 0..=9",
+            ))
+        }
+        ArchiveFormat::TarZst if !(0..=22).contains(&lvl) => Err(ArchiveBindingError::Range(
+            "options.level must be an integer in 0..=22",
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn parse_pack_entries(
     scope: &v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
 ) -> Result<Vec<PackEntry>, ArchiveBindingError> {
-    if !value.is_array() {
+    if value.is_proxy() || !value.is_array() {
         return Err(ArchiveBindingError::Type("entries must be an array"));
     }
     let array = v8::Local::<v8::Array>::try_from(value)
@@ -807,17 +862,22 @@ fn parse_pack_entries(
         }));
     }
     let mut entries = Vec::with_capacity(len);
+    let mut total_bytes: u64 = 0;
     for i in 0..array.length() {
-        let Some(elem) = array.get_index(scope, i) else {
-            return Err(ArchiveBindingError::Type(
-                "each entry must be a plain object",
-            ));
-        };
+        let elem = own_array_element(
+            scope,
+            array,
+            i,
+            "each entry must be a plain object",
+            "entry element must not use an accessor",
+        )?;
         let mut path: Option<String> = None;
         let mut is_dir = false;
         let mut data: Option<Vec<u8>> = None;
         let mut mode: Option<u32> = None;
         let mut mtime: Option<u64> = None;
+        let entry_cap =
+            DEFAULT_MAX_FILE_BYTES.min(DEFAULT_MAX_TOTAL_BYTES.saturating_sub(total_bytes));
 
         visit_plain_object_own(
             scope,
@@ -838,43 +898,51 @@ fn parse_pack_entries(
                         return Ok(());
                     }
                     if val.is_string() {
+                        let string = v8::Local::<v8::String>::try_from(val).map_err(|_| {
+                            ArchiveBindingError::Type("entry.data must be a Uint8Array or string")
+                        })?;
+                        if (string.utf8_length(scope) as u64) > entry_cap {
+                            return Err(ArchiveBindingError::Archive(
+                                ArchiveError::LimitExceeded {
+                                    reason: format!(
+                                        "entry data exceeds limit of {entry_cap} bytes"
+                                    ),
+                                },
+                            ));
+                        }
                         let text = copy_strict_string(
                             scope,
                             val,
                             "entry.data must be a Uint8Array or string",
                         )?;
-                        if text.len() as u64 > HARD_MAX_FILE_BYTES {
+                        data = Some(text.into_bytes());
+                    } else {
+                        let Ok(view) = v8::Local::<v8::Uint8Array>::try_from(val) else {
+                            return Err(ArchiveBindingError::Type(
+                                "entry.data must be a Uint8Array or string",
+                            ));
+                        };
+                        if (view.byte_length() as u64) > entry_cap {
                             return Err(ArchiveBindingError::Archive(
                                 ArchiveError::LimitExceeded {
                                     reason: format!(
-                                        "entry data exceeds hard limit of {HARD_MAX_FILE_BYTES} bytes"
+                                        "entry data exceeds limit of {entry_cap} bytes"
                                     ),
                                 },
                             ));
                         }
-                        data = Some(text.into_bytes());
-                    } else {
                         let bytes = read_uint8_array(
                             scope,
                             val,
                             "entry.data must be a Uint8Array or string",
                             None,
                         )?;
-                        if bytes.len() as u64 > HARD_MAX_FILE_BYTES {
-                            return Err(ArchiveBindingError::Archive(
-                                ArchiveError::LimitExceeded {
-                                    reason: format!(
-                                        "entry data exceeds hard limit of {HARD_MAX_FILE_BYTES} bytes"
-                                    ),
-                                },
-                            ));
-                        }
                         data = Some(bytes);
                     }
                     Ok(())
                 }
                 "mode" => {
-                    if !val.is_undefined() && !val.is_null() {
+                    if !val.is_undefined() {
                         mode = Some(read_u32(
                             scope,
                             val,
@@ -885,7 +953,7 @@ fn parse_pack_entries(
                     Ok(())
                 }
                 "mtime" => {
-                    if !val.is_undefined() && !val.is_null() {
+                    if !val.is_undefined() {
                         mtime = Some(read_safe_u64(
                             scope,
                             val,
@@ -902,6 +970,8 @@ fn parse_pack_entries(
         let Some(path) = path else {
             return Err(ArchiveBindingError::Type("entry.path is required"));
         };
+        let entry_data = data.unwrap_or_default();
+        total_bytes = total_bytes.saturating_add(entry_data.len() as u64);
         entries.push(PackEntry {
             path,
             kind: if is_dir {
@@ -909,7 +979,7 @@ fn parse_pack_entries(
             } else {
                 ArchiveEntryKind::File
             },
-            data: data.unwrap_or_default(),
+            data: entry_data,
             mode,
             mtime,
         });
@@ -982,7 +1052,7 @@ fn parse_create_sources(
     scope: &v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
 ) -> Result<Vec<CreateSource>, ArchiveBindingError> {
-    if !value.is_array() {
+    if value.is_proxy() || !value.is_array() {
         return Err(ArchiveBindingError::Type("sources must be an array"));
     }
     let array = v8::Local::<v8::Array>::try_from(value)
@@ -995,11 +1065,13 @@ fn parse_create_sources(
     }
     let mut sources = Vec::with_capacity(len);
     for i in 0..array.length() {
-        let Some(elem) = array.get_index(scope, i) else {
-            return Err(ArchiveBindingError::Type(
-                "each source must be a string or plain object",
-            ));
-        };
+        let elem = own_array_element(
+            scope,
+            array,
+            i,
+            "each source must be a string or plain object",
+            "source element must not use an accessor",
+        )?;
         if elem.is_string() {
             let path =
                 copy_strict_string(scope, elem, "each source must be a string or plain object")?;
@@ -1231,6 +1303,7 @@ fn op_vael_archive_pack_bytes_sync<'s, 'i>(
     let result = (|| {
         let entries = parse_pack_entries(scope, entries)?;
         let opts = parse_pack_options(scope, options)?;
+        validate_level_for_format(opts.format, opts.level)?;
         let bytes = pack_bytes(&entries, opts.format, opts.level)?;
         bytes_to_v8(scope, bytes)
     })();
@@ -1438,6 +1511,19 @@ async fn op_vael_archive_extract(
     }
 }
 
+fn validate_create_opts_for_dest(
+    dest_path: &str,
+    opts: &CreateOptions,
+) -> Result<(), ArchiveBindingError> {
+    if let Some(fmt) = opts
+        .format
+        .or_else(|| detect_format_from_path(std::path::Path::new(dest_path)))
+    {
+        validate_level_for_format(fmt, opts.level)?;
+    }
+    Ok(())
+}
+
 #[op2]
 fn op_vael_archive_create_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
@@ -1449,6 +1535,7 @@ fn op_vael_archive_create_sync<'s, 'i>(
         let dest_path = copy_strict_string(scope, dest_path, "destPath must be a string")?;
         let sources = parse_create_sources(scope, sources)?;
         let opts = parse_create_options(scope, options)?;
+        validate_create_opts_for_dest(&dest_path, &opts)?;
         let res = create_file(std::path::Path::new(&dest_path), &sources, &opts)?;
         create_result_to_v8(scope, &dest_path, &res)
     })();
@@ -1479,6 +1566,9 @@ async fn op_vael_archive_create(
         Ok(o) => o,
         Err(err) => return ArchiveAsyncOutcome::Create(Err(err)),
     };
+    if let Err(err) = validate_create_opts_for_dest(&dest_path, &opts) {
+        return ArchiveAsyncOutcome::Create(Err(err));
+    }
     let dest_clone = dest_path.clone();
     let join = match spawn_blocking_work(&state, move || {
         create_file(std::path::Path::new(&dest_clone), &sources, &opts)

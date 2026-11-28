@@ -143,7 +143,7 @@ impl DirEnv {
             return None;
         }
         let cfg = config_dir_with(self)?;
-        std::fs::read_to_string(cfg.join("user-dirs.dirs")).ok()
+        crate::release::read_bounded_utf8(&cfg.join("user-dirs.dirs")).ok()
     }
 }
 

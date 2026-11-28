@@ -11,8 +11,8 @@ use vaeljs_crypto_core::blake::{
 use vaeljs_crypto_core::hash::MAX_HASH_INPUT_BYTES;
 
 use super::{
-    bytes_to_uint8_array, detached_error, read_integer, read_uint8_bytes, read_uint8_exact,
-    read_utf8_bytes, throw_crypto_error,
+    bytes_to_uint8_array, detached_error, read_integer, read_uint8_bytes, read_utf8_bytes,
+    throw_crypto_error,
 };
 use crate::native::{parse_options, with_uint8_array_bytes_ex};
 
@@ -26,6 +26,10 @@ fn throw_blake_error(ctx: &Ctx<'_>, error: BlakeError) -> rquickjs::Error {
     }
 }
 
+fn reject_shared(ctx: &Ctx<'_>) -> rquickjs::Error {
+    Exception::throw_type(ctx, "SharedArrayBuffer-backed Uint8Array is not supported")
+}
+
 fn read_data_input<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Zeroizing<Vec<u8>>> {
     if value.is_string() {
         read_utf8_bytes(
@@ -35,6 +39,35 @@ fn read_data_input<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Zeroizing<
             MAX_HASH_INPUT_BYTES,
             "input exceeds the hash size limit",
         )
+    } else if value.is_object() {
+        with_uint8_array_bytes_ex(
+            ctx,
+            value,
+            "expected a Uint8Array or a string",
+            detached_error,
+            |slice, is_shared| {
+                if is_shared {
+                    return Err(reject_shared(ctx));
+                }
+                if slice.len() > MAX_HASH_INPUT_BYTES {
+                    return Err(throw_crypto_error(
+                        ctx,
+                        "VAEL_CRYPTO_LIMIT",
+                        "input exceeds the hash size limit",
+                    ));
+                }
+                let mut out = Zeroizing::new(Vec::new());
+                out.try_reserve_exact(slice.len()).map_err(|_| {
+                    throw_crypto_error(
+                        ctx,
+                        "VAEL_CRYPTO_LIMIT",
+                        "input exceeds the hash size limit",
+                    )
+                })?;
+                out.extend_from_slice(slice);
+                Ok(out)
+            },
+        )
     } else {
         read_uint8_bytes(
             ctx,
@@ -42,9 +75,40 @@ fn read_data_input<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Zeroizing<
             "expected a Uint8Array or a string",
             MAX_HASH_INPUT_BYTES,
             "input exceeds the hash size limit",
-            true,
+            false,
         )
     }
+}
+
+fn read_blake3_key<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Zeroizing<Vec<u8>>> {
+    with_uint8_array_bytes_ex(
+        ctx,
+        value,
+        "key must be a Uint8Array",
+        detached_error,
+        |slice, is_shared| {
+            if is_shared {
+                return Err(reject_shared(ctx));
+            }
+            if slice.len() != BLAKE3_KEY_LEN {
+                return Err(throw_crypto_error(
+                    ctx,
+                    "VAEL_CRYPTO_KEY",
+                    "key must be exactly 32 bytes",
+                ));
+            }
+            let mut out = Zeroizing::new(Vec::new());
+            out.try_reserve_exact(slice.len()).map_err(|_| {
+                throw_crypto_error(
+                    ctx,
+                    "VAEL_CRYPTO_LIMIT",
+                    "input exceeds the crypto size limit",
+                )
+            })?;
+            out.extend_from_slice(slice);
+            Ok(out)
+        },
+    )
 }
 
 fn parse_blake3_options<'js>(ctx: &Ctx<'js>, value: Option<&Value<'js>>) -> Result<usize> {
@@ -107,7 +171,10 @@ fn parse_blake2_options<'js>(
                         val,
                         "options.key must be a Uint8Array",
                         detached_error,
-                        |slice, _| {
+                        |slice, is_shared| {
+                            if is_shared {
+                                return Err(reject_shared(ctx));
+                            }
                             if slice.len() > max_key {
                                 return Err(throw_crypto_error(
                                     ctx,
@@ -163,14 +230,7 @@ pub(super) fn blake3_keyed<'js>(
         ));
     }
     let output_len = parse_blake3_options(&ctx, args.0.get(2))?;
-    let key = read_uint8_exact(
-        &ctx,
-        &args.0[0],
-        "key must be a Uint8Array",
-        BLAKE3_KEY_LEN,
-        "VAEL_CRYPTO_KEY",
-        "key must be exactly 32 bytes",
-    )?;
+    let key = read_blake3_key(&ctx, &args.0[0])?;
     let data = read_data_input(&ctx, &args.0[1])?;
     let digest = Zeroizing::new(
         core_blake3_keyed(&key, &data, output_len).map_err(|e| throw_blake_error(&ctx, e))?,
@@ -188,7 +248,6 @@ pub(super) fn blake3_derive_key<'js>(
             "blake3DeriveKey takes two or three arguments",
         ));
     }
-    let output_len = parse_blake3_options(&ctx, args.0.get(2))?;
     let context_bytes = read_utf8_bytes(
         &ctx,
         &args.0[0],
@@ -199,6 +258,7 @@ pub(super) fn blake3_derive_key<'js>(
     let context = String::from_utf8(context_bytes.to_vec())
         .map_err(|_| Exception::throw_type(&ctx, "context must be valid UTF-8"))?;
     let key_material = read_data_input(&ctx, &args.0[1])?;
+    let output_len = parse_blake3_options(&ctx, args.0.get(2))?;
     let digest = Zeroizing::new(
         core_blake3_derive_key(&context, &key_material, output_len)
             .map_err(|e| throw_blake_error(&ctx, e))?,

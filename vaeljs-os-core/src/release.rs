@@ -5,6 +5,23 @@
 //! (`SystemVersion.plist`), and Windows (`RtlGetVersion` + `GetProductInfo`).
 
 use std::fmt;
+use std::io::Read as _;
+use std::path::Path;
+
+const MAX_OS_METADATA_BYTES: u64 = 64 * 1024;
+
+pub(crate) fn read_bounded_utf8(path: &Path) -> std::io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(MAX_OS_METADATA_BYTES + 1).read_to_end(&mut buf)?;
+    if (buf.len() as u64) > MAX_OS_METADATA_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "metadata file exceeds 64 KiB limit",
+        ));
+    }
+    String::from_utf8(buf).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
 
 /// Broad operating system role/variant classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -85,9 +102,9 @@ pub fn release() -> OsRelease {
 
 #[cfg(target_os = "linux")]
 fn read_linux_os_release() -> OsRelease {
-    let kernel_release = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok();
-    let content = std::fs::read_to_string("/etc/os-release")
-        .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"));
+    let kernel_release = read_bounded_utf8(Path::new("/proc/sys/kernel/osrelease")).ok();
+    let content = read_bounded_utf8(Path::new("/etc/os-release"))
+        .or_else(|_| read_bounded_utf8(Path::new("/usr/lib/os-release")));
 
     match content {
         Ok(text) => parse_linux_os_release(&text, kernel_release.as_deref()),
@@ -103,8 +120,8 @@ fn read_linux_os_release() -> OsRelease {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn read_generic_unix_os_release() -> OsRelease {
-    if let Ok(text) = std::fs::read_to_string("/etc/os-release")
-        .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
+    if let Ok(text) = read_bounded_utf8(Path::new("/etc/os-release"))
+        .or_else(|_| read_bounded_utf8(Path::new("/usr/lib/os-release")))
     {
         return parse_linux_os_release(&text, None);
     }
@@ -119,10 +136,15 @@ fn read_generic_unix_os_release() -> OsRelease {
 
 #[cfg(target_os = "macos")]
 fn read_macos_os_release() -> OsRelease {
-    let has_server_plist =
-        std::path::Path::new("/System/Library/CoreServices/ServerVersion.plist").exists();
-    let content = std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist")
-        .or_else(|_| std::fs::read_to_string("/System/Library/CoreServices/ServerVersion.plist"));
+    let has_server_plist = Path::new("/System/Library/CoreServices/ServerVersion.plist").exists();
+    let content = read_bounded_utf8(Path::new(
+        "/System/Library/CoreServices/SystemVersion.plist",
+    ))
+    .or_else(|_| {
+        read_bounded_utf8(Path::new(
+            "/System/Library/CoreServices/ServerVersion.plist",
+        ))
+    });
 
     match content {
         Ok(xml) => parse_macos_system_version_plist(&xml, has_server_plist),

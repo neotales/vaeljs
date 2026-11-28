@@ -425,9 +425,34 @@ pub fn set_mode(path: impl AsRef<Path>, mode: u32, follow_symlinks: bool) -> Res
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
         let perms = fs::Permissions::from_mode(mode);
-        fs::set_permissions(target.as_ref(), perms).map_err(map_io_error)
+        if follow_symlinks {
+            fs::set_permissions(target.as_ref(), perms).map_err(map_io_error)
+        } else {
+            let mut open_opts = fs::OpenOptions::new();
+            open_opts
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+            match open_opts.open(target.as_ref()) {
+                Ok(file) => file.set_permissions(perms).map_err(map_io_error),
+                Err(err) if err.raw_os_error() == Some(libc::ELOOP) => Err(
+                    AclError::symlink_refused("refusing to set mode on symbolic link"),
+                ),
+                Err(err) if err.raw_os_error() == Some(libc::EACCES) => {
+                    // Non-readable target owned by the caller (e.g., mode 0o000): verify it is
+                    // still not a symlink via `lstat` before invoking path-based `chmod`.
+                    let meta = fs::symlink_metadata(target.as_ref()).map_err(map_io_error)?;
+                    if is_symlink_or_reparse(&meta) {
+                        return Err(AclError::symlink_refused(
+                            "refusing to set mode on symbolic link",
+                        ));
+                    }
+                    fs::set_permissions(target.as_ref(), perms).map_err(map_io_error)
+                }
+                Err(err) => Err(map_io_error(err)),
+            }
+        }
     }
 
     #[cfg(not(unix))]
@@ -495,6 +520,51 @@ pub fn set_acl(
             "ACLs are not supported on this platform",
         ))
     }
+}
+
+/// Decodes a Win32 `ACCESS_MASK` into `(read, write, execute)` booleans without
+/// misclassifying shared `READ_CONTROL | SYNCHRONIZE` (`0x0012_0000`) or
+/// `FILE_READ_ATTRIBUTES` (`0x0080`) bits across `FILE_GENERIC_*` constants.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn decode_windows_access_mask(mask: u32) -> (bool, bool, bool) {
+    const FILE_READ_DATA: u32 = 0x0000_0001;
+    const FILE_WRITE_DATA: u32 = 0x0000_0002;
+    const FILE_APPEND_DATA: u32 = 0x0000_0004;
+    const FILE_EXECUTE: u32 = 0x0000_0020;
+    const FILE_GENERIC_READ: u32 = 0x0012_0089;
+    const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
+    const FILE_GENERIC_EXECUTE: u32 = 0x0012_00A0;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const GENERIC_EXECUTE: u32 = 0x2000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_READ: u32 = 0x8000_0000;
+
+    let read = (mask & FILE_GENERIC_READ) == FILE_GENERIC_READ
+        || (mask & (FILE_READ_DATA | GENERIC_READ | GENERIC_ALL)) != 0;
+    let write = (mask & FILE_GENERIC_WRITE) == FILE_GENERIC_WRITE
+        || (mask & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL)) != 0;
+    let execute = (mask & FILE_GENERIC_EXECUTE) == FILE_GENERIC_EXECUTE
+        || (mask & (FILE_EXECUTE | GENERIC_EXECUTE | GENERIC_ALL)) != 0;
+    (read, write, execute)
+}
+
+/// Orders explicit Windows DACL entries in canonical Windows NT order:
+/// all explicit `ACCESS_DENIED_ACE` entries (`allow == false`) precede all
+/// explicit `ACCESS_ALLOWED_ACE` entries (`allow == true`), preserving
+/// relative order within each bucket.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn canonical_windows_ace_partition(entries: Vec<AclEntry>) -> Vec<AclEntry> {
+    let mut denied = Vec::with_capacity(entries.len());
+    let mut allowed = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.allow {
+            allowed.push(entry);
+        } else {
+            denied.push(entry);
+        }
+    }
+    denied.extend(allowed);
+    denied
 }
 
 #[cfg(test)]
@@ -624,5 +694,58 @@ mod tests {
             encode_posix_acl_xattr(&missing_other).unwrap_err().code(),
             AclErrorCode::InvalidArgument
         );
+    }
+
+    #[test]
+    fn windows_access_mask_decoding_avoids_shared_control_bit_overlap() {
+        const FILE_GENERIC_READ: u32 = 0x0012_0089;
+        const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
+        const FILE_GENERIC_EXECUTE: u32 = 0x0012_00A0;
+        const READ_CONTROL_SYNC: u32 = 0x0012_0000;
+        const FILE_APPEND_DATA: u32 = 0x0000_0004;
+        const GENERIC_ALL: u32 = 0x1000_0000;
+
+        assert_eq!(
+            decode_windows_access_mask(FILE_GENERIC_READ),
+            (true, false, false)
+        );
+        assert_eq!(
+            decode_windows_access_mask(FILE_GENERIC_WRITE),
+            (false, true, false)
+        );
+        assert_eq!(
+            decode_windows_access_mask(FILE_GENERIC_EXECUTE),
+            (false, false, true)
+        );
+        assert_eq!(
+            decode_windows_access_mask(READ_CONTROL_SYNC),
+            (false, false, false)
+        );
+        assert_eq!(
+            decode_windows_access_mask(FILE_APPEND_DATA),
+            (false, true, false)
+        );
+        assert_eq!(decode_windows_access_mask(GENERIC_ALL), (true, true, true));
+    }
+
+    #[test]
+    fn windows_canonical_ace_partition_places_explicit_denies_before_allows() {
+        let entries = vec![
+            entry("S-1-1-0", true, true, false),
+            entry("S-1-5-32-544", true, true, true),
+            AclEntry {
+                principal: "S-1-5-18".to_owned(),
+                allow: false,
+                read: false,
+                write: true,
+                execute: false,
+                raw_mask: None,
+            },
+        ];
+        let ordered = canonical_windows_ace_partition(entries);
+        assert!(!ordered[0].allow);
+        assert_eq!(ordered[0].principal, "S-1-5-18");
+        assert!(ordered[1].allow);
+        assert!(ordered[2].allow);
     }
 }

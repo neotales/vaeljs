@@ -15,12 +15,15 @@ use rquickjs::{
 };
 use vaeljs_archive_core::{
     ArchiveEntryInfo, ArchiveEntryKind, ArchiveError, ArchiveErrorCode, ArchiveFormat,
-    ArchiveLimits, CreateOptions, CreateResult, CreateSource, ExtractOptions, ExtractResult,
-    PackEntry, UnpackedEntry, create_file, detect_format_from_bytes, detect_format_from_path,
-    extract_file, list_file, pack_bytes, read_entry_file, unpack_bytes,
+    ArchiveLimits, CreateOptions, CreateResult, CreateSource, DEFAULT_MAX_FILE_BYTES,
+    DEFAULT_MAX_TOTAL_BYTES, ExtractOptions, ExtractResult, HARD_MAX_ENTRIES, PackEntry,
+    UnpackedEntry, create_file, detect_format_from_bytes, detect_format_from_path, extract_file,
+    list_file, pack_bytes, read_entry_file, unpack_bytes,
 };
 
-use crate::native::{freeze_native, own_array_element, parse_options, with_uint8_array_bytes};
+use crate::native::{
+    freeze_native, own_array_element, parse_options, set_null_proto, with_uint8_array_bytes,
+};
 
 /// Canonical module specifier for `vael:archive`.
 pub(super) const SPECIFIER: &str = vaeljs_archive_core::SPECIFIER;
@@ -39,18 +42,6 @@ pub(super) const EXPORTS: &[&str] = &[
 
 const FACTORY_SOURCE: &str = include_str!("archive.js");
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
-
-fn set_null_proto<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> Result<()> {
-    let rc = unsafe { qjs::JS_SetPrototype(ctx.as_raw().as_ptr(), obj.as_raw(), qjs::JS_NULL) };
-    if rc < 0 {
-        return Err(if ctx.has_exception() {
-            rquickjs::Error::Exception
-        } else {
-            rquickjs::Error::Unknown
-        });
-    }
-    Ok(())
-}
 
 fn define_prop<'js>(
     object: &Object<'js>,
@@ -150,6 +141,46 @@ fn read_strict_string<'js>(ctx: &Ctx<'js>, value: &Value<'js>, type_msg: &str) -
         .map_err(|_| Exception::throw_type(ctx, "string contains an unpaired UTF-16 surrogate"))
 }
 
+fn read_strict_string_bounded<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    type_msg: &str,
+    max_bytes: u64,
+) -> Result<std::result::Result<String, ArchiveError>> {
+    if !value.is_string() {
+        return Err(Exception::throw_type(ctx, type_msg));
+    }
+    let raw = ctx.as_raw().as_ptr();
+    let mut byte_len: usize = 0;
+    let ptr = unsafe { qjs::JS_ToCStringLen(raw, &mut byte_len, value.as_raw()) };
+    if ptr.is_null() {
+        if ctx.has_exception() {
+            let _ = ctx.catch();
+        }
+        return Err(Exception::throw_type(
+            ctx,
+            "string contains an unpaired UTF-16 surrogate",
+        ));
+    }
+    let len_u64 = byte_len as u64;
+    if len_u64 > max_bytes {
+        unsafe { qjs::JS_FreeCString(raw, ptr) };
+        return Ok(Err(ArchiveError::LimitExceeded {
+            reason: format!("entry data exceeds limit of {max_bytes} bytes"),
+        }));
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), byte_len) };
+    let text = std::str::from_utf8(slice).map(ToOwned::to_owned);
+    unsafe { qjs::JS_FreeCString(raw, ptr) };
+    match text {
+        Ok(s) => Ok(Ok(s)),
+        Err(_) => Err(Exception::throw_type(
+            ctx,
+            "string contains an unpaired UTF-16 surrogate",
+        )),
+    }
+}
+
 fn read_uint8_copy<'js>(ctx: &Ctx<'js>, value: &Value<'js>, type_msg: &str) -> Result<Vec<u8>> {
     with_uint8_array_bytes(ctx, value, type_msg, |slice| {
         let mut out = Vec::new();
@@ -157,6 +188,26 @@ fn read_uint8_copy<'js>(ctx: &Ctx<'js>, value: &Value<'js>, type_msg: &str) -> R
             .map_err(|_| Exception::throw_range(ctx, "byte buffer exceeds allocation limit"))?;
         out.extend_from_slice(slice);
         Ok(out)
+    })
+}
+
+fn read_uint8_copy_bounded<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    type_msg: &str,
+    max_bytes: u64,
+) -> Result<std::result::Result<Vec<u8>, ArchiveError>> {
+    with_uint8_array_bytes(ctx, value, type_msg, |slice| {
+        if (slice.len() as u64) > max_bytes {
+            return Ok(Err(ArchiveError::LimitExceeded {
+                reason: format!("entry data exceeds limit of {max_bytes} bytes"),
+            }));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(slice.len())
+            .map_err(|_| Exception::throw_range(ctx, "byte buffer exceeds allocation limit"))?;
+        out.extend_from_slice(slice);
+        Ok(Ok(out))
     })
 }
 
@@ -225,8 +276,30 @@ fn opt_i32<'js>(ctx: &Ctx<'js>, val: &Value<'js>, name: &str) -> Result<Option<i
     Ok(Some(num as i32))
 }
 
-fn u64_to_usize_saturated(val: u64) -> usize {
-    usize::try_from(val).unwrap_or(usize::MAX)
+fn u64_to_usize_checked<'js>(ctx: &Ctx<'js>, val: u64, name: &str) -> Result<usize> {
+    usize::try_from(val)
+        .map_err(|_| Exception::throw_range(ctx, &format!("{name} exceeds platform usize limit")))
+}
+
+fn validate_level_for_format(
+    ctx: &Ctx<'_>,
+    format: ArchiveFormat,
+    level: Option<i32>,
+) -> Result<()> {
+    let Some(lvl) = level else {
+        return Ok(());
+    };
+    let max_lvl = match format {
+        ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::Zip => 9,
+        ArchiveFormat::TarZst => 22,
+    };
+    if !(0..=max_lvl).contains(&lvl) {
+        return Err(Exception::throw_range(
+            ctx,
+            &format!("options.level must be an integer in 0..={max_lvl}"),
+        ));
+    }
+    Ok(())
 }
 
 fn parse_limits_object<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<ArchiveLimits> {
@@ -238,7 +311,7 @@ fn parse_limits_object<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<ArchiveL
         |ctx, key, field| match key {
             "maxEntries" => {
                 if let Some(v) = opt_safe_u64(ctx, field, "options.limits.maxEntries")? {
-                    limits.max_entries = u64_to_usize_saturated(v);
+                    limits.max_entries = u64_to_usize_checked(ctx, v, "options.limits.maxEntries")?;
                 }
                 Ok(())
             }
@@ -267,13 +340,14 @@ fn parse_limits_object<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<ArchiveL
             }
             "maxPathLen" => {
                 if let Some(v) = opt_safe_u64(ctx, field, "options.limits.maxPathLen")? {
-                    limits.max_path_len = u64_to_usize_saturated(v);
+                    limits.max_path_len =
+                        u64_to_usize_checked(ctx, v, "options.limits.maxPathLen")?;
                 }
                 Ok(())
             }
             "maxDepth" => {
                 if let Some(v) = opt_safe_u64(ctx, field, "options.limits.maxDepth")? {
-                    limits.max_depth = u64_to_usize_saturated(v);
+                    limits.max_depth = u64_to_usize_checked(ctx, v, "options.limits.maxDepth")?;
                 }
                 Ok(())
             }
@@ -368,7 +442,8 @@ fn parse_extract_options<'js>(
             ),
             "stripComponents" => {
                 if let Some(v) = opt_safe_u64(ctx, val, "options.stripComponents")? {
-                    opts.strip_components = u64_to_usize_saturated(v);
+                    opts.strip_components =
+                        u64_to_usize_checked(ctx, v, "options.stripComponents")?;
                 }
                 Ok(())
             }
@@ -407,7 +482,11 @@ fn parse_extract_options<'js>(
     Ok(Ok(opts))
 }
 
-fn parse_pack_entry<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<PackEntry> {
+fn parse_pack_entry<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    remaining_total: u64,
+) -> Result<std::result::Result<PackEntry, ArchiveError>> {
     if value.is_undefined() {
         return Err(Exception::throw_type(
             ctx,
@@ -419,6 +498,8 @@ fn parse_pack_entry<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<PackEntry
     let mut data: Option<Vec<u8>> = None;
     let mut mode: Option<u32> = None;
     let mut mtime: Option<u64> = None;
+    let mut limit_err: Option<ArchiveError> = None;
+    let entry_cap = DEFAULT_MAX_FILE_BYTES.min(remaining_total);
 
     parse_options(
         ctx,
@@ -434,13 +515,26 @@ fn parse_pack_entry<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<PackEntry
                 if val.is_undefined() {
                     return Ok(());
                 }
-                let bytes = if val.is_string() {
-                    read_strict_string(ctx, val, "entry.data must be a Uint8Array or string")?
-                        .into_bytes()
+                let res = if val.is_string() {
+                    read_strict_string_bounded(
+                        ctx,
+                        val,
+                        "entry.data must be a Uint8Array or string",
+                        entry_cap,
+                    )?
+                    .map(String::into_bytes)
                 } else {
-                    read_uint8_copy(ctx, val, "entry.data must be a Uint8Array or string")?
+                    read_uint8_copy_bounded(
+                        ctx,
+                        val,
+                        "entry.data must be a Uint8Array or string",
+                        entry_cap,
+                    )?
                 };
-                data = Some(bytes);
+                match res {
+                    Ok(bytes) => data = Some(bytes),
+                    Err(err) => limit_err = Some(err),
+                }
                 Ok(())
             }
             "mode" => {
@@ -460,8 +554,11 @@ fn parse_pack_entry<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<PackEntry
         },
     )?;
 
+    if let Some(err) = limit_err {
+        return Ok(Err(err));
+    }
     let path = path.ok_or_else(|| Exception::throw_type(ctx, "entry.path must be a string"))?;
-    Ok(PackEntry {
+    Ok(Ok(PackEntry {
         path,
         kind: if is_dir {
             ArchiveEntryKind::Directory
@@ -471,7 +568,7 @@ fn parse_pack_entry<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<PackEntry
         data: data.unwrap_or_default(),
         mode,
         mtime,
-    })
+    }))
 }
 
 fn require_array<'js>(ctx: &Ctx<'js>, value: &Value<'js>, msg: &str) -> Result<Array<'js>> {
@@ -500,6 +597,7 @@ fn opt_u64_to_js<'js>(ctx: &Ctx<'js>, val: Option<u64>) -> Value<'js> {
 
 fn unpacked_entry_to_js<'js>(ctx: &Ctx<'js>, entry: UnpackedEntry) -> Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
+    set_null_proto(ctx, &obj)?;
     define_prop(&obj, "path", entry.path.as_str())?;
     define_prop(&obj, "size", entry.size as f64)?;
     define_prop(&obj, "isDir", entry.kind == ArchiveEntryKind::Directory)?;
@@ -513,6 +611,7 @@ fn unpacked_entry_to_js<'js>(ctx: &Ctx<'js>, entry: UnpackedEntry) -> Result<Obj
 
 fn entry_info_to_js<'js>(ctx: &Ctx<'js>, entry: ArchiveEntryInfo) -> Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
+    set_null_proto(ctx, &obj)?;
     define_prop(&obj, "path", entry.path.as_str())?;
     define_prop(&obj, "size", entry.size as f64)?;
     define_prop(
@@ -529,6 +628,7 @@ fn entry_info_to_js<'js>(ctx: &Ctx<'js>, entry: ArchiveEntryInfo) -> Result<Obje
 
 fn extract_result_to_js<'js>(ctx: &Ctx<'js>, res: ExtractResult) -> Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
+    set_null_proto(ctx, &obj)?;
     define_prop(&obj, "filesExtracted", res.files_extracted as f64)?;
     define_prop(&obj, "dirsCreated", res.dirs_created as f64)?;
     define_prop(&obj, "totalBytes", res.bytes_written as f64)?;
@@ -542,6 +642,7 @@ fn create_result_to_js<'js>(
     res: CreateResult,
 ) -> Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
+    set_null_proto(ctx, &obj)?;
     define_prop(&obj, "path", dest_path)?;
     define_prop(&obj, "entriesWritten", res.entries_written as f64)?;
     define_prop(&obj, "archiveBytes", res.bytes_written as f64)?;
@@ -579,7 +680,19 @@ fn host_pack_bytes_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Ob
         ));
     }
     let arr = require_array(&ctx, &args.0[0], "entries must be an array")?;
+    if arr.len() > HARD_MAX_ENTRIES {
+        return err_result(
+            &ctx,
+            &ArchiveError::LimitExceeded {
+                reason: format!(
+                    "entry count {} exceeds hard limit of {HARD_MAX_ENTRIES}",
+                    arr.len()
+                ),
+            },
+        );
+    }
     let mut entries = Vec::with_capacity(arr.len());
+    let mut total_bytes: u64 = 0;
     for i in 0..arr.len() as u32 {
         let Some(elem) =
             own_array_element(&ctx, &arr, i, "entry element must not use an accessor")?
@@ -589,7 +702,13 @@ fn host_pack_bytes_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Ob
                 "each entry must be a plain object",
             ));
         };
-        entries.push(parse_pack_entry(&ctx, &elem)?);
+        let remaining = DEFAULT_MAX_TOTAL_BYTES.saturating_sub(total_bytes);
+        let entry = match parse_pack_entry(&ctx, &elem, remaining)? {
+            Ok(e) => e,
+            Err(err) => return err_result(&ctx, &err),
+        };
+        total_bytes = total_bytes.saturating_add(entry.data.len() as u64);
+        entries.push(entry);
     }
 
     let opts_val = &args.0[1];
@@ -614,6 +733,14 @@ fn host_pack_bytes_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Ob
             }
             "level" => {
                 level = opt_i32(ctx, val, "options.level")?;
+                if let Some(lvl) = level
+                    && !(0..=22).contains(&lvl)
+                {
+                    return Err(Exception::throw_range(
+                        ctx,
+                        "options.level must be an integer in 0..=22",
+                    ));
+                }
                 Ok(())
             }
             _ => Err(Exception::throw_type(ctx, "unknown option key")),
@@ -626,6 +753,7 @@ fn host_pack_bytes_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Ob
         Ok(f) => f,
         Err(err) => return err_result(&ctx, &err),
     };
+    validate_level_for_format(&ctx, format, level)?;
 
     match pack_bytes(&entries, format, level) {
         Ok(bytes) => {
@@ -793,14 +921,25 @@ fn parse_create_source<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Create
 }
 
 fn host_create_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
-    if args.0.len() != 3 {
+    if args.0.len() < 2 || args.0.len() > 3 {
         return Err(Exception::throw_type(
             &ctx,
-            "createSync takes exactly three arguments",
+            "createSync takes two or three arguments",
         ));
     }
     let dest_path = read_strict_string(&ctx, &args.0[0], "destPath must be a string")?;
     let arr = require_array(&ctx, &args.0[1], "sources must be an array")?;
+    if arr.len() > HARD_MAX_ENTRIES {
+        return err_result(
+            &ctx,
+            &ArchiveError::LimitExceeded {
+                reason: format!(
+                    "source count {} exceeds hard limit of {HARD_MAX_ENTRIES}",
+                    arr.len()
+                ),
+            },
+        );
+    }
     let mut sources = Vec::with_capacity(arr.len());
     for i in 0..arr.len() as u32 {
         let Some(elem) =
@@ -814,46 +953,75 @@ fn host_create_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object
         sources.push(parse_create_source(&ctx, &elem)?);
     }
 
-    let opts_val = &args.0[2];
-    if opts_val.is_undefined() {
-        return Err(Exception::throw_type(
-            &ctx,
-            "options must be a plain object",
-        ));
-    }
     let mut format_val: Option<Value<'js>> = None;
     let mut opts = CreateOptions::default();
-    parse_options(
-        &ctx,
-        Some(opts_val),
-        "options must be a plain object",
-        |ctx, key, val| match key {
-            "format" => {
-                if !val.is_undefined() {
-                    format_val = Some(val.clone());
+    if let Some(opts_val) = args.0.get(2)
+        && !opts_val.is_undefined()
+    {
+        parse_options(
+            &ctx,
+            Some(opts_val),
+            "options must be a plain object",
+            |ctx, key, val| match key {
+                "format" => {
+                    if !val.is_undefined() {
+                        format_val = Some(val.clone());
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            "level" => {
-                opts.level = opt_i32(ctx, val, "options.level")?;
-                Ok(())
-            }
-            "overwrite" => opt_bool(
-                ctx,
-                val,
-                &mut opts.overwrite,
-                "options.overwrite must be a boolean",
-            ),
-            _ => Err(Exception::throw_type(ctx, "unknown option key")),
-        },
-    )?;
+                "level" => {
+                    opts.level = opt_i32(ctx, val, "options.level")?;
+                    if let Some(lvl) = opts.level
+                        && !(0..=22).contains(&lvl)
+                    {
+                        return Err(Exception::throw_range(
+                            ctx,
+                            "options.level must be an integer in 0..=22",
+                        ));
+                    }
+                    Ok(())
+                }
+                "overwrite" => opt_bool(
+                    ctx,
+                    val,
+                    &mut opts.overwrite,
+                    "options.overwrite must be a boolean",
+                ),
+                "followSymlinks" => opt_bool(
+                    ctx,
+                    val,
+                    &mut opts.follow_symlinks,
+                    "options.followSymlinks must be a boolean",
+                ),
+                "limits" => {
+                    if !val.is_undefined() {
+                        opts.limits = parse_limits_object(ctx, val)?;
+                    }
+                    Ok(())
+                }
+                _ => Err(Exception::throw_type(ctx, "unknown option key")),
+            },
+        )?;
+    }
 
-    let format_val =
-        format_val.ok_or_else(|| Exception::throw_type(&ctx, "options.format must be a string"))?;
-    let format = match parse_format_value(&ctx, &format_val, "options.format")? {
-        Ok(f) => f,
-        Err(err) => return err_result(&ctx, &err),
+    let format = match format_val {
+        Some(fval) => match parse_format_value(&ctx, &fval, "options.format")? {
+            Ok(f) => f,
+            Err(err) => return err_result(&ctx, &err),
+        },
+        None => match detect_format_from_path(Path::new(&dest_path)) {
+            Some(f) => f,
+            None => {
+                return err_result(
+                    &ctx,
+                    &ArchiveError::InvalidFormat {
+                        reason: "unable to infer archive format from destination path".to_owned(),
+                    },
+                );
+            }
+        },
     };
+    validate_level_for_format(&ctx, format, opts.level)?;
     opts.format = Some(format);
 
     match create_file(Path::new(&dest_path), &sources, &opts) {

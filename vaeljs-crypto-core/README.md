@@ -24,6 +24,10 @@ cargo tree --locked -p vaeljs-crypto-core -e normal
 * **`hash`**: Incremental `Hasher` / `HmacHasher`, `DigestState`,
   `DigestTable`, and single-shot `digest` / `hmac` over `sha256`, `sha384`, and
   `sha512`, with `binary`, `hex`, `base64`, `base64url`, and `latin1` outputs.
+* **`blake`**: Pure-Rust/SIMD `blake3_hash`, `blake3_keyed`,
+  `blake3_derive_key`, `Blake3Hasher`, `blake2b`, and `blake2s` with variable
+  output length (`1..=65536` for BLAKE3 XOF, `1..=64` for BLAKE2b, `1..=32` for
+  BLAKE2s) and `Zeroizing` key/XOF state cleanup.
 * **`password`**: PBKDF2-HMAC (`sha256`, `sha384`, `sha512`) and bcrypt
   (`$2b$` hashing; `$2a$`/`$2b$`/`$2y$` constant-time verification capped at
   cost 16 and 72-byte passwords) with `Zeroizing` buffers on password and salt

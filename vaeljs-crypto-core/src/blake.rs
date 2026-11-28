@@ -131,7 +131,9 @@ fn finalize_blake3_xof(hasher: &blake3::Hasher, output_len: usize) -> Result<Vec
         return Err(BlakeError::new(BlakeErrorCode::Range));
     }
     let mut out = alloc_output(output_len)?;
-    hasher.finalize_xof().fill(&mut out);
+    let mut xof = hasher.finalize_xof();
+    xof.fill(&mut out);
+    xof.zeroize();
     Ok(out)
 }
 

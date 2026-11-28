@@ -8,9 +8,9 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use flate2::Compression;
-use flate2::read::MultiGzDecoder;
+use flate2::bufread::DeflateDecoder;
 use flate2::write::GzEncoder;
+use flate2::{Compression, Crc};
 
 use crate::error::{ArchiveError, map_io_error};
 use crate::format::{ArchiveFormat, detect_format_from_bytes, detect_format_from_path};
@@ -69,7 +69,7 @@ pub fn pack_bytes(
                 reason: "cannot pack root `.` entry directly".to_owned(),
             });
         };
-        if !seen.insert(norm_path.clone()) {
+        if !seen.insert(norm_path.to_lowercase()) {
             return Err(ArchiveError::DuplicateEntry);
         }
         let size = entry.data.len() as u64;
@@ -181,18 +181,14 @@ pub fn unpack_bytes(
         ArchiveFormat::TarGz => {
             let counter = Rc::new(Cell::new(0));
             let counted = CompressedCounterReader::new(archive_bytes, Rc::clone(&counter));
-            let gz = MultiGzDecoder::new(counted);
+            let gz = BoundedMultiGzDecoder::new(counted);
             let mut stream = DecompressGuardReader::new_compressed(gz, counter, limits);
             unpack_tar_stream(&mut stream, limits)
         }
         ArchiveFormat::TarZst => {
             let counter = Rc::new(Cell::new(0));
             let counted = CompressedCounterReader::new(archive_bytes, Rc::clone(&counter));
-            let dec = zstd::stream::read::Decoder::new(counted).map_err(|err| {
-                ArchiveError::InvalidArchive {
-                    reason: format!("failed to initialize zstd decoder: {err}"),
-                }
-            })?;
+            let dec = new_bounded_zstd_decoder(counted, limits)?;
             let mut stream = DecompressGuardReader::new_compressed(dec, counter, limits);
             unpack_tar_stream(&mut stream, limits)
         }
@@ -302,6 +298,7 @@ pub fn read_entry_file(
                         return Ok(());
                     }
                     let data = payload.read_to_vec()?;
+                    is_dir_match = false;
                     found = Some(data);
                 }
                 Ok(())
@@ -374,7 +371,7 @@ pub fn extract_file(
                     return Ok(());
                 };
                 if !options.limits.allow_duplicate_entries
-                    && !seen_stripped.insert(rel_path.clone())
+                    && !seen_stripped.insert(rel_path.to_lowercase())
                 {
                     return Err(ArchiveError::DuplicateEntry);
                 }
@@ -420,7 +417,7 @@ pub fn extract_file(
                     continue;
                 };
                 if !options.limits.allow_duplicate_entries
-                    && !seen_stripped.insert(rel_path.clone())
+                    && !seen_stripped.insert(rel_path.to_lowercase())
                 {
                     return Err(ArchiveError::DuplicateEntry);
                 }
@@ -746,7 +743,23 @@ fn collect_source_tree(
     };
 
     let base_prefix = match &source.archive_path {
-        Some(custom) => custom.clone(),
+        Some(custom) => {
+            if meta.is_dir()
+                && custom.ends_with('/')
+                && !custom.starts_with('/')
+                && !custom.starts_with('\\')
+            {
+                let trimmed = custom.trim_end_matches('/');
+                if trimmed.is_empty() {
+                    return Err(ArchiveError::UnsafePath {
+                        reason: "archive directory prefix must not be empty".to_owned(),
+                    });
+                }
+                trimmed.to_owned()
+            } else {
+                custom.clone()
+            }
+        }
         None => match source.source_path.file_name().and_then(|s| s.to_str()) {
             Some(name) => name.to_owned(),
             None => {
@@ -826,7 +839,7 @@ fn walk_dir_recursive(
                 ),
             });
         }
-        if !options.limits.allow_duplicate_entries && !seen_paths.insert(norm_dir.clone()) {
+        if !options.limits.allow_duplicate_entries && !seen_paths.insert(norm_dir.to_lowercase()) {
             return Err(ArchiveError::DuplicateEntry);
         }
         collected.push(CollectedSource {
@@ -936,7 +949,7 @@ fn record_file_source(
             ),
         });
     }
-    if !options.limits.allow_duplicate_entries && !seen_paths.insert(norm_path.clone()) {
+    if !options.limits.allow_duplicate_entries && !seen_paths.insert(norm_path.to_lowercase()) {
         return Err(ArchiveError::DuplicateEntry);
     }
 
@@ -1054,7 +1067,7 @@ where
         ArchiveFormat::TarGz => {
             let counter = Rc::new(Cell::new(0));
             let counted = CompressedCounterReader::new(BufReader::new(file), Rc::clone(&counter));
-            let gz = MultiGzDecoder::new(counted);
+            let gz = BoundedMultiGzDecoder::new(counted);
             let mut stream = DecompressGuardReader::new_compressed(
                 Box::new(gz) as Box<dyn Read>,
                 counter,
@@ -1065,11 +1078,7 @@ where
         ArchiveFormat::TarZst => {
             let counter = Rc::new(Cell::new(0));
             let counted = CompressedCounterReader::new(BufReader::new(file), Rc::clone(&counter));
-            let dec = zstd::stream::read::Decoder::new(counted).map_err(|err| {
-                ArchiveError::InvalidArchive {
-                    reason: format!("failed to initialize zstd decoder: {err}"),
-                }
-            })?;
+            let dec = new_bounded_zstd_decoder(counted, limits)?;
             let mut stream = DecompressGuardReader::new_compressed(
                 Box::new(dec) as Box<dyn Read>,
                 counter,
@@ -1078,6 +1087,198 @@ where
             read_tar_stream(&mut stream, limits, |meta, payload| on_entry(meta, payload))
         }
         ArchiveFormat::Zip => unreachable!("visit_tar_file called for Zip"),
+    }
+}
+
+const MAX_GZIP_HEADER_BYTES: usize = 64 * 1024;
+
+const MAX_ZSTD_WINDOW_LOG: u32 = 23;
+
+fn new_bounded_zstd_decoder<R: Read>(
+    reader: R,
+    _limits: &ArchiveLimits,
+) -> Result<zstd::stream::read::Decoder<'static, BufReader<R>>, ArchiveError> {
+    let mut dec =
+        zstd::stream::read::Decoder::new(reader).map_err(|err| ArchiveError::InvalidArchive {
+            reason: format!("failed to initialize zstd decoder: {err}"),
+        })?;
+    dec.window_log_max(MAX_ZSTD_WINDOW_LOG)
+        .map_err(|err| ArchiveError::InvalidArchive {
+            reason: format!("failed to configure zstd window_log_max: {err}"),
+        })?;
+    Ok(dec)
+}
+
+enum GzState<R: Read> {
+    Header(BufReader<R>),
+    Body(DeflateDecoder<BufReader<R>>, Crc, u32),
+    Eof,
+    Poisoned,
+}
+
+/// Multi-member RFC 1952 gzip decoder that bounds header metadata (`FEXTRA`,
+/// `FNAME`, `FCOMMENT`) to `MAX_GZIP_HEADER_BYTES` before reading member payloads.
+struct BoundedMultiGzDecoder<R: Read> {
+    state: GzState<R>,
+}
+
+impl<R: Read> BoundedMultiGzDecoder<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            state: GzState::Header(BufReader::new(inner)),
+        }
+    }
+}
+
+fn read_one_byte<R: Read>(r: &mut R) -> io::Result<Option<u8>> {
+    let mut b = [0u8; 1];
+    loop {
+        match r.read(&mut b) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return Ok(Some(b[0])),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn read_bounded_gzip_header<R: Read>(r: &mut R) -> io::Result<bool> {
+    let Some(first) = read_one_byte(r)? else {
+        return Ok(false);
+    };
+    let mut hdr = [0u8; 10];
+    hdr[0] = first;
+    r.read_exact(&mut hdr[1..])?;
+    if hdr[0] != 0x1f || hdr[1] != 0x8b || hdr[2] != 8 || (hdr[3] & 0xe0) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid gzip header",
+        ));
+    }
+
+    let flg = hdr[3];
+    let mut header_crc = Crc::new();
+    header_crc.update(&hdr);
+    let mut header_bytes: usize = 10;
+
+    if (flg & 0x04) != 0 {
+        let mut xlen_buf = [0u8; 2];
+        r.read_exact(&mut xlen_buf)?;
+        header_crc.update(&xlen_buf);
+        let xlen = usize::from(u16::from_le_bytes(xlen_buf));
+        header_bytes = header_bytes
+            .checked_add(2 + xlen)
+            .filter(|&n| n <= MAX_GZIP_HEADER_BYTES)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "gzip extra header exceeds 64 KiB limit",
+                )
+            })?;
+        let mut extra = vec![0u8; xlen];
+        r.read_exact(&mut extra)?;
+        header_crc.update(&extra);
+    }
+
+    for flag_bit in [0x08u8, 0x10u8] {
+        if (flg & flag_bit) != 0 {
+            loop {
+                header_bytes = header_bytes.saturating_add(1);
+                if header_bytes > MAX_GZIP_HEADER_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "gzip header metadata exceeds 64 KiB limit",
+                    ));
+                }
+                let Some(byte) = read_one_byte(r)? else {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                };
+                header_crc.update(&[byte]);
+                if byte == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    if (flg & 0x02) != 0 {
+        let mut fhcrc_buf = [0u8; 2];
+        r.read_exact(&mut fhcrc_buf)?;
+        let stored = u16::from_le_bytes(fhcrc_buf);
+        let computed = (header_crc.sum() & 0xffff) as u16;
+        if stored != computed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt gzip header CRC",
+            ));
+        }
+    }
+
+    Ok(true)
+}
+
+impl<R: Read> Read for BoundedMultiGzDecoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let state = std::mem::replace(&mut self.state, GzState::Poisoned);
+            match state {
+                GzState::Header(mut reader) => match read_bounded_gzip_header(&mut reader) {
+                    Ok(true) => {
+                        self.state = GzState::Body(DeflateDecoder::new(reader), Crc::new(), 0);
+                    }
+                    Ok(false) => {
+                        self.state = GzState::Eof;
+                        return Ok(0);
+                    }
+                    Err(err) => {
+                        self.state = GzState::Eof;
+                        return Err(err);
+                    }
+                },
+                GzState::Body(mut decoder, mut crc, mut isize) => match decoder.read(buf) {
+                    Ok(0) => {
+                        let mut reader = decoder.into_inner();
+                        let mut trailer = [0u8; 8];
+                        if let Err(err) = reader.read_exact(&mut trailer) {
+                            self.state = GzState::Eof;
+                            return Err(err);
+                        }
+                        let expected_crc =
+                            u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+                        let expected_isize =
+                            u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+                        if crc.sum() != expected_crc || isize != expected_isize {
+                            self.state = GzState::Eof;
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "corrupt gzip trailer",
+                            ));
+                        }
+                        self.state = GzState::Header(reader);
+                    }
+                    Ok(n) => {
+                        crc.update(&buf[..n]);
+                        isize = isize.wrapping_add(n as u32);
+                        self.state = GzState::Body(decoder, crc, isize);
+                        return Ok(n);
+                    }
+                    Err(err) => {
+                        self.state = GzState::Eof;
+                        return Err(err);
+                    }
+                },
+                GzState::Eof => {
+                    self.state = GzState::Eof;
+                    return Ok(0);
+                }
+                GzState::Poisoned => {
+                    return Err(io::Error::other("gzip decoder in invalid state"));
+                }
+            }
+        }
     }
 }
 

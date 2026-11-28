@@ -3,10 +3,9 @@
 //! The JavaScript modules assert on their own and throw on failure, so a test
 //! is one module plus the Rust call that runs it.
 //!
-//! These tests cover only `platform` and `arch`, the two values this slice
-//! implements. `version`, `codename`, `variant`, user, keyring, and scheduler
-//! surfaces are deliberately absent; the module reads no environment variable
-//! or operating-system file, and vaeljs installs no `os` global.
+//! These tests cover `platform`, `arch`, and `release()` (`vael:os` v2).
+//! `vael:os` installs no `os` global; `vael:os/dirs` is covered separately in
+//! `vaeljs-core/tests/os_dirs.rs`.
 
 use std::fs;
 

@@ -22,15 +22,21 @@ pub const HARD_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Default maximum decompression ratio (`100`x) enforced above the 1 MiB floor.
 pub const DEFAULT_MAX_COMPRESSION_RATIO: u32 = 100;
+/// Hard ceiling for [`ArchiveLimits::max_compression_ratio`] (`10_000`x).
+pub const HARD_MAX_COMPRESSION_RATIO: u32 = 10_000;
 
 /// Minimum decompressed output (`1 MiB`) before compression-ratio bomb checks trigger.
 pub const COMPRESSION_RATIO_CHECK_FLOOR_BYTES: u64 = 1024 * 1024;
 
 /// Default maximum entry path length in bytes (`1024`).
 pub const DEFAULT_MAX_PATH_LEN: usize = 1024;
+/// Hard ceiling for [`ArchiveLimits::max_path_len`] (`4096`).
+pub const HARD_MAX_PATH_LEN: usize = 4096;
 
 /// Default maximum directory nesting depth (`64`).
 pub const DEFAULT_MAX_DEPTH: usize = 64;
+/// Hard ceiling for [`ArchiveLimits::max_depth`] (`128`).
+pub const HARD_MAX_DEPTH: usize = 128;
 
 /// Streaming chunk size (`64 KiB`) used for bounded reads and decompression.
 pub(crate) const STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -88,19 +94,23 @@ impl ArchiveLimits {
                 ),
             });
         }
-        if self.max_compression_ratio == 0 {
+        if self.max_compression_ratio == 0
+            || self.max_compression_ratio > HARD_MAX_COMPRESSION_RATIO
+        {
             return Err(ArchiveError::LimitExceeded {
-                reason: "max_compression_ratio must be at least 1".to_owned(),
+                reason: format!(
+                    "max_compression_ratio must be in 1..={HARD_MAX_COMPRESSION_RATIO}"
+                ),
             });
         }
-        if self.max_path_len == 0 {
+        if self.max_path_len == 0 || self.max_path_len > HARD_MAX_PATH_LEN {
             return Err(ArchiveError::LimitExceeded {
-                reason: "max_path_len must be at least 1".to_owned(),
+                reason: format!("max_path_len must be in 1..={HARD_MAX_PATH_LEN}"),
             });
         }
-        if self.max_depth == 0 {
+        if self.max_depth == 0 || self.max_depth > HARD_MAX_DEPTH {
             return Err(ArchiveError::LimitExceeded {
-                reason: "max_depth must be at least 1".to_owned(),
+                reason: format!("max_depth must be in 1..={HARD_MAX_DEPTH}"),
             });
         }
         Ok(())

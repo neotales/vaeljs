@@ -12,7 +12,9 @@ use rquickjs::{
 };
 use vaeljs_fs_core::acl::{self, AclEntry, AclError, AclInfo, AclScheme, ModeInfo, SetAclOptions};
 
-use crate::native::{freeze_native, own_array_element, parse_options, with_uint8_array_bytes};
+use crate::native::{
+    freeze_native, own_array_element, parse_options, set_null_proto, with_uint8_array_bytes,
+};
 
 /// Canonical module specifier for `vael:fs/acl`.
 pub(super) const SPECIFIER: &str = acl::SPECIFIER;
@@ -32,18 +34,7 @@ pub(super) const EXPORTS: &[&str] = &[
 ];
 
 const FACTORY_SOURCE: &str = include_str!("fs_acl.js");
-
-fn set_null_proto<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> Result<()> {
-    let rc = unsafe { qjs::JS_SetPrototype(ctx.as_raw().as_ptr(), obj.as_raw(), qjs::JS_NULL) };
-    if rc < 0 {
-        return Err(if ctx.has_exception() {
-            rquickjs::Error::Exception
-        } else {
-            rquickjs::Error::Unknown
-        });
-    }
-    Ok(())
-}
+const MAX_ACL_ENTRIES: usize = 4096;
 
 fn define_prop<'js>(
     object: &Object<'js>,
@@ -393,6 +384,7 @@ fn opt_u32_to_js<'js>(ctx: &Ctx<'js>, val: Option<u32>) -> Value<'js> {
 
 fn mode_info_to_js<'js>(ctx: &Ctx<'js>, info: ModeInfo) -> Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
+    set_null_proto(ctx, &obj)?;
     define_prop(&obj, "mode", f64::from(info.mode))?;
     define_prop(&obj, "permissions", f64::from(info.permissions))?;
     define_prop(&obj, "owner", opt_u32_to_js(ctx, info.owner))?;
@@ -404,6 +396,7 @@ fn mode_info_to_js<'js>(ctx: &Ctx<'js>, info: ModeInfo) -> Result<Object<'js>> {
 
 fn acl_entry_to_js<'js>(ctx: &Ctx<'js>, entry: AclEntry) -> Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
+    set_null_proto(ctx, &obj)?;
     define_prop(&obj, "principal", entry.principal.as_str())?;
     define_prop(&obj, "allow", entry.allow)?;
     define_prop(&obj, "read", entry.read)?;
@@ -416,6 +409,7 @@ fn acl_entry_to_js<'js>(ctx: &Ctx<'js>, entry: AclEntry) -> Result<Object<'js>> 
 
 fn acl_info_to_js<'js>(ctx: &Ctx<'js>, info: AclInfo) -> Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
+    set_null_proto(ctx, &obj)?;
     define_prop(&obj, "scheme", info.scheme.as_str())?;
     define_prop(&obj, "mode", opt_u32_to_js(ctx, info.mode))?;
     let entries = Array::new(ctx.clone())?;
@@ -429,6 +423,7 @@ fn acl_info_to_js<'js>(ctx: &Ctx<'js>, info: AclInfo) -> Result<Object<'js>> {
                 .configurable(),
         )?;
     }
+    freeze_native(ctx, entries.as_object())?;
     define_prop(&obj, "entries", entries)?;
     freeze_native(ctx, &obj)?;
     Ok(obj)
@@ -443,6 +438,7 @@ fn host_capabilities<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Objec
     }
     let caps = acl::capabilities();
     let obj = Object::new(ctx.clone())?;
+    set_null_proto(&ctx, &obj)?;
     define_prop(&obj, "platform", caps.platform)?;
     define_prop(&obj, "posixMode", caps.posix_mode)?;
     define_prop(&obj, "posixAcl", caps.posix_acl)?;
@@ -534,6 +530,13 @@ fn host_set_acl_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Objec
     let arr = arr_val
         .as_array()
         .ok_or_else(|| Exception::throw_type(&ctx, "entries must be an array"))?;
+
+    if arr.len() > MAX_ACL_ENTRIES {
+        return err_result(
+            &ctx,
+            &AclError::limit_exceeded("ACL entry count exceeds 4096 limit"),
+        );
+    }
 
     let mut entries = Vec::with_capacity(arr.len());
     for i in 0..arr.len() as u32 {
