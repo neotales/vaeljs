@@ -96,8 +96,50 @@ pub struct CopyOptions {
     pub overwrite: bool,
 }
 
-/// Snapshot metadata returned by [`crate::stat`] and [`crate::lstat`].
+/// Target kind hint for [`crate::symlink`] (used on Windows; ignored on Unix).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SymlinkKind {
+    /// Symlink targeting a file.
+    #[default]
+    File,
+    /// Symlink targeting a directory.
+    Dir,
+    /// Directory junction / directory symlink on Windows.
+    Junction,
+}
+
+/// Options controlling recursive copy via [`crate::cp`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CpOptions {
+    /// Copy directories recursively (default: `false`).
+    pub recursive: bool,
+    /// Overwrite existing non-directory targets (default: `true`).
+    pub force: bool,
+    /// When `force` is `false` and the destination exists, fail with
+    /// [`crate::FsErrorCode::AlreadyExists`] (default: `false`).
+    pub error_on_exist: bool,
+    /// Dereference symbolic links in `src` rather than copying links themselves
+    /// (default: `false`).
+    pub dereference: bool,
+    /// Preserve relative symlink target strings verbatim rather than resolving
+    /// them against `src`'s parent directory (default: `false`).
+    pub verbatim_symlinks: bool,
+}
+
+impl Default for CpOptions {
+    fn default() -> Self {
+        Self {
+            recursive: false,
+            force: true,
+            error_on_exist: false,
+            dereference: false,
+            verbatim_symlinks: false,
+        }
+    }
+}
+
+/// Snapshot metadata returned by [`crate::stat`], [`crate::lstat`], and [`crate::FdTable::fstat`].
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FileInfo {
     /// Whether the entry is a regular file.
     pub is_file: bool,
@@ -112,7 +154,26 @@ pub struct FileInfo {
     pub modified_ms: Option<i64>,
     /// Whether the entry's permissions mark it as read-only.
     pub readonly: bool,
+    /// POSIX mode bits (`st_mode` on Unix, synthesized mode bits on Windows).
+    pub mode: u32,
+    /// Last access time in milliseconds since the Unix epoch, if available.
+    pub atime_ms: Option<f64>,
+    /// Last metadata/status change time in milliseconds since the Unix epoch, if available.
+    pub ctime_ms: Option<f64>,
+    /// Creation/birth time in milliseconds since the Unix epoch, if available.
+    pub birthtime_ms: Option<f64>,
+    /// Whether the entry is a FIFO (named pipe).
+    pub is_fifo: bool,
+    /// Whether the entry is a Unix domain socket.
+    pub is_socket: bool,
+    /// Whether the entry is a block device.
+    pub is_block_device: bool,
+    /// Whether the entry is a character device.
+    pub is_char_device: bool,
 }
+
+/// Type alias for [`FileInfo`] for `node:fs` stat/fstat callers.
+pub type FsStat = FileInfo;
 
 /// Snapshot directory entry returned in sorted order by [`crate::read_dir`].
 #[derive(Clone, Debug, Eq, PartialEq)]

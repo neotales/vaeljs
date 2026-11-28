@@ -17,11 +17,15 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 
+use aes_gcm::Aes128Gcm;
 use aes_gcm::Aes256Gcm;
+use aes_gcm::AesGcm;
 use aes_gcm::Nonce;
 use aes_gcm::Tag;
 use aes_gcm::aead::AeadInPlace;
 use aes_gcm::aead::KeyInit as AeadKeyInit;
+use aes_gcm::aes::Aes192 as GcmAes192;
+use aes_gcm::aes::cipher::consts::U12;
 use cbc::cipher::BlockModeDecrypt;
 use cbc::cipher::BlockModeEncrypt;
 use cbc::cipher::KeyIvInit;
@@ -46,6 +50,334 @@ pub const MAX_CIPHER_AAD_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_OPEN_CIPHERS: usize = 64;
 /// Largest combined buffered input and associated data across open objects.
 pub const MAX_OPEN_CIPHER_BYTES: usize = 64 * 1024 * 1024;
+
+type Aes192Gcm = AesGcm<GcmAes192, U12>;
+
+/// Supported general symmetric cipher algorithms for [`cipher_encrypt`] and
+/// [`cipher_decrypt`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum SymmetricAlgorithm {
+    /// AES-128 in GCM mode (16-byte key, 12-byte IV, 16-byte tag).
+    Aes128Gcm,
+    /// AES-192 in GCM mode (24-byte key, 12-byte IV, 16-byte tag).
+    Aes192Gcm,
+    /// AES-256 in GCM mode (32-byte key, 12-byte IV, 16-byte tag).
+    Aes256Gcm,
+    /// AES-128 in CBC mode (16-byte key, 16-byte IV).
+    Aes128Cbc,
+    /// AES-192 in CBC mode (24-byte key, 16-byte IV).
+    Aes192Cbc,
+    /// AES-256 in CBC mode (32-byte key, 16-byte IV).
+    Aes256Cbc,
+}
+
+impl SymmetricAlgorithm {
+    /// Parses a symmetric algorithm name case-insensitively.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("aes-128-gcm") {
+            Some(Self::Aes128Gcm)
+        } else if name.eq_ignore_ascii_case("aes-192-gcm") {
+            Some(Self::Aes192Gcm)
+        } else if name.eq_ignore_ascii_case("aes-256-gcm") {
+            Some(Self::Aes256Gcm)
+        } else if name.eq_ignore_ascii_case("aes-128-cbc") {
+            Some(Self::Aes128Cbc)
+        } else if name.eq_ignore_ascii_case("aes-192-cbc") {
+            Some(Self::Aes192Cbc)
+        } else if name.eq_ignore_ascii_case("aes-256-cbc") {
+            Some(Self::Aes256Cbc)
+        } else {
+            None
+        }
+    }
+
+    /// Required key length in bytes.
+    #[must_use]
+    pub const fn key_len(self) -> usize {
+        match self {
+            Self::Aes128Gcm | Self::Aes128Cbc => 16,
+            Self::Aes192Gcm | Self::Aes192Cbc => 24,
+            Self::Aes256Gcm | Self::Aes256Cbc => 32,
+        }
+    }
+
+    /// Required IV or nonce length in bytes.
+    #[must_use]
+    pub const fn iv_len(self) -> usize {
+        match self {
+            Self::Aes128Gcm | Self::Aes192Gcm | Self::Aes256Gcm => GCM_IV_LEN,
+            Self::Aes128Cbc | Self::Aes192Cbc | Self::Aes256Cbc => CBC_IV_LEN,
+        }
+    }
+
+    /// Returns `true` when this algorithm is AEAD AES-GCM.
+    #[must_use]
+    pub const fn is_gcm(self) -> bool {
+        matches!(self, Self::Aes128Gcm | Self::Aes192Gcm | Self::Aes256Gcm)
+    }
+}
+
+/// Output of [`cipher_encrypt`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CipherEncryptResult {
+    /// Encrypted ciphertext bytes.
+    pub ciphertext: Vec<u8>,
+    /// 16-byte authentication tag when using GCM; `None` for CBC.
+    pub tag: Option<[u8; TAG_LEN]>,
+}
+
+fn cbc_encrypt_with<C>(
+    key: &[u8],
+    iv: &[u8],
+    padding: bool,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CipherError>
+where
+    C: cbc::cipher::BlockCipherEncrypt + cbc::cipher::KeyInit,
+{
+    let key_copy = Zeroizing::new(key.to_vec());
+    let cipher = cbc::Encryptor::<C>::new_from_slices(&key_copy, iv)
+        .map_err(|_| CipherError::new(CipherErrorCode::Key))?;
+    if !padding && !plaintext.len().is_multiple_of(CBC_IV_LEN) {
+        return Err(CipherError::new(CipherErrorCode::Padding));
+    }
+    let output_len = if padding {
+        ((plaintext.len() / CBC_IV_LEN) + 1)
+            .checked_mul(CBC_IV_LEN)
+            .ok_or_else(|| CipherError::new(CipherErrorCode::Limit))?
+    } else {
+        plaintext.len()
+    };
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(output_len)
+        .map_err(|_| CipherError::new(CipherErrorCode::Limit))?;
+    output.resize(output_len, 0);
+    let produced = if padding {
+        cipher.encrypt_padded_b2b::<Pkcs7>(plaintext, &mut output)
+    } else {
+        cipher.encrypt_padded_b2b::<NoPadding>(plaintext, &mut output)
+    }
+    .map_err(|_| CipherError::new(CipherErrorCode::Padding))?;
+    let length = produced.len();
+    output.truncate(length);
+    Ok(output)
+}
+
+fn cbc_decrypt_with<C>(
+    key: &[u8],
+    iv: &[u8],
+    padding: bool,
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, CipherError>
+where
+    C: cbc::cipher::BlockCipherDecrypt + cbc::cipher::KeyInit,
+{
+    if !ciphertext.len().is_multiple_of(CBC_IV_LEN) {
+        return Err(CipherError::new(CipherErrorCode::Padding));
+    }
+    if ciphertext.is_empty() {
+        return if padding {
+            Err(CipherError::new(CipherErrorCode::Padding))
+        } else {
+            Ok(Vec::new())
+        };
+    }
+    let key_copy = Zeroizing::new(key.to_vec());
+    let cipher = cbc::Decryptor::<C>::new_from_slices(&key_copy, iv)
+        .map_err(|_| CipherError::new(CipherErrorCode::Key))?;
+    let mut output = Zeroizing::new(Vec::new());
+    output
+        .try_reserve_exact(ciphertext.len())
+        .map_err(|_| CipherError::new(CipherErrorCode::Limit))?;
+    output.resize(ciphertext.len(), 0);
+    let produced = if padding {
+        cipher.decrypt_padded_b2b::<Pkcs7>(ciphertext, &mut output)
+    } else {
+        cipher.decrypt_padded_b2b::<NoPadding>(ciphertext, &mut output)
+    }
+    .map_err(|_| CipherError::new(CipherErrorCode::Padding))?;
+    let length = produced.len();
+    output.truncate(length);
+    Ok(std::mem::take(&mut *output))
+}
+
+fn gcm_encrypt_with<A>(
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<CipherEncryptResult, CipherError>
+where
+    A: AeadInPlace + AeadKeyInit,
+{
+    let key_copy = Zeroizing::new(key.to_vec());
+    let cipher =
+        A::new_from_slice(&key_copy).map_err(|_| CipherError::new(CipherErrorCode::Key))?;
+    let mut buffer = Zeroizing::new(Vec::new());
+    buffer
+        .try_reserve_exact(plaintext.len())
+        .map_err(|_| CipherError::new(CipherErrorCode::Limit))?;
+    buffer.extend_from_slice(plaintext);
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(nonce), aad, &mut buffer)
+        .map_err(|_| CipherError::new(CipherErrorCode::Limit))?;
+    let mut tag_bytes = [0u8; TAG_LEN];
+    tag_bytes.copy_from_slice(tag.as_slice());
+    Ok(CipherEncryptResult {
+        ciphertext: std::mem::take(&mut *buffer),
+        tag: Some(tag_bytes),
+    })
+}
+
+fn gcm_decrypt_with<A>(
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    tag: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, CipherError>
+where
+    A: AeadInPlace + AeadKeyInit,
+{
+    let key_copy = Zeroizing::new(key.to_vec());
+    let cipher =
+        A::new_from_slice(&key_copy).map_err(|_| CipherError::new(CipherErrorCode::Key))?;
+    let mut buffer = Zeroizing::new(Vec::new());
+    buffer
+        .try_reserve_exact(ciphertext.len())
+        .map_err(|_| CipherError::new(CipherErrorCode::Limit))?;
+    buffer.extend_from_slice(ciphertext);
+    cipher
+        .decrypt_in_place_detached(
+            Nonce::from_slice(nonce),
+            aad,
+            &mut buffer,
+            Tag::from_slice(tag),
+        )
+        .map_err(|_| CipherError::new(CipherErrorCode::Authentication))?;
+    Ok(std::mem::take(&mut *buffer))
+}
+
+/// One-shot bounded symmetric encryption for AES-128/192/256 GCM and CBC.
+///
+/// Validates exact `key` and `iv` lengths, enforces [`MAX_CIPHER_INPUT_BYTES`]
+/// and [`MAX_CIPHER_AAD_BYTES`], rejects `aad` on CBC ciphers, and zeroizes
+/// internal key and plaintext buffers.
+pub fn cipher_encrypt(
+    algorithm: SymmetricAlgorithm,
+    key: &[u8],
+    iv: &[u8],
+    aad: Option<&[u8]>,
+    padding: bool,
+    plaintext: &[u8],
+) -> Result<CipherEncryptResult, CipherError> {
+    if key.len() != algorithm.key_len() {
+        return Err(CipherError::new(CipherErrorCode::Key));
+    }
+    if iv.len() != algorithm.iv_len() {
+        return Err(CipherError::new(CipherErrorCode::Iv));
+    }
+    if plaintext.len() > MAX_CIPHER_INPUT_BYTES {
+        return Err(CipherError::new(CipherErrorCode::Limit));
+    }
+    if !algorithm.is_gcm() && aad.is_some() {
+        return Err(CipherError::new(CipherErrorCode::Unsupported));
+    }
+    let aad_bytes = aad.unwrap_or(&[]);
+    if aad_bytes.len() > MAX_CIPHER_AAD_BYTES {
+        return Err(CipherError::new(CipherErrorCode::Limit));
+    }
+
+    match algorithm {
+        SymmetricAlgorithm::Aes128Gcm => {
+            gcm_encrypt_with::<Aes128Gcm>(key, iv, aad_bytes, plaintext)
+        }
+        SymmetricAlgorithm::Aes192Gcm => {
+            gcm_encrypt_with::<Aes192Gcm>(key, iv, aad_bytes, plaintext)
+        }
+        SymmetricAlgorithm::Aes256Gcm => {
+            gcm_encrypt_with::<Aes256Gcm>(key, iv, aad_bytes, plaintext)
+        }
+        SymmetricAlgorithm::Aes128Cbc => Ok(CipherEncryptResult {
+            ciphertext: cbc_encrypt_with::<aes::Aes128>(key, iv, padding, plaintext)?,
+            tag: None,
+        }),
+        SymmetricAlgorithm::Aes192Cbc => Ok(CipherEncryptResult {
+            ciphertext: cbc_encrypt_with::<aes::Aes192>(key, iv, padding, plaintext)?,
+            tag: None,
+        }),
+        SymmetricAlgorithm::Aes256Cbc => Ok(CipherEncryptResult {
+            ciphertext: cbc_encrypt_with::<aes::Aes256>(key, iv, padding, plaintext)?,
+            tag: None,
+        }),
+    }
+}
+
+/// One-shot bounded symmetric decryption for AES-128/192/256 GCM and CBC.
+///
+/// Validates exact `key`, `iv`, and GCM `tag` lengths, enforces
+/// [`MAX_CIPHER_INPUT_BYTES`] and [`MAX_CIPHER_AAD_BYTES`], rejects `aad` or
+/// `tag` on CBC ciphers, and zeroizes internal key and plaintext buffers.
+pub fn cipher_decrypt(
+    algorithm: SymmetricAlgorithm,
+    key: &[u8],
+    iv: &[u8],
+    aad: Option<&[u8]>,
+    tag: Option<&[u8]>,
+    padding: bool,
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, CipherError> {
+    if key.len() != algorithm.key_len() {
+        return Err(CipherError::new(CipherErrorCode::Key));
+    }
+    if iv.len() != algorithm.iv_len() {
+        return Err(CipherError::new(CipherErrorCode::Iv));
+    }
+    if ciphertext.len() > MAX_CIPHER_INPUT_BYTES {
+        return Err(CipherError::new(CipherErrorCode::Limit));
+    }
+
+    if algorithm.is_gcm() {
+        let aad_bytes = aad.unwrap_or(&[]);
+        if aad_bytes.len() > MAX_CIPHER_AAD_BYTES {
+            return Err(CipherError::new(CipherErrorCode::Limit));
+        }
+        let tag_bytes = tag.ok_or_else(|| CipherError::new(CipherErrorCode::MissingTag))?;
+        if tag_bytes.len() != TAG_LEN {
+            return Err(CipherError::new(CipherErrorCode::Tag));
+        }
+        match algorithm {
+            SymmetricAlgorithm::Aes128Gcm => {
+                gcm_decrypt_with::<Aes128Gcm>(key, iv, aad_bytes, tag_bytes, ciphertext)
+            }
+            SymmetricAlgorithm::Aes192Gcm => {
+                gcm_decrypt_with::<Aes192Gcm>(key, iv, aad_bytes, tag_bytes, ciphertext)
+            }
+            SymmetricAlgorithm::Aes256Gcm => {
+                gcm_decrypt_with::<Aes256Gcm>(key, iv, aad_bytes, tag_bytes, ciphertext)
+            }
+            _ => unreachable!(),
+        }
+    } else {
+        if aad.is_some() || tag.is_some() {
+            return Err(CipherError::new(CipherErrorCode::Unsupported));
+        }
+        match algorithm {
+            SymmetricAlgorithm::Aes128Cbc => {
+                cbc_decrypt_with::<aes::Aes128>(key, iv, padding, ciphertext)
+            }
+            SymmetricAlgorithm::Aes192Cbc => {
+                cbc_decrypt_with::<aes::Aes192>(key, iv, padding, ciphertext)
+            }
+            SymmetricAlgorithm::Aes256Cbc => {
+                cbc_decrypt_with::<aes::Aes256>(key, iv, padding, ciphertext)
+            }
+            _ => unreachable!(),
+        }
+    }
+}
 
 /// Supported stateful cipher algorithms.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -1942,5 +2274,145 @@ mod tests {
         assert!(dec_dbg.contains("[REDACTED]"));
         assert!(!enc_dbg.contains("171"));
         assert!(!dec_dbg.contains("171"));
+    }
+
+    #[test]
+    fn symmetric_cipher_encrypt_decrypt_matches_nist_vectors() {
+        // NIST SP 800-38A CBC vectors (NoPadding single block)
+        let cbc_iv = decode_hex("000102030405060708090a0b0c0d0e0f");
+        let cbc_pt = decode_hex("6bc1bee22e409f96e93d7e117393172a");
+        for (name, key_hex, expected_ct_hex) in [
+            (
+                "aes-128-cbc",
+                "2b7e151628aed2a6abf7158809cf4f3c",
+                "7649abac8119b246cee98e9b12e9197d",
+            ),
+            (
+                "aes-192-cbc",
+                "8e73b0f7da0e6452c810f32b809079e562f8ead2522c6b7b",
+                "4f021db243bc633d7178183a9fa071e8",
+            ),
+            (
+                "aes-256-cbc",
+                "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4",
+                "f58c4c04d6e5f1ba779eabfb5f7bfbd6",
+            ),
+        ] {
+            let alg = SymmetricAlgorithm::parse(name).unwrap();
+            let key = decode_hex(key_hex);
+            let res = cipher_encrypt(alg, &key, &cbc_iv, None, false, &cbc_pt).unwrap();
+            assert_eq!(res.ciphertext, decode_hex(expected_ct_hex));
+            assert_eq!(res.tag, None);
+            let dec =
+                cipher_decrypt(alg, &key, &cbc_iv, None, None, false, &res.ciphertext).unwrap();
+            assert_eq!(dec, cbc_pt);
+
+            // PKCS#7 round-trip
+            let padded =
+                cipher_encrypt(alg, &key, &cbc_iv, None, true, b"hello node:crypto").unwrap();
+            assert_eq!(
+                cipher_decrypt(alg, &key, &cbc_iv, None, None, true, &padded.ciphertext).unwrap(),
+                b"hello node:crypto"
+            );
+        }
+
+        // NIST SP 800-38D GCM vectors (128, 192, 256)
+        let gcm_cases = [
+            (
+                "aes-128-gcm",
+                "feffe9928665731c6d6a8f9467308308",
+                "cafebabefacedbaddecaf888",
+                "feedfacedeadbeeffeedfacedeadbeefabaddad2",
+                "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+                "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091",
+                "5bc94fbc3221a5db94fae95ae7121a47",
+            ),
+            (
+                "aes-192-gcm",
+                "000000000000000000000000000000000000000000000000",
+                "000000000000000000000000",
+                "",
+                "00000000000000000000000000000000",
+                "98e7247c07f0fe411c267e4384b0f600",
+                "2ff58d80033927ab8ef4d4587514f0fb",
+            ),
+            (
+                "aes-256-gcm",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "000000000000000000000000",
+                "",
+                "00000000000000000000000000000000",
+                "cea7403d4d606b6e074ec5d3baf39d18",
+                "d0d1c8a799996bf0265b98b5d48ab919",
+            ),
+        ];
+        for (name, key_h, iv_h, aad_h, pt_h, ct_h, tag_h) in gcm_cases {
+            let alg = SymmetricAlgorithm::parse(name).unwrap();
+            let key = decode_hex(key_h);
+            let iv = decode_hex(iv_h);
+            let aad = decode_hex(aad_h);
+            let pt = decode_hex(pt_h);
+            let res = cipher_encrypt(alg, &key, &iv, Some(&aad), true, &pt).unwrap();
+            assert_eq!(res.ciphertext, decode_hex(ct_h));
+            assert_eq!(res.tag.unwrap().to_vec(), decode_hex(tag_h));
+
+            let dec = cipher_decrypt(
+                alg,
+                &key,
+                &iv,
+                Some(&aad),
+                res.tag.as_ref().map(|t| t.as_slice()),
+                true,
+                &res.ciphertext,
+            )
+            .unwrap();
+            assert_eq!(dec, pt);
+
+            // Tampered tag must fail with Authentication.
+            let mut bad_tag = res.tag.unwrap();
+            bad_tag[0] ^= 0xff;
+            assert_eq!(
+                cipher_decrypt(
+                    alg,
+                    &key,
+                    &iv,
+                    Some(&aad),
+                    Some(&bad_tag),
+                    true,
+                    &res.ciphertext
+                )
+                .unwrap_err()
+                .code(),
+                CipherErrorCode::Authentication
+            );
+        }
+
+        // Validation guards
+        assert_eq!(
+            cipher_encrypt(
+                SymmetricAlgorithm::Aes128Gcm,
+                &[0u8; 32],
+                &[0u8; 12],
+                None,
+                true,
+                b"hi"
+            )
+            .unwrap_err()
+            .code(),
+            CipherErrorCode::Key
+        );
+        assert_eq!(
+            cipher_encrypt(
+                SymmetricAlgorithm::Aes128Cbc,
+                &[0u8; 16],
+                &[0u8; 16],
+                Some(b"aad"),
+                true,
+                b"hi"
+            )
+            .unwrap_err()
+            .code(),
+            CipherErrorCode::Unsupported
+        );
     }
 }

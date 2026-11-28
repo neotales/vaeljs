@@ -3,6 +3,7 @@
 //! All operations avoid `unsafe` code and handle non-UTF-8 environment variables
 //! gracefully without panicking.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -147,6 +148,39 @@ pub fn hrtime_nanos() -> u128 {
     epoch.elapsed().as_nanos()
 }
 
+/// Returns the absolute pathname of the executable that started the current process,
+/// matching Node.js `process.execPath`.
+pub fn exec_path() -> Result<String, NodeCoreError> {
+    let exe =
+        std::env::current_exe().map_err(|err| map_io_error("get current executable path", err))?;
+    exe.into_os_string()
+        .into_string()
+        .map_err(|_| NodeCoreError::InvalidUtf8 {
+            reason: "current executable path is not valid UTF-8",
+        })
+}
+
+/// Writes all `bytes` to standard output and flushes the stream, returning the
+/// number of bytes written.
+pub fn write_stdout(bytes: &[u8]) -> Result<usize, NodeCoreError> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(bytes)
+        .and_then(|()| out.flush())
+        .map_err(|err| map_io_error("write to stdout", err))?;
+    Ok(bytes.len())
+}
+
+/// Writes all `bytes` to standard error and flushes the stream, returning the
+/// number of bytes written.
+pub fn write_stderr(bytes: &[u8]) -> Result<usize, NodeCoreError> {
+    let mut err_stream = std::io::stderr().lock();
+    err_stream
+        .write_all(bytes)
+        .and_then(|()| err_stream.flush())
+        .map_err(|err| map_io_error("write to stderr", err))?;
+    Ok(bytes.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,5 +212,13 @@ mod tests {
             chdir("bad\0dir").unwrap_err().code(),
             NodeCoreErrorCode::InvalidPath
         );
+    }
+
+    #[test]
+    fn exec_path_and_stdio_writers_succeed() {
+        let exe = exec_path().unwrap();
+        assert!(!exe.is_empty());
+        assert_eq!(write_stdout(b"").unwrap(), 0);
+        assert_eq!(write_stderr(b"").unwrap(), 0);
     }
 }

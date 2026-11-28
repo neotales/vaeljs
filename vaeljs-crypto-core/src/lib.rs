@@ -52,7 +52,9 @@ pub mod blake;
 pub mod cipher;
 pub mod envelope;
 pub mod hash;
+pub mod hkdf;
 pub mod password;
+pub mod scrypt;
 pub mod shamir;
 
 pub use blake::{
@@ -61,6 +63,7 @@ pub use blake::{
     DEFAULT_BLAKE3_OUTPUT_BYTES, MAX_BLAKE3_OUTPUT_BYTES, blake2b, blake2s, blake3_derive_key,
     blake3_hash, blake3_keyed,
 };
+pub use envelope::{MAX_RANDOM_INT_RANGE, random_int};
 pub use zeroize::Zeroizing;
 
 /// Test-only CSPRNG fault-injection hooks compiled only with `test-support`.
