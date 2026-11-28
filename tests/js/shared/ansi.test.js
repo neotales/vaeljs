@@ -533,3 +533,77 @@ test("stripAnsi, visibleWidth, truncate, wrap, detectColorLevel, and isColorEnab
     assert.strictEquals(typeof enabled, "boolean");
     assert.strictEquals(enabled, level > 0);
 });
+
+test("security & edge-case regressions: TOCTOU getters, sparse arrays, wrap SGR, truncate boundary, hyperlink ;, tab width", () => {
+    // 1. TOCTOU getter on RGB tuple in style() must be read once (not mutated between assertByte and formatting)
+    let calls = 0;
+    const toctouTuple = [10, 20, 30];
+    Object.defineProperty(toctouTuple, 0, {
+        get() {
+            calls++;
+            return calls === 1 ? 10 : "10;999;injected";
+        },
+        enumerable: true,
+        configurable: true,
+    });
+    const toctouStyled = style("ok", { fg: toctouTuple });
+    assert.strictEquals(calls, 1);
+    assert.ok(!toctouStyled.includes("injected"));
+
+    // 2. TOCTOU getter on options.fg / options.bg / options.ellipsis / options.hard
+    let fgCalls = 0;
+    const fgOpts = {};
+    Object.defineProperty(fgOpts, "fg", {
+        get() {
+            fgCalls++;
+            return fgCalls === 1 ? "red" : "blue";
+        },
+        enumerable: true,
+    });
+    assert.strictEquals(style("x", fgOpts), "\x1b[31mx\x1b[39m");
+    assert.strictEquals(fgCalls, 1);
+
+    let ellCalls = 0;
+    const ellOpts = {};
+    Object.defineProperty(ellOpts, "ellipsis", {
+        get() {
+            ellCalls++;
+            return ellCalls === 1 ? ".." : "!!";
+        },
+        enumerable: true,
+    });
+    assert.strictEquals(truncate("hello world", 7, ellOpts), "hello..");
+    assert.strictEquals(ellCalls, 1);
+
+    // 3. Sparse RGB tuple & Array.prototype pollution defense
+    const sparseTuple = [, 20, 30];
+    Array.prototype[0] = 10;
+    try {
+        assert.throws(() => style("x", { fg: sparseTuple }), TypeError);
+    } finally {
+        delete Array.prototype[0];
+    }
+
+    // 4. hyperlink strips ';' and ':' from id so params;URI cannot be split
+    const semiLink = hyperlink("Click", "https://example.com", "a;https://evil.com:8080");
+    assert.ok(!semiLink.includes("id=a;"));
+    assert.ok(semiLink.includes("id=ahttps//evil.com8080;https://example.com"));
+
+    // 5. truncate does not flush ANSI escape placed right at truncation boundary onto ellipsis
+    assert.strictEquals(truncate("a\x1b[31mbc", 2), "a…");
+    assert.strictEquals(truncate("\x1b[31mabc", 1), "…");
+
+    // 6. wrap preserves closing SGR when overflowing leading/trailing whitespace is discarded
+    const leadingWrapped = wrap("\x1b[31m   \x1b[39m", 2);
+    assert.strictEquals(leadingWrapped, "\x1b[31m\x1b[39m");
+
+    const trailingWrapped = wrap("\x1b[31mhi   \x1b[39m", 3);
+    assert.strictEquals(trailingWrapped, "\x1b[31mhi\x1b[39m");
+
+    const unclosedTrailing = wrap("\x1b[31mhi   ", 3);
+    assert.strictEquals(unclosedTrailing, "\x1b[31mhi\x1b[0m");
+
+    // 7. tab width is aligned (0) between visibleWidth and wrap
+    assert.strictEquals(visibleWidth("\t"), 0);
+    assert.strictEquals(wrap("a\tb", 2), "a\tb");
+});

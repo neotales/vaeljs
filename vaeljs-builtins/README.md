@@ -47,12 +47,13 @@ registers `vael:uuid`, `vael:uuid/v4`, and `vael:uuid/v7`; `slices` implies
 `chars`).
 
 * `vaeljs-core` enables `assert`, `console`, `os`, `path`, `test`, and `uuid`
-  unconditionally and `chars`, `slices`, and `strings` in its default feature
-  set. `vael-slices` implies `vael-chars` because `CharSlice` captures the native
-  `chars.toUpper` and `chars.toLower` functions.
-* `vaeljs-lite-core` enables `vael-assert`, `vael-chars`, `vael-console`, `vael-os`,
-  `vael-path`, `vael-slices`, `vael-strings`, `vael-test`, and `vael-uuid` from this
-  crate in its default feature set. `default-features = false` removes the
+  unconditionally and `ansi`, `chars`, `fmt`, `slices`, and `strings` in its
+  default feature set. `vael-slices` implies `vael-chars` because `CharSlice`
+  captures the native `chars.toUpper` and `chars.toLower` functions.
+* `vaeljs-lite-core` enables `vael-ansi`, `vael-assert`, `vael-chars`,
+  `vael-console`, `vael-fmt`, `vael-os`, `vael-path`, `vael-slices`,
+  `vael-strings`, `vael-test`, and `vael-uuid` from this crate in its default
+  feature set. `default-features = false` removes the
   `vaeljs-builtins` dependency (and transitive `getrandom`/`uuid`), the registry
   entries, the loader entries, and the introspection list entries.
 * `vaeljs-builtins` itself has no default module features. A build without a

@@ -115,7 +115,7 @@ declare module "vael:ansi" {
   export interface TruncateOptions {
     /**
      * Trailing indicator appended when text exceeds `maxWidth`.
-     * Defaults to `"..."` (or `"…"` depending on implementation).
+     * Defaults to `"…"`.
      *
      * @since 0.0.0-alpha.2
      */
@@ -753,9 +753,9 @@ declare module "vael:ansi" {
    * in a single builder call.
    *
    * @param text Input string to style.
-   * @param options SGR attribute flags and `fg`/`bg` colors.
-   * @returns Styled string.
-   * @throws {TypeError} when `text` is not a string or `options` is not an object.
+   * @param options Optional SGR attribute flags and `fg`/`bg` colors.
+   * @returns Styled string (or `text` unchanged when `options` is `undefined`).
+   * @throws {TypeError} when `text` is not a string or `options` is provided and not an object.
    * @throws {RangeError} when a color specification in `options` is invalid.
    * @example
    * ```ts
@@ -765,7 +765,7 @@ declare module "vael:ansi" {
    * ```
    * @since 0.0.0-alpha.2
    */
-  export function style(text: string, options: StyleOptions): string;
+  export function style(text: string, options?: StyleOptions): string;
 
   /**
    * Move the cursor up by `n` rows (`\x1b[<n>A`).

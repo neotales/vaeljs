@@ -162,7 +162,7 @@ declare module "vael:fmt" {
    * Concatenate `args` with no separator and write them directly to stdout
    * without a trailing newline.
    *
-   * @param args Strings to concatenate and write to stdout.
+   * @param args Values converted via `String(...)`, concatenated, and written to stdout.
    * @example
    * ```ts
    * import { print } from "vael:fmt";
@@ -171,13 +171,13 @@ declare module "vael:fmt" {
    * ```
    * @since 0.0.0-alpha.2
    */
-  export function print(...args: string[]): void;
+  export function print(...args: unknown[]): void;
 
   /**
-   * Write `args` separated by single spaces to stdout, followed by a platform
-   * newline (`\n` on POSIX, `\r\n` on Windows).
+   * Write `args` separated by single spaces to stdout, followed by a newline
+   * (`\n`).
    *
-   * @param args Strings to join with spaces and write to stdout.
+   * @param args Values converted via `String(...)`, joined with spaces, and written to stdout.
    * @example
    * ```ts
    * import { echo } from "vael:fmt";
@@ -186,11 +186,11 @@ declare module "vael:fmt" {
    * ```
    * @since 0.0.0-alpha.2
    */
-  export function echo(...args: string[]): void;
+  export function echo(...args: unknown[]): void;
 
   /**
    * Format `args` according to `format` and write the result to stdout
-   * followed by a platform newline (`\n` on POSIX, `\r\n` on Windows).
+   * followed by a newline (`\n`).
    *
    * @param format Format template string.
    * @param args Values interpolated by directives in `format`.

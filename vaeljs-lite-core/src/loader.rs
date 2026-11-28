@@ -847,9 +847,11 @@ impl Loader for FileLoader {
             return Module::declare_def::<crate::template::TemplateModule, _>(ctx.clone(), name);
         }
         #[cfg(any(
+            feature = "vael-ansi",
             feature = "vael-assert",
             feature = "vael-chars",
             feature = "vael-console",
+            feature = "vael-fmt",
             feature = "vael-os",
             feature = "vael-path",
             feature = "vael-slices",

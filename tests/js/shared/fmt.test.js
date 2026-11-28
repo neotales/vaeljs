@@ -288,4 +288,83 @@ test("vael:fmt/duration format handles narrow, full, digital, ignoreZero, and va
 
     assert.throws(() => formatDuration(1000, { style: "short" }), TypeError);
     assert.throws(() => formatDuration(1000, { style: "invalid" }), TypeError);
+    assert.throws(() => formatDuration("1000"), TypeError);
+    assert.throws(() => formatDuration(NaN), RangeError);
+    assert.throws(() => formatDuration(Infinity), RangeError);
+    assert.throws(() => formatDuration(-Infinity), RangeError);
+
+    // Large finite values must not produce NaNµs / NaNns
+    const huge = formatDuration(1e21);
+    assert.ok(!huge.includes("NaN"), `unexpected NaN in large duration: ${huge}`);
+    assert.ok(huge.endsWith("0µs 0ns"), `unexpected tail in large duration: ${huge}`);
+});
+
+test("security & validation regressions: Object.prototype pollution, constructor getter, setNoColor, options", () => {
+    // 1. Object.prototype pollution must not alter inspect, bytes.format, duration.format, or %v/%i
+    Object.prototype.compact = false;
+    Object.prototype.colors = true;
+    Object.prototype.bits = true;
+    Object.prototype.binary = true;
+    Object.prototype.style = "full";
+    Object.prototype.ignoreZero = true;
+    Object.prototype.getters = true;
+    try {
+        assert.strictEquals(inspect({ a: 1 }), "{ a: 1 }");
+        assert.strictEquals(formatBytes(1000), "1 kB");
+        assert.strictEquals(formatDuration(1000), "0d 0h 0m 1s 0ms 0µs 0ns");
+        assert.strictEquals(sprintf("%#v", { a: 1 }), "{ a: 1 }");
+    } finally {
+        delete Object.prototype.compact;
+        delete Object.prototype.colors;
+        delete Object.prototype.bits;
+        delete Object.prototype.binary;
+        delete Object.prototype.style;
+        delete Object.prototype.ignoreZero;
+        delete Object.prototype.getters;
+    }
+
+    // 2. constructor getter must not be invoked when getters: false
+    let ctorGetterCalled = false;
+    const tricky = { x: 1 };
+    Object.defineProperty(tricky, "constructor", {
+        get() {
+            ctorGetterCalled = true;
+            return function Evil() {};
+        },
+        enumerable: false,
+    });
+    const inspectedTricky = inspect(tricky, { getters: false });
+    assert.strictEquals(ctorGetterCalled, false);
+    assert.strictEquals(inspectedTricky, "{ x: 1 }");
+
+    // 3. sparse array with polluted Array.prototype must still show <empty>
+    const sparse = [, 2];
+    Array.prototype[0] = "polluted";
+    try {
+        assert.strictEquals(inspect(sparse), "[ <1 empty item>, 2 ]");
+    } finally {
+        delete Array.prototype[0];
+    }
+
+    // 4. setNoColor rejects non-booleans
+    for (const bad of [0, 1, "true", null, undefined, {}]) {
+        assert.throws(() => setNoColor(bad), TypeError);
+    }
+
+    // 5. non-plain options rejected with TypeError
+    for (const badOpts of [null, [], "x", 42, true]) {
+        assert.throws(() => inspect({}, badOpts), TypeError);
+        assert.throws(() => formatBytes(100, badOpts), TypeError);
+        assert.throws(() => formatDuration(100, badOpts), TypeError);
+    }
+
+    // 6. formatBytes rejects invalid fraction digit bounds on default deterministic path
+    for (const badFrac of [
+        { minimumFractionDigits: -1 },
+        { maximumFractionDigits: 21 },
+        { minimumFractionDigits: 1.5 },
+        { minimumFractionDigits: 3, maximumFractionDigits: 2 },
+    ]) {
+        assert.throws(() => formatBytes(1500, badFrac), RangeError);
+    }
 });

@@ -51,6 +51,7 @@ declare module "vael:fmt/duration" {
    * @param options Optional formatting configuration.
    * @returns Formatted duration string.
    * @throws {TypeError} when `options.style` is invalid or `milliseconds` is not a number.
+   * @throws {RangeError} when `milliseconds` is not finite (`NaN`, `Infinity`, or `-Infinity`).
    * @example
    * ```ts
    * import { format } from "vael:fmt/duration";

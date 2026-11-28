@@ -11,7 +11,6 @@
     const hasOwn = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
     const isArray = Array.isArray;
     const isInteger = Number.isInteger;
-    const isFiniteNumber = Number.isFinite;
     const charCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
     const codePointAt = Function.prototype.call.bind(String.prototype.codePointAt);
     const strSlice = Function.prototype.call.bind(String.prototype.slice);
@@ -421,11 +420,17 @@
             if (spec.length !== 3) {
                 throw new NativeRangeError(label + " RGB tuple must have 3 elements");
             }
-            assertByte(spec[0], label + "[0]");
-            assertByte(spec[1], label + "[1]");
-            assertByte(spec[2], label + "[2]");
+            if (!hasOwn(spec, 0) || !hasOwn(spec, 1) || !hasOwn(spec, 2)) {
+                throw new NativeTypeError(label + " RGB tuple elements must be own properties");
+            }
+            const r = spec[0];
+            const g = spec[1];
+            const b = spec[2];
+            assertByte(r, label + "[0]");
+            assertByte(g, label + "[1]");
+            assertByte(b, label + "[2]");
             return [
-                CSI + (isBg ? "48" : "38") + ";2;" + spec[0] + ";" + spec[1] + ";" + spec[2] + "m",
+                CSI + (isBg ? "48" : "38") + ";2;" + r + ";" + g + ";" + b + "m",
                 CSI + (isBg ? "49" : "39") + "m",
             ];
         }
@@ -463,12 +468,18 @@
         }
 
         let fgPair = null;
-        if (hasOwn(options, "fg") && options.fg !== undefined) {
-            fgPair = resolveColorSpec(options.fg, false);
+        if (hasOwn(options, "fg")) {
+            const fg = options.fg;
+            if (fg !== undefined) {
+                fgPair = resolveColorSpec(fg, false);
+            }
         }
         let bgPair = null;
-        if (hasOwn(options, "bg") && options.bg !== undefined) {
-            bgPair = resolveColorSpec(options.bg, true);
+        if (hasOwn(options, "bg")) {
+            const bg = options.bg;
+            if (bg !== undefined) {
+                bgPair = resolveColorSpec(bg, true);
+            }
         }
 
         if (text.length === 0) return "";
@@ -665,6 +676,22 @@
         return out;
     }
 
+    function sanitizeOscParamValue(str) {
+        const clean = sanitizeOscText(str);
+        let out = "";
+        let start = 0;
+        for (let i = 0; i < clean.length; i++) {
+            const code = charCodeAt(clean, i);
+            if (code === 0x3b || code === 0x3a) {
+                if (i > start) out += strSlice(clean, start, i);
+                start = i + 1;
+            }
+        }
+        if (start === 0) return clean;
+        if (start < clean.length) out += strSlice(clean, start, clean.length);
+        return out;
+    }
+
     function setTitle(title) {
         assertString(title, "title");
         return OSC + "0;" + sanitizeOscText(title) + BEL;
@@ -676,7 +703,7 @@
         let params = "";
         if (id !== undefined) {
             assertString(id, "id");
-            const cleanId = sanitizeOscText(id);
+            const cleanId = sanitizeOscParamValue(id);
             if (cleanId.length > 0) {
                 params = "id=" + cleanId;
             }
@@ -987,17 +1014,16 @@
         let width = 0;
         let sawSgr = false;
         const active = [];
+        let pendingAnsi = "";
+        const pendingSeqs = [];
         for (let i = 0; i < str.length; ) {
             const c = charCodeAt(str, i);
             if (c === 0x1b || c === 0x9b) {
                 const seqLen = matchAnsiAt(str, i);
                 if (seqLen > 0) {
                     const seq = strSlice(str, i, i + seqLen);
-                    out += seq;
-                    if (isSgrSequence(seq)) {
-                        sawSgr = true;
-                        updateSgrState(active, seq);
-                    }
+                    pendingAnsi += seq;
+                    arrayPush(pendingSeqs, seq);
                     i += seqLen;
                     continue;
                 }
@@ -1007,6 +1033,17 @@
             const w = codePointWidth(cp);
             if (maxWidth === 0 || width + w > maxWidth) {
                 break;
+            }
+            if (pendingAnsi.length > 0) {
+                out += pendingAnsi;
+                for (let p = 0; p < pendingSeqs.length; p++) {
+                    if (isSgrSequence(pendingSeqs[p])) {
+                        sawSgr = true;
+                        updateSgrState(active, pendingSeqs[p]);
+                    }
+                }
+                pendingAnsi = "";
+                pendingSeqs.length = 0;
             }
             out += strSlice(str, i, i + charLen);
             width += w;
@@ -1022,9 +1059,12 @@
         let ellipsis = "…";
         if (options !== undefined) {
             assertPlainOptions(options, "options");
-            if (hasOwn(options, "ellipsis") && options.ellipsis !== undefined) {
-                assertString(options.ellipsis, "options.ellipsis");
-                ellipsis = options.ellipsis;
+            if (hasOwn(options, "ellipsis")) {
+                const rawEllipsis = options.ellipsis;
+                if (rawEllipsis !== undefined) {
+                    assertString(rawEllipsis, "options.ellipsis");
+                    ellipsis = rawEllipsis;
+                }
             }
         }
 
@@ -1061,7 +1101,11 @@
                 }
             }
             if (c === 0x20 || c === 0x09) {
-                arrayPush(tokens, { type: "space", value: strSlice(line, i, i + 1), width: 1 });
+                arrayPush(tokens, {
+                    type: "space",
+                    value: strSlice(line, i, i + 1),
+                    width: codePointWidth(c),
+                });
                 i += 1;
                 continue;
             }
@@ -1097,11 +1141,14 @@
         let hard = false;
         if (options !== undefined) {
             assertPlainOptions(options, "options");
-            if (hasOwn(options, "hard") && options.hard !== undefined) {
-                if (typeof options.hard !== "boolean") {
-                    throw new NativeTypeError("options.hard must be a boolean");
+            if (hasOwn(options, "hard")) {
+                const rawHard = options.hard;
+                if (rawHard !== undefined) {
+                    if (typeof rawHard !== "boolean") {
+                        throw new NativeTypeError("options.hard must be a boolean");
+                    }
+                    hard = rawHard;
                 }
-                hard = options.hard;
             }
         }
 
@@ -1157,8 +1204,9 @@
                                 updateSgrState(activeSgr, spaceAnsi[a]);
                             }
                         } else {
-                            // Drop overflowing spaces, still update SGR
+                            // Drop overflowing spaces while keeping inline ANSI/SGR balanced
                             for (let a = 0; a < spaceAnsi.length; a++) {
+                                curLine += spaceAnsi[a];
                                 updateSgrState(activeSgr, spaceAnsi[a]);
                             }
                         }
@@ -1169,13 +1217,18 @@
                             updateSgrState(activeSgr, spaceAnsi[a]);
                         }
                     } else if (idx === tokens.length) {
-                        // Trailing spaces at end of paragraph: keep if they fit
+                        // Trailing spaces at end of paragraph: keep if they fit, otherwise keep ANSI balanced
                         if (curWidth + spaceWidth <= maxWidth) {
                             curLine += spaceRaw;
                             curWidth += spaceWidth;
-                        }
-                        for (let a = 0; a < spaceAnsi.length; a++) {
-                            updateSgrState(activeSgr, spaceAnsi[a]);
+                            for (let a = 0; a < spaceAnsi.length; a++) {
+                                updateSgrState(activeSgr, spaceAnsi[a]);
+                            }
+                        } else {
+                            for (let a = 0; a < spaceAnsi.length; a++) {
+                                curLine += spaceAnsi[a];
+                                updateSgrState(activeSgr, spaceAnsi[a]);
+                            }
                         }
                     } else {
                         // Wrap at this whitespace boundary

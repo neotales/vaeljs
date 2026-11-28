@@ -7,7 +7,10 @@
     const create = Object.create;
     const freeze = Object.freeze;
     const objectKeys = Object.keys;
+    const getPrototypeOf = Object.getPrototypeOf;
     const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+    const hasOwn = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
+    const fnCall = Function.prototype.call.bind(Function.prototype.call);
     const objectIs = Object.is;
     const ownKeys = Reflect.ownKeys;
     const isArray = Array.isArray;
@@ -21,6 +24,7 @@
     const toNativeString = String;
     const numberIsNaN = Number.isNaN;
     const numberIsFinite = Number.isFinite;
+    const numberIsInteger = Number.isInteger;
     const numberIsSafeInteger = Number.isSafeInteger;
     const numberParseInt = Number.parseInt;
     const numberToString = Function.prototype.call.bind(Number.prototype.toString);
@@ -95,7 +99,49 @@
         envColor === "false";
 
     function setNoColor(noColor) {
-        noColorFlag = toNativeBoolean(noColor);
+        if (typeof noColor !== "boolean") {
+            throw new NativeTypeError("noColor must be a boolean");
+        }
+        noColorFlag = noColor;
+    }
+
+    function ownOpt(opts, key) {
+        return hasOwn(opts, key) ? opts[key] : undefined;
+    }
+
+    function assertOptionsObject(options) {
+        if (options === undefined) return create(null);
+        if (typeof options !== "object" || options === null || isArray(options)) {
+            throw new NativeTypeError("options must be a plain object");
+        }
+        return options;
+    }
+
+    function getSafeConstructorName(target) {
+        let cursor = target;
+        while (cursor !== null && cursor !== undefined) {
+            const desc = getOwnPropertyDescriptor(cursor, "constructor");
+            if (desc !== undefined) {
+                if (desc.get || desc.set) {
+                    return "";
+                }
+                const ctor = desc.value;
+                if (typeof ctor === "function") {
+                    const nameDesc = getOwnPropertyDescriptor(ctor, "name");
+                    if (
+                        nameDesc &&
+                        !nameDesc.get &&
+                        !nameDesc.set &&
+                        typeof nameDesc.value === "string"
+                    ) {
+                        return nameDesc.value;
+                    }
+                }
+                return "";
+            }
+            cursor = getPrototypeOf(cursor);
+        }
+        return "";
     }
 
     // -------------------------------------------------------------------------
@@ -289,24 +335,33 @@
     }
 
     function inspect(value, options) {
-        const opts = options === undefined || options === null ? create(null) : options;
+        const opts = assertOptionsObject(options);
         const active = new makeWeakSet();
-        const depth = opts.depth === undefined ? 4 : opts.depth;
-        const limit = opts.iterableLimit === undefined ? 100 : opts.iterableLimit;
-        const breakLength = opts.breakLength === undefined ? 80 : opts.breakLength;
-        const escapeSequences = opts.escapeSequences === undefined ? true : opts.escapeSequences;
-        const useColors = toNativeBoolean(opts.colors);
+        const rawDepth = ownOpt(opts, "depth");
+        const depth = rawDepth === undefined ? 4 : rawDepth;
+        const rawLimit = ownOpt(opts, "iterableLimit");
+        const limit = rawLimit === undefined ? 100 : rawLimit;
+        const rawBreakLength = ownOpt(opts, "breakLength");
+        const breakLength = rawBreakLength === undefined ? 80 : rawBreakLength;
+        const rawEscapeSequences = ownOpt(opts, "escapeSequences");
+        const escapeSequences = rawEscapeSequences === undefined ? true : rawEscapeSequences;
+        const useColors = toNativeBoolean(ownOpt(opts, "colors"));
+        const compact = ownOpt(opts, "compact");
+        const trailingComma = toNativeBoolean(ownOpt(opts, "trailingComma"));
+        const strAbbreviateSize = ownOpt(opts, "strAbbreviateSize");
+        const showHidden = toNativeBoolean(ownOpt(opts, "showHidden"));
+        const sorted = toNativeBoolean(ownOpt(opts, "sorted"));
+        const getters = toNativeBoolean(ownOpt(opts, "getters"));
         const indent = "  ";
 
         function collection(open, close, entries, level) {
             if (entries.length === 0) return open + close;
             const inline = open + " " + arrayJoin(entries, ", ") + " " + close;
             const multiline =
-                opts.compact === false ||
-                (opts.compact !== true && inline.length > breakLength);
+                compact === false || (compact !== true && inline.length > breakLength);
             if (!multiline) return inline;
             const padding = strRepeat(indent, level + 1);
-            const suffix = opts.trailingComma ? "," : "";
+            const suffix = trailingComma ? "," : "";
             return (
                 open +
                 "\n" +
@@ -325,7 +380,7 @@
                     return colorize("undefined", 90, 39, useColors);
                 case "string":
                     return colorize(
-                        quoteString(current, opts.strAbbreviateSize, escapeSequences),
+                        quoteString(current, strAbbreviateSize, escapeSequences),
                         32,
                         39,
                         useColors,
@@ -384,7 +439,7 @@
                     let empty = 0;
                     const max = mathMin(current.length, limit);
                     for (let index = 0; index < max; index++) {
-                        if (!(index in current)) {
+                        if (!hasOwn(current, index)) {
                             empty++;
                             continue;
                         }
@@ -459,8 +514,8 @@
                     return "Set(" + totalSize + ") " + collection("{", "}", entries, level);
                 }
 
-                let properties = opts.showHidden ? ownKeys(current) : objectKeys(current);
-                if (opts.sorted) {
+                let properties = showHidden ? ownKeys(current) : objectKeys(current);
+                if (sorted) {
                     properties = arraySort(arraySlice(properties), (left, right) =>
                         strLocaleCompare(toNativeString(left), toNativeString(right)),
                     );
@@ -475,10 +530,10 @@
                     if (!descriptor) {
                         propertyValue = colorize("undefined", 90, 39, useColors);
                     } else if (descriptor.get || descriptor.set) {
-                        if (opts.getters && descriptor.get) {
+                        if (getters && descriptor.get) {
                             try {
                                 propertyValue = render(
-                                    descriptor.get.call(current),
+                                    fnCall(descriptor.get, current),
                                     remaining - 1,
                                     level + 1,
                                 );
@@ -505,8 +560,7 @@
                         "... " + (properties.length - limit) + " more item(s)",
                     );
                 }
-                const ctor = current.constructor;
-                const ctorName = ctor && typeof ctor.name === "string" ? ctor.name : "";
+                const ctorName = getSafeConstructorName(current);
                 const prefix = ctorName && ctorName !== "Object" ? ctorName + " " : "";
                 return prefix + collection("{", "}", entries, level);
             } finally {
@@ -1147,7 +1201,10 @@
 
     Printf.prototype.fmtV = function fmtV(val) {
         if (this.flags.sharp) {
-            const options = this.flags.precision !== -1 ? { depth: this.flags.precision } : {};
+            const options = create(null);
+            if (this.flags.precision !== -1) {
+                options.depth = this.flags.precision;
+            }
             return this.pad(inspect(val, options));
         }
         const p = this.flags.precision;
@@ -1160,12 +1217,12 @@
     };
 
     Printf.prototype.fmtI = function fmtI(val, compact) {
-        return inspect(val, {
-            colors: !noColorFlag,
-            compact: compact,
-            depth: Infinity,
-            iterableLimit: Infinity,
-        });
+        const options = create(null);
+        options.colors = !noColorFlag;
+        options.compact = compact;
+        options.depth = Infinity;
+        options.iterableLimit = Infinity;
+        return inspect(val, options);
     };
 
     function sprintf(format) {
@@ -1243,10 +1300,8 @@
                     : 3
                 : options.maximumFractionDigits;
         if (
-            typeof min !== "number" ||
-            typeof max !== "number" ||
-            !numberIsFinite(min) ||
-            !numberIsFinite(max) ||
+            !numberIsInteger(min) ||
+            !numberIsInteger(max) ||
             min < 0 ||
             min > 20 ||
             max < 0 ||
@@ -1275,9 +1330,7 @@
         return str;
     }
 
-    function getBytesLocaleOptions(opts) {
-        const max = opts.maximumFractionDigits;
-        const min = opts.minimumFractionDigits;
+    function getBytesLocaleOptions(min, max) {
         if (max === undefined && min === undefined) return undefined;
         const out = create(null);
         if (max !== undefined) out.maximumFractionDigits = max;
@@ -1308,34 +1361,41 @@
         if (!numberIsFinite(num)) {
             throw new NativeTypeError("Expected a finite number, got " + typeof num + ": " + num);
         }
-        const opts = options === undefined || options === null ? create(null) : options;
-        const units = (opts.bits ? "b" : "B") + "kMGTPEZY";
-        if (opts.signed && num === 0) return " 0 " + units[0];
+        const opts = assertOptionsObject(options);
+        const bits = toNativeBoolean(ownOpt(opts, "bits"));
+        const signed = toNativeBoolean(ownOpt(opts, "signed"));
+        const binary = toNativeBoolean(ownOpt(opts, "binary"));
+        const locale = ownOpt(opts, "locale");
+        const minFrac = ownOpt(opts, "minimumFractionDigits");
+        const maxFrac = ownOpt(opts, "maximumFractionDigits");
 
-        const prefix = num < 0 ? "-" : opts.signed ? "+" : "";
+        const units = (bits ? "b" : "B") + "kMGTPEZY";
+        if (signed && num === 0) return " 0 " + units[0];
+
+        const prefix = num < 0 ? "-" : signed ? "+" : "";
         let value = mathAbs(num);
-        const localeOptions = getBytesLocaleOptions(opts);
+        const localeOptions = getBytesLocaleOptions(minFrac, maxFrac);
 
         if (value < 1) {
-            return prefix + formatBytesLocale(value, opts.locale, localeOptions) + " " + units[0];
+            return prefix + formatBytesLocale(value, locale, localeOptions) + " " + units[0];
         }
 
         const exponent = mathMin(
-            mathFloor(opts.binary ? mathLog(value) / mathLog(1024) : mathLog10(value) / 3),
+            mathFloor(binary ? mathLog(value) / mathLog(1024) : mathLog10(value) / 3),
             units.length - 1,
         );
-        value /= mathPow(opts.binary ? 1024 : 1000, exponent);
+        value /= mathPow(binary ? 1024 : 1000, exponent);
         if (!localeOptions) {
             value = toNativeNumber(numberToPrecision(value, 3));
         }
 
         let unit = units[exponent];
         if (exponent > 0) {
-            unit += opts.binary ? "i" : "";
-            unit += opts.bits ? "bit" : "B";
+            unit += binary ? "i" : "";
+            unit += bits ? "bit" : "B";
         }
 
-        return prefix + formatBytesLocale(value, opts.locale, localeOptions) + " " + unit;
+        return prefix + formatBytesLocale(value, locale, localeOptions) + " " + unit;
     }
 
     // -------------------------------------------------------------------------
@@ -1364,22 +1424,38 @@
 
     function durationToParts(milliseconds) {
         const value = mathAbs(milliseconds);
-        const fraction = strSlice(numberToFixed(value, 7), -7, -1);
+        const whole = mathTrunc(value);
+        const frac = value - whole;
+        let microseconds = 0;
+        let nanoseconds = 0;
+        if (frac > 0) {
+            const fraction = strSlice(numberToFixed(frac, 7), -7, -1);
+            microseconds = toNativeNumber(strSlice(fraction, 0, 3));
+            nanoseconds = toNativeNumber(strSlice(fraction, 3, 6));
+        }
         return [
             { unit: "days", value: mathTrunc(value / 86400000) },
             { unit: "hours", value: mathTrunc(value / 3600000) % 24 },
             { unit: "minutes", value: mathTrunc(value / 60000) % 60 },
             { unit: "seconds", value: mathTrunc(value / 1000) % 60 },
-            { unit: "milliseconds", value: mathTrunc(value) % 1000 },
-            { unit: "microseconds", value: toNativeNumber(strSlice(fraction, 0, 3)) },
-            { unit: "nanoseconds", value: toNativeNumber(strSlice(fraction, 3, 6)) },
+            { unit: "milliseconds", value: whole % 1000 },
+            { unit: "microseconds", value: microseconds },
+            { unit: "nanoseconds", value: nanoseconds },
         ];
     }
 
     function formatDuration(milliseconds, options) {
-        const opts = options === undefined || options === null ? create(null) : options;
-        const style = opts.style === undefined ? "narrow" : opts.style;
-        const ignoreZero = opts.ignoreZero === undefined ? false : opts.ignoreZero;
+        if (typeof milliseconds !== "number") {
+            throw new NativeTypeError("milliseconds must be a number");
+        }
+        if (!numberIsFinite(milliseconds)) {
+            throw new NativeRangeError("milliseconds must be a finite number");
+        }
+        const opts = assertOptionsObject(options);
+        const rawStyle = ownOpt(opts, "style");
+        const style = rawStyle === undefined ? "narrow" : rawStyle;
+        const rawIgnoreZero = ownOpt(opts, "ignoreZero");
+        const ignoreZero = rawIgnoreZero === undefined ? false : rawIgnoreZero;
         const parts = durationToParts(milliseconds);
 
         switch (style) {
