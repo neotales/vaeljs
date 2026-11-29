@@ -4,11 +4,36 @@
 //! `op_vael_http_set_test_timeouts` hook.
 
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use vaeljs_core::Runtime;
+
+fn read_response_allowing_peer_reset(stream: &mut TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err)
+                if !buf.is_empty()
+                    && matches!(
+                        err.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::UnexpectedEof
+                    ) =>
+            {
+                break;
+            }
+            Err(err) => panic!("read HTTP response failed: {err}"),
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
 
 fn send_raw_http(addr: &str, raw_request: &str) -> String {
     let mut stream = TcpStream::connect(addr).expect("connect to live vael:http server");
@@ -93,11 +118,7 @@ await server.finished;
             .expect("write partial headers");
         stream.flush().expect("flush partial headers");
 
-        let mut buf = Vec::new();
-        stream
-            .read_to_end(&mut buf)
-            .expect("read slowloris header 408 response");
-        let resp = String::from_utf8_lossy(&buf);
+        let resp = read_response_allowing_peer_reset(&mut stream);
         assert!(
             resp.starts_with("HTTP/1.1 408 Request Timeout\r\n"),
             "expected 408 for slowloris headers, got: {resp:?}"
@@ -120,11 +141,7 @@ await server.finished;
         let _ = stream.write_all(b"!");
         let _ = stream.flush();
 
-        let mut buf = Vec::new();
-        stream
-            .read_to_end(&mut buf)
-            .expect("read slow body 408 response");
-        let resp = String::from_utf8_lossy(&buf);
+        let resp = read_response_allowing_peer_reset(&mut stream);
         assert!(
             resp.starts_with("HTTP/1.1 408 Request Timeout\r\n"),
             "expected 408 for slow body, got: {resp:?}"

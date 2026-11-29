@@ -235,9 +235,14 @@ fn normalizes_https_and_file_urls() {
     assert_eq!(https.canonical(), "https://example.com/mod.ts?x=1");
     assert_eq!(https.support(), Support::NormalizedOnly);
 
-    let file = normalize_specifier("file:///tmp/mod.ts").expect("file");
+    let file_url = if cfg!(windows) {
+        "file:///C:/tmp/mod.ts"
+    } else {
+        "file:///tmp/mod.ts"
+    };
+    let file = normalize_specifier(file_url).expect("file");
     assert_eq!(file.kind(), SpecifierKind::FileUrl);
-    assert_eq!(file.canonical(), "file:///tmp/mod.ts");
+    assert_eq!(file.canonical(), file_url);
     assert_eq!(file.support(), Support::NormalizedOnly);
 }
 
