@@ -134,16 +134,17 @@ impl Drop for ActiveConnection {
     }
 }
 
-/// One authenticated SSH connection and the socket handle used to apply
-/// deadlines.
+/// One authenticated SSH connection and its abortive shutdown socket handle.
 ///
-/// Both the transport and the duplicated socket handle used for deadlines live
-/// together so [`Connection::close`] or any fatal [`Connection::exec`] failure
-/// closes the underlying file descriptor immediately without waiting for the
-/// [`Connection`] value to be dropped.
+/// The transport wraps the live socket in `DeadlineTcpStream` to enforce
+/// per-operation deadlines directly on the handle performing I/O, while a
+/// cloned `shutdown_stream` handle lives alongside it so [`Connection::close`]
+/// or any fatal [`Connection::exec`] / SFTP failure shuts down and closes the
+/// underlying socket immediately without waiting for the [`Connection`] value
+/// to be dropped.
 ///
-/// Dropping a [`Connection`] closes its socket immediately without sending a
-/// graceful SSH disconnect message.
+/// Dropping a [`Connection`] shuts down its socket immediately without sending
+/// a graceful SSH disconnect message.
 pub struct Connection {
     /// `None` once the connection has closed or failed after being engaged.
     active: Option<ActiveConnection>,

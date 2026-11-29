@@ -1013,7 +1013,7 @@ import { Buffer } from "node:buffer";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Writable } from "node:stream";
+import { Readable, Writable } from "node:stream";
 import { finished } from "node:stream/promises";
 import { setTimeout } from "node:timers";
 
@@ -1090,7 +1090,8 @@ await assert.rejects(
     (err) => err && err.code === "ERR_STREAM_PREMATURE_CLOSE",
 );
 
-// 4. autoDestroy: false Writable resolves on "finish" without hanging
+// 4. autoDestroy: false Writable resolves on "finish" without hanging,
+// including when writable: false is passed on an already-finished stream
 let noAutoDestroyDone = false;
 const noAutoDestroyWs = new Writable({
     autoDestroy: false,
@@ -1107,6 +1108,55 @@ await finished(noAutoDestroyWs);
 assert.strictEqual(noAutoDestroyDone, true);
 assert.strictEqual(noAutoDestroyWs.writableFinished, true);
 assert.strictEqual(noAutoDestroyWs.closed, false);
+await finished(noAutoDestroyWs, { writable: false });
+
+// 5. Prototype pollution on _closeEmitted / _writableState does not break
+// Readable/Writable .closed or finished(readable)
+Object.prototype._closeEmitted = true;
+Object.prototype._writableState = { finished: false };
+try {
+    const protoR = new Readable({
+        read() {
+            this.push("hello");
+            this.push(null);
+        },
+    });
+    const protoW = new Writable({
+        write(_chunk, _enc, cb) {
+            cb();
+        },
+    });
+    assert.strictEqual(protoR.closed, false);
+    assert.strictEqual(protoW.closed, false);
+
+    let closedEventCount = 0;
+    protoR.on("close", () => {
+        closedEventCount += 1;
+    });
+    protoR.resume();
+    await finished(protoR);
+    assert.strictEqual(protoR.closed, true);
+    assert.strictEqual(closedEventCount, 1);
+
+    protoW.end("bye");
+    await finished(protoW);
+    assert.strictEqual(protoW.closed, true);
+} finally {
+    delete Object.prototype._closeEmitted;
+    delete Object.prototype._writableState;
+}
+
+// 6. finished(stream, { error: false }) on already-errored & closed stream
+// resolves cleanly instead of rejecting with ERR_STREAM_PREMATURE_CLOSE
+const errClosedWs = new Writable({
+    write(_chunk, _enc, cb) {
+        cb();
+    },
+});
+errClosedWs.on("error", () => {});
+errClosedWs.destroy(new Error("boom"));
+await new Promise((resolve) => errClosedWs.once("close", resolve));
+await finished(errClosedWs, { error: false });
 "#)
     .expect("stream.finished and closed sync regressions pass");
 }

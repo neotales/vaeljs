@@ -68,7 +68,7 @@
 
     function destroyStreamCommon(stream, error, destroyImpl) {
         const rs = stream[kReadableState];
-        const ws = stream._writableState;
+        const ws = ownOpt(stream, "_writableState");
         const alreadyDestroyed = (rs && rs.destroyed) || (ws && ws.destroyed);
         if (alreadyDestroyed) return stream;
 
@@ -92,8 +92,9 @@
                     stream.emit("error", finalErr);
                 }
                 const emitClose = (rs || ws) ? Boolean((rs && rs.emitClose) || (ws && ws.emitClose)) : true;
-                const alreadyClosed = (rs && rs.closed) || (ws && ws.closed) || stream._closeEmitted;
-                if (stream._closeEmitted) {
+                const closeEmitted = Boolean(ownOpt(stream, "_closeEmitted"));
+                const alreadyClosed = (rs && rs.closed) || (ws && ws.closed) || closeEmitted;
+                if (closeEmitted) {
                     if (rs) rs.closed = true;
                     if (ws) ws.closed = true;
                 }
@@ -150,7 +151,7 @@
         rs.endEmitted = true;
         rs.flowing = false;
         stream.emit("end");
-        const ws = stream._writableState;
+        const ws = ownOpt(stream, "_writableState");
         if (rs.autoDestroy && !rs.destroyed && (!ws || ws.finished)) {
             stream.destroy();
         }
@@ -222,7 +223,7 @@
             return this[kReadableState].errored;
         }
         get closed() {
-            return this[kReadableState].closed || Boolean(this._closeEmitted);
+            return this[kReadableState].closed || Boolean(ownOpt(this, "_closeEmitted"));
         }
 
         _read(_size) {}
@@ -708,7 +709,7 @@
             return this._writableState.errored;
         }
         get closed() {
-            return this._writableState.closed || Boolean(this._closeEmitted);
+            return this._writableState.closed || Boolean(ownOpt(this, "_closeEmitted"));
         }
 
         _write(_chunk, _encoding, callback) {
@@ -847,7 +848,7 @@
         get writableObjectMode() { return this._writableState.objectMode; }
         get writableCorked() { return this._writableState.corked; }
         get closed() {
-            return this[kReadableState].closed || this._writableState.closed || Boolean(this._closeEmitted);
+            return this[kReadableState].closed || this._writableState.closed || Boolean(ownOpt(this, "_closeEmitted"));
         }
 
         _write(chunk, encoding, callback) { callback(); }
@@ -969,7 +970,7 @@
             stream
             && typeof stream === "object"
             && (stream[kReadableState]
-                || typeof stream.readable === "boolean"
+                || stream.readable === true
                 || typeof stream.read === "function"),
         );
     }
@@ -978,8 +979,8 @@
         return Boolean(
             stream
             && typeof stream === "object"
-            && (stream._writableState
-                || typeof stream.writable === "boolean"
+            && (ownOpt(stream, "_writableState")
+                || stream.writable === true
                 || (typeof stream.write === "function" && typeof stream.end === "function")),
         );
     }
@@ -1043,25 +1044,29 @@
             }
             callback(err);
         };
-        const isR = opts.readable !== false && isReadableNodeStream(stream);
-        const isW = opts.writable !== false && isWritableNodeStream(stream);
+        const optReadable = ownOpt(opts, "readable");
+        const optWritable = ownOpt(opts, "writable");
+        const optError = ownOpt(opts, "error");
+        const optSignal = ownOpt(opts, "signal");
+        const isR = optReadable !== false && isReadableNodeStream(stream);
+        const isW = optWritable !== false && isWritableNodeStream(stream);
         let rDone = !isR || Boolean(stream.readableEnded);
         let wDone = !isW || Boolean(stream.writableFinished);
         const rsState = stream[kReadableState];
-        const wsState = stream._writableState;
+        const wsState = ownOpt(stream, "_writableState");
         const hasState = Boolean(rsState || wsState);
         const emitClose = hasState && Boolean(
             (rsState && rsState.emitClose !== false) || (wsState && wsState.emitClose !== false),
         );
-        const autoDestroy = (!isR || !rsState || rsState.autoDestroy !== false)
-            && (!isW || !wsState || wsState.autoDestroy !== false);
+        const autoDestroy = (!rsState || rsState.autoDestroy !== false)
+            && (!wsState || wsState.autoDestroy !== false);
         const willEmitClose = emitClose && (
             Boolean(stream.destroyed)
             || (autoDestroy
                 && (!rsState || isR || rsState.endEmitted)
                 && (!wsState || isW || wsState.finished))
         );
-        const isClosed = Boolean(stream.closed || stream._closeEmitted);
+        const isClosed = Boolean(stream.closed || ownOpt(stream, "_closeEmitted"));
         let cDone = !willEmitClose || isClosed;
         const onEnd = () => {
             rDone = true;
@@ -1077,25 +1082,25 @@
             if ((!rDone || !wDone) && !stream.errored) {
                 finish(makeNodeError(makeError, "ERR_STREAM_PREMATURE_CLOSE", "Premature close"));
             } else {
-                finish(opts.error !== false ? (stream.errored || undefined) : undefined);
+                finish(optError !== false ? (stream.errored || undefined) : undefined);
             }
         };
         if (typeof stream.on === "function") {
             if (isR) stream.on("end", onEnd);
             if (isW) stream.on("finish", onFinish);
-            if (opts.error !== false) stream.on("error", onError);
+            if (optError !== false) stream.on("error", onError);
             stream.on("close", onClose);
         }
-        if (opts.signal) {
-            abortSub = addAbortListener(opts.signal, () => {
-                finish(opts.signal.reason !== undefined ? opts.signal.reason : makeNodeError(makeError, "ABORT_ERR", "Aborted"));
+        if (optSignal) {
+            abortSub = addAbortListener(optSignal, () => {
+                finish(optSignal.reason !== undefined ? optSignal.reason : makeNodeError(makeError, "ABORT_ERR", "Aborted"));
             });
         }
-        if (opts.error !== false && stream.errored) {
+        if (optError !== false && stream.errored) {
             scheduleMicrotask(() => finish(stream.errored));
-        } else if ((isClosed || (stream.destroyed && !willEmitClose)) && (!rDone || !wDone)) {
+        } else if ((isClosed || (stream.destroyed && !willEmitClose)) && (!rDone || !wDone) && !stream.errored) {
             scheduleMicrotask(() => finish(makeNodeError(makeError, "ERR_STREAM_PREMATURE_CLOSE", "Premature close")));
-        } else if (rDone && wDone && cDone) {
+        } else if ((rDone && wDone && cDone) || ((isClosed || (stream.destroyed && !willEmitClose)) && stream.errored)) {
             scheduleMicrotask(() => finish());
         }
         return () => finish();
