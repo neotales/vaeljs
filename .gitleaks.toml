@@ -154,3 +154,14 @@ regexTarget = "line"
 regexes = [
   '''^\s*"(?:node|wpt)/[A-Za-z0-9._/-]+":\s*"[0-9a-f]{64}",?$''',
 ]
+
+[[allowlists]]
+description = "Synthetic test password canary in vaeljs-core messaging redaction tests"
+condition = "AND"
+paths = [
+  '''^vaeljs-core/tests/messaging\.rs$''',
+]
+regexTarget = "match"
+regexes = [
+  '''wrong-v8-secret-pw''',
+]

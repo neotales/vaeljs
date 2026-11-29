@@ -15,6 +15,9 @@ use vaeljs_core::Runtime;
 /// Builds the JS array literal for the modules this build selected.
 fn expected_specifiers() -> String {
     let mut entries = vec!["vael:age"];
+    if cfg!(feature = "vael-amqp") {
+        entries.push("vael:amqp");
+    }
     if cfg!(feature = "vael-ansi") {
         entries.push("vael:ansi");
     }
@@ -49,7 +52,13 @@ fn expected_specifiers() -> String {
     if cfg!(feature = "vael-http") {
         entries.push("vael:http");
     }
+    if cfg!(feature = "vael-nats") {
+        entries.push("vael:nats");
+    }
     entries.extend(["vael:os", "vael:os/dirs", "vael:path"]);
+    if cfg!(feature = "vael-redis") {
+        entries.push("vael:redis");
+    }
     if cfg!(feature = "vael-slices") {
         entries.push("vael:slices");
     }

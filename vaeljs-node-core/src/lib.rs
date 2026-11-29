@@ -19,7 +19,10 @@
 //!   `base64url`, `latin1`, `ascii`, and `utf16le`.
 //! * [`zlib`]: Bounded synchronous gzip/deflate/deflate-raw/unzip compression and
 //!   IEEE CRC-32 checksums (`crc32`).
-//! * [`canonical`]: Supported `node:*` module lists (25 V8 / 22 Lite) and bare-name guard.
+//! * [`tty`]: Standard I/O terminal detection (`isatty`).
+//! * [`net`]: Strict IPv4/IPv6 parsing, CIDR/`BlockList` containment helpers, and
+//!   bounded RFC 1035 DNS wire-format query/response codecs.
+//! * [`canonical`]: Supported `node:*` module lists (39 V8 / 27 Lite) and bare-name guard.
 //! * [`fs`] and [`crypto`]: Direct re-exports of [`vaeljs_fs_core`] and
 //!   [`vaeljs_crypto_core`] for `node:fs`, `node:fs/promises`, and `node:crypto`.
 //!
@@ -48,9 +51,11 @@ pub mod canonical;
 pub mod child_process;
 pub mod error;
 pub mod helpers;
+pub mod net;
 pub mod os;
 pub mod path;
 pub mod process;
+pub mod tty;
 pub mod url;
 pub mod zlib;
 

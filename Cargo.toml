@@ -13,6 +13,7 @@ members = [
     "vaeljs-fs-core",
     "vaeljs-http-core",
     "vaeljs-manifest",
+    "vaeljs-messaging-core",
     "vaeljs-module-policy",
     "vaeljs-node-core",
     "vaeljs-os-core",
@@ -44,6 +45,7 @@ default-members = [
     "vaeljs-fs-core",
     "vaeljs-http-core",
     "vaeljs-manifest",
+    "vaeljs-messaging-core",
     "vaeljs-module-policy",
     "vaeljs-node-core",
     "vaeljs-os-core",
@@ -118,6 +120,8 @@ vaeljs-http-core = { version = "0.0.0-alpha.1", path = "vaeljs-http-core" }
 # `vael.jsonc` JSONC parsing, bounded upward discovery, workspace expansion, and
 # pure import-map/workspace resolution.
 vaeljs-manifest = { version = "0.0.0-alpha.1", path = "vaeljs-manifest" }
+# Engine-neutral async messaging core for `vael:redis`, `vael:nats`, and `vael:amqp`.
+vaeljs-messaging-core = { version = "0.0.0-alpha.1", path = "vaeljs-messaging-core" }
 # Engine-neutral shared Rust backend for `node:*` built-in modules.
 vaeljs-node-core = { version = "0.0.0-alpha.1", path = "vaeljs-node-core" }
 # Engine-neutral OS release metadata, XDG Base Directory, and .NET SpecialFolder core
@@ -195,6 +199,10 @@ neotales-gotmpl = "=0.0.0-alpha.1"
 neotales-sprig = "=0.0.0-alpha.1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net", "sync", "signal"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1.16.0"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1.0.12"
 tempfile = "3"
 # RFC 9562 UUID layout, version/variant bit setting, and canonical formatting.
 # The crate's own `new_v4` and `now_v7` helpers panic when the operating system

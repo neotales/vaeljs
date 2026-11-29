@@ -1,0 +1,252 @@
+/**
+ * Node-compatible TTY detection and terminal stream classes (`node:tty`).
+ *
+ * Available in `vjs` (`vjs-lite` exports `isatty` and `default` only, omitting
+ * `ReadStream` and `WriteStream`). Enabled by default unless `--no-node-compat`
+ * is passed.
+ *
+ * @example
+ * ```ts
+ * import { isatty } from "node:tty";
+ *
+ * console.log("stdout is TTY:", isatty(1));
+ * ```
+ *
+ * @since 0.0.0-alpha.2
+ */
+declare module "node:tty" {
+  /**
+   * Line-clearing direction argument for `WriteStream.clearLine()`:
+   * `-1` (left of cursor), `0` (entire line), or `1` (right of cursor).
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export type Direction = -1 | 0 | 1;
+
+  /**
+   * Readable stream wrapping a TTY file descriptor (`vjs` only).
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export class ReadStream {
+    /** Always `true` for a TTY `ReadStream`. @since 0.0.0-alpha.2 */
+    readonly isTTY: boolean;
+    /** Whether the TTY is currently configured in raw mode. @since 0.0.0-alpha.2 */
+    readonly isRaw: boolean;
+    /** Whether the stream is currently readable. @since 0.0.0-alpha.2 */
+    readonly readable: boolean;
+    /** Whether `"end"` has been emitted. @since 0.0.0-alpha.2 */
+    readonly readableEnded: boolean;
+    /** Whether `destroy()` has been called. @since 0.0.0-alpha.2 */
+    readonly destroyed: boolean;
+
+    /**
+     * Construct a TTY `ReadStream` for file descriptor `fd`.
+     *
+     * @param fd Numeric file descriptor (for example `0`).
+     * @param options Optional stream configuration.
+     * @since 0.0.0-alpha.2
+     */
+    constructor(fd: number, options?: Record<string, unknown>);
+
+    /**
+     * Enable or disable raw mode on the underlying terminal device.
+     *
+     * @param mode `true` to enable raw mode, `false` to restore cooked mode.
+     * @returns `this` for chaining.
+     * @since 0.0.0-alpha.2
+     */
+    setRawMode(mode: boolean): this;
+
+    /** Set character encoding for emitted data chunks. @since 0.0.0-alpha.2 */
+    setEncoding(encoding: string): this;
+    /** Pull buffered data from the stream. @since 0.0.0-alpha.2 */
+    read(size?: number): any;
+    /** Pause `"data"` event emission. @since 0.0.0-alpha.2 */
+    pause(): this;
+    /** Resume `"data"` event emission. @since 0.0.0-alpha.2 */
+    resume(): this;
+    /** Destroy the stream. @since 0.0.0-alpha.2 */
+    destroy(error?: Error): this;
+    /** Keep the event loop active while this stream is open. @since 0.0.0-alpha.2 */
+    ref(): this;
+    /** Allow the event loop to exit if this stream is the only active handle. @since 0.0.0-alpha.2 */
+    unref(): this;
+    /** Register an event listener. @since 0.0.0-alpha.2 */
+    on(eventName: string | symbol, listener: (...args: any[]) => void): this;
+    /** Register a one-time event listener. @since 0.0.0-alpha.2 */
+    once(eventName: string | symbol, listener: (...args: any[]) => void): this;
+    /** Remove an event listener. @since 0.0.0-alpha.2 */
+    off(eventName: string | symbol, listener: (...args: any[]) => void): this;
+    /** Register an event listener. @since 0.0.0-alpha.2 */
+    addListener(eventName: string | symbol, listener: (...args: any[]) => void): this;
+    /** Remove an event listener. @since 0.0.0-alpha.2 */
+    removeListener(eventName: string | symbol, listener: (...args: any[]) => void): this;
+    /** Remove all listeners for `eventName` or all events. @since 0.0.0-alpha.2 */
+    removeAllListeners(eventName?: string | symbol): this;
+    /** Synchronously emit an event. @since 0.0.0-alpha.2 */
+    emit(eventName: string | symbol, ...args: any[]): boolean;
+    /** Iterate asynchronously over input chunks. @since 0.0.0-alpha.2 */
+    [Symbol.asyncIterator](): AsyncIterableIterator<any>;
+  }
+
+  /**
+   * Writable stream wrapping a TTY file descriptor (`vjs` only).
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export class WriteStream {
+    /** Always `true` for a TTY `WriteStream`. @since 0.0.0-alpha.2 */
+    readonly isTTY: boolean;
+    /** Current terminal column count. @since 0.0.0-alpha.2 */
+    readonly columns: number;
+    /** Current terminal row count. @since 0.0.0-alpha.2 */
+    readonly rows: number;
+    /** Whether the stream is currently writable. @since 0.0.0-alpha.2 */
+    readonly writable: boolean;
+    /** Whether `destroy()` has been called. @since 0.0.0-alpha.2 */
+    readonly destroyed: boolean;
+
+    /**
+     * Construct a TTY `WriteStream` for file descriptor `fd`.
+     *
+     * @param fd Numeric file descriptor (for example `1` or `2`).
+     * @since 0.0.0-alpha.2
+     */
+    constructor(fd: number);
+
+    /**
+     * Clear the current line in the specified direction.
+     *
+     * @param dir `-1` (left), `0` (entire line), or `1` (right).
+     * @param callback Optional completion callback.
+     * @returns `false` if the stream asks the caller to wait for `"drain"`, otherwise `true`.
+     * @since 0.0.0-alpha.2
+     */
+    clearLine(dir: Direction, callback?: () => void): boolean;
+
+    /**
+     * Clear the screen from the current cursor position downward.
+     *
+     * @param callback Optional completion callback.
+     * @returns `false` if backpressure is active, otherwise `true`.
+     * @since 0.0.0-alpha.2
+     */
+    clearScreenDown(callback?: () => void): boolean;
+
+    /**
+     * Move the cursor to absolute coordinates `(x, y)`.
+     *
+     * @param x Zero-based column index.
+     * @param y Optional zero-based row index, or completion callback.
+     * @param callback Optional completion callback.
+     * @returns `false` if backpressure is active, otherwise `true`.
+     * @since 0.0.0-alpha.2
+     */
+    cursorTo(x: number, y?: number | (() => void), callback?: () => void): boolean;
+
+    /**
+     * Move the cursor relative to its current position by `(dx, dy)`.
+     *
+     * @param dx Horizontal cell delta.
+     * @param dy Vertical row delta.
+     * @param callback Optional completion callback.
+     * @returns `false` if backpressure is active, otherwise `true`.
+     * @since 0.0.0-alpha.2
+     */
+    moveCursor(dx: number, dy: number, callback?: () => void): boolean;
+
+    /**
+     * Determine the bit depth of colors supported by this terminal (`1`, `4`, `8`, or `24`).
+     *
+     * @param env Optional environment variable override map.
+     * @returns Color bit depth.
+     * @since 0.0.0-alpha.2
+     */
+    getColorDepth(env?: Record<string, string | undefined>): number;
+
+    /**
+     * Check whether the terminal supports at least `count` colors (default `16`).
+     *
+     * @param count Minimum color count or environment map.
+     * @param env Optional environment variable override map.
+     * @returns `true` if supported, otherwise `false`.
+     * @since 0.0.0-alpha.2
+     */
+    hasColors(count?: number, env?: Record<string, string | undefined>): boolean;
+    /**
+     * Check whether the terminal supports colors using `env`.
+     *
+     * @param env Environment variable override map.
+     * @returns `true` if color output is supported, otherwise `false`.
+     * @since 0.0.0-alpha.2
+     */
+    hasColors(env?: Record<string, string | undefined>): boolean;
+
+    /**
+     * Return `[columns, rows]` representing the current terminal dimensions.
+     *
+     * @returns Two-element `[columns, rows]` tuple.
+     * @since 0.0.0-alpha.2
+     */
+    getWindowSize(): [number, number];
+
+    /** Write data to the TTY stream. @since 0.0.0-alpha.2 */
+    write(chunk: string | Uint8Array, callback?: (error?: Error | null) => void): boolean;
+    /** Write string data with explicit encoding to the TTY stream. @since 0.0.0-alpha.2 */
+    write(
+      chunk: string,
+      encoding: string,
+      callback?: (error?: Error | null) => void,
+    ): boolean;
+    /** Finish writing to the stream. @since 0.0.0-alpha.2 */
+    end(callback?: () => void): this;
+    /** Write a final chunk and finish the stream. @since 0.0.0-alpha.2 */
+    end(chunk: string | Uint8Array, callback?: () => void): this;
+    /** Destroy the stream. @since 0.0.0-alpha.2 */
+    destroy(error?: Error): this;
+    /** Register an event listener. @since 0.0.0-alpha.2 */
+    on(eventName: string | symbol, listener: (...args: any[]) => void): this;
+    /** Register a one-time event listener. @since 0.0.0-alpha.2 */
+    once(eventName: string | symbol, listener: (...args: any[]) => void): this;
+    /** Remove an event listener. @since 0.0.0-alpha.2 */
+    off(eventName: string | symbol, listener: (...args: any[]) => void): this;
+    /** Register an event listener. @since 0.0.0-alpha.2 */
+    addListener(eventName: string | symbol, listener: (...args: any[]) => void): this;
+    /** Remove an event listener. @since 0.0.0-alpha.2 */
+    removeListener(eventName: string | symbol, listener: (...args: any[]) => void): this;
+    /** Remove all listeners for `eventName` or all events. @since 0.0.0-alpha.2 */
+    removeAllListeners(eventName?: string | symbol): this;
+    /** Synchronously emit an event. @since 0.0.0-alpha.2 */
+    emit(eventName: string | symbol, ...args: any[]): boolean;
+  }
+
+  /**
+   * Return `true` if `fd` refers to a TTY terminal device, otherwise `false`.
+   *
+   * @param fd Numeric file descriptor (for example `0`, `1`, or `2`).
+   * @returns `true` if `fd` is associated with a TTY, otherwise `false`.
+   * @since 0.0.0-alpha.2
+   */
+  export function isatty(fd: number): boolean;
+
+  /**
+   * Default export mirroring `node:tty` named exports.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  const _default: {
+    /** Return `true` if `fd` is a TTY. @since 0.0.0-alpha.2 */
+    isatty: typeof isatty;
+    /** TTY `ReadStream` constructor. @since 0.0.0-alpha.2 */
+    ReadStream: typeof ReadStream;
+    /** TTY `WriteStream` constructor. @since 0.0.0-alpha.2 */
+    WriteStream: typeof WriteStream;
+  };
+  /**
+   * Default export object providing the `node:tty` API.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export default _default;
+}

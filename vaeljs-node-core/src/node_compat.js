@@ -6,6 +6,7 @@
     const hasFsPromises = host.hasFsPromises !== undefined ? Boolean(host.hasFsPromises) : isV8;
     const hasAsyncZlib = host.hasAsyncZlib !== undefined ? Boolean(host.hasAsyncZlib) : isV8;
     const hasAsyncCrypto = host.hasAsyncCrypto !== undefined ? Boolean(host.hasAsyncCrypto) : isV8;
+    let wrapAsyncCallback = null;
 
     const MAX_CHILD_ARGS = 4096;
     const MAX_CHILD_ENV = 4096;

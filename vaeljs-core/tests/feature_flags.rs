@@ -739,3 +739,126 @@ if (imported) throw new Error("vael:archive was importable while disabled");
 "#)
     .expect("archive absent");
 }
+
+#[test]
+#[cfg(feature = "vael-redis")]
+fn redis_is_present_when_its_feature_is_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (!list.includes("vael:redis")) {
+    throw new Error(`redis is missing from the list: ${JSON.stringify(list)}`);
+}
+const registry = Vael.getBuiltInModule("vael:redis");
+if (!registry || typeof registry !== "object" || !Object.isFrozen(registry)) {
+    throw new Error("the redis registry object is missing or unfrozen");
+}
+if (Vael.getBuiltInModule("redis") !== undefined) {
+    throw new Error("the registry accepted a bare redis name");
+}
+const ns = await import("vael:redis");
+if (ns === registry || ns.connect !== registry.connect || ns.RedisError !== registry.RedisError) {
+    throw new Error("vael:redis namespace/registry mismatch");
+}
+"#)
+    .expect("redis feature");
+}
+
+#[test]
+#[cfg(not(feature = "vael-redis"))]
+fn redis_is_absent_when_its_feature_is_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (list.includes("vael:redis") || list.includes("redis")) {
+    throw new Error(`redis is still listed: ${JSON.stringify(list)}`);
+}
+if (Vael.getBuiltInModule("vael:redis") !== undefined || Vael.getBuiltInModule("redis") !== undefined) {
+    throw new Error("redis registry entry is still present");
+}
+let imported = false;
+try { await import("vael:redis"); imported = true; } catch {}
+if (imported) throw new Error("vael:redis was importable while disabled");
+"#)
+    .expect("redis absent");
+}
+
+#[test]
+#[cfg(feature = "vael-nats")]
+fn nats_is_present_when_its_feature_is_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (!list.includes("vael:nats")) {
+    throw new Error(`nats is missing from the list: ${JSON.stringify(list)}`);
+}
+const registry = Vael.getBuiltInModule("vael:nats");
+if (!registry || typeof registry !== "object" || !Object.isFrozen(registry)) {
+    throw new Error("the nats registry object is missing or unfrozen");
+}
+if (Vael.getBuiltInModule("nats") !== undefined) {
+    throw new Error("the registry accepted a bare nats name");
+}
+const ns = await import("vael:nats");
+if (ns === registry || ns.connect !== registry.connect || ns.NatsError !== registry.NatsError) {
+    throw new Error("vael:nats namespace/registry mismatch");
+}
+"#)
+    .expect("nats feature");
+}
+
+#[test]
+#[cfg(not(feature = "vael-nats"))]
+fn nats_is_absent_when_its_feature_is_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (list.includes("vael:nats") || list.includes("nats")) {
+    throw new Error(`nats is still listed: ${JSON.stringify(list)}`);
+}
+if (Vael.getBuiltInModule("vael:nats") !== undefined || Vael.getBuiltInModule("nats") !== undefined) {
+    throw new Error("nats registry entry is still present");
+}
+let imported = false;
+try { await import("vael:nats"); imported = true; } catch {}
+if (imported) throw new Error("vael:nats was importable while disabled");
+"#)
+    .expect("nats absent");
+}
+
+#[test]
+#[cfg(feature = "vael-amqp")]
+fn amqp_is_present_when_its_feature_is_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (!list.includes("vael:amqp")) {
+    throw new Error(`amqp is missing from the list: ${JSON.stringify(list)}`);
+}
+const registry = Vael.getBuiltInModule("vael:amqp");
+if (!registry || typeof registry !== "object" || !Object.isFrozen(registry)) {
+    throw new Error("the amqp registry object is missing or unfrozen");
+}
+if (Vael.getBuiltInModule("amqp") !== undefined) {
+    throw new Error("the registry accepted a bare amqp name");
+}
+const ns = await import("vael:amqp");
+if (ns === registry || ns.connect !== registry.connect || ns.AmqpError !== registry.AmqpError) {
+    throw new Error("vael:amqp namespace/registry mismatch");
+}
+"#)
+    .expect("amqp feature");
+}
+
+#[test]
+#[cfg(not(feature = "vael-amqp"))]
+fn amqp_is_absent_when_its_feature_is_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (list.includes("vael:amqp") || list.includes("amqp")) {
+    throw new Error(`amqp is still listed: ${JSON.stringify(list)}`);
+}
+if (Vael.getBuiltInModule("vael:amqp") !== undefined || Vael.getBuiltInModule("amqp") !== undefined) {
+    throw new Error("amqp registry entry is still present");
+}
+let imported = false;
+try { await import("vael:amqp"); imported = true; } catch {}
+if (imported) throw new Error("vael:amqp was importable while disabled");
+"#)
+    .expect("amqp absent");
+}

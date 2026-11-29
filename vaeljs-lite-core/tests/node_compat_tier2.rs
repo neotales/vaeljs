@@ -1,0 +1,346 @@
+#![cfg(feature = "node-compat")]
+
+use std::fs;
+use std::path::Path;
+
+use vaeljs_lite_core::Runtime;
+
+fn run(source: &str) -> Result<(), vaeljs_lite_core::Error> {
+    let mut rt = Runtime::new()?;
+    rt.run_source("node_compat_tier2_test.js", source)
+}
+
+fn escape_js_str(path: &Path) -> String {
+    path.to_str()
+        .expect("UTF-8 path")
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+}
+
+#[test]
+fn all_27_lite_modules_import_and_rejects_v8_only_tier2_and_globals() {
+    run(r#"
+import dcDefault, {
+    Channel,
+    TracingChannel,
+    channel,
+    hasSubscribers,
+    subscribe,
+    unsubscribe,
+    tracingChannel,
+} from "node:diagnostics_channel";
+import perfDefault, {
+    PerformanceEntry,
+    PerformanceMark,
+    PerformanceMeasure,
+    PerformanceObserver,
+    constants as perfConstants,
+    performance,
+} from "node:perf_hooks";
+import ttyDefault, { isatty } from "node:tty";
+import modDefault, {
+    builtinModules,
+    createRequire,
+    findPackageJSON,
+    isBuiltin,
+    syncBuiltinESMExports,
+} from "node:module";
+import nodeConsoleDefault, {
+    Console,
+    log as consoleLog,
+    assert as consoleAssert,
+    count as consoleCount,
+    time as consoleTime,
+    timeEnd as consoleTimeEnd,
+} from "node:console";
+import { strictEqual, ok } from "node:assert";
+
+strictEqual(typeof Channel, "function");
+strictEqual(typeof TracingChannel, "function");
+strictEqual(typeof channel, "function");
+strictEqual(typeof hasSubscribers, "function");
+strictEqual(typeof subscribe, "function");
+strictEqual(typeof unsubscribe, "function");
+strictEqual(typeof tracingChannel, "function");
+strictEqual(dcDefault.channel, channel);
+
+strictEqual(typeof PerformanceEntry, "function");
+strictEqual(typeof PerformanceMark, "function");
+strictEqual(typeof PerformanceMeasure, "function");
+strictEqual(typeof PerformanceObserver, "function");
+strictEqual(typeof perfConstants, "object");
+strictEqual(typeof performance.now, "function");
+strictEqual(perfDefault.performance, performance);
+strictEqual(perfDefault.monitorEventLoopDelay, undefined);
+
+strictEqual(typeof isatty, "function");
+strictEqual(ttyDefault.isatty, isatty);
+strictEqual(ttyDefault.ReadStream, undefined);
+strictEqual(ttyDefault.WriteStream, undefined);
+
+ok(Array.isArray(builtinModules));
+strictEqual(Object.isFrozen(builtinModules), true);
+strictEqual(typeof createRequire, "function");
+strictEqual(typeof findPackageJSON, "function");
+strictEqual(typeof isBuiltin, "function");
+strictEqual(typeof syncBuiltinESMExports, "function");
+strictEqual(modDefault.builtinModules, builtinModules);
+
+strictEqual(typeof Console, "function");
+strictEqual(typeof consoleLog, "function");
+strictEqual(typeof consoleAssert, "function");
+strictEqual(typeof consoleCount, "function");
+strictEqual(typeof consoleTime, "function");
+strictEqual(typeof consoleTimeEnd, "function");
+strictEqual(nodeConsoleDefault.Console, Console);
+
+// Zero ambient global leakage
+for (const key of [
+    "performance",
+    "PerformanceEntry",
+    "PerformanceMark",
+    "PerformanceMeasure",
+    "PerformanceObserver",
+    "Channel",
+    "TracingChannel",
+    "require",
+    "process",
+    "Buffer",
+    "URL",
+    "setTimeout",
+    "ReadableStream",
+    "TextEncoder",
+    "crypto",
+]) {
+    strictEqual(globalThis[key], undefined, `globalThis.${key} must be undefined`);
+}
+
+// Dynamic import of all 27 Lite-supported node:* modules
+const all27 = [
+    "node:assert",
+    "node:assert/strict",
+    "node:buffer",
+    "node:child_process",
+    "node:console",
+    "node:crypto",
+    "node:diagnostics_channel",
+    "node:events",
+    "node:fs",
+    "node:module",
+    "node:os",
+    "node:path",
+    "node:path/posix",
+    "node:path/win32",
+    "node:perf_hooks",
+    "node:process",
+    "node:querystring",
+    "node:stream",
+    "node:stream/consumers",
+    "node:stream/promises",
+    "node:stream/web",
+    "node:string_decoder",
+    "node:tty",
+    "node:url",
+    "node:util",
+    "node:util/types",
+    "node:zlib",
+];
+for (const spec of all27) {
+    const ns = await import(spec);
+    if (!ns || ns.default === undefined) {
+        throw new Error(`dynamic import(${spec}) missing default export`);
+    }
+}
+
+// V8-only Tier 1 and Tier 2 modules must be rejected on Lite
+for (const v8Only of [
+    "node:fs/promises",
+    "node:timers",
+    "node:timers/promises",
+    "node:net",
+    "node:tls",
+    "node:http",
+    "node:https",
+    "node:dns",
+    "node:dns/promises",
+    "node:readline",
+    "node:readline/promises",
+    "node:async_hooks",
+]) {
+    let loaded = false;
+    try {
+        await import(v8Only);
+        loaded = true;
+    } catch {
+        // expected
+    }
+    strictEqual(loaded, false, `${v8Only} must be rejected on Lite`);
+}
+"#)
+    .expect("all 27 Lite modules and V8-only rejections");
+}
+
+#[test]
+fn diagnostics_channel_perf_hooks_tty_console_behavior() {
+    run(r#"
+import { strictEqual, deepStrictEqual, ok } from "node:assert";
+import {
+    channel,
+    hasSubscribers,
+    subscribe,
+    unsubscribe,
+    tracingChannel,
+} from "node:diagnostics_channel";
+import { performance, PerformanceObserver, constants as perfConstants } from "node:perf_hooks";
+import { isatty } from "node:tty";
+import { Console } from "node:console";
+
+// node:diagnostics_channel
+const seen = [];
+const handler = (msg, name) => seen.push({ msg, name });
+strictEqual(hasSubscribers("lite:test"), false);
+subscribe("lite:test", handler);
+strictEqual(hasSubscribers("lite:test"), true);
+const ch = channel("lite:test");
+ch.publish({ n: 42 });
+strictEqual(seen.length, 1);
+strictEqual(seen[0].msg.n, 42);
+strictEqual(seen[0].name, "lite:test");
+strictEqual(unsubscribe("lite:test", handler), true);
+strictEqual(hasSubscribers("lite:test"), false);
+
+const tc = tracingChannel("lite:trace");
+const events = [];
+tc.subscribe({
+    start: (ctx) => events.push(["start", ctx.op]),
+    end: (ctx) => events.push(["end", ctx.result]),
+});
+const sum = tc.traceSync((a, b) => a + b, { op: "add" }, null, 20, 22);
+strictEqual(sum, 42);
+deepStrictEqual(events, [["start", "add"], ["end", 42]]);
+
+// node:perf_hooks
+const observed = [];
+const obs = new PerformanceObserver((list) => {
+    for (const e of list.getEntries()) {
+        observed.push(e.name);
+    }
+});
+obs.observe({ entryTypes: ["mark", "measure"] });
+
+ok(typeof performance.timeOrigin === "number" && performance.timeOrigin > 0);
+const t0 = performance.now();
+ok(typeof t0 === "number" && t0 >= 0);
+const m1 = performance.mark("a", { detail: { step: 1 } });
+strictEqual(m1.entryType, "mark");
+strictEqual(m1.duration, 0);
+const m2 = performance.mark("b");
+const meas = performance.measure("a-to-b", "a", "b");
+strictEqual(meas.entryType, "measure");
+ok(meas.duration >= 0);
+strictEqual(performance.getEntriesByName("a", "mark").length, 1);
+performance.clearMarks("a");
+strictEqual(performance.getEntriesByName("a", "mark").length, 0);
+performance.clearMeasures();
+strictEqual(performance.getEntriesByType("measure").length, 0);
+ok(perfConstants.NODE_PERFORMANCE_GC_MAJOR > 0);
+
+await Promise.resolve();
+await Promise.resolve();
+ok(observed.includes("a"));
+ok(observed.includes("a-to-b"));
+obs.disconnect();
+
+// node:tty
+strictEqual(isatty(-1), false);
+strictEqual(isatty(9999), false);
+strictEqual(typeof isatty(0), "boolean");
+strictEqual(typeof isatty(1), "boolean");
+strictEqual(typeof isatty(2), "boolean");
+
+// node:console
+const outLines = [];
+const errLines = [];
+const custom = new Console({
+    stdout: { write: (chunk) => { outLines.push(chunk); return true; } },
+    stderr: { write: (chunk) => { errLines.push(chunk); return true; } },
+    colorMode: false,
+});
+custom.log("hello", 123);
+custom.warn("careful");
+custom.assert(false, "broken");
+custom.count("hits");
+custom.count("hits");
+custom.countReset("hits");
+custom.group("grp");
+custom.info("inside");
+custom.groupEnd();
+custom.time("t");
+custom.timeLog("t", "mid");
+custom.timeEnd("t");
+custom.trace("here");
+
+ok(outLines.some((s) => s.includes("hello 123")));
+ok(outLines.some((s) => s.includes("hits: 1")));
+ok(outLines.some((s) => s.includes("hits: 2")));
+ok(outLines.some((s) => s.includes("  inside")));
+ok(outLines.some((s) => s.includes("t:")));
+ok(errLines.some((s) => s.includes("careful")));
+ok(errLines.some((s) => s.includes("Assertion failed: broken")));
+ok(errLines.some((s) => s.includes("Trace: here")));
+"#)
+    .expect("Tier 2 shared runtime behavior on Lite");
+}
+
+#[test]
+fn node_module_exports_and_find_package_json() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let pkg_dir = dir.path().join("app");
+    let sub_dir = pkg_dir.join("src").join("nested");
+    fs::create_dir_all(&sub_dir).expect("create nested dir");
+    let pkg_json = pkg_dir.join("package.json");
+    fs::write(&pkg_json, r#"{"name":"vael-lite-pkg","version":"1.0.0"}"#).expect("write pkg");
+    let entry_file = sub_dir.join("index.js");
+    fs::write(&entry_file, "// entry").expect("write entry");
+
+    let expected_pkg = escape_js_str(&pkg_json);
+    let entry_str = escape_js_str(&entry_file);
+
+    let script = format!(
+        r#"
+import {{ strictEqual, ok, throws }} from "node:assert";
+import {{
+    builtinModules,
+    createRequire,
+    findPackageJSON,
+    isBuiltin,
+    syncBuiltinESMExports,
+}} from "node:module";
+
+strictEqual(builtinModules.length, 27);
+for (const expected of ["fs", "path", "console", "diagnostics_channel", "perf_hooks", "tty", "module"]) {{
+    ok(builtinModules.includes(expected), `missing ${{expected}}`);
+}}
+for (const v8Only of ["http", "https", "net", "tls", "dns", "readline", "async_hooks", "fs/promises", "timers"]) {{
+    strictEqual(builtinModules.includes(v8Only), false, `Lite must not list ${{v8Only}}`);
+}}
+
+strictEqual(isBuiltin("node:console"), true);
+strictEqual(isBuiltin("diagnostics_channel"), true);
+strictEqual(isBuiltin("perf_hooks"), true);
+strictEqual(isBuiltin("tty"), true);
+strictEqual(isBuiltin("module"), true);
+strictEqual(isBuiltin("node:http"), false);
+strictEqual(isBuiltin("http"), false);
+strictEqual(isBuiltin("not-a-module"), false);
+
+throws(() => createRequire("{entry_str}"), (err) => err && err.code === "ERR_UNSUPPORTED");
+strictEqual(syncBuiltinESMExports(), undefined);
+
+const found = findPackageJSON(".", "{entry_str}");
+strictEqual(found, "{expected_pkg}");
+"#
+    );
+
+    run(&script).expect("node:module tests on Lite");
+}

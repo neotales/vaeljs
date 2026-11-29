@@ -700,7 +700,8 @@
             if (typeof callback !== "function") {
                 throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "Callback must be a function");
             }
-            scheduleMicrotask(() => callback(...args));
+            const wrapped = wrapAsyncCallback ? wrapAsyncCallback(callback) : callback;
+            scheduleMicrotask(() => wrapped(...args));
         },
         uptime() {
             const elapsed = BigInt(host.processHrtimeNanos()) - processStartNanos;

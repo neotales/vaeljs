@@ -3,8 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use vaeljs_dts::{
-    Profile, expected_exports, files, globals_dts, module_dts, parse_declared_exports,
-    render_bundle, write_types_dir,
+    OPTIONAL_V8_VAEL_MODULES, Profile, expected_exports, files, globals_dts, module_dts,
+    parse_declared_exports, render_bundle, write_types_dir,
 };
 
 const ALWAYS_FORBIDDEN_GLOBALS: &[&str] = &[
@@ -31,6 +31,7 @@ const VAEL_AND_GLOBAL_FORBIDDEN: &[&str] = &[
 
 const V8_SPECIFIERS: &[&str] = &[
     "vael:age",
+    "vael:amqp",
     "vael:ansi",
     "vael:archive",
     "vael:assert",
@@ -50,9 +51,11 @@ const V8_SPECIFIERS: &[&str] = &[
     "vael:fs",
     "vael:fs/acl",
     "vael:http",
+    "vael:nats",
     "vael:os",
     "vael:os/dirs",
     "vael:path",
+    "vael:redis",
     "vael:slices",
     "vael:ssh",
     "vael:stdio",
@@ -64,18 +67,30 @@ const V8_SPECIFIERS: &[&str] = &[
     "vael:uuid/v7",
     "node:assert",
     "node:assert/strict",
+    "node:async_hooks",
     "node:buffer",
     "node:child_process",
+    "node:console",
     "node:crypto",
+    "node:diagnostics_channel",
+    "node:dns",
+    "node:dns/promises",
     "node:events",
     "node:fs",
     "node:fs/promises",
+    "node:http",
+    "node:https",
+    "node:module",
+    "node:net",
     "node:os",
     "node:path",
     "node:path/posix",
     "node:path/win32",
+    "node:perf_hooks",
     "node:process",
     "node:querystring",
+    "node:readline",
+    "node:readline/promises",
     "node:stream",
     "node:stream/consumers",
     "node:stream/promises",
@@ -83,6 +98,8 @@ const V8_SPECIFIERS: &[&str] = &[
     "node:string_decoder",
     "node:timers",
     "node:timers/promises",
+    "node:tls",
+    "node:tty",
     "node:url",
     "node:util",
     "node:util/types",
@@ -121,13 +138,17 @@ const LITE_SPECIFIERS: &[&str] = &[
     "node:assert/strict",
     "node:buffer",
     "node:child_process",
+    "node:console",
     "node:crypto",
+    "node:diagnostics_channel",
     "node:events",
     "node:fs",
+    "node:module",
     "node:os",
     "node:path",
     "node:path/posix",
     "node:path/win32",
+    "node:perf_hooks",
     "node:process",
     "node:querystring",
     "node:stream",
@@ -135,6 +156,7 @@ const LITE_SPECIFIERS: &[&str] = &[
     "node:stream/promises",
     "node:stream/web",
     "node:string_decoder",
+    "node:tty",
     "node:url",
     "node:util",
     "node:util/types",
@@ -143,13 +165,25 @@ const LITE_SPECIFIERS: &[&str] = &[
 
 const V8_ONLY_SPECIFIERS: &[&str] = &[
     "vael:age",
+    "vael:amqp",
     "vael:cron",
     "vael:db",
     "vael:http",
+    "vael:nats",
+    "vael:redis",
     "vael:stdio",
+    "node:async_hooks",
+    "node:dns",
+    "node:dns/promises",
     "node:fs/promises",
+    "node:http",
+    "node:https",
+    "node:net",
+    "node:readline",
+    "node:readline/promises",
     "node:timers",
     "node:timers/promises",
+    "node:tls",
 ];
 
 /// Validates balanced delimiters `{}` / `()` / `[]` and closed comments/strings
@@ -282,6 +316,22 @@ fn assert_no_forbidden_globals(label: &str, source: &str, is_node_module: bool) 
             "fetch(input: string | FetchInput, init?: FetchInit): Promise<HttpResponse>;",
             "",
         )
+        .replace(
+            "fetch(\n      stream: string,\n      consumer: string,\n      options?: JetStreamFetchOptions,\n    ): Promise<NatsMessage[]>;",
+            "",
+        )
+        .replace(
+            "setTimeout(timeout: number, callback?: () => void): this;",
+            "",
+        )
+        .replace(
+            "setTimeout(msecs: number, callback?: () => void): this;",
+            "",
+        )
+        .replace(
+            "setTimeout(msecs?: number, callback?: () => void): this;",
+            "",
+        )
         .replace(".fetch(", ".(")
         .replace("vael:fetch", "vael:")
         .replace("./vael/fetch.d.ts", "./vael/.d.ts");
@@ -392,6 +442,29 @@ fn profile_specifiers_and_metadata_match_expectations() {
             "V8-only specifier {specifier} must not exist in Lite"
         );
     }
+
+    assert_eq!(
+        OPTIONAL_V8_VAEL_MODULES,
+        &["vael:redis", "vael:nats", "vael:amqp"]
+    );
+    for specifier in OPTIONAL_V8_VAEL_MODULES {
+        assert!(module_dts(Profile::V8, specifier).is_some());
+        assert!(module_dts(Profile::Lite, specifier).is_none());
+    }
+    assert_eq!(
+        v8_expected
+            .iter()
+            .filter(|s| s.starts_with("node:"))
+            .count(),
+        39
+    );
+    assert_eq!(
+        lite_expected
+            .iter()
+            .filter(|s| s.starts_with("node:"))
+            .count(),
+        27
+    );
 }
 
 #[test]
@@ -725,6 +798,18 @@ fn globals_and_index_match_profile_surfaces() {
             "Profile::V8 node:fs must declare `{v8_only_fs}`"
         );
     }
+
+    let lite_perf = module_dts(Profile::Lite, "node:perf_hooks").expect("Lite node:perf_hooks dts");
+    let v8_perf = module_dts(Profile::V8, "node:perf_hooks").expect("V8 node:perf_hooks dts");
+    assert!(!lite_perf.contains("monitorEventLoopDelay"));
+    assert!(v8_perf.contains("export function monitorEventLoopDelay("));
+
+    let lite_tty = module_dts(Profile::Lite, "node:tty").expect("Lite node:tty dts");
+    let v8_tty = module_dts(Profile::V8, "node:tty").expect("V8 node:tty dts");
+    assert!(!lite_tty.contains("ReadStream"));
+    assert!(!lite_tty.contains("WriteStream"));
+    assert!(v8_tty.contains("export class ReadStream"));
+    assert!(v8_tty.contains("export class WriteStream"));
 
     for profile in [Profile::V8, Profile::Lite] {
         let profile_files = files(profile);

@@ -157,18 +157,30 @@ for (const specifier of list) {{
 const nodeList = [
     "node:assert",
     "node:assert/strict",
+    "node:async_hooks",
     "node:buffer",
     "node:child_process",
+    "node:console",
     "node:crypto",
+    "node:diagnostics_channel",
+    "node:dns",
+    "node:dns/promises",
     "node:events",
     "node:fs",
     "node:fs/promises",
+    "node:http",
+    "node:https",
+    "node:module",
+    "node:net",
     "node:os",
     "node:path",
     "node:path/posix",
     "node:path/win32",
+    "node:perf_hooks",
     "node:process",
     "node:querystring",
+    "node:readline",
+    "node:readline/promises",
     "node:stream",
     "node:stream/consumers",
     "node:stream/promises",
@@ -176,6 +188,8 @@ const nodeList = [
     "node:string_decoder",
     "node:timers",
     "node:timers/promises",
+    "node:tls",
+    "node:tty",
     "node:url",
     "node:util",
     "node:util/types",
@@ -243,11 +257,20 @@ writeTextFile(reportPath, JSON.stringify(report));
     let bundle = render_bundle(Profile::V8);
     let declared = parse_declared_exports(&bundle);
 
+    let vael_enabled = |spec: &str| {
+        if vaeljs_dts::OPTIONAL_V8_VAEL_MODULES.contains(&spec) {
+            (spec == "vael:redis" && cfg!(feature = "vael-redis"))
+                || (spec == "vael:nats" && cfg!(feature = "vael-nats"))
+                || (spec == "vael:amqp" && cfg!(feature = "vael-amqp"))
+        } else {
+            true
+        }
+    };
     let expected_specs: Vec<&str> = expected.iter().map(|m| m.specifier).collect();
     let expected_vael: Vec<_> = expected
         .iter()
         .zip(declared.iter())
-        .filter(|(exp, _)| exp.specifier.starts_with("vael:"))
+        .filter(|(exp, _)| exp.specifier.starts_with("vael:") && vael_enabled(exp.specifier))
         .collect();
     let expected_node: Vec<_> = expected
         .iter()

@@ -714,13 +714,25 @@ impl Runtime {
             .max_blocking_threads(4)
             .enable_time()
             .thread_name("vaeljs-v8");
-        #[cfg(feature = "vael-http")]
+        #[cfg(any(
+            feature = "vael-http",
+            feature = "vael-redis",
+            feature = "vael-nats",
+            feature = "vael-amqp",
+            feature = "node-compat"
+        ))]
         driver_builder.enable_io();
         let driver = driver_builder.build().map_err(Error::Executor)?;
 
         let mut ops_builder = tokio::runtime::Builder::new_current_thread();
         ops_builder.enable_time().thread_name("vaeljs-ops");
-        #[cfg(feature = "vael-http")]
+        #[cfg(any(
+            feature = "vael-http",
+            feature = "vael-redis",
+            feature = "vael-nats",
+            feature = "vael-amqp",
+            feature = "node-compat"
+        ))]
         ops_builder.enable_io();
         let ops = match ops_builder.build() {
             Ok(ops) => ops,
@@ -766,6 +778,12 @@ impl Runtime {
         extensions.push(crate::fetch::vaeljs_fetch::init());
         #[cfg(feature = "vael-http")]
         extensions.push(crate::http::vaeljs_http::init());
+        #[cfg(feature = "vael-redis")]
+        extensions.push(crate::messaging::vaeljs_redis::init());
+        #[cfg(feature = "vael-nats")]
+        extensions.push(crate::messaging::vaeljs_nats::init());
+        #[cfg(feature = "vael-amqp")]
+        extensions.push(crate::messaging::vaeljs_amqp::init());
         #[cfg(feature = "vael-template")]
         extensions.push(crate::template::vaeljs_template::init());
         #[cfg(feature = "node-compat")]

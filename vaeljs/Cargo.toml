@@ -36,6 +36,11 @@ vael-fetch = ["vaeljs-core/vael-fetch"]
 vael-fmt = ["vaeljs-core/vael-fmt"]
 # Enables `vael:http` in `vaeljs-core`. Opt-outable with `--no-default-features`.
 vael-http = ["vaeljs-core/vael-http"]
+# Opt-in messaging clients (`vael:redis`, `vael:nats`, `vael:amqp`) in `vaeljs-core`.
+vael-redis = ["vaeljs-core/vael-redis"]
+vael-nats = ["vaeljs-core/vael-nats"]
+vael-amqp = ["vaeljs-core/vael-amqp"]
+vael-messaging = ["vaeljs-core/vael-messaging"]
 # Enables `vael:template` in `vaeljs-core`. Opt-outable with `--no-default-features`.
 vael-template = ["vaeljs-core/vael-template"]
 # Enables `node:*` compatibility modules in `vaeljs-core`. Opt-outable with `--no-default-features`.

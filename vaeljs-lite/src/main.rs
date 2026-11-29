@@ -1125,7 +1125,7 @@ fn vael_modules_help() -> String {
 }
 
 #[cfg(feature = "node-compat")]
-const NODE_MODULES_HELP: &str = "\n  node:assert, node:assert/strict, node:buffer, node:child_process, node:crypto, node:events, node:fs, node:os, node:path, node:path/posix, node:path/win32, node:process, node:querystring, node:stream, node:stream/consumers, node:stream/promises, node:stream/web, node:string_decoder, node:url, node:util, node:util/types, node:zlib (unless --no-node-compat)";
+const NODE_MODULES_HELP: &str = "\n  node:assert, node:assert/strict, node:buffer, node:child_process, node:console, node:crypto, node:diagnostics_channel, node:events, node:fs, node:module, node:os, node:path, node:path/posix, node:path/win32, node:perf_hooks, node:process, node:querystring, node:stream, node:stream/consumers, node:stream/promises, node:stream/web, node:string_decoder, node:tty, node:url, node:util, node:util/types, node:zlib (unless --no-node-compat)";
 #[cfg(not(feature = "node-compat"))]
 const NODE_MODULES_HELP: &str = "";
 

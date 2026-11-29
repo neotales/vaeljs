@@ -7,7 +7,7 @@ Fast, secure-by-default JavaScript and TypeScript runtimes for automation, Go-st
 - **Erasable TypeScript out of the box:** Run `.ts`, `.mts`, `.js`, and `.mjs` directly without a build step (`enum`, `namespace`, and transforms are rejected; no type-checking).
 - **Explicit `vael:*` standard library:** Canonical specifiers (`vael:http`, `vael:db`, `vael:template`, `vael:fs`, `vael:ssh`, `vael:crypto`, `vael:age`, `vael:cron`, `vael:test`, and more).
 - **Zero-`node_modules` `npm:`, remote & `vael.jsonc`:** Content-verified CAS cache, `vael.lock` v1, `.npmrc` scoped auth (`${ENV_VAR}`), `jsr:` / `gh:` / `https:` imports, `vael.jsonc` workspaces, and zero install scripts across both runtimes.
-- **Opt-outable `node:*` compatibility:** Core `node:*` modules (`25` in `vjs`, `22` sync in `vjs-lite`) enabled by default (`--no-node-compat` to disable).
+- **Opt-outable `node:*` compatibility:** Core `node:*` modules (`39` in `vjs`, `27` sync in `vjs-lite`) enabled by default (`--no-node-compat` to disable).
 - **Go-style frameworkless web apps:** Immutable `(req, ctx) => Response` handlers over `vael:http` `ServeMux`, SQLite via `vael:db`, and XSS-safe `vael:template`.
 
 ## Quick Start
@@ -42,7 +42,7 @@ Remote loading (`https:`, `gh:`, `github:`, `jsr:`, and network `npm:` fetches) 
 | **Rust `Vael.engine`** | `"vael"` | `"vael-lite"` |
 | **Erasable `.ts` / `.mts`** | Yes (`deno_ast`) | Yes (`deno_ast`, opt-outable) |
 | **Async I/O, Timers & Server** | Yes (Tokio + Hyper + `vael:http` / `vael:db` / `vael:cron`) | Job queue only (no host timers or TCP server) |
-| **Built-in Modules** | 57 total (`32 vael:*` + `25 node:*`) | 49 total (`27 vael:*` + `22 node:*`, opt-outable) |
+| **Built-in Modules** | 71 default (`32 vael:*` + `39 node:*`; +3 opt-in `vael:{redis,nats,amqp}`) | 54 total (`27 vael:*` + `27 node:*`, opt-outable) |
 | **`npm:`, Remote & `vael.jsonc`** | Yes (`npm:`, `jsr:`, `gh:`/`github:`, `https:`, `vael.jsonc`; remote opt-in) | Yes (`npm:`, `jsr:`, `gh:`/`github:`, `https:`, `vael.jsonc`; blocking `ureq` + `rustls`, opt-outable) |
 | **Embedding Footprint** | Full V8 + Tokio + Hyper (`vaeljs-core`) | Small, zero-V8 / zero-Tokio / zero-Hyper (`vaeljs-lite-core`, `--no-default-features`) |
 
@@ -56,6 +56,7 @@ Built-ins are imported strictly by canonical `vael:*` or `node:*` specifiers (ba
 | --- | --- | --- | --- |
 | `vael:http` | Go 1.22+ `ServeMux`, middleware, `.static()`, `serve()`, zero-socket `.fetch()` | `vjs` | [vael:http](https://vaeljs.com/modules/vael-http/) |
 | `vael:db` | SQLite (`openSqlite`), opt-in PostgreSQL/MySQL/MariaDB/SQL Server (`connect`), `@name`/`?` bindings, `transaction()` | `vjs` | [vael:db](https://vaeljs.com/modules/vael-db/) |
+| `vael:redis`, `vael:nats`, `vael:amqp` | Opt-in (`vael-redis`, `vael-nats`, `vael-amqp`, or `vael-messaging`) pure-Rust Redis RESP2/3, NATS + JetStream, and AMQP 0-9-1 clients over TCP/rustls | `vjs` (opt-in) | [all modules](https://vaeljs.com/modules/overview/) |
 | `vael:template` | Go `text/template` + Sprig helpers with `htmlEscape` | Both | [vael:template](https://vaeljs.com/modules/vael-template/) |
 | `vael:archive` | Hardened `tar`, `tar.gz`, `tar.zst`, and `zip` pack/unpack/list/read/extract/create (8 sync; +4 async on `vjs`) | Both | [vael:archive](https://vaeljs.com/modules/vael-archive/) |
 | `vael:fs`, `vael:fs/acl` | Bounded sync filesystem ops, `writeFileAtomic`, POSIX modes/ACLs, xattrs, and Windows DACLs | Both | [vael:fs](https://vaeljs.com/modules/vael-fs/) |
@@ -66,7 +67,7 @@ Built-ins are imported strictly by canonical `vael:*` or `node:*` specifiers (ba
 | `vael:chars`, `vael:strings`, `vael:slices` | Unicode char classes, Unicode 16.0 case-folding, live array/char slices | Both | [vael:chars](https://vaeljs.com/modules/vael-chars/), [vael:strings](https://vaeljs.com/modules/vael-strings/), [vael:slices](https://vaeljs.com/modules/vael-slices/) |
 | `vael:test`, `vael:assert` | Registration test runner and structural/Promise assertions | Both | [vael:test](https://vaeljs.com/modules/vael-test/), [vael:assert](https://vaeljs.com/modules/vael-assert/) |
 | `vael:cron`, `vael:console`, `vael:stdio`, `vael:uuid` | UTC cron (`vjs`), formatted console, stdio (`vjs`), UUID v4/v7 | Both / `vjs` | [vael:cron](https://vaeljs.com/modules/vael-cron/), [vael:console](https://vaeljs.com/modules/vael-console/), [vael:stdio](https://vaeljs.com/modules/vael-stdio/), [vael:uuid](https://vaeljs.com/modules/vael-uuid/) |
-| `node:*` | `assert` (`strict`), `buffer`, `child_process`, `crypto`, `events`, `fs`, `fs/promises` (`vjs`), `os`, `path` (`posix`, `win32`), `process`, `querystring`, `stream` (`promises`, `web`, `consumers`), `string_decoder`, `timers` (`promises`, `vjs`), `url`, `util` (`types`), `zlib` | Both | [all modules](https://vaeljs.com/modules/overview/) |
+| `node:*` | `assert` (`strict`), `async_hooks` (`vjs`), `buffer`, `child_process`, `console`, `crypto`, `diagnostics_channel`, `dns` (`promises`, `vjs`), `events`, `fs`, `fs/promises` (`vjs`), `http` (`vjs`), `https` (`vjs`), `module`, `net` (`vjs`), `os`, `path` (`posix`, `win32`), `perf_hooks`, `process`, `querystring`, `readline` (`promises`, `vjs`), `stream` (`promises`, `web`, `consumers`), `string_decoder`, `timers` (`promises`, `vjs`), `tls` (`vjs`), `tty`, `url`, `util` (`types`), `zlib` | Both | [all modules](https://vaeljs.com/modules/overview/) |
 
 ## Embedding in Rust (`vaeljs-lite-core`)
 

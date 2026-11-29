@@ -116,6 +116,8 @@ jobs:
             -p vaeljs-remote --no-default-features
           RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps \
             -p vaeljs-module-policy --all-features
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps \
+            -p vaeljs-messaging-core --all-features
 
       - name: Lint size-tracking shell scripts
         run: shellcheck -x -P eng/size eng/size/*.sh
@@ -131,7 +133,7 @@ jobs:
       - name: Install pinned Rust toolchain
         run: |
           set -euo pipefail
-          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component clippy
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Cache Cargo dependencies and build artifacts
@@ -148,6 +150,20 @@ jobs:
 
       - name: Check vaeljs CLI (vael-db-all)
         run: cargo check --locked -p vaeljs --features vael-db-all
+
+      - name: Test vaeljs-core messaging integration (vael-messaging)
+        run: cargo test --locked -p vaeljs-core --features vael-messaging --test messaging --test dts_drift --test feature_flags
+
+      - name: Check vaeljs CLI (vael-messaging)
+        run: cargo check --locked -p vaeljs --features vael-messaging
+
+      - name: Verify vaeljs-core solo-feature compilation and clippy
+        run: |
+          set -euo pipefail
+          for feat in node-compat vael-redis vael-nats vael-amqp; do
+            cargo check --locked -p vaeljs-core --no-default-features --features "${feat}" --all-targets
+            cargo clippy --locked -p vaeljs-core --no-default-features --features "${feat}" --all-targets -- -D warnings
+          done
 
       - name: Run shared JS/TS tests on vjs
         run: |
@@ -234,6 +250,22 @@ jobs:
       - name: Clippy vaeljs-dbapi (all features)
         run: cargo clippy --locked -p vaeljs-dbapi --all-features --all-targets -- -D warnings
 
+      - name: Test vaeljs-messaging-core (all features and no default features)
+        run: |
+          set -euo pipefail
+          cargo test --locked -p vaeljs-messaging-core --all-features
+          cargo test --locked -p vaeljs-messaging-core --no-default-features
+
+      - name: Verify vaeljs-messaging-core solo-feature compilation
+        run: |
+          set -euo pipefail
+          for feat in redis nats amqp; do
+            cargo check --locked -p vaeljs-messaging-core --no-default-features --features "${feat}" --all-targets
+          done
+
+      - name: Clippy vaeljs-messaging-core (all features)
+        run: cargo clippy --locked -p vaeljs-messaging-core --all-features --all-targets -- -D warnings
+
       - name: Test vaeljs-lite-core and vaeljs-lite (default features)
         run: cargo test --locked -p vaeljs-lite-core -p vaeljs-lite
 
@@ -289,7 +321,7 @@ jobs:
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Verify V8 graph excludes QuickJS
+      - name: Verify V8 graph excludes QuickJS and default vaeljs excludes vaeljs-messaging-core
         run: |
           set -euo pipefail
           v8_default_tree=$(cargo tree --locked --prefix none)
@@ -305,14 +337,19 @@ jobs:
             grep -E '^rquickjs(-core|-sys)? v' <<<"${vaeljs_tree}" >&2
             exit 1
           fi
+          if grep -Eq '^vaeljs-messaging-core v' <<<"${vaeljs_tree}"; then
+            echo "ERROR: default vaeljs graph unexpectedly contains vaeljs-messaging-core" >&2
+            grep -E '^vaeljs-messaging-core v' <<<"${vaeljs_tree}" >&2
+            exit 1
+          fi
 
-      - name: Verify QuickJS graph excludes V8, deno_core, tokio, and hyper
+      - name: Verify QuickJS graph excludes V8, deno_core, tokio, hyper, tar, and vaeljs-messaging-core
         run: |
           set -euo pipefail
           lite_tree=$(cargo tree --locked -p vaeljs-lite --prefix none)
-          forbidden='^(deno_core|deno_v8|v8|tokio|hyper) v'
+          forbidden='^(deno_core|deno_v8|v8|tokio|hyper|tar|vaeljs-messaging-core) v'
           if grep -Eq "${forbidden}" <<<"${lite_tree}"; then
-            echo "ERROR: vaeljs-lite graph unexpectedly contains V8, deno_core, tokio, or hyper" >&2
+            echo "ERROR: vaeljs-lite graph unexpectedly contains V8, deno_core, tokio, hyper, tar, or vaeljs-messaging-core" >&2
             grep -E "${forbidden}" <<<"${lite_tree}" >&2
             exit 1
           fi
@@ -362,6 +399,15 @@ jobs:
           if grep -Eq "^(${js_engines}) v" <<<"${dbapi_tree}"; then
             echo "ERROR: vaeljs-dbapi normal graph unexpectedly contains a JS engine" >&2
             grep -E "^(${js_engines}) v" <<<"${dbapi_tree}" >&2
+            exit 1
+          fi
+
+          # vaeljs-messaging-core wraps async tokio/rustls messaging clients,
+          # so it must remain free of JS engines without forbidding tokio.
+          messaging_tree=$(cargo tree --locked -e normal -p vaeljs-messaging-core --all-features --prefix none)
+          if grep -Eq "^(${js_engines}) v" <<<"${messaging_tree}"; then
+            echo "ERROR: vaeljs-messaging-core normal graph unexpectedly contains a JS engine" >&2
+            grep -E "^(${js_engines}) v" <<<"${messaging_tree}" >&2
             exit 1
           fi
 

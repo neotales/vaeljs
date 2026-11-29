@@ -3216,11 +3216,15 @@
     const testEnsureHandler = testHarness.ensureHandler;
 
     // __VAEL_HTTP_IMPL__
+    // __VAEL_REDIS_IMPL__
+    // __VAEL_NATS_IMPL__
+    // __VAEL_AMQP_IMPL__
 
     // The key is the canonical `vael:` specifier the loader serves. A bare
     // registry name is never a key: bare imports are not built-in modules.
     const modules = new Map([
         ["vael:age", age],
+        // __VAEL_AMQP_REGISTRY_ENTRY__
         // __VAEL_ANSI_REGISTRY_ENTRY__
         // __VAEL_ARCHIVE_REGISTRY_ENTRY__
         ["vael:assert", assert],
@@ -3235,9 +3239,11 @@
         ["vael:fs", fs],
         ["vael:fs/acl", fsAcl],
         // __VAEL_HTTP_REGISTRY_ENTRY__
+        // __VAEL_NATS_REGISTRY_ENTRY__
         ["vael:os", os],
         ["vael:os/dirs", osDirs],
         ["vael:path", path],
+        // __VAEL_REDIS_REGISTRY_ENTRY__
         // __VAEL_SLICES_REGISTRY_ENTRY__
         ["vael:ssh", ssh],
         ["vael:stdio", stdio],

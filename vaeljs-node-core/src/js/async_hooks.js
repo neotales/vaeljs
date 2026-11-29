@@ -1,0 +1,237 @@
+    // -------------------------------------------------------------------------
+    // node:async_hooks (V8 only)
+    // -------------------------------------------------------------------------
+    let asyncHooksMod = null;
+
+    if (isV8) {
+        let currentAsyncContext = new Map();
+        let currentExecutionAsyncId = 1;
+        let currentTriggerAsyncId = 0;
+        let nextAsyncResourceId = 2;
+
+        function runWithCapturedContext(snapshot, asyncId, trigId, fn, thisArg, args) {
+            const prevContext = currentAsyncContext;
+            const prevExecId = currentExecutionAsyncId;
+            const prevTrigId = currentTriggerAsyncId;
+            currentAsyncContext = snapshot;
+            if (asyncId !== null) currentExecutionAsyncId = asyncId;
+            if (trigId !== null) currentTriggerAsyncId = trigId;
+            try {
+                return fn.apply(thisArg, args);
+            } finally {
+                currentAsyncContext = prevContext;
+                currentExecutionAsyncId = prevExecId;
+                currentTriggerAsyncId = prevTrigId;
+            }
+        }
+
+        function wrapCallbackWithContext(fn) {
+            if (typeof fn !== "function") return fn;
+            const snapshot = currentAsyncContext;
+            const trigId = currentExecutionAsyncId;
+            const execId = nextAsyncResourceId++;
+            return function wrappedAsyncCallback(...args) {
+                return runWithCapturedContext(snapshot, execId, trigId, fn, this, args);
+            };
+        }
+
+        // Propagate context across process.nextTick and node:timers.
+        wrapAsyncCallback = wrapCallbackWithContext;
+
+        // Wire native V8 Promise/continuation hook if host provides one; otherwise
+        // wrap Promise.prototype.then once so Promise chains preserve context.
+        if (typeof host.asyncContextHook === "function") {
+            host.asyncContextHook({
+                capture() {
+                    return {
+                        context: currentAsyncContext,
+                        execId: currentExecutionAsyncId,
+                        trigId: currentTriggerAsyncId,
+                    };
+                },
+                restore(state) {
+                    const prev = {
+                        context: currentAsyncContext,
+                        execId: currentExecutionAsyncId,
+                        trigId: currentTriggerAsyncId,
+                    };
+                    if (state && state.context instanceof Map) {
+                        currentAsyncContext = state.context;
+                        currentExecutionAsyncId = state.execId;
+                        currentTriggerAsyncId = state.trigId;
+                    }
+                    return prev;
+                },
+            });
+        } else {
+            const origPromiseThen = Promise.prototype.then;
+            objectDefineProperty(Promise.prototype, "then", {
+                configurable: true,
+                writable: true,
+                value: function then(onFulfilled, onRejected) {
+                    const wrappedFulfilled = typeof onFulfilled === "function"
+                        ? wrapCallbackWithContext(onFulfilled)
+                        : onFulfilled;
+                    const wrappedRejected = typeof onRejected === "function"
+                        ? wrapCallbackWithContext(onRejected)
+                        : onRejected;
+                    return origPromiseThen.call(this, wrappedFulfilled, wrappedRejected);
+                },
+            });
+        }
+
+        class AsyncLocalStorage {
+            constructor(options) {
+                if (options !== undefined && options !== null && typeof options !== "object") {
+                    throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "options must be an object");
+                }
+                this._enabled = true;
+                this._defaultValue = options ? ownOpt(options, "defaultValue") : undefined;
+                this._name = options && ownOpt(options, "name") !== undefined ? String(options.name) : "";
+            }
+
+            get name() {
+                return this._name;
+            }
+
+            static bind(fn) {
+                if (typeof fn !== "function") {
+                    throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "fn must be a function");
+                }
+                return wrapCallbackWithContext(fn);
+            }
+
+            static snapshot() {
+                const snap = currentAsyncContext;
+                const trigId = currentExecutionAsyncId;
+                return function runSnapshot(fn, ...args) {
+                    if (typeof fn !== "function") {
+                        throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "fn must be a function");
+                    }
+                    return runWithCapturedContext(snap, null, trigId, fn, undefined, args);
+                };
+            }
+
+            disable() {
+                this._enabled = false;
+                if (currentAsyncContext.has(this)) {
+                    const next = new Map(currentAsyncContext);
+                    next.delete(this);
+                    currentAsyncContext = next;
+                }
+            }
+
+            getStore() {
+                if (!this._enabled) return undefined;
+                return currentAsyncContext.has(this) ? currentAsyncContext.get(this) : this._defaultValue;
+            }
+
+            enterWith(store) {
+                this._enabled = true;
+                const next = new Map(currentAsyncContext);
+                next.set(this, store);
+                currentAsyncContext = next;
+            }
+
+            run(store, callback, ...args) {
+                if (typeof callback !== "function") {
+                    throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "callback must be a function");
+                }
+                this._enabled = true;
+                const next = new Map(currentAsyncContext);
+                next.set(this, store);
+                return runWithCapturedContext(next, null, null, callback, undefined, args);
+            }
+
+            exit(callback, ...args) {
+                if (typeof callback !== "function") {
+                    throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "callback must be a function");
+                }
+                if (!this._enabled) {
+                    return callback(...args);
+                }
+                const next = new Map(currentAsyncContext);
+                next.delete(this);
+                return runWithCapturedContext(next, null, null, callback, undefined, args);
+            }
+        }
+
+        class AsyncResource {
+            constructor(type, triggerOrOpts) {
+                if (typeof type !== "string" || type.length === 0) {
+                    throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "type must be a non-empty string");
+                }
+                let trigId = currentExecutionAsyncId;
+                if (typeof triggerOrOpts === "number") {
+                    trigId = triggerOrOpts;
+                } else if (triggerOrOpts && typeof triggerOrOpts === "object") {
+                    const t = ownOpt(triggerOrOpts, "triggerAsyncId");
+                    if (t !== undefined) trigId = Number(t);
+                }
+                this._type = type;
+                this._asyncId = nextAsyncResourceId++;
+                this._triggerAsyncId = trigId;
+                this._snapshot = currentAsyncContext;
+                this._destroyed = false;
+            }
+
+            static bind(fn, type = "bound-anonymous-fn", thisArg) {
+                if (typeof fn !== "function") {
+                    throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "fn must be a function");
+                }
+                const resource = new AsyncResource(type);
+                return resource.bind(fn, thisArg);
+            }
+
+            asyncId() {
+                return this._asyncId;
+            }
+
+            triggerAsyncId() {
+                return this._triggerAsyncId;
+            }
+
+            emitDestroy() {
+                this._destroyed = true;
+                return this;
+            }
+
+            runInAsyncScope(fn, thisArg, ...args) {
+                if (typeof fn !== "function") {
+                    throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "fn must be a function");
+                }
+                return runWithCapturedContext(
+                    this._snapshot,
+                    this._asyncId,
+                    this._triggerAsyncId,
+                    fn,
+                    thisArg,
+                    args,
+                );
+            }
+
+            bind(fn, thisArg) {
+                if (typeof fn !== "function") {
+                    throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "fn must be a function");
+                }
+                const boundTarget = thisArg === undefined ? this : thisArg;
+                const resource = this;
+                const bound = function (...args) {
+                    return resource.runInAsyncScope(fn, thisArg === undefined ? this : boundTarget, ...args);
+                };
+                defineDataProp(bound, "asyncResource", this);
+                return bound;
+            }
+        }
+
+        asyncHooksMod = Object.freeze({
+            AsyncLocalStorage,
+            AsyncResource,
+            executionAsyncId() {
+                return currentExecutionAsyncId;
+            },
+            triggerAsyncId() {
+                return currentTriggerAsyncId;
+            },
+        });
+    }

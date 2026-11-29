@@ -423,8 +423,12 @@ mod http;
 // in `vaeljs-remote`.
 mod jsr_loader;
 mod loader;
+#[cfg(any(feature = "vael-redis", feature = "vael-nats", feature = "vael-amqp"))]
+mod messaging;
 #[cfg(feature = "node-compat")]
 mod node_compat;
+#[cfg(feature = "node-compat")]
+mod node_net_tls_dns;
 #[cfg(feature = "npm")]
 mod npm_loader;
 mod os;

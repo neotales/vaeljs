@@ -3,9 +3,11 @@
 //! All pure logic lives in [`vaeljs_node_core`]; this module wires synchronous
 //! QuickJS host functions into [`vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE`],
 //! stores the resulting module objects in context-local [`NodeCompatState`]
-//! userdata, and serves the 22 Lite-supported `node:*` modules via
-//! `Module::declare_def`. `node:fs/promises`, `node:timers`, and
-//! `node:timers/promises` are V8-only and excluded here.
+//! userdata, and serves the 27 Lite-supported `node:*` modules via
+//! `Module::declare_def`. V8-only modules (`node:fs/promises`, `node:timers`,
+//! `node:timers/promises`, `node:net`, `node:tls`, `node:http`, `node:https`,
+//! `node:dns`, `node:dns/promises`, `node:readline`, `node:readline/promises`,
+//! and `node:async_hooks`) are excluded here.
 
 use std::cell::RefCell;
 use std::io::IsTerminal as _;
@@ -61,6 +63,7 @@ use vaeljs_node_core::path::{
 use vaeljs_node_core::process::{
     chdir, cwd, env_entries, env_get, exec_path, hrtime_nanos, pid, write_stderr, write_stdout,
 };
+use vaeljs_node_core::tty::isatty as tty_isatty;
 use vaeljs_node_core::url::{
     ParsedUrl, UrlComponent, file_url_to_path, parse_url, path_to_file_url, update_url,
 };
@@ -353,6 +356,52 @@ const ZLIB_EXPORTS: &[&str] = &[
     "constants",
     "codes",
 ];
+const DIAGNOSTICS_CHANNEL_EXPORTS: &[&str] = &[
+    "Channel",
+    "TracingChannel",
+    "channel",
+    "hasSubscribers",
+    "subscribe",
+    "unsubscribe",
+    "tracingChannel",
+];
+const PERF_HOOKS_EXPORTS: &[&str] = &[
+    "PerformanceEntry",
+    "PerformanceMark",
+    "PerformanceMeasure",
+    "PerformanceObserver",
+    "constants",
+    "performance",
+];
+const TTY_EXPORTS: &[&str] = &["isatty"];
+const MODULE_EXPORTS: &[&str] = &[
+    "builtinModules",
+    "createRequire",
+    "findPackageJSON",
+    "isBuiltin",
+    "syncBuiltinESMExports",
+];
+const CONSOLE_EXPORTS: &[&str] = &[
+    "Console",
+    "assert",
+    "clear",
+    "count",
+    "countReset",
+    "debug",
+    "dir",
+    "error",
+    "group",
+    "groupCollapsed",
+    "groupEnd",
+    "info",
+    "log",
+    "table",
+    "time",
+    "timeEnd",
+    "timeLog",
+    "trace",
+    "warn",
+];
 
 /// Context-local native state holding the cached `node:*` module objects,
 /// bounded open file descriptor table, open incremental digest table, and open
@@ -380,6 +429,11 @@ pub(super) struct NodeCompatState {
     pub(super) string_decoder: Persistent<Object<'static>>,
     pub(super) querystring: Persistent<Object<'static>>,
     pub(super) zlib: Persistent<Object<'static>>,
+    pub(super) diagnostics_channel: Persistent<Object<'static>>,
+    pub(super) perf_hooks: Persistent<Object<'static>>,
+    pub(super) tty: Persistent<Object<'static>>,
+    pub(super) module: Persistent<Object<'static>>,
+    pub(super) console: Persistent<Object<'static>>,
     pub(super) fd_table: RefCell<FdTable>,
     pub(super) digest_table: RefCell<DigestTable>,
     pub(super) cipher_table: RefCell<CipherTable>,
@@ -390,8 +444,7 @@ unsafe impl<'js> JsLifetime<'js> for NodeCompatState {
 }
 
 /// Resolves an exact canonical `node:*` specifier supported by QuickJS
-/// (lowercase `node:` prefix only, excluding V8-only `node:fs/promises`,
-/// `node:timers`, and `node:timers/promises`).
+/// (lowercase `node:` prefix only, excluding V8-only Tier 1 and Tier 2 modules).
 pub(super) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
     vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES
         .iter()
@@ -1922,6 +1975,10 @@ fn host_util_is_proxy(value: Value<'_>) -> bool {
     value.is_proxy()
 }
 
+fn host_tty_isatty(fd: i32) -> bool {
+    tty_isatty(fd)
+}
+
 /// Evaluates [`vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE`] with QuickJS host
 /// bindings and stores the resulting module objects in context userdata.
 pub(super) fn install<'js>(
@@ -2286,6 +2343,7 @@ pub(super) fn install<'js>(
         "utilIsProxy",
         Function::new(ctx.clone(), host_util_is_proxy)?,
     )?;
+    host.set("ttyIsatty", Function::new(ctx.clone(), host_tty_isatty)?)?;
 
     let factory_src = format!("({})", vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE);
     let factory: Function<'js> = ctx.eval(factory_src)?;
@@ -2324,6 +2382,11 @@ pub(super) fn install<'js>(
         string_decoder: get_mod("node:string_decoder")?,
         querystring: get_mod("node:querystring")?,
         zlib: get_mod("node:zlib")?,
+        diagnostics_channel: get_mod("node:diagnostics_channel")?,
+        perf_hooks: get_mod("node:perf_hooks")?,
+        tty: get_mod("node:tty")?,
+        module: get_mod("node:module")?,
+        console: get_mod("node:console")?,
         fd_table: RefCell::new(FdTable::new()),
         digest_table: RefCell::new(DigestTable::default()),
         cipher_table: RefCell::new(CipherTable::new(CipherLimits::default(), cipher_budget)),
@@ -2418,6 +2481,15 @@ node_module_def!(
 );
 node_module_def!(NodeQuerystringModule, QUERYSTRING_EXPORTS, querystring);
 node_module_def!(NodeZlibModule, ZLIB_EXPORTS, zlib);
+node_module_def!(
+    NodeDiagnosticsChannelModule,
+    DIAGNOSTICS_CHANNEL_EXPORTS,
+    diagnostics_channel
+);
+node_module_def!(NodePerfHooksModule, PERF_HOOKS_EXPORTS, perf_hooks);
+node_module_def!(NodeTtyModule, TTY_EXPORTS, tty);
+node_module_def!(NodeModuleModule, MODULE_EXPORTS, module);
+node_module_def!(NodeConsoleModule, CONSOLE_EXPORTS, console);
 
 pub(super) fn declare_module<'js>(
     ctx: &Ctx<'js>,
@@ -2459,6 +2531,13 @@ pub(super) fn declare_module<'js>(
             Module::declare_def::<NodeQuerystringModule, _>(ctx.clone(), canonical)
         }
         "node:zlib" => Module::declare_def::<NodeZlibModule, _>(ctx.clone(), canonical),
+        "node:diagnostics_channel" => {
+            Module::declare_def::<NodeDiagnosticsChannelModule, _>(ctx.clone(), canonical)
+        }
+        "node:perf_hooks" => Module::declare_def::<NodePerfHooksModule, _>(ctx.clone(), canonical),
+        "node:tty" => Module::declare_def::<NodeTtyModule, _>(ctx.clone(), canonical),
+        "node:module" => Module::declare_def::<NodeModuleModule, _>(ctx.clone(), canonical),
+        "node:console" => Module::declare_def::<NodeConsoleModule, _>(ctx.clone(), canonical),
         _ => Err(rquickjs::Error::new_loading_message(
             canonical,
             "Node.js built-in module is not implemented",

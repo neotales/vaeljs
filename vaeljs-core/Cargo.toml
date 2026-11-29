@@ -49,6 +49,11 @@ vael-fmt = ["vaeljs-builtins/fmt"]
 # The `vael:http` HTTP/1.1 server, router, static file, and cookie surface
 # backed by `vaeljs-http-core`, `hyper`, and `tokio`.
 vael-http = ["dep:http", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:vaeljs-http-core"]
+# Opt-in messaging clients (`vael:redis`, `vael:nats`, `vael:amqp`) backed by `vaeljs-messaging-core`.
+vael-redis = ["dep:vaeljs-messaging-core", "vaeljs-messaging-core/redis", "dep:serde_json"]
+vael-nats = ["dep:vaeljs-messaging-core", "vaeljs-messaging-core/nats", "dep:serde_json"]
+vael-amqp = ["dep:vaeljs-messaging-core", "vaeljs-messaging-core/amqp", "dep:serde_json"]
+vael-messaging = ["vael-redis", "vael-nats", "vael-amqp"]
 # `slices` and its loader/registry entries. It cannot be built without `chars`:
 # `CharSlice` captures `chars.toUpper` and `chars.toLower`.
 vael-slices = ["vael-chars", "vaeljs-builtins/slices"]
@@ -58,16 +63,18 @@ vael-strings = ["vaeljs-builtins/strings"]
 # The `vael:template` Go text/template + Sprig module backed by
 # `vaeljs-template-core`. Opt-outable with `--no-default-features`.
 vael-template = ["dep:vaeljs-template-core", "dep:serde_json"]
-# Node.js compatibility modules (25 `node:*` specifiers: `node:assert`,
-# `node:assert/strict`, `node:buffer`, `node:child_process`, `node:crypto`,
-# `node:events`, `node:fs`, `node:fs/promises`, `node:os`, `node:path`,
-# `node:path/posix`, `node:path/win32`, `node:process`, `node:querystring`,
-# `node:stream`, `node:stream/consumers`, `node:stream/promises`,
-# `node:stream/web`, `node:string_decoder`, `node:timers`,
-# `node:timers/promises`, `node:url`, `node:util`, `node:util/types`, and
-# `node:zlib`). Enabled by default; opt-outable at compile time via
-# `--no-default-features` and at runtime via `RuntimeOptions::with_node_compat(false)`.
-node-compat = ["dep:vaeljs-node-core", "dep:serde"]
+# Node.js compatibility modules (39 `node:*` specifiers). Enabled by default;
+# opt-outable at compile time via `--no-default-features` and at runtime via
+# `RuntimeOptions::with_node_compat(false)`.
+node-compat = [
+    "dep:vaeljs-node-core",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:rustls",
+    "dep:rustls-pki-types",
+    "dep:tokio-rustls",
+    "dep:webpki-roots",
+]
 # Opt-outable `npm:` and `package.json` CAS-backed module resolution.
 npm = ["dep:vaeljs-npm"]
 # Test-only fault injection for the peer-close reply branch. Never enabled by a
@@ -91,6 +98,7 @@ vaeljs-fetch-core = { workspace = true, optional = true }
 vaeljs-fs-core.workspace = true
 vaeljs-http-core = { workspace = true, optional = true }
 vaeljs-manifest.workspace = true
+vaeljs-messaging-core = { workspace = true, optional = true }
 vaeljs-module-policy = { version = "0.0.0-alpha.1", path = "../vaeljs-module-policy", features = ["typescript"] }
 vaeljs-node-core = { workspace = true, optional = true }
 vaeljs-npm = { workspace = true, optional = true }
@@ -99,11 +107,15 @@ vaeljs-remote.workspace = true
 vaeljs-ssh-core.workspace = true
 vaeljs-template-core = { workspace = true, optional = true }
 neotales-age.workspace = true
+rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
 zeroize.workspace = true
 
 [dev-dependencies]
@@ -115,6 +127,7 @@ ed25519-dalek = { version = "3.0.0", features = ["pkcs8"] }
 flate2.workspace = true
 vaeljs-dts.workspace = true
 neotales-ssh.workspace = true
+rcgen = "0.14"
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

@@ -3,7 +3,7 @@
 //! All pure logic resides in [`vaeljs_node_core`]; this module provides the
 //! `deno_core` ops (synchronous and Tokio `spawn_blocking` / `time::sleep` async
 //! ops), evaluates [`vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE`], and eagerly
-//! registers all 25 canonical `node:*` modules via
+//! registers all 39 canonical `node:*` modules via
 //! [`JsRuntime::register_native_module`].
 
 use std::borrow::Cow;
@@ -80,6 +80,20 @@ use vaeljs_node_core::zlib::{
 use vaeljs_node_core::{NodeCoreError, NodeCoreErrorCode};
 use zeroize::Zeroizing;
 
+use crate::node_net_tls_dns::{
+    NodeNetState, op_node_dns_get_servers, op_node_dns_lookup, op_node_dns_lookup_service,
+    op_node_dns_udp_query, op_node_net_ip_in_range, op_node_net_ip_in_subnet, op_node_net_is_ip,
+    op_node_net_server_accept, op_node_net_server_address, op_node_net_server_close,
+    op_node_net_socket_address, op_node_net_socket_destroy, op_node_net_socket_end,
+    op_node_net_socket_read, op_node_net_socket_set_keepalive, op_node_net_socket_set_nodelay,
+    op_node_net_socket_write, op_node_net_tcp_connect, op_node_net_tcp_listen,
+    op_node_net_unix_connect, op_node_net_unix_listen, op_node_tls_accept, op_node_tls_close,
+    op_node_tls_connect, op_node_tls_end, op_node_tls_get_alpn_protocol,
+    op_node_tls_get_peer_certificate, op_node_tls_get_protocol, op_node_tls_listen,
+    op_node_tls_read, op_node_tls_root_certificates, op_node_tls_server_address,
+    op_node_tls_server_close, op_node_tls_socket_address, op_node_tls_upgrade, op_node_tls_write,
+    op_node_tty_isatty,
+};
 use crate::runtime::ProcessExitState;
 
 const MAX_CHILD_ARGS: usize = 4096;
@@ -3118,12 +3132,50 @@ deno_core::extension!(
         op_node_timer_wait,
         op_node_timer_cancel,
         op_node_util_is_proxy,
+        op_node_tty_isatty,
+        op_node_net_is_ip,
+        op_node_net_ip_in_subnet,
+        op_node_net_ip_in_range,
+        op_node_net_tcp_connect,
+        op_node_net_unix_connect,
+        op_node_net_socket_read,
+        op_node_net_socket_write,
+        op_node_net_socket_end,
+        op_node_net_socket_destroy,
+        op_node_net_socket_set_nodelay,
+        op_node_net_socket_set_keepalive,
+        op_node_net_socket_address,
+        op_node_net_tcp_listen,
+        op_node_net_unix_listen,
+        op_node_net_server_accept,
+        op_node_net_server_close,
+        op_node_net_server_address,
+        op_node_tls_root_certificates,
+        op_node_tls_connect,
+        op_node_tls_upgrade,
+        op_node_tls_listen,
+        op_node_tls_accept,
+        op_node_tls_read,
+        op_node_tls_write,
+        op_node_tls_end,
+        op_node_tls_close,
+        op_node_tls_server_close,
+        op_node_tls_get_alpn_protocol,
+        op_node_tls_get_protocol,
+        op_node_tls_socket_address,
+        op_node_tls_server_address,
+        op_node_tls_get_peer_certificate,
+        op_node_dns_lookup,
+        op_node_dns_lookup_service,
+        op_node_dns_get_servers,
+        op_node_dns_udp_query,
     ],
     state = |state| {
         state.put(NodeFdTable::default());
         state.put(NodeCipherTable::default());
         state.put(NodeTimerTable::default());
         state.put(NodeWatcherTable::default());
+        state.put(NodeNetState::default());
     },
     docs = "Private host ops for Node.js compatibility modules (`node:*`)."
 );
@@ -3494,6 +3546,196 @@ const ZLIB_EXPORTS: &[FastStaticString] = &[
     ascii_str!("codes"),
 ];
 
+const ASYNC_HOOKS_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("AsyncLocalStorage"),
+    ascii_str!("AsyncResource"),
+    ascii_str!("executionAsyncId"),
+    ascii_str!("triggerAsyncId"),
+];
+
+const CONSOLE_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("Console"),
+    ascii_str!("assert"),
+    ascii_str!("clear"),
+    ascii_str!("count"),
+    ascii_str!("countReset"),
+    ascii_str!("debug"),
+    ascii_str!("dir"),
+    ascii_str!("error"),
+    ascii_str!("group"),
+    ascii_str!("groupCollapsed"),
+    ascii_str!("groupEnd"),
+    ascii_str!("info"),
+    ascii_str!("log"),
+    ascii_str!("table"),
+    ascii_str!("time"),
+    ascii_str!("timeEnd"),
+    ascii_str!("timeLog"),
+    ascii_str!("trace"),
+    ascii_str!("warn"),
+];
+
+const DIAGNOSTICS_CHANNEL_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("Channel"),
+    ascii_str!("TracingChannel"),
+    ascii_str!("channel"),
+    ascii_str!("hasSubscribers"),
+    ascii_str!("subscribe"),
+    ascii_str!("unsubscribe"),
+    ascii_str!("tracingChannel"),
+];
+
+const DNS_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("Resolver"),
+    ascii_str!("ADDRCONFIG"),
+    ascii_str!("ALL"),
+    ascii_str!("V4MAPPED"),
+    ascii_str!("BADFAMILY"),
+    ascii_str!("BADFLAGS"),
+    ascii_str!("BADHINTS"),
+    ascii_str!("BADNAME"),
+    ascii_str!("BADQUERY"),
+    ascii_str!("BADRESP"),
+    ascii_str!("BADSTR"),
+    ascii_str!("CANCELLED"),
+    ascii_str!("CONNREFUSED"),
+    ascii_str!("DESTRUCTION"),
+    ascii_str!("EOF"),
+    ascii_str!("FILE"),
+    ascii_str!("FORMERR"),
+    ascii_str!("LOADIPHLPAPI"),
+    ascii_str!("NODATA"),
+    ascii_str!("NOMEM"),
+    ascii_str!("NONAME"),
+    ascii_str!("NOTFOUND"),
+    ascii_str!("NOTIMP"),
+    ascii_str!("NOTINITIALIZED"),
+    ascii_str!("REFUSED"),
+    ascii_str!("SERVFAIL"),
+    ascii_str!("TIMEOUT"),
+    ascii_str!("ADDRGETNETWORKPARAMS"),
+    ascii_str!("getDefaultResultOrder"),
+    ascii_str!("setDefaultResultOrder"),
+    ascii_str!("getServers"),
+    ascii_str!("setServers"),
+    ascii_str!("lookup"),
+    ascii_str!("lookupService"),
+    ascii_str!("resolve"),
+    ascii_str!("resolve4"),
+    ascii_str!("resolve6"),
+    ascii_str!("resolveAny"),
+    ascii_str!("resolveCname"),
+    ascii_str!("resolveMx"),
+    ascii_str!("resolveNaptr"),
+    ascii_str!("resolveNs"),
+    ascii_str!("resolvePtr"),
+    ascii_str!("resolveSoa"),
+    ascii_str!("resolveSrv"),
+    ascii_str!("resolveTxt"),
+    ascii_str!("reverse"),
+    ascii_str!("promises"),
+];
+
+const HTTP_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("Agent"),
+    ascii_str!("IncomingMessage"),
+    ascii_str!("OutgoingMessage"),
+    ascii_str!("ServerResponse"),
+    ascii_str!("ClientRequest"),
+    ascii_str!("Server"),
+    ascii_str!("METHODS"),
+    ascii_str!("STATUS_CODES"),
+    ascii_str!("globalAgent"),
+    ascii_str!("maxHeaderSize"),
+    ascii_str!("createServer"),
+    ascii_str!("request"),
+    ascii_str!("get"),
+    ascii_str!("validateHeaderName"),
+    ascii_str!("validateHeaderValue"),
+];
+
+const HTTPS_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("Agent"),
+    ascii_str!("Server"),
+    ascii_str!("globalAgent"),
+    ascii_str!("createServer"),
+    ascii_str!("request"),
+    ascii_str!("get"),
+];
+
+const MODULE_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("builtinModules"),
+    ascii_str!("createRequire"),
+    ascii_str!("findPackageJSON"),
+    ascii_str!("isBuiltin"),
+    ascii_str!("syncBuiltinESMExports"),
+];
+
+const NET_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("SocketAddress"),
+    ascii_str!("BlockList"),
+    ascii_str!("Socket"),
+    ascii_str!("Server"),
+    ascii_str!("createServer"),
+    ascii_str!("createConnection"),
+    ascii_str!("connect"),
+    ascii_str!("isIP"),
+    ascii_str!("isIPv4"),
+    ascii_str!("isIPv6"),
+    ascii_str!("getDefaultAutoSelectFamily"),
+    ascii_str!("setDefaultAutoSelectFamily"),
+    ascii_str!("getDefaultAutoSelectFamilyAttemptTimeout"),
+    ascii_str!("setDefaultAutoSelectFamilyAttemptTimeout"),
+];
+
+const PERF_HOOKS_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("PerformanceEntry"),
+    ascii_str!("PerformanceMark"),
+    ascii_str!("PerformanceMeasure"),
+    ascii_str!("PerformanceObserver"),
+    ascii_str!("constants"),
+    ascii_str!("performance"),
+    ascii_str!("monitorEventLoopDelay"),
+];
+
+const READLINE_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("Interface"),
+    ascii_str!("clearLine"),
+    ascii_str!("clearScreenDown"),
+    ascii_str!("createInterface"),
+    ascii_str!("cursorTo"),
+    ascii_str!("emitKeypressEvents"),
+    ascii_str!("moveCursor"),
+    ascii_str!("promises"),
+];
+
+const READLINE_PROMISES_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("Interface"),
+    ascii_str!("Readline"),
+    ascii_str!("createInterface"),
+];
+
+const TLS_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("TLSSocket"),
+    ascii_str!("Server"),
+    ascii_str!("DEFAULT_CIPHERS"),
+    ascii_str!("DEFAULT_ECDH_CURVE"),
+    ascii_str!("DEFAULT_MAX_VERSION"),
+    ascii_str!("DEFAULT_MIN_VERSION"),
+    ascii_str!("rootCertificates"),
+    ascii_str!("checkServerIdentity"),
+    ascii_str!("connect"),
+    ascii_str!("createSecureContext"),
+    ascii_str!("createServer"),
+    ascii_str!("getCiphers"),
+];
+
+const TTY_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("ReadStream"),
+    ascii_str!("WriteStream"),
+    ascii_str!("isatty"),
+];
+
 const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     ("node:path", PATH_EXPORTS),
     ("node:path/posix", PATH_EXPORTS),
@@ -3520,6 +3762,20 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     ("node:string_decoder", STRING_DECODER_EXPORTS),
     ("node:querystring", QUERYSTRING_EXPORTS),
     ("node:zlib", ZLIB_EXPORTS),
+    ("node:net", NET_EXPORTS),
+    ("node:tls", TLS_EXPORTS),
+    ("node:http", HTTP_EXPORTS),
+    ("node:https", HTTPS_EXPORTS),
+    ("node:dns", DNS_EXPORTS),
+    ("node:dns/promises", DNS_EXPORTS),
+    ("node:tty", TTY_EXPORTS),
+    ("node:readline", READLINE_EXPORTS),
+    ("node:readline/promises", READLINE_PROMISES_EXPORTS),
+    ("node:async_hooks", ASYNC_HOOKS_EXPORTS),
+    ("node:diagnostics_channel", DIAGNOSTICS_CHANNEL_EXPORTS),
+    ("node:perf_hooks", PERF_HOOKS_EXPORTS),
+    ("node:module", MODULE_EXPORTS),
+    ("node:console", CONSOLE_EXPORTS),
 ];
 
 fn build_v8_node_bootstrap() -> String {
@@ -3539,6 +3795,8 @@ fn build_v8_node_bootstrap() -> String {
         Function.prototype.call,
         Object.getOwnPropertyDescriptor(DataView.prototype, "buffer").get,
     );
+    const weakMapGet = fnCallBind(Function.prototype.call, WeakMap.prototype.get);
+    const weakMapSet = fnCallBind(Function.prototype.call, WeakMap.prototype.set);
     const getBackingBuffer = (v) => {{
         try {{ return getTaBuffer(v); }} catch {{}}
         try {{ return getDvBuffer(v); }} catch {{}}
@@ -3693,6 +3951,33 @@ fn build_v8_node_bootstrap() -> String {
             if (entry.promise !== null) unrefOpPromise(entry.promise);
         }}
     }}
+
+    const toPemString = (val) => {{
+        if (typeof val === "string") return val;
+        if (val instanceof Uint8Array || ArrayBuffer.isView(val)) {{
+            const bytes = rejectSab(val);
+            const slice = bytes instanceof Uint8Array
+                ? bytes
+                : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+            return ops.op_node_buffer_encode(slice, "utf8");
+        }}
+        return val;
+    }};
+    const toPemOrArray = (val) => {{
+        if (val === undefined || val === null) return undefined;
+        if (Array.isArray(val)) return val.map(toPemString);
+        return toPemString(val);
+    }};
+    const normalizeTlsOpts = (opts) => {{
+        if (!opts || typeof opts !== "object") return {{}};
+        const out = {{ ...opts }};
+        if (out.ca !== undefined) out.ca = toPemOrArray(out.ca);
+        if (out.cert !== undefined) out.cert = toPemOrArray(out.cert);
+        if (out.key !== undefined && out.key !== null) out.key = toPemString(out.key);
+        return out;
+    }};
+    let hostNetHelpers;
+    let hostServerHelpers;
 
     const host = {{
         isV8: true,
@@ -3857,6 +4142,149 @@ fn build_v8_node_bootstrap() -> String {
         timerRef,
         timerUnref,
         utilIsProxy: ops.op_node_util_is_proxy,
+        ttyIsatty: ops.op_node_tty_isatty,
+        netIsIP: ops.op_node_net_is_ip,
+        netIpInSubnet: ops.op_node_net_ip_in_subnet,
+        netIpInRange: ops.op_node_net_ip_in_range,
+        netTcpConnect: ops.op_node_net_tcp_connect,
+        netUnixConnect: ops.op_node_net_unix_connect,
+        netSocketRead: (() => {{
+            const socketRefStates = new Map();
+            const getState = (id) => {{
+                let entry = socketRefStates.get(id);
+                if (!entry) {{
+                    entry = {{ hasRef: true, pending: new Set() }};
+                    socketRefStates.set(id, entry);
+                }}
+                return entry;
+            }};
+            hostNetHelpers = {{
+                refSocket(id) {{
+                    const entry = getState(id);
+                    entry.hasRef = true;
+                    for (const p of entry.pending) refOpPromise(p);
+                }},
+                unrefSocket(id) {{
+                    const entry = getState(id);
+                    entry.hasRef = false;
+                    for (const p of entry.pending) unrefOpPromise(p);
+                }},
+                cleanupSocket(id) {{
+                    socketRefStates.delete(id);
+                }},
+            }};
+            return (id) => {{
+                const entry = getState(id);
+                const p = ops.op_node_net_socket_read(id);
+                if (!entry.hasRef) unrefOpPromise(p);
+                entry.pending.add(p);
+                p.then(() => entry.pending.delete(p), () => entry.pending.delete(p));
+                return p;
+            }};
+        }})(),
+        netSocketWrite: (id, data) => ops.op_node_net_socket_write(id, rejectSab(data)),
+        netSocketEnd: ops.op_node_net_socket_end,
+        netSocketDestroy: (id) => {{
+            hostNetHelpers.cleanupSocket(id);
+            ops.op_node_net_socket_destroy(id);
+        }},
+        netSocketSetNoDelay: ops.op_node_net_socket_set_nodelay,
+        netSocketSetKeepAlive: ops.op_node_net_socket_set_keepalive,
+        netSocketAddress: ops.op_node_net_socket_address,
+        netSocketRef: (id) => hostNetHelpers.refSocket(id),
+        netSocketUnref: (id) => hostNetHelpers.unrefSocket(id),
+        netTcpListen: ops.op_node_net_tcp_listen,
+        netUnixListen: ops.op_node_net_unix_listen,
+        netServerAccept: (() => {{
+            const serverRefStates = new Map();
+            const getState = (id) => {{
+                let entry = serverRefStates.get(id);
+                if (!entry) {{
+                    entry = {{ hasRef: true, pending: new Set() }};
+                    serverRefStates.set(id, entry);
+                }}
+                return entry;
+            }};
+            hostServerHelpers = {{
+                refServer(id) {{
+                    const entry = getState(id);
+                    entry.hasRef = true;
+                    for (const p of entry.pending) refOpPromise(p);
+                }},
+                unrefServer(id) {{
+                    const entry = getState(id);
+                    entry.hasRef = false;
+                    for (const p of entry.pending) unrefOpPromise(p);
+                }},
+                cleanupServer(id) {{
+                    serverRefStates.delete(id);
+                }},
+            }};
+            return (id) => {{
+                const entry = getState(id);
+                const p = ops.op_node_net_server_accept(id);
+                if (!entry.hasRef) unrefOpPromise(p);
+                entry.pending.add(p);
+                p.then(() => entry.pending.delete(p), () => entry.pending.delete(p));
+                return p;
+            }};
+        }})(),
+        netServerClose: (id) => {{
+            hostServerHelpers.cleanupServer(id);
+            ops.op_node_net_server_close(id);
+        }},
+        netServerAddress: ops.op_node_net_server_address,
+        netServerRef: (id) => hostServerHelpers.refServer(id),
+        netServerUnref: (id) => hostServerHelpers.unrefServer(id),
+        tlsRootCertificates: ops.op_node_tls_root_certificates,
+        tlsConnect: (hostName, port, tlsOpts) => ops.op_node_tls_connect(hostName, port, normalizeTlsOpts(tlsOpts)),
+        tlsUpgrade: (socketId, tlsOpts) => ops.op_node_tls_upgrade(socketId, normalizeTlsOpts(tlsOpts)),
+        tlsListen: (bindHost, port, backlog, tlsOpts) => ops.op_node_tls_listen(bindHost, port, backlog, normalizeTlsOpts(tlsOpts)),
+        tlsAccept: ops.op_node_tls_accept,
+        tlsRead: ops.op_node_tls_read,
+        tlsWrite: (id, data) => ops.op_node_tls_write(id, rejectSab(data)),
+        tlsEnd: ops.op_node_tls_end,
+        tlsClose: ops.op_node_tls_close,
+        tlsServerClose: ops.op_node_tls_server_close,
+        tlsGetAlpnProtocol: ops.op_node_tls_get_alpn_protocol,
+        tlsGetProtocol: ops.op_node_tls_get_protocol,
+        tlsSocketAddress: ops.op_node_tls_socket_address,
+        tlsServerAddress: ops.op_node_tls_server_address,
+        tlsGetPeerCertificate: ops.op_node_tls_get_peer_certificate,
+        dnsLookup: ops.op_node_dns_lookup,
+        dnsLookupService: ops.op_node_dns_lookup_service,
+        dnsGetServers: ops.op_node_dns_get_servers,
+        dnsUdpQuery: async (hostname, rrtype, servers, localAddrs) => {{
+            const rows = await ops.op_node_dns_udp_query(hostname, rrtype, servers, localAddrs);
+            return Array.isArray(rows)
+                ? rows.map((r) => (r && typeof r === "object" && !Array.isArray(r) ? {{ ...r }} : r))
+                : rows;
+        }},
+        asyncContextHook: (hooks) => {{
+            const promiseStates = new WeakMap();
+            let asyncContextTop = null;
+            Deno.core.setPromiseHooks(
+                (promise) => {{
+                    weakMapSet(promiseStates, promise, hooks.capture());
+                }},
+                (promise) => {{
+                    const state = weakMapGet(promiseStates, promise);
+                    asyncContextTop = {{
+                        __proto__: null,
+                        prev: asyncContextTop,
+                        restored: state ? hooks.restore(state) : null,
+                    }};
+                }},
+                () => {{
+                    const node = asyncContextTop;
+                    if (node !== null) {{
+                        asyncContextTop = node.prev;
+                        if (node.restored !== null) hooks.restore(node.restored);
+                    }}
+                }},
+                null,
+            );
+        }},
     }};
     return ({factory})(host);
 }})();
@@ -3865,7 +4293,7 @@ fn build_v8_node_bootstrap() -> String {
     )
 }
 
-/// Installs [`ProcessExitState`] in `OpState`, constructs all 25 `node:*` module
+/// Installs [`ProcessExitState`] in `OpState`, constructs all 39 `node:*` module
 /// objects inside an isolated closure, and registers each as a native V8 module
 /// with named + default exports.
 pub(crate) fn install(

@@ -1786,11 +1786,15 @@ specifier, such as `vael:age` and `vael:test`; a bare name is not a built-in
 module. `Vael.getBuiltInModule` takes the same canonical specifier, such as
 `Vael.getBuiltInModule(\"vael:test\")`; the README lists every specifier.
 Supported `node:*` compatibility modules (`node:assert`, `node:assert/strict`,
-`node:buffer`, `node:child_process`, `node:crypto`, `node:events`, `node:fs`,
-`node:fs/promises`, `node:os`, `node:path`, `node:path/posix`, `node:path/win32`,
-`node:process`, `node:querystring`, `node:stream`, `node:stream/consumers`,
-`node:stream/promises`, `node:stream/web`, `node:string_decoder`, `node:timers`,
-`node:timers/promises`, `node:url`, `node:util`, `node:util/types`, `node:zlib`)
+`node:async_hooks`, `node:buffer`, `node:child_process`, `node:console`,
+`node:crypto`, `node:diagnostics_channel`, `node:dns`, `node:dns/promises`,
+`node:events`, `node:fs`, `node:fs/promises`, `node:http`, `node:https`,
+`node:module`, `node:net`, `node:os`, `node:path`, `node:path/posix`,
+`node:path/win32`, `node:perf_hooks`, `node:process`, `node:querystring`,
+`node:readline`, `node:readline/promises`, `node:stream`,
+`node:stream/consumers`, `node:stream/promises`, `node:stream/web`,
+`node:string_decoder`, `node:timers`, `node:timers/promises`, `node:tls`,
+`node:tty`, `node:url`, `node:util`, `node:util/types`, `node:zlib`)
 are available by canonical `node:` specifier unless `--no-node-compat` is passed.
 
 Remote loading is disabled by default. `--allow-remote` enables an https:,
