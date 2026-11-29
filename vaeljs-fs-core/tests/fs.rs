@@ -427,26 +427,33 @@ fn exists_stat_lstat_and_symlinks() {
 
     // Symlink to file and dangling symlink.
     let link = dir.path().join("link.txt");
-    create_symlink(&file, &link).unwrap();
+    match create_symlink(&file, &link) {
+        Ok(()) => {
+            let s = stat(&link).unwrap();
+            assert!(s.is_file);
+            assert!(!s.is_symlink);
+            assert_eq!(s.size, 6);
 
-    let s = stat(&link).unwrap();
-    assert!(s.is_file);
-    assert!(!s.is_symlink);
-    assert_eq!(s.size, 6);
+            let ls = lstat(&link).unwrap();
+            assert!(ls.is_symlink);
+            assert!(!ls.is_file);
 
-    let ls = lstat(&link).unwrap();
-    assert!(ls.is_symlink);
-    assert!(!ls.is_file);
+            assert!(exists(&link).unwrap());
 
-    assert!(exists(&link).unwrap());
-
-    let dangling = dir.path().join("dangling.txt");
-    create_symlink(&dir.path().join("does-not-exist"), &dangling).unwrap();
-    assert!(!exists(&dangling).unwrap());
-    assert_code(stat(&dangling), FsErrorCode::NotFound);
-    let dls = lstat(&dangling).unwrap();
-    assert!(dls.is_symlink);
-    assert!(!dls.is_file);
+            let dangling = dir.path().join("dangling.txt");
+            create_symlink(&dir.path().join("does-not-exist"), &dangling).unwrap();
+            assert!(!exists(&dangling).unwrap());
+            assert_code(stat(&dangling), FsErrorCode::NotFound);
+            let dls = lstat(&dangling).unwrap();
+            assert!(dls.is_symlink);
+            assert!(!dls.is_file);
+        }
+        #[cfg(windows)]
+        Err(FsError::PermissionDenied { ref source }) if source.raw_os_error() == Some(1314) => {
+            eprintln!("skipping Windows symlink assertions: ERROR_PRIVILEGE_NOT_HELD (1314)");
+        }
+        Err(err) => panic!("create_symlink failed unexpectedly: {err:?}"),
+    }
 
     // Readonly metadata check.
     let mut perms = std::fs::metadata(&file).unwrap().permissions();
@@ -624,12 +631,22 @@ fn rename_copy_file_and_realpath() {
 
     // copy_file with overwrite: false rejects existing symlink (even dangling) without clobbering.
     let link_dst = dir.path().join("link-dst.txt");
-    create_symlink(&dir.path().join("nowhere"), &link_dst).unwrap();
-    assert_code(
-        copy_file(&src, &link_dst, CopyOptions::default()),
-        FsErrorCode::AlreadyExists,
-    );
-    assert!(lstat(&link_dst).unwrap().is_symlink);
+    match create_symlink(&dir.path().join("nowhere"), &link_dst) {
+        Ok(()) => {
+            assert_code(
+                copy_file(&src, &link_dst, CopyOptions::default()),
+                FsErrorCode::AlreadyExists,
+            );
+            assert!(lstat(&link_dst).unwrap().is_symlink);
+        }
+        #[cfg(windows)]
+        Err(FsError::PermissionDenied { ref source }) if source.raw_os_error() == Some(1314) => {
+            eprintln!(
+                "skipping Windows copy_file symlink assertion: ERROR_PRIVILEGE_NOT_HELD (1314)"
+            );
+        }
+        Err(err) => panic!("create_symlink failed unexpectedly: {err:?}"),
+    }
 
     // copy_file with overwrite: true replaces destination.
     copy_file(&src, &dst, CopyOptions { overwrite: true }).unwrap();

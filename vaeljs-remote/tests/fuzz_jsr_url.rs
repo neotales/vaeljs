@@ -5,9 +5,9 @@ use vaeljs_remote::jsr::{
     PackageMetadata, PackageVersion, Specifier, VersionConstraint, VersionMetadata, file_url,
     parse_module_url, validate_manifest_path,
 };
-use vaeljs_remote::{
-    Cache, RemoteClient, RemoteOptions, diagnostic_url, display_url, github_url, validate_url,
-};
+use vaeljs_remote::{Cache, diagnostic_url, display_url, github_url, validate_url};
+#[cfg(feature = "network")]
+use vaeljs_remote::{RemoteClient, RemoteOptions};
 
 struct SplitMix64(u64);
 
@@ -192,7 +192,8 @@ fn fuzz_jsr_github_and_url_ssrf_invariants() {
 
     // Strict SSRF IP-literal checks (no DNS or TCP socket opened: SsrfGuardResolver rejects
     // disallowed IP literals with PermissionDenied before connecting).
-    if cfg!(feature = "network") {
+    #[cfg(feature = "network")]
+    {
         let client = RemoteClient::new(RemoteOptions::new());
         for i in 0..256 {
             let a = (rng.next_u64() & 0xff) as u8;
@@ -218,4 +219,6 @@ fn fuzz_jsr_github_and_url_ssrf_invariants() {
             );
         }
     }
+    #[cfg(not(feature = "network"))]
+    let _ = rng.next_u64();
 }

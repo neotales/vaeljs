@@ -402,12 +402,12 @@ Measured at `9ef998f` on `x86_64-unknown-linux-gnu` (`rustc 1.100.0`,
 Key takeaways:
 
 - **Tier 2 (`LTO` + `opt-level`)**: `vjs-lite` gains `-46.33%` raw binary
-  reduction (`24.1 MiB -> 12.3 MiB`) with `lto = "fat"`, `codegen-units = 1`,
-  `opt-level = "z"`. Because `Cargo.toml` profiles are workspace-wide,
-  applying `opt-level = "z"`/`"s"` globally would affect `vjs` runtime hot
-  paths; `lto = "thin"` + `codegen-units = 1` or a dedicated release profile
-  for `vaeljs-lite` avoids regressing `vjs` throughput while saving `-6.56%`
-  on `vjs` (`80.0 MB -> 74.8 MB`).
+  reduction (`24.1 MB -> 12.9 MB`, or `23.0 MiB -> 12.3 MiB`) with `lto = "fat"`,
+  `codegen-units = 1`, `opt-level = "z"`. Because `Cargo.toml` profiles are
+  workspace-wide, applying `opt-level = "z"`/`"s"` globally would affect `vjs`
+  runtime hot paths; `lto = "thin"` + `codegen-units = 1` or a dedicated
+  release profile for `vaeljs-lite` avoids regressing `vjs` throughput while
+  saving `-6.56%` on `vjs` (`80.0 MB -> 74.8 MB`).
 - **Tier 2/3 Release Archives (`.tar.zst` `-19` vs `.tar.gz` `-9`)**:
   Switching Unix tarballs from `gzip` to `zstd -19` cuts archive transfer size
   by `~25.7%` on `vjs` (`29.47 MB -> 21.89 MB`) and `~26.3%` on `vjs-lite`

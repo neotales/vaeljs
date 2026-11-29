@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use crate::backend::{DocumentContext, TypeCheckerBackend, uri_to_file_path};
 use crate::protocol::{
     DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-    DidSaveTextDocumentParams, InitializeParams, PublishDiagnosticsParams,
-    TextDocumentPositionParams, apply_content_change,
+    DidSaveTextDocumentParams, InitializeParams, LineIndex, PublishDiagnosticsParams,
+    TextDocumentContentChangeEvent, TextDocumentPositionParams,
 };
 use crate::transport::{TransportError, read_message, write_json};
 
@@ -19,6 +19,15 @@ pub const MAX_OPEN_DOCUMENTS: usize = 256;
 
 /// Maximum UTF-8 byte size of any single open document (2 MiB).
 pub const MAX_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum UTF-8 byte length of a document URI accepted by [`LspServer`].
+pub const MAX_URI_BYTES: usize = 4096;
+
+/// Maximum UTF-8 byte length of a document `languageId` accepted by [`LspServer`].
+pub const MAX_LANGUAGE_ID_BYTES: usize = 128;
+
+/// Maximum number of content change entries in a single `didChange` notification.
+pub const MAX_CONTENT_CHANGES: usize = 1024;
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -56,11 +65,12 @@ impl<B: TypeCheckerBackend> LspServer<B> {
     /// Creates a new [`LspServer`] backed by `backend`.
     #[must_use]
     pub fn new(backend: B) -> Self {
+        let workspace_roots = backend.initial_workspace_roots();
         Self {
             backend,
             initialized: false,
             shutdown_received: false,
-            workspace_roots: Vec::new(),
+            workspace_roots,
             documents: HashMap::new(),
         }
     }
@@ -171,7 +181,11 @@ impl<B: TypeCheckerBackend> LspServer<B> {
                         }
                     }
                 };
-                self.workspace_roots = collect_workspace_roots(&init_params);
+                for root in collect_workspace_roots(&init_params) {
+                    if !self.workspace_roots.contains(&root) {
+                        self.workspace_roots.push(root);
+                    }
+                }
                 self.initialized = true;
                 write_result(
                     writer,
@@ -295,13 +309,35 @@ impl<B: TypeCheckerBackend> LspServer<B> {
                     return Ok(());
                 };
                 let item = open_params.text_document;
+                if item.uri.len() > MAX_URI_BYTES {
+                    return write_log_warning(
+                        writer,
+                        &format!("didOpen ignored: document URI exceeds {MAX_URI_BYTES} bytes"),
+                    );
+                }
+                if item.language_id.len() > MAX_LANGUAGE_ID_BYTES {
+                    return write_log_warning(
+                        writer,
+                        &format!(
+                            "didOpen ignored: languageId exceeds {MAX_LANGUAGE_ID_BYTES} bytes"
+                        ),
+                    );
+                }
                 if item.text.len() > MAX_DOCUMENT_BYTES {
-                    return Ok(());
+                    return write_log_warning(
+                        writer,
+                        &format!("didOpen ignored: document exceeds {MAX_DOCUMENT_BYTES} bytes"),
+                    );
                 }
                 if !self.documents.contains_key(&item.uri)
                     && self.documents.len() >= MAX_OPEN_DOCUMENTS
                 {
-                    return Ok(());
+                    return write_log_warning(
+                        writer,
+                        &format!(
+                            "didOpen ignored: open document limit ({MAX_OPEN_DOCUMENTS}) reached"
+                        ),
+                    );
                 }
                 let uri = item.uri;
                 let doc = OpenDocument {
@@ -318,19 +354,32 @@ impl<B: TypeCheckerBackend> LspServer<B> {
                 else {
                     return Ok(());
                 };
+                if change_params.content_changes.len() > MAX_CONTENT_CHANGES {
+                    return write_log_warning(
+                        writer,
+                        &format!(
+                            "didChange ignored: exceeded {MAX_CONTENT_CHANGES} content changes"
+                        ),
+                    );
+                }
                 let uri = change_params.text_document.uri;
-                let Some(doc) = self.documents.get_mut(&uri) else {
+                let Some(doc) = self.documents.get(&uri) else {
                     return Ok(());
                 };
-                let mut updated = doc.text.clone();
-                for change in &change_params.content_changes {
-                    apply_content_change(&mut updated, change);
-                    if updated.len() > MAX_DOCUMENT_BYTES {
-                        return Ok(());
-                    }
+                let Some(updated) =
+                    apply_bounded_changes(&doc.text, &change_params.content_changes)
+                else {
+                    return write_log_warning(
+                        writer,
+                        &format!(
+                            "didChange rejected: document size would exceed {MAX_DOCUMENT_BYTES} bytes"
+                        ),
+                    );
+                };
+                if let Some(doc_mut) = self.documents.get_mut(&uri) {
+                    doc_mut.version = change_params.text_document.version;
+                    doc_mut.text = updated;
                 }
-                doc.version = change_params.text_document.version;
-                doc.text = updated;
                 self.publish_diagnostics_for(writer, &uri)
             }
             "textDocument/didSave" => {
@@ -338,10 +387,16 @@ impl<B: TypeCheckerBackend> LspServer<B> {
                 else {
                     return Ok(());
                 };
+                self.backend.invalidate_manifest_cache();
                 let uri = save_params.text_document.uri;
                 if let Some(new_text) = save_params.text {
                     if new_text.len() > MAX_DOCUMENT_BYTES {
-                        return Ok(());
+                        return write_log_warning(
+                            writer,
+                            &format!(
+                                "didSave text ignored: document exceeds {MAX_DOCUMENT_BYTES} bytes"
+                            ),
+                        );
                     }
                     if let Some(doc) = self.documents.get_mut(&uri) {
                         doc.text = new_text;
@@ -402,26 +457,86 @@ impl<B: TypeCheckerBackend> LspServer<B> {
     }
 }
 
+fn apply_bounded_changes(
+    initial: &str,
+    changes: &[TextDocumentContentChangeEvent],
+) -> Option<String> {
+    // Check single-change payloads before allocating or cloning.
+    for change in changes {
+        if change.text.len() > MAX_DOCUMENT_BYTES {
+            return None;
+        }
+    }
+
+    let mut current = initial.to_owned();
+    for change in changes {
+        match change.range {
+            None => {
+                current.clear();
+                current.push_str(&change.text);
+            }
+            Some(range) => {
+                let index = LineIndex::new(&current);
+                let start = index.position_to_offset(&current, range.start);
+                let end = index.position_to_offset(&current, range.end);
+                let (lo, hi) = if start <= end {
+                    (start, end)
+                } else {
+                    (end, start)
+                };
+                let replaced = hi - lo;
+                let resulting_len = current
+                    .len()
+                    .saturating_sub(replaced)
+                    .saturating_add(change.text.len());
+                if resulting_len > MAX_DOCUMENT_BYTES {
+                    return None;
+                }
+                current.replace_range(lo..hi, &change.text);
+            }
+        }
+    }
+    Some(current)
+}
+
 fn collect_workspace_roots(params: &InitializeParams) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(folders) = &params.workspace_folders {
         for folder in folders {
-            if let Some(path) = uri_to_file_path(&folder.uri) {
-                roots.push(path);
+            if let Some(path) = uri_to_file_path(&folder.uri)
+                && let Ok(canon) = std::fs::canonicalize(&path)
+                && !roots.contains(&canon)
+            {
+                roots.push(canon);
             }
         }
     }
     if let Some(root_uri) = &params.root_uri
         && let Some(path) = uri_to_file_path(root_uri)
-        && !roots.contains(&path)
+        && let Ok(canon) = std::fs::canonicalize(&path)
+        && !roots.contains(&canon)
     {
-        roots.push(path);
+        roots.push(canon);
     }
     roots
 }
 
 fn valid_id(id: &Value) -> bool {
     matches!(id, Value::Null | Value::Number(_) | Value::String(_))
+}
+
+fn write_log_warning<W: Write>(writer: &mut W, message: &str) -> Result<(), TransportError> {
+    write_json(
+        writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "window/logMessage",
+            "params": {
+                "type": 2,
+                "message": message,
+            }
+        }),
+    )
 }
 
 fn write_result<W: Write>(writer: &mut W, id: Value, result: Value) -> Result<(), TransportError> {

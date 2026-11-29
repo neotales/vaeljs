@@ -1022,7 +1022,12 @@ pub fn copy_file(
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+            };
+            // `File::metadata` calls `GetFileInformationByHandle`, which requires
+            // `FILE_READ_ATTRIBUTES` (`0x0080`) on write-only Windows handles.
+            dst_opts.access_mode(FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES);
             dst_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
 
@@ -1255,8 +1260,15 @@ pub fn truncate(path: impl AsRef<Path>, len: u64) -> Result<(), FsError> {
     let path = path.as_ref();
     validate_path(path)?;
 
-    let file = OpenOptions::new()
-        .write(true)
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES};
+        opts.access_mode(FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES);
+    }
+    let file = opts
         .open(path)
         .map_err(|err| map_open_file_error(path, err))?;
     if file.metadata().map_err(map_io_error)?.is_dir() {

@@ -108,11 +108,11 @@ impl Default for DtsIndex {
 }
 
 impl DtsIndex {
-    /// Builds the declaration index from all embedded [`Profile::V8`] `.d.ts` files.
+    /// Builds the declaration index from all embedded `.d.ts` files for `profile`.
     #[must_use]
-    pub fn build_v8() -> Self {
+    pub fn build(profile: Profile) -> Self {
         let mut modules = BTreeMap::new();
-        for file in Profile::V8.files() {
+        for file in profile.files() {
             if file.specifier.is_none() {
                 continue;
             }
@@ -121,6 +121,12 @@ impl DtsIndex {
             }
         }
         Self { modules }
+    }
+
+    /// Builds the declaration index from all embedded [`Profile::V8`] `.d.ts` files.
+    #[must_use]
+    pub fn build_v8() -> Self {
+        Self::build(Profile::V8)
     }
 
     /// Looks up metadata for a canonical `vael:*` or `node:*` specifier.
@@ -688,5 +694,16 @@ mod tests {
         assert!(sym.doc.as_deref().unwrap_or("").contains("UTF-8"));
         assert_eq!(sym.since.as_deref(), Some("0.0.0-alpha.0"));
         assert!(sym.line > 0);
+    }
+
+    #[test]
+    fn indexes_lite_profile_modules() {
+        let index = DtsIndex::build(Profile::Lite);
+        assert_eq!(index.vael_specifiers().count(), 27);
+        assert_eq!(index.node_specifiers().count(), 27);
+        assert!(index.module("vael:fs").is_some());
+        assert!(index.module("vael:db").is_none());
+        assert!(index.module("node:fs").is_some());
+        assert!(index.module("node:fs/promises").is_none());
     }
 }

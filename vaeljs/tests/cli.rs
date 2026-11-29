@@ -5799,3 +5799,83 @@ fn cli_lsp_stdio_subprocess_roundtrips_lsp_protocol() {
         "{frames:?}"
     );
 }
+
+#[test]
+fn cli_lsp_profile_lite_no_node_compat_and_no_config_flags_work_over_stdio() {
+    use std::io::{BufReader, Write as _};
+
+    let dir = TempDir::new().expect("tempdir");
+    fs::write(
+        dir.path().join("vael.jsonc"),
+        r#"{ "name": "@cli/ws", "imports": { "@custom/mod": "./missing.ts" } }"#,
+    )
+    .expect("write vael.jsonc");
+    let main_path = dir.path().join("main.ts");
+    let main_uri = url::Url::from_file_path(&main_path)
+        .expect("file uri")
+        .to_string();
+
+    let mut child = vaeljs_command()
+        .args([
+            "--no-config",
+            "lsp",
+            "--stdio",
+            "--profile",
+            "lite",
+            "--no-node-compat",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn vjs lsp lite");
+
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let send = |stdin: &mut std::process::ChildStdin, payload: &str| {
+            vaeljs_lsp::write_message(stdin, payload.as_bytes()).expect("write lsp frame");
+        };
+
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+        );
+        let did_open = format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{main_uri}","languageId":"typescript","version":1,"text":"import {{ query }} from \"vael:db\";\nimport {{ join }} from \"node:path\";\nimport {{ x }} from \"@custom/mod\";\nconsole.log(query, join, x);\n"}}}}}}"#
+        );
+        send(&mut stdin, &did_open);
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        );
+        stdin.flush().expect("flush");
+    }
+
+    let stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut frames = Vec::new();
+    while let Some(raw) = vaeljs_lsp::read_message(&mut reader).expect("read lsp response") {
+        frames.push(String::from_utf8(raw).expect("utf8 json"));
+    }
+
+    let output = child.wait_with_output().expect("wait vjs lsp");
+    assert_eq!(output.status.code(), Some(0));
+    let diag_frame = frames
+        .iter()
+        .find(|f| f.contains("publishDiagnostics"))
+        .expect("publishDiagnostics");
+    assert!(diag_frame.contains("unknown-vael-module"), "{diag_frame}");
+    assert!(diag_frame.contains("node-compat-disabled"), "{diag_frame}");
+    assert!(
+        !diag_frame.contains("missing-mapped-import"),
+        "{diag_frame}"
+    );
+}

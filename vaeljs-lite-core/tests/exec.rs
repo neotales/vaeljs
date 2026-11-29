@@ -477,6 +477,9 @@ if (!globalThis.__held.locked) throw new Error("expected lock held");
     #[test]
     fn path_finder_and_command_log_hooks_lite() {
         let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(windows)]
+        let tool_path = dir.path().join("custom-lite-tool.cmd");
+        #[cfg(not(windows))]
         let tool_path = dir.path().join("custom-lite-tool");
         #[cfg(unix)]
         {

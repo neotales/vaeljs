@@ -9,7 +9,8 @@ use url::Url;
 use vaeljs_dts::Profile;
 use vaeljs_lsp::transport::{MAX_HEADER_LINES, read_message, write_json};
 use vaeljs_lsp::{
-    LspServer, MAX_DOCUMENT_BYTES, MAX_OPEN_DOCUMENTS, VaelBuiltinBackend, read_message as lib_read,
+    LspOptions, LspServer, MAX_DIAGNOSTICS_PER_DOC, MAX_DOCUMENT_BYTES, MAX_OPEN_DOCUMENTS,
+    VaelBuiltinBackend, read_message as lib_read,
 };
 
 struct ClientHarness {
@@ -58,7 +59,11 @@ impl ClientHarness {
     }
 
     fn run(self) -> (vaeljs_lsp::RunOutcome, Vec<Value>) {
-        let mut server = LspServer::new(VaelBuiltinBackend::new());
+        self.run_with_options(LspOptions::default())
+    }
+
+    fn run_with_options(self, options: LspOptions) -> (vaeljs_lsp::RunOutcome, Vec<Value>) {
+        let mut server = LspServer::new(VaelBuiltinBackend::with_options(options));
         let mut out = Vec::new();
         let outcome = server
             .run(Cursor::new(self.requests), &mut out)
@@ -696,4 +701,393 @@ fn incremental_change_did_save_namespace_hover_and_reexports() {
             .expect("arr")
             .is_empty()
     );
+}
+
+#[test]
+fn deeply_nested_syntax_emits_diagnostic_without_stack_overflow() {
+    let mut client = ClientHarness::new();
+    client.send_request("initialize", json!({}));
+    client.send_notification("initialized", json!({}));
+
+    let uri_parens = "file:///virtual/parens.ts";
+    let uri_braces = "file:///virtual/braces.ts";
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": uri_parens,
+                "languageId": "typescript",
+                "version": 1,
+                "text": format!("{}1", "(".repeat(500))
+            }
+        }),
+    );
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": uri_braces,
+                "languageId": "typescript",
+                "version": 1,
+                "text": format!("{}1;{}", "{".repeat(3000), "}".repeat(3000))
+            }
+        }),
+    );
+    client.send_request("shutdown", Value::Null);
+    client.send_notification("exit", Value::Null);
+
+    let (outcome, messages) = client.run();
+    assert!(outcome.clean_exit);
+
+    for uri in [uri_parens, uri_braces] {
+        let diags = diagnostics_for(&messages, uri);
+        assert_eq!(diags.len(), 1);
+        let list = diags[0]["params"]["diagnostics"].as_array().expect("arr");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["code"], "syntax-nesting-limit");
+    }
+}
+
+#[test]
+fn utf8_bom_document_parses_without_panic_and_remaps_ranges() {
+    let mut client = ClientHarness::new();
+    client.send_request("initialize", json!({}));
+    client.send_notification("initialized", json!({}));
+
+    let uri = "file:///virtual/bom.ts";
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": uri,
+                "languageId": "typescript",
+                "version": 1,
+                "text": "\u{FEFF}import { noSuch } from \"vael:fs\";\nconst broken = ;\n"
+            }
+        }),
+    );
+    client.send_request("shutdown", Value::Null);
+    client.send_notification("exit", Value::Null);
+
+    let (outcome, messages) = client.run();
+    assert!(outcome.clean_exit);
+    let diags = diagnostics_for(&messages, uri);
+    let list = diags[0]["params"]["diagnostics"].as_array().expect("arr");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["range"]["start"]["line"], 1);
+}
+
+#[test]
+fn runtime_parity_type_strip_case_insensitive_scheme_and_non_js_files() {
+    let mut client = ClientHarness::new();
+    client.send_request("initialize", json!({}));
+    client.send_notification("initialized", json!({}));
+
+    let enum_uri = "file:///virtual/non_erasable.ts";
+    let case_uri = "file:///virtual/case_scheme.ts";
+    let jsonc_uri = "file:///virtual/vael.jsonc";
+    let md_uri = "file:///virtual/README.md";
+
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": enum_uri,
+                "languageId": "typescript",
+                "version": 1,
+                "text": "export enum Color { Red }\n"
+            }
+        }),
+    );
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": case_uri,
+                "languageId": "typescript",
+                "version": 1,
+                "text": "import { readTextFile } from \"VAEL:fs\";\nimport { join } from \"NODE:path\";\nconsole.log(readTextFile, join);\n"
+            }
+        }),
+    );
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": jsonc_uri,
+                "languageId": "jsonc",
+                "version": 1,
+                "text": "{\n  \"name\": \"@app/demo\",\n  \"exports\": \"./mod.ts\"\n}\n"
+            }
+        }),
+    );
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": md_uri,
+                "languageId": "markdown",
+                "version": 1,
+                "text": "# Heading\nNot TypeScript syntax { [ (\n"
+            }
+        }),
+    );
+
+    client.send_request("shutdown", Value::Null);
+    client.send_notification("exit", Value::Null);
+
+    let (outcome, messages) = client.run();
+    assert!(outcome.clean_exit);
+
+    let enum_diags = diagnostics_for(&messages, enum_uri)[0]["params"]["diagnostics"]
+        .as_array()
+        .expect("arr");
+    assert_eq!(enum_diags.len(), 1);
+    assert_eq!(enum_diags[0]["code"], "non-erasable-typescript");
+
+    let case_diags = diagnostics_for(&messages, case_uri)[0]["params"]["diagnostics"]
+        .as_array()
+        .expect("arr");
+    assert_eq!(case_diags.len(), 2);
+    assert!(
+        case_diags
+            .iter()
+            .all(|d| d["code"] == "non-canonical-builtin-scheme")
+    );
+
+    assert!(
+        diagnostics_for(&messages, jsonc_uri)[0]["params"]["diagnostics"]
+            .as_array()
+            .expect("arr")
+            .is_empty()
+    );
+    assert!(
+        diagnostics_for(&messages, md_uri)[0]["params"]["diagnostics"]
+            .as_array()
+            .expect("arr")
+            .is_empty()
+    );
+}
+
+#[test]
+fn workspace_boundary_blocks_symlink_escape_and_path_leakage() {
+    let dir = TempDir::new().expect("tempdir");
+    let ws_root = dir.path().join("ws");
+    fs::create_dir_all(&ws_root).expect("mkdir ws");
+    let outside_secret = dir.path().join("outside_secret.ts");
+    fs::write(&outside_secret, "export const secret = 1;\n").expect("write outside");
+
+    fs::write(
+        ws_root.join("vael.jsonc"),
+        r#"{
+            "name": "@ws/app",
+            "imports": {
+                "@missing": "./does_not_exist.ts"
+            }
+        }"#,
+    )
+    .expect("write vael.jsonc");
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_secret, ws_root.join("escape.ts"))
+            .expect("create escape symlink");
+        let dts_dir = ws_root.join(".vael/types/vael");
+        fs::create_dir_all(&dts_dir).expect("mkdir dts");
+        std::os::unix::fs::symlink(&outside_secret, dts_dir.join("fs.d.ts"))
+            .expect("create dts escape symlink");
+    }
+
+    let main_path = ws_root.join("main.ts");
+    let main_uri = file_uri(&main_path);
+    let source = concat!(
+        "import { readTextFile } from \"vael:fs\";\n",
+        "import \"../outside_secret.ts\";\n",
+        "import \"./escape.ts\";\n",
+        "import \"@missing\";\n",
+        "console.log(readTextFile);\n",
+    );
+
+    let mut client = ClientHarness::new();
+    client.send_request("initialize", json!({ "rootUri": file_uri(&ws_root) }));
+    client.send_notification("initialized", json!({}));
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": main_uri,
+                "languageId": "typescript",
+                "version": 1,
+                "text": source
+            }
+        }),
+    );
+
+    let def_outside_id = client.send_request(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 1, "character": 12 }
+        }),
+    );
+    let def_escape_id = client.send_request(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 2, "character": 12 }
+        }),
+    );
+    let def_dts_id = client.send_request(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 0, "character": 32 }
+        }),
+    );
+    client.send_request("shutdown", Value::Null);
+    client.send_notification("exit", Value::Null);
+
+    let (outcome, messages) = client.run();
+    assert!(outcome.clean_exit);
+
+    assert!(response_by_id(&messages, def_outside_id)["result"].is_null());
+    assert!(response_by_id(&messages, def_escape_id)["result"].is_null());
+    assert!(response_by_id(&messages, def_dts_id)["result"].is_null());
+
+    let diags = diagnostics_for(&messages, &main_uri)[0]["params"]["diagnostics"]
+        .as_array()
+        .expect("arr");
+    let full_json = serde_json::to_string(diags).expect("serialize");
+    let canon_ws = std::fs::canonicalize(&ws_root).expect("canon ws");
+    assert!(
+        !full_json.contains(&canon_ws.to_string_lossy().into_owned()),
+        "diagnostic leaked canonical host path: {full_json}"
+    );
+    assert!(diags.iter().any(|d| d["code"] == "workspace-escape"));
+}
+
+#[test]
+fn ancestor_manifest_above_root_uri_is_ignored_and_options_work() {
+    let dir = TempDir::new().expect("tempdir");
+    fs::write(
+        dir.path().join("vael.jsonc"),
+        r#"{ "name": "@ancestor/root", "imports": { "@secret/parent": "./secret.ts" } }"#,
+    )
+    .expect("write ancestor vael.jsonc");
+    let ws_root = dir.path().join("project");
+    fs::create_dir_all(&ws_root).expect("mkdir project");
+    let main_uri = file_uri(&ws_root.join("main.ts"));
+
+    let mut client = ClientHarness::new();
+    client.send_request("initialize", json!({ "rootUri": file_uri(&ws_root) }));
+    client.send_notification("initialized", json!({}));
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": main_uri,
+                "languageId": "typescript",
+                "version": 1,
+                "text": "import { query } from \"vael:db\";\nimport { join } from \"node:path\";\nimport * as p from \"\";\nconsole.log(query, join, p);\n"
+            }
+        }),
+    );
+    let comp_id = client.send_request(
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 2, "character": 20 }
+        }),
+    );
+    client.send_request("shutdown", Value::Null);
+    client.send_notification("exit", Value::Null);
+
+    let (outcome, messages) = client.run_with_options(LspOptions {
+        profile: Profile::Lite,
+        node_compat: false,
+        no_config: true,
+        config_path: None,
+        project_root: None,
+    });
+    assert!(outcome.clean_exit);
+
+    let comp_labels: Vec<&str> = response_by_id(&messages, comp_id)["result"]["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    assert!(!comp_labels.contains(&"@secret/parent"));
+    assert!(!comp_labels.contains(&"vael:db"));
+    assert!(!comp_labels.contains(&"node:path"));
+    assert!(comp_labels.contains(&"vael:fs"));
+
+    let diags = diagnostics_for(&messages, &main_uri)[0]["params"]["diagnostics"]
+        .as_array()
+        .expect("arr");
+    assert!(diags.iter().any(|d| d["code"] == "unknown-vael-module"));
+    assert!(diags.iter().any(|d| d["code"] == "node-compat-disabled"));
+}
+
+#[test]
+fn caps_diagnostics_on_10k_imports_and_warns_on_oversized_bounds() {
+    let mut client = ClientHarness::new();
+    client.send_request("initialize", json!({}));
+    client.send_notification("initialized", json!({}));
+
+    let mut huge_imports = String::new();
+    for i in 0..10_000 {
+        huge_imports.push_str(&format!("import \"vael:nope_{i}\";\n"));
+    }
+    let huge_uri = "file:///virtual/ten_k.ts";
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": huge_uri,
+                "languageId": "typescript",
+                "version": 1,
+                "text": huge_imports
+            }
+        }),
+    );
+
+    let small_uri = "file:///virtual/small.ts";
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": small_uri,
+                "languageId": "typescript",
+                "version": 1,
+                "text": "export const ok = 1;\n"
+            }
+        }),
+    );
+    // Reject oversized didChange and preserve valid v1 text.
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": small_uri, "version": 2 },
+            "contentChanges": [{
+                "range": null,
+                "text": "x".repeat(MAX_DOCUMENT_BYTES + 1)
+            }]
+        }),
+    );
+    client.send_request("shutdown", Value::Null);
+    client.send_notification("exit", Value::Null);
+
+    let (outcome, messages) = client.run();
+    assert!(outcome.clean_exit);
+
+    let diags = diagnostics_for(&messages, huge_uri)[0]["params"]["diagnostics"]
+        .as_array()
+        .expect("arr");
+    assert_eq!(diags.len(), MAX_DIAGNOSTICS_PER_DOC);
+
+    assert!(messages.iter().any(|m| {
+        m.get("method").and_then(Value::as_str) == Some("window/logMessage")
+            && m["params"]["type"] == 2
+    }));
 }

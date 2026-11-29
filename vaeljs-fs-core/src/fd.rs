@@ -198,6 +198,22 @@ impl FdTable {
             opts.truncate(true);
         }
 
+        #[cfg(windows)]
+        if !readable && writable {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_WRITE_DATA,
+            };
+            // `fstat` and `fchmod` call `File::metadata` (`GetFileInformationByHandle`),
+            // which requires `FILE_READ_ATTRIBUTES` (`0x0080`) on `O_WRONLY` handles.
+            let write_mask = if append {
+                FILE_GENERIC_WRITE & !FILE_WRITE_DATA
+            } else {
+                FILE_GENERIC_WRITE
+            };
+            opts.access_mode(write_mask | FILE_READ_ATTRIBUTES);
+        }
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;

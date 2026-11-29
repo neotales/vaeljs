@@ -8,8 +8,8 @@
 //!
 //! * [`transport`]: Bounded `Content-Length` framing (`MAX_MESSAGE_BYTES`,
 //!   `MAX_HEADER_LINES`).
-//! * [`dts_index`]: Index of all 74 `Profile::V8` `.d.ts` modules (`35`
-//!   `vael:*` and `39` `node:*`) parsed from `vaeljs-dts`.
+//! * [`dts_index`]: Index of embedded `.d.ts` modules (`Profile::V8` or
+//!   `Profile::Lite`) parsed from `vaeljs-dts`.
 //! * [`backend`]: Pluggable [`TypeCheckerBackend`]
 //!   trait and built-in [`VaelBuiltinBackend`].
 //! * [`server`]: Stateful [`LspServer`] enforcing document
@@ -26,29 +26,52 @@ pub mod transport;
 
 use std::io::{self, BufRead, BufReader, Write};
 
-pub use backend::{DocumentContext, TypeCheckerBackend, VaelBuiltinBackend};
-pub use server::{LspServer, MAX_DOCUMENT_BYTES, MAX_OPEN_DOCUMENTS, RunOutcome};
+pub use backend::{
+    DocumentContext, LspOptions, MAX_AST_DEPTH, MAX_DIAGNOSTICS_PER_DOC, MAX_SYNTAX_NESTING_DEPTH,
+    TypeCheckerBackend, VaelBuiltinBackend,
+};
+pub use server::{
+    LspServer, MAX_CONTENT_CHANGES, MAX_DOCUMENT_BYTES, MAX_LANGUAGE_ID_BYTES, MAX_OPEN_DOCUMENTS,
+    MAX_URI_BYTES, RunOutcome,
+};
 pub use transport::{
     MAX_HEADER_LINES, MAX_MESSAGE_BYTES, TransportError, read_message, write_message,
 };
 
-/// Runs the built-in VaelJS LSP server over standard input and standard output.
+/// Runs the built-in VaelJS LSP server over standard input and standard output
+/// with default [`LspOptions`].
 ///
 /// Returns `Ok(RunOutcome { clean_exit })` on EOF or `exit` notification.
 pub fn run_stdio() -> Result<RunOutcome, TransportError> {
+    run_stdio_with_options(LspOptions::default())
+}
+
+/// Runs the built-in VaelJS LSP server over standard input and standard output
+/// using `options`.
+pub fn run_stdio_with_options(options: LspOptions) -> Result<RunOutcome, TransportError> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let reader = BufReader::new(stdin.lock());
     let writer = stdout.lock();
-    run_with_io(reader, writer)
+    run_with_io_and_options(reader, writer, options)
 }
 
 /// Runs the built-in VaelJS LSP server over arbitrary `reader` and `writer`
-/// streams.
+/// streams with default [`LspOptions`].
 pub fn run_with_io<R: BufRead, W: Write>(
     reader: R,
     writer: W,
 ) -> Result<RunOutcome, TransportError> {
-    let mut server = LspServer::new(VaelBuiltinBackend::new());
+    run_with_io_and_options(reader, writer, LspOptions::default())
+}
+
+/// Runs the built-in VaelJS LSP server over arbitrary `reader` and `writer`
+/// streams using `options`.
+pub fn run_with_io_and_options<R: BufRead, W: Write>(
+    reader: R,
+    writer: W,
+    options: LspOptions,
+) -> Result<RunOutcome, TransportError> {
+    let mut server = LspServer::new(VaelBuiltinBackend::with_options(options));
     server.run(reader, writer)
 }

@@ -1,7 +1,7 @@
 //! Deterministic property and fuzz tests for SemVer parsing/matching and `package.json` `exports`.
 
 use vaeljs_npm::{
-    ExportsResolver, NpmRange, NpmSpecifier, NpmVersion, PackageJson, VersionConstraint,
+    ExportsResolver, Lockfile, NpmRange, NpmSpecifier, NpmVersion, PackageJson, VersionConstraint,
 };
 
 struct SplitMix64(u64);
@@ -206,6 +206,50 @@ fn fuzz_semver_and_package_exports() {
                     assert!(!target.contains('\0'));
                     assert!(target.split('/').all(|seg| seg != ".."));
                 }
+            }
+        }
+    }
+
+    // Fuzz `Lockfile::parse` on mutated `vael.lock` v1 documents.
+    let lock_seeds = [
+        r#"{"version":1,"specifiers":{"npm:demo@^1.0.0":"demo@1.0.0"},"packages":{"demo@1.0.0":{"version":"1.0.0","integrity":"sha512-abc","dependencies":{}}}}"#,
+        r#"{"version":2,"specifiers":{},"packages":{}}"#,
+        r#"{"version":1,"specifiers":{"":""},"packages":{"demo@1.0.0":{"version":"not-semver","integrity":"sha512-x"}}}"#,
+    ];
+    for i in 0..1_500 {
+        let base = lock_seeds[i % lock_seeds.len()];
+        let mutated = mutate_from_fragments(&mut rng, base, export_frags, 2048);
+        let _ = Lockfile::parse(&mutated);
+    }
+
+    // Fuzz `#imports` resolution (`ExportsResolver::resolve_project_import`).
+    let imports_seeds = [
+        r##"{"name":"demo","imports":{"#internal":"./src/internal.mjs","#sub/*":"./src/*.mjs","#dep":"dep-pkg"},"dependencies":{"dep-pkg":"^1.0.0"}}"##,
+        r##"{"name":"demo","imports":{"#bad":"../outside.mjs","#ext":"undeclared-pkg","#cjs":"./legacy.cjs"}}"##,
+    ];
+    let import_specs = [
+        "#internal",
+        "#sub/util",
+        "#sub/../escape",
+        "#dep",
+        "#ext",
+        "#cjs",
+        "#missing",
+    ];
+    let fuzz_root = std::path::Path::new("/fuzz-project");
+    for i in 0..1_500 {
+        let base = imports_seeds[i % imports_seeds.len()];
+        let mutated = mutate_from_fragments(&mut rng, base, export_frags, 2048);
+        if let Ok(pkg) = PackageJson::parse_str(&mutated)
+            && pkg.imports.is_some()
+        {
+            let pkg_name = pkg.name.as_deref().unwrap_or("demo");
+            for &spec in &import_specs {
+                let first =
+                    ExportsResolver::resolve_project_import(&pkg, fuzz_root, pkg_name, spec);
+                let second =
+                    ExportsResolver::resolve_project_import(&pkg, fuzz_root, pkg_name, spec);
+                assert_eq!(first, second, "#imports resolution must be deterministic");
             }
         }
     }
