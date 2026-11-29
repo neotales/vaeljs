@@ -60,7 +60,7 @@ fn run_child_mode(mode: &str) -> ! {
             std::process::exit(0);
         }
         "noisy_output" => {
-            let payload = vec![b'A'; 128 * 1024];
+            let payload = vec![b'A'; 1024 * 1024];
             let _ = std::io::stdout().write_all(&payload);
             let _ = std::io::stdout().flush();
             std::process::exit(0);
@@ -201,11 +201,17 @@ fn main() {
     assert!(both.stderr.iter().all(|&b| b == b'E'));
 
     // 5. max_output_bytes enforcement -> OutputTooLarge
+    let noisy_start = Instant::now();
     let too_large_spec = spec_for_self("noisy_output")
         .max_output_bytes(1024)
         .unwrap();
     let err = exec_sync(&too_large_spec).expect_err("oversized output must fail");
     assert_eq!(err.code(), ExecErrorCode::OutputTooLarge);
+    assert!(
+        noisy_start.elapsed() < Duration::from_secs(2),
+        "oversized output took too long: {:?}",
+        noisy_start.elapsed()
+    );
 
     // 6a. Timeout enforcement with SIGTERM graceful termination
     let t_start = Instant::now();

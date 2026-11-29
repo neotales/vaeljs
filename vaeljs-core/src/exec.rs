@@ -2596,6 +2596,7 @@ fn spawn_unix_pipe_drain<P: Into<OwnedFd>>(
                         state.done = true;
                         cvar.notify_all();
                         drop(state);
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
                         drop(stream);
                         break;
                     }
@@ -2617,6 +2618,9 @@ fn spawn_unix_pipe_drain<P: Into<OwnedFd>>(
                     state.err = Some(err);
                     state.done = true;
                     cvar.notify_all();
+                    drop(state);
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    drop(stream);
                     break;
                 }
             }

@@ -1,0 +1,28 @@
+# Default to LF line endings across all text files to preserve byte-exact fixtures on Windows.
+* text=auto eol=lf
+
+# Preserve exact bytes (never rewrite CRLF/LF) for SHA-256 verified data and upstream test fixtures.
+vaeljs-builtins/data/unicode/*.txt -text
+tests/node_compat/wpt/** -text
+tests/node_compat/upstream/** -text
+tests/node_compat/UPSTREAM.lock -text
+
+# Windows scripts require CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary file markers.
+*.a binary
+*.dll binary
+*.dylib binary
+*.exe binary
+*.gz binary
+*.ico binary
+*.jpg binary
+*.png binary
+*.so binary
+*.tar binary
+*.wasm binary
+*.zip binary
+*.zst binary
