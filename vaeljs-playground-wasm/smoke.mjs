@@ -1,64 +1,126 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 
-const here = path.dirname(fileURLToPath(import.meta.url));
+import { initSync, playground_info, run_playground } from "./pkg/vaeljs_playground_wasm.js";
+
+const thisFilePath = fileURLToPath(import.meta.url);
+const here = path.dirname(thisFilePath);
 const wasmPath = path.join(here, "pkg", "vaeljs_playground_wasm_bg.wasm");
-const jsModuleUrl = pathToFileURL(path.join(here, "pkg", "vaeljs_playground_wasm.js")).href;
-const compiledModule = new WebAssembly.Module(fs.readFileSync(wasmPath));
 
-let activeBindings = null;
-let instanceSeq = 0;
+let cachedWasmBytes = null;
+let activeWorker = null;
+let callSeq = 0;
 
-async function ensureInstance() {
-  if (activeBindings === null) {
-    // `wasm-bindgen`'s `initSync` short-circuits once module-level `wasm` is set,
-    // so in-process isolation loads a fresh ESM module scope per respawn while
-    // reusing the pre-compiled `WebAssembly.Module` (browser hosts use a Dedicated Web Worker).
-    const mod = await import(`${jsModuleUrl}?inst=${++instanceSeq}`);
-    mod.initSync({ module: compiledModule });
-    activeBindings = mod;
+function ensureWorker() {
+  if (activeWorker === null) {
+    if (cachedWasmBytes === null) {
+      cachedWasmBytes = new Uint8Array(fs.readFileSync(wasmPath));
+    }
+    activeWorker = new Worker(thisFilePath, { workerData: { wasmBytes: cachedWasmBytes } });
   }
-  return activeBindings;
+  return activeWorker;
+}
+
+async function closeWorker() {
+  if (activeWorker !== null) {
+    const worker = activeWorker;
+    activeWorker = null;
+    await Promise.resolve(worker.terminate());
+  }
 }
 
 /**
- * Production Web Worker host contract: runs `run_playground` inside the active
- * Wasm instance, catches any host `RangeError` or `WebAssembly.RuntimeError`,
- * immediately discards the tainted instance, and lets the next call respawn a
- * fresh `WebAssembly.Instance` from the cached `WebAssembly.Module`.
+ * Production Dedicated Web Worker isolation contract: executes `run_playground`
+ * inside a dedicated worker thread, catches any host `RangeError` or
+ * `WebAssembly.RuntimeError` (or unexpected worker exit), immediately terminates
+ * the tainted Worker + Wasm instance, and spawns a fresh Worker on the next call.
  */
-async function runIsolated(req) {
-  const mod = await ensureInstance();
-  try {
-    return JSON.parse(mod.run_playground(JSON.stringify(req)));
-  } catch (err) {
-    const isTrap =
-      err instanceof WebAssembly.RuntimeError ||
-      err instanceof RangeError ||
-      (err && (err.name === "RangeError" || err.name === "RuntimeError"));
-    if (!isTrap) {
-      throw err;
-    }
-    activeBindings = null;
-    return {
-      ok: false,
-      stdout: "",
-      stderr: "",
-      error: err instanceof Error ? `${err.name}: ${err.message}` : String(err),
-      testReport: null,
-      files: {},
-      binaryFiles: [],
-      trapped: true,
+function callWorker(kind, req) {
+  const worker = ensureWorker();
+  const id = ++callSeq;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      worker.removeListener("message", onMessage);
+      worker.removeListener("error", onError);
+      worker.removeListener("exit", onExit);
     };
-  }
+    const onMessage = async (msg) => {
+      if (!msg || msg.id !== id || settled) return;
+      settled = true;
+      cleanup();
+      if (msg.ok) {
+        resolve(msg.data);
+        return;
+      }
+      if (msg.trapped) {
+        await closeWorker();
+        resolve({
+          ok: false,
+          stdout: "",
+          stderr: "",
+          error: msg.error,
+          testReport: null,
+          files: {},
+          binaryFiles: [],
+          trapped: true,
+        });
+        return;
+      }
+      reject(new Error(msg.error || "worker invocation failed"));
+    };
+    const onError = async (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      await closeWorker();
+      resolve({
+        ok: false,
+        stdout: "",
+        stderr: "",
+        error: err instanceof Error ? `${err.name}: ${err.message}` : String(err),
+        testReport: null,
+        files: {},
+        binaryFiles: [],
+        trapped: true,
+      });
+    };
+    const onExit = (code) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (activeWorker === worker) {
+        activeWorker = null;
+      }
+      resolve({
+        ok: false,
+        stdout: "",
+        stderr: "",
+        error: `worker exited unexpectedly with code ${code}`,
+        testReport: null,
+        files: {},
+        binaryFiles: [],
+        trapped: true,
+      });
+    };
+    worker.on("message", onMessage);
+    worker.once("error", onError);
+    worker.once("exit", onExit);
+    worker.postMessage({ id, kind, req });
+  });
 }
 
+function runIsolated(req) {
+  return callWorker("run", req);
+}
+
+async function runSuite() {
 // 0. playground_info()
 {
-  const mod = await ensureInstance();
-  const info = JSON.parse(mod.playground_info());
+  const info = await callWorker("info", null);
   assert.equal(info.engine, "vael-lite");
   assert.equal(info.target, "wasm32-unknown-unknown");
   for (const modName of [
@@ -381,7 +443,7 @@ for (const src of [
   '{{ $s := "aaaa" }}{{ $s1 := replace "a" $s $s }}{{ $s2 := replace "a" $s1 $s1 }}{{ $s3 := replace "a" $s2 $s2 }}{{ $s4 := replace "a" $s3 $s3 }}{{ $s5 := replace "a" $s4 $s4 }}{{ $s6 := replace "a" $s5 $s5 }}{{ $s7 := replace "a" $s6 $s6 }}{{ $s8 := replace "a" $s7 $s7 }}{{ $s9 := replace "a" $s8 $s8 }}{{ $s10 := replace "a" $s9 $s9 }}{{ $s11 := replace "a" $s10 $s10 }}{{ $s12 := replace "a" $s11 $s11 }}{{ $s13 := replace "a" $s12 $s12 }}{{ $s14 := replace "a" $s13 $s13 }}{{ $s14 }}',
   '{{ indent 400000000 "a" }}',
   '{{ indent "400000000" "a" }}',
-  '{{ nindent 10000 (repeat 10000 "\\n") }}',
+  '{{ nindent 10000 (repeat 10000 "\\\\n") }}',
   '{{ $s := repeat 1000 "a" }}{{ $x := regexReplaceAll "a" $s $s }}{{ regexReplaceAll "a" $x $x }}',
   '{{ $s := repeat 1000 "a" }}{{ $x := regexReplaceAllLiteral "a" $s $s }}{{ mustRegexReplaceAllLiteral "a" $x $x }}',
   '{{ wrapWith 1 (repeat 100000 "x") (repeat 100000 "a ") }}',
@@ -421,3 +483,34 @@ console.log("tpl-dos-blocked");
 }
 
 console.log("ALL 8 REAL WASM SMOKE CHECKS PASSED");
+}
+
+if (!isMainThread) {
+  initSync({ module: workerData.wasmBytes });
+  parentPort.on("message", ({ id, kind, req }) => {
+    try {
+      const raw = kind === "info" ? playground_info() : run_playground(JSON.stringify(req));
+      parentPort.postMessage({ id, ok: true, data: JSON.parse(raw) });
+    } catch (err) {
+      const isTrap =
+        err instanceof WebAssembly.RuntimeError ||
+        err instanceof RangeError ||
+        (err && (err.name === "RangeError" || err.name === "RuntimeError"));
+      parentPort.postMessage({
+        id,
+        ok: false,
+        trapped: Boolean(isTrap),
+        error: err instanceof Error ? `${err.name}: ${err.message}` : String(err),
+      });
+    }
+  });
+} else {
+  runSuite()
+    .catch((err) => {
+      console.error(err);
+      process.exitCode = 1;
+    })
+    .finally(async () => {
+      await closeWorker();
+    });
+}
