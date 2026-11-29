@@ -3,9 +3,11 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use neotales_ssh::ClientTransport;
@@ -19,8 +21,8 @@ use neotales_ssh::sftp::{
 };
 
 use crate::client::{
-    ActiveConnection, is_timeout, map_session_error, open_session, return_credit,
-    set_socket_deadline,
+    ActiveConnection, DeadlineTcpStream, is_timeout, map_session_error, open_session,
+    return_credit, set_deadline,
 };
 use crate::error::SshError;
 use crate::types::{
@@ -69,8 +71,8 @@ impl Drop for TempFileGuard {
 /// Byte-stream adapter bridging one SSH `"sftp"` subsystem session channel to
 /// `neotales_ssh::sftp::SftpClient`.
 struct SftpChannelStream<'a> {
-    sessions: &'a mut ClientSessions<ClientTransport<TcpStream>>,
-    stream: &'a TcpStream,
+    sessions: &'a mut ClientSessions<ClientTransport<DeadlineTcpStream>>,
+    deadline_cell: &'a Arc<Mutex<Option<Instant>>>,
     session: u32,
     deadline: Instant,
     incoming: VecDeque<u8>,
@@ -81,14 +83,14 @@ struct SftpChannelStream<'a> {
 
 impl<'a> SftpChannelStream<'a> {
     fn new(
-        sessions: &'a mut ClientSessions<ClientTransport<TcpStream>>,
-        stream: &'a TcpStream,
+        sessions: &'a mut ClientSessions<ClientTransport<DeadlineTcpStream>>,
+        deadline_cell: &'a Arc<Mutex<Option<Instant>>>,
         session: u32,
         deadline: Instant,
     ) -> Self {
         Self {
             sessions,
-            stream,
+            deadline_cell,
             session,
             deadline,
             incoming: VecDeque::new(),
@@ -115,7 +117,7 @@ impl<'a> SftpChannelStream<'a> {
     }
 
     fn dispatch_one(&mut self) -> io::Result<()> {
-        if let Err(err) = set_socket_deadline(self.stream, self.deadline) {
+        if let Err(err) = set_deadline(self.deadline_cell, self.deadline) {
             return Err(self.fail(err));
         }
         let event = match self.sessions.dispatch_one() {
@@ -156,7 +158,7 @@ impl<'a> SftpChannelStream<'a> {
         if let Some(err) = self.fatal_error.take() {
             return Err(err);
         }
-        set_socket_deadline(self.stream, self.deadline)?;
+        set_deadline(self.deadline_cell, self.deadline)?;
         self.sessions
             .send_close(self.session)
             .map_err(|err| map_session_error(err, self.deadline))?;
@@ -164,7 +166,7 @@ impl<'a> SftpChannelStream<'a> {
             return Ok(());
         }
         loop {
-            set_socket_deadline(self.stream, self.deadline)?;
+            set_deadline(self.deadline_cell, self.deadline)?;
             match self
                 .sessions
                 .dispatch_one()
@@ -206,7 +208,7 @@ impl Read for SftpChannelStream<'_> {
                 .ok_or_else(|| io::Error::other("missing buffered SFTP byte"))?;
         }
         if !self.peer_eof && !self.peer_closed {
-            if let Err(err) = set_socket_deadline(self.stream, self.deadline) {
+            if let Err(err) = set_deadline(self.deadline_cell, self.deadline) {
                 return Err(self.fail(err));
             }
             if let Err(err) = return_credit(self.sessions, self.session, count, self.deadline) {
@@ -232,7 +234,7 @@ impl Write for SftpChannelStream<'_> {
                 .min(state.remote_maximum_packet_size() as usize)
                 .min(MAX_CHANNEL_DATA_SIZE);
             if count > 0 {
-                if let Err(err) = set_socket_deadline(self.stream, self.deadline) {
+                if let Err(err) = set_deadline(self.deadline_cell, self.deadline) {
                     return Err(self.fail(err));
                 }
                 return self
@@ -344,17 +346,17 @@ fn close_remote_handle(
 }
 
 fn open_sftp_channel(
-    sessions: &mut ClientSessions<ClientTransport<TcpStream>>,
-    stream: &TcpStream,
+    sessions: &mut ClientSessions<ClientTransport<DeadlineTcpStream>>,
+    deadline_cell: &Arc<Mutex<Option<Instant>>>,
     deadline: Instant,
 ) -> Result<u32, SshError> {
-    let session = open_session(sessions, stream, deadline)?;
-    set_socket_deadline(stream, deadline)?;
+    let session = open_session(sessions, deadline_cell, deadline)?;
+    set_deadline(deadline_cell, deadline)?;
     sessions
         .request_sftp(session, true)
         .map_err(|err| map_session_error(err, deadline))?;
     loop {
-        set_socket_deadline(stream, deadline)?;
+        set_deadline(deadline_cell, deadline)?;
         match sessions
             .dispatch_one()
             .map_err(|err| map_session_error(err, deadline))?
@@ -382,10 +384,10 @@ where
     };
 
     let deadline = Instant::now() + sftp_timeout;
-    let session = open_sftp_channel(&mut active.sessions, &active.stream, deadline)?;
+    let session = open_sftp_channel(&mut active.sessions, &active.deadline, deadline)?;
 
     let mut sftp_stream =
-        SftpChannelStream::new(&mut active.sessions, &active.stream, session, deadline);
+        SftpChannelStream::new(&mut active.sessions, &active.deadline, session, deadline);
     let mut sftp = match SftpClient::connect(&mut sftp_stream) {
         Ok(client) => client,
         Err(err) => {
@@ -875,7 +877,7 @@ pub(crate) fn download(
 
 #[cfg(test)]
 mod tests {
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::thread;
 
     use neotales_ssh::hostkey::Ed25519Signer;
@@ -933,12 +935,18 @@ mod tests {
         });
 
         let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline_cell = Arc::new(Mutex::new(Some(deadline)));
+        let io = DeadlineTcpStream::new(stream, Arc::clone(&deadline_cell));
         let mut key_seed = [21_u8; 32];
         let host_pub = *Ed25519Signer::from_seed(&mut key_seed).public_key();
         let mut transport = ClientConfig::new()
-            .connect(stream.try_clone().expect("clone"), move |key| {
-                if *key == host_pub { Ok(()) } else { Err(()) }
-            })
+            .connect(
+                io,
+                move |key| {
+                    if *key == host_pub { Ok(()) } else { Err(()) }
+                },
+            )
             .expect("connect");
         authenticate_client(
             &mut transport,
@@ -949,10 +957,11 @@ mod tests {
         .expect("client auth");
 
         let mut sessions = ClientSessions::new(transport);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let session = open_sftp_channel(&mut sessions, &stream, deadline).expect("open sftp");
+        let session =
+            open_sftp_channel(&mut sessions, &deadline_cell, deadline).expect("open sftp");
 
-        let mut sftp_stream = SftpChannelStream::new(&mut sessions, &stream, session, deadline);
+        let mut sftp_stream =
+            SftpChannelStream::new(&mut sessions, &deadline_cell, session, deadline);
         // Dispatch until both the payload and the peer's EOF+CLOSE have arrived
         // before draining `incoming`, reproducing the buffered-close window.
         while !sftp_stream.peer_closed {

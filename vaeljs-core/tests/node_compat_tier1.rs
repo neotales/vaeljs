@@ -1004,3 +1004,109 @@ try {
 "#)
     .expect("Tier 1 V8 security and compat regressions pass");
 }
+
+#[test]
+fn v8_tier1_stream_finished_and_closed_sync() {
+    run(r#"
+import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Writable } from "node:stream";
+import { finished } from "node:stream/promises";
+import { setTimeout } from "node:timers";
+
+// 1. Custom Writable with async _write and _final
+let writeDone = false;
+let finalDone = false;
+const asyncWs = new Writable({
+    write(_chunk, _enc, cb) {
+        setTimeout(() => {
+            writeDone = true;
+            cb();
+        }, 20);
+    },
+    final(cb) {
+        setTimeout(() => {
+            finalDone = true;
+            cb();
+        }, 20);
+    },
+});
+asyncWs.write("abc");
+asyncWs.end();
+await finished(asyncWs);
+assert.strictEqual(writeDone, true);
+assert.strictEqual(finalDone, true);
+assert.strictEqual(asyncWs.writableFinished, true);
+assert.strictEqual(asyncWs.closed, true);
+
+// 2. fs.createWriteStream immediate write+end while pending === true
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vaeljs-t1-finished-"));
+try {
+    const dst = path.join(tmpDir, "immediate.txt");
+    const ws = fs.createWriteStream(dst);
+    assert.strictEqual(ws.pending, true);
+    ws.write("23456");
+    ws.end();
+    await finished(ws);
+    assert.strictEqual(fs.readFileSync(dst, "utf8"), "23456");
+    assert.strictEqual(ws.writableFinished, true);
+    assert.strictEqual(ws.closed, true);
+
+    // Also verify ReadStream.closed syncs when EOF auto-closes
+    const rs = fs.createReadStream(dst);
+    const chunks = [];
+    for await (const chunk of rs) {
+        chunks.push(chunk);
+    }
+    assert.strictEqual(Buffer.concat(chunks).toString("utf8"), "23456");
+    await finished(rs);
+    assert.strictEqual(rs.closed, true);
+} finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+}
+
+// 3. Premature destroy() before finish/end rejects with ERR_STREAM_PREMATURE_CLOSE
+const destroyedWs = new Writable({
+    write(_chunk, _enc, cb) {
+        setTimeout(cb, 50);
+    },
+});
+destroyedWs.write("data");
+const prematurePromise = finished(destroyedWs);
+destroyedWs.destroy();
+await assert.rejects(prematurePromise, (err) => err && err.code === "ERR_STREAM_PREMATURE_CLOSE");
+
+const alreadyDestroyedWs = new Writable({
+    write(_chunk, _enc, cb) {
+        cb();
+    },
+});
+alreadyDestroyedWs.destroy();
+await assert.rejects(
+    finished(alreadyDestroyedWs),
+    (err) => err && err.code === "ERR_STREAM_PREMATURE_CLOSE",
+);
+
+// 4. autoDestroy: false Writable resolves on "finish" without hanging
+let noAutoDestroyDone = false;
+const noAutoDestroyWs = new Writable({
+    autoDestroy: false,
+    write(_chunk, _enc, cb) {
+        setTimeout(() => {
+            noAutoDestroyDone = true;
+            cb();
+        }, 15);
+    },
+});
+noAutoDestroyWs.write("ok");
+noAutoDestroyWs.end();
+await finished(noAutoDestroyWs);
+assert.strictEqual(noAutoDestroyDone, true);
+assert.strictEqual(noAutoDestroyWs.writableFinished, true);
+assert.strictEqual(noAutoDestroyWs.closed, false);
+"#)
+    .expect("stream.finished and closed sync regressions pass");
+}

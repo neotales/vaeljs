@@ -3,9 +3,12 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::io;
+use std::net::Shutdown;
 use std::net::TcpStream;
 use std::net::ToSocketAddrs;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
@@ -55,9 +58,80 @@ use crate::types::validate_agent_socket;
 pub(crate) static FAIL_NEXT_PEER_CLOSE_REPLY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Wraps a [`TcpStream`] with a shared per-operation deadline cell so every
+/// `Read` / `Write` call applies `SO_RCVTIMEO` / `SO_SNDTIMEO` directly on the
+/// exact socket handle performing I/O.
+///
+/// On Windows, `TcpStream::try_clone()` duplicates the socket handle without
+/// sharing socket timeouts across handles; updating timeouts on the live
+/// stream owned by [`ClientTransport`] avoids stalled handshakes, `exec`, and
+/// `sftp` calls hanging past their deadline.
+pub(crate) struct DeadlineTcpStream {
+    stream: TcpStream,
+    deadline: Arc<Mutex<Option<Instant>>>,
+}
+
+impl DeadlineTcpStream {
+    pub(crate) fn new(stream: TcpStream, deadline: Arc<Mutex<Option<Instant>>>) -> Self {
+        Self { stream, deadline }
+    }
+
+    fn remaining_deadline(&self) -> io::Result<Option<Duration>> {
+        let guard = self
+            .deadline
+            .lock()
+            .map_err(|_| io::Error::other("SSH deadline lock poisoned"))?;
+        let Some(dl) = *guard else {
+            return Ok(None);
+        };
+        let now = Instant::now();
+        if now >= dl {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "SSH deadline expired",
+            ));
+        }
+        // Rust rejects a zero timeout. One millisecond keeps the socket
+        // blocking while still failing almost immediately at the deadline.
+        Ok(Some((dl - now).max(Duration::from_millis(1))))
+    }
+}
+
+impl io::Read for DeadlineTcpStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(timeout) = self.remaining_deadline()? {
+            self.stream.set_read_timeout(Some(timeout))?;
+        }
+        self.stream.read(buf)
+    }
+}
+
+impl io::Write for DeadlineTcpStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(timeout) = self.remaining_deadline()? {
+            self.stream.set_write_timeout(Some(timeout))?;
+        }
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(timeout) = self.remaining_deadline()? {
+            self.stream.set_write_timeout(Some(timeout))?;
+        }
+        self.stream.flush()
+    }
+}
+
 pub(crate) struct ActiveConnection {
-    pub(crate) sessions: ClientSessions<ClientTransport<TcpStream>>,
-    pub(crate) stream: TcpStream,
+    pub(crate) sessions: ClientSessions<ClientTransport<DeadlineTcpStream>>,
+    pub(crate) deadline: Arc<Mutex<Option<Instant>>>,
+    pub(crate) shutdown_stream: TcpStream,
+}
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        let _ = self.shutdown_stream.shutdown(Shutdown::Both);
+    }
 }
 
 /// One authenticated SSH connection and the socket handle used to apply
@@ -101,7 +175,7 @@ impl Connection {
         }
         match run_exec(
             &mut active.sessions,
-            &active.stream,
+            &active.deadline,
             self.exec_timeout,
             command,
         ) {
@@ -110,9 +184,10 @@ impl Connection {
                 Ok(output)
             }
             Err(error) => {
-                // `active` (both transport and duplicated TcpStream) drops
-                // here, closing the TCP socket immediately so partially read
-                // packets cannot corrupt a later command and the peer sees EOF.
+                // `active` (transport and shutdown TcpStream) drops here,
+                // shutting down and closing the TCP socket immediately so
+                // partially read packets cannot corrupt a later command and
+                // the peer sees EOF.
                 Err(error)
             }
         }
@@ -515,32 +590,29 @@ fn connect_validated(options: ValidatedConnect) -> Result<Connection, SshError> 
     // all share one connect deadline.
     let deadline = Instant::now() + options.connect_timeout;
     let stream = dial(&options.host, options.port, deadline)?;
-    let io = stream.try_clone().map_err(SshError::connect)?;
-
-    set_socket_deadline(&io, deadline)?;
+    let shutdown_stream = stream.try_clone().map_err(SshError::connect)?;
+    let deadline_cell = Arc::new(Mutex::new(Some(deadline)));
+    let io = DeadlineTcpStream::new(stream, Arc::clone(&deadline_cell));
 
     let config = ClientConfig::new();
     let mut transport = match options.trust {
-        TrustInner::Pin(pin) => config.connect(
-            stream,
-            move |key| {
-                if *key == pin { Ok(()) } else { Err(()) }
-            },
-        ),
+        TrustInner::Pin(pin) => {
+            config.connect(io, move |key| if *key == pin { Ok(()) } else { Err(()) })
+        }
         TrustInner::KnownHosts(hosts) => {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(|_| SshError::Internal)?
                 .as_secs();
-            config.connect_with_known_hosts(stream, &hosts, &options.host, options.port, now)
+            config.connect_with_known_hosts(io, &hosts, &options.host, options.port, now)
         }
     }
-    .map_err(map_handshake_error)?;
+    .map_err(|error| map_handshake_error(error, deadline))?;
 
     if Instant::now() >= deadline {
         return Err(SshError::Timeout);
     }
-    set_socket_deadline(&io, deadline)?;
+    set_deadline(&deadline_cell, deadline)?;
 
     let agent_auth = matches!(options.auth, ValidatedAuth::Agent { .. });
     let methods = match options.auth {
@@ -550,7 +622,7 @@ fn connect_validated(options: ValidatedConnect) -> Result<Connection, SshError> 
     if Instant::now() >= deadline {
         return Err(SshError::Timeout);
     }
-    set_socket_deadline(&io, deadline)?;
+    set_deadline(&deadline_cell, deadline)?;
     let attempts = methods.len().saturating_mul(2).max(1);
     neotales_ssh::authenticate_client(&mut transport, &options.username, &methods, attempts)
         .map_err(|error| map_auth_error(error, deadline, agent_auth))?;
@@ -562,7 +634,8 @@ fn connect_validated(options: ValidatedConnect) -> Result<Connection, SshError> 
     Ok(Connection {
         active: Some(ActiveConnection {
             sessions: ClientSessions::new(transport),
-            stream: io,
+            deadline: deadline_cell,
+            shutdown_stream,
         }),
         exec_timeout: options.exec_timeout,
         sftp_timeout: options.sftp_timeout,
@@ -611,14 +684,14 @@ fn validate_timeout(timeout: Duration, max_ms: u64) -> Result<(), SshError> {
 }
 
 fn run_exec(
-    sessions: &mut ClientSessions<ClientTransport<TcpStream>>,
-    stream: &TcpStream,
+    sessions: &mut ClientSessions<ClientTransport<DeadlineTcpStream>>,
+    deadline_cell: &Arc<Mutex<Option<Instant>>>,
     exec_timeout: Duration,
     command: &[u8],
 ) -> Result<ExecOutput, SshError> {
     let deadline = Instant::now() + exec_timeout;
-    let session = open_session(sessions, stream, deadline)?;
-    set_socket_deadline(stream, deadline)?;
+    let session = open_session(sessions, deadline_cell, deadline)?;
+    set_deadline(deadline_cell, deadline)?;
     sessions
         .request_exec(session, command, true)
         .map_err(|error| map_session_error(error, deadline))?;
@@ -627,7 +700,7 @@ fn run_exec(
     let mut status = None;
     let mut sent_close = false;
     loop {
-        set_socket_deadline(stream, deadline)?;
+        set_deadline(deadline_cell, deadline)?;
         match sessions
             .dispatch_one()
             .map_err(|error| map_session_error(error, deadline))?
@@ -660,7 +733,7 @@ fn run_exec(
                 // The peer will send no more data. Half-close now so a
                 // server that waits for our CLOSE can finish.
                 if !sent_close {
-                    set_socket_deadline(stream, deadline)?;
+                    set_deadline(deadline_cell, deadline)?;
                     sessions
                         .send_close(session)
                         .map_err(|error| map_session_error(error, deadline))?;
@@ -671,7 +744,7 @@ fn run_exec(
                 // Complete the half-close if the peer closed before EOF.
                 // A failed reply means the protected transport is broken;
                 // propagate it so the caller removes the connection.
-                set_socket_deadline(stream, deadline)?;
+                set_deadline(deadline_cell, deadline)?;
                 finish_peer_close(sessions, session, deadline, sent_close)?;
                 break;
             }
@@ -696,13 +769,14 @@ fn run_exec(
 /// before then.
 pub(crate) fn open_session<T: ChannelTransport>(
     sessions: &mut ClientSessions<T>,
-    stream: &TcpStream,
+    deadline_cell: &Arc<Mutex<Option<Instant>>>,
     deadline: Instant,
 ) -> Result<u32, SshError> {
+    set_deadline(deadline_cell, deadline)?;
     let session = sessions
         .open_session()
         .map_err(|error| map_session_error(error, deadline))?;
-    set_socket_deadline(stream, deadline)?;
+    set_deadline(deadline_cell, deadline)?;
     match sessions
         .dispatch_one()
         .map_err(|error| map_session_error(error, deadline))?
@@ -754,20 +828,15 @@ pub(crate) fn return_credit<T: ChannelTransport>(
     Ok(())
 }
 
-pub(crate) fn set_socket_deadline(stream: &TcpStream, deadline: Instant) -> Result<(), SshError> {
-    let now = Instant::now();
-    if now >= deadline {
+pub(crate) fn set_deadline(
+    deadline_cell: &Arc<Mutex<Option<Instant>>>,
+    deadline: Instant,
+) -> Result<(), SshError> {
+    if Instant::now() >= deadline {
         return Err(SshError::Timeout);
     }
-    // Rust rejects a zero timeout. One millisecond keeps the socket blocking
-    // while still failing almost immediately at the deadline.
-    let remaining = (deadline - now).max(Duration::from_millis(1));
-    stream
-        .set_read_timeout(Some(remaining))
-        .map_err(SshError::io)?;
-    stream
-        .set_write_timeout(Some(remaining))
-        .map_err(SshError::io)?;
+    let mut guard = deadline_cell.lock().map_err(|_| SshError::Internal)?;
+    *guard = Some(deadline);
     Ok(())
 }
 
@@ -791,19 +860,26 @@ pub(crate) fn map_session_error(error: SessionError, deadline: Instant) -> SshEr
     }
 }
 
-fn map_handshake_error(error: ClientHandshakeError) -> SshError {
+fn map_handshake_error(error: ClientHandshakeError, deadline: Instant) -> SshError {
     match error {
         ClientHandshakeError::HostKey(
             HostKeyError::TrustRejected | HostKeyError::VerifierPanicked,
         ) => SshError::HostKey,
+        ClientHandshakeError::EntropyFailure => SshError::Internal,
         ClientHandshakeError::Transport(TransportError::Io(error)) => {
-            if is_timeout(&error) {
+            if is_timeout(&error) || Instant::now() >= deadline {
                 SshError::Timeout
             } else {
                 SshError::io(error)
             }
         }
-        ClientHandshakeError::EntropyFailure => SshError::Internal,
+        ClientHandshakeError::Transport(_) => {
+            if Instant::now() >= deadline {
+                SshError::Timeout
+            } else {
+                SshError::Handshake
+            }
+        }
         _ => SshError::Handshake,
     }
 }
@@ -1428,5 +1504,72 @@ mod tests {
         .expect_err("stalled op must time out");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn deadline_tcp_stream_enforces_read_timeout_on_live_handle() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let peer = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().expect("accept");
+            std::thread::sleep(Duration::from_millis(400));
+            drop(conn);
+        });
+
+        let raw = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let _cloned_handle = raw.try_clone().expect("clone");
+        let deadline = Instant::now() + Duration::from_millis(60);
+        let cell = Arc::new(Mutex::new(Some(deadline)));
+        let mut io = DeadlineTcpStream::new(raw, Arc::clone(&cell));
+
+        let mut buf = [0_u8; 8];
+        let err = io
+            .read(&mut buf)
+            .expect_err("read must time out on live handle");
+        assert!(is_timeout(&err), "expected timeout error, got {err:?}");
+
+        // Expired deadline must fail immediately without touching the socket.
+        let expired = io.read(&mut buf).expect_err("expired deadline must fail");
+        assert_eq!(expired.kind(), io::ErrorKind::TimedOut);
+
+        peer.join().expect("peer");
+    }
+
+    #[test]
+    fn map_handshake_error_maps_transport_at_deadline_to_timeout_with_precedence() {
+        let past = Instant::now() - Duration::from_millis(10);
+        let future = Instant::now() + Duration::from_secs(10);
+
+        assert_eq!(
+            map_handshake_error(
+                ClientHandshakeError::HostKey(HostKeyError::TrustRejected),
+                past,
+            )
+            .code(),
+            SshErrorCode::HostKey,
+        );
+        assert_eq!(
+            map_handshake_error(ClientHandshakeError::EntropyFailure, past).code(),
+            SshErrorCode::Internal,
+        );
+        assert_eq!(
+            map_handshake_error(
+                ClientHandshakeError::Transport(TransportError::Truncated),
+                past,
+            )
+            .code(),
+            SshErrorCode::Timeout,
+        );
+        assert_eq!(
+            map_handshake_error(
+                ClientHandshakeError::Transport(TransportError::Truncated),
+                future,
+            )
+            .code(),
+            SshErrorCode::Handshake,
+        );
     }
 }

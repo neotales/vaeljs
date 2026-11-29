@@ -2788,6 +2788,7 @@
                     const finish = (err) => {
                         if (this._emitClose && !this._closeEmitted) {
                             this._closeEmitted = true;
+                            if (this[kReadableState]) this[kReadableState].closed = true;
                             this.emit("close");
                         }
                         if (typeof cb === "function") cb(err ?? null);
@@ -2911,6 +2912,7 @@
                     const finish = (err) => {
                         if (this._emitClose && !this._closeEmitted) {
                             this._closeEmitted = true;
+                            if (this._writableState) this._writableState.closed = true;
                             this.emit("close");
                         }
                         if (typeof cb === "function") cb(err ?? null);
