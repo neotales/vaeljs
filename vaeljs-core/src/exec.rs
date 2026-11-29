@@ -13,7 +13,9 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ffi::OsString;
-use std::io::{self, Read as _, Write as _};
+#[cfg(unix)]
+use std::io::Read as _;
+use std::io::{self, Write as _};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 #[cfg(unix)]

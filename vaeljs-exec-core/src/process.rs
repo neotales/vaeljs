@@ -6,8 +6,9 @@
 //! * Drains `stdout` and `stderr` concurrently on bounded threads up to
 //!   `max_output_bytes` with zero pipe deadlock.
 //! * Enforces `timeout` via graceful `kill_signal` -> `kill_grace` -> `SIGKILL`
-//!   escalation and unblocks/joins reader threads cleanly on Unix via `UnixStream`
-//!   shutdown so grandchildren inheriting FDs never leak background threads.
+//!   escalation and unblocks/joins worker threads cleanly on Unix via atomic
+//!   cancellation + `SO_RCVTIMEO`/`SO_SNDTIMEO` polling and sole-FD `UnixStream`
+//!   drop (`soclose()`) so grandchildren inheriting FDs never leak threads.
 
 #[cfg(unix)]
 use std::io::Read as _;

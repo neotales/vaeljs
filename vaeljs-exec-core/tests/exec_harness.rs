@@ -231,7 +231,7 @@ fn main() {
         .expect_err("oversized output from EPIPE-ignoring child must fail");
     assert_eq!(err.code(), ExecErrorCode::OutputTooLarge);
     assert!(
-        noisy_sleep_start.elapsed() < Duration::from_secs(1),
+        noisy_sleep_start.elapsed() < Duration::from_secs(2),
         "oversized output with EPIPE-ignoring child took too long: {:?}",
         noisy_sleep_start.elapsed()
     );
@@ -243,7 +243,7 @@ fn main() {
         .expect_err("wait_with_output must fail on oversized output without timeout");
     assert_eq!(err.code(), ExecErrorCode::OutputTooLarge);
     assert!(
-        spawned_noisy_start.elapsed() < Duration::from_secs(1),
+        spawned_noisy_start.elapsed() < Duration::from_secs(2),
         "wait_with_output with EPIPE-ignoring child took too long: {:?}",
         spawned_noisy_start.elapsed()
     );

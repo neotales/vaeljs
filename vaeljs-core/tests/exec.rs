@@ -2,6 +2,7 @@
 #![cfg(feature = "vael-exec")]
 
 use std::fs;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use vaeljs_core::Runtime;
