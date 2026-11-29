@@ -57,7 +57,10 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Check formatting
-        run: cargo fmt --all -- --check
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path vaeljs-playground-wasm/Cargo.toml -- --check
 
       - name: Clippy default workspace (V8 + shared crates)
         run: cargo clippy --locked --all-targets -- -D warnings
@@ -307,6 +310,16 @@ jobs:
           set -euo pipefail
           target/debug/vjs-lite test tests/node_compat/wpt_url.test.js tests/node_compat/policy_divergences.test.js
           VJS_LITE_BIN=target/debug/vjs-lite target/debug/vjs-lite tests/node_compat/run.mjs
+
+      - name: Test vaeljs-lite-core virtual-fs feature
+        run: cargo test --locked -p vaeljs-lite-core --features virtual-fs --test virtual_fs
+
+      - name: Test and wasm32 clippy vaeljs-playground-wasm
+        run: |
+          set -euo pipefail
+          rustup target add wasm32-unknown-unknown
+          cargo test --locked --manifest-path vaeljs-playground-wasm/Cargo.toml
+          cargo clippy --locked --manifest-path vaeljs-playground-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 
   engine-isolation:
     name: Engine Graph Isolation

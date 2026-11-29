@@ -16,7 +16,8 @@ are never cancelled.
 
 Jobs:
 - **fmt-and-lint**: Verifies `eng/size/toolchain` matches `RUST_TOOLCHAIN` (`1.100.0`),
-  checks `rustfmt`, runs `clippy -D warnings` across the default workspace,
+  checks `rustfmt` (workspace plus standalone `vaeljs-playground-wasm`), runs
+  `clippy -D warnings` across the default workspace,
   standalone `vaeljs-core`, `vaeljs --no-default-features`,
   `vaeljs-builtins --all-features`, `vaeljs-module-policy --all-features`,
   `vaeljs-crypto-core --all-features`, `vaeljs-remote --no-default-features`,
@@ -41,7 +42,9 @@ Jobs:
   `vaeljs-module-policy` (`--no-default-features` and `--all-features`),
   `vaeljs-http-core`, `vaeljs-node-core`, `vaeljs-template-core`, `vaeljs-dbapi`,
   and `vaeljs-lite-core`/`vaeljs-lite` across default and `--no-default-features`
-  configurations, plus `cargo run --locked -p vaeljs-lite --bin vjs-lite -- test` over
+  configurations, `vaeljs-lite-core --features virtual-fs --test virtual_fs`,
+  standalone `vaeljs-playground-wasm` host tests and `wasm32-unknown-unknown`
+  `clippy -D warnings`, plus `cargo run --locked -p vaeljs-lite --bin vjs-lite -- test` over
   `tests/js/shared/*.test.js` and `tests/js/shared/*.test.ts`.
 - **engine-isolation**: Verifies via `cargo tree --locked` that:
   1. Default workspace and `vaeljs` graphs exclude `rquickjs` (`rquickjs`, `rquickjs-core`, `rquickjs-sys`).
@@ -180,10 +183,12 @@ Jobs:
 
 Runs on pushes/PRs to `dev` and `main`, on a daily `06:00 UTC` schedule, and on
 `workflow_dispatch`:
-- **cargo-audit**: `cargo audit --deny warnings --deny yanked`.
+- **cargo-audit**: `cargo audit --deny warnings --deny yanked` against both
+  `Cargo.lock` and `vaeljs-playground-wasm/Cargo.lock`.
 - **cargo-deny**: Checks advisories, bans, licenses, and sources against
-  `deny.toml` (requires `cargo-deny >= 0.19`) for both the V8 workspace and
-  standalone `vaeljs-lite` (with `-A unmatched-skip`).
+  `deny.toml` (requires `cargo-deny >= 0.19`) for the V8 workspace,
+  standalone `vaeljs-lite` (with `-A unmatched-skip -A unnecessary-skip`), and
+  standalone `vaeljs-playground-wasm` (with `-A advisory-not-detected -A unmatched-skip -A unnecessary-skip`).
 - **gitleaks**: Scans PR commit ranges or full repository history using
   `.gitleaks.toml`.
 - **codeql**: Runs CodeQL (`security-extended,security-and-quality`) for `rust`

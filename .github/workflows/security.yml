@@ -52,6 +52,9 @@ jobs:
       - name: Run RustSec advisory audit against Cargo.lock
         run: cargo audit --deny warnings --deny yanked
 
+      - name: Run RustSec advisory audit against vaeljs-playground-wasm/Cargo.lock
+        run: cargo audit --file vaeljs-playground-wasm/Cargo.lock --deny warnings --deny yanked
+
   cargo-deny:
     name: Cargo Deny (Advisories, Bans, Licenses, Sources)
     runs-on: ubuntu-24.04
@@ -78,6 +81,9 @@ jobs:
 
       - name: Check vaeljs-lite standalone graph
         run: cargo deny --locked --all-features --manifest-path vaeljs-lite/Cargo.toml check -A unmatched-skip -A unnecessary-skip advisories bans licenses sources
+
+      - name: Check vaeljs-playground-wasm standalone graph
+        run: cargo deny --locked --config deny.toml --manifest-path vaeljs-playground-wasm/Cargo.toml check -A advisory-not-detected -A unmatched-skip -A unnecessary-skip advisories bans licenses sources
 
   gitleaks:
     name: Secret Scan (gitleaks)
