@@ -2580,6 +2580,9 @@ impl AgentFixture {
             while !stop_for_thread.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        // macOS/BSD `accept()` inherits `O_NONBLOCK` from a non-blocking
+                        // listener; restore blocking mode before `serve_agent` reads frames.
+                        let _ = stream.set_nonblocking(false);
                         connects_for_thread.fetch_add(1, Ordering::SeqCst);
                         serve_agent(stream, mode, seed, &signs_for_thread);
                     }

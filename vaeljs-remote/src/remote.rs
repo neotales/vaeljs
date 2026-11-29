@@ -4416,6 +4416,9 @@ mod tests {
                 {
                     match listener.accept() {
                         Ok((tcp, _)) => {
+                            // macOS/BSD `accept()` inherits `O_NONBLOCK` from a non-blocking
+                            // listener; restore blocking mode for `rustls::StreamOwned`.
+                            let _ = tcp.set_nonblocking(false);
                             count.fetch_add(1, Ordering::SeqCst);
                             let config = Arc::clone(&config);
                             std::thread::spawn(move || {

@@ -200,11 +200,63 @@ fn map_copy_dest_open_error(to: &Path, err: io::Error) -> FsError {
     map_open_file_error(to, err)
 }
 
-fn is_same_file(from: &Path, src_meta: &Metadata, to: &Path) -> Result<bool, FsError> {
+fn remove_symlink_entry(path: &Path, file_type: &fs::FileType) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt as _;
+        if file_type.is_symlink_dir() {
+            return fs::remove_dir(path);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = file_type;
+    fs::remove_file(path)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn windows_file_identity(file: &File) -> io::Result<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+    // SAFETY: `file` is a live `std::fs::File` whose raw handle remains valid for
+    // the duration of this call, and `info.as_mut_ptr()` points to valid writable storage.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), info.as_mut_ptr()) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `GetFileInformationByHandle` succeeded (`ok != 0`) and initialized `info`.
+    let info = unsafe { info.assume_init() };
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
+#[cfg(windows)]
+fn windows_same_file_handles(a: &File, b: &File) -> io::Result<bool> {
+    let (vol_a, high_a, low_a) = windows_file_identity(a)?;
+    let (vol_b, high_b, low_b) = windows_file_identity(b)?;
+    if (high_a | low_a) == 0 || (high_b | low_b) == 0 {
+        return Ok(false);
+    }
+    Ok(vol_a == vol_b && high_a == high_b && low_a == low_b)
+}
+
+fn is_same_file(
+    from: &Path,
+    src_file: Option<&File>,
+    src_meta: &Metadata,
+    to: &Path,
+) -> Result<bool, FsError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let _ = from;
+        let _ = (from, src_file);
         match fs::metadata(to) {
             Ok(dst_meta) => {
                 Ok(src_meta.dev() == dst_meta.dev() && src_meta.ino() == dst_meta.ino())
@@ -213,9 +265,46 @@ fn is_same_file(from: &Path, src_meta: &Metadata, to: &Path) -> Result<bool, FsE
             Err(err) => Err(map_io_error(err)),
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = src_meta;
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        };
+
+        let mut to_opts = OpenOptions::new();
+        to_opts
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        let to_file = match to_opts.open(to) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(map_io_error(err)),
+        };
+
+        if let Some(src) = src_file {
+            return windows_same_file_handles(src, &to_file).map_err(map_io_error);
+        }
+
+        let mut from_opts = OpenOptions::new();
+        let mut from_flags = FILE_FLAG_BACKUP_SEMANTICS;
+        if is_symlink_or_reparse(src_meta) {
+            from_flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+        }
+        from_opts
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(from_flags);
+        let from_file = match from_opts.open(from) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(map_io_error(err)),
+        };
+
+        windows_same_file_handles(&from_file, &to_file).map_err(map_io_error)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (src_file, src_meta);
         match fs::metadata(to) {
             Ok(_) => {
                 let canon_from = fs::canonicalize(from).map_err(map_io_error)?;
@@ -627,7 +716,17 @@ pub fn write_file_atomic(
     }
 
     if options.overwrite {
-        fs::rename(guard.path(), path).map_err(map_io_error)?;
+        if let Err(err) = fs::rename(guard.path(), path) {
+            #[cfg(windows)]
+            if err.kind() == io::ErrorKind::PermissionDenied
+                && fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+            {
+                return Err(FsError::IsADirectory {
+                    source: io::Error::from(io::ErrorKind::IsADirectory),
+                });
+            }
+            return Err(map_io_error(err));
+        }
         guard.disarm();
     } else {
         match fs::hard_link(guard.path(), path) {
@@ -691,7 +790,26 @@ pub fn exists(path: impl AsRef<Path>) -> Result<bool, FsError> {
 
     match fs::metadata(path) {
         Ok(_) => Ok(true),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // On Windows, traversing through a regular file (e.g. `real.txt\child`)
+            // fails with `ERROR_PATH_NOT_FOUND` (`NotFound`) instead of `NotADirectory`.
+            #[cfg(windows)]
+            for anc in path.ancestors().skip(1) {
+                if anc.as_os_str().is_empty() {
+                    continue;
+                }
+                match fs::metadata(anc) {
+                    Ok(meta) if meta.is_file() => {
+                        return Err(FsError::NotADirectory {
+                            source: io::Error::from(io::ErrorKind::NotADirectory),
+                        });
+                    }
+                    Ok(_) => break,
+                    Err(_) => {}
+                }
+            }
+            Ok(false)
+        }
         Err(err) => Err(map_io_error(err)),
     }
 }
@@ -880,11 +998,7 @@ pub fn remove(path: impl AsRef<Path>, options: RemoveOptions) -> Result<(), FsEr
     let file_type = meta.file_type();
 
     if file_type.is_symlink() {
-        #[cfg(windows)]
-        if meta.is_dir() {
-            return fs::remove_dir(path).map_err(map_io_error);
-        }
-        return fs::remove_file(path).map_err(map_io_error);
+        return remove_symlink_entry(path, &file_type).map_err(map_io_error);
     }
 
     if file_type.is_dir() {
@@ -939,8 +1053,9 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<(), FsErro
 ///   before copying bytes, then updated to `src`'s permissions; on partial
 ///   write failure the newly created `to` is closed and removed via RAII.
 /// * When `options.overwrite` is `true`, if `from` and `to` resolve to the
-///   same underlying file (same `(dev, ino)` on Unix, or matching canonical
-///   paths elsewhere), returns `Ok(())` as a safe no-op without truncating.
+///   same underlying file (same `(dev, ino)` on Unix, matching volume serial
+///   and file index on Windows, or matching canonical paths elsewhere), returns
+///   `Ok(())` as a safe no-op without truncating.
 ///
 /// # Example
 ///
@@ -989,7 +1104,7 @@ pub fn copy_file(
     }
 
     if options.overwrite {
-        if is_same_file(from, &src_meta, to)? {
+        if is_same_file(from, Some(&src), &src_meta, to)? {
             return Ok(());
         }
         let existed = match fs::symlink_metadata(to) {
@@ -1052,6 +1167,10 @@ pub fn copy_file(
             if src_meta.dev() == dst_meta.dev() && src_meta.ino() == dst_meta.ino() {
                 return Ok(());
             }
+        }
+        #[cfg(windows)]
+        if windows_same_file_handles(&src, &dst).map_err(map_io_error)? {
+            return Ok(());
         }
 
         let mut guard = if existed {
@@ -1372,7 +1491,7 @@ pub fn cp(
         }
     } else if let Ok(dest_meta) = fs::symlink_metadata(dest)
         && !dest_meta.file_type().is_symlink()
-        && is_same_file(src, &src_meta, dest)?
+        && is_same_file(src, None, &src_meta, dest)?
     {
         return Err(FsError::InvalidArgument {
             reason: "cannot copy an entry onto itself",
@@ -1447,7 +1566,12 @@ fn cp_recursive(
                             }
                             return Ok(());
                         }
-                        fs::remove_file(dest).map_err(map_io_error)?;
+                        if dest_meta.file_type().is_symlink() {
+                            remove_symlink_entry(dest, &dest_meta.file_type())
+                                .map_err(map_io_error)?;
+                        } else {
+                            fs::remove_file(dest).map_err(map_io_error)?;
+                        }
                         fs::create_dir(dest).map_err(map_io_error)?;
                     }
                 }
@@ -1499,7 +1623,7 @@ fn cp_recursive(
                 return Ok(());
             }
             if dest_meta.file_type().is_symlink() {
-                fs::remove_file(dest).map_err(map_io_error)?;
+                remove_symlink_entry(dest, &dest_meta.file_type()).map_err(map_io_error)?;
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -1531,7 +1655,11 @@ fn cp_symlink(src: &Path, dest: &Path, options: &CpOptions) -> Result<(), FsErro
                 }
                 return Ok(());
             }
-            fs::remove_file(dest).map_err(map_io_error)?;
+            if dest_meta.file_type().is_symlink() {
+                remove_symlink_entry(dest, &dest_meta.file_type()).map_err(map_io_error)?;
+            } else {
+                fs::remove_file(dest).map_err(map_io_error)?;
+            }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(map_io_error(err)),
@@ -1665,5 +1793,85 @@ mod tests {
             .code(),
             FsErrorCode::AlreadyExists
         );
+    }
+
+    #[test]
+    fn cp_force_overwrites_directory_symlinks_without_touching_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("target-dir");
+        fs::create_dir(&target_dir).unwrap();
+        let target_keep = target_dir.join("keep.txt");
+        fs::write(&target_keep, b"untouched").unwrap();
+
+        let dir_link = dir.path().join("dir-link");
+        if let Err(err) = symlink(&target_dir, &dir_link, SymlinkKind::Dir) {
+            if cfg!(windows) && err.code() == FsErrorCode::PermissionDenied {
+                return;
+            }
+            panic!("unexpected symlink error: {err}");
+        }
+
+        // 1. Overwrite a directory symlink with a regular file.
+        let src_file = dir.path().join("src.txt");
+        fs::write(&src_file, b"replaced").unwrap();
+        cp(
+            &src_file,
+            &dir_link,
+            &CpOptions {
+                force: true,
+                ..CpOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dir_link).unwrap(), b"replaced");
+        assert_eq!(fs::read(&target_keep).unwrap(), b"untouched");
+
+        // 2. Overwrite a directory symlink with a copied directory.
+        fs::remove_file(&dir_link).unwrap();
+        symlink(&target_dir, &dir_link, SymlinkKind::Dir).unwrap();
+        let src_dir = dir.path().join("src-dir");
+        fs::create_dir(&src_dir).unwrap();
+        fs::write(src_dir.join("new.txt"), b"fresh").unwrap();
+        cp(
+            &src_dir,
+            &dir_link,
+            &CpOptions {
+                recursive: true,
+                force: true,
+                ..CpOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !fs::symlink_metadata(&dir_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(dir_link.join("new.txt")).unwrap(), b"fresh");
+        assert_eq!(fs::read(&target_keep).unwrap(), b"untouched");
+
+        // 3. Overwrite a directory symlink with another symlink.
+        fs::remove_dir_all(&dir_link).unwrap();
+        symlink(&target_dir, &dir_link, SymlinkKind::Dir).unwrap();
+        let other_link = dir.path().join("other-link");
+        symlink(&src_file, &other_link, SymlinkKind::File).unwrap();
+        cp(
+            &other_link,
+            &dir_link,
+            &CpOptions {
+                force: true,
+                ..CpOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            fs::symlink_metadata(&dir_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&dir_link).unwrap(), b"replaced");
+        assert_eq!(fs::read(&target_keep).unwrap(), b"untouched");
     }
 }
