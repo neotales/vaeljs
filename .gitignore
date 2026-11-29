@@ -1,1 +1,3 @@
 /target/
+/vaeljs-playground-wasm/pkg/
+/vaeljs-playground-wasm/target/

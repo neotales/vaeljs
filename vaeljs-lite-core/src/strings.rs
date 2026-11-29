@@ -187,7 +187,7 @@ fn js_length<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<usize> {
             qjs::JS_ATOM_length as qjs::JSAtom,
         )
     };
-    if raw.tag == i64::from(qjs::JS_TAG_EXCEPTION) {
+    if unsafe { qjs::JS_IsException(raw) } {
         return Err(if ctx.has_exception() {
             rquickjs::Error::Exception
         } else {
@@ -351,7 +351,7 @@ fn js_string<'js>(ctx: &Ctx<'js>, units: &[u16]) -> Result<Value<'js>> {
             units.len() as qjs::size_t,
         )
     };
-    if raw.tag == i64::from(qjs::JS_TAG_EXCEPTION) {
+    if unsafe { qjs::JS_IsException(raw) } {
         return Err(if ctx.has_exception() {
             rquickjs::Error::Exception
         } else {

@@ -196,6 +196,17 @@ erasable TypeScript stripping, so `.js`/`.mjs`/`.ts`/`.mts`/extensionless names
 and the rejection reasons for `.cjs`, `.cts`, JSX/TSX, declaration files, JSON,
 WebAssembly, and native addons are the same.
 
+## Sandbox bounds & virtual filesystem (`virtual-fs`)
+
+`RuntimeOptions` provides embedder bounds and stream capture helpers:
+
+* `with_stdout(writer)` / `with_stderr(writer)` — capture stdout/stderr writes into `Arc<Mutex<W>>`.
+* `with_memory_limit(bytes)` — cap QuickJS heap allocation (clamped to >= 64 KiB so `0` never disables limits).
+* `with_max_stack_size(bytes)` — bound QuickJS VM/native stack depth (clamped to >= 16 KiB; defaults to 256 KiB on `wasm32` and clamped to `16 KiB..=256 KiB`).
+* `with_interrupt_budget(max_ticks)` — abort runaway loops after `max_ticks` QuickJS interrupt polls (armed after built-in startup).
+* `with_force_tty(is_tty)` — override `isStdoutTty` detection for `vael:ansi`.
+* `with_virtual_fs(files)` (with the opt-in `virtual-fs` Cargo feature, zero new dependencies) — run inside a bounded in-memory POSIX filesystem rooted at `/` (128 files, 128 directories, 1024-byte paths, 32-level depth, 1 MiB per file, 4 MiB total). When configured, `Runtime::run_virtual_file` / `Runtime::run_file`, module loading, `vael:fs` (matching `vaeljs-fs-core`'s 14 exports), `vael:path` (`resolve(".") === "/"`), `vael:os` (no host `/etc/os-release` or user-dir reads), `vael:template` (hermetic-only with tight ceilings), and `vael:ansi`/`vael:fmt` env lookups stay isolated from host `std::fs` and `std::env`, and `Runtime::virtual_fs_snapshot()` returns the resulting files.
+
 ## Build features
 
 A default build enables `vael-ansi`, `vael-archive`, `vael-assert`, `vael-chars`,
@@ -203,7 +214,8 @@ A default build enables `vael-ansi`, `vael-archive`, `vael-assert`, `vael-chars`
 `vael-os`, `vael-path`, `vael-slices`, `vael-ssh`, `vael-strings`,
 `vael-template`, `vael-test`, `vael-uuid`, `node-compat`, `typescript`,
 `remote`, and `npm`. The opt-in `manifest` feature enables `vaeljs-manifest` and
-`Runtime::with_import_resolver`.
+`Runtime::with_import_resolver`, and `virtual-fs` enables the bounded in-memory
+virtual filesystem.
 
 With `default-features = false`, all optional runtime dependencies
 (`vaeljs-archive-core`, `vaeljs-builtins`, `vaeljs-crypto-core`,

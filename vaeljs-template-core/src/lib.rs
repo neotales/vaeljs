@@ -47,7 +47,7 @@ mod value;
 pub use error::TemplateError;
 pub use html::escape_html;
 pub use options::TemplateOptions;
-pub use set::TemplateSet;
+pub use set::{MAX_SET_TEMPLATES, TemplateSet};
 pub use value::{json_to_template_value, sprig_call};
 
 use syntax::{lower_standalone, rewrite_html_escape};

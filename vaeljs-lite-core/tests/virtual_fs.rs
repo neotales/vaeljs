@@ -1,0 +1,447 @@
+//! Integration tests for `vaeljs-lite-core` sandbox bounds, stderr sink,
+//! TTY override, and opt-in `virtual-fs` (`vael:fs` virtual module + loader).
+
+use std::sync::{Arc, Mutex};
+
+use vaeljs_lite_core::{Runtime, RuntimeOptions};
+
+#[test]
+fn stderr_sink_captures_console_error_without_affecting_stdout() {
+    let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let mut runtime = Runtime::with_options(
+        RuntimeOptions::new()
+            .with_stdout(Arc::clone(&stdout))
+            .with_stderr(Arc::clone(&stderr)),
+    )
+    .expect("runtime");
+    runtime
+        .run_source(
+            "streams.js",
+            r#"
+console.log("out-1");
+console.error("err-1");
+"#,
+        )
+        .expect("run_source");
+    assert_eq!(
+        String::from_utf8(stdout.lock().unwrap().clone()).unwrap(),
+        "out-1\n"
+    );
+    assert_eq!(
+        String::from_utf8(stderr.lock().unwrap().clone()).unwrap(),
+        "err-1\n"
+    );
+}
+
+#[test]
+fn interrupt_budget_and_memory_and_stack_bounds_abort_cleanly() {
+    let mut inf_rt =
+        Runtime::with_options(RuntimeOptions::new().with_interrupt_budget(5)).expect("rt");
+    let err = inf_rt
+        .run_source("loop.js", "while (true) {}")
+        .expect_err("infinite loop should abort");
+    assert!(
+        err.to_string().contains("interrupted") || err.to_string().contains("cannot evaluate"),
+        "{err}"
+    );
+
+    let mut stack_rt =
+        Runtime::with_options(RuntimeOptions::new().with_max_stack_size(256 * 1024)).expect("rt");
+    let err = stack_rt
+        .run_source("rec.js", "function f(n) { return f(n + 1) + 1; } f(0);")
+        .expect_err("deep recursion should throw");
+    assert!(!err.to_string().is_empty());
+
+    let mut mem_rt =
+        Runtime::with_options(RuntimeOptions::new().with_memory_limit(8 * 1024 * 1024))
+            .expect("rt");
+    let err = mem_rt
+        .run_source(
+            "oom.js",
+            "const a = []; while (true) { a.push(new Uint8Array(65536)); }",
+        )
+        .expect_err("memory limit should abort");
+    assert!(!err.to_string().is_empty());
+
+    // Zero must not silently disable memory/stack enforcement.
+    let zero_mem_err = Runtime::with_options(RuntimeOptions::new().with_memory_limit(0));
+    assert!(zero_mem_err.is_err());
+}
+
+#[cfg(feature = "vael-ansi")]
+#[test]
+fn force_tty_overrides_is_stdout_tty_even_with_captured_stdout() {
+    let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let mut runtime = Runtime::with_options(
+        RuntimeOptions::new()
+            .with_stdout(Arc::clone(&stdout))
+            .with_force_tty(false),
+    )
+    .expect("runtime");
+    runtime
+        .run_source(
+            "tty_off.js",
+            r#"
+import { isColorEnabled } from "vael:ansi";
+console.log(isColorEnabled());
+"#,
+        )
+        .expect("run_source");
+    if std::env::var_os("FORCE_COLOR").is_none() {
+        assert_eq!(
+            String::from_utf8(stdout.lock().unwrap().clone()).unwrap(),
+            "false\n"
+        );
+    }
+}
+
+#[cfg(all(feature = "virtual-fs", feature = "typescript"))]
+#[test]
+fn virtual_fs_runs_multi_file_typescript_via_run_virtual_file_and_run_file() {
+    use std::collections::BTreeMap;
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "app/main.ts".to_owned(),
+        b"import { add } from '../shared/math.ts'; import { special } from 'file:///special%20dir/q%3F%23.ts'; console.log(add(20, 22), special);".to_vec(),
+    );
+    files.insert(
+        "/shared/math.ts".to_owned(),
+        b"export function add(a: number, b: number): number { return a + b; }".to_vec(),
+    );
+    files.insert(
+        "/special dir/q?#.ts".to_owned(),
+        b"export const special: string = import.meta.url;".to_vec(),
+    );
+
+    let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let mut runtime = Runtime::with_options(
+        RuntimeOptions::new()
+            .with_stdout(Arc::clone(&stdout))
+            .with_virtual_fs(files),
+    )
+    .expect("runtime");
+    runtime
+        .run_virtual_file("app/main.ts")
+        .expect("run_virtual_file");
+    let out = String::from_utf8(stdout.lock().unwrap().clone()).unwrap();
+    assert_eq!(out, "42 file:///special%20dir/q%3F%23.ts\n");
+
+    // `run_file` also dispatches to VirtualFs when configured.
+    let mut files2 = BTreeMap::new();
+    files2.insert(
+        "/entry.ts".to_owned(),
+        b"const x: string = 'via-run-file'; console.log(x);".to_vec(),
+    );
+    let stdout2 = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let mut runtime2 = Runtime::with_options(
+        RuntimeOptions::new()
+            .with_stdout(Arc::clone(&stdout2))
+            .with_virtual_fs(files2),
+    )
+    .expect("runtime2");
+    runtime2.run_file("/entry.ts").expect("run_file");
+    assert_eq!(
+        String::from_utf8(stdout2.lock().unwrap().clone()).unwrap(),
+        "via-run-file\n"
+    );
+}
+
+#[cfg(all(feature = "virtual-fs", feature = "vael-assert"))]
+#[test]
+fn virtual_vael_fs_surface_isolation_and_hardening() {
+    use std::collections::BTreeMap;
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "/main.js".to_owned(),
+        br#"
+import * as fs from "vael:fs";
+import assert from "vael:assert";
+
+const expectedExports = [
+    "copyFile",
+    "exists",
+    "lstat",
+    "mkdir",
+    "readDir",
+    "readFile",
+    "readTextFile",
+    "realpath",
+    "remove",
+    "rename",
+    "stat",
+    "writeFile",
+    "writeFileAtomic",
+    "writeTextFile",
+];
+const list = Vael.getBuiltInModulesList();
+assert(list.includes("vael:fs"));
+assert(!list.includes("vael:fs/acl"));
+assert(Vael.getBuiltInModule("vael:fs/acl") === undefined);
+
+const reg = Vael.getBuiltInModule("vael:fs");
+assert(Object.isFrozen(reg));
+assert(JSON.stringify(Object.keys(reg).sort()) === JSON.stringify(expectedExports));
+assert(reg.readTextFile === fs.readTextFile);
+assert(reg.lstat === fs.lstat);
+assert(reg.realpath === fs.realpath);
+
+fs.mkdir("/a/b", { recursive: true });
+fs.writeTextFile("/a/b/one.txt", "alpha");
+fs.writeTextFile("/a/b/one.txt", "-beta", { append: true });
+fs.writeFileAtomic("/a/b/two.bin", new Uint8Array([1, 2, 3]));
+fs.copyFile("/a/b/one.txt", "/a/b/copy.txt");
+fs.rename("/a/b/copy.txt", "/a/b/moved.txt");
+
+assert(fs.readTextFile("/a/b/moved.txt") === "alpha-beta");
+assert(fs.readFile("/a/b/two.bin").byteLength === 3);
+assert(fs.stat("/a/b").isDirectory === true);
+assert(fs.lstat("/a/b").isDirectory === true);
+assert(fs.stat("/a/b/moved.txt").size === 10);
+assert(fs.lstat("/a/b/moved.txt").size === 10);
+assert(fs.realpath("./a/b/moved.txt") === "/a/b/moved.txt");
+assert(fs.readDir("/a/b").map((e) => e.name).join(",") === "moved.txt,one.txt,two.bin");
+
+fs.remove("/a/b/two.bin");
+assert(!fs.exists("/a/b/two.bin"));
+
+// Reject trailing '/' and '/.' on file targets.
+for (const badFileTarget of ["/a/b/moved.txt/", "/a/b/moved.txt/.", "/a/b/moved.txt/./"]) {
+    for (const op of [
+        () => fs.readTextFile(badFileTarget),
+        () => fs.writeTextFile(badFileTarget, "x"),
+        () => fs.writeFileAtomic(badFileTarget, "x"),
+        () => fs.stat(badFileTarget),
+        () => fs.lstat(badFileTarget),
+        () => fs.realpath(badFileTarget),
+    ]) {
+        let code = "";
+        try {
+            op();
+        } catch (err) {
+            code = err.code;
+        }
+        assert(code === "VAEL_FS_INVALID_PATH", `expected VAEL_FS_INVALID_PATH for ${badFileTarget}, got ${code}`);
+    }
+}
+
+// Prototype-polluted Error.prototype / Object.prototype setters must not hijack errors.
+let setterTriggered = false;
+Object.defineProperty(Error.prototype, "code", {
+    configurable: true,
+    set() { setterTriggered = true; },
+});
+try {
+    for (const bad of ["", "/a\0b", "../secret", "/a/../b"]) {
+        let errCode = "";
+        try {
+            fs.readTextFile(bad);
+        } catch (err) {
+            errCode = err.code;
+        }
+        assert(errCode === "VAEL_FS_INVALID_PATH", `expected VAEL_FS_INVALID_PATH for ${JSON.stringify(bad)}, got ${errCode}`);
+    }
+    let missingCode = "";
+    try {
+        fs.readTextFile("/does-not-exist");
+    } catch (err) {
+        missingCode = err.code;
+    }
+    assert(missingCode === "VAEL_FS_NOT_FOUND");
+    assert(!setterTriggered, "Error.prototype.code setter must never execute");
+} finally {
+    delete Error.prototype.code;
+}
+"#
+        .to_vec(),
+    );
+
+    let mut runtime =
+        Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files)).expect("runtime");
+    runtime
+        .run_virtual_file("/main.js")
+        .expect("run_virtual_file");
+
+    let snap = runtime.virtual_fs_snapshot().expect("snapshot");
+    assert_eq!(snap.get("/a/b/moved.txt").unwrap(), b"alpha-beta");
+    assert!(!snap.contains_key("/a/b/two.bin"));
+}
+
+#[cfg(all(
+    feature = "virtual-fs",
+    feature = "vael-path",
+    feature = "vael-os",
+    feature = "vael-template",
+    feature = "vael-assert"
+))]
+#[test]
+fn virtual_fs_isolates_path_os_and_template_from_host() {
+    use std::collections::BTreeMap;
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "/main.js".to_owned(),
+        br#"
+import * as path from "vael:path";
+import { release } from "vael:os";
+import { homeDir, tempDir, xdgDirs } from "vael:os/dirs";
+import { render } from "vael:template";
+import assert from "vael:assert";
+
+assert(path.resolve(".") === "/");
+assert(release().id === "");
+assert(release().variant === "unknown");
+assert(homeDir() === null);
+assert(tempDir() === "/tmp");
+assert(xdgDirs().configHome === null);
+
+// Non-hermetic template mode and excessive ceilings are rejected in VFS mode.
+let hermeticErr = "";
+try {
+    render("{{ now }}", {}, { hermetic: false });
+} catch (err) {
+    hermeticErr = err.code;
+}
+assert(hermeticErr === "INVALID_DATA");
+
+let rangeErr = false;
+try {
+    render("hi", {}, { maxSourceLength: 300000 });
+} catch (err) {
+    rangeErr = err instanceof RangeError && err.code === "INVALID_DATA";
+}
+assert(rangeErr);
+"#
+        .to_vec(),
+    );
+
+    let mut runtime =
+        Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files)).expect("runtime");
+    runtime
+        .run_virtual_file("/main.js")
+        .expect("run_virtual_file");
+}
+
+#[cfg(all(
+    feature = "virtual-fs",
+    feature = "vael-template",
+    feature = "vael-assert"
+))]
+#[test]
+fn virtual_fs_enforces_template_data_byte_budget() {
+    use std::collections::BTreeMap;
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "/main.js".to_owned(),
+        br#"
+import { render } from "vael:template";
+import assert from "vael:assert";
+
+assert(render("{{ len .items }}", { items: new Array(10).fill("abc") }) === "10");
+
+// Exceeding the 1 MiB sandboxed data budget via repeated references or huge keys
+// must fail cleanly with INVALID_DATA.
+const bigChunk = "a".repeat(1024);
+let arrErr = "";
+try {
+    render("{{ len .items }}", { items: new Array(2000).fill(bigChunk) });
+} catch (err) {
+    arrErr = err.code;
+}
+assert(arrErr === "INVALID_DATA", `expected INVALID_DATA, got ${arrErr}`);
+
+let keyErr = "";
+try {
+    const obj = {};
+    for (let i = 0; i < 1200; i++) {
+        obj[`k_${i}_` + "x".repeat(1000)] = 1;
+    }
+    render("{{ .missing }}", obj);
+} catch (err) {
+    keyErr = err.code;
+}
+assert(keyErr === "INVALID_DATA", `expected key INVALID_DATA, got ${keyErr}`);
+"#
+        .to_vec(),
+    );
+
+    let mut runtime =
+        Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files)).expect("runtime");
+    runtime
+        .run_virtual_file("/main.js")
+        .expect("run_virtual_file");
+}
+
+#[cfg(all(feature = "virtual-fs", feature = "vael-assert"))]
+#[test]
+fn virtual_fs_dynamically_blocks_all_host_io_and_node_compat_modules() {
+    use std::collections::BTreeMap;
+
+    let mut files = BTreeMap::new();
+    files.insert("/probe.txt".to_owned(), b"vfs-only".to_vec());
+    files.insert(
+        "/main.js".to_owned(),
+        br#"
+import assert from "vael:assert";
+
+const builtins = Vael.getBuiltInModulesList();
+assert(builtins.includes("vael:fs"), "expected virtual vael:fs in builtins list");
+for (const forbidden of [
+    "vael:archive",
+    "vael:exec",
+    "vael:fetch",
+    "vael:fs/acl",
+    "vael:ssh",
+]) {
+    assert(!builtins.includes(forbidden), `${forbidden} must be omitted from builtins list`);
+    assert(
+        Vael.getBuiltInModule(forbidden) === undefined,
+        `Vael.getBuiltInModule(${forbidden}) must return undefined in virtual-fs mode`,
+    );
+}
+
+const vfs = Vael.getBuiltInModule("vael:fs");
+assert(vfs && vfs.readTextFile("/probe.txt") === "vfs-only");
+assert(typeof process === "undefined", "node:process global must stay disabled in virtual-fs mode");
+
+const ansi = Vael.getBuiltInModule("vael:ansi");
+if (ansi) {
+    assert(ansi.isColorEnabled() === false, "stdout TTY detection must stay false in virtual-fs mode when unforced");
+}
+
+for (const spec of [
+    "vael:archive",
+    "vael:exec",
+    "vael:fetch",
+    "vael:fs/acl",
+    "vael:ssh",
+    "VAEL:ssh",
+    "node:fs",
+    "node:process",
+    "node:child_process",
+]) {
+    let failed = false;
+    try {
+        await import(spec);
+    } catch (_err) {
+        failed = true;
+    }
+    assert(failed, `expected dynamic import(${spec}) to be rejected in virtual-fs mode`);
+}
+"#
+        .to_vec(),
+    );
+
+    let mut runtime = Runtime::with_options(
+        RuntimeOptions::new()
+            .with_node_compat(true)
+            .with_virtual_fs(files),
+    )
+    .expect("runtime");
+    runtime
+        .run_virtual_file("/main.js")
+        .expect("run_virtual_file");
+}

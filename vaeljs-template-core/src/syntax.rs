@@ -336,6 +336,48 @@ fn check_nesting(depth: usize, max_nesting_depth: usize) -> Result<(), TemplateE
     Ok(())
 }
 
+/// Scans an action body (outside double-quoted, backtick raw, and
+/// single-quoted character literals) and rejects parenthesized expression
+/// nesting deeper than `max_nesting_depth` before invoking the downstream
+/// recursive parser.
+fn check_action_paren_depth(body: &str, max_nesting_depth: usize) -> Result<(), TemplateError> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in body.chars() {
+        if let Some(active) = quote {
+            if active == '`' {
+                if ch == '`' {
+                    quote = None;
+                }
+            } else if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '`' | '\'' => quote = Some(ch),
+            '(' => {
+                depth += 1;
+                if depth > max_nesting_depth {
+                    return Err(TemplateError::LimitExceeded(format!(
+                        "template parenthesized expression depth exceeds limit {max_nesting_depth}"
+                    )));
+                }
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn trim_body_edges(body: &mut String, trim_start: bool, trim_end: bool) {
     if trim_start {
         let trimmed = body.trim_start_matches(is_template_space).to_owned();
@@ -667,6 +709,11 @@ pub(crate) fn decompose_template(
     max_nesting_depth: usize,
 ) -> Result<DecomposedTemplate, TemplateError> {
     let tokens = scan_tokens(source)?;
+    for token in &tokens {
+        if let Token::Action(action) = token {
+            check_action_paren_depth(action.body, max_nesting_depth)?;
+        }
+    }
     let mut pos = 0;
     let mut state = ParserState {
         defines: BTreeMap::new(),

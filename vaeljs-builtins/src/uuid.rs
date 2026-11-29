@@ -306,6 +306,16 @@ pub fn v7() -> Result<String, UuidError> {
     v7_now_with_entropy(fill_random)
 }
 
+/// Returns a new version 7 UUID in canonical lowercase text form using the
+/// provided Unix epoch `millis` timestamp and OS CSPRNG entropy.
+///
+/// `millis` must fall within `0..=MAX_UNIX_MILLIS` (the 48-bit RFC 9562
+/// timestamp range). Returns [`UuidErrorCode::Clock`] before requesting entropy
+/// if `millis` is out of range, or [`UuidErrorCode::Random`] if the CSPRNG fails.
+pub fn v7_at_ms(millis: u64) -> Result<String, UuidError> {
+    v7_with_entropy(millis, fill_random)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -474,6 +484,15 @@ mod tests {
             assert_eq!(text.as_bytes()[18], b'-');
             assert_eq!(text.as_bytes()[23], b'-');
         }
+    }
+
+    #[test]
+    fn v7_at_ms_uses_caller_timestamp_and_checks_bounds() {
+        let uuid = v7_at_ms(1_700_000_000_000).unwrap();
+        let parsed = Uuid::parse_str(&uuid).unwrap();
+        assert_eq!(parsed.get_version(), Some(Version::SortRand));
+        assert_eq!(parsed.get_variant(), Variant::RFC4122);
+        assert_eq!(v7_at_ms(MAX_UNIX_MILLIS + 1), Err(UuidError::clock()));
     }
 
     #[test]

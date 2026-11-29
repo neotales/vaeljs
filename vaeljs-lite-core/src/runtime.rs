@@ -12,8 +12,6 @@ use rquickjs::function::Opt;
 use rquickjs::{
     CatchResultExt, CaughtError, Context, Ctx, Function, Module, Persistent, Value, qjs,
 };
-#[cfg(feature = "typescript")]
-use url::Url;
 use vaeljs_module_policy::{ModuleFormat, module_format};
 #[cfg(feature = "remote")]
 use vaeljs_remote::{Redactions, RemoteClient, RemoteOptions};
@@ -78,11 +76,21 @@ pub(super) fn write_stdout_text(sink: Option<&StdoutSink>, text: &str) {
 }
 
 /// Returns whether stdout is an interactive terminal (`false` when redirected
-/// to a custom sink).
+/// to a custom sink unless overridden via [`RuntimeOptions::with_force_tty`]).
 #[cfg(feature = "vael-ansi")]
-pub(super) fn is_stdout_tty(sink: Option<&StdoutSink>) -> bool {
+pub(super) fn is_stdout_tty(
+    sink: Option<&StdoutSink>,
+    force_tty: Option<bool>,
+    in_virtual_fs: bool,
+) -> bool {
     use std::io::IsTerminal as _;
 
+    if let Some(forced) = force_tty {
+        return forced;
+    }
+    if in_virtual_fs {
+        return false;
+    }
     sink.is_none() && std::io::stdout().is_terminal()
 }
 
@@ -94,7 +102,8 @@ pub(super) fn is_stdout_tty(sink: Option<&StdoutSink>) -> bool {
 /// the `--no-default-features` fallback console.
 pub(super) fn host_print(
     ctx: &Ctx<'_>,
-    sink: Option<&StdoutSink>,
+    stdout_sink: Option<&StdoutSink>,
+    stderr_sink: Option<&StdoutSink>,
     text: Opt<Value<'_>>,
     is_error: Opt<Value<'_>>,
 ) -> rquickjs::Result<()> {
@@ -114,10 +123,14 @@ pub(super) fn host_print(
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
     if is_error {
-        eprint!("{text}");
-        let _ = std::io::stderr().flush();
+        if let Some(err_sink) = stderr_sink {
+            write_stdout_text(Some(err_sink), &text);
+        } else {
+            eprint!("{text}");
+            let _ = std::io::stderr().flush();
+        }
     } else {
-        write_stdout_text(sink, &text);
+        write_stdout_text(stdout_sink, &text);
     }
     Ok(())
 }
@@ -210,9 +223,10 @@ impl RejectionState {
 /// notification is processed. The value is never dereferenced.
 fn promise_identity(promise: &Value<'_>) -> usize {
     debug_assert!(promise.is_object());
-    // SAFETY: reading the pointer field of an object-tagged `JSValue` is what
-    // QuickJS itself does. The pointer is kept only as a `usize` token.
-    unsafe { promise.as_raw().u.ptr as usize }
+    // SAFETY: reading the pointer payload of an object-tagged `JSValue` via
+    // QuickJS's inline helper works on both 64-bit and NaN-boxed 32-bit builds.
+    // The pointer is kept only as a `usize` token.
+    unsafe { qjs::JS_VALUE_GET_PTR(promise.as_raw()) as usize }
 }
 
 /// Clears a pending JavaScript exception, if any.
@@ -583,6 +597,15 @@ pub struct RuntimeOptions {
     npm: NpmOptions,
     node_compat: bool,
     stdout: Option<StdoutSink>,
+    stderr: Option<StdoutSink>,
+    memory_limit: Option<usize>,
+    max_stack_size: Option<usize>,
+    interrupt_budget: Option<u64>,
+    force_tty: Option<bool>,
+    #[cfg_attr(not(feature = "typescript"), allow(dead_code))]
+    max_ts_file_bytes: Option<usize>,
+    #[cfg(feature = "virtual-fs")]
+    virtual_fs: Option<std::collections::BTreeMap<String, Vec<u8>>>,
 }
 
 impl Default for RuntimeOptions {
@@ -590,6 +613,11 @@ impl Default for RuntimeOptions {
         Self::new()
     }
 }
+
+const MIN_MEMORY_LIMIT_BYTES: usize = 64 * 1024;
+const MIN_STACK_SIZE_BYTES: usize = 16 * 1024;
+#[cfg(target_arch = "wasm32")]
+const MAX_WASM_STACK_SIZE_BYTES: usize = 256 * 1024;
 
 impl RuntimeOptions {
     /// Creates default runtime options with `node:*` compatibility enabled
@@ -604,6 +632,14 @@ impl RuntimeOptions {
             npm: NpmOptions::default(),
             node_compat: true,
             stdout: None,
+            stderr: None,
+            memory_limit: None,
+            max_stack_size: None,
+            interrupt_budget: None,
+            force_tty: None,
+            max_ts_file_bytes: None,
+            #[cfg(feature = "virtual-fs")]
+            virtual_fs: None,
         }
     }
 
@@ -615,6 +651,84 @@ impl RuntimeOptions {
         writer: std::sync::Arc<std::sync::Mutex<W>>,
     ) -> Self {
         self.stdout = Some(StdoutSink(writer));
+        self
+    }
+
+    /// Redirects stderr writes from `console`, `vael:test`, and fallback console
+    /// error output to `writer`.
+    ///
+    /// By default stderr writes go to the process standard error.
+    pub fn with_stderr<W: io::Write + Send + 'static>(
+        mut self,
+        writer: std::sync::Arc<std::sync::Mutex<W>>,
+    ) -> Self {
+        self.stderr = Some(StdoutSink(writer));
+        self
+    }
+
+    /// Bounds the QuickJS heap memory allocation to `bytes`.
+    ///
+    /// Values smaller than 64 KiB (including `0`, which QuickJS would otherwise
+    /// treat as unlimited) are clamped up to 64 KiB so calling this method
+    /// never silently disables memory enforcement.
+    pub fn with_memory_limit(mut self, bytes: usize) -> Self {
+        self.memory_limit = Some(bytes.max(MIN_MEMORY_LIMIT_BYTES));
+        self
+    }
+
+    /// Sets the QuickJS maximum native/VM stack size to `bytes`.
+    ///
+    /// Values smaller than 16 KiB (including `0`, which QuickJS would otherwise
+    /// treat as unlimited) are clamped up to 16 KiB. On `wasm32`, values are
+    /// additionally clamped to at most 256 KiB (which is also the `wasm32`
+    /// default when unset) so deep recursion throws `RangeError` rather than
+    /// overflowing the 1 MiB Wasm shadow stack.
+    pub fn with_max_stack_size(mut self, bytes: usize) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let clamped = bytes.clamp(MIN_STACK_SIZE_BYTES, MAX_WASM_STACK_SIZE_BYTES);
+        #[cfg(not(target_arch = "wasm32"))]
+        let clamped = bytes.max(MIN_STACK_SIZE_BYTES);
+        self.max_stack_size = Some(clamped);
+        self
+    }
+
+    /// Sets an execution interrupt poll budget; exceeding `max_ticks` aborts
+    /// execution cleanly.
+    ///
+    /// QuickJS polls the interrupt handler every ~10,000 VM operations. The
+    /// tick counter arms only after built-in module installation completes so
+    /// startup does not consume the guest's budget.
+    pub fn with_interrupt_budget(mut self, max_ticks: u64) -> Self {
+        self.interrupt_budget = Some(max_ticks);
+        self
+    }
+
+    /// Overrides TTY detection (`isStdoutTty`) for `vael:ansi` color detection.
+    ///
+    /// When unset, `isStdoutTty()` returns `true` only if stdout is not
+    /// redirected to a custom sink and `std::io::stdout().is_terminal()` is
+    /// `true`.
+    pub fn with_force_tty(mut self, is_tty: bool) -> Self {
+        self.force_tty = Some(is_tty);
+        self
+    }
+
+    /// Bounds the maximum TypeScript source size (`.ts`/`.mts` files) accepted
+    /// by entry preflight and the module loader before invoking SWC type stripping.
+    pub fn with_max_ts_file_bytes(mut self, bytes: usize) -> Self {
+        self.max_ts_file_bytes = Some(bytes);
+        self
+    }
+
+    /// Configures a bounded in-memory virtual filesystem rooted at `/` instead of
+    /// reading host files via `std::fs`.
+    ///
+    /// When set, module resolution, `run_file` / `run_virtual_file`, `vael:fs`,
+    /// `vael:path`, `vael:os`, and `vael:template` stay isolated from host
+    /// filesystem and environment state.
+    #[cfg(feature = "virtual-fs")]
+    pub fn with_virtual_fs(mut self, files: std::collections::BTreeMap<String, Vec<u8>>) -> Self {
+        self.virtual_fs = Some(files);
         self
     }
 
@@ -687,6 +801,10 @@ pub struct Runtime {
     remote: Option<Rc<RemoteState>>,
     #[cfg(feature = "remote")]
     redactions: Option<Redactions>,
+    #[cfg(feature = "virtual-fs")]
+    virtual_fs: Option<Rc<RefCell<crate::virtual_fs::VirtualFs>>>,
+    #[cfg_attr(not(feature = "typescript"), allow(dead_code))]
+    max_ts_file_bytes: Option<usize>,
     consumed: bool,
 }
 
@@ -774,9 +892,12 @@ impl Runtime {
                 .remote
                 .as_ref()
                 .and_then(|r| r.cache_dir().map(Path::to_path_buf));
-            let state = options
-                .remote
-                .map(|opts| Rc::new(RemoteState::new(RemoteClient::new(opts))));
+            let state = options.remote.map(|opts| {
+                Rc::new(RemoteState::new(
+                    RemoteClient::new(opts),
+                    options.max_ts_file_bytes,
+                ))
+            });
             (state, cache_dir)
         };
         Self::build_with_remote(
@@ -790,6 +911,14 @@ impl Runtime {
             options.npm,
             options.node_compat,
             options.stdout,
+            options.stderr,
+            options.memory_limit,
+            options.max_stack_size,
+            options.interrupt_budget,
+            options.force_tty,
+            options.max_ts_file_bytes,
+            #[cfg(feature = "virtual-fs")]
+            options.virtual_fs,
         )
     }
 
@@ -894,9 +1023,10 @@ impl Runtime {
             .as_ref()
             .and_then(|r| r.cache_dir().map(Path::to_path_buf));
         let remote_state = options.remote.map(|opts| {
-            Rc::new(RemoteState::new(RemoteClient::with_transport(
-                opts, transport,
-            )))
+            Rc::new(RemoteState::new(
+                RemoteClient::with_transport(opts, transport),
+                options.max_ts_file_bytes,
+            ))
         });
         Self::build_with_remote(
             #[cfg(feature = "manifest")]
@@ -907,6 +1037,14 @@ impl Runtime {
             options.npm,
             options.node_compat,
             options.stdout,
+            options.stderr,
+            options.memory_limit,
+            options.max_stack_size,
+            options.interrupt_budget,
+            options.force_tty,
+            options.max_ts_file_bytes,
+            #[cfg(feature = "virtual-fs")]
+            options.virtual_fs,
         )
     }
 
@@ -916,6 +1054,14 @@ impl Runtime {
         self.exit_state.borrow().exit_code
     }
 
+    /// Returns a cloned snapshot of all files in the configured virtual filesystem,
+    /// or `None` if this runtime was not configured with [`RuntimeOptions::with_virtual_fs`].
+    #[cfg(feature = "virtual-fs")]
+    pub fn virtual_fs_snapshot(&self) -> Option<std::collections::BTreeMap<String, Vec<u8>>> {
+        self.virtual_fs.as_ref().map(|vfs| vfs.borrow().snapshot())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn build_with_remote(
         #[cfg(feature = "manifest")] import_resolver: Option<vaeljs_manifest::ImportResolver>,
         #[cfg(feature = "remote")] remote: Option<Rc<RemoteState>>,
@@ -923,7 +1069,31 @@ impl Runtime {
         #[cfg(feature = "npm")] npm_options: NpmOptions,
         node_compat: bool,
         stdout: Option<StdoutSink>,
+        stderr: Option<StdoutSink>,
+        memory_limit: Option<usize>,
+        max_stack_size: Option<usize>,
+        interrupt_budget: Option<u64>,
+        force_tty: Option<bool>,
+        max_ts_file_bytes: Option<usize>,
+        #[cfg(feature = "virtual-fs")] virtual_fs_files: Option<
+            std::collections::BTreeMap<String, Vec<u8>>,
+        >,
     ) -> Result<Self, Error> {
+        #[cfg(feature = "virtual-fs")]
+        let virtual_fs = match virtual_fs_files {
+            Some(files) => {
+                let vfs = crate::virtual_fs::VirtualFs::new(files).map_err(|err| Error::Init {
+                    message: err.to_string(),
+                })?;
+                Some(Rc::new(RefCell::new(vfs)))
+            }
+            None => None,
+        };
+        #[cfg(feature = "virtual-fs")]
+        let in_virtual_fs = virtual_fs.is_some();
+        #[cfg(not(feature = "virtual-fs"))]
+        let in_virtual_fs = false;
+        let node_compat = node_compat && !in_virtual_fs;
         #[cfg(feature = "npm")]
         let npm = {
             let remote_client = remote.as_ref().map(|state| state.client().clone());
@@ -950,6 +1120,8 @@ impl Runtime {
             remote.as_ref().map(Rc::clone),
             #[cfg(feature = "npm")]
             Rc::clone(&npm),
+            #[cfg(feature = "virtual-fs")]
+            virtual_fs.as_ref().map(Rc::clone),
             node_compat,
         );
         let loader = FileLoader::new(
@@ -957,12 +1129,29 @@ impl Runtime {
             remote.as_ref().map(Rc::clone),
             #[cfg(feature = "npm")]
             npm,
+            #[cfg(feature = "virtual-fs")]
+            virtual_fs.as_ref().map(Rc::clone),
             node_compat,
+            max_ts_file_bytes,
         );
 
         let runtime = rquickjs::Runtime::new().map_err(|error| Error::Init {
             message: error.to_string(),
         })?;
+        if let Some(bytes) = memory_limit {
+            runtime.set_memory_limit(bytes.max(MIN_MEMORY_LIMIT_BYTES));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let effective_max_stack_size = Some(
+            max_stack_size
+                .unwrap_or(MAX_WASM_STACK_SIZE_BYTES)
+                .clamp(MIN_STACK_SIZE_BYTES, MAX_WASM_STACK_SIZE_BYTES),
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        let effective_max_stack_size = max_stack_size.map(|bytes| bytes.max(MIN_STACK_SIZE_BYTES));
+        if let Some(bytes) = effective_max_stack_size {
+            runtime.set_max_stack_size(bytes);
+        }
         let rejections = Rc::new(RefCell::new(RejectionState::default()));
         let tracker_rejections = Rc::clone(&rejections);
         runtime.set_host_promise_rejection_tracker(Some(Box::new(
@@ -974,7 +1163,23 @@ impl Runtime {
         )));
         let exit_state = Rc::new(RefCell::new(ProcessExitState::default()));
         let interrupt_exit = Rc::clone(&exit_state);
-        runtime.set_interrupt_handler(Some(Box::new(move || interrupt_exit.borrow().exited)));
+        let interrupt_armed = Rc::new(std::cell::Cell::new(false));
+        let interrupt_armed_cb = Rc::clone(&interrupt_armed);
+        let mut interrupt_ticks = 0u64;
+        runtime.set_interrupt_handler(Some(Box::new(move || {
+            if interrupt_exit.borrow().exited {
+                return true;
+            }
+            if interrupt_armed_cb.get()
+                && let Some(budget) = interrupt_budget
+            {
+                interrupt_ticks = interrupt_ticks.saturating_add(1);
+                if interrupt_ticks > budget {
+                    return true;
+                }
+            }
+            false
+        })));
         runtime.set_loader(resolver, loader);
         let context = Context::full(&runtime).map_err(|error| Error::Init {
             message: error.to_string(),
@@ -992,10 +1197,11 @@ impl Runtime {
                         ctx.eval(vaeljs_builtins::console::INSTALLER_SOURCE)?;
                     let host = Object::new(ctx.clone())?;
                     let print_sink = stdout.clone();
+                    let err_sink = stderr.clone();
                     host.set(
                         "print",
                         Function::new(ctx.clone(), move |ctx, text, is_error| {
-                            host_print(&ctx, print_sink.as_ref(), text, is_error)
+                            host_print(&ctx, print_sink.as_ref(), err_sink.as_ref(), text, is_error)
                         })?,
                     )?;
                     host.set("target", console_obj)?;
@@ -1004,8 +1210,9 @@ impl Runtime {
                 #[cfg(not(feature = "vael-console"))]
                 {
                     let print_sink = stdout.clone();
+                    let err_sink = stderr.clone();
                     let print = Function::new(ctx.clone(), move |ctx, text, is_error| {
-                        host_print(&ctx, print_sink.as_ref(), text, is_error)
+                        host_print(&ctx, print_sink.as_ref(), err_sink.as_ref(), text, is_error)
                     })?;
                     let installer: Function<'_> = ctx.eval(FALLBACK_CONSOLE_SHIM)?;
                     let _: Value<'_> = installer.call((print,))?;
@@ -1013,6 +1220,10 @@ impl Runtime {
                 crate::vael::install(
                     &ctx,
                     stdout.as_ref(),
+                    stderr.as_ref(),
+                    force_tty,
+                    #[cfg(feature = "virtual-fs")]
+                    virtual_fs.as_ref(),
                     #[cfg(feature = "vael-test")]
                     &rejections,
                 )?;
@@ -1029,6 +1240,7 @@ impl Runtime {
             .map_err(|error| Error::Init {
                 message: error.to_string(),
             })?;
+        interrupt_armed.set(true);
         #[cfg(feature = "remote")]
         let redactions = remote.as_ref().map(|state| state.redactions());
         Ok(Self {
@@ -1040,6 +1252,9 @@ impl Runtime {
             remote,
             #[cfg(feature = "remote")]
             redactions,
+            #[cfg(feature = "virtual-fs")]
+            virtual_fs,
+            max_ts_file_bytes,
             consumed: false,
         })
     }
@@ -1078,6 +1293,16 @@ impl Runtime {
         if self.consumed {
             return Err(Error::RuntimeConsumed);
         }
+        #[cfg(feature = "virtual-fs")]
+        if self.virtual_fs.is_some() {
+            let Some(path_str) = path.as_ref().to_str() else {
+                return Err(Error::UnsupportedEntry {
+                    path: path.as_ref().to_path_buf(),
+                    reason: "virtual filesystem path is not valid UTF-8".to_string(),
+                });
+            };
+            return self.run_virtual_file(path_str);
+        }
         let path = path.as_ref();
         let format = module_format(path).map_err(|reason| Error::UnsupportedEntry {
             path: path.to_path_buf(),
@@ -1102,42 +1327,106 @@ impl Runtime {
                 reason: "the canonical path is not valid UTF-8".to_string(),
             })?
             .to_owned();
-        let source = match format {
-            ModuleFormat::JavaScript => {
-                std::fs::read(&canonical).map_err(|source| Error::Entry {
+        let bytes = std::fs::read(&canonical).map_err(|source| Error::Entry {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        #[cfg(feature = "typescript")]
+        let specifier = if format == ModuleFormat::TypeScript {
+            Some(crate::loader::path_to_file_url(&canonical).map_err(|()| {
+                Error::UnsupportedEntry {
                     path: path.to_path_buf(),
-                    source,
-                })?
-            }
-            ModuleFormat::TypeScript => {
-                #[cfg(feature = "typescript")]
-                {
-                    let specifier =
-                        Url::from_file_path(&canonical).map_err(|()| Error::UnsupportedEntry {
-                            path: path.to_path_buf(),
-                            reason:
-                                "the path cannot be represented as a file URL; use a UTF-8 path"
-                                    .to_string(),
-                        })?;
-                    let text =
-                        std::fs::read_to_string(&canonical).map_err(|source| Error::Entry {
-                            path: path.to_path_buf(),
-                            source,
-                        })?;
-                    vaeljs_module_policy::typescript::strip(&specifier, text)
-                        .map_err(|reason| Error::TypeScript {
-                            path: path.to_path_buf(),
-                            reason,
-                        })?
-                        .into_bytes()
+                    reason: "the path cannot be represented as a file URL; use a UTF-8 path"
+                        .to_string(),
                 }
-                #[cfg(not(feature = "typescript"))]
-                unreachable!("rejected before canonicalization when typescript is disabled")
-            }
+            })?)
+        } else {
+            None
         };
+        let source = prepare_entry_source(
+            path,
+            format,
+            bytes,
+            #[cfg(feature = "typescript")]
+            specifier.as_ref(),
+            #[cfg(feature = "typescript")]
+            self.max_ts_file_bytes,
+        )?;
 
         self.consumed = true;
         self.evaluate(module, source)
+    }
+
+    /// Runs one entry module from the configured in-memory virtual filesystem to
+    /// completion without touching host `std::fs`.
+    ///
+    /// Accepts a POSIX virtual path rooted at `/`, validates it against the
+    /// shared module format policy, strips erasable TypeScript when enabled,
+    /// and evaluates it inside the virtual filesystem.
+    #[cfg(feature = "virtual-fs")]
+    pub fn run_virtual_file(&mut self, virtual_path: &str) -> Result<(), Error> {
+        if self.consumed {
+            return Err(Error::RuntimeConsumed);
+        }
+        let Some(vfs) = self.virtual_fs.as_ref() else {
+            return Err(Error::Entry {
+                path: PathBuf::from(virtual_path),
+                source: io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "virtual filesystem is not configured on this runtime",
+                ),
+            });
+        };
+        let normalized =
+            crate::virtual_fs::VirtualFs::normalize_path(virtual_path).map_err(|err| {
+                Error::UnsupportedEntry {
+                    path: PathBuf::from(virtual_path),
+                    reason: err.to_string(),
+                }
+            })?;
+        let path_ref = Path::new(&normalized);
+        let format = module_format(path_ref).map_err(|reason| Error::UnsupportedEntry {
+            path: PathBuf::from(&normalized),
+            reason,
+        })?;
+        #[cfg(not(feature = "typescript"))]
+        if format == ModuleFormat::TypeScript {
+            return Err(Error::UnsupportedEntry {
+                path: PathBuf::from(&normalized),
+                reason: "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js or .mjs file"
+                    .to_string(),
+            });
+        }
+        let bytes = vfs
+            .borrow()
+            .read_file(&normalized, None)
+            .map_err(|err| Error::Entry {
+                path: PathBuf::from(&normalized),
+                source: err.into_io_error(),
+            })?;
+        #[cfg(feature = "typescript")]
+        let specifier = if format == ModuleFormat::TypeScript {
+            Some(crate::loader::virtual_file_url(&normalized).ok_or_else(|| {
+                Error::UnsupportedEntry {
+                    path: PathBuf::from(&normalized),
+                    reason: "virtual path cannot be represented as a file URL".to_string(),
+                }
+            })?)
+        } else {
+            None
+        };
+        let source = prepare_entry_source(
+            path_ref,
+            format,
+            bytes,
+            #[cfg(feature = "typescript")]
+            specifier.as_ref(),
+            #[cfg(feature = "typescript")]
+            self.max_ts_file_bytes,
+        )?;
+
+        self.consumed = true;
+        self.evaluate(normalized, source)
     }
 
     /// Runs one remote entry module (`https://...`, `gh:...`, `github:...`,
@@ -1551,6 +1840,56 @@ pub(super) fn is_job_pending(ctx: &Ctx<'_>) -> bool {
 /// The raw call is safe here because the caller holds the runtime lock through
 /// `Context::with` and this runtime has exactly one context, so the context
 /// QuickJS reports for the job is the context that owns `ctx`.
+fn prepare_entry_source(
+    path: &Path,
+    format: ModuleFormat,
+    bytes: Vec<u8>,
+    #[cfg(feature = "typescript")] specifier: Option<&url::Url>,
+    #[cfg(feature = "typescript")] max_ts_file_bytes: Option<usize>,
+) -> Result<Vec<u8>, Error> {
+    match format {
+        ModuleFormat::JavaScript => Ok(bytes),
+        ModuleFormat::TypeScript => {
+            #[cfg(feature = "typescript")]
+            {
+                if let Some(limit) = max_ts_file_bytes
+                    && bytes.len() > limit
+                {
+                    return Err(Error::TypeScript {
+                        path: path.to_path_buf(),
+                        reason: format!(
+                            "TypeScript file exceeds maximum size of {limit} bytes ({} bytes)",
+                            bytes.len()
+                        ),
+                    });
+                }
+                let specifier = specifier.ok_or_else(|| Error::UnsupportedEntry {
+                    path: path.to_path_buf(),
+                    reason: "TypeScript entry requires a file URL specifier".to_string(),
+                })?;
+                let text = String::from_utf8(bytes).map_err(|_| Error::Entry {
+                    path: path.to_path_buf(),
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "TypeScript entry is not valid UTF-8",
+                    ),
+                })?;
+                vaeljs_module_policy::typescript::strip(specifier, text)
+                    .map_err(|reason| Error::TypeScript {
+                        path: path.to_path_buf(),
+                        reason,
+                    })
+                    .map(String::into_bytes)
+            }
+            #[cfg(not(feature = "typescript"))]
+            {
+                let _ = (path, bytes);
+                unreachable!("rejected before reading when typescript is disabled")
+            }
+        }
+    }
+}
+
 fn entry_meta_url(name: &str) -> String {
     if name.starts_with("https://")
         || name.starts_with("http://")

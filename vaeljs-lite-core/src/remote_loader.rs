@@ -50,10 +50,12 @@ pub(crate) struct RemoteState {
     redirect_aliases: RefCell<BTreeMap<String, String>>,
     prefetched_https: RefCell<BTreeMap<String, Vec<u8>>>,
     loaded_https_urls: RefCell<BTreeSet<String>>,
+    #[cfg_attr(not(feature = "typescript"), allow(dead_code))]
+    max_ts_file_bytes: Option<usize>,
 }
 
 impl RemoteState {
-    pub(crate) fn new(client: RemoteClient) -> Self {
+    pub(crate) fn new(client: RemoteClient, max_ts_file_bytes: Option<usize>) -> Self {
         let jsr_registry: Rc<dyn Registry> = Rc::new(RemoteRegistry::new(client.clone()));
         Self {
             client,
@@ -68,6 +70,7 @@ impl RemoteState {
             redirect_aliases: RefCell::new(BTreeMap::new()),
             prefetched_https: RefCell::new(BTreeMap::new()),
             loaded_https_urls: RefCell::new(BTreeSet::new()),
+            max_ts_file_bytes,
         }
     }
 
@@ -119,26 +122,27 @@ impl RemoteState {
         let body_len = fetched.body.len();
         let module_charged = fetched.module_charged;
 
-        let source = match prepare_https_source(&fetched.final_url, fetched.body) {
-            Ok(bytes) => bytes,
-            Err(PrepareSourceError::FormatOrUtf8(reason)) => {
-                self.client
-                    .refund_entry(&requested, body_len, module_charged);
-                return Err(Error::RemoteEntry {
-                    url: display_url(&requested),
-                    reason,
-                });
-            }
-            #[cfg(feature = "typescript")]
-            Err(PrepareSourceError::TypeScript(reason)) => {
-                self.client
-                    .refund_entry(&requested, body_len, module_charged);
-                return Err(Error::RemoteTypeScript {
-                    url: display_url(&requested),
-                    reason,
-                });
-            }
-        };
+        let source =
+            match prepare_https_source(&fetched.final_url, fetched.body, self.max_ts_file_bytes) {
+                Ok(bytes) => bytes,
+                Err(PrepareSourceError::FormatOrUtf8(reason)) => {
+                    self.client
+                        .refund_entry(&requested, body_len, module_charged);
+                    return Err(Error::RemoteEntry {
+                        url: display_url(&requested),
+                        reason,
+                    });
+                }
+                #[cfg(feature = "typescript")]
+                Err(PrepareSourceError::TypeScript(reason)) => {
+                    self.client
+                        .refund_entry(&requested, body_len, module_charged);
+                    return Err(Error::RemoteTypeScript {
+                        url: display_url(&requested),
+                        reason,
+                    });
+                }
+            };
 
         if let Err(reason) = self.observe_final_url(&requested, &fetched.final_url) {
             self.client
@@ -336,7 +340,7 @@ impl RemoteState {
         }
 
         let fetched = self.client.fetch(url).map_err(|error| error.to_string())?;
-        let source = prepare_https_source(&fetched.final_url, fetched.body)
+        let source = prepare_https_source(&fetched.final_url, fetched.body, self.max_ts_file_bytes)
             .map_err(|err| err.into_message())?;
         self.observe_final_url(url, &fetched.final_url)?;
 
@@ -368,7 +372,7 @@ impl RemoteState {
     pub(crate) fn load_https_direct(&self, url: &Url) -> Result<Vec<u8>, String> {
         validate_url(url).map_err(|error| error.to_string())?;
         let fetched = self.client.fetch(url).map_err(|error| error.to_string())?;
-        let source = prepare_https_source(&fetched.final_url, fetched.body)
+        let source = prepare_https_source(&fetched.final_url, fetched.body, self.max_ts_file_bytes)
             .map_err(|err| err.into_message())?;
         self.observe_final_url(url, &fetched.final_url)?;
         self.loaded_https_urls
@@ -567,7 +571,7 @@ impl RemoteState {
             .verify_file(&module.path, &bytes)
             .map_err(|error| PrepareSourceError::FormatOrUtf8(error.to_string()))?;
 
-        prepare_module_bytes(url, format, bytes)
+        prepare_module_bytes(url, format, bytes, self.max_ts_file_bytes)
     }
 }
 
@@ -587,24 +591,29 @@ impl PrepareSourceError {
     }
 }
 
-fn prepare_https_source(final_url: &Url, body: Vec<u8>) -> Result<Vec<u8>, PrepareSourceError> {
+fn prepare_https_source(
+    final_url: &Url,
+    body: Vec<u8>,
+    max_ts_file_bytes: Option<usize>,
+) -> Result<Vec<u8>, PrepareSourceError> {
     let format =
         module_format(Path::new(final_url.path())).map_err(PrepareSourceError::FormatOrUtf8)?;
     let diag = diagnostic_url(final_url);
-    prepare_module_bytes(&diag, format, body)
+    prepare_module_bytes(&diag, format, body, max_ts_file_bytes)
 }
 
 fn prepare_module_bytes(
     diagnostic: &Url,
     format: ModuleFormat,
     bytes: Vec<u8>,
+    max_ts_file_bytes: Option<usize>,
 ) -> Result<Vec<u8>, PrepareSourceError> {
     match format {
         ModuleFormat::JavaScript => Ok(bytes),
         ModuleFormat::TypeScript => {
             #[cfg(not(feature = "typescript"))]
             {
-                let _ = (diagnostic, bytes);
+                let _ = (diagnostic, bytes, max_ts_file_bytes);
                 Err(PrepareSourceError::FormatOrUtf8(
                     "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js or .mjs file"
                         .to_owned(),
@@ -612,6 +621,14 @@ fn prepare_module_bytes(
             }
             #[cfg(feature = "typescript")]
             {
+                if let Some(limit) = max_ts_file_bytes
+                    && bytes.len() > limit
+                {
+                    return Err(PrepareSourceError::TypeScript(format!(
+                        "TypeScript file exceeds maximum size of {limit} bytes ({} bytes)",
+                        bytes.len()
+                    )));
+                }
                 let text = String::from_utf8(bytes).map_err(|_| {
                     PrepareSourceError::FormatOrUtf8(
                         "the TypeScript file is not valid UTF-8".to_owned(),

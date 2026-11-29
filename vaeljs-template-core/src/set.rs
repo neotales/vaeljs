@@ -8,6 +8,9 @@ use crate::syntax::{
 use crate::value::{build_func_map, json_object_to_map};
 use crate::{TemplateError, TemplateOptions};
 
+/// Maximum number of distinct named templates allowed in a single [`TemplateSet`].
+pub const MAX_SET_TEMPLATES: usize = 256;
+
 /// A named collection of templates supporting Go `{{define}}`, `{{template}}`,
 /// and `{{block}}` layouts and partials.
 ///
@@ -40,6 +43,8 @@ use crate::{TemplateError, TemplateOptions};
 pub struct TemplateSet {
     options: TemplateOptions,
     entries: BTreeMap<String, DecomposedTemplate>,
+    source_lens: BTreeMap<String, usize>,
+    total_source_bytes: usize,
 }
 
 impl Default for TemplateSet {
@@ -55,6 +60,8 @@ impl TemplateSet {
         Self {
             options,
             entries: BTreeMap::new(),
+            source_lens: BTreeMap::new(),
+            total_source_bytes: 0,
         }
     }
 
@@ -75,17 +82,39 @@ impl TemplateSet {
     /// Returns:
     /// - [`TemplateError::InvalidName`] if `name` is empty, whitespace-only, or
     ///   contains ASCII control characters.
-    /// - [`TemplateError::LimitExceeded`] if `source.len()` exceeds
-    ///   [`TemplateOptions::max_source_length`] or nesting exceeds
+    /// - [`TemplateError::LimitExceeded`] if `source.len()` or the cumulative
+    ///   source bytes in the set exceed [`TemplateOptions::max_source_length`],
+    ///   the number of entries exceeds [`MAX_SET_TEMPLATES`], or nesting exceeds
     ///   [`TemplateOptions::max_nesting_depth`].
     /// - [`TemplateError::Parse`] if `source` has invalid syntax or duplicate
     ///   definitions within the same template.
     pub fn add(&mut self, name: &str, source: &str) -> Result<&mut Self, TemplateError> {
         validate_template_name(name)?;
+        if !self.entries.contains_key(name) && self.entries.len() >= MAX_SET_TEMPLATES {
+            return Err(TemplateError::LimitExceeded(format!(
+                "template set exceeds maximum of {MAX_SET_TEMPLATES} templates"
+            )));
+        }
         if source.len() > self.options.max_source_length {
             return Err(TemplateError::LimitExceeded(format!(
                 "template source length {} exceeds limit {}",
                 source.len(),
+                self.options.max_source_length
+            )));
+        }
+        let old_len = self.source_lens.get(name).copied().unwrap_or(0);
+        let next_total = self
+            .total_source_bytes
+            .checked_sub(old_len)
+            .and_then(|v| v.checked_add(source.len()))
+            .ok_or_else(|| {
+                TemplateError::LimitExceeded(
+                    "template set cumulative source length overflow".to_owned(),
+                )
+            })?;
+        if next_total > self.options.max_source_length {
+            return Err(TemplateError::LimitExceeded(format!(
+                "template set cumulative source length {next_total} exceeds limit {}",
                 self.options.max_source_length
             )));
         }
@@ -107,6 +136,8 @@ impl TemplateSet {
                 rewrite_html_escape(&part.body)?;
             }
         }
+        self.total_source_bytes = next_total;
+        self.source_lens.insert(name.to_owned(), source.len());
         self.entries.insert(name.to_owned(), decomposed);
         Ok(self)
     }
@@ -350,4 +381,31 @@ fn validate_template_name(name: &str) -> Result<(), TemplateError> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_set_enforces_entry_count_and_cumulative_bytes() {
+        let mut set = TemplateSet::new(TemplateOptions {
+            max_source_length: 20,
+            ..TemplateOptions::default()
+        });
+        set.add("a", "0123456789").unwrap();
+        set.add("b", "0123456789").unwrap();
+        let err = set.add("c", "x").unwrap_err();
+        assert!(matches!(err, TemplateError::LimitExceeded(_)), "{err:?}");
+        // Replacing an existing entry replaces its byte contribution cleanly.
+        set.add("b", "01234").unwrap();
+        set.add("c", "56789").unwrap();
+
+        let mut big = TemplateSet::new(TemplateOptions::default());
+        for i in 0..MAX_SET_TEMPLATES {
+            big.add(&format!("t{i}"), "x").unwrap();
+        }
+        let err = big.add("overflow", "x").unwrap_err();
+        assert!(matches!(err, TemplateError::LimitExceeded(_)), "{err:?}");
+    }
 }
