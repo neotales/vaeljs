@@ -1,0 +1,116 @@
+# Nightly live read-only registry and remote module smoke checks for vaeljs.
+#
+# All GitHub Actions are pinned to immutable 40-char commit SHAs (Node 24).
+# Strictly read-only (`contents: read`): exercises live HTTPS, npm:, and jsr:
+# resolution in ephemeral temp directories without modifying the repository.
+
+name: Nightly Live Registry Smoke
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Must stay aligned with `workspace.package.rust-version` in Cargo.toml and
+  # `eng/size/toolchain`.
+  RUST_TOOLCHAIN: "1.100.0"
+
+jobs:
+  live-registry-smoke:
+    name: Live Registry & Remote Module Smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build vjs and vjs-lite
+        run: cargo build --locked -p vaeljs --bin vjs -p vaeljs-lite --bin vjs-lite
+
+      - name: Smoke test registry.npmjs.org (vael:fetch + npm:)
+        run: |
+          set -euo pipefail
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "${tmp_dir}"' EXIT
+
+          cat > "${tmp_dir}/npm_smoke.mjs" <<'EOF'
+          import assert from "vael:assert";
+          import { fetchSync } from "vael:fetch";
+          import escapeStringRegexp from "npm:escape-string-regexp@5.0.0";
+
+          const res = fetchSync("https://registry.npmjs.org/escape-string-regexp/5.0.0", {
+            timeoutMs: 15000,
+          });
+          assert.strictEquals(res.ok, true, `registry.npmjs.org status ${res.status}`);
+          assert.strictEquals(res.status, 200);
+          const meta = res.json();
+          assert.strictEquals(meta.name, "escape-string-regexp");
+          assert.strictEquals(meta.version, "5.0.0");
+
+          assert.strictEquals(escapeStringRegexp("a.b+c?"), "a\\.b\\+c\\?");
+          EOF
+
+          for bin in target/debug/vjs target/debug/vjs-lite; do
+            cache_dir="${tmp_dir}/cache-$(basename "${bin}")"
+            mkdir -p "${cache_dir}"
+            XDG_CACHE_HOME="${cache_dir}" "${bin}" --allow-remote --no-config "${tmp_dir}/npm_smoke.mjs"
+          done
+
+      - name: Smoke test jsr.io (jsr:)
+        run: |
+          set -euo pipefail
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "${tmp_dir}"' EXIT
+
+          cat > "${tmp_dir}/jsr_smoke.mjs" <<'EOF'
+          import assert from "vael:assert";
+          import { equals } from "jsr:@std/bytes@1.0.4/equals";
+
+          assert.strictEquals(equals(new Uint8Array([1, 2, 3]), new Uint8Array([1, 2, 3])), true);
+          assert.strictEquals(equals(new Uint8Array([1, 2]), new Uint8Array([1, 3])), false);
+          EOF
+
+          for bin in target/debug/vjs target/debug/vjs-lite; do
+            cache_dir="${tmp_dir}/cache-$(basename "${bin}")"
+            mkdir -p "${cache_dir}"
+            XDG_CACHE_HOME="${cache_dir}" "${bin}" --allow-remote --no-config "${tmp_dir}/jsr_smoke.mjs"
+          done
+
+      - name: Smoke test raw.githubusercontent.com (--allow-remote HTTPS)
+        run: |
+          set -euo pipefail
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "${tmp_dir}"' EXIT
+
+          cat > "${tmp_dir}/https_smoke.mjs" <<'EOF'
+          import assert from "vael:assert";
+          import escapeStringRegexp from "https://raw.githubusercontent.com/sindresorhus/escape-string-regexp/v5.0.0/index.js";
+
+          assert.strictEquals(escapeStringRegexp("foo.bar[0]"), "foo\\.bar\\[0\\]");
+          EOF
+
+          for bin in target/debug/vjs target/debug/vjs-lite; do
+            cache_dir="${tmp_dir}/cache-$(basename "${bin}")"
+            mkdir -p "${cache_dir}"
+            XDG_CACHE_HOME="${cache_dir}" "${bin}" --allow-remote --no-config "${tmp_dir}/https_smoke.mjs"
+          done
