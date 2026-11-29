@@ -547,7 +547,7 @@ fn spawn_unix_writer(
 }
 
 #[cfg(not(unix))]
-fn spawn_writer(mut pipe: impl Write + Send + 'static, payload: Vec<u8>) -> WorkerHandle<bool> {
+fn spawn_writer(mut pipe: impl io::Write + Send + 'static, payload: Vec<u8>) -> WorkerHandle<bool> {
     let signal = Arc::new((Mutex::new(false), Condvar::new()));
     let worker_signal = Arc::clone(&signal);
     let join = std::thread::spawn(move || {

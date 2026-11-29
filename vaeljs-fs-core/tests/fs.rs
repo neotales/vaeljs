@@ -519,7 +519,8 @@ fn read_dir_is_sorted_and_handles_errors() {
     assert_code(read_dir(dir.path().join("nope")), FsErrorCode::NotFound);
 }
 
-#[cfg(unix)]
+// macOS APFS enforces valid UTF-8 filenames (`EILSEQ`), making non-UTF-8 test file creation impossible on macOS.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn read_dir_rejects_non_utf8_entry_names() {
     use std::ffi::OsStr;
