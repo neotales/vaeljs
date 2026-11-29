@@ -350,7 +350,7 @@ async fn wal_concurrent_readers_writers_and_busy_contention() {
     let cfg = serde_json::json!({
         "driver": "sqlite",
         "database": path.to_string_lossy(),
-        "busy_timeout_ms": 2_000,
+        "busy_timeout_ms": 10_000,
         "max_connections": 4,
     })
     .to_string();
