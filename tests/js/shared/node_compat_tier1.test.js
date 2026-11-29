@@ -305,7 +305,13 @@ test("node:string_decoder, node:querystring, node:zlib sync + crc32", () => {
 test("shipped upgrades: path, os, process, fs fd/ops, buffer, crypto", () => {
     vaelAssert.strictEquals(path.matchesGlob("/a/b/file.ts", "/a/**/*.ts"), true);
     vaelAssert.strictEquals(path.matchesGlob("/a/b/file.js", "/a/**/*.ts"), false);
-    vaelAssert.strictEquals(path.toNamespacedPath("/tmp/x"), "/tmp/x");
+    vaelAssert.strictEquals(path.posix.toNamespacedPath("/tmp/x"), "/tmp/x");
+    vaelAssert.strictEquals(path.win32.toNamespacedPath("C:\\tmp\\x"), "\\\\?\\C:\\tmp\\x");
+    if (os.platform() === "win32") {
+        vaelAssert.ok(path.toNamespacedPath("C:\\tmp\\x").startsWith("\\\\?\\"));
+    } else {
+        vaelAssert.strictEquals(path.toNamespacedPath("/tmp/x"), "/tmp/x");
+    }
 
     vaelAssert.ok(os.availableParallelism() >= 1);
     vaelAssert.ok(typeof os.release() === "string" && os.release().length > 0);
@@ -391,8 +397,25 @@ test("shipped upgrades: path, os, process, fs fd/ops, buffer, crypto", () => {
         fs.accessSync(fileA, fs.constants.R_OK | fs.constants.W_OK);
         fs.chmodSync(fileA, 0o640);
         const linkPath = path.join(tmpRoot, "a.link");
-        fs.symlinkSync(fileA, linkPath);
-        vaelAssert.strictEquals(fs.readlinkSync(linkPath), fileA);
+        let symlinkCreated = false;
+        try {
+            fs.symlinkSync(fileA, linkPath);
+            symlinkCreated = true;
+        } catch (err) {
+            const isWinPrivErr =
+                os.platform() === "win32" &&
+                err != null &&
+                (err.code === "EACCES" ||
+                    err.code === "EPERM" ||
+                    err.code === "VAEL_FS_PERMISSION_DENIED") &&
+                /1314|privilege/i.test(String(err));
+            if (!isWinPrivErr) {
+                throw err;
+            }
+        }
+        if (symlinkCreated) {
+            vaelAssert.strictEquals(fs.readlinkSync(linkPath), fileA);
+        }
         const cpTarget = path.join(tmpRoot, "copy.txt");
         fs.cpSync(fileA, cpTarget);
         vaelAssert.strictEquals(fs.readFileSync(cpTarget, "utf8"), "hello");

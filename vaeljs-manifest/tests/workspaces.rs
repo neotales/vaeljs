@@ -755,8 +755,6 @@ fn resolver_never_intercepts_case_insensitive_builtin_schemes() {
 #[cfg(unix)]
 #[test]
 fn workspace_globstar_handles_symlink_loops_escapes_and_non_utf8_safely() {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::symlink;
 
     let temp = tempfile::tempdir().expect("tempdir");
@@ -785,8 +783,14 @@ fn workspace_globstar_handles_symlink_loops_escapes_and_non_utf8_safely() {
     )
     .expect("create internal loop symlink");
     // Non-UTF-8 entry inside `packages` must be skipped without panicking.
-    let non_utf8_name = OsStr::from_bytes(b"bad-\xff-entry");
-    fs::write(ws_loop.join("packages").join(non_utf8_name), b"x").expect("write non-utf8 file");
+    // macOS APFS enforces valid UTF-8 filenames (fails with EILSEQ).
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let non_utf8_name = OsStr::from_bytes(b"bad-\xff-entry");
+        fs::write(ws_loop.join("packages").join(non_utf8_name), b"x").expect("write non-utf8 file");
+    }
 
     let ws = Workspace::load(ws_loop.join(MANIFEST_FILE_NAME)).expect("load globstar workspace");
     let names: Vec<_> = ws.members().map(|m| m.name().as_str()).collect();

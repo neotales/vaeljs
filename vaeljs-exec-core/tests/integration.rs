@@ -184,12 +184,25 @@ fn which_and_which_all_lookup_behavior() {
         fs::write(&exe_a, b"stub").unwrap();
         fs::write(&exe_b, b"stub").unwrap();
         let prepend = format!("{};{}", dir_a.display(), dir_b.display());
+        let found = which("tool_x", Some(OsStr::new(&prepend)))
+            .unwrap()
+            .expect("tool_x found on Windows");
         assert_eq!(
-            which("tool_x", Some(OsStr::new(&prepend))).unwrap(),
-            Some(exe_a.clone())
+            found.to_string_lossy().to_ascii_lowercase(),
+            exe_a.to_string_lossy().to_ascii_lowercase()
         );
-        let all = which_all("tool_x", Some(OsStr::new(&prepend))).unwrap();
-        assert_eq!(all, vec![exe_a, exe_b]);
+        let all: Vec<String> = which_all("tool_x", Some(OsStr::new(&prepend)))
+            .unwrap()
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+            .collect();
+        assert_eq!(
+            all,
+            vec![
+                exe_a.to_string_lossy().to_ascii_lowercase(),
+                exe_b.to_string_lossy().to_ascii_lowercase(),
+            ]
+        );
     }
 
     assert_eq!(
