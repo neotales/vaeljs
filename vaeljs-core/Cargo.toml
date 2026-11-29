@@ -69,6 +69,7 @@ vael-template = ["dep:vaeljs-template-core", "dep:serde_json"]
 node-compat = [
     "dep:vaeljs-node-core",
     "dep:serde",
+    "dep:serde_json",
     "dep:rustls",
     "dep:rustls-pki-types",
     "dep:tokio-rustls",

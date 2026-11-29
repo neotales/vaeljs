@@ -6,12 +6,10 @@
  *
  * @example
  * ```ts
- * import { builtinModules, createRequire, isBuiltin } from "node:module";
+ * import { builtinModules, isBuiltin } from "node:module";
  *
  * console.log(isBuiltin("node:fs"));
  * console.log(builtinModules.includes("fs"));
- * const cjsLoader = createRequire(import.meta.url);
- * console.log(typeof cjsLoader.resolve);
  * ```
  *
  * @since 0.0.0-alpha.2
@@ -45,26 +43,29 @@ declare module "node:module" {
   }
 
   /**
-   * CommonJS module loader returned by `createRequire()`.
+   * CommonJS stub loader returned by `createRequire()`.
+   *
+   * VaelJS is ESM-only (Zero-CJS): invoking the returned function or `.resolve()`
+   * throws `TypeError` with `code = "ERR_UNSUPPORTED"`.
    *
    * @since 0.0.0-alpha.2
    */
   export interface NodeRequire {
     /**
-     * Synchronously load a CommonJS module, JSON file, or built-in module.
+     * Always throws `ERR_UNSUPPORTED` because CommonJS loading is not supported in VaelJS.
      *
      * @param id Module specifier or path.
-     * @returns Exported module value.
+     * @throws {TypeError} with `code = "ERR_UNSUPPORTED"`.
      * @since 0.0.0-alpha.2
      */
-    (id: string): any;
-    /** Module path resolver. @since 0.0.0-alpha.2 */
+    (id: string): never;
+    /** Module path resolver (throws `ERR_UNSUPPORTED` when invoked). @since 0.0.0-alpha.2 */
     resolve: RequireResolve;
-    /** Cached module records keyed by resolved filename. @since 0.0.0-alpha.2 */
+    /** Empty read-only placeholder cache map. @since 0.0.0-alpha.2 */
     readonly cache: Record<string, unknown>;
-    /** Deprecated extension handlers map. @since 0.0.0-alpha.2 */
+    /** Empty read-only extension handler map. @since 0.0.0-alpha.2 */
     readonly extensions: Record<string, unknown>;
-    /** Entry-point module metadata, if available. @since 0.0.0-alpha.2 */
+    /** Always `undefined` (ESM runtime). @since 0.0.0-alpha.2 */
     readonly main: unknown;
   }
 
@@ -76,13 +77,14 @@ declare module "node:module" {
   export const builtinModules: readonly string[];
 
   /**
-   * Construct a CommonJS loader function bound to `filename`.
+   * Return a CommonJS stub loader anchored to `filename` whose invocation throws
+   * `ERR_UNSUPPORTED` (VaelJS is ESM-only / Zero-CJS).
    *
    * @param filename File path or `file://` URL used as the resolution anchor.
-   * @returns A `NodeRequire` loader function with `.resolve` and `.cache`.
+   * @returns A `NodeRequire` stub loader object with `.resolve` and `.cache`.
    * @since 0.0.0-alpha.2
    */
-  export function createRequire(filename: string | URL): NodeRequire;
+  export function createRequire(filename: string | import("node:url").URL): NodeRequire;
 
   /**
    * Locate the nearest `package.json` file starting from `specifier`.
@@ -92,7 +94,10 @@ declare module "node:module" {
    * @returns Path to the nearest `package.json`, or `undefined` if none is found.
    * @since 0.0.0-alpha.2
    */
-  export function findPackageJSON(specifier: string | URL, base?: string | URL): string | undefined;
+  export function findPackageJSON(
+    specifier: string | import("node:url").URL,
+    base?: string | import("node:url").URL,
+  ): string | undefined;
 
   /**
    * Return `true` if `moduleName` names a built-in module (with or without `"node:"`).

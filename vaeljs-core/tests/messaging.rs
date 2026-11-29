@@ -1228,3 +1228,116 @@ await conn.close();
         port = addr.port()
     ));
 }
+
+#[cfg(feature = "node-compat")]
+#[test]
+fn messaging_tls_fails_closed_for_untrusted_and_hostname_mismatch() {
+    use rustls_pki_types::pem::PemObject;
+    use tokio_rustls::TlsAcceptor;
+
+    let cert = rcgen::generate_simple_self_signed(vec!["wrong.example.test".to_owned()])
+        .expect("self-signed cert");
+    let cert_der = cert.cert.der().clone();
+    let key_der = rustls_pki_types::PrivateKeyDer::from_pem_slice(
+        cert.signing_key.serialize_pem().as_bytes(),
+    )
+    .expect("private key");
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .expect("server tls config");
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+    let addr = spawn_broker_thread(move |tx| async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let _ = tx.send(listener.local_addr().expect("addr"));
+        while let Ok((stream, _)) = listener.accept().await {
+            let acc = acceptor.clone();
+            tokio::spawn(async move {
+                let _ = acc.accept(stream).await;
+            });
+        }
+    });
+
+    run_js(&format!(
+        r#"
+import * as redis from "vael:redis";
+import * as nats from "vael:nats";
+import * as amqp from "vael:amqp";
+
+async function expectTlsFail(fn, expectedName) {{
+    let err = null;
+    try {{
+        await fn();
+    }} catch (e) {{
+        err = e;
+    }}
+    if (!err) throw new Error(expectedName + " succeeded unexpectedly without trusted TLS cert");
+    if (err.name !== expectedName) throw new Error("expected " + expectedName + ", got " + err.name);
+}}
+
+await expectTlsFail(() => redis.connect({{ host: "localhost", port: {port}, tls: true, connectTimeoutMs: 2000 }}), "RedisError");
+await expectTlsFail(() => nats.connect({{ host: "localhost", port: {port}, tls: true, connectTimeoutMs: 2000 }}), "NatsError");
+await expectTlsFail(() => amqp.connect({{ host: "localhost", port: {port}, tls: true, connectTimeoutMs: 2000 }}), "AmqpError");
+"#,
+        port = addr.port()
+    ));
+}
+
+#[test]
+fn messaging_js_resource_cleanup_and_table_bounds() {
+    let nats_addr = start_mock_nats("nats-bounds-tok");
+    let redis_addr = start_mock_redis("pw-sub");
+    let amqp_addr = start_mock_amqp("pw-amqp-bounds");
+    run_js(&format!(
+        r#"
+import * as redis from "vael:redis";
+import * as nats from "vael:nats";
+import * as amqp from "vael:amqp";
+
+// Redis: subscribe + close cycle > 128 times must not leak sub slots.
+const rc = await redis.connect({{ host: "127.0.0.1", port: {redis_port}, password: "pw-sub" }});
+for (let i = 0; i < 140; i++) {{
+    const s = await rc.subscribe(["c." + i], () => {{}});
+    await s.close();
+}}
+await rc.close();
+
+// NATS: max: 1 auto-exhaustion > 256 times must release Rust sub RIDs.
+const nc = await nats.connect({{ host: "127.0.0.1", port: {nats_port}, token: "nats-bounds-tok" }});
+for (let i = 0; i < 270; i++) {{
+    const sub = nc.subscribe("m." + i, {{ max: 1 }});
+    await nc.flush();
+    await nc.publish("m." + i, "ok");
+    const m = await sub.next();
+    if (!m) throw new Error("missing nats msg");
+    const done = await sub.next();
+    if (done !== null) throw new Error("expected null after max: 1");
+}}
+await nc.close();
+
+// AMQP: > 4096 nested array elements must be rejected cleanly with RangeError.
+const ac = await amqp.connect({{ host: "127.0.0.1", port: {amqp_port}, username: "u", password: "pw-amqp-bounds" }});
+const ch = await ac.createChannel();
+const huge = new Array(5000).fill(1);
+let rangeErr = null;
+try {{
+    await ch.declareQueue("q-bounds", {{ arguments: {{ huge }} }});
+}} catch (e) {{
+    rangeErr = e;
+}}
+if (!(rangeErr instanceof RangeError)) {{
+    throw new Error("expected RangeError for huge AMQP field table, got " + rangeErr);
+}}
+await ch.close();
+await ac.close();
+"#,
+        redis_port = redis_addr.port(),
+        nats_port = nats_addr.port(),
+        amqp_port = amqp_addr.port(),
+    ));
+}

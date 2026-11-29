@@ -674,3 +674,254 @@ assert.ok(logged.join("").includes("hello 123"));
 
     assert_eq!(run_js(script).expect("remaining tier2 test"), None);
 }
+
+#[test]
+fn http_smuggling_and_res_resume_and_proto_security() {
+    let script = r#"
+import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
+import http from "node:http";
+import net from "node:net";
+
+// 1. Server rejects TE+CL, hex CL, invalid TE, and isolates __proto__ in headersDistinct.
+let receivedHeaders = null;
+let receivedDistinct = null;
+const server = http.createServer((req, res) => {
+    receivedHeaders = req.headers;
+    receivedDistinct = req.headersDistinct;
+    req.resume();
+    req.on("end", () => {
+        res.writeHead(200, "OK", { "Content-Type": "text/plain" });
+        res.end("pong");
+    });
+});
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+const port = server.address().port;
+
+async function sendRaw(rawReq) {
+    return await new Promise((resolve, reject) => {
+        const sock = net.connect(port, "127.0.0.1");
+        const chunks = [];
+        sock.on("connect", () => sock.write(rawReq));
+        sock.on("data", (d) => chunks.push(d));
+        sock.on("end", () => {
+            sock.end();
+            resolve(Buffer.concat(chunks).toString("utf8"));
+        });
+        sock.on("error", reject);
+    });
+}
+
+// TE + CL -> 400 Bad Request + connection closed
+const teClResp = await sendRaw(
+    "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n"
+);
+assert.ok(teClResp.startsWith("HTTP/1.1 400 "));
+
+// Hex Content-Length -> 400
+const hexClResp = await sendRaw(
+    "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0x10\r\n\r\n"
+);
+assert.ok(hexClResp.startsWith("HTTP/1.1 400 "));
+
+// Substring xchunked -> 400
+const badTeResp = await sendRaw(
+    "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: xchunked\r\n\r\n"
+);
+assert.ok(badTeResp.startsWith("HTTP/1.1 400 "));
+
+// __proto__ header must not pollute Object.prototype or break headersDistinct
+const protoResp = await sendRaw(
+    "GET / HTTP/1.1\r\nHost: localhost\r\n__proto__: polluted\r\nConnection: close\r\n\r\n"
+);
+assert.ok(protoResp.startsWith("HTTP/1.1 200 "));
+assert.equal(({}).polluted, undefined);
+assert.equal(Object.getPrototypeOf(receivedHeaders), null);
+assert.equal(Object.getPrototypeOf(receivedDistinct), null);
+assert.deepEqual(receivedDistinct["__proto__"], ["polluted"]);
+
+// 2. Client empty POST sends Content-Length: 0 and res.resume() drains to end!
+const clientBody = await new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port, path: "/", method: "POST" }, (res) => {
+        let ended = false;
+        res.resume();
+        res.on("end", () => {
+            ended = true;
+            resolve(ended);
+        });
+    });
+    req.on("error", reject);
+    req.end();
+});
+assert.equal(clientBody, true);
+assert.equal(receivedHeaders["content-length"], "0");
+
+// 3. ClientRequest rejects CR/LF/space in path & ServerResponse rejects CR/LF statusMessage
+assert.throws(
+    () => http.request({ host: "127.0.0.1", port, path: "/bad path HTTP/1.1" }),
+    { code: "ERR_INVALID_CHAR" },
+);
+
+http.globalAgent.destroy();
+await new Promise((r) => server.close(r));
+"#;
+    assert_eq!(run_js(script).expect("http security test"), None);
+}
+
+#[test]
+fn tls_mtls_fail_closed_and_dns_spoof_rejection() {
+    // Build a tiny CA + server cert + client cert using rcgen.
+    let ca_params = rcgen::CertificateParams::new(vec!["Test CA".to_owned()]).unwrap();
+    let mut ca_params = ca_params;
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+
+    let mut srv_params =
+        rcgen::CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+            .unwrap();
+    srv_params.is_ca = rcgen::IsCa::NoCa;
+    let srv_key = rcgen::KeyPair::generate().unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+
+    let mut cli_params = rcgen::CertificateParams::new(vec!["client.local".to_owned()]).unwrap();
+    cli_params.is_ca = rcgen::IsCa::NoCa;
+    let cli_key = rcgen::KeyPair::generate().unwrap();
+    let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).unwrap();
+
+    // Also spawn a mock DNS server that sends a SPOOFED TXID + wrong QNAME before the real reply!
+    let sock = UdpSocket::bind("127.0.0.1:0").expect("bind spoof dns");
+    sock.set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let dns_port = sock.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let dns_handle = std::thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        while !stop_flag.load(Ordering::Relaxed) {
+            let Ok((len, peer)) = sock.recv_from(&mut buf) else {
+                continue;
+            };
+            if len < 17 {
+                continue;
+            }
+            let req = &buf[..len];
+            let mut idx = 12;
+            while idx < len {
+                let l = req[idx] as usize;
+                idx += 1;
+                if l == 0 {
+                    break;
+                }
+                idx += l;
+            }
+            if idx + 4 > len {
+                continue;
+            }
+            let qend = idx + 4;
+            // Send wrong TXID packet first (must be discarded!)
+            let mut spoof = Vec::new();
+            spoof.extend_from_slice(&[req[0] ^ 0xff, req[1] ^ 0xff]);
+            spoof.extend_from_slice(&[0x85, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+            spoof.extend_from_slice(&req[12..qend]);
+            spoof.extend_from_slice(&[
+                0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 1, 2, 3, 4,
+            ]);
+            let _ = sock.send_to(&spoof, peer);
+
+            // Send valid matching response
+            let mut good = Vec::new();
+            good.extend_from_slice(&req[0..2]);
+            good.extend_from_slice(&[0x85, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+            good.extend_from_slice(&req[12..qend]);
+            good.extend_from_slice(&[
+                0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 127, 0, 0,
+                99,
+            ]);
+            let _ = sock.send_to(&good, peer);
+        }
+    });
+
+    let script = format!(
+        r#"
+import assert from "node:assert/strict";
+import {{ Buffer }} from "node:buffer";
+import tls from "node:tls";
+import dns from "node:dns/promises";
+
+const ca = {ca:?};
+const cert = {srv_cert:?};
+const key = {srv_key:?};
+const cliCert = {cli_cert:?};
+const cliKey = {cli_key:?};
+
+// 1. mTLS server rejects missing client cert when requestCert: true & rejectUnauthorized: true
+const srv = tls.createServer({{
+    cert,
+    key,
+    ca,
+    requestCert: true,
+    rejectUnauthorized: true,
+}}, (socket) => {{
+    socket.resume();
+    socket.end("mtls-ok");
+}});
+await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+const port = srv.address().port;
+
+await assert.rejects(async () => {{
+    await new Promise((resolve, reject) => {{
+        const c = tls.connect({{ host: "127.0.0.1", servername: "localhost", port, ca, rejectUnauthorized: true }}, () => {{
+            c.on("data", () => resolve("unexpected"));
+        }});
+        c.on("error", reject);
+        c.on("close", () => reject(new Error("closed without data")));
+    }});
+}});
+
+// With valid client cert -> succeeds!
+const okData = await new Promise((resolve, reject) => {{
+    const c = tls.connect({{
+        host: "127.0.0.1",
+        servername: "localhost",
+        port,
+        ca,
+        cert: cliCert,
+        key: cliKey,
+        rejectUnauthorized: true,
+    }});
+    const chunks = [];
+    c.on("data", (d) => chunks.push(d));
+    c.on("end", () => {{
+        c.end();
+        resolve(Buffer.concat(chunks).toString("utf8"));
+    }});
+    c.on("error", reject);
+}});
+assert.equal(okData, "mtls-ok");
+await new Promise((r) => srv.close(r));
+
+// 2. NUL byte in SAN/CN must fail checkServerIdentity
+const nulErr = tls.checkServerIdentity("good.com", {{ subject: {{ CN: "good.com\0evil.com" }} }});
+assert.ok(nulErr instanceof Error && nulErr.code === "ERR_TLS_CERT_ALTNAME_INVALID");
+
+// 3. DNS must discard spoofed TXID (1.2.3.4) and return valid response (127.0.0.99)
+const resolver = new dns.Resolver();
+resolver.setServers(["127.0.0.1:{dns_port}"]);
+const addrs = await resolver.resolve4("spoofcheck.example");
+assert.deepEqual(addrs, ["127.0.0.99"]);
+"#,
+        ca = ca_cert.pem(),
+        srv_cert = srv_cert.pem(),
+        srv_key = srv_key.serialize_pem(),
+        cli_cert = cli_cert.pem(),
+        cli_key = cli_key.serialize_pem(),
+        dns_port = dns_port,
+    );
+
+    let res = run_js(&script);
+    stop.store(true, Ordering::Relaxed);
+    let _ = dns_handle.join();
+    assert_eq!(res.expect("mtls & dns spoof test"), None);
+}

@@ -48,7 +48,7 @@ declare module "node:https" {
    *
    * @since 0.0.0-alpha.2
    */
-  export interface AgentOptions extends import("node:http").AgentOptions {
+  export type AgentOptions = import("node:http").AgentOptions & {
     /** Trusted CA certificates (PEM string or bytes). @since 0.0.0-alpha.2 */
     ca?: string | Uint8Array | Array<string | Uint8Array>;
     /** Client certificate chain in PEM format. @since 0.0.0-alpha.2 */
@@ -71,7 +71,7 @@ declare module "node:https" {
     minVersion?: import("node:tls").SecureVersion;
     /** Maximum allowed TLS protocol version. @since 0.0.0-alpha.2 */
     maxVersion?: import("node:tls").SecureVersion;
-  }
+  };
 
   /**
    * Options accepted by `https.request()`, `https.get()`, and `https.createServer()`.
@@ -134,9 +134,8 @@ declare module "node:https" {
    *
    * @since 0.0.0-alpha.2
    */
-  export interface ServerOptions
-    extends import("node:http").ServerOptions,
-      import("node:tls").TlsOptions {}
+  export type ServerOptions = import("node:http").ServerOptions &
+    import("node:tls").TlsOptions;
 
   /**
    * HTTPS connection-pooling agent managing TLS sockets.
@@ -282,7 +281,7 @@ declare module "node:https" {
    * @since 0.0.0-alpha.2
    */
   export function request(
-    options: RequestOptions | string | URL,
+    options: RequestOptions | string | import("node:url").URL,
     callback?: (res: import("node:http").IncomingMessage) => void,
   ): import("node:http").ClientRequest;
   /**
@@ -295,7 +294,7 @@ declare module "node:https" {
    * @since 0.0.0-alpha.2
    */
   export function request(
-    url: string | URL,
+    url: string | import("node:url").URL,
     options: RequestOptions,
     callback?: (res: import("node:http").IncomingMessage) => void,
   ): import("node:http").ClientRequest;
@@ -310,7 +309,7 @@ declare module "node:https" {
    * @since 0.0.0-alpha.2
    */
   export function get(
-    options: RequestOptions | string | URL,
+    options: RequestOptions | string | import("node:url").URL,
     callback?: (res: import("node:http").IncomingMessage) => void,
   ): import("node:http").ClientRequest;
   /**
@@ -323,7 +322,7 @@ declare module "node:https" {
    * @since 0.0.0-alpha.2
    */
   export function get(
-    url: string | URL,
+    url: string | import("node:url").URL,
     options: RequestOptions,
     callback?: (res: import("node:http").IncomingMessage) => void,
   ): import("node:http").ClientRequest;

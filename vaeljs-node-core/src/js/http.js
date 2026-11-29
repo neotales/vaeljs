@@ -6,8 +6,11 @@
 
     if (isV8 && netMod !== null) {
         const HTTP_MAX_HEADER_SIZE = 16384;
+        const HTTP_MAX_CHUNK_BYTES = 16 * 1024 * 1024;
         const HTTP_HEADER_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-        const HTTP_HEADER_VAL_INVALID_RE = /[\x00-\x08\x0a-\x1f\x7f]/;
+        const HTTP_HEADER_VAL_INVALID_RE = /[\x00-\x08\x0a-\x1f\x7f\u0100-\uffff]/;
+        const HTTP_PATH_INVALID_RE = /[^\u0021-\u00ff]/;
+        const HTTP_CL_DIGITS_RE = /^\d+$/;
 
         const HTTP_METHODS = Object.freeze([
             "ACL",
@@ -164,9 +167,10 @@
         }
 
         function parseRawHeaderLines(headerLines) {
-            const headers = {};
+            const headers = objectCreate(null);
             const rawHeaders = [];
-            const headersDistinct = {};
+            const headersDistinct = objectCreate(null);
+            let duplicateContentLength = false;
             for (let i = 0; i < headerLines.length; i++) {
                 const line = headerLines[i];
                 const colon = line.indexOf(":");
@@ -181,95 +185,199 @@
                 rawHeaders.push(rawName, rawVal);
                 const lower = rawName.toLowerCase();
                 if (!hasOwn(headersDistinct, lower)) {
-                    headersDistinct[lower] = [rawVal];
+                    defineDataProp(headersDistinct, lower, [rawVal]);
                 } else {
                     headersDistinct[lower].push(rawVal);
                 }
+                if (lower === "content-length" && hasOwn(headers, lower)) {
+                    duplicateContentLength = true;
+                }
                 if (lower === "set-cookie") {
-                    if (!hasOwn(headers, lower)) headers[lower] = [rawVal];
+                    if (!hasOwn(headers, lower)) defineDataProp(headers, lower, [rawVal]);
                     else headers[lower].push(rawVal);
                 } else if (hasOwn(headers, lower)) {
-                    headers[lower] = `${headers[lower]}, ${rawVal}`;
+                    defineDataProp(headers, lower, `${headers[lower]}, ${rawVal}`);
                 } else {
-                    headers[lower] = rawVal;
+                    defineDataProp(headers, lower, rawVal);
                 }
             }
-            return { headers, rawHeaders, headersDistinct };
+            return { headers, rawHeaders, headersDistinct, duplicateContentLength };
+        }
+
+        function resolveFramingMode(parsed) {
+            const headers = parsed.headers;
+            const hasTe = hasOwn(headers, "transfer-encoding");
+            const hasCl = hasOwn(headers, "content-length");
+            if (hasTe && hasCl) {
+                throw makeNodeError(
+                    makeError,
+                    "HPE_UNEXPECTED_CONTENT_LENGTH",
+                    "Transfer-Encoding and Content-Length cannot both be present",
+                );
+            }
+            if (hasTe) {
+                const rawTe = String(headers["transfer-encoding"]);
+                const parts = rawTe.split(",");
+                const tokens = [];
+                let chunkedCount = 0;
+                for (let i = 0; i < parts.length; i++) {
+                    const tok = parts[i].trim().toLowerCase();
+                    if (tok.length === 0 || !HTTP_HEADER_TOKEN_RE.test(tok)) {
+                        throw makeNodeError(makeError, "HPE_INVALID_HEADER_TOKEN", "Invalid Transfer-Encoding");
+                    }
+                    if (tok === "chunked") {
+                        chunkedCount += 1;
+                    } else if (tok !== "gzip" && tok !== "deflate" && tok !== "compress" && tok !== "x-gzip") {
+                        throw makeNodeError(makeError, "HPE_INVALID_CONSTANT", "Unsupported Transfer-Encoding");
+                    }
+                    tokens.push(tok);
+                }
+                if (tokens.length === 0 || chunkedCount !== 1 || tokens[tokens.length - 1] !== "chunked") {
+                    throw makeNodeError(
+                        makeError,
+                        "HPE_INVALID_CONSTANT",
+                        "Transfer-Encoding must end with a single chunked coding",
+                    );
+                }
+                return { mode: "chunked", length: 0 };
+            }
+            if (hasCl) {
+                if (parsed.duplicateContentLength) {
+                    throw makeNodeError(
+                        makeError,
+                        "HPE_UNEXPECTED_CONTENT_LENGTH",
+                        "Duplicate Content-Length header",
+                    );
+                }
+                const clStr = String(headers["content-length"]).trim();
+                if (!HTTP_CL_DIGITS_RE.test(clStr)) {
+                    throw makeNodeError(makeError, "HPE_INVALID_CONTENT_LENGTH", "Invalid Content-Length");
+                }
+                const len = Number(clStr);
+                if (!Number.isSafeInteger(len) || len < 0) {
+                    throw makeNodeError(makeError, "HPE_INVALID_CONTENT_LENGTH", "Invalid Content-Length");
+                }
+                return { mode: "length", length: len };
+            }
+            return { mode: "none", length: 0 };
         }
 
         function createChunkedBodyDecoder(onChunk, onEnd, onError) {
-            let buf = new makeUint8Array(0);
-            let done = false;
+            let mode = "size"; // "size" | "data" | "data-cr" | "data-lf" | "trailer-start" | "trailer-line" | "done"
+            let sizeLineBytes = [];
+            let remaining = 0;
+            let trailerBytes = 0;
+            let sawCr = false;
 
-            function findCrlf(start) {
-                for (let i = start; i + 1 < buf.length; i++) {
-                    if (buf[i] === 13 && buf[i + 1] === 10) return i;
-                }
-                return -1;
+            function fail(code, msg) {
+                if (mode === "done") return new makeUint8Array(0);
+                mode = "done";
+                onError(makeNodeError(makeError, code, msg));
+                return new makeUint8Array(0);
             }
 
             return {
                 push(data) {
-                    if (done) return new makeUint8Array(0);
-                    buf = concatBytes(buf, data);
-                    while (!done) {
-                        const lineEnd = findCrlf(0);
-                        if (lineEnd === -1) {
-                            if (buf.length > 64) {
-                                onError(makeNodeError(makeError, "HPE_INVALID_CHUNK_SIZE", "Invalid chunk size line"));
-                                return new makeUint8Array(0);
-                            }
-                            return new makeUint8Array(0);
-                        }
-                        const sizeLine = host.bufferEncode(buf.subarray(0, lineEnd), "latin1");
-                        const semi = sizeLine.indexOf(";");
-                        const hexPart = (semi === -1 ? sizeLine : sizeLine.slice(0, semi)).trim();
-                        if (!/^[0-9a-fA-F]+$/.test(hexPart)) {
-                            onError(makeNodeError(makeError, "HPE_INVALID_CHUNK_SIZE", "Invalid HTTP chunk size"));
-                            return new makeUint8Array(0);
-                        }
-                        const chunkSize = parseInt(hexPart, 16);
-                        if (!numberIsFinite(chunkSize) || chunkSize < 0) {
-                            onError(makeNodeError(makeError, "HPE_INVALID_CHUNK_SIZE", "Invalid HTTP chunk size"));
-                            return new makeUint8Array(0);
-                        }
-                        if (chunkSize === 0) {
-                            // Wait for terminating CRLF after optional trailers.
-                            const afterZero = lineEnd + 2;
-                            const trailerEnd = findCrlf(afterZero);
-                            if (afterZero + 2 <= buf.length && buf[afterZero] === 13 && buf[afterZero + 1] === 10) {
-                                const leftover = buf.subarray(afterZero + 2);
-                                buf = new makeUint8Array(0);
-                                done = true;
-                                onEnd(leftover);
-                                return leftover;
-                            }
-                            if (trailerEnd === -1) return new makeUint8Array(0);
-                            let pos = afterZero;
-                            while (pos < buf.length) {
-                                const nl = findCrlf(pos);
-                                if (nl === -1) return new makeUint8Array(0);
-                                if (nl === pos) {
-                                    const leftover = buf.subarray(nl + 2);
-                                    buf = new makeUint8Array(0);
-                                    done = true;
-                                    onEnd(leftover);
-                                    return leftover;
+                    if (mode === "done" || data.length === 0) return new makeUint8Array(0);
+                    let pos = 0;
+                    while (pos < data.length && mode !== "done") {
+                        if (mode === "size") {
+                            const b = data[pos++];
+                            if (b === 10 && sawCr) {
+                                sawCr = false;
+                                // Strip trailing CR accumulated into sizeLineBytes.
+                                if (sizeLineBytes.length > 0 && sizeLineBytes[sizeLineBytes.length - 1] === 13) {
+                                    sizeLineBytes.pop();
                                 }
-                                pos = nl + 2;
+                                let sizeLine = "";
+                                for (let i = 0; i < sizeLineBytes.length; i++) {
+                                    sizeLine += String.fromCharCode(sizeLineBytes[i]);
+                                }
+                                sizeLineBytes.length = 0;
+                                const semi = sizeLine.indexOf(";");
+                                const hexPart = (semi === -1 ? sizeLine : sizeLine.slice(0, semi)).trim();
+                                if (hexPart.length === 0 || hexPart.length > 12 || !/^[0-9a-fA-F]+$/.test(hexPart)) {
+                                    return fail("HPE_INVALID_CHUNK_SIZE", "Invalid HTTP chunk size");
+                                }
+                                const chunkSize = parseInt(hexPart, 16);
+                                if (!Number.isSafeInteger(chunkSize) || chunkSize < 0 || chunkSize > HTTP_MAX_CHUNK_BYTES) {
+                                    return fail("HPE_INVALID_CHUNK_SIZE", "Invalid HTTP chunk size");
+                                }
+                                if (chunkSize === 0) {
+                                    mode = "trailer-start";
+                                    trailerBytes = 0;
+                                } else {
+                                    remaining = chunkSize;
+                                    mode = "data";
+                                }
+                            } else {
+                                if (sizeLineBytes.length >= 64) {
+                                    return fail("HPE_INVALID_CHUNK_SIZE", "Invalid chunk size line");
+                                }
+                                sawCr = b === 13;
+                                sizeLineBytes.push(b);
                             }
-                            return new makeUint8Array(0);
+                        } else if (mode === "data") {
+                            const avail = data.length - pos;
+                            const take = avail < remaining ? avail : remaining;
+                            const slice = data.subarray(pos, pos + take);
+                            pos += take;
+                            remaining -= take;
+                            if (take > 0) {
+                                onChunk(toBuffer(slice));
+                            }
+                            if (remaining === 0) {
+                                mode = "data-cr";
+                            }
+                        } else if (mode === "data-cr") {
+                            if (data[pos++] !== 13) {
+                                return fail("HPE_INVALID_CHUNK_SIZE", "Missing CRLF after HTTP chunk");
+                            }
+                            mode = "data-lf";
+                        } else if (mode === "data-lf") {
+                            if (data[pos++] !== 10) {
+                                return fail("HPE_INVALID_CHUNK_SIZE", "Missing CRLF after HTTP chunk");
+                            }
+                            mode = "size";
+                            sawCr = false;
+                        } else if (mode === "trailer-start") {
+                            const b = data[pos++];
+                            trailerBytes += 1;
+                            if (trailerBytes > HTTP_MAX_HEADER_SIZE) {
+                                return fail("HPE_HEADER_OVERFLOW", "HTTP chunked trailers exceed maxHeaderSize");
+                            }
+                            if (b === 13) {
+                                mode = "trailer-end-lf";
+                            } else {
+                                sawCr = false;
+                                mode = "trailer-line";
+                            }
+                        } else if (mode === "trailer-end-lf") {
+                            const b = data[pos++];
+                            trailerBytes += 1;
+                            if (trailerBytes > HTTP_MAX_HEADER_SIZE) {
+                                return fail("HPE_HEADER_OVERFLOW", "HTTP chunked trailers exceed maxHeaderSize");
+                            }
+                            if (b !== 10) {
+                                return fail("HPE_INVALID_CHUNK_SIZE", "Invalid HTTP chunked trailer");
+                            }
+                            const leftover = data.subarray(pos);
+                            mode = "done";
+                            onEnd(leftover);
+                            return leftover;
+                        } else if (mode === "trailer-line") {
+                            const b = data[pos++];
+                            trailerBytes += 1;
+                            if (trailerBytes > HTTP_MAX_HEADER_SIZE) {
+                                return fail("HPE_HEADER_OVERFLOW", "HTTP chunked trailers exceed maxHeaderSize");
+                            }
+                            if (b === 10 && sawCr) {
+                                sawCr = false;
+                                mode = "trailer-start";
+                            } else {
+                                sawCr = b === 13;
+                            }
                         }
-                        const dataStart = lineEnd + 2;
-                        const needed = dataStart + chunkSize + 2;
-                        if (buf.length < needed) return new makeUint8Array(0);
-                        if (buf[dataStart + chunkSize] !== 13 || buf[dataStart + chunkSize + 1] !== 10) {
-                            onError(makeNodeError(makeError, "HPE_INVALID_CHUNK_SIZE", "Missing CRLF after HTTP chunk"));
-                            return new makeUint8Array(0);
-                        }
-                        const payload = buf.subarray(dataStart, dataStart + chunkSize);
-                        buf = buf.subarray(needed);
-                        onChunk(toBuffer(payload));
                     }
                     return new makeUint8Array(0);
                 },
@@ -511,7 +619,8 @@
                 } else if (String(this.getHeader("transfer-encoding") || "").toLowerCase().includes("chunked")) {
                     this.chunkedEncoding = true;
                 }
-                const reason = this.statusMessage ?? HTTP_STATUS_CODES[this.statusCode] ?? "OK";
+                const reason = String(this.statusMessage ?? HTTP_STATUS_CODES[this.statusCode] ?? "OK");
+                validateHeaderValueFn("statusMessage", reason);
                 const head = `HTTP/1.1 ${this.statusCode} ${reason}\r\n${this._formatHeadersLines().join("\r\n")}\r\n\r\n`;
                 if (this.socket && !this.socket.destroyed) {
                     this.socket.write(head);
@@ -576,6 +685,7 @@
                 this.freeSockets = {};
                 this.sockets = {};
                 this.requests = {};
+                this._idleCleanups = new WeakMap();
             }
 
             getName(options = {}) {
@@ -593,14 +703,26 @@
                 return netMod.connect(connectOpts, cb);
             }
 
+            _detachIdleListeners(socket) {
+                const cleanup = this._idleCleanups.get(socket);
+                if (cleanup) {
+                    this._idleCleanups.delete(socket);
+                    cleanup();
+                }
+            }
+
             _acquireSocket(options) {
                 const name = this.getName(options);
                 const freeList = this.freeSockets[name];
                 if (this.keepAlive && arrayIsArray(freeList)) {
                     while (freeList.length > 0) {
                         const sock = freeList.pop();
-                        if (sock && !sock.destroyed) {
-                            return { socket: sock, reused: true, name };
+                        if (sock) {
+                            this._detachIdleListeners(sock);
+                            if (!sock.destroyed && sock.readable && sock.writable) {
+                                return { socket: sock, reused: true, name };
+                            }
+                            if (!sock.destroyed) sock.destroy();
                         }
                     }
                 }
@@ -615,10 +737,30 @@
             }
 
             _releaseSocket(name, socket) {
-                if (this.keepAlive && socket && !socket.destroyed) {
+                if (typeof socket?.setTimeout === "function") {
+                    socket.setTimeout(0);
+                }
+                if (this.keepAlive && socket && !socket.destroyed && socket.readable && socket.writable) {
                     if (!this.freeSockets[name]) this.freeSockets[name] = [];
                     if (this.freeSockets[name].length < this.maxFreeSockets) {
-                        this.freeSockets[name].push(socket);
+                        const list = this.freeSockets[name];
+                        const evict = () => {
+                            this._detachIdleListeners(socket);
+                            const idx = list.indexOf(socket);
+                            if (idx !== -1) list.splice(idx, 1);
+                            if (!socket.destroyed) socket.destroy();
+                        };
+                        socket.on("data", evict);
+                        socket.on("end", evict);
+                        socket.on("error", evict);
+                        socket.on("close", evict);
+                        this._idleCleanups.set(socket, () => {
+                            socket.removeListener("data", evict);
+                            socket.removeListener("end", evict);
+                            socket.removeListener("error", evict);
+                            socket.removeListener("close", evict);
+                        });
+                        list.push(socket);
                         return true;
                     }
                 }
@@ -696,7 +838,7 @@
                     cfg.agent,
                 );
                 validateHeaderNameFn(options.method, "Method");
-                if (/[\r\n]/.test(options.path)) {
+                if (HTTP_PATH_INVALID_RE.test(options.path)) {
                     throw makeNodeError(makeTypeError, "ERR_INVALID_CHAR", "Invalid character in request path");
                 }
 
@@ -753,12 +895,23 @@
                 let chunkDecoder = null;
                 let finished = false;
 
+                const clearReqTimeout = () => {
+                    if (this._socketTimeoutHandler && typeof socket.removeListener === "function") {
+                        socket.removeListener("timeout", this._socketTimeoutHandler);
+                        this._socketTimeoutHandler = null;
+                    }
+                    if (typeof socket.setTimeout === "function") {
+                        socket.setTimeout(0);
+                    }
+                };
+
                 const finishResponse = () => {
                     if (finished) return;
                     finished = true;
                     socket.removeListener("data", onData);
                     socket.removeListener("end", onEnd);
                     socket.removeListener("error", onError);
+                    clearReqTimeout();
                     if (incoming) {
                         incoming.complete = true;
                         incoming.push(null);
@@ -774,6 +927,7 @@
                 const onError = (err) => {
                     socket.removeListener("data", onData);
                     socket.removeListener("end", onEnd);
+                    clearReqTimeout();
                     if (!this.destroyed) {
                         this.destroy(err);
                     }
@@ -809,8 +963,10 @@
                             return;
                         }
                         let parsedHeaders;
+                        let framing;
                         try {
                             parsedHeaders = parseRawHeaderLines(lines);
+                            framing = resolveFramingMode(parsedHeaders);
                         } catch (e) {
                             onError(e);
                             socket.destroy();
@@ -833,13 +989,11 @@
                         const bodyFirst = headerBuf.subarray(term.bodyStart);
                         headerBuf = new makeUint8Array(0);
 
-                        const te = String(incoming.headers["transfer-encoding"] || "").toLowerCase();
-                        const cl = incoming.headers["content-length"];
                         if (this.method === "HEAD" || incoming.statusCode === 204 || incoming.statusCode === 304) {
                             finishResponse();
                             return;
                         }
-                        if (te.includes("chunked")) {
+                        if (framing.mode === "chunked") {
                             mode = "chunked";
                             chunkDecoder = createChunkedBodyDecoder(
                                 (c) => incoming.push(c),
@@ -847,14 +1001,9 @@
                                 (err) => onError(err),
                             );
                             if (bodyFirst.length > 0) chunkDecoder.push(bodyFirst);
-                        } else if (cl !== undefined) {
-                            const len = Number(cl);
-                            if (!numberIsInteger(len) || len < 0) {
-                                onError(makeNodeError(makeError, "HPE_INVALID_CONTENT_LENGTH", "Invalid Content-Length"));
-                                return;
-                            }
+                        } else if (framing.mode === "length") {
                             mode = "length";
-                            remaining = len;
+                            remaining = framing.length;
                             if (remaining === 0) {
                                 finishResponse();
                             } else if (bodyFirst.length > 0) {
@@ -900,7 +1049,7 @@
                 if (this.method !== "GET" && this.method !== "HEAD"
                     && !this.hasHeader("content-length") && !this.hasHeader("transfer-encoding")) {
                     if (bodyLenHint !== undefined) {
-                        if (bodyLenHint > 0) {
+                        if (bodyLenHint > 0 || this.method === "POST" || this.method === "PUT" || this.method === "PATCH") {
                             this._headers.set("content-length", String(bodyLenHint));
                             this._headerNames.set("content-length", "Content-Length");
                         }
@@ -955,6 +1104,10 @@
             }
 
             _destroy(err, callback) {
+                if (this._socketTimeoutHandler && this.socket && typeof this.socket.removeListener === "function") {
+                    this.socket.removeListener("timeout", this._socketTimeoutHandler);
+                    this._socketTimeoutHandler = null;
+                }
                 if (this.socket && !this.socket.destroyed) {
                     this.socket.destroy(err);
                 }
@@ -964,7 +1117,16 @@
             setTimeout(timeout, callback) {
                 if (typeof callback === "function") this.once("timeout", callback);
                 if (this.socket && typeof this.socket.setTimeout === "function") {
-                    this.socket.setTimeout(timeout, () => this.emit("timeout"));
+                    if (this._socketTimeoutHandler && typeof this.socket.removeListener === "function") {
+                        this.socket.removeListener("timeout", this._socketTimeoutHandler);
+                    }
+                    if (timeout > 0) {
+                        this._socketTimeoutHandler = () => this.emit("timeout");
+                        this.socket.setTimeout(timeout, this._socketTimeoutHandler);
+                    } else {
+                        this._socketTimeoutHandler = null;
+                        this.socket.setTimeout(0);
+                    }
                 }
                 return this;
             }
@@ -990,10 +1152,20 @@
             let bodyRemaining = 0;
             let chunkDecoder = null;
             let waitingForResFinish = false;
+            let failed = false;
 
             function sendBadRequest(status, msg) {
+                if (failed) return;
+                failed = true;
+                buffer = new makeUint8Array(0);
+                activeReq = null;
+                activeRes = null;
+                bodyMode = null;
+                chunkDecoder = null;
                 if (!socket.destroyed) {
-                    socket.end(`HTTP/1.1 ${status} ${msg}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+                    socket.end(`HTTP/1.1 ${status} ${msg}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`, () => {
+                        if (!socket.destroyed) socket.destroy();
+                    });
                 }
             }
 
@@ -1018,7 +1190,7 @@
             }
 
             function processBuffer() {
-                while (!socket.destroyed && activeReq === null) {
+                while (!failed && !socket.destroyed && activeReq === null) {
                     const term = findHeaderTerminator(buffer);
                     if (!term) {
                         if (buffer.length > HTTP_MAX_HEADER_SIZE) {
@@ -1039,8 +1211,10 @@
                         return;
                     }
                     let parsed;
+                    let framing;
                     try {
                         parsed = parseRawHeaderLines(lines);
+                        framing = resolveFramingMode(parsed);
                     } catch {
                         sendBadRequest(400, "Bad Request");
                         return;
@@ -1076,9 +1250,7 @@
                     buffer = new makeUint8Array(0);
                     server.emit("request", req, res);
 
-                    const te = String(req.headers["transfer-encoding"] || "").toLowerCase();
-                    const cl = req.headers["content-length"];
-                    if (te.includes("chunked")) {
+                    if (framing.mode === "chunked") {
                         bodyMode = "chunked";
                         chunkDecoder = createChunkedBodyDecoder(
                             (c) => req.push(c),
@@ -1087,14 +1259,9 @@
                         );
                         if (bodyStart.length > 0) chunkDecoder.push(bodyStart);
                         if (activeReq !== null) return;
-                    } else if (cl !== undefined) {
-                        const len = Number(cl);
-                        if (!numberIsInteger(len) || len < 0) {
-                            sendBadRequest(400, "Bad Request");
-                            return;
-                        }
+                    } else if (framing.mode === "length") {
                         bodyMode = "length";
-                        bodyRemaining = len;
+                        bodyRemaining = framing.length;
                         if (bodyRemaining === 0) {
                             finishRequestBody(bodyStart);
                         } else if (bodyStart.length > 0) {
@@ -1117,6 +1284,7 @@
             }
 
             socket.on("data", (chunk) => {
+                if (failed) return;
                 const bytes = chunk instanceof makeUint8Array ? chunk : toBytes(chunk, "utf8");
                 if (activeReq === null) {
                     buffer = concatBytes(buffer, bytes);

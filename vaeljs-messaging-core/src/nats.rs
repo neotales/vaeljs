@@ -608,8 +608,22 @@ impl NatsClient {
                                 }
                             }
                             Some(WriterCmd::Flush(ack)) => {
-                                if let Ok(mut pongs) = shared_w.pending_pongs.lock() {
-                                    pongs.push_back(ack);
+                                let reject_ack = if let Ok(mut pongs) = shared_w.pending_pongs.lock()
+                                {
+                                    if pongs.len() >= 1024 {
+                                        Some(ack)
+                                    } else {
+                                        pongs.push_back(ack);
+                                        None
+                                    }
+                                } else {
+                                    Some(ack)
+                                };
+                                if let Some(ack) = reject_ack {
+                                    let _ = ack.send(Err(MessagingError::limit(
+                                        "too many pending NATS flushes",
+                                    )));
+                                    continue;
                                 }
                                 if write_half.write_all(b"PING\r\n").await.is_err()
                                     || write_half.flush().await.is_err()
@@ -808,6 +822,21 @@ impl NatsClient {
         let req_id = self.inner.shared.next_req.fetch_add(1, Ordering::Relaxed);
         let reply_subject = format!("{prefix}.{req_id}");
 
+        let req_key = req_id.to_string();
+        struct InboxGuard {
+            shared: Arc<NatsShared>,
+            key: String,
+            active: bool,
+        }
+        impl Drop for InboxGuard {
+            fn drop(&mut self) {
+                if self.active
+                    && let Ok(mut inboxes) = self.shared.inboxes.lock()
+                {
+                    inboxes.remove(&self.key);
+                }
+            }
+        }
         let (tx, rx) = oneshot::channel();
         {
             let mut inboxes = self
@@ -816,20 +845,22 @@ impl NatsClient {
                 .inboxes
                 .lock()
                 .map_err(|_| MessagingError::closed("NATS state lock poisoned"))?;
-            inboxes.insert(req_id.to_string(), tx);
+            inboxes.insert(req_key.clone(), tx);
         }
+        let mut inbox_guard = InboxGuard {
+            shared: self.inner.shared.clone(),
+            key: req_key,
+            active: true,
+        };
 
-        if let Err(err) = self
-            .publish(subject, payload, Some(&reply_subject), headers)
-            .await
-        {
-            if let Ok(mut inboxes) = self.inner.shared.inboxes.lock() {
-                inboxes.remove(&req_id.to_string());
-            }
-            return Err(err);
-        }
+        self.publish(subject, payload, Some(&reply_subject), headers)
+            .await?;
 
         let res = tokio::time::timeout_at(deadline, rx).await;
+        inbox_guard.active = false;
+        if let Ok(mut inboxes) = self.inner.shared.inboxes.lock() {
+            inboxes.remove(&inbox_guard.key);
+        }
         match res {
             Ok(Ok(msg)) => {
                 if msg.status == Some(503) {

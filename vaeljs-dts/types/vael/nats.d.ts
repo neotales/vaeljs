@@ -9,7 +9,7 @@
  * ```ts
  * import { connect } from "vael:nats";
  *
- * const nc = await connect({ servers: "nats://127.0.0.1:4222" });
+ * const nc = await connect({ host: "127.0.0.1", port: 4222 });
  * try {
  *   await nc.publish("jobs.created", JSON.stringify({ id: 1 }));
  *   await nc.flush();
@@ -27,16 +27,17 @@ declare module "vael:nats" {
    * @since 0.0.0-alpha.2
    */
   export type NatsErrorCode =
-    | "VAEL_NATS_ARGUMENT"
+    | "VAEL_NATS_CONFIG"
     | "VAEL_NATS_CONNECT"
-    | "VAEL_NATS_AUTH"
     | "VAEL_NATS_TLS"
+    | "VAEL_NATS_AUTH"
     | "VAEL_NATS_TIMEOUT"
-    | "VAEL_NATS_NO_RESPONDERS"
+    | "VAEL_NATS_PROTOCOL"
+    | "VAEL_NATS_SERVER"
+    | "VAEL_NATS_LIMIT"
     | "VAEL_NATS_CLOSED"
-    | "VAEL_NATS_SUBSCRIPTION"
-    | "VAEL_NATS_JETSTREAM"
-    | "VAEL_NATS_INTERNAL";
+    | "VAEL_NATS_IO"
+    | "VAEL_NATS_NOT_FOUND";
 
   /**
    * Redacted NATS client error carrying a stable `NatsErrorCode`.
@@ -60,39 +61,29 @@ declare module "vael:nats" {
   }
 
   /**
-   * Connection options accepted by `connect(options)`.
+   * Connection configuration accepted by `connect(options)`.
    *
    * @since 0.0.0-alpha.2
    */
   export interface NatsConnectOptions {
-    /** Single NATS server URL or ordered list of server URLs. @since 0.0.0-alpha.2 */
-    servers?: string | readonly string[];
-    /** Alias for single-server URL. @since 0.0.0-alpha.2 */
-    url?: string;
-    /** Optional client connection name reported to the NATS server. @since 0.0.0-alpha.2 */
-    name?: string;
-    /** Optional username for user/password authentication. @since 0.0.0-alpha.2 */
+    /** Server hostname or IP address (required). @since 0.0.0-alpha.2 */
+    host: string;
+    /** Server TCP port (`1..=65535`, default `4222`). @since 0.0.0-alpha.2 */
+    port?: number;
+    /** Optional username for `CONNECT` authentication. @since 0.0.0-alpha.2 */
     user?: string;
-    /** Optional password for user/password authentication. @since 0.0.0-alpha.2 */
+    /** Optional password for `CONNECT` authentication. @since 0.0.0-alpha.2 */
     pass?: string;
-    /** Optional bearer token authentication string. @since 0.0.0-alpha.2 */
+    /** Optional bearer auth token for `CONNECT` authentication. @since 0.0.0-alpha.2 */
     token?: string;
-    /** Optional NKey seed string for challenge authentication. @since 0.0.0-alpha.2 */
-    nkeySeed?: string;
-    /** Optional decentralized JWT/NKey `.creds` file contents. @since 0.0.0-alpha.2 */
-    credentials?: string;
-    /** Require TLS transport when `true`. @since 0.0.0-alpha.2 */
+    /** Optional client name sent in `CONNECT`. @since 0.0.0-alpha.2 */
+    name?: string;
+    /** Enable fail-closed rustls TLS upgrade (default `false`). @since 0.0.0-alpha.2 */
     tls?: boolean;
-    /** Optional PEM-encoded CA certificate bundle for TLS verification. @since 0.0.0-alpha.2 */
-    tlsCaPem?: string;
-    /** TCP/TLS connect timeout in milliseconds. @since 0.0.0-alpha.2 */
+    /** TCP/TLS connect timeout in milliseconds (`1..=300000`). @since 0.0.0-alpha.2 */
     connectTimeoutMs?: number;
-    /** Default request timeout in milliseconds. @since 0.0.0-alpha.2 */
+    /** Default timeout in milliseconds for `request()` and `flush()` (`1..=300000`). @since 0.0.0-alpha.2 */
     requestTimeoutMs?: number;
-    /** Automatically reconnect on disconnect (default `true`). @since 0.0.0-alpha.2 */
-    reconnect?: boolean;
-    /** Maximum reconnect attempts (`-1` for unlimited). @since 0.0.0-alpha.2 */
-    maxReconnects?: number;
   }
 
   /**
@@ -101,9 +92,9 @@ declare module "vael:nats" {
    * @since 0.0.0-alpha.2
    */
   export interface NatsPublishOptions {
-    /** Optional reply subject for request/reply messaging. @since 0.0.0-alpha.2 */
+    /** Optional reply-to subject for request/reply routing. @since 0.0.0-alpha.2 */
     reply?: string;
-    /** Optional NATS message headers. @since 0.0.0-alpha.2 */
+    /** Optional NATS message headers (`HPUB` / `HMSG`). @since 0.0.0-alpha.2 */
     headers?: Record<string, string | readonly string[]>;
   }
 
@@ -113,10 +104,10 @@ declare module "vael:nats" {
    * @since 0.0.0-alpha.2
    */
   export interface NatsRequestOptions {
-    /** Request deadline in milliseconds. @since 0.0.0-alpha.2 */
-    timeoutMs?: number;
     /** Optional NATS message headers. @since 0.0.0-alpha.2 */
     headers?: Record<string, string | readonly string[]>;
+    /** Request deadline in milliseconds (`1..=300000`). @since 0.0.0-alpha.2 */
+    timeoutMs?: number;
   }
 
   /**
@@ -125,56 +116,54 @@ declare module "vael:nats" {
    * @since 0.0.0-alpha.2
    */
   export interface NatsSubscribeOptions {
-    /** Queue group name for load-balanced delivery across subscribers. @since 0.0.0-alpha.2 */
+    /** Optional queue group name for load-balanced delivery. @since 0.0.0-alpha.2 */
     queue?: string;
-    /** Automatically unsubscribe after receiving `max` messages. @since 0.0.0-alpha.2 */
+    /** Automatically unsubscribe after receiving at most `max` messages. @since 0.0.0-alpha.2 */
     max?: number;
   }
 
   /**
-   * Message delivered by `NatsSubscription` or returned by `NatsClient.request()`.
+   * Message received from a NATS subscription, request reply, or JetStream pull.
    *
    * @since 0.0.0-alpha.2
    */
   export interface NatsMessage {
-    /** Subject on which the message was published. @since 0.0.0-alpha.2 */
+    /** Subject on which the message was delivered. @since 0.0.0-alpha.2 */
     readonly subject: string;
-    /** Optional reply subject when sent as a request. @since 0.0.0-alpha.2 */
+    /** Optional reply subject for `respond()` / JetStream acknowledgments. @since 0.0.0-alpha.2 */
     readonly reply?: string;
     /** Raw payload bytes. @since 0.0.0-alpha.2 */
     readonly data: Uint8Array;
-    /** Optional NATS headers attached to the message. @since 0.0.0-alpha.2 */
+    /** Parsed multi-value NATS headers, if present. @since 0.0.0-alpha.2 */
     readonly headers?: Record<string, readonly string[]>;
+    /** Optional NATS status code (e.g., `503` for no-responders). @since 0.0.0-alpha.2 */
+    readonly status?: number;
     /** Decode `data` as UTF-8 text. @since 0.0.0-alpha.2 */
-    text(): string;
+    string(): string;
     /** Decode `data` as UTF-8 and parse as JSON. @since 0.0.0-alpha.2 */
     json<T = unknown>(): T;
-    /** Publish a reply payload to `this.reply` if present. @since 0.0.0-alpha.2 */
+    /** Publish a reply to `msg.reply`. Throws `NatsError` if no `reply` is present. @since 0.0.0-alpha.2 */
     respond(payload?: string | Uint8Array, options?: NatsPublishOptions): Promise<void>;
+    /** Send a JetStream positive acknowledgment (`+ACK`) if `reply` is present. @since 0.0.0-alpha.2 */
+    ack(): Promise<void>;
+    /** Send a JetStream negative acknowledgment (`-NAK`) if `reply` is present. @since 0.0.0-alpha.2 */
+    nak(): Promise<void>;
+    /** Send a JetStream terminal acknowledgment (`+TERM`) if `reply` is present. @since 0.0.0-alpha.2 */
+    term(): Promise<void>;
   }
 
   /**
-   * Active NATS subject subscription stream returned by `NatsClient.subscribe()`.
+   * Active NATS subscription returned by `NatsClient.subscribe()`.
    *
    * @since 0.0.0-alpha.2
    */
   export interface NatsSubscription {
-    /** Subscribed subject filter. @since 0.0.0-alpha.2 */
-    readonly subject: string;
-    /** Optional queue group name. @since 0.0.0-alpha.2 */
-    readonly queue?: string;
-    /** `true` once unsubscribed or drained. @since 0.0.0-alpha.2 */
-    readonly closed: boolean;
-    /** Await the next message, or `null` when the subscription closes. @since 0.0.0-alpha.2 */
+    /** Await the next delivered message, or `null` once unsubscribed or exhausted. @since 0.0.0-alpha.2 */
     next(): Promise<NatsMessage | null>;
-    /** Unsubscribe immediately, or after `max` total messages. @since 0.0.0-alpha.2 */
-    unsubscribe(max?: number): Promise<void>;
-    /** Stop accepting new messages and finish delivering buffered messages. @since 0.0.0-alpha.2 */
-    drain(): Promise<void>;
-    /** Iterate asynchronously over incoming `NatsMessage` items. @since 0.0.0-alpha.2 */
+    /** Unsubscribe and stop receiving further messages. @since 0.0.0-alpha.2 */
+    unsubscribe(): Promise<void>;
+    /** Iterate asynchronously over incoming messages (`for await (const msg of sub)`). @since 0.0.0-alpha.2 */
     [Symbol.asyncIterator](): AsyncIterableIterator<NatsMessage>;
-    /** Unsubscribe asynchronously when disposed via `await using`. @since 0.0.0-alpha.2 */
-    [Symbol.asyncDispose](): Promise<void>;
   }
 
   /**
@@ -183,20 +172,22 @@ declare module "vael:nats" {
    * @since 0.0.0-alpha.2
    */
   export interface JetStreamPublishOptions {
-    /** Deduplication message ID (`Nats-Msg-Id`). @since 0.0.0-alpha.2 */
+    /** Optional deduplication message ID (`Nats-Msg-Id` header). @since 0.0.0-alpha.2 */
     msgId?: string;
-    /** Assert target stream name (`Nats-Expected-Stream`). @since 0.0.0-alpha.2 */
-    expectStream?: string;
-    /** Assert previous message ID (`Nats-Expected-Last-Msg-Id`). @since 0.0.0-alpha.2 */
-    expectLastMsgId?: string;
-    /** Assert previous stream sequence (`Nats-Expected-Last-Sequence`). @since 0.0.0-alpha.2 */
-    expectLastSequence?: number;
-    /** Assert previous per-subject sequence (`Nats-Expected-Last-Subject-Sequence`). @since 0.0.0-alpha.2 */
-    expectLastSubjectSequence?: number;
-    /** Optional NATS message headers. @since 0.0.0-alpha.2 */
-    headers?: Record<string, string | readonly string[]>;
-    /** Publish acknowledgment deadline in milliseconds. @since 0.0.0-alpha.2 */
+    /** Publish acknowledgment deadline in milliseconds (`1..=300000`). @since 0.0.0-alpha.2 */
     timeoutMs?: number;
+  }
+
+  /**
+   * Options accepted by `JetStreamClient.fetch()`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface JetStreamFetchOptions {
+    /** Maximum number of messages to pull (`1..=1024`). @since 0.0.0-alpha.2 */
+    maxMessages?: number;
+    /** Pull expiration timeout in milliseconds (`1..=300000`). @since 0.0.0-alpha.2 */
+    expiresMs?: number;
   }
 
   /**
@@ -211,8 +202,6 @@ declare module "vael:nats" {
     readonly seq: number;
     /** `true` if the server deduplicated this message by `msgId`. @since 0.0.0-alpha.2 */
     readonly duplicate: boolean;
-    /** Optional JetStream domain name. @since 0.0.0-alpha.2 */
-    readonly domain?: string;
   }
 
   /**
@@ -221,22 +210,29 @@ declare module "vael:nats" {
    * @since 0.0.0-alpha.2
    */
   export interface JetStreamClient {
-    /** Publish a message to a JetStream stream and await server acknowledgment. @since 0.0.0-alpha.2 */
+    /** Publish a message to a JetStream subject and await server acknowledgment. @since 0.0.0-alpha.2 */
     publish(
       subject: string,
       payload?: string | Uint8Array,
       options?: JetStreamPublishOptions,
     ): Promise<JetStreamAck>;
-    /** Create or update a JetStream stream configuration. @since 0.0.0-alpha.2 */
-    ensureStream(config: {
-      name: string;
-      subjects: readonly string[];
-      maxMsgs?: number;
-      maxBytes?: number;
-      maxAgeMs?: number;
-    }): Promise<void>;
-    /** Delete a JetStream stream by name. @since 0.0.0-alpha.2 */
-    deleteStream(name: string): Promise<boolean>;
+    /** Retrieve JetStream stream metadata via `$JS.API.STREAM.INFO`. @since 0.0.0-alpha.2 */
+    streamInfo(stream: string): Promise<Record<string, unknown>>;
+    /** Create or update a JetStream stream via `$JS.API.STREAM.CREATE`. @since 0.0.0-alpha.2 */
+    createStream(config: Record<string, unknown>): Promise<Record<string, unknown>>;
+    /** Delete a JetStream stream via `$JS.API.STREAM.DELETE`. @since 0.0.0-alpha.2 */
+    deleteStream(stream: string): Promise<Record<string, unknown>>;
+    /** Create or update a JetStream durable/ephemeral consumer. @since 0.0.0-alpha.2 */
+    createConsumer(
+      stream: string,
+      config: Record<string, unknown>,
+    ): Promise<Record<string, unknown>>;
+    /** Pull up to `options.maxMessages` messages from a JetStream pull consumer. @since 0.0.0-alpha.2 */
+    fetch(
+      stream: string,
+      consumer: string,
+      options?: JetStreamFetchOptions,
+    ): Promise<NatsMessage[]>;
   }
 
   /**
@@ -245,10 +241,6 @@ declare module "vael:nats" {
    * @since 0.0.0-alpha.2
    */
   export interface NatsClient {
-    /** `true` after `close()` or `drain()` completes. @since 0.0.0-alpha.2 */
-    readonly closed: boolean;
-    /** URL of the currently active NATS server connection, if connected. @since 0.0.0-alpha.2 */
-    readonly connectedUrl?: string;
     /** Publish `payload` to `subject`. @since 0.0.0-alpha.2 */
     publish(
       subject: string,
@@ -261,12 +253,10 @@ declare module "vael:nats" {
       payload?: string | Uint8Array,
       options?: NatsRequestOptions,
     ): Promise<NatsMessage>;
-    /** Subscribe to `subject` (supporting `*` and `>` wildcards). @since 0.0.0-alpha.2 */
-    subscribe(subject: string, options?: NatsSubscribeOptions): Promise<NatsSubscription>;
-    /** Flush all pending outbound protocol frames to the server. @since 0.0.0-alpha.2 */
+    /** Synchronously create a subscription to `subject` (supporting `*` and `>` wildcards). @since 0.0.0-alpha.2 */
+    subscribe(subject: string, options?: NatsSubscribeOptions): NatsSubscription;
+    /** Send `PING` and await `PONG` round-trip to flush outbound frames. @since 0.0.0-alpha.2 */
     flush(): Promise<void>;
-    /** Drain all subscriptions, flush outbound messages, and close the connection. @since 0.0.0-alpha.2 */
-    drain(): Promise<void>;
     /** Return a `JetStreamClient` bound to this NATS connection. @since 0.0.0-alpha.2 */
     jetstream(): JetStreamClient;
     /** Close the NATS connection immediately. Idempotent. @since 0.0.0-alpha.2 */
@@ -276,13 +266,13 @@ declare module "vael:nats" {
   }
 
   /**
-   * Connect asynchronously to a NATS server or cluster (`vael-nats` feature required).
+   * Connect asynchronously to a NATS server (`vael-nats` feature required).
    *
-   * @param options Optional NATS connection options or server URL string.
+   * @param options NATS connection options.
    * @returns Promise resolving to a connected `NatsClient`.
    * @throws {TypeError} on invalid argument types.
    * @throws {NatsError} on connection, authentication, TLS, or timeout failures.
    * @since 0.0.0-alpha.2
    */
-  export function connect(options?: NatsConnectOptions | string): Promise<NatsClient>;
+  export function connect(options: NatsConnectOptions): Promise<NatsClient>;
 }

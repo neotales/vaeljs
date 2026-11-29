@@ -13,7 +13,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked -p vaeljs-node-core --no-deps
 ## Subsystems
 
 * **`buffer`**: Bounded encoding/decoding (`utf8`, `hex`, `base64`, `base64url`, `latin1`, `ascii`, `utf16le`) plus `is_utf8` / `is_ascii`.
-* **`canonical`**: Authoritative specifier lists (`25` `node:*` modules in V8, `22` synchronous/pure-JS modules in Lite) and bare-name guard.
+* **`canonical`**: Authoritative specifier lists (`39` `node:*` modules in V8, `27` synchronous/pure-JS modules in Lite) and bare-name guard.
 * **`child_process`**: Shell-free `spawn_sync` with bounded pipe draining and timeout reaping.
 * **`crypto` / `fs`**: Re-exports `vaeljs_crypto_core` and `vaeljs_fs_core` primitives.
 * **`os` / `path` / `process` / `url` / `zlib`**: Bounded host metadata, POSIX/Win32 lexical paths (`matchesGlob`, `toNamespacedPath`), `execPath`/env/stdio, hardened `file:` URL handling, and synchronous compression + `crc32`.

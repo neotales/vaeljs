@@ -9,7 +9,7 @@
  * ```ts
  * import { connect } from "vael:redis";
  *
- * const client = await connect({ url: "redis://127.0.0.1:6379" });
+ * const client = await connect({ host: "127.0.0.1", port: 6379 });
  * try {
  *   await client.set("greeting", "hello", { ex: 60 });
  *   console.log(await client.get("greeting"));
@@ -27,16 +27,17 @@ declare module "vael:redis" {
    * @since 0.0.0-alpha.2
    */
   export type RedisErrorCode =
-    | "VAEL_REDIS_ARGUMENT"
+    | "VAEL_REDIS_CONFIG"
     | "VAEL_REDIS_CONNECT"
-    | "VAEL_REDIS_AUTH"
     | "VAEL_REDIS_TLS"
+    | "VAEL_REDIS_AUTH"
     | "VAEL_REDIS_TIMEOUT"
     | "VAEL_REDIS_PROTOCOL"
+    | "VAEL_REDIS_SERVER"
+    | "VAEL_REDIS_LIMIT"
     | "VAEL_REDIS_CLOSED"
-    | "VAEL_REDIS_COMMAND"
-    | "VAEL_REDIS_SUBSCRIPTION"
-    | "VAEL_REDIS_INTERNAL";
+    | "VAEL_REDIS_IO"
+    | "VAEL_REDIS_NOT_FOUND";
 
   /**
    * Redacted Redis client error carrying a stable `RedisErrorCode`.
@@ -65,27 +66,25 @@ declare module "vael:redis" {
    * @since 0.0.0-alpha.2
    */
   export interface RedisConnectOptions {
-    /** Redis connection URL (`redis://` or `rediss://`). @since 0.0.0-alpha.2 */
-    url?: string;
-    /** Server hostname or IP address (default `"127.0.0.1"` when `url` is omitted). @since 0.0.0-alpha.2 */
-    host?: string;
+    /** Server hostname or IP address (required). @since 0.0.0-alpha.2 */
+    host: string;
     /** Server TCP port (`1..=65535`, default `6379`). @since 0.0.0-alpha.2 */
     port?: number;
-    /** Optional ACL username for `AUTH`. @since 0.0.0-alpha.2 */
+    /** Optional ACL username for `AUTH` / `HELLO`. @since 0.0.0-alpha.2 */
     username?: string;
-    /** Optional password for `AUTH`. @since 0.0.0-alpha.2 */
+    /** Optional password for `AUTH` / `HELLO`. @since 0.0.0-alpha.2 */
     password?: string;
-    /** Logical database index (`>= 0`, default `0`). @since 0.0.0-alpha.2 */
+    /** Logical database index (`0..=65535`, default `0`). @since 0.0.0-alpha.2 */
     db?: number;
-    /** Enable TLS transport (`true` by default for `rediss://` URLs). @since 0.0.0-alpha.2 */
+    /** Enable fail-closed rustls TLS transport (default `false`). @since 0.0.0-alpha.2 */
     tls?: boolean;
-    /** Optional PEM-encoded CA certificate bundle for TLS verification. @since 0.0.0-alpha.2 */
-    tlsCaPem?: string;
-    /** Optional TLS SNI server name override. @since 0.0.0-alpha.2 */
-    serverName?: string;
-    /** TCP/TLS connect timeout in milliseconds. @since 0.0.0-alpha.2 */
+    /** RESP protocol version (`2` or `3`). @since 0.0.0-alpha.2 */
+    protocol?: 2 | 3;
+    /** Maximum pooled connections (`1..=128`). @since 0.0.0-alpha.2 */
+    maxConnections?: number;
+    /** TCP/TLS connect timeout in milliseconds (`1..=300000`). @since 0.0.0-alpha.2 */
     connectTimeoutMs?: number;
-    /** Per-command execution timeout in milliseconds. @since 0.0.0-alpha.2 */
+    /** Per-command execution timeout in milliseconds (`1..=300000`). @since 0.0.0-alpha.2 */
     commandTimeoutMs?: number;
   }
 
@@ -103,33 +102,38 @@ declare module "vael:redis" {
     nx?: boolean;
     /** Only set the key if it already exists (`XX`). @since 0.0.0-alpha.2 */
     xx?: boolean;
-    /** Return the previous string value stored at `key`, or `null` (`GET`). @since 0.0.0-alpha.2 */
-    get?: boolean;
     /** Retain existing time-to-live associated with `key` (`KEEPTTL`). @since 0.0.0-alpha.2 */
-    keepttl?: boolean;
+    keepTtl?: boolean;
+    /** Return the previous value stored at `key`, or `null` (`GET`). @since 0.0.0-alpha.2 */
+    get?: boolean;
   }
 
   /**
-   * Active Redis Pub/Sub subscription stream returned by `subscribe()` and `psubscribe()`.
+   * Value decoded from a RESP bulk/simple string or numeric reply.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export type RedisValue =
+    | string
+    | number
+    | bigint
+    | boolean
+    | Uint8Array
+    | null
+    | RedisValue[]
+    | { [key: string]: RedisValue };
+
+  /**
+   * Active Redis Pub/Sub subscription handle returned by `subscribe()`.
    *
    * @since 0.0.0-alpha.2
    */
   export interface RedisSubscription {
-    /** Subscribed channel or pattern string. @since 0.0.0-alpha.2 */
-    readonly channel: string;
-    /** `true` once unsubscribed or closed. @since 0.0.0-alpha.2 */
-    readonly closed: boolean;
-    /** Await the next published message, or `null` when closed. @since 0.0.0-alpha.2 */
-    next(): Promise<{ channel: string; pattern?: string; payload: string } | null>;
-    /** Unsubscribe and release the underlying Pub/Sub stream. @since 0.0.0-alpha.2 */
-    unsubscribe(): Promise<void>;
-    /** Iterate asynchronously over incoming Pub/Sub messages. @since 0.0.0-alpha.2 */
-    [Symbol.asyncIterator](): AsyncIterableIterator<{
-      channel: string;
-      pattern?: string;
-      payload: string;
-    }>;
-    /** Unsubscribe asynchronously when disposed via `await using`. @since 0.0.0-alpha.2 */
+    /** Unsubscribe from specific channels, or close the subscription if no channels are provided. @since 0.0.0-alpha.2 */
+    unsubscribe(...channels: string[]): Promise<void>;
+    /** Close the Pub/Sub subscription and release its dedicated connection. @since 0.0.0-alpha.2 */
+    close(): Promise<void>;
+    /** Close the subscription asynchronously when disposed via `await using`. @since 0.0.0-alpha.2 */
     [Symbol.asyncDispose](): Promise<void>;
   }
 
@@ -139,62 +143,54 @@ declare module "vael:redis" {
    * @since 0.0.0-alpha.2
    */
   export interface RedisClient {
-    /** `true` after `close()` has been called. @since 0.0.0-alpha.2 */
-    readonly closed: boolean;
-
+    /** Execute an arbitrary Redis command with raw arguments. @since 0.0.0-alpha.2 */
+    command<T = RedisValue>(cmd: string, ...args: Array<string | number | Uint8Array>): Promise<T>;
     /** Send `PING` with an optional message and return the server reply. @since 0.0.0-alpha.2 */
     ping(message?: string): Promise<string>;
-    /** Get string value for `key`, or `null` if absent. @since 0.0.0-alpha.2 */
-    get(key: string): Promise<string | null>;
-    /** Get raw binary value for `key`, or `null` if absent. @since 0.0.0-alpha.2 */
-    getBytes(key: string): Promise<Uint8Array | null>;
+    /** Get string/binary value for `key`, or `null` if absent. @since 0.0.0-alpha.2 */
+    get(key: string): Promise<string | Uint8Array | null>;
     /** Set `key` to `value` with optional expiration/condition flags. @since 0.0.0-alpha.2 */
     set(
       key: string,
-      value: string | Uint8Array,
+      value: string | number | Uint8Array,
       options?: RedisSetOptions,
-    ): Promise<string | null>;
+    ): Promise<string | Uint8Array | null>;
     /** Delete one or more keys and return the number of keys removed. @since 0.0.0-alpha.2 */
     del(...keys: string[]): Promise<number>;
     /** Count how many of the specified keys exist. @since 0.0.0-alpha.2 */
     exists(...keys: string[]): Promise<number>;
     /** Set a timeout on `key` in seconds (`true` if applied). @since 0.0.0-alpha.2 */
     expire(key: string, seconds: number): Promise<boolean>;
-    /** Return remaining time-to-live in seconds (`-1` if persistent, `-2` if missing). @since 0.0.0-alpha.2 */
-    ttl(key: string): Promise<number>;
     /** Atomically increment integer key by `1`. @since 0.0.0-alpha.2 */
-    incr(key: string): Promise<number>;
-    /** Atomically increment integer key by `delta`. @since 0.0.0-alpha.2 */
-    incrBy(key: string, delta: number): Promise<number>;
-    /** Atomically decrement integer key by `1`. @since 0.0.0-alpha.2 */
-    decr(key: string): Promise<number>;
+    incr(key: string): Promise<number | bigint>;
     /** Get field value from hash `key`, or `null` if missing. @since 0.0.0-alpha.2 */
-    hget(key: string, field: string): Promise<string | null>;
+    hget(key: string, field: string): Promise<string | Uint8Array | null>;
     /** Set `field` in hash `key` to `value`, returning number of new fields added. @since 0.0.0-alpha.2 */
-    hset(key: string, field: string, value: string | Uint8Array): Promise<number>;
+    hset(key: string, field: string, value: string | number | Uint8Array): Promise<number>;
     /** Return all fields and values of hash `key`. @since 0.0.0-alpha.2 */
-    hgetAll(key: string): Promise<Record<string, string>>;
-    /** Delete one or more fields from hash `key`. @since 0.0.0-alpha.2 */
-    hdel(key: string, ...fields: string[]): Promise<number>;
+    hgetall(key: string): Promise<Record<string, string | Uint8Array>>;
     /** Prepend values to list `key`, returning resulting list length. @since 0.0.0-alpha.2 */
-    lpush(key: string, ...values: Array<string | Uint8Array>): Promise<number>;
+    lpush(key: string, ...values: Array<string | number | Uint8Array>): Promise<number>;
     /** Append values to list `key`, returning resulting list length. @since 0.0.0-alpha.2 */
-    rpush(key: string, ...values: Array<string | Uint8Array>): Promise<number>;
+    rpush(key: string, ...values: Array<string | number | Uint8Array>): Promise<number>;
     /** Remove and return the first element of list `key`, or `null`. @since 0.0.0-alpha.2 */
-    lpop(key: string): Promise<string | null>;
+    lpop(key: string): Promise<string | Uint8Array | null>;
     /** Remove and return the last element of list `key`, or `null`. @since 0.0.0-alpha.2 */
-    rpop(key: string): Promise<string | null>;
+    rpop(key: string): Promise<string | Uint8Array | null>;
     /** Return elements `[start, stop]` from list `key`. @since 0.0.0-alpha.2 */
-    lrange(key: string, start: number, stop: number): Promise<string[]>;
+    lrange(key: string, start: number, stop: number): Promise<Array<string | Uint8Array>>;
     /** Publish `message` to `channel`, returning subscriber delivery count. @since 0.0.0-alpha.2 */
-    publish(channel: string, message: string | Uint8Array): Promise<number>;
-    /** Subscribe to exact Pub/Sub `channel`. @since 0.0.0-alpha.2 */
-    subscribe(channel: string): Promise<RedisSubscription>;
-    /** Subscribe to Pub/Sub pattern `pattern`. @since 0.0.0-alpha.2 */
-    psubscribe(pattern: string): Promise<RedisSubscription>;
-    /** Execute an arbitrary Redis command with raw arguments. @since 0.0.0-alpha.2 */
-    command<T = unknown>(cmd: string, ...args: Array<string | number | Uint8Array>): Promise<T>;
-    /** Close the Redis client connection. Idempotent. @since 0.0.0-alpha.2 */
+    publish(channel: string, message: string | number | Uint8Array): Promise<number>;
+    /** Subscribe to one or more Pub/Sub channels with an async/sync message handler. @since 0.0.0-alpha.2 */
+    subscribe(
+      channels: string | readonly string[],
+      onMessage: (message: string | Uint8Array, channel: string) => void | Promise<void>,
+    ): Promise<RedisSubscription>;
+    /** Execute a batch of commands in a single pipeline round-trip. @since 0.0.0-alpha.2 */
+    pipeline(
+      commands: ReadonlyArray<ReadonlyArray<string | number | Uint8Array>>,
+    ): Promise<Array<RedisValue | RedisError>>;
+    /** Close the Redis client connection pool. Idempotent. @since 0.0.0-alpha.2 */
     close(): Promise<void>;
     /** Close the client asynchronously when disposed via `await using`. @since 0.0.0-alpha.2 */
     [Symbol.asyncDispose](): Promise<void>;
@@ -203,11 +199,11 @@ declare module "vael:redis" {
   /**
    * Connect asynchronously to a Redis server (`vael-redis` feature required).
    *
-   * @param options Redis connection options or `redis://` / `rediss://` URL string.
+   * @param options Redis connection configuration.
    * @returns Promise resolving to a connected `RedisClient`.
    * @throws {TypeError} on invalid argument types.
    * @throws {RedisError} on connection, authentication, TLS, or timeout failures.
    * @since 0.0.0-alpha.2
    */
-  export function connect(options: RedisConnectOptions | string): Promise<RedisClient>;
+  export function connect(options: RedisConnectOptions): Promise<RedisClient>;
 }

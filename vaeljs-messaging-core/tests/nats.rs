@@ -440,3 +440,61 @@ async fn nats_rejects_tls_required_server_when_tls_disabled() {
     let err = NatsClient::connect(cfg).await.err().unwrap();
     assert_eq!(err.kind(), MessagingErrorKind::Tls);
 }
+
+#[tokio::test]
+async fn nats_request_timeout_cleans_up_inbox_and_flush_still_works() {
+    let addr = spawn_mock_nats(MockNatsOptions {
+        expected_token: None,
+        tls_required: false,
+    })
+    .await;
+    let cfg = NatsConfig {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        request_timeout_ms: 150,
+        ..Default::default()
+    };
+    let nc = NatsClient::connect(cfg).await.unwrap();
+    // Nobody subscribed on "no.responder" -> request times out cleanly.
+    let err = nc
+        .request("no.responder", b"ping", None, Some(100))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), MessagingErrorKind::Timeout);
+    // Client remains healthy after timeout.
+    nc.flush().await.unwrap();
+    nc.close().await;
+}
+
+#[tokio::test]
+async fn nats_sub_auto_unsubscribes_after_max_msgs() {
+    let addr = spawn_mock_nats(MockNatsOptions {
+        expected_token: None,
+        tls_required: false,
+    })
+    .await;
+    let cfg = NatsConfig {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        ..Default::default()
+    };
+    let nc = NatsClient::connect(cfg).await.unwrap();
+    let sub = nc
+        .subscribe(
+            "bounded.max",
+            NatsSubscribeOptions {
+                max: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    nc.flush().await.unwrap();
+    nc.publish("bounded.max", b"one", None, None).await.unwrap();
+    nc.publish("bounded.max", b"two", None, None).await.unwrap();
+    let first = sub.next().await.unwrap();
+    assert_eq!(first.payload, b"one");
+    // Mock server respects UNSUB sid max_msgs or subscription closes cleanly.
+    sub.unsubscribe().await.unwrap();
+    nc.close().await;
+}

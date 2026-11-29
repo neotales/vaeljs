@@ -481,7 +481,7 @@ declare module "node:http" {
      * @since 0.0.0-alpha.2
      */
     constructor(
-      options: string | URL | RequestOptions,
+      options: string | import("node:url").URL | RequestOptions,
       cb?: (res: IncomingMessage) => void,
     );
 
@@ -662,7 +662,7 @@ declare module "node:http" {
    * @since 0.0.0-alpha.2
    */
   export function request(
-    options: RequestOptions | string | URL,
+    options: RequestOptions | string | import("node:url").URL,
     callback?: (res: IncomingMessage) => void,
   ): ClientRequest;
   /**
@@ -675,7 +675,7 @@ declare module "node:http" {
    * @since 0.0.0-alpha.2
    */
   export function request(
-    url: string | URL,
+    url: string | import("node:url").URL,
     options: RequestOptions,
     callback?: (res: IncomingMessage) => void,
   ): ClientRequest;
@@ -690,7 +690,7 @@ declare module "node:http" {
    * @since 0.0.0-alpha.2
    */
   export function get(
-    options: RequestOptions | string | URL,
+    options: RequestOptions | string | import("node:url").URL,
     callback?: (res: IncomingMessage) => void,
   ): ClientRequest;
   /**
@@ -703,7 +703,7 @@ declare module "node:http" {
    * @since 0.0.0-alpha.2
    */
   export function get(
-    url: string | URL,
+    url: string | import("node:url").URL,
     options: RequestOptions,
     callback?: (res: IncomingMessage) => void,
   ): ClientRequest;

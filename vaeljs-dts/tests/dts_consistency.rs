@@ -317,6 +317,10 @@ fn assert_no_forbidden_globals(label: &str, source: &str, is_node_module: bool) 
             "",
         )
         .replace(
+            "fetch(\n      stream: string,\n      consumer: string,\n      options?: JetStreamFetchOptions,\n    ): Promise<NatsMessage[]>;",
+            "",
+        )
+        .replace(
             "setTimeout(timeout: number, callback?: () => void): this;",
             "",
         )

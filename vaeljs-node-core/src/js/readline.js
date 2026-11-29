@@ -48,10 +48,10 @@
                 return true;
             }
             let seq = "";
-            if (typeof dx === "number" && dx !== 0) {
+            if (typeof dx === "number" && numberIsFinite(dx) && dx !== 0) {
                 seq += dx > 0 ? `\x1b[${mathTrunc(dx)}C` : `\x1b[${mathTrunc(-dx)}D`;
             }
-            if (typeof dy === "number" && dy !== 0) {
+            if (typeof dy === "number" && numberIsFinite(dy) && dy !== 0) {
                 seq += dy > 0 ? `\x1b[${mathTrunc(dy)}B` : `\x1b[${mathTrunc(-dy)}A`;
             }
             if (seq.length > 0) {
@@ -165,24 +165,61 @@
             }
 
             _feed(text) {
-                for (let i = 0; i < text.length; i++) {
-                    const ch = text[i];
-                    if (this._sawCr) {
-                        this._sawCr = false;
-                        if (ch === "\n") continue;
+                const MAX_LINE_LENGTH = 1048576;
+                let start = 0;
+                if (this._sawCr) {
+                    this._sawCr = false;
+                    if (text.length > 0 && text.charCodeAt(0) === 10) {
+                        start = 1;
                     }
-                    if (ch === "\r") {
-                        this._sawCr = true;
-                        const line = this._buffer;
+                }
+                for (let i = start; i < text.length; i++) {
+                    const code = text.charCodeAt(i);
+                    if (code === 13 || code === 10) {
+                        const seg = text.slice(start, i);
+                        if (this._buffer.length + seg.length > MAX_LINE_LENGTH) {
+                            this._buffer = "";
+                            this.emit(
+                                "error",
+                                makeNodeError(
+                                    makeRangeError,
+                                    "ERR_OUT_OF_RANGE",
+                                    "readline line exceeded maximum length of 1048576 characters",
+                                ),
+                            );
+                            this.close();
+                            return;
+                        }
+                        const line = this._buffer.length > 0 ? this._buffer + seg : seg;
                         this._buffer = "";
+                        if (code === 13) {
+                            if (i + 1 < text.length && text.charCodeAt(i + 1) === 10) {
+                                i++;
+                            } else {
+                                this._sawCr = true;
+                            }
+                        }
+                        start = i + 1;
                         this._emitLine(line);
-                    } else if (ch === "\n") {
-                        const line = this._buffer;
-                        this._buffer = "";
-                        this._emitLine(line);
-                    } else {
-                        this._buffer += ch;
+                        if (this.closed) return;
                     }
+                }
+                if (start < text.length) {
+                    const rem = text.slice(start);
+                    if (this._buffer.length + rem.length > MAX_LINE_LENGTH) {
+                        this._buffer = "";
+                        this.emit(
+                            "error",
+                            makeNodeError(
+                                makeRangeError,
+                                "ERR_OUT_OF_RANGE",
+                                "readline line exceeded maximum length of 1048576 characters",
+                            ),
+                        );
+                        this.close();
+                        return;
+                    }
+                    this._buffer += rem;
                 }
                 this.line = this._buffer;
                 this.cursor = this._buffer.length;
@@ -201,8 +238,8 @@
                     this.emit("history", this.history);
                 }
                 if (this._questionQueue.length > 0) {
-                    const resolveQ = this._questionQueue.shift();
-                    resolveQ(line);
+                    const entry = this._questionQueue.shift();
+                    entry.resolve(line);
                 } else {
                     this.emit("line", line);
                 }
@@ -244,12 +281,20 @@
                 }
                 let settled = false;
                 let abortSub = null;
-                const entry = (answer) => {
-                    if (settled) return;
-                    settled = true;
-                    if (abortSub) abortSub[Symbol.dispose]();
-                    if (typeof cb === "function") cb(answer);
+                const entry = {
+                    resolve: (answer) => {
+                        if (settled) return;
+                        settled = true;
+                        if (abortSub) abortSub[Symbol.dispose]();
+                        if (typeof cb === "function") cb(answer);
+                    },
+                    abort: () => {
+                        if (settled) return;
+                        settled = true;
+                        if (abortSub) abortSub[Symbol.dispose]();
+                    },
                 };
+                if (this.closed) return;
                 if (signal) {
                     abortSub = addAbortListener(signal, () => {
                         settled = true;
@@ -294,6 +339,10 @@
                     this._abortSub[Symbol.dispose]();
                     this._abortSub = null;
                 }
+                while (this._questionQueue.length > 0) {
+                    const entry = this._questionQueue.shift();
+                    entry.abort();
+                }
                 this.input.removeListener("data", this._onData);
                 this.input.removeListener("end", this._onEnd);
                 this.input.removeListener("error", this._onError);
@@ -306,6 +355,8 @@
 
             async *[Symbol.asyncIterator]() {
                 const queue = [];
+                const HIGH_WATER = 64;
+                const LOW_WATER = 16;
                 let resolveNext = null;
                 let closed = this.closed;
 
@@ -316,6 +367,9 @@
                         r({ value: line, done: false });
                     } else {
                         queue.push(line);
+                        if (queue.length >= HIGH_WATER && !this._paused) {
+                            this.pause();
+                        }
                     }
                 };
                 const onClose = () => {
@@ -331,7 +385,11 @@
                 try {
                     while (true) {
                         if (queue.length > 0) {
-                            yield queue.shift();
+                            const line = queue.shift();
+                            if (this._paused && !this.closed && queue.length < LOW_WATER) {
+                                this.resume();
+                            }
+                            yield line;
                             continue;
                         }
                         if (closed) break;
@@ -351,6 +409,11 @@
 
         class PromisesInterface extends ReadlineInterface {
             question(query, options) {
+                if (this.closed) {
+                    return Promise.reject(
+                        makeNodeError(makeError, "ERR_USE_AFTER_CLOSE", "readline was closed"),
+                    );
+                }
                 const opts = options && typeof options === "object" ? options : {};
                 const signal = ownOpt(opts, "signal");
                 if (signal && signal.aborted) {
@@ -361,15 +424,31 @@
                 }
                 return new Promise((resolve, reject) => {
                     let abortSub = null;
+                    let settled = false;
+                    const onClose = () => {
+                        if (settled) return;
+                        settled = true;
+                        if (abortSub) abortSub[Symbol.dispose]();
+                        reject(
+                            makeNodeError(makeError, "ERR_USE_AFTER_CLOSE", "readline was closed"),
+                        );
+                    };
                     if (signal) {
                         abortSub = addAbortListener(signal, () => {
+                            if (settled) return;
+                            settled = true;
+                            this.removeListener("close", onClose);
                             const err = new makeError("The operation was aborted");
                             err.name = "AbortError";
                             defineDataProp(err, "code", "ABORT_ERR");
                             reject(err);
                         });
                     }
+                    this.once("close", onClose);
                     super.question(query, opts, (answer) => {
+                        if (settled) return;
+                        settled = true;
+                        this.removeListener("close", onClose);
                         if (abortSub) abortSub[Symbol.dispose]();
                         resolve(answer);
                     });

@@ -47,7 +47,7 @@ module. Static imports and dynamic `import()` use the same loader.
   scoped registries + HTTPS-only Bearer auth via the verified CAS cache with zero
   `node_modules` and zero lifecycle scripts. Control policy with `--no-npm`,
   `--frozen-lockfile`, and `--offline`.
-* **Node compatibility:** 22 synchronous/pure-JS `node:*` compatibility modules (`node:assert`, `node:assert/strict`, `node:buffer`, `node:child_process`, `node:crypto`, `node:events`, `node:fs`, `node:os`, `node:path`, `node:path/posix`, `node:path/win32`, `node:process`, `node:querystring`, `node:stream`, `node:stream/consumers`, `node:stream/promises`, `node:stream/web`, `node:string_decoder`, `node:url`, `node:util`, `node:util/types`, `node:zlib`) are enabled unless `--no-node-compat` is passed.
+* **Node compatibility:** 27 synchronous/pure-JS `node:*` compatibility modules (`node:assert`, `node:assert/strict`, `node:buffer`, `node:child_process`, `node:console`, `node:crypto`, `node:diagnostics_channel`, `node:events`, `node:fs`, `node:module`, `node:os`, `node:path`, `node:path/posix`, `node:path/win32`, `node:perf_hooks`, `node:process`, `node:querystring`, `node:stream`, `node:stream/consumers`, `node:stream/promises`, `node:stream/web`, `node:string_decoder`, `node:tty`, `node:url`, `node:util`, `node:util/types`, `node:zlib`) are enabled unless `--no-node-compat` is passed.
 
 `console.log`, `console.debug`, and `console.info` write to standard output and
 `console.warn` and `console.error` to standard error.
@@ -101,11 +101,14 @@ This command does **not** claim parity with `vaeljs` (V8):
   `vael:fetch`, `vael:fmt` (and 5 `vael:fmt/*` subpaths), `vael:fs`,
   `vael:fs/acl`, `vael:os`, `vael:os/dirs`, `vael:path`, `vael:slices`,
   `vael:ssh`, `vael:strings`, `vael:template`, `vael:test`, `vael:uuid`,
-  `vael:uuid/v4`, and `vael:uuid/v7` modules and 22 synchronous/pure-JS `node:*`
+  `vael:uuid/v4`, and `vael:uuid/v7` modules and 27 synchronous/pure-JS `node:*`
   compatibility modules are implemented. Other V8 modules (`vael:age`,
-  `vael:cron`, `vael:db`, `vael:http`, `vael:stdio`, `node:fs/promises`,
-  `node:timers`, `node:timers/promises`, async `node:zlib`/`node:crypto`) are
-  not importable, and the `Vael` list does not claim them.
+  `vael:amqp`, `vael:cron`, `vael:db`, `vael:http`, `vael:nats`, `vael:redis`,
+  `vael:stdio`, `node:async_hooks`, `node:dns`, `node:dns/promises`,
+  `node:fs/promises`, `node:http`, `node:https`, `node:net`, `node:readline`,
+  `node:readline/promises`, `node:timers`, `node:timers/promises`, `node:tls`,
+  async `node:zlib`/`node:crypto`) are not importable, and the `Vael` list does
+  not claim them.
 * **No permissions or sandbox.** None are implemented.
 
 Both runtimes share `vaeljs-module-policy` for executable-extension decisions and

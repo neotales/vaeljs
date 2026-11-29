@@ -329,16 +329,72 @@ async fn read_exact_bulk<R: AsyncBufReadExt + Unpin>(
     Ok(buf)
 }
 
+const MAX_DECODE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_DECODE_NODES: usize = 100_000;
+const MAX_DECODE_ATTRS: usize = 32;
+
+struct DecodeBudget {
+    remaining_bytes: usize,
+    remaining_nodes: usize,
+    remaining_attrs: usize,
+}
+
+impl Default for DecodeBudget {
+    fn default() -> Self {
+        Self {
+            remaining_bytes: MAX_DECODE_BYTES,
+            remaining_nodes: MAX_DECODE_NODES,
+            remaining_attrs: MAX_DECODE_ATTRS,
+        }
+    }
+}
+
+impl DecodeBudget {
+    fn consume_node(&mut self) -> Result<(), MessagingError> {
+        if self.remaining_nodes == 0 {
+            return Err(MessagingError::limit(
+                "RESP reply exceeds maximum decoded element budget",
+            ));
+        }
+        self.remaining_nodes -= 1;
+        Ok(())
+    }
+
+    fn consume_bytes(&mut self, n: usize) -> Result<(), MessagingError> {
+        if n > self.remaining_bytes {
+            return Err(MessagingError::limit(
+                "RESP reply exceeds cumulative 32 MiB decode budget",
+            ));
+        }
+        self.remaining_bytes -= n;
+        Ok(())
+    }
+
+    fn consume_attr(&mut self) -> Result<(), MessagingError> {
+        if self.remaining_attrs == 0 {
+            return Err(MessagingError::limit(
+                "RESP3 inline attributes exceed maximum of 32",
+            ));
+        }
+        self.remaining_attrs -= 1;
+        Ok(())
+    }
+}
+
 /// Decodes a single RESP2/RESP3 value from `reader` with recursion bounded to [`MAX_RESP_DEPTH`].
 pub fn decode_resp_value<'a, R: AsyncBufReadExt + Unpin + Send>(
     reader: &'a mut R,
 ) -> Pin<Box<dyn Future<Output = Result<RespValue, MessagingError>> + Send + 'a>> {
-    decode_resp_inner(reader, 0)
+    Box::pin(async move {
+        let mut budget = DecodeBudget::default();
+        decode_resp_inner(reader, 0, &mut budget).await
+    })
 }
 
 fn decode_resp_inner<'a, R: AsyncBufReadExt + Unpin + Send>(
     reader: &'a mut R,
     depth: usize,
+    budget: &'a mut DecodeBudget,
 ) -> Pin<Box<dyn Future<Output = Result<RespValue, MessagingError>> + Send + 'a>> {
     Box::pin(async move {
         if depth > MAX_RESP_DEPTH {
@@ -347,7 +403,9 @@ fn decode_resp_inner<'a, R: AsyncBufReadExt + Unpin + Send>(
             ));
         }
         loop {
+            budget.consume_node()?;
             let line = read_crlf_line(reader).await?;
+            budget.consume_bytes(line.len())?;
             if line.is_empty() {
                 return Err(MessagingError::protocol("empty RESP frame header"));
             }
@@ -380,6 +438,7 @@ fn decode_resp_inner<'a, R: AsyncBufReadExt + Unpin + Send>(
                     if len < 0 {
                         return Err(MessagingError::protocol("negative RESP bulk length"));
                     }
+                    budget.consume_bytes(len as usize)?;
                     let buf = read_exact_bulk(reader, len as usize).await?;
                     return Ok(RespValue::BulkString(buf));
                 }
@@ -397,7 +456,7 @@ fn decode_resp_inner<'a, R: AsyncBufReadExt + Unpin + Send>(
                     }
                     let mut items = Vec::with_capacity(count.min(1024));
                     for _ in 0..count {
-                        items.push(decode_resp_inner(reader, depth + 1).await?);
+                        items.push(decode_resp_inner(reader, depth + 1, budget).await?);
                     }
                     return Ok(RespValue::Array(items));
                 }
@@ -439,6 +498,7 @@ fn decode_resp_inner<'a, R: AsyncBufReadExt + Unpin + Send>(
                     if len < 0 {
                         return Err(MessagingError::protocol("negative RESP3 bulk error length"));
                     }
+                    budget.consume_bytes(len as usize)?;
                     let buf = read_exact_bulk(reader, len as usize).await?;
                     return Ok(RespValue::BulkError(buf));
                 }
@@ -449,6 +509,7 @@ fn decode_resp_inner<'a, R: AsyncBufReadExt + Unpin + Send>(
                             "RESP3 verbatim string shorter than 4 bytes",
                         ));
                     }
+                    budget.consume_bytes(len as usize)?;
                     let buf = read_exact_bulk(reader, len as usize).await?;
                     if buf[3] != b':' {
                         return Err(MessagingError::protocol(
@@ -470,8 +531,8 @@ fn decode_resp_inner<'a, R: AsyncBufReadExt + Unpin + Send>(
                     }
                     let mut entries = Vec::with_capacity(count.min(1024));
                     for _ in 0..count {
-                        let k = decode_resp_inner(reader, depth + 1).await?;
-                        let v = decode_resp_inner(reader, depth + 1).await?;
+                        let k = decode_resp_inner(reader, depth + 1, budget).await?;
+                        let v = decode_resp_inner(reader, depth + 1, budget).await?;
                         entries.push((k, v));
                     }
                     return Ok(RespValue::Map(entries));
@@ -487,7 +548,7 @@ fn decode_resp_inner<'a, R: AsyncBufReadExt + Unpin + Send>(
                     }
                     let mut items = Vec::with_capacity(count.min(1024));
                     for _ in 0..count {
-                        items.push(decode_resp_inner(reader, depth + 1).await?);
+                        items.push(decode_resp_inner(reader, depth + 1, budget).await?);
                     }
                     return Ok(RespValue::Set(items));
                 }
@@ -502,12 +563,12 @@ fn decode_resp_inner<'a, R: AsyncBufReadExt + Unpin + Send>(
                     }
                     let mut items = Vec::with_capacity(count.min(1024));
                     for _ in 0..count {
-                        items.push(decode_resp_inner(reader, depth + 1).await?);
+                        items.push(decode_resp_inner(reader, depth + 1, budget).await?);
                     }
                     return Ok(RespValue::Push(items));
                 }
                 b'|' => {
-                    // RESP3 inline attributes precede the actual reply value; skip them cleanly.
+                    budget.consume_attr()?;
                     let count = parse_signed_len(rest)?;
                     if count < 0 {
                         return Err(MessagingError::protocol("negative RESP3 attribute count"));
@@ -519,8 +580,8 @@ fn decode_resp_inner<'a, R: AsyncBufReadExt + Unpin + Send>(
                         ));
                     }
                     for _ in 0..count {
-                        let _ = decode_resp_inner(reader, depth + 1).await?;
-                        let _ = decode_resp_inner(reader, depth + 1).await?;
+                        let _ = decode_resp_inner(reader, depth + 1, budget).await?;
+                        let _ = decode_resp_inner(reader, depth + 1, budget).await?;
                     }
                 }
                 _ => return Err(MessagingError::protocol("unknown RESP type prefix")),
@@ -562,7 +623,7 @@ impl RedisConn {
         commands: &[Vec<Vec<u8>>],
         deadline: Instant,
     ) -> Result<Vec<RespValue>, MessagingError> {
-        let mut buf = Vec::new();
+        let mut buf = Zeroizing::new(Vec::new());
         for cmd in commands {
             let slices: Vec<&[u8]> = cmd.iter().map(Vec::as_slice).collect();
             encode_command(&slices, &mut buf)?;
@@ -578,7 +639,13 @@ impl RedisConn {
                 .map_err(|_| MessagingError::io("Redis pipeline flush failed"))?;
             let mut replies = Vec::with_capacity(commands.len().min(1024));
             for _ in 0..commands.len() {
-                replies.push(decode_resp_value(&mut self.reader).await?);
+                let v = decode_resp_value(&mut self.reader).await?;
+                if matches!(v, RespValue::Push(_)) {
+                    return Err(MessagingError::protocol(
+                        "unexpected RESP3 push frame on command pipeline",
+                    ));
+                }
+                replies.push(v);
             }
             Ok(replies)
         })
@@ -692,6 +759,31 @@ struct RedisPoolInner {
     closed: AtomicBool,
 }
 
+fn is_stateful_command(cmd: &[u8]) -> bool {
+    let upper = cmd.to_ascii_uppercase();
+    matches!(
+        upper.as_slice(),
+        b"MULTI"
+            | b"EXEC"
+            | b"DISCARD"
+            | b"WATCH"
+            | b"UNWATCH"
+            | b"SELECT"
+            | b"QUIT"
+            | b"SUBSCRIBE"
+            | b"PSUBSCRIBE"
+            | b"SSUBSCRIBE"
+            | b"UNSUBSCRIBE"
+            | b"PUNSUBSCRIBE"
+            | b"SUNSUBSCRIBE"
+            | b"MONITOR"
+            | b"AUTH"
+            | b"HELLO"
+            | b"CLIENT"
+            | b"RESET"
+    )
+}
+
 impl RedisClient {
     /// Connects to Redis, validates handshake/authentication, and initializes the pool.
     pub async fn connect(config: RedisConfig) -> Result<Self, MessagingError> {
@@ -722,10 +814,21 @@ impl RedisClient {
         let deadline = Instant::now() + Duration::from_millis(self.inner.config.command_timeout_ms);
         let (mut conn, _permit) = self.acquire(deadline).await?;
         let slices: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
+        let stateful = is_stateful_command(&args[0]);
         let res = conn.send_and_recv(&slices, deadline).await;
         match res {
+            Ok(RespValue::Push(_)) => {
+                drop(conn);
+                Err(MessagingError::protocol(
+                    "unexpected RESP3 push frame on pooled connection",
+                ))
+            }
             Ok(val) => {
-                self.release(conn).await;
+                if !stateful {
+                    self.release(conn).await;
+                } else {
+                    drop(conn);
+                }
                 if let Some(err) = val.into_redacted_error() {
                     return Err(err);
                 }
@@ -863,12 +966,19 @@ impl RedisClient {
                                 let mut buf = Vec::new();
                                 let res = match encode_command(&args, &mut buf) {
                                     Ok(()) => {
-                                        if writer.write_all(&buf).await.is_err()
-                                            || writer.flush().await.is_err()
-                                        {
-                                            Err(MessagingError::io("Redis unsubscribe write failed"))
-                                        } else {
-                                            Ok(())
+                                        let io_res = tokio::time::timeout(
+                                            Duration::from_secs(2),
+                                            async {
+                                                writer.write_all(&buf).await?;
+                                                writer.flush().await
+                                            },
+                                        )
+                                        .await;
+                                        match io_res {
+                                            Ok(Ok(())) => Ok(()),
+                                            _ => Err(MessagingError::io(
+                                                "Redis unsubscribe write failed",
+                                            )),
                                         }
                                     }
                                     Err(e) => Err(e),
@@ -899,7 +1009,7 @@ impl RedisClient {
                 }
             }
             closed_task.store(true, Ordering::Release);
-            let _ = writer.shutdown().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), writer.shutdown()).await;
         });
 
         Ok(RedisSubscription {
@@ -1075,7 +1185,13 @@ impl RedisSubscription {
         let _ = self.cmd_tx.try_send(SubWriteCmd::Close);
         self.close_notify.notify_waiters();
         if let Some(handle) = self.task.lock().await.take() {
-            let _ = handle.await;
+            let abort_handle = handle.abort_handle();
+            if tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
+            }
         }
     }
 }

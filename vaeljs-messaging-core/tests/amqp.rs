@@ -687,3 +687,249 @@ async fn amqp_heartbeat_timeout_closes_dead_connection() {
     let err = conn.create_channel().await.err().unwrap();
     assert_eq!(err.kind(), MessagingErrorKind::Closed);
 }
+
+async fn amqp_handshake_open(stream: &mut tokio::net::TcpStream) -> u16 {
+    let mut proto = [0u8; 8];
+    stream.read_exact(&mut proto).await.unwrap();
+    assert_eq!(proto, AMQP_PROTOCOL_HEADER);
+    let mut start = method_payload(10, 10, &[0, 9]);
+    encode_field_table(&[], &mut start).unwrap();
+    let mech = b"PLAIN";
+    start.extend_from_slice(&(mech.len() as u32).to_be_bytes());
+    start.extend_from_slice(mech);
+    let loc = b"en_US";
+    start.extend_from_slice(&(loc.len() as u32).to_be_bytes());
+    start.extend_from_slice(loc);
+    write_frame(
+        stream,
+        &AmqpFrame {
+            frame_type: FRAME_METHOD,
+            channel: 0,
+            payload: start,
+        },
+    )
+    .await;
+    let _ = AmqpFrame::read_from(stream, 131_072).await.unwrap(); // StartOk
+    let mut tune = method_payload(10, 30, &[]);
+    tune.extend_from_slice(&16u16.to_be_bytes());
+    tune.extend_from_slice(&131_072u32.to_be_bytes());
+    tune.extend_from_slice(&0u16.to_be_bytes());
+    write_frame(
+        stream,
+        &AmqpFrame {
+            frame_type: FRAME_METHOD,
+            channel: 0,
+            payload: tune,
+        },
+    )
+    .await;
+    let _ = AmqpFrame::read_from(stream, 131_072).await.unwrap(); // TuneOk
+    let _ = AmqpFrame::read_from(stream, 131_072).await.unwrap(); // Connection.Open
+    write_frame(
+        stream,
+        &AmqpFrame {
+            frame_type: FRAME_METHOD,
+            channel: 0,
+            payload: method_payload(10, 41, &[0]),
+        },
+    )
+    .await;
+    let ch_open = AmqpFrame::read_from(stream, 131_072).await.unwrap();
+    let ch = ch_open.channel;
+    write_frame(
+        stream,
+        &AmqpFrame {
+            frame_type: FRAME_METHOD,
+            channel: ch,
+            payload: method_payload(20, 11, &[0, 0, 0, 0]),
+        },
+    )
+    .await;
+    ch
+}
+
+#[tokio::test]
+async fn amqp_basic_return_and_early_consume_delivery_do_not_desync() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let ch = amqp_handshake_open(&mut stream).await;
+
+        // 1) Read Basic.Publish + Header + Body, send Basic.Return + Header + Body back!
+        let _pub_m = AmqpFrame::read_from(&mut stream, 131_072).await.unwrap();
+        let _pub_h = AmqpFrame::read_from(&mut stream, 131_072).await.unwrap();
+        let _pub_b = AmqpFrame::read_from(&mut stream, 131_072).await.unwrap();
+
+        let mut ret = method_payload(60, 50, &312u16.to_be_bytes());
+        push_shortstr(&mut ret, "NO_ROUTE");
+        push_shortstr(&mut ret, "amq.direct");
+        push_shortstr(&mut ret, "unroutable");
+        write_frame(
+            &mut stream,
+            &AmqpFrame {
+                frame_type: FRAME_METHOD,
+                channel: ch,
+                payload: ret,
+            },
+        )
+        .await;
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(&60u16.to_be_bytes());
+        hdr.extend_from_slice(&0u16.to_be_bytes());
+        hdr.extend_from_slice(&3u64.to_be_bytes());
+        hdr.extend_from_slice(&0u16.to_be_bytes());
+        write_frame(
+            &mut stream,
+            &AmqpFrame {
+                frame_type: FRAME_HEADER,
+                channel: ch,
+                payload: hdr,
+            },
+        )
+        .await;
+        write_frame(
+            &mut stream,
+            &AmqpFrame {
+                frame_type: FRAME_BODY,
+                channel: ch,
+                payload: b"ret".to_vec(),
+            },
+        )
+        .await;
+
+        // 2) Next RPC (Basic.Consume) must receive ConsumeOk AND an immediate Basic.Deliver
+        // in the same burst — early delivery must NOT be dropped!
+        let consume_f = AmqpFrame::read_from(&mut stream, 131_072).await.unwrap();
+        let mut pos = 6; // class+method+reserved u16
+        let _q = read_shortstr(&consume_f.payload, &mut pos);
+        let client_tag = read_shortstr(&consume_f.payload, &mut pos);
+
+        let mut ok_p = method_payload(60, 21, &[]);
+        push_shortstr(&mut ok_p, &client_tag);
+        let mut deliv_p = method_payload(60, 60, &[]);
+        push_shortstr(&mut deliv_p, &client_tag);
+        deliv_p.extend_from_slice(&1u64.to_be_bytes());
+        deliv_p.push(0);
+        push_shortstr(&mut deliv_p, "ev");
+        push_shortstr(&mut deliv_p, "rk");
+        let mut dhdr = Vec::new();
+        dhdr.extend_from_slice(&60u16.to_be_bytes());
+        dhdr.extend_from_slice(&0u16.to_be_bytes());
+        dhdr.extend_from_slice(&5u64.to_be_bytes());
+        dhdr.extend_from_slice(&0u16.to_be_bytes());
+
+        // Write ConsumeOk + Deliver + Header + Body back-to-back.
+        for f in [
+            AmqpFrame {
+                frame_type: FRAME_METHOD,
+                channel: ch,
+                payload: ok_p,
+            },
+            AmqpFrame {
+                frame_type: FRAME_METHOD,
+                channel: ch,
+                payload: deliv_p,
+            },
+            AmqpFrame {
+                frame_type: FRAME_HEADER,
+                channel: ch,
+                payload: dhdr,
+            },
+            AmqpFrame {
+                frame_type: FRAME_BODY,
+                channel: ch,
+                payload: b"early".to_vec(),
+            },
+        ] {
+            write_frame(&mut stream, &f).await;
+        }
+    });
+
+    let cfg = AmqpConfig {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        password: Zeroizing::new("pw".to_owned()),
+        ..Default::default()
+    };
+    let conn = AmqpConnection::connect(cfg).await.unwrap();
+    let ch = conn.create_channel().await.unwrap();
+    ch.publish(
+        "amq.direct",
+        "unroutable",
+        b"ret",
+        true,
+        false,
+        BasicProperties::default(),
+    )
+    .await
+    .unwrap();
+    // Yield briefly so Basic.Return arrives before Consume.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let (_tag, consumer) = ch.consume("q", ConsumeOptions::default()).await.unwrap();
+    let got = consumer.next().await.unwrap();
+    assert_eq!(got.content, b"early");
+}
+
+#[tokio::test]
+async fn amqp_rpc_timeout_poisons_channel_against_stale_replies() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let ch = amqp_handshake_open(&mut stream).await;
+        // Read first Queue.Declare, wait 250ms (past client 100ms timeout), then reply!
+        let _q1 = AmqpFrame::read_from(&mut stream, 131_072).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let mut ok1 = method_payload(50, 11, &[]);
+        push_shortstr(&mut ok1, "stale-q1");
+        ok1.extend_from_slice(&0u32.to_be_bytes());
+        ok1.extend_from_slice(&0u32.to_be_bytes());
+        let _ = AmqpFrame {
+            frame_type: FRAME_METHOD,
+            channel: ch,
+            payload: ok1,
+        }
+        .encode(&mut Vec::new());
+        let mut buf = Vec::new();
+        AmqpFrame {
+            frame_type: FRAME_METHOD,
+            channel: ch,
+            payload: {
+                let mut p = method_payload(50, 11, &[]);
+                push_shortstr(&mut p, "stale-q1");
+                p.extend_from_slice(&0u32.to_be_bytes());
+                p.extend_from_slice(&0u32.to_be_bytes());
+                p
+            },
+        }
+        .encode(&mut buf)
+        .unwrap();
+        let _ = stream.write_all(&buf).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    });
+
+    let cfg = AmqpConfig {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        password: Zeroizing::new("pw".to_owned()),
+        command_timeout_ms: 100,
+        ..Default::default()
+    };
+    let conn = AmqpConnection::connect(cfg).await.unwrap();
+    let ch = conn.create_channel().await.unwrap();
+    let err1 = ch
+        .declare_queue("q1", QueueDeclareOptions::default())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err1.kind(), MessagingErrorKind::Timeout);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // Poisoned channel must fail closed instead of returning stale-q1!
+    let err2 = ch
+        .declare_queue("q2", QueueDeclareOptions::default())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err2.kind(), MessagingErrorKind::Closed);
+}

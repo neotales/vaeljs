@@ -52,6 +52,7 @@ use vaeljs_messaging_core::amqp::{
 };
 
 const MAX_SAFE_INTEGER_I64: i64 = 9_007_199_254_740_991;
+#[allow(dead_code)]
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 
 #[allow(dead_code)]
@@ -69,11 +70,17 @@ const MAX_OPEN_AMQP_CHANNELS: usize = 256;
 
 #[derive(Default)]
 struct MessagingCounts {
+    #[cfg(feature = "vael-redis")]
     redis_clients: AtomicUsize,
+    #[cfg(feature = "vael-redis")]
     redis_subs: AtomicUsize,
+    #[cfg(feature = "vael-nats")]
     nats_clients: AtomicUsize,
+    #[cfg(feature = "vael-nats")]
     nats_subs: AtomicUsize,
+    #[cfg(feature = "vael-amqp")]
     amqp_conns: AtomicUsize,
+    #[cfg(feature = "vael-amqp")]
     amqp_channels: AtomicUsize,
 }
 
@@ -262,6 +269,25 @@ fn required_string(
         return Err(BindingFailure::Type(msg));
     };
     copy_v8_string(scope, s, max)
+}
+
+#[cfg(any(feature = "vael-nats", feature = "vael-amqp"))]
+struct BoundedString<const MAX: usize>(Result<String, BindingFailure>);
+
+#[cfg(any(feature = "vael-nats", feature = "vael-amqp"))]
+impl<'a, const MAX: usize> FromV8<'a> for BoundedString<MAX> {
+    type Error = JsErrorBox;
+    fn from_v8<'i>(
+        scope: &mut v8::PinScope<'a, 'i>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(required_string(
+            scope,
+            value,
+            MAX,
+            "argument must be a string",
+        )))
+    }
 }
 
 fn optional_string(
@@ -1798,6 +1824,7 @@ pub(crate) const REDIS_IMPL_SOURCE: &str = r#"const redis = (() => {
                     }
                 } finally {
                     subClosed = true;
+                    activeSubs.delete(closeSub);
                     await ops.op_vael_redis_sub_close(subRid);
                 }
             })();
@@ -1995,9 +2022,16 @@ mod nats_ops {
     ) -> Result<Vec<(String, String)>, BindingFailure> {
         let mut out = Vec::new();
         parse_plain_object(scope, value, |s, k, v| {
+            const MAX_NATS_HEADERS: usize = 256;
             if v.is_array() {
                 let arr = v8::Local::<v8::Array>::try_from(v)
                     .map_err(|_| BindingFailure::Type("header array invalid"))?;
+                let len = arr.length() as usize;
+                if len > MAX_NATS_HEADERS || out.len().saturating_add(len) > MAX_NATS_HEADERS {
+                    return Err(BindingFailure::Range(
+                        "NATS headers exceed maximum of 256 entries",
+                    ));
+                }
                 for i in 0..arr.length() {
                     let elem = arr
                         .get_index(s, i)
@@ -2007,6 +2041,11 @@ mod nats_ops {
                     out.push((k.to_owned(), str_val));
                 }
             } else {
+                if out.len() >= MAX_NATS_HEADERS {
+                    return Err(BindingFailure::Range(
+                        "NATS headers exceed maximum of 256 entries",
+                    ));
+                }
                 let str_val = required_string(s, v, 16 * 1024, "header value must be a string")?;
                 out.push((k.to_owned(), str_val));
             }
@@ -2689,11 +2728,15 @@ mod nats_ops {
     async fn op_vael_nats_js_stream_info(
         state: Rc<RefCell<OpState>>,
         #[smi] rid: ResourceId,
-        #[string] stream: String,
+        #[scoped] stream: BoundedString<4096>,
     ) -> NatsOpOutcome {
         if let Err(e) = ensure_tokio_runtime("VAEL_NATS") {
             return NatsOpOutcome::Err(e);
         }
+        let stream = match stream.0 {
+            Ok(s) => s,
+            Err(e) => return NatsOpOutcome::Err(e),
+        };
         let client = match get_nats_client(&state, rid) {
             Ok(c) => c,
             Err(e) => return NatsOpOutcome::Err(e),
@@ -2731,11 +2774,15 @@ mod nats_ops {
     async fn op_vael_nats_js_delete_stream(
         state: Rc<RefCell<OpState>>,
         #[smi] rid: ResourceId,
-        #[string] stream: String,
+        #[scoped] stream: BoundedString<4096>,
     ) -> NatsOpOutcome {
         if let Err(e) = ensure_tokio_runtime("VAEL_NATS") {
             return NatsOpOutcome::Err(e);
         }
+        let stream = match stream.0 {
+            Ok(s) => s,
+            Err(e) => return NatsOpOutcome::Err(e),
+        };
         let client = match get_nats_client(&state, rid) {
             Ok(c) => c,
             Err(e) => return NatsOpOutcome::Err(e),
@@ -2750,12 +2797,16 @@ mod nats_ops {
     async fn op_vael_nats_js_create_consumer(
         state: Rc<RefCell<OpState>>,
         #[smi] rid: ResourceId,
-        #[string] stream: String,
+        #[scoped] stream: BoundedString<4096>,
         #[scoped] config: NatsJsonInput,
     ) -> NatsOpOutcome {
         if let Err(e) = ensure_tokio_runtime("VAEL_NATS") {
             return NatsOpOutcome::Err(e);
         }
+        let stream = match stream.0 {
+            Ok(s) => s,
+            Err(e) => return NatsOpOutcome::Err(e),
+        };
         let cfg = match config.0 {
             Ok(c) => c,
             Err(e) => return NatsOpOutcome::Err(e),
@@ -2926,6 +2977,7 @@ pub(crate) const NATS_IMPL_SOURCE: &str = r#"const nats = (() => {
         if (!res || !res.ok) unwrap(res);
         const rid = res.id;
         let closed = false;
+        const activeSubs = new Set();
         function ensureOpen() {
             if (closed) throw new NatsError("VAEL_NATS_CLOSED", "NATS connection is closed");
         }
@@ -2944,16 +2996,22 @@ pub(crate) const NATS_IMPL_SOURCE: &str = r#"const nats = (() => {
             if (!subRes || !subRes.ok) unwrap(subRes);
             const subRid = subRes.id;
             let unsubbed = false;
-            async function next() {
-                if (unsubbed || closed) return null;
-                const raw = unwrap(await ops.op_vael_nats_sub_next(subRid));
-                return decorateMsg(raw, rid);
-            }
             async function unsubscribe() {
                 if (unsubbed) return;
                 unsubbed = true;
+                activeSubs.delete(unsubscribe);
                 await ops.op_vael_nats_sub_unsubscribe(subRid);
             }
+            async function next() {
+                if (unsubbed || closed) return null;
+                const raw = unwrap(await ops.op_vael_nats_sub_next(subRid));
+                if (raw === null) {
+                    await unsubscribe();
+                    return null;
+                }
+                return decorateMsg(raw, rid);
+            }
+            activeSubs.add(unsubscribe);
             const subObj = { next, unsubscribe };
             if (asyncIteratorSym !== null) {
                 defineProperty(subObj, asyncIteratorSym, {
@@ -3016,6 +3074,9 @@ pub(crate) const NATS_IMPL_SOURCE: &str = r#"const nats = (() => {
         async function close() {
             if (closed) return;
             closed = true;
+            const subs = Array.from(activeSubs);
+            activeSubs.clear();
+            await Promise.allSettled(subs.map((fn) => fn()));
             await ops.op_vael_nats_close(rid);
         }
         return attachDispose({
@@ -3204,16 +3265,25 @@ mod amqp_ops {
         Ok(cfg)
     }
 
+    const MAX_AMQP_FIELD_ELEMENTS: usize = 4096;
+
     fn v8_to_amqp_field(
         scope: &v8::PinScope<'_, '_>,
         val: v8::Local<'_, v8::Value>,
         depth: usize,
+        budget: &mut usize,
     ) -> Result<AmqpFieldValue, BindingFailure> {
         if depth >= MAX_FIELD_TABLE_DEPTH {
             return Err(BindingFailure::Range(
                 "AMQP field table exceeds maximum depth of 16",
             ));
         }
+        if *budget == 0 {
+            return Err(BindingFailure::Range(
+                "AMQP field table exceeds maximum element budget",
+            ));
+        }
+        *budget -= 1;
         if val.is_null() || val.is_undefined() {
             return Ok(AmqpFieldValue::Void);
         }
@@ -3248,18 +3318,24 @@ mod amqp_ops {
         if val.is_array() {
             let arr = v8::Local::<v8::Array>::try_from(val)
                 .map_err(|_| BindingFailure::Type("expected array"))?;
-            let mut items = Vec::with_capacity((arr.length() as usize).min(128));
+            let len = arr.length() as usize;
+            if len > MAX_AMQP_FIELD_ELEMENTS || len > *budget {
+                return Err(BindingFailure::Range(
+                    "AMQP field array exceeds maximum element budget",
+                ));
+            }
+            let mut items = Vec::with_capacity(len.min(128));
             for i in 0..arr.length() {
                 let elem = arr
                     .get_index(scope, i)
                     .ok_or(BindingFailure::Type("array element missing"))?;
-                items.push(v8_to_amqp_field(scope, elem, depth + 1)?);
+                items.push(v8_to_amqp_field(scope, elem, depth + 1, budget)?);
             }
             return Ok(AmqpFieldValue::Array(items));
         }
         let mut entries = Vec::new();
         parse_plain_object(scope, val, |s, k, v| {
-            entries.push((k.to_owned(), v8_to_amqp_field(s, v, depth + 1)?));
+            entries.push((k.to_owned(), v8_to_amqp_field(s, v, depth + 1, budget)?));
             Ok(())
         })?;
         Ok(AmqpFieldValue::Table(entries))
@@ -3270,13 +3346,14 @@ mod amqp_ops {
         val: v8::Local<'_, v8::Value>,
     ) -> Result<Vec<(String, AmqpFieldValue)>, BindingFailure> {
         let mut entries = Vec::new();
+        let mut budget = MAX_AMQP_FIELD_ELEMENTS;
         parse_plain_object(scope, val, |s, k, v| {
             if k.len() > 255 {
                 return Err(BindingFailure::Range(
                     "AMQP field table key exceeds 255 bytes",
                 ));
             }
-            entries.push((k.to_owned(), v8_to_amqp_field(s, v, 1)?));
+            entries.push((k.to_owned(), v8_to_amqp_field(s, v, 1, &mut budget)?));
             Ok(())
         })?;
         Ok(entries)
@@ -4507,11 +4584,15 @@ mod amqp_ops {
     async fn op_vael_amqp_cancel(
         state: Rc<RefCell<OpState>>,
         #[smi] ch_rid: ResourceId,
-        #[string] consumer_tag: String,
+        #[scoped] consumer_tag: BoundedString<255>,
     ) -> AmqpOpOutcome {
         if let Err(e) = ensure_tokio_runtime("VAEL_AMQP") {
             return AmqpOpOutcome::Err(e);
         }
+        let consumer_tag = match consumer_tag.0 {
+            Ok(s) => s,
+            Err(e) => return AmqpOpOutcome::Err(e),
+        };
         let ch = match get_amqp_channel(&state, ch_rid) {
             Ok(c) => c,
             Err(e) => return AmqpOpOutcome::Err(e),

@@ -73,17 +73,19 @@
         }
 
         function checkServerIdentityFn(hostname, cert) {
-            if (typeof hostname !== "string" || !cert || typeof cert !== "object") {
+            if (typeof hostname !== "string" || hostname.includes("\0") || !cert || typeof cert !== "object") {
                 return makeNodeError(makeError, "ERR_TLS_CERT_ALTNAME_INVALID", "Invalid certificate or hostname");
             }
             const isIpAddr = netMod.isIP(hostname) !== 0;
             const dnsNames = [];
             const ipAddrs = [];
+            const hasSan = typeof cert.subjectaltname === "string" && cert.subjectaltname.length > 0;
 
-            if (typeof cert.subjectaltname === "string" && cert.subjectaltname.length > 0) {
+            if (hasSan) {
                 const parts = cert.subjectaltname.split(",");
                 for (let i = 0; i < parts.length; i++) {
                     const entry = parts[i].trim();
+                    if (entry.includes("\0")) continue;
                     if (entry.startsWith("DNS:")) {
                         dnsNames.push(entry.slice(4).trim());
                     } else if (entry.startsWith("IP Address:")) {
@@ -107,11 +109,11 @@
                 return err;
             }
 
-            if (dnsNames.length > 0 || ipAddrs.length > 0) {
+            if (hasSan) {
                 for (let i = 0; i < dnsNames.length; i++) {
                     if (matchRfc6125Hostname(dnsNames[i], hostname)) return undefined;
                 }
-            } else if (cert.subject && typeof cert.subject.CN === "string") {
+            } else if (cert.subject && typeof cert.subject.CN === "string" && !cert.subject.CN.includes("\0")) {
                 if (matchRfc6125Hostname(cert.subject.CN, hostname)) return undefined;
             }
 
@@ -196,16 +198,18 @@
             _connectTls(hostName, port, options, cb) {
                 if (cb) this.once("secureConnect", cb);
                 this.connecting = true;
+                const servernameOpt = ownOpt(options, "servername");
+                const checkFn = ownOpt(options, "checkServerIdentity");
                 const tlsOpts = {
-                    servername: options.servername ?? (netMod.isIP(hostName) === 0 ? hostName : undefined),
-                    rejectUnauthorized: options.rejectUnauthorized !== false,
-                    ca: options.ca,
-                    cert: options.cert,
-                    key: options.key,
-                    ALPNProtocols: options.ALPNProtocols,
-                    minVersion: options.minVersion,
-                    maxVersion: options.maxVersion,
-                    ciphers: options.ciphers,
+                    servername: servernameOpt ?? (netMod.isIP(hostName) === 0 ? hostName : undefined),
+                    rejectUnauthorized: ownOpt(options, "rejectUnauthorized") !== false,
+                    ca: ownOpt(options, "ca"),
+                    cert: ownOpt(options, "cert"),
+                    key: ownOpt(options, "key"),
+                    ALPNProtocols: ownOpt(options, "ALPNProtocols"),
+                    minVersion: ownOpt(options, "minVersion"),
+                    maxVersion: ownOpt(options, "maxVersion"),
+                    ciphers: ownOpt(options, "ciphers"),
                 };
                 const promise = this._baseSocket && this._baseSocket._socketId !== null && typeof host.tlsUpgrade === "function"
                     ? host.tlsUpgrade(this._baseSocket._socketId, tlsOpts)
@@ -221,8 +225,8 @@
                         this.connecting = false;
                         this.authorized = true;
                         this._refreshMetadata();
-                        if (typeof options.checkServerIdentity === "function" && tlsOpts.servername) {
-                            const err = options.checkServerIdentity(tlsOpts.servername, this.getPeerCertificate(true));
+                        if (typeof checkFn === "function" && tlsOpts.servername) {
+                            const err = checkFn(tlsOpts.servername, this.getPeerCertificate(true));
                             if (err) {
                                 this.authorized = false;
                                 this.authorizationError = err.code || err.message;
@@ -450,6 +454,13 @@
                             return;
                         }
                         const sock = new TLSSocket({ _tlsId: tlsId });
+                        if (ownOpt(this._options, "requestCert")) {
+                            const peer = sock.getPeerCertificate();
+                            if (!peer || !peer.fingerprint256) {
+                                sock.authorized = false;
+                                sock.authorizationError = "UNABLE_TO_VERIFY_LEAF_SIGNATURE";
+                            }
+                        }
                         this._connections.add(sock);
                         sock.once("close", () => {
                             this._connections.delete(sock);

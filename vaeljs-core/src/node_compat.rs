@@ -3795,6 +3795,8 @@ fn build_v8_node_bootstrap() -> String {
         Function.prototype.call,
         Object.getOwnPropertyDescriptor(DataView.prototype, "buffer").get,
     );
+    const weakMapGet = fnCallBind(Function.prototype.call, WeakMap.prototype.get);
+    const weakMapSet = fnCallBind(Function.prototype.call, WeakMap.prototype.set);
     const getBackingBuffer = (v) => {{
         try {{ return getTaBuffer(v); }} catch {{}}
         try {{ return getDvBuffer(v); }} catch {{}}
@@ -4252,8 +4254,8 @@ fn build_v8_node_bootstrap() -> String {
         dnsLookup: ops.op_node_dns_lookup,
         dnsLookupService: ops.op_node_dns_lookup_service,
         dnsGetServers: ops.op_node_dns_get_servers,
-        dnsUdpQuery: async (hostname, rrtype, servers) => {{
-            const rows = await ops.op_node_dns_udp_query(hostname, rrtype, servers);
+        dnsUdpQuery: async (hostname, rrtype, servers, localAddrs) => {{
+            const rows = await ops.op_node_dns_udp_query(hostname, rrtype, servers, localAddrs);
             return Array.isArray(rows)
                 ? rows.map((r) => (r && typeof r === "object" && !Array.isArray(r) ? {{ ...r }} : r))
                 : rows;
@@ -4263,10 +4265,10 @@ fn build_v8_node_bootstrap() -> String {
             let asyncContextTop = null;
             Deno.core.setPromiseHooks(
                 (promise) => {{
-                    promiseStates.set(promise, hooks.capture());
+                    weakMapSet(promiseStates, promise, hooks.capture());
                 }},
                 (promise) => {{
-                    const state = promiseStates.get(promise);
+                    const state = weakMapGet(promiseStates, promise);
                     asyncContextTop = {{
                         __proto__: null,
                         prev: asyncContextTop,

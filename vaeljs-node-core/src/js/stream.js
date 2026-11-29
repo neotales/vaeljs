@@ -124,6 +124,7 @@
             flowing: null,
             reading: false,
             paused: false,
+            resumed: false,
             destroyed: false,
             closed: false,
             errored: null,
@@ -153,13 +154,15 @@
 
     function drainReadable(stream, rs) {
         if (rs.destroyed || rs.endEmitted) return;
-        while (rs.flowing === true && rs.buffer.length > 0 && stream.listenerCount("data") > 0) {
+        while (rs.flowing === true && rs.buffer.length > 0 && (stream.listenerCount("data") > 0 || rs.resumed)) {
             const chunk = rs.buffer.shift();
             if (chunk === null) {
                 emitReadableEnd(stream, rs);
                 return;
             }
-            stream.emit("data", chunk);
+            if (stream.listenerCount("data") > 0) {
+                stream.emit("data", chunk);
+            }
         }
         if (rs.flowing === true && rs.ended && rs.buffer.length === 0 && !rs.endEmitted) {
             emitReadableEnd(stream, rs);
@@ -250,8 +253,10 @@
                     item = item.toString(rs.encoding);
                 }
             }
-            if (rs.flowing === true && rs.buffer.length === 0 && this.listenerCount("data") > 0) {
-                this.emit("data", item);
+            if (rs.flowing === true && rs.buffer.length === 0 && (this.listenerCount("data") > 0 || rs.resumed)) {
+                if (this.listenerCount("data") > 0) {
+                    this.emit("data", item);
+                }
                 const canMore = this.readableLength < rs.highWaterMark;
                 if (canMore && rs.flowing === true && !rs.reading && !rs.ended && !rs.destroyed && !rs.pullScheduled) {
                     rs.pullScheduled = true;
@@ -319,6 +324,7 @@
 
         pause() {
             const rs = this[kReadableState];
+            rs.resumed = false;
             if (rs.flowing !== false) {
                 rs.flowing = false;
                 rs.paused = true;
@@ -327,12 +333,13 @@
             return this;
         }
 
-        resume() {
+        _startFlowing(fromResume) {
             const rs = this[kReadableState];
+            if (fromResume) rs.resumed = true;
             if (rs.flowing !== true) {
                 rs.flowing = true;
                 rs.paused = false;
-                this.emit("resume");
+                if (fromResume) this.emit("resume");
                 scheduleMicrotask(() => {
                     drainReadable(this, rs);
                     if (!rs.ended && !rs.destroyed) {
@@ -340,11 +347,15 @@
                         drainReadable(this, rs);
                     }
                 });
-            } else if (rs.buffer.length > 0 && this.listenerCount("data") > 0) {
+            } else if (rs.buffer.length > 0 && (this.listenerCount("data") > 0 || rs.resumed)) {
                 scheduleMicrotask(() => {
                     drainReadable(this, rs);
                 });
             }
+        }
+
+        resume() {
+            this._startFlowing(true);
             return this;
         }
 
@@ -356,7 +367,7 @@
         on(eventName, listener) {
             super.on(eventName, listener);
             if (eventName === "data") {
-                this.resume();
+                this._startFlowing(false);
             } else if (eventName === "readable") {
                 const rs = this[kReadableState];
                 if (rs.flowing === null) rs.flowing = false;

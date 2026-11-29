@@ -12,6 +12,29 @@
                 this._tlsOptions = options && typeof options === "object" ? options : {};
             }
 
+            getName(options = {}) {
+                const base = super.getName(options);
+                const opts = options && typeof options === "object" ? options : {};
+                const mergedReject = ownOpt(opts, "rejectUnauthorized") !== undefined
+                    ? ownOpt(opts, "rejectUnauthorized") !== false
+                    : ownOpt(this._tlsOptions, "rejectUnauthorized") !== false;
+                const servername = ownOpt(opts, "servername") ?? ownOpt(this._tlsOptions, "servername") ?? "";
+                const pemMarker = (v) => {
+                    if (!v) return "";
+                    if (arrayIsArray(v)) return v.map(pemMarker).join(",");
+                    if (typeof v === "string") return `s:${v.length}:${v.slice(0, 24)}:${v.slice(-24)}`;
+                    if (v instanceof makeUint8Array || ArrayBuffer.isView(v)) {
+                        return `b:${v.byteLength}:${host.bufferEncode(toBytes(v), "base64").slice(0, 24)}`;
+                    }
+                    return String(v);
+                };
+                const caKey = pemMarker(ownOpt(opts, "ca") ?? ownOpt(this._tlsOptions, "ca"));
+                const certKey = pemMarker(ownOpt(opts, "cert") ?? ownOpt(this._tlsOptions, "cert"));
+                const minV = ownOpt(opts, "minVersion") ?? ownOpt(this._tlsOptions, "minVersion") ?? "";
+                const maxV = ownOpt(opts, "maxVersion") ?? ownOpt(this._tlsOptions, "maxVersion") ?? "";
+                return `${base}:tls:${servername}:${mergedReject ? "1" : "0"}:${minV}:${maxV}:${caKey}:${certKey}`;
+            }
+
             createConnection(options, cb) {
                 const merged = {
                     ...this._tlsOptions,

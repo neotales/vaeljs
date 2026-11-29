@@ -160,8 +160,17 @@
                 return `${ip.split(".").reverse().join(".")}.in-addr.arpa`;
             }
             if (ver === 6) {
+                // Convert trailing dotted IPv4 segment (e.g. ::ffff:1.2.3.4) to two 16-bit hex groups.
+                let normalized = ip;
+                const lastColon = ip.lastIndexOf(":");
+                if (lastColon !== -1 && ip.slice(lastColon + 1).includes(".")) {
+                    const octets = ip.slice(lastColon + 1).split(".").map(Number);
+                    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+                    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+                    normalized = `${ip.slice(0, lastColon)}:${hi}:${lo}`;
+                }
                 // Expand compressed IPv6 to 32 nibbles.
-                const parts = ip.split("::");
+                const parts = normalized.split("::");
                 const left = parts[0] ? parts[0].split(":") : [];
                 const right = parts.length > 1 && parts[1] ? parts[1].split(":") : [];
                 const fill = 8 - (left.length + right.length);
@@ -189,8 +198,14 @@
             }
 
             setLocalAddress(ipv4, ipv6) {
-                this._localIpv4 = ipv4;
-                this._localIpv6 = ipv6;
+                if (ipv4 !== undefined && ipv4 !== "" && netMod.isIP(ipv4) !== 4) {
+                    throw makeNodeError(makeTypeError, "ERR_INVALID_IP_ADDRESS", `Invalid IPv4 local address: ${ipv4}`);
+                }
+                if (ipv6 !== undefined && ipv6 !== "" && netMod.isIP(ipv6) !== 6) {
+                    throw makeNodeError(makeTypeError, "ERR_INVALID_IP_ADDRESS", `Invalid IPv6 local address: ${ipv6}`);
+                }
+                this._localIpv4 = ipv4 || undefined;
+                this._localIpv6 = ipv6 || undefined;
             }
 
             cancel() {
@@ -203,7 +218,10 @@
                     throw makeNodeError(makeError, "ECANCELLED", "DNS query cancelled");
                 }
                 const servers = this._servers ?? defaultServers;
-                return host.dnsUdpQuery(name, rrtype, servers);
+                const localAddrs = (this._localIpv4 !== undefined || this._localIpv6 !== undefined)
+                    ? { localIpv4: this._localIpv4, localIpv6: this._localIpv6 }
+                    : undefined;
+                return host.dnsUdpQuery(name, rrtype, servers, localAddrs);
             }
 
             resolve4(hostname, options) {

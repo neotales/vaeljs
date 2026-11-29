@@ -999,6 +999,7 @@ struct AmqpShared {
     channels: Mutex<HashMap<u16, ChannelState>>,
     conn_close_ack: Mutex<Option<oneshot::Sender<()>>>,
     next_channel: Mutex<u16>,
+    next_ctag: std::sync::atomic::AtomicU64,
     channel_max: u16,
     frame_max: u32,
     closed: AtomicBool,
@@ -1249,6 +1250,7 @@ impl AmqpConnection {
             channels: Mutex::new(HashMap::new()),
             conn_close_ack: Mutex::new(None),
             next_channel: Mutex::new(1),
+            next_ctag: std::sync::atomic::AtomicU64::new(1),
             channel_max,
             frame_max,
             closed: AtomicBool::new(false),
@@ -1553,6 +1555,26 @@ async fn handle_incoming_frame(
                     ch.consumers.remove(&tag);
                     complete_rpc(ch, Ok(RpcReply::BasicCancelOk(tag)));
                 }
+                (60, 50) => {
+                    if ch.pending_content.is_some() {
+                        return Err(MessagingError::protocol(
+                            "unexpected Basic.Return while previous content incomplete",
+                        ));
+                    }
+                    let _reply_code = c.read_u16()?;
+                    let _reply_text = c.read_shortstr()?;
+                    let exchange = c.read_shortstr()?;
+                    let routing_key = c.read_shortstr()?;
+                    ch.pending_content = Some(PendingContent::AwaitingHeader {
+                        is_get: false,
+                        consumer_tag: None,
+                        delivery_tag: 0,
+                        redelivered: false,
+                        exchange,
+                        routing_key,
+                        message_count: None,
+                    });
+                }
                 (60, 60) => {
                     if ch.pending_content.is_some() {
                         return Err(MessagingError::protocol(
@@ -1760,6 +1782,55 @@ impl AmqpChannel {
         frame: AmqpFrame,
         extract: impl FnOnce(RpcReply) -> Result<T, MessagingError>,
     ) -> Result<T, MessagingError> {
+        struct RpcPoisonGuard {
+            channel_id: u16,
+            inner: Arc<AmqpConnInner>,
+            closed: Arc<AtomicBool>,
+            armed: bool,
+        }
+        impl Drop for RpcPoisonGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                // Poison the channel synchronously so any subsequent RPC sees it closed immediately,
+                // and clear pending_rpcs / notify broker asynchronously.
+                self.closed.store(true, Ordering::Release);
+                let inner = self.inner.clone();
+                let ch_id = self.channel_id;
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let mut channels = inner.shared.channels.lock().await;
+                        if let Some(mut ch) = channels.remove(&ch_id) {
+                            ch.closed = true;
+                            while let Some(tx) = ch.pending_rpcs.pop_front() {
+                                let _ = tx.send(Err(MessagingError::closed(
+                                    "AMQP channel closed after incomplete RPC",
+                                )));
+                            }
+                            ch.consumers.clear();
+                        }
+                        drop(channels);
+                        let mut p = method_header(20, 40);
+                        p.extend_from_slice(&200u16.to_be_bytes());
+                        if write_shortstr("RPC cancelled", &mut p).is_ok() {
+                            p.extend_from_slice(&0u16.to_be_bytes());
+                            p.extend_from_slice(&0u16.to_be_bytes());
+                            let close_frame = AmqpFrame {
+                                frame_type: FRAME_METHOD,
+                                channel: ch_id,
+                                payload: p,
+                            };
+                            let _ = inner
+                                .writer_tx
+                                .send(WriterReq::Frames(vec![close_frame]))
+                                .await;
+                        }
+                    });
+                }
+            }
+        }
+
         let _guard = self.rpc_lock.lock().await;
         if self.closed.load(Ordering::Acquire) || self.inner.shared.closed.load(Ordering::Acquire) {
             return Err(MessagingError::closed("AMQP channel is closed"));
@@ -1775,6 +1846,12 @@ impl AmqpChannel {
             }
             ch.pending_rpcs.push_back(tx);
         }
+        let mut poison = RpcPoisonGuard {
+            channel_id: self.id,
+            inner: self.inner.clone(),
+            closed: self.closed.clone(),
+            armed: true,
+        };
         if self
             .inner
             .writer_tx
@@ -1789,6 +1866,7 @@ impl AmqpChannel {
             .await
             .map_err(|_| MessagingError::timeout("AMQP RPC timed out"))?
             .map_err(|_| MessagingError::closed("AMQP channel closed during RPC"))??;
+        poison.armed = false;
         extract(reply)
     }
 
@@ -2037,10 +2115,21 @@ impl AmqpChannel {
         queue: &str,
         opts: ConsumeOptions,
     ) -> Result<(String, AmqpConsumer), MessagingError> {
+        let client_tag = if opts.consumer_tag.is_empty() {
+            let n = self
+                .inner
+                .shared
+                .next_ctag
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            format!("vael-ctag-{n}")
+        } else {
+            opts.consumer_tag.clone()
+        };
+
         let mut p = method_header(60, 20);
         p.extend_from_slice(&0u16.to_be_bytes());
         write_shortstr(queue, &mut p)?;
-        write_shortstr(&opts.consumer_tag, &mut p)?;
+        write_shortstr(&client_tag, &mut p)?;
         let bits = u8::from(opts.no_local)
             | (u8::from(opts.no_ack) << 1)
             | (u8::from(opts.exclusive) << 2);
@@ -2048,7 +2137,28 @@ impl AmqpChannel {
         encode_field_table(&opts.arguments, &mut p)?;
 
         let (msg_tx, msg_rx) = mpsc::channel(MAX_DELIVERIES_QUEUE);
-        let tag = self
+        {
+            let mut channels = self.inner.shared.channels.lock().await;
+            let ch = channels
+                .get_mut(&self.id)
+                .ok_or_else(|| MessagingError::closed("AMQP channel closed"))?;
+            if ch.closed {
+                return Err(MessagingError::closed("AMQP channel closed"));
+            }
+            if ch.consumers.len() >= 256 {
+                return Err(MessagingError::limit(
+                    "AMQP channel exceeded maximum of 256 consumers",
+                ));
+            }
+            if ch.consumers.contains_key(&client_tag) {
+                return Err(MessagingError::protocol(
+                    "AMQP consumer tag already active on channel",
+                ));
+            }
+            ch.consumers.insert(client_tag.clone(), msg_tx);
+        }
+
+        let tag_res = self
             .rpc_call(
                 AmqpFrame {
                     frame_type: FRAME_METHOD,
@@ -2060,18 +2170,28 @@ impl AmqpChannel {
                     _ => Err(MessagingError::protocol("expected Basic.ConsumeOk")),
                 },
             )
-            .await?;
+            .await;
 
-        let mut channels = self.inner.shared.channels.lock().await;
-        if let Some(ch) = channels.get_mut(&self.id) {
-            if ch.consumers.len() >= 256 {
-                return Err(MessagingError::limit(
-                    "AMQP channel exceeded maximum of 256 consumers",
-                ));
+        let tag = match tag_res {
+            Ok(tag) => tag,
+            Err(err) => {
+                let mut channels = self.inner.shared.channels.lock().await;
+                if let Some(ch) = channels.get_mut(&self.id) {
+                    ch.consumers.remove(&client_tag);
+                }
+                return Err(err);
             }
-            ch.consumers.insert(tag.clone(), msg_tx);
-        } else {
-            return Err(MessagingError::closed("AMQP channel closed"));
+        };
+
+        if tag != client_tag {
+            let mut channels = self.inner.shared.channels.lock().await;
+            if let Some(ch) = channels.get_mut(&self.id) {
+                if let Some(tx) = ch.consumers.remove(&client_tag) {
+                    ch.consumers.insert(tag.clone(), tx);
+                }
+            } else {
+                return Err(MessagingError::closed("AMQP channel closed"));
+            }
         }
 
         Ok((

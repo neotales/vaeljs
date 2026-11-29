@@ -466,6 +466,26 @@ pub fn parse_dns_response(
     expected_id: u16,
     qtype: u16,
 ) -> Result<DnsResponse, NodeCoreError> {
+    parse_dns_response_inner(packet, expected_id, qtype, None)
+}
+
+/// Parses an RFC 1035 DNS wire-format response packet and additionally verifies
+/// that `qdcount == 1` echoes the expected `(qname, qtype)` and `QCLASS = IN`.
+pub fn parse_dns_response_checked(
+    packet: &[u8],
+    expected_id: u16,
+    expected_name: &str,
+    qtype: u16,
+) -> Result<DnsResponse, NodeCoreError> {
+    parse_dns_response_inner(packet, expected_id, qtype, Some(expected_name))
+}
+
+fn parse_dns_response_inner(
+    packet: &[u8],
+    expected_id: u16,
+    qtype: u16,
+    expected_name: Option<&str>,
+) -> Result<DnsResponse, NodeCoreError> {
     let _ = DnsRecordType::try_from(qtype)?;
     if packet.len() < 12 {
         return Err(NodeCoreError::InvalidInput {
@@ -505,10 +525,15 @@ pub fn parse_dns_response(
             actual: Some(qdcount),
         });
     }
+    if expected_name.is_some() && qdcount != 1 {
+        return Err(NodeCoreError::InvalidInput {
+            reason: "DNS response question count does not match query",
+        });
+    }
 
     let mut offset = 12usize;
-    for _ in 0..qdcount {
-        let (_qname, next) = decode_dns_name(packet, offset)?;
+    for q_idx in 0..qdcount {
+        let (qname, next) = decode_dns_name(packet, offset)?;
         offset = next.checked_add(4).ok_or(NodeCoreError::InvalidInput {
             reason: "DNS question section overflows packet",
         })?;
@@ -516,6 +541,24 @@ pub fn parse_dns_response(
             return Err(NodeCoreError::InvalidInput {
                 reason: "DNS question section is truncated",
             });
+        }
+        if q_idx == 0
+            && let Some(exp_name) = expected_name
+        {
+            let expected_trimmed = exp_name.trim_end_matches('.');
+            let actual_trimmed = qname.trim_end_matches('.');
+            if !actual_trimmed.eq_ignore_ascii_case(expected_trimmed) {
+                return Err(NodeCoreError::InvalidInput {
+                    reason: "DNS response question name does not match query",
+                });
+            }
+            let resp_qtype = read_u16(packet, next)?;
+            let resp_qclass = read_u16(packet, next + 2)?;
+            if resp_qtype != qtype || resp_qclass != 1 {
+                return Err(NodeCoreError::InvalidInput {
+                    reason: "DNS response question type or class does not match query",
+                });
+            }
         }
     }
 

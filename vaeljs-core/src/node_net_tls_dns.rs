@@ -37,7 +37,7 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use vaeljs_node_core::net::{
     DnsRecordData, DnsRecordType, build_dns_query, ip_in_range, ip_in_subnet, is_ip,
-    parse_dns_response,
+    parse_dns_response_checked,
 };
 use vaeljs_node_core::tty::isatty;
 
@@ -52,6 +52,8 @@ const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESOLV_CONF_BYTES: usize = 16 * 1024;
+const MAX_PEM_INPUT_BYTES: usize = 1024 * 1024;
+const MAX_PEM_CERTS: usize = 128;
 
 // ---------------------------------------------------------------------------
 // Unified Stream Abstraction & Per-Isolate State
@@ -466,6 +468,20 @@ fn insert_tcp_socket(inner: &Arc<NetInner>, stream: TcpStream) -> Result<u32, Ne
     Ok(id)
 }
 
+fn check_table_cap<T>(
+    map: &StdMutex<HashMap<u32, T>>,
+    cap: usize,
+    msg: &'static str,
+) -> Result<(), NetOpError> {
+    let guard = map
+        .lock()
+        .map_err(|_| node_err("EIO", "handle table poisoned"))?;
+    if guard.len() >= cap {
+        return Err(node_err("EMFILE", msg));
+    }
+    Ok(())
+}
+
 #[op2]
 pub(crate) async fn op_node_net_tcp_connect(
     state: Rc<RefCell<OpState>>,
@@ -474,6 +490,11 @@ pub(crate) async fn op_node_net_tcp_connect(
     #[serde] opts: Option<NetConnectOpts>,
 ) -> Result<u32, NetOpError> {
     let inner = net_state(&state);
+    check_table_cap(
+        &inner.sockets,
+        MAX_OPEN_SOCKETS,
+        "maximum open sockets reached",
+    )?;
     if port == 0 {
         return Err(node_err(
             "ERR_SOCKET_BAD_PORT",
@@ -516,6 +537,11 @@ pub(crate) async fn op_node_net_unix_connect(
     #[string] path: String,
 ) -> Result<u32, NetOpError> {
     let inner = net_state(&state);
+    check_table_cap(
+        &inner.sockets,
+        MAX_OPEN_SOCKETS,
+        "maximum open sockets reached",
+    )?;
     let stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&path))
         .await
         .map_err(|_| node_err("ETIMEDOUT", "Unix socket connect timed out"))?
@@ -723,6 +749,11 @@ pub(crate) async fn op_node_net_tcp_listen(
     #[serde] _opts: Option<NetListenOpts>,
 ) -> Result<u32, NetOpError> {
     let inner = net_state(&state);
+    check_table_cap(
+        &inner.servers,
+        MAX_OPEN_SERVERS,
+        "maximum open servers reached",
+    )?;
     let listener = TcpListener::bind((host.as_str(), port))
         .await
         .map_err(|e| io_err("TCP listen failed", &e))?;
@@ -761,6 +792,11 @@ pub(crate) async fn op_node_net_unix_listen(
     _backlog: u32,
 ) -> Result<u32, NetOpError> {
     let inner = net_state(&state);
+    check_table_cap(
+        &inner.servers,
+        MAX_OPEN_SERVERS,
+        "maximum open servers reached",
+    )?;
     let listener = UnixListener::bind(&path).map_err(|e| io_err("Unix listen failed", &e))?;
     let (cancel, _) = watch::channel(false);
     let id = inner.alloc_id();
@@ -982,6 +1018,14 @@ pub(crate) struct TlsListenOpts {
     cert: Option<PemOrArray>,
     #[serde(default)]
     key: Option<String>,
+    #[serde(default)]
+    ca: Option<PemOrArray>,
+    #[serde(default)]
+    passphrase: Option<String>,
+    #[serde(default)]
+    request_cert: Option<bool>,
+    #[serde(default)]
+    reject_unauthorized: Option<bool>,
     #[serde(default, rename = "ALPNProtocols")]
     alpn_protocols: Option<Vec<String>>,
     #[serde(default)]
@@ -991,12 +1035,26 @@ pub(crate) struct TlsListenOpts {
 }
 
 fn parse_pem_certs(pems: &[String]) -> Result<Vec<CertificateDer<'static>>, NetOpError> {
+    let mut total_bytes: usize = 0;
     let mut certs = Vec::new();
     for pem in pems {
+        total_bytes = total_bytes.saturating_add(pem.len());
+        if total_bytes > MAX_PEM_INPUT_BYTES {
+            return Err(node_err(
+                "ERR_OUT_OF_RANGE",
+                "PEM certificate input exceeds 1 MiB limit",
+            ));
+        }
         for item in CertificateDer::pem_slice_iter(pem.as_bytes()) {
             let der = item
                 .map_err(|_| node_err("ERR_TLS_CERT_ALTNAME_INVALID", "Invalid PEM certificate"))?;
             certs.push(der);
+            if certs.len() > MAX_PEM_CERTS {
+                return Err(node_err(
+                    "ERR_OUT_OF_RANGE",
+                    "PEM certificate count exceeds 128 limit",
+                ));
+            }
         }
     }
     Ok(certs)
@@ -1042,6 +1100,12 @@ fn build_tls_client_config(opts: &TlsConnectOpts) -> Result<Arc<rustls::ClientCo
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(InsecureNoVerify));
         if let (Some(cert_pems), Some(key_pem)) = (&opts.cert, &opts.key) {
+            if key_pem.len() > MAX_PEM_INPUT_BYTES {
+                return Err(node_err(
+                    "ERR_OUT_OF_RANGE",
+                    "PEM key input exceeds 1 MiB limit",
+                ));
+            }
             let certs = parse_pem_certs(&match cert_pems {
                 PemOrArray::Single(s) => vec![s.clone()],
                 PemOrArray::Many(v) => v.clone(),
@@ -1070,6 +1134,12 @@ fn build_tls_client_config(opts: &TlsConnectOpts) -> Result<Arc<rustls::ClientCo
         }
         let cfg = builder.with_root_certificates(roots);
         if let (Some(cert_pems), Some(key_pem)) = (&opts.cert, &opts.key) {
+            if key_pem.len() > MAX_PEM_INPUT_BYTES {
+                return Err(node_err(
+                    "ERR_OUT_OF_RANGE",
+                    "PEM key input exceeds 1 MiB limit",
+                ));
+            }
             let certs = parse_pem_certs(&match cert_pems {
                 PemOrArray::Single(s) => vec![s.clone()],
                 PemOrArray::Many(v) => v.clone(),
@@ -1140,6 +1210,11 @@ pub(crate) async fn op_node_tls_connect(
     #[serde] opts: TlsConnectOpts,
 ) -> Result<u32, NetOpError> {
     let inner = net_state(&state);
+    check_table_cap(
+        &inner.tls_sockets,
+        MAX_OPEN_TLS_SOCKETS,
+        "maximum open TLS sockets reached",
+    )?;
     if port == 0 {
         return Err(node_err(
             "ERR_SOCKET_BAD_PORT",
@@ -1234,6 +1309,17 @@ pub(crate) async fn op_node_tls_listen(
     #[serde] opts: TlsListenOpts,
 ) -> Result<u32, NetOpError> {
     let inner = net_state(&state);
+    check_table_cap(
+        &inner.tls_servers,
+        MAX_OPEN_TLS_SERVERS,
+        "maximum open TLS servers reached",
+    )?;
+    if opts.passphrase.is_some() {
+        return Err(node_err(
+            "ERR_OSSL_EVP_BAD_DECRYPT",
+            "Encrypted PEM passphrases are not supported",
+        ));
+    }
     let cert_pems = opts
         .cert
         .ok_or_else(|| node_err("ERR_INVALID_ARG_VALUE", "TLS server requires options.cert"))?
@@ -1241,6 +1327,12 @@ pub(crate) async fn op_node_tls_listen(
     let key_pem = opts
         .key
         .ok_or_else(|| node_err("ERR_INVALID_ARG_VALUE", "TLS server requires options.key"))?;
+    if key_pem.len() > MAX_PEM_INPUT_BYTES {
+        return Err(node_err(
+            "ERR_OUT_OF_RANGE",
+            "PEM key input exceeds 1 MiB limit",
+        ));
+    }
     let certs = parse_pem_certs(&cert_pems)?;
     if certs.is_empty() {
         return Err(node_err(
@@ -1252,19 +1344,56 @@ pub(crate) async fn op_node_tls_listen(
         .map_err(|_| node_err("ERR_OSSL_EVP_BAD_DECRYPT", "Invalid server private key PEM"))?;
     let versions =
         select_protocol_versions(opts.min_version.as_deref(), opts.max_version.as_deref())?;
-    let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(versions)
-    .map_err(|_| {
-        node_err(
-            "ERR_TLS_INVALID_PROTOCOL_VERSION",
-            "Failed TLS version setup",
-        )
-    })?
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .map_err(|_| {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let base_builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(versions)
+        .map_err(|_| {
+            node_err(
+                "ERR_TLS_INVALID_PROTOCOL_VERSION",
+                "Failed TLS version setup",
+            )
+        })?;
+    let server_builder = if opts.request_cert.unwrap_or(false) {
+        let mut root_store = rustls::RootCertStore::empty();
+        if let Some(ca) = opts.ca {
+            let ca_certs = parse_pem_certs(&ca.into_vec())?;
+            for cert in ca_certs {
+                root_store.add(cert).map_err(|_| {
+                    node_err(
+                        "ERR_TLS_CERT_ALTNAME_INVALID",
+                        "Invalid client CA certificate",
+                    )
+                })?;
+            }
+        }
+        if root_store.is_empty() {
+            if opts.reject_unauthorized == Some(false) {
+                root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            } else {
+                return Err(node_err(
+                    "ERR_INVALID_ARG_VALUE",
+                    "TLS server with requestCert: true requires options.ca",
+                ));
+            }
+        }
+        let mut verifier_builder = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(root_store),
+            provider,
+        );
+        if opts.reject_unauthorized == Some(false) {
+            verifier_builder = verifier_builder.allow_unauthenticated();
+        }
+        let verifier = verifier_builder.build().map_err(|_| {
+            node_err(
+                "ERR_TLS_CERT_ALTNAME_INVALID",
+                "Failed to build TLS client certificate verifier",
+            )
+        })?;
+        base_builder.with_client_cert_verifier(verifier)
+    } else {
+        base_builder.with_no_client_auth()
+    };
+    let mut cfg = server_builder.with_single_cert(certs, key).map_err(|_| {
         node_err(
             "ERR_TLS_CERT_ALTNAME_INVALID",
             "Invalid server cert/key pair",
@@ -1642,7 +1771,9 @@ fn extract_cn_from_name(name_der: &[u8]) -> Option<String> {
             let (oid_tag, oid_val, after_oid) = read_der_tlv(attr_body)?;
             if oid_tag == 0x06 && oid_val == [0x55, 0x04, 0x03] {
                 let (_, val_bytes, _) = read_der_tlv(after_oid)?;
-                if let Ok(s) = std::str::from_utf8(val_bytes) {
+                if let Ok(s) = std::str::from_utf8(val_bytes)
+                    && !s.contains('\0')
+                {
                     return Some(s.to_owned());
                 }
             }
@@ -1687,7 +1818,10 @@ fn extract_san_from_extensions(ext_seq: &[u8]) -> Vec<String> {
         while let Some((gtag, gval, grest)) = read_der_tlv(san_seq) {
             san_seq = grest;
             if gtag == 0x82 {
-                if let Ok(dns) = std::str::from_utf8(gval) {
+                if let Ok(dns) = std::str::from_utf8(gval)
+                    && !dns.contains('\0')
+                    && !dns.contains(',')
+                {
                     out.push(format!("DNS:{dns}"));
                 }
             } else if gtag == 0x87 {
@@ -1863,11 +1997,19 @@ pub(crate) async fn op_node_dns_lookup_service(
 }
 
 fn read_resolv_conf_servers() -> Vec<String> {
-    let Ok(bytes) = std::fs::read("/etc/resolv.conf") else {
+    use std::io::Read as _;
+    let Ok(file) = std::fs::File::open("/etc/resolv.conf") else {
         return vec!["127.0.0.1".to_owned()];
     };
-    let slice = &bytes[..bytes.len().min(MAX_RESOLV_CONF_BYTES)];
-    let Ok(text) = std::str::from_utf8(slice) else {
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_RESOLV_CONF_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return vec!["127.0.0.1".to_owned()];
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
         return vec!["127.0.0.1".to_owned()];
     };
     let mut servers = Vec::new();
@@ -2052,12 +2194,22 @@ fn dns_data_to_json(
     }
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DnsLocalAddrs {
+    #[serde(default)]
+    local_ipv4: Option<String>,
+    #[serde(default)]
+    local_ipv6: Option<String>,
+}
+
 #[op2]
 #[serde]
 pub(crate) async fn op_node_dns_udp_query(
     #[string] hostname: String,
     #[string] rrtype: String,
     #[serde] servers: Option<Vec<String>>,
+    #[serde] local_addrs: Option<DnsLocalAddrs>,
 ) -> Result<Vec<serde_json::Value>, NetOpError> {
     let rtype = dns_rrtype_from_str(&rrtype)?;
     let qtype = rtype.as_u16();
@@ -2067,6 +2219,26 @@ pub(crate) async fn op_node_dns_udp_query(
     let txid = u16::from_be_bytes(id_bytes);
     let packet =
         build_dns_query(txid, &hostname, qtype).map_err(|e| node_err("EBADNAME", e.to_string()))?;
+
+    let local_cfg = local_addrs.unwrap_or_default();
+    let bind_v4 = match local_cfg.local_ipv4 {
+        Some(ref ip) => {
+            let parsed: std::net::Ipv4Addr = ip
+                .parse()
+                .map_err(|_| node_err("ERR_INVALID_IP_ADDRESS", "Invalid IPv4 local address"))?;
+            SocketAddr::new(IpAddr::V4(parsed), 0)
+        }
+        None => SocketAddr::from(([0, 0, 0, 0], 0)),
+    };
+    let bind_v6 = match local_cfg.local_ipv6 {
+        Some(ref ip) => {
+            let parsed: std::net::Ipv6Addr = ip
+                .parse()
+                .map_err(|_| node_err("ERR_INVALID_IP_ADDRESS", "Invalid IPv6 local address"))?;
+            SocketAddr::new(IpAddr::V6(parsed), 0)
+        }
+        None => SocketAddr::from(([0u16; 8], 0)),
+    };
 
     let server_list = match servers {
         Some(list) if !list.is_empty() => list,
@@ -2078,11 +2250,7 @@ pub(crate) async fn op_node_dns_udp_query(
         let Some(addr) = parse_dns_server_addr(&srv) else {
             continue;
         };
-        let bind_addr = if addr.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        };
+        let bind_addr = if addr.is_ipv4() { bind_v4 } else { bind_v6 };
         let sock = match UdpSocket::bind(bind_addr).await {
             Ok(s) => s,
             Err(e) => {
@@ -2090,26 +2258,39 @@ pub(crate) async fn op_node_dns_udp_query(
                 continue;
             }
         };
-        if let Err(e) = sock.send_to(&packet, addr).await {
+        if let Err(e) = sock.connect(addr).await {
+            last_err = Some(io_err("UDP connect failed", &e));
+            continue;
+        }
+        if let Err(e) = sock.send(&packet).await {
             last_err = Some(io_err("DNS query send failed", &e));
             continue;
         }
+
+        let deadline = tokio::time::Instant::now() + DNS_TIMEOUT;
         let mut resp_buf = vec![0u8; MAX_DNS_PACKET_BYTES];
-        let recv_len = match tokio::time::timeout(DNS_TIMEOUT, sock.recv_from(&mut resp_buf)).await
-        {
-            Ok(Ok((n, _))) => n,
-            Ok(Err(e)) => {
-                last_err = Some(io_err("DNS response recv failed", &e));
-                continue;
-            }
-            Err(_) => {
-                last_err = Some(node_err("ETIMEOUT", "DNS query timed out"));
-                continue;
+        let parsed = loop {
+            match tokio::time::timeout_at(deadline, sock.recv(&mut resp_buf)).await {
+                Ok(Ok(n)) => {
+                    match parse_dns_response_checked(&resp_buf[..n], txid, &hostname, qtype) {
+                        Ok(resp) => break Some(resp),
+                        // Ignore stray/spoofed packets failing TXID/QR/question validation until deadline.
+                        Err(_) => continue,
+                    }
+                }
+                Ok(Err(e)) => {
+                    last_err = Some(io_err("DNS response recv failed", &e));
+                    break None;
+                }
+                Err(_) => {
+                    last_err = Some(node_err("ETIMEOUT", "DNS query timed out"));
+                    break None;
+                }
             }
         };
-
-        let parsed = parse_dns_response(&resp_buf[..recv_len], txid, qtype)
-            .map_err(|e| node_err("EBADRESP", e.to_string()))?;
+        let Some(parsed) = parsed else {
+            continue;
+        };
         match parsed.rcode {
             0 => {}
             1 => return Err(node_err("EFORMERR", "DNS query returned FORMERR")),

@@ -70,10 +70,18 @@
                 const bytes = toBytes(chunk, encoding || "utf8");
                 if (this.fd === 1) {
                     host.processWriteStdout(bytes);
+                    if (callback) callback();
                 } else if (this.fd === 2) {
                     host.processWriteStderr(bytes);
+                    if (callback) callback();
+                } else {
+                    const err = makeNodeError(
+                        makeError,
+                        "ERR_UNSUPPORTED",
+                        `tty.WriteStream is only supported for fd 1 and fd 2 (got ${this.fd})`,
+                    );
+                    if (callback) callback(err);
                 }
-                if (callback) callback();
             }
 
             getWindowSize() {
@@ -130,10 +138,10 @@
 
             moveCursor(dx, dy, callback) {
                 let seq = "";
-                if (typeof dx === "number" && dx !== 0) {
+                if (typeof dx === "number" && numberIsFinite(dx) && dx !== 0) {
                     seq += dx > 0 ? `\x1b[${mathTrunc(dx)}C` : `\x1b[${mathTrunc(-dx)}D`;
                 }
-                if (typeof dy === "number" && dy !== 0) {
+                if (typeof dy === "number" && numberIsFinite(dy) && dy !== 0) {
                     seq += dy > 0 ? `\x1b[${mathTrunc(dy)}B` : `\x1b[${mathTrunc(-dy)}A`;
                 }
                 if (seq.length > 0) {
