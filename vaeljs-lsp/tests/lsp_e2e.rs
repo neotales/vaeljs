@@ -1008,6 +1008,7 @@ fn ancestor_manifest_above_root_uri_is_ignored_and_options_work() {
         no_config: true,
         config_path: None,
         project_root: None,
+        parse_worker: None,
     });
     assert!(outcome.clean_exit);
 
@@ -1251,4 +1252,102 @@ fn huge_control_char_specifier_and_many_incremental_changes_are_bounded() {
                 .as_str()
                 .is_some_and(|s| s.contains("incremental"))
     }));
+}
+
+#[test]
+fn normal_semicolon_free_ts_and_comma_generics_produce_zero_diagnostics() {
+    let mut client = ClientHarness::new();
+    client.send_request("initialize", json!({}));
+    client.send_notification("initialized", json!({}));
+
+    let mut fn_body = String::from(
+        "declare function step(): Promise<number>\nasync function run() {\n  let a = 0\n",
+    );
+    for i in 0..150 {
+        fn_body.push_str(&format!("  const r_{i} = await step()\n"));
+    }
+    for _ in 0..150 {
+        fn_body.push_str("  a = 1\n");
+    }
+    fn_body.push_str("  return a\n}\nexport { run }\n");
+
+    let mut iface = String::from("export interface BigModel {\n");
+    for i in 0..200 {
+        iface.push_str(&format!("  f_{i}: string\n"));
+    }
+    iface.push_str("}\n");
+
+    let mut generics = String::from("type Box<T> = { v: T };\nexport type RecordFields = { ");
+    for i in 0..200 {
+        generics.push_str(&format!("k{i}: Box<number>, "));
+    }
+    generics.push_str("};\n");
+
+    for (name, src) in [
+        ("fn_body", fn_body),
+        ("iface", iface),
+        ("generics", generics),
+    ] {
+        client.send_notification(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": format!("file:///virtual/{name}.ts"),
+                    "languageId": "typescript",
+                    "version": 1,
+                    "text": src
+                }
+            }),
+        );
+    }
+
+    client.send_request("shutdown", Value::Null);
+    client.send_notification("exit", Value::Null);
+
+    let (outcome, messages) = client.run();
+    assert!(outcome.clean_exit);
+
+    for name in ["fn_body", "iface", "generics"] {
+        let uri = format!("file:///virtual/{name}.ts");
+        let diags = diagnostics_for(&messages, &uri)[0]["params"]["diagnostics"]
+            .as_array()
+            .expect("arr");
+        assert!(diags.is_empty(), "{name} had false positives: {diags:?}");
+    }
+}
+
+#[test]
+fn failed_parse_worker_command_returns_parser_resource_limit_cleanly() {
+    let mut client = ClientHarness::new();
+    client.send_request("initialize", json!({}));
+    client.send_notification("initialized", json!({}));
+
+    let uri = "file:///virtual/worker_fail.ts";
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": uri,
+                "languageId": "typescript",
+                "version": 1,
+                "text": "export const ok = 1;\n"
+            }
+        }),
+    );
+    client.send_request("shutdown", Value::Null);
+    client.send_notification("exit", Value::Null);
+
+    let (outcome, messages) = client.run_with_options(LspOptions {
+        parse_worker: Some(vaeljs_lsp::ParseWorkerCommand {
+            program: std::path::PathBuf::from("nonexistent-vaeljs-parse-worker-binary"),
+            args: vec!["lsp".to_owned(), "--parse-worker".to_owned()],
+        }),
+        ..LspOptions::default()
+    });
+    assert!(outcome.clean_exit);
+    let diags = diagnostics_for(&messages, uri)[0]["params"]["diagnostics"]
+        .as_array()
+        .expect("arr");
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0]["code"], "parser-resource-limit");
 }

@@ -23,12 +23,15 @@ pub mod dts_index;
 pub mod protocol;
 pub mod server;
 pub mod transport;
+mod worker;
 
 use std::io::{self, BufRead, BufReader, Write};
 
 pub use backend::{
-    DocumentContext, LspOptions, MAX_AST_DEPTH, MAX_DIAGNOSTIC_PREVIEW_CHARS,
-    MAX_DIAGNOSTICS_PER_DOC, MAX_SYNTAX_NESTING_DEPTH, TypeCheckerBackend, VaelBuiltinBackend,
+    BindingKind, DocumentContext, ExportedFromSpecInfo, ImportSite, ImportSiteKind,
+    ImportedBinding, ImportedSpecInfo, LspOptions, MAX_AST_DEPTH, MAX_DIAGNOSTIC_PREVIEW_CHARS,
+    MAX_DIAGNOSTICS_PER_DOC, MAX_SYNTAX_NESTING_DEPTH, ParsedSyntaxResult, TypeCheckerBackend,
+    VaelBuiltinBackend, parse_and_extract_in_process,
 };
 pub use server::{
     LspServer, MAX_CONTENT_CHANGES, MAX_DOCUMENT_BYTES, MAX_INCREMENTAL_CHANGES,
@@ -36,7 +39,11 @@ pub use server::{
     RunOutcome,
 };
 pub use transport::{
-    MAX_HEADER_LINES, MAX_MESSAGE_BYTES, TransportError, read_message, write_message,
+    MAX_HEADER_LINES, MAX_MESSAGE_BYTES, TransportError, read_message, read_message_bounded,
+    write_message, write_message_bounded,
+};
+pub use worker::{
+    LspError, MAX_PARSE_WORKER_FRAME_BYTES, ParseWorkerCommand, run_parse_worker_stdio,
 };
 
 /// Runs the built-in VaelJS LSP server over standard input and standard output

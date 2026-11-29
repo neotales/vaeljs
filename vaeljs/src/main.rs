@@ -118,6 +118,7 @@ fn main() -> ExitCode {
             &config,
             project.as_deref(),
         ),
+        Command::LspParseWorker => run_lsp_parse_worker(&prog_name),
         Command::LspHelp => {
             print!("{}", lsp_help(&prog_name));
             ExitCode::SUCCESS
@@ -175,6 +176,7 @@ enum Command {
         config: ConfigChoice,
         project: Option<PathBuf>,
     },
+    LspParseWorker,
     LspHelp,
     Help,
     Version,
@@ -641,6 +643,7 @@ fn parse_lsp_args(
     }
 
     let mut stdio_seen = false;
+    let mut parse_worker_seen = false;
     let mut profile: Option<Profile> = None;
     let mut project: Option<PathBuf> = None;
     let mut index = 0;
@@ -649,6 +652,14 @@ fn parse_lsp_args(
         let Some(value) = arg.to_str() else {
             return Err("`lsp` options must be valid UTF-8".to_string());
         };
+        if value == "--parse-worker" {
+            if parse_worker_seen {
+                return Err("`--parse-worker` cannot be specified more than once".to_string());
+            }
+            parse_worker_seen = true;
+            index += 1;
+            continue;
+        }
         if value == "--stdio" {
             if stdio_seen {
                 return Err("`--stdio` cannot be specified more than once".to_string());
@@ -737,6 +748,18 @@ fn parse_lsp_args(
             return Err(format!("unknown option `{value}`"));
         }
         return Err(format!("unexpected argument `{value}`"));
+    }
+
+    if parse_worker_seen {
+        if config != ConfigChoice::Auto
+            || !node_compat
+            || stdio_seen
+            || profile.is_some()
+            || project.is_some()
+        {
+            return Err("`--parse-worker` cannot be combined with other `lsp` options".to_string());
+        }
+        return Ok(Command::LspParseWorker);
     }
 
     Ok(Command::Lsp {
@@ -1231,18 +1254,39 @@ fn run_lsp(
             (false, Some(path.clone()))
         }
     };
+    let current_exe = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("{prog_name}: lsp error: failed to locate current executable: {error}");
+            return ExitCode::from(EXIT_RUNTIME_FAILURE);
+        }
+    };
     let options = vaeljs_lsp::LspOptions {
         profile,
         node_compat,
         no_config,
         config_path,
         project_root: project.map(Path::to_path_buf),
+        parse_worker: Some(vaeljs_lsp::ParseWorkerCommand {
+            program: current_exe,
+            args: vec!["lsp".to_owned(), "--parse-worker".to_owned()],
+        }),
     };
     match vaeljs_lsp::run_stdio_with_options(options) {
         Ok(outcome) if outcome.clean_exit => ExitCode::SUCCESS,
         Ok(_) => ExitCode::from(EXIT_RUNTIME_FAILURE),
         Err(error) => {
             eprintln!("{prog_name}: lsp error: {error}");
+            ExitCode::from(EXIT_RUNTIME_FAILURE)
+        }
+    }
+}
+
+fn run_lsp_parse_worker(prog_name: &str) -> ExitCode {
+    match vaeljs_lsp::run_parse_worker_stdio() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{prog_name}: lsp parse-worker error: {error}");
             ExitCode::from(EXIT_RUNTIME_FAILURE)
         }
     }
@@ -1860,6 +1904,22 @@ mod tests {
         assert_eq!(
             parse_args(args(&["--allow-remote", "lsp"])),
             Err("`lsp` does not accept `--allow-remote` or `--no-allow-remote`".to_string())
+        );
+        assert_eq!(
+            parse_args(args(&["lsp", "--parse-worker"])),
+            Ok(Command::LspParseWorker)
+        );
+        assert_eq!(
+            parse_args(args(&["lsp", "--parse-worker", "--parse-worker"])),
+            Err("`--parse-worker` cannot be specified more than once".to_string())
+        );
+        assert_eq!(
+            parse_args(args(&["lsp", "--parse-worker", "--stdio"])),
+            Err("`--parse-worker` cannot be combined with other `lsp` options".to_string())
+        );
+        assert_eq!(
+            parse_args(args(&["--no-config", "lsp", "--parse-worker"])),
+            Err("`--parse-worker` cannot be combined with other `lsp` options".to_string())
         );
     }
 

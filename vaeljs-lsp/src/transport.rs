@@ -54,13 +54,23 @@ pub enum TransportError {
     Serialize(#[from] serde_json::Error),
 }
 
-/// Reads one bounded `Content-Length`-framed LSP payload from `reader`.
+/// Reads one bounded `Content-Length`-framed LSP payload from `reader` with
+/// default limit [`MAX_MESSAGE_BYTES`].
 ///
 /// Returns `Ok(None)` on clean EOF before any header byte of the next frame is
 /// read. Rejects missing, negative, overflowing, or conflicting duplicate
 /// `Content-Length` headers, oversized headers, and payloads larger than
 /// [`MAX_MESSAGE_BYTES`].
 pub fn read_message<R: BufRead>(reader: &mut R) -> Result<Option<Vec<u8>>, TransportError> {
+    read_message_bounded(reader, MAX_MESSAGE_BYTES)
+}
+
+/// Reads one bounded `Content-Length`-framed payload from `reader`, rejecting
+/// payloads exceeding `max_bytes` before allocating the payload buffer.
+pub fn read_message_bounded<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, TransportError> {
     let mut header_count = 0usize;
     let mut content_length: Option<usize> = None;
 
@@ -104,10 +114,10 @@ pub fn read_message<R: BufRead>(reader: &mut R) -> Result<Option<Vec<u8>>, Trans
     }
 
     let len = content_length.ok_or(TransportError::MissingContentLength)?;
-    if len > MAX_MESSAGE_BYTES {
+    if len > max_bytes {
         return Err(TransportError::MessageTooLarge {
             len,
-            max: MAX_MESSAGE_BYTES,
+            max: max_bytes,
         });
     }
 
@@ -122,12 +132,23 @@ pub fn read_message<R: BufRead>(reader: &mut R) -> Result<Option<Vec<u8>>, Trans
     Ok(Some(payload))
 }
 
-/// Writes one `Content-Length`-framed LSP payload to `writer` and flushes it.
+/// Writes one `Content-Length`-framed LSP payload to `writer` and flushes it,
+/// enforcing [`MAX_MESSAGE_BYTES`].
 pub fn write_message<W: Write>(writer: &mut W, payload: &[u8]) -> Result<(), TransportError> {
-    if payload.len() > MAX_MESSAGE_BYTES {
+    write_message_bounded(writer, payload, MAX_MESSAGE_BYTES)
+}
+
+/// Writes one `Content-Length`-framed payload to `writer` and flushes it,
+/// rejecting payloads exceeding `max_bytes`.
+pub fn write_message_bounded<W: Write>(
+    writer: &mut W,
+    payload: &[u8],
+    max_bytes: usize,
+) -> Result<(), TransportError> {
+    if payload.len() > max_bytes {
         return Err(TransportError::MessageTooLarge {
             len: payload.len(),
-            max: MAX_MESSAGE_BYTES,
+            max: max_bytes,
         });
     }
     write!(writer, "Content-Length: {}\r\n\r\n", payload.len())?;
@@ -244,6 +265,22 @@ mod tests {
         assert!(matches!(
             read_message(&mut cursor),
             Err(TransportError::TooManyHeaders { .. })
+        ));
+    }
+
+    #[test]
+    fn bounded_helpers_enforce_custom_max_bytes() {
+        let mut out = Vec::new();
+        assert!(matches!(
+            write_message_bounded(&mut out, b"12345", 4),
+            Err(TransportError::MessageTooLarge { len: 5, max: 4 })
+        ));
+        write_message_bounded(&mut out, b"1234", 4).expect("write within limit");
+
+        let mut cursor = Cursor::new(b"Content-Length: 5\r\n\r\n12345".as_slice());
+        assert!(matches!(
+            read_message_bounded(&mut cursor, 4),
+            Err(TransportError::MessageTooLarge { len: 5, max: 4 })
         ));
     }
 }

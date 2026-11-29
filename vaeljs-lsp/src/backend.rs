@@ -17,6 +17,7 @@ use deno_ast::swc::ast::{
     ModuleExportName, Stmt, VarDeclOrExpr,
 };
 use deno_ast::{MediaType, ParseParams, SourceRangedForSpanned, StartSourcePos, parse_module};
+use serde::{Deserialize, Serialize};
 use url::Url;
 use vaeljs_dts::Profile;
 use vaeljs_manifest::{
@@ -32,6 +33,7 @@ use crate::protocol::{
     CompletionItem, CompletionItemKind, CompletionList, Diagnostic, DiagnosticSeverity, Hover,
     LineIndex, Location, MarkupContent, Position, Range,
 };
+use crate::worker::{ParseWorkerCommand, SubprocessParseWorker, compact_wire_str};
 
 const DIAGNOSTIC_SOURCE: &str = "vaeljs";
 
@@ -71,6 +73,9 @@ pub struct LspOptions {
     pub config_path: Option<PathBuf>,
     /// Explicit project/workspace root directory (`--project <dir>`).
     pub project_root: Option<PathBuf>,
+    /// Optional out-of-process parse worker command (`vjs lsp --parse-worker`)
+    /// isolating untrusted `deno_ast` parsing from the LSP server process.
+    pub parse_worker: Option<ParseWorkerCommand>,
 }
 
 impl Default for LspOptions {
@@ -81,6 +86,7 @@ impl Default for LspOptions {
             no_config: false,
             config_path: None,
             project_root: None,
+            parse_worker: None,
         }
     }
 }
@@ -139,6 +145,7 @@ pub struct VaelBuiltinBackend {
     options: LspOptions,
     canonical_project_root: Option<PathBuf>,
     manifest_cache: Mutex<HashMap<PathBuf, CachedManifest>>,
+    parse_worker: Option<SubprocessParseWorker>,
 }
 
 impl Default for VaelBuiltinBackend {
@@ -162,11 +169,13 @@ impl VaelBuiltinBackend {
             .as_deref()
             .and_then(|p| std::fs::canonicalize(p).ok());
         let dts_index = DtsIndex::build(options.profile);
+        let parse_worker = options.parse_worker.clone().map(SubprocessParseWorker::new);
         Self {
             dts_index,
             options,
             canonical_project_root,
             manifest_cache: Mutex::new(HashMap::new()),
+            parse_worker,
         }
     }
 
@@ -283,7 +292,7 @@ impl TypeCheckerBackend for VaelBuiltinBackend {
         let manifest_ctx = self.load_manifest_context(doc_path.as_deref(), doc.workspace_roots);
 
         let mut diagnostics = Vec::new();
-        let analyzed = analyze_document(doc.uri, media_type, doc.text, &line_index);
+        let analyzed = self.analyze_document(doc.uri, media_type, doc.text, &line_index);
         diagnostics.extend(analyzed.syntax_diagnostics);
 
         for site in &analyzed.imports {
@@ -307,7 +316,7 @@ impl TypeCheckerBackend for VaelBuiltinBackend {
         let media_type = detect_media_type(doc.uri, doc.language_id)?;
         let line_index = LineIndex::new(doc.text);
         let offset = line_index.position_to_offset(doc.text, position);
-        let analyzed = analyze_document(doc.uri, media_type, doc.text, &line_index);
+        let analyzed = self.analyze_document(doc.uri, media_type, doc.text, &line_index);
 
         // 1. Check if cursor is on an import/export specifier string literal.
         for site in &analyzed.imports {
@@ -406,7 +415,7 @@ impl TypeCheckerBackend for VaelBuiltinBackend {
         let doc_dir = doc_path.as_deref().and_then(Path::parent);
         let allowed_roots = allowed_workspace_roots(doc_path.as_deref(), doc.workspace_roots);
         let manifest_ctx = self.load_manifest_context(doc_path.as_deref(), doc.workspace_roots);
-        let analyzed = analyze_document(doc.uri, media_type, doc.text, &line_index);
+        let analyzed = self.analyze_document(doc.uri, media_type, doc.text, &line_index);
 
         // 1. Cursor inside module specifier string literal.
         for site in &analyzed.imports {
@@ -1099,122 +1108,261 @@ fn format_default_hover(
     out
 }
 
-#[derive(Debug, Clone)]
-enum BindingKind {
-    Named(String),
+/// Kind of target imported from a module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BindingKind {
+    /// Named export (`import { foo } from "..."` or `import { "foo" as bar }`).
+    Named(#[serde(with = "compact_wire_str")] String),
+    /// Default export (`import foo from "..."`).
     Default,
+    /// Namespace import (`import * as ns from "..."`).
     Namespace,
 }
 
-#[derive(Debug, Clone)]
-struct ImportedBinding {
-    module_specifier: String,
-    kind: BindingKind,
+/// Binding recorded for an imported local identifier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedBinding {
+    /// Raw module specifier string from the `import` declaration.
+    #[serde(with = "compact_wire_str")]
+    pub module_specifier: String,
+    /// Imported target kind (`Named`, `Default`, or `Namespace`).
+    pub kind: BindingKind,
 }
 
-#[derive(Debug, Clone)]
-struct ImportedSpecInfo {
-    target: BindingKind,
-    local_span: (usize, usize),
-    local_range: Range,
-    imported_span: Option<(usize, usize)>,
-    imported_range: Option<Range>,
+/// Extracted metadata for one specifier inside an `import` declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedSpecInfo {
+    /// Exported symbol target on the remote module.
+    pub target: BindingKind,
+    /// UTF-8 byte span `(start, end)` of the local binding identifier.
+    pub local_span: (usize, usize),
+    /// LSP UTF-16 range of the local binding identifier.
+    pub local_range: Range,
+    /// UTF-8 byte span of the original exported identifier when aliased.
+    pub imported_span: Option<(usize, usize)>,
+    /// LSP UTF-16 range of the original exported identifier when aliased.
+    pub imported_range: Option<Range>,
 }
 
-#[derive(Debug, Clone)]
-struct ExportedFromSpecInfo {
-    orig_name: String,
-    orig_range: Range,
+/// Extracted metadata for one specifier inside an `export { ... } from "..."` declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedFromSpecInfo {
+    /// Original exported symbol name on the re-exported module.
+    #[serde(with = "compact_wire_str")]
+    pub orig_name: String,
+    /// LSP UTF-16 range of the original exported symbol name.
+    pub orig_range: Range,
 }
 
-#[derive(Debug, Clone)]
-enum ImportSiteKind {
+/// Structural kind of an extracted [`ImportSite`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImportSiteKind {
+    /// Static `import ... from "..."` statement with parsed specifiers.
     Import {
+        /// Individual import specifiers declared on the statement.
         specifiers: Vec<ImportedSpecInfo>,
     },
+    /// Static `export { ... } from "..."` re-export statement.
     ExportNamed {
+        /// Individual re-exported specifiers declared on the statement.
         specifiers: Vec<ExportedFromSpecInfo>,
     },
+    /// Side-effect import, `export * from "..."`, or dynamic `import("...")`.
     Other,
 }
 
-#[derive(Debug, Clone)]
-struct ImportSite {
-    specifier: String,
-    specifier_span: (usize, usize),
-    specifier_range: Range,
-    is_type_only: bool,
-    kind: ImportSiteKind,
+/// Extracted import or re-export site discovered in a parsed module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportSite {
+    /// Raw specifier string literal.
+    #[serde(with = "compact_wire_str")]
+    pub specifier: String,
+    /// UTF-8 byte span `(start, end)` of the specifier string literal.
+    pub specifier_span: (usize, usize),
+    /// LSP UTF-16 range of the specifier string literal.
+    pub specifier_range: Range,
+    /// Whether the import/re-export is purely type-level (`import type` / `export type`).
+    pub is_type_only: bool,
+    /// Kind and specifier details for this import site.
+    pub kind: ImportSiteKind,
 }
 
-struct AnalyzedDocument {
-    syntax_diagnostics: Vec<Diagnostic>,
-    imports: Vec<ImportSite>,
-    bindings: HashMap<String, ImportedBinding>,
+/// Pure serializable AST extraction output returned by [`parse_and_extract_in_process`]
+/// and the isolated `vjs lsp --parse-worker` process.
+///
+/// Never holds any `deno_ast::ParsedSource` or SWC AST node so deep AST graphs
+/// are dropped strictly inside the 16 MiB parser thread before crossing thread
+/// or process boundaries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedSyntaxResult {
+    /// Syntax and non-erasable TypeScript diagnostics (bounded by [`MAX_DIAGNOSTICS_PER_DOC`]).
+    pub syntax_diagnostics: Vec<Diagnostic>,
+    /// Extracted static and dynamic import/re-export sites.
+    pub imports: Vec<ImportSite>,
+    /// Local identifier bindings keyed by local identifier name.
+    pub bindings: HashMap<String, ImportedBinding>,
 }
 
-fn analyze_document(
-    uri: &str,
-    media_type: MediaType,
-    text: &str,
-    line_index: &LineIndex,
-) -> AnalyzedDocument {
-    let (bom_offset, parse_text) = match text.strip_prefix('\u{FEFF}') {
-        Some(stripped) => (3usize, stripped),
-        None => (0usize, text),
-    };
-
-    if let Some((start_rel, end_rel)) = check_syntax_nesting(parse_text, MAX_SYNTAX_NESTING_DEPTH) {
-        let start = (start_rel + bom_offset).min(text.len());
-        let end = (end_rel + bom_offset).min(text.len());
-        return AnalyzedDocument {
-            syntax_diagnostics: vec![Diagnostic {
-                range: span_to_range(line_index, text, start, end),
-                severity: Some(DiagnosticSeverity::Error),
-                code: Some("syntax-nesting-limit".to_owned()),
-                source: Some(DIAGNOSTIC_SOURCE.to_owned()),
-                message: format!(
-                    "Syntax nesting depth exceeds maximum of {MAX_SYNTAX_NESTING_DEPTH} levels"
-                ),
-            }],
-            imports: Vec::new(),
-            bindings: HashMap::new(),
-        };
+pub(crate) fn parser_resource_limit_result() -> ParsedSyntaxResult {
+    ParsedSyntaxResult {
+        syntax_diagnostics: vec![Diagnostic {
+            range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+            severity: Some(DiagnosticSeverity::Error),
+            code: Some("parser-resource-limit".to_owned()),
+            source: Some(DIAGNOSTIC_SOURCE.to_owned()),
+            message: "Document could not be parsed: exceeded parser stack or complexity limit"
+                .to_owned(),
+        }],
+        imports: Vec::new(),
+        bindings: HashMap::new(),
     }
+}
 
-    let specifier =
-        Url::parse(uri).unwrap_or_else(|_| Url::parse("file:///untitled.ts").expect("static url"));
+impl VaelBuiltinBackend {
+    fn analyze_document(
+        &self,
+        uri: &str,
+        media_type: MediaType,
+        text: &str,
+        line_index: &LineIndex,
+    ) -> ParsedSyntaxResult {
+        let (bom_offset, parse_text) = match text.strip_prefix('\u{FEFF}') {
+            Some(stripped) => (3usize, stripped),
+            None => (0usize, text),
+        };
 
-    let (parse_result, strip_error) =
-        parse_and_strip_on_large_stack(&specifier, parse_text, media_type);
-    let parsed = match parse_result {
-        Ok(parsed) => parsed,
-        Err(diag) => {
-            let syntax_diagnostics = vec![parse_diag_to_lsp(&diag, bom_offset, text, line_index)];
-            return AnalyzedDocument {
-                syntax_diagnostics,
+        if let Some((start_rel, end_rel)) =
+            check_syntax_nesting(parse_text, MAX_SYNTAX_NESTING_DEPTH)
+        {
+            let start = (start_rel + bom_offset).min(text.len());
+            let end = (end_rel + bom_offset).min(text.len());
+            return ParsedSyntaxResult {
+                syntax_diagnostics: vec![Diagnostic {
+                    range: span_to_range(line_index, text, start, end),
+                    severity: Some(DiagnosticSeverity::Error),
+                    code: Some("syntax-nesting-limit".to_owned()),
+                    source: Some(DIAGNOSTIC_SOURCE.to_owned()),
+                    message: format!(
+                        "Syntax nesting depth exceeds maximum of {MAX_SYNTAX_NESTING_DEPTH} levels"
+                    ),
+                }],
                 imports: Vec::new(),
                 bindings: HashMap::new(),
             };
         }
+
+        if let Some(worker) = &self.parse_worker {
+            return worker.parse(uri, media_type, text);
+        }
+
+        parse_and_extract_in_process(uri, media_type, text)
+    }
+}
+
+/// Parses `text` with `deno_ast` + `vaeljs_module_policy::typescript::strip`
+/// and extracts [`ParsedSyntaxResult`] inside a dedicated 16 MiB stack thread,
+/// dropping `ParsedSource` inside that thread before returning.
+#[must_use]
+pub fn parse_and_extract_in_process(
+    uri: &str,
+    media_type: MediaType,
+    text: &str,
+) -> ParsedSyntaxResult {
+    let uri_owned = uri.to_owned();
+    let full_text = text.to_owned();
+    let run_parse = move || {
+        let line_index = LineIndex::new(&full_text);
+        let (bom_offset, parse_text) = match full_text.strip_prefix('\u{FEFF}') {
+            Some(stripped) => (3usize, stripped),
+            None => (0usize, full_text.as_str()),
+        };
+        let specifier = Url::parse(&uri_owned)
+            .unwrap_or_else(|_| Url::parse("file:///untitled.ts").expect("static url"));
+
+        let parsed = match parse_module(ParseParams {
+            specifier: specifier.clone(),
+            text: parse_text.into(),
+            media_type,
+            capture_tokens: false,
+            scope_analysis: false,
+            maybe_syntax: None,
+        }) {
+            Ok(parsed) => parsed,
+            Err(diag) => {
+                let syntax_diagnostics = vec![parse_diag_to_lsp(
+                    &diag,
+                    bom_offset,
+                    &full_text,
+                    &line_index,
+                )];
+                drop(diag);
+                return ParsedSyntaxResult {
+                    syntax_diagnostics,
+                    imports: Vec::new(),
+                    bindings: HashMap::new(),
+                };
+            }
+        };
+
+        let strip_error = if parsed.diagnostics().is_empty()
+            && matches!(media_type, MediaType::TypeScript | MediaType::Mts)
+        {
+            strip_typescript(&specifier, parse_text.to_owned()).err()
+        } else {
+            None
+        };
+
+        let result = extract_from_parsed_source(
+            &parsed,
+            &specifier,
+            strip_error.as_deref(),
+            bom_offset,
+            &full_text,
+            &line_index,
+        );
+        // Drop the recursive AST strictly inside the 16 MiB stack thread so a
+        // deep AST never overflows the caller thread's smaller stack on drop.
+        drop(parsed);
+        result
     };
 
+    if let Ok(handle) = std::thread::Builder::new()
+        .name("vaeljs-lsp-parse".to_owned())
+        .stack_size(PARSER_THREAD_STACK_BYTES)
+        .spawn(run_parse)
+        && let Ok(res) = handle.join()
+    {
+        return res;
+    }
+
+    parser_resource_limit_result()
+}
+
+fn extract_from_parsed_source(
+    parsed: &deno_ast::ParsedSource,
+    specifier: &Url,
+    strip_error: Option<&str>,
+    bom_offset: usize,
+    text: &str,
+    line_index: &LineIndex,
+) -> ParsedSyntaxResult {
     let mut syntax_diagnostics: Vec<Diagnostic> = parsed
         .diagnostics()
         .iter()
+        .take(MAX_DIAGNOSTICS_PER_DOC)
         .map(|d| parse_diag_to_lsp(d, bom_offset, text, line_index))
         .collect();
 
     if syntax_diagnostics.is_empty()
         && let Some(reason) = strip_error
     {
-        let range = extract_strip_error_range(&specifier, &reason, bom_offset, text, line_index);
+        let range = extract_strip_error_range(specifier, reason, bom_offset, text, line_index);
         syntax_diagnostics.push(Diagnostic {
             range,
             severity: Some(DiagnosticSeverity::Error),
             code: Some("non-erasable-typescript".to_owned()),
             source: Some(DIAGNOSTIC_SOURCE.to_owned()),
-            message: sanitize_for_diagnostic(&reason, MAX_DIAGNOSTIC_PREVIEW_CHARS * 4),
+            message: sanitize_for_diagnostic(reason, MAX_DIAGNOSTIC_PREVIEW_CHARS * 4),
         });
     }
 
@@ -1422,71 +1570,11 @@ fn analyze_document(
         }
     }
 
-    AnalyzedDocument {
+    ParsedSyntaxResult {
         syntax_diagnostics,
         imports,
         bindings,
     }
-}
-
-fn parse_and_strip_on_large_stack(
-    specifier: &Url,
-    parse_text: &str,
-    media_type: MediaType,
-) -> (
-    Result<deno_ast::ParsedSource, deno_ast::ParseDiagnostic>,
-    Option<String>,
-) {
-    let spec_owned = specifier.clone();
-    let text_owned = parse_text.to_owned();
-    let run_parse = move || {
-        let parsed = parse_module(ParseParams {
-            specifier: spec_owned.clone(),
-            text: text_owned.clone().into(),
-            media_type,
-            capture_tokens: false,
-            scope_analysis: false,
-            maybe_syntax: None,
-        });
-        let strip_error = match &parsed {
-            Ok(source)
-                if source.diagnostics().is_empty()
-                    && matches!(media_type, MediaType::TypeScript | MediaType::Mts) =>
-            {
-                strip_typescript(&spec_owned, text_owned).err()
-            }
-            _ => None,
-        };
-        (parsed, strip_error)
-    };
-
-    if let Ok(handle) = std::thread::Builder::new()
-        .name("vaeljs-lsp-parse".to_owned())
-        .stack_size(PARSER_THREAD_STACK_BYTES)
-        .spawn(run_parse)
-        && let Ok(res) = handle.join()
-    {
-        return res;
-    }
-
-    let parsed = parse_module(ParseParams {
-        specifier: specifier.clone(),
-        text: parse_text.into(),
-        media_type,
-        capture_tokens: false,
-        scope_analysis: false,
-        maybe_syntax: None,
-    });
-    let strip_error = match &parsed {
-        Ok(source)
-            if source.diagnostics().is_empty()
-                && matches!(media_type, MediaType::TypeScript | MediaType::Mts) =>
-        {
-            strip_typescript(specifier, parse_text.to_owned()).err()
-        }
-        _ => None,
-    };
-    (parsed, strip_error)
 }
 
 /// Fail-closed linear pre-parse guard protecting `deno_ast` from stack
@@ -1512,7 +1600,10 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
     let mut at_line_start = true;
     let mut prev_was_dot = false;
     let mut prev_was_sign = false;
+    let mut line_ends_open = false;
+    let mut pending_control_header = false;
     let mut template_braces: Vec<usize> = Vec::new();
+    let mut control_paren_depths: Vec<usize> = Vec::new();
 
     while i < len {
         let b = bytes[i];
@@ -1523,6 +1614,10 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
                     at_line_start = true;
                     prev_was_dot = false;
                     prev_was_sign = false;
+                    if !line_ends_open {
+                        stmt_chain_count = 0;
+                        stmt_angle_count = 0;
+                    }
                 }
                 i += 1;
             }
@@ -1535,6 +1630,10 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
                 } else {
                     if b == b'\n' {
                         at_line_start = true;
+                        if !line_ends_open {
+                            stmt_chain_count = 0;
+                            stmt_angle_count = 0;
+                        }
                     }
                     i += 1;
                 }
@@ -1550,6 +1649,8 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
                     at_line_start = false;
                     prev_was_dot = false;
                     prev_was_sign = false;
+                    line_ends_open = false;
+                    pending_control_header = false;
                     i += 1;
                 } else if b == b'\n' {
                     // JS single-line strings cannot span unescaped newlines; fail closed.
@@ -1557,6 +1658,10 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
                     at_line_start = true;
                     prev_was_dot = false;
                     prev_was_sign = false;
+                    line_ends_open = false;
+                    pending_control_header = false;
+                    stmt_chain_count = 0;
+                    stmt_angle_count = 0;
                     i += 1;
                 } else {
                     i += 1;
@@ -1570,6 +1675,8 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
                     at_line_start = false;
                     prev_was_dot = false;
                     prev_was_sign = false;
+                    line_ends_open = false;
+                    pending_control_header = false;
                     i += 1;
                 } else if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
                     template_braces.push(depth);
@@ -1581,6 +1688,8 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
                     at_line_start = false;
                     prev_was_dot = false;
                     prev_was_sign = false;
+                    line_ends_open = true;
+                    pending_control_header = false;
                     i += 2;
                 } else {
                     if b == b'\n' {
@@ -1607,6 +1716,8 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
                     at_line_start = false;
                     prev_was_dot = false;
                     prev_was_sign = false;
+                    line_ends_open = false;
+                    pending_control_header = false;
                     i += 1;
                     continue;
                 }
@@ -1615,12 +1726,18 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
                     at_line_start = false;
                     prev_was_dot = false;
                     prev_was_sign = false;
+                    line_ends_open = false;
+                    pending_control_header = false;
                     i += 1;
                     continue;
                 }
 
                 if b == b'\n' {
                     at_line_start = true;
+                    if !line_ends_open {
+                        stmt_chain_count = 0;
+                        stmt_angle_count = 0;
+                    }
                     i += 1;
                     continue;
                 }
@@ -1637,7 +1754,6 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
                     }
                     let word = &text[start..i];
                     if at_line_start
-                        && depth == 0
                         && !prev_was_dot
                         && matches!(
                             word,
@@ -1662,6 +1778,7 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
                             "if" | "while"
                                 | "for"
                                 | "with"
+                                | "do"
                                 | "await"
                                 | "yield"
                                 | "typeof"
@@ -1679,25 +1796,76 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
                             return Some((start, i));
                         }
                     }
+                    if !prev_was_dot && matches!(word, "if" | "while" | "for" | "with") {
+                        pending_control_header = true;
+                    } else if !prev_was_dot && pending_control_header && word == "await" {
+                        // Keep pending_control_header across `for await (...)`.
+                    } else {
+                        pending_control_header = false;
+                    }
+                    line_ends_open = !prev_was_dot
+                        && matches!(
+                            word,
+                            "if" | "else"
+                                | "while"
+                                | "for"
+                                | "with"
+                                | "do"
+                                | "await"
+                                | "yield"
+                                | "typeof"
+                                | "void"
+                                | "delete"
+                                | "new"
+                                | "keyof"
+                                | "readonly"
+                                | "extends"
+                                | "infer"
+                                | "in"
+                                | "of"
+                                | "instanceof"
+                                | "as"
+                                | "satisfies"
+                                | "is"
+                                | "asserts"
+                        );
                     at_line_start = false;
                     prev_was_dot = false;
                     prev_was_sign = false;
                     continue;
                 }
 
+                let started_at_line_start = at_line_start;
                 at_line_start = false;
 
                 match b {
-                    b'(' | b'[' => {
+                    b'(' => {
+                        if pending_control_header {
+                            control_paren_depths.push(depth);
+                        }
+                        pending_control_header = false;
                         depth += 1;
                         if depth > max_depth {
                             return Some((i, (i + 1).min(len)));
                         }
                         prev_was_dot = false;
                         prev_was_sign = false;
+                        line_ends_open = true;
+                        i += 1;
+                    }
+                    b'[' => {
+                        pending_control_header = false;
+                        depth += 1;
+                        if depth > max_depth {
+                            return Some((i, (i + 1).min(len)));
+                        }
+                        prev_was_dot = false;
+                        prev_was_sign = false;
+                        line_ends_open = true;
                         i += 1;
                     }
                     b'{' => {
+                        pending_control_header = false;
                         depth += 1;
                         if depth > max_depth {
                             return Some((i, (i + 1).min(len)));
@@ -1706,47 +1874,77 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
                         stmt_chain_count = 0;
                         prev_was_dot = false;
                         prev_was_sign = false;
+                        line_ends_open = false;
                         i += 1;
                     }
-                    b')' | b']' => {
+                    b')' => {
+                        pending_control_header = false;
                         depth = depth.saturating_sub(1);
+                        if control_paren_depths.last().copied() == Some(depth) {
+                            control_paren_depths.pop();
+                            line_ends_open = true;
+                        } else {
+                            line_ends_open = false;
+                        }
                         prev_was_dot = false;
                         prev_was_sign = false;
                         i += 1;
                     }
+                    b']' => {
+                        pending_control_header = false;
+                        depth = depth.saturating_sub(1);
+                        prev_was_dot = false;
+                        prev_was_sign = false;
+                        line_ends_open = false;
+                        i += 1;
+                    }
                     b'}' => {
+                        pending_control_header = false;
                         depth = depth.saturating_sub(1);
                         stmt_angle_count = 0;
                         stmt_chain_count = 0;
+                        while control_paren_depths.last().is_some_and(|&d| d >= depth) {
+                            control_paren_depths.pop();
+                        }
                         if template_braces.last().copied() == Some(depth) {
                             template_braces.pop();
                             mode = Mode::Template;
                         }
                         prev_was_dot = false;
                         prev_was_sign = false;
+                        line_ends_open = false;
                         i += 1;
                     }
                     b';' => {
+                        pending_control_header = false;
                         stmt_angle_count = 0;
                         stmt_chain_count = 0;
                         prev_was_dot = false;
                         prev_was_sign = false;
+                        line_ends_open = false;
                         i += 1;
                     }
                     b',' => {
+                        pending_control_header = false;
+                        stmt_angle_count = 0;
                         stmt_chain_count = 0;
                         prev_was_dot = false;
                         prev_was_sign = false;
+                        line_ends_open = true;
                         i += 1;
                     }
                     b'.' => {
+                        pending_control_header = false;
                         prev_was_dot = true;
                         prev_was_sign = false;
+                        line_ends_open = true;
                         i += 1;
                     }
                     b'<' => {
+                        pending_control_header = false;
                         prev_was_dot = false;
                         prev_was_sign = false;
+                        line_ends_open = true;
                         if i + 1 < len && bytes[i + 1] == b'=' {
                             i += 2;
                         } else if i + 1 < len && bytes[i + 1] == b'<' {
@@ -1764,17 +1962,27 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
                         }
                     }
                     b'>' => {
+                        pending_control_header = false;
                         prev_was_dot = false;
                         prev_was_sign = false;
                         if i + 1 < len && bytes[i + 1] == b'=' {
+                            line_ends_open = true;
                             i += 2;
                         } else {
+                            if stmt_angle_count > 0 {
+                                stmt_angle_count -= 1;
+                                line_ends_open = false;
+                            } else {
+                                line_ends_open = true;
+                            }
                             i += 1;
                         }
                     }
                     b'=' => {
+                        pending_control_header = false;
                         prev_was_dot = false;
                         prev_was_sign = false;
+                        line_ends_open = true;
                         if i + 1 < len && bytes[i + 1] == b'>' {
                             stmt_chain_count += 1;
                             if stmt_chain_count > max_depth {
@@ -1796,9 +2004,34 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
                         }
                     }
                     b'!' => {
+                        pending_control_header = false;
                         prev_was_dot = false;
                         prev_was_sign = false;
                         if i + 1 < len && bytes[i + 1] == b'=' {
+                            line_ends_open = true;
+                            if i + 2 < len && bytes[i + 2] == b'=' {
+                                i += 3;
+                            } else {
+                                i += 2;
+                            }
+                        } else {
+                            stmt_chain_count += 1;
+                            if stmt_chain_count > max_depth {
+                                return Some((i, (i + 1).min(len)));
+                            }
+                            // Postfix TS non-null (`foo!`) after a closed token leaves the line closed.
+                            line_ends_open = started_at_line_start || line_ends_open;
+                            i += 1;
+                        }
+                    }
+                    b'?' => {
+                        pending_control_header = false;
+                        prev_was_dot = false;
+                        prev_was_sign = false;
+                        line_ends_open = true;
+                        if i + 1 < len && bytes[i + 1] == b'.' {
+                            i += 2;
+                        } else if i + 1 < len && bytes[i + 1] == b'?' {
                             if i + 2 < len && bytes[i + 2] == b'=' {
                                 i += 3;
                             } else {
@@ -1812,22 +2045,11 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
                             i += 1;
                         }
                     }
-                    b'?' => {
-                        prev_was_dot = false;
-                        prev_was_sign = false;
-                        if i + 1 < len && bytes[i + 1] == b'.' {
-                            i += 2;
-                        } else {
-                            stmt_chain_count += 1;
-                            if stmt_chain_count > max_depth {
-                                return Some((i, (i + 1).min(len)));
-                            }
-                            i += 1;
-                        }
-                    }
                     b'*' => {
+                        pending_control_header = false;
                         prev_was_dot = false;
                         prev_was_sign = false;
+                        line_ends_open = true;
                         if i + 1 < len && bytes[i + 1] == b'*' {
                             stmt_chain_count += 1;
                             if stmt_chain_count > max_depth {
@@ -1839,8 +2061,10 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
                         }
                     }
                     b'~' | b':' => {
+                        pending_control_header = false;
                         prev_was_dot = false;
                         prev_was_sign = false;
+                        line_ends_open = true;
                         stmt_chain_count += 1;
                         if stmt_chain_count > max_depth {
                             return Some((i, (i + 1).min(len)));
@@ -1848,9 +2072,15 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
                         i += 1;
                     }
                     b'+' | b'-' => {
+                        pending_control_header = false;
                         prev_was_dot = false;
                         if i + 1 < len && bytes[i + 1] == b {
                             prev_was_sign = false;
+                            line_ends_open = started_at_line_start || line_ends_open;
+                            i += 2;
+                        } else if i + 1 < len && bytes[i + 1] == b'=' {
+                            prev_was_sign = false;
+                            line_ends_open = true;
                             i += 2;
                         } else {
                             if prev_was_sign {
@@ -1860,12 +2090,22 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
                                 }
                             }
                             prev_was_sign = true;
+                            line_ends_open = true;
                             i += 1;
                         }
                     }
-                    _ => {
+                    b'&' | b'|' | b'^' | b'%' | b'/' => {
+                        pending_control_header = false;
                         prev_was_dot = false;
                         prev_was_sign = false;
+                        line_ends_open = true;
+                        i += 1;
+                    }
+                    _ => {
+                        pending_control_header = false;
+                        prev_was_dot = false;
+                        prev_was_sign = false;
+                        line_ends_open = false;
                         i += 1;
                     }
                 }
@@ -3220,6 +3460,12 @@ mod tests {
             format!("{}x();", "if (a) ".repeat(2000)),
             format!("let x = {}1;", "a = ".repeat(2000)),
             format!("let x = {}1;", "+ - ".repeat(1000)),
+            format!("{}1;{}", "do ".repeat(5000), " while (0);".repeat(5000)),
+            format!("let x = {}1;", "a =\n".repeat(300)),
+            format!("{}x();", "if (a)\n".repeat(300)),
+            format!("type F = {}number;", "() =>\n".repeat(300)),
+            format!("type T = {}number{};", "A<\n".repeat(300), ">".repeat(300)),
+            format!("{}true;", "!\n".repeat(300)),
         ];
         for payload in adversarial {
             assert!(
@@ -3257,5 +3503,63 @@ mod tests {
         }
         big_obj.push_str("];");
         assert!(check_syntax_nesting(&big_obj, MAX_SYNTAX_NESTING_DEPTH).is_none());
+    }
+
+    #[test]
+    fn syntax_nesting_guard_allows_normal_semicolon_free_ts_and_comma_generics() {
+        // 1. Semicolon-free function body with 150 `const r = await step()` and 150 `a = 1` lines.
+        let mut fn_body = String::from("async function run() {\n  let a = 0\n");
+        for i in 0..150 {
+            fn_body.push_str(&format!("  const r_{i} = await step()\n"));
+        }
+        for _ in 0..150 {
+            fn_body.push_str("  a = 1\n");
+        }
+        for i in 0..150 {
+            fn_body.push_str(&format!("  cfg.f_{i} = obj.val!\n"));
+        }
+        fn_body.push_str("}\n");
+        assert!(
+            check_syntax_nesting(&fn_body, MAX_SYNTAX_NESTING_DEPTH).is_none(),
+            "unexpected false positive in semicolon-free function body"
+        );
+
+        // 2. Semicolon-free TS interface with 200 `f_i: string` fields (plus generic fields).
+        let mut iface = String::from("interface BigModel {\n");
+        for i in 0..200 {
+            iface.push_str(&format!("  f_{i}: string\n"));
+        }
+        for i in 0..200 {
+            iface.push_str(&format!("  g_{i}: Array<string>\n"));
+        }
+        iface.push_str("}\n");
+        assert!(
+            check_syntax_nesting(&iface, MAX_SYNTAX_NESTING_DEPTH).is_none(),
+            "unexpected false positive in semicolon-free interface"
+        );
+
+        // 3. Object/type literal with 200 comma-separated generics.
+        let mut generics = String::from("type RecordFields = { ");
+        for i in 0..200 {
+            generics.push_str(&format!("k{i}: Box<number>, "));
+        }
+        generics.push_str("};");
+        assert!(
+            check_syntax_nesting(&generics, MAX_SYNTAX_NESTING_DEPTH).is_none(),
+            "unexpected false positive in comma-separated generics"
+        );
+    }
+
+    #[test]
+    fn parse_and_extract_in_process_returns_pure_serializable_result() {
+        let result = parse_and_extract_in_process(
+            "file:///mod.ts",
+            MediaType::TypeScript,
+            "import { readTextFile } from \"vael:fs\";\nexport const v: number = 1;\n",
+        );
+        assert!(result.syntax_diagnostics.is_empty());
+        assert_eq!(result.imports.len(), 1);
+        assert_eq!(result.imports[0].specifier, "vael:fs");
+        assert!(result.bindings.contains_key("readTextFile"));
     }
 }
