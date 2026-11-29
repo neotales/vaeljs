@@ -308,7 +308,7 @@
 
         class OutgoingMessage extends Writable {
             constructor() {
-                super();
+                super({ autoDestroy: false });
                 this.socket = null;
                 this.headersSent = false;
                 this.sendDate = true;
@@ -587,7 +587,10 @@
             }
 
             createConnection(options, cb) {
-                return netMod.connect(options, cb);
+                const connectOpts = options && typeof options === "object"
+                    ? { ...options, path: options.socketPath }
+                    : options;
+                return netMod.connect(connectOpts, cb);
             }
 
             _acquireSocket(options) {

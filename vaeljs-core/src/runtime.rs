@@ -718,7 +718,8 @@ impl Runtime {
             feature = "vael-http",
             feature = "vael-redis",
             feature = "vael-nats",
-            feature = "vael-amqp"
+            feature = "vael-amqp",
+            feature = "node-compat"
         ))]
         driver_builder.enable_io();
         let driver = driver_builder.build().map_err(Error::Executor)?;
@@ -729,7 +730,8 @@ impl Runtime {
             feature = "vael-http",
             feature = "vael-redis",
             feature = "vael-nats",
-            feature = "vael-amqp"
+            feature = "vael-amqp",
+            feature = "node-compat"
         ))]
         ops_builder.enable_io();
         let ops = match ops_builder.build() {

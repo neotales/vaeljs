@@ -3224,10 +3224,10 @@
     // registry name is never a key: bare imports are not built-in modules.
     const modules = new Map([
         ["vael:age", age],
+        // __VAEL_AMQP_REGISTRY_ENTRY__
         // __VAEL_ANSI_REGISTRY_ENTRY__
         // __VAEL_ARCHIVE_REGISTRY_ENTRY__
         ["vael:assert", assert],
-        // __VAEL_AMQP_REGISTRY_ENTRY__
         // __VAEL_NATIVE_ENTRIES__
         ["vael:console", consoleModule],
         ["vael:cron", cron],

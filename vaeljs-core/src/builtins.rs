@@ -945,13 +945,13 @@ const UUID_V7_MODULE: &str = include_str!("builtins/uuid-v7.esm.js");
 /// specifier and `Vael.getBuiltInModule` requires the canonical form.
 const BUILTINS: &[(&str, &str)] = &[
     ("age", AGE_SPECIFIER),
+    #[cfg(feature = "vael-amqp")]
+    ("amqp", AMQP_SPECIFIER),
     #[cfg(feature = "vael-ansi")]
     ("ansi", ANSI_SPECIFIER),
     #[cfg(feature = "vael-archive")]
     ("archive", ARCHIVE_SPECIFIER),
     ("assert", ASSERT_SPECIFIER),
-    #[cfg(feature = "vael-amqp")]
-    ("amqp", AMQP_SPECIFIER),
     #[cfg(feature = "vael-chars")]
     ("chars", CHARS_SPECIFIER),
     ("console", CONSOLE_SPECIFIER),
@@ -1165,14 +1165,21 @@ mod tests {
     #[test]
     fn implemented_specifiers_lists_canonical_names_only() {
         let list = implemented_specifiers();
-        match (cfg!(feature = "vael-ansi"), cfg!(feature = "vael-archive")) {
-            (true, true) => {
-                assert!(list.starts_with("vael:age, vael:ansi, vael:archive, vael:assert"))
-            }
-            (true, false) => assert!(list.starts_with("vael:age, vael:ansi, vael:assert")),
-            (false, true) => assert!(list.starts_with("vael:age, vael:archive, vael:assert")),
-            (false, false) => assert!(list.starts_with("vael:age, vael:assert")),
-        }
+        let expected_prefix = match (
+            cfg!(feature = "vael-amqp"),
+            cfg!(feature = "vael-ansi"),
+            cfg!(feature = "vael-archive"),
+        ) {
+            (true, true, true) => "vael:age, vael:amqp, vael:ansi, vael:archive, vael:assert",
+            (true, true, false) => "vael:age, vael:amqp, vael:ansi, vael:assert",
+            (true, false, true) => "vael:age, vael:amqp, vael:archive, vael:assert",
+            (true, false, false) => "vael:age, vael:amqp, vael:assert",
+            (false, true, true) => "vael:age, vael:ansi, vael:archive, vael:assert",
+            (false, true, false) => "vael:age, vael:ansi, vael:assert",
+            (false, false, true) => "vael:age, vael:archive, vael:assert",
+            (false, false, false) => "vael:age, vael:assert",
+        };
+        assert!(list.starts_with(expected_prefix));
         assert!(list.ends_with("vael:uuid/v4, vael:uuid/v7"));
         assert!(!list.contains(", age"));
     }

@@ -1,0 +1,676 @@
+//! V8 integration tests for all 14 Tier 2 `node:*` compatibility modules:
+//! `node:net`, `node:tls`, `node:http`, `node:https`, `node:dns`, `node:dns/promises`,
+//! `node:tty`, `node:readline`, `node:readline/promises`, `node:async_hooks`,
+//! `node:diagnostics_channel`, `node:perf_hooks`, `node:module`, and `node:console`.
+
+#![cfg(feature = "node-compat")]
+
+use std::fs;
+use std::net::UdpSocket;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use vaeljs_core::{Runtime, RuntimeOptions};
+
+fn run_js(source: &str) -> Result<Option<i32>, vaeljs_core::Error> {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("main.mjs");
+    fs::write(&file, source).expect("write source");
+    let mut runtime = Runtime::with_options(RuntimeOptions::default()).expect("runtime");
+    runtime.run_file(&file)?;
+    Ok(runtime.exit_code())
+}
+
+fn generate_localhost_cert() -> (String, String) {
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+            .expect("generate self-signed cert");
+    (certified.cert.pem(), certified.signing_key.serialize_pem())
+}
+
+fn encode_dns_name(name: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for label in name.trim_end_matches('.').split('.') {
+        if label.is_empty() {
+            continue;
+        }
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    out
+}
+
+fn spawn_mock_dns_server() -> (u16, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+    let sock = UdpSocket::bind("127.0.0.1:0").expect("bind mock dns udp");
+    sock.set_read_timeout(Some(Duration::from_millis(50)))
+        .expect("set read timeout");
+    let port = sock.local_addr().expect("local addr").port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+
+    let handle = std::thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        while !stop_flag.load(Ordering::Relaxed) {
+            let Ok((len, peer)) = sock.recv_from(&mut buf) else {
+                continue;
+            };
+            if len < 17 {
+                continue;
+            }
+            let req = &buf[..len];
+            // Walk QNAME to find QTYPE/QCLASS.
+            let mut idx = 12;
+            while idx < len {
+                let l = req[idx] as usize;
+                idx += 1;
+                if l == 0 {
+                    break;
+                }
+                idx += l;
+            }
+            if idx + 4 > len {
+                continue;
+            }
+            let qtype = u16::from_be_bytes([req[idx], req[idx + 1]]);
+            let qend = idx + 4;
+
+            let mut resp = Vec::with_capacity(256);
+            resp.extend_from_slice(&req[0..2]); // TXID
+            resp.extend_from_slice(&[0x85, 0x80]); // QR=1, AA=1, RD=1, RA=1
+            resp.extend_from_slice(&[0x00, 0x01]); // QDCOUNT=1
+            resp.extend_from_slice(&[0x00, 0x01]); // ANCOUNT=1
+            resp.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // NSCOUNT=0, ARCOUNT=0
+            resp.extend_from_slice(&req[12..qend]);
+
+            // Answer RR: pointer to offset 12 (0xC00C)
+            resp.extend_from_slice(&[0xC0, 0x0C]);
+            resp.extend_from_slice(&qtype.to_be_bytes());
+            resp.extend_from_slice(&1u16.to_be_bytes()); // CLASS IN
+            resp.extend_from_slice(&60u32.to_be_bytes()); // TTL 60
+
+            let rdata: Vec<u8> = match qtype {
+                1 => vec![127, 0, 0, 42],                                   // A
+                28 => vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], // AAAA (::1)
+                16 => {
+                    // TXT
+                    let txt = b"v=spf1 ~all";
+                    let mut v = vec![txt.len() as u8];
+                    v.extend_from_slice(txt);
+                    v
+                }
+                15 => {
+                    // MX
+                    let mut v = vec![0x00, 0x0A]; // priority 10
+                    v.extend_from_slice(&encode_dns_name("mail.example.test"));
+                    v
+                }
+                5 => encode_dns_name("target.example.test"), // CNAME
+                12 => encode_dns_name("ptr.example.test"),   // PTR
+                33 => {
+                    // SRV: priority=1, weight=5, port=8443, target=svc.example.test
+                    let mut v = Vec::new();
+                    v.extend_from_slice(&1u16.to_be_bytes());
+                    v.extend_from_slice(&5u16.to_be_bytes());
+                    v.extend_from_slice(&8443u16.to_be_bytes());
+                    v.extend_from_slice(&encode_dns_name("svc.example.test"));
+                    v
+                }
+                _ => continue,
+            };
+
+            resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            resp.extend_from_slice(&rdata);
+            let _ = sock.send_to(&resp, peer);
+        }
+    });
+
+    (port, stop, handle)
+}
+
+#[test]
+fn v8_node_net_tcp_unix_and_ip_helpers() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let unix_path_js =
+        serde_json::to_string(&dir.path().join("echo.sock").to_string_lossy().into_owned())
+            .expect("serialize path");
+
+    let script = format!(
+        r#"
+import assert from "node:assert/strict";
+import net from "node:net";
+
+assert.equal(net.isIP("127.0.0.1"), 4);
+assert.equal(net.isIP("::1"), 6);
+assert.equal(net.isIP("not-an-ip"), 0);
+assert.equal(net.isIPv4("10.0.0.1"), true);
+assert.equal(net.isIPv6("::1"), true);
+
+const sa = new net.SocketAddress({{ address: "127.0.0.1", port: 8080, family: "ipv4" }});
+assert.equal(sa.address, "127.0.0.1");
+assert.equal(sa.port, 8080);
+
+const bl = new net.BlockList();
+bl.addAddress("192.0.2.1");
+bl.addSubnet("10.0.0.0", 8, "ipv4");
+bl.addRange("198.51.100.10", "198.51.100.20", "ipv4");
+assert.equal(bl.check("192.0.2.1"), true);
+assert.equal(bl.check("10.20.30.40"), true);
+assert.equal(bl.check("198.51.100.15"), true);
+assert.equal(bl.check("8.8.8.8"), false);
+
+// Loopback TCP echo server + client + SAB rejection
+await new Promise((resolve, reject) => {{
+    const server = net.createServer((sock) => {{
+        sock.setNoDelay(true);
+        sock.setKeepAlive(true, 1000);
+        sock.on("data", (chunk) => {{
+            sock.write("echo:" + chunk.toString("utf8"));
+        }});
+        sock.on("end", () => sock.end());
+    }});
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {{
+        const addr = server.address();
+        assert.ok(addr && addr.port > 0);
+        const client = net.connect({{ host: "127.0.0.1", port: addr.port }}, () => {{
+            client.write("ping-tcp");
+        }});
+        let received = "";
+        client.on("data", (chunk) => {{
+            received += chunk.toString("utf8");
+            if (received === "echo:ping-tcp") {{
+                client.end();
+            }}
+        }});
+        client.on("close", async () => {{
+            // Also verify SharedArrayBuffer write is rejected
+            await new Promise((ok, fail) => {{
+                const sabClient = net.connect({{ host: "127.0.0.1", port: addr.port }}, () => {{
+                    let sawErr = null;
+                    sabClient.on("error", (err) => {{
+                        sawErr = err;
+                        sabClient.destroy();
+                    }});
+                    sabClient.on("close", () => {{
+                        try {{
+                            assert.match(String(sawErr), /SharedArrayBuffer/);
+                            ok();
+                        }} catch (e) {{
+                            fail(e);
+                        }}
+                    }});
+                    sabClient.write(new Uint8Array(new SharedArrayBuffer(4)), (err) => {{
+                        if (!sawErr) sawErr = err;
+                        sabClient.destroy();
+                    }});
+                }});
+            }});
+            server.close(() => resolve());
+        }});
+        client.on("error", reject);
+    }});
+}});
+
+if ({is_unix}) {{
+    await new Promise((resolve, reject) => {{
+        const sockPath = {unix_path_js};
+        const unixServer = net.createServer((sock) => {{
+            sock.on("data", (chunk) => sock.end("unix:" + chunk.toString("utf8")));
+            sock.on("end", () => {{ if (!sock.writableEnded) sock.end(); }});
+        }});
+        unixServer.on("error", reject);
+        unixServer.listen(sockPath, () => {{
+            const client = net.connect(sockPath, () => {{
+                client.write("hello");
+            }});
+            let out = "";
+            client.on("data", (d) => {{ out += d.toString("utf8"); }});
+            client.on("end", () => {{
+                assert.equal(out, "unix:hello");
+                client.end();
+            }});
+            client.on("close", () => {{
+                unixServer.close(() => resolve());
+            }});
+            client.on("error", reject);
+        }});
+    }});
+}}
+"#,
+        is_unix = cfg!(unix),
+        unix_path_js = unix_path_js,
+    );
+
+    assert_eq!(run_js(&script).expect("tcp/unix net test"), None);
+}
+
+#[test]
+fn v8_node_tls_loopback_fail_closed_and_custom_ca() {
+    let (cert_pem, key_pem) = generate_localhost_cert();
+    let cert_js = serde_json::to_string(&cert_pem).expect("cert json");
+    let key_js = serde_json::to_string(&key_pem).expect("key json");
+
+    let script = format!(
+        r#"
+import assert from "node:assert/strict";
+import tls from "node:tls";
+import {{ Buffer }} from "node:buffer";
+
+assert.ok(Array.isArray(tls.rootCertificates));
+assert.ok(tls.rootCertificates.length > 50);
+assert.ok(tls.rootCertificates[0].includes("BEGIN CERTIFICATE"));
+
+const certPem = {cert_js};
+const keyPem = {key_js};
+
+await new Promise((resolve, reject) => {{
+    // Pass cert/key as Buffer to exercise PEM normalization
+    const server = tls.createServer({{
+        key: Buffer.from(keyPem, "utf8"),
+        cert: Buffer.from(certPem, "utf8"),
+    }}, (sock) => {{
+        sock.on("error", () => {{}});
+        sock.on("data", (chunk) => {{
+            sock.write("tls:" + chunk.toString("utf8"));
+            sock.end();
+        }});
+        sock.on("end", () => {{
+            if (!sock.writableEnded) sock.end();
+        }});
+    }});
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", async () => {{
+        const {{ port }} = server.address();
+        try {{
+            // 1. Valid custom CA + localhost SNI succeeds
+            await new Promise((ok, fail) => {{
+                const client = tls.connect({{
+                    host: "127.0.0.1",
+                    port,
+                    servername: "localhost",
+                    ca: Buffer.from(certPem, "utf8"),
+                }}, () => {{
+                    const peer = client.getPeerCertificate();
+                    assert.ok(peer && typeof peer.fingerprint256 === "string");
+                    assert.ok(typeof client.getProtocol() === "string");
+                    client.write("secret-msg");
+                }});
+                let out = "";
+                client.on("data", (d) => {{ out += d.toString("utf8"); }});
+                client.on("end", () => {{
+                    assert.equal(out, "tls:secret-msg");
+                    client.end();
+                }});
+                client.on("close", () => ok());
+                client.on("error", fail);
+            }});
+
+            // 2. Missing custom CA fails closed
+            await new Promise((ok, fail) => {{
+                const bad = tls.connect({{
+                    host: "127.0.0.1",
+                    port,
+                    servername: "localhost",
+                }}, () => fail(new Error("expected untrusted self-signed cert to be rejected")));
+                bad.on("error", () => ok());
+            }});
+
+            // 3. Custom checkServerIdentity mismatch fails closed
+            await new Promise((ok, fail) => {{
+                const mismatch = tls.connect({{
+                    host: "127.0.0.1",
+                    port,
+                    servername: "localhost",
+                    ca: certPem,
+                    checkServerIdentity: () => new Error("ERR_TLS_CERT_ALTNAME_INVALID"),
+                }}, () => fail(new Error("expected checkServerIdentity to fail connection")));
+                mismatch.on("error", () => ok());
+            }});
+
+            server.close(() => resolve());
+        }} catch (err) {{
+            server.close(() => reject(err));
+        }}
+    }});
+}});
+"#
+    );
+
+    assert_eq!(run_js(&script).expect("tls loopback test"), None);
+}
+
+#[test]
+fn v8_node_http_and_https_loopback_and_header_validation() {
+    let (cert_pem, key_pem) = generate_localhost_cert();
+    let cert_js = serde_json::to_string(&cert_pem).expect("cert json");
+    let key_js = serde_json::to_string(&key_pem).expect("key json");
+
+    let script = format!(
+        r#"
+import assert from "node:assert/strict";
+import http from "node:http";
+import https from "node:https";
+
+assert.ok(Array.isArray(http.METHODS) && http.METHODS.includes("GET"));
+assert.equal(http.STATUS_CODES[200], "OK");
+assert.throws(() => http.validateHeaderName("Bad\r\nHeader"));
+assert.throws(() => http.validateHeaderValue("x-test", "ok\r\nEvil: 1"));
+
+await new Promise((resolve, reject) => {{
+    const server = http.createServer((req, res) => {{
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {{
+            const body = chunks.map((b) => b.toString("utf8")).join("");
+            res.writeHead(201, {{ "content-type": "application/json", "x-echo": "yes" }});
+            res.end(JSON.stringify({{ method: req.method, url: req.url, body }}));
+        }});
+    }});
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {{
+        const {{ port }} = server.address();
+        const req = http.request({{
+            host: "127.0.0.1",
+            port,
+            path: "/items?q=1",
+            method: "POST",
+            headers: {{ "content-type": "text/plain" }},
+        }}, (res) => {{
+            assert.equal(res.statusCode, 201);
+            assert.equal(res.headers["x-echo"], "yes");
+            let data = "";
+            res.on("data", (d) => {{ data += d.toString("utf8"); }});
+            res.on("end", () => {{
+                const parsed = JSON.parse(data);
+                assert.equal(parsed.method, "POST");
+                assert.equal(parsed.url, "/items?q=1");
+                assert.equal(parsed.body, "payload-body");
+                server.close(() => resolve());
+            }});
+        }});
+        req.on("error", reject);
+        req.end("payload-body");
+    }});
+}});
+
+const certPem = {cert_js};
+const keyPem = {key_js};
+
+await new Promise((resolve, reject) => {{
+    const server = https.createServer({{ key: keyPem, cert: certPem }}, (req, res) => {{
+        res.writeHead(200, {{ "content-type": "text/plain" }});
+        res.end("https-ok:" + req.url);
+    }});
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", async () => {{
+        const {{ port }} = server.address();
+        try {{
+            await new Promise((ok, fail) => {{
+                https.get({{
+                    host: "127.0.0.1",
+                    port,
+                    path: "/secure",
+                    servername: "localhost",
+                    ca: certPem,
+                }}, (res) => {{
+                    assert.equal(res.statusCode, 200);
+                    let body = "";
+                    res.on("data", (c) => {{ body += c.toString("utf8"); }});
+                    res.on("end", () => {{
+                        assert.equal(body, "https-ok:/secure");
+                        ok();
+                    }});
+                }}).on("error", fail);
+            }});
+
+            // Without CA, https.get fails closed
+            await new Promise((ok, fail) => {{
+                https.get({{
+                    host: "127.0.0.1",
+                    port,
+                    path: "/fail",
+                    servername: "localhost",
+                }}, () => fail(new Error("expected https without ca to reject")))
+                    .on("error", () => ok());
+            }});
+
+            server.close(() => resolve());
+        }} catch (err) {{
+            server.close(() => reject(err));
+        }}
+    }});
+}});
+"#
+    );
+
+    assert_eq!(run_js(&script).expect("http/https loopback test"), None);
+}
+
+#[test]
+fn v8_node_dns_lookup_and_udp_resolver() {
+    let (port, stop, handle) = spawn_mock_dns_server();
+    let script = format!(
+        r#"
+import assert from "node:assert/strict";
+import dns from "node:dns";
+import dnsPromises from "node:dns/promises";
+
+assert.equal(dns.promises, dnsPromises);
+assert.equal(dnsPromises.promises, dnsPromises);
+assert.ok(Array.isArray(dns.getServers()));
+
+const looked = await dnsPromises.lookup("localhost");
+assert.ok(looked.address === "127.0.0.1" || looked.address === "::1");
+assert.ok(looked.family === 4 || looked.family === 6);
+
+const svc = await dnsPromises.lookupService("127.0.0.1", 80);
+assert.equal(svc.service, "http");
+assert.ok(typeof svc.hostname === "string" && svc.hostname.length > 0);
+
+const resolver = new dnsPromises.Resolver();
+resolver.setServers(["127.0.0.1:{port}"]);
+
+assert.deepEqual(await resolver.resolve4("example.test"), ["127.0.0.42"]);
+assert.deepEqual(await resolver.resolve6("example.test"), ["::1"]);
+assert.deepEqual(await resolver.resolveTxt("example.test"), [["v=spf1 ~all"]]);
+assert.deepEqual(await resolver.resolveMx("example.test"), [
+    {{ priority: 10, exchange: "mail.example.test" }},
+]);
+assert.deepEqual(await resolver.resolveCname("example.test"), ["target.example.test"]);
+assert.deepEqual(await resolver.resolveSrv("example.test"), [
+    {{ priority: 1, weight: 5, port: 8443, name: "svc.example.test" }},
+]);
+assert.deepEqual(await resolver.reverse("127.0.0.1"), ["ptr.example.test"]);
+
+await new Promise((resolve, reject) => {{
+    const cbResolver = new dns.Resolver();
+    cbResolver.setServers(["127.0.0.1:{port}"]);
+    cbResolver.resolve4("example.test", (err, addrs) => {{
+        if (err) return reject(err);
+        assert.deepEqual(addrs, ["127.0.0.42"]);
+        resolve();
+    }});
+}});
+"#
+    );
+
+    let res = run_js(&script);
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    assert_eq!(res.expect("dns resolver test"), None);
+}
+
+#[test]
+fn v8_node_async_hooks_als_propagation_across_async_timers_nexttick() {
+    let script = r#"
+import assert from "node:assert/strict";
+import {
+    AsyncLocalStorage,
+    AsyncResource,
+    executionAsyncId,
+    triggerAsyncId,
+} from "node:async_hooks";
+import process from "node:process";
+import timers from "node:timers";
+
+const als = new AsyncLocalStorage();
+assert.equal(als.getStore(), undefined);
+
+const syncVal = als.run({ id: "sync" }, () => {
+    assert.equal(als.getStore().id, "sync");
+    return als.exit(() => {
+        assert.equal(als.getStore(), undefined);
+        return "exited";
+    });
+});
+assert.equal(syncVal, "exited");
+assert.equal(als.getStore(), undefined);
+
+// Async/await + Promise.then + concurrent Promise.all isolation
+async function worker(label, delayMs) {
+    return als.run({ label }, async () => {
+        assert.equal(als.getStore().label, label);
+        await new Promise((r) => timers.setTimeout(r, delayMs));
+        assert.equal(als.getStore().label, label);
+        const chained = await Promise.resolve().then(() => als.getStore().label);
+        assert.equal(chained, label);
+        await new Promise((r) => process.nextTick(r));
+        assert.equal(als.getStore().label, label);
+        await new Promise((r) => timers.setImmediate(r));
+        assert.equal(als.getStore().label, label);
+        return als.getStore().label;
+    });
+}
+
+const results = await Promise.all([worker("req-A", 15), worker("req-B", 5)]);
+assert.deepEqual(results, ["req-A", "req-B"]);
+assert.equal(als.getStore(), undefined);
+
+// AsyncResource preserves context explicitly across runInAsyncScope
+const res = als.run({ tag: "resource" }, () => new AsyncResource("CustomJob"));
+assert.equal(als.getStore(), undefined);
+const insideRes = res.runInAsyncScope(() => {
+    assert.ok(executionAsyncId() > 0);
+    assert.ok(triggerAsyncId() >= 0);
+    return als.getStore()?.tag;
+});
+assert.equal(insideRes, "resource");
+res.emitDestroy();
+"#;
+
+    assert_eq!(run_js(script).expect("async_hooks test"), None);
+}
+
+#[test]
+fn v8_node_tier2_remaining_modules_and_zero_global_leakage() {
+    let script = r#"
+import assert from "node:assert/strict";
+import {
+    PerformanceObserver,
+    constants as perfConstants,
+    monitorEventLoopDelay,
+    performance,
+} from "node:perf_hooks";
+import dc from "node:diagnostics_channel";
+import tty from "node:tty";
+import readline from "node:readline";
+import readlinePromises from "node:readline/promises";
+import nodeModule from "node:module";
+import { Console } from "node:console";
+import { PassThrough, Writable } from "node:stream";
+
+// Zero ambient globalThis leakage
+for (const forbidden of [
+    "performance",
+    "AsyncLocalStorage",
+    "process",
+    "Buffer",
+    "setTimeout",
+    "setImmediate",
+]) {
+    assert.equal(
+        Object.prototype.hasOwnProperty.call(globalThis, forbidden),
+        false,
+        `globalThis.${forbidden} leaked`,
+    );
+}
+
+// node:perf_hooks
+assert.ok(typeof performance.now() === "number");
+assert.ok(typeof perfConstants === "object");
+const observed = [];
+const obs = new PerformanceObserver((list) => {
+    for (const e of list.getEntries()) observed.push(e.name);
+});
+obs.observe({ entryTypes: ["mark", "measure"] });
+performance.mark("t-start");
+performance.mark("t-end");
+const m = performance.measure("t-span", "t-start", "t-end");
+assert.equal(m.name, "t-span");
+await Promise.resolve();
+assert.ok(observed.includes("t-start") && observed.includes("t-span"));
+obs.disconnect();
+const eld = monitorEventLoopDelay();
+eld.enable();
+eld.disable();
+
+// node:diagnostics_channel
+const ch = dc.channel("vael:test-ch");
+assert.equal(ch.hasSubscribers, false);
+const seen = [];
+const onMsg = (msg) => seen.push(msg);
+dc.subscribe("vael:test-ch", onMsg);
+assert.equal(dc.hasSubscribers("vael:test-ch"), true);
+ch.publish({ ok: 1 });
+assert.deepEqual(seen, [{ ok: 1 }]);
+dc.unsubscribe("vael:test-ch", onMsg);
+assert.equal(dc.hasSubscribers("vael:test-ch"), false);
+
+// node:tty
+assert.equal(tty.isatty(-1), false);
+assert.equal(typeof tty.ReadStream, "function");
+assert.equal(typeof tty.WriteStream, "function");
+
+// node:readline & node:readline/promises
+const input1 = new PassThrough();
+const rl = readline.createInterface({ input: input1 });
+const lines = [];
+rl.on("line", (line) => lines.push(line));
+input1.write("alpha\nbeta\n");
+input1.end();
+await new Promise((r) => rl.once("close", r));
+assert.deepEqual(lines, ["alpha", "beta"]);
+
+const input2 = new PassThrough();
+const output2 = new PassThrough();
+const rlp = readlinePromises.createInterface({ input: input2, output: output2 });
+const qPromise = rlp.question("Prompt? ");
+input2.write("answer-42\n");
+assert.equal(await qPromise, "answer-42");
+rlp.close();
+
+// node:module
+assert.equal(nodeModule.builtinModules.length, 39);
+assert.equal(nodeModule.isBuiltin("node:net"), true);
+assert.equal(nodeModule.isBuiltin("net"), true);
+assert.equal(nodeModule.isBuiltin("vael:fs"), false);
+assert.equal(typeof nodeModule.createRequire, "function");
+assert.equal(typeof nodeModule.syncBuiltinESMExports, "function");
+
+// node:console
+const logged = [];
+const sink = new Writable({
+    write(chunk, _enc, cb) {
+        logged.push(chunk.toString("utf8"));
+        cb();
+    },
+});
+const c = new Console({ stdout: sink, stderr: sink });
+c.log("hello", 123);
+assert.ok(logged.join("").includes("hello 123"));
+"#;
+
+    assert_eq!(run_js(script).expect("remaining tier2 test"), None);
+}

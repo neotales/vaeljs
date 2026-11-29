@@ -427,6 +427,8 @@ mod loader;
 mod messaging;
 #[cfg(feature = "node-compat")]
 mod node_compat;
+#[cfg(feature = "node-compat")]
+mod node_net_tls_dns;
 #[cfg(feature = "npm")]
 mod npm_loader;
 mod os;

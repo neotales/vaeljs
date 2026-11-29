@@ -259,7 +259,7 @@
 
         class PromisesResolver extends ResolverBase {}
 
-        dnsPromisesMod = Object.freeze({
+        dnsPromisesMod = {
             ...DNS_CONSTANTS,
             Resolver: PromisesResolver,
             getDefaultResultOrder: getDefaultResultOrderFn,
@@ -281,7 +281,9 @@
             reverse: (ip) => defaultPromisesResolver.reverse(ip),
             setDefaultResultOrder: setDefaultResultOrderFn,
             setServers: setServersFn,
-        });
+        };
+        dnsPromisesMod.promises = dnsPromisesMod;
+        Object.freeze(dnsPromisesMod);
 
         function wrapDnsCallback(promise, callback) {
             if (typeof callback !== "function") {

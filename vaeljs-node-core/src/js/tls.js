@@ -323,7 +323,21 @@
             }
 
             _final(callback) {
-                callback();
+                const doEnd = () => {
+                    if (this._tlsId === null || this.destroyed || typeof host.tlsEnd !== "function") {
+                        callback();
+                        return;
+                    }
+                    Promise.resolve(host.tlsEnd(this._tlsId)).then(
+                        () => callback(),
+                        (err) => callback(err),
+                    );
+                };
+                if (this._tlsId === null && this.connecting) {
+                    this._connectWaiters.push((err) => (err ? callback(err) : doEnd()));
+                } else {
+                    doEnd();
+                }
             }
 
             _destroy(err, callback) {
@@ -446,7 +460,14 @@
                         this._acceptLoop();
                     },
                     (err) => {
-                        if (!this._closing) this.emit("error", err);
+                        if (!this._closing) {
+                            if (err && typeof err.code === "string" && err.code.startsWith("ERR_TLS_")) {
+                                this.emit("tlsClientError", err, null);
+                                this._acceptLoop();
+                                return;
+                            }
+                            this.emit("error", err);
+                        }
                         this._maybeEmitClose();
                     },
                 );
