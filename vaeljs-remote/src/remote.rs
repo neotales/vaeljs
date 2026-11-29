@@ -1940,6 +1940,8 @@ impl Cache {
         let mut lock_path = self.path(url).into_os_string();
         lock_path.push(".lock");
         let lock_path = PathBuf::from(lock_path);
+        #[cfg(windows)]
+        let mut transient_retries = 0usize;
         loop {
             if Instant::now() >= deadline {
                 return Err(std::io::Error::new(
@@ -1952,6 +1954,18 @@ impl Cache {
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     std::thread::sleep(remaining.min(Duration::from_millis(5)));
+                }
+                #[cfg(windows)]
+                Err(error)
+                    if transient_retries < WINDOWS_NTFS_MAX_RETRIES
+                        && is_transient_ntfs_error(&error) =>
+                {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(error);
+                    }
+                    transient_retries += 1;
+                    std::thread::sleep(remaining.min(WINDOWS_NTFS_RETRY_DELAY));
                 }
                 Err(error) => return Err(error),
             }
@@ -1985,7 +1999,8 @@ impl Cache {
         let result = (|| {
             let mut file = open_create_new_nofollow(&temporary)?;
             writeln!(file, "{next}")?;
-            std::fs::rename(&temporary, &path)
+            drop(file);
+            rename_replacing(&temporary, &path)
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&temporary);
@@ -2280,7 +2295,8 @@ impl Cache {
                 file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             }
             writeln!(file, "{TOMBSTONE_MAGIC}\n{generation}")?;
-            std::fs::rename(&temporary, self.tombstone_path(url))
+            drop(file);
+            rename_replacing(&temporary, &self.tombstone_path(url))
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&temporary);
@@ -2314,7 +2330,8 @@ impl Cache {
                 file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             }
             write!(file, "{REDIRECT_MAGIC}\n{}\n{metadata}", metadata.len())?;
-            std::fs::rename(&temporary, self.redirect_path(url))
+            drop(file);
+            rename_replacing(&temporary, &self.redirect_path(url))
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&temporary);
@@ -2341,7 +2358,8 @@ impl Cache {
             }
             write!(file, "{CACHE_MAGIC}\n{}\n{}", metadata.len(), metadata)?;
             file.write_all(&entry.body)?;
-            std::fs::rename(&temporary, &path)
+            drop(file);
+            rename_replacing(&temporary, &path)
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&temporary);
@@ -2502,6 +2520,44 @@ fn open_create_new_nofollow(path: &Path) -> std::io::Result<File> {
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     opts.open(path)
+}
+
+/// Maximum retries for transient Windows NTFS sharing/delete-pending errors.
+#[cfg(windows)]
+const WINDOWS_NTFS_MAX_RETRIES: usize = 20;
+/// Delay between transient Windows NTFS retries.
+#[cfg(windows)]
+const WINDOWS_NTFS_RETRY_DELAY: Duration = Duration::from_millis(5);
+
+/// Returns `true` when `error` is a transient Windows NTFS contention code
+/// (`ERROR_ACCESS_DENIED = 5` or `ERROR_SHARING_VIOLATION = 32`).
+#[cfg(windows)]
+fn is_transient_ntfs_error(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32))
+}
+
+/// Atomically renames `from` over `to`, retrying transient Windows NTFS access
+/// and sharing violations after the temporary handle has been closed.
+#[cfg(not(windows))]
+fn rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+
+/// Atomically renames `from` over `to`, retrying transient Windows NTFS access
+/// and sharing violations after the temporary handle has been closed.
+#[cfg(windows)]
+fn rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempt = 0usize;
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt < WINDOWS_NTFS_MAX_RETRIES && is_transient_ntfs_error(&error) => {
+                attempt += 1;
+                std::thread::sleep(WINDOWS_NTFS_RETRY_DELAY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Holds a per-key cache publication lock until dropped.
