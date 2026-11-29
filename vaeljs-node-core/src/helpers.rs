@@ -205,6 +205,7 @@ pub fn mkdtemp(prefix: &str) -> Result<PathBuf, NodeCoreError> {
             candidate.push(char::from(MKDTEMP_ALPHABET[idx]));
         }
         let path = PathBuf::from(&candidate);
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {

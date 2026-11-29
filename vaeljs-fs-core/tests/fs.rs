@@ -449,7 +449,7 @@ fn exists_stat_lstat_and_symlinks() {
             assert!(!dls.is_file);
         }
         #[cfg(windows)]
-        Err(FsError::PermissionDenied { ref source }) if source.raw_os_error() == Some(1314) => {
+        Err(ref err) if err.raw_os_error() == Some(1314) => {
             eprintln!("skipping Windows symlink assertions: ERROR_PRIVILEGE_NOT_HELD (1314)");
         }
         Err(err) => panic!("create_symlink failed unexpectedly: {err:?}"),
@@ -641,7 +641,7 @@ fn rename_copy_file_and_realpath() {
             assert!(lstat(&link_dst).unwrap().is_symlink);
         }
         #[cfg(windows)]
-        Err(FsError::PermissionDenied { ref source }) if source.raw_os_error() == Some(1314) => {
+        Err(ref err) if err.raw_os_error() == Some(1314) => {
             eprintln!(
                 "skipping Windows copy_file symlink assertion: ERROR_PRIVILEGE_NOT_HELD (1314)"
             );

@@ -9,7 +9,9 @@
 
 #[cfg(any(windows, test))]
 use std::ffi::OsStr;
-use std::io::{self, Read as _, Write as _};
+use std::io;
+#[cfg(unix)]
+use std::io::{Read as _, Write as _};
 #[cfg(any(windows, test))]
 use std::path::Path;
 use std::path::PathBuf;

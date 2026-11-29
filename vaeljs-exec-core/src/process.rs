@@ -9,7 +9,9 @@
 //!   escalation and unblocks/joins reader threads cleanly on Unix via `UnixStream`
 //!   shutdown so grandchildren inheriting FDs never leak background threads.
 
-use std::io::{self, Read as _, Write as _};
+#[cfg(unix)]
+use std::io::Read as _;
+use std::io::{self, Write as _};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 #[cfg(unix)]

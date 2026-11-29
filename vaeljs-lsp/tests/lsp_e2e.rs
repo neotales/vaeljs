@@ -82,6 +82,13 @@ fn file_uri(path: &std::path::Path) -> String {
     Url::from_file_path(path).expect("file url").to_string()
 }
 
+fn canonical_file_uri(path: &std::path::Path) -> String {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Url::from_file_path(canonical)
+        .expect("file url")
+        .to_string()
+}
+
 fn response_by_id(messages: &[Value], id: i64) -> &Value {
     messages
         .iter()
@@ -523,19 +530,19 @@ fn hover_completions_and_definitions_with_manifest_workspace_and_types_dir() {
     let def_rel = response_by_id(&messages, def_rel_id);
     assert_eq!(
         def_rel["result"]["uri"],
-        file_uri(&dir.path().join("local.ts"))
+        canonical_file_uri(&dir.path().join("local.ts"))
     );
 
     let def_map = response_by_id(&messages, def_import_map_id);
     assert_eq!(
         def_map["result"]["uri"],
-        file_uri(&dir.path().join("src/util.ts"))
+        canonical_file_uri(&dir.path().join("src/util.ts"))
     );
 
     let def_ws = response_by_id(&messages, def_ws_id);
     assert_eq!(
         def_ws["result"]["uri"],
-        file_uri(&dir.path().join("packages/core/index.ts"))
+        canonical_file_uri(&dir.path().join("packages/core/index.ts"))
     );
 
     let def_dts = response_by_id(&messages, def_dts_sym_id);
