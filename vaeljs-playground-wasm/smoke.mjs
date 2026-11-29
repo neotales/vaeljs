@@ -140,14 +140,16 @@ console.log(u4[14], u7[14]);
     entry: "/main.ts",
     files: {
       "/main.ts": `
-import { cwd, exists, mkdir, readDir, readTextFile, writeTextFile } from "vael:fs";
-if (cwd() !== "/") throw new Error("bad cwd");
+import { exists, lstat, mkdir, readDir, readTextFile, realpath, writeFile, writeTextFile } from "vael:fs";
 mkdir("/notes");
 writeTextFile("/notes/hello.txt", "hello virtual fs");
+writeFile("/notes/raw.bin", new Uint8Array([0xff, 0x00]));
 if (!exists("/notes/hello.txt")) throw new Error("missing file");
 if (readTextFile("/notes/hello.txt") !== "hello virtual fs") throw new Error("bad read");
+if (lstat("/notes/hello.txt").size !== 16) throw new Error("bad lstat");
+if (realpath("./notes/hello.txt") !== "/notes/hello.txt") throw new Error("bad realpath");
 const entries = readDir("/notes");
-if (entries.length !== 1 || entries[0].name !== "hello.txt") throw new Error("bad readDir");
+if (entries.length !== 2 || entries[0].name !== "hello.txt") throw new Error("bad readDir");
 let code = "";
 try {
   readTextFile("../etc/passwd");
@@ -162,6 +164,7 @@ console.log("fs-ok");
   assert.equal(res.ok, true, res.error);
   assert.equal(res.stdout, "fs-ok\n");
   assert.equal(res.files["/notes/hello.txt"], "hello virtual fs");
+  assert.deepEqual(res.binaryFiles, ["/notes/raw.bin"]);
   console.log("6. vael:fs + traversal rejection ok");
 }
 
@@ -188,11 +191,11 @@ test("fails", () => assert(false, "expected failure"));
   console.log("7. vael:test + vael:assert testReport ok");
 }
 
-// 8. Adversarial DoS tests + clean Wasm recovery
+// 8. Adversarial DoS tests + deep TS nesting + clean Wasm recovery
 {
   const loopRes = run({
     entry: "/loop.js",
-    interruptBudget: 1000,
+    interruptBudget: 10,
     files: { "/loop.js": "while (true) {}" },
   });
   assert.equal(loopRes.ok, false);
@@ -213,13 +216,20 @@ test("fails", () => assert(false, "expected failure"));
   assert.equal(oomRes.ok, false);
   assert.ok(oomRes.error);
 
+  const deepTsRes = run({
+    entry: "/deep.ts",
+    files: { "/deep.ts": "(".repeat(2000) + "1" + ")".repeat(2000) + ";" },
+  });
+  assert.equal(deepTsRes.ok, false);
+  assert.ok(deepTsRes.error && /nesting depth/i.test(deepTsRes.error), deepTsRes.error);
+
   const recovery = run({
     entry: "/ok.ts",
     files: { "/ok.ts": `const msg: string = "wasm-recovered"; console.log(msg);` },
   });
   assert.equal(recovery.ok, true, recovery.error);
   assert.equal(recovery.stdout, "wasm-recovered\n");
-  console.log("8. adversarial DoS + Wasm recovery ok");
+  console.log("8. adversarial DoS + deep TS nesting + Wasm recovery ok");
 }
 
 console.log("ALL 8 REAL WASM SMOKE CHECKS PASSED");

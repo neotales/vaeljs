@@ -308,6 +308,10 @@ pub fn v7() -> Result<String, UuidError> {
 
 /// Returns a new version 7 UUID in canonical lowercase text form using the
 /// provided Unix epoch `millis` timestamp and OS CSPRNG entropy.
+///
+/// `millis` must fall within `0..=MAX_UNIX_MILLIS` (the 48-bit RFC 9562
+/// timestamp range). Returns [`UuidErrorCode::Clock`] before requesting entropy
+/// if `millis` is out of range, or [`UuidErrorCode::Random`] if the CSPRNG fails.
 pub fn v7_at_ms(millis: u64) -> Result<String, UuidError> {
     v7_with_entropy(millis, fill_random)
 }

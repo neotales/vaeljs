@@ -19,13 +19,13 @@ const MIN_MEMORY_BYTES: usize = 1024 * 1024;
 const DEFAULT_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 const STACK_SIZE_BYTES: usize = 256 * 1024;
-const MIN_INTERRUPT_BUDGET: u64 = 1_000;
-const DEFAULT_INTERRUPT_BUDGET: u64 = 500_000;
-const MAX_INTERRUPT_BUDGET: u64 = 5_000_000;
+const MIN_INTERRUPT_BUDGET: u64 = 10;
+const DEFAULT_INTERRUPT_BUDGET: u64 = 5_000;
+const MAX_INTERRUPT_BUDGET: u64 = 50_000;
 
 /// Host microsecond clock symbol imported by `rquickjs` / `vaeljs-lite-core`
 /// on `wasm32-unknown-unknown` to avoid `std::time::SystemTime::now()` traps.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn __rquickjs_host_now_us() -> f64 {
     js_sys::Date::now() * 1000.0
@@ -90,7 +90,7 @@ enum RunMode {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PlaygroundRequest {
     entry: String,
     files: BTreeMap<String, String>,
@@ -127,6 +127,7 @@ struct PlaygroundResponse {
     error: Option<String>,
     test_report: Option<PlaygroundTestReport>,
     files: BTreeMap<String, String>,
+    binary_files: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -144,9 +145,12 @@ fn serialize_error_response(message: impl Into<String>) -> String {
         error: Some(message.into()),
         test_report: None,
         files: BTreeMap::new(),
+        binary_files: Vec::new(),
     };
-    serde_json::to_string(&resp)
-        .unwrap_or_else(|_| r#"{"ok":false,"stdout":"","stderr":"","error":"serialization failed","testReport":null,"files":{}}"#.to_owned())
+    serde_json::to_string(&resp).unwrap_or_else(|_| {
+        r#"{"ok":false,"stdout":"","stderr":"","error":"serialization failed","testReport":null,"files":{},"binaryFiles":[]}"#
+            .to_owned()
+    })
 }
 
 fn take_buffer_text(buf: Arc<Mutex<CappedBuffer>>) -> String {
@@ -165,17 +169,23 @@ fn take_buffer_text(buf: Arc<Mutex<CappedBuffer>>) -> String {
     }
 }
 
-fn snapshot_utf8_files(runtime: &Runtime) -> BTreeMap<String, String> {
+fn snapshot_utf8_files(runtime: &Runtime) -> (BTreeMap<String, String>, Vec<String>) {
     let Some(snapshot) = runtime.virtual_fs_snapshot() else {
-        return BTreeMap::new();
+        return (BTreeMap::new(), Vec::new());
     };
-    let mut out = BTreeMap::new();
+    let mut text_files = BTreeMap::new();
+    let mut binary_files = Vec::new();
     for (path, bytes) in snapshot {
-        if let Ok(text) = String::from_utf8(bytes) {
-            out.insert(path, text);
+        match String::from_utf8(bytes) {
+            Ok(text) => {
+                text_files.insert(path, text);
+            }
+            Err(_) => {
+                binary_files.push(path);
+            }
         }
     }
-    out
+    (text_files, binary_files)
 }
 
 /// Returns JSON metadata describing the playground runtime engine, compilation
@@ -301,7 +311,7 @@ pub fn run_playground(request_json: &str) -> String {
         },
     };
 
-    let files = snapshot_utf8_files(&runtime);
+    let (files, binary_files) = snapshot_utf8_files(&runtime);
     drop(runtime);
 
     let stdout = take_buffer_text(stdout_buf);
@@ -314,6 +324,7 @@ pub fn run_playground(request_json: &str) -> String {
         error,
         test_report,
         files,
+        binary_files,
     };
     serde_json::to_string(&response)
         .unwrap_or_else(|err| serialize_error_response(format!("failed to encode response: {err}")))
@@ -442,14 +453,16 @@ console.log(b3.byteLength, sha.length, opened.join(","), v4().length, v7().lengt
                 "/main.ts": r#"
 import * as fs from "vael:fs";
 import assert from "vael:assert";
-assert(fs.cwd() === "/");
 fs.mkdir("/data");
 fs.writeTextFile("/data/note.txt", "hello");
-fs.appendFile("/data/note.txt", " world");
+fs.writeTextFile("/data/note.txt", " world", { append: true });
+fs.writeFile("/data/raw.bin", new Uint8Array([0xff, 0x00, 0xfe]));
 assert(fs.exists("/data/note.txt") === true);
 assert(fs.readTextFile("/data/note.txt") === "hello world");
+assert(fs.lstat("/data/note.txt").size === 11);
+assert(fs.realpath("./data/note.txt") === "/data/note.txt");
 const entries = fs.readDir("/data");
-assert(entries.length === 1 && entries[0].name === "note.txt");
+assert(entries.length === 2 && entries[0].name === "note.txt" && entries[1].name === "raw.bin");
 let caughtCode = "";
 try {
     fs.readTextFile("../etc/passwd");
@@ -470,6 +483,7 @@ console.log("vfs-ok");
         assert_eq!(resp["ok"], true, "{resp}");
         assert_eq!(resp["stdout"], "vfs-ok\n");
         assert_eq!(resp["files"]["/data/note.txt"], "hello world");
+        assert_eq!(resp["binaryFiles"], serde_json::json!(["/data/raw.bin"]));
     }
 
     #[test]
@@ -495,10 +509,18 @@ test("fails", () => { assert(false, "boom"); });
 
     #[test]
     fn adversarial_dos_loops_recursion_memory_and_stdout_cap_abort_cleanly() {
+        // 0. Unknown request fields are rejected cleanly.
+        let bad_req = run_req(serde_json::json!({
+            "entry": "/ok.js",
+            "files": { "/ok.js": "1;" },
+            "unexpectedField": true
+        }));
+        assert_eq!(bad_req["ok"], false, "{bad_req}");
+
         // 1. Infinite loop aborted by interrupt budget.
         let inf = run_req(serde_json::json!({
             "entry": "/loop.js",
-            "interruptBudget": 1000,
+            "interruptBudget": 10,
             "files": { "/loop.js": "while (true) {}" }
         }));
         assert_eq!(inf["ok"], false, "{inf}");
@@ -524,7 +546,7 @@ test("fails", () => { assert(false, "boom"); });
         // 4. Stdout cap truncates cleanly at 512 KiB.
         let flood = run_req(serde_json::json!({
             "entry": "/flood.js",
-            "interruptBudget": 5000000,
+            "interruptBudget": 50000,
             "files": {
                 "/flood.js": "const chunk = 'x'.repeat(1024); for (let i = 0; i < 700; i++) console.log(chunk);"
             }

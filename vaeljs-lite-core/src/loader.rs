@@ -85,11 +85,70 @@ pub(super) fn file_url_to_path(url: &Url) -> std::result::Result<PathBuf, ()> {
     }
 }
 
-/// Builds a canonical `file:///...` URL for a normalized virtual POSIX path.
+/// Builds a canonical `file:///...` URL for a normalized virtual POSIX path,
+/// percent-encoding special characters such as `?`, `#`, and spaces into path
+/// segments rather than interpreting them as query/fragment/scheme delimiters.
 #[cfg(feature = "virtual-fs")]
 pub(super) fn virtual_file_url(normalized_path: &str) -> Option<Url> {
-    let base = Url::parse("file:///").ok()?;
-    base.join(normalized_path.trim_start_matches('/')).ok()
+    let mut url = Url::parse("file:///").ok()?;
+    {
+        let mut segments = url.path_segments_mut().ok()?;
+        segments.clear();
+        for seg in normalized_path.trim_start_matches('/').split('/') {
+            segments.push(seg);
+        }
+    }
+    Some(url)
+}
+
+#[cfg(feature = "virtual-fs")]
+fn decode_virtual_file_url(url: &Url) -> std::result::Result<String, &'static str> {
+    if url.host_str().is_some_and(|host| !host.is_empty()) {
+        return Err("file: URL in virtual filesystem must not specify a host");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("file: URL in virtual filesystem must not contain credentials");
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("file: URL in virtual filesystem must not contain query or fragment");
+    }
+    let raw = url.path().as_bytes();
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' {
+            let Some(&hi) = raw.get(i + 1) else {
+                return Err("file: URL contains an incomplete percent-encoding");
+            };
+            let Some(&lo) = raw.get(i + 2) else {
+                return Err("file: URL contains an incomplete percent-encoding");
+            };
+            let hex_val = |c: u8| -> Option<u8> {
+                match c {
+                    b'0'..=b'9' => Some(c - b'0'),
+                    b'a'..=b'f' => Some(c - b'a' + 10),
+                    b'A'..=b'F' => Some(c - b'A' + 10),
+                    _ => None,
+                }
+            };
+            let (Some(h), Some(l)) = (hex_val(hi), hex_val(lo)) else {
+                return Err("file: URL contains an invalid percent-encoding");
+            };
+            let decoded = (h << 4) | l;
+            if decoded == 0 {
+                return Err("file: URL must not contain NUL bytes");
+            }
+            bytes.push(decoded);
+            i += 3;
+        } else {
+            if raw[i] == 0 {
+                return Err("file: URL must not contain NUL bytes");
+            }
+            bytes.push(raw[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| "file: URL path is not valid UTF-8")
 }
 
 /// Computes the `import.meta.url` string for a local module identity.
@@ -495,16 +554,24 @@ impl Resolver for FileResolver {
         reject_attributes(base, name, attributes)?;
 
         // 1. Canonical `vael:*` (case-insensitive scheme) and `node:*` built-ins.
-        if let Some(canonical) = resolve_vael_builtin(name) {
-            return Ok(canonical.to_owned());
-        }
-        #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
+        #[cfg(feature = "virtual-fs")]
         if self.virtual_fs.is_some()
             && let Some((scheme, path)) = name.split_once(':')
             && scheme.eq_ignore_ascii_case("vael")
-            && path == "fs"
         {
-            return Ok(crate::virtual_fs::SPECIFIER.to_owned());
+            if path == "fs" {
+                return Ok(crate::virtual_fs::SPECIFIER.to_owned());
+            }
+            if path == "fs/acl" {
+                return Err(Error::new_resolving_message(
+                    display_referrer(base),
+                    display_specifier(name),
+                    "the requested `vael:fs/acl` module is not available in virtual-fs mode",
+                ));
+            }
+        }
+        if let Some(canonical) = resolve_vael_builtin(name) {
+            return Ok(canonical.to_owned());
         }
         if is_scheme_ci(name, "vael") {
             return Err(Error::new_resolving_message(
@@ -537,9 +604,28 @@ impl Resolver for FileResolver {
                     "Windows drive paths are not supported inside virtual filesystem",
                 ));
             }
+            if is_scheme_ci(name, "https")
+                || is_scheme_ci(name, "http")
+                || is_scheme_ci(name, "jsr")
+                || is_scheme_ci(name, "npm")
+                || is_scheme_ci(name, "gh")
+                || is_scheme_ci(name, "github")
+            {
+                return Err(Error::new_resolving_message(
+                    display_referrer(base),
+                    display_specifier(name),
+                    "remote and `npm:` module imports are not supported with `virtual-fs`",
+                ));
+            }
             let target_path: String = if let Ok(url) = Url::parse(name) {
                 if url.scheme() == "file" {
-                    url.path().to_owned()
+                    decode_virtual_file_url(&url).map_err(|reason| {
+                        Error::new_resolving_message(
+                            display_referrer(base),
+                            display_specifier(name),
+                            reason,
+                        )
+                    })?
                 } else {
                     return Err(Error::new_resolving_message(
                         display_referrer(base),
@@ -964,16 +1050,23 @@ impl Loader for FileLoader {
         if name == crate::fetch::SPECIFIER {
             return Module::declare_def::<crate::fetch::FetchModule, _>(ctx.clone(), name);
         }
-        #[cfg(feature = "vael-fs")]
-        if name == vaeljs_fs_core::SPECIFIER {
-            return Module::declare_def::<crate::fs::FsModule, _>(ctx.clone(), name);
-        }
-        #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
+        #[cfg(feature = "virtual-fs")]
         if self.virtual_fs.is_some() && name == crate::virtual_fs::SPECIFIER {
             return Module::declare_def::<crate::virtual_fs::VirtualFsModule, _>(ctx.clone(), name);
         }
         #[cfg(feature = "vael-fs")]
+        if name == vaeljs_fs_core::SPECIFIER {
+            return Module::declare_def::<crate::fs::FsModule, _>(ctx.clone(), name);
+        }
+        #[cfg(feature = "vael-fs")]
         if name == crate::fs_acl::SPECIFIER {
+            #[cfg(feature = "virtual-fs")]
+            if self.virtual_fs.is_some() {
+                return Err(Error::new_loading_message(
+                    display_specifier(name),
+                    "the requested `vael:fs/acl` module is not available in virtual-fs mode",
+                ));
+            }
             return Module::declare_def::<crate::fs_acl::FsAclModule, _>(ctx.clone(), name);
         }
         #[cfg(feature = "vael-os")]

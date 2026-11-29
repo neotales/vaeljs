@@ -106,18 +106,27 @@ pub(super) struct VaelState {
     /// The frozen public `vael:fs` object, when the feature is selected.
     #[cfg(feature = "vael-fs")]
     pub(super) fs: Option<Persistent<Object<'static>>>,
-    /// The frozen public `vael:fs/acl` object, when the feature is selected.
+    /// Frozen `vael:fs/acl` object, when `vael-fs` is enabled outside VFS mode.
     #[cfg(feature = "vael-fs")]
     pub(super) fs_acl: Option<Persistent<Object<'static>>>,
-    /// Shared virtual filesystem handle when `virtual-fs` is active and `vael-fs` is disabled.
-    #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
+    /// Shared virtual filesystem handle when `virtual-fs` is active.
+    #[cfg(feature = "virtual-fs")]
     pub(super) virtual_fs: Option<Rc<RefCell<crate::virtual_fs::VirtualFs>>>,
     /// Frozen virtual `vael:fs` registry object when `virtual-fs` is active.
-    #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
+    #[cfg(feature = "virtual-fs")]
     pub(super) virtual_fs_obj: Option<Persistent<Object<'static>>>,
-    /// Frozen `FsError.prototype` for virtual `vael:fs` error construction.
-    #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
-    pub(super) virtual_fs_error_proto: Option<Persistent<Object<'static>>>,
+    /// Whether this runtime is running inside a bounded virtual filesystem.
+    #[cfg_attr(
+        not(any(
+            feature = "vael-ansi",
+            feature = "vael-fmt",
+            feature = "vael-os",
+            feature = "vael-path",
+            feature = "vael-template"
+        )),
+        allow(dead_code)
+    )]
+    pub(super) in_virtual_fs: bool,
     /// The captured `%TypedArray%.prototype.byteLength` native getter.
     ///
     /// Used by `vael:archive`, `vael:crypto`, `vael:exec`, `vael:fetch`,
@@ -229,8 +238,10 @@ pub(super) fn install<'js>(
     let _ = stderr;
     #[cfg(not(feature = "vael-ansi"))]
     let _ = force_tty;
-    #[cfg(all(feature = "virtual-fs", feature = "vael-fs"))]
-    let _ = virtual_fs;
+    #[cfg(feature = "virtual-fs")]
+    let in_virtual_fs = virtual_fs.is_some();
+    #[cfg(not(feature = "virtual-fs"))]
+    let in_virtual_fs = false;
     #[cfg(feature = "vael-ansi")]
     let ansi: Option<Object<'js>> = Some(build_ansi(ctx, stdout, force_tty)?);
     #[cfg(feature = "vael-archive")]
@@ -276,17 +287,23 @@ pub(super) fn install<'js>(
     #[cfg(feature = "vael-fmt")]
     let fmt_objects = build_fmt(ctx, stdout)?;
     #[cfg(feature = "vael-fs")]
-    let fs: Option<Object<'js>> = Some(super::fs::object(ctx)?);
+    let fs: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::fs::object(ctx)?)
+    } else {
+        None
+    };
     #[cfg(feature = "vael-fs")]
-    let fs_acl: Option<Object<'js>> = Some(super::fs_acl::object(ctx)?);
-    #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
-    let (virtual_fs_obj, virtual_fs_error_proto): (Option<Object<'js>>, Option<Object<'js>>) =
-        if virtual_fs.is_some() {
-            let (obj, proto) = super::virtual_fs::object(ctx)?;
-            (Some(obj), Some(proto))
-        } else {
-            (None, None)
-        };
+    let fs_acl: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::fs_acl::object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(feature = "virtual-fs")]
+    let virtual_fs_obj: Option<Object<'js>> = if in_virtual_fs {
+        Some(super::virtual_fs::object(ctx)?)
+    } else {
+        None
+    };
     #[cfg(any(
         feature = "vael-archive",
         feature = "vael-crypto",
@@ -374,7 +391,7 @@ pub(super) fn install<'js>(
             feature = "vael-template",
             feature = "vael-test",
             feature = "vael-uuid",
-            all(feature = "virtual-fs", not(feature = "vael-fs"))
+            feature = "virtual-fs"
         )),
         allow(unused_mut)
     )]
@@ -434,19 +451,24 @@ pub(super) fn install<'js>(
         list.set(index, vaeljs_builtins::fmt::STRIP_ANSI_CODE_SPECIFIER)?;
         index += 1;
     }
-    #[cfg(feature = "vael-fs")]
+    #[cfg(all(feature = "vael-fs", not(feature = "virtual-fs")))]
     if fs.is_some() {
         list.set(index, vaeljs_fs_core::SPECIFIER)?;
         index += 1;
     }
-    #[cfg(feature = "vael-fs")]
-    if fs_acl.is_some() {
-        list.set(index, super::fs_acl::SPECIFIER)?;
+    #[cfg(all(feature = "vael-fs", feature = "virtual-fs"))]
+    if fs.is_some() || virtual_fs_obj.is_some() {
+        list.set(index, vaeljs_fs_core::SPECIFIER)?;
         index += 1;
     }
     #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
     if virtual_fs_obj.is_some() {
         list.set(index, super::virtual_fs::SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(feature = "vael-fs")]
+    if fs_acl.is_some() {
+        list.set(index, super::fs_acl::SPECIFIER)?;
         index += 1;
     }
     #[cfg(feature = "vael-os")]
@@ -555,12 +577,11 @@ pub(super) fn install<'js>(
         fs: fs.map(|fs| Persistent::save(ctx, fs)),
         #[cfg(feature = "vael-fs")]
         fs_acl: fs_acl.map(|fs_acl| Persistent::save(ctx, fs_acl)),
-        #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
+        #[cfg(feature = "virtual-fs")]
         virtual_fs: virtual_fs.map(Rc::clone),
-        #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
+        #[cfg(feature = "virtual-fs")]
         virtual_fs_obj: virtual_fs_obj.map(|obj| Persistent::save(ctx, obj)),
-        #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
-        virtual_fs_error_proto: virtual_fs_error_proto.map(|proto| Persistent::save(ctx, proto)),
+        in_virtual_fs,
         #[cfg(any(
             feature = "vael-archive",
             feature = "vael-crypto",
@@ -630,6 +651,9 @@ pub(super) fn install<'js>(
 
 #[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]
 fn host_get_env<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> {
+    if ctx.userdata::<VaelState>().is_some_and(|s| s.in_virtual_fs) {
+        return Ok(Value::new_undefined(ctx));
+    }
     let Some(value) = name.0 else {
         return Ok(Value::new_undefined(ctx));
     };
@@ -729,6 +753,9 @@ fn build_path<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
 
 #[cfg(feature = "vael-path")]
 fn path_read_cwd<'js>(ctx: Ctx<'js>) -> Result<Value<'js>> {
+    if ctx.userdata::<VaelState>().is_some_and(|s| s.in_virtual_fs) {
+        return Ok(JsString::from_str(ctx, "/")?.into_value());
+    }
     match vaeljs_builtins::path::current_dir() {
         Some(text) => Ok(JsString::from_str(ctx, &text)?.into_value()),
         None => Ok(Value::new_null(ctx)),
@@ -889,6 +916,12 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
     } {
         return Ok(fmt_obj.clone().restore(&ctx)?.into_value());
     }
+    #[cfg(feature = "virtual-fs")]
+    if name == super::virtual_fs::SPECIFIER
+        && let Some(vfs_obj) = state.virtual_fs_obj.as_ref()
+    {
+        return Ok(vfs_obj.clone().restore(&ctx)?.into_value());
+    }
     #[cfg(feature = "vael-fs")]
     if name == vaeljs_fs_core::SPECIFIER {
         let Some(fs) = state.fs.as_ref() else {
@@ -902,13 +935,6 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
             return Ok(Value::new_undefined(ctx.clone()));
         };
         return Ok(fs_acl.clone().restore(&ctx)?.into_value());
-    }
-    #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
-    if name == super::virtual_fs::SPECIFIER {
-        let Some(vfs_obj) = state.virtual_fs_obj.as_ref() else {
-            return Ok(Value::new_undefined(ctx.clone()));
-        };
-        return Ok(vfs_obj.clone().restore(&ctx)?.into_value());
     }
     #[cfg(feature = "vael-os")]
     if name == super::os::SPECIFIER {
@@ -1018,7 +1044,7 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
         feature = "vael-template",
         feature = "vael-test",
         feature = "vael-uuid",
-        all(feature = "virtual-fs", not(feature = "vael-fs"))
+        feature = "virtual-fs"
     )))]
     let _ = (&state, &name);
     Ok(Value::new_undefined(ctx.clone()))

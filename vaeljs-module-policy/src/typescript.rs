@@ -41,7 +41,131 @@ use url::Url;
 /// position, while invalid TypeScript is reported with the parser's position
 /// and source excerpt. The stripper consumes the source, so it is copied to
 /// locate a syntax error after the fact.
+/// Maximum `(`, `[`, `{` delimiter nesting depth accepted by the Wasm target
+/// before invoking SWC's recursive-descent parser (prevents overflowing the
+/// 1 MiB Wasm shadow stack).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub const MAX_WASM_TS_NESTING_DEPTH: usize = 128;
+
+/// Linear pre-check that rejects TypeScript inputs whose `(`, `[`, `{` nesting
+/// exceeds `max_depth`, skipping string literals, template text, and comments.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn check_nesting_depth(source: &str, max_depth: usize) -> Result<(), String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Code,
+        TemplateText,
+        SingleQuote,
+        DoubleQuote,
+        LineComment,
+        BlockComment,
+    }
+
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut mode = Mode::Code;
+    // Track open delimiters so `${` inside a template literal pops back to
+    // `TemplateText` on its matching `}`.
+    let mut stack: Vec<u8> = Vec::new();
+    let mut template_expr_stack: Vec<usize> = Vec::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        match mode {
+            Mode::SingleQuote => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'\'' {
+                    mode = Mode::Code;
+                }
+            }
+            Mode::DoubleQuote => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    mode = Mode::Code;
+                }
+            }
+            Mode::LineComment => {
+                if b == b'\n' || b == b'\r' {
+                    mode = Mode::Code;
+                }
+            }
+            Mode::BlockComment => {
+                if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    mode = Mode::Code;
+                    i += 2;
+                    continue;
+                }
+            }
+            Mode::TemplateText => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'`' {
+                    mode = Mode::Code;
+                } else if b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                    stack.push(b'{');
+                    if stack.len() > max_depth {
+                        return Err(format!(
+                            "TypeScript delimiter nesting depth exceeds maximum {max_depth}"
+                        ));
+                    }
+                    template_expr_stack.push(stack.len());
+                    mode = Mode::Code;
+                    i += 2;
+                    continue;
+                }
+            }
+            Mode::Code => {
+                if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                    mode = Mode::LineComment;
+                    i += 2;
+                    continue;
+                }
+                if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    mode = Mode::BlockComment;
+                    i += 2;
+                    continue;
+                }
+                match b {
+                    b'\'' => mode = Mode::SingleQuote,
+                    b'"' => mode = Mode::DoubleQuote,
+                    b'`' => mode = Mode::TemplateText,
+                    b'(' | b'[' | b'{' => {
+                        stack.push(b);
+                        if stack.len() > max_depth {
+                            return Err(format!(
+                                "TypeScript delimiter nesting depth exceeds maximum {max_depth}"
+                            ));
+                        }
+                    }
+                    b')' | b']' | b'}' => {
+                        if b == b'}' && template_expr_stack.last().copied() == Some(stack.len()) {
+                            template_expr_stack.pop();
+                            stack.pop();
+                            mode = Mode::TemplateText;
+                        } else {
+                            let _ = stack.pop();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 pub fn strip(specifier: &Url, source: String) -> Result<String, String> {
+    #[cfg(target_arch = "wasm32")]
+    check_nesting_depth(&source, MAX_WASM_TS_NESTING_DEPTH)?;
     let original = source.clone();
     type_strip(specifier, source, TypeStripOptions { module: Some(true) })
         .map_err(|error| describe_error(specifier, &original, error.to_string()))
@@ -177,5 +301,27 @@ mod tests {
             let error = strip(&file_url(name), source.to_owned()).expect_err(name);
             assert!(error.contains(expected), "{name}: {error}");
         }
+    }
+
+    #[test]
+    fn nesting_depth_precheck_rejects_deep_nesting_and_ignores_strings_and_comments() {
+        let deep = format!(
+            "{}1{}",
+            "(".repeat(super::MAX_WASM_TS_NESTING_DEPTH + 1),
+            ")".repeat(super::MAX_WASM_TS_NESTING_DEPTH + 1)
+        );
+        let err = super::check_nesting_depth(&deep, super::MAX_WASM_TS_NESTING_DEPTH)
+            .expect_err("deep nesting must fail");
+        assert!(err.contains("nesting depth"), "{err}");
+
+        let ok_strings_and_comments = format!(
+            "const s = '{}'; /* {} */ // {}\nconst t = `{} ${{1 + 2}}`;",
+            "(".repeat(300),
+            "[".repeat(300),
+            "{".repeat(300),
+            "(".repeat(300),
+        );
+        super::check_nesting_depth(&ok_strings_and_comments, super::MAX_WASM_TS_NESTING_DEPTH)
+            .expect("strings and comments must not count toward nesting depth");
     }
 }

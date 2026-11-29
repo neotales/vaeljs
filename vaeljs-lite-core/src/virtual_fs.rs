@@ -1,67 +1,64 @@
 //! Bounded in-memory virtual filesystem (`virtual-fs` feature) and safe
-//! synchronous `vael:fs` virtual module surface for sandboxed / Wasm runtimes.
+//! synchronous `vael:fs` virtual module surface matching `vaeljs-fs-core`.
 //!
 //! All paths are POSIX paths rooted at `/`. Empty paths, NUL bytes, and `..`
 //! traversal segments are rejected cleanly. Quotas enforce at most
-//! [`MAX_VFS_FILES`] files, [`MAX_VFS_FILE_BYTES`] bytes per file, and
-//! [`MAX_VFS_TOTAL_BYTES`] total bytes across all files.
+//! [`MAX_VFS_FILES`] files, [`MAX_VFS_DIRS`] directories,
+//! [`MAX_VFS_PATH_BYTES`] bytes per path, [`MAX_VFS_DEPTH`] path components,
+//! [`MAX_VFS_FILE_BYTES`] bytes per file, and [`MAX_VFS_TOTAL_BYTES`] total
+//! bytes across all files and directory entries.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
-
-#[cfg(not(feature = "vael-fs"))]
-use std::cell::RefCell;
-#[cfg(not(feature = "vael-fs"))]
 use std::rc::Rc;
 
-#[cfg(not(feature = "vael-fs"))]
 use rquickjs::{
     Array, Ctx, Exception, Function, Object, Result as JsResult, String as JsString, TypedArray,
-    Value, function::Rest, module::ModuleDef, object::Property, qjs,
+    Value, function::Rest, module::ModuleDef, object::Property,
 };
 
-#[cfg(not(feature = "vael-fs"))]
-use crate::native::{freeze_native, parse_options, with_uint8_array_bytes};
+use crate::native::{freeze_native, parse_options, throw_coded_error, with_uint8_array_bytes};
 
-/// Canonical `vael:fs` module specifier served when `virtual-fs` is active and
-/// `vael-fs` is disabled.
-#[cfg(not(feature = "vael-fs"))]
+/// Canonical `vael:fs` module specifier served when `virtual-fs` is active.
 pub(super) const SPECIFIER: &str = "vael:fs";
 
-/// Named exports of the virtual `vael:fs` module, in property order.
-#[cfg(not(feature = "vael-fs"))]
+/// Exact named exports of `vael:fs`, matching `vaeljs-fs-core::EXPORTS`.
 pub(super) const EXPORTS: &[&str] = &[
-    "FsError",
     "readFile",
     "readTextFile",
     "writeFile",
     "writeTextFile",
     "writeFileAtomic",
-    "appendFile",
     "exists",
     "stat",
+    "lstat",
     "readDir",
     "mkdir",
     "remove",
     "rename",
     "copyFile",
-    "cwd",
+    "realpath",
 ];
 
-/// Maximum number of files permitted in a [`VirtualFs`].
+/// Maximum number of regular files permitted in a [`VirtualFs`].
 pub(crate) const MAX_VFS_FILES: usize = 128;
+/// Maximum number of directories (including `/`) permitted in a [`VirtualFs`].
+pub(crate) const MAX_VFS_DIRS: usize = 128;
+/// Maximum normalized path length in bytes permitted in a [`VirtualFs`].
+pub(crate) const MAX_VFS_PATH_BYTES: usize = 1024;
+/// Maximum directory nesting depth permitted in a [`VirtualFs`].
+pub(crate) const MAX_VFS_DEPTH: usize = 32;
 /// Maximum byte length permitted for a single file in a [`VirtualFs`].
 pub(crate) const MAX_VFS_FILE_BYTES: usize = 1024 * 1024;
-/// Maximum combined byte length permitted across all files in a [`VirtualFs`].
+/// Maximum combined byte length permitted across all files and directories.
 pub(crate) const MAX_VFS_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
-#[cfg(not(feature = "vael-fs"))]
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 
-/// Stable machine-readable error codes matching `vael:fs`.
+/// Stable machine-readable error codes matching `vaeljs-fs-core::FsErrorCode`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(feature = "vael-fs", allow(dead_code))]
 pub(crate) enum VfsErrorCode {
     NotFound,
     AlreadyExists,
@@ -75,7 +72,6 @@ pub(crate) enum VfsErrorCode {
 }
 
 impl VfsErrorCode {
-    #[cfg(not(feature = "vael-fs"))]
     const fn as_str(self) -> &'static str {
         match self {
             Self::NotFound => "VAEL_FS_NOT_FOUND",
@@ -128,7 +124,6 @@ impl fmt::Display for VfsError {
     }
 }
 
-#[cfg(not(feature = "vael-fs"))]
 #[derive(Clone, Copy, Debug)]
 struct VfsFileInfo {
     is_file: bool,
@@ -136,7 +131,6 @@ struct VfsFileInfo {
     size: u64,
 }
 
-#[cfg(not(feature = "vael-fs"))]
 #[derive(Clone, Debug)]
 struct VfsDirEntry {
     name: String,
@@ -144,19 +138,41 @@ struct VfsDirEntry {
     is_directory: bool,
 }
 
+fn has_trailing_dot_segment(raw: &str) -> bool {
+    let mut bytes = raw.as_bytes();
+    while bytes.len() > 1 && bytes[bytes.len() - 1] == b'/' {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes == b"." || bytes.ends_with(b"/.")
+}
+
+fn has_trailing_slash(raw: &str) -> bool {
+    raw.len() > 1 && raw.ends_with('/')
+}
+
+fn reject_file_target_syntax(raw: &str) -> std::result::Result<(), VfsError> {
+    if has_trailing_slash(raw) || has_trailing_dot_segment(raw) {
+        return Err(VfsError::new(
+            VfsErrorCode::InvalidPath,
+            "file target path must not end with `/` or `.`",
+        ));
+    }
+    Ok(())
+}
+
 /// Bounded in-memory POSIX filesystem rooted at `/`.
 #[derive(Clone, Debug)]
 pub(crate) struct VirtualFs {
     files: BTreeMap<String, Vec<u8>>,
     dirs: BTreeSet<String>,
-    #[cfg_attr(feature = "vael-fs", allow(dead_code))]
     total_bytes: usize,
 }
 
 impl VirtualFs {
     /// Normalizes a POSIX virtual path rooted at `/`, collapsing redundant `/`
-    /// and `.` segments and rejecting empty paths, NUL bytes, and `..`
-    /// traversal segments.
+    /// and `.` segments and rejecting empty paths, NUL bytes, `..` traversal
+    /// segments, paths exceeding [`MAX_VFS_PATH_BYTES`], and depths exceeding
+    /// [`MAX_VFS_DEPTH`].
     pub(crate) fn normalize_path(raw: &str) -> std::result::Result<String, VfsError> {
         if raw.is_empty() {
             return Err(VfsError::new(
@@ -183,11 +199,24 @@ impl VirtualFs {
                 other => segments.push(other),
             }
         }
-        if segments.is_empty() {
-            Ok("/".to_owned())
-        } else {
-            Ok(format!("/{}", segments.join("/")))
+        if segments.len() > MAX_VFS_DEPTH {
+            return Err(VfsError::new(
+                VfsErrorCode::InvalidPath,
+                format!("path exceeds maximum depth of {MAX_VFS_DEPTH}"),
+            ));
         }
+        let norm = if segments.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", segments.join("/"))
+        };
+        if norm.len() > MAX_VFS_PATH_BYTES {
+            return Err(VfsError::new(
+                VfsErrorCode::InvalidPath,
+                format!("path exceeds maximum length of {MAX_VFS_PATH_BYTES} bytes"),
+            ));
+        }
+        Ok(norm)
     }
 
     /// Resolves a relative or absolute ESM module specifier against `base`
@@ -222,20 +251,60 @@ impl VirtualFs {
             }
         }
         if segments.is_empty() {
-            Err("resolved module path cannot be root directory `/`".to_owned())
-        } else {
-            Ok(format!("/{}", segments.join("/")))
+            return Err("resolved module path cannot be root directory `/`".to_owned());
         }
+        if segments.len() > MAX_VFS_DEPTH {
+            return Err(format!(
+                "resolved module path exceeds maximum depth of {MAX_VFS_DEPTH}"
+            ));
+        }
+        let resolved = format!("/{}", segments.join("/"));
+        if resolved.len() > MAX_VFS_PATH_BYTES {
+            return Err(format!(
+                "resolved module path exceeds maximum length of {MAX_VFS_PATH_BYTES} bytes"
+            ));
+        }
+        Ok(resolved)
+    }
+
+    fn insert_dir_checked(&mut self, dir: String) -> std::result::Result<(), VfsError> {
+        if self.dirs.contains(&dir) {
+            return Ok(());
+        }
+        if self.dirs.len() >= MAX_VFS_DIRS {
+            return Err(VfsError::new(
+                VfsErrorCode::TooLarge,
+                format!("virtual filesystem exceeds maximum of {MAX_VFS_DIRS} directories"),
+            ));
+        }
+        let next_total = self.total_bytes.checked_add(dir.len()).ok_or_else(|| {
+            VfsError::new(VfsErrorCode::TooLarge, "virtual filesystem size overflow")
+        })?;
+        if next_total > MAX_VFS_TOTAL_BYTES {
+            return Err(VfsError::new(
+                VfsErrorCode::TooLarge,
+                format!(
+                    "virtual filesystem exceeds maximum total size of {MAX_VFS_TOTAL_BYTES} bytes"
+                ),
+            ));
+        }
+        self.total_bytes = next_total;
+        self.dirs.insert(dir);
+        Ok(())
     }
 
     /// Builds a bounded [`VirtualFs`] from an initial map of files.
     pub(crate) fn new(initial: BTreeMap<String, Vec<u8>>) -> std::result::Result<Self, VfsError> {
         let mut dirs = BTreeSet::new();
         dirs.insert("/".to_owned());
-        let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        let mut total_bytes = 0usize;
+        let mut vfs = Self {
+            files: BTreeMap::new(),
+            dirs,
+            total_bytes: 1,
+        };
 
         for (raw_path, bytes) in initial {
+            reject_file_target_syntax(&raw_path)?;
             let norm = Self::normalize_path(&raw_path)?;
             if norm == "/" {
                 return Err(VfsError::new(
@@ -249,20 +318,37 @@ impl VirtualFs {
                     format!("virtual file exceeds maximum size of {MAX_VFS_FILE_BYTES} bytes"),
                 ));
             }
-            if dirs.contains(&norm) {
+            if vfs.dirs.contains(&norm) {
                 return Err(VfsError::new(
                     VfsErrorCode::IsADirectory,
                     "virtual file path conflicts with directory",
                 ));
             }
-            let existing_len = files.get(&norm).map_or(0, Vec::len);
-            if !files.contains_key(&norm) && files.len() >= MAX_VFS_FILES {
+            let existing_len = vfs.files.get(&norm).map_or(0, Vec::len);
+            if !vfs.files.contains_key(&norm) && vfs.files.len() >= MAX_VFS_FILES {
                 return Err(VfsError::new(
                     VfsErrorCode::TooLarge,
                     format!("virtual filesystem exceeds maximum of {MAX_VFS_FILES} files"),
                 ));
             }
-            let next_total = total_bytes
+
+            // Ensure all ancestor directories exist and do not collide with files.
+            let mut cursor = String::new();
+            let parts: Vec<&str> = norm[1..].split('/').collect();
+            for part in &parts[..parts.len().saturating_sub(1)] {
+                cursor.push('/');
+                cursor.push_str(part);
+                if vfs.files.contains_key(&cursor) {
+                    return Err(VfsError::new(
+                        VfsErrorCode::NotADirectory,
+                        "path component is a file, not a directory",
+                    ));
+                }
+                vfs.insert_dir_checked(cursor.clone())?;
+            }
+
+            let next_total = vfs
+                .total_bytes
                 .checked_sub(existing_len)
                 .and_then(|v| v.checked_add(bytes.len()))
                 .ok_or_else(|| {
@@ -277,34 +363,18 @@ impl VirtualFs {
                 ));
             }
 
-            // Ensure all ancestor directories exist and do not collide with files.
-            let mut cursor = String::new();
-            let parts: Vec<&str> = norm[1..].split('/').collect();
-            for part in &parts[..parts.len().saturating_sub(1)] {
-                cursor.push('/');
-                cursor.push_str(part);
-                if files.contains_key(&cursor) {
-                    return Err(VfsError::new(
-                        VfsErrorCode::NotADirectory,
-                        "path component is a file, not a directory",
-                    ));
-                }
-                dirs.insert(cursor.clone());
-            }
-
-            total_bytes = next_total;
-            files.insert(norm, bytes);
+            vfs.total_bytes = next_total;
+            vfs.files.insert(norm, bytes);
         }
 
-        Ok(Self {
-            files,
-            dirs,
-            total_bytes,
-        })
+        Ok(vfs)
     }
 
-    /// Returns whether a regular file exists at the already-normalized or raw path.
+    /// Returns whether a regular file exists at the given path.
     pub(crate) fn exists_file(&self, path: &str) -> bool {
+        if reject_file_target_syntax(path).is_err() {
+            return false;
+        }
         Self::normalize_path(path)
             .map(|norm| self.files.contains_key(&norm))
             .unwrap_or(false)
@@ -321,6 +391,7 @@ impl VirtualFs {
         path: &str,
         max_bytes: Option<u64>,
     ) -> std::result::Result<Vec<u8>, VfsError> {
+        reject_file_target_syntax(path)?;
         let norm = Self::normalize_path(path)?;
         if self.dirs.contains(&norm) {
             return Err(VfsError::new(
@@ -344,10 +415,7 @@ impl VirtualFs {
         }
         Ok(bytes.clone())
     }
-}
 
-#[cfg(not(feature = "vael-fs"))]
-impl VirtualFs {
     fn parent_dir(norm: &str) -> &str {
         match norm.rfind('/') {
             Some(0) | None => "/",
@@ -396,6 +464,7 @@ impl VirtualFs {
                 "createNew and append cannot both be true",
             ));
         }
+        reject_file_target_syntax(path)?;
         let norm = Self::normalize_path(path)?;
         if norm == "/" || self.dirs.contains(&norm) {
             return Err(VfsError::new(
@@ -493,25 +562,30 @@ impl VirtualFs {
         bytes: &[u8],
         overwrite: bool,
     ) -> std::result::Result<(), VfsError> {
-        if path.ends_with('/') || path == "." || path.ends_with("/.") {
-            return Err(VfsError::new(
-                VfsErrorCode::InvalidPath,
-                "atomic write target must name a file",
-            ));
-        }
+        reject_file_target_syntax(path)?;
         self.write_file(path, bytes, true, !overwrite, false)
-    }
-
-    fn append_file(&mut self, path: &str, bytes: &[u8]) -> std::result::Result<(), VfsError> {
-        self.write_file(path, bytes, true, false, true)
     }
 
     fn exists(&self, path: &str) -> std::result::Result<bool, VfsError> {
         let norm = Self::normalize_path(path)?;
+        if (has_trailing_slash(path) || has_trailing_dot_segment(path))
+            && self.files.contains_key(&norm)
+        {
+            return Err(VfsError::new(
+                VfsErrorCode::InvalidPath,
+                "file target path must not end with `/` or `.`",
+            ));
+        }
         Ok(self.files.contains_key(&norm) || self.dirs.contains(&norm))
     }
 
-    fn stat(&self, path: &str) -> std::result::Result<VfsFileInfo, VfsError> {
+    fn stat(&self, path: &str, no_follow: bool) -> std::result::Result<VfsFileInfo, VfsError> {
+        if no_follow && has_trailing_dot_segment(path) {
+            return Err(VfsError::new(
+                VfsErrorCode::InvalidPath,
+                "path must not end with a trailing '.' segment",
+            ));
+        }
         let norm = Self::normalize_path(path)?;
         if self.dirs.contains(&norm) {
             return Ok(VfsFileInfo {
@@ -521,11 +595,32 @@ impl VirtualFs {
             });
         }
         if let Some(bytes) = self.files.get(&norm) {
+            if has_trailing_slash(path) || has_trailing_dot_segment(path) {
+                return Err(VfsError::new(
+                    VfsErrorCode::InvalidPath,
+                    "file target path must not end with `/` or `.`",
+                ));
+            }
             return Ok(VfsFileInfo {
                 is_file: true,
                 is_directory: false,
                 size: bytes.len() as u64,
             });
+        }
+        Err(VfsError::new(
+            VfsErrorCode::NotFound,
+            "filesystem entry not found",
+        ))
+    }
+
+    fn realpath(&self, path: &str) -> std::result::Result<String, VfsError> {
+        let norm = Self::normalize_path(path)?;
+        if self.dirs.contains(&norm) {
+            return Ok(norm);
+        }
+        if self.files.contains_key(&norm) {
+            reject_file_target_syntax(path)?;
+            return Ok(norm);
         }
         Err(VfsError::new(
             VfsErrorCode::NotFound,
@@ -606,10 +701,10 @@ impl VirtualFs {
         }
         if !recursive {
             self.ensure_parent_dir(&norm)?;
-            self.dirs.insert(norm);
-            return Ok(());
+            return self.insert_dir_checked(norm);
         }
         let mut cursor = String::new();
+        let mut to_insert = Vec::new();
         for part in norm[1..].split('/') {
             cursor.push('/');
             cursor.push_str(part);
@@ -619,16 +714,45 @@ impl VirtualFs {
                     "path component is not a directory",
                 ));
             }
-            self.dirs.insert(cursor.clone());
+            if !self.dirs.contains(&cursor) {
+                to_insert.push(cursor.clone());
+            }
+        }
+        let new_dirs_count = self
+            .dirs
+            .len()
+            .checked_add(to_insert.len())
+            .ok_or_else(|| VfsError::new(VfsErrorCode::TooLarge, "directory count overflow"))?;
+        if new_dirs_count > MAX_VFS_DIRS {
+            return Err(VfsError::new(
+                VfsErrorCode::TooLarge,
+                format!("virtual filesystem exceeds maximum of {MAX_VFS_DIRS} directories"),
+            ));
+        }
+        let added_bytes: usize = to_insert.iter().map(String::len).sum();
+        let next_total = self.total_bytes.checked_add(added_bytes).ok_or_else(|| {
+            VfsError::new(VfsErrorCode::TooLarge, "virtual filesystem size overflow")
+        })?;
+        if next_total > MAX_VFS_TOTAL_BYTES {
+            return Err(VfsError::new(
+                VfsErrorCode::TooLarge,
+                format!(
+                    "virtual filesystem exceeds maximum total size of {MAX_VFS_TOTAL_BYTES} bytes"
+                ),
+            ));
+        }
+        self.total_bytes = next_total;
+        for dir in to_insert {
+            self.dirs.insert(dir);
         }
         Ok(())
     }
 
     fn remove(&mut self, path: &str, recursive: bool) -> std::result::Result<(), VfsError> {
-        if path.ends_with("/.") {
+        if has_trailing_dot_segment(path) {
             return Err(VfsError::new(
                 VfsErrorCode::InvalidPath,
-                "remove path must not end with `/.`",
+                "path must not end with a trailing '.' segment",
             ));
         }
         let norm = Self::normalize_path(path)?;
@@ -638,8 +762,16 @@ impl VirtualFs {
                 "cannot remove root directory",
             ));
         }
-        if let Some(removed) = self.files.remove(&norm) {
-            self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+        if self.files.contains_key(&norm) {
+            if has_trailing_slash(path) {
+                return Err(VfsError::new(
+                    VfsErrorCode::InvalidPath,
+                    "file target path must not end with `/`",
+                ));
+            }
+            if let Some(removed) = self.files.remove(&norm) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
             return Ok(());
         }
         if !self.dirs.contains(&norm) {
@@ -675,9 +807,13 @@ impl VirtualFs {
             .cloned()
             .collect();
         for dir in child_dirs {
-            self.dirs.remove(&dir);
+            if self.dirs.remove(&dir) {
+                self.total_bytes = self.total_bytes.saturating_sub(dir.len());
+            }
         }
-        self.dirs.remove(&norm);
+        if self.dirs.remove(&norm) {
+            self.total_bytes = self.total_bytes.saturating_sub(norm.len());
+        }
         Ok(())
     }
 
@@ -691,16 +827,23 @@ impl VirtualFs {
             ));
         }
         if from_norm == to_norm {
-            if !self.files.contains_key(&from_norm) && !self.dirs.contains(&from_norm) {
-                return Err(VfsError::new(
-                    VfsErrorCode::NotFound,
-                    "filesystem entry not found",
-                ));
+            if self.files.contains_key(&from_norm) {
+                reject_file_target_syntax(from)?;
+                reject_file_target_syntax(to)?;
+                return Ok(());
             }
-            return Ok(());
+            if self.dirs.contains(&from_norm) {
+                return Ok(());
+            }
+            return Err(VfsError::new(
+                VfsErrorCode::NotFound,
+                "filesystem entry not found",
+            ));
         }
 
         if self.files.contains_key(&from_norm) {
+            reject_file_target_syntax(from)?;
+            reject_file_target_syntax(to)?;
             if self.dirs.contains(&to_norm) {
                 return Err(VfsError::new(
                     VfsErrorCode::IsADirectory,
@@ -743,6 +886,52 @@ impl VirtualFs {
                     ));
                 }
             }
+            let moved_dirs: Vec<String> = self
+                .dirs
+                .iter()
+                .filter(|d| *d == &from_norm || d.starts_with(&from_prefix))
+                .cloned()
+                .collect();
+            let mut new_dirs = Vec::with_capacity(moved_dirs.len());
+            let mut old_dir_bytes = 0usize;
+            let mut new_dir_bytes = 0usize;
+            for old_dir in &moved_dirs {
+                let suffix = &old_dir[from_norm.len()..];
+                let dest_dir = format!("{to_norm}{suffix}");
+                if dest_dir.len() > MAX_VFS_PATH_BYTES {
+                    return Err(VfsError::new(
+                        VfsErrorCode::InvalidPath,
+                        format!("path exceeds maximum length of {MAX_VFS_PATH_BYTES} bytes"),
+                    ));
+                }
+                let depth = dest_dir[1..].split('/').count();
+                if depth > MAX_VFS_DEPTH {
+                    return Err(VfsError::new(
+                        VfsErrorCode::InvalidPath,
+                        format!("path exceeds maximum depth of {MAX_VFS_DEPTH}"),
+                    ));
+                }
+                old_dir_bytes = old_dir_bytes.saturating_add(old_dir.len());
+                if !self.dirs.contains(&dest_dir) {
+                    new_dir_bytes = new_dir_bytes.saturating_add(dest_dir.len());
+                }
+                new_dirs.push(dest_dir);
+            }
+            let next_total = self
+                .total_bytes
+                .saturating_sub(old_dir_bytes)
+                .checked_add(new_dir_bytes)
+                .ok_or_else(|| {
+                    VfsError::new(VfsErrorCode::TooLarge, "virtual filesystem size overflow")
+                })?;
+            if next_total > MAX_VFS_TOTAL_BYTES {
+                return Err(VfsError::new(
+                    VfsErrorCode::TooLarge,
+                    format!(
+                        "virtual filesystem exceeds maximum total size of {MAX_VFS_TOTAL_BYTES} bytes"
+                    ),
+                ));
+            }
             let moved_files: Vec<(String, Vec<u8>)> = self
                 .files
                 .keys()
@@ -756,17 +945,13 @@ impl VirtualFs {
                 let suffix = &old_path[from_norm.len()..];
                 self.files.insert(format!("{to_norm}{suffix}"), bytes);
             }
-            let moved_dirs: Vec<String> = self
-                .dirs
-                .iter()
-                .filter(|d| *d == &from_norm || d.starts_with(&from_prefix))
-                .cloned()
-                .collect();
             for old_dir in moved_dirs {
                 self.dirs.remove(&old_dir);
-                let suffix = &old_dir[from_norm.len()..];
-                self.dirs.insert(format!("{to_norm}{suffix}"));
             }
+            for dest_dir in new_dirs {
+                self.dirs.insert(dest_dir);
+            }
+            self.total_bytes = next_total;
             return Ok(());
         }
 
@@ -782,6 +967,8 @@ impl VirtualFs {
         to: &str,
         overwrite: bool,
     ) -> std::result::Result<(), VfsError> {
+        reject_file_target_syntax(from)?;
+        reject_file_target_syntax(to)?;
         let from_norm = Self::normalize_path(from)?;
         let to_norm = Self::normalize_path(to)?;
         if self.dirs.contains(&from_norm) {
@@ -809,7 +996,6 @@ impl VirtualFs {
     }
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn get_vfs<'js>(ctx: &Ctx<'js>) -> JsResult<Rc<RefCell<VirtualFs>>> {
     let state = ctx
         .userdata::<super::vael::VaelState>()
@@ -817,59 +1003,10 @@ fn get_vfs<'js>(ctx: &Ctx<'js>) -> JsResult<Rc<RefCell<VirtualFs>>> {
     state.virtual_fs.clone().ok_or(rquickjs::Error::Unknown)
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn throw_vfs_error<'js>(ctx: &Ctx<'js>, error: VfsError) -> rquickjs::Error {
-    let raw_ctx = ctx.as_raw().as_ptr();
-    let raw = unsafe { qjs::JS_NewError(raw_ctx) };
-    if unsafe { qjs::JS_IsException(raw) } {
-        return if ctx.has_exception() {
-            rquickjs::Error::Exception
-        } else {
-            rquickjs::Error::Unknown
-        };
-    }
-    let value = unsafe { Value::from_raw(ctx.clone(), raw) };
-    let Some(object) = value.into_object() else {
-        return rquickjs::Error::Unknown;
-    };
-    if let Some(proto) = ctx
-        .userdata::<super::vael::VaelState>()
-        .and_then(|s| s.virtual_fs_error_proto.clone())
-        && let Ok(proto_obj) = proto.restore(ctx)
-    {
-        let rc = unsafe { qjs::JS_SetPrototype(raw_ctx, object.as_raw(), proto_obj.as_raw()) };
-        if rc < 0 {
-            return if ctx.has_exception() {
-                rquickjs::Error::Exception
-            } else {
-                rquickjs::Error::Unknown
-            };
-        }
-    }
-    if let Err(err) = object.prop("name", Property::from("FsError").writable().configurable()) {
-        return err;
-    }
-    if let Err(err) = object.prop(
-        "message",
-        Property::from(error.message.as_str())
-            .writable()
-            .configurable(),
-    ) {
-        return err;
-    }
-    if let Err(err) = object.prop(
-        "code",
-        Property::from(error.code.as_str())
-            .writable()
-            .enumerable()
-            .configurable(),
-    ) {
-        return err;
-    }
-    ctx.throw(object.into_value())
+    throw_coded_error(ctx, None, error.code.as_str(), &error.message)
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn read_strict_string<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
@@ -890,7 +1027,6 @@ fn read_strict_string<'js>(
     }
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn read_path<'js>(ctx: &Ctx<'js>, value: &Value<'js>, type_msg: &str) -> JsResult<String> {
     read_strict_string(ctx, value, type_msg, || {
         VfsError::new(
@@ -900,7 +1036,6 @@ fn read_path<'js>(ctx: &Ctx<'js>, value: &Value<'js>, type_msg: &str) -> JsResul
     })
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn read_text<'js>(ctx: &Ctx<'js>, value: &Value<'js>, type_msg: &str) -> JsResult<String> {
     read_strict_string(ctx, value, type_msg, || {
         VfsError::new(
@@ -910,12 +1045,21 @@ fn read_text<'js>(ctx: &Ctx<'js>, value: &Value<'js>, type_msg: &str) -> JsResul
     })
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn read_uint8_array<'js>(ctx: &Ctx<'js>, value: &Value<'js>, type_msg: &str) -> JsResult<Vec<u8>> {
-    with_uint8_array_bytes(ctx, value, type_msg, |slice| Ok(slice.to_vec()))
+    with_uint8_array_bytes(ctx, value, type_msg, |slice| {
+        if slice.len() > MAX_VFS_FILE_BYTES {
+            return Err(throw_vfs_error(
+                ctx,
+                VfsError::new(
+                    VfsErrorCode::TooLarge,
+                    format!("virtual file exceeds maximum size of {MAX_VFS_FILE_BYTES} bytes"),
+                ),
+            ));
+        }
+        Ok(slice.to_vec())
+    })
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn opt_bool<'js>(ctx: &Ctx<'js>, val: &Value<'js>, target: &mut bool, msg: &str) -> JsResult<()> {
     if val.is_undefined() {
         return Ok(());
@@ -927,7 +1071,6 @@ fn opt_bool<'js>(ctx: &Ctx<'js>, val: &Value<'js>, target: &mut bool, msg: &str)
     Ok(())
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn read_max_bytes<'js>(ctx: &Ctx<'js>, value: Option<&Value<'js>>) -> JsResult<Option<u64>> {
     let mut max_bytes = None;
     parse_options(
@@ -967,7 +1110,6 @@ fn read_max_bytes<'js>(ctx: &Ctx<'js>, value: Option<&Value<'js>>) -> JsResult<O
     Ok(max_bytes)
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn read_write_options<'js>(
     ctx: &Ctx<'js>,
     value: Option<&Value<'js>>,
@@ -994,7 +1136,6 @@ fn read_write_options<'js>(
     Ok((create, create_new, append))
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn read_atomic_options<'js>(ctx: &Ctx<'js>, value: Option<&Value<'js>>) -> JsResult<bool> {
     let mut sync = true;
     let mut overwrite = true;
@@ -1016,7 +1157,6 @@ fn read_atomic_options<'js>(ctx: &Ctx<'js>, value: Option<&Value<'js>>) -> JsRes
     Ok(overwrite)
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn read_recursive_option<'js>(ctx: &Ctx<'js>, value: Option<&Value<'js>>) -> JsResult<bool> {
     let mut recursive = false;
     parse_options(
@@ -1036,7 +1176,6 @@ fn read_recursive_option<'js>(ctx: &Ctx<'js>, value: Option<&Value<'js>>) -> JsR
     Ok(recursive)
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn read_copy_options<'js>(ctx: &Ctx<'js>, value: Option<&Value<'js>>) -> JsResult<bool> {
     let mut overwrite = false;
     parse_options(
@@ -1056,7 +1195,6 @@ fn read_copy_options<'js>(ctx: &Ctx<'js>, value: Option<&Value<'js>>) -> JsResul
     Ok(overwrite)
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn file_info_to_js<'js>(ctx: &Ctx<'js>, info: VfsFileInfo) -> JsResult<Object<'js>> {
     let object = Object::new(ctx.clone())?;
     object.prop(
@@ -1099,7 +1237,6 @@ fn file_info_to_js<'js>(ctx: &Ctx<'js>, info: VfsFileInfo) -> JsResult<Object<'j
     Ok(object)
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn dir_entries_to_js<'js>(ctx: &Ctx<'js>, entries: Vec<VfsDirEntry>) -> JsResult<Array<'js>> {
     let array = Array::new(ctx.clone())?;
     for (index, entry) in entries.into_iter().enumerate() {
@@ -1138,7 +1275,6 @@ fn dir_entries_to_js<'js>(ctx: &Ctx<'js>, entries: Vec<VfsDirEntry>) -> JsResult
     Ok(array)
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn read_file_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<TypedArray<'js, u8>> {
     if args.0.is_empty() || args.0.len() > 2 {
         return Err(Exception::throw_type(
@@ -1156,7 +1292,6 @@ fn read_file_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<TypedArr
     TypedArray::<u8>::new(ctx, bytes)
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn read_text_file_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<String> {
     if args.0.is_empty() || args.0.len() > 2 {
         return Err(Exception::throw_type(
@@ -1174,7 +1309,6 @@ fn read_text_file_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<Str
     Ok(text)
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn write_file_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<()> {
     if args.0.len() < 2 || args.0.len() > 3 {
         return Err(Exception::throw_type(
@@ -1191,7 +1325,6 @@ fn write_file_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<()> {
         .map_err(|e| throw_vfs_error(&ctx, e))
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn write_text_file_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<()> {
     if args.0.len() < 2 || args.0.len() > 3 {
         return Err(Exception::throw_type(
@@ -1201,6 +1334,15 @@ fn write_text_file_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<()
     }
     let path = read_path(&ctx, &args.0[0], "path must be a string")?;
     let text = read_text(&ctx, &args.0[1], "text must be a string")?;
+    if text.len() > MAX_VFS_FILE_BYTES {
+        return Err(throw_vfs_error(
+            &ctx,
+            VfsError::new(
+                VfsErrorCode::TooLarge,
+                format!("virtual file exceeds maximum size of {MAX_VFS_FILE_BYTES} bytes"),
+            ),
+        ));
+    }
     let (create, create_new, append) = read_write_options(&ctx, args.0.get(2))?;
     let vfs = get_vfs(&ctx)?;
     vfs.borrow_mut()
@@ -1208,7 +1350,6 @@ fn write_text_file_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<()
         .map_err(|e| throw_vfs_error(&ctx, e))
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn write_file_atomic_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<()> {
     if args.0.len() < 2 || args.0.len() > 3 {
         return Err(Exception::throw_type(
@@ -1218,7 +1359,17 @@ fn write_file_atomic_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<
     }
     let path = read_path(&ctx, &args.0[0], "path must be a string")?;
     let bytes = if args.0[1].is_string() {
-        read_text(&ctx, &args.0[1], "data must be a Uint8Array or string")?.into_bytes()
+        let text = read_text(&ctx, &args.0[1], "data must be a Uint8Array or string")?;
+        if text.len() > MAX_VFS_FILE_BYTES {
+            return Err(throw_vfs_error(
+                &ctx,
+                VfsError::new(
+                    VfsErrorCode::TooLarge,
+                    format!("virtual file exceeds maximum size of {MAX_VFS_FILE_BYTES} bytes"),
+                ),
+            ));
+        }
+        text.into_bytes()
     } else {
         read_uint8_array(&ctx, &args.0[1], "data must be a Uint8Array or string")?
     };
@@ -1229,27 +1380,6 @@ fn write_file_atomic_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<
         .map_err(|e| throw_vfs_error(&ctx, e))
 }
 
-#[cfg(not(feature = "vael-fs"))]
-fn append_file_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<()> {
-    if args.0.len() != 2 {
-        return Err(Exception::throw_type(
-            &ctx,
-            "appendFile takes exactly two arguments",
-        ));
-    }
-    let path = read_path(&ctx, &args.0[0], "path must be a string")?;
-    let bytes = if args.0[1].is_string() {
-        read_text(&ctx, &args.0[1], "data must be a Uint8Array or string")?.into_bytes()
-    } else {
-        read_uint8_array(&ctx, &args.0[1], "data must be a Uint8Array or string")?
-    };
-    let vfs = get_vfs(&ctx)?;
-    vfs.borrow_mut()
-        .append_file(&path, &bytes)
-        .map_err(|e| throw_vfs_error(&ctx, e))
-}
-
-#[cfg(not(feature = "vael-fs"))]
 fn exists_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<bool> {
     if args.0.len() != 1 {
         return Err(Exception::throw_type(
@@ -1266,7 +1396,6 @@ fn exists_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<bool> {
     Ok(found)
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn stat_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<Object<'js>> {
     if args.0.len() != 1 {
         return Err(Exception::throw_type(
@@ -1278,12 +1407,27 @@ fn stat_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<Object<'js>> 
     let vfs = get_vfs(&ctx)?;
     let info = vfs
         .borrow()
-        .stat(&path)
+        .stat(&path, false)
         .map_err(|e| throw_vfs_error(&ctx, e))?;
     file_info_to_js(&ctx, info)
 }
 
-#[cfg(not(feature = "vael-fs"))]
+fn lstat_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<Object<'js>> {
+    if args.0.len() != 1 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "lstat takes exactly one argument",
+        ));
+    }
+    let path = read_path(&ctx, &args.0[0], "path must be a string")?;
+    let vfs = get_vfs(&ctx)?;
+    let info = vfs
+        .borrow()
+        .stat(&path, true)
+        .map_err(|e| throw_vfs_error(&ctx, e))?;
+    file_info_to_js(&ctx, info)
+}
+
 fn read_dir_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<Array<'js>> {
     if args.0.len() != 1 {
         return Err(Exception::throw_type(
@@ -1300,7 +1444,6 @@ fn read_dir_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<Array<'js
     dir_entries_to_js(&ctx, entries)
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn mkdir_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<()> {
     if args.0.is_empty() || args.0.len() > 2 {
         return Err(Exception::throw_type(
@@ -1316,7 +1459,6 @@ fn mkdir_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<()> {
         .map_err(|e| throw_vfs_error(&ctx, e))
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn remove_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<()> {
     if args.0.is_empty() || args.0.len() > 2 {
         return Err(Exception::throw_type(
@@ -1332,7 +1474,6 @@ fn remove_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<()> {
         .map_err(|e| throw_vfs_error(&ctx, e))
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn rename_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<()> {
     if args.0.len() != 2 {
         return Err(Exception::throw_type(
@@ -1348,7 +1489,6 @@ fn rename_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<()> {
         .map_err(|e| throw_vfs_error(&ctx, e))
 }
 
-#[cfg(not(feature = "vael-fs"))]
 fn copy_file_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<()> {
     if args.0.len() < 2 || args.0.len() > 3 {
         return Err(Exception::throw_type(
@@ -1365,37 +1505,26 @@ fn copy_file_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<()> {
         .map_err(|e| throw_vfs_error(&ctx, e))
 }
 
-#[cfg(not(feature = "vael-fs"))]
-fn cwd_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<String> {
-    if !args.0.is_empty() {
-        return Err(Exception::throw_type(&ctx, "cwd takes no arguments"));
+fn realpath_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<String> {
+    if args.0.len() != 1 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "realpath takes exactly one argument",
+        ));
     }
-    Ok("/".to_owned())
+    let path = read_path(&ctx, &args.0[0], "path must be a string")?;
+    let vfs = get_vfs(&ctx)?;
+    let resolved = vfs
+        .borrow()
+        .realpath(&path)
+        .map_err(|e| throw_vfs_error(&ctx, e))?;
+    Ok(resolved)
 }
 
-/// Builds the frozen virtual `vael:fs` registry object and `FsError.prototype`.
-#[cfg(not(feature = "vael-fs"))]
-pub(super) fn object<'js>(ctx: &Ctx<'js>) -> JsResult<(Object<'js>, Object<'js>)> {
-    let fs_error_ctor: Function<'js> = ctx.eval(
-        r#"(function () {
-            class FsError extends Error {
-                constructor(message, code) {
-                    super(message);
-                    this.name = "FsError";
-                    if (code !== undefined) this.code = code;
-                }
-            }
-            return FsError;
-        })()"#,
-    )?;
-    let fs_error_proto: Object<'js> = fs_error_ctor.get("prototype")?;
-    freeze_native(ctx, &fs_error_proto)?;
-    if let Some(ctor_obj) = fs_error_ctor.as_object() {
-        freeze_native(ctx, ctor_obj)?;
-    }
-
+/// Builds the frozen virtual `vael:fs` registry object matching
+/// `vaeljs-fs-core::EXPORTS`.
+pub(super) fn object<'js>(ctx: &Ctx<'js>) -> JsResult<Object<'js>> {
     let object = Object::new(ctx.clone())?;
-    object.set("FsError", fs_error_ctor)?;
     object.set(
         "readFile",
         Function::new(ctx.clone(), read_file_js)?
@@ -1427,12 +1556,6 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> JsResult<(Object<'js>, Object<'js>)
             .with_length(3)?,
     )?;
     object.set(
-        "appendFile",
-        Function::new(ctx.clone(), append_file_js)?
-            .with_name("appendFile")?
-            .with_length(2)?,
-    )?;
-    object.set(
         "exists",
         Function::new(ctx.clone(), exists_js)?
             .with_name("exists")?
@@ -1442,6 +1565,12 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> JsResult<(Object<'js>, Object<'js>)
         "stat",
         Function::new(ctx.clone(), stat_js)?
             .with_name("stat")?
+            .with_length(1)?,
+    )?;
+    object.set(
+        "lstat",
+        Function::new(ctx.clone(), lstat_js)?
+            .with_name("lstat")?
             .with_length(1)?,
     )?;
     object.set(
@@ -1475,20 +1604,18 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> JsResult<(Object<'js>, Object<'js>)
             .with_length(3)?,
     )?;
     object.set(
-        "cwd",
-        Function::new(ctx.clone(), cwd_js)?
-            .with_name("cwd")?
-            .with_length(0)?,
+        "realpath",
+        Function::new(ctx.clone(), realpath_js)?
+            .with_name("realpath")?
+            .with_length(1)?,
     )?;
     freeze_native(ctx, &object)?;
-    Ok((object, fs_error_proto))
+    Ok(object)
 }
 
 /// The native QuickJS module served for virtual `vael:fs`.
-#[cfg(not(feature = "vael-fs"))]
 pub(super) struct VirtualFsModule;
 
-#[cfg(not(feature = "vael-fs"))]
 impl ModuleDef for VirtualFsModule {
     fn declare(declarations: &rquickjs::module::Declarations<'_>) -> JsResult<()> {
         for name in EXPORTS {

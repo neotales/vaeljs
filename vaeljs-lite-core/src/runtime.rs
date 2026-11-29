@@ -605,6 +605,11 @@ impl Default for RuntimeOptions {
     }
 }
 
+const MIN_MEMORY_LIMIT_BYTES: usize = 64 * 1024;
+const MIN_STACK_SIZE_BYTES: usize = 16 * 1024;
+#[cfg(target_arch = "wasm32")]
+const MAX_WASM_STACK_SIZE_BYTES: usize = 256 * 1024;
+
 impl RuntimeOptions {
     /// Creates default runtime options with `node:*` compatibility enabled
     /// (when compiled with the `node-compat` feature).
@@ -639,7 +644,8 @@ impl RuntimeOptions {
         self
     }
 
-    /// Redirects stderr writes from `console` and `vael:test` to `writer`.
+    /// Redirects stderr writes from `console`, `vael:test`, and fallback console
+    /// error output to `writer`.
     ///
     /// By default stderr writes go to the process standard error.
     pub fn with_stderr<W: io::Write + Send + 'static>(
@@ -651,24 +657,47 @@ impl RuntimeOptions {
     }
 
     /// Bounds the QuickJS heap memory allocation to `bytes`.
+    ///
+    /// Values smaller than 64 KiB (including `0`, which QuickJS would otherwise
+    /// treat as unlimited) are clamped up to 64 KiB so calling this method
+    /// never silently disables memory enforcement.
     pub fn with_memory_limit(mut self, bytes: usize) -> Self {
-        self.memory_limit = Some(bytes);
+        self.memory_limit = Some(bytes.max(MIN_MEMORY_LIMIT_BYTES));
         self
     }
 
     /// Sets the QuickJS maximum native/VM stack size to `bytes`.
+    ///
+    /// Values smaller than 16 KiB (including `0`, which QuickJS would otherwise
+    /// treat as unlimited) are clamped up to 16 KiB. On `wasm32`, values are
+    /// additionally clamped to at most 256 KiB (which is also the `wasm32`
+    /// default when unset) so deep recursion throws `RangeError` rather than
+    /// overflowing the 1 MiB Wasm shadow stack.
     pub fn with_max_stack_size(mut self, bytes: usize) -> Self {
-        self.max_stack_size = Some(bytes);
+        #[cfg(target_arch = "wasm32")]
+        let clamped = bytes.clamp(MIN_STACK_SIZE_BYTES, MAX_WASM_STACK_SIZE_BYTES);
+        #[cfg(not(target_arch = "wasm32"))]
+        let clamped = bytes.max(MIN_STACK_SIZE_BYTES);
+        self.max_stack_size = Some(clamped);
         self
     }
 
-    /// Sets an execution interrupt tick budget; exceeding `max_ticks` aborts execution.
+    /// Sets an execution interrupt poll budget; exceeding `max_ticks` aborts
+    /// execution cleanly.
+    ///
+    /// QuickJS polls the interrupt handler every ~10,000 VM operations. The
+    /// tick counter arms only after built-in module installation completes so
+    /// startup does not consume the guest's budget.
     pub fn with_interrupt_budget(mut self, max_ticks: u64) -> Self {
         self.interrupt_budget = Some(max_ticks);
         self
     }
 
-    /// Overrides TTY color detection for `vael:ansi` (`isStdoutTty`).
+    /// Overrides TTY detection (`isStdoutTty`) for `vael:ansi` color detection.
+    ///
+    /// When unset, `isStdoutTty()` returns `true` only if stdout is not
+    /// redirected to a custom sink and `std::io::stdout().is_terminal()` is
+    /// `true`.
     pub fn with_force_tty(mut self, is_tty: bool) -> Self {
         self.force_tty = Some(is_tty);
         self
@@ -676,6 +705,10 @@ impl RuntimeOptions {
 
     /// Configures a bounded in-memory virtual filesystem rooted at `/` instead of
     /// reading host files via `std::fs`.
+    ///
+    /// When set, module resolution, `run_file` / `run_virtual_file`, `vael:fs`,
+    /// `vael:path`, `vael:os`, and `vael:template` stay isolated from host
+    /// filesystem and environment state.
     #[cfg(feature = "virtual-fs")]
     pub fn with_virtual_fs(mut self, files: std::collections::BTreeMap<String, Vec<u8>>) -> Self {
         self.virtual_fs = Some(files);
@@ -1074,12 +1107,16 @@ impl Runtime {
             message: error.to_string(),
         })?;
         if let Some(bytes) = memory_limit {
-            runtime.set_memory_limit(bytes);
+            runtime.set_memory_limit(bytes.max(MIN_MEMORY_LIMIT_BYTES));
         }
         #[cfg(target_arch = "wasm32")]
-        let effective_max_stack_size = max_stack_size.or(Some(256 * 1024));
+        let effective_max_stack_size = Some(
+            max_stack_size
+                .unwrap_or(MAX_WASM_STACK_SIZE_BYTES)
+                .clamp(MIN_STACK_SIZE_BYTES, MAX_WASM_STACK_SIZE_BYTES),
+        );
         #[cfg(not(target_arch = "wasm32"))]
-        let effective_max_stack_size = max_stack_size;
+        let effective_max_stack_size = max_stack_size.map(|bytes| bytes.max(MIN_STACK_SIZE_BYTES));
         if let Some(bytes) = effective_max_stack_size {
             runtime.set_max_stack_size(bytes);
         }
@@ -1220,6 +1257,9 @@ impl Runtime {
     /// `await` that needs an external event fails with [`Error::Module`]
     /// because this runtime has no host asynchrony.
     pub fn run_file(&mut self, path: impl AsRef<Path>) -> Result<(), Error> {
+        if self.consumed {
+            return Err(Error::RuntimeConsumed);
+        }
         #[cfg(feature = "virtual-fs")]
         if self.virtual_fs.is_some() {
             let Some(path_str) = path.as_ref().to_str() else {
@@ -1229,9 +1269,6 @@ impl Runtime {
                 });
             };
             return self.run_virtual_file(path_str);
-        }
-        if self.consumed {
-            return Err(Error::RuntimeConsumed);
         }
         let path = path.as_ref();
         let format = module_format(path).map_err(|reason| Error::UnsupportedEntry {
@@ -1257,40 +1294,29 @@ impl Runtime {
                 reason: "the canonical path is not valid UTF-8".to_string(),
             })?
             .to_owned();
-        let source = match format {
-            ModuleFormat::JavaScript => {
-                std::fs::read(&canonical).map_err(|source| Error::Entry {
+        let bytes = std::fs::read(&canonical).map_err(|source| Error::Entry {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        #[cfg(feature = "typescript")]
+        let specifier = if format == ModuleFormat::TypeScript {
+            Some(crate::loader::path_to_file_url(&canonical).map_err(|()| {
+                Error::UnsupportedEntry {
                     path: path.to_path_buf(),
-                    source,
-                })?
-            }
-            ModuleFormat::TypeScript => {
-                #[cfg(feature = "typescript")]
-                {
-                    let specifier = crate::loader::path_to_file_url(&canonical).map_err(|()| {
-                        Error::UnsupportedEntry {
-                            path: path.to_path_buf(),
-                            reason:
-                                "the path cannot be represented as a file URL; use a UTF-8 path"
-                                    .to_string(),
-                        }
-                    })?;
-                    let text =
-                        std::fs::read_to_string(&canonical).map_err(|source| Error::Entry {
-                            path: path.to_path_buf(),
-                            source,
-                        })?;
-                    vaeljs_module_policy::typescript::strip(&specifier, text)
-                        .map_err(|reason| Error::TypeScript {
-                            path: path.to_path_buf(),
-                            reason,
-                        })?
-                        .into_bytes()
+                    reason: "the path cannot be represented as a file URL; use a UTF-8 path"
+                        .to_string(),
                 }
-                #[cfg(not(feature = "typescript"))]
-                unreachable!("rejected before canonicalization when typescript is disabled")
-            }
+            })?)
+        } else {
+            None
         };
+        let source = prepare_entry_source(
+            path,
+            format,
+            bytes,
+            #[cfg(feature = "typescript")]
+            specifier.as_ref(),
+        )?;
 
         self.consumed = true;
         self.evaluate(module, source)
@@ -1298,6 +1324,10 @@ impl Runtime {
 
     /// Runs one entry module from the configured in-memory virtual filesystem to
     /// completion without touching host `std::fs`.
+    ///
+    /// Accepts a POSIX virtual path rooted at `/`, validates it against the
+    /// shared module format policy, strips erasable TypeScript when enabled,
+    /// and evaluates it inside the virtual filesystem.
     #[cfg(feature = "virtual-fs")]
     pub fn run_virtual_file(&mut self, virtual_path: &str) -> Result<(), Error> {
         if self.consumed {
@@ -1339,37 +1369,24 @@ impl Runtime {
                 path: PathBuf::from(&normalized),
                 source: err.into_io_error(),
             })?;
-        let source = match format {
-            ModuleFormat::JavaScript => bytes,
-            ModuleFormat::TypeScript => {
-                #[cfg(feature = "typescript")]
-                {
-                    let specifier =
-                        crate::loader::virtual_file_url(&normalized).ok_or_else(|| {
-                            Error::UnsupportedEntry {
-                                path: PathBuf::from(&normalized),
-                                reason: "virtual path cannot be represented as a file URL"
-                                    .to_string(),
-                            }
-                        })?;
-                    let text = String::from_utf8(bytes).map_err(|_| Error::Entry {
-                        path: PathBuf::from(&normalized),
-                        source: io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "virtual TypeScript entry is not valid UTF-8",
-                        ),
-                    })?;
-                    vaeljs_module_policy::typescript::strip(&specifier, text)
-                        .map_err(|reason| Error::TypeScript {
-                            path: PathBuf::from(&normalized),
-                            reason,
-                        })?
-                        .into_bytes()
+        #[cfg(feature = "typescript")]
+        let specifier = if format == ModuleFormat::TypeScript {
+            Some(crate::loader::virtual_file_url(&normalized).ok_or_else(|| {
+                Error::UnsupportedEntry {
+                    path: PathBuf::from(&normalized),
+                    reason: "virtual path cannot be represented as a file URL".to_string(),
                 }
-                #[cfg(not(feature = "typescript"))]
-                unreachable!("rejected before reading when typescript is disabled")
-            }
+            })?)
+        } else {
+            None
         };
+        let source = prepare_entry_source(
+            path_ref,
+            format,
+            bytes,
+            #[cfg(feature = "typescript")]
+            specifier.as_ref(),
+        )?;
 
         self.consumed = true;
         self.evaluate(normalized, source)
@@ -1786,6 +1803,44 @@ pub(super) fn is_job_pending(ctx: &Ctx<'_>) -> bool {
 /// The raw call is safe here because the caller holds the runtime lock through
 /// `Context::with` and this runtime has exactly one context, so the context
 /// QuickJS reports for the job is the context that owns `ctx`.
+fn prepare_entry_source(
+    path: &Path,
+    format: ModuleFormat,
+    bytes: Vec<u8>,
+    #[cfg(feature = "typescript")] specifier: Option<&url::Url>,
+) -> Result<Vec<u8>, Error> {
+    match format {
+        ModuleFormat::JavaScript => Ok(bytes),
+        ModuleFormat::TypeScript => {
+            #[cfg(feature = "typescript")]
+            {
+                let specifier = specifier.ok_or_else(|| Error::UnsupportedEntry {
+                    path: path.to_path_buf(),
+                    reason: "TypeScript entry requires a file URL specifier".to_string(),
+                })?;
+                let text = String::from_utf8(bytes).map_err(|_| Error::Entry {
+                    path: path.to_path_buf(),
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "TypeScript entry is not valid UTF-8",
+                    ),
+                })?;
+                vaeljs_module_policy::typescript::strip(specifier, text)
+                    .map_err(|reason| Error::TypeScript {
+                        path: path.to_path_buf(),
+                        reason,
+                    })
+                    .map(String::into_bytes)
+            }
+            #[cfg(not(feature = "typescript"))]
+            {
+                let _ = (path, bytes);
+                unreachable!("rejected before reading when typescript is disabled")
+            }
+        }
+    }
+}
+
 fn entry_meta_url(name: &str) -> String {
     if name.starts_with("https://")
         || name.starts_with("http://")

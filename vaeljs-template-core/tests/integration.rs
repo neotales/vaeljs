@@ -635,9 +635,9 @@ fn template_set_enforces_max_source_length_on_composed_render() {
         ..TemplateOptions::default()
     };
     let mut set = TemplateSet::new(opts);
-    // Each entry individually is <= 40 bytes, but combined exceeds 40 bytes.
-    set.add("part", "012345678901234567890123456789").unwrap();
-    set.add("main", "{{template \"part\" .}}abcdefgh").unwrap();
+    // Cumulative source bytes stay <= 40, but the composed output with `{{define}}` exceeds 40.
+    set.add("part", "012345678901234").unwrap();
+    set.add("main", "{{template \"part\" .}}abcd").unwrap();
     assert!(matches!(
         set.render("main", &json!({})),
         Err(TemplateError::LimitExceeded(_))

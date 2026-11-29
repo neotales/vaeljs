@@ -95,11 +95,23 @@ fn paths_to_frozen_array<'js>(ctx: &Ctx<'js>, paths: Vec<PathBuf>) -> Result<Arr
     Ok(array)
 }
 
+fn is_virtual_fs(ctx: &Ctx<'_>) -> bool {
+    ctx.userdata::<super::vael::VaelState>()
+        .is_some_and(|s| s.in_virtual_fs)
+}
+
 fn release_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
     if !args.0.is_empty() {
         return Err(Exception::throw_type(&ctx, "release takes no arguments"));
     }
-    let info = os_core::release();
+    let info = if is_virtual_fs(&ctx) {
+        os_core::OsRelease {
+            variant: os_core::OsVariant::Unknown,
+            ..os_core::OsRelease::default()
+        }
+    } else {
+        os_core::release()
+    };
     let obj = Object::new(ctx.clone())?;
     set_null_proto(&ctx, &obj)?;
     define_prop(&obj, "id", info.id.as_str())?;
@@ -127,12 +139,18 @@ fn zero_arg_opt_dir<'js>(
             &format!("{name} takes no arguments"),
         ));
     }
+    if is_virtual_fs(&ctx) {
+        return Ok(Value::new_null(ctx));
+    }
     opt_path_to_js(&ctx, resolver())
 }
 
 fn temp_dir_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<String> {
     if !args.0.is_empty() {
         return Err(Exception::throw_type(&ctx, "tempDir takes no arguments"));
+    }
+    if is_virtual_fs(&ctx) {
+        return Ok("/tmp".to_owned());
     }
     Ok(path_to_string(os_core::temp_dir()))
 }
@@ -156,6 +174,9 @@ fn special_folder_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value
     let Some(folder) = os_core::SpecialFolder::parse(&name) else {
         return Err(Exception::throw_type(&ctx, "unknown special folder name"));
     };
+    if is_virtual_fs(&ctx) {
+        return Ok(Value::new_null(ctx));
+    }
     opt_path_to_js(&ctx, os_core::special_folder(folder))
 }
 
@@ -163,7 +184,11 @@ fn xdg_dirs_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>
     if !args.0.is_empty() {
         return Err(Exception::throw_type(&ctx, "xdgDirs takes no arguments"));
     }
-    let dirs = os_core::xdg_dirs();
+    let dirs = if is_virtual_fs(&ctx) {
+        os_core::XdgDirs::default()
+    } else {
+        os_core::xdg_dirs()
+    };
     let obj = Object::new(ctx.clone())?;
     set_null_proto(&ctx, &obj)?;
     define_prop(&obj, "configHome", opt_path_to_js(&ctx, dirs.config_home)?)?;

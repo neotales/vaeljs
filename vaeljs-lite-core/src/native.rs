@@ -329,16 +329,6 @@ pub(super) fn throw_coded_error(
     feature = "vael-fs",
     feature = "virtual-fs"
 ))]
-#[cfg_attr(
-    not(any(
-        feature = "vael-archive",
-        feature = "vael-exec",
-        feature = "vael-fetch",
-        feature = "vael-fs",
-        all(feature = "virtual-fs", not(feature = "vael-fs"))
-    )),
-    allow(dead_code)
-)]
 pub(super) fn with_uint8_array_bytes<'js, T>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,

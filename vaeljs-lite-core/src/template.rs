@@ -254,15 +254,52 @@ fn read_strict_string<'js>(
     }
 }
 
+fn is_sandboxed(ctx: &Ctx<'_>) -> bool {
+    cfg!(all(target_arch = "wasm32", target_os = "unknown"))
+        || ctx
+            .userdata::<super::vael::VaelState>()
+            .is_some_and(|s| s.in_virtual_fs)
+}
+
 fn parse_template_options<'js>(
     ctx: &Ctx<'js>,
     value: Option<&Value<'js>>,
 ) -> Result<TemplateOptions> {
+    let sandboxed = is_sandboxed(ctx);
+    let (
+        max_source_ceiling,
+        max_nesting_ceiling,
+        max_output_ceiling,
+        max_iterations_ceiling,
+        max_calls_ceiling,
+    ) = if sandboxed {
+        (
+            262_144usize,
+            32usize,
+            1_048_576usize,
+            10_000usize,
+            10_000usize,
+        )
+    } else {
+        (
+            1_048_576usize,
+            64usize,
+            4_194_304usize,
+            100_000usize,
+            100_000usize,
+        )
+    };
+
     let mut opts = TemplateOptions::default();
-    #[cfg(target_arch = "wasm32")]
-    {
+    opts.max_source_length = opts.max_source_length.min(max_source_ceiling);
+    opts.max_nesting_depth = opts.max_nesting_depth.min(max_nesting_ceiling);
+    opts.max_output_length = opts.max_output_length.min(max_output_ceiling);
+    opts.max_iterations = opts.max_iterations.min(max_iterations_ceiling);
+    opts.max_function_calls = opts.max_function_calls.min(max_calls_ceiling);
+    if sandboxed {
         opts.hermetic = true;
     }
+
     let res = parse_options(
         ctx,
         value,
@@ -281,35 +318,45 @@ fn parse_template_options<'js>(
                 &mut opts.html_escape,
                 "options.htmlEscape must be a boolean",
             ),
-            "maxSourceLength" => opt_usize(
+            "maxSourceLength" => opt_usize_bounded(
                 ctx,
                 val,
                 &mut opts.max_source_length,
+                max_source_ceiling,
                 "options.maxSourceLength must be a non-negative safe integer",
+                "options.maxSourceLength exceeds maximum allowed limit",
             ),
-            "maxNestingDepth" => opt_usize(
+            "maxNestingDepth" => opt_usize_bounded(
                 ctx,
                 val,
                 &mut opts.max_nesting_depth,
+                max_nesting_ceiling,
                 "options.maxNestingDepth must be a non-negative safe integer",
+                "options.maxNestingDepth exceeds maximum allowed limit",
             ),
-            "maxOutputLength" => opt_usize(
+            "maxOutputLength" => opt_usize_bounded(
                 ctx,
                 val,
                 &mut opts.max_output_length,
+                max_output_ceiling,
                 "options.maxOutputLength must be a non-negative safe integer",
+                "options.maxOutputLength exceeds maximum allowed limit",
             ),
-            "maxIterations" => opt_usize(
+            "maxIterations" => opt_usize_bounded(
                 ctx,
                 val,
                 &mut opts.max_iterations,
+                max_iterations_ceiling,
                 "options.maxIterations must be a non-negative safe integer",
+                "options.maxIterations exceeds maximum allowed limit",
             ),
-            "maxFunctionCalls" => opt_usize(
+            "maxFunctionCalls" => opt_usize_bounded(
                 ctx,
                 val,
                 &mut opts.max_function_calls,
+                max_calls_ceiling,
                 "options.maxFunctionCalls must be a non-negative safe integer",
+                "options.maxFunctionCalls exceeds maximum allowed limit",
             ),
             _ => Err(throw_coded_type_error(
                 ctx,
@@ -320,12 +367,12 @@ fn parse_template_options<'js>(
     );
     match res {
         Ok(()) => {
-            #[cfg(target_arch = "wasm32")]
-            if !opts.hermetic {
+            if sandboxed && !opts.hermetic {
                 return Err(throw_template_error(
                     ctx,
                     TemplateError::InvalidData(
-                        "non-hermetic template mode is not supported on wasm32".to_owned(),
+                        "non-hermetic template mode is not supported in sandboxed or wasm32 runtimes"
+                            .to_owned(),
                     ),
                 ));
             }
@@ -359,7 +406,14 @@ fn opt_bool<'js>(ctx: &Ctx<'js>, val: &Value<'js>, target: &mut bool, msg: &str)
     Ok(())
 }
 
-fn opt_usize<'js>(ctx: &Ctx<'js>, val: &Value<'js>, target: &mut usize, msg: &str) -> Result<()> {
+fn opt_usize_bounded<'js>(
+    ctx: &Ctx<'js>,
+    val: &Value<'js>,
+    target: &mut usize,
+    max_ceiling: usize,
+    msg: &str,
+    ceiling_msg: &str,
+) -> Result<()> {
     if val.is_undefined() {
         return Ok(());
     }
@@ -377,9 +431,11 @@ fn opt_usize<'js>(ctx: &Ctx<'js>, val: &Value<'js>, target: &mut usize, msg: &st
         return Err(throw_coded_range_error(ctx, "INVALID_DATA", msg));
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    {
-        *target = num as usize;
+    let value = num as usize;
+    if value > max_ceiling {
+        return Err(throw_coded_range_error(ctx, "INVALID_DATA", ceiling_msg));
     }
+    *target = value;
     Ok(())
 }
 

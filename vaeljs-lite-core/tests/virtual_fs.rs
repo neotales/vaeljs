@@ -37,7 +37,7 @@ console.error("err-1");
 #[test]
 fn interrupt_budget_and_memory_and_stack_bounds_abort_cleanly() {
     let mut inf_rt =
-        Runtime::with_options(RuntimeOptions::new().with_interrupt_budget(1_000)).expect("rt");
+        Runtime::with_options(RuntimeOptions::new().with_interrupt_budget(5)).expect("rt");
     let err = inf_rt
         .run_source("loop.js", "while (true) {}")
         .expect_err("infinite loop should abort");
@@ -63,6 +63,10 @@ fn interrupt_budget_and_memory_and_stack_bounds_abort_cleanly() {
         )
         .expect_err("memory limit should abort");
     assert!(!err.to_string().is_empty());
+
+    // Zero must not silently disable memory/stack enforcement.
+    let zero_mem_err = Runtime::with_options(RuntimeOptions::new().with_memory_limit(0));
+    assert!(zero_mem_err.is_err());
 }
 
 #[cfg(feature = "vael-ansi")]
@@ -100,11 +104,15 @@ fn virtual_fs_runs_multi_file_typescript_via_run_virtual_file_and_run_file() {
     let mut files = BTreeMap::new();
     files.insert(
         "app/main.ts".to_owned(),
-        b"import { add } from '../shared/math.ts'; console.log(add(20, 22));".to_vec(),
+        b"import { add } from '../shared/math.ts'; import { special } from 'file:///special%20dir/q%3F%23.ts'; console.log(add(20, 22), special);".to_vec(),
     );
     files.insert(
         "/shared/math.ts".to_owned(),
         b"export function add(a: number, b: number): number { return a + b; }".to_vec(),
+    );
+    files.insert(
+        "/special dir/q?#.ts".to_owned(),
+        b"export const special: string = import.meta.url;".to_vec(),
     );
 
     let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -117,10 +125,8 @@ fn virtual_fs_runs_multi_file_typescript_via_run_virtual_file_and_run_file() {
     runtime
         .run_virtual_file("app/main.ts")
         .expect("run_virtual_file");
-    assert_eq!(
-        String::from_utf8(stdout.lock().unwrap().clone()).unwrap(),
-        "42\n"
-    );
+    let out = String::from_utf8(stdout.lock().unwrap().clone()).unwrap();
+    assert_eq!(out, "42 file:///special%20dir/q%3F%23.ts\n");
 
     // `run_file` also dispatches to VirtualFs when configured.
     let mut files2 = BTreeMap::new();
@@ -142,13 +148,9 @@ fn virtual_fs_runs_multi_file_typescript_via_run_virtual_file_and_run_file() {
     );
 }
 
-#[cfg(all(
-    feature = "virtual-fs",
-    not(feature = "vael-fs"),
-    feature = "vael-assert"
-))]
+#[cfg(all(feature = "virtual-fs", feature = "vael-assert"))]
 #[test]
-fn virtual_vael_fs_surface_and_hardening() {
+fn virtual_vael_fs_surface_isolation_and_hardening() {
     use std::collections::BTreeMap;
 
     let mut files = BTreeMap::new();
@@ -158,15 +160,37 @@ fn virtual_vael_fs_surface_and_hardening() {
 import * as fs from "vael:fs";
 import assert from "vael:assert";
 
-assert(Vael.getBuiltInModulesList().includes("vael:fs"));
+const expectedExports = [
+    "copyFile",
+    "exists",
+    "lstat",
+    "mkdir",
+    "readDir",
+    "readFile",
+    "readTextFile",
+    "realpath",
+    "remove",
+    "rename",
+    "stat",
+    "writeFile",
+    "writeFileAtomic",
+    "writeTextFile",
+];
+const list = Vael.getBuiltInModulesList();
+assert(list.includes("vael:fs"));
+assert(!list.includes("vael:fs/acl"));
+assert(Vael.getBuiltInModule("vael:fs/acl") === undefined);
+
 const reg = Vael.getBuiltInModule("vael:fs");
 assert(Object.isFrozen(reg));
+assert(JSON.stringify(Object.keys(reg).sort()) === JSON.stringify(expectedExports));
 assert(reg.readTextFile === fs.readTextFile);
-assert(fs.cwd() === "/");
+assert(reg.lstat === fs.lstat);
+assert(reg.realpath === fs.realpath);
 
 fs.mkdir("/a/b", { recursive: true });
 fs.writeTextFile("/a/b/one.txt", "alpha");
-fs.appendFile("/a/b/one.txt", "-beta");
+fs.writeTextFile("/a/b/one.txt", "-beta", { append: true });
 fs.writeFileAtomic("/a/b/two.bin", new Uint8Array([1, 2, 3]));
 fs.copyFile("/a/b/one.txt", "/a/b/copy.txt");
 fs.rename("/a/b/copy.txt", "/a/b/moved.txt");
@@ -174,31 +198,62 @@ fs.rename("/a/b/copy.txt", "/a/b/moved.txt");
 assert(fs.readTextFile("/a/b/moved.txt") === "alpha-beta");
 assert(fs.readFile("/a/b/two.bin").byteLength === 3);
 assert(fs.stat("/a/b").isDirectory === true);
+assert(fs.lstat("/a/b").isDirectory === true);
 assert(fs.stat("/a/b/moved.txt").size === 10);
+assert(fs.lstat("/a/b/moved.txt").size === 10);
+assert(fs.realpath("./a/b/moved.txt") === "/a/b/moved.txt");
 assert(fs.readDir("/a/b").map((e) => e.name).join(",") === "moved.txt,one.txt,two.bin");
 
 fs.remove("/a/b/two.bin");
 assert(!fs.exists("/a/b/two.bin"));
 
-for (const bad of ["", "/a\0b", "../secret", "/a/../b"]) {
-    let errCode = "";
-    try {
-        fs.readTextFile(bad);
-    } catch (err) {
-        assert(err instanceof fs.FsError);
-        errCode = err.code;
+// Reject trailing '/' and '/.' on file targets.
+for (const badFileTarget of ["/a/b/moved.txt/", "/a/b/moved.txt/.", "/a/b/moved.txt/./"]) {
+    for (const op of [
+        () => fs.readTextFile(badFileTarget),
+        () => fs.writeTextFile(badFileTarget, "x"),
+        () => fs.writeFileAtomic(badFileTarget, "x"),
+        () => fs.stat(badFileTarget),
+        () => fs.lstat(badFileTarget),
+        () => fs.realpath(badFileTarget),
+    ]) {
+        let code = "";
+        try {
+            op();
+        } catch (err) {
+            code = err.code;
+        }
+        assert(code === "VAEL_FS_INVALID_PATH", `expected VAEL_FS_INVALID_PATH for ${badFileTarget}, got ${code}`);
     }
-    assert(errCode === "VAEL_FS_INVALID_PATH", `expected VAEL_FS_INVALID_PATH for ${JSON.stringify(bad)}, got ${errCode}`);
 }
 
-let missingCode = "";
+// Prototype-polluted Error.prototype / Object.prototype setters must not hijack errors.
+let setterTriggered = false;
+Object.defineProperty(Error.prototype, "code", {
+    configurable: true,
+    set() { setterTriggered = true; },
+});
 try {
-    fs.readTextFile("/does-not-exist");
-} catch (err) {
-    assert(err instanceof fs.FsError);
-    missingCode = err.code;
+    for (const bad of ["", "/a\0b", "../secret", "/a/../b"]) {
+        let errCode = "";
+        try {
+            fs.readTextFile(bad);
+        } catch (err) {
+            errCode = err.code;
+        }
+        assert(errCode === "VAEL_FS_INVALID_PATH", `expected VAEL_FS_INVALID_PATH for ${JSON.stringify(bad)}, got ${errCode}`);
+    }
+    let missingCode = "";
+    try {
+        fs.readTextFile("/does-not-exist");
+    } catch (err) {
+        missingCode = err.code;
+    }
+    assert(missingCode === "VAEL_FS_NOT_FOUND");
+    assert(!setterTriggered, "Error.prototype.code setter must never execute");
+} finally {
+    delete Error.prototype.code;
 }
-assert(missingCode === "VAEL_FS_NOT_FOUND");
 "#
         .to_vec(),
     );
@@ -212,4 +267,59 @@ assert(missingCode === "VAEL_FS_NOT_FOUND");
     let snap = runtime.virtual_fs_snapshot().expect("snapshot");
     assert_eq!(snap.get("/a/b/moved.txt").unwrap(), b"alpha-beta");
     assert!(!snap.contains_key("/a/b/two.bin"));
+}
+
+#[cfg(all(
+    feature = "virtual-fs",
+    feature = "vael-path",
+    feature = "vael-os",
+    feature = "vael-template",
+    feature = "vael-assert"
+))]
+#[test]
+fn virtual_fs_isolates_path_os_and_template_from_host() {
+    use std::collections::BTreeMap;
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "/main.js".to_owned(),
+        br#"
+import * as path from "vael:path";
+import { release } from "vael:os";
+import { homeDir, tempDir, xdgDirs } from "vael:os/dirs";
+import { render } from "vael:template";
+import assert from "vael:assert";
+
+assert(path.resolve(".") === "/");
+assert(release().id === "");
+assert(release().variant === "unknown");
+assert(homeDir() === null);
+assert(tempDir() === "/tmp");
+assert(xdgDirs().configHome === null);
+
+// Non-hermetic template mode and excessive ceilings are rejected in VFS mode.
+let hermeticErr = "";
+try {
+    render("{{ now }}", {}, { hermetic: false });
+} catch (err) {
+    hermeticErr = err.code;
+}
+assert(hermeticErr === "INVALID_DATA");
+
+let rangeErr = false;
+try {
+    render("hi", {}, { maxSourceLength: 300000 });
+} catch (err) {
+    rangeErr = err instanceof RangeError && err.code === "INVALID_DATA";
+}
+assert(rangeErr);
+"#
+        .to_vec(),
+    );
+
+    let mut runtime =
+        Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files)).expect("runtime");
+    runtime
+        .run_virtual_file("/main.js")
+        .expect("run_virtual_file");
 }

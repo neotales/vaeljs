@@ -83,26 +83,28 @@ fn v4<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<String> {
     result.map_err(|error| throw_uuid_error(&ctx, error))
 }
 
-#[cfg(target_arch = "wasm32")]
-fn wasm_now_ms() -> u64 {
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn wasm_now_ms() -> std::result::Result<u64, logic::UuidError> {
     unsafe extern "C" {
         fn __rquickjs_host_now_us() -> f64;
     }
     let us = unsafe { __rquickjs_host_now_us() };
-    if !us.is_finite() || us <= 0.0 {
-        0
-    } else {
-        (us / 1000.0) as u64
+    if !us.is_finite() || us < 0.0 {
+        return Err(logic::UuidError::clock());
     }
+    let ms = us / 1000.0;
+    if ms > logic::MAX_UNIX_MILLIS as f64 {
+        return Err(logic::UuidError::clock());
+    }
+    Ok(ms as u64)
 }
 
 fn v7<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<String> {
     if !args.0.is_empty() {
         return Err(Exception::throw_type(&ctx, "v7 takes no arguments"));
     }
-    #[cfg(target_arch = "wasm32")]
-    let result = {
-        let ms = wasm_now_ms();
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let result = wasm_now_ms().and_then(|ms| {
         #[cfg(feature = "test-support")]
         {
             logic::v7_with_entropy(ms, fill_random_or_inject)
@@ -111,8 +113,8 @@ fn v7<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<String> {
         {
             logic::v7_at_ms(ms)
         }
-    };
-    #[cfg(not(target_arch = "wasm32"))]
+    });
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     let result = {
         #[cfg(feature = "test-support")]
         {
