@@ -322,7 +322,9 @@ test("vael:ssh connection failure on closed loopback port reports VAEL_SSH_CONNE
                 baseOptions({
                     password: undefined,
                     agentSocket: sentinelSocket,
-                    connectTimeoutMs: 2000,
+                    // Windows Winsock sends TCP SYN retries (~2.0-2.5s) on closed loopback ports
+                    // before returning WSAECONNREFUSED; keep timeout well above that window.
+                    connectTimeoutMs: 10000,
                     sftpTimeoutMs: 5000,
                 }),
             ),
@@ -345,7 +347,9 @@ test("vael:ssh connection failure on closed loopback port reports VAEL_SSH_CONNE
                     password: undefined,
                     agent: true,
                     agentSocket: sentinelSocket,
-                    connectTimeoutMs: 2000,
+                    // Windows Winsock sends TCP SYN retries (~2.0-2.5s) on closed loopback ports
+                    // before returning WSAECONNREFUSED; keep timeout well above that window.
+                    connectTimeoutMs: 10000,
                     sftpTimeoutMs: 600000,
                 }),
             ),

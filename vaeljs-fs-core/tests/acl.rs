@@ -319,6 +319,26 @@ fn acl_roundtrip_and_platform_error_guards() {
         );
         let info = get_acl(&file, false).unwrap();
         assert_eq!(info.scheme, AclScheme::Windows);
+        assert!(!info.entries.is_empty());
+
+        // Round-trip both replace (`PROTECTED_DACL_SECURITY_INFORMATION`) and merge writes.
+        set_acl(&file, &info.entries, SetAclOptions::default()).unwrap();
+        let after_replace = get_acl(&file, false).unwrap();
+        assert_eq!(after_replace.scheme, AclScheme::Windows);
+        assert!(!after_replace.entries.is_empty());
+
+        set_acl(
+            &file,
+            &info.entries,
+            SetAclOptions {
+                replace: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let after_merge = get_acl(&file, false).unwrap();
+        assert_eq!(after_merge.scheme, AclScheme::Windows);
+        assert!(!after_merge.entries.is_empty());
     }
 }
 

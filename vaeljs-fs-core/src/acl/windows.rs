@@ -323,12 +323,9 @@ pub(crate) fn set_acl_windows(
         ));
     }
 
-    let desired_access = if opts.replace {
-        WRITE_DAC
-    } else {
-        READ_CONTROL | WRITE_DAC
-    };
-    let handle = open_security_handle(path, desired_access, opts.follow_symlinks)?;
+    // `SetSecurityInfo` with `PROTECTED_DACL_SECURITY_INFORMATION` internally queries the
+    // existing security descriptor on `SE_FILE_OBJECT`, requiring `READ_CONTROL | WRITE_DAC`.
+    let handle = open_security_handle(path, READ_CONTROL | WRITE_DAC, opts.follow_symlinks)?;
 
     let raw_combined: Vec<AclEntry> = if opts.replace {
         entries.to_vec()
@@ -446,8 +443,8 @@ pub(crate) fn set_acl_windows(
     } else {
         DACL_SECURITY_INFORMATION
     };
-    // SAFETY: `handle.0` is a valid file/directory handle opened with `WRITE_DAC` and
-    // `acl_ptr` is a valid initialized `ACL`.
+    // SAFETY: `handle.0` is a valid file/directory handle opened with `READ_CONTROL | WRITE_DAC`
+    // and `acl_ptr` is a valid initialized `ACL`.
     let rc = unsafe {
         SetSecurityInfo(
             handle.0,
