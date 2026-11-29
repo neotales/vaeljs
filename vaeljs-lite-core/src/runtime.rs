@@ -602,6 +602,8 @@ pub struct RuntimeOptions {
     max_stack_size: Option<usize>,
     interrupt_budget: Option<u64>,
     force_tty: Option<bool>,
+    #[cfg_attr(not(feature = "typescript"), allow(dead_code))]
+    max_ts_file_bytes: Option<usize>,
     #[cfg(feature = "virtual-fs")]
     virtual_fs: Option<std::collections::BTreeMap<String, Vec<u8>>>,
 }
@@ -635,6 +637,7 @@ impl RuntimeOptions {
             max_stack_size: None,
             interrupt_budget: None,
             force_tty: None,
+            max_ts_file_bytes: None,
             #[cfg(feature = "virtual-fs")]
             virtual_fs: None,
         }
@@ -707,6 +710,13 @@ impl RuntimeOptions {
     /// `true`.
     pub fn with_force_tty(mut self, is_tty: bool) -> Self {
         self.force_tty = Some(is_tty);
+        self
+    }
+
+    /// Bounds the maximum TypeScript source size (`.ts`/`.mts` files) accepted
+    /// by entry preflight and the module loader before invoking SWC type stripping.
+    pub fn with_max_ts_file_bytes(mut self, bytes: usize) -> Self {
+        self.max_ts_file_bytes = Some(bytes);
         self
     }
 
@@ -793,6 +803,8 @@ pub struct Runtime {
     redactions: Option<Redactions>,
     #[cfg(feature = "virtual-fs")]
     virtual_fs: Option<Rc<RefCell<crate::virtual_fs::VirtualFs>>>,
+    #[cfg_attr(not(feature = "typescript"), allow(dead_code))]
+    max_ts_file_bytes: Option<usize>,
     consumed: bool,
 }
 
@@ -880,9 +892,12 @@ impl Runtime {
                 .remote
                 .as_ref()
                 .and_then(|r| r.cache_dir().map(Path::to_path_buf));
-            let state = options
-                .remote
-                .map(|opts| Rc::new(RemoteState::new(RemoteClient::new(opts))));
+            let state = options.remote.map(|opts| {
+                Rc::new(RemoteState::new(
+                    RemoteClient::new(opts),
+                    options.max_ts_file_bytes,
+                ))
+            });
             (state, cache_dir)
         };
         Self::build_with_remote(
@@ -901,6 +916,7 @@ impl Runtime {
             options.max_stack_size,
             options.interrupt_budget,
             options.force_tty,
+            options.max_ts_file_bytes,
             #[cfg(feature = "virtual-fs")]
             options.virtual_fs,
         )
@@ -1007,9 +1023,10 @@ impl Runtime {
             .as_ref()
             .and_then(|r| r.cache_dir().map(Path::to_path_buf));
         let remote_state = options.remote.map(|opts| {
-            Rc::new(RemoteState::new(RemoteClient::with_transport(
-                opts, transport,
-            )))
+            Rc::new(RemoteState::new(
+                RemoteClient::with_transport(opts, transport),
+                options.max_ts_file_bytes,
+            ))
         });
         Self::build_with_remote(
             #[cfg(feature = "manifest")]
@@ -1025,6 +1042,7 @@ impl Runtime {
             options.max_stack_size,
             options.interrupt_budget,
             options.force_tty,
+            options.max_ts_file_bytes,
             #[cfg(feature = "virtual-fs")]
             options.virtual_fs,
         )
@@ -1056,6 +1074,7 @@ impl Runtime {
         max_stack_size: Option<usize>,
         interrupt_budget: Option<u64>,
         force_tty: Option<bool>,
+        max_ts_file_bytes: Option<usize>,
         #[cfg(feature = "virtual-fs")] virtual_fs_files: Option<
             std::collections::BTreeMap<String, Vec<u8>>,
         >,
@@ -1113,6 +1132,7 @@ impl Runtime {
             #[cfg(feature = "virtual-fs")]
             virtual_fs.as_ref().map(Rc::clone),
             node_compat,
+            max_ts_file_bytes,
         );
 
         let runtime = rquickjs::Runtime::new().map_err(|error| Error::Init {
@@ -1234,6 +1254,7 @@ impl Runtime {
             redactions,
             #[cfg(feature = "virtual-fs")]
             virtual_fs,
+            max_ts_file_bytes,
             consumed: false,
         })
     }
@@ -1328,6 +1349,8 @@ impl Runtime {
             bytes,
             #[cfg(feature = "typescript")]
             specifier.as_ref(),
+            #[cfg(feature = "typescript")]
+            self.max_ts_file_bytes,
         )?;
 
         self.consumed = true;
@@ -1398,6 +1421,8 @@ impl Runtime {
             bytes,
             #[cfg(feature = "typescript")]
             specifier.as_ref(),
+            #[cfg(feature = "typescript")]
+            self.max_ts_file_bytes,
         )?;
 
         self.consumed = true;
@@ -1820,12 +1845,24 @@ fn prepare_entry_source(
     format: ModuleFormat,
     bytes: Vec<u8>,
     #[cfg(feature = "typescript")] specifier: Option<&url::Url>,
+    #[cfg(feature = "typescript")] max_ts_file_bytes: Option<usize>,
 ) -> Result<Vec<u8>, Error> {
     match format {
         ModuleFormat::JavaScript => Ok(bytes),
         ModuleFormat::TypeScript => {
             #[cfg(feature = "typescript")]
             {
+                if let Some(limit) = max_ts_file_bytes
+                    && bytes.len() > limit
+                {
+                    return Err(Error::TypeScript {
+                        path: path.to_path_buf(),
+                        reason: format!(
+                            "TypeScript file exceeds maximum size of {limit} bytes ({} bytes)",
+                            bytes.len()
+                        ),
+                    });
+                }
                 let specifier = specifier.ok_or_else(|| Error::UnsupportedEntry {
                     path: path.to_path_buf(),
                     reason: "TypeScript entry requires a file URL specifier".to_string(),

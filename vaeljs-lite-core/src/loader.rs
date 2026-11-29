@@ -1000,6 +1000,8 @@ pub(super) struct FileLoader {
     virtual_fs: Option<Rc<RefCell<crate::virtual_fs::VirtualFs>>>,
     #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
     pub(super) node_compat: bool,
+    #[cfg_attr(not(feature = "typescript"), allow(dead_code))]
+    max_ts_file_bytes: Option<usize>,
 }
 
 impl FileLoader {
@@ -1010,6 +1012,7 @@ impl FileLoader {
             Rc<RefCell<crate::virtual_fs::VirtualFs>>,
         >,
         node_compat: bool,
+        max_ts_file_bytes: Option<usize>,
     ) -> Self {
         Self {
             #[cfg(feature = "remote")]
@@ -1019,8 +1022,25 @@ impl FileLoader {
             #[cfg(feature = "virtual-fs")]
             virtual_fs,
             node_compat,
+            max_ts_file_bytes,
         }
     }
+}
+
+#[cfg(feature = "typescript")]
+fn check_ts_file_size(name: &str, bytes: &[u8], limit: Option<usize>) -> Result<()> {
+    if let Some(max_bytes) = limit
+        && bytes.len() > max_bytes
+    {
+        return Err(Error::new_loading_message(
+            display_specifier(name),
+            format!(
+                "TypeScript file exceeds maximum size of {max_bytes} bytes ({} bytes)",
+                bytes.len()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 impl Loader for FileLoader {
@@ -1239,6 +1259,7 @@ impl Loader for FileLoader {
                     }
                     #[cfg(feature = "typescript")]
                     {
+                        check_ts_file_size(name, &loaded.bytes, self.max_ts_file_bytes)?;
                         let code = String::from_utf8(loaded.bytes).map_err(|_| {
                             Error::new_loading_message(
                                 display_specifier(name),
@@ -1308,6 +1329,7 @@ impl Loader for FileLoader {
                     }
                     #[cfg(feature = "typescript")]
                     {
+                        check_ts_file_size(name, &bytes, self.max_ts_file_bytes)?;
                         let specifier = virtual_file_url(name).ok_or_else(|| {
                             Error::new_loading_message(
                                 name,
@@ -1358,6 +1380,7 @@ impl Loader for FileLoader {
                     let text = std::fs::read_to_string(path).map_err(|error| {
                         Error::new_loading_message(name, format!("cannot read file: {error}"))
                     })?;
+                    check_ts_file_size(name, text.as_bytes(), self.max_ts_file_bytes)?;
                     vaeljs_module_policy::typescript::strip(&specifier, text)
                         .map_err(|reason| Error::new_loading_message(name, reason))?
                         .into_bytes()

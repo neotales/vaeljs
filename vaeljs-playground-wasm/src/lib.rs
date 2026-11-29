@@ -14,6 +14,7 @@ use wasm_bindgen::prelude::*;
 
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FILES: usize = 128;
+const MAX_PLAYGROUND_TS_FILE_BYTES: usize = 16 * 1024;
 const MAX_STREAM_BYTES: usize = 512 * 1024;
 const MIN_MEMORY_BYTES: usize = 1024 * 1024;
 const DEFAULT_MEMORY_BYTES: usize = 16 * 1024 * 1024;
@@ -22,6 +23,27 @@ const STACK_SIZE_BYTES: usize = 256 * 1024;
 const MIN_INTERRUPT_BUDGET: u64 = 10;
 const DEFAULT_INTERRUPT_BUDGET: u64 = 5_000;
 const MAX_INTERRUPT_BUDGET: u64 = 50_000;
+
+fn is_typescript_source_path(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    let Some(file_name) = p.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let lower_name = file_name.to_ascii_lowercase();
+    if lower_name.ends_with(".d.ts")
+        || lower_name.ends_with(".d.mts")
+        || lower_name.ends_with(".d.cts")
+    {
+        return false;
+    }
+    matches!(
+        p.extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("ts" | "mts")
+    )
+}
 
 /// Host microsecond clock symbol imported by `rquickjs` / `vaeljs-lite-core`
 /// on `wasm32-unknown-unknown` to avoid `std::time::SystemTime::now()` traps.
@@ -244,6 +266,14 @@ pub fn run_playground(request_json: &str) -> String {
             "request exceeds maximum of {MAX_FILES} virtual files"
         ));
     }
+    for (path, content) in &req.files {
+        if is_typescript_source_path(path) && content.len() > MAX_PLAYGROUND_TS_FILE_BYTES {
+            return serialize_error_response(format!(
+                "TypeScript file `{path}` exceeds maximum playground size of {MAX_PLAYGROUND_TS_FILE_BYTES} bytes ({} bytes); use .js or split into smaller modules",
+                content.len()
+            ));
+        }
+    }
 
     let memory_limit = req
         .memory_limit_bytes
@@ -270,6 +300,7 @@ pub fn run_playground(request_json: &str) -> String {
         .with_memory_limit(memory_limit)
         .with_max_stack_size(STACK_SIZE_BYTES)
         .with_interrupt_budget(interrupt_budget)
+        .with_max_ts_file_bytes(MAX_PLAYGROUND_TS_FILE_BYTES)
         .with_virtual_fs(vfs_files);
 
     let mut runtime = match Runtime::with_options(options) {
@@ -562,5 +593,82 @@ test("fails", () => { assert(false, "boom"); });
         }));
         assert_eq!(ok["ok"], true, "{ok}");
         assert_eq!(ok["stdout"], "recovered\n");
+    }
+
+    #[test]
+    fn typescript_per_file_cap_enforced_without_false_positives_on_valid_syntax() {
+        // 1. Oversized .ts and .mts files (> 16 KiB) are rejected cleanly preflight.
+        let big_ts = format!("const x: number = 1;\n{}", "// a\n".repeat(4000));
+        assert!(big_ts.len() > MAX_PLAYGROUND_TS_FILE_BYTES);
+        for name in ["/big.ts", "/big.mts"] {
+            let resp = run_req(serde_json::json!({
+                "entry": name,
+                "files": { name: big_ts }
+            }));
+            assert_eq!(resp["ok"], false, "{resp}");
+            let err = resp["error"].as_str().unwrap();
+            assert!(err.contains("16384"), "{err}");
+        }
+
+        // 2. Oversized .js files (> 16 KiB, <= VFS limit) still execute normally.
+        let big_js = format!("{}console.log('js-big-ok');", "// comment\n".repeat(2000));
+        assert!(big_js.len() > MAX_PLAYGROUND_TS_FILE_BYTES);
+        let js_resp = run_req(serde_json::json!({
+            "entry": "/big.js",
+            "files": { "/big.js": big_js }
+        }));
+        assert_eq!(js_resp["ok"], true, "{js_resp}");
+        assert_eq!(js_resp["stdout"], "js-big-ok\n");
+
+        // 3. Runtime vael:fs write + dynamic import of oversized .ts is also rejected cleanly.
+        let dyn_resp = run_req(serde_json::json!({
+            "entry": "/main.js",
+            "files": {
+                "/main.js": r#"
+import { writeTextFile } from "vael:fs";
+writeTextFile("/gen.ts", "(".repeat(20000));
+await import("/gen.ts");
+"#
+            }
+        }));
+        assert_eq!(dyn_resp["ok"], false, "{dyn_resp}");
+        assert!(
+            dyn_resp["error"].as_str().unwrap().contains("16384"),
+            "{dyn_resp}"
+        );
+
+        // 4. Valid complex TypeScript snippets execute cleanly with zero false positives.
+        let mut iface = String::from("interface Api {\n");
+        for i in 1..=150 {
+            use std::fmt::Write as _;
+            let _ = writeln!(iface, "  m{i:03}: () => Promise<void>;");
+        }
+        iface.push_str("}\nconst ok: keyof Api = 'm001';\nconsole.log(ok);\n");
+        let iface_resp = run_req(serde_json::json!({
+            "entry": "/iface.ts",
+            "files": { "/iface.ts": iface }
+        }));
+        assert_eq!(iface_resp["ok"], true, "{iface_resp}");
+        assert_eq!(iface_resp["stdout"], "m001\n");
+
+        let mut cmp_arr = String::from("const a = 0, b = 3; const flags: boolean[] = [");
+        for i in 0..80 {
+            use std::fmt::Write as _;
+            let _ = write!(cmp_arr, "a < {i}, ");
+        }
+        cmp_arr.push_str("];\nconsole.log(flags.length);\n");
+        let cmp_resp = run_req(serde_json::json!({
+            "entry": "/cmp.ts",
+            "files": { "/cmp.ts": cmp_arr }
+        }));
+        assert_eq!(cmp_resp["ok"], true, "{cmp_resp}");
+        assert_eq!(cmp_resp["stdout"], "80\n");
+
+        let re_tpl_resp = run_req(serde_json::json!({
+            "entry": "/re.ts",
+            "files": { "/re.ts": "const re: RegExp = /`/;\nconst s: string = `${1 + 2}`;\nconsole.log(re.test('`'), s);" }
+        }));
+        assert_eq!(re_tpl_resp["ok"], true, "{re_tpl_resp}");
+        assert_eq!(re_tpl_resp["stdout"], "true 3\n");
     }
 }

@@ -7,6 +7,55 @@ use neotales_sprig::Value as SprigValue;
 
 use crate::{TemplateError, TemplateOptions, html};
 
+#[derive(Clone, Copy)]
+struct SprigLimits {
+    output_length: usize,
+    iterations: usize,
+    nesting_depth: usize,
+}
+
+impl SprigLimits {
+    fn from_options(options: &TemplateOptions) -> Self {
+        Self {
+            output_length: options.max_output_length,
+            iterations: options.max_iterations,
+            nesting_depth: options.max_nesting_depth,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ValueBudget {
+    nodes: usize,
+    bytes: usize,
+}
+
+impl ValueBudget {
+    fn add_bytes(&mut self, add: usize, max_bytes: usize) -> Result<(), GotmplError> {
+        let Some(next) = self
+            .bytes
+            .checked_add(add)
+            .filter(|total| *total <= max_bytes)
+        else {
+            return Err(GotmplError::ResourceLimitExceeded);
+        };
+        self.bytes = next;
+        Ok(())
+    }
+
+    fn add_nodes(&mut self, add: usize, max_nodes: usize) -> Result<(), GotmplError> {
+        let Some(next) = self
+            .nodes
+            .checked_add(add)
+            .filter(|total| *total <= max_nodes)
+        else {
+            return Err(GotmplError::ResourceLimitExceeded);
+        };
+        self.nodes = next;
+        Ok(())
+    }
+}
+
 /// Converts a [`serde_json::Value`] into a [`neotales_gotmpl::Value`].
 ///
 /// JSON integers (`i64` / `u64`) map to [`neotales_gotmpl::Value::Number`],
@@ -81,12 +130,14 @@ pub(crate) fn json_object_to_map(
 ///
 /// Honors [`neotales_sprig::takes_rendered_strings`] so text-oriented helpers
 /// receive rendered string arguments while collection, numeric, and inspection
-/// helpers receive typed values.
+/// helpers receive typed values. Enforces default [`TemplateOptions`] safety
+/// bounds on conversion depth, node counts, and string allocations.
 ///
 /// # Errors
 ///
 /// Returns a [`neotales_gotmpl::Error`] if `neotales_sprig::call` rejects the
-/// helper name, argument count, or argument values.
+/// helper name, argument count, or argument values, or if default resource
+/// bounds are exceeded.
 ///
 /// ```
 /// use vaeljs_template_core::sprig_call;
@@ -96,78 +147,312 @@ pub(crate) fn json_object_to_map(
 /// assert_eq!(out, Value::String("HELLO".to_owned()));
 /// ```
 pub fn sprig_call(name: &str, arguments: &[GotmplValue]) -> Result<GotmplValue, GotmplError> {
-    let sprig_args: Vec<SprigValue> = if neotales_sprig::takes_rendered_strings(name) {
-        arguments
-            .iter()
-            .map(|arg| SprigValue::String(arg.render()))
-            .collect()
-    } else {
-        arguments.iter().map(gotmpl_to_sprig_value).collect()
-    };
-
-    neotales_sprig::call(name, &sprig_args)
-        .map(sprig_to_gotmpl_value)
-        .map_err(|err| GotmplError::from(err.to_string()))
+    sprig_call_bounded(
+        name,
+        arguments,
+        SprigLimits::from_options(&TemplateOptions::default()),
+    )
 }
 
-fn gotmpl_to_sprig_value(value: &GotmplValue) -> SprigValue {
-    match value {
-        GotmplValue::String(s) => SprigValue::String(s.clone()),
+fn gotmpl_to_sprig_value_bounded(
+    value: &GotmplValue,
+    limits: SprigLimits,
+    depth: usize,
+    budget: &mut ValueBudget,
+) -> Result<SprigValue, GotmplError> {
+    if depth > limits.nesting_depth {
+        return Err(GotmplError::ResourceLimitExceeded);
+    }
+    Ok(match value {
+        GotmplValue::String(s) => {
+            budget.add_bytes(s.len(), limits.output_length)?;
+            SprigValue::String(s.clone())
+        }
         GotmplValue::Bool(b) => SprigValue::Bool(*b),
         GotmplValue::Number(n) => SprigValue::Number(*n),
         GotmplValue::Float(f) => SprigValue::Float(*f),
         GotmplValue::Null => SprigValue::Null,
         GotmplValue::List(items) => {
-            SprigValue::List(items.iter().map(gotmpl_to_sprig_value).collect())
+            budget.add_nodes(items.len(), limits.iterations)?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(gotmpl_to_sprig_value_bounded(
+                    item,
+                    limits,
+                    depth + 1,
+                    budget,
+                )?);
+            }
+            SprigValue::List(out)
         }
-        GotmplValue::Map(entries) => SprigValue::Map(
-            entries
-                .iter()
-                .map(|(k, v)| (k.clone(), gotmpl_to_sprig_value(v)))
-                .collect(),
-        ),
-        GotmplValue::Object { display, members } => SprigValue::Object {
-            display: display.clone(),
-            members: members
-                .iter()
-                .map(|(k, v)| (k.clone(), gotmpl_to_sprig_value(v)))
-                .collect(),
-        },
-        GotmplValue::Method { helper, receiver } => SprigValue::Method {
-            helper: helper.clone(),
-            receiver: Box::new(gotmpl_to_sprig_value(receiver)),
-        },
-    }
+        GotmplValue::Map(entries) => {
+            budget.add_nodes(entries.len(), limits.iterations)?;
+            let mut out = BTreeMap::new();
+            for (k, v) in entries {
+                budget.add_bytes(k.len(), limits.output_length)?;
+                out.insert(
+                    k.clone(),
+                    gotmpl_to_sprig_value_bounded(v, limits, depth + 1, budget)?,
+                );
+            }
+            SprigValue::Map(out)
+        }
+        GotmplValue::Object { display, members } => {
+            budget.add_bytes(display.len(), limits.output_length)?;
+            budget.add_nodes(members.len(), limits.iterations)?;
+            let mut out = BTreeMap::new();
+            for (k, v) in members {
+                budget.add_bytes(k.len(), limits.output_length)?;
+                out.insert(
+                    k.clone(),
+                    gotmpl_to_sprig_value_bounded(v, limits, depth + 1, budget)?,
+                );
+            }
+            SprigValue::Object {
+                display: display.clone(),
+                members: out,
+            }
+        }
+        GotmplValue::Method { helper, receiver } => {
+            budget.add_bytes(helper.len(), limits.output_length)?;
+            budget.add_nodes(1, limits.iterations)?;
+            SprigValue::Method {
+                helper: helper.clone(),
+                receiver: Box::new(gotmpl_to_sprig_value_bounded(
+                    receiver,
+                    limits,
+                    depth + 1,
+                    budget,
+                )?),
+            }
+        }
+    })
 }
 
-fn sprig_to_gotmpl_value(value: SprigValue) -> GotmplValue {
-    match value {
-        SprigValue::String(s) => GotmplValue::String(s),
+fn sprig_to_gotmpl_value_bounded(
+    value: SprigValue,
+    limits: SprigLimits,
+    depth: usize,
+    budget: &mut ValueBudget,
+) -> Result<GotmplValue, GotmplError> {
+    if depth > limits.nesting_depth {
+        return Err(GotmplError::ResourceLimitExceeded);
+    }
+    Ok(match value {
+        SprigValue::String(s) => {
+            budget.add_bytes(s.len(), limits.output_length)?;
+            GotmplValue::String(s)
+        }
         SprigValue::Bool(b) => GotmplValue::Bool(b),
         SprigValue::Number(n) => GotmplValue::Number(n),
         SprigValue::Float(f) => GotmplValue::Float(f),
         SprigValue::Null => GotmplValue::Null,
         SprigValue::List(items) => {
-            GotmplValue::List(items.into_iter().map(sprig_to_gotmpl_value).collect())
+            budget.add_nodes(items.len(), limits.iterations)?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(sprig_to_gotmpl_value_bounded(
+                    item,
+                    limits,
+                    depth + 1,
+                    budget,
+                )?);
+            }
+            GotmplValue::List(out)
         }
-        SprigValue::Map(entries) => GotmplValue::Map(
-            entries
-                .into_iter()
-                .map(|(k, v)| (k, sprig_to_gotmpl_value(v)))
-                .collect(),
-        ),
-        SprigValue::Object { display, members } => GotmplValue::Object {
-            display,
-            members: members
-                .into_iter()
-                .map(|(k, v)| (k, sprig_to_gotmpl_value(v)))
-                .collect(),
-        },
-        SprigValue::Method { helper, receiver } => GotmplValue::Method {
-            helper,
-            receiver: Box::new(sprig_to_gotmpl_value(*receiver)),
-        },
+        SprigValue::Map(entries) => {
+            budget.add_nodes(entries.len(), limits.iterations)?;
+            let mut out = BTreeMap::new();
+            for (k, v) in entries {
+                budget.add_bytes(k.len(), limits.output_length)?;
+                out.insert(
+                    k,
+                    sprig_to_gotmpl_value_bounded(v, limits, depth + 1, budget)?,
+                );
+            }
+            GotmplValue::Map(out)
+        }
+        SprigValue::Object { display, members } => {
+            budget.add_bytes(display.len(), limits.output_length)?;
+            budget.add_nodes(members.len(), limits.iterations)?;
+            let mut out = BTreeMap::new();
+            for (k, v) in members {
+                budget.add_bytes(k.len(), limits.output_length)?;
+                out.insert(
+                    k,
+                    sprig_to_gotmpl_value_bounded(v, limits, depth + 1, budget)?,
+                );
+            }
+            GotmplValue::Object {
+                display,
+                members: out,
+            }
+        }
+        SprigValue::Method { helper, receiver } => {
+            budget.add_bytes(helper.len(), limits.output_length)?;
+            budget.add_nodes(1, limits.iterations)?;
+            GotmplValue::Method {
+                helper,
+                receiver: Box::new(sprig_to_gotmpl_value_bounded(
+                    *receiver,
+                    limits,
+                    depth + 1,
+                    budget,
+                )?),
+            }
+        }
+    })
+}
+
+fn check_gotmpl_value_budget(
+    value: &GotmplValue,
+    limits: SprigLimits,
+    depth: usize,
+    budget: &mut ValueBudget,
+) -> Result<(), GotmplError> {
+    if depth > limits.nesting_depth {
+        return Err(GotmplError::ResourceLimitExceeded);
     }
+    match value {
+        GotmplValue::String(s) => budget.add_bytes(s.len(), limits.output_length)?,
+        GotmplValue::List(items) => {
+            budget.add_nodes(items.len(), limits.iterations)?;
+            for item in items {
+                check_gotmpl_value_budget(item, limits, depth + 1, budget)?;
+            }
+        }
+        GotmplValue::Map(entries) => {
+            budget.add_nodes(entries.len(), limits.iterations)?;
+            for (k, v) in entries {
+                budget.add_bytes(k.len(), limits.output_length)?;
+                check_gotmpl_value_budget(v, limits, depth + 1, budget)?;
+            }
+        }
+        GotmplValue::Object { display, members } => {
+            budget.add_bytes(display.len(), limits.output_length)?;
+            budget.add_nodes(members.len(), limits.iterations)?;
+            for (k, v) in members {
+                budget.add_bytes(k.len(), limits.output_length)?;
+                check_gotmpl_value_budget(v, limits, depth + 1, budget)?;
+            }
+        }
+        GotmplValue::Method { helper, receiver } => {
+            budget.add_bytes(helper.len(), limits.output_length)?;
+            budget.add_nodes(1, limits.iterations)?;
+            check_gotmpl_value_budget(receiver, limits, depth + 1, budget)?;
+        }
+        GotmplValue::Bool(_)
+        | GotmplValue::Number(_)
+        | GotmplValue::Float(_)
+        | GotmplValue::Null => {}
+    }
+    Ok(())
+}
+
+/// Validates Sprig helper return values against configured output, iteration,
+/// and nesting ceilings before they re-enter template evaluation.
+fn check_sprig_output(value: &GotmplValue, limits: SprigLimits) -> Result<(), GotmplError> {
+    let mut budget = ValueBudget::default();
+    check_gotmpl_value_budget(value, limits, 0, &mut budget)
+}
+
+fn push_bounded(out: &mut String, slice: &str, max_len: usize) -> Result<(), GotmplError> {
+    let Some(next) = out
+        .len()
+        .checked_add(slice.len())
+        .filter(|total| *total <= max_len)
+    else {
+        return Err(GotmplError::ResourceLimitExceeded);
+    };
+    out.reserve(next.saturating_sub(out.capacity()));
+    out.push_str(slice);
+    Ok(())
+}
+
+fn bounded_render_into(
+    value: &GotmplValue,
+    out: &mut String,
+    max_len: usize,
+) -> Result<(), GotmplError> {
+    match value {
+        GotmplValue::String(s) => push_bounded(out, s, max_len),
+        GotmplValue::Bool(b) => push_bounded(out, if *b { "true" } else { "false" }, max_len),
+        GotmplValue::Number(_) | GotmplValue::Float(_) | GotmplValue::Null => {
+            push_bounded(out, &value.render(), max_len)
+        }
+        GotmplValue::Object { display, .. } => push_bounded(out, display, max_len),
+        GotmplValue::Method { helper, .. } => push_bounded(out, helper, max_len),
+        GotmplValue::List(items) => {
+            push_bounded(out, "[", max_len)?;
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    push_bounded(out, " ", max_len)?;
+                }
+                bounded_render_into(item, out, max_len)?;
+            }
+            push_bounded(out, "]", max_len)
+        }
+        GotmplValue::Map(entries) => {
+            push_bounded(out, "map[", max_len)?;
+            for (idx, (k, v)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    push_bounded(out, " ", max_len)?;
+                }
+                push_bounded(out, k, max_len)?;
+                push_bounded(out, ":", max_len)?;
+                bounded_render_into(v, out, max_len)?;
+            }
+            push_bounded(out, "]", max_len)
+        }
+    }
+}
+
+fn bounded_render_gotmpl_value(value: &GotmplValue, max_len: usize) -> Result<String, GotmplError> {
+    let mut out = String::new();
+    bounded_render_into(value, &mut out, max_len)?;
+    Ok(out)
+}
+
+fn add_bounded_len(total: &mut usize, add: usize, max_len: usize) -> Result<(), GotmplError> {
+    let Some(next) = total.checked_add(add).filter(|t| *t <= max_len) else {
+        return Err(GotmplError::ResourceLimitExceeded);
+    };
+    *total = next;
+    Ok(())
+}
+
+fn bounded_rendered_len(value: &GotmplValue, max_len: usize) -> Result<usize, GotmplError> {
+    fn visit(value: &GotmplValue, total: &mut usize, max_len: usize) -> Result<(), GotmplError> {
+        match value {
+            GotmplValue::String(s) => add_bounded_len(total, s.len(), max_len),
+            GotmplValue::Bool(b) => add_bounded_len(total, if *b { 4 } else { 5 }, max_len),
+            GotmplValue::Null => add_bounded_len(total, 10, max_len),
+            GotmplValue::Number(_) | GotmplValue::Float(_) => {
+                add_bounded_len(total, value.render().len(), max_len)
+            }
+            GotmplValue::Object { display, .. } => add_bounded_len(total, display.len(), max_len),
+            GotmplValue::Method { helper, .. } => add_bounded_len(total, helper.len(), max_len),
+            GotmplValue::List(items) => {
+                add_bounded_len(total, 2 + items.len().saturating_sub(1), max_len)?;
+                for item in items {
+                    visit(item, total, max_len)?;
+                }
+                Ok(())
+            }
+            GotmplValue::Map(entries) => {
+                add_bounded_len(total, 5 + entries.len().saturating_sub(1), max_len)?;
+                for (k, v) in entries {
+                    add_bounded_len(total, k.len() + 1, max_len)?;
+                    visit(v, total, max_len)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    let mut total = 0usize;
+    visit(value, &mut total, max_len)?;
+    Ok(total)
 }
 
 /// Coerces a template value to `i64` matching `neotales_sprig`'s integer coercion
@@ -175,7 +460,7 @@ fn sprig_to_gotmpl_value(value: SprigValue) -> GotmplValue {
 #[allow(clippy::cast_possible_truncation)]
 fn value_as_i64(value: &GotmplValue) -> Option<i64> {
     match value {
-        GotmplValue::Number(n) | GotmplValue::Float(n) => Some(*n as i64),
+        GotmplValue::Number(n) | GotmplValue::Float(n) if n.is_finite() => Some(*n as i64),
         GotmplValue::Bool(b) => Some(i64::from(*b)),
         GotmplValue::String(s) => s.trim().parse::<i64>().ok(),
         _ => None,
@@ -189,9 +474,9 @@ fn bounded_replace(
     arguments: &[GotmplValue],
     max_output_length: usize,
 ) -> Result<GotmplValue, GotmplError> {
-    let from = arguments[0].render();
-    let to = arguments[1].render();
-    let value = arguments[2].render();
+    let from = bounded_render_gotmpl_value(&arguments[0], max_output_length)?;
+    let to = bounded_render_gotmpl_value(&arguments[1], max_output_length)?;
+    let value = bounded_render_gotmpl_value(&arguments[2], max_output_length)?;
     let mut out = String::new();
     let mut last = 0usize;
     for (idx, matched) in value.match_indices(&from) {
@@ -202,9 +487,7 @@ fn bounded_replace(
             .saturating_add(to.len())
             > max_output_length
         {
-            return Err(GotmplError::from(format!(
-                "template helper \"replace\" output exceeds max_output_length ({max_output_length})"
-            )));
+            return Err(GotmplError::ResourceLimitExceeded);
         }
         out.push_str(chunk);
         out.push_str(&to);
@@ -212,113 +495,94 @@ fn bounded_replace(
     }
     let tail = &value[last..];
     if out.len().saturating_add(tail.len()) > max_output_length {
-        return Err(GotmplError::from(format!(
-            "template helper \"replace\" output exceeds max_output_length ({max_output_length})"
-        )));
+        return Err(GotmplError::ResourceLimitExceeded);
     }
     out.push_str(tail);
     Ok(GotmplValue::String(out))
 }
 
-/// Validates Sprig helper return values against configured output and iteration
-/// ceilings before they re-enter template evaluation.
-fn check_sprig_output(
+fn check_argument_budgets(
     name: &str,
-    value: &GotmplValue,
-    max_output_length: usize,
-    max_iterations: usize,
+    arguments: &[GotmplValue],
+    limits: SprigLimits,
 ) -> Result<(), GotmplError> {
-    match value {
-        GotmplValue::String(s) => {
-            if s.len() > max_output_length {
-                return Err(GotmplError::from(format!(
-                    "template helper \"{name}\" output exceeds max_output_length ({max_output_length})"
-                )));
+    match name {
+        "list" | "tuple" => {
+            let mut budget = ValueBudget::default();
+            budget.add_nodes(arguments.len(), limits.iterations)?;
+            for arg in arguments {
+                check_gotmpl_value_budget(arg, limits, 1, &mut budget)?;
             }
         }
-        GotmplValue::List(items) => {
-            if items.len() > max_iterations {
-                return Err(GotmplError::from(format!(
-                    "template helper \"{name}\" list length exceeds max_iterations ({max_iterations})"
-                )));
+        "append" | "push" | "prepend" if arguments.len() == 2 => {
+            let mut budget = ValueBudget::default();
+            let (list_arg, elem_arg) = (&arguments[0], &arguments[1]);
+            let list_depth = usize::from(!matches!(list_arg, GotmplValue::List(_)));
+            if list_depth == 1 {
+                budget.add_nodes(1, limits.iterations)?;
             }
-            for item in items {
-                check_sprig_output(name, item, max_output_length, max_iterations)?;
-            }
+            check_gotmpl_value_budget(list_arg, limits, list_depth, &mut budget)?;
+            budget.add_nodes(1, limits.iterations)?;
+            check_gotmpl_value_budget(elem_arg, limits, 1, &mut budget)?;
         }
-        GotmplValue::Map(entries) => {
-            for (k, v) in entries {
-                if k.len() > max_output_length {
-                    return Err(GotmplError::from(format!(
-                        "template helper \"{name}\" map key exceeds max_output_length ({max_output_length})"
-                    )));
+        "concat" if !arguments.is_empty() => {
+            let mut budget = ValueBudget::default();
+            for arg in arguments {
+                let depth = usize::from(!matches!(arg, GotmplValue::List(_)));
+                if depth == 1 {
+                    budget.add_nodes(1, limits.iterations)?;
                 }
-                check_sprig_output(name, v, max_output_length, max_iterations)?;
+                check_gotmpl_value_budget(arg, limits, depth, &mut budget)?;
             }
         }
-        GotmplValue::Object { display, members } => {
-            if display.len() > max_output_length {
-                return Err(GotmplError::from(format!(
-                    "template helper \"{name}\" output exceeds max_output_length ({max_output_length})"
-                )));
-            }
-            for (k, v) in members {
-                if k.len() > max_output_length {
-                    return Err(GotmplError::from(format!(
-                        "template helper \"{name}\" object key exceeds max_output_length ({max_output_length})"
-                    )));
+        "dict" => {
+            let mut budget = ValueBudget::default();
+            budget.add_nodes(arguments.len().div_ceil(2), limits.iterations)?;
+            for pair in arguments.chunks(2) {
+                let mut key_budget = ValueBudget::default();
+                check_gotmpl_value_budget(&pair[0], limits, 0, &mut key_budget)?;
+                let key_len = bounded_rendered_len(&pair[0], limits.output_length)?;
+                budget.add_bytes(key_len, limits.output_length)?;
+                if let Some(val) = pair.get(1) {
+                    check_gotmpl_value_budget(val, limits, 1, &mut budget)?;
                 }
-                check_sprig_output(name, v, max_output_length, max_iterations)?;
             }
         }
-        GotmplValue::Method { receiver, .. } => {
-            check_sprig_output(name, receiver, max_output_length, max_iterations)?;
+        "merge" | "mergeOverwrite" | "mustMerge" | "mustMergeOverwrite" | "set" => {
+            let combined_limits = SprigLimits {
+                output_length: limits.output_length.saturating_mul(2),
+                iterations: limits.iterations.saturating_mul(2),
+                nesting_depth: limits.nesting_depth,
+            };
+            let mut combined = ValueBudget::default();
+            for arg in arguments {
+                let mut per_arg = ValueBudget::default();
+                check_gotmpl_value_budget(arg, limits, 0, &mut per_arg)?;
+                combined.add_nodes(per_arg.nodes, combined_limits.iterations)?;
+                combined.add_bytes(per_arg.bytes, combined_limits.output_length)?;
+            }
         }
-        GotmplValue::Bool(_)
-        | GotmplValue::Number(_)
-        | GotmplValue::Float(_)
-        | GotmplValue::Null => {}
+        _ => {
+            for arg in arguments {
+                let mut budget = ValueBudget::default();
+                check_gotmpl_value_budget(arg, limits, 0, &mut budget)?;
+            }
+        }
     }
     Ok(())
 }
 
-/// Dispatches a Sprig helper with pre- and post-execution resource bounds
-/// enforcing `max_output_length` and `max_iterations`.
-fn sprig_call_bounded(
+fn check_sequence_bounds(
     name: &str,
     arguments: &[GotmplValue],
-    max_output_length: usize,
-    max_iterations: usize,
-) -> Result<GotmplValue, GotmplError> {
-    let seq_limit = max_iterations.min(10_000);
+    seq_limit: usize,
+) -> Result<(), GotmplError> {
     match name {
-        "repeat" if arguments.len() == 2 => {
-            if let Some(count) = value_as_i64(&arguments[0])
-                && count > 0
-            {
-                let count_u = usize::try_from(count).unwrap_or(usize::MAX);
-                let elem_len = arguments[1].render().len();
-                let exceeds = if elem_len > 0 {
-                    count_u
-                        .checked_mul(elem_len)
-                        .is_none_or(|total| total > max_output_length)
-                } else {
-                    count_u > max_iterations
-                };
-                if exceeds {
-                    return Err(GotmplError::from(format!(
-                        "template helper \"repeat\" output exceeds max_output_length ({max_output_length})"
-                    )));
-                }
-            }
-        }
         "until" if arguments.len() == 1 => {
             if let Some(stop) = value_as_i64(&arguments[0])
                 && stop.unsigned_abs() > seq_limit as u64
             {
-                return Err(GotmplError::from(format!(
-                    "template helper \"until\" length exceeds limit ({seq_limit})"
-                )));
+                return Err(GotmplError::ResourceLimitExceeded);
             }
         }
         "untilStep" if arguments.len() == 3 => {
@@ -333,9 +597,7 @@ fn sprig_call_bounded(
                 let step = i128::from(stride).abs();
                 let count = ((diff - 1) / step) + 1;
                 if count > i128::from(seq_limit as u64) {
-                    return Err(GotmplError::from(format!(
-                        "template helper \"untilStep\" length exceeds limit ({seq_limit})"
-                    )));
+                    return Err(GotmplError::ResourceLimitExceeded);
                 }
             }
         }
@@ -364,31 +626,505 @@ fn sprig_call_bounded(
                 let step_abs = i128::from(step).abs();
                 let count = (diff / step_abs) + 1;
                 if count > i128::from(seq_limit as u64) {
-                    return Err(GotmplError::from(format!(
-                        "template helper \"seq\" length exceeds limit ({seq_limit})"
-                    )));
+                    return Err(GotmplError::ResourceLimitExceeded);
                 }
             }
         }
-        "replace" if arguments.len() == 3 => {
-            return bounded_replace(arguments, max_output_length);
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Counts `(literal_bytes, capture_references)` in a `regexReplaceAll`
+/// replacement template matching `neotales_sprig`'s `$name` / `${name}` rules.
+///
+/// Since regex matches are non-overlapping, every capture reference across all
+/// matches sums to at most `subject.len()`, while literal text repeats at most
+/// `subject.len() + 1` times.
+fn regex_replacement_bounds(replacement: &str, literal: bool) -> (usize, usize) {
+    if literal {
+        return (replacement.len(), 0);
+    }
+    let chars: Vec<char> = replacement.chars().collect();
+    let mut lit_bytes = 0usize;
+    let mut capture_refs = 0usize;
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        if chars[idx] != '$' {
+            lit_bytes += chars[idx].len_utf8();
+            idx += 1;
+            continue;
+        }
+        if idx + 1 == chars.len() {
+            lit_bytes += 1;
+            idx += 1;
+            continue;
+        }
+        if chars[idx + 1] == '$' {
+            lit_bytes += 1;
+            idx += 2;
+            continue;
+        }
+        if chars[idx + 1] == '{' {
+            if let Some(rel_end) = chars[idx + 2..].iter().position(|c| *c == '}') {
+                capture_refs += 1;
+                idx = idx + 2 + rel_end + 1;
+                continue;
+            }
+            lit_bytes += 1;
+            idx += 1;
+            continue;
+        }
+        if chars[idx + 1].is_alphanumeric() || chars[idx + 1] == '_' {
+            capture_refs += 1;
+            idx += 2;
+            while idx < chars.len() && (chars[idx].is_alphanumeric() || chars[idx] == '_') {
+                idx += 1;
+            }
+            continue;
+        }
+        lit_bytes += 1;
+        idx += 1;
+    }
+    (lit_bytes, capture_refs)
+}
+
+fn check_regex_replace_bounds(
+    arguments: &[GotmplValue],
+    literal: bool,
+    max_output_length: usize,
+) -> Result<(), GotmplError> {
+    if arguments
+        .iter()
+        .any(|arg| matches!(arg, GotmplValue::List(_) | GotmplValue::Map(_)))
+    {
+        return Ok(());
+    }
+    let repl = bounded_render_gotmpl_value(&arguments[1], max_output_length)?;
+    let subj = bounded_render_gotmpl_value(&arguments[2], max_output_length)?;
+    let (lit_bytes, capture_refs) = regex_replacement_bounds(&repl, literal);
+    let worst_case = subj
+        .len()
+        .saturating_add(subj.len().saturating_add(1).saturating_mul(lit_bytes))
+        .saturating_add(capture_refs.saturating_mul(subj.len()));
+    if worst_case > max_output_length {
+        return Err(GotmplError::ResourceLimitExceeded);
+    }
+    Ok(())
+}
+
+fn split_pieces_within_limit(
+    val: &str,
+    sep: &str,
+    limit: Option<usize>,
+    max_iterations: usize,
+) -> Result<(), GotmplError> {
+    if max_iterations == 0 {
+        if limit == Some(0) || (sep.is_empty() && val.is_empty()) {
+            return Ok(());
+        }
+        return Err(GotmplError::ResourceLimitExceeded);
+    }
+    if sep.is_empty() {
+        if limit.is_some_and(|l| l <= max_iterations) {
+            return Ok(());
+        }
+        if val.chars().take(max_iterations + 1).count() > max_iterations {
+            return Err(GotmplError::ResourceLimitExceeded);
+        }
+        return Ok(());
+    }
+    if limit.is_some_and(|l| l <= max_iterations) {
+        return Ok(());
+    }
+    if val.match_indices(sep).nth(max_iterations - 1).is_some() {
+        return Err(GotmplError::ResourceLimitExceeded);
+    }
+    Ok(())
+}
+
+fn check_json_nesting_depth(text: &str, max_nesting_depth: usize) -> Result<(), GotmplError> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '[' | '{' => {
+                depth += 1;
+                if depth > max_nesting_depth {
+                    return Err(GotmplError::ResourceLimitExceeded);
+                }
+            }
+            ']' | '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_pretty_json_lower_bound(
+    value: &GotmplValue,
+    max_output_length: usize,
+) -> Result<(), GotmplError> {
+    fn visit(
+        value: &GotmplValue,
+        depth: usize,
+        total: &mut usize,
+        max_len: usize,
+    ) -> Result<(), GotmplError> {
+        match value {
+            GotmplValue::Null | GotmplValue::Bool(_) => add_bounded_len(
+                total,
+                if matches!(value, GotmplValue::Bool(false)) {
+                    5
+                } else {
+                    4
+                },
+                max_len,
+            ),
+            GotmplValue::Number(_) | GotmplValue::Float(_) => add_bounded_len(total, 1, max_len),
+            GotmplValue::String(s) | GotmplValue::Object { display: s, .. } => {
+                add_bounded_len(total, s.len().saturating_add(2), max_len)
+            }
+            GotmplValue::Method { helper, .. } => {
+                add_bounded_len(total, helper.len().saturating_add(2), max_len)
+            }
+            GotmplValue::List(items) => {
+                if items.is_empty() {
+                    return add_bounded_len(total, 2, max_len);
+                }
+                let overhead = 2usize
+                    .saturating_add(items.len() - 1)
+                    .saturating_add(items.len().saturating_mul(1 + (depth + 1) * 2))
+                    .saturating_add(1 + depth * 2);
+                add_bounded_len(total, overhead, max_len)?;
+                for item in items {
+                    visit(item, depth + 1, total, max_len)?;
+                }
+                Ok(())
+            }
+            GotmplValue::Map(entries) => {
+                if entries.is_empty() {
+                    return add_bounded_len(total, 2, max_len);
+                }
+                let overhead = 2usize
+                    .saturating_add(entries.len() - 1)
+                    .saturating_add(entries.len().saturating_mul(1 + (depth + 1) * 2 + 4))
+                    .saturating_add(1 + depth * 2);
+                add_bounded_len(total, overhead, max_len)?;
+                for (k, v) in entries {
+                    add_bounded_len(total, k.len(), max_len)?;
+                    visit(v, depth + 1, total, max_len)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    let mut total = 0usize;
+    visit(value, 0, &mut total, max_output_length)
+}
+
+fn check_repeat_bounds(arguments: &[GotmplValue], limits: SprigLimits) -> Result<(), GotmplError> {
+    if let Some(count) = value_as_i64(&arguments[0])
+        && count > 0
+    {
+        let count_u = usize::try_from(count).unwrap_or(usize::MAX);
+        let elem_len = bounded_rendered_len(&arguments[1], limits.output_length)?;
+        let exceeds = if elem_len > 0 {
+            count_u
+                .checked_mul(elem_len)
+                .is_none_or(|total| total > limits.output_length)
+        } else {
+            count_u > limits.iterations
+        };
+        if exceeds {
+            return Err(GotmplError::ResourceLimitExceeded);
+        }
+    }
+    Ok(())
+}
+
+fn check_indent_bounds(
+    name: &str,
+    arguments: &[GotmplValue],
+    max_out: usize,
+) -> Result<(), GotmplError> {
+    if let Some(spaces) = value_as_i64(&arguments[0])
+        && spaces >= 0
+    {
+        let spaces_u = usize::try_from(spaces).unwrap_or(usize::MAX);
+        if spaces_u > max_out {
+            return Err(GotmplError::ResourceLimitExceeded);
+        }
+        let text = bounded_render_gotmpl_value(&arguments[1], max_out)?;
+        let lines = text.split('\n').count();
+        let extra = usize::from(name == "nindent");
+        if lines
+            .saturating_mul(spaces_u)
+            .saturating_add(text.len())
+            .saturating_add(extra)
+            > max_out
+        {
+            return Err(GotmplError::ResourceLimitExceeded);
+        }
+    }
+    Ok(())
+}
+
+fn check_wrap_bounds(
+    name: &str,
+    arguments: &[GotmplValue],
+    max_out: usize,
+) -> Result<(), GotmplError> {
+    match name {
+        "wrap" if arguments.len() == 2 => {
+            if let Some(width) = value_as_i64(&arguments[0])
+                && width >= 1
+            {
+                let text = bounded_render_gotmpl_value(&arguments[1], max_out)?;
+                let words = text.split_whitespace().count();
+                if text.len().saturating_add(words.saturating_sub(1)) > max_out {
+                    return Err(GotmplError::ResourceLimitExceeded);
+                }
+            }
+        }
+        "wrapWith" if arguments.len() == 3 => {
+            if let Some(width) = value_as_i64(&arguments[0])
+                && width >= 1
+            {
+                let sep_len = bounded_rendered_len(&arguments[1], max_out)?;
+                let text = bounded_render_gotmpl_value(&arguments[2], max_out)?;
+                let words = text.split_whitespace().count();
+                if text
+                    .len()
+                    .saturating_add(words.saturating_sub(1).saturating_mul(sep_len))
+                    > max_out
+                {
+                    return Err(GotmplError::ResourceLimitExceeded);
+                }
+            }
         }
         _ => {}
     }
+    Ok(())
+}
 
-    let result = sprig_call(name, arguments)?;
-    check_sprig_output(name, &result, max_output_length, max_iterations)?;
+fn check_join_cat_quote_bounds(
+    name: &str,
+    arguments: &[GotmplValue],
+    max_out: usize,
+) -> Result<(), GotmplError> {
+    match name {
+        "join" if arguments.len() == 2 => {
+            if let GotmplValue::List(items) = &arguments[1] {
+                let sep_len = bounded_rendered_len(&arguments[0], max_out)?;
+                let mut total = 0usize;
+                for (present, item) in items
+                    .iter()
+                    .filter(|v| !matches!(v, GotmplValue::Null))
+                    .enumerate()
+                {
+                    let item_len = bounded_rendered_len(item, max_out)?;
+                    if present > 0 {
+                        add_bounded_len(&mut total, sep_len, max_out)?;
+                    }
+                    add_bounded_len(&mut total, item_len, max_out)?;
+                }
+            }
+        }
+        "cat" => {
+            let mut total = 0usize;
+            for arg in arguments {
+                let len = bounded_rendered_len(arg, max_out)?;
+                let sep = usize::from(total > 0);
+                add_bounded_len(&mut total, sep.saturating_add(len), max_out)?;
+            }
+        }
+        "quote" | "squote" => {
+            let mut total = 0usize;
+            for arg in arguments.iter().filter(|v| !matches!(v, GotmplValue::Null)) {
+                let len = bounded_rendered_len(arg, max_out)?;
+                if len > 0 {
+                    let sep = usize::from(total > 0);
+                    add_bounded_len(
+                        &mut total,
+                        sep.saturating_add(len).saturating_add(2),
+                        max_out,
+                    )?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn check_split_and_regex_count_bounds(
+    name: &str,
+    arguments: &[GotmplValue],
+    limits: SprigLimits,
+) -> Result<(), GotmplError> {
+    let max_out = limits.output_length;
+    match name {
+        "split" if arguments.len() == 2 => {
+            let sep = bounded_render_gotmpl_value(&arguments[0], max_out)?;
+            let val = bounded_render_gotmpl_value(&arguments[1], max_out)?;
+            split_pieces_within_limit(&val, &sep, None, limits.iterations)?;
+        }
+        "splitList" if arguments.len() == 2 => {
+            if !matches!(arguments[0], GotmplValue::List(_) | GotmplValue::Map(_))
+                && !matches!(arguments[1], GotmplValue::List(_) | GotmplValue::Map(_))
+            {
+                let sep = bounded_render_gotmpl_value(&arguments[0], max_out)?;
+                let val = bounded_render_gotmpl_value(&arguments[1], max_out)?;
+                split_pieces_within_limit(&val, &sep, None, limits.iterations)?;
+            }
+        }
+        "splitn" if arguments.len() == 3 => {
+            if let Some(count) = value_as_i64(&arguments[1])
+                && count > 0
+            {
+                let limit = usize::try_from(count).unwrap_or(usize::MAX);
+                let sep = bounded_render_gotmpl_value(&arguments[0], max_out)?;
+                let val = bounded_render_gotmpl_value(&arguments[2], max_out)?;
+                split_pieces_within_limit(&val, &sep, Some(limit), limits.iterations)?;
+            }
+        }
+        "regexSplit" | "mustRegexSplit" if arguments.len() == 3 => {
+            check_empty_regex_subject_limit(
+                arguments,
+                max_out,
+                limits.iterations,
+                limits.iterations.saturating_add(1),
+            )?;
+        }
+        "regexFindAll" | "mustRegexFindAll" if arguments.len() == 3 => {
+            check_empty_regex_subject_limit(
+                arguments,
+                max_out,
+                limits.iterations,
+                limits.iterations,
+            )?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn check_empty_regex_subject_limit(
+    arguments: &[GotmplValue],
+    max_out: usize,
+    max_iterations: usize,
+    min_chars: usize,
+) -> Result<(), GotmplError> {
+    if !matches!(arguments[0], GotmplValue::List(_) | GotmplValue::Map(_))
+        && !matches!(arguments[1], GotmplValue::List(_) | GotmplValue::Map(_))
+        && bounded_render_gotmpl_value(&arguments[0], max_out)?.is_empty()
+        && value_as_i64(&arguments[2])
+            .is_some_and(|c| c < 0 || usize::try_from(c).is_ok_and(|u| u > max_iterations))
+    {
+        let subj = bounded_render_gotmpl_value(&arguments[1], max_out)?;
+        if subj.chars().take(min_chars).count() >= min_chars {
+            return Err(GotmplError::ResourceLimitExceeded);
+        }
+    }
+    Ok(())
+}
+
+fn check_helper_pre_bounds(
+    name: &str,
+    arguments: &[GotmplValue],
+    limits: SprigLimits,
+) -> Result<(), GotmplError> {
+    let max_out = limits.output_length;
+    let seq_limit = limits.iterations.min(10_000);
+    match name {
+        "repeat" if arguments.len() == 2 => check_repeat_bounds(arguments, limits)?,
+        "until" | "untilStep" | "seq" => check_sequence_bounds(name, arguments, seq_limit)?,
+        "indent" | "nindent" if arguments.len() == 2 => {
+            check_indent_bounds(name, arguments, max_out)?;
+        }
+        "regexReplaceAll" | "mustRegexReplaceAll" if arguments.len() == 3 => {
+            check_regex_replace_bounds(arguments, false, max_out)?;
+        }
+        "regexReplaceAllLiteral" | "mustRegexReplaceAllLiteral" if arguments.len() == 3 => {
+            check_regex_replace_bounds(arguments, true, max_out)?;
+        }
+        "wrap" | "wrapWith" => check_wrap_bounds(name, arguments, max_out)?,
+        "join" | "cat" | "quote" | "squote" => {
+            check_join_cat_quote_bounds(name, arguments, max_out)?;
+        }
+        "split" | "splitList" | "splitn" | "regexSplit" | "mustRegexSplit" | "regexFindAll"
+        | "mustRegexFindAll" => check_split_and_regex_count_bounds(name, arguments, limits)?,
+        "fromJson" | "mustFromJson" if arguments.len() == 1 => {
+            let text = bounded_render_gotmpl_value(&arguments[0], max_out)?;
+            check_json_nesting_depth(&text, limits.nesting_depth)?;
+        }
+        "toPrettyJson" | "mustToPrettyJson" if arguments.len() == 1 => {
+            check_pretty_json_lower_bound(&arguments[0], max_out)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Dispatches a Sprig helper with pre- and post-execution resource bounds
+/// enforcing `max_output_length`, `max_iterations`, and `max_nesting_depth`.
+fn sprig_call_bounded(
+    name: &str,
+    arguments: &[GotmplValue],
+    limits: SprigLimits,
+) -> Result<GotmplValue, GotmplError> {
+    check_argument_budgets(name, arguments, limits)?;
+    if name == "replace" && arguments.len() == 3 {
+        return bounded_replace(arguments, limits.output_length);
+    }
+    check_helper_pre_bounds(name, arguments, limits)?;
+
+    let sprig_args: Vec<SprigValue> = if neotales_sprig::takes_rendered_strings(name) {
+        let mut rendered = Vec::with_capacity(arguments.len());
+        for arg in arguments {
+            rendered.push(SprigValue::String(bounded_render_gotmpl_value(
+                arg,
+                limits.output_length,
+            )?));
+        }
+        rendered
+    } else {
+        let mut converted = Vec::with_capacity(arguments.len());
+        for arg in arguments {
+            let mut budget = ValueBudget::default();
+            converted.push(gotmpl_to_sprig_value_bounded(arg, limits, 0, &mut budget)?);
+        }
+        converted
+    };
+
+    let raw_result = neotales_sprig::call(name, &sprig_args)
+        .map_err(|err| GotmplError::from(err.to_string()))?;
+    let mut out_budget = ValueBudget::default();
+    let result = sprig_to_gotmpl_value_bounded(raw_result, limits, 0, &mut out_budget)?;
+    check_sprig_output(&result, limits)?;
     Ok(result)
 }
 
 /// Builds the [`FuncMap`] corresponding to `options`.
 pub(crate) fn build_func_map(options: &TemplateOptions) -> FuncMap {
     let mut functions = FuncMap::new();
-    let max_output_length = options.max_output_length;
-    let max_iterations = options.max_iterations;
-    let bounded_call = move |name: &str, arguments: &[GotmplValue]| {
-        sprig_call_bounded(name, arguments, max_output_length, max_iterations)
-    };
+    let limits = SprigLimits::from_options(options);
+    let bounded_call =
+        move |name: &str, arguments: &[GotmplValue]| sprig_call_bounded(name, arguments, limits);
     if options.sprig {
         if options.hermetic {
             let names = neotales_sprig::hermetic_names();

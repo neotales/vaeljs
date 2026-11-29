@@ -216,58 +216,87 @@ test("fails", () => assert(false, "expected failure"));
   assert.equal(oomRes.ok, false);
   assert.ok(oomRes.error);
 
-  const deepTsRes = run({
-    entry: "/deep.ts",
-    files: { "/deep.ts": "(".repeat(2000) + "1" + ")".repeat(2000) + ";" },
-  });
-  assert.equal(deepTsRes.ok, false);
-  assert.ok(deepTsRes.error && /nesting depth/i.test(deepTsRes.error), deepTsRes.error);
+  // Oversized .ts / .mts (> 16 KiB) rejected cleanly preflight and via runtime vael:fs import;
+  // oversized .js (> 16 KiB) still executes cleanly.
+  const bigTs = "const x: number = 1;\n" + "// a\n".repeat(4000);
+  assert.ok(bigTs.length > 16384);
+  for (const name of ["/big.ts", "/big.mts"]) {
+    const res = run({ entry: name, files: { [name]: bigTs } });
+    assert.equal(res.ok, false, name);
+    assert.ok(res.error && res.error.includes("16384"), res.error);
+  }
+  const bigJs = "// comment\n".repeat(2000) + "console.log('js-32k-ok');";
+  assert.ok(bigJs.length > 16384);
+  const bigJsRes = run({ entry: "/big.js", files: { "/big.js": bigJs } });
+  assert.equal(bigJsRes.ok, true, bigJsRes.error);
+  assert.equal(bigJsRes.stdout, "js-32k-ok\n");
 
-  const regexDesyncRes = run({
-    entry: "/regex-desync.ts",
+  const dynTsRes = run({
+    entry: "/dyn.js",
     files: {
-      "/regex-desync.ts": `const r = /'("((((</;\n${"(".repeat(200)}1${")".repeat(200)};`,
+      "/dyn.js": `
+import { writeTextFile } from "vael:fs";
+writeTextFile("/gen.ts", "(".repeat(20000));
+await import("/gen.ts");
+`,
     },
   });
-  assert.equal(regexDesyncRes.ok, false);
-  assert.ok(regexDesyncRes.error && /nesting depth/i.test(regexDesyncRes.error), regexDesyncRes.error);
+  assert.equal(dynTsRes.ok, false);
+  assert.ok(dynTsRes.error && dynTsRes.error.includes("16384"), dynTsRes.error);
 
-  const validRegexRes = run({
-    entry: "/valid-regex.ts",
+  // All 12 worst-case max-size (<= 16 KiB) adversarial TS payloads must execute
+  // cleanly with ZERO Wasm traps (no stack overflow in SWC parser/stripper/Drop).
+  const worstCasePayloads = [
+    ["parens-open", "(".repeat(16384)],
+    ["parens-balanced", "(".repeat(8000) + "1" + ")".repeat(8000) + ";"],
+    ["bang", "const x = " + "!".repeat(16000) + "1;"],
+    ["member-dot", "a.".repeat(8000) + "b;"],
+    ["labels", "L:".repeat(8000) + "1;"],
+    ["unary-plus", "+1".repeat(8000) + ";"],
+    ["as-any", "1" + " as any".repeat(2200) + ";"],
+    ["non-null", "a.b!".repeat(4000) + ";"],
+    ["angle-open", "type T = " + "A<".repeat(8000)],
+    ["angle-balanced", "type T = " + "A<".repeat(5400) + "number" + ">".repeat(5400) + ";"],
+    ["arrow-id", "const f = " + "a=>".repeat(5000) + "1;"],
+    ["arrow-tuple", "const f = " + "(a,b)=>".repeat(2200) + "1;"],
+    ["if-chain", "if(1)".repeat(3200) + "1;"],
+    ["obj-arrow-open", "({k:a=>".repeat(2000)],
+    ["obj-arrow-balanced", "const x = " + "({k:a=>".repeat(1800) + "1" + "})".repeat(1800) + ";"],
+  ];
+  const utf8Encoder = new TextEncoder();
+  for (const [label, code] of worstCasePayloads) {
+    assert.ok(utf8Encoder.encode(code).byteLength <= 16384, `${label} exceeded 16 KiB`);
+    const res = run({ entry: `/${label}.ts`, files: { [`/${label}.ts`]: code } });
+    assert.equal(typeof res.ok, "boolean", `${label} must return valid JSON response`);
+  }
+
+  // Zero false positives on previously false-positived valid complex TypeScript.
+  let iface = "interface Api {\n";
+  for (let i = 1; i <= 150; i++) {
+    iface += `  m${String(i).padStart(3, "0")}: () => Promise<void>;\n`;
+  }
+  iface += "}\nconst k: keyof Api = 'm001';\nconsole.log(k);\n";
+  const ifaceRes = run({ entry: "/iface.ts", files: { "/iface.ts": iface } });
+  assert.equal(ifaceRes.ok, true, ifaceRes.error);
+  assert.equal(ifaceRes.stdout, "m001\n");
+
+  let cmpCode = "const a = 0, b = 3; const flags: boolean[] = [";
+  for (let i = 0; i < 80; i++) {
+    cmpCode += i % 2 === 0 ? `a < ${i}, ` : `b < ${i}, `;
+  }
+  cmpCode += "];\nconsole.log(flags.length);\n";
+  const cmpRes = run({ entry: "/cmp.ts", files: { "/cmp.ts": cmpCode } });
+  assert.equal(cmpRes.ok, true, cmpRes.error);
+  assert.equal(cmpRes.stdout, "80\n");
+
+  const reTplRes = run({
+    entry: "/re-tpl.ts",
     files: {
-      "/valid-regex.ts": `const r: RegExp = /['"([]/;\nconsole.log(r instanceof RegExp);`,
+      "/re-tpl.ts": "const re: RegExp = /`/;\nconst s: string = `${1 + 2}`;\nconsole.log(re.test('`'), s);",
     },
   });
-  assert.equal(validRegexRes.ok, true, validRegexRes.error);
-  assert.equal(validRegexRes.stdout, "true\n");
-
-  const genericRes = run({
-    entry: "/generics.ts",
-    files: { "/generics.ts": `type T = ${"Box<".repeat(100)}number${">".repeat(100)};` },
-  });
-  assert.equal(genericRes.ok, false);
-  assert.ok(genericRes.error && /angle-bracket/i.test(genericRes.error), genericRes.error);
-
-  const unaryRes = run({
-    entry: "/unary.ts",
-    files: { "/unary.ts": `const x = ${"!".repeat(100)}1;` },
-  });
-  assert.equal(unaryRes.ok, false);
-  assert.ok(unaryRes.error && /unary operator/i.test(unaryRes.error), unaryRes.error);
-
-  const ifRes = run({
-    entry: "/if-chain.ts",
-    files: { "/if-chain.ts": `${"if (1) ".repeat(100)}console.log(1);` },
-  });
-  assert.equal(ifRes.ok, false);
-  assert.ok(ifRes.error && /control-flow/i.test(ifRes.error), ifRes.error);
-
-  const arrowRes = run({
-    entry: "/arrow-chain.ts",
-    files: { "/arrow-chain.ts": `const f = ${"a => ".repeat(200)}1;` },
-  });
-  assert.equal(arrowRes.ok, false);
-  assert.ok(arrowRes.error && /chained operator/i.test(arrowRes.error), arrowRes.error);
+  assert.equal(reTplRes.ok, true, reTplRes.error);
+  assert.equal(reTplRes.stdout, "true 3\n");
 
   const tplDosRes = run({
     entry: "/tpl-dos.js",
@@ -279,10 +308,20 @@ for (const src of [
   "{{ " + "(".repeat(2000) + "1" + ")".repeat(2000) + " }}",
   "{{ until 10001 }}",
   '{{ $s := "aaaa" }}{{ $s1 := replace "a" $s $s }}{{ $s2 := replace "a" $s1 $s1 }}{{ $s3 := replace "a" $s2 $s2 }}{{ $s4 := replace "a" $s3 $s3 }}{{ $s5 := replace "a" $s4 $s4 }}{{ $s6 := replace "a" $s5 $s5 }}{{ $s7 := replace "a" $s6 $s6 }}{{ $s8 := replace "a" $s7 $s7 }}{{ $s9 := replace "a" $s8 $s8 }}{{ $s10 := replace "a" $s9 $s9 }}{{ $s11 := replace "a" $s10 $s10 }}{{ $s12 := replace "a" $s11 $s11 }}{{ $s13 := replace "a" $s12 $s12 }}{{ $s14 := replace "a" $s13 $s13 }}{{ $s14 }}',
+  '{{ indent 400000000 "a" }}',
+  '{{ indent "400000000" "a" }}',
+  '{{ nindent 10000 (repeat 10000 "\\n") }}',
+  '{{ $s := repeat 1000 "a" }}{{ $x := regexReplaceAll "a" $s $s }}{{ regexReplaceAll "a" $x $x }}',
+  '{{ $s := repeat 1000 "a" }}{{ $x := regexReplaceAllLiteral "a" $s $s }}{{ mustRegexReplaceAllLiteral "a" $x $x }}',
+  '{{ wrapWith 1 (repeat 100000 "x") (repeat 100000 "a ") }}',
+  '{{ join (repeat 100000 "x") (splitList "" (repeat 10000 "a")) }}',
+  '{{ split "" (repeat 200000 "a") }}',
+  '{{ $x := list "a" }}' + '{{ $x := list $x }}'.repeat(100) + '{{ $x }}',
+  '{{ fromJson (repeat 500 "[") }}',
 ]) {
-  let threw = false;
-  try { render(src, {}); } catch (_) { threw = true; }
-  assert(threw, "template attack must throw cleanly");
+  let caught = null;
+  try { render(src, {}); } catch (e) { caught = e; }
+  assert(caught && caught.code === "LIMIT_EXCEEDED", "template attack must throw LIMIT_EXCEEDED: " + src.slice(0, 60) + " got " + (caught && caught.code));
 }
 let dataThrew = false;
 try { render("{{ len .items }}", { items: new Array(2000).fill("a".repeat(1024)) }); } catch (e) {
@@ -302,7 +341,7 @@ console.log("tpl-dos-blocked");
   });
   assert.equal(recovery.ok, true, recovery.error);
   assert.equal(recovery.stdout, "wasm-recovered\n");
-  console.log("8. adversarial DoS + SWC lexer TS guards + template DoS + Wasm recovery ok");
+  console.log("8. adversarial DoS + structural Wasm TS safety + template DoS + Wasm recovery ok");
 }
 
 console.log("ALL 8 REAL WASM SMOKE CHECKS PASSED");

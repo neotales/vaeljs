@@ -1699,8 +1699,8 @@ fn rejects_deep_action_parens_and_sprig_amplification_dos() {
     bomb.push_str("{{ $s16 }}");
     let err = render(&bomb, &json!({}), &small_opts).unwrap_err();
     assert!(
-        matches!(err, TemplateError::Render(_)),
-        "expected Render limit error for exponential replace amplification, got {err:?}"
+        matches!(err, TemplateError::LimitExceeded(_)),
+        "expected LimitExceeded error for exponential replace amplification, got {err:?}"
     );
     assert_eq!(
         render("{{ replace \"a\" \"-\" \"aba\" }}", &json!({}), &small_opts).unwrap(),
@@ -1710,4 +1710,206 @@ fn rejects_deep_action_parens_and_sprig_amplification_dos() {
         render("{{ replace \"\" \"-\" \"ab\" }}", &json!({}), &small_opts).unwrap(),
         "-a-b-"
     );
+}
+
+fn sandbox_template_options() -> TemplateOptions {
+    TemplateOptions {
+        max_source_length: 262_144,
+        max_nesting_depth: 32,
+        max_output_length: 1_048_576,
+        max_iterations: 10_000,
+        max_function_calls: 10_000,
+        hermetic: true,
+        ..TemplateOptions::default()
+    }
+}
+
+#[test]
+fn rejects_sprig_string_and_regex_allocation_dos_with_limit_exceeded() {
+    let default_opts = TemplateOptions::default();
+    let sandbox_opts = sandbox_template_options();
+
+    // 1. indent / nindent allocation bombs (numeric, string-coerced, and newline multiplication).
+    for tmpl in [
+        r#"{{ indent 400000000 "a" }}"#,
+        r#"{{ indent "400000000" "a" }}"#,
+        r#"{{ nindent 400000000 "a" }}"#,
+        r#"{{ nindent "400000000" "a" }}"#,
+        r#"{{ nindent 10000 (repeat 10000 "\n") }}"#,
+    ] {
+        for opts in [&default_opts, &sandbox_opts] {
+            let err = render(tmpl, &json!({}), opts).unwrap_err();
+            assert!(
+                matches!(err, TemplateError::LimitExceeded(_)),
+                "{tmpl}: expected LimitExceeded, got {err:?}"
+            );
+        }
+    }
+    assert_eq!(
+        render(r#"{{ indent 2 "a\nb" }}"#, &json!({}), &sandbox_opts).unwrap(),
+        "  a\n  b"
+    );
+    assert_eq!(
+        render(r#"{{ nindent 2 "a" }}"#, &json!({}), &sandbox_opts).unwrap(),
+        "\n  a"
+    );
+
+    // 2. regexReplaceAll / mustRegexReplaceAll / regexReplaceAllLiteral / mustRegexReplaceAllLiteral bombs.
+    for helper in [
+        "regexReplaceAll",
+        "mustRegexReplaceAll",
+        "regexReplaceAllLiteral",
+        "mustRegexReplaceAllLiteral",
+    ] {
+        let tmpl = format!(
+            r#"{{{{ $s := repeat 1000 "a" }}}}{{{{ $x := {helper} "a" $s $s }}}}{{{{ {helper} "a" $x $x }}}}"#
+        );
+        for opts in [&default_opts, &sandbox_opts] {
+            let err = render(&tmpl, &json!({}), opts).unwrap_err();
+            assert!(
+                matches!(err, TemplateError::LimitExceeded(_)),
+                "{helper}: expected LimitExceeded, got {err:?}"
+            );
+        }
+    }
+    // Backreference `$0` expansion bomb & legitimate capture group on 100 KiB input.
+    let backref_bomb = r#"{{ $s := repeat 1000 "a" }}{{ $r := repeat 5000 "$0" }}{{ regexReplaceAll ".*" $r $s }}"#;
+    assert!(matches!(
+        render(backref_bomb, &json!({}), &sandbox_opts),
+        Err(TemplateError::LimitExceeded(_))
+    ));
+    let big_doc = "ab12cd ".repeat(14_000);
+    let ok_regex = render(
+        r#"{{ regexReplaceAll "([0-9]+)" "[$1]" .doc }}"#,
+        &json!({ "doc": big_doc }),
+        &sandbox_opts,
+    )
+    .unwrap();
+    assert!(ok_regex.starts_with("ab[12]cd "));
+
+    // 3. wrapWith / wrap separator amplification.
+    for opts in [&default_opts, &sandbox_opts] {
+        let err = render(
+            r#"{{ wrapWith 1 (repeat 100000 "x") (repeat 100000 "a ") }}"#,
+            &json!({}),
+            opts,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, TemplateError::LimitExceeded(_)),
+            "wrapWith: expected LimitExceeded, got {err:?}"
+        );
+    }
+    assert!(matches!(
+        render(
+            r#"{{ wrap 1 (repeat 600000 "a ") }}"#,
+            &json!({}),
+            &sandbox_opts
+        ),
+        Err(TemplateError::LimitExceeded(_))
+    ));
+    assert_eq!(
+        render(
+            r#"{{ wrapWith 3 "|" "aa bb cc" }}"#,
+            &json!({}),
+            &sandbox_opts
+        )
+        .unwrap(),
+        "aa|bb|cc"
+    );
+
+    // 4. join / cat amplification.
+    let join_bomb = r#"{{ join (repeat 100000 "x") (splitList "" (repeat 10000 "a")) }}"#;
+    for opts in [&default_opts, &sandbox_opts] {
+        let err = render(join_bomb, &json!({}), opts).unwrap_err();
+        assert!(
+            matches!(err, TemplateError::LimitExceeded(_)),
+            "join bomb: expected LimitExceeded, got {err:?}"
+        );
+    }
+    let cat_bomb = format!(
+        r#"{{{{ $a := repeat 200000 "x" }}}}{{{{ cat {} }}}}"#,
+        vec!["$a"; 30].join(" ")
+    );
+    assert!(matches!(
+        render(&cat_bomb, &json!({}), &default_opts),
+        Err(TemplateError::LimitExceeded(_))
+    ));
+}
+
+#[test]
+fn rejects_sprig_split_nesting_and_collection_dos_with_limit_exceeded() {
+    let default_opts = TemplateOptions::default();
+    let sandbox_opts = sandbox_template_options();
+
+    // 5. split / splitList / splitn / regexSplit / regexFindAll unbounded element count.
+    for tmpl in [
+        r#"{{ split "" (repeat 200000 "a") }}"#,
+        r#"{{ splitList "" (repeat 200000 "a") }}"#,
+        r#"{{ split "a" (repeat 200000 "a") }}"#,
+        r#"{{ splitn "" 200000 (repeat 200000 "a") }}"#,
+        r#"{{ regexSplit "" (repeat 200000 "a") -1 }}"#,
+        r#"{{ regexFindAll "" (repeat 200000 "a") -1 }}"#,
+    ] {
+        for opts in [&default_opts, &sandbox_opts] {
+            let err = render(tmpl, &json!({}), opts).unwrap_err();
+            assert!(
+                matches!(err, TemplateError::LimitExceeded(_)),
+                "{tmpl}: expected LimitExceeded, got {err:?}"
+            );
+        }
+    }
+
+    // 6. Sequential nested list/dict growth exceeds max_nesting_depth cleanly (no deep recursion).
+    let mut seq_list_bomb = String::from(r#"{{ $x := list "a" }}"#);
+    for _ in 0..100 {
+        seq_list_bomb.push_str("{{ $x := list $x }}");
+    }
+    seq_list_bomb.push_str("{{ $x }}");
+    let err = render(&seq_list_bomb, &json!({}), &sandbox_opts).unwrap_err();
+    assert!(
+        matches!(err, TemplateError::LimitExceeded(_)),
+        "sequential list nesting: expected LimitExceeded, got {err:?}"
+    );
+
+    let mut seq_dict_bomb = String::from(r#"{{ $m := dict "k" "v" }}"#);
+    for _ in 0..100 {
+        seq_dict_bomb.push_str(r#"{{ $m := dict "k" $m }}"#);
+    }
+    seq_dict_bomb.push_str("{{ $m }}");
+    let err = render(&seq_dict_bomb, &json!({}), &sandbox_opts).unwrap_err();
+    assert!(
+        matches!(err, TemplateError::LimitExceeded(_)),
+        "sequential dict nesting: expected LimitExceeded, got {err:?}"
+    );
+
+    // 7. Cumulative List/Map node & byte amplification (list, DAG tree, fromJson).
+    let list_amp = format!(
+        r#"{{{{ $a := repeat 200000 "x" }}}}{{{{ $l := list {} }}}}{{{{ toJson $l }}}}"#,
+        vec!["$a"; 25].join(" ")
+    );
+    assert!(matches!(
+        render(&list_amp, &json!({}), &default_opts),
+        Err(TemplateError::LimitExceeded(_))
+    ));
+
+    let mut dag_bomb = String::from(r#"{{ $x := list "a" }}"#);
+    for _ in 0..20 {
+        dag_bomb.push_str("{{ $x := list $x $x }}");
+    }
+    dag_bomb.push_str("{{ upper $x }}");
+    assert!(matches!(
+        render(&dag_bomb, &json!({}), &sandbox_opts),
+        Err(TemplateError::LimitExceeded(_))
+    ));
+
+    for json_bomb in [
+        r#"{{ fromJson (repeat 500 "[") }}"#,
+        r#"{{ mustFromJson (repeat 500 "[") }}"#,
+    ] {
+        assert!(matches!(
+            render(json_bomb, &json!({}), &sandbox_opts),
+            Err(TemplateError::LimitExceeded(_))
+        ));
+    }
 }
