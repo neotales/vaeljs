@@ -230,7 +230,13 @@ if (sub !== "sub-ok" || ghVal !== "gh-ok" || githubVal !== "gh-ok" || dyn.dyn !=
             ),
             (
                 "https://evil.test/escape.js".to_owned(),
-                ok_response(format!("import 'file://{}';\n", local_secret.display()).into_bytes()),
+                ok_response(
+                    format!(
+                        "import '{}';\n",
+                        url::Url::from_file_path(&local_secret).expect("file url")
+                    )
+                    .into_bytes(),
+                ),
             ),
             (
                 "https://evil.test/http.js".to_owned(),
@@ -856,7 +862,10 @@ if (
                 r#"{ "name": "escape-pkg", "version": "1.0.0", "type": "module", "exports": "./index.js" }"#,
                 &[(
                     "index.js",
-                    &format!("import 'file://{}';\n", main.display()),
+                    &format!(
+                        "import '{}';\n",
+                        url::Url::from_file_path(&main).expect("file url")
+                    ),
                 )],
             );
             let bad_routes = Arc::new(bad_routes);

@@ -79,13 +79,18 @@ fn mode_acl_xattr_and_strict_validation() {
     let target = temp.path().join("target.txt");
     fs::write(&target, b"acl test").expect("write target");
     let link = temp.path().join("link.txt");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&target, &link).expect("create symlink");
-    #[cfg(windows)]
-    std::os::windows::fs::symlink_file(&target, &link).expect("create symlink");
-
     let target_str = serde_json::to_string(target.to_str().unwrap()).unwrap();
-    let link_str = serde_json::to_string(link.to_str().unwrap()).unwrap();
+    #[cfg(unix)]
+    let link_str = {
+        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+        serde_json::to_string(link.to_str().unwrap()).unwrap()
+    };
+    #[cfg(windows)]
+    let link_str = match std::os::windows::fs::symlink_file(&target, &link) {
+        Ok(()) => serde_json::to_string(link.to_str().unwrap()).unwrap(),
+        Err(err) if err.raw_os_error() == Some(1314) => "null".to_owned(),
+        Err(err) => panic!("create symlink: {err}"),
+    };
     let missing_str =
         serde_json::to_string(temp.path().join("missing.txt").to_str().unwrap()).unwrap();
 
@@ -125,14 +130,16 @@ if (caps.posixMode) {{
 }}
 
 // Symlink refused when followSymlinks is false
-let symErr = null;
-try {{
-    setModeSync(link, 0o600);
-}} catch (err) {{
-    symErr = err;
-}}
-if (!(symErr instanceof AclError) || symErr.code !== "VAEL_FS_ACL_SYMLINK_REFUSED") {{
-    throw new Error(`expected VAEL_FS_ACL_SYMLINK_REFUSED, got ${{symErr}}`);
+if (link !== null) {{
+    let symErr = null;
+    try {{
+        setModeSync(link, 0o600);
+    }} catch (err) {{
+        symErr = err;
+    }}
+    if (!(symErr instanceof AclError) || symErr.code !== "VAEL_FS_ACL_SYMLINK_REFUSED") {{
+        throw new Error(`expected VAEL_FS_ACL_SYMLINK_REFUSED, got ${{symErr}}`);
+    }}
 }}
 
 // Invalid mode > 0o7777 -> VAEL_FS_ACL_INVALID_ARGUMENT

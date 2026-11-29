@@ -638,9 +638,25 @@ fn path_finder_and_command_log_hooks_v8() {
     {
         fs::write(&tool_path, "@echo off\r\necho v8-pf:%1\r\n").unwrap();
     }
+    #[cfg(windows)]
+    let unreg_tool_path = dir.path().join("unreg-v8-tool.cmd");
+    #[cfg(not(windows))]
+    let unreg_tool_path = dir.path().join("unreg-v8-tool");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::write(&unreg_tool_path, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&unreg_tool_path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        fs::write(&unreg_tool_path, "@echo off\r\nexit /b 0\r\n").unwrap();
+    }
     let veto_marker = dir.path().join("should-not-exist.txt");
 
     let tool_js = serde_json::to_string(&tool_path.to_string_lossy().into_owned()).unwrap();
+    let unreg_tool_js =
+        serde_json::to_string(&unreg_tool_path.to_string_lossy().into_owned()).unwrap();
     let veto_js = serde_json::to_string(&veto_marker.to_string_lossy().into_owned()).unwrap();
 
     run_js(&format!(
@@ -797,8 +813,8 @@ if (!(nfErr instanceof NotFoundOnPathError)) {{
 if (pathFinder.find("echo") !== undefined) {{
     // only check something we haven't looked up
 }}
-execSync("true");
-if (pathFinder.find("true") !== undefined) {{
+execSync({unreg_tool_js});
+if (pathFinder.find({unreg_tool_js}) !== undefined) {{
     throw new Error("execSync must not auto-register unregistered programs into pathFinder");
 }}
 

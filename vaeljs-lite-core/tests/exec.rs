@@ -362,10 +362,16 @@ if (!(bad instanceof CommandError) || bad.code !== "VAEL_EXEC_INVALID_ARGUMENT")
         File::create(&symlink_target).unwrap();
         let symlink_path = dir.path().join("sym.lock");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&symlink_target, &symlink_path).unwrap();
+        let symlink_js = {
+            std::os::unix::fs::symlink(&symlink_target, &symlink_path).unwrap();
+            js_str(symlink_path.to_str().unwrap())
+        };
         #[cfg(windows)]
-        std::os::windows::fs::symlink_file(&symlink_target, &symlink_path).unwrap();
-        let symlink_js = js_str(symlink_path.to_str().unwrap());
+        let symlink_js = match std::os::windows::fs::symlink_file(&symlink_target, &symlink_path) {
+            Ok(()) => js_str(symlink_path.to_str().unwrap()),
+            Err(err) if err.raw_os_error() == Some(1314) => "null".to_owned(),
+            Err(err) => panic!("create symlink: {err}"),
+        };
 
         run_js(&format!(
             r#"
@@ -434,14 +440,16 @@ s1[Symbol.dispose]();
 s2[Symbol.dispose]();
 
 // 4. Symlink lock path must be rejected
-let symErr = null;
-try {{
-    lockFileSync({symlink_js});
-}} catch (e) {{
-    symErr = e;
-}}
-if (!(symErr instanceof CommandError) || symErr.code !== "VAEL_EXEC_INVALID_ARGUMENT") {{
-    throw new Error(`expected symlink rejection, got ${{symErr && symErr.code}}`);
+if ({symlink_js} !== null) {{
+    let symErr = null;
+    try {{
+        lockFileSync({symlink_js});
+    }} catch (e) {{
+        symErr = e;
+    }}
+    if (!(symErr instanceof CommandError) || symErr.code !== "VAEL_EXEC_INVALID_ARGUMENT") {{
+        throw new Error(`expected symlink rejection, got ${{symErr && symErr.code}}`);
+    }}
 }}
 "#
         ));
@@ -491,9 +499,24 @@ if (!globalThis.__held.locked) throw new Error("expected lock held");
         {
             fs::write(&tool_path, "@echo off\r\necho lite-pf:%1\r\n").unwrap();
         }
+        #[cfg(windows)]
+        let fail_tool_path = dir.path().join("fail-lite-tool.cmd");
+        #[cfg(not(windows))]
+        let fail_tool_path = dir.path().join("fail-lite-tool");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::write(&fail_tool_path, "#!/bin/sh\nexit 5\n").unwrap();
+            fs::set_permissions(&fail_tool_path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            fs::write(&fail_tool_path, "@exit /b 5\r\n").unwrap();
+        }
         let veto_marker = dir.path().join("should-not-exist-lite.txt");
 
         let tool_js = js_str(&tool_path.to_string_lossy());
+        let fail_tool_js = js_str(&fail_tool_path.to_string_lossy());
         let veto_js = js_str(&veto_marker.to_string_lossy());
 
         run_js(&format!(
@@ -572,7 +595,7 @@ if (
 }}
 
 // Check reviewer fix #2: CommandError.signal is null on normal non-zero exit
-const failOut = execSync(["sh", "-c", "exit 5"]);
+const failOut = execSync({fail_tool_js});
 let err5 = null;
 try {{ failOut.validate(); }} catch (e) {{ err5 = e; }}
 if (!(err5 instanceof CommandError) || err5.signal !== null || err5.exitCode !== 5) {{
@@ -592,7 +615,7 @@ if (!nfCaught) throw new Error("expected NotFoundOnPathError");
 // Audit throw veto prevents spawn
 let vetoed = false;
 try {{
-    cmd("sh", ["-c", `touch ${{{veto_js}}}`])
+    cmd({tool_js}, [{veto_js}])
         .log(() => {{ throw new Error("veto-lite"); }})
         .outputSync();
 }} catch (e) {{
