@@ -1759,6 +1759,7 @@ Usage:
   vjs --allow-remote test <file-or-glob>...
   vjs types [--profile <v8|lite>] [--out-dir <dir>]
                                   emit TypeScript declarations (.d.ts)
+  vjs lsp [--stdio]             start the Language Server Protocol server
 
 Options:
 {npm_options}
@@ -5678,4 +5679,123 @@ printf("%s", sprintf("[%s]", stripAnsiCode("\x1b[31mhi\x1b[0m")));
         .expect("run vjs fmt");
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(stdout(&output), "a=12! ok\n1 kiB|1s 500ms\n[hi]");
+}
+
+#[test]
+fn cli_lsp_stdio_subprocess_roundtrips_lsp_protocol() {
+    use std::io::{BufReader, Write as _};
+
+    let help_out = vaeljs_command()
+        .args(["lsp", "--help"])
+        .output()
+        .expect("run vjs lsp --help");
+    assert_eq!(help_out.status.code(), Some(0), "{}", stderr(&help_out));
+    assert!(stdout(&help_out).contains("vjs lsp [options]"));
+    assert!(stdout(&help_out).contains("--stdio"));
+
+    let main_help = vaeljs_command()
+        .arg("--help")
+        .output()
+        .expect("run vjs --help");
+    assert_eq!(main_help.status.code(), Some(0));
+    assert!(stdout(&main_help).contains("vjs lsp [--stdio]"));
+
+    let bad_flag = vaeljs_command()
+        .args(["lsp", "--unknown-flag"])
+        .output()
+        .expect("run vjs lsp --unknown-flag");
+    assert_eq!(bad_flag.status.code(), Some(2));
+    assert!(stderr(&bad_flag).contains("unknown option `--unknown-flag`"));
+
+    let mut child = vaeljs_command()
+        .args(["lsp", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn vjs lsp");
+
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let send = |stdin: &mut std::process::ChildStdin, payload: &str| {
+            vaeljs_lsp::write_message(stdin, payload.as_bytes()).expect("write lsp frame");
+        };
+
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///sub/main.ts","languageId":"typescript","version":1,"text":"import { readTextFile } from \"vael:fs\";\nimport { bad } from \"vael:nope\";\nconst x = readTextFile(\"a\");\nimport { read } from \"vael:fs\";\n"}}}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///sub/main.ts"},"position":{"line":2,"character":12}}}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///sub/main.ts"},"position":{"line":3,"character":13}}}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":4,"method":"shutdown","params":null}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        );
+        stdin.flush().expect("flush stdin");
+    }
+
+    let stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut frames = Vec::new();
+    while let Some(raw) = vaeljs_lsp::read_message(&mut reader).expect("read lsp response") {
+        frames.push(String::from_utf8(raw).expect("utf8 json"));
+    }
+
+    let output = child.wait_with_output().expect("wait vjs lsp");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.contains("\"id\":1") && f.contains("\"hoverProvider\":true")),
+        "{frames:?}"
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.contains("publishDiagnostics") && f.contains("vael:nope")),
+        "{frames:?}"
+    );
+    assert!(
+        frames.iter().any(|f| f.contains("\"id\":2")
+            && f.contains("export function readTextFile")
+            && f.contains("@since 0.0.0-alpha.0")),
+        "{frames:?}"
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.contains("\"id\":3") && f.contains("\"readTextFile\"")),
+        "{frames:?}"
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.contains("\"id\":4") && f.contains("\"result\":null")),
+        "{frames:?}"
+    );
 }

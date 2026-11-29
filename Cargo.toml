@@ -12,6 +12,7 @@ members = [
     "vaeljs-fetch-core",
     "vaeljs-fs-core",
     "vaeljs-http-core",
+    "vaeljs-lsp",
     "vaeljs-manifest",
     "vaeljs-messaging-core",
     "vaeljs-module-policy",
@@ -26,7 +27,7 @@ members = [
 ]
 # The vendored crates are path dependencies and standalone packages; they must not
 # inherit this workspace's manifest or lint configuration.
-exclude = ["vendor/deno_core", "vendor/neotales-dbapi"]
+exclude = ["fuzz", "vendor/deno_core", "vendor/neotales-dbapi"]
 # The V8 runtime is the default build. QuickJS crates are opt-in with `-p`, so
 # `cargo build`, `cargo test`, and `cargo clippy` without a package selection do
 # not compile QuickJS or put `rquickjs` in the default dependency graph.
@@ -44,6 +45,7 @@ default-members = [
     "vaeljs-fetch-core",
     "vaeljs-fs-core",
     "vaeljs-http-core",
+    "vaeljs-lsp",
     "vaeljs-manifest",
     "vaeljs-messaging-core",
     "vaeljs-module-policy",
@@ -117,6 +119,8 @@ vaeljs-exec-core = { version = "0.0.0-alpha.1", path = "vaeljs-exec-core" }
 vaeljs-fs-core = { version = "0.0.0-alpha.1", path = "vaeljs-fs-core" }
 # Engine-neutral core HTTP primitives for `vael:http`.
 vaeljs-http-core = { version = "0.0.0-alpha.1", path = "vaeljs-http-core" }
+# Engine-neutral Language Server Protocol (LSP) server for VaelJS.
+vaeljs-lsp = { version = "0.0.0-alpha.1", path = "vaeljs-lsp" }
 # `vael.jsonc` JSONC parsing, bounded upward discovery, workspace expansion, and
 # pure import-map/workspace resolution.
 vaeljs-manifest = { version = "0.0.0-alpha.1", path = "vaeljs-manifest" }

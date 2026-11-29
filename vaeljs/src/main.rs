@@ -106,6 +106,11 @@ fn main() -> ExitCode {
             print!("{}", types_help(&prog_name));
             ExitCode::SUCCESS
         }
+        Command::Lsp => run_lsp(&prog_name),
+        Command::LspHelp => {
+            print!("{}", lsp_help(&prog_name));
+            ExitCode::SUCCESS
+        }
     }
 }
 
@@ -153,6 +158,8 @@ enum Command {
         out_dir: Option<PathBuf>,
     },
     TypesHelp,
+    Lsp,
+    LspHelp,
     Help,
     Version,
 }
@@ -381,6 +388,24 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
                 }
                 return parse_types_args(&rest[1..]);
             }
+            "lsp" => {
+                if allow_remote != AllowRemote::Unspecified
+                    || config != ConfigChoice::Auto
+                    || !node_compat
+                {
+                    return Err(
+                        "`lsp` does not accept `--allow-remote`, `--no-allow-remote`, `--no-node-compat`, `--config`, or `--no-config`"
+                            .to_string(),
+                    );
+                }
+                if npm != NpmFlags::default() {
+                    return Err(
+                        "`lsp` does not accept `--no-npm`, `--frozen-lockfile`, or `--offline`"
+                            .to_string(),
+                    );
+                }
+                return parse_lsp_args(&rest[1..]);
+            }
             _ => {}
         }
     }
@@ -591,6 +616,33 @@ fn parse_types_args(args: &[OsString]) -> Result<Command, String> {
         profile: profile.unwrap_or(Profile::V8),
         out_dir,
     })
+}
+
+/// Parses `vjs lsp [--stdio]`.
+fn parse_lsp_args(args: &[OsString]) -> Result<Command, String> {
+    if args.len() == 1 && matches!(args[0].to_str(), Some("-h" | "--help")) {
+        return Ok(Command::LspHelp);
+    }
+
+    let mut stdio_seen = false;
+    for arg in args {
+        let Some(value) = arg.to_str() else {
+            return Err("`lsp` options must be valid UTF-8".to_string());
+        };
+        if value == "--stdio" {
+            if stdio_seen {
+                return Err("`--stdio` cannot be specified more than once".to_string());
+            }
+            stdio_seen = true;
+            continue;
+        }
+        if value.starts_with('-') {
+            return Err(format!("unknown option `{value}`"));
+        }
+        return Err(format!("unexpected argument `{value}`"));
+    }
+
+    Ok(Command::Lsp)
 }
 
 fn parse_profile(value: &str) -> Result<Profile, String> {
@@ -1047,6 +1099,34 @@ fn run_types(prog_name: &str, profile: Profile, out_dir: Option<&Path>) -> ExitC
     }
 }
 
+fn run_lsp(prog_name: &str) -> ExitCode {
+    match vaeljs_lsp::run_stdio() {
+        Ok(outcome) if outcome.clean_exit => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::from(EXIT_RUNTIME_FAILURE),
+        Err(error) => {
+            eprintln!("{prog_name}: lsp error: {error}");
+            ExitCode::from(EXIT_RUNTIME_FAILURE)
+        }
+    }
+}
+
+fn lsp_help(prog_name: &str) -> String {
+    format!(
+        "\
+vaeljs {}
+Start the Language Server Protocol (LSP) server over standard I/O.
+
+Usage:
+  {prog_name} lsp [options]
+
+Options:
+  --stdio      communicate over stdin/stdout (default)
+  -h, --help   show this help
+",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 fn types_help(prog_name: &str) -> String {
     format!(
         "\
@@ -1122,6 +1202,7 @@ Usage:
   {prog_name} --allow-remote test <file-or-glob>...
   {prog_name} types [--profile <v8|lite>] [--out-dir <dir>]
                                   emit TypeScript declarations (.d.ts)
+  {prog_name} lsp [--stdio]             start the Language Server Protocol server
 
 Options:
 {npm_options}
@@ -1570,6 +1651,33 @@ mod tests {
             parse_args(args(&["--allow-remote", "types"])),
             Err(
                 "`types` does not accept `--allow-remote`, `--no-allow-remote`, `--no-node-compat`, `--config`, or `--no-config`"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn lsp_command_parses_stdio_help_and_rejects_unknown_flags() {
+        assert_eq!(parse_args(args(&["lsp"])), Ok(Command::Lsp));
+        assert_eq!(parse_args(args(&["lsp", "--stdio"])), Ok(Command::Lsp));
+        assert_eq!(parse_args(args(&["lsp", "--help"])), Ok(Command::LspHelp));
+        assert_eq!(parse_args(args(&["lsp", "-h"])), Ok(Command::LspHelp));
+        assert_eq!(
+            parse_args(args(&["lsp", "--unknown"])),
+            Err("unknown option `--unknown`".to_string())
+        );
+        assert_eq!(
+            parse_args(args(&["lsp", "--stdio", "--stdio"])),
+            Err("`--stdio` cannot be specified more than once".to_string())
+        );
+        assert_eq!(
+            parse_args(args(&["lsp", "extra"])),
+            Err("unexpected argument `extra`".to_string())
+        );
+        assert_eq!(
+            parse_args(args(&["--allow-remote", "lsp"])),
+            Err(
+                "`lsp` does not accept `--allow-remote`, `--no-allow-remote`, `--no-node-compat`, `--config`, or `--no-config`"
                     .to_string()
             )
         );

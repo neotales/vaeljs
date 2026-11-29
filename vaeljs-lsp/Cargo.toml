@@ -1,0 +1,24 @@
+[package]
+name = "vaeljs-lsp"
+description = "Engine-neutral Language Server Protocol (LSP) server for VaelJS JavaScript and TypeScript modules"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+deno_ast.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+vaeljs-dts.workspace = true
+vaeljs-manifest.workspace = true
+vaeljs-module-policy = { version = "0.0.0-alpha.1", path = "../vaeljs-module-policy" }
+vaeljs-node-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

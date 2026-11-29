@@ -4920,6 +4920,7 @@ dependencies = [
  "url",
  "vaeljs-core",
  "vaeljs-dts",
+ "vaeljs-lsp",
  "vaeljs-manifest",
  "vaeljs-module-policy",
  "vaeljs-npm",
@@ -5118,6 +5119,22 @@ dependencies = [
  "vaeljs-remote",
  "vaeljs-ssh-core",
  "vaeljs-template-core",
+]
+
+[[package]]
+name = "vaeljs-lsp"
+version = "0.0.0-alpha.1"
+dependencies = [
+ "deno_ast",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "url",
+ "vaeljs-dts",
+ "vaeljs-manifest",
+ "vaeljs-module-policy",
+ "vaeljs-node-core",
 ]
 
 [[package]]
