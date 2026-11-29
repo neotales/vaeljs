@@ -78,11 +78,18 @@ pub(super) fn write_stdout_text(sink: Option<&StdoutSink>, text: &str) {
 /// Returns whether stdout is an interactive terminal (`false` when redirected
 /// to a custom sink unless overridden via [`RuntimeOptions::with_force_tty`]).
 #[cfg(feature = "vael-ansi")]
-pub(super) fn is_stdout_tty(sink: Option<&StdoutSink>, force_tty: Option<bool>) -> bool {
+pub(super) fn is_stdout_tty(
+    sink: Option<&StdoutSink>,
+    force_tty: Option<bool>,
+    in_virtual_fs: bool,
+) -> bool {
     use std::io::IsTerminal as _;
 
     if let Some(forced) = force_tty {
         return forced;
+    }
+    if in_virtual_fs {
+        return false;
     }
     sink.is_none() && std::io::stdout().is_terminal()
 }
@@ -1063,6 +1070,11 @@ impl Runtime {
             }
             None => None,
         };
+        #[cfg(feature = "virtual-fs")]
+        let in_virtual_fs = virtual_fs.is_some();
+        #[cfg(not(feature = "virtual-fs"))]
+        let in_virtual_fs = false;
+        let node_compat = node_compat && !in_virtual_fs;
         #[cfg(feature = "npm")]
         let npm = {
             let remote_client = remote.as_ref().map(|state| state.client().clone());

@@ -562,11 +562,13 @@ impl Resolver for FileResolver {
             if path == "fs" {
                 return Ok(crate::virtual_fs::SPECIFIER.to_owned());
             }
-            if path == "fs/acl" {
+            if matches!(path, "archive" | "exec" | "fetch" | "fs/acl" | "ssh") {
                 return Err(Error::new_resolving_message(
                     display_referrer(base),
                     display_specifier(name),
-                    "the requested `vael:fs/acl` module is not available in virtual-fs mode",
+                    format!(
+                        "the requested `vael:{path}` module is not available in virtual-fs mode"
+                    ),
                 ));
             }
         }
@@ -1033,6 +1035,18 @@ impl Loader for FileLoader {
             && let Some(canonical) = crate::node_compat::resolve_specifier(name)
         {
             return crate::node_compat::declare_module(ctx, canonical);
+        }
+        #[cfg(feature = "virtual-fs")]
+        if self.virtual_fs.is_some()
+            && matches!(
+                name,
+                "vael:archive" | "vael:exec" | "vael:fetch" | "vael:fs/acl" | "vael:ssh"
+            )
+        {
+            return Err(Error::new_loading_message(
+                display_specifier(name),
+                format!("the requested `{name}` module is not available in virtual-fs mode"),
+            ));
         }
         #[cfg(feature = "vael-archive")]
         if name == crate::archive::SPECIFIER {

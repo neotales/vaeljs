@@ -243,9 +243,13 @@ pub(super) fn install<'js>(
     #[cfg(not(feature = "virtual-fs"))]
     let in_virtual_fs = false;
     #[cfg(feature = "vael-ansi")]
-    let ansi: Option<Object<'js>> = Some(build_ansi(ctx, stdout, force_tty)?);
+    let ansi: Option<Object<'js>> = Some(build_ansi(ctx, stdout, force_tty, in_virtual_fs)?);
     #[cfg(feature = "vael-archive")]
-    let archive: Option<Object<'js>> = Some(super::archive::object(ctx)?);
+    let archive: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::archive::object(ctx)?)
+    } else {
+        None
+    };
     #[cfg(feature = "vael-assert")]
     let assert: Option<Value<'js>> = Some(build_assert(ctx)?);
     #[cfg(feature = "vael-chars")]
@@ -281,9 +285,17 @@ pub(super) fn install<'js>(
     #[cfg(feature = "vael-exec")]
     let exec_locks = Rc::new(RefCell::new(crate::exec::ExecLockTable::new()));
     #[cfg(feature = "vael-exec")]
-    let exec: Option<Object<'js>> = Some(super::exec::object(ctx, &exec_locks)?);
+    let exec: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::exec::object(ctx, &exec_locks)?)
+    } else {
+        None
+    };
     #[cfg(feature = "vael-fetch")]
-    let fetch: Option<Object<'js>> = Some(super::fetch::object(ctx)?);
+    let fetch: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::fetch::object(ctx)?)
+    } else {
+        None
+    };
     #[cfg(feature = "vael-fmt")]
     let fmt_objects = build_fmt(ctx, stdout)?;
     #[cfg(feature = "vael-fs")]
@@ -333,7 +345,11 @@ pub(super) fn install<'js>(
         Some(build_slices(ctx, chars_obj)?)
     };
     #[cfg(feature = "vael-ssh")]
-    let ssh: Option<Object<'js>> = Some(super::ssh::object(ctx)?);
+    let ssh: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::ssh::object(ctx)?)
+    } else {
+        None
+    };
     #[cfg(feature = "vael-strings")]
     let strings: Option<Object<'js>> = Some(super::strings::object(ctx)?);
     #[cfg(feature = "vael-strings")]
@@ -677,6 +693,7 @@ fn build_ansi<'js>(
     ctx: &Ctx<'js>,
     stdout: Option<&crate::runtime::StdoutSink>,
     force_tty: Option<bool>,
+    in_virtual_fs: bool,
 ) -> Result<Object<'js>> {
     let factory: Function<'js> = ctx.eval(vaeljs_builtins::ansi::INSTALLER_SOURCE)?;
     let host = Object::new(ctx.clone())?;
@@ -685,7 +702,7 @@ fn build_ansi<'js>(
     host.set(
         "isStdoutTty",
         Function::new(ctx.clone(), move || -> bool {
-            crate::runtime::is_stdout_tty(tty_sink.as_ref(), force_tty)
+            crate::runtime::is_stdout_tty(tty_sink.as_ref(), force_tty, in_virtual_fs)
         })?,
     )?;
     factory.call((host,))

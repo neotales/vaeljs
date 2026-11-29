@@ -223,13 +223,86 @@ test("fails", () => assert(false, "expected failure"));
   assert.equal(deepTsRes.ok, false);
   assert.ok(deepTsRes.error && /nesting depth/i.test(deepTsRes.error), deepTsRes.error);
 
+  const regexDesyncRes = run({
+    entry: "/regex-desync.ts",
+    files: {
+      "/regex-desync.ts": `const r = /'("((((</;\n${"(".repeat(200)}1${")".repeat(200)};`,
+    },
+  });
+  assert.equal(regexDesyncRes.ok, false);
+  assert.ok(regexDesyncRes.error && /nesting depth/i.test(regexDesyncRes.error), regexDesyncRes.error);
+
+  const validRegexRes = run({
+    entry: "/valid-regex.ts",
+    files: {
+      "/valid-regex.ts": `const r: RegExp = /['"([]/;\nconsole.log(r instanceof RegExp);`,
+    },
+  });
+  assert.equal(validRegexRes.ok, true, validRegexRes.error);
+  assert.equal(validRegexRes.stdout, "true\n");
+
+  const genericRes = run({
+    entry: "/generics.ts",
+    files: { "/generics.ts": `type T = ${"Box<".repeat(100)}number${">".repeat(100)};` },
+  });
+  assert.equal(genericRes.ok, false);
+  assert.ok(genericRes.error && /angle-bracket/i.test(genericRes.error), genericRes.error);
+
+  const unaryRes = run({
+    entry: "/unary.ts",
+    files: { "/unary.ts": `const x = ${"!".repeat(100)}1;` },
+  });
+  assert.equal(unaryRes.ok, false);
+  assert.ok(unaryRes.error && /unary operator/i.test(unaryRes.error), unaryRes.error);
+
+  const ifRes = run({
+    entry: "/if-chain.ts",
+    files: { "/if-chain.ts": `${"if (1) ".repeat(100)}console.log(1);` },
+  });
+  assert.equal(ifRes.ok, false);
+  assert.ok(ifRes.error && /control-flow/i.test(ifRes.error), ifRes.error);
+
+  const arrowRes = run({
+    entry: "/arrow-chain.ts",
+    files: { "/arrow-chain.ts": `const f = ${"a => ".repeat(200)}1;` },
+  });
+  assert.equal(arrowRes.ok, false);
+  assert.ok(arrowRes.error && /chained operator/i.test(arrowRes.error), arrowRes.error);
+
+  const tplDosRes = run({
+    entry: "/tpl-dos.js",
+    files: {
+      "/tpl-dos.js": `
+import { render } from "vael:template";
+import assert from "vael:assert";
+for (const src of [
+  "{{ " + "(".repeat(2000) + "1" + ")".repeat(2000) + " }}",
+  "{{ until 10001 }}",
+  '{{ $s := "aaaa" }}{{ $s1 := replace "a" $s $s }}{{ $s2 := replace "a" $s1 $s1 }}{{ $s3 := replace "a" $s2 $s2 }}{{ $s4 := replace "a" $s3 $s3 }}{{ $s5 := replace "a" $s4 $s4 }}{{ $s6 := replace "a" $s5 $s5 }}{{ $s7 := replace "a" $s6 $s6 }}{{ $s8 := replace "a" $s7 $s7 }}{{ $s9 := replace "a" $s8 $s8 }}{{ $s10 := replace "a" $s9 $s9 }}{{ $s11 := replace "a" $s10 $s10 }}{{ $s12 := replace "a" $s11 $s11 }}{{ $s13 := replace "a" $s12 $s12 }}{{ $s14 := replace "a" $s13 $s13 }}{{ $s14 }}',
+]) {
+  let threw = false;
+  try { render(src, {}); } catch (_) { threw = true; }
+  assert(threw, "template attack must throw cleanly");
+}
+let dataThrew = false;
+try { render("{{ len .items }}", { items: new Array(2000).fill("a".repeat(1024)) }); } catch (e) {
+  dataThrew = e.code === "INVALID_DATA";
+}
+assert(dataThrew, "template data amplification must throw INVALID_DATA");
+console.log("tpl-dos-blocked");
+`,
+    },
+  });
+  assert.equal(tplDosRes.ok, true, tplDosRes.error);
+  assert.equal(tplDosRes.stdout, "tpl-dos-blocked\n");
+
   const recovery = run({
     entry: "/ok.ts",
     files: { "/ok.ts": `const msg: string = "wasm-recovered"; console.log(msg);` },
   });
   assert.equal(recovery.ok, true, recovery.error);
   assert.equal(recovery.stdout, "wasm-recovered\n");
-  console.log("8. adversarial DoS + deep TS nesting + Wasm recovery ok");
+  console.log("8. adversarial DoS + SWC lexer TS guards + template DoS + Wasm recovery ok");
 }
 
 console.log("ALL 8 REAL WASM SMOKE CHECKS PASSED");

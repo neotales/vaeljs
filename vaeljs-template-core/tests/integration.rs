@@ -1639,3 +1639,75 @@ fn html_escape_hardening_handles_consecutive_comments_decimal_dot_noscript_asi_a
         "<script>var x = \u{00e9}return / 2 + \"\\u0022;alert(1);\\u002f\\u002f\";</script>"
     );
 }
+
+#[test]
+fn rejects_deep_action_parens_and_sprig_amplification_dos() {
+    let opts = TemplateOptions::default();
+
+    // Deeply nested parenthesized expressions inside an action must fail cleanly
+    // with LimitExceeded instead of exhausting the parser call stack.
+    let deep_parens = format!("{{{{ {}1{} }}}}", "(".repeat(2_000), ")".repeat(2_000));
+    let err = render(&deep_parens, &json!({}), &opts).unwrap_err();
+    assert!(
+        matches!(err, TemplateError::LimitExceeded(_)),
+        "expected LimitExceeded for deep parenthesized expression, got {err:?}"
+    );
+
+    // Quoted parens inside strings/raw/char literals do not count toward paren depth.
+    let quoted_parens = format!(
+        "{{{{ \"{}\" }}}}",
+        "(".repeat(opts.max_nesting_depth.saturating_add(20))
+    );
+    assert!(render(&quoted_parens, &json!({}), &opts).is_ok());
+
+    // Bounded `repeat`: huge byte output and huge empty-string repeat count both fail cleanly.
+    let small_opts = TemplateOptions {
+        max_output_length: 256,
+        max_iterations: 64,
+        ..TemplateOptions::default()
+    };
+    assert!(render("{{ repeat 300 \"x\" }}", &json!({}), &small_opts).is_err());
+    assert!(render("{{ repeat 100 \"\" }}", &json!({}), &small_opts).is_err());
+    assert_eq!(
+        render("{{ repeat 3 \"ab\" }}", &json!({}), &small_opts).unwrap(),
+        "ababab"
+    );
+
+    // Bounded `until`, `untilStep`, and `seq`.
+    assert!(render("{{ until 65 }}", &json!({}), &small_opts).is_err());
+    assert!(render("{{ until -65 }}", &json!({}), &small_opts).is_err());
+    assert!(render("{{ untilStep 0 130 2 }}", &json!({}), &small_opts).is_err());
+    assert!(render("{{ seq 1 65 }}", &json!({}), &small_opts).is_err());
+    assert_eq!(
+        render("{{ seq 1 2 5 }}", &json!({}), &small_opts).unwrap(),
+        "1 3 5"
+    );
+
+    // Also enforce the 10_000 hard cap even if max_iterations is raised higher.
+    let high_iter_opts = TemplateOptions {
+        max_iterations: 50_000,
+        ..TemplateOptions::default()
+    };
+    assert!(render("{{ until 10001 }}", &json!({}), &high_iter_opts).is_err());
+
+    // Exponential intermediate expansion via `replace` variable declarations must abort early.
+    let mut bomb = String::from("{{ $s0 := \"aaaa\" }}");
+    for i in 0..16 {
+        use std::fmt::Write as _;
+        let _ = write!(bomb, "{{{{ $s{} := replace \"a\" $s{i} $s{i} }}}}", i + 1);
+    }
+    bomb.push_str("{{ $s16 }}");
+    let err = render(&bomb, &json!({}), &small_opts).unwrap_err();
+    assert!(
+        matches!(err, TemplateError::Render(_)),
+        "expected Render limit error for exponential replace amplification, got {err:?}"
+    );
+    assert_eq!(
+        render("{{ replace \"a\" \"-\" \"aba\" }}", &json!({}), &small_opts).unwrap(),
+        "-b-"
+    );
+    assert_eq!(
+        render("{{ replace \"\" \"-\" \"ab\" }}", &json!({}), &small_opts).unwrap(),
+        "-a-b-"
+    );
+}

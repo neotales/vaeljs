@@ -32,6 +32,8 @@ const EXPORTS: &[&str] = &["render", "compile", "createTemplateSet", "escapeHtml
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 const MAX_DATA_DEPTH: usize = 128;
 const MAX_DATA_NODES: usize = 100_000;
+const MAX_DATA_BYTES_DEFAULT: usize = 4 * 1024 * 1024;
+const MAX_DATA_BYTES_SANDBOXED: usize = 1024 * 1024;
 
 struct TemplateBrand(CompiledTemplate);
 
@@ -464,17 +466,56 @@ fn js_data_to_json<'js>(ctx: &Ctx<'js>, value: Option<&Value<'js>>) -> Result<se
             TemplateError::InvalidData("template data must be a JSON object".to_owned()),
         ));
     }
+    let max_data_bytes = if is_sandboxed(ctx) {
+        MAX_DATA_BYTES_SANDBOXED
+    } else {
+        MAX_DATA_BYTES_DEFAULT
+    };
     let mut nodes = 0usize;
+    let mut bytes = 0usize;
     let mut ancestors = Vec::new();
-    js_value_to_json(ctx, value, obj_class_id, 0, &mut nodes, &mut ancestors)
+    js_value_to_json(
+        ctx,
+        value,
+        obj_class_id,
+        0,
+        &mut nodes,
+        &mut bytes,
+        max_data_bytes,
+        &mut ancestors,
+    )
 }
 
+fn consume_data_bytes(
+    ctx: &Ctx<'_>,
+    bytes: &mut usize,
+    add: usize,
+    max_data_bytes: usize,
+) -> Result<()> {
+    let Some(next) = bytes
+        .checked_add(add)
+        .filter(|total| *total <= max_data_bytes)
+    else {
+        return Err(throw_template_error(
+            ctx,
+            TemplateError::InvalidData(format!(
+                "template data cumulative string bytes exceed maximum {max_data_bytes}"
+            )),
+        ));
+    };
+    *bytes = next;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn js_value_to_json<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
     obj_class_id: qjs::JSClassID,
     depth: usize,
     nodes: &mut usize,
+    bytes: &mut usize,
+    max_data_bytes: usize,
     ancestors: &mut Vec<Value<'js>>,
 ) -> Result<serde_json::Value> {
     if depth > MAX_DATA_DEPTH {
@@ -539,6 +580,7 @@ fn js_value_to_json<'js>(
             "template data string expected",
             TemplateError::InvalidData,
         )?;
+        consume_data_bytes(ctx, bytes, text.len(), max_data_bytes)?;
         return Ok(serde_json::Value::String(text));
     }
     if value.is_undefined() || value.is_symbol() || value.is_big_int() || value.is_proxy() {
@@ -647,8 +689,16 @@ fn js_value_to_json<'js>(
                 *nodes += 1;
                 out.push(serde_json::Value::Null);
             } else {
-                let converted =
-                    js_value_to_json(ctx, &elem, obj_class_id, depth + 1, nodes, ancestors)?;
+                let converted = js_value_to_json(
+                    ctx,
+                    &elem,
+                    obj_class_id,
+                    depth + 1,
+                    nodes,
+                    bytes,
+                    max_data_bytes,
+                    ancestors,
+                )?;
                 out.push(converted);
             }
         }
@@ -738,8 +788,19 @@ fn js_value_to_json<'js>(
             .inspect_err(|_| {
                 ancestors.pop();
             })?;
-            let converted =
-                js_value_to_json(ctx, &field_val, obj_class_id, depth + 1, nodes, ancestors)?;
+            consume_data_bytes(ctx, bytes, key.len(), max_data_bytes).inspect_err(|_| {
+                ancestors.pop();
+            })?;
+            let converted = js_value_to_json(
+                ctx,
+                &field_val,
+                obj_class_id,
+                depth + 1,
+                nodes,
+                bytes,
+                max_data_bytes,
+                ancestors,
+            )?;
             map.insert(key, converted);
         }
         ancestors.pop();

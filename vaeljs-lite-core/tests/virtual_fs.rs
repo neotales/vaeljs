@@ -323,3 +323,125 @@ assert(rangeErr);
         .run_virtual_file("/main.js")
         .expect("run_virtual_file");
 }
+
+#[cfg(all(
+    feature = "virtual-fs",
+    feature = "vael-template",
+    feature = "vael-assert"
+))]
+#[test]
+fn virtual_fs_enforces_template_data_byte_budget() {
+    use std::collections::BTreeMap;
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "/main.js".to_owned(),
+        br#"
+import { render } from "vael:template";
+import assert from "vael:assert";
+
+assert(render("{{ len .items }}", { items: new Array(10).fill("abc") }) === "10");
+
+// Exceeding the 1 MiB sandboxed data budget via repeated references or huge keys
+// must fail cleanly with INVALID_DATA.
+const bigChunk = "a".repeat(1024);
+let arrErr = "";
+try {
+    render("{{ len .items }}", { items: new Array(2000).fill(bigChunk) });
+} catch (err) {
+    arrErr = err.code;
+}
+assert(arrErr === "INVALID_DATA", `expected INVALID_DATA, got ${arrErr}`);
+
+let keyErr = "";
+try {
+    const obj = {};
+    for (let i = 0; i < 1200; i++) {
+        obj[`k_${i}_` + "x".repeat(1000)] = 1;
+    }
+    render("{{ .missing }}", obj);
+} catch (err) {
+    keyErr = err.code;
+}
+assert(keyErr === "INVALID_DATA", `expected key INVALID_DATA, got ${keyErr}`);
+"#
+        .to_vec(),
+    );
+
+    let mut runtime =
+        Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files)).expect("runtime");
+    runtime
+        .run_virtual_file("/main.js")
+        .expect("run_virtual_file");
+}
+
+#[cfg(all(feature = "virtual-fs", feature = "vael-assert"))]
+#[test]
+fn virtual_fs_dynamically_blocks_all_host_io_and_node_compat_modules() {
+    use std::collections::BTreeMap;
+
+    let mut files = BTreeMap::new();
+    files.insert("/probe.txt".to_owned(), b"vfs-only".to_vec());
+    files.insert(
+        "/main.js".to_owned(),
+        br#"
+import assert from "vael:assert";
+
+const builtins = Vael.getBuiltInModulesList();
+assert(builtins.includes("vael:fs"), "expected virtual vael:fs in builtins list");
+for (const forbidden of [
+    "vael:archive",
+    "vael:exec",
+    "vael:fetch",
+    "vael:fs/acl",
+    "vael:ssh",
+]) {
+    assert(!builtins.includes(forbidden), `${forbidden} must be omitted from builtins list`);
+    assert(
+        Vael.getBuiltInModule(forbidden) === undefined,
+        `Vael.getBuiltInModule(${forbidden}) must return undefined in virtual-fs mode`,
+    );
+}
+
+const vfs = Vael.getBuiltInModule("vael:fs");
+assert(vfs && vfs.readTextFile("/probe.txt") === "vfs-only");
+assert(typeof process === "undefined", "node:process global must stay disabled in virtual-fs mode");
+
+const ansi = Vael.getBuiltInModule("vael:ansi");
+if (ansi) {
+    assert(ansi.isColorEnabled() === false, "stdout TTY detection must stay false in virtual-fs mode when unforced");
+}
+
+for (const spec of [
+    "vael:archive",
+    "vael:exec",
+    "vael:fetch",
+    "vael:fs/acl",
+    "vael:ssh",
+    "VAEL:ssh",
+    "node:fs",
+    "node:process",
+    "node:child_process",
+]) {
+    let failed = false;
+    try {
+        await import(spec);
+    } catch (_err) {
+        failed = true;
+    }
+    assert(failed, `expected dynamic import(${spec}) to be rejected in virtual-fs mode`);
+}
+"#
+        .to_vec(),
+    );
+
+    let mut runtime = Runtime::with_options(
+        RuntimeOptions::new()
+            .with_node_compat(true)
+            .with_virtual_fs(files),
+    )
+    .expect("runtime");
+    runtime
+        .run_virtual_file("/main.js")
+        .expect("run_virtual_file");
+}

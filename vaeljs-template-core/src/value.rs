@@ -170,19 +170,235 @@ fn sprig_to_gotmpl_value(value: SprigValue) -> GotmplValue {
     }
 }
 
+/// Coerces a template value to `i64` matching `neotales_sprig`'s integer coercion
+/// rules so sequence and repeat pre-checks cannot diverge from helper execution.
+#[allow(clippy::cast_possible_truncation)]
+fn value_as_i64(value: &GotmplValue) -> Option<i64> {
+    match value {
+        GotmplValue::Number(n) | GotmplValue::Float(n) => Some(*n as i64),
+        GotmplValue::Bool(b) => Some(i64::from(*b)),
+        GotmplValue::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// Executes `replace` directly in Rust while checking the cumulative output
+/// byte count before each appended slice so exponential string growth stops
+/// cleanly at `max_output_length`.
+fn bounded_replace(
+    arguments: &[GotmplValue],
+    max_output_length: usize,
+) -> Result<GotmplValue, GotmplError> {
+    let from = arguments[0].render();
+    let to = arguments[1].render();
+    let value = arguments[2].render();
+    let mut out = String::new();
+    let mut last = 0usize;
+    for (idx, matched) in value.match_indices(&from) {
+        let chunk = &value[last..idx];
+        if out
+            .len()
+            .saturating_add(chunk.len())
+            .saturating_add(to.len())
+            > max_output_length
+        {
+            return Err(GotmplError::from(format!(
+                "template helper \"replace\" output exceeds max_output_length ({max_output_length})"
+            )));
+        }
+        out.push_str(chunk);
+        out.push_str(&to);
+        last = idx + matched.len();
+    }
+    let tail = &value[last..];
+    if out.len().saturating_add(tail.len()) > max_output_length {
+        return Err(GotmplError::from(format!(
+            "template helper \"replace\" output exceeds max_output_length ({max_output_length})"
+        )));
+    }
+    out.push_str(tail);
+    Ok(GotmplValue::String(out))
+}
+
+/// Validates Sprig helper return values against configured output and iteration
+/// ceilings before they re-enter template evaluation.
+fn check_sprig_output(
+    name: &str,
+    value: &GotmplValue,
+    max_output_length: usize,
+    max_iterations: usize,
+) -> Result<(), GotmplError> {
+    match value {
+        GotmplValue::String(s) => {
+            if s.len() > max_output_length {
+                return Err(GotmplError::from(format!(
+                    "template helper \"{name}\" output exceeds max_output_length ({max_output_length})"
+                )));
+            }
+        }
+        GotmplValue::List(items) => {
+            if items.len() > max_iterations {
+                return Err(GotmplError::from(format!(
+                    "template helper \"{name}\" list length exceeds max_iterations ({max_iterations})"
+                )));
+            }
+            for item in items {
+                check_sprig_output(name, item, max_output_length, max_iterations)?;
+            }
+        }
+        GotmplValue::Map(entries) => {
+            for (k, v) in entries {
+                if k.len() > max_output_length {
+                    return Err(GotmplError::from(format!(
+                        "template helper \"{name}\" map key exceeds max_output_length ({max_output_length})"
+                    )));
+                }
+                check_sprig_output(name, v, max_output_length, max_iterations)?;
+            }
+        }
+        GotmplValue::Object { display, members } => {
+            if display.len() > max_output_length {
+                return Err(GotmplError::from(format!(
+                    "template helper \"{name}\" output exceeds max_output_length ({max_output_length})"
+                )));
+            }
+            for (k, v) in members {
+                if k.len() > max_output_length {
+                    return Err(GotmplError::from(format!(
+                        "template helper \"{name}\" object key exceeds max_output_length ({max_output_length})"
+                    )));
+                }
+                check_sprig_output(name, v, max_output_length, max_iterations)?;
+            }
+        }
+        GotmplValue::Method { receiver, .. } => {
+            check_sprig_output(name, receiver, max_output_length, max_iterations)?;
+        }
+        GotmplValue::Bool(_)
+        | GotmplValue::Number(_)
+        | GotmplValue::Float(_)
+        | GotmplValue::Null => {}
+    }
+    Ok(())
+}
+
+/// Dispatches a Sprig helper with pre- and post-execution resource bounds
+/// enforcing `max_output_length` and `max_iterations`.
+fn sprig_call_bounded(
+    name: &str,
+    arguments: &[GotmplValue],
+    max_output_length: usize,
+    max_iterations: usize,
+) -> Result<GotmplValue, GotmplError> {
+    let seq_limit = max_iterations.min(10_000);
+    match name {
+        "repeat" if arguments.len() == 2 => {
+            if let Some(count) = value_as_i64(&arguments[0])
+                && count > 0
+            {
+                let count_u = usize::try_from(count).unwrap_or(usize::MAX);
+                let elem_len = arguments[1].render().len();
+                let exceeds = if elem_len > 0 {
+                    count_u
+                        .checked_mul(elem_len)
+                        .is_none_or(|total| total > max_output_length)
+                } else {
+                    count_u > max_iterations
+                };
+                if exceeds {
+                    return Err(GotmplError::from(format!(
+                        "template helper \"repeat\" output exceeds max_output_length ({max_output_length})"
+                    )));
+                }
+            }
+        }
+        "until" if arguments.len() == 1 => {
+            if let Some(stop) = value_as_i64(&arguments[0])
+                && stop.unsigned_abs() > seq_limit as u64
+            {
+                return Err(GotmplError::from(format!(
+                    "template helper \"until\" length exceeds limit ({seq_limit})"
+                )));
+            }
+        }
+        "untilStep" if arguments.len() == 3 => {
+            if let (Some(start), Some(stop), Some(stride)) = (
+                value_as_i64(&arguments[0]),
+                value_as_i64(&arguments[1]),
+                value_as_i64(&arguments[2]),
+            ) && stride != 0
+                && ((stride > 0 && start < stop) || (stride < 0 && start > stop))
+            {
+                let diff = (i128::from(stop) - i128::from(start)).abs();
+                let step = i128::from(stride).abs();
+                let count = ((diff - 1) / step) + 1;
+                if count > i128::from(seq_limit as u64) {
+                    return Err(GotmplError::from(format!(
+                        "template helper \"untilStep\" length exceeds limit ({seq_limit})"
+                    )));
+                }
+            }
+        }
+        "seq" if (1..=3).contains(&arguments.len()) => {
+            let parsed = match arguments.len() {
+                1 => value_as_i64(&arguments[0]).map(|end| {
+                    let step = if 1 <= end { 1 } else { -1 };
+                    (1i64, step, end)
+                }),
+                2 => value_as_i64(&arguments[0]).and_then(|start| {
+                    value_as_i64(&arguments[1]).map(|end| {
+                        let step = if start <= end { 1 } else { -1 };
+                        (start, step, end)
+                    })
+                }),
+                _ => value_as_i64(&arguments[0]).and_then(|start| {
+                    value_as_i64(&arguments[1])
+                        .and_then(|step| value_as_i64(&arguments[2]).map(|end| (start, step, end)))
+                }),
+            };
+            if let Some((start, step, end)) = parsed
+                && step != 0
+                && ((step > 0 && start <= end) || (step < 0 && start >= end))
+            {
+                let diff = (i128::from(end) - i128::from(start)).abs();
+                let step_abs = i128::from(step).abs();
+                let count = (diff / step_abs) + 1;
+                if count > i128::from(seq_limit as u64) {
+                    return Err(GotmplError::from(format!(
+                        "template helper \"seq\" length exceeds limit ({seq_limit})"
+                    )));
+                }
+            }
+        }
+        "replace" if arguments.len() == 3 => {
+            return bounded_replace(arguments, max_output_length);
+        }
+        _ => {}
+    }
+
+    let result = sprig_call(name, arguments)?;
+    check_sprig_output(name, &result, max_output_length, max_iterations)?;
+    Ok(result)
+}
+
 /// Builds the [`FuncMap`] corresponding to `options`.
 pub(crate) fn build_func_map(options: &TemplateOptions) -> FuncMap {
     let mut functions = FuncMap::new();
+    let max_output_length = options.max_output_length;
+    let max_iterations = options.max_iterations;
+    let bounded_call = move |name: &str, arguments: &[GotmplValue]| {
+        sprig_call_bounded(name, arguments, max_output_length, max_iterations)
+    };
     if options.sprig {
         if options.hermetic {
             let names = neotales_sprig::hermetic_names();
             functions
-                .register_group("sprig-hermetic", &names, sprig_call)
+                .register_group("sprig-hermetic", &names, bounded_call)
                 .expect("group name is non-empty");
         } else {
             let names = neotales_sprig::helper_names();
             functions
-                .register_group("sprig", &names, sprig_call)
+                .register_group("sprig", &names, bounded_call)
                 .expect("group name is non-empty");
         }
     }

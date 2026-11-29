@@ -160,6 +160,27 @@ fn reject_file_target_syntax(raw: &str) -> std::result::Result<(), VfsError> {
     Ok(())
 }
 
+fn validate_vfs_path_bounds(path: &str) -> std::result::Result<(), VfsError> {
+    if path.len() > MAX_VFS_PATH_BYTES {
+        return Err(VfsError::new(
+            VfsErrorCode::InvalidPath,
+            format!("path exceeds maximum length of {MAX_VFS_PATH_BYTES} bytes"),
+        ));
+    }
+    let depth = if path == "/" {
+        0
+    } else {
+        path[1..].split('/').count()
+    };
+    if depth > MAX_VFS_DEPTH {
+        return Err(VfsError::new(
+            VfsErrorCode::InvalidPath,
+            format!("path exceeds maximum depth of {MAX_VFS_DEPTH}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Bounded in-memory POSIX filesystem rooted at `/`.
 #[derive(Clone, Debug)]
 pub(crate) struct VirtualFs {
@@ -196,14 +217,16 @@ impl VirtualFs {
                         "path traversal (`..`) is not allowed",
                     ));
                 }
-                other => segments.push(other),
+                other => {
+                    if segments.len() >= MAX_VFS_DEPTH {
+                        return Err(VfsError::new(
+                            VfsErrorCode::InvalidPath,
+                            format!("path exceeds maximum depth of {MAX_VFS_DEPTH}"),
+                        ));
+                    }
+                    segments.push(other);
+                }
             }
-        }
-        if segments.len() > MAX_VFS_DEPTH {
-            return Err(VfsError::new(
-                VfsErrorCode::InvalidPath,
-                format!("path exceeds maximum depth of {MAX_VFS_DEPTH}"),
-            ));
         }
         let norm = if segments.is_empty() {
             "/".to_owned()
@@ -898,24 +921,24 @@ impl VirtualFs {
             for old_dir in &moved_dirs {
                 let suffix = &old_dir[from_norm.len()..];
                 let dest_dir = format!("{to_norm}{suffix}");
-                if dest_dir.len() > MAX_VFS_PATH_BYTES {
-                    return Err(VfsError::new(
-                        VfsErrorCode::InvalidPath,
-                        format!("path exceeds maximum length of {MAX_VFS_PATH_BYTES} bytes"),
-                    ));
-                }
-                let depth = dest_dir[1..].split('/').count();
-                if depth > MAX_VFS_DEPTH {
-                    return Err(VfsError::new(
-                        VfsErrorCode::InvalidPath,
-                        format!("path exceeds maximum depth of {MAX_VFS_DEPTH}"),
-                    ));
-                }
+                validate_vfs_path_bounds(&dest_dir)?;
                 old_dir_bytes = old_dir_bytes.saturating_add(old_dir.len());
                 if !self.dirs.contains(&dest_dir) {
                     new_dir_bytes = new_dir_bytes.saturating_add(dest_dir.len());
                 }
                 new_dirs.push(dest_dir);
+            }
+            let moved_file_paths: Vec<(String, String)> = self
+                .files
+                .keys()
+                .filter(|k| k.starts_with(&from_prefix))
+                .map(|old_path| {
+                    let suffix = &old_path[from_norm.len()..];
+                    (old_path.clone(), format!("{to_norm}{suffix}"))
+                })
+                .collect();
+            for (_, dest_file) in &moved_file_paths {
+                validate_vfs_path_bounds(dest_file)?;
             }
             let next_total = self
                 .total_bytes
@@ -932,18 +955,10 @@ impl VirtualFs {
                     ),
                 ));
             }
-            let moved_files: Vec<(String, Vec<u8>)> = self
-                .files
-                .keys()
-                .filter(|k| k.starts_with(&from_prefix))
-                .cloned()
-                .collect::<Vec<_>>()
-                .into_iter()
-                .filter_map(|k| self.files.remove(&k).map(|v| (k, v)))
-                .collect();
-            for (old_path, bytes) in moved_files {
-                let suffix = &old_path[from_norm.len()..];
-                self.files.insert(format!("{to_norm}{suffix}"), bytes);
+            for (old_path, dest_file) in moved_file_paths {
+                if let Some(bytes) = self.files.remove(&old_path) {
+                    self.files.insert(dest_file, bytes);
+                }
             }
             for old_dir in moved_dirs {
                 self.dirs.remove(&old_dir);
@@ -1637,5 +1652,65 @@ impl ModuleDef for VirtualFsModule {
             exports.export(*name, value)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{MAX_VFS_DEPTH, MAX_VFS_PATH_BYTES, VirtualFs};
+
+    #[test]
+    fn normalize_path_rejects_excessive_depth_early() {
+        let deep = "/a".repeat(2_000);
+        let err = VirtualFs::normalize_path(&deep).unwrap_err();
+        assert!(err.message.contains("maximum depth"));
+    }
+
+    #[test]
+    fn rename_validates_moved_files_path_length_before_mutating() {
+        let mut initial = BTreeMap::new();
+        let file_name = "f".repeat(100);
+        let old_file = format!("/src/{file_name}");
+        initial.insert(old_file.clone(), b"payload".to_vec());
+        let mut vfs = VirtualFs::new(initial).unwrap();
+
+        let dest_prefix = format!("/{}", "d".repeat(MAX_VFS_PATH_BYTES - 50));
+        assert!(dest_prefix.len() <= MAX_VFS_PATH_BYTES);
+        let err = vfs.rename("/src", &dest_prefix).unwrap_err();
+        assert!(
+            err.message.contains("maximum length"),
+            "got: {}",
+            err.message
+        );
+
+        // Atomicity: original directory and file must remain intact.
+        assert!(vfs.exists("/src").unwrap());
+        assert_eq!(vfs.read_file(&old_file, None).unwrap(), b"payload");
+        assert!(!vfs.exists(&dest_prefix).unwrap());
+    }
+
+    #[test]
+    fn rename_validates_moved_files_depth_before_mutating() {
+        let mut initial = BTreeMap::new();
+        initial.insert("/src/sub/file.txt".to_owned(), b"data".to_vec());
+        let mut vfs = VirtualFs::new(initial).unwrap();
+
+        // Destination directory is within MAX_VFS_DEPTH (MAX_VFS_DEPTH - 1),
+        // while the child directory+file pushes the moved file to MAX_VFS_DEPTH + 1.
+        let deep_dest = "/d".repeat(MAX_VFS_DEPTH - 1);
+        vfs.mkdir(&deep_dest[..deep_dest.rfind('/').unwrap()], true)
+            .unwrap();
+        let err = vfs.rename("/src", &deep_dest).unwrap_err();
+        assert!(
+            err.message.contains("maximum depth"),
+            "got: {}",
+            err.message
+        );
+
+        // Atomicity: original directory and file must remain intact.
+        assert!(vfs.exists("/src/sub").unwrap());
+        assert_eq!(vfs.read_file("/src/sub/file.txt", None).unwrap(), b"data");
     }
 }
