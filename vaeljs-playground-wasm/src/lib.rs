@@ -1,0 +1,544 @@
+//! In-browser WebAssembly runtime entrypoint for the VaelJS playground.
+//!
+//! Exposes [`playground_info`] and [`run_playground`] over `wasm-bindgen` using
+//! `vaeljs-lite-core` with the bounded in-memory `virtual-fs` module and no
+//! host filesystem, process, or network access.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use vaeljs_lite_core::{Runtime, RuntimeOptions};
+use wasm_bindgen::prelude::*;
+
+const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FILES: usize = 128;
+const MAX_STREAM_BYTES: usize = 512 * 1024;
+const MIN_MEMORY_BYTES: usize = 1024 * 1024;
+const DEFAULT_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+const STACK_SIZE_BYTES: usize = 256 * 1024;
+const MIN_INTERRUPT_BUDGET: u64 = 1_000;
+const DEFAULT_INTERRUPT_BUDGET: u64 = 500_000;
+const MAX_INTERRUPT_BUDGET: u64 = 5_000_000;
+
+/// Host microsecond clock symbol imported by `rquickjs` / `vaeljs-lite-core`
+/// on `wasm32-unknown-unknown` to avoid `std::time::SystemTime::now()` traps.
+#[cfg(target_arch = "wasm32")]
+#[unsafe(no_mangle)]
+pub extern "C" fn __rquickjs_host_now_us() -> f64 {
+    js_sys::Date::now() * 1000.0
+}
+
+#[derive(Debug)]
+struct CappedBuffer {
+    cap: usize,
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl CappedBuffer {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            bytes: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    fn into_string(self) -> String {
+        let mut out = String::from_utf8_lossy(&self.bytes).into_owned();
+        if self.truncated {
+            if !out.ends_with('\n') && !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str("[output truncated at 512 KiB]\n");
+        }
+        out
+    }
+}
+
+impl io::Write for CappedBuffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let remaining = self.cap.saturating_sub(self.bytes.len());
+        if remaining == 0 {
+            if !buf.is_empty() {
+                self.truncated = true;
+            }
+            return Ok(buf.len());
+        }
+        let take = buf.len().min(remaining);
+        self.bytes.extend_from_slice(&buf[..take]);
+        if take < buf.len() {
+            self.truncated = true;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum RunMode {
+    #[default]
+    Run,
+    Test,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaygroundRequest {
+    entry: String,
+    files: BTreeMap<String, String>,
+    #[serde(default)]
+    mode: RunMode,
+    #[serde(default = "default_color")]
+    color: bool,
+    memory_limit_bytes: Option<usize>,
+    interrupt_budget: Option<u64>,
+}
+
+const fn default_color() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaygroundTestReport {
+    passed: u32,
+    failed: u32,
+    pending: u32,
+    unhandled: u32,
+    unsettled: u32,
+    total: u32,
+    results: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaygroundResponse {
+    ok: bool,
+    stdout: String,
+    stderr: String,
+    error: Option<String>,
+    test_report: Option<PlaygroundTestReport>,
+    files: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Serialize)]
+struct PlaygroundInfo {
+    engine: &'static str,
+    target: &'static str,
+    modules: Vec<String>,
+}
+
+fn serialize_error_response(message: impl Into<String>) -> String {
+    let resp = PlaygroundResponse {
+        ok: false,
+        stdout: String::new(),
+        stderr: String::new(),
+        error: Some(message.into()),
+        test_report: None,
+        files: BTreeMap::new(),
+    };
+    serde_json::to_string(&resp)
+        .unwrap_or_else(|_| r#"{"ok":false,"stdout":"","stderr":"","error":"serialization failed","testReport":null,"files":{}}"#.to_owned())
+}
+
+fn take_buffer_text(buf: Arc<Mutex<CappedBuffer>>) -> String {
+    match Arc::try_unwrap(buf) {
+        Ok(mutex) => mutex
+            .into_inner()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .into_string(),
+        Err(arc) => {
+            let guard = arc.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut copy = CappedBuffer::new(guard.cap);
+            copy.bytes.clone_from(&guard.bytes);
+            copy.truncated = guard.truncated;
+            copy.into_string()
+        }
+    }
+}
+
+fn snapshot_utf8_files(runtime: &Runtime) -> BTreeMap<String, String> {
+    let Some(snapshot) = runtime.virtual_fs_snapshot() else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for (path, bytes) in snapshot {
+        if let Ok(text) = String::from_utf8(bytes) {
+            out.insert(path, text);
+        }
+    }
+    out
+}
+
+/// Returns JSON metadata describing the playground runtime engine, compilation
+/// target, and registered built-in module specifiers.
+#[wasm_bindgen]
+pub fn playground_info() -> String {
+    let stdout = Arc::new(Mutex::new(CappedBuffer::new(MAX_STREAM_BYTES)));
+    let opts = RuntimeOptions::new()
+        .with_virtual_fs(BTreeMap::new())
+        .with_stdout(Arc::clone(&stdout));
+    let modules: Vec<String> = match Runtime::with_options(opts) {
+        Ok(mut runtime) => {
+            let ran = runtime.run_source(
+                "/__playground_info.js",
+                "console.log(JSON.stringify(Vael.getBuiltInModulesList()));",
+            );
+            drop(runtime);
+            if ran.is_ok() {
+                let text = take_buffer_text(stdout);
+                serde_json::from_str(text.trim()).unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        }
+        Err(_) => Vec::new(),
+    };
+    let info = PlaygroundInfo {
+        engine: "vael-lite",
+        target: if cfg!(target_arch = "wasm32") {
+            "wasm32-unknown-unknown"
+        } else {
+            std::env::consts::ARCH
+        },
+        modules,
+    };
+    serde_json::to_string(&info).unwrap_or_else(|_| {
+        r#"{"engine":"vael-lite","target":"wasm32-unknown-unknown","modules":[]}"#.to_owned()
+    })
+}
+
+/// Executes a bounded TypeScript/JavaScript program or test suite inside an
+/// isolated in-memory virtual filesystem and returns a JSON response payload.
+#[wasm_bindgen]
+pub fn run_playground(request_json: &str) -> String {
+    if request_json.len() > MAX_REQUEST_BYTES {
+        return serialize_error_response(format!(
+            "request exceeds maximum size of {MAX_REQUEST_BYTES} bytes"
+        ));
+    }
+    let req: PlaygroundRequest = match serde_json::from_str(request_json) {
+        Ok(parsed) => parsed,
+        Err(err) => return serialize_error_response(format!("invalid request JSON: {err}")),
+    };
+    if req.files.len() > MAX_FILES {
+        return serialize_error_response(format!(
+            "request exceeds maximum of {MAX_FILES} virtual files"
+        ));
+    }
+
+    let memory_limit = req
+        .memory_limit_bytes
+        .unwrap_or(DEFAULT_MEMORY_BYTES)
+        .clamp(MIN_MEMORY_BYTES, MAX_MEMORY_BYTES);
+    let interrupt_budget = req
+        .interrupt_budget
+        .unwrap_or(DEFAULT_INTERRUPT_BUDGET)
+        .clamp(MIN_INTERRUPT_BUDGET, MAX_INTERRUPT_BUDGET);
+
+    let vfs_files: BTreeMap<String, Vec<u8>> = req
+        .files
+        .into_iter()
+        .map(|(path, content)| (path, content.into_bytes()))
+        .collect();
+
+    let stdout_buf = Arc::new(Mutex::new(CappedBuffer::new(MAX_STREAM_BYTES)));
+    let stderr_buf = Arc::new(Mutex::new(CappedBuffer::new(MAX_STREAM_BYTES)));
+
+    let options = RuntimeOptions::new()
+        .with_stdout(Arc::clone(&stdout_buf))
+        .with_stderr(Arc::clone(&stderr_buf))
+        .with_force_tty(req.color)
+        .with_memory_limit(memory_limit)
+        .with_max_stack_size(STACK_SIZE_BYTES)
+        .with_interrupt_budget(interrupt_budget)
+        .with_virtual_fs(vfs_files);
+
+    let mut runtime = match Runtime::with_options(options) {
+        Ok(rt) => rt,
+        Err(err) => return serialize_error_response(err.to_string()),
+    };
+
+    let run_result = runtime.run_virtual_file(&req.entry);
+    let (ok, error, test_report) = match run_result {
+        Err(err) => (false, Some(err.to_string()), None),
+        Ok(()) => match req.mode {
+            RunMode::Run => (true, None, None),
+            RunMode::Test => match runtime.run_tests() {
+                Ok(report) => {
+                    let passed_all = report.all_passed();
+                    let failure_count =
+                        report.failed + report.pending + report.unhandled + report.unsettled;
+                    let error = if passed_all {
+                        None
+                    } else {
+                        Some(format!("{failure_count} test(s) failed"))
+                    };
+                    (
+                        passed_all,
+                        error,
+                        Some(PlaygroundTestReport {
+                            passed: report.passed,
+                            failed: report.failed,
+                            pending: report.pending,
+                            unhandled: report.unhandled,
+                            unsettled: report.unsettled,
+                            total: report.total,
+                            results: report.failures,
+                        }),
+                    )
+                }
+                Err(err) => (false, Some(err.to_string()), None),
+            },
+        },
+    };
+
+    let files = snapshot_utf8_files(&runtime);
+    drop(runtime);
+
+    let stdout = take_buffer_text(stdout_buf);
+    let stderr = take_buffer_text(stderr_buf);
+
+    let response = PlaygroundResponse {
+        ok,
+        stdout,
+        stderr,
+        error,
+        test_report,
+        files,
+    };
+    serde_json::to_string(&response)
+        .unwrap_or_else(|err| serialize_error_response(format!("failed to encode response: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn run_req(payload: Value) -> Value {
+        let raw = run_playground(&payload.to_string());
+        serde_json::from_str(&raw).expect("valid playground JSON response")
+    }
+
+    #[test]
+    fn info_lists_expected_modules_and_virtual_fs() {
+        let info: Value = serde_json::from_str(&playground_info()).expect("info JSON");
+        assert_eq!(info["engine"], "vael-lite");
+        let modules = info["modules"].as_array().expect("modules array");
+        for expected in [
+            "vael:ansi",
+            "vael:assert",
+            "vael:crypto",
+            "vael:fmt",
+            "vael:fs",
+            "vael:template",
+            "vael:test",
+            "vael:uuid",
+        ] {
+            assert!(
+                modules.iter().any(|m| m == expected),
+                "missing module {expected} in {modules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_file_typescript_import_executes() {
+        let resp = run_req(serde_json::json!({
+            "entry": "main.ts",
+            "files": {
+                "main.ts": "import { greet } from './helper.ts'; console.log(greet('Vael'));",
+                "helper.ts": "export function greet(name: string): string { return `Hello, ${name}!`; }"
+            }
+        }));
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["stdout"], "Hello, Vael!\n");
+        assert_eq!(resp["stderr"], "");
+        assert!(resp["error"].is_null());
+    }
+
+    #[test]
+    fn ansi_and_fmt_honor_color_flag_and_stderr_is_captured() {
+        let resp = run_req(serde_json::json!({
+            "entry": "/main.ts",
+            "color": true,
+            "files": {
+                "/main.ts": "import { red, rgb24, ColorLevel, detectColorLevel } from 'vael:ansi'; import { printf } from 'vael:fmt/printf'; printf('%s|%s|%d\\n', red('hi'), rgb24(1, 2, 3, 'tc'), detectColorLevel()); console.error('err-line');"
+            }
+        }));
+        assert_eq!(resp["ok"], true, "{resp}");
+        let stdout = resp["stdout"].as_str().unwrap();
+        assert!(
+            stdout.contains("\u{1b}[31mhi\u{1b}[39m"),
+            "stdout={stdout:?}"
+        );
+        assert!(
+            stdout.contains("\u{1b}[38;2;1;2;3mtc\u{1b}[39m"),
+            "stdout={stdout:?}"
+        );
+        assert_eq!(resp["stderr"], "err-line\n");
+
+        let no_color = run_req(serde_json::json!({
+            "entry": "/main.ts",
+            "color": false,
+            "files": {
+                "/main.ts": "import { isColorEnabled } from 'vael:ansi'; console.log(isColorEnabled());"
+            }
+        }));
+        assert_eq!(no_color["ok"], true, "{no_color}");
+        if std::env::var_os("FORCE_COLOR").is_none() {
+            assert_eq!(no_color["stdout"], "false\n");
+        }
+    }
+
+    #[test]
+    fn template_sprig_renders_hermetically() {
+        let resp = run_req(serde_json::json!({
+            "entry": "/main.ts",
+            "files": {
+                "/main.ts": "import { render } from 'vael:template'; console.log(render('{{ upper .name }}', { name: 'vael' }));"
+            }
+        }));
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["stdout"], "VAEL\n");
+    }
+
+    #[test]
+    fn crypto_and_uuid_work_together() {
+        let resp = run_req(serde_json::json!({
+            "entry": "/main.ts",
+            "files": {
+                "/main.ts": r#"
+import { blake3, createHash, encrypt, decrypt, generateEnvelopeKey } from "vael:crypto";
+import { v4, v7 } from "vael:uuid";
+const b3 = blake3(new Uint8Array([97, 98, 99]));
+const sha = createHash("sha256").update("abc").digest("hex");
+const key = generateEnvelopeKey();
+const pt = new Uint8Array([115, 101, 99]);
+const sealed = encrypt(key, pt);
+const opened = decrypt(key, sealed);
+console.log(b3.byteLength, sha.length, opened.join(","), v4().length, v7().length);
+"#
+            }
+        }));
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["stdout"], "32 64 115,101,99 36 36\n");
+    }
+
+    #[test]
+    fn virtual_fs_operations_and_traversal_rejection() {
+        let resp = run_req(serde_json::json!({
+            "entry": "/main.ts",
+            "files": {
+                "/main.ts": r#"
+import * as fs from "vael:fs";
+import assert from "vael:assert";
+assert(fs.cwd() === "/");
+fs.mkdir("/data");
+fs.writeTextFile("/data/note.txt", "hello");
+fs.appendFile("/data/note.txt", " world");
+assert(fs.exists("/data/note.txt") === true);
+assert(fs.readTextFile("/data/note.txt") === "hello world");
+const entries = fs.readDir("/data");
+assert(entries.length === 1 && entries[0].name === "note.txt");
+let caughtCode = "";
+try {
+    fs.readTextFile("../etc/passwd");
+} catch (err) {
+    caughtCode = err.code;
+}
+assert(caughtCode === "VAEL_FS_INVALID_PATH");
+try {
+    fs.readTextFile("/data/note.txt", Object.assign(Object.create({ maxBytes: 1 }), {}));
+    throw new Error("expected polluted options rejection");
+} catch (err) {
+    assert(err instanceof TypeError);
+}
+console.log("vfs-ok");
+"#
+            }
+        }));
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["stdout"], "vfs-ok\n");
+        assert_eq!(resp["files"]["/data/note.txt"], "hello world");
+    }
+
+    #[test]
+    fn test_mode_returns_accurate_test_report() {
+        let resp = run_req(serde_json::json!({
+            "entry": "/suite.test.ts",
+            "mode": "test",
+            "files": {
+                "/suite.test.ts": r#"
+import { test } from "vael:test";
+import assert from "vael:assert";
+test("passes", () => { assert(1 + 1 === 2); });
+test("fails", () => { assert(false, "boom"); });
+"#
+            }
+        }));
+        assert_eq!(resp["ok"], false, "{resp}");
+        assert_eq!(resp["testReport"]["total"], 2);
+        assert_eq!(resp["testReport"]["passed"], 1);
+        assert_eq!(resp["testReport"]["failed"], 1);
+        assert_eq!(resp["testReport"]["results"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn adversarial_dos_loops_recursion_memory_and_stdout_cap_abort_cleanly() {
+        // 1. Infinite loop aborted by interrupt budget.
+        let inf = run_req(serde_json::json!({
+            "entry": "/loop.js",
+            "interruptBudget": 1000,
+            "files": { "/loop.js": "while (true) {}" }
+        }));
+        assert_eq!(inf["ok"], false, "{inf}");
+        assert!(inf["error"].is_string());
+
+        // 2. Deep recursion throws RangeError cleanly.
+        let rec = run_req(serde_json::json!({
+            "entry": "/rec.js",
+            "files": { "/rec.js": "function f(n) { return f(n + 1) + 1; } f(0);" }
+        }));
+        assert_eq!(rec["ok"], false, "{rec}");
+        assert!(rec["error"].is_string());
+
+        // 3. Memory allocation bomb aborted by memory limit.
+        let oom = run_req(serde_json::json!({
+            "entry": "/oom.js",
+            "memoryLimitBytes": 1048576,
+            "files": { "/oom.js": "const a = []; while (true) { a.push(new Uint8Array(65536)); }" }
+        }));
+        assert_eq!(oom["ok"], false, "{oom}");
+        assert!(oom["error"].is_string());
+
+        // 4. Stdout cap truncates cleanly at 512 KiB.
+        let flood = run_req(serde_json::json!({
+            "entry": "/flood.js",
+            "interruptBudget": 5000000,
+            "files": {
+                "/flood.js": "const chunk = 'x'.repeat(1024); for (let i = 0; i < 700; i++) console.log(chunk);"
+            }
+        }));
+        assert_eq!(flood["ok"], true, "{flood}");
+        let stdout = flood["stdout"].as_str().unwrap();
+        assert!(stdout.contains("[output truncated at 512 KiB]"));
+
+        // 5. Subsequent valid call works normally.
+        let ok = run_req(serde_json::json!({
+            "entry": "/ok.js",
+            "files": { "/ok.js": "console.log('recovered');" }
+        }));
+        assert_eq!(ok["ok"], true, "{ok}");
+        assert_eq!(ok["stdout"], "recovered\n");
+    }
+}

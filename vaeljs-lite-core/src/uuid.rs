@@ -83,21 +83,53 @@ fn v4<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<String> {
     result.map_err(|error| throw_uuid_error(&ctx, error))
 }
 
+#[cfg(target_arch = "wasm32")]
+fn wasm_now_ms() -> u64 {
+    unsafe extern "C" {
+        fn __rquickjs_host_now_us() -> f64;
+    }
+    let us = unsafe { __rquickjs_host_now_us() };
+    if !us.is_finite() || us <= 0.0 {
+        0
+    } else {
+        (us / 1000.0) as u64
+    }
+}
+
 fn v7<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<String> {
     if !args.0.is_empty() {
         return Err(Exception::throw_type(&ctx, "v7 takes no arguments"));
     }
-    #[cfg(feature = "test-support")]
-    let result = logic::v7_now_with_entropy(fill_random_or_inject);
-    #[cfg(not(feature = "test-support"))]
-    let result = logic::v7();
+    #[cfg(target_arch = "wasm32")]
+    let result = {
+        let ms = wasm_now_ms();
+        #[cfg(feature = "test-support")]
+        {
+            logic::v7_with_entropy(ms, fill_random_or_inject)
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            logic::v7_at_ms(ms)
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let result = {
+        #[cfg(feature = "test-support")]
+        {
+            logic::v7_now_with_entropy(fill_random_or_inject)
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            logic::v7()
+        }
+    };
 
     result.map_err(|error| throw_uuid_error(&ctx, error))
 }
 
 fn throw_uuid_error<'js>(ctx: &Ctx<'js>, error: logic::UuidError) -> rquickjs::Error {
     let raw = unsafe { qjs::JS_NewError(ctx.as_raw().as_ptr()) };
-    if raw.tag == i64::from(qjs::JS_TAG_EXCEPTION) {
+    if unsafe { qjs::JS_IsException(raw) } {
         return if ctx.has_exception() {
             rquickjs::Error::Exception
         } else {

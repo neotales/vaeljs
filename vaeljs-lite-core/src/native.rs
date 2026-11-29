@@ -23,7 +23,8 @@ use rquickjs::Array;
     feature = "vael-fetch",
     feature = "vael-fs",
     feature = "vael-ssh",
-    feature = "node-compat"
+    feature = "node-compat",
+    feature = "virtual-fs"
 ))]
 use rquickjs::Function;
 #[cfg(any(
@@ -33,7 +34,8 @@ use rquickjs::Function;
     feature = "vael-fetch",
     feature = "vael-fs",
     feature = "vael-ssh",
-    feature = "node-compat"
+    feature = "node-compat",
+    feature = "virtual-fs"
 ))]
 use rquickjs::TypedArray;
 use rquickjs::{Ctx, Exception, Object, Result, String as JsString, Value, object::Property, qjs};
@@ -45,7 +47,8 @@ use rquickjs::{Ctx, Exception, Object, Result, String as JsString, Value, object
         feature = "vael-exec",
         feature = "vael-fetch",
         feature = "vael-fs",
-        feature = "vael-ssh"
+        feature = "vael-ssh",
+        feature = "virtual-fs"
     )),
     allow(dead_code)
 )]
@@ -92,7 +95,8 @@ pub(super) fn set_null_proto<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Resul
         feature = "vael-fetch",
         feature = "vael-fs",
         feature = "vael-os",
-        feature = "vael-ssh"
+        feature = "vael-ssh",
+        feature = "virtual-fs"
     )),
     allow(dead_code)
 )]
@@ -118,13 +122,14 @@ pub(super) fn freeze_native<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Result
         feature = "vael-fs",
         feature = "vael-ssh",
         feature = "vael-template",
-        feature = "node-compat"
+        feature = "node-compat",
+        feature = "virtual-fs"
     )),
     allow(dead_code)
 )]
 pub(super) fn get_prototype<'js>(ctx: &Ctx<'js>, val: qjs::JSValue) -> Result<Value<'js>> {
     let proto_raw = unsafe { qjs::JS_GetPrototype(ctx.as_raw().as_ptr(), val) };
-    if proto_raw.tag == i64::from(qjs::JS_TAG_EXCEPTION) {
+    if unsafe { qjs::JS_IsException(proto_raw) } {
         return Err(if ctx.has_exception() {
             rquickjs::Error::Exception
         } else {
@@ -232,7 +237,8 @@ fn own_data_property_by_atom<'js>(
     feature = "vael-fetch",
     feature = "vael-fs",
     feature = "vael-ssh",
-    feature = "node-compat"
+    feature = "node-compat",
+    feature = "virtual-fs"
 ))]
 pub(super) fn own_getter<'js>(
     ctx: &Ctx<'js>,
@@ -285,7 +291,7 @@ pub(super) fn throw_coded_error(
     message: &str,
 ) -> rquickjs::Error {
     let raw = unsafe { qjs::JS_NewError(ctx.as_raw().as_ptr()) };
-    if raw.tag == i64::from(qjs::JS_TAG_EXCEPTION) {
+    if unsafe { qjs::JS_IsException(raw) } {
         return if ctx.has_exception() {
             rquickjs::Error::Exception
         } else {
@@ -320,8 +326,19 @@ pub(super) fn throw_coded_error(
     feature = "vael-archive",
     feature = "vael-exec",
     feature = "vael-fetch",
-    feature = "vael-fs"
+    feature = "vael-fs",
+    feature = "virtual-fs"
 ))]
+#[cfg_attr(
+    not(any(
+        feature = "vael-archive",
+        feature = "vael-exec",
+        feature = "vael-fetch",
+        feature = "vael-fs",
+        all(feature = "virtual-fs", not(feature = "vael-fs"))
+    )),
+    allow(dead_code)
+)]
 pub(super) fn with_uint8_array_bytes<'js, T>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
@@ -368,7 +385,8 @@ pub(super) fn with_uint8_array_bytes_non_shared<'js, T>(
     feature = "vael-fetch",
     feature = "vael-fs",
     feature = "vael-ssh",
-    feature = "node-compat"
+    feature = "node-compat",
+    feature = "virtual-fs"
 ))]
 struct ResolvedUint8Buffer<'js> {
     _buf: Value<'js>,
@@ -386,7 +404,8 @@ struct ResolvedUint8Buffer<'js> {
     feature = "vael-fetch",
     feature = "vael-fs",
     feature = "vael-ssh",
-    feature = "node-compat"
+    feature = "node-compat",
+    feature = "virtual-fs"
 ))]
 fn resolve_uint8_array_buffer<'js>(
     ctx: &Ctx<'js>,
@@ -408,7 +427,7 @@ fn resolve_uint8_array_buffer<'js>(
             std::ptr::null_mut(),
         )
     };
-    if buf_raw.tag == i64::from(qjs::JS_TAG_EXCEPTION) {
+    if unsafe { qjs::JS_IsException(buf_raw) } {
         if ctx.has_exception() {
             let _ = ctx.catch();
         }
@@ -481,7 +500,8 @@ fn resolve_uint8_array_buffer<'js>(
     feature = "vael-fetch",
     feature = "vael-fs",
     feature = "vael-ssh",
-    feature = "node-compat"
+    feature = "node-compat",
+    feature = "virtual-fs"
 ))]
 pub(super) fn with_uint8_array_bytes_ex<'js, T>(
     ctx: &Ctx<'js>,
@@ -537,7 +557,8 @@ pub(super) fn with_uint8_array_bytes_mut<'js, T>(
         feature = "vael-exec",
         feature = "vael-fetch",
         feature = "vael-fs",
-        feature = "vael-ssh"
+        feature = "vael-ssh",
+        feature = "virtual-fs"
     )),
     allow(dead_code)
 )]

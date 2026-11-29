@@ -259,6 +259,10 @@ fn parse_template_options<'js>(
     value: Option<&Value<'js>>,
 ) -> Result<TemplateOptions> {
     let mut opts = TemplateOptions::default();
+    #[cfg(target_arch = "wasm32")]
+    {
+        opts.hermetic = true;
+    }
     let res = parse_options(
         ctx,
         value,
@@ -315,7 +319,18 @@ fn parse_template_options<'js>(
         },
     );
     match res {
-        Ok(()) => Ok(opts),
+        Ok(()) => {
+            #[cfg(target_arch = "wasm32")]
+            if !opts.hermetic {
+                return Err(throw_template_error(
+                    ctx,
+                    TemplateError::InvalidData(
+                        "non-hermetic template mode is not supported on wasm32".to_owned(),
+                    ),
+                ));
+            }
+            Ok(opts)
+        }
         Err(rquickjs::Error::Exception) => {
             let caught = ctx.catch();
             if let Some(obj) = caught.as_object() {

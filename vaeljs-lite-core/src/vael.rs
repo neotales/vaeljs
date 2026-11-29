@@ -14,10 +14,11 @@
     feature = "vael-crypto",
     feature = "vael-exec",
     feature = "vael-test",
-    feature = "vael-ssh"
+    feature = "vael-ssh",
+    feature = "virtual-fs"
 ))]
 use std::cell::RefCell;
-#[cfg(any(feature = "vael-exec", feature = "vael-test"))]
+#[cfg(any(feature = "vael-exec", feature = "vael-test", feature = "virtual-fs"))]
 use std::rc::Rc;
 
 use rquickjs::{
@@ -70,7 +71,8 @@ pub(super) struct VaelState {
         feature = "vael-fetch",
         feature = "vael-fs",
         feature = "vael-ssh",
-        feature = "node-compat"
+        feature = "node-compat",
+        feature = "virtual-fs"
     ))]
     pub(super) shared_array_buffer_class_id: Option<rquickjs::qjs::JSClassID>,
     /// The frozen public `vael:exec` object, when the feature is selected.
@@ -107,6 +109,15 @@ pub(super) struct VaelState {
     /// The frozen public `vael:fs/acl` object, when the feature is selected.
     #[cfg(feature = "vael-fs")]
     pub(super) fs_acl: Option<Persistent<Object<'static>>>,
+    /// Shared virtual filesystem handle when `virtual-fs` is active and `vael-fs` is disabled.
+    #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
+    pub(super) virtual_fs: Option<Rc<RefCell<crate::virtual_fs::VirtualFs>>>,
+    /// Frozen virtual `vael:fs` registry object when `virtual-fs` is active.
+    #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
+    pub(super) virtual_fs_obj: Option<Persistent<Object<'static>>>,
+    /// Frozen `FsError.prototype` for virtual `vael:fs` error construction.
+    #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
+    pub(super) virtual_fs_error_proto: Option<Persistent<Object<'static>>>,
     /// The captured `%TypedArray%.prototype.byteLength` native getter.
     ///
     /// Used by `vael:archive`, `vael:crypto`, `vael:exec`, `vael:fetch`,
@@ -120,7 +131,8 @@ pub(super) struct VaelState {
         feature = "vael-fetch",
         feature = "vael-fs",
         feature = "vael-ssh",
-        feature = "node-compat"
+        feature = "node-compat",
+        feature = "virtual-fs"
     ))]
     pub(super) typed_array_byte_length: Option<Persistent<Function<'static>>>,
     /// The frozen public `vael:os` object, when the feature is selected.
@@ -206,12 +218,21 @@ unsafe impl<'js> JsLifetime<'js> for VaelState {
 pub(super) fn install<'js>(
     ctx: &Ctx<'js>,
     stdout: Option<&crate::runtime::StdoutSink>,
+    stderr: Option<&crate::runtime::StdoutSink>,
+    force_tty: Option<bool>,
+    #[cfg(feature = "virtual-fs")] virtual_fs: Option<&Rc<RefCell<crate::virtual_fs::VirtualFs>>>,
     #[cfg(feature = "vael-test")] rejections: &Rc<RefCell<crate::runtime::RejectionState>>,
 ) -> Result<()> {
     #[cfg(not(any(feature = "vael-ansi", feature = "vael-fmt", feature = "vael-test")))]
     let _ = stdout;
+    #[cfg(not(feature = "vael-test"))]
+    let _ = stderr;
+    #[cfg(not(feature = "vael-ansi"))]
+    let _ = force_tty;
+    #[cfg(all(feature = "virtual-fs", feature = "vael-fs"))]
+    let _ = virtual_fs;
     #[cfg(feature = "vael-ansi")]
-    let ansi: Option<Object<'js>> = Some(build_ansi(ctx, stdout)?);
+    let ansi: Option<Object<'js>> = Some(build_ansi(ctx, stdout, force_tty)?);
     #[cfg(feature = "vael-archive")]
     let archive: Option<Object<'js>> = Some(super::archive::object(ctx)?);
     #[cfg(feature = "vael-assert")]
@@ -233,7 +254,8 @@ pub(super) fn install<'js>(
         feature = "vael-fetch",
         feature = "vael-fs",
         feature = "vael-ssh",
-        feature = "node-compat"
+        feature = "node-compat",
+        feature = "virtual-fs"
     ))]
     let shared_array_buffer_class_id: Option<rquickjs::qjs::JSClassID> = {
         let sab_val: Value<'js> = ctx.eval(
@@ -257,6 +279,14 @@ pub(super) fn install<'js>(
     let fs: Option<Object<'js>> = Some(super::fs::object(ctx)?);
     #[cfg(feature = "vael-fs")]
     let fs_acl: Option<Object<'js>> = Some(super::fs_acl::object(ctx)?);
+    #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
+    let (virtual_fs_obj, virtual_fs_error_proto): (Option<Object<'js>>, Option<Object<'js>>) =
+        if virtual_fs.is_some() {
+            let (obj, proto) = super::virtual_fs::object(ctx)?;
+            (Some(obj), Some(proto))
+        } else {
+            (None, None)
+        };
     #[cfg(any(
         feature = "vael-archive",
         feature = "vael-crypto",
@@ -264,7 +294,8 @@ pub(super) fn install<'js>(
         feature = "vael-fetch",
         feature = "vael-fs",
         feature = "vael-ssh",
-        feature = "node-compat"
+        feature = "node-compat",
+        feature = "virtual-fs"
     ))]
     let typed_array_byte_length: Persistent<Function<'static>> = {
         let uint8_ctor: Object<'js> = ctx.globals().get("Uint8Array")?;
@@ -318,7 +349,7 @@ pub(super) fn install<'js>(
         Persistent::save(ctx, ctor)
     };
     #[cfg(feature = "vael-test")]
-    let (test_module, test_ensure_handler) = build_test(ctx, stdout, rejections)?;
+    let (test_module, test_ensure_handler) = build_test(ctx, stdout, stderr, rejections)?;
     #[cfg(feature = "vael-uuid")]
     let uuid_objects = super::uuid::objects(ctx)?;
 
@@ -342,7 +373,8 @@ pub(super) fn install<'js>(
             feature = "vael-strings",
             feature = "vael-template",
             feature = "vael-test",
-            feature = "vael-uuid"
+            feature = "vael-uuid",
+            all(feature = "virtual-fs", not(feature = "vael-fs"))
         )),
         allow(unused_mut)
     )]
@@ -410,6 +442,11 @@ pub(super) fn install<'js>(
     #[cfg(feature = "vael-fs")]
     if fs_acl.is_some() {
         list.set(index, super::fs_acl::SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
+    if virtual_fs_obj.is_some() {
+        list.set(index, super::virtual_fs::SPECIFIER)?;
         index += 1;
     }
     #[cfg(feature = "vael-os")]
@@ -492,7 +529,8 @@ pub(super) fn install<'js>(
             feature = "vael-fetch",
             feature = "vael-fs",
             feature = "vael-ssh",
-            feature = "node-compat"
+            feature = "node-compat",
+            feature = "virtual-fs"
         ))]
         shared_array_buffer_class_id,
         #[cfg(feature = "vael-exec")]
@@ -517,6 +555,12 @@ pub(super) fn install<'js>(
         fs: fs.map(|fs| Persistent::save(ctx, fs)),
         #[cfg(feature = "vael-fs")]
         fs_acl: fs_acl.map(|fs_acl| Persistent::save(ctx, fs_acl)),
+        #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
+        virtual_fs: virtual_fs.map(Rc::clone),
+        #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
+        virtual_fs_obj: virtual_fs_obj.map(|obj| Persistent::save(ctx, obj)),
+        #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
+        virtual_fs_error_proto: virtual_fs_error_proto.map(|proto| Persistent::save(ctx, proto)),
         #[cfg(any(
             feature = "vael-archive",
             feature = "vael-crypto",
@@ -524,7 +568,8 @@ pub(super) fn install<'js>(
             feature = "vael-fetch",
             feature = "vael-fs",
             feature = "vael-ssh",
-            feature = "node-compat"
+            feature = "node-compat",
+            feature = "virtual-fs"
         ))]
         typed_array_byte_length: Some(typed_array_byte_length),
         #[cfg(feature = "vael-os")]
@@ -607,6 +652,7 @@ fn host_get_env<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>>
 fn build_ansi<'js>(
     ctx: &Ctx<'js>,
     stdout: Option<&crate::runtime::StdoutSink>,
+    force_tty: Option<bool>,
 ) -> Result<Object<'js>> {
     let factory: Function<'js> = ctx.eval(vaeljs_builtins::ansi::INSTALLER_SOURCE)?;
     let host = Object::new(ctx.clone())?;
@@ -615,7 +661,7 @@ fn build_ansi<'js>(
     host.set(
         "isStdoutTty",
         Function::new(ctx.clone(), move || -> bool {
-            crate::runtime::is_stdout_tty(tty_sink.as_ref())
+            crate::runtime::is_stdout_tty(tty_sink.as_ref(), force_tty)
         })?,
     )?;
     factory.call((host,))
@@ -704,6 +750,7 @@ fn build_slices<'js>(ctx: &Ctx<'js>, chars: &Object<'js>) -> Result<Object<'js>>
 fn build_test<'js>(
     ctx: &Ctx<'js>,
     stdout: Option<&crate::runtime::StdoutSink>,
+    stderr: Option<&crate::runtime::StdoutSink>,
     rejections: &Rc<RefCell<crate::runtime::RejectionState>>,
 ) -> Result<(Object<'js>, Function<'js>)> {
     let factory: Function<'js> = ctx.eval(vaeljs_builtins::test::FACTORY_SOURCE)?;
@@ -717,10 +764,11 @@ fn build_test<'js>(
         Function::new(ctx.clone(), crate::promise::observe_promise)?,
     )?;
     let print_sink = stdout.cloned();
+    let err_sink = stderr.cloned();
     host.set(
         "print",
         Function::new(ctx.clone(), move |ctx, text, is_error| {
-            crate::runtime::host_print(&ctx, print_sink.as_ref(), text, is_error)
+            crate::runtime::host_print(&ctx, print_sink.as_ref(), err_sink.as_ref(), text, is_error)
         })?,
     )?;
     host.set(
@@ -855,6 +903,13 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
         };
         return Ok(fs_acl.clone().restore(&ctx)?.into_value());
     }
+    #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
+    if name == super::virtual_fs::SPECIFIER {
+        let Some(vfs_obj) = state.virtual_fs_obj.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(vfs_obj.clone().restore(&ctx)?.into_value());
+    }
     #[cfg(feature = "vael-os")]
     if name == super::os::SPECIFIER {
         let Some(os) = state.os.as_ref() else {
@@ -962,7 +1017,8 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
         feature = "vael-strings",
         feature = "vael-template",
         feature = "vael-test",
-        feature = "vael-uuid"
+        feature = "vael-uuid",
+        all(feature = "virtual-fs", not(feature = "vael-fs"))
     )))]
     let _ = (&state, &name);
     Ok(Value::new_undefined(ctx.clone()))

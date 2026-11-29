@@ -139,7 +139,8 @@ mod fs_acl;
     feature = "vael-os",
     feature = "vael-ssh",
     feature = "vael-template",
-    feature = "node-compat"
+    feature = "node-compat",
+    feature = "virtual-fs"
 ))]
 mod native;
 #[cfg(feature = "node-compat")]
@@ -161,6 +162,8 @@ mod template;
 #[cfg(feature = "vael-uuid")]
 mod uuid;
 mod vael;
+#[cfg(feature = "virtual-fs")]
+mod virtual_fs;
 
 #[cfg(feature = "npm")]
 pub use npm_loader::NpmOptions;

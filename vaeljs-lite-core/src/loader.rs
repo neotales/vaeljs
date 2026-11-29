@@ -2,8 +2,10 @@
 //! shared `vael:`/`node:` built-ins, optional `vael.jsonc` import maps,
 //! optional `https:`/`gh:`/`jsr:` remote modules, and optional `npm:` packages.
 
+#[cfg(feature = "virtual-fs")]
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-#[cfg(any(feature = "remote", feature = "npm"))]
+#[cfg(any(feature = "remote", feature = "npm", feature = "virtual-fs"))]
 use std::rc::Rc;
 
 use rquickjs::{
@@ -56,10 +58,50 @@ pub(super) fn set_import_meta_url(
     Ok(())
 }
 
+/// Converts a host filesystem path to a `file:` URL where supported by `url`.
+#[cfg_attr(not(feature = "typescript"), allow(dead_code))]
+pub(super) fn path_to_file_url(path: impl AsRef<Path>) -> std::result::Result<Url, ()> {
+    #[cfg(any(unix, windows, target_os = "redox", target_os = "wasi"))]
+    {
+        Url::from_file_path(path)
+    }
+    #[cfg(not(any(unix, windows, target_os = "redox", target_os = "wasi")))]
+    {
+        let _ = path;
+        Err(())
+    }
+}
+
+/// Converts a `file:` URL to a host filesystem path where supported by `url`.
+pub(super) fn file_url_to_path(url: &Url) -> std::result::Result<PathBuf, ()> {
+    #[cfg(any(unix, windows, target_os = "redox", target_os = "wasi"))]
+    {
+        url.to_file_path()
+    }
+    #[cfg(not(any(unix, windows, target_os = "redox", target_os = "wasi")))]
+    {
+        let _ = url;
+        Err(())
+    }
+}
+
+/// Builds a canonical `file:///...` URL for a normalized virtual POSIX path.
+#[cfg(feature = "virtual-fs")]
+pub(super) fn virtual_file_url(normalized_path: &str) -> Option<Url> {
+    let base = Url::parse("file:///").ok()?;
+    base.join(normalized_path.trim_start_matches('/')).ok()
+}
+
 /// Computes the `import.meta.url` string for a local module identity.
 pub(super) fn local_meta_url(name: &str) -> String {
     if (is_windows_drive_path(name) || Path::new(name).is_absolute())
-        && let Ok(url) = Url::from_file_path(name)
+        && let Ok(url) = path_to_file_url(name)
+    {
+        return url.to_string();
+    }
+    #[cfg(feature = "virtual-fs")]
+    if name.starts_with('/')
+        && let Some(url) = virtual_file_url(name)
     {
         return url.to_string();
     }
@@ -157,6 +199,8 @@ pub(super) struct FileResolver {
     remote: Option<Rc<RemoteState>>,
     #[cfg(feature = "npm")]
     npm: Rc<NpmLoader>,
+    #[cfg(feature = "virtual-fs")]
+    virtual_fs: Option<Rc<RefCell<crate::virtual_fs::VirtualFs>>>,
     node_compat: bool,
 }
 
@@ -165,6 +209,9 @@ impl FileResolver {
         #[cfg(feature = "manifest")] import_resolver: Option<ImportResolver>,
         #[cfg(feature = "remote")] remote: Option<Rc<RemoteState>>,
         #[cfg(feature = "npm")] npm: Rc<NpmLoader>,
+        #[cfg(feature = "virtual-fs")] virtual_fs: Option<
+            Rc<RefCell<crate::virtual_fs::VirtualFs>>,
+        >,
         node_compat: bool,
     ) -> Self {
         Self {
@@ -174,6 +221,8 @@ impl FileResolver {
             remote,
             #[cfg(feature = "npm")]
             npm,
+            #[cfg(feature = "virtual-fs")]
+            virtual_fs,
             node_compat,
         }
     }
@@ -203,7 +252,7 @@ impl FileResolver {
                             "invalid file: URL target",
                         )
                     })?;
-                    let path = parsed.to_file_path().map_err(|()| {
+                    let path = file_url_to_path(&parsed).map_err(|()| {
                         Error::new_resolving_message(
                             display_referrer(base),
                             display_specifier(name),
@@ -449,6 +498,14 @@ impl Resolver for FileResolver {
         if let Some(canonical) = resolve_vael_builtin(name) {
             return Ok(canonical.to_owned());
         }
+        #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
+        if self.virtual_fs.is_some()
+            && let Some((scheme, path)) = name.split_once(':')
+            && scheme.eq_ignore_ascii_case("vael")
+            && path == "fs"
+        {
+            return Ok(crate::virtual_fs::SPECIFIER.to_owned());
+        }
         if is_scheme_ci(name, "vael") {
             return Err(Error::new_resolving_message(
                 display_referrer(base),
@@ -468,6 +525,53 @@ impl Resolver for FileResolver {
                 display_specifier(name),
                 node_unsupported_reason(self.node_compat),
             ));
+        }
+
+        // 1b. Bounded in-memory virtual filesystem (never touches host `std::fs`).
+        #[cfg(feature = "virtual-fs")]
+        if let Some(vfs) = &self.virtual_fs {
+            if is_windows_drive_path(name) {
+                return Err(Error::new_resolving_message(
+                    display_referrer(base),
+                    display_specifier(name),
+                    "Windows drive paths are not supported inside virtual filesystem",
+                ));
+            }
+            let target_path: String = if let Ok(url) = Url::parse(name) {
+                if url.scheme() == "file" {
+                    url.path().to_owned()
+                } else {
+                    return Err(Error::new_resolving_message(
+                        display_referrer(base),
+                        display_specifier(name),
+                        unsupported_scheme_reason(url.scheme(), &url, self.node_compat),
+                    ));
+                }
+            } else if !is_path_specifier(name) {
+                return Err(Error::new_resolving_message(
+                    display_referrer(base),
+                    display_specifier(name),
+                    BARE_SPECIFIER_REASON,
+                ));
+            } else {
+                name.to_owned()
+            };
+            let resolved = crate::virtual_fs::VirtualFs::resolve_module_path(base, &target_path)
+                .map_err(|reason| {
+                    Error::new_resolving_message(
+                        display_referrer(base),
+                        display_specifier(name),
+                        reason,
+                    )
+                })?;
+            if !vfs.borrow().exists_file(&resolved) {
+                return Err(Error::new_resolving_message(
+                    display_referrer(base),
+                    display_specifier(name),
+                    format!("cannot resolve `{resolved}`: not found in virtual filesystem"),
+                ));
+            }
+            return Ok(resolved);
         }
 
         // 2. Virtual `npm://` referrers stay strictly inside their CAS graph.
@@ -674,7 +778,7 @@ fn candidate_path_with_compat(base: &str, name: &str, node_compat: bool) -> Resu
 
     if let Ok(url) = Url::parse(name) {
         return match url.scheme() {
-            "file" => url.to_file_path().map_err(|()| {
+            "file" => file_url_to_path(&url).map_err(|()| {
                 Error::new_resolving_message(
                     display_referrer(base),
                     display_specifier(name),
@@ -804,6 +908,8 @@ pub(super) struct FileLoader {
     remote: Option<Rc<RemoteState>>,
     #[cfg(feature = "npm")]
     npm: Rc<NpmLoader>,
+    #[cfg(feature = "virtual-fs")]
+    virtual_fs: Option<Rc<RefCell<crate::virtual_fs::VirtualFs>>>,
     #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
     pub(super) node_compat: bool,
 }
@@ -812,6 +918,9 @@ impl FileLoader {
     pub(super) fn new(
         #[cfg(feature = "remote")] remote: Option<Rc<RemoteState>>,
         #[cfg(feature = "npm")] npm: Rc<NpmLoader>,
+        #[cfg(feature = "virtual-fs")] virtual_fs: Option<
+            Rc<RefCell<crate::virtual_fs::VirtualFs>>,
+        >,
         node_compat: bool,
     ) -> Self {
         Self {
@@ -819,6 +928,8 @@ impl FileLoader {
             remote,
             #[cfg(feature = "npm")]
             npm,
+            #[cfg(feature = "virtual-fs")]
+            virtual_fs,
             node_compat,
         }
     }
@@ -856,6 +967,10 @@ impl Loader for FileLoader {
         #[cfg(feature = "vael-fs")]
         if name == vaeljs_fs_core::SPECIFIER {
             return Module::declare_def::<crate::fs::FsModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
+        if self.virtual_fs.is_some() && name == crate::virtual_fs::SPECIFIER {
+            return Module::declare_def::<crate::virtual_fs::VirtualFsModule, _>(ctx.clone(), name);
         }
         #[cfg(feature = "vael-fs")]
         if name == crate::fs_acl::SPECIFIER {
@@ -1064,6 +1179,51 @@ impl Loader for FileLoader {
             return Ok(module);
         }
 
+        // Virtual filesystem modules (never touches host `std::fs`).
+        #[cfg(feature = "virtual-fs")]
+        if let Some(vfs) = &self.virtual_fs {
+            let path = Path::new(name);
+            let format =
+                module_format(path).map_err(|reason| Error::new_loading_message(name, reason))?;
+            let bytes = vfs
+                .borrow()
+                .read_file(name, None)
+                .map_err(|error| Error::new_loading_message(name, error.to_string()))?;
+            let source = match format {
+                ModuleFormat::JavaScript => bytes,
+                ModuleFormat::TypeScript => {
+                    #[cfg(not(feature = "typescript"))]
+                    {
+                        return Err(Error::new_loading_message(
+                            name,
+                            "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js or .mjs file",
+                        ));
+                    }
+                    #[cfg(feature = "typescript")]
+                    {
+                        let specifier = virtual_file_url(name).ok_or_else(|| {
+                            Error::new_loading_message(
+                                name,
+                                "the virtual path cannot be represented as a file URL",
+                            )
+                        })?;
+                        let text = String::from_utf8(bytes).map_err(|_| {
+                            Error::new_loading_message(
+                                name,
+                                "the TypeScript file is not valid UTF-8",
+                            )
+                        })?;
+                        vaeljs_module_policy::typescript::strip(&specifier, text)
+                            .map_err(|reason| Error::new_loading_message(name, reason))?
+                            .into_bytes()
+                    }
+                }
+            };
+            let module = Module::declare(ctx.clone(), name, source)?;
+            set_import_meta_url(&module, &local_meta_url(name))?;
+            return Ok(module);
+        }
+
         // Local filesystem modules.
         let path = Path::new(name);
         let format =
@@ -1082,7 +1242,7 @@ impl Loader for FileLoader {
                 }
                 #[cfg(feature = "typescript")]
                 {
-                    let specifier = Url::from_file_path(path).map_err(|()| {
+                    let specifier = path_to_file_url(path).map_err(|()| {
                         Error::new_loading_message(
                             name,
                             "the path cannot be represented as a file URL; use a UTF-8 path",

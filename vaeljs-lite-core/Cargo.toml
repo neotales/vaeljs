@@ -116,6 +116,9 @@ npm = ["dep:vaeljs-npm", "remote", "vaeljs-npm/network"]
 # through `vaeljs-module-policy/typescript` (`deno_ast`). `--no-default-features`
 # keeps `deno_ast` and its parser dependencies out of minimal builds.
 typescript = ["vaeljs-module-policy/typescript"]
+# Bounded in-memory virtual filesystem for module loading and (when `vael-fs`
+# is not enabled) a safe synchronous `vael:fs` virtual surface. Off by default.
+virtual-fs = []
 # Test-only streaming-read counters and remote transport hooks. Never enabled by
 # a normal build.
 test-support = ["vaeljs-remote?/test-support"]
