@@ -25,8 +25,9 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL,
+    WRITE_DAC,
 };
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 
@@ -71,11 +72,17 @@ fn open_security_handle(
         } else {
             FILE_FLAG_OPEN_REPARSE_POINT
         };
+    let access = if follow_symlinks {
+        desired_access
+    } else {
+        // `GetFileInformationByHandle` requires `FILE_READ_ATTRIBUTES` (`0x0080`).
+        desired_access | FILE_READ_ATTRIBUTES
+    };
     // SAFETY: `wide` is NUL-terminated UTF-16; handle is immediately wrapped in `HandleGuard`.
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            desired_access,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             ptr::null(),
             OPEN_EXISTING,

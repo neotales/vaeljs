@@ -1,0 +1,86 @@
+[package]
+name = "vaeljs-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+url = "2"
+vaeljs-archive-core = { path = "../vaeljs-archive-core" }
+vaeljs-crypto-core = { path = "../vaeljs-crypto-core" }
+vaeljs-dbapi = { path = "../vaeljs-dbapi" }
+vaeljs-http-core = { path = "../vaeljs-http-core" }
+vaeljs-manifest = { path = "../vaeljs-manifest" }
+vaeljs-npm = { path = "../vaeljs-npm" }
+vaeljs-remote = { path = "../vaeljs-remote", default-features = false }
+vaeljs-template-core = { path = "../vaeljs-template-core" }
+
+[[bin]]
+name = "jsonc"
+path = "fuzz_targets/jsonc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "archives"
+path = "fuzz_targets/archives.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "semver_exports"
+path = "fuzz_targets/semver_exports.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "npmrc"
+path = "fuzz_targets/npmrc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jsr_url"
+path = "fuzz_targets/jsr_url.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_router_cookies"
+path = "fuzz_targets/http_router_cookies.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sql_rewriter"
+path = "fuzz_targets/sql_rewriter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "templates"
+path = "fuzz_targets/templates.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crypto_envelopes"
+path = "fuzz_targets/crypto_envelopes.rs"
+test = false
+doc = false
+bench = false
