@@ -8,11 +8,11 @@ use serde_json::{Value, json};
 
 use crate::backend::{DocumentContext, TypeCheckerBackend, uri_to_file_path};
 use crate::protocol::{
-    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-    DidSaveTextDocumentParams, InitializeParams, LineIndex, PublishDiagnosticsParams,
-    TextDocumentContentChangeEvent, TextDocumentPositionParams,
+    Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
+    DidOpenTextDocumentParams, DidSaveTextDocumentParams, InitializeParams, LineIndex, Position,
+    PublishDiagnosticsParams, Range, TextDocumentContentChangeEvent, TextDocumentPositionParams,
 };
-use crate::transport::{TransportError, read_message, write_json};
+use crate::transport::{TransportError, read_message, write_json, write_message};
 
 /// Maximum number of simultaneously open documents tracked by [`LspServer`].
 pub const MAX_OPEN_DOCUMENTS: usize = 256;
@@ -28,6 +28,14 @@ pub const MAX_LANGUAGE_ID_BYTES: usize = 128;
 
 /// Maximum number of content change entries in a single `didChange` notification.
 pub const MAX_CONTENT_CHANGES: usize = 1024;
+
+/// Maximum number of incremental (`range: Some(...)`) changes applied in a
+/// single `didChange` notification.
+pub const MAX_INCREMENTAL_CHANGES: usize = 64;
+
+/// Maximum serialized JSON byte size of a `textDocument/publishDiagnostics`
+/// notification payload (4 MiB, well below [`crate::MAX_MESSAGE_BYTES`]).
+pub const MAX_PUBLISH_DIAGNOSTICS_BYTES: usize = 4 * 1024 * 1024;
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -366,15 +374,10 @@ impl<B: TypeCheckerBackend> LspServer<B> {
                 let Some(doc) = self.documents.get(&uri) else {
                     return Ok(());
                 };
-                let Some(updated) =
-                    apply_bounded_changes(&doc.text, &change_params.content_changes)
-                else {
-                    return write_log_warning(
-                        writer,
-                        &format!(
-                            "didChange rejected: document size would exceed {MAX_DOCUMENT_BYTES} bytes"
-                        ),
-                    );
+                let updated = match apply_bounded_changes(&doc.text, &change_params.content_changes)
+                {
+                    Ok(text) => text,
+                    Err(reason) => return write_log_warning(writer, reason),
                 };
                 if let Some(doc_mut) = self.documents.get_mut(&uri) {
                     doc_mut.version = change_params.text_document.version;
@@ -444,59 +447,114 @@ impl<B: TypeCheckerBackend> LspServer<B> {
             workspace_roots: &self.workspace_roots,
         };
         let diagnostics = self.backend.diagnostics(&ctx);
+        let encoded = encode_bounded_publish_diagnostics(uri, Some(doc.version), diagnostics)?;
+        write_message(writer, &encoded)
+    }
+}
+
+fn encode_bounded_publish_diagnostics(
+    uri: &str,
+    version: Option<i64>,
+    diagnostics: Vec<Diagnostic>,
+) -> Result<Vec<u8>, TransportError> {
+    let make_payload = |diags: Vec<Diagnostic>| -> Result<Vec<u8>, TransportError> {
         let notification = json!({
             "jsonrpc": "2.0",
             "method": "textDocument/publishDiagnostics",
             "params": PublishDiagnosticsParams {
                 uri: uri.to_owned(),
-                version: Some(doc.version),
-                diagnostics,
+                version,
+                diagnostics: diags,
             }
         });
-        write_json(writer, &notification)
+        Ok(serde_json::to_vec(&notification)?)
+    };
+
+    let total = diagnostics.len();
+    let encoded = make_payload(diagnostics.clone())?;
+    if encoded.len() <= MAX_PUBLISH_DIAGNOSTICS_BYTES {
+        return Ok(encoded);
     }
+
+    let truncation_notice = |kept: usize| Diagnostic {
+        range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+        severity: Some(DiagnosticSeverity::Warning),
+        code: Some("diagnostics-truncated".to_owned()),
+        source: Some("vaeljs".to_owned()),
+        message: format!(
+            "Diagnostics truncated to {kept} of {total} entries to fit protocol message limit"
+        ),
+    };
+
+    let mut lo = 0usize;
+    let mut hi = total;
+    let mut best: Option<Vec<u8>> = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let mut subset = diagnostics[..mid].to_vec();
+        subset.push(truncation_notice(mid));
+        let candidate = make_payload(subset)?;
+        if candidate.len() <= MAX_PUBLISH_DIAGNOSTICS_BYTES {
+            best = Some(candidate);
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+
+    if let Some(bytes) = best {
+        return Ok(bytes);
+    }
+    make_payload(vec![truncation_notice(0)])
 }
 
 fn apply_bounded_changes(
     initial: &str,
     changes: &[TextDocumentContentChangeEvent],
-) -> Option<String> {
-    // Check single-change payloads before allocating or cloning.
-    for change in changes {
-        if change.text.len() > MAX_DOCUMENT_BYTES {
-            return None;
+) -> Result<String, &'static str> {
+    // If any entry is a full replacement (`range: None`), jump directly to the
+    // last full replacement and apply only the trailing incremental edits.
+    let (mut current, tail) = match changes.iter().rposition(|c| c.range.is_none()) {
+        Some(idx) => {
+            if changes[idx].text.len() > MAX_DOCUMENT_BYTES {
+                return Err("didChange rejected: document size would exceed maximum");
+            }
+            (changes[idx].text.clone(), &changes[idx + 1..])
         }
+        None => (initial.to_owned(), changes),
+    };
+
+    if tail.len() > MAX_INCREMENTAL_CHANGES {
+        return Err("didChange ignored: too many incremental content changes");
     }
 
-    let mut current = initial.to_owned();
-    for change in changes {
-        match change.range {
-            None => {
-                current.clear();
-                current.push_str(&change.text);
+    for change in tail {
+        if change.text.len() > MAX_DOCUMENT_BYTES {
+            return Err("didChange rejected: document size would exceed maximum");
+        }
+        if let Some(range) = change.range {
+            let index = LineIndex::new(&current);
+            let start = index.position_to_offset(&current, range.start);
+            let end = index.position_to_offset(&current, range.end);
+            let (lo, hi) = if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            };
+            let replaced = hi - lo;
+            let resulting_len = current
+                .len()
+                .saturating_sub(replaced)
+                .saturating_add(change.text.len());
+            if resulting_len > MAX_DOCUMENT_BYTES {
+                return Err("didChange rejected: document size would exceed maximum");
             }
-            Some(range) => {
-                let index = LineIndex::new(&current);
-                let start = index.position_to_offset(&current, range.start);
-                let end = index.position_to_offset(&current, range.end);
-                let (lo, hi) = if start <= end {
-                    (start, end)
-                } else {
-                    (end, start)
-                };
-                let replaced = hi - lo;
-                let resulting_len = current
-                    .len()
-                    .saturating_sub(replaced)
-                    .saturating_add(change.text.len());
-                if resulting_len > MAX_DOCUMENT_BYTES {
-                    return None;
-                }
-                current.replace_range(lo..hi, &change.text);
-            }
+            current.replace_range(lo..hi, &change.text);
         }
     }
-    Some(current)
+    Ok(current)
 }
 
 fn collect_workspace_roots(params: &InitializeParams) -> Vec<PathBuf> {

@@ -1091,3 +1091,164 @@ fn caps_diagnostics_on_10k_imports_and_warns_on_oversized_bounds() {
             && m["params"]["type"] == 2
     }));
 }
+
+#[test]
+fn adversarial_operator_and_regex_bypass_chains_never_crash() {
+    let mut client = ClientHarness::new();
+    client.send_request("initialize", json!({}));
+    client.send_notification("initialized", json!({}));
+
+    let adversarial = [
+        ("p1", format!("{}1", "(".repeat(500))),
+        ("p2", format!("{}1;{}", "{".repeat(3000), "}".repeat(3000))),
+        (
+            "p3",
+            format!("a++ / {}1{} / 1;", "(".repeat(2000), ")".repeat(2000)),
+        ),
+        (
+            "p4",
+            format!("x.return / {}1{} / 1;", "(".repeat(2000), ")".repeat(2000)),
+        ),
+        ("p5", format!("type F = {}number;", "() => ".repeat(3000))),
+        (
+            "p6",
+            format!("type T = {}number{};", "A<".repeat(2500), ">".repeat(2500)),
+        ),
+        ("p7", format!("let x = {}true;", "!".repeat(3000))),
+        ("p8", format!("let x = {}c;", "a ? b : ".repeat(2000))),
+        ("p9", format!("{}x();", "if (a) ".repeat(2000))),
+        ("p10", format!("let x = {}1;", "a = ".repeat(2000))),
+    ];
+
+    for (name, src) in &adversarial {
+        client.send_notification(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": format!("file:///virtual/{name}.ts"),
+                    "languageId": "typescript",
+                    "version": 1,
+                    "text": src
+                }
+            }),
+        );
+    }
+
+    // Positive documents must produce 0 diagnostics.
+    let mut semi_free = String::new();
+    for i in 0..500 {
+        semi_free.push_str(&format!("const f_{i} = () => {i}\n"));
+    }
+    let pos_uri = "file:///virtual/pos_valid.ts";
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": pos_uri,
+                "languageId": "typescript",
+                "version": 1,
+                "text": format!(
+                    "{semi_free}const r = /a(b)c/;\nconst cmp = 1 < 2 && 3 < 4;\nconst obj = {{ a: 1, b: 2 }};\nconst arr = [1, 2, 3];\nexport {{ r, cmp, obj, arr }};\n"
+                )
+            }
+        }),
+    );
+
+    client.send_request("shutdown", Value::Null);
+    client.send_notification("exit", Value::Null);
+
+    let (outcome, messages) = client.run();
+    assert!(outcome.clean_exit);
+
+    for (name, _) in &adversarial {
+        let uri = format!("file:///virtual/{name}.ts");
+        let diags = diagnostics_for(&messages, &uri)[0]["params"]["diagnostics"]
+            .as_array()
+            .expect("arr");
+        assert_eq!(diags.len(), 1, "{name}: {diags:?}");
+        assert_eq!(diags[0]["code"], "syntax-nesting-limit");
+    }
+
+    let pos_diags = diagnostics_for(&messages, pos_uri)[0]["params"]["diagnostics"]
+        .as_array()
+        .expect("arr");
+    assert!(pos_diags.is_empty(), "{pos_diags:?}");
+}
+
+#[test]
+fn huge_control_char_specifier_and_many_incremental_changes_are_bounded() {
+    let mut client = ClientHarness::new();
+    client.send_request("initialize", json!({}));
+    client.send_notification("initialized", json!({}));
+
+    let uri = "file:///virtual/ctrl.ts";
+    let huge_spec = format!("import \"VAEL:{}\";\n", "\x01".repeat(1_900_000));
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": uri,
+                "languageId": "typescript",
+                "version": 1,
+                "text": huge_spec
+            }
+        }),
+    );
+
+    // > MAX_INCREMENTAL_CHANGES must warn cleanly without mutating.
+    let too_many_inc: Vec<Value> = (0..70)
+        .map(|_| {
+            json!({
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+                "text": " "
+            })
+        })
+        .collect();
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": uri, "version": 2 },
+            "contentChanges": too_many_inc
+        }),
+    );
+
+    // Multiple full replacements skip directly to the last full replacement.
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": uri, "version": 3 },
+            "contentChanges": [
+                { "range": null, "text": "broken(" },
+                { "range": null, "text": "import { readTextFile } from \"vael:fs\";\nexport { readTextFile };\n" }
+            ]
+        }),
+    );
+
+    client.send_request("shutdown", Value::Null);
+    client.send_notification("exit", Value::Null);
+
+    let (outcome, messages) = client.run();
+    assert!(outcome.clean_exit);
+
+    let diags = diagnostics_for(&messages, uri);
+    assert_eq!(diags.len(), 2); // v1 + v3 (v2 rejected with warning)
+    let v1 = diags[0]["params"]["diagnostics"].as_array().expect("arr");
+    assert_eq!(v1.len(), 1);
+    let msg = v1[0]["message"].as_str().expect("msg");
+    assert!(msg.len() < 1024, "msg too long: {}", msg.len());
+    assert!(!msg.chars().any(char::is_control));
+    assert!(msg.contains("\\u{0001}"), "{msg}");
+    assert!(
+        diags[1]["params"]["diagnostics"]
+            .as_array()
+            .expect("arr")
+            .is_empty()
+    );
+
+    assert!(messages.iter().any(|m| {
+        m.get("method").and_then(Value::as_str) == Some("window/logMessage")
+            && m["params"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("incremental"))
+    }));
+}

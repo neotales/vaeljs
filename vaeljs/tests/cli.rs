@@ -5879,3 +5879,111 @@ fn cli_lsp_profile_lite_no_node_compat_and_no_config_flags_work_over_stdio() {
         "{diag_frame}"
     );
 }
+
+#[test]
+fn cli_lsp_survives_adversarial_nesting_and_oversized_control_specifier() {
+    use std::io::{BufReader, Write as _};
+
+    let mut child = vaeljs_command()
+        .args(["lsp", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn vjs lsp");
+
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let send = |stdin: &mut std::process::ChildStdin, payload: &str| {
+            vaeljs_lsp::write_message(stdin, payload.as_bytes()).expect("write lsp frame");
+        };
+
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+        );
+
+        let nested_regex_bypass = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file:///adv/bypass.ts\",\"languageId\":\"typescript\",\"version\":1,\"text\":\"a++ / {}1{} / 1;\"}}}}}}",
+            "(".repeat(2000),
+            ")".repeat(2000),
+        );
+        send(&mut stdin, &nested_regex_bypass);
+
+        let nested_arrows = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file:///adv/arrows.ts\",\"languageId\":\"typescript\",\"version\":1,\"text\":\"type F = {}number;\"}}}}}}",
+            "() => ".repeat(3000),
+        );
+        send(&mut stdin, &nested_arrows);
+
+        let ctrl_spec = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file:///adv/ctrl.ts\",\"languageId\":\"typescript\",\"version\":1,\"text\":\"import \\\"VAEL:{}\\\";\\n\"}}}}}}",
+            "\\u0001".repeat(1_900_000),
+        );
+        send(&mut stdin, &ctrl_spec);
+
+        // Server must still answer subsequent valid requests cleanly.
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///adv/ok.ts","languageId":"typescript","version":1,"text":"import { readTextFile } from \"vael:fs\";\nreadTextFile(\"x\");\n"}}}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///adv/ok.ts"},"position":{"line":1,"character":4}}}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        );
+        stdin.flush().expect("flush");
+    }
+
+    let stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut frames = Vec::new();
+    while let Some(raw) = vaeljs_lsp::read_message(&mut reader).expect("read lsp response") {
+        assert!(raw.len() <= vaeljs_lsp::MAX_PUBLISH_DIAGNOSTICS_BYTES);
+        frames.push(String::from_utf8(raw).expect("utf8 json"));
+    }
+
+    let output = child.wait_with_output().expect("wait vjs lsp");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.contains("file:///adv/bypass.ts") && f.contains("syntax-nesting-limit")),
+        "{frames:?}"
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.contains("file:///adv/arrows.ts") && f.contains("syntax-nesting-limit")),
+        "{frames:?}"
+    );
+    let ctrl_diag = frames
+        .iter()
+        .find(|f| f.contains("file:///adv/ctrl.ts"))
+        .expect("ctrl diag");
+    assert!(ctrl_diag.len() < 2048);
+    assert!(ctrl_diag.contains("non-canonical-builtin-scheme"));
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.contains("\"id\":2") && f.contains("export function readTextFile")),
+        "{frames:?}"
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.contains("\"id\":3") && f.contains("\"result\":null")),
+        "{frames:?}"
+    );
+}

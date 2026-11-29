@@ -27,12 +27,13 @@ pub mod transport;
 use std::io::{self, BufRead, BufReader, Write};
 
 pub use backend::{
-    DocumentContext, LspOptions, MAX_AST_DEPTH, MAX_DIAGNOSTICS_PER_DOC, MAX_SYNTAX_NESTING_DEPTH,
-    TypeCheckerBackend, VaelBuiltinBackend,
+    DocumentContext, LspOptions, MAX_AST_DEPTH, MAX_DIAGNOSTIC_PREVIEW_CHARS,
+    MAX_DIAGNOSTICS_PER_DOC, MAX_SYNTAX_NESTING_DEPTH, TypeCheckerBackend, VaelBuiltinBackend,
 };
 pub use server::{
-    LspServer, MAX_CONTENT_CHANGES, MAX_DOCUMENT_BYTES, MAX_LANGUAGE_ID_BYTES, MAX_OPEN_DOCUMENTS,
-    MAX_URI_BYTES, RunOutcome,
+    LspServer, MAX_CONTENT_CHANGES, MAX_DOCUMENT_BYTES, MAX_INCREMENTAL_CHANGES,
+    MAX_LANGUAGE_ID_BYTES, MAX_OPEN_DOCUMENTS, MAX_PUBLISH_DIAGNOSTICS_BYTES, MAX_URI_BYTES,
+    RunOutcome,
 };
 pub use transport::{
     MAX_HEADER_LINES, MAX_MESSAGE_BYTES, TransportError, read_message, write_message,

@@ -49,6 +49,13 @@ pub const MAX_DIAGNOSTICS_PER_DOC: usize = 512;
 /// Maximum input byte length considered when computing Levenshtein suggestions.
 const MAX_EDIT_DISTANCE_INPUT_BYTES: usize = 256;
 
+/// Maximum characters of a user specifier/symbol/path interpolated into a
+/// diagnostic message.
+pub const MAX_DIAGNOSTIC_PREVIEW_CHARS: usize = 160;
+
+/// Stack size (16 MiB) for the dedicated parser thread running `deno_ast`.
+const PARSER_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
+
 /// Configuration options for [`VaelBuiltinBackend`] and [`crate::LspServer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspOptions {
@@ -247,7 +254,18 @@ impl TypeCheckerBackend for VaelBuiltinBackend {
     }
 
     fn initial_workspace_roots(&self) -> Vec<PathBuf> {
-        self.canonical_project_root.iter().cloned().collect()
+        let mut roots = Vec::new();
+        if let Some(root) = &self.canonical_project_root {
+            roots.push(root.clone());
+        }
+        if roots.is_empty()
+            && let Some(cfg) = &self.options.config_path
+            && let Ok(canon) = std::fs::canonicalize(cfg)
+            && let Some(parent) = canon.parent()
+        {
+            roots.push(parent.to_path_buf());
+        }
+        roots
     }
 
     fn diagnostics(&self, doc: &DocumentContext<'_>) -> Vec<Diagnostic> {
@@ -452,17 +470,19 @@ impl VaelBuiltinBackend {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         let spec = site.specifier.as_str();
+        let spec_preview = sanitize_for_diagnostic(spec, MAX_DIAGNOSTIC_PREVIEW_CHARS);
 
         if let Some((scheme, rest)) = spec.split_once(':') {
             if scheme.eq_ignore_ascii_case("vael") {
                 if scheme != "vael" {
+                    let rest_preview = sanitize_for_diagnostic(rest, MAX_DIAGNOSTIC_PREVIEW_CHARS);
                     diagnostics.push(Diagnostic {
                         range: site.specifier_range,
                         severity: Some(DiagnosticSeverity::Error),
                         code: Some("non-canonical-builtin-scheme".to_owned()),
                         source: Some(DIAGNOSTIC_SOURCE.to_owned()),
                         message: format!(
-                            "Non-canonical VaelJS built-in specifier \"{spec}\"; built-in schemes must be lowercase (use \"vael:{rest}\")"
+                            "Non-canonical VaelJS built-in specifier \"{spec_preview}\"; built-in schemes must be lowercase (use \"vael:{rest_preview}\")"
                         ),
                     });
                     return;
@@ -476,7 +496,9 @@ impl VaelBuiltinBackend {
                         severity: Some(DiagnosticSeverity::Error),
                         code: Some("unknown-vael-module".to_owned()),
                         source: Some(DIAGNOSTIC_SOURCE.to_owned()),
-                        message: format!("Unknown VaelJS built-in module \"{spec}\"{suggestion}"),
+                        message: format!(
+                            "Unknown VaelJS built-in module \"{spec_preview}\"{suggestion}"
+                        ),
                     });
                     return;
                 };
@@ -486,13 +508,14 @@ impl VaelBuiltinBackend {
 
             if scheme.eq_ignore_ascii_case("node") {
                 if scheme != "node" {
+                    let rest_preview = sanitize_for_diagnostic(rest, MAX_DIAGNOSTIC_PREVIEW_CHARS);
                     diagnostics.push(Diagnostic {
                         range: site.specifier_range,
                         severity: Some(DiagnosticSeverity::Error),
                         code: Some("non-canonical-builtin-scheme".to_owned()),
                         source: Some(DIAGNOSTIC_SOURCE.to_owned()),
                         message: format!(
-                            "Non-canonical Node.js built-in specifier \"{spec}\"; built-in schemes must be lowercase (use \"node:{rest}\")"
+                            "Non-canonical Node.js built-in specifier \"{spec_preview}\"; built-in schemes must be lowercase (use \"node:{rest_preview}\")"
                         ),
                     });
                     return;
@@ -514,7 +537,7 @@ impl VaelBuiltinBackend {
                     validate_module_members(site, mod_doc, diagnostics);
                     return;
                 }
-                let message = unsupported_node_message(spec, &self.dts_index);
+                let message = unsupported_node_message(spec, &spec_preview, &self.dts_index);
                 diagnostics.push(Diagnostic {
                     range: site.specifier_range,
                     severity: Some(DiagnosticSeverity::Error),
@@ -537,7 +560,7 @@ impl VaelBuiltinBackend {
                     severity: Some(DiagnosticSeverity::Error),
                     code: Some("forbidden-module-extension".to_owned()),
                     source: Some(DIAGNOSTIC_SOURCE.to_owned()),
-                    message: reason,
+                    message: sanitize_for_diagnostic(&reason, MAX_DIAGNOSTIC_PREVIEW_CHARS * 2),
                 });
                 return;
             }
@@ -558,7 +581,7 @@ impl VaelBuiltinBackend {
                                 severity: Some(DiagnosticSeverity::Error),
                                 code: Some("missing-relative-import".to_owned()),
                                 source: Some(DIAGNOSTIC_SOURCE.to_owned()),
-                                message: format!("Cannot find module \"{spec}\""),
+                                message: format!("Cannot find module \"{spec_preview}\""),
                             });
                         }
                     }
@@ -569,7 +592,7 @@ impl VaelBuiltinBackend {
                             code: Some("workspace-escape".to_owned()),
                             source: Some(DIAGNOSTIC_SOURCE.to_owned()),
                             message: format!(
-                                "Import \"{spec}\" resolves outside the workspace boundary"
+                                "Import \"{spec_preview}\" resolves outside the workspace boundary"
                             ),
                         });
                     }
@@ -579,7 +602,7 @@ impl VaelBuiltinBackend {
                             severity: Some(DiagnosticSeverity::Error),
                             code: Some("missing-relative-import".to_owned()),
                             source: Some(DIAGNOSTIC_SOURCE.to_owned()),
-                            message: format!("Cannot find module \"{spec}\""),
+                            message: format!("Cannot find module \"{spec_preview}\""),
                         });
                     }
                 }
@@ -598,7 +621,10 @@ impl VaelBuiltinBackend {
                             severity: Some(DiagnosticSeverity::Error),
                             code: Some("forbidden-module-extension".to_owned()),
                             source: Some(DIAGNOSTIC_SOURCE.to_owned()),
-                            message: reason,
+                            message: sanitize_for_diagnostic(
+                                &reason,
+                                MAX_DIAGNOSTIC_PREVIEW_CHARS * 2,
+                            ),
                         });
                         return;
                     }
@@ -612,7 +638,7 @@ impl VaelBuiltinBackend {
                                         code: Some("missing-mapped-import".to_owned()),
                                         source: Some(DIAGNOSTIC_SOURCE.to_owned()),
                                         message: format!(
-                                            "Mapped import \"{spec}\" points to a missing file"
+                                            "Mapped import \"{spec_preview}\" points to a missing file"
                                         ),
                                     });
                                 }
@@ -624,7 +650,7 @@ impl VaelBuiltinBackend {
                                     code: Some("workspace-escape".to_owned()),
                                     source: Some(DIAGNOSTIC_SOURCE.to_owned()),
                                     message: format!(
-                                        "Mapped import \"{spec}\" resolves outside the workspace boundary"
+                                        "Mapped import \"{spec_preview}\" resolves outside the workspace boundary"
                                     ),
                                 });
                             }
@@ -635,7 +661,7 @@ impl VaelBuiltinBackend {
                                     code: Some("missing-mapped-import".to_owned()),
                                     source: Some(DIAGNOSTIC_SOURCE.to_owned()),
                                     message: format!(
-                                        "Mapped import \"{spec}\" points to a missing file"
+                                        "Mapped import \"{spec_preview}\" points to a missing file"
                                     ),
                                 });
                             }
@@ -650,7 +676,10 @@ impl VaelBuiltinBackend {
                         severity: Some(DiagnosticSeverity::Error),
                         code: Some("invalid-manifest-import".to_owned()),
                         source: Some(DIAGNOSTIC_SOURCE.to_owned()),
-                        message: err.to_string(),
+                        message: sanitize_for_diagnostic(
+                            &err.to_string(),
+                            MAX_DIAGNOSTIC_PREVIEW_CHARS * 2,
+                        ),
                     });
                     return;
                 }
@@ -670,7 +699,7 @@ impl VaelBuiltinBackend {
                 code: Some("bare-node-specifier".to_owned()),
                 source: Some(DIAGNOSTIC_SOURCE.to_owned()),
                 message: format!(
-                    "Bare Node.js built-in module \"{spec}\" is not resolved automatically; use \"node:{spec}\" or \"vael:{vael_alt}\""
+                    "Bare Node.js built-in module \"{spec_preview}\" is not resolved automatically; use \"node:{spec_preview}\" or \"vael:{vael_alt}\""
                 ),
             });
         }
@@ -926,6 +955,8 @@ fn validate_module_members(
                     }
                     BindingKind::Named(name) => {
                         if !mod_doc.symbols.contains_key(name) {
+                            let name_preview =
+                                sanitize_for_diagnostic(name, MAX_DIAGNOSTIC_PREVIEW_CHARS);
                             let suggestion = suggest_closest(
                                 name,
                                 mod_doc.symbols.keys().map(String::as_str),
@@ -939,7 +970,7 @@ fn validate_module_members(
                                 code: Some("unknown-named-export".to_owned()),
                                 source: Some(DIAGNOSTIC_SOURCE.to_owned()),
                                 message: format!(
-                                    "Module \"{}\" has no exported member \"{name}\"{suggestion}",
+                                    "Module \"{}\" has no exported member \"{name_preview}\"{suggestion}",
                                     mod_doc.specifier
                                 ),
                             });
@@ -965,6 +996,8 @@ fn validate_module_members(
                         });
                     }
                 } else if !mod_doc.symbols.contains_key(&spec.orig_name) {
+                    let orig_preview =
+                        sanitize_for_diagnostic(&spec.orig_name, MAX_DIAGNOSTIC_PREVIEW_CHARS);
                     let suggestion = suggest_closest(
                         &spec.orig_name,
                         mod_doc.symbols.keys().map(String::as_str),
@@ -978,8 +1011,8 @@ fn validate_module_members(
                         code: Some("unknown-named-export".to_owned()),
                         source: Some(DIAGNOSTIC_SOURCE.to_owned()),
                         message: format!(
-                            "Module \"{}\" has no exported member \"{}\"{suggestion}",
-                            mod_doc.specifier, spec.orig_name
+                            "Module \"{}\" has no exported member \"{orig_preview}\"{suggestion}",
+                            mod_doc.specifier
                         ),
                     });
                 }
@@ -989,7 +1022,7 @@ fn validate_module_members(
     }
 }
 
-fn unsupported_node_message(specifier: &str, dts_index: &DtsIndex) -> String {
+fn unsupported_node_message(specifier: &str, spec_preview: &str, dts_index: &DtsIndex) -> String {
     match specifier {
         "node:sqlite" => {
             "Unsupported Node.js module \"node:sqlite\"; use \"vael:db\" for SQLite and SQL databases"
@@ -997,7 +1030,7 @@ fn unsupported_node_message(specifier: &str, dts_index: &DtsIndex) -> String {
         }
         "node:test" | "node:test/reporters" => {
             format!(
-                "Unsupported Node.js module \"{specifier}\"; use \"vael:test\" for the VaelJS test runner"
+                "Unsupported Node.js module \"{spec_preview}\"; use \"vael:test\" for the VaelJS test runner"
             )
         }
         "node:vm" => {
@@ -1010,13 +1043,13 @@ fn unsupported_node_message(specifier: &str, dts_index: &DtsIndex) -> String {
                 .is_some_and(is_known_bare_node_module)
             {
                 format!(
-                    "Unsupported Node.js built-in module \"{specifier}\"; it is not available in VaelJS"
+                    "Unsupported Node.js built-in module \"{spec_preview}\"; it is not available in VaelJS"
                 )
             } else {
                 let suggestion = suggest_closest(specifier, dts_index.node_specifiers(), 3)
                     .map(|best| format!("; did you mean \"{best}\"?"))
                     .unwrap_or_default();
-                format!("Unknown Node.js module \"{specifier}\"{suggestion}")
+                format!("Unknown Node.js module \"{spec_preview}\"{suggestion}")
             }
         }
     }
@@ -1152,14 +1185,9 @@ fn analyze_document(
     let specifier =
         Url::parse(uri).unwrap_or_else(|_| Url::parse("file:///untitled.ts").expect("static url"));
 
-    let parsed = match parse_module(ParseParams {
-        specifier: specifier.clone(),
-        text: parse_text.into(),
-        media_type,
-        capture_tokens: false,
-        scope_analysis: false,
-        maybe_syntax: None,
-    }) {
+    let (parse_result, strip_error) =
+        parse_and_strip_on_large_stack(&specifier, parse_text, media_type);
+    let parsed = match parse_result {
         Ok(parsed) => parsed,
         Err(diag) => {
             let syntax_diagnostics = vec![parse_diag_to_lsp(&diag, bom_offset, text, line_index)];
@@ -1178,8 +1206,7 @@ fn analyze_document(
         .collect();
 
     if syntax_diagnostics.is_empty()
-        && matches!(media_type, MediaType::TypeScript | MediaType::Mts)
-        && let Err(reason) = strip_typescript(&specifier, parse_text.to_owned())
+        && let Some(reason) = strip_error
     {
         let range = extract_strip_error_range(&specifier, &reason, bom_offset, text, line_index);
         syntax_diagnostics.push(Diagnostic {
@@ -1187,7 +1214,7 @@ fn analyze_document(
             severity: Some(DiagnosticSeverity::Error),
             code: Some("non-erasable-typescript".to_owned()),
             source: Some(DIAGNOSTIC_SOURCE.to_owned()),
-            message: reason,
+            message: sanitize_for_diagnostic(&reason, MAX_DIAGNOSTIC_PREVIEW_CHARS * 4),
         });
     }
 
@@ -1402,8 +1429,69 @@ fn analyze_document(
     }
 }
 
-/// Linear-time pre-parse delimiter nesting scanner protecting `deno_ast` from
-/// stack overflow on deeply nested inputs.
+fn parse_and_strip_on_large_stack(
+    specifier: &Url,
+    parse_text: &str,
+    media_type: MediaType,
+) -> (
+    Result<deno_ast::ParsedSource, deno_ast::ParseDiagnostic>,
+    Option<String>,
+) {
+    let spec_owned = specifier.clone();
+    let text_owned = parse_text.to_owned();
+    let run_parse = move || {
+        let parsed = parse_module(ParseParams {
+            specifier: spec_owned.clone(),
+            text: text_owned.clone().into(),
+            media_type,
+            capture_tokens: false,
+            scope_analysis: false,
+            maybe_syntax: None,
+        });
+        let strip_error = match &parsed {
+            Ok(source)
+                if source.diagnostics().is_empty()
+                    && matches!(media_type, MediaType::TypeScript | MediaType::Mts) =>
+            {
+                strip_typescript(&spec_owned, text_owned).err()
+            }
+            _ => None,
+        };
+        (parsed, strip_error)
+    };
+
+    if let Ok(handle) = std::thread::Builder::new()
+        .name("vaeljs-lsp-parse".to_owned())
+        .stack_size(PARSER_THREAD_STACK_BYTES)
+        .spawn(run_parse)
+        && let Ok(res) = handle.join()
+    {
+        return res;
+    }
+
+    let parsed = parse_module(ParseParams {
+        specifier: specifier.clone(),
+        text: parse_text.into(),
+        media_type,
+        capture_tokens: false,
+        scope_analysis: false,
+        maybe_syntax: None,
+    });
+    let strip_error = match &parsed {
+        Ok(source)
+            if source.diagnostics().is_empty()
+                && matches!(media_type, MediaType::TypeScript | MediaType::Mts) =>
+        {
+            strip_typescript(specifier, parse_text.to_owned()).err()
+        }
+        _ => None,
+    };
+    (parsed, strip_error)
+}
+
+/// Fail-closed linear pre-parse guard protecting `deno_ast` from stack
+/// overflow on deeply nested brackets, nested generics, or right-/prefix-recursive
+/// operator and keyword chains.
 fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Mode {
@@ -1412,16 +1500,18 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
         BlockComment,
         String(u8),
         Template,
-        Regex,
     }
 
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut depth = 0usize;
+    let mut stmt_angle_count = 0usize;
+    let mut stmt_chain_count = 0usize;
     let mut mode = Mode::Normal;
-    let mut regex_char_class = false;
-    let mut allows_regex = true;
+    let mut at_line_start = true;
+    let mut prev_was_dot = false;
+    let mut prev_was_sign = false;
     let mut template_braces: Vec<usize> = Vec::new();
 
     while i < len {
@@ -1430,43 +1520,43 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
             Mode::LineComment => {
                 if b == b'\n' {
                     mode = Mode::Normal;
+                    at_line_start = true;
+                    prev_was_dot = false;
+                    prev_was_sign = false;
                 }
                 i += 1;
             }
             Mode::BlockComment => {
                 if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
                     mode = Mode::Normal;
+                    prev_was_dot = false;
+                    prev_was_sign = false;
                     i += 2;
                 } else {
+                    if b == b'\n' {
+                        at_line_start = true;
+                    }
                     i += 1;
                 }
             }
             Mode::String(quote) => {
                 if b == b'\\' {
+                    if i + 1 < len && bytes[i + 1] == b'\n' {
+                        at_line_start = true;
+                    }
                     i = (i + 2).min(len);
                 } else if b == quote {
                     mode = Mode::Normal;
-                    allows_regex = false;
-                    i += 1;
-                } else {
-                    i += 1;
-                }
-            }
-            Mode::Regex => {
-                if b == b'\\' {
-                    i = (i + 2).min(len);
-                } else if b == b'[' {
-                    regex_char_class = true;
-                    i += 1;
-                } else if b == b']' && regex_char_class {
-                    regex_char_class = false;
-                    i += 1;
-                } else if b == b'/' && !regex_char_class {
-                    mode = Mode::Normal;
-                    allows_regex = false;
+                    at_line_start = false;
+                    prev_was_dot = false;
+                    prev_was_sign = false;
                     i += 1;
                 } else if b == b'\n' {
+                    // JS single-line strings cannot span unescaped newlines; fail closed.
                     mode = Mode::Normal;
+                    at_line_start = true;
+                    prev_was_dot = false;
+                    prev_was_sign = false;
                     i += 1;
                 } else {
                     i += 1;
@@ -1477,7 +1567,9 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
                     i = (i + 2).min(len);
                 } else if b == b'`' {
                     mode = Mode::Normal;
-                    allows_regex = false;
+                    at_line_start = false;
+                    prev_was_dot = false;
+                    prev_was_sign = false;
                     i += 1;
                 } else if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
                     template_braces.push(depth);
@@ -1486,97 +1578,294 @@ fn check_syntax_nesting(text: &str, max_depth: usize) -> Option<(usize, usize)> 
                         return Some((i + 1, (i + 2).min(len)));
                     }
                     mode = Mode::Normal;
-                    allows_regex = true;
+                    at_line_start = false;
+                    prev_was_dot = false;
+                    prev_was_sign = false;
                     i += 2;
                 } else {
+                    if b == b'\n' {
+                        at_line_start = true;
+                    }
                     i += 1;
                 }
             }
             Mode::Normal => {
                 if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
                     mode = Mode::LineComment;
+                    prev_was_sign = false;
                     i += 2;
                     continue;
                 }
                 if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
                     mode = Mode::BlockComment;
+                    prev_was_sign = false;
                     i += 2;
-                    continue;
-                }
-                if b == b'/' && allows_regex {
-                    mode = Mode::Regex;
-                    regex_char_class = false;
-                    i += 1;
                     continue;
                 }
                 if b == b'"' || b == b'\'' {
                     mode = Mode::String(b);
+                    at_line_start = false;
+                    prev_was_dot = false;
+                    prev_was_sign = false;
                     i += 1;
                     continue;
                 }
                 if b == b'`' {
                     mode = Mode::Template;
+                    at_line_start = false;
+                    prev_was_dot = false;
+                    prev_was_sign = false;
                     i += 1;
                     continue;
                 }
+
+                if b == b'\n' {
+                    at_line_start = true;
+                    i += 1;
+                    continue;
+                }
+                if b.is_ascii_whitespace() {
+                    i += 1;
+                    continue;
+                }
+
+                if is_ident_byte(b) {
+                    let start = i;
+                    i += 1;
+                    while i < len && is_ident_byte(bytes[i]) {
+                        i += 1;
+                    }
+                    let word = &text[start..i];
+                    if at_line_start
+                        && depth == 0
+                        && !prev_was_dot
+                        && matches!(
+                            word,
+                            "const"
+                                | "let"
+                                | "var"
+                                | "function"
+                                | "class"
+                                | "export"
+                                | "import"
+                                | "type"
+                                | "interface"
+                                | "return"
+                        )
+                    {
+                        stmt_angle_count = 0;
+                        stmt_chain_count = 0;
+                    }
+                    if !prev_was_dot
+                        && matches!(
+                            word,
+                            "if" | "while"
+                                | "for"
+                                | "with"
+                                | "await"
+                                | "yield"
+                                | "typeof"
+                                | "void"
+                                | "delete"
+                                | "new"
+                                | "keyof"
+                                | "readonly"
+                                | "extends"
+                                | "infer"
+                        )
+                    {
+                        stmt_chain_count += 1;
+                        if stmt_chain_count > max_depth {
+                            return Some((start, i));
+                        }
+                    }
+                    at_line_start = false;
+                    prev_was_dot = false;
+                    prev_was_sign = false;
+                    continue;
+                }
+
+                at_line_start = false;
+
                 match b {
-                    b'(' | b'{' | b'[' => {
+                    b'(' | b'[' => {
                         depth += 1;
                         if depth > max_depth {
                             return Some((i, (i + 1).min(len)));
                         }
-                        allows_regex = true;
+                        prev_was_dot = false;
+                        prev_was_sign = false;
+                        i += 1;
+                    }
+                    b'{' => {
+                        depth += 1;
+                        if depth > max_depth {
+                            return Some((i, (i + 1).min(len)));
+                        }
+                        stmt_angle_count = 0;
+                        stmt_chain_count = 0;
+                        prev_was_dot = false;
+                        prev_was_sign = false;
                         i += 1;
                     }
                     b')' | b']' => {
                         depth = depth.saturating_sub(1);
-                        allows_regex = false;
+                        prev_was_dot = false;
+                        prev_was_sign = false;
                         i += 1;
                     }
                     b'}' => {
                         depth = depth.saturating_sub(1);
+                        stmt_angle_count = 0;
+                        stmt_chain_count = 0;
                         if template_braces.last().copied() == Some(depth) {
                             template_braces.pop();
                             mode = Mode::Template;
-                        } else {
-                            allows_regex = false;
                         }
+                        prev_was_dot = false;
+                        prev_was_sign = false;
                         i += 1;
                     }
-                    b';' | b',' | b'=' | b':' | b'?' | b'!' | b'&' | b'|' | b'+' | b'-' | b'*'
-                    | b'%' | b'<' | b'>' | b'^' | b'~' => {
-                        allows_regex = true;
+                    b';' => {
+                        stmt_angle_count = 0;
+                        stmt_chain_count = 0;
+                        prev_was_dot = false;
+                        prev_was_sign = false;
                         i += 1;
                     }
-                    b if b.is_ascii_whitespace() => {
+                    b',' => {
+                        stmt_chain_count = 0;
+                        prev_was_dot = false;
+                        prev_was_sign = false;
                         i += 1;
                     }
-                    b if is_ident_byte(b) => {
-                        let start = i;
+                    b'.' => {
+                        prev_was_dot = true;
+                        prev_was_sign = false;
                         i += 1;
-                        while i < len && is_ident_byte(bytes[i]) {
+                    }
+                    b'<' => {
+                        prev_was_dot = false;
+                        prev_was_sign = false;
+                        if i + 1 < len && bytes[i + 1] == b'=' {
+                            i += 2;
+                        } else if i + 1 < len && bytes[i + 1] == b'<' {
+                            if i + 2 < len && bytes[i + 2] == b'=' {
+                                i += 3;
+                            } else {
+                                i += 2;
+                            }
+                        } else {
+                            stmt_angle_count += 1;
+                            if stmt_angle_count > max_depth {
+                                return Some((i, (i + 1).min(len)));
+                            }
                             i += 1;
                         }
-                        let word = &text[start..i];
-                        allows_regex = matches!(
-                            word,
-                            "return"
-                                | "throw"
-                                | "case"
-                                | "yield"
-                                | "await"
-                                | "typeof"
-                                | "void"
-                                | "delete"
-                                | "in"
-                                | "of"
-                                | "instanceof"
-                                | "new"
-                                | "else"
-                        );
+                    }
+                    b'>' => {
+                        prev_was_dot = false;
+                        prev_was_sign = false;
+                        if i + 1 < len && bytes[i + 1] == b'=' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    b'=' => {
+                        prev_was_dot = false;
+                        prev_was_sign = false;
+                        if i + 1 < len && bytes[i + 1] == b'>' {
+                            stmt_chain_count += 1;
+                            if stmt_chain_count > max_depth {
+                                return Some((i, (i + 2).min(len)));
+                            }
+                            i += 2;
+                        } else if i + 1 < len && bytes[i + 1] == b'=' {
+                            if i + 2 < len && bytes[i + 2] == b'=' {
+                                i += 3;
+                            } else {
+                                i += 2;
+                            }
+                        } else {
+                            stmt_chain_count += 1;
+                            if stmt_chain_count > max_depth {
+                                return Some((i, (i + 1).min(len)));
+                            }
+                            i += 1;
+                        }
+                    }
+                    b'!' => {
+                        prev_was_dot = false;
+                        prev_was_sign = false;
+                        if i + 1 < len && bytes[i + 1] == b'=' {
+                            if i + 2 < len && bytes[i + 2] == b'=' {
+                                i += 3;
+                            } else {
+                                i += 2;
+                            }
+                        } else {
+                            stmt_chain_count += 1;
+                            if stmt_chain_count > max_depth {
+                                return Some((i, (i + 1).min(len)));
+                            }
+                            i += 1;
+                        }
+                    }
+                    b'?' => {
+                        prev_was_dot = false;
+                        prev_was_sign = false;
+                        if i + 1 < len && bytes[i + 1] == b'.' {
+                            i += 2;
+                        } else {
+                            stmt_chain_count += 1;
+                            if stmt_chain_count > max_depth {
+                                return Some((i, (i + 1).min(len)));
+                            }
+                            i += 1;
+                        }
+                    }
+                    b'*' => {
+                        prev_was_dot = false;
+                        prev_was_sign = false;
+                        if i + 1 < len && bytes[i + 1] == b'*' {
+                            stmt_chain_count += 1;
+                            if stmt_chain_count > max_depth {
+                                return Some((i, (i + 2).min(len)));
+                            }
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    b'~' | b':' => {
+                        prev_was_dot = false;
+                        prev_was_sign = false;
+                        stmt_chain_count += 1;
+                        if stmt_chain_count > max_depth {
+                            return Some((i, (i + 1).min(len)));
+                        }
+                        i += 1;
+                    }
+                    b'+' | b'-' => {
+                        prev_was_dot = false;
+                        if i + 1 < len && bytes[i + 1] == b {
+                            prev_was_sign = false;
+                            i += 2;
+                        } else {
+                            if prev_was_sign {
+                                stmt_chain_count += 1;
+                                if stmt_chain_count > max_depth {
+                                    return Some((i, (i + 1).min(len)));
+                                }
+                            }
+                            prev_was_sign = true;
+                            i += 1;
+                        }
                     }
                     _ => {
-                        allows_regex = false;
+                        prev_was_dot = false;
+                        prev_was_sign = false;
                         i += 1;
                     }
                 }
@@ -2188,7 +2477,7 @@ fn parse_diag_to_lsp(
         severity: Some(DiagnosticSeverity::Error),
         code: Some(diag.code().into_owned()),
         source: Some(DIAGNOSTIC_SOURCE.to_owned()),
-        message: diag.message().into_owned(),
+        message: sanitize_for_diagnostic(&diag.message(), MAX_DIAGNOSTIC_PREVIEW_CHARS * 4),
     }
 }
 
@@ -2867,6 +3156,34 @@ fn edit_distance(a: &str, b: &str, max_dist: usize) -> usize {
     prev[b_chars.len()]
 }
 
+/// Escapes ASCII control characters (`< 0x20` or `0x7F`) and truncates output
+/// to at most `max_chars` characters with `"..."` when exceeded.
+pub(crate) fn sanitize_for_diagnostic(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut truncated = false;
+
+    for ch in raw.chars() {
+        let escaped: std::borrow::Cow<'_, str> = if ch.is_control() {
+            std::borrow::Cow::Owned(format!("\\u{{{:04x}}}", ch as u32))
+        } else {
+            std::borrow::Cow::Owned(ch.to_string())
+        };
+        let piece_chars = escaped.chars().count();
+        if count + piece_chars > max_chars {
+            truncated = true;
+            break;
+        }
+        out.push_str(&escaped);
+        count += piece_chars;
+    }
+
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2880,17 +3197,65 @@ mod tests {
     }
 
     #[test]
-    fn syntax_nesting_guard_ignores_strings_comments_and_catches_deep_nesting() {
+    fn sanitize_for_diagnostic_escapes_controls_and_bounds_huge_inputs() {
+        let raw = format!("VAEL:{}", "\x01".repeat(1_900_000));
+        let sanitized = sanitize_for_diagnostic(&raw, MAX_DIAGNOSTIC_PREVIEW_CHARS);
+        assert!(sanitized.starts_with("VAEL:\\u{0001}"));
+        assert!(sanitized.ends_with("..."));
+        assert!(sanitized.chars().count() <= MAX_DIAGNOSTIC_PREVIEW_CHARS + 3);
+        assert!(!sanitized.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn syntax_nesting_guard_catches_all_adversarial_chains_and_allows_valid_code() {
+        let adversarial = [
+            format!("{}1", "(".repeat(500)),
+            format!("{}1;{}", "{".repeat(3000), "}".repeat(3000)),
+            format!("a++ / {}1{} / 1;", "(".repeat(2000), ")".repeat(2000)),
+            format!("x.return / {}1{} / 1;", "(".repeat(2000), ")".repeat(2000)),
+            format!("type F = {}number;", "() => ".repeat(3000)),
+            format!("type T = {}number{};", "A<".repeat(2500), ">".repeat(2500)),
+            format!("let x = {}true;", "!".repeat(3000)),
+            format!("let x = {}c;", "a ? b : ".repeat(2000)),
+            format!("{}x();", "if (a) ".repeat(2000)),
+            format!("let x = {}1;", "a = ".repeat(2000)),
+            format!("let x = {}1;", "+ - ".repeat(1000)),
+        ];
+        for payload in adversarial {
+            assert!(
+                check_syntax_nesting(&payload, MAX_SYNTAX_NESTING_DEPTH).is_some(),
+                "expected nesting limit rejection for payload starting with {:?}",
+                &payload[..payload.len().min(48)]
+            );
+        }
+
+        // Positive cases: zero false positives.
         let in_string = format!("const s = \"{}\";", "(".repeat(500));
         assert!(check_syntax_nesting(&in_string, MAX_SYNTAX_NESTING_DEPTH).is_none());
 
         let in_comment = format!("// {}\nconst ok = 1;", "{".repeat(500));
         assert!(check_syntax_nesting(&in_comment, MAX_SYNTAX_NESTING_DEPTH).is_none());
 
-        let deep_parens = format!("{}1", "(".repeat(500));
-        assert!(check_syntax_nesting(&deep_parens, MAX_SYNTAX_NESTING_DEPTH).is_some());
+        let mut semicolon_free = String::new();
+        for i in 0..500 {
+            semicolon_free.push_str(&format!("const f_{i} = () => {i}\n"));
+        }
+        assert!(check_syntax_nesting(&semicolon_free, MAX_SYNTAX_NESTING_DEPTH).is_none());
 
-        let deep_braces = format!("{}1;{}", "{".repeat(3000), "}".repeat(3000));
-        assert!(check_syntax_nesting(&deep_braces, MAX_SYNTAX_NESTING_DEPTH).is_some());
+        assert!(check_syntax_nesting("const r = /a(b)c/;", MAX_SYNTAX_NESTING_DEPTH).is_none());
+        assert!(
+            check_syntax_nesting("const ok = a < b && c < d;", MAX_SYNTAX_NESTING_DEPTH).is_none()
+        );
+
+        let mut big_obj = String::from("const obj = {\n");
+        for i in 0..500 {
+            big_obj.push_str(&format!("  k_{i}: {i},\n"));
+        }
+        big_obj.push_str("};\nconst arr = [");
+        for i in 0..500 {
+            big_obj.push_str(&format!("{i}, "));
+        }
+        big_obj.push_str("];");
+        assert!(check_syntax_nesting(&big_obj, MAX_SYNTAX_NESTING_DEPTH).is_none());
     }
 }
