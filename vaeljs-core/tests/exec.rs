@@ -624,6 +624,9 @@ if (st.success !== false) {
 #[test]
 fn path_finder_and_command_log_hooks_v8() {
     let dir = tempfile::tempdir().expect("tempdir");
+    #[cfg(windows)]
+    let tool_path = dir.path().join("custom-v8-tool.cmd");
+    #[cfg(not(windows))]
     let tool_path = dir.path().join("custom-v8-tool");
     #[cfg(unix)]
     {

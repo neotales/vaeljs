@@ -296,15 +296,43 @@ jobs:
             fi
           }
 
+          if ! command -v zstd >/dev/null 2>&1; then
+            if [ "$(uname -s)" = "Darwin" ]; then
+              brew install zstd
+            else
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends zstd
+            fi
+          fi
+
+          pack_tar_zst() {
+            local src_dir="$1"
+            local out_file="$2"
+            shift 2
+            if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+              tar -C "${src_dir}" \
+                --sort=name \
+                --mtime="@${source_epoch}" \
+                --numeric-owner \
+                --owner=0 \
+                --group=0 \
+                -cf - "$@" | zstd -q -19 -f -o "${out_file}"
+            else
+              COPYFILE_DISABLE=1 tar -C "${src_dir}" -cf - "$@" | zstd -q -19 -f -o "${out_file}"
+            fi
+          }
+
           install -m 0755 "target/${target}/release/vjs" "stage/vjs/vjs"
           install -m 0644 LICENSE.md "stage/vjs/LICENSE.md"
           cp -R dist-types/v8/. "stage/vjs/types/"
           pack_tar_gz stage/vjs "dist/vjs-${tag}-${slug}.tar.gz" vjs LICENSE.md types
+          pack_tar_zst stage/vjs "dist/vjs-${tag}-${slug}.tar.zst" vjs LICENSE.md types
 
           install -m 0755 "target/${target}/release/vjs-lite" "stage/vjs-lite/vjs-lite"
           install -m 0644 LICENSE.md "stage/vjs-lite/LICENSE.md"
           cp -R dist-types/lite/. "stage/vjs-lite/types/"
           pack_tar_gz stage/vjs-lite "dist/vjs-lite-${tag}-${slug}.tar.gz" vjs-lite LICENSE.md types
+          pack_tar_zst stage/vjs-lite "dist/vjs-lite-${tag}-${slug}.tar.zst" vjs-lite LICENSE.md types
 
       - name: Stage and package Windows release archives
         if: matrix.archive == 'zip'
@@ -344,20 +372,25 @@ jobs:
 
           smoke_dir=$(mktemp -d)
           trap 'rm -rf "${smoke_dir}"' EXIT
-          mkdir -p "${smoke_dir}/vjs" "${smoke_dir}/vjs-lite"
+          mkdir -p "${smoke_dir}/vjs" "${smoke_dir}/vjs-lite" "${smoke_dir}/zst-vjs" "${smoke_dir}/zst-vjs-lite"
 
           tar -xzf "dist/vjs-${tag}-${slug}.tar.gz" -C "${smoke_dir}/vjs"
           tar -xzf "dist/vjs-lite-${tag}-${slug}.tar.gz" -C "${smoke_dir}/vjs-lite"
 
+          zstd -dc "dist/vjs-${tag}-${slug}.tar.zst" | tar -xf - -C "${smoke_dir}/zst-vjs"
+          zstd -dc "dist/vjs-lite-${tag}-${slug}.tar.zst" | tar -xf - -C "${smoke_dir}/zst-vjs-lite"
+
           vjs_bin="${smoke_dir}/vjs/vjs"
           lite_bin="${smoke_dir}/vjs-lite/vjs-lite"
 
-          for dir in "${smoke_dir}/vjs" "${smoke_dir}/vjs-lite"; do
+          for dir in "${smoke_dir}/vjs" "${smoke_dir}/vjs-lite" "${smoke_dir}/zst-vjs" "${smoke_dir}/zst-vjs-lite"; do
             test -f "${dir}/LICENSE.md"
             test -f "${dir}/types/index.d.ts"
           done
           test -x "${vjs_bin}"
           test -x "${lite_bin}"
+          cmp -s "${vjs_bin}" "${smoke_dir}/zst-vjs/vjs"
+          cmp -s "${lite_bin}" "${smoke_dir}/zst-vjs-lite/vjs-lite"
 
           shopt -s nullglob
           shared_tests=(tests/js/shared/*.test.js tests/js/shared/*.test.ts)
@@ -404,6 +437,8 @@ jobs:
           }
 
           if [ "${slug}" = "macos-amd64" ]; then
+            test "$(lipo -archs "${vjs_bin}")" = "x86_64"
+            test "$(lipo -archs "${lite_bin}")" = "x86_64"
             file "${vjs_bin}" | grep -q 'Mach-O 64-bit executable x86_64'
             file "${lite_bin}" | grep -q 'Mach-O 64-bit executable x86_64'
             otool -L "${vjs_bin}"
@@ -412,12 +447,19 @@ jobs:
               echo "ERROR: unexpected non-system library linkage detected in macos-amd64 binary" >&2
               exit 1
             fi
-            if arch -x86_64 /usr/bin/true 2>/dev/null; then
-              run_smoke "${vjs_bin}" "vjs" "-x86_64"
-              run_smoke "${lite_bin}" "vjs-lite" "-x86_64"
-            else
-              echo "Rosetta 2 unavailable on runner; verified Mach-O x86_64 headers, otool -L, LICENSE.md, and types/index.d.ts."
+            if ! arch -x86_64 /usr/bin/true; then
+              echo "ERROR: x86_64 execution unavailable on macos-amd64 runner (Rosetta 2 or Intel runner required); failing closed." >&2
+              exit 1
             fi
+            run_smoke "${vjs_bin}" "vjs" "-x86_64"
+            run_smoke "${lite_bin}" "vjs-lite" "-x86_64"
+          elif [ "${slug}" = "macos-arm64" ]; then
+            test "$(lipo -archs "${vjs_bin}")" = "arm64"
+            test "$(lipo -archs "${lite_bin}")" = "arm64"
+            file "${vjs_bin}" | grep -q 'Mach-O 64-bit executable arm64'
+            file "${lite_bin}" | grep -q 'Mach-O 64-bit executable arm64'
+            run_smoke "${vjs_bin}" "vjs" ""
+            run_smoke "${lite_bin}" "vjs-lite" ""
           else
             run_smoke "${vjs_bin}" "vjs" ""
             run_smoke "${lite_bin}" "vjs-lite" ""
@@ -592,10 +634,10 @@ jobs:
 
           cd dist
           shopt -s nullglob
-          archives=(vjs-*.tar.gz vjs-*.zip)
+          archives=(vjs-*.tar.gz vjs-*.tar.zst vjs-*.zip)
           sboms=("vjs-${tag}.cdx.json" "vjs-lite-${tag}.cdx.json" "vaeljs-${tag}.spdx.json")
-          if [ "${#archives[@]}" -ne 12 ]; then
-            echo "ERROR: expected exactly 12 release archives in dist/, found ${#archives[@]}" >&2
+          if [ "${#archives[@]}" -ne 20 ]; then
+            echo "ERROR: expected exactly 20 release archives in dist/, found ${#archives[@]}" >&2
             ls -la >&2
             exit 1
           fi
@@ -614,6 +656,7 @@ jobs:
         with:
           subject-path: |
             dist/vjs-*.tar.gz
+            dist/vjs-*.tar.zst
             dist/vjs-*.zip
             dist/*.cdx.json
             dist/*.spdx.json
@@ -624,6 +667,7 @@ jobs:
         with:
           subject-path: |
             dist/vjs-*.tar.gz
+            dist/vjs-*.tar.zst
             dist/vjs-*.zip
           sbom-path: dist/vaeljs-${{ github.ref_name }}.spdx.json
 
@@ -695,9 +739,9 @@ jobs:
           fi
 
           shopt -s nullglob
-          assets=(dist/vjs-*.tar.gz dist/vjs-*.zip dist/*.cdx.json dist/*.spdx.json dist/SHA256SUMS.txt)
-          if [ "${#assets[@]}" -ne 16 ]; then
-            echo "ERROR: expected 16 release assets (12 archives + 3 SBOMs + SHA256SUMS.txt), found ${#assets[@]}" >&2
+          assets=(dist/vjs-*.tar.gz dist/vjs-*.tar.zst dist/vjs-*.zip dist/*.cdx.json dist/*.spdx.json dist/SHA256SUMS.txt)
+          if [ "${#assets[@]}" -ne 24 ]; then
+            echo "ERROR: expected 24 release assets (20 archives + 3 SBOMs + SHA256SUMS.txt), found ${#assets[@]}" >&2
             ls -la dist/ >&2
             exit 1
           fi
@@ -710,7 +754,7 @@ jobs:
 
           release_meta=$(gh release view "${tag}" --json isDraft,assets --jq '"\(.isDraft) \(.assets | length)"')
           read -r is_draft asset_count <<<"${release_meta}"
-          if [ "${is_draft}" != "false" ] || [ "${asset_count}" -ne 16 ]; then
-            echo "ERROR: expected published release (isDraft=false) with 16 attached assets on '${tag}', found isDraft=${is_draft}, assets=${asset_count}" >&2
+          if [ "${is_draft}" != "false" ] || [ "${asset_count}" -ne 24 ]; then
+            echo "ERROR: expected published release (isDraft=false) with 24 attached assets on '${tag}', found isDraft=${is_draft}, assets=${asset_count}" >&2
             exit 1
           fi

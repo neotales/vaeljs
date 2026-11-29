@@ -1759,6 +1759,7 @@ Usage:
   vjs --allow-remote test <file-or-glob>...
   vjs types [--profile <v8|lite>] [--out-dir <dir>]
                                   emit TypeScript declarations (.d.ts)
+  vjs lsp [--stdio]             start the Language Server Protocol server
 
 Options:
 {npm_options}
@@ -5678,4 +5679,589 @@ printf("%s", sprintf("[%s]", stripAnsiCode("\x1b[31mhi\x1b[0m")));
         .expect("run vjs fmt");
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(stdout(&output), "a=12! ok\n1 kiB|1s 500ms\n[hi]");
+}
+
+#[test]
+fn cli_lsp_stdio_subprocess_roundtrips_lsp_protocol() {
+    use std::io::{BufReader, Write as _};
+
+    let help_out = vaeljs_command()
+        .args(["lsp", "--help"])
+        .output()
+        .expect("run vjs lsp --help");
+    assert_eq!(help_out.status.code(), Some(0), "{}", stderr(&help_out));
+    assert!(stdout(&help_out).contains("vjs lsp [options]"));
+    assert!(stdout(&help_out).contains("--stdio"));
+
+    let main_help = vaeljs_command()
+        .arg("--help")
+        .output()
+        .expect("run vjs --help");
+    assert_eq!(main_help.status.code(), Some(0));
+    assert!(stdout(&main_help).contains("vjs lsp [--stdio]"));
+
+    let bad_flag = vaeljs_command()
+        .args(["lsp", "--unknown-flag"])
+        .output()
+        .expect("run vjs lsp --unknown-flag");
+    assert_eq!(bad_flag.status.code(), Some(2));
+    assert!(stderr(&bad_flag).contains("unknown option `--unknown-flag`"));
+
+    let mut child = vaeljs_command()
+        .args(["lsp", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn vjs lsp");
+
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let send = |stdin: &mut std::process::ChildStdin, payload: &str| {
+            vaeljs_lsp::write_message(stdin, payload.as_bytes()).expect("write lsp frame");
+        };
+
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///sub/main.ts","languageId":"typescript","version":1,"text":"import { readTextFile } from \"vael:fs\";\nimport { bad } from \"vael:nope\";\nconst x = readTextFile(\"a\");\nimport { read } from \"vael:fs\";\n"}}}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///sub/main.ts"},"position":{"line":2,"character":12}}}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///sub/main.ts"},"position":{"line":3,"character":13}}}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":4,"method":"shutdown","params":null}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        );
+        stdin.flush().expect("flush stdin");
+    }
+
+    let stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut frames = Vec::new();
+    while let Some(raw) = vaeljs_lsp::read_message(&mut reader).expect("read lsp response") {
+        frames.push(String::from_utf8(raw).expect("utf8 json"));
+    }
+
+    let output = child.wait_with_output().expect("wait vjs lsp");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.contains("\"id\":1") && f.contains("\"hoverProvider\":true")),
+        "{frames:?}"
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.contains("publishDiagnostics") && f.contains("vael:nope")),
+        "{frames:?}"
+    );
+    assert!(
+        frames.iter().any(|f| f.contains("\"id\":2")
+            && f.contains("export function readTextFile")
+            && f.contains("@since 0.0.0-alpha.0")),
+        "{frames:?}"
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.contains("\"id\":3") && f.contains("\"readTextFile\"")),
+        "{frames:?}"
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.contains("\"id\":4") && f.contains("\"result\":null")),
+        "{frames:?}"
+    );
+}
+
+#[test]
+fn cli_lsp_profile_lite_no_node_compat_and_no_config_flags_work_over_stdio() {
+    use std::io::{BufReader, Write as _};
+
+    let dir = TempDir::new().expect("tempdir");
+    fs::write(
+        dir.path().join("vael.jsonc"),
+        r#"{ "name": "@cli/ws", "imports": { "@custom/mod": "./missing.ts" } }"#,
+    )
+    .expect("write vael.jsonc");
+    let main_path = dir.path().join("main.ts");
+    let main_uri = url::Url::from_file_path(&main_path)
+        .expect("file uri")
+        .to_string();
+
+    let mut child = vaeljs_command()
+        .args([
+            "--no-config",
+            "lsp",
+            "--stdio",
+            "--profile",
+            "lite",
+            "--no-node-compat",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn vjs lsp lite");
+
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let send = |stdin: &mut std::process::ChildStdin, payload: &str| {
+            vaeljs_lsp::write_message(stdin, payload.as_bytes()).expect("write lsp frame");
+        };
+
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+        );
+        let did_open = format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{main_uri}","languageId":"typescript","version":1,"text":"import {{ query }} from \"vael:db\";\nimport {{ join }} from \"node:path\";\nimport {{ x }} from \"@custom/mod\";\nconsole.log(query, join, x);\n"}}}}}}"#
+        );
+        send(&mut stdin, &did_open);
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        );
+        stdin.flush().expect("flush");
+    }
+
+    let stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut frames = Vec::new();
+    while let Some(raw) = vaeljs_lsp::read_message(&mut reader).expect("read lsp response") {
+        frames.push(String::from_utf8(raw).expect("utf8 json"));
+    }
+
+    let output = child.wait_with_output().expect("wait vjs lsp");
+    assert_eq!(output.status.code(), Some(0));
+    let diag_frame = frames
+        .iter()
+        .find(|f| f.contains("publishDiagnostics"))
+        .expect("publishDiagnostics");
+    assert!(diag_frame.contains("unknown-vael-module"), "{diag_frame}");
+    assert!(diag_frame.contains("node-compat-disabled"), "{diag_frame}");
+    assert!(
+        !diag_frame.contains("missing-mapped-import"),
+        "{diag_frame}"
+    );
+}
+
+#[test]
+fn cli_lsp_survives_adversarial_nesting_and_oversized_control_specifier() {
+    use std::io::{BufReader, Write as _};
+
+    let mut child = vaeljs_command()
+        .args(["lsp", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn vjs lsp");
+
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let send = |stdin: &mut std::process::ChildStdin, payload: &str| {
+            vaeljs_lsp::write_message(stdin, payload.as_bytes()).expect("write lsp frame");
+        };
+
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+        );
+
+        let nested_regex_bypass = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file:///adv/bypass.ts\",\"languageId\":\"typescript\",\"version\":1,\"text\":\"a++ / {}1{} / 1;\"}}}}}}",
+            "(".repeat(2000),
+            ")".repeat(2000),
+        );
+        send(&mut stdin, &nested_regex_bypass);
+
+        let nested_arrows = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file:///adv/arrows.ts\",\"languageId\":\"typescript\",\"version\":1,\"text\":\"type F = {}number;\"}}}}}}",
+            "() => ".repeat(3000),
+        );
+        send(&mut stdin, &nested_arrows);
+
+        let ctrl_spec = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file:///adv/ctrl.ts\",\"languageId\":\"typescript\",\"version\":1,\"text\":\"import \\\"VAEL:{}\\\";\\n\"}}}}}}",
+            "\\u0001".repeat(1_900_000),
+        );
+        send(&mut stdin, &ctrl_spec);
+
+        // Server must still answer subsequent valid requests cleanly.
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///adv/ok.ts","languageId":"typescript","version":1,"text":"import { readTextFile } from \"vael:fs\";\nreadTextFile(\"x\");\n"}}}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///adv/ok.ts"},"position":{"line":1,"character":4}}}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        );
+        stdin.flush().expect("flush");
+    }
+
+    let stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut frames = Vec::new();
+    while let Some(raw) = vaeljs_lsp::read_message(&mut reader).expect("read lsp response") {
+        assert!(raw.len() <= vaeljs_lsp::MAX_PUBLISH_DIAGNOSTICS_BYTES);
+        frames.push(String::from_utf8(raw).expect("utf8 json"));
+    }
+
+    let output = child.wait_with_output().expect("wait vjs lsp");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.contains("file:///adv/bypass.ts") && f.contains("syntax-nesting-limit")),
+        "{frames:?}"
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.contains("file:///adv/arrows.ts") && f.contains("syntax-nesting-limit")),
+        "{frames:?}"
+    );
+    let ctrl_diag = frames
+        .iter()
+        .find(|f| f.contains("file:///adv/ctrl.ts"))
+        .expect("ctrl diag");
+    assert!(ctrl_diag.len() < 2048);
+    assert!(ctrl_diag.contains("non-canonical-builtin-scheme"));
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.contains("\"id\":2") && f.contains("export function readTextFile")),
+        "{frames:?}"
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.contains("\"id\":3") && f.contains("\"result\":null")),
+        "{frames:?}"
+    );
+}
+
+#[test]
+fn cli_lsp_isolates_parse_worker_crashes_and_allows_normal_ts() {
+    use std::io::{BufReader, Write as _};
+
+    fn json_escape_str(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() + 16);
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    out.push_str(&format!("\\u{:04x}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    let payloads: Vec<(&str, String, &str)> = vec![
+        (
+            "file:///iso/p1_block_comment_parens.ts",
+            format!(
+                "const r = /[/*]/;\n{}1{};",
+                "(".repeat(20_000),
+                ")".repeat(20_000)
+            ),
+            "parser-resource-limit",
+        ),
+        (
+            "file:///iso/p2_quote_parens.ts",
+            format!(
+                "const r = /\"/; {}1{};",
+                "(".repeat(20_000),
+                ")".repeat(20_000)
+            ),
+            "parser-resource-limit",
+        ),
+        (
+            "file:///iso/p3_backtick_parens.ts",
+            format!(
+                "const r = /`/; {}1{};",
+                "(".repeat(20_000),
+                ")".repeat(20_000)
+            ),
+            "parser-resource-limit",
+        ),
+        (
+            "file:///iso/p4_block_comment_arrows.ts",
+            format!(
+                "const r = /[/*]/;\ntype F = {}number;",
+                "() => ".repeat(10_000)
+            ),
+            "parser-resource-limit",
+        ),
+        (
+            "file:///iso/p5_do_chain.ts",
+            format!("{}1;{}", "do ".repeat(5_000), " while (0);".repeat(5_000)),
+            "syntax-nesting-limit",
+        ),
+        (
+            "file:///iso/p6_do_worker_crash.ts",
+            format!(
+                "const r = /[/*]/;\n{}1;{}",
+                "do ".repeat(5_000),
+                " while (0);".repeat(5_000)
+            ),
+            "parser-resource-limit",
+        ),
+    ];
+
+    let mut fn_body = String::from(
+        "declare function step(): Promise<number>\nasync function run() {\n  let a = 0\n",
+    );
+    for i in 0..150 {
+        fn_body.push_str(&format!("  const r_{i} = await step()\n"));
+    }
+    for _ in 0..150 {
+        fn_body.push_str("  a = 1\n");
+    }
+    fn_body.push_str("  return a\n}\nexport { run }\n");
+
+    let mut iface = String::from("export interface BigModel {\n");
+    for i in 0..200 {
+        iface.push_str(&format!("  f_{i}: string\n"));
+    }
+    iface.push_str("}\n");
+
+    let mut generics = String::from("type Box<T> = { v: T };\nexport type RecordFields = { ");
+    for i in 0..200 {
+        generics.push_str(&format!("k{i}: Box<number>, "));
+    }
+    generics.push_str("};\n");
+
+    let mut child = vaeljs_command()
+        .args(["lsp", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn vjs lsp");
+
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let send = |stdin: &mut std::process::ChildStdin, payload: &str| {
+            vaeljs_lsp::write_message(stdin, payload.as_bytes()).expect("write lsp frame");
+        };
+
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+        );
+
+        for (uri, text, _) in &payloads {
+            let escaped = json_escape_str(text);
+            let msg = format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\",\"languageId\":\"typescript\",\"version\":1,\"text\":{escaped}}}}}}}"
+            );
+            send(&mut stdin, &msg);
+        }
+
+        // Normal semicolon-free TS and comma generics must still produce 0 diagnostics
+        // on a lazily respawned worker right after the crash payloads.
+        for (uri, text) in [
+            ("file:///iso/pos_fn.ts", &fn_body),
+            ("file:///iso/pos_iface.ts", &iface),
+            ("file:///iso/pos_generics.ts", &generics),
+        ] {
+            let escaped = json_escape_str(text);
+            let msg = format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\",\"languageId\":\"typescript\",\"version\":1,\"text\":{escaped}}}}}}}"
+            );
+            send(&mut stdin, &msg);
+        }
+
+        // Valid import + hover right after worker crash recovery.
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///iso/valid_hover.ts","languageId":"typescript","version":1,"text":"import { readTextFile } from \"vael:fs\";\nreadTextFile(\"x\");\n"}}}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///iso/valid_hover.ts"},"position":{"line":1,"character":4}}}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#,
+        );
+        send(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        );
+        stdin.flush().expect("flush");
+    }
+
+    let stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut frames = Vec::new();
+    while let Some(raw) = vaeljs_lsp::read_message(&mut reader).expect("read lsp response") {
+        frames.push(String::from_utf8(raw).expect("utf8 json"));
+    }
+
+    let output = child.wait_with_output().expect("wait vjs lsp");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    for (uri, _, expected_code) in &payloads {
+        assert!(
+            frames
+                .iter()
+                .any(|f| f.contains(uri) && f.contains(expected_code)),
+            "expected {expected_code} for {uri}: {frames:?}"
+        );
+    }
+
+    for pos_uri in [
+        "file:///iso/pos_fn.ts",
+        "file:///iso/pos_iface.ts",
+        "file:///iso/pos_generics.ts",
+        "file:///iso/valid_hover.ts",
+    ] {
+        let diag_frame = frames
+            .iter()
+            .find(|f| f.contains(pos_uri))
+            .unwrap_or_else(|| panic!("missing publishDiagnostics for {pos_uri}"));
+        assert!(
+            diag_frame.contains("\"diagnostics\":[]"),
+            "unexpected diagnostic on {pos_uri}: {diag_frame}"
+        );
+    }
+
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.contains("\"id\":2") && f.contains("export function readTextFile")),
+        "{frames:?}"
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.contains("\"id\":3") && f.contains("\"result\":null")),
+        "{frames:?}"
+    );
+}
+
+#[test]
+fn cli_lsp_parse_worker_stdio_roundtrips_and_rejects_bad_flags() {
+    use std::io::{BufReader, Write as _};
+
+    let bad = vaeljs_command()
+        .args(["lsp", "--parse-worker", "--stdio"])
+        .output()
+        .expect("run bad parse-worker args");
+    assert_eq!(bad.status.code(), Some(2));
+
+    let mut child = vaeljs_command()
+        .args(["lsp", "--parse-worker"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn vjs lsp --parse-worker");
+
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let req = br#"{"uri":"file:///w.ts","media_type":"TypeScript","text":"import { readTextFile } from \"vael:fs\";\nexport const x = readTextFile;\n"}"#;
+        vaeljs_lsp::write_message_bounded(
+            &mut stdin,
+            req,
+            vaeljs_lsp::MAX_PARSE_WORKER_FRAME_BYTES,
+        )
+        .expect("write worker request");
+        stdin.flush().expect("flush");
+    }
+
+    let stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(stdout_pipe);
+    let resp =
+        vaeljs_lsp::read_message_bounded(&mut reader, vaeljs_lsp::MAX_PARSE_WORKER_FRAME_BYTES)
+            .expect("read worker response")
+            .expect("worker response frame");
+    let resp_str = String::from_utf8(resp).expect("utf8");
+    assert!(resp_str.contains("\"syntax_diagnostics\":[]"), "{resp_str}");
+    assert!(resp_str.contains("\"vael:fs\""), "{resp_str}");
+    assert!(
+        vaeljs_lsp::read_message_bounded(&mut reader, vaeljs_lsp::MAX_PARSE_WORKER_FRAME_BYTES)
+            .expect("eof")
+            .is_none()
+    );
+
+    let output = child.wait_with_output().expect("wait parse-worker");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
 }

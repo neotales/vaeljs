@@ -106,6 +106,23 @@ fn main() -> ExitCode {
             print!("{}", types_help(&prog_name));
             ExitCode::SUCCESS
         }
+        Command::Lsp {
+            profile,
+            node_compat,
+            config,
+            project,
+        } => run_lsp(
+            &prog_name,
+            profile,
+            node_compat,
+            &config,
+            project.as_deref(),
+        ),
+        Command::LspParseWorker => run_lsp_parse_worker(&prog_name),
+        Command::LspHelp => {
+            print!("{}", lsp_help(&prog_name));
+            ExitCode::SUCCESS
+        }
     }
 }
 
@@ -153,6 +170,14 @@ enum Command {
         out_dir: Option<PathBuf>,
     },
     TypesHelp,
+    Lsp {
+        profile: Profile,
+        node_compat: bool,
+        config: ConfigChoice,
+        project: Option<PathBuf>,
+    },
+    LspParseWorker,
+    LspHelp,
     Help,
     Version,
 }
@@ -381,6 +406,20 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
                 }
                 return parse_types_args(&rest[1..]);
             }
+            "lsp" => {
+                if allow_remote != AllowRemote::Unspecified {
+                    return Err(
+                        "`lsp` does not accept `--allow-remote` or `--no-allow-remote`".to_string(),
+                    );
+                }
+                if npm != NpmFlags::default() {
+                    return Err(
+                        "`lsp` does not accept `--no-npm`, `--frozen-lockfile`, or `--offline`"
+                            .to_string(),
+                    );
+                }
+                return parse_lsp_args(&rest[1..], config, node_compat);
+            }
             _ => {}
         }
     }
@@ -590,6 +629,144 @@ fn parse_types_args(args: &[OsString]) -> Result<Command, String> {
     Ok(Command::Types {
         profile: profile.unwrap_or(Profile::V8),
         out_dir,
+    })
+}
+
+/// Parses `vjs lsp [--stdio] [--profile <v8|lite>] [--project <dir>] [--config <path> | --no-config] [--no-node-compat]`.
+fn parse_lsp_args(
+    args: &[OsString],
+    mut config: ConfigChoice,
+    mut node_compat: bool,
+) -> Result<Command, String> {
+    if args.len() == 1 && matches!(args[0].to_str(), Some("-h" | "--help")) {
+        return Ok(Command::LspHelp);
+    }
+
+    let mut stdio_seen = false;
+    let mut parse_worker_seen = false;
+    let mut profile: Option<Profile> = None;
+    let mut project: Option<PathBuf> = None;
+    let mut index = 0;
+
+    while let Some(arg) = args.get(index) {
+        let Some(value) = arg.to_str() else {
+            return Err("`lsp` options must be valid UTF-8".to_string());
+        };
+        if value == "--parse-worker" {
+            if parse_worker_seen {
+                return Err("`--parse-worker` cannot be specified more than once".to_string());
+            }
+            parse_worker_seen = true;
+            index += 1;
+            continue;
+        }
+        if value == "--stdio" {
+            if stdio_seen {
+                return Err("`--stdio` cannot be specified more than once".to_string());
+            }
+            stdio_seen = true;
+            index += 1;
+            continue;
+        }
+        if value == "--no-node-compat" {
+            node_compat = false;
+            index += 1;
+            continue;
+        }
+        if value == "--no-config" {
+            config.set_disabled()?;
+            index += 1;
+            continue;
+        }
+        if value == "--config" {
+            let path = args
+                .get(index + 1)
+                .ok_or_else(|| "`--config` requires a path".to_string())?;
+            if path.is_empty() {
+                return Err("`--config` requires a non-empty path".to_string());
+            }
+            config.set_explicit(PathBuf::from(path))?;
+            index += 2;
+            continue;
+        }
+        if let Some(path) = value.strip_prefix("--config=") {
+            if path.is_empty() {
+                return Err("`--config` requires a non-empty path".to_string());
+            }
+            config.set_explicit(PathBuf::from(path))?;
+            index += 1;
+            continue;
+        }
+        if value == "--profile" {
+            if profile.is_some() {
+                return Err("`--profile` cannot be specified more than once".to_string());
+            }
+            let raw = args
+                .get(index + 1)
+                .ok_or_else(|| "`--profile` requires a value (`v8` or `lite`)".to_string())?;
+            let text = raw
+                .to_str()
+                .ok_or_else(|| "`--profile` must be valid UTF-8".to_string())?;
+            profile = Some(parse_profile(text)?);
+            index += 2;
+            continue;
+        }
+        if let Some(text) = value.strip_prefix("--profile=") {
+            if profile.is_some() {
+                return Err("`--profile` cannot be specified more than once".to_string());
+            }
+            profile = Some(parse_profile(text)?);
+            index += 1;
+            continue;
+        }
+        if value == "--project" {
+            if project.is_some() {
+                return Err("`--project` cannot be specified more than once".to_string());
+            }
+            let dir = args
+                .get(index + 1)
+                .ok_or_else(|| "`--project` requires a directory".to_string())?;
+            if dir.is_empty() {
+                return Err("`--project` requires a non-empty directory".to_string());
+            }
+            project = Some(PathBuf::from(dir));
+            index += 2;
+            continue;
+        }
+        if let Some(dir) = value.strip_prefix("--project=") {
+            if project.is_some() {
+                return Err("`--project` cannot be specified more than once".to_string());
+            }
+            if dir.is_empty() {
+                return Err("`--project` requires a non-empty directory".to_string());
+            }
+            project = Some(PathBuf::from(dir));
+            index += 1;
+            continue;
+        }
+        if value.starts_with('-') {
+            return Err(format!("unknown option `{value}`"));
+        }
+        return Err(format!("unexpected argument `{value}`"));
+    }
+
+    if parse_worker_seen {
+        if config != ConfigChoice::Auto
+            || !node_compat
+            || stdio_seen
+            || profile.is_some()
+            || project.is_some()
+        {
+            return Err("`--parse-worker` cannot be combined with other `lsp` options".to_string());
+        }
+        return Ok(Command::LspParseWorker);
+    }
+
+    Ok(Command::Lsp {
+        profile: profile.unwrap_or(Profile::V8),
+        node_compat,
+        config,
+        project,
     })
 }
 
@@ -1047,6 +1224,96 @@ fn run_types(prog_name: &str, profile: Profile, out_dir: Option<&Path>) -> ExitC
     }
 }
 
+fn run_lsp(
+    prog_name: &str,
+    profile: Profile,
+    node_compat: bool,
+    config: &ConfigChoice,
+    project: Option<&Path>,
+) -> ExitCode {
+    if let Some(dir) = project
+        && !dir.is_dir()
+    {
+        eprintln!(
+            "{prog_name}: `--project` directory `{}` does not exist",
+            dir.display()
+        );
+        return ExitCode::from(EXIT_STARTUP_FAILURE);
+    }
+    let (no_config, config_path) = match config {
+        ConfigChoice::Auto => (false, None),
+        ConfigChoice::Disabled => (true, None),
+        ConfigChoice::Explicit(path) => {
+            if let Err(err) = Manifest::from_path(path) {
+                eprintln!(
+                    "{prog_name}: cannot load manifest `{}`: {err}",
+                    path.display()
+                );
+                return ExitCode::from(EXIT_STARTUP_FAILURE);
+            }
+            (false, Some(path.clone()))
+        }
+    };
+    let current_exe = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("{prog_name}: lsp error: failed to locate current executable: {error}");
+            return ExitCode::from(EXIT_RUNTIME_FAILURE);
+        }
+    };
+    let options = vaeljs_lsp::LspOptions {
+        profile,
+        node_compat,
+        no_config,
+        config_path,
+        project_root: project.map(Path::to_path_buf),
+        parse_worker: Some(vaeljs_lsp::ParseWorkerCommand {
+            program: current_exe,
+            args: vec!["lsp".to_owned(), "--parse-worker".to_owned()],
+        }),
+    };
+    match vaeljs_lsp::run_stdio_with_options(options) {
+        Ok(outcome) if outcome.clean_exit => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::from(EXIT_RUNTIME_FAILURE),
+        Err(error) => {
+            eprintln!("{prog_name}: lsp error: {error}");
+            ExitCode::from(EXIT_RUNTIME_FAILURE)
+        }
+    }
+}
+
+fn run_lsp_parse_worker(prog_name: &str) -> ExitCode {
+    match vaeljs_lsp::run_parse_worker_stdio() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{prog_name}: lsp parse-worker error: {error}");
+            ExitCode::from(EXIT_RUNTIME_FAILURE)
+        }
+    }
+}
+
+fn lsp_help(prog_name: &str) -> String {
+    format!(
+        "\
+vaeljs {}
+Start the Language Server Protocol (LSP) server over standard I/O.
+
+Usage:
+  {prog_name} lsp [options]
+
+Options:
+  --stdio              communicate over stdin/stdout (default)
+  --profile <v8|lite>  runtime profile (`v8` or `lite`, default `v8`)
+  --project <dir>      explicit project/workspace root directory
+  --config <path>      use an explicit vael.jsonc manifest instead of discovery
+  --no-config          disable vael.jsonc manifest discovery
+  --no-node-compat     disable built-in `node:*` compatibility modules
+  -h, --help           show this help
+",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 fn types_help(prog_name: &str) -> String {
     format!(
         "\
@@ -1122,6 +1389,7 @@ Usage:
   {prog_name} --allow-remote test <file-or-glob>...
   {prog_name} types [--profile <v8|lite>] [--out-dir <dir>]
                                   emit TypeScript declarations (.d.ts)
+  {prog_name} lsp [--stdio]             start the Language Server Protocol server
 
 Options:
 {npm_options}
@@ -1572,6 +1840,86 @@ mod tests {
                 "`types` does not accept `--allow-remote`, `--no-allow-remote`, `--no-node-compat`, `--config`, or `--no-config`"
                     .to_string()
             )
+        );
+    }
+
+    #[test]
+    fn lsp_command_parses_stdio_help_and_rejects_unknown_flags() {
+        assert_eq!(
+            parse_args(args(&["lsp"])),
+            Ok(Command::Lsp {
+                profile: Profile::V8,
+                node_compat: true,
+                config: ConfigChoice::Auto,
+                project: None,
+            })
+        );
+        assert_eq!(
+            parse_args(args(&[
+                "--no-config",
+                "--no-node-compat",
+                "lsp",
+                "--stdio",
+                "--profile",
+                "lite",
+                "--project",
+                "./app",
+            ])),
+            Ok(Command::Lsp {
+                profile: Profile::Lite,
+                node_compat: false,
+                config: ConfigChoice::Disabled,
+                project: Some(PathBuf::from("./app")),
+            })
+        );
+        assert_eq!(
+            parse_args(args(&[
+                "lsp",
+                "--config=vael.jsonc",
+                "--profile=v8",
+                "--project=./ws",
+                "--no-node-compat",
+            ])),
+            Ok(Command::Lsp {
+                profile: Profile::V8,
+                node_compat: false,
+                config: ConfigChoice::Explicit(PathBuf::from("vael.jsonc")),
+                project: Some(PathBuf::from("./ws")),
+            })
+        );
+        assert_eq!(parse_args(args(&["lsp", "--help"])), Ok(Command::LspHelp));
+        assert_eq!(parse_args(args(&["lsp", "-h"])), Ok(Command::LspHelp));
+        assert_eq!(
+            parse_args(args(&["lsp", "--unknown"])),
+            Err("unknown option `--unknown`".to_string())
+        );
+        assert_eq!(
+            parse_args(args(&["lsp", "--stdio", "--stdio"])),
+            Err("`--stdio` cannot be specified more than once".to_string())
+        );
+        assert_eq!(
+            parse_args(args(&["lsp", "extra"])),
+            Err("unexpected argument `extra`".to_string())
+        );
+        assert_eq!(
+            parse_args(args(&["--allow-remote", "lsp"])),
+            Err("`lsp` does not accept `--allow-remote` or `--no-allow-remote`".to_string())
+        );
+        assert_eq!(
+            parse_args(args(&["lsp", "--parse-worker"])),
+            Ok(Command::LspParseWorker)
+        );
+        assert_eq!(
+            parse_args(args(&["lsp", "--parse-worker", "--parse-worker"])),
+            Err("`--parse-worker` cannot be specified more than once".to_string())
+        );
+        assert_eq!(
+            parse_args(args(&["lsp", "--parse-worker", "--stdio"])),
+            Err("`--parse-worker` cannot be combined with other `lsp` options".to_string())
+        );
+        assert_eq!(
+            parse_args(args(&["--no-config", "lsp", "--parse-worker"])),
+            Err("`--parse-worker` cannot be combined with other `lsp` options".to_string())
         );
     }
 

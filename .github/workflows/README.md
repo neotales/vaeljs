@@ -1,6 +1,6 @@
 # GitHub Actions Workflows
 
-All GitHub Actions referenced in `ci.yml`, `release.yml`, and `security.yml`
+All GitHub Actions referenced in `ci.yml`, `release.yml`, `security.yml`, and `nightly-smoke.yml`
 are pinned by immutable 40-character commit SHAs to Node 24 releases
 (`actions/checkout` v7.0.1, `actions/upload-artifact` v7.0.2,
 `actions/download-artifact` v8.0.2, `Swatinem/rust-cache` v2.9.3,
@@ -20,13 +20,15 @@ Jobs:
   standalone `vaeljs-core`, `vaeljs --no-default-features`,
   `vaeljs-builtins --all-features`, `vaeljs-module-policy --all-features`,
   `vaeljs-crypto-core --all-features`, `vaeljs-remote --no-default-features`,
-  `vaeljs-npm --all-features`, and `vaeljs-lite-core`/`vaeljs-lite` feature
+  `vaeljs-npm --all-features`, `vaeljs-lsp`, and `vaeljs-lite-core`/`vaeljs-lite` feature
   combinations; checks `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps`
-  across the 14 engine-neutral/Lite crates (`vaeljs-http-core`, `vaeljs-node-core`,
-  `vaeljs-template-core`, `vaeljs-dbapi`, `vaeljs-npm`, `vaeljs-dts`,
-  `vaeljs-fs-core`, `vaeljs-ssh-core`, `vaeljs-crypto-core`, `vaeljs-manifest`,
-  `vaeljs-module-policy`, `vaeljs-remote`, `vaeljs-lite-core`, `vaeljs-lite`) plus
-  `vaeljs-remote --no-default-features` and `vaeljs-module-policy --all-features`;
+  across the engine-neutral/Lite crates (`vaeljs-http-core`, `vaeljs-node-core`,
+  `vaeljs-template-core`, `vaeljs-dbapi`, `vaeljs-npm`, `vaeljs-dts`, `vaeljs-lsp`,
+  `vaeljs-fs-core`, `vaeljs-ssh-core`, `vaeljs-crypto-core`, `vaeljs-os-core`,
+  `vaeljs-archive-core`, `vaeljs-manifest`, `vaeljs-module-policy`,
+  `vaeljs-remote`, `vaeljs-lite-core`, `vaeljs-lite`) plus
+  `vaeljs-remote --no-default-features`, `vaeljs-module-policy --all-features`,
+  and `vaeljs-messaging-core --all-features`;
   and runs `shellcheck` on `eng/size/*.sh`.
 - **test-v8**: Runs `cargo test --locked` across the default V8 and shared workspace
   crates, runs `cargo test --locked -p vaeljs-core -p vaeljs --no-default-features`,
@@ -43,14 +45,34 @@ Jobs:
   `tests/js/shared/*.test.js` and `tests/js/shared/*.test.ts`.
 - **engine-isolation**: Verifies via `cargo tree --locked` that:
   1. Default workspace and `vaeljs` graphs exclude `rquickjs` (`rquickjs`, `rquickjs-core`, `rquickjs-sys`).
-  2. `vaeljs-lite` excludes `deno_core`, `deno_v8`, and `v8`.
+  2. `vaeljs-lite` excludes `deno_core`, `deno_v8`, `v8`, `tokio`, `hyper`, `tar`, `vaeljs-messaging-core`, and `vaeljs-lsp`.
   3. `vaeljs-dts` has zero normal dependencies.
   4. `vaeljs-module-policy --no-default-features` has zero normal dependencies.
-  5. `vaeljs-builtins`, `vaeljs-crypto-core`, `vaeljs-dbapi`, `vaeljs-fs-core`, `vaeljs-http-core`, `vaeljs-node-core`, `vaeljs-ssh-core`, and `vaeljs-template-core` normal graphs exclude JS engines and `tokio`.
+  5. `vaeljs-archive-core`, `vaeljs-builtins`, `vaeljs-crypto-core`, `vaeljs-fs-core`, `vaeljs-http-core`, `vaeljs-lsp`, `vaeljs-node-core`, `vaeljs-os-core`, `vaeljs-ssh-core`, and `vaeljs-template-core` normal graphs exclude JS engines, `tokio`, and `hyper` (`vaeljs-dbapi` and `vaeljs-messaging-core` exclude JS engines).
   6. `vaeljs-remote --no-default-features` and `vaeljs-npm` normal graphs exclude `ureq` and JS engines.
   7. `vaeljs-lite-core --no-default-features` normal graph excludes `deno_ast`, `deno_core`, `deno_v8`, `v8`, `vaeljs-builtins`, `vaeljs-crypto-core`, `vaeljs-dts`, `vaeljs-fs-core`, `vaeljs-manifest`, `vaeljs-node-core`, `vaeljs-ssh-core`, and `vaeljs-template-core`.
 - **size-gate**: Populates Cargo metadata (`cargo fetch --locked`) and runs
   `bash eng/size/check.sh`.
+- **fuzz-smoke (`ubuntu-24.04`)**: Runs all 9 deterministic parser fuzz and
+  property test harnesses (`vaeljs-manifest --test fuzz_jsonc`,
+  `vaeljs-archive-core --test fuzz_archives`,
+  `vaeljs-npm --test fuzz_semver_exports --test fuzz_npmrc`,
+  `vaeljs-remote --test fuzz_jsr_url`,
+  `vaeljs-http-core --test fuzz_http_router_cookies`,
+  `vaeljs-dbapi --test fuzz_sql_rewriter`,
+  `vaeljs-template-core --test fuzz_templates`,
+  `vaeljs-crypto-core --test fuzz_crypto_envelopes`) plus `cargo test --locked -p vaeljs-lsp`.
+- **test-cross-os (`macos-15` `aarch64-apple-darwin` & `windows-latest` `x86_64-pc-windows-msvc`, `fail-fast: false`, `shell: bash`)**:
+  Runs full `cargo test --locked` across all shared/engine-neutral crates
+  (`vaeljs-builtins --all-features`, `vaeljs-crypto-core --all-features`,
+  `vaeljs-module-policy --all-features`, `vaeljs-npm --all-features`,
+  `vaeljs-messaging-core --all-features`, `vaeljs-os-core`, `vaeljs-archive-core`,
+  `vaeljs-fs-core`, `vaeljs-exec-core`, `vaeljs-fetch-core`, `vaeljs-http-core`,
+  `vaeljs-node-core`, `vaeljs-template-core`, `vaeljs-dbapi`, `vaeljs-manifest`,
+  `vaeljs-remote`, `vaeljs-dts`, `vaeljs-lsp`, `vaeljs-ssh-core`), tests
+  `vaeljs-lite-core` + `vaeljs-lite` and `vaeljs-core` + `vaeljs`, and runs
+  `tests/js/shared/*.test.{js,ts}` plus `tests/node_compat/wpt_url.test.js` on
+  both `vjs-lite` and `vjs`.
 
 ### Documented failure modes (`ci.yml`)
 - **Toolchain drift**: `eng/size/toolchain` was updated without updating
@@ -93,44 +115,48 @@ Jobs:
     the V8 workspace and standalone `vaeljs-lite` (`-A unmatched-skip`), and full
     git-history `gitleaks` scanning using `.gitleaks.toml`.
 - **build (`needs: verify-tag`, `fail-fast: false`, 6 targets)**:
-  - `linux-amd64` (`x86_64-unknown-linux-gnu` on `ubuntu-24.04`, `.tar.gz`, native)
-  - `linux-arm64` (`aarch64-unknown-linux-gnu` on `ubuntu-24.04-arm`, `.tar.gz`, native)
-  - `macos-arm64` (`aarch64-apple-darwin` on `macos-15`, `.tar.gz`, native)
-  - `macos-amd64` (`x86_64-apple-darwin` on `macos-15`, `.tar.gz`, cross)
+  - `linux-amd64` (`x86_64-unknown-linux-gnu` on `ubuntu-24.04`, `.tar.gz` + `.tar.zst`, native)
+  - `linux-arm64` (`aarch64-unknown-linux-gnu` on `ubuntu-24.04-arm`, `.tar.gz` + `.tar.zst`, native)
+  - `macos-arm64` (`aarch64-apple-darwin` on `macos-15`, `.tar.gz` + `.tar.zst`, native)
+  - `macos-amd64` (`x86_64-apple-darwin` on `macos-15`, `.tar.gz` + `.tar.zst`, cross)
   - `windows-amd64` (`x86_64-pc-windows-msvc` on `windows-2022`, `.zip`, native)
   - `windows-arm64` (`aarch64-pc-windows-msvc` on `windows-11-arm`, `.zip`, native)
   - Builds `cargo build --release --locked --target <target> -p vaeljs -p vaeljs-lite`
     and emits a `::error` check-run annotation summarizing the tail of the build
     log on failure.
-  - Downloads `release-types` and stages two archives per target:
-    - `vjs-<tag>-<slug>.{tar.gz,zip}`: `vjs` (or `vjs.exe`), `LICENSE.md`, and `types/` (V8 `.d.ts` tree).
-    - `vjs-lite-<tag>-<slug>.{tar.gz,zip}`: `vjs-lite` (or `vjs-lite.exe`), `LICENSE.md`, and `types/` (Lite `.d.ts` tree).
-  - Extracts each archive into a clean temporary directory and runs smoke checks:
+  - Downloads `release-types` and stages archives per target:
+    - `vjs-<tag>-<slug>.{tar.gz,tar.zst,zip}`: `vjs` (or `vjs.exe`), `LICENSE.md`, and `types/` (V8 `.d.ts` tree).
+    - `vjs-lite-<tag>-<slug>.{tar.gz,tar.zst,zip}`: `vjs-lite` (or `vjs-lite.exe`), `LICENSE.md`, and `types/` (Lite `.d.ts` tree).
+  - Extracts each archive into a clean temporary directory (and verifies `.tar.zst`
+    extraction matches `.tar.gz` binaries byte-for-byte) and runs smoke checks:
     - Native targets (`linux-amd64`, `linux-arm64`, `macos-arm64`, `windows-amd64`, `windows-arm64`):
       verifies `LICENSE.md` and `types/index.d.ts`, `--version`, `--help` (exit 0),
       `types --help` (exit 0), `--unknown-flag` (exit 2), and runs all shared JS/TS
       tests (`tests/js/shared/*.test.js` and `tests/js/shared/*.test.ts`) with both
-      extracted binaries.
-    - `macos-amd64`: verifies `file` reports `Mach-O 64-bit executable x86_64`,
-      verifies `otool -L` contains no `/opt/homebrew` or `/usr/local` dylibs,
-      checks `LICENSE.md` and `types/index.d.ts`, and runs the native smoke suite
-      under `arch -x86_64` when Rosetta 2 is available.
+      extracted binaries (`macos-arm64` also asserts `lipo -archs` equals `arm64`
+      and `file` reports `Mach-O 64-bit executable arm64`).
+    - `macos-amd64`: **strictly fail-closed** — verifies `lipo -archs` equals
+      `x86_64`, `file` reports `Mach-O 64-bit executable x86_64`, `otool -L`
+      contains no `/opt/homebrew` or `/usr/local` dylibs, checks `LICENSE.md`
+      and `types/index.d.ts`, requires `arch -x86_64 /usr/bin/true` (Rosetta 2 or
+      Intel runner) to succeed, and runs the full native smoke suite under
+      `arch -x86_64` (failing the build if `x86_64` execution is unavailable or fails).
   - Uploads `release-archives-<slug>`.
 - **publish-release (`needs: [build, security-gates]`, `ubuntu-24.04`, `permissions: contents: write, id-token: write, attestations: write`)**:
   - Generates an SPDX JSON SBOM (`anchore/sbom-action`) and locked CycloneDX
     JSON SBOMs (`cargo cyclonedx --locked`) for `vaeljs` and `vaeljs-lite`.
-  - Downloads all 12 archives into `dist/`, moves the 3 SBOMs into `dist/`,
-    generates sorted `SHA256SUMS.txt` via `sha256sum`, verifies
-    `sha256sum -c SHA256SUMS.txt`, attests SLSA build provenance
-    (`actions/attest-build-provenance`) and the SPDX SBOM (`actions/attest-sbom`),
-    and uploads `release-bundle-<tag>` (`retention-days: 30`).
+  - Downloads all 20 archives (8 `.tar.gz` + 8 `.tar.zst` + 4 `.zip`) into
+    `dist/`, moves the 3 SBOMs into `dist/`, generates sorted `SHA256SUMS.txt`
+    via `sha256sum`, verifies `sha256sum -c SHA256SUMS.txt`, attests SLSA build
+    provenance (`actions/attest-build-provenance`) and the SPDX SBOM
+    (`actions/attest-sbom`), and uploads `release-bundle-<tag>` (`retention-days: 30`).
   - Extracts the `## [<tag_version>]` section from `CHANGELOG.md` (with a
     concise fallback referencing `CHANGELOG.md` and `SHA256SUMS.txt`), marks
     tags containing `-` with `--prerelease`, fails closed if any release already
     exists for `<tag>`, runs `gh release create --verify-tag` using
-    `GITHUB_TOKEN` with all 16 assets (12 archives + 3 SBOMs + `SHA256SUMS.txt`)
+    `GITHUB_TOKEN` with all 24 assets (20 archives + 3 SBOMs + `SHA256SUMS.txt`)
     attached, and verifies `isDraft == false` and the attached asset count
-    equals `16`.
+    equals `24`.
 
 ### Documented failure modes (`release.yml`)
 - **Lightweight tag pushed**: `git cat-file -t refs/tags/<tag>` returns `commit`
@@ -138,9 +164,10 @@ Jobs:
 - **Version or `publish = false` mismatch**: Any workspace crate `.version` differs
   from `${GITHUB_REF_NAME#v}` or lacks `publish = false` (`publish != []`).
   Align all workspace manifests before tagging.
-- **Cross-compiled target runtime smoke gaps**: If Rosetta 2 is absent on `macos-15`,
-  `macos-amd64` falls back to binary-header/`otool` checks and still requires a
-  native macOS x86_64 smoke pass before promoting the release.
+- **Unavailable `macos-amd64` execution runner**: `macos-amd64` smoke is
+  strictly fail-closed; if `arch -x86_64` (Rosetta 2 or an Intel macOS runner)
+  is unavailable or fails, the `build` job fails rather than skipping execution
+  smoke checks.
 - **Existing release on immutable tag**: `publish-release` refuses to overwrite or
   delete an existing draft or published GitHub Release for `<tag>`. Resolve
   manually or cut a new version tag.
@@ -161,3 +188,24 @@ Runs on pushes/PRs to `dev` and `main`, on a daily `06:00 UTC` schedule, and on
   `.gitleaks.toml`.
 - **codeql**: Runs CodeQL (`security-extended,security-and-quality`) for `rust`
   and `javascript-typescript`.
+
+## `nightly-smoke.yml`
+
+Runs on a daily `06:00 UTC` schedule (`0 6 * * *`) and `workflow_dispatch`, with
+read-only permissions (`contents: read`). Builds `vjs` and `vjs-lite` with pinned
+Rust `1.100.0` and executes live read-only network smoke tests in ephemeral
+temporary directories (`XDG_CACHE_HOME` isolated per run, cleaned up on exit;
+never modifies or commits to the repository):
+1. `registry.npmjs.org`: `vael:fetch` (`fetchSync`) metadata check plus live
+   `npm:` ESM package resolution (`npm:escape-string-regexp@5.0.0`).
+2. `jsr.io`: live `jsr:` module resolution (`jsr:@std/bytes@1.0.4/equals`).
+3. `raw.githubusercontent.com`: `--allow-remote` HTTPS module resolution.
+
+### Documented failure modes (`nightly-smoke.yml`)
+- **Upstream registry or CDN outage / rate limit**: Transient failures from
+  `registry.npmjs.org`, `jsr.io`, or `raw.githubusercontent.com` fail the
+  nightly run without blocking PR/push CI. Re-run via `workflow_dispatch` once
+  upstream recovers.
+- **TLS / CAS / specifier regression**: If `vjs` or `vjs-lite` fails to resolve
+  the pinned `npm:`, `jsr:`, or `https:` targets under `--allow-remote`, inspect
+  `vaeljs-remote` / `vaeljs-npm` HTTP client and cache handling.

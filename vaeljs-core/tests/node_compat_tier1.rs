@@ -528,9 +528,22 @@ try {
 
     // 3. symlink, readlink, access, chmod, truncate, cp, readdir parentPath
     const linkPath = path.join(root, "fd.link");
-    fs.symlinkSync(fdFile, linkPath);
-    assert.strictEqual(fs.readlinkSync(linkPath), fdFile);
-    assert.strictEqual(fs.lstatSync(linkPath).isSymbolicLink(), true);
+    let symlinkCreated = false;
+    try {
+        fs.symlinkSync(fdFile, linkPath);
+        symlinkCreated = true;
+    } catch (err) {
+        const isWinPrivilegeErr = process.platform === "win32"
+            && (err.code === "EACCES" || err.code === "EPERM" || err.code === "VAEL_FS_PERMISSION_DENIED")
+            && /1314|privilege/i.test(String(err));
+        if (!isWinPrivilegeErr) {
+            throw err;
+        }
+    }
+    if (symlinkCreated) {
+        assert.strictEqual(fs.readlinkSync(linkPath), fdFile);
+        assert.strictEqual(fs.lstatSync(linkPath).isSymbolicLink(), true);
+    }
     fs.accessSync(fdFile, fs.constants.R_OK | fs.constants.W_OK);
     fs.chmodSync(fdFile, 0o600);
     fs.truncateSync(fdFile, 2);

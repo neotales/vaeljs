@@ -92,6 +92,9 @@ jobs:
       - name: Clippy vaeljs-lite-core (--no-default-features)
         run: cargo clippy --locked -p vaeljs-lite-core --no-default-features --all-targets -- -D warnings
 
+      - name: Clippy vaeljs-lsp
+        run: cargo clippy --locked -p vaeljs-lsp --all-targets -- -D warnings
+
       - name: Verify rustdoc builds cleanly (-D warnings)
         run: |
           set -euo pipefail
@@ -102,6 +105,7 @@ jobs:
             -p vaeljs-dbapi \
             -p vaeljs-npm \
             -p vaeljs-dts \
+            -p vaeljs-lsp \
             -p vaeljs-fs-core \
             -p vaeljs-ssh-core \
             -p vaeljs-crypto-core \
@@ -343,13 +347,13 @@ jobs:
             exit 1
           fi
 
-      - name: Verify QuickJS graph excludes V8, deno_core, tokio, hyper, tar, and vaeljs-messaging-core
+      - name: Verify QuickJS graph excludes V8, deno_core, tokio, hyper, tar, vaeljs-messaging-core, and vaeljs-lsp
         run: |
           set -euo pipefail
           lite_tree=$(cargo tree --locked -p vaeljs-lite --prefix none)
-          forbidden='^(deno_core|deno_v8|v8|tokio|hyper|tar|vaeljs-messaging-core) v'
+          forbidden='^(deno_core|deno_v8|v8|tokio|hyper|tar|vaeljs-messaging-core|vaeljs-lsp) v'
           if grep -Eq "${forbidden}" <<<"${lite_tree}"; then
-            echo "ERROR: vaeljs-lite graph unexpectedly contains V8, deno_core, tokio, hyper, tar, or vaeljs-messaging-core" >&2
+            echo "ERROR: vaeljs-lite graph unexpectedly contains V8, deno_core, tokio, hyper, tar, vaeljs-messaging-core, or vaeljs-lsp" >&2
             grep -E "${forbidden}" <<<"${lite_tree}" >&2
             exit 1
           fi
@@ -381,6 +385,7 @@ jobs:
             vaeljs-crypto-core \
             vaeljs-fs-core \
             vaeljs-http-core \
+            vaeljs-lsp \
             vaeljs-node-core \
             vaeljs-os-core \
             vaeljs-ssh-core \
@@ -461,3 +466,128 @@ jobs:
 
       - name: Run size-tracker test and ledger validation
         run: bash eng/size/check.sh
+
+  fuzz-smoke:
+    name: Deterministic Fuzz and LSP Smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run deterministic parser fuzz and property test harnesses
+        run: |
+          set -euo pipefail
+          cargo test --locked -p vaeljs-manifest --test fuzz_jsonc
+          cargo test --locked -p vaeljs-archive-core --test fuzz_archives
+          cargo test --locked -p vaeljs-npm --test fuzz_semver_exports --test fuzz_npmrc
+          cargo test --locked -p vaeljs-remote --test fuzz_jsr_url
+          cargo test --locked -p vaeljs-http-core --test fuzz_http_router_cookies
+          cargo test --locked -p vaeljs-dbapi --test fuzz_sql_rewriter
+          cargo test --locked -p vaeljs-template-core --test fuzz_templates
+          cargo test --locked -p vaeljs-crypto-core --test fuzz_crypto_envelopes
+
+      - name: Run vaeljs-lsp test suite
+        run: cargo test --locked -p vaeljs-lsp
+
+  test-cross-os:
+    name: Cross-OS Full Tests (${{ matrix.slug }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+          - slug: windows-amd64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Test feature-gated shared crates (--all-features)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p vaeljs-builtins --all-features
+          cargo test --locked -p vaeljs-crypto-core --all-features
+          cargo test --locked -p vaeljs-module-policy --all-features
+          cargo test --locked -p vaeljs-npm --all-features
+          cargo test --locked -p vaeljs-messaging-core --all-features
+
+      - name: Test shared and engine-neutral core crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked \
+            -p vaeljs-os-core \
+            -p vaeljs-archive-core \
+            -p vaeljs-fs-core \
+            -p vaeljs-exec-core \
+            -p vaeljs-fetch-core \
+            -p vaeljs-http-core \
+            -p vaeljs-node-core \
+            -p vaeljs-template-core \
+            -p vaeljs-dbapi \
+            -p vaeljs-manifest \
+            -p vaeljs-remote \
+            -p vaeljs-dts \
+            -p vaeljs-lsp \
+            -p vaeljs-ssh-core
+
+      - name: Test vaeljs-lite-core and vaeljs-lite
+        shell: bash
+        run: cargo test --locked -p vaeljs-lite-core -p vaeljs-lite
+
+      - name: Run shared JS/TS and WPT URL tests on vjs-lite
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          shared_tests=(tests/js/shared/*.test.js tests/js/shared/*.test.ts)
+          if [ "${#shared_tests[@]}" -eq 0 ]; then
+            echo "ERROR: no shared JS/TS tests found under tests/js/shared/*.test.{js,ts}" >&2
+            exit 1
+          fi
+          cargo run --locked -p vaeljs-lite --bin vjs-lite -- test "${shared_tests[@]}" tests/node_compat/wpt_url.test.js
+
+      - name: Test V8 vaeljs-core and vaeljs
+        shell: bash
+        run: cargo test --locked -p vaeljs-core -p vaeljs
+
+      - name: Run shared JS/TS and WPT URL tests on vjs
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          shared_tests=(tests/js/shared/*.test.js tests/js/shared/*.test.ts)
+          if [ "${#shared_tests[@]}" -eq 0 ]; then
+            echo "ERROR: no shared JS/TS tests found under tests/js/shared/*.test.{js,ts}" >&2
+            exit 1
+          fi
+          cargo run --locked -p vaeljs --bin vjs -- test "${shared_tests[@]}" tests/node_compat/wpt_url.test.js

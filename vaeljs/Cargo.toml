@@ -51,6 +51,7 @@ npm = ["vaeljs-core/npm"]
 [dependencies]
 vaeljs-core = { version = "0.0.0-alpha.1", path = "../vaeljs-core", default-features = false, features = ["vael-chars", "vael-slices", "vael-strings"] }
 vaeljs-dts.workspace = true
+vaeljs-lsp.workspace = true
 vaeljs-manifest.workspace = true
 # Deterministic shell-style expansion for `vjs test`.
 vaeljs-module-policy = { version = "0.0.0-alpha.1", path = "../vaeljs-module-policy", features = ["test-glob"] }

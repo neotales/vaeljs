@@ -337,6 +337,11 @@ pub(crate) fn open_safe_extract_file(
     {
         use std::os::windows::fs::OpenOptionsExt as _;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        // `file.metadata()` calls `GetFileInformationByHandle`, which requires
+        // `FILE_READ_ATTRIBUTES` alongside `GENERIC_WRITE`.
+        opts.access_mode(GENERIC_WRITE | FILE_READ_ATTRIBUTES);
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
 
