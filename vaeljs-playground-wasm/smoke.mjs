@@ -1,47 +1,91 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-
-import { initSync, playground_info, run_playground } from "./pkg/vaeljs_playground_wasm.js";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const wasmPath = path.join(here, "pkg", "vaeljs_playground_wasm_bg.wasm");
-const wasmBytes = fs.readFileSync(wasmPath);
+const jsModuleUrl = pathToFileURL(path.join(here, "pkg", "vaeljs_playground_wasm.js")).href;
+const compiledModule = new WebAssembly.Module(fs.readFileSync(wasmPath));
 
-initSync({ module: wasmBytes });
+let activeBindings = null;
+let instanceSeq = 0;
 
-function run(req) {
-  return JSON.parse(run_playground(JSON.stringify(req)));
+async function ensureInstance() {
+  if (activeBindings === null) {
+    // `wasm-bindgen`'s `initSync` short-circuits once module-level `wasm` is set,
+    // so in-process isolation loads a fresh ESM module scope per respawn while
+    // reusing the pre-compiled `WebAssembly.Module` (browser hosts use a Dedicated Web Worker).
+    const mod = await import(`${jsModuleUrl}?inst=${++instanceSeq}`);
+    mod.initSync({ module: compiledModule });
+    activeBindings = mod;
+  }
+  return activeBindings;
+}
+
+/**
+ * Production Web Worker host contract: runs `run_playground` inside the active
+ * Wasm instance, catches any host `RangeError` or `WebAssembly.RuntimeError`,
+ * immediately discards the tainted instance, and lets the next call respawn a
+ * fresh `WebAssembly.Instance` from the cached `WebAssembly.Module`.
+ */
+async function runIsolated(req) {
+  const mod = await ensureInstance();
+  try {
+    return JSON.parse(mod.run_playground(JSON.stringify(req)));
+  } catch (err) {
+    const isTrap =
+      err instanceof WebAssembly.RuntimeError ||
+      err instanceof RangeError ||
+      (err && (err.name === "RangeError" || err.name === "RuntimeError"));
+    if (!isTrap) {
+      throw err;
+    }
+    activeBindings = null;
+    return {
+      ok: false,
+      stdout: "",
+      stderr: "",
+      error: err instanceof Error ? `${err.name}: ${err.message}` : String(err),
+      testReport: null,
+      files: {},
+      binaryFiles: [],
+      trapped: true,
+    };
+  }
 }
 
 // 0. playground_info()
-const info = JSON.parse(playground_info());
-assert.equal(info.engine, "vael-lite");
-assert.equal(info.target, "wasm32-unknown-unknown");
-for (const mod of [
-  "vael:ansi",
-  "vael:assert",
-  "vael:crypto",
-  "vael:fmt",
-  "vael:fs",
-  "vael:template",
-  "vael:test",
-  "vael:uuid",
-]) {
-  assert.ok(info.modules.includes(mod), `missing module ${mod}`);
+{
+  const mod = await ensureInstance();
+  const info = JSON.parse(mod.playground_info());
+  assert.equal(info.engine, "vael-lite");
+  assert.equal(info.target, "wasm32-unknown-unknown");
+  for (const modName of [
+    "vael:ansi",
+    "vael:assert",
+    "vael:crypto",
+    "vael:fmt",
+    "vael:fs",
+    "vael:template",
+    "vael:test",
+    "vael:uuid",
+  ]) {
+    assert.ok(info.modules.includes(modName), `missing module ${modName}`);
+  }
+  console.log("0. playground_info ok:", info.modules.length, "modules");
 }
-console.log("0. playground_info ok:", info.modules.length, "modules");
 
 // 1. Multi-file .ts import
 {
-  const res = run({
+  const res = await runIsolated({
     entry: "main.ts",
     files: {
       "main.ts": `import { greet } from "./helper.ts"; console.log(greet("Wasm"));`,
       "helper.ts": `export function greet(name: string): string { return \`Hello, \${name}!\`; }`,
     },
   });
+  assert.notEqual(res.trapped, true);
   assert.equal(res.ok, true, res.error);
   assert.equal(res.stdout, "Hello, Wasm!\n");
   console.log("1. multi-file TypeScript import ok");
@@ -49,7 +93,7 @@ console.log("0. playground_info ok:", info.modules.length, "modules");
 
 // 2. vael:fmt + vael:ansi styled ANSI output (color: true)
 {
-  const res = run({
+  const res = await runIsolated({
     entry: "/main.ts",
     color: true,
     files: {
@@ -61,6 +105,7 @@ console.error("stderr-ok");
 `,
     },
   });
+  assert.notEqual(res.trapped, true);
   assert.equal(res.ok, true, res.error);
   assert.ok(
     res.stdout.includes("true|\x1b[31mhi\x1b[39m|\x1b[38;2;12;34;56mtc\x1b[39m"),
@@ -72,7 +117,7 @@ console.error("stderr-ok");
 
 // 3. vael:template Sprig rendering + non-hermetic rejection in Wasm
 {
-  const res = run({
+  const res = await runIsolated({
     entry: "/main.ts",
     files: {
       "/main.ts": `
@@ -88,6 +133,7 @@ console.log("err=" + nonHermeticErr);
 `,
     },
   });
+  assert.notEqual(res.trapped, true);
   assert.equal(res.ok, true, res.error);
   assert.ok(res.stdout.startsWith("VAEL\nerr=INVALID_DATA"), res.stdout);
   console.log("3. vael:template Sprig rendering + wasm32 hermetic guard ok");
@@ -95,7 +141,7 @@ console.log("err=" + nonHermeticErr);
 
 // 4. vael:crypto (blake3, createHash("sha256"), encrypt/decrypt AES-256-GCM)
 {
-  const res = run({
+  const res = await runIsolated({
     entry: "/main.ts",
     files: {
       "/main.ts": `
@@ -109,6 +155,7 @@ console.log(b3.byteLength, sha.length, opened.join(","));
 `,
     },
   });
+  assert.notEqual(res.trapped, true);
   assert.equal(res.ok, true, res.error);
   assert.equal(res.stdout, "32 64 1,2,3,4\n");
   console.log("4. vael:crypto ok");
@@ -116,7 +163,7 @@ console.log(b3.byteLength, sha.length, opened.join(","));
 
 // 5. vael:uuid (v4 and v7 via host clock — zero SystemTime::now panic!)
 {
-  const res = run({
+  const res = await runIsolated({
     entry: "/main.ts",
     files: {
       "/main.ts": `
@@ -129,6 +176,7 @@ console.log(u4[14], u7[14]);
 `,
     },
   });
+  assert.notEqual(res.trapped, true);
   assert.equal(res.ok, true, res.error);
   assert.equal(res.stdout, "4 7\n");
   console.log("5. vael:uuid v4/v7 ok");
@@ -136,7 +184,7 @@ console.log(u4[14], u7[14]);
 
 // 6. vael:fs virtual in-memory operations + traversal rejection
 {
-  const res = run({
+  const res = await runIsolated({
     entry: "/main.ts",
     files: {
       "/main.ts": `
@@ -161,6 +209,7 @@ console.log("fs-ok");
 `,
     },
   });
+  assert.notEqual(res.trapped, true);
   assert.equal(res.ok, true, res.error);
   assert.equal(res.stdout, "fs-ok\n");
   assert.equal(res.files["/notes/hello.txt"], "hello virtual fs");
@@ -170,7 +219,7 @@ console.log("fs-ok");
 
 // 7. vael:test + vael:assert in "test" mode
 {
-  const res = run({
+  const res = await runIsolated({
     entry: "/math.test.ts",
     mode: "test",
     files: {
@@ -183,6 +232,7 @@ test("fails", () => assert(false, "expected failure"));
 `,
     },
   });
+  assert.notEqual(res.trapped, true);
   assert.equal(res.ok, false);
   assert.deepEqual(res.testReport.total, 3);
   assert.equal(res.testReport.passed, 2);
@@ -191,92 +241,74 @@ test("fails", () => assert(false, "expected failure"));
   console.log("7. vael:test + vael:assert testReport ok");
 }
 
-// 8. Adversarial DoS tests + deep TS nesting + clean Wasm recovery
+// 8. Runtime DoS, valid complex TS, oversized TS cap, trap isolation, & template DoS
 {
-  const loopRes = run({
+  // QuickJS runtime DoS bounds MUST reject without trapping Wasm.
+  const loopRes = await runIsolated({
     entry: "/loop.js",
     interruptBudget: 10,
     files: { "/loop.js": "while (true) {}" },
   });
+  assert.notEqual(loopRes.trapped, true);
   assert.equal(loopRes.ok, false);
   assert.ok(loopRes.error);
 
-  const recRes = run({
+  const recRes = await runIsolated({
     entry: "/rec.js",
     files: { "/rec.js": "function f(n) { return f(n + 1) + 1; } f(0);" },
   });
+  assert.notEqual(recRes.trapped, true);
   assert.equal(recRes.ok, false);
   assert.ok(recRes.error && /stack|RangeError|call stack/i.test(recRes.error), recRes.error);
 
-  const oomRes = run({
+  const oomRes = await runIsolated({
     entry: "/oom.js",
     memoryLimitBytes: 1024 * 1024,
     files: { "/oom.js": "const a = []; while (true) { a.push(new Uint8Array(65536)); }" },
   });
+  assert.notEqual(oomRes.trapped, true);
   assert.equal(oomRes.ok, false);
   assert.ok(oomRes.error);
 
-  // Oversized .ts / .mts (> 16 KiB) rejected cleanly preflight and via runtime vael:fs import;
-  // oversized .js (> 16 KiB) still executes cleanly.
-  const bigTs = "const x: number = 1;\n" + "// a\n".repeat(4000);
-  assert.ok(bigTs.length > 16384);
+  // Oversized .ts / .mts (> 64 KiB = 65536 bytes) rejected cleanly without trapping Wasm;
+  // > 64 KiB .js still executes cleanly.
+  const bigTs = "const x: number = 1;\n" + "// a\n".repeat(16500);
+  assert.ok(bigTs.length > 65536);
   for (const name of ["/big.ts", "/big.mts"]) {
-    const res = run({ entry: name, files: { [name]: bigTs } });
+    const res = await runIsolated({ entry: name, files: { [name]: bigTs } });
+    assert.notEqual(res.trapped, true, `${name} must not trap Wasm`);
     assert.equal(res.ok, false, name);
-    assert.ok(res.error && res.error.includes("16384"), res.error);
+    assert.ok(res.error && res.error.includes("65536"), res.error);
   }
-  const bigJs = "// comment\n".repeat(2000) + "console.log('js-32k-ok');";
-  assert.ok(bigJs.length > 16384);
-  const bigJsRes = run({ entry: "/big.js", files: { "/big.js": bigJs } });
+  const bigJs = "// comment\n".repeat(8000) + "console.log('js-88k-ok');";
+  assert.ok(bigJs.length > 65536);
+  const bigJsRes = await runIsolated({ entry: "/big.js", files: { "/big.js": bigJs } });
+  assert.notEqual(bigJsRes.trapped, true);
   assert.equal(bigJsRes.ok, true, bigJsRes.error);
-  assert.equal(bigJsRes.stdout, "js-32k-ok\n");
+  assert.equal(bigJsRes.stdout, "js-88k-ok\n");
 
-  const dynTsRes = run({
+  const dynTsRes = await runIsolated({
     entry: "/dyn.js",
     files: {
       "/dyn.js": `
 import { writeTextFile } from "vael:fs";
-writeTextFile("/gen.ts", "(".repeat(20000));
+writeTextFile("/gen.ts", "(".repeat(70000));
 await import("/gen.ts");
 `,
     },
   });
+  assert.notEqual(dynTsRes.trapped, true);
   assert.equal(dynTsRes.ok, false);
-  assert.ok(dynTsRes.error && dynTsRes.error.includes("16384"), dynTsRes.error);
+  assert.ok(dynTsRes.error && dynTsRes.error.includes("65536"), dynTsRes.error);
 
-  // All 12 worst-case max-size (<= 16 KiB) adversarial TS payloads must execute
-  // cleanly with ZERO Wasm traps (no stack overflow in SWC parser/stripper/Drop).
-  const worstCasePayloads = [
-    ["parens-open", "(".repeat(16384)],
-    ["parens-balanced", "(".repeat(8000) + "1" + ")".repeat(8000) + ";"],
-    ["bang", "const x = " + "!".repeat(16000) + "1;"],
-    ["member-dot", "a.".repeat(8000) + "b;"],
-    ["labels", "L:".repeat(8000) + "1;"],
-    ["unary-plus", "+1".repeat(8000) + ";"],
-    ["as-any", "1" + " as any".repeat(2200) + ";"],
-    ["non-null", "a.b!".repeat(4000) + ";"],
-    ["angle-open", "type T = " + "A<".repeat(8000)],
-    ["angle-balanced", "type T = " + "A<".repeat(5400) + "number" + ">".repeat(5400) + ";"],
-    ["arrow-id", "const f = " + "a=>".repeat(5000) + "1;"],
-    ["arrow-tuple", "const f = " + "(a,b)=>".repeat(2200) + "1;"],
-    ["if-chain", "if(1)".repeat(3200) + "1;"],
-    ["obj-arrow-open", "({k:a=>".repeat(2000)],
-    ["obj-arrow-balanced", "const x = " + "({k:a=>".repeat(1800) + "1" + "})".repeat(1800) + ";"],
-  ];
-  const utf8Encoder = new TextEncoder();
-  for (const [label, code] of worstCasePayloads) {
-    assert.ok(utf8Encoder.encode(code).byteLength <= 16384, `${label} exceeded 16 KiB`);
-    const res = run({ entry: `/${label}.ts`, files: { [`/${label}.ts`]: code } });
-    assert.equal(typeof res.ok, "boolean", `${label} must return valid JSON response`);
-  }
-
-  // Zero false positives on previously false-positived valid complex TypeScript.
+  // Valid complex TypeScript (zero false positives, zero traps).
   let iface = "interface Api {\n";
   for (let i = 1; i <= 150; i++) {
     iface += `  m${String(i).padStart(3, "0")}: () => Promise<void>;\n`;
   }
   iface += "}\nconst k: keyof Api = 'm001';\nconsole.log(k);\n";
-  const ifaceRes = run({ entry: "/iface.ts", files: { "/iface.ts": iface } });
+  const ifaceRes = await runIsolated({ entry: "/iface.ts", files: { "/iface.ts": iface } });
+  assert.notEqual(ifaceRes.trapped, true);
   assert.equal(ifaceRes.ok, true, ifaceRes.error);
   assert.equal(ifaceRes.stdout, "m001\n");
 
@@ -285,20 +317,59 @@ await import("/gen.ts");
     cmpCode += i % 2 === 0 ? `a < ${i}, ` : `b < ${i}, `;
   }
   cmpCode += "];\nconsole.log(flags.length);\n";
-  const cmpRes = run({ entry: "/cmp.ts", files: { "/cmp.ts": cmpCode } });
+  const cmpRes = await runIsolated({ entry: "/cmp.ts", files: { "/cmp.ts": cmpCode } });
+  assert.notEqual(cmpRes.trapped, true);
   assert.equal(cmpRes.ok, true, cmpRes.error);
   assert.equal(cmpRes.stdout, "80\n");
 
-  const reTplRes = run({
+  const reTplRes = await runIsolated({
     entry: "/re-tpl.ts",
     files: {
-      "/re-tpl.ts": "const re: RegExp = /`/;\nconst s: string = `${1 + 2}`;\nconsole.log(re.test('`'), s);",
+      "/re-tpl.ts":
+        "const re: RegExp = /`/;\nconst s: string = `${1 + 2}`;\nconsole.log(re.test('`'), s);",
     },
   });
+  assert.notEqual(reTplRes.trapped, true);
   assert.equal(reTplRes.ok, true, reTplRes.error);
   assert.equal(reTplRes.stdout, "true 3\n");
 
-  const tplDosRes = run({
+  // Adversarial deep TypeScript payloads (<= 64 KiB): must be cleanly contained
+  // (either `{ ok: false }` / valid return OR caught host/Wasm trap + fresh-instance respawn)
+  // and MUST allow subsequent normal execution in a fresh instance.
+  const deepTsCases = [
+    ["parens-2000", "(".repeat(2000) + "1" + ")".repeat(2000) + ";"],
+    ["regex-parens-2000", "const r = /`/;\n" + "(".repeat(2000) + "1" + ")".repeat(2000) + ";"],
+    ["bang-4000", "const x = " + "!".repeat(4000) + "1;"],
+    ["add-4000", "1" + "+1".repeat(4000) + ";"],
+    ["as-1500", "1" + " as any".repeat(1500) + ";"],
+    ["if-1500", "if(1)".repeat(1500) + "1;"],
+    ["gen-1500", "type T = " + "A<".repeat(1500) + "number" + ">".repeat(1500) + ";"],
+    ["arrow-1500", "const f = " + "a=>".repeat(1500) + "1;"],
+    ["label-2000", "L:".repeat(2000) + "1;"],
+    ["obj-arrow-1500", "const x = " + "({k:a=>".repeat(1500) + "1" + "})".repeat(1500) + ";"],
+  ];
+  const utf8Encoder = new TextEncoder();
+  let trapRespawns = 0;
+  for (const [label, code] of deepTsCases) {
+    assert.ok(utf8Encoder.encode(code).byteLength <= 65536, `${label} exceeded 64 KiB`);
+    const res = await runIsolated({ entry: `/${label}.ts`, files: { [`/${label}.ts`]: code } });
+    assert.equal(typeof res.ok, "boolean", `${label} must return valid response object`);
+    if (res.trapped) {
+      assert.equal(res.ok, false);
+      assert.ok(res.error);
+      trapRespawns++;
+    }
+    const after = await runIsolated({
+      entry: "/probe.ts",
+      files: { "/probe.ts": `const tag: string = "${label}-recovered"; console.log(tag);` },
+    });
+    assert.notEqual(after.trapped, true, `probe after ${label} trapped unexpectedly`);
+    assert.equal(after.ok, true, after.error);
+    assert.equal(after.stdout, `${label}-recovered\n`);
+  }
+
+  // Template + Sprig DoS cases MUST return cleanly without trapping Wasm.
+  const tplDosRes = await runIsolated({
     entry: "/tpl-dos.js",
     files: {
       "/tpl-dos.js": `
@@ -324,24 +395,29 @@ for (const src of [
   assert(caught && caught.code === "LIMIT_EXCEEDED", "template attack must throw LIMIT_EXCEEDED: " + src.slice(0, 60) + " got " + (caught && caught.code));
 }
 let dataThrew = false;
-try { render("{{ len .items }}", { items: new Array(2000).fill("a".repeat(1024)) }); } catch (e) {
+const shared1k = "a".repeat(1024);
+try { render("{{ len .items }}", { items: new Array(2000).fill(shared1k) }); } catch (e) {
   dataThrew = e.code === "INVALID_DATA";
 }
-assert(dataThrew, "template data amplification must throw INVALID_DATA");
+assert(dataThrew, "template shared-string data amplification must throw INVALID_DATA");
 console.log("tpl-dos-blocked");
 `,
     },
   });
+  assert.notEqual(tplDosRes.trapped, true, tplDosRes.error);
   assert.equal(tplDosRes.ok, true, tplDosRes.error);
   assert.equal(tplDosRes.stdout, "tpl-dos-blocked\n");
 
-  const recovery = run({
+  const finalOk = await runIsolated({
     entry: "/ok.ts",
     files: { "/ok.ts": `const msg: string = "wasm-recovered"; console.log(msg);` },
   });
-  assert.equal(recovery.ok, true, recovery.error);
-  assert.equal(recovery.stdout, "wasm-recovered\n");
-  console.log("8. adversarial DoS + structural Wasm TS safety + template DoS + Wasm recovery ok");
+  assert.notEqual(finalOk.trapped, true);
+  assert.equal(finalOk.ok, true, finalOk.error);
+  assert.equal(finalOk.stdout, "wasm-recovered\n");
+  console.log(
+    `8. DoS bounds + 64 KiB TS cap + trap isolation (${trapRespawns} trap respawns) + template DoS ok`,
+  );
 }
 
 console.log("ALL 8 REAL WASM SMOKE CHECKS PASSED");

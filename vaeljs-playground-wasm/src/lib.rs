@@ -14,7 +14,7 @@ use wasm_bindgen::prelude::*;
 
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FILES: usize = 128;
-const MAX_PLAYGROUND_TS_FILE_BYTES: usize = 16 * 1024;
+const MAX_PLAYGROUND_TS_FILE_BYTES: usize = 64 * 1024;
 const MAX_STREAM_BYTES: usize = 512 * 1024;
 const MIN_MEMORY_BYTES: usize = 1024 * 1024;
 const DEFAULT_MEMORY_BYTES: usize = 16 * 1024 * 1024;
@@ -597,8 +597,8 @@ test("fails", () => { assert(false, "boom"); });
 
     #[test]
     fn typescript_per_file_cap_enforced_without_false_positives_on_valid_syntax() {
-        // 1. Oversized .ts and .mts files (> 16 KiB) are rejected cleanly preflight.
-        let big_ts = format!("const x: number = 1;\n{}", "// a\n".repeat(4000));
+        // 1. Oversized .ts and .mts files (> 64 KiB) are rejected cleanly preflight.
+        let big_ts = format!("const x: number = 1;\n{}", "// a\n".repeat(16_500));
         assert!(big_ts.len() > MAX_PLAYGROUND_TS_FILE_BYTES);
         for name in ["/big.ts", "/big.mts"] {
             let resp = run_req(serde_json::json!({
@@ -607,11 +607,11 @@ test("fails", () => { assert(false, "boom"); });
             }));
             assert_eq!(resp["ok"], false, "{resp}");
             let err = resp["error"].as_str().unwrap();
-            assert!(err.contains("16384"), "{err}");
+            assert!(err.contains("65536"), "{err}");
         }
 
-        // 2. Oversized .js files (> 16 KiB, <= VFS limit) still execute normally.
-        let big_js = format!("{}console.log('js-big-ok');", "// comment\n".repeat(2000));
+        // 2. Oversized .js files (> 64 KiB, <= VFS limit) still execute normally.
+        let big_js = format!("{}console.log('js-big-ok');", "// comment\n".repeat(8_000));
         assert!(big_js.len() > MAX_PLAYGROUND_TS_FILE_BYTES);
         let js_resp = run_req(serde_json::json!({
             "entry": "/big.js",
@@ -626,14 +626,14 @@ test("fails", () => { assert(false, "boom"); });
             "files": {
                 "/main.js": r#"
 import { writeTextFile } from "vael:fs";
-writeTextFile("/gen.ts", "(".repeat(20000));
+writeTextFile("/gen.ts", "(".repeat(70000));
 await import("/gen.ts");
 "#
             }
         }));
         assert_eq!(dyn_resp["ok"], false, "{dyn_resp}");
         assert!(
-            dyn_resp["error"].as_str().unwrap().contains("16384"),
+            dyn_resp["error"].as_str().unwrap().contains("65536"),
             "{dyn_resp}"
         );
 

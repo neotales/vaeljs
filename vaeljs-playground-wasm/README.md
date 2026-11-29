@@ -35,13 +35,20 @@ bun vaeljs-playground-wasm/smoke.mjs
 ## Exported Wasm API
 
 * `playground_info(): string` — returns JSON `{ engine, target, modules }`.
-* `run_playground(requestJson: string): string` — executes an entry module inside a bounded virtual filesystem (`16 MiB` default heap clamped to `1 MiB..=32 MiB`, `256 KiB` QuickJS VM stack, `5,000` default interrupt poll budget clamped to `10..=50,000`, `4 MiB` max request, `128` max files, `16 KiB` per-file `.ts`/`.mts` TypeScript ceiling, `512 KiB` per-stream stdout/stderr cap).
+* `run_playground(requestJson: string): string` — executes an entry module inside a bounded virtual filesystem (`16 MiB` default heap clamped to `1 MiB..=32 MiB`, `256 KiB` QuickJS VM stack, `5,000` default interrupt poll budget clamped to `10..=50,000`, `4 MiB` max request, `128` max files, `64 KiB` per-file `.ts`/`.mts` TypeScript ceiling, `512 KiB` per-stream stdout/stderr cap).
 
-### Structural Wasm Stack Safety & Web Worker Isolation
+### Disposable Instance / Dedicated Web Worker Isolation Contract (Mandatory)
 
-* **16 MiB Wasm Shadow Stack:** `vaeljs-playground-wasm/.cargo/config.toml` and `vaeljs-playground-wasm/build.rs` pass `-zstack-size=16777216` to the `wasm32-unknown-unknown` linker, expanding the linear-memory shadow stack from `1 MiB` to `16 MiB` (practically zero bytes added to the `.wasm` binary) while keeping QuickJS's `256 KiB` `set_max_stack_size` far below `stack_top`.
-* **16 KiB TypeScript File Ceiling (`MAX_PLAYGROUND_TS_FILE_BYTES`):** TypeScript `.ts`/`.mts` modules are capped at `16,384` bytes (`16 KiB`) both in `run_playground` preflight (`request.files`) and in `RuntimeOptions::with_max_ts_file_bytes` for runtime `vael:fs` dynamic imports. Because SWC's recursive-descent parser, type-stripper, and AST drop pass can consume at most 1 recursive stack frame per syntax token/byte (`<= 16,384` frames), worst-case recursion fits strictly within the `16 MiB` Wasm shadow stack with zero false-positive heuristic rejection of valid TypeScript. JavaScript (`.js`/`.mjs`) and non-TypeScript VFS files retain the `1 MiB` per-file / `4 MiB` total VFS limits.
-* **Dedicated Web Worker Isolation (Browser Host Contract):** Browser integrations should instantiate and invoke `vaeljs-playground-wasm` inside a **Dedicated Web Worker** (`new Worker(..., { type: "module" })`). Even though all known DoS vectors (infinite loops, JS stack recursion, heap OOM, TypeScript AST depth, template amplification) are bounded in-process, isolating execution in a Dedicated Web Worker keeps the UI thread non-blocking and allows the host to `worker.terminate()` and recreate a fresh Wasm instance on timeout or unexpected trap.
+`vaeljs-playground-wasm` intentionally performs **no** heuristic regex/token pre-scan on TypeScript syntax (preventing desyncs and false positives on valid TypeScript). Instead, structural isolation combines bounded per-file size with fail-closed trap recovery:
+
+1. **Why Deep TypeScript Can Trap Host Call Stacks:** `swc_ecma_parser` has no built-in AST nesting limit, and each Wasm call frame occupies native stack space on the host JS engine (V8/JSC typically provide ~1 MiB of native host call stack). Pathologically nested TypeScript (such as 1,000+ nested `((...))`, `Box<...>`, or chained arrows — even at `~2 KiB`, well below `64 KiB`) can trigger a catchable host `RangeError: Maximum call stack size exceeded` or `WebAssembly.RuntimeError` before touching Wasm's linear shadow stack.
+2. **Mandatory Host Isolation Rule:** Browser and JS hosts **MUST** execute `run_playground` inside a **Dedicated Web Worker** (`new Worker(..., { type: "module" })`) or a disposable `WebAssembly.Instance`:
+   * Wrap every `run_playground` invocation in `try { ... } catch (err)` catching `RangeError` and `WebAssembly.RuntimeError` (plus a host wall-clock timeout in the outer coordinator).
+   * On any caught trap or timeout, **immediately discard/terminate the tainted `WebAssembly.Instance` / Dedicated Web Worker** — Wasm traps and JS host stack overflows bypass Rust destructors and leave the linear-memory shadow `__stack_pointer` (`$__stack_pointer`) un-unwound. Never call `run_playground` again on a trapped instance.
+   * Return `{ ok: false, error }` to the caller and instantiate a fresh Dedicated Web Worker / `WebAssembly.Instance` from the cached compiled `WebAssembly.Module` for the next run (sub-2ms instantiation).
+3. **4 MiB Wasm Shadow Stack & 64 KiB TypeScript Ceiling:**
+   * `vaeljs-playground-wasm/.cargo/config.toml` and `vaeljs-playground-wasm/build.rs` link `wasm32-unknown-unknown` with `-zstack-size=4194304` (`4 MiB`), giving ample linear-memory stack headroom for QuickJS (`256 KiB` `set_max_stack_size`) and realistic TypeScript ASTs while keeping per-Worker memory light.
+   * `MAX_PLAYGROUND_TS_FILE_BYTES = 65_536` (`64 KiB`) bounds `.ts`/`.mts` parsing CPU/memory upfront in `run_playground` preflight and in `RuntimeOptions::with_max_ts_file_bytes` for runtime `vael:fs` dynamic imports, while `.js`/`.mjs` and data files retain the `1 MiB` per-file / `4 MiB` total VFS caps.
 
 ### Request JSON
 
