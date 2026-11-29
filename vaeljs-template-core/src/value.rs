@@ -1,6 +1,6 @@
 //! Value conversion between `serde_json`, `neotales_gotmpl`, and `neotales_sprig`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use neotales_gotmpl::{Error as GotmplError, FuncMap, Value as GotmplValue};
 use neotales_sprig::Value as SprigValue;
@@ -467,6 +467,53 @@ fn value_as_i64(value: &GotmplValue) -> Option<i64> {
     }
 }
 
+/// Like [`value_as_i64`], but rejects non-finite floats (`1e500`, `NaN`, `+/-Inf`)
+/// with [`GotmplError::ResourceLimitExceeded`] so callers cannot hit
+/// `neotales_sprig`'s saturating `f64 as i64` coercion.
+fn checked_int_arg(value: &GotmplValue) -> Result<Option<i64>, GotmplError> {
+    if matches!(value, GotmplValue::Number(n) | GotmplValue::Float(n) if !n.is_finite()) {
+        return Err(GotmplError::ResourceLimitExceeded);
+    }
+    Ok(value_as_i64(value))
+}
+
+/// Parses a `regexFindAll` / `regexSplit` count matching `neotales_sprig`'s
+/// `match_count` coercion (supports `bool`, finite `f64`, integer strings, and
+/// finite float strings).
+#[allow(clippy::cast_possible_truncation)]
+fn regex_count_as_i64(value: &GotmplValue) -> Option<i64> {
+    match value {
+        GotmplValue::Bool(flag) => Some(i64::from(*flag)),
+        GotmplValue::Number(n) | GotmplValue::Float(n) if n.is_finite() => Some(n.trunc() as i64),
+        GotmplValue::String(text) => {
+            let trimmed = text.trim();
+            if let Ok(count) = trimmed.parse::<i64>() {
+                return Some(count);
+            }
+            trimmed
+                .parse::<f64>()
+                .ok()
+                .filter(|count| count.is_finite())
+                .map(|count| count.trunc() as i64)
+        }
+        _ => None,
+    }
+}
+
+/// Executes `trimAll` / `trimall` directly in Rust using a `HashSet<char>` so
+/// lookup is `O(|cutset| + |value|)` instead of `neotales_sprig`'s `O(|cutset| * |value|)`.
+fn bounded_trim_all(
+    arguments: &[GotmplValue],
+    max_output_length: usize,
+) -> Result<GotmplValue, GotmplError> {
+    let cutset_text = bounded_render_gotmpl_value(&arguments[0], max_output_length)?;
+    let value = bounded_render_gotmpl_value(&arguments[1], max_output_length)?;
+    let cutset: HashSet<char> = cutset_text.chars().collect();
+    Ok(GotmplValue::String(
+        value.trim_matches(|c| cutset.contains(&c)).to_owned(),
+    ))
+}
+
 /// Executes `replace` directly in Rust while checking the cumulative output
 /// byte count before each appended slice so exponential string growth stops
 /// cleanly at `max_output_length`.
@@ -514,7 +561,9 @@ fn check_argument_budgets(
                 check_gotmpl_value_budget(arg, limits, 1, &mut budget)?;
             }
         }
-        "append" | "push" | "prepend" if arguments.len() == 2 => {
+        "append" | "push" | "prepend" | "mustAppend" | "mustPush" | "mustPrepend"
+            if arguments.len() == 2 =>
+        {
             let mut budget = ValueBudget::default();
             let (list_arg, elem_arg) = (&arguments[0], &arguments[1]);
             let list_depth = usize::from(!matches!(list_arg, GotmplValue::List(_)));
@@ -548,7 +597,7 @@ fn check_argument_budgets(
                 }
             }
         }
-        "merge" | "mergeOverwrite" | "mustMerge" | "mustMergeOverwrite" | "set" => {
+        _ => {
             let combined_limits = SprigLimits {
                 output_length: limits.output_length.saturating_mul(2),
                 iterations: limits.iterations.saturating_mul(2),
@@ -562,12 +611,6 @@ fn check_argument_budgets(
                 combined.add_bytes(per_arg.bytes, combined_limits.output_length)?;
             }
         }
-        _ => {
-            for arg in arguments {
-                let mut budget = ValueBudget::default();
-                check_gotmpl_value_budget(arg, limits, 0, &mut budget)?;
-            }
-        }
     }
     Ok(())
 }
@@ -579,43 +622,46 @@ fn check_sequence_bounds(
 ) -> Result<(), GotmplError> {
     match name {
         "until" if arguments.len() == 1 => {
-            if let Some(stop) = value_as_i64(&arguments[0])
+            if let Some(stop) = checked_int_arg(&arguments[0])?
                 && stop.unsigned_abs() > seq_limit as u64
             {
                 return Err(GotmplError::ResourceLimitExceeded);
             }
         }
         "untilStep" if arguments.len() == 3 => {
-            if let (Some(start), Some(stop), Some(stride)) = (
-                value_as_i64(&arguments[0]),
-                value_as_i64(&arguments[1]),
-                value_as_i64(&arguments[2]),
-            ) && stride != 0
+            let start = checked_int_arg(&arguments[0])?;
+            let stop = checked_int_arg(&arguments[1])?;
+            let stride = checked_int_arg(&arguments[2])?;
+            if let (Some(start), Some(stop), Some(stride)) = (start, stop, stride)
+                && stride != 0
                 && ((stride > 0 && start < stop) || (stride < 0 && start > stop))
             {
                 let diff = (i128::from(stop) - i128::from(start)).abs();
-                let step = i128::from(stride).abs();
-                let count = ((diff - 1) / step) + 1;
+                let stride_abs = i128::from(stride).abs();
+                let count = ((diff - 1) / stride_abs) + 1;
                 if count > i128::from(seq_limit as u64) {
                     return Err(GotmplError::ResourceLimitExceeded);
                 }
             }
         }
         "seq" if (1..=3).contains(&arguments.len()) => {
+            let mut ints = [None; 3];
+            for (slot, arg) in ints.iter_mut().zip(arguments) {
+                *slot = checked_int_arg(arg)?;
+            }
             let parsed = match arguments.len() {
-                1 => value_as_i64(&arguments[0]).map(|end| {
+                1 => ints[0].map(|end| {
                     let step = if 1 <= end { 1 } else { -1 };
                     (1i64, step, end)
                 }),
-                2 => value_as_i64(&arguments[0]).and_then(|start| {
-                    value_as_i64(&arguments[1]).map(|end| {
+                2 => ints[0].and_then(|start| {
+                    ints[1].map(|end| {
                         let step = if start <= end { 1 } else { -1 };
                         (start, step, end)
                     })
                 }),
-                _ => value_as_i64(&arguments[0]).and_then(|start| {
-                    value_as_i64(&arguments[1])
-                        .and_then(|step| value_as_i64(&arguments[2]).map(|end| (start, step, end)))
+                _ => ints[0].and_then(|start| {
+                    ints[1].and_then(|step| ints[2].map(|end| (start, step, end)))
                 }),
             };
             if let Some((start, step, end)) = parsed
@@ -837,7 +883,7 @@ fn check_pretty_json_lower_bound(
 }
 
 fn check_repeat_bounds(arguments: &[GotmplValue], limits: SprigLimits) -> Result<(), GotmplError> {
-    if let Some(count) = value_as_i64(&arguments[0])
+    if let Some(count) = checked_int_arg(&arguments[0])?
         && count > 0
     {
         let count_u = usize::try_from(count).unwrap_or(usize::MAX);
@@ -861,7 +907,7 @@ fn check_indent_bounds(
     arguments: &[GotmplValue],
     max_out: usize,
 ) -> Result<(), GotmplError> {
-    if let Some(spaces) = value_as_i64(&arguments[0])
+    if let Some(spaces) = checked_int_arg(&arguments[0])?
         && spaces >= 0
     {
         let spaces_u = usize::try_from(spaces).unwrap_or(usize::MAX);
@@ -890,7 +936,7 @@ fn check_wrap_bounds(
 ) -> Result<(), GotmplError> {
     match name {
         "wrap" if arguments.len() == 2 => {
-            if let Some(width) = value_as_i64(&arguments[0])
+            if let Some(width) = checked_int_arg(&arguments[0])?
                 && width >= 1
             {
                 let text = bounded_render_gotmpl_value(&arguments[1], max_out)?;
@@ -901,7 +947,7 @@ fn check_wrap_bounds(
             }
         }
         "wrapWith" if arguments.len() == 3 => {
-            if let Some(width) = value_as_i64(&arguments[0])
+            if let Some(width) = checked_int_arg(&arguments[0])?
                 && width >= 1
             {
                 let sep_len = bounded_rendered_len(&arguments[1], max_out)?;
@@ -993,7 +1039,7 @@ fn check_split_and_regex_count_bounds(
             }
         }
         "splitn" if arguments.len() == 3 => {
-            if let Some(count) = value_as_i64(&arguments[1])
+            if let Some(count) = checked_int_arg(&arguments[1])?
                 && count > 0
             {
                 let limit = usize::try_from(count).unwrap_or(usize::MAX);
@@ -1032,8 +1078,8 @@ fn check_empty_regex_subject_limit(
     if !matches!(arguments[0], GotmplValue::List(_) | GotmplValue::Map(_))
         && !matches!(arguments[1], GotmplValue::List(_) | GotmplValue::Map(_))
         && bounded_render_gotmpl_value(&arguments[0], max_out)?.is_empty()
-        && value_as_i64(&arguments[2])
-            .is_some_and(|c| c < 0 || usize::try_from(c).is_ok_and(|u| u > max_iterations))
+        && regex_count_as_i64(&arguments[2])
+            .is_some_and(|c| c < 0 || !usize::try_from(c).is_ok_and(|u| u <= max_iterations))
     {
         let subj = bounded_render_gotmpl_value(&arguments[1], max_out)?;
         if subj.chars().take(min_chars).count() >= min_chars {
@@ -1091,9 +1137,12 @@ fn sprig_call_bounded(
     if name == "replace" && arguments.len() == 3 {
         return bounded_replace(arguments, limits.output_length);
     }
+    if matches!(name, "trimAll" | "trimall") && arguments.len() == 2 {
+        return bounded_trim_all(arguments, limits.output_length);
+    }
     check_helper_pre_bounds(name, arguments, limits)?;
 
-    let sprig_args: Vec<SprigValue> = if neotales_sprig::takes_rendered_strings(name) {
+    let mut sprig_args: Vec<SprigValue> = if neotales_sprig::takes_rendered_strings(name) {
         let mut rendered = Vec::with_capacity(arguments.len());
         for arg in arguments {
             rendered.push(SprigValue::String(bounded_render_gotmpl_value(
@@ -1103,13 +1152,40 @@ fn sprig_call_bounded(
         }
         rendered
     } else {
+        let arg_limits = SprigLimits {
+            output_length: limits.output_length.saturating_mul(2),
+            iterations: limits.iterations.saturating_mul(2),
+            nesting_depth: limits.nesting_depth,
+        };
+        let mut budget = ValueBudget::default();
         let mut converted = Vec::with_capacity(arguments.len());
         for arg in arguments {
-            let mut budget = ValueBudget::default();
-            converted.push(gotmpl_to_sprig_value_bounded(arg, limits, 0, &mut budget)?);
+            converted.push(gotmpl_to_sprig_value_bounded(
+                arg,
+                arg_limits,
+                0,
+                &mut budget,
+            )?);
         }
         converted
     };
+
+    if matches!(
+        name,
+        "regexFindAll" | "mustRegexFindAll" | "regexSplit" | "mustRegexSplit"
+    ) && sprig_args.len() == 3
+        && let Some(count) = regex_count_as_i64(&arguments[2])
+        && (count < 0 || !usize::try_from(count).is_ok_and(|u| u <= limits.iterations))
+    {
+        let clamp = if matches!(name, "regexFindAll" | "mustRegexFindAll") {
+            limits.iterations.saturating_add(1)
+        } else {
+            limits.iterations.saturating_add(2)
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let clamped = clamp as f64;
+        sprig_args[2] = SprigValue::Number(clamped);
+    }
 
     let raw_result = neotales_sprig::call(name, &sprig_args)
         .map_err(|err| GotmplError::from(err.to_string()))?;

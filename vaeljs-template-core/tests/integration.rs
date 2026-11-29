@@ -1913,3 +1913,112 @@ fn rejects_sprig_split_nesting_and_collection_dos_with_limit_exceeded() {
         ));
     }
 }
+
+#[test]
+fn rejects_regex_capture_oom_trimall_non_finite_floats_pretty_json_and_variadic_budgets() {
+    let sandbox_opts = sandbox_template_options();
+
+    // 1. regexFindAll* / regexSplit* count clamping stops multi-group capture bombs cleanly.
+    for tmpl in [
+        r#"{{ regexFindAll (repeat 64 "()") (repeat 50000 "a") -1 }}"#,
+        r#"{{ mustRegexFindAll (repeat 64 "()") (repeat 50000 "a") -1 }}"#,
+        r#"{{ regexSplit (repeat 64 "()") (repeat 50000 "a") -1 }}"#,
+        r#"{{ mustRegexSplit (repeat 64 "()") (repeat 50000 "a") -1 }}"#,
+        r#"{{ regexFindAll "a" (repeat 50000 "a") 9000000000000000000 }}"#,
+    ] {
+        let err = render(tmpl, &json!({}), &sandbox_opts).unwrap_err();
+        assert!(
+            matches!(err, TemplateError::LimitExceeded(_)),
+            "{tmpl}: expected LimitExceeded, got {err:?}"
+        );
+    }
+    assert_eq!(
+        render(
+            r#"{{ regexFindAll "a" "aba" -1 }}"#,
+            &json!({}),
+            &sandbox_opts
+        )
+        .unwrap(),
+        "[a a]"
+    );
+    assert_eq!(
+        render(
+            r#"{{ regexSplit ":" "a:b:c" -1 }}"#,
+            &json!({}),
+            &sandbox_opts
+        )
+        .unwrap(),
+        "[a b c]"
+    );
+
+    // 2. trimAll / trimall runs in O(|cutset| + |value|) instead of O(|cutset| * |value|).
+    let trimmed = render(
+        r#"{{ trimAll (cat (repeat 50000 "b") "a") (repeat 50000 "a") }}"#,
+        &json!({}),
+        &sandbox_opts,
+    )
+    .unwrap();
+    assert_eq!(trimmed, "");
+    assert_eq!(
+        render(r#"{{ trimall "$" "$value$" }}"#, &json!({}), &sandbox_opts).unwrap(),
+        "value"
+    );
+}
+
+#[test]
+fn rejects_non_finite_floats_pretty_json_expansion_and_variadic_budgets() {
+    let sandbox_opts = sandbox_template_options();
+
+    // 3. Non-finite floats (1e500 -> +inf) must fail with LimitExceeded across sequence/indent helpers.
+    for tmpl in [
+        "{{ until 1e500 }}",
+        "{{ seq 1e500 }}",
+        "{{ untilStep 0 1e500 1 }}",
+        r#"{{ until (fromJson "1e500") }}"#,
+        r#"{{ indent 1e500 "a" }}"#,
+    ] {
+        let err = render(tmpl, &json!({}), &sandbox_opts).unwrap_err();
+        assert!(
+            matches!(err, TemplateError::LimitExceeded(_)),
+            "{tmpl}: expected LimitExceeded, got {err:?}"
+        );
+    }
+
+    // 4. toPrettyJson / mustToPrettyJson pre-bounds indentation expansion past max_output_length.
+    let mut nested = json!(vec!["a".repeat(85); 9_000]);
+    for _ in 0..25 {
+        nested = json!([nested]);
+    }
+    let data = json!({ "v": nested });
+    let compact = render("{{ toJson .v }}", &data, &sandbox_opts)
+        .expect("compact toJson must fit under max_output_length");
+    assert!(compact.len() <= sandbox_opts.max_output_length);
+    for helper in ["toPrettyJson", "mustToPrettyJson"] {
+        let err = render(&format!("{{{{ {helper} .v }}}}"), &data, &sandbox_opts).unwrap_err();
+        assert!(
+            matches!(err, TemplateError::LimitExceeded(_)),
+            "{helper}: expected LimitExceeded, got {err:?}"
+        );
+    }
+
+    // 5. mustAppend nesting depth + shared cumulative budget on variadic helpers (all / pluck).
+    let mut must_append_bomb = String::from(r#"{{ $x := list "a" }}"#);
+    for _ in 0..40 {
+        must_append_bomb.push_str("{{ $x := mustAppend (list) $x }}");
+    }
+    must_append_bomb.push_str("{{ $x }}");
+    assert!(matches!(
+        render(&must_append_bomb, &json!({}), &sandbox_opts),
+        Err(TemplateError::LimitExceeded(_))
+    ));
+    for tmpl in [
+        r#"{{ $a := repeat 700000 "x" }}{{ all $a $a $a $a }}"#,
+        r#"{{ $m := dict "k" (repeat 700000 "x") }}{{ pluck "k" $m $m $m $m }}"#,
+    ] {
+        let err = render(tmpl, &json!({}), &sandbox_opts).unwrap_err();
+        assert!(
+            matches!(err, TemplateError::LimitExceeded(_)),
+            "{tmpl}: expected LimitExceeded, got {err:?}"
+        );
+    }
+}
