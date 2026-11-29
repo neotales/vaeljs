@@ -3665,27 +3665,30 @@ mod tests {
 
     #[test]
     fn the_cache_directory_honors_xdg_cache_home_when_absolute() {
+        let xdg_abs = std::path::PathBuf::from(if cfg!(windows) {
+            r"C:\tmp\xdg-cache"
+        } else {
+            "/tmp/xdg-cache"
+        });
+        let home = std::path::PathBuf::from(if cfg!(windows) {
+            r"C:\Users\user"
+        } else {
+            "/home/user"
+        });
         assert_eq!(
-            super::cache_dir_from(
-                Some(std::path::PathBuf::from("/tmp/xdg-cache")),
-                Some(std::path::PathBuf::from("/home/user")),
-            ),
-            Some(std::path::PathBuf::from("/tmp/xdg-cache/vaeljs/packages"))
+            super::cache_dir_from(Some(xdg_abs.clone()), Some(home.clone())),
+            Some(xdg_abs.join("vaeljs").join("packages"))
         );
         assert_eq!(
             super::cache_dir_from(
                 Some(std::path::PathBuf::from("relative-cache")),
-                Some(std::path::PathBuf::from("/home/user")),
+                Some(home.clone()),
             ),
-            Some(std::path::PathBuf::from(
-                "/home/user/.cache/vaeljs/packages"
-            ))
+            Some(home.join(".cache").join("vaeljs").join("packages"))
         );
         assert_eq!(
-            super::cache_dir_from(None, Some(std::path::PathBuf::from("/home/user"))),
-            Some(std::path::PathBuf::from(
-                "/home/user/.cache/vaeljs/packages"
-            ))
+            super::cache_dir_from(None, Some(home.clone())),
+            Some(home.join(".cache").join("vaeljs").join("packages"))
         );
         assert_eq!(super::cache_dir_from(None, None), None);
     }
