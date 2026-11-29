@@ -266,7 +266,10 @@ declare module "vael:amqp" {
       options?: AmqpQueueOptions,
     ): Promise<{ queue: string; messageCount: number; consumerCount: number }>;
     /** Delete a queue (`Queue.Delete`), returning purged message count. @since 0.0.0-alpha.2 */
-    deleteQueue(queue: string, options?: AmqpDeleteQueueOptions): Promise<number>;
+    deleteQueue(
+      queue: string,
+      options?: AmqpDeleteQueueOptions,
+    ): Promise<{ messageCount: number }>;
     /** Bind `queue` to `exchange` using `routingKey` (`Queue.Bind`). @since 0.0.0-alpha.2 */
     bindQueue(
       queue: string,

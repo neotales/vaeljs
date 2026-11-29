@@ -855,12 +855,19 @@ impl RedisClient {
                 "Redis pipeline exceeds command limit",
             ));
         }
+        let has_stateful = commands
+            .iter()
+            .any(|args| args.first().is_some_and(|cmd| is_stateful_command(cmd)));
         let deadline = Instant::now() + Duration::from_millis(self.inner.config.command_timeout_ms);
         let (mut conn, _permit) = self.acquire(deadline).await?;
         let res = conn.send_pipeline(commands, deadline).await;
         match res {
             Ok(vals) => {
-                self.release(conn).await;
+                if has_stateful {
+                    drop(conn);
+                } else {
+                    self.release(conn).await;
+                }
                 Ok(vals)
             }
             Err(err) => {

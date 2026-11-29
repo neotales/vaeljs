@@ -56,6 +56,7 @@ Built-ins are imported strictly by canonical `vael:*` or `node:*` specifiers (ba
 | --- | --- | --- | --- |
 | `vael:http` | Go 1.22+ `ServeMux`, middleware, `.static()`, `serve()`, zero-socket `.fetch()` | `vjs` | [vael:http](https://vaeljs.com/modules/vael-http/) |
 | `vael:db` | SQLite (`openSqlite`), opt-in PostgreSQL/MySQL/MariaDB/SQL Server (`connect`), `@name`/`?` bindings, `transaction()` | `vjs` | [vael:db](https://vaeljs.com/modules/vael-db/) |
+| `vael:redis`, `vael:nats`, `vael:amqp` | Opt-in (`vael-redis`, `vael-nats`, `vael-amqp`, or `vael-messaging`) pure-Rust Redis RESP2/3, NATS + JetStream, and AMQP 0-9-1 clients over TCP/rustls | `vjs` (opt-in) | [all modules](https://vaeljs.com/modules/overview/) |
 | `vael:template` | Go `text/template` + Sprig helpers with `htmlEscape` | Both | [vael:template](https://vaeljs.com/modules/vael-template/) |
 | `vael:archive` | Hardened `tar`, `tar.gz`, `tar.zst`, and `zip` pack/unpack/list/read/extract/create (8 sync; +4 async on `vjs`) | Both | [vael:archive](https://vaeljs.com/modules/vael-archive/) |
 | `vael:fs`, `vael:fs/acl` | Bounded sync filesystem ops, `writeFileAtomic`, POSIX modes/ACLs, xattrs, and Windows DACLs | Both | [vael:fs](https://vaeljs.com/modules/vael-fs/) |

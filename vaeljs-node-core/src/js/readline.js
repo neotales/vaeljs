@@ -179,6 +179,7 @@
                         const seg = text.slice(start, i);
                         if (this._buffer.length + seg.length > MAX_LINE_LENGTH) {
                             this._buffer = "";
+                            this.close();
                             this.emit(
                                 "error",
                                 makeNodeError(
@@ -187,7 +188,6 @@
                                     "readline line exceeded maximum length of 1048576 characters",
                                 ),
                             );
-                            this.close();
                             return;
                         }
                         const line = this._buffer.length > 0 ? this._buffer + seg : seg;
@@ -208,6 +208,7 @@
                     const rem = text.slice(start);
                     if (this._buffer.length + rem.length > MAX_LINE_LENGTH) {
                         this._buffer = "";
+                        this.close();
                         this.emit(
                             "error",
                             makeNodeError(
@@ -216,7 +217,6 @@
                                 "readline line exceeded maximum length of 1048576 characters",
                             ),
                         );
-                        this.close();
                         return;
                     }
                     this._buffer += rem;

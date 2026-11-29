@@ -33,7 +33,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use vaeljs_node_core::net::{
     DnsRecordData, DnsRecordType, build_dns_query, ip_in_range, ip_in_subnet, is_ip,
@@ -137,10 +137,14 @@ struct TlsSocketEntry {
     cancel: watch::Sender<bool>,
 }
 
+enum TlsAcceptEvent {
+    Stream(u32),
+    Error(NetOpError),
+}
+
 #[derive(Clone)]
 struct TlsServerEntry {
-    listener: Arc<AsyncMutex<TcpListener>>,
-    acceptor: TlsAcceptor,
+    accepted_rx: Arc<AsyncMutex<mpsc::Receiver<TlsAcceptEvent>>>,
     addr: ServerAddressInfo,
     cancel: watch::Sender<bool>,
 }
@@ -1070,9 +1074,16 @@ fn select_protocol_versions(
         &[&rustls::version::TLS13, &rustls::version::TLS12];
 
     match (min_v, max_v) {
-        (Some("TLSv1.3"), _) => Ok(TLS13_ONLY),
-        (_, Some("TLSv1.2")) => Ok(TLS12_ONLY),
-        (None | Some("TLSv1.2"), None | Some("TLSv1.3")) => Ok(TLS_BOTH),
+        (None, None)
+        | (Some("TLSv1.2"), Some("TLSv1.3"))
+        | (Some("TLSv1.2"), None)
+        | (None, Some("TLSv1.3")) => Ok(TLS_BOTH),
+        (Some("TLSv1.3"), None | Some("TLSv1.3")) => Ok(TLS13_ONLY),
+        (None | Some("TLSv1.2"), Some("TLSv1.2")) => Ok(TLS12_ONLY),
+        (Some("TLSv1.3"), Some("TLSv1.2")) => Err(node_err(
+            "ERR_TLS_INVALID_PROTOCOL_VERSION",
+            "Minimum TLS version cannot exceed maximum TLS version",
+        )),
         _ => Err(node_err(
             "ERR_TLS_INVALID_PROTOCOL_VERSION",
             "Unsupported TLS protocol version",
@@ -1409,26 +1420,110 @@ pub(crate) async fn op_node_tls_listen(
     let local = listener
         .local_addr()
         .map_err(|e| io_err("TLS local_addr failed", &e))?;
-    let (cancel, _) = watch::channel(false);
+    let (cancel, mut cancel_rx) = watch::channel(false);
+    let (accepted_tx, accepted_rx) = mpsc::channel::<TlsAcceptEvent>(64);
     let id = inner.alloc_id();
     let entry = TlsServerEntry {
-        listener: Arc::new(AsyncMutex::new(listener)),
-        acceptor: TlsAcceptor::from(Arc::new(cfg)),
+        accepted_rx: Arc::new(AsyncMutex::new(accepted_rx)),
         addr: ServerAddressInfo {
             address: local.ip().to_string(),
             family: family_name(&local),
             port: local.port(),
         },
-        cancel,
+        cancel: cancel.clone(),
     };
-    let mut map = inner
-        .tls_servers
-        .lock()
-        .map_err(|_| node_err("EIO", "TLS server table poisoned"))?;
-    if map.len() >= MAX_OPEN_TLS_SERVERS {
-        return Err(node_err("EMFILE", "maximum open TLS servers reached"));
+    {
+        let mut map = inner
+            .tls_servers
+            .lock()
+            .map_err(|_| node_err("EIO", "TLS server table poisoned"))?;
+        if map.len() >= MAX_OPEN_TLS_SERVERS {
+            return Err(node_err("EMFILE", "maximum open TLS servers reached"));
+        }
+        map.insert(id, entry);
     }
-    map.insert(id, entry);
+
+    let acceptor = TlsAcceptor::from(Arc::new(cfg));
+    let inner_bg = Arc::clone(&inner);
+    tokio::spawn(async move {
+        let sem = Arc::new(Semaphore::new(64));
+        loop {
+            if *cancel_rx.borrow() {
+                break;
+            }
+            let permit = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => break,
+                res = Arc::clone(&sem).acquire_owned() => match res {
+                    Ok(p) => p,
+                    Err(_) => break,
+                }
+            };
+            let stream = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => break,
+                res = listener.accept() => match res {
+                    Ok((s, _)) => s,
+                    Err(e) => {
+                        let _ = accepted_tx.try_send(TlsAcceptEvent::Error(io_err("TLS accept failed", &e)));
+                        break;
+                    }
+                }
+            };
+            let acc = acceptor.clone();
+            let tx = accepted_tx.clone();
+            let inner_hs = Arc::clone(&inner_bg);
+            let mut hs_cancel = cancel.subscribe();
+            tokio::spawn(async move {
+                let _permit = permit;
+                if *hs_cancel.borrow() {
+                    return;
+                }
+                let ev = tokio::select! {
+                    biased;
+                    _ = hs_cancel.changed() => return,
+                    res = tokio::time::timeout(CONNECT_TIMEOUT, acc.accept(stream)) => match res {
+                        Ok(Ok(tls)) => match insert_tls_stream(&inner_hs, TlsStream::Server(tls)) {
+                            Ok(tls_id) => TlsAcceptEvent::Stream(tls_id),
+                            Err(e) => TlsAcceptEvent::Error(e),
+                        },
+                        Ok(Err(e)) => TlsAcceptEvent::Error(node_err(
+                            "ERR_TLS_HANDSHAKE",
+                            format!("TLS accept failed: {e}"),
+                        )),
+                        Err(_) => TlsAcceptEvent::Error(node_err(
+                            "ERR_TLS_HANDSHAKE_TIMEOUT",
+                            "TLS server handshake timed out",
+                        )),
+                    }
+                };
+                let cleanup_id = match &ev {
+                    TlsAcceptEvent::Stream(tls_id) => Some(*tls_id),
+                    TlsAcceptEvent::Error(_) => None,
+                };
+                tokio::select! {
+                    biased;
+                    _ = hs_cancel.changed() => {
+                        if let Some(tid) = cleanup_id
+                            && let Ok(mut m) = inner_hs.tls_sockets.lock()
+                            && let Some(removed) = m.remove(&tid)
+                        {
+                            let _ = removed.cancel.send(true);
+                        }
+                    }
+                    res = tx.send(ev) => {
+                        if res.is_err()
+                            && let Some(tid) = cleanup_id
+                            && let Ok(mut m) = inner_hs.tls_sockets.lock()
+                            && let Some(removed) = m.remove(&tid)
+                        {
+                            let _ = removed.cancel.send(true);
+                        }
+                    }
+                }
+            });
+        }
+    });
     Ok(id)
 }
 
@@ -1449,30 +1544,19 @@ pub(crate) async fn op_node_tls_accept(
         return Ok(None);
     };
     let mut rx = entry.cancel.subscribe();
-    let guard = entry.listener.lock().await;
+    let mut rx_guard = entry.accepted_rx.lock().await;
     if *rx.borrow() {
         return Ok(None);
     }
-    let stream = tokio::select! {
+    tokio::select! {
         biased;
-        _ = rx.changed() => return Ok(None),
-        res = guard.accept() => {
-            let (s, _) = res.map_err(|e| io_err("TLS accept failed", &e))?;
-            s
+        _ = rx.changed() => Ok(None),
+        ev = rx_guard.recv() => match ev {
+            Some(TlsAcceptEvent::Stream(tls_id)) => Ok(Some(tls_id)),
+            Some(TlsAcceptEvent::Error(err)) => Err(err),
+            None => Ok(None),
         }
-    };
-    drop(guard);
-    let tls = tokio::time::timeout(CONNECT_TIMEOUT, entry.acceptor.accept(stream))
-        .await
-        .map_err(|_| node_err("ETIMEDOUT", "TLS server handshake timed out"))?
-        .map_err(|e| {
-            node_err(
-                "ERR_TLS_HANDSHAKE_TIMEOUT",
-                format!("TLS accept failed: {e}"),
-            )
-        })?;
-    let tls_id = insert_tls_stream(&inner, TlsStream::Server(tls))?;
-    Ok(Some(tls_id))
+    }
 }
 
 #[op2]

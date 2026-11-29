@@ -150,6 +150,8 @@ declare module "vael:nats" {
     nak(): Promise<void>;
     /** Send a JetStream terminal acknowledgment (`+TERM`) if `reply` is present. @since 0.0.0-alpha.2 */
     term(): Promise<void>;
+    /** Notify JetStream that work is still in progress (`+WPI`) to reset ack wait if `reply` is present. @since 0.0.0-alpha.2 */
+    inProgress(): Promise<void>;
   }
 
   /**

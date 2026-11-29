@@ -925,3 +925,153 @@ assert.deepEqual(addrs, ["127.0.0.99"]);
     let _ = dns_handle.join();
     assert_eq!(res.expect("mtls & dns spoof test"), None);
 }
+
+#[test]
+fn https_agent_false_and_pem_collision_and_concurrent_tls_and_pipelining() {
+    let (cert_pem, key_pem) = generate_localhost_cert();
+    let cert_js = serde_json::to_string(&cert_pem).expect("cert json");
+    let key_js = serde_json::to_string(&key_pem).expect("key json");
+
+    let script = format!(
+        r#"
+import assert from "node:assert/strict";
+import {{ Buffer }} from "node:buffer";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import tls from "node:tls";
+import {{ setTimeout as sleep }} from "node:timers/promises";
+
+const certPem = {cert_js};
+const keyPem = {key_js};
+
+// 1. Distinct equal-length CA PEMs must NOT collide in HttpsAgent.getName().
+const agent = new https.Agent();
+const caA = "-----BEGIN CERTIFICATE-----\n" + "A".repeat(32) + "\n-----END CERTIFICATE-----\n";
+const caB = "-----BEGIN CERTIFICATE-----\n" + "B".repeat(32) + "\n-----END CERTIFICATE-----\n";
+assert.equal(caA.length, caB.length);
+assert.notEqual(
+    agent.getName({{ host: "example.com", port: 443, ca: caA }}),
+    agent.getName({{ host: "example.com", port: 443, ca: caB }}),
+);
+
+// 2. https.request({{ agent: false }}) MUST dial TLS (fails against plaintext HTTP, succeeds against HTTPS).
+const plainServer = net.createServer((s) => {{
+    s.resume();
+    s.once("data", () => s.end("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nplain"));
+}});
+await new Promise((r) => plainServer.listen(0, "127.0.0.1", r));
+const plainPort = plainServer.address().port;
+
+await assert.rejects(() => new Promise((resolve, reject) => {{
+    const req = https.request({{ host: "127.0.0.1", port: plainPort, agent: false }}, (res) => {{
+        resolve(res.statusCode);
+    }});
+    req.on("error", reject);
+    req.end();
+}}));
+await new Promise((r) => plainServer.close(r));
+
+const tlsHttpServer = https.createServer({{ key: keyPem, cert: certPem }}, (req, res) => {{
+    res.end("tls-agent-false:" + req.url);
+}});
+await new Promise((r) => tlsHttpServer.listen(0, "127.0.0.1", r));
+const tlsPort = tlsHttpServer.address().port;
+
+const tlsBody = await new Promise((resolve, reject) => {{
+    const req = https.request({{
+        host: "127.0.0.1",
+        port: tlsPort,
+        servername: "localhost",
+        ca: certPem,
+        path: "/ok",
+        agent: false,
+    }}, (res) => {{
+        const chunks = [];
+        res.on("data", (d) => chunks.push(d));
+        res.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    }});
+    req.on("error", reject);
+    req.end();
+}});
+assert.equal(tlsBody, "tls-agent-false:/ok");
+await new Promise((r) => tlsHttpServer.close(r));
+
+// 3. Inverted TLS versions (minVersion > maxVersion) must fail cleanly.
+await assert.rejects(() => new Promise((resolve, reject) => {{
+    const sock = tls.connect({{
+        host: "127.0.0.1",
+        port: tlsPort,
+        minVersion: "TLSv1.3",
+        maxVersion: "TLSv1.2",
+    }}, () => resolve("unexpected"));
+    sock.on("error", reject);
+}}));
+
+// 4. Stalled non-TLS TCP client on tls.Server must NOT block another TLS client.
+const concServer = tls.createServer({{ key: keyPem, cert: certPem }}, (sock) => {{
+    sock.resume();
+    sock.end("conc-ok");
+}});
+concServer.on("tlsClientError", () => {{}});
+await new Promise((r) => concServer.listen(0, "127.0.0.1", r));
+const concPort = concServer.address().port;
+
+const stalled = net.connect(concPort, "127.0.0.1");
+await new Promise((r) => stalled.once("connect", r));
+
+const concData = await new Promise((resolve, reject) => {{
+    const c = tls.connect({{ host: "127.0.0.1", port: concPort, servername: "localhost", ca: certPem }});
+    const chunks = [];
+    c.on("data", (d) => chunks.push(d));
+    c.on("end", () => {{
+        c.end();
+        resolve(Buffer.concat(chunks).toString("utf8"));
+    }});
+    c.on("error", reject);
+}});
+assert.equal(concData, "conc-ok");
+stalled.destroy();
+await new Promise((r) => concServer.close(r));
+
+// 5. HTTP/1.1 async response pipelining gate (in-order responses) + DEL 0x7F path rejection.
+assert.throws(
+    () => http.request({{ host: "127.0.0.1", port: 80, path: "/bad\x7fpath" }}),
+    {{ code: "ERR_INVALID_CHAR" }},
+);
+
+let reqNum = 0;
+const pipeServer = http.createServer(async (req, res) => {{
+    const n = ++reqNum;
+    if (n === 1) await sleep(30);
+    res.writeHead(200, {{ "content-type": "text/plain", "content-length": "2" }});
+    res.end("r" + n);
+}});
+await new Promise((r) => pipeServer.listen(0, "127.0.0.1", r));
+const pipePort = pipeServer.address().port;
+
+const pipeRaw = await new Promise((resolve, reject) => {{
+    const s = net.connect(pipePort, "127.0.0.1");
+    const chunks = [];
+    s.on("connect", () => {{
+        s.write(
+            "GET /1 HTTP/1.1\r\nHost: localhost\r\n\r\n" +
+            "GET /2 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        );
+    }});
+    s.on("data", (d) => chunks.push(d));
+    s.on("end", () => {{
+        s.end();
+        resolve(Buffer.concat(chunks).toString("utf8"));
+    }});
+    s.on("error", reject);
+}});
+const idx1 = pipeRaw.indexOf("r1");
+const idx2 = pipeRaw.indexOf("r2");
+assert.ok(idx1 !== -1 && idx2 > idx1, "expected r1 before r2 in pipelined response");
+await new Promise((r) => pipeServer.close(r));
+"#
+    );
+
+    assert_eq!(run_js(&script).expect("final tier2 regression test"), None);
+}

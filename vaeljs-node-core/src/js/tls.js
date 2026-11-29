@@ -472,12 +472,18 @@
                     },
                     (err) => {
                         if (!this._closing) {
-                            if (err && typeof err.code === "string" && err.code.startsWith("ERR_TLS_")) {
+                            if (
+                                err
+                                && typeof err.code === "string"
+                                && (err.code.startsWith("ERR_TLS_") || err.code === "ETIMEDOUT")
+                            ) {
                                 this.emit("tlsClientError", err, null);
                                 this._acceptLoop();
                                 return;
                             }
-                            this.emit("error", err);
+                            this.emit("tlsClientError", err, null);
+                            this._acceptLoop();
+                            return;
                         }
                         this._maybeEmitClose();
                     },

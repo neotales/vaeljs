@@ -77,14 +77,17 @@ declare module "node:module" {
   export const builtinModules: readonly string[];
 
   /**
-   * Return a CommonJS stub loader anchored to `filename` whose invocation throws
-   * `ERR_UNSUPPORTED` (VaelJS is ESM-only / Zero-CJS).
+   * Unsupported CommonJS loader stub (Zero-CJS).
+   *
+   * VaelJS is strictly ESM-only without CommonJS loading: calling `createRequire()`
+   * always throws an `Error` with `code = "ERR_UNSUPPORTED"`.
    *
    * @param filename File path or `file://` URL used as the resolution anchor.
-   * @returns A `NodeRequire` stub loader object with `.resolve` and `.cache`.
+   * @returns Never returns.
+   * @throws {Error} Always throws with `code = "ERR_UNSUPPORTED"`.
    * @since 0.0.0-alpha.2
    */
-  export function createRequire(filename: string | import("node:url").URL): NodeRequire;
+  export function createRequire(filename: string | import("node:url").URL): never;
 
   /**
    * Locate the nearest `package.json` file starting from `specifier`.

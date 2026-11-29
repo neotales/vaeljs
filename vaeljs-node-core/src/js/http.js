@@ -9,7 +9,7 @@
         const HTTP_MAX_CHUNK_BYTES = 16 * 1024 * 1024;
         const HTTP_HEADER_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
         const HTTP_HEADER_VAL_INVALID_RE = /[\x00-\x08\x0a-\x1f\x7f\u0100-\uffff]/;
-        const HTTP_PATH_INVALID_RE = /[^\u0021-\u00ff]/;
+        const HTTP_PATH_INVALID_RE = /[^\u0021-\u007e\u0080-\u00ff]/;
         const HTTP_CL_DIGITS_RE = /^\d+$/;
 
         const HTTP_METHODS = Object.freeze([
@@ -619,9 +619,17 @@
                 } else if (String(this.getHeader("transfer-encoding") || "").toLowerCase().includes("chunked")) {
                     this.chunkedEncoding = true;
                 }
-                const reason = String(this.statusMessage ?? HTTP_STATUS_CODES[this.statusCode] ?? "OK");
+                const statusNum = Number(this.statusCode);
+                if (!numberIsInteger(statusNum) || statusNum < 100 || statusNum > 999) {
+                    throw makeNodeError(
+                        makeRangeError,
+                        "ERR_HTTP_INVALID_STATUS_CODE",
+                        `Invalid status code: ${this.statusCode}`,
+                    );
+                }
+                const reason = String(this.statusMessage ?? HTTP_STATUS_CODES[statusNum] ?? "OK");
                 validateHeaderValueFn("statusMessage", reason);
-                const head = `HTTP/1.1 ${this.statusCode} ${reason}\r\n${this._formatHeadersLines().join("\r\n")}\r\n\r\n`;
+                const head = `HTTP/1.1 ${statusNum} ${reason}\r\n${this._formatHeadersLines().join("\r\n")}\r\n\r\n`;
                 if (this.socket && !this.socket.destroyed) {
                     this.socket.write(head);
                 }
@@ -871,7 +879,8 @@
                     this.once("response", cb);
                 }
 
-                const agent = options.agent === false ? new Agent() : (options.agent || cfg.agent);
+                const AgentCtor = cfg.agentCtor || Agent;
+                const agent = options.agent === false ? new AgentCtor({ keepAlive: false }) : (options.agent || cfg.agent);
                 this._agent = agent;
                 const acquired = agent._acquireSocket(options);
                 this.socket = acquired.socket;
@@ -905,7 +914,7 @@
                     }
                 };
 
-                const finishResponse = () => {
+                const finishResponse = (hasTrailing = false) => {
                     if (finished) return;
                     finished = true;
                     socket.removeListener("data", onData);
@@ -917,10 +926,11 @@
                         incoming.push(null);
                     }
                     const connHeader = String((incoming && incoming.headers.connection) || "").toLowerCase();
-                    if (this._agent && this._agent.keepAlive && connHeader !== "close") {
+                    if (!hasTrailing && this._agent && this._agent.keepAlive && connHeader !== "close") {
                         this._agent._releaseSocket(this._agentKey, socket);
                     } else if (!socket.destroyed) {
-                        socket.end();
+                        if (hasTrailing) socket.destroy();
+                        else socket.end();
                     }
                 };
 
@@ -956,7 +966,7 @@
                         const headText = host.bufferEncode(headerBuf.subarray(0, term.end), "latin1");
                         const lines = headText.split("\r\n");
                         const statusLine = lines.shift() || "";
-                        const match = /^HTTP\/(\d+)\.(\d+)\s+(\d{3})\s*(.*)$/.exec(statusLine);
+                        const match = /^HTTP\/(\d+)\.(\d+) (\d{3})(?: ([^\r\n\x00]*))?$/.exec(statusLine);
                         if (!match) {
                             onError(makeNodeError(makeError, "HPE_INVALID_STATUS", "Invalid HTTP response status line"));
                             socket.destroy();
@@ -978,7 +988,7 @@
                         incoming.httpVersionMajor = Number(match[1]);
                         incoming.httpVersionMinor = Number(match[2]);
                         incoming.statusCode = Number(match[3]);
-                        incoming.statusMessage = match[4];
+                        incoming.statusMessage = match[4] || "";
                         incoming.headers = parsedHeaders.headers;
                         incoming.rawHeaders = parsedHeaders.rawHeaders;
                         incoming.headersDistinct = parsedHeaders.headersDistinct;
@@ -990,14 +1000,14 @@
                         headerBuf = new makeUint8Array(0);
 
                         if (this.method === "HEAD" || incoming.statusCode === 204 || incoming.statusCode === 304) {
-                            finishResponse();
+                            finishResponse(bodyFirst.length > 0);
                             return;
                         }
                         if (framing.mode === "chunked") {
                             mode = "chunked";
                             chunkDecoder = createChunkedBodyDecoder(
                                 (c) => incoming.push(c),
-                                () => finishResponse(),
+                                (leftover) => finishResponse(Boolean(leftover && leftover.length > 0)),
                                 (err) => onError(err),
                             );
                             if (bodyFirst.length > 0) chunkDecoder.push(bodyFirst);
@@ -1005,12 +1015,12 @@
                             mode = "length";
                             remaining = framing.length;
                             if (remaining === 0) {
-                                finishResponse();
+                                finishResponse(bodyFirst.length > 0);
                             } else if (bodyFirst.length > 0) {
                                 const take = bodyFirst.subarray(0, Math.min(remaining, bodyFirst.length));
                                 remaining -= take.length;
                                 incoming.push(toBuffer(take));
-                                if (remaining === 0) finishResponse();
+                                if (remaining === 0) finishResponse(bodyFirst.length > take.length);
                             }
                         } else {
                             mode = "eof";
@@ -1027,7 +1037,7 @@
                         const take = bytes.subarray(0, Math.min(remaining, bytes.length));
                         remaining -= take.length;
                         if (take.length > 0) incoming.push(toBuffer(take));
-                        if (remaining === 0) finishResponse();
+                        if (remaining === 0) finishResponse(bytes.length > take.length);
                     } else {
                         if (bytes.length > 0) incoming.push(toBuffer(bytes));
                     }
@@ -1178,10 +1188,17 @@
                 bodyMode = null;
                 chunkDecoder = null;
                 buffer = leftover || new makeUint8Array(0);
+                if (buffer.length > HTTP_MAX_HEADER_SIZE) {
+                    sendBadRequest(431, "Request Header Fields Too Large");
+                    return;
+                }
                 if (activeRes && activeRes.writableFinished) {
                     const keep = activeRes.shouldKeepAlive;
                     activeRes = null;
-                    if (keep && buffer.length > 0) {
+                    if (!keep) {
+                        failed = true;
+                        buffer = new makeUint8Array(0);
+                    } else if (buffer.length > 0) {
                         processBuffer();
                     }
                 } else {
@@ -1190,7 +1207,7 @@
             }
 
             function processBuffer() {
-                while (!failed && !socket.destroyed && activeReq === null) {
+                while (!failed && !socket.destroyed && activeReq === null && activeRes === null) {
                     const term = findHeaderTerminator(buffer);
                     if (!term) {
                         if (buffer.length > HTTP_MAX_HEADER_SIZE) {
@@ -1205,7 +1222,7 @@
                     const headText = host.bufferEncode(buffer.subarray(0, term.end), "latin1");
                     const lines = headText.split("\r\n");
                     const reqLine = lines.shift() || "";
-                    const m = /^([!#$%&'*+\-.^_`|~0-9A-Za-z]+)\s+(\S+)\s+HTTP\/(\d+)\.(\d+)$/.exec(reqLine);
+                    const m = /^([!#$%&'*+\-.^_`|~0-9A-Za-z]+) ([\x21-\x7e]+) HTTP\/(\d+)\.(\d+)$/.exec(reqLine);
                     if (!m) {
                         sendBadRequest(400, "Bad Request");
                         return;
@@ -1240,7 +1257,10 @@
                             const keep = res.shouldKeepAlive;
                             activeRes = null;
                             waitingForResFinish = false;
-                            if (keep && buffer.length > 0) {
+                            if (!keep) {
+                                failed = true;
+                                buffer = new makeUint8Array(0);
+                            } else if (buffer.length > 0) {
                                 processBuffer();
                             }
                         }
@@ -1287,8 +1307,14 @@
                 if (failed) return;
                 const bytes = chunk instanceof makeUint8Array ? chunk : toBytes(chunk, "utf8");
                 if (activeReq === null) {
+                    if (buffer.length + bytes.length > HTTP_MAX_HEADER_SIZE) {
+                        sendBadRequest(431, "Request Header Fields Too Large");
+                        return;
+                    }
                     buffer = concatBytes(buffer, bytes);
-                    processBuffer();
+                    if (activeRes === null) {
+                        processBuffer();
+                    }
                 } else if (bodyMode === "chunked") {
                     chunkDecoder.push(bytes);
                 } else if (bodyMode === "length") {
@@ -1306,6 +1332,9 @@
                 if (activeReq && !activeReq.complete) {
                     activeReq.complete = true;
                     activeReq.push(null);
+                } else if (activeReq === null && activeRes === null && !socket.destroyed) {
+                    if (buffer.length > 0) socket.destroy();
+                    else socket.end();
                 }
             });
         };

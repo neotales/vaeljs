@@ -21,12 +21,12 @@
                 const servername = ownOpt(opts, "servername") ?? ownOpt(this._tlsOptions, "servername") ?? "";
                 const pemMarker = (v) => {
                     if (!v) return "";
-                    if (arrayIsArray(v)) return v.map(pemMarker).join(",");
-                    if (typeof v === "string") return `s:${v.length}:${v.slice(0, 24)}:${v.slice(-24)}`;
+                    if (arrayIsArray(v)) return `a[${v.length}]:${v.map(pemMarker).join("|")}`;
+                    if (typeof v === "string") return `s:${v.length}:${v}`;
                     if (v instanceof makeUint8Array || ArrayBuffer.isView(v)) {
-                        return `b:${v.byteLength}:${host.bufferEncode(toBytes(v), "base64").slice(0, 24)}`;
+                        return `b:${v.byteLength}:${host.bufferEncode(toBytes(v), "base64")}`;
                     }
-                    return String(v);
+                    return `u:${String(v)}`;
                 };
                 const caKey = pemMarker(ownOpt(opts, "ca") ?? ownOpt(this._tlsOptions, "ca"));
                 const certKey = pemMarker(ownOpt(opts, "cert") ?? ownOpt(this._tlsOptions, "cert"));
@@ -88,6 +88,7 @@
                 protocol: "https:",
                 port: 443,
                 agent: globalHttpsAgent,
+                agentCtor: HttpsAgent,
             });
         }
 

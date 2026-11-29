@@ -159,8 +159,8 @@ declare module "vael:redis" {
     del(...keys: string[]): Promise<number>;
     /** Count how many of the specified keys exist. @since 0.0.0-alpha.2 */
     exists(...keys: string[]): Promise<number>;
-    /** Set a timeout on `key` in seconds (`true` if applied). @since 0.0.0-alpha.2 */
-    expire(key: string, seconds: number): Promise<boolean>;
+    /** Set a timeout on `key` in seconds (`1` if timeout was set, `0` otherwise). @since 0.0.0-alpha.2 */
+    expire(key: string, seconds: number): Promise<number | bigint>;
     /** Atomically increment integer key by `1`. @since 0.0.0-alpha.2 */
     incr(key: string): Promise<number | bigint>;
     /** Get field value from hash `key`, or `null` if missing. @since 0.0.0-alpha.2 */
