@@ -322,6 +322,22 @@ if (out2.text() !== "hello-out" || out2.errorText() !== "hello-err" || !out2.suc
     throw new Error("child.output() mismatch");
 }
 
+// 2b. child.output() with maxOutputBytes kills EPIPE-ignoring sleeper promptly without timeout
+const noisyStart = Date.now();
+const noisyChild = spawn("/bin/sh", ["-c", "trap '' PIPE; head -c 65536 /dev/zero 2>/dev/null; sleep 5"], { maxOutputBytes: 512 });
+let noisyErr = null;
+try {
+    await noisyChild.output();
+} catch (e) {
+    noisyErr = e;
+}
+if (!noisyErr || noisyErr.code !== "VAEL_EXEC_OUTPUT_TOO_LARGE") {
+    throw new Error(`expected VAEL_EXEC_OUTPUT_TOO_LARGE, got ${noisyErr}`);
+}
+if (Date.now() - noisyStart > 1000) {
+    throw new Error(`child.output() hung on EPIPE-ignoring child: ${Date.now() - noisyStart}ms`);
+}
+
 // 3. kill() terminates sleeping child promptly
 const sleeper = spawn("/bin/sh", ["-c", "sleep 10"]);
 sleeper.kill("SIGTERM");

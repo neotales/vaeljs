@@ -164,10 +164,11 @@ pub fn spawn(spec: &CommandSpec) -> Result<SpawnedChild, ExecError> {
 
         let stdin_cancel = Arc::new(AtomicBool::new(false));
         let stdin_writer = if let Some(bytes) = stdin_bytes {
+            let cancel = Arc::clone(&stdin_cancel);
             child
                 .stdin
                 .take()
-                .map(|pipe| spawn_generic_writer(pipe, bytes))
+                .map(|pipe| spawn_generic_writer(pipe, bytes, cancel))
         } else {
             None
         };
@@ -437,10 +438,14 @@ impl SpawnedChild {
             )
         });
         #[cfg(not(unix))]
-        let stdout_handle =
-            self.child.stdout.take().map(|pipe| {
-                spawn_generic_reader(pipe, max_output_bytes, Arc::clone(&stdout_exceeded))
-            });
+        let stdout_handle = self.child.stdout.take().map(|pipe| {
+            spawn_generic_reader(
+                pipe,
+                max_output_bytes,
+                Arc::clone(&stdout_exceeded),
+                Arc::clone(&cancel),
+            )
+        });
 
         #[cfg(unix)]
         let stderr_handle = self.stderr_pipe.take().map(|pipe| {
@@ -452,10 +457,14 @@ impl SpawnedChild {
             )
         });
         #[cfg(not(unix))]
-        let stderr_handle =
-            self.child.stderr.take().map(|pipe| {
-                spawn_generic_reader(pipe, max_output_bytes, Arc::clone(&stderr_exceeded))
-            });
+        let stderr_handle = self.child.stderr.take().map(|pipe| {
+            spawn_generic_reader(
+                pipe,
+                max_output_bytes,
+                Arc::clone(&stderr_exceeded),
+                Arc::clone(&cancel),
+            )
+        });
 
         let wait_res = if let Some(status) = self.status.take() {
             Ok((None, Some(status)))
@@ -465,6 +474,8 @@ impl SpawnedChild {
                 timeout,
                 self.kill_signal,
                 self.kill_grace,
+                &stdout_exceeded,
+                &stderr_exceeded,
             )
             .map(|(exit, timed_out)| (Some((exit, timed_out)), None))
         };
@@ -480,18 +491,18 @@ impl SpawnedChild {
 
         let timed_out = exit_pair.as_ref().is_some_and(|(_, t)| *t)
             || cached_status.as_ref().is_some_and(|s| s.timed_out);
-        let drain_deadline = if timed_out || wait_err.is_some() {
+        let exceeded =
+            stdout_exceeded.load(Ordering::Acquire) || stderr_exceeded.load(Ordering::Acquire);
+        let drain_deadline = if timed_out || wait_err.is_some() || exceeded {
             Instant::now().checked_add(PIPE_DRAIN_GRACE)
         } else {
             overall_deadline
         };
 
         if let Some(writer) = self.stdin_writer.take() {
-            if let Some(dl) = drain_deadline {
-                wait_for_done(&writer.signal, Some(dl));
-                self.stdin_cancel.store(true, Ordering::Release);
-            }
-            writer.finish(drain_deadline.is_some());
+            let stdin_deadline = Instant::now().checked_add(PIPE_DRAIN_GRACE);
+            wait_for_done(&writer.signal, stdin_deadline);
+            writer.finish(true);
         }
 
         let mut read_error: Option<io::Error> = None;
@@ -669,6 +680,7 @@ fn execute_sync_inner(
     let max_bytes = spec.max_output_bytes;
     let stdout_exceeded = Arc::new(AtomicBool::new(false));
     let stderr_exceeded = Arc::new(AtomicBool::new(false));
+    let stdin_cancel = Arc::new(AtomicBool::new(false));
     let cancel = Arc::new(AtomicBool::new(false));
 
     #[cfg(unix)]
@@ -744,7 +756,7 @@ fn execute_sync_inner(
         drop(cmd);
 
         let stdin_handle =
-            stdin_pair.map(|(pipe, data)| spawn_unix_writer(pipe, data, Arc::clone(&cancel)));
+            stdin_pair.map(|(pipe, data)| spawn_unix_writer(pipe, data, Arc::clone(&stdin_cancel)));
         let stdout_handle = stdout_pair.map(|pipe| {
             spawn_unix_reader(
                 pipe,
@@ -795,11 +807,23 @@ fn execute_sync_inner(
 
         let stdin_handle = stdin_pipe
             .zip(has_stdin_bytes)
-            .map(|(pipe, data)| spawn_generic_writer(pipe, data));
-        let stdout_handle = stdout_pipe
-            .map(|pipe| spawn_generic_reader(pipe, max_bytes, Arc::clone(&stdout_exceeded)));
-        let stderr_handle = stderr_pipe
-            .map(|pipe| spawn_generic_reader(pipe, max_bytes, Arc::clone(&stderr_exceeded)));
+            .map(|(pipe, data)| spawn_generic_writer(pipe, data, Arc::clone(&stdin_cancel)));
+        let stdout_handle = stdout_pipe.map(|pipe| {
+            spawn_generic_reader(
+                pipe,
+                max_bytes,
+                Arc::clone(&stdout_exceeded),
+                Arc::clone(&cancel),
+            )
+        });
+        let stderr_handle = stderr_pipe.map(|pipe| {
+            spawn_generic_reader(
+                pipe,
+                max_bytes,
+                Arc::clone(&stderr_exceeded),
+                Arc::clone(&cancel),
+            )
+        });
 
         (child, stdin_handle, stdout_handle, stderr_handle)
     };
@@ -814,6 +838,8 @@ fn execute_sync_inner(
         spec.timeout,
         spec.kill_signal,
         spec.kill_grace,
+        &stdout_exceeded,
+        &stderr_exceeded,
     ) {
         Ok((status, did_timeout)) => {
             exit_status = Some(status);
@@ -826,14 +852,17 @@ fn execute_sync_inner(
         }
     }
 
-    let grace_deadline = if timed_out || wait_error.is_some() {
+    let exceeded =
+        stdout_exceeded.load(Ordering::Acquire) || stderr_exceeded.load(Ordering::Acquire);
+    let grace_deadline = if timed_out || wait_error.is_some() || exceeded {
         Instant::now().checked_add(PIPE_DRAIN_GRACE)
     } else {
         overall_deadline
     };
 
     if let Some(ref handle) = stdin_handle {
-        wait_for_done(&handle.signal, grace_deadline);
+        let stdin_deadline = Instant::now().checked_add(PIPE_DRAIN_GRACE);
+        wait_for_done(&handle.signal, stdin_deadline);
     }
 
     let mut read_error: Option<io::Error> = None;
@@ -860,7 +889,7 @@ fn execute_sync_inner(
         cancel.store(true, Ordering::Release);
     }
     if let Some(handle) = stdin_handle {
-        handle.finish(grace_deadline.is_some());
+        handle.finish(true);
     }
     if let Some(handle) = stdout_handle {
         handle.finish(grace_deadline.is_some());
@@ -1032,28 +1061,37 @@ fn wait_with_timeout_and_escalation(
     timeout: Option<Duration>,
     kill_signal: Signal,
     kill_grace: Duration,
+    stdout_exceeded: &Arc<AtomicBool>,
+    stderr_exceeded: &Arc<AtomicBool>,
 ) -> io::Result<(ExitStatus, bool)> {
-    let Some(dur) = timeout else {
-        return Ok((child.wait()?, false));
+    let deadline = match timeout {
+        Some(dur) => Some(Instant::now().checked_add(dur).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "timeout overflows clock")
+        })?),
+        None => None,
     };
-
-    let deadline = Instant::now()
-        .checked_add(dur)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "timeout overflows clock"))?;
     let mut sleep_dur = Duration::from_millis(1);
 
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok((status, false));
         }
-
-        let now = Instant::now();
-        if now >= deadline {
-            break;
+        if stdout_exceeded.load(Ordering::Acquire) || stderr_exceeded.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let status = child.wait()?;
+            return Ok((status, false));
         }
 
-        let remaining = deadline.saturating_duration_since(now);
-        std::thread::sleep(sleep_dur.min(remaining));
+        if let Some(deadline) = deadline {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(sleep_dur.min(remaining));
+        } else {
+            std::thread::sleep(sleep_dur);
+        }
         sleep_dur = (sleep_dur * 2).min(Duration::from_millis(10));
     }
 
@@ -1067,6 +1105,9 @@ fn wait_with_timeout_and_escalation(
         loop {
             if let Some(status) = child.try_wait()? {
                 return Ok((status, true));
+            }
+            if stdout_exceeded.load(Ordering::Acquire) || stderr_exceeded.load(Ordering::Acquire) {
+                break;
             }
             let now = Instant::now();
             if now >= grace_deadline {
@@ -1093,8 +1134,7 @@ struct StreamState {
 
 struct WorkerHandle<T> {
     signal: Arc<(Mutex<T>, Condvar)>,
-    #[cfg(unix)]
-    shutdown_stream: Option<std::os::unix::net::UnixStream>,
+    cancel: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -1107,23 +1147,17 @@ impl<T> std::fmt::Debug for WorkerHandle<T> {
 }
 
 impl<T> WorkerHandle<T> {
-    fn finish(self, timed_out: bool) {
-        #[cfg(unix)]
-        let has_shutdown = if let Some(stream) = self.shutdown_stream {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-            true
-        } else {
-            false
-        };
+    fn finish(self, force_stop: bool) {
+        if force_stop {
+            self.cancel.store(true, Ordering::Release);
+        }
         if let Some(join) = self.join {
             #[cfg(unix)]
             {
-                if has_shutdown || !timed_out {
-                    let _ = join.join();
-                }
+                let _ = join.join();
             }
             #[cfg(not(unix))]
-            if !timed_out {
+            if !force_stop {
                 let _ = join.join();
             }
         }
@@ -1138,11 +1172,11 @@ fn spawn_unix_writer(
 ) -> WorkerHandle<bool> {
     let signal = Arc::new((Mutex::new(false), Condvar::new()));
     let worker_signal = Arc::clone(&signal);
-    let shutdown_stream = stream.try_clone().ok();
+    let worker_cancel = Arc::clone(&cancel);
     let _ = stream.set_write_timeout(Some(STREAM_POLL_INTERVAL));
     let join = std::thread::spawn(move || {
         let mut offset = 0;
-        while offset < payload.len() && !cancel.load(Ordering::Acquire) {
+        while offset < payload.len() && !worker_cancel.load(Ordering::Acquire) {
             match stream.write(&payload[offset..]) {
                 Ok(0) => break,
                 Ok(n) => offset += n,
@@ -1168,7 +1202,7 @@ fn spawn_unix_writer(
     });
     WorkerHandle {
         signal,
-        shutdown_stream,
+        cancel,
         join: Some(join),
     }
 }
@@ -1177,6 +1211,7 @@ fn spawn_unix_writer(
 fn spawn_generic_writer(
     mut pipe: impl io::Write + Send + 'static,
     payload: Vec<u8>,
+    cancel: Arc<AtomicBool>,
 ) -> WorkerHandle<bool> {
     let signal = Arc::new((Mutex::new(false), Condvar::new()));
     let worker_signal = Arc::clone(&signal);
@@ -1190,6 +1225,7 @@ fn spawn_generic_writer(
     });
     WorkerHandle {
         signal,
+        cancel,
         join: Some(join),
     }
 }
@@ -1203,12 +1239,12 @@ fn spawn_unix_reader(
 ) -> WorkerHandle<StreamState> {
     let signal = Arc::new((Mutex::new(StreamState::default()), Condvar::new()));
     let worker_signal = Arc::clone(&signal);
-    let shutdown_stream = stream.try_clone().ok();
+    let worker_cancel = Arc::clone(&cancel);
     let _ = stream.set_read_timeout(Some(STREAM_POLL_INTERVAL));
     let join = std::thread::spawn(move || {
         let mut chunk = [0u8; 8192];
         loop {
-            if cancel.load(Ordering::Acquire) {
+            if worker_cancel.load(Ordering::Acquire) {
                 let (lock, cvar) = &*worker_signal;
                 let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
                 state.done = true;
@@ -1233,7 +1269,7 @@ fn spawn_unix_reader(
                         state.done = true;
                         cvar.notify_all();
                         drop(state);
-                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        // Drop sole FD so kernel `soclose()` disconnects peer (`EPIPE`).
                         drop(stream);
                         break;
                     }
@@ -1256,7 +1292,6 @@ fn spawn_unix_reader(
                     state.done = true;
                     cvar.notify_all();
                     drop(state);
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
                     drop(stream);
                     break;
                 }
@@ -1265,7 +1300,7 @@ fn spawn_unix_reader(
     });
     WorkerHandle {
         signal,
-        shutdown_stream,
+        cancel,
         join: Some(join),
     }
 }
@@ -1275,6 +1310,7 @@ fn spawn_generic_reader(
     mut reader: impl io::Read + Send + 'static,
     max_bytes: usize,
     exceeded: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
 ) -> WorkerHandle<StreamState> {
     let signal = Arc::new((Mutex::new(StreamState::default()), Condvar::new()));
     let worker_signal = Arc::clone(&signal);
@@ -1318,8 +1354,7 @@ fn spawn_generic_reader(
     });
     WorkerHandle {
         signal,
-        #[cfg(unix)]
-        shutdown_stream: None,
+        cancel,
         join: Some(join),
     }
 }

@@ -65,6 +65,13 @@ fn run_child_mode(mode: &str) -> ! {
             let _ = std::io::stdout().flush();
             std::process::exit(0);
         }
+        "noisy_output_then_sleep" => {
+            let payload = vec![b'A'; 1024 * 1024];
+            let _ = std::io::stdout().write_all(&payload);
+            let _ = std::io::stdout().flush();
+            std::thread::sleep(Duration::from_secs(5));
+            std::process::exit(0);
+        }
         "sleep_long" => {
             std::thread::sleep(Duration::from_secs(10));
             std::process::exit(0);
@@ -200,17 +207,45 @@ fn main() {
     assert_eq!(both.stderr.len(), 160 * 1024);
     assert!(both.stderr.iter().all(|&b| b == b'E'));
 
-    // 5. max_output_bytes enforcement -> OutputTooLarge
-    let noisy_start = Instant::now();
-    let too_large_spec = spec_for_self("noisy_output")
+    // 5. max_output_bytes enforcement -> OutputTooLarge (including repeated stress loop)
+    for iter in 0..20 {
+        let noisy_start = Instant::now();
+        let too_large_spec = spec_for_self("noisy_output")
+            .max_output_bytes(1024)
+            .unwrap();
+        let err = exec_sync(&too_large_spec).expect_err("oversized output must fail");
+        assert_eq!(err.code(), ExecErrorCode::OutputTooLarge, "iter {iter}");
+        assert!(
+            noisy_start.elapsed() < Duration::from_secs(2),
+            "oversized output iter {iter} took too long: {:?}",
+            noisy_start.elapsed()
+        );
+    }
+
+    // 5b. max_output_bytes when child ignores EPIPE and keeps sleeping (no timeout)
+    let noisy_sleep_start = Instant::now();
+    let noisy_sleep_spec = spec_for_self("noisy_output_then_sleep")
         .max_output_bytes(1024)
         .unwrap();
-    let err = exec_sync(&too_large_spec).expect_err("oversized output must fail");
+    let err = exec_sync(&noisy_sleep_spec)
+        .expect_err("oversized output from EPIPE-ignoring child must fail");
     assert_eq!(err.code(), ExecErrorCode::OutputTooLarge);
     assert!(
-        noisy_start.elapsed() < Duration::from_secs(2),
-        "oversized output took too long: {:?}",
-        noisy_start.elapsed()
+        noisy_sleep_start.elapsed() < Duration::from_secs(1),
+        "oversized output with EPIPE-ignoring child took too long: {:?}",
+        noisy_sleep_start.elapsed()
+    );
+
+    let spawned_noisy_start = Instant::now();
+    let spawned_noisy = spawn(&spec_for_self("noisy_output_then_sleep")).unwrap();
+    let err = spawned_noisy
+        .wait_with_output(1024, None)
+        .expect_err("wait_with_output must fail on oversized output without timeout");
+    assert_eq!(err.code(), ExecErrorCode::OutputTooLarge);
+    assert!(
+        spawned_noisy_start.elapsed() < Duration::from_secs(1),
+        "wait_with_output with EPIPE-ignoring child took too long: {:?}",
+        spawned_noisy_start.elapsed()
     );
 
     // 6a. Timeout enforcement with SIGTERM graceful termination

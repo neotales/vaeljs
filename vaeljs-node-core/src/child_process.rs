@@ -120,6 +120,7 @@ pub fn spawn_sync(
 
     let max_buf = opts.max_buffer;
     let truncated = Arc::new(AtomicBool::new(false));
+    let stdin_cancel = Arc::new(AtomicBool::new(false));
     let cancel = Arc::new(AtomicBool::new(false));
 
     #[cfg(unix)]
@@ -153,7 +154,7 @@ pub fn spawn_sync(
 
         let stdin_handle = stdin_pair
             .zip(opts.stdin.as_deref())
-            .map(|(pipe, data)| spawn_unix_writer(pipe, data.to_vec(), Arc::clone(&cancel)));
+            .map(|(pipe, data)| spawn_unix_writer(pipe, data.to_vec(), Arc::clone(&stdin_cancel)));
         let stdout_handle = spawn_unix_reader(
             parent_out,
             max_buf,
@@ -196,11 +197,11 @@ pub fn spawn_sync(
 
         let stdin_handle = stdin_pipe
             .zip(opts.stdin.as_deref())
-            .map(|(pipe, data)| spawn_writer(pipe, data.to_vec()));
-        let stdout_handle =
-            stdout_pipe.map(|pipe| spawn_reader(pipe, max_buf, Arc::clone(&truncated)));
-        let stderr_handle =
-            stderr_pipe.map(|pipe| spawn_reader(pipe, max_buf, Arc::clone(&truncated)));
+            .map(|(pipe, data)| spawn_writer(pipe, data.to_vec(), Arc::clone(&stdin_cancel)));
+        let stdout_handle = stdout_pipe
+            .map(|pipe| spawn_reader(pipe, max_buf, Arc::clone(&truncated), Arc::clone(&cancel)));
+        let stderr_handle = stderr_pipe
+            .map(|pipe| spawn_reader(pipe, max_buf, Arc::clone(&truncated), Arc::clone(&cancel)));
         (child, stdin_handle, stdout_handle, stderr_handle)
     };
 
@@ -227,7 +228,8 @@ pub fn spawn_sync(
     };
 
     if let Some(ref handle) = stdin_handle {
-        wait_for_done(&handle.signal, grace_deadline);
+        let stdin_deadline = Instant::now().checked_add(PIPE_DRAIN_GRACE);
+        wait_for_done(&handle.signal, stdin_deadline);
     }
 
     let mut read_error: Option<io::Error> = None;
@@ -256,7 +258,7 @@ pub fn spawn_sync(
         cancel.store(true, Ordering::Release);
     }
     if let Some(handle) = stdin_handle {
-        handle.finish(grace_deadline.is_some());
+        handle.finish(true);
     }
     if let Some(handle) = stdout_handle {
         handle.finish(grace_deadline.is_some());
@@ -480,25 +482,22 @@ struct StreamState {
 
 struct WorkerHandle<T> {
     signal: Arc<(Mutex<T>, Condvar)>,
-    #[cfg(unix)]
-    shutdown_stream: Option<std::os::unix::net::UnixStream>,
+    cancel: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
 impl<T> WorkerHandle<T> {
-    fn finish(self, should_join: bool) {
-        #[cfg(unix)]
-        if let Some(stream) = self.shutdown_stream {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
+    fn finish(self, force_stop: bool) {
+        if force_stop {
+            self.cancel.store(true, Ordering::Release);
         }
         if let Some(join) = self.join {
             #[cfg(unix)]
             {
-                let _ = should_join;
                 let _ = join.join();
             }
             #[cfg(not(unix))]
-            if !should_join {
+            if !force_stop {
                 let _ = join.join();
             }
         }
@@ -513,11 +512,11 @@ fn spawn_unix_writer(
 ) -> WorkerHandle<bool> {
     let signal = Arc::new((Mutex::new(false), Condvar::new()));
     let worker_signal = Arc::clone(&signal);
-    let shutdown_stream = stream.try_clone().ok();
+    let worker_cancel = Arc::clone(&cancel);
     let _ = stream.set_write_timeout(Some(STREAM_POLL_INTERVAL));
     let join = std::thread::spawn(move || {
         let mut offset = 0;
-        while offset < payload.len() && !cancel.load(Ordering::Acquire) {
+        while offset < payload.len() && !worker_cancel.load(Ordering::Acquire) {
             match stream.write(&payload[offset..]) {
                 Ok(0) => break,
                 Ok(n) => offset += n,
@@ -543,13 +542,17 @@ fn spawn_unix_writer(
     });
     WorkerHandle {
         signal,
-        shutdown_stream,
+        cancel,
         join: Some(join),
     }
 }
 
 #[cfg(not(unix))]
-fn spawn_writer(mut pipe: impl io::Write + Send + 'static, payload: Vec<u8>) -> WorkerHandle<bool> {
+fn spawn_writer(
+    mut pipe: impl io::Write + Send + 'static,
+    payload: Vec<u8>,
+    cancel: Arc<AtomicBool>,
+) -> WorkerHandle<bool> {
     let signal = Arc::new((Mutex::new(false), Condvar::new()));
     let worker_signal = Arc::clone(&signal);
     let join = std::thread::spawn(move || {
@@ -562,6 +565,7 @@ fn spawn_writer(mut pipe: impl io::Write + Send + 'static, payload: Vec<u8>) -> 
     });
     WorkerHandle {
         signal,
+        cancel,
         join: Some(join),
     }
 }
@@ -575,12 +579,12 @@ fn spawn_unix_reader(
 ) -> WorkerHandle<StreamState> {
     let signal = Arc::new((Mutex::new(StreamState::default()), Condvar::new()));
     let worker_signal = Arc::clone(&signal);
-    let shutdown_stream = stream.try_clone().ok();
+    let worker_cancel = Arc::clone(&cancel);
     let _ = stream.set_read_timeout(Some(STREAM_POLL_INTERVAL));
     let join = std::thread::spawn(move || {
         let mut chunk = [0u8; 8192];
         loop {
-            if cancel.load(Ordering::Acquire) {
+            if worker_cancel.load(Ordering::Acquire) {
                 let (lock, cvar) = &*worker_signal;
                 let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
                 state.done = true;
@@ -625,6 +629,8 @@ fn spawn_unix_reader(
                     state.err = Some(err);
                     state.done = true;
                     cvar.notify_all();
+                    drop(state);
+                    drop(stream);
                     break;
                 }
             }
@@ -632,7 +638,7 @@ fn spawn_unix_reader(
     });
     WorkerHandle {
         signal,
-        shutdown_stream,
+        cancel,
         join: Some(join),
     }
 }
@@ -642,6 +648,7 @@ fn spawn_reader(
     mut reader: impl io::Read + Send + 'static,
     max_buffer: usize,
     truncated: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
 ) -> WorkerHandle<StreamState> {
     let signal = Arc::new((Mutex::new(StreamState::default()), Condvar::new()));
     let worker_signal = Arc::clone(&signal);
@@ -684,6 +691,7 @@ fn spawn_reader(
     });
     WorkerHandle {
         signal,
+        cancel,
         join: Some(join),
     }
 }

@@ -2415,7 +2415,7 @@ fn op_vael_exec_child_kill<'s>(
 }
 
 fn wait_child_inner_blocking(inner: &ChildInner) -> Result<CommandStatus, ExecError> {
-    let (status, _) = wait_with_optional_timeout(inner, None)?;
+    let (status, _) = wait_with_optional_timeout(inner, None, None)?;
     Ok(status)
 }
 
@@ -2506,8 +2506,7 @@ struct PipeDrainState {
 
 struct PipeDrainHandle {
     signal: Arc<(StdMutex<PipeDrainState>, Condvar)>,
-    #[cfg(unix)]
-    shutdown_stream: Option<UnixStream>,
+    cancel: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -2533,23 +2532,17 @@ impl PipeDrainHandle {
         (std::mem::take(&mut state.buf), state.err.take())
     }
 
-    fn finish(self, timed_out: bool) {
-        #[cfg(unix)]
-        let has_shutdown = if let Some(stream) = self.shutdown_stream {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-            true
-        } else {
-            false
-        };
+    fn finish(self, force_stop: bool) {
+        if force_stop {
+            self.cancel.store(true, Ordering::Release);
+        }
         if let Some(join) = self.join {
             #[cfg(unix)]
             {
-                if has_shutdown || !timed_out {
-                    let _ = join.join();
-                }
+                let _ = join.join();
             }
             #[cfg(not(unix))]
-            if !timed_out {
+            if !force_stop {
                 let _ = join.join();
             }
         }
@@ -2565,13 +2558,13 @@ fn spawn_unix_pipe_drain<P: Into<OwnedFd>>(
 ) -> PipeDrainHandle {
     let mut stream = UnixStream::from(pipe.into());
     let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
-    let shutdown_stream = stream.try_clone().ok();
     let signal = Arc::new((StdMutex::new(PipeDrainState::default()), Condvar::new()));
     let worker_signal = Arc::clone(&signal);
+    let worker_cancel = Arc::clone(&cancel);
     let join = std::thread::spawn(move || {
         let mut scratch = [0u8; 64 * 1024];
         loop {
-            if cancel.load(Ordering::Acquire) {
+            if worker_cancel.load(Ordering::Acquire) {
                 let (lock, cvar) = &*worker_signal;
                 let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
                 state.done = true;
@@ -2596,7 +2589,7 @@ fn spawn_unix_pipe_drain<P: Into<OwnedFd>>(
                         state.done = true;
                         cvar.notify_all();
                         drop(state);
-                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        // Drop sole FD so kernel `soclose()` disconnects peer (`EPIPE`).
                         drop(stream);
                         break;
                     }
@@ -2619,7 +2612,6 @@ fn spawn_unix_pipe_drain<P: Into<OwnedFd>>(
                     state.done = true;
                     cvar.notify_all();
                     drop(state);
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
                     drop(stream);
                     break;
                 }
@@ -2628,7 +2620,7 @@ fn spawn_unix_pipe_drain<P: Into<OwnedFd>>(
     });
     PipeDrainHandle {
         signal,
-        shutdown_stream,
+        cancel,
         join: Some(join),
     }
 }
@@ -2642,10 +2634,11 @@ fn spawn_generic_pipe_drain(
 ) -> PipeDrainHandle {
     let signal = Arc::new((StdMutex::new(PipeDrainState::default()), Condvar::new()));
     let worker_signal = Arc::clone(&signal);
+    let worker_cancel = Arc::clone(&cancel);
     let join = std::thread::spawn(move || {
         let mut scratch = [0u8; 64 * 1024];
         loop {
-            if cancel.load(Ordering::Acquire) {
+            if worker_cancel.load(Ordering::Acquire) {
                 let (lock, cvar) = &*worker_signal;
                 let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
                 state.done = true;
@@ -2689,6 +2682,7 @@ fn spawn_generic_pipe_drain(
     });
     PipeDrainHandle {
         signal,
+        cancel,
         join: Some(join),
     }
 }
@@ -2696,6 +2690,7 @@ fn spawn_generic_pipe_drain(
 fn wait_with_optional_timeout(
     inner: &ChildInner,
     timeout_override: Option<Duration>,
+    output_exceeded: Option<(&Arc<AtomicBool>, &Arc<AtomicBool>)>,
 ) -> Result<(CommandStatus, bool), ExecError> {
     let deadline = timeout_override
         .or(inner.timeout)
@@ -2722,6 +2717,17 @@ fn wait_with_optional_timeout(
                 });
             };
             if child.try_wait()?.is_some() {
+                let mut status = child.wait()?;
+                if timed_out {
+                    status.timed_out = true;
+                    status.success = false;
+                }
+                return Ok((status, timed_out));
+            }
+            if let Some((out_ex, err_ex)) = output_exceeded
+                && (out_ex.load(Ordering::Acquire) || err_ex.load(Ordering::Acquire))
+            {
+                let _ = child.kill(Signal::SigKill);
                 let mut status = child.wait()?;
                 if timed_out {
                     status.timed_out = true;
@@ -2875,9 +2881,11 @@ async fn op_vael_exec_child_output(
             spawn_generic_pipe_drain(p, max_bytes, Arc::clone(&err_exceeded), Arc::clone(&cancel))
         });
 
-        let wait_res = wait_with_optional_timeout(&inner, opts.timeout);
+        let wait_res =
+            wait_with_optional_timeout(&inner, opts.timeout, Some((&out_exceeded, &err_exceeded)));
         let timed_out = wait_res.as_ref().is_ok_and(|(_, t)| *t);
-        let drain_deadline = if timed_out || wait_res.is_err() {
+        let exceeded = out_exceeded.load(Ordering::Acquire) || err_exceeded.load(Ordering::Acquire);
+        let drain_deadline = if timed_out || wait_res.is_err() || exceeded {
             Instant::now().checked_add(Duration::from_millis(75))
         } else {
             overall_deadline
