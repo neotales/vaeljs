@@ -384,3 +384,41 @@ delta has a known origin.
   `--allow-conflicts`.
 - A machine-specific binary in git: the ledger is JSONL and `target/` is
   ignored.
+
+## Optimization Tiers (M9 Evaluation Summary)
+
+Measured at `9ef998f` on `x86_64-unknown-linux-gnu` (`rustc 1.100.0`,
+`[profile.release]` `strip = "symbols"`):
+
+| Artifact | Configuration | Raw Bytes | Delta vs Baseline | `.tar.gz` (`-9`) | `.tar.zst` (`-19`) |
+|---|---|---|---|---|---|
+| `vaeljs` (`vjs`) | Baseline (`strip = "symbols"`) | `80,022,176` | `—` | `29,467,198` | `21,889,281` |
+| `vaeljs` (`vjs`) | Tier 2: `LTO=thin`, `CGU=1` | `74,776,424` | `-5,245,752` (`-6.56%`) | `27,909,557` | `21,108,683` |
+| `vaeljs-lite` (`vjs-lite`) | Baseline (`strip = "symbols"`) | `24,113,192` | `—` | `9,024,290` | `6,653,873` |
+| `vaeljs-lite` (`vjs-lite`) | Tier 2: `LTO=thin`, `CGU=1` | `20,505,384` | `-3,607,808` (`-14.96%`) | `—` | `—` |
+| `vaeljs-lite` (`vjs-lite`) | Tier 2: `LTO=fat`, `CGU=1`, `opt-level=s` | `13,566,216` | `-10,546,976` (`-43.74%`) | `5,399,745` | `4,372,396` |
+| `vaeljs-lite` (`vjs-lite`) | Tier 2: `LTO=fat`, `CGU=1`, `opt-level=z` | `12,942,376` | `-11,170,816` (`-46.33%`) | `5,062,393` | `4,147,121` |
+
+Key takeaways:
+
+- **Tier 2 (`LTO` + `opt-level`)**: `vjs-lite` gains `-46.33%` raw binary
+  reduction (`24.1 MiB -> 12.3 MiB`) with `lto = "fat"`, `codegen-units = 1`,
+  `opt-level = "z"`. Because `Cargo.toml` profiles are workspace-wide,
+  applying `opt-level = "z"`/`"s"` globally would affect `vjs` runtime hot
+  paths; `lto = "thin"` + `codegen-units = 1` or a dedicated release profile
+  for `vaeljs-lite` avoids regressing `vjs` throughput while saving `-6.56%`
+  on `vjs` (`80.0 MB -> 74.8 MB`).
+- **Tier 2/3 Release Archives (`.tar.zst` `-19` vs `.tar.gz` `-9`)**:
+  Switching Unix tarballs from `gzip` to `zstd -19` cuts archive transfer size
+  by `~25.7%` on `vjs` (`29.47 MB -> 21.89 MB`) and `~26.3%` on `vjs-lite`
+  (`9.02 MB -> 6.65 MB`), or `4.15 MB` combined with `opt-level = "z"`.
+- **Tier 3 (`V8_FROM_SOURCE=1` custom GN build)**: `v8 150.4.0` already builds
+  with `symbol_level = 1`, `line_tables_only = true`, `v8_enable_v8_checks =
+  false`, and `v8_enable_fuzztest = false`. Further cuts require disabling
+  V8 subsystems via `GN_ARGS` (e.g., `v8_enable_i18n_support=false` +
+  `v8_enable_temporal_support=false` removes ICU/Temporal data at the cost of
+  ECMA-402 `Intl` and `Temporal`; `v8_enable_webassembly=false` removes Wasm;
+  `v8_use_zlib=true v8_enable_snapshot_compression=true` compresses the
+  embedded snapshot) and maintaining a full Chromium/V8 source + Clang + GN +
+  Ninja build pipeline across all 6 release targets (significantly higher CI
+  build time and maintenance burden).
