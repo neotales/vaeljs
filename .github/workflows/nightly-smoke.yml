@@ -34,15 +34,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install pinned Rust toolchain
         run: |
           set -euo pipefail
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
           rustup default "${RUST_TOOLCHAIN}"
-
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build vjs and vjs-lite
         run: cargo build --locked -p vaeljs --bin vjs -p vaeljs-lite --bin vjs-lite
@@ -104,7 +103,7 @@ jobs:
 
           cat > "${tmp_dir}/https_smoke.mjs" <<'EOF'
           import assert from "vael:assert";
-          import escapeStringRegexp from "https://raw.githubusercontent.com/sindresorhus/escape-string-regexp/v5.0.0/index.js";
+          import escapeStringRegexp from "https://raw.githubusercontent.com/sindresorhus/escape-string-regexp/ba9a4473850cb367936417e97f1f2191b7cc67dd/index.js";
 
           assert.strictEquals(escapeStringRegexp("foo.bar[0]"), "foo\\.bar\\[0\\]");
           EOF
