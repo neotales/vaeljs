@@ -1214,7 +1214,19 @@ const CRYPTO_LITE_EXPORTS: ModuleExports = ModuleExports {
 
 const DB_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:db",
-    exports: &["DbError", "open", "openSqlite"],
+    exports: &[
+        "DbError",
+        "col",
+        "deleteFrom",
+        "func",
+        "insertInto",
+        "open",
+        "openSqlite",
+        "select",
+        "sql",
+        "table",
+        "update",
+    ],
     has_default: false,
 };
 

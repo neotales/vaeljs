@@ -37,7 +37,10 @@ mod mysql;
 #[cfg(feature = "postgres")]
 mod postgres;
 
-pub use bind::{CompiledSql, Dialect, Param, Params, compile};
+pub use bind::{
+    CompiledSql, Dialect, Param, Params, SqlSegment, compile, compile_raw_fragment_for_dialect,
+    compile_segments,
+};
 pub use config::{DbConfig, Driver, NetworkConfig, SqliteConfig, TlsMode};
 pub use db::{Connection, Db, Transaction};
 pub use error::{Error, ErrorKind};

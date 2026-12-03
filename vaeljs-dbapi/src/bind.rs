@@ -37,7 +37,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use neotales_dbapi::{DbType, Parameter, Value};
+use neotales_dbapi::query::{Ident, dialect_for};
+use neotales_dbapi::{DbType, Dialect as ProviderDialect, Parameter, Value};
 
 use crate::config::Driver;
 use crate::error::Error;
@@ -104,10 +105,42 @@ pub enum Param {
     Text(String),
     /// Opaque bytes.
     Bytes(Vec<u8>),
+    /// 128-bit UUID bytes.
+    Uuid([u8; 16]),
+    /// Calendar date as days since Unix epoch (`1970-01-01`).
+    Date(i32),
+    /// Timezone-naive timestamp as microseconds since `1970-01-01T00:00:00`.
+    Timestamp(i64),
+    /// Timezone-aware UTC timestamp as microseconds since `1970-01-01T00:00:00Z`.
+    TimestampTz(i64),
+    /// Validated base-10 decimal literal string.
+    Decimal(String),
+    /// Validated RFC 8259 JSON payload string.
+    Json(String),
 }
 
 impl Param {
-    fn to_parameter(&self) -> Result<Parameter, Error> {
+    /// Converts a [`neotales_dbapi::Value`] into a [`Param`].
+    #[must_use]
+    pub fn from_value(value: Value) -> Self {
+        match value {
+            Value::Null(DbType::Untyped) => Self::Null,
+            Value::Null(db_type) => Self::TypedNull(db_type),
+            Value::Bool(v) => Self::Bool(v),
+            Value::I64(v) => Self::I64(v),
+            Value::F64(v) => Self::F64(v),
+            Value::Text(v) => Self::Text(v),
+            Value::Bytes(v) => Self::Bytes(v),
+            Value::Uuid(v) => Self::Uuid(v),
+            Value::Date(v) => Self::Date(v),
+            Value::Timestamp(v) => Self::Timestamp(v),
+            Value::TimestampTz(v) => Self::TimestampTz(v),
+            Value::Decimal(v) => Self::Decimal(v),
+            Value::Json(v) => Self::Json(v),
+        }
+    }
+
+    pub(crate) fn to_parameter(&self) -> Result<Parameter, Error> {
         let (db_type, value) = match self {
             Self::Null => (DbType::Text, Value::Null(DbType::Text)),
             Self::TypedNull(db_type) => (*db_type, Value::Null(*db_type)),
@@ -116,7 +149,16 @@ impl Param {
             Self::F64(value) => (DbType::F64, Value::F64(*value)),
             Self::Text(value) => (DbType::Text, Value::Text(value.clone())),
             Self::Bytes(value) => (DbType::Bytes, Value::Bytes(value.clone())),
+            Self::Uuid(value) => (DbType::Uuid, Value::Uuid(*value)),
+            Self::Date(value) => (DbType::Date, Value::Date(*value)),
+            Self::Timestamp(value) => (DbType::Timestamp, Value::Timestamp(*value)),
+            Self::TimestampTz(value) => (DbType::TimestampTz, Value::TimestampTz(*value)),
+            Self::Decimal(value) => (DbType::Decimal, Value::Decimal(value.clone())),
+            Self::Json(value) => (DbType::Json, Value::Json(value.clone())),
         };
+        if db_type == DbType::Untyped {
+            return Ok(Parameter::null_untyped());
+        }
         Parameter::new(db_type, value)
             .map_err(|_| Error::parameter("parameter value is not supported"))
     }
@@ -277,6 +319,207 @@ impl fmt::Debug for CompiledSql {
     }
 }
 
+/// One segment of a structured SQL template or fragment.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SqlSegment {
+    /// Literal SQL text scanned according to statement lexical rules.
+    Text(String),
+    /// A single bound parameter (emitted as the dialect's native placeholder).
+    Param(Param),
+    /// A validated SQL identifier (optional table qualifier + column/object name),
+    /// quoted using the target dialect's quoting rules.
+    Ident {
+        /// Optional table or schema qualifier.
+        table: Option<String>,
+        /// Column or identifier name.
+        column: String,
+    },
+    /// An explicit raw SQL fragment whose `?` placeholders are bound to `params`,
+    /// validated with raw-fragment rules (non-empty, no semicolons, balanced
+    /// parentheses, exact `?` count).
+    Raw {
+        /// Raw SQL fragment with `?` placeholders.
+        sql: String,
+        /// Positional parameter values matching `?` in `sql`.
+        params: Vec<Param>,
+    },
+}
+
+const fn bind_dialect_for(provider_dialect: ProviderDialect) -> Result<Dialect, Error> {
+    match provider_dialect {
+        ProviderDialect::Sqlite | ProviderDialect::LibSql | ProviderDialect::D1 => {
+            Ok(Dialect::Sqlite)
+        }
+        ProviderDialect::Postgres => Ok(Dialect::Postgres),
+        ProviderDialect::MySql | ProviderDialect::MariaDb => Ok(Dialect::MySql),
+        ProviderDialect::Mssql => Ok(Dialect::Mssql),
+        ProviderDialect::ClickHouse => Err(Error::sql("unsupported SQL dialect")),
+    }
+}
+
+/// Compiles structured SQL segments (from `sql\`...\`` templates) into native SQL
+/// and ordered parameters for `provider_dialect`.
+///
+/// # Errors
+/// Returns [`crate::ErrorKind::Sql`] for invalid SQL, multi-statement input,
+/// invalid identifiers, or unbalanced parentheses in `Raw` segments, and
+/// [`crate::ErrorKind::Parameter`] for parameter count or value errors.
+pub fn compile_segments(
+    segments: &[SqlSegment],
+    provider_dialect: ProviderDialect,
+) -> Result<CompiledSql, Error> {
+    let dialect = bind_dialect_for(provider_dialect)?;
+    let sql_dialect = dialect_for(provider_dialect);
+    let max_params = provider_dialect
+        .max_parameters()
+        .and_then(|n| usize::try_from(n).ok());
+
+    let mut out = String::new();
+    let mut parameters: Vec<Parameter> = Vec::new();
+    let mut has_code = false;
+    let mut saw_terminator = false;
+
+    for segment in segments {
+        match segment {
+            SqlSegment::Text(text) => {
+                if text.as_bytes().contains(&0) {
+                    return Err(Error::sql("SQL must not contain NUL"));
+                }
+                if text.is_empty() {
+                    continue;
+                }
+                let empty_params = Params::none();
+                let mut compiler = Compiler {
+                    sql: text,
+                    bytes: text.as_bytes(),
+                    dialect,
+                    mssql_uppercase: true,
+                    params: &empty_params,
+                    out: String::with_capacity(text.len()),
+                    parameters: Vec::new(),
+                    named_indices: BTreeMap::new(),
+                    used_names: BTreeSet::new(),
+                    next_positional: 0,
+                    has_code: false,
+                    raw_mode: false,
+                    paren_depth: None,
+                    start_index: parameters.len(),
+                    saw_terminator,
+                };
+                if saw_terminator {
+                    if !compiler.rest_is_terminator(0)? {
+                        return Err(Error::sql("multiple SQL statements are not supported"));
+                    }
+                    out.push_str(text);
+                    continue;
+                }
+                compiler.run()?;
+                saw_terminator = compiler.saw_terminator;
+                if compiler.has_code {
+                    has_code = true;
+                }
+                out.push_str(&compiler.out);
+            }
+            SqlSegment::Param(param_val) => {
+                if saw_terminator {
+                    return Err(Error::sql("multiple SQL statements are not supported"));
+                }
+                if max_params.is_some_and(|max| parameters.len() >= max) {
+                    return Err(Error::parameter("parameter count exceeds dialect limit"));
+                }
+                let param = param_val.to_parameter()?;
+                let idx = parameters.len() + 1;
+                sql_dialect
+                    .write_placeholder(&mut out, idx, param.value())
+                    .map_err(Error::from)?;
+                parameters.push(param);
+                has_code = true;
+            }
+            SqlSegment::Ident { table, column } => {
+                if saw_terminator {
+                    return Err(Error::sql("multiple SQL statements are not supported"));
+                }
+                if let Some(table_name) = table {
+                    let t_ident = Ident::new(table_name).map_err(Error::from)?;
+                    sql_dialect.write_quoted_ident(&mut out, t_ident.as_str());
+                    out.push('.');
+                }
+                let c_ident = Ident::new(column).map_err(Error::from)?;
+                sql_dialect.write_quoted_ident(&mut out, c_ident.as_str());
+                has_code = true;
+            }
+            SqlSegment::Raw { sql, params } => {
+                if saw_terminator {
+                    return Err(Error::sql("multiple SQL statements are not supported"));
+                }
+                let compiled = compile_raw_fragment_for_dialect(
+                    sql,
+                    params,
+                    provider_dialect,
+                    parameters.len(),
+                )?;
+                if max_params.is_some_and(|max| parameters.len() + compiled.parameters.len() > max)
+                {
+                    return Err(Error::parameter("parameter count exceeds dialect limit"));
+                }
+                out.push_str(&compiled.sql);
+                parameters.extend(compiled.parameters);
+                has_code = true;
+            }
+        }
+    }
+
+    if !has_code {
+        return Err(Error::sql("SQL contains no statement"));
+    }
+    Ok(CompiledSql {
+        sql: out,
+        parameters,
+    })
+}
+
+/// Validates and compiles a raw SQL fragment with `?` placeholders, forbidding
+/// semicolons and unbalanced parentheses.
+///
+/// # Errors
+/// Returns [`crate::ErrorKind::Sql`] for empty/NUL SQL, semicolons, or
+/// unbalanced parentheses, and [`crate::ErrorKind::Parameter`] for parameter errors.
+pub fn compile_raw_fragment_for_dialect(
+    sql: &str,
+    params: &[Param],
+    provider_dialect: ProviderDialect,
+    start_index: usize,
+) -> Result<CompiledSql, Error> {
+    if sql.is_empty() || sql.as_bytes().contains(&0) {
+        return Err(Error::sql("raw SQL fragment must be non-empty without NUL"));
+    }
+    let dialect = bind_dialect_for(provider_dialect)?;
+    let positional = Params::Positional(params.to_vec());
+    let mut compiler = Compiler {
+        sql,
+        bytes: sql.as_bytes(),
+        dialect,
+        mssql_uppercase: true,
+        params: &positional,
+        out: String::with_capacity(sql.len() + 4),
+        parameters: Vec::with_capacity(params.len()),
+        named_indices: BTreeMap::new(),
+        used_names: BTreeSet::new(),
+        next_positional: 0,
+        has_code: false,
+        raw_mode: true,
+        paren_depth: Some(0),
+        start_index,
+        saw_terminator: false,
+    };
+    compiler.run()?;
+    compiler.finish()?;
+    Ok(CompiledSql {
+        sql: compiler.out,
+        parameters: compiler.parameters,
+    })
+}
+
 /// Compiles portable placeholders into a driver-specific statement.
 ///
 /// # Errors
@@ -313,6 +556,10 @@ fn compile_inner(
         used_names: BTreeSet::new(),
         next_positional: 0,
         has_code: false,
+        raw_mode: false,
+        paren_depth: None,
+        start_index: 0,
+        saw_terminator: false,
     };
     compiler.run()?;
     compiler.finish()?;
@@ -334,6 +581,10 @@ struct Compiler<'a> {
     used_names: BTreeSet<String>,
     next_positional: usize,
     has_code: bool,
+    raw_mode: bool,
+    paren_depth: Option<usize>,
+    start_index: usize,
+    saw_terminator: bool,
 }
 
 /// How a quoted string interprets backslashes.
@@ -408,11 +659,38 @@ impl Compiler<'_> {
                         return Err(Error::sql(":name parameters are not portable"));
                     }
                 }
+                b'(' => {
+                    if let Some(depth) = &mut self.paren_depth {
+                        *depth += 1;
+                    }
+                    self.out.push('(');
+                    self.has_code = true;
+                    index += 1;
+                }
+                b')' => {
+                    if let Some(depth) = &mut self.paren_depth {
+                        if *depth == 0 {
+                            return Err(Error::sql(
+                                "unbalanced closing parenthesis in SQL fragment",
+                            ));
+                        }
+                        *depth -= 1;
+                    }
+                    self.out.push(')');
+                    self.has_code = true;
+                    index += 1;
+                }
                 b'@' => index = self.handle_at(index)?,
                 b'?' => index = self.handle_question(index)?,
                 b';' => {
+                    if self.raw_mode {
+                        return Err(Error::sql(
+                            "semicolons are not allowed in raw SQL fragments",
+                        ));
+                    }
                     if self.rest_is_terminator(index + 1)? {
                         self.out.push_str(&self.sql[index..]);
+                        self.saw_terminator = true;
                         return Ok(());
                     }
                     return Err(Error::sql("multiple SQL statements are not supported"));
@@ -447,6 +725,9 @@ impl Compiler<'_> {
     fn finish(&mut self) -> Result<(), Error> {
         if !self.has_code {
             return Err(Error::sql("SQL contains no statement"));
+        }
+        if self.paren_depth.is_some_and(|depth| depth != 0) {
+            return Err(Error::sql("unbalanced opening parenthesis in SQL fragment"));
         }
         match self.params {
             Params::Positional(values) if self.next_positional < values.len() => {
@@ -707,13 +988,16 @@ impl Compiler<'_> {
             }
             _ => {
                 // PostgreSQL has a bare `?` jsonb operator, so a bare `?`
-                // cannot be unambiguously read as a positional placeholder.
-                if self.dialect == Dialect::Postgres {
+                // cannot be unambiguously read as a positional placeholder in
+                // standalone SQL statements. Inside raw fragments, `?` is
+                // explicitly the fragment parameter marker.
+                if self.dialect == Dialect::Postgres && !self.raw_mode {
                     return Err(Error::sql(
                         "bare ? is ambiguous for PostgreSQL; use named @parameters",
                     ));
                 }
                 self.bind_positional()?;
+                self.has_code = true;
                 Ok(index + 1)
             }
         }
@@ -767,7 +1051,7 @@ impl Compiler<'_> {
                 push_indexed(
                     &mut self.out,
                     self.dialect,
-                    self.parameters.len() + 1,
+                    self.start_index + self.parameters.len() + 1,
                     self.mssql_uppercase,
                 );
             }
@@ -850,7 +1134,21 @@ fn push_indexed(out: &mut String, dialect: Dialect, index: usize, mssql_uppercas
 fn is_special(byte: u8) -> bool {
     matches!(
         byte,
-        b'\'' | b'"' | b'`' | b'[' | b'<' | b'-' | b'/' | b'#' | b'$' | b':' | b'@' | b'?' | b';'
+        b'\''
+            | b'"'
+            | b'`'
+            | b'['
+            | b'<'
+            | b'-'
+            | b'/'
+            | b'#'
+            | b'$'
+            | b':'
+            | b'@'
+            | b'?'
+            | b';'
+            | b'('
+            | b')'
     )
 }
 

@@ -3,16 +3,18 @@
 //! All strict JSON configuration parsing, portable `@name`/`?` placeholder
 //! compilation, connection pooling (SQLite by default, with PostgreSQL,
 //! MySQL/MariaDB, and Microsoft SQL Server behind opt-in Cargo features),
-//! transaction management, and error redaction live in the engine-neutral
-//! [`vaeljs_dbapi`] crate. This module validates V8 values, manages per-isolate
-//! database and transaction handles in `OpState.resource_table`, converts
-//! [`vaeljs_dbapi::Params`] and [`neotales_dbapi::Row`] values, and builds
-//! null-prototype result objects for [`crate::builtins`].
+//! transaction management, query AST rendering, and error redaction live in the
+//! engine-neutral [`vaeljs_dbapi`] crate. This module validates V8 values,
+//! manages per-isolate database and transaction handles in
+//! `OpState.resource_table`, converts [`vaeljs_dbapi::Params`], query ASTs,
+//! [`neotales_dbapi::Row`] values, and builds null-prototype result objects for
+//! [`crate::builtins`].
 
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use deno_core::FromV8;
 use deno_core::OpState;
@@ -23,7 +25,16 @@ use deno_core::op2;
 use deno_core::v8;
 use deno_error::JsErrorBox;
 use tokio::sync::{mpsc, oneshot};
-use vaeljs_dbapi::{Db, Error as DbError, ErrorKind, Param, Params, ProviderErrorKind, Row, Value};
+use vaeljs_dbapi::query::{Ident, savepoint_statements};
+use vaeljs_dbapi::{
+    ConstraintKind, Db, DbType, Error as DbError, ErrorKind, InvalidArgumentReason, Param, Params,
+    ProviderDialect, ProviderErrorKind, Row, RowLimit, Value, compile_segments, wire,
+};
+
+#[path = "db_ast.rs"]
+mod ast;
+
+use ast::{CompiledJsQuery, ParsedJsAst, ParsedJsQuery, decode_ast, decode_value_list};
 
 /// Maximum JavaScript safe integer (`2^53 - 1`), used for `i64` <-> `number`/`bigint`.
 const MAX_SAFE_INTEGER_I64: i64 = 9_007_199_254_740_991;
@@ -31,6 +42,18 @@ const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 
 /// Upper bound on positional or named parameters accepted for a single statement.
 const MAX_DB_PARAMS: usize = 4_096;
+
+/// Hard ceiling on per-query `maxRows`.
+const MAX_QUERY_ROWS: usize = 100_000;
+
+/// Hard ceiling on per-query `maxBytes` (32 MiB).
+const MAX_QUERY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Hard ceiling on per-query `timeoutMs` (300 seconds).
+const MAX_QUERY_TIMEOUT_MS: u64 = 300_000;
+
+/// Maximum nested savepoint depth inside a single transaction.
+const MAX_SAVEPOINT_DEPTH: usize = 64;
 
 /// Stable screaming-snake-case error codes exposed on `DbError.code`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,6 +89,8 @@ struct DbOpError {
     code: DbErrorCode,
     message: &'static str,
     database_kind: Option<&'static str>,
+    reason: Option<&'static str>,
+    constraint_kind: Option<&'static str>,
 }
 
 impl DbOpError {
@@ -74,6 +99,8 @@ impl DbOpError {
             code,
             message,
             database_kind: None,
+            reason: None,
+            constraint_kind: None,
         }
     }
 
@@ -109,6 +136,58 @@ const fn provider_kind_str(kind: ProviderErrorKind) -> &'static str {
     }
 }
 
+const fn reason_str(reason: InvalidArgumentReason) -> &'static str {
+    match reason {
+        InvalidArgumentReason::ParameterTypeMismatch => "ParameterTypeMismatch",
+        InvalidArgumentReason::NonFiniteFloat => "NonFiniteFloat",
+        InvalidArgumentReason::ZeroFetchRowLimit => "ZeroFetchRowLimit",
+        InvalidArgumentReason::ZeroByteLimit => "ZeroByteLimit",
+        InvalidArgumentReason::ZeroSetLimit => "ZeroSetLimit",
+        InvalidArgumentReason::InvalidIdentifier => "InvalidIdentifier",
+        InvalidArgumentReason::InvalidFunctionName => "InvalidFunctionName",
+        InvalidArgumentReason::InsertArityMismatch => "InsertArityMismatch",
+        InvalidArgumentReason::MissingWhereClause => "MissingWhereClause",
+        InvalidArgumentReason::TooManyParameters => "TooManyParameters",
+        InvalidArgumentReason::RawPlaceholderMismatch => "RawPlaceholderMismatch",
+        InvalidArgumentReason::ExpressionTooDeep => "ExpressionTooDeep",
+        InvalidArgumentReason::EmptyProjection => "EmptyProjection",
+        InvalidArgumentReason::EmptyListParameter => "EmptyListParameter",
+    }
+}
+
+const fn constraint_kind_str(kind: ConstraintKind) -> &'static str {
+    match kind {
+        ConstraintKind::Unique => "Unique",
+        ConstraintKind::ForeignKey => "ForeignKey",
+        ConstraintKind::NotNull => "NotNull",
+        ConstraintKind::Check => "Check",
+    }
+}
+
+const fn provider_dialect_str(dialect: ProviderDialect) -> &'static str {
+    match dialect {
+        ProviderDialect::Sqlite | ProviderDialect::LibSql | ProviderDialect::D1 => "sqlite",
+        ProviderDialect::Postgres => "postgres",
+        ProviderDialect::MySql => "mysql",
+        ProviderDialect::MariaDb => "mariadb",
+        ProviderDialect::Mssql => "mssql",
+        ProviderDialect::ClickHouse => "clickhouse",
+    }
+}
+
+fn provider_dialect_from_str(name: &str) -> Result<ProviderDialect, DbOpError> {
+    match name {
+        "sqlite" => Ok(ProviderDialect::Sqlite),
+        "postgres" => Ok(ProviderDialect::Postgres),
+        "mysql" => Ok(ProviderDialect::MySql),
+        "mariadb" => Ok(ProviderDialect::MariaDb),
+        "mssql" => Ok(ProviderDialect::Mssql),
+        _ => Err(DbOpError::invalid_param(
+            "dialect must be sqlite, postgres, mysql, mariadb, or mssql",
+        )),
+    }
+}
+
 impl From<DbError> for DbOpError {
     fn from(error: DbError) -> Self {
         let code = match error.kind() {
@@ -123,6 +202,8 @@ impl From<DbError> for DbOpError {
             code,
             message: error.detail(),
             database_kind: error.database_kind().map(provider_kind_str),
+            reason: error.reason().map(reason_str),
+            constraint_kind: error.constraint_kind().map(constraint_kind_str),
         }
     }
 }
@@ -143,17 +224,69 @@ enum TxCommand {
     Execute {
         sql: String,
         params: Params,
+        timeout: Option<Duration>,
         reply: oneshot::Sender<Result<u64, DbError>>,
     },
     Query {
         sql: String,
         params: Params,
+        limit: RowLimit,
+        timeout: Option<Duration>,
         reply: oneshot::Sender<Result<Vec<Row>, DbError>>,
     },
     QueryOne {
         sql: String,
         params: Params,
+        limit: RowLimit,
+        timeout: Option<Duration>,
         reply: oneshot::Sender<Result<Option<Row>, DbError>>,
+    },
+    AstExecute {
+        query: ParsedJsQuery,
+        timeout: Option<Duration>,
+        reply: oneshot::Sender<Result<u64, DbOpError>>,
+    },
+    AstAll {
+        query: ParsedJsQuery,
+        limit: RowLimit,
+        timeout: Option<Duration>,
+        reply: oneshot::Sender<Result<Vec<Row>, DbOpError>>,
+    },
+    AstFirst {
+        query: ParsedJsQuery,
+        limit: RowLimit,
+        timeout: Option<Duration>,
+        reply: oneshot::Sender<Result<Option<Row>, DbOpError>>,
+    },
+    AstStrictOne {
+        query: ParsedJsQuery,
+        limit: RowLimit,
+        timeout: Option<Duration>,
+        reply: oneshot::Sender<Result<Row, DbOpError>>,
+    },
+    AstOneCardinality {
+        query: ParsedJsQuery,
+        limit: RowLimit,
+        timeout: Option<Duration>,
+        reply: oneshot::Sender<Result<Option<Row>, DbOpError>>,
+    },
+    AstExists {
+        query: ParsedJsQuery,
+        limit: RowLimit,
+        timeout: Option<Duration>,
+        reply: oneshot::Sender<Result<bool, DbOpError>>,
+    },
+    SavepointEnter {
+        name: String,
+        reply: oneshot::Sender<Result<(), DbOpError>>,
+    },
+    SavepointRelease {
+        name: String,
+        reply: oneshot::Sender<Result<(), DbOpError>>,
+    },
+    SavepointRollback {
+        name: String,
+        reply: oneshot::Sender<Result<(), DbOpError>>,
     },
     Commit {
         reply: oneshot::Sender<Result<(), DbError>>,
@@ -213,13 +346,66 @@ impl<'a> FromV8<'a> for DbParamsInput {
     }
 }
 
-/// Async op result converted back to a null-prototype V8 object via [`ToV8`].
+/// AST decoded synchronously from V8 before an async op awaits.
+struct DbAstInput(Result<ParsedJsAst, DbOpError>);
+
+impl<'a> FromV8<'a> for DbAstInput {
+    type Error = JsErrorBox;
+
+    fn from_v8<'i>(
+        scope: &mut v8::PinScope<'a, 'i>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(decode_ast(scope, value)))
+    }
+}
+
+/// Flat parameter array decoded synchronously from V8 before an async op awaits.
+struct DbValueListInput(Result<Vec<Value>, DbOpError>);
+
+impl<'a> FromV8<'a> for DbValueListInput {
+    type Error = JsErrorBox;
+
+    fn from_v8<'i>(
+        scope: &mut v8::PinScope<'a, 'i>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(decode_value_list(scope, value)))
+    }
+}
+
+/// Per-query execution options parsed synchronously from V8 before an async op awaits.
+struct DbQueryOptionsInput(Result<(RowLimit, Option<Duration>), DbOpError>);
+
+impl<'a> FromV8<'a> for DbQueryOptionsInput {
+    type Error = JsErrorBox;
+
+    fn from_v8<'i>(
+        scope: &mut v8::PinScope<'a, 'i>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(parse_query_options(scope, value)))
+    }
+}
+
+/// Op result converted back to a null-prototype V8 object via [`ToV8`].
 enum DbOpOutcome {
-    Id(ResourceId),
+    Handle {
+        id: ResourceId,
+        dialect: &'static str,
+    },
     Unit,
-    Execute { rows_affected: u64 },
+    Bool(bool),
+    Execute {
+        rows_affected: u64,
+    },
     Rows(Vec<Row>),
     Row(Option<Row>),
+    RequiredRow(Row),
+    Rendered {
+        sql: String,
+        params: Vec<Value>,
+    },
     Err(DbOpError),
 }
 
@@ -232,7 +418,7 @@ impl<'a> ToV8<'a> for DbOpOutcome {
     ) -> Result<v8::Local<'a, v8::Value>, Self::Error> {
         let object = response(scope);
         match self {
-            Self::Id(id) => {
+            Self::Handle { id, dialect } => {
                 set(scope, object, "ok", v8::Boolean::new(scope, true).into());
                 set(
                     scope,
@@ -240,9 +426,14 @@ impl<'a> ToV8<'a> for DbOpOutcome {
                     "id",
                     v8::Number::new(scope, f64::from(id)).into(),
                 );
+                set_string(scope, object, "dialect", dialect);
             }
             Self::Unit => {
                 set(scope, object, "ok", v8::Boolean::new(scope, true).into());
+            }
+            Self::Bool(b) => {
+                set(scope, object, "ok", v8::Boolean::new(scope, true).into());
+                set(scope, object, "value", v8::Boolean::new(scope, b).into());
             }
             Self::Execute { rows_affected } => {
                 let value = u64_to_v8(scope, rows_affected);
@@ -271,7 +462,7 @@ impl<'a> ToV8<'a> for DbOpOutcome {
                 set(scope, object, "ok", v8::Boolean::new(scope, true).into());
                 set(scope, object, "value", array.into());
             }
-            Self::Row(Some(row)) => {
+            Self::Row(Some(row)) | Self::RequiredRow(row) => {
                 let Some(js_row) = row_to_v8(scope, &row) else {
                     set_failure(
                         scope,
@@ -289,6 +480,37 @@ impl<'a> ToV8<'a> for DbOpOutcome {
             Self::Row(None) => {
                 set(scope, object, "ok", v8::Boolean::new(scope, true).into());
                 set(scope, object, "value", v8::null(scope).into());
+            }
+            Self::Rendered { sql, params } => {
+                let Some(sql_v8) = v8::String::new(scope, &sql) else {
+                    set_failure(
+                        scope,
+                        object,
+                        DbOpError::new(DbErrorCode::Sql, "rendered SQL could not be allocated"),
+                    );
+                    return Ok(object.into());
+                };
+                let mut js_params = Vec::with_capacity(params.len());
+                for param in &params {
+                    let Some(v) = value_to_v8(scope, param) else {
+                        set_failure(
+                            scope,
+                            object,
+                            DbOpError::new(
+                                DbErrorCode::Database,
+                                "rendered parameter value could not be converted to JS",
+                            ),
+                        );
+                        return Ok(object.into());
+                    };
+                    js_params.push(v);
+                }
+                let params_arr = v8::Array::new_with_elements(scope, &js_params);
+                let rendered_obj = v8::Object::new(scope);
+                set(scope, rendered_obj, "sql", sql_v8.into());
+                set(scope, rendered_obj, "params", params_arr.into());
+                set(scope, object, "ok", v8::Boolean::new(scope, true).into());
+                set(scope, object, "value", rendered_obj.into());
             }
             Self::Err(error) => {
                 set_failure(scope, object, error);
@@ -338,6 +560,12 @@ fn set_failure<'s>(
     set_string(scope, object, "message", error.message);
     if let Some(kind) = error.database_kind {
         set_string(scope, object, "databaseKind", kind);
+    }
+    if let Some(reason) = error.reason {
+        set_string(scope, object, "reason", reason);
+    }
+    if let Some(constraint_kind) = error.constraint_kind {
+        set_string(scope, object, "constraintKind", constraint_kind);
     }
 }
 
@@ -407,15 +635,304 @@ fn read_uint8_array(
     Ok(bytes)
 }
 
-fn js_value_to_param<'s>(
+fn parse_typed_param<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+) -> Result<Value, DbOpError> {
+    let Some(keys) = object.get_own_property_names(
+        scope,
+        v8::GetPropertyNamesArgs {
+            mode: v8::KeyCollectionMode::OwnOnly,
+            property_filter: v8::PropertyFilter::ONLY_ENUMERABLE | v8::PropertyFilter::SKIP_SYMBOLS,
+            index_filter: v8::IndexFilter::IncludeIndices,
+            key_conversion: v8::KeyConversionMode::ConvertToString,
+        },
+    ) else {
+        return Err(DbOpError::invalid_param(
+            "failed to inspect typed parameter keys",
+        ));
+    };
+    let len = keys.length();
+    if len > 4 {
+        return Err(DbOpError::invalid_param(
+            "typed parameter contains unexpected properties",
+        ));
+    }
+    let mut kind_ok = false;
+    let mut type_str: Option<String> = None;
+    let mut inner_val: Option<v8::Local<'s, v8::Value>> = None;
+
+    for idx in 0..len {
+        let Some(k_val) = keys.get_index(scope, idx) else {
+            return Err(DbOpError::invalid_param("failed to read typed param key"));
+        };
+        let Ok(k_str) = v8::Local::<v8::String>::try_from(k_val) else {
+            return Err(DbOpError::invalid_param("typed param key must be a string"));
+        };
+        let name = copy_v8_string(
+            scope,
+            k_str,
+            DbErrorCode::InvalidParam,
+            "typed param key must be valid UTF-8",
+        )?;
+        let prop = descriptor_data_value(scope, object, k_str.into())?;
+        match name.as_str() {
+            "__vaelDbKind" => {
+                let Ok(s) = v8::Local::<v8::String>::try_from(prop) else {
+                    return Err(DbOpError::invalid_param("invalid typed parameter marker"));
+                };
+                let marker = copy_v8_string(
+                    scope,
+                    s,
+                    DbErrorCode::InvalidParam,
+                    "invalid typed parameter marker",
+                )?;
+                if marker != "typed_param" {
+                    return Err(DbOpError::invalid_param("invalid typed parameter marker"));
+                }
+                kind_ok = true;
+            }
+            "type" => {
+                let Ok(s) = v8::Local::<v8::String>::try_from(prop) else {
+                    return Err(DbOpError::invalid_param(
+                        "typed parameter type must be string",
+                    ));
+                };
+                type_str = Some(copy_v8_string(
+                    scope,
+                    s,
+                    DbErrorCode::InvalidParam,
+                    "typed parameter type must be valid UTF-8",
+                )?);
+            }
+            "value" => {
+                inner_val = Some(prop);
+            }
+            _ => {
+                return Err(DbOpError::invalid_param(
+                    "typed parameter contains an unknown property",
+                ));
+            }
+        }
+    }
+
+    if !kind_ok {
+        return Err(DbOpError::invalid_param(
+            "parameter values must be null, boolean, finite number, i64 bigint, string, Uint8Array, or typed parameter",
+        ));
+    }
+    let ty = type_str.ok_or_else(|| DbOpError::invalid_param("typed parameter requires type"))?;
+    let val =
+        inner_val.ok_or_else(|| DbOpError::invalid_param("typed parameter requires value"))?;
+
+    match ty.as_str() {
+        "uuid" => {
+            if val.is_null() {
+                return Ok(Value::Null(DbType::Uuid));
+            }
+            if val.is_string() {
+                let s = v8::Local::<v8::String>::try_from(val)
+                    .map_err(|_| DbOpError::invalid_param("invalid uuid parameter"))?;
+                let text = copy_v8_string(
+                    scope,
+                    s,
+                    DbErrorCode::InvalidParam,
+                    "uuid parameter must be valid UTF-8",
+                )?;
+                let bytes = wire::parse_uuid_str(&text)
+                    .ok_or_else(|| DbOpError::invalid_param("invalid UUID format"))?;
+                return Ok(Value::Uuid(bytes));
+            }
+            if val.is_uint8_array() {
+                let bytes = read_uint8_array(scope, val)?;
+                let arr: [u8; 16] = bytes
+                    .try_into()
+                    .map_err(|_| DbOpError::invalid_param("UUID Uint8Array must be 16 bytes"))?;
+                return Ok(Value::Uuid(arr));
+            }
+            Err(DbOpError::invalid_param(
+                "uuid parameter must be null, string, or 16-byte Uint8Array",
+            ))
+        }
+        "date" => {
+            if val.is_null() {
+                return Ok(Value::Null(DbType::Date));
+            }
+            if val.is_string() {
+                let s = v8::Local::<v8::String>::try_from(val)
+                    .map_err(|_| DbOpError::invalid_param("invalid date parameter"))?;
+                let text = copy_v8_string(
+                    scope,
+                    s,
+                    DbErrorCode::InvalidParam,
+                    "date parameter must be valid UTF-8",
+                )?;
+                let days = wire::parse_iso_date(&text)
+                    .ok_or_else(|| DbOpError::invalid_param("invalid ISO-8601 date"))?;
+                return Ok(Value::Date(days));
+            }
+            if val.is_date() {
+                let date = v8::Local::<v8::Date>::try_from(val)
+                    .map_err(|_| DbOpError::invalid_param("invalid Date parameter"))?;
+                let ms = date.value_of();
+                if !ms.is_finite() || !(-8.64e15..=8.64e15).contains(&ms) {
+                    return Err(DbOpError::invalid_param("invalid Date value"));
+                }
+                let days_i64 = (ms.floor() as i64).div_euclid(86_400_000);
+                let days = i32::try_from(days_i64)
+                    .ok()
+                    .filter(|d| wire::is_valid_unix_days(*d))
+                    .ok_or_else(|| DbOpError::invalid_param("date is outside valid range"))?;
+                return Ok(Value::Date(days));
+            }
+            Err(DbOpError::invalid_param(
+                "date parameter must be null, YYYY-MM-DD string, or Date",
+            ))
+        }
+        "timestamp" | "timestampTz" => {
+            let is_tz = ty == "timestampTz";
+            if val.is_null() {
+                return Ok(Value::Null(if is_tz {
+                    DbType::TimestampTz
+                } else {
+                    DbType::Timestamp
+                }));
+            }
+            let micros = if val.is_string() {
+                let s = v8::Local::<v8::String>::try_from(val)
+                    .map_err(|_| DbOpError::invalid_param("invalid timestamp parameter"))?;
+                let text = copy_v8_string(
+                    scope,
+                    s,
+                    DbErrorCode::InvalidParam,
+                    "timestamp parameter must be valid UTF-8",
+                )?;
+                if is_tz {
+                    wire::parse_iso_timestamptz(&text)
+                } else {
+                    wire::parse_iso_timestamp(&text)
+                }
+                .ok_or_else(|| DbOpError::invalid_param("invalid ISO-8601 timestamp"))?
+            } else if val.is_big_int() {
+                let bigint = v8::Local::<v8::BigInt>::try_from(val)
+                    .map_err(|_| DbOpError::invalid_param("invalid bigint timestamp"))?;
+                let (m, lossless) = bigint.i64_value();
+                if !lossless || !wire::is_valid_unix_micros(m) {
+                    return Err(DbOpError::invalid_param(
+                        "timestamp microseconds outside valid range",
+                    ));
+                }
+                m
+            } else if val.is_date() {
+                let date = v8::Local::<v8::Date>::try_from(val)
+                    .map_err(|_| DbOpError::invalid_param("invalid Date timestamp"))?;
+                let ms = date.value_of();
+                if !ms.is_finite() || !(-8.64e15..=8.64e15).contains(&ms) {
+                    return Err(DbOpError::invalid_param("invalid Date timestamp"));
+                }
+                (ms.trunc() as i64)
+                    .checked_mul(1_000)
+                    .filter(|m| wire::is_valid_unix_micros(*m))
+                    .ok_or_else(|| DbOpError::invalid_param("timestamp outside valid range"))?
+            } else {
+                return Err(DbOpError::invalid_param(
+                    "timestamp parameter must be null, ISO-8601 string, Date, or bigint microseconds",
+                ));
+            };
+            Ok(if is_tz {
+                Value::TimestampTz(micros)
+            } else {
+                Value::Timestamp(micros)
+            })
+        }
+        "decimal" => {
+            if val.is_null() {
+                return Ok(Value::Null(DbType::Decimal));
+            }
+            let text = if val.is_string() {
+                let s = v8::Local::<v8::String>::try_from(val)
+                    .map_err(|_| DbOpError::invalid_param("invalid decimal parameter"))?;
+                copy_v8_string(
+                    scope,
+                    s,
+                    DbErrorCode::InvalidParam,
+                    "decimal parameter must be valid UTF-8",
+                )?
+            } else if val.is_number() {
+                let n = val
+                    .number_value(scope)
+                    .ok_or_else(|| DbOpError::invalid_param("invalid decimal number"))?;
+                if !n.is_finite() {
+                    return Err(DbOpError::invalid_param("decimal number must be finite"));
+                }
+                if n == 0.0 {
+                    "0".to_owned()
+                } else if n.fract() == 0.0
+                    && (-MAX_SAFE_INTEGER_F64..=MAX_SAFE_INTEGER_F64).contains(&n)
+                {
+                    (n as i64).to_string()
+                } else {
+                    n.to_string()
+                }
+            } else if val.is_big_int() {
+                let bigint = v8::Local::<v8::BigInt>::try_from(val)
+                    .map_err(|_| DbOpError::invalid_param("invalid bigint decimal"))?;
+                let Some(s) = bigint.to_string(scope) else {
+                    return Err(DbOpError::invalid_param(
+                        "decimal bigint could not be formatted",
+                    ));
+                };
+                copy_v8_string(
+                    scope,
+                    s,
+                    DbErrorCode::InvalidParam,
+                    "decimal bigint must be valid UTF-8",
+                )?
+            } else {
+                return Err(DbOpError::invalid_param(
+                    "decimal parameter must be null, string, finite number, or bigint",
+                ));
+            };
+            if !wire::validate_decimal_str(&text) {
+                return Err(DbOpError::invalid_param("invalid base-10 decimal syntax"));
+            }
+            Ok(Value::Decimal(text))
+        }
+        "json" => {
+            if val.is_null() {
+                return Ok(Value::Null(DbType::Json));
+            }
+            if val.is_string() {
+                let s = v8::Local::<v8::String>::try_from(val)
+                    .map_err(|_| DbOpError::invalid_param("invalid json parameter"))?;
+                let text = copy_v8_string(
+                    scope,
+                    s,
+                    DbErrorCode::InvalidParam,
+                    "json parameter must be valid UTF-8",
+                )?;
+                if !wire::validate_json_str(&text) {
+                    return Err(DbOpError::invalid_param("invalid RFC 8259 JSON payload"));
+                }
+                return Ok(Value::Json(text));
+            }
+            Err(DbOpError::invalid_param(
+                "json parameter payload must be valid JSON string or null",
+            ))
+        }
+        _ => Err(DbOpError::invalid_param("unknown typed parameter kind")),
+    }
+}
+
+fn js_value_to_value<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
-) -> Result<Param, DbOpError> {
+) -> Result<Value, DbOpError> {
     if value.is_null() {
-        return Ok(Param::Null);
+        return Ok(Value::Null(DbType::Untyped));
     }
     if value.is_boolean() {
-        return Ok(Param::Bool(value.boolean_value(scope)));
+        return Ok(Value::Bool(value.boolean_value(scope)));
     }
     if value.is_number() {
         let number = value
@@ -428,9 +945,9 @@ fn js_value_to_param<'s>(
         }
         if number.fract() == 0.0 && (-MAX_SAFE_INTEGER_F64..=MAX_SAFE_INTEGER_F64).contains(&number)
         {
-            return Ok(Param::I64(number as i64));
+            return Ok(Value::I64(number as i64));
         }
-        return Ok(Param::F64(number));
+        return Ok(Value::F64(number));
     }
     if value.is_big_int() {
         let bigint = v8::Local::<v8::BigInt>::try_from(value)
@@ -441,7 +958,7 @@ fn js_value_to_param<'s>(
                 "bigint parameter is outside the signed 64-bit integer range",
             ));
         }
-        return Ok(Param::I64(n));
+        return Ok(Value::I64(n));
     }
     if value.is_string() {
         let string = v8::Local::<v8::String>::try_from(value)
@@ -452,14 +969,28 @@ fn js_value_to_param<'s>(
             DbErrorCode::InvalidParam,
             "string parameter must be valid UTF-8",
         )?;
-        return Ok(Param::Text(text));
+        return Ok(Value::Text(text));
     }
     if value.is_uint8_array() {
-        return Ok(Param::Bytes(read_uint8_array(scope, value)?));
+        return Ok(Value::Bytes(read_uint8_array(scope, value)?));
+    }
+    if value.is_object() && !value.is_proxy() {
+        let object = v8::Local::<v8::Object>::try_from(value)
+            .map_err(|_| DbOpError::invalid_param("invalid parameter object"))?;
+        if is_plain_object(scope, object, value) {
+            return parse_typed_param(scope, object);
+        }
     }
     Err(DbOpError::invalid_param(
         "parameter values must be null, boolean, finite number, i64 bigint, string, or Uint8Array",
     ))
+}
+
+fn js_value_to_param<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<Param, DbOpError> {
+    Ok(Param::from_value(js_value_to_value(scope, value)?))
 }
 
 fn is_plain_object<'s>(
@@ -641,6 +1172,128 @@ fn parse_params<'s>(
     ))
 }
 
+fn read_bounded_option_u64(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+    min: u64,
+    max: u64,
+    err_msg: &'static str,
+) -> Result<u64, DbOpError> {
+    if !value.is_number() {
+        return Err(DbOpError::invalid_param(err_msg));
+    }
+    let Some(num) = value.number_value(scope) else {
+        return Err(DbOpError::invalid_param(err_msg));
+    };
+    if !num.is_finite() || num.fract() != 0.0 || !(0.0..=MAX_SAFE_INTEGER_F64).contains(&num) {
+        return Err(DbOpError::invalid_param(err_msg));
+    }
+    let int_val = num as u64;
+    if int_val < min || int_val > max {
+        return Err(DbOpError::invalid_param(err_msg));
+    }
+    Ok(int_val)
+}
+
+fn parse_query_options<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<(RowLimit, Option<Duration>), DbOpError> {
+    if value.is_undefined() || value.is_null() {
+        return Ok((RowLimit::default(), None));
+    }
+    if value.is_proxy() || !value.is_object() {
+        return Err(DbOpError::invalid_param(
+            "query options must be a plain object",
+        ));
+    }
+    let object = v8::Local::<v8::Object>::try_from(value)
+        .map_err(|_| DbOpError::invalid_param("query options must be a plain object"))?;
+    if !is_plain_object(scope, object, value) {
+        return Err(DbOpError::invalid_param(
+            "query options must be a plain object",
+        ));
+    }
+    let Some(keys) = object.get_own_property_names(
+        scope,
+        v8::GetPropertyNamesArgs {
+            mode: v8::KeyCollectionMode::OwnOnly,
+            property_filter: v8::PropertyFilter::ONLY_ENUMERABLE | v8::PropertyFilter::SKIP_SYMBOLS,
+            index_filter: v8::IndexFilter::IncludeIndices,
+            key_conversion: v8::KeyConversionMode::ConvertToString,
+        },
+    ) else {
+        return Err(DbOpError::invalid_param(
+            "failed to enumerate query option keys",
+        ));
+    };
+
+    let mut limit = RowLimit::default();
+    let mut timeout: Option<Duration> = None;
+
+    for idx in 0..keys.length() {
+        let Some(k_val) = keys.get_index(scope, idx) else {
+            return Err(DbOpError::invalid_param("failed to read query option key"));
+        };
+        let Ok(k_str) = v8::Local::<v8::String>::try_from(k_val) else {
+            return Err(DbOpError::invalid_param("query option key must be string"));
+        };
+        let name = copy_v8_string(
+            scope,
+            k_str,
+            DbErrorCode::InvalidParam,
+            "query option key must be valid UTF-8",
+        )?;
+        let prop = descriptor_data_value(scope, object, k_str.into())?;
+        if prop.is_undefined() {
+            continue;
+        }
+        match name.as_str() {
+            "maxRows" => {
+                let rows = read_bounded_option_u64(
+                    scope,
+                    prop,
+                    1,
+                    MAX_QUERY_ROWS as u64,
+                    "options.maxRows must be an integer between 1 and 100000",
+                )?;
+                limit = limit
+                    .with_rows(rows as usize)
+                    .map_err(|e| DbOpError::from(DbError::from(e)))?;
+            }
+            "maxBytes" => {
+                let bytes = read_bounded_option_u64(
+                    scope,
+                    prop,
+                    1,
+                    MAX_QUERY_BYTES as u64,
+                    "options.maxBytes must be an integer between 1 and 33554432",
+                )?;
+                limit = limit
+                    .with_bytes(bytes as usize)
+                    .map_err(|e| DbOpError::from(DbError::from(e)))?;
+            }
+            "timeoutMs" => {
+                let ms = read_bounded_option_u64(
+                    scope,
+                    prop,
+                    1,
+                    MAX_QUERY_TIMEOUT_MS,
+                    "options.timeoutMs must be an integer between 1 and 300000",
+                )?;
+                timeout = Some(Duration::from_millis(ms));
+            }
+            _ => {
+                return Err(DbOpError::invalid_param(
+                    "query options contain an unknown field",
+                ));
+            }
+        }
+    }
+
+    Ok((limit, timeout))
+}
+
 fn u64_to_v8<'s>(scope: &mut v8::PinScope<'s, '_>, value: u64) -> v8::Local<'s, v8::Value> {
     if value <= MAX_SAFE_INTEGER_I64 as u64 {
         v8::Number::new(scope, value as f64).into()
@@ -720,20 +1373,70 @@ fn row_to_v8<'s>(scope: &mut v8::PinScope<'s, '_>, row: &Row) -> Option<v8::Loca
     Some(object)
 }
 
-/// Normalizes SQLite `:memory:` config without an explicit `max_connections` to
-/// `max_connections: 1` so pool queries and transactions share one in-memory DB.
-fn normalize_config_json(raw: &str) -> String {
+/// Normalizes SQLite `:memory:` config (`max_connections: 1`) and translates
+/// JS camelCase `tlsMode` / `caFile` fields into `vaeljs-dbapi` snake_case.
+fn normalize_config_json(raw: &str) -> Result<String, DbOpError> {
     let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str::<serde_json::Value>(raw)
     else {
-        return raw.to_owned();
+        return Ok(raw.to_owned());
     };
-    let is_sqlite_memory = map.get("driver").and_then(serde_json::Value::as_str) == Some("sqlite")
-        && map.get("database").and_then(serde_json::Value::as_str) == Some(":memory:");
-    if is_sqlite_memory && !map.contains_key("max_connections") {
+    let driver = map
+        .get("driver")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+
+    if driver.as_deref() == Some("sqlite")
+        && map.get("database").and_then(serde_json::Value::as_str) == Some(":memory:")
+        && !map.contains_key("max_connections")
+    {
         map.insert("max_connections".to_owned(), serde_json::json!(1));
-        return serde_json::Value::Object(map).to_string();
     }
-    raw.to_owned()
+
+    if matches!(
+        driver.as_deref(),
+        Some("postgres" | "mysql" | "mariadb" | "mssql")
+    ) {
+        if let Some(tls_mode_val) = map.remove("tlsMode") {
+            if map.contains_key("tls_mode") {
+                return Err(DbOpError::new(
+                    DbErrorCode::Config,
+                    "tlsMode and tls_mode conflict",
+                ));
+            }
+            let Some(mode_str) = tls_mode_val.as_str() else {
+                return Err(DbOpError::new(
+                    DbErrorCode::Config,
+                    "tlsMode must be a string",
+                ));
+            };
+            let normalized = match mode_str {
+                "verifyFull" => "verify_full",
+                "insecure" => "insecure",
+                "plaintext" => "plaintext",
+                _ => {
+                    return Err(DbOpError::new(
+                        DbErrorCode::Config,
+                        "tlsMode must be verifyFull, insecure, or plaintext",
+                    ));
+                }
+            };
+            map.insert(
+                "tls_mode".to_owned(),
+                serde_json::Value::String(normalized.to_owned()),
+            );
+        }
+        if let Some(ca_file_val) = map.remove("caFile") {
+            if map.contains_key("ca_file") {
+                return Err(DbOpError::new(
+                    DbErrorCode::Config,
+                    "caFile and ca_file conflict",
+                ));
+            }
+            map.insert("ca_file".to_owned(), ca_file_val);
+        }
+    }
+
+    Ok(serde_json::Value::Object(map).to_string())
 }
 
 fn get_db(state: &Rc<RefCell<OpState>>, rid: ResourceId) -> Result<Arc<Db>, DbOpError> {
@@ -764,6 +1467,16 @@ fn unpack_sql_and_params(
     Ok((sql, params))
 }
 
+fn unpack_query_input(
+    ast: DbAstInput,
+    params: DbValueListInput,
+) -> Result<ParsedJsQuery, DbOpError> {
+    Ok(ParsedJsQuery {
+        ast: ast.0?,
+        params: params.0?,
+    })
+}
+
 async fn send_tx_request<T>(
     sender: mpsc::Sender<TxCommand>,
     make_command: impl FnOnce(oneshot::Sender<Result<T, DbError>>) -> TxCommand,
@@ -775,6 +1488,20 @@ async fn send_tx_request<T>(
     match reply_rx.await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => Err(error.into()),
+        Err(_) => Err(DbOpError::closed()),
+    }
+}
+
+async fn send_tx_op_request<T>(
+    sender: mpsc::Sender<TxCommand>,
+    make_command: impl FnOnce(oneshot::Sender<Result<T, DbOpError>>) -> TxCommand,
+) -> Result<T, DbOpError> {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if sender.send(make_command(reply_tx)).await.is_err() {
+        return Err(DbOpError::closed());
+    }
+    match reply_rx.await {
+        Ok(res) => res,
         Err(_) => Err(DbOpError::closed()),
     }
 }
@@ -798,7 +1525,10 @@ async fn op_vael_db_open(
         return DbOpOutcome::Err(err);
     }
     let json = match config_json.0 {
-        Ok(json) => normalize_config_json(&json),
+        Ok(json) => match normalize_config_json(&json) {
+            Ok(normalized) => normalized,
+            Err(err) => return DbOpOutcome::Err(err),
+        },
         Err(mut err) => {
             err.code = DbErrorCode::Config;
             err.message = "configuration must be valid UTF-8";
@@ -807,11 +1537,12 @@ async fn op_vael_db_open(
     };
     match Db::open_json(&json).await {
         Ok(db) => {
+            let dialect = provider_dialect_str(db.provider_dialect());
             let rid = state
                 .borrow_mut()
                 .resource_table
                 .add(DbHandleResource { db: Arc::new(db) });
-            DbOpOutcome::Id(rid)
+            DbOpOutcome::Handle { id: rid, dialect }
         }
         Err(error) => DbOpOutcome::Err(error.into()),
     }
@@ -847,11 +1578,12 @@ async fn op_vael_db_open_sqlite(
     };
     match Db::open_json(&json.to_string()).await {
         Ok(db) => {
+            let dialect = provider_dialect_str(db.provider_dialect());
             let rid = state
                 .borrow_mut()
                 .resource_table
                 .add(DbHandleResource { db: Arc::new(db) });
-            DbOpOutcome::Id(rid)
+            DbOpOutcome::Handle { id: rid, dialect }
         }
         Err(error) => DbOpOutcome::Err(error.into()),
     }
@@ -863,6 +1595,7 @@ async fn op_vael_db_execute(
     #[smi] rid: ResourceId,
     #[scoped] sql: DbTextInput,
     #[scoped] params: DbParamsInput,
+    #[scoped] options: DbQueryOptionsInput,
 ) -> DbOpOutcome {
     if let Err(err) = ensure_tokio_runtime() {
         return DbOpOutcome::Err(err);
@@ -871,11 +1604,15 @@ async fn op_vael_db_execute(
         Ok(parts) => parts,
         Err(err) => return DbOpOutcome::Err(err),
     };
+    let (_limit, timeout) = match options.0 {
+        Ok(opts) => opts,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
     let db = match get_db(&state, rid) {
         Ok(db) => db,
         Err(err) => return DbOpOutcome::Err(err),
     };
-    match db.execute(&sql, &params).await {
+    match db.execute_with_timeout(&sql, &params, timeout).await {
         Ok(rows_affected) => DbOpOutcome::Execute { rows_affected },
         Err(error) => DbOpOutcome::Err(error.into()),
     }
@@ -887,6 +1624,7 @@ async fn op_vael_db_query(
     #[smi] rid: ResourceId,
     #[scoped] sql: DbTextInput,
     #[scoped] params: DbParamsInput,
+    #[scoped] options: DbQueryOptionsInput,
 ) -> DbOpOutcome {
     if let Err(err) = ensure_tokio_runtime() {
         return DbOpOutcome::Err(err);
@@ -895,11 +1633,15 @@ async fn op_vael_db_query(
         Ok(parts) => parts,
         Err(err) => return DbOpOutcome::Err(err),
     };
+    let (limit, timeout) = match options.0 {
+        Ok(opts) => opts,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
     let db = match get_db(&state, rid) {
         Ok(db) => db,
         Err(err) => return DbOpOutcome::Err(err),
     };
-    match db.query(&sql, &params).await {
+    match db.query_with_options(&sql, &params, limit, timeout).await {
         Ok(rows) => DbOpOutcome::Rows(rows),
         Err(error) => DbOpOutcome::Err(error.into()),
     }
@@ -911,6 +1653,7 @@ async fn op_vael_db_query_one(
     #[smi] rid: ResourceId,
     #[scoped] sql: DbTextInput,
     #[scoped] params: DbParamsInput,
+    #[scoped] options: DbQueryOptionsInput,
 ) -> DbOpOutcome {
     if let Err(err) = ensure_tokio_runtime() {
         return DbOpOutcome::Err(err);
@@ -919,20 +1662,257 @@ async fn op_vael_db_query_one(
         Ok(parts) => parts,
         Err(err) => return DbOpOutcome::Err(err),
     };
+    let (limit, timeout) = match options.0 {
+        Ok(opts) => opts,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
     let db = match get_db(&state, rid) {
         Ok(db) => db,
         Err(err) => return DbOpOutcome::Err(err),
     };
-    match db.query_one(&sql, &params).await {
+    match db
+        .query_one_with_options(&sql, &params, limit, timeout)
+        .await
+    {
         Ok(row) => DbOpOutcome::Row(row),
         Err(error) => DbOpOutcome::Err(error.into()),
     }
+}
+
+#[op2(fast)]
+fn op_vael_db_is_proxy(value: v8::Local<'_, v8::Value>) -> bool {
+    value.is_proxy()
 }
 
 #[op2]
 fn op_vael_db_close(state: &mut OpState, #[smi] rid: ResourceId) -> DbOpOutcome {
     let _ = state.resource_table.take::<DbHandleResource>(rid);
     DbOpOutcome::Unit
+}
+
+async fn run_tx_task(
+    mut tx: vaeljs_dbapi::Transaction<'_>,
+    mut receiver: mpsc::Receiver<TxCommand>,
+) {
+    let mut savepoint_stack: Vec<String> = Vec::new();
+    while let Some(command) = receiver.recv().await {
+        match command {
+            TxCommand::Execute {
+                sql,
+                params,
+                timeout,
+                reply,
+            } => {
+                let _ = reply.send(tx.execute_with_timeout(&sql, &params, timeout).await);
+            }
+            TxCommand::Query {
+                sql,
+                params,
+                limit,
+                timeout,
+                reply,
+            } => {
+                let _ = reply.send(tx.query_with_options(&sql, &params, limit, timeout).await);
+            }
+            TxCommand::QueryOne {
+                sql,
+                params,
+                limit,
+                timeout,
+                reply,
+            } => {
+                let _ = reply.send(
+                    tx.query_one_with_options(&sql, &params, limit, timeout)
+                        .await,
+                );
+            }
+            TxCommand::AstExecute {
+                query,
+                timeout,
+                reply,
+            } => {
+                let outcome = match query.compile(tx.provider_dialect()) {
+                    Ok(CompiledJsQuery::SqlSegments(segs)) => tx
+                        .execute_segments(&segs, timeout)
+                        .await
+                        .map_err(DbOpError::from),
+                    Ok(compiled) => match compiled.as_query() {
+                        Some(q) => tx.execute_query(q, timeout).await.map_err(DbOpError::from),
+                        None => Err(DbOpError::invalid_param("unsupported AST query")),
+                    },
+                    Err(err) => Err(err),
+                };
+                let _ = reply.send(outcome);
+            }
+            TxCommand::AstAll {
+                query,
+                limit,
+                timeout,
+                reply,
+            } => {
+                let outcome = match query.compile(tx.provider_dialect()) {
+                    Ok(CompiledJsQuery::SqlSegments(segs)) => tx
+                        .query_segments(&segs, limit, timeout)
+                        .await
+                        .map_err(DbOpError::from),
+                    Ok(compiled) => match compiled.as_query() {
+                        Some(q) => tx
+                            .query_ast(q, limit, timeout)
+                            .await
+                            .map_err(DbOpError::from),
+                        None => Err(DbOpError::invalid_param("unsupported AST query")),
+                    },
+                    Err(err) => Err(err),
+                };
+                let _ = reply.send(outcome);
+            }
+            TxCommand::AstFirst {
+                query,
+                limit,
+                timeout,
+                reply,
+            } => {
+                let outcome = match query.compile(tx.provider_dialect()) {
+                    Ok(CompiledJsQuery::SqlSegments(segs)) => tx
+                        .query_first_segments(&segs, limit, timeout)
+                        .await
+                        .map_err(DbOpError::from),
+                    Ok(compiled) => match compiled.as_query() {
+                        Some(q) => tx
+                            .query_first_ast(q, limit, timeout)
+                            .await
+                            .map_err(DbOpError::from),
+                        None => Err(DbOpError::invalid_param("unsupported AST query")),
+                    },
+                    Err(err) => Err(err),
+                };
+                let _ = reply.send(outcome);
+            }
+            TxCommand::AstStrictOne {
+                query,
+                limit,
+                timeout,
+                reply,
+            } => {
+                let outcome = match query.compile(tx.provider_dialect()) {
+                    Ok(CompiledJsQuery::SqlSegments(segs)) => tx
+                        .query_strict_one_segments(&segs, limit, timeout)
+                        .await
+                        .map_err(DbOpError::from),
+                    Ok(compiled) => match compiled.as_query() {
+                        Some(q) => tx
+                            .query_strict_one_ast(q, limit, timeout)
+                            .await
+                            .map_err(DbOpError::from),
+                        None => Err(DbOpError::invalid_param("unsupported AST query")),
+                    },
+                    Err(err) => Err(err),
+                };
+                let _ = reply.send(outcome);
+            }
+            TxCommand::AstOneCardinality {
+                query,
+                limit,
+                timeout,
+                reply,
+            } => {
+                let outcome = match query.compile(tx.provider_dialect()) {
+                    Ok(CompiledJsQuery::SqlSegments(segs)) => tx
+                        .query_one_segments(&segs, limit, timeout)
+                        .await
+                        .map_err(DbOpError::from),
+                    Ok(compiled) => match compiled.as_query() {
+                        Some(q) => tx
+                            .query_one_ast(q, limit, timeout)
+                            .await
+                            .map_err(DbOpError::from),
+                        None => Err(DbOpError::invalid_param("unsupported AST query")),
+                    },
+                    Err(err) => Err(err),
+                };
+                let _ = reply.send(outcome);
+            }
+            TxCommand::AstExists {
+                query,
+                limit,
+                timeout,
+                reply,
+            } => {
+                let outcome = match query.compile(tx.provider_dialect()) {
+                    Ok(CompiledJsQuery::Select(sel)) => tx
+                        .exists_ast(&sel, limit, timeout)
+                        .await
+                        .map_err(DbOpError::from),
+                    Ok(_) => Err(DbOpError::invalid_param(
+                        "exists() is only supported on SELECT queries",
+                    )),
+                    Err(err) => Err(err),
+                };
+                let _ = reply.send(outcome);
+            }
+            TxCommand::SavepointEnter { name, reply } => {
+                let outcome = if savepoint_stack.len() >= MAX_SAVEPOINT_DEPTH {
+                    Err(DbOpError::new(
+                        DbErrorCode::Sql,
+                        "maximum savepoint nesting depth exceeded",
+                    ))
+                } else {
+                    match Ident::new(&name)
+                        .and_then(|ident| savepoint_statements(tx.provider_dialect(), &ident))
+                    {
+                        Ok(_) => match tx.savepoint(&name).await {
+                            Ok(()) => {
+                                savepoint_stack.push(name);
+                                Ok(())
+                            }
+                            Err(err) => Err(DbOpError::from(err)),
+                        },
+                        Err(err) => Err(DbOpError::from(DbError::from(err))),
+                    }
+                };
+                let _ = reply.send(outcome);
+            }
+            TxCommand::SavepointRelease { name, reply } => {
+                let outcome = if savepoint_stack.last() != Some(&name) {
+                    Err(DbOpError::new(
+                        DbErrorCode::Sql,
+                        "savepoint release does not match active savepoint",
+                    ))
+                } else {
+                    savepoint_stack.pop();
+                    match tx.release_savepoint(&name).await {
+                        Ok(()) => Ok(()),
+                        Err(err) if err.database_kind() == Some(ProviderErrorKind::Unsupported) => {
+                            Ok(())
+                        }
+                        Err(err) => Err(DbOpError::from(err)),
+                    }
+                };
+                let _ = reply.send(outcome);
+            }
+            TxCommand::SavepointRollback { name, reply } => {
+                let outcome = if savepoint_stack.last() != Some(&name) {
+                    Err(DbOpError::new(
+                        DbErrorCode::Sql,
+                        "savepoint rollback does not match active savepoint",
+                    ))
+                } else {
+                    tx.rollback_to_savepoint(&name)
+                        .await
+                        .map_err(DbOpError::from)
+                };
+                let _ = reply.send(outcome);
+            }
+            TxCommand::Commit { reply } => {
+                let _ = reply.send(tx.commit().await);
+                return;
+            }
+            TxCommand::Rollback { reply } => {
+                let _ = reply.send(tx.rollback().await);
+                return;
+            }
+        }
+    }
 }
 
 #[op2]
@@ -944,6 +1924,7 @@ async fn op_vael_db_tx_begin(state: Rc<RefCell<OpState>>, #[smi] rid: ResourceId
         Ok(db) => db,
         Err(err) => return DbOpOutcome::Err(err),
     };
+    let dialect = provider_dialect_str(db.provider_dialect());
     let mut conn = match db.connection().await {
         Ok(conn) => conn,
         Err(error) => return DbOpOutcome::Err(error.into()),
@@ -951,10 +1932,10 @@ async fn op_vael_db_tx_begin(state: Rc<RefCell<OpState>>, #[smi] rid: ResourceId
     if get_db(&state, rid).is_err() {
         return DbOpOutcome::Err(DbOpError::closed());
     }
-    let (sender, mut receiver) = mpsc::channel::<TxCommand>(8);
+    let (sender, receiver) = mpsc::channel::<TxCommand>(8);
     let (ready_tx, ready_rx) = oneshot::channel::<Result<(), DbError>>();
     tokio::spawn(async move {
-        let mut tx = match conn.begin().await {
+        let tx = match conn.begin().await {
             Ok(tx) => {
                 let _ = ready_tx.send(Ok(()));
                 tx
@@ -964,27 +1945,7 @@ async fn op_vael_db_tx_begin(state: Rc<RefCell<OpState>>, #[smi] rid: ResourceId
                 return;
             }
         };
-        while let Some(command) = receiver.recv().await {
-            match command {
-                TxCommand::Execute { sql, params, reply } => {
-                    let _ = reply.send(tx.execute(&sql, &params).await);
-                }
-                TxCommand::Query { sql, params, reply } => {
-                    let _ = reply.send(tx.query(&sql, &params).await);
-                }
-                TxCommand::QueryOne { sql, params, reply } => {
-                    let _ = reply.send(tx.query_one(&sql, &params).await);
-                }
-                TxCommand::Commit { reply } => {
-                    let _ = reply.send(tx.commit().await);
-                    return;
-                }
-                TxCommand::Rollback { reply } => {
-                    let _ = reply.send(tx.rollback().await);
-                    return;
-                }
-            }
-        }
+        run_tx_task(tx, receiver).await;
     });
     match ready_rx.await {
         Ok(Ok(())) => {
@@ -996,7 +1957,10 @@ async fn op_vael_db_tx_begin(state: Rc<RefCell<OpState>>, #[smi] rid: ResourceId
                 .borrow_mut()
                 .resource_table
                 .add(TxHandleResource { sender });
-            DbOpOutcome::Id(tx_rid)
+            DbOpOutcome::Handle {
+                id: tx_rid,
+                dialect,
+            }
         }
         Ok(Err(error)) => DbOpOutcome::Err(error.into()),
         Err(_) => DbOpOutcome::Err(DbOpError::new(
@@ -1012,6 +1976,7 @@ async fn op_vael_db_tx_execute(
     #[smi] tx_rid: ResourceId,
     #[scoped] sql: DbTextInput,
     #[scoped] params: DbParamsInput,
+    #[scoped] options: DbQueryOptionsInput,
 ) -> DbOpOutcome {
     if let Err(err) = ensure_tokio_runtime() {
         return DbOpOutcome::Err(err);
@@ -1020,11 +1985,22 @@ async fn op_vael_db_tx_execute(
         Ok(parts) => parts,
         Err(err) => return DbOpOutcome::Err(err),
     };
+    let (_limit, timeout) = match options.0 {
+        Ok(opts) => opts,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
     let sender = match get_tx(&state, tx_rid) {
         Ok(sender) => sender,
         Err(err) => return DbOpOutcome::Err(err),
     };
-    match send_tx_request(sender, |reply| TxCommand::Execute { sql, params, reply }).await {
+    match send_tx_request(sender, |reply| TxCommand::Execute {
+        sql,
+        params,
+        timeout,
+        reply,
+    })
+    .await
+    {
         Ok(rows_affected) => DbOpOutcome::Execute { rows_affected },
         Err(err) => DbOpOutcome::Err(err),
     }
@@ -1036,6 +2012,7 @@ async fn op_vael_db_tx_query(
     #[smi] tx_rid: ResourceId,
     #[scoped] sql: DbTextInput,
     #[scoped] params: DbParamsInput,
+    #[scoped] options: DbQueryOptionsInput,
 ) -> DbOpOutcome {
     if let Err(err) = ensure_tokio_runtime() {
         return DbOpOutcome::Err(err);
@@ -1044,11 +2021,23 @@ async fn op_vael_db_tx_query(
         Ok(parts) => parts,
         Err(err) => return DbOpOutcome::Err(err),
     };
+    let (limit, timeout) = match options.0 {
+        Ok(opts) => opts,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
     let sender = match get_tx(&state, tx_rid) {
         Ok(sender) => sender,
         Err(err) => return DbOpOutcome::Err(err),
     };
-    match send_tx_request(sender, |reply| TxCommand::Query { sql, params, reply }).await {
+    match send_tx_request(sender, |reply| TxCommand::Query {
+        sql,
+        params,
+        limit,
+        timeout,
+        reply,
+    })
+    .await
+    {
         Ok(rows) => DbOpOutcome::Rows(rows),
         Err(err) => DbOpOutcome::Err(err),
     }
@@ -1060,6 +2049,7 @@ async fn op_vael_db_tx_query_one(
     #[smi] tx_rid: ResourceId,
     #[scoped] sql: DbTextInput,
     #[scoped] params: DbParamsInput,
+    #[scoped] options: DbQueryOptionsInput,
 ) -> DbOpOutcome {
     if let Err(err) = ensure_tokio_runtime() {
         return DbOpOutcome::Err(err);
@@ -1068,11 +2058,23 @@ async fn op_vael_db_tx_query_one(
         Ok(parts) => parts,
         Err(err) => return DbOpOutcome::Err(err),
     };
+    let (limit, timeout) = match options.0 {
+        Ok(opts) => opts,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
     let sender = match get_tx(&state, tx_rid) {
         Ok(sender) => sender,
         Err(err) => return DbOpOutcome::Err(err),
     };
-    match send_tx_request(sender, |reply| TxCommand::QueryOne { sql, params, reply }).await {
+    match send_tx_request(sender, |reply| TxCommand::QueryOne {
+        sql,
+        params,
+        limit,
+        timeout,
+        reply,
+    })
+    .await
+    {
         Ok(row) => DbOpOutcome::Row(row),
         Err(err) => DbOpOutcome::Err(err),
     }
@@ -1121,6 +2123,476 @@ async fn op_vael_db_tx_rollback(
     DbOpOutcome::Unit
 }
 
+#[op2]
+async fn op_vael_db_tx_savepoint(
+    state: Rc<RefCell<OpState>>,
+    #[smi] tx_rid: ResourceId,
+    #[scoped] action: DbTextInput,
+    #[scoped] name: DbTextInput,
+) -> DbOpOutcome {
+    if let Err(err) = ensure_tokio_runtime() {
+        return DbOpOutcome::Err(err);
+    }
+    let action = match action.0 {
+        Ok(a) => a,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
+    let name = match name.0 {
+        Ok(n) => n,
+        Err(mut err) => {
+            err.code = DbErrorCode::InvalidParam;
+            err.message = "savepoint name must be valid UTF-8";
+            return DbOpOutcome::Err(err);
+        }
+    };
+    let sender = match get_tx(&state, tx_rid) {
+        Ok(sender) => sender,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
+    let res = match action.as_str() {
+        "enter" => {
+            send_tx_op_request(sender, |reply| TxCommand::SavepointEnter { name, reply }).await
+        }
+        "release" => {
+            send_tx_op_request(sender, |reply| TxCommand::SavepointRelease { name, reply }).await
+        }
+        "rollback" => {
+            send_tx_op_request(sender, |reply| TxCommand::SavepointRollback { name, reply }).await
+        }
+        _ => Err(DbOpError::invalid_param(
+            "savepoint action must be enter, release, or rollback",
+        )),
+    };
+    match res {
+        Ok(()) => DbOpOutcome::Unit,
+        Err(err) => DbOpOutcome::Err(err),
+    }
+}
+
+#[op2]
+fn op_vael_db_query_to_sql(
+    #[scoped] dialect: DbTextInput,
+    #[scoped] ast: DbAstInput,
+    #[scoped] params: DbValueListInput,
+) -> DbOpOutcome {
+    let dialect_name = match dialect.0 {
+        Ok(d) => d,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
+    let provider_dialect = match provider_dialect_from_str(&dialect_name) {
+        Ok(d) => d,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
+    let query = match unpack_query_input(ast, params) {
+        Ok(q) => q,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
+    let compiled = match query.compile(provider_dialect) {
+        Ok(c) => c,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
+    let (sql, parameters) = match compiled {
+        CompiledJsQuery::SqlSegments(segs) => match compile_segments(&segs, provider_dialect) {
+            Ok(built) => built.into_parts(),
+            Err(err) => return DbOpOutcome::Err(err.into()),
+        },
+        other => match other.as_query() {
+            Some(q) => match q.render(provider_dialect) {
+                Ok(built) => built.into_parts(),
+                Err(err) => return DbOpOutcome::Err(DbError::from(err).into()),
+            },
+            None => return DbOpOutcome::Err(DbOpError::invalid_param("unsupported AST query")),
+        },
+    };
+    let values = parameters.into_iter().map(|p| p.value().clone()).collect();
+    DbOpOutcome::Rendered {
+        sql,
+        params: values,
+    }
+}
+
+#[op2]
+async fn op_vael_db_query_execute(
+    state: Rc<RefCell<OpState>>,
+    #[smi] rid: ResourceId,
+    is_tx: bool,
+    #[scoped] ast: DbAstInput,
+    #[scoped] params: DbValueListInput,
+    #[scoped] options: DbQueryOptionsInput,
+) -> DbOpOutcome {
+    if let Err(err) = ensure_tokio_runtime() {
+        return DbOpOutcome::Err(err);
+    }
+    let query = match unpack_query_input(ast, params) {
+        Ok(q) => q,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
+    let (_limit, timeout) = match options.0 {
+        Ok(opts) => opts,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
+    if is_tx {
+        let sender = match get_tx(&state, rid) {
+            Ok(s) => s,
+            Err(err) => return DbOpOutcome::Err(err),
+        };
+        match send_tx_op_request(sender, |reply| TxCommand::AstExecute {
+            query,
+            timeout,
+            reply,
+        })
+        .await
+        {
+            Ok(rows_affected) => DbOpOutcome::Execute { rows_affected },
+            Err(err) => DbOpOutcome::Err(err),
+        }
+    } else {
+        let db = match get_db(&state, rid) {
+            Ok(db) => db,
+            Err(err) => return DbOpOutcome::Err(err),
+        };
+        let compiled = match query.compile(db.provider_dialect()) {
+            Ok(c) => c,
+            Err(err) => return DbOpOutcome::Err(err),
+        };
+        let res = match compiled {
+            CompiledJsQuery::SqlSegments(segs) => db
+                .execute_segments(&segs, timeout)
+                .await
+                .map_err(DbOpError::from),
+            other => match other.as_query() {
+                Some(q) => db.execute_query(q, timeout).await.map_err(DbOpError::from),
+                None => Err(DbOpError::invalid_param("unsupported AST query")),
+            },
+        };
+        match res {
+            Ok(rows_affected) => DbOpOutcome::Execute { rows_affected },
+            Err(err) => DbOpOutcome::Err(err),
+        }
+    }
+}
+
+#[op2]
+async fn op_vael_db_query_all(
+    state: Rc<RefCell<OpState>>,
+    #[smi] rid: ResourceId,
+    is_tx: bool,
+    #[scoped] ast: DbAstInput,
+    #[scoped] params: DbValueListInput,
+    #[scoped] options: DbQueryOptionsInput,
+) -> DbOpOutcome {
+    if let Err(err) = ensure_tokio_runtime() {
+        return DbOpOutcome::Err(err);
+    }
+    let query = match unpack_query_input(ast, params) {
+        Ok(q) => q,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
+    let (limit, timeout) = match options.0 {
+        Ok(opts) => opts,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
+    if is_tx {
+        let sender = match get_tx(&state, rid) {
+            Ok(s) => s,
+            Err(err) => return DbOpOutcome::Err(err),
+        };
+        match send_tx_op_request(sender, |reply| TxCommand::AstAll {
+            query,
+            limit,
+            timeout,
+            reply,
+        })
+        .await
+        {
+            Ok(rows) => DbOpOutcome::Rows(rows),
+            Err(err) => DbOpOutcome::Err(err),
+        }
+    } else {
+        let db = match get_db(&state, rid) {
+            Ok(db) => db,
+            Err(err) => return DbOpOutcome::Err(err),
+        };
+        let compiled = match query.compile(db.provider_dialect()) {
+            Ok(c) => c,
+            Err(err) => return DbOpOutcome::Err(err),
+        };
+        let res = match compiled {
+            CompiledJsQuery::SqlSegments(segs) => db
+                .query_segments(&segs, limit, timeout)
+                .await
+                .map_err(DbOpError::from),
+            other => match other.as_query() {
+                Some(q) => db
+                    .query_ast(q, limit, timeout)
+                    .await
+                    .map_err(DbOpError::from),
+                None => Err(DbOpError::invalid_param("unsupported AST query")),
+            },
+        };
+        match res {
+            Ok(rows) => DbOpOutcome::Rows(rows),
+            Err(err) => DbOpOutcome::Err(err),
+        }
+    }
+}
+
+#[op2]
+async fn op_vael_db_query_first(
+    state: Rc<RefCell<OpState>>,
+    #[smi] rid: ResourceId,
+    is_tx: bool,
+    #[scoped] ast: DbAstInput,
+    #[scoped] params: DbValueListInput,
+    #[scoped] options: DbQueryOptionsInput,
+) -> DbOpOutcome {
+    if let Err(err) = ensure_tokio_runtime() {
+        return DbOpOutcome::Err(err);
+    }
+    let query = match unpack_query_input(ast, params) {
+        Ok(q) => q,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
+    let (limit, timeout) = match options.0 {
+        Ok(opts) => opts,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
+    if is_tx {
+        let sender = match get_tx(&state, rid) {
+            Ok(s) => s,
+            Err(err) => return DbOpOutcome::Err(err),
+        };
+        match send_tx_op_request(sender, |reply| TxCommand::AstFirst {
+            query,
+            limit,
+            timeout,
+            reply,
+        })
+        .await
+        {
+            Ok(row) => DbOpOutcome::Row(row),
+            Err(err) => DbOpOutcome::Err(err),
+        }
+    } else {
+        let db = match get_db(&state, rid) {
+            Ok(db) => db,
+            Err(err) => return DbOpOutcome::Err(err),
+        };
+        let compiled = match query.compile(db.provider_dialect()) {
+            Ok(c) => c,
+            Err(err) => return DbOpOutcome::Err(err),
+        };
+        let res = match compiled {
+            CompiledJsQuery::SqlSegments(segs) => db
+                .query_first_segments(&segs, limit, timeout)
+                .await
+                .map_err(DbOpError::from),
+            other => match other.as_query() {
+                Some(q) => db
+                    .query_first_ast(q, limit, timeout)
+                    .await
+                    .map_err(DbOpError::from),
+                None => Err(DbOpError::invalid_param("unsupported AST query")),
+            },
+        };
+        match res {
+            Ok(row) => DbOpOutcome::Row(row),
+            Err(err) => DbOpOutcome::Err(err),
+        }
+    }
+}
+
+#[op2]
+async fn op_vael_db_query_strict_one(
+    state: Rc<RefCell<OpState>>,
+    #[smi] rid: ResourceId,
+    is_tx: bool,
+    #[scoped] ast: DbAstInput,
+    #[scoped] params: DbValueListInput,
+    #[scoped] options: DbQueryOptionsInput,
+) -> DbOpOutcome {
+    if let Err(err) = ensure_tokio_runtime() {
+        return DbOpOutcome::Err(err);
+    }
+    let query = match unpack_query_input(ast, params) {
+        Ok(q) => q,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
+    let (limit, timeout) = match options.0 {
+        Ok(opts) => opts,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
+    if is_tx {
+        let sender = match get_tx(&state, rid) {
+            Ok(s) => s,
+            Err(err) => return DbOpOutcome::Err(err),
+        };
+        match send_tx_op_request(sender, |reply| TxCommand::AstStrictOne {
+            query,
+            limit,
+            timeout,
+            reply,
+        })
+        .await
+        {
+            Ok(row) => DbOpOutcome::RequiredRow(row),
+            Err(err) => DbOpOutcome::Err(err),
+        }
+    } else {
+        let db = match get_db(&state, rid) {
+            Ok(db) => db,
+            Err(err) => return DbOpOutcome::Err(err),
+        };
+        let compiled = match query.compile(db.provider_dialect()) {
+            Ok(c) => c,
+            Err(err) => return DbOpOutcome::Err(err),
+        };
+        let res = match compiled {
+            CompiledJsQuery::SqlSegments(segs) => db
+                .query_strict_one_segments(&segs, limit, timeout)
+                .await
+                .map_err(DbOpError::from),
+            other => match other.as_query() {
+                Some(q) => db
+                    .query_strict_one_ast(q, limit, timeout)
+                    .await
+                    .map_err(DbOpError::from),
+                None => Err(DbOpError::invalid_param("unsupported AST query")),
+            },
+        };
+        match res {
+            Ok(row) => DbOpOutcome::RequiredRow(row),
+            Err(err) => DbOpOutcome::Err(err),
+        }
+    }
+}
+
+#[op2]
+async fn op_vael_db_query_one_cardinality(
+    state: Rc<RefCell<OpState>>,
+    #[smi] rid: ResourceId,
+    is_tx: bool,
+    #[scoped] ast: DbAstInput,
+    #[scoped] params: DbValueListInput,
+    #[scoped] options: DbQueryOptionsInput,
+) -> DbOpOutcome {
+    if let Err(err) = ensure_tokio_runtime() {
+        return DbOpOutcome::Err(err);
+    }
+    let query = match unpack_query_input(ast, params) {
+        Ok(q) => q,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
+    let (limit, timeout) = match options.0 {
+        Ok(opts) => opts,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
+    if is_tx {
+        let sender = match get_tx(&state, rid) {
+            Ok(s) => s,
+            Err(err) => return DbOpOutcome::Err(err),
+        };
+        match send_tx_op_request(sender, |reply| TxCommand::AstOneCardinality {
+            query,
+            limit,
+            timeout,
+            reply,
+        })
+        .await
+        {
+            Ok(row) => DbOpOutcome::Row(row),
+            Err(err) => DbOpOutcome::Err(err),
+        }
+    } else {
+        let db = match get_db(&state, rid) {
+            Ok(db) => db,
+            Err(err) => return DbOpOutcome::Err(err),
+        };
+        let compiled = match query.compile(db.provider_dialect()) {
+            Ok(c) => c,
+            Err(err) => return DbOpOutcome::Err(err),
+        };
+        let res = match compiled {
+            CompiledJsQuery::SqlSegments(segs) => db
+                .query_one_segments(&segs, limit, timeout)
+                .await
+                .map_err(DbOpError::from),
+            other => match other.as_query() {
+                Some(q) => db
+                    .query_one_ast(q, limit, timeout)
+                    .await
+                    .map_err(DbOpError::from),
+                None => Err(DbOpError::invalid_param("unsupported AST query")),
+            },
+        };
+        match res {
+            Ok(row) => DbOpOutcome::Row(row),
+            Err(err) => DbOpOutcome::Err(err),
+        }
+    }
+}
+
+#[op2]
+async fn op_vael_db_query_exists(
+    state: Rc<RefCell<OpState>>,
+    #[smi] rid: ResourceId,
+    is_tx: bool,
+    #[scoped] ast: DbAstInput,
+    #[scoped] params: DbValueListInput,
+    #[scoped] options: DbQueryOptionsInput,
+) -> DbOpOutcome {
+    if let Err(err) = ensure_tokio_runtime() {
+        return DbOpOutcome::Err(err);
+    }
+    let query = match unpack_query_input(ast, params) {
+        Ok(q) => q,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
+    let (limit, timeout) = match options.0 {
+        Ok(opts) => opts,
+        Err(err) => return DbOpOutcome::Err(err),
+    };
+    if is_tx {
+        let sender = match get_tx(&state, rid) {
+            Ok(s) => s,
+            Err(err) => return DbOpOutcome::Err(err),
+        };
+        match send_tx_op_request(sender, |reply| TxCommand::AstExists {
+            query,
+            limit,
+            timeout,
+            reply,
+        })
+        .await
+        {
+            Ok(found) => DbOpOutcome::Bool(found),
+            Err(err) => DbOpOutcome::Err(err),
+        }
+    } else {
+        let db = match get_db(&state, rid) {
+            Ok(db) => db,
+            Err(err) => return DbOpOutcome::Err(err),
+        };
+        let compiled = match query.compile(db.provider_dialect()) {
+            Ok(c) => c,
+            Err(err) => return DbOpOutcome::Err(err),
+        };
+        let res = match compiled {
+            CompiledJsQuery::Select(sel) => db
+                .exists_ast(&sel, limit, timeout)
+                .await
+                .map_err(DbOpError::from),
+            _ => Err(DbOpError::invalid_param(
+                "exists() is only supported on SELECT queries",
+            )),
+        };
+        match res {
+            Ok(found) => DbOpOutcome::Bool(found),
+            Err(err) => DbOpOutcome::Err(err),
+        }
+    }
+}
+
 deno_core::extension!(
     vaeljs_db,
     ops = [
@@ -1130,12 +2602,21 @@ deno_core::extension!(
         op_vael_db_query,
         op_vael_db_query_one,
         op_vael_db_close,
+        op_vael_db_is_proxy,
         op_vael_db_tx_begin,
         op_vael_db_tx_execute,
         op_vael_db_tx_query,
         op_vael_db_tx_query_one,
         op_vael_db_tx_commit,
         op_vael_db_tx_rollback,
+        op_vael_db_tx_savepoint,
+        op_vael_db_query_to_sql,
+        op_vael_db_query_execute,
+        op_vael_db_query_all,
+        op_vael_db_query_first,
+        op_vael_db_query_strict_one,
+        op_vael_db_query_one_cardinality,
+        op_vael_db_query_exists,
     ],
     docs =
         "Async SQLite and driver-neutral database ops behind `Vael.getBuiltInModule(\"vael:db\")`."

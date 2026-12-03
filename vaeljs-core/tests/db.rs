@@ -17,7 +17,19 @@ fn run_js(source: &str) {
 fn module_identity_and_specifier_resolution() {
     run_js(
         r#"
-import { DbError, open, openSqlite } from "vael:db";
+import {
+    DbError,
+    col,
+    deleteFrom,
+    func,
+    insertInto,
+    open,
+    openSqlite,
+    select,
+    sql,
+    table,
+    update,
+} from "vael:db";
 import * as ns from "vael:db";
 
 const list = Vael.getBuiltInModulesList();
@@ -31,14 +43,27 @@ if (Vael.getBuiltInModule("db") !== undefined) throw new Error("bare db accepted
 
 const dyn = await import("vael:db");
 if (dyn === reg) throw new Error("namespace must be distinct from registry");
-if (dyn.open !== open || reg.open !== open) throw new Error("open identity mismatch");
-if (dyn.openSqlite !== openSqlite || reg.openSqlite !== openSqlite) {
-    throw new Error("openSqlite identity mismatch");
+for (const [name, val] of [
+    ["open", open],
+    ["openSqlite", openSqlite],
+    ["DbError", DbError],
+    ["sql", sql],
+    ["table", table],
+    ["col", col],
+    ["func", func],
+    ["select", select],
+    ["insertInto", insertInto],
+    ["update", update],
+    ["deleteFrom", deleteFrom],
+]) {
+    if (dyn[name] !== val || reg[name] !== val) {
+        throw new Error(`${name} identity mismatch`);
+    }
 }
-if (dyn.DbError !== DbError || reg.DbError !== DbError) {
-    throw new Error("DbError identity mismatch");
-}
-if (Object.keys(ns).sort().join(",") !== "DbError,open,openSqlite") {
+if (
+    Object.keys(ns).sort().join(",") !==
+    "DbError,col,deleteFrom,func,insertInto,open,openSqlite,select,sql,table,update"
+) {
     throw new Error(`unexpected exports: ${Object.keys(ns).sort().join(",")}`);
 }
 if (import.meta.resolve("vael:db") !== "vael:db") throw new Error("resolve failed");
@@ -1232,4 +1257,92 @@ throw new Error("intentional error exit with open vael:db resources");
         );
         drop(runtime);
     }
+}
+
+#[test]
+fn dialect_property_error_metadata_and_tls_mode_config() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db_path = dir.path().join("metadata.sqlite");
+    let db_path_json = serde_json::to_string(db_path.to_str().expect("utf8 path")).unwrap();
+
+    run_js(&format!(
+        r#"
+import {{ DbError, open, openSqlite }} from "vael:db";
+
+await using memDb = await openSqlite();
+if (memDb.dialect !== "sqlite") {{
+    throw new Error(`expected db.dialect === 'sqlite', got ${{memDb.dialect}}`);
+}}
+await memDb.transaction(async (tx) => {{
+    if (tx.dialect !== "sqlite") {{
+        throw new Error(`expected tx.dialect === 'sqlite', got ${{tx.dialect}}`);
+    }}
+}});
+
+// File-backed pool so quarantined worker after Unique error preserves schema for NotNull check.
+await using db = await openSqlite({db_path_json});
+await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, email TEXT UNIQUE, name TEXT NOT NULL)");
+await db.execute("INSERT INTO t (id, email, name) VALUES (1, 'a@example.com', 'Ada')");
+
+let uniqErr = null;
+try {{
+    await db.execute("INSERT INTO t (id, email, name) VALUES (2, 'a@example.com', 'Grace')");
+}} catch (e) {{
+    uniqErr = e;
+}}
+if (!(uniqErr instanceof DbError) || uniqErr.databaseKind !== "Constraint" || uniqErr.constraintKind !== "Unique") {{
+    throw new Error(`expected Unique constraintKind, got ${{uniqErr?.databaseKind}}/${{uniqErr?.constraintKind}}`);
+}}
+
+let notNullErr = null;
+try {{
+    await db.execute("INSERT INTO t (id, email, name) VALUES (3, 'b@example.com', NULL)");
+}} catch (e) {{
+    notNullErr = e;
+}}
+if (!(notNullErr instanceof DbError) || notNullErr.databaseKind !== "Constraint" || notNullErr.constraintKind !== "NotNull") {{
+    throw new Error(`expected NotNull constraintKind, got ${{notNullErr?.databaseKind}}/${{notNullErr?.constraintKind}}`);
+}}
+
+// tlsMode & caFile validation in NetworkDbConfig
+const badConfigs = [
+    {{ driver: "postgres", host: "db.internal", database: "app", user: "app", tlsMode: "require" }},
+    {{ driver: "postgres", host: "db.internal", database: "app", user: "app", tls: false, tlsMode: "verifyFull" }},
+    {{ driver: "postgres", host: "db.internal", database: "app", user: "app", tlsMode: "insecure", caFile: "/etc/ca.pem" }},
+    {{ driver: "postgres", host: "db.internal", database: "app", user: "app", tlsMode: "verifyFull", caFile: "" }},
+    {{ driver: "postgres", host: "db.internal", database: "app", user: "app", tlsMode: "verifyFull", tls_mode: "verify_full" }},
+];
+for (const cfg of badConfigs) {{
+    let cfgErr = null;
+    try {{
+        await open(cfg);
+    }} catch (e) {{
+        cfgErr = e;
+    }}
+    if (!(cfgErr instanceof DbError) || cfgErr.code !== "CONFIG") {{
+        throw new Error(`expected CONFIG for ${{JSON.stringify(cfg)}}, got ${{cfgErr}}`);
+    }}
+}}
+
+// Valid tlsMode + caFile reaches driver check (DRIVER_UNAVAILABLE or DATABASE Connection, never CONFIG)
+let netErr = null;
+try {{
+    await open({{
+        driver: "postgres",
+        host: "127.0.0.1",
+        port: 1,
+        database: "app",
+        user: "app",
+        tlsMode: "verifyFull",
+        caFile: "/nonexistent/ca.pem",
+        connect_timeout_ms: 500,
+    }});
+}} catch (e) {{
+    netErr = e;
+}}
+if (!(netErr instanceof DbError) || (netErr.code !== "DRIVER_UNAVAILABLE" && netErr.code !== "DATABASE")) {{
+    throw new Error(`expected DRIVER_UNAVAILABLE or DATABASE for valid tlsMode+caFile, got ${{netErr?.code}} (${{netErr?.message}})`);
+}}
+"#,
+    ));
 }

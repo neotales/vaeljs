@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use neotales_dbapi::{
     Dialect as ProviderDialect, Row, RowLimit,
-    query::{BuiltQuery, Query},
+    query::{BuiltQuery, Query, dialect_for},
 };
 #[cfg(any(
     feature = "sqlite",
@@ -32,7 +32,6 @@ use neotales_dbapi::{
 };
 
 use crate::Params;
-use crate::bind::Dialect;
 #[cfg(any(
     feature = "sqlite",
     feature = "postgres",
@@ -40,7 +39,8 @@ use crate::bind::Dialect;
     feature = "mariadb",
     feature = "mssql"
 ))]
-use crate::bind::{CompiledSql, compile};
+use crate::bind::{CompiledSql, compile, compile_segments};
+use crate::bind::{Dialect, SqlSegment};
 use crate::config::{DbConfig, Driver};
 use crate::error::Error;
 
@@ -113,6 +113,55 @@ fn build_ast_fetch_options(
 ) -> Result<(String, QueryOptions), Error> {
     let (sql, mut options) = build_ast_execute_options(provider_dialect, query, timeout)?;
     options = options.limit(limit);
+    Ok((sql, options))
+}
+
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mariadb",
+    feature = "mssql"
+))]
+fn build_ast_exists_options(
+    provider_dialect: ProviderDialect,
+    query: &dyn Query,
+    limit: RowLimit,
+    timeout: Option<Duration>,
+) -> Result<(String, QueryOptions), Error> {
+    let built = query
+        .render_exists_with(dialect_for(provider_dialect))
+        .map_err(Error::from)?;
+    let (sql, mut options) = built.into_sql_and_options();
+    if let Some(duration) = timeout {
+        options = options.timeout(duration);
+    }
+    options = options.limit(limit);
+    Ok((sql, options))
+}
+
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mariadb",
+    feature = "mssql"
+))]
+fn build_segments_options(
+    provider_dialect: ProviderDialect,
+    segments: &[SqlSegment],
+    limit: Option<RowLimit>,
+    timeout: Option<Duration>,
+) -> Result<(String, QueryOptions), Error> {
+    let compiled = compile_segments(segments, provider_dialect)?;
+    let (sql, parameters) = compiled.into_parts();
+    let mut options = QueryOptions::new().bind_vec(parameters);
+    if let Some(limit) = limit {
+        options = options.limit(limit);
+    }
+    if let Some(duration) = timeout {
+        options = options.timeout(duration);
+    }
     Ok((sql, options))
 }
 
@@ -462,6 +511,387 @@ impl Db {
         timeout: Option<Duration>,
     ) -> Result<Option<Row>, Error> {
         take_single_row(self.query_ast(query, limit, timeout).await?)
+    }
+
+    /// Renders and fetches at most the first row of a [`Query`] AST.
+    ///
+    /// # Errors
+    /// Returns a rendering, limit, or provider error.
+    pub async fn query_first_ast(
+        &self,
+        query: &dyn Query,
+        limit: RowLimit,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Row>, Error> {
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            let (sql, options) =
+                build_ast_fetch_options(self.provider_dialect, query, limit, timeout)?;
+            self.backend
+                .fetch_first_async(&sql, options)
+                .await
+                .map_err(Error::from)
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        {
+            let _ = (query, limit, timeout);
+            Err(Error::driver_unavailable())
+        }
+    }
+
+    /// Renders and fetches the single required row of a [`Query`] AST.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, rendering, limit, or provider error.
+    pub async fn query_strict_one_ast(
+        &self,
+        query: &dyn Query,
+        limit: RowLimit,
+        timeout: Option<Duration>,
+    ) -> Result<Row, Error> {
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            let (sql, options) =
+                build_ast_fetch_options(self.provider_dialect, query, limit, timeout)?;
+            self.backend
+                .fetch_one_async(&sql, options)
+                .await
+                .map_err(Error::from)
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        {
+            let _ = (query, limit, timeout);
+            Err(Error::driver_unavailable())
+        }
+    }
+
+    /// Renders an existence probe for a [`Query`] AST and returns whether at least one row matched.
+    ///
+    /// # Errors
+    /// Returns a rendering, limit, or provider error.
+    pub async fn exists_ast(
+        &self,
+        query: &dyn Query,
+        limit: RowLimit,
+        timeout: Option<Duration>,
+    ) -> Result<bool, Error> {
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            let (sql, options) =
+                build_ast_exists_options(self.provider_dialect, query, limit, timeout)?;
+            Ok(self
+                .backend
+                .fetch_first_async(&sql, options)
+                .await
+                .map_err(Error::from)?
+                .is_some())
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        {
+            let _ = (query, limit, timeout);
+            Err(Error::driver_unavailable())
+        }
+    }
+
+    /// Compiles and executes structured SQL template segments.
+    ///
+    /// # Errors
+    /// Returns a SQL, parameter, or provider error.
+    pub async fn execute_segments(
+        &self,
+        segments: &[SqlSegment],
+        timeout: Option<Duration>,
+    ) -> Result<u64, Error> {
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            let (sql, options) =
+                build_segments_options(self.provider_dialect, segments, None, timeout)?;
+            self.backend
+                .execute_async(&sql, options)
+                .await
+                .map_err(Error::from)
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        {
+            let _ = (segments, timeout);
+            Err(Error::driver_unavailable())
+        }
+    }
+
+    /// Compiles and fetches all bounded rows for structured SQL template segments.
+    ///
+    /// # Errors
+    /// Returns a SQL, parameter, limit, or provider error.
+    pub async fn query_segments(
+        &self,
+        segments: &[SqlSegment],
+        limit: RowLimit,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<Row>, Error> {
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            let (sql, options) =
+                build_segments_options(self.provider_dialect, segments, Some(limit), timeout)?;
+            self.backend
+                .fetch_all_async(&sql, options)
+                .await
+                .map_err(Error::from)
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        {
+            let _ = (segments, limit, timeout);
+            Err(Error::driver_unavailable())
+        }
+    }
+
+    /// Compiles and fetches at most the first row for structured SQL template segments.
+    ///
+    /// # Errors
+    /// Returns a SQL, parameter, limit, or provider error.
+    pub async fn query_first_segments(
+        &self,
+        segments: &[SqlSegment],
+        limit: RowLimit,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Row>, Error> {
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            let (sql, options) =
+                build_segments_options(self.provider_dialect, segments, Some(limit), timeout)?;
+            self.backend
+                .fetch_first_async(&sql, options)
+                .await
+                .map_err(Error::from)
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        {
+            let _ = (segments, limit, timeout);
+            Err(Error::driver_unavailable())
+        }
+    }
+
+    /// Compiles and fetches the single required row for structured SQL template segments.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, SQL, parameter, limit, or provider error.
+    pub async fn query_strict_one_segments(
+        &self,
+        segments: &[SqlSegment],
+        limit: RowLimit,
+        timeout: Option<Duration>,
+    ) -> Result<Row, Error> {
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            let (sql, options) =
+                build_segments_options(self.provider_dialect, segments, Some(limit), timeout)?;
+            self.backend
+                .fetch_one_async(&sql, options)
+                .await
+                .map_err(Error::from)
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        {
+            let _ = (segments, limit, timeout);
+            Err(Error::driver_unavailable())
+        }
+    }
+
+    /// Compiles and fetches at most one row (failing with `Cardinality` on >1 row)
+    /// for structured SQL template segments.
+    ///
+    /// # Errors
+    /// Returns [`crate::ErrorKind::Cardinality`], SQL, parameter, limit, or provider error.
+    pub async fn query_one_segments(
+        &self,
+        segments: &[SqlSegment],
+        limit: RowLimit,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Row>, Error> {
+        take_single_row(self.query_segments(segments, limit, timeout).await?)
+    }
+
+    /// Executes one statement with an optional timeout override.
+    ///
+    /// # Errors
+    /// Returns a SQL, parameter, or provider error.
+    pub async fn execute_with_timeout(
+        &self,
+        sql: &str,
+        params: &Params,
+        timeout: Option<Duration>,
+    ) -> Result<u64, Error> {
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            let compiled = compile_statement(self.driver, self.dialect, sql, params)?;
+            let (compiled_sql, parameters) = compiled.into_parts();
+            let mut options = QueryOptions::new().bind_vec(parameters);
+            if let Some(duration) = timeout {
+                options = options.timeout(duration);
+            }
+            self.backend
+                .execute_async(&compiled_sql, options)
+                .await
+                .map_err(Error::from)
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        {
+            let _ = (sql, params, timeout);
+            Err(Error::driver_unavailable())
+        }
+    }
+
+    /// Fetches one bounded batch with explicit limit and timeout overrides.
+    ///
+    /// # Errors
+    /// Returns a SQL, parameter, limit, or provider error.
+    pub async fn query_with_options(
+        &self,
+        sql: &str,
+        params: &Params,
+        limit: RowLimit,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<Row>, Error> {
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            let compiled = compile_statement(self.driver, self.dialect, sql, params)?;
+            let (compiled_sql, parameters) = compiled.into_parts();
+            let mut options = QueryOptions::new().bind_vec(parameters).limit(limit);
+            if let Some(duration) = timeout {
+                options = options.timeout(duration);
+            }
+            self.backend
+                .fetch_all_async(&compiled_sql, options)
+                .await
+                .map_err(Error::from)
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        {
+            let _ = (sql, params, limit, timeout);
+            Err(Error::driver_unavailable())
+        }
+    }
+
+    /// Fetches at most one row with explicit limit and timeout overrides.
+    ///
+    /// # Errors
+    /// Returns [`crate::ErrorKind::Cardinality`] for more than one row, plus
+    /// the errors of [`Db::query_with_options`].
+    pub async fn query_one_with_options(
+        &self,
+        sql: &str,
+        params: &Params,
+        limit: RowLimit,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Row>, Error> {
+        take_single_row(self.query_with_options(sql, params, limit, timeout).await?)
     }
 
     /// Acquires one exclusive connection from the pool.
@@ -1001,6 +1431,387 @@ impl Transaction<'_> {
         timeout: Option<Duration>,
     ) -> Result<Option<Row>, Error> {
         take_single_row(self.query_ast(query, limit, timeout).await?)
+    }
+
+    /// Renders and fetches at most the first row of a [`Query`] AST inside this transaction.
+    ///
+    /// # Errors
+    /// Returns a rendering, limit, or provider error.
+    pub async fn query_first_ast(
+        &mut self,
+        query: &dyn Query,
+        limit: RowLimit,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Row>, Error> {
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            let (sql, options) =
+                build_ast_fetch_options(self.provider_dialect, query, limit, timeout)?;
+            self.tx
+                .fetch_first_async(&sql, options)
+                .await
+                .map_err(Error::from)
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        {
+            let _ = (query, limit, timeout);
+            Err(Error::driver_unavailable())
+        }
+    }
+
+    /// Renders and fetches the single required row of a [`Query`] AST inside this transaction.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, rendering, limit, or provider error.
+    pub async fn query_strict_one_ast(
+        &mut self,
+        query: &dyn Query,
+        limit: RowLimit,
+        timeout: Option<Duration>,
+    ) -> Result<Row, Error> {
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            let (sql, options) =
+                build_ast_fetch_options(self.provider_dialect, query, limit, timeout)?;
+            self.tx
+                .fetch_one_async(&sql, options)
+                .await
+                .map_err(Error::from)
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        {
+            let _ = (query, limit, timeout);
+            Err(Error::driver_unavailable())
+        }
+    }
+
+    /// Renders an existence probe for a [`Query`] AST inside this transaction.
+    ///
+    /// # Errors
+    /// Returns a rendering, limit, or provider error.
+    pub async fn exists_ast(
+        &mut self,
+        query: &dyn Query,
+        limit: RowLimit,
+        timeout: Option<Duration>,
+    ) -> Result<bool, Error> {
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            let (sql, options) =
+                build_ast_exists_options(self.provider_dialect, query, limit, timeout)?;
+            Ok(self
+                .tx
+                .fetch_first_async(&sql, options)
+                .await
+                .map_err(Error::from)?
+                .is_some())
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        {
+            let _ = (query, limit, timeout);
+            Err(Error::driver_unavailable())
+        }
+    }
+
+    /// Compiles and executes structured SQL template segments inside this transaction.
+    ///
+    /// # Errors
+    /// Returns a SQL, parameter, or provider error.
+    pub async fn execute_segments(
+        &mut self,
+        segments: &[SqlSegment],
+        timeout: Option<Duration>,
+    ) -> Result<u64, Error> {
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            let (sql, options) =
+                build_segments_options(self.provider_dialect, segments, None, timeout)?;
+            self.tx
+                .execute_async(&sql, options)
+                .await
+                .map_err(Error::from)
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        {
+            let _ = (segments, timeout);
+            Err(Error::driver_unavailable())
+        }
+    }
+
+    /// Compiles and fetches all bounded rows for structured SQL template segments inside this transaction.
+    ///
+    /// # Errors
+    /// Returns a SQL, parameter, limit, or provider error.
+    pub async fn query_segments(
+        &mut self,
+        segments: &[SqlSegment],
+        limit: RowLimit,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<Row>, Error> {
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            let (sql, options) =
+                build_segments_options(self.provider_dialect, segments, Some(limit), timeout)?;
+            self.tx
+                .fetch_all_async(&sql, options)
+                .await
+                .map_err(Error::from)
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        {
+            let _ = (segments, limit, timeout);
+            Err(Error::driver_unavailable())
+        }
+    }
+
+    /// Compiles and fetches at most the first row for structured SQL template segments inside this transaction.
+    ///
+    /// # Errors
+    /// Returns a SQL, parameter, limit, or provider error.
+    pub async fn query_first_segments(
+        &mut self,
+        segments: &[SqlSegment],
+        limit: RowLimit,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Row>, Error> {
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            let (sql, options) =
+                build_segments_options(self.provider_dialect, segments, Some(limit), timeout)?;
+            self.tx
+                .fetch_first_async(&sql, options)
+                .await
+                .map_err(Error::from)
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        {
+            let _ = (segments, limit, timeout);
+            Err(Error::driver_unavailable())
+        }
+    }
+
+    /// Compiles and fetches the single required row for structured SQL template segments inside this transaction.
+    ///
+    /// # Errors
+    /// Returns `NoRows`, `TooManyRows`, SQL, parameter, limit, or provider error.
+    pub async fn query_strict_one_segments(
+        &mut self,
+        segments: &[SqlSegment],
+        limit: RowLimit,
+        timeout: Option<Duration>,
+    ) -> Result<Row, Error> {
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            let (sql, options) =
+                build_segments_options(self.provider_dialect, segments, Some(limit), timeout)?;
+            self.tx
+                .fetch_one_async(&sql, options)
+                .await
+                .map_err(Error::from)
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        {
+            let _ = (segments, limit, timeout);
+            Err(Error::driver_unavailable())
+        }
+    }
+
+    /// Compiles and fetches at most one row (failing with `Cardinality` on >1 row)
+    /// for structured SQL template segments inside this transaction.
+    ///
+    /// # Errors
+    /// Returns [`crate::ErrorKind::Cardinality`], SQL, parameter, limit, or provider error.
+    pub async fn query_one_segments(
+        &mut self,
+        segments: &[SqlSegment],
+        limit: RowLimit,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Row>, Error> {
+        take_single_row(self.query_segments(segments, limit, timeout).await?)
+    }
+
+    /// Executes one statement inside this transaction with an optional timeout override.
+    ///
+    /// # Errors
+    /// Returns a SQL, parameter, or provider error.
+    pub async fn execute_with_timeout(
+        &mut self,
+        sql: &str,
+        params: &Params,
+        timeout: Option<Duration>,
+    ) -> Result<u64, Error> {
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            let compiled = compile_statement(self.driver, self.dialect, sql, params)?;
+            let (compiled_sql, parameters) = compiled.into_parts();
+            let mut options = QueryOptions::new().bind_vec(parameters);
+            if let Some(duration) = timeout {
+                options = options.timeout(duration);
+            }
+            self.tx
+                .execute_async(&compiled_sql, options)
+                .await
+                .map_err(Error::from)
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        {
+            let _ = (sql, params, timeout);
+            Err(Error::driver_unavailable())
+        }
+    }
+
+    /// Fetches one bounded batch inside this transaction with explicit limit and timeout overrides.
+    ///
+    /// # Errors
+    /// Returns a SQL, parameter, limit, or provider error.
+    pub async fn query_with_options(
+        &mut self,
+        sql: &str,
+        params: &Params,
+        limit: RowLimit,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<Row>, Error> {
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            let compiled = compile_statement(self.driver, self.dialect, sql, params)?;
+            let (compiled_sql, parameters) = compiled.into_parts();
+            let mut options = QueryOptions::new().bind_vec(parameters).limit(limit);
+            if let Some(duration) = timeout {
+                options = options.timeout(duration);
+            }
+            self.tx
+                .fetch_all_async(&compiled_sql, options)
+                .await
+                .map_err(Error::from)
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        {
+            let _ = (sql, params, limit, timeout);
+            Err(Error::driver_unavailable())
+        }
+    }
+
+    /// Fetches at most one row inside this transaction with explicit limit and timeout overrides.
+    ///
+    /// # Errors
+    /// Returns [`crate::ErrorKind::Cardinality`] for more than one row, plus
+    /// the errors of [`Transaction::query_with_options`].
+    pub async fn query_one_with_options(
+        &mut self,
+        sql: &str,
+        params: &Params,
+        limit: RowLimit,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Row>, Error> {
+        take_single_row(self.query_with_options(sql, params, limit, timeout).await?)
     }
 
     /// Creates a named SQL savepoint inside this transaction.
