@@ -643,3 +643,94 @@ async fn abrupt_transaction_drop_rolls_back_and_preserves_committed_rows() {
         .expect("insert after recovery");
     assert_eq!(count_users(&reopened).await, 2);
 }
+
+#[tokio::test]
+async fn phase2_query_ast_and_transaction_savepoints_work_on_sqlite() {
+    use vaeljs_dbapi::query::prelude::col;
+    use vaeljs_dbapi::query::{Delete, Insert, Select, Update};
+    use vaeljs_dbapi::{InvalidArgumentReason, ProviderDialect};
+
+    let directory = TempDir::new().expect("temp dir");
+    let db = open(&directory, "ast_sp.db").await;
+    assert_eq!(db.provider_dialect(), ProviderDialect::Sqlite);
+    create_users(&db).await;
+
+    let ins = Insert::into("users")
+        .set("id", 1_i64)
+        .set("name", "Ada")
+        .to_owned();
+    let built = db.render_query(&ins).expect("render insert");
+    assert!(built.sql().contains("INSERT INTO"));
+    assert_eq!(
+        db.execute_query(&ins, None).await.expect("execute_query"),
+        1
+    );
+
+    let sel = Select::new()
+        .from("users")
+        .columns(["id", "name"])
+        .expect("columns")
+        .where_expr(col("id").eq(1_i64))
+        .to_owned();
+    let row = db
+        .query_one_ast(&sel, RowLimit::default(), None)
+        .await
+        .expect("query_one_ast")
+        .expect("one row");
+    assert_eq!(row.read::<String>("name").expect("name"), "Ada");
+
+    // Unfiltered update fails closed with MissingWhereClause reason.
+    let bad_upd = Update::table("users").set("name", "Nope").to_owned();
+    let err = db
+        .execute_query(&bad_upd, None)
+        .await
+        .expect_err("unfiltered update must fail");
+    assert_eq!(err.kind(), ErrorKind::Database);
+    assert_eq!(
+        err.database_kind(),
+        Some(ProviderErrorKind::InvalidArgument)
+    );
+    assert_eq!(
+        err.reason(),
+        Some(InvalidArgumentReason::MissingWhereClause)
+    );
+
+    // Transaction savepoints: insert, savepoint, insert+rollback_to_savepoint, release, commit.
+    let mut conn = db.connection().await.expect("conn");
+    let mut tx = conn.begin().await.expect("begin");
+    tx.execute_query(
+        &Insert::into("users").set("id", 2_i64).set("name", "Grace"),
+        None,
+    )
+    .await
+    .expect("tx insert 2");
+    tx.savepoint("sp1").await.expect("savepoint");
+    tx.execute_query(
+        &Insert::into("users").set("id", 3_i64).set("name", "Temp"),
+        None,
+    )
+    .await
+    .expect("tx insert 3");
+    tx.rollback_to_savepoint("sp1").await.expect("rollback sp1");
+    tx.release_savepoint("sp1").await.expect("release sp1");
+    tx.commit().await.expect("commit");
+
+    let list = Select::new()
+        .from("users")
+        .columns(["id", "name"])
+        .expect("columns")
+        .order_asc("id");
+    let rows = db
+        .query_ast(&list, RowLimit::default(), None)
+        .await
+        .expect("query_ast");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].read::<i64>("id").expect("id"), 1);
+    assert_eq!(rows[1].read::<i64>("id").expect("id"), 2);
+
+    let del = Delete::from("users")
+        .where_expr(col("id").eq(2_i64))
+        .to_owned();
+    assert_eq!(db.execute_query(&del, None).await.expect("delete ast"), 1);
+    assert_eq!(count_users(&db).await, 1);
+}

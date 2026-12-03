@@ -224,6 +224,19 @@ impl fmt::Debug for SqliteConfig {
     }
 }
 
+/// Transport security mode for network database drivers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TlsMode {
+    /// Require TLS >= 1.2 with fail-closed certificate chain and hostname verification.
+    VerifyFull,
+    /// Require TLS encryption without verifying the server certificate chain or hostname.
+    ///
+    /// Note: PostgreSQL rejects insecure TLS with `InvalidArgument`.
+    Insecure,
+    /// Connect over plaintext TCP without TLS.
+    Plaintext,
+}
+
 /// Configuration for a network database driver (`postgres`, `mysql`, `mariadb`,
 /// or `mssql`).
 ///
@@ -235,16 +248,17 @@ pub struct NetworkConfig {
     database: String,
     user: String,
     password: Option<Secret>,
-    tls: bool,
+    tls_mode: TlsMode,
+    ca_file: Option<PathBuf>,
     max_connections: u32,
     connect_timeout: Duration,
 }
 
 impl NetworkConfig {
-    /// Creates network configuration with safe defaults (`tls: false`,
-    /// `max_connections: 5`, `connect_timeout: 15s`). The [`DbConfig`] variant
-    /// supplies the driver; there is no second driver field that could disagree
-    /// with it.
+    /// Creates network configuration with safe defaults (`tls: false` /
+    /// [`TlsMode::Plaintext`], `max_connections: 5`, `connect_timeout: 15s`).
+    /// The [`DbConfig`] variant supplies the driver; there is no second driver
+    /// field that could disagree with it.
     #[must_use]
     pub fn new(
         host: impl Into<String>,
@@ -258,7 +272,8 @@ impl NetworkConfig {
             database: database.into(),
             user: user.into(),
             password: None,
-            tls: false,
+            tls_mode: TlsMode::Plaintext,
+            ca_file: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             connect_timeout: Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
         }
@@ -271,10 +286,29 @@ impl NetworkConfig {
         self
     }
 
-    /// Requests or disables transport security.
+    /// Requests verified TLS (`true` -> [`TlsMode::VerifyFull`]) or disables
+    /// transport security (`false` -> [`TlsMode::Plaintext`]).
     #[must_use]
     pub const fn tls(mut self, enabled: bool) -> Self {
-        self.tls = enabled;
+        self.tls_mode = if enabled {
+            TlsMode::VerifyFull
+        } else {
+            TlsMode::Plaintext
+        };
+        self
+    }
+
+    /// Sets the explicit transport security mode.
+    #[must_use]
+    pub const fn with_tls_mode(mut self, mode: TlsMode) -> Self {
+        self.tls_mode = mode;
+        self
+    }
+
+    /// Sets an explicit PEM CA certificate bundle path for [`TlsMode::VerifyFull`].
+    #[must_use]
+    pub fn with_ca_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.ca_file = Some(path.into());
         self
     }
 
@@ -322,10 +356,22 @@ impl NetworkConfig {
         self.password.is_some()
     }
 
-    /// Returns whether transport security was requested.
+    /// Returns whether transport security was requested (`VerifyFull` or `Insecure`).
     #[must_use]
     pub const fn tls_enabled(&self) -> bool {
-        self.tls
+        !matches!(self.tls_mode, TlsMode::Plaintext)
+    }
+
+    /// Returns the configured transport security mode.
+    #[must_use]
+    pub const fn tls_mode(&self) -> TlsMode {
+        self.tls_mode
+    }
+
+    /// Returns the configured PEM CA bundle path, if any.
+    #[must_use]
+    pub fn ca_file(&self) -> Option<&Path> {
+        self.ca_file.as_deref()
     }
 
     /// Returns the configured maximum pooled connection count.
@@ -340,7 +386,12 @@ impl NetworkConfig {
         self.connect_timeout
     }
 
-    #[cfg(any(feature = "postgres", feature = "mysql", feature = "mssql"))]
+    #[cfg(any(
+        feature = "postgres",
+        feature = "mysql",
+        feature = "mariadb",
+        feature = "mssql"
+    ))]
     pub(crate) fn password_secret(&self) -> Option<&str> {
         self.password.as_ref().map(Secret::expose)
     }
@@ -365,6 +416,17 @@ impl NetworkConfig {
         {
             return Err(Error::config("password must not contain NUL"));
         }
+        if let Some(ca_file) = &self.ca_file {
+            let bytes = ca_file.as_os_str().as_encoded_bytes();
+            if bytes.is_empty() || bytes.contains(&0) {
+                return Err(Error::config(
+                    "ca_file must be a non-empty path without NUL",
+                ));
+            }
+            if self.tls_mode != TlsMode::VerifyFull {
+                return Err(Error::config("ca_file requires verify_full TLS mode"));
+            }
+        }
         if self.max_connections == 0 || self.max_connections > MAX_CONNECTIONS {
             return Err(Error::config("max_connections must be between 1 and 1024"));
         }
@@ -387,7 +449,8 @@ impl fmt::Debug for NetworkConfig {
             .field("database", &"[redacted]")
             .field("user", &"[redacted]")
             .field("has_password", &self.has_password())
-            .field("tls", &self.tls)
+            .field("tls_mode", &self.tls_mode)
+            .field("has_ca_file", &self.ca_file.is_some())
             .field("max_connections", &self.max_connections)
             .field("connect_timeout", &self.connect_timeout)
             .finish()
@@ -546,6 +609,8 @@ impl DbConfig {
                 "user",
                 "password",
                 "tls",
+                "tls_mode",
+                "ca_file",
                 "max_connections",
                 "connect_timeout_ms",
             ],
@@ -566,10 +631,38 @@ impl DbConfig {
             Some(_) => return Err(Error::config("password must be a string")),
             None => None,
         };
-        let tls = match object.get("tls") {
-            Some(JsonValue::Bool(value)) => *value,
+        let tls_bool = match object.get("tls") {
+            Some(JsonValue::Bool(value)) => Some(*value),
             Some(_) => return Err(Error::config("tls must be a boolean")),
-            None => false,
+            None => None,
+        };
+        let tls_mode_explicit = match object.get("tls_mode") {
+            Some(JsonValue::String(value)) => Some(match value.as_str() {
+                "verify_full" => TlsMode::VerifyFull,
+                "insecure" => TlsMode::Insecure,
+                "plaintext" => TlsMode::Plaintext,
+                _ => {
+                    return Err(Error::config(
+                        "tls_mode must be verify_full, insecure, or plaintext",
+                    ));
+                }
+            }),
+            Some(_) => return Err(Error::config("tls_mode must be a string")),
+            None => None,
+        };
+        let tls_mode = match (tls_bool, tls_mode_explicit) {
+            (Some(false), Some(TlsMode::VerifyFull | TlsMode::Insecure))
+            | (Some(true), Some(TlsMode::Plaintext)) => {
+                return Err(Error::config("tls and tls_mode conflict"));
+            }
+            (_, Some(mode)) => mode,
+            (Some(true), None) => TlsMode::VerifyFull,
+            (Some(false), None) | (None, None) => TlsMode::Plaintext,
+        };
+        let ca_file = match object.get("ca_file") {
+            Some(JsonValue::String(value)) => Some(PathBuf::from(value)),
+            Some(_) => return Err(Error::config("ca_file must be a string")),
+            None => None,
         };
         let max_connections =
             optional_u64(object, "max_connections")?.unwrap_or(u64::from(DEFAULT_MAX_CONNECTIONS));
@@ -578,10 +671,11 @@ impl DbConfig {
         let connect_timeout_ms =
             optional_u64(object, "connect_timeout_ms")?.unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS);
         let mut config = NetworkConfig::new(host, port, database, user)
-            .tls(tls)
+            .with_tls_mode(tls_mode)
             .with_max_connections(max_connections)
             .with_connect_timeout(Duration::from_millis(connect_timeout_ms));
         config.password = password;
+        config.ca_file = ca_file;
         let config = match driver {
             Driver::Postgres => Self::Postgres(config),
             Driver::MySql => Self::MySql(config),

@@ -363,14 +363,14 @@ fn close_idempotency_post_close_refusal_and_async_dispose() {
 import { openSqlite } from "vael:db";
 
 const db = await openSqlite();
-await db.execute("SELECT 1");
+await db.queryOne("SELECT 1");
 
 await db.close();
 // Idempotent second close
 await db.close();
 
 for (const op of [
-    () => db.execute("SELECT 1"),
+    () => db.execute("CREATE TABLE IF NOT EXISTS post_close (id INTEGER PRIMARY KEY)"),
     () => db.query("SELECT 1"),
     () => db.queryOne("SELECT 1"),
     () => db.transaction(async () => {}),
@@ -815,7 +815,7 @@ if (!(postCloseErr instanceof DbError) || postCloseErr.code !== "CLOSED") {
 // 3. db.close() racing concurrently with db.transaction() start
 const db2 = await openSqlite();
 const txPromise = db2.transaction(async (tx) => {
-    await tx.execute("SELECT 1");
+    await tx.queryOne("SELECT 1");
     return "ok";
 });
 const closePromise = db2.close();

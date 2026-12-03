@@ -95,9 +95,12 @@ pub(crate) fn validate_host(host: &str) -> Result<(), MessagingError> {
 /// Builds a fail-closed `rustls` TLS connector using `ring` and `webpki-roots`.
 pub(crate) fn build_tls_connector() -> Result<TlsConnector, MessagingError> {
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
+    let config = {
+        // Deliberately use the pure-Rust `ring` provider (`rustls 0.23.48` deprecated it in favor of `aws-lc-rs`).
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        rustls::ClientConfig::builder_with_provider(provider)
+    }
     .with_safe_default_protocol_versions()
     .map_err(|_| MessagingError::tls("failed to configure TLS protocol versions"))?
     .with_root_certificates(roots)

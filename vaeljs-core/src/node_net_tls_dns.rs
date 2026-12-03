@@ -972,6 +972,7 @@ impl ServerCertVerifier for InsecureNoVerify {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        #[allow(deprecated)]
         rustls::crypto::ring::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
@@ -1094,6 +1095,8 @@ fn select_protocol_versions(
 fn build_tls_client_config(opts: &TlsConnectOpts) -> Result<Arc<rustls::ClientConfig>, NetOpError> {
     let versions =
         select_protocol_versions(opts.min_version.as_deref(), opts.max_version.as_deref())?;
+    // Deliberately use the pure-Rust `ring` provider (`rustls 0.23.48` deprecated it in favor of `aws-lc-rs`).
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let reject_unauth = opts.reject_unauthorized.unwrap_or(true);
 
@@ -1355,6 +1358,8 @@ pub(crate) async fn op_node_tls_listen(
         .map_err(|_| node_err("ERR_OSSL_EVP_BAD_DECRYPT", "Invalid server private key PEM"))?;
     let versions =
         select_protocol_versions(opts.min_version.as_deref(), opts.max_version.as_deref())?;
+    // Deliberately use the pure-Rust `ring` provider (`rustls 0.23.48` deprecated it in favor of `aws-lc-rs`).
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let base_builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(versions)

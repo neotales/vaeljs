@@ -20,10 +20,10 @@ use std::sync::MutexGuard;
 use aes_gcm::Aes128Gcm;
 use aes_gcm::Aes256Gcm;
 use aes_gcm::AesGcm;
-use aes_gcm::Nonce;
-use aes_gcm::Tag;
-use aes_gcm::aead::AeadInPlace;
+use aes_gcm::aead::AeadInOut;
 use aes_gcm::aead::KeyInit as AeadKeyInit;
+use aes_gcm::aead::Nonce as AeadNonce;
+use aes_gcm::aead::Tag as AeadTag;
 use aes_gcm::aes::Aes192 as GcmAes192;
 use aes_gcm::aes::cipher::consts::U12;
 use cbc::cipher::BlockModeDecrypt;
@@ -210,8 +210,10 @@ fn gcm_encrypt_with<A>(
     plaintext: &[u8],
 ) -> Result<CipherEncryptResult, CipherError>
 where
-    A: AeadInPlace + AeadKeyInit,
+    A: AeadInOut + AeadKeyInit,
 {
+    let nonce =
+        AeadNonce::<A>::try_from(nonce).map_err(|_| CipherError::new(CipherErrorCode::Iv))?;
     let key_copy = Zeroizing::new(key.to_vec());
     let cipher =
         A::new_from_slice(&key_copy).map_err(|_| CipherError::new(CipherErrorCode::Key))?;
@@ -221,7 +223,7 @@ where
         .map_err(|_| CipherError::new(CipherErrorCode::Limit))?;
     buffer.extend_from_slice(plaintext);
     let tag = cipher
-        .encrypt_in_place_detached(Nonce::from_slice(nonce), aad, &mut buffer)
+        .encrypt_inout_detached(&nonce, aad, buffer.as_mut_slice().into())
         .map_err(|_| CipherError::new(CipherErrorCode::Limit))?;
     let mut tag_bytes = [0u8; TAG_LEN];
     tag_bytes.copy_from_slice(tag.as_slice());
@@ -239,8 +241,11 @@ fn gcm_decrypt_with<A>(
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, CipherError>
 where
-    A: AeadInPlace + AeadKeyInit,
+    A: AeadInOut + AeadKeyInit,
 {
+    let nonce =
+        AeadNonce::<A>::try_from(nonce).map_err(|_| CipherError::new(CipherErrorCode::Iv))?;
+    let tag = AeadTag::<A>::try_from(tag).map_err(|_| CipherError::new(CipherErrorCode::Tag))?;
     let key_copy = Zeroizing::new(key.to_vec());
     let cipher =
         A::new_from_slice(&key_copy).map_err(|_| CipherError::new(CipherErrorCode::Key))?;
@@ -250,12 +255,7 @@ where
         .map_err(|_| CipherError::new(CipherErrorCode::Limit))?;
     buffer.extend_from_slice(ciphertext);
     cipher
-        .decrypt_in_place_detached(
-            Nonce::from_slice(nonce),
-            aad,
-            &mut buffer,
-            Tag::from_slice(tag),
-        )
+        .decrypt_inout_detached(&nonce, aad, buffer.as_mut_slice().into(), &tag)
         .map_err(|_| CipherError::new(CipherErrorCode::Authentication))?;
     Ok(std::mem::take(&mut *buffer))
 }
@@ -1453,12 +1453,11 @@ fn gcm_encrypt_zeroizing(
     aad: &[u8],
     mut buffer: Zeroizing<Vec<u8>>,
 ) -> Result<(Vec<u8>, [u8; TAG_LEN]), CipherError> {
-    if nonce.len() != GCM_IV_LEN {
-        return Err(CipherError::new(CipherErrorCode::Iv));
-    }
+    let nonce = AeadNonce::<Aes256Gcm>::try_from(nonce)
+        .map_err(|_| CipherError::new(CipherErrorCode::Iv))?;
     let cipher = gcm_cipher(key)?;
     let tag = cipher
-        .encrypt_in_place_detached(Nonce::from_slice(nonce), aad, &mut buffer)
+        .encrypt_inout_detached(&nonce, aad, buffer.as_mut_slice().into())
         .map_err(|_| CipherError::new(CipherErrorCode::Limit))?;
     let mut tag_bytes = [0u8; TAG_LEN];
     tag_bytes.copy_from_slice(tag.as_slice());
@@ -1483,17 +1482,12 @@ fn gcm_decrypt_zeroizing(
     mut buffer: Zeroizing<Vec<u8>>,
     tag: &[u8; TAG_LEN],
 ) -> Result<Vec<u8>, CipherError> {
-    if nonce.len() != GCM_IV_LEN {
-        return Err(CipherError::new(CipherErrorCode::Iv));
-    }
+    let nonce = AeadNonce::<Aes256Gcm>::try_from(nonce)
+        .map_err(|_| CipherError::new(CipherErrorCode::Iv))?;
+    let tag = AeadTag::<Aes256Gcm>::from(*tag);
     let cipher = gcm_cipher(key)?;
     cipher
-        .decrypt_in_place_detached(
-            Nonce::from_slice(nonce),
-            aad,
-            &mut buffer,
-            Tag::from_slice(tag),
-        )
+        .decrypt_inout_detached(&nonce, aad, buffer.as_mut_slice().into(), &tag)
         .map_err(|_| CipherError::new(CipherErrorCode::Authentication))?;
     Ok(std::mem::take(&mut *buffer))
 }

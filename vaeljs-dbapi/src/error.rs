@@ -3,7 +3,7 @@
 use std::error::Error as StdError;
 use std::fmt;
 
-use neotales_dbapi::ErrorKind as ProviderErrorKind;
+use neotales_dbapi::{ConstraintKind, ErrorKind as ProviderErrorKind, InvalidArgumentReason};
 
 /// Stable error category, safe to match on and to use as a bounded metric label.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,13 +26,16 @@ pub enum ErrorKind {
 ///
 /// The display text is a fixed description. It never contains SQL, parameter
 /// values, configuration values, file paths, host names, user names, or driver
-/// error text. When the failure came from the provider, [`Error::database_kind`]
-/// exposes the provider's stable category.
+/// error text. When the failure came from the provider, [`Error::database_kind`],
+/// [`Error::reason`], and [`Error::constraint_kind`] expose its stable
+/// classifications.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Error {
     kind: ErrorKind,
     detail: &'static str,
     database_kind: Option<ProviderErrorKind>,
+    reason: Option<InvalidArgumentReason>,
+    constraint_kind: Option<ConstraintKind>,
 }
 
 impl Error {
@@ -43,6 +46,8 @@ impl Error {
             kind,
             detail,
             database_kind: None,
+            reason: None,
+            constraint_kind: None,
         }
     }
 
@@ -100,6 +105,18 @@ impl Error {
         self.database_kind
     }
 
+    /// Returns the provider's static invalid-argument reason, if present.
+    #[must_use]
+    pub const fn reason(self) -> Option<InvalidArgumentReason> {
+        self.reason
+    }
+
+    /// Returns the provider's static constraint classification, if present.
+    #[must_use]
+    pub const fn constraint_kind(self) -> Option<ConstraintKind> {
+        self.constraint_kind
+    }
+
     /// Returns the fixed description. It contains no user data.
     #[must_use]
     pub const fn detail(self) -> &'static str {
@@ -113,6 +130,8 @@ impl From<neotales_dbapi::DbError> for Error {
             kind: ErrorKind::Database,
             detail: "the database provider rejected the operation",
             database_kind: Some(error.kind()),
+            reason: error.reason(),
+            constraint_kind: error.constraint_kind(),
         }
     }
 }

@@ -19,8 +19,8 @@
 
 use std::fmt;
 
-use aes_gcm::aead::{AeadInPlace, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce, Tag};
+use aes_gcm::Aes256Gcm;
+use aes_gcm::aead::{AeadInOut, KeyInit, Nonce, Tag};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -197,10 +197,12 @@ fn seal_detached(
     if nonce.len() != NONCE_LEN {
         return Err(EnvelopeError::new(EnvelopeErrorCode::Format));
     }
+    let nonce = Nonce::<Aes256Gcm>::try_from(nonce)
+        .map_err(|_| EnvelopeError::new(EnvelopeErrorCode::Format))?;
     let cipher = cipher(key)?;
     let mut buffer = plaintext.to_vec();
     let tag = cipher
-        .encrypt_in_place_detached(Nonce::from_slice(nonce), associated_data, &mut buffer)
+        .encrypt_inout_detached(&nonce, associated_data, buffer.as_mut_slice().into())
         .map_err(|_| EnvelopeError::new(EnvelopeErrorCode::Limit))?;
     let mut tag_bytes = [0u8; TAG_LEN];
     tag_bytes.copy_from_slice(tag.as_slice());
@@ -218,15 +220,14 @@ fn open_detached(
     if nonce.len() != NONCE_LEN || tag.len() != TAG_LEN {
         return Err(EnvelopeError::new(EnvelopeErrorCode::Format));
     }
+    let nonce = Nonce::<Aes256Gcm>::try_from(nonce)
+        .map_err(|_| EnvelopeError::new(EnvelopeErrorCode::Format))?;
+    let tag = Tag::<Aes256Gcm>::try_from(tag)
+        .map_err(|_| EnvelopeError::new(EnvelopeErrorCode::Format))?;
     let cipher = cipher(key)?;
     let mut buffer = ciphertext.to_vec();
     cipher
-        .decrypt_in_place_detached(
-            Nonce::from_slice(nonce),
-            associated_data,
-            &mut buffer,
-            Tag::from_slice(tag),
-        )
+        .decrypt_inout_detached(&nonce, associated_data, buffer.as_mut_slice().into(), &tag)
         .map_err(|_| EnvelopeError::new(EnvelopeErrorCode::Authentication))?;
     Ok(buffer)
 }
@@ -300,8 +301,9 @@ fn encrypt_with_nonce(
     aad.extend_from_slice(&envelope);
     aad.extend_from_slice(associated_data);
 
+    let nonce_arr = Nonce::<Aes256Gcm>::from(nonce);
     let tag = cipher
-        .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut plaintext)
+        .encrypt_inout_detached(&nonce_arr, &aad, plaintext.as_mut_slice().into())
         .map_err(|_| EnvelopeError::new(EnvelopeErrorCode::Limit))?;
 
     envelope.extend_from_slice(&plaintext);
@@ -356,14 +358,12 @@ pub fn decrypt(
     let (body, tag) = envelope.split_at_mut(tag_start);
     let mut nonce = [0u8; NONCE_LEN];
     nonce.copy_from_slice(&body[HEADER_LEN..HEADER_LEN + NONCE_LEN]);
+    let nonce = Nonce::<Aes256Gcm>::from(nonce);
+    let tag = Tag::<Aes256Gcm>::try_from(&*tag)
+        .map_err(|_| EnvelopeError::new(EnvelopeErrorCode::Format))?;
     let ciphertext = &mut body[HEADER_LEN + NONCE_LEN..];
     cipher
-        .decrypt_in_place_detached(
-            Nonce::from_slice(&nonce),
-            &aad,
-            ciphertext,
-            Tag::from_slice(tag),
-        )
+        .decrypt_inout_detached(&nonce, &aad, ciphertext.into(), &tag)
         .map_err(|_| EnvelopeError::new(EnvelopeErrorCode::Authentication))?;
 
     envelope.drain(..HEADER_LEN + NONCE_LEN);

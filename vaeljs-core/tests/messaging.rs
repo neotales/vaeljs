@@ -1243,6 +1243,8 @@ fn messaging_tls_fails_closed_for_untrusted_and_hostname_mismatch() {
     )
     .expect("private key");
 
+    // Deliberately use the pure-Rust `ring` provider (`rustls 0.23.48` deprecated it in favor of `aws-lc-rs`).
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

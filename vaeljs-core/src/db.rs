@@ -681,6 +681,32 @@ fn value_to_v8<'s>(
         Value::F64(n) => Some(v8::Number::new(scope, *n).into()),
         Value::Text(text) => v8::String::new(scope, text).map(Into::into),
         Value::Bytes(bytes) => bytes_to_v8(scope, bytes.clone()).map(Into::into),
+        Value::Uuid(bytes) => {
+            let formatted = vaeljs_dbapi::wire::format_uuid_bytes(bytes);
+            v8::String::new(scope, &formatted).map(Into::into)
+        }
+        Value::Date(days) => {
+            let formatted = vaeljs_dbapi::wire::format_unix_date(*days)?;
+            v8::String::new(scope, &formatted).map(Into::into)
+        }
+        Value::Timestamp(micros) => {
+            let formatted = vaeljs_dbapi::wire::format_unix_timestamp(*micros)?;
+            v8::String::new(scope, &formatted).map(Into::into)
+        }
+        Value::TimestampTz(micros) => {
+            let formatted = vaeljs_dbapi::wire::format_unix_timestamptz(*micros)?;
+            v8::String::new(scope, &formatted).map(Into::into)
+        }
+        Value::Decimal(text) => v8::String::new(scope, text).map(Into::into),
+        Value::Json(json) => {
+            let json_str = v8::String::new(scope, json)?;
+            v8::tc_scope!(let tc, scope);
+            let parsed = v8::json::parse(tc, json_str);
+            if tc.has_caught() {
+                return None;
+            }
+            parsed
+        }
     }
 }
 

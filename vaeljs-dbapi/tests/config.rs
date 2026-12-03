@@ -212,3 +212,60 @@ fn sqlite_config_rejects_uri_prefixes_and_query_flags() {
         config.validate().expect(ok);
     }
 }
+
+#[test]
+fn network_tls_mode_and_ca_file_parse_strictly_with_redaction() {
+    use vaeljs_dbapi::TlsMode;
+
+    let verify_ca = DbConfig::from_json(
+        r#"{
+            "driver": "postgres",
+            "host": "db.internal",
+            "database": "app",
+            "user": "admin",
+            "tls_mode": "verify_full",
+            "ca_file": "/etc/ssl/private-ca.pem"
+        }"#,
+    )
+    .expect("verify_full with ca_file");
+    let net = verify_ca.network_options().expect("network");
+    assert_eq!(net.tls_mode(), TlsMode::VerifyFull);
+    assert!(net.tls_enabled());
+    assert_eq!(
+        net.ca_file().and_then(|p| p.to_str()),
+        Some("/etc/ssl/private-ca.pem")
+    );
+    let dbg = format!("{verify_ca:?} {net:?}");
+    assert!(!dbg.contains("/etc/ssl/private-ca.pem"), "{dbg}");
+
+    let insecure = DbConfig::from_json(
+        r#"{"driver":"mysql","host":"db.internal","database":"app","user":"admin","tls_mode":"insecure"}"#,
+    )
+    .expect("insecure mode");
+    let insecure_net = insecure.network_options().expect("network");
+    assert_eq!(insecure_net.tls_mode(), TlsMode::Insecure);
+    assert!(insecure_net.tls_enabled());
+
+    let plain = DbConfig::from_json(
+        r#"{"driver":"mssql","host":"db.internal","database":"app","user":"admin","tls":false,"tls_mode":"plaintext"}"#,
+    )
+    .expect("matching tls and tls_mode");
+    assert_eq!(
+        plain.network_options().expect("network").tls_mode(),
+        TlsMode::Plaintext
+    );
+
+    for bad in [
+        r#"{"driver":"postgres","host":"h","database":"d","user":"u","tls_mode":"require"}"#,
+        r#"{"driver":"postgres","host":"h","database":"d","user":"u","tls_mode":true}"#,
+        r#"{"driver":"postgres","host":"h","database":"d","user":"u","tls":false,"tls_mode":"verify_full"}"#,
+        r#"{"driver":"postgres","host":"h","database":"d","user":"u","tls":true,"tls_mode":"plaintext"}"#,
+        r#"{"driver":"postgres","host":"h","database":"d","user":"u","ca_file":"/etc/ssl/ca.pem"}"#,
+        r#"{"driver":"mysql","host":"h","database":"d","user":"u","tls_mode":"insecure","ca_file":"/etc/ssl/ca.pem"}"#,
+        r#"{"driver":"postgres","host":"h","database":"d","user":"u","tls_mode":"verify_full","ca_file":""}"#,
+        r#"{"driver":"postgres","host":"h","database":"d","user":"u","tls_mode":"verify_full","ca_file":123}"#,
+    ] {
+        let err = DbConfig::from_json(bad).expect_err(bad);
+        assert_eq!(err.kind(), ErrorKind::Config, "{bad}");
+    }
+}

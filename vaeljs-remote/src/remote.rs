@@ -4404,9 +4404,12 @@ mod tests {
             use rustls::pki_types::PrivateKeyDer;
             use rustls::pki_types::PrivatePkcs8KeyDer;
 
-            let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
+            let config = {
+                // Deliberately use the pure-Rust `ring` provider (`rustls 0.23.48` deprecated it in favor of `aws-lc-rs`).
+                #[allow(deprecated)]
+                let provider = Arc::new(rustls::crypto::ring::default_provider());
+                rustls::ServerConfig::builder_with_provider(provider)
+            }
             .with_safe_default_protocol_versions()
             .expect("server protocol versions")
             .with_no_client_auth()
@@ -4449,9 +4452,12 @@ mod tests {
             use rustls::pki_types::PrivateKeyDer;
             use rustls::pki_types::PrivatePkcs8KeyDer;
 
-            let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
+            let config = {
+                // Deliberately use the pure-Rust `ring` provider (`rustls 0.23.48` deprecated it in favor of `aws-lc-rs`).
+                #[allow(deprecated)]
+                let provider = Arc::new(rustls::crypto::ring::default_provider());
+                rustls::ServerConfig::builder_with_provider(provider)
+            }
             .with_safe_default_protocol_versions()
             .expect("server protocol versions")
             .with_no_client_auth()
@@ -4518,9 +4524,12 @@ mod tests {
                 .add(CertificateDer::from(cert_der.to_vec()))
                 .expect("trust test certificate");
             Arc::new(
-                rustls::ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
-                ))
+                {
+                    // Deliberately use the pure-Rust `ring` provider (`rustls 0.23.48` deprecated it in favor of `aws-lc-rs`).
+                    #[allow(deprecated)]
+                    let provider = Arc::new(rustls::crypto::ring::default_provider());
+                    rustls::ClientConfig::builder_with_provider(provider)
+                }
                 .with_safe_default_protocol_versions()
                 .expect("client protocol versions")
                 .with_root_certificates(roots)

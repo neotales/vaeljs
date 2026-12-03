@@ -27,7 +27,7 @@ members = [
 ]
 # The vendored crates are path dependencies and standalone packages; they must not
 # inherit this workspace's manifest or lint configuration.
-exclude = ["fuzz", "vaeljs-playground-wasm", "vendor/deno_core", "vendor/neotales-dbapi"]
+exclude = ["fuzz", "vaeljs-playground-wasm", "vendor/deno_core"]
 # The V8 runtime is the default build. QuickJS crates are opt-in with `-p`, so
 # `cargo build`, `cargo test`, and `cargo clippy` without a package selection do
 # not compile QuickJS or put `rquickjs` in the default dependency graph.
@@ -77,14 +77,10 @@ authors = ["NeoTales", "x0craft"]
 # an upstream release exposes the same seam.
 [patch.crates-io]
 deno_core = { path = "vendor/deno_core" }
-# Pinned copy of `neotales-dbapi` 0.0.0-alpha.0 with `Row::columns` and
-# `Row::column_name` exposed so `vael:db` can materialize JS row objects.
-# Documented in `vendor/neotales-dbapi/PATCH.md`.
-neotales-dbapi = { path = "vendor/neotales-dbapi" }
 
 [workspace.dependencies]
 aes = { version = "0.9.4", default-features = false }
-aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "alloc", "zeroize"] }
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
 # CBC mode for the `createEncryptor`/`createDecryptor` surface. The crate is
 # already present in the graph through `neotales-age`; this direct dependency
 # reuses the reviewed 0.2.1 version. `block-padding` supplies PKCS#7 and the
@@ -143,7 +139,7 @@ vaeljs-ssh-core = { version = "0.0.0-alpha.1", path = "vaeljs-ssh-core" }
 # Engine-neutral Go text/template and Sprig core for `vael:template`. Has no JS
 # engine or Tokio dependency.
 vaeljs-template-core = { version = "0.0.0-alpha.1", path = "vaeljs-template-core" }
-base64 = "0.22.1"
+base64 = "0.23.1"
 crc32fast = "1.5.5"
 flate2 = "1.1.11"
 indexmap = { version = "2.14.2", features = ["serde"] }
@@ -163,7 +159,7 @@ hyper-util = { version = "0.1", features = ["tokio", "http1"] }
 # reviewed versions directly.
 # SIMD BLAKE3 and RustCrypto BLAKE2b/BLAKE2s (reusing workspace digest 0.11.3 and zeroize 1.9.0).
 blake2 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
-blake3 = { version = "1.8.8", features = ["zeroize"] }
+blake3 = { version = "1.8.9", features = ["zeroize"] }
 hmac = { version = "0.13.0", default-features = false }
 pbkdf2 = { version = "0.13.0", default-features = false, features = ["sha2"] }
 scrypt = { version = "0.12.0", default-features = false }
@@ -173,37 +169,38 @@ scrypt = { version = "0.12.0", default-features = false }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = { version = "0.11.1", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.11.3", default-features = false, features = ["alloc"] }
 # Best-effort clearing of password and salt copies made by the password
 # hashing module. It is not a complete zeroization guarantee; see the module
 # documentation.
+# Held at 1.9.0 because `neotales-ssh`, `neotales-x509`, `neotales-dbapi-mysql`,
+# and `neotales-dbapi-mssql` pin `zeroize = "=1.9.0"`.
 zeroize = "1.9.0"
 # Pinned to the reviewed alpha. The age v1 wire format is stable; the Rust API
 # is not, so a version bump is a deliberate review, not an automatic update.
+# Held at `=0.0.0-alpha.1` because `0.0.0-alpha.2`/`0.0.0-alpha.3` pin
+# `zeroize = "=1.9.1"`, which conflicts with `zeroize = "=1.9.0"` in
+# `neotales-ssh` / `neotales-dbapi-*`.
 neotales-age = "=0.0.0-alpha.1"
 # Pinned for the same reason: SSH wire formats are stable, but this crate is an
 # alpha and its Rust API can change. It declares rust-version 1.100, the same
 # floor as this workspace.
-neotales-ssh = "=0.0.0-alpha.1"
-# Driver-neutral contract and the SQLite provider, published from neotales/rs-db.
-# Both are alpha releases of the same version, so they are pinned exactly.
-neotales-dbapi = "=0.0.0-alpha.0"
-neotales-dbapi-sqlite = "=0.0.0-alpha.0"
-# Pure-rustls async SQL drivers for opt-in `vael:db` network backends.
-# `sqlx` 0.9.1 is already present in the lock graph via `neotales-dbapi-sqlite`
-# (with `runtime-tokio` and `tls-rustls-ring`); `futures-util` 0.3.34 is also
-# already locked. `tiberius` and `tokio-util` provide pure-rustls TDS/MSSQL.
-futures-util = "0.3.34"
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring"] }
-tiberius = { version = "0.13.0", default-features = false, features = ["rustls", "rustls-webpki-roots", "tds73", "tds80"] }
-tokio-util = { version = "0.7", features = ["compat"] }
+neotales-ssh = "=0.0.0-alpha.2"
+# Driver-neutral contract and pure-Rust providers, published from neotales/rs-db.
+# All are alpha releases of the same version, so they are pinned exactly.
+neotales-dbapi = "=0.0.0-alpha.1"
+neotales-dbapi-sqlite = "=0.0.0-alpha.1"
+neotales-dbapi-postgres = "=0.0.0-alpha.1"
+neotales-dbapi-mysql = "=0.0.0-alpha.1"
+neotales-dbapi-mariadb = "=0.0.0-alpha.1"
+neotales-dbapi-mssql = "=0.0.0-alpha.1"
 # Pure Go text/template engine and deterministic Sprig helper library. Both are
 # alpha releases with unstable Rust APIs, so they are pinned exactly.
 neotales-gotmpl = "=0.0.0-alpha.1"
 neotales-sprig = "=0.0.0-alpha.1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net", "sync", "signal"] }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1.16.0"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1.0.12"
