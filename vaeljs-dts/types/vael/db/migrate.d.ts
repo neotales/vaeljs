@@ -52,6 +52,19 @@ declare module "vael:db/migrate" {
     | "IO";
 
   /**
+   * Narrow structural database handle satisfied by any `Database<DB>`
+   * regardless of schema generic parameter `DB`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface MigrationDatabase {
+    /** Native SQL dialect of this handle. @since 0.0.0-alpha.2 */
+    readonly dialect: import("vael:db").DbDialect;
+    /** Close the database pool handle. @since 0.0.0-alpha.2 */
+    close(): Promise<void>;
+  }
+
+  /**
    * Database target accepted by `vael:db/migrate` operations: an open
    * `Database` handle, a `DbConfig` object, or a DSN string (`sqlite:`,
    * `postgres://`, `mysql://`, `mariadb://`, `mssql://`).
@@ -59,7 +72,7 @@ declare module "vael:db/migrate" {
    * @since 0.0.0-alpha.2
    */
   export type MigrationTarget =
-    | import("vael:db").Database<import("vael:db").DbSchema>
+    | MigrationDatabase
     | import("vael:db").DbConfig
     | string;
 

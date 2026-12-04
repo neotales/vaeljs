@@ -367,7 +367,7 @@ declare module "vael:db" {
    *
    * @since 0.0.0-alpha.2
    */
-  export interface AnySelectBuilder<out SelectedRow extends DbRow = DbRow> {
+  export interface AnySelectBuilder<out SelectedRow = DbRow> {
     /** Render this query for `dialect` (or the bound handle's dialect). @since 0.0.0-alpha.2 */
     toSql(dialect?: DbDialect): RenderedSql;
     /** Execute and return all matching rows (bounded by `DbQueryOptions`). @since 0.0.0-alpha.2 */
@@ -393,7 +393,7 @@ declare module "vael:db" {
    *
    * @since 0.0.0-alpha.2
    */
-  export interface AnyMutationBuilder<out ReturningRow extends DbRow = never> {
+  export interface AnyMutationBuilder<out ReturningRow = never> {
     readonly __vaelReturning?: ReturningRow;
     /** Render this mutation query for `dialect` (or the bound handle's dialect). @since 0.0.0-alpha.2 */
     toSql(dialect?: DbDialect): RenderedSql;
@@ -418,7 +418,7 @@ declare module "vael:db" {
    *
    * @since 0.0.0-alpha.2
    */
-  export interface ExprBuilder<Row extends DbRow = DbRow> {
+  export interface ExprBuilder<Row = DbRow> {
     /** Reference an unqualified column in `Row`. @since 0.0.0-alpha.2 */
     col<K extends keyof Row & string>(column: K): DbExpr<Row[K]>;
     /** Reference a table-qualified column (`table.column`). @since 0.0.0-alpha.2 */
@@ -520,32 +520,32 @@ declare module "vael:db" {
     /** Build `column IN (...)` from a value list or scalar subquery. @since 0.0.0-alpha.2 */
     inList<K extends keyof Row & string>(
       column: K,
-      values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder,
+      values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder<unknown>,
     ): DbExpr<boolean>;
     /** Build `lhs IN (...)` from a value list or scalar subquery. @since 0.0.0-alpha.2 */
     inList(
       lhs: DbExpr<unknown> | DbColumnRef | string,
-      values: readonly DbParamValue[] | AnySelectBuilder,
+      values: readonly DbParamValue[] | AnySelectBuilder<unknown>,
     ): DbExpr<boolean>;
     /** Alias for `inList`. @since 0.0.0-alpha.2 */
     in(
       lhs: DbExpr<unknown> | DbColumnRef | string,
-      values: readonly DbParamValue[] | AnySelectBuilder,
+      values: readonly DbParamValue[] | AnySelectBuilder<unknown>,
     ): DbExpr<boolean>;
     /** Build `column NOT IN (...)` from a value list or scalar subquery. @since 0.0.0-alpha.2 */
     notInList<K extends keyof Row & string>(
       column: K,
-      values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder,
+      values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder<unknown>,
     ): DbExpr<boolean>;
     /** Build `lhs NOT IN (...)` from a value list or scalar subquery. @since 0.0.0-alpha.2 */
     notInList(
       lhs: DbExpr<unknown> | DbColumnRef | string,
-      values: readonly DbParamValue[] | AnySelectBuilder,
+      values: readonly DbParamValue[] | AnySelectBuilder<unknown>,
     ): DbExpr<boolean>;
     /** Alias for `notInList`. @since 0.0.0-alpha.2 */
     notIn(
       lhs: DbExpr<unknown> | DbColumnRef | string,
-      values: readonly DbParamValue[] | AnySelectBuilder,
+      values: readonly DbParamValue[] | AnySelectBuilder<unknown>,
     ): DbExpr<boolean>;
     /** Build `column IS NULL`. @since 0.0.0-alpha.2 */
     isNull(column: (keyof Row & string) | DbExpr<unknown> | DbColumnRef): DbExpr<boolean>;
@@ -607,9 +607,9 @@ declare module "vael:db" {
       elseExpr?: unknown,
     ): DbExpr<V>;
     /** Build an `EXISTS (SELECT ...)` predicate. @since 0.0.0-alpha.2 */
-    exists(subquery: AnySelectBuilder): DbExpr<boolean>;
+    exists(subquery: AnySelectBuilder<unknown>): DbExpr<boolean>;
     /** Embed a scalar `SelectBuilder` as a parenthesized subquery expression. @since 0.0.0-alpha.2 */
-    subquery<V = unknown>(subquery: AnySelectBuilder): DbExpr<V>;
+    subquery<V = unknown>(subquery: AnySelectBuilder<unknown>): DbExpr<V>;
     /** Embed a validated raw SQL expression fragment (`sql.raw` semantics). @since 0.0.0-alpha.2 */
     raw(fragment: SqlFragment | string, params?: readonly DbParamValue[]): DbExpr<unknown>;
     /** Select a dialect-specific expression with an optional default fallback. @since 0.0.0-alpha.2 */
@@ -625,18 +625,22 @@ declare module "vael:db" {
       ? T
       : never;
 
-  type ResolveTableRow<DB extends DbSchema, T> = TableNameOf<T> extends keyof DB
-    ? DB[TableNameOf<T>]
+  type DbRowFor<DB, K> = K extends keyof DB
+    ? DB[K] extends object
+      ? DB[K]
+      : DbRow
     : DbRow;
 
-  type MergeSelected<TableRow extends DbRow, Current extends DbRow, Next extends DbRow> =
+  type ResolveTableRow<DB, T> = DbRowFor<DB, TableNameOf<T>>;
+
+  type MergeSelected<TableRow, Current, Next> =
     [TableRow] extends [Current]
       ? [Current] extends [TableRow]
         ? Next
         : Current & Next
       : Current & Next;
 
-  type JoinSelectedRow<TableRow extends DbRow, SelectedRow extends DbRow> =
+  type JoinSelectedRow<TableRow, SelectedRow> =
     [TableRow] extends [SelectedRow]
       ? [SelectedRow] extends [TableRow]
         ? DbRow
@@ -654,10 +658,10 @@ declare module "vael:db" {
    * @since 0.0.0-alpha.2
    */
   export interface SelectBuilder<
-    DB extends DbSchema = DbSchema,
+    DB = DbSchema,
     T extends string = string,
-    TableRow extends DbRow = T extends keyof DB ? DB[T] : DbRow,
-    SelectedRow extends DbRow = TableRow,
+    TableRow = DbRowFor<DB, T>,
+    SelectedRow = TableRow,
   > extends AnySelectBuilder<SelectedRow> {
     /**
      * Set or replace the `FROM` table or CTE name.
@@ -668,9 +672,9 @@ declare module "vael:db" {
       table: NextT,
     ): SelectBuilder<DB, TableNameOf<NextT>, ResolveTableRow<DB, NextT>, ResolveTableRow<DB, NextT>>;
     /** Attach a non-recursive Common Table Expression (`WITH name AS (...)`). @since 0.0.0-alpha.2 */
-    with(name: string, cte: AnySelectBuilder): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    with(name: string, cte: AnySelectBuilder<unknown>): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Attach a recursive Common Table Expression (`WITH RECURSIVE name AS (...)`). @since 0.0.0-alpha.2 */
-    withRecursive(name: string, cte: AnySelectBuilder): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    withRecursive(name: string, cte: AnySelectBuilder<unknown>): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Emit `SELECT DISTINCT`. @since 0.0.0-alpha.2 */
     distinct(): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /**
@@ -757,22 +761,22 @@ declare module "vael:db" {
     /** Add `AND column IN (...)`. @since 0.0.0-alpha.2 */
     whereIn<K extends keyof TableRow & string>(
       column: K,
-      values: readonly (TableRow[K] | DbTypedParam)[] | AnySelectBuilder,
+      values: readonly (TableRow[K] | DbTypedParam)[] | AnySelectBuilder<unknown>,
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Add `AND lhs IN (...)`. @since 0.0.0-alpha.2 */
     whereIn(
       column: DbColumnRef | DbExpr<unknown>,
-      values: readonly DbParamValue[] | AnySelectBuilder,
+      values: readonly DbParamValue[] | AnySelectBuilder<unknown>,
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Add `AND column NOT IN (...)`. @since 0.0.0-alpha.2 */
     whereNotIn<K extends keyof TableRow & string>(
       column: K,
-      values: readonly (TableRow[K] | DbTypedParam)[] | AnySelectBuilder,
+      values: readonly (TableRow[K] | DbTypedParam)[] | AnySelectBuilder<unknown>,
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Add `AND lhs NOT IN (...)`. @since 0.0.0-alpha.2 */
     whereNotIn(
       column: DbColumnRef | DbExpr<unknown>,
-      values: readonly DbParamValue[] | AnySelectBuilder,
+      values: readonly DbParamValue[] | AnySelectBuilder<unknown>,
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Add `AND column IS NULL`. @since 0.0.0-alpha.2 */
     whereNull(column: (keyof TableRow & string) | DbColumnRef | DbExpr<unknown>): SelectBuilder<DB, T, TableRow, SelectedRow>;
@@ -811,9 +815,9 @@ declare module "vael:db" {
     /** Add dialect-portable case-insensitive `AND lhs ILIKE pattern`. @since 0.0.0-alpha.2 */
     whereILike(column: DbColumnRef | DbExpr<unknown>, pattern: string): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Add `AND EXISTS (subquery)`. @since 0.0.0-alpha.2 */
-    whereExists(subquery: AnySelectBuilder): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    whereExists(subquery: AnySelectBuilder<unknown>): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Conditionally transform this builder when `condition` is truthy. @since 0.0.0-alpha.2 */
-    when<NextSelectedRow extends DbRow = SelectedRow>(
+    when<NextSelectedRow = SelectedRow>(
       condition: unknown,
       apply: (q: SelectBuilder<DB, T, TableRow, SelectedRow>) => SelectBuilder<DB, T, TableRow, NextSelectedRow>,
     ): SelectBuilder<DB, T, TableRow, NextSelectedRow>;
@@ -922,13 +926,13 @@ declare module "vael:db" {
      */
     forShare(): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Combine with another query using `UNION`. @since 0.0.0-alpha.2 */
-    union(other: AnySelectBuilder): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    union(other: AnySelectBuilder<unknown>): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Combine with another query using `UNION ALL`. @since 0.0.0-alpha.2 */
-    unionAll(other: AnySelectBuilder): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    unionAll(other: AnySelectBuilder<unknown>): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Combine with another query using `INTERSECT`. @since 0.0.0-alpha.2 */
-    intersect(other: AnySelectBuilder): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    intersect(other: AnySelectBuilder<unknown>): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Combine with another query using `EXCEPT`. @since 0.0.0-alpha.2 */
-    except(other: AnySelectBuilder): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    except(other: AnySelectBuilder<unknown>): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Merge per-query execution options (`maxRows`, `maxBytes`, `timeoutMs`). @since 0.0.0-alpha.2 */
     options(opts: DbQueryOptions): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /**
@@ -960,10 +964,10 @@ declare module "vael:db" {
    * @since 0.0.0-alpha.2
    */
   export interface InsertBuilder<
-    DB extends DbSchema = DbSchema,
+    DB = DbSchema,
     T extends string = string,
-    Row extends DbRow = T extends keyof DB ? DB[T] : DbRow,
-    ReturningRow extends DbRow = never,
+    Row = DbRowFor<DB, T>,
+    ReturningRow = never,
   > extends AnyMutationBuilder<ReturningRow> {
     /**
      * Append one or more rows to insert. Keys set to `undefined` are omitted
@@ -1060,10 +1064,10 @@ declare module "vael:db" {
    * @since 0.0.0-alpha.2
    */
   export interface UpdateBuilder<
-    DB extends DbSchema = DbSchema,
+    DB = DbSchema,
     T extends string = string,
-    Row extends DbRow = T extends keyof DB ? DB[T] : DbRow,
-    ReturningRow extends DbRow = never,
+    Row = DbRowFor<DB, T>,
+    ReturningRow = never,
   > extends AnyMutationBuilder<ReturningRow> {
     /**
      * Assign multiple columns (`undefined` keys are skipped for PATCH semantics;
@@ -1128,22 +1132,22 @@ declare module "vael:db" {
     /** Add `AND column IN (...)`. @since 0.0.0-alpha.2 */
     whereIn<K extends keyof Row & string>(
       column: K,
-      values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder,
+      values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder<unknown>,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
     /** Add `AND lhs IN (...)`. @since 0.0.0-alpha.2 */
     whereIn(
       column: DbColumnRef | DbExpr<unknown>,
-      values: readonly DbParamValue[] | AnySelectBuilder,
+      values: readonly DbParamValue[] | AnySelectBuilder<unknown>,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
     /** Add `AND column NOT IN (...)`. @since 0.0.0-alpha.2 */
     whereNotIn<K extends keyof Row & string>(
       column: K,
-      values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder,
+      values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder<unknown>,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
     /** Add `AND lhs NOT IN (...)`. @since 0.0.0-alpha.2 */
     whereNotIn(
       column: DbColumnRef | DbExpr<unknown>,
-      values: readonly DbParamValue[] | AnySelectBuilder,
+      values: readonly DbParamValue[] | AnySelectBuilder<unknown>,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
     /** Add `AND column IS NULL`. @since 0.0.0-alpha.2 */
     whereNull(column: (keyof Row & string) | DbColumnRef | DbExpr<unknown>): UpdateBuilder<DB, T, Row, ReturningRow>;
@@ -1219,10 +1223,10 @@ declare module "vael:db" {
    * @since 0.0.0-alpha.2
    */
   export interface DeleteBuilder<
-    DB extends DbSchema = DbSchema,
+    DB = DbSchema,
     T extends string = string,
-    Row extends DbRow = T extends keyof DB ? DB[T] : DbRow,
-    ReturningRow extends DbRow = never,
+    Row = DbRowFor<DB, T>,
+    ReturningRow = never,
   > extends AnyMutationBuilder<ReturningRow> {
     /** Add an `AND` equality condition (`column = value`). @since 0.0.0-alpha.2 */
     where<K extends keyof Row & string>(
@@ -1273,22 +1277,22 @@ declare module "vael:db" {
     /** Add `AND column IN (...)`. @since 0.0.0-alpha.2 */
     whereIn<K extends keyof Row & string>(
       column: K,
-      values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder,
+      values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder<unknown>,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
     /** Add `AND lhs IN (...)`. @since 0.0.0-alpha.2 */
     whereIn(
       column: DbColumnRef | DbExpr<unknown>,
-      values: readonly DbParamValue[] | AnySelectBuilder,
+      values: readonly DbParamValue[] | AnySelectBuilder<unknown>,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
     /** Add `AND column NOT IN (...)`. @since 0.0.0-alpha.2 */
     whereNotIn<K extends keyof Row & string>(
       column: K,
-      values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder,
+      values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder<unknown>,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
     /** Add `AND lhs NOT IN (...)`. @since 0.0.0-alpha.2 */
     whereNotIn(
       column: DbColumnRef | DbExpr<unknown>,
-      values: readonly DbParamValue[] | AnySelectBuilder,
+      values: readonly DbParamValue[] | AnySelectBuilder<unknown>,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
     /** Add `AND column IS NULL`. @since 0.0.0-alpha.2 */
     whereNull(column: (keyof Row & string) | DbColumnRef | DbExpr<unknown>): DeleteBuilder<DB, T, Row, ReturningRow>;
@@ -1362,7 +1366,7 @@ declare module "vael:db" {
    *
    * @since 0.0.0-alpha.2
    */
-  export interface BoundSqlRunner<Row extends DbRow = DbRow> {
+  export interface BoundSqlRunner<Row = DbRow> {
     /** Merge per-query execution options (`maxRows`, `maxBytes`, `timeoutMs`). @since 0.0.0-alpha.2 */
     options(opts: DbQueryOptions): BoundSqlRunner<Row>;
     /** Render this template for `dialect` (or the bound handle's dialect). @since 0.0.0-alpha.2 */
@@ -1436,7 +1440,7 @@ declare module "vael:db" {
    *
    * @since 0.0.0-alpha.0
    */
-  export interface DatabaseHandle<DB extends DbSchema = DbSchema> {
+  export interface DatabaseHandle<DB = DbSchema> {
     /**
      * Native SQL dialect of this handle (`"sqlite" | "postgres" | "mysql" | "mariadb" | "mssql"`).
      *
@@ -1485,7 +1489,7 @@ declare module "vael:db" {
      *
      * @since 0.0.0-alpha.2
      */
-    sql<Row extends DbRow = DbRow>(
+    sql<Row = DbRow>(
       strings: TemplateStringsArray,
       ...values: readonly unknown[]
     ): BoundSqlRunner<Row>;
@@ -1495,7 +1499,7 @@ declare module "vael:db" {
      *
      * @since 0.0.0-alpha.2
      */
-    run<Row extends DbRow = DbRow>(
+    run<Row = DbRow>(
       query: AnySelectBuilder<Row>,
       options?: DbQueryOptions,
     ): Promise<Row[]>;
@@ -1505,7 +1509,7 @@ declare module "vael:db" {
      *
      * @since 0.0.0-alpha.2
      */
-    run<ReturningRow extends DbRow = never>(
+    run<ReturningRow = never>(
       query: AnyMutationBuilder<ReturningRow>,
       options?: DbQueryOptions,
     ): Promise<[ReturningRow] extends [never] ? DbExecuteResult : ReturningRow[]>;
@@ -1514,7 +1518,7 @@ declare module "vael:db" {
      *
      * @since 0.0.0-alpha.2
      */
-    run<Row extends DbRow = DbRow>(
+    run<Row = DbRow>(
       fragment: SqlFragment,
       options?: DbQueryOptions,
     ): Promise<Row[]>;
@@ -1531,7 +1535,7 @@ declare module "vael:db" {
      * @since 0.0.0-alpha.2
      */
     execute(
-      query: SqlFragment | AnyMutationBuilder<DbRow>,
+      query: SqlFragment | AnyMutationBuilder<unknown>,
       options?: DbQueryOptions,
     ): Promise<DbExecuteResult>;
 
@@ -1552,7 +1556,7 @@ declare module "vael:db" {
      *
      * @since 0.0.0-alpha.2
      */
-    query<Row extends DbRow = DbRow>(
+    query<Row = DbRow>(
       query: SqlFragment | AnySelectBuilder<Row> | AnyMutationBuilder<Row>,
       options?: DbQueryOptions,
     ): Promise<Row[]>;
@@ -1570,7 +1574,7 @@ declare module "vael:db" {
      *
      * @since 0.0.0-alpha.2
      */
-    queryOne<Row extends DbRow = DbRow>(
+    queryOne<Row = DbRow>(
       query: SqlFragment | AnySelectBuilder<Row> | AnyMutationBuilder<Row>,
       options?: DbQueryOptions,
     ): Promise<Row | null>;
@@ -1598,7 +1602,7 @@ declare module "vael:db" {
    *
    * @since 0.0.0-alpha.2
    */
-  export interface Transaction<DB extends DbSchema = DbSchema> extends DatabaseHandle<DB> {
+  export interface Transaction<DB = DbSchema> extends DatabaseHandle<DB> {
     /**
      * Execute `fn` inside a named SQL savepoint (`SAVEPOINT` -> `RELEASE` on
      * resolve, `ROLLBACK TO` + `RELEASE` on reject).
@@ -1625,7 +1629,7 @@ declare module "vael:db" {
    *
    * @since 0.0.0-alpha.0
    */
-  export interface Database<DB extends DbSchema = DbSchema> extends DatabaseHandle<DB> {
+  export interface Database<DB = DbSchema> extends DatabaseHandle<DB> {
     /**
      * Execute `fn` inside a database transaction (`COMMIT` on resolve, `ROLLBACK` on reject).
      *
@@ -1674,9 +1678,9 @@ declare module "vael:db" {
    *
    * @since 0.0.0-alpha.2
    */
-  export function select<DB extends DbSchema = DbSchema>(): SelectBuilder<DB, string, DbRow, DbRow>;
+  export function select<DB = DbSchema>(): SelectBuilder<DB, string, DbRow, DbRow>;
   export function select<
-    DB extends DbSchema = DbSchema,
+    DB = DbSchema,
     T extends (keyof DB & string) | (string & {}) | DbTableRef = string,
   >(table: T): SelectBuilder<DB, TableNameOf<T>, ResolveTableRow<DB, T>, ResolveTableRow<DB, T>>;
 
@@ -1686,8 +1690,8 @@ declare module "vael:db" {
    * @since 0.0.0-alpha.2
    */
   export function insertInto<
-    DB extends DbSchema = DbSchema,
-    T extends (keyof DB & string) | DbTableRef = string,
+    DB = DbSchema,
+    T extends (keyof DB & string) | DbTableRef = keyof DB & string,
   >(table: T): InsertBuilder<DB, TableNameOf<T>, ResolveTableRow<DB, T>>;
 
   /**
@@ -1696,8 +1700,8 @@ declare module "vael:db" {
    * @since 0.0.0-alpha.2
    */
   export function update<
-    DB extends DbSchema = DbSchema,
-    T extends (keyof DB & string) | DbTableRef = string,
+    DB = DbSchema,
+    T extends (keyof DB & string) | DbTableRef = keyof DB & string,
   >(table: T): UpdateBuilder<DB, TableNameOf<T>, ResolveTableRow<DB, T>>;
 
   /**
@@ -1706,8 +1710,8 @@ declare module "vael:db" {
    * @since 0.0.0-alpha.2
    */
   export function deleteFrom<
-    DB extends DbSchema = DbSchema,
-    T extends (keyof DB & string) | DbTableRef = string,
+    DB = DbSchema,
+    T extends (keyof DB & string) | DbTableRef = keyof DB & string,
   >(table: T): DeleteBuilder<DB, TableNameOf<T>, ResolveTableRow<DB, T>>;
 
   /**
@@ -1715,7 +1719,7 @@ declare module "vael:db" {
    *
    * @since 0.0.0-alpha.0
    */
-  export function open<DB extends DbSchema = DbSchema>(
+  export function open<DB = DbSchema>(
     config: DbConfig | string,
   ): Promise<Database<DB>>;
 
@@ -1724,7 +1728,7 @@ declare module "vael:db" {
    *
    * @since 0.0.0-alpha.0
    */
-  export function openSqlite<DB extends DbSchema = DbSchema>(
+  export function openSqlite<DB = DbSchema>(
     database?: string,
   ): Promise<Database<DB>>;
 }
