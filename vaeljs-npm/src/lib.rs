@@ -76,3 +76,8 @@ pub use specifier::{
     split_bare_package_specifier,
 };
 pub use tarball::{NpmLimits, PackageTree, TarballError, TarballIngestor, TreeFileEntry};
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+#[allow(missing_docs)]
+mod readme_doctests {}

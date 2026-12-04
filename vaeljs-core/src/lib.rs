@@ -559,3 +559,8 @@ pub mod test_support {
         crate::crypto_shamir::zeroized_worker_results()
     }
 }
+
+#[cfg(all(doctest, feature = "node-compat"))]
+#[doc = include_str!("../README.md")]
+#[allow(missing_docs)]
+mod readme_doctests {}

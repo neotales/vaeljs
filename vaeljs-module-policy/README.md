@@ -1,0 +1,91 @@
+# vaeljs-module-policy
+
+Engine-independent module format and path policy shared by `vaeljs` runtimes.
+
+By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0craft).
+
+[![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/vaeljs)
+
+<!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
+
+## Install 📦
+
+```sh
+cargo add vaeljs-module-policy
+```
+
+To enable deterministic test-glob expansion or erasable TypeScript stripping:
+
+```sh
+cargo add vaeljs-module-policy --features test-glob,typescript
+```
+
+## What you can do 🔧
+
+**Classify module formats, package-boundary rules, and path specifiers (zero dependencies).**
+
+```rust
+use std::path::Path;
+use vaeljs_module_policy::{
+    ModuleFormat, PackageType, is_path_specifier, module_format, package_module_format,
+};
+
+assert_eq!(module_format(Path::new("main.ts")), Ok(ModuleFormat::TypeScript));
+assert_eq!(module_format(Path::new("main.mjs")), Ok(ModuleFormat::JavaScript));
+assert!(module_format(Path::new("legacy.cjs")).is_err());
+
+// Inside packages, .js and .ts require "type": "module" in nearest package.json.
+assert_eq!(
+    package_module_format(Path::new("index.js"), PackageType::Module),
+    Ok(ModuleFormat::JavaScript)
+);
+assert!(package_module_format(Path::new("index.js"), PackageType::Unspecified).is_err());
+
+assert!(is_path_specifier("./mod.ts"));
+assert!(!is_path_specifier("vael:fs"));
+```
+
+**Erase TypeScript syntax while preserving source positions (`typescript` feature) and expand test globs (`test-glob` feature).**
+
+```rust
+use url::Url;
+use vaeljs_module_policy::typescript::strip;
+
+let specifier = Url::parse("file:///work/main.ts").unwrap();
+let js = strip(&specifier, "export const answer: number = 42;\n".to_owned()).unwrap();
+assert!(js.contains("export const answer"));
+assert!(!js.contains(": number"));
+```
+
+## Scope
+
+`vaeljs-module-policy` holds the module-classification and stripping decisions shared by both `vaeljs-core` (V8) and `vaeljs-lite-core` (QuickJS) so both runtimes accept and reject the exact same module extensions, package-boundary rules, and TypeScript syntax with identical diagnostics:
+
+* **Zero engine dependencies:** Carries `#![forbid(unsafe_code)]` and zero `v8`, `deno_core`, or `rquickjs` dependencies.
+* **Zero dependencies by default:** With `default = []`, `module_format`, `package_module_format`, and `is_path_specifier` have zero external dependencies and perform zero I/O.
+* **Runtime separation:** Reading files, loading modules, and raising JS errors remain in each runtime crate.
+
+## Features
+
+| Feature | Default | What It Enables |
+| --- | --- | --- |
+| `test-glob` | No | `vaeljs_module_policy::test_glob::expand` deterministic case-sensitive test-file globbing (`glob`) |
+| `typescript` | No | `vaeljs_module_policy::typescript::strip` erasable TypeScript stripping preserving line/column positions (`deno_ast`, `url`) |
+
+## Limitations
+
+* **Name-only classification:** `module_format` and `package_module_format` inspect file names only and do not open files. Extensionless files are treated as JavaScript at the top level (`module_format`) but rejected inside packages (`package_module_format`).
+* **Strict ESM only:** `.cjs`, `.cts`, `.d.ts`/`.d.mts`/`.d.cts`, `.tsx`/`.jsx`, `.json`, `.wasm`, and `.node` fail closed.
+* **Erasable TypeScript only (`typescript` feature):** Type stripping does not type-check and rejects non-erasable constructs (`enum`, `namespace`, parameter properties, `import = require(...)`, `export = ...`, angle-bracket assertions).
+
+## Verification
+
+```sh
+cargo test -p vaeljs-module-policy --all-features --all-targets
+cargo test -p vaeljs-module-policy --all-targets
+cargo clippy -p vaeljs-module-policy --all-features --all-targets -- -D warnings
+cargo doc -p vaeljs-module-policy --all-features --no-deps
+```
+
+## Licence 📜
+MIT. See [LICENSE.md](LICENSE.md).

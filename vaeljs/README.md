@@ -1,0 +1,145 @@
+# vaeljs
+
+Command-line ECMAScript and erasable TypeScript runtime built on `vaeljs-core`.
+
+By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0craft).
+
+[![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/vaeljs)
+
+<!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
+
+## Install 📦
+
+```sh
+cargo install vaeljs --locked
+```
+
+Prebuilt release archives (`vjs`) for 6 targets (`linux`, `macos`, `windows` × `amd64`, `arm64`) with `SHA256SUMS.txt` and bundled `types/` are published on [GitHub Releases](https://github.com/neotales/vaeljs/releases).
+
+Enable opt-in SQL drivers (`vael-db-postgres`, `vael-db-mysql`, `vael-db-mariadb`, `vael-db-mssql`, `vael-db-all`) or messaging clients (`vael-redis`, `vael-nats`, `vael-amqp`, `vael-messaging`) when installing from source:
+
+```sh
+cargo install vaeljs --locked --features vael-db-all,vael-messaging
+```
+
+## What you can do 🔧
+
+**Run ECMAScript and erasable TypeScript files, tests, declarations, LSP, and SQL migrations from the CLI.**
+
+```sh
+# Execute a local module or (with opt-in) an https:/gh:/jsr: URL
+vjs app.ts
+vjs --allow-remote https://example.test/mod.ts
+
+# Run each test file in an isolated V8 runtime
+vjs test "tests/js/shared/*.test.*"
+
+# Emit .d.ts declarations for editors
+vjs types --out-dir ./types
+
+# Start the built-in LSP server over stdio
+vjs lsp --stdio
+
+# Inspect and apply SQL migrations (via vaeljs-dbapi)
+vjs db migrate status
+vjs db migrate up
+```
+
+**Run async-first SSH commands and SFTP transfers (`vael:ssh`).** `vjs` provides both async worker-pool methods (`connect`, `conn.exec`, `conn.sftp.*`, `await using`) and `*Sync` counterparts with mandatory `hostKey` or `knownHosts` verification:
+
+```ts
+import { connect } from "vael:ssh";
+
+await using conn = await connect({
+  host: "127.0.0.1",
+  port: 2222,
+  username: "deploy",
+  knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+  agent: true,
+});
+
+const res = await conn.exec("uname -a");
+console.log(res.status, res.stdout.byteLength);
+
+const entries = await conn.sftp.readDir("/tmp");
+console.log(entries.length);
+```
+
+**Query databases with fluent builders or safe `sql` templates (`vael:db`).** Open SQLite (`openSqlite`) by default or feature-gated PostgreSQL, MySQL, MariaDB, and SQL Server (`open`):
+
+```ts
+import { openSqlite } from "vael:db";
+
+await using db = await openSqlite(":memory:");
+await db.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
+await db.insertInto("users").values({ name: "Ada" }).execute();
+
+const users = await db.from("users").select("id", "name").all();
+const one = await db.sql`SELECT id, name FROM users WHERE name = ${"Ada"}`.first();
+console.log(users.length, one);
+```
+
+**Build Go-style HTTP/1.1 routers and zero-socket tests (`vael:http`).** Compose `ServeMux`, middleware (`recover`, `requestId`), immutable `HttpResponse` builders, and `.fetch()`:
+
+```ts
+import { createRouter, json, recover, requestId } from "vael:http";
+
+const router = createRouter();
+router.use(recover(), requestId());
+router.get("/users/{id}", (req) => {
+  return json({ id: req.param("id") });
+});
+
+const res = await router.fetch("/users/42");
+console.log(res.status, res.json());
+```
+
+## Scope
+
+`vaeljs` (`vjs`) is the V8-backed command-line runtime wrapping [`vaeljs-core`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-core/README.md), [`vaeljs-dbapi`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-dbapi/README.md) (`vjs db migrate`), [`vaeljs-lsp`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-lsp/README.md) (`vjs lsp`), and [`vaeljs-dts`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-dts/README.md) (`vjs types`).
+
+* **Built-in modules:** 72 default modules (`33 vael:*` specifiers including subpaths + `39 node:*` compatibility modules), plus 3 opt-in messaging modules (`vael:redis`, `vael:nats`, `vael:amqp`) for 75 total. Canonical `vael:`/`node:` specifiers are never shadowed by `vael.jsonc` or `package.json`.
+* **Manifest & workspaces:** Discovers `vael.jsonc` upward for `imports`, `workspaces`, and `db` migration config (`--config <path>` or `--no-config` to override).
+* **Offline-first remote & npm:** Remote loading (`https:`, `gh:`/`github:`, `jsr:`, and network `npm:` fetches) is disabled by default; pass `--allow-remote` or set `VAELJS_ALLOW_REMOTE=1` (`--no-allow-remote` overrides). `npm:` and `package.json` resolve via the verified CAS cache and `vael.lock` v1 without `node_modules` or install scripts (`--no-npm`, `--frozen-lockfile`, `--offline`).
+* **Exit codes:** `0` on clean exit or all tests passing, `1` on module/test failure (or if a test file registers no tests), and `2` on startup, argument, manifest, or glob errors.
+
+## Features
+
+| Feature | Default | What it enables |
+| --- | --- | --- |
+| `vael-ansi` | Yes | `vael:ansi` terminal styling and color detection. |
+| `vael-archive` | Yes | `vael:archive` hardened `tar`, `tar.gz`, `tar.zst`, `zip` (8 sync + 4 async). |
+| `vael-db` | Yes | `vael:db`, `vael:db/migrate`, and `vjs db migrate` (SQLite by default). |
+| `vael-db-postgres` | No | Opt-in PostgreSQL driver for `vael:db` and `vjs db migrate`. |
+| `vael-db-mysql` | No | Opt-in MySQL driver for `vael:db` and `vjs db migrate`. |
+| `vael-db-mariadb` | No | Opt-in MariaDB driver for `vael:db` and `vjs db migrate`. |
+| `vael-db-mssql` | No | Opt-in Microsoft SQL Server driver for `vael:db` and `vjs db migrate`. |
+| `vael-db-all` | No | Enables all four network SQL drivers alongside `vael-db`. |
+| `vael-exec` | Yes | `vael:exec` argv-only process execution, `which`, and file locking. |
+| `vael-fetch` | Yes | `vael:fetch` SSRF-guarded HTTP fetch and atomic streaming download. |
+| `vael-fmt` | Yes | `vael:fmt` and its 5 subpaths (`bytes`, `duration`, `inspect`, `printf`, `strip-ansi-code`). |
+| `vael-http` | Yes | `vael:http` Go 1.22+ `ServeMux`, middleware, `.static()`, `serve()`, `.fetch()`. |
+| `vael-redis` | No | Opt-in `vael:redis` RESP2/RESP3 client. |
+| `vael-nats` | No | Opt-in `vael:nats` + JetStream client. |
+| `vael-amqp` | No | Opt-in `vael:amqp` 0-9-1 client. |
+| `vael-messaging` | No | Enables `vael-redis`, `vael-nats`, and `vael-amqp`. |
+| `vael-template` | Yes | `vael:template` Go `text/template` + Sprig helpers. |
+| `node-compat` | Yes | 39 `node:*` compatibility modules (`--no-node-compat` to disable at runtime). |
+| `npm` | Yes | `npm:`, `package.json`, and `vael.lock` CAS resolution. |
+
+## Limitations
+
+* **Transitive `rsa 0.9.10` advisory (`RUSTSEC-2023-0071`):** `vael:ssh` links `neotales-ssh` via `vaeljs-core`, which transitively pulls `rsa 0.9.10` (`RUSTSEC-2023-0071`, Marvin attack timing side-channel on RSA PKCS#1 v1.5 decryption). `vael:ssh` requires Ed25519 host keys and does not expose RSA decryption APIs to JavaScript, but `rsa 0.9.10` remains in the lockfile graph.
+* **No non-erasable TypeScript, JSX, or type checking:** `enum`, `namespace`, parameter properties, `.tsx`, `.jsx`, `.cts`, `.cjs`, `.d.ts`, Wasm, and native addons are rejected.
+* **No sandbox:** Scripts run with the user's host filesystem and network authority (`--allow-remote` is not SSRF protection or a host allowlist).
+
+## Verification
+
+```sh
+cargo test -p vaeljs --all-targets
+cargo clippy -p vaeljs --all-targets -- -D warnings
+cargo doc -p vaeljs --no-deps
+```
+
+## Licence 📜
+MIT. See [LICENSE.md](LICENSE.md) and [`vaeljs-core` third-party notices](https://github.com/neotales/vaeljs/blob/dev/vaeljs-core/THIRD_PARTY_NOTICES.md).

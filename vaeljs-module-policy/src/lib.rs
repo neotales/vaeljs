@@ -186,6 +186,11 @@ pub fn is_path_specifier(specifier: &str) -> bool {
         || specifier.starts_with("\\\\")
 }
 
+#[cfg(all(doctest, feature = "typescript"))]
+#[doc = include_str!("../README.md")]
+#[allow(missing_docs)]
+mod readme_doctests {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

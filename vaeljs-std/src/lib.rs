@@ -56,3 +56,14 @@ pub mod ssh;
 #[cfg(feature = "template")]
 #[forbid(unsafe_code)]
 pub mod template;
+
+#[cfg(all(
+    doctest,
+    feature = "crypto",
+    feature = "template",
+    feature = "fs",
+    feature = "ssh"
+))]
+#[doc = include_str!("../README.md")]
+#[allow(missing_docs)]
+mod readme_doctests {}

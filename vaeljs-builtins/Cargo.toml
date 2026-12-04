@@ -6,9 +6,12 @@ publish.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 readme = "README.md"
+keywords = ["javascript", "stdlib", "builtins", "unicode", "uuid"]
+categories = ["development-tools", "encoding", "os"]
 
 [features]
 default = []

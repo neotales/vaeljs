@@ -6,8 +6,12 @@ publish.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
 authors.workspace = true
+readme = "README.md"
+keywords = ["javascript", "typescript", "runtime", "v8", "esm"]
+categories = ["compilers", "web-programming", "asynchronous"]
 
 [features]
 # A default V8 build keeps the existing surface: the native `vael:chars` and
@@ -93,7 +97,7 @@ vaeljs-builtins = { workspace = true, features = ["assert", "console", "os", "pa
 vaeljs-dbapi = { workspace = true, optional = true }
 vaeljs-manifest.workspace = true
 vaeljs-messaging-core = { workspace = true, optional = true }
-vaeljs-module-policy = { version = "0.0.0-alpha.3", path = "../vaeljs-module-policy", features = ["typescript"] }
+vaeljs-module-policy = { workspace = true, features = ["typescript"] }
 vaeljs-node-core = { workspace = true, optional = true }
 vaeljs-npm = { workspace = true, optional = true }
 vaeljs-remote.workspace = true

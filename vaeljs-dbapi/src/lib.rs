@@ -55,3 +55,8 @@ pub use neotales_dbapi::{
     ConstraintKind, DbType, Dialect as ProviderDialect, FromValue, InvalidArgumentReason,
     Parameter, Row, RowLimit, Value, query, wire,
 };
+
+#[cfg(all(doctest, feature = "sqlite"))]
+#[doc = include_str!("../README.md")]
+#[allow(missing_docs)]
+mod readme_doctests {}

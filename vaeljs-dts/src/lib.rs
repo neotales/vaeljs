@@ -2782,3 +2782,8 @@ pub fn expected_exports(profile: Profile) -> &'static [ModuleExports] {
 pub fn parse_declared_exports(dts: &str) -> Vec<DeclaredModuleExports> {
     parser::parse_declared_exports(dts)
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+#[allow(missing_docs)]
+mod readme_doctests {}

@@ -222,3 +222,8 @@ pub mod test_support {
         crate::uuid::fail_next_uuid_random();
     }
 }
+
+#[cfg(all(doctest, feature = "remote"))]
+#[doc = include_str!("../README.md")]
+#[allow(missing_docs)]
+mod readme_doctests {}

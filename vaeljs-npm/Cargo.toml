@@ -6,9 +6,12 @@ publish.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 readme = "README.md"
+keywords = ["npm", "semver", "package-manager", "resolver", "tarball"]
+categories = ["development-tools", "config", "encoding"]
 
 [features]
 # Offline by default: zero HTTP/TLS dependencies while preserving specifier
@@ -21,8 +24,8 @@ network = ["vaeljs-remote/network"]
 base64.workspace = true
 flate2.workspace = true
 indexmap.workspace = true
-vaeljs-manifest = { version = "0.0.0-alpha.3", path = "../vaeljs-manifest" }
-vaeljs-module-policy = { version = "0.0.0-alpha.3", path = "../vaeljs-module-policy" }
+vaeljs-manifest.workspace = true
+vaeljs-module-policy.workspace = true
 vaeljs-remote = { workspace = true, default-features = false }
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }

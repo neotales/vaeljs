@@ -48,3 +48,8 @@ pub use remote::{
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use remote::{test_transport, test_transport_with_auth};
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+#[allow(missing_docs)]
+mod readme_doctests {}

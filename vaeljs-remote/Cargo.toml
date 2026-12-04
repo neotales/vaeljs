@@ -6,9 +6,12 @@ publish.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 readme = "README.md"
+keywords = ["jsr", "http-cache", "https", "resolver", "esm"]
+categories = ["web-programming", "network-programming"]
 
 [features]
 # Default enables the blocking HTTPS transport (`ureq` over `rustls`). Disabling
@@ -21,7 +24,7 @@ test-support = []
 
 [dependencies]
 httpdate.workspace = true
-vaeljs-manifest = { version = "0.0.0-alpha.3", path = "../vaeljs-manifest" }
+vaeljs-manifest.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true

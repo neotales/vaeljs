@@ -2,6 +2,8 @@
 
 Fast, secure-by-default JavaScript and TypeScript runtimes for automation, Go-style web apps, and Rust embedding — **`vjs`** (V8) and **`vjs-lite`** (QuickJS).
 
+By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0craft).
+
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/vaeljs)
 
 - **Erasable TypeScript out of the box:** Run `.ts`, `.mts`, `.js`, and `.mjs` directly without a build step (`enum`, `namespace`, and transforms are rejected; no type-checking).
@@ -60,7 +62,7 @@ Built-ins are imported strictly by canonical `vael:*` or `node:*` specifiers (ba
 | `vael:template` | Go `text/template` + Sprig helpers with `htmlEscape` | Both | [vael:template](https://vaeljs.com/modules/vael-template/) |
 | `vael:archive` | Hardened `tar`, `tar.gz`, `tar.zst`, and `zip` pack/unpack/list/read/extract/create (8 sync; +4 async on `vjs`) | Both | [vael:archive](https://vaeljs.com/modules/vael-archive/) |
 | `vael:fs`, `vael:fs/acl` | Bounded sync filesystem ops, `writeFileAtomic`, POSIX modes/ACLs, xattrs, and Windows DACLs | Both | [vael:fs](https://vaeljs.com/modules/vael-fs/) |
-| `vael:ssh` | Async-first (`vjs`) and `*Sync` SSH exec & SFTP (`conn.sftp.*`), `agentSocket` / Windows pipe agent, mandatory host trust (`hostKey` / `knownHosts`) | Both | [vael:ssh](https://vaeljs.com/modules/vael-ssh/) |
+| `vael:ssh` | Async-first (`vjs`: `await connect` / `await conn.exec` / `conn.sftp.*`) and `*Sync` (`vjs` & `vjs-lite`: `connectSync` / `execSync` / `conn.sftp.*Sync`), `agentSocket` / Windows pipe agent, mandatory host trust (`hostKey` / `knownHosts`) | Both | [vael:ssh](https://vaeljs.com/modules/vael-ssh/) |
 | `vael:crypto` | AES-GCM/CBC, SHA-2, HMAC, BLAKE2b/2s/3, PBKDF2, bcrypt, Shamir (18 sync; +7 async on `vjs`) | Both | [vael:crypto](https://vaeljs.com/modules/vael-crypto/) |
 | `vael:age` | X25519 binary age v1 encryption & decryption | `vjs` | [vael:age](https://vaeljs.com/modules/vael-age/) |
 | `vael:os`, `vael:os/dirs`, `vael:path` | Host target constants, OS release probe, XDG/SpecialFolder dirs, and lexical POSIX/Win32 paths | Both | [vael:os](https://vaeljs.com/modules/vael-os/), [vael:path](https://vaeljs.com/modules/vael-path/) |
@@ -68,6 +70,26 @@ Built-ins are imported strictly by canonical `vael:*` or `node:*` specifiers (ba
 | `vael:test`, `vael:assert` | Registration test runner and structural/Promise assertions | Both | [vael:test](https://vaeljs.com/modules/vael-test/), [vael:assert](https://vaeljs.com/modules/vael-assert/) |
 | `vael:cron`, `vael:console`, `vael:stdio`, `vael:uuid` | UTC cron (`vjs`), formatted console, stdio (`vjs`), UUID v4/v7 | Both / `vjs` | [vael:cron](https://vaeljs.com/modules/vael-cron/), [vael:console](https://vaeljs.com/modules/vael-console/), [vael:stdio](https://vaeljs.com/modules/vael-stdio/), [vael:uuid](https://vaeljs.com/modules/vael-uuid/) |
 | `node:*` | `assert` (`strict`), `async_hooks` (`vjs`), `buffer`, `child_process`, `console`, `crypto`, `diagnostics_channel`, `dns` (`promises`, `vjs`), `events`, `fs`, `fs/promises` (`vjs`), `http` (`vjs`), `https` (`vjs`), `module`, `net` (`vjs`), `os`, `path` (`posix`, `win32`), `perf_hooks`, `process`, `querystring`, `readline` (`promises`, `vjs`), `stream` (`promises`, `web`, `consumers`), `string_decoder`, `timers` (`promises`, `vjs`), `tls` (`vjs`), `tty`, `url`, `util` (`types`), `zlib` | Both | [all modules](https://vaeljs.com/modules/overview/) |
+
+## Crates
+
+| Crate | Role |
+| --- | --- |
+| [`vaeljs`](vaeljs/README.md) | Command-line ECMAScript and erasable TypeScript runtime (`vjs`) built on `vaeljs-core`. |
+| [`vaeljs-core`](vaeljs-core/README.md) | Embeddable ECMAScript module runtime built on Deno's V8 bindings, with erasable TypeScript. |
+| [`vaeljs-lite`](vaeljs-lite/README.md) | Command-line ECMAScript runtime (`vjs-lite`) for VaelJS Lite, built on QuickJS. |
+| [`vaeljs-lite-core`](vaeljs-lite-core/README.md) | Small embeddable QuickJS runtime for VaelJS Lite, sharing module policy with `vaeljs`. |
+| [`vaeljs-std`](vaeljs-std/README.md) | Engine-neutral synchronous standard library cores for `vael:*` modules shared by V8 and QuickJS. |
+| [`vaeljs-builtins`](vaeljs-builtins/README.md) | Engine-independent Vael built-in module implementations shared by the V8 and QuickJS runtimes. |
+| [`vaeljs-node-core`](vaeljs-node-core/README.md) | Engine-neutral shared Rust backend for `node:*` built-in modules. |
+| [`vaeljs-dts`](vaeljs-dts/README.md) | Engine-neutral TypeScript declaration (`.d.ts`) bundles for `vaeljs` and `vaeljs-lite` profiles. |
+| [`vaeljs-dbapi`](vaeljs-dbapi/README.md) | Driver-neutral SQL API with strict JSON/DSN configuration, portable parameters, and SQL migrations. |
+| [`vaeljs-messaging-core`](vaeljs-messaging-core/README.md) | Engine-neutral pure-Rust async messaging core (Redis RESP2/RESP3, NATS + JetStream, AMQP 0-9-1). |
+| [`vaeljs-lsp`](vaeljs-lsp/README.md) | Engine-neutral Language Server Protocol (LSP) server for VaelJS JavaScript and TypeScript modules. |
+| [`vaeljs-manifest`](vaeljs-manifest/README.md) | JSONC parsing, bounded upward discovery, workspaces, and validated manifest types for `vael.jsonc`. |
+| [`vaeljs-module-policy`](vaeljs-module-policy/README.md) | Engine-independent module format, path policy, and erasable TypeScript stripping shared by runtimes. |
+| [`vaeljs-remote`](vaeljs-remote/README.md) | Engine-independent HTTPS transport, global cache, GitHub normalization, and JSR resolver. |
+| [`vaeljs-npm`](vaeljs-npm/README.md) | Engine-independent `npm:` specifier, SemVer, `package.json`, `exports`, CAS tarball, and `vael.lock` resolver. |
 
 ## Embedding in Rust (`vaeljs-lite-core`)
 
@@ -115,6 +137,6 @@ The VaelJS documentation site lives at [**vaeljs.com**](https://vaeljs.com) and 
 - **Guides & Modules:** [Automation](https://vaeljs.com/guides/automation/) · [Go-Style WebApps](https://vaeljs.com/guides/webapps/) · [Embedding vaeljs-lite](https://vaeljs.com/guides/embedding-vaeljs-lite/) · [Modules Overview](https://vaeljs.com/modules/overview/)
 - **Architecture, Roadmap & Blog:** [Database API](https://vaeljs.com/architecture/db-api/) · [`vael.jsonc` Spec](https://vaeljs.com/architecture/vael-jsonc-spec/) · [ESM/npm Design](https://vaeljs.com/architecture/esm-and-npm/) · [Roadmap](https://vaeljs.com/roadmap/) · [Blog](https://vaeljs.com/blog/)
 
-## License
+## Licence 📜
 
-[MIT](LICENSE.md) — Copyright (c) 2026 NeoTales and x0craft. Third-party notices ship in `vaeljs-core/THIRD_PARTY_NOTICES.md` and `vaeljs-lite-core/THIRD_PARTY_NOTICES.md`.
+[MIT](LICENSE.md). See [LICENSE.md](LICENSE.md). Third-party notices ship in [`vaeljs-core/THIRD_PARTY_NOTICES.md`](vaeljs-core/THIRD_PARTY_NOTICES.md), [`vaeljs-lite-core/THIRD_PARTY_NOTICES.md`](vaeljs-lite-core/THIRD_PARTY_NOTICES.md), and [`vaeljs-dbapi/THIRD_PARTY_NOTICES.md`](vaeljs-dbapi/THIRD_PARTY_NOTICES.md).

@@ -6,9 +6,12 @@ publish.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 readme = "README.md"
+keywords = ["stdlib", "crypto", "filesystem", "ssh", "template"]
+categories = ["cryptography", "filesystem", "template-engine", "network-programming", "os"]
 
 [features]
 default = []

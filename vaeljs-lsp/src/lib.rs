@@ -83,3 +83,8 @@ pub fn run_with_io_and_options<R: BufRead, W: Write>(
     let mut server = LspServer::new(VaelBuiltinBackend::with_options(options));
     server.run(reader, writer)
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+#[allow(missing_docs)]
+mod readme_doctests {}

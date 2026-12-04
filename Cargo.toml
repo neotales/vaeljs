@@ -43,10 +43,11 @@ default-members = [
 
 [workspace.package]
 version = "0.0.0-alpha.3"
-publish = false
+publish = true
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/neotales/vaeljs"
+homepage = "https://vaeljs.com"
 # Verified with rustc 1.100.0. The `neotales-age` dependency requires 1.100.
 # Dependencies can raise this floor; lower it only after a successful build
 # with the lower toolchain.
@@ -72,29 +73,35 @@ deno_error = "0.7"
 # Engine-neutral Vael built-in source and metadata. Shared by the V8 and QuickJS
 # runtimes; it has no engine dependency. Each dependent selects modules through
 # its features.
-vaeljs-builtins = { version = "0.0.0-alpha.3", path = "vaeljs-builtins" }
+vaeljs-builtins = { version = "=0.0.0-alpha.3", path = "vaeljs-builtins" }
+# Embeddable ECMAScript module runtime built on Deno's V8 bindings.
+vaeljs-core = { version = "=0.0.0-alpha.3", path = "vaeljs-core", default-features = false }
 # Engine-neutral TypeScript declaration (.d.ts) bundles for V8 and QuickJS.
-vaeljs-dts = { version = "0.0.0-alpha.3", path = "vaeljs-dts" }
+vaeljs-dts = { version = "=0.0.0-alpha.3", path = "vaeljs-dts" }
 # Driver-neutral SQL API with strict JSON configuration and SQLite provider.
-vaeljs-dbapi = { version = "0.0.0-alpha.3", path = "vaeljs-dbapi" }
+vaeljs-dbapi = { version = "=0.0.0-alpha.3", path = "vaeljs-dbapi" }
+# Small embeddable QuickJS runtime for VaelJS Lite.
+vaeljs-lite-core = { version = "=0.0.0-alpha.3", path = "vaeljs-lite-core", default-features = false }
 # Engine-neutral Language Server Protocol (LSP) server for VaelJS.
-vaeljs-lsp = { version = "0.0.0-alpha.3", path = "vaeljs-lsp" }
+vaeljs-lsp = { version = "=0.0.0-alpha.3", path = "vaeljs-lsp" }
 # `vael.jsonc` JSONC parsing, bounded upward discovery, workspace expansion, and
 # pure import-map/workspace resolution.
-vaeljs-manifest = { version = "0.0.0-alpha.3", path = "vaeljs-manifest" }
+vaeljs-manifest = { version = "=0.0.0-alpha.3", path = "vaeljs-manifest" }
 # Engine-neutral async messaging core for `vael:redis`, `vael:nats`, and `vael:amqp`.
-vaeljs-messaging-core = { version = "0.0.0-alpha.3", path = "vaeljs-messaging-core" }
+vaeljs-messaging-core = { version = "=0.0.0-alpha.3", path = "vaeljs-messaging-core" }
+# Engine-independent module format and path policy shared by vaeljs runtimes.
+vaeljs-module-policy = { version = "=0.0.0-alpha.3", path = "vaeljs-module-policy" }
 # Engine-neutral shared Rust backend for `node:*` built-in modules.
-vaeljs-node-core = { version = "0.0.0-alpha.3", path = "vaeljs-node-core" }
+vaeljs-node-core = { version = "=0.0.0-alpha.3", path = "vaeljs-node-core" }
 # Engine-neutral npm specifier, SemVer, package.json, exports, CAS tarball, lockfile,
 # and virtual graph resolver.
-vaeljs-npm = { version = "0.0.0-alpha.3", path = "vaeljs-npm" }
+vaeljs-npm = { version = "=0.0.0-alpha.3", path = "vaeljs-npm" }
 # Engine-neutral HTTPS transport, global cache, GitHub normalization, and JSR
 # resolution. Has no JS engine dependency; `network` enables `ureq` + `rustls`.
-vaeljs-remote = { version = "0.0.0-alpha.3", path = "vaeljs-remote" }
+vaeljs-remote = { version = "=0.0.0-alpha.3", path = "vaeljs-remote" }
 # Engine-neutral synchronous standard library cores for `vael:*` modules
 # (`archive`, `crypto`, `exec`, `fetch`, `fs`, `http`, `os`, `ssh`, `template`).
-vaeljs-std = { version = "0.0.0-alpha.3", path = "vaeljs-std", default-features = false }
+vaeljs-std = { version = "=0.0.0-alpha.3", path = "vaeljs-std", default-features = false }
 base64 = "0.23.1"
 crc32fast = "1.5.5"
 flate2 = "1.1.11"

@@ -1,204 +1,185 @@
 # vaeljs-dbapi
 
-One SQL API for SQLite, PostgreSQL, MySQL, and Microsoft SQL Server, with strict JSON
-configuration and portable named or positional parameters.
+Driver-neutral SQL API with strict JSON and DSN configuration, portable named or positional parameters, and deterministic multi-driver schema migrations.
 
-By [NeoTales](https://github.com/neotales).
+By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0craft).
 
-## Status
+[![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/vaeljs)
 
-| Driver | Feature | Configuration | Binding compiler | Provider |
-| --- | --- | --- | --- | --- |
-| SQLite | `sqlite` (default) | yes | yes | `neotales-dbapi-sqlite` (`neotales-migration-sqlite`) |
-| PostgreSQL | `postgres` | yes | yes | `neotales-dbapi-postgres` (`neotales-migration-postgres`) |
-| MySQL | `mysql` | yes | yes | `neotales-dbapi-mysql` (`neotales-migration-mysql`) |
-| MariaDB | `mariadb` | yes | yes | `neotales-dbapi-mariadb` (`neotales-migration-mariadb`) |
-| Microsoft SQL Server | `mssql` | yes | yes | `neotales-dbapi-mssql` (`neotales-migration-mssql`) |
+<!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
 
-`sqlite` is enabled by default. Network drivers (`postgres`, `mysql`, `mariadb`, `mssql`, or
-`all-drivers`) are opt-in Cargo features. When a driver's feature is not enabled in the current
-build, its configuration still parses and validates strictly, and `Db::open` returns
-`DriverUnavailable` without opening a socket.
-
-`vaeljs-dbapi` stays engine-neutral: the default dependency graph contains no V8, `deno_core`,
-or `vaeljs-core` dependency (the `vael:db` and `vael:db/migrate` V8 bindings live in `vaeljs-core`).
-See the [Database API architecture note](https://vaeljs.com/architecture/db-api/) for the crate
-boundary.
-
-## Install
+## Install 📦
 
 ```sh
 cargo add vaeljs-dbapi
 ```
 
-The default feature is `sqlite`. Build the compiler and configuration layer without a driver:
+The default feature is `sqlite`. Build only the configuration, DSN, binding compiler, and migration-loader layer without any database driver:
 
 ```sh
 cargo add vaeljs-dbapi --no-default-features
 ```
 
-The API is asynchronous and does not create a runtime. The SQLite provider runs on Tokio, so an
-async caller must provide a Tokio runtime (for example `#[tokio::main]` or `#[tokio::test]`).
+Enable opt-in network drivers (`postgres`, `mysql`, `mariadb`, `mssql`, or `all-drivers`):
 
-## Quick start
-
-```rust
-use vaeljs_dbapi::{Db, Param, Params};
-
-# async fn run() -> Result<(), vaeljs_dbapi::Error> {
-let db = Db::open_json(r#"{"driver":"sqlite","database":"app.sqlite"}"#).await?;
-db.execute(
-    "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
-    &Params::none(),
-)
-.await?;
-
-let insert = Params::named([
-    ("id", Param::I64(7)),
-    ("name", Param::Text("Ada".to_owned())),
-]);
-db.execute("INSERT INTO users (id, name) VALUES (@id, @name)", &insert)
-    .await?;
-
-let rows = db
-    .query(
-        "SELECT name FROM users WHERE id = @id",
-        &Params::named([("id", Param::I64(7))]),
-    )
-    .await?;
-assert_eq!(rows[0].read::<String>("name")?, "Ada");
-# Ok(())
-# }
+```sh
+cargo add vaeljs-dbapi --features postgres,mysql
 ```
 
-## Configuration
+The API is asynchronous and does not create a runtime. Callers must provide a Tokio runtime (for example `#[tokio::main]` or `#[tokio::test]`).
 
-The document must be a JSON object with an exact lower-case `driver`. Unknown fields, wrong
-types, empty required strings, and out-of-range numbers are errors. Error text never repeats a
-configuration value.
+## What you can do 🔧
 
-SQLite:
+**Open a database from strict JSON and run parameterized queries.** `Db::open_json` validates configuration strictly, never echoes config values in errors, and returns rows using [`neotales_dbapi::Row`](https://crates.io/crates/neotales-dbapi).
 
-```json
-{
-  "driver": "sqlite",
-  "database": "/var/lib/app/app.sqlite",
-  "busy_timeout_ms": 5000,
-  "max_connections": 5
+```rust,no_run
+use vaeljs_dbapi::{Db, Param, Params};
+
+async fn run() -> Result<(), vaeljs_dbapi::Error> {
+    let db = Db::open_json(r#"{"driver":"sqlite","database":"app.sqlite"}"#).await?;
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+        &Params::none(),
+    )
+    .await?;
+
+    let insert = Params::named([
+        ("id", Param::I64(7)),
+        ("name", Param::Text("Ada".to_owned())),
+    ]);
+    db.execute("INSERT INTO users (id, name) VALUES (@id, @name)", &insert)
+        .await?;
+
+    let rows = db
+        .query(
+            "SELECT name FROM users WHERE id = @id",
+            &Params::named([("id", Param::I64(7))]),
+        )
+        .await?;
+    assert_eq!(rows[0].read::<String>("name")?, "Ada");
+    db.close().await;
+    Ok(())
 }
 ```
 
-| Field | Required | Range |
-| --- | --- | --- |
-| `database` | yes | non-empty, no NUL |
-| `busy_timeout_ms` | no | 1 to 2147483647, default 5000 |
-| `max_connections` | no | 1 to 1024, default 5 |
-
-Network drivers (`postgres`, `mysql`, `mariadb`, `mssql`) accept `host`, `port`, `database`,
-`user`, optional `password`, optional `tls` / `tls_mode` (default `verify_full` / `tls: true`
-enforcing fail-closed certificate and hostname verification; pass `tls: false` or
-`tls_mode: "plaintext"` to opt into cleartext), optional `ca_file`, optional `max_connections`
-(`1..=1024`, default `5`), and optional `connect_timeout_ms` (`1..=300000`, default `15000`).
-Default ports are 5432, 3306, 3306, and 1433. `password` is redacted from `Debug` and has no
-public accessor.
-
-## Parameters
-
-Named placeholders are `@name`; positional placeholders are `?`. A statement uses one form or the
-other, never both. PostgreSQL requires the named form because a bare `?` is its jsonb operator;
-that case is rejected rather than guessed. Names are case-sensitive and limited to ASCII letters,
-digits, and underscores, starting with a letter or underscore.
+**Parse credential-redacting DSNs.** `parse_dsn` accepts `sqlite:`, `postgres://` (`postgresql://`), `mysql://`, `mariadb://`, and `mssql://` (`sqlserver://`), redacting passwords and hosts from `Debug` and error messages.
 
 ```rust
-use vaeljs_dbapi::{Param, Params};
+use vaeljs_dbapi::{Driver, parse_dsn};
 
-let named = Params::named([("id", Param::I64(7)), ("name", Param::Text("Ada".to_owned()))]);
-let positional = Params::positional([Param::I64(7), Param::Text("Ada".to_owned())]);
-# let _ = (named, positional);
+let cfg = parse_dsn("sqlite::memory:")?;
+assert_eq!(cfg.driver(), Driver::Sqlite);
+# Ok::<(), vaeljs_dbapi::Error>(())
 ```
 
-JSON parameters are an array for positional values or an object for named values:
-
-```json
-[7, "Ada", null, true, 1.5]
-```
-
-```json
-{"id": 7, "name": "Ada"}
-```
-
-Values are always bound. The compiler emits `?` for SQLite and MySQL, `$1` for PostgreSQL named
-parameters, and `@p1` for Microsoft SQL Server. It never interpolates a value into SQL and never
-uses a regular expression. SQL text is still code: placeholders protect values, not identifiers or
-SQL structure, so do not build the statement itself from untrusted input.
-
-The SQL scanner understands strings, quoted identifiers, comments, PostgreSQL dollar quoting, and
-operators that contain `@` or `?`. It rejects ambiguity instead of guessing: `?NNN`, `:name`,
-`$name`, `??`, bare `@`, mixed forms, multiple statements, and trigger bodies are errors. MySQL
-`--` starts a comment only when the next character is whitespace or a control character, matching
-the server rule; `SELECT 1--2` is not a comment. MySQL `/*! ... */` and MariaDB `/*M! ... */`
-executable comments are rejected. A string whose closing boundary depends on a
-server escape mode (MySQL `NO_BACKSLASH_ESCAPES` or PostgreSQL
-`standard_conforming_strings`) is rejected rather than guessed; use an explicit PostgreSQL
-`E'...'`/`U&'...'` string or bind the value as a parameter. No configuration flag forces a server
-mode. See the crate documentation for the full portable subset.
-
-## Rows and limits
-
-Rows are the published [`neotales_dbapi`](https://crates.io/crates/neotales-dbapi) `Row` type.
-`read`/`read_at` convert exactly; `Option<T>` is a matching typed SQL null. `query` is bounded by
-`RowLimit::default()` (1,000 rows, 1 MiB); `query_with_limit` takes an explicit bound. A limit is a
-hard failure, never a silent truncation.
-
-## Transactions
+**Compile portable `@name` or `?` placeholders across dialects.** `compile` rewrites placeholders with a lexical SQL scanner (`?` for SQLite/MySQL, `$1` for PostgreSQL, `@p1` for SQL Server) without interpolating values or using regexes.
 
 ```rust
+use vaeljs_dbapi::{Dialect, Param, Params, compile};
+
+let params = Params::named([
+    ("id", Param::I64(7)),
+    ("name", Param::Text("Ada".to_owned())),
+]);
+let compiled = compile(
+    "SELECT name FROM users WHERE id = @id AND name = @name",
+    &params,
+    Dialect::Postgres,
+)?;
+assert_eq!(
+    compiled.sql(),
+    "SELECT name FROM users WHERE id = $1 AND name = $2"
+);
+# Ok::<(), vaeljs_dbapi::Error>(())
+```
+
+**Run explicit transactions.** Borrow an exclusive `Connection` from the pool, begin a `Transaction`, and commit or roll back explicitly.
+
+```rust,no_run
 use vaeljs_dbapi::{Db, Param, Params};
 
-# async fn run(db: &Db) -> Result<(), vaeljs_dbapi::Error> {
-let mut connection = db.connection().await?;
-let mut transaction = connection.begin().await?;
-transaction
-    .execute(
-        "INSERT INTO users (id, name) VALUES (@id, @name)",
-        &Params::named([("id", Param::I64(8)), ("name", Param::Text("Grace".to_owned()))]),
-    )
-    .await?;
-transaction.commit().await?;
-# Ok(())
-# }
+async fn transfer(db: &Db) -> Result<(), vaeljs_dbapi::Error> {
+    let mut connection = db.connection().await?;
+    let mut transaction = connection.begin().await?;
+    transaction
+        .execute(
+            "INSERT INTO users (id, name) VALUES (@id, @name)",
+            &Params::named([
+                ("id", Param::I64(8)),
+                ("name", Param::Text("Grace".to_owned())),
+            ]),
+        )
+        .await?;
+    transaction.commit().await?;
+    Ok(())
+}
 ```
 
-Dropping a transaction without commit or rollback leaves cleanup to the provider, which never
-returns a possibly-active connection to the pool.
+**Inspect, plan, and apply deterministic SQL migrations.** `vaeljs_dbapi::migrate` supports paired `.up.sql`/`.down.sql` and single-file `-- migrate:up` / `-- migrate:down` migrations, read-only `status` and `plan`, `up` / `down`, `verify`, `reconcile`, `flatten`, and `scaffold_migration`.
 
-## Cancellation and uncertain outcomes
+```rust,no_run
+use std::path::Path;
+use vaeljs_dbapi::migrate::{
+    MigrateOptions, MigrationSource, MigrationTarget, UpOptions, status, up,
+};
+use vaeljs_dbapi::{Db, parse_dsn};
 
-The API creates no task and no timeout. Dropping an in-flight future is the cancellation signal:
-no result is returned. With SQLite, the provider's progress handler observes a cancellation flag
-that the drop sets, and an interrupted dispatched statement discards that connection. The handler
-cannot interrupt a blocked user-defined function, a VFS call, or a busy handler; `busy_timeout`
-bounds lock waits but is not a prompt-cancellation guarantee. Effects of a dropped future are
-unobservable to that call and must be treated as possibly applied, not as proof that nothing
-happened. Validation failures detected before dispatch leave the session usable.
+async fn run_migrations() -> Result<(), Box<dyn std::error::Error>> {
+    let db = Db::open(&parse_dsn("sqlite::memory:")?).await?;
+    let report = status(
+        MigrationTarget::Db(&db),
+        MigrationSource::Dir(Path::new("./migrations")),
+        &MigrateOptions::default(),
+    )
+    .await?;
+    if !report.pending.is_empty() {
+        up(
+            MigrationTarget::Db(&db),
+            MigrationSource::Dir(Path::new("./migrations")),
+            &UpOptions::default(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+```
 
-A returned error is different. The SQLite provider maps a standalone write with an unknown
-dispatch outcome to `WriteOutcomeUnknown`, and a dispatched `COMMIT` error to
-`CommitOutcomeUnknown`. That write mapping is narrower than "any error after a write": a fetch can
-run `INSERT ... RETURNING`, and `Overflow` (including a row or byte limit), `Decode`, `Constraint`,
-or another returned category after dispatch does not prove the write had no effect. Transaction
-statements use the provider's general `map_error` and never produce `WriteOutcomeUnknown`, but the
-same uncertainty can apply. Do not retry any post-dispatch error automatically: acquire a new
-connection and verify the data. Use `Error::database_kind()` to distinguish the categories.
+## Scope
 
-## License
+`vaeljs-dbapi` is an engine-neutral Rust database and migration library built over `neotales-dbapi` and `neotales-migration`. It contains no V8, QuickJS, or `vaeljs-core` dependency (the JavaScript `vael:db` and `vael:db/migrate` bindings live in [`vaeljs-core`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-core/README.md); see the [Database API architecture note](https://vaeljs.com/architecture/db-api/)).
 
-MIT. Direct dependencies are MIT or MIT/Apache-2.0:
+* **Strict configuration (`DbConfig` & `parse_dsn`):** JSON documents require exact lower-case `driver` (`sqlite`, `postgres`, `mysql`, `mariadb`, `mssql`) and reject unknown fields, wrong types, empty strings, and out-of-range numbers. Network drivers default to `tls: true` / `TlsMode::VerifyFull` (fail-closed certificate + hostname verification; opt into cleartext with `tls: false` or `tls_mode: "plaintext"`), default ports `5432`/`3306`/`3306`/`1433`, `max_connections` `1..=1024` (default `5`), and `connect_timeout_ms` `1..=300000` (default `15000`). SQLite accepts `database`, `busy_timeout_ms` (`1..=2147483647`, default `5000`), and `max_connections` (`1..=1024`, default `5`, or `1` for `:memory:`). `password` is wiped on drop and redacted from `Debug`.
+* **Portable SQL subset:** Named `@name` and positional `?` placeholders cannot be mixed in one statement; PostgreSQL requires `@name` because bare `?` is its jsonb operator. `?NNN`, `:name`, `$name`, `??`, bare `@`, multi-statement SQL, trigger bodies, MySQL `/*! ... */` / MariaDB `/*M! ... */` executable comments, and ambiguous backslash-escaped strings are rejected rather than guessed.
+* **Bounded rows:** `Db::query` enforces `RowLimit::default()` (1,000 rows, 1 MiB); `query_with_limit` takes an explicit bound. Limits fail hard rather than truncating silently.
+* **Migration engine (`migrate`):** Enforces `MAX_MIGRATION_FILES` (`1_024`), `MAX_MIGRATION_FILE_BYTES` (`4 MiB`), `MAX_TOTAL_MIGRATION_BYTES` (`32 MiB`), symlink-escape rejection, dialect-specific `{{identifier}}` bindings, and strictly read-only `status()`/`plan()` without creating ledger tables.
 
-- `neotales-dbapi`, `neotales-dbapi-sqlite` — MIT
-- `serde_json` — MIT OR Apache-2.0
-- `tokio` (dev only) — MIT
-- `tempfile` (dev only) — MIT OR Apache-2.0
+## Features
 
-The SQLite provider’s transitive dependencies are permissive as well: MIT, Apache-2.0,
-Unicode-3.0, Unlicense OR MIT, and Zlib. No copyleft license appears in the default graph.
+| Feature | Default | What it enables |
+| --- | --- | --- |
+| `sqlite` | Yes | SQLite pool provider (`neotales-dbapi-sqlite`, `neotales-migration-sqlite`, bundled `rusqlite`). |
+| `postgres` | No | PostgreSQL pool and migration provider (`neotales-dbapi-postgres`, `neotales-migration-postgres`, `tokio`). |
+| `mysql` | No | MySQL pool and migration provider (`neotales-dbapi-mysql`, `neotales-migration-mysql`, `tokio`). |
+| `mariadb` | No | MariaDB pool and migration provider (`neotales-dbapi-mariadb`, `neotales-migration-mariadb`, `tokio`). |
+| `mssql` | No | Microsoft SQL Server pool and migration provider (`neotales-dbapi-mssql`, `neotales-migration-mssql`, `tokio`). |
+| `all-drivers` | No | Enables `sqlite`, `postgres`, `mysql`, `mariadb`, and `mssql`. |
+
+When a driver's feature is not compiled in, its configuration and DSN still parse and validate strictly, and `Db::open` returns `ErrorKind::DriverUnavailable` without opening a socket.
+
+## Limitations
+
+* **No implicit runtime:** The crate does not spawn a Tokio runtime; async callers must run inside one.
+* **Dropping futures and uncertain write outcomes:** Dropping an in-flight future cancels without returning a result; effects on the database must be treated as possibly applied. For returned errors, SQLite maps a standalone write with an unknown dispatch outcome to `WriteOutcomeUnknown` and a dispatched `COMMIT` error to `CommitOutcomeUnknown` (`Error::database_kind()`). Do not retry post-dispatch errors automatically: acquire a new connection and verify state.
+* **Dropping an uncommitted `Transaction`:** Leaves cleanup to the provider, which discards possibly-active connections instead of returning them to the pool.
+* **SQLite `timeoutMs`:** Per-query timeouts via `QueryAst` are rejected by SQLite with `Unsupported`; use `busy_timeout_ms` for lock waits.
+
+## Verification
+
+```sh
+cargo test -p vaeljs-dbapi --all-targets
+cargo clippy -p vaeljs-dbapi --all-targets -- -D warnings
+cargo doc -p vaeljs-dbapi --no-deps
+```
+
+## Licence 📜
+MIT. See [LICENSE.md](LICENSE.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

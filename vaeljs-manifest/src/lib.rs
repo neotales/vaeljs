@@ -98,3 +98,8 @@ pub use workspace::MAX_WORKSPACE_GLOB_ENTRIES;
 pub use workspace::MAX_WORKSPACE_MEMBERS;
 pub use workspace::Workspace;
 pub use workspace::WorkspaceMember;
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+#[allow(missing_docs)]
+mod readme_doctests {}

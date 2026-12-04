@@ -6,9 +6,12 @@ publish.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 readme = "README.md"
+keywords = ["javascript", "typescript", "runtime", "quickjs", "embeddable"]
+categories = ["compilers", "web-programming"]
 
 [features]
 # A default Lite build keeps the shared `vael:ansi`, `vael:assert`, `vael:chars`,
@@ -126,7 +129,7 @@ test-support = ["vaeljs-remote?/test-support"]
 # The shared `vael:chars` Rust logic is enabled by the `vael-chars` feature.
 vaeljs-builtins = { workspace = true, optional = true }
 vaeljs-manifest = { workspace = true, optional = true }
-vaeljs-module-policy = { version = "0.0.0-alpha.3", path = "../vaeljs-module-policy" }
+vaeljs-module-policy.workspace = true
 vaeljs-node-core = { workspace = true, optional = true }
 vaeljs-npm = { workspace = true, optional = true }
 vaeljs-remote = { workspace = true, optional = true }

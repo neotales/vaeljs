@@ -1,20 +1,80 @@
 # vaeljs-node-core
 
-Engine-neutral shared Rust and JS backend for `node:*` compatibility modules, shared by `vaeljs-core` (V8) and `vaeljs-lite-core` (QuickJS).
+Engine-neutral shared Rust backend for `node:*` built-in modules.
 
-This crate carries `#![forbid(unsafe_code)]`, zero JS engine dependencies (`v8`, `deno_core`, `rquickjs`), and zero `tokio` dependencies.
+By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0craft).
+
+[![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/vaeljs)
+
+<!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
+
+## Install 📦
 
 ```sh
-cargo test --locked -p vaeljs-node-core
-cargo clippy --locked -p vaeljs-node-core --all-targets -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --locked -p vaeljs-node-core --no-deps
+cargo add vaeljs-node-core
 ```
 
-## Subsystems
+## What you can do 🔧
+
+**Classify canonical `node:*` specifiers, manipulate POSIX/Win32 paths, and encode bounded buffers.**
+
+```rust
+use vaeljs_node_core::buffer::{Encoding, decode, encode};
+use vaeljs_node_core::canonical::{
+    SUPPORTED_LITE_NODE_MODULES, SUPPORTED_NODE_MODULES, is_known_bare_node_module,
+};
+use vaeljs_node_core::path::{Style, join};
+
+assert_eq!(
+    join(Style::Posix, &["/opt", "vaeljs", "bin"]).unwrap(),
+    "/opt/vaeljs/bin"
+);
+let encoded = encode(b"vaeljs", Encoding::Base64Url);
+assert_eq!(decode(&encoded, Encoding::Base64Url).unwrap(), b"vaeljs");
+assert!(SUPPORTED_NODE_MODULES.contains(&"node:http"));
+assert!(SUPPORTED_LITE_NODE_MODULES.contains(&"node:path"));
+assert!(is_known_bare_node_module("fs"));
+```
+
+**Compress and verify payloads with bounded `zlib` and `crc32`.** Enforce input, output, and compression-ratio limits while failing closed on malformed streams.
+
+```rust
+use vaeljs_node_core::zlib::{crc32, gunzip, gzip};
+
+fn main() -> Result<(), vaeljs_node_core::NodeCoreError> {
+    let payload = b"hello node:zlib";
+    let gz = gzip(payload, None)?;
+    let restored = gunzip(&gz, Some(1024))?;
+    assert_eq!(restored, payload);
+    assert_eq!(crc32(payload, None), 0x648d_54fa);
+    Ok(())
+}
+```
+
+## Scope
+
+`vaeljs-node-core` implements the safe (`#![forbid(unsafe_code)]`), synchronous, cross-platform Rust primitives and shared strict-ESM JS factory source (`NODE_COMPAT_FACTORY_SOURCE`) shared by `vaeljs-core` (V8, 39 `node:*` modules) and `vaeljs-lite-core` (QuickJS, 27 `node:*` modules). It has zero JavaScript engine dependencies (`v8`, `deno_core`, `rquickjs`) and zero `tokio` dependencies.
 
 * **`buffer`**: Bounded encoding/decoding (`utf8`, `hex`, `base64`, `base64url`, `latin1`, `ascii`, `utf16le`) plus `is_utf8` / `is_ascii`.
-* **`canonical`**: Authoritative specifier lists (`39` `node:*` modules in V8, `27` synchronous/pure-JS modules in Lite) and bare-name guard.
-* **`child_process`**: Shell-free `spawn_sync` with bounded pipe draining and timeout reaping.
-* **`crypto` / `fs`**: Re-exports `vaeljs_std::crypto` and `vaeljs_std::fs` primitives.
-* **`os` / `path` / `process` / `url` / `zlib`**: Bounded host metadata, POSIX/Win32 lexical paths (`matchesGlob`, `toNamespacedPath`), `execPath`/env/stdio, hardened `file:` URL handling, and synchronous compression + `crc32`.
+* **`canonical`**: Authoritative specifier lists (`SUPPORTED_NODE_MODULES`, `SUPPORTED_LITE_NODE_MODULES`) and bare-name guard (`is_known_bare_node_module`) so bare names like `"fs"` are never silently aliased to `vael:*`.
+* **`child_process`**: Shell-free `spawn_sync` with concurrent bounded pipe draining and timeout reaping.
+* **`crypto` / `fs`**: Direct re-exports of `vaeljs_std::crypto` and `vaeljs_std::fs`.
+* **`net`**: Strict IPv4/IPv6 parsing, CIDR/`BlockList` containment helpers, and bounded RFC 1035 DNS wire-format query/response codecs.
+* **`os` / `path` / `process` / `tty` / `url` / `zlib`**: Bounded host metadata, POSIX/Win32 lexical paths (`matches_glob`, `to_namespaced_path`), `exec_path`/env/stdio/monotonic clock, `isatty`, hardened `file:` URL handling, and synchronous gzip/deflate/unzip + `crc32`.
 * **`NODE_COMPAT_FACTORY_SOURCE`**: Shared strict-ESM module factory embedded by both runtimes with zero `globalThis` leakage.
+
+## Limitations
+
+* **Synchronous primitives only:** Async Tier 1 (`node:fs/promises`, `node:timers`, `node:timers/promises`) and V8-only Tier 2 (`node:net`, `node:tls`, `node:http`, `node:https`, `node:dns`, `node:dns/promises`, `node:readline`, `node:readline/promises`, `node:async_hooks`) event-loop and Tokio/TLS adapters live in `vaeljs-core`, not in this crate.
+* **Bounded inputs and outputs:** Path lengths (`MAX_SINGLE_PATH_BYTES`, `MAX_AGGREGATE_PATH_BYTES`), buffer encode/decode sizes, and zlib output/expansion ratios enforce hard ceilings and return `NodeCoreError`.
+
+## Verification
+
+```sh
+cargo test -p vaeljs-node-core --all-targets
+cargo clippy -p vaeljs-node-core --all-targets -- -D warnings
+cargo doc -p vaeljs-node-core --no-deps
+```
+
+## Licence 📜
+MIT. See [LICENSE.md](LICENSE.md).

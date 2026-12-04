@@ -6,8 +6,12 @@ publish.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
 authors.workspace = true
+readme = "README.md"
+keywords = ["redis", "nats", "amqp", "messaging", "async"]
+categories = ["network-programming", "asynchronous"]
 
 [features]
 default = []

@@ -7,9 +7,12 @@ publish.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 readme = "README.md"
+keywords = ["javascript", "typescript", "runtime", "quickjs", "cli"]
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "vjs-lite"
@@ -40,7 +43,7 @@ npm = ["vaeljs-lite-core/npm", "remote"]
 # The command's module bundle is explicit rather than inherited from
 # `vaeljs-lite-core` defaults, so a change to the library defaults cannot
 # silently change what the command advertises. This is not a sandbox.
-vaeljs-lite-core = { version = "0.0.0-alpha.3", path = "../vaeljs-lite-core", default-features = false, features = [
+vaeljs-lite-core = { workspace = true, default-features = false, features = [
     "manifest",
     "vael-assert",
     "vael-chars",
@@ -59,12 +62,12 @@ vaeljs-lite-core = { version = "0.0.0-alpha.3", path = "../vaeljs-lite-core", de
 vaeljs-dts.workspace = true
 vaeljs-manifest.workspace = true
 # Deterministic shell-style expansion for `vjs-lite test`.
-vaeljs-module-policy = { version = "0.0.0-alpha.3", path = "../vaeljs-module-policy", features = ["test-glob"] }
+vaeljs-module-policy = { workspace = true, features = ["test-glob"] }
 
 [dev-dependencies]
 base64.workspace = true
 flate2.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
-vaeljs-lite-core = { version = "0.0.0-alpha.3", path = "../vaeljs-lite-core", default-features = false, features = ["test-support"] }
+vaeljs-lite-core = { workspace = true, default-features = false, features = ["test-support"] }
 vaeljs-npm.workspace = true

@@ -146,6 +146,19 @@ pub fn module(specifier: &str) -> Option<&'static BuiltinModule> {
         .find(|builtin| builtin.specifier == specifier)
 }
 
+#[cfg(all(
+    doctest,
+    feature = "ansi",
+    feature = "chars",
+    feature = "os",
+    feature = "path",
+    feature = "strings",
+    feature = "uuid"
+))]
+#[doc = include_str!("../README.md")]
+#[allow(missing_docs)]
+mod readme_doctests {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

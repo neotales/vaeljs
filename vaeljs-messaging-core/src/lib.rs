@@ -20,3 +20,8 @@ pub mod redis;
 pub use error::{MessagingError, MessagingErrorKind};
 pub use tls::{MAX_FRAME_BYTES, MAX_HOST_BYTES};
 pub use zeroize::Zeroizing;
+
+#[cfg(all(doctest, feature = "redis", feature = "nats", feature = "amqp"))]
+#[doc = include_str!("../README.md")]
+#[allow(missing_docs)]
+mod readme_doctests {}

@@ -6,8 +6,12 @@ publish.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
 authors.workspace = true
+readme = "README.md"
+keywords = ["lsp", "language-server", "typescript", "javascript", "vaeljs"]
+categories = ["development-tools"]
 
 [dependencies]
 deno_ast.workspace = true
@@ -17,7 +21,7 @@ thiserror.workspace = true
 url.workspace = true
 vaeljs-dts.workspace = true
 vaeljs-manifest.workspace = true
-vaeljs-module-policy = { version = "0.0.0-alpha.3", path = "../vaeljs-module-policy", features = ["typescript"] }
+vaeljs-module-policy = { workspace = true, features = ["typescript"] }
 vaeljs-node-core.workspace = true
 
 [dev-dependencies]

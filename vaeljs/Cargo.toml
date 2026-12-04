@@ -7,8 +7,12 @@ publish.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
 authors.workspace = true
+readme = "README.md"
+keywords = ["javascript", "typescript", "runtime", "v8", "cli"]
+categories = ["command-line-utilities", "development-tools", "web-programming"]
 
 [[bin]]
 name = "vjs"
@@ -51,13 +55,13 @@ npm = ["vaeljs-core/npm"]
 [dependencies]
 serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
-vaeljs-core = { version = "0.0.0-alpha.3", path = "../vaeljs-core", default-features = false, features = ["vael-chars", "vael-slices", "vael-strings"] }
+vaeljs-core = { workspace = true, default-features = false, features = ["vael-chars", "vael-slices", "vael-strings"] }
 vaeljs-dbapi = { workspace = true, optional = true }
 vaeljs-dts.workspace = true
 vaeljs-lsp.workspace = true
 vaeljs-manifest.workspace = true
 # Deterministic shell-style expansion for `vjs test`.
-vaeljs-module-policy = { version = "0.0.0-alpha.3", path = "../vaeljs-module-policy", features = ["test-glob"] }
+vaeljs-module-policy = { workspace = true, features = ["test-glob"] }
 zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -65,7 +69,7 @@ base64.workspace = true
 flate2.workspace = true
 # The duplicate dependency enables the test-only fault injection for this
 # package's tests. A normal `cargo build -p vaeljs` does not include dev-deps.
-vaeljs-core = { version = "0.0.0-alpha.3", path = "../vaeljs-core", default-features = false, features = ["test-support"] }
+vaeljs-core = { workspace = true, default-features = false, features = ["test-support"] }
 vaeljs-npm.workspace = true
 neotales-ssh.workspace = true
 sha2.workspace = true

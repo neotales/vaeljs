@@ -6,8 +6,12 @@ publish.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
 authors.workspace = true
+readme = "README.md"
+keywords = ["nodejs", "compatibility", "stdlib", "encoding", "filesystem"]
+categories = ["encoding", "filesystem", "os"]
 
 [dependencies]
 base64.workspace = true
