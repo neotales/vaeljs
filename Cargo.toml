@@ -58,7 +58,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 publish = false
 edition = "2024"
 license = "MIT"
@@ -95,50 +95,50 @@ deno_ast = { version = "0.53.3", default-features = false, features = ["type_str
 deno_core = "0.413.0"
 deno_error = "0.7"
 # Engine-neutral archive core for `vael:archive` (`tar`, `tar.gz`, `tar.zst`, `zip`).
-vaeljs-archive-core = { version = "0.0.0-alpha.1", path = "vaeljs-archive-core" }
+vaeljs-archive-core = { version = "0.0.0-alpha.2", path = "vaeljs-archive-core" }
 # Engine-neutral Vael built-in source and metadata. Shared by the V8 and QuickJS
 # runtimes; it has no engine dependency. Each dependent selects modules through
 # its features.
-vaeljs-builtins = { version = "0.0.0-alpha.1", path = "vaeljs-builtins" }
+vaeljs-builtins = { version = "0.0.0-alpha.2", path = "vaeljs-builtins" }
 # Engine-neutral synchronous cryptographic core for `vael:crypto`. Has no JS
 # engine or Tokio dependency.
-vaeljs-crypto-core = { version = "0.0.0-alpha.1", path = "vaeljs-crypto-core" }
+vaeljs-crypto-core = { version = "0.0.0-alpha.2", path = "vaeljs-crypto-core" }
 # Engine-neutral TypeScript declaration (.d.ts) bundles for V8 and QuickJS.
-vaeljs-dts = { version = "0.0.0-alpha.1", path = "vaeljs-dts" }
+vaeljs-dts = { version = "0.0.0-alpha.2", path = "vaeljs-dts" }
 # Engine-neutral synchronous HTTP fetch and streaming download core for `vael:fetch`.
-vaeljs-fetch-core = { version = "0.0.0-alpha.1", path = "vaeljs-fetch-core" }
+vaeljs-fetch-core = { version = "0.0.0-alpha.2", path = "vaeljs-fetch-core" }
 # Driver-neutral SQL API with strict JSON configuration and SQLite provider.
-vaeljs-dbapi = { version = "0.0.0-alpha.1", path = "vaeljs-dbapi" }
+vaeljs-dbapi = { version = "0.0.0-alpha.2", path = "vaeljs-dbapi" }
 # Engine-neutral process execution, PATH lookup, and advisory file locking core for `vael:exec`.
-vaeljs-exec-core = { version = "0.0.0-alpha.1", path = "vaeljs-exec-core" }
+vaeljs-exec-core = { version = "0.0.0-alpha.2", path = "vaeljs-exec-core" }
 # Engine-neutral core filesystem operations for `vael:fs`.
-vaeljs-fs-core = { version = "0.0.0-alpha.1", path = "vaeljs-fs-core" }
+vaeljs-fs-core = { version = "0.0.0-alpha.2", path = "vaeljs-fs-core" }
 # Engine-neutral core HTTP primitives for `vael:http`.
-vaeljs-http-core = { version = "0.0.0-alpha.1", path = "vaeljs-http-core" }
+vaeljs-http-core = { version = "0.0.0-alpha.2", path = "vaeljs-http-core" }
 # Engine-neutral Language Server Protocol (LSP) server for VaelJS.
-vaeljs-lsp = { version = "0.0.0-alpha.1", path = "vaeljs-lsp" }
+vaeljs-lsp = { version = "0.0.0-alpha.2", path = "vaeljs-lsp" }
 # `vael.jsonc` JSONC parsing, bounded upward discovery, workspace expansion, and
 # pure import-map/workspace resolution.
-vaeljs-manifest = { version = "0.0.0-alpha.1", path = "vaeljs-manifest" }
+vaeljs-manifest = { version = "0.0.0-alpha.2", path = "vaeljs-manifest" }
 # Engine-neutral async messaging core for `vael:redis`, `vael:nats`, and `vael:amqp`.
-vaeljs-messaging-core = { version = "0.0.0-alpha.1", path = "vaeljs-messaging-core" }
+vaeljs-messaging-core = { version = "0.0.0-alpha.2", path = "vaeljs-messaging-core" }
 # Engine-neutral shared Rust backend for `node:*` built-in modules.
-vaeljs-node-core = { version = "0.0.0-alpha.1", path = "vaeljs-node-core" }
+vaeljs-node-core = { version = "0.0.0-alpha.2", path = "vaeljs-node-core" }
 # Engine-neutral OS release metadata, XDG Base Directory, and .NET SpecialFolder core
 # for `vael:os` and `vael:os/dirs`. Has no JS engine, Tokio, or Hyper dependency.
-vaeljs-os-core = { version = "0.0.0-alpha.1", path = "vaeljs-os-core" }
+vaeljs-os-core = { version = "0.0.0-alpha.2", path = "vaeljs-os-core" }
 # Engine-neutral npm specifier, SemVer, package.json, exports, CAS tarball, lockfile,
 # and virtual graph resolver.
-vaeljs-npm = { version = "0.0.0-alpha.1", path = "vaeljs-npm" }
+vaeljs-npm = { version = "0.0.0-alpha.2", path = "vaeljs-npm" }
 # Engine-neutral HTTPS transport, global cache, GitHub normalization, and JSR
 # resolution. Has no JS engine dependency; `network` enables `ureq` + `rustls`.
-vaeljs-remote = { version = "0.0.0-alpha.1", path = "vaeljs-remote" }
+vaeljs-remote = { version = "0.0.0-alpha.2", path = "vaeljs-remote" }
 # Engine-neutral synchronous SSH core for `vael:ssh`. Has no JS engine or Tokio
 # dependency; wraps `neotales-ssh` with mandatory host trust and bounded execution.
-vaeljs-ssh-core = { version = "0.0.0-alpha.1", path = "vaeljs-ssh-core" }
+vaeljs-ssh-core = { version = "0.0.0-alpha.2", path = "vaeljs-ssh-core" }
 # Engine-neutral Go text/template and Sprig core for `vael:template`. Has no JS
 # engine or Tokio dependency.
-vaeljs-template-core = { version = "0.0.0-alpha.1", path = "vaeljs-template-core" }
+vaeljs-template-core = { version = "0.0.0-alpha.2", path = "vaeljs-template-core" }
 base64 = "0.23.1"
 crc32fast = "1.5.5"
 flate2 = "1.1.11"

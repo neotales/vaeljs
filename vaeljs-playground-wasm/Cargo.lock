@@ -1960,7 +1960,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-builtins"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 dependencies = [
  "getrandom",
  "unicode-general-category",
@@ -1969,7 +1969,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-crypto-core"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1988,7 +1988,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-lite-core"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 dependencies = [
  "rquickjs",
  "serde_json",
@@ -2003,7 +2003,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-module-policy"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 dependencies = [
  "deno_ast",
  "url",
@@ -2011,14 +2011,14 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-os-core"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
 name = "vaeljs-playground-wasm"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 dependencies = [
  "getrandom",
  "js-sys",
@@ -2030,7 +2030,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-template-core"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 dependencies = [
  "neotales-gotmpl",
  "neotales-sprig",

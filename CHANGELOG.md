@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.2] - 2026-12-03
+
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.2` expands VaelJS across Milestones M1–M10 to **75 built-in V8 modules** (36 `vael:*` + 39 `node:*`) and **54 built-in Lite modules** (27 `vael:*` + 27 `node:*`), adds multi-driver `vael:db` with a zero-ORM fluent query builder, tagged SQL templates, savepoints, `vael:db/migrate`, and `vjs db migrate`, ships `vaeljs-lsp` (`vjs lsp`) and Track A `vaeljs-playground-wasm`, and hardens supply-chain, TLS, SSRF, template, and SQL security defaults. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`. All 23 workspace crates and `vaeljs-playground-wasm` remain `publish = false`.
+
+### Added
+
+- **Networking & Process Automation (`vael:fetch`, `vael:exec`):**
+  - `vael:fetch` (`vaeljs-fetch-core`): `fetch`/`fetchSync` and `download`/`downloadSync` with streaming atomic SHA-256 verification and SSRF defaults across both `vjs` and `vjs-lite`.
+  - `vael:exec` (`vaeljs-exec-core`): `Command`/`cmd`, `exec`/`run`/`spawn`, `PathFinder`/`pathFinder` executable registry, multi-sink disposable `addLogger`/`clearLoggers`, and OS advisory file locks across both engines.
+- **Terminal, Formatting, OS, Archive, ACL & Crypto v2 (`vael:ansi`, `vael:fmt`, `vael:os`, `vael:archive`, `vael:fs/acl`, `vael:crypto`):**
+  - `vael:ansi` (ECMA-48/xterm SGR/TrueColor, cursor/screen/alt-screen, OSC 8 hyperlinks, DEC 2026, `NO_COLOR`) and `vael:fmt` (`sprintf`/`printf`/`print`/`echo`/`echof`/`errorf`, `inspect`, `stripAnsiCode`, plus 5 subpaths: `vael:fmt/bytes`, `vael:fmt/duration`, `vael:fmt/inspect`, `vael:fmt/printf`, `vael:fmt/strip-ansi-code`) across `vjs` and `vjs-lite`.
+  - `vael:os` v2 (`release()`) and `vael:os/dirs` (`vaeljs-os-core`, XDG Base Directory + `.NET SpecialFolder`).
+  - `vael:archive` (`vaeljs-archive-core`): bounded traversal-safe `tar`, `tar.gz`, `tar.zst`, and `zip` support without the `tar` crate.
+  - `vael:fs/acl` (`vaeljs-fs-core`): POSIX mode/ACL/xattr and Win32 DACL operations.
+  - `vael:crypto` (`vaeljs-crypto-core`): SIMD BLAKE3 (hash, XOF, keyed MAC, KDF) and BLAKE2b/BLAKE2s variable-length/MAC primitives with official KAT vectors.
+- **SSH v2, Multi-Driver Database, Query Builder, Migrations & Examples (`vael:ssh`, `vael:db`, `vael:db/migrate`, `vjs db migrate`):**
+  - `vael:ssh` v2 (`vaeljs-ssh-core`): native streaming SFTP (`upload`, `download`, `stat`, `readDir`, `mkdir`, `remove`, `rmdir`), `agentSocket`, and Windows OpenSSH pipe agent support across `vjs` and `vjs-lite`.
+  - `vael:db` (`vaeljs-dbapi`): multi-driver support (`vael-db-postgres`, `vael-db-mysql`, `vael-db-mariadb`, `vael-db-mssql`, `vael-db-all`), zero-ORM fluent query builder (`from`, `insertInto`, `update`, `deleteFrom`, `returning`, `join`, typed `Database<Schema>` handles), `db.sql` tagged templates, `tx.savepoint`, and rich parameter/result types.
+  - `vael:db/migrate` & `vjs db migrate` CLI (`up`, `down`, `status`, `verify`, `baseline`, `create`) with `vael.jsonc` non-secret `db` configuration and runnable `examples/db-migrations/`.
+- **Messaging & Node.js Compatibility (`vael:redis`, `vael:nats`, `vael:amqp`, `node:*`):**
+  - Opt-in `vjs` async messaging clients (`vael:redis`, `vael:nats`, `vael:amqp` via `vaeljs-messaging-core`) with `vjs-lite`'s dependency graph kept completely free of Tokio/messaging crates.
+  - Node.js Tier 1 & Tier 2 compatibility modules and conformance harness (`tests/node_compat/` pinned to Node `v22.14.0` + WPT `url`), bringing totals to **75 V8 modules (36 `vael:*` + 39 `node:*`)** and **54 Lite modules (27 `vael:*` + 27 `node:*`)**.
+- **Tooling, Fuzzing & Browser Playground (`vaeljs-lsp`, `fuzz/`, `vaeljs-playground-wasm`):**
+  - `#![forbid(unsafe_code)]` `vaeljs-lsp` crate and `vjs lsp` subcommand with `--parse-worker` subprocess crash isolation.
+  - 9 deterministic parser fuzz harnesses (`fuzz/fuzz_targets/`: `archives`, `crypto_envelopes`, `http_router_cookies`, `jsonc`, `jsr_url`, `npmrc`, `semver_exports`, `sql_rewriter`, `templates`).
+  - Track A `vaeljs-playground-wasm` (`wasm32-unknown-unknown` in-browser runtime with isolated `virtual-fs`, 4 MiB shadow stack, and 64 KiB TypeScript cap).
+
+### Changed
+
+- **Breaking — `vael:db` Verified TLS by Default:** `NetworkDbConfig` TLS now defaults to verified TLS (`tlsMode: "verifyFull"` / `tls: true`); unencrypted development connections require explicit opt-in (`tls: false` or `tlsMode: "plaintext"`).
+- **Breaking — `vael:db` `execute()` Statement Guard:** `execute()` now rejects result-returning statements (use `query()` or `queryOne()` instead).
+- **Breaking — `vaeljs-dbapi` Provider Stack:** Replaced `sqlx` and `vendor/neotales-dbapi` with `neotales-dbapi* 0.0.0-alpha.1` and `neotales-migration* 0.0.0-alpha.1` across SQLite, PostgreSQL, MySQL, MariaDB, and MSSQL.
+- **Breaking — Supply-Chain & Transport Hardening:**
+  - Project-local `.npmrc` auth credentials are now blocked; only user-home `~/.npmrc` auth is permitted.
+  - SSRF protection defaults `allow_private_ips: false` across `vael:fetch`.
+  - Mandatory `treeSha256` integrity enforcement on `vael.lock`.
+- **Dependency Updates:** `rquickjs` `0.14.0` → `0.15.0`, `aes-gcm` `0.10.3` → `0.11.1`, `base64` `0.22.1` → `0.23.1`, and `neotales-ssh` `0.0.0-alpha.1` → `0.0.0-alpha.2`.
+
+### Security
+
+- **M1 Supply-Chain & CI Security Gates:** Added `.github/workflows/security.yml` (`gitleaks`, `cargo-deny`, `cargo-audit`, `CodeQL`), `deny.toml`, `.cargo/audit.toml`, CycloneDX/SPDX SBOM generation, SLSA provenance attestations, and `RUSTSEC-2026-0620` / `RUSTSEC-2026-0621` patches.
+- **Runtime & Parser Hardening:**
+  - `vael:http` Slowloris request/header timeout and shutdown close-race hardening (HTTP 408).
+  - `vael:template` contextual OWASP HTML/URL/JS/CSS auto-escaping and bounded `SprigLimits`.
+  - `vael:db` AST validation, `WeakMap`-backed internal state isolation, error/secret redaction, `O_NOFOLLOW` migration path checks, and non-secret `vael.jsonc` `db` config hygiene.
+
+### Fixed
+
+- **macOS:** Fixed XNU `AF_UNIX` `soclose()` deadlock in `vael:exec` child pipe handling and shutdown reader truncation.
+- **Windows:** Fixed Win32 `set_acl` `READ_CONTROL | WRITE_DAC` access permissions and NTFS temp-file rename contention races in `vaeljs-remote`.
+- **SQLite:** Improved SQLite WAL concurrency (`busy_timeout_ms`) and `:memory:` connection resilience.
+
+### Known Limitations & Deferred Scope
+
+- All 23 workspace crates and `vaeljs-playground-wasm` remain `publish = false`.
+- Deno-style fine-grained runtime permissions, `vaelhoard.com` integration, and `crates.io` publishing remain deferred beyond `0.0.0-alpha.2`.
+
 ## [0.0.0-alpha.1] - 2026-11-26
 
 > **Alpha Pre-Release Notice:** `v0.0.0-alpha.1` brings `vjs-lite` to full remote/npm module-resolution parity with `vjs`, completes JSDoc coverage across the TypeScript declaration bundles, and aligns `vael:os` target strings with Deno. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`. All 17 workspace crates remain `publish = false`.
@@ -70,6 +127,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pre-release APIs across Rust crates and `vael:*` modules may change before `0.1.0` and `1.0.0`.
 - **Explicitly deferred beyond `0.0.0-alpha.0`:** crates.io publishing (`publish = false`), network DB drivers (Postgres, MySQL, MariaDB, and SQL Server remain feature-deferred), `vael:os/dirs`, `vael:fs/acl`, `vael:archive`, `vjs lsp`, and cute dragon mascot / logo assets.
 
-[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.1...HEAD
+[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.2...HEAD
+[0.0.0-alpha.2]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.1...v0.0.0-alpha.2
 [0.0.0-alpha.1]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.0...v0.0.0-alpha.1
 [0.0.0-alpha.0]: https://github.com/neotales/vaeljs/releases/tag/v0.0.0-alpha.0

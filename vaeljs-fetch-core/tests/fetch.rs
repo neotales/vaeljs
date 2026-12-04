@@ -287,7 +287,7 @@ fn fetch_get_query_headers_and_bearer_redaction() {
     );
     assert_eq!(
         captured[0].headers.get("user-agent").map(String::as_str),
-        Some("vaeljs/0.0.0-alpha.1")
+        Some(concat!("vaeljs/", env!("CARGO_PKG_VERSION")))
     );
     assert_eq!(
         captured[0].headers.get("x-trace").map(String::as_str),
