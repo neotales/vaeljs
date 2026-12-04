@@ -15,4 +15,8 @@ ignore = [
 
   # smartstring 1.0.1 (unmaintained) via swc_ecma_* -> deno_ast 0.53.3.
   "RUSTSEC-2026-0249",
+
+  # rustls-pemfile 2.2.0 (unmaintained) pulled transitively by neotales-dbapi-tls 0.0.0-alpha.1;
+  # pending upstream migration to rustls-pki-types::pem::PemObject.
+  "RUSTSEC-2025-0134",
 ]

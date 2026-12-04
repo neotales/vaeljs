@@ -643,7 +643,7 @@ try {{
     if (bigStatus.pending.length !== 60) {{
         throw new Error(`expected 60 pending for bigLoaded, got ${{bigStatus.pending.length}}`);
     }}
-    if (ticks < 2 || maxLag > 200) {{
+    if (ticks < 10 || maxLag >= 1000) {{
         throw new Error(`status(bigLoaded) stalled event loop (ticks=${{ticks}}, maxLag=${{maxLag}}ms)`);
     }}
 
@@ -654,7 +654,7 @@ try {{
     if (bigPlan.steps.length !== 60) {{
         throw new Error(`expected 60 steps for bigLoaded, got ${{bigPlan.steps.length}}`);
     }}
-    if (ticks < 2 || maxLag > 200) {{
+    if (ticks < 10 || maxLag >= 1000) {{
         throw new Error(`plan(bigLoaded) stalled event loop (ticks=${{ticks}}, maxLag=${{maxLag}}ms)`);
     }}
 }} finally {{

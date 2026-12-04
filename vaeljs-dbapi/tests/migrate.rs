@@ -6,12 +6,14 @@ use tempfile::tempdir;
 #[cfg(feature = "sqlite")]
 use vaeljs_dbapi::Db;
 #[cfg(feature = "sqlite")]
-use vaeljs_dbapi::migrate::{DownOptions, ReconcileOutcome};
 use vaeljs_dbapi::migrate::{
-    FlattenBaseline, FlattenOptions, LoadOptions, MAX_MIGRATION_FILE_BYTES, MAX_MIGRATION_FILES,
-    MigrateErrorCode, MigrateOptions, MigrationFormat, MigrationSource, MigrationTarget,
-    PlanDirection, PlanOptions, ScaffoldOptions, UpOptions, down, flatten, load_migrations_dir,
-    plan, reconcile, scaffold_migration, status, up, verify,
+    DownOptions, FlattenBaseline, FlattenOptions, PlanDirection, PlanOptions, ReconcileOutcome,
+    UpOptions, down, flatten, plan, reconcile, up,
+};
+use vaeljs_dbapi::migrate::{
+    LoadOptions, MAX_MIGRATION_FILE_BYTES, MAX_MIGRATION_FILES, MigrateErrorCode, MigrateOptions,
+    MigrationFormat, MigrationSource, MigrationTarget, ScaffoldOptions, load_migrations_dir,
+    scaffold_migration, status, verify,
 };
 use vaeljs_dbapi::{DbConfig, Driver, ErrorKind, TlsMode, parse_dsn};
 
@@ -577,6 +579,7 @@ async fn unsupported_driver_returns_driver_unavailable_without_leaking_secrets()
     }
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn readonly_sqlite_inspection_never_creates_file_or_mutates_journal_mode() {
     use vaeljs_dbapi::SqliteConfig;
@@ -656,7 +659,6 @@ async fn readonly_sqlite_inspection_never_creates_file_or_mutates_journal_mode()
 #[cfg(unix)]
 #[test]
 fn loader_rejects_in_dir_symlinks_with_nofollow_and_enforces_aggregate_cap() {
-    use vaeljs_dbapi::SqliteConfig;
     use vaeljs_dbapi::migrate::{
         LoadOptions, MAX_TOTAL_MIGRATION_BYTES, MigrationDef, MigrationFormat, load_migrations_dir,
     };
@@ -695,17 +697,30 @@ fn loader_rejects_in_dir_symlinks_with_nofollow_and_enforces_aggregate_cap() {
         })
         .collect();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let mem = rt
-        .block_on(vaeljs_dbapi::Db::open(&DbConfig::sqlite(
-            SqliteConfig::new(":memory:").with_max_connections(1),
-        )))
-        .unwrap();
-    let loaded_err = rt
+    let offline_err = rt
         .block_on(verify(
             MigrationSource::Loaded(&defs),
-            Some(MigrationTarget::Db(&mem)),
-            &vaeljs_dbapi::migrate::MigrateOptions::default(),
+            None,
+            &MigrateOptions::default(),
         ))
         .expect_err("Loaded > 32 MiB must fail");
-    assert_eq!(loaded_err.code(), MigrateErrorCode::InvalidMigration);
+    assert_eq!(offline_err.code(), MigrateErrorCode::InvalidMigration);
+
+    #[cfg(feature = "sqlite")]
+    {
+        use vaeljs_dbapi::SqliteConfig;
+        let mem = rt
+            .block_on(Db::open(&DbConfig::sqlite(
+                SqliteConfig::new(":memory:").with_max_connections(1),
+            )))
+            .unwrap();
+        let loaded_err = rt
+            .block_on(verify(
+                MigrationSource::Loaded(&defs),
+                Some(MigrationTarget::Db(&mem)),
+                &MigrateOptions::default(),
+            ))
+            .expect_err("Loaded > 32 MiB must fail");
+        assert_eq!(loaded_err.code(), MigrateErrorCode::InvalidMigration);
+    }
 }
