@@ -5,18 +5,13 @@
 
 [advisories]
 ignore = [
-  # rsa 0.9.10 (Marvin Attack) via neotales-age / neotales-ssh / neotales-x509;
-  # vaeljs performs no RSA PKCS#1 v1.5 decryption (vael:age is X25519-only,
-  # vael:ssh only signs auth challenges); pending stable rsa >= 0.10 upstream.
-  "RUSTSEC-2023-0071",
-
   # paste 1.0.15 (unmaintained proc-macro) via v8 150.4.0 -> deno_v8 -> deno_core.
   "RUSTSEC-2024-0436",
 
   # smartstring 1.0.1 (unmaintained) via swc_ecma_* -> deno_ast 0.53.3.
   "RUSTSEC-2026-0249",
 
-  # rustls-pemfile 2.2.0 (unmaintained) pulled transitively by neotales-dbapi-tls 0.0.0-alpha.1;
+  # rustls-pemfile 2.2.0 (unmaintained) pulled transitively by neotales-dbapi-tls 0.0.0-alpha.2;
   # pending upstream migration to rustls-pki-types::pem::PemObject.
   "RUSTSEC-2025-0134",
 ]

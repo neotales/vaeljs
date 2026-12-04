@@ -120,7 +120,7 @@ hyper-util = { version = "0.1", features = ["tokio", "http1"] }
 # SHA-2 and HMAC are the RustCrypto crates already linked transitively by the
 # neotales age and SSH backends. The `vael:crypto` hash surface uses the same
 # reviewed versions directly.
-# SIMD BLAKE3 and RustCrypto BLAKE2b/BLAKE2s (reusing workspace digest 0.11.3 and zeroize 1.9.0).
+# SIMD BLAKE3 and RustCrypto BLAKE2b/BLAKE2s (reusing workspace digest 0.11.3 and zeroize 1.9.2).
 blake2 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 blake3 = { version = "1.8.9", features = ["zeroize"] }
 hmac = { version = "0.13.0", default-features = false }
@@ -136,33 +136,28 @@ sha2 = { version = "0.11.3", default-features = false, features = ["alloc"] }
 # Best-effort clearing of password and salt copies made by the password
 # hashing module. It is not a complete zeroization guarantee; see the module
 # documentation.
-# Held at 1.9.0 because `neotales-ssh`, `neotales-x509`, `neotales-dbapi-mysql`,
-# and `neotales-dbapi-mssql` pin `zeroize = "=1.9.0"`.
-zeroize = "1.9.0"
+zeroize = "1.9.2"
 # Pinned to the reviewed alpha. The age v1 wire format is stable; the Rust API
 # is not, so a version bump is a deliberate review, not an automatic update.
-# Held at `=0.0.0-alpha.1` because `0.0.0-alpha.2`/`0.0.0-alpha.3` pin
-# `zeroize = "=1.9.1"`, which conflicts with `zeroize = "=1.9.0"` in
-# `neotales-ssh` / `neotales-dbapi-*`.
-neotales-age = "=0.0.0-alpha.1"
+neotales-age = "=0.0.0-alpha.4"
 # Pinned for the same reason: SSH wire formats are stable, but this crate is an
 # alpha and its Rust API can change. It declares rust-version 1.100, the same
 # floor as this workspace.
-neotales-ssh = "=0.0.0-alpha.2"
+neotales-ssh = "=0.0.0-alpha.3"
 # Driver-neutral contract and pure-Rust providers, published from neotales/rs-db.
 # All are alpha releases of the same version, so they are pinned exactly.
-neotales-dbapi = "=0.0.0-alpha.1"
-neotales-dbapi-sqlite = "=0.0.0-alpha.1"
-neotales-dbapi-postgres = "=0.0.0-alpha.1"
-neotales-dbapi-mysql = "=0.0.0-alpha.1"
-neotales-dbapi-mariadb = "=0.0.0-alpha.1"
-neotales-dbapi-mssql = "=0.0.0-alpha.1"
-neotales-migration = "=0.0.0-alpha.1"
-neotales-migration-sqlite = "=0.0.0-alpha.1"
-neotales-migration-postgres = "=0.0.0-alpha.1"
-neotales-migration-mysql = "=0.0.0-alpha.1"
-neotales-migration-mariadb = "=0.0.0-alpha.1"
-neotales-migration-mssql = "=0.0.0-alpha.1"
+neotales-dbapi = "=0.0.0-alpha.2"
+neotales-dbapi-sqlite = "=0.0.0-alpha.2"
+neotales-dbapi-postgres = "=0.0.0-alpha.2"
+neotales-dbapi-mysql = "=0.0.0-alpha.2"
+neotales-dbapi-mariadb = "=0.0.0-alpha.2"
+neotales-dbapi-mssql = "=0.0.0-alpha.2"
+neotales-migration = "=0.0.0-alpha.2"
+neotales-migration-sqlite = "=0.0.0-alpha.2"
+neotales-migration-postgres = "=0.0.0-alpha.2"
+neotales-migration-mysql = "=0.0.0-alpha.2"
+neotales-migration-mariadb = "=0.0.0-alpha.2"
+neotales-migration-mssql = "=0.0.0-alpha.2"
 # Pure Go text/template engine and deterministic Sprig helper library. Both are
 # alpha releases with unstable Rust APIs, so they are pinned exactly.
 neotales-gotmpl = "=0.0.0-alpha.1"

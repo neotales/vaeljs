@@ -129,7 +129,6 @@ console.log(res.status, res.json());
 
 ## Limitations
 
-* **Transitive `rsa 0.9.10` advisory (`RUSTSEC-2023-0071`):** `vael:ssh` links `neotales-ssh` via `vaeljs-core`, which transitively pulls `rsa 0.9.10` (`RUSTSEC-2023-0071`, Marvin attack timing side-channel on RSA PKCS#1 v1.5 decryption). `vael:ssh` requires Ed25519 host keys and does not expose RSA decryption APIs to JavaScript, but `rsa 0.9.10` remains in the lockfile graph.
 * **No non-erasable TypeScript, JSX, or type checking:** `enum`, `namespace`, parameter properties, `.tsx`, `.jsx`, `.cts`, `.cjs`, `.d.ts`, Wasm, and native addons are rejected.
 * **No sandbox:** Scripts run with the user's host filesystem and network authority (`--allow-remote` is not SSRF protection or a host allowlist).
 

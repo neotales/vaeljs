@@ -150,7 +150,6 @@ All module features are opt-in (`default = []`):
 
 ## Limitations
 
-* **`ssh` transitive advisory (`RUSTSEC-2023-0071`):** Enabling the `ssh` feature pulls `neotales-ssh` -> `rsa 0.9.10`, which triggers `RUSTSEC-2023-0071` (Marvin Attack on RSA PKCS#1 v1.5 decryption). `vael:ssh` only signs authentication challenges and never performs RSA PKCS#1 v1.5 decryption; tracked for removal once upstream `neotales-ssh` migrates to `rsa >= 0.10`.
 * **Synchronous only:** Every API blocks the calling thread. Async JS wrappers (`Promise` scheduling, Tokio I/O, Hyper server loops) live in the runtime crates (`vaeljs-core` / `vaeljs-lite-core`), not here.
 * **Compile-time surface selection, not a sandbox:** Cargo features are additive across the dependency graph and select which backends are compiled in; runtime permission enforcement belongs to the host runtime.
 * **Targeted `unsafe`:** The crate root uses `#![deny(unsafe_code)]`; `archive`, `crypto`, `fetch`, `http`, `ssh`, and `template` use `#![forbid(unsafe_code)]`, while `exec`, `fs`, and `os` contain audited platform-specific FFI (`kill`, ACLs/FDs, Windows version/folder APIs).

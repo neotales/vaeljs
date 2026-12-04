@@ -121,7 +121,6 @@ fn main() -> Result<(), vaeljs_core::Error> {
 
 ## Limitations
 
-* **Transitive `rsa 0.9.10` advisory (`RUSTSEC-2023-0071`):** `vael:ssh` pulls `neotales-ssh`, which transitively depends on `rsa 0.9.10` (`RUSTSEC-2023-0071`, Marvin attack timing side-channel on RSA PKCS#1 v1.5 decryption). `vael:ssh` mandates Ed25519 host keys for trust pinning, and `rsa` is not directly called by VaelJS JS APIs, but `rsa 0.9.10` remains in the dependency graph.
 * **Not a sandbox:** Local and remote modules run with the host process's filesystem and network authority; `RemoteOptions` is not SSRF protection or a host allowlist.
 * **No non-erasable TypeScript, JSX, or type checking:** `enum`, `namespace`, parameter properties, `.tsx`, `.jsx`, `.cts`, `.cjs`, `.d.ts`, Wasm, and native addons are rejected.
 * **Single-use runtime:** Calling a second entry module returns `Error::RuntimeConsumed`; cancelling `run_file_async` after preflight also consumes the runtime.

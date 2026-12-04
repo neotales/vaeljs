@@ -23,10 +23,6 @@ unmaintained = "workspace"
 unused-ignored-advisory = "warn"
 ignore = [
   # Add time-bounded RUSTSEC-* exceptions only with justification, expiry, and tracking issue.
-  # Pulled transitively by neotales-age, neotales-ssh, and neotales-x509 (rsa 0.9.10, Marvin Attack).
-  # vaeljs does not perform RSA PKCS#1 v1.5 decryption (vael:age is X25519-only; vael:ssh only signs
-  # auth challenges); tracked for removal once upstream neotales-* migrates to stable rsa >= 0.10.
-  "RUSTSEC-2023-0071",
 ]
 
 [licenses]
@@ -71,33 +67,23 @@ deny = [
 # Explicit baseline skips for existing multi-version splits in Cargo.lock.
 # Prune each entry as upstream dependencies unify (RustCrypto 0.11, getrandom 0.4, etc.).
 skip = [
-  # RustCrypto 0.10 vs 0.11 split from transitive rsa 0.9.10 (via neotales-age / neotales-ssh / neotales-x509):
+  # RustCrypto 0.10 vs 0.11 split from transitive sha1 0.10.7 (via swc_ecma_transforms_react -> deno_ast):
   { name = "block-buffer", version = "0.10.4" },
   { name = "crypto-common", version = "0.1.7" },
   { name = "digest", version = "0.10.7" },
   { name = "sha1", version = "0.10.7" },
-  { name = "sha2", version = "0.10.9" },
 
   # RNG, encoding, and DB driver splits across deno_core / ureq / neotales-dbapi-*:
   { name = "base64", version = "0.22.1" },
   { name = "fallible-iterator", version = "0.2.0" },
   { name = "getrandom", version = "0.2.17" },
-  { name = "getrandom", version = "0.3.4" },
   { name = "rand", version = "0.8.8" },
-  { name = "rand_chacha", version = "0.3.1" },
   { name = "rand_core", version = "0.6.4" },
   { name = "miniz_oxide", version = "0.8.9" },
   { name = "phf", version = "0.11.3" },
   { name = "phf_shared", version = "0.11.3" },
 
   # PKI / TLS / platform splits:
-  { name = "const-oid", version = "0.9.6" },
-  { name = "der", version = "0.7.10" },
-  { name = "pem-rfc7468", version = "0.7.0" },
-  { name = "pkcs1", version = "0.7.5" },
-  { name = "pkcs8", version = "0.10.2" },
-  { name = "spki", version = "0.7.3" },
-  { name = "signature", version = "2.2.0" },
   # ureq 2.12.1 compat shim re-exporting webpki-roots 1.0.12 (no duplicate root store).
   { name = "webpki-roots", version = "0.26.11" },
   { name = "windows-sys", version = "0.52.0" },
