@@ -10,7 +10,7 @@
 //! [`crate::ImportResolver`]. Nothing here applies `include` or `exclude`,
 //! installs an import map into a runtime, or fetches a package.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
@@ -119,6 +119,8 @@ pub struct Manifest {
     pub imports: ImportMap,
     /// Workspace member directory globs, expanded by [`crate::Workspace::load`].
     pub workspaces: Vec<Pattern>,
+    /// Optional non-secret database and migration metadata.
+    pub db: Option<DbConfig>,
 }
 
 impl Manifest {
@@ -159,6 +161,7 @@ impl Manifest {
         let mut exclude = Vec::new();
         let mut imports = ImportMap::default();
         let mut workspaces = Vec::new();
+        let mut db = None;
 
         for (key, value) in &object {
             match key.as_str() {
@@ -171,6 +174,7 @@ impl Manifest {
                 "exclude" => exclude = parse_patterns(value, "exclude")?,
                 "imports" => imports = parse_imports(value)?,
                 "workspaces" => workspaces = parse_patterns(value, "workspaces")?,
+                "db" => db = Some(parse_db(value)?),
                 other => {
                     let position = positions
                         .get(other)
@@ -192,6 +196,7 @@ impl Manifest {
             exclude,
             imports,
             workspaces,
+            db,
         })
     }
 
@@ -1028,6 +1033,347 @@ fn unknown_field(field: &str, position: jsonc::SourcePosition) -> Error {
         line: position.line,
         column: position.column,
     }
+}
+
+/// Supported database drivers declared in `vael.jsonc`'s `db` block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DbDriver {
+    /// SQLite.
+    Sqlite,
+    /// PostgreSQL.
+    Postgres,
+    /// MySQL.
+    MySql,
+    /// MariaDB.
+    MariaDb,
+    /// Microsoft SQL Server.
+    Mssql,
+}
+
+impl DbDriver {
+    /// Returns the canonical lowercase driver name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sqlite => "sqlite",
+            Self::Postgres => "postgres",
+            Self::MySql => "mysql",
+            Self::MariaDb => "mariadb",
+            Self::Mssql => "mssql",
+        }
+    }
+}
+
+/// Transport security mode declared in `vael.jsonc`'s `db` block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DbTlsMode {
+    /// Verify certificate chain and server hostname.
+    VerifyFull,
+    /// Encrypt without verifying certificate chain or hostname.
+    Insecure,
+    /// Plaintext TCP without TLS.
+    Plaintext,
+}
+
+/// Optional non-secret database and migration metadata declared under `"db"` in `vael.jsonc`.
+///
+/// Plaintext passwords (`"password"`) and DSN URLs (`"url"` or `://user:pass@`)
+/// are strictly forbidden and rejected with [`Error::SecretInManifest`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DbConfig {
+    /// Target database driver.
+    pub driver: Option<DbDriver>,
+    /// Database hostname or IP address.
+    pub host: Option<String>,
+    /// Database TCP port (`1..=65535`).
+    pub port: Option<u16>,
+    /// Database name or SQLite path.
+    pub database: Option<String>,
+    /// Database user name.
+    pub user: Option<String>,
+    /// Name of the environment variable holding the password (never the password itself).
+    pub password_env: Option<String>,
+    /// Whether TLS is enabled.
+    pub tls: Option<bool>,
+    /// Explicit TLS mode (`verifyFull`, `insecure`, or `plaintext`).
+    pub tls_mode: Option<DbTlsMode>,
+    /// Optional PEM CA bundle path for `verifyFull` TLS.
+    pub ca_file: Option<String>,
+    /// Migrations directory path (typically `./migrations`).
+    pub migrations_dir: Option<String>,
+    /// Migration ledger table name (defaults to `_vael_migrations`).
+    pub table: Option<String>,
+    /// Migration schema name (`public` / `dbo`).
+    pub schema: Option<String>,
+    /// Logical module identity in multi-module ledgers.
+    pub module: Option<String>,
+    /// Application objects checked during first module registration.
+    pub managed_objects: Vec<String>,
+    /// Lock wait timeout in milliseconds (`1..=i32::MAX`).
+    pub lock_timeout_ms: Option<u64>,
+    /// Identifier placeholder bindings (`{{key}} -> sql_ident`).
+    pub bindings: BTreeMap<String, String>,
+}
+
+const MAX_DB_TEXT_BYTES: usize = 1024;
+const MAX_DB_MANAGED_OBJECTS: usize = 1024;
+const MAX_DB_BINDINGS: usize = 256;
+
+fn contains_url_credentials(value: &str) -> bool {
+    let Some(scheme_sep) = value.find("://") else {
+        return false;
+    };
+    let rest = &value[scheme_sep + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if let Some((userinfo, _host)) = authority.split_once('@') {
+        return userinfo.contains(':');
+    }
+    false
+}
+
+fn db_text_field(value: &Value, field: &'static str, max_len: usize) -> Result<String, Error> {
+    let s = value.as_str().ok_or_else(|| {
+        invalid_field(
+            "db",
+            format!("`db.{field}` must be a string, not {}", kind_name(value)),
+        )
+    })?;
+    if s.is_empty() || s.len() > max_len {
+        return Err(invalid_field(
+            "db",
+            format!("`db.{field}` must be between 1 and {max_len} bytes"),
+        ));
+    }
+    if s.contains('\0') || s.chars().any(char::is_control) {
+        return Err(invalid_field(
+            "db",
+            format!("`db.{field}` must not contain NUL or control characters"),
+        ));
+    }
+    if contains_url_credentials(s) {
+        return Err(Error::SecretInManifest { field });
+    }
+    Ok(s.to_owned())
+}
+
+fn valid_db_ident(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s.is_ascii()
+        && s.bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_lowercase() || (i > 0 && b.is_ascii_digit()))
+}
+
+fn parse_db(value: &Value) -> Result<DbConfig, Error> {
+    let Value::Object(object) = value else {
+        return Err(invalid_field(
+            "db",
+            format!("`db` must be an object, not {}", kind_name(value)),
+        ));
+    };
+
+    let mut cfg = DbConfig::default();
+
+    for (key, val) in object {
+        match key.as_str() {
+            "password" => return Err(Error::SecretInManifest { field: "password" }),
+            "url" => return Err(Error::SecretInManifest { field: "url" }),
+            "driver" => {
+                let raw = db_text_field(val, "driver", 32)?;
+                cfg.driver = Some(match raw.as_str() {
+                    "sqlite" => DbDriver::Sqlite,
+                    "postgres" => DbDriver::Postgres,
+                    "mysql" => DbDriver::MySql,
+                    "mariadb" => DbDriver::MariaDb,
+                    "mssql" => DbDriver::Mssql,
+                    _ => {
+                        return Err(invalid_field(
+                            "db",
+                            "`db.driver` must be sqlite, postgres, mysql, mariadb, or mssql",
+                        ));
+                    }
+                });
+            }
+            "host" => cfg.host = Some(db_text_field(val, "host", MAX_DB_TEXT_BYTES)?),
+            "port" => {
+                let n = val.as_u64().ok_or_else(|| {
+                    invalid_field("db", "`db.port` must be an integer in 1..=65535")
+                })?;
+                let port = u16::try_from(n)
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .ok_or_else(|| invalid_field("db", "`db.port` must be in 1..=65535"))?;
+                cfg.port = Some(port);
+            }
+            "database" => cfg.database = Some(db_text_field(val, "database", MAX_DB_TEXT_BYTES)?),
+            "user" => cfg.user = Some(db_text_field(val, "user", 255)?),
+            "passwordEnv" => {
+                let env_name = db_text_field(val, "passwordEnv", 255)?;
+                let mut bytes = env_name.bytes();
+                let valid = bytes
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                    && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                if !valid {
+                    return Err(invalid_field(
+                        "db",
+                        "`db.passwordEnv` must be a valid environment variable name",
+                    ));
+                }
+                cfg.password_env = Some(env_name);
+            }
+            "tls" => {
+                let b = val
+                    .as_bool()
+                    .ok_or_else(|| invalid_field("db", "`db.tls` must be a boolean"))?;
+                cfg.tls = Some(b);
+            }
+            "tlsMode" => {
+                let raw = db_text_field(val, "tlsMode", 32)?;
+                cfg.tls_mode = Some(match raw.as_str() {
+                    "verifyFull" | "verify_full" => DbTlsMode::VerifyFull,
+                    "insecure" => DbTlsMode::Insecure,
+                    "plaintext" => DbTlsMode::Plaintext,
+                    _ => {
+                        return Err(invalid_field(
+                            "db",
+                            "`db.tlsMode` must be verifyFull, insecure, or plaintext",
+                        ));
+                    }
+                });
+            }
+            "caFile" => cfg.ca_file = Some(db_text_field(val, "caFile", MAX_DB_TEXT_BYTES)?),
+            "migrationsDir" => {
+                cfg.migrations_dir = Some(db_text_field(val, "migrationsDir", MAX_DB_TEXT_BYTES)?);
+            }
+            "table" => {
+                let table = db_text_field(val, "table", 55)?;
+                if !valid_db_ident(&table, 55) {
+                    return Err(invalid_field(
+                        "db",
+                        "`db.table` must match [a-z_][a-z0-9_]* (<= 55 bytes)",
+                    ));
+                }
+                cfg.table = Some(table);
+            }
+            "schema" => {
+                let schema = db_text_field(val, "schema", 63)?;
+                if !valid_db_ident(&schema, 63) {
+                    return Err(invalid_field(
+                        "db",
+                        "`db.schema` must match [a-z_][a-z0-9_]* (<= 63 bytes)",
+                    ));
+                }
+                cfg.schema = Some(schema);
+            }
+            "module" => {
+                let module = db_text_field(val, "module", 255)?;
+                cfg.module = Some(module);
+            }
+            "managedObjects" => {
+                let items = val.as_array().ok_or_else(|| {
+                    invalid_field("db", "`db.managedObjects` must be an array of strings")
+                })?;
+                if items.len() > MAX_DB_MANAGED_OBJECTS {
+                    return Err(invalid_field(
+                        "db",
+                        "`db.managedObjects` exceeds 1,024 entries",
+                    ));
+                }
+                let mut objs = Vec::with_capacity(items.len());
+                for item in items {
+                    let s = db_text_field(item, "managedObjects", 255)?;
+                    if s.split('.').count() > 2 || s.split('.').any(str::is_empty) {
+                        return Err(invalid_field(
+                            "db",
+                            "`db.managedObjects` entries must be `table` or `schema.table`",
+                        ));
+                    }
+                    objs.push(s);
+                }
+                cfg.managed_objects = objs;
+            }
+            "lockTimeoutMs" => {
+                let ms = val.as_u64().ok_or_else(|| {
+                    invalid_field("db", "`db.lockTimeoutMs` must be an unsigned integer")
+                })?;
+                if ms == 0 || ms > i32::MAX as u64 {
+                    return Err(invalid_field(
+                        "db",
+                        "`db.lockTimeoutMs` must be between 1 and i32::MAX",
+                    ));
+                }
+                cfg.lock_timeout_ms = Some(ms);
+            }
+            "bindings" => {
+                let map = val.as_object().ok_or_else(|| {
+                    invalid_field(
+                        "db",
+                        "`db.bindings` must be an object mapping keys to identifiers",
+                    )
+                })?;
+                if map.len() > MAX_DB_BINDINGS {
+                    return Err(invalid_field("db", "`db.bindings` exceeds 256 entries"));
+                }
+                let mut bindings = BTreeMap::new();
+                let mut seen_targets = BTreeSet::new();
+                for (bk, bv) in map {
+                    if bk.is_empty()
+                        || bk.len() > 128
+                        || !bk.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        return Err(invalid_field(
+                            "db",
+                            "`db.bindings` keys must be non-empty ASCII [A-Za-z0-9_]",
+                        ));
+                    }
+                    let target = db_text_field(bv, "bindings", 63)?;
+                    if !valid_db_ident(&target, 63) {
+                        return Err(invalid_field(
+                            "db",
+                            "`db.bindings` values must match [a-z_][a-z0-9_]* (<= 63 bytes)",
+                        ));
+                    }
+                    if !seen_targets.insert(target.clone()) {
+                        return Err(invalid_field(
+                            "db",
+                            "`db.bindings` must not map two keys to the same identifier",
+                        ));
+                    }
+                    bindings.insert(bk.clone(), target);
+                }
+                cfg.bindings = bindings;
+            }
+            _ => {
+                return Err(invalid_field("db", "`db` contains an unknown field"));
+            }
+        }
+    }
+
+    match (cfg.tls, cfg.tls_mode) {
+        (Some(false), Some(DbTlsMode::VerifyFull | DbTlsMode::Insecure))
+        | (Some(true), Some(DbTlsMode::Plaintext)) => {
+            return Err(invalid_field("db", "`db.tls` and `db.tlsMode` conflict"));
+        }
+        _ => {}
+    }
+
+    if cfg.ca_file.is_some()
+        && (cfg.tls == Some(false)
+            || matches!(
+                cfg.tls_mode,
+                Some(DbTlsMode::Insecure | DbTlsMode::Plaintext)
+            ))
+    {
+        return Err(invalid_field(
+            "db",
+            "`db.caFile` requires `verifyFull` TLS mode",
+        ));
+    }
+
+    Ok(cfg)
 }
 
 #[cfg(all(test, unix))]

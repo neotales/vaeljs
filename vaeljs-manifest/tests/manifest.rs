@@ -4,6 +4,8 @@
 //! caller depends on: which documents are accepted, which fields are rejected,
 //! and how import entries are normalized and ordered.
 
+use vaeljs_manifest::DbDriver;
+use vaeljs_manifest::DbTlsMode;
 use vaeljs_manifest::Error;
 use vaeljs_manifest::ExportKey;
 use vaeljs_manifest::Exports;
@@ -473,4 +475,126 @@ fn parsing_is_deterministic_and_repeatable() {
     assert_eq!(first, second);
     let keys: Vec<_> = first.imports.iter().map(|(key, _)| key).collect();
     assert_eq!(keys, ["a", "z"]);
+}
+
+#[test]
+fn parses_full_db_section() {
+    let manifest = Manifest::parse(
+        r#"{
+            "name": "@scope/service",
+            "db": {
+                "driver": "postgres",
+                "host": "127.0.0.1",
+                "port": 5432,
+                "database": "app_dev",
+                "user": "app",
+                "passwordEnv": "PGPASSWORD",
+                "tls": true,
+                "tlsMode": "verifyFull",
+                "caFile": "./certs/ca.pem",
+                "migrationsDir": "./migrations",
+                "table": "_vael_migrations",
+                "schema": "public",
+                "module": "billing",
+                "managedObjects": ["users", "public.orders"],
+                "lockTimeoutMs": 15000,
+                "bindings": {
+                    "app_schema": "billing",
+                    "audit_table": "audit_log"
+                }
+            }
+        }"#,
+    )
+    .expect("valid db manifest");
+
+    let db = manifest.db.expect("db block");
+    assert_eq!(db.driver, Some(DbDriver::Postgres));
+    assert_eq!(db.host.as_deref(), Some("127.0.0.1"));
+    assert_eq!(db.port, Some(5432));
+    assert_eq!(db.database.as_deref(), Some("app_dev"));
+    assert_eq!(db.user.as_deref(), Some("app"));
+    assert_eq!(db.password_env.as_deref(), Some("PGPASSWORD"));
+    assert_eq!(db.tls, Some(true));
+    assert_eq!(db.tls_mode, Some(DbTlsMode::VerifyFull));
+    assert_eq!(db.ca_file.as_deref(), Some("./certs/ca.pem"));
+    assert_eq!(db.migrations_dir.as_deref(), Some("./migrations"));
+    assert_eq!(db.table.as_deref(), Some("_vael_migrations"));
+    assert_eq!(db.schema.as_deref(), Some("public"));
+    assert_eq!(db.module.as_deref(), Some("billing"));
+    assert_eq!(db.managed_objects, ["users", "public.orders"]);
+    assert_eq!(db.lock_timeout_ms, Some(15_000));
+    assert_eq!(
+        db.bindings.get("app_schema").map(String::as_str),
+        Some("billing")
+    );
+}
+
+#[test]
+fn db_section_rejects_secrets_with_secret_in_manifest_error() {
+    let pw = Manifest::parse(
+        r#"{"name":"@scope/app","db":{"driver":"postgres","password":"hunter2-secret-value"}}"#,
+    )
+    .expect_err("password key must fail");
+    assert!(
+        matches!(pw, Error::SecretInManifest { field: "password" }),
+        "{pw}"
+    );
+    assert!(!pw.to_string().contains("hunter2-secret-value"));
+
+    let url_key = Manifest::parse(
+        r#"{"name":"@scope/app","db":{"url":"postgres://app:hunter2@localhost:5432/db"}}"#,
+    )
+    .expect_err("url key must fail");
+    assert!(
+        matches!(url_key, Error::SecretInManifest { field: "url" }),
+        "{url_key}"
+    );
+    assert!(!url_key.to_string().contains("hunter2"));
+
+    let url_without_pw =
+        Manifest::parse(r#"{"name":"@scope/app","db":{"url":"postgres://localhost:5432/db"}}"#)
+            .expect_err("any url key must fail");
+    assert!(
+        matches!(url_without_pw, Error::SecretInManifest { field: "url" }),
+        "{url_without_pw}"
+    );
+
+    let embedded_cred = Manifest::parse(
+        r#"{"name":"@scope/app","db":{"database":"postgres://user:supersecret@db.internal/prod"}}"#,
+    )
+    .expect_err("credential-bearing URI in db value must fail");
+    assert!(
+        matches!(embedded_cred, Error::SecretInManifest { field: "database" }),
+        "{embedded_cred}"
+    );
+    assert!(!embedded_cred.to_string().contains("supersecret"));
+}
+
+#[test]
+fn db_section_rejects_unknown_keys_and_invalid_values() {
+    for bad in [
+        r#"{"name":"@scope/app","db":"postgres"}"#,
+        r#"{"name":"@scope/app","db":{"unknownField":1}}"#,
+        r#"{"name":"@scope/app","db":{"driver":"oracle"}}"#,
+        r#"{"name":"@scope/app","db":{"port":0}}"#,
+        r#"{"name":"@scope/app","db":{"port":70000}}"#,
+        r#"{"name":"@scope/app","db":{"passwordEnv":"BAD=ENV"}}"#,
+        r#"{"name":"@scope/app","db":{"passwordEnv":"123BAD"}}"#,
+        r#"{"name":"@scope/app","db":{"tls":false,"tlsMode":"verifyFull"}}"#,
+        r#"{"name":"@scope/app","db":{"tls":true,"tlsMode":"plaintext"}}"#,
+        r#"{"name":"@scope/app","db":{"tls":false,"caFile":"./ca.pem"}}"#,
+        r#"{"name":"@scope/app","db":{"tlsMode":"insecure","caFile":"./ca.pem"}}"#,
+        r#"{"name":"@scope/app","db":{"table":"BadTable"}}"#,
+        r#"{"name":"@scope/app","db":{"schema":"bad-schema"}}"#,
+        r#"{"name":"@scope/app","db":{"lockTimeoutMs":0}}"#,
+        r#"{"name":"@scope/app","db":{"managedObjects":["a.b.c"]}}"#,
+        r#"{"name":"@scope/app","db":{"bindings":{"a":"same","b":"same"}}}"#,
+        r#"{"name":"@scope/app","db":{"bindings":{"a":"InvalidIdent"}}}"#,
+    ] {
+        let err = Manifest::parse(bad).expect_err(bad);
+        assert!(
+            matches!(err, Error::InvalidField { field: "db", .. }),
+            "{bad}: {err}"
+        );
+    }
 }

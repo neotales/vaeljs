@@ -9,6 +9,7 @@
 /// <reference path="./vael/cron.d.ts" />
 /// <reference path="./vael/crypto.d.ts" />
 /// <reference path="./vael/db.d.ts" />
+/// <reference path="./vael/db/migrate.d.ts" />
 /// <reference path="./vael/exec.d.ts" />
 /// <reference path="./vael/fetch.d.ts" />
 /// <reference path="./vael/fmt.d.ts" />

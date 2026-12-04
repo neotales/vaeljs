@@ -64,7 +64,7 @@ pub(crate) fn build_postgres_config(
     Ok((pg_cfg, tls_mode, policy))
 }
 
-pub(crate) async fn connect_postgres(config: &NetworkConfig) -> Result<Arc<dyn Pool>, Error> {
+pub(crate) async fn connect_postgres(config: &NetworkConfig) -> Result<Arc<PostgresPool>, Error> {
     let (pg_cfg, tls_mode, policy) = build_postgres_config(config)?;
     let pool = PostgresPool::connect_with_tls(pg_cfg, tls_mode, policy).map_err(Error::from)?;
     // Eagerly validate at least one physical connection so bad credentials or TLS
@@ -116,8 +116,7 @@ mod tests {
             NetworkConfig::new("127.0.0.1", 5432, "app", "user").with_tls_mode(TlsMode::Insecure);
         let err = connect_postgres(&insecure)
             .await
-            .err()
-            .expect("postgres rejects insecure TLS");
+            .expect_err("postgres rejects insecure TLS");
         assert_eq!(err.kind(), crate::ErrorKind::Database);
         assert_eq!(
             err.database_kind(),

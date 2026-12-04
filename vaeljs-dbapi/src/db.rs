@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use neotales_dbapi::{
     Dialect as ProviderDialect, Row, RowLimit,
-    query::{BuiltQuery, Query, dialect_for},
+    query::{BuiltQuery, Query},
 };
 #[cfg(any(
     feature = "sqlite",
@@ -44,8 +44,64 @@ use crate::bind::{Dialect, SqlSegment};
 use crate::config::{DbConfig, Driver};
 use crate::error::Error;
 
+#[cfg(feature = "mariadb")]
+use neotales_dbapi_mariadb::MariaDbPoolProvider;
+#[cfg(feature = "mssql")]
+use neotales_dbapi_mssql::MssqlPoolProvider;
+#[cfg(any(feature = "mysql", feature = "mariadb"))]
+use neotales_dbapi_mysql::MySqlPoolProvider;
+#[cfg(feature = "postgres")]
+use neotales_dbapi_postgres::PostgresPool;
 #[cfg(feature = "sqlite")]
 use neotales_dbapi_sqlite::{SqliteConfig as ProviderSqliteConfig, SqlitePoolProvider};
+
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mariadb",
+    feature = "mssql"
+))]
+pub(crate) enum BackendHandle {
+    #[cfg(feature = "sqlite")]
+    Sqlite(Arc<SqlitePoolProvider>),
+    #[cfg(feature = "postgres")]
+    Postgres(Arc<PostgresPool>),
+    #[cfg(feature = "mysql")]
+    MySql(Arc<MySqlPoolProvider>),
+    #[cfg(feature = "mariadb")]
+    MariaDb(Arc<MariaDbPoolProvider>),
+    #[cfg(feature = "mariadb")]
+    MariaDbPlaintext(Arc<MySqlPoolProvider>),
+    #[cfg(feature = "mssql")]
+    Mssql(Arc<MssqlPoolProvider>),
+}
+
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mariadb",
+    feature = "mssql"
+))]
+impl BackendHandle {
+    fn as_pool(&self) -> &dyn DbPool {
+        match self {
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(p) => p.as_ref(),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(p) => p.as_ref(),
+            #[cfg(feature = "mysql")]
+            Self::MySql(p) => p.as_ref(),
+            #[cfg(feature = "mariadb")]
+            Self::MariaDb(p) => p.as_ref(),
+            #[cfg(feature = "mariadb")]
+            Self::MariaDbPlaintext(p) => p.as_ref(),
+            #[cfg(feature = "mssql")]
+            Self::Mssql(p) => p.as_ref(),
+        }
+    }
+}
 
 const fn provider_dialect_for(driver: Driver) -> ProviderDialect {
     match driver {
@@ -130,7 +186,7 @@ fn build_ast_exists_options(
     timeout: Option<Duration>,
 ) -> Result<(String, QueryOptions), Error> {
     let built = query
-        .render_exists_with(dialect_for(provider_dialect))
+        .render_exists_with(neotales_dbapi::query::dialect_for(provider_dialect))
         .map_err(Error::from)?;
     let (sql, mut options) = built.into_sql_and_options();
     if let Some(duration) = timeout {
@@ -183,6 +239,7 @@ pub struct Db {
     driver: Driver,
     dialect: Dialect,
     provider_dialect: ProviderDialect,
+    database_name: Option<String>,
     #[cfg(any(
         feature = "sqlite",
         feature = "postgres",
@@ -190,7 +247,7 @@ pub struct Db {
         feature = "mariadb",
         feature = "mssql"
     ))]
-    backend: Arc<dyn DbPool>,
+    backend: BackendHandle,
 }
 
 impl Db {
@@ -218,7 +275,8 @@ impl Db {
                         driver: Driver::Sqlite,
                         dialect: Dialect::Sqlite,
                         provider_dialect: ProviderDialect::Sqlite,
-                        backend: Arc::new(provider),
+                        database_name: None,
+                        backend: BackendHandle::Sqlite(Arc::new(provider)),
                     })
                 }
                 #[cfg(not(feature = "sqlite"))]
@@ -230,12 +288,13 @@ impl Db {
             DbConfig::Postgres(options) => {
                 #[cfg(feature = "postgres")]
                 {
-                    let backend = crate::postgres::connect_postgres(options).await?;
+                    let pool = crate::postgres::connect_postgres(options).await?;
                     Ok(Self {
                         driver: Driver::Postgres,
                         dialect: Dialect::Postgres,
                         provider_dialect: ProviderDialect::Postgres,
-                        backend,
+                        database_name: Some(options.database().to_owned()),
+                        backend: BackendHandle::Postgres(pool),
                     })
                 }
                 #[cfg(not(feature = "postgres"))]
@@ -247,12 +306,13 @@ impl Db {
             DbConfig::MySql(options) => {
                 #[cfg(feature = "mysql")]
                 {
-                    let backend = crate::mysql::connect_mysql(options).await?;
+                    let pool = crate::mysql::connect_mysql(options).await?;
                     Ok(Self {
                         driver: Driver::MySql,
                         dialect: Dialect::MySql,
                         provider_dialect: ProviderDialect::MySql,
-                        backend,
+                        database_name: Some(options.database().to_owned()),
+                        backend: BackendHandle::MySql(pool),
                     })
                 }
                 #[cfg(not(feature = "mysql"))]
@@ -264,11 +324,19 @@ impl Db {
             DbConfig::MariaDb(options) => {
                 #[cfg(feature = "mariadb")]
                 {
-                    let backend = crate::mysql::connect_mariadb(options).await?;
+                    let backend = match crate::mysql::connect_mariadb(options).await? {
+                        crate::mysql::MariaDbProviderHandle::MariaDb(p) => {
+                            BackendHandle::MariaDb(p)
+                        }
+                        crate::mysql::MariaDbProviderHandle::MySqlPlaintextFallback(p) => {
+                            BackendHandle::MariaDbPlaintext(p)
+                        }
+                    };
                     Ok(Self {
                         driver: Driver::MariaDb,
                         dialect: Dialect::MySql,
                         provider_dialect: ProviderDialect::MariaDb,
+                        database_name: Some(options.database().to_owned()),
                         backend,
                     })
                 }
@@ -281,12 +349,13 @@ impl Db {
             DbConfig::Mssql(options) => {
                 #[cfg(feature = "mssql")]
                 {
-                    let backend = crate::mssql::connect_mssql(options).await?;
+                    let pool = crate::mssql::connect_mssql(options).await?;
                     Ok(Self {
                         driver: Driver::Mssql,
                         dialect: Dialect::Mssql,
                         provider_dialect: ProviderDialect::Mssql,
-                        backend,
+                        database_name: Some(options.database().to_owned()),
+                        backend: BackendHandle::Mssql(pool),
                     })
                 }
                 #[cfg(not(feature = "mssql"))]
@@ -316,6 +385,23 @@ impl Db {
     #[must_use]
     pub const fn dialect(&self) -> Dialect {
         self.dialect
+    }
+
+    /// Returns the configured database name for network drivers (`None` for SQLite).
+    #[must_use]
+    pub fn database_name(&self) -> Option<&str> {
+        self.database_name.as_deref()
+    }
+
+    #[cfg(any(
+        feature = "sqlite",
+        feature = "postgres",
+        feature = "mysql",
+        feature = "mariadb",
+        feature = "mssql"
+    ))]
+    pub(crate) const fn backend_handle(&self) -> &BackendHandle {
+        &self.backend
     }
 
     /// Returns the fine-grained `neotales_dbapi::Dialect` (distinguishing MariaDB from MySQL)
@@ -351,6 +437,7 @@ impl Db {
             let (compiled_sql, parameters) = compiled.into_parts();
             let options = QueryOptions::new().bind_vec(parameters);
             self.backend
+                .as_pool()
                 .execute_async(&compiled_sql, options)
                 .await
                 .map_err(Error::from)
@@ -387,6 +474,7 @@ impl Db {
         {
             let (sql, options) = build_ast_execute_options(self.provider_dialect, query, timeout)?;
             self.backend
+                .as_pool()
                 .execute_async(&sql, options)
                 .await
                 .map_err(Error::from)
@@ -435,6 +523,7 @@ impl Db {
             let (compiled_sql, parameters) = compiled.into_parts();
             let options = QueryOptions::new().bind_vec(parameters).limit(limit);
             self.backend
+                .as_pool()
                 .fetch_all_async(&compiled_sql, options)
                 .await
                 .map_err(Error::from)
@@ -473,6 +562,7 @@ impl Db {
             let (sql, options) =
                 build_ast_fetch_options(self.provider_dialect, query, limit, timeout)?;
             self.backend
+                .as_pool()
                 .fetch_all_async(&sql, options)
                 .await
                 .map_err(Error::from)
@@ -534,6 +624,7 @@ impl Db {
             let (sql, options) =
                 build_ast_fetch_options(self.provider_dialect, query, limit, timeout)?;
             self.backend
+                .as_pool()
                 .fetch_first_async(&sql, options)
                 .await
                 .map_err(Error::from)
@@ -572,6 +663,7 @@ impl Db {
             let (sql, options) =
                 build_ast_fetch_options(self.provider_dialect, query, limit, timeout)?;
             self.backend
+                .as_pool()
                 .fetch_one_async(&sql, options)
                 .await
                 .map_err(Error::from)
@@ -611,6 +703,7 @@ impl Db {
                 build_ast_exists_options(self.provider_dialect, query, limit, timeout)?;
             Ok(self
                 .backend
+                .as_pool()
                 .fetch_first_async(&sql, options)
                 .await
                 .map_err(Error::from)?
@@ -649,6 +742,7 @@ impl Db {
             let (sql, options) =
                 build_segments_options(self.provider_dialect, segments, None, timeout)?;
             self.backend
+                .as_pool()
                 .execute_async(&sql, options)
                 .await
                 .map_err(Error::from)
@@ -687,6 +781,7 @@ impl Db {
             let (sql, options) =
                 build_segments_options(self.provider_dialect, segments, Some(limit), timeout)?;
             self.backend
+                .as_pool()
                 .fetch_all_async(&sql, options)
                 .await
                 .map_err(Error::from)
@@ -725,6 +820,7 @@ impl Db {
             let (sql, options) =
                 build_segments_options(self.provider_dialect, segments, Some(limit), timeout)?;
             self.backend
+                .as_pool()
                 .fetch_first_async(&sql, options)
                 .await
                 .map_err(Error::from)
@@ -763,6 +859,7 @@ impl Db {
             let (sql, options) =
                 build_segments_options(self.provider_dialect, segments, Some(limit), timeout)?;
             self.backend
+                .as_pool()
                 .fetch_one_async(&sql, options)
                 .await
                 .map_err(Error::from)
@@ -819,6 +916,7 @@ impl Db {
                 options = options.timeout(duration);
             }
             self.backend
+                .as_pool()
                 .execute_async(&compiled_sql, options)
                 .await
                 .map_err(Error::from)
@@ -862,6 +960,7 @@ impl Db {
                 options = options.timeout(duration);
             }
             self.backend
+                .as_pool()
                 .fetch_all_async(&compiled_sql, options)
                 .await
                 .map_err(Error::from)
@@ -909,7 +1008,12 @@ impl Db {
             feature = "mssql"
         ))]
         {
-            let session = self.backend.acquire_async().await.map_err(Error::from)?;
+            let session = self
+                .backend
+                .as_pool()
+                .acquire_async()
+                .await
+                .map_err(Error::from)?;
             Ok(Connection {
                 session,
                 driver: self.driver,

@@ -132,4 +132,12 @@ pub enum Error {
     /// package's `exports`.
     #[error("the requested subpath is not exported by the workspace package")]
     UnexportedSubpath,
+    /// A credential (`password`, `url`, or `://user:pass@`) was placed in `vael.jsonc`.
+    #[error(
+        "manifest `db.{field}` must not contain credentials or a DSN/URL; use `passwordEnv` or environment variables"
+    )]
+    SecretInManifest {
+        /// The offending `db` field name.
+        field: &'static str,
+    },
 }

@@ -29,7 +29,9 @@
 mod bind;
 mod config;
 mod db;
+pub mod dsn;
 mod error;
+pub mod migrate;
 #[cfg(feature = "mssql")]
 mod mssql;
 #[cfg(any(feature = "mysql", feature = "mariadb"))]
@@ -43,6 +45,7 @@ pub use bind::{
 };
 pub use config::{DbConfig, Driver, NetworkConfig, SqliteConfig, TlsMode};
 pub use db::{Connection, Db, Transaction};
+pub use dsn::parse_dsn;
 pub use error::{Error, ErrorKind};
 pub use neotales_dbapi::ErrorKind as ProviderErrorKind;
 pub use neotales_dbapi::query::{BuiltQuery, Query};

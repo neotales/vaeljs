@@ -31,6 +31,7 @@ fn expected_specifiers() -> String {
     entries.extend(["vael:console", "vael:cron", "vael:crypto"]);
     if cfg!(feature = "vael-db") {
         entries.push("vael:db");
+        entries.push("vael:db/migrate");
     }
     if cfg!(feature = "vael-exec") {
         entries.push("vael:exec");

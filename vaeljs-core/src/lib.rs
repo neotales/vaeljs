@@ -408,6 +408,8 @@ mod crypto_hash;
 mod crypto_shamir;
 #[cfg(feature = "vael-db")]
 mod db;
+#[cfg(feature = "vael-db")]
+mod db_migrate;
 mod error;
 #[cfg(feature = "vael-exec")]
 mod exec;

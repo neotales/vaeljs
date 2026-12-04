@@ -205,6 +205,7 @@ const VAEL_CRON_DTS: &str = include_str!("../types/vael/cron.d.ts");
 const VAEL_CRYPTO_DTS: &str = include_str!("../types/vael/crypto.d.ts");
 const VAEL_CRYPTO_LITE_DTS: &str = include_str!("../types/vael/crypto-lite.d.ts");
 const VAEL_DB_DTS: &str = include_str!("../types/vael/db.d.ts");
+const VAEL_DB_MIGRATE_DTS: &str = include_str!("../types/vael/db/migrate.d.ts");
 const VAEL_EXEC_DTS: &str = include_str!("../types/vael/exec.d.ts");
 const VAEL_EXEC_LITE_DTS: &str = include_str!("../types/vael/exec.lite.d.ts");
 const VAEL_FETCH_DTS: &str = include_str!("../types/vael/fetch.d.ts");
@@ -339,6 +340,11 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/db.d.ts",
         specifier: Some("vael:db"),
         content: VAEL_DB_DTS,
+    },
+    DtsFile {
+        path: "vael/db/migrate.d.ts",
+        specifier: Some("vael:db/migrate"),
+        content: VAEL_DB_MIGRATE_DTS,
     },
     DtsFile {
         path: "vael/exec.d.ts",
@@ -1226,6 +1232,22 @@ const DB_EXPORTS: ModuleExports = ModuleExports {
         "sql",
         "table",
         "update",
+    ],
+    has_default: false,
+};
+
+const DB_MIGRATE_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:db/migrate",
+    exports: &[
+        "DbError",
+        "down",
+        "flatten",
+        "loadMigrations",
+        "plan",
+        "reconcile",
+        "status",
+        "up",
+        "verify",
     ],
     has_default: false,
 };
@@ -2471,6 +2493,7 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     CRON_EXPORTS,
     CRYPTO_EXPORTS,
     DB_EXPORTS,
+    DB_MIGRATE_EXPORTS,
     EXEC_EXPORTS,
     FETCH_EXPORTS,
     FMT_EXPORTS,

@@ -39,6 +39,8 @@ use crate::crypto_hash::vaeljs_crypto_hash;
 use crate::crypto_shamir::vaeljs_crypto_shamir;
 #[cfg(feature = "vael-db")]
 use crate::db::vaeljs_db;
+#[cfg(feature = "vael-db")]
+use crate::db_migrate::vaeljs_db_migrate;
 use crate::fs::vaeljs_fs;
 use crate::fs_acl::vaeljs_fs_acl;
 use crate::jsr_loader::JsrModuleLoader;
@@ -766,6 +768,8 @@ impl Runtime {
         extensions.push(crate::archive::vaeljs_archive::init());
         #[cfg(feature = "vael-db")]
         extensions.push(vaeljs_db::init());
+        #[cfg(feature = "vael-db")]
+        extensions.push(vaeljs_db_migrate::init());
         #[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]
         extensions.push(crate::ansi_fmt::vaeljs_ansi_fmt_env::init());
         #[cfg(feature = "vael-ansi")]

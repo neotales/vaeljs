@@ -278,6 +278,23 @@ if (namespace === registry) {
 if (namespace.openSqlite !== registry.openSqlite) {
     throw new Error("the namespace export is not the registry function");
 }
+if (!list.includes("vael:db/migrate")) {
+    throw new Error(`db/migrate is missing from the list: ${JSON.stringify(list)}`);
+}
+const migRegistry = Vael.getBuiltInModule("vael:db/migrate");
+if (migRegistry === undefined || typeof migRegistry !== "object") {
+    throw new Error("the db/migrate registry object is missing");
+}
+if (Vael.getBuiltInModule("db/migrate") !== undefined) {
+    throw new Error("the registry accepted a bare db/migrate name");
+}
+const migNamespace = await import("vael:db/migrate");
+if (migNamespace === migRegistry) {
+    throw new Error("the db/migrate ES module namespace must be distinct from the registry object");
+}
+if (migNamespace.up !== migRegistry.up) {
+    throw new Error("the db/migrate namespace export is not the registry function");
+}
 "#)
     .expect("db feature");
 }
@@ -287,13 +304,13 @@ if (namespace.openSqlite !== registry.openSqlite) {
 fn db_is_absent_when_its_feature_is_disabled() {
     run(r#"
 const list = Vael.getBuiltInModulesList();
-if (list.includes("vael:db") || list.includes("db")) {
+if (list.includes("vael:db") || list.includes("db") || list.includes("vael:db/migrate") || list.includes("db/migrate")) {
     throw new Error(`db is still listed: ${JSON.stringify(list)}`);
 }
-if (Vael.getBuiltInModule("vael:db") !== undefined) {
+if (Vael.getBuiltInModule("vael:db") !== undefined || Vael.getBuiltInModule("vael:db/migrate") !== undefined) {
     throw new Error("the canonical db registry object is still present");
 }
-if (Vael.getBuiltInModule("db") !== undefined) {
+if (Vael.getBuiltInModule("db") !== undefined || Vael.getBuiltInModule("db/migrate") !== undefined) {
     throw new Error("a bare db name returned a module");
 }
 let imported = false;
@@ -304,6 +321,14 @@ try {
     // Expected: the loader has no db entry.
 }
 if (imported) throw new Error("vael:db was importable while disabled");
+let importedMigrate = false;
+try {
+    await import("vael:db/migrate");
+    importedMigrate = true;
+} catch {
+    // Expected: the loader has no db/migrate entry.
+}
+if (importedMigrate) throw new Error("vael:db/migrate was importable while disabled");
 "#)
     .expect("db absent");
 }

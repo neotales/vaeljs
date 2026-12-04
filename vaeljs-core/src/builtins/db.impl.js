@@ -1,4 +1,4 @@
-(() => {
+((internalBridge) => {
     const dbOps = Deno.core.ops;
     const opOpen = dbOps.op_vael_db_open;
     const opOpenSqlite = dbOps.op_vael_db_open_sqlite;
@@ -2571,7 +2571,11 @@
             close,
         };
         addHandleBuilderMethods(handle, target, opExecute, opQuery, opQueryOne);
-        return attachAsyncDispose(handle, close);
+        const frozenHandle = attachAsyncDispose(handle, close);
+        if (internalBridge && typeof internalBridge.registerHandle === "function") {
+            internalBridge.registerHandle(frozenHandle, { id, isClosed: () => closed });
+        }
+        return frozenHandle;
     }
 
     async function open(config) {
@@ -2616,4 +2620,4 @@
         update,
         deleteFrom,
     });
-})()
+})

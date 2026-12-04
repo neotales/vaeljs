@@ -222,6 +222,10 @@ const DB_REGISTRY_TOKEN: &str = "// __VAEL_DB_REGISTRY_ENTRY__";
 #[cfg(feature = "vael-db")]
 const DB_IMPL_SOURCE: &str = include_str!("builtins/db.impl.js");
 
+/// Source for the `vael:db/migrate` registry object, compiled only when `vael-db` is enabled.
+#[cfg(feature = "vael-db")]
+const DB_MIGRATE_IMPL_SOURCE: &str = include_str!("builtins/db_migrate.impl.js");
+
 /// The marker replaced with the `exec` implementation source.
 const EXEC_IMPL_TOKEN: &str = "// __VAEL_EXEC_IMPL__";
 
@@ -378,8 +382,16 @@ pub(crate) fn vael_shim() -> String {
 
     #[cfg(feature = "vael-db")]
     let shim = shim
-        .replace(DB_IMPL_TOKEN, &format!("const db = {DB_IMPL_SOURCE};"))
-        .replace(DB_REGISTRY_TOKEN, "[\"vael:db\", db],");
+        .replace(
+            DB_IMPL_TOKEN,
+            &format!(
+                "const dbHandles = new WeakMap();\n    const dbWeakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);\n    const dbWeakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);\n    const db = (\n{DB_IMPL_SOURCE}\n)({{ registerHandle: (handle, meta) => dbWeakMapSet(dbHandles, handle, meta) }});\n    const dbMigrate = (\n{DB_MIGRATE_IMPL_SOURCE}\n)({{ DbError: db.DbError, getHandle: (handle) => dbWeakMapGet(dbHandles, handle) }});"
+            ),
+        )
+        .replace(
+            DB_REGISTRY_TOKEN,
+            "[\"vael:db\", db],\n        [\"vael:db/migrate\", dbMigrate],",
+        );
     #[cfg(not(feature = "vael-db"))]
     let shim = shim
         .replace(DB_IMPL_TOKEN, "")
@@ -635,6 +647,17 @@ pub(crate) const DB_SPECIFIER: &str = "vael:db";
 /// The ECMAScript module source served for [`DB_SPECIFIER`].
 #[cfg(feature = "vael-db")]
 const DB_MODULE: &str = include_str!("builtins/db.esm.js");
+
+/// The canonical module specifier for the `db/migrate` built-in.
+///
+/// Only `vael:db/migrate` resolves to this URL. With `vael-db` off, the
+/// specifier is absent from the name and source tables and the loader rejects it.
+#[cfg(feature = "vael-db")]
+pub(crate) const DB_MIGRATE_SPECIFIER: &str = "vael:db/migrate";
+
+/// The ECMAScript module source served for [`DB_MIGRATE_SPECIFIER`].
+#[cfg(feature = "vael-db")]
+const DB_MIGRATE_MODULE: &str = include_str!("builtins/db_migrate.esm.js");
 
 /// The canonical module specifier for the `redis` built-in.
 #[cfg(feature = "vael-redis")]
@@ -959,6 +982,8 @@ const BUILTINS: &[(&str, &str)] = &[
     ("crypto", CRYPTO_SPECIFIER),
     #[cfg(feature = "vael-db")]
     ("db", DB_SPECIFIER),
+    #[cfg(feature = "vael-db")]
+    ("db/migrate", DB_MIGRATE_SPECIFIER),
     #[cfg(feature = "vael-exec")]
     ("exec", EXEC_SPECIFIER),
     #[cfg(feature = "vael-fetch")]
@@ -1055,6 +1080,8 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         CRYPTO_SPECIFIER => Some(CRYPTO_MODULE),
         #[cfg(feature = "vael-db")]
         DB_SPECIFIER => Some(DB_MODULE),
+        #[cfg(feature = "vael-db")]
+        DB_MIGRATE_SPECIFIER => Some(DB_MIGRATE_MODULE),
         #[cfg(feature = "vael-exec")]
         EXEC_SPECIFIER => Some(EXEC_MODULE),
         #[cfg(feature = "vael-fetch")]
@@ -1322,6 +1349,14 @@ mod tests {
                 shim.contains("[\"vael:db\", db],"),
                 "the db registry entry is missing"
             );
+            assert!(
+                shim.contains("op_vael_db_migrate_up"),
+                "the db/migrate implementation is missing"
+            );
+            assert!(
+                shim.contains("[\"vael:db/migrate\", dbMigrate],"),
+                "the db/migrate registry entry is missing"
+            );
         }
         #[cfg(not(feature = "vael-db"))]
         {
@@ -1332,6 +1367,14 @@ mod tests {
             assert!(
                 !shim.contains("[\"vael:db\", db],"),
                 "the disabled db registry entry is present"
+            );
+            assert!(
+                !shim.contains("op_vael_db_migrate_up"),
+                "the disabled db/migrate implementation is present"
+            );
+            assert!(
+                !shim.contains("[\"vael:db/migrate\", dbMigrate],"),
+                "the disabled db/migrate registry entry is present"
             );
         }
 
@@ -1436,6 +1479,7 @@ mod tests {
         let strings = Url::parse("vael:strings").expect("valid strings specifier");
         let slices = Url::parse("vael:slices").expect("valid slices specifier");
         let db = Url::parse("vael:db").expect("valid db specifier");
+        let db_migrate = Url::parse("vael:db/migrate").expect("valid db/migrate specifier");
 
         #[cfg(feature = "vael-chars")]
         {
@@ -1484,12 +1528,21 @@ mod tests {
             assert_eq!(super::resolve("vael:db"), Some(super::DB_SPECIFIER));
             assert!(super::source(&db).is_some());
             assert!(super::implemented_specifiers().contains("vael:db"));
+            assert_eq!(
+                super::resolve("vael:db/migrate"),
+                Some(super::DB_MIGRATE_SPECIFIER)
+            );
+            assert!(super::source(&db_migrate).is_some());
+            assert!(super::implemented_specifiers().contains("vael:db/migrate"));
         }
         #[cfg(not(feature = "vael-db"))]
         {
             assert_eq!(super::resolve("vael:db"), None);
             assert!(super::source(&db).is_none());
             assert!(!super::implemented_specifiers().contains("vael:db"));
+            assert_eq!(super::resolve("vael:db/migrate"), None);
+            assert!(super::source(&db_migrate).is_none());
+            assert!(!super::implemented_specifiers().contains("vael:db/migrate"));
         }
 
         let ansi = Url::parse("vael:ansi").expect("valid ansi specifier");

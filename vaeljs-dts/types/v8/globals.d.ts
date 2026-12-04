@@ -102,6 +102,8 @@ interface VaelBuiltInModuleMap {
   "vael:crypto": typeof import("vael:crypto");
   /** Built-in `vael:db` module object. @since 0.0.0-alpha.0 */
   "vael:db": typeof import("vael:db");
+  /** Built-in `vael:db/migrate` module object. @since 0.0.0-alpha.2 */
+  "vael:db/migrate": typeof import("vael:db/migrate");
   /** Built-in `vael:exec` module object. @since 0.0.0-alpha.2 */
   "vael:exec": typeof import("vael:exec");
   /** Built-in `vael:fetch` module object. @since 0.0.0-alpha.2 */

@@ -17,21 +17,28 @@ categories = ["database"]
 # JavaScript, or V8 dependency exists in this crate, so the default graph stays
 # a plain Rust database library.
 default = ["sqlite"]
-sqlite = ["dep:neotales-dbapi-sqlite"]
-postgres = ["dep:neotales-dbapi-postgres", "dep:tokio"]
-mysql = ["dep:neotales-dbapi-mysql", "dep:tokio"]
-mariadb = ["dep:neotales-dbapi-mariadb", "dep:neotales-dbapi-mysql", "dep:tokio"]
-mssql = ["dep:neotales-dbapi-mssql", "dep:tokio"]
+sqlite = ["dep:neotales-dbapi-sqlite", "dep:neotales-migration-sqlite"]
+postgres = ["dep:neotales-dbapi-postgres", "dep:neotales-migration-postgres", "dep:tokio"]
+mysql = ["dep:neotales-dbapi-mysql", "dep:neotales-migration-mysql", "dep:tokio"]
+mariadb = ["dep:neotales-dbapi-mariadb", "dep:neotales-migration-mariadb", "dep:neotales-dbapi-mysql", "dep:tokio"]
+mssql = ["dep:neotales-dbapi-mssql", "dep:neotales-migration-mssql", "dep:tokio"]
 all-drivers = ["sqlite", "postgres", "mysql", "mariadb", "mssql"]
 
 [dependencies]
 neotales-dbapi.workspace = true
+neotales-migration.workspace = true
 serde_json.workspace = true
+url.workspace = true
 neotales-dbapi-sqlite = { workspace = true, optional = true }
 neotales-dbapi-postgres = { workspace = true, optional = true }
 neotales-dbapi-mysql = { workspace = true, optional = true }
 neotales-dbapi-mariadb = { workspace = true, optional = true }
 neotales-dbapi-mssql = { workspace = true, optional = true }
+neotales-migration-sqlite = { workspace = true, optional = true }
+neotales-migration-postgres = { workspace = true, optional = true }
+neotales-migration-mysql = { workspace = true, optional = true }
+neotales-migration-mariadb = { workspace = true, optional = true }
+neotales-migration-mssql = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]

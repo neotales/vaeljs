@@ -38,7 +38,7 @@ use ast::{CompiledJsQuery, ParsedJsAst, ParsedJsQuery, decode_ast, decode_value_
 
 /// Maximum JavaScript safe integer (`2^53 - 1`), used for `i64` <-> `number`/`bigint`.
 const MAX_SAFE_INTEGER_I64: i64 = 9_007_199_254_740_991;
-const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
+pub(crate) const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 
 /// Upper bound on positional or named parameters accepted for a single statement.
 const MAX_DB_PARAMS: usize = 4_096;
@@ -57,7 +57,7 @@ const MAX_SAVEPOINT_DEPTH: usize = 64;
 
 /// Stable screaming-snake-case error codes exposed on `DbError.code`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DbErrorCode {
+pub(crate) enum DbErrorCode {
     Config,
     DriverUnavailable,
     Sql,
@@ -85,16 +85,16 @@ impl DbErrorCode {
 
 /// Redacted error payload carried back to JavaScript via null-prototype objects.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct DbOpError {
-    code: DbErrorCode,
-    message: &'static str,
-    database_kind: Option<&'static str>,
-    reason: Option<&'static str>,
-    constraint_kind: Option<&'static str>,
+pub(crate) struct DbOpError {
+    pub(crate) code: DbErrorCode,
+    pub(crate) message: &'static str,
+    pub(crate) database_kind: Option<&'static str>,
+    pub(crate) reason: Option<&'static str>,
+    pub(crate) constraint_kind: Option<&'static str>,
 }
 
 impl DbOpError {
-    const fn new(code: DbErrorCode, message: &'static str) -> Self {
+    pub(crate) const fn new(code: DbErrorCode, message: &'static str) -> Self {
         Self {
             code,
             message,
@@ -113,7 +113,7 @@ impl DbOpError {
     }
 }
 
-const fn provider_kind_str(kind: ProviderErrorKind) -> &'static str {
+pub(crate) const fn provider_kind_str(kind: ProviderErrorKind) -> &'static str {
     match kind {
         ProviderErrorKind::InvalidArgument => "InvalidArgument",
         ProviderErrorKind::Constraint => "Constraint",
@@ -520,12 +520,12 @@ impl<'a> ToV8<'a> for DbOpOutcome {
     }
 }
 
-fn response<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Object> {
+pub(crate) fn response<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Object> {
     let prototype = v8::null(scope);
     v8::Object::with_prototype_and_properties(scope, prototype.into(), &[], &[])
 }
 
-fn set<'s>(
+pub(crate) fn set<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     object: v8::Local<'s, v8::Object>,
     name: &str,
@@ -537,7 +537,7 @@ fn set<'s>(
     object.create_data_property(scope, key.into(), value);
 }
 
-fn set_string<'s>(
+pub(crate) fn set_string<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     object: v8::Local<'s, v8::Object>,
     name: &str,
@@ -569,7 +569,7 @@ fn set_failure<'s>(
     }
 }
 
-fn copy_v8_string(
+pub(crate) fn copy_v8_string(
     scope: &v8::PinScope<'_, '_>,
     string: v8::Local<'_, v8::String>,
     err_code: DbErrorCode,
@@ -993,7 +993,7 @@ fn js_value_to_param<'s>(
     Ok(Param::from_value(js_value_to_value(scope, value)?))
 }
 
-fn is_plain_object<'s>(
+pub(crate) fn is_plain_object<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     object: v8::Local<'s, v8::Object>,
     value: v8::Local<'s, v8::Value>,
@@ -1024,7 +1024,7 @@ fn is_plain_object<'s>(
         .is_some_and(|object_proto| proto.strict_equals(object_proto))
 }
 
-fn descriptor_data_value<'s>(
+pub(crate) fn descriptor_data_value<'s>(
     scope: &v8::PinScope<'s, '_>,
     object: v8::Local<'s, v8::Object>,
     key: v8::Local<'s, v8::Name>,
@@ -1066,7 +1066,7 @@ fn descriptor_data_value<'s>(
         .ok_or_else(|| DbOpError::invalid_param("failed to read parameter property value"))
 }
 
-fn own_array_element<'s>(
+pub(crate) fn own_array_element<'s>(
     scope: &v8::PinScope<'s, '_>,
     array: v8::Local<'s, v8::Array>,
     index: u32,
@@ -1294,7 +1294,10 @@ fn parse_query_options<'s>(
     Ok((limit, timeout))
 }
 
-fn u64_to_v8<'s>(scope: &mut v8::PinScope<'s, '_>, value: u64) -> v8::Local<'s, v8::Value> {
+pub(crate) fn u64_to_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: u64,
+) -> v8::Local<'s, v8::Value> {
     if value <= MAX_SAFE_INTEGER_I64 as u64 {
         v8::Number::new(scope, value as f64).into()
     } else {
@@ -1375,7 +1378,7 @@ fn row_to_v8<'s>(scope: &mut v8::PinScope<'s, '_>, row: &Row) -> Option<v8::Loca
 
 /// Normalizes SQLite `:memory:` config (`max_connections: 1`) and translates
 /// JS camelCase `tlsMode` / `caFile` fields into `vaeljs-dbapi` snake_case.
-fn normalize_config_json(raw: &str) -> Result<String, DbOpError> {
+pub(crate) fn normalize_config_json(raw: &str) -> Result<String, DbOpError> {
     let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str::<serde_json::Value>(raw)
     else {
         return Ok(raw.to_owned());
@@ -1439,7 +1442,7 @@ fn normalize_config_json(raw: &str) -> Result<String, DbOpError> {
     Ok(serde_json::Value::Object(map).to_string())
 }
 
-fn get_db(state: &Rc<RefCell<OpState>>, rid: ResourceId) -> Result<Arc<Db>, DbOpError> {
+pub(crate) fn get_db(state: &Rc<RefCell<OpState>>, rid: ResourceId) -> Result<Arc<Db>, DbOpError> {
     let state = state.borrow();
     let Ok(resource) = state.resource_table.get::<DbHandleResource>(rid) else {
         return Err(DbOpError::closed());
@@ -1506,7 +1509,7 @@ async fn send_tx_op_request<T>(
     }
 }
 
-fn ensure_tokio_runtime() -> Result<(), DbOpError> {
+pub(crate) fn ensure_tokio_runtime() -> Result<(), DbOpError> {
     if tokio::runtime::Handle::try_current().is_err() {
         return Err(DbOpError::new(
             DbErrorCode::Database,

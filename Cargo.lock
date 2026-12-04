@@ -2295,6 +2295,80 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9a08406b6043f4ecea269cd4ef3e7e59a303cf7b0bb9a9d0d08ef9a5ae5187ee"
 
 [[package]]
+name = "neotales-migration"
+version = "0.0.0-alpha.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe24cc08dd2d50a8b674769f71fcc84b4cdba2cb888b8ddbc24d63749205668f"
+dependencies = [
+ "futures-util",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "neotales-migration-mariadb"
+version = "0.0.0-alpha.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "102311beb252f47a2d3f95f119da609305340b1feec88816dda415c259f2259b"
+dependencies = [
+ "neotales-dbapi",
+ "neotales-dbapi-mariadb",
+ "neotales-migration",
+ "sha2 0.10.9",
+ "thiserror",
+]
+
+[[package]]
+name = "neotales-migration-mssql"
+version = "0.0.0-alpha.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a8e7dd64587b289352a3b340d2d0fbf925b07198ebf735ad4d8169251ab7ad6"
+dependencies = [
+ "neotales-dbapi",
+ "neotales-dbapi-mssql",
+ "neotales-migration",
+ "sha2 0.10.9",
+ "thiserror",
+]
+
+[[package]]
+name = "neotales-migration-mysql"
+version = "0.0.0-alpha.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96e2b45137c4879b160abb20af0983d6806886185957df0823f1e1d84bd872b6"
+dependencies = [
+ "neotales-dbapi",
+ "neotales-dbapi-mysql",
+ "neotales-migration",
+ "sha2 0.10.9",
+ "thiserror",
+]
+
+[[package]]
+name = "neotales-migration-postgres"
+version = "0.0.0-alpha.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c90a81f076371311dc6180044034f94560fd0937133683c327aa8c9b7f390c2b"
+dependencies = [
+ "neotales-dbapi",
+ "neotales-migration",
+ "sha2 0.10.9",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "neotales-migration-sqlite"
+version = "0.0.0-alpha.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "175a1dd1b3a883d4753126029f56e342b97a4f2e3a908ac140f6f5233e0ea806"
+dependencies = [
+ "neotales-dbapi",
+ "neotales-dbapi-sqlite",
+ "neotales-migration",
+ "thiserror",
+]
+
+[[package]]
 name = "neotales-mysql-wire"
 version = "0.0.0-alpha.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4825,9 +4899,16 @@ dependencies = [
  "neotales-dbapi-mysql",
  "neotales-dbapi-postgres",
  "neotales-dbapi-sqlite",
+ "neotales-migration",
+ "neotales-migration-mariadb",
+ "neotales-migration-mssql",
+ "neotales-migration-mysql",
+ "neotales-migration-postgres",
+ "neotales-migration-sqlite",
  "serde_json",
  "tempfile",
  "tokio",
+ "url",
 ]
 
 [[package]]

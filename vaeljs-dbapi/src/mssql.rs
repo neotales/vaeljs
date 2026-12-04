@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use neotales_dbapi::Pool;
 use neotales_dbapi_mssql::{MssqlConfig, MssqlPoolProvider, MssqlTls};
 
 use crate::config::{NetworkConfig, TlsMode};
@@ -30,7 +29,7 @@ pub(crate) fn build_mssql_config(config: &NetworkConfig) -> MssqlConfig {
     .extended_types(true)
 }
 
-pub(crate) async fn connect_mssql(config: &NetworkConfig) -> Result<Arc<dyn Pool>, Error> {
+pub(crate) async fn connect_mssql(config: &NetworkConfig) -> Result<Arc<MssqlPoolProvider>, Error> {
     let provider = MssqlPoolProvider::connect(build_mssql_config(config))
         .await
         .map_err(Error::from)?;

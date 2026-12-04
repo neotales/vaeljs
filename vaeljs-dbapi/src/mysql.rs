@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use neotales_dbapi::Pool;
 #[cfg(feature = "mariadb")]
 use neotales_dbapi_mariadb::{MariaDbConfig, MariaDbPoolProvider, MariaDbTls};
 use neotales_dbapi_mysql::{DecodePolicy, MySqlConfig, MySqlPoolProvider, MySqlTls};
@@ -37,7 +36,7 @@ pub(crate) fn build_mysql_config(config: &NetworkConfig) -> MySqlConfig {
 }
 
 #[cfg(feature = "mysql")]
-pub(crate) async fn connect_mysql(config: &NetworkConfig) -> Result<Arc<dyn Pool>, Error> {
+pub(crate) async fn connect_mysql(config: &NetworkConfig) -> Result<Arc<MySqlPoolProvider>, Error> {
     let provider = MySqlPoolProvider::connect(build_mysql_config(config))
         .await
         .map_err(Error::from)?;
@@ -45,7 +44,15 @@ pub(crate) async fn connect_mysql(config: &NetworkConfig) -> Result<Arc<dyn Pool
 }
 
 #[cfg(feature = "mariadb")]
-pub(crate) async fn connect_mariadb(config: &NetworkConfig) -> Result<Arc<dyn Pool>, Error> {
+pub(crate) enum MariaDbProviderHandle {
+    MariaDb(Arc<MariaDbPoolProvider>),
+    MySqlPlaintextFallback(Arc<MySqlPoolProvider>),
+}
+
+#[cfg(feature = "mariadb")]
+pub(crate) async fn connect_mariadb(
+    config: &NetworkConfig,
+) -> Result<MariaDbProviderHandle, Error> {
     if config.tls_mode() == TlsMode::Plaintext {
         if let Ok(mut maria) = MariaDbConfig::plaintext_loopback(
             config.host(),
@@ -63,7 +70,7 @@ pub(crate) async fn connect_mariadb(config: &NetworkConfig) -> Result<Arc<dyn Po
             let provider = MariaDbPoolProvider::connect(maria)
                 .await
                 .map_err(Error::from)?;
-            return Ok(Arc::new(provider));
+            return Ok(MariaDbProviderHandle::MariaDb(Arc::new(provider)));
         }
 
         let provider = MySqlPoolProvider::connect_with_dialect(
@@ -72,7 +79,9 @@ pub(crate) async fn connect_mariadb(config: &NetworkConfig) -> Result<Arc<dyn Po
         )
         .await
         .map_err(Error::from)?;
-        return Ok(Arc::new(provider));
+        return Ok(MariaDbProviderHandle::MySqlPlaintextFallback(Arc::new(
+            provider,
+        )));
     }
 
     let mut maria = MariaDbConfig::new(
@@ -102,7 +111,7 @@ pub(crate) async fn connect_mariadb(config: &NetworkConfig) -> Result<Arc<dyn Po
     let provider = MariaDbPoolProvider::connect(maria)
         .await
         .map_err(Error::from)?;
-    Ok(Arc::new(provider))
+    Ok(MariaDbProviderHandle::MariaDb(Arc::new(provider)))
 }
 
 #[cfg(test)]
