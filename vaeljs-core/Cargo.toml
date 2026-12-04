@@ -99,7 +99,7 @@ vaeljs-fs-core.workspace = true
 vaeljs-http-core = { workspace = true, optional = true }
 vaeljs-manifest.workspace = true
 vaeljs-messaging-core = { workspace = true, optional = true }
-vaeljs-module-policy = { version = "0.0.0-alpha.2", path = "../vaeljs-module-policy", features = ["typescript"] }
+vaeljs-module-policy = { version = "0.0.0-alpha.3", path = "../vaeljs-module-policy", features = ["typescript"] }
 vaeljs-node-core = { workspace = true, optional = true }
 vaeljs-npm = { workspace = true, optional = true }
 vaeljs-os-core.workspace = true

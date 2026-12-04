@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.0.0-alpha.2] - 2026-12-03
+## [0.0.0-alpha.3] - 2026-12-03
 
-> **Alpha Pre-Release Notice:** `v0.0.0-alpha.2` expands VaelJS across Milestones M1–M10 to **75 built-in V8 modules** (36 `vael:*` + 39 `node:*`) and **54 built-in Lite modules** (27 `vael:*` + 27 `node:*`), adds multi-driver `vael:db` with a zero-ORM fluent query builder, tagged SQL templates, savepoints, `vael:db/migrate`, and `vjs db migrate`, ships `vaeljs-lsp` (`vjs lsp`) and Track A `vaeljs-playground-wasm`, and hardens supply-chain, TLS, SSRF, template, and SQL security defaults. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`. All 23 workspace crates and `vaeljs-playground-wasm` remain `publish = false`.
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.3` (superseding the unpublished `v0.0.0-alpha.2` tag, which failed during CycloneDX SBOM generation before any GitHub Release was published) expands VaelJS across Milestones M1–M10 to **75 built-in V8 modules** (36 `vael:*` + 39 `node:*`) and **54 built-in Lite modules** (27 `vael:*` + 27 `node:*`), adds multi-driver `vael:db` with a zero-ORM fluent query builder, tagged SQL templates, savepoints, `vael:db/migrate`, and `vjs db migrate`, ships `vaeljs-lsp` (`vjs lsp`) and Track A `vaeljs-playground-wasm`, and hardens supply-chain, TLS, SSRF, template, and SQL security defaults. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`. All 23 workspace crates and `vaeljs-playground-wasm` remain `publish = false`.
 
 ### Added
 
@@ -55,6 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Release Workflow:** Fixed `cargo-cyclonedx 0.5.10` invocation flags in `.github/workflows/release.yml` (superseding the unpublished `v0.0.0-alpha.2` tag after SBOM generation failed prior to GitHub Release publishing).
 - **macOS:** Fixed XNU `AF_UNIX` `soclose()` deadlock in `vael:exec` child pipe handling and shutdown reader truncation.
 - **Windows:** Fixed Win32 `set_acl` `READ_CONTROL | WRITE_DAC` access permissions and NTFS temp-file rename contention races in `vaeljs-remote`.
 - **SQLite:** Improved SQLite WAL concurrency (`busy_timeout_ms`) and `:memory:` connection resilience.
@@ -62,7 +63,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Known Limitations & Deferred Scope
 
 - All 23 workspace crates and `vaeljs-playground-wasm` remain `publish = false`.
-- Deno-style fine-grained runtime permissions, `vaelhoard.com` integration, and `crates.io` publishing remain deferred beyond `0.0.0-alpha.2`.
+- Deno-style fine-grained runtime permissions, `vaelhoard.com` integration, and `crates.io` publishing remain deferred beyond `0.0.0-alpha.3`.
+
+## [0.0.0-alpha.2] - 2026-12-03 (Unpublished Tag)
+
+Unpublished release tag superseded by [`0.0.0-alpha.3`](#000-alpha3---2026-12-03) after fixing `cargo-cyclonedx 0.5.10` SBOM flags in `.github/workflows/release.yml` (which failed before any GitHub Release was published). See [`0.0.0-alpha.3`](#000-alpha3---2026-12-03) for the complete release notes since `v0.0.0-alpha.1`.
 
 ## [0.0.0-alpha.1] - 2026-11-26
 
@@ -127,7 +132,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pre-release APIs across Rust crates and `vael:*` modules may change before `0.1.0` and `1.0.0`.
 - **Explicitly deferred beyond `0.0.0-alpha.0`:** crates.io publishing (`publish = false`), network DB drivers (Postgres, MySQL, MariaDB, and SQL Server remain feature-deferred), `vael:os/dirs`, `vael:fs/acl`, `vael:archive`, `vjs lsp`, and cute dragon mascot / logo assets.
 
-[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.2...HEAD
+[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.3...HEAD
+[0.0.0-alpha.3]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.2...v0.0.0-alpha.3
 [0.0.0-alpha.2]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.1...v0.0.0-alpha.2
 [0.0.0-alpha.1]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.0...v0.0.0-alpha.1
 [0.0.0-alpha.0]: https://github.com/neotales/vaeljs/releases/tag/v0.0.0-alpha.0

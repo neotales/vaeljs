@@ -17,7 +17,7 @@ thiserror.workspace = true
 url.workspace = true
 vaeljs-dts.workspace = true
 vaeljs-manifest.workspace = true
-vaeljs-module-policy = { version = "0.0.0-alpha.2", path = "../vaeljs-module-policy", features = ["typescript"] }
+vaeljs-module-policy = { version = "0.0.0-alpha.3", path = "../vaeljs-module-policy", features = ["typescript"] }
 vaeljs-node-core.workspace = true
 
 [dev-dependencies]

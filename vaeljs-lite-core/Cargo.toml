@@ -132,7 +132,7 @@ vaeljs-exec-core = { workspace = true, optional = true }
 vaeljs-fetch-core = { workspace = true, optional = true }
 vaeljs-fs-core = { workspace = true, optional = true }
 vaeljs-manifest = { workspace = true, optional = true }
-vaeljs-module-policy = { version = "0.0.0-alpha.2", path = "../vaeljs-module-policy" }
+vaeljs-module-policy = { version = "0.0.0-alpha.3", path = "../vaeljs-module-policy" }
 vaeljs-node-core = { workspace = true, optional = true }
 vaeljs-npm = { workspace = true, optional = true }
 vaeljs-os-core = { workspace = true, optional = true }
