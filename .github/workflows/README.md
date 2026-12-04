@@ -146,8 +146,9 @@ Jobs:
       `arch -x86_64` (failing the build if `x86_64` execution is unavailable or fails).
   - Uploads `release-archives-<slug>`.
 - **publish-release (`needs: [build, security-gates]`, `ubuntu-24.04`, `permissions: contents: write, id-token: write, attestations: write`)**:
-  - Generates an SPDX JSON SBOM (`anchore/sbom-action`) and locked CycloneDX
-    JSON SBOMs (`cargo cyclonedx --locked`) for `vaeljs` and `vaeljs-lite`.
+  - Generates an SPDX JSON SBOM (`anchore/sbom-action`) and CycloneDX JSON SBOMs
+    (`cargo metadata --locked --no-deps` followed by `cargo cyclonedx --format json --describe crate --all`)
+    for `vaeljs` and `vaeljs-lite`.
   - Downloads all 20 archives (8 `.tar.gz` + 8 `.tar.zst` + 4 `.zip`) into
     `dist/`, moves the 3 SBOMs into `dist/`, generates sorted `SHA256SUMS.txt`
     via `sha256sum`, verifies `sha256sum -c SHA256SUMS.txt`, attests SLSA build
