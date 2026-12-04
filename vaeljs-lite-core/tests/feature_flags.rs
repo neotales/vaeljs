@@ -588,7 +588,9 @@ if (namespace === registry) {
     throw new Error("the ES module namespace must be distinct from the registry object");
 }
 if (
-    namespace.connect !== registry.connect ||
+    typeof namespace.connectSync !== "function" ||
+    namespace.connectSync !== registry.connectSync ||
+    namespace.connect !== undefined ||
     namespace.MAX_COMMAND_BYTES !== registry.MAX_COMMAND_BYTES ||
     namespace.MAX_OUTPUT_BYTES !== registry.MAX_OUTPUT_BYTES ||
     namespace.DEFAULT_CONNECT_TIMEOUT_MS !== registry.DEFAULT_CONNECT_TIMEOUT_MS ||

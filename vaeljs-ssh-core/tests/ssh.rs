@@ -7,8 +7,7 @@
 use std::io::Read;
 use std::net::TcpListener;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::thread::JoinHandle;
@@ -28,8 +27,9 @@ use neotales_ssh::session::SessionDecision;
 use neotales_ssh::session::SessionEvent;
 use neotales_ssh::session::SessionRequest;
 use vaeljs_ssh_core::{
-    AuthConfig, ConnectOptions, HostTrust, MAX_COMMAND_BYTES, MAX_OUTPUT_BYTES, SshErrorCode,
-    SshState, Zeroizing, connect, validate_host, validate_username,
+    AuthConfig, ConnectOptions, HostTrust, MAX_COMMAND_BYTES, MAX_OUTPUT_BYTES, SshError,
+    SshErrorCode, SshState, Zeroizing, connect, connect_with_cancel, validate_host,
+    validate_username,
 };
 
 const TEST_PASSWORD: &str = "fixture-password";
@@ -615,4 +615,84 @@ fn host_and_username_validators_enforce_non_empty_and_character_rules() {
     );
     validate_host("127.0.0.1").expect("valid host");
     validate_username("fixture").expect("valid username");
+}
+
+#[test]
+fn busy_error_has_documented_code_and_message() {
+    let err = SshError::busy();
+    assert_eq!(err.code(), SshErrorCode::Busy);
+    assert_eq!(err.code().as_str(), "VAEL_SSH_BUSY");
+    assert_eq!(
+        err.to_string(),
+        "the SSH connection already has an operation in flight"
+    );
+    assert_eq!(
+        SshErrorCode::Busy.default_message(),
+        "the SSH connection already has an operation in flight"
+    );
+}
+
+#[test]
+fn shutdown_handle_unblocks_blocked_exec_and_is_idempotent() {
+    let fixture = password_server(7, TEST_PASSWORD, Reply::Silent);
+    let mut conn = connect(
+        ConnectOptions::new(
+            "127.0.0.1",
+            fixture.port,
+            "fixture",
+            AuthConfig::Password(Zeroizing::new(TEST_PASSWORD.to_owned())),
+            HostTrust::host_key(&host_key_blob(7)).expect("pin"),
+        )
+        .with_exec_timeout(Duration::from_secs(10)),
+    )
+    .expect("connect");
+
+    let handle = conn.shutdown_handle();
+    let handle_copy = handle.clone();
+    let unblock = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(60));
+        handle.shutdown();
+        // Second call must be a safe no-op.
+        handle_copy.shutdown();
+    });
+
+    let start = Instant::now();
+    let err = conn
+        .exec(b"blocked")
+        .expect_err("blocked exec must abort when ShutdownHandle fires");
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "exec must unblock promptly on shutdown"
+    );
+    assert_eq!(err.code(), SshErrorCode::Io);
+    assert!(conn.is_closed());
+    assert_eq!(
+        conn.exec(b"after").unwrap_err().code(),
+        SshErrorCode::Closed
+    );
+
+    unblock.join().expect("unblock thread");
+    let _ = fixture.finish();
+}
+
+#[test]
+fn connect_with_cancel_aborts_before_handshake_when_cancelled() {
+    let cancelled = AtomicBool::new(true);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+
+    let err = connect_with_cancel(
+        ConnectOptions::new(
+            "127.0.0.1",
+            port,
+            "fixture",
+            AuthConfig::Password(Zeroizing::new(TEST_PASSWORD.to_owned())),
+            HostTrust::host_key(&host_key_blob(7)).expect("pin"),
+        )
+        .with_connect_timeout(Duration::from_secs(5)),
+        &cancelled,
+    )
+    .err()
+    .expect("pre-cancelled connect must fail immediately");
+    assert_eq!(err.code(), SshErrorCode::Closed);
 }

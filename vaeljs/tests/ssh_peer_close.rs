@@ -123,16 +123,21 @@ fn js_bytes(bytes: &[u8]) -> String {
     format!("Uint8Array.from([{items}])")
 }
 
+static PEER_CLOSE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn peer_close_reply_failure_closes_the_caller_visible_connection() {
+    let _guard = PEER_CLOSE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     vaeljs_core::test_support::fail_next_peer_close_reply();
     let fixture = Fixture::start();
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");
     let source = r#"
-import { connect } from "vael:ssh";
+import { connectSync } from "vael:ssh";
 
-const connection = connect({
+const connection = connectSync({
     host: "127.0.0.1",
     port: __PORT__,
     username: "fixture",
@@ -144,11 +149,11 @@ const connection = connect({
 
 let first = null;
 try {
-    connection.exec("peer-close-injected");
+    connection.execSync("peer-close-injected");
 } catch (error) {
     first = error;
 }
-if (first === null) throw Error("exec succeeded despite the reply failure");
+if (first === null) throw Error("execSync succeeded despite the reply failure");
 if (first.name !== "SshError" || first.code !== "VAEL_SSH_IO") {
     throw Error("unexpected first code: " + first.code);
 }
@@ -156,11 +161,11 @@ if (!connection.closed) throw Error("the connection was not marked closed");
 
 let second = null;
 try {
-    connection.exec("again");
+    connection.execSync("again");
 } catch (error) {
     second = error;
 }
-if (second === null) throw Error("exec succeeded after the connection closed");
+if (second === null) throw Error("execSync succeeded after the connection closed");
 if (second.name !== "SshError" || second.code !== "VAEL_SSH_CLOSED") {
     throw Error("unexpected second code: " + second.code);
 }
@@ -177,4 +182,62 @@ console.log("peer-close injected regression ok");
     let (attempts, commands) = fixture.finish();
     assert_eq!(attempts, 1);
     assert_eq!(commands, vec![b"peer-close-injected".to_vec()]);
+}
+
+#[test]
+fn async_peer_close_reply_failure_closes_the_caller_visible_connection() {
+    let _guard = PEER_CLOSE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    vaeljs_core::test_support::fail_next_peer_close_reply();
+    let fixture = Fixture::start();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("main.js");
+    let source = r#"
+import { connect } from "vael:ssh";
+
+const connection = await connect({
+    host: "127.0.0.1",
+    port: __PORT__,
+    username: "fixture",
+    password: __PASSWORD__,
+    hostKey: __HOST_KEY__,
+    connectTimeoutMs: 5000,
+    execTimeoutMs: 5000,
+});
+
+let first = null;
+try {
+    await connection.exec("peer-close-injected-async");
+} catch (error) {
+    first = error;
+}
+if (first === null) throw Error("async exec succeeded despite the reply failure");
+if (first.name !== "SshError" || first.code !== "VAEL_SSH_IO") {
+    throw Error("unexpected first code: " + first.code);
+}
+if (!connection.closed) throw Error("the connection was not marked closed");
+
+let second = null;
+try {
+    await connection.exec("again");
+} catch (error) {
+    second = error;
+}
+if (second === null) throw Error("async exec succeeded after the connection closed");
+if (second.name !== "SshError" || second.code !== "VAEL_SSH_CLOSED") {
+    throw Error("unexpected second code: " + second.code);
+}
+"#
+    .replace("__PORT__", &fixture.port.to_string())
+    .replace("__PASSWORD__", &format!("\"{PASSWORD}\""))
+    .replace("__HOST_KEY__", &js_bytes(&fixture.host_key));
+    fs::write(&file, source).expect("write source");
+
+    let mut runtime = Runtime::new().expect("runtime");
+    runtime.run_file(&file).expect("module assertions");
+
+    let (attempts, commands) = fixture.finish();
+    assert_eq!(attempts, 1);
+    assert_eq!(commands, vec![b"peer-close-injected-async".to_vec()]);
 }

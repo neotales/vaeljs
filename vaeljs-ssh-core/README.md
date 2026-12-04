@@ -18,13 +18,16 @@ cargo tree --locked -p vaeljs-ssh-core -e normal
 ## Module surface
 
 * `SPECIFIER`: `"vael:ssh"`
-* `EXPORTS`: `connect`, `MAX_COMMAND_BYTES`, `MAX_OUTPUT_BYTES`,
+* `EXPORTS`: `connect`, `connectSync`, `MAX_COMMAND_BYTES`, `MAX_OUTPUT_BYTES`,
+  `DEFAULT_CONNECT_TIMEOUT_MS`, `DEFAULT_EXEC_TIMEOUT_MS`
+* `LITE_EXPORTS`: `connectSync`, `MAX_COMMAND_BYTES`, `MAX_OUTPUT_BYTES`,
   `DEFAULT_CONNECT_TIMEOUT_MS`, `DEFAULT_EXEC_TIMEOUT_MS`
 * Core API: `ConnectOptions`, `AuthConfig`, `HostTrust`, `Connection` (`exec`,
   `sftp_stat`, `sftp_read_dir`, `sftp_mkdir`, `sftp_remove`, `sftp_rmdir`,
-  `sftp_upload`, `sftp_download`, `close`), `ExecOutput`, `SftpStat`,
-  `SftpDirEntry`, `SftpTransferOptions`, `SftpTransferResult`, `SshState`,
-  `SshError`, `SshErrorCode`, and `connect`
+  `sftp_upload`, `sftp_download`, `is_closed`, `shutdown_handle`, `close`),
+  `ShutdownHandle`, `ExecOutput`, `SftpStat`, `SftpDirEntry`,
+  `SftpTransferOptions`, `SftpTransferResult`, `SshState`, `SshError`,
+  `SshErrorCode`, `connect`, and `connect_with_cancel`
 
 ## Security and resource invariants
 
@@ -56,13 +59,15 @@ cargo tree --locked -p vaeljs-ssh-core -e normal
   `MAX_SFTP_DIR_ENTRIES` = 100,000, `MAX_OPEN_CONNECTIONS` = 1024).
 * **Fail-closed handle lifecycle & recoverable SFTP errors**: Any `exec` failure
   or fatal transport/session/timeout SFTP failure closes and drops the
-  underlying transport; non-fatal `VAEL_SSH_SFTP`, `VAEL_SSH_ARGUMENT`,
-  `VAEL_SSH_LIMIT`, and local `VAEL_SSH_IO` SFTP errors keep the connection open
-  for subsequent commands and SFTP operations.
+  underlying transport and shuts down its shared [`ShutdownHandle`] TCP socket
+  immediately; non-fatal `VAEL_SSH_SFTP`, `VAEL_SSH_ARGUMENT`, `VAEL_SSH_LIMIT`,
+  `VAEL_SSH_BUSY` (concurrent operation rejection in host bindings), and local
+  `VAEL_SSH_IO` SFTP errors keep the connection open for subsequent commands and
+  SFTP operations.
 * **Typed error codes**: [`SshError`] and [`SshErrorCode`] are
   `#[non_exhaustive]` and map every failure to the stable `VAEL_SSH_*` codes:
   `VAEL_SSH_ARGUMENT`, `VAEL_SSH_HOST_KEY_REQUIRED`, `VAEL_SSH_HOST_KEY`,
   `VAEL_SSH_KNOWN_HOSTS`, `VAEL_SSH_AUTH_METHOD`, `VAEL_SSH_CREDENTIAL`,
   `VAEL_SSH_AGENT`, `VAEL_SSH_CONNECT`, `VAEL_SSH_TIMEOUT`, `VAEL_SSH_HANDSHAKE`,
   `VAEL_SSH_AUTH`, `VAEL_SSH_SESSION`, `VAEL_SSH_LIMIT`, `VAEL_SSH_CLOSED`,
-  `VAEL_SSH_IO`, `VAEL_SSH_SFTP`, and `VAEL_SSH_INTERNAL`.
+  `VAEL_SSH_BUSY`, `VAEL_SSH_IO`, `VAEL_SSH_SFTP`, and `VAEL_SSH_INTERNAL`.

@@ -1,47 +1,46 @@
 /**
- * Synchronous SSH command execution and native SFTP (`conn.sftp.*`) with
- * mandatory host-key verification.
+ * Async-first and synchronous SSH command execution and native SFTP
+ * (`conn.sftp.*`) with mandatory host-key verification.
  *
- * Available in both `vjs` (`vaeljs`) and `vjs-lite` (`vaeljs-lite`) runtimes.
- * Enforces explicit host-key pinning via `hostKey` or in-memory `knownHosts`,
- * supports password, in-memory private-key, and explicit SSH agent
- * authentication (including `agentSocket` for Unix sockets and Windows OpenSSH
- * named pipes such as `\\.\pipe\openssh-ssh-agent`), and never reads user
- * `~/.ssh/` configuration or identity files.
+ * Available in `vjs` (`vaeljs`) with both async worker-pool methods and `*Sync`
+ * counterparts (see `vjs-lite` for the sync-only subset). Enforces explicit
+ * host-key pinning via `hostKey` or in-memory `knownHosts`, supports password,
+ * in-memory private-key, and explicit SSH agent authentication (including
+ * `agentSocket` for Unix sockets and Windows OpenSSH named pipes such as
+ * `\\.\pipe\openssh-ssh-agent`), and never reads user `~/.ssh/` configuration
+ * or identity files.
  *
  * @example
  * ```ts
  * import { connect } from "vael:ssh";
  *
- * const conn = connect({
+ * await using conn = await connect({
  *   host: "127.0.0.1",
  *   port: 2222,
  *   username: "deploy",
  *   knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
  *   agent: true,
  * });
- * try {
- *   const res = conn.exec("uname -a");
- *   console.log(res.status, res.stdout.byteLength);
- *   const entries = conn.sftp.readDir("/tmp");
- *   console.log(entries.length);
- * } finally {
- *   conn.close();
- * }
+ * const res = await conn.exec("uname -a");
+ * console.log(res.status, res.stdout.byteLength);
+ * const entries = await conn.sftp.readDir("/tmp");
+ * console.log(entries.length);
  * ```
  *
  * @since 0.0.0-alpha.0
  */
 declare module "vael:ssh" {
   /**
-   * Maximum command byte length accepted by `SshConnection.exec` (64 KiB).
+   * Maximum command byte length accepted by `SshConnection.exec` and
+   * `SshConnection.execSync` (64 KiB).
    *
    * @since 0.0.0-alpha.0
    */
   export const MAX_COMMAND_BYTES: 65536;
 
   /**
-   * Maximum captured stdout byte length returned by `SshConnection.exec` (8 MiB).
+   * Maximum captured stdout byte length returned by `SshConnection.exec` and
+   * `SshConnection.execSync` (8 MiB).
    *
    * @since 0.0.0-alpha.0
    */
@@ -65,6 +64,7 @@ declare module "vael:ssh" {
    * Error codes reported on `SshError.code` (`name = "SshError"`).
    *
    * `"VAEL_SSH_SFTP"` was added in `0.0.0-alpha.2`.
+   * `"VAEL_SSH_BUSY"` was added in `0.0.0-alpha.3`.
    *
    * @since 0.0.0-alpha.0
    */
@@ -83,6 +83,8 @@ declare module "vael:ssh" {
     | "VAEL_SSH_SESSION"
     | "VAEL_SSH_LIMIT"
     | "VAEL_SSH_CLOSED"
+    /** Non-fatal concurrent-operation rejection; connection remains open. @since 0.0.0-alpha.3 */
+    | "VAEL_SSH_BUSY"
     | "VAEL_SSH_IO"
     /** SFTP protocol or remote filesystem error. @since 0.0.0-alpha.2 */
     | "VAEL_SSH_SFTP"
@@ -197,7 +199,7 @@ declare module "vael:ssh" {
       };
 
   /**
-   * Options accepted by `connect(options)`. Unknown keys throw `TypeError`.
+   * Options accepted by `connect(options)` and `connectSync(options)`. Unknown keys throw `TypeError`.
    *
    * @since 0.0.0-alpha.0
    */
@@ -218,7 +220,7 @@ declare module "vael:ssh" {
     SshAuthOptions;
 
   /**
-   * Result returned by `SshConnection.exec(command)`.
+   * Result returned by `SshConnection.exec(command)` and `SshConnection.execSync(command)`.
    *
    * @since 0.0.0-alpha.0
    */
@@ -230,8 +232,8 @@ declare module "vael:ssh" {
   }
 
   /**
-   * Remote file or directory metadata returned by `SshSftp.stat` and
-   * `SshSftp.readDir`.
+   * Remote file or directory metadata returned by `SshSftp.stat` / `statSync`
+   * and `SshSftp.readDir` / `readDirSync`.
    *
    * @since 0.0.0-alpha.2
    */
@@ -257,7 +259,7 @@ declare module "vael:ssh" {
   }
 
   /**
-   * One directory entry returned by `SshSftp.readDir`.
+   * One directory entry returned by `SshSftp.readDir` and `SshSftp.readDirSync`.
    *
    * @since 0.0.0-alpha.2
    */
@@ -271,7 +273,7 @@ declare module "vael:ssh" {
   }
 
   /**
-   * Options accepted by `SshSftp.readDir`.
+   * Options accepted by `SshSftp.readDir` and `SshSftp.readDirSync`.
    *
    * @since 0.0.0-alpha.2
    */
@@ -281,7 +283,7 @@ declare module "vael:ssh" {
   }
 
   /**
-   * Options accepted by `SshSftp.mkdir`.
+   * Options accepted by `SshSftp.mkdir` and `SshSftp.mkdirSync`.
    *
    * @since 0.0.0-alpha.2
    */
@@ -291,7 +293,7 @@ declare module "vael:ssh" {
   }
 
   /**
-   * Options accepted by `SshSftp.upload`.
+   * Options accepted by `SshSftp.upload` and `SshSftp.uploadSync`.
    *
    * @since 0.0.0-alpha.2
    */
@@ -307,7 +309,7 @@ declare module "vael:ssh" {
   }
 
   /**
-   * Options accepted by `SshSftp.download`.
+   * Options accepted by `SshSftp.download` and `SshSftp.downloadSync`.
    *
    * @since 0.0.0-alpha.2
    */
@@ -319,7 +321,8 @@ declare module "vael:ssh" {
   }
 
   /**
-   * Summary returned by `SshSftp.upload` and `SshSftp.download`.
+   * Summary returned by `SshSftp.upload`, `SshSftp.uploadSync`,
+   * `SshSftp.download`, and `SshSftp.downloadSync`.
    *
    * @since 0.0.0-alpha.2
    */
@@ -329,119 +332,159 @@ declare module "vael:ssh" {
   }
 
   /**
-   * Synchronous SFTP v3 client scoped to an authenticated `SshConnection`.
+   * SFTP v3 client scoped to an authenticated `SshConnection`, providing
+   * async worker-pool methods and `*Sync` counterparts.
    *
-   * Pre-flight validation errors and SFTP protocol status errors
-   * (`"VAEL_SSH_SFTP"`) leave the parent `SshConnection` open. Fatal transport,
-   * session, or `sftpTimeoutMs` deadline errors close the connection.
+   * Pre-flight validation errors, `"VAEL_SSH_BUSY"`, and SFTP protocol status
+   * errors (`"VAEL_SSH_SFTP"`) leave the parent `SshConnection` open. Fatal
+   * transport, session, or `sftpTimeoutMs` deadline errors close the connection.
    *
    * @since 0.0.0-alpha.2
    */
   export interface SshSftp {
     /**
-     * Query metadata (following symbolic links) for a remote path.
+     * Asynchronously query metadata (following symbolic links) for a remote path.
+     *
+     * @param remotePath Remote file or directory path (non-empty, max 4096 bytes, no NUL bytes).
+     * @returns Promise resolving to remote metadata attributes.
+     * @since 0.0.0-alpha.3
+     */
+    stat(remotePath: string): Promise<SftpStat>;
+
+    /**
+     * Synchronously query metadata (following symbolic links) for a remote path.
      *
      * @param remotePath Remote file or directory path (non-empty, max 4096 bytes, no NUL bytes).
      * @returns Remote metadata attributes.
-     * @throws {TypeError} on wrong argument count or non-string `remotePath`.
-     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`,
-     * `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_SFTP"`, `"VAEL_SSH_TIMEOUT"`,
-     * `"VAEL_SSH_IO"`, `"VAEL_SSH_SESSION"`, or `"VAEL_SSH_INTERNAL"`.
-     * @since 0.0.0-alpha.2
+     * @since 0.0.0-alpha.3
      */
-    stat(remotePath: string): SftpStat;
+    statSync(remotePath: string): SftpStat;
 
     /**
-     * List directory entries at `remotePath` (excluding `"."` and `".."`).
+     * Asynchronously list directory entries at `remotePath` (excluding `"."` and `".."`).
+     *
+     * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
+     * @param options Optional directory listing limits.
+     * @returns Promise resolving to directory entries and their metadata.
+     * @since 0.0.0-alpha.3
+     */
+    readDir(remotePath: string, options?: SftpReadDirOptions): Promise<readonly SftpDirEntry[]>;
+
+    /**
+     * Synchronously list directory entries at `remotePath` (excluding `"."` and `".."`).
      *
      * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
      * @param options Optional directory listing limits.
      * @returns Array of directory entries and their metadata.
-     * @throws {TypeError} on invalid arguments or unknown option keys.
-     * @throws {RangeError} on out-of-range `maxEntries`.
-     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`,
-     * `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_LIMIT"`, `"VAEL_SSH_SFTP"`,
-     * `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_IO"`, `"VAEL_SSH_SESSION"`, or
-     * `"VAEL_SSH_INTERNAL"`.
-     * @since 0.0.0-alpha.2
+     * @since 0.0.0-alpha.3
      */
-    readDir(remotePath: string, options?: SftpReadDirOptions): readonly SftpDirEntry[];
+    readDirSync(remotePath: string, options?: SftpReadDirOptions): readonly SftpDirEntry[];
 
     /**
-     * Create a remote directory at `remotePath`.
+     * Asynchronously create a remote directory at `remotePath`.
      *
      * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
      * @param options Optional POSIX directory permissions.
-     * @throws {TypeError} on invalid arguments or unknown option keys.
-     * @throws {RangeError} on out-of-range `mode`.
-     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`,
-     * `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_SFTP"`, `"VAEL_SSH_TIMEOUT"`,
-     * `"VAEL_SSH_IO"`, `"VAEL_SSH_SESSION"`, or `"VAEL_SSH_INTERNAL"`.
-     * @since 0.0.0-alpha.2
+     * @since 0.0.0-alpha.3
      */
-    mkdir(remotePath: string, options?: SftpMkdirOptions): void;
+    mkdir(remotePath: string, options?: SftpMkdirOptions): Promise<void>;
 
     /**
-     * Remove a remote file or symbolic link at `remotePath`.
-     *
-     * @param remotePath Remote file or symlink path (non-empty, max 4096 bytes, no NUL bytes).
-     * @throws {TypeError} on wrong argument count or non-string `remotePath`.
-     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`,
-     * `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_SFTP"`, `"VAEL_SSH_TIMEOUT"`,
-     * `"VAEL_SSH_IO"`, `"VAEL_SSH_SESSION"`, or `"VAEL_SSH_INTERNAL"`.
-     * @since 0.0.0-alpha.2
-     */
-    remove(remotePath: string): void;
-
-    /**
-     * Remove an empty remote directory at `remotePath`.
+     * Synchronously create a remote directory at `remotePath`.
      *
      * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
-     * @throws {TypeError} on wrong argument count or non-string `remotePath`.
-     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`,
-     * `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_SFTP"`, `"VAEL_SSH_TIMEOUT"`,
-     * `"VAEL_SSH_IO"`, `"VAEL_SSH_SESSION"`, or `"VAEL_SSH_INTERNAL"`.
-     * @since 0.0.0-alpha.2
+     * @param options Optional POSIX directory permissions.
+     * @since 0.0.0-alpha.3
      */
-    rmdir(remotePath: string): void;
+    mkdirSync(remotePath: string, options?: SftpMkdirOptions): void;
 
     /**
-     * Upload a local file to `remotePath` over SFTP.
+     * Asynchronously remove a remote file or symbolic link at `remotePath`.
+     *
+     * @param remotePath Remote file or symlink path (non-empty, max 4096 bytes, no NUL bytes).
+     * @since 0.0.0-alpha.3
+     */
+    remove(remotePath: string): Promise<void>;
+
+    /**
+     * Synchronously remove a remote file or symbolic link at `remotePath`.
+     *
+     * @param remotePath Remote file or symlink path (non-empty, max 4096 bytes, no NUL bytes).
+     * @since 0.0.0-alpha.3
+     */
+    removeSync(remotePath: string): void;
+
+    /**
+     * Asynchronously remove an empty remote directory at `remotePath`.
+     *
+     * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
+     * @since 0.0.0-alpha.3
+     */
+    rmdir(remotePath: string): Promise<void>;
+
+    /**
+     * Synchronously remove an empty remote directory at `remotePath`.
+     *
+     * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
+     * @since 0.0.0-alpha.3
+     */
+    rmdirSync(remotePath: string): void;
+
+    /**
+     * Asynchronously upload a local file to `remotePath` over SFTP.
+     *
+     * @param localPath Local source file path.
+     * @param remotePath Remote destination file path (non-empty, max 4096 bytes, no NUL bytes).
+     * @param options Optional transfer size, overwrite, mode, and symlink settings.
+     * @returns Promise resolving to transfer summary containing `bytesTransferred`.
+     * @since 0.0.0-alpha.3
+     */
+    upload(
+      localPath: string,
+      remotePath: string,
+      options?: SftpUploadOptions,
+    ): Promise<SftpTransferResult>;
+
+    /**
+     * Synchronously upload a local file to `remotePath` over SFTP.
      *
      * @param localPath Local source file path.
      * @param remotePath Remote destination file path (non-empty, max 4096 bytes, no NUL bytes).
      * @param options Optional transfer size, overwrite, mode, and symlink settings.
      * @returns Transfer summary containing `bytesTransferred`.
-     * @throws {TypeError} on invalid arguments or unknown option keys.
-     * @throws {RangeError} on out-of-range `maxBytes` or `mode`.
-     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`,
-     * `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_LIMIT"`, `"VAEL_SSH_SFTP"`,
-     * `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_IO"`, `"VAEL_SSH_SESSION"`, or
-     * `"VAEL_SSH_INTERNAL"`.
-     * @since 0.0.0-alpha.2
+     * @since 0.0.0-alpha.3
      */
-    upload(
+    uploadSync(
       localPath: string,
       remotePath: string,
       options?: SftpUploadOptions,
     ): SftpTransferResult;
 
     /**
-     * Download a remote file at `remotePath` to `localPath` over SFTP.
+     * Asynchronously download a remote file at `remotePath` to `localPath` over SFTP.
+     *
+     * @param remotePath Remote source file path (non-empty, max 4096 bytes, no NUL bytes).
+     * @param localPath Local destination file path.
+     * @param options Optional transfer size and overwrite settings.
+     * @returns Promise resolving to transfer summary containing `bytesTransferred`.
+     * @since 0.0.0-alpha.3
+     */
+    download(
+      remotePath: string,
+      localPath: string,
+      options?: SftpDownloadOptions,
+    ): Promise<SftpTransferResult>;
+
+    /**
+     * Synchronously download a remote file at `remotePath` to `localPath` over SFTP.
      *
      * @param remotePath Remote source file path (non-empty, max 4096 bytes, no NUL bytes).
      * @param localPath Local destination file path.
      * @param options Optional transfer size and overwrite settings.
      * @returns Transfer summary containing `bytesTransferred`.
-     * @throws {TypeError} on invalid arguments or unknown option keys.
-     * @throws {RangeError} on out-of-range `maxBytes`.
-     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`,
-     * `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_LIMIT"`, `"VAEL_SSH_SFTP"`,
-     * `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_IO"`, `"VAEL_SSH_SESSION"`, or
-     * `"VAEL_SSH_INTERNAL"`.
-     * @since 0.0.0-alpha.2
+     * @since 0.0.0-alpha.3
      */
-    download(
+    downloadSync(
       remotePath: string,
       localPath: string,
       options?: SftpDownloadOptions,
@@ -449,8 +492,16 @@ declare module "vael:ssh" {
   }
 
   /**
-   * Synchronous, authenticated SSH command-execution and SFTP connection
-   * returned by `connect(options)`.
+   * Authenticated SSH command-execution and SFTP connection returned by
+   * `connect(options)` or `connectSync(options)`.
+   *
+   * Operations serialize per connection (`VAEL_SSH_BUSY` if another operation
+   * is already in flight). Calling `close()`, `closeSync()`, or exiting a
+   * `using` / `await using` block aborts any in-flight operation immediately.
+   * Always dispose connections explicitly via `await using` / `using` or
+   * `close()` / `closeSync()` rather than relying on garbage collection; any
+   * `exec` / `execSync` failure (other than pre-flight validation) or fatal
+   * SFTP transport/session failure closes the connection automatically.
    *
    * @since 0.0.0-alpha.0
    */
@@ -459,51 +510,75 @@ declare module "vael:ssh" {
     readonly closed: boolean;
 
     /**
-     * Synchronous SFTP v3 client bound to this connection.
+     * SFTP v3 client bound to this connection.
      *
      * @since 0.0.0-alpha.2
      */
     readonly sftp: SshSftp;
 
     /**
-     * Synchronously execute a single command on the remote host.
+     * Asynchronously execute a single command on the remote host without
+     * blocking the V8 event loop.
      *
-     * Blocks until exit status arrives and the session channel closes, or until
-     * `execTimeoutMs` expires. Fatal transport/session/timeout/output-limit
-     * errors close the connection; pre-flight validation errors leave it open.
+     * @param command UTF-8 string or raw bytes (max `MAX_COMMAND_BYTES`).
+     * @returns Promise resolving to `{ stdout, status }` from the remote command.
+     * @since 0.0.0-alpha.3
+     */
+    exec(command: string | Uint8Array): Promise<SshExecResult>;
+
+    /**
+     * Synchronously execute a single command on the remote host.
      *
      * @param command UTF-8 string or raw bytes (max `MAX_COMMAND_BYTES`).
      * @returns `{ stdout, status }` result from the remote command.
-     * @throws {TypeError} on wrong argument type or arity.
-     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`,
-     * `"VAEL_SSH_LIMIT"`, `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_IO"`,
-     * `"VAEL_SSH_SESSION"`, or `"VAEL_SSH_INTERNAL"`.
-     * @example
-     * ```ts
-     * import { connect } from "vael:ssh";
-     *
-     * const conn = connect({
-     *   host: "127.0.0.1",
-     *   username: "deploy",
-     *   knownHosts: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
-     *   password: "demo",
-     * });
-     * const res = conn.exec("id -u");
-     * console.log(res.status);
-     * conn.close();
-     * ```
-     * @since 0.0.0-alpha.0
+     * @since 0.0.0-alpha.3
      */
-    exec(command: string | Uint8Array): SshExecResult;
+    execSync(command: string | Uint8Array): SshExecResult;
 
     /**
-     * Close the underlying socket. Idempotent; does not send an SSH disconnect
-     * packet. Subsequent `exec` and `sftp` calls throw `VAEL_SSH_CLOSED`.
+     * Asynchronously close the underlying socket (aborting any in-flight
+     * operation immediately). Idempotent; does not send an SSH disconnect
+     * packet.
      *
-     * @since 0.0.0-alpha.0
+     * @since 0.0.0-alpha.3
      */
-    close(): void;
+    close(): Promise<void>;
+
+    /**
+     * Synchronously close the underlying socket (aborting any in-flight
+     * operation immediately). Idempotent; does not send an SSH disconnect
+     * packet.
+     *
+     * @since 0.0.0-alpha.3
+     */
+    closeSync(): void;
+
+    /**
+     * Close the connection asynchronously when disposed via `await using`.
+     *
+     * @since 0.0.0-alpha.3
+     */
+    [Symbol.asyncDispose](): Promise<void>;
+
+    /**
+     * Close the connection synchronously when disposed via `using`.
+     *
+     * @since 0.0.0-alpha.3
+     */
+    [Symbol.dispose](): void;
   }
+
+  /**
+   * Asynchronously dial, verify host identity, authenticate, and return an
+   * `SshConnection` without blocking the V8 event loop.
+   *
+   * Never reads `ssh_config`, identity files, or `~/.ssh/known_hosts`.
+   *
+   * @param options Connection, mandatory host-trust, and authentication options.
+   * @returns Promise resolving to an authenticated `SshConnection` handle.
+   * @since 0.0.0-alpha.3
+   */
+  export function connect(options: SshConnectOptions): Promise<SshConnection>;
 
   /**
    * Synchronously dial, verify host identity, authenticate, and return an
@@ -513,22 +588,7 @@ declare module "vael:ssh" {
    *
    * @param options Connection, mandatory host-trust, and authentication options.
    * @returns Authenticated `SshConnection` handle.
-   * @throws {TypeError} on invalid options or unknown option keys.
-   * @throws {RangeError} on out-of-range port or timeout values.
-   * @throws {Error} (`name = "SshError"`) with `code: SshErrorCode`.
-   * @example
-   * ```ts
-   * import { connect } from "vael:ssh";
-   *
-   * const conn = connect({
-   *   host: "10.0.0.5",
-   *   username: "ops",
-   *   hostKey: new Uint8Array(32),
-   *   privateKey: new Uint8Array(64),
-   * });
-   * conn.close();
-   * ```
-   * @since 0.0.0-alpha.0
+   * @since 0.0.0-alpha.3
    */
-  export function connect(options: SshConnectOptions): SshConnection;
+  export function connectSync(options: SshConnectOptions): SshConnection;
 }

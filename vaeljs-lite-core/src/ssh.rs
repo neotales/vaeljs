@@ -4,15 +4,20 @@
 //! credential validation & `Zeroizing` wiping, bounded deadlines, handle
 //! lifecycle, and `VAEL_SSH_*` error codes live in [`vaeljs_ssh_core`]. This
 //! module builds one frozen registry object per context with the exports in
-//! [`vaeljs_ssh_core::EXPORTS`] and shares that exact `connect` function across
-//! `Vael.getBuiltInModule("vael:ssh")` and `import ... from "vael:ssh"`.
+//! [`vaeljs_ssh_core::LITE_EXPORTS`] and shares that exact `connectSync`
+//! function across `Vael.getBuiltInModule("vael:ssh")` and
+//! `import ... from "vael:ssh"`.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
 use rquickjs::{
-    Array, Ctx, Exception, Function, Object, Result, TypedArray, Value,
-    function::Rest,
+    Array, Class, Constructor, Ctx, Exception, Function, JsLifetime, Object, Persistent, Result,
+    TypedArray, Value,
+    class::{JsClass, Readable, Trace, Tracer},
+    function::{Rest, This},
     module::ModuleDef,
     object::{Accessor, Property},
     qjs,
@@ -35,9 +40,9 @@ use crate::native::{
 pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let object = Object::new(ctx.clone())?;
     object.set(
-        "connect",
-        Function::new(ctx.clone(), connect)?
-            .with_name("connect")?
+        "connectSync",
+        Function::new(ctx.clone(), connect_sync)?
+            .with_name("connectSync")?
             .with_length(1)?,
     )?;
     object.set("MAX_COMMAND_BYTES", MAX_COMMAND_BYTES as f64)?;
@@ -49,6 +54,178 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     object.set("DEFAULT_EXEC_TIMEOUT_MS", DEFAULT_EXEC_TIMEOUT_MS as f64)?;
     freeze_native(ctx, &object)?;
     Ok(object)
+}
+
+struct SshConnectionBrand {
+    id: u32,
+}
+
+impl<'js> Trace<'js> for SshConnectionBrand {
+    fn trace<'a>(&self, _tracer: Tracer<'a, 'js>) {}
+}
+
+unsafe impl<'js> JsLifetime<'js> for SshConnectionBrand {
+    type Changed<'to> = SshConnectionBrand;
+}
+
+impl<'js> JsClass<'js> for SshConnectionBrand {
+    const NAME: &'static str = "SshConnection";
+    type Mutable = Readable;
+
+    fn constructor(_ctx: &Ctx<'js>) -> Result<Option<Constructor<'js>>> {
+        Ok(None)
+    }
+}
+
+struct SftpBrand<'js>(Object<'js>);
+
+impl<'js> Trace<'js> for SftpBrand<'js> {
+    fn trace<'a>(&self, tracer: Tracer<'a, 'js>) {
+        self.0.trace(tracer);
+    }
+}
+
+unsafe impl<'js> JsLifetime<'js> for SftpBrand<'js> {
+    type Changed<'to> = SftpBrand<'to>;
+}
+
+impl<'js> JsClass<'js> for SftpBrand<'js> {
+    const NAME: &'static str = "SshSftp";
+    type Mutable = Readable;
+
+    fn constructor(_ctx: &Ctx<'js>) -> Result<Option<Constructor<'js>>> {
+        Ok(None)
+    }
+}
+
+/// Context-local `FinalizationRegistry` wiring for abandoned `SshConnection`
+/// handles when QuickJS exposes `FinalizationRegistry`.
+pub(super) struct SshGcRegistry {
+    registry: Persistent<Object<'static>>,
+    register: Persistent<Function<'static>>,
+    unregister: Persistent<Function<'static>>,
+    tokens: RefCell<BTreeMap<u32, Persistent<Object<'static>>>>,
+}
+
+pub(super) fn init_gc_registry<'js>(ctx: &Ctx<'js>) -> Result<Option<SshGcRegistry>> {
+    let fr_val: Value<'js> = ctx.globals().get("FinalizationRegistry")?;
+    let Ok(fr_ctor) = Function::from_value(fr_val) else {
+        return Ok(None);
+    };
+    let fr_proto: Object<'js> = fr_ctor.get("prototype")?;
+    let register_fn: Function<'js> = fr_proto.get("register")?;
+    let unregister_fn: Function<'js> = fr_proto.get("unregister")?;
+    let cleanup_fn = Function::new(ctx.clone(), |ctx: Ctx<'js>, id: u32| -> Result<()> {
+        if let Some(state) = ctx.userdata::<super::vael::VaelState>() {
+            if let Some(ref gc) = state.ssh_gc {
+                gc.tokens.borrow_mut().remove(&id);
+            }
+            state.ssh_state.borrow_mut().close(id);
+        }
+        Ok(())
+    })?;
+    let make_registry: Function<'js> = ctx.eval("(Ctor, cb) => new Ctor(cb)")?;
+    let registry_obj: Object<'js> = make_registry.call((fr_ctor, cleanup_fn))?;
+    Ok(Some(SshGcRegistry {
+        registry: Persistent::save(ctx, registry_obj),
+        register: Persistent::save(ctx, register_fn),
+        unregister: Persistent::save(ctx, unregister_fn),
+        tokens: RefCell::new(BTreeMap::new()),
+    }))
+}
+
+fn register_gc<'js>(ctx: &Ctx<'js>, conn: &Object<'js>, id: u32) -> Result<()> {
+    let Some(state) = ctx.userdata::<super::vael::VaelState>() else {
+        return Ok(());
+    };
+    let Some(ref gc) = state.ssh_gc else {
+        return Ok(());
+    };
+    let token = Object::new(ctx.clone())?;
+    set_null_proto(ctx, &token)?;
+    let registry = gc.registry.clone().restore(ctx)?;
+    let register = gc.register.clone().restore(ctx)?;
+    register.call::<_, Value<'js>>((This(registry), conn.clone(), id, token.clone()))?;
+    gc.tokens
+        .borrow_mut()
+        .insert(id, Persistent::save(ctx, token));
+    Ok(())
+}
+
+fn unregister_gc(ctx: &Ctx<'_>, id: u32) {
+    let Some(state) = ctx.userdata::<super::vael::VaelState>() else {
+        return;
+    };
+    let Some(ref gc) = state.ssh_gc else {
+        return;
+    };
+    let Some(token) = gc.tokens.borrow_mut().remove(&id) else {
+        return;
+    };
+    if let (Ok(registry), Ok(unregister), Ok(token_obj)) = (
+        gc.registry.clone().restore(ctx),
+        gc.unregister.clone().restore(ctx),
+        token.restore(ctx),
+    ) {
+        let _ = unregister.call::<_, Value<'_>>((This(registry), token_obj));
+    }
+}
+
+fn close_and_unregister_ssh(ctx: &Ctx<'_>, id: u32) -> Result<()> {
+    {
+        let state = ctx
+            .userdata::<super::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        state.ssh_state.borrow_mut().close(id);
+    }
+    unregister_gc(ctx, id);
+    Ok(())
+}
+
+struct SshSlotGuard<'a, 'js> {
+    ctx: &'a Ctx<'js>,
+    id: Option<u32>,
+}
+
+impl Drop for SshSlotGuard<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            let _ = close_and_unregister_ssh(self.ctx, id);
+        }
+    }
+}
+
+fn symbol_dispose<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
+    let symbol_obj: Object<'js> = ctx.globals().get("Symbol")?;
+    let dispose: Value<'js> = symbol_obj.get("dispose")?;
+    if dispose.is_symbol() {
+        return Ok(dispose);
+    }
+    let for_fn: Function<'js> = symbol_obj.get("for")?;
+    for_fn.call(("Symbol.dispose",))
+}
+
+/// Creates the frozen `SshConnection` prototype carrying `[Symbol.dispose]`.
+pub(super) fn connection_proto<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    let proto = Object::new(ctx.clone())?;
+    let dispose_sym = symbol_dispose(ctx)?;
+    let dispose_fn = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, this: This<Value<'js>>| -> Result<()> {
+            let cls = this
+                .0
+                .as_object()
+                .and_then(Class::<SshConnectionBrand>::from_object)
+                .ok_or_else(|| Exception::throw_type(&ctx, "SshConnection expected"))?;
+            let id = cls.borrow().id;
+            close_and_unregister_ssh(&ctx, id)
+        },
+    )?
+    .with_length(0)?;
+    let atom = rquickjs::Atom::from_value(ctx.clone(), &dispose_sym)?;
+    proto.prop(atom, Property::from(dispose_fn))?;
+    freeze_native(ctx, &proto)?;
+    Ok(proto)
 }
 
 fn throw_ssh_error(ctx: &Ctx<'_>, error: SshError) -> rquickjs::Error {
@@ -391,14 +568,14 @@ fn parse_connect_options<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Conn
     if value.is_undefined() {
         return Err(Exception::throw_type(
             ctx,
-            "connect takes one options object",
+            "connectSync takes one options object",
         ));
     }
     let mut fields = RawConnectFields::default();
     parse_options(
         ctx,
         Some(value),
-        "connect takes one options object",
+        "connectSync takes one options object",
         |ctx, key, val| {
             match key {
                 "host" => fields.host = Some(val.clone()),
@@ -528,11 +705,11 @@ fn parse_connect_options<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Conn
         .with_sftp_timeout(sftp_timeout))
 }
 
-fn connect<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+fn connect_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
     if args.0.len() != 1 {
         return Err(Exception::throw_type(
             &ctx,
-            "connect takes exactly one argument",
+            "connectSync takes exactly one argument",
         ));
     }
     let options = parse_connect_options(&ctx, &args.0[0])?;
@@ -575,28 +752,29 @@ where
     define_prop(sftp, name, func)
 }
 
-fn build_sftp_object<'js>(ctx: &Ctx<'js>, id: u32) -> Result<Object<'js>> {
-    let sftp = Object::new(ctx.clone())?;
+fn build_sftp_object<'js>(ctx: &Ctx<'js>, id: u32, conn: &Object<'js>) -> Result<Object<'js>> {
+    let sftp_cls = Class::instance(ctx.clone(), SftpBrand(conn.clone()))?;
+    let sftp = (*sftp_cls).clone();
     set_null_proto(ctx, &sftp)?;
-    define_sftp_method(ctx, &sftp, "stat", 1, move |ctx: Ctx<'js>, args| {
+    define_sftp_method(ctx, &sftp, "statSync", 1, move |ctx: Ctx<'js>, args| {
         sftp_stat(&ctx, id, args)
     })?;
-    define_sftp_method(ctx, &sftp, "readDir", 1, move |ctx: Ctx<'js>, args| {
+    define_sftp_method(ctx, &sftp, "readDirSync", 1, move |ctx: Ctx<'js>, args| {
         sftp_read_dir(&ctx, id, args)
     })?;
-    define_sftp_method(ctx, &sftp, "mkdir", 1, move |ctx: Ctx<'js>, args| {
+    define_sftp_method(ctx, &sftp, "mkdirSync", 1, move |ctx: Ctx<'js>, args| {
         sftp_mkdir(&ctx, id, args)
     })?;
-    define_sftp_method(ctx, &sftp, "remove", 1, move |ctx: Ctx<'js>, args| {
+    define_sftp_method(ctx, &sftp, "removeSync", 1, move |ctx: Ctx<'js>, args| {
         sftp_remove(&ctx, id, args)
     })?;
-    define_sftp_method(ctx, &sftp, "rmdir", 1, move |ctx: Ctx<'js>, args| {
+    define_sftp_method(ctx, &sftp, "rmdirSync", 1, move |ctx: Ctx<'js>, args| {
         sftp_rmdir(&ctx, id, args)
     })?;
-    define_sftp_method(ctx, &sftp, "upload", 2, move |ctx: Ctx<'js>, args| {
+    define_sftp_method(ctx, &sftp, "uploadSync", 2, move |ctx: Ctx<'js>, args| {
         sftp_upload(&ctx, id, args)
     })?;
-    define_sftp_method(ctx, &sftp, "download", 2, move |ctx: Ctx<'js>, args| {
+    define_sftp_method(ctx, &sftp, "downloadSync", 2, move |ctx: Ctx<'js>, args| {
         sftp_download(&ctx, id, args)
     })?;
     freeze_native(ctx, &sftp)?;
@@ -604,27 +782,67 @@ fn build_sftp_object<'js>(ctx: &Ctx<'js>, id: u32) -> Result<Object<'js>> {
 }
 
 fn build_connection_object<'js>(ctx: &Ctx<'js>, id: u32) -> Result<Object<'js>> {
-    let conn = Object::new(ctx.clone())?;
+    let mut slot_guard = SshSlotGuard { ctx, id: Some(id) };
+    let proto = {
+        let state = ctx
+            .userdata::<super::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        state
+            .ssh_conn_proto
+            .as_ref()
+            .ok_or(rquickjs::Error::Unknown)?
+            .clone()
+            .restore(ctx)?
+    };
+    let conn = Class::instance_proto(SshConnectionBrand { id }, proto)?;
     let exec_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
         exec_connection(&ctx, id, args)
     })?
-    .with_name("exec")?
+    .with_name("execSync")?
     .with_length(1)?;
     let close_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
         close_connection(&ctx, id, args)
     })?
-    .with_name("close")?
+    .with_name("closeSync")?
     .with_length(0)?;
-    let sftp_obj = build_sftp_object(ctx, id)?;
-    conn.prop("exec", Property::from(exec_fn).writable().configurable())?;
-    conn.prop("close", Property::from(close_fn).writable().configurable())?;
+    let sftp_obj = build_sftp_object(ctx, id, &conn)?;
+    conn.prop(
+        "execSync",
+        Property::from(exec_fn).writable().configurable(),
+    )?;
+    conn.prop(
+        "closeSync",
+        Property::from(close_fn).writable().configurable(),
+    )?;
     conn.prop(
         "closed",
         Accessor::from(move |ctx: Ctx<'js>| is_connection_closed(&ctx, id)).configurable(),
     )?;
     conn.prop("sftp", Property::from(sftp_obj).writable().configurable())?;
     freeze_native(ctx, &conn)?;
-    Ok(conn)
+    register_gc(ctx, &conn, id)?;
+    slot_guard.id = None;
+    Ok((*conn).clone())
+}
+
+fn with_ssh_state<R>(
+    ctx: &Ctx<'_>,
+    id: u32,
+    op: impl FnOnce(&mut vaeljs_ssh_core::SshState) -> std::result::Result<R, SshError>,
+) -> Result<R> {
+    let (res, closed) = {
+        let state = ctx
+            .userdata::<super::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let mut ssh_state = state.ssh_state.borrow_mut();
+        let res = op(&mut ssh_state);
+        let closed = !ssh_state.is_open(id);
+        (res, closed)
+    };
+    if closed {
+        unregister_gc(ctx, id);
+    }
+    res.map_err(|e| throw_ssh_error(ctx, e))
 }
 
 fn ensure_connection_open(ctx: &Ctx<'_>, id: u32) -> Result<()> {
@@ -702,21 +920,13 @@ fn sftp_stat<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<Obj
     if args.0.len() != 1 {
         return Err(Exception::throw_type(
             ctx,
-            "sftp.stat takes exactly one argument",
+            "sftp.statSync takes exactly one argument",
         ));
     }
     require_string_arg(ctx, &args.0[0], "remotePath must be a string")?;
     ensure_connection_open(ctx, id)?;
     let remote_path = copy_remote_path(ctx, &args.0[0])?;
-    let stat = {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let mut ssh_state = state.ssh_state.borrow_mut();
-        ssh_state
-            .sftp_stat(id, &remote_path)
-            .map_err(|e| throw_ssh_error(ctx, e))?
-    };
+    let stat = with_ssh_state(ctx, id, |s| s.sftp_stat(id, &remote_path))?;
     sftp_stat_to_js(ctx, stat)
 }
 
@@ -724,7 +934,7 @@ fn sftp_read_dir<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result
     if args.0.is_empty() || args.0.len() > 2 {
         return Err(Exception::throw_type(
             ctx,
-            "sftp.readDir takes one or two arguments",
+            "sftp.readDirSync takes one or two arguments",
         ));
     }
     require_string_arg(ctx, &args.0[0], "remotePath must be a string")?;
@@ -732,7 +942,7 @@ fn sftp_read_dir<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result
     parse_options(
         ctx,
         args.0.get(1),
-        "sftp.readDir options must be a plain object",
+        "sftp.readDirSync options must be a plain object",
         |ctx, key, val| {
             match key {
                 "maxEntries" => max_entries_val = Some(val.clone()),
@@ -759,15 +969,7 @@ fn sftp_read_dir<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result
     };
     ensure_connection_open(ctx, id)?;
     let remote_path = copy_remote_path(ctx, &args.0[0])?;
-    let entries = {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let mut ssh_state = state.ssh_state.borrow_mut();
-        ssh_state
-            .sftp_read_dir(id, &remote_path, max_entries)
-            .map_err(|e| throw_ssh_error(ctx, e))?
-    };
+    let entries = with_ssh_state(ctx, id, |s| s.sftp_read_dir(id, &remote_path, max_entries))?;
     sftp_dir_entries_to_js(ctx, entries)
 }
 
@@ -775,7 +977,7 @@ fn sftp_mkdir<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<()
     if args.0.is_empty() || args.0.len() > 2 {
         return Err(Exception::throw_type(
             ctx,
-            "sftp.mkdir takes one or two arguments",
+            "sftp.mkdirSync takes one or two arguments",
         ));
     }
     require_string_arg(ctx, &args.0[0], "remotePath must be a string")?;
@@ -783,7 +985,7 @@ fn sftp_mkdir<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<()
     parse_options(
         ctx,
         args.0.get(1),
-        "sftp.mkdir options must be a plain object",
+        "sftp.mkdirSync options must be a plain object",
         |ctx, key, val| {
             match key {
                 "mode" => mode_val = Some(val.clone()),
@@ -800,58 +1002,40 @@ fn sftp_mkdir<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<()
     let mode = optional_mode(ctx, mode_val.as_ref())?;
     ensure_connection_open(ctx, id)?;
     let remote_path = copy_remote_path(ctx, &args.0[0])?;
-    let state = ctx
-        .userdata::<super::vael::VaelState>()
-        .ok_or(rquickjs::Error::Unknown)?;
-    let mut ssh_state = state.ssh_state.borrow_mut();
-    ssh_state
-        .sftp_mkdir(id, &remote_path, mode)
-        .map_err(|e| throw_ssh_error(ctx, e))
+    with_ssh_state(ctx, id, |s| s.sftp_mkdir(id, &remote_path, mode))
 }
 
 fn sftp_remove<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<()> {
     if args.0.len() != 1 {
         return Err(Exception::throw_type(
             ctx,
-            "sftp.remove takes exactly one argument",
+            "sftp.removeSync takes exactly one argument",
         ));
     }
     require_string_arg(ctx, &args.0[0], "remotePath must be a string")?;
     ensure_connection_open(ctx, id)?;
     let remote_path = copy_remote_path(ctx, &args.0[0])?;
-    let state = ctx
-        .userdata::<super::vael::VaelState>()
-        .ok_or(rquickjs::Error::Unknown)?;
-    let mut ssh_state = state.ssh_state.borrow_mut();
-    ssh_state
-        .sftp_remove(id, &remote_path)
-        .map_err(|e| throw_ssh_error(ctx, e))
+    with_ssh_state(ctx, id, |s| s.sftp_remove(id, &remote_path))
 }
 
 fn sftp_rmdir<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<()> {
     if args.0.len() != 1 {
         return Err(Exception::throw_type(
             ctx,
-            "sftp.rmdir takes exactly one argument",
+            "sftp.rmdirSync takes exactly one argument",
         ));
     }
     require_string_arg(ctx, &args.0[0], "remotePath must be a string")?;
     ensure_connection_open(ctx, id)?;
     let remote_path = copy_remote_path(ctx, &args.0[0])?;
-    let state = ctx
-        .userdata::<super::vael::VaelState>()
-        .ok_or(rquickjs::Error::Unknown)?;
-    let mut ssh_state = state.ssh_state.borrow_mut();
-    ssh_state
-        .sftp_rmdir(id, &remote_path)
-        .map_err(|e| throw_ssh_error(ctx, e))
+    with_ssh_state(ctx, id, |s| s.sftp_rmdir(id, &remote_path))
 }
 
 fn sftp_upload<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<Object<'js>> {
     if args.0.len() < 2 || args.0.len() > 3 {
         return Err(Exception::throw_type(
             ctx,
-            "sftp.upload takes two or three arguments",
+            "sftp.uploadSync takes two or three arguments",
         ));
     }
     require_string_arg(ctx, &args.0[0], "localPath must be a string")?;
@@ -863,7 +1047,7 @@ fn sftp_upload<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<O
     parse_options(
         ctx,
         args.0.get(2),
-        "sftp.upload options must be a plain object",
+        "sftp.uploadSync options must be a plain object",
         |ctx, key, val| {
             match key {
                 "maxBytes" => max_bytes_val = Some(val.clone()),
@@ -906,15 +1090,9 @@ fn sftp_upload<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<O
     ensure_connection_open(ctx, id)?;
     let local_path = copy_local_path(ctx, &args.0[0])?;
     let remote_path = copy_remote_path(ctx, &args.0[1])?;
-    let result = {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let mut ssh_state = state.ssh_state.borrow_mut();
-        ssh_state
-            .sftp_upload(id, Path::new(&local_path), &remote_path, &transfer_opts)
-            .map_err(|e| throw_ssh_error(ctx, e))?
-    };
+    let result = with_ssh_state(ctx, id, |s| {
+        s.sftp_upload(id, Path::new(&local_path), &remote_path, &transfer_opts)
+    })?;
     sftp_transfer_result_to_js(ctx, result)
 }
 
@@ -922,7 +1100,7 @@ fn sftp_download<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result
     if args.0.len() < 2 || args.0.len() > 3 {
         return Err(Exception::throw_type(
             ctx,
-            "sftp.download takes two or three arguments",
+            "sftp.downloadSync takes two or three arguments",
         ));
     }
     require_string_arg(ctx, &args.0[0], "remotePath must be a string")?;
@@ -932,7 +1110,7 @@ fn sftp_download<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result
     parse_options(
         ctx,
         args.0.get(2),
-        "sftp.download options must be a plain object",
+        "sftp.downloadSync options must be a plain object",
         |ctx, key, val| {
             match key {
                 "maxBytes" => max_bytes_val = Some(val.clone()),
@@ -967,15 +1145,9 @@ fn sftp_download<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result
     ensure_connection_open(ctx, id)?;
     let remote_path = copy_remote_path(ctx, &args.0[0])?;
     let local_path = copy_local_path(ctx, &args.0[1])?;
-    let result = {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let mut ssh_state = state.ssh_state.borrow_mut();
-        ssh_state
-            .sftp_download(id, &remote_path, Path::new(&local_path), &transfer_opts)
-            .map_err(|e| throw_ssh_error(ctx, e))?
-    };
+    let result = with_ssh_state(ctx, id, |s| {
+        s.sftp_download(id, &remote_path, Path::new(&local_path), &transfer_opts)
+    })?;
     sftp_transfer_result_to_js(ctx, result)
 }
 
@@ -1001,27 +1173,17 @@ fn exec_connection<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Resu
     if args.0.len() != 1 {
         return Err(Exception::throw_type(
             ctx,
-            "exec takes exactly one argument",
+            "execSync takes exactly one argument",
         ));
     }
     ensure_connection_open(ctx, id)?;
     let command = read_command(ctx, &args.0[0])?;
-    let output = {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let mut ssh_state = state.ssh_state.borrow_mut();
-        ssh_state
-            .exec(id, &command)
-            .map_err(|e| throw_ssh_error(ctx, e))?
-    };
+    let output = with_ssh_state(ctx, id, |s| s.exec(id, &command))?;
 
     let stdout = match TypedArray::<u8>::new(ctx.clone(), output.stdout) {
         Ok(array) => array,
         Err(err) => {
-            if let Some(state) = ctx.userdata::<super::vael::VaelState>() {
-                state.ssh_state.borrow_mut().close(id);
-            }
+            let _ = close_and_unregister_ssh(ctx, id);
             return Err(err);
         }
     };
@@ -1045,20 +1207,21 @@ fn exec_connection<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Resu
 
 fn close_connection<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<()> {
     if !args.0.is_empty() {
-        return Err(Exception::throw_type(ctx, "close takes no arguments"));
+        return Err(Exception::throw_type(ctx, "closeSync takes no arguments"));
     }
-    let state = ctx
-        .userdata::<super::vael::VaelState>()
-        .ok_or(rquickjs::Error::Unknown)?;
-    state.ssh_state.borrow_mut().close(id);
-    Ok(())
+    close_and_unregister_ssh(ctx, id)
 }
 
 fn is_connection_closed(ctx: &Ctx<'_>, id: u32) -> Result<bool> {
-    let state = ctx
-        .userdata::<super::vael::VaelState>()
-        .ok_or(rquickjs::Error::Unknown)?;
-    let is_open = state.ssh_state.borrow().is_open(id);
+    let is_open = {
+        let state = ctx
+            .userdata::<super::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        state.ssh_state.borrow().is_open(id)
+    };
+    if !is_open {
+        unregister_gc(ctx, id);
+    }
     Ok(!is_open)
 }
 
@@ -1067,7 +1230,7 @@ pub(super) struct SshModule;
 
 impl ModuleDef for SshModule {
     fn declare(declarations: &rquickjs::module::Declarations<'_>) -> Result<()> {
-        for name in vaeljs_ssh_core::EXPORTS {
+        for name in vaeljs_ssh_core::LITE_EXPORTS {
             declarations.declare(*name)?;
         }
         Ok(())
@@ -1081,7 +1244,7 @@ impl ModuleDef for SshModule {
             return Err(rquickjs::Error::Unknown);
         };
         let object = ssh.clone().restore(ctx)?;
-        for name in vaeljs_ssh_core::EXPORTS {
+        for name in vaeljs_ssh_core::LITE_EXPORTS {
             let value: Value<'js> = object.get(*name)?;
             exports.export(*name, value)?;
         }

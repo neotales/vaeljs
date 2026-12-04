@@ -226,6 +226,7 @@ const VAEL_PATH_DTS: &str = include_str!("../types/vael/path.d.ts");
 const VAEL_REDIS_DTS: &str = include_str!("../types/vael/redis.d.ts");
 const VAEL_SLICES_DTS: &str = include_str!("../types/vael/slices.d.ts");
 const VAEL_SSH_DTS: &str = include_str!("../types/vael/ssh.d.ts");
+const VAEL_SSH_LITE_DTS: &str = include_str!("../types/vael/ssh.lite.d.ts");
 const VAEL_STDIO_DTS: &str = include_str!("../types/vael/stdio.d.ts");
 const VAEL_STRINGS_DTS: &str = include_str!("../types/vael/strings.d.ts");
 const VAEL_TEMPLATE_DTS: &str = include_str!("../types/vael/template.d.ts");
@@ -782,7 +783,7 @@ const LITE_FILES: &[DtsFile] = &[
     DtsFile {
         path: "vael/ssh.d.ts",
         specifier: Some("vael:ssh"),
-        content: VAEL_SSH_DTS,
+        content: VAEL_SSH_LITE_DTS,
     },
     DtsFile {
         path: "vael/strings.d.ts",
@@ -1534,6 +1535,19 @@ const SSH_EXPORTS: ModuleExports = ModuleExports {
         "DEFAULT_CONNECT_TIMEOUT_MS",
         "DEFAULT_EXEC_TIMEOUT_MS",
         "connect",
+        "connectSync",
+    ],
+    has_default: false,
+};
+
+const SSH_LITE_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:ssh",
+    exports: &[
+        "MAX_COMMAND_BYTES",
+        "MAX_OUTPUT_BYTES",
+        "DEFAULT_CONNECT_TIMEOUT_MS",
+        "DEFAULT_EXEC_TIMEOUT_MS",
+        "connectSync",
     ],
     has_default: false,
 };
@@ -2581,7 +2595,7 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     OS_DIRS_EXPORTS,
     PATH_EXPORTS,
     SLICES_EXPORTS,
-    SSH_EXPORTS,
+    SSH_LITE_EXPORTS,
     STRINGS_EXPORTS,
     TEMPLATE_EXPORTS,
     TEST_EXPORTS,

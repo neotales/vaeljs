@@ -45,6 +45,8 @@ pub enum SshErrorCode {
     Limit,
     /// The connection is closed or already unusable.
     Closed,
+    /// Another operation is already in flight on this connection.
+    Busy,
     /// The protected transport reported an I/O failure.
     Io,
     /// An SFTP protocol or remote filesystem operation failed.
@@ -72,6 +74,7 @@ impl SshErrorCode {
             Self::Session => "VAEL_SSH_SESSION",
             Self::Limit => "VAEL_SSH_LIMIT",
             Self::Closed => "VAEL_SSH_CLOSED",
+            Self::Busy => "VAEL_SSH_BUSY",
             Self::Io => "VAEL_SSH_IO",
             Self::Sftp => "VAEL_SSH_SFTP",
             Self::Internal => "VAEL_SSH_INTERNAL",
@@ -98,6 +101,7 @@ impl SshErrorCode {
             Self::Session => "the SSH session failed",
             Self::Limit => "SSH data exceeds a documented size limit",
             Self::Closed => "the SSH connection is closed",
+            Self::Busy => "the SSH connection already has an operation in flight",
             Self::Io => "the SSH transport failed",
             Self::Sftp => "the SFTP operation failed",
             Self::Internal => "the SSH module encountered an internal error",
@@ -188,6 +192,9 @@ pub enum SshError {
     /// The connection is closed or already unusable.
     #[error("the SSH connection is closed")]
     Closed,
+    /// Another operation is already in flight on this connection.
+    #[error("the SSH connection already has an operation in flight")]
+    Busy,
     /// The protected transport reported an I/O failure.
     #[error("the SSH transport failed{}", OptSource(.source))]
     Io {
@@ -225,6 +232,7 @@ impl SshError {
             Self::Session => SshErrorCode::Session,
             Self::Limit { .. } => SshErrorCode::Limit,
             Self::Closed => SshErrorCode::Closed,
+            Self::Busy => SshErrorCode::Busy,
             Self::Io { .. } => SshErrorCode::Io,
             Self::Sftp { .. } => SshErrorCode::Sftp,
             Self::Internal => SshErrorCode::Internal,
@@ -241,6 +249,12 @@ impl SshError {
     #[must_use]
     pub const fn internal() -> Self {
         Self::Internal
+    }
+
+    /// Constructs a [`SshErrorCode::Busy`] error.
+    #[must_use]
+    pub const fn busy() -> Self {
+        Self::Busy
     }
 
     /// Constructs a [`SshErrorCode::Limit`] error with a fixed reason string.

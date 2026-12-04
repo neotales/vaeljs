@@ -22,10 +22,11 @@
 // for binary age v1 X25519 encryption; `stdio` calls four
 // private host ops that copy or encode bytes, copy a byte range out of a private
 // snapshot, and write to the current process's standard output and standard
-// error. `ssh` calls ten private host ops that dial one host, verify an
+// error. `ssh` calls twenty-one private host ops that dial one host, verify an
 // explicit host-key pin or known-hosts document, authenticate (via password,
 // in-memory private key, or explicit Unix/Windows SSH agent opt-in), run one
-// command at a time, and perform bounded synchronous SFTP operations. None of
+// command at a time, and perform bounded async-first (on a dedicated bounded
+// SSH blocking pool) and synchronous command execution and SFTP operations. None of
 // them is a permission or sandbox and none is gated on a secure context or TLS.
 // `stdio` adds no filesystem, process, environment, or stdin capability. `ssh`
 // adds outbound TCP, SSH command execution, and SFTP file transfer; explicit
@@ -208,18 +209,51 @@
     // The ssh host ops are captured here for the same reason: replacing
     // `Deno.core.ops` later does not change what the module calls. They dial
     // one host, verify an explicit host-key pin or known-hosts document,
-    // authenticate, and run commands or SFTP operations synchronously.
+    // authenticate, and run async-first and synchronous commands or SFTP operations.
     const sshOps = Deno.core.ops;
     const opSshConnect = sshOps.op_vael_ssh_connect;
+    const opSshConnectSync = sshOps.op_vael_ssh_connect_sync;
     const opSshExec = sshOps.op_vael_ssh_exec;
+    const opSshExecSync = sshOps.op_vael_ssh_exec_sync;
     const opSshClose = sshOps.op_vael_ssh_close;
+    const opSshCloseSync = sshOps.op_vael_ssh_close_sync;
+    const opSshIsClosed = sshOps.op_vael_ssh_is_closed;
     const opSshSftpStat = sshOps.op_vael_ssh_sftp_stat;
+    const opSshSftpStatSync = sshOps.op_vael_ssh_sftp_stat_sync;
     const opSshSftpReadDir = sshOps.op_vael_ssh_sftp_read_dir;
+    const opSshSftpReadDirSync = sshOps.op_vael_ssh_sftp_read_dir_sync;
     const opSshSftpMkdir = sshOps.op_vael_ssh_sftp_mkdir;
+    const opSshSftpMkdirSync = sshOps.op_vael_ssh_sftp_mkdir_sync;
     const opSshSftpRemove = sshOps.op_vael_ssh_sftp_remove;
+    const opSshSftpRemoveSync = sshOps.op_vael_ssh_sftp_remove_sync;
     const opSshSftpRmdir = sshOps.op_vael_ssh_sftp_rmdir;
+    const opSshSftpRmdirSync = sshOps.op_vael_ssh_sftp_rmdir_sync;
     const opSshSftpUpload = sshOps.op_vael_ssh_sftp_upload;
+    const opSshSftpUploadSync = sshOps.op_vael_ssh_sftp_upload_sync;
     const opSshSftpDownload = sshOps.op_vael_ssh_sftp_download;
+    const opSshSftpDownloadSync = sshOps.op_vael_ssh_sftp_download_sync;
+    const sshDisposeSymbol =
+        typeof Symbol.dispose === "symbol" ? Symbol.dispose : null;
+    const sshAsyncDisposeSymbol =
+        typeof Symbol.asyncDispose === "symbol" ? Symbol.asyncDispose : null;
+    const sshFinalizationRegister =
+        typeof FinalizationRegistry === "function"
+            ? Function.prototype.call.bind(FinalizationRegistry.prototype.register)
+            : null;
+    const sshFinalizationUnregister =
+        typeof FinalizationRegistry === "function"
+            ? Function.prototype.call.bind(FinalizationRegistry.prototype.unregister)
+            : null;
+    const sshConnectionRegistry =
+        typeof FinalizationRegistry === "function"
+            ? new FinalizationRegistry((id) => {
+                  try {
+                      opSshCloseSync(id);
+                  } catch {
+                      // Ignore errors if the runtime or resource table is already tearing down.
+                  }
+              })
+            : null;
 
     // The uuid host ops are captured here for the same reason: replacing
     // `Deno.core.ops` later does not change what the module calls. They draw
@@ -2059,7 +2093,7 @@
         realpath: fsRealpath,
     });
 
-    // The ssh module provides synchronous command execution and SFTP. Host
+    // The ssh module provides async-first and synchronous command execution and SFTP. Host
     // trust is mandatory and fail-closed: exactly one of `hostKey` or
     // `knownHosts` is required, and there is no unknown-host mode. The limits
     // below must match the constants in `vaeljs-core/src/ssh.rs`; the boundary
@@ -2111,89 +2145,187 @@
     }
 
     /**
-     * One synchronous, authenticated SSH connection.
+     * An authenticated SSH connection supporting async-first and synchronous
+     * command execution and SFTP.
      *
-     * Returned by `connect`, not constructible by user code. `exec` runs one
-     * command and returns `{ stdout, status }`; stderr is discarded. `sftp`
-     * exposes synchronous SFTP operations sharing this connection handle. Both
-     * block the isolate. `close` is idempotent and closes the socket by
-     * dropping the native connection; it does not send a graceful SSH
-     * disconnect. A fatal `exec` or SFTP failure also closes the connection.
+     * Returned by `connect()` or `connectSync()`, not constructible by user
+     * code. Operations serialize per connection (`VAEL_SSH_BUSY` if another
+     * operation is already in flight). `close()` / `closeSync()` and `[Symbol.asyncDispose]`
+     * / `[Symbol.dispose]` abort any in-flight operation immediately by
+     * shutting down the underlying TCP socket without sending a graceful SSH
+     * disconnect.
      */
     class SshConnection {
         #id;
         #closed = false;
+        #gcToken = null;
         #sftp;
+
+        static {
+            if (sshDisposeSymbol !== null) {
+                defineProperty(this.prototype, sshDisposeSymbol, {
+                    __proto__: null,
+                    value: function () {
+                        if (
+                            (typeof this !== "object" && typeof this !== "function") ||
+                            this === null ||
+                            !(#id in this)
+                        ) {
+                            throw new makeTypeError("SshConnection expected");
+                        }
+                        this.#closeSync();
+                    },
+                    enumerable: false,
+                    writable: false,
+                    configurable: false,
+                });
+            }
+            if (sshAsyncDisposeSymbol !== null) {
+                defineProperty(this.prototype, sshAsyncDisposeSymbol, {
+                    __proto__: null,
+                    value: async function () {
+                        if (
+                            (typeof this !== "object" && typeof this !== "function") ||
+                            this === null ||
+                            !(#id in this)
+                        ) {
+                            throw new makeTypeError("SshConnection expected");
+                        }
+                        await this.#close();
+                    },
+                    enumerable: false,
+                    writable: false,
+                    configurable: false,
+                });
+            }
+        }
 
         constructor(token, id) {
             if (token !== sshConnectionToken) {
                 throw new makeTypeError(
-                    "SSH connections cannot be constructed directly; use connect()",
+                    "SSH connections cannot be constructed directly; use connect() or connectSync()",
                 );
             }
             this.#id = id;
+            if (sshConnectionRegistry !== null) {
+                this.#gcToken = { __proto__: null };
+                sshFinalizationRegister(sshConnectionRegistry, this, id, this.#gcToken);
+            }
             const conn = this;
             this.#sftp = freeze({
                 __proto__: null,
-                stat(remotePath) {
+                async stat(remotePath) {
                     if (arguments.length !== 1) {
                         throw new makeTypeError("sftp.stat takes exactly one argument");
                     }
-                    return conn.#finishSftp(opSshSftpStat(conn.#id, remotePath));
+                    return conn.#finishSftp(await opSshSftpStat(conn.#id, remotePath));
                 },
-                readDir(remotePath, options = undefined) {
+                statSync(remotePath) {
+                    if (arguments.length !== 1) {
+                        throw new makeTypeError("sftp.statSync takes exactly one argument");
+                    }
+                    return conn.#finishSftp(opSshSftpStatSync(conn.#id, remotePath));
+                },
+                async readDir(remotePath, options = undefined) {
                     if (arguments.length < 1 || arguments.length > 2) {
                         throw new makeTypeError("sftp.readDir takes one or two arguments");
                     }
-                    return conn.#finishSftp(opSshSftpReadDir(conn.#id, remotePath, options));
+                    return conn.#finishSftp(await opSshSftpReadDir(conn.#id, remotePath, options));
                 },
-                mkdir(remotePath, options = undefined) {
+                readDirSync(remotePath, options = undefined) {
+                    if (arguments.length < 1 || arguments.length > 2) {
+                        throw new makeTypeError("sftp.readDirSync takes one or two arguments");
+                    }
+                    return conn.#finishSftp(opSshSftpReadDirSync(conn.#id, remotePath, options));
+                },
+                async mkdir(remotePath, options = undefined) {
                     if (arguments.length < 1 || arguments.length > 2) {
                         throw new makeTypeError("sftp.mkdir takes one or two arguments");
                     }
-                    conn.#finishSftp(opSshSftpMkdir(conn.#id, remotePath, options));
+                    conn.#finishSftp(await opSshSftpMkdir(conn.#id, remotePath, options));
                 },
-                remove(remotePath) {
+                mkdirSync(remotePath, options = undefined) {
+                    if (arguments.length < 1 || arguments.length > 2) {
+                        throw new makeTypeError("sftp.mkdirSync takes one or two arguments");
+                    }
+                    conn.#finishSftp(opSshSftpMkdirSync(conn.#id, remotePath, options));
+                },
+                async remove(remotePath) {
                     if (arguments.length !== 1) {
                         throw new makeTypeError("sftp.remove takes exactly one argument");
                     }
-                    conn.#finishSftp(opSshSftpRemove(conn.#id, remotePath));
+                    conn.#finishSftp(await opSshSftpRemove(conn.#id, remotePath));
                 },
-                rmdir(remotePath) {
+                removeSync(remotePath) {
+                    if (arguments.length !== 1) {
+                        throw new makeTypeError("sftp.removeSync takes exactly one argument");
+                    }
+                    conn.#finishSftp(opSshSftpRemoveSync(conn.#id, remotePath));
+                },
+                async rmdir(remotePath) {
                     if (arguments.length !== 1) {
                         throw new makeTypeError("sftp.rmdir takes exactly one argument");
                     }
-                    conn.#finishSftp(opSshSftpRmdir(conn.#id, remotePath));
+                    conn.#finishSftp(await opSshSftpRmdir(conn.#id, remotePath));
                 },
-                upload(localPath, remotePath, options = undefined) {
+                rmdirSync(remotePath) {
+                    if (arguments.length !== 1) {
+                        throw new makeTypeError("sftp.rmdirSync takes exactly one argument");
+                    }
+                    conn.#finishSftp(opSshSftpRmdirSync(conn.#id, remotePath));
+                },
+                async upload(localPath, remotePath, options = undefined) {
                     if (arguments.length < 2 || arguments.length > 3) {
                         throw new makeTypeError("sftp.upload takes two or three arguments");
                     }
                     return conn.#finishSftp(
-                        opSshSftpUpload(conn.#id, localPath, remotePath, options),
+                        await opSshSftpUpload(conn.#id, localPath, remotePath, options),
                     );
                 },
-                download(remotePath, localPath, options = undefined) {
+                uploadSync(localPath, remotePath, options = undefined) {
+                    if (arguments.length < 2 || arguments.length > 3) {
+                        throw new makeTypeError("sftp.uploadSync takes two or three arguments");
+                    }
+                    return conn.#finishSftp(
+                        opSshSftpUploadSync(conn.#id, localPath, remotePath, options),
+                    );
+                },
+                async download(remotePath, localPath, options = undefined) {
                     if (arguments.length < 2 || arguments.length > 3) {
                         throw new makeTypeError("sftp.download takes two or three arguments");
                     }
                     return conn.#finishSftp(
-                        opSshSftpDownload(conn.#id, remotePath, localPath, options),
+                        await opSshSftpDownload(conn.#id, remotePath, localPath, options),
+                    );
+                },
+                downloadSync(remotePath, localPath, options = undefined) {
+                    if (arguments.length < 2 || arguments.length > 3) {
+                        throw new makeTypeError("sftp.downloadSync takes two or three arguments");
+                    }
+                    return conn.#finishSftp(
+                        opSshSftpDownloadSync(conn.#id, remotePath, localPath, options),
                     );
                 },
             });
             freeze(this);
         }
 
-        #ensureOpen() {
-            if (this.#closed) {
-                throw sshError("VAEL_SSH_CLOSED", "the SSH connection is closed");
+        #markClosed() {
+            this.#closed = true;
+            if (sshConnectionRegistry !== null && this.#gcToken !== null) {
+                const token = this.#gcToken;
+                this.#gcToken = null;
+                try {
+                    sshFinalizationUnregister(sshConnectionRegistry, token);
+                } catch {
+                    // Ignore if already unregistered.
+                }
             }
         }
 
         #finishSftp(response) {
             if (!response.ok) {
-                if (response.closed === true) this.#closed = true;
+                if (response.closed === true) this.#markClosed();
                 throwSsh(response);
             }
             return response.value;
@@ -2201,7 +2333,12 @@
 
         /** Whether this connection can no longer run a command or SFTP operation. */
         get closed() {
-            return this.#closed;
+            if (this.#closed) return true;
+            if (opSshIsClosed(this.#id)) {
+                this.#markClosed();
+                return true;
+            }
+            return false;
         }
 
         /** Frozen null-prototype SFTP client namespace bound to this connection. */
@@ -2210,95 +2347,118 @@
         }
 
         /**
-         * Run one command and return its captured stdout and exit status.
-         *
-         * `command` is a string encoded as UTF-8 or a `Uint8Array` of exact
-         * bytes. The server's stderr is discarded. The command is bounded by
-         * MAX_COMMAND_BYTES and captured stdout by MAX_OUTPUT_BYTES. The call
-         * blocks until the exit status arrives and the session channel closes,
-         * or until the connection's `execTimeoutMs` expires.
+         * Asynchronously execute one command on the blocking pool and return
+         * its captured stdout and exit status.
          *
          * @param {string | Uint8Array} command
-         * @returns {{stdout: Uint8Array, status: number}}
-         * @throws {TypeError} when the argument count is not one or the value
-         * is neither a string nor a `Uint8Array`.
-         * @throws {Error} with `code` `VAEL_SSH_CLOSED`, `VAEL_SSH_LIMIT`,
-         * `VAEL_SSH_TIMEOUT`, `VAEL_SSH_IO`, `VAEL_SSH_SESSION`, or
-         * `VAEL_SSH_INTERNAL`. A failure after the connection is engaged
-         * (transport, session, timeout, or output over the limit) closes it.
-         * Argument validation, including a command over MAX_COMMAND_BYTES,
-         * throws `TypeError`, `RangeError`, or `VAEL_SSH_LIMIT` without
-         * closing the connection; inspect `closed` after catching.
+         * @returns {Promise<{stdout: Uint8Array, status: number}>}
          */
-        exec(command) {
+        async exec(command) {
             if (arguments.length !== 1) {
                 throw new makeTypeError("exec takes exactly one argument");
             }
-            this.#ensureOpen();
-            const response = opSshExec(this.#id, command);
+            const response = await opSshExec(this.#id, command);
             if (!response.ok) {
-                if (response.closed === true) this.#closed = true;
+                if (response.closed === true) this.#markClosed();
                 throwSsh(response);
             }
             return { stdout: response.stdout, status: response.status };
         }
 
         /**
-         * Close this connection. Idempotent.
+         * Synchronously execute one command and return its captured stdout and
+         * exit status.
          *
-         * Dropping the native connection closes its TCP socket; no SSH
-         * disconnect message is sent. Later `exec` and `sftp` calls throw
-         * `VAEL_SSH_CLOSED`.
-         *
-         * @throws {TypeError} when any argument is supplied.
+         * @param {string | Uint8Array} command
+         * @returns {{stdout: Uint8Array, status: number}}
          */
-        close() {
+        execSync(command) {
+            if (arguments.length !== 1) {
+                throw new makeTypeError("execSync takes exactly one argument");
+            }
+            const response = opSshExecSync(this.#id, command);
+            if (!response.ok) {
+                if (response.closed === true) this.#markClosed();
+                throwSsh(response);
+            }
+            return { stdout: response.stdout, status: response.status };
+        }
+
+        async #close() {
+            if (this.#closed) return;
+            this.#markClosed();
+            await opSshClose(this.#id);
+        }
+
+        #closeSync() {
+            if (this.#closed) return;
+            this.#markClosed();
+            opSshCloseSync(this.#id);
+        }
+
+        /**
+         * Close this connection asynchronously. Idempotent.
+         *
+         * Executes abortive socket shutdown immediately without awaiting any
+         * in-flight worker lock.
+         */
+        async close() {
             if (arguments.length !== 0) {
                 throw new makeTypeError("close takes no arguments");
             }
-            if (this.#closed) return;
-            this.#closed = true;
-            opSshClose(this.#id);
+            await this.#close();
+        }
+
+        /**
+         * Close this connection synchronously. Idempotent.
+         *
+         * Dropping/shutting down the native socket closes its TCP connection
+         * immediately without sending an SSH disconnect message.
+         */
+        closeSync() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("closeSync takes no arguments");
+            }
+            this.#closeSync();
         }
     }
 
+    freeze(SshConnection.prototype);
+    freeze(SshConnection);
+
     /**
-     * Dial, verify, authenticate, and return a synchronous SSH connection.
-     *
-     * Exactly one of `hostKey` (an SSH-format Ed25519 public-key blob as a
-     * `Uint8Array`) or `knownHosts` (the text of a known-hosts document) is
-     * required. There is no insecure default, no first-use acceptance, and no
-     * fallback to a file: a missing or mismatched host key refuses to connect.
-     *
-     * Exactly one of `password`, `privateKey`, or agent (`agent: true` or
-     * `agentSocket`) is required. `privateKey` is an in-memory `Uint8Array`
-     * containing unencrypted PKCS#8 DER, a PKCS#8 PEM block, a binary
-     * `openssh-key-v1` container, or an OpenSSH PEM block. A `passphrase` is
-     * accepted only with `privateKey`, is used only for OpenSSH containers, and
-     * is wiped by the SSH backend after parsing; supplying one with a PKCS#8
-     * key is refused. Encrypted PKCS#8 is not supported.
+     * Asynchronously dial, verify, authenticate, and return an SSH connection
+     * without blocking the V8 event loop.
      *
      * @param {object} options
-     * @param {string} options.host
-     * @param {number} [options.port=22]
-     * @param {string} options.username
-     * @param {string} [options.password]
-     * @param {Uint8Array} [options.privateKey]
-     * @param {boolean} [options.agent]
-     * @param {string} [options.agentSocket]
-     * @param {string} [options.passphrase]
-     * @param {Uint8Array} [options.hostKey]
-     * @param {string} [options.knownHosts]
-     * @param {number} [options.connectTimeoutMs=15000]
-     * @param {number} [options.execTimeoutMs=30000]
-     * @param {number} [options.sftpTimeoutMs=60000]
-     * @returns {SshConnection}
+     * @returns {Promise<SshConnection>}
      */
-    function sshConnect(options) {
+    async function sshConnect(options) {
         if (arguments.length !== 1) {
             throw new makeTypeError("connect takes exactly one argument");
         }
-        const response = opSshConnect(options);
+        const response = await opSshConnect(options);
+        if (!response.ok) throwSsh(response);
+        if (typeof response.id !== "number") {
+            throw sshError(
+                "VAEL_SSH_INTERNAL",
+                "the SSH module returned an invalid connection handle",
+            );
+        }
+        return new SshConnection(sshConnectionToken, response.id);
+    }
+
+    /**
+     * Synchronously dial, verify, authenticate, and return an SSH connection.
+     *
+     * @param {object} options
+     * @returns {SshConnection}
+     */
+    function sshConnectSync(options) {
+        if (arguments.length !== 1) {
+            throw new makeTypeError("connectSync takes exactly one argument");
+        }
+        const response = opSshConnectSync(options);
         if (!response.ok) throwSsh(response);
         if (typeof response.id !== "number") {
             throw sshError(
@@ -2310,10 +2470,11 @@
     }
 
     // A frozen module object, like `chars` and `crypto`: the properties cannot
-    // be replaced, but `connect` is shared with the imports. Host trust and
-    // credentials are per-call arguments; this module stores no keys.
+    // be replaced, but `connect` and `connectSync` are shared with the imports.
+    // Host trust and credentials are per-call arguments; this module stores no keys.
     const ssh = Object.freeze({
         connect: sshConnect,
+        connectSync: sshConnectSync,
         MAX_COMMAND_BYTES,
         MAX_OUTPUT_BYTES,
         DEFAULT_CONNECT_TIMEOUT_MS,

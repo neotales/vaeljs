@@ -89,7 +89,10 @@ mod error;
 mod sftp;
 mod types;
 
-pub use client::{Connection, SshState, connect, validate_host, validate_username};
+pub use client::{
+    Connection, ShutdownHandle, SshState, connect, connect_with_cancel, validate_host,
+    validate_username,
+};
 pub use error::{SshError, SshErrorCode};
 pub use types::{
     AuthConfig, ConnectOptions, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_EXEC_TIMEOUT_MS,
@@ -105,9 +108,19 @@ pub use zeroize::Zeroizing;
 /// The canonical `vael:ssh` import specifier and module registry key.
 pub const SPECIFIER: &str = "vael:ssh";
 
-/// The named exports of the `vael:ssh` JavaScript module, in property order.
+/// The named exports of the full `vael:ssh` JavaScript module (`vjs`), in property order.
 pub const EXPORTS: &[&str] = &[
     "connect",
+    "connectSync",
+    "MAX_COMMAND_BYTES",
+    "MAX_OUTPUT_BYTES",
+    "DEFAULT_CONNECT_TIMEOUT_MS",
+    "DEFAULT_EXEC_TIMEOUT_MS",
+];
+
+/// The named exports of the `vjs-lite` `vael:ssh` JavaScript module, in property order.
+pub const LITE_EXPORTS: &[&str] = &[
+    "connectSync",
     "MAX_COMMAND_BYTES",
     "MAX_OUTPUT_BYTES",
     "DEFAULT_CONNECT_TIMEOUT_MS",

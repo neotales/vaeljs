@@ -321,23 +321,31 @@ n3NzaNISGmYBstvbAAIDCPoLZAAMDwWZLbP2Z6b8z7mXv6izj/26ZxXbGPbHFRKZAQd+IW\n\
     fn module_identity_constants_and_no_capability_leak() {
         run_js(
             r#"
-import { connect } from "vael:ssh";
+import { connectSync } from "vael:ssh";
 import * as aliased from "vael:ssh";
 
 const registry = Vael.getBuiltInModule("vael:ssh");
 if (typeof registry !== "object" || registry === null) throw Error("missing registry module");
 if (Vael.getBuiltInModule("vael:ssh") !== registry) throw Error("registry lookup is not cached");
 if (!Object.isFrozen(registry)) throw Error("registry module is not frozen");
-if (registry.connect !== connect) throw Error("import is not the registry function");
-if (aliased.connect !== connect) throw Error("vael: import is not the registry function");
+if (registry.connectSync !== connectSync) throw Error("import is not the registry function");
+if (aliased.connectSync !== connectSync) throw Error("vael: import is not the registry function");
+if (registry.connect !== undefined || aliased.connect !== undefined) {
+    throw Error("vjs-lite must omit async connect");
+}
 const registryNames = Object.keys(registry).sort().join(",");
 const moduleNames = Object.keys(aliased).sort().join(",");
 if (registryNames !== moduleNames) throw Error("export list drifted: " + registryNames + " / " + moduleNames);
+if (registryNames !== "DEFAULT_CONNECT_TIMEOUT_MS,DEFAULT_EXEC_TIMEOUT_MS,MAX_COMMAND_BYTES,MAX_OUTPUT_BYTES,connectSync") {
+    throw Error("unexpected lite exports: " + registryNames);
+}
 if (registry.MAX_COMMAND_BYTES !== 65536) throw Error("MAX_COMMAND_BYTES");
 if (registry.MAX_OUTPUT_BYTES !== 8388608) throw Error("MAX_OUTPUT_BYTES");
 if (registry.DEFAULT_CONNECT_TIMEOUT_MS !== 15000) throw Error("DEFAULT_CONNECT_TIMEOUT_MS");
 if (registry.DEFAULT_EXEC_TIMEOUT_MS !== 30000) throw Error("DEFAULT_EXEC_TIMEOUT_MS");
-if (typeof globalThis.connect === "function") throw Error("connect leaked as a global");
+if (typeof globalThis.connect === "function" || typeof globalThis.connectSync === "function") {
+    throw Error("connect leaked as a global");
+}
 if (typeof globalThis.env !== "undefined") throw Error("environment capability leaked");
 "#,
         );
@@ -349,7 +357,7 @@ if (typeof globalThis.env !== "undefined") throw Error("environment capability l
         let known_hosts = js_string("[127.0.0.1]:22 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample");
         run_js(&format!(
             r#"
-import {{ connect }} from "vael:ssh";
+import {{ connectSync }} from "vael:ssh";
 
 function expectCode(code, fn) {{
     try {{
@@ -362,13 +370,13 @@ function expectCode(code, fn) {{
     throw Error("expected " + code);
 }}
 
-expectCode("VAEL_SSH_HOST_KEY_REQUIRED", () => connect({{
+expectCode("VAEL_SSH_HOST_KEY_REQUIRED", () => connectSync({{
     host: "127.0.0.1",
     port: 1,
     username: "fixture",
     password: "fixture",
 }}));
-expectCode("VAEL_SSH_HOST_KEY_REQUIRED", () => connect({{
+expectCode("VAEL_SSH_HOST_KEY_REQUIRED", () => connectSync({{
     host: "127.0.0.1",
     port: 1,
     username: "fixture",
@@ -385,7 +393,7 @@ expectCode("VAEL_SSH_HOST_KEY_REQUIRED", () => connect({{
         let blob = js_bytes(&host_key_blob(7));
         run_js(&format!(
             r#"
-import {{ connect }} from "vael:ssh";
+import {{ connectSync }} from "vael:ssh";
 const base = {{
     host: "127.0.0.1",
     port: 1,
@@ -417,79 +425,79 @@ function expectCode(code, fn, label) {{
     throw Error(label + ": expected " + code);
 }}
 
-expectType(() => connect(), "no argument");
-expectType(() => connect(base, base), "two arguments");
-expectType(() => connect(undefined), "undefined options");
-expectType(() => connect(null), "null options");
-expectType(() => connect([]), "array options");
-expectType(() => connect({{ ...base, unknownOption: true }}), "unknown option");
-expectType(() => connect({{ ...base, host: 1 }}), "host type");
-expectType(() => connect({{ ...base, username: null }}), "username type");
-expectType(() => connect({{ ...base, password: 1 }}), "password type");
-expectType(() => connect({{ ...base, privateKey: "text" }}), "privateKey type");
-expectType(() => connect({{ ...base, hostKey: "text" }}), "hostKey type");
-expectRange(() => connect({{ ...base, port: 0 }}), "port zero");
-expectRange(() => connect({{ ...base, port: 65536 }}), "port high");
-expectRange(() => connect({{ ...base, port: 1.5 }}), "port fraction");
-expectRange(() => connect({{ ...base, connectTimeoutMs: 0 }}), "connect timeout zero");
-expectRange(() => connect({{ ...base, execTimeoutMs: 600001 }}), "exec timeout high");
-expectType(() => connect({{ ...base, sftpTimeoutMs: "5000" }}), "sftpTimeoutMs string");
-expectType(() => connect({{ ...base, sftpTimeoutMs: null }}), "sftpTimeoutMs null");
-expectType(() => connect({{ ...base, get sftpTimeoutMs() {{ return 5000; }} }}), "sftpTimeoutMs getter");
-expectRange(() => connect({{ ...base, sftpTimeoutMs: 0 }}), "sftpTimeoutMs zero");
-expectRange(() => connect({{ ...base, sftpTimeoutMs: -1 }}), "sftpTimeoutMs negative");
-expectRange(() => connect({{ ...base, sftpTimeoutMs: 1.5 }}), "sftpTimeoutMs fraction");
-expectRange(() => connect({{ ...base, sftpTimeoutMs: NaN }}), "sftpTimeoutMs NaN");
-expectRange(() => connect({{ ...base, sftpTimeoutMs: Infinity }}), "sftpTimeoutMs Infinity");
-expectRange(() => connect({{ ...base, sftpTimeoutMs: 600001 }}), "sftpTimeoutMs high");
+expectType(() => connectSync(), "no argument");
+expectType(() => connectSync(base, base), "two arguments");
+expectType(() => connectSync(undefined), "undefined options");
+expectType(() => connectSync(null), "null options");
+expectType(() => connectSync([]), "array options");
+expectType(() => connectSync({{ ...base, unknownOption: true }}), "unknown option");
+expectType(() => connectSync({{ ...base, host: 1 }}), "host type");
+expectType(() => connectSync({{ ...base, username: null }}), "username type");
+expectType(() => connectSync({{ ...base, password: 1 }}), "password type");
+expectType(() => connectSync({{ ...base, privateKey: "text" }}), "privateKey type");
+expectType(() => connectSync({{ ...base, hostKey: "text" }}), "hostKey type");
+expectRange(() => connectSync({{ ...base, port: 0 }}), "port zero");
+expectRange(() => connectSync({{ ...base, port: 65536 }}), "port high");
+expectRange(() => connectSync({{ ...base, port: 1.5 }}), "port fraction");
+expectRange(() => connectSync({{ ...base, connectTimeoutMs: 0 }}), "connect timeout zero");
+expectRange(() => connectSync({{ ...base, execTimeoutMs: 600001 }}), "exec timeout high");
+expectType(() => connectSync({{ ...base, sftpTimeoutMs: "5000" }}), "sftpTimeoutMs string");
+expectType(() => connectSync({{ ...base, sftpTimeoutMs: null }}), "sftpTimeoutMs null");
+expectType(() => connectSync({{ ...base, get sftpTimeoutMs() {{ return 5000; }} }}), "sftpTimeoutMs getter");
+expectRange(() => connectSync({{ ...base, sftpTimeoutMs: 0 }}), "sftpTimeoutMs zero");
+expectRange(() => connectSync({{ ...base, sftpTimeoutMs: -1 }}), "sftpTimeoutMs negative");
+expectRange(() => connectSync({{ ...base, sftpTimeoutMs: 1.5 }}), "sftpTimeoutMs fraction");
+expectRange(() => connectSync({{ ...base, sftpTimeoutMs: NaN }}), "sftpTimeoutMs NaN");
+expectRange(() => connectSync({{ ...base, sftpTimeoutMs: Infinity }}), "sftpTimeoutMs Infinity");
+expectRange(() => connectSync({{ ...base, sftpTimeoutMs: 600001 }}), "sftpTimeoutMs high");
 
-expectType(() => connect({{ ...base, password: undefined, agentSocket: 123 }}), "agentSocket number");
-expectType(() => connect({{ ...base, password: undefined, agentSocket: null }}), "agentSocket null");
-expectType(() => connect({{ ...base, password: undefined, get agentSocket() {{ return "/tmp/a.sock"; }} }}), "agentSocket getter");
-expectCode("VAEL_SSH_ARGUMENT", () => connect({{ ...base, password: undefined, agentSocket: "" }}), "empty agentSocket");
-expectCode("VAEL_SSH_ARGUMENT", () => connect({{ ...base, password: undefined, agentSocket: "bad\0sock" }}), "nul agentSocket");
-expectCode("VAEL_SSH_ARGUMENT", () => connect({{ ...base, password: undefined, agentSocket: "\uD800" }}), "surrogate agentSocket");
-expectCode("VAEL_SSH_LIMIT", () => connect({{ ...base, password: undefined, agentSocket: "a".repeat(4097) }}), "oversized agentSocket");
-expectCode("VAEL_SSH_AUTH_METHOD", () => connect({{ ...base, agentSocket: "/tmp/a.sock" }}), "password plus agentSocket");
-expectCode("VAEL_SSH_AUTH_METHOD", () => connect({{
+expectType(() => connectSync({{ ...base, password: undefined, agentSocket: 123 }}), "agentSocket number");
+expectType(() => connectSync({{ ...base, password: undefined, agentSocket: null }}), "agentSocket null");
+expectType(() => connectSync({{ ...base, password: undefined, get agentSocket() {{ return "/tmp/a.sock"; }} }}), "agentSocket getter");
+expectCode("VAEL_SSH_ARGUMENT", () => connectSync({{ ...base, password: undefined, agentSocket: "" }}), "empty agentSocket");
+expectCode("VAEL_SSH_ARGUMENT", () => connectSync({{ ...base, password: undefined, agentSocket: "bad\0sock" }}), "nul agentSocket");
+expectCode("VAEL_SSH_ARGUMENT", () => connectSync({{ ...base, password: undefined, agentSocket: "\uD800" }}), "surrogate agentSocket");
+expectCode("VAEL_SSH_LIMIT", () => connectSync({{ ...base, password: undefined, agentSocket: "a".repeat(4097) }}), "oversized agentSocket");
+expectCode("VAEL_SSH_AUTH_METHOD", () => connectSync({{ ...base, agentSocket: "/tmp/a.sock" }}), "password plus agentSocket");
+expectCode("VAEL_SSH_AUTH_METHOD", () => connectSync({{
     ...base,
     password: undefined,
     privateKey: Uint8Array.from([1, 2, 3]),
     agentSocket: "/tmp/a.sock",
 }}), "privateKey plus agentSocket");
-expectCode("VAEL_SSH_ARGUMENT", () => connect({{
+expectCode("VAEL_SSH_ARGUMENT", () => connectSync({{
     ...base,
     password: undefined,
     agentSocket: "/tmp/a.sock",
     passphrase: "unused",
 }}), "agentSocket passphrase");
 
-expectCode("VAEL_SSH_ARGUMENT", () => connect({{ ...base, host: "" }}), "empty host");
-expectCode("VAEL_SSH_ARGUMENT", () => connect({{ ...base, host: "bad host" }}), "whitespace host");
-expectCode("VAEL_SSH_ARGUMENT", () => connect({{ ...base, username: "" }}), "empty username");
-expectCode("VAEL_SSH_AUTH_METHOD", () => connect({{ ...base, password: undefined }}), "no auth");
-expectCode("VAEL_SSH_AUTH_METHOD", () => connect({{
+expectCode("VAEL_SSH_ARGUMENT", () => connectSync({{ ...base, host: "" }}), "empty host");
+expectCode("VAEL_SSH_ARGUMENT", () => connectSync({{ ...base, host: "bad host" }}), "whitespace host");
+expectCode("VAEL_SSH_ARGUMENT", () => connectSync({{ ...base, username: "" }}), "empty username");
+expectCode("VAEL_SSH_AUTH_METHOD", () => connectSync({{ ...base, password: undefined }}), "no auth");
+expectCode("VAEL_SSH_AUTH_METHOD", () => connectSync({{
     ...base,
     privateKey: Uint8Array.from([1, 2, 3]),
 }}), "two auth methods");
-expectCode("VAEL_SSH_ARGUMENT", () => connect({{ ...base, passphrase: "x" }}), "passphrase without key");
-expectCode("VAEL_SSH_CREDENTIAL", () => connect({{
+expectCode("VAEL_SSH_ARGUMENT", () => connectSync({{ ...base, passphrase: "x" }}), "passphrase without key");
+expectCode("VAEL_SSH_CREDENTIAL", () => connectSync({{
     ...base,
     password: undefined,
     privateKey: new Uint8Array(0),
 }}), "empty key");
-expectCode("VAEL_SSH_ARGUMENT", () => connect({{ ...base, password: "\uD800" }}), "lone surrogate password");
-expectType(() => connect({{ ...base, agent: 1 }}), "agent type");
-expectCode("VAEL_SSH_AUTH_METHOD", () => connect({{ ...base, agent: true }}), "two auth methods");
-expectCode("VAEL_SSH_ARGUMENT", () => connect({{
+expectCode("VAEL_SSH_ARGUMENT", () => connectSync({{ ...base, password: "\uD800" }}), "lone surrogate password");
+expectType(() => connectSync({{ ...base, agent: 1 }}), "agent type");
+expectCode("VAEL_SSH_AUTH_METHOD", () => connectSync({{ ...base, agent: true }}), "two auth methods");
+expectCode("VAEL_SSH_ARGUMENT", () => connectSync({{
     ...base,
     password: undefined,
     agent: true,
     passphrase: "unused",
 }}), "agent passphrase");
-expectCode("VAEL_SSH_AUTH_METHOD", () => connect({{ ...base, password: undefined, agent: false }}), "agent false alone");
-expectCode("VAEL_SSH_HOST_KEY", () => connect({{ ...base, hostKey: Uint8Array.from([1, 2, 3]) }}), "bad pin");
-expectCode("VAEL_SSH_KNOWN_HOSTS", () => connect({{
+expectCode("VAEL_SSH_AUTH_METHOD", () => connectSync({{ ...base, password: undefined, agent: false }}), "agent false alone");
+expectCode("VAEL_SSH_HOST_KEY", () => connectSync({{ ...base, hostKey: Uint8Array.from([1, 2, 3]) }}), "bad pin");
+expectCode("VAEL_SSH_KNOWN_HOSTS", () => connectSync({{
     ...base,
     hostKey: undefined,
     knownHosts: "not a known-hosts line",
@@ -502,7 +510,7 @@ expectCode("VAEL_SSH_KNOWN_HOSTS", () => connect({{
     fn errors_do_not_echo_passwords_passphrases_or_key_bytes() {
         run_js(
             r#"
-import { connect } from "vael:ssh";
+import { connectSync } from "vael:ssh";
 
 const password = "UNIQUE-PASSWORD-7f3a9c";
 const passphrase = "UNIQUE-PASSPHRASE-2b8d41";
@@ -523,14 +531,14 @@ function noSecret(fn, code) {
     throw Error("expected " + code);
 }
 
-noSecret(() => connect({
+noSecret(() => connectSync({
     host: "127.0.0.1",
     port: 1,
     username: "fixture",
     password,
 }), "VAEL_SSH_HOST_KEY_REQUIRED");
 
-noSecret(() => connect({
+noSecret(() => connectSync({
     host: "127.0.0.1",
     port: 1,
     username: "fixture",
@@ -540,7 +548,7 @@ noSecret(() => connect({
     knownHosts: "not a known-hosts line",
 }), "VAEL_SSH_KNOWN_HOSTS");
 
-noSecret(() => connect({
+noSecret(() => connectSync({
     host: "127.0.0.1",
     port: 1,
     username: "fixture",
@@ -557,10 +565,10 @@ noSecret(() => connect({
         let wrong = js_bytes(&host_key_blob(8));
         run_js(&format!(
             r#"
-import {{ connect }} from "vael:ssh";
+import {{ connectSync }} from "vael:ssh";
 let failed = false;
 try {{
-    connect({{
+    connectSync({{
         host: "127.0.0.1",
         port: {port},
         username: "fixture",
@@ -590,10 +598,10 @@ if (!failed) throw Error("connect accepted an untrusted host key");
         let known_hosts = format_append_entry(&entry).expect("known-hosts text");
         run_js(&format!(
             r#"
-import {{ connect }} from "vael:ssh";
+import {{ connectSync }} from "vael:ssh";
 let failed = false;
 try {{
-    connect({{
+    connectSync({{
         host: "127.0.0.1",
         port: {port},
         username: "fixture",
@@ -623,8 +631,8 @@ if (!failed) throw Error("connect accepted a changed known-hosts key");
         let blob = js_bytes(&host_key_blob(7));
         run_js(&format!(
             r#"
-import {{ connect, MAX_COMMAND_BYTES, MAX_OUTPUT_BYTES }} from "vael:ssh";
-const connection = connect({{
+import {{ connectSync, MAX_COMMAND_BYTES, MAX_OUTPUT_BYTES }} from "vael:ssh";
+const connection = connectSync({{
     host: "127.0.0.1",
     port: {port},
     username: "fixture",
@@ -647,29 +655,29 @@ function text(bytes) {{
     return result;
 }}
 
-const first = connection.exec("echo hello");
+const first = connection.execSync("echo hello");
 if (!(first.stdout instanceof Uint8Array)) throw Error("stdout type");
 if (text(first.stdout) !== "fixture stdout\n") throw Error("stdout bytes");
 if (first.status !== 42) throw Error("unexpected status: " + first.status);
 
-const second = connection.exec(Uint8Array.from([0x69, 0x64]));
+const second = connection.execSync(Uint8Array.from([0x69, 0x64]));
 if (text(second.stdout) !== "fixture stdout\n") throw Error("second stdout");
 if (second.status !== 42) throw Error("second status");
 
 // Invalid exec arity or type does not close an open connection.
 let badArity = false;
-try {{ connection.exec(); }} catch (e) {{ badArity = e instanceof TypeError; }}
+try {{ connection.execSync(); }} catch (e) {{ badArity = e instanceof TypeError; }}
 if (!badArity || connection.closed) throw Error("bad arity handling");
 
 let badCmdType = false;
-try {{ connection.exec(123); }} catch (e) {{ badCmdType = e instanceof TypeError; }}
+try {{ connection.execSync(123); }} catch (e) {{ badCmdType = e instanceof TypeError; }}
 if (!badCmdType || connection.closed) throw Error("bad command type handling");
 
-connection.close();
-connection.close();
+connection.closeSync();
+connection.closeSync();
 if (!connection.closed) throw Error("close did not mark the connection closed");
 try {{
-    connection.exec("echo again");
+    connection.execSync("echo again");
     throw Error("exec after close succeeded");
 }} catch (error) {{
     if (error.name !== "SshError" || error.code !== "VAEL_SSH_CLOSED") throw error;
@@ -696,8 +704,8 @@ try {{
         let known_hosts = format_append_entry(&entry).expect("known-hosts text");
         run_js(&format!(
             r#"
-import {{ connect }} from "vael:ssh";
-const connection = connect({{
+import {{ connectSync }} from "vael:ssh";
+const connection = connectSync({{
     host: "127.0.0.1",
     port: {port},
     username: "fixture",
@@ -706,10 +714,10 @@ const connection = connect({{
     connectTimeoutMs: 5000,
     execTimeoutMs: 5000,
 }});
-const result = connection.exec("hostname");
+const result = connection.execSync("hostname");
 if (result.status !== 0) throw Error("status");
 if (result.stdout.length !== 12) throw Error("output length");
-connection.close();
+connection.closeSync();
 "#,
             port = fixture.port,
             password = js_string(TEST_PASSWORD),
@@ -730,12 +738,12 @@ connection.close();
 
         run_js(&format!(
             r#"
-import {{ connect }} from "vael:ssh";
+import {{ connectSync }} from "vael:ssh";
 
 // Wrong passphrase for encrypted OpenSSH key fails locally before dialing.
 let wrongPass = false;
 try {{
-    connect({{
+    connectSync({{
         host: "127.0.0.1",
         port: 1,
         username: "fixture",
@@ -752,7 +760,7 @@ if (!wrongPass) throw Error("wrong passphrase accepted");
 // PKCS#8 key with a passphrase fails locally before dialing.
 let pkcs8Pass = false;
 try {{
-    connect({{
+    connectSync({{
         host: "127.0.0.1",
         port: 1,
         username: "fixture",
@@ -767,7 +775,7 @@ try {{
 if (!pkcs8Pass) throw Error("pkcs8 with passphrase accepted");
 
 // Encrypted OpenSSH Ed25519 key + correct passphrase connects and executes.
-const connection = connect({{
+const connection = connectSync({{
     host: "127.0.0.1",
     port: {port},
     username: "fixture",
@@ -777,10 +785,10 @@ const connection = connect({{
     connectTimeoutMs: 5000,
     execTimeoutMs: 5000,
 }});
-const result = connection.exec("whoami");
+const result = connection.execSync("whoami");
 if (result.status !== 0) throw Error("status");
 if (result.stdout.length !== 12) throw Error("stdout length");
-connection.close();
+connection.closeSync();
 "#,
             port = fixture.port,
             pem = pem,
@@ -802,7 +810,7 @@ connection.close();
 
         run_js(&format!(
             r#"
-import {{ connect }} from "vael:ssh";
+import {{ connectSync }} from "vael:ssh";
 
 const hostBytes = {host_bytes};
 const hostRab = new ArrayBuffer(16, {{ maxByteLength: 128 }});
@@ -829,7 +837,7 @@ const oobView = new Uint8Array(oobRab, 4, 4);
 oobRab.resize(2);
 let oobThrew = false;
 try {{
-    connect({{
+    connectSync({{
         host: "127.0.0.1",
         port: 1,
         username: "fixture",
@@ -842,7 +850,7 @@ try {{
 }}
 if (!oobThrew) throw Error("OOB hostKey RAB view was accepted");
 
-const connection = connect({{
+const connection = connectSync({{
     host: "127.0.0.1",
     port: {port},
     username: "fixture",
@@ -852,9 +860,9 @@ const connection = connect({{
     connectTimeoutMs: 5000,
     execTimeoutMs: 5000,
 }});
-const result = connection.exec(cmdView);
+const result = connection.execSync(cmdView);
 if (result.status !== 0 || result.stdout.length !== 7) throw Error("rab exec failed");
-connection.close();
+connection.closeSync();
 "#,
             port = fixture.port,
             host_bytes = host_bytes,
@@ -876,8 +884,8 @@ connection.close();
         let blob = js_bytes(&host_key_blob(7));
         run_js(&format!(
             r#"
-import {{ connect, MAX_COMMAND_BYTES, MAX_OUTPUT_BYTES }} from "vael:ssh";
-const connection = connect({{
+import {{ connectSync, MAX_COMMAND_BYTES, MAX_OUTPUT_BYTES }} from "vael:ssh";
+const connection = connectSync({{
     host: "127.0.0.1",
     port: {port},
     username: "fixture",
@@ -887,7 +895,7 @@ const connection = connect({{
     execTimeoutMs: 30000,
 }});
 try {{
-    connection.exec("x".repeat(MAX_COMMAND_BYTES + 1));
+    connection.execSync("x".repeat(MAX_COMMAND_BYTES + 1));
     throw Error("oversized command was accepted");
 }} catch (error) {{
     if (error.name !== "SshError" || error.code !== "VAEL_SSH_LIMIT") throw error;
@@ -895,14 +903,14 @@ try {{
 if (connection.closed) throw Error("oversized command closed the connection");
 
 try {{
-    connection.exec("flood");
+    connection.execSync("flood");
     throw Error("oversized output was accepted");
 }} catch (error) {{
     if (error.name !== "SshError" || error.code !== "VAEL_SSH_LIMIT") throw error;
 }}
 if (!connection.closed) throw Error("oversized output did not close the connection");
 try {{
-    connection.exec("after-limit");
+    connection.execSync("after-limit");
     throw Error("exec after fatal limit succeeded");
 }} catch (error) {{
     if (error.name !== "SshError" || error.code !== "VAEL_SSH_CLOSED") throw error;
@@ -924,7 +932,7 @@ if (MAX_OUTPUT_BYTES !== 8388608) throw Error("limit constant");
         let blob = js_bytes(&host_key_blob(7));
         run_js(&format!(
             r#"
-import {{ connect }} from "vael:ssh";
+import {{ connectSync }} from "vael:ssh";
 
 let setterCalls = 0;
 Object.defineProperty(Error.prototype, "message", {{
@@ -958,7 +966,7 @@ origFreeze(Error.prototype);
 
 let caught;
 try {{
-    connect({{
+    connectSync({{
         host: "127.0.0.1",
         port: 1,
         username: "fixture",
@@ -976,7 +984,7 @@ if (Object.getOwnPropertyDescriptor(caught, "code")?.value !== "VAEL_SSH_HOST_KE
     throw Error("missing own code descriptor");
 }}
 
-const connection = connect({{
+const connection = connectSync({{
     host: "127.0.0.1",
     port: {port},
     username: "fixture",
@@ -989,7 +997,7 @@ if (!Object.isFrozen(connection)) throw Error("connection not frozen under hosti
 if (!Object.isFrozen(connection.sftp)) throw Error("sftp not frozen under hostile Object.freeze");
 if (Object.getPrototypeOf(connection.sftp) !== null) throw Error("sftp prototype must be null");
 if (setterCalls !== 0) throw Error(`hostile hooks fired: ${{setterCalls}}`);
-connection.close();
+connection.closeSync();
 "#,
             port = fixture.port,
             password = js_string(TEST_PASSWORD),
@@ -1005,8 +1013,8 @@ connection.close();
         let blob = js_bytes(&host_key_blob(7));
         let js = format!(
             r#"
-import {{ connect }} from "vael:ssh";
-const connection = connect({{
+import {{ connectSync }} from "vael:ssh";
+const connection = connectSync({{
     host: "127.0.0.1",
     port: {port},
     username: "fixture",
@@ -1015,9 +1023,9 @@ const connection = connect({{
     connectTimeoutMs: 5000,
     execTimeoutMs: 5000,
 }});
-const res = connection.exec("keep-open");
+const res = connection.execSync("keep-open");
 if (res.status !== 0) throw Error("status");
-// Deliberately omit connection.close() so Runtime::drop must drop SshState.
+// Deliberately omit connection.closeSync() so Runtime::drop must drop SshState.
 "#,
             port = fixture.port,
             password = js_string(TEST_PASSWORD),
@@ -1062,11 +1070,11 @@ if (res.status !== 0) throw Error("status");
         let blob = js_bytes(&host_key_blob(7));
         run_js(&format!(
             r#"
-import {{ connect }} from "vael:ssh";
+import {{ connectSync }} from "vael:ssh";
 
 let closedFailed = false;
 try {{
-    connect({{
+    connectSync({{
         host: "127.0.0.1",
         port: {closed_port},
         username: "fixture",
@@ -1083,7 +1091,7 @@ if (!closedFailed) throw Error("closed port connect succeeded");
 
 let connectTimedOut = false;
 try {{
-    connect({{
+    connectSync({{
         host: "127.0.0.1",
         port: {stall_port},
         username: "fixture",
@@ -1097,7 +1105,7 @@ try {{
 }}
 if (!connectTimedOut) throw Error("stalled handshake did not time out");
 
-const connection = connect({{
+const connection = connectSync({{
     host: "127.0.0.1",
     port: {exec_port},
     username: "fixture",
@@ -1108,7 +1116,7 @@ const connection = connect({{
 }});
 let execTimedOut = false;
 try {{
-    connection.exec("stall");
+    connection.execSync("stall");
 }} catch (error) {{
     if (error.name !== "SshError" || error.code !== "VAEL_SSH_TIMEOUT") throw error;
     execTimedOut = true;
@@ -1133,8 +1141,8 @@ if (!execTimedOut || !connection.closed) throw Error("silent exec did not time o
         let blob = js_bytes(&host_key_blob(7));
         run_js(&format!(
             r#"
-import {{ connect }} from "vael:ssh";
-const conn = connect({{
+import {{ connectSync }} from "vael:ssh";
+const conn = connectSync({{
     host: "127.0.0.1",
     port: {port},
     username: "fixture",
@@ -1147,7 +1155,7 @@ const conn = connect({{
 
 if (Object.getPrototypeOf(conn.sftp) !== null) throw Error("conn.sftp prototype must be null");
 if (!Object.isFrozen(conn.sftp)) throw Error("conn.sftp must be frozen");
-for (const method of ["stat", "readDir", "mkdir", "remove", "rmdir", "upload", "download"]) {{
+for (const method of ["statSync", "readDirSync", "mkdirSync", "removeSync", "rmdirSync", "uploadSync", "downloadSync"]) {{
     if (typeof conn.sftp[method] !== "function") throw Error(`missing conn.sftp.${{method}}`);
 }}
 
@@ -1176,125 +1184,125 @@ function expectCode(code, fn, label) {{
 }}
 
 // stat arity & path validation
-expectType(() => conn.sftp.stat(), "stat 0 args");
-expectType(() => conn.sftp.stat("/a", "/b"), "stat 2 args");
-expectType(() => conn.sftp.stat(123), "stat non-string");
-expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.stat(""), "stat empty");
-expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.stat("bad\0path"), "stat nul");
-expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.stat("\uD800"), "stat surrogate");
-expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.stat("x".repeat(4097)), "stat oversized");
+expectType(() => conn.sftp.statSync(), "stat 0 args");
+expectType(() => conn.sftp.statSync("/a", "/b"), "stat 2 args");
+expectType(() => conn.sftp.statSync(123), "stat non-string");
+expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.statSync(""), "stat empty");
+expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.statSync("bad\0path"), "stat nul");
+expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.statSync("\uD800"), "stat surrogate");
+expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.statSync("x".repeat(4097)), "stat oversized");
 
 // readDir arity & options validation
-expectType(() => conn.sftp.readDir(), "readDir 0 args");
-expectType(() => conn.sftp.readDir("/a", {{}}, 1), "readDir 3 args");
-expectType(() => conn.sftp.readDir(123), "readDir non-string");
-expectType(() => conn.sftp.readDir("/a", null), "readDir null opts");
-expectType(() => conn.sftp.readDir("/a", []), "readDir array opts");
-expectType(() => conn.sftp.readDir("/a", {{ unknown: 1 }}), "readDir unknown key");
-expectType(() => conn.sftp.readDir("/a", {{ maxEntries: "1" }}), "readDir maxEntries string");
-expectType(() => conn.sftp.readDir("/a", {{ get maxEntries() {{ return 1; }} }}), "readDir getter");
-expectRange(() => conn.sftp.readDir("/a", {{ maxEntries: 0 }}), "readDir maxEntries 0");
-expectRange(() => conn.sftp.readDir("/a", {{ maxEntries: 100001 }}), "readDir maxEntries 100001");
-expectRange(() => conn.sftp.readDir("/a", {{ maxEntries: 1.5 }}), "readDir maxEntries float");
-expectRange(() => conn.sftp.readDir("/a", {{ maxEntries: NaN }}), "readDir maxEntries NaN");
+expectType(() => conn.sftp.readDirSync(), "readDir 0 args");
+expectType(() => conn.sftp.readDirSync("/a", {{}}, 1), "readDir 3 args");
+expectType(() => conn.sftp.readDirSync(123), "readDir non-string");
+expectType(() => conn.sftp.readDirSync("/a", null), "readDir null opts");
+expectType(() => conn.sftp.readDirSync("/a", []), "readDir array opts");
+expectType(() => conn.sftp.readDirSync("/a", {{ unknown: 1 }}), "readDir unknown key");
+expectType(() => conn.sftp.readDirSync("/a", {{ maxEntries: "1" }}), "readDir maxEntries string");
+expectType(() => conn.sftp.readDirSync("/a", {{ get maxEntries() {{ return 1; }} }}), "readDir getter");
+expectRange(() => conn.sftp.readDirSync("/a", {{ maxEntries: 0 }}), "readDir maxEntries 0");
+expectRange(() => conn.sftp.readDirSync("/a", {{ maxEntries: 100001 }}), "readDir maxEntries 100001");
+expectRange(() => conn.sftp.readDirSync("/a", {{ maxEntries: 1.5 }}), "readDir maxEntries float");
+expectRange(() => conn.sftp.readDirSync("/a", {{ maxEntries: NaN }}), "readDir maxEntries NaN");
 
 // mkdir arity & options validation
-expectType(() => conn.sftp.mkdir(), "mkdir 0 args");
-expectType(() => conn.sftp.mkdir("/a", {{}}, 1), "mkdir 3 args");
-expectType(() => conn.sftp.mkdir(123), "mkdir non-string");
-expectType(() => conn.sftp.mkdir("/a", null), "mkdir null opts");
-expectType(() => conn.sftp.mkdir("/a", {{ unknown: 1 }}), "mkdir unknown key");
-expectType(() => conn.sftp.mkdir("/a", {{ mode: "0755" }}), "mkdir mode string");
-expectType(() => conn.sftp.mkdir("/a", {{ get mode() {{ return 0; }} }}), "mkdir mode getter");
-expectRange(() => conn.sftp.mkdir("/a", {{ mode: -1 }}), "mkdir mode -1");
-expectRange(() => conn.sftp.mkdir("/a", {{ mode: 0o10000 }}), "mkdir mode > 0o7777");
-expectRange(() => conn.sftp.mkdir("/a", {{ mode: 1.5 }}), "mkdir mode float");
+expectType(() => conn.sftp.mkdirSync(), "mkdir 0 args");
+expectType(() => conn.sftp.mkdirSync("/a", {{}}, 1), "mkdir 3 args");
+expectType(() => conn.sftp.mkdirSync(123), "mkdir non-string");
+expectType(() => conn.sftp.mkdirSync("/a", null), "mkdir null opts");
+expectType(() => conn.sftp.mkdirSync("/a", {{ unknown: 1 }}), "mkdir unknown key");
+expectType(() => conn.sftp.mkdirSync("/a", {{ mode: "0755" }}), "mkdir mode string");
+expectType(() => conn.sftp.mkdirSync("/a", {{ get mode() {{ return 0; }} }}), "mkdir mode getter");
+expectRange(() => conn.sftp.mkdirSync("/a", {{ mode: -1 }}), "mkdir mode -1");
+expectRange(() => conn.sftp.mkdirSync("/a", {{ mode: 0o10000 }}), "mkdir mode > 0o7777");
+expectRange(() => conn.sftp.mkdirSync("/a", {{ mode: 1.5 }}), "mkdir mode float");
 
 // remove / rmdir arity & validation
-expectType(() => conn.sftp.remove(), "remove 0 args");
-expectType(() => conn.sftp.remove("/a", "/b"), "remove 2 args");
-expectType(() => conn.sftp.remove(123), "remove non-string");
-expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.remove(""), "remove empty");
-expectType(() => conn.sftp.rmdir(), "rmdir 0 args");
-expectType(() => conn.sftp.rmdir("/a", "/b"), "rmdir 2 args");
-expectType(() => conn.sftp.rmdir(123), "rmdir non-string");
-expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.rmdir(""), "rmdir empty");
+expectType(() => conn.sftp.removeSync(), "remove 0 args");
+expectType(() => conn.sftp.removeSync("/a", "/b"), "remove 2 args");
+expectType(() => conn.sftp.removeSync(123), "remove non-string");
+expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.removeSync(""), "remove empty");
+expectType(() => conn.sftp.rmdirSync(), "rmdir 0 args");
+expectType(() => conn.sftp.rmdirSync("/a", "/b"), "rmdir 2 args");
+expectType(() => conn.sftp.rmdirSync(123), "rmdir non-string");
+expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.rmdirSync(""), "rmdir empty");
 
 // upload arity & options validation
-expectType(() => conn.sftp.upload(), "upload 0 args");
-expectType(() => conn.sftp.upload("/a"), "upload 1 arg");
-expectType(() => conn.sftp.upload("/a", "/b", {{}}, 1), "upload 4 args");
-expectType(() => conn.sftp.upload(123, "/b"), "upload localPath non-string");
-expectType(() => conn.sftp.upload("/a", 123), "upload remotePath non-string");
-expectType(() => conn.sftp.upload("/a", "/b", null), "upload null opts");
-expectType(() => conn.sftp.upload("/a", "/b", []), "upload array opts");
-expectType(() => conn.sftp.upload("/a", "/b", {{ unknown: true }}), "upload unknown key");
-expectType(() => conn.sftp.upload("/a", "/b", {{ maxBytes: "1" }}), "upload maxBytes string");
-expectType(() => conn.sftp.upload("/a", "/b", {{ overwrite: 1 }}), "upload overwrite number");
-expectType(() => conn.sftp.upload("/a", "/b", {{ mode: "1" }}), "upload mode string");
-expectType(() => conn.sftp.upload("/a", "/b", {{ followSymlinks: 1 }}), "upload followSymlinks number");
-expectType(() => conn.sftp.upload("/a", "/b", {{ get overwrite() {{ return true; }} }}), "upload getter");
-expectRange(() => conn.sftp.upload("/a", "/b", {{ maxBytes: 0 }}), "upload maxBytes 0");
-expectRange(() => conn.sftp.upload("/a", "/b", {{ maxBytes: 536870913 }}), "upload maxBytes > 512MiB");
-expectRange(() => conn.sftp.upload("/a", "/b", {{ maxBytes: 1.5 }}), "upload maxBytes float");
-expectRange(() => conn.sftp.upload("/a", "/b", {{ mode: -1 }}), "upload mode -1");
-expectRange(() => conn.sftp.upload("/a", "/b", {{ mode: 0o10000 }}), "upload mode > 0o7777");
-expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.upload("", "/b"), "upload empty local");
-expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.upload("a\0b", "/b"), "upload NUL local");
-expectCode("VAEL_SSH_LIMIT", () => conn.sftp.upload("a".repeat(4097), "/b"), "upload >4096 local");
-expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.upload("/a", ""), "upload empty remote");
-expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.upload("/a", "b".repeat(4097)), "upload >4096 remote");
+expectType(() => conn.sftp.uploadSync(), "upload 0 args");
+expectType(() => conn.sftp.uploadSync("/a"), "upload 1 arg");
+expectType(() => conn.sftp.uploadSync("/a", "/b", {{}}, 1), "upload 4 args");
+expectType(() => conn.sftp.uploadSync(123, "/b"), "upload localPath non-string");
+expectType(() => conn.sftp.uploadSync("/a", 123), "upload remotePath non-string");
+expectType(() => conn.sftp.uploadSync("/a", "/b", null), "upload null opts");
+expectType(() => conn.sftp.uploadSync("/a", "/b", []), "upload array opts");
+expectType(() => conn.sftp.uploadSync("/a", "/b", {{ unknown: true }}), "upload unknown key");
+expectType(() => conn.sftp.uploadSync("/a", "/b", {{ maxBytes: "1" }}), "upload maxBytes string");
+expectType(() => conn.sftp.uploadSync("/a", "/b", {{ overwrite: 1 }}), "upload overwrite number");
+expectType(() => conn.sftp.uploadSync("/a", "/b", {{ mode: "1" }}), "upload mode string");
+expectType(() => conn.sftp.uploadSync("/a", "/b", {{ followSymlinks: 1 }}), "upload followSymlinks number");
+expectType(() => conn.sftp.uploadSync("/a", "/b", {{ get overwrite() {{ return true; }} }}), "upload getter");
+expectRange(() => conn.sftp.uploadSync("/a", "/b", {{ maxBytes: 0 }}), "upload maxBytes 0");
+expectRange(() => conn.sftp.uploadSync("/a", "/b", {{ maxBytes: 536870913 }}), "upload maxBytes > 512MiB");
+expectRange(() => conn.sftp.uploadSync("/a", "/b", {{ maxBytes: 1.5 }}), "upload maxBytes float");
+expectRange(() => conn.sftp.uploadSync("/a", "/b", {{ mode: -1 }}), "upload mode -1");
+expectRange(() => conn.sftp.uploadSync("/a", "/b", {{ mode: 0o10000 }}), "upload mode > 0o7777");
+expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.uploadSync("", "/b"), "upload empty local");
+expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.uploadSync("a\0b", "/b"), "upload NUL local");
+expectCode("VAEL_SSH_LIMIT", () => conn.sftp.uploadSync("a".repeat(4097), "/b"), "upload >4096 local");
+expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.uploadSync("/a", ""), "upload empty remote");
+expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.uploadSync("/a", "b".repeat(4097)), "upload >4096 remote");
 
 // download arity & options validation
-expectType(() => conn.sftp.download(), "download 0 args");
-expectType(() => conn.sftp.download("/a"), "download 1 arg");
-expectType(() => conn.sftp.download("/a", "/b", {{}}, 1), "download 4 args");
-expectType(() => conn.sftp.download(123, "/b"), "download remotePath non-string");
-expectType(() => conn.sftp.download("/a", 123), "download localPath non-string");
-expectType(() => conn.sftp.download("/a", "/b", null), "download null opts");
-expectType(() => conn.sftp.download("/a", "/b", {{ mode: 0o600 }}), "download mode rejected");
-expectType(() => conn.sftp.download("/a", "/b", {{ followSymlinks: true }}), "download followSymlinks rejected");
-expectType(() => conn.sftp.download("/a", "/b", {{ unknown: true }}), "download unknown key");
-expectType(() => conn.sftp.download("/a", "/b", {{ maxBytes: "1" }}), "download maxBytes string");
-expectType(() => conn.sftp.download("/a", "/b", {{ overwrite: 1 }}), "download overwrite number");
-expectRange(() => conn.sftp.download("/a", "/b", {{ maxBytes: 0 }}), "download maxBytes 0");
-expectRange(() => conn.sftp.download("/a", "/b", {{ maxBytes: 536870913 }}), "download maxBytes > 512MiB");
-expectRange(() => conn.sftp.download("/a", "/b", {{ maxBytes: 1.5 }}), "download maxBytes float");
-expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.download("", "/b"), "download empty remote");
-expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.download("a".repeat(4097), "/b"), "download >4096 remote");
-expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.download("/a", ""), "download empty local");
-expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.download("/a", "b\0c"), "download NUL local");
-expectCode("VAEL_SSH_LIMIT", () => conn.sftp.download("/a", "b".repeat(4097)), "download >4096 local");
+expectType(() => conn.sftp.downloadSync(), "download 0 args");
+expectType(() => conn.sftp.downloadSync("/a"), "download 1 arg");
+expectType(() => conn.sftp.downloadSync("/a", "/b", {{}}, 1), "download 4 args");
+expectType(() => conn.sftp.downloadSync(123, "/b"), "download remotePath non-string");
+expectType(() => conn.sftp.downloadSync("/a", 123), "download localPath non-string");
+expectType(() => conn.sftp.downloadSync("/a", "/b", null), "download null opts");
+expectType(() => conn.sftp.downloadSync("/a", "/b", {{ mode: 0o600 }}), "download mode rejected");
+expectType(() => conn.sftp.downloadSync("/a", "/b", {{ followSymlinks: true }}), "download followSymlinks rejected");
+expectType(() => conn.sftp.downloadSync("/a", "/b", {{ unknown: true }}), "download unknown key");
+expectType(() => conn.sftp.downloadSync("/a", "/b", {{ maxBytes: "1" }}), "download maxBytes string");
+expectType(() => conn.sftp.downloadSync("/a", "/b", {{ overwrite: 1 }}), "download overwrite number");
+expectRange(() => conn.sftp.downloadSync("/a", "/b", {{ maxBytes: 0 }}), "download maxBytes 0");
+expectRange(() => conn.sftp.downloadSync("/a", "/b", {{ maxBytes: 536870913 }}), "download maxBytes > 512MiB");
+expectRange(() => conn.sftp.downloadSync("/a", "/b", {{ maxBytes: 1.5 }}), "download maxBytes float");
+expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.downloadSync("", "/b"), "download empty remote");
+expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.downloadSync("a".repeat(4097), "/b"), "download >4096 remote");
+expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.downloadSync("/a", ""), "download empty local");
+expectCode("VAEL_SSH_ARGUMENT", () => conn.sftp.downloadSync("/a", "b\0c"), "download NUL local");
+expectCode("VAEL_SSH_LIMIT", () => conn.sftp.downloadSync("/a", "b".repeat(4097)), "download >4096 local");
 
 // Validation order parity: JS types/options before path content validation
-expectType(() => conn.sftp.readDir("", {{ unknown: 1 }}), "readDir empty path + unknown opt");
-expectRange(() => conn.sftp.readDir("", {{ maxEntries: 0 }}), "readDir empty path + range opt");
-expectType(() => conn.sftp.mkdir("", {{ unknown: 1 }}), "mkdir empty path + unknown opt");
-expectRange(() => conn.sftp.mkdir("", {{ mode: -1 }}), "mkdir empty path + range opt");
-expectType(() => conn.sftp.upload("", "/b", {{ unknown: 1 }}), "upload empty local + unknown opt");
-expectRange(() => conn.sftp.download("/a", "", {{ maxBytes: 0 }}), "download empty local + range opt");
+expectType(() => conn.sftp.readDirSync("", {{ unknown: 1 }}), "readDir empty path + unknown opt");
+expectRange(() => conn.sftp.readDirSync("", {{ maxEntries: 0 }}), "readDir empty path + range opt");
+expectType(() => conn.sftp.mkdirSync("", {{ unknown: 1 }}), "mkdir empty path + unknown opt");
+expectRange(() => conn.sftp.mkdirSync("", {{ mode: -1 }}), "mkdir empty path + range opt");
+expectType(() => conn.sftp.uploadSync("", "/b", {{ unknown: 1 }}), "upload empty local + unknown opt");
+expectRange(() => conn.sftp.downloadSync("/a", "", {{ maxBytes: 0 }}), "download empty local + range opt");
 
 // SharedArrayBuffer-backed Uint8Array rejected with TypeError
 const sab = new SharedArrayBuffer(16);
 const sabView = new Uint8Array(sab);
-expectType(() => conn.exec(sabView), "exec SharedArrayBuffer");
+expectType(() => conn.execSync(sabView), "exec SharedArrayBuffer");
 
 if (conn.closed !== false) throw Error("validation errors closed connection");
 
-conn.close();
+conn.closeSync();
 if (conn.closed !== true) throw Error("conn.close did not close");
 
-expectType(() => conn.sftp.stat(123), "closed stat non-string");
-expectType(() => conn.sftp.readDir("/a", {{ unknown: 1 }}), "closed readDir unknown opt");
-expectRange(() => conn.sftp.mkdir("/a", {{ mode: -1 }}), "closed mkdir range opt");
-expectCode("VAEL_SSH_CLOSED", () => conn.sftp.stat(""), "closed stat empty path");
-expectCode("VAEL_SSH_CLOSED", () => conn.sftp.stat("/a"), "stat after close");
-expectCode("VAEL_SSH_CLOSED", () => conn.sftp.readDir("/a"), "readDir after close");
-expectCode("VAEL_SSH_CLOSED", () => conn.sftp.mkdir("/a"), "mkdir after close");
-expectCode("VAEL_SSH_CLOSED", () => conn.sftp.remove("/a"), "remove after close");
-expectCode("VAEL_SSH_CLOSED", () => conn.sftp.rmdir("/a"), "rmdir after close");
-expectCode("VAEL_SSH_CLOSED", () => conn.sftp.upload("/a", "/b"), "upload after close");
-expectCode("VAEL_SSH_CLOSED", () => conn.sftp.download("/a", "/b"), "download after close");
+expectType(() => conn.sftp.statSync(123), "closed stat non-string");
+expectType(() => conn.sftp.readDirSync("/a", {{ unknown: 1 }}), "closed readDir unknown opt");
+expectRange(() => conn.sftp.mkdirSync("/a", {{ mode: -1 }}), "closed mkdir range opt");
+expectCode("VAEL_SSH_CLOSED", () => conn.sftp.statSync(""), "closed stat empty path");
+expectCode("VAEL_SSH_CLOSED", () => conn.sftp.statSync("/a"), "stat after close");
+expectCode("VAEL_SSH_CLOSED", () => conn.sftp.readDirSync("/a"), "readDir after close");
+expectCode("VAEL_SSH_CLOSED", () => conn.sftp.mkdirSync("/a"), "mkdir after close");
+expectCode("VAEL_SSH_CLOSED", () => conn.sftp.removeSync("/a"), "remove after close");
+expectCode("VAEL_SSH_CLOSED", () => conn.sftp.rmdirSync("/a"), "rmdir after close");
+expectCode("VAEL_SSH_CLOSED", () => conn.sftp.uploadSync("/a", "/b"), "upload after close");
+expectCode("VAEL_SSH_CLOSED", () => conn.sftp.downloadSync("/a", "/b"), "download after close");
 "#,
             port = fixture.port,
             password = js_string(TEST_PASSWORD),
@@ -1552,9 +1560,9 @@ expectCode("VAEL_SSH_CLOSED", () => conn.sftp.download("/a", "/b"), "download af
 
         run_js(&format!(
             r#"
-import {{ connect }} from "vael:ssh";
+import {{ connectSync }} from "vael:ssh";
 
-const conn = connect({{
+const conn = connectSync({{
     host: "127.0.0.1",
     port: {port},
     username: {username},
@@ -1573,7 +1581,7 @@ function text(bytes) {{
     return out;
 }}
 
-const execRes = conn.exec("printf 'lite-agent-ok'");
+const execRes = conn.execSync("printf 'lite-agent-ok'");
 if (execRes.status !== 0 || text(execRes.stdout) !== "lite-agent-ok") {{
     throw Error("agent exec failed");
 }}
@@ -1582,14 +1590,14 @@ if (Object.getPrototypeOf(conn.sftp) !== null || !Object.isFrozen(conn.sftp)) {{
     throw Error("conn.sftp must be frozen null-prototype");
 }}
 
-conn.sftp.mkdir({remote_dir}, {{ mode: 0o750 }});
-const dirStat = conn.sftp.stat({remote_dir});
+conn.sftp.mkdirSync({remote_dir}, {{ mode: 0o750 }});
+const dirStat = conn.sftp.statSync({remote_dir});
 if (!dirStat.isDir || dirStat.isFile || dirStat.isSymlink) throw Error("dir stat flags");
 if (!Object.isFrozen(dirStat) || Object.getPrototypeOf(dirStat) !== null) {{
     throw Error("dirStat must be frozen null-prototype");
 }}
 
-const upRes = conn.sftp.upload({local_src}, {remote_file}, {{
+const upRes = conn.sftp.uploadSync({local_src}, {remote_file}, {{
     maxBytes: 1024 * 1024,
     overwrite: true,
     mode: 0o640,
@@ -1602,7 +1610,7 @@ if (!Object.isFrozen(upRes) || Object.getPrototypeOf(upRes) !== null) {{
 
 let overwriteRejected = false;
 try {{
-    conn.sftp.upload({local_src}, {remote_file}, {{ overwrite: false }});
+    conn.sftp.uploadSync({local_src}, {remote_file}, {{ overwrite: false }});
 }} catch (err) {{
     if (err.name !== "SshError" || err.code !== "VAEL_SSH_SFTP") throw err;
     overwriteRejected = true;
@@ -1611,14 +1619,14 @@ if (!overwriteRejected || conn.closed) throw Error("overwrite: false recovery fa
 
 let uploadLimitRejected = false;
 try {{
-    conn.sftp.upload({local_src}, {remote_file}, {{ maxBytes: 16 }});
+    conn.sftp.uploadSync({local_src}, {remote_file}, {{ maxBytes: 16 }});
 }} catch (err) {{
     if (err.name !== "SshError" || err.code !== "VAEL_SSH_LIMIT") throw err;
     uploadLimitRejected = true;
 }}
 if (!uploadLimitRejected || conn.closed) throw Error("upload maxBytes limit closed connection");
 
-const fileStat = conn.sftp.stat({remote_file});
+const fileStat = conn.sftp.statSync({remote_file});
 if (fileStat.size !== {payload_len} || !fileStat.isFile || fileStat.isDir || fileStat.isSymlink) {{
     throw Error("file stat mismatch");
 }}
@@ -1629,7 +1637,7 @@ if (!Object.isFrozen(fileStat) || Object.getPrototypeOf(fileStat) !== null) {{
     throw Error("fileStat must be frozen null-prototype");
 }}
 
-const entries = conn.sftp.readDir({remote_dir});
+const entries = conn.sftp.readDirSync({remote_dir});
 if (!Array.isArray(entries) || !Object.isFrozen(entries)) throw Error("entries must be frozen array");
 if (entries.length !== 1 || entries[0].name !== "payload.bin") throw Error("readDir entry mismatch");
 if (typeof entries[0].longName !== "string" || entries[0].longName.length === 0) throw Error("longName");
@@ -1640,18 +1648,18 @@ if (!Object.isFrozen(entries[0].stat) || Object.getPrototypeOf(entries[0].stat) 
     throw Error("entry.stat must be frozen null-prototype");
 }}
 
-conn.sftp.upload({local_src}, {remote_file_2});
+conn.sftp.uploadSync({local_src}, {remote_file_2});
 let dirLimitRejected = false;
 try {{
-    conn.sftp.readDir({remote_dir}, {{ maxEntries: 1 }});
+    conn.sftp.readDirSync({remote_dir}, {{ maxEntries: 1 }});
 }} catch (err) {{
     if (err.name !== "SshError" || err.code !== "VAEL_SSH_LIMIT") throw err;
     dirLimitRejected = true;
 }}
 if (!dirLimitRejected || conn.closed) throw Error("readDir maxEntries limit closed connection");
-conn.sftp.remove({remote_file_2});
+conn.sftp.removeSync({remote_file_2});
 
-const dlRes = conn.sftp.download({remote_file}, {local_dst}, {{
+const dlRes = conn.sftp.downloadSync({remote_file}, {local_dst}, {{
     maxBytes: 1024 * 1024,
     overwrite: false,
 }});
@@ -1662,7 +1670,7 @@ if (!Object.isFrozen(dlRes) || Object.getPrototypeOf(dlRes) !== null) {{
 
 let dlLimitRejected = false;
 try {{
-    conn.sftp.download({remote_file}, {local_too_big}, {{ maxBytes: 16, overwrite: true }});
+    conn.sftp.downloadSync({remote_file}, {local_too_big}, {{ maxBytes: 16, overwrite: true }});
 }} catch (err) {{
     if (err.name !== "SshError" || err.code !== "VAEL_SSH_LIMIT") throw err;
     dlLimitRejected = true;
@@ -1671,7 +1679,7 @@ if (!dlLimitRejected || conn.closed) throw Error("download maxBytes limit closed
 
 let missingFailed = false;
 try {{
-    conn.sftp.stat({remote_missing});
+    conn.sftp.statSync({remote_missing});
 }} catch (err) {{
     if (err.name !== "SshError" || err.code !== "VAEL_SSH_SFTP") throw err;
     if (String(err.message).includes("secret-missing-name")) throw Error("error echoed path");
@@ -1679,28 +1687,28 @@ try {{
 }}
 if (!missingFailed || conn.closed) throw Error("VAEL_SSH_SFTP recovery failed");
 
-const followUp = conn.exec("printf 'still-open'");
+const followUp = conn.execSync("printf 'still-open'");
 if (followUp.status !== 0 || text(followUp.stdout) !== "still-open") {{
     throw Error("follow-up exec after VAEL_SSH_SFTP failed");
 }}
 
-conn.sftp.remove({remote_file});
-conn.sftp.rmdir({remote_dir});
+conn.sftp.removeSync({remote_file});
+conn.sftp.rmdirSync({remote_dir});
 
 let afterRmFailed = false;
 try {{
-    conn.sftp.stat({remote_dir});
+    conn.sftp.statSync({remote_dir});
 }} catch (err) {{
     if (err.name !== "SshError" || err.code !== "VAEL_SSH_SFTP") throw err;
     afterRmFailed = true;
 }}
 if (!afterRmFailed || conn.closed) throw Error("stat after rmdir recovery failed");
 
-conn.close();
+conn.closeSync();
 if (!conn.closed) throw Error("conn.closed must be true");
 let closedFailed = false;
 try {{
-    conn.sftp.stat({remote_dir});
+    conn.sftp.statSync({remote_dir});
 }} catch (err) {{
     if (err.name !== "SshError" || err.code !== "VAEL_SSH_CLOSED") throw err;
     closedFailed = true;
@@ -1723,5 +1731,141 @@ if (!closedFailed) throw Error("sftp after close succeeded");
 
         assert_eq!(fs::read(&local_dst).expect("read downloaded"), payload);
         assert!(!local_too_big.exists());
+    }
+
+    #[test]
+    fn using_dispose_and_omitted_async_surface() {
+        let f1 = password_server(7, TEST_PASSWORD, Reply::Fixed(b"one\n", 0));
+        let f2 = password_server(7, TEST_PASSWORD, Reply::Fixed(b"two\n", 0));
+        let blob = js_bytes(&host_key_blob(7));
+        run_js(&format!(
+            r#"
+import {{ connectSync }} from "vael:ssh";
+
+let leaked1 = null;
+{{
+    using conn1 = connectSync({{
+        host: "127.0.0.1",
+        port: {port1},
+        username: "fixture",
+        password: {password},
+        hostKey: {blob},
+        connectTimeoutMs: 5000,
+        execTimeoutMs: 5000,
+    }});
+    leaked1 = conn1;
+
+    // Async APIs must be omitted in vjs-lite.
+    if (conn1.exec !== undefined) throw Error("vjs-lite must omit conn.exec");
+    if (conn1.close !== undefined) throw Error("vjs-lite must omit conn.close");
+    if (typeof Symbol.asyncDispose === "symbol" && conn1[Symbol.asyncDispose] !== undefined) {{
+        throw Error("vjs-lite must omit [Symbol.asyncDispose]");
+    }}
+    for (const asyncMethod of ["stat", "readDir", "mkdir", "remove", "rmdir", "upload", "download"]) {{
+        if (conn1.sftp[asyncMethod] !== undefined) {{
+            throw Error(`vjs-lite must omit sftp.${{asyncMethod}}`);
+        }}
+    }}
+    if (typeof conn1[Symbol.dispose] !== "function") {{
+        throw Error("conn1[Symbol.dispose] missing");
+    }}
+    const res = conn1.execSync("using-ok");
+    if (res.status !== 0) throw Error("execSync failed");
+}}
+if (!leaked1 || !leaked1.closed) throw Error("using did not close connection on normal exit");
+
+let leaked2 = null;
+try {{
+    using conn2 = connectSync({{
+        host: "127.0.0.1",
+        port: {port2},
+        username: "fixture",
+        password: {password},
+        hostKey: {blob},
+        connectTimeoutMs: 5000,
+        execTimeoutMs: 5000,
+    }});
+    leaked2 = conn2;
+    throw new Error("inner-boom");
+}} catch (err) {{
+    if (err.message !== "inner-boom") throw err;
+}}
+if (!leaked2 || !leaked2.closed) throw Error("using did not close connection on throw");
+"#,
+            port1 = f1.port,
+            port2 = f2.port,
+            password = js_string(TEST_PASSWORD),
+            blob = blob,
+        ));
+        let fin1 = f1.finish();
+        let fin2 = f2.finish();
+        assert_eq!(fin1.commands, vec![b"using-ok".to_vec()]);
+        assert!(fin2.commands.is_empty());
+    }
+
+    #[test]
+    fn symbol_dispose_rejects_forged_this_proxy_and_overridden_close_sync() {
+        let fixture = password_server(7, TEST_PASSWORD, Reply::Fixed(b"ok\n", 0));
+        let blob = js_bytes(&host_key_blob(7));
+        run_js(&format!(
+            r#"
+import {{ connectSync }} from "vael:ssh";
+
+const conn = connectSync({{
+    host: "127.0.0.1",
+    port: {port},
+    username: "fixture",
+    password: {password},
+    hostKey: {blob},
+    connectTimeoutMs: 5000,
+    execTimeoutMs: 5000,
+}});
+
+const proto = Object.getPrototypeOf(conn);
+if (!Object.isFrozen(proto)) throw Error("SshConnection prototype must be frozen");
+const desc = Object.getOwnPropertyDescriptor(proto, Symbol.dispose);
+if (!desc || typeof desc.value !== "function") throw Error("missing [Symbol.dispose]");
+if (desc.enumerable !== false || desc.writable !== false || desc.configurable !== false) {{
+    throw Error("unexpected [Symbol.dispose] descriptor flags");
+}}
+
+let hijacked = false;
+const inherited = Object.create(conn);
+Object.defineProperty(inherited, "closeSync", {{ value() {{ hijacked = true; }} }});
+
+const forged = [
+    null,
+    undefined,
+    42,
+    "str",
+    {{}},
+    {{ closeSync() {{ hijacked = true; }} }},
+    new Proxy(conn, {{}}),
+    inherited,
+];
+
+for (const receiver of forged) {{
+    let caught = null;
+    try {{
+        proto[Symbol.dispose].call(receiver);
+    }} catch (err) {{
+        caught = err;
+    }}
+    if (!(caught instanceof TypeError)) {{
+        throw Error(`expected TypeError for forged receiver, got ${{caught}}`);
+    }}
+}}
+
+if (hijacked) throw Error("forged receiver invoked overridden closeSync");
+if (conn.closed) throw Error("forged receiver closed genuine connection");
+
+conn[Symbol.dispose]();
+if (!conn.closed) throw Error("genuine conn[Symbol.dispose]() did not close connection");
+"#,
+            port = fixture.port,
+            password = js_string(TEST_PASSWORD),
+            blob = blob,
+        ));
+        let _ = fixture.finish();
     }
 }

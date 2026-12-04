@@ -60,7 +60,7 @@ Built-ins are imported strictly by canonical `vael:*` or `node:*` specifiers (ba
 | `vael:template` | Go `text/template` + Sprig helpers with `htmlEscape` | Both | [vael:template](https://vaeljs.com/modules/vael-template/) |
 | `vael:archive` | Hardened `tar`, `tar.gz`, `tar.zst`, and `zip` pack/unpack/list/read/extract/create (8 sync; +4 async on `vjs`) | Both | [vael:archive](https://vaeljs.com/modules/vael-archive/) |
 | `vael:fs`, `vael:fs/acl` | Bounded sync filesystem ops, `writeFileAtomic`, POSIX modes/ACLs, xattrs, and Windows DACLs | Both | [vael:fs](https://vaeljs.com/modules/vael-fs/) |
-| `vael:ssh` | Sync SSH exec and SFTP (`conn.sftp.*`), `agentSocket` / Windows pipe agent, mandatory host trust (`hostKey` / `knownHosts`) | Both | [vael:ssh](https://vaeljs.com/modules/vael-ssh/) |
+| `vael:ssh` | Async-first (`vjs`) and `*Sync` SSH exec & SFTP (`conn.sftp.*`), `agentSocket` / Windows pipe agent, mandatory host trust (`hostKey` / `knownHosts`) | Both | [vael:ssh](https://vaeljs.com/modules/vael-ssh/) |
 | `vael:crypto` | AES-GCM/CBC, SHA-2, HMAC, BLAKE2b/2s/3, PBKDF2, bcrypt, Shamir (18 sync; +7 async on `vjs`) | Both | [vael:crypto](https://vaeljs.com/modules/vael-crypto/) |
 | `vael:age` | X25519 binary age v1 encryption & decryption | `vjs` | [vael:age](https://vaeljs.com/modules/vael-age/) |
 | `vael:os`, `vael:os/dirs`, `vael:path` | Host target constants, OS release probe, XDG/SpecialFolder dirs, and lexical POSIX/Win32 paths | Both | [vael:os](https://vaeljs.com/modules/vael-os/), [vael:path](https://vaeljs.com/modules/vael-path/) |

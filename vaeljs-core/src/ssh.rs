@@ -2,25 +2,39 @@
 //!
 //! All engine-neutral SSH session management, mandatory host-key / `known_hosts`
 //! verification, credential validation & `Zeroizing` wiping, bounded deadlines,
-//! handle lifecycle, and `VAEL_SSH_*` error codes live in [`vaeljs_ssh_core`].
-//! This module validates V8 JavaScript arguments, translates them into
-//! `vaeljs_ssh_core` types, manages the per-isolate [`SshState`] in `OpState`,
-//! and builds null-prototype result objects for [`crate::builtins`].
+//! and `VAEL_SSH_*` error codes live in [`vaeljs_ssh_core`]. This module parses
+//! V8 JavaScript arguments into pure-Rust `Send` values inside `PinScope`,
+//! manages per-connection resources in `OpState::resource_table` with a
+//! non-blocking `in_flight` guard and abortive [`ShutdownHandle`], offloads
+//! blocking SSH/SFTP I/O for async ops onto a dedicated bounded SSH blocking
+//! pool, and builds null-prototype result objects for [`crate::builtins`].
 
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use deno_core::FromV8;
 use deno_core::OpState;
+use deno_core::Resource;
+use deno_core::ResourceId;
+use deno_core::ToV8;
 use deno_core::op2;
 use deno_core::v8;
+use deno_error::JsErrorBox;
 use vaeljs_ssh_core::{
-    AuthConfig, ConnectOptions, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_EXEC_TIMEOUT_MS,
-    DEFAULT_SFTP_MAX_BYTES, DEFAULT_SFTP_TIMEOUT_MS, HARD_MAX_SFTP_BYTES, HostTrust,
+    AuthConfig, ConnectOptions, Connection, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_EXEC_TIMEOUT_MS,
+    DEFAULT_SFTP_MAX_BYTES, DEFAULT_SFTP_TIMEOUT_MS, ExecOutput, HARD_MAX_SFTP_BYTES, HostTrust,
     MAX_AGENT_SOCKET_BYTES, MAX_COMMAND_BYTES, MAX_CONNECT_TIMEOUT_MS, MAX_EXEC_TIMEOUT_MS,
-    MAX_HOST_BYTES, MAX_HOST_KEY_BYTES, MAX_KNOWN_HOSTS_BYTES, MAX_PASSPHRASE_BYTES,
-    MAX_PASSWORD_BYTES, MAX_PRIVATE_KEY_BYTES, MAX_SFTP_DIR_ENTRIES, MAX_SFTP_PATH_BYTES,
-    MAX_SFTP_TIMEOUT_MS, MAX_USERNAME_BYTES, SftpDirEntry, SftpStat, SftpTransferOptions,
-    SftpTransferResult, SshError, SshState, Zeroizing, validate_host, validate_username,
+    MAX_HOST_BYTES, MAX_HOST_KEY_BYTES, MAX_KNOWN_HOSTS_BYTES, MAX_OPEN_CONNECTIONS,
+    MAX_PASSPHRASE_BYTES, MAX_PASSWORD_BYTES, MAX_PRIVATE_KEY_BYTES, MAX_SFTP_DIR_ENTRIES,
+    MAX_SFTP_PATH_BYTES, MAX_SFTP_TIMEOUT_MS, MAX_USERNAME_BYTES, SftpDirEntry, SftpStat,
+    SftpTransferOptions, SftpTransferResult, ShutdownHandle, SshError, Zeroizing, validate_host,
+    validate_username,
 };
 
 /// V8 binding-level or core SSH failure carried back to `vael.js` as data.
@@ -58,6 +72,316 @@ fn argument_error() -> BindingError {
 
 fn internal_error() -> BindingError {
     BindingError::Ssh(SshError::internal())
+}
+
+// ---------------------------------------------------------------------------
+// Per-isolate concurrency, slot reservation, and abortive resource lifecycle
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct SshCounts {
+    open_connections: AtomicUsize,
+}
+
+struct SshBlockingPool(Option<tokio::runtime::Runtime>);
+
+impl SshBlockingPool {
+    fn new() -> std::io::Result<Self> {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(64)
+            .thread_name("vaeljs-ssh")
+            .build()
+            .map(|rt| Self(Some(rt)))
+    }
+
+    fn handle(&self) -> Option<&tokio::runtime::Handle> {
+        self.0.as_ref().map(tokio::runtime::Runtime::handle)
+    }
+}
+
+impl Drop for SshBlockingPool {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+struct SshState {
+    pool: Mutex<Option<SshBlockingPool>>,
+    counts: Arc<SshCounts>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl SshState {
+    fn new() -> Self {
+        Self {
+            pool: Mutex::new(None),
+            counts: Arc::new(SshCounts::default()),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn spawn_blocking<F, R>(&self, work: F) -> Result<tokio::task::JoinHandle<R>, BindingError>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(BindingError::Ssh(SshError::Closed));
+        }
+        let mut guard = self.pool.lock().map_err(|_| internal_error())?;
+        if guard.is_none() {
+            let pool = SshBlockingPool::new().map_err(|_| internal_error())?;
+            *guard = Some(pool);
+        }
+        let Some(handle) = guard.as_ref().and_then(SshBlockingPool::handle) else {
+            return Err(internal_error());
+        };
+        Ok(handle.spawn_blocking(work))
+    }
+}
+
+impl Drop for SshState {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.pool.lock() {
+            drop(guard.take());
+        }
+    }
+}
+
+fn spawn_blocking_work<F, R>(
+    state: &Rc<RefCell<OpState>>,
+    work: F,
+) -> Result<tokio::task::JoinHandle<R>, BindingError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let borrowed = state.borrow();
+    let Some(ssh_state) = borrowed.try_borrow::<SshState>() else {
+        return Err(internal_error());
+    };
+    ssh_state.spawn_blocking(work)
+}
+
+/// RAII reservation against [`MAX_OPEN_CONNECTIONS`] acquired before dialing TCP.
+struct SlotReservation {
+    counts: Option<Arc<SshCounts>>,
+}
+
+impl SlotReservation {
+    fn reserve(counts: &Arc<SshCounts>) -> Result<Self, SshError> {
+        counts
+            .open_connections
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < MAX_OPEN_CONNECTIONS).then_some(current + 1)
+            })
+            .map_err(|_| SshError::limit("too many open SSH connections"))?;
+        Ok(Self {
+            counts: Some(Arc::clone(counts)),
+        })
+    }
+
+    fn disarm(mut self) -> Arc<SshCounts> {
+        self.counts
+            .take()
+            .expect("SlotReservation disarmed more than once")
+    }
+}
+
+impl Drop for SlotReservation {
+    fn drop(&mut self) {
+        if let Some(counts) = self.counts.take() {
+            counts.open_connections.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+struct SshConnInner {
+    conn: Mutex<Option<Connection>>,
+    shutdown: ShutdownHandle,
+    closed: AtomicBool,
+    in_flight: AtomicBool,
+    open_slot_held: AtomicBool,
+    counts: Arc<SshCounts>,
+}
+
+impl SshConnInner {
+    fn new(conn: Connection, counts: Arc<SshCounts>) -> Self {
+        let shutdown = conn.shutdown_handle();
+        Self {
+            conn: Mutex::new(Some(conn)),
+            shutdown,
+            closed: AtomicBool::new(false),
+            in_flight: AtomicBool::new(false),
+            open_slot_held: AtomicBool::new(true),
+            counts,
+        }
+    }
+
+    /// Marks the connection closed, shuts down the socket immediately,
+    /// releases the open-connection slot once, and drops `Connection` if
+    /// uncontended.
+    fn close_abortive(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.shutdown.shutdown();
+        if self.open_slot_held.swap(false, Ordering::AcqRel) {
+            self.counts.open_connections.fetch_sub(1, Ordering::AcqRel);
+        }
+        if let Ok(mut guard) = self.conn.try_lock() {
+            drop(guard.take());
+        }
+    }
+}
+
+struct SshConnectionResource {
+    inner: Arc<SshConnInner>,
+}
+
+impl Resource for SshConnectionResource {
+    fn name(&self) -> Cow<'_, str> {
+        "vael::ssh::Connection".into()
+    }
+}
+
+impl Drop for SshConnectionResource {
+    fn drop(&mut self) {
+        self.inner.close_abortive();
+    }
+}
+
+/// Non-blocking RAII gate enforcing one in-flight operation per connection.
+struct InFlightGuard {
+    inner: Arc<SshConnInner>,
+}
+
+impl InFlightGuard {
+    fn acquire(inner: &Arc<SshConnInner>) -> Result<Self, (SshError, bool)> {
+        if inner
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return if inner.closed.load(Ordering::Acquire) {
+                Err((SshError::Closed, true))
+            } else {
+                Err((SshError::busy(), false))
+            };
+        }
+        let guard = Self {
+            inner: Arc::clone(inner),
+        };
+        if inner.closed.load(Ordering::Acquire) {
+            drop(guard);
+            return Err((SshError::Closed, true));
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.inner.in_flight.store(false, Ordering::Release);
+    }
+}
+
+fn acquire_connection_and_guard(
+    op_state: &OpState,
+    rid: ResourceId,
+) -> Result<(Arc<SshConnInner>, InFlightGuard), (SshError, bool)> {
+    let Ok(resource) = op_state.resource_table.get::<SshConnectionResource>(rid) else {
+        return Err((SshError::Closed, true));
+    };
+    let inner = Arc::clone(&resource.inner);
+    if inner.closed.load(Ordering::Acquire) {
+        return Err((SshError::Closed, true));
+    }
+    let guard = InFlightGuard::acquire(&inner)?;
+    Ok((inner, guard))
+}
+
+fn remove_closed_resource(op_state: &mut OpState, rid: ResourceId) {
+    let _ = op_state.resource_table.take::<SshConnectionResource>(rid);
+}
+
+fn close_connection_rid(op_state: &mut OpState, rid: ResourceId) -> bool {
+    let Ok(resource) = op_state.resource_table.take::<SshConnectionResource>(rid) else {
+        return false;
+    };
+    resource.inner.close_abortive();
+    true
+}
+
+struct PanicCloseGuard<'a> {
+    inner: &'a Arc<SshConnInner>,
+}
+
+impl Drop for PanicCloseGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let mut guard = self
+                .inner
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = None;
+            drop(guard);
+            self.inner.close_abortive();
+        }
+    }
+}
+
+/// Executes `op` while holding `inner.conn` under `_in_flight`.
+///
+/// Always drops the `MutexGuard<Option<Connection>>` and any panic-unwind guard
+/// before `_in_flight` drops.
+fn run_on_connection<R>(
+    inner: &Arc<SshConnInner>,
+    _in_flight: InFlightGuard,
+    op: impl FnOnce(&mut Connection) -> Result<R, SshError>,
+) -> Result<R, (SshError, bool)> {
+    // Declared after `_in_flight` so it drops before `_in_flight` releases
+    // `in_flight = false` if `op` panics.
+    let _panic_guard = PanicCloseGuard { inner };
+    let Ok(mut guard) = inner.conn.lock() else {
+        inner.close_abortive();
+        return Err((SshError::Closed, true));
+    };
+    let Some(conn) = guard.as_mut() else {
+        drop(guard);
+        inner.close_abortive();
+        return Err((SshError::Closed, true));
+    };
+    let op_res = op(conn);
+    let conn_closed = conn.is_closed();
+    let abort_closed = inner.closed.load(Ordering::Acquire);
+    if conn_closed || abort_closed {
+        *guard = None;
+    }
+    drop(guard);
+    let post_abort_closed = inner.closed.load(Ordering::Acquire);
+    if post_abort_closed
+        && !conn_closed
+        && !abort_closed
+        && let Ok(mut g) = inner.conn.lock()
+    {
+        *g = None;
+    }
+    if conn_closed || abort_closed || post_abort_closed {
+        inner.close_abortive();
+    }
+    match op_res {
+        Ok(val) => Ok(val),
+        Err(err) => {
+            if abort_closed || post_abort_closed {
+                Err((SshError::Closed, true))
+            } else {
+                Err((err, conn_closed))
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -141,6 +465,18 @@ fn failure_closed<'s>(
     object.into()
 }
 
+fn error_response<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    error: BindingError,
+    closed: bool,
+) -> v8::Local<'s, v8::Value> {
+    if closed {
+        failure_closed(scope, error)
+    } else {
+        failure(scope, error)
+    }
+}
+
 fn bytes_to_v8<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     bytes: Vec<u8>,
@@ -172,12 +508,6 @@ fn optional_string(
 }
 
 /// Encode one V8 string as UTF-8 without silently replacing a lone surrogate.
-///
-/// `to_rust_string_lossy` substitutes U+FFFD for an unpaired surrogate, which
-/// would quietly change a password or an exact command. V8's UTF-8 writer is
-/// asked for the original code units instead; the result is decoded as strict
-/// UTF-8, so an unpaired surrogate is an argument error rather than a different
-/// value.
 fn copy_string(
     scope: &v8::PinScope<'_, '_>,
     string: v8::Local<'_, v8::String>,
@@ -187,8 +517,6 @@ fn copy_string(
     if length > max {
         return Err(limit_error());
     }
-    // The extra room covers any difference between V8's length count and the
-    // exact encoding, so a write is never silently truncated.
     let capacity = length.checked_add(4).ok_or_else(limit_error)?;
     let mut buffer = Vec::new();
     buffer
@@ -204,9 +532,6 @@ fn copy_string(
 }
 
 /// Copy an optional secret string into a zeroizing buffer.
-///
-/// The intermediate UTF-8 bytes and the returned string are wiped on drop.
-/// Every validation return after this call therefore wipes the parsed copy.
 fn optional_secret_string(
     scope: &v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
@@ -233,11 +558,12 @@ fn optional_secret_string(
         return Err(limit_error());
     }
     buffer.truncate(written);
-    let text = std::str::from_utf8(&buffer).map_err(|_| argument_error())?;
-    // `to_owned` allocates a second buffer; the first is wiped when `buffer`
-    // drops at the end of this function, and the second is wiped by its
-    // `Zeroizing` wrapper.
-    Ok(Some(Zeroizing::new(text.to_owned())))
+    let text = String::from_utf8(std::mem::take(&mut *buffer)).map_err(|err| {
+        // Zeroize rejected secret bytes (e.g., lone-surrogate UTF-8 error).
+        drop(Zeroizing::new(err.into_bytes()));
+        argument_error()
+    })?;
+    Ok(Some(Zeroizing::new(text)))
 }
 
 /// Copy an optional secret `Uint8Array` into a zeroizing buffer.
@@ -353,35 +679,98 @@ fn require_string_value<'s>(
     v8::Local::<v8::String>::try_from(value).map_err(|_| type_error())
 }
 
-fn copy_remote_path(
-    scope: &v8::PinScope<'_, '_>,
-    string: v8::Local<'_, v8::String>,
-) -> Result<String, BindingError> {
-    if string.utf8_length(scope) > MAX_SFTP_PATH_BYTES {
-        return Err(BindingError::Ssh(SshError::argument(
-            "remotePath must be a non-empty path of at most 4096 bytes without NUL bytes",
-        )));
-    }
-    let path = copy_string(scope, string, MAX_SFTP_PATH_BYTES)?;
-    if path.is_empty() || path.as_bytes().contains(&0) {
-        return Err(BindingError::Ssh(SshError::argument(
-            "remotePath must be a non-empty path of at most 4096 bytes without NUL bytes",
-        )));
-    }
-    Ok(path)
+enum RawPath {
+    Value(String),
+    TooLong,
 }
 
-fn copy_local_path(
+fn read_raw_path(
     scope: &v8::PinScope<'_, '_>,
-    string: v8::Local<'_, v8::String>,
-) -> Result<String, BindingError> {
-    let path = copy_string(scope, string, MAX_SFTP_PATH_BYTES)?;
-    if path.is_empty() || path.as_bytes().contains(&0) {
-        return Err(BindingError::Ssh(SshError::argument(
-            "localPath must be a non-empty path without NUL bytes",
-        )));
+    value: v8::Local<'_, v8::Value>,
+) -> Result<RawPath, BindingError> {
+    let string = require_string_value(value)?;
+    if string.utf8_length(scope) > MAX_SFTP_PATH_BYTES {
+        return Ok(RawPath::TooLong);
     }
-    Ok(path)
+    match copy_string(scope, string, MAX_SFTP_PATH_BYTES) {
+        Ok(path) => Ok(RawPath::Value(path)),
+        Err(BindingError::Ssh(SshError::Limit { .. })) => Ok(RawPath::TooLong),
+        Err(err) => Err(err),
+    }
+}
+
+fn validate_remote_path(raw: RawPath) -> Result<String, BindingError> {
+    const MSG: &str = "remotePath must be a non-empty path of at most 4096 bytes without NUL bytes";
+    match raw {
+        RawPath::TooLong => Err(BindingError::Ssh(SshError::argument(MSG))),
+        RawPath::Value(path) if path.is_empty() || path.as_bytes().contains(&0) => {
+            Err(BindingError::Ssh(SshError::argument(MSG)))
+        }
+        RawPath::Value(path) => Ok(path),
+    }
+}
+
+fn validate_local_path(raw: RawPath) -> Result<String, BindingError> {
+    match raw {
+        RawPath::TooLong => Err(limit_error()),
+        RawPath::Value(path) if path.is_empty() || path.as_bytes().contains(&0) => {
+            Err(BindingError::Ssh(SshError::argument(
+                "localPath must be a non-empty path without NUL bytes",
+            )))
+        }
+        RawPath::Value(path) => Ok(path),
+    }
+}
+
+enum RawCommand {
+    Bytes(Vec<u8>),
+    TooLong,
+}
+
+fn read_raw_command(
+    scope: &v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+) -> Result<RawCommand, BindingError> {
+    if let Ok(string) = v8::Local::<v8::String>::try_from(value) {
+        if string.utf8_length(scope) > MAX_COMMAND_BYTES {
+            return Ok(RawCommand::TooLong);
+        }
+        return match copy_string(scope, string, MAX_COMMAND_BYTES) {
+            Ok(s) => Ok(RawCommand::Bytes(s.into_bytes())),
+            Err(BindingError::Ssh(SshError::Limit { .. })) => Ok(RawCommand::TooLong),
+            Err(err) => Err(err),
+        };
+    }
+    let Ok(view) = v8::Local::<v8::Uint8Array>::try_from(value) else {
+        return Err(type_error());
+    };
+    let Some(buffer) = view.buffer(scope) else {
+        return Err(argument_error());
+    };
+    if buffer.was_detached() {
+        return Err(argument_error());
+    }
+    if buffer.get_backing_store().is_shared() {
+        return Err(type_error());
+    }
+    let length = view.byte_length();
+    if length > MAX_COMMAND_BYTES {
+        return Ok(RawCommand::TooLong);
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(length).map_err(|_| limit_error())?;
+    bytes.resize(length, 0);
+    if view.copy_contents(&mut bytes) != length {
+        return Err(argument_error());
+    }
+    Ok(RawCommand::Bytes(bytes))
+}
+
+fn validate_command(raw: RawCommand) -> Result<Vec<u8>, BindingError> {
+    match raw {
+        RawCommand::TooLong => Err(limit_error()),
+        RawCommand::Bytes(bytes) => Ok(bytes),
+    }
 }
 
 fn plain_object_prototype<'s>(
@@ -609,6 +998,12 @@ fn transfer_result_to_v8<'s>(
     Ok(object.into())
 }
 
+fn ok_unit<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Value> {
+    let object = response(scope);
+    set(scope, object, "ok", v8::Boolean::new(scope, true).into());
+    object.into()
+}
+
 fn ok_value<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
@@ -619,33 +1014,25 @@ fn ok_value<'s>(
     object.into()
 }
 
-fn sftp_error_response<'s>(
+fn exec_ok_to_v8<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    state: &SshState,
-    id: u32,
-    error: SshError,
+    output: ExecOutput,
+    on_alloc_fail: impl FnOnce(),
 ) -> v8::Local<'s, v8::Value> {
-    if state.is_open(id) {
-        failure(scope, error.into())
-    } else {
-        failure_closed(scope, error.into())
-    }
-}
-
-fn sftp_unit_response<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    state: &SshState,
-    id: u32,
-    result: Result<(), SshError>,
-) -> v8::Local<'s, v8::Value> {
-    match result {
-        Ok(()) => {
-            let object = response(scope);
-            set(scope, object, "ok", v8::Boolean::new(scope, true).into());
-            object.into()
-        }
-        Err(error) => sftp_error_response(scope, state, id, error),
-    }
+    let Some(stdout) = bytes_to_v8(scope, output.stdout) else {
+        on_alloc_fail();
+        return failure_closed(scope, limit_error());
+    };
+    let object = response(scope);
+    set(scope, object, "ok", v8::Boolean::new(scope, true).into());
+    set(scope, object, "stdout", stdout.into());
+    set(
+        scope,
+        object,
+        "status",
+        v8::Number::new(scope, f64::from(output.status)).into(),
+    );
+    object.into()
 }
 
 #[derive(Default)]
@@ -773,12 +1160,427 @@ fn parse_connect_options<'s>(
         .with_sftp_timeout(sftp_timeout))
 }
 
+fn parse_read_dir_options<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    options: v8::Local<'s, v8::Value>,
+) -> Result<Option<usize>, BindingError> {
+    let mut max_entries_val = None;
+    parse_optional_options(scope, options, |_scope, key, val| match key {
+        "maxEntries" => {
+            max_entries_val = Some(val);
+            Ok(())
+        }
+        _ => Err(type_error()),
+    })?;
+    match max_entries_val {
+        Some(v) => {
+            Ok(optional_integer_in_range(v, 1, MAX_SFTP_DIR_ENTRIES as u64)?.map(|n| n as usize))
+        }
+        None => Ok(None),
+    }
+}
+
+fn parse_mkdir_options<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    options: v8::Local<'s, v8::Value>,
+) -> Result<Option<u32>, BindingError> {
+    let mut mode_val = None;
+    parse_optional_options(scope, options, |_scope, key, val| match key {
+        "mode" => {
+            mode_val = Some(val);
+            Ok(())
+        }
+        _ => Err(type_error()),
+    })?;
+    match mode_val {
+        Some(v) => Ok(optional_integer_in_range(v, 0, 0o7777)?.map(|n| n as u32)),
+        None => Ok(None),
+    }
+}
+
+fn parse_upload_options<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    options: v8::Local<'s, v8::Value>,
+) -> Result<SftpTransferOptions, BindingError> {
+    let mut max_bytes_val = None;
+    let mut overwrite_val = None;
+    let mut mode_val = None;
+    let mut follow_symlinks_val = None;
+    parse_optional_options(scope, options, |_scope, key, val| {
+        match key {
+            "maxBytes" => max_bytes_val = Some(val),
+            "overwrite" => overwrite_val = Some(val),
+            "mode" => mode_val = Some(val),
+            "followSymlinks" => follow_symlinks_val = Some(val),
+            _ => return Err(type_error()),
+        }
+        Ok(())
+    })?;
+    Ok(SftpTransferOptions {
+        max_bytes: match max_bytes_val {
+            Some(v) => optional_integer_in_range(v, 1, HARD_MAX_SFTP_BYTES)?,
+            None => None,
+        }
+        .unwrap_or(DEFAULT_SFTP_MAX_BYTES),
+        overwrite: match overwrite_val {
+            Some(v) => optional_bool(v)?,
+            None => None,
+        }
+        .unwrap_or(true),
+        mode: match mode_val {
+            Some(v) => optional_integer_in_range(v, 0, 0o7777)?.map(|n| n as u32),
+            None => None,
+        },
+        follow_symlinks: match follow_symlinks_val {
+            Some(v) => optional_bool(v)?,
+            None => None,
+        }
+        .unwrap_or(false),
+    })
+}
+
+fn parse_download_options<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    options: v8::Local<'s, v8::Value>,
+) -> Result<SftpTransferOptions, BindingError> {
+    let mut max_bytes_val = None;
+    let mut overwrite_val = None;
+    parse_optional_options(scope, options, |_scope, key, val| {
+        match key {
+            "maxBytes" => max_bytes_val = Some(val),
+            "overwrite" => overwrite_val = Some(val),
+            _ => return Err(type_error()),
+        }
+        Ok(())
+    })?;
+    Ok(SftpTransferOptions {
+        max_bytes: match max_bytes_val {
+            Some(v) => optional_integer_in_range(v, 1, HARD_MAX_SFTP_BYTES)?,
+            None => None,
+        }
+        .unwrap_or(DEFAULT_SFTP_MAX_BYTES),
+        overwrite: match overwrite_val {
+            Some(v) => optional_bool(v)?,
+            None => None,
+        }
+        .unwrap_or(true),
+        mode: None,
+        follow_symlinks: false,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// FromV8 / ToV8 types for async ops
+// ---------------------------------------------------------------------------
+
+struct SshConnectOptionsArg(Result<ConnectOptions, BindingError>);
+
+impl<'a> FromV8<'a> for SshConnectOptionsArg {
+    type Error = JsErrorBox;
+
+    fn from_v8<'i>(
+        scope: &mut v8::PinScope<'a, 'i>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(parse_connect_options(scope, value)))
+    }
+}
+
+struct SshCommandArg(Result<RawCommand, BindingError>);
+
+impl<'a> FromV8<'a> for SshCommandArg {
+    type Error = JsErrorBox;
+
+    fn from_v8<'i>(
+        scope: &mut v8::PinScope<'a, 'i>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(read_raw_command(scope, value)))
+    }
+}
+
+struct SshPathArg(Result<RawPath, BindingError>);
+
+impl<'a> FromV8<'a> for SshPathArg {
+    type Error = JsErrorBox;
+
+    fn from_v8<'i>(
+        scope: &mut v8::PinScope<'a, 'i>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(read_raw_path(scope, value)))
+    }
+}
+
+struct SshReadDirOptsArg(Result<Option<usize>, BindingError>);
+
+impl<'a> FromV8<'a> for SshReadDirOptsArg {
+    type Error = JsErrorBox;
+
+    fn from_v8<'i>(
+        scope: &mut v8::PinScope<'a, 'i>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(parse_read_dir_options(scope, value)))
+    }
+}
+
+struct SshMkdirOptsArg(Result<Option<u32>, BindingError>);
+
+impl<'a> FromV8<'a> for SshMkdirOptsArg {
+    type Error = JsErrorBox;
+
+    fn from_v8<'i>(
+        scope: &mut v8::PinScope<'a, 'i>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(parse_mkdir_options(scope, value)))
+    }
+}
+
+struct SshUploadOptsArg(Result<SftpTransferOptions, BindingError>);
+
+impl<'a> FromV8<'a> for SshUploadOptsArg {
+    type Error = JsErrorBox;
+
+    fn from_v8<'i>(
+        scope: &mut v8::PinScope<'a, 'i>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(parse_upload_options(scope, value)))
+    }
+}
+
+struct SshDownloadOptsArg(Result<SftpTransferOptions, BindingError>);
+
+impl<'a> FromV8<'a> for SshDownloadOptsArg {
+    type Error = JsErrorBox;
+
+    fn from_v8<'i>(
+        scope: &mut v8::PinScope<'a, 'i>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(parse_download_options(scope, value)))
+    }
+}
+
+enum SshOpOutcome {
+    Unit,
+    Connect(ResourceId),
+    Exec(ExecOutput, Arc<SshConnInner>),
+    Stat(SftpStat),
+    ReadDir(Vec<SftpDirEntry>),
+    Transfer(SftpTransferResult),
+    Err { error: BindingError, closed: bool },
+}
+
+impl SshOpOutcome {
+    fn from_conn_err(err: SshError, closed: bool) -> Self {
+        Self::Err {
+            error: err.into(),
+            closed,
+        }
+    }
+
+    fn err(error: BindingError, closed: bool) -> Self {
+        Self::Err { error, closed }
+    }
+}
+
+impl<'a> ToV8<'a> for SshOpOutcome {
+    type Error = JsErrorBox;
+
+    fn to_v8<'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, Self::Error> {
+        let value = match self {
+            Self::Unit => ok_unit(scope),
+            Self::Connect(rid) => {
+                let object = response(scope);
+                set(scope, object, "ok", v8::Boolean::new(scope, true).into());
+                set(
+                    scope,
+                    object,
+                    "id",
+                    v8::Number::new(scope, f64::from(rid)).into(),
+                );
+                object.into()
+            }
+            Self::Exec(output, inner) => exec_ok_to_v8(scope, output, || {
+                inner.close_abortive();
+            }),
+            Self::Stat(stat) => match stat_to_v8(scope, &stat) {
+                Ok(val) => ok_value(scope, val),
+                Err(error) => failure(scope, error),
+            },
+            Self::ReadDir(entries) => match dir_entries_to_v8(scope, &entries) {
+                Ok(val) => ok_value(scope, val),
+                Err(error) => failure(scope, error),
+            },
+            Self::Transfer(res) => match transfer_result_to_v8(scope, res) {
+                Ok(val) => ok_value(scope, val),
+                Err(error) => failure(scope, error),
+            },
+            Self::Err { error, closed } => error_response(scope, error, closed),
+        };
+        Ok(value)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared async & sync SFTP execution helpers
+// ---------------------------------------------------------------------------
+
+async fn run_async_conn_op<R, F, M>(
+    state: Rc<RefCell<OpState>>,
+    rid: ResourceId,
+    pre_check: impl FnOnce() -> Result<F, BindingError>,
+    map_ok: M,
+) -> SshOpOutcome
+where
+    R: Send + 'static,
+    F: FnOnce(&mut Connection) -> Result<R, SshError> + Send + 'static,
+    M: FnOnce(R, &Arc<SshConnInner>) -> SshOpOutcome,
+{
+    let (inner, in_flight) = {
+        let borrowed = state.borrow();
+        match acquire_connection_and_guard(&borrowed, rid) {
+            Ok(pair) => pair,
+            Err((err, closed)) => return SshOpOutcome::from_conn_err(err, closed),
+        }
+    };
+    let work = match pre_check() {
+        Ok(work) => work,
+        Err(err) => {
+            drop(in_flight);
+            return SshOpOutcome::err(err, false);
+        }
+    };
+    let worker_inner = Arc::clone(&inner);
+    let join = match spawn_blocking_work(&state, move || {
+        run_on_connection(&worker_inner, in_flight, work)
+    }) {
+        Ok(h) => h,
+        Err(err) => {
+            return SshOpOutcome::err(err, false);
+        }
+    };
+    match join.await {
+        Ok(Ok(val)) => {
+            if inner.closed.load(Ordering::Acquire) {
+                remove_closed_resource(&mut state.borrow_mut(), rid);
+            }
+            map_ok(val, &inner)
+        }
+        Ok(Err((err, closed))) => {
+            if closed {
+                remove_closed_resource(&mut state.borrow_mut(), rid);
+            }
+            SshOpOutcome::from_conn_err(err, closed)
+        }
+        Err(_) => {
+            inner.close_abortive();
+            remove_closed_resource(&mut state.borrow_mut(), rid);
+            SshOpOutcome::err(internal_error(), true)
+        }
+    }
+}
+
+fn run_sync_conn_op<'s, A, R>(
+    scope: &mut v8::PinScope<'s, '_>,
+    op_state: &mut OpState,
+    rid: ResourceId,
+    pre_check: impl FnOnce() -> Result<A, BindingError>,
+    work: impl FnOnce(&mut Connection, A) -> Result<R, SshError>,
+    to_v8: impl FnOnce(
+        &mut v8::PinScope<'s, '_>,
+        R,
+        &Arc<SshConnInner>,
+        &mut OpState,
+    ) -> v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let (inner, in_flight) = match acquire_connection_and_guard(op_state, rid) {
+        Ok(pair) => pair,
+        Err((err, closed)) => return error_response(scope, err.into(), closed),
+    };
+    let validated = match pre_check() {
+        Ok(val) => val,
+        Err(err) => {
+            drop(in_flight);
+            return failure(scope, err);
+        }
+    };
+    match run_on_connection(&inner, in_flight, |conn| work(conn, validated)) {
+        Ok(val) => {
+            if inner.closed.load(Ordering::Acquire) {
+                remove_closed_resource(op_state, rid);
+            }
+            to_v8(scope, val, &inner, op_state)
+        }
+        Err((err, closed)) => {
+            if closed {
+                remove_closed_resource(op_state, rid);
+            }
+            error_response(scope, err.into(), closed)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Ops
 // ---------------------------------------------------------------------------
 
 #[op2]
-fn op_vael_ssh_connect<'s, 'i>(
+async fn op_vael_ssh_connect(
+    state: Rc<RefCell<OpState>>,
+    #[scoped] options: SshConnectOptionsArg,
+) -> SshOpOutcome {
+    let options = match options.0 {
+        Ok(opts) => opts,
+        Err(err) => return SshOpOutcome::err(err, false),
+    };
+    let (counts, cancelled) = {
+        let borrowed = state.borrow();
+        let Some(ssh_state) = borrowed.try_borrow::<SshState>() else {
+            return SshOpOutcome::err(internal_error(), false);
+        };
+        (
+            Arc::clone(&ssh_state.counts),
+            Arc::clone(&ssh_state.cancelled),
+        )
+    };
+    let reservation = match SlotReservation::reserve(&counts) {
+        Ok(res) => res,
+        Err(err) => return SshOpOutcome::from_conn_err(err, false),
+    };
+    let cancelled_for_worker = Arc::clone(&cancelled);
+    let join = match spawn_blocking_work(&state, move || {
+        vaeljs_ssh_core::connect_with_cancel(options, &cancelled_for_worker)
+    }) {
+        Ok(h) => h,
+        Err(err) => return SshOpOutcome::err(err, false),
+    };
+    match join.await {
+        Ok(Ok(conn)) => {
+            if cancelled.load(Ordering::Acquire) {
+                return SshOpOutcome::from_conn_err(SshError::Closed, true);
+            }
+            let counts = reservation.disarm();
+            let inner = Arc::new(SshConnInner::new(conn, counts));
+            let rid = state
+                .borrow_mut()
+                .resource_table
+                .add(SshConnectionResource { inner });
+            SshOpOutcome::Connect(rid)
+        }
+        Ok(Err(err)) => SshOpOutcome::from_conn_err(err, false),
+        Err(_) => SshOpOutcome::err(internal_error(), false),
+    }
+}
+
+#[op2]
+fn op_vael_ssh_connect_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     op_state: &mut OpState,
     options: v8::Local<'s, v8::Value>,
@@ -787,14 +1589,21 @@ fn op_vael_ssh_connect<'s, 'i>(
         Ok(options) => options,
         Err(error) => return failure(scope, error),
     };
-
-    let Some(state) = op_state.try_borrow_mut::<SshState>() else {
+    let Some(ssh_state) = op_state.try_borrow::<SshState>() else {
         return failure(scope, internal_error());
     };
-    let id = match state.connect(options) {
-        Ok(id) => id,
+    let counts = Arc::clone(&ssh_state.counts);
+    let reservation = match SlotReservation::reserve(&counts) {
+        Ok(res) => res,
         Err(error) => return failure(scope, error.into()),
     };
+    let conn = match vaeljs_ssh_core::connect(options) {
+        Ok(conn) => conn,
+        Err(error) => return failure(scope, error.into()),
+    };
+    let counts = reservation.disarm();
+    let inner = Arc::new(SshConnInner::new(conn, counts));
+    let rid = op_state.resource_table.add(SshConnectionResource { inner });
 
     let object = response(scope);
     set(scope, object, "ok", v8::Boolean::new(scope, true).into());
@@ -802,424 +1611,521 @@ fn op_vael_ssh_connect<'s, 'i>(
         scope,
         object,
         "id",
-        v8::Number::new(scope, f64::from(id)).into(),
+        v8::Number::new(scope, f64::from(rid)).into(),
     );
     object.into()
 }
 
 #[op2]
-fn op_vael_ssh_exec<'s, 'i>(
+async fn op_vael_ssh_exec(
+    state: Rc<RefCell<OpState>>,
+    #[smi] rid: ResourceId,
+    #[scoped] command: SshCommandArg,
+) -> SshOpOutcome {
+    let raw_cmd = match command.0 {
+        Ok(cmd) => cmd,
+        Err(err) => return SshOpOutcome::err(err, false),
+    };
+    run_async_conn_op(
+        state,
+        rid,
+        move || {
+            let cmd = validate_command(raw_cmd)?;
+            Ok(move |conn: &mut Connection| conn.exec(&cmd))
+        },
+        |output, inner| SshOpOutcome::Exec(output, Arc::clone(inner)),
+    )
+    .await
+}
+
+#[op2]
+fn op_vael_ssh_exec_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     op_state: &mut OpState,
-    #[smi] id: u32,
+    #[smi] rid: ResourceId,
     command: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
-    let command = match read_command(scope, command) {
-        Ok(command) => command,
+    let raw_cmd = match read_raw_command(scope, command) {
+        Ok(cmd) => cmd,
         Err(error) => return failure(scope, error),
     };
-
-    let Some(state) = op_state.try_borrow_mut::<SshState>() else {
-        return failure_closed(scope, internal_error());
-    };
-
-    match state.exec(id, &command) {
-        Ok(output) => {
-            let object = response(scope);
-            let Some(stdout) = bytes_to_v8(scope, output.stdout) else {
-                state.close(id);
-                return failure_closed(scope, limit_error());
-            };
-            set(scope, object, "ok", v8::Boolean::new(scope, true).into());
-            set(scope, object, "stdout", stdout.into());
-            set(
-                scope,
-                object,
-                "status",
-                v8::Number::new(scope, f64::from(output.status)).into(),
-            );
-            object.into()
-        }
-        Err(error) => sftp_error_response(scope, state, id, error),
-    }
-}
-
-fn read_command(
-    scope: &v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
-) -> Result<Vec<u8>, BindingError> {
-    if let Ok(string) = v8::Local::<v8::String>::try_from(value) {
-        return Ok(copy_string(scope, string, MAX_COMMAND_BYTES)?.into_bytes());
-    }
-    optional_bytes(scope, value, MAX_COMMAND_BYTES)?.ok_or_else(type_error)
-}
-
-#[op2]
-fn op_vael_ssh_close<'s, 'i>(
-    scope: &mut v8::PinScope<'s, 'i>,
-    op_state: &mut OpState,
-    #[smi] id: u32,
-) -> v8::Local<'s, v8::Value> {
-    let Some(state) = op_state.try_borrow_mut::<SshState>() else {
-        return failure(scope, internal_error());
-    };
-    let removed = state.close(id);
-    let object = response(scope);
-    set(scope, object, "ok", v8::Boolean::new(scope, true).into());
-    set(
+    run_sync_conn_op(
         scope,
-        object,
-        "value",
-        v8::Boolean::new(scope, removed).into(),
-    );
-    object.into()
+        op_state,
+        rid,
+        || validate_command(raw_cmd),
+        |conn, cmd| conn.exec(&cmd),
+        |scope, output, inner, op_state| {
+            exec_ok_to_v8(scope, output, || {
+                inner.close_abortive();
+                remove_closed_resource(op_state, rid);
+            })
+        },
+    )
 }
 
 #[op2]
-fn op_vael_ssh_sftp_stat<'s, 'i>(
+async fn op_vael_ssh_close(state: Rc<RefCell<OpState>>, #[smi] rid: ResourceId) -> bool {
+    close_connection_rid(&mut state.borrow_mut(), rid)
+}
+
+#[op2(fast)]
+fn op_vael_ssh_close_sync(op_state: &mut OpState, #[smi] rid: ResourceId) -> bool {
+    close_connection_rid(op_state, rid)
+}
+
+#[op2(fast)]
+fn op_vael_ssh_is_closed(op_state: &mut OpState, #[smi] rid: ResourceId) -> bool {
+    let Ok(resource) = op_state.resource_table.get::<SshConnectionResource>(rid) else {
+        return true;
+    };
+    resource.inner.closed.load(Ordering::Acquire)
+}
+
+#[op2]
+async fn op_vael_ssh_sftp_stat(
+    state: Rc<RefCell<OpState>>,
+    #[smi] rid: ResourceId,
+    #[scoped] remote_path: SshPathArg,
+) -> SshOpOutcome {
+    let raw_remote = match remote_path.0 {
+        Ok(p) => p,
+        Err(err) => return SshOpOutcome::err(err, false),
+    };
+    run_async_conn_op(
+        state,
+        rid,
+        move || {
+            let path = validate_remote_path(raw_remote)?;
+            Ok(move |conn: &mut Connection| conn.sftp_stat(&path))
+        },
+        |stat, _| SshOpOutcome::Stat(stat),
+    )
+    .await
+}
+
+#[op2]
+fn op_vael_ssh_sftp_stat_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     op_state: &mut OpState,
-    #[smi] id: u32,
+    #[smi] rid: ResourceId,
     remote_path: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
-    let remote_str = match require_string_value(remote_path) {
-        Ok(s) => s,
-        Err(error) => return failure(scope, error),
+    let raw_remote = match read_raw_path(scope, remote_path) {
+        Ok(p) => p,
+        Err(err) => return failure(scope, err),
     };
-    let Some(state) = op_state.try_borrow_mut::<SshState>() else {
-        return failure_closed(scope, internal_error());
-    };
-    if !state.is_open(id) {
-        return failure_closed(scope, SshError::Closed.into());
-    }
-    let remote_path = match copy_remote_path(scope, remote_str) {
-        Ok(path) => path,
-        Err(error) => return failure(scope, error),
-    };
-    match state.sftp_stat(id, &remote_path) {
-        Ok(stat) => match stat_to_v8(scope, &stat) {
-            Ok(value) => ok_value(scope, value),
-            Err(error) => failure(scope, error),
+    run_sync_conn_op(
+        scope,
+        op_state,
+        rid,
+        || validate_remote_path(raw_remote),
+        |conn, path| conn.sftp_stat(&path),
+        |scope, stat, _, _| match stat_to_v8(scope, &stat) {
+            Ok(val) => ok_value(scope, val),
+            Err(err) => failure(scope, err),
         },
-        Err(error) => sftp_error_response(scope, state, id, error),
-    }
+    )
 }
 
 #[op2]
-fn op_vael_ssh_sftp_read_dir<'s, 'i>(
+async fn op_vael_ssh_sftp_read_dir(
+    state: Rc<RefCell<OpState>>,
+    #[smi] rid: ResourceId,
+    #[scoped] remote_path: SshPathArg,
+    #[scoped] options: SshReadDirOptsArg,
+) -> SshOpOutcome {
+    let raw_remote = match remote_path.0 {
+        Ok(p) => p,
+        Err(err) => return SshOpOutcome::err(err, false),
+    };
+    let max_entries = match options.0 {
+        Ok(opts) => opts,
+        Err(err) => return SshOpOutcome::err(err, false),
+    };
+    run_async_conn_op(
+        state,
+        rid,
+        move || {
+            let path = validate_remote_path(raw_remote)?;
+            Ok(move |conn: &mut Connection| conn.sftp_read_dir(&path, max_entries))
+        },
+        |entries, _| SshOpOutcome::ReadDir(entries),
+    )
+    .await
+}
+
+#[op2]
+fn op_vael_ssh_sftp_read_dir_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     op_state: &mut OpState,
-    #[smi] id: u32,
+    #[smi] rid: ResourceId,
     remote_path: v8::Local<'s, v8::Value>,
     options: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
-    let parsed: Result<(v8::Local<'s, v8::String>, Option<usize>), BindingError> = (|| {
-        let remote_str = require_string_value(remote_path)?;
-        let mut max_entries_val = None;
-        parse_optional_options(scope, options, |_scope, key, val| match key {
-            "maxEntries" => {
-                max_entries_val = Some(val);
-                Ok(())
-            }
-            _ => Err(type_error()),
-        })?;
-        let max_entries = match max_entries_val {
-            Some(v) => {
-                optional_integer_in_range(v, 1, MAX_SFTP_DIR_ENTRIES as u64)?.map(|n| n as usize)
-            }
-            None => None,
-        };
-        Ok((remote_str, max_entries))
+    let parsed = (|| {
+        let raw_remote = read_raw_path(scope, remote_path)?;
+        let max_entries = parse_read_dir_options(scope, options)?;
+        Ok((raw_remote, max_entries))
     })();
-
-    let (remote_str, max_entries) = match parsed {
+    let (raw_remote, max_entries) = match parsed {
         Ok(pair) => pair,
-        Err(error) => return failure(scope, error),
+        Err(err) => return failure(scope, err),
     };
-    let Some(state) = op_state.try_borrow_mut::<SshState>() else {
-        return failure_closed(scope, internal_error());
-    };
-    if !state.is_open(id) {
-        return failure_closed(scope, SshError::Closed.into());
-    }
-    let remote_path = match copy_remote_path(scope, remote_str) {
-        Ok(path) => path,
-        Err(error) => return failure(scope, error),
-    };
-    match state.sftp_read_dir(id, &remote_path, max_entries) {
-        Ok(entries) => match dir_entries_to_v8(scope, &entries) {
-            Ok(value) => ok_value(scope, value),
-            Err(error) => failure(scope, error),
+    run_sync_conn_op(
+        scope,
+        op_state,
+        rid,
+        || validate_remote_path(raw_remote),
+        |conn, path| conn.sftp_read_dir(&path, max_entries),
+        |scope, entries, _, _| match dir_entries_to_v8(scope, &entries) {
+            Ok(val) => ok_value(scope, val),
+            Err(err) => failure(scope, err),
         },
-        Err(error) => sftp_error_response(scope, state, id, error),
-    }
+    )
 }
 
 #[op2]
-fn op_vael_ssh_sftp_mkdir<'s, 'i>(
+async fn op_vael_ssh_sftp_mkdir(
+    state: Rc<RefCell<OpState>>,
+    #[smi] rid: ResourceId,
+    #[scoped] remote_path: SshPathArg,
+    #[scoped] options: SshMkdirOptsArg,
+) -> SshOpOutcome {
+    let raw_remote = match remote_path.0 {
+        Ok(p) => p,
+        Err(err) => return SshOpOutcome::err(err, false),
+    };
+    let mode = match options.0 {
+        Ok(m) => m,
+        Err(err) => return SshOpOutcome::err(err, false),
+    };
+    run_async_conn_op(
+        state,
+        rid,
+        move || {
+            let path = validate_remote_path(raw_remote)?;
+            Ok(move |conn: &mut Connection| conn.sftp_mkdir(&path, mode))
+        },
+        |(), _| SshOpOutcome::Unit,
+    )
+    .await
+}
+
+#[op2]
+fn op_vael_ssh_sftp_mkdir_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     op_state: &mut OpState,
-    #[smi] id: u32,
+    #[smi] rid: ResourceId,
     remote_path: v8::Local<'s, v8::Value>,
     options: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
-    let parsed: Result<(v8::Local<'s, v8::String>, Option<u32>), BindingError> = (|| {
-        let remote_str = require_string_value(remote_path)?;
-        let mut mode_val = None;
-        parse_optional_options(scope, options, |_scope, key, val| match key {
-            "mode" => {
-                mode_val = Some(val);
-                Ok(())
-            }
-            _ => Err(type_error()),
-        })?;
-        let mode = match mode_val {
-            Some(v) => optional_integer_in_range(v, 0, 0o7777)?.map(|n| n as u32),
-            None => None,
-        };
-        Ok((remote_str, mode))
+    let parsed = (|| {
+        let raw_remote = read_raw_path(scope, remote_path)?;
+        let mode = parse_mkdir_options(scope, options)?;
+        Ok((raw_remote, mode))
     })();
-
-    let (remote_str, mode) = match parsed {
+    let (raw_remote, mode) = match parsed {
         Ok(pair) => pair,
-        Err(error) => return failure(scope, error),
+        Err(err) => return failure(scope, err),
     };
-    let Some(state) = op_state.try_borrow_mut::<SshState>() else {
-        return failure_closed(scope, internal_error());
-    };
-    if !state.is_open(id) {
-        return failure_closed(scope, SshError::Closed.into());
-    }
-    let remote_path = match copy_remote_path(scope, remote_str) {
-        Ok(path) => path,
-        Err(error) => return failure(scope, error),
-    };
-    let res = state.sftp_mkdir(id, &remote_path, mode);
-    sftp_unit_response(scope, state, id, res)
+    run_sync_conn_op(
+        scope,
+        op_state,
+        rid,
+        || validate_remote_path(raw_remote),
+        |conn, path| conn.sftp_mkdir(&path, mode),
+        |scope, (), _, _| ok_unit(scope),
+    )
 }
 
 #[op2]
-fn op_vael_ssh_sftp_remove<'s, 'i>(
+async fn op_vael_ssh_sftp_remove(
+    state: Rc<RefCell<OpState>>,
+    #[smi] rid: ResourceId,
+    #[scoped] remote_path: SshPathArg,
+) -> SshOpOutcome {
+    let raw_remote = match remote_path.0 {
+        Ok(p) => p,
+        Err(err) => return SshOpOutcome::err(err, false),
+    };
+    run_async_conn_op(
+        state,
+        rid,
+        move || {
+            let path = validate_remote_path(raw_remote)?;
+            Ok(move |conn: &mut Connection| conn.sftp_remove(&path))
+        },
+        |(), _| SshOpOutcome::Unit,
+    )
+    .await
+}
+
+#[op2]
+fn op_vael_ssh_sftp_remove_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     op_state: &mut OpState,
-    #[smi] id: u32,
+    #[smi] rid: ResourceId,
     remote_path: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
-    let remote_str = match require_string_value(remote_path) {
-        Ok(s) => s,
-        Err(error) => return failure(scope, error),
+    let raw_remote = match read_raw_path(scope, remote_path) {
+        Ok(p) => p,
+        Err(err) => return failure(scope, err),
     };
-    let Some(state) = op_state.try_borrow_mut::<SshState>() else {
-        return failure_closed(scope, internal_error());
-    };
-    if !state.is_open(id) {
-        return failure_closed(scope, SshError::Closed.into());
-    }
-    let remote_path = match copy_remote_path(scope, remote_str) {
-        Ok(path) => path,
-        Err(error) => return failure(scope, error),
-    };
-    let res = state.sftp_remove(id, &remote_path);
-    sftp_unit_response(scope, state, id, res)
+    run_sync_conn_op(
+        scope,
+        op_state,
+        rid,
+        || validate_remote_path(raw_remote),
+        |conn, path| conn.sftp_remove(&path),
+        |scope, (), _, _| ok_unit(scope),
+    )
 }
 
 #[op2]
-fn op_vael_ssh_sftp_rmdir<'s, 'i>(
+async fn op_vael_ssh_sftp_rmdir(
+    state: Rc<RefCell<OpState>>,
+    #[smi] rid: ResourceId,
+    #[scoped] remote_path: SshPathArg,
+) -> SshOpOutcome {
+    let raw_remote = match remote_path.0 {
+        Ok(p) => p,
+        Err(err) => return SshOpOutcome::err(err, false),
+    };
+    run_async_conn_op(
+        state,
+        rid,
+        move || {
+            let path = validate_remote_path(raw_remote)?;
+            Ok(move |conn: &mut Connection| conn.sftp_rmdir(&path))
+        },
+        |(), _| SshOpOutcome::Unit,
+    )
+    .await
+}
+
+#[op2]
+fn op_vael_ssh_sftp_rmdir_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     op_state: &mut OpState,
-    #[smi] id: u32,
+    #[smi] rid: ResourceId,
     remote_path: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
-    let remote_str = match require_string_value(remote_path) {
-        Ok(s) => s,
-        Err(error) => return failure(scope, error),
+    let raw_remote = match read_raw_path(scope, remote_path) {
+        Ok(p) => p,
+        Err(err) => return failure(scope, err),
     };
-    let Some(state) = op_state.try_borrow_mut::<SshState>() else {
-        return failure_closed(scope, internal_error());
-    };
-    if !state.is_open(id) {
-        return failure_closed(scope, SshError::Closed.into());
-    }
-    let remote_path = match copy_remote_path(scope, remote_str) {
-        Ok(path) => path,
-        Err(error) => return failure(scope, error),
-    };
-    let res = state.sftp_rmdir(id, &remote_path);
-    sftp_unit_response(scope, state, id, res)
+    run_sync_conn_op(
+        scope,
+        op_state,
+        rid,
+        || validate_remote_path(raw_remote),
+        |conn, path| conn.sftp_rmdir(&path),
+        |scope, (), _, _| ok_unit(scope),
+    )
 }
 
 #[op2]
-fn op_vael_ssh_sftp_upload<'s, 'i>(
+async fn op_vael_ssh_sftp_upload(
+    state: Rc<RefCell<OpState>>,
+    #[smi] rid: ResourceId,
+    #[scoped] local_path: SshPathArg,
+    #[scoped] remote_path: SshPathArg,
+    #[scoped] options: SshUploadOptsArg,
+) -> SshOpOutcome {
+    let raw_local = match local_path.0 {
+        Ok(p) => p,
+        Err(err) => return SshOpOutcome::err(err, false),
+    };
+    let raw_remote = match remote_path.0 {
+        Ok(p) => p,
+        Err(err) => return SshOpOutcome::err(err, false),
+    };
+    let opts = match options.0 {
+        Ok(o) => o,
+        Err(err) => return SshOpOutcome::err(err, false),
+    };
+    run_async_conn_op(
+        state,
+        rid,
+        move || {
+            let local = validate_local_path(raw_local)?;
+            let remote = validate_remote_path(raw_remote)?;
+            Ok(move |conn: &mut Connection| conn.sftp_upload(Path::new(&local), &remote, &opts))
+        },
+        |res, _| SshOpOutcome::Transfer(res),
+    )
+    .await
+}
+
+#[op2]
+fn op_vael_ssh_sftp_upload_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     op_state: &mut OpState,
-    #[smi] id: u32,
+    #[smi] rid: ResourceId,
     local_path: v8::Local<'s, v8::Value>,
     remote_path: v8::Local<'s, v8::Value>,
     options: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
-    let parsed: Result<
-        (
-            v8::Local<'s, v8::String>,
-            v8::Local<'s, v8::String>,
-            SftpTransferOptions,
-        ),
-        BindingError,
-    > = (|| {
-        let local_str = require_string_value(local_path)?;
-        let remote_str = require_string_value(remote_path)?;
-        let mut max_bytes_val = None;
-        let mut overwrite_val = None;
-        let mut mode_val = None;
-        let mut follow_symlinks_val = None;
-        parse_optional_options(scope, options, |_scope, key, val| {
-            match key {
-                "maxBytes" => max_bytes_val = Some(val),
-                "overwrite" => overwrite_val = Some(val),
-                "mode" => mode_val = Some(val),
-                "followSymlinks" => follow_symlinks_val = Some(val),
-                _ => return Err(type_error()),
-            }
-            Ok(())
-        })?;
-        let opts = SftpTransferOptions {
-            max_bytes: match max_bytes_val {
-                Some(v) => optional_integer_in_range(v, 1, HARD_MAX_SFTP_BYTES)?,
-                None => None,
-            }
-            .unwrap_or(DEFAULT_SFTP_MAX_BYTES),
-            overwrite: match overwrite_val {
-                Some(v) => optional_bool(v)?,
-                None => None,
-            }
-            .unwrap_or(true),
-            mode: match mode_val {
-                Some(v) => optional_integer_in_range(v, 0, 0o7777)?.map(|n| n as u32),
-                None => None,
-            },
-            follow_symlinks: match follow_symlinks_val {
-                Some(v) => optional_bool(v)?,
-                None => None,
-            }
-            .unwrap_or(false),
-        };
-        Ok((local_str, remote_str, opts))
+    let parsed = (|| {
+        let raw_local = read_raw_path(scope, local_path)?;
+        let raw_remote = read_raw_path(scope, remote_path)?;
+        let opts = parse_upload_options(scope, options)?;
+        Ok((raw_local, raw_remote, opts))
     })();
-
-    let (local_str, remote_str, opts) = match parsed {
+    let (raw_local, raw_remote, opts) = match parsed {
         Ok(tuple) => tuple,
-        Err(error) => return failure(scope, error),
+        Err(err) => return failure(scope, err),
     };
-    let Some(state) = op_state.try_borrow_mut::<SshState>() else {
-        return failure_closed(scope, internal_error());
-    };
-    if !state.is_open(id) {
-        return failure_closed(scope, SshError::Closed.into());
-    }
-    let local_path = match copy_local_path(scope, local_str) {
-        Ok(path) => path,
-        Err(error) => return failure(scope, error),
-    };
-    let remote_path = match copy_remote_path(scope, remote_str) {
-        Ok(path) => path,
-        Err(error) => return failure(scope, error),
-    };
-    match state.sftp_upload(id, Path::new(&local_path), &remote_path, &opts) {
-        Ok(result) => match transfer_result_to_v8(scope, result) {
-            Ok(value) => ok_value(scope, value),
-            Err(error) => failure(scope, error),
+    run_sync_conn_op(
+        scope,
+        op_state,
+        rid,
+        || {
+            let local = validate_local_path(raw_local)?;
+            let remote = validate_remote_path(raw_remote)?;
+            Ok((local, remote))
         },
-        Err(error) => sftp_error_response(scope, state, id, error),
-    }
+        |conn, (local, remote)| conn.sftp_upload(Path::new(&local), &remote, &opts),
+        |scope, res, _, _| match transfer_result_to_v8(scope, res) {
+            Ok(val) => ok_value(scope, val),
+            Err(err) => failure(scope, err),
+        },
+    )
 }
 
 #[op2]
-fn op_vael_ssh_sftp_download<'s, 'i>(
+async fn op_vael_ssh_sftp_download(
+    state: Rc<RefCell<OpState>>,
+    #[smi] rid: ResourceId,
+    #[scoped] remote_path: SshPathArg,
+    #[scoped] local_path: SshPathArg,
+    #[scoped] options: SshDownloadOptsArg,
+) -> SshOpOutcome {
+    let raw_remote = match remote_path.0 {
+        Ok(p) => p,
+        Err(err) => return SshOpOutcome::err(err, false),
+    };
+    let raw_local = match local_path.0 {
+        Ok(p) => p,
+        Err(err) => return SshOpOutcome::err(err, false),
+    };
+    let opts = match options.0 {
+        Ok(o) => o,
+        Err(err) => return SshOpOutcome::err(err, false),
+    };
+    run_async_conn_op(
+        state,
+        rid,
+        move || {
+            let remote = validate_remote_path(raw_remote)?;
+            let local = validate_local_path(raw_local)?;
+            Ok(move |conn: &mut Connection| conn.sftp_download(&remote, Path::new(&local), &opts))
+        },
+        |res, _| SshOpOutcome::Transfer(res),
+    )
+    .await
+}
+
+#[op2]
+fn op_vael_ssh_sftp_download_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     op_state: &mut OpState,
-    #[smi] id: u32,
+    #[smi] rid: ResourceId,
     remote_path: v8::Local<'s, v8::Value>,
     local_path: v8::Local<'s, v8::Value>,
     options: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
-    let parsed: Result<
-        (
-            v8::Local<'s, v8::String>,
-            v8::Local<'s, v8::String>,
-            SftpTransferOptions,
-        ),
-        BindingError,
-    > = (|| {
-        let remote_str = require_string_value(remote_path)?;
-        let local_str = require_string_value(local_path)?;
-        let mut max_bytes_val = None;
-        let mut overwrite_val = None;
-        parse_optional_options(scope, options, |_scope, key, val| {
-            match key {
-                "maxBytes" => max_bytes_val = Some(val),
-                "overwrite" => overwrite_val = Some(val),
-                _ => return Err(type_error()),
-            }
-            Ok(())
-        })?;
-        let opts = SftpTransferOptions {
-            max_bytes: match max_bytes_val {
-                Some(v) => optional_integer_in_range(v, 1, HARD_MAX_SFTP_BYTES)?,
-                None => None,
-            }
-            .unwrap_or(DEFAULT_SFTP_MAX_BYTES),
-            overwrite: match overwrite_val {
-                Some(v) => optional_bool(v)?,
-                None => None,
-            }
-            .unwrap_or(true),
-            mode: None,
-            follow_symlinks: false,
-        };
-        Ok((remote_str, local_str, opts))
+    let parsed = (|| {
+        let raw_remote = read_raw_path(scope, remote_path)?;
+        let raw_local = read_raw_path(scope, local_path)?;
+        let opts = parse_download_options(scope, options)?;
+        Ok((raw_remote, raw_local, opts))
     })();
-
-    let (remote_str, local_str, opts) = match parsed {
+    let (raw_remote, raw_local, opts) = match parsed {
         Ok(tuple) => tuple,
-        Err(error) => return failure(scope, error),
+        Err(err) => return failure(scope, err),
     };
-    let Some(state) = op_state.try_borrow_mut::<SshState>() else {
-        return failure_closed(scope, internal_error());
-    };
-    if !state.is_open(id) {
-        return failure_closed(scope, SshError::Closed.into());
-    }
-    let remote_path = match copy_remote_path(scope, remote_str) {
-        Ok(path) => path,
-        Err(error) => return failure(scope, error),
-    };
-    let local_path = match copy_local_path(scope, local_str) {
-        Ok(path) => path,
-        Err(error) => return failure(scope, error),
-    };
-    match state.sftp_download(id, &remote_path, Path::new(&local_path), &opts) {
-        Ok(result) => match transfer_result_to_v8(scope, result) {
-            Ok(value) => ok_value(scope, value),
-            Err(error) => failure(scope, error),
+    run_sync_conn_op(
+        scope,
+        op_state,
+        rid,
+        || {
+            let remote = validate_remote_path(raw_remote)?;
+            let local = validate_local_path(raw_local)?;
+            Ok((remote, local))
         },
-        Err(error) => sftp_error_response(scope, state, id, error),
-    }
+        |conn, (remote, local)| conn.sftp_download(&remote, Path::new(&local), &opts),
+        |scope, res, _, _| match transfer_result_to_v8(scope, res) {
+            Ok(val) => ok_value(scope, val),
+            Err(err) => failure(scope, err),
+        },
+    )
 }
 
 deno_core::extension!(
     vaeljs_ssh,
     ops = [
         op_vael_ssh_connect,
+        op_vael_ssh_connect_sync,
         op_vael_ssh_exec,
+        op_vael_ssh_exec_sync,
         op_vael_ssh_close,
+        op_vael_ssh_close_sync,
+        op_vael_ssh_is_closed,
         op_vael_ssh_sftp_stat,
+        op_vael_ssh_sftp_stat_sync,
         op_vael_ssh_sftp_read_dir,
+        op_vael_ssh_sftp_read_dir_sync,
         op_vael_ssh_sftp_mkdir,
+        op_vael_ssh_sftp_mkdir_sync,
         op_vael_ssh_sftp_remove,
+        op_vael_ssh_sftp_remove_sync,
         op_vael_ssh_sftp_rmdir,
+        op_vael_ssh_sftp_rmdir_sync,
         op_vael_ssh_sftp_upload,
+        op_vael_ssh_sftp_upload_sync,
         op_vael_ssh_sftp_download,
+        op_vael_ssh_sftp_download_sync,
     ],
-    state = |state| state.put(SshState::default()),
-    docs =
-        "Synchronous SSH command execution and SFTP behind `Vael.getBuiltInModule(\"vael:ssh\")`."
+    state = |state| state.put(SshState::new()),
+    docs = "Async-first and synchronous SSH command execution and SFTP behind `Vael.getBuiltInModule(\"vael:ssh\")`."
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vaeljs_ssh_core::SshErrorCode;
+
+    // Unit test (unreasonable fixture): covering 1024 concurrent slots through the
+    // public API requires 1024 live SSH sockets.
+    #[test]
+    fn slot_reservation_enforces_max_open_connections_and_rolls_back_on_drop() {
+        let counts = Arc::new(SshCounts::default());
+        let mut held = Vec::with_capacity(MAX_OPEN_CONNECTIONS);
+        for _ in 0..MAX_OPEN_CONNECTIONS {
+            held.push(SlotReservation::reserve(&counts).expect("slot available"));
+        }
+        assert_eq!(
+            counts.open_connections.load(Ordering::Acquire),
+            MAX_OPEN_CONNECTIONS
+        );
+
+        let overflow = match SlotReservation::reserve(&counts) {
+            Ok(_) => panic!("expected MAX_OPEN_CONNECTIONS limit"),
+            Err(err) => err,
+        };
+        assert_eq!(overflow.code(), SshErrorCode::Limit);
+
+        // Dropping one reservation frees one slot immediately.
+        held.pop();
+        assert_eq!(
+            counts.open_connections.load(Ordering::Acquire),
+            MAX_OPEN_CONNECTIONS - 1
+        );
+        let reacquired = SlotReservation::reserve(&counts).expect("freed slot reacquirable");
+        drop(reacquired);
+        drop(held);
+        assert_eq!(counts.open_connections.load(Ordering::Acquire), 0);
+    }
+}

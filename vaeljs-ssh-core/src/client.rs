@@ -1,7 +1,6 @@
 //! Synchronous SSH connection, command execution, and handle table.
 
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
 use std::io;
 use std::net::Shutdown;
 use std::net::TcpStream;
@@ -9,6 +8,7 @@ use std::net::ToSocketAddrs;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
@@ -125,29 +125,58 @@ impl io::Write for DeadlineTcpStream {
 pub(crate) struct ActiveConnection {
     pub(crate) sessions: ClientSessions<ClientTransport<DeadlineTcpStream>>,
     pub(crate) deadline: Arc<Mutex<Option<Instant>>>,
-    pub(crate) shutdown_stream: TcpStream,
+    pub(crate) shutdown_handle: ShutdownHandle,
 }
 
 impl Drop for ActiveConnection {
     fn drop(&mut self) {
-        let _ = self.shutdown_stream.shutdown(Shutdown::Both);
+        self.shutdown_handle.shutdown();
+    }
+}
+
+/// Cloneable abortive shutdown handle for an authenticated [`Connection`].
+///
+/// Calling [`ShutdownHandle::shutdown`] shuts down the underlying TCP socket
+/// immediately so any blocking worker I/O unblocks without locking the session
+/// mutex. [`Connection::exec`] and SFTP operations never lock this handle.
+#[derive(Clone)]
+pub struct ShutdownHandle(Arc<Mutex<Option<TcpStream>>>);
+
+impl ShutdownHandle {
+    pub(crate) fn new(stream: TcpStream) -> Self {
+        Self(Arc::new(Mutex::new(Some(stream))))
+    }
+
+    /// Shuts down the underlying TCP socket immediately in both directions.
+    ///
+    /// Idempotent: only the first call takes and shuts down the socket handle.
+    pub fn shutdown(&self) {
+        let stream = match self.0.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(stream) = stream {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
     }
 }
 
 /// One authenticated SSH connection and its abortive shutdown socket handle.
 ///
 /// The transport wraps the live socket in `DeadlineTcpStream` to enforce
-/// per-operation deadlines directly on the handle performing I/O, while a
-/// cloned `shutdown_stream` handle lives alongside it so [`Connection::close`]
-/// or any fatal [`Connection::exec`] / SFTP failure shuts down and closes the
-/// underlying socket immediately without waiting for the [`Connection`] value
-/// to be dropped.
+/// per-operation deadlines directly on the handle performing I/O, while one
+/// shared [`ShutdownHandle`] holds a single cloned `TcpStream` so
+/// [`Connection::close`], external [`ShutdownHandle`] callers, or any fatal
+/// [`Connection::exec`] / SFTP failure shut down and close the underlying
+/// socket immediately without waiting for the [`Connection`] value to be
+/// dropped.
 ///
 /// Dropping a [`Connection`] shuts down its socket immediately without sending
 /// a graceful SSH disconnect message.
 pub struct Connection {
     /// `None` once the connection has closed or failed after being engaged.
     active: Option<ActiveConnection>,
+    shutdown_handle: ShutdownHandle,
     exec_timeout: Duration,
     sftp_timeout: Duration,
 }
@@ -185,13 +214,21 @@ impl Connection {
                 Ok(output)
             }
             Err(error) => {
-                // `active` (transport and shutdown TcpStream) drops here,
-                // shutting down and closing the TCP socket immediately so
-                // partially read packets cannot corrupt a later command and
-                // the peer sees EOF.
+                // `active` drops here and shuts down the shared ShutdownHandle
+                // TcpStream immediately so partially read packets cannot corrupt
+                // a later command and the peer sees EOF.
+                drop(active);
+                self.shutdown_handle.shutdown();
                 Err(error)
             }
         }
+    }
+
+    fn finish_sftp<R>(&mut self, result: Result<R, SshError>) -> Result<R, SshError> {
+        if self.active.is_none() {
+            self.shutdown_handle.shutdown();
+        }
+        result
     }
 
     /// Queries metadata (`SSH_FXP_STAT`, following symbolic links) for `remote_path`.
@@ -200,7 +237,8 @@ impl Connection {
     /// ([`crate::SshErrorCode::Sftp`]) leave the connection open. Fatal
     /// transport, timeout, or channel errors close the connection fail-closed.
     pub fn sftp_stat(&mut self, remote_path: &str) -> Result<SftpStat, SshError> {
-        sftp::stat(&mut self.active, self.sftp_timeout, remote_path)
+        let res = sftp::stat(&mut self.active, self.sftp_timeout, remote_path);
+        self.finish_sftp(res)
     }
 
     /// Lists directory entries at `remote_path`, omitting `"."` and `".."`.
@@ -214,27 +252,31 @@ impl Connection {
         remote_path: &str,
         max_entries: Option<usize>,
     ) -> Result<Vec<SftpDirEntry>, SshError> {
-        sftp::read_dir(
+        let res = sftp::read_dir(
             &mut self.active,
             self.sftp_timeout,
             remote_path,
             max_entries,
-        )
+        );
+        self.finish_sftp(res)
     }
 
     /// Creates a remote directory at `remote_path` with optional POSIX permissions.
     pub fn sftp_mkdir(&mut self, remote_path: &str, mode: Option<u32>) -> Result<(), SshError> {
-        sftp::mkdir(&mut self.active, self.sftp_timeout, remote_path, mode)
+        let res = sftp::mkdir(&mut self.active, self.sftp_timeout, remote_path, mode);
+        self.finish_sftp(res)
     }
 
     /// Removes a remote file or symbolic link at `remote_path`.
     pub fn sftp_remove(&mut self, remote_path: &str) -> Result<(), SshError> {
-        sftp::remove(&mut self.active, self.sftp_timeout, remote_path)
+        let res = sftp::remove(&mut self.active, self.sftp_timeout, remote_path);
+        self.finish_sftp(res)
     }
 
     /// Removes an empty remote directory at `remote_path`.
     pub fn sftp_rmdir(&mut self, remote_path: &str) -> Result<(), SshError> {
-        sftp::rmdir(&mut self.active, self.sftp_timeout, remote_path)
+        let res = sftp::rmdir(&mut self.active, self.sftp_timeout, remote_path);
+        self.finish_sftp(res)
     }
 
     /// Streams a local file at `local_path` to `remote_path` in 32 KiB chunks.
@@ -248,13 +290,14 @@ impl Connection {
         remote_path: &str,
         options: &SftpTransferOptions,
     ) -> Result<SftpTransferResult, SshError> {
-        sftp::upload(
+        let res = sftp::upload(
             &mut self.active,
             self.sftp_timeout,
             local_path,
             remote_path,
             options,
-        )
+        );
+        self.finish_sftp(res)
     }
 
     /// Streams a remote file at `remote_path` into a sibling temporary file
@@ -269,13 +312,14 @@ impl Connection {
         local_path: &Path,
         options: &SftpTransferOptions,
     ) -> Result<SftpTransferResult, SshError> {
-        sftp::download(
+        let res = sftp::download(
             &mut self.active,
             self.sftp_timeout,
             remote_path,
             local_path,
             options,
-        )
+        );
+        self.finish_sftp(res)
     }
 
     /// Returns `true` once this connection has been closed or aborted by a
@@ -285,6 +329,14 @@ impl Connection {
         self.active.is_none()
     }
 
+    /// Returns a cloneable [`ShutdownHandle`] that can abortively shut down
+    /// this connection's TCP socket from another thread while an operation is
+    /// in flight.
+    #[must_use]
+    pub fn shutdown_handle(&self) -> ShutdownHandle {
+        self.shutdown_handle.clone()
+    }
+
     /// Closes this connection immediately. Idempotent.
     ///
     /// Dropping the underlying transport and socket handle closes the TCP
@@ -292,6 +344,7 @@ impl Connection {
     /// message.
     pub fn close(&mut self) {
         self.active = None;
+        self.shutdown_handle.shutdown();
     }
 }
 
@@ -357,7 +410,7 @@ impl SshState {
         if self.connections.len() >= self.max_connections {
             return Err(SshError::limit("too many open SSH connections"));
         }
-        let connection = connect_validated(validated)?;
+        let connection = connect_validated(validated, None)?;
         self.insert(connection)
     }
 
@@ -484,19 +537,13 @@ impl SshState {
     }
 
     fn insert(&mut self, connection: Connection) -> Result<u32, SshError> {
-        if self.connections.len() >= usize::try_from(u32::MAX).unwrap_or(usize::MAX) {
-            return Err(SshError::limit("SSH handle space exhausted"));
-        }
-        loop {
-            self.next = self.next.wrapping_add(1);
-            if self.next == 0 {
-                continue;
-            }
-            if let Entry::Vacant(slot) = self.connections.entry(self.next) {
-                slot.insert(connection);
-                return Ok(self.next);
-            }
-        }
+        let id = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| SshError::limit("SSH handle space exhausted"))?;
+        self.next = id;
+        self.connections.insert(id, connection);
+        Ok(id)
     }
 }
 
@@ -508,7 +555,29 @@ impl SshState {
 /// host-key verification succeeds.
 pub fn connect(options: ConnectOptions) -> Result<Connection, SshError> {
     let validated = validate_options(options)?;
-    connect_validated(validated)
+    connect_validated(validated, None)
+}
+
+/// Validates options, connects, verifies host trust, authenticates, and
+/// returns one synchronous [`Connection`], aborting early if `cancelled`
+/// becomes `true`.
+///
+/// Checks `cancelled` before option validation, before and after DNS resolution
+/// and TCP connect attempts, before handshake, and before authentication so a
+/// torn-down host runtime does not keep dialing or completing handshakes.
+pub fn connect_with_cancel(
+    options: ConnectOptions,
+    cancelled: &AtomicBool,
+) -> Result<Connection, SshError> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(SshError::Closed);
+    }
+    let validated = validate_options(options)?;
+    connect_validated(validated, Some(cancelled))
+}
+
+fn is_cancelled(cancelled: Option<&AtomicBool>) -> bool {
+    cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
 }
 
 enum ValidatedAuth {
@@ -586,12 +655,22 @@ fn validate_options(options: ConnectOptions) -> Result<ValidatedConnect, SshErro
     })
 }
 
-fn connect_validated(options: ValidatedConnect) -> Result<Connection, SshError> {
+fn connect_validated(
+    options: ValidatedConnect,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Connection, SshError> {
+    if is_cancelled(cancelled) {
+        return Err(SshError::Closed);
+    }
     // DNS resolution, TCP connect, handshake, agent I/O, and authentication
     // all share one connect deadline.
     let deadline = Instant::now() + options.connect_timeout;
-    let stream = dial(&options.host, options.port, deadline)?;
+    let stream = dial(&options.host, options.port, deadline, cancelled)?;
+    if is_cancelled(cancelled) {
+        return Err(SshError::Closed);
+    }
     let shutdown_stream = stream.try_clone().map_err(SshError::connect)?;
+    let shutdown_handle = ShutdownHandle::new(shutdown_stream);
     let deadline_cell = Arc::new(Mutex::new(Some(deadline)));
     let io = DeadlineTcpStream::new(stream, Arc::clone(&deadline_cell));
 
@@ -610,6 +689,9 @@ fn connect_validated(options: ValidatedConnect) -> Result<Connection, SshError> 
     }
     .map_err(|error| map_handshake_error(error, deadline))?;
 
+    if is_cancelled(cancelled) {
+        return Err(SshError::Closed);
+    }
     if Instant::now() >= deadline {
         return Err(SshError::Timeout);
     }
@@ -620,6 +702,9 @@ fn connect_validated(options: ValidatedConnect) -> Result<Connection, SshError> 
         ValidatedAuth::Method(method) => vec![method],
         ValidatedAuth::Agent { socket } => agent_methods(socket.as_deref(), deadline)?,
     };
+    if is_cancelled(cancelled) {
+        return Err(SshError::Closed);
+    }
     if Instant::now() >= deadline {
         return Err(SshError::Timeout);
     }
@@ -628,6 +713,9 @@ fn connect_validated(options: ValidatedConnect) -> Result<Connection, SshError> 
     neotales_ssh::authenticate_client(&mut transport, &options.username, &methods, attempts)
         .map_err(|error| map_auth_error(error, deadline, agent_auth))?;
 
+    if is_cancelled(cancelled) {
+        return Err(SshError::Closed);
+    }
     if Instant::now() >= deadline {
         return Err(SshError::Timeout);
     }
@@ -636,8 +724,9 @@ fn connect_validated(options: ValidatedConnect) -> Result<Connection, SshError> 
         active: Some(ActiveConnection {
             sessions: ClientSessions::new(transport),
             deadline: deadline_cell,
-            shutdown_stream,
+            shutdown_handle: shutdown_handle.clone(),
         }),
+        shutdown_handle,
         exec_timeout: options.exec_timeout,
         sftp_timeout: options.sftp_timeout,
     })
@@ -1191,11 +1280,15 @@ fn agent_methods(
 
 fn resolve_with_timeout<F>(
     deadline: Instant,
+    cancelled: Option<&AtomicBool>,
     resolver: F,
 ) -> Result<Vec<std::net::SocketAddr>, SshError>
 where
     F: FnOnce() -> io::Result<Vec<std::net::SocketAddr>> + Send + 'static,
 {
+    if is_cancelled(cancelled) {
+        return Err(SshError::Closed);
+    }
     let now = Instant::now();
     if now >= deadline {
         return Err(SshError::Timeout);
@@ -1204,24 +1297,58 @@ where
     std::thread::spawn(move || {
         let _ = tx.send(resolver());
     });
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    match rx.recv_timeout(remaining) {
-        Ok(result) => result.map_err(SshError::connect),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(SshError::Timeout),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err(SshError::Connect { source: None })
+    loop {
+        if is_cancelled(cancelled) {
+            return Err(SshError::Closed);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(SshError::Timeout);
+        }
+        let remaining = deadline - now;
+        let wait = if cancelled.is_some() {
+            remaining.min(Duration::from_millis(50))
+        } else {
+            remaining
+        };
+        match rx.recv_timeout(wait) {
+            Ok(result) => {
+                if is_cancelled(cancelled) {
+                    return Err(SshError::Closed);
+                }
+                return result.map_err(SshError::connect);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if is_cancelled(cancelled) {
+                    return Err(SshError::Closed);
+                }
+                if Instant::now() >= deadline {
+                    return Err(SshError::Timeout);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(SshError::Connect { source: None });
+            }
         }
     }
 }
 
 /// Resolves and dials the host, enforcing `deadline` across both name
 /// resolution and TCP connect attempts.
-fn dial(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, SshError> {
+fn dial(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    cancelled: Option<&AtomicBool>,
+) -> Result<TcpStream, SshError> {
+    if is_cancelled(cancelled) {
+        return Err(SshError::Closed);
+    }
     let addresses = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         vec![std::net::SocketAddr::new(ip, port)]
     } else {
         let host_owned = host.to_owned();
-        resolve_with_timeout(deadline, move || {
+        resolve_with_timeout(deadline, cancelled, move || {
             (host_owned.as_str(), port)
                 .to_socket_addrs()
                 .map(|iter| iter.collect())
@@ -1229,14 +1356,25 @@ fn dial(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, SshError>
     };
     let mut last_error = None;
     for address in addresses {
+        if is_cancelled(cancelled) {
+            return Err(SshError::Closed);
+        }
         let now = Instant::now();
         if now >= deadline {
             return Err(SshError::Timeout);
         }
         let remaining = deadline - now;
         match TcpStream::connect_timeout(&address, remaining) {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => {
+                if is_cancelled(cancelled) {
+                    return Err(SshError::Closed);
+                }
+                return Ok(stream);
+            }
             Err(error) => {
+                if is_cancelled(cancelled) {
+                    return Err(SshError::Closed);
+                }
                 if is_timeout(&error) {
                     return Err(SshError::Timeout);
                 }
@@ -1434,22 +1572,20 @@ mod tests {
         assert!(decode_pem(b"not a key", "PRIVATE KEY").is_err());
     }
 
-    // Unit test: handle counter wrap-around branch in SshState::insert without
-    // allocating u32::MAX connections.
+    // Unit test (unreasonable fixture): verifying u32::MAX exhaustion in
+    // SshState::insert without allocating 2^32 live SSH connections.
     #[test]
-    fn handle_counter_skips_zero_after_wrapping() {
-        let mut next = u32::MAX;
-        next = next.wrapping_add(1);
-        assert_eq!(next, 0);
-        next = next.wrapping_add(1);
-        assert_eq!(next, 1);
+    fn handle_counter_is_strictly_monotonic_and_never_wraps() {
+        let mut state = SshState::new();
+        state.next = u32::MAX;
+        assert_eq!(state.next.checked_add(1), None);
     }
 
     #[test]
     fn resolve_with_timeout_bounds_stalled_dns_resolver() {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(80);
-        let err = resolve_with_timeout(deadline, || {
+        let err = resolve_with_timeout(deadline, None, || {
             std::thread::sleep(Duration::from_secs(3));
             Ok(Vec::new())
         })

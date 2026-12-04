@@ -159,6 +159,12 @@ pub(super) struct VaelState {
     /// The frozen public `vael:ssh` object, when the feature is selected.
     #[cfg(feature = "vael-ssh")]
     pub(super) ssh: Option<Persistent<Object<'static>>>,
+    /// Frozen `SshConnection` prototype carrying `[Symbol.dispose]`.
+    #[cfg(feature = "vael-ssh")]
+    pub(super) ssh_conn_proto: Option<Persistent<Object<'static>>>,
+    /// Private `FinalizationRegistry` cleanup state for abandoned `SshConnection`s.
+    #[cfg(feature = "vael-ssh")]
+    pub(super) ssh_gc: Option<super::ssh::SshGcRegistry>,
     /// Per-context handle table of open SSH connections, dropped when the
     /// QuickJS context drops.
     #[cfg(feature = "vael-ssh")]
@@ -347,6 +353,18 @@ pub(super) fn install<'js>(
     #[cfg(feature = "vael-ssh")]
     let ssh: Option<Object<'js>> = if !in_virtual_fs {
         Some(super::ssh::object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(feature = "vael-ssh")]
+    let ssh_conn_proto: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::ssh::connection_proto(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(feature = "vael-ssh")]
+    let ssh_gc = if !in_virtual_fs {
+        super::ssh::init_gc_registry(ctx)?
     } else {
         None
     };
@@ -619,6 +637,10 @@ pub(super) fn install<'js>(
         slices: slices.map(|slices| Persistent::save(ctx, slices)),
         #[cfg(feature = "vael-ssh")]
         ssh: ssh.map(|ssh| Persistent::save(ctx, ssh)),
+        #[cfg(feature = "vael-ssh")]
+        ssh_conn_proto: ssh_conn_proto.map(|proto| Persistent::save(ctx, proto)),
+        #[cfg(feature = "vael-ssh")]
+        ssh_gc,
         #[cfg(feature = "vael-ssh")]
         ssh_state: RefCell::new(vaeljs_ssh_core::SshState::new()),
         #[cfg(feature = "vael-strings")]

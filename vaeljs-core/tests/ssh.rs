@@ -98,6 +98,9 @@ enum Reply {
     /// Accept the request and send nothing, so the client must hit its
     /// `execTimeoutMs` deadline.
     Silent,
+    /// Sleep `ms` milliseconds after receiving the exec request before sending
+    /// fixed stdout and closing the session.
+    Delayed(&'static [u8], u64),
 }
 
 /// What the server observed after the client closed the connection.
@@ -203,6 +206,11 @@ fn serve<T: ChannelTransport>(sessions: &mut ServerSessions<T>, reply: Reply) {
                             && send_bytes_after_status(sessions, session, total)
                     }
                     Reply::Silent => false,
+                    Reply::Delayed(bytes, ms) => {
+                        thread::sleep(Duration::from_millis(ms));
+                        sessions.send_data(session, bytes).is_ok()
+                            && sessions.send_exit_status(session).is_ok()
+                    }
                 };
                 if sent {
                     if matches!(reply, Reply::CloseBeforeEof(_)) {
@@ -273,7 +281,7 @@ fn send_bytes_after_status<T: ChannelTransport>(
 fn module_identity_constants_and_no_network_capability_leak() {
     run_js(
         r#"
-import { connect } from "vael:ssh";
+import { connect, connectSync } from "vael:ssh";
 import * as aliased from "vael:ssh";
 
 const registry = Vael.getBuiltInModule("vael:ssh");
@@ -281,15 +289,23 @@ if (typeof registry !== "object" || registry === null) throw Error("missing regi
 if (Vael.getBuiltInModule("vael:ssh") !== registry) throw Error("registry lookup is not cached");
 if (!Object.isFrozen(registry)) throw Error("registry module is not frozen");
 if (registry.connect !== connect) throw Error("import is not the registry function");
-if (aliased.connect !== connect) throw Error("vael: import is not the registry function");
+if (registry.connectSync !== connectSync) throw Error("connectSync is not the registry function");
+if (aliased.connect !== connect || aliased.connectSync !== connectSync) {
+    throw Error("vael: import is not the registry function");
+}
 const registryNames = Object.keys(registry).sort().join(",");
 const moduleNames = Object.keys(aliased).sort().join(",");
 if (registryNames !== moduleNames) throw Error("export list drifted: " + registryNames + " / " + moduleNames);
+if (registryNames !== "DEFAULT_CONNECT_TIMEOUT_MS,DEFAULT_EXEC_TIMEOUT_MS,MAX_COMMAND_BYTES,MAX_OUTPUT_BYTES,connect,connectSync") {
+    throw Error("unexpected v8 ssh exports: " + registryNames);
+}
 if (registry.MAX_COMMAND_BYTES !== 65536) throw Error("MAX_COMMAND_BYTES");
 if (registry.MAX_OUTPUT_BYTES !== 8388608) throw Error("MAX_OUTPUT_BYTES");
 if (registry.DEFAULT_CONNECT_TIMEOUT_MS !== 15000) throw Error("DEFAULT_CONNECT_TIMEOUT_MS");
 if (registry.DEFAULT_EXEC_TIMEOUT_MS !== 30000) throw Error("DEFAULT_EXEC_TIMEOUT_MS");
-if (typeof globalThis.connect === "function") throw Error("connect leaked as a global");
+if (typeof globalThis.connect === "function" || typeof globalThis.connectSync === "function") {
+    throw Error("connect leaked as a global");
+}
 if (typeof globalThis.fs !== "undefined" || typeof globalThis.env !== "undefined") {
     throw Error("filesystem or environment capability leaked");
 }
@@ -303,7 +319,7 @@ fn trust_is_mandatory_and_never_defaults() {
     let known_hosts = js_string("[127.0.0.1]:22 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample");
     run_js(&format!(
         r#"
-import {{ connect }} from "vael:ssh";
+import {{ connectSync }} from "vael:ssh";
 
 function expectCode(code, fn) {{
     try {{
@@ -316,13 +332,13 @@ function expectCode(code, fn) {{
     throw Error("expected " + code);
 }}
 
-expectCode("VAEL_SSH_HOST_KEY_REQUIRED", () => connect({{
+expectCode("VAEL_SSH_HOST_KEY_REQUIRED", () => connectSync({{
     host: "127.0.0.1",
     port: 1,
     username: "fixture",
     password: "fixture",
 }}));
-expectCode("VAEL_SSH_HOST_KEY_REQUIRED", () => connect({{
+expectCode("VAEL_SSH_HOST_KEY_REQUIRED", () => connectSync({{
     host: "127.0.0.1",
     port: 1,
     username: "fixture",
@@ -339,7 +355,7 @@ fn argument_validation_is_strict_and_does_not_connect() {
     let blob = js_bytes(&host_key_blob(7));
     run_js(&format!(
         r#"
-import {{ connect }} from "vael:ssh";
+import {{ connectSync }} from "vael:ssh";
 const base = {{
     host: "127.0.0.1",
     port: 1,
@@ -371,45 +387,45 @@ function expectCode(code, fn, label) {{
     throw Error(label + ": expected " + code);
 }}
 
-expectType(() => connect(), "no argument");
-expectType(() => connect(base, base), "two arguments");
-expectType(() => connect(null), "null options");
-expectType(() => connect([]), "array options");
-expectType(() => connect({{ ...base, unknownOption: true }}), "unknown option");
-expectType(() => connect({{ ...base, host: 1 }}), "host type");
-expectType(() => connect({{ ...base, username: null }}), "username type");
-expectType(() => connect({{ ...base, password: 1 }}), "password type");
-expectType(() => connect({{ ...base, privateKey: "text" }}), "privateKey type");
-expectType(() => connect({{ ...base, hostKey: "text" }}), "hostKey type");
-expectRange(() => connect({{ ...base, port: 0 }}), "port zero");
-expectRange(() => connect({{ ...base, port: 65536 }}), "port high");
-expectRange(() => connect({{ ...base, port: 1.5 }}), "port fraction");
-expectRange(() => connect({{ ...base, connectTimeoutMs: 0 }}), "connect timeout zero");
-expectRange(() => connect({{ ...base, execTimeoutMs: 600001 }}), "exec timeout high");
+expectType(() => connectSync(), "no argument");
+expectType(() => connectSync(base, base), "two arguments");
+expectType(() => connectSync(null), "null options");
+expectType(() => connectSync([]), "array options");
+expectType(() => connectSync({{ ...base, unknownOption: true }}), "unknown option");
+expectType(() => connectSync({{ ...base, host: 1 }}), "host type");
+expectType(() => connectSync({{ ...base, username: null }}), "username type");
+expectType(() => connectSync({{ ...base, password: 1 }}), "password type");
+expectType(() => connectSync({{ ...base, privateKey: "text" }}), "privateKey type");
+expectType(() => connectSync({{ ...base, hostKey: "text" }}), "hostKey type");
+expectRange(() => connectSync({{ ...base, port: 0 }}), "port zero");
+expectRange(() => connectSync({{ ...base, port: 65536 }}), "port high");
+expectRange(() => connectSync({{ ...base, port: 1.5 }}), "port fraction");
+expectRange(() => connectSync({{ ...base, connectTimeoutMs: 0 }}), "connect timeout zero");
+expectRange(() => connectSync({{ ...base, execTimeoutMs: 600001 }}), "exec timeout high");
 
-expectCode("VAEL_SSH_AUTH_METHOD", () => connect({{ ...base, password: undefined }}), "no auth");
-expectCode("VAEL_SSH_AUTH_METHOD", () => connect({{
+expectCode("VAEL_SSH_AUTH_METHOD", () => connectSync({{ ...base, password: undefined }}), "no auth");
+expectCode("VAEL_SSH_AUTH_METHOD", () => connectSync({{
     ...base,
     privateKey: Uint8Array.from([1, 2, 3]),
 }}), "two auth methods");
-expectCode("VAEL_SSH_ARGUMENT", () => connect({{ ...base, passphrase: "x" }}), "passphrase without key");
-expectCode("VAEL_SSH_CREDENTIAL", () => connect({{
+expectCode("VAEL_SSH_ARGUMENT", () => connectSync({{ ...base, passphrase: "x" }}), "passphrase without key");
+expectCode("VAEL_SSH_CREDENTIAL", () => connectSync({{
     ...base,
     password: undefined,
     privateKey: new Uint8Array(0),
 }}), "empty key");
-expectCode("VAEL_SSH_ARGUMENT", () => connect({{ ...base, password: "\uD800" }}), "lone surrogate password");
-expectType(() => connect({{ ...base, agent: 1 }}), "agent type");
-expectCode("VAEL_SSH_AUTH_METHOD", () => connect({{ ...base, agent: true }}), "two auth methods");
-expectCode("VAEL_SSH_ARGUMENT", () => connect({{
+expectCode("VAEL_SSH_ARGUMENT", () => connectSync({{ ...base, password: "\uD800" }}), "lone surrogate password");
+expectType(() => connectSync({{ ...base, agent: 1 }}), "agent type");
+expectCode("VAEL_SSH_AUTH_METHOD", () => connectSync({{ ...base, agent: true }}), "two auth methods");
+expectCode("VAEL_SSH_ARGUMENT", () => connectSync({{
     ...base,
     password: undefined,
     agent: true,
     passphrase: "unused",
 }}), "agent passphrase");
-expectCode("VAEL_SSH_AUTH_METHOD", () => connect({{ ...base, password: undefined, agent: false }}), "agent false alone");
-expectCode("VAEL_SSH_HOST_KEY", () => connect({{ ...base, hostKey: Uint8Array.from([1, 2, 3]) }}), "bad pin");
-expectCode("VAEL_SSH_KNOWN_HOSTS", () => connect({{
+expectCode("VAEL_SSH_AUTH_METHOD", () => connectSync({{ ...base, password: undefined, agent: false }}), "agent false alone");
+expectCode("VAEL_SSH_HOST_KEY", () => connectSync({{ ...base, hostKey: Uint8Array.from([1, 2, 3]) }}), "bad pin");
+expectCode("VAEL_SSH_KNOWN_HOSTS", () => connectSync({{
     ...base,
     hostKey: undefined,
     knownHosts: "not a known-hosts line",
@@ -422,7 +438,7 @@ expectCode("VAEL_SSH_KNOWN_HOSTS", () => connect({{
 fn errors_do_not_echo_passwords_passphrases_or_key_bytes() {
     run_js(
         r#"
-import { connect } from "vael:ssh";
+import { connectSync } from "vael:ssh";
 
 const password = "UNIQUE-PASSWORD-7f3a9c";
 const passphrase = "UNIQUE-PASSPHRASE-2b8d41";
@@ -443,14 +459,14 @@ function noSecret(fn, code) {
     throw Error("expected " + code);
 }
 
-noSecret(() => connect({
+noSecret(() => connectSync({
     host: "127.0.0.1",
     port: 1,
     username: "fixture",
     password,
 }), "VAEL_SSH_HOST_KEY_REQUIRED");
 
-noSecret(() => connect({
+noSecret(() => connectSync({
     host: "127.0.0.1",
     port: 1,
     username: "fixture",
@@ -460,7 +476,7 @@ noSecret(() => connect({
     knownHosts: "not a known-hosts line",
 }), "VAEL_SSH_KNOWN_HOSTS");
 
-noSecret(() => connect({
+noSecret(() => connectSync({
     host: "127.0.0.1",
     port: 1,
     username: "fixture",
@@ -477,10 +493,10 @@ fn a_wrong_host_key_is_refused_before_any_command() {
     let wrong = js_bytes(&host_key_blob(8));
     run_js(&format!(
         r#"
-import {{ connect }} from "vael:ssh";
+import {{ connectSync }} from "vael:ssh";
 let failed = false;
 try {{
-    connect({{
+    connectSync({{
         host: "127.0.0.1",
         port: {port},
         username: "fixture",
@@ -521,10 +537,10 @@ fn a_changed_known_hosts_entry_is_refused_before_any_command() {
     let known_hosts = format_append_entry(&entry).expect("known-hosts text");
     run_js(&format!(
         r#"
-import {{ connect }} from "vael:ssh";
+import {{ connectSync }} from "vael:ssh";
 let failed = false;
 try {{
-    connect({{
+    connectSync({{
         host: "127.0.0.1",
         port: {port},
         username: "fixture",
@@ -557,10 +573,10 @@ fn a_wrong_password_is_an_authentication_failure() {
     let blob = js_bytes(&host_key_blob(7));
     run_js(&format!(
         r#"
-import {{ connect }} from "vael:ssh";
+import {{ connectSync }} from "vael:ssh";
 let failed = false;
 try {{
-    connect({{
+    connectSync({{
         host: "127.0.0.1",
         port: {port},
         username: "fixture",
@@ -589,8 +605,8 @@ fn exec_roundtrips_bytes_reuses_the_connection_and_closes() {
     let blob = js_bytes(&host_key_blob(7));
     run_js(&format!(
         r#"
-import {{ connect, MAX_COMMAND_BYTES, MAX_OUTPUT_BYTES }} from "vael:ssh";
-const connection = connect({{
+import {{ connectSync, MAX_COMMAND_BYTES, MAX_OUTPUT_BYTES }} from "vael:ssh";
+const connection = connectSync({{
     host: "127.0.0.1",
     port: {port},
     username: "fixture",
@@ -610,20 +626,20 @@ function text(bytes) {{
     return result;
 }}
 
-const first = connection.exec("echo hello");
+const first = connection.execSync("echo hello");
 if (!(first.stdout instanceof Uint8Array)) throw Error("stdout type");
 if (text(first.stdout) !== "fixture stdout\n") throw Error("stdout bytes");
 if (first.status !== 0) throw Error("status");
 
-const second = connection.exec("echo héllo");
+const second = connection.execSync("echo héllo");
 if (text(second.stdout) !== "fixture stdout\n") throw Error("second stdout");
 if (second.status !== 0) throw Error("second status");
 
-connection.close();
-connection.close();
+connection.closeSync();
+connection.closeSync();
 if (!connection.closed) throw Error("close did not mark the connection closed");
 try {{
-    connection.exec("echo again");
+    connection.execSync("echo again");
     throw Error("exec after close succeeded");
 }} catch (error) {{
     if (error.name !== "SshError" || error.code !== "VAEL_SSH_CLOSED") throw error;
@@ -651,8 +667,8 @@ fn explicit_known_hosts_text_is_accepted() {
     let known_hosts = format_append_entry(&entry).expect("known-hosts text");
     run_js(&format!(
         r#"
-import {{ connect }} from "vael:ssh";
-const connection = connect({{
+import {{ connectSync }} from "vael:ssh";
+const connection = connectSync({{
     host: "127.0.0.1",
     port: {port},
     username: "fixture",
@@ -661,10 +677,10 @@ const connection = connect({{
     connectTimeoutMs: 5000,
     execTimeoutMs: 5000,
 }});
-const result = connection.exec("hostname");
+const result = connection.execSync("hostname");
 if (result.status !== 0) throw Error("status");
 if (result.stdout.length !== 12) throw Error("output length");
-connection.close();
+connection.closeSync();
 "#,
         port = fixture.port,
         password = js_string(TEST_PASSWORD),
@@ -681,8 +697,8 @@ fn oversized_command_is_refused_without_a_round_trip() {
     let blob = js_bytes(&host_key_blob(7));
     run_js(&format!(
         r#"
-import {{ connect, MAX_COMMAND_BYTES }} from "vael:ssh";
-const connection = connect({{
+import {{ connectSync, MAX_COMMAND_BYTES }} from "vael:ssh";
+const connection = connectSync({{
     host: "127.0.0.1",
     port: {port},
     username: "fixture",
@@ -692,13 +708,13 @@ const connection = connect({{
     execTimeoutMs: 5000,
 }});
 try {{
-    connection.exec("x".repeat(MAX_COMMAND_BYTES + 1));
+    connection.execSync("x".repeat(MAX_COMMAND_BYTES + 1));
     throw Error("oversized command was accepted");
 }} catch (error) {{
     if (error.name !== "SshError" || error.code !== "VAEL_SSH_LIMIT") throw error;
 }}
 if (connection.closed) throw Error("an argument error closed the connection");
-connection.close();
+connection.closeSync();
 "#,
         port = fixture.port,
         password = js_string(TEST_PASSWORD),
@@ -715,8 +731,8 @@ fn stdout_after_the_exit_status_is_collected() {
     let blob = js_bytes(&host_key_blob(7));
     run_js(&format!(
         r#"
-import {{ connect }} from "vael:ssh";
-const connection = connect({{
+import {{ connectSync }} from "vael:ssh";
+const connection = connectSync({{
     host: "127.0.0.1",
     port: {port},
     username: "fixture",
@@ -725,14 +741,14 @@ const connection = connect({{
     connectTimeoutMs: 5000,
     execTimeoutMs: 5000,
 }});
-const result = connection.exec("split");
+const result = connection.execSync("split");
 if (result.status !== 0) throw Error("status");
 let text = "";
 for (let index = 0; index < result.stdout.length; index += 1) {{
     text += String.fromCharCode(result.stdout[index]);
 }}
 if (text !== "before\nafter\n") throw Error("stdout truncated: " + JSON.stringify(text));
-connection.close();
+connection.closeSync();
 "#,
         port = fixture.port,
         password = js_string(TEST_PASSWORD),
@@ -749,8 +765,8 @@ fn peer_close_before_eof_returns_the_captured_result() {
     let blob = js_bytes(&host_key_blob(7));
     run_js(&format!(
         r#"
-import {{ connect }} from "vael:ssh";
-const connection = connect({{
+import {{ connectSync }} from "vael:ssh";
+const connection = connectSync({{
     host: "127.0.0.1",
     port: {port},
     username: "fixture",
@@ -759,14 +775,14 @@ const connection = connect({{
     connectTimeoutMs: 5000,
     execTimeoutMs: 5000,
 }});
-const result = connection.exec("close-first");
+const result = connection.execSync("close-first");
 if (result.status !== 0) throw Error("status");
 let text = "";
 for (let index = 0; index < result.stdout.length; index += 1) {{
     text += String.fromCharCode(result.stdout[index]);
 }}
 if (text !== "close-first\n") throw Error("stdout " + JSON.stringify(text));
-connection.close();
+connection.closeSync();
 "#,
         port = fixture.port,
         password = js_string(TEST_PASSWORD),
@@ -787,8 +803,8 @@ fn output_over_the_limit_after_status_closes_the_connection() {
     let blob = js_bytes(&host_key_blob(7));
     run_js(&format!(
         r#"
-import {{ connect, MAX_OUTPUT_BYTES }} from "vael:ssh";
-const connection = connect({{
+import {{ connectSync, MAX_OUTPUT_BYTES }} from "vael:ssh";
+const connection = connectSync({{
     host: "127.0.0.1",
     port: {port},
     username: "fixture",
@@ -798,14 +814,14 @@ const connection = connect({{
     execTimeoutMs: 30000,
 }});
 try {{
-    connection.exec("flood");
+    connection.execSync("flood");
     throw Error("oversized output was accepted");
 }} catch (error) {{
     if (error.name !== "SshError" || error.code !== "VAEL_SSH_LIMIT") throw error;
 }}
 if (!connection.closed) throw Error("the connection stayed usable after a fatal limit");
 try {{
-    connection.exec("echo again");
+    connection.execSync("echo again");
     throw Error("exec after a fatal limit succeeded");
 }} catch (error) {{
     if (error.name !== "SshError" || error.code !== "VAEL_SSH_CLOSED") throw error;
@@ -844,10 +860,10 @@ fn a_server_that_never_speaks_ssh_hits_the_connect_deadline() {
     let blob = js_bytes(&host_key_blob(7));
     run_js(&format!(
         r#"
-import {{ connect }} from "vael:ssh";
+import {{ connectSync }} from "vael:ssh";
 let failed = false;
 try {{
-    connect({{
+    connectSync({{
         host: "127.0.0.1",
         port: {port},
         username: "fixture",
@@ -873,8 +889,8 @@ fn an_exec_that_never_answers_hits_the_exec_deadline() {
     let blob = js_bytes(&host_key_blob(7));
     run_js(&format!(
         r#"
-import {{ connect }} from "vael:ssh";
-const connection = connect({{
+import {{ connectSync }} from "vael:ssh";
+const connection = connectSync({{
     host: "127.0.0.1",
     port: {port},
     username: "fixture",
@@ -885,7 +901,7 @@ const connection = connect({{
 }});
 let failed = false;
 try {{
-    connection.exec("stall");
+    connection.execSync("stall");
 }} catch (error) {{
     if (error.name !== "SshError" || error.code !== "VAEL_SSH_TIMEOUT") throw error;
     failed = true;
@@ -893,7 +909,7 @@ try {{
 if (!failed) throw Error("the silent server did not hit the exec deadline");
 if (!connection.closed) throw Error("a timed-out exec left the connection usable");
 try {{
-    connection.exec("again");
+    connection.execSync("again");
     throw Error("exec after the deadline succeeded");
 }} catch (error) {{
     if (error.code !== "VAEL_SSH_CLOSED") throw error;
@@ -918,10 +934,10 @@ fn a_tcp_connect_failure_is_reported() {
     let blob = js_bytes(&host_key_blob(7));
     run_js(&format!(
         r#"
-import {{ connect }} from "vael:ssh";
+import {{ connectSync }} from "vael:ssh";
 let failed = false;
 try {{
-    connect({{
+    connectSync({{
         host: "127.0.0.1",
         port: {port},
         username: "fixture",
@@ -955,11 +971,11 @@ fn a_pkcs8_passphrase_is_refused_before_dialing() {
     let blob = js_bytes(&host_key_blob(7));
     run_js(&format!(
         r#"
-import {{ connect }} from "vael:ssh";
+import {{ connectSync }} from "vael:ssh";
 let failed = false;
 try {{
     // Port 1 would fail to connect if the key were not validated first.
-    connect({{
+    connectSync({{
         host: "127.0.0.1",
         port: 1,
         username: "fixture",
@@ -999,8 +1015,8 @@ fn a_private_key_pem_authenticates_and_runs_one_command() {
     let fixture = public_key_server(13, key_blob, Reply::Fixed(b"private key\n"));
     run_js(&format!(
         r#"
-import {{ connect }} from "vael:ssh";
-const connection = connect({{
+import {{ connectSync }} from "vael:ssh";
+const connection = connectSync({{
     host: "127.0.0.1",
     port: {port},
     username: "fixture",
@@ -1010,10 +1026,10 @@ const connection = connect({{
     connectTimeoutMs: 5000,
     execTimeoutMs: 5000,
 }});
-const result = connection.exec("whoami");
+const result = connection.execSync("whoami");
 if (result.status !== 0) throw Error("status");
 if (result.stdout.length !== 12) throw Error("output length");
-connection.close();
+connection.closeSync();
 "#,
         port = fixture.port,
         private_key = js_bytes(&pem),
@@ -1078,7 +1094,7 @@ fn agent_socket_and_sftp_timeout_validation_and_own_data_properties() {
     let blob = js_bytes(&host_key_blob(7));
     run_js(&format!(
         r#"
-import {{ connect }} from "vael:ssh";
+import {{ connectSync }} from "vael:ssh";
 
 const base = {{
     host: "127.0.0.1",
@@ -1115,24 +1131,24 @@ function expectCode(code, fn, label) {{
 }}
 
 // agentSocket type & content validation
-expectType(() => connect({{ ...base, agentSocket: 123 }}), "agentSocket number");
-expectType(() => connect({{ ...base, agentSocket: null }}), "agentSocket null");
-expectType(() => connect({{ ...base, agentSocket: true }}), "agentSocket boolean");
-expectType(() => connect({{ ...base, agentSocket: {{}} }}), "agentSocket object");
-expectCode("VAEL_SSH_ARGUMENT", () => connect({{ ...base, agentSocket: "" }}), "agentSocket empty");
-expectCode("VAEL_SSH_ARGUMENT", () => connect({{ ...base, agentSocket: "bad\0sock" }}), "agentSocket NUL");
-expectCode("VAEL_SSH_ARGUMENT", () => connect({{ ...base, agentSocket: "\uD800" }}), "agentSocket surrogate");
-expectCode("VAEL_SSH_LIMIT", () => connect({{ ...base, agentSocket: "a".repeat(4097) }}), "agentSocket >4096");
+expectType(() => connectSync({{ ...base, agentSocket: 123 }}), "agentSocket number");
+expectType(() => connectSync({{ ...base, agentSocket: null }}), "agentSocket null");
+expectType(() => connectSync({{ ...base, agentSocket: true }}), "agentSocket boolean");
+expectType(() => connectSync({{ ...base, agentSocket: {{}} }}), "agentSocket object");
+expectCode("VAEL_SSH_ARGUMENT", () => connectSync({{ ...base, agentSocket: "" }}), "agentSocket empty");
+expectCode("VAEL_SSH_ARGUMENT", () => connectSync({{ ...base, agentSocket: "bad\0sock" }}), "agentSocket NUL");
+expectCode("VAEL_SSH_ARGUMENT", () => connectSync({{ ...base, agentSocket: "\uD800" }}), "agentSocket surrogate");
+expectCode("VAEL_SSH_LIMIT", () => connectSync({{ ...base, agentSocket: "a".repeat(4097) }}), "agentSocket >4096");
 
 // agentSocket conflicts
-expectCode("VAEL_SSH_AUTH_METHOD", () => connect({{ ...base, password: "pw", agentSocket: "/tmp/sock" }}), "agentSocket + password");
-expectCode("VAEL_SSH_AUTH_METHOD", () => connect({{ ...base, privateKey: Uint8Array.from([1, 2, 3]), agentSocket: "/tmp/sock" }}), "agentSocket + privateKey");
-expectCode("VAEL_SSH_AUTH_METHOD", () => connect({{ ...base, agent: false, agentSocket: "/tmp/sock" }}), "agentSocket + agent: false");
-expectCode("VAEL_SSH_ARGUMENT", () => connect({{ ...base, agentSocket: "/tmp/sock", passphrase: "secret" }}), "agentSocket + passphrase");
+expectCode("VAEL_SSH_AUTH_METHOD", () => connectSync({{ ...base, password: "pw", agentSocket: "/tmp/sock" }}), "agentSocket + password");
+expectCode("VAEL_SSH_AUTH_METHOD", () => connectSync({{ ...base, privateKey: Uint8Array.from([1, 2, 3]), agentSocket: "/tmp/sock" }}), "agentSocket + privateKey");
+expectCode("VAEL_SSH_AUTH_METHOD", () => connectSync({{ ...base, agent: false, agentSocket: "/tmp/sock" }}), "agentSocket + agent: false");
+expectCode("VAEL_SSH_ARGUMENT", () => connectSync({{ ...base, agentSocket: "/tmp/sock", passphrase: "secret" }}), "agentSocket + passphrase");
 
 // agentSocket path must never leak in error messages
 const secretSock = "/tmp/unique-secret-agent-sock-9c41";
-const errMissingHostKey = expectCode("VAEL_SSH_HOST_KEY_REQUIRED", () => connect({{
+const errMissingHostKey = expectCode("VAEL_SSH_HOST_KEY_REQUIRED", () => connectSync({{
     host: "127.0.0.1",
     port: 1,
     username: "fixture",
@@ -1141,7 +1157,7 @@ const errMissingHostKey = expectCode("VAEL_SSH_HOST_KEY_REQUIRED", () => connect
 if (String(errMissingHostKey.message).includes(secretSock)) {{
     throw Error("error leaked agentSocket path");
 }}
-const errConflict = expectCode("VAEL_SSH_AUTH_METHOD", () => connect({{
+const errConflict = expectCode("VAEL_SSH_AUTH_METHOD", () => connectSync({{
     ...base,
     password: "pw",
     agentSocket: secretSock,
@@ -1151,15 +1167,15 @@ if (String(errConflict.message).includes(secretSock)) {{
 }}
 
 // sftpTimeoutMs type & range validation
-expectType(() => connect({{ ...base, password: "pw", sftpTimeoutMs: "1000" }}), "sftpTimeoutMs string");
-expectType(() => connect({{ ...base, password: "pw", sftpTimeoutMs: null }}), "sftpTimeoutMs null");
-expectType(() => connect({{ ...base, password: "pw", sftpTimeoutMs: true }}), "sftpTimeoutMs boolean");
-expectRange(() => connect({{ ...base, password: "pw", sftpTimeoutMs: 0 }}), "sftpTimeoutMs 0");
-expectRange(() => connect({{ ...base, password: "pw", sftpTimeoutMs: -1 }}), "sftpTimeoutMs -1");
-expectRange(() => connect({{ ...base, password: "pw", sftpTimeoutMs: 600001 }}), "sftpTimeoutMs 600001");
-expectRange(() => connect({{ ...base, password: "pw", sftpTimeoutMs: 1.5 }}), "sftpTimeoutMs fraction");
-expectRange(() => connect({{ ...base, password: "pw", sftpTimeoutMs: NaN }}), "sftpTimeoutMs NaN");
-expectRange(() => connect({{ ...base, password: "pw", sftpTimeoutMs: Infinity }}), "sftpTimeoutMs Infinity");
+expectType(() => connectSync({{ ...base, password: "pw", sftpTimeoutMs: "1000" }}), "sftpTimeoutMs string");
+expectType(() => connectSync({{ ...base, password: "pw", sftpTimeoutMs: null }}), "sftpTimeoutMs null");
+expectType(() => connectSync({{ ...base, password: "pw", sftpTimeoutMs: true }}), "sftpTimeoutMs boolean");
+expectRange(() => connectSync({{ ...base, password: "pw", sftpTimeoutMs: 0 }}), "sftpTimeoutMs 0");
+expectRange(() => connectSync({{ ...base, password: "pw", sftpTimeoutMs: -1 }}), "sftpTimeoutMs -1");
+expectRange(() => connectSync({{ ...base, password: "pw", sftpTimeoutMs: 600001 }}), "sftpTimeoutMs 600001");
+expectRange(() => connectSync({{ ...base, password: "pw", sftpTimeoutMs: 1.5 }}), "sftpTimeoutMs fraction");
+expectRange(() => connectSync({{ ...base, password: "pw", sftpTimeoutMs: NaN }}), "sftpTimeoutMs NaN");
+expectRange(() => connectSync({{ ...base, password: "pw", sftpTimeoutMs: Infinity }}), "sftpTimeoutMs Infinity");
 
 // Own-data-property enforcement (no accessor invocation, no prototype walks)
 let getterInvoked = false;
@@ -1171,7 +1187,7 @@ Object.defineProperty(withGetter, "sftpTimeoutMs", {{
         return 1000;
     }},
 }});
-expectType(() => connect(withGetter), "connect getter must throw TypeError");
+expectType(() => connectSync(withGetter), "connect getter must throw TypeError");
 if (getterInvoked) throw Error("connect invoked accessor getter");
 
 const withAgentGetter = {{ ...base }};
@@ -1182,24 +1198,24 @@ Object.defineProperty(withAgentGetter, "agentSocket", {{
         return "/tmp/sock";
     }},
 }});
-expectType(() => connect(withAgentGetter), "connect agentSocket getter must throw TypeError");
+expectType(() => connectSync(withAgentGetter), "connect agentSocket getter must throw TypeError");
 if (getterInvoked) throw Error("connect invoked agentSocket getter");
 
 const nonEnum = {{ ...base, password: "pw" }};
 Object.defineProperty(nonEnum, "sftpTimeoutMs", {{ enumerable: false, value: 1000 }});
-expectType(() => connect(nonEnum), "non-enumerable option");
+expectType(() => connectSync(nonEnum), "non-enumerable option");
 
 const withSym = {{ ...base, password: "pw", [Symbol("extra")]: 1 }};
-expectType(() => connect(withSym), "symbol option");
+expectType(() => connectSync(withSym), "symbol option");
 
-expectType(() => connect(Object.create({{ ...base, password: "pw" }})), "inherited options object");
-expectType(() => connect(new Proxy({{ ...base, password: "pw" }}, {{}})), "proxy options object");
+expectType(() => connectSync(Object.create({{ ...base, password: "pw" }})), "inherited options object");
+expectType(() => connectSync(new Proxy({{ ...base, password: "pw" }}, {{}})), "proxy options object");
 
-// Prototype pollution on Object.prototype must not be consulted by connect()
+// Prototype pollution on Object.prototype must not be consulted by connectSync()
 Object.prototype.agentSocket = "/tmp/polluted-sock";
 Object.prototype.sftpTimeoutMs = "bad";
 try {{
-    expectCode("VAEL_SSH_AUTH_METHOD", () => connect({{ ...base }}), "polluted Object.prototype ignored");
+    expectCode("VAEL_SSH_AUTH_METHOD", () => connectSync({{ ...base }}), "polluted Object.prototype ignored");
 }} finally {{
     delete Object.prototype.agentSocket;
     delete Object.prototype.sftpTimeoutMs;
@@ -1214,9 +1230,9 @@ fn sftp_namespace_arity_option_validation_and_closed_handling() {
     let blob = js_bytes(&host_key_blob(7));
     run_js(&format!(
         r#"
-import {{ connect }} from "vael:ssh";
+import {{ connectSync }} from "vael:ssh";
 
-const conn = connect({{
+const conn = connectSync({{
     host: "127.0.0.1",
     port: {port},
     username: "fixture",
@@ -1233,16 +1249,19 @@ if (!Object.isFrozen(conn)) throw Error("conn is not frozen");
 if (Object.getPrototypeOf(sftp) !== null) throw Error("conn.sftp prototype is not null");
 if (!Object.isFrozen(sftp)) throw Error("conn.sftp is not frozen");
 const sftpKeys = Object.keys(sftp).sort().join(",");
-if (sftpKeys !== "download,mkdir,readDir,remove,rmdir,stat,upload") {{
+if (sftpKeys !== "download,downloadSync,mkdir,mkdirSync,readDir,readDirSync,remove,removeSync,rmdir,rmdirSync,stat,statSync,upload,uploadSync") {{
     throw Error("unexpected sftp keys: " + sftpKeys);
 }}
 if (sftp.stat.length !== 1 || sftp.readDir.length !== 1 || sftp.mkdir.length !== 1) {{
     throw Error("unexpected sftp 1-arg .length");
 }}
-if (sftp.remove.length !== 1 || sftp.rmdir.length !== 1) {{
+if (sftp.statSync.length !== 1 || sftp.readDirSync.length !== 1 || sftp.mkdirSync.length !== 1) {{
+    throw Error("unexpected sftpSync 1-arg .length");
+}}
+if (sftp.remove.length !== 1 || sftp.rmdir.length !== 1 || sftp.removeSync.length !== 1 || sftp.rmdirSync.length !== 1) {{
     throw Error("unexpected sftp remove/rmdir .length");
 }}
-if (sftp.upload.length !== 2 || sftp.download.length !== 2) {{
+if (sftp.upload.length !== 2 || sftp.download.length !== 2 || sftp.uploadSync.length !== 2 || sftp.downloadSync.length !== 2) {{
     throw Error("unexpected sftp upload/download .length");
 }}
 
@@ -1273,94 +1292,113 @@ function expectCode(code, fn, label) {{
     throw Error(label + ": expected " + code);
 }}
 
-// Arity checks
-expectType(() => sftp.stat(), "stat 0");
-expectType(() => sftp.stat("/a", "/b"), "stat 2");
-expectType(() => sftp.readDir(), "readDir 0");
-expectType(() => sftp.readDir("/a", {{}}, 1), "readDir 3");
-expectType(() => sftp.mkdir(), "mkdir 0");
-expectType(() => sftp.mkdir("/a", {{}}, 1), "mkdir 3");
-expectType(() => sftp.remove(), "remove 0");
-expectType(() => sftp.remove("/a", "/b"), "remove 2");
-expectType(() => sftp.rmdir(), "rmdir 0");
-expectType(() => sftp.rmdir("/a", "/b"), "rmdir 2");
-expectType(() => sftp.upload(), "upload 0");
-expectType(() => sftp.upload("/a"), "upload 1");
-expectType(() => sftp.upload("/a", "/b", {{}}, 1), "upload 4");
-expectType(() => sftp.download(), "download 0");
-expectType(() => sftp.download("/a"), "download 1");
-expectType(() => sftp.download("/a", "/b", {{}}, 1), "download 4");
+// Arity checks (sync)
+expectType(() => sftp.statSync(), "statSync 0");
+expectType(() => sftp.statSync("/a", "/b"), "statSync 2");
+expectType(() => sftp.readDirSync(), "readDirSync 0");
+expectType(() => sftp.readDirSync("/a", {{}}, 1), "readDirSync 3");
+expectType(() => sftp.mkdirSync(), "mkdirSync 0");
+expectType(() => sftp.mkdirSync("/a", {{}}, 1), "mkdirSync 3");
+expectType(() => sftp.removeSync(), "removeSync 0");
+expectType(() => sftp.removeSync("/a", "/b"), "removeSync 2");
+expectType(() => sftp.rmdirSync(), "rmdirSync 0");
+expectType(() => sftp.rmdirSync("/a", "/b"), "rmdirSync 2");
+expectType(() => sftp.uploadSync(), "uploadSync 0");
+expectType(() => sftp.uploadSync("/a"), "uploadSync 1");
+expectType(() => sftp.uploadSync("/a", "/b", {{}}, 1), "uploadSync 4");
+expectType(() => sftp.downloadSync(), "downloadSync 0");
+expectType(() => sftp.downloadSync("/a"), "downloadSync 1");
+expectType(() => sftp.downloadSync("/a", "/b", {{}}, 1), "downloadSync 4");
 
-// Path type & validation checks
+// Path type & validation checks (sync)
 for (const bad of [123, null, undefined, {{}}, []]) {{
-    expectType(() => sftp.stat(bad), "stat path type");
-    expectType(() => sftp.readDir(bad), "readDir path type");
-    expectType(() => sftp.mkdir(bad), "mkdir path type");
-    expectType(() => sftp.remove(bad), "remove path type");
-    expectType(() => sftp.rmdir(bad), "rmdir path type");
-    expectType(() => sftp.upload(bad, "/r"), "upload localPath type");
-    expectType(() => sftp.upload("/l", bad), "upload remotePath type");
-    expectType(() => sftp.download(bad, "/l"), "download remotePath type");
-    expectType(() => sftp.download("/r", bad), "download localPath type");
+    expectType(() => sftp.statSync(bad), "statSync path type");
+    expectType(() => sftp.readDirSync(bad), "readDirSync path type");
+    expectType(() => sftp.mkdirSync(bad), "mkdirSync path type");
+    expectType(() => sftp.removeSync(bad), "removeSync path type");
+    expectType(() => sftp.rmdirSync(bad), "rmdirSync path type");
+    expectType(() => sftp.uploadSync(bad, "/r"), "uploadSync localPath type");
+    expectType(() => sftp.uploadSync("/l", bad), "uploadSync remotePath type");
+    expectType(() => sftp.downloadSync(bad, "/l"), "downloadSync remotePath type");
+    expectType(() => sftp.downloadSync("/r", bad), "downloadSync localPath type");
 }}
 
-expectCode("VAEL_SSH_ARGUMENT", () => sftp.stat(""), "stat empty");
-expectCode("VAEL_SSH_ARGUMENT", () => sftp.stat("a\0b"), "stat NUL");
-expectCode("VAEL_SSH_ARGUMENT", () => sftp.stat("a".repeat(4097)), "stat >4096");
-expectCode("VAEL_SSH_ARGUMENT", () => sftp.stat("\uD800"), "stat surrogate");
-expectCode("VAEL_SSH_ARGUMENT", () => sftp.upload("", "/r"), "upload empty localPath");
-expectCode("VAEL_SSH_ARGUMENT", () => sftp.upload("a\0b", "/r"), "upload NUL localPath");
-expectCode("VAEL_SSH_LIMIT", () => sftp.upload("a".repeat(4097), "/r"), "upload >4096 localPath");
-expectCode("VAEL_SSH_ARGUMENT", () => sftp.download("/r", ""), "download empty localPath");
-expectCode("VAEL_SSH_ARGUMENT", () => sftp.download("/r", "a\0b"), "download NUL localPath");
-expectCode("VAEL_SSH_LIMIT", () => sftp.download("/r", "a".repeat(4097)), "download >4096 localPath");
+expectCode("VAEL_SSH_ARGUMENT", () => sftp.statSync(""), "statSync empty");
+expectCode("VAEL_SSH_ARGUMENT", () => sftp.statSync("a\0b"), "statSync NUL");
+expectCode("VAEL_SSH_ARGUMENT", () => sftp.statSync("a".repeat(4097)), "statSync >4096");
+expectCode("VAEL_SSH_ARGUMENT", () => sftp.statSync("\uD800"), "statSync surrogate");
+expectCode("VAEL_SSH_ARGUMENT", () => sftp.uploadSync("", "/r"), "uploadSync empty localPath");
+expectCode("VAEL_SSH_ARGUMENT", () => sftp.uploadSync("a\0b", "/r"), "uploadSync NUL localPath");
+expectCode("VAEL_SSH_LIMIT", () => sftp.uploadSync("a".repeat(4097), "/r"), "uploadSync >4096 localPath");
+expectCode("VAEL_SSH_ARGUMENT", () => sftp.downloadSync("/r", ""), "downloadSync empty localPath");
+expectCode("VAEL_SSH_ARGUMENT", () => sftp.downloadSync("/r", "a\0b"), "downloadSync NUL localPath");
+expectCode("VAEL_SSH_LIMIT", () => sftp.downloadSync("/r", "a".repeat(4097)), "downloadSync >4096 localPath");
 
 // Validation order parity: JS types/options before path content validation
-expectType(() => sftp.readDir("", {{ badOpt: 1 }}), "readDir empty path + unknown option");
-expectRange(() => sftp.readDir("", {{ maxEntries: 0 }}), "readDir empty path + range option");
-expectType(() => sftp.mkdir("", {{ badOpt: 1 }}), "mkdir empty path + unknown option");
-expectRange(() => sftp.mkdir("", {{ mode: -1 }}), "mkdir empty path + range option");
-expectType(() => sftp.upload("", "/r", {{ badOpt: 1 }}), "upload empty path + unknown option");
-expectRange(() => sftp.download("/r", "", {{ maxBytes: 0 }}), "download empty path + range option");
+expectType(() => sftp.readDirSync("", {{ badOpt: 1 }}), "readDirSync empty path + unknown option");
+expectRange(() => sftp.readDirSync("", {{ maxEntries: 0 }}), "readDirSync empty path + range option");
+expectType(() => sftp.mkdirSync("", {{ badOpt: 1 }}), "mkdirSync empty path + unknown option");
+expectRange(() => sftp.mkdirSync("", {{ mode: -1 }}), "mkdirSync empty path + range option");
+expectType(() => sftp.uploadSync("", "/r", {{ badOpt: 1 }}), "uploadSync empty path + unknown option");
+expectRange(() => sftp.downloadSync("/r", "", {{ maxBytes: 0 }}), "downloadSync empty path + range option");
+
+// Async SFTP validation rejections
+async function expectRejectType(fn, label) {{
+    let caught = null;
+    try {{ await fn(); }} catch (e) {{ caught = e; }}
+    if (!(caught instanceof TypeError)) throw Error(`${{label}}: expected TypeError, got ${{caught}}`);
+}}
+async function expectRejectCode(code, fn, label) {{
+    let caught = null;
+    try {{ await fn(); }} catch (e) {{ caught = e; }}
+    if (!caught || caught.name !== "SshError" || caught.code !== code) {{
+        throw Error(`${{label}}: expected ${{code}}, got ${{caught}}`);
+    }}
+}}
+await expectRejectType(() => sftp.stat(), "async stat 0");
+await expectRejectType(() => sftp.stat(123), "async stat non-string");
+await expectRejectCode("VAEL_SSH_ARGUMENT", () => sftp.stat(""), "async stat empty");
+await expectRejectType(() => sftp.readDir("/a", {{ extra: 1 }}), "async readDir unknown key");
 
 // SharedArrayBuffer-backed Uint8Array must be rejected with TypeError
 const sab = new SharedArrayBuffer(16);
 const sabView = new Uint8Array(sab);
-expectType(() => conn.exec(sabView), "exec SharedArrayBuffer");
+expectType(() => conn.execSync(sabView), "execSync SharedArrayBuffer");
+await expectRejectType(() => conn.exec(sabView), "async exec SharedArrayBuffer");
 
 // Option validation
-expectType(() => sftp.readDir("/a", null), "readDir null opts");
-expectType(() => sftp.readDir("/a", []), "readDir array opts");
-expectType(() => sftp.readDir("/a", {{ extra: 1 }}), "readDir unknown key");
-expectType(() => sftp.readDir("/a", {{ maxEntries: "10" }}), "readDir maxEntries type");
-expectRange(() => sftp.readDir("/a", {{ maxEntries: 0 }}), "readDir maxEntries 0");
-expectRange(() => sftp.readDir("/a", {{ maxEntries: 100001 }}), "readDir maxEntries >100000");
-expectRange(() => sftp.readDir("/a", {{ maxEntries: 1.5 }}), "readDir maxEntries fraction");
+expectType(() => sftp.readDirSync("/a", null), "readDirSync null opts");
+expectType(() => sftp.readDirSync("/a", []), "readDirSync array opts");
+expectType(() => sftp.readDirSync("/a", {{ extra: 1 }}), "readDirSync unknown key");
+expectType(() => sftp.readDirSync("/a", {{ maxEntries: "10" }}), "readDirSync maxEntries type");
+expectRange(() => sftp.readDirSync("/a", {{ maxEntries: 0 }}), "readDirSync maxEntries 0");
+expectRange(() => sftp.readDirSync("/a", {{ maxEntries: 100001 }}), "readDirSync maxEntries >100000");
+expectRange(() => sftp.readDirSync("/a", {{ maxEntries: 1.5 }}), "readDirSync maxEntries fraction");
 
-expectType(() => sftp.mkdir("/a", null), "mkdir null opts");
-expectType(() => sftp.mkdir("/a", {{ extra: 1 }}), "mkdir unknown key");
-expectType(() => sftp.mkdir("/a", {{ mode: "755" }}), "mkdir mode type");
-expectRange(() => sftp.mkdir("/a", {{ mode: -1 }}), "mkdir mode -1");
-expectRange(() => sftp.mkdir("/a", {{ mode: 0o10000 }}), "mkdir mode >0o7777");
-expectRange(() => sftp.mkdir("/a", {{ mode: 1.5 }}), "mkdir mode fraction");
+expectType(() => sftp.mkdirSync("/a", null), "mkdirSync null opts");
+expectType(() => sftp.mkdirSync("/a", {{ extra: 1 }}), "mkdirSync unknown key");
+expectType(() => sftp.mkdirSync("/a", {{ mode: "755" }}), "mkdirSync mode type");
+expectRange(() => sftp.mkdirSync("/a", {{ mode: -1 }}), "mkdirSync mode -1");
+expectRange(() => sftp.mkdirSync("/a", {{ mode: 0o10000 }}), "mkdirSync mode >0o7777");
+expectRange(() => sftp.mkdirSync("/a", {{ mode: 1.5 }}), "mkdirSync mode fraction");
 
-expectType(() => sftp.upload("/l", "/r", null), "upload null opts");
-expectType(() => sftp.upload("/l", "/r", {{ extra: 1 }}), "upload unknown key");
-expectType(() => sftp.upload("/l", "/r", {{ maxBytes: "10" }}), "upload maxBytes type");
-expectRange(() => sftp.upload("/l", "/r", {{ maxBytes: 0 }}), "upload maxBytes 0");
-expectRange(() => sftp.upload("/l", "/r", {{ maxBytes: 536870913 }}), "upload maxBytes >512MiB");
-expectType(() => sftp.upload("/l", "/r", {{ overwrite: 1 }}), "upload overwrite type");
-expectType(() => sftp.upload("/l", "/r", {{ mode: "644" }}), "upload mode type");
-expectRange(() => sftp.upload("/l", "/r", {{ mode: 0o10000 }}), "upload mode >0o7777");
-expectType(() => sftp.upload("/l", "/r", {{ followSymlinks: "yes" }}), "upload followSymlinks type");
+expectType(() => sftp.uploadSync("/l", "/r", null), "uploadSync null opts");
+expectType(() => sftp.uploadSync("/l", "/r", {{ extra: 1 }}), "uploadSync unknown key");
+expectType(() => sftp.uploadSync("/l", "/r", {{ maxBytes: "10" }}), "uploadSync maxBytes type");
+expectRange(() => sftp.uploadSync("/l", "/r", {{ maxBytes: 0 }}), "uploadSync maxBytes 0");
+expectRange(() => sftp.uploadSync("/l", "/r", {{ maxBytes: 536870913 }}), "uploadSync maxBytes >512MiB");
+expectType(() => sftp.uploadSync("/l", "/r", {{ overwrite: 1 }}), "uploadSync overwrite type");
+expectType(() => sftp.uploadSync("/l", "/r", {{ mode: "644" }}), "uploadSync mode type");
+expectRange(() => sftp.uploadSync("/l", "/r", {{ mode: 0o10000 }}), "uploadSync mode >0o7777");
+expectType(() => sftp.uploadSync("/l", "/r", {{ followSymlinks: "yes" }}), "uploadSync followSymlinks type");
 
-expectType(() => sftp.download("/r", "/l", null), "download null opts");
-expectType(() => sftp.download("/r", "/l", {{ mode: 0o600 }}), "download rejects mode");
-expectType(() => sftp.download("/r", "/l", {{ followSymlinks: true }}), "download rejects followSymlinks");
-expectType(() => sftp.download("/r", "/l", {{ maxBytes: "10" }}), "download maxBytes type");
-expectRange(() => sftp.download("/r", "/l", {{ maxBytes: 0 }}), "download maxBytes 0");
-expectRange(() => sftp.download("/r", "/l", {{ maxBytes: 536870913 }}), "download maxBytes >512MiB");
-expectType(() => sftp.download("/r", "/l", {{ overwrite: 1 }}), "download overwrite type");
+expectType(() => sftp.downloadSync("/r", "/l", null), "downloadSync null opts");
+expectType(() => sftp.downloadSync("/r", "/l", {{ mode: 0o600 }}), "downloadSync rejects mode");
+expectType(() => sftp.downloadSync("/r", "/l", {{ followSymlinks: true }}), "downloadSync rejects followSymlinks");
+expectType(() => sftp.downloadSync("/r", "/l", {{ maxBytes: "10" }}), "downloadSync maxBytes type");
+expectRange(() => sftp.downloadSync("/r", "/l", {{ maxBytes: 0 }}), "downloadSync maxBytes 0");
+expectRange(() => sftp.downloadSync("/r", "/l", {{ maxBytes: 536870913 }}), "downloadSync maxBytes >512MiB");
+expectType(() => sftp.downloadSync("/r", "/l", {{ overwrite: 1 }}), "downloadSync overwrite type");
 
 // Own-data-property checks on SFTP options (getters/proxies/prototypes rejected)
 let getterCalled = false;
@@ -1372,33 +1410,33 @@ Object.defineProperty(getterOpts, "maxEntries", {{
         return 10;
     }},
 }});
-expectType(() => sftp.readDir("/a", getterOpts), "readDir getter rejected");
-if (getterCalled) throw Error("readDir invoked option getter");
-expectType(() => sftp.mkdir("/a", new Proxy({{}}, {{}})), "mkdir proxy rejected");
-expectType(() => sftp.upload("/l", "/r", Object.create({{ overwrite: false }})), "upload inherited rejected");
+expectType(() => sftp.readDirSync("/a", getterOpts), "readDirSync getter rejected");
+if (getterCalled) throw Error("readDirSync invoked option getter");
+expectType(() => sftp.mkdirSync("/a", new Proxy({{}}, {{}})), "mkdirSync proxy rejected");
+expectType(() => sftp.uploadSync("/l", "/r", Object.create({{ overwrite: false }})), "uploadSync inherited rejected");
 
 // Validation failures never close the connection
 if (conn.closed) throw Error("validation error closed connection");
-const okExec = conn.exec("still-open");
+const okExec = conn.execSync("still-open");
 if (okExec.status !== 0) throw Error("exec failed after validation errors");
 
 // Explicit close makes every sftp method (even detached) throw VAEL_SSH_CLOSED,
 // while JS argument type/option errors still surface before VAEL_SSH_CLOSED.
-const {{ stat, readDir, mkdir, remove, rmdir, upload, download }} = conn.sftp;
-conn.close();
+const {{ statSync, readDirSync, mkdirSync, removeSync, rmdirSync, uploadSync, downloadSync }} = conn.sftp;
+conn.closeSync();
 if (!conn.closed) throw Error("conn.closed not true after close()");
 
-expectType(() => stat(123), "closed stat non-string");
-expectType(() => readDir("/a", {{ badOpt: 1 }}), "closed readDir unknown option");
-expectRange(() => mkdir("/a", {{ mode: -1 }}), "closed mkdir range option");
-expectCode("VAEL_SSH_CLOSED", () => stat(""), "closed stat empty string");
-expectCode("VAEL_SSH_CLOSED", () => stat("/a"), "detached stat after close");
-expectCode("VAEL_SSH_CLOSED", () => readDir("/a"), "detached readDir after close");
-expectCode("VAEL_SSH_CLOSED", () => mkdir("/a"), "detached mkdir after close");
-expectCode("VAEL_SSH_CLOSED", () => remove("/a"), "detached remove after close");
-expectCode("VAEL_SSH_CLOSED", () => rmdir("/a"), "detached rmdir after close");
-expectCode("VAEL_SSH_CLOSED", () => upload("/l", "/r"), "detached upload after close");
-expectCode("VAEL_SSH_CLOSED", () => download("/r", "/l"), "detached download after close");
+expectType(() => statSync(123), "closed stat non-string");
+expectType(() => readDirSync("/a", {{ badOpt: 1 }}), "closed readDir unknown option");
+expectRange(() => mkdirSync("/a", {{ mode: -1 }}), "closed mkdir range option");
+expectCode("VAEL_SSH_CLOSED", () => statSync(""), "closed stat empty string");
+expectCode("VAEL_SSH_CLOSED", () => statSync("/a"), "detached stat after close");
+expectCode("VAEL_SSH_CLOSED", () => readDirSync("/a"), "detached readDir after close");
+expectCode("VAEL_SSH_CLOSED", () => mkdirSync("/a"), "detached mkdir after close");
+expectCode("VAEL_SSH_CLOSED", () => removeSync("/a"), "detached remove after close");
+expectCode("VAEL_SSH_CLOSED", () => rmdirSync("/a"), "detached rmdir after close");
+expectCode("VAEL_SSH_CLOSED", () => uploadSync("/l", "/r"), "detached upload after close");
+expectCode("VAEL_SSH_CLOSED", () => downloadSync("/r", "/l"), "detached download after close");
 "#,
         port = fixture.port,
         password = js_string(TEST_PASSWORD),
@@ -1415,9 +1453,9 @@ fn fatal_sftp_session_rejection_and_timeout_close_connection() {
     let blob = js_bytes(&host_key_blob(7));
     run_js(&format!(
         r#"
-import {{ connect }} from "vael:ssh";
+import {{ connectSync }} from "vael:ssh";
 
-const conn = connect({{
+const conn = connectSync({{
     host: "127.0.0.1",
     port: {port},
     username: "fixture",
@@ -1431,7 +1469,7 @@ const conn = connect({{
 // Loopback fixture rejects Subsystem requests -> VAEL_SSH_SESSION (fatal transport close)
 let failed = false;
 try {{
-    conn.sftp.stat("/etc/hosts");
+    conn.sftp.statSync("/etc/hosts");
 }} catch (error) {{
     if (error.name !== "SshError" || error.code !== "VAEL_SSH_SESSION") throw error;
     failed = true;
@@ -1440,13 +1478,13 @@ if (!failed) throw Error("expected VAEL_SSH_SESSION");
 if (!conn.closed) throw Error("fatal SFTP error must mark connection closed");
 
 try {{
-    conn.sftp.rmdir("/tmp");
+    conn.sftp.rmdirSync("/tmp");
     throw Error("sftp after fatal error succeeded");
 }} catch (error) {{
     if (error.code !== "VAEL_SSH_CLOSED") throw error;
 }}
 try {{
-    conn.exec("echo hi");
+    conn.execSync("echo hi");
     throw Error("exec after fatal SFTP error succeeded");
 }} catch (error) {{
     if (error.code !== "VAEL_SSH_CLOSED") throw error;
@@ -1487,9 +1525,9 @@ try {{
     let blob = js_bytes(&host_key_blob(7));
     run_js(&format!(
         r#"
-import {{ connect }} from "vael:ssh";
+import {{ connectSync }} from "vael:ssh";
 
-const conn = connect({{
+const conn = connectSync({{
     host: "127.0.0.1",
     port: {port},
     username: "fixture",
@@ -1502,7 +1540,7 @@ const conn = connect({{
 
 let timedOut = false;
 try {{
-    conn.sftp.stat("/etc/hosts");
+    conn.sftp.statSync("/etc/hosts");
 }} catch (error) {{
     if (error.name !== "SshError" || error.code !== "VAEL_SSH_TIMEOUT") throw error;
     timedOut = true;
@@ -1510,7 +1548,7 @@ try {{
 if (!timedOut) throw Error("expected VAEL_SSH_TIMEOUT");
 if (!conn.closed) throw Error("sftp timeout must mark connection closed");
 try {{
-    conn.sftp.stat("/etc/hosts");
+    conn.sftp.statSync("/etc/hosts");
     throw Error("sftp after timeout succeeded");
 }} catch (error) {{
     if (error.code !== "VAEL_SSH_CLOSED") throw error;
@@ -1745,9 +1783,9 @@ fn sshd_and_ssh_agent_end_to_end_sftp_and_exec() {
 
     run_js(&format!(
         r#"
-import {{ connect }} from "vael:ssh";
+import {{ connectSync }} from "vael:ssh";
 
-const conn = connect({{
+const conn = connectSync({{
     host: "127.0.0.1",
     port: {port},
     username: {username},
@@ -1759,15 +1797,15 @@ const conn = connect({{
 }});
 
 // exec via agentSocket auth
-const exec1 = conn.exec("printf 'hello-v8'");
+const exec1 = conn.execSync("printf 'hello-v8'");
 if (exec1.status !== 0) throw Error("exec1 status");
 if (String.fromCharCode(...exec1.stdout) !== "hello-v8") throw Error("exec1 stdout");
 
 // sftp.mkdir
-conn.sftp.mkdir({remote_dir}, {{ mode: 0o750 }});
+conn.sftp.mkdirSync({remote_dir}, {{ mode: 0o750 }});
 
 // sftp.upload
-const upRes = conn.sftp.upload({local_src}, {remote_file}, {{ mode: 0o640 }});
+const upRes = conn.sftp.uploadSync({local_src}, {remote_file}, {{ mode: 0o640 }});
 if (Object.getPrototypeOf(upRes) !== null) throw Error("upload result proto not null");
 if (!Object.isFrozen(upRes)) throw Error("upload result not frozen");
 if (upRes.bytesTransferred !== {payload_len}) throw Error("upload bytesTransferred mismatch");
@@ -1775,7 +1813,7 @@ if (upRes.bytesTransferred !== {payload_len}) throw Error("upload bytesTransferr
 // sftp.upload overwrite: false -> VAEL_SSH_SFTP, leaves connection open
 let overwriteErr = null;
 try {{
-    conn.sftp.upload({local_src}, {remote_file}, {{ overwrite: false }});
+    conn.sftp.uploadSync({local_src}, {remote_file}, {{ overwrite: false }});
 }} catch (e) {{
     overwriteErr = e;
 }}
@@ -1787,7 +1825,7 @@ if (conn.closed) throw Error("overwrite error closed connection");
 // sftp.upload maxBytes exceeded -> VAEL_SSH_LIMIT, leaves connection open
 let upLimitErr = null;
 try {{
-    conn.sftp.upload({local_src}, {remote_file}, {{ maxBytes: 512 }});
+    conn.sftp.uploadSync({local_src}, {remote_file}, {{ maxBytes: 512 }});
 }} catch (e) {{
     upLimitErr = e;
 }}
@@ -1797,7 +1835,7 @@ if (!upLimitErr || upLimitErr.code !== "VAEL_SSH_LIMIT") {{
 if (conn.closed) throw Error("upload limit closed connection");
 
 // sftp.stat -> frozen null-prototype SftpStat
-const st = conn.sftp.stat({remote_file});
+const st = conn.sftp.statSync({remote_file});
 if (Object.getPrototypeOf(st) !== null) throw Error("stat proto not null");
 if (!Object.isFrozen(st)) throw Error("stat not frozen");
 if (st.size !== {payload_len}) throw Error("stat.size");
@@ -1807,7 +1845,7 @@ if (typeof st.uid !== "number" || typeof st.gid !== "number") throw Error("stat 
 if (typeof st.atime !== "number" || typeof st.mtime !== "number") throw Error("stat atime/mtime");
 
 // sftp.readDir -> frozen Array of frozen null-prototype SftpDirEntry
-const entries = conn.sftp.readDir({remote_dir}, {{ maxEntries: 10 }});
+const entries = conn.sftp.readDirSync({remote_dir}, {{ maxEntries: 10 }});
 if (!Array.isArray(entries)) throw Error("readDir not array");
 if (!Object.isFrozen(entries)) throw Error("readDir array not frozen");
 if (entries.length !== 1) throw Error("readDir length: " + entries.length);
@@ -1819,14 +1857,14 @@ if (typeof entry.longName !== "string" || entry.longName.length === 0) throw Err
 if (entry.stat.size !== {payload_len}) throw Error("entry.stat.size");
 
 // sftp.download
-const dlRes = conn.sftp.download({remote_file}, {local_dst});
+const dlRes = conn.sftp.downloadSync({remote_file}, {local_dst});
 if (Object.getPrototypeOf(dlRes) !== null || !Object.isFrozen(dlRes)) throw Error("download result not frozen null-proto");
 if (dlRes.bytesTransferred !== {payload_len}) throw Error("download bytesTransferred");
 
 // sftp.download overwrite: false on existing local file -> VAEL_SSH_IO, leaves connection open
 let dlNoClobber = null;
 try {{
-    conn.sftp.download({remote_file}, {local_dst}, {{ overwrite: false }});
+    conn.sftp.downloadSync({remote_file}, {local_dst}, {{ overwrite: false }});
 }} catch (e) {{
     dlNoClobber = e;
 }}
@@ -1838,7 +1876,7 @@ if (conn.closed) throw Error("download no-clobber closed connection");
 // sftp.download maxBytes limit -> VAEL_SSH_LIMIT, leaves connection open
 let dlLimitErr = null;
 try {{
-    conn.sftp.download({remote_file}, {local_dst}, {{ maxBytes: 512, overwrite: true }});
+    conn.sftp.downloadSync({remote_file}, {local_dst}, {{ maxBytes: 512, overwrite: true }});
 }} catch (e) {{
     dlLimitErr = e;
 }}
@@ -1850,7 +1888,7 @@ if (conn.closed) throw Error("download limit closed connection");
 // Non-fatal VAEL_SSH_SFTP recovery + path non-leakage + follow-up exec
 let missingErr = null;
 try {{
-    conn.sftp.stat({missing_remote});
+    conn.sftp.statSync({missing_remote});
 }} catch (e) {{
     missingErr = e;
 }}
@@ -1862,17 +1900,17 @@ if (String(missingErr.message).includes("missing-secret-file-name")) {{
 }}
 if (conn.closed) throw Error("VAEL_SSH_SFTP closed connection");
 
-const exec2 = conn.exec("printf 'still-alive'");
+const exec2 = conn.execSync("printf 'still-alive'");
 if (exec2.status !== 0) throw Error("exec2 status");
 if (String.fromCharCode(...exec2.stdout) !== "still-alive") throw Error("exec2 stdout");
 
 // sftp.remove & sftp.rmdir
-conn.sftp.remove({remote_file});
-conn.sftp.rmdir({remote_dir});
+conn.sftp.removeSync({remote_file});
+conn.sftp.rmdirSync({remote_dir});
 
 let afterRmErr = null;
 try {{
-    conn.sftp.stat({remote_dir});
+    conn.sftp.statSync({remote_dir});
 }} catch (e) {{
     afterRmErr = e;
 }}
@@ -1881,11 +1919,11 @@ if (!afterRmErr || afterRmErr.code !== "VAEL_SSH_SFTP") {{
 }}
 if (conn.closed) throw Error("stat after rmdir closed connection");
 
-conn.close();
+conn.closeSync();
 if (!conn.closed) throw Error("close() did not mark closed");
 let closedErr = null;
 try {{
-    conn.sftp.stat({remote_dir});
+    conn.sftp.statSync({remote_dir});
 }} catch (e) {{
     closedErr = e;
 }}
@@ -1910,4 +1948,1052 @@ if (!closedErr || closedErr.code !== "VAEL_SSH_CLOSED") {{
         payload,
         "downloaded file bytes did not match uploaded payload"
     );
+
+    // Exercise the async-first API against the same sshd + ssh-agent fixture.
+    let remote_async_dir = remote_parent.join("sftp-v8-async-dir");
+    let remote_async_file = remote_async_dir.join("payload.bin");
+    let local_async_dst = local_dir.join("downloaded-async.bin");
+    let missing_async_remote = remote_async_dir.join("missing-async.bin");
+    run_js(&format!(
+        r#"
+import {{ connect }} from "vael:ssh";
+
+const conn = await connect({{
+    host: "127.0.0.1",
+    port: {port},
+    username: {username},
+    agentSocket: {agent_socket},
+    hostKey: {host_key},
+    connectTimeoutMs: 5000,
+    execTimeoutMs: 5000,
+    sftpTimeoutMs: 5000,
+}});
+
+const exec1 = await conn.exec("printf 'hello-async'");
+if (exec1.status !== 0) throw Error("async exec1 status");
+if (String.fromCharCode(...exec1.stdout) !== "hello-async") throw Error("async exec1 stdout");
+
+await conn.sftp.mkdir({remote_dir}, {{ mode: 0o750 }});
+const upRes = await conn.sftp.upload({local_src}, {remote_file}, {{ mode: 0o640 }});
+if (upRes.bytesTransferred !== {payload_len}) throw Error("async upload bytesTransferred");
+
+const st = await conn.sftp.stat({remote_file});
+if (st.size !== {payload_len} || !st.isFile) throw Error("async stat");
+
+const entries = await conn.sftp.readDir({remote_dir}, {{ maxEntries: 10 }});
+if (entries.length !== 1 || entries[0].name !== "payload.bin") throw Error("async readDir");
+
+const dlRes = await conn.sftp.download({remote_file}, {local_dst});
+if (dlRes.bytesTransferred !== {payload_len}) throw Error("async download bytesTransferred");
+
+let missingErr = null;
+try {{
+    await conn.sftp.stat({missing_remote});
+}} catch (e) {{
+    missingErr = e;
+}}
+if (!missingErr || missingErr.code !== "VAEL_SSH_SFTP") throw Error("expected async VAEL_SSH_SFTP");
+if (conn.closed) throw Error("async VAEL_SSH_SFTP closed connection");
+
+await conn.sftp.remove({remote_file});
+await conn.sftp.rmdir({remote_dir});
+await conn.close();
+if (!conn.closed) throw Error("async close() did not mark closed");
+await conn.close();
+"#,
+        port = port,
+        username = js_string(&username),
+        agent_socket = js_string(socket_path.to_str().expect("utf8 socket path")),
+        host_key = js_bytes(&host_key_blob),
+        remote_dir = js_string(remote_async_dir.to_str().expect("utf8 remote_async_dir")),
+        local_src = js_string(local_src.to_str().expect("utf8 local_src")),
+        remote_file = js_string(remote_async_file.to_str().expect("utf8 remote_async_file")),
+        local_dst = js_string(local_async_dst.to_str().expect("utf8 local_async_dst")),
+        missing_remote = js_string(
+            missing_async_remote
+                .to_str()
+                .expect("utf8 missing_async_remote")
+        ),
+        payload_len = payload.len(),
+    ));
+    assert_eq!(
+        fs::read(&local_async_dst).expect("read async downloaded file"),
+        payload,
+        "async downloaded file bytes did not match uploaded payload"
+    );
+}
+
+#[test]
+fn async_connect_exec_sftp_failure_and_timeout() {
+    let fixture = password_server(7, TEST_PASSWORD, Reply::Fixed(b"async-ok\n"));
+    let silent = password_server(7, TEST_PASSWORD, Reply::Silent);
+    let blob = js_bytes(&host_key_blob(7));
+    run_js(&format!(
+        r#"
+import {{ connect }} from "vael:ssh";
+
+// Async argument / trust validation rejects with expected error types.
+let badType = null;
+try {{ await connect(null); }} catch (e) {{ badType = e; }}
+if (!(badType instanceof TypeError)) throw Error("expected TypeError from async connect(null)");
+
+let missingKey = null;
+try {{
+    await connect({{ host: "127.0.0.1", port: 1, username: "u", password: "p" }});
+}} catch (e) {{ missingKey = e; }}
+if (!missingKey || missingKey.code !== "VAEL_SSH_HOST_KEY_REQUIRED") {{
+    throw Error("expected VAEL_SSH_HOST_KEY_REQUIRED");
+}}
+
+const conn = await connect({{
+    host: "127.0.0.1",
+    port: {port},
+    username: "fixture",
+    password: {password},
+    hostKey: {blob},
+    connectTimeoutMs: 5000,
+    execTimeoutMs: 5000,
+    sftpTimeoutMs: 5000,
+}});
+const res = await conn.exec("async-cmd");
+if (res.status !== 0 || String.fromCharCode(...res.stdout) !== "async-ok\n") {{
+    throw Error("async exec failed");
+}}
+let sftpErr = null;
+try {{
+    await conn.sftp.stat("/etc/hosts");
+}} catch (e) {{
+    sftpErr = e;
+}}
+if (!sftpErr || sftpErr.code !== "VAEL_SSH_SESSION" || !conn.closed) {{
+    throw Error("fatal async sftp rejection must close connection");
+}}
+
+const silentConn = await connect({{
+    host: "127.0.0.1",
+    port: {silent_port},
+    username: "fixture",
+    password: {password},
+    hostKey: {blob},
+    connectTimeoutMs: 5000,
+    execTimeoutMs: 150,
+}});
+let timeoutErr = null;
+try {{
+    await silentConn.exec("stall");
+}} catch (e) {{
+    timeoutErr = e;
+}}
+if (!timeoutErr || timeoutErr.code !== "VAEL_SSH_TIMEOUT" || !silentConn.closed) {{
+    throw Error("async exec timeout must close connection");
+}}
+"#,
+        port = fixture.port,
+        silent_port = silent.port,
+        password = js_string(TEST_PASSWORD),
+        blob = blob,
+    ));
+    let fin = fixture.finish();
+    assert_eq!(fin.commands, vec![b"async-cmd".to_vec()]);
+    let _ = silent.finish();
+}
+
+#[test]
+fn busy_error_for_async_plus_async_and_sync_during_async_leaves_connection_open() {
+    let fixture = password_server(7, TEST_PASSWORD, Reply::Delayed(b"slow-ok\n", 250));
+    let blob = js_bytes(&host_key_blob(7));
+    run_js(&format!(
+        r#"
+import {{ connect }} from "vael:ssh";
+
+const conn = await connect({{
+    host: "127.0.0.1",
+    port: {port},
+    username: "fixture",
+    password: {password},
+    hostKey: {blob},
+    connectTimeoutMs: 5000,
+    execTimeoutMs: 5000,
+    sftpTimeoutMs: 5000,
+}});
+
+let p1Done = false;
+const p1 = conn.exec("slow-1").then((r) => {{
+    p1Done = true;
+    return r;
+}});
+
+async function expectRejectBusy(fn, label) {{
+    let caught = null;
+    try {{
+        await fn();
+    }} catch (err) {{
+        caught = err;
+    }}
+    if (!caught || caught.name !== "SshError" || caught.code !== "VAEL_SSH_BUSY") {{
+        throw Error(`${{label}}: expected VAEL_SSH_BUSY, got ${{caught}}`);
+    }}
+}}
+
+function expectSyncBusy(fn, label) {{
+    let caught = null;
+    try {{
+        fn();
+    }} catch (err) {{
+        caught = err;
+    }}
+    if (!caught || caught.name !== "SshError" || caught.code !== "VAEL_SSH_BUSY") {{
+        throw Error(`${{label}}: expected VAEL_SSH_BUSY, got ${{caught}}`);
+    }}
+}}
+
+// Concurrent async + async and sync-during-async must all fail with VAEL_SSH_BUSY
+// and leave conn.closed === false.
+await expectRejectBusy(() => conn.exec("busy-async-exec"), "async exec while busy");
+await expectRejectBusy(() => conn.sftp.stat("/busy"), "async sftp while busy");
+expectSyncBusy(() => conn.execSync("busy-sync-exec"), "sync exec while busy");
+expectSyncBusy(() => conn.sftp.statSync("/busy"), "sync sftp while busy");
+if (p1Done) throw Error("p1 completed before busy checks finished");
+if (conn.closed !== false) throw Error("VAEL_SSH_BUSY must leave conn.closed === false");
+
+const r1 = await p1;
+if (r1.status !== 0 || String.fromCharCode(...r1.stdout) !== "slow-ok\n") {{
+    throw Error("in-flight p1 did not succeed");
+}}
+if (conn.closed !== false) throw Error("connection closed unexpectedly after p1");
+
+// Recovery afterward via both async and sync.
+const r2 = await conn.exec("after-busy-async");
+if (r2.status !== 0) throw Error("recovery async exec failed");
+const r3 = conn.execSync("after-busy-sync");
+if (r3.status !== 0) throw Error("recovery sync exec failed");
+
+await conn.close();
+"#,
+        port = fixture.port,
+        password = js_string(TEST_PASSWORD),
+        blob = blob,
+    ));
+    let finished = fixture.finish();
+    assert_eq!(
+        finished.commands,
+        vec![
+            b"slow-1".to_vec(),
+            b"after-busy-async".to_vec(),
+            b"after-busy-sync".to_vec(),
+        ]
+    );
+}
+
+#[test]
+fn close_and_close_sync_abort_in_flight_blocked_op_with_vael_ssh_closed() {
+    let silent1 = password_server(7, TEST_PASSWORD, Reply::Silent);
+    let silent2 = password_server(7, TEST_PASSWORD, Reply::Silent);
+    let probe = password_server(7, TEST_PASSWORD, Reply::Fixed(b"probe\n"));
+    let blob = js_bytes(&host_key_blob(7));
+
+    let start = std::time::Instant::now();
+    run_js(&format!(
+        r#"
+import {{ connect }} from "vael:ssh";
+
+const [conn1, conn2, probeConn] = await Promise.all([
+    connect({{
+        host: "127.0.0.1",
+        port: {port1},
+        username: "fixture",
+        password: {password},
+        hostKey: {blob},
+        connectTimeoutMs: 5000,
+        execTimeoutMs: 30000,
+    }}),
+    connect({{
+        host: "127.0.0.1",
+        port: {port2},
+        username: "fixture",
+        password: {password},
+        hostKey: {blob},
+        connectTimeoutMs: 5000,
+        execTimeoutMs: 30000,
+    }}),
+    connect({{
+        host: "127.0.0.1",
+        port: {probe_port},
+        username: "fixture",
+        password: {password},
+        hostKey: {blob},
+        connectTimeoutMs: 5000,
+        execTimeoutMs: 5000,
+    }}),
+]);
+
+// Case 1: close() aborts in-flight blocked op deterministically with VAEL_SSH_CLOSED.
+const p1 = conn1.exec("blocked-1");
+await probeConn.exec("sync-point-1");
+await conn1.close();
+if (!conn1.closed) throw Error("conn1.closed must be true");
+let err1 = null;
+try {{
+    await p1;
+}} catch (e) {{
+    err1 = e;
+}}
+if (!err1 || err1.name !== "SshError" || err1.code !== "VAEL_SSH_CLOSED") {{
+    throw Error("expected VAEL_SSH_CLOSED on close() abort, got " + err1);
+}}
+
+// Case 2: closeSync() aborts in-flight blocked op deterministically with VAEL_SSH_CLOSED.
+const p2 = conn2.exec("blocked-2");
+await probeConn.exec("sync-point-2");
+conn2.closeSync();
+if (!conn2.closed) throw Error("conn2.closed must be true");
+let err2 = null;
+try {{
+    await p2;
+}} catch (e) {{
+    err2 = e;
+}}
+if (!err2 || err2.name !== "SshError" || err2.code !== "VAEL_SSH_CLOSED") {{
+    throw Error("expected VAEL_SSH_CLOSED on closeSync() abort, got " + err2);
+}}
+
+await probeConn.close();
+"#,
+        port1 = silent1.port,
+        port2 = silent2.port,
+        probe_port = probe.port,
+        password = js_string(TEST_PASSWORD),
+        blob = blob,
+    ));
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "close/closeSync abort took too long (did not abort blocked op)"
+    );
+    let _ = silent1.finish();
+    let _ = silent2.finish();
+    let _ = probe.finish();
+}
+
+#[test]
+fn two_independent_connections_run_concurrently_in_promise_all() {
+    let f1 = password_server(7, TEST_PASSWORD, Reply::Delayed(b"slow1\n", 350));
+    let f2 = password_server(7, TEST_PASSWORD, Reply::Delayed(b"slow2\n", 350));
+    let f3 = password_server(7, TEST_PASSWORD, Reply::Delayed(b"slow3\n", 350));
+    let f4 = password_server(7, TEST_PASSWORD, Reply::Delayed(b"slow4\n", 350));
+    let f5 = password_server(11, TEST_PASSWORD, Reply::Fixed(b"fast5\n"));
+    let blob1 = js_bytes(&host_key_blob(7));
+    let blob2 = js_bytes(&host_key_blob(11));
+
+    run_js(&format!(
+        r#"
+import {{ connect }} from "vael:ssh";
+
+// Five concurrent connections (4 delayed + 1 fast) prove that async SSH
+// uses its dedicated 64-thread pool and is not blocked by Runtime.driver's
+// 4-thread blocking cap.
+const conns = await Promise.all([
+    connect({{
+        host: "127.0.0.1",
+        port: {port1},
+        username: "fixture",
+        password: {password},
+        hostKey: {blob1},
+        connectTimeoutMs: 5000,
+        execTimeoutMs: 5000,
+    }}),
+    connect({{
+        host: "127.0.0.1",
+        port: {port2},
+        username: "fixture",
+        password: {password},
+        hostKey: {blob1},
+        connectTimeoutMs: 5000,
+        execTimeoutMs: 5000,
+    }}),
+    connect({{
+        host: "127.0.0.1",
+        port: {port3},
+        username: "fixture",
+        password: {password},
+        hostKey: {blob1},
+        connectTimeoutMs: 5000,
+        execTimeoutMs: 5000,
+    }}),
+    connect({{
+        host: "127.0.0.1",
+        port: {port4},
+        username: "fixture",
+        password: {password},
+        hostKey: {blob1},
+        connectTimeoutMs: 5000,
+        execTimeoutMs: 5000,
+    }}),
+    connect({{
+        host: "127.0.0.1",
+        port: {port5},
+        username: "fixture",
+        password: {password},
+        hostKey: {blob2},
+        connectTimeoutMs: 5000,
+        execTimeoutMs: 5000,
+    }}),
+]);
+
+const order = [];
+const results = await Promise.all([
+    conns[0].exec("one").then((res) => {{ order.push("slow1"); return res; }}),
+    conns[1].exec("two").then((res) => {{ order.push("slow2"); return res; }}),
+    conns[2].exec("three").then((res) => {{ order.push("slow3"); return res; }}),
+    conns[3].exec("four").then((res) => {{ order.push("slow4"); return res; }}),
+    conns[4].exec("five").then((res) => {{ order.push("fast5"); return res; }}),
+]);
+if (String.fromCharCode(...results[0].stdout) !== "slow1\n") throw Error("r0 stdout");
+if (String.fromCharCode(...results[4].stdout) !== "fast5\n") throw Error("r4 stdout");
+if (order[0] !== "fast5") {{
+    throw Error("fast5 did not complete independently before 4 delayed ops: " + JSON.stringify(order));
+}}
+
+await Promise.all(conns.map((c) => c.close()));
+"#,
+        port1 = f1.port,
+        port2 = f2.port,
+        port3 = f3.port,
+        port4 = f4.port,
+        port5 = f5.port,
+        password = js_string(TEST_PASSWORD),
+        blob1 = blob1,
+        blob2 = blob2,
+    ));
+    assert_eq!(f1.finish().commands, vec![b"one".to_vec()]);
+    assert_eq!(f2.finish().commands, vec![b"two".to_vec()]);
+    assert_eq!(f3.finish().commands, vec![b"three".to_vec()]);
+    assert_eq!(f4.finish().commands, vec![b"four".to_vec()]);
+    assert_eq!(f5.finish().commands, vec![b"five".to_vec()]);
+}
+
+#[test]
+fn await_using_and_using_dispose_close_connections() {
+    let f1 = password_server(7, TEST_PASSWORD, Reply::Fixed(b"async-dispose\n"));
+    let f2 = password_server(7, TEST_PASSWORD, Reply::Fixed(b"sync-dispose\n"));
+    let f3 = password_server(7, TEST_PASSWORD, Reply::Fixed(b"throw-dispose\n"));
+    let blob = js_bytes(&host_key_blob(7));
+
+    run_js(&format!(
+        r#"
+import {{ connect, connectSync }} from "vael:ssh";
+
+let leakedAsync = null;
+{{
+    await using c1 = await connect({{
+        host: "127.0.0.1",
+        port: {port1},
+        username: "fixture",
+        password: {password},
+        hostKey: {blob},
+        connectTimeoutMs: 5000,
+        execTimeoutMs: 5000,
+    }});
+    leakedAsync = c1;
+    const res = await c1.exec("a");
+    if (res.status !== 0) throw Error("c1 exec");
+}}
+if (!leakedAsync || !leakedAsync.closed) throw Error("await using did not close connection");
+
+let leakedSync = null;
+{{
+    using c2 = connectSync({{
+        host: "127.0.0.1",
+        port: {port2},
+        username: "fixture",
+        password: {password},
+        hostKey: {blob},
+        connectTimeoutMs: 5000,
+        execTimeoutMs: 5000,
+    }});
+    leakedSync = c2;
+    const res = c2.execSync("b");
+    if (res.status !== 0) throw Error("c2 execSync");
+}}
+if (!leakedSync || !leakedSync.closed) throw Error("using did not close connection");
+
+let leakedThrow = null;
+try {{
+    await using c3 = await connect({{
+        host: "127.0.0.1",
+        port: {port3},
+        username: "fixture",
+        password: {password},
+        hostKey: {blob},
+        connectTimeoutMs: 5000,
+        execTimeoutMs: 5000,
+    }});
+    leakedThrow = c3;
+    throw new Error("boom");
+}} catch (err) {{
+    if (err.message !== "boom") throw err;
+}}
+if (!leakedThrow || !leakedThrow.closed) throw Error("await using did not close on throw");
+"#,
+        port1 = f1.port,
+        port2 = f2.port,
+        port3 = f3.port,
+        password = js_string(TEST_PASSWORD),
+        blob = blob,
+    ));
+    let _ = f1.finish();
+    let _ = f2.finish();
+    let _ = f3.finish();
+}
+
+#[test]
+fn failed_connect_rolls_back_open_connection_slots() {
+    let fixture = password_server(7, TEST_PASSWORD, Reply::Fixed(b"slot-ok\n"));
+    let blob = js_bytes(&host_key_blob(7));
+
+    run_js(&format!(
+        r#"
+import {{ connect, connectSync }} from "vael:ssh";
+
+// Repeated failed connects exceeding MAX_OPEN_CONNECTIONS (1024) must roll back
+// their slot reservation so subsequent connects never hit VAEL_SSH_LIMIT.
+const badKey = Uint8Array.from([1, 2, 3, 4]);
+for (let i = 0; i < 1030; i += 1) {{
+    let err = null;
+    try {{
+        connectSync({{
+            host: "127.0.0.1",
+            port: 1,
+            username: "fixture",
+            privateKey: badKey,
+            hostKey: {blob},
+        }});
+    }} catch (e) {{
+        err = e;
+    }}
+    if (!err || err.code !== "VAEL_SSH_CREDENTIAL") {{
+        throw Error(`iteration ${{i}}: expected VAEL_SSH_CREDENTIAL, got ${{err?.code}}`);
+    }}
+}}
+
+// Async failed connect must also roll back its slot before/after connect failure.
+let asyncErr = null;
+try {{
+    await connect({{
+        host: "127.0.0.1",
+        port: 1,
+        username: "fixture",
+        privateKey: badKey,
+        hostKey: {blob},
+    }});
+}} catch (e) {{
+    asyncErr = e;
+}}
+if (!asyncErr || asyncErr.code !== "VAEL_SSH_CREDENTIAL") {{
+    throw Error("expected VAEL_SSH_CREDENTIAL on async failed connect");
+}}
+
+const conn = await connect({{
+    host: "127.0.0.1",
+    port: {port},
+    username: "fixture",
+    password: {password},
+    hostKey: {blob},
+    connectTimeoutMs: 5000,
+    execTimeoutMs: 5000,
+}});
+const res = await conn.exec("slot-check");
+if (res.status !== 0) throw Error("connect after failed slots failed");
+await conn.close();
+"#,
+        port = fixture.port,
+        password = js_string(TEST_PASSWORD),
+        blob = blob,
+    ));
+    let fin = fixture.finish();
+    assert_eq!(fin.commands, vec![b"slot-check".to_vec()]);
+}
+
+#[test]
+fn frozen_prototype_dispose_descriptors_and_forged_this_rejection() {
+    let fixture = password_server(7, TEST_PASSWORD, Reply::Fixed(b"ok\n"));
+    let blob = js_bytes(&host_key_blob(7));
+
+    run_js(&format!(
+        r#"
+import {{ connect }} from "vael:ssh";
+
+const conn = await connect({{
+    host: "127.0.0.1",
+    port: {port},
+    username: "fixture",
+    password: {password},
+    hostKey: {blob},
+    connectTimeoutMs: 5000,
+    execTimeoutMs: 5000,
+}});
+
+const proto = Object.getPrototypeOf(conn);
+if (!Object.isFrozen(conn)) throw Error("conn must be frozen");
+if (!Object.isFrozen(proto)) throw Error("SshConnection.prototype must be frozen");
+if (!Object.isFrozen(proto.constructor)) throw Error("SshConnection constructor must be frozen");
+
+const syncDesc = Object.getOwnPropertyDescriptor(proto, Symbol.dispose);
+if (!syncDesc || typeof syncDesc.value !== "function") throw Error("missing [Symbol.dispose]");
+if (syncDesc.enumerable !== false || syncDesc.writable !== false || syncDesc.configurable !== false) {{
+    throw Error("unexpected [Symbol.dispose] descriptor flags");
+}}
+
+const asyncDesc = Object.getOwnPropertyDescriptor(proto, Symbol.asyncDispose);
+if (!asyncDesc || typeof asyncDesc.value !== "function") throw Error("missing [Symbol.asyncDispose]");
+if (asyncDesc.enumerable !== false || asyncDesc.writable !== false || asyncDesc.configurable !== false) {{
+    throw Error("unexpected [Symbol.asyncDispose] descriptor flags");
+}}
+
+let hijacked = false;
+const inherited = Object.create(conn);
+Object.defineProperty(inherited, "closeSync", {{ value() {{ hijacked = true; }} }});
+Object.defineProperty(inherited, "close", {{ async value() {{ hijacked = true; }} }});
+
+const forgedSyncReceivers = [
+    null,
+    undefined,
+    42,
+    "str",
+    {{}},
+    {{ closeSync() {{ hijacked = true; }} }},
+    new Proxy(conn, {{}}),
+    inherited,
+];
+
+for (const receiver of forgedSyncReceivers) {{
+    let caught = null;
+    try {{
+        proto[Symbol.dispose].call(receiver);
+    }} catch (err) {{
+        caught = err;
+    }}
+    if (!(caught instanceof TypeError)) {{
+        throw Error(`expected TypeError for sync forged receiver, got ${{caught}}`);
+    }}
+}}
+
+const forgedAsyncReceivers = [
+    null,
+    undefined,
+    42,
+    "str",
+    {{}},
+    {{ async close() {{ hijacked = true; }} }},
+    new Proxy(conn, {{}}),
+    inherited,
+];
+
+for (const receiver of forgedAsyncReceivers) {{
+    let caught = null;
+    try {{
+        await proto[Symbol.asyncDispose].call(receiver);
+    }} catch (err) {{
+        caught = err;
+    }}
+    if (!(caught instanceof TypeError)) {{
+        throw Error(`expected TypeError for async forged receiver, got ${{caught}}`);
+    }}
+}}
+
+if (hijacked) throw Error("forged receiver invoked overridden close/closeSync");
+if (conn.closed) throw Error("forged receiver checks closed genuine connection");
+
+conn[Symbol.dispose]();
+if (!conn.closed) throw Error("genuine conn[Symbol.dispose]() did not close connection");
+"#,
+        port = fixture.port,
+        password = js_string(TEST_PASSWORD),
+        blob = blob,
+    ));
+    let _ = fixture.finish();
+}
+
+#[test]
+fn hostile_object_and_error_prototype_pollution_on_async_ops() {
+    let fixture = password_server(7, TEST_PASSWORD, Reply::Fixed(b"polluted-ok\n"));
+    let blob = js_bytes(&host_key_blob(7));
+
+    run_js(&format!(
+        r#"
+import {{ connect }} from "vael:ssh";
+
+const pollutedKeys = [
+    "ok",
+    "value",
+    "stdout",
+    "status",
+    "code",
+    "name",
+    "message",
+    "closed",
+    "id",
+    "sftpTimeoutMs",
+    "agentSocket",
+];
+let setterTriggered = false;
+for (const key of pollutedKeys) {{
+    Object.defineProperty(Object.prototype, key, {{
+        __proto__: null,
+        configurable: true,
+        get() {{ return "polluted-" + key; }},
+        set() {{ setterTriggered = true; }},
+    }});
+}}
+for (const key of ["code", "name", "message"]) {{
+    Object.defineProperty(Error.prototype, key, {{
+        __proto__: null,
+        configurable: true,
+        get() {{ return "err-proto-" + key; }},
+        set() {{ setterTriggered = true; }},
+    }});
+}}
+
+try {{
+    // Async connect rejection under polluted prototypes.
+    let authMethodErr = null;
+    try {{
+        await connect({{
+            host: "127.0.0.1",
+            port: 1,
+            username: "fixture",
+            hostKey: {blob},
+        }});
+    }} catch (err) {{
+        authMethodErr = err;
+    }}
+    if (!authMethodErr || authMethodErr.name !== "SshError" || authMethodErr.code !== "VAEL_SSH_AUTH_METHOD") {{
+        throw Error("polluted prototypes hijacked async connect error");
+    }}
+
+    // Async connect + exec + fatal sftp error + close under polluted prototypes.
+    const conn = await connect({{
+        host: "127.0.0.1",
+        port: {port},
+        username: "fixture",
+        password: {password},
+        hostKey: {blob},
+        connectTimeoutMs: 5000,
+        execTimeoutMs: 5000,
+        sftpTimeoutMs: 5000,
+    }});
+    const res = await conn.exec("probe");
+    if (res.status !== 0 || String.fromCharCode(...res.stdout) !== "polluted-ok\n") {{
+        throw Error("polluted prototypes corrupted async exec result");
+    }}
+
+    let sftpErr = null;
+    try {{
+        await conn.sftp.stat("/missing");
+    }} catch (err) {{
+        sftpErr = err;
+    }}
+    if (!sftpErr || sftpErr.name !== "SshError" || sftpErr.code !== "VAEL_SSH_SESSION" || !conn.closed) {{
+        throw Error("polluted prototypes corrupted async sftp error");
+    }}
+    if (setterTriggered) {{
+        throw Error("SSH async ops triggered hostile prototype setter");
+    }}
+}} finally {{
+    for (const key of pollutedKeys) {{
+        delete Object.prototype[key];
+    }}
+    for (const key of ["code", "name", "message"]) {{
+        delete Error.prototype[key];
+    }}
+}}
+"#,
+        port = fixture.port,
+        password = js_string(TEST_PASSWORD),
+        blob = blob,
+    ));
+    let fin = fixture.finish();
+    assert_eq!(fin.commands, vec![b"probe".to_vec()]);
+}
+
+#[test]
+fn aborting_in_flight_sftp_download_returns_closed_and_leaves_no_temp_files() {
+    use neotales_ssh::channel::MAX_CHANNEL_DATA_SIZE;
+    use neotales_ssh::sftp::SftpServer;
+    use std::collections::{HashMap, VecDeque};
+    use std::io::{self, Read as _};
+    use std::sync::atomic::AtomicBool;
+
+    struct ServerSftpChannel<'a, T: ChannelTransport> {
+        sessions: &'a mut ServerSessions<T>,
+        session: u32,
+        incoming: VecDeque<u8>,
+        eof: bool,
+        stall_on_write: Arc<AtomicBool>,
+        mid_transfer_tx: Option<mpsc::Sender<()>>,
+    }
+
+    impl<T: ChannelTransport> io::Read for ServerSftpChannel<'_, T> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            while self.incoming.is_empty() {
+                if self.eof {
+                    return Ok(0);
+                }
+                match self.sessions.dispatch_one() {
+                    Ok(SessionEvent::Data { session, data }) if session == self.session => {
+                        let len = data.len();
+                        self.incoming.extend(data);
+                        if len > 0 {
+                            let _ = self
+                                .sessions
+                                .increase_local_window(self.session, len as u32);
+                        }
+                    }
+                    Ok(SessionEvent::Eof { session }) | Ok(SessionEvent::Close { session })
+                        if session == self.session =>
+                    {
+                        self.eof = true;
+                        return Ok(0);
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        self.eof = true;
+                        return Ok(0);
+                    }
+                }
+            }
+            let n = buf.len().min(self.incoming.len());
+            for dst in &mut buf[..n] {
+                *dst = self.incoming.pop_front().expect("buffered byte");
+            }
+            Ok(n)
+        }
+    }
+
+    impl<T: ChannelTransport> io::Write for ServerSftpChannel<'_, T> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.stall_on_write.load(Ordering::Acquire) {
+                if let Some(tx) = self.mid_transfer_tx.take() {
+                    let _ = tx.send(());
+                }
+                let mut drain = [0_u8; 64];
+                while let Ok(n) = self.read(&mut drain) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "aborted"));
+            }
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            loop {
+                let Some(ch) = self.sessions.connection().channel(self.session) else {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "channel closed"));
+                };
+                let n = buf
+                    .len()
+                    .min(ch.remote_window() as usize)
+                    .min(ch.remote_maximum_packet_size() as usize)
+                    .min(MAX_CHANNEL_DATA_SIZE);
+                if n > 0 {
+                    return self
+                        .sessions
+                        .send_data(self.session, &buf[..n])
+                        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "send failed"));
+                }
+                match self.sessions.dispatch_one() {
+                    Ok(SessionEvent::WindowAdjusted { .. }) => {}
+                    _ => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "window closed")),
+                }
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (mid_transfer_tx, mid_transfer_rx) = mpsc::channel::<()>();
+
+    // SFTP server: serves INIT, LSTAT, OPEN, first 32 KiB READ, then reads the
+    // second READ request (guaranteeing temp file creation and chunk 1 write),
+    // signals `mid_transfer_tx`, and stalls until the client closes the socket.
+    let sftp_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind sftp");
+    let sftp_port = sftp_listener.local_addr().expect("addr").port();
+    let sftp_server_handle = thread::spawn(move || {
+        let Ok((stream, _)) = sftp_listener.accept() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        let mut key_seed = [7_u8; 32];
+        let config = ServerConfig::new(Ed25519Signer::from_seed(&mut key_seed));
+        let Ok(mut transport) = config.accept(stream) else {
+            return;
+        };
+        let policy = ServerAuthPolicy::new(4)
+            .expect("policy")
+            .with_password_verifier(|cand: &str| cand == TEST_PASSWORD);
+        if authenticate_server(&mut transport, &policy).is_err() {
+            return;
+        }
+        let mut sessions = ServerSessions::with_policy(transport, |req| {
+            if matches!(req, SessionRequest::Subsystem { name } if name == b"sftp") {
+                SessionDecision::accept(0)
+            } else {
+                SessionDecision::reject()
+            }
+        });
+        let sftp_session = loop {
+            match sessions.dispatch_one() {
+                Ok(SessionEvent::Request {
+                    session,
+                    accepted: true,
+                    ..
+                }) => break session,
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        };
+
+        let mut files = HashMap::new();
+        files.insert(b"/remote/big.bin".to_vec(), vec![b'z'; 128 * 1024]);
+        let stall_on_write = Arc::new(AtomicBool::new(false));
+        let channel = ServerSftpChannel {
+            sessions: &mut sessions,
+            session: sftp_session,
+            incoming: VecDeque::new(),
+            eof: false,
+            stall_on_write: Arc::clone(&stall_on_write),
+            mid_transfer_tx: Some(mid_transfer_tx),
+        };
+        let mut server = SftpServer::new(channel, files);
+        // 1: INIT, 2: LSTAT, 3: OPEN, 4: READ #1 (32 KiB)
+        for _ in 0..4 {
+            if server.serve_one().is_err() {
+                return;
+            }
+        }
+        // Arm stall-on-write so `serve_one` #5 reads READ #2 (proving the
+        // client created its temp file and wrote chunk #1) and then blocks on
+        // the reply write until the client aborts the connection.
+        stall_on_write.store(true, Ordering::Release);
+        let _ = server.serve_one();
+    });
+
+    // Probe server blocks until `mid_transfer_rx` fires, synchronizing JS cleanly.
+    let probe_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind probe");
+    let probe_port = probe_listener.local_addr().expect("addr").port();
+    let probe_handle = thread::spawn(move || {
+        let Ok((stream, _)) = probe_listener.accept() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        let mut key_seed = [7_u8; 32];
+        let config = ServerConfig::new(Ed25519Signer::from_seed(&mut key_seed));
+        let Ok(mut transport) = config.accept(stream) else {
+            return;
+        };
+        let policy = ServerAuthPolicy::new(4)
+            .expect("policy")
+            .with_password_verifier(|cand: &str| cand == TEST_PASSWORD);
+        if authenticate_server(&mut transport, &policy).is_err() {
+            return;
+        }
+        let mut sessions = ServerSessions::with_policy(transport, |req| {
+            if matches!(req, SessionRequest::Exec { .. }) {
+                SessionDecision::accept(0)
+            } else {
+                SessionDecision::reject()
+            }
+        });
+        loop {
+            match sessions.dispatch_one() {
+                Ok(SessionEvent::Request {
+                    session,
+                    accepted: true,
+                    ..
+                }) => {
+                    let _ = mid_transfer_rx.recv();
+                    let _ = sessions.send_data(session, b"mid-transfer\n");
+                    let _ = sessions.send_exit_status(session);
+                    let _ = sessions.send_eof(session);
+                    let _ = sessions.send_close(session);
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    });
+
+    let local_dir = tempfile::tempdir().expect("temp dir");
+    let local_dst = local_dir.path().join("aborted-download.bin");
+    let blob = js_bytes(&host_key_blob(7));
+
+    run_js(&format!(
+        r#"
+import {{ connect }} from "vael:ssh";
+
+const [conn, probe] = await Promise.all([
+    connect({{
+        host: "127.0.0.1",
+        port: {sftp_port},
+        username: "fixture",
+        password: {password},
+        hostKey: {blob},
+        connectTimeoutMs: 5000,
+        sftpTimeoutMs: 30000,
+    }}),
+    connect({{
+        host: "127.0.0.1",
+        port: {probe_port},
+        username: "fixture",
+        password: {password},
+        hostKey: {blob},
+        connectTimeoutMs: 5000,
+        execTimeoutMs: 10000,
+    }}),
+]);
+
+const dlPromise = conn.sftp.download("/remote/big.bin", {local_dst});
+const syncRes = await probe.exec("sync");
+if (syncRes.status !== 0) throw Error("probe failed");
+
+await conn.close();
+if (!conn.closed) throw Error("conn.closed must be true after close()");
+
+let dlErr = null;
+try {{
+    await dlPromise;
+}} catch (err) {{
+    dlErr = err;
+}}
+if (!dlErr || dlErr.name !== "SshError" || dlErr.code !== "VAEL_SSH_CLOSED") {{
+    throw Error("expected VAEL_SSH_CLOSED on aborted sftp.download, got " + dlErr);
+}}
+
+await probe.close();
+"#,
+        sftp_port = sftp_port,
+        probe_port = probe_port,
+        password = js_string(TEST_PASSWORD),
+        blob = blob,
+        local_dst = js_string(local_dst.to_str().expect("utf8 local_dst")),
+    ));
+
+    let leftover: Vec<_> = fs::read_dir(local_dir.path())
+        .expect("read_dir")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "aborted sftp.download left partial/temp files behind: {leftover:?}"
+    );
+
+    sftp_server_handle.join().expect("sftp server thread");
+    probe_handle.join().expect("probe server thread");
 }

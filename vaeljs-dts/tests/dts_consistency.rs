@@ -747,6 +747,53 @@ fn globals_and_index_match_profile_surfaces() {
         );
     }
 
+    let lite_ssh = module_dts(Profile::Lite, "vael:ssh").expect("Lite vael:ssh dts");
+    let v8_ssh = module_dts(Profile::V8, "vael:ssh").expect("V8 vael:ssh dts");
+    for v8_only_ssh in [
+        "export function connect(",
+        "exec(",
+        "close(",
+        "[Symbol.asyncDispose](",
+        "stat(",
+        "readDir(",
+        "mkdir(",
+        "remove(",
+        "rmdir(",
+        "upload(",
+        "download(",
+    ] {
+        assert!(
+            !lite_ssh.contains(v8_only_ssh),
+            "Profile::Lite vael:ssh must not declare `{v8_only_ssh}`"
+        );
+        assert!(
+            v8_ssh.contains(v8_only_ssh),
+            "Profile::V8 vael:ssh must declare `{v8_only_ssh}`"
+        );
+    }
+    for sync_ssh in [
+        "export function connectSync(",
+        "execSync(",
+        "closeSync(",
+        "[Symbol.dispose](",
+        "statSync(",
+        "readDirSync(",
+        "mkdirSync(",
+        "removeSync(",
+        "rmdirSync(",
+        "uploadSync(",
+        "downloadSync(",
+    ] {
+        assert!(
+            lite_ssh.contains(sync_ssh),
+            "Profile::Lite vael:ssh must declare `{sync_ssh}`"
+        );
+        assert!(
+            v8_ssh.contains(sync_ssh),
+            "Profile::V8 vael:ssh must declare `{sync_ssh}`"
+        );
+    }
+
     let lite_node_crypto = module_dts(Profile::Lite, "node:crypto").expect("Lite node:crypto dts");
     let v8_node_crypto = module_dts(Profile::V8, "node:crypto").expect("V8 node:crypto dts");
     for async_decl in [

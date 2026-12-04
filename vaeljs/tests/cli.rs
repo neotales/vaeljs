@@ -2733,22 +2733,24 @@ fn ssh_builtin_connects_to_a_loopback_fixture_through_the_cli() {
     let fixture = SshFixture::start();
     let project = Project::new();
     let script = r#"
-import { connect } from "vael:ssh";
+import { connect, connectSync } from "vael:ssh";
 
 const registry = Vael.getBuiltInModule("vael:ssh");
 if (typeof registry !== "object" || registry === null) throw Error("missing ssh registry module");
-if (registry.connect !== connect) throw Error("registry and import identity");
+if (registry.connect !== connect || registry.connectSync !== connectSync) {
+    throw Error("registry and import identity");
+}
 
 let refused = false;
 try {
-    connect({ host: "127.0.0.1", port: 1, username: "fixture", password: "fixture" });
+    connectSync({ host: "127.0.0.1", port: 1, username: "fixture", password: "fixture" });
 } catch (error) {
     if (error.name !== "SshError" || error.code !== "VAEL_SSH_HOST_KEY_REQUIRED") throw error;
     refused = true;
 }
 if (!refused) throw Error("a connection without host trust was accepted");
 
-const connection = connect({
+const connection = await connect({
     host: "127.0.0.1",
     port: __PORT__,
     username: "fixture",
@@ -2757,14 +2759,14 @@ const connection = connect({
     connectTimeoutMs: 5000,
     execTimeoutMs: 5000,
 });
-const result = connection.exec("cli-smoke");
+const result = await connection.exec("cli-smoke");
 if (result.status !== 0) throw Error("status " + result.status);
 let text = "";
 for (let index = 0; index < result.stdout.length; index += 1) {
     text += String.fromCharCode(result.stdout[index]);
 }
 if (text !== "cli fixture\n") throw Error("stdout " + JSON.stringify(text));
-connection.close();
+await connection.close();
 console.log("ssh ok");
 "#
     .replace("__PORT__", &fixture.port.to_string())
@@ -2797,8 +2799,8 @@ fn ssh_agent_auth_uses_the_synthetic_agent_and_runs_the_command() {
     let fixture = SshFixture::start_public_key(agent.public_blob().to_vec());
     let project = Project::new();
     let script = r#"
-import { connect } from "vael:ssh";
-const connection = connect({
+import { connectSync } from "vael:ssh";
+const connection = connectSync({
     host: "127.0.0.1",
     port: __PORT__,
     username: "fixture",
@@ -2807,14 +2809,14 @@ const connection = connect({
     connectTimeoutMs: 5000,
     execTimeoutMs: 5000,
 });
-const result = connection.exec("agent-smoke");
+const result = connection.execSync("agent-smoke");
 if (result.status !== 0) throw Error("status " + result.status);
 let text = "";
 for (let index = 0; index < result.stdout.length; index += 1) {
     text += String.fromCharCode(result.stdout[index]);
 }
 if (text !== "cli fixture\n") throw Error("stdout " + JSON.stringify(text));
-connection.close();
+connection.closeSync();
 console.log("agent ok");
 "#
     .replace("__PORT__", &fixture.port.to_string())
@@ -2842,10 +2844,10 @@ fn ssh_agent_is_not_contacted_when_the_host_key_is_rejected() {
     let wrong_host_key = cli_host_key(7);
     let project = Project::new();
     let script = r#"
-import { connect } from "vael:ssh";
+import { connectSync } from "vael:ssh";
 let failed = false;
 try {
-    connect({
+    connectSync({
         host: "127.0.0.1",
         port: __PORT__,
         username: "fixture",
@@ -2886,10 +2888,10 @@ fn ssh_agent_without_identities_is_a_fixed_error() {
     let fixture = SshFixture::start_public_key(agent.public_blob().to_vec());
     let project = Project::new();
     let script = r#"
-import { connect } from "vael:ssh";
+import { connectSync } from "vael:ssh";
 let failed = false;
 try {
-    connect({
+    connectSync({
         host: "127.0.0.1",
         port: __PORT__,
         username: "fixture",
@@ -2927,10 +2929,10 @@ fn ssh_agent_sign_refusal_is_a_fixed_error() {
     let fixture = SshFixture::start_public_key(agent.public_blob().to_vec());
     let project = Project::new();
     let script = r#"
-import { connect } from "vael:ssh";
+import { connectSync } from "vael:ssh";
 let failed = false;
 try {
-    connect({
+    connectSync({
         host: "127.0.0.1",
         port: __PORT__,
         username: "fixture",
@@ -2968,8 +2970,8 @@ fn ssh_password_mode_never_contacts_the_agent() {
     let fixture = SshFixture::start();
     let project = Project::new();
     let script = r#"
-import { connect } from "vael:ssh";
-const connection = connect({
+import { connectSync } from "vael:ssh";
+const connection = connectSync({
     host: "127.0.0.1",
     port: __PORT__,
     username: "fixture",
@@ -2979,9 +2981,9 @@ const connection = connect({
     connectTimeoutMs: 5000,
     execTimeoutMs: 5000,
 });
-const result = connection.exec("password-mode");
+const result = connection.execSync("password-mode");
 if (result.status !== 0) throw Error("status");
-connection.close();
+connection.closeSync();
 console.log("password ok");
 "#
     .replace("__PORT__", &fixture.port.to_string())
@@ -3005,10 +3007,10 @@ fn ssh_agent_is_rejected_on_non_unix_platforms() {
     let fixture = SshFixture::start();
     let project = Project::new();
     let script = r#"
-import { connect } from "vael:ssh";
+import { connectSync } from "vael:ssh";
 let failed = false;
 try {
-    connect({
+    connectSync({
         host: "127.0.0.1",
         port: __PORT__,
         username: "fixture",
@@ -3042,10 +3044,10 @@ fn ssh_agent_identity_bound_is_a_fixed_error() {
     let fixture = SshFixture::start_public_key(agent.public_blob().to_vec());
     let project = Project::new();
     let script = r#"
-import { connect } from "vael:ssh";
+import { connectSync } from "vael:ssh";
 let failed = false;
 try {
-    connect({
+    connectSync({
         host: "127.0.0.1",
         port: __PORT__,
         username: "fixture",
