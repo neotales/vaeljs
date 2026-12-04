@@ -112,9 +112,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
-# Enables the vendored deno_core test-only seam for the lazy-ESM collision
-# test. Normal builds do not enable this feature.
-deno_core = { workspace = true, features = ["native_module_testing"] }
 ed25519-dalek = { version = "3.0.0", features = ["pkcs8"] }
 flate2.workspace = true
 vaeljs-dts.workspace = true

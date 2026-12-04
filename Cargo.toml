@@ -17,9 +17,9 @@ members = [
     "vaeljs-lite-core",
     "vaeljs-lite",
 ]
-# The vendored crates are path dependencies and standalone packages; they must not
+# The excluded crates are standalone packages; they must not
 # inherit this workspace's manifest or lint configuration.
-exclude = ["fuzz", "vaeljs-playground-wasm", "vendor/deno_core"]
+exclude = ["fuzz", "vaeljs-playground-wasm"]
 # The V8 runtime is the default build. QuickJS crates are opt-in with `-p`, so
 # `cargo build`, `cargo test`, and `cargo clippy` without a package selection do
 # not compile QuickJS or put `rquickjs` in the default dependency graph.
@@ -52,15 +52,6 @@ repository = "https://github.com/neotales/vaeljs"
 # with the lower toolchain.
 rust-version = "1.100.0"
 authors = ["NeoTales", "x0craft"]
-
-# A pinned copy of `deno_core` 0.413.0 with one added public seam:
-# `JsRuntime::register_native_module`, which lets the V8 runtime register an
-# eager synthetic module with explicit named exports instead of serving an
-# ECMAScript facade. The exact revision, checksum, and diff are documented in
-# `vendor/deno_core/PATCH.md`. Remove both this section and the directory when
-# an upstream release exposes the same seam.
-[patch.crates-io]
-deno_core = { path = "vendor/deno_core" }
 
 [workspace.dependencies]
 aes = { version = "0.9.4", default-features = false }

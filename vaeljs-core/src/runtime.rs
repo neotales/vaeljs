@@ -82,6 +82,84 @@ fn console_shim() -> String {
     )
 }
 
+/// Tracks built-in ESM facade specifiers already evaluated in a [`JsRuntime`]
+/// so duplicate registrations fail before touching `ModuleMap`.
+#[derive(Default)]
+struct NativeModuleRegistry(std::collections::HashSet<String>);
+
+/// Builds an ESM facade source that captures own properties from `global_expr`
+/// at eager evaluation time.
+#[allow(dead_code)]
+pub(crate) fn build_esm_facade(
+    global_expr: &str,
+    export_names: &[&str],
+    include_default: bool,
+) -> String {
+    debug_assert!(
+        !(include_default && export_names.contains(&"default")),
+        "build_esm_facade: export_names must not contain \"default\" when include_default is true"
+    );
+    debug_assert!(
+        {
+            let mut seen = std::collections::HashSet::with_capacity(export_names.len());
+            export_names.iter().all(|name| seen.insert(*name))
+        },
+        "build_esm_facade: duplicate export name in {export_names:?}"
+    );
+    let mut code = format!("const m = {global_expr};\n");
+    let mut exports = Vec::with_capacity(export_names.len() + usize::from(include_default));
+    if include_default {
+        exports.push("m as default".to_string());
+    }
+    for (index, &name) in export_names.iter().enumerate() {
+        let key = crate::builtins::js_string(name);
+        let binding = format!("_e{index}");
+        code.push_str(&format!("const {binding} = m[{key}];\n"));
+        exports.push(format!("{binding} as {key}"));
+    }
+    if !exports.is_empty() {
+        code.push_str("export {\n  ");
+        code.push_str(&exports.join(",\n  "));
+        code.push_str(",\n};\n");
+    }
+    code
+}
+
+/// Eagerly compiles, instantiates, and evaluates an ESM facade in `js`,
+/// rejecting duplicate specifiers before modifying the module map.
+#[allow(dead_code)]
+pub(crate) fn register_native_esm_module(
+    js: &mut JsRuntime,
+    specifier: &str,
+    code: String,
+) -> Result<(), String> {
+    let canonical = deno_core::ModuleSpecifier::parse(specifier)
+        .map_err(|error| format!("invalid native module specifier `{specifier}`: {error}"))?
+        .to_string();
+    let already_registered = {
+        let state = js.op_state();
+        let state = state.borrow();
+        state
+            .try_borrow::<NativeModuleRegistry>()
+            .is_some_and(|registry| registry.0.contains(&canonical))
+    };
+    if already_registered {
+        return Err(format!("native module `{canonical}` is already registered"));
+    }
+    js.lazy_load_es_module_with_code(canonical.clone(), code)
+        .map_err(|error| error.to_string())?;
+    let state = js.op_state();
+    let mut state = state.borrow_mut();
+    if let Some(registry) = state.try_borrow_mut::<NativeModuleRegistry>() {
+        registry.0.insert(canonical);
+    } else {
+        let mut registry = NativeModuleRegistry::default();
+        registry.0.insert(canonical);
+        state.put(registry);
+    }
+    Ok(())
+}
+
 /// Shared per-runtime exit state mutated by `node:process` (`exit` / `exitCode`).
 #[derive(Debug, Default)]
 pub(crate) struct ProcessExitState {
@@ -831,18 +909,34 @@ impl Runtime {
             .js
             .as_mut()
             .expect("the isolate is present until Drop");
+        js.op_state()
+            .borrow_mut()
+            .put(NativeModuleRegistry::default());
         #[cfg(feature = "vael-chars")]
         crate::chars::install(js).map_err(Error::NativeBuiltins)?;
         #[cfg(feature = "vael-strings")]
-        crate::strings::install(js).map_err(Error::NativeBuiltins)?;
-        js.execute_script("<vaeljs:console>", console)
-            .map_err(|error| Error::Core(error.into()))?;
-        js.execute_script("<vaeljs:builtins>", builtins)
-            .map_err(|error| Error::Core(error.into()))?;
+        if let Err(error) = crate::strings::install(js).map_err(Error::NativeBuiltins) {
+            #[cfg(feature = "vael-chars")]
+            let _ = crate::chars::remove_entries_global(js);
+            return Err(error);
+        }
+        let shim_result = (|| -> Result<(), Error> {
+            js.execute_script("<vaeljs:console>", console)
+                .map_err(|error| Error::Core(error.into()))?;
+            js.execute_script("<vaeljs:builtins>", builtins)
+                .map_err(|error| Error::Core(error.into()))?;
+            Ok(())
+        })();
         #[cfg(feature = "vael-chars")]
-        crate::chars::remove_entries_global(js).map_err(Error::NativeBuiltins)?;
+        let chars_cleanup = crate::chars::remove_entries_global(js).map_err(Error::NativeBuiltins);
         #[cfg(feature = "vael-strings")]
-        crate::strings::remove_entries_global(js).map_err(Error::NativeBuiltins)?;
+        let strings_cleanup =
+            crate::strings::remove_entries_global(js).map_err(Error::NativeBuiltins);
+        shim_result?;
+        #[cfg(feature = "vael-chars")]
+        chars_cleanup?;
+        #[cfg(feature = "vael-strings")]
+        strings_cleanup?;
         #[cfg(feature = "node-compat")]
         if node_compat {
             crate::node_compat::install(js, exit_state).map_err(Error::NativeBuiltins)?;
@@ -1430,57 +1524,6 @@ mod tests {
     use super::console_shim;
     use crate::Error;
     use crate::builtins::vael_shim;
-    use std::rc::Rc;
-
-    struct IdentityLoader;
-
-    impl deno_core::ModuleLoader for IdentityLoader {
-        fn resolve(
-            &self,
-            specifier: &str,
-            _referrer: &str,
-            _kind: deno_core::ResolutionKind,
-        ) -> deno_core::ModuleResolveResponse {
-            deno_core::ModuleSpecifier::parse(specifier)
-                .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))
-        }
-
-        fn load(
-            &self,
-            _specifier: &deno_core::ModuleSpecifier,
-            _maybe_referrer: Option<&deno_core::ModuleLoadReferrer>,
-            _options: deno_core::ModuleLoadOptions,
-        ) -> deno_core::ModuleLoadResponse {
-            deno_core::ModuleLoadResponse::Sync(Err(deno_error::JsErrorBox::generic(
-                "the collision test does not expect a file load",
-            )))
-        }
-    }
-
-    #[cfg(feature = "vael-chars")]
-    fn noop<'s>(
-        _scope: &mut deno_core::v8::PinScope<'s, '_>,
-        _args: deno_core::v8::FunctionCallbackArguments<'s>,
-        _rv: deno_core::v8::ReturnValue<'s, deno_core::v8::Value>,
-    ) {
-    }
-
-    #[cfg(feature = "vael-chars")]
-    fn native_export(
-        js: &mut deno_core::JsRuntime,
-        name: deno_core::FastStaticString,
-    ) -> (
-        deno_core::FastStaticString,
-        deno_core::v8::Global<deno_core::v8::Value>,
-    ) {
-        let context = js.main_context();
-        deno_core::v8::scope!(let scope, js.v8_isolate());
-        let context = deno_core::v8::Local::new(scope, context);
-        let scope = &mut deno_core::v8::ContextScope::new(scope, context);
-        let function = deno_core::v8::Function::new(scope, noop).expect("native function");
-        let value: deno_core::v8::Local<deno_core::v8::Value> = function.into();
-        (name, deno_core::v8::Global::new(scope, value))
-    }
 
     /// A failing shim must return its own error, even inside a Tokio context.
     ///
@@ -1521,177 +1564,46 @@ mod tests {
         });
     }
 
+    // Unit test (private branch): exercises internal NativeModuleRegistry / register_native_esm_module duplicate-specifier guard unreachable via the public API.
     #[cfg(feature = "vael-chars")]
     #[test]
-    fn duplicate_native_module_registration_keeps_the_original_chars_module() {
+    fn chars_duplicate_native_esm_registration_rejected() {
         let mut runtime = Runtime::new().expect("runtime");
         let js = runtime.js.as_mut().expect("the isolate is present");
-        let replacement = native_export(js, deno_core::ascii_str!("isLetter"));
+        let duplicate = super::build_esm_facade("({})", &["isLetter"], false);
         assert!(
-            js.register_native_module("vael:chars", vec![replacement])
-                .is_err(),
+            super::register_native_esm_module(js, "vael:chars", duplicate.clone()).is_err(),
             "a duplicate specifier must be rejected"
         );
-
-        let dir = tempfile::tempdir().expect("temp dir");
-        let file = dir.path().join("main.js");
-        std::fs::write(
-            &file,
-            r#"
-import * as chars from "vael:chars";
-const registry = Vael.getBuiltInModule("vael:chars");
-if (chars.isLetter !== registry.isLetter) {
-    throw new Error("the namespace and registry no longer share a function");
-}
-if (chars.isLetter(0x41) !== true) {
-    throw new Error("the original native function was replaced");
-}
-const dynamic = await import("vael:chars");
-if (dynamic.isLetter !== chars.isLetter) {
-    throw new Error("the original module identity was replaced");
-}
-"#,
-        )
-        .expect("write source");
-        runtime
-            .run_file(&file)
-            .expect("the original chars module remains intact");
+        assert!(
+            super::register_native_esm_module(js, "VAEL:chars", duplicate).is_err(),
+            "a case-variant duplicate specifier must be rejected"
+        );
     }
 
-    #[cfg(feature = "vael-chars")]
+    // Unit test (private branch): exercises internal NativeModuleRegistry / register_native_esm_module duplicate-specifier guard unreachable via the public API.
+    #[cfg(feature = "vael-strings")]
     #[test]
-    fn duplicate_native_export_names_are_rejected_before_registration() {
+    fn strings_duplicate_native_esm_registration_rejected() {
         let mut runtime = Runtime::new().expect("runtime");
         let js = runtime.js.as_mut().expect("the isolate is present");
-        let first = native_export(js, deno_core::ascii_str!("x"));
-        let second = native_export(js, deno_core::ascii_str!("x"));
+        let duplicate = super::build_esm_facade("({})", &["equalFold"], false);
         assert!(
-            js.register_native_module("vael:probe-native", vec![first, second])
-                .is_err(),
-            "duplicate export names must be rejected"
-        );
-
-        // The rejected call must not have inserted the specifier. If it had,
-        // this registration would fail as a duplicate and the map would be
-        // permanently poisoned.
-        let third = native_export(js, deno_core::ascii_str!("x"));
-        assert!(
-            js.register_native_module("vael:probe-native", vec![third])
-                .is_ok(),
-            "the rejected registration mutated the module map"
-        );
-        let fourth = native_export(js, deno_core::ascii_str!("y"));
-        assert!(
-            js.register_native_module("vael:probe-native", vec![fourth])
-                .is_err(),
-            "a second registration of the same specifier must be rejected"
+            super::register_native_esm_module(js, "vael:strings", duplicate).is_err(),
+            "a duplicate specifier must be rejected"
         );
     }
 
+    // Unit test (private branch): exercises internal NativeModuleRegistry / register_native_esm_module duplicate-specifier guard unreachable via the public API.
+    #[cfg(feature = "node-compat")]
     #[test]
-    fn native_module_registration_rejects_a_lazy_esm_collision() {
+    fn node_compat_duplicate_native_esm_registration_rejected() {
         let mut runtime = Runtime::new().expect("runtime");
         let js = runtime.js.as_mut().expect("the isolate is present");
-        let specifier = "ext:test/native-lazy-collision.js";
-        let source = "export const value = 7;";
-        js.add_lazy_loaded_esm_source_for_test(specifier, source);
-
-        let export = js
-            .execute_script("<native-export>", "(function value() { return 7; })")
-            .expect("export value");
-        let result =
-            js.register_native_module(specifier, vec![(deno_core::ascii_str!("value"), export)]);
+        let duplicate = super::build_esm_facade("({})", &["readFileSync"], true);
         assert!(
-            result.is_err(),
-            "a native registration must reject a known lazy ESM collision"
+            super::register_native_esm_module(js, "node:fs", duplicate).is_err(),
+            "a duplicate node:* specifier must be rejected"
         );
-
-        // Load through the ordinary lazy-module path, not with source bytes
-        // supplied by the test. Two independent lazy loaders must return the
-        // one original namespace, with the original export.
-        js.execute_script(
-            "<lazy-collision>",
-            format!(
-                r#"
-const specifier = "{specifier}";
-const loadA = Deno.core.createLazyLoader(specifier);
-const loadB = Deno.core.createLazyLoader(specifier);
-const first = loadA();
-const again = loadA();
-const other = loadB();
-if (first !== again || first !== other) {{
-    throw new Error("the lazy module identity changed");
-}}
-if (first.value !== 7) {{
-    throw new Error("the original lazy export changed");
-}}
-"#
-            ),
-        )
-        .expect("the remaining lazy source loads and evaluates");
-    }
-
-    #[test]
-    fn native_module_registration_rejects_typed_and_alias_collisions() {
-        let mut js = deno_core::JsRuntime::new(deno_core::RuntimeOptions {
-            module_loader: Some(Rc::new(IdentityLoader)),
-            ..Default::default()
-        });
-
-        // A JSON module lives under RequestedModuleType::Json, not None.
-        js.add_json_module_for_test("https://test/typed.json", r#"{"ok":true}"#);
-        let export = js
-            .execute_script("<native-export>", "(function value() { return 7; })")
-            .expect("export value");
-        assert!(
-            js.register_native_module(
-                "https://test/typed.json",
-                vec![(deno_core::ascii_str!("value"), export)],
-            )
-            .is_err(),
-            "a native registration must reject a typed module name"
-        );
-
-        // The alias is also under RequestedModuleType::Json, so a None lookup
-        // alone would miss it; has_name_any_type must catch it.
-        js.add_json_alias_for_test("https://test/alias.json", "https://test/typed.json");
-        let export = js
-            .execute_script("<native-export>", "(function value() { return 7; })")
-            .expect("export value");
-        assert!(
-            js.register_native_module(
-                "https://test/alias.json",
-                vec![(deno_core::ascii_str!("value"), export)],
-            )
-            .is_err(),
-            "a native registration must reject a typed alias name"
-        );
-
-        // Resolve and import both names through the real module graph. The
-        // JSON module and its typed alias must still exist, carry the original
-        // value, and resolve to one module identity after both rejections.
-        let main =
-            deno_core::ModuleSpecifier::parse("https://test/main.js").expect("main specifier");
-        let main_id = deno_core::futures::executor::block_on(js.load_main_es_module_from_code(
-            &main,
-            r#"
-import typed from "https://test/typed.json" with { type: "json" };
-import alias from "https://test/alias.json" with { type: "json" };
-if (typed.ok !== true) throw new Error("the typed JSON value changed");
-if (typed !== alias) throw new Error("the typed alias lost module identity");
-"#,
-        ))
-        .expect("the typed module and alias resolve and load");
-        // `mod_evaluate` alone can return Ok while a top-level rejection is
-        // thrown into V8. Drive the event loop, as the runtime does for a real
-        // entry, and assert both the event-loop result and the evaluation
-        // result.
-        let evaluation = js.mod_evaluate(main_id);
-        deno_core::futures::executor::block_on(
-            js.run_event_loop(deno_core::PollEventLoopOptions::default()),
-        )
-        .expect("the typed import graph's event loop completes");
-        deno_core::futures::executor::block_on(evaluation)
-            .expect("the typed import graph evaluates");
     }
 }

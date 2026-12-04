@@ -2,11 +2,10 @@
 //!
 //! The classification and case-mapping logic lives in the engine-neutral
 //! `vaeljs_builtins::chars` module. This file creates V8 function objects that
-//! call it, registers a native V8 synthetic module with those named exports,
+//! call it, registers an eagerly evaluated ESM facade with those named exports,
 //! and installs the same object in the realm's built-in registry. There is no
-//! ECMAScript implementation and no ECMAScript module facade.
+//! ECMAScript implementation.
 
-use deno_core::FastStaticString;
 use deno_core::JsRuntime;
 use deno_core::v8;
 
@@ -22,23 +21,29 @@ pub(crate) const NATIVE_ENTRIES_GLOBAL: &str = "__vaelNativeBuiltins";
 ///
 /// The object is frozen. Every named export is a native V8 function object and
 /// the same function object is the matching registry property and module
-/// export. The synthetic module is registered eagerly in the normal module map,
-/// so static imports, dynamic imports, and the loader all see one module
-/// instance.
+/// export. The ESM facade is registered and evaluated eagerly in the normal
+/// module map, so static imports, dynamic imports, and the loader all see one
+/// module instance.
 pub(crate) fn install(js: &mut JsRuntime) -> Result<(), String> {
     let context = js.main_context();
-    let exports = {
+    {
         v8::scope!(let scope, js.v8_isolate());
         let context_local = v8::Local::new(scope, context);
         let scope = &mut v8::ContextScope::new(scope, context_local);
         let object = v8::Object::new(scope);
-        let exports = export_functions(scope, &object);
+        export_functions(scope, &object);
         freeze(scope, &object)?;
         install_entries_global(scope, &object)?;
-        exports
-    };
-    js.register_native_module(logic::SPECIFIER, exports)
-        .map_err(|error| error.to_string())?;
+    }
+    let facade = crate::runtime::build_esm_facade(
+        &format!("globalThis.{NATIVE_ENTRIES_GLOBAL}[0][1]"),
+        logic::EXPORTS,
+        false,
+    );
+    if let Err(error) = crate::runtime::register_native_esm_module(js, logic::SPECIFIER, facade) {
+        let _ = remove_entries_global(js);
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -60,24 +65,13 @@ pub(crate) fn remove_entries_global(js: &mut JsRuntime) -> Result<(), String> {
     Ok(())
 }
 
-/// Creates one native function per export and returns the globals for the
-/// synthetic module registration.
-fn export_functions<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    object: &v8::Local<'s, v8::Object>,
-) -> Vec<(FastStaticString, v8::Global<v8::Value>)> {
-    let mut exports = Vec::with_capacity(logic::EXPORTS.len());
+/// Creates one native function per export on the module object.
+fn export_functions<'s>(scope: &mut v8::PinScope<'s, '_>, object: &v8::Local<'s, v8::Object>) {
     macro_rules! predicate {
         ($name:literal, $function:ident) => {{
             let function = v8::Function::new(scope, $function)
                 .expect("a native predicate function allocation failed");
-            set_export(
-                scope,
-                object,
-                &mut exports,
-                deno_core::ascii_str!($name),
-                function,
-            );
+            set_export(scope, object, $name, function);
         }};
     }
     predicate!("isChar", is_char);
@@ -95,42 +89,26 @@ fn export_functions<'s>(
 
     let to_lower = v8::Function::new(scope, to_lower)
         .expect("a native case-mapping function allocation failed");
-    set_export(
-        scope,
-        object,
-        &mut exports,
-        deno_core::ascii_str!("toLower"),
-        to_lower,
-    );
+    set_export(scope, object, "toLower", to_lower);
 
     let to_upper = v8::Function::new(scope, to_upper)
         .expect("a native case-mapping function allocation failed");
-    set_export(
-        scope,
-        object,
-        &mut exports,
-        deno_core::ascii_str!("toUpper"),
-        to_upper,
-    );
-
-    exports
+    set_export(scope, object, "toUpper", to_upper);
 }
 
-/// Sets one named export on the object and records its global.
+/// Sets one named export on the object.
 fn set_export<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     object: &v8::Local<'s, v8::Object>,
-    exports: &mut Vec<(FastStaticString, v8::Global<v8::Value>)>,
-    name: FastStaticString,
+    name: &str,
     function: v8::Local<'s, v8::Function>,
 ) {
-    let key = v8::String::new(scope, name.as_str()).expect("an export name is a valid V8 string");
+    let key = v8::String::new(scope, name).expect("an export name is a valid V8 string");
     let value: v8::Local<'s, v8::Value> = function.into();
     assert!(
         object.set(scope, key.into(), value) == Some(true),
         "setting a native export property failed"
     );
-    exports.push((name, v8::Global::new(scope, value)));
 }
 
 /// Returns a numeric argument, or `None` for a missing or non-number value.

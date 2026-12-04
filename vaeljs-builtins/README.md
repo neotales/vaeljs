@@ -242,15 +242,16 @@ cases, expanding case mappings, error classes, captured intrinsics, and module
 import identity. Engine-specific tests additionally assert that every export is
 a native function (`Function.prototype.toString` contains `[native code]`).
 
-## V8 native module seam
+## V8 native module registration
 
-`deno_core` 0.413.0 has no public API for registering an already-built synthetic
-module with explicit named exports. The workspace therefore pins a vendored copy
-with one added method, `JsRuntime::register_native_module`, documented in
-`vendor/deno_core/PATCH.md`. The method uses the crate's existing
-`ModuleMap::new_synthetic_module`; it does not change loader, resolver, cache, or
-module-graph behavior. The V8 loader serves only an empty deduplication sentinel
-for the native modules, and the module map reuses the native module.
+`vael:chars`, `vael:strings`, and the `node:*` compatibility modules are backed
+by native V8 function objects / host ops and registered eagerly during runtime
+assembly using stock `deno_core`'s `JsRuntime::lazy_load_es_module_with_code`.
+Each built-in exposes an eagerly evaluated ESM facade whose bindings capture
+the exact underlying objects before user code executes, and any temporary
+bootstrap global is removed before user code runs. The V8 loader serves only an
+empty deduplication sentinel for `vael:chars` and `vael:strings`, and the
+module map reuses the eagerly evaluated module.
 
 ## Artifact checks
 

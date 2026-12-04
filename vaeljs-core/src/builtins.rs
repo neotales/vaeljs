@@ -509,7 +509,7 @@ pub(crate) fn vael_shim() -> String {
 /// The build-target constants are plain ASCII identifiers, but the helper
 /// escapes everything that would end or alter a literal so the substitution
 /// cannot produce invalid or misleading source.
-fn js_string(value: &str) -> String {
+pub(crate) fn js_string(value: &str) -> String {
     let mut literal = String::with_capacity(value.len() + 2);
     literal.push('"');
     for character in value.chars() {

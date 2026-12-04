@@ -615,8 +615,8 @@ jobs:
           find . -maxdepth 2 -name '*.cdx.json' -not -path './sbom/*' -delete
 
           # Generate vjs-lite CycloneDX SBOM in an isolated temporary workspace
-          # excluding V8/Tokio/DB/LSP/Messaging members and vendor/deno_core so
-          # workspace feature unification cannot pull deno_error/tokio into vjs-lite.
+          # excluding V8/Tokio/DB/LSP/Messaging members so workspace feature
+          # unification cannot pull deno_error/tokio into vjs-lite.
           lite_ws=$(mktemp -d)
           trap 'rm -rf "${lite_ws:-}"' EXIT
 
@@ -634,27 +634,13 @@ jobs:
               "vaeljs-dbapi",
               "vaeljs-lsp",
               "vaeljs-messaging-core",
-              "vendor/deno_core",
           }
 
           with open("Cargo.toml", "r", encoding="utf-8") as f:
               raw_toml = f.read()
 
           out_lines = []
-          in_patch = False
           for line in raw_toml.splitlines(keepends=True):
-              stripped = line.strip()
-              if stripped == "[patch.crates-io]":
-                  in_patch = True
-                  continue
-              if in_patch:
-                  if stripped.startswith("["):
-                      in_patch = False
-                  else:
-                      continue
-              if stripped.startswith("exclude = "):
-                  line = re.sub(r',\s*"vendor/deno_core"', "", line)
-                  line = re.sub(r'"vendor/deno_core"\s*,?\s*', "", line)
               m = re.match(r'^\s*"([^"]+)",\s*$', line)
               if m and m.group(1) in excluded:
                   continue
@@ -669,7 +655,6 @@ jobs:
           assert "vaeljs-lite" in members, "vaeljs-lite missing from isolated workspace members"
           assert not (set(members) & excluded), f"excluded crates still in members: {set(members) & excluded}"
           assert not (set(default_members) & excluded), f"excluded crates still in default-members: {set(default_members) & excluded}"
-          assert "vendor/deno_core" not in ws.get("exclude", []), "vendor/deno_core still in workspace.exclude"
           assert "patch" not in parsed, "[patch] section must not remain in isolated Cargo.toml"
 
           with open(os.path.join(lite_ws, "Cargo.toml"), "w", encoding="utf-8") as f:

@@ -129,9 +129,9 @@
     // `strings` is a native V8 object installed by Rust before this shim runs.
     // The registry entry below refers to that object; every export is a native
     // V8 function and the same function object is the matching registry
-    // property and module export. There is no ECMAScript implementation or
-    // module facade. `slices` reads the same native `chars` object from the
-    // internal entries global at evaluation time.
+    // property and module export. There is no ECMAScript implementation.
+    // `slices` reads the same native `chars` object from the internal entries
+    // global at evaluation time.
 
     // Intrinsics shared by the JavaScript modules below. Capturing them at shim
     // evaluation means a later replacement does not change those modules. This

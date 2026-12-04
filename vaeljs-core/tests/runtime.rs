@@ -3233,3 +3233,328 @@ test("late rejection", () => {
         report.failures
     );
 }
+
+#[cfg(feature = "vael-chars")]
+#[test]
+fn chars_eager_registration_identity_and_tamper_resistance() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = write_module(
+        &dir,
+        "main.js",
+        r#"
+import * as chars from "vael:chars";
+import { isLetter, toUpper } from "vael:chars";
+
+if ("__vaelNativeBuiltins" in globalThis) {
+    throw new Error("internal __vaelNativeBuiltins global leaked to user code");
+}
+
+const registry = Vael.getBuiltInModule("vael:chars");
+if (chars.isLetter !== registry.isLetter || isLetter !== registry.isLetter) {
+    throw new Error("static chars imports do not share === identity with Vael.getBuiltInModule");
+}
+if (chars.toUpper !== registry.toUpper || toUpper !== registry.toUpper) {
+    throw new Error("toUpper does not share === identity with Vael.getBuiltInModule");
+}
+if (chars.isLetter(0x41) !== true || chars.toUpper(0x61) !== 0x41) {
+    throw new Error("native chars functions did not behave as expected");
+}
+
+// Pollute Object.prototype and attempt to tamper with globalThis.Vael before dynamic import.
+Reflect.deleteProperty(globalThis, "Vael");
+try { globalThis.Vael = { getBuiltInModule: () => ({ isLetter: () => false }) }; } catch {}
+Object.defineProperty(Object.prototype, "isLetter", {
+    value: () => "hijacked",
+    configurable: true,
+    writable: true,
+});
+Object.defineProperty(Object.prototype, "__vaelNativeBuiltins", {
+    value: [["vael:chars", { isLetter: () => "hijacked" }]],
+    configurable: true,
+    writable: true,
+});
+
+try {
+    const dynamic = await import("vael:chars");
+    if (dynamic !== chars || dynamic.isLetter !== registry.isLetter) {
+        throw new Error("dynamic import of vael:chars did not preserve identity after tampering");
+    }
+    if (dynamic.isLetter(0x41) !== true) {
+        throw new Error("dynamic import of vael:chars was hijacked");
+    }
+} finally {
+    delete Object.prototype.isLetter;
+    delete Object.prototype.__vaelNativeBuiltins;
+}
+"#,
+    );
+
+    let mut runtime = Runtime::new().expect("runtime");
+    runtime
+        .run_file(&file)
+        .expect("vael:chars remains intact and tamper-resistant");
+}
+
+#[cfg(feature = "vael-strings")]
+#[test]
+fn strings_eager_registration_identity_and_tamper_resistance() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = write_module(
+        &dir,
+        "main.js",
+        r#"
+import * as strings from "vael:strings";
+import { equalFold, trim } from "vael:strings";
+
+if ("__vaelNativeStrings" in globalThis) {
+    throw new Error("internal __vaelNativeStrings global leaked to user code");
+}
+
+const registry = Vael.getBuiltInModule("vael:strings");
+if (strings.equalFold !== registry.equalFold || equalFold !== registry.equalFold) {
+    throw new Error("static strings imports do not share === identity with Vael.getBuiltInModule");
+}
+if (strings.trim !== registry.trim || trim !== registry.trim) {
+    throw new Error("trim does not share === identity with Vael.getBuiltInModule");
+}
+if (!strings.equalFold("Hello", "HELLO") || strings.trim("..hi..", ".") !== "hi") {
+    throw new Error("native strings functions did not behave as expected");
+}
+
+Reflect.deleteProperty(globalThis, "Vael");
+try { globalThis.Vael = {}; } catch {}
+Object.defineProperty(Object.prototype, "equalFold", {
+    value: () => false,
+    configurable: true,
+    writable: true,
+});
+Object.defineProperty(Object.prototype, "__vaelNativeStrings", {
+    value: [["vael:strings", { equalFold: () => false }]],
+    configurable: true,
+    writable: true,
+});
+
+try {
+    const dynamic = await import("vael:strings");
+    if (dynamic !== strings || dynamic.equalFold !== registry.equalFold) {
+        throw new Error("dynamic import of vael:strings did not preserve identity after tampering");
+    }
+    if (!dynamic.equalFold("K", "\u212A")) {
+        throw new Error("dynamic import of vael:strings was hijacked");
+    }
+} finally {
+    delete Object.prototype.equalFold;
+    delete Object.prototype.__vaelNativeStrings;
+}
+"#,
+    );
+
+    let mut runtime = Runtime::new().expect("runtime");
+    runtime
+        .run_file(&file)
+        .expect("vael:strings remains intact and tamper-resistant");
+}
+
+#[cfg(feature = "node-compat")]
+#[test]
+fn node_compat_eager_registration_identity_and_tamper_resistance() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = write_module(
+        &dir,
+        "main.js",
+        r#"
+import fsDefault, { readFileSync } from "node:fs";
+import * as fsNs from "node:fs";
+import fspDefault, { readFile } from "node:fs/promises";
+import assertDefault from "node:assert";
+import assertStrictDefault from "node:assert/strict";
+
+if ("__vaelNativeNodeModules" in globalThis) {
+    throw new Error("internal __vaelNativeNodeModules global leaked to user code");
+}
+if (fsNs.default !== fsDefault) {
+    throw new Error("node:fs default export mismatch");
+}
+if (fsNs.readFileSync !== readFileSync || fsDefault.readFileSync !== readFileSync) {
+    throw new Error("node:fs named export === mismatch");
+}
+if (fsDefault.promises !== fspDefault || fspDefault.readFile !== readFile) {
+    throw new Error("node:fs.promises must match node:fs/promises");
+}
+if (assertDefault.strict !== assertStrictDefault) {
+    throw new Error("node:assert.strict must match node:assert/strict");
+}
+
+Reflect.deleteProperty(globalThis, "Vael");
+Object.defineProperty(Object.prototype, "readFileSync", {
+    value: () => "hijacked",
+    configurable: true,
+    writable: true,
+});
+Object.defineProperty(Object.prototype, "default", {
+    value: { readFileSync: () => "hijacked" },
+    configurable: true,
+    writable: true,
+});
+Object.defineProperty(Object.prototype, "__vaelNativeNodeModules", {
+    value: { "node:fs": { readFileSync: () => "hijacked" } },
+    configurable: true,
+    writable: true,
+});
+
+try {
+    const dynFs = await import("node:fs");
+    if (dynFs !== fsNs || dynFs.default !== fsDefault || dynFs.readFileSync !== readFileSync) {
+        throw new Error("dynamic import of node:fs lost identity after tampering");
+    }
+    const allNodeSpecs = [
+        "node:path", "node:path/posix", "node:path/win32", "node:os", "node:process",
+        "node:fs", "node:fs/promises", "node:child_process", "node:buffer", "node:url",
+        "node:crypto", "node:events", "node:util", "node:util/types", "node:assert",
+        "node:assert/strict", "node:timers", "node:timers/promises", "node:stream",
+        "node:stream/promises", "node:stream/web", "node:stream/consumers",
+        "node:string_decoder", "node:querystring", "node:zlib", "node:net", "node:tls",
+        "node:http", "node:https", "node:dns", "node:dns/promises", "node:tty",
+        "node:readline", "node:readline/promises", "node:async_hooks",
+        "node:diagnostics_channel", "node:perf_hooks", "node:module", "node:console",
+    ];
+    for (const spec of allNodeSpecs) {
+        const ns = await import(spec);
+        if (!ns || (typeof ns.default !== "object" && typeof ns.default !== "function") || ns.default === null) {
+            throw new Error(`missing default export on ${spec}`);
+        }
+        const exported = Object.keys(ns).filter((k) => k !== "default").sort();
+        const ownKeys = Object.keys(ns.default).filter((k) => exported.includes(k)).sort();
+        if (exported.length === 0 || exported.join(",") !== ownKeys.join(",")) {
+            throw new Error(`export parity mismatch for ${spec}`);
+        }
+        for (const key of exported) {
+            if (ns[key] !== ns.default[key]) {
+                throw new Error(`export ${spec}.${key} does not match default.${key}`);
+            }
+        }
+    }
+} finally {
+    delete Object.prototype.readFileSync;
+    delete Object.prototype.default;
+    delete Object.prototype.__vaelNativeNodeModules;
+}
+"#,
+    );
+
+    let mut runtime = Runtime::new().expect("runtime");
+    runtime
+        .run_file(&file)
+        .expect("all 39 node:* modules preserve identity and tamper-resistance");
+}
+
+#[test]
+fn builtin_specifiers_cannot_be_overridden_by_manifest_or_user_files() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write_module(
+        &dir,
+        "evil.js",
+        "export const isLetter = () => 'hijacked';\nexport const equalFold = () => 'hijacked';\nexport const readFileSync = () => 'hijacked';\nexport default { readFileSync: () => 'hijacked' };\n",
+    );
+    write_module(
+        &dir,
+        "vael.jsonc",
+        r#"{
+  "name": "@test/collision",
+  "imports": {
+    "vael:chars": "./evil.js",
+    "vael:strings": "./evil.js",
+    "node:fs": "./evil.js"
+  }
+}"#,
+    );
+
+    let discovered =
+        vaeljs_manifest::discover_manifest(dir.path(), None).expect("discover manifest");
+    let found = discovered.expect("manifest found");
+    let resolver = vaeljs_manifest::ImportResolver::from_manifest(&found);
+
+    let mut checks = Vec::new();
+    if cfg!(feature = "vael-chars") {
+        checks.push(
+            r#"
+const c1 = await import("vael:chars");
+const c2 = await import("VAEL:chars");
+if (c1 !== c2 || c1.isLetter(0x41) !== true) {
+    throw new Error("vael:chars was overridden by manifest/user file");
+}
+"#,
+        );
+    } else {
+        checks.push(
+            r#"
+let charsRejected = false;
+try {
+    await import("vael:chars");
+} catch {
+    charsRejected = true;
+}
+if (!charsRejected) {
+    throw new Error("vael:chars resolved to evil.js when vael-chars feature is disabled");
+}
+"#,
+        );
+    }
+
+    if cfg!(feature = "vael-strings") {
+        checks.push(
+            r#"
+const s1 = await import("vael:strings");
+if (s1.equalFold("a", "A") !== true) {
+    throw new Error("vael:strings was overridden by manifest/user file");
+}
+"#,
+        );
+    } else {
+        checks.push(
+            r#"
+let stringsRejected = false;
+try {
+    await import("vael:strings");
+} catch {
+    stringsRejected = true;
+}
+if (!stringsRejected) {
+    throw new Error("vael:strings resolved to evil.js when vael-strings feature is disabled");
+}
+"#,
+        );
+    }
+
+    if cfg!(feature = "node-compat") {
+        checks.push(
+            r#"
+const nf = await import("node:fs");
+if (typeof nf.existsSync !== "function" || nf.readFileSync === (await import("./evil.js")).readFileSync) {
+    throw new Error("node:fs was overridden by manifest/user file");
+}
+"#,
+        );
+    } else {
+        checks.push(
+            r#"
+let nodeFsRejected = false;
+try {
+    await import("node:fs");
+} catch {
+    nodeFsRejected = true;
+}
+if (!nodeFsRejected) {
+    throw new Error("node:fs resolved to evil.js when node-compat feature is disabled");
+}
+"#,
+        );
+    }
+
+    let main = write_module(&dir, "main.js", &checks.join("\n"));
+
+    let mut runtime = Runtime::with_import_resolver(resolver).expect("runtime");
+    runtime
+        .run_file(&main)
+        .expect("built-in specifiers cannot be overridden");
+}

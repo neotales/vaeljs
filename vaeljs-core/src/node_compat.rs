@@ -3,8 +3,8 @@
 //! All pure logic resides in [`vaeljs_node_core`]; this module provides the
 //! `deno_core` ops (synchronous and Tokio `spawn_blocking` / `time::sleep` async
 //! ops), evaluates [`vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE`], and eagerly
-//! registers all 39 canonical `node:*` modules via
-//! [`JsRuntime::register_native_module`].
+//! registers and evaluates all 39 canonical `node:*` ESM facades in the V8
+//! module map.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -4293,9 +4293,28 @@ fn build_v8_node_bootstrap() -> String {
     )
 }
 
+/// Temporary global carrying the constructed `node:*` module map during
+/// [`install`]. Always deleted before `install` returns.
+const NODE_BOOTSTRAP_GLOBAL: &str = "__vaelNativeNodeModules";
+
+/// Removes [`NODE_BOOTSTRAP_GLOBAL`] from `globalThis`.
+fn remove_node_bootstrap_global(js: &mut JsRuntime) -> Result<(), String> {
+    let context = js.main_context();
+    v8::scope!(let scope, js.v8_isolate());
+    let context_local = v8::Local::new(scope, context);
+    let scope = &mut v8::ContextScope::new(scope, context_local);
+    let global = scope.get_current_context().global(scope);
+    let key = v8::String::new(scope, NODE_BOOTSTRAP_GLOBAL)
+        .ok_or_else(|| "cannot allocate node compat bootstrap key".to_owned())?;
+    global
+        .delete(scope, key.into())
+        .ok_or_else(|| "cannot remove node compat bootstrap global".to_owned())?;
+    Ok(())
+}
+
 /// Installs [`ProcessExitState`] in `OpState`, constructs all 39 `node:*` module
-/// objects inside an isolated closure, and registers each as a native V8 module
-/// with named + default exports.
+/// objects inside an isolated closure, and eagerly registers and evaluates an
+/// ESM facade with named + default exports for each.
 pub(crate) fn install(
     js: &mut JsRuntime,
     exit_state: Rc<RefCell<ProcessExitState>>,
@@ -4305,9 +4324,7 @@ pub(crate) fn install(
         .execute_script("<vaeljs:node>", build_v8_node_bootstrap())
         .map_err(|err| err.to_string())?;
 
-    type ModuleRegistration = (&'static str, Vec<(FastStaticString, v8::Global<v8::Value>)>);
-
-    let mut prepared: Vec<ModuleRegistration> = Vec::with_capacity(MODULE_SPECS.len());
+    let mut facades: Vec<(&'static str, String)> = Vec::with_capacity(MODULE_SPECS.len());
 
     {
         let context = js.main_context();
@@ -4328,27 +4345,42 @@ pub(crate) fn install(
             let mod_obj = v8::Local::<v8::Object>::try_from(mod_val)
                 .map_err(|_| format!("module {specifier} is not an object"))?;
 
-            let mut exports = Vec::with_capacity(export_names.len() + 1);
+            let mut names = Vec::with_capacity(export_names.len());
             for &name in export_names {
                 let prop_key = v8::String::new(scope, name.as_str())
                     .ok_or_else(|| format!("cannot allocate export key {}", name.as_str()))?;
                 if mod_obj.has_own_property(scope, prop_key.into()) != Some(true) {
                     return Err(format!("missing export {} on {specifier}", name.as_str()));
                 }
-                let val = mod_obj
-                    .get(scope, prop_key.into())
-                    .ok_or_else(|| format!("missing export {} on {specifier}", name.as_str()))?;
-                exports.push((name, v8::Global::new(scope, val)));
+                names.push(name.as_str());
             }
-            exports.push((ascii_str!("default"), v8::Global::new(scope, mod_val)));
-            prepared.push((specifier, exports));
+            let global_expr = format!(
+                "globalThis.{NODE_BOOTSTRAP_GLOBAL}[{}]",
+                crate::builtins::js_string(specifier)
+            );
+            facades.push((
+                specifier,
+                crate::runtime::build_esm_facade(&global_expr, &names, true),
+            ));
         }
+
+        let global = scope.get_current_context().global(scope);
+        let bootstrap_key = v8::String::new(scope, NODE_BOOTSTRAP_GLOBAL)
+            .ok_or_else(|| "cannot allocate node compat bootstrap key".to_owned())?;
+        global
+            .set(scope, bootstrap_key.into(), root_val)
+            .ok_or_else(|| "cannot install node compat bootstrap global".to_owned())?;
     }
 
-    for (specifier, exports) in prepared {
-        js.register_native_module(specifier, exports)
-            .map_err(|err| err.to_string())?;
-    }
+    let register_result = (|| -> Result<(), String> {
+        for (specifier, facade) in facades {
+            crate::runtime::register_native_esm_module(js, specifier, facade)?;
+        }
+        Ok(())
+    })();
+    let cleanup_result = remove_node_bootstrap_global(js);
+    register_result?;
+    cleanup_result?;
     Ok(())
 }
 
