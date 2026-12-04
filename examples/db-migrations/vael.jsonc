@@ -1,0 +1,11 @@
+{
+  "name": "@examples/db-migrations",
+  "version": "0.1.0",
+  "db": {
+    "driver": "sqlite",
+    "database": "./data/tasks.db",
+    "migrationsDir": "./migrations",
+    "module": "tasks",
+    "managedObjects": ["tasks"]
+  }
+}

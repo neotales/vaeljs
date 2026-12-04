@@ -63,15 +63,15 @@ impl AsyncLock {
     }
 
     fn unlock(&self) {
-        let waiter = {
+        let waiters = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.locked = false;
-            state.waiters.pop_front()
+            std::mem::take(&mut state.waiters)
         };
-        if let Some(waker) = waiter {
+        for waker in waiters {
             waker.wake();
         }
     }
@@ -1829,5 +1829,62 @@ fn check_arity(sql: &str, parameters: &[Parameter]) -> Result<(), DbError> {
         Ok(())
     } else {
         Err(DbError::new(ErrorKind::InvalidArgument))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AsyncLock;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct CountWake(AtomicUsize);
+    impl Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn async_lock_cancel_woken_waiter_does_not_starve_subsequent_waiters() {
+        let lock = Arc::new(AsyncLock::new());
+        let w1 = Arc::new(CountWake(AtomicUsize::new(0)));
+        let w2 = Arc::new(CountWake(AtomicUsize::new(0)));
+        let w3 = Arc::new(CountWake(AtomicUsize::new(0)));
+        let waker1 = Waker::from(Arc::clone(&w1));
+        let waker2 = Waker::from(Arc::clone(&w2));
+        let waker3 = Waker::from(Arc::clone(&w3));
+
+        // Task 1 acquires the lock.
+        let mut f1 = lock.lock();
+        let mut cx1 = Context::from_waker(&waker1);
+        let guard1 = match Pin::new(&mut f1).poll(&mut cx1) {
+            Poll::Ready(g) => g,
+            Poll::Pending => panic!("first lock acquisition should succeed immediately"),
+        };
+
+        // Task 2 and Task 3 both queue up as waiters.
+        let mut f2 = lock.lock();
+        let mut cx2 = Context::from_waker(&waker2);
+        assert!(Pin::new(&mut f2).poll(&mut cx2).is_pending());
+
+        let mut f3 = lock.lock();
+        let mut cx3 = Context::from_waker(&waker3);
+        assert!(Pin::new(&mut f3).poll(&mut cx3).is_pending());
+
+        // Task 1 unlocks, then Task 2 is dropped/cancelled BEFORE being polled again.
+        drop(guard1);
+        drop(f2);
+
+        // Task 3 must have been woken and must acquire the lock when polled.
+        assert!(w3.0.load(Ordering::Relaxed) >= 1);
+        let guard3 = match Pin::new(&mut f3).poll(&mut cx3) {
+            Poll::Ready(g) => g,
+            Poll::Pending => panic!("subsequent waiter must not starve after cancelled waiter"),
+        };
+        drop(guard3);
     }
 }

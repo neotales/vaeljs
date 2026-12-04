@@ -584,15 +584,22 @@ import {{ openSqlite }} from "vael:db";
 import {{ loadMigrations, plan, status, up, verify }} from "vael:db/migrate";
 
 const db = await openSqlite({db_lit});
+const bigDb = await openSqlite(":memory:");
 let ticks = 0;
+let lastTick = Date.now();
+let maxLag = 0;
 const timer = setInterval(() => {{
+    const now = Date.now();
+    const dt = now - lastTick;
+    if (dt > maxLag) maxLag = dt;
+    lastTick = now;
     ticks += 1;
-}}, 1);
+}}, 5);
 
 try {{
     // Yield once so timer scheduling is active, then run migration I/O ops concurrently with timer
-    await new Promise((r) => setTimeout(r, 5));
-    const before = ticks;
+    await new Promise((r) => setTimeout(r, 10));
+    const beforeDir = ticks;
     const loaded = await loadMigrations({mig_lit});
     if (loaded.length !== 80) throw new Error(`expected 80 migrations, got ${{loaded.length}}`);
 
@@ -608,12 +615,51 @@ try {{
     const ver = await verify({mig_lit}, db);
     if (!ver.valid || ver.localCount !== 80 || ver.appliedCount !== 80) throw new Error(`verify failed: ${{JSON.stringify(ver)}}`);
 
-    const after = ticks;
-    if (after <= before) {{
-        throw new Error(`event loop timer stalled during migration ops (before=${{before}}, after=${{after}})`);
+    const afterDir = ticks;
+    if (afterDir <= beforeDir) {{
+        throw new Error(`event loop timer stalled during dir migration ops (before=${{beforeDir}}, after=${{afterDir}})`);
+    }}
+
+    // Exercise preloaded multi-megabyte LoadedMigration[] set (~23 MiB < 32 MiB cap)
+    // and verify timer ticks fire *during* status() and plan() with bounded max lag.
+    const pad = "-- " + "x".repeat(384 * 1024) + "\n";
+    const bigLoaded = [];
+    for (let i = 1; i <= 60; i++) {{
+        bigLoaded.push({{
+            version: i,
+            name: `big_${{i}}`,
+            upSql: `${{pad}}CREATE TABLE big_${{i}} (id INTEGER PRIMARY KEY);`,
+            downSql: `DROP TABLE big_${{i}};`,
+            checksum: "",
+            hasDown: true,
+            baseline: false,
+        }});
+    }}
+
+    ticks = 0;
+    lastTick = Date.now();
+    maxLag = 0;
+    const bigStatus = await status(bigDb, bigLoaded);
+    if (bigStatus.pending.length !== 60) {{
+        throw new Error(`expected 60 pending for bigLoaded, got ${{bigStatus.pending.length}}`);
+    }}
+    if (ticks < 2 || maxLag > 200) {{
+        throw new Error(`status(bigLoaded) stalled event loop (ticks=${{ticks}}, maxLag=${{maxLag}}ms)`);
+    }}
+
+    ticks = 0;
+    lastTick = Date.now();
+    maxLag = 0;
+    const bigPlan = await plan(bigDb, bigLoaded);
+    if (bigPlan.steps.length !== 60) {{
+        throw new Error(`expected 60 steps for bigLoaded, got ${{bigPlan.steps.length}}`);
+    }}
+    if (ticks < 2 || maxLag > 200) {{
+        throw new Error(`plan(bigLoaded) stalled event loop (ticks=${{ticks}}, maxLag=${{maxLag}}ms)`);
     }}
 }} finally {{
     clearInterval(timer);
+    await bigDb.close();
     await db.close();
 }}
 "#

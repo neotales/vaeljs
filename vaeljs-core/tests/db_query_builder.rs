@@ -1372,6 +1372,28 @@ const delCount = await db
     .orWhere((eb) => eb.eq("id", 999))
     .execute();
 assert(delCount.rowsAffected === 1, `DeleteBuilder orWhere colRef deleted ${delCount.rowsAffected}`);
+
+// 10. Reject unclosed line comments across SqlFragment segment boundaries inside Expr
+await expectDbError(
+    () => select("members").where(sql`score = 1 -- ${col("id")}\n`).toSql("sqlite"),
+    "SQL",
+    "unclosed -- before Ident in Expr SqlFragment must fail",
+);
+await expectDbError(
+    () => select("members").where(sql`score = 1 -- ${1}\n`).toSql("postgres"),
+    "SQL",
+    "unclosed -- before Param in Expr SqlFragment must fail",
+);
+await expectDbError(
+    () => select("members").where(sql`score = 1 # ${col("id")}\n`).toSql("mysql"),
+    "SQL",
+    "unclosed # before Ident in Expr SqlFragment must fail on MySQL",
+);
+await expectDbError(
+    () => select("members").where(sql`${sql.raw("score = 1 -- note")} AND 1 = 1`).toSql("sqlite"),
+    "SQL",
+    "sql.raw ending with unclosed -- before text must fail",
+);
 "##,
     );
 }

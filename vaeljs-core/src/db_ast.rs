@@ -15,7 +15,9 @@ use vaeljs_dbapi::query::{
     ColumnRef, Delete, Expr, Ident, Insert, JoinKind, LockMode, OrderBy, OrderDir, Query, Select,
     SelectItem, TableRef, Update, dialect_for,
 };
-use vaeljs_dbapi::{Param, ProviderDialect, SqlSegment, Value, compile_raw_fragment_for_dialect};
+use vaeljs_dbapi::{
+    Param, ProviderDialect, SqlSegment, Value, compile_raw_fragment_for_dialect, compile_segments,
+};
 
 use super::{
     DbErrorCode, DbOpError, MAX_DB_PARAMS, MAX_SAFE_INTEGER_F64, MAX_SQL_LEN, copy_v8_string,
@@ -1857,21 +1859,37 @@ fn compile_sql_fragment_to_expr(
     let sql_dialect = dialect_for(dialect);
     let mut raw_sql = String::new();
     let mut raw_values = Vec::new();
+    let mut check_segments = if is_single_raw {
+        Vec::new()
+    } else {
+        Vec::with_capacity(seg_count)
+    };
     for seg in segments {
         match seg {
-            JsSqlSegment::Text(text) => raw_sql.push_str(&text),
+            JsSqlSegment::Text(text) => {
+                if !is_single_raw {
+                    check_segments.push(SqlSegment::Text(text.clone()));
+                }
+                raw_sql.push_str(&text);
+            }
             JsSqlSegment::Param(idx) => {
                 raw_sql.push('?');
                 raw_values.push(lookup_param(params, idx)?);
+                if !is_single_raw {
+                    check_segments.push(SqlSegment::Param(Param::Bool(false)));
+                }
             }
             JsSqlSegment::Ident { table, column } => {
-                if let Some(tbl) = table {
-                    let t_id = Ident::new(tbl).map_err(from_query_err)?;
+                if let Some(tbl) = &table {
+                    let t_id = Ident::new(tbl.clone()).map_err(from_query_err)?;
                     sql_dialect.write_quoted_ident(&mut raw_sql, t_id.as_str());
                     raw_sql.push('.');
                 }
-                let c_id = Ident::new(column).map_err(from_query_err)?;
+                let c_id = Ident::new(column.clone()).map_err(from_query_err)?;
                 sql_dialect.write_quoted_ident(&mut raw_sql, c_id.as_str());
+                if !is_single_raw {
+                    check_segments.push(SqlSegment::Ident { table, column });
+                }
             }
             JsSqlSegment::Raw { sql, param_indices } => {
                 for &idx in &param_indices {
@@ -1881,12 +1899,21 @@ fn compile_sql_fragment_to_expr(
                 // unbalanced parentheses inside `sql.raw(...)` always fail closed.
                 let check_params = vec![Param::Bool(false); param_indices.len()];
                 compile_raw_fragment_for_dialect(&sql, &check_params, dialect, 0)?;
+                if !is_single_raw {
+                    check_segments.push(SqlSegment::Raw {
+                        sql: sql.clone(),
+                        params: check_params,
+                    });
+                }
                 raw_sql.push_str(&sql);
             }
         }
     }
     if !is_single_raw {
-        // Validate the assembled expression fragment as a raw fragment.
+        // Reject interpolations inside unclosed `--` / `#` line comments across
+        // segment boundaries (matching `vaeljs_dbapi::compile_segments`), then
+        // validate the assembled expression as a raw fragment (no `;`, balanced `()`).
+        compile_segments(&check_segments, dialect).map_err(from_query_err)?;
         let check_all = vec![Param::Bool(false); raw_values.len()];
         compile_raw_fragment_for_dialect(&raw_sql, &check_all, dialect, 0)?;
     }
@@ -2276,4 +2303,86 @@ fn compile_delete(
         delete = delete.returning(items);
     }
     Ok(delete)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expr_sql_fragment_rejects_unclosed_line_comments_across_segments() {
+        // `--` before Ident
+        let err = compile_sql_fragment_to_expr(
+            vec![
+                JsSqlSegment::Text("score = 1 -- ".to_owned()),
+                JsSqlSegment::Ident {
+                    table: None,
+                    column: "id".to_owned(),
+                },
+                JsSqlSegment::Text("\n".to_owned()),
+            ],
+            &[],
+            ProviderDialect::Sqlite,
+        )
+        .expect_err("ident after unclosed -- must fail");
+        assert_eq!(err.code, DbErrorCode::Sql);
+
+        // `--` before Param
+        let err = compile_sql_fragment_to_expr(
+            vec![
+                JsSqlSegment::Text("score = 1 -- ".to_owned()),
+                JsSqlSegment::Param(0),
+                JsSqlSegment::Text("\n".to_owned()),
+            ],
+            &[Value::I64(42)],
+            ProviderDialect::Postgres,
+        )
+        .expect_err("param after unclosed -- must fail");
+        assert_eq!(err.code, DbErrorCode::Sql);
+
+        // `#` before Ident on MySQL
+        let err = compile_sql_fragment_to_expr(
+            vec![
+                JsSqlSegment::Text("score = 1 # ".to_owned()),
+                JsSqlSegment::Ident {
+                    table: None,
+                    column: "id".to_owned(),
+                },
+                JsSqlSegment::Text("\n".to_owned()),
+            ],
+            &[],
+            ProviderDialect::MySql,
+        )
+        .expect_err("ident after unclosed # must fail on MySQL");
+        assert_eq!(err.code, DbErrorCode::Sql);
+
+        // Raw ending with unclosed line comment followed by another segment
+        let err = compile_sql_fragment_to_expr(
+            vec![
+                JsSqlSegment::Raw {
+                    sql: "1 = 1 -- note".to_owned(),
+                    param_indices: vec![],
+                },
+                JsSqlSegment::Text(" AND 1 = 1".to_owned()),
+            ],
+            &[],
+            ProviderDialect::Sqlite,
+        )
+        .expect_err("raw ending in unclosed line comment followed by text must fail");
+        assert_eq!(err.code, DbErrorCode::Sql);
+
+        // Valid trailing line comment at end of fragment with no following interpolation succeeds
+        assert!(
+            compile_sql_fragment_to_expr(
+                vec![
+                    JsSqlSegment::Text("score = ".to_owned()),
+                    JsSqlSegment::Param(0),
+                    JsSqlSegment::Text(" -- trailing note".to_owned()),
+                ],
+                &[Value::I64(1)],
+                ProviderDialect::Sqlite,
+            )
+            .is_ok()
+        );
+    }
 }

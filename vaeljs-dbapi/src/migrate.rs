@@ -17,6 +17,9 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+#[cfg(feature = "postgres")]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(any(
     feature = "postgres",
     feature = "mysql",
@@ -25,14 +28,23 @@ use std::path::{Path, PathBuf};
 ))]
 use std::time::Duration;
 
-#[cfg(feature = "sqlite")]
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mariadb"
+))]
+use neotales_dbapi::Session;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 use neotales_dbapi::{
-    DbError as ProviderDbError, DbFuture, ErrorKind as ProviderErrorKind, ImmediateTransaction,
-    QueryOptions as ProviderQueryOptions, RowLimit as ProviderRowLimit, Session, SqlitePool,
+    DbError as ProviderDbError, DbFuture, ErrorKind as ProviderErrorKind,
+    QueryOptions as ProviderQueryOptions, RowLimit as ProviderRowLimit,
     Transaction as ProviderTransaction, TxOptions,
 };
 #[cfg(any(feature = "mysql", feature = "mariadb"))]
 use neotales_dbapi::{DbType, Parameter, QueryOptions, RowLimit, Value};
+#[cfg(feature = "sqlite")]
+use neotales_dbapi::{ImmediateTransaction, SqlitePool};
 #[cfg(any(feature = "mysql", feature = "mariadb"))]
 use neotales_migration::Applied;
 use neotales_migration::{
@@ -371,12 +383,21 @@ pub struct ScaffoldedMigration {
     pub created_paths: Vec<PathBuf>,
 }
 
+/// Pre-compiled, pre-hashed migrations ready for non-blocking execution on an async runtime.
+pub struct PreparedMigrations {
+    driver: Driver,
+    baseline_version: Option<u64>,
+    compiled: Arc<CompiledMigrations>,
+}
+
 /// Source of migrations passed to runner functions.
 pub enum MigrationSource<'a> {
     /// Load and validate migrations from a directory path.
     Dir(&'a Path),
     /// Use pre-loaded migrations (re-validated in Rust).
     Loaded(&'a [MigrationDef]),
+    /// Use migrations already compiled/hashed on a blocking thread via [`prepare_migrations`].
+    Prepared(&'a PreparedMigrations),
 }
 
 /// Target database for migration commands.
@@ -593,10 +614,19 @@ pub struct MigrationVerifyResult {
     pub binding_fingerprint: String,
 }
 
+/// Pre-compiled, pre-hashed flatten baseline ready for non-blocking execution.
+pub struct PreparedFlattenBaseline {
+    driver: Driver,
+    binding_fingerprint: String,
+    baseline: Migration,
+}
+
 /// Baseline input for [`flatten`].
 pub enum FlattenBaseline<'a> {
     File(&'a Path),
     Loaded(&'a MigrationDef),
+    /// Use a baseline already loaded, bound, and hashed via [`prepare_flatten_inputs`].
+    Prepared(&'a PreparedFlattenBaseline),
 }
 
 /// Options for [`flatten`].
@@ -1313,7 +1343,150 @@ fn resolve_source(
             }
             Ok(out)
         }
+        MigrationSource::Prepared(prepared) => Ok(prepared.compiled.items.clone()),
     }
+}
+
+/// Resolves, binds, hashes, and validates migrations synchronously.
+///
+/// Intended for offloading CPU-bound SHA-256 hashing and filesystem loading onto
+/// a blocking worker thread before calling async migration runners with
+/// [`MigrationSource::Prepared`].
+///
+/// # Errors
+/// Returns [`MigrateError`] on invalid configuration, I/O failure, binding error,
+/// or invalid migration SQL.
+pub fn prepare_migrations(
+    source: MigrationSource<'_>,
+    bindings: &BTreeMap<String, String>,
+    baseline_version: Option<u64>,
+    driver: Option<Driver>,
+) -> Result<PreparedMigrations, MigrateError> {
+    let defs = resolve_source(source, bindings, baseline_version, driver)?;
+    let resolved_driver = match driver {
+        Some(d) => d,
+        None => defs
+            .iter()
+            .find_map(|d| d.bound_driver)
+            .unwrap_or(Driver::Sqlite),
+    };
+    let compiled = compile_migrations(defs, resolved_driver, bindings)?;
+    Ok(PreparedMigrations {
+        driver: resolved_driver,
+        baseline_version,
+        compiled: Arc::new(compiled),
+    })
+}
+
+/// Resolves, binds, hashes, and validates flatten inputs synchronously.
+///
+/// Intended for offloading CPU-bound SHA-256 hashing and filesystem loading onto
+/// a blocking worker thread before calling [`flatten`].
+///
+/// # Errors
+/// Returns [`MigrateError`] on invalid configuration, I/O failure, binding error,
+/// or invalid baseline/legacy SQL.
+pub fn prepare_flatten_inputs(
+    legacy: MigrationSource<'_>,
+    legacy_max_version: Option<u64>,
+    baseline: FlattenBaseline<'_>,
+    bindings: &BTreeMap<String, String>,
+    driver: Driver,
+) -> Result<(PreparedMigrations, PreparedFlattenBaseline), MigrateError> {
+    let baseline_mig = compile_flatten_baseline(baseline, bindings, driver)?;
+    let baseline_ver = baseline_mig.version();
+    let mut legacy_defs = resolve_source(legacy, bindings, None, Some(driver))?;
+    if let Some(max_ver) = legacy_max_version {
+        legacy_defs.retain(|d| d.version <= max_ver);
+    } else {
+        legacy_defs.retain(|d| d.version < baseline_ver);
+    }
+    for d in &mut legacy_defs {
+        d.baseline = false;
+    }
+    let compiled_legacy = compile_migrations(legacy_defs, driver, bindings)?;
+    let binding_fingerprint = compiled_legacy.binding_fingerprint.clone();
+    Ok((
+        PreparedMigrations {
+            driver,
+            baseline_version: None,
+            compiled: Arc::new(compiled_legacy),
+        },
+        PreparedFlattenBaseline {
+            driver,
+            binding_fingerprint,
+            baseline: baseline_mig,
+        },
+    ))
+}
+
+fn compile_flatten_baseline(
+    baseline: FlattenBaseline<'_>,
+    bindings: &BTreeMap<String, String>,
+    driver: Driver,
+) -> Result<Migration, MigrateError> {
+    let dialect = to_migration_dialect(driver);
+    let binding_ids = validate_binding_map(bindings)?;
+    let expected_fp = compute_binding_fingerprint(&binding_ids, dialect)?;
+    let baseline_def = match baseline {
+        FlattenBaseline::Prepared(prep) => {
+            if prep.driver != driver || prep.binding_fingerprint != expected_fp {
+                return Err(MigrateError::config(
+                    "prepared flatten baseline does not match target driver or bindings",
+                ));
+            }
+            return Ok(prep.baseline.clone());
+        }
+        FlattenBaseline::File(path) => load_single_baseline_file(path)?,
+        FlattenBaseline::Loaded(def) => {
+            let mut d = def.clone();
+            d.baseline = true;
+            d.down_sql = None;
+            d
+        }
+    };
+    let bound_baseline_up = match baseline_def.bound_driver {
+        Some(d) if d == driver => baseline_def.up_sql.clone(),
+        Some(_) => {
+            return Err(MigrateError::config(
+                "baseline migration bindings were compiled for a different dialect",
+            ));
+        }
+        None => apply_bindings_to_sql(&baseline_def.up_sql, &binding_ids, dialect)?,
+    };
+    let mig = Migration::new(
+        baseline_def.version,
+        baseline_def.name,
+        bound_baseline_up,
+        None,
+    )
+    .map_err(MigrateError::from)?
+    .into_baseline();
+    Ok(mig)
+}
+
+fn resolve_and_compile(
+    source: MigrationSource<'_>,
+    bindings: &BTreeMap<String, String>,
+    baseline_version: Option<u64>,
+    driver: Driver,
+) -> Result<Arc<CompiledMigrations>, MigrateError> {
+    if let MigrationSource::Prepared(prepared) = source {
+        let dialect = to_migration_dialect(driver);
+        let binding_ids = validate_binding_map(bindings)?;
+        let expected_fp = compute_binding_fingerprint(&binding_ids, dialect)?;
+        if prepared.driver != driver
+            || prepared.baseline_version != baseline_version
+            || prepared.compiled.binding_fingerprint != expected_fp
+        {
+            return Err(MigrateError::config(
+                "prepared migrations do not match target driver or options",
+            ));
+        }
+        return Ok(Arc::clone(&prepared.compiled));
+    }
+    let defs = resolve_source(source, bindings, baseline_version, Some(driver))?;
+    Ok(Arc::new(compile_migrations(defs, driver, bindings)?))
 }
 
 fn compile_migrations(
@@ -2116,9 +2289,417 @@ async fn inspect_sqlite_readonly(
     Ok((inspect_res?, None))
 }
 
+#[cfg(feature = "postgres")]
+struct VerifyingPostgresPool<'a> {
+    inner: &'a dyn neotales_dbapi::Pool,
+    schema: &'a str,
+    table: &'a str,
+    module: &'a str,
+    expected: Option<&'a PersistedHistory>,
+    verify_expected: bool,
+    drift_detected: Arc<AtomicBool>,
+    observed_before_count: Arc<AtomicUsize>,
+}
+
+#[cfg(feature = "postgres")]
+impl neotales_dbapi::Pool for VerifyingPostgresPool<'_> {
+    fn capabilities(&self) -> neotales_dbapi::Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn dialect(&self) -> Option<neotales_dbapi::Dialect> {
+        self.inner.dialect()
+    }
+
+    fn defaults(&self) -> neotales_dbapi::PoolDefaults {
+        self.inner.defaults()
+    }
+
+    fn close(&self) {
+        self.inner.close();
+    }
+
+    fn wait_for_cleanup_async(&self) -> DbFuture<'_, ()> {
+        self.inner.wait_for_cleanup_async()
+    }
+
+    fn acquire_async(&self) -> DbFuture<'_, Box<dyn Session>> {
+        Box::pin(async move {
+            let inner = self.inner.acquire_async().await?;
+            Ok(Box::new(VerifyingPostgresSession {
+                inner,
+                schema: self.schema.to_owned(),
+                table: self.table.to_owned(),
+                module: self.module.to_owned(),
+                expected: self.expected.cloned(),
+                verify_expected: self.verify_expected,
+                drift_detected: Arc::clone(&self.drift_detected),
+                observed_before_count: Arc::clone(&self.observed_before_count),
+            }) as Box<dyn Session>)
+        })
+    }
+}
+
+#[cfg(feature = "postgres")]
+struct VerifyingPostgresSession {
+    inner: Box<dyn Session>,
+    schema: String,
+    table: String,
+    module: String,
+    expected: Option<PersistedHistory>,
+    verify_expected: bool,
+    drift_detected: Arc<AtomicBool>,
+    observed_before_count: Arc<AtomicUsize>,
+}
+
+#[cfg(feature = "postgres")]
+impl Session for VerifyingPostgresSession {
+    fn dialect(&self) -> Option<neotales_dbapi::Dialect> {
+        self.inner.dialect()
+    }
+
+    fn defaults(&self) -> neotales_dbapi::PoolDefaults {
+        self.inner.defaults()
+    }
+
+    fn execute_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: ProviderQueryOptions,
+    ) -> DbFuture<'a, u64> {
+        self.inner.execute_async(sql, options)
+    }
+
+    fn fetch_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: ProviderQueryOptions,
+    ) -> DbFuture<'a, Box<dyn neotales_dbapi::Reader + 'a>> {
+        self.inner.fetch_async(sql, options)
+    }
+
+    fn execute_trusted_script_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: ProviderQueryOptions,
+    ) -> DbFuture<'a, ()> {
+        self.inner.execute_trusted_script_async(sql, options)
+    }
+
+    fn begin_async<'a>(
+        &'a mut self,
+        options: TxOptions,
+    ) -> DbFuture<'a, Box<dyn ProviderTransaction<'a> + 'a>> {
+        Box::pin(async move {
+            let inner = self.inner.begin_async(options).await?;
+            Ok(Box::new(VerifyingPostgresTransaction {
+                inner,
+                schema: self.schema.clone(),
+                table: self.table.clone(),
+                module: self.module.clone(),
+                expected: self.expected.clone(),
+                verify_expected: self.verify_expected,
+                verified: false,
+                drift_detected: Arc::clone(&self.drift_detected),
+                observed_before_count: Arc::clone(&self.observed_before_count),
+            }) as Box<dyn ProviderTransaction<'a> + 'a>)
+        })
+    }
+}
+
+#[cfg(feature = "postgres")]
+struct VerifyingPostgresTransaction<'session> {
+    inner: Box<dyn ProviderTransaction<'session> + 'session>,
+    schema: String,
+    table: String,
+    module: String,
+    expected: Option<PersistedHistory>,
+    verify_expected: bool,
+    verified: bool,
+    drift_detected: Arc<AtomicBool>,
+    observed_before_count: Arc<AtomicUsize>,
+}
+
+#[cfg(feature = "postgres")]
+impl<'session> ProviderTransaction<'session> for VerifyingPostgresTransaction<'session> {
+    fn dialect(&self) -> Option<neotales_dbapi::Dialect> {
+        self.inner.dialect()
+    }
+
+    fn defaults(&self) -> neotales_dbapi::PoolDefaults {
+        self.inner.defaults()
+    }
+
+    fn execute_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: ProviderQueryOptions,
+    ) -> DbFuture<'a, u64> {
+        self.inner.execute_async(sql, options)
+    }
+
+    fn fetch_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: ProviderQueryOptions,
+    ) -> DbFuture<'a, Box<dyn neotales_dbapi::Reader + 'a>> {
+        Box::pin(async move {
+            // `neotales_migration_postgres::PostgresBackend::run_locked` acquires
+            // `pg_try_advisory_xact_lock` first and then immediately calls
+            // `ensure_supported_version` (`SELECT pg_catalog.current_setting('server_version_num')...`).
+            // Intercepting here guarantees the schema-wide advisory lock is held
+            // before any ledger bootstrap, DDL, or migration SQL runs.
+            if !self.verified
+                && sql
+                    == "SELECT pg_catalog.current_setting('server_version_num')::bigint AS version"
+            {
+                self.verified = true;
+                match verify_postgres_snapshot(
+                    &mut *self.inner,
+                    &self.schema,
+                    &self.table,
+                    &self.module,
+                    self.expected.as_ref(),
+                    self.verify_expected,
+                    &self.observed_before_count,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.drift_detected.store(true, Ordering::Release);
+                        return Err(ProviderDbError::new(ProviderErrorKind::InvalidArgument));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            self.inner.fetch_async(sql, options).await
+        })
+    }
+
+    fn execute_trusted_script_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: ProviderQueryOptions,
+    ) -> DbFuture<'a, ()> {
+        self.inner.execute_trusted_script_async(sql, options)
+    }
+
+    fn savepoint_async<'a>(&'a mut self, name: &'a str) -> DbFuture<'a, ()> {
+        self.inner.savepoint_async(name)
+    }
+
+    fn release_savepoint_async<'a>(&'a mut self, name: &'a str) -> DbFuture<'a, ()> {
+        self.inner.release_savepoint_async(name)
+    }
+
+    fn rollback_to_savepoint_async<'a>(&'a mut self, name: &'a str) -> DbFuture<'a, ()> {
+        self.inner.rollback_to_savepoint_async(name)
+    }
+
+    fn poison(&mut self) {
+        self.inner.poison();
+    }
+
+    fn commit_async(self: Box<Self>) -> DbFuture<'session, ()> {
+        self.inner.commit_async()
+    }
+
+    fn rollback_async(self: Box<Self>) -> DbFuture<'session, ()> {
+        self.inner.rollback_async()
+    }
+}
+
+#[cfg(feature = "postgres")]
+async fn pg_relation_kind(
+    tx: &mut (dyn ProviderTransaction<'_> + '_),
+    schema: &str,
+    relation: &str,
+) -> Result<Option<String>, ProviderDbError> {
+    let schema_param = neotales_dbapi::Parameter::new(
+        neotales_dbapi::DbType::Text,
+        neotales_dbapi::Value::Text(schema.to_owned()),
+    )?;
+    let rel_param = neotales_dbapi::Parameter::new(
+        neotales_dbapi::DbType::Text,
+        neotales_dbapi::Value::Text(relation.to_owned()),
+    )?;
+    let rows = tx
+        .fetch_all_async(
+            "SELECT c.relkind::text AS kind FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2",
+            ProviderQueryOptions::new()
+                .bind_all(&[schema_param, rel_param])
+                .limit(ProviderRowLimit::new(1, 64).expect("valid limit")),
+        )
+        .await?;
+    rows.first()
+        .map(|row| row.get::<String>("kind"))
+        .transpose()
+}
+
+#[cfg(feature = "postgres")]
+async fn verify_postgres_snapshot(
+    tx: &mut (dyn ProviderTransaction<'_> + '_),
+    schema: &str,
+    table: &str,
+    module: &str,
+    expected: Option<&PersistedHistory>,
+    verify_expected: bool,
+    observed_before_count: &AtomicUsize,
+) -> Result<bool, ProviderDbError> {
+    let modules_table = format!("{table}_modules");
+    let hist_kind = pg_relation_kind(tx, schema, table).await?;
+    let mod_kind = pg_relation_kind(tx, schema, &modules_table).await?;
+    match (hist_kind.as_deref(), mod_kind.as_deref()) {
+        (None, None) => {
+            observed_before_count.store(0, Ordering::Release);
+            return Ok(!verify_expected || expected.is_none());
+        }
+        (Some("r"), Some("r")) => {}
+        _ => {
+            // Partial or incompatible ledger: let PostgresBackend::bootstrap fail if observe-only,
+            // or fail closed as drift if verifying an expected snapshot.
+            return Ok(!verify_expected);
+        }
+    }
+
+    let mod_param = neotales_dbapi::Parameter::new(
+        neotales_dbapi::DbType::Text,
+        neotales_dbapi::Value::Text(module.to_owned()),
+    )?;
+    let meta_sql = format!(
+        "SELECT fingerprint, applied_count, head_version, head_checksum \
+         FROM \"{schema}\".\"{modules_table}\" WHERE module = $1"
+    );
+    let meta_rows = tx
+        .fetch_all_async(
+            &meta_sql,
+            ProviderQueryOptions::new()
+                .bind(mod_param.clone())
+                .limit(ProviderRowLimit::new(1, 4096).expect("valid limit")),
+        )
+        .await?;
+
+    let Some(row) = meta_rows.first() else {
+        observed_before_count.store(0, Ordering::Release);
+        if !verify_expected {
+            return Ok(true);
+        }
+        if expected.is_some() {
+            return Ok(false);
+        }
+        let stray_sql =
+            format!("SELECT 1 AS present FROM \"{schema}\".\"{table}\" WHERE module = $1 LIMIT 1");
+        let stray_rows = tx
+            .fetch_all_async(
+                &stray_sql,
+                ProviderQueryOptions::new()
+                    .bind(mod_param)
+                    .limit(ProviderRowLimit::new(1, 1024).expect("valid limit")),
+            )
+            .await?;
+        return Ok(stray_rows.is_empty());
+    };
+
+    let fp = row.get::<String>("fingerprint")?;
+    let applied_count = row.get::<i64>("applied_count")?;
+    let head_version = row.get::<Option<i64>>("head_version")?;
+    let head_checksum = row.get::<Option<String>>("head_checksum")?;
+
+    let observed_len = usize::try_from(applied_count)
+        .map_err(|_| ProviderDbError::new(ProviderErrorKind::Decode))?;
+    observed_before_count.store(observed_len, Ordering::Release);
+
+    if !verify_expected {
+        return Ok(true);
+    }
+    let Some(expected) = expected else {
+        return Ok(false);
+    };
+
+    let expected_count = i64::try_from(expected.applied.len())
+        .map_err(|_| ProviderDbError::new(ProviderErrorKind::Decode))?;
+    let expected_head_ver = expected
+        .applied
+        .last()
+        .map(|a| i64::try_from(a.version))
+        .transpose()
+        .map_err(|_| ProviderDbError::new(ProviderErrorKind::Decode))?;
+    let expected_head_chk = expected.applied.last().map(|a| a.checksum.as_str());
+
+    Ok(fp == expected.binding_fingerprint
+        && applied_count == expected_count
+        && head_version == expected_head_ver
+        && head_checksum.as_deref() == expected_head_chk)
+}
+
+#[cfg(any(feature = "mysql", feature = "mariadb"))]
+enum ConcreteMySqlSession {
+    #[cfg(feature = "mysql")]
+    MySql(neotales_dbapi_mysql::MySqlSession),
+    #[cfg(feature = "mariadb")]
+    MariaDb(neotales_dbapi_mariadb::MariaDbSession),
+}
+
+#[cfg(any(feature = "mysql", feature = "mariadb"))]
+impl ConcreteMySqlSession {
+    fn as_session_mut(&mut self) -> &mut dyn Session {
+        match self {
+            #[cfg(feature = "mysql")]
+            Self::MySql(s) => s,
+            #[cfg(feature = "mariadb")]
+            Self::MariaDb(s) => s,
+        }
+    }
+
+    fn discard(&mut self) {
+        match self {
+            #[cfg(feature = "mysql")]
+            Self::MySql(s) => s.discard(),
+            #[cfg(feature = "mariadb")]
+            Self::MariaDb(s) => s.discard(),
+        }
+    }
+}
+
+#[cfg(any(feature = "mysql", feature = "mariadb"))]
+struct MysqlDiscardOnDrop<'a> {
+    session: &'a mut ConcreteMySqlSession,
+    armed: bool,
+}
+
+#[cfg(any(feature = "mysql", feature = "mariadb"))]
+impl<'a> MysqlDiscardOnDrop<'a> {
+    fn new(session: &'a mut ConcreteMySqlSession) -> Self {
+        Self {
+            session,
+            armed: true,
+        }
+    }
+
+    fn session_mut(&mut self) -> &mut dyn Session {
+        self.session.as_session_mut()
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(any(feature = "mysql", feature = "mariadb"))]
+impl Drop for MysqlDiscardOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.session.discard();
+        }
+    }
+}
+
 #[cfg(any(feature = "mysql", feature = "mariadb"))]
 async fn inspect_mysql_family_locked(
-    pool: &dyn neotales_dbapi::Pool,
+    mut session: ConcreteMySqlSession,
     lock_name: &str,
     database: &str,
     table: &str,
@@ -2128,17 +2709,14 @@ async fn inspect_mysql_family_locked(
     validate_mysql_database_name(database)?;
     let timeout_secs_i64 = i64::try_from(lock_timeout_secs)
         .map_err(|_| MigrateError::config("lockTimeoutMs exceeds MySQL/MariaDB lock range"))?;
-    let mut session = pool.acquire_async().await.map_err(|e| MigrateError {
-        code: MigrateErrorCode::Database,
-        message: "failed to acquire MySQL/MariaDB session for ledger inspection",
-        database_kind: Some(e.kind()),
-    })?;
+    let mut guard = MysqlDiscardOnDrop::new(&mut session);
 
     let lock_param = Parameter::new(DbType::Text, Value::Text(lock_name.to_owned()))
         .map_err(|_| MigrateError::config("invalid lock parameter"))?;
     let timeout_param = Parameter::new(DbType::I64, Value::I64(timeout_secs_i64))
         .map_err(|_| MigrateError::config("invalid timeout parameter"))?;
-    let lock_rows = session
+    let lock_rows = guard
+        .session_mut()
         .fetch_all_async(
             "SELECT GET_LOCK(?, ?) AS acquired",
             QueryOptions::new()
@@ -2159,6 +2737,7 @@ async fn inspect_mysql_family_locked(
     match acquired {
         Some(1) => {}
         Some(0) => {
+            guard.disarm();
             return Err(MigrateError::new(
                 MigrateErrorCode::LockTimeout,
                 "timed out waiting for MySQL/MariaDB migration lock",
@@ -2173,7 +2752,8 @@ async fn inspect_mysql_family_locked(
     }
 
     let inspect_res: Result<(Option<PersistedHistory>, Option<DirtyInfo>), MigrateError> = async {
-        let db_rows = session
+        let sess = guard.session_mut();
+        let db_rows = sess
             .fetch_all_async(
                 "SELECT DATABASE() AS db",
                 QueryOptions::new().limit(RowLimit::new(1, 1024).expect("valid limit")),
@@ -2202,7 +2782,7 @@ async fn inspect_mysql_family_locked(
         let meta_tbl_param = Parameter::new(DbType::Text, Value::Text(meta_tbl))
             .map_err(|_| MigrateError::config("invalid meta table parameter"))?;
 
-        let tbl_rows = session
+        let tbl_rows = sess
             .fetch_all_async(
                 "SELECT CONVERT(table_name USING utf8mb4) AS table_name \
                  FROM information_schema.tables \
@@ -2243,7 +2823,7 @@ async fn inspect_mysql_family_locked(
 
         let mod_param = Parameter::new(DbType::Text, Value::Text(module.to_owned()))
             .map_err(|_| MigrateError::config("invalid module parameter"))?;
-        let meta_rows = session
+        let meta_rows = sess
             .fetch_all_async(
                 &format!(
                     "SELECT fingerprint, barrier_version, barrier_checksum, \
@@ -2262,7 +2842,7 @@ async fn inspect_mysql_family_locked(
             })?;
 
         let Some(meta_row) = meta_rows.first() else {
-            let stray_rows = session
+            let stray_rows = sess
                 .fetch_all_async(
                     &format!("SELECT version FROM `{database}`.`{table}` WHERE module = ? LIMIT 1"),
                     QueryOptions::new()
@@ -2337,7 +2917,7 @@ async fn inspect_mysql_family_locked(
             _ => return Err(MigrateError::drift("inconsistent dirty columns in meta")),
         };
 
-        let rows = session
+        let rows = sess
             .fetch_all_async(
                 &format!(
                     "SELECT version, checksum, fingerprint FROM `{database}`.`{table}` \
@@ -2389,7 +2969,8 @@ async fn inspect_mysql_family_locked(
     }
     .await;
 
-    let release_res = session
+    let release_res = guard
+        .session_mut()
         .fetch_all_async(
             "SELECT RELEASE_LOCK(?) AS released",
             QueryOptions::new()
@@ -2397,7 +2978,19 @@ async fn inspect_mysql_family_locked(
                 .limit(RowLimit::new(1, 1024).expect("valid limit")),
         )
         .await;
-    drop(session);
+    let released_ok = match &release_res {
+        Ok(rows) => {
+            rows.first()
+                .and_then(|r| r.get_ordinal::<Option<i64>>(0).ok())
+                .flatten()
+                == Some(1)
+        }
+        Err(_) => false,
+    };
+    if released_ok {
+        guard.disarm();
+    }
+    drop(guard);
 
     let result = inspect_res?;
     if let Err(err) = release_res {
@@ -2406,6 +2999,12 @@ async fn inspect_mysql_family_locked(
             message: "failed to release MySQL/MariaDB migration lock",
             database_kind: Some(err.kind()),
         });
+    }
+    if !released_ok {
+        return Err(MigrateError::new(
+            MigrateErrorCode::Database,
+            "failed to release MySQL/MariaDB migration lock",
+        ));
     }
     Ok(result)
 }
@@ -2487,8 +3086,16 @@ async fn inspect_target_persisted(
             )
             .map_err(map_mysql_err)?;
             let lock_name = backend.lock_name();
+            let session = pool
+                .acquire_mysql_session()
+                .await
+                .map_err(|e| MigrateError {
+                    code: MigrateErrorCode::Database,
+                    message: "failed to acquire MySQL session for ledger inspection",
+                    database_kind: Some(e.kind()),
+                })?;
             inspect_mysql_family_locked(
-                pool.as_ref(),
+                ConcreteMySqlSession::MySql(session),
                 &lock_name,
                 database,
                 &opts.table,
@@ -2511,8 +3118,16 @@ async fn inspect_target_persisted(
             )
             .map_err(map_mariadb_err)?;
             let lock_name = backend.lock_name();
+            let session = pool
+                .acquire_mariadb_session()
+                .await
+                .map_err(|e| MigrateError {
+                    code: MigrateErrorCode::Database,
+                    message: "failed to acquire MariaDB session for ledger inspection",
+                    database_kind: Some(e.kind()),
+                })?;
             inspect_mysql_family_locked(
-                pool.as_ref(),
+                ConcreteMySqlSession::MariaDb(session),
                 &lock_name,
                 database,
                 &opts.table,
@@ -2810,8 +3425,7 @@ pub async fn status(
     ensure_driver_available(driver)?;
     validate_target_mysql_db(&target)?;
 
-    let defs = resolve_source(source, &opts.bindings, opts.baseline_version, Some(driver))?;
-    let compiled = compile_migrations(defs, driver, &opts.bindings)?;
+    let compiled = resolve_and_compile(source, &opts.bindings, opts.baseline_version, driver)?;
 
     let (persisted_opt, dirty) = inspect_target_or_readonly(target, opts).await?;
 
@@ -2895,7 +3509,7 @@ pub async fn status(
         initialized,
         healthy,
         current_version,
-        binding_fingerprint: compiled.binding_fingerprint,
+        binding_fingerprint: compiled.binding_fingerprint.clone(),
         applied,
         pending,
         drift,
@@ -2922,13 +3536,12 @@ pub async fn plan(
     ensure_driver_available(driver)?;
     validate_target_mysql_db(&target)?;
 
-    let defs = resolve_source(
+    let compiled = resolve_and_compile(
         source,
         &opts.common.bindings,
         opts.common.baseline_version,
-        Some(driver),
+        driver,
     )?;
-    let compiled = compile_migrations(defs, driver, &opts.common.bindings)?;
 
     let (persisted_opt, dirty) = inspect_target_or_readonly(target, &opts.common).await?;
 
@@ -3025,6 +3638,67 @@ pub async fn plan(
     }
 }
 
+fn migration_summaries(
+    items: &[MigrationDef],
+    start: usize,
+    end: usize,
+) -> Result<Vec<MigrationSummary>, MigrateError> {
+    if start > end || end > items.len() {
+        return Err(MigrateError::drift(
+            "migration ledger changed concurrently during apply",
+        ));
+    }
+    Ok(items[start..end]
+        .iter()
+        .map(|d| MigrationSummary {
+            version: d.version,
+            name: d.name.clone(),
+            checksum: d.checksum.clone(),
+        })
+        .collect())
+}
+
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mariadb",
+    feature = "mssql"
+))]
+fn post_state_up_summary(
+    items: &[MigrationDef],
+    before_len: usize,
+    applied_count_i64: i64,
+    head: Option<(i64, &str)>,
+) -> Result<(Vec<MigrationSummary>, Option<u64>, usize), MigrateError> {
+    let after_len = usize::try_from(applied_count_i64)
+        .map_err(|_| MigrateError::drift("invalid applied_count returned by backend"))?;
+    let newly_applied = migration_summaries(items, before_len, after_len)?;
+    let current_version = head
+        .map(|(v, _)| u64::try_from(v))
+        .transpose()
+        .map_err(|_| MigrateError::drift("invalid head version returned by backend"))?;
+    Ok((newly_applied, current_version, after_len))
+}
+
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mariadb",
+    feature = "mssql"
+))]
+fn post_state_down_summary(
+    applied_count_i64: i64,
+    head: Option<(i64, &str)>,
+) -> Result<(Option<u64>, usize), MigrateError> {
+    let after_len = usize::try_from(applied_count_i64)
+        .map_err(|_| MigrateError::drift("invalid applied_count returned by backend"))?;
+    let current_version = head
+        .map(|(v, _)| u64::try_from(v))
+        .transpose()
+        .map_err(|_| MigrateError::drift("invalid head version returned by backend"))?;
+    Ok((current_version, after_len))
+}
+
 /// Applies pending `up` migrations (all, `--step <n>`, or `--to <version>`).
 ///
 /// Validates the full local migration set against persisted history first
@@ -3045,17 +3719,73 @@ pub async fn up(
     validate_target_mysql_db(&target)?;
     validate_managed_objects_for_driver(driver, &opts.common)?;
 
-    let defs = resolve_source(
+    let compiled = resolve_and_compile(
         source,
         &opts.common.bindings,
         opts.common.baseline_version,
-        Some(driver),
+        driver,
     )?;
-    let compiled = compile_migrations(defs, driver, &opts.common.bindings)?;
+    let is_unbounded = opts.step.is_none() && opts.to.is_none();
 
     let owned = OwnedTarget::resolve(target).await?;
     let res = async {
         let db = owned.db();
+
+        // For unbounded Postgres `up`, skip unlocked `inspect_target_persisted` entirely:
+        // `VerifyingPostgresPool` observes `before_len` inside the locked transaction,
+        // and `PostgresBackend::up` validates & applies all pending migrations atomically.
+        #[cfg(feature = "postgres")]
+        if is_unbounded && let BackendHandle::Postgres(pool) = db.backend_handle() {
+            let schema = opts
+                .common
+                .schema
+                .as_deref()
+                .unwrap_or(DEFAULT_POSTGRES_SCHEMA);
+            let objects = parse_schema_qualified_objects(&opts.common.managed_objects, schema)?;
+            let backend = neotales_migration_postgres::PostgresBackend::new(
+                schema,
+                &opts.common.table,
+                Duration::from_millis(opts.common.lock_timeout_ms),
+            )
+            .map_err(map_postgres_err)?;
+            let drift_detected = Arc::new(AtomicBool::new(false));
+            let observed_before_count = Arc::new(AtomicUsize::new(0));
+            let verifying = VerifyingPostgresPool {
+                inner: pool.as_ref(),
+                schema,
+                table: &opts.common.table,
+                module: &opts.common.module,
+                expected: None,
+                verify_expected: false,
+                drift_detected: Arc::clone(&drift_detected),
+                observed_before_count: Arc::clone(&observed_before_count),
+            };
+            let post_state = backend
+                .up(
+                    &verifying,
+                    &opts.common.module,
+                    &compiled.migrations,
+                    &compiled.binding_fingerprint,
+                    &objects,
+                )
+                .await
+                .map_err(map_postgres_err)?;
+            let before_len = observed_before_count.load(Ordering::Acquire);
+            let (newly_applied, current_version, applied_count) = post_state_up_summary(
+                &compiled.items,
+                before_len,
+                post_state.applied_count(),
+                post_state.head(),
+            )?;
+            return Ok(MigrationApplyResult {
+                driver,
+                direction: PlanDirection::Up,
+                applied: newly_applied,
+                current_version,
+                applied_count,
+            });
+        }
+
         let (persisted_opt, dirty) = inspect_target_persisted(db, &opts.common).await?;
 
         if dirty.is_some() {
@@ -3077,17 +3807,24 @@ pub async fn up(
             )),
             allow(unused_variables)
         )]
-        let prefix_migrations =
-            Migrations::new(compiled.native[..target_len].to_vec()).map_err(MigrateError::from)?;
-
-        let newly_applied: Vec<MigrationSummary> = compiled.items[applied_len..target_len]
-            .iter()
-            .map(|d| MigrationSummary {
-                version: d.version,
-                name: d.name.clone(),
-                checksum: d.checksum.clone(),
-            })
-            .collect();
+        let prefix_migrations;
+        #[cfg_attr(
+            not(any(
+                feature = "sqlite",
+                feature = "postgres",
+                feature = "mysql",
+                feature = "mariadb",
+                feature = "mssql"
+            )),
+            allow(unused_variables)
+        )]
+        let target_migrations: &Migrations = if is_unbounded {
+            &compiled.migrations
+        } else {
+            prefix_migrations = Migrations::new(compiled.native[..target_len].to_vec())
+                .map_err(MigrateError::from)?;
+            &prefix_migrations
+        };
 
         // Always invoke the backend even when `newly_applied` is empty so uninitialized
         // databases still perform registration / untracked-object / ledger validation
@@ -3099,17 +3836,24 @@ pub async fn up(
             feature = "mariadb",
             feature = "mssql"
         ))]
-        match db.backend_handle() {
+        let (newly_applied, current_version, applied_count) = match db.backend_handle() {
             #[cfg(feature = "sqlite")]
             BackendHandle::Sqlite(pool) => {
                 sqlite_up_verified(
                     pool.as_ref(),
                     &opts.common,
                     persisted_opt.as_ref(),
-                    &prefix_migrations,
+                    target_migrations,
                     &compiled.binding_fingerprint,
                 )
                 .await?;
+                let newly_applied = migration_summaries(&compiled.items, applied_len, target_len)?;
+                let current_version = if target_len == 0 {
+                    None
+                } else {
+                    Some(compiled.items[target_len - 1].version)
+                };
+                (newly_applied, current_version, target_len)
             }
             #[cfg(feature = "sqlite")]
             BackendHandle::SqliteMem(pool) => {
@@ -3117,10 +3861,17 @@ pub async fn up(
                     pool,
                     &opts.common,
                     persisted_opt.as_ref(),
-                    &prefix_migrations,
+                    target_migrations,
                     &compiled.binding_fingerprint,
                 )
                 .await?;
+                let newly_applied = migration_summaries(&compiled.items, applied_len, target_len)?;
+                let current_version = if target_len == 0 {
+                    None
+                } else {
+                    Some(compiled.items[target_len - 1].version)
+                };
+                (newly_applied, current_version, target_len)
             }
             #[cfg(feature = "postgres")]
             BackendHandle::Postgres(pool) => {
@@ -3136,17 +3887,46 @@ pub async fn up(
                     Duration::from_millis(opts.common.lock_timeout_ms),
                 )
                 .map_err(map_postgres_err)?;
-                backend
+                let drift_detected = Arc::new(AtomicBool::new(false));
+                let observed_before_count = Arc::new(AtomicUsize::new(0));
+                let verifying = VerifyingPostgresPool {
+                    inner: pool.as_ref(),
+                    schema,
+                    table: &opts.common.table,
+                    module: &opts.common.module,
+                    expected: persisted_opt.as_ref(),
+                    verify_expected: true,
+                    drift_detected: Arc::clone(&drift_detected),
+                    observed_before_count,
+                };
+                let post_res = backend
                     .up(
-                        pool.as_ref(),
+                        &verifying,
                         &opts.common.module,
-                        &prefix_migrations,
+                        target_migrations,
                         &compiled.binding_fingerprint,
                         &objects,
                     )
-                    .await
-                    .map_err(map_postgres_err)?;
+                    .await;
+                if drift_detected.load(Ordering::Acquire) {
+                    return Err(MigrateError::drift(
+                        "PostgreSQL migration ledger changed concurrently before lock acquisition",
+                    ));
+                }
+                let post_state = post_res.map_err(map_postgres_err)?;
+                post_state_up_summary(
+                    &compiled.items,
+                    applied_len,
+                    post_state.applied_count(),
+                    post_state.head(),
+                )?
             }
+            // Note: `neotales-migration-{mysql,mariadb,mssql}` 0.0.0-alpha.1 take concrete
+            // pool providers (`&MySqlPoolProvider`, `&MariaDbPoolProvider`, `&MssqlPoolProvider`)
+            // rather than `&dyn Pool`, so we cannot hook inside their lock acquisition;
+            // unbounded `up` delegates full `&compiled.migrations` validation/execution directly
+            // to the backend lock, bounded `up` caps the max target via `target_migrations`,
+            // and results are derived from the backend's returned post-lock `ModuleState`.
             #[cfg(feature = "mysql")]
             BackendHandle::MySql(pool) => {
                 let database = db
@@ -3161,16 +3941,22 @@ pub async fn up(
                     Duration::from_secs(secs),
                 )
                 .map_err(map_mysql_err)?;
-                backend
+                let post_state = backend
                     .up(
                         pool.as_ref(),
                         &opts.common.module,
-                        &prefix_migrations,
+                        target_migrations,
                         &compiled.binding_fingerprint,
                         &objects,
                     )
                     .await
                     .map_err(map_mysql_err)?;
+                post_state_up_summary(
+                    &compiled.items,
+                    applied_len,
+                    post_state.applied_count(),
+                    post_state.head(),
+                )?
             }
             #[cfg(feature = "mariadb")]
             BackendHandle::MariaDb(pool) => {
@@ -3186,16 +3972,22 @@ pub async fn up(
                     Duration::from_secs(secs),
                 )
                 .map_err(map_mariadb_err)?;
-                backend
+                let post_state = backend
                     .up(
                         pool.as_ref(),
                         &opts.common.module,
-                        &prefix_migrations,
+                        target_migrations,
                         &compiled.binding_fingerprint,
                         &objects,
                     )
                     .await
                     .map_err(map_mariadb_err)?;
+                post_state_up_summary(
+                    &compiled.items,
+                    applied_len,
+                    post_state.applied_count(),
+                    post_state.head(),
+                )?
             }
             #[cfg(feature = "mssql")]
             BackendHandle::Mssql(pool) => {
@@ -3211,23 +4003,40 @@ pub async fn up(
                     Duration::from_millis(opts.common.lock_timeout_ms),
                 )
                 .map_err(map_mssql_err)?;
-                backend
+                let post_state = backend
                     .up(
                         pool.as_ref(),
                         &opts.common.module,
-                        &prefix_migrations,
+                        target_migrations,
                         &compiled.binding_fingerprint,
                         &objects,
                     )
                     .await
                     .map_err(map_mssql_err)?;
+                post_state_up_summary(
+                    &compiled.items,
+                    applied_len,
+                    post_state.applied_count(),
+                    post_state.head(),
+                )?
             }
-        }
+        };
 
-        let current_version = if target_len == 0 {
-            None
-        } else {
-            Some(compiled.items[target_len - 1].version)
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        let (newly_applied, current_version, applied_count) = {
+            let newly_applied = migration_summaries(&compiled.items, applied_len, target_len)?;
+            let current_version = if target_len == 0 {
+                None
+            } else {
+                Some(compiled.items[target_len - 1].version)
+            };
+            (newly_applied, current_version, target_len)
         };
 
         Ok(MigrationApplyResult {
@@ -3235,7 +4044,7 @@ pub async fn up(
             direction: PlanDirection::Up,
             applied: newly_applied,
             current_version,
-            applied_count: target_len,
+            applied_count,
         })
     }
     .await;
@@ -3260,13 +4069,12 @@ pub async fn down(
     validate_target_mysql_db(&target)?;
     validate_managed_objects_for_driver(driver, &opts.common)?;
 
-    let defs = resolve_source(
+    let compiled = resolve_and_compile(
         source,
         &opts.common.bindings,
         opts.common.baseline_version,
-        Some(driver),
+        driver,
     )?;
-    let compiled = compile_migrations(defs, driver, &opts.common.bindings)?;
 
     let owned = OwnedTarget::resolve(target).await?;
     let res = async {
@@ -3286,7 +4094,7 @@ pub async fn down(
             .map(|h| h.applied.as_slice())
             .unwrap_or(&[]);
         let remaining_count = prior_applied.len().saturating_sub(count);
-        let current_version = if remaining_count == 0 {
+        let default_current_version = if remaining_count == 0 {
             None
         } else {
             Some(prior_applied[remaining_count - 1].version)
@@ -3325,7 +4133,7 @@ pub async fn down(
             feature = "mariadb",
             feature = "mssql"
         ))]
-        match db.backend_handle() {
+        let (current_version, applied_count) = match db.backend_handle() {
             #[cfg(feature = "sqlite")]
             BackendHandle::Sqlite(pool) => {
                 sqlite_down_verified(
@@ -3337,6 +4145,7 @@ pub async fn down(
                     count,
                 )
                 .await?;
+                (default_current_version, remaining_count)
             }
             #[cfg(feature = "sqlite")]
             BackendHandle::SqliteMem(pool) => {
@@ -3349,6 +4158,7 @@ pub async fn down(
                     count,
                 )
                 .await?;
+                (default_current_version, remaining_count)
             }
             #[cfg(feature = "postgres")]
             BackendHandle::Postgres(pool) => {
@@ -3364,18 +4174,41 @@ pub async fn down(
                     Duration::from_millis(opts.common.lock_timeout_ms),
                 )
                 .map_err(map_postgres_err)?;
-                backend
+                let drift_detected = Arc::new(AtomicBool::new(false));
+                let observed_before_count = Arc::new(AtomicUsize::new(0));
+                let verifying = VerifyingPostgresPool {
+                    inner: pool.as_ref(),
+                    schema,
+                    table: &opts.common.table,
+                    module: &opts.common.module,
+                    expected: persisted_opt.as_ref(),
+                    verify_expected: true,
+                    drift_detected: Arc::clone(&drift_detected),
+                    observed_before_count,
+                };
+                let post_res = backend
                     .down(
-                        pool.as_ref(),
+                        &verifying,
                         &opts.common.module,
                         &bounded_migrations,
                         &compiled.binding_fingerprint,
                         count,
                         &objects,
                     )
-                    .await
-                    .map_err(map_postgres_err)?;
+                    .await;
+                if drift_detected.load(Ordering::Acquire) {
+                    return Err(MigrateError::drift(
+                        "PostgreSQL migration ledger changed concurrently before lock acquisition",
+                    ));
+                }
+                let post_state = post_res.map_err(map_postgres_err)?;
+                post_state_down_summary(post_state.applied_count(), post_state.head())?
             }
+            // Note: `neotales-migration-{mysql,mariadb}` 0.0.0-alpha.1 take concrete
+            // `&MySqlPoolProvider` / `&MariaDbPoolProvider` and do not expose `&dyn Pool`
+            // or a locked `down_to` method. For `--to` with `count > 1`, revert one step
+            // at a time with locked re-inspection before each subsequent step so concurrent
+            // writers cannot cause multi-step over-rollback past `--to`.
             #[cfg(feature = "mysql")]
             BackendHandle::MySql(pool) => {
                 let database = db
@@ -3390,17 +4223,74 @@ pub async fn down(
                     Duration::from_secs(secs),
                 )
                 .map_err(map_mysql_err)?;
-                backend
-                    .down(
-                        pool.as_ref(),
-                        &opts.common.module,
-                        &bounded_migrations,
-                        &compiled.binding_fingerprint,
-                        count,
-                        &objects,
-                    )
-                    .await
-                    .map_err(map_mysql_err)?;
+                let post_state = if opts.to.is_some() && count > 1 {
+                    let lock_name = backend.lock_name();
+                    let mut last_state = None;
+                    for step_idx in 0..count {
+                        let cur_len = prior_applied.len() - step_idx;
+                        if step_idx > 0 {
+                            let session =
+                                pool.acquire_mysql_session().await.map_err(|e| MigrateError {
+                                    code: MigrateErrorCode::Database,
+                                    message: "failed to acquire MySQL session for ledger inspection",
+                                    database_kind: Some(e.kind()),
+                                })?;
+                            let (cur_hist, cur_dirty) = inspect_mysql_family_locked(
+                                ConcreteMySqlSession::MySql(session),
+                                &lock_name,
+                                database,
+                                &opts.common.table,
+                                &opts.common.module,
+                                secs,
+                            )
+                            .await?;
+                            if cur_dirty.is_some() {
+                                return Err(MigrateError::dirty(
+                                    "migration ledger became dirty during down",
+                                ));
+                            }
+                            let Some(cur_hist) = cur_hist else {
+                                return Err(MigrateError::drift(
+                                    "MySQL migration ledger changed concurrently during down",
+                                ));
+                            };
+                            if cur_hist.applied != prior_applied[..cur_len] {
+                                return Err(MigrateError::drift(
+                                    "MySQL migration ledger changed concurrently during down",
+                                ));
+                            }
+                        }
+                        let step_bounded = Migrations::new(compiled.native[..cur_len].to_vec())
+                            .map_err(MigrateError::from)?;
+                        last_state = Some(
+                            backend
+                                .down(
+                                    pool.as_ref(),
+                                    &opts.common.module,
+                                    &step_bounded,
+                                    &compiled.binding_fingerprint,
+                                    1,
+                                    &objects,
+                                )
+                                .await
+                                .map_err(map_mysql_err)?,
+                        );
+                    }
+                    last_state.expect("count > 1 executes at least one step")
+                } else {
+                    backend
+                        .down(
+                            pool.as_ref(),
+                            &opts.common.module,
+                            &bounded_migrations,
+                            &compiled.binding_fingerprint,
+                            count,
+                            &objects,
+                        )
+                        .await
+                        .map_err(map_mysql_err)?
+                };
+                post_state_down_summary(post_state.applied_count(), post_state.head())?
             }
             #[cfg(feature = "mariadb")]
             BackendHandle::MariaDb(pool) => {
@@ -3416,18 +4306,80 @@ pub async fn down(
                     Duration::from_secs(secs),
                 )
                 .map_err(map_mariadb_err)?;
-                backend
-                    .down(
-                        pool.as_ref(),
-                        &opts.common.module,
-                        &bounded_migrations,
-                        &compiled.binding_fingerprint,
-                        count,
-                        &objects,
-                    )
-                    .await
-                    .map_err(map_mariadb_err)?;
+                let post_state = if opts.to.is_some() && count > 1 {
+                    let lock_name = backend.lock_name();
+                    let mut last_state = None;
+                    for step_idx in 0..count {
+                        let cur_len = prior_applied.len() - step_idx;
+                        if step_idx > 0 {
+                            let session =
+                                pool.acquire_mariadb_session().await.map_err(|e| MigrateError {
+                                    code: MigrateErrorCode::Database,
+                                    message:
+                                        "failed to acquire MariaDB session for ledger inspection",
+                                    database_kind: Some(e.kind()),
+                                })?;
+                            let (cur_hist, cur_dirty) = inspect_mysql_family_locked(
+                                ConcreteMySqlSession::MariaDb(session),
+                                &lock_name,
+                                database,
+                                &opts.common.table,
+                                &opts.common.module,
+                                secs,
+                            )
+                            .await?;
+                            if cur_dirty.is_some() {
+                                return Err(MigrateError::dirty(
+                                    "migration ledger became dirty during down",
+                                ));
+                            }
+                            let Some(cur_hist) = cur_hist else {
+                                return Err(MigrateError::drift(
+                                    "MariaDB migration ledger changed concurrently during down",
+                                ));
+                            };
+                            if cur_hist.applied != prior_applied[..cur_len] {
+                                return Err(MigrateError::drift(
+                                    "MariaDB migration ledger changed concurrently during down",
+                                ));
+                            }
+                        }
+                        let step_bounded = Migrations::new(compiled.native[..cur_len].to_vec())
+                            .map_err(MigrateError::from)?;
+                        last_state = Some(
+                            backend
+                                .down(
+                                    pool.as_ref(),
+                                    &opts.common.module,
+                                    &step_bounded,
+                                    &compiled.binding_fingerprint,
+                                    1,
+                                    &objects,
+                                )
+                                .await
+                                .map_err(map_mariadb_err)?,
+                        );
+                    }
+                    last_state.expect("count > 1 executes at least one step")
+                } else {
+                    backend
+                        .down(
+                            pool.as_ref(),
+                            &opts.common.module,
+                            &bounded_migrations,
+                            &compiled.binding_fingerprint,
+                            count,
+                            &objects,
+                        )
+                        .await
+                        .map_err(map_mariadb_err)?
+                };
+                post_state_down_summary(post_state.applied_count(), post_state.head())?
             }
+            // Note: `neotales-migration-mssql` 0.0.0-alpha.1 takes `&MssqlPoolProvider`
+            // (owning `sp_getapplock` internally without `&dyn Pool` or `down_to`),
+            // so `down` executes atomically in a single transaction and reports
+            // the returned post-lock `ModuleState`.
             #[cfg(feature = "mssql")]
             BackendHandle::Mssql(pool) => {
                 let schema = opts
@@ -3442,7 +4394,7 @@ pub async fn down(
                     Duration::from_millis(opts.common.lock_timeout_ms),
                 )
                 .map_err(map_mssql_err)?;
-                backend
+                let post_state = backend
                     .down(
                         pool.as_ref(),
                         &opts.common.module,
@@ -3453,15 +4405,25 @@ pub async fn down(
                     )
                     .await
                     .map_err(map_mssql_err)?;
+                post_state_down_summary(post_state.applied_count(), post_state.head())?
             }
-        }
+        };
+
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        let (current_version, applied_count) = (default_current_version, remaining_count);
 
         Ok(MigrationApplyResult {
             driver,
             direction: PlanDirection::Down,
             applied: reverted,
             current_version,
-            applied_count: remaining_count,
+            applied_count,
         })
     }
     .await;
@@ -3480,19 +4442,36 @@ pub async fn verify(
 ) -> Result<MigrationVerifyResult, MigrateError> {
     validate_common_options(opts)?;
     let Some(tgt) = target else {
-        let defs = resolve_source(source, &opts.bindings, opts.baseline_version, None)?;
-        let driver = defs
-            .iter()
-            .find_map(|d| d.bound_driver)
-            .unwrap_or(Driver::Sqlite);
-        let compiled = compile_migrations(defs, driver, &opts.bindings)?;
+        let compiled = match source {
+            MigrationSource::Prepared(prepared) => {
+                let dialect = to_migration_dialect(prepared.driver);
+                let binding_ids = validate_binding_map(&opts.bindings)?;
+                let expected_fp = compute_binding_fingerprint(&binding_ids, dialect)?;
+                if prepared.baseline_version != opts.baseline_version
+                    || prepared.compiled.binding_fingerprint != expected_fp
+                {
+                    return Err(MigrateError::config(
+                        "prepared migrations do not match target options",
+                    ));
+                }
+                Arc::clone(&prepared.compiled)
+            }
+            other => {
+                let defs = resolve_source(other, &opts.bindings, opts.baseline_version, None)?;
+                let driver = defs
+                    .iter()
+                    .find_map(|d| d.bound_driver)
+                    .unwrap_or(Driver::Sqlite);
+                Arc::new(compile_migrations(defs, driver, &opts.bindings)?)
+            }
+        };
         return Ok(MigrationVerifyResult {
             valid: true,
             driver: None,
             local_count: compiled.items.len(),
             applied_count: 0,
             pending_count: compiled.items.len(),
-            binding_fingerprint: compiled.binding_fingerprint,
+            binding_fingerprint: compiled.binding_fingerprint.clone(),
         });
     };
 
@@ -3500,8 +4479,7 @@ pub async fn verify(
     ensure_driver_available(driver)?;
     validate_target_mysql_db(&tgt)?;
 
-    let defs = resolve_source(source, &opts.bindings, opts.baseline_version, Some(driver))?;
-    let compiled = compile_migrations(defs, driver, &opts.bindings)?;
+    let compiled = resolve_and_compile(source, &opts.bindings, opts.baseline_version, driver)?;
 
     let (persisted_opt, dirty) = inspect_target_or_readonly(tgt, opts).await?;
 
@@ -3531,7 +4509,7 @@ pub async fn verify(
         local_count: compiled.items.len(),
         applied_count,
         pending_count: compiled.items.len().saturating_sub(applied_count),
-        binding_fingerprint: compiled.binding_fingerprint,
+        binding_fingerprint: compiled.binding_fingerprint.clone(),
     })
 }
 
@@ -3556,8 +4534,7 @@ pub async fn reconcile(
     }
     validate_target_mysql_db(&target)?;
 
-    let defs = resolve_source(source, &opts.bindings, opts.baseline_version, Some(driver))?;
-    let compiled = compile_migrations(defs, driver, &opts.bindings)?;
+    let compiled = resolve_and_compile(source, &opts.bindings, opts.baseline_version, driver)?;
 
     let owned = OwnedTarget::resolve(target).await?;
     let res = async {
@@ -3731,50 +4708,53 @@ pub async fn flatten(
     }
     validate_managed_objects_for_driver(driver, &opts.common)?;
 
-    let baseline_def = match opts.baseline {
-        FlattenBaseline::File(path) => load_single_baseline_file(path)?,
-        FlattenBaseline::Loaded(def) => {
-            let mut d = def.clone();
-            d.baseline = true;
-            d.down_sql = None;
-            d
+    let baseline_mig = compile_flatten_baseline(opts.baseline, &opts.common.bindings, driver)?;
+    let baseline_ver = baseline_mig.version();
+
+    let (legacy_native, binding_fingerprint) = match opts.legacy {
+        MigrationSource::Prepared(prep) => {
+            let compiled_legacy = resolve_and_compile(
+                MigrationSource::Prepared(prep),
+                &opts.common.bindings,
+                None,
+                driver,
+            )?;
+            let max_ver = opts
+                .legacy_max_version
+                .unwrap_or(baseline_ver.saturating_sub(1));
+            let legacy_native: Vec<Migration> = if opts.legacy_max_version.is_some() {
+                compiled_legacy
+                    .native
+                    .iter()
+                    .filter(|m| m.version() <= max_ver)
+                    .cloned()
+                    .collect()
+            } else {
+                compiled_legacy
+                    .native
+                    .iter()
+                    .filter(|m| m.version() < baseline_ver)
+                    .cloned()
+                    .collect()
+            };
+            (legacy_native, compiled_legacy.binding_fingerprint.clone())
+        }
+        other => {
+            let mut legacy_defs = resolve_source(other, &opts.common.bindings, None, Some(driver))?;
+            if let Some(max_ver) = opts.legacy_max_version {
+                legacy_defs.retain(|d| d.version <= max_ver);
+            } else {
+                legacy_defs.retain(|d| d.version < baseline_ver);
+            }
+            for d in &mut legacy_defs {
+                d.baseline = false;
+            }
+            let compiled_legacy = compile_migrations(legacy_defs, driver, &opts.common.bindings)?;
+            (compiled_legacy.native, compiled_legacy.binding_fingerprint)
         }
     };
 
-    let mut legacy_defs = resolve_source(opts.legacy, &opts.common.bindings, None, Some(driver))?;
-    if let Some(max_ver) = opts.legacy_max_version {
-        legacy_defs.retain(|d| d.version <= max_ver);
-    } else {
-        legacy_defs.retain(|d| d.version < baseline_def.version);
-    }
-    for d in &mut legacy_defs {
-        d.baseline = false;
-    }
-
-    let compiled_legacy = compile_migrations(legacy_defs, driver, &opts.common.bindings)?;
-
-    let dialect = to_migration_dialect(driver);
-    let binding_ids = validate_binding_map(&opts.common.bindings)?;
-    let bound_baseline_up = match baseline_def.bound_driver {
-        Some(d) if d == driver => baseline_def.up_sql.clone(),
-        Some(_) => {
-            return Err(MigrateError::config(
-                "baseline migration bindings were compiled for a different dialect",
-            ));
-        }
-        None => apply_bindings_to_sql(&baseline_def.up_sql, &binding_ids, dialect)?,
-    };
-    let baseline_mig = Migration::new(
-        baseline_def.version,
-        baseline_def.name.clone(),
-        bound_baseline_up,
-        None,
-    )
-    .map_err(MigrateError::from)?
-    .into_baseline();
-
-    let manifest =
-        FlattenManifest::new(compiled_legacy.native, baseline_mig).map_err(MigrateError::from)?;
+    let manifest = FlattenManifest::new(legacy_native, baseline_mig).map_err(MigrateError::from)?;
 
     let owned = OwnedTarget::resolve(target).await?;
     let res = async {
@@ -3795,7 +4775,7 @@ pub async fn flatten(
                         pool.as_ref(),
                         &opts.common.module,
                         &manifest,
-                        compiled_legacy.binding_fingerprint,
+                        binding_fingerprint,
                         &objects,
                     )
                     .await
@@ -3815,7 +4795,7 @@ pub async fn flatten(
                         pool,
                         &opts.common.module,
                         &manifest,
-                        compiled_legacy.binding_fingerprint,
+                        binding_fingerprint,
                         &objects,
                     )
                     .await
@@ -3841,7 +4821,7 @@ pub async fn flatten(
                         pool.as_ref(),
                         &opts.common.module,
                         &manifest,
-                        &compiled_legacy.binding_fingerprint,
+                        &binding_fingerprint,
                         &objects,
                     )
                     .await
@@ -3856,7 +4836,7 @@ pub async fn flatten(
 
         #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
         {
-            let _ = (db, manifest);
+            let _ = (db, manifest, binding_fingerprint);
             Err(MigrateError::driver_unavailable())
         }
     }

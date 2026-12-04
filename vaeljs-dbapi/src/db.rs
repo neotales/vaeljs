@@ -225,78 +225,121 @@ impl ClampedSqlDialect {
     feature = "mariadb",
     feature = "mssql"
 ))]
-fn top_level_paren_depth(sql: &str, mssql_brackets: bool) -> i32 {
+fn skip_quoted_delim(bytes: &[u8], start: usize, delim: u8, backslash_escape: bool) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if backslash_escape && bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == delim {
+            if bytes.get(i + 1) == Some(&delim) {
+                i += 2;
+                continue;
+            }
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mariadb",
+    feature = "mssql"
+))]
+fn skip_non_code_token(bytes: &[u8], i: usize, dialect: ProviderDialect) -> Option<usize> {
+    match bytes[i] {
+        b'\'' => {
+            let e_prefix = dialect == ProviderDialect::Postgres
+                && i > 0
+                && matches!(bytes[i - 1], b'E' | b'e')
+                && (i < 2 || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'));
+            Some(skip_quoted_delim(bytes, i, b'\'', e_prefix))
+        }
+        b'"' => Some(skip_quoted_delim(bytes, i, b'"', false)),
+        b'`' => Some(skip_quoted_delim(bytes, i, b'`', false)),
+        b'[' if matches!(dialect, ProviderDialect::Mssql | ProviderDialect::Sqlite) => {
+            let mut j = i + 1;
+            while j < bytes.len() {
+                if bytes[j] == b']' {
+                    if dialect == ProviderDialect::Mssql && bytes.get(j + 1) == Some(&b']') {
+                        j += 2;
+                        continue;
+                    }
+                    return Some(j + 1);
+                }
+                j += 1;
+            }
+            Some(bytes.len())
+        }
+        b'-' if bytes.get(i + 1) == Some(&b'-')
+            && (!matches!(dialect, ProviderDialect::MySql | ProviderDialect::MariaDb)
+                || bytes.get(i + 2).is_none_or(|b| *b <= b' ')) =>
+        {
+            let mut j = i + 2;
+            let stop_cr = matches!(dialect, ProviderDialect::Postgres | ProviderDialect::Mssql);
+            while j < bytes.len() && bytes[j] != b'\n' && !(stop_cr && bytes[j] == b'\r') {
+                j += 1;
+            }
+            Some(j)
+        }
+        b'#' if matches!(dialect, ProviderDialect::MySql | ProviderDialect::MariaDb) => {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                j += 1;
+            }
+            Some(j)
+        }
+        b'/' if bytes.get(i + 1) == Some(&b'*') => {
+            let nested = matches!(dialect, ProviderDialect::Postgres | ProviderDialect::Mssql);
+            let mut depth = 1usize;
+            let mut j = i + 2;
+            while j < bytes.len() {
+                if bytes[j] == b'*' && bytes.get(j + 1) == Some(&b'/') {
+                    depth -= 1;
+                    j += 2;
+                    if depth == 0 {
+                        return Some(j);
+                    }
+                } else if nested && bytes[j] == b'/' && bytes.get(j + 1) == Some(&b'*') {
+                    depth += 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            Some(bytes.len())
+        }
+        _ => None,
+    }
+}
+
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mariadb",
+    feature = "mssql"
+))]
+fn top_level_paren_depth(sql: &str, dialect: ProviderDialect) -> i32 {
     let bytes = sql.as_bytes();
     let mut i = 0;
     let mut depth = 0i32;
     while i < bytes.len() {
-        match bytes[i] {
-            b'\'' => {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\'' {
-                        if bytes.get(i + 1) == Some(&b'\'') {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            b'"' => {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'"' {
-                        if bytes.get(i + 1) == Some(&b'"') {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            b'`' => {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'`' {
-                        if bytes.get(i + 1) == Some(&b'`') {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            b'[' if mssql_brackets => {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b']' {
-                        if bytes.get(i + 1) == Some(&b']') {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            b'(' => {
-                depth += 1;
-                i += 1;
-            }
-            b')' => {
-                depth -= 1;
-                i += 1;
-            }
-            _ => i += 1,
+        if let Some(next) = skip_non_code_token(bytes, i, dialect) {
+            i = next;
+            continue;
         }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
     }
     depth
 }
@@ -308,69 +351,17 @@ fn top_level_paren_depth(sql: &str, mssql_brackets: bool) -> i32 {
     feature = "mariadb",
     feature = "mssql"
 ))]
-fn find_top_level_select_insertion(sql: &str, mssql_brackets: bool) -> Option<usize> {
+fn find_top_level_select_insertion(sql: &str, dialect: ProviderDialect) -> Option<usize> {
     let bytes = sql.as_bytes();
     let mut i = 0;
     let mut depth = 0i32;
     let mut last_top_select_end = None;
     while i < bytes.len() {
+        if let Some(next) = skip_non_code_token(bytes, i, dialect) {
+            i = next;
+            continue;
+        }
         match bytes[i] {
-            b'\'' => {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\'' {
-                        if bytes.get(i + 1) == Some(&b'\'') {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            b'"' => {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'"' {
-                        if bytes.get(i + 1) == Some(&b'"') {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            b'`' => {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'`' {
-                        if bytes.get(i + 1) == Some(&b'`') {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            b'[' if mssql_brackets => {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b']' {
-                        if bytes.get(i + 1) == Some(&b']') {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
             b'(' => {
                 depth += 1;
                 i += 1;
@@ -488,7 +479,7 @@ impl neotales_dbapi::query::SqlDialect for ClampedSqlDialect {
         self.inner
             .write_limit_offset(out, limit, offset, has_order_by)?;
         let end = out.len();
-        if top_level_paren_depth(out, self.inner.uses_select_top()) == 0 {
+        if top_level_paren_depth(out, self.inner.dialect()) == 0 {
             let mut slot = self
                 .last_top_level
                 .lock()
@@ -560,7 +551,7 @@ fn build_ast_clamped_fetch_options(
                     sql.replace_range(start..end, &replacement);
                 }
             } else if orig_limit != Some(target_limit)
-                && let Some(pos) = find_top_level_select_insertion(&sql, true)
+                && let Some(pos) = find_top_level_select_insertion(&sql, provider_dialect)
             {
                 if let Some(orig) = orig_limit {
                     let existing_top = format!("TOP ({orig}) ");
@@ -2638,4 +2629,95 @@ impl fmt::Debug for Transaction<'_> {
 #[allow(dead_code)]
 const fn _assert_provider_dialect_mapping(driver: Driver) -> ProviderDialect {
     provider_dialect_for(driver)
+}
+
+#[cfg(all(
+    test,
+    any(
+        feature = "sqlite",
+        feature = "postgres",
+        feature = "mysql",
+        feature = "mariadb",
+        feature = "mssql"
+    )
+))]
+mod tests {
+    use super::*;
+    use neotales_dbapi::query::{Expr, Select};
+
+    #[test]
+    fn clamped_sql_scanner_ignores_parens_inside_comments() {
+        for dialect in [
+            ProviderDialect::Sqlite,
+            ProviderDialect::Postgres,
+            ProviderDialect::MySql,
+            ProviderDialect::MariaDb,
+            ProviderDialect::Mssql,
+        ] {
+            assert_eq!(
+                top_level_paren_depth("SELECT * FROM t /* (comment) */", dialect),
+                0
+            );
+            assert_eq!(
+                top_level_paren_depth("-- (comment)\nSELECT * FROM t", dialect),
+                0
+            );
+            assert!(
+                find_top_level_select_insertion("/* SELECT ( */ SELECT a FROM t", dialect)
+                    .is_some()
+            );
+            assert!(
+                find_top_level_select_insertion("-- SELECT (\nSELECT a FROM t", dialect).is_some()
+            );
+        }
+        assert_eq!(
+            top_level_paren_depth("-- (comment)\rSELECT * FROM t", ProviderDialect::Postgres),
+            0
+        );
+        assert_eq!(
+            top_level_paren_depth("-- (comment)\rSELECT * FROM t", ProviderDialect::Mssql),
+            0
+        );
+        assert_eq!(
+            top_level_paren_depth("# (comment)\nSELECT * FROM t", ProviderDialect::MySql),
+            0
+        );
+        assert_eq!(
+            top_level_paren_depth("# (comment)\nSELECT * FROM t", ProviderDialect::MariaDb),
+            0
+        );
+        assert_eq!(
+            top_level_paren_depth("SELECT /* /* ( */ */ 1", ProviderDialect::Postgres),
+            0
+        );
+
+        let q = Select::new()
+            .from("t")
+            .select(Expr::raw("1 -- (\n", vec![]));
+        let (sql, _) = build_ast_clamped_fetch_options(
+            ProviderDialect::Sqlite,
+            &q,
+            RowLimit::new(1, 1024).unwrap(),
+            None,
+            1,
+        )
+        .unwrap();
+        assert!(
+            sql.ends_with("LIMIT 1"),
+            "expected LIMIT 1 clamp, got: {sql}"
+        );
+
+        let (mssql_sql, _) = build_ast_clamped_fetch_options(
+            ProviderDialect::Mssql,
+            &q,
+            RowLimit::new(1, 1024).unwrap(),
+            None,
+            1,
+        )
+        .unwrap();
+        assert!(
+            mssql_sql.starts_with("SELECT TOP (1) "),
+            "expected TOP (1) clamp, got: {mssql_sql}"
+        );
+    }
 }

@@ -23,8 +23,9 @@ use vaeljs_dbapi::migrate::{
     MAX_MIGRATION_FILES, MAX_TOTAL_MIGRATION_BYTES, MigrateError, MigrateOptions,
     MigrationApplyResult, MigrationDef, MigrationFormat, MigrationPlan, MigrationSource,
     MigrationStatus, MigrationTarget, MigrationVerifyResult, PlanDirection, PlanOptions,
-    ReconcileOutcome, UpOptions, down, flatten, load_migrations_dir, load_single_baseline_file,
-    plan, reconcile, status, up, verify,
+    PreparedFlattenBaseline, PreparedMigrations, ReconcileOutcome, UpOptions, down, flatten,
+    load_migrations_dir, plan, prepare_flatten_inputs, prepare_migrations, reconcile, status, up,
+    verify,
 };
 use vaeljs_dbapi::{Db, DbConfig, Driver, parse_dsn};
 
@@ -1055,78 +1056,58 @@ impl ResolvedTarget {
     }
 }
 
-async fn resolve_source_nonblocking(
+async fn prepare_migrations_nonblocking(
     source: DecodedSource,
     bindings: BTreeMap<String, String>,
     baseline_version: Option<u64>,
     driver: Option<Driver>,
-) -> Result<Vec<MigrationDef>, MigrateOpError> {
-    match source {
-        DecodedSource::Loaded(defs) => Ok(defs),
-        DecodedSource::Dir(dir) => {
-            let joined = tokio::task::spawn_blocking(move || {
-                load_migrations_dir(
-                    &dir,
-                    &LoadOptions {
-                        bindings,
-                        baseline_version,
-                        dialect: driver,
-                    },
-                )
-            })
-            .await;
-            match joined {
-                Ok(Ok(defs)) => Ok(defs),
-                Ok(Err(err)) => Err(err.into()),
-                Err(_) => Err(MigrateOpError::config(
-                    "migration directory loading task failed",
-                )),
-            }
-        }
+) -> Result<PreparedMigrations, MigrateOpError> {
+    let joined = tokio::task::spawn_blocking(move || match source {
+        DecodedSource::Dir(dir) => prepare_migrations(
+            MigrationSource::Dir(&dir),
+            &bindings,
+            baseline_version,
+            driver,
+        ),
+        DecodedSource::Loaded(defs) => prepare_migrations(
+            MigrationSource::Loaded(&defs),
+            &bindings,
+            baseline_version,
+            driver,
+        ),
+    })
+    .await;
+    match joined {
+        Ok(Ok(prepared)) => Ok(prepared),
+        Ok(Err(err)) => Err(err.into()),
+        Err(_) => Err(MigrateOpError::config("migration preparation task failed")),
     }
 }
 
-async fn resolve_flatten_inputs_nonblocking(
+async fn prepare_flatten_inputs_nonblocking(
     baseline: DecodedBaseline,
     legacy: DecodedSource,
+    legacy_max_version: Option<u64>,
     bindings: BTreeMap<String, String>,
     driver: Driver,
-) -> Result<(MigrationDef, Vec<MigrationDef>), MigrateOpError> {
-    let needs_blocking =
-        matches!(baseline, DecodedBaseline::File(_)) || matches!(legacy, DecodedSource::Dir(_));
-    if !needs_blocking {
-        let DecodedBaseline::Loaded(base_def) = baseline else {
-            unreachable!();
-        };
-        let DecodedSource::Loaded(legacy_defs) = legacy else {
-            unreachable!();
-        };
-        return Ok((base_def, legacy_defs));
-    }
+) -> Result<(PreparedMigrations, PreparedFlattenBaseline), MigrateOpError> {
     let joined = tokio::task::spawn_blocking(move || {
-        let base_def = match baseline {
-            DecodedBaseline::File(path) => load_single_baseline_file(&path)?,
-            DecodedBaseline::Loaded(def) => def,
+        let base_src = match &baseline {
+            DecodedBaseline::File(path) => FlattenBaseline::File(path),
+            DecodedBaseline::Loaded(def) => FlattenBaseline::Loaded(def),
         };
-        let legacy_defs = match legacy {
-            DecodedSource::Dir(dir) => load_migrations_dir(
-                &dir,
-                &LoadOptions {
-                    bindings,
-                    baseline_version: None,
-                    dialect: Some(driver),
-                },
-            )?,
-            DecodedSource::Loaded(defs) => defs,
+        let legacy_src = match &legacy {
+            DecodedSource::Dir(dir) => MigrationSource::Dir(dir),
+            DecodedSource::Loaded(defs) => MigrationSource::Loaded(defs),
         };
-        Ok::<_, MigrateError>((base_def, legacy_defs))
+        prepare_flatten_inputs(legacy_src, legacy_max_version, base_src, &bindings, driver)
     })
     .await;
     match joined {
         Ok(Ok(pair)) => Ok(pair),
         Ok(Err(err)) => Err(err.into()),
         Err(_) => Err(MigrateOpError::config(
-            "migration flatten loading task failed",
+            "migration flatten preparation task failed",
         )),
     }
 }
@@ -1448,7 +1429,7 @@ async fn op_vael_db_migrate_status(
         Ok(o) => o,
         Err(e) => return MigrateOpOutcome::Err(e),
     };
-    let defs = match resolve_source_nonblocking(
+    let prepared = match prepare_migrations_nonblocking(
         source,
         opts.bindings.clone(),
         opts.baseline_version,
@@ -1456,12 +1437,12 @@ async fn op_vael_db_migrate_status(
     )
     .await
     {
-        Ok(d) => d,
+        Ok(p) => p,
         Err(e) => return MigrateOpOutcome::Err(e),
     };
     match status(
         resolved.as_migration_target(),
-        MigrationSource::Loaded(&defs),
+        MigrationSource::Prepared(&prepared),
         &opts,
     )
     .await
@@ -1497,7 +1478,7 @@ async fn op_vael_db_migrate_plan(
         Ok(o) => o,
         Err(e) => return MigrateOpOutcome::Err(e),
     };
-    let defs = match resolve_source_nonblocking(
+    let prepared = match prepare_migrations_nonblocking(
         source,
         opts.common.bindings.clone(),
         opts.common.baseline_version,
@@ -1505,12 +1486,12 @@ async fn op_vael_db_migrate_plan(
     )
     .await
     {
-        Ok(d) => d,
+        Ok(p) => p,
         Err(e) => return MigrateOpOutcome::Err(e),
     };
     match plan(
         resolved.as_migration_target(),
-        MigrationSource::Loaded(&defs),
+        MigrationSource::Prepared(&prepared),
         &opts,
     )
     .await
@@ -1546,7 +1527,7 @@ async fn op_vael_db_migrate_up(
         Ok(o) => o,
         Err(e) => return MigrateOpOutcome::Err(e),
     };
-    let defs = match resolve_source_nonblocking(
+    let prepared = match prepare_migrations_nonblocking(
         source,
         opts.common.bindings.clone(),
         opts.common.baseline_version,
@@ -1554,12 +1535,12 @@ async fn op_vael_db_migrate_up(
     )
     .await
     {
-        Ok(d) => d,
+        Ok(p) => p,
         Err(e) => return MigrateOpOutcome::Err(e),
     };
     match up(
         resolved.as_migration_target(),
-        MigrationSource::Loaded(&defs),
+        MigrationSource::Prepared(&prepared),
         &opts,
     )
     .await
@@ -1595,7 +1576,7 @@ async fn op_vael_db_migrate_down(
         Ok(o) => o,
         Err(e) => return MigrateOpOutcome::Err(e),
     };
-    let defs = match resolve_source_nonblocking(
+    let prepared = match prepare_migrations_nonblocking(
         source,
         opts.common.bindings.clone(),
         opts.common.baseline_version,
@@ -1603,12 +1584,12 @@ async fn op_vael_db_migrate_down(
     )
     .await
     {
-        Ok(d) => d,
+        Ok(p) => p,
         Err(e) => return MigrateOpOutcome::Err(e),
     };
     match down(
         resolved.as_migration_target(),
-        MigrationSource::Loaded(&defs),
+        MigrationSource::Prepared(&prepared),
         &opts,
     )
     .await
@@ -1647,7 +1628,7 @@ async fn op_vael_db_migrate_verify(
         Ok(o) => o,
         Err(e) => return MigrateOpOutcome::Err(e),
     };
-    let defs = match resolve_source_nonblocking(
+    let prepared = match prepare_migrations_nonblocking(
         source,
         opts.bindings.clone(),
         opts.baseline_version,
@@ -1655,11 +1636,11 @@ async fn op_vael_db_migrate_verify(
     )
     .await
     {
-        Ok(d) => d,
+        Ok(p) => p,
         Err(e) => return MigrateOpOutcome::Err(e),
     };
     match verify(
-        MigrationSource::Loaded(&defs),
+        MigrationSource::Prepared(&prepared),
         resolved.as_ref().map(ResolvedTarget::as_migration_target),
         &opts,
     )
@@ -1692,24 +1673,33 @@ async fn op_vael_db_migrate_reconcile(
         Err(e) => return MigrateOpOutcome::Err(e),
     };
     let driver = resolved.driver();
-    let defs = if matches!(driver, Driver::MySql | Driver::MariaDb) {
-        match resolve_source_nonblocking(
-            opts.source,
-            opts.common.bindings.clone(),
-            opts.common.baseline_version,
-            Some(driver),
+    if !matches!(driver, Driver::MySql | Driver::MariaDb) {
+        return match reconcile(
+            resolved.as_migration_target(),
+            MigrationSource::Loaded(&[]),
+            opts.outcome,
+            &opts.common,
         )
         .await
         {
-            Ok(d) => d,
-            Err(e) => return MigrateOpOutcome::Err(e),
-        }
-    } else {
-        Vec::new()
+            Ok(()) => MigrateOpOutcome::Unit,
+            Err(e) => MigrateOpOutcome::Err(e.into()),
+        };
+    }
+    let prepared = match prepare_migrations_nonblocking(
+        opts.source,
+        opts.common.bindings.clone(),
+        opts.common.baseline_version,
+        Some(driver),
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => return MigrateOpOutcome::Err(e),
     };
     match reconcile(
         resolved.as_migration_target(),
-        MigrationSource::Loaded(&defs),
+        MigrationSource::Prepared(&prepared),
         opts.outcome,
         &opts.common,
     )
@@ -1764,9 +1754,10 @@ async fn op_vael_db_migrate_flatten(
             Err(e) => MigrateOpOutcome::Err(e.into()),
         };
     }
-    let (baseline_def, legacy_defs) = match resolve_flatten_inputs_nonblocking(
+    let (prep_legacy, prep_baseline) = match prepare_flatten_inputs_nonblocking(
         opts.baseline,
         opts.legacy,
+        opts.legacy_max_version,
         opts.common.bindings.clone(),
         driver,
     )
@@ -1777,9 +1768,9 @@ async fn op_vael_db_migrate_flatten(
     };
     let flatten_opts = FlattenOptions {
         common: opts.common,
-        legacy: MigrationSource::Loaded(&legacy_defs),
+        legacy: MigrationSource::Prepared(&prep_legacy),
         legacy_max_version: opts.legacy_max_version,
-        baseline: FlattenBaseline::Loaded(&baseline_def),
+        baseline: FlattenBaseline::Prepared(&prep_baseline),
     };
     match flatten(resolved.as_migration_target(), flatten_opts).await {
         Ok(()) => MigrateOpOutcome::Unit,

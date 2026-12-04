@@ -633,19 +633,22 @@ declare module "vael:db" {
 
   type ResolveTableRow<DB, T> = DbRowFor<DB, TableNameOf<T>>;
 
+  type IsInitialUnselected<TableRow, Current> =
+    string extends keyof TableRow
+      ? string extends keyof Current
+        ? true
+        : false
+      : [TableRow] extends [Current]
+        ? [Current] extends [TableRow]
+          ? true
+          : false
+        : false;
+
   type MergeSelected<TableRow, Current, Next> =
-    [TableRow] extends [Current]
-      ? [Current] extends [TableRow]
-        ? Next
-        : Current & Next
-      : Current & Next;
+    IsInitialUnselected<TableRow, Current> extends true ? Next : Current & Next;
 
   type JoinSelectedRow<TableRow, SelectedRow> =
-    [TableRow] extends [SelectedRow]
-      ? [SelectedRow] extends [TableRow]
-        ? DbRow
-        : SelectedRow
-      : SelectedRow;
+    IsInitialUnselected<TableRow, SelectedRow> extends true ? DbRow : SelectedRow;
 
   /**
    * Immutable fluent `SELECT` query builder.
@@ -715,13 +718,13 @@ declare module "vael:db" {
     /** Add an `AND` equality condition (`column = value`). @since 0.0.0-alpha.2 */
     where<K extends keyof TableRow & string>(
       column: K,
-      value: TableRow[K] | DbExpr<TableRow[K]> | DbColumnRef | DbTypedParam,
+      value: TableRow[K] | DbExpr<TableRow[K]> | DbColumnRef | SqlFragment | DbTypedParam,
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Add an `AND` comparison condition (`column op value`). @since 0.0.0-alpha.2 */
     where<K extends keyof TableRow & string>(
       column: K,
       op: CompareOp,
-      value: TableRow[K] | DbExpr<TableRow[K]> | DbColumnRef | DbTypedParam,
+      value: TableRow[K] | DbExpr<TableRow[K]> | DbColumnRef | SqlFragment | DbTypedParam,
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Add `AND` equality conditions for all non-`undefined` keys in `criteria`. @since 0.0.0-alpha.2 */
     where(criteria: Partial<{ [K in keyof TableRow]: TableRow[K] | undefined }>): SelectBuilder<DB, T, TableRow, SelectedRow>;
@@ -732,19 +735,19 @@ declare module "vael:db" {
     /** Add an `AND` comparison on a `DbColumnRef` or `DbExpr`. @since 0.0.0-alpha.2 */
     where(
       lhs: DbColumnRef | DbExpr<unknown>,
-      opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef,
-      maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef,
+      opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
+      maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Add an `OR` equality condition (`column = value`). @since 0.0.0-alpha.2 */
     orWhere<K extends keyof TableRow & string>(
       column: K,
-      value: TableRow[K] | DbExpr<TableRow[K]> | DbColumnRef | DbTypedParam,
+      value: TableRow[K] | DbExpr<TableRow[K]> | DbColumnRef | SqlFragment | DbTypedParam,
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Add an `OR` comparison condition (`column op value`). @since 0.0.0-alpha.2 */
     orWhere<K extends keyof TableRow & string>(
       column: K,
       op: CompareOp,
-      value: TableRow[K] | DbExpr<TableRow[K]> | DbColumnRef | DbTypedParam,
+      value: TableRow[K] | DbExpr<TableRow[K]> | DbColumnRef | SqlFragment | DbTypedParam,
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Add `OR` equality conditions for all non-`undefined` keys in `criteria`. @since 0.0.0-alpha.2 */
     orWhere(criteria: Partial<{ [K in keyof TableRow]: TableRow[K] | undefined }>): SelectBuilder<DB, T, TableRow, SelectedRow>;
@@ -755,8 +758,8 @@ declare module "vael:db" {
     /** Add an `OR` comparison on a `DbColumnRef` or `DbExpr`. @since 0.0.0-alpha.2 */
     orWhere(
       lhs: DbColumnRef | DbExpr<unknown>,
-      opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef,
-      maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef,
+      opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
+      maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Add `AND column IN (...)`. @since 0.0.0-alpha.2 */
     whereIn<K extends keyof TableRow & string>(
@@ -901,10 +904,16 @@ declare module "vael:db" {
       column: (keyof TableRow & string) | DbExpr | DbColumnRef | SqlFragment,
       opts: { readonly dir?: "asc" | "desc"; readonly nulls?: "first" | "last" },
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Append `ORDER BY column ASC`. @since 0.0.0-alpha.2 */
-    orderAsc(column: (keyof TableRow & string) | DbExpr | DbColumnRef | SqlFragment): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Append `ORDER BY column DESC`. @since 0.0.0-alpha.2 */
-    orderDesc(column: (keyof TableRow & string) | DbExpr | DbColumnRef | SqlFragment): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Append `ORDER BY column ASC` with optional nulls placement (`SQLite`/`PostgreSQL`). @since 0.0.0-alpha.2 */
+    orderAsc(
+      column: (keyof TableRow & string) | DbExpr | DbColumnRef | SqlFragment,
+      opts?: { readonly nulls?: "first" | "last" },
+    ): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Append `ORDER BY column DESC` with optional nulls placement (`SQLite`/`PostgreSQL`). @since 0.0.0-alpha.2 */
+    orderDesc(
+      column: (keyof TableRow & string) | DbExpr | DbColumnRef | SqlFragment,
+      opts?: { readonly nulls?: "first" | "last" },
+    ): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Set `LIMIT count`. @since 0.0.0-alpha.2 */
     limit(count: number): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Set `OFFSET count`. @since 0.0.0-alpha.2 */
@@ -977,8 +986,8 @@ declare module "vael:db" {
      */
     values(
       rowOrRows:
-        | Partial<{ [K in keyof Row]: Row[K] | DbExpr<Row[K]> | DbTypedParam<Row[K]> | undefined }>
-        | readonly Partial<{ [K in keyof Row]: Row[K] | DbExpr<Row[K]> | DbTypedParam<Row[K]> | undefined }>[],
+        | Partial<{ [K in keyof Row]: Row[K] | DbExpr<Row[K]> | DbColumnRef | SqlFragment | DbTypedParam<Row[K]> | undefined }>
+        | readonly Partial<{ [K in keyof Row]: Row[K] | DbExpr<Row[K]> | DbColumnRef | SqlFragment | DbTypedParam<Row[K]> | undefined }>[],
     ): InsertBuilder<DB, T, Row, ReturningRow>;
     /**
      * Shorthand for `onConflict(conflictTarget, { action: "update", columns: updateColumns })`.
@@ -1007,7 +1016,9 @@ declare module "vael:db" {
         | {
             readonly action: "update";
             readonly columns?: readonly (keyof Row & string)[];
-            readonly set?: Partial<Row> | Record<string, DbExpr | DbParamValue>;
+            readonly set?:
+              | Partial<{ [K in keyof Row]: Row[K] | DbExpr<Row[K]> | DbColumnRef | SqlFragment | DbTypedParam<Row[K]> | undefined }>
+              | Record<string, DbExpr | DbColumnRef | SqlFragment | DbParamValue>;
           },
     ): InsertBuilder<DB, T, Row, ReturningRow>;
     /**
@@ -1024,7 +1035,10 @@ declare module "vael:db" {
      * @since 0.0.0-alpha.2
      */
     onDuplicateKeyUpdate(
-      assignments: readonly (keyof Row & string)[] | Partial<Row> | Record<string, DbExpr | DbParamValue>,
+      assignments:
+        | readonly (keyof Row & string)[]
+        | Partial<{ [K in keyof Row]: Row[K] | DbExpr<Row[K]> | DbColumnRef | SqlFragment | DbTypedParam<Row[K]> | undefined }>
+        | Record<string, DbExpr | DbColumnRef | SqlFragment | DbParamValue>,
     ): InsertBuilder<DB, T, Row, ReturningRow>;
     /**
      * Emit `RETURNING` (or MSSQL `OUTPUT INSERTED`) for one or more columns.
@@ -1076,23 +1090,23 @@ declare module "vael:db" {
      * @since 0.0.0-alpha.2
      */
     set(
-      values: Partial<{ [K in keyof Row]: Row[K] | DbExpr<Row[K]> | DbTypedParam<Row[K]> | undefined }>,
+      values: Partial<{ [K in keyof Row]: Row[K] | DbExpr<Row[K]> | DbColumnRef | SqlFragment | DbTypedParam<Row[K]> | undefined }>,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
     /** Assign a single column (`undefined` is a no-op; `null` sets SQL `NULL`). @since 0.0.0-alpha.2 */
     set<K extends keyof Row & string>(
       column: K,
-      value: Row[K] | DbExpr<Row[K]> | DbTypedParam<Row[K]> | undefined,
+      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | SqlFragment | DbTypedParam<Row[K]> | undefined,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
     /** Add an `AND` equality condition (`column = value`). @since 0.0.0-alpha.2 */
     where<K extends keyof Row & string>(
       column: K,
-      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
+      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | SqlFragment | DbTypedParam,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
     /** Add an `AND` comparison condition (`column op value`). @since 0.0.0-alpha.2 */
     where<K extends keyof Row & string>(
       column: K,
       op: CompareOp,
-      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
+      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | SqlFragment | DbTypedParam,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
     /** Add `AND` equality conditions for all non-`undefined` keys in `criteria`. @since 0.0.0-alpha.2 */
     where(criteria: Partial<{ [K in keyof Row]: Row[K] | undefined }>): UpdateBuilder<DB, T, Row, ReturningRow>;
@@ -1103,19 +1117,19 @@ declare module "vael:db" {
     /** Add an `AND` comparison on a `DbColumnRef` or `DbExpr`. @since 0.0.0-alpha.2 */
     where(
       lhs: DbColumnRef | DbExpr<unknown>,
-      opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef,
-      maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef,
+      opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
+      maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
     /** Add an `OR` equality condition (`column = value`). @since 0.0.0-alpha.2 */
     orWhere<K extends keyof Row & string>(
       column: K,
-      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
+      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | SqlFragment | DbTypedParam,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
     /** Add an `OR` comparison condition (`column op value`). @since 0.0.0-alpha.2 */
     orWhere<K extends keyof Row & string>(
       column: K,
       op: CompareOp,
-      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
+      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | SqlFragment | DbTypedParam,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
     /** Add `OR` equality conditions for all non-`undefined` keys in `criteria`. @since 0.0.0-alpha.2 */
     orWhere(criteria: Partial<{ [K in keyof Row]: Row[K] | undefined }>): UpdateBuilder<DB, T, Row, ReturningRow>;
@@ -1126,8 +1140,8 @@ declare module "vael:db" {
     /** Add an `OR` comparison on a `DbColumnRef` or `DbExpr`. @since 0.0.0-alpha.2 */
     orWhere(
       lhs: DbColumnRef | DbExpr<unknown>,
-      opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef,
-      maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef,
+      opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
+      maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
     /** Add `AND column IN (...)`. @since 0.0.0-alpha.2 */
     whereIn<K extends keyof Row & string>(
@@ -1231,13 +1245,13 @@ declare module "vael:db" {
     /** Add an `AND` equality condition (`column = value`). @since 0.0.0-alpha.2 */
     where<K extends keyof Row & string>(
       column: K,
-      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
+      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | SqlFragment | DbTypedParam,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
     /** Add an `AND` comparison condition (`column op value`). @since 0.0.0-alpha.2 */
     where<K extends keyof Row & string>(
       column: K,
       op: CompareOp,
-      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
+      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | SqlFragment | DbTypedParam,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
     /** Add `AND` equality conditions for all non-`undefined` keys in `criteria`. @since 0.0.0-alpha.2 */
     where(criteria: Partial<{ [K in keyof Row]: Row[K] | undefined }>): DeleteBuilder<DB, T, Row, ReturningRow>;
@@ -1248,19 +1262,19 @@ declare module "vael:db" {
     /** Add an `AND` comparison on a `DbColumnRef` or `DbExpr`. @since 0.0.0-alpha.2 */
     where(
       lhs: DbColumnRef | DbExpr<unknown>,
-      opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef,
-      maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef,
+      opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
+      maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
     /** Add an `OR` equality condition (`column = value`). @since 0.0.0-alpha.2 */
     orWhere<K extends keyof Row & string>(
       column: K,
-      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
+      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | SqlFragment | DbTypedParam,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
     /** Add an `OR` comparison condition (`column op value`). @since 0.0.0-alpha.2 */
     orWhere<K extends keyof Row & string>(
       column: K,
       op: CompareOp,
-      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
+      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | SqlFragment | DbTypedParam,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
     /** Add `OR` equality conditions for all non-`undefined` keys in `criteria`. @since 0.0.0-alpha.2 */
     orWhere(criteria: Partial<{ [K in keyof Row]: Row[K] | undefined }>): DeleteBuilder<DB, T, Row, ReturningRow>;
@@ -1271,8 +1285,8 @@ declare module "vael:db" {
     /** Add an `OR` comparison on a `DbColumnRef` or `DbExpr`. @since 0.0.0-alpha.2 */
     orWhere(
       lhs: DbColumnRef | DbExpr<unknown>,
-      opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef,
-      maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef,
+      opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
+      maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
     /** Add `AND column IN (...)`. @since 0.0.0-alpha.2 */
     whereIn<K extends keyof Row & string>(
