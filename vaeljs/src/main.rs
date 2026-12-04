@@ -19,12 +19,15 @@ use vaeljs_manifest::{
     DiscoveredManifest, MAX_DISCOVERY_DEPTH, Manifest, Workspace, discover_manifest,
 };
 
+#[cfg(feature = "vael-db")]
+mod db_cli;
+
 /// Default program name shown when `argv[0]` is missing or unusable.
 const DEFAULT_PROG_NAME: &str = "vjs";
 /// Exit code for a module that failed while loading or running.
-const EXIT_RUNTIME_FAILURE: u8 = 1;
+pub(crate) const EXIT_RUNTIME_FAILURE: u8 = 1;
 /// Exit code for a command vjs could not start.
-const EXIT_STARTUP_FAILURE: u8 = 2;
+pub(crate) const EXIT_STARTUP_FAILURE: u8 = 2;
 
 /// Persistent remote-loading setting for both run and test commands.
 ///
@@ -123,6 +126,8 @@ fn main() -> ExitCode {
             print!("{}", lsp_help(&prog_name));
             ExitCode::SUCCESS
         }
+        #[cfg(feature = "vael-db")]
+        Command::Db(cmd) => db_cli::run_db_command(&prog_name, cmd),
     }
 }
 
@@ -178,20 +183,22 @@ enum Command {
     },
     LspParseWorker,
     LspHelp,
+    #[cfg(feature = "vael-db")]
+    Db(db_cli::DbCommand),
     Help,
     Version,
 }
 
 /// The `vael.jsonc` manifest selection made on the command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ConfigChoice {
+pub(crate) enum ConfigChoice {
     Auto,
     Disabled,
     Explicit(PathBuf),
 }
 
 impl ConfigChoice {
-    fn set_explicit(&mut self, path: PathBuf) -> Result<(), String> {
+    pub(crate) fn set_explicit(&mut self, path: PathBuf) -> Result<(), String> {
         match self {
             Self::Auto => {
                 *self = Self::Explicit(path);
@@ -204,7 +211,7 @@ impl ConfigChoice {
         }
     }
 
-    fn set_disabled(&mut self) -> Result<(), String> {
+    pub(crate) fn set_disabled(&mut self) -> Result<(), String> {
         match self {
             Self::Auto | Self::Disabled => {
                 *self = Self::Disabled;
@@ -419,6 +426,32 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
                     );
                 }
                 return parse_lsp_args(&rest[1..], config, node_compat);
+            }
+            "db" => {
+                if allow_remote != AllowRemote::Unspecified {
+                    return Err(
+                        "`db` does not accept `--allow-remote` or `--no-allow-remote`".to_string(),
+                    );
+                }
+                if !node_compat {
+                    return Err("`db` does not accept `--no-node-compat`".to_string());
+                }
+                if npm != NpmFlags::default() {
+                    return Err(
+                        "`db` does not accept `--no-npm`, `--frozen-lockfile`, or `--offline`"
+                            .to_string(),
+                    );
+                }
+                #[cfg(not(feature = "vael-db"))]
+                {
+                    let _ = config;
+                    return Err(
+                        "`db` commands require `vaeljs` built with the `vael-db` feature"
+                            .to_string(),
+                    );
+                }
+                #[cfg(feature = "vael-db")]
+                return db_cli::parse_db_args(&rest[1..], config).map(Command::Db);
             }
             _ => {}
         }
@@ -1374,6 +1407,12 @@ without `node_modules` or install scripts via the verified CAS cache
 user cache. JSR metadata and files use the same HTTPS limits and cache. npm:
 is not implemented (npm support was disabled at compile time). Local modules discover";
 
+    #[cfg(feature = "vael-db")]
+    let db_usage =
+        format!("\n  {prog_name} db migrate <subcommand>   manage SQL database migrations");
+    #[cfg(not(feature = "vael-db"))]
+    let db_usage = String::new();
+
     format!(
         "\
 vaeljs {}
@@ -1389,7 +1428,7 @@ Usage:
   {prog_name} --allow-remote test <file-or-glob>...
   {prog_name} types [--profile <v8|lite>] [--out-dir <dir>]
                                   emit TypeScript declarations (.d.ts)
-  {prog_name} lsp [--stdio]             start the Language Server Protocol server
+  {prog_name} lsp [--stdio]             start the Language Server Protocol server{db_usage}
 
 Options:
 {npm_options}
@@ -1965,6 +2004,69 @@ mod tests {
                     DEFAULT_PROG_NAME
                 ),
                 DEFAULT_PROG_NAME
+            );
+        }
+    }
+
+    #[test]
+    fn db_command_parses_config_and_rejects_unrelated_global_flags() {
+        assert_eq!(
+            parse_args(args(&["--allow-remote", "db", "migrate", "status"])),
+            Err("`db` does not accept `--allow-remote` or `--no-allow-remote`".to_string())
+        );
+        assert_eq!(
+            parse_args(args(&["--no-node-compat", "db", "migrate", "status"])),
+            Err("`db` does not accept `--no-node-compat`".to_string())
+        );
+        #[cfg(feature = "npm")]
+        assert_eq!(
+            parse_args(args(&["--offline", "db", "migrate", "status"])),
+            Err("`db` does not accept `--no-npm`, `--frozen-lockfile`, or `--offline`".to_string())
+        );
+        #[cfg(not(feature = "vael-db"))]
+        assert_eq!(
+            parse_args(args(&["db", "migrate", "status"])),
+            Err("`db` commands require `vaeljs` built with the `vael-db` feature".to_string())
+        );
+        #[cfg(feature = "vael-db")]
+        {
+            assert_eq!(
+                parse_args(args(&["db", "--help"])),
+                Ok(Command::Db(super::db_cli::DbCommand::DbHelp))
+            );
+            assert_eq!(
+                parse_args(args(&[
+                    "--config",
+                    "custom.jsonc",
+                    "db",
+                    "migrate",
+                    "status"
+                ])),
+                Ok(Command::Db(super::db_cli::DbCommand::Migrate(Box::new(
+                    super::db_cli::MigrateRequest::Status {
+                        common: super::db_cli::CommonCliOptions {
+                            config: ConfigChoice::Explicit(PathBuf::from("custom.jsonc")),
+                            url: None,
+                            driver: None,
+                            host: None,
+                            port: None,
+                            database: None,
+                            user: None,
+                            password: None,
+                            tls: None,
+                            tls_mode: None,
+                            ca_file: None,
+                            dir: None,
+                            table: None,
+                            schema: None,
+                            module: None,
+                            lock_timeout_ms: None,
+                            managed_objects: None,
+                            bindings: std::collections::BTreeMap::new(),
+                        },
+                        json: false,
+                    }
+                ))))
             );
         }
     }

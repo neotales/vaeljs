@@ -1262,7 +1262,7 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
         "vael:crypto",
     ]);
     if cfg!(feature = "vael-db") {
-        expected_specifiers.push("vael:db");
+        expected_specifiers.extend(["vael:db", "vael:db/migrate"]);
     }
     if cfg!(feature = "vael-exec") {
         expected_specifiers.push("vael:exec");
@@ -1744,6 +1744,11 @@ without `node_modules` or install scripts via the verified CAS cache
 user cache. JSR metadata and files use the same HTTPS limits and cache. npm:
 is not implemented (npm support was disabled at compile time). Local modules discover";
 
+    #[cfg(feature = "vael-db")]
+    let db_usage = "\n  vjs db migrate <subcommand>   manage SQL database migrations";
+    #[cfg(not(feature = "vael-db"))]
+    let db_usage = "";
+
     format!(
         "\
 vaeljs {}
@@ -1759,7 +1764,7 @@ Usage:
   vjs --allow-remote test <file-or-glob>...
   vjs types [--profile <v8|lite>] [--out-dir <dir>]
                                   emit TypeScript declarations (.d.ts)
-  vjs lsp [--stdio]             start the Language Server Protocol server
+  vjs lsp [--stdio]             start the Language Server Protocol server{db_usage}
 
 Options:
 {npm_options}
