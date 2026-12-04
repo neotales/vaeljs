@@ -3647,7 +3647,12 @@ pub async fn reconcile(
     res
 }
 
-fn load_single_baseline_file(path: &Path) -> Result<MigrationDef, MigrateError> {
+/// Loads and validates a single baseline SQL file (`NNNN_name.up.sql` or `NNNN_name.sql`).
+///
+/// # Errors
+/// Returns [`MigrateError`] on missing/non-regular file, symlink escapes,
+/// size (`> 4 MiB`) limit violations, invalid filenames, invalid directives, or empty SQL.
+pub fn load_single_baseline_file(path: &Path) -> Result<MigrationDef, MigrateError> {
     let meta = fs::symlink_metadata(path)
         .map_err(|_| MigrateError::io("baseline migration file does not exist"))?;
     if meta.file_type().is_symlink() || !meta.is_file() {

@@ -1346,3 +1346,126 @@ if (!(netErr instanceof DbError) || (netErr.code !== "DRIVER_UNAVAILABLE" && net
 "#,
     ));
 }
+
+#[test]
+fn sqlite_memory_survives_syntax_and_constraint_errors() {
+    run_js(
+        r#"
+import { DbError, openSqlite } from "vael:db";
+
+await using db = await openSqlite(":memory:");
+await db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE)");
+await db.insertInto("items").values({ id: 1, code: "alpha" }).execute();
+
+// Syntax error must NOT destroy :memory: database or lose existing tables
+let synErr = null;
+try {
+    await db.query("SELEC broken syntax");
+} catch (e) {
+    synErr = e;
+}
+if (!(synErr instanceof DbError)) {
+    throw new Error(`expected DbError for syntax error, got ${synErr}`);
+}
+
+// Unique & NotNull constraint errors must NOT drop or reset :memory:
+let uniqErr = null;
+try {
+    await db.insertInto("items").values({ id: 2, code: "alpha" }).execute();
+} catch (e) {
+    uniqErr = e;
+}
+if (!(uniqErr instanceof DbError) || uniqErr.constraintKind !== "Unique") {
+    throw new Error(`expected Unique error, got ${uniqErr?.constraintKind}`);
+}
+
+let notNullErr = null;
+try {
+    await db.execute("INSERT INTO items (id, code) VALUES (3, NULL)");
+} catch (e) {
+    notNullErr = e;
+}
+if (!(notNullErr instanceof DbError) || notNullErr.constraintKind !== "NotNull") {
+    throw new Error(`expected NotNull error, got ${notNullErr?.constraintKind}`);
+}
+
+// Table and row 1 are intact, and subsequent transactions succeed cleanly
+await db.transaction(async (tx) => {
+    await tx.insertInto("items").values({ id: 4, code: "beta" }).execute();
+});
+const rows = await db.from("items").orderAsc("id").all();
+if (rows.length !== 2 || rows[0].code !== "alpha" || rows[1].code !== "beta") {
+    throw new Error(`:memory: lost state after errors: ${JSON.stringify(rows)}`);
+}
+"#,
+    );
+}
+
+#[test]
+fn wal_concurrency_stress_with_fluent_builder_savepoints_and_clean_close() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db_path = dir.path().join("stress_wal.sqlite");
+    let path_lit = serde_json::to_string(db_path.to_str().expect("utf8")).expect("json string");
+
+    run_js(&format!(
+        r#"
+import {{ open, openSqlite, sql }} from "vael:db";
+
+const db = await open({{
+    driver: "sqlite",
+    database: {path_lit},
+    busy_timeout_ms: 15000,
+    max_connections: 4,
+}});
+
+await db.queryOne("PRAGMA journal_mode = WAL");
+await db.execute("CREATE TABLE counters (id INTEGER PRIMARY KEY, worker INTEGER NOT NULL, amount INTEGER NOT NULL)");
+
+const workers = 6;
+const iters = 15;
+
+async function runWorker(workerId) {{
+    for (let i = 0; i < iters; i++) {{
+        await db.transaction(async (tx) => {{
+            const rowId = workerId * 1000 + i;
+            await tx.insertInto("counters").values({{ id: rowId, worker: workerId, amount: 1 }}).execute();
+
+            // Commit a nested savepoint update
+            await tx.savepoint("add_bonus", async (sp) => {{
+                await sp.update("counters").set("amount", sql`amount + 2`).where("id", rowId).execute();
+            }});
+
+            // Intentionally abort another savepoint to verify outer insert + prior savepoint survive
+            try {{
+                await tx.savepoint("aborted_sp", async (sp) => {{
+                    await sp.update("counters").set("amount", 9999).where("id", rowId).execute();
+                    throw new Error("abort inner savepoint");
+                }});
+            }} catch (_err) {{}}
+        }});
+        // Concurrent fluent read outside transaction
+        await db.from("counters").where("worker", workerId).count();
+    }}
+}}
+
+await Promise.all(Array.from({{ length: workers }}, (_, w) => runWorker(w)));
+
+const totalRows = await db.from("counters").count();
+if (totalRows !== workers * iters) {{
+    throw new Error(`expected ${{workers * iters}} rows, got ${{totalRows}}`);
+}}
+const wrongAmount = await db.from("counters").where("amount", "!=", 3).count();
+if (wrongAmount !== 0) {{
+    throw new Error(`expected all amounts === 3, found ${{wrongAmount}} mismatched rows`);
+}}
+
+// Clean async close awaits worker thread cleanup; reopen verifies durable state
+await db.close();
+await using verifyDb = await openSqlite({path_lit});
+const durableCount = await verifyDb.from("counters").count();
+if (durableCount !== workers * iters) {{
+    throw new Error(`durable count mismatch after close(): ${{durableCount}}`);
+}}
+"#,
+    ));
+}

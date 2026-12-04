@@ -968,3 +968,823 @@ for (const forbidden of ["secrets", "secret_col", sensitiveVal, "INSERT"]) {
 "#,
     );
 }
+
+#[test]
+fn expanded_fluent_operators_joins_set_ops_cte_and_conflicts() {
+    run_script(
+        "typed_expanded.ts",
+        r##"
+import {
+    DbError,
+    col,
+    deleteFrom,
+    func,
+    insertInto,
+    openSqlite,
+    select,
+    sql,
+    table,
+    update,
+} from "vael:db";
+
+interface Dept {
+    id: number;
+    parent_id: number | null;
+    name: string;
+}
+interface Member {
+    id: number;
+    dept_id: number | null;
+    email: string;
+    score: number;
+    tag: string | null;
+}
+interface ExpandedDb {
+    depts: Dept;
+    members: Member;
+}
+
+function assert(cond: unknown, msg: string): void {
+    if (!cond) throw new Error(msg);
+}
+
+async function expectDbError(
+    fn: () => unknown | Promise<unknown>,
+    expectedCode: string,
+    label: string,
+): Promise<DbError> {
+    try {
+        await fn();
+    } catch (err) {
+        if (!(err instanceof DbError)) {
+            throw new Error(`${label}: expected DbError, got ${String(err)}`);
+        }
+        if (err.code !== expectedCode) {
+            throw new Error(`${label}: expected ${expectedCode}, got ${err.code} (${err.message})`);
+        }
+        return err;
+    }
+    throw new Error(`${label}: expected failure`);
+}
+
+await using db = await openSqlite<ExpandedDb>(":memory:");
+
+await db.execute(`
+    CREATE TABLE depts (
+        id INTEGER PRIMARY KEY,
+        parent_id INTEGER,
+        name TEXT NOT NULL
+    )
+`);
+await db.execute(`
+    CREATE TABLE members (
+        id INTEGER PRIMARY KEY,
+        dept_id INTEGER,
+        email TEXT NOT NULL UNIQUE,
+        score INTEGER NOT NULL,
+        tag TEXT
+    )
+`);
+
+await db
+    .insertInto("depts")
+    .values([
+        { id: 1, parent_id: null, name: "Root" },
+        { id: 2, parent_id: 1, name: "Eng" },
+        { id: 3, parent_id: 2, name: "Runtime" },
+    ])
+    .execute();
+
+await db
+    .insertInto("members")
+    .values([
+        { id: 1, dept_id: 2, email: "alice@example.com", score: 10, tag: "core" },
+        { id: 2, dept_id: 3, email: "bob@example.com", score: 25, tag: "CoreOps" },
+        { id: 3, dept_id: 3, email: "carol@example.com", score: 50, tag: null },
+        { id: 4, dept_id: null, email: "dave@example.com", score: 75, tag: "ext" },
+    ])
+    .execute();
+
+// 1. selectAll() + TableRow vs SelectedRow separation after .select()
+const allDepts = await db.from("depts").selectAll().orderAsc("id").all();
+assert(allDepts.length === 3 && allDepts[0].name === "Root", "selectAll failed");
+
+const filteredAfterSelect = await db
+    .from("members")
+    .select("id", "email")
+    .where("score", ">=", 25)
+    .orderDesc("id")
+    .all();
+assert(
+    filteredAfterSelect.length === 3 && filteredAfterSelect[0].id === 4 && filteredAfterSelect[0].email === "dave@example.com",
+    "where/orderDesc after select mismatch",
+);
+
+// 2. 3-arg join(table, lhs, rhs) and inner/left/right/full/cross joins
+const joinStrSql = select("members")
+    .select(col("members", "email"), col("depts", "name"))
+    .join("depts", "dept_id", "id")
+    .toSql("postgres");
+assert(
+    joinStrSql.sql === 'SELECT "members"."email", "depts"."name" FROM "members" INNER JOIN "depts" ON ("dept_id" = "id")' &&
+        joinStrSql.params.length === 0,
+    `3-arg string join must emit column ref, got ${joinStrSql.sql} params=${JSON.stringify(joinStrSql.params)}`,
+);
+
+const joinSql = select("members")
+    .select(col("members", "email"), col("depts", "name"))
+    .join("depts", col("members", "dept_id"), col("depts", "id"))
+    .toSql("postgres");
+assert(
+    joinSql.sql === 'SELECT "members"."email", "depts"."name" FROM "members" INNER JOIN "depts" ON ("members"."dept_id" = "depts"."id")' &&
+        joinSql.params.length === 0,
+    `3-arg join must emit column ref, got ${joinSql.sql} params=${JSON.stringify(joinSql.params)}`,
+);
+
+for (const [method, kw] of [
+    ["innerJoin", "INNER JOIN"],
+    ["leftJoin", "LEFT JOIN"],
+    ["rightJoin", "RIGHT JOIN"],
+    ["fullJoin", "FULL OUTER JOIN"],
+] as const) {
+    const rendered = (select("members") as any)[method]("depts", "dept_id", "id")
+        .select(col("members", "id"))
+        .toSql("sqlite");
+    assert(
+        rendered.sql.includes(`${kw} "depts" ON ("dept_id" = "id")`) &&
+            rendered.params.length === 0,
+        `${method} 3-arg SQL mismatch: ${rendered.sql}`,
+    );
+}
+
+const crossRendered = select("members").select(col("members", "id")).crossJoin("depts").toSql("sqlite");
+assert(crossRendered.sql.includes('CROSS JOIN "depts"'), `crossJoin SQL: ${crossRendered.sql}`);
+
+const joinedRows = await db
+    .from("members")
+    .select({ memberId: col("members", "id"), deptName: col("depts", "name") })
+    .leftJoin("depts", col("members", "dept_id"), col("depts", "id"))
+    .orderAsc(col("members", "id"))
+    .all();
+assert(
+    joinedRows.length === 4 && joinedRows[0].deptName === "Eng" && joinedRows[3].deptName === null,
+    `3-arg leftJoin execution failed: ${JSON.stringify(joinedRows)}`,
+);
+
+// 3. withRecursive CTE
+const tree = await db
+    .from("tree")
+    .withRecursive(
+        "tree",
+        select("depts")
+            .select({ id: col("id"), name: col("name"), depth: sql`0` })
+            .whereNull("parent_id")
+            .unionAll(
+                select("depts")
+                    .select({ id: col("depts", "id"), name: col("depts", "name"), depth: sql`tree.depth + 1` })
+                    .innerJoin("tree", col("depts", "parent_id"), col("tree", "id")),
+            ),
+    )
+    .select("id", "name", "depth")
+    .orderAsc("depth")
+    .all();
+assert(
+    tree.length === 3 && tree[2].name === "Runtime" && tree[2].depth === 2,
+    `withRecursive failed: ${JSON.stringify(tree)}`,
+);
+
+// 4. whereNull, whereNotNull, whereLike, page(), nulls first/last
+const nullTagEmails = await db
+    .from("members")
+    .select("email")
+    .whereNull("tag")
+    .all();
+assert(nullTagEmails.length === 1 && nullTagEmails[0].email === "carol@example.com", "whereNull failed");
+
+const notNullLike = await db
+    .from("members")
+    .select("email")
+    .whereNotNull("tag")
+    .whereLike("email", "%@example.com")
+    .orderAsc("id", { nulls: "last" })
+    .page(1, 1)
+    .all();
+assert(notNullLike.length === 1 && notNullLike[0].email === "bob@example.com", `page/whereLike failed: ${JSON.stringify(notNullLike)}`);
+
+const nullsOrderSql = select("members")
+    .select("id")
+    .orderAsc("tag", { nulls: "first" })
+    .orderDesc("score", { nulls: "last" })
+    .toSql("postgres");
+assert(
+    nullsOrderSql.sql.includes("NULLS FIRST") && nullsOrderSql.sql.includes("NULLS LAST"),
+    `nulls ordering SQL: ${nullsOrderSql.sql}`,
+);
+
+// 5. union / intersect / except
+const setUnion = await db
+    .from("members")
+    .select("id")
+    .where("score", "<=", 10)
+    .union(select("members").select("id").where("score", ">=", 75))
+    .orderAsc("id")
+    .pluck("id");
+assert(JSON.stringify(setUnion) === "[1,4]", `union failed: ${JSON.stringify(setUnion)}`);
+
+const setIntersect = await db
+    .from("members")
+    .select("id")
+    .where("score", ">=", 20)
+    .intersect(select("members").select("id").where("score", "<=", 60))
+    .orderAsc("id")
+    .pluck("id");
+assert(JSON.stringify(setIntersect) === "[2,3]", `intersect failed: ${JSON.stringify(setIntersect)}`);
+
+const setExcept = await db
+    .from("members")
+    .select("id")
+    .except(select("members").select("id").where("score", ">=", 25))
+    .pluck("id");
+assert(JSON.stringify(setExcept) === "[1]", `except failed: ${JSON.stringify(setExcept)}`);
+
+// 6. Locking clauses (forUpdate / forShare)
+assert(
+    select("members").select("id").forUpdate().toSql("postgres").sql.endsWith("FOR UPDATE"),
+    "forUpdate() default SQL",
+);
+assert(
+    select("members").select("id").forUpdate("nowait").toSql("postgres").sql.endsWith("FOR UPDATE NOWAIT"),
+    "forUpdate(nowait) SQL",
+);
+assert(
+    select("members").select("id").forUpdate("skipLocked").toSql("postgres").sql.endsWith("FOR UPDATE SKIP LOCKED"),
+    "forUpdate(skipLocked) SQL",
+);
+assert(
+    select("members").select("id").forShare().toSql("postgres").sql.endsWith("FOR SHARE"),
+    "forShare() SQL",
+);
+
+// 7. onConflict ignore & doUpdate + excluded()
+await db
+    .insertInto("members")
+    .values({ id: 99, dept_id: 1, email: "alice@example.com", score: 999, tag: "dup" })
+    .onConflict(["email"], { action: "ignore" })
+    .execute();
+const aliceAfterIgnore = await db.from("members").where("email", "alice@example.com").one();
+assert(aliceAfterIgnore.score === 10, "onConflict ignore mutated existing row");
+
+await db
+    .insertInto("members")
+    .values({ id: 1, dept_id: 2, email: "alice@example.com", score: 15, tag: "updated" })
+    .onConflict(["email"], {
+        action: "update",
+        set: {
+            score: sql`members.score + excluded.score`,
+            tag: sql`excluded.tag`,
+        },
+    })
+    .execute();
+const aliceAfterUpsert = await db.from("members").where("email", "alice@example.com").one();
+assert(
+    aliceAfterUpsert.score === 25 && aliceAfterUpsert.tag === "updated",
+    `onConflict update failed: ${JSON.stringify(aliceAfterUpsert)}`,
+);
+
+const excludedSql = select("members")
+    .where((eb) => eb.eq("score", eb.excluded("score")))
+    .toSql("postgres");
+assert(
+    excludedSql.sql.toLowerCase().includes('"excluded"."score"'),
+    `excluded() SQL mismatch: ${excludedSql.sql}`,
+);
+
+// 8. ExprBuilder operators, arithmetic, caseWhen, subquery/inSubquery/notInSubquery, byDialect, aggregates, sql.join empty
+const exprMatches = await db
+    .from("members")
+    .select("id")
+    .where((eb) =>
+        eb.and(
+            eb.ne("score", 10),
+            eb.lt("score", 100),
+            eb.ge("id", 1),
+            eb.notIn("dept_id", [999]),
+            eb.isNotNull("email"),
+            eb.between("score", 20, 80),
+            eb.notBetween("score", 90, 99),
+            eb.like("email", "%@example.com"),
+            eb.notLike("email", "%@evil.com"),
+            eb.notILike("email", "NOBODY%"),
+            eb.not(eb.isNull("dept_id")),
+        ),
+    )
+    .orderAsc("id")
+    .pluck("id");
+assert(JSON.stringify(exprMatches) === "[1,2,3]", `ExprBuilder filter mismatch: ${JSON.stringify(exprMatches)}`);
+
+const arithAndCase = await db
+    .from("members")
+    .select({
+        id: col("id"),
+        displayTag: func("COALESCE", col("tag"), "none"),
+    })
+    .where((eb) =>
+        eb.and(
+            eb.in("dept_id", select("depts").select("id").where("id", ">=", 2)),
+            eb.notIn("id", select("members").select("id").where("score", "<", 0)),
+            eb.eq(
+                eb.sub(eb.div(eb.mul(eb.add(col("score"), 5), 2), 2), 5),
+                eb.neg(eb.neg(col("score"))),
+            ),
+            eb.eq(eb.byDialect("def", { sqlite: sql`'sq'`, postgres: sql`'pg'` }), "sq"),
+            eb.inList(eb.caseWhen([[eb.ge("score", 50), "high"]], "normal"), ["normal", "high"]),
+        ),
+    )
+    .where((eb) =>
+        eb.ge("score", eb.subquery(select("members").select(func("MIN", col("score"))))),
+    )
+    .orderAsc("id")
+    .all();
+assert(
+    arithAndCase.length === 3 &&
+        arithAndCase[0].id === 1 &&
+        arithAndCase[2].displayTag === "none",
+    `arithmetic/caseWhen/subquery failed: ${JSON.stringify(arithAndCase)}`,
+);
+
+const agg = await db
+    .from("members")
+    .select({
+        cnt: func("COUNT", "*"),
+        total: func("SUM", col("score")),
+        mean: func("AVG", col("score")),
+        low: func("MIN", col("score")),
+        high: func("MAX", col("score")),
+    })
+    .one();
+assert(
+    agg.cnt === 4 && agg.total === 175 && agg.low === 25 && agg.high === 75 && Math.abs(agg.mean - 43.75) < 0.01,
+    `aggregates failed: ${JSON.stringify(agg)}`,
+);
+
+const ebAggGroups = await db
+    .from("members")
+    .select("dept_id")
+    .whereNotNull("dept_id")
+    .groupBy("dept_id")
+    .having((eb) =>
+        eb.and(
+            eb.ge(eb.countAll(), 1),
+            eb.ge(eb.sum(col("score")), 10),
+            eb.ge(eb.avg(col("score")), 1),
+            eb.ge(eb.min(col("score")), 1),
+            eb.ge(eb.max(col("score")), 1),
+            eb.ne(eb.coalesce(col("dept_id"), 0), 0),
+        ),
+    )
+    .orderAsc("dept_id")
+    .pluck("dept_id");
+assert(JSON.stringify(ebAggGroups) === "[2,3]", `ExprBuilder aggregate having failed: ${JSON.stringify(ebAggGroups)}`);
+
+const emptyFrag = sql``;
+assert(emptyFrag.sql === "", "empty sql fragment preview failed");
+await expectDbError(() => emptyFrag.toSql("sqlite"), "SQL", "empty fragment toSql rejects empty SQL");
+const emptyJoin = sql.join([], ", ");
+assert(emptyJoin.sql === "", "empty sql.join preview failed");
+assert(sql`SELECT 1${emptyJoin}`.toSql("sqlite").sql === "SELECT 1", "empty sql.join interpolation failed");
+const nonemptyJoin = sql.join([col("id"), col("email")], " | ");
+assert(nonemptyJoin.toSql("sqlite").sql === '"id" | "email"', `sql.join mismatch: ${nonemptyJoin.toSql("sqlite").sql}`);
+
+// 9. UpdateBuilder & DeleteBuilder orWhere / colRef / expr forms
+const updatedIds = await db
+    .update("members")
+    .set("score", sql`score + 1`)
+    .where("id", 1)
+    .orWhere({ id: 2 })
+    .orWhere((eb) => eb.eq("id", 3))
+    .returning("id")
+    .all();
+assert(updatedIds.length === 3, `UpdateBuilder orWhere updated ${updatedIds.length}`);
+
+const delCount = await db
+    .deleteFrom("members")
+    .where("id", col("dept_id"))
+    .orWhere((eb) => eb.eq("id", 999))
+    .execute();
+assert(delCount.rowsAffected === 1, `DeleteBuilder orWhere colRef deleted ${delCount.rowsAffected}`);
+"##,
+    );
+}
+
+#[test]
+fn first_one_query_one_value_pluck_count_and_options_regressions() {
+    run_script(
+        "regressions_pagination.js",
+        r##"
+import { DbError, col, func, openSqlite, select } from "vael:db";
+
+function assert(cond, msg) {
+    if (!cond) throw new Error(msg);
+}
+
+async function expectDbError(fn, expectedCode, label) {
+    try {
+        await fn();
+    } catch (err) {
+        if (!(err instanceof DbError)) {
+            throw new Error(`${label}: expected DbError, got ${String(err)}`);
+        }
+        if (err.code !== expectedCode) {
+            throw new Error(`${label}: expected ${expectedCode}, got ${err.code} (${err.message})`);
+        }
+        return err;
+    }
+    throw new Error(`${label}: expected failure`);
+}
+
+await using db = await openSqlite(":memory:");
+await db.execute(`
+    CREATE TABLE items (
+        id INTEGER PRIMARY KEY,
+        cat TEXT NOT NULL,
+        name TEXT,
+        val INTEGER NOT NULL
+    )
+`);
+
+// Insert 1,500 rows (> default maxRows=1,000) in batches inside a transaction
+await db.transaction(async (tx) => {
+    const batch = [];
+    for (let i = 1; i <= 1500; i++) {
+        batch.push({
+            id: i,
+            cat: `c${i % 5}`,
+            name: i === 2 ? null : `item-${i}`,
+            val: i * 10,
+        });
+        if (batch.length === 250) {
+            await tx.insertInto("items").values(batch).execute();
+            batch.length = 0;
+        }
+    }
+});
+
+// .first(), .one(), queryOne(), and bound sql .first() / .one() must NOT Overflow on >1,000-row table
+const firstRow = await db.from("items").orderAsc("id").first();
+assert(firstRow && firstRow.id === 1, `first() failed: ${JSON.stringify(firstRow)}`);
+
+const oneRow = await db.from("items").where("id", 1450).one();
+assert(oneRow.id === 1450, `one() failed: ${JSON.stringify(oneRow)}`);
+
+const queryOneRow = await db.queryOne(select("items").where("id", 999));
+assert(queryOneRow && queryOneRow.id === 999, `queryOne() failed: ${JSON.stringify(queryOneRow)}`);
+
+const sqlFirst = await db.sql`SELECT id FROM items ORDER BY id DESC LIMIT 1`.first();
+assert(sqlFirst && sqlFirst.id === 1500, `sql.first() failed: ${JSON.stringify(sqlFirst)}`);
+
+const sqlOne = await db.sql`SELECT id FROM items WHERE id = ${777}`.one();
+assert(sqlOne.id === 777, `sql.one() failed: ${JSON.stringify(sqlOne)}`);
+
+// Cardinality check still fires when >1 row matches .one() / queryOne()
+const oneTooMany = await expectDbError(
+    () => db.from("items").one(),
+    "DATABASE",
+    "one() on 1500 rows",
+);
+assert(oneTooMany.databaseKind === "TooManyRows", `expected TooManyRows, got ${oneTooMany.databaseKind}`);
+await expectDbError(
+    () => db.queryOne(select("items")),
+    "CARDINALITY",
+    "queryOne() on 1500 rows",
+);
+
+// Explicit aliases, distinct, and set-ops with value() / pluck()
+const aliasedPluck = await db
+    .from("items")
+    .select({ label: col("name") })
+    .where("id", "<=", 3)
+    .orderAsc("id")
+    .pluck("label");
+assert(
+    JSON.stringify(aliasedPluck) === '["item-1",null,"item-3"]',
+    `aliased pluck failed: ${JSON.stringify(aliasedPluck)}`,
+);
+
+const aliasedValue = await db
+    .from("items")
+    .select({ total: func("COUNT", "*") })
+    .value("total");
+assert(aliasedValue === 1500, `aliased count value() failed: ${aliasedValue}`);
+
+const distinctPluck = await db
+    .from("items")
+    .select("cat")
+    .distinct()
+    .orderAsc("cat")
+    .pluck("cat");
+assert(
+    JSON.stringify(distinctPluck) === '["c0","c1","c2","c3","c4"]',
+    `distinct pluck failed: ${JSON.stringify(distinctPluck)}`,
+);
+
+const unionPluck = await db
+    .from("items")
+    .select("id")
+    .where("id", 10)
+    .union(select("items").select("id").where("id", 20))
+    .orderAsc("id")
+    .pluck("id");
+assert(JSON.stringify(unionPluck) === "[10,20]", `union pluck failed: ${JSON.stringify(unionPluck)}`);
+
+const unionValue = await db
+    .from("items")
+    .select("id")
+    .where("id", 42)
+    .union(select("items").select("id").where("id", 42))
+    .value("id");
+assert(unionValue === 42, `union value failed: ${unionValue}`);
+
+const missingValue = await db.from("items").where("id", -1).value("name");
+const sqlNullValue = await db.from("items").where("id", 2).value("name");
+assert(missingValue === null && sqlNullValue === null, "value() null contract mismatch");
+
+// count() error code must be INVALID_PARAM when combined with projection / distinct / limit
+await expectDbError(
+    () => db.from("items").select("id").count(),
+    "INVALID_PARAM",
+    "count() with explicit select",
+);
+await expectDbError(
+    () => db.from("items").distinct().count(),
+    "INVALID_PARAM",
+    "count() with distinct",
+);
+
+// options() merging across builder.options() and db.run / execute / query / queryOne
+const limited = select("items").select("id").orderAsc("id").limit(8).options({ maxRows: 5 });
+const mergeOverflowErr = await expectDbError(
+    () => db.query(limited, { maxBytes: 1024 * 1024 }),
+    "DATABASE",
+    "db.query preserves builder maxRows when call opts only set maxBytes",
+);
+assert(
+    mergeOverflowErr.databaseKind === "Overflow",
+    `expected Overflow databaseKind, got ${mergeOverflowErr.databaseKind}`,
+);
+const overridingLimit = await db.query(limited, { maxRows: 10 });
+assert(overridingLimit.length === 8, "explicit call option overrides builder maxRows");
+
+const oneWithBuilderOpts = await db.queryOne(
+    select("items").select("id").where("id", 5).options({ maxBytes: 65536, maxRows: 1 }),
+);
+assert(oneWithBuilderOpts && oneWithBuilderOpts.id === 5, "queryOne preserves builder options");
+
+// queryOne preserves timeoutMs from builder.options() (rejected as Unsupported by SQLite)
+const oneTimeoutErr = await expectDbError(
+    () => db.queryOne(select("items").select("id").where("id", 5).options({ timeoutMs: 5000 })),
+    "DATABASE",
+    "queryOne preserves builder timeoutMs",
+);
+assert(
+    oneTimeoutErr.databaseKind === "Unsupported",
+    `expected Unsupported databaseKind, got ${oneTimeoutErr.databaseKind}`,
+);
+"##,
+    );
+}
+
+#[test]
+fn savepoint_concurrency_rollback_poison_and_v8_hardening_regressions() {
+    run_script(
+        "security_savepoints.js",
+        r##"
+import {
+    DbError,
+    col,
+    open,
+    openSqlite,
+    select,
+    sql,
+    table,
+} from "vael:db";
+
+function assert(cond, msg) {
+    if (!cond) throw new Error(msg);
+}
+
+async function expectDbError(fn, expectedCode, label) {
+    try {
+        await fn();
+    } catch (err) {
+        if (!(err instanceof DbError)) {
+            throw new Error(`${label}: expected DbError, got ${String(err)}`);
+        }
+        if (err.code !== expectedCode) {
+            throw new Error(`${label}: expected ${expectedCode}, got ${err.code} (${err.message})`);
+        }
+        return err;
+    }
+    throw new Error(`${label}: expected failure`);
+}
+
+await using db = await openSqlite(":memory:");
+await db.execute("CREATE TABLE log (id INTEGER PRIMARY KEY, note TEXT NOT NULL)");
+
+// 1. Concurrent overlapping tx.savepoint() on same tx must fail closed ("SQL"),
+// while sequential & nested savepoints work, and await using tx does not throw.
+let releaseHold;
+const hold = new Promise((r) => {
+    releaseHold = r;
+});
+await db.transaction(async (tx) => {
+    await using _scopedTx = tx;
+    const p1 = tx.savepoint("sp_a", async (sp) => {
+        await sp.insertInto("log").values({ id: 1, note: "first" }).execute();
+        // Nested savepoint inside active child sp MUST succeed
+        await sp.savepoint("sp_nested", async (inner) => {
+            await inner.insertInto("log").values({ id: 2, note: "nested" }).execute();
+        });
+        await hold;
+    });
+    // Yield one microtask so sp_a is active, then try concurrent overlapping tx.savepoint()
+    await Promise.resolve();
+    const p2Err = await expectDbError(
+        () => tx.savepoint("sp_b", async () => {}),
+        "SQL",
+        "concurrent overlapping tx.savepoint()",
+    );
+    assert(p2Err.code === "SQL", "concurrent savepoint code");
+    releaseHold();
+    await p1;
+    // Sequential savepoint after sp_a finishes MUST succeed
+    await tx.savepoint("sp_seq", async (sp) => {
+        await sp.insertInto("log").values({ id: 3, note: "sequential" }).execute();
+    });
+});
+const rowsAfterSp = await db.from("log").orderAsc("id").all();
+assert(rowsAfterSp.length === 3, `expected 3 committed rows, got ${rowsAfterSp.length}`);
+
+// 2. Thrown error inside savepoint rolls back ONLY savepoint work while preserving outer tx work
+await db.transaction(async (tx) => {
+    await tx.insertInto("log").values({ id: 98, note: "outer_survives" }).execute();
+    let spErr = null;
+    try {
+        await tx.savepoint("sp_rollback_only", async (sp) => {
+            await sp.insertInto("log").values({ id: 99, note: "must_be_rolled_back" }).execute();
+            throw new Error("rollback inner savepoint only");
+        });
+    } catch (err) {
+        spErr = err;
+    }
+    if (!spErr || spErr.message !== "rollback inner savepoint only") {
+        throw new Error(`expected inner savepoint error, got ${spErr}`);
+    }
+});
+const outerSurvives = await db.from("log").where("id", 98).first();
+const innerRolledBack = await db.from("log").where("id", 99).first();
+assert(outerSurvives && outerSurvives.note === "outer_survives", "outer tx insert lost");
+assert(innerRolledBack === null, "rolled-back savepoint work committed!");
+
+// 3. WeakMap branding rejects forged __vaelDbKind objects
+const spoofed = [
+    ["SelectBuilder", { __vaelDbKind: "SelectBuilder", ast: { kind: "select" }, params: [] }],
+    ["SqlFragment", { __vaelDbKind: "SqlFragment", segments: [{ kind: "text", text: "1" }] }],
+    ["DbColumnRef", { __vaelDbKind: "DbColumnRef", column: "id" }],
+    ["DbExpr", { __vaelDbKind: "DbExpr", kind: "col", column: "id" }],
+    ["DbTableRef", { __vaelDbKind: "DbTableRef", table: "log" }],
+    ["DbTypedParam", { __vaelDbKind: "DbTypedParam", dbType: "uuid", value: "00000000-0000-0000-0000-000000000000" }],
+];
+for (const [label, fake] of spoofed) {
+    await expectDbError(
+        () => db.from("log").select("id").where("id", "=", fake).toSql(),
+        "INVALID_PARAM",
+        `WeakMap reject spoofed ${label} in where()`,
+    );
+}
+let querySpoofErr = null;
+try {
+    await db.query(spoofed[0][1]);
+} catch (err) {
+    querySpoofErr = err;
+}
+assert(
+    querySpoofErr instanceof TypeError ||
+        (querySpoofErr instanceof DbError && querySpoofErr.code === "INVALID_PARAM"),
+    `WeakMap reject spoofed SelectBuilder in db.query(): got ${querySpoofErr}`,
+);
+await expectDbError(
+    () => db.sql`SELECT ${spoofed[1][1]}`.all(),
+    "INVALID_PARAM",
+    "WeakMap reject spoofed SqlFragment in db.sql",
+);
+
+// 4. open() rejects Proxy, toJSON, and accessor getters cleanly without running traps
+let trapFired = false;
+const proxyCfg = new Proxy(
+    { driver: "sqlite", database: ":memory:" },
+    {
+        get() {
+            trapFired = true;
+            return ":memory:";
+        },
+        ownKeys() {
+            trapFired = true;
+            return ["driver", "database"];
+        },
+    },
+);
+async function expectConfigOrInvalidParam(fn, label) {
+    let caught = null;
+    try {
+        await fn();
+    } catch (err) {
+        caught = err;
+    }
+    if (!(caught instanceof DbError) || (caught.code !== "CONFIG" && caught.code !== "INVALID_PARAM")) {
+        throw new Error(`${label}: expected CONFIG/INVALID_PARAM, got ${caught?.code}: ${caught?.message}`);
+    }
+}
+await expectConfigOrInvalidParam(() => open(proxyCfg), "open(Proxy)");
+const getterCfg = { driver: "sqlite" };
+Object.defineProperty(getterCfg, "database", {
+    enumerable: true,
+    get() {
+        trapFired = true;
+        return ":memory:";
+    },
+});
+await expectConfigOrInvalidParam(() => open(getterCfg), "open(getter)");
+const toJsonCfg = {
+    driver: "sqlite",
+    database: ":memory:",
+    toJSON() {
+        trapFired = true;
+        return {};
+    },
+};
+await expectConfigOrInvalidParam(() => open(toJsonCfg), "open(toJSON)");
+assert(!trapFired, "open() must not invoke Proxy/getter/toJSON traps");
+
+// 5. orderBy() rejects Proxy, getter, and unknown option keys
+await expectDbError(
+    () => select("log").orderAsc("id", new Proxy({}, { get() { trapFired = true; } })),
+    "INVALID_PARAM",
+    "orderAsc(Proxy)",
+);
+const getterOpts = {};
+Object.defineProperty(getterOpts, "nulls", {
+    enumerable: true,
+    get() {
+        trapFired = true;
+        return "first";
+    },
+});
+await expectDbError(() => select("log").orderAsc("id", getterOpts), "INVALID_PARAM", "orderAsc(getter)");
+await expectDbError(() => select("log").orderAsc("id", { unknownKey: true }), "INVALID_PARAM", "orderAsc(unknownKey)");
+assert(!trapFired, "orderAsc must not invoke Proxy/getter traps");
+
+// 6. Array.prototype tamper resilience (sparse/iterator/index getters bypassed)
+let arrayHookFired = false;
+const origIter = Array.prototype[Symbol.iterator];
+Object.defineProperty(Array.prototype, Symbol.iterator, {
+    configurable: true,
+    value() {
+        arrayHookFired = true;
+        return [].values();
+    },
+});
+try {
+    const res = await db.from("log").select("id").where((eb) => eb.in("id", [1, 2])).orderAsc("id").pluck("id");
+    assert(JSON.stringify(res) === "[1,2]", "dense array read bypassed tampered Array.prototype[Symbol.iterator]");
+    assert(!arrayHookFired, "Array.prototype[Symbol.iterator] must not be called");
+} finally {
+    Object.defineProperty(Array.prototype, Symbol.iterator, {
+        configurable: true,
+        writable: true,
+        enumerable: false,
+        value: origIter,
+    });
+}
+
+// 7. Cumulative Raw-param DoS rejection (> 4,096 total params across multiple Raw fragments)
+const manyFrags = [];
+const chunk = new Array(110).fill(1);
+const placeholders = chunk.map(() => "?").join(",");
+for (let i = 0; i < 40; i++) {
+    manyFrags.push(sql.raw(`id IN (${placeholders})`, chunk));
+}
+await expectDbError(
+    () => db.from("log").select("id").where(sql`(${sql.join(manyFrags, " OR ")})`).all(),
+    "INVALID_PARAM",
+    "cumulative Raw-param DoS > 4096",
+);
+
+// 8. sanity verify col/table builders unaffected
+assert(
+    select(table("log")).toSql("sqlite").sql === 'SELECT * FROM "log"' &&
+        col("id").column === "id",
+    "table/col baseline",
+);
+"##,
+    );
+}

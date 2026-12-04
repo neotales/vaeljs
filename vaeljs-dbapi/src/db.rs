@@ -805,6 +805,12 @@ impl Db {
 
     /// Closes the pool and waits for background worker/connection cleanup.
     pub async fn close(self) {
+        self.close_shared().await;
+    }
+
+    /// Initiates pool shutdown and waits for background worker/connection cleanup
+    /// without consuming `self`.
+    pub async fn close_shared(&self) {
         #[cfg(any(
             feature = "sqlite",
             feature = "postgres",
@@ -816,6 +822,20 @@ impl Db {
             let pool = self.backend.as_pool();
             pool.close();
             let _ = pool.wait_for_cleanup_async().await;
+        }
+    }
+
+    /// Initiates pool shutdown without awaiting background worker/connection cleanup.
+    pub fn initiate_close(&self) {
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            self.backend.as_pool().close();
         }
     }
 

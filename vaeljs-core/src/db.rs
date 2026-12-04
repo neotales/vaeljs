@@ -14,6 +14,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use deno_core::FromV8;
@@ -41,7 +42,16 @@ const MAX_SAFE_INTEGER_I64: i64 = 9_007_199_254_740_991;
 pub(crate) const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 
 /// Upper bound on positional or named parameters accepted for a single statement.
-const MAX_DB_PARAMS: usize = 4_096;
+pub(crate) const MAX_DB_PARAMS: usize = 4_096;
+
+/// Hard ceiling on SQL text arguments (4 MiB).
+pub(crate) const MAX_SQL_LEN: usize = 4 * 1024 * 1024;
+
+/// Hard ceiling on serialized JSON configuration strings (64 KiB).
+pub(crate) const MAX_CONFIG_JSON_LEN: usize = 64 * 1024;
+
+const MAX_CONFIG_DEPTH: usize = 4;
+const MAX_CONFIG_KEYS: usize = 32;
 
 /// Hard ceiling on per-query `maxRows`.
 const MAX_QUERY_ROWS: usize = 100_000;
@@ -209,8 +219,66 @@ impl From<DbError> for DbOpError {
 }
 
 /// Resource storing an open [`vaeljs_dbapi::Db`] pool handle.
+#[derive(Clone)]
 struct DbHandleResource {
     db: Arc<Db>,
+    active_txs: Arc<AtomicUsize>,
+    closed: Arc<AtomicBool>,
+}
+
+impl DbHandleResource {
+    fn new(db: Db) -> Self {
+        Self {
+            db: Arc::new(db),
+            active_txs: Arc::new(AtomicUsize::new(0)),
+            closed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+struct ActiveTxGuard {
+    db: Arc<Db>,
+    active_txs: Arc<AtomicUsize>,
+    closed: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl ActiveTxGuard {
+    fn new(db: Arc<Db>, active_txs: Arc<AtomicUsize>, closed: Arc<AtomicBool>) -> Self {
+        active_txs.fetch_add(1, Ordering::SeqCst);
+        Self {
+            db,
+            active_txs,
+            closed,
+            armed: true,
+        }
+    }
+
+    async fn finish(mut self) {
+        self.armed = false;
+        if self.active_txs.fetch_sub(1, Ordering::SeqCst) == 1 && self.closed.load(Ordering::SeqCst)
+        {
+            self.db.close_shared().await;
+        }
+    }
+}
+
+impl Drop for ActiveTxGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        if self.active_txs.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.closed.load(Ordering::SeqCst)
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let db = Arc::clone(&self.db);
+            handle.spawn(async move {
+                db.close_shared().await;
+            });
+        }
+    }
 }
 
 impl Resource for DbHandleResource {
@@ -323,12 +391,69 @@ impl<'a> FromV8<'a> for DbTextInput {
                 "expected a string argument",
             ))));
         };
+        if string.utf8_length(scope) > MAX_SQL_LEN {
+            return Ok(Self(Err(DbOpError::new(
+                DbErrorCode::Sql,
+                "SQL string argument exceeds 4 MiB limit",
+            ))));
+        }
         Ok(Self(copy_v8_string(
             scope,
             string,
             DbErrorCode::Sql,
             "string argument is not valid UTF-8",
         )))
+    }
+}
+
+/// Strict `open()` configuration string or plain object parsed synchronously from V8.
+struct DbConfigInput(Result<String, DbOpError>);
+
+impl<'a> FromV8<'a> for DbConfigInput {
+    type Error = JsErrorBox;
+
+    fn from_v8<'i>(
+        scope: &mut v8::PinScope<'a, 'i>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        let res = (|| {
+            if value.is_string() {
+                let string = v8::Local::<v8::String>::try_from(value).map_err(|_| {
+                    DbOpError::new(DbErrorCode::Config, "configuration must be a string")
+                })?;
+                if string.utf8_length(scope) > MAX_CONFIG_JSON_LEN {
+                    return Err(DbOpError::new(
+                        DbErrorCode::Config,
+                        "configuration JSON exceeds 64 KiB limit",
+                    ));
+                }
+                let raw = copy_v8_string(
+                    scope,
+                    string,
+                    DbErrorCode::Config,
+                    "configuration must be valid UTF-8",
+                )?;
+                return normalize_config_json(&raw);
+            }
+            if value.is_object() && !value.is_proxy() && !value.is_array() {
+                let json = v8_config_to_json(scope, value, 0)?;
+                let raw = serde_json::to_string(&json).map_err(|_| {
+                    DbOpError::new(DbErrorCode::Config, "configuration could not be serialized")
+                })?;
+                if raw.len() > MAX_CONFIG_JSON_LEN {
+                    return Err(DbOpError::new(
+                        DbErrorCode::Config,
+                        "configuration JSON exceeds 64 KiB limit",
+                    ));
+                }
+                return normalize_config_json(&raw);
+            }
+            Err(DbOpError::new(
+                DbErrorCode::Config,
+                "configuration must be a JSON object or string",
+            ))
+        })();
+        Ok(Self(res))
     }
 }
 
@@ -419,28 +544,28 @@ impl<'a> ToV8<'a> for DbOpOutcome {
         let object = response(scope);
         match self {
             Self::Handle { id, dialect } => {
-                set(scope, object, "ok", v8::Boolean::new(scope, true).into());
+                set(scope, object, "ok", v8::Boolean::new(scope, true).into())?;
                 set(
                     scope,
                     object,
                     "id",
                     v8::Number::new(scope, f64::from(id)).into(),
-                );
-                set_string(scope, object, "dialect", dialect);
+                )?;
+                set_string(scope, object, "dialect", dialect)?;
             }
             Self::Unit => {
-                set(scope, object, "ok", v8::Boolean::new(scope, true).into());
+                set(scope, object, "ok", v8::Boolean::new(scope, true).into())?;
             }
             Self::Bool(b) => {
-                set(scope, object, "ok", v8::Boolean::new(scope, true).into());
-                set(scope, object, "value", v8::Boolean::new(scope, b).into());
+                set(scope, object, "ok", v8::Boolean::new(scope, true).into())?;
+                set(scope, object, "value", v8::Boolean::new(scope, b).into())?;
             }
             Self::Execute { rows_affected } => {
                 let value = u64_to_v8(scope, rows_affected);
                 let result_obj = v8::Object::new(scope);
-                set(scope, result_obj, "rowsAffected", value);
-                set(scope, object, "ok", v8::Boolean::new(scope, true).into());
-                set(scope, object, "value", result_obj.into());
+                set(scope, result_obj, "rowsAffected", value)?;
+                set(scope, object, "ok", v8::Boolean::new(scope, true).into())?;
+                set(scope, object, "value", result_obj.into())?;
             }
             Self::Rows(rows) => {
                 let mut js_rows = Vec::with_capacity(rows.len());
@@ -453,14 +578,14 @@ impl<'a> ToV8<'a> for DbOpOutcome {
                                 DbErrorCode::Database,
                                 "database row value could not be converted to JS",
                             ),
-                        );
+                        )?;
                         return Ok(object.into());
                     };
                     js_rows.push(js_row.into());
                 }
                 let array = v8::Array::new_with_elements(scope, &js_rows);
-                set(scope, object, "ok", v8::Boolean::new(scope, true).into());
-                set(scope, object, "value", array.into());
+                set(scope, object, "ok", v8::Boolean::new(scope, true).into())?;
+                set(scope, object, "value", array.into())?;
             }
             Self::Row(Some(row)) | Self::RequiredRow(row) => {
                 let Some(js_row) = row_to_v8(scope, &row) else {
@@ -471,15 +596,15 @@ impl<'a> ToV8<'a> for DbOpOutcome {
                             DbErrorCode::Database,
                             "database row value could not be converted to JS",
                         ),
-                    );
+                    )?;
                     return Ok(object.into());
                 };
-                set(scope, object, "ok", v8::Boolean::new(scope, true).into());
-                set(scope, object, "value", js_row.into());
+                set(scope, object, "ok", v8::Boolean::new(scope, true).into())?;
+                set(scope, object, "value", js_row.into())?;
             }
             Self::Row(None) => {
-                set(scope, object, "ok", v8::Boolean::new(scope, true).into());
-                set(scope, object, "value", v8::null(scope).into());
+                set(scope, object, "ok", v8::Boolean::new(scope, true).into())?;
+                set(scope, object, "value", v8::null(scope).into())?;
             }
             Self::Rendered { sql, params } => {
                 let Some(sql_v8) = v8::String::new(scope, &sql) else {
@@ -487,12 +612,12 @@ impl<'a> ToV8<'a> for DbOpOutcome {
                         scope,
                         object,
                         DbOpError::new(DbErrorCode::Sql, "rendered SQL could not be allocated"),
-                    );
+                    )?;
                     return Ok(object.into());
                 };
                 let mut js_params = Vec::with_capacity(params.len());
-                for param in &params {
-                    let Some(v) = value_to_v8(scope, param) else {
+                for param in params {
+                    let Some(v) = owned_value_to_v8(scope, param) else {
                         set_failure(
                             scope,
                             object,
@@ -500,20 +625,20 @@ impl<'a> ToV8<'a> for DbOpOutcome {
                                 DbErrorCode::Database,
                                 "rendered parameter value could not be converted to JS",
                             ),
-                        );
+                        )?;
                         return Ok(object.into());
                     };
                     js_params.push(v);
                 }
                 let params_arr = v8::Array::new_with_elements(scope, &js_params);
                 let rendered_obj = v8::Object::new(scope);
-                set(scope, rendered_obj, "sql", sql_v8.into());
-                set(scope, rendered_obj, "params", params_arr.into());
-                set(scope, object, "ok", v8::Boolean::new(scope, true).into());
-                set(scope, object, "value", rendered_obj.into());
+                set(scope, rendered_obj, "sql", sql_v8.into())?;
+                set(scope, rendered_obj, "params", params_arr.into())?;
+                set(scope, object, "ok", v8::Boolean::new(scope, true).into())?;
+                set(scope, object, "value", rendered_obj.into())?;
             }
             Self::Err(error) => {
-                set_failure(scope, object, error);
+                set_failure(scope, object, error)?;
             }
         }
         Ok(object.into())
@@ -530,11 +655,12 @@ pub(crate) fn set<'s>(
     object: v8::Local<'s, v8::Object>,
     name: &str,
     value: v8::Local<'s, v8::Value>,
-) {
+) -> Result<(), JsErrorBox> {
     let Some(key) = v8::String::new(scope, name) else {
-        return;
+        return Err(JsErrorBox::generic("V8 property key allocation failed"));
     };
     object.create_data_property(scope, key.into(), value);
+    Ok(())
 }
 
 pub(crate) fn set_string<'s>(
@@ -542,31 +668,32 @@ pub(crate) fn set_string<'s>(
     object: v8::Local<'s, v8::Object>,
     name: &str,
     value: &str,
-) {
+) -> Result<(), JsErrorBox> {
     let Some(value) = v8::String::new(scope, value) else {
-        return;
+        return Err(JsErrorBox::generic("V8 string allocation failed"));
     };
-    set(scope, object, name, value.into());
+    set(scope, object, name, value.into())
 }
 
 fn set_failure<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     object: v8::Local<'s, v8::Object>,
     error: DbOpError,
-) {
-    set(scope, object, "ok", v8::Boolean::new(scope, false).into());
-    set_string(scope, object, "name", "DbError");
-    set_string(scope, object, "code", error.code.as_str());
-    set_string(scope, object, "message", error.message);
+) -> Result<(), JsErrorBox> {
+    set(scope, object, "ok", v8::Boolean::new(scope, false).into())?;
+    set_string(scope, object, "name", "DbError")?;
+    set_string(scope, object, "code", error.code.as_str())?;
+    set_string(scope, object, "message", error.message)?;
     if let Some(kind) = error.database_kind {
-        set_string(scope, object, "databaseKind", kind);
+        set_string(scope, object, "databaseKind", kind)?;
     }
     if let Some(reason) = error.reason {
-        set_string(scope, object, "reason", reason);
+        set_string(scope, object, "reason", reason)?;
     }
     if let Some(constraint_kind) = error.constraint_kind {
-        set_string(scope, object, "constraintKind", constraint_kind);
+        set_string(scope, object, "constraintKind", constraint_kind)?;
     }
+    Ok(())
 }
 
 pub(crate) fn copy_v8_string(
@@ -924,9 +1051,10 @@ fn parse_typed_param<'s>(
     }
 }
 
-fn js_value_to_value<'s>(
+pub(crate) fn js_value_to_value_cached<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
+    cached_proto: &mut Option<v8::Local<'s, v8::Value>>,
 ) -> Result<Value, DbOpError> {
     if value.is_null() {
         return Ok(Value::Null(DbType::Untyped));
@@ -977,7 +1105,7 @@ fn js_value_to_value<'s>(
     if value.is_object() && !value.is_proxy() {
         let object = v8::Local::<v8::Object>::try_from(value)
             .map_err(|_| DbOpError::invalid_param("invalid parameter object"))?;
-        if is_plain_object(scope, object, value) {
+        if is_plain_object_cached(scope, object, value, cached_proto) {
             return parse_typed_param(scope, object);
         }
     }
@@ -986,17 +1114,23 @@ fn js_value_to_value<'s>(
     ))
 }
 
-fn js_value_to_param<'s>(
+fn js_value_to_param_cached<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
+    cached_proto: &mut Option<v8::Local<'s, v8::Value>>,
 ) -> Result<Param, DbOpError> {
-    Ok(Param::from_value(js_value_to_value(scope, value)?))
+    Ok(Param::from_value(js_value_to_value_cached(
+        scope,
+        value,
+        cached_proto,
+    )?))
 }
 
-pub(crate) fn is_plain_object<'s>(
+pub(crate) fn is_plain_object_cached<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     object: v8::Local<'s, v8::Object>,
     value: v8::Local<'s, v8::Value>,
+    cached_object_proto: &mut Option<v8::Local<'s, v8::Value>>,
 ) -> bool {
     if value.is_array()
         || value.is_typed_array()
@@ -1018,10 +1152,181 @@ pub(crate) fn is_plain_object<'s>(
     if proto.is_null() {
         return true;
     }
-    let plain = v8::Object::new(scope);
-    plain
-        .get_prototype(scope)
-        .is_some_and(|object_proto| proto.strict_equals(object_proto))
+    let object_proto = match *cached_object_proto {
+        Some(cached) => cached,
+        None => {
+            let plain = v8::Object::new(scope);
+            let Some(p) = plain.get_prototype(scope) else {
+                return false;
+            };
+            *cached_object_proto = Some(p);
+            p
+        }
+    };
+    proto.strict_equals(object_proto)
+}
+
+pub(crate) fn is_plain_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+    value: v8::Local<'s, v8::Value>,
+) -> bool {
+    let mut cached = None;
+    is_plain_object_cached(scope, object, value, &mut cached)
+}
+
+pub(crate) fn own_plain_entries<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    err_code: DbErrorCode,
+    err_msg: &'static str,
+    cached_object_proto: &mut Option<v8::Local<'s, v8::Value>>,
+) -> Result<Vec<(String, v8::Local<'s, v8::Value>)>, DbOpError> {
+    if value.is_proxy() || !value.is_object() {
+        return Err(DbOpError::new(err_code, err_msg));
+    }
+    let obj =
+        v8::Local::<v8::Object>::try_from(value).map_err(|_| DbOpError::new(err_code, err_msg))?;
+    if !is_plain_object_cached(scope, obj, value, cached_object_proto) {
+        return Err(DbOpError::new(err_code, err_msg));
+    }
+    let Some(keys) = obj.get_own_property_names(
+        scope,
+        v8::GetPropertyNamesArgs {
+            mode: v8::KeyCollectionMode::OwnOnly,
+            property_filter: v8::PropertyFilter::ONLY_ENUMERABLE | v8::PropertyFilter::SKIP_SYMBOLS,
+            index_filter: v8::IndexFilter::IncludeIndices,
+            key_conversion: v8::KeyConversionMode::ConvertToString,
+        },
+    ) else {
+        return Err(DbOpError::new(err_code, err_msg));
+    };
+    let len = keys.length();
+    if len as usize > 1_024 {
+        return Err(DbOpError::new(
+            err_code,
+            "object property count exceeds limit",
+        ));
+    }
+    let mut pairs = Vec::with_capacity(len as usize);
+    for idx in 0..len {
+        let Some(k_val) = keys.get_index(scope, idx) else {
+            return Err(DbOpError::new(err_code, err_msg));
+        };
+        let Ok(k_str) = v8::Local::<v8::String>::try_from(k_val) else {
+            return Err(DbOpError::new(err_code, err_msg));
+        };
+        let key_name = copy_v8_string(scope, k_str, err_code, err_msg)?;
+        let prop_val = descriptor_data_value(scope, obj, k_str.into())?;
+        pairs.push((key_name, prop_val));
+    }
+    Ok(pairs)
+}
+
+pub(crate) fn v8_config_to_json<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    value: v8::Local<'a, v8::Value>,
+    depth: usize,
+) -> Result<serde_json::Value, DbOpError> {
+    let mut cached_proto = None;
+    v8_config_to_json_inner(scope, value, depth, &mut cached_proto)
+}
+
+fn v8_config_to_json_inner<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    value: v8::Local<'a, v8::Value>,
+    depth: usize,
+    cached_proto: &mut Option<v8::Local<'a, v8::Value>>,
+) -> Result<serde_json::Value, DbOpError> {
+    if depth > MAX_CONFIG_DEPTH {
+        return Err(DbOpError::new(
+            DbErrorCode::Config,
+            "DbConfig nesting depth exceeded",
+        ));
+    }
+    if value.is_proxy() {
+        return Err(DbOpError::new(
+            DbErrorCode::Config,
+            "DbConfig must not contain proxies",
+        ));
+    }
+    if value.is_null() {
+        return Ok(serde_json::Value::Null);
+    }
+    if value.is_boolean() {
+        return Ok(serde_json::Value::Bool(value.boolean_value(scope)));
+    }
+    if value.is_number() {
+        let n = value.number_value(scope).ok_or_else(|| {
+            DbOpError::new(DbErrorCode::Config, "DbConfig number could not be read")
+        })?;
+        if !n.is_finite() {
+            return Err(DbOpError::new(
+                DbErrorCode::Config,
+                "DbConfig number must be finite",
+            ));
+        }
+        if n.fract() == 0.0 && (0.0..=MAX_SAFE_INTEGER_F64).contains(&n) {
+            return Ok(serde_json::Value::Number(serde_json::Number::from(
+                n as u64,
+            )));
+        }
+        let num = serde_json::Number::from_f64(n).ok_or_else(|| {
+            DbOpError::new(
+                DbErrorCode::Config,
+                "DbConfig number is not JSON-representable",
+            )
+        })?;
+        return Ok(serde_json::Value::Number(num));
+    }
+    if value.is_string() {
+        let string = v8::Local::<v8::String>::try_from(value).map_err(|_| {
+            DbOpError::new(DbErrorCode::Config, "DbConfig string must be valid UTF-8")
+        })?;
+        if string.utf8_length(scope) > MAX_CONFIG_JSON_LEN {
+            return Err(DbOpError::new(
+                DbErrorCode::Config,
+                "DbConfig string exceeds maximum length",
+            ));
+        }
+        let s = copy_v8_string(
+            scope,
+            string,
+            DbErrorCode::Config,
+            "DbConfig string must be valid UTF-8",
+        )?;
+        return Ok(serde_json::Value::String(s));
+    }
+    if value.is_object() {
+        let entries = own_plain_entries(
+            scope,
+            value,
+            DbErrorCode::Config,
+            "DbConfig must be a plain object",
+            cached_proto,
+        )?;
+        if entries.len() > MAX_CONFIG_KEYS {
+            return Err(DbOpError::new(
+                DbErrorCode::Config,
+                "DbConfig has too many fields",
+            ));
+        }
+        let mut map = serde_json::Map::new();
+        for (k, v) in entries {
+            if v.is_undefined() {
+                continue;
+            }
+            map.insert(
+                k,
+                v8_config_to_json_inner(scope, v, depth + 1, cached_proto)?,
+            );
+        }
+        return Ok(serde_json::Value::Object(map));
+    }
+    Err(DbOpError::new(
+        DbErrorCode::Config,
+        "DbConfig contains an unsupported value type",
+    ))
 }
 
 pub(crate) fn descriptor_data_value<'s>(
@@ -1105,16 +1410,18 @@ fn parse_params<'s>(
         let mut out = Vec::new();
         out.try_reserve_exact(len)
             .map_err(|_| DbOpError::invalid_param("positional parameter allocation failed"))?;
+        let mut cached_proto = None;
         for index in 0..len_u32 {
             let item = own_array_element(scope, array, index)?;
-            out.push(js_value_to_param(scope, item)?);
+            out.push(js_value_to_param_cached(scope, item, &mut cached_proto)?);
         }
         return Ok(Params::positional(out));
     }
     if value.is_object() {
         let object = v8::Local::<v8::Object>::try_from(value)
             .map_err(|_| DbOpError::invalid_param("named parameters must be a plain object"))?;
-        if !is_plain_object(scope, object, value) {
+        let mut cached_proto = None;
+        if !is_plain_object_cached(scope, object, value, &mut cached_proto) {
             return Err(DbOpError::invalid_param(
                 "parameters must be undefined, null, an array, or a plain object",
             ));
@@ -1162,7 +1469,7 @@ fn parse_params<'s>(
                 "named parameter key must be valid UTF-8",
             )?;
             let prop_val = descriptor_data_value(scope, object, key_str.into())?;
-            let param = js_value_to_param(scope, prop_val)?;
+            let param = js_value_to_param_cached(scope, prop_val, &mut cached_proto)?;
             pairs.push((name, param));
         }
         return Ok(Params::named(pairs));
@@ -1307,6 +1614,23 @@ pub(crate) fn u64_to_v8<'s>(
 
 fn bytes_to_v8<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    bytes: &[u8],
+) -> Option<v8::Local<'s, v8::Uint8Array>> {
+    let length = bytes.len();
+    if length == 0 {
+        let buffer = v8::ArrayBuffer::new(scope, 0);
+        return v8::Uint8Array::new(scope, buffer, 0, 0);
+    }
+    let buffer = v8::ArrayBuffer::new(scope, length);
+    let store = buffer.get_backing_store();
+    for (dst, &src) in store.iter().zip(bytes.iter()) {
+        dst.set(src);
+    }
+    v8::Uint8Array::new(scope, buffer, 0, length)
+}
+
+fn owned_bytes_to_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     bytes: Vec<u8>,
 ) -> Option<v8::Local<'s, v8::Uint8Array>> {
     let length = bytes.len();
@@ -1318,6 +1642,16 @@ fn bytes_to_v8<'s>(
     let store = store.make_shared();
     let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
     v8::Uint8Array::new(scope, buffer, 0, length)
+}
+
+fn owned_value_to_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: Value,
+) -> Option<v8::Local<'s, v8::Value>> {
+    match value {
+        Value::Bytes(bytes) => owned_bytes_to_v8(scope, bytes).map(Into::into),
+        other => value_to_v8(scope, &other),
+    }
 }
 
 fn value_to_v8<'s>(
@@ -1336,7 +1670,7 @@ fn value_to_v8<'s>(
         }
         Value::F64(n) => Some(v8::Number::new(scope, *n).into()),
         Value::Text(text) => v8::String::new(scope, text).map(Into::into),
-        Value::Bytes(bytes) => bytes_to_v8(scope, bytes.clone()).map(Into::into),
+        Value::Bytes(bytes) => bytes_to_v8(scope, bytes).map(Into::into),
         Value::Uuid(bytes) => {
             let formatted = vaeljs_dbapi::wire::format_uuid_bytes(bytes);
             v8::String::new(scope, &formatted).map(Into::into)
@@ -1450,6 +1784,17 @@ pub(crate) fn get_db(state: &Rc<RefCell<OpState>>, rid: ResourceId) -> Result<Ar
     Ok(Arc::clone(&resource.db))
 }
 
+fn get_db_resource(
+    state: &Rc<RefCell<OpState>>,
+    rid: ResourceId,
+) -> Result<DbHandleResource, DbOpError> {
+    let state = state.borrow();
+    let Ok(resource) = state.resource_table.get::<DbHandleResource>(rid) else {
+        return Err(DbOpError::closed());
+    };
+    Ok((*resource).clone())
+}
+
 fn get_tx(
     state: &Rc<RefCell<OpState>>,
     tx_rid: ResourceId,
@@ -1522,21 +1867,14 @@ pub(crate) fn ensure_tokio_runtime() -> Result<(), DbOpError> {
 #[op2]
 async fn op_vael_db_open(
     state: Rc<RefCell<OpState>>,
-    #[scoped] config_json: DbTextInput,
+    #[scoped] config_json: DbConfigInput,
 ) -> DbOpOutcome {
     if let Err(err) = ensure_tokio_runtime() {
         return DbOpOutcome::Err(err);
     }
     let json = match config_json.0 {
-        Ok(json) => match normalize_config_json(&json) {
-            Ok(normalized) => normalized,
-            Err(err) => return DbOpOutcome::Err(err),
-        },
-        Err(mut err) => {
-            err.code = DbErrorCode::Config;
-            err.message = "configuration must be valid UTF-8";
-            return DbOpOutcome::Err(err);
-        }
+        Ok(normalized) => normalized,
+        Err(err) => return DbOpOutcome::Err(err),
     };
     match Db::open_json(&json).await {
         Ok(db) => {
@@ -1544,7 +1882,7 @@ async fn op_vael_db_open(
             let rid = state
                 .borrow_mut()
                 .resource_table
-                .add(DbHandleResource { db: Arc::new(db) });
+                .add(DbHandleResource::new(db));
             DbOpOutcome::Handle { id: rid, dialect }
         }
         Err(error) => DbOpOutcome::Err(error.into()),
@@ -1560,7 +1898,15 @@ async fn op_vael_db_open_sqlite(
         return DbOpOutcome::Err(err);
     }
     let database = match database.0 {
-        Ok(db) => db,
+        Ok(db) => {
+            if db.len() > MAX_CONFIG_JSON_LEN {
+                return DbOpOutcome::Err(DbOpError::new(
+                    DbErrorCode::Config,
+                    "database path exceeds maximum length",
+                ));
+            }
+            db
+        }
         Err(mut err) => {
             err.code = DbErrorCode::Config;
             err.message = "database must be valid UTF-8";
@@ -1585,7 +1931,7 @@ async fn op_vael_db_open_sqlite(
             let rid = state
                 .borrow_mut()
                 .resource_table
-                .add(DbHandleResource { db: Arc::new(db) });
+                .add(DbHandleResource::new(db));
             DbOpOutcome::Handle { id: rid, dialect }
         }
         Err(error) => DbOpOutcome::Err(error.into()),
@@ -1688,8 +2034,29 @@ fn op_vael_db_is_proxy(value: v8::Local<'_, v8::Value>) -> bool {
 }
 
 #[op2]
-fn op_vael_db_close(state: &mut OpState, #[smi] rid: ResourceId) -> DbOpOutcome {
-    let _ = state.resource_table.take::<DbHandleResource>(rid);
+async fn op_vael_db_close(state: Rc<RefCell<OpState>>, #[smi] rid: ResourceId) -> DbOpOutcome {
+    if let Err(err) = ensure_tokio_runtime() {
+        return DbOpOutcome::Err(err);
+    }
+    let Ok(resource) = state
+        .borrow_mut()
+        .resource_table
+        .take::<DbHandleResource>(rid)
+    else {
+        return DbOpOutcome::Unit;
+    };
+    resource.closed.store(true, Ordering::SeqCst);
+    if resource.active_txs.load(Ordering::SeqCst) > 0 {
+        resource.db.initiate_close();
+        return DbOpOutcome::Unit;
+    }
+    match Rc::try_unwrap(resource) {
+        Ok(res) => match Arc::try_unwrap(res.db) {
+            Ok(db) => db.close().await,
+            Err(db) => db.close_shared().await,
+        },
+        Err(res) => res.db.close_shared().await,
+    }
     DbOpOutcome::Unit
 }
 
@@ -1882,13 +2249,19 @@ async fn run_tx_task(
                         "savepoint release does not match active savepoint",
                     ))
                 } else {
-                    savepoint_stack.pop();
                     match tx.release_savepoint(&name).await {
-                        Ok(()) => Ok(()),
-                        Err(err) if err.database_kind() == Some(ProviderErrorKind::Unsupported) => {
+                        Ok(()) => {
+                            savepoint_stack.pop();
                             Ok(())
                         }
-                        Err(err) => Err(DbOpError::from(err)),
+                        Err(err) if err.database_kind() == Some(ProviderErrorKind::Unsupported) => {
+                            savepoint_stack.pop();
+                            Ok(())
+                        }
+                        Err(err) => {
+                            tx.poison();
+                            Err(DbOpError::from(err))
+                        }
                     }
                 };
                 let _ = reply.send(outcome);
@@ -1900,9 +2273,13 @@ async fn run_tx_task(
                         "savepoint rollback does not match active savepoint",
                     ))
                 } else {
-                    tx.rollback_to_savepoint(&name)
-                        .await
-                        .map_err(DbOpError::from)
+                    match tx.rollback_to_savepoint(&name).await {
+                        Ok(()) => Ok(()),
+                        Err(err) => {
+                            tx.poison();
+                            Err(DbOpError::from(err))
+                        }
+                    }
                 };
                 let _ = reply.send(outcome);
             }
@@ -1923,32 +2300,45 @@ async fn op_vael_db_tx_begin(state: Rc<RefCell<OpState>>, #[smi] rid: ResourceId
     if let Err(err) = ensure_tokio_runtime() {
         return DbOpOutcome::Err(err);
     }
-    let db = match get_db(&state, rid) {
-        Ok(db) => db,
+    let DbHandleResource {
+        db,
+        active_txs,
+        closed,
+    } = match get_db_resource(&state, rid) {
+        Ok(res) => res,
         Err(err) => return DbOpOutcome::Err(err),
     };
     let dialect = provider_dialect_str(db.provider_dialect());
+    let tx_guard = ActiveTxGuard::new(Arc::clone(&db), active_txs, Arc::clone(&closed));
     let mut conn = match db.connection().await {
         Ok(conn) => conn,
-        Err(error) => return DbOpOutcome::Err(error.into()),
+        Err(error) => {
+            tx_guard.finish().await;
+            return DbOpOutcome::Err(error.into());
+        }
     };
-    if get_db(&state, rid).is_err() {
+    if closed.load(Ordering::SeqCst) || get_db(&state, rid).is_err() {
+        drop(conn);
+        tx_guard.finish().await;
         return DbOpOutcome::Err(DbOpError::closed());
     }
     let (sender, receiver) = mpsc::channel::<TxCommand>(8);
     let (ready_tx, ready_rx) = oneshot::channel::<Result<(), DbError>>();
     tokio::spawn(async move {
-        let tx = match conn.begin().await {
-            Ok(tx) => {
-                let _ = ready_tx.send(Ok(()));
-                tx
+        let guard = tx_guard;
+        {
+            match conn.begin().await {
+                Ok(tx) => {
+                    let _ = ready_tx.send(Ok(()));
+                    run_tx_task(tx, receiver).await;
+                }
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error));
+                }
             }
-            Err(error) => {
-                let _ = ready_tx.send(Err(error));
-                return;
-            }
-        };
-        run_tx_task(tx, receiver).await;
+        }
+        drop(conn);
+        guard.finish().await;
     });
     match ready_rx.await {
         Ok(Ok(())) => {

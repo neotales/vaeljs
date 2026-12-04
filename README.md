@@ -38,11 +38,11 @@ Remote loading (`https:`, `gh:`, `github:`, `jsr:`, and network `npm:` fetches) 
 
 | Feature | `vjs` (`vaeljs`) | `vjs-lite` (`vaeljs-lite`) |
 | --- | --- | --- |
-| **JS Engine** | V8 (`deno_core 0.413.0`) | QuickJS-NG (`rquickjs 0.14.0`) |
+| **JS Engine** | V8 (`deno_core 0.413.0`) | QuickJS-NG (`rquickjs 0.15.0`) |
 | **Rust `Vael.engine`** | `"vael"` | `"vael-lite"` |
 | **Erasable `.ts` / `.mts`** | Yes (`deno_ast`) | Yes (`deno_ast`, opt-outable) |
 | **Async I/O, Timers & Server** | Yes (Tokio + Hyper + `vael:http` / `vael:db` / `vael:cron`) | Job queue only (no host timers or TCP server) |
-| **Built-in Modules** | 71 default (`32 vael:*` + `39 node:*`; +3 opt-in `vael:{redis,nats,amqp}`) | 54 total (`27 vael:*` + `27 node:*`, opt-outable) |
+| **Built-in Modules** | 72 default (`33 vael:*` + `39 node:*`; +3 opt-in `vael:{redis,nats,amqp}`; 75 total) | 54 total (`27 vael:*` + `27 node:*`, opt-outable) |
 | **`npm:`, Remote & `vael.jsonc`** | Yes (`npm:`, `jsr:`, `gh:`/`github:`, `https:`, `vael.jsonc`; remote opt-in) | Yes (`npm:`, `jsr:`, `gh:`/`github:`, `https:`, `vael.jsonc`; blocking `ureq` + `rustls`, opt-outable) |
 | **Embedding Footprint** | Full V8 + Tokio + Hyper (`vaeljs-core`) | Small, zero-V8 / zero-Tokio / zero-Hyper (`vaeljs-lite-core`, `--no-default-features`) |
 
@@ -55,7 +55,7 @@ Built-ins are imported strictly by canonical `vael:*` or `node:*` specifiers (ba
 | Module(s) | Summary | Engine | Reference |
 | --- | --- | --- | --- |
 | `vael:http` | Go 1.22+ `ServeMux`, middleware, `.static()`, `serve()`, zero-socket `.fetch()` | `vjs` | [vael:http](https://vaeljs.com/modules/vael-http/) |
-| `vael:db` | SQLite (`openSqlite`), opt-in PostgreSQL/MySQL/MariaDB/SQL Server (`connect`), `@name`/`?` bindings, `transaction()` | `vjs` | [vael:db](https://vaeljs.com/modules/vael-db/) |
+| `vael:db`, `vael:db/migrate` | SQLite (`openSqlite`), opt-in PostgreSQL/MySQL/MariaDB/SQL Server (`open`), fluent query builder, `sql` templates, savepoints, rich types, and SQL migrations | `vjs` | [vael:db](https://vaeljs.com/modules/vael-db/) |
 | `vael:redis`, `vael:nats`, `vael:amqp` | Opt-in (`vael-redis`, `vael-nats`, `vael-amqp`, or `vael-messaging`) pure-Rust Redis RESP2/3, NATS + JetStream, and AMQP 0-9-1 clients over TCP/rustls | `vjs` (opt-in) | [all modules](https://vaeljs.com/modules/overview/) |
 | `vael:template` | Go `text/template` + Sprig helpers with `htmlEscape` | Both | [vael:template](https://vaeljs.com/modules/vael-template/) |
 | `vael:archive` | Hardened `tar`, `tar.gz`, `tar.zst`, and `zip` pack/unpack/list/read/extract/create (8 sync; +4 async on `vjs`) | Both | [vael:archive](https://vaeljs.com/modules/vael-archive/) |

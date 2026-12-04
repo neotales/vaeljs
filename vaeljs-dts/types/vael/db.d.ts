@@ -88,7 +88,8 @@ declare module "vael:db" {
     code: DbErrorCode;
 
     /**
-     * Optional underlying provider error category (for example `"Overflow"`).
+     * Optional underlying provider error category (for example `"Overflow"`,
+     * `"Constraint"`, `"NoRows"`, `"TooManyRows"`, or `"Unsupported"`).
      *
      * @since 0.0.0-alpha.0
      */
@@ -167,9 +168,20 @@ declare module "vael:db" {
     user: string;
     /** Optional password credential. @since 0.0.0-alpha.0 */
     password?: string;
-    /** Whether to enable fail-closed TLS verification for the connection (defaults to `false`). @since 0.0.0-alpha.0 */
+    /**
+     * Whether to enable fail-closed TLS verification for the connection
+     * (defaults to `true` / `"verifyFull"`; pass `tls: false` or
+     * `tlsMode: "plaintext"` to opt into cleartext).
+     *
+     * @since 0.0.0-alpha.0
+     */
     tls?: boolean;
-    /** Explicit transport security mode (`"verifyFull" | "insecure" | "plaintext"`). @since 0.0.0-alpha.2 */
+    /**
+     * Explicit transport security mode (`"verifyFull" | "insecure" | "plaintext"`,
+     * defaults to `"verifyFull"`).
+     *
+     * @since 0.0.0-alpha.2
+     */
     tlsMode?: "verifyFull" | "insecure" | "plaintext";
     /** Explicit PEM CA certificate bundle path for `"verifyFull"` TLS mode. @since 0.0.0-alpha.2 */
     caFile?: string;
@@ -230,7 +242,7 @@ declare module "vael:db" {
    * @since 0.0.0-alpha.2
    */
   export interface DbQueryOptions {
-    /** Per-query deadline in milliseconds (`1..=300000`). @since 0.0.0-alpha.2 */
+    /** Per-query deadline in milliseconds (`1..=300000`). Note: SQLite rejects `timeoutMs` with `Unsupported`. @since 0.0.0-alpha.2 */
     readonly timeoutMs?: number;
     /** Maximum result rows (`1..=100000`, defaults to `1000`). @since 0.0.0-alpha.2 */
     readonly maxRows?: number;
@@ -258,8 +270,11 @@ declare module "vael:db" {
    * @since 0.0.0-alpha.2
    */
   export interface DbTableRef<Name extends string = string, Alias extends string = Name> {
+    /** Table name. @since 0.0.0-alpha.2 */
     readonly name: Name;
+    /** Optional schema qualifier. @since 0.0.0-alpha.2 */
     readonly schema?: string;
+    /** Optional table alias. @since 0.0.0-alpha.2 */
     readonly as?: Alias;
   }
 
@@ -269,7 +284,7 @@ declare module "vael:db" {
    * @since 0.0.0-alpha.2
    */
   export interface DbColumnRef<T extends string = string, C extends string = string> {
-    readonly __vaelDbKind: "column";
+    readonly __vaelDbKind?: "column";
     readonly table?: T;
     readonly column: C;
   }
@@ -280,7 +295,7 @@ declare module "vael:db" {
    * @since 0.0.0-alpha.2
    */
   export interface DbExpr<V = unknown> {
-    readonly __vaelDbKind: "expr";
+    readonly __vaelDbKind?: "expr";
     readonly __type?: V;
   }
 
@@ -290,9 +305,18 @@ declare module "vael:db" {
    * @since 0.0.0-alpha.2
    */
   export interface SqlFragment {
-    readonly __vaelDbKind: "sql_fragment";
+    readonly __vaelDbKind?: "sql_fragment";
+    /** Preview SQL string with `?` placeholders and double-quoted identifiers. @since 0.0.0-alpha.2 */
     readonly sql: string;
+    /** Ordered parameter values bound by this fragment. @since 0.0.0-alpha.2 */
     readonly params: readonly DbParamValue[];
+    /**
+     * Render this fragment into dialect-specific SQL and parameters.
+     *
+     * @param dialect Target SQL dialect.
+     * @throws {DbError} (`"INVALID_PARAM"` or `"SQL"`) on invalid SQL or placeholder syntax.
+     * @since 0.0.0-alpha.2
+     */
     toSql(dialect: DbDialect): RenderedSql;
   }
 
@@ -302,7 +326,9 @@ declare module "vael:db" {
    * @since 0.0.0-alpha.2
    */
   export interface RenderedSql {
+    /** Dialect-specific rendered SQL text. @since 0.0.0-alpha.2 */
     readonly sql: string;
+    /** Ordered bound parameter values. @since 0.0.0-alpha.2 */
     readonly params: unknown[];
   }
 
@@ -336,146 +362,257 @@ declare module "vael:db" {
     | "notILike";
 
   /**
+   * Covariant read-only query shape satisfied by any `SelectBuilder`,
+   * regardless of schema `<DB>`, table `<T>`, or source `TableRow`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface AnySelectBuilder<out SelectedRow extends DbRow = DbRow> {
+    /** Render this query for `dialect` (or the bound handle's dialect). @since 0.0.0-alpha.2 */
+    toSql(dialect?: DbDialect): RenderedSql;
+    /** Execute and return all matching rows (bounded by `DbQueryOptions`). @since 0.0.0-alpha.2 */
+    all(): Promise<SelectedRow[]>;
+    /** Execute with `LIMIT 1` and return the first row, or `null`. @since 0.0.0-alpha.2 */
+    first(): Promise<SelectedRow | null>;
+    /**
+     * Execute with `LIMIT 2` and return the single matching row.
+     *
+     * @throws {DbError} (`"CARDINALITY"` / `NoRows` or `TooManyRows`) unless exactly 1 row matches.
+     * @since 0.0.0-alpha.2
+     */
+    one(): Promise<SelectedRow>;
+    /** Execute an `EXISTS (...)` check and return whether at least one row matches. @since 0.0.0-alpha.2 */
+    exists(): Promise<boolean>;
+    /** Execute `SELECT COUNT(*)` and return the row count. @since 0.0.0-alpha.2 */
+    count(): Promise<number | bigint>;
+  }
+
+  /**
+   * Covariant mutation query shape satisfied by any `InsertBuilder`,
+   * `UpdateBuilder`, or `DeleteBuilder`, regardless of `<DB>`, `<T>`, or `<Row>`.
+   *
+   * @since 0.0.0-alpha.2
+   */
+  export interface AnyMutationBuilder<out ReturningRow extends DbRow = never> {
+    readonly __vaelReturning?: ReturningRow;
+    /** Render this mutation query for `dialect` (or the bound handle's dialect). @since 0.0.0-alpha.2 */
+    toSql(dialect?: DbDialect): RenderedSql;
+    /** Execute the mutation without `RETURNING` rows and return `{ rowsAffected }`. @since 0.0.0-alpha.2 */
+    execute(): Promise<DbExecuteResult>;
+    /** Execute with `RETURNING` and return all affected rows. @since 0.0.0-alpha.2 */
+    all(): Promise<ReturningRow[]>;
+    /** Execute with `RETURNING` and return the first row, or `null`. @since 0.0.0-alpha.2 */
+    first(): Promise<ReturningRow | null>;
+    /**
+     * Execute with `RETURNING` and expect exactly one affected row.
+     *
+     * @throws {DbError} (`"CARDINALITY"` / `NoRows` or `TooManyRows`) unless exactly 1 row is returned.
+     * @since 0.0.0-alpha.2
+     */
+    one(): Promise<ReturningRow>;
+  }
+
+  /**
    * Expression builder passed to `.where((eb) => ...)`, `.orWhere(...)`,
    * `.having(...)`, and `.join(table, (eb) => ...)`.
    *
    * @since 0.0.0-alpha.2
    */
   export interface ExprBuilder<Row extends DbRow = DbRow> {
+    /** Reference an unqualified column in `Row`. @since 0.0.0-alpha.2 */
     col<K extends keyof Row & string>(column: K): DbExpr<Row[K]>;
+    /** Reference a table-qualified column (`table.column`). @since 0.0.0-alpha.2 */
     col(table: string, column: string): DbExpr<unknown>;
+    /** Bind a literal scalar, binary, or typed parameter value. @since 0.0.0-alpha.2 */
     lit<V extends DbParamValue>(value: V): DbExpr<V>;
+    /** Alias for `lit(value)`: bind a parameter value. @since 0.0.0-alpha.2 */
     val<V extends DbParamValue>(value: V): DbExpr<V>;
+    /** Emit a SQL `NULL` literal expression. @since 0.0.0-alpha.2 */
     null(): DbExpr<null>;
+    /** Reference `EXCLUDED.<column>` (or `VALUES(<column>)` on MySQL/MariaDB) in conflict updates. @since 0.0.0-alpha.2 */
     excluded(column: string): DbExpr<unknown>;
+    /** Build `lhs = rhs`. @since 0.0.0-alpha.2 */
     eq<K extends keyof Row & string>(
       column: K,
       value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
     ): DbExpr<boolean>;
+    /** Build `lhs = rhs`. @since 0.0.0-alpha.2 */
     eq(
       lhs: DbExpr<unknown> | DbColumnRef | SqlFragment | string,
       rhs: DbExpr<unknown> | DbColumnRef | SqlFragment | DbParamValue,
     ): DbExpr<boolean>;
+    /** Build `lhs <> rhs`. @since 0.0.0-alpha.2 */
     ne<K extends keyof Row & string>(
       column: K,
       value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
     ): DbExpr<boolean>;
+    /** Build `lhs <> rhs`. @since 0.0.0-alpha.2 */
     ne(
       lhs: DbExpr<unknown> | DbColumnRef | SqlFragment | string,
       rhs: DbExpr<unknown> | DbColumnRef | SqlFragment | DbParamValue,
     ): DbExpr<boolean>;
+    /** Build `lhs < rhs`. @since 0.0.0-alpha.2 */
     lt<K extends keyof Row & string>(
       column: K,
       value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
     ): DbExpr<boolean>;
+    /** Build `lhs < rhs`. @since 0.0.0-alpha.2 */
     lt(
       lhs: DbExpr<unknown> | DbColumnRef | SqlFragment | string,
       rhs: DbExpr<unknown> | DbColumnRef | SqlFragment | DbParamValue,
     ): DbExpr<boolean>;
+    /** Build `lhs <= rhs`. @since 0.0.0-alpha.2 */
     lte<K extends keyof Row & string>(
       column: K,
       value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
     ): DbExpr<boolean>;
+    /** Build `lhs <= rhs`. @since 0.0.0-alpha.2 */
     lte(
       lhs: DbExpr<unknown> | DbColumnRef | SqlFragment | string,
       rhs: DbExpr<unknown> | DbColumnRef | SqlFragment | DbParamValue,
     ): DbExpr<boolean>;
+    /** Alias for `lte(lhs, rhs)`: build `lhs <= rhs`. @since 0.0.0-alpha.2 */
     le(
       lhs: DbExpr<unknown> | DbColumnRef | SqlFragment | string,
       rhs: DbExpr<unknown> | DbColumnRef | SqlFragment | DbParamValue,
     ): DbExpr<boolean>;
+    /** Build `lhs > rhs`. @since 0.0.0-alpha.2 */
     gt<K extends keyof Row & string>(
       column: K,
       value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
     ): DbExpr<boolean>;
+    /** Build `lhs > rhs`. @since 0.0.0-alpha.2 */
     gt(
       lhs: DbExpr<unknown> | DbColumnRef | SqlFragment | string,
       rhs: DbExpr<unknown> | DbColumnRef | SqlFragment | DbParamValue,
     ): DbExpr<boolean>;
+    /** Build `lhs >= rhs`. @since 0.0.0-alpha.2 */
     gte<K extends keyof Row & string>(
       column: K,
       value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
     ): DbExpr<boolean>;
+    /** Build `lhs >= rhs`. @since 0.0.0-alpha.2 */
     gte(
       lhs: DbExpr<unknown> | DbColumnRef | SqlFragment | string,
       rhs: DbExpr<unknown> | DbColumnRef | SqlFragment | DbParamValue,
     ): DbExpr<boolean>;
+    /** Alias for `gte(lhs, rhs)`: build `lhs >= rhs`. @since 0.0.0-alpha.2 */
     ge(
       lhs: DbExpr<unknown> | DbColumnRef | SqlFragment | string,
       rhs: DbExpr<unknown> | DbColumnRef | SqlFragment | DbParamValue,
     ): DbExpr<boolean>;
+    /** Build `lhs LIKE pattern`. @since 0.0.0-alpha.2 */
     like<K extends keyof Row & string>(column: K, pattern: string | DbExpr<string>): DbExpr<boolean>;
+    /** Build `lhs LIKE pattern`. @since 0.0.0-alpha.2 */
     like(lhs: DbExpr<unknown> | DbColumnRef | string, pattern: string | DbExpr<string>): DbExpr<boolean>;
+    /** Build `lhs NOT LIKE pattern`. @since 0.0.0-alpha.2 */
     notLike(lhs: DbExpr<unknown> | DbColumnRef | string, pattern: string | DbExpr<string>): DbExpr<boolean>;
+    /** Build dialect-portable case-insensitive `ILIKE` (`ILIKE` on PostgreSQL, `LOWER(...) LIKE LOWER(...)` elsewhere). @since 0.0.0-alpha.2 */
     iLike<K extends keyof Row & string>(column: K, pattern: string | DbExpr<string>): DbExpr<boolean>;
+    /** Build dialect-portable case-insensitive `ILIKE`. @since 0.0.0-alpha.2 */
     iLike(lhs: DbExpr<unknown> | DbColumnRef | string, pattern: string | DbExpr<string>): DbExpr<boolean>;
+    /** Alias for `iLike`. @since 0.0.0-alpha.2 */
     ilike(lhs: DbExpr<unknown> | DbColumnRef | string, pattern: string | DbExpr<string>): DbExpr<boolean>;
+    /** Build negated case-insensitive `NOT (lhs ILIKE pattern)`. @since 0.0.0-alpha.2 */
     notILike(lhs: DbExpr<unknown> | DbColumnRef | string, pattern: string | DbExpr<string>): DbExpr<boolean>;
+    /** Alias for `notILike`. @since 0.0.0-alpha.2 */
     notIlike(lhs: DbExpr<unknown> | DbColumnRef | string, pattern: string | DbExpr<string>): DbExpr<boolean>;
+    /** Build `column IN (...)` from a value list or scalar subquery. @since 0.0.0-alpha.2 */
     inList<K extends keyof Row & string>(
       column: K,
-      values: readonly (Row[K] | DbTypedParam)[] | SelectBuilder<DbSchema, string, DbRow>,
+      values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder,
     ): DbExpr<boolean>;
+    /** Build `lhs IN (...)` from a value list or scalar subquery. @since 0.0.0-alpha.2 */
     inList(
       lhs: DbExpr<unknown> | DbColumnRef | string,
-      values: readonly DbParamValue[] | SelectBuilder<DbSchema, string, DbRow>,
+      values: readonly DbParamValue[] | AnySelectBuilder,
     ): DbExpr<boolean>;
+    /** Alias for `inList`. @since 0.0.0-alpha.2 */
     in(
       lhs: DbExpr<unknown> | DbColumnRef | string,
-      values: readonly DbParamValue[] | SelectBuilder<DbSchema, string, DbRow>,
+      values: readonly DbParamValue[] | AnySelectBuilder,
     ): DbExpr<boolean>;
+    /** Build `column NOT IN (...)` from a value list or scalar subquery. @since 0.0.0-alpha.2 */
     notInList<K extends keyof Row & string>(
       column: K,
-      values: readonly (Row[K] | DbTypedParam)[] | SelectBuilder<DbSchema, string, DbRow>,
+      values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder,
     ): DbExpr<boolean>;
+    /** Build `lhs NOT IN (...)` from a value list or scalar subquery. @since 0.0.0-alpha.2 */
     notInList(
       lhs: DbExpr<unknown> | DbColumnRef | string,
-      values: readonly DbParamValue[] | SelectBuilder<DbSchema, string, DbRow>,
+      values: readonly DbParamValue[] | AnySelectBuilder,
     ): DbExpr<boolean>;
+    /** Alias for `notInList`. @since 0.0.0-alpha.2 */
     notIn(
       lhs: DbExpr<unknown> | DbColumnRef | string,
-      values: readonly DbParamValue[] | SelectBuilder<DbSchema, string, DbRow>,
+      values: readonly DbParamValue[] | AnySelectBuilder,
     ): DbExpr<boolean>;
+    /** Build `column IS NULL`. @since 0.0.0-alpha.2 */
     isNull(column: (keyof Row & string) | DbExpr<unknown> | DbColumnRef): DbExpr<boolean>;
+    /** Build `column IS NOT NULL`. @since 0.0.0-alpha.2 */
     isNotNull(column: (keyof Row & string) | DbExpr<unknown> | DbColumnRef): DbExpr<boolean>;
+    /** Build `column BETWEEN low AND high`. @since 0.0.0-alpha.2 */
     between<K extends keyof Row & string>(
       column: K,
       low: Row[K] | DbExpr<Row[K]> | DbTypedParam,
       high: Row[K] | DbExpr<Row[K]> | DbTypedParam,
     ): DbExpr<boolean>;
+    /** Build `lhs BETWEEN low AND high`. @since 0.0.0-alpha.2 */
     between(
       lhs: DbExpr<unknown> | DbColumnRef | string,
       low: DbParamValue | DbExpr<unknown>,
       high: DbParamValue | DbExpr<unknown>,
     ): DbExpr<boolean>;
+    /** Build `lhs NOT BETWEEN low AND high`. @since 0.0.0-alpha.2 */
     notBetween(
       lhs: DbExpr<unknown> | DbColumnRef | string,
       low: DbParamValue | DbExpr<unknown>,
       high: DbParamValue | DbExpr<unknown>,
     ): DbExpr<boolean>;
+    /** Combine predicates with logical `AND`. @since 0.0.0-alpha.2 */
     and(...predicates: readonly (DbExpr<boolean> | SqlFragment)[]): DbExpr<boolean>;
+    /** Combine predicates with logical `OR`. @since 0.0.0-alpha.2 */
     or(...predicates: readonly (DbExpr<boolean> | SqlFragment)[]): DbExpr<boolean>;
+    /** Negate a predicate with `NOT (...)`. @since 0.0.0-alpha.2 */
     not(predicate: DbExpr<boolean> | SqlFragment): DbExpr<boolean>;
+    /** Build arithmetic addition `(lhs + rhs)`. @since 0.0.0-alpha.2 */
     add(lhs: DbExpr<unknown> | DbColumnRef | DbParamValue, rhs: DbExpr<unknown> | DbColumnRef | DbParamValue): DbExpr<number>;
+    /** Build arithmetic subtraction `(lhs - rhs)`. @since 0.0.0-alpha.2 */
     sub(lhs: DbExpr<unknown> | DbColumnRef | DbParamValue, rhs: DbExpr<unknown> | DbColumnRef | DbParamValue): DbExpr<number>;
+    /** Build arithmetic multiplication `(lhs * rhs)`. @since 0.0.0-alpha.2 */
     mul(lhs: DbExpr<unknown> | DbColumnRef | DbParamValue, rhs: DbExpr<unknown> | DbColumnRef | DbParamValue): DbExpr<number>;
+    /** Build arithmetic division `(lhs / rhs)`. @since 0.0.0-alpha.2 */
     div(lhs: DbExpr<unknown> | DbColumnRef | DbParamValue, rhs: DbExpr<unknown> | DbColumnRef | DbParamValue): DbExpr<number>;
+    /** Build arithmetic negation `(-expr)`. @since 0.0.0-alpha.2 */
     neg(expr: DbExpr<unknown> | DbColumnRef | DbParamValue): DbExpr<number>;
+    /** Build a validated SQL function call `name(...args)`. @since 0.0.0-alpha.2 */
     func<V = unknown>(name: string, ...args: readonly unknown[]): DbExpr<V>;
+    /** Build `COUNT(*)`. @since 0.0.0-alpha.2 */
     countAll(): DbExpr<number | bigint>;
+    /** Build `COUNT(*)` or `COUNT(expr)`. @since 0.0.0-alpha.2 */
     count(expr?: unknown): DbExpr<number | bigint>;
+    /** Build `SUM(expr)`. @since 0.0.0-alpha.2 */
     sum(expr: unknown): DbExpr<number | bigint | string | null>;
+    /** Build `AVG(expr)`. @since 0.0.0-alpha.2 */
     avg(expr: unknown): DbExpr<number | null>;
+    /** Build `MIN(expr)`. @since 0.0.0-alpha.2 */
     min<V = unknown>(expr: unknown): DbExpr<V | null>;
+    /** Build `MAX(expr)`. @since 0.0.0-alpha.2 */
     max<V = unknown>(expr: unknown): DbExpr<V | null>;
+    /** Build `COALESCE(...args)`. @since 0.0.0-alpha.2 */
     coalesce<V = unknown>(...args: readonly unknown[]): DbExpr<V>;
+    /** Build a searched `CASE WHEN ... THEN ... [ELSE ...] END` expression. @since 0.0.0-alpha.2 */
     caseWhen<V = unknown>(
       arms: readonly (readonly [DbExpr<boolean> | SqlFragment, unknown] | { readonly when: DbExpr<boolean> | SqlFragment; readonly then: unknown })[],
       elseExpr?: unknown,
     ): DbExpr<V>;
-    exists(subquery: SelectBuilder<DbSchema, string, DbRow>): DbExpr<boolean>;
-    subquery<V = unknown>(subquery: SelectBuilder<DbSchema, string, DbRow>): DbExpr<V>;
+    /** Build an `EXISTS (SELECT ...)` predicate. @since 0.0.0-alpha.2 */
+    exists(subquery: AnySelectBuilder): DbExpr<boolean>;
+    /** Embed a scalar `SelectBuilder` as a parenthesized subquery expression. @since 0.0.0-alpha.2 */
+    subquery<V = unknown>(subquery: AnySelectBuilder): DbExpr<V>;
+    /** Embed a validated raw SQL expression fragment (`sql.raw` semantics). @since 0.0.0-alpha.2 */
     raw(fragment: SqlFragment | string, params?: readonly DbParamValue[]): DbExpr<unknown>;
+    /** Select a dialect-specific expression with an optional default fallback. @since 0.0.0-alpha.2 */
     byDialect<V = unknown>(
       defaultExpr: unknown,
       overrides: Partial<Record<DbDialect, unknown>>,
@@ -488,175 +625,333 @@ declare module "vael:db" {
       ? T
       : never;
 
-  type TableRow<DB extends DbSchema, T> = TableNameOf<T> extends keyof DB
+  type ResolveTableRow<DB extends DbSchema, T> = TableNameOf<T> extends keyof DB
     ? DB[TableNameOf<T>]
     : DbRow;
 
+  type MergeSelected<TableRow extends DbRow, Current extends DbRow, Next extends DbRow> =
+    [TableRow] extends [Current]
+      ? [Current] extends [TableRow]
+        ? Next
+        : Current & Next
+      : Current & Next;
+
+  type JoinSelectedRow<TableRow extends DbRow, SelectedRow extends DbRow> =
+    [TableRow] extends [SelectedRow]
+      ? [SelectedRow] extends [TableRow]
+        ? DbRow
+        : SelectedRow
+      : SelectedRow;
+
   /**
    * Immutable fluent `SELECT` query builder.
+   *
+   * `TableRow` tracks the source table's columns for `.where()`, `.groupBy()`,
+   * `.orderBy()`, and chained `.select()`, while `SelectedRow` tracks the
+   * projected result row shape returned by `.all()`, `.first()`, `.one()`,
+   * `.value()`, and `.pluck()`.
    *
    * @since 0.0.0-alpha.2
    */
   export interface SelectBuilder<
     DB extends DbSchema = DbSchema,
     T extends string = string,
-    Row extends DbRow = DbRow,
-  > {
-    from<NextT extends (keyof DB & string) | DbTableRef>(
+    TableRow extends DbRow = T extends keyof DB ? DB[T] : DbRow,
+    SelectedRow extends DbRow = TableRow,
+  > extends AnySelectBuilder<SelectedRow> {
+    /**
+     * Set or replace the `FROM` table or CTE name.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    from<NextT extends (keyof DB & string) | (string & {}) | DbTableRef>(
       table: NextT,
-    ): SelectBuilder<DB, TableNameOf<NextT>, TableRow<DB, NextT>>;
-    with(name: string, cte: SelectBuilder<DB, string, DbRow>): SelectBuilder<DB, T, Row>;
-    withRecursive(name: string, cte: SelectBuilder<DB, string, DbRow>): SelectBuilder<DB, T, Row>;
-    distinct(): SelectBuilder<DB, T, Row>;
-    select<K extends keyof Row & string>(...columns: readonly K[]): SelectBuilder<DB, T, Pick<Row, K>>;
-    select<K extends keyof Row & string>(columns: readonly K[]): SelectBuilder<DB, T, Pick<Row, K>>;
-    select<M extends Record<string, (keyof Row & string) | DbExpr | DbColumnRef | SqlFragment>>(
+    ): SelectBuilder<DB, TableNameOf<NextT>, ResolveTableRow<DB, NextT>, ResolveTableRow<DB, NextT>>;
+    /** Attach a non-recursive Common Table Expression (`WITH name AS (...)`). @since 0.0.0-alpha.2 */
+    with(name: string, cte: AnySelectBuilder): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Attach a recursive Common Table Expression (`WITH RECURSIVE name AS (...)`). @since 0.0.0-alpha.2 */
+    withRecursive(name: string, cte: AnySelectBuilder): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Emit `SELECT DISTINCT`. @since 0.0.0-alpha.2 */
+    distinct(): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /**
+     * Project one or more columns from `TableRow`. Chained `.select()` calls append items.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    select<K extends keyof TableRow & string>(
+      first: K,
+      ...rest: readonly K[]
+    ): SelectBuilder<DB, T, TableRow, MergeSelected<TableRow, SelectedRow, Pick<TableRow, K>>>;
+    /** Project a non-empty array of column names from `TableRow`. @since 0.0.0-alpha.2 */
+    select<K extends keyof TableRow & string>(
+      columns: readonly [K, ...K[]],
+    ): SelectBuilder<DB, T, TableRow, MergeSelected<TableRow, SelectedRow, Pick<TableRow, K>>>;
+    /** Project an alias map `{ alias: columnOrExpr }`. @since 0.0.0-alpha.2 */
+    select<M extends Record<string, (keyof TableRow & string) | DbExpr | DbColumnRef | SqlFragment>>(
       projection: M,
     ): SelectBuilder<
       DB,
       T,
-      { [P in keyof M]: M[P] extends keyof Row ? Row[M[P]] : M[P] extends DbExpr<infer V> ? V : unknown }
+      TableRow,
+      MergeSelected<
+        TableRow,
+        SelectedRow,
+        { [P in keyof M]: M[P] extends keyof TableRow ? TableRow[M[P]] : M[P] extends DbExpr<infer V> ? V : unknown }
+      >
     >;
-    select(...items: readonly ((keyof Row & string) | DbExpr | DbColumnRef | SqlFragment)[]): SelectBuilder<DB, T, DbRow>;
-    selectAll(): SelectBuilder<DB, T, Row>;
-    selectTableAll(table: string): SelectBuilder<DB, T, DbRow>;
-    where<K extends keyof Row & string>(
+    /** Project one or more columns, expressions, `DbColumnRef`s, or `SqlFragment`s. @since 0.0.0-alpha.2 */
+    select(
+      first: (keyof TableRow & string) | DbExpr | DbColumnRef | SqlFragment,
+      ...rest: readonly ((keyof TableRow & string) | DbExpr | DbColumnRef | SqlFragment)[]
+    ): SelectBuilder<DB, T, TableRow, DbRow>;
+    /** Append `*` to the projection list. @since 0.0.0-alpha.2 */
+    selectAll(): SelectBuilder<DB, T, TableRow, TableRow>;
+    /** Append `table.*` to the projection list. @since 0.0.0-alpha.2 */
+    selectTableAll(table: string): SelectBuilder<DB, T, TableRow, DbRow>;
+    /** Add an `AND` equality condition (`column = value`). @since 0.0.0-alpha.2 */
+    where<K extends keyof TableRow & string>(
       column: K,
-      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
-    ): SelectBuilder<DB, T, Row>;
-    where<K extends keyof Row & string>(
+      value: TableRow[K] | DbExpr<TableRow[K]> | DbColumnRef | DbTypedParam,
+    ): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add an `AND` comparison condition (`column op value`). @since 0.0.0-alpha.2 */
+    where<K extends keyof TableRow & string>(
       column: K,
       op: CompareOp,
-      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
-    ): SelectBuilder<DB, T, Row>;
-    where(criteria: Partial<{ [K in keyof Row]: Row[K] | undefined }>): SelectBuilder<DB, T, Row>;
-    where(fn: (eb: ExprBuilder<Row>) => DbExpr<boolean> | SqlFragment): SelectBuilder<DB, T, Row>;
-    where(predicate: DbExpr<boolean> | SqlFragment): SelectBuilder<DB, T, Row>;
+      value: TableRow[K] | DbExpr<TableRow[K]> | DbColumnRef | DbTypedParam,
+    ): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add `AND` equality conditions for all non-`undefined` keys in `criteria`. @since 0.0.0-alpha.2 */
+    where(criteria: Partial<{ [K in keyof TableRow]: TableRow[K] | undefined }>): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add an `AND` predicate built via `ExprBuilder`. @since 0.0.0-alpha.2 */
+    where(fn: (eb: ExprBuilder<TableRow>) => DbExpr<boolean> | SqlFragment): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add an `AND` predicate expression or `SqlFragment`. @since 0.0.0-alpha.2 */
+    where(predicate: DbExpr<boolean> | SqlFragment): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add an `AND` comparison on a `DbColumnRef` or `DbExpr`. @since 0.0.0-alpha.2 */
     where(
       lhs: DbColumnRef | DbExpr<unknown>,
       opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef,
       maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef,
-    ): SelectBuilder<DB, T, Row>;
-    orWhere<K extends keyof Row & string>(
+    ): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add an `OR` equality condition (`column = value`). @since 0.0.0-alpha.2 */
+    orWhere<K extends keyof TableRow & string>(
       column: K,
-      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
-    ): SelectBuilder<DB, T, Row>;
-    orWhere<K extends keyof Row & string>(
+      value: TableRow[K] | DbExpr<TableRow[K]> | DbColumnRef | DbTypedParam,
+    ): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add an `OR` comparison condition (`column op value`). @since 0.0.0-alpha.2 */
+    orWhere<K extends keyof TableRow & string>(
       column: K,
       op: CompareOp,
-      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
-    ): SelectBuilder<DB, T, Row>;
-    orWhere(criteria: Partial<{ [K in keyof Row]: Row[K] | undefined }>): SelectBuilder<DB, T, Row>;
-    orWhere(fn: (eb: ExprBuilder<Row>) => DbExpr<boolean> | SqlFragment): SelectBuilder<DB, T, Row>;
-    orWhere(predicate: DbExpr<boolean> | SqlFragment): SelectBuilder<DB, T, Row>;
-    whereIn<K extends keyof Row & string>(
+      value: TableRow[K] | DbExpr<TableRow[K]> | DbColumnRef | DbTypedParam,
+    ): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add `OR` equality conditions for all non-`undefined` keys in `criteria`. @since 0.0.0-alpha.2 */
+    orWhere(criteria: Partial<{ [K in keyof TableRow]: TableRow[K] | undefined }>): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add an `OR` predicate built via `ExprBuilder`. @since 0.0.0-alpha.2 */
+    orWhere(fn: (eb: ExprBuilder<TableRow>) => DbExpr<boolean> | SqlFragment): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add an `OR` predicate expression or `SqlFragment`. @since 0.0.0-alpha.2 */
+    orWhere(predicate: DbExpr<boolean> | SqlFragment): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add an `OR` comparison on a `DbColumnRef` or `DbExpr`. @since 0.0.0-alpha.2 */
+    orWhere(
+      lhs: DbColumnRef | DbExpr<unknown>,
+      opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef,
+      maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef,
+    ): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add `AND column IN (...)`. @since 0.0.0-alpha.2 */
+    whereIn<K extends keyof TableRow & string>(
       column: K,
-      values: readonly (Row[K] | DbTypedParam)[] | SelectBuilder<DB, string, DbRow>,
-    ): SelectBuilder<DB, T, Row>;
+      values: readonly (TableRow[K] | DbTypedParam)[] | AnySelectBuilder,
+    ): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add `AND lhs IN (...)`. @since 0.0.0-alpha.2 */
     whereIn(
       column: DbColumnRef | DbExpr<unknown>,
-      values: readonly DbParamValue[] | SelectBuilder<DB, string, DbRow>,
-    ): SelectBuilder<DB, T, Row>;
-    whereNotIn<K extends keyof Row & string>(
+      values: readonly DbParamValue[] | AnySelectBuilder,
+    ): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add `AND column NOT IN (...)`. @since 0.0.0-alpha.2 */
+    whereNotIn<K extends keyof TableRow & string>(
       column: K,
-      values: readonly (Row[K] | DbTypedParam)[] | SelectBuilder<DB, string, DbRow>,
-    ): SelectBuilder<DB, T, Row>;
+      values: readonly (TableRow[K] | DbTypedParam)[] | AnySelectBuilder,
+    ): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add `AND lhs NOT IN (...)`. @since 0.0.0-alpha.2 */
     whereNotIn(
       column: DbColumnRef | DbExpr<unknown>,
-      values: readonly DbParamValue[] | SelectBuilder<DB, string, DbRow>,
-    ): SelectBuilder<DB, T, Row>;
-    whereNull(column: (keyof Row & string) | DbColumnRef | DbExpr<unknown>): SelectBuilder<DB, T, Row>;
-    whereNotNull(column: (keyof Row & string) | DbColumnRef | DbExpr<unknown>): SelectBuilder<DB, T, Row>;
-    whereBetween<K extends keyof Row & string>(
+      values: readonly DbParamValue[] | AnySelectBuilder,
+    ): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add `AND column IS NULL`. @since 0.0.0-alpha.2 */
+    whereNull(column: (keyof TableRow & string) | DbColumnRef | DbExpr<unknown>): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add `AND column IS NOT NULL`. @since 0.0.0-alpha.2 */
+    whereNotNull(column: (keyof TableRow & string) | DbColumnRef | DbExpr<unknown>): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add `AND column BETWEEN low AND high`. @since 0.0.0-alpha.2 */
+    whereBetween<K extends keyof TableRow & string>(
       column: K,
-      low: Row[K] | DbTypedParam,
-      high: Row[K] | DbTypedParam,
-    ): SelectBuilder<DB, T, Row>;
+      low: TableRow[K] | DbTypedParam,
+      high: TableRow[K] | DbTypedParam,
+    ): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add `AND lhs BETWEEN low AND high`. @since 0.0.0-alpha.2 */
     whereBetween(
       column: DbColumnRef | DbExpr<unknown>,
-      low: DbParamValue,
-      high: DbParamValue,
-    ): SelectBuilder<DB, T, Row>;
-    whereNotBetween<K extends keyof Row & string>(
+      low: DbParamValue | DbExpr<unknown>,
+      high: DbParamValue | DbExpr<unknown>,
+    ): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add `AND column NOT BETWEEN low AND high`. @since 0.0.0-alpha.2 */
+    whereNotBetween<K extends keyof TableRow & string>(
       column: K,
-      low: Row[K] | DbTypedParam,
-      high: Row[K] | DbTypedParam,
-    ): SelectBuilder<DB, T, Row>;
-    whereLike<K extends keyof Row & string>(column: K, pattern: string): SelectBuilder<DB, T, Row>;
-    whereLike(column: DbColumnRef | DbExpr<unknown>, pattern: string): SelectBuilder<DB, T, Row>;
-    whereILike<K extends keyof Row & string>(column: K, pattern: string): SelectBuilder<DB, T, Row>;
-    whereILike(column: DbColumnRef | DbExpr<unknown>, pattern: string): SelectBuilder<DB, T, Row>;
-    whereExists(subquery: SelectBuilder<DbSchema, string, DbRow>): SelectBuilder<DB, T, Row>;
-    when<NextRow extends DbRow = Row>(
+      low: TableRow[K] | DbTypedParam,
+      high: TableRow[K] | DbTypedParam,
+    ): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add `AND lhs NOT BETWEEN low AND high`. @since 0.0.0-alpha.2 */
+    whereNotBetween(
+      column: DbColumnRef | DbExpr<unknown>,
+      low: DbParamValue | DbExpr<unknown>,
+      high: DbParamValue | DbExpr<unknown>,
+    ): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add `AND column LIKE pattern`. @since 0.0.0-alpha.2 */
+    whereLike<K extends keyof TableRow & string>(column: K, pattern: string): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add `AND lhs LIKE pattern`. @since 0.0.0-alpha.2 */
+    whereLike(column: DbColumnRef | DbExpr<unknown>, pattern: string): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add dialect-portable case-insensitive `AND column ILIKE pattern`. @since 0.0.0-alpha.2 */
+    whereILike<K extends keyof TableRow & string>(column: K, pattern: string): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add dialect-portable case-insensitive `AND lhs ILIKE pattern`. @since 0.0.0-alpha.2 */
+    whereILike(column: DbColumnRef | DbExpr<unknown>, pattern: string): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add `AND EXISTS (subquery)`. @since 0.0.0-alpha.2 */
+    whereExists(subquery: AnySelectBuilder): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Conditionally transform this builder when `condition` is truthy. @since 0.0.0-alpha.2 */
+    when<NextSelectedRow extends DbRow = SelectedRow>(
       condition: unknown,
-      apply: (q: SelectBuilder<DB, T, Row>) => SelectBuilder<DB, T, NextRow>,
-    ): SelectBuilder<DB, T, NextRow>;
+      apply: (q: SelectBuilder<DB, T, TableRow, SelectedRow>) => SelectBuilder<DB, T, TableRow, NextSelectedRow>,
+    ): SelectBuilder<DB, T, TableRow, NextSelectedRow>;
+    /** Add an `INNER JOIN table ON ...` clause. @since 0.0.0-alpha.2 */
     join(
       table: string | DbTableRef,
       on: DbExpr<boolean> | SqlFragment | ((eb: ExprBuilder<DbRow>) => DbExpr<boolean> | SqlFragment),
-    ): SelectBuilder<DB, T, DbRow>;
+    ): SelectBuilder<DB, T, DbRow, JoinSelectedRow<TableRow, SelectedRow>>;
+    /** Add an `INNER JOIN table ON lhs = rhs` clause where both `lhs` and `rhs` are column refs/expressions. @since 0.0.0-alpha.2 */
     join(
       table: string | DbTableRef,
-      lhs: string | DbColumnRef | DbExpr<unknown>,
-      rhs: string | DbColumnRef | DbExpr<unknown>,
-    ): SelectBuilder<DB, T, DbRow>;
+      lhs: string | DbColumnRef | DbExpr<unknown> | SqlFragment,
+      rhs: string | DbColumnRef | DbExpr<unknown> | SqlFragment,
+    ): SelectBuilder<DB, T, DbRow, JoinSelectedRow<TableRow, SelectedRow>>;
+    /** Add an `INNER JOIN table ON ...` clause. @since 0.0.0-alpha.2 */
     innerJoin(
       table: string | DbTableRef,
       on: DbExpr<boolean> | SqlFragment | ((eb: ExprBuilder<DbRow>) => DbExpr<boolean> | SqlFragment),
-    ): SelectBuilder<DB, T, DbRow>;
+    ): SelectBuilder<DB, T, DbRow, JoinSelectedRow<TableRow, SelectedRow>>;
+    /** Add an `INNER JOIN table ON lhs = rhs` clause where both `lhs` and `rhs` are column refs/expressions. @since 0.0.0-alpha.2 */
+    innerJoin(
+      table: string | DbTableRef,
+      lhs: string | DbColumnRef | DbExpr<unknown> | SqlFragment,
+      rhs: string | DbColumnRef | DbExpr<unknown> | SqlFragment,
+    ): SelectBuilder<DB, T, DbRow, JoinSelectedRow<TableRow, SelectedRow>>;
+    /** Add a `LEFT JOIN table ON ...` clause. @since 0.0.0-alpha.2 */
     leftJoin(
       table: string | DbTableRef,
       on: DbExpr<boolean> | SqlFragment | ((eb: ExprBuilder<DbRow>) => DbExpr<boolean> | SqlFragment),
-    ): SelectBuilder<DB, T, DbRow>;
+    ): SelectBuilder<DB, T, DbRow, JoinSelectedRow<TableRow, SelectedRow>>;
+    /** Add a `LEFT JOIN table ON lhs = rhs` clause where both `lhs` and `rhs` are column refs/expressions. @since 0.0.0-alpha.2 */
+    leftJoin(
+      table: string | DbTableRef,
+      lhs: string | DbColumnRef | DbExpr<unknown> | SqlFragment,
+      rhs: string | DbColumnRef | DbExpr<unknown> | SqlFragment,
+    ): SelectBuilder<DB, T, DbRow, JoinSelectedRow<TableRow, SelectedRow>>;
+    /** Add a `RIGHT JOIN table ON ...` clause. @since 0.0.0-alpha.2 */
     rightJoin(
       table: string | DbTableRef,
       on: DbExpr<boolean> | SqlFragment | ((eb: ExprBuilder<DbRow>) => DbExpr<boolean> | SqlFragment),
-    ): SelectBuilder<DB, T, DbRow>;
+    ): SelectBuilder<DB, T, DbRow, JoinSelectedRow<TableRow, SelectedRow>>;
+    /** Add a `RIGHT JOIN table ON lhs = rhs` clause where both `lhs` and `rhs` are column refs/expressions. @since 0.0.0-alpha.2 */
+    rightJoin(
+      table: string | DbTableRef,
+      lhs: string | DbColumnRef | DbExpr<unknown> | SqlFragment,
+      rhs: string | DbColumnRef | DbExpr<unknown> | SqlFragment,
+    ): SelectBuilder<DB, T, DbRow, JoinSelectedRow<TableRow, SelectedRow>>;
+    /** Add a `FULL OUTER JOIN table ON ...` clause (unsupported on SQLite/MySQL/MariaDB). @since 0.0.0-alpha.2 */
     fullJoin(
       table: string | DbTableRef,
       on: DbExpr<boolean> | SqlFragment | ((eb: ExprBuilder<DbRow>) => DbExpr<boolean> | SqlFragment),
-    ): SelectBuilder<DB, T, DbRow>;
-    crossJoin(table: string | DbTableRef): SelectBuilder<DB, T, DbRow>;
+    ): SelectBuilder<DB, T, DbRow, JoinSelectedRow<TableRow, SelectedRow>>;
+    /** Add a `FULL OUTER JOIN table ON lhs = rhs` clause where both `lhs` and `rhs` are column refs/expressions. @since 0.0.0-alpha.2 */
+    fullJoin(
+      table: string | DbTableRef,
+      lhs: string | DbColumnRef | DbExpr<unknown> | SqlFragment,
+      rhs: string | DbColumnRef | DbExpr<unknown> | SqlFragment,
+    ): SelectBuilder<DB, T, DbRow, JoinSelectedRow<TableRow, SelectedRow>>;
+    /** Add a `CROSS JOIN table` clause. @since 0.0.0-alpha.2 */
+    crossJoin(table: string | DbTableRef): SelectBuilder<DB, T, DbRow, JoinSelectedRow<TableRow, SelectedRow>>;
+    /** Append `GROUP BY` columns or expressions. @since 0.0.0-alpha.2 */
     groupBy(
-      ...columns: readonly ((keyof Row & string) | DbExpr | DbColumnRef | SqlFragment)[]
-    ): SelectBuilder<DB, T, Row>;
+      ...columns: readonly ((keyof TableRow & string) | DbExpr | DbColumnRef | SqlFragment)[]
+    ): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Append `GROUP BY` columns or expressions from an array. @since 0.0.0-alpha.2 */
     groupBy(
-      columns: readonly ((keyof Row & string) | DbExpr | DbColumnRef | SqlFragment)[],
-    ): SelectBuilder<DB, T, Row>;
+      columns: readonly ((keyof TableRow & string) | DbExpr | DbColumnRef | SqlFragment)[],
+    ): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Add an `AND` `HAVING` predicate. @since 0.0.0-alpha.2 */
     having(
-      predicate: DbExpr<boolean> | SqlFragment | ((eb: ExprBuilder<Row>) => DbExpr<boolean> | SqlFragment),
-    ): SelectBuilder<DB, T, Row>;
+      predicate: DbExpr<boolean> | SqlFragment | ((eb: ExprBuilder<TableRow>) => DbExpr<boolean> | SqlFragment),
+    ): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Append an `ORDER BY` term with optional direction and nulls placement (`SQLite`/`PostgreSQL`). @since 0.0.0-alpha.2 */
     orderBy(
-      column: (keyof Row & string) | DbExpr | DbColumnRef | SqlFragment,
+      column: (keyof TableRow & string) | DbExpr | DbColumnRef | SqlFragment,
       dir?: "asc" | "desc",
       opts?: { readonly nulls?: "first" | "last" },
-    ): SelectBuilder<DB, T, Row>;
+    ): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Append an `ORDER BY` term with an options object (`{ dir, nulls }`). @since 0.0.0-alpha.2 */
     orderBy(
-      column: (keyof Row & string) | DbExpr | DbColumnRef | SqlFragment,
+      column: (keyof TableRow & string) | DbExpr | DbColumnRef | SqlFragment,
       opts: { readonly dir?: "asc" | "desc"; readonly nulls?: "first" | "last" },
-    ): SelectBuilder<DB, T, Row>;
-    orderAsc(column: (keyof Row & string) | DbExpr | DbColumnRef): SelectBuilder<DB, T, Row>;
-    orderDesc(column: (keyof Row & string) | DbExpr | DbColumnRef): SelectBuilder<DB, T, Row>;
-    limit(count: number): SelectBuilder<DB, T, Row>;
-    offset(count: number): SelectBuilder<DB, T, Row>;
-    page(limit: number, offset: number): SelectBuilder<DB, T, Row>;
-    forUpdate(mode?: "update" | "skipLocked" | "nowait"): SelectBuilder<DB, T, Row>;
-    forShare(): SelectBuilder<DB, T, Row>;
-    union(other: SelectBuilder<DB, string, DbRow>): SelectBuilder<DB, T, Row>;
-    unionAll(other: SelectBuilder<DB, string, DbRow>): SelectBuilder<DB, T, Row>;
-    intersect(other: SelectBuilder<DB, string, DbRow>): SelectBuilder<DB, T, Row>;
-    except(other: SelectBuilder<DB, string, DbRow>): SelectBuilder<DB, T, Row>;
-    options(opts: DbQueryOptions): SelectBuilder<DB, T, Row>;
-    toSql(dialect?: DbDialect): RenderedSql;
-    all(): Promise<Row[]>;
-    first(): Promise<Row | null>;
-    one(): Promise<Row>;
-    value<K extends keyof Row & string>(column: K): Promise<Row[K] | null>;
+    ): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Append `ORDER BY column ASC`. @since 0.0.0-alpha.2 */
+    orderAsc(column: (keyof TableRow & string) | DbExpr | DbColumnRef | SqlFragment): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Append `ORDER BY column DESC`. @since 0.0.0-alpha.2 */
+    orderDesc(column: (keyof TableRow & string) | DbExpr | DbColumnRef | SqlFragment): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Set `LIMIT count`. @since 0.0.0-alpha.2 */
+    limit(count: number): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Set `OFFSET count`. @since 0.0.0-alpha.2 */
+    offset(count: number): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Set both `LIMIT` and `OFFSET` in one call. @since 0.0.0-alpha.2 */
+    page(limit: number, offset: number): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /**
+     * Add row-level `FOR UPDATE` locking (`"update" | "skipLocked" | "nowait"`).
+     * Unsupported on SQLite and MSSQL (`DbError` `DATABASE` / `Unsupported`).
+     *
+     * @since 0.0.0-alpha.2
+     */
+    forUpdate(mode?: "update" | "skipLocked" | "nowait"): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /**
+     * Add row-level `FOR SHARE` / `LOCK IN SHARE MODE` locking.
+     * Unsupported on SQLite and MSSQL (`DbError` `DATABASE` / `Unsupported`).
+     *
+     * @since 0.0.0-alpha.2
+     */
+    forShare(): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Combine with another query using `UNION`. @since 0.0.0-alpha.2 */
+    union(other: AnySelectBuilder): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Combine with another query using `UNION ALL`. @since 0.0.0-alpha.2 */
+    unionAll(other: AnySelectBuilder): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Combine with another query using `INTERSECT`. @since 0.0.0-alpha.2 */
+    intersect(other: AnySelectBuilder): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Combine with another query using `EXCEPT`. @since 0.0.0-alpha.2 */
+    except(other: AnySelectBuilder): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /** Merge per-query execution options (`maxRows`, `maxBytes`, `timeoutMs`). @since 0.0.0-alpha.2 */
+    options(opts: DbQueryOptions): SelectBuilder<DB, T, TableRow, SelectedRow>;
+    /**
+     * Fetch the scalar value of `column` from the first matching row.
+     *
+     * Returns `null` both when zero rows matched and when the matched row's
+     * column value is SQL `NULL` (use `.first()` if you need to distinguish the two).
+     *
+     * @param column Column name or alias present in `SelectedRow`.
+     * @since 0.0.0-alpha.2
+     */
+    value<K extends keyof SelectedRow & string>(column: K): Promise<SelectedRow[K] | null>;
+    /**
+     * Fetch the scalar value of a `DbColumnRef` from the first matching row
+     * (returns `null` both when zero rows matched and when the value is SQL `NULL`).
+     *
+     * @since 0.0.0-alpha.2
+     */
     value(column: DbColumnRef): Promise<unknown>;
-    pluck<K extends keyof Row & string>(column: K): Promise<Row[K][]>;
+    /** Fetch an array of scalar values for `column` across all matching rows. @since 0.0.0-alpha.2 */
+    pluck<K extends keyof SelectedRow & string>(column: K): Promise<SelectedRow[K][]>;
+    /** Fetch an array of scalar values for a `DbColumnRef` across all matching rows. @since 0.0.0-alpha.2 */
     pluck(column: DbColumnRef): Promise<unknown[]>;
-    exists(): Promise<boolean>;
-    count(): Promise<number | bigint>;
   }
 
   /**
@@ -669,16 +964,38 @@ declare module "vael:db" {
     T extends string = string,
     Row extends DbRow = T extends keyof DB ? DB[T] : DbRow,
     ReturningRow extends DbRow = never,
-  > {
+  > extends AnyMutationBuilder<ReturningRow> {
+    /**
+     * Append one or more rows to insert. Keys set to `undefined` are omitted
+     * so database `DEFAULT` values apply, while `null` explicitly binds SQL `NULL`.
+     *
+     * @since 0.0.0-alpha.2
+     */
     values(
       rowOrRows:
         | Partial<{ [K in keyof Row]: Row[K] | DbExpr<Row[K]> | DbTypedParam<Row[K]> | undefined }>
         | readonly Partial<{ [K in keyof Row]: Row[K] | DbExpr<Row[K]> | DbTypedParam<Row[K]> | undefined }>[],
     ): InsertBuilder<DB, T, Row, ReturningRow>;
+    /**
+     * Shorthand for `onConflict(conflictTarget, { action: "update", columns: updateColumns })`.
+     *
+     * Supported on SQLite and PostgreSQL; rejects MySQL/MariaDB/MSSQL with
+     * `DbError` (`DATABASE` / `Unsupported`) — use `onDuplicateKeyUpdate()` on MySQL/MariaDB.
+     *
+     * @since 0.0.0-alpha.2
+     */
     upsert(
       conflictTarget: readonly (keyof Row & string)[],
       updateColumns: readonly (keyof Row & string)[],
     ): InsertBuilder<DB, T, Row, ReturningRow>;
+    /**
+     * Configure `ON CONFLICT (...) DO NOTHING` or `DO UPDATE SET ...`.
+     *
+     * Supported on SQLite and PostgreSQL; rejects MySQL/MariaDB/MSSQL with
+     * `DbError` (`DATABASE` / `Unsupported`).
+     *
+     * @since 0.0.0-alpha.2
+     */
     onConflict(
       conflictTarget: readonly (keyof Row & string)[],
       config:
@@ -689,27 +1006,56 @@ declare module "vael:db" {
             readonly set?: Partial<Row> | Record<string, DbExpr | DbParamValue>;
           },
     ): InsertBuilder<DB, T, Row, ReturningRow>;
+    /**
+     * Emit MySQL/MariaDB `INSERT IGNORE INTO ...`.
+     * Rejects other dialects with `DbError` (`DATABASE` / `Unsupported`).
+     *
+     * @since 0.0.0-alpha.2
+     */
     insertIgnore(): InsertBuilder<DB, T, Row, ReturningRow>;
+    /**
+     * Emit MySQL/MariaDB `ON DUPLICATE KEY UPDATE ...`.
+     * Rejects other dialects with `DbError` (`DATABASE` / `Unsupported`).
+     *
+     * @since 0.0.0-alpha.2
+     */
     onDuplicateKeyUpdate(
       assignments: readonly (keyof Row & string)[] | Partial<Row> | Record<string, DbExpr | DbParamValue>,
     ): InsertBuilder<DB, T, Row, ReturningRow>;
+    /**
+     * Emit `RETURNING` (or MSSQL `OUTPUT INSERTED`) for one or more columns.
+     * Note: MySQL does not support `INSERT ... RETURNING`.
+     *
+     * @since 0.0.0-alpha.2
+     */
     returning<K extends keyof Row & string>(
-      ...columns: readonly K[]
+      first: K,
+      ...rest: readonly K[]
     ): InsertBuilder<DB, T, Row, Pick<Row, K>>;
+    /** Emit `RETURNING` for a non-empty array of columns. @since 0.0.0-alpha.2 */
     returning<K extends keyof Row & string>(
-      columns: readonly K[],
+      columns: readonly [K, ...K[]],
     ): InsertBuilder<DB, T, Row, Pick<Row, K>>;
+    /** Emit `RETURNING` for columns, expressions, `DbColumnRef`s, or `SqlFragment`s. @since 0.0.0-alpha.2 */
+    returning(
+      first: (keyof Row & string) | DbExpr | DbColumnRef | SqlFragment,
+      ...rest: readonly ((keyof Row & string) | DbExpr | DbColumnRef | SqlFragment)[]
+    ): InsertBuilder<DB, T, Row, DbRow>;
+    /** Emit `RETURNING *` (or MSSQL `OUTPUT INSERTED.*`). @since 0.0.0-alpha.2 */
     returningAll(): InsertBuilder<DB, T, Row, Row>;
+    /** Merge per-query execution options (`maxRows`, `maxBytes`, `timeoutMs`). @since 0.0.0-alpha.2 */
     options(opts: DbQueryOptions): InsertBuilder<DB, T, Row, ReturningRow>;
-    toSql(dialect?: DbDialect): RenderedSql;
-    execute(): Promise<DbExecuteResult>;
+    /** Execute with `RETURNING` and return all inserted rows (`never` unless `.returning*()` was called). @since 0.0.0-alpha.2 */
     all(): [ReturningRow] extends [never] ? never : Promise<ReturningRow[]>;
+    /** Execute with `RETURNING` and return the first inserted row or `null` (`never` unless `.returning*()` was called). @since 0.0.0-alpha.2 */
     first(): [ReturningRow] extends [never] ? never : Promise<ReturningRow | null>;
+    /** Execute with `RETURNING` and expect one inserted row (`never` unless `.returning*()` was called). @since 0.0.0-alpha.2 */
     one(): [ReturningRow] extends [never] ? never : Promise<ReturningRow>;
   }
 
   /**
-   * Immutable fluent `UPDATE` query builder (requires `.where(...)` or `.unfiltered()`).
+   * Immutable fluent `UPDATE` query builder (requires `.where(...)` or `.unfiltered()`
+   * to prevent accidental full-table updates).
    *
    * @since 0.0.0-alpha.2
    */
@@ -718,75 +1064,157 @@ declare module "vael:db" {
     T extends string = string,
     Row extends DbRow = T extends keyof DB ? DB[T] : DbRow,
     ReturningRow extends DbRow = never,
-  > {
+  > extends AnyMutationBuilder<ReturningRow> {
+    /**
+     * Assign multiple columns (`undefined` keys are skipped for PATCH semantics;
+     * `null` explicitly sets SQL `NULL`).
+     *
+     * @since 0.0.0-alpha.2
+     */
     set(
       values: Partial<{ [K in keyof Row]: Row[K] | DbExpr<Row[K]> | DbTypedParam<Row[K]> | undefined }>,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Assign a single column (`undefined` is a no-op; `null` sets SQL `NULL`). @since 0.0.0-alpha.2 */
     set<K extends keyof Row & string>(
       column: K,
       value: Row[K] | DbExpr<Row[K]> | DbTypedParam<Row[K]> | undefined,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add an `AND` equality condition (`column = value`). @since 0.0.0-alpha.2 */
     where<K extends keyof Row & string>(
       column: K,
-      value: Row[K] | DbExpr<Row[K]> | DbTypedParam,
+      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add an `AND` comparison condition (`column op value`). @since 0.0.0-alpha.2 */
     where<K extends keyof Row & string>(
       column: K,
       op: CompareOp,
-      value: Row[K] | DbExpr<Row[K]> | DbTypedParam,
+      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add `AND` equality conditions for all non-`undefined` keys in `criteria`. @since 0.0.0-alpha.2 */
     where(criteria: Partial<{ [K in keyof Row]: Row[K] | undefined }>): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add an `AND` predicate built via `ExprBuilder`. @since 0.0.0-alpha.2 */
     where(fn: (eb: ExprBuilder<Row>) => DbExpr<boolean> | SqlFragment): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add an `AND` predicate expression or `SqlFragment`. @since 0.0.0-alpha.2 */
     where(predicate: DbExpr<boolean> | SqlFragment): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add an `AND` comparison on a `DbColumnRef` or `DbExpr`. @since 0.0.0-alpha.2 */
+    where(
+      lhs: DbColumnRef | DbExpr<unknown>,
+      opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef,
+      maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef,
+    ): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add an `OR` equality condition (`column = value`). @since 0.0.0-alpha.2 */
     orWhere<K extends keyof Row & string>(
       column: K,
-      value: Row[K] | DbExpr<Row[K]> | DbTypedParam,
+      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add an `OR` comparison condition (`column op value`). @since 0.0.0-alpha.2 */
     orWhere<K extends keyof Row & string>(
       column: K,
       op: CompareOp,
-      value: Row[K] | DbExpr<Row[K]> | DbTypedParam,
+      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add `OR` equality conditions for all non-`undefined` keys in `criteria`. @since 0.0.0-alpha.2 */
+    orWhere(criteria: Partial<{ [K in keyof Row]: Row[K] | undefined }>): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add an `OR` predicate built via `ExprBuilder`. @since 0.0.0-alpha.2 */
     orWhere(fn: (eb: ExprBuilder<Row>) => DbExpr<boolean> | SqlFragment): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add an `OR` predicate expression or `SqlFragment`. @since 0.0.0-alpha.2 */
+    orWhere(predicate: DbExpr<boolean> | SqlFragment): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add an `OR` comparison on a `DbColumnRef` or `DbExpr`. @since 0.0.0-alpha.2 */
+    orWhere(
+      lhs: DbColumnRef | DbExpr<unknown>,
+      opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef,
+      maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef,
+    ): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add `AND column IN (...)`. @since 0.0.0-alpha.2 */
     whereIn<K extends keyof Row & string>(
       column: K,
-      values: readonly (Row[K] | DbTypedParam)[] | SelectBuilder<DB, string, DbRow>,
+      values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add `AND lhs IN (...)`. @since 0.0.0-alpha.2 */
+    whereIn(
+      column: DbColumnRef | DbExpr<unknown>,
+      values: readonly DbParamValue[] | AnySelectBuilder,
+    ): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add `AND column NOT IN (...)`. @since 0.0.0-alpha.2 */
     whereNotIn<K extends keyof Row & string>(
       column: K,
-      values: readonly (Row[K] | DbTypedParam)[] | SelectBuilder<DB, string, DbRow>,
+      values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
-    whereNull(column: (keyof Row & string) | DbColumnRef): UpdateBuilder<DB, T, Row, ReturningRow>;
-    whereNotNull(column: (keyof Row & string) | DbColumnRef): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add `AND lhs NOT IN (...)`. @since 0.0.0-alpha.2 */
+    whereNotIn(
+      column: DbColumnRef | DbExpr<unknown>,
+      values: readonly DbParamValue[] | AnySelectBuilder,
+    ): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add `AND column IS NULL`. @since 0.0.0-alpha.2 */
+    whereNull(column: (keyof Row & string) | DbColumnRef | DbExpr<unknown>): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add `AND column IS NOT NULL`. @since 0.0.0-alpha.2 */
+    whereNotNull(column: (keyof Row & string) | DbColumnRef | DbExpr<unknown>): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add `AND column BETWEEN low AND high`. @since 0.0.0-alpha.2 */
     whereBetween<K extends keyof Row & string>(
       column: K,
       low: Row[K] | DbTypedParam,
       high: Row[K] | DbTypedParam,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add `AND lhs BETWEEN low AND high`. @since 0.0.0-alpha.2 */
+    whereBetween(
+      column: DbColumnRef | DbExpr<unknown>,
+      low: DbParamValue | DbExpr<unknown>,
+      high: DbParamValue | DbExpr<unknown>,
+    ): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add `AND column LIKE pattern`. @since 0.0.0-alpha.2 */
     whereLike<K extends keyof Row & string>(column: K, pattern: string): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add `AND lhs LIKE pattern`. @since 0.0.0-alpha.2 */
+    whereLike(column: DbColumnRef | DbExpr<unknown>, pattern: string): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add dialect-portable case-insensitive `AND column ILIKE pattern`. @since 0.0.0-alpha.2 */
     whereILike<K extends keyof Row & string>(column: K, pattern: string): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Add dialect-portable case-insensitive `AND lhs ILIKE pattern`. @since 0.0.0-alpha.2 */
+    whereILike(column: DbColumnRef | DbExpr<unknown>, pattern: string): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /** Conditionally transform this builder when `condition` is truthy. @since 0.0.0-alpha.2 */
     when(
       condition: unknown,
       apply: (q: UpdateBuilder<DB, T, Row, ReturningRow>) => UpdateBuilder<DB, T, Row, ReturningRow>,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /**
+     * Explicitly allow an `UPDATE` with no `WHERE` clause (full-table update).
+     * Without `.where(...)` or `.unfiltered()`, rendering rejects with `reason === "MissingWhereClause"`.
+     *
+     * @since 0.0.0-alpha.2
+     */
     unfiltered(): UpdateBuilder<DB, T, Row, ReturningRow>;
+    /**
+     * Emit `RETURNING` (or MSSQL `OUTPUT INSERTED`) for one or more columns.
+     * Note: MySQL/MariaDB do not support `UPDATE ... RETURNING`.
+     *
+     * @since 0.0.0-alpha.2
+     */
     returning<K extends keyof Row & string>(
-      ...columns: readonly K[]
+      first: K,
+      ...rest: readonly K[]
     ): UpdateBuilder<DB, T, Row, Pick<Row, K>>;
+    /** Emit `RETURNING` for a non-empty array of columns. @since 0.0.0-alpha.2 */
     returning<K extends keyof Row & string>(
-      columns: readonly K[],
+      columns: readonly [K, ...K[]],
     ): UpdateBuilder<DB, T, Row, Pick<Row, K>>;
+    /** Emit `RETURNING` for columns, expressions, `DbColumnRef`s, or `SqlFragment`s. @since 0.0.0-alpha.2 */
+    returning(
+      first: (keyof Row & string) | DbExpr | DbColumnRef | SqlFragment,
+      ...rest: readonly ((keyof Row & string) | DbExpr | DbColumnRef | SqlFragment)[]
+    ): UpdateBuilder<DB, T, Row, DbRow>;
+    /** Emit `RETURNING *` (or MSSQL `OUTPUT INSERTED.*`). @since 0.0.0-alpha.2 */
     returningAll(): UpdateBuilder<DB, T, Row, Row>;
+    /** Merge per-query execution options (`maxRows`, `maxBytes`, `timeoutMs`). @since 0.0.0-alpha.2 */
     options(opts: DbQueryOptions): UpdateBuilder<DB, T, Row, ReturningRow>;
-    toSql(dialect?: DbDialect): RenderedSql;
-    execute(): Promise<DbExecuteResult>;
+    /** Execute with `RETURNING` and return all updated rows (`never` unless `.returning*()` was called). @since 0.0.0-alpha.2 */
     all(): [ReturningRow] extends [never] ? never : Promise<ReturningRow[]>;
+    /** Execute with `RETURNING` and return the first updated row or `null` (`never` unless `.returning*()` was called). @since 0.0.0-alpha.2 */
     first(): [ReturningRow] extends [never] ? never : Promise<ReturningRow | null>;
+    /** Execute with `RETURNING` and expect one updated row (`never` unless `.returning*()` was called). @since 0.0.0-alpha.2 */
     one(): [ReturningRow] extends [never] ? never : Promise<ReturningRow>;
   }
 
   /**
-   * Immutable fluent `DELETE` query builder (requires `.where(...)` or `.unfiltered()`).
+   * Immutable fluent `DELETE` query builder (requires `.where(...)` or `.unfiltered()`
+   * to prevent accidental full-table deletes).
    *
    * @since 0.0.0-alpha.2
    */
@@ -795,63 +1223,137 @@ declare module "vael:db" {
     T extends string = string,
     Row extends DbRow = T extends keyof DB ? DB[T] : DbRow,
     ReturningRow extends DbRow = never,
-  > {
+  > extends AnyMutationBuilder<ReturningRow> {
+    /** Add an `AND` equality condition (`column = value`). @since 0.0.0-alpha.2 */
     where<K extends keyof Row & string>(
       column: K,
-      value: Row[K] | DbExpr<Row[K]> | DbTypedParam,
+      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add an `AND` comparison condition (`column op value`). @since 0.0.0-alpha.2 */
     where<K extends keyof Row & string>(
       column: K,
       op: CompareOp,
-      value: Row[K] | DbExpr<Row[K]> | DbTypedParam,
+      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add `AND` equality conditions for all non-`undefined` keys in `criteria`. @since 0.0.0-alpha.2 */
     where(criteria: Partial<{ [K in keyof Row]: Row[K] | undefined }>): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add an `AND` predicate built via `ExprBuilder`. @since 0.0.0-alpha.2 */
     where(fn: (eb: ExprBuilder<Row>) => DbExpr<boolean> | SqlFragment): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add an `AND` predicate expression or `SqlFragment`. @since 0.0.0-alpha.2 */
     where(predicate: DbExpr<boolean> | SqlFragment): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add an `AND` comparison on a `DbColumnRef` or `DbExpr`. @since 0.0.0-alpha.2 */
+    where(
+      lhs: DbColumnRef | DbExpr<unknown>,
+      opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef,
+      maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef,
+    ): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add an `OR` equality condition (`column = value`). @since 0.0.0-alpha.2 */
     orWhere<K extends keyof Row & string>(
       column: K,
-      value: Row[K] | DbExpr<Row[K]> | DbTypedParam,
+      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add an `OR` comparison condition (`column op value`). @since 0.0.0-alpha.2 */
     orWhere<K extends keyof Row & string>(
       column: K,
       op: CompareOp,
-      value: Row[K] | DbExpr<Row[K]> | DbTypedParam,
+      value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add `OR` equality conditions for all non-`undefined` keys in `criteria`. @since 0.0.0-alpha.2 */
+    orWhere(criteria: Partial<{ [K in keyof Row]: Row[K] | undefined }>): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add an `OR` predicate built via `ExprBuilder`. @since 0.0.0-alpha.2 */
     orWhere(fn: (eb: ExprBuilder<Row>) => DbExpr<boolean> | SqlFragment): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add an `OR` predicate expression or `SqlFragment`. @since 0.0.0-alpha.2 */
+    orWhere(predicate: DbExpr<boolean> | SqlFragment): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add an `OR` comparison on a `DbColumnRef` or `DbExpr`. @since 0.0.0-alpha.2 */
+    orWhere(
+      lhs: DbColumnRef | DbExpr<unknown>,
+      opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef,
+      maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef,
+    ): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add `AND column IN (...)`. @since 0.0.0-alpha.2 */
     whereIn<K extends keyof Row & string>(
       column: K,
-      values: readonly (Row[K] | DbTypedParam)[] | SelectBuilder<DB, string, DbRow>,
+      values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add `AND lhs IN (...)`. @since 0.0.0-alpha.2 */
+    whereIn(
+      column: DbColumnRef | DbExpr<unknown>,
+      values: readonly DbParamValue[] | AnySelectBuilder,
+    ): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add `AND column NOT IN (...)`. @since 0.0.0-alpha.2 */
     whereNotIn<K extends keyof Row & string>(
       column: K,
-      values: readonly (Row[K] | DbTypedParam)[] | SelectBuilder<DB, string, DbRow>,
+      values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
-    whereNull(column: (keyof Row & string) | DbColumnRef): DeleteBuilder<DB, T, Row, ReturningRow>;
-    whereNotNull(column: (keyof Row & string) | DbColumnRef): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add `AND lhs NOT IN (...)`. @since 0.0.0-alpha.2 */
+    whereNotIn(
+      column: DbColumnRef | DbExpr<unknown>,
+      values: readonly DbParamValue[] | AnySelectBuilder,
+    ): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add `AND column IS NULL`. @since 0.0.0-alpha.2 */
+    whereNull(column: (keyof Row & string) | DbColumnRef | DbExpr<unknown>): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add `AND column IS NOT NULL`. @since 0.0.0-alpha.2 */
+    whereNotNull(column: (keyof Row & string) | DbColumnRef | DbExpr<unknown>): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add `AND column BETWEEN low AND high`. @since 0.0.0-alpha.2 */
     whereBetween<K extends keyof Row & string>(
       column: K,
       low: Row[K] | DbTypedParam,
       high: Row[K] | DbTypedParam,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add `AND lhs BETWEEN low AND high`. @since 0.0.0-alpha.2 */
+    whereBetween(
+      column: DbColumnRef | DbExpr<unknown>,
+      low: DbParamValue | DbExpr<unknown>,
+      high: DbParamValue | DbExpr<unknown>,
+    ): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add `AND column LIKE pattern`. @since 0.0.0-alpha.2 */
     whereLike<K extends keyof Row & string>(column: K, pattern: string): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add `AND lhs LIKE pattern`. @since 0.0.0-alpha.2 */
+    whereLike(column: DbColumnRef | DbExpr<unknown>, pattern: string): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add dialect-portable case-insensitive `AND column ILIKE pattern`. @since 0.0.0-alpha.2 */
     whereILike<K extends keyof Row & string>(column: K, pattern: string): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Add dialect-portable case-insensitive `AND lhs ILIKE pattern`. @since 0.0.0-alpha.2 */
+    whereILike(column: DbColumnRef | DbExpr<unknown>, pattern: string): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /** Conditionally transform this builder when `condition` is truthy. @since 0.0.0-alpha.2 */
     when(
       condition: unknown,
       apply: (q: DeleteBuilder<DB, T, Row, ReturningRow>) => DeleteBuilder<DB, T, Row, ReturningRow>,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /**
+     * Explicitly allow a `DELETE` with no `WHERE` clause (full-table delete).
+     * Without `.where(...)` or `.unfiltered()`, rendering rejects with `reason === "MissingWhereClause"`.
+     *
+     * @since 0.0.0-alpha.2
+     */
     unfiltered(): DeleteBuilder<DB, T, Row, ReturningRow>;
+    /**
+     * Emit `RETURNING` (or MSSQL `OUTPUT DELETED`) for one or more columns.
+     * Note: MySQL does not support `DELETE ... RETURNING`.
+     *
+     * @since 0.0.0-alpha.2
+     */
     returning<K extends keyof Row & string>(
-      ...columns: readonly K[]
+      first: K,
+      ...rest: readonly K[]
     ): DeleteBuilder<DB, T, Row, Pick<Row, K>>;
+    /** Emit `RETURNING` for a non-empty array of columns. @since 0.0.0-alpha.2 */
     returning<K extends keyof Row & string>(
-      columns: readonly K[],
+      columns: readonly [K, ...K[]],
     ): DeleteBuilder<DB, T, Row, Pick<Row, K>>;
+    /** Emit `RETURNING` for columns, expressions, `DbColumnRef`s, or `SqlFragment`s. @since 0.0.0-alpha.2 */
+    returning(
+      first: (keyof Row & string) | DbExpr | DbColumnRef | SqlFragment,
+      ...rest: readonly ((keyof Row & string) | DbExpr | DbColumnRef | SqlFragment)[]
+    ): DeleteBuilder<DB, T, Row, DbRow>;
+    /** Emit `RETURNING *` (or MSSQL `OUTPUT DELETED.*`). @since 0.0.0-alpha.2 */
     returningAll(): DeleteBuilder<DB, T, Row, Row>;
+    /** Merge per-query execution options (`maxRows`, `maxBytes`, `timeoutMs`). @since 0.0.0-alpha.2 */
     options(opts: DbQueryOptions): DeleteBuilder<DB, T, Row, ReturningRow>;
-    toSql(dialect?: DbDialect): RenderedSql;
-    execute(): Promise<DbExecuteResult>;
+    /** Execute with `RETURNING` and return all deleted rows (`never` unless `.returning*()` was called). @since 0.0.0-alpha.2 */
     all(): [ReturningRow] extends [never] ? never : Promise<ReturningRow[]>;
+    /** Execute with `RETURNING` and return the first deleted row or `null` (`never` unless `.returning*()` was called). @since 0.0.0-alpha.2 */
     first(): [ReturningRow] extends [never] ? never : Promise<ReturningRow | null>;
+    /** Execute with `RETURNING` and expect one deleted row (`never` unless `.returning*()` was called). @since 0.0.0-alpha.2 */
     one(): [ReturningRow] extends [never] ? never : Promise<ReturningRow>;
   }
 
@@ -861,11 +1363,22 @@ declare module "vael:db" {
    * @since 0.0.0-alpha.2
    */
   export interface BoundSqlRunner<Row extends DbRow = DbRow> {
+    /** Merge per-query execution options (`maxRows`, `maxBytes`, `timeoutMs`). @since 0.0.0-alpha.2 */
     options(opts: DbQueryOptions): BoundSqlRunner<Row>;
+    /** Render this template for `dialect` (or the bound handle's dialect). @since 0.0.0-alpha.2 */
     toSql(dialect?: DbDialect): RenderedSql;
+    /** Execute the statement without returning rows and return `{ rowsAffected }`. @since 0.0.0-alpha.2 */
     execute(): Promise<DbExecuteResult>;
+    /** Execute and return all rows (bounded by `DbQueryOptions`). @since 0.0.0-alpha.2 */
     all(): Promise<Row[]>;
+    /** Execute and return the first row, or `null`. @since 0.0.0-alpha.2 */
     first(): Promise<Row | null>;
+    /**
+     * Execute and expect a single matching row.
+     *
+     * @throws {DbError} (`"CARDINALITY"` or `"DATABASE"` `NoRows` / `TooManyRows`) unless 1 row matched.
+     * @since 0.0.0-alpha.2
+     */
     one(): Promise<Row>;
   }
 
@@ -875,24 +1388,45 @@ declare module "vael:db" {
    * @since 0.0.0-alpha.2
    */
   export interface SqlTag {
+    /** Build a parameterized `SqlFragment` from a tagged template literal. @since 0.0.0-alpha.2 */
     (strings: TemplateStringsArray, ...values: readonly unknown[]): SqlFragment;
+    /** Construct a quoted identifier reference (`"name"`). @since 0.0.0-alpha.2 */
     ident(name: string): DbColumnRef;
+    /** Construct a table-qualified column reference (`"table"."column"`). @since 0.0.0-alpha.2 */
     col(table: string, column: string): DbColumnRef;
+    /**
+     * Construct a validated raw SQL expression fragment (rejects semicolons and
+     * unbalanced parentheses; `?` placeholders must match `params.length`).
+     *
+     * @since 0.0.0-alpha.2
+     */
     raw(sql: string, params?: readonly DbParamValue[]): SqlFragment;
+    /** Join fragments, identifiers, or parameter values with `separator` (defaults to `", "`). @since 0.0.0-alpha.2 */
     join(
       parts: readonly (SqlFragment | DbColumnRef | DbTableRef | DbParamValue)[],
       separator?: string,
     ): SqlFragment;
+    /** Bind a non-null UUID (canonical string or 16-byte `Uint8Array`). @since 0.0.0-alpha.2 */
     uuid(value: string | Uint8Array): DbTypedParam<string>;
+    /** Bind a nullable UUID (`null` emits typed SQL `NULL`). @since 0.0.0-alpha.2 */
     uuid(value: string | Uint8Array | null): DbTypedParam<string | null>;
+    /** Bind a non-null ISO-8601 `DATE` (`YYYY-MM-DD` string or `Date`). @since 0.0.0-alpha.2 */
     date(value: string | Date): DbTypedParam<string>;
+    /** Bind a nullable `DATE` (`null` emits typed SQL `NULL`). @since 0.0.0-alpha.2 */
     date(value: string | Date | null): DbTypedParam<string | null>;
+    /** Bind a non-null `TIMESTAMP` (ISO-8601 string, `Date`, or Unix microseconds `bigint`). @since 0.0.0-alpha.2 */
     timestamp(value: string | Date | bigint): DbTypedParam<string>;
+    /** Bind a nullable `TIMESTAMP` (`null` emits typed SQL `NULL`). @since 0.0.0-alpha.2 */
     timestamp(value: string | Date | bigint | null): DbTypedParam<string | null>;
+    /** Bind a non-null `TIMESTAMPTZ` (ISO-8601 string with offset, `Date`, or Unix microseconds `bigint`). @since 0.0.0-alpha.2 */
     timestampTz(value: string | Date | bigint): DbTypedParam<string>;
+    /** Bind a nullable `TIMESTAMPTZ` (`null` emits typed SQL `NULL`). @since 0.0.0-alpha.2 */
     timestampTz(value: string | Date | bigint | null): DbTypedParam<string | null>;
+    /** Bind an exact base-10 `DECIMAL` (`string`, finite `number`, or `bigint`). @since 0.0.0-alpha.2 */
     decimal(value: string | number | bigint): DbTypedParam<string>;
+    /** Bind a nullable `DECIMAL` (`null` emits typed SQL `NULL`). @since 0.0.0-alpha.2 */
     decimal(value: string | number | bigint | null): DbTypedParam<string | null>;
+    /** Bind an RFC 8259 JSON payload (cannot be `undefined`). @since 0.0.0-alpha.2 */
     json<T = unknown>(value: T): DbTypedParam<T>;
   }
 
@@ -911,13 +1445,13 @@ declare module "vael:db" {
     readonly dialect: DbDialect;
 
     /**
-     * Start a fluent `SELECT` query against `table`.
+     * Start a fluent `SELECT` query against `table` (a schema table, CTE name, or `DbTableRef`).
      *
      * @since 0.0.0-alpha.2
      */
-    from<T extends (keyof DB & string) | DbTableRef>(
+    from<T extends (keyof DB & string) | (string & {}) | DbTableRef>(
       table: T,
-    ): SelectBuilder<DB, TableNameOf<T>, TableRow<DB, T>>;
+    ): SelectBuilder<DB, TableNameOf<T>, ResolveTableRow<DB, T>, ResolveTableRow<DB, T>>;
 
     /**
      * Start a fluent `INSERT INTO` query against `table`.
@@ -926,7 +1460,7 @@ declare module "vael:db" {
      */
     insertInto<T extends (keyof DB & string) | DbTableRef>(
       table: T,
-    ): InsertBuilder<DB, TableNameOf<T>, TableRow<DB, T>>;
+    ): InsertBuilder<DB, TableNameOf<T>, ResolveTableRow<DB, T>>;
 
     /**
      * Start a fluent `UPDATE` query against `table`.
@@ -935,7 +1469,7 @@ declare module "vael:db" {
      */
     update<T extends (keyof DB & string) | DbTableRef>(
       table: T,
-    ): UpdateBuilder<DB, TableNameOf<T>, TableRow<DB, T>>;
+    ): UpdateBuilder<DB, TableNameOf<T>, ResolveTableRow<DB, T>>;
 
     /**
      * Start a fluent `DELETE FROM` query against `table`.
@@ -944,7 +1478,7 @@ declare module "vael:db" {
      */
     deleteFrom<T extends (keyof DB & string) | DbTableRef>(
       table: T,
-    ): DeleteBuilder<DB, TableNameOf<T>, TableRow<DB, T>>;
+    ): DeleteBuilder<DB, TableNameOf<T>, ResolveTableRow<DB, T>>;
 
     /**
      * Build an executable parameterized SQL query from a tagged template.
@@ -957,38 +1491,47 @@ declare module "vael:db" {
     ): BoundSqlRunner<Row>;
 
     /**
-     * Execute a standalone unbound query builder or `SqlFragment` on this handle.
+     * Execute a standalone unbound `SelectBuilder` on this handle and return its rows.
      *
      * @since 0.0.0-alpha.2
      */
     run<Row extends DbRow = DbRow>(
-      query: SelectBuilder<DB, string, Row>,
+      query: AnySelectBuilder<Row>,
       options?: DbQueryOptions,
     ): Promise<Row[]>;
-    run<ReturningRow extends DbRow>(
-      query:
-        | InsertBuilder<DB, string, DbRow, ReturningRow>
-        | UpdateBuilder<DB, string, DbRow, ReturningRow>
-        | DeleteBuilder<DB, string, DbRow, ReturningRow>,
+    /**
+     * Execute a standalone unbound mutation builder on this handle, returning
+     * `DbExecuteResult` unless `.returning*()` was configured.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    run<ReturningRow extends DbRow = never>(
+      query: AnyMutationBuilder<ReturningRow>,
       options?: DbQueryOptions,
     ): Promise<[ReturningRow] extends [never] ? DbExecuteResult : ReturningRow[]>;
+    /**
+     * Execute a standalone `SqlFragment` on this handle and return its rows.
+     *
+     * @since 0.0.0-alpha.2
+     */
     run<Row extends DbRow = DbRow>(
       fragment: SqlFragment,
       options?: DbQueryOptions,
     ): Promise<Row[]>;
 
     /**
-     * Execute a raw SQL statement, `SqlFragment`, or mutation builder.
+     * Execute a raw SQL statement with positional (`?`) or named (`@name`) parameters.
      *
      * @since 0.0.0-alpha.0
      */
     execute(sql: string, params?: DbParams, options?: DbQueryOptions): Promise<DbExecuteResult>;
+    /**
+     * Execute a `SqlFragment` or mutation builder without returning rows.
+     *
+     * @since 0.0.0-alpha.2
+     */
     execute(
-      query:
-        | SqlFragment
-        | InsertBuilder<DB, string, DbRow, DbRow>
-        | UpdateBuilder<DB, string, DbRow, DbRow>
-        | DeleteBuilder<DB, string, DbRow, DbRow>,
+      query: SqlFragment | AnyMutationBuilder<DbRow>,
       options?: DbQueryOptions,
     ): Promise<DbExecuteResult>;
 
@@ -1003,13 +1546,14 @@ declare module "vael:db" {
      * @since 0.0.0-alpha.0
      */
     query(sql: string, params?: DbParams, options?: DbQueryOptions): Promise<DbRow[]>;
+    /**
+     * Execute a `SqlFragment`, `SelectBuilder`, or `RETURNING` mutation builder
+     * and return all matching rows.
+     *
+     * @since 0.0.0-alpha.2
+     */
     query<Row extends DbRow = DbRow>(
-      query:
-        | SqlFragment
-        | SelectBuilder<DB, string, Row>
-        | InsertBuilder<DB, string, DbRow, Row>
-        | UpdateBuilder<DB, string, DbRow, Row>
-        | DeleteBuilder<DB, string, DbRow, Row>,
+      query: SqlFragment | AnySelectBuilder<Row> | AnyMutationBuilder<Row>,
       options?: DbQueryOptions,
     ): Promise<Row[]>;
 
@@ -1020,25 +1564,29 @@ declare module "vael:db" {
      * @since 0.0.0-alpha.0
      */
     queryOne(sql: string, params?: DbParams, options?: DbQueryOptions): Promise<DbRow | null>;
+    /**
+     * Execute a `SqlFragment`, `SelectBuilder`, or `RETURNING` mutation builder
+     * and return at most one row (`null` if none, `CARDINALITY` if >1).
+     *
+     * @since 0.0.0-alpha.2
+     */
     queryOne<Row extends DbRow = DbRow>(
-      query:
-        | SqlFragment
-        | SelectBuilder<DB, string, Row>
-        | InsertBuilder<DB, string, DbRow, Row>
-        | UpdateBuilder<DB, string, DbRow, Row>
-        | DeleteBuilder<DB, string, DbRow, Row>,
+      query: SqlFragment | AnySelectBuilder<Row> | AnyMutationBuilder<Row>,
       options?: DbQueryOptions,
     ): Promise<Row | null>;
 
     /**
-     * Close the handle and release underlying resources. Idempotent.
+     * Close a pool handle and wait for worker cleanup (idempotent).
+     * On a `Transaction`, calling `close()` directly throws `DbError` (`code === "SQL"`).
      *
      * @since 0.0.0-alpha.0
      */
     close(): Promise<void>;
 
     /**
-     * Async disposal hook (`await using`) delegating to `close()`.
+     * Async disposal hook (`await using`). Closes a `Database` pool; on a
+     * `Transaction` handle, resolves cleanly as a no-op because the enclosing
+     * `transaction()` / `savepoint()` owns commit and rollback.
      *
      * @since 0.0.0-alpha.0
      */
@@ -1054,6 +1602,10 @@ declare module "vael:db" {
     /**
      * Execute `fn` inside a named SQL savepoint (`SAVEPOINT` -> `RELEASE` on
      * resolve, `ROLLBACK TO` + `RELEASE` on reject).
+     *
+     * Concurrent overlapping `savepoint()` calls on the same handle reject with
+     * `DbError` (`code === "SQL"`); use nested `sp.savepoint(...)` on the child
+     * handle or await sequential calls instead.
      *
      * @since 0.0.0-alpha.2
      */
@@ -1122,11 +1674,11 @@ declare module "vael:db" {
    *
    * @since 0.0.0-alpha.2
    */
-  export function select<DB extends DbSchema = DbSchema>(): SelectBuilder<DB, string, DbRow>;
+  export function select<DB extends DbSchema = DbSchema>(): SelectBuilder<DB, string, DbRow, DbRow>;
   export function select<
     DB extends DbSchema = DbSchema,
-    T extends (keyof DB & string) | DbTableRef = string,
-  >(table: T): SelectBuilder<DB, TableNameOf<T>, TableRow<DB, T>>;
+    T extends (keyof DB & string) | (string & {}) | DbTableRef = string,
+  >(table: T): SelectBuilder<DB, TableNameOf<T>, ResolveTableRow<DB, T>, ResolveTableRow<DB, T>>;
 
   /**
    * Construct an unbound `INSERT INTO` query builder.
@@ -1136,7 +1688,7 @@ declare module "vael:db" {
   export function insertInto<
     DB extends DbSchema = DbSchema,
     T extends (keyof DB & string) | DbTableRef = string,
-  >(table: T): InsertBuilder<DB, TableNameOf<T>, TableRow<DB, T>>;
+  >(table: T): InsertBuilder<DB, TableNameOf<T>, ResolveTableRow<DB, T>>;
 
   /**
    * Construct an unbound `UPDATE` query builder.
@@ -1146,7 +1698,7 @@ declare module "vael:db" {
   export function update<
     DB extends DbSchema = DbSchema,
     T extends (keyof DB & string) | DbTableRef = string,
-  >(table: T): UpdateBuilder<DB, TableNameOf<T>, TableRow<DB, T>>;
+  >(table: T): UpdateBuilder<DB, TableNameOf<T>, ResolveTableRow<DB, T>>;
 
   /**
    * Construct an unbound `DELETE FROM` query builder.
@@ -1156,7 +1708,7 @@ declare module "vael:db" {
   export function deleteFrom<
     DB extends DbSchema = DbSchema,
     T extends (keyof DB & string) | DbTableRef = string,
-  >(table: T): DeleteBuilder<DB, TableNameOf<T>, TableRow<DB, T>>;
+  >(table: T): DeleteBuilder<DB, TableNameOf<T>, ResolveTableRow<DB, T>>;
 
   /**
    * Open a database from a strict configuration object or JSON configuration string.

@@ -19,24 +19,23 @@ use deno_core::op2;
 use deno_core::v8;
 use deno_error::JsErrorBox;
 use vaeljs_dbapi::migrate::{
-    DownOptions, FlattenBaseline, FlattenOptions, LoadOptions, MAX_MIGRATION_FILES, MigrateError,
-    MigrateOptions, MigrationApplyResult, MigrationDef, MigrationFormat, MigrationPlan,
-    MigrationSource, MigrationStatus, MigrationTarget, MigrationVerifyResult, PlanDirection,
-    PlanOptions, ReconcileOutcome, UpOptions, down, flatten, load_migrations_dir, plan, reconcile,
-    status, up, verify,
+    DownOptions, FlattenBaseline, FlattenOptions, LoadOptions, MAX_MIGRATION_FILE_BYTES,
+    MAX_MIGRATION_FILES, MAX_TOTAL_MIGRATION_BYTES, MigrateError, MigrateOptions,
+    MigrationApplyResult, MigrationDef, MigrationFormat, MigrationPlan, MigrationSource,
+    MigrationStatus, MigrationTarget, MigrationVerifyResult, PlanDirection, PlanOptions,
+    ReconcileOutcome, UpOptions, down, flatten, load_migrations_dir, load_single_baseline_file,
+    plan, reconcile, status, up, verify,
 };
 use vaeljs_dbapi::{Db, DbConfig, Driver, parse_dsn};
 
 use crate::db::{
-    DbErrorCode, DbOpError, MAX_SAFE_INTEGER_F64, copy_v8_string, descriptor_data_value,
-    ensure_tokio_runtime, get_db, is_plain_object, normalize_config_json, own_array_element,
-    provider_kind_str, response, set, set_string, u64_to_v8,
+    DbErrorCode, DbOpError, MAX_CONFIG_JSON_LEN, MAX_SAFE_INTEGER_F64, copy_v8_string,
+    ensure_tokio_runtime, get_db, normalize_config_json, own_array_element, own_plain_entries,
+    provider_kind_str, response, set, set_string, u64_to_v8, v8_config_to_json,
 };
 
 const MAX_BINDINGS: usize = 256;
 const MAX_MANAGED_OBJECTS: usize = 1_024;
-const MAX_CONFIG_DEPTH: usize = 4;
-const MAX_CONFIG_KEYS: usize = 32;
 
 #[derive(Clone, Copy, Debug)]
 struct MigrateOpError {
@@ -57,6 +56,14 @@ impl MigrateOpError {
     const fn config(message: &'static str) -> Self {
         Self {
             code: "CONFIG",
+            message,
+            database_kind: None,
+        }
+    }
+
+    const fn invalid_migration(message: &'static str) -> Self {
+        Self {
+            code: "MIGRATION_INVALID",
             message,
             database_kind: None,
         }
@@ -92,54 +99,18 @@ impl From<MigrateError> for MigrateOpError {
     }
 }
 
-type PlainObjectEntries<'s> = (
-    v8::Local<'s, v8::Object>,
-    Vec<(String, v8::Local<'s, v8::Value>)>,
-);
-
 fn own_plain_keys<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
     err_msg: &'static str,
-) -> Result<PlainObjectEntries<'s>, MigrateOpError> {
-    if value.is_proxy() || !value.is_object() {
-        return Err(MigrateOpError::invalid_param(err_msg));
-    }
-    let obj = v8::Local::<v8::Object>::try_from(value)
-        .map_err(|_| MigrateOpError::invalid_param(err_msg))?;
-    if !is_plain_object(scope, obj, value) {
-        return Err(MigrateOpError::invalid_param(err_msg));
-    }
-    let Some(keys) = obj.get_own_property_names(
+) -> Result<Vec<(String, v8::Local<'s, v8::Value>)>, MigrateOpError> {
+    Ok(own_plain_entries(
         scope,
-        v8::GetPropertyNamesArgs {
-            mode: v8::KeyCollectionMode::OwnOnly,
-            property_filter: v8::PropertyFilter::ONLY_ENUMERABLE | v8::PropertyFilter::SKIP_SYMBOLS,
-            index_filter: v8::IndexFilter::IncludeIndices,
-            key_conversion: v8::KeyConversionMode::ConvertToString,
-        },
-    ) else {
-        return Err(MigrateOpError::invalid_param(err_msg));
-    };
-    let len = keys.length();
-    if len as usize > 1_024 {
-        return Err(MigrateOpError::invalid_param(
-            "object property count exceeds limit",
-        ));
-    }
-    let mut pairs = Vec::with_capacity(len as usize);
-    for idx in 0..len {
-        let Some(k_val) = keys.get_index(scope, idx) else {
-            return Err(MigrateOpError::invalid_param(err_msg));
-        };
-        let Ok(k_str) = v8::Local::<v8::String>::try_from(k_val) else {
-            return Err(MigrateOpError::invalid_param(err_msg));
-        };
-        let key_name = copy_v8_string(scope, k_str, DbErrorCode::InvalidParam, err_msg)?;
-        let prop_val = descriptor_data_value(scope, obj, k_str.into())?;
-        pairs.push((key_name, prop_val));
-    }
-    Ok((obj, pairs))
+        value,
+        DbErrorCode::InvalidParam,
+        err_msg,
+        &mut None,
+    )?)
 }
 
 fn read_string<'s>(
@@ -150,6 +121,27 @@ fn read_string<'s>(
     let Ok(s) = v8::Local::<v8::String>::try_from(value) else {
         return Err(MigrateOpError::invalid_param(err_msg));
     };
+    Ok(copy_v8_string(
+        scope,
+        s,
+        DbErrorCode::InvalidParam,
+        err_msg,
+    )?)
+}
+
+fn read_migration_sql<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    err_msg: &'static str,
+) -> Result<String, MigrateOpError> {
+    let Ok(s) = v8::Local::<v8::String>::try_from(value) else {
+        return Err(MigrateOpError::invalid_param(err_msg));
+    };
+    if s.utf8_length(scope) > MAX_MIGRATION_FILE_BYTES {
+        return Err(MigrateOpError::invalid_migration(
+            "migration SQL exceeds 4 MiB limit",
+        ));
+    }
     Ok(copy_v8_string(
         scope,
         s,
@@ -218,62 +210,6 @@ const fn driver_str(driver: Driver) -> &'static str {
     driver.as_str()
 }
 
-fn v8_config_to_json<'a>(
-    scope: &mut v8::PinScope<'a, '_>,
-    value: v8::Local<'a, v8::Value>,
-    depth: usize,
-) -> Result<serde_json::Value, MigrateOpError> {
-    if depth > MAX_CONFIG_DEPTH {
-        return Err(MigrateOpError::config("DbConfig nesting depth exceeded"));
-    }
-    if value.is_proxy() {
-        return Err(MigrateOpError::config("DbConfig must not contain proxies"));
-    }
-    if value.is_null() {
-        return Ok(serde_json::Value::Null);
-    }
-    if value.is_boolean() {
-        return Ok(serde_json::Value::Bool(value.boolean_value(scope)));
-    }
-    if value.is_number() {
-        let n = value
-            .number_value(scope)
-            .ok_or_else(|| MigrateOpError::config("DbConfig number could not be read"))?;
-        if !n.is_finite() {
-            return Err(MigrateOpError::config("DbConfig number must be finite"));
-        }
-        if n.fract() == 0.0 && (0.0..=MAX_SAFE_INTEGER_F64).contains(&n) {
-            return Ok(serde_json::Value::Number(serde_json::Number::from(
-                n as u64,
-            )));
-        }
-        let num = serde_json::Number::from_f64(n)
-            .ok_or_else(|| MigrateOpError::config("DbConfig number is not JSON-representable"))?;
-        return Ok(serde_json::Value::Number(num));
-    }
-    if value.is_string() {
-        let s = read_string(scope, value, "DbConfig string must be valid UTF-8")?;
-        return Ok(serde_json::Value::String(s));
-    }
-    if value.is_object() {
-        let (_, entries) = own_plain_keys(scope, value, "DbConfig must be a plain object")?;
-        if entries.len() > MAX_CONFIG_KEYS {
-            return Err(MigrateOpError::config("DbConfig has too many fields"));
-        }
-        let mut map = serde_json::Map::new();
-        for (k, v) in entries {
-            if v.is_undefined() {
-                continue;
-            }
-            map.insert(k, v8_config_to_json(scope, v, depth + 1)?);
-        }
-        return Ok(serde_json::Value::Object(map));
-    }
-    Err(MigrateOpError::config(
-        "DbConfig contains an unsupported value type",
-    ))
-}
-
 #[derive(Clone)]
 enum DecodedTarget {
     Handle(ResourceId),
@@ -285,7 +221,7 @@ fn decode_target<'a>(
     scope: &mut v8::PinScope<'a, '_>,
     value: v8::Local<'a, v8::Value>,
 ) -> Result<DecodedTarget, MigrateOpError> {
-    let (_, entries) = own_plain_keys(scope, value, "target envelope must be a plain object")?;
+    let entries = own_plain_keys(scope, value, "target envelope must be a plain object")?;
     let mut kind: Option<String> = None;
     let mut id: Option<ResourceId> = None;
     let mut dsn: Option<String> = None;
@@ -318,6 +254,9 @@ fn decode_target<'a>(
             let json = v8_config_to_json(scope, v, 0)?;
             let raw = serde_json::to_string(&json)
                 .map_err(|_| MigrateOpError::config("DbConfig could not be serialized"))?;
+            if raw.len() > MAX_CONFIG_JSON_LEN {
+                return Err(MigrateOpError::config("DbConfig exceeds 64 KiB limit"));
+            }
             let normalized = normalize_config_json(&raw)?;
             let cfg = DbConfig::from_json(&normalized).map_err(MigrateError::from)?;
             Ok(DecodedTarget::Config(cfg))
@@ -361,7 +300,7 @@ fn decode_bindings<'a>(
     scope: &mut v8::PinScope<'a, '_>,
     value: v8::Local<'a, v8::Value>,
 ) -> Result<BTreeMap<String, String>, MigrateOpError> {
-    let (_, entries) = own_plain_keys(scope, value, "bindings must be a plain object")?;
+    let entries = own_plain_keys(scope, value, "bindings must be a plain object")?;
     if entries.len() > MAX_BINDINGS {
         return Err(MigrateOpError::invalid_param(
             "bindings exceeds 256 entry limit",
@@ -408,8 +347,7 @@ fn decode_loaded_migration<'a>(
     scope: &mut v8::PinScope<'a, '_>,
     value: v8::Local<'a, v8::Value>,
 ) -> Result<MigrationDef, MigrateOpError> {
-    let (_, entries) =
-        own_plain_keys(scope, value, "LoadedMigration entry must be a plain object")?;
+    let entries = own_plain_keys(scope, value, "LoadedMigration entry must be a plain object")?;
     let mut version: Option<u64> = None;
     let mut name: Option<String> = None;
     let mut up_sql: Option<String> = None;
@@ -432,10 +370,14 @@ fn decode_loaded_migration<'a>(
                 )?);
             }
             "name" => name = Some(read_string(scope, v, "migration name must be a string")?),
-            "upSql" => up_sql = Some(read_string(scope, v, "upSql must be a string")?),
+            "upSql" => up_sql = Some(read_migration_sql(scope, v, "upSql must be a string")?),
             "downSql" => {
                 if !v.is_null() && !v.is_undefined() {
-                    down_sql = Some(read_string(scope, v, "downSql must be a string or null")?);
+                    down_sql = Some(read_migration_sql(
+                        scope,
+                        v,
+                        "downSql must be a string or null",
+                    )?);
                 }
             }
             "checksum" => {
@@ -542,9 +484,24 @@ fn decode_source<'a>(
             ));
         }
         let mut defs = Vec::with_capacity(len as usize);
+        let mut total_bytes = 0usize;
         for idx in 0..len {
             let item = own_array_element(scope, arr, idx)?;
-            defs.push(decode_loaded_migration(scope, item)?);
+            let def = decode_loaded_migration(scope, item)?;
+            let entry_bytes = def
+                .up_sql
+                .len()
+                .checked_add(def.down_sql.as_ref().map_or(0, String::len))
+                .ok_or_else(|| {
+                    MigrateOpError::invalid_migration("migrations exceed 32 MiB aggregate limit")
+                })?;
+            total_bytes = total_bytes
+                .checked_add(entry_bytes)
+                .filter(|&n| n <= MAX_TOTAL_MIGRATION_BYTES)
+                .ok_or_else(|| {
+                    MigrateOpError::invalid_migration("migrations exceed 32 MiB aggregate limit")
+                })?;
+            defs.push(def);
         }
         return Ok(DecodedSource::Loaded(defs));
     }
@@ -588,7 +545,7 @@ impl<'a> FromV8<'a> for MigrateLoadOptsInput {
             return Ok(Self(Ok(LoadOptions::default())));
         }
         let res = (|| {
-            let (_, entries) = own_plain_keys(
+            let entries = own_plain_keys(
                 scope,
                 value,
                 "loadMigrations options must be a plain object",
@@ -711,8 +668,7 @@ impl<'a> FromV8<'a> for MigrateOptsInput {
             return Ok(Self(Ok(MigrateOptions::default())));
         }
         let res = (|| {
-            let (_, entries) =
-                own_plain_keys(scope, value, "migration options must be a plain object")?;
+            let entries = own_plain_keys(scope, value, "migration options must be a plain object")?;
             let mut opts = MigrateOptions::default();
             for (k, v) in entries {
                 if v.is_undefined() {
@@ -743,7 +699,7 @@ impl<'a> FromV8<'a> for MigratePlanOptsInput {
             return Ok(Self(Ok(PlanOptions::default())));
         }
         let res = (|| {
-            let (_, entries) = own_plain_keys(scope, value, "plan options must be a plain object")?;
+            let entries = own_plain_keys(scope, value, "plan options must be a plain object")?;
             let mut opts = PlanOptions::default();
             for (k, v) in entries {
                 if v.is_undefined() {
@@ -810,7 +766,7 @@ impl<'a> FromV8<'a> for MigrateUpOptsInput {
             return Ok(Self(Ok(UpOptions::default())));
         }
         let res = (|| {
-            let (_, entries) = own_plain_keys(scope, value, "up options must be a plain object")?;
+            let entries = own_plain_keys(scope, value, "up options must be a plain object")?;
             let mut opts = UpOptions::default();
             for (k, v) in entries {
                 if v.is_undefined() {
@@ -865,7 +821,7 @@ impl<'a> FromV8<'a> for MigrateDownOptsInput {
             return Ok(Self(Ok(DownOptions::default())));
         }
         let res = (|| {
-            let (_, entries) = own_plain_keys(scope, value, "down options must be a plain object")?;
+            let entries = own_plain_keys(scope, value, "down options must be a plain object")?;
             let mut opts = DownOptions::default();
             for (k, v) in entries {
                 if v.is_undefined() {
@@ -923,8 +879,7 @@ impl<'a> FromV8<'a> for MigrateReconcileOptsInput {
         value: v8::Local<'a, v8::Value>,
     ) -> Result<Self, Self::Error> {
         let res = (|| {
-            let (_, entries) =
-                own_plain_keys(scope, value, "reconcile options must be a plain object")?;
+            let entries = own_plain_keys(scope, value, "reconcile options must be a plain object")?;
             let mut source: Option<DecodedSource> = None;
             let mut outcome: Option<ReconcileOutcome> = None;
             let mut common = MigrateOptions::default();
@@ -994,8 +949,7 @@ impl<'a> FromV8<'a> for MigrateFlattenOptsInput {
         value: v8::Local<'a, v8::Value>,
     ) -> Result<Self, Self::Error> {
         let res = (|| {
-            let (_, entries) =
-                own_plain_keys(scope, value, "flatten options must be a plain object")?;
+            let entries = own_plain_keys(scope, value, "flatten options must be a plain object")?;
             let mut legacy: Option<DecodedSource> = None;
             let mut legacy_max_version: Option<u64> = None;
             let mut baseline: Option<DecodedBaseline> = None;
@@ -1086,6 +1040,13 @@ fn resolve_target(
 }
 
 impl ResolvedTarget {
+    fn driver(&self) -> Driver {
+        match self {
+            Self::OpenDb(db) => db.driver(),
+            Self::Config(cfg) => cfg.driver(),
+        }
+    }
+
     fn as_migration_target(&self) -> MigrationTarget<'_> {
         match self {
             Self::OpenDb(db) => MigrationTarget::Db(db.as_ref()),
@@ -1094,12 +1055,79 @@ impl ResolvedTarget {
     }
 }
 
-impl DecodedSource {
-    fn as_migration_source(&self) -> MigrationSource<'_> {
-        match self {
-            Self::Dir(path) => MigrationSource::Dir(path.as_path()),
-            Self::Loaded(defs) => MigrationSource::Loaded(defs.as_slice()),
+async fn resolve_source_nonblocking(
+    source: DecodedSource,
+    bindings: BTreeMap<String, String>,
+    baseline_version: Option<u64>,
+    driver: Option<Driver>,
+) -> Result<Vec<MigrationDef>, MigrateOpError> {
+    match source {
+        DecodedSource::Loaded(defs) => Ok(defs),
+        DecodedSource::Dir(dir) => {
+            let joined = tokio::task::spawn_blocking(move || {
+                load_migrations_dir(
+                    &dir,
+                    &LoadOptions {
+                        bindings,
+                        baseline_version,
+                        dialect: driver,
+                    },
+                )
+            })
+            .await;
+            match joined {
+                Ok(Ok(defs)) => Ok(defs),
+                Ok(Err(err)) => Err(err.into()),
+                Err(_) => Err(MigrateOpError::config(
+                    "migration directory loading task failed",
+                )),
+            }
         }
+    }
+}
+
+async fn resolve_flatten_inputs_nonblocking(
+    baseline: DecodedBaseline,
+    legacy: DecodedSource,
+    bindings: BTreeMap<String, String>,
+    driver: Driver,
+) -> Result<(MigrationDef, Vec<MigrationDef>), MigrateOpError> {
+    let needs_blocking =
+        matches!(baseline, DecodedBaseline::File(_)) || matches!(legacy, DecodedSource::Dir(_));
+    if !needs_blocking {
+        let DecodedBaseline::Loaded(base_def) = baseline else {
+            unreachable!();
+        };
+        let DecodedSource::Loaded(legacy_defs) = legacy else {
+            unreachable!();
+        };
+        return Ok((base_def, legacy_defs));
+    }
+    let joined = tokio::task::spawn_blocking(move || {
+        let base_def = match baseline {
+            DecodedBaseline::File(path) => load_single_baseline_file(&path)?,
+            DecodedBaseline::Loaded(def) => def,
+        };
+        let legacy_defs = match legacy {
+            DecodedSource::Dir(dir) => load_migrations_dir(
+                &dir,
+                &LoadOptions {
+                    bindings,
+                    baseline_version: None,
+                    dialect: Some(driver),
+                },
+            )?,
+            DecodedSource::Loaded(defs) => defs,
+        };
+        Ok::<_, MigrateError>((base_def, legacy_defs))
+    })
+    .await;
+    match joined {
+        Ok(Ok(pair)) => Ok(pair),
+        Ok(Err(err)) => Err(err.into()),
+        Err(_) => Err(MigrateOpError::config(
+            "migration flatten loading task failed",
+        )),
     }
 }
 
@@ -1118,9 +1146,24 @@ fn set_u64<'s>(
     object: v8::Local<'s, v8::Object>,
     name: &str,
     value: u64,
-) {
+) -> Result<(), JsErrorBox> {
     let val = u64_to_v8(scope, value);
-    set(scope, object, name, val);
+    set(scope, object, name, val)
+}
+
+fn set_migrate_failure<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+    err: MigrateOpError,
+) -> Result<(), JsErrorBox> {
+    set(scope, object, "ok", v8::Boolean::new(scope, false).into())?;
+    set_string(scope, object, "name", "DbError")?;
+    set_string(scope, object, "code", err.code)?;
+    set_string(scope, object, "message", err.message)?;
+    if let Some(kind) = err.database_kind {
+        set_string(scope, object, "databaseKind", kind)?;
+    }
+    Ok(())
 }
 
 impl<'a> ToV8<'a> for MigrateOpOutcome {
@@ -1133,27 +1176,27 @@ impl<'a> ToV8<'a> for MigrateOpOutcome {
         let obj = response(scope);
         match self {
             Self::Unit => {
-                set(scope, obj, "ok", v8::Boolean::new(scope, true).into());
+                set(scope, obj, "ok", v8::Boolean::new(scope, true).into())?;
             }
             Self::Loaded(defs) => {
                 let mut js_items = Vec::with_capacity(defs.len());
                 for d in defs {
                     let item = v8::Object::new(scope);
-                    set_u64(scope, item, "version", d.version);
-                    set_string(scope, item, "name", &d.name);
-                    set_string(scope, item, "checksum", &d.checksum);
+                    set_u64(scope, item, "version", d.version)?;
+                    set_string(scope, item, "name", &d.name)?;
+                    set_string(scope, item, "checksum", &d.checksum)?;
                     set(
                         scope,
                         item,
                         "hasDown",
                         v8::Boolean::new(scope, d.has_down()).into(),
-                    );
+                    )?;
                     set(
                         scope,
                         item,
                         "baseline",
                         v8::Boolean::new(scope, d.baseline).into(),
-                    );
+                    )?;
                     set_string(
                         scope,
                         item,
@@ -1162,190 +1205,191 @@ impl<'a> ToV8<'a> for MigrateOpOutcome {
                             MigrationFormat::Paired => "paired",
                             MigrationFormat::SingleFile => "single",
                         },
-                    );
-                    set_string(scope, item, "upSql", &d.up_sql);
+                    )?;
+                    set_string(scope, item, "upSql", &d.up_sql)?;
                     match &d.down_sql {
-                        Some(down) => set_string(scope, item, "downSql", down),
-                        None => set(scope, item, "downSql", v8::null(scope).into()),
+                        Some(down) => set_string(scope, item, "downSql", down)?,
+                        None => set(scope, item, "downSql", v8::null(scope).into())?,
                     }
                     match d.bound_driver {
-                        Some(drv) => set_string(scope, item, "boundDriver", driver_str(drv)),
-                        None => set(scope, item, "boundDriver", v8::null(scope).into()),
+                        Some(drv) => set_string(scope, item, "boundDriver", driver_str(drv))?,
+                        None => set(scope, item, "boundDriver", v8::null(scope).into())?,
                     }
                     js_items.push(item.into());
                 }
                 let arr = v8::Array::new_with_elements(scope, &js_items);
-                set(scope, obj, "ok", v8::Boolean::new(scope, true).into());
-                set(scope, obj, "value", arr.into());
+                set(scope, obj, "ok", v8::Boolean::new(scope, true).into())?;
+                set(scope, obj, "value", arr.into())?;
             }
             Self::Status(st) => {
                 let val = v8::Object::new(scope);
-                set_string(scope, val, "driver", driver_str(st.driver));
-                set_string(scope, val, "module", &st.module);
-                set_string(scope, val, "table", &st.table);
+                set_string(scope, val, "driver", driver_str(st.driver))?;
+                set_string(scope, val, "module", &st.module)?;
+                set_string(scope, val, "table", &st.table)?;
                 set(
                     scope,
                     val,
                     "initialized",
                     v8::Boolean::new(scope, st.initialized).into(),
-                );
+                )?;
                 set(
                     scope,
                     val,
                     "healthy",
                     v8::Boolean::new(scope, st.healthy).into(),
-                );
+                )?;
                 match st.current_version {
-                    Some(v) => set_u64(scope, val, "currentVersion", v),
-                    None => set(scope, val, "currentVersion", v8::null(scope).into()),
+                    Some(v) => set_u64(scope, val, "currentVersion", v)?,
+                    None => set(scope, val, "currentVersion", v8::null(scope).into())?,
                 }
-                set_string(scope, val, "bindingFingerprint", &st.binding_fingerprint);
+                set_string(scope, val, "bindingFingerprint", &st.binding_fingerprint)?;
 
                 let mut applied_js = Vec::with_capacity(st.applied.len());
                 for a in st.applied {
                     let entry = v8::Object::new(scope);
-                    set_u64(scope, entry, "version", a.version);
+                    set_u64(scope, entry, "version", a.version)?;
                     match &a.name {
-                        Some(n) => set_string(scope, entry, "name", n),
-                        None => set(scope, entry, "name", v8::null(scope).into()),
+                        Some(n) => set_string(scope, entry, "name", n)?,
+                        None => set(scope, entry, "name", v8::null(scope).into())?,
                     }
-                    set_string(scope, entry, "checksum", &a.checksum);
+                    set_string(scope, entry, "checksum", &a.checksum)?;
                     applied_js.push(entry.into());
                 }
                 let applied_arr = v8::Array::new_with_elements(scope, &applied_js);
-                set(scope, val, "applied", applied_arr.into());
+                set(scope, val, "applied", applied_arr.into())?;
 
                 let mut pending_js = Vec::with_capacity(st.pending.len());
                 for p in st.pending {
                     let entry = v8::Object::new(scope);
-                    set_u64(scope, entry, "version", p.version);
-                    set_string(scope, entry, "name", &p.name);
-                    set_string(scope, entry, "checksum", &p.checksum);
+                    set_u64(scope, entry, "version", p.version)?;
+                    set_string(scope, entry, "name", &p.name)?;
+                    set_string(scope, entry, "checksum", &p.checksum)?;
                     set(
                         scope,
                         entry,
                         "hasDown",
                         v8::Boolean::new(scope, p.has_down).into(),
-                    );
+                    )?;
                     set(
                         scope,
                         entry,
                         "baseline",
                         v8::Boolean::new(scope, p.baseline).into(),
-                    );
+                    )?;
                     pending_js.push(entry.into());
                 }
                 let pending_arr = v8::Array::new_with_elements(scope, &pending_js);
-                set(scope, val, "pending", pending_arr.into());
+                set(scope, val, "pending", pending_arr.into())?;
 
                 match st.drift {
                     Some(d) => {
                         let d_obj = v8::Object::new(scope);
-                        set_string(scope, d_obj, "kind", d.kind);
-                        set_string(scope, d_obj, "message", d.message);
-                        set(scope, val, "drift", d_obj.into());
+                        set_string(scope, d_obj, "kind", d.kind)?;
+                        set_string(scope, d_obj, "message", d.message)?;
+                        set(scope, val, "drift", d_obj.into())?;
                     }
-                    None => set(scope, val, "drift", v8::null(scope).into()),
+                    None => set(scope, val, "drift", v8::null(scope).into())?,
                 }
 
                 match st.dirty {
                     Some(d) => {
                         let d_obj = v8::Object::new(scope);
-                        set_string(scope, d_obj, "direction", d.direction.as_str());
-                        set_string(scope, d_obj, "stage", d.stage);
-                        set_u64(scope, d_obj, "version", d.version);
-                        set_string(scope, d_obj, "checksum", &d.checksum);
-                        set(scope, val, "dirty", d_obj.into());
+                        set_string(scope, d_obj, "direction", d.direction.as_str())?;
+                        set_string(scope, d_obj, "stage", d.stage)?;
+                        set_u64(scope, d_obj, "version", d.version)?;
+                        set_string(scope, d_obj, "checksum", &d.checksum)?;
+                        set(scope, val, "dirty", d_obj.into())?;
                     }
-                    None => set(scope, val, "dirty", v8::null(scope).into()),
+                    None => set(scope, val, "dirty", v8::null(scope).into())?,
                 }
 
-                set(scope, obj, "ok", v8::Boolean::new(scope, true).into());
-                set(scope, obj, "value", val.into());
+                set(scope, obj, "ok", v8::Boolean::new(scope, true).into())?;
+                set(scope, obj, "value", val.into())?;
             }
             Self::Plan(p) => {
                 let val = v8::Object::new(scope);
-                set_string(scope, val, "driver", driver_str(p.driver));
-                set_string(scope, val, "direction", p.direction.as_str());
+                set_string(scope, val, "driver", driver_str(p.driver))?;
+                set_string(scope, val, "direction", p.direction.as_str())?;
                 match p.current_version {
-                    Some(v) => set_u64(scope, val, "currentVersion", v),
-                    None => set(scope, val, "currentVersion", v8::null(scope).into()),
+                    Some(v) => set_u64(scope, val, "currentVersion", v)?,
+                    None => set(scope, val, "currentVersion", v8::null(scope).into())?,
                 }
                 match p.target_version {
-                    Some(v) => set_u64(scope, val, "targetVersion", v),
-                    None => set(scope, val, "targetVersion", v8::null(scope).into()),
+                    Some(v) => set_u64(scope, val, "targetVersion", v)?,
+                    None => set(scope, val, "targetVersion", v8::null(scope).into())?,
                 }
 
                 let mut steps_js = Vec::with_capacity(p.steps.len());
                 for s in p.steps {
                     let step = v8::Object::new(scope);
-                    set_u64(scope, step, "version", s.version);
-                    set_string(scope, step, "name", &s.name);
-                    set_string(scope, step, "checksum", &s.checksum);
-                    set_string(scope, step, "sql", &s.sql);
+                    set_u64(scope, step, "version", s.version)?;
+                    set_string(scope, step, "name", &s.name)?;
+                    set_string(scope, step, "checksum", &s.checksum)?;
+                    set_string(scope, step, "sql", &s.sql)?;
                     if let Some(batches) = s.batches {
                         let mut b_js = Vec::with_capacity(batches.len());
                         for b in batches {
                             let Some(b_str) = v8::String::new(scope, &b) else {
+                                set_migrate_failure(
+                                    scope,
+                                    obj,
+                                    MigrateOpError::invalid_migration(
+                                        "planned batch SQL could not be allocated in V8",
+                                    ),
+                                )?;
                                 return Ok(obj.into());
                             };
                             b_js.push(b_str.into());
                         }
                         let b_arr = v8::Array::new_with_elements(scope, &b_js);
-                        set(scope, step, "batches", b_arr.into());
+                        set(scope, step, "batches", b_arr.into())?;
                     }
                     steps_js.push(step.into());
                 }
                 let steps_arr = v8::Array::new_with_elements(scope, &steps_js);
-                set(scope, val, "steps", steps_arr.into());
+                set(scope, val, "steps", steps_arr.into())?;
 
-                set(scope, obj, "ok", v8::Boolean::new(scope, true).into());
-                set(scope, obj, "value", val.into());
+                set(scope, obj, "ok", v8::Boolean::new(scope, true).into())?;
+                set(scope, obj, "value", val.into())?;
             }
             Self::Apply(res) => {
                 let val = v8::Object::new(scope);
-                set_string(scope, val, "driver", driver_str(res.driver));
-                set_string(scope, val, "direction", res.direction.as_str());
+                set_string(scope, val, "driver", driver_str(res.driver))?;
+                set_string(scope, val, "direction", res.direction.as_str())?;
                 let mut applied_js = Vec::with_capacity(res.applied.len());
                 for a in res.applied {
                     let entry = v8::Object::new(scope);
-                    set_u64(scope, entry, "version", a.version);
-                    set_string(scope, entry, "name", &a.name);
-                    set_string(scope, entry, "checksum", &a.checksum);
+                    set_u64(scope, entry, "version", a.version)?;
+                    set_string(scope, entry, "name", &a.name)?;
+                    set_string(scope, entry, "checksum", &a.checksum)?;
                     applied_js.push(entry.into());
                 }
                 let arr = v8::Array::new_with_elements(scope, &applied_js);
-                set(scope, val, "applied", arr.into());
+                set(scope, val, "applied", arr.into())?;
                 match res.current_version {
-                    Some(v) => set_u64(scope, val, "currentVersion", v),
-                    None => set(scope, val, "currentVersion", v8::null(scope).into()),
+                    Some(v) => set_u64(scope, val, "currentVersion", v)?,
+                    None => set(scope, val, "currentVersion", v8::null(scope).into())?,
                 }
-                set_u64(scope, val, "appliedCount", res.applied_count as u64);
-                set(scope, obj, "ok", v8::Boolean::new(scope, true).into());
-                set(scope, obj, "value", val.into());
+                set_u64(scope, val, "appliedCount", res.applied_count as u64)?;
+                set(scope, obj, "ok", v8::Boolean::new(scope, true).into())?;
+                set(scope, obj, "value", val.into())?;
             }
             Self::Verify(v) => {
                 let val = v8::Object::new(scope);
-                set(scope, val, "valid", v8::Boolean::new(scope, v.valid).into());
+                set(scope, val, "valid", v8::Boolean::new(scope, v.valid).into())?;
                 match v.driver {
-                    Some(d) => set_string(scope, val, "driver", driver_str(d)),
-                    None => set(scope, val, "driver", v8::null(scope).into()),
+                    Some(d) => set_string(scope, val, "driver", driver_str(d))?,
+                    None => set(scope, val, "driver", v8::null(scope).into())?,
                 }
-                set_u64(scope, val, "localCount", v.local_count as u64);
-                set_u64(scope, val, "appliedCount", v.applied_count as u64);
-                set_u64(scope, val, "pendingCount", v.pending_count as u64);
-                set_string(scope, val, "bindingFingerprint", &v.binding_fingerprint);
-                set(scope, obj, "ok", v8::Boolean::new(scope, true).into());
-                set(scope, obj, "value", val.into());
+                set_u64(scope, val, "localCount", v.local_count as u64)?;
+                set_u64(scope, val, "appliedCount", v.applied_count as u64)?;
+                set_u64(scope, val, "pendingCount", v.pending_count as u64)?;
+                set_string(scope, val, "bindingFingerprint", &v.binding_fingerprint)?;
+                set(scope, obj, "ok", v8::Boolean::new(scope, true).into())?;
+                set(scope, obj, "value", val.into())?;
             }
             Self::Err(err) => {
-                set(scope, obj, "ok", v8::Boolean::new(scope, false).into());
-                set_string(scope, obj, "name", "DbError");
-                set_string(scope, obj, "code", err.code);
-                set_string(scope, obj, "message", err.message);
-                if let Some(kind) = err.database_kind {
-                    set_string(scope, obj, "databaseKind", kind);
-                }
+                set_migrate_failure(scope, obj, err)?;
             }
         }
         Ok(obj.into())
@@ -1404,9 +1448,20 @@ async fn op_vael_db_migrate_status(
         Ok(o) => o,
         Err(e) => return MigrateOpOutcome::Err(e),
     };
+    let defs = match resolve_source_nonblocking(
+        source,
+        opts.bindings.clone(),
+        opts.baseline_version,
+        Some(resolved.driver()),
+    )
+    .await
+    {
+        Ok(d) => d,
+        Err(e) => return MigrateOpOutcome::Err(e),
+    };
     match status(
         resolved.as_migration_target(),
-        source.as_migration_source(),
+        MigrationSource::Loaded(&defs),
         &opts,
     )
     .await
@@ -1442,9 +1497,20 @@ async fn op_vael_db_migrate_plan(
         Ok(o) => o,
         Err(e) => return MigrateOpOutcome::Err(e),
     };
+    let defs = match resolve_source_nonblocking(
+        source,
+        opts.common.bindings.clone(),
+        opts.common.baseline_version,
+        Some(resolved.driver()),
+    )
+    .await
+    {
+        Ok(d) => d,
+        Err(e) => return MigrateOpOutcome::Err(e),
+    };
     match plan(
         resolved.as_migration_target(),
-        source.as_migration_source(),
+        MigrationSource::Loaded(&defs),
         &opts,
     )
     .await
@@ -1480,9 +1546,20 @@ async fn op_vael_db_migrate_up(
         Ok(o) => o,
         Err(e) => return MigrateOpOutcome::Err(e),
     };
+    let defs = match resolve_source_nonblocking(
+        source,
+        opts.common.bindings.clone(),
+        opts.common.baseline_version,
+        Some(resolved.driver()),
+    )
+    .await
+    {
+        Ok(d) => d,
+        Err(e) => return MigrateOpOutcome::Err(e),
+    };
     match up(
         resolved.as_migration_target(),
-        source.as_migration_source(),
+        MigrationSource::Loaded(&defs),
         &opts,
     )
     .await
@@ -1518,9 +1595,20 @@ async fn op_vael_db_migrate_down(
         Ok(o) => o,
         Err(e) => return MigrateOpOutcome::Err(e),
     };
+    let defs = match resolve_source_nonblocking(
+        source,
+        opts.common.bindings.clone(),
+        opts.common.baseline_version,
+        Some(resolved.driver()),
+    )
+    .await
+    {
+        Ok(d) => d,
+        Err(e) => return MigrateOpOutcome::Err(e),
+    };
     match down(
         resolved.as_migration_target(),
-        source.as_migration_source(),
+        MigrationSource::Loaded(&defs),
         &opts,
     )
     .await
@@ -1559,8 +1647,19 @@ async fn op_vael_db_migrate_verify(
         Ok(o) => o,
         Err(e) => return MigrateOpOutcome::Err(e),
     };
+    let defs = match resolve_source_nonblocking(
+        source,
+        opts.bindings.clone(),
+        opts.baseline_version,
+        resolved.as_ref().map(ResolvedTarget::driver),
+    )
+    .await
+    {
+        Ok(d) => d,
+        Err(e) => return MigrateOpOutcome::Err(e),
+    };
     match verify(
-        source.as_migration_source(),
+        MigrationSource::Loaded(&defs),
         resolved.as_ref().map(ResolvedTarget::as_migration_target),
         &opts,
     )
@@ -1592,9 +1691,25 @@ async fn op_vael_db_migrate_reconcile(
         Ok(o) => o,
         Err(e) => return MigrateOpOutcome::Err(e),
     };
+    let driver = resolved.driver();
+    let defs = if matches!(driver, Driver::MySql | Driver::MariaDb) {
+        match resolve_source_nonblocking(
+            opts.source,
+            opts.common.bindings.clone(),
+            opts.common.baseline_version,
+            Some(driver),
+        )
+        .await
+        {
+            Ok(d) => d,
+            Err(e) => return MigrateOpOutcome::Err(e),
+        }
+    } else {
+        Vec::new()
+    };
     match reconcile(
         resolved.as_migration_target(),
-        opts.source.as_migration_source(),
+        MigrationSource::Loaded(&defs),
         opts.outcome,
         &opts.common,
     )
@@ -1626,15 +1741,45 @@ async fn op_vael_db_migrate_flatten(
         Ok(o) => o,
         Err(e) => return MigrateOpOutcome::Err(e),
     };
-    let baseline = match &opts.baseline {
-        DecodedBaseline::File(p) => FlattenBaseline::File(p.as_path()),
-        DecodedBaseline::Loaded(d) => FlattenBaseline::Loaded(d),
+    let driver = resolved.driver();
+    if !matches!(driver, Driver::Sqlite | Driver::Postgres) {
+        let placeholder_baseline = MigrationDef {
+            version: 1,
+            name: "baseline".to_owned(),
+            up_sql: "SELECT 1;".to_owned(),
+            down_sql: None,
+            checksum: String::new(),
+            baseline: true,
+            format: MigrationFormat::Paired,
+            bound_driver: None,
+        };
+        let flatten_opts = FlattenOptions {
+            common: opts.common,
+            legacy: MigrationSource::Loaded(&[]),
+            legacy_max_version: opts.legacy_max_version,
+            baseline: FlattenBaseline::Loaded(&placeholder_baseline),
+        };
+        return match flatten(resolved.as_migration_target(), flatten_opts).await {
+            Ok(()) => MigrateOpOutcome::Unit,
+            Err(e) => MigrateOpOutcome::Err(e.into()),
+        };
+    }
+    let (baseline_def, legacy_defs) = match resolve_flatten_inputs_nonblocking(
+        opts.baseline,
+        opts.legacy,
+        opts.common.bindings.clone(),
+        driver,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(e) => return MigrateOpOutcome::Err(e),
     };
     let flatten_opts = FlattenOptions {
         common: opts.common,
-        legacy: opts.legacy.as_migration_source(),
+        legacy: MigrationSource::Loaded(&legacy_defs),
         legacy_max_version: opts.legacy_max_version,
-        baseline,
+        baseline: FlattenBaseline::Loaded(&baseline_def),
     };
     match flatten(resolved.as_migration_target(), flatten_opts).await {
         Ok(()) => MigrateOpOutcome::Unit,

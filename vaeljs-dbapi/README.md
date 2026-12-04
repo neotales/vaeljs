@@ -9,20 +9,21 @@ By [NeoTales](https://github.com/neotales).
 
 | Driver | Feature | Configuration | Binding compiler | Provider |
 | --- | --- | --- | --- | --- |
-| SQLite | `sqlite` (default) | yes | yes | `neotales-dbapi-sqlite` |
-| PostgreSQL | `postgres` | yes | yes | `sqlx` (`postgres`, `rustls-ring`) |
-| MySQL | `mysql` | yes | yes | `sqlx` (`mysql`, `rustls-ring`) |
-| MariaDB | `mariadb` | yes | yes | `sqlx` (`mysql`, `rustls-ring`) |
-| Microsoft SQL Server | `mssql` | yes | yes | `tiberius` (`rustls-webpki-roots`) |
+| SQLite | `sqlite` (default) | yes | yes | `neotales-dbapi-sqlite` (`neotales-migration-sqlite`) |
+| PostgreSQL | `postgres` | yes | yes | `neotales-dbapi-postgres` (`neotales-migration-postgres`) |
+| MySQL | `mysql` | yes | yes | `neotales-dbapi-mysql` (`neotales-migration-mysql`) |
+| MariaDB | `mariadb` | yes | yes | `neotales-dbapi-mariadb` (`neotales-migration-mariadb`) |
+| Microsoft SQL Server | `mssql` | yes | yes | `neotales-dbapi-mssql` (`neotales-migration-mssql`) |
 
 `sqlite` is enabled by default. Network drivers (`postgres`, `mysql`, `mariadb`, `mssql`, or
 `all-drivers`) are opt-in Cargo features. When a driver's feature is not enabled in the current
 build, its configuration still parses and validates strictly, and `Db::open` returns
 `DriverUnavailable` without opening a socket.
 
-There is no JavaScript or Node adapter in this crate yet. The default dependency graph contains
-no V8, `deno_core`, or `vaeljs-core` dependency. See the [Database API architecture note](https://vaeljs.com/architecture/db-api/) for the
-deferred boundary and the reason.
+`vaeljs-dbapi` stays engine-neutral: the default dependency graph contains no V8, `deno_core`,
+or `vaeljs-core` dependency (the `vael:db` and `vael:db/migrate` V8 bindings live in `vaeljs-core`).
+See the [Database API architecture note](https://vaeljs.com/architecture/db-api/) for the crate
+boundary.
 
 ## Install
 
@@ -94,10 +95,12 @@ SQLite:
 | `max_connections` | no | 1 to 1024, default 5 |
 
 Network drivers (`postgres`, `mysql`, `mariadb`, `mssql`) accept `host`, `port`, `database`,
-`user`, optional `password`, optional `tls` (default `false`; when `true`, enforces fail-closed
-certificate and hostname verification), optional `max_connections` (`1..=1024`, default `5`),
-and optional `connect_timeout_ms` (`1..=300000`, default `15000`). Default ports are 5432, 3306,
-3306, and 1433. `password` is redacted from `Debug` and has no public accessor.
+`user`, optional `password`, optional `tls` / `tls_mode` (default `verify_full` / `tls: true`
+enforcing fail-closed certificate and hostname verification; pass `tls: false` or
+`tls_mode: "plaintext"` to opt into cleartext), optional `ca_file`, optional `max_connections`
+(`1..=1024`, default `5`), and optional `connect_timeout_ms` (`1..=300000`, default `15000`).
+Default ports are 5432, 3306, 3306, and 1433. `password` is redacted from `Debug` and has no
+public accessor.
 
 ## Parameters
 

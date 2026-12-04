@@ -10,8 +10,8 @@
 //! # Profiles
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
-//!   `console.{log,debug,info,warn,error}`, 35 `vael:*` built-in modules — 32 default
-//!   plus 3 opt-in messaging modules — and 39 `node:*` compatibility modules — 74
+//!   `console.{log,debug,info,warn,error}`, 36 `vael:*` built-in modules — 33 default
+//!   plus 3 opt-in messaging modules — and 39 `node:*` compatibility modules — 75
 //!   modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
@@ -46,8 +46,8 @@ use std::path::{Component, Path, PathBuf};
 #[non_exhaustive]
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
-    /// methods, 35 `vael:*` built-ins — 32 default + 3 opt-in messaging — and
-    /// 39 `node:*` compatibility modules — 74 modules total).
+    /// methods, 36 `vael:*` built-ins — 33 default + 3 opt-in messaging — and
+    /// 39 `node:*` compatibility modules — 75 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
     /// `console.{log,debug,info,warn,error}`, 27 `vael:*` built-ins, and 27

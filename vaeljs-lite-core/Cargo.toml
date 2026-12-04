@@ -139,7 +139,7 @@ vaeljs-os-core = { workspace = true, optional = true }
 vaeljs-remote = { workspace = true, optional = true }
 vaeljs-ssh-core = { workspace = true, optional = true }
 vaeljs-template-core = { workspace = true, optional = true }
-# Pinned: the C API and Rust API change between minor releases. 0.14.0 is the
+# Pinned: the C API and Rust API change between minor releases. 0.15.0 is the
 # version reviewed for this crate; `loader` supplies the module resolver and
 # loader traits, and `std` supplies filesystem resolution helpers.
 rquickjs = { version = "=0.15.0", default-features = false, features = ["loader", "std"] }

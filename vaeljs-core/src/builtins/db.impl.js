@@ -33,12 +33,17 @@
     const dbGetProto = Object.getPrototypeOf;
     const dbObjectProto = Object.prototype;
     const dbIsArray = Array.isArray;
-    const dbArrayFrom = Array.from;
     const dbJsonStringify = JSON.stringify;
     const dbMap = Map;
     const dbSet = Set;
+    const dbWeakMap = WeakMap;
+    const dbWeakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
+    const dbWeakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);
     const dbAsyncDispose =
         typeof Symbol.asyncDispose === "symbol" ? Symbol.asyncDispose : null;
+
+    const dbBrandMap = new dbWeakMap();
+    const MAX_JS_COMPILE_DEPTH = 512;
 
     /**
      * Sanitized database error with a stable screaming-snake-case `code`.
@@ -101,6 +106,21 @@
         );
     }
 
+    function setBrand(obj, meta) {
+        dbWeakMapSet(dbBrandMap, obj, meta);
+        return obj;
+    }
+
+    function getBrand(val) {
+        if (val === null || typeof val !== "object" || opIsProxy(val)) return undefined;
+        return dbWeakMapGet(dbBrandMap, val);
+    }
+
+    function getKind(val) {
+        const b = getBrand(val);
+        return b === undefined ? null : b.kind;
+    }
+
     function isPlainObject(val) {
         if (val === null || typeof val !== "object" || opIsProxy(val) || dbIsArray(val)) {
             return false;
@@ -127,89 +147,78 @@
             throw new DbError("INVALID_PARAM", errMsg);
         }
         const keys = dbKeys(obj);
-        const entries = [];
+        const entries = new Array(keys.length);
         for (let i = 0; i < keys.length; i++) {
             const key = keys[i];
             const desc = dbGetOwnPropDesc(obj, key);
             if (!desc || !dbHasOwn(desc, "value") || dbHasOwn(desc, "get") || dbHasOwn(desc, "set")) {
                 throw new DbError("INVALID_PARAM", errMsg);
             }
-            entries.push([key, desc.value]);
+            entries[i] = [key, desc.value];
         }
         return entries;
     }
 
-    function getKind(val) {
-        if (val === null || typeof val !== "object" || opIsProxy(val) || dbIsArray(val)) return null;
-        if (!dbHasOwn(val, "__vaelDbKind")) return null;
-        const desc = dbGetOwnPropDesc(val, "__vaelDbKind");
-        if (!desc || !dbHasOwn(desc, "value") || typeof desc.value !== "string") return null;
+    function readDenseArrayElement(arr, idx, errMsg) {
+        const desc = dbGetOwnPropDesc(arr, idx);
+        if (!desc || !dbHasOwn(desc, "value") || dbHasOwn(desc, "get") || dbHasOwn(desc, "set")) {
+            throw new DbError("INVALID_PARAM", errMsg);
+        }
         return desc.value;
     }
 
-    function cloneArray(arr) {
+    function readDenseArray(arr, errMsg) {
+        if (!isPlainArray(arr)) {
+            throw new DbError("INVALID_PARAM", errMsg);
+        }
         const out = new Array(arr.length);
         for (let i = 0; i < arr.length; i++) {
-            out[i] = arr[i];
+            out[i] = readDenseArrayElement(arr, i, errMsg);
         }
         return out;
     }
 
-    function shiftParamIndices(node, offset) {
-        if (offset === 0 || node === null || typeof node !== "object") {
-            return node;
+    function readOwnRowValue(row, colName) {
+        if (row === null || typeof row !== "object" || !dbHasOwn(row, colName)) {
+            throw new DbError(
+                "INVALID_PARAM",
+                "requested column or alias is not present in query result",
+            );
         }
-        if (dbIsArray(node)) {
-            const out = new Array(node.length);
-            for (let i = 0; i < node.length; i++) {
-                out[i] = shiftParamIndices(node[i], offset);
-            }
-            return out;
+        const desc = dbGetOwnPropDesc(row, colName);
+        if (!desc || !dbHasOwn(desc, "value") || dbHasOwn(desc, "get") || dbHasOwn(desc, "set")) {
+            throw new DbError("INVALID_PARAM", "invalid query result property");
         }
-        const kind = readOwnProp(node, "kind", "invalid AST node");
-        if (kind === "param") {
-            const index = readOwnProp(node, "index", "invalid param node");
-            return dbFreeze({ __proto__: null, kind: "param", index: index + offset });
-        }
-        if (kind === "raw") {
-            const sqlText = readOwnProp(node, "sql", "invalid raw node");
-            const paramIndices = readOwnProp(node, "paramIndices", "invalid raw node");
-            const shifted = [];
-            if (dbIsArray(paramIndices)) {
-                for (let i = 0; i < paramIndices.length; i++) {
-                    shifted.push(paramIndices[i] + offset);
-                }
-            }
-            const out = { __proto__: null, kind: "raw", sql: sqlText, paramIndices: dbFreeze(shifted) };
-            const inlineParams = readOwnProp(node, "params", "invalid raw node");
-            if (inlineParams !== undefined) out.params = inlineParams;
-            return dbFreeze(out);
-        }
-        const out = dbCreate(null);
-        const keys = dbKeys(node);
-        for (let i = 0; i < keys.length; i++) {
-            const k = keys[i];
-            out[k] = shiftParamIndices(readOwnProp(node, k, "invalid AST node"), offset);
-        }
-        return dbFreeze(out);
+        return desc.value;
     }
 
-    function appendSubParams(targetParams, subParams, node) {
-        const offset = targetParams.length;
-        if (subParams && subParams.length > 0) {
-            for (let i = 0; i < subParams.length; i++) {
-                targetParams.push(subParams[i]);
-            }
+    function pushChain(prev, value) {
+        return dbFreeze({ __proto__: null, prev, value });
+    }
+
+    function flattenChain(node) {
+        let len = 0;
+        let cur = node;
+        while (cur !== null) {
+            len++;
+            cur = cur.prev;
         }
-        return shiftParamIndices(node, offset);
+        const out = new Array(len);
+        cur = node;
+        for (let i = len - 1; i >= 0; i--) {
+            out[i] = cur.value;
+            cur = cur.prev;
+        }
+        return out;
     }
 
     function normalizeTableRef(t) {
         if (typeof t === "string") {
-            return dbFreeze({ __proto__: null, __vaelDbKind: "table", name: t });
+            return dbFreeze({ __proto__: null, name: t });
         }
-        if (getKind(t) === "table") {
-            return t;
+        const brand = getBrand(t);
+        if (brand !== undefined && brand.kind === "table") {
+            return brand.ast;
         }
         if (!isPlainObject(t)) {
             throw new DbError("INVALID_PARAM", "table must be a string or table reference");
@@ -240,16 +249,9 @@
         if (typeof name !== "string") {
             throw new DbError("INVALID_PARAM", "table reference requires a string name");
         }
-        const out = { __proto__: null, __vaelDbKind: "table", name };
+        const out = { __proto__: null, name };
         if (schema !== undefined) out.schema = schema;
         if (as !== undefined) out.as = as;
-        return dbFreeze(out);
-    }
-
-    function tableRefToAst(t) {
-        const out = { __proto__: null, name: t.name };
-        if (t.schema !== undefined) out.schema = t.schema;
-        if (t.as !== undefined) out.as = t.as;
         return dbFreeze(out);
     }
 
@@ -278,10 +280,14 @@
                 }
             }
         }
-        const out = { __proto__: null, __vaelDbKind: "table", name };
+        const ast = { __proto__: null, name };
+        if (schema !== undefined) ast.schema = schema;
+        if (as !== undefined) ast.as = as;
+        dbFreeze(ast);
+        const out = { __proto__: null, name };
         if (schema !== undefined) out.schema = schema;
         if (as !== undefined) out.as = as;
-        return dbFreeze(out);
+        return setBrand(dbFreeze(out), dbFreeze({ __proto__: null, kind: "table", ast }));
     }
 
     function col(tableOrColumn, column) {
@@ -289,95 +295,333 @@
             if (typeof tableOrColumn !== "string") {
                 throw new DbError("INVALID_PARAM", "column name must be a string");
             }
-            return dbFreeze({
-                __proto__: null,
-                __vaelDbKind: "column",
-                column: tableOrColumn,
-            });
+            const out = dbFreeze({ __proto__: null, column: tableOrColumn });
+            return setBrand(
+                out,
+                dbFreeze({ __proto__: null, kind: "column", table: undefined, column: tableOrColumn }),
+            );
         }
         if (typeof tableOrColumn !== "string" || typeof column !== "string") {
             throw new DbError("INVALID_PARAM", "table and column names must be strings");
         }
-        return dbFreeze({
-            __proto__: null,
-            __vaelDbKind: "column",
-            table: tableOrColumn,
-            column,
-        });
+        const out = dbFreeze({ __proto__: null, table: tableOrColumn, column });
+        return setBrand(
+            out,
+            dbFreeze({ __proto__: null, kind: "column", table: tableOrColumn, column }),
+        );
     }
 
-    function makeExpr(ast, params) {
-        return dbFreeze({
-            __proto__: null,
-            __vaelDbKind: "expr",
-            ast: dbFreeze(ast),
-            params: dbFreeze(params),
-        });
+    function makeExpr(recipe) {
+        const obj = dbFreeze({ __proto__: null });
+        return setBrand(obj, dbFreeze({ __proto__: null, kind: "expr", recipe }));
     }
 
-    function toColumnExprAst(item, targetParams) {
+    function toColumnExprRecipe(item) {
         if (typeof item === "string") {
-            return dbFreeze({ __proto__: null, kind: "col", column: item });
+            return dbFreeze({ __proto__: null, tag: "col", table: undefined, column: item });
         }
-        const kind = getKind(item);
-        if (kind === "column") {
-            const out = { __proto__: null, kind: "col", column: item.column };
-            if (item.table !== undefined) out.table = item.table;
-            return dbFreeze(out);
-        }
-        if (kind === "expr") {
-            return appendSubParams(targetParams, item.params, item.ast);
-        }
-        if (kind === "sql_fragment") {
-            return appendSubParams(targetParams, item.params, {
-                __proto__: null,
-                kind: "sql_fragment",
-                segments: item.segments,
-            });
+        const brand = getBrand(item);
+        if (brand !== undefined) {
+            if (brand.kind === "column") {
+                return dbFreeze({ __proto__: null, tag: "col", table: brand.table, column: brand.column });
+            }
+            if (brand.kind === "expr") {
+                return brand.recipe;
+            }
+            if (brand.kind === "sql_fragment") {
+                return dbFreeze({ __proto__: null, tag: "sql_fragment", fragBrand: brand });
+            }
         }
         throw new DbError("INVALID_PARAM", "expected column name, column ref, or expression");
     }
 
-    function toValueExprAst(val, targetParams) {
-        const kind = getKind(val);
-        if (kind === "column") {
-            const out = { __proto__: null, kind: "col", column: val.column };
-            if (val.table !== undefined) out.table = val.table;
-            return dbFreeze(out);
+    function toValueExprRecipe(val) {
+        const brand = getBrand(val);
+        if (brand !== undefined) {
+            if (brand.kind === "column") {
+                return dbFreeze({ __proto__: null, tag: "col", table: brand.table, column: brand.column });
+            }
+            if (brand.kind === "expr") {
+                return brand.recipe;
+            }
+            if (brand.kind === "sql_fragment") {
+                return dbFreeze({ __proto__: null, tag: "sql_fragment", fragBrand: brand });
+            }
         }
-        if (kind === "expr") {
-            return appendSubParams(targetParams, val.params, val.ast);
+        return dbFreeze({ __proto__: null, tag: "val", value: val });
+    }
+
+    function emitFragmentSegments(fragBrand, targetParams, previewOut) {
+        const segments = [];
+        const stack = [[fragBrand.parts, 0]];
+        while (stack.length > 0) {
+            const frame = stack[stack.length - 1];
+            const parts = frame[0];
+            const idx = frame[1];
+            if (idx >= parts.length) {
+                stack.pop();
+                continue;
+            }
+            frame[1] = idx + 1;
+            const part = parts[idx];
+            if (part.kind === "frag") {
+                stack.push([part.fragBrand.parts, 0]);
+                continue;
+            }
+            if (part.kind === "text") {
+                segments.push(dbFreeze({ __proto__: null, kind: "text", text: part.text }));
+                if (previewOut !== null) previewOut.push(part.text);
+            } else if (part.kind === "ident") {
+                const seg = { __proto__: null, kind: "ident", column: part.column };
+                if (part.table !== undefined) seg.table = part.table;
+                segments.push(dbFreeze(seg));
+                if (previewOut !== null) {
+                    previewOut.push(
+                        part.table !== undefined
+                            ? `"${part.table}"."${part.column}"`
+                            : `"${part.column}"`,
+                    );
+                }
+            } else if (part.kind === "param") {
+                const pIdx = targetParams.length;
+                targetParams.push(part.value);
+                segments.push(dbFreeze({ __proto__: null, kind: "param", index: pIdx }));
+                if (previewOut !== null) previewOut.push("?");
+            } else if (part.kind === "raw") {
+                const rawParams = part.rawParams;
+                const paramIndices = new Array(rawParams.length);
+                for (let j = 0; j < rawParams.length; j++) {
+                    paramIndices[j] = targetParams.length;
+                    targetParams.push(rawParams[j]);
+                }
+                segments.push(
+                    dbFreeze({
+                        __proto__: null,
+                        kind: "raw",
+                        sql: part.sql,
+                        paramIndices: dbFreeze(paramIndices),
+                    }),
+                );
+                if (previewOut !== null) previewOut.push(part.sql);
+            }
         }
-        if (kind === "sql_fragment") {
-            return appendSubParams(targetParams, val.params, {
-                __proto__: null,
-                kind: "sql_fragment",
-                segments: val.segments,
-            });
+        return dbFreeze(segments);
+    }
+
+    function compileFragment(fragBrand) {
+        if (fragBrand.compiled !== null) {
+            return fragBrand.compiled;
         }
-        const idx = targetParams.length;
-        targetParams.push(val);
-        return dbFreeze({ __proto__: null, kind: "param", index: idx });
+        const params = [];
+        const segments = emitFragmentSegments(fragBrand, params, null);
+        fragBrand.compiled = dbFreeze({
+            __proto__: null,
+            segments,
+            params: dbFreeze(params),
+        });
+        return fragBrand.compiled;
+    }
+
+    function computeFragmentPreviewSql(fragBrand) {
+        if (fragBrand.previewSql !== null) {
+            return fragBrand.previewSql;
+        }
+        const previewOut = [];
+        const stack = [[fragBrand.parts, 0]];
+        while (stack.length > 0) {
+            const frame = stack[stack.length - 1];
+            const parts = frame[0];
+            const idx = frame[1];
+            if (idx >= parts.length) {
+                stack.pop();
+                continue;
+            }
+            frame[1] = idx + 1;
+            const part = parts[idx];
+            if (part.kind === "frag") {
+                stack.push([part.fragBrand.parts, 0]);
+            } else if (part.kind === "text") {
+                previewOut.push(part.text);
+            } else if (part.kind === "ident") {
+                previewOut.push(
+                    part.table !== undefined ? `"${part.table}"."${part.column}"` : `"${part.column}"`,
+                );
+            } else if (part.kind === "param") {
+                previewOut.push("?");
+            } else if (part.kind === "raw") {
+                previewOut.push(part.sql);
+            }
+        }
+        fragBrand.previewSql = previewOut.join("");
+        return fragBrand.previewSql;
+    }
+
+    function compileRecipe(recipe, params, depth) {
+        if (depth > MAX_JS_COMPILE_DEPTH) {
+            throw new DbError(
+                "INVALID_PARAM",
+                "query AST exceeds maximum nesting depth",
+                "InvalidArgument",
+                "ExpressionTooDeep",
+            );
+        }
+        switch (recipe.tag) {
+            case "col": {
+                const out = { __proto__: null, kind: "col", column: recipe.column };
+                if (recipe.table !== undefined) out.table = recipe.table;
+                return dbFreeze(out);
+            }
+            case "val": {
+                const index = params.length;
+                params.push(recipe.value);
+                return dbFreeze({ __proto__: null, kind: "param", index });
+            }
+            case "null":
+                return dbFreeze({ __proto__: null, kind: "null" });
+            case "wildcard":
+                return dbFreeze({ __proto__: null, kind: "wildcard" });
+            case "excluded":
+                return dbFreeze({ __proto__: null, kind: "excluded", column: recipe.column });
+            case "binary":
+                return dbFreeze({
+                    __proto__: null,
+                    kind: "binary",
+                    op: recipe.op,
+                    left: compileRecipe(recipe.left, params, depth + 1),
+                    right: compileRecipe(recipe.right, params, depth + 1),
+                });
+            case "nary": {
+                const src = recipe.items;
+                const items = new Array(src.length);
+                for (let i = 0; i < src.length; i++) {
+                    items[i] = compileRecipe(src[i], params, depth + 1);
+                }
+                return dbFreeze({ __proto__: null, kind: recipe.kind, items: dbFreeze(items) });
+            }
+            case "unary":
+                return dbFreeze({
+                    __proto__: null,
+                    kind: recipe.kind,
+                    expr: compileRecipe(recipe.expr, params, depth + 1),
+                });
+            case "in": {
+                const expr = compileRecipe(recipe.expr, params, depth + 1);
+                const src = recipe.list;
+                const list = new Array(src.length);
+                for (let i = 0; i < src.length; i++) {
+                    list[i] = compileRecipe(src[i], params, depth + 1);
+                }
+                return dbFreeze({
+                    __proto__: null,
+                    kind: recipe.negated ? "notIn" : "in",
+                    expr,
+                    list: dbFreeze(list),
+                });
+            }
+            case "inSubquery": {
+                const expr = compileRecipe(recipe.expr, params, depth + 1);
+                const query = recipe.subBrand.compileInto(params);
+                return dbFreeze({
+                    __proto__: null,
+                    kind: recipe.negated ? "notInSubquery" : "inSubquery",
+                    expr,
+                    query,
+                });
+            }
+            case "between":
+                return dbFreeze({
+                    __proto__: null,
+                    kind: "between",
+                    expr: compileRecipe(recipe.expr, params, depth + 1),
+                    low: compileRecipe(recipe.low, params, depth + 1),
+                    high: compileRecipe(recipe.high, params, depth + 1),
+                    negated: recipe.negated,
+                });
+            case "func": {
+                const src = recipe.args;
+                const args = new Array(src.length);
+                for (let i = 0; i < src.length; i++) {
+                    args[i] = compileRecipe(src[i], params, depth + 1);
+                }
+                return dbFreeze({
+                    __proto__: null,
+                    kind: "func",
+                    name: recipe.name,
+                    args: dbFreeze(args),
+                    distinct: recipe.distinct,
+                });
+            }
+            case "case": {
+                const src = recipe.arms;
+                const whenThen = new Array(src.length);
+                for (let i = 0; i < src.length; i++) {
+                    const arm = src[i];
+                    whenThen[i] = dbFreeze({
+                        __proto__: null,
+                        when: compileRecipe(arm[0], params, depth + 1),
+                        then: compileRecipe(arm[1], params, depth + 1),
+                    });
+                }
+                const out = { __proto__: null, kind: "case", whenThen: dbFreeze(whenThen) };
+                if (recipe.elseRecipe !== undefined) {
+                    out.elseExpr = compileRecipe(recipe.elseRecipe, params, depth + 1);
+                }
+                return dbFreeze(out);
+            }
+            case "subquery":
+                return dbFreeze({
+                    __proto__: null,
+                    kind: "subquery",
+                    query: recipe.subBrand.compileInto(params),
+                });
+            case "exists":
+                return dbFreeze({
+                    __proto__: null,
+                    kind: "exists",
+                    query: recipe.subBrand.compileInto(params),
+                });
+            case "sql_fragment": {
+                const segments = emitFragmentSegments(recipe.fragBrand, params, null);
+                return dbFreeze({ __proto__: null, kind: "sql_fragment", segments });
+            }
+            case "byDialect": {
+                const overrides = new Array(recipe.overrides.length);
+                const out = { __proto__: null, kind: "byDialect", overrides: null };
+                if (recipe.defaultRecipe !== undefined) {
+                    out.default = compileRecipe(recipe.defaultRecipe, params, depth + 1);
+                }
+                for (let i = 0; i < recipe.overrides.length; i++) {
+                    const [dialectName, exprRecipe] = recipe.overrides[i];
+                    overrides[i] = dbFreeze({
+                        __proto__: null,
+                        dialect: dialectName,
+                        expr: compileRecipe(exprRecipe, params, depth + 1),
+                    });
+                }
+                out.overrides = dbFreeze(overrides);
+                return dbFreeze(out);
+            }
+            default:
+                throw new DbError("INVALID_PARAM", "unknown expression recipe");
+        }
     }
 
     function makeFuncExpr(name, args, distinct) {
         if (typeof name !== "string") {
             throw new DbError("INVALID_PARAM", "SQL function name must be a string");
         }
-        const params = [];
-        const compiledArgs = [];
+        const compiledArgs = new Array(args.length);
         const isCount = name.toUpperCase() === "COUNT";
         for (let i = 0; i < args.length; i++) {
             const arg = args[i];
             if (isCount && arg === "*") {
-                compiledArgs.push(dbFreeze({ __proto__: null, kind: "wildcard" }));
+                compiledArgs[i] = dbFreeze({ __proto__: null, tag: "wildcard" });
             } else {
-                compiledArgs.push(toValueExprAst(arg, params));
+                compiledArgs[i] = toValueExprRecipe(arg);
             }
         }
         return makeExpr(
-            { __proto__: null, kind: "func", name, args: dbFreeze(compiledArgs), distinct },
-            params,
+            dbFreeze({ __proto__: null, tag: "func", name, args: dbFreeze(compiledArgs), distinct }),
         );
     }
 
@@ -393,15 +637,16 @@
         configurable: false,
     });
 
-    function makeSqlFragment(segments, params, previewSql) {
-        const frozenSegments = dbFreeze(segments);
-        const frozenParams = dbFreeze(params);
+    function makeSqlFragment(parts) {
+        const fragBrand = {
+            __proto__: null,
+            kind: "sql_fragment",
+            parts: dbFreeze(parts),
+            compiled: null,
+            previewSql: null,
+        };
         const frag = {
             __proto__: null,
-            __vaelDbKind: "sql_fragment",
-            sql: previewSql,
-            params: frozenParams,
-            segments: frozenSegments,
             toSql(dialect) {
                 if (typeof dialect !== "string") {
                     throw new DbError(
@@ -409,77 +654,91 @@
                         "dialect is required when calling toSql() on a standalone sql fragment",
                     );
                 }
-                const ast = { __proto__: null, kind: "sql_fragment", segments: frozenSegments };
-                return unwrap(opQueryToSql(dialect, ast, frozenParams)).value;
+                const compiled = compileFragment(fragBrand);
+                const ast = { __proto__: null, kind: "sql_fragment", segments: compiled.segments };
+                return unwrap(opQueryToSql(dialect, ast, compiled.params)).value;
             },
         };
-        return dbFreeze(frag);
+        dbDefineProperty(frag, "sql", {
+            __proto__: null,
+            get: () => computeFragmentPreviewSql(fragBrand),
+            enumerable: true,
+            configurable: false,
+        });
+        dbDefineProperty(frag, "params", {
+            __proto__: null,
+            get: () => compileFragment(fragBrand).params,
+            enumerable: true,
+            configurable: false,
+        });
+        return setBrand(dbFreeze(frag), fragBrand);
     }
 
-    function appendFragmentValue(segments, params, previewParts, val) {
-        const kind = getKind(val);
-        if (kind === "sql_fragment") {
-            const offset = params.length;
-            for (let i = 0; i < val.params.length; i++) {
-                params.push(val.params[i]);
+    function appendFragmentPart(parts, val) {
+        const brand = getBrand(val);
+        if (brand !== undefined) {
+            if (brand.kind === "sql_fragment") {
+                parts.push(dbFreeze({ __proto__: null, kind: "frag", fragBrand: brand }));
+                return;
             }
-            for (let i = 0; i < val.segments.length; i++) {
-                const seg = val.segments[i];
-                segments.push(offset === 0 ? seg : shiftParamIndices(seg, offset));
+            if (brand.kind === "column") {
+                parts.push(
+                    dbFreeze({
+                        __proto__: null,
+                        kind: "ident",
+                        table: brand.table,
+                        column: brand.column,
+                    }),
+                );
+                return;
             }
-            previewParts.push(val.sql);
-            return;
+            if (brand.kind === "table") {
+                parts.push(
+                    dbFreeze({
+                        __proto__: null,
+                        kind: "ident",
+                        table: brand.ast.schema,
+                        column: brand.ast.name,
+                    }),
+                );
+                return;
+            }
         }
-        if (kind === "column") {
-            const seg = { __proto__: null, kind: "ident", column: val.column };
-            if (val.table !== undefined) seg.table = val.table;
-            segments.push(dbFreeze(seg));
-            previewParts.push(val.table !== undefined ? `"${val.table}"."${val.column}"` : `"${val.column}"`);
-            return;
-        }
-        if (kind === "table") {
-            const seg = { __proto__: null, kind: "ident", column: val.name };
-            if (val.schema !== undefined) seg.table = val.schema;
-            segments.push(dbFreeze(seg));
-            previewParts.push(val.schema !== undefined ? `"${val.schema}"."${val.name}"` : `"${val.name}"`);
-            return;
-        }
-        const idx = params.length;
-        params.push(val);
-        segments.push(dbFreeze({ __proto__: null, kind: "param", index: idx }));
-        previewParts.push("?");
+        parts.push(dbFreeze({ __proto__: null, kind: "param", value: val }));
     }
 
     function sql(strings, ...values) {
-        if (!dbIsArray(strings) || strings.length === 0) {
+        if (!isPlainArray(strings) || strings.length === 0) {
             throw new DbError("INVALID_PARAM", "sql must be called as a tagged template literal");
         }
-        const segments = [];
-        const params = [];
-        const previewParts = [];
+        const parts = [];
         for (let i = 0; i < strings.length; i++) {
-            const text = strings[i];
+            const text = readDenseArrayElement(
+                strings,
+                i,
+                "sql template strings must be a dense string array",
+            );
             if (typeof text !== "string") {
                 throw new DbError("INVALID_PARAM", "sql template strings must be strings");
             }
             if (text.length > 0) {
-                segments.push(dbFreeze({ __proto__: null, kind: "text", text }));
-                previewParts.push(text);
+                parts.push(dbFreeze({ __proto__: null, kind: "text", text }));
             }
             if (i < values.length) {
-                appendFragmentValue(segments, params, previewParts, values[i]);
+                appendFragmentPart(parts, values[i]);
             }
         }
-        return makeSqlFragment(segments, params, previewParts.join(""));
+        return makeSqlFragment(parts);
     }
 
     function makeTypedParam(type, value) {
-        return dbFreeze({
+        const obj = dbFreeze({
             __proto__: null,
             __vaelDbKind: "typed_param",
             type,
             value,
         });
+        return setBrand(obj, dbFreeze({ __proto__: null, kind: "typed_param" }));
     }
 
     dbDefineProperty(sql, "ident", {
@@ -488,7 +747,7 @@
             if (typeof name !== "string") {
                 throw new DbError("INVALID_PARAM", "sql.ident name must be a string");
             }
-            return dbFreeze({ __proto__: null, __vaelDbKind: "column", column: name });
+            return col(name);
         },
         enumerable: true,
         writable: false,
@@ -507,28 +766,18 @@
             if (typeof text !== "string") {
                 throw new DbError("INVALID_PARAM", "sql.raw text must be a string");
             }
-            const params = [];
-            const paramIndices = [];
-            if (rawParams !== undefined) {
-                if (!isPlainArray(rawParams)) {
-                    throw new DbError("INVALID_PARAM", "sql.raw params must be an array");
-                }
-                for (let i = 0; i < rawParams.length; i++) {
-                    const desc = dbGetOwnPropDesc(rawParams, i);
-                    if (!desc || !dbHasOwn(desc, "value") || dbHasOwn(desc, "get")) {
-                        throw new DbError("INVALID_PARAM", "sql.raw params must be a dense data array");
-                    }
-                    paramIndices.push(params.length);
-                    params.push(desc.value);
-                }
-            }
-            const seg = dbFreeze({
-                __proto__: null,
-                kind: "raw",
-                sql: text,
-                paramIndices: dbFreeze(paramIndices),
-            });
-            return makeSqlFragment([seg], params, text);
+            const params =
+                rawParams === undefined
+                    ? dbFreeze([])
+                    : dbFreeze(readDenseArray(rawParams, "sql.raw params must be a dense data array"));
+            return makeSqlFragment([
+                dbFreeze({
+                    __proto__: null,
+                    kind: "raw",
+                    sql: text,
+                    rawParams: params,
+                }),
+            ]);
         },
         enumerable: true,
         writable: false,
@@ -537,27 +786,18 @@
     dbDefineProperty(sql, "join", {
         __proto__: null,
         value: (parts, separator = ", ") => {
-            if (!isPlainArray(parts)) {
-                throw new DbError("INVALID_PARAM", "sql.join parts must be an array");
-            }
+            const rawParts = readDenseArray(parts, "sql.join parts must be a dense data array");
             if (typeof separator !== "string") {
                 throw new DbError("INVALID_PARAM", "sql.join separator must be a string");
             }
-            const segments = [];
-            const params = [];
-            const previewParts = [];
-            for (let i = 0; i < parts.length; i++) {
-                const desc = dbGetOwnPropDesc(parts, i);
-                if (!desc || !dbHasOwn(desc, "value") || dbHasOwn(desc, "get")) {
-                    throw new DbError("INVALID_PARAM", "sql.join parts must be a dense data array");
-                }
+            const outParts = [];
+            for (let i = 0; i < rawParts.length; i++) {
                 if (i > 0 && separator.length > 0) {
-                    segments.push(dbFreeze({ __proto__: null, kind: "text", text: separator }));
-                    previewParts.push(separator);
+                    outParts.push(dbFreeze({ __proto__: null, kind: "text", text: separator }));
                 }
-                appendFragmentValue(segments, params, previewParts, desc.value);
+                appendFragmentPart(outParts, rawParts[i]);
             }
-            return makeSqlFragment(segments, params, previewParts.join(""));
+            return makeSqlFragment(outParts);
         },
         enumerable: true,
         writable: false,
@@ -659,157 +899,129 @@
         }
     }
 
-    function makeBinaryExpr(op, lhs, rhs, lhsIsColumn = true) {
-        const params = [];
-        const left = lhsIsColumn ? toColumnExprAst(lhs, params) : toValueExprAst(lhs, params);
-        const right = toValueExprAst(rhs, params);
-        return makeExpr({ __proto__: null, kind: "binary", op, left, right }, params);
+    function makeBinaryRecipe(op, lhs, rhs, lhsIsColumn = true, rhsIsColumn = false) {
+        return dbFreeze({
+            __proto__: null,
+            tag: "binary",
+            op,
+            left: lhsIsColumn ? toColumnExprRecipe(lhs) : toValueExprRecipe(lhs),
+            right: rhsIsColumn ? toColumnExprRecipe(rhs) : toValueExprRecipe(rhs),
+        });
     }
 
-    function makeNaryExpr(kind, predicates) {
-        const params = [];
-        const items = [];
+    function makeNaryRecipe(kind, predicates) {
+        const items = new Array(predicates.length);
         for (let i = 0; i < predicates.length; i++) {
-            items.push(toColumnExprAst(predicates[i], params));
+            items[i] = toColumnExprRecipe(predicates[i]);
         }
-        return makeExpr({ __proto__: null, kind, items: dbFreeze(items) }, params);
+        return dbFreeze({ __proto__: null, tag: "nary", kind, items: dbFreeze(items) });
     }
 
-    function makeInExpr(lhs, valuesOrSubquery, negated) {
-        const params = [];
-        const expr = toColumnExprAst(lhs, params);
-        if (getKind(valuesOrSubquery) === "select_builder") {
-            const sub = valuesOrSubquery.__toSubquery();
-            const subAst = appendSubParams(params, sub.params, sub.ast);
-            return makeExpr(
-                {
-                    __proto__: null,
-                    kind: negated ? "notInSubquery" : "inSubquery",
-                    expr,
-                    query: subAst,
-                },
-                params,
-            );
-        }
-        if (!isPlainArray(valuesOrSubquery)) {
-            throw new DbError("INVALID_PARAM", "inList values must be an array or SelectBuilder");
-        }
-        const list = [];
-        for (let i = 0; i < valuesOrSubquery.length; i++) {
-            const desc = dbGetOwnPropDesc(valuesOrSubquery, i);
-            if (!desc || !dbHasOwn(desc, "value") || dbHasOwn(desc, "get")) {
-                throw new DbError("INVALID_PARAM", "inList values must be a dense data array");
-            }
-            list.push(toValueExprAst(desc.value, params));
-        }
-        return makeExpr(
-            {
+    function makeInRecipe(lhs, valuesOrSubquery, negated) {
+        const expr = toColumnExprRecipe(lhs);
+        const brand = getBrand(valuesOrSubquery);
+        if (brand !== undefined && brand.kind === "select_builder") {
+            return dbFreeze({
                 __proto__: null,
-                kind: negated ? "notIn" : "in",
+                tag: "inSubquery",
                 expr,
-                list: dbFreeze(list),
-            },
-            params,
+                subBrand: brand,
+                negated,
+            });
+        }
+        const rawVals = readDenseArray(
+            valuesOrSubquery,
+            "inList values must be a dense data array or SelectBuilder",
         );
+        const list = new Array(rawVals.length);
+        for (let i = 0; i < rawVals.length; i++) {
+            list[i] = toValueExprRecipe(rawVals[i]);
+        }
+        return dbFreeze({
+            __proto__: null,
+            tag: "in",
+            expr,
+            list: dbFreeze(list),
+            negated,
+        });
     }
 
     const exprBuilder = dbFreeze({
         __proto__: null,
         col: (a, b) => {
             const c = col(a, b);
-            const ast = { __proto__: null, kind: "col", column: c.column };
-            if (c.table !== undefined) ast.table = c.table;
-            return makeExpr(ast, []);
+            const brand = getBrand(c);
+            return makeExpr(
+                dbFreeze({ __proto__: null, tag: "col", table: brand.table, column: brand.column }),
+            );
         },
-        lit: (v) => {
-            const params = [v];
-            return makeExpr({ __proto__: null, kind: "param", index: 0 }, params);
-        },
-        val: (v) => {
-            const params = [v];
-            return makeExpr({ __proto__: null, kind: "param", index: 0 }, params);
-        },
-        null: () => makeExpr({ __proto__: null, kind: "null" }, []),
+        lit: (v) => makeExpr(dbFreeze({ __proto__: null, tag: "val", value: v })),
+        val: (v) => makeExpr(dbFreeze({ __proto__: null, tag: "val", value: v })),
+        null: () => makeExpr(dbFreeze({ __proto__: null, tag: "null" })),
         excluded: (column) => {
             if (typeof column !== "string") {
                 throw new DbError("INVALID_PARAM", "excluded column must be a string");
             }
-            return makeExpr({ __proto__: null, kind: "excluded", column }, []);
+            return makeExpr(dbFreeze({ __proto__: null, tag: "excluded", column }));
         },
-        eq: (lhs, rhs) => makeBinaryExpr("eq", lhs, rhs),
-        ne: (lhs, rhs) => makeBinaryExpr("ne", lhs, rhs),
-        lt: (lhs, rhs) => makeBinaryExpr("lt", lhs, rhs),
-        lte: (lhs, rhs) => makeBinaryExpr("lte", lhs, rhs),
-        le: (lhs, rhs) => makeBinaryExpr("lte", lhs, rhs),
-        gt: (lhs, rhs) => makeBinaryExpr("gt", lhs, rhs),
-        gte: (lhs, rhs) => makeBinaryExpr("gte", lhs, rhs),
-        ge: (lhs, rhs) => makeBinaryExpr("gte", lhs, rhs),
-        like: (lhs, pattern) => makeBinaryExpr("like", lhs, pattern),
-        notLike: (lhs, pattern) => makeBinaryExpr("notLike", lhs, pattern),
-        iLike: (lhs, pattern) => makeBinaryExpr("ilike", lhs, pattern),
-        ilike: (lhs, pattern) => makeBinaryExpr("ilike", lhs, pattern),
-        notILike: (lhs, pattern) => makeBinaryExpr("notIlike", lhs, pattern),
-        notIlike: (lhs, pattern) => makeBinaryExpr("notIlike", lhs, pattern),
-        inList: (lhs, values) => makeInExpr(lhs, values, false),
-        in: (lhs, values) => makeInExpr(lhs, values, false),
-        notInList: (lhs, values) => makeInExpr(lhs, values, true),
-        notIn: (lhs, values) => makeInExpr(lhs, values, true),
-        isNull: (lhs) => {
-            const params = [];
-            const expr = toColumnExprAst(lhs, params);
-            return makeExpr({ __proto__: null, kind: "isNull", expr }, params);
-        },
-        isNotNull: (lhs) => {
-            const params = [];
-            const expr = toColumnExprAst(lhs, params);
-            return makeExpr({ __proto__: null, kind: "isNotNull", expr }, params);
-        },
-        between: (lhs, low, high) => {
-            const params = [];
-            return makeExpr(
-                {
+        eq: (lhs, rhs) => makeExpr(makeBinaryRecipe("eq", lhs, rhs)),
+        ne: (lhs, rhs) => makeExpr(makeBinaryRecipe("ne", lhs, rhs)),
+        lt: (lhs, rhs) => makeExpr(makeBinaryRecipe("lt", lhs, rhs)),
+        lte: (lhs, rhs) => makeExpr(makeBinaryRecipe("lte", lhs, rhs)),
+        le: (lhs, rhs) => makeExpr(makeBinaryRecipe("lte", lhs, rhs)),
+        gt: (lhs, rhs) => makeExpr(makeBinaryRecipe("gt", lhs, rhs)),
+        gte: (lhs, rhs) => makeExpr(makeBinaryRecipe("gte", lhs, rhs)),
+        ge: (lhs, rhs) => makeExpr(makeBinaryRecipe("gte", lhs, rhs)),
+        like: (lhs, pattern) => makeExpr(makeBinaryRecipe("like", lhs, pattern)),
+        notLike: (lhs, pattern) => makeExpr(makeBinaryRecipe("notLike", lhs, pattern)),
+        iLike: (lhs, pattern) => makeExpr(makeBinaryRecipe("ilike", lhs, pattern)),
+        ilike: (lhs, pattern) => makeExpr(makeBinaryRecipe("ilike", lhs, pattern)),
+        notILike: (lhs, pattern) => makeExpr(makeBinaryRecipe("notIlike", lhs, pattern)),
+        notIlike: (lhs, pattern) => makeExpr(makeBinaryRecipe("notIlike", lhs, pattern)),
+        inList: (lhs, values) => makeExpr(makeInRecipe(lhs, values, false)),
+        in: (lhs, values) => makeExpr(makeInRecipe(lhs, values, false)),
+        notInList: (lhs, values) => makeExpr(makeInRecipe(lhs, values, true)),
+        notIn: (lhs, values) => makeExpr(makeInRecipe(lhs, values, true)),
+        isNull: (lhs) =>
+            makeExpr(dbFreeze({ __proto__: null, tag: "unary", kind: "isNull", expr: toColumnExprRecipe(lhs) })),
+        isNotNull: (lhs) =>
+            makeExpr(
+                dbFreeze({ __proto__: null, tag: "unary", kind: "isNotNull", expr: toColumnExprRecipe(lhs) }),
+            ),
+        between: (lhs, low, high) =>
+            makeExpr(
+                dbFreeze({
                     __proto__: null,
-                    kind: "between",
-                    expr: toColumnExprAst(lhs, params),
-                    low: toValueExprAst(low, params),
-                    high: toValueExprAst(high, params),
+                    tag: "between",
+                    expr: toColumnExprRecipe(lhs),
+                    low: toValueExprRecipe(low),
+                    high: toValueExprRecipe(high),
                     negated: false,
-                },
-                params,
-            );
-        },
-        notBetween: (lhs, low, high) => {
-            const params = [];
-            return makeExpr(
-                {
+                }),
+            ),
+        notBetween: (lhs, low, high) =>
+            makeExpr(
+                dbFreeze({
                     __proto__: null,
-                    kind: "between",
-                    expr: toColumnExprAst(lhs, params),
-                    low: toValueExprAst(low, params),
-                    high: toValueExprAst(high, params),
+                    tag: "between",
+                    expr: toColumnExprRecipe(lhs),
+                    low: toValueExprRecipe(low),
+                    high: toValueExprRecipe(high),
                     negated: true,
-                },
-                params,
-            );
-        },
-        and: (...predicates) => makeNaryExpr("and", predicates),
-        or: (...predicates) => makeNaryExpr("or", predicates),
-        not: (predicate) => {
-            const params = [];
-            const expr = toColumnExprAst(predicate, params);
-            return makeExpr({ __proto__: null, kind: "not", expr }, params);
-        },
-        add: (lhs, rhs) => makeBinaryExpr("add", lhs, rhs, false),
-        sub: (lhs, rhs) => makeBinaryExpr("sub", lhs, rhs, false),
-        mul: (lhs, rhs) => makeBinaryExpr("mul", lhs, rhs, false),
-        div: (lhs, rhs) => makeBinaryExpr("div", lhs, rhs, false),
-        neg: (exprVal) => {
-            const params = [];
-            return makeExpr(
-                { __proto__: null, kind: "neg", expr: toValueExprAst(exprVal, params) },
-                params,
-            );
-        },
+                }),
+            ),
+        and: (...predicates) => makeExpr(makeNaryRecipe("and", predicates)),
+        or: (...predicates) => makeExpr(makeNaryRecipe("or", predicates)),
+        not: (predicate) =>
+            makeExpr(
+                dbFreeze({ __proto__: null, tag: "unary", kind: "not", expr: toColumnExprRecipe(predicate) }),
+            ),
+        add: (lhs, rhs) => makeExpr(makeBinaryRecipe("add", lhs, rhs, false)),
+        sub: (lhs, rhs) => makeExpr(makeBinaryRecipe("sub", lhs, rhs, false)),
+        mul: (lhs, rhs) => makeExpr(makeBinaryRecipe("mul", lhs, rhs, false)),
+        div: (lhs, rhs) => makeExpr(makeBinaryRecipe("div", lhs, rhs, false)),
+        neg: (exprVal) =>
+            makeExpr(dbFreeze({ __proto__: null, tag: "unary", kind: "neg", expr: toValueExprRecipe(exprVal) })),
         func: (name, ...args) => func(name, ...args),
         countAll: () => func("COUNT", "*"),
         count: (exprVal) => (exprVal === undefined ? func("COUNT", "*") : func("COUNT", exprVal)),
@@ -819,100 +1031,85 @@
         max: (exprVal) => func("MAX", exprVal),
         coalesce: (...args) => func("COALESCE", ...args),
         caseWhen: (arms, elseVal) => {
-            if (!isPlainArray(arms)) {
-                throw new DbError("INVALID_PARAM", "caseWhen arms must be an array");
-            }
-            const params = [];
-            const whenThen = [];
-            for (let i = 0; i < arms.length; i++) {
-                const arm = arms[i];
+            const rawArms = readDenseArray(arms, "caseWhen arms must be a dense array");
+            const compiledArms = new Array(rawArms.length);
+            for (let i = 0; i < rawArms.length; i++) {
+                const arm = rawArms[i];
                 let w;
                 let t;
                 if (isPlainArray(arm) && arm.length === 2) {
-                    w = arm[0];
-                    t = arm[1];
+                    w = readDenseArrayElement(arm, 0, "caseWhen arm must be a dense [when, then]");
+                    t = readDenseArrayElement(arm, 1, "caseWhen arm must be a dense [when, then]");
                 } else if (isPlainObject(arm)) {
+                    if (!dbHasOwn(arm, "when") || !dbHasOwn(arm, "then")) {
+                        throw new DbError("INVALID_PARAM", "caseWhen arm requires when and then");
+                    }
                     w = readOwnProp(arm, "when", "caseWhen arm requires when");
                     t = readOwnProp(arm, "then", "caseWhen arm requires then");
                 } else {
                     throw new DbError("INVALID_PARAM", "caseWhen arm must be [when, then] or { when, then }");
                 }
-                whenThen.push(
-                    dbFreeze({
-                        __proto__: null,
-                        when: toColumnExprAst(w, params),
-                        then: toValueExprAst(t, params),
-                    }),
-                );
+                compiledArms[i] = [toColumnExprRecipe(w), toValueExprRecipe(t)];
             }
-            const ast = { __proto__: null, kind: "case", whenThen: dbFreeze(whenThen) };
+            const recipe = { __proto__: null, tag: "case", arms: dbFreeze(compiledArms) };
             if (elseVal !== undefined) {
-                ast.elseExpr = toValueExprAst(elseVal, params);
+                recipe.elseRecipe = toValueExprRecipe(elseVal);
             }
-            return makeExpr(ast, params);
+            return makeExpr(dbFreeze(recipe));
         },
         exists: (subqueryBuilder) => {
-            if (getKind(subqueryBuilder) !== "select_builder") {
+            const subBrand = getBrand(subqueryBuilder);
+            if (subBrand === undefined || subBrand.kind !== "select_builder") {
                 throw new DbError("INVALID_PARAM", "exists() requires a SelectBuilder");
             }
-            const sub = subqueryBuilder.__toSubquery();
-            return makeExpr({ __proto__: null, kind: "exists", query: sub.ast }, sub.params);
+            return makeExpr(dbFreeze({ __proto__: null, tag: "exists", subBrand }));
         },
         subquery: (subqueryBuilder) => {
-            if (getKind(subqueryBuilder) !== "select_builder") {
+            const subBrand = getBrand(subqueryBuilder);
+            if (subBrand === undefined || subBrand.kind !== "select_builder") {
                 throw new DbError("INVALID_PARAM", "subquery() requires a SelectBuilder");
             }
-            const sub = subqueryBuilder.__toSubquery();
-            return makeExpr({ __proto__: null, kind: "subquery", query: sub.ast }, sub.params);
+            return makeExpr(dbFreeze({ __proto__: null, tag: "subquery", subBrand }));
         },
         raw: (fragmentOrSql, rawParams) => {
+            const existing = getBrand(fragmentOrSql);
             const frag =
-                getKind(fragmentOrSql) === "sql_fragment"
+                existing !== undefined && existing.kind === "sql_fragment"
                     ? fragmentOrSql
                     : sql.raw(fragmentOrSql, rawParams);
             return makeExpr(
-                { __proto__: null, kind: "sql_fragment", segments: frag.segments },
-                cloneArray(frag.params),
+                dbFreeze({ __proto__: null, tag: "sql_fragment", fragBrand: getBrand(frag) }),
             );
         },
         byDialect: (defaultExpr, overridesObj) => {
-            const params = [];
-            const ast = { __proto__: null, kind: "byDialect", overrides: [] };
+            const recipe = { __proto__: null, tag: "byDialect", overrides: dbFreeze([]) };
             if (defaultExpr !== undefined && defaultExpr !== null) {
-                ast.default = toValueExprAst(defaultExpr, params);
+                recipe.defaultRecipe = toValueExprRecipe(defaultExpr);
             }
-            const overrides = [];
             if (overridesObj !== undefined) {
                 const entries = readOwnDataEntries(
                     overridesObj,
                     "byDialect overrides must be a plain object",
                 );
+                const overrides = new Array(entries.length);
                 for (let i = 0; i < entries.length; i++) {
-                    const [dialectName, exprVal] = entries[i];
-                    overrides.push(
-                        dbFreeze({
-                            __proto__: null,
-                            dialect: dialectName,
-                            expr: toValueExprAst(exprVal, params),
-                        }),
-                    );
+                    overrides[i] = [entries[i][0], toValueExprRecipe(entries[i][1])];
                 }
+                recipe.overrides = dbFreeze(overrides);
             }
-            ast.overrides = dbFreeze(overrides);
-            return makeExpr(ast, params);
+            return makeExpr(dbFreeze(recipe));
         },
     });
 
-    function resolvePredicateExpr(args, targetParams) {
+    function resolvePredicateRecipe(args) {
         if (args.length === 1) {
             const arg = args[0];
             if (typeof arg === "function") {
-                const res = arg(exprBuilder);
-                return toColumnExprAst(res, targetParams);
+                return toColumnExprRecipe(arg(exprBuilder));
             }
             const k = getKind(arg);
             if (k === "expr" || k === "sql_fragment" || k === "column") {
-                return toColumnExprAst(arg, targetParams);
+                return toColumnExprRecipe(arg);
             }
             if (isPlainObject(arg)) {
                 const entries = readOwnDataEntries(arg, "where criteria must be a plain object");
@@ -920,56 +1117,60 @@
                 for (let i = 0; i < entries.length; i++) {
                     const [colName, val] = entries[i];
                     if (val === undefined) continue;
-                    const e = exprBuilder.eq(colName, val);
-                    items.push(appendSubParams(targetParams, e.params, e.ast));
+                    items.push(makeBinaryRecipe("eq", colName, val));
                 }
                 if (items.length === 0) return null;
                 if (items.length === 1) return items[0];
-                return dbFreeze({ __proto__: null, kind: "and", items: dbFreeze(items) });
+                return dbFreeze({ __proto__: null, tag: "nary", kind: "and", items: dbFreeze(items) });
             }
             throw new DbError("INVALID_PARAM", "invalid where predicate");
         }
         if (args.length === 2) {
-            const e = exprBuilder.eq(args[0], args[1]);
-            return appendSubParams(targetParams, e.params, e.ast);
+            return makeBinaryRecipe("eq", args[0], args[1]);
         }
         if (args.length === 3) {
-            const op = mapCompareOp(args[1]);
-            const e = makeBinaryExpr(op, args[0], args[2]);
-            return appendSubParams(targetParams, e.params, e.ast);
+            return makeBinaryRecipe(mapCompareOp(args[1]), args[0], args[2]);
         }
         throw new DbError("INVALID_PARAM", "invalid where() arguments");
     }
 
-    function combineWhere(existing, next, mode, targetParams) {
-        if (next === null) return existing;
-        if (!existing) return next;
-        if (mode === "and") {
-            if (existing.kind === "and") {
-                return dbFreeze({
+    function buildWhereAst(whereChain, params) {
+        if (whereChain === null) return null;
+        const entries = flattenChain(whereChain);
+        let current = null;
+        let groupKind = null;
+        let groupItems = null;
+        for (let i = 0; i < entries.length; i++) {
+            const entry = entries[i];
+            if (entry.pred === null) continue;
+            const compiled = compileRecipe(entry.pred, params, 0);
+            if (current === null && groupItems === null) {
+                current = compiled;
+            } else if (groupItems === null) {
+                groupKind = entry.mode;
+                groupItems = [current, compiled];
+                current = null;
+            } else if (groupKind === entry.mode) {
+                groupItems.push(compiled);
+            } else {
+                current = dbFreeze({
                     __proto__: null,
-                    kind: "and",
-                    items: dbFreeze([...existing.items, next]),
+                    kind: groupKind,
+                    items: dbFreeze(groupItems),
                 });
+                groupKind = entry.mode;
+                groupItems = [current, compiled];
+                current = null;
             }
+        }
+        if (groupItems !== null) {
             return dbFreeze({
                 __proto__: null,
-                kind: "and",
-                items: dbFreeze([existing, next]),
+                kind: groupKind,
+                items: dbFreeze(groupItems),
             });
         }
-        if (existing.kind === "or") {
-            return dbFreeze({
-                __proto__: null,
-                kind: "or",
-                items: dbFreeze([...existing.items, next]),
-            });
-        }
-        return dbFreeze({
-            __proto__: null,
-            kind: "or",
-            items: dbFreeze([existing, next]),
-        });
+        return current;
     }
 
     function normalizeOptions(opts) {
@@ -987,28 +1188,51 @@
         return dbFreeze(out);
     }
 
-    function parseReturningItems(args, params) {
+    function mergeOptions(baseOpts, overrideOpts) {
+        const normOverride = normalizeOptions(overrideOpts);
+        if (baseOpts === undefined) return normOverride;
+        if (normOverride === undefined) return baseOpts;
+        const merged = { __proto__: null };
+        if (dbHasOwn(baseOpts, "maxRows")) merged.maxRows = baseOpts.maxRows;
+        if (dbHasOwn(baseOpts, "maxBytes")) merged.maxBytes = baseOpts.maxBytes;
+        if (dbHasOwn(baseOpts, "timeoutMs")) merged.timeoutMs = baseOpts.timeoutMs;
+        if (dbHasOwn(normOverride, "maxRows")) merged.maxRows = normOverride.maxRows;
+        if (dbHasOwn(normOverride, "maxBytes")) merged.maxBytes = normOverride.maxBytes;
+        if (dbHasOwn(normOverride, "timeoutMs")) merged.timeoutMs = normOverride.timeoutMs;
+        return dbFreeze(merged);
+    }
+
+    function parseReturningNodes(args) {
         if (args.length === 1 && opIsProxy(args[0])) {
             throw new DbError("INVALID_PARAM", "returning list must not be a Proxy");
         }
-        const list = args.length === 1 && dbIsArray(args[0]) ? args[0] : args;
-        const items = [];
+        const list =
+            args.length === 1 && dbIsArray(args[0])
+                ? readDenseArray(args[0], "returning list must be a dense data array")
+                : args;
+        const items = new Array(list.length);
         for (let i = 0; i < list.length; i++) {
-            const item = list[i];
-            if (typeof item === "string") {
-                items.push(
-                    dbFreeze({
-                        __proto__: null,
-                        kind: "expr",
-                        expr: dbFreeze({ __proto__: null, kind: "col", column: item }),
-                    }),
-                );
-            } else {
-                const exprAst = toColumnExprAst(item, params);
-                items.push(dbFreeze({ __proto__: null, kind: "expr", expr: exprAst }));
-            }
+            items[i] = dbFreeze({ __proto__: null, kind: "expr", recipe: toColumnExprRecipe(list[i]) });
         }
         return items;
+    }
+
+    function compileReturningAst(itemNodes, params) {
+        if (itemNodes.length === 0) return dbFreeze([]);
+        const out = new Array(itemNodes.length);
+        for (let i = 0; i < itemNodes.length; i++) {
+            const node = itemNodes[i];
+            if (node.kind === "star") {
+                out[i] = dbFreeze({ __proto__: null, kind: "star" });
+            } else {
+                out[i] = dbFreeze({
+                    __proto__: null,
+                    kind: "expr",
+                    expr: compileRecipe(node.recipe, params, 0),
+                });
+            }
+        }
+        return dbFreeze(out);
     }
 
     function requireBoundTarget(target) {
@@ -1038,25 +1262,37 @@
         );
     }
 
+    function buildSelectColAst(colArg) {
+        if (typeof colArg === "string") {
+            return dbFreeze({ __proto__: null, kind: "col", column: colArg });
+        }
+        const brand = getBrand(colArg);
+        if (brand !== undefined && brand.kind === "column") {
+            const out = { __proto__: null, kind: "col", column: brand.column };
+            if (brand.table !== undefined) out.table = brand.table;
+            return dbFreeze(out);
+        }
+        throw new DbError("INVALID_PARAM", "column argument must be a column name or col()");
+    }
+
     function makeSelectBuilder(target, state) {
         function cloneWith(patch) {
             const nextState = {
                 __proto__: null,
-                ctes: state.ctes,
+                cteChain: state.cteChain,
                 distinct: state.distinct,
                 hasExplicitSelect: state.hasExplicitSelect,
-                items: state.items,
+                itemChain: state.itemChain,
                 from: state.from,
-                joins: state.joins,
-                where: state.where,
-                groupBy: state.groupBy,
-                having: state.having,
-                orderBy: state.orderBy,
+                joinChain: state.joinChain,
+                whereChain: state.whereChain,
+                groupByChain: state.groupByChain,
+                havingChain: state.havingChain,
+                orderByChain: state.orderByChain,
                 limit: state.limit,
                 offset: state.offset,
                 lock: state.lock,
-                setOps: state.setOps,
-                params: state.params,
+                setOpChain: state.setOpChain,
                 options: state.options,
             };
             const keys = dbKeys(patch);
@@ -1067,155 +1303,223 @@
             return makeSelectBuilder(target, dbFreeze(nextState));
         }
 
-        function buildAstAndParams(overrideItems, overrideLimit) {
-            const items = overrideItems !== undefined
-                ? overrideItems
-                : state.hasExplicitSelect
-                    ? state.items
-                    : dbFreeze([dbFreeze({ __proto__: null, kind: "star" })]);
+        function compileInto(params, overrideItems, overrideLimit) {
+            const cteNodes = flattenChain(state.cteChain);
+            const ctes = new Array(cteNodes.length);
+            for (let i = 0; i < cteNodes.length; i++) {
+                const c = cteNodes[i];
+                ctes[i] = dbFreeze({
+                    __proto__: null,
+                    name: c.name,
+                    recursive: c.recursive,
+                    query: c.subBrand.compileInto(params),
+                });
+            }
+
+            let items;
+            if (overrideItems !== undefined) {
+                items = overrideItems;
+            } else if (state.hasExplicitSelect) {
+                const itemNodes = flattenChain(state.itemChain);
+                items = new Array(itemNodes.length);
+                for (let i = 0; i < itemNodes.length; i++) {
+                    const n = itemNodes[i];
+                    if (n.kind === "star") {
+                        items[i] = dbFreeze({ __proto__: null, kind: "star" });
+                    } else if (n.kind === "tableStar") {
+                        items[i] = dbFreeze({ __proto__: null, kind: "tableStar", table: n.table });
+                    } else {
+                        const compiled = {
+                            __proto__: null,
+                            kind: "expr",
+                            expr: compileRecipe(n.recipe, params, 0),
+                        };
+                        if (n.alias !== undefined) compiled.alias = n.alias;
+                        items[i] = dbFreeze(compiled);
+                    }
+                }
+                items = dbFreeze(items);
+            } else {
+                items = dbFreeze([dbFreeze({ __proto__: null, kind: "star" })]);
+            }
+
+            const joinNodes = flattenChain(state.joinChain);
+            const joins = new Array(joinNodes.length);
+            for (let i = 0; i < joinNodes.length; i++) {
+                const j = joinNodes[i];
+                const joinAst = { __proto__: null, kind: j.kind, table: j.table };
+                if (j.onRecipe !== undefined) {
+                    joinAst.on = compileRecipe(j.onRecipe, params, 0);
+                }
+                joins[i] = dbFreeze(joinAst);
+            }
+
+            const whereAst = buildWhereAst(state.whereChain, params);
+
+            const gbNodes = flattenChain(state.groupByChain);
+            const groupBy = new Array(gbNodes.length);
+            for (let i = 0; i < gbNodes.length; i++) {
+                groupBy[i] = compileRecipe(gbNodes[i], params, 0);
+            }
+
+            const havingAst = buildWhereAst(state.havingChain, params);
+
+            const obNodes = flattenChain(state.orderByChain);
+            const orderBy = new Array(obNodes.length);
+            for (let i = 0; i < obNodes.length; i++) {
+                const ob = obNodes[i];
+                const obAst = {
+                    __proto__: null,
+                    expr: compileRecipe(ob.exprRecipe, params, 0),
+                    dir: ob.dir,
+                };
+                if (ob.nulls !== undefined) obAst.nulls = ob.nulls;
+                orderBy[i] = dbFreeze(obAst);
+            }
+
+            const setOpNodes = flattenChain(state.setOpChain);
+            const setOps = new Array(setOpNodes.length);
+            for (let i = 0; i < setOpNodes.length; i++) {
+                const so = setOpNodes[i];
+                setOps[i] = dbFreeze({
+                    __proto__: null,
+                    op: so.op,
+                    query: so.subBrand.compileInto(params),
+                });
+            }
+
             const ast = {
                 __proto__: null,
                 kind: "select",
-                ctes: state.ctes,
+                ctes: dbFreeze(ctes),
                 distinct: state.distinct,
                 items,
-                joins: state.joins,
-                groupBy: state.groupBy,
-                orderBy: state.orderBy,
-                setOps: state.setOps,
+                joins: dbFreeze(joins),
+                groupBy: dbFreeze(groupBy),
+                orderBy: dbFreeze(orderBy),
+                setOps: dbFreeze(setOps),
             };
-            if (state.from !== null) ast.from = tableRefToAst(state.from);
-            if (state.where !== null) ast.where = state.where;
-            if (state.having !== null) ast.having = state.having;
+            if (state.from !== null) ast.from = state.from;
+            if (whereAst !== null) ast.where = whereAst;
+            if (havingAst !== null) ast.having = havingAst;
             const limit = overrideLimit !== undefined ? overrideLimit : state.limit;
             if (limit !== undefined) ast.limit = limit;
             if (state.offset !== undefined) ast.offset = state.offset;
             if (state.lock !== undefined) ast.lock = state.lock;
-            return { __proto__: null, ast: dbFreeze(ast), params: state.params };
+            return dbFreeze(ast);
+        }
+
+        function buildAstAndParams(overrideItems, overrideLimit) {
+            const params = [];
+            const ast = compileInto(params, overrideItems, overrideLimit);
+            return { __proto__: null, ast, params: dbFreeze(params) };
         }
 
         function addJoin(joinKind, tbl, onArgs) {
-            const nextParams = cloneArray(state.params);
-            const tableAst = tableRefToAst(normalizeTableRef(tbl));
-            let onAst;
+            const tableAst = normalizeTableRef(tbl);
+            let onRecipe;
             if (joinKind !== "cross") {
                 if (onArgs.length === 1) {
                     const onArg = onArgs[0];
-                    if (typeof onArg === "function") {
-                        onAst = toColumnExprAst(onArg(exprBuilder), nextParams);
-                    } else {
-                        onAst = toColumnExprAst(onArg, nextParams);
-                    }
+                    onRecipe =
+                        typeof onArg === "function"
+                            ? toColumnExprRecipe(onArg(exprBuilder))
+                            : toColumnExprRecipe(onArg);
                 } else if (onArgs.length === 2) {
-                    const eqExpr = exprBuilder.eq(onArgs[0], onArgs[1]);
-                    onAst = appendSubParams(nextParams, eqExpr.params, eqExpr.ast);
+                    onRecipe = makeBinaryRecipe("eq", onArgs[0], onArgs[1], true, true);
                 } else {
                     throw new DbError("INVALID_PARAM", "join requires an ON predicate");
                 }
             } else if (onArgs.length > 0) {
                 throw new DbError("INVALID_PARAM", "crossJoin does not accept an ON predicate");
             }
-            const joinNode = { __proto__: null, kind: joinKind, table: tableAst };
-            if (onAst !== undefined) joinNode.on = onAst;
             return cloneWith({
-                joins: dbFreeze([...state.joins, dbFreeze(joinNode)]),
-                params: dbFreeze(nextParams),
+                joinChain: pushChain(
+                    state.joinChain,
+                    dbFreeze({ __proto__: null, kind: joinKind, table: tableAst, onRecipe }),
+                ),
             });
         }
 
         function addWhere(mode, args) {
-            const nextParams = cloneArray(state.params);
-            const pred = resolvePredicateExpr(args, nextParams);
+            const pred = resolvePredicateRecipe(args);
+            if (pred === null) return builder;
             return cloneWith({
-                where: combineWhere(state.where, pred, mode, nextParams),
-                params: dbFreeze(nextParams),
+                whereChain: pushChain(state.whereChain, dbFreeze({ __proto__: null, mode, pred })),
             });
         }
 
         function addSimpleWhere(expr) {
-            const nextParams = cloneArray(state.params);
-            const pred = appendSubParams(nextParams, expr.params, expr.ast);
+            const pred = getBrand(expr).recipe;
             return cloneWith({
-                where: combineWhere(state.where, pred, "and", nextParams),
-                params: dbFreeze(nextParams),
+                whereChain: pushChain(
+                    state.whereChain,
+                    dbFreeze({ __proto__: null, mode: "and", pred }),
+                ),
             });
         }
 
         function extractSingleColName(colArg) {
             if (typeof colArg === "string") return colArg;
-            if (getKind(colArg) === "column") return colArg.column;
+            const brand = getBrand(colArg);
+            if (brand !== undefined && brand.kind === "column") return brand.column;
             throw new DbError("INVALID_PARAM", "column argument must be a column name or col()");
+        }
+
+        function addWith(name, cteQuery, recursive) {
+            if (typeof name !== "string") {
+                throw new DbError("INVALID_PARAM", "CTE name must be a string");
+            }
+            const subBrand = getBrand(cteQuery);
+            if (subBrand === undefined || subBrand.kind !== "select_builder") {
+                throw new DbError("INVALID_PARAM", "CTE query must be a SelectBuilder");
+            }
+            return cloneWith({
+                cteChain: pushChain(
+                    state.cteChain,
+                    dbFreeze({ __proto__: null, name, recursive, subBrand }),
+                ),
+            });
+        }
+
+        function addSetOp(op, other) {
+            const subBrand = getBrand(other);
+            if (subBrand === undefined || subBrand.kind !== "select_builder") {
+                throw new DbError("INVALID_PARAM", `${op}() requires a SelectBuilder`);
+            }
+            return cloneWith({
+                setOpChain: pushChain(
+                    state.setOpChain,
+                    dbFreeze({ __proto__: null, op, subBrand }),
+                ),
+            });
         }
 
         const builder = {
             __proto__: null,
-            __vaelDbKind: "select_builder",
-            __toSubquery: () => buildAstAndParams(),
-            __bind: (nextTarget) => makeSelectBuilder(nextTarget, state),
             from(tbl) {
                 return cloneWith({ from: normalizeTableRef(tbl) });
             },
             with(name, cteQuery) {
-                if (typeof name !== "string") {
-                    throw new DbError("INVALID_PARAM", "CTE name must be a string");
-                }
-                if (getKind(cteQuery) !== "select_builder") {
-                    throw new DbError("INVALID_PARAM", "CTE query must be a SelectBuilder");
-                }
-                const nextParams = cloneArray(state.params);
-                const sub = cteQuery.__toSubquery();
-                const subAst = appendSubParams(nextParams, sub.params, sub.ast);
-                const cteNode = dbFreeze({
-                    __proto__: null,
-                    name,
-                    recursive: false,
-                    query: subAst,
-                });
-                return cloneWith({
-                    ctes: dbFreeze([...state.ctes, cteNode]),
-                    params: dbFreeze(nextParams),
-                });
+                return addWith(name, cteQuery, false);
             },
             withRecursive(name, cteQuery) {
-                if (typeof name !== "string") {
-                    throw new DbError("INVALID_PARAM", "CTE name must be a string");
-                }
-                if (getKind(cteQuery) !== "select_builder") {
-                    throw new DbError("INVALID_PARAM", "CTE query must be a SelectBuilder");
-                }
-                const nextParams = cloneArray(state.params);
-                const sub = cteQuery.__toSubquery();
-                const subAst = appendSubParams(nextParams, sub.params, sub.ast);
-                const cteNode = dbFreeze({
-                    __proto__: null,
-                    name,
-                    recursive: true,
-                    query: subAst,
-                });
-                return cloneWith({
-                    ctes: dbFreeze([...state.ctes, cteNode]),
-                    params: dbFreeze(nextParams),
-                });
+                return addWith(name, cteQuery, true);
             },
             distinct() {
                 return cloneWith({ distinct: true });
             },
             select(...args) {
-                const nextParams = cloneArray(state.params);
-                const added = [];
+                let chain = state.hasExplicitSelect ? state.itemChain : null;
                 if (args.length === 1 && opIsProxy(args[0])) {
                     throw new DbError("INVALID_PARAM", "select columns must not be a Proxy");
                 }
                 if (args.length === 1 && dbIsArray(args[0])) {
-                    const arr = args[0];
+                    const arr = readDenseArray(args[0], "select columns must be a dense data array");
                     for (let i = 0; i < arr.length; i++) {
-                        const colItem = arr[i];
-                        added.push(
-                            dbFreeze({
-                                __proto__: null,
-                                kind: "expr",
-                                expr: toColumnExprAst(colItem, nextParams),
-                            }),
+                        chain = pushChain(
+                            chain,
+                            dbFreeze({ __proto__: null, kind: "expr", recipe: toColumnExprRecipe(arr[i]) }),
                         );
                     }
                 } else if (
@@ -1229,53 +1533,47 @@
                     );
                     for (let i = 0; i < entries.length; i++) {
                         const [alias, exprVal] = entries[i];
-                        added.push(
+                        chain = pushChain(
+                            chain,
                             dbFreeze({
                                 __proto__: null,
                                 kind: "expr",
-                                expr: toColumnExprAst(exprVal, nextParams),
+                                recipe: toColumnExprRecipe(exprVal),
                                 alias,
                             }),
                         );
                     }
                 } else {
                     for (let i = 0; i < args.length; i++) {
-                        added.push(
-                            dbFreeze({
-                                __proto__: null,
-                                kind: "expr",
-                                expr: toColumnExprAst(args[i], nextParams),
-                            }),
+                        chain = pushChain(
+                            chain,
+                            dbFreeze({ __proto__: null, kind: "expr", recipe: toColumnExprRecipe(args[i]) }),
                         );
                     }
                 }
-                const nextItems = state.hasExplicitSelect
-                    ? [...state.items, ...added]
-                    : added;
                 return cloneWith({
                     hasExplicitSelect: true,
-                    items: dbFreeze(nextItems),
-                    params: dbFreeze(nextParams),
+                    itemChain: chain,
                 });
             },
             selectAll() {
-                const nextItems = state.hasExplicitSelect
-                    ? [...state.items, dbFreeze({ __proto__: null, kind: "star" })]
-                    : [dbFreeze({ __proto__: null, kind: "star" })];
+                const chain = state.hasExplicitSelect ? state.itemChain : null;
                 return cloneWith({
                     hasExplicitSelect: true,
-                    items: dbFreeze(nextItems),
+                    itemChain: pushChain(chain, dbFreeze({ __proto__: null, kind: "star" })),
                 });
             },
             selectTableAll(tbl) {
                 if (typeof tbl !== "string") {
                     throw new DbError("INVALID_PARAM", "selectTableAll requires a table name string");
                 }
-                const item = dbFreeze({ __proto__: null, kind: "tableStar", table: tbl });
-                const nextItems = state.hasExplicitSelect ? [...state.items, item] : [item];
+                const chain = state.hasExplicitSelect ? state.itemChain : null;
                 return cloneWith({
                     hasExplicitSelect: true,
-                    items: dbFreeze(nextItems),
+                    itemChain: pushChain(
+                        chain,
+                        dbFreeze({ __proto__: null, kind: "tableStar", table: tbl }),
+                    ),
                 });
             },
             where(...args) {
@@ -1339,35 +1637,44 @@
                 if (args.length === 1 && opIsProxy(args[0])) {
                     throw new DbError("INVALID_PARAM", "groupBy list must not be a Proxy");
                 }
-                const list = args.length === 1 && dbIsArray(args[0]) ? args[0] : args;
-                const nextParams = cloneArray(state.params);
-                const added = [];
+                const list =
+                    args.length === 1 && dbIsArray(args[0])
+                        ? readDenseArray(args[0], "groupBy list must be a dense data array")
+                        : args;
+                let chain = state.groupByChain;
                 for (let i = 0; i < list.length; i++) {
-                    added.push(toColumnExprAst(list[i], nextParams));
+                    chain = pushChain(chain, toColumnExprRecipe(list[i]));
                 }
-                return cloneWith({
-                    groupBy: dbFreeze([...state.groupBy, ...added]),
-                    params: dbFreeze(nextParams),
-                });
+                return cloneWith({ groupByChain: chain });
             },
             having(...args) {
-                const nextParams = cloneArray(state.params);
-                const pred = resolvePredicateExpr(args, nextParams);
+                const pred = resolvePredicateRecipe(args);
+                if (pred === null) return builder;
                 return cloneWith({
-                    having: combineWhere(state.having, pred, "and", nextParams),
-                    params: dbFreeze(nextParams),
+                    havingChain: pushChain(
+                        state.havingChain,
+                        dbFreeze({ __proto__: null, mode: "and", pred }),
+                    ),
                 });
             },
             orderBy(column, dirOrOpts, maybeOpts) {
-                const nextParams = cloneArray(state.params);
-                const exprAst = toColumnExprAst(column, nextParams);
+                const exprRecipe = toColumnExprRecipe(column);
                 let dir = "asc";
                 let nulls;
                 if (typeof dirOrOpts === "string") {
                     dir = dirOrOpts;
                     if (maybeOpts !== undefined) {
-                        const n = readOwnProp(maybeOpts, "nulls", "orderBy options must be plain object");
-                        if (n !== undefined) nulls = n;
+                        const entries = readOwnDataEntries(
+                            maybeOpts,
+                            "orderBy options must be plain object",
+                        );
+                        for (let i = 0; i < entries.length; i++) {
+                            const [k, v] = entries[i];
+                            if (k === "nulls" && v !== undefined) nulls = v;
+                            else if (v !== undefined) {
+                                throw new DbError("INVALID_PARAM", "unknown orderBy option");
+                            }
+                        }
                     }
                 } else if (dirOrOpts !== undefined) {
                     const entries = readOwnDataEntries(dirOrOpts, "orderBy options must be plain object");
@@ -1380,18 +1687,17 @@
                         }
                     }
                 }
-                const node = { __proto__: null, expr: exprAst, dir };
+                const node = { __proto__: null, exprRecipe, dir };
                 if (nulls !== undefined) node.nulls = nulls;
                 return cloneWith({
-                    orderBy: dbFreeze([...state.orderBy, dbFreeze(node)]),
-                    params: dbFreeze(nextParams),
+                    orderByChain: pushChain(state.orderByChain, dbFreeze(node)),
                 });
             },
-            orderAsc(column) {
-                return builder.orderBy(column, "asc");
+            orderAsc(column, opts) {
+                return builder.orderBy(column, "asc", opts);
             },
-            orderDesc(column) {
-                return builder.orderBy(column, "desc");
+            orderDesc(column, opts) {
+                return builder.orderBy(column, "desc", opts);
             },
             limit(count) {
                 return cloneWith({ limit: count });
@@ -1415,67 +1721,19 @@
                 return cloneWith({ lock: "forShare" });
             },
             union(other) {
-                if (getKind(other) !== "select_builder") {
-                    throw new DbError("INVALID_PARAM", "union() requires a SelectBuilder");
-                }
-                const nextParams = cloneArray(state.params);
-                const sub = other.__toSubquery();
-                const subAst = appendSubParams(nextParams, sub.params, sub.ast);
-                return cloneWith({
-                    setOps: dbFreeze([
-                        ...state.setOps,
-                        dbFreeze({ __proto__: null, op: "union", query: subAst }),
-                    ]),
-                    params: dbFreeze(nextParams),
-                });
+                return addSetOp("union", other);
             },
             unionAll(other) {
-                if (getKind(other) !== "select_builder") {
-                    throw new DbError("INVALID_PARAM", "unionAll() requires a SelectBuilder");
-                }
-                const nextParams = cloneArray(state.params);
-                const sub = other.__toSubquery();
-                const subAst = appendSubParams(nextParams, sub.params, sub.ast);
-                return cloneWith({
-                    setOps: dbFreeze([
-                        ...state.setOps,
-                        dbFreeze({ __proto__: null, op: "unionAll", query: subAst }),
-                    ]),
-                    params: dbFreeze(nextParams),
-                });
+                return addSetOp("unionAll", other);
             },
             intersect(other) {
-                if (getKind(other) !== "select_builder") {
-                    throw new DbError("INVALID_PARAM", "intersect() requires a SelectBuilder");
-                }
-                const nextParams = cloneArray(state.params);
-                const sub = other.__toSubquery();
-                const subAst = appendSubParams(nextParams, sub.params, sub.ast);
-                return cloneWith({
-                    setOps: dbFreeze([
-                        ...state.setOps,
-                        dbFreeze({ __proto__: null, op: "intersect", query: subAst }),
-                    ]),
-                    params: dbFreeze(nextParams),
-                });
+                return addSetOp("intersect", other);
             },
             except(other) {
-                if (getKind(other) !== "select_builder") {
-                    throw new DbError("INVALID_PARAM", "except() requires a SelectBuilder");
-                }
-                const nextParams = cloneArray(state.params);
-                const sub = other.__toSubquery();
-                const subAst = appendSubParams(nextParams, sub.params, sub.ast);
-                return cloneWith({
-                    setOps: dbFreeze([
-                        ...state.setOps,
-                        dbFreeze({ __proto__: null, op: "except", query: subAst }),
-                    ]),
-                    params: dbFreeze(nextParams),
-                });
+                return addSetOp("except", other);
             },
             options(opts) {
-                return cloneWith({ options: normalizeOptions(opts) });
+                return cloneWith({ options: mergeOptions(state.options, opts) });
             },
             toSql(dialect) {
                 const d = resolveDialectForToSql(target, dialect);
@@ -1500,43 +1758,34 @@
             async value(column) {
                 const t = requireBoundTarget(target);
                 const colName = extractSingleColName(column);
-                const item = dbFreeze({
-                    __proto__: null,
-                    kind: "expr",
-                    expr: dbFreeze({
-                        __proto__: null,
-                        kind: "col",
-                        column: colName,
-                        ...(getKind(column) === "column" && column.table !== undefined
-                            ? { table: column.table }
-                            : {}),
-                    }),
-                });
                 const effLimit = state.limit === 0 ? 0 : 1;
-                const { ast, params } = buildAstAndParams(dbFreeze([item]), effLimit);
+                const useSingleColProjection =
+                    !state.hasExplicitSelect && state.setOpChain === null && !state.distinct;
+                const overrideItems = useSingleColProjection
+                    ? dbFreeze([
+                          dbFreeze({ __proto__: null, kind: "expr", expr: buildSelectColAst(column) }),
+                      ])
+                    : undefined;
+                const { ast, params } = buildAstAndParams(overrideItems, effLimit);
                 const row = unwrap(await opQueryFirst(t.id, t.isTx, ast, params, state.options)).value;
-                return row === null ? null : row[colName];
+                return row === null ? null : readOwnRowValue(row, colName);
             },
             async pluck(column) {
                 const t = requireBoundTarget(target);
                 const colName = extractSingleColName(column);
-                const item = dbFreeze({
-                    __proto__: null,
-                    kind: "expr",
-                    expr: dbFreeze({
-                        __proto__: null,
-                        kind: "col",
-                        column: colName,
-                        ...(getKind(column) === "column" && column.table !== undefined
-                            ? { table: column.table }
-                            : {}),
-                    }),
-                });
-                const { ast, params } = buildAstAndParams(dbFreeze([item]), undefined);
+                const useSingleColProjection =
+                    !state.hasExplicitSelect && state.setOpChain === null && !state.distinct;
+                const overrideItems = useSingleColProjection
+                    ? dbFreeze([
+                          dbFreeze({ __proto__: null, kind: "expr", expr: buildSelectColAst(column) }),
+                      ])
+                    : undefined;
+                const { ast, params } = buildAstAndParams(overrideItems, undefined);
                 const rows = unwrap(await opQueryAll(t.id, t.isTx, ast, params, state.options)).value;
                 const out = new Array(rows.length);
                 for (let i = 0; i < rows.length; i++) {
-                    out[i] = rows[i][colName];
+                    const row = readDenseArrayElement(rows, i, "invalid query result row");
+                    out[i] = readOwnRowValue(row, colName);
                 }
                 return out;
             },
@@ -1550,19 +1799,18 @@
                 if (
                     state.hasExplicitSelect ||
                     state.distinct ||
-                    state.ctes.length > 0 ||
-                    state.groupBy.length > 0 ||
-                    state.having !== null ||
-                    state.orderBy.length > 0 ||
-                    state.setOps.length > 0 ||
+                    state.cteChain !== null ||
+                    state.groupByChain !== null ||
+                    state.havingChain !== null ||
+                    state.orderByChain !== null ||
+                    state.setOpChain !== null ||
                     state.limit !== undefined ||
                     state.offset !== undefined ||
                     state.lock !== undefined
                 ) {
                     throw new DbError(
-                        "DATABASE",
+                        "INVALID_PARAM",
                         "count() cannot be combined with explicit projection, distinct, CTEs, groupBy, having, orderBy, setOps, limit, offset, or lock",
-                        "InvalidArgument",
                     );
                 }
                 const countItem = dbFreeze({
@@ -1581,30 +1829,41 @@
                 const row = unwrap(
                     await opQueryStrictOne(t.id, t.isTx, ast, params, state.options),
                 ).value;
-                return row.count;
+                return readOwnRowValue(row, "count");
             },
         };
-        return dbFreeze(builder);
+        const frozenBuilder = dbFreeze(builder);
+        return setBrand(
+            frozenBuilder,
+            dbFreeze({
+                __proto__: null,
+                kind: "select_builder",
+                compileInto: (params) => compileInto(params, undefined, undefined),
+                toSubquery: () => buildAstAndParams(undefined, undefined),
+                toAstParams: () => buildAstAndParams(undefined, undefined),
+                bind: (nextTarget) => makeSelectBuilder(nextTarget, state),
+                getOptions: () => state.options,
+            }),
+        );
     }
 
     function initialSelectState(tbl) {
         return dbFreeze({
             __proto__: null,
-            ctes: dbFreeze([]),
+            cteChain: null,
             distinct: false,
             hasExplicitSelect: false,
-            items: dbFreeze([]),
+            itemChain: null,
             from: tbl === undefined ? null : normalizeTableRef(tbl),
-            joins: dbFreeze([]),
-            where: null,
-            groupBy: dbFreeze([]),
-            having: null,
-            orderBy: dbFreeze([]),
+            joinChain: null,
+            whereChain: null,
+            groupByChain: null,
+            havingChain: null,
+            orderByChain: null,
             limit: undefined,
             offset: undefined,
             lock: undefined,
-            setOps: dbFreeze([]),
-            params: dbFreeze([]),
+            setOpChain: null,
             options: undefined,
         });
     }
@@ -1615,10 +1874,10 @@
                 __proto__: null,
                 table: state.table,
                 columns: state.columns,
-                rows: state.rows,
+                colSet: state.colSet,
+                rowChunks: state.rowChunks,
                 onConflict: state.onConflict,
-                returning: state.returning,
-                params: state.params,
+                returningNodes: state.returningNodes,
                 options: state.options,
             };
             const keys = dbKeys(patch);
@@ -1629,37 +1888,94 @@
             return makeInsertBuilder(target, dbFreeze(nextState));
         }
 
+        function insertCellRecipe(val) {
+            if (val === null) {
+                return dbFreeze({ __proto__: null, tag: "null" });
+            }
+            return toValueExprRecipe(val);
+        }
+
         function buildAstAndParams() {
+            const params = [];
+            const chunks = flattenChain(state.rowChunks);
+            let totalRows = 0;
+            for (let c = 0; c < chunks.length; c++) {
+                totalRows += chunks[c].length;
+            }
+            const rows = new Array(totalRows);
+            let rowOutIdx = 0;
+            for (let c = 0; c < chunks.length; c++) {
+                const chunk = chunks[c];
+                for (let r = 0; r < chunk.length; r++) {
+                    const rowRecipes = chunk[r];
+                    const compiledRow = new Array(rowRecipes.length);
+                    for (let k = 0; k < rowRecipes.length; k++) {
+                        compiledRow[k] = compileRecipe(rowRecipes[k], params, 0);
+                    }
+                    rows[rowOutIdx++] = dbFreeze(compiledRow);
+                }
+            }
+
+            let onConflictAst;
+            if (state.onConflict !== null) {
+                const oc = state.onConflict;
+                if (oc.mode === "ignore") {
+                    onConflictAst = dbFreeze({ __proto__: null, mode: "ignore", target: oc.target });
+                } else if (oc.mode === "insertIgnore") {
+                    onConflictAst = dbFreeze({ __proto__: null, mode: "insertIgnore" });
+                } else if (oc.mode === "update") {
+                    const out = {
+                        __proto__: null,
+                        mode: "update",
+                        target: oc.target,
+                        columns: oc.columns,
+                    };
+                    if (oc.setEntries !== undefined) {
+                        const setAst = dbCreate(null);
+                        for (let i = 0; i < oc.setEntries.length; i++) {
+                            const [colName, valRecipe] = oc.setEntries[i];
+                            setAst[colName] = compileRecipe(valRecipe, params, 0);
+                        }
+                        out.set = dbFreeze(setAst);
+                    }
+                    onConflictAst = dbFreeze(out);
+                } else if (oc.mode === "onDuplicateKeyUpdate") {
+                    const out = { __proto__: null, mode: "onDuplicateKeyUpdate" };
+                    if (oc.columns !== undefined) out.columns = oc.columns;
+                    if (oc.setEntries !== undefined) {
+                        const setAst = dbCreate(null);
+                        for (let i = 0; i < oc.setEntries.length; i++) {
+                            const [colName, valRecipe] = oc.setEntries[i];
+                            setAst[colName] = compileRecipe(valRecipe, params, 0);
+                        }
+                        out.set = dbFreeze(setAst);
+                    }
+                    onConflictAst = dbFreeze(out);
+                }
+            }
+
+            const returning = compileReturningAst(state.returningNodes, params);
             const ast = {
                 __proto__: null,
                 kind: "insert",
-                table: tableRefToAst(state.table),
+                table: state.table,
                 columns: state.columns,
-                rows: state.rows,
-                returning: state.returning,
+                rows: dbFreeze(rows),
+                returning,
             };
-            if (state.onConflict !== null) ast.onConflict = state.onConflict;
-            return { __proto__: null, ast: dbFreeze(ast), params: state.params };
-        }
-
-        function insertCellExpr(val, nextParams) {
-            if (val === null) {
-                return dbFreeze({ __proto__: null, kind: "null" });
-            }
-            return toValueExprAst(val, nextParams);
+            if (onConflictAst !== undefined) ast.onConflict = onConflictAst;
+            return { __proto__: null, ast: dbFreeze(ast), params: dbFreeze(params) };
         }
 
         const builder = {
             __proto__: null,
-            __vaelDbKind: "insert_builder",
-            __hasReturning: () => state.returning.length > 0,
-            __toAstParams: buildAstAndParams,
-            __bind: (nextTarget) => makeInsertBuilder(nextTarget, state),
             values(rowOrRows) {
                 if (opIsProxy(rowOrRows)) {
                     throw new DbError("INVALID_PARAM", "insert row must be a plain object or array");
                 }
-                const inputRows = dbIsArray(rowOrRows) ? rowOrRows : [rowOrRows];
+                const inputRows = dbIsArray(rowOrRows)
+                    ? readDenseArray(rowOrRows, "insert rows must be a dense data array")
+                    : [rowOrRows];
                 if (inputRows.length === 0) {
                     throw new DbError(
                         "DATABASE",
@@ -1668,10 +1984,9 @@
                         "InsertArityMismatch",
                     );
                 }
-                const nextParams = cloneArray(state.params);
-                let columns = state.columns.length > 0 ? cloneArray(state.columns) : null;
-                let colSet = columns ? new dbSet(columns) : null;
-                const nextRows = cloneArray(state.rows);
+                let columns = state.columns;
+                let colSet = state.colSet;
+                const chunk = new Array(inputRows.length);
 
                 for (let r = 0; r < inputRows.length; r++) {
                     const rowObj = inputRows[r];
@@ -1695,8 +2010,8 @@
                             "InsertArityMismatch",
                         );
                     }
-                    if (columns === null) {
-                        columns = rowCols;
+                    if (columns.length === 0) {
+                        columns = dbFreeze(rowCols);
                         colSet = new dbSet(columns);
                     } else {
                         if (rowCols.length !== columns.length) {
@@ -1720,15 +2035,15 @@
                     }
                     const compiledRow = new Array(columns.length);
                     for (let c = 0; c < columns.length; c++) {
-                        compiledRow[c] = insertCellExpr(rowMap.get(columns[c]), nextParams);
+                        compiledRow[c] = insertCellRecipe(rowMap.get(columns[c]));
                     }
-                    nextRows.push(dbFreeze(compiledRow));
+                    chunk[r] = dbFreeze(compiledRow);
                 }
 
                 return cloneWith({
-                    columns: dbFreeze(columns),
-                    rows: dbFreeze(nextRows),
-                    params: dbFreeze(nextParams),
+                    columns,
+                    colSet,
+                    rowChunks: pushChain(state.rowChunks, dbFreeze(chunk)),
                 });
             },
             upsert(conflictTarget, updateColumns) {
@@ -1738,16 +2053,16 @@
                 });
             },
             onConflict(conflictTarget, config) {
-                if (!isPlainArray(conflictTarget)) {
-                    throw new DbError("INVALID_PARAM", "conflictTarget must be an array of column names");
-                }
-                const targetCols = [];
-                for (let i = 0; i < conflictTarget.length; i++) {
-                    if (typeof conflictTarget[i] !== "string") {
+                const rawTargets = readDenseArray(
+                    conflictTarget,
+                    "conflictTarget must be an array of column names",
+                );
+                for (let i = 0; i < rawTargets.length; i++) {
+                    if (typeof rawTargets[i] !== "string") {
                         throw new DbError("INVALID_PARAM", "conflictTarget column must be a string");
                     }
-                    targetCols.push(conflictTarget[i]);
                 }
+                const targetCols = dbFreeze(rawTargets);
                 const cfgEntries = readOwnDataEntries(
                     config,
                     "onConflict config must be a plain object",
@@ -1767,50 +2082,41 @@
                         onConflict: dbFreeze({
                             __proto__: null,
                             mode: "ignore",
-                            target: dbFreeze(targetCols),
+                            target: targetCols,
                         }),
                     });
                 }
                 if (action === "update") {
-                    const nextParams = cloneArray(state.params);
-                    const colsOut = [];
+                    let colsOut = dbFreeze([]);
                     if (updateCols !== undefined) {
-                        if (!dbIsArray(updateCols)) {
-                            throw new DbError("INVALID_PARAM", "onConflict columns must be an array");
-                        }
-                        for (let i = 0; i < updateCols.length; i++) {
-                            if (typeof updateCols[i] !== "string") {
+                        const rawCols = readDenseArray(updateCols, "onConflict columns must be an array");
+                        for (let i = 0; i < rawCols.length; i++) {
+                            if (typeof rawCols[i] !== "string") {
                                 throw new DbError("INVALID_PARAM", "onConflict column must be a string");
                             }
-                            colsOut.push(updateCols[i]);
                         }
+                        colsOut = dbFreeze(rawCols);
                     }
                     const oc = {
                         __proto__: null,
                         mode: "update",
-                        target: dbFreeze(targetCols),
-                        columns: dbFreeze(colsOut),
+                        target: targetCols,
+                        columns: colsOut,
                     };
                     if (setObj !== undefined) {
                         const setEntries = readOwnDataEntries(
                             setObj,
                             "onConflict.set must be a plain object",
                         );
-                        const setAst = dbCreate(null);
+                        const saved = [];
                         for (let i = 0; i < setEntries.length; i++) {
                             const [colName, val] = setEntries[i];
                             if (val === undefined) continue;
-                            setAst[colName] =
-                                val === null
-                                    ? dbFreeze({ __proto__: null, kind: "null" })
-                                    : toValueExprAst(val, nextParams);
+                            saved.push([colName, insertCellRecipe(val)]);
                         }
-                        oc.set = dbFreeze(setAst);
+                        oc.setEntries = dbFreeze(saved);
                     }
-                    return cloneWith({
-                        onConflict: dbFreeze(oc),
-                        params: dbFreeze(nextParams),
-                    });
+                    return cloneWith({ onConflict: dbFreeze(oc) });
                 }
                 throw new DbError("INVALID_PARAM", "onConflict action must be ignore or update");
             },
@@ -1820,15 +2126,16 @@
                 });
             },
             onDuplicateKeyUpdate(assignments) {
-                const nextParams = cloneArray(state.params);
                 const oc = { __proto__: null, mode: "onDuplicateKeyUpdate" };
                 if (isPlainArray(assignments)) {
-                    const cols = [];
-                    for (let i = 0; i < assignments.length; i++) {
-                        if (typeof assignments[i] !== "string") {
+                    const cols = readDenseArray(
+                        assignments,
+                        "onDuplicateKeyUpdate column must be a string",
+                    );
+                    for (let i = 0; i < cols.length; i++) {
+                        if (typeof cols[i] !== "string") {
                             throw new DbError("INVALID_PARAM", "onDuplicateKeyUpdate column must be a string");
                         }
-                        cols.push(assignments[i]);
                     }
                     oc.columns = dbFreeze(cols);
                 } else {
@@ -1836,37 +2143,28 @@
                         assignments,
                         "onDuplicateKeyUpdate assignments must be a plain object or column array",
                     );
-                    const setAst = dbCreate(null);
+                    const saved = [];
                     for (let i = 0; i < entries.length; i++) {
                         const [colName, val] = entries[i];
                         if (val === undefined) continue;
-                        setAst[colName] =
-                            val === null
-                                ? dbFreeze({ __proto__: null, kind: "null" })
-                                : toValueExprAst(val, nextParams);
+                        saved.push([colName, insertCellRecipe(val)]);
                     }
-                    oc.set = dbFreeze(setAst);
+                    oc.setEntries = dbFreeze(saved);
                 }
-                return cloneWith({
-                    onConflict: dbFreeze(oc),
-                    params: dbFreeze(nextParams),
-                });
+                return cloneWith({ onConflict: dbFreeze(oc) });
             },
             returning(...args) {
-                const nextParams = cloneArray(state.params);
-                const items = parseReturningItems(args, nextParams);
                 return cloneWith({
-                    returning: dbFreeze(items),
-                    params: dbFreeze(nextParams),
+                    returningNodes: dbFreeze(parseReturningNodes(args)),
                 });
             },
             returningAll() {
                 return cloneWith({
-                    returning: dbFreeze([dbFreeze({ __proto__: null, kind: "star" })]),
+                    returningNodes: dbFreeze([dbFreeze({ __proto__: null, kind: "star" })]),
                 });
             },
             options(opts) {
-                return cloneWith({ options: normalizeOptions(opts) });
+                return cloneWith({ options: mergeOptions(state.options, opts) });
             },
             toSql(dialect) {
                 const d = resolveDialectForToSql(target, dialect);
@@ -1894,7 +2192,18 @@
                 return unwrap(await opQueryStrictOne(t.id, t.isTx, ast, params, state.options)).value;
             },
         };
-        return dbFreeze(builder);
+        const frozenBuilder = dbFreeze(builder);
+        return setBrand(
+            frozenBuilder,
+            dbFreeze({
+                __proto__: null,
+                kind: "insert_builder",
+                hasReturning: () => state.returningNodes.length > 0,
+                toAstParams: buildAstAndParams,
+                bind: (nextTarget) => makeInsertBuilder(nextTarget, state),
+                getOptions: () => state.options,
+            }),
+        );
     }
 
     function initialInsertState(tbl) {
@@ -1902,10 +2211,10 @@
             __proto__: null,
             table: normalizeTableRef(tbl),
             columns: dbFreeze([]),
-            rows: dbFreeze([]),
+            colSet: null,
+            rowChunks: null,
             onConflict: null,
-            returning: dbFreeze([]),
-            params: dbFreeze([]),
+            returningNodes: dbFreeze([]),
             options: undefined,
         });
     }
@@ -1915,11 +2224,10 @@
             const nextState = {
                 __proto__: null,
                 table: state.table,
-                assignments: state.assignments,
-                where: state.where,
+                assignChain: state.assignChain,
+                whereChain: state.whereChain,
                 unfiltered: state.unfiltered,
-                returning: state.returning,
-                params: state.params,
+                returningNodes: state.returningNodes,
                 options: state.options,
             };
             const keys = dbKeys(patch);
@@ -1931,55 +2239,64 @@
         }
 
         function buildAstAndParams() {
+            const params = [];
+            const assignNodes = flattenChain(state.assignChain);
+            const assignments = new Array(assignNodes.length);
+            for (let i = 0; i < assignNodes.length; i++) {
+                const a = assignNodes[i];
+                assignments[i] = dbFreeze({
+                    __proto__: null,
+                    column: a.column,
+                    value: compileRecipe(a.valueRecipe, params, 0),
+                });
+            }
+            const whereAst = buildWhereAst(state.whereChain, params);
+            const returning = compileReturningAst(state.returningNodes, params);
             const ast = {
                 __proto__: null,
                 kind: "update",
-                table: tableRefToAst(state.table),
-                assignments: state.assignments,
+                table: state.table,
+                assignments: dbFreeze(assignments),
                 unfiltered: state.unfiltered,
-                returning: state.returning,
+                returning,
             };
-            if (state.where !== null) ast.where = state.where;
-            return { __proto__: null, ast: dbFreeze(ast), params: state.params };
+            if (whereAst !== null) ast.where = whereAst;
+            return { __proto__: null, ast: dbFreeze(ast), params: dbFreeze(params) };
         }
 
         function addWhere(mode, args) {
-            const nextParams = cloneArray(state.params);
-            const pred = resolvePredicateExpr(args, nextParams);
+            const pred = resolvePredicateRecipe(args);
+            if (pred === null) return builder;
             return cloneWith({
-                where: combineWhere(state.where, pred, mode, nextParams),
-                params: dbFreeze(nextParams),
+                whereChain: pushChain(state.whereChain, dbFreeze({ __proto__: null, mode, pred })),
             });
         }
 
         function addSimpleWhere(expr) {
-            const nextParams = cloneArray(state.params);
-            const pred = appendSubParams(nextParams, expr.params, expr.ast);
+            const pred = getBrand(expr).recipe;
             return cloneWith({
-                where: combineWhere(state.where, pred, "and", nextParams),
-                params: dbFreeze(nextParams),
+                whereChain: pushChain(
+                    state.whereChain,
+                    dbFreeze({ __proto__: null, mode: "and", pred }),
+                ),
             });
         }
 
         const builder = {
             __proto__: null,
-            __vaelDbKind: "update_builder",
-            __hasReturning: () => state.returning.length > 0,
-            __toAstParams: buildAstAndParams,
-            __bind: (nextTarget) => makeUpdateBuilder(nextTarget, state),
             set(colOrObj, maybeVal) {
-                const nextParams = cloneArray(state.params);
-                const nextAssignments = cloneArray(state.assignments);
+                let chain = state.assignChain;
                 if (typeof colOrObj === "string") {
                     if (maybeVal === undefined) {
                         return builder;
                     }
-                    const valueAst =
+                    const valueRecipe =
                         maybeVal === null
-                            ? dbFreeze({ __proto__: null, kind: "null" })
-                            : toValueExprAst(maybeVal, nextParams);
-                    nextAssignments.push(
-                        dbFreeze({ __proto__: null, column: colOrObj, value: valueAst }),
+                            ? dbFreeze({ __proto__: null, tag: "null" })
+                            : toValueExprRecipe(maybeVal);
+                    chain = pushChain(
+                        chain,
+                        dbFreeze({ __proto__: null, column: colOrObj, valueRecipe }),
                     );
                 } else {
                     const entries = readOwnDataEntries(
@@ -1989,19 +2306,17 @@
                     for (let i = 0; i < entries.length; i++) {
                         const [colName, val] = entries[i];
                         if (val === undefined) continue;
-                        const valueAst =
+                        const valueRecipe =
                             val === null
-                                ? dbFreeze({ __proto__: null, kind: "null" })
-                                : toValueExprAst(val, nextParams);
-                        nextAssignments.push(
-                            dbFreeze({ __proto__: null, column: colName, value: valueAst }),
+                                ? dbFreeze({ __proto__: null, tag: "null" })
+                                : toValueExprRecipe(val);
+                        chain = pushChain(
+                            chain,
+                            dbFreeze({ __proto__: null, column: colName, valueRecipe }),
                         );
                     }
                 }
-                return cloneWith({
-                    assignments: dbFreeze(nextAssignments),
-                    params: dbFreeze(nextParams),
-                });
+                return cloneWith({ assignChain: chain });
             },
             where(...args) {
                 return addWhere("and", args);
@@ -2040,20 +2355,17 @@
                 return cloneWith({ unfiltered: true });
             },
             returning(...args) {
-                const nextParams = cloneArray(state.params);
-                const items = parseReturningItems(args, nextParams);
                 return cloneWith({
-                    returning: dbFreeze(items),
-                    params: dbFreeze(nextParams),
+                    returningNodes: dbFreeze(parseReturningNodes(args)),
                 });
             },
             returningAll() {
                 return cloneWith({
-                    returning: dbFreeze([dbFreeze({ __proto__: null, kind: "star" })]),
+                    returningNodes: dbFreeze([dbFreeze({ __proto__: null, kind: "star" })]),
                 });
             },
             options(opts) {
-                return cloneWith({ options: normalizeOptions(opts) });
+                return cloneWith({ options: mergeOptions(state.options, opts) });
             },
             toSql(dialect) {
                 const d = resolveDialectForToSql(target, dialect);
@@ -2081,18 +2393,28 @@
                 return unwrap(await opQueryStrictOne(t.id, t.isTx, ast, params, state.options)).value;
             },
         };
-        return dbFreeze(builder);
+        const frozenBuilder = dbFreeze(builder);
+        return setBrand(
+            frozenBuilder,
+            dbFreeze({
+                __proto__: null,
+                kind: "update_builder",
+                hasReturning: () => state.returningNodes.length > 0,
+                toAstParams: buildAstAndParams,
+                bind: (nextTarget) => makeUpdateBuilder(nextTarget, state),
+                getOptions: () => state.options,
+            }),
+        );
     }
 
     function initialUpdateState(tbl) {
         return dbFreeze({
             __proto__: null,
             table: normalizeTableRef(tbl),
-            assignments: dbFreeze([]),
-            where: null,
+            assignChain: null,
+            whereChain: null,
             unfiltered: false,
-            returning: dbFreeze([]),
-            params: dbFreeze([]),
+            returningNodes: dbFreeze([]),
             options: undefined,
         });
     }
@@ -2102,10 +2424,9 @@
             const nextState = {
                 __proto__: null,
                 table: state.table,
-                where: state.where,
+                whereChain: state.whereChain,
                 unfiltered: state.unfiltered,
-                returning: state.returning,
-                params: state.params,
+                returningNodes: state.returningNodes,
                 options: state.options,
             };
             const keys = dbKeys(patch);
@@ -2117,41 +2438,40 @@
         }
 
         function buildAstAndParams() {
+            const params = [];
+            const whereAst = buildWhereAst(state.whereChain, params);
+            const returning = compileReturningAst(state.returningNodes, params);
             const ast = {
                 __proto__: null,
                 kind: "delete",
-                table: tableRefToAst(state.table),
+                table: state.table,
                 unfiltered: state.unfiltered,
-                returning: state.returning,
+                returning,
             };
-            if (state.where !== null) ast.where = state.where;
-            return { __proto__: null, ast: dbFreeze(ast), params: state.params };
+            if (whereAst !== null) ast.where = whereAst;
+            return { __proto__: null, ast: dbFreeze(ast), params: dbFreeze(params) };
         }
 
         function addWhere(mode, args) {
-            const nextParams = cloneArray(state.params);
-            const pred = resolvePredicateExpr(args, nextParams);
+            const pred = resolvePredicateRecipe(args);
+            if (pred === null) return builder;
             return cloneWith({
-                where: combineWhere(state.where, pred, mode, nextParams),
-                params: dbFreeze(nextParams),
+                whereChain: pushChain(state.whereChain, dbFreeze({ __proto__: null, mode, pred })),
             });
         }
 
         function addSimpleWhere(expr) {
-            const nextParams = cloneArray(state.params);
-            const pred = appendSubParams(nextParams, expr.params, expr.ast);
+            const pred = getBrand(expr).recipe;
             return cloneWith({
-                where: combineWhere(state.where, pred, "and", nextParams),
-                params: dbFreeze(nextParams),
+                whereChain: pushChain(
+                    state.whereChain,
+                    dbFreeze({ __proto__: null, mode: "and", pred }),
+                ),
             });
         }
 
         const builder = {
             __proto__: null,
-            __vaelDbKind: "delete_builder",
-            __hasReturning: () => state.returning.length > 0,
-            __toAstParams: buildAstAndParams,
-            __bind: (nextTarget) => makeDeleteBuilder(nextTarget, state),
             where(...args) {
                 return addWhere("and", args);
             },
@@ -2189,20 +2509,17 @@
                 return cloneWith({ unfiltered: true });
             },
             returning(...args) {
-                const nextParams = cloneArray(state.params);
-                const items = parseReturningItems(args, nextParams);
                 return cloneWith({
-                    returning: dbFreeze(items),
-                    params: dbFreeze(nextParams),
+                    returningNodes: dbFreeze(parseReturningNodes(args)),
                 });
             },
             returningAll() {
                 return cloneWith({
-                    returning: dbFreeze([dbFreeze({ __proto__: null, kind: "star" })]),
+                    returningNodes: dbFreeze([dbFreeze({ __proto__: null, kind: "star" })]),
                 });
             },
             options(opts) {
-                return cloneWith({ options: normalizeOptions(opts) });
+                return cloneWith({ options: mergeOptions(state.options, opts) });
             },
             toSql(dialect) {
                 const d = resolveDialectForToSql(target, dialect);
@@ -2230,47 +2547,69 @@
                 return unwrap(await opQueryStrictOne(t.id, t.isTx, ast, params, state.options)).value;
             },
         };
-        return dbFreeze(builder);
+        const frozenBuilder = dbFreeze(builder);
+        return setBrand(
+            frozenBuilder,
+            dbFreeze({
+                __proto__: null,
+                kind: "delete_builder",
+                hasReturning: () => state.returningNodes.length > 0,
+                toAstParams: buildAstAndParams,
+                bind: (nextTarget) => makeDeleteBuilder(nextTarget, state),
+                getOptions: () => state.options,
+            }),
+        );
     }
 
     function initialDeleteState(tbl) {
         return dbFreeze({
             __proto__: null,
             table: normalizeTableRef(tbl),
-            where: null,
+            whereChain: null,
             unfiltered: false,
-            returning: dbFreeze([]),
-            params: dbFreeze([]),
+            returningNodes: dbFreeze([]),
             options: undefined,
         });
     }
 
-    function makeBoundSqlRunner(target, frag, opts) {
-        const ast = dbFreeze({ __proto__: null, kind: "sql_fragment", segments: frag.segments });
+    function makeBoundSqlRunner(target, fragBrand, opts) {
+        function compiledAstAndParams() {
+            const compiled = compileFragment(fragBrand);
+            return {
+                __proto__: null,
+                ast: dbFreeze({ __proto__: null, kind: "sql_fragment", segments: compiled.segments }),
+                params: compiled.params,
+            };
+        }
         const runner = {
             __proto__: null,
             options(nextOpts) {
-                return makeBoundSqlRunner(target, frag, normalizeOptions(nextOpts));
+                return makeBoundSqlRunner(target, fragBrand, mergeOptions(opts, nextOpts));
             },
             toSql(dialect) {
                 const d = resolveDialectForToSql(target, dialect);
-                return unwrap(opQueryToSql(d, ast, frag.params)).value;
+                const { ast, params } = compiledAstAndParams();
+                return unwrap(opQueryToSql(d, ast, params)).value;
             },
             async execute() {
                 target.ensureOpen();
-                return unwrap(await opQueryExecute(target.id, target.isTx, ast, frag.params, opts)).value;
+                const { ast, params } = compiledAstAndParams();
+                return unwrap(await opQueryExecute(target.id, target.isTx, ast, params, opts)).value;
             },
             async all() {
                 target.ensureOpen();
-                return unwrap(await opQueryAll(target.id, target.isTx, ast, frag.params, opts)).value;
+                const { ast, params } = compiledAstAndParams();
+                return unwrap(await opQueryAll(target.id, target.isTx, ast, params, opts)).value;
             },
             async first() {
                 target.ensureOpen();
-                return unwrap(await opQueryFirst(target.id, target.isTx, ast, frag.params, opts)).value;
+                const { ast, params } = compiledAstAndParams();
+                return unwrap(await opQueryFirst(target.id, target.isTx, ast, params, opts)).value;
             },
             async one() {
                 target.ensureOpen();
-                return unwrap(await opQueryStrictOne(target.id, target.isTx, ast, frag.params, opts)).value;
+                const { ast, params } = compiledAstAndParams();
+                return unwrap(await opQueryStrictOne(target.id, target.isTx, ast, params, opts)).value;
             },
         };
         return dbFreeze(runner);
@@ -2306,11 +2645,11 @@
     }
 
     function addHandleBuilderMethods(handleObj, target, rawExecOp, rawQueryOp, rawQueryOneOp) {
-        function executeBoundBuilder(kind, q, opts) {
-            const bound = q.__bind(target);
+        function executeBoundBuilder(brand, opts) {
+            const bound = brand.bind(target);
             const eff = opts !== undefined ? bound.options(opts) : bound;
-            if (kind === "select_builder") return eff.all();
-            if (q.__hasReturning()) return eff.all();
+            if (brand.kind === "select_builder") return eff.all();
+            if (brand.hasReturning()) return eff.all();
             return eff.execute();
         }
 
@@ -2324,46 +2663,50 @@
         handleObj.sql = (strings, ...values) => {
             target.ensureOpen();
             const frag = sql(strings, ...values);
-            return makeBoundSqlRunner(target, frag, undefined);
+            return makeBoundSqlRunner(target, getBrand(frag), undefined);
         };
 
         handleObj.run = async (queryOrFrag, opts) => {
             target.ensureOpen();
-            const kind = getKind(queryOrFrag);
-            if (
-                kind === "select_builder" ||
-                kind === "insert_builder" ||
-                kind === "update_builder" ||
-                kind === "delete_builder"
-            ) {
-                return executeBoundBuilder(kind, queryOrFrag, opts);
-            }
-            if (kind === "sql_fragment") {
-                return makeBoundSqlRunner(target, queryOrFrag, normalizeOptions(opts)).all();
+            const brand = getBrand(queryOrFrag);
+            if (brand !== undefined) {
+                if (
+                    brand.kind === "select_builder" ||
+                    brand.kind === "insert_builder" ||
+                    brand.kind === "update_builder" ||
+                    brand.kind === "delete_builder"
+                ) {
+                    return executeBoundBuilder(brand, opts);
+                }
+                if (brand.kind === "sql_fragment") {
+                    return makeBoundSqlRunner(target, brand, normalizeOptions(opts)).all();
+                }
             }
             throw new DbError("INVALID_PARAM", "run() requires a query builder or sql fragment");
         };
 
         handleObj.execute = async (sqlOrQuery, paramsOrOpts, maybeOpts) => {
             target.ensureOpen();
-            const kind = getKind(sqlOrQuery);
-            if (kind === "sql_fragment") {
-                return makeBoundSqlRunner(
-                    target,
-                    sqlOrQuery,
-                    normalizeOptions(paramsOrOpts),
-                ).execute();
-            }
-            if (
-                kind === "insert_builder" ||
-                kind === "update_builder" ||
-                kind === "delete_builder"
-            ) {
-                const bound = sqlOrQuery.__bind(target);
-                return (paramsOrOpts !== undefined ? bound.options(paramsOrOpts) : bound).execute();
-            }
-            if (kind === "select_builder") {
-                throw new DbError("INVALID_PARAM", "execute() cannot be called on a SelectBuilder");
+            const brand = getBrand(sqlOrQuery);
+            if (brand !== undefined) {
+                if (brand.kind === "sql_fragment") {
+                    return makeBoundSqlRunner(
+                        target,
+                        brand,
+                        normalizeOptions(paramsOrOpts),
+                    ).execute();
+                }
+                if (
+                    brand.kind === "insert_builder" ||
+                    brand.kind === "update_builder" ||
+                    brand.kind === "delete_builder"
+                ) {
+                    const bound = brand.bind(target);
+                    return (paramsOrOpts !== undefined ? bound.options(paramsOrOpts) : bound).execute();
+                }
+                if (brand.kind === "select_builder") {
+                    throw new DbError("INVALID_PARAM", "execute() cannot be called on a SelectBuilder");
+                }
             }
             if (typeof sqlOrQuery !== "string") {
                 throw new dbTypeError("sql must be a string, sql fragment, or mutation builder");
@@ -2375,22 +2718,24 @@
 
         handleObj.query = async (sqlOrQuery, paramsOrOpts, maybeOpts) => {
             target.ensureOpen();
-            const kind = getKind(sqlOrQuery);
-            if (kind === "sql_fragment") {
-                return makeBoundSqlRunner(
-                    target,
-                    sqlOrQuery,
-                    normalizeOptions(paramsOrOpts),
-                ).all();
-            }
-            if (
-                kind === "select_builder" ||
-                kind === "insert_builder" ||
-                kind === "update_builder" ||
-                kind === "delete_builder"
-            ) {
-                const bound = sqlOrQuery.__bind(target);
-                return (paramsOrOpts !== undefined ? bound.options(paramsOrOpts) : bound).all();
+            const brand = getBrand(sqlOrQuery);
+            if (brand !== undefined) {
+                if (brand.kind === "sql_fragment") {
+                    return makeBoundSqlRunner(
+                        target,
+                        brand,
+                        normalizeOptions(paramsOrOpts),
+                    ).all();
+                }
+                if (
+                    brand.kind === "select_builder" ||
+                    brand.kind === "insert_builder" ||
+                    brand.kind === "update_builder" ||
+                    brand.kind === "delete_builder"
+                ) {
+                    const bound = brand.bind(target);
+                    return (paramsOrOpts !== undefined ? bound.options(paramsOrOpts) : bound).all();
+                }
             }
             if (typeof sqlOrQuery !== "string") {
                 throw new dbTypeError("sql must be a string, sql fragment, or query builder");
@@ -2402,42 +2747,43 @@
 
         handleObj.queryOne = async (sqlOrQuery, paramsOrOpts, maybeOpts) => {
             target.ensureOpen();
-            const kind = getKind(sqlOrQuery);
-            if (kind === "sql_fragment") {
-                const ast = dbFreeze({
-                    __proto__: null,
-                    kind: "sql_fragment",
-                    segments: sqlOrQuery.segments,
-                });
-                return unwrap(
-                    await opQueryOneCardinality(
-                        target.id,
-                        target.isTx,
-                        ast,
-                        sqlOrQuery.params,
-                        normalizeOptions(paramsOrOpts),
-                    ),
-                ).value;
-            }
-            if (
-                kind === "select_builder" ||
-                kind === "insert_builder" ||
-                kind === "update_builder" ||
-                kind === "delete_builder"
-            ) {
-                const sub =
-                    kind === "select_builder"
-                        ? sqlOrQuery.__toSubquery()
-                        : sqlOrQuery.__toAstParams();
-                return unwrap(
-                    await opQueryOneCardinality(
-                        target.id,
-                        target.isTx,
-                        sub.ast,
-                        sub.params,
-                        normalizeOptions(paramsOrOpts),
-                    ),
-                ).value;
+            const brand = getBrand(sqlOrQuery);
+            if (brand !== undefined) {
+                if (brand.kind === "sql_fragment") {
+                    const compiled = compileFragment(brand);
+                    const ast = dbFreeze({
+                        __proto__: null,
+                        kind: "sql_fragment",
+                        segments: compiled.segments,
+                    });
+                    return unwrap(
+                        await opQueryOneCardinality(
+                            target.id,
+                            target.isTx,
+                            ast,
+                            compiled.params,
+                            normalizeOptions(paramsOrOpts),
+                        ),
+                    ).value;
+                }
+                if (
+                    brand.kind === "select_builder" ||
+                    brand.kind === "insert_builder" ||
+                    brand.kind === "update_builder" ||
+                    brand.kind === "delete_builder"
+                ) {
+                    const sub = brand.toAstParams();
+                    const effOpts = mergeOptions(brand.getOptions(), paramsOrOpts);
+                    return unwrap(
+                        await opQueryOneCardinality(
+                            target.id,
+                            target.isTx,
+                            sub.ast,
+                            sub.params,
+                            effOpts,
+                        ),
+                    ).value;
+                }
             }
             if (typeof sqlOrQuery !== "string") {
                 throw new dbTypeError("sql must be a string, sql fragment, or query builder");
@@ -2448,10 +2794,18 @@
         };
     }
 
-    function makeTxDatabase(txId, isClosed, dialect) {
+    function makeTxDatabase(txId, isClosed, dialect, txState) {
+        let activeSavepoint = false;
+
         function ensureOpen() {
             if (isClosed()) {
                 throw new DbError("CLOSED", "database transaction is closed");
+            }
+            if (txState.poisoned) {
+                throw new DbError(
+                    "SQL",
+                    "transaction is poisoned after a failed savepoint operation",
+                );
             }
         }
 
@@ -2476,25 +2830,42 @@
             if (typeof fn !== "function") {
                 throw new dbTypeError("savepoint callback must be a function");
             }
-            unwrap(await opTxSavepoint(txId, "enter", name));
+            if (activeSavepoint) {
+                throw new DbError(
+                    "SQL",
+                    "concurrent savepoints on the same transaction handle are not supported",
+                );
+            }
+            activeSavepoint = true;
             let spClosed = false;
-            const sp = makeTxDatabase(txId, () => spClosed || isClosed(), dialect);
-            let result;
             try {
-                result = await fn(sp);
-            } catch (error) {
+                unwrap(await opTxSavepoint(txId, "enter", name));
+                const sp = makeTxDatabase(txId, () => spClosed || isClosed(), dialect, txState);
+                let result;
+                try {
+                    result = await fn(sp);
+                } catch (error) {
+                    spClosed = true;
+                    try {
+                        unwrap(await opTxSavepoint(txId, "rollback", name));
+                        unwrap(await opTxSavepoint(txId, "release", name));
+                    } catch {
+                        txState.poisoned = true;
+                    }
+                    throw error;
+                }
                 spClosed = true;
                 try {
-                    await opTxSavepoint(txId, "rollback", name);
-                    await opTxSavepoint(txId, "release", name);
-                } catch {
-                    // Preserve original callback error.
+                    unwrap(await opTxSavepoint(txId, "release", name));
+                } catch (releaseErr) {
+                    txState.poisoned = true;
+                    throw releaseErr;
                 }
-                throw error;
+                return result;
+            } finally {
+                spClosed = true;
+                activeSavepoint = false;
             }
-            spClosed = true;
-            unwrap(await opTxSavepoint(txId, "release", name));
-            return result;
         }
 
         async function transaction() {
@@ -2508,16 +2879,18 @@
         }
 
         const handle = {
+            __proto__: null,
             savepoint,
             transaction,
             close,
         };
         addHandleBuilderMethods(handle, target, opTxExecute, opTxQuery, opTxQueryOne);
-        return attachAsyncDispose(handle, close);
+        return attachAsyncDispose(handle, async () => {});
     }
 
     function makeDatabase(id, dialect) {
         let closed = false;
+        let closePromise = null;
 
         function ensureOpen() {
             if (closed) {
@@ -2542,7 +2915,8 @@
             const txId = beginOutcome.id;
             const txDialect = beginOutcome.dialect || dialect;
             let txClosed = false;
-            const tx = makeTxDatabase(txId, () => txClosed, txDialect);
+            const txState = { __proto__: null, poisoned: false };
+            const tx = makeTxDatabase(txId, () => txClosed, txDialect, txState);
             let result;
             try {
                 result = await fn(tx);
@@ -2556,17 +2930,32 @@
                 throw error;
             }
             txClosed = true;
+            if (txState.poisoned) {
+                try {
+                    await opTxRollback(txId);
+                } catch {
+                    // Preserve poisoned error.
+                }
+                throw new DbError(
+                    "SQL",
+                    "transaction is poisoned after a failed savepoint operation",
+                );
+            }
             unwrap(await opTxCommit(txId));
             return result;
         }
 
         async function close() {
-            if (closed) return;
+            if (closePromise !== null) return closePromise;
             closed = true;
-            unwrap(opClose(id));
+            closePromise = (async () => {
+                unwrap(await opClose(id));
+            })();
+            return closePromise;
         }
 
         const handle = {
+            __proto__: null,
             transaction,
             close,
         };
@@ -2579,22 +2968,7 @@
     }
 
     async function open(config) {
-        let configJson;
-        if (typeof config === "string") {
-            configJson = config;
-        } else if (config !== null && typeof config === "object" && !opIsProxy(config) && !dbIsArray(config)) {
-            try {
-                configJson = dbJsonStringify(config);
-            } catch {
-                throw new DbError("CONFIG", "configuration could not be serialized to JSON");
-            }
-            if (typeof configJson !== "string") {
-                throw new DbError("CONFIG", "configuration must be a JSON object or string");
-            }
-        } else {
-            throw new DbError("CONFIG", "configuration must be a JSON object or string");
-        }
-        const outcome = unwrap(await opOpen(configJson));
+        const outcome = unwrap(await opOpen(config));
         return makeDatabase(outcome.id, outcome.dialect);
     }
 

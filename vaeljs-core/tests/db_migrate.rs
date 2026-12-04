@@ -558,3 +558,250 @@ try {{
     );
     run_js(&script);
 }
+
+#[test]
+fn migration_io_does_not_block_event_loop() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mig_dir = dir.path().join("many_migrations");
+    fs::create_dir_all(&mig_dir).expect("create mig dir");
+    for i in 1..=80 {
+        let up_path = mig_dir.join(format!("{i:04}_step_{i}.up.sql"));
+        let down_path = mig_dir.join(format!("{i:04}_step_{i}.down.sql"));
+        fs::write(
+            &up_path,
+            format!("CREATE TABLE t_{i} (id INTEGER PRIMARY KEY);"),
+        )
+        .expect("write up");
+        fs::write(&down_path, format!("DROP TABLE t_{i};")).expect("write down");
+    }
+    let mig_lit = json_str(&mig_dir);
+    let db_lit = json_str(&dir.path().join("nonblocking.sqlite"));
+
+    let script = format!(
+        r#"
+import {{ clearInterval, setInterval, setTimeout }} from "node:timers";
+import {{ openSqlite }} from "vael:db";
+import {{ loadMigrations, plan, status, up, verify }} from "vael:db/migrate";
+
+const db = await openSqlite({db_lit});
+let ticks = 0;
+const timer = setInterval(() => {{
+    ticks += 1;
+}}, 1);
+
+try {{
+    // Yield once so timer scheduling is active, then run migration I/O ops concurrently with timer
+    await new Promise((r) => setTimeout(r, 5));
+    const before = ticks;
+    const loaded = await loadMigrations({mig_lit});
+    if (loaded.length !== 80) throw new Error(`expected 80 migrations, got ${{loaded.length}}`);
+
+    const st0 = await status(db, {mig_lit});
+    if (st0.pending.length !== 80) throw new Error(`expected 80 pending, got ${{st0.pending.length}}`);
+
+    const p = await plan(db, {mig_lit});
+    if (p.steps.length !== 80) throw new Error(`expected 80 plan steps, got ${{p.steps.length}}`);
+
+    const upRes = await up(db, {mig_lit});
+    if (upRes.applied.length !== 80) throw new Error(`expected 80 applied, got ${{upRes.applied.length}}`);
+
+    const ver = await verify({mig_lit}, db);
+    if (!ver.valid || ver.localCount !== 80 || ver.appliedCount !== 80) throw new Error(`verify failed: ${{JSON.stringify(ver)}}`);
+
+    const after = ticks;
+    if (after <= before) {{
+        throw new Error(`event loop timer stalled during migration ops (before=${{before}}, after=${{after}})`);
+    }}
+}} finally {{
+    clearInterval(timer);
+    await db.close();
+}}
+"#
+    );
+    run_js(&script);
+}
+
+#[test]
+fn rejects_oversized_loaded_migrations() {
+    run_js(
+        r#"
+import { DbError, openSqlite } from "vael:db";
+import { plan, status } from "vael:db/migrate";
+
+const db = await openSqlite(":memory:");
+try {
+    // 1. Single migration exceeding 4 MiB per-migration cap
+    const overSingleSql = "SELECT 1;\n" + " ".repeat(4 * 1024 * 1024 + 10);
+    const overSingle = [{
+        version: 1,
+        name: "too_big",
+        upSql: overSingleSql,
+        downSql: null,
+        checksum: "a".repeat(64),
+        hasDown: false,
+        baseline: true,
+    }];
+    let singleErr = null;
+    try {
+        await status(db, overSingle);
+    } catch (e) {
+        singleErr = e;
+    }
+    if (!(singleErr instanceof DbError) || singleErr.code !== "MIGRATION_INVALID") {
+        throw new Error(`expected MIGRATION_INVALID for >4MiB migration, got ${singleErr?.code}: ${singleErr?.message}`);
+    }
+
+    // 2. Aggregate loaded migrations exceeding 32 MiB total cap (9 x ~3.9 MiB)
+    const bigChunk = "SELECT 1;\n" + " ".repeat(3_900_000);
+    const manyBig = [];
+    for (let i = 1; i <= 9; i++) {
+        manyBig.push({
+            version: i,
+            name: `chunk_${i}`,
+            upSql: bigChunk,
+            downSql: null,
+            checksum: String(i).repeat(64).slice(0, 64),
+            hasDown: false,
+            baseline: false,
+        });
+    }
+    let aggErr = null;
+    try {
+        await plan(db, manyBig);
+    } catch (e) {
+        aggErr = e;
+    }
+    if (!(aggErr instanceof DbError) || aggErr.code !== "MIGRATION_INVALID") {
+        throw new Error(`expected MIGRATION_INVALID for >32MiB aggregate, got ${aggErr?.code}: ${aggErr?.message}`);
+    }
+} finally {
+    await db.close();
+}
+"#,
+    );
+}
+
+#[test]
+fn flatten_baseline_version_full_workflow() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let legacy_dir = dir.path().join("legacy");
+    let new_dir = dir.path().join("flattened");
+    fs::create_dir_all(&legacy_dir).expect("legacy dir");
+    fs::create_dir_all(&new_dir).expect("new dir");
+
+    fs::write(
+        legacy_dir.join("0001_users.up.sql"),
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL);",
+    )
+    .expect("v1 up");
+    fs::write(legacy_dir.join("0001_users.down.sql"), "DROP TABLE users;").expect("v1 down");
+    fs::write(
+        legacy_dir.join("0002_users_role.up.sql"),
+        "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user';",
+    )
+    .expect("v2 up");
+    fs::write(legacy_dir.join("0002_users_role.down.sql"), "SELECT 1;").expect("v2 down");
+
+    let baseline_file = new_dir.join("0003_baseline.sql");
+    fs::write(
+        &baseline_file,
+        "-- migrate:up\nCREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user');\n",
+    )
+    .expect("baseline sql");
+    fs::write(
+        new_dir.join("0004_notes.up.sql"),
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, body TEXT NOT NULL);",
+    )
+    .expect("v4 up");
+    fs::write(new_dir.join("0004_notes.down.sql"), "DROP TABLE notes;").expect("v4 down");
+
+    let legacy_lit = json_str(&legacy_dir);
+    let new_lit = json_str(&new_dir);
+    let base_lit = json_str(&baseline_file);
+    let db_lit = json_str(&dir.path().join("app.sqlite"));
+    let fresh_lit = json_str(&dir.path().join("fresh.sqlite"));
+
+    let script = format!(
+        r#"
+import {{ DbError, openSqlite }} from "vael:db";
+import {{ down, flatten, loadMigrations, plan, status, up, verify }} from "vael:db/migrate";
+
+const loaded = await loadMigrations({new_lit}, {{ baselineVersion: 3 }});
+if (loaded.length !== 2 || loaded[0].version !== 3 || !loaded[0].baseline || loaded[1].version !== 4) {{
+    throw new Error(`unexpected loaded baseline migrations: ${{JSON.stringify(loaded)}}`);
+}}
+
+const db = await openSqlite({db_lit});
+try {{
+    // Apply legacy history v1 + v2 and seed a row
+    await up(db, {legacy_lit});
+    await db.insertInto("users").values({{ id: 1, email: "alice@example.com" }}).execute();
+
+    // Flatten legacy v1+v2 into 0003_baseline.sql
+    await flatten(db, {{ legacy: {legacy_lit}, baseline: {base_lit} }});
+
+    const st = await status(db, {new_lit}, {{ baselineVersion: 3 }});
+    if (st.applied.length !== 1 || st.applied[0].version !== 3 || st.pending.length !== 1 || st.pending[0].version !== 4) {{
+        throw new Error(`post-flatten status mismatch: ${{JSON.stringify(st)}}`);
+    }}
+
+    const verBefore = await verify({new_lit}, db, {{ baselineVersion: 3 }});
+    if (!verBefore.valid) throw new Error(`post-flatten verifyBefore failed: ${{JSON.stringify(verBefore)}}`);
+
+    const p = await plan(db, {new_lit}, {{ baselineVersion: 3 }});
+    if (p.steps.length !== 1 || p.steps[0].version !== 4) {{
+        throw new Error(`post-flatten plan mismatch: ${{JSON.stringify(p)}}`);
+    }}
+
+    // Apply v4 on top of flattened baseline
+    const upRes = await up(db, {new_lit}, {{ baselineVersion: 3 }});
+    if (upRes.applied.length !== 1 || upRes.applied[0].version !== 4) {{
+        throw new Error(`post-flatten up mismatch: ${{JSON.stringify(upRes)}}`);
+    }}
+    await db.insertInto("notes").values({{ id: 1, user_id: 1, body: "hello" }}).execute();
+
+    const verAfter = await verify({new_lit}, db, {{ baselineVersion: 3 }});
+    if (!verAfter.valid || verAfter.appliedCount !== 2) {{
+        throw new Error(`post-flatten verifyAfter failed: ${{JSON.stringify(verAfter)}}`);
+    }}
+
+    // Revert v4 succeeds cleanly
+    const downRes = await down(db, {new_lit}, {{ step: 1, baselineVersion: 3 }});
+    if (downRes.applied.length !== 1 || downRes.applied[0].version !== 4) {{
+        throw new Error(`down v4 failed: ${{JSON.stringify(downRes)}}`);
+    }}
+
+    // Attempting to revert baseline v3 must fail cleanly and leave alice intact
+    let downBaseErr = null;
+    try {{
+        await down(db, {new_lit}, {{ step: 1, baselineVersion: 3 }});
+    }} catch (e) {{
+        downBaseErr = e;
+    }}
+    if (!(downBaseErr instanceof DbError) || downBaseErr.code !== "MIGRATION_BASELINE") {{
+        throw new Error(`expected MIGRATION_BASELINE reverting baseline, got ${{downBaseErr?.code}}: ${{downBaseErr}}`);
+    }}
+    const alice = await db.from("users").where("id", 1).one();
+    if (alice.email !== "alice@example.com") throw new Error("existing data lost");
+}} finally {{
+    await db.close();
+}}
+
+// Fresh DB applies baseline v3 + v4 from scratch cleanly
+const freshDb = await openSqlite({fresh_lit});
+try {{
+    const freshUp = await up(freshDb, {new_lit}, {{ baselineVersion: 3 }});
+    if (freshUp.applied.length !== 2 || freshUp.applied[0].version !== 3 || freshUp.applied[1].version !== 4) {{
+        throw new Error(`fresh DB baseline+v4 up failed: ${{JSON.stringify(freshUp)}}`);
+    }}
+    const freshVerify = await verify({new_lit}, freshDb, {{ baselineVersion: 3 }});
+    if (!freshVerify.valid || freshVerify.appliedCount !== 2) {{
+        throw new Error(`fresh DB verify failed: ${{JSON.stringify(freshVerify)}}`);
+    }}
+}} finally {{
+    await freshDb.close();
+}}
+"#
+    );
+    run_js(&script);
+}

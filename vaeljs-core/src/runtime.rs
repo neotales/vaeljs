@@ -733,6 +733,11 @@ impl Runtime {
             feature = "vael-redis",
             feature = "vael-nats",
             feature = "vael-amqp",
+            feature = "vael-db-postgres",
+            feature = "vael-db-mysql",
+            feature = "vael-db-mariadb",
+            feature = "vael-db-mssql",
+            feature = "vael-db-all",
             feature = "node-compat"
         ))]
         ops_builder.enable_io();

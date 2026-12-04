@@ -15,13 +15,13 @@ cargo tree --locked -p vaeljs-dts -e normal
 
 ## Profiles
 
-* `Profile::V8` (`vjs` / `vaeljs`, `Vael.engine === "vael"`, 74 modules total):
+* `Profile::V8` (`vjs` / `vaeljs`, `Vael.engine === "vael"`, 75 modules total):
   * `console`: `log`, `debug`, `info`, `warn`, `error`
-  * 35 `vael:*` built-in modules (32 default + 3 opt-in messaging): `vael:age`,
+  * 36 `vael:*` built-in modules (33 default + 3 opt-in messaging): `vael:age`,
     `vael:amqp` (opt-in `vael-amqp`), `vael:ansi`, `vael:archive`,
     `vael:assert`, `vael:chars`, `vael:console`, `vael:cron`, `vael:crypto`,
-    `vael:db`, `vael:exec`, `vael:fetch`, `vael:fmt`, `vael:fmt/bytes`,
-    `vael:fmt/duration`, `vael:fmt/inspect`, `vael:fmt/printf`,
+    `vael:db`, `vael:db/migrate`, `vael:exec`, `vael:fetch`, `vael:fmt`,
+    `vael:fmt/bytes`, `vael:fmt/duration`, `vael:fmt/inspect`, `vael:fmt/printf`,
     `vael:fmt/strip-ansi-code`, `vael:fs`, `vael:fs/acl`, `vael:http`,
     `vael:nats` (opt-in `vael-nats`), `vael:os`, `vael:os/dirs`, `vael:path`,
     `vael:redis` (opt-in `vael-redis`), `vael:slices`, `vael:ssh`,
