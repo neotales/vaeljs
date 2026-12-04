@@ -608,19 +608,139 @@ jobs:
 
           cargo metadata --locked --no-deps >/dev/null
           mkdir -p sbom
+
+          # Generate vjs CycloneDX SBOM from the full workspace.
           cargo cyclonedx --format json --describe crate --all
           mv vaeljs/vaeljs.cdx.json "sbom/vjs-${tag}.cdx.json"
-          mv vaeljs-lite/vaeljs-lite.cdx.json "sbom/vjs-lite-${tag}.cdx.json"
           find . -maxdepth 2 -name '*.cdx.json' -not -path './sbom/*' -delete
+
+          # Generate vjs-lite CycloneDX SBOM in an isolated temporary workspace
+          # excluding V8/Tokio/DB/LSP/Messaging members and vendor/deno_core so
+          # workspace feature unification cannot pull deno_error/tokio into vjs-lite.
+          lite_ws=$(mktemp -d)
+          trap 'rm -rf "${lite_ws:-}"' EXIT
+
+          python3 - "${lite_ws}" <<'PY'
+          import os
+          import re
+          import shutil
+          import sys
+          import tomllib
+
+          lite_ws = sys.argv[1]
+          excluded = {
+              "vaeljs",
+              "vaeljs-core",
+              "vaeljs-dbapi",
+              "vaeljs-http-core",
+              "vaeljs-lsp",
+              "vaeljs-messaging-core",
+              "vendor/deno_core",
+          }
+
+          with open("Cargo.toml", "r", encoding="utf-8") as f:
+              raw_toml = f.read()
+
+          out_lines = []
+          in_patch = False
+          for line in raw_toml.splitlines(keepends=True):
+              stripped = line.strip()
+              if stripped == "[patch.crates-io]":
+                  in_patch = True
+                  continue
+              if in_patch:
+                  if stripped.startswith("["):
+                      in_patch = False
+                  else:
+                      continue
+              if stripped.startswith("exclude = "):
+                  line = re.sub(r',\s*"vendor/deno_core"', "", line)
+                  line = re.sub(r'"vendor/deno_core"\s*,?\s*', "", line)
+              m = re.match(r'^\s*"([^"]+)",\s*$', line)
+              if m and m.group(1) in excluded:
+                  continue
+              out_lines.append(line)
+
+          isolated_toml = "".join(out_lines)
+          parsed = tomllib.loads(isolated_toml)
+          ws = parsed["workspace"]
+          members = ws["members"]
+          default_members = ws["default-members"]
+
+          assert "vaeljs-lite" in members, "vaeljs-lite missing from isolated workspace members"
+          assert not (set(members) & excluded), f"excluded crates still in members: {set(members) & excluded}"
+          assert not (set(default_members) & excluded), f"excluded crates still in default-members: {set(default_members) & excluded}"
+          assert "vendor/deno_core" not in ws.get("exclude", []), "vendor/deno_core still in workspace.exclude"
+          assert "patch" not in parsed, "[patch] section must not remain in isolated Cargo.toml"
+
+          with open(os.path.join(lite_ws, "Cargo.toml"), "w", encoding="utf-8") as f:
+              f.write(isolated_toml)
+
+          shutil.copy2("Cargo.lock", os.path.join(lite_ws, "Cargo.lock"))
+          for member in members:
+              shutil.copytree(
+                  member,
+                  os.path.join(lite_ws, member),
+                  symlinks=True,
+                  ignore=shutil.ignore_patterns("target"),
+              )
+          PY
+
+          (
+            cd "${lite_ws}"
+            cargo cyclonedx --format json --describe crate --all
+          )
+
+          # Verify the isolated workspace resolved strictly against pinned Cargo.lock
+          # entries (allowing only pruning of excluded V8/Tokio/DB crates).
+          python3 - "${lite_ws}/Cargo.lock" <<'PY'
+          import sys
+          import tomllib
+
+          with open("Cargo.lock", "rb") as f:
+              root_pkgs = {
+                  (p["name"], p["version"], p.get("source"), p.get("checksum"))
+                  for p in tomllib.load(f)["package"]
+              }
+          with open(sys.argv[1], "rb") as f:
+              lite_pkgs = {
+                  (p["name"], p["version"], p.get("source"), p.get("checksum"))
+                  for p in tomllib.load(f)["package"]
+              }
+
+          unexpected = lite_pkgs - root_pkgs
+          if unexpected:
+              raise SystemExit(f"ERROR: isolated vjs-lite Cargo.lock diverged from Cargo.lock: {unexpected}")
+          PY
+
+          lite_meta=$(cargo metadata --offline --manifest-path "${lite_ws}/Cargo.toml" --filter-platform x86_64-unknown-linux-gnu --format-version 1)
+          jq -e '
+            (INDEX(.packages[]; .id)) as $pkgs |
+            ([.resolve.nodes[] | select($pkgs[.id].name == "deno_error") | .dependencies[] | $pkgs[.].name | select(test("^(tokio|tokio-macros)(-|$)"))] | length) == 0
+            and ([.resolve.nodes[] | $pkgs[.id].name | select(test("^(tokio|tokio-macros|v8|deno_v8|deno_core|sqlx|neotales-dbapi|neotales-migration)(-|$)"))] | length) == 0
+          ' <<<"${lite_meta}" >/dev/null
+
+          mv "${lite_ws}/vaeljs-lite/vaeljs-lite.cdx.json" "sbom/vjs-lite-${tag}.cdx.json"
+          rm -rf "${lite_ws}"
+          trap - EXIT
 
           for f in "sbom/vjs-${tag}.cdx.json" "sbom/vjs-lite-${tag}.cdx.json" "sbom/vaeljs-${tag}.spdx.json"; do
             test -s "${f}"
             jq empty "${f}"
           done
 
-          for f in "sbom/vjs-${tag}.cdx.json" "sbom/vjs-lite-${tag}.cdx.json"; do
-            jq -e '.bomFormat == "CycloneDX"' "${f}" >/dev/null
-          done
+          jq -e '
+            .bomFormat == "CycloneDX"
+            and ((.components // []) | length > 0)
+            and ([(.components // [])[].name | select(test("^(sqlx|rquickjs)(-|$)"))] | length == 0)
+          ' "sbom/vjs-${tag}.cdx.json" >/dev/null
+
+          jq -e '
+            .bomFormat == "CycloneDX"
+            and ((.components // []) | length > 0)
+            and ([(.components // [])[].name | select(test("^(tokio|tokio-macros|v8|deno_v8|deno_core|sqlx|neotales-dbapi|neotales-migration)(-|$)"))] | length == 0)
+          ' "sbom/vjs-lite-${tag}.cdx.json" >/dev/null
+
           jq -e '(.spdxVersion | type == "string" and length > 0)' "sbom/vaeljs-${tag}.spdx.json" >/dev/null
 
       - name: Download all target archives

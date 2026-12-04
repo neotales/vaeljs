@@ -146,9 +146,19 @@ Jobs:
       `arch -x86_64` (failing the build if `x86_64` execution is unavailable or fails).
   - Uploads `release-archives-<slug>`.
 - **publish-release (`needs: [build, security-gates]`, `ubuntu-24.04`, `permissions: contents: write, id-token: write, attestations: write`)**:
-  - Generates an SPDX JSON SBOM (`anchore/sbom-action`) and CycloneDX JSON SBOMs
-    (`cargo metadata --locked --no-deps` followed by `cargo cyclonedx --format json --describe crate --all`)
-    for `vaeljs` and `vaeljs-lite`.
+  - Generates an SPDX JSON SBOM (`anchore/sbom-action`) and CycloneDX JSON SBOMs:
+    - `vjs-<tag>.cdx.json`: generated from `vaeljs` in the full workspace
+      (`cargo metadata --locked --no-deps` followed by `cargo cyclonedx --format json --describe crate --all`)
+      and verified with `jq -e` to be non-empty CycloneDX with zero `sqlx` or
+      `rquickjs` components.
+    - `vjs-lite-<tag>.cdx.json`: generated in an isolated temporary workspace
+      excluding V8/Tokio/DB/LSP/Messaging crates (`vaeljs`, `vaeljs-core`,
+      `vaeljs-dbapi`, `vaeljs-http-core`, `vaeljs-lsp`, `vaeljs-messaging-core`,
+      and `vendor/deno_core`) with the exact pinned `Cargo.lock` so workspace
+      feature unification cannot attach `deno_core`'s `deno_error/tokio`
+      feature to `vaeljs-lite`; verified against `Cargo.lock` and via `jq -e`
+      to have zero `tokio`, `tokio-macros`, `v8`, `deno_v8`, `deno_core`,
+      `sqlx`, `neotales-dbapi`, or `neotales-migration` components.
   - Downloads all 20 archives (8 `.tar.gz` + 8 `.tar.zst` + 4 `.zip`) into
     `dist/`, moves the 3 SBOMs into `dist/`, generates sorted `SHA256SUMS.txt`
     via `sha256sum`, verifies `sha256sum -c SHA256SUMS.txt`, attests SLSA build
@@ -175,6 +185,13 @@ Jobs:
 - **Existing release on immutable tag**: `publish-release` refuses to overwrite or
   delete an existing draft or published GitHub Release for `<tag>`. Resolve
   manually or cut a new version tag.
+- **SBOM hygiene or lockfile drift**: `publish-release` fails closed if the
+  isolated `vjs-lite` workspace diverges from `Cargo.lock`, if `deno_error`
+  pulls `tokio`/`tokio-macros`, or if either `.cdx.json` SBOM contains forbidden
+  components (`sqlx`/`rquickjs` in `vjs`; `tokio`/`tokio-macros`/`v8`/`deno_v8`/
+  `deno_core`/`sqlx`/`neotales-dbapi`/`neotales-migration` in `vjs-lite`).
+  Inspect `Cargo.toml` workspace member exclusions in `release.yml` and
+  `cargo tree -p vaeljs-lite`.
 - **OS code signing & crates.io (`system-admin` boundary)**: This workflow does
   not perform OS binary code signing or publish crates (`publish = false` blocks
   crates.io publishing). Coordinate with `system-admin` outside this workflow for
