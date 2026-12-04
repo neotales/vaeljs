@@ -378,8 +378,15 @@ pub fn compile_segments(
     let mut parameters: Vec<Parameter> = Vec::new();
     let mut has_code = false;
     let mut saw_terminator = false;
+    let mut in_line_comment = false;
+    let mut raw_unclosed_line_comment = false;
 
     for segment in segments {
+        if raw_unclosed_line_comment && !matches!(segment, SqlSegment::Text(t) if t.is_empty()) {
+            return Err(Error::sql(
+                "raw SQL fragment must not end with an unclosed line comment",
+            ));
+        }
         match segment {
             SqlSegment::Text(text) => {
                 if text.as_bytes().contains(&0) {
@@ -405,16 +412,30 @@ pub fn compile_segments(
                     paren_depth: None,
                     start_index: parameters.len(),
                     saw_terminator,
+                    in_line_comment,
                 };
                 if saw_terminator {
-                    if !compiler.rest_is_terminator(0)? {
+                    let check_start = if in_line_comment {
+                        let end = compiler.find_line_comment_end(0);
+                        if end == text.len() {
+                            out.push_str(text);
+                            continue;
+                        }
+                        compiler.in_line_comment = false;
+                        end
+                    } else {
+                        0
+                    };
+                    if !compiler.rest_is_terminator(check_start)? {
                         return Err(Error::sql("multiple SQL statements are not supported"));
                     }
+                    in_line_comment = compiler.in_line_comment;
                     out.push_str(text);
                     continue;
                 }
                 compiler.run()?;
                 saw_terminator = compiler.saw_terminator;
+                in_line_comment = compiler.in_line_comment;
                 if compiler.has_code {
                     has_code = true;
                 }
@@ -423,6 +444,11 @@ pub fn compile_segments(
             SqlSegment::Param(param_val) => {
                 if saw_terminator {
                     return Err(Error::sql("multiple SQL statements are not supported"));
+                }
+                if in_line_comment {
+                    return Err(Error::sql(
+                        "SQL interpolation cannot appear inside a line comment",
+                    ));
                 }
                 if max_params.is_some_and(|max| parameters.len() >= max) {
                     return Err(Error::parameter("parameter count exceeds dialect limit"));
@@ -439,6 +465,11 @@ pub fn compile_segments(
                 if saw_terminator {
                     return Err(Error::sql("multiple SQL statements are not supported"));
                 }
+                if in_line_comment {
+                    return Err(Error::sql(
+                        "SQL interpolation cannot appear inside a line comment",
+                    ));
+                }
                 if let Some(table_name) = table {
                     let t_ident = Ident::new(table_name).map_err(Error::from)?;
                     sql_dialect.write_quoted_ident(&mut out, t_ident.as_str());
@@ -452,18 +483,21 @@ pub fn compile_segments(
                 if saw_terminator {
                     return Err(Error::sql("multiple SQL statements are not supported"));
                 }
-                let compiled = compile_raw_fragment_for_dialect(
-                    sql,
-                    params,
-                    provider_dialect,
-                    parameters.len(),
-                )?;
+                if in_line_comment {
+                    return Err(Error::sql(
+                        "SQL interpolation cannot appear inside a line comment",
+                    ));
+                }
+                let (compiled, ended_in_line_comment) =
+                    compile_raw_fragment_internal(sql, params, provider_dialect, parameters.len())?;
                 if max_params.is_some_and(|max| parameters.len() + compiled.parameters.len() > max)
                 {
                     return Err(Error::parameter("parameter count exceeds dialect limit"));
                 }
                 out.push_str(&compiled.sql);
                 parameters.extend(compiled.parameters);
+                in_line_comment = ended_in_line_comment;
+                raw_unclosed_line_comment = ended_in_line_comment;
                 has_code = true;
             }
         }
@@ -490,6 +524,16 @@ pub fn compile_raw_fragment_for_dialect(
     provider_dialect: ProviderDialect,
     start_index: usize,
 ) -> Result<CompiledSql, Error> {
+    compile_raw_fragment_internal(sql, params, provider_dialect, start_index)
+        .map(|(compiled, _)| compiled)
+}
+
+fn compile_raw_fragment_internal(
+    sql: &str,
+    params: &[Param],
+    provider_dialect: ProviderDialect,
+    start_index: usize,
+) -> Result<(CompiledSql, bool), Error> {
     if sql.is_empty() || sql.as_bytes().contains(&0) {
         return Err(Error::sql("raw SQL fragment must be non-empty without NUL"));
     }
@@ -511,13 +555,17 @@ pub fn compile_raw_fragment_for_dialect(
         paren_depth: Some(0),
         start_index,
         saw_terminator: false,
+        in_line_comment: false,
     };
     compiler.run()?;
     compiler.finish()?;
-    Ok(CompiledSql {
-        sql: compiler.out,
-        parameters: compiler.parameters,
-    })
+    Ok((
+        CompiledSql {
+            sql: compiler.out,
+            parameters: compiler.parameters,
+        },
+        compiler.in_line_comment,
+    ))
 }
 
 /// Compiles portable placeholders into a driver-specific statement.
@@ -560,6 +608,7 @@ fn compile_inner(
         paren_depth: None,
         start_index: 0,
         saw_terminator: false,
+        in_line_comment: false,
     };
     compiler.run()?;
     compiler.finish()?;
@@ -585,6 +634,7 @@ struct Compiler<'a> {
     paren_depth: Option<usize>,
     start_index: usize,
     saw_terminator: bool,
+    in_line_comment: bool,
 }
 
 /// How a quoted string interprets backslashes.
@@ -601,6 +651,15 @@ enum StringEscape {
 impl Compiler<'_> {
     fn run(&mut self) -> Result<(), Error> {
         let mut index = 0;
+        if self.in_line_comment {
+            let end = self.find_line_comment_end(0);
+            self.out.push_str(&self.sql[..end]);
+            if end == self.bytes.len() {
+                return Ok(());
+            }
+            self.in_line_comment = false;
+            index = end;
+        }
         while index < self.bytes.len() {
             let byte = self.bytes[index];
             match byte {
@@ -866,7 +925,9 @@ impl Compiler<'_> {
         self.bytes[start..]
             .iter()
             .position(|byte| {
-                *byte == b'\n' || (self.dialect == Dialect::Postgres && *byte == b'\r')
+                *byte == b'\n'
+                    || (matches!(self.dialect, Dialect::Postgres | Dialect::Mssql)
+                        && *byte == b'\r')
             })
             .map_or(self.bytes.len(), |offset| start + offset)
     }
@@ -874,6 +935,9 @@ impl Compiler<'_> {
     fn copy_line_comment(&mut self, start: usize) -> usize {
         let end = self.find_line_comment_end(start);
         self.out.push_str(&self.sql[start..end]);
+        if end == self.bytes.len() {
+            self.in_line_comment = true;
+        }
         end
     }
 
@@ -1060,7 +1124,7 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    fn rest_is_terminator(&self, start: usize) -> Result<bool, Error> {
+    fn rest_is_terminator(&mut self, start: usize) -> Result<bool, Error> {
         let mut index = start;
         while index < self.bytes.len() {
             match self.bytes[index] {
@@ -1070,6 +1134,9 @@ impl Compiler<'_> {
                     && self.mysql_dash_starts_comment(index) =>
                 {
                     index = self.find_line_comment_end(index);
+                    if index == self.bytes.len() {
+                        self.in_line_comment = true;
+                    }
                 }
                 b'/' if self.bytes.get(index + 1) == Some(&b'*') => {
                     if self.executable_comment(index) {
@@ -1090,6 +1157,9 @@ impl Compiler<'_> {
                         .iter()
                         .position(|byte| *byte == b'\n')
                         .map_or(self.bytes.len(), |offset| index + offset);
+                    if index == self.bytes.len() {
+                        self.in_line_comment = true;
+                    }
                 }
                 _ => return Ok(false),
             }

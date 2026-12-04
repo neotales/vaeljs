@@ -207,7 +207,7 @@ fn new_creates_sequential_paired_single_and_no_down_and_rejects_invalid_names() 
     let j2 = parse_stdout_json(&out2);
     assert_eq!(j2["version"], 2);
     assert_eq!(j2["name"], "add_posts");
-    assert_eq!(j2["format"], "single_file");
+    assert_eq!(j2["format"], "single");
     assert_eq!(j2["createdPaths"].as_array().unwrap().len(), 1);
     let body2 = fs::read_to_string(mig_dir.join("0002_add_posts.sql")).unwrap();
     assert!(body2.contains("-- migrate:up"));
@@ -1025,7 +1025,7 @@ fn security_redaction_and_password_file_and_unknown_flags() {
     );
     assert!(!combined_pw.contains("alice_user"), "{combined_pw}");
 
-    // 3. DSN credentials never echoed on malformed or failing DSNs
+    // 3. Inline password in `--url` is rejected with exit 2 without echoing secrets
     for dsn in [
         "postgres://bob_user:dsn-secret-pass-777@db.secret.internal/prod_db?badParam=1",
         "postgres://bob_user:dsn-secret-pass-777@db.secret.internal/prod_db",
@@ -1043,7 +1043,7 @@ fn security_redaction_and_password_file_and_unknown_flags() {
                 dir.path("migrations").to_str().unwrap(),
             ],
         );
-        assert_ne!(res.status.code(), Some(0));
+        assert_eq!(res.status.code(), Some(2));
         let combined = format!("{}{}", stdout_str(&res), stderr_str(&res));
         assert!(!combined.contains("dsn-secret-pass-777"), "{combined}");
         assert!(!combined.contains("db.secret.internal"), "{combined}");
@@ -1133,4 +1133,424 @@ fn security_redaction_and_password_file_and_unknown_flags() {
             stderr_str(&res)
         );
     }
+}
+
+#[test]
+fn pass_6a_cli_hardening_baseline_and_json_errors() {
+    let dir = TestDir::new();
+    let db_path = dir.path("workflow.db");
+    let dsn = format!("sqlite://{}", db_path.display());
+
+    // 1. Default module stays "app" even when manifest specifies `name: "@acme/my-app"`
+    dir.write(
+        "app_manifest.jsonc",
+        r#"{
+            "name": "@acme/my-app",
+            "db": {
+                "driver": "sqlite",
+                "database": "./workflow.db",
+                "migrationsDir": "./migs",
+                "lockTimeoutMs": 5000,
+                "managedObjects": ["users"]
+            }
+        }"#,
+    );
+    dir.write(
+        "migs/0001_users.up.sql",
+        "CREATE TABLE users (id INTEGER PRIMARY KEY);",
+    );
+    dir.write("migs/0001_users.down.sql", "DROP TABLE users;");
+
+    let st0 = run_vjs(
+        dir.dir.path(),
+        &[
+            "db",
+            "migrate",
+            "status",
+            "--config",
+            dir.path("app_manifest.jsonc").to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(st0.status.code(), Some(0), "{}", stderr_str(&st0));
+    let j0 = parse_stdout_json(&st0);
+    assert_eq!(j0["module"], "app");
+    assert!(!db_path.exists(), "status must not create sqlite file");
+
+    // Apply v1
+    let up1 = run_vjs(
+        dir.dir.path(),
+        &[
+            "db",
+            "migrate",
+            "up",
+            "--config",
+            dir.path("app_manifest.jsonc").to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(up1.status.code(), Some(0), "{}", stderr_str(&up1));
+
+    // Add v2 and test `down --dry-run` does NOT mutate DB
+    dir.write(
+        "migs/0002_posts.up.sql",
+        "CREATE TABLE posts (id INTEGER PRIMARY KEY);",
+    );
+    dir.write("migs/0002_posts.down.sql", "DROP TABLE posts;");
+    let up2 = run_vjs(
+        dir.dir.path(),
+        &[
+            "db",
+            "migrate",
+            "up",
+            "--config",
+            dir.path("app_manifest.jsonc").to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(up2.status.code(), Some(0), "{}", stderr_str(&up2));
+
+    let dn_dry = run_vjs(
+        dir.dir.path(),
+        &[
+            "db",
+            "migrate",
+            "down",
+            "--step",
+            "1",
+            "--dry-run",
+            "--config",
+            dir.path("app_manifest.jsonc").to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(dn_dry.status.code(), Some(0), "{}", stderr_str(&dn_dry));
+    let dn_dry_json = parse_stdout_json(&dn_dry);
+    assert_eq!(dn_dry_json["dryRun"], true);
+    assert_eq!(dn_dry_json["steps"][0]["version"], 2);
+    // DB must still be at v2
+    let st_after_dry = run_vjs(
+        dir.dir.path(),
+        &[
+            "db",
+            "migrate",
+            "status",
+            "--config",
+            dir.path("app_manifest.jsonc").to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(parse_stdout_json(&st_after_dry)["currentVersion"], 2);
+
+    // 2. Flatten using a bare filename in CWD (`0003_base.sql`)
+    dir.write(
+        "0003_base.sql",
+        "-- migrate:up\nCREATE TABLE users (id INTEGER PRIMARY KEY); CREATE TABLE posts (id INTEGER PRIMARY KEY);\n",
+    );
+    let flat = run_vjs(
+        dir.dir.path(),
+        &[
+            "db",
+            "migrate",
+            "flatten",
+            "--baseline",
+            "0003_base.sql",
+            "--yes",
+            "--config",
+            dir.path("app_manifest.jsonc").to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(flat.status.code(), Some(0), "{}", stderr_str(&flat));
+
+    // Replace legacy migs with flattened baseline + v4
+    fs::remove_dir_all(dir.path("migs")).unwrap();
+    dir.write(
+        "migs/0003_base.sql",
+        "-- migrate:up\nCREATE TABLE users (id INTEGER PRIMARY KEY); CREATE TABLE posts (id INTEGER PRIMARY KEY);\n",
+    );
+    dir.write(
+        "migs/0004_comments.up.sql",
+        "CREATE TABLE comments (id INTEGER PRIMARY KEY);",
+    );
+    dir.write("migs/0004_comments.down.sql", "DROP TABLE comments;");
+
+    // 3. Post-flatten status/up/down/reset via CLI --baseline-version, env VAELJS_DB_BASELINE_VERSION, and manifest db.baselineVersion
+    let st_cli = run_vjs(
+        dir.dir.path(),
+        &[
+            "db",
+            "migrate",
+            "status",
+            "--baseline-version",
+            "3",
+            "--config",
+            dir.path("app_manifest.jsonc").to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(st_cli.status.code(), Some(0), "{}", stderr_str(&st_cli));
+    let st_cli_j = parse_stdout_json(&st_cli);
+    assert_eq!(st_cli_j["healthy"], true);
+    assert_eq!(st_cli_j["currentVersion"], 3);
+    assert_eq!(st_cli_j["pending"][0]["version"], 4);
+
+    let up_env_bv = run_vjs_env(
+        dir.dir.path(),
+        &[
+            "db",
+            "migrate",
+            "up",
+            "--config",
+            dir.path("app_manifest.jsonc").to_str().unwrap(),
+            "--json",
+        ],
+        &[("VAELJS_DB_BASELINE_VERSION", "3")],
+    );
+    assert_eq!(
+        up_env_bv.status.code(),
+        Some(0),
+        "{}",
+        stderr_str(&up_env_bv)
+    );
+    assert_eq!(parse_stdout_json(&up_env_bv)["currentVersion"], 4);
+
+    // Put baselineVersion in manifest and run `reset --yes` -> rolls back v4 cleanly and stops at baseline 3!
+    dir.write(
+        "app_manifest_bv.jsonc",
+        r#"{
+            "name": "@acme/my-app",
+            "db": {
+                "driver": "sqlite",
+                "database": "./workflow.db",
+                "migrationsDir": "./migs",
+                "baselineVersion": 3
+            }
+        }"#,
+    );
+    let rst = run_vjs(
+        dir.dir.path(),
+        &[
+            "db",
+            "migrate",
+            "reset",
+            "--yes",
+            "--config",
+            dir.path("app_manifest_bv.jsonc").to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(rst.status.code(), Some(0), "{}", stderr_str(&rst));
+    let rst_j = parse_stdout_json(&rst);
+    assert_eq!(rst_j["currentVersion"], 3);
+    assert_eq!(rst_j["applied"].as_array().unwrap().len(), 1);
+    assert_eq!(rst_j["applied"][0]["version"], 4);
+
+    // Attempting `down` past baseline barrier fails with exit 1 + JSON error on stderr
+    let past_base = run_vjs(
+        dir.dir.path(),
+        &[
+            "db",
+            "migrate",
+            "down",
+            "--step",
+            "1",
+            "--config",
+            dir.path("app_manifest_bv.jsonc").to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(past_base.status.code(), Some(1));
+    assert!(stdout_str(&past_base).trim().is_empty());
+    let err_j1: JsonValue =
+        serde_json::from_str(stderr_str(&past_base).trim()).expect("json error on stderr exit 1");
+    assert_eq!(err_j1["ok"], false);
+    assert!(err_j1["code"].as_str().is_some());
+    assert!(err_j1["error"].as_str().is_some());
+
+    // 4. --json parse failure (exit 2) also emits JSON error on stderr
+    let json_usage_err = run_vjs(
+        dir.dir.path(),
+        &[
+            "db",
+            "migrate",
+            "status",
+            "--no-config",
+            "--url",
+            "postgres://u:secret-argv-pw@db.internal/app",
+            "--json",
+        ],
+    );
+    assert_eq!(json_usage_err.status.code(), Some(2));
+    assert!(stdout_str(&json_usage_err).trim().is_empty());
+    let err_j2: JsonValue = serde_json::from_str(stderr_str(&json_usage_err).trim())
+        .expect("json error on stderr exit 2");
+    assert_eq!(err_j2["ok"], false);
+    assert_eq!(err_j2["code"], "usage");
+    assert!(!stderr_str(&json_usage_err).contains("secret-argv-pw"));
+
+    // 5. Conflicting --url + --driver / --host rejected with exit 2
+    for conflict in [
+        vec![
+            "db",
+            "migrate",
+            "status",
+            "--no-config",
+            "--url",
+            &dsn,
+            "--driver",
+            "postgres",
+        ],
+        vec![
+            "db",
+            "migrate",
+            "status",
+            "--no-config",
+            "--url",
+            &dsn,
+            "--host",
+            "127.0.0.1",
+        ],
+    ] {
+        let out = run_vjs(dir.dir.path(), &conflict);
+        assert_eq!(out.status.code(), Some(2), "{conflict:?}");
+    }
+
+    // 6. --password-env and VAELJS_DB_PASSWORD resolve without echoing secret
+    let pw_env = run_vjs_env(
+        dir.dir.path(),
+        &[
+            "db",
+            "migrate",
+            "status",
+            "--no-config",
+            "--driver",
+            "postgres",
+            "--host",
+            "pg.secret.invalid",
+            "--database",
+            "app",
+            "--user",
+            "svc",
+            "--password-env",
+            "CUSTOM_DB_PW",
+            "--dir",
+            dir.path("migs").to_str().unwrap(),
+        ],
+        &[("CUSTOM_DB_PW", "super-env-pw-canary")],
+    );
+    assert_eq!(pw_env.status.code(), Some(1));
+    assert!(!stderr_str(&pw_env).contains("super-env-pw-canary"));
+
+    let vael_pw_env = run_vjs_env(
+        dir.dir.path(),
+        &[
+            "db",
+            "migrate",
+            "status",
+            "--no-config",
+            "--driver",
+            "postgres",
+            "--host",
+            "pg.secret.invalid",
+            "--database",
+            "app",
+            "--user",
+            "svc",
+            "--dir",
+            dir.path("migs").to_str().unwrap(),
+        ],
+        &[("VAELJS_DB_PASSWORD", "vael-pw-canary-888")],
+    );
+    assert_eq!(vael_pw_env.status.code(), Some(1));
+    assert!(!stderr_str(&vael_pw_env).contains("vael-pw-canary-888"));
+
+    // 7. `reconcile --outcome reverted --yes` fails cleanly with exit 1 unsupported on SQLite
+    let rec = run_vjs(
+        dir.dir.path(),
+        &[
+            "db",
+            "migrate",
+            "reconcile",
+            "--outcome",
+            "reverted",
+            "--yes",
+            "--config",
+            dir.path("app_manifest_bv.jsonc").to_str().unwrap(),
+        ],
+    );
+    assert_eq!(rec.status.code(), Some(1));
+    assert!(
+        stderr_str(&rec).contains("UNSUPPORTED"),
+        "{}",
+        stderr_str(&rec)
+    );
+
+    // 8. managedObjects rejects pre-existing untracked table on unregistered module
+    let untracked_db = dir.path("untracked.db");
+    let _ = sqlite_query_json(
+        dir.dir.path(),
+        &untracked_db,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY);",
+    );
+    let untracked_res = run_vjs(
+        dir.dir.path(),
+        &[
+            "db",
+            "migrate",
+            "up",
+            "--no-config",
+            "--url",
+            &format!("sqlite://{}", untracked_db.display()),
+            "--dir",
+            dir.path("migs").to_str().unwrap(),
+            "--baseline-version",
+            "3",
+            "--managed-objects",
+            "users",
+        ],
+    );
+    assert_eq!(untracked_res.status.code(), Some(1));
+    assert!(stderr_str(&untracked_res).contains("MIGRATION_UNTRACKED_OBJECTS"));
+
+    // 9. Symlinked --password-file is rejected (O_NOFOLLOW) with exit 2
+    #[cfg(unix)]
+    {
+        dir.write("real_pw.txt", "symlink-pw-secret\n");
+        let link_pw = dir.path("link_pw.txt");
+        std::os::unix::fs::symlink(dir.path("real_pw.txt"), &link_pw).expect("symlink pw");
+        let sym_out = run_vjs(
+            dir.dir.path(),
+            &[
+                "db",
+                "migrate",
+                "status",
+                "--no-config",
+                "--driver",
+                "postgres",
+                "--host",
+                "pg.secret.invalid",
+                "--database",
+                "app",
+                "--user",
+                "svc",
+                "--password-file",
+                link_pw.to_str().unwrap(),
+                "--dir",
+                dir.path("migs").to_str().unwrap(),
+            ],
+        );
+        assert_eq!(sym_out.status.code(), Some(2), "{}", stderr_str(&sym_out));
+        assert!(!stderr_str(&sym_out).contains("symlink-pw-secret"));
+    }
+
+    // 10. Help mentions `--baseline-version`, default module `app`, and empty-DB reset no-op
+    let mig_help = run_vjs(dir.dir.path(), &["db", "migrate", "--help"]);
+    assert_eq!(mig_help.status.code(), Some(0));
+    let mh = stdout_str(&mig_help);
+    assert!(mh.contains("--baseline-version"), "{mh}");
+    assert!(mh.contains("default app"), "{mh}");
+    let rst_help = run_vjs(dir.dir.path(), &["db", "migrate", "reset", "--help"]);
+    assert_eq!(rst_help.status.code(), Some(0));
+    assert!(stdout_str(&rst_help).contains("no-op"));
 }

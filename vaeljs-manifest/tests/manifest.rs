@@ -498,6 +498,7 @@ fn parses_full_db_section() {
                 "module": "billing",
                 "managedObjects": ["users", "public.orders"],
                 "lockTimeoutMs": 15000,
+                "baselineVersion": 2,
                 "bindings": {
                     "app_schema": "billing",
                     "audit_table": "audit_log"
@@ -523,6 +524,7 @@ fn parses_full_db_section() {
     assert_eq!(db.module.as_deref(), Some("billing"));
     assert_eq!(db.managed_objects, ["users", "public.orders"]);
     assert_eq!(db.lock_timeout_ms, Some(15_000));
+    assert_eq!(db.baseline_version, Some(2));
     assert_eq!(
         db.bindings.get("app_schema").map(String::as_str),
         Some("billing")
@@ -568,6 +570,28 @@ fn db_section_rejects_secrets_with_secret_in_manifest_error() {
         "{embedded_cred}"
     );
     assert!(!embedded_cred.to_string().contains("supersecret"));
+
+    let scheme_user_at = Manifest::parse(
+        r#"{"name":"@scope/app","db":{"host":"postgres://admin_user@db.internal/prod"}}"#,
+    )
+    .expect_err("scheme://user@ must fail");
+    assert!(
+        matches!(scheme_user_at, Error::SecretInManifest { field: "host" }),
+        "{scheme_user_at}"
+    );
+
+    let bare_user_pass_at = Manifest::parse(
+        r#"{"name":"@scope/app","db":{"caFile":"alice:secret_tok@db.internal/ca.pem"}}"#,
+    )
+    .expect_err("user:pass@ without scheme must fail");
+    assert!(
+        matches!(
+            bare_user_pass_at,
+            Error::SecretInManifest { field: "caFile" }
+        ),
+        "{bare_user_pass_at}"
+    );
+    assert!(!bare_user_pass_at.to_string().contains("secret_tok"));
 }
 
 #[test]
@@ -587,6 +611,8 @@ fn db_section_rejects_unknown_keys_and_invalid_values() {
         r#"{"name":"@scope/app","db":{"table":"BadTable"}}"#,
         r#"{"name":"@scope/app","db":{"schema":"bad-schema"}}"#,
         r#"{"name":"@scope/app","db":{"lockTimeoutMs":0}}"#,
+        r#"{"name":"@scope/app","db":{"baselineVersion":0}}"#,
+        r#"{"name":"@scope/app","db":{"baselineVersion":"2"}}"#,
         r#"{"name":"@scope/app","db":{"managedObjects":["a.b.c"]}}"#,
         r#"{"name":"@scope/app","db":{"bindings":{"a":"same","b":"same"}}}"#,
         r#"{"name":"@scope/app","db":{"bindings":{"a":"InvalidIdent"}}}"#,

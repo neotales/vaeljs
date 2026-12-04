@@ -252,6 +252,25 @@ async fn mariadb_attempts_wire_connection_and_redacts_errors() {
     assert_loopback_wire_attempt("mariadb", false, false).await;
     assert_loopback_wire_attempt("mariadb", false, true).await;
     assert_loopback_wire_attempt("mariadb", true, true).await;
+
+    // Non-loopback plaintext MariaDB is rejected fail-closed with Config.
+    let non_loopback = serde_json::json!({
+        "driver": "mariadb",
+        "host": "db.prod.example.com",
+        "port": 3306,
+        "database": "app",
+        "user": "svc",
+        "password": "secret-mariadb-password",
+        "tls": false,
+    })
+    .to_string();
+    let err = Db::open_json(&non_loopback)
+        .await
+        .expect_err("non-loopback plaintext mariadb must fail");
+    assert_eq!(err.kind(), ErrorKind::Config);
+    let text = format!("{err} {err:?}");
+    assert!(!text.contains("db.prod.example.com"), "{text}");
+    assert!(!text.contains("secret-mariadb-password"), "{text}");
 }
 
 #[cfg(feature = "mssql")]

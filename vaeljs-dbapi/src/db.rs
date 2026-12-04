@@ -55,6 +55,9 @@ use neotales_dbapi_postgres::PostgresPool;
 #[cfg(feature = "sqlite")]
 use neotales_dbapi_sqlite::{SqliteConfig as ProviderSqliteConfig, SqlitePoolProvider};
 
+#[cfg(feature = "sqlite")]
+use crate::sqlite_mem::InMemoryPoolHandle;
+
 #[cfg(any(
     feature = "sqlite",
     feature = "postgres",
@@ -65,14 +68,14 @@ use neotales_dbapi_sqlite::{SqliteConfig as ProviderSqliteConfig, SqlitePoolProv
 pub(crate) enum BackendHandle {
     #[cfg(feature = "sqlite")]
     Sqlite(Arc<SqlitePoolProvider>),
+    #[cfg(feature = "sqlite")]
+    SqliteMem(InMemoryPoolHandle),
     #[cfg(feature = "postgres")]
     Postgres(Arc<PostgresPool>),
     #[cfg(feature = "mysql")]
     MySql(Arc<MySqlPoolProvider>),
     #[cfg(feature = "mariadb")]
     MariaDb(Arc<MariaDbPoolProvider>),
-    #[cfg(feature = "mariadb")]
-    MariaDbPlaintext(Arc<MySqlPoolProvider>),
     #[cfg(feature = "mssql")]
     Mssql(Arc<MssqlPoolProvider>),
 }
@@ -89,14 +92,14 @@ impl BackendHandle {
         match self {
             #[cfg(feature = "sqlite")]
             Self::Sqlite(p) => p.as_ref(),
+            #[cfg(feature = "sqlite")]
+            Self::SqliteMem(p) => p,
             #[cfg(feature = "postgres")]
             Self::Postgres(p) => p.as_ref(),
             #[cfg(feature = "mysql")]
             Self::MySql(p) => p.as_ref(),
             #[cfg(feature = "mariadb")]
             Self::MariaDb(p) => p.as_ref(),
-            #[cfg(feature = "mariadb")]
-            Self::MariaDbPlaintext(p) => p.as_ref(),
             #[cfg(feature = "mssql")]
             Self::Mssql(p) => p.as_ref(),
         }
@@ -168,6 +171,422 @@ fn build_ast_fetch_options(
     timeout: Option<Duration>,
 ) -> Result<(String, QueryOptions), Error> {
     let (sql, mut options) = build_ast_execute_options(provider_dialect, query, timeout)?;
+    options = options.limit(limit);
+    Ok((sql, options))
+}
+
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mariadb",
+    feature = "mssql"
+))]
+struct TopLevelLimitSpan {
+    start: usize,
+    end: usize,
+    limit: Option<u64>,
+    offset: Option<u64>,
+    has_order_by: bool,
+}
+
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mariadb",
+    feature = "mssql"
+))]
+struct ClampedSqlDialect {
+    inner: &'static dyn neotales_dbapi::query::SqlDialect,
+    last_top_level: std::sync::Mutex<Option<TopLevelLimitSpan>>,
+}
+
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mariadb",
+    feature = "mssql"
+))]
+impl ClampedSqlDialect {
+    fn new(provider_dialect: ProviderDialect) -> Self {
+        Self {
+            inner: neotales_dbapi::query::dialect_for(provider_dialect),
+            last_top_level: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mariadb",
+    feature = "mssql"
+))]
+fn top_level_paren_depth(sql: &str, mssql_brackets: bool) -> i32 {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut depth = 0i32;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        if bytes.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'`' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'`' {
+                        if bytes.get(i + 1) == Some(&b'`') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'[' if mssql_brackets => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b']' {
+                        if bytes.get(i + 1) == Some(&b']') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    depth
+}
+
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mariadb",
+    feature = "mssql"
+))]
+fn find_top_level_select_insertion(sql: &str, mssql_brackets: bool) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut depth = 0i32;
+    let mut last_top_select_end = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        if bytes.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'`' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'`' {
+                        if bytes.get(i + 1) == Some(&b'`') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'[' if mssql_brackets => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b']' {
+                        if bytes.get(i + 1) == Some(&b']') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ if depth == 0 && bytes[i..].starts_with(b"SELECT ") => {
+                let mut pos = i + "SELECT ".len();
+                if bytes[pos..].starts_with(b"DISTINCT ") {
+                    pos += "DISTINCT ".len();
+                }
+                last_top_select_end = Some(pos);
+                i = pos;
+            }
+            _ => i += 1,
+        }
+    }
+    last_top_select_end
+}
+
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mariadb",
+    feature = "mssql"
+))]
+impl neotales_dbapi::query::SqlDialect for ClampedSqlDialect {
+    fn dialect(&self) -> ProviderDialect {
+        self.inner.dialect()
+    }
+    fn quote_ident(&self, ident: &str) -> String {
+        self.inner.quote_ident(ident)
+    }
+    fn write_quoted_ident(&self, out: &mut String, ident: &str) {
+        self.inner.write_quoted_ident(out, ident);
+    }
+    fn placeholder(
+        &self,
+        index: usize,
+        value: &neotales_dbapi::Value,
+    ) -> Result<String, neotales_dbapi::DbError> {
+        self.inner.placeholder(index, value)
+    }
+    fn write_placeholder(
+        &self,
+        out: &mut String,
+        index: usize,
+        value: &neotales_dbapi::Value,
+    ) -> Result<(), neotales_dbapi::DbError> {
+        self.inner.write_placeholder(out, index, value)
+    }
+    fn supports_ilike(&self) -> bool {
+        self.inner.supports_ilike()
+    }
+    fn supports_returning(&self) -> bool {
+        self.inner.supports_returning()
+    }
+    fn supports_update_returning(&self) -> bool {
+        self.inner.supports_update_returning()
+    }
+    fn supports_nulls_order(&self) -> bool {
+        self.inner.supports_nulls_order()
+    }
+    fn supports_on_conflict(&self) -> bool {
+        self.inner.supports_on_conflict()
+    }
+    fn supports_mysql_upsert(&self) -> bool {
+        self.inner.supports_mysql_upsert()
+    }
+    fn write_excluded_column(
+        &self,
+        out: &mut String,
+        col: &str,
+    ) -> Result<(), neotales_dbapi::DbError> {
+        self.inner.write_excluded_column(out, col)
+    }
+    fn supports_lock(&self, mode: neotales_dbapi::query::LockMode) -> bool {
+        self.inner.supports_lock(mode)
+    }
+    fn supports_update_delete(&self) -> bool {
+        self.inner.supports_update_delete()
+    }
+    fn supports_update_delete_alias(&self) -> bool {
+        self.inner.supports_update_delete_alias()
+    }
+    fn supports_with_recursive(&self) -> bool {
+        self.inner.supports_with_recursive()
+    }
+    fn supports_compound_parens(&self) -> bool {
+        self.inner.supports_compound_parens()
+    }
+    fn supports_full_join(&self) -> bool {
+        self.inner.supports_full_join()
+    }
+    fn uses_select_top(&self) -> bool {
+        self.inner.uses_select_top()
+    }
+    fn bitwise_style(
+        &self,
+        op: neotales_dbapi::query::BinOp,
+    ) -> Result<Option<&'static str>, neotales_dbapi::DbError> {
+        self.inner.bitwise_style(op)
+    }
+    fn write_limit_offset(
+        &self,
+        out: &mut String,
+        limit: Option<u64>,
+        offset: Option<u64>,
+        has_order_by: bool,
+    ) -> Result<(), neotales_dbapi::DbError> {
+        let start = out.len();
+        self.inner
+            .write_limit_offset(out, limit, offset, has_order_by)?;
+        let end = out.len();
+        if top_level_paren_depth(out, self.inner.uses_select_top()) == 0 {
+            let mut slot = self
+                .last_top_level
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some(TopLevelLimitSpan {
+                start,
+                end,
+                limit,
+                offset,
+                has_order_by,
+            });
+        }
+        Ok(())
+    }
+    fn write_lock(
+        &self,
+        out: &mut String,
+        mode: neotales_dbapi::query::LockMode,
+    ) -> Result<(), neotales_dbapi::DbError> {
+        self.inner.write_lock(out, mode)
+    }
+}
+
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "mariadb",
+    feature = "mssql"
+))]
+fn build_ast_clamped_fetch_options(
+    provider_dialect: ProviderDialect,
+    query: &dyn Query,
+    limit: RowLimit,
+    timeout: Option<Duration>,
+    max_rows: u64,
+) -> Result<(String, QueryOptions), Error> {
+    let clamped = ClampedSqlDialect::new(provider_dialect);
+    let built = query.render_with(&clamped).map_err(Error::from)?;
+    let last_top = clamped
+        .last_top_level
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let (mut sql, mut options) = built.into_sql_and_options();
+
+    if let Some(TopLevelLimitSpan {
+        start,
+        end,
+        limit: orig_limit,
+        offset,
+        has_order_by,
+    }) = last_top
+    {
+        let target_limit = orig_limit.map_or(max_rows, |n| n.min(max_rows));
+        if clamped.inner.uses_select_top() {
+            if offset.is_some() {
+                if orig_limit != Some(target_limit) {
+                    let mut replacement = String::new();
+                    clamped
+                        .inner
+                        .write_limit_offset(
+                            &mut replacement,
+                            Some(target_limit),
+                            offset,
+                            has_order_by,
+                        )
+                        .map_err(Error::from)?;
+                    sql.replace_range(start..end, &replacement);
+                }
+            } else if orig_limit != Some(target_limit)
+                && let Some(pos) = find_top_level_select_insertion(&sql, true)
+            {
+                if let Some(orig) = orig_limit {
+                    let existing_top = format!("TOP ({orig}) ");
+                    if sql[pos..].starts_with(&existing_top) {
+                        sql.replace_range(
+                            pos..pos + existing_top.len(),
+                            &format!("TOP ({target_limit}) "),
+                        );
+                    }
+                } else {
+                    sql.insert_str(pos, &format!("TOP ({target_limit}) "));
+                }
+            }
+        } else if orig_limit != Some(target_limit) {
+            let mut replacement = String::new();
+            clamped
+                .inner
+                .write_limit_offset(&mut replacement, Some(target_limit), offset, has_order_by)
+                .map_err(Error::from)?;
+            sql.replace_range(start..end, &replacement);
+        }
+    }
+
+    if let Some(duration) = timeout {
+        options = options.timeout(duration);
+    }
     options = options.limit(limit);
     Ok((sql, options))
 }
@@ -264,6 +683,22 @@ impl Db {
             DbConfig::Sqlite(options) => {
                 #[cfg(feature = "sqlite")]
                 {
+                    if options.database() == std::path::Path::new(":memory:") {
+                        if options.max_connections() != 1 {
+                            return Err(Error::from(neotales_dbapi::DbError::new(
+                                neotales_dbapi::ErrorKind::InvalidArgument,
+                            )));
+                        }
+                        let provider = InMemoryPoolHandle::open(options.busy_timeout())
+                            .map_err(Error::from)?;
+                        return Ok(Self {
+                            driver: Driver::Sqlite,
+                            dialect: Dialect::Sqlite,
+                            provider_dialect: ProviderDialect::Sqlite,
+                            database_name: None,
+                            backend: BackendHandle::SqliteMem(provider),
+                        });
+                    }
                     let provider = SqlitePoolProvider::connect(
                         ProviderSqliteConfig::new(options.database())
                             .busy_timeout(options.busy_timeout())
@@ -324,20 +759,13 @@ impl Db {
             DbConfig::MariaDb(options) => {
                 #[cfg(feature = "mariadb")]
                 {
-                    let backend = match crate::mysql::connect_mariadb(options).await? {
-                        crate::mysql::MariaDbProviderHandle::MariaDb(p) => {
-                            BackendHandle::MariaDb(p)
-                        }
-                        crate::mysql::MariaDbProviderHandle::MySqlPlaintextFallback(p) => {
-                            BackendHandle::MariaDbPlaintext(p)
-                        }
-                    };
+                    let pool = crate::mysql::connect_mariadb(options).await?;
                     Ok(Self {
                         driver: Driver::MariaDb,
                         dialect: Dialect::MySql,
                         provider_dialect: ProviderDialect::MariaDb,
                         database_name: Some(options.database().to_owned()),
-                        backend,
+                        backend: BackendHandle::MariaDb(pool),
                     })
                 }
                 #[cfg(not(feature = "mariadb"))]
@@ -373,6 +801,22 @@ impl Db {
     /// Returns the same errors as [`DbConfig::from_json`] and [`Db::open`].
     pub async fn open_json(json: &str) -> Result<Self, Error> {
         Self::open(&DbConfig::from_json(json)?).await
+    }
+
+    /// Closes the pool and waits for background worker/connection cleanup.
+    pub async fn close(self) {
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            let pool = self.backend.as_pool();
+            pool.close();
+            let _ = pool.wait_for_cleanup_async().await;
+        }
     }
 
     /// Returns the configured driver.
@@ -600,7 +1044,35 @@ impl Db {
         limit: RowLimit,
         timeout: Option<Duration>,
     ) -> Result<Option<Row>, Error> {
-        take_single_row(self.query_ast(query, limit, timeout).await?)
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            let (sql, options) =
+                build_ast_clamped_fetch_options(self.provider_dialect, query, limit, timeout, 2)?;
+            let rows = self
+                .backend
+                .as_pool()
+                .fetch_all_async(&sql, options)
+                .await
+                .map_err(Error::from)?;
+            take_single_row(rows)
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        {
+            let _ = (query, limit, timeout);
+            Err(Error::driver_unavailable())
+        }
     }
 
     /// Renders and fetches at most the first row of a [`Query`] AST.
@@ -622,7 +1094,7 @@ impl Db {
         ))]
         {
             let (sql, options) =
-                build_ast_fetch_options(self.provider_dialect, query, limit, timeout)?;
+                build_ast_clamped_fetch_options(self.provider_dialect, query, limit, timeout, 1)?;
             self.backend
                 .as_pool()
                 .fetch_first_async(&sql, options)
@@ -661,7 +1133,7 @@ impl Db {
         ))]
         {
             let (sql, options) =
-                build_ast_fetch_options(self.provider_dialect, query, limit, timeout)?;
+                build_ast_clamped_fetch_options(self.provider_dialect, query, limit, timeout, 2)?;
             self.backend
                 .as_pool()
                 .fetch_one_async(&sql, options)
@@ -1258,7 +1730,34 @@ impl Connection {
         limit: RowLimit,
         timeout: Option<Duration>,
     ) -> Result<Option<Row>, Error> {
-        take_single_row(self.query_ast(query, limit, timeout).await?)
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            let (sql, options) =
+                build_ast_clamped_fetch_options(self.provider_dialect, query, limit, timeout, 2)?;
+            let rows = self
+                .session
+                .fetch_all_async(&sql, options)
+                .await
+                .map_err(Error::from)?;
+            take_single_row(rows)
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        {
+            let _ = (query, limit, timeout);
+            Err(Error::driver_unavailable())
+        }
     }
 
     /// Begins a transaction that borrows this connection.
@@ -1534,7 +2033,34 @@ impl Transaction<'_> {
         limit: RowLimit,
         timeout: Option<Duration>,
     ) -> Result<Option<Row>, Error> {
-        take_single_row(self.query_ast(query, limit, timeout).await?)
+        #[cfg(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        ))]
+        {
+            let (sql, options) =
+                build_ast_clamped_fetch_options(self.provider_dialect, query, limit, timeout, 2)?;
+            let rows = self
+                .tx
+                .fetch_all_async(&sql, options)
+                .await
+                .map_err(Error::from)?;
+            take_single_row(rows)
+        }
+        #[cfg(not(any(
+            feature = "sqlite",
+            feature = "postgres",
+            feature = "mysql",
+            feature = "mariadb",
+            feature = "mssql"
+        )))]
+        {
+            let _ = (query, limit, timeout);
+            Err(Error::driver_unavailable())
+        }
     }
 
     /// Renders and fetches at most the first row of a [`Query`] AST inside this transaction.
@@ -1556,7 +2082,7 @@ impl Transaction<'_> {
         ))]
         {
             let (sql, options) =
-                build_ast_fetch_options(self.provider_dialect, query, limit, timeout)?;
+                build_ast_clamped_fetch_options(self.provider_dialect, query, limit, timeout, 1)?;
             self.tx
                 .fetch_first_async(&sql, options)
                 .await
@@ -1594,7 +2120,7 @@ impl Transaction<'_> {
         ))]
         {
             let (sql, options) =
-                build_ast_fetch_options(self.provider_dialect, query, limit, timeout)?;
+                build_ast_clamped_fetch_options(self.provider_dialect, query, limit, timeout, 2)?;
             self.tx
                 .fetch_one_async(&sql, options)
                 .await

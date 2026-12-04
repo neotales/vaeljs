@@ -576,3 +576,136 @@ async fn unsupported_driver_returns_driver_unavailable_without_leaking_secrets()
         assert!(!text.contains("secret-host.internal"));
     }
 }
+
+#[tokio::test]
+async fn readonly_sqlite_inspection_never_creates_file_or_mutates_journal_mode() {
+    use vaeljs_dbapi::SqliteConfig;
+    use vaeljs_dbapi::migrate::{MigrateOptions, PlanOptions, plan, verify};
+
+    let mig_dir = tempdir().expect("mig dir");
+    write_file(
+        &mig_dir.path().join("0001_init.up.sql"),
+        "CREATE TABLE items (id INTEGER PRIMARY KEY);",
+    );
+    write_file(
+        &mig_dir.path().join("0001_init.down.sql"),
+        "DROP TABLE items;",
+    );
+
+    let db_dir = tempdir().expect("db dir");
+    let missing_db = db_dir.path().join("does_not_exist.sqlite");
+    let cfg = DbConfig::sqlite(SqliteConfig::new(&missing_db));
+
+    let st = status(
+        MigrationTarget::Config(&cfg),
+        MigrationSource::Dir(mig_dir.path()),
+        &MigrateOptions::default(),
+    )
+    .await
+    .expect("status on missing sqlite");
+    assert!(!st.initialized);
+    assert_eq!(st.pending.len(), 1);
+    assert!(!missing_db.exists(), "status must not create missing file");
+
+    let pl = plan(
+        MigrationTarget::Config(&cfg),
+        MigrationSource::Dir(mig_dir.path()),
+        &PlanOptions::default(),
+    )
+    .await
+    .expect("plan on missing sqlite");
+    assert_eq!(pl.steps.len(), 1);
+    assert!(!missing_db.exists(), "plan must not create missing file");
+
+    let vr = verify(
+        MigrationSource::Dir(mig_dir.path()),
+        Some(MigrationTarget::Config(&cfg)),
+        &MigrateOptions::default(),
+    )
+    .await
+    .expect("verify on missing sqlite");
+    assert!(vr.valid);
+    assert!(!missing_db.exists(), "verify must not create missing file");
+
+    // Existing DB in rollback (DELETE) journal mode must stay in DELETE mode after inspection.
+    let existing_db = db_dir.path().join("rollback.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&existing_db).expect("create rollback db");
+        conn.execute_batch(
+            "PRAGMA journal_mode = DELETE; CREATE TABLE t (id INTEGER PRIMARY KEY);",
+        )
+        .expect("init rollback db");
+    }
+    let existing_cfg = DbConfig::sqlite(SqliteConfig::new(&existing_db));
+    let st2 = status(
+        MigrationTarget::Config(&existing_cfg),
+        MigrationSource::Dir(mig_dir.path()),
+        &MigrateOptions::default(),
+    )
+    .await
+    .expect("status on existing rollback db");
+    assert!(!st2.initialized);
+    assert!(!db_dir.path().join("rollback.sqlite-wal").exists());
+    let mode: String = rusqlite::Connection::open(&existing_db)
+        .expect("reopen")
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .expect("journal_mode");
+    assert_eq!(mode.to_lowercase(), "delete");
+}
+
+#[cfg(unix)]
+#[test]
+fn loader_rejects_in_dir_symlinks_with_nofollow_and_enforces_aggregate_cap() {
+    use vaeljs_dbapi::SqliteConfig;
+    use vaeljs_dbapi::migrate::{
+        LoadOptions, MAX_TOTAL_MIGRATION_BYTES, MigrationDef, MigrationFormat, load_migrations_dir,
+    };
+
+    let mig_dir = tempdir().expect("mig dir");
+    let real = mig_dir.path().join("real.sql");
+    write_file(&real, "CREATE TABLE a (id INT);");
+    std::os::unix::fs::symlink(&real, mig_dir.path().join("0001_a.up.sql"))
+        .expect("in-dir symlink");
+    let err = load_migrations_dir(mig_dir.path(), &LoadOptions::default())
+        .expect_err("O_NOFOLLOW must reject symlink migration files");
+    assert_eq!(err.code(), MigrateErrorCode::InvalidMigration);
+
+    // 9 migrations of ~4 MiB each exceed the 32 MiB aggregate cap.
+    let huge_dir = tempdir().expect("huge dir");
+    let chunk = format!("-- {}", "a".repeat(4 * 1024 * 1024 - 16));
+    for v in 1..=9 {
+        write_file(&huge_dir.path().join(format!("{v:04}_big.up.sql")), &chunk);
+    }
+    assert!(9 * chunk.len() > MAX_TOTAL_MIGRATION_BYTES);
+    let agg_err = load_migrations_dir(huge_dir.path(), &LoadOptions::default())
+        .expect_err("aggregate > 32 MiB must fail");
+    assert_eq!(agg_err.code(), MigrateErrorCode::InvalidMigration);
+
+    // Loaded definitions via compile_migrations also enforce 32 MiB aggregate cap.
+    let defs: Vec<MigrationDef> = (1..=9)
+        .map(|v| MigrationDef {
+            version: v,
+            name: format!("big_{v}"),
+            up_sql: chunk.clone(),
+            down_sql: None,
+            checksum: String::new(),
+            baseline: false,
+            format: MigrationFormat::Paired,
+            bound_driver: None,
+        })
+        .collect();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mem = rt
+        .block_on(vaeljs_dbapi::Db::open(&DbConfig::sqlite(
+            SqliteConfig::new(":memory:").with_max_connections(1),
+        )))
+        .unwrap();
+    let loaded_err = rt
+        .block_on(verify(
+            MigrationSource::Loaded(&defs),
+            Some(MigrationTarget::Db(&mem)),
+            &vaeljs_dbapi::migrate::MigrateOptions::default(),
+        ))
+        .expect_err("Loaded > 32 MiB must fail");
+    assert_eq!(loaded_err.code(), MigrateErrorCode::InvalidMigration);
+}

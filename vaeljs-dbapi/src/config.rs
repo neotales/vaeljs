@@ -255,8 +255,8 @@ pub struct NetworkConfig {
 }
 
 impl NetworkConfig {
-    /// Creates network configuration with safe defaults (`tls: false` /
-    /// [`TlsMode::Plaintext`], `max_connections: 5`, `connect_timeout: 15s`).
+    /// Creates network configuration with safe defaults (`tls: true` /
+    /// [`TlsMode::VerifyFull`], `max_connections: 5`, `connect_timeout: 15s`).
     /// The [`DbConfig`] variant supplies the driver; there is no second driver
     /// field that could disagree with it.
     #[must_use]
@@ -272,7 +272,7 @@ impl NetworkConfig {
             database: database.into(),
             user: user.into(),
             password: None,
-            tls_mode: TlsMode::Plaintext,
+            tls_mode: TlsMode::VerifyFull,
             ca_file: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             connect_timeout: Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
@@ -656,8 +656,8 @@ impl DbConfig {
                 return Err(Error::config("tls and tls_mode conflict"));
             }
             (_, Some(mode)) => mode,
-            (Some(true), None) => TlsMode::VerifyFull,
-            (Some(false), None) | (None, None) => TlsMode::Plaintext,
+            (Some(true), None) | (None, None) => TlsMode::VerifyFull,
+            (Some(false), None) => TlsMode::Plaintext,
         };
         let ca_file = match object.get("ca_file") {
             Some(JsonValue::String(value)) => Some(PathBuf::from(value)),

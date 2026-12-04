@@ -38,6 +38,8 @@ mod mssql;
 mod mysql;
 #[cfg(feature = "postgres")]
 mod postgres;
+#[cfg(feature = "sqlite")]
+mod sqlite_mem;
 
 pub use bind::{
     CompiledSql, Dialect, Param, Params, SqlSegment, compile, compile_raw_fragment_for_dialect,

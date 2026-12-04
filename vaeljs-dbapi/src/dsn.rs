@@ -192,8 +192,13 @@ fn parse_network_dsn(dsn: &str, driver: Driver) -> Result<DbConfig, Error> {
             "tls_mode" | "tlsMode" | "sslmode" => {
                 let mode = match val {
                     "verify_full" | "verifyFull" | "verify-full" => TlsMode::VerifyFull,
-                    "insecure" | "require" => TlsMode::Insecure,
+                    "insecure" => TlsMode::Insecure,
                     "plaintext" | "disable" => TlsMode::Plaintext,
+                    "require" => {
+                        return Err(Error::config(
+                            "sslmode=require is ambiguous; specify verify-full, insecure, or disable",
+                        ));
+                    }
                     _ => {
                         return Err(Error::config(
                             "tls_mode/sslmode must be verify_full, insecure, or plaintext",
@@ -210,6 +215,9 @@ fn parse_network_dsn(dsn: &str, driver: Driver) -> Result<DbConfig, Error> {
                     return Err(Error::config(
                         "ca_file must be a non-empty path without NUL",
                     ));
+                }
+                if ca_file.is_some() {
+                    return Err(Error::config("duplicate ca_file query parameter"));
                 }
                 ca_file = Some(val.to_owned());
             }
@@ -250,8 +258,8 @@ fn parse_network_dsn(dsn: &str, driver: Driver) -> Result<DbConfig, Error> {
             return Err(Error::config("tls and tls_mode conflict"));
         }
         (_, Some(mode)) => mode,
-        (Some(true), None) => TlsMode::VerifyFull,
-        (Some(false), None) | (None, None) => TlsMode::Plaintext,
+        (Some(true), None) | (None, None) => TlsMode::VerifyFull,
+        (Some(false), None) => TlsMode::Plaintext,
     };
 
     let mut net = NetworkConfig::new(host, port, database, user).with_tls_mode(tls_mode);

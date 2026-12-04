@@ -255,17 +255,67 @@ fn network_tls_mode_and_ca_file_parse_strictly_with_redaction() {
         TlsMode::Plaintext
     );
 
+    // Omitted tls / tls_mode defaults to VerifyFull (secure-by-default).
+    let default_tls = DbConfig::from_json(
+        r#"{"driver":"postgres","host":"db.internal","database":"app","user":"admin"}"#,
+    )
+    .expect("default verify_full");
+    let default_net = default_tls.network_options().expect("network");
+    assert_eq!(default_net.tls_mode(), TlsMode::VerifyFull);
+    assert!(default_net.tls_enabled());
+
+    // Passing ca_file without explicit tls / tls_mode defaults to VerifyFull and preserves ca_file.
+    let implicit_ca = DbConfig::from_json(
+        r#"{"driver":"postgres","host":"h","database":"d","user":"u","ca_file":"/etc/ssl/ca.pem"}"#,
+    )
+    .expect("ca_file defaults to verify_full");
+    let implicit_ca_net = implicit_ca.network_options().expect("network");
+    assert_eq!(implicit_ca_net.tls_mode(), TlsMode::VerifyFull);
+    assert_eq!(
+        implicit_ca_net.ca_file().and_then(|p| p.to_str()),
+        Some("/etc/ssl/ca.pem")
+    );
+
     for bad in [
         r#"{"driver":"postgres","host":"h","database":"d","user":"u","tls_mode":"require"}"#,
         r#"{"driver":"postgres","host":"h","database":"d","user":"u","tls_mode":true}"#,
         r#"{"driver":"postgres","host":"h","database":"d","user":"u","tls":false,"tls_mode":"verify_full"}"#,
         r#"{"driver":"postgres","host":"h","database":"d","user":"u","tls":true,"tls_mode":"plaintext"}"#,
-        r#"{"driver":"postgres","host":"h","database":"d","user":"u","ca_file":"/etc/ssl/ca.pem"}"#,
+        r#"{"driver":"postgres","host":"h","database":"d","user":"u","tls":false,"ca_file":"/etc/ssl/ca.pem"}"#,
+        r#"{"driver":"postgres","host":"h","database":"d","user":"u","tls_mode":"plaintext","ca_file":"/etc/ssl/ca.pem"}"#,
         r#"{"driver":"mysql","host":"h","database":"d","user":"u","tls_mode":"insecure","ca_file":"/etc/ssl/ca.pem"}"#,
         r#"{"driver":"postgres","host":"h","database":"d","user":"u","tls_mode":"verify_full","ca_file":""}"#,
         r#"{"driver":"postgres","host":"h","database":"d","user":"u","tls_mode":"verify_full","ca_file":123}"#,
     ] {
         let err = DbConfig::from_json(bad).expect_err(bad);
         assert_eq!(err.kind(), ErrorKind::Config, "{bad}");
+    }
+
+    // DSN parsing defaults to VerifyFull, enforces ca_file TLS verification,
+    // rejects duplicate ca_file params, and fails closed on sslmode=require.
+    use vaeljs_dbapi::parse_dsn;
+
+    let pg_dsn = parse_dsn("postgres://u:p@db.internal/app").expect("default dsn");
+    assert_eq!(
+        pg_dsn.network_options().expect("net").tls_mode(),
+        TlsMode::VerifyFull
+    );
+    let ca_dsn = parse_dsn("postgres://u:p@db.internal/app?ca_file=/etc/ssl/ca.pem")
+        .expect("ca_file dsn defaults to verify_full");
+    let ca_net = ca_dsn.network_options().expect("net");
+    assert_eq!(ca_net.tls_mode(), TlsMode::VerifyFull);
+    assert_eq!(
+        ca_net.ca_file().and_then(|p| p.to_str()),
+        Some("/etc/ssl/ca.pem")
+    );
+    for bad_dsn in [
+        "postgres://u:p@db.internal/app?sslmode=require",
+        "postgres://u:p@db.internal/app?sslmode=disable&ca_file=/etc/ssl/ca.pem",
+        "mysql://u:p@db.internal/app?tls=false&ca_file=/etc/ssl/ca.pem",
+        "postgres://u:p@db.internal/app?ca_file=/a.pem&ca_file=/b.pem",
+        "postgres://u:p@db.internal/app?ca_file=/a.pem&sslrootcert=/b.pem",
+    ] {
+        let err = parse_dsn(bad_dsn).expect_err(bad_dsn);
+        assert_eq!(err.kind(), ErrorKind::Config, "{bad_dsn}");
     }
 }

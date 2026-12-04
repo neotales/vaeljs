@@ -1111,6 +1111,8 @@ pub struct DbConfig {
     pub managed_objects: Vec<String>,
     /// Lock wait timeout in milliseconds (`1..=i32::MAX`).
     pub lock_timeout_ms: Option<u64>,
+    /// Version marked as the baseline migration (`1..=i64::MAX`).
+    pub baseline_version: Option<u64>,
     /// Identifier placeholder bindings (`{{key}} -> sql_ident`).
     pub bindings: BTreeMap<String, String>,
 }
@@ -1120,14 +1122,33 @@ const MAX_DB_MANAGED_OBJECTS: usize = 1024;
 const MAX_DB_BINDINGS: usize = 256;
 
 fn contains_url_credentials(value: &str) -> bool {
-    let Some(scheme_sep) = value.find("://") else {
-        return false;
-    };
-    let rest = &value[scheme_sep + 3..];
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    if let Some((userinfo, _host)) = authority.split_once('@') {
-        return userinfo.contains(':');
+    if let Some(scheme_sep) = value.find("://") {
+        let scheme = &value[..scheme_sep];
+        if !scheme.is_empty()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            let rest = &value[scheme_sep + 3..];
+            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            if rest[..authority_end].contains('@') {
+                return true;
+            }
+        }
+    }
+
+    for (idx, _) in value.match_indices('@') {
+        let before = &value[..idx];
+        let seg = before
+            .rsplit(|c: char| c.is_whitespace() || c == '/' || c == '\\')
+            .next()
+            .unwrap_or(before);
+        if let Some((user, pass)) = seg.split_once(':')
+            && !user.is_empty()
+            && !pass.is_empty()
+        {
+            return true;
+        }
     }
     false
 }
@@ -1306,6 +1327,18 @@ fn parse_db(value: &Value) -> Result<DbConfig, Error> {
                     ));
                 }
                 cfg.lock_timeout_ms = Some(ms);
+            }
+            "baselineVersion" => {
+                let v = val.as_u64().ok_or_else(|| {
+                    invalid_field("db", "`db.baselineVersion` must be an unsigned integer")
+                })?;
+                if v == 0 || v > i64::MAX as u64 {
+                    return Err(invalid_field(
+                        "db",
+                        "`db.baselineVersion` must be between 1 and i64::MAX",
+                    ));
+                }
+                cfg.baseline_version = Some(v);
             }
             "bindings" => {
                 let map = val.as_object().ok_or_else(|| {

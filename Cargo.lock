@@ -4800,6 +4800,7 @@ dependencies = [
  "vaeljs-manifest",
  "vaeljs-module-policy",
  "vaeljs-npm",
+ "zeroize",
 ]
 
 [[package]]
@@ -4907,6 +4908,7 @@ dependencies = [
  "neotales-migration-mysql",
  "neotales-migration-postgres",
  "neotales-migration-sqlite",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "tokio",

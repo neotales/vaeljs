@@ -63,9 +63,10 @@ fn program_name_from_arg0(arg0: Option<&OsStr>, default: &str) -> String {
 fn main() -> ExitCode {
     let mut args = std::env::args_os();
     let prog_name = program_name_from_arg0(args.next().as_deref(), DEFAULT_PROG_NAME);
-    let command = match parse_args(args.collect()) {
+    let raw_args: Vec<OsString> = args.collect();
+    let command = match parse_args(raw_args.clone()) {
         Ok(command) => command,
-        Err(message) => return startup_failure(&prog_name, &message),
+        Err(message) => return startup_parse_failure(&prog_name, &raw_args, &message),
     };
 
     match command {
@@ -135,6 +136,47 @@ fn startup_failure(prog_name: &str, message: &str) -> ExitCode {
     eprintln!("{prog_name}: {message}");
     eprintln!("Try '{prog_name} --help'.");
     ExitCode::from(EXIT_STARTUP_FAILURE)
+}
+
+fn startup_parse_failure(prog_name: &str, raw_args: &[OsString], message: &str) -> ExitCode {
+    #[cfg(feature = "vael-db")]
+    {
+        if db_args_want_json(raw_args) {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "ok": false,
+                    "code": "usage",
+                    "error": message,
+                })
+            );
+            return ExitCode::from(EXIT_STARTUP_FAILURE);
+        }
+    }
+    #[cfg(not(feature = "vael-db"))]
+    let _ = raw_args;
+    startup_failure(prog_name, message)
+}
+
+#[cfg(feature = "vael-db")]
+fn db_args_want_json(raw_args: &[OsString]) -> bool {
+    let mut seen_db = false;
+    let mut seen_json = false;
+    for arg in raw_args {
+        if let Some(s) = arg.to_str() {
+            if !seen_db && !s.starts_with('-') {
+                if s == "db" {
+                    seen_db = true;
+                } else {
+                    return false;
+                }
+            }
+            if s == "--json" {
+                seen_json = true;
+            }
+        }
+    }
+    seen_db && seen_json
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2061,6 +2103,7 @@ mod tests {
                             schema: None,
                             module: None,
                             lock_timeout_ms: None,
+                            baseline_version: None,
                             managed_objects: None,
                             bindings: std::collections::BTreeMap::new(),
                         },

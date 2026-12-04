@@ -21,7 +21,7 @@ vael-ansi = ["vaeljs-core/vael-ansi"]
 # Enables `vael:archive` in `vaeljs-core`. Opt-outable with `--no-default-features`.
 vael-archive = ["vaeljs-core/vael-archive"]
 # Enables `vael:db` in `vaeljs-core` and `vjs db migrate`. Opt-outable with `--no-default-features`.
-vael-db = ["vaeljs-core/vael-db", "dep:vaeljs-dbapi", "dep:serde_json", "dep:tokio"]
+vael-db = ["vaeljs-core/vael-db", "dep:vaeljs-dbapi", "dep:serde_json", "dep:tokio", "dep:zeroize"]
 # Opt-in network SQL drivers for `vael:db`.
 vael-db-postgres = ["vael-db", "vaeljs-core/vael-db-postgres"]
 vael-db-mysql = ["vael-db", "vaeljs-core/vael-db-mysql"]
@@ -58,6 +58,7 @@ vaeljs-lsp.workspace = true
 vaeljs-manifest.workspace = true
 # Deterministic shell-style expansion for `vjs test`.
 vaeljs-module-policy = { version = "0.0.0-alpha.1", path = "../vaeljs-module-policy", features = ["test-glob"] }
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 base64.workspace = true

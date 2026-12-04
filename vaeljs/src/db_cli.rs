@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs::File;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -11,15 +12,16 @@ use std::time::Duration;
 use serde_json::{Value as JsonValue, json};
 use vaeljs_dbapi::migrate::{
     DEFAULT_LOCK_TIMEOUT_MS, DEFAULT_MODULE, DownOptions, FlattenBaseline, FlattenOptions,
-    MigrateError, MigrateErrorCode, MigrateOptions, MigrationApplyResult, MigrationPlan,
-    MigrationSource, MigrationStatus, MigrationTarget, MigrationVerifyResult, PlanDirection,
-    PlanOptions, ReconcileOutcome, ScaffoldOptions, ScaffoldedMigration, UpOptions, down, flatten,
-    plan, reconcile, scaffold_migration, status, up, verify,
+    LoadOptions, MigrateError, MigrateErrorCode, MigrateOptions, MigrationApplyResult,
+    MigrationPlan, MigrationSource, MigrationStatus, MigrationTarget, MigrationVerifyResult,
+    PlanDirection, PlanOptions, ReconcileOutcome, ScaffoldOptions, ScaffoldedMigration, UpOptions,
+    down, flatten, load_migrations_dir, plan, reconcile, scaffold_migration, status, up, verify,
 };
-use vaeljs_dbapi::{DbConfig, Driver, NetworkConfig, SqliteConfig, TlsMode, parse_dsn};
+use vaeljs_dbapi::{Db, DbConfig, Driver, NetworkConfig, SqliteConfig, TlsMode, parse_dsn};
 use vaeljs_manifest::{
     DbConfig as ManifestDbConfig, DbDriver, DbTlsMode, Manifest, discover_manifest,
 };
+use zeroize::Zeroizing;
 
 use crate::{ConfigChoice, EXIT_RUNTIME_FAILURE, EXIT_STARTUP_FAILURE};
 
@@ -124,10 +126,19 @@ pub(crate) enum ReconcileArg {
     Reverted,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum UrlSource {
-    Literal(String),
+    Literal(Zeroizing<String>),
     Env(String),
+}
+
+impl fmt::Debug for UrlSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Literal(_) => f.debug_tuple("Literal").field(&"<redacted>").finish(),
+            Self::Env(var) => f.debug_tuple("Env").field(var).finish(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,6 +166,7 @@ pub(crate) struct CommonCliOptions {
     pub schema: Option<String>,
     pub module: Option<String>,
     pub lock_timeout_ms: Option<u64>,
+    pub baseline_version: Option<u64>,
     pub managed_objects: Option<Vec<String>>,
     pub bindings: BTreeMap<String, String>,
 }
@@ -178,6 +190,7 @@ impl CommonCliOptions {
             schema: None,
             module: None,
             lock_timeout_ms: None,
+            baseline_version: None,
             managed_objects: None,
             bindings: BTreeMap::new(),
         }
@@ -486,7 +499,13 @@ fn try_parse_common_flag(
         if common.url.is_some() {
             return Err("`--url` and `--url-env` cannot be combined or repeated".to_string());
         }
-        common.url = Some(UrlSource::Literal(dsn));
+        if url_has_inline_password(&dsn) {
+            return Err(
+                "`--url` must not contain an inline password on argv; pass `--url-env`, `--password-env`, `--password-file`, or set `DATABASE_URL`/`VAELJS_DB_PASSWORD`"
+                    .to_string(),
+            );
+        }
+        common.url = Some(UrlSource::Literal(Zeroizing::new(dsn)));
         return Ok(true);
     }
     if let Some(var) = read_value_for_flag(args, index, value, "--url-env")? {
@@ -598,6 +617,14 @@ fn try_parse_common_flag(
         set_once(&mut common.lock_timeout_ms, ms, "--lock-timeout-ms")?;
         return Ok(true);
     }
+    if let Some(raw_bv) = read_value_for_flag(args, index, value, "--baseline-version")? {
+        let v = parse_version_str(&raw_bv, "--baseline-version")?;
+        if v == 0 {
+            return Err("`--baseline-version` must be at least 1".to_string());
+        }
+        set_once(&mut common.baseline_version, v, "--baseline-version")?;
+        return Ok(true);
+    }
     if let Some(raw_objs) = read_value_for_flag(args, index, value, "--managed-objects")? {
         let objs = parse_managed_objects_csv(&raw_objs)?;
         set_once(&mut common.managed_objects, objs, "--managed-objects")?;
@@ -614,7 +641,36 @@ fn try_parse_common_flag(
     Ok(false)
 }
 
+fn url_has_inline_password(raw: &str) -> bool {
+    if let Some(scheme_sep) = raw.find("://") {
+        let rest = &raw[scheme_sep + 3..];
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some((userinfo, _host)) = authority.split_once('@')
+            && userinfo.contains(':')
+        {
+            return true;
+        }
+    }
+    parse_dsn(raw).is_ok_and(|cfg| {
+        cfg.network_options()
+            .is_some_and(NetworkConfig::has_password)
+    })
+}
+
 fn validate_common_cli_tls(common: &CommonCliOptions) -> Result<(), String> {
+    if common.url.is_some()
+        && (common.driver.is_some()
+            || common.host.is_some()
+            || common.port.is_some()
+            || common.database.is_some()
+            || common.user.is_some())
+    {
+        return Err(
+            "`--url`/`--url-env` cannot be combined with `--driver`, `--host`, `--port`, `--database`, or `--user`"
+                .to_string(),
+        );
+    }
     if common.ca_file.is_some()
         && (common.tls == Some(false)
             || matches!(
@@ -1233,13 +1289,13 @@ fn load_manifest_for_db(choice: &ConfigChoice) -> Result<Option<LoadedManifest>,
 
 #[derive(Default)]
 struct EnvOverrides {
-    url: Option<String>,
+    url: Option<Zeroizing<String>>,
     driver: Option<Driver>,
     host: Option<String>,
     port: Option<u16>,
     database: Option<String>,
     user: Option<String>,
-    password: Option<String>,
+    password: Option<Zeroizing<String>>,
     tls: Option<bool>,
     tls_mode: Option<TlsMode>,
     ca_file: Option<PathBuf>,
@@ -1248,6 +1304,7 @@ struct EnvOverrides {
     schema: Option<String>,
     module: Option<String>,
     lock_timeout_ms: Option<u64>,
+    baseline_version: Option<u64>,
 }
 
 impl EnvOverrides {
@@ -1255,9 +1312,9 @@ impl EnvOverrides {
         let mut out = Self::default();
         if read_url {
             if let Some(val) = read_nonempty_env("VAELJS_DB_URL")? {
-                out.url = Some(val);
+                out.url = Some(Zeroizing::new(val));
             } else if let Some(val) = read_nonempty_env("DATABASE_URL")? {
-                out.url = Some(val);
+                out.url = Some(Zeroizing::new(val));
             }
         }
         if let Some(val) = read_nonempty_env("VAELJS_DB_DRIVER")? {
@@ -1276,7 +1333,7 @@ impl EnvOverrides {
             out.user = Some(val);
         }
         if let Some(val) = read_nonempty_env_allow_empty_check("VAELJS_DB_PASSWORD")? {
-            out.password = Some(val);
+            out.password = Some(Zeroizing::new(val));
         }
         if let Some(val) = std::env::var_os("VAELJS_DB_TLS") {
             out.tls = Some(crate::parse_boolean_env("VAELJS_DB_TLS", &val)?);
@@ -1313,6 +1370,13 @@ impl EnvOverrides {
         }
         if let Some(val) = read_nonempty_env("VAELJS_DB_LOCK_TIMEOUT_MS")? {
             out.lock_timeout_ms = Some(parse_lock_timeout_str(&val, "VAELJS_DB_LOCK_TIMEOUT_MS")?);
+        }
+        if let Some(val) = read_nonempty_env("VAELJS_DB_BASELINE_VERSION")? {
+            let v = parse_version_str(&val, "VAELJS_DB_BASELINE_VERSION")?;
+            if v == 0 {
+                return Err("VAELJS_DB_BASELINE_VERSION must be at least 1".to_string());
+            }
+            out.baseline_version = Some(v);
         }
         Ok(out)
     }
@@ -1357,30 +1421,143 @@ fn read_nonempty_env_allow_empty_check(name: &str) -> Result<Option<String>, Str
     read_nonempty_env(name)
 }
 
-fn read_password_file(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path)
-        .map_err(|_| "`--password-file` could not be accessed".to_string())?;
-    if !meta.is_file() {
-        return Err("`--password-file` must point to a regular file".to_string());
+#[cfg(unix)]
+const fn o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
     }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv64",
+            target_arch = "s390x"
+        )
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "m68k",
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv64",
+                target_arch = "s390x"
+            )
+        )
+    )))]
+    {
+        0
+    }
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+fn open_regular_nofollow(path: &Path) -> Result<(File, fs::Metadata), String> {
+    let pre_meta = fs::symlink_metadata(path)
+        .map_err(|_| "`--password-file` could not be accessed".to_string())?;
+    if is_symlink_or_reparse(&pre_meta) || !pre_meta.is_file() {
+        return Err("`--password-file` must point to a regular non-symlink file".to_string());
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flags = o_nofollow_flag();
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|_| "`--password-file` could not be opened".to_string())?;
+    let post_meta = file
+        .metadata()
+        .map_err(|_| "`--password-file` could not be inspected".to_string())?;
+    if is_symlink_or_reparse(&post_meta) || !post_meta.is_file() {
+        return Err("`--password-file` must point to a regular non-symlink file".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (pre_meta.dev(), pre_meta.ino()) != (post_meta.dev(), post_meta.ino()) {
+            return Err("`--password-file` changed concurrently during open".to_string());
+        }
+    }
+    Ok((file, post_meta))
+}
+
+fn read_password_file(path: &Path) -> Result<Zeroizing<String>, String> {
+    let (file, meta) = open_regular_nofollow(path)?;
     if meta.len() > MAX_PASSWORD_FILE_BYTES as u64 {
         return Err("`--password-file` exceeds maximum size limit".to_string());
     }
-    let file = File::open(path).map_err(|_| "`--password-file` could not be opened".to_string())?;
-    let mut bytes = Vec::new();
+    let mut bytes = Zeroizing::new(Vec::new());
     file.take(MAX_PASSWORD_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "`--password-file` could not be read".to_string())?;
     if bytes.len() > MAX_PASSWORD_FILE_BYTES {
         return Err("`--password-file` exceeds maximum size limit".to_string());
     }
-    let raw = String::from_utf8(bytes)
+    let raw = std::str::from_utf8(&bytes)
         .map_err(|_| "`--password-file` must contain valid UTF-8".to_string())?;
     let trimmed = raw.trim_end_matches(['\r', '\n']);
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("`--password-file` must be non-empty and free of NUL bytes".to_string());
     }
-    Ok(trimmed.to_owned())
+    Ok(Zeroizing::new(trimmed.to_owned()))
 }
 
 fn resolve_migrations_dir(
@@ -1436,7 +1613,6 @@ fn resolve_migrate_options(
         .clone()
         .or_else(|| env.module.clone())
         .or_else(|| db_block.and_then(|db| db.module.clone()))
-        .or_else(|| loaded.map(|l| l.manifest.name.as_str().to_owned()))
         .unwrap_or_else(|| DEFAULT_MODULE.to_owned());
 
     let lock_timeout_ms = cli
@@ -1444,6 +1620,11 @@ fn resolve_migrate_options(
         .or(env.lock_timeout_ms)
         .or_else(|| db_block.and_then(|db| db.lock_timeout_ms))
         .unwrap_or(DEFAULT_LOCK_TIMEOUT_MS);
+
+    let baseline_version = cli
+        .baseline_version
+        .or(env.baseline_version)
+        .or_else(|| db_block.and_then(|db| db.baseline_version));
 
     let managed_objects = cli
         .managed_objects
@@ -1463,7 +1644,7 @@ fn resolve_migrate_options(
         lock_timeout_ms,
         managed_objects,
         bindings,
-        baseline_version: None,
+        baseline_version,
     }
 }
 
@@ -1512,11 +1693,19 @@ fn resolve_db_config(
     let manifest_db = loaded.and_then(|l| l.manifest.db.as_ref());
 
     let base_dsn: Option<DbConfig> = if let Some(url_src) = &cli.url {
-        let dsn = match url_src {
-            UrlSource::Literal(s) => s.clone(),
-            UrlSource::Env(var) => read_nonempty_env(var)?.ok_or_else(|| {
+        let dsn: Zeroizing<String> = match url_src {
+            UrlSource::Literal(s) => {
+                if url_has_inline_password(s) {
+                    return Err(
+                        "`--url` must not contain an inline password on argv; pass `--url-env`, `--password-env`, `--password-file`, or set `DATABASE_URL`/`VAELJS_DB_PASSWORD`"
+                            .to_string(),
+                    );
+                }
+                s.clone()
+            }
+            UrlSource::Env(var) => Zeroizing::new(read_nonempty_env(var)?.ok_or_else(|| {
                 format!("environment variable `{var}` referenced by `--url-env` is not set")
-            })?,
+            })?),
         };
         Some(parse_dsn(&dsn).map_err(|err| format!("{err}"))?)
     } else if cli.driver.is_none()
@@ -1617,23 +1806,31 @@ fn resolve_db_config(
         || env_tls.is_some()
         || env.ca_file.is_some();
 
-    let cli_password = match &cli.password {
-        Some(PasswordSource::Env(var)) => Some(read_nonempty_env(var)?.ok_or_else(|| {
-            format!("environment variable `{var}` referenced by `--password-env` is not set")
-        })?),
+    let cli_password: Option<Zeroizing<String>> = match &cli.password {
+        Some(PasswordSource::Env(var)) => Some(Zeroizing::new(
+            read_nonempty_env(var)?.ok_or_else(|| {
+                format!("environment variable `{var}` referenced by `--password-env` is not set")
+            })?,
+        )),
         Some(PasswordSource::File(path)) => Some(read_password_file(path)?),
         None => None,
     };
     let has_password_override = cli_password.is_some() || env.password.is_some();
+    let manifest_has_net_policy =
+        manifest_db.is_some_and(|m| m.ca_file.is_some() || m.password_env.is_some());
 
-    if base_net.is_some() && !has_non_password_override && !has_password_override {
+    if base_net.is_some()
+        && !has_non_password_override
+        && !has_password_override
+        && !manifest_has_net_policy
+    {
         return Ok(Some(
             base_dsn.expect("base_dsn present when base_net is Some"),
         ));
     }
 
     if base_net.is_some_and(NetworkConfig::has_password)
-        && has_non_password_override
+        && (has_non_password_override || manifest_has_net_policy)
         && !has_password_override
     {
         return Err(
@@ -1684,37 +1881,43 @@ fn resolve_db_config(
         .or(env_tls)
         .or_else(|| base_net.map(NetworkConfig::tls_mode))
         .or(manifest_tls)
-        .unwrap_or(TlsMode::Plaintext);
+        .unwrap_or(TlsMode::VerifyFull);
 
-    let ca_file = if let Some(path) = &cli.ca_file {
-        Some(path.clone())
-    } else if cli_tls.is_some_and(|m| m != TlsMode::VerifyFull) {
-        None
-    } else if let Some(path) = &env.ca_file {
-        Some(path.clone())
-    } else if env_tls.is_some_and(|m| m != TlsMode::VerifyFull) {
-        None
-    } else if let Some(path) = base_net.and_then(NetworkConfig::ca_file) {
-        (tls_mode == TlsMode::VerifyFull).then(|| path.to_path_buf())
-    } else if let Some(lm) = loaded
-        && let Some(raw) = lm.manifest.db.as_ref().and_then(|db| db.ca_file.as_deref())
-    {
-        (tls_mode == TlsMode::VerifyFull).then(|| resolve_relative_manifest_path(lm, raw))
-    } else {
-        None
-    };
+    let ca_file = cli
+        .ca_file
+        .clone()
+        .or_else(|| env.ca_file.clone())
+        .or_else(|| {
+            base_net
+                .and_then(NetworkConfig::ca_file)
+                .map(Path::to_path_buf)
+        })
+        .or_else(|| {
+            loaded.and_then(|lm| {
+                lm.manifest
+                    .db
+                    .as_ref()
+                    .and_then(|db| db.ca_file.as_deref())
+                    .map(|raw| resolve_relative_manifest_path(lm, raw))
+            })
+        });
 
-    let password = if let Some(pw) = cli_password {
-        Some(pw)
-    } else if let Some(pw) = &env.password {
-        Some(pw.clone())
-    } else if let Some(env_name) = manifest_db.and_then(|db| db.password_env.as_deref()) {
-        Some(read_nonempty_env(env_name)?.ok_or_else(|| {
+    if ca_file.is_some() && tls_mode != TlsMode::VerifyFull {
+        return Err("`caFile` / `--ca-file` requires `verifyFull` TLS mode".to_string());
+    }
+
+    let password: Option<Zeroizing<String>> =
+        if let Some(pw) = cli_password {
+            Some(pw)
+        } else if let Some(pw) = &env.password {
+            Some(pw.clone())
+        } else if let Some(env_name) = manifest_db.and_then(|db| db.password_env.as_deref()) {
+            Some(Zeroizing::new(read_nonempty_env(env_name)?.ok_or_else(|| {
             format!("environment variable `{env_name}` referenced by `db.passwordEnv` is not set")
-        })?)
-    } else {
-        None
-    };
+        })?))
+        } else {
+            None
+        };
 
     let mut net = NetworkConfig::new(host, port, database, user).with_tls_mode(tls_mode);
     if let Some(base) = base_net {
@@ -1723,7 +1926,7 @@ fn resolve_db_config(
             .with_connect_timeout(base.connect_timeout());
     }
     if let Some(pw) = password {
-        net = net.password(pw);
+        net = net.password(pw.as_str());
     }
     if let Some(ca) = ca_file {
         net = net.with_ca_file(ca);
@@ -1778,11 +1981,11 @@ fn run_migrate_request(prog_name: &str, req: MigrateRequest) -> ExitCode {
         } => {
             let loaded = match load_manifest_for_db(&config) {
                 Ok(m) => m,
-                Err(msg) => return exit_err(prog_name, &msg, EXIT_STARTUP_FAILURE),
+                Err(msg) => return exit_err(prog_name, "config", &msg, EXIT_STARTUP_FAILURE, json),
             };
             let env_dir = match read_nonempty_env("VAELJS_DB_DIR") {
                 Ok(val) => val.map(PathBuf::from),
-                Err(msg) => return exit_err(prog_name, &msg, EXIT_STARTUP_FAILURE),
+                Err(msg) => return exit_err(prog_name, "config", &msg, EXIT_STARTUP_FAILURE, json),
             };
             let target_dir =
                 resolve_migrations_dir(dir.as_deref(), env_dir.as_deref(), loaded.as_ref());
@@ -1808,23 +2011,25 @@ fn run_migrate_request(prog_name: &str, req: MigrateRequest) -> ExitCode {
                         }
                         _ => EXIT_RUNTIME_FAILURE,
                     };
-                    exit_err(prog_name, &err.to_string(), code)
+                    exit_err(prog_name, err.code().as_str(), &err.to_string(), code, json)
                 }
             }
         }
         MigrateRequest::Status { common, json } => {
             let (cfg, dir, opts) = match resolve_runtime_inputs(&common, true) {
                 Ok(v) => v,
-                Err(msg) => return exit_err(prog_name, &msg, EXIT_STARTUP_FAILURE),
+                Err(msg) => return exit_err(prog_name, "config", &msg, EXIT_STARTUP_FAILURE, json),
             };
             let Some(cfg) = cfg else {
                 return exit_err(
                     prog_name,
+                    "config",
                     "missing database configuration; pass `--url`, `--driver`, set `DATABASE_URL`/`VAELJS_DB_URL`, or configure `db` in `vael.jsonc`",
                     EXIT_STARTUP_FAILURE,
+                    json,
                 );
             };
-            run_async_migrate(prog_name, async {
+            run_async_migrate(prog_name, json, async {
                 let res = status(
                     MigrationTarget::Config(&cfg),
                     MigrationSource::Dir(&dir),
@@ -1849,13 +2054,15 @@ fn run_migrate_request(prog_name: &str, req: MigrateRequest) -> ExitCode {
         } => {
             let (cfg, dir, opts) = match resolve_runtime_inputs(&common, true) {
                 Ok(v) => v,
-                Err(msg) => return exit_err(prog_name, &msg, EXIT_STARTUP_FAILURE),
+                Err(msg) => return exit_err(prog_name, "config", &msg, EXIT_STARTUP_FAILURE, json),
             };
             let Some(cfg) = cfg else {
                 return exit_err(
                     prog_name,
+                    "config",
                     "missing database configuration; pass `--url`, `--driver`, set `DATABASE_URL`/`VAELJS_DB_URL`, or configure `db` in `vael.jsonc`",
                     EXIT_STARTUP_FAILURE,
+                    json,
                 );
             };
             let plan_opts = PlanOptions {
@@ -1867,7 +2074,7 @@ fn run_migrate_request(prog_name: &str, req: MigrateRequest) -> ExitCode {
                 step,
                 to,
             };
-            run_async_migrate(prog_name, async {
+            run_async_migrate(prog_name, json, async {
                 let res = plan(
                     MigrationTarget::Config(&cfg),
                     MigrationSource::Dir(&dir),
@@ -1889,9 +2096,9 @@ fn run_migrate_request(prog_name: &str, req: MigrateRequest) -> ExitCode {
         } => {
             let (cfg, dir, opts) = match resolve_runtime_inputs(&common, !offline) {
                 Ok(v) => v,
-                Err(msg) => return exit_err(prog_name, &msg, EXIT_STARTUP_FAILURE),
+                Err(msg) => return exit_err(prog_name, "config", &msg, EXIT_STARTUP_FAILURE, json),
             };
-            run_async_migrate(prog_name, async {
+            run_async_migrate(prog_name, json, async {
                 let target = if offline {
                     None
                 } else {
@@ -1915,16 +2122,18 @@ fn run_migrate_request(prog_name: &str, req: MigrateRequest) -> ExitCode {
         } => {
             let (cfg, dir, opts) = match resolve_runtime_inputs(&common, true) {
                 Ok(v) => v,
-                Err(msg) => return exit_err(prog_name, &msg, EXIT_STARTUP_FAILURE),
+                Err(msg) => return exit_err(prog_name, "config", &msg, EXIT_STARTUP_FAILURE, json),
             };
             let Some(cfg) = cfg else {
                 return exit_err(
                     prog_name,
+                    "config",
                     "missing database configuration; pass `--url`, `--driver`, set `DATABASE_URL`/`VAELJS_DB_URL`, or configure `db` in `vael.jsonc`",
                     EXIT_STARTUP_FAILURE,
+                    json,
                 );
             };
-            run_async_migrate(prog_name, async {
+            run_async_migrate(prog_name, json, async {
                 if dry_run {
                     let plan_opts = PlanOptions {
                         common: opts,
@@ -1973,16 +2182,18 @@ fn run_migrate_request(prog_name: &str, req: MigrateRequest) -> ExitCode {
         } => {
             let (cfg, dir, opts) = match resolve_runtime_inputs(&common, true) {
                 Ok(v) => v,
-                Err(msg) => return exit_err(prog_name, &msg, EXIT_STARTUP_FAILURE),
+                Err(msg) => return exit_err(prog_name, "config", &msg, EXIT_STARTUP_FAILURE, json),
             };
             let Some(cfg) = cfg else {
                 return exit_err(
                     prog_name,
+                    "config",
                     "missing database configuration; pass `--url`, `--driver`, set `DATABASE_URL`/`VAELJS_DB_URL`, or configure `db` in `vael.jsonc`",
                     EXIT_STARTUP_FAILURE,
+                    json,
                 );
             };
-            run_async_migrate(prog_name, async {
+            run_async_migrate(prog_name, json, async {
                 if dry_run {
                     let plan_opts = PlanOptions {
                         common: opts,
@@ -2030,40 +2241,27 @@ fn run_migrate_request(prog_name: &str, req: MigrateRequest) -> ExitCode {
         } => {
             let (cfg, dir, opts) = match resolve_runtime_inputs(&common, true) {
                 Ok(v) => v,
-                Err(msg) => return exit_err(prog_name, &msg, EXIT_STARTUP_FAILURE),
+                Err(msg) => return exit_err(prog_name, "config", &msg, EXIT_STARTUP_FAILURE, json),
             };
             let Some(cfg) = cfg else {
                 return exit_err(
                     prog_name,
+                    "config",
                     "missing database configuration; pass `--url`, `--driver`, set `DATABASE_URL`/`VAELJS_DB_URL`, or configure `db` in `vael.jsonc`",
                     EXIT_STARTUP_FAILURE,
+                    json,
                 );
             };
-            run_async_migrate(prog_name, async {
-                let st = status(
-                    MigrationTarget::Config(&cfg),
-                    MigrationSource::Dir(&dir),
-                    &opts,
-                )
-                .await?;
-                if st.dirty.is_some() {
-                    return Err(
-                        // Re-trigger the standard Dirty error from plan()
-                        plan(
-                            MigrationTarget::Config(&cfg),
-                            MigrationSource::Dir(&dir),
-                            &PlanOptions {
-                                common: opts.clone(),
-                                direction: PlanDirection::Down,
-                                step: None,
-                                to: Some(0),
-                            },
-                        )
-                        .await
-                        .expect_err("dirty status must fail plan"),
-                    );
-                }
-                if !st.initialized || st.applied.is_empty() {
+            run_async_migrate(prog_name, json, async {
+                let defs = load_migrations_dir(
+                    &dir,
+                    &LoadOptions {
+                        bindings: opts.bindings.clone(),
+                        baseline_version: opts.baseline_version,
+                        dialect: Some(cfg.driver()),
+                    },
+                )?;
+                let emit_empty = |st: &MigrationStatus| {
                     if dry_run {
                         let empty_plan = MigrationPlan {
                             driver: st.driver,
@@ -2091,47 +2289,118 @@ fn run_migrate_request(prog_name: &str, req: MigrateRequest) -> ExitCode {
                             print_apply_text(&empty_apply);
                         }
                     }
+                };
+                let reset_target = opts.baseline_version.unwrap_or(0);
+
+                if cfg.driver() == Driver::Sqlite {
+                    let st = status(
+                        MigrationTarget::Config(&cfg),
+                        MigrationSource::Loaded(&defs),
+                        &opts,
+                    )
+                    .await?;
+                    if st.dirty.is_some() {
+                        return Err(MigrateError::dirty_ledger());
+                    }
+                    if !st.initialized || st.applied.is_empty() {
+                        emit_empty(&st);
+                        return Ok(());
+                    }
+                    if dry_run {
+                        let plan_opts = PlanOptions {
+                            common: opts,
+                            direction: PlanDirection::Down,
+                            step: None,
+                            to: Some(reset_target),
+                        };
+                        let res = plan(
+                            MigrationTarget::Config(&cfg),
+                            MigrationSource::Loaded(&defs),
+                            &plan_opts,
+                        )
+                        .await?;
+                        if json {
+                            print_json(&plan_json(&res, true, false));
+                        } else {
+                            print_plan_text(&res, true, false);
+                        }
+                    } else {
+                        let down_opts = DownOptions {
+                            common: opts,
+                            step: None,
+                            to: Some(reset_target),
+                        };
+                        let res = down(
+                            MigrationTarget::Config(&cfg),
+                            MigrationSource::Loaded(&defs),
+                            &down_opts,
+                        )
+                        .await?;
+                        if json {
+                            print_json(&apply_json(&res));
+                        } else {
+                            print_apply_text(&res);
+                        }
+                    }
                     return Ok(());
                 }
 
-                let reset_target = opts.baseline_version.unwrap_or(0);
-                if dry_run {
-                    let plan_opts = PlanOptions {
-                        common: opts,
-                        direction: PlanDirection::Down,
-                        step: None,
-                        to: Some(reset_target),
-                    };
-                    let res = plan(
-                        MigrationTarget::Config(&cfg),
-                        MigrationSource::Dir(&dir),
-                        &plan_opts,
+                let db = Db::open(&cfg).await.map_err(MigrateError::from)?;
+                let inner_res = async {
+                    let st = status(
+                        MigrationTarget::Db(&db),
+                        MigrationSource::Loaded(&defs),
+                        &opts,
                     )
                     .await?;
-                    if json {
-                        print_json(&plan_json(&res, true, false));
-                    } else {
-                        print_plan_text(&res, true, false);
+                    if st.dirty.is_some() {
+                        return Err(MigrateError::dirty_ledger());
                     }
-                } else {
-                    let down_opts = DownOptions {
-                        common: opts,
-                        step: None,
-                        to: Some(reset_target),
-                    };
-                    let res = down(
-                        MigrationTarget::Config(&cfg),
-                        MigrationSource::Dir(&dir),
-                        &down_opts,
-                    )
-                    .await?;
-                    if json {
-                        print_json(&apply_json(&res));
-                    } else {
-                        print_apply_text(&res);
+                    if !st.initialized || st.applied.is_empty() {
+                        emit_empty(&st);
+                        return Ok(());
                     }
+                    if dry_run {
+                        let plan_opts = PlanOptions {
+                            common: opts,
+                            direction: PlanDirection::Down,
+                            step: None,
+                            to: Some(reset_target),
+                        };
+                        let res = plan(
+                            MigrationTarget::Db(&db),
+                            MigrationSource::Loaded(&defs),
+                            &plan_opts,
+                        )
+                        .await?;
+                        if json {
+                            print_json(&plan_json(&res, true, false));
+                        } else {
+                            print_plan_text(&res, true, false);
+                        }
+                    } else {
+                        let down_opts = DownOptions {
+                            common: opts,
+                            step: None,
+                            to: Some(reset_target),
+                        };
+                        let res = down(
+                            MigrationTarget::Db(&db),
+                            MigrationSource::Loaded(&defs),
+                            &down_opts,
+                        )
+                        .await?;
+                        if json {
+                            print_json(&apply_json(&res));
+                        } else {
+                            print_apply_text(&res);
+                        }
+                    }
+                    Ok(())
                 }
-                Ok(())
+                .await;
+                db.close().await;
+                inner_res
             })
         }
         MigrateRequest::Flatten {
@@ -2143,19 +2412,21 @@ fn run_migrate_request(prog_name: &str, req: MigrateRequest) -> ExitCode {
         } => {
             let (cfg, dir, opts) = match resolve_runtime_inputs(&common, true) {
                 Ok(v) => v,
-                Err(msg) => return exit_err(prog_name, &msg, EXIT_STARTUP_FAILURE),
+                Err(msg) => return exit_err(prog_name, "config", &msg, EXIT_STARTUP_FAILURE, json),
             };
             let Some(cfg) = cfg else {
                 return exit_err(
                     prog_name,
+                    "config",
                     "missing database configuration; pass `--url`, `--driver`, set `DATABASE_URL`/`VAELJS_DB_URL`, or configure `db` in `vael.jsonc`",
                     EXIT_STARTUP_FAILURE,
+                    json,
                 );
             };
             let driver = cfg.driver();
             let module = opts.module.clone();
             let table = opts.table.clone();
-            run_async_migrate(prog_name, async {
+            run_async_migrate(prog_name, json, async {
                 flatten(
                     MigrationTarget::Config(&cfg),
                     FlattenOptions {
@@ -2192,13 +2463,15 @@ fn run_migrate_request(prog_name: &str, req: MigrateRequest) -> ExitCode {
         } => {
             let (cfg, dir, opts) = match resolve_runtime_inputs(&common, true) {
                 Ok(v) => v,
-                Err(msg) => return exit_err(prog_name, &msg, EXIT_STARTUP_FAILURE),
+                Err(msg) => return exit_err(prog_name, "config", &msg, EXIT_STARTUP_FAILURE, json),
             };
             let Some(cfg) = cfg else {
                 return exit_err(
                     prog_name,
+                    "config",
                     "missing database configuration; pass `--url`, `--driver`, set `DATABASE_URL`/`VAELJS_DB_URL`, or configure `db` in `vael.jsonc`",
                     EXIT_STARTUP_FAILURE,
+                    json,
                 );
             };
             let driver = cfg.driver();
@@ -2212,7 +2485,7 @@ fn run_migrate_request(prog_name: &str, req: MigrateRequest) -> ExitCode {
                 ReconcileArg::Applied => "applied",
                 ReconcileArg::Reverted => "reverted",
             };
-            run_async_migrate(prog_name, async {
+            run_async_migrate(prog_name, json, async {
                 reconcile(
                     MigrationTarget::Config(&cfg),
                     MigrationSource::Dir(&dir),
@@ -2259,7 +2532,7 @@ fn resolve_runtime_inputs(
     Ok((cfg, dir, opts))
 }
 
-fn run_async_migrate<F>(prog_name: &str, fut: F) -> ExitCode
+fn run_async_migrate<F>(prog_name: &str, json: bool, fut: F) -> ExitCode
 where
     F: std::future::Future<Output = Result<(), MigrateError>>,
 {
@@ -2271,19 +2544,38 @@ where
         Err(err) => {
             return exit_err(
                 prog_name,
+                "runtime",
                 &format!("failed to start async runtime: {err}"),
                 EXIT_RUNTIME_FAILURE,
+                json,
             );
         }
     };
     match rt.block_on(fut) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(err) => exit_err(prog_name, &err.to_string(), migrate_error_exit_code(err)),
+        Err(err) => exit_err(
+            prog_name,
+            err.code().as_str(),
+            &err.to_string(),
+            migrate_error_exit_code(err),
+            json,
+        ),
     }
 }
 
-fn exit_err(prog_name: &str, message: &str, code: u8) -> ExitCode {
-    eprintln!("{prog_name}: {message}");
+fn exit_err(prog_name: &str, err_code: &str, message: &str, code: u8, json: bool) -> ExitCode {
+    if json {
+        eprintln!(
+            "{}",
+            json!({
+                "ok": false,
+                "code": err_code,
+                "error": message,
+            })
+        );
+    } else {
+        eprintln!("{prog_name}: {message}");
+    }
     ExitCode::from(code)
 }
 
@@ -2303,7 +2595,7 @@ fn scaffold_json(res: &ScaffoldedMigration, single_file: bool) -> JsonValue {
     json!({
         "version": res.version,
         "name": res.name,
-        "format": if single_file { "single_file" } else { "paired" },
+        "format": if single_file { "single" } else { "paired" },
         "createdPaths": paths,
     })
 }
@@ -2590,15 +2882,16 @@ Common Options:
   --tls / --no-tls     enable verified TLS or use plaintext TCP
   --tls-mode <mode>    verifyFull | insecure | plaintext
   --ca-file <path>     PEM CA certificate bundle for verifyFull TLS
-  --dir <path>         migrations directory (default ./migrations)
-  --table <name>       ledger table name (default _vael_migrations)
-  --schema <name>      ledger/default schema (Postgres: public, MSSQL: dbo)
-  --module <name>      module identity in multi-module ledger
-  --lock-timeout-ms N  migration lock wait timeout in milliseconds (default 30000)
-  --managed-objects L  comma-separated managed object names (table or schema.table)
-  --bind <key=ident>   identifier binding (repeatable)
-  --json               emit machine-readable JSON on stdout
-  -h, --help           show this help (or run `{prog_name} db migrate <subcommand> --help`)
+  --dir <path>              migrations directory (default ./migrations)
+  --table <name>            ledger table name (default _vael_migrations)
+  --schema <name>           ledger/default schema (Postgres: public, MSSQL: dbo)
+  --module <name>           module identity in multi-module ledger (default app)
+  --baseline-version <n>    version marked as flatten baseline (or VAELJS_DB_BASELINE_VERSION / db.baselineVersion)
+  --lock-timeout-ms N       migration lock wait timeout in milliseconds (default 30000)
+  --managed-objects L       comma-separated managed object names (table or schema.table)
+  --bind <key=ident>        identifier binding (repeatable)
+  --json                    emit JSON on stdout (errors as JSON on stderr)
+  -h, --help                show this help (or run `{prog_name} db migrate <subcommand> --help`)
 
 Environment & Config Precedence:
   CLI flags > VAELJS_DB_URL / DATABASE_URL / VAELJS_DB_* > vael.jsonc `db` section.
@@ -2718,7 +3011,7 @@ Options:
         MigrateSubcommand::Reset => format!(
             "\
 vaeljs {ver}
-Roll back all applied migrations down to baseline.
+Roll back all applied migrations down to baseline (no-op on empty/uninitialized databases).
 
 Usage:
   {prog_name} db migrate reset --yes [options]
@@ -2892,8 +3185,57 @@ mod tests {
             .as_slice(),
             ["migrate", "status", "--config", "a.jsonc", "--no-config"].as_slice(),
             ["migrate", "new", "../bad"].as_slice(),
+            [
+                "migrate",
+                "status",
+                "--url",
+                "postgres://alice:secret123@db.internal/app",
+            ]
+            .as_slice(),
+            [
+                "migrate",
+                "status",
+                "--url",
+                "sqlite::memory:",
+                "--driver",
+                "postgres",
+            ]
+            .as_slice(),
+            [
+                "migrate",
+                "status",
+                "--url-env",
+                "DATABASE_URL",
+                "--host",
+                "db.internal",
+            ]
+            .as_slice(),
+            ["migrate", "status", "--baseline-version", "0"].as_slice(),
         ] {
             parse_db_args(&os_args(argv), ConfigChoice::Auto).expect_err(&format!("{argv:?}"));
+        }
+    }
+
+    #[test]
+    fn url_source_debug_redacts_literal_and_parses_baseline_version() {
+        let src = UrlSource::Literal(Zeroizing::new("postgres://user@host.secret/db".to_owned()));
+        let dbg = format!("{src:?}");
+        assert!(!dbg.contains("host.secret"), "{dbg}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+
+        let cmd = parse_db_args(
+            &os_args(&["migrate", "status", "--baseline-version", "3"]),
+            ConfigChoice::Auto,
+        )
+        .expect("baseline-version");
+        match cmd {
+            DbCommand::Migrate(req) => match *req {
+                MigrateRequest::Status { common, .. } => {
+                    assert_eq!(common.baseline_version, Some(3));
+                }
+                other => panic!("unexpected: {other:?}"),
+            },
+            other => panic!("unexpected: {other:?}"),
         }
     }
 }

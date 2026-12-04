@@ -734,3 +734,114 @@ async fn phase2_query_ast_and_transaction_savepoints_work_on_sqlite() {
     assert_eq!(db.execute_query(&del, None).await.expect("delete ast"), 1);
     assert_eq!(count_users(&db).await, 1);
 }
+
+#[tokio::test]
+async fn in_memory_sqlite_survives_syntax_and_constraint_errors() {
+    use vaeljs_dbapi::{DbConfig, SqliteConfig};
+
+    let mem = Db::open(&DbConfig::sqlite(
+        SqliteConfig::new(":memory:").with_max_connections(1),
+    ))
+    .await
+    .expect("open :memory:");
+    mem.execute(
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)",
+        &Params::none(),
+    )
+    .await
+    .expect("create table");
+    mem.execute(
+        "INSERT INTO notes (id, body) VALUES (1, 'keep me')",
+        &Params::none(),
+    )
+    .await
+    .expect("insert 1");
+
+    let syntax_err = mem
+        .execute("THIS IS NOT SQL", &Params::none())
+        .await
+        .expect_err("syntax error");
+    assert_eq!(syntax_err.kind(), ErrorKind::Database);
+
+    let constraint_err = mem
+        .execute(
+            "INSERT INTO notes (id, body) VALUES (1, 'duplicate')",
+            &Params::none(),
+        )
+        .await
+        .expect_err("pk violation");
+    assert_eq!(constraint_err.kind(), ErrorKind::Database);
+    assert_eq!(
+        constraint_err.database_kind(),
+        Some(ProviderErrorKind::Constraint)
+    );
+
+    let row = mem
+        .query_one("SELECT body FROM notes WHERE id = 1", &Params::none())
+        .await
+        .expect("table and row must survive errors")
+        .expect("row");
+    assert_eq!(row.read::<String>("body").expect("body"), "keep me");
+    mem.close().await;
+}
+
+#[tokio::test]
+async fn ast_single_row_queries_clamp_limit_on_large_tables_without_overflow() {
+    use vaeljs_dbapi::query::Select;
+    use vaeljs_dbapi::query::prelude::col;
+
+    let directory = TempDir::new().expect("temp dir");
+    let db = open(&directory, "large_clamp.db").await;
+    db.execute("CREATE TABLE big (id INTEGER PRIMARY KEY)", &Params::none())
+        .await
+        .expect("create big");
+    db.execute(
+        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 1200) \
+         INSERT INTO big (id) SELECT x FROM cnt",
+        &Params::none(),
+    )
+    .await
+    .expect("seed 1200 rows");
+
+    let sel = Select::new()
+        .from("big")
+        .columns(["id"])
+        .expect("columns")
+        .order_asc("id");
+
+    // Default RowLimit has max_rows = 1000, so without backend LIMIT clamping this would Overflow.
+    let first = db
+        .query_first_ast(&sel, RowLimit::default(), None)
+        .await
+        .expect("query_first_ast must clamp to LIMIT 1")
+        .expect("first row");
+    assert_eq!(first.read::<i64>("id").expect("id"), 1);
+
+    let err_one = db
+        .query_one_ast(&sel, RowLimit::default(), None)
+        .await
+        .expect_err("query_one_ast on 1200 rows must return Cardinality, not Overflow");
+    assert_eq!(err_one.kind(), ErrorKind::Cardinality);
+
+    let err_strict = db
+        .query_strict_one_ast(&sel, RowLimit::default(), None)
+        .await
+        .expect_err("query_strict_one_ast on 1200 rows must return TooManyRows, not Overflow");
+    assert_eq!(err_strict.kind(), ErrorKind::Database);
+    assert_eq!(
+        err_strict.database_kind(),
+        Some(ProviderErrorKind::TooManyRows)
+    );
+
+    let single_sel = Select::new()
+        .from("big")
+        .columns(["id"])
+        .expect("columns")
+        .where_expr(col("id").eq(42_i64))
+        .to_owned();
+    let one = db
+        .query_strict_one_ast(&single_sel, RowLimit::default(), None)
+        .await
+        .expect("single matching row");
+    assert_eq!(one.read::<i64>("id").expect("id"), 42);
+}

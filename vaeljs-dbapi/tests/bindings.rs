@@ -518,3 +518,90 @@ fn postgres_identifier_ending_in_dollar_e_does_not_trigger_escape_string() {
     .expect_err("a$u&'...' must not be treated as U&'...' string");
     assert_eq!(unicode_err.kind(), ErrorKind::Sql);
 }
+
+#[test]
+fn cross_segment_unclosed_line_comments_are_rejected() {
+    use vaeljs_dbapi::{ProviderDialect, SqlSegment, compile_segments};
+
+    for dialect in [
+        ProviderDialect::Sqlite,
+        ProviderDialect::Postgres,
+        ProviderDialect::MySql,
+        ProviderDialect::Mssql,
+    ] {
+        // `--` without newline before a following Param/Ident/Raw segment must fail closed.
+        let err_param = compile_segments(
+            &[
+                SqlSegment::Text("SELECT * FROM users WHERE id = 1 -- hidden".into()),
+                SqlSegment::Param(Param::I64(42)),
+            ],
+            dialect,
+        )
+        .expect_err("unclosed -- before Param must fail");
+        assert_eq!(err_param.kind(), ErrorKind::Sql, "{dialect:?}");
+
+        let err_ident = compile_segments(
+            &[
+                SqlSegment::Text("SELECT * FROM -- hidden".into()),
+                SqlSegment::Ident {
+                    table: None,
+                    column: "users".into(),
+                },
+            ],
+            dialect,
+        )
+        .expect_err("unclosed -- before Ident must fail");
+        assert_eq!(err_ident.kind(), ErrorKind::Sql, "{dialect:?}");
+
+        let err_raw = compile_segments(
+            &[
+                SqlSegment::Raw {
+                    sql: "SELECT 1 -- hidden".into(),
+                    params: Vec::new(),
+                },
+                SqlSegment::Text(" UNION SELECT 2".into()),
+            ],
+            dialect,
+        )
+        .expect_err("unclosed -- inside Raw before Text must fail");
+        assert_eq!(err_raw.kind(), ErrorKind::Sql, "{dialect:?}");
+
+        // With a newline terminating the comment, subsequent segments compile cleanly.
+        let ok = compile_segments(
+            &[
+                SqlSegment::Text("SELECT * FROM users -- safe\nWHERE id = ".into()),
+                SqlSegment::Param(Param::I64(7)),
+            ],
+            dialect,
+        )
+        .expect("newline closes -- comment");
+        assert_eq!(ok.parameters().len(), 1, "{dialect:?}");
+    }
+
+    // MySQL `#` line comment unclosed across segments must fail closed.
+    let mysql_hash_err = compile_segments(
+        &[
+            SqlSegment::Text("SELECT 1 # unclosed".into()),
+            SqlSegment::Param(Param::I64(1)),
+        ],
+        ProviderDialect::MySql,
+    )
+    .expect_err("unclosed MySQL # comment before Param must fail");
+    assert_eq!(mysql_hash_err.kind(), ErrorKind::Sql);
+}
+
+#[test]
+fn mssql_line_comments_terminate_on_bare_carriage_return() {
+    let err = compile(
+        "SELECT 1 -- comment\r; DROP TABLE users",
+        &Params::none(),
+        Dialect::Mssql,
+    )
+    .expect_err("bare CR terminates MSSQL -- comment before ; DROP");
+    assert_eq!(err.kind(), ErrorKind::Sql);
+
+    let compiled = compile("SELECT 1 -- comment\r, @id", &id(9), Dialect::Mssql)
+        .expect("placeholder after bare CR must still bind");
+    assert_eq!(compiled.sql(), "SELECT 1 -- comment\r, @p1");
+    assert_eq!(compiled.parameters().len(), 1);
+}

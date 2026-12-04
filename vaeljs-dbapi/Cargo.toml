@@ -17,7 +17,7 @@ categories = ["database"]
 # JavaScript, or V8 dependency exists in this crate, so the default graph stays
 # a plain Rust database library.
 default = ["sqlite"]
-sqlite = ["dep:neotales-dbapi-sqlite", "dep:neotales-migration-sqlite"]
+sqlite = ["dep:neotales-dbapi-sqlite", "dep:neotales-migration-sqlite", "dep:rusqlite"]
 postgres = ["dep:neotales-dbapi-postgres", "dep:neotales-migration-postgres", "dep:tokio"]
 mysql = ["dep:neotales-dbapi-mysql", "dep:neotales-migration-mysql", "dep:tokio"]
 mariadb = ["dep:neotales-dbapi-mariadb", "dep:neotales-migration-mariadb", "dep:neotales-dbapi-mysql", "dep:tokio"]
@@ -30,6 +30,7 @@ neotales-migration.workspace = true
 serde_json.workspace = true
 url.workspace = true
 neotales-dbapi-sqlite = { workspace = true, optional = true }
+rusqlite = { version = "0.43", default-features = false, features = ["cache", "column_decltype", "hooks", "bundled"], optional = true }
 neotales-dbapi-postgres = { workspace = true, optional = true }
 neotales-dbapi-mysql = { workspace = true, optional = true }
 neotales-dbapi-mariadb = { workspace = true, optional = true }
