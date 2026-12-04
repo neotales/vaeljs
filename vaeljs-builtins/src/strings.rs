@@ -12,7 +12,7 @@
 //! `String.prototype.indexOf`, not Unicode code point offsets.
 //!
 //! Folded matching compares Unicode simple case-folding equivalence from the
-//! generated table in [`case_fold`]. That is the same relation the previous
+//! generated table in `case_fold`. That is the same relation the previous
 //! ECMAScript implementation obtained from the engine's `/iu`
 //! canonicalization. It is locale-independent and is not a `toLowerCase()`
 //! comparison: `"K"` equals U+212A KELVIN SIGN and `"s"` equals U+017F LATIN
