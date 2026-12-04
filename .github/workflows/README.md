@@ -1,12 +1,12 @@
 # GitHub Actions Workflows
 
-All GitHub Actions referenced in `ci.yml`, `release.yml`, `security.yml`, and `nightly-smoke.yml`
+All GitHub Actions referenced in `ci.yml`, `release.yml`, `publish-crates.yml`, `security.yml`, and `nightly-smoke.yml`
 are pinned by immutable 40-character commit SHAs to Node 24 releases
 (`actions/checkout` v7.0.1, `actions/upload-artifact` v7.0.2,
 `actions/download-artifact` v8.0.2, `Swatinem/rust-cache` v2.9.3,
 `taiki-e/install-action` v2.90.11, `anchore/sbom-action` v0.24.4,
-`actions/attest-build-provenance` v4.2.2, `actions/attest-sbom` v4.1.0, and
-`github/codeql-action` v4.39.5).
+`actions/attest-build-provenance` v4.2.2, `actions/attest-sbom` v4.1.0,
+`github/codeql-action` v4.39.5, and `rust-lang/crates-io-auth-action` v1.0.6).
 
 ## `ci.yml`
 
@@ -28,7 +28,10 @@ Jobs:
   `vaeljs-module-policy`, `vaeljs-remote`, `vaeljs-lite-core`, `vaeljs-lite`)
   plus `vaeljs-std --all-features`, `vaeljs-remote --no-default-features`,
   `vaeljs-module-policy --all-features`, and `vaeljs-messaging-core --all-features`;
-  and runs `shellcheck` on `eng/size/*.sh`.
+  verifies workspace crate version consistency, `README.md`/`LICENSE.md` presence,
+  and topological publish ordering via `python3 eng/version-consistency.py --verify`
+  and `python3 eng/package-preflight.py --self-test`;
+  and runs `shellcheck` on `eng/size/*.sh` and `eng/publish-crates.sh`.
 - **test-v8**: Runs `cargo test --locked` across the default V8 and shared workspace
   crates, runs `cargo test --locked -p vaeljs-core -p vaeljs --no-default-features`,
   runs `cargo run --locked -p vaeljs --bin vjs -- test` over
@@ -187,9 +190,53 @@ Jobs:
   Inspect `Cargo.toml` workspace member exclusions in `release.yml` and
   `cargo tree -p vaeljs-lite`.
 - **OS code signing & crates.io (`system-admin` boundary)**: This workflow does
-  not perform OS binary code signing or publish crates (`publish = false` blocks
-  crates.io publishing). Coordinate with `system-admin` outside this workflow for
-  OS signing or any future crates.io publishing.
+  not perform OS binary code signing or publish crates (`publish-crates.yml`
+  handles crates.io publishing independently via Trusted Publishing OIDC).
+  Coordinate with `system-admin` outside this workflow for OS signing.
+
+## `publish-crates.yml`
+
+Tag-driven (`v*`) crates.io Trusted Publishing (OIDC) workflow for all 15
+workspace crates in canonical topological order. Workflow-level permissions are
+strictly `contents: read`; `workflow_dispatch` runs only the read-only `check`
+job (dry-run preflight) and never publishes.
+
+Jobs:
+- **check (`ubuntu-24.04`)**:
+  - Verifies `eng/size/toolchain` matches `RUST_TOOLCHAIN` (`1.100.0`).
+  - Runs `cargo fmt --all -- --check`, `python3 eng/version-consistency.py --verify`,
+    `python3 eng/package-preflight.py --self-test`, and `python3 eng/package-preflight.py`
+    (dry-run preflight classifier across all 15 crates).
+- **version (`if: startsWith(github.ref, 'refs/tags/v')`, `ubuntu-24.04`)**:
+  - Verifies `python3 eng/version-consistency.py --verify` and checks that
+    `GITHUB_REF_NAME == "v<workspace_version>"`.
+- **publish (`if: startsWith(github.ref, 'refs/tags/v')`, `needs: [check, version]`, `timeout-minutes: 60`, `permissions: id-token: write, contents: read`)**:
+  - Intentionally omits any `environment:` key because crates.io Trusted
+    Publishing compares the OIDC `environment` claim and requires an empty
+    environment to match crates configured without an environment.
+  - Exchanges an OIDC token via `rust-lang/crates-io-auth-action` (`v1.0.6` SHA)
+    and executes `bash eng/publish-crates.sh --wait-rate-limit 60` with
+    `CARGO_REGISTRY_TOKEN` passed via environment variable.
+  - Idempotent across already-published versions (`HTTP 200` / `"already uploaded"`),
+    sleeps `>= 60s` (or `"Please try again after ..."` + 5s) on HTTP `429` rate
+    limits, and sleeps `20s` on verified workspace-sibling index lag.
+
+### Documented failure modes (`publish-crates.yml`)
+- **Tag / workspace version mismatch**: `GITHUB_REF_NAME` differs from
+  `v<workspace.package.version>`, or internal pins in `Cargo.toml` /
+  `vaeljs-playground-wasm/Cargo.toml` drifted. Fix with
+  `python3 eng/version-consistency.py --set X.Y.Z` before tagging.
+- **crates.io OIDC authentication failure**: Any crate lacks a matching Trusted
+  Publisher (`owner: neotales`, `repository: vaeljs`, `workflow: publish-crates.yml`,
+  empty environment), or has not yet been manually published for its initial
+  release. See [RELEASE.md](../../RELEASE.md).
+- **HTTP 429 rate limit or index lag**: `eng/publish-crates.sh` automatically
+  waits (`>= 60s` for rate limits, `20s` for sibling index lag) up to
+  `--max-attempts 40`. If exhausted, re-run the workflow or resume manually with
+  `eng/publish-crates.sh --from <crate>`.
+- **Non-retryable `cargo publish` error**: Compile errors, tarball verification
+  failures, missing external dependencies, or manifest errors fail immediately
+  with exit `1`. Fix the underlying crate issue and cut a new patch tag.
 
 ## `security.yml`
 

@@ -1,0 +1,567 @@
+#!/usr/bin/env python3
+"""Preflight ordering, failure classification, and rate-limit parsing for vaeljs crates.io publishing."""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import email.utils
+import json
+import math
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import tomllib
+from typing import Any
+
+# Canonical 15-crate topological publish order (normal, build, and versioned dev deps).
+PACKAGES: tuple[str, ...] = (
+    "vaeljs-module-policy",
+    "vaeljs-dts",
+    "vaeljs-builtins",
+    "vaeljs-std",
+    "vaeljs-dbapi",
+    "vaeljs-messaging-core",
+    "vaeljs-manifest",
+    "vaeljs-node-core",
+    "vaeljs-remote",
+    "vaeljs-lsp",
+    "vaeljs-npm",
+    "vaeljs-lite-core",
+    "vaeljs-lite",
+    "vaeljs-core",
+    "vaeljs",
+)
+PACKAGE_SET: frozenset[str] = frozenset(PACKAGES)
+PACKAGE_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(PACKAGES)}
+
+ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+NO_MATCH_RE = re.compile(r"no matching package named `([^`]+)` found")
+SELECT_REQ_RE = re.compile(r'failed to select a version for the requirement `([^\s`]+)\s*=\s*"([^"]+)"`')
+SELECT_PLAIN_RE = re.compile(r"failed to select a version for `([^`]+)`")
+VERSIONS_MEET_RE = re.compile(r"versions that meet the requirements `([^`]+)`")
+LOCATION_SEARCHED_RE = re.compile(r"(?im)^\s*location searched:\s*(.+?)\s*$")
+REQUIRED_BY_RE = re.compile(r"(?im)^\s*(?:\.\.\.\s*)?required by package\s+`([^\s`]+)\s+v([^\s`]+)")
+ERROR_LINE_RE = re.compile(r"^\s*error(?:\[[^\]]*\])?:(.*)$", re.IGNORECASE)
+
+ALLOWED_ERROR_PREFIXES: tuple[str, ...] = (
+    "failed to prepare local package for uploading",
+    "no matching package named `",
+    "failed to select a version for the requirement `",
+    "failed to select a version for `",
+)
+
+FATAL_FAILURE_MARKERS: tuple[str, ...] = (
+    "failed to verify package tarball",
+    "could not compile",
+    "aborting due to",
+    "failed to parse manifest",
+    "failed to load manifest",
+    "no matching package for override",
+    "failed to update registry",
+    "spurious network error",
+)
+
+RATE_LIMIT_DETECT_RE = re.compile(
+    r"(?i)(?:\bhttp(?:/[0-9.]+)?\s+429\b|\bstatus(?:\s+code)?[:\s]+429\b|\b429\s+too\s+many\s+requests\b|"
+    r"\brate[\s_-]*limit(?:ed|ing)?\b|\btoo\s+many\s+requests\b|\bplease\s+try\s+again\s+after\b)"
+)
+RETRY_AFTER_DATE_RE = re.compile(
+    r"(?i)please\s+try\s+again\s+after\s+"
+    r"((?:[A-Za-z]{3},\s*)?\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+(?:GMT|UTC|[+-]\d{4}))"
+)
+
+
+def repo_root_from_script() -> pathlib.Path:
+    return pathlib.Path(__file__).resolve().parent.parent
+
+
+def strip_ansi(text: str) -> str:
+    cleaned = ANSI_OSC_RE.sub("", text)
+    return ANSI_CSI_RE.sub("", cleaned)
+
+
+def load_workspace_version(root: pathlib.Path) -> str:
+    with (root / "Cargo.toml").open("rb") as f:
+        data = tomllib.load(f)
+    version = data.get("workspace", {}).get("package", {}).get("version")
+    if not isinstance(version, str) or not version:
+        raise ValueError("missing [workspace.package].version in Cargo.toml")
+    return version
+
+
+def check_order(root: pathlib.Path) -> list[str]:
+    errors: list[str] = []
+    if len(PACKAGES) != len(PACKAGE_SET):
+        errors.append("PACKAGES contains duplicate crate names")
+        return errors
+
+    cmd = [
+        "cargo",
+        "metadata",
+        "--offline",
+        "--no-deps",
+        "--format-version",
+        "1",
+        "--manifest-path",
+        str(root / "Cargo.toml"),
+    ]
+    try:
+        proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError as exc:
+        stderr = (exc.stderr or "").strip()
+        return [f"cargo metadata --offline failed (exit {exc.returncode}): {stderr}"]
+
+    meta: dict[str, Any] = json.loads(proc.stdout)
+    ws_ids = set(meta.get("workspace_members", []))
+    ws_pkgs = [p for p in meta.get("packages", []) if p.get("id") in ws_ids]
+    ws_names = {p["name"] for p in ws_pkgs}
+
+    if ws_names != PACKAGE_SET:
+        missing = sorted(PACKAGE_SET - ws_names)
+        extra = sorted(ws_names - PACKAGE_SET)
+        errors.append(
+            f"workspace package set does not match PACKAGES (missing={missing}, extra={extra})"
+        )
+        return errors
+
+    for pkg in ws_pkgs:
+        pkg_name = pkg["name"]
+        pkg_idx = PACKAGE_INDEX[pkg_name]
+        for dep in pkg.get("dependencies", []):
+            dep_name = dep.get("name")
+            if dep_name not in PACKAGE_SET:
+                continue
+            kind = dep.get("kind")  # None (normal), "build", or "dev"
+            req = dep.get("req")
+            if kind == "dev" and (not req or req == "*"):
+                continue
+            if kind not in (None, "build", "dev"):
+                errors.append(f"{pkg_name}: unexpected dependency kind {kind!r} for {dep_name}")
+                continue
+            dep_idx = PACKAGE_INDEX[dep_name]
+            if dep_idx >= pkg_idx:
+                errors.append(
+                    f"topological order violation: {pkg_name} (#{pkg_idx + 1}) "
+                    f"{kind or 'normal'}-depends on {dep_name} (#{dep_idx + 1})"
+                )
+
+    return errors
+
+
+def classify_publish_failure(
+    raw_output: str,
+    package: str,
+    status: int,
+    workspace_version: str,
+) -> tuple[bool, str]:
+    if status == 0:
+        return (False, "publish exited with status 0 (not a failure)")
+
+    if package not in PACKAGE_SET:
+        return (False, f"unknown package {package!r} not in PACKAGES")
+
+    cleaned = strip_ansi(raw_output)
+    lowered = cleaned.lower()
+
+    if RATE_LIMIT_DETECT_RE.search(cleaned):
+        return (False, "rate-limit response detected (handle via --parse-rate-limit, not index lag)")
+
+    for marker in FATAL_FAILURE_MARKERS:
+        if marker in lowered:
+            return (False, f"fatal failure marker detected: {marker!r}")
+
+    for line in cleaned.splitlines():
+        err_m = ERROR_LINE_RE.match(line)
+        if err_m:
+            msg = err_m.group(1).strip().lower()
+            if not any(msg.startswith(prefix) for prefix in ALLOWED_ERROR_PREFIXES):
+                return (False, f"non-index error line detected: {line.strip()}")
+
+    locations = LOCATION_SEARCHED_RE.findall(cleaned)
+    if not locations:
+        return (False, "missing 'location searched: crates.io index' in error output")
+    for loc in locations:
+        if loc.strip() != "crates.io index":
+            return (False, f"non-crates.io lookup detected: location searched = {loc.strip()!r}")
+
+    pkg_idx = PACKAGE_INDEX[package]
+    prior_siblings = set(PACKAGES[:pkg_idx])
+    expected_exact = f"={workspace_version}"
+
+    matched_siblings: list[str] = []
+
+    for dep_name in NO_MATCH_RE.findall(cleaned):
+        if dep_name not in prior_siblings:
+            return (
+                False,
+                f"missing package {dep_name!r} is not an earlier workspace sibling of {package!r}",
+            )
+        matched_siblings.append(dep_name)
+
+    for dep_name, req in SELECT_REQ_RE.findall(cleaned):
+        if dep_name not in prior_siblings:
+            return (
+                False,
+                f"unselected package {dep_name!r} is not an earlier workspace sibling of {package!r}",
+            )
+        if req not in (expected_exact, workspace_version):
+            return (
+                False,
+                f"requirement mismatch for {dep_name!r}: got {req!r}, expected {expected_exact!r}",
+            )
+        matched_siblings.append(dep_name)
+
+    plain_selects = SELECT_PLAIN_RE.findall(cleaned)
+    if plain_selects:
+        meets = VERSIONS_MEET_RE.findall(cleaned)
+        if not meets:
+            return (False, "missing version requirement detail in 'failed to select a version' output")
+        for req in meets:
+            if req not in (expected_exact, workspace_version):
+                return (
+                    False,
+                    f"requirement mismatch in version selection: got {req!r}, expected {expected_exact!r}",
+                )
+        for dep_name in plain_selects:
+            if dep_name not in prior_siblings:
+                return (
+                    False,
+                    f"unselected package {dep_name!r} is not an earlier workspace sibling of {package!r}",
+                )
+            matched_siblings.append(dep_name)
+
+    if not matched_siblings:
+        return (False, "no unpublished workspace sibling error matched in output")
+
+    req_by = REQUIRED_BY_RE.findall(cleaned)
+    for req_pkg, req_ver in req_by:
+        if req_pkg not in PACKAGE_SET:
+            return (False, f"unexpected 'required by package' {req_pkg!r} outside workspace")
+        if req_ver != workspace_version:
+            return (
+                False,
+                f"'required by package' {req_pkg!r} has version {req_ver!r}, expected {workspace_version!r}",
+            )
+
+    unique_siblings = sorted(set(matched_siblings))
+    return (True, f"unpublished workspace sibling(s) pending crates.io index: {', '.join(unique_siblings)}")
+
+
+def parse_rate_limit(
+    raw_output: str,
+    *,
+    min_wait: int = 60,
+    now: datetime.datetime | None = None,
+) -> int | None:
+    if min_wait < 1:
+        raise ValueError(f"min_wait must be >= 1, got {min_wait}")
+
+    cleaned = strip_ansi(raw_output)
+    if not RATE_LIMIT_DETECT_RE.search(cleaned):
+        return None
+
+    ref_now = now or datetime.datetime.now(datetime.timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=datetime.timezone.utc)
+
+    best_wait = min_wait
+    for date_str in RETRY_AFTER_DATE_RE.findall(cleaned):
+        try:
+            retry_at = email.utils.parsedate_to_datetime(date_str.strip())
+        except (TypeError, ValueError):
+            continue
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=datetime.timezone.utc)
+        delta_secs = (retry_at - ref_now).total_seconds()
+        candidate = max(min_wait, math.ceil(delta_secs) + 5)
+        if candidate > best_wait:
+            best_wait = candidate
+
+    return best_wait
+
+
+def cargo_env_for_workspace(root: pathlib.Path) -> dict[str, str]:
+    env = os.environ.copy()
+    cache_archive = root / "target" / "librusty_v8_cache.a"
+    if "RUSTY_V8_ARCHIVE" not in env and cache_archive.is_file():
+        env["RUSTY_V8_ARCHIVE"] = str(cache_archive)
+    return env
+
+
+def run_dry_run_preflight(root: pathlib.Path) -> int:
+    order_errors = check_order(root)
+    if order_errors:
+        print("ERROR: topological order check failed:", file=sys.stderr)
+        for err in order_errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    workspace_version = load_workspace_version(root)
+    cargo_env = cargo_env_for_workspace(root)
+    failures: list[tuple[str, str]] = []
+
+    for idx, pkg in enumerate(PACKAGES, start=1):
+        cmd = ["cargo", "publish", "-p", pkg, "--dry-run", "--locked"]
+        proc = subprocess.run(
+            cmd,
+            cwd=root,
+            env=cargo_env,
+            capture_output=True,
+            text=True,
+        )
+        combined = f"{proc.stdout}\n{proc.stderr}"
+        if proc.returncode == 0:
+            print(f"[{idx:2d}/{len(PACKAGES)}] {pkg}: PASS (dry-run ok)")
+            continue
+
+        is_sibling_lag, reason = classify_publish_failure(
+            combined,
+            pkg,
+            proc.returncode,
+            workspace_version,
+        )
+        if is_sibling_lag:
+            print(f"[{idx:2d}/{len(PACKAGES)}] {pkg}: PASS ({reason})")
+        else:
+            print(f"[{idx:2d}/{len(PACKAGES)}] {pkg}: FAIL ({reason})", file=sys.stderr)
+            if combined.strip():
+                print(combined.strip(), file=sys.stderr)
+            failures.append((pkg, reason))
+
+    if failures:
+        print(
+            f"ERROR: package preflight failed for {len(failures)} crate(s): "
+            + ", ".join(name for name, _ in failures),
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"package-preflight: PASS (all {len(PACKAGES)} crates verified in topological order)")
+    return 0
+
+
+def run_self_test(real_root: pathlib.Path) -> int:
+    # 1. Verify topological order on the real workspace.
+    order_errors = check_order(real_root)
+    assert not order_errors, f"real workspace order check failed: {order_errors}"
+
+    ver = load_workspace_version(real_root)
+
+    # 2. Classification fixtures (positive and negative).
+    ansi_missing = (
+        "\x1b[1;31merror\x1b[0m: failed to prepare local package for uploading\n\n"
+        "Caused by:\n"
+        "  \x1b[1mno matching package named\x1b[0m `vaeljs-module-policy` found\n"
+        "  location searched: crates.io index\n"
+        f"  required by package `vaeljs-manifest v{ver} (/repo/vaeljs-manifest)`\n"
+    )
+    ok, msg = classify_publish_failure(ansi_missing, "vaeljs-manifest", 101, ver)
+    assert ok, f"ANSI sibling missing must pass: {msg}"
+
+    plain_missing = (
+        "error: failed to prepare local package for uploading\n\n"
+        "Caused by:\n"
+        "  no matching package named `vaeljs-dts` found\n"
+        "  location searched: crates.io index\n"
+        f"  required by package `vaeljs-core v{ver} (/repo/vaeljs-core)`\n"
+    )
+    ok, msg = classify_publish_failure(plain_missing, "vaeljs-core", 101, ver)
+    assert ok, f"plain sibling missing must pass: {msg}"
+
+    sibling_ver_select = (
+        "error: failed to prepare local package for uploading\n\n"
+        "Caused by:\n"
+        f'  failed to select a version for the requirement `vaeljs-npm = "={ver}"`\n'
+        "  candidate versions found which didn't match: 0.0.0-alpha.2\n"
+        "  location searched: crates.io index\n"
+        f"  required by package `vaeljs-lite v{ver} (/repo/vaeljs-lite)`\n"
+    )
+    ok, msg = classify_publish_failure(sibling_ver_select, "vaeljs-lite", 101, ver)
+    assert ok, f"sibling version select at shared version must pass: {msg}"
+
+    external_missing = (
+        "error: failed to prepare local package for uploading\n\n"
+        "Caused by:\n"
+        "  no matching package named `nonexistent-external-crate` found\n"
+        "  location searched: crates.io index\n"
+        f"  required by package `vaeljs-manifest v{ver} (/repo/vaeljs-manifest)`\n"
+    )
+    ok, _ = classify_publish_failure(external_missing, "vaeljs-manifest", 101, ver)
+    assert not ok, "external missing package must fail"
+
+    wrong_req = (
+        "error: failed to prepare local package for uploading\n\n"
+        "Caused by:\n"
+        '  failed to select a version for the requirement `vaeljs-module-policy = "^0.1.0"`\n'
+        "  location searched: crates.io index\n"
+        f"  required by package `vaeljs-manifest v{ver} (/repo/vaeljs-manifest)`\n"
+    )
+    ok, _ = classify_publish_failure(wrong_req, "vaeljs-manifest", 101, ver)
+    assert not ok, "wrong requirement version must fail"
+
+    tarball_err = (
+        "error: failed to verify package tarball\n\n"
+        "Caused by:\n"
+        "  error[E0425]: cannot find value `missing_sym` in this scope\n"
+        "error: could not compile `vaeljs-manifest` (lib)\n"
+    )
+    ok, _ = classify_publish_failure(tarball_err, "vaeljs-manifest", 101, ver)
+    assert not ok, "tarball/compile failure must fail"
+
+    manifest_err = (
+        "error: failed to parse manifest at `/repo/vaeljs-manifest/Cargo.toml`\n\n"
+        "Caused by:\n"
+        "  expected `=`\n"
+    )
+    ok, _ = classify_publish_failure(manifest_err, "vaeljs-manifest", 101, ver)
+    assert not ok, "manifest failure must fail"
+
+    path_lookup = (
+        "error: failed to prepare local package for uploading\n\n"
+        "Caused by:\n"
+        "  no matching package named `vaeljs-module-policy` found\n"
+        "  location searched: /repo/vaeljs-module-policy\n"
+        f"  required by package `vaeljs-manifest v{ver} (/repo/vaeljs-manifest)`\n"
+    )
+    ok, _ = classify_publish_failure(path_lookup, "vaeljs-manifest", 101, ver)
+    assert not ok, "non-crates.io path lookup must fail"
+
+    mixed_ext_int = (
+        "error: failed to prepare local package for uploading\n\n"
+        "Caused by:\n"
+        "  no matching package named `vaeljs-module-policy` found\n"
+        "  location searched: crates.io index\n"
+        f"  required by package `vaeljs-manifest v{ver} (/repo/vaeljs-manifest)`\n"
+        "  no matching package named `external-typo` found\n"
+        "  location searched: crates.io index\n"
+        f"  required by package `vaeljs-manifest v{ver} (/repo/vaeljs-manifest)`\n"
+    )
+    ok, _ = classify_publish_failure(mixed_ext_int, "vaeljs-manifest", 101, ver)
+    assert not ok, "mixed external+internal missing packages must fail"
+
+    ok, _ = classify_publish_failure(plain_missing, "vaeljs-core", 0, ver)
+    assert not ok, "status 0 must fail"
+
+    # 3. Rate-limit detection & wait-time calculation.
+    fixed_now = datetime.datetime(2026, 12, 4, 18, 0, 0, tzinfo=datetime.timezone.utc)
+
+    bare_429 = (
+        "error: failed to publish to registry at https://crates.io\n\n"
+        "Caused by:\n"
+        "  the remote server responded with an error (status 429 Too Many Requests): rate limit exceeded\n"
+    )
+    assert parse_rate_limit(bare_429, min_wait=60, now=fixed_now) == 60
+
+    future_dt = fixed_now + datetime.timedelta(seconds=180)
+    future_http = email.utils.format_datetime(future_dt, usegmt=True)
+    future_429 = (
+        "error: failed to publish to registry at https://crates.io\n\n"
+        "Caused by:\n"
+        "  the remote server responded with an error (status 429 Too Many Requests): "
+        f"You have published too many new crates in a short period of time. Please try again after {future_http} or email help@crates.io.\n"
+    )
+    wait_future = parse_rate_limit(future_429, min_wait=60, now=fixed_now)
+    assert wait_future is not None and wait_future >= 185, f"expected >=185s, got {wait_future}"
+
+    short_dt = fixed_now + datetime.timedelta(seconds=12)
+    short_http = email.utils.format_datetime(short_dt, usegmt=True)
+    short_429 = f"Please try again after {short_http}"
+    assert parse_rate_limit(short_429, min_wait=60, now=fixed_now) == 60
+
+    past_dt = fixed_now - datetime.timedelta(seconds=45)
+    past_http = email.utils.format_datetime(past_dt, usegmt=True)
+    past_429 = f"HTTP/1.1 429 Too Many Requests\nPlease try again after {past_http}"
+    assert parse_rate_limit(past_429, min_wait=60, now=fixed_now) == 60
+
+    non_429 = "error[E0425]: cannot find value `x` at src/lib.rs:429:5\n"
+    assert parse_rate_limit(non_429, min_wait=60, now=fixed_now) is None
+
+    # 4. Exercise CLI paths with temp log files via main().
+    with tempfile.TemporaryDirectory(prefix="vaeljs-preflight-selftest-") as tmp:
+        log_ok = pathlib.Path(tmp) / "sibling.log"
+        log_ok.write_text(ansi_missing, encoding="utf-8")
+        assert main(["--classify", str(log_ok), "--package", "vaeljs-manifest", "--status", "101"]) == 0
+        assert main(["--classify", str(log_ok), "--package", "vaeljs-manifest", "--status", "0"]) == 1
+
+        log_rl = pathlib.Path(tmp) / "rate.log"
+        log_rl.write_text(bare_429, encoding="utf-8")
+        assert main(["--parse-rate-limit", str(log_rl), "--min-wait", "60"]) == 0
+
+        log_non_rl = pathlib.Path(tmp) / "compile.log"
+        log_non_rl.write_text(non_429, encoding="utf-8")
+        assert main(["--parse-rate-limit", str(log_non_rl), "--min-wait", "60"]) == 1
+
+    print("package-preflight.py self-test: PASS (order + 10 classify + 5 rate-limit + CLI checks)")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Canonical publish order, preflight dry-run, and error classifier for vaeljs crates."
+    )
+    parser.add_argument("--list-packages", action="store_true", help="Print the 15 crates in topological order.")
+    parser.add_argument("--check-order", action="store_true", help="Verify PACKAGES matches topological order.")
+    parser.add_argument("--classify", metavar="FILE", type=pathlib.Path, help="Classify captured cargo publish log.")
+    parser.add_argument("--package", help="Package name (required with --classify).")
+    parser.add_argument("--status", type=int, help="Cargo exit status (required with --classify).")
+    parser.add_argument("--parse-rate-limit", metavar="FILE", type=pathlib.Path, help="Parse rate limit wait seconds.")
+    parser.add_argument("--min-wait", type=int, default=60, help="Minimum sleep seconds for rate limits (default: 60).")
+    parser.add_argument("--self-test", action="store_true", help="Run offline unit tests.")
+    parser.add_argument("--root", type=pathlib.Path, default=None, help="Override repository root path.")
+    args = parser.parse_args(argv)
+
+    root = (args.root or repo_root_from_script()).resolve()
+
+    if args.list_packages:
+        for pkg in PACKAGES:
+            print(pkg)
+        return 0
+
+    if args.self_test:
+        return run_self_test(root)
+
+    if args.check_order:
+        errors = check_order(root)
+        if errors:
+            print("ERROR: topological order verification failed:", file=sys.stderr)
+            for err in errors:
+                print(f"  - {err}", file=sys.stderr)
+            return 1
+        print(f"package-order: OK ({len(PACKAGES)} crates in valid topological order)")
+        return 0
+
+    if args.classify is not None:
+        if not args.package or args.status is None:
+            parser.error("--classify requires --package and --status")
+        raw = args.classify.read_text(encoding="utf-8", errors="replace")
+        ver = load_workspace_version(root)
+        ok, reason = classify_publish_failure(raw, args.package, args.status, ver)
+        if ok:
+            print(reason)
+            return 0
+        print(reason, file=sys.stderr)
+        return 1
+
+    if args.parse_rate_limit is not None:
+        raw = args.parse_rate_limit.read_text(encoding="utf-8", errors="replace")
+        try:
+            wait_secs = parse_rate_limit(raw, min_wait=args.min_wait)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        if wait_secs is None:
+            return 1
+        print(wait_secs)
+        return 0
+
+    return run_dry_run_preflight(root)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
