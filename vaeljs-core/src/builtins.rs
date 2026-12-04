@@ -29,12 +29,14 @@
 //! detected. `age` calls private host
 //! ops registered by [`crate::age`]; it adds binary age v1 encryption for X25519
 //! keys, but no permission, file access, or sandbox. `ssh` calls private host
-//! ops registered by [`crate::ssh`]; it adds outbound TCP and SSH command
-//! execution with a mandatory host-key pin or `known_hosts` document. An
-//! explicit Unix-agent opt-in reads `SSH_AUTH_SOCK` after host verification;
-//! other modes read no environment and no agent. Its socket connect may block
-//! and its backend timeout is inactivity-based, not a hard wall clock. It adds
-//! no filesystem or permission capability and never forwards an agent.
+//! ops registered by [`crate::ssh`]; it adds outbound TCP, SSH command
+//! execution, and SFTP file transfers with a mandatory host-key pin or
+//! `known_hosts` document. Explicit agent opt-in (`agent: true` or
+//! `agentSocket`) contacts `agentSocket`, `SSH_AUTH_SOCK` (Unix), or the
+//! Windows OpenSSH agent named pipe after host verification; other modes read
+//! no environment and no agent. Async ops offload blocking SSH/SFTP I/O onto a
+//! bounded SSH blocking pool, while `*Sync` variants block the isolate. It
+//! adds no permission system and never forwards an agent.
 //! `uuid` calls two private host ops registered by [`crate::uuid`]: it
 //! generates RFC 9562 version 4 and version 7 UUIDs from the operating system
 //! CSPRNG and returns canonical lowercase text. It has no insecure fallback and
@@ -73,11 +75,11 @@
 //! error. It adds no filesystem, process, environment, or stdin capability. The
 //! `console` module is the realm's installed console object, not a separate
 //! console or an isolation boundary. `fs` calls fourteen private host ops
-//! registered by [`crate::fs`] and implemented in `vaeljs-fs-core` for
+//! registered by [`crate::fs`] and implemented in `vaeljs-std (fs)` for
 //! synchronous filesystem operations. When `vael-http` is enabled, `http`
 //! (`vael:http`) exposes a Go-style `ServeMux` router, traversal/symlink-safe
 //! static file serving, RFC 6265 cookies, composable middleware, and a live
-//! HTTP/1.1 server backed by `vaeljs-http-core`, `hyper`, and `tokio`. `path` is lexical POSIX and Windows path
+//! HTTP/1.1 server backed by `vaeljs-std (http)`, `hyper`, and `tokio`. `path` is lexical POSIX and Windows path
 //! manipulation adapted from NeoLiteJS and `@neotales/path`; its only host read
 //! is the process working directory, through [`crate::path`], and only when a
 //! resolve/relative operation lacks an explicit absolute base. It adds no
@@ -557,7 +559,7 @@ const ANSI_MODULE: &str = vaeljs_builtins::ansi::ESM_SOURCE;
 /// Only `vael:archive` resolves to this URL. With `vael-archive` off, the
 /// specifier is absent from the name and source tables and the loader rejects it.
 #[cfg(feature = "vael-archive")]
-pub(crate) const ARCHIVE_SPECIFIER: &str = vaeljs_archive_core::SPECIFIER;
+pub(crate) const ARCHIVE_SPECIFIER: &str = vaeljs_std::archive::SPECIFIER;
 
 /// The ECMAScript module source served for [`ARCHIVE_SPECIFIER`].
 #[cfg(feature = "vael-archive")]
@@ -688,7 +690,7 @@ const AMQP_MODULE: &str = include_str!("builtins/amqp.esm.js");
 /// Only `vael:exec` resolves to this URL. With `vael-exec` off, the specifier is
 /// absent from the name and source tables and the loader rejects it.
 #[cfg(feature = "vael-exec")]
-pub(crate) const EXEC_SPECIFIER: &str = vaeljs_exec_core::SPECIFIER;
+pub(crate) const EXEC_SPECIFIER: &str = vaeljs_std::exec::SPECIFIER;
 
 /// The ECMAScript module source served for [`EXEC_SPECIFIER`].
 #[cfg(feature = "vael-exec")]
@@ -699,7 +701,7 @@ const EXEC_MODULE: &str = include_str!("builtins/exec.esm.js");
 /// Only `vael:fetch` resolves to this URL. With `vael-fetch` off, the specifier is
 /// absent from the name and source tables and the loader rejects it.
 #[cfg(feature = "vael-fetch")]
-pub(crate) const FETCH_SPECIFIER: &str = vaeljs_fetch_core::MODULE_SPECIFIER;
+pub(crate) const FETCH_SPECIFIER: &str = vaeljs_std::fetch::MODULE_SPECIFIER;
 
 /// The ECMAScript module source served for [`FETCH_SPECIFIER`].
 #[cfg(feature = "vael-fetch")]
@@ -759,7 +761,7 @@ const FMT_STRIP_ANSI_CODE_MODULE: &str = vaeljs_builtins::fmt::STRIP_ANSI_CODE_E
 /// Only `vael:fs` resolves to this URL. It is the canonical and only module
 /// specifier for this built-in, so the engine caches one module instance for
 /// every importer. It is not a `file:` URL and is never read from disk.
-pub(crate) const FS_SPECIFIER: &str = vaeljs_fs_core::SPECIFIER;
+pub(crate) const FS_SPECIFIER: &str = vaeljs_std::fs::SPECIFIER;
 
 /// The ECMAScript module source served for [`FS_SPECIFIER`].
 ///
@@ -769,7 +771,7 @@ pub(crate) const FS_SPECIFIER: &str = vaeljs_fs_core::SPECIFIER;
 const FS_MODULE: &str = include_str!("builtins/fs.esm.js");
 
 /// The canonical module specifier for the `fs/acl` built-in.
-pub(crate) const FS_ACL_SPECIFIER: &str = vaeljs_fs_core::acl::SPECIFIER;
+pub(crate) const FS_ACL_SPECIFIER: &str = vaeljs_std::fs::acl::SPECIFIER;
 
 /// The ECMAScript module source served for [`FS_ACL_SPECIFIER`].
 const FS_ACL_MODULE: &str = include_str!("builtins/fs-acl.esm.js");
@@ -815,11 +817,12 @@ pub(crate) const SSH_SPECIFIER: &str = "vael:ssh";
 
 /// The ECMAScript module source served for [`SSH_SPECIFIER`].
 ///
-/// It re-exports the synchronous `connect` function and the documented limits
-/// from the public `ssh` module object, so the module and
-/// `Vael.getBuiltInModule("vael:ssh")` share identity. `connect` calls host ops
-/// registered by [`crate::ssh`]; it requires an explicit host-key pin or
-/// `known_hosts` document and never accepts an unknown host key.
+/// It re-exports `connect`, `connectSync`, and the documented limits from the
+/// public `ssh` module object, so the module and
+/// `Vael.getBuiltInModule("vael:ssh")` share identity. `connect` and
+/// `connectSync` call host ops registered by [`crate::ssh`]; they require an
+/// explicit host-key pin or `known_hosts` document and never accept an unknown
+/// host key.
 const SSH_MODULE: &str = include_str!("builtins/ssh.esm.js");
 
 /// The canonical module specifier for the `stdio` built-in.

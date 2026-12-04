@@ -1,6 +1,6 @@
 //! Integration tests for the `fs` built-in module through the V8 `Runtime`.
 //!
-//! Core filesystem behaviour is covered in `vaeljs-fs-core` and shared
+//! Core filesystem behaviour is covered in `vaeljs-std (fs)` and shared
 //! cross-engine JavaScript behaviour is covered in `tests/js/shared/fs.test.js`.
 //! These tests cover V8-specific module identity (`VAEL:fs` case-insensitive
 //! scheme, `import.meta.resolve`, leak checks) and Unix symlink / permission

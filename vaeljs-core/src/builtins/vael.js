@@ -37,7 +37,7 @@
 // version 7 UUIDs from the operating system CSPRNG and return canonical
 // lowercase text; it has no insecure fallback and promises no monotonic order.
 // `fs` calls fourteen private host ops in `vaeljs-core/src/fs.rs` backed by the
-// engine-neutral `vaeljs-fs-core` crate for synchronous filesystem operations.
+// engine-neutral `vaeljs-std (fs)` crate for synchronous filesystem operations.
 // The `console` module is the realm's installed console
 // object, not a separate console or an isolation boundary. The `test` module
 // runs in the realm without a private host op: it registers sync and async
@@ -54,9 +54,9 @@
 //
 // The `os` module exposes the build target's `platform` and `arch` constants
 // (Rust's `std::env::consts` substituted before this script runs) plus
-// `release()`, backed by a private host op from `vaeljs-os-core`. The sibling
+// `release()`, backed by a private host op from `vaeljs-std (os)`. The sibling
 // `os/dirs` module exposes standard user directories, `xdgDirs()`, and
-// `specialFolder()` backed by `vaeljs-os-core` host ops. Neither installs any
+// `specialFolder()` backed by `vaeljs-std (os)` host ops. Neither installs any
 // global.
 //
 // The `chars` and `strings` modules are native Rust bindings shared with VaelJS
@@ -265,7 +265,7 @@
 
     // The fs host ops are captured here for the same reason: replacing
     // `Deno.core.ops` later does not change what the module calls. They perform
-    // synchronous filesystem operations via `vaeljs-fs-core`.
+    // synchronous filesystem operations via `vaeljs-std (fs)`.
     const fsOps = Deno.core.ops;
     const opFsReadFile = fsOps.op_vael_fs_read_file;
     const opFsReadTextFile = fsOps.op_vael_fs_read_text_file;
@@ -2844,7 +2844,7 @@
     // Node's `x64`/`ia32`) for the target this runtime was compiled for.
     // `release()` probes the host OS release metadata (`id`, `name`,
     // `prettyName`, `version`, `versionId`, `codename`, `build`, `edition`,
-    // `variant`) via `vaeljs_os_core::release()`. vaeljs installs no `os`
+    // `variant`) via `vaeljs_std::os::release()`. vaeljs installs no `os`
     // global. User, keyring, and scheduler surfaces are not implemented here.
     // The `vael:cron` built-in module object.
     //

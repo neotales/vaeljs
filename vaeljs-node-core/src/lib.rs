@@ -23,8 +23,8 @@
 //! * [`net`]: Strict IPv4/IPv6 parsing, CIDR/`BlockList` containment helpers, and
 //!   bounded RFC 1035 DNS wire-format query/response codecs.
 //! * [`canonical`]: Supported `node:*` module lists (39 V8 / 27 Lite) and bare-name guard.
-//! * [`fs`] and [`crypto`]: Direct re-exports of [`vaeljs_fs_core`] and
-//!   [`vaeljs_crypto_core`] for `node:fs`, `node:fs/promises`, and `node:crypto`.
+//! * [`fs`] and [`crypto`]: Direct re-exports of [`vaeljs_std::fs`] and
+//!   [`vaeljs_std::crypto`] for `node:fs`, `node:fs/promises`, and `node:crypto`.
 //!
 //! This crate carries `#![forbid(unsafe_code)]`, zero JavaScript engine
 //! dependencies (`v8`, `deno_core`, `rquickjs`), and zero `tokio` dependencies.
@@ -61,5 +61,5 @@ pub mod zlib;
 
 pub use error::{NodeCoreError, NodeCoreErrorCode};
 pub use helpers::NODE_COMPAT_FACTORY_SOURCE;
-pub use vaeljs_crypto_core as crypto;
-pub use vaeljs_fs_core as fs;
+pub use vaeljs_std::crypto;
+pub use vaeljs_std::fs;

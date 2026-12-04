@@ -206,8 +206,8 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
         return Some(crate::fetch::SPECIFIER);
     }
     #[cfg(feature = "vael-fs")]
-    if name == vaeljs_fs_core::SPECIFIER {
-        return Some(vaeljs_fs_core::SPECIFIER);
+    if name == vaeljs_std::fs::SPECIFIER {
+        return Some(vaeljs_std::fs::SPECIFIER);
     }
     #[cfg(feature = "vael-fs")]
     if name == crate::fs_acl::SPECIFIER {
@@ -222,8 +222,8 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
         return Some(crate::os::DIRS_SPECIFIER);
     }
     #[cfg(feature = "vael-ssh")]
-    if name == vaeljs_ssh_core::SPECIFIER {
-        return Some(vaeljs_ssh_core::SPECIFIER);
+    if name == vaeljs_std::ssh::SPECIFIER {
+        return Some(vaeljs_std::ssh::SPECIFIER);
     }
     #[cfg(feature = "vael-template")]
     if name == crate::template::SPECIFIER {
@@ -1089,7 +1089,7 @@ impl Loader for FileLoader {
             return Module::declare_def::<crate::virtual_fs::VirtualFsModule, _>(ctx.clone(), name);
         }
         #[cfg(feature = "vael-fs")]
-        if name == vaeljs_fs_core::SPECIFIER {
+        if name == vaeljs_std::fs::SPECIFIER {
             return Module::declare_def::<crate::fs::FsModule, _>(ctx.clone(), name);
         }
         #[cfg(feature = "vael-fs")]
@@ -1112,7 +1112,7 @@ impl Loader for FileLoader {
             return Module::declare_def::<crate::os::OsDirsModule, _>(ctx.clone(), name);
         }
         #[cfg(feature = "vael-ssh")]
-        if name == vaeljs_ssh_core::SPECIFIER {
+        if name == vaeljs_std::ssh::SPECIFIER {
             return Module::declare_def::<crate::ssh::SshModule, _>(ctx.clone(), name);
         }
         #[cfg(feature = "vael-template")]

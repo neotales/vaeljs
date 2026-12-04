@@ -1,7 +1,7 @@
 //! Native `vael:fs/acl` synchronous bindings for QuickJS.
 //!
 //! All POSIX mode, POSIX.1e ACL, extended attribute (`xattr`), and Windows
-//! DACL logic lives in [`vaeljs_fs_core::acl`]. This module wires synchronous
+//! DACL logic lives in [`vaeljs_std::fs::acl`]. This module wires synchronous
 //! host functions into `fs_acl.js` (primordial-safe `AclError` class and
 //! wrappers) and exports one frozen registry object shared across
 //! `Vael.getBuiltInModule("vael:fs/acl")` and `import ... from "vael:fs/acl"`.
@@ -10,7 +10,7 @@ use rquickjs::{
     Array, Ctx, Exception, Function, Object, Result, String as JsString, TypedArray, Value,
     function::Rest, module::ModuleDef, object::Property, qjs,
 };
-use vaeljs_fs_core::acl::{self, AclEntry, AclError, AclInfo, AclScheme, ModeInfo, SetAclOptions};
+use vaeljs_std::fs::acl::{self, AclEntry, AclError, AclInfo, AclScheme, ModeInfo, SetAclOptions};
 
 use crate::native::{
     freeze_native, own_array_element, parse_options, set_null_proto, with_uint8_array_bytes,

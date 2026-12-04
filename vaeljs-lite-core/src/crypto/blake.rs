@@ -1,14 +1,14 @@
 //! Synchronous BLAKE3 and BLAKE2b/BLAKE2s bindings for QuickJS.
 
 use rquickjs::{Ctx, Exception, Result, TypedArray, Value, function::Rest};
-use vaeljs_crypto_core::Zeroizing;
-use vaeljs_crypto_core::blake::{
+use vaeljs_std::crypto::Zeroizing;
+use vaeljs_std::crypto::blake::{
     BLAKE2B_MAX_KEY, BLAKE2B_MAX_OUTPUT, BLAKE2S_MAX_KEY, BLAKE2S_MAX_OUTPUT, BLAKE3_KEY_LEN,
     BlakeError, BlakeErrorCode, DEFAULT_BLAKE3_OUTPUT_BYTES, MAX_BLAKE3_OUTPUT_BYTES,
     blake2b as core_blake2b, blake2s as core_blake2s, blake3_derive_key as core_blake3_derive_key,
     blake3_hash as core_blake3_hash, blake3_keyed as core_blake3_keyed,
 };
-use vaeljs_crypto_core::hash::MAX_HASH_INPUT_BYTES;
+use vaeljs_std::crypto::hash::MAX_HASH_INPUT_BYTES;
 
 use super::{
     bytes_to_uint8_array, detached_error, read_integer, read_uint8_bytes, read_utf8_bytes,

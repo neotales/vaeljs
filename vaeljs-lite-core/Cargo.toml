@@ -29,9 +29,9 @@ default = ["vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-conso
 # detection module. Enables `vaeljs-builtins/ansi`.
 vael-ansi = ["dep:vaeljs-builtins", "vaeljs-builtins/ansi"]
 # The shared `archive` (`vael:archive`) hardened synchronous archive module
-# (`tar`, `tar.gz`, `tar.zst`, `zip`) backed by `vaeljs-archive-core` (zero
+# (`tar`, `tar.gz`, `tar.zst`, `zip`) backed by `vaeljs-std/archive` (zero
 # Tokio/hyper/`tar` crate). `--no-default-features` keeps it out.
-vael-archive = ["dep:vaeljs-archive-core"]
+vael-archive = ["dep:vaeljs-std", "vaeljs-std/archive"]
 # The shared `assert` module and its Promise observation host hooks. This
 # enables the optional `vaeljs-builtins` dependency and its `assert` module.
 vael-assert = ["dep:vaeljs-builtins", "vaeljs-builtins/assert"]
@@ -44,30 +44,30 @@ vael-chars = ["dep:vaeljs-builtins", "vaeljs-builtins/chars"]
 vael-console = ["dep:vaeljs-builtins", "vaeljs-builtins/console"]
 # The shared `crypto` (`vael:crypto`) synchronous cryptographic exports, native
 # registry object, native module declaration, and introspection list entry. This
-# enables the optional `vaeljs-crypto-core` dependency; `--no-default-features`
-# keeps it and all RustCrypto crates out.
-vael-crypto = ["dep:vaeljs-crypto-core"]
+# enables `vaeljs-std/crypto`; `--no-default-features` keeps it and all
+# RustCrypto crates out.
+vael-crypto = ["dep:vaeljs-std", "vaeljs-std/crypto"]
 # The shared `exec` (`vael:exec`) synchronous process execution, PATH lookup,
-# and advisory file locking module backed by `vaeljs-exec-core` (zero Tokio/hyper).
+# and advisory file locking module backed by `vaeljs-std/exec` (zero Tokio/hyper).
 # `--no-default-features` keeps it out.
-vael-exec = ["dep:vaeljs-exec-core"]
+vael-exec = ["dep:vaeljs-std", "vaeljs-std/exec"]
 # The shared `fetch` (`vael:fetch`) synchronous HTTP fetch and streaming download
-# module backed by `vaeljs-fetch-core` (zero Tokio/hyper). `--no-default-features`
+# module backed by `vaeljs-std/fetch` (zero Tokio/hyper). `--no-default-features`
 # keeps it and `ureq`/`rustls` out.
-vael-fetch = ["dep:vaeljs-fetch-core", "dep:serde_json"]
+vael-fetch = ["dep:vaeljs-std", "vaeljs-std/fetch", "dep:serde_json"]
 # The shared `fmt` (`vael:fmt`, `vael:fmt/bytes`, `vael:fmt/duration`,
 # `vael:fmt/inspect`, `vael:fmt/printf`, `vael:fmt/strip-ansi-code`) formatting,
 # inspection, and stdout helpers. Enables `vaeljs-builtins/fmt`.
 vael-fmt = ["dep:vaeljs-builtins", "vaeljs-builtins/fmt"]
 # The shared `fs` (`vael:fs`) core filesystem operations, native registry object,
-# native module declaration, and introspection list entry. This enables the
-# optional `vaeljs-fs-core` dependency (and its fallible `getrandom` dependency);
-# `--no-default-features` keeps all of them out.
-vael-fs = ["dep:vaeljs-fs-core"]
+# native module declaration, and introspection list entry. This enables
+# `vaeljs-std/fs` (and its fallible `getrandom` dependency); `--no-default-features`
+# keeps all of them out.
+vael-fs = ["dep:vaeljs-std", "vaeljs-std/fs"]
 # The shared `os` (`vael:os`, `vael:os/dirs`) build constants, host release
 # metadata, XDG base dirs, and .NET SpecialFolder bindings backed by
-# `vaeljs-builtins/os` and `vaeljs-os-core`.
-vael-os = ["dep:vaeljs-builtins", "vaeljs-builtins/os", "dep:vaeljs-os-core"]
+# `vaeljs-builtins/os` and `vaeljs-std/os`.
+vael-os = ["dep:vaeljs-builtins", "vaeljs-builtins/os", "dep:vaeljs-std", "vaeljs-std/os"]
 # The shared `path` (`vael:path`) lexical path implementation, host cwd helper,
 # and ESM wrapper. Enables `vaeljs-builtins/path`.
 vael-path = ["dep:vaeljs-builtins", "vaeljs-builtins/path"]
@@ -76,17 +76,16 @@ vael-path = ["dep:vaeljs-builtins", "vaeljs-builtins/path"]
 # and `chars.toLower`.
 vael-slices = ["dep:vaeljs-builtins", "vaeljs-builtins/slices", "vael-chars"]
 # The shared `ssh` (`vael:ssh`) synchronous SSH client, native registry object,
-# native module declaration, and introspection list entry. This enables the
-# optional `vaeljs-ssh-core` dependency (and `neotales-ssh`);
-# `--no-default-features` keeps all of them out.
-vael-ssh = ["dep:vaeljs-ssh-core"]
+# native module declaration, and introspection list entry. This enables
+# `vaeljs-std/ssh` (and `neotales-ssh`); `--no-default-features` keeps all of them out.
+vael-ssh = ["dep:vaeljs-std", "vaeljs-std/ssh"]
 # The shared `strings` Rust logic, native registry object, native module
 # declaration, and introspection list entry. This enables the optional
 # `vaeljs-builtins` dependency and its `strings` module.
 vael-strings = ["dep:vaeljs-builtins", "vaeljs-builtins/strings"]
 # The shared `template` (`vael:template`) Go text/template and Sprig module
-# backed by `vaeljs-template-core`. `--no-default-features` keeps it out.
-vael-template = ["dep:vaeljs-template-core", "dep:serde_json"]
+# backed by `vaeljs-std/template`. `--no-default-features` keeps it out.
+vael-template = ["dep:vaeljs-std", "vaeljs-std/template", "dep:serde_json"]
 # The shared `test` module, its host hooks, and `Runtime::run_tests`. This
 # enables the optional `vaeljs-builtins` dependency and its `test` module.
 vael-test = ["dep:vaeljs-builtins", "vaeljs-builtins/test"]
@@ -125,20 +124,13 @@ test-support = ["vaeljs-remote?/test-support"]
 
 [dependencies]
 # The shared `vael:chars` Rust logic is enabled by the `vael-chars` feature.
-vaeljs-archive-core = { workspace = true, optional = true }
 vaeljs-builtins = { workspace = true, optional = true }
-vaeljs-crypto-core = { workspace = true, optional = true }
-vaeljs-exec-core = { workspace = true, optional = true }
-vaeljs-fetch-core = { workspace = true, optional = true }
-vaeljs-fs-core = { workspace = true, optional = true }
 vaeljs-manifest = { workspace = true, optional = true }
 vaeljs-module-policy = { version = "0.0.0-alpha.3", path = "../vaeljs-module-policy" }
 vaeljs-node-core = { workspace = true, optional = true }
 vaeljs-npm = { workspace = true, optional = true }
-vaeljs-os-core = { workspace = true, optional = true }
 vaeljs-remote = { workspace = true, optional = true }
-vaeljs-ssh-core = { workspace = true, optional = true }
-vaeljs-template-core = { workspace = true, optional = true }
+vaeljs-std = { workspace = true, optional = true }
 # Pinned: the C API and Rust API change between minor releases. 0.15.0 is the
 # version reviewed for this crate; `loader` supplies the module resolver and
 # loader traits, and `std` supplies filesystem resolution helpers.

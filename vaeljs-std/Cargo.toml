@@ -1,0 +1,166 @@
+[package]
+name = "vaeljs-std"
+description = "Engine-neutral synchronous standard library cores for vael:* modules shared by V8 and QuickJS runtimes"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+readme = "README.md"
+
+[features]
+default = []
+# Hardened synchronous archive core (`tar`, `tar.gz`, `tar.zst`, `zip`) for `vael:archive`.
+archive = ["dep:flate2", "dep:getrandom", "dep:libc", "dep:thiserror", "dep:zstd"]
+# Synchronous cryptographic core for `vael:crypto`.
+crypto = [
+    "dep:aes",
+    "dep:aes-gcm",
+    "dep:bcrypt",
+    "dep:blake2",
+    "dep:blake3",
+    "dep:cbc",
+    "dep:getrandom",
+    "dep:hmac",
+    "dep:pbkdf2",
+    "dep:scrypt",
+    "dep:sha2",
+    "dep:thiserror",
+    "dep:zeroize",
+]
+# Argv-only synchronous process execution, PATH lookup, and advisory file locking core for `vael:exec`.
+exec = ["dep:libc", "dep:thiserror"]
+# Synchronous SSRF-guarded HTTP fetch and streaming atomic download core for `vael:fetch`.
+fetch = [
+    "dep:serde",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:thiserror",
+    "dep:ureq",
+    "dep:url",
+    "dep:zeroize",
+]
+# Synchronous fail-closed filesystem and ACL/xattr core for `vael:fs` and `vael:fs/acl`.
+fs = ["dep:getrandom", "dep:libc", "dep:thiserror", "dep:windows-sys"]
+# Synchronous HTTP routing, static file resolution, cookie, and policy primitives for `vael:http`.
+http = ["dep:thiserror"]
+# OS release metadata, XDG Base Directory, and .NET SpecialFolder core for `vael:os` and `vael:os/dirs`.
+os = ["dep:windows-sys"]
+# Synchronous SSH command execution and SFTP core for `vael:ssh`.
+ssh = ["dep:neotales-ssh", "dep:thiserror", "dep:zeroize"]
+# Go `text/template` and deterministic Sprig core for `vael:template`.
+template = ["dep:neotales-gotmpl", "dep:neotales-sprig", "dep:serde_json", "dep:thiserror"]
+# Purely additive test-only fault injection hooks inside `crypto` and `ssh` when
+# those modules are enabled; never enables `crypto` or `ssh` on its own.
+test-support = []
+
+[dependencies]
+aes = { workspace = true, optional = true }
+aes-gcm = { workspace = true, optional = true }
+bcrypt = { workspace = true, optional = true }
+blake2 = { workspace = true, optional = true }
+blake3 = { workspace = true, optional = true }
+cbc = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
+neotales-gotmpl = { workspace = true, optional = true }
+neotales-sprig = { workspace = true, optional = true }
+neotales-ssh = { workspace = true, optional = true }
+pbkdf2 = { workspace = true, optional = true }
+scrypt = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+ureq = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", optional = true, features = [
+    "Wdk_System_SystemServices",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_UI_Shell",
+] }
+
+[dev-dependencies]
+ed25519-dalek = { version = "3.0.0", features = ["pkcs8"] }
+tempfile.workspace = true
+
+[[test]]
+name = "archive_suite"
+required-features = ["archive"]
+
+[[test]]
+name = "fuzz_archives"
+required-features = ["archive"]
+
+[[test]]
+name = "fuzz_crypto_envelopes"
+required-features = ["crypto"]
+
+[[test]]
+name = "exec"
+required-features = ["exec"]
+
+[[test]]
+name = "exec_harness"
+harness = false
+required-features = ["exec"]
+
+[[test]]
+name = "fetch"
+required-features = ["fetch"]
+
+[[test]]
+name = "fs"
+required-features = ["fs"]
+
+[[test]]
+name = "fs_acl"
+required-features = ["fs"]
+
+[[test]]
+name = "http"
+required-features = ["http"]
+
+[[test]]
+name = "fuzz_http_router_cookies"
+required-features = ["http"]
+
+[[test]]
+name = "os_dirs"
+required-features = ["os"]
+
+[[test]]
+name = "os_release"
+required-features = ["os"]
+
+[[test]]
+name = "ssh"
+required-features = ["ssh"]
+
+[[test]]
+name = "sshd_integration"
+required-features = ["ssh"]
+
+[[test]]
+name = "template"
+required-features = ["template"]
+
+[[test]]
+name = "fuzz_templates"
+required-features = ["template"]

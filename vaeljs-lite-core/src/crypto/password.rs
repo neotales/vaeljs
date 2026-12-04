@@ -1,8 +1,8 @@
 //! Synchronous PBKDF2-HMAC and bcrypt password hashing bindings for QuickJS.
 
 use rquickjs::{Ctx, Exception, Result, TypedArray, Value, function::Rest};
-use vaeljs_crypto_core::Zeroizing;
-use vaeljs_crypto_core::password::{
+use vaeljs_std::crypto::Zeroizing;
+use vaeljs_std::crypto::password::{
     BCRYPT_HASH_BYTES, DEFAULT_BCRYPT_COST, MAX_BCRYPT_COST, MAX_BCRYPT_PASSWORD_BYTES,
     MAX_PBKDF2_INPUT_BYTES, MAX_PBKDF2_ITERATIONS, MAX_PBKDF2_OUTPUT_BYTES, MIN_BCRYPT_COST,
     PasswordError, PasswordErrorCode, bcrypt_hash as core_bcrypt_hash,

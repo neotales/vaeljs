@@ -1,15 +1,15 @@
 //! Core synchronous filesystem host ops for `vael:fs` on V8.
 //!
-//! All filesystem operations live in the engine-neutral [`vaeljs_fs_core`] crate.
+//! All filesystem operations live in the engine-neutral [`vaeljs_std::fs`] crate.
 //! This module validates JavaScript arguments (strings, attached `Uint8Array`
-//! views, and own-property-only options objects), invokes `vaeljs_fs_core`, and
+//! views, and own-property-only options objects), invokes `vaeljs_std::fs`, and
 //! returns null-prototype result objects to [`crate::builtins`].
 
 use std::path::PathBuf;
 
 use deno_core::op2;
 use deno_core::v8;
-use vaeljs_fs_core::{
+use vaeljs_std::fs::{
     AtomicWriteOptions, CopyOptions, DirEntry, FileInfo, FsError, MkdirOptions, ReadOptions,
     RemoveOptions, WriteOptions,
 };
@@ -592,7 +592,7 @@ fn op_vael_fs_read_file<'s, 'i>(
     let result = (|| {
         let path = read_path(scope, path, "path must be a string")?;
         let options = read_options(scope, options)?;
-        let bytes = vaeljs_fs_core::read_file(path, options)?;
+        let bytes = vaeljs_std::fs::read_file(path, options)?;
         bytes_to_v8(scope, bytes)
     })();
     outcome_value(scope, result)
@@ -607,7 +607,7 @@ fn op_vael_fs_read_text_file<'s, 'i>(
     let result = (|| {
         let path = read_path(scope, path, "path must be a string")?;
         let options = read_options(scope, options)?;
-        let text = vaeljs_fs_core::read_text_file(path, options)?;
+        let text = vaeljs_std::fs::read_text_file(path, options)?;
         v8::String::new(scope, &text)
             .map(Into::into)
             .ok_or_else(|| {
@@ -631,7 +631,7 @@ fn op_vael_fs_write_file<'s, 'i>(
         let path = read_path(scope, path, "path must be a string")?;
         let bytes = read_uint8_array(scope, data, "data must be a Uint8Array")?;
         let options = write_options(scope, options)?;
-        vaeljs_fs_core::write_file(path, bytes, options)?;
+        vaeljs_std::fs::write_file(path, bytes, options)?;
         Ok(())
     })();
     outcome_unit(scope, result)
@@ -648,7 +648,7 @@ fn op_vael_fs_write_text_file<'s, 'i>(
         let path = read_path(scope, path, "path must be a string")?;
         let text = read_text(scope, text, "text must be a string")?;
         let options = write_options(scope, options)?;
-        vaeljs_fs_core::write_text_file(path, text, options)?;
+        vaeljs_std::fs::write_text_file(path, text, options)?;
         Ok(())
     })();
     outcome_unit(scope, result)
@@ -669,7 +669,7 @@ fn op_vael_fs_write_file_atomic<'s, 'i>(
             read_uint8_array(scope, data, "data must be a Uint8Array or string")?
         };
         let options = atomic_write_options(scope, options)?;
-        vaeljs_fs_core::write_file_atomic(path, bytes, options)?;
+        vaeljs_std::fs::write_file_atomic(path, bytes, options)?;
         Ok(())
     })();
     outcome_unit(scope, result)
@@ -682,7 +682,7 @@ fn op_vael_fs_exists<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let result = (|| {
         let path = read_path(scope, path, "path must be a string")?;
-        let found = vaeljs_fs_core::exists(path)?;
+        let found = vaeljs_std::fs::exists(path)?;
         Ok(v8::Boolean::new(scope, found).into())
     })();
     outcome_value(scope, result)
@@ -695,7 +695,7 @@ fn op_vael_fs_stat<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let result = (|| {
         let path = read_path(scope, path, "path must be a string")?;
-        let info = vaeljs_fs_core::stat(path)?;
+        let info = vaeljs_std::fs::stat(path)?;
         file_info_to_v8(scope, info)
     })();
     outcome_value(scope, result)
@@ -708,7 +708,7 @@ fn op_vael_fs_lstat<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let result = (|| {
         let path = read_path(scope, path, "path must be a string")?;
-        let info = vaeljs_fs_core::lstat(path)?;
+        let info = vaeljs_std::fs::lstat(path)?;
         file_info_to_v8(scope, info)
     })();
     outcome_value(scope, result)
@@ -721,7 +721,7 @@ fn op_vael_fs_read_dir<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let result = (|| {
         let path = read_path(scope, path, "path must be a string")?;
-        let entries = vaeljs_fs_core::read_dir(path)?;
+        let entries = vaeljs_std::fs::read_dir(path)?;
         dir_entries_to_v8(scope, entries)
     })();
     outcome_value(scope, result)
@@ -736,7 +736,7 @@ fn op_vael_fs_mkdir<'s, 'i>(
     let result = (|| {
         let path = read_path(scope, path, "path must be a string")?;
         let recursive = recursive_option(scope, options)?;
-        vaeljs_fs_core::mkdir(path, MkdirOptions { recursive })?;
+        vaeljs_std::fs::mkdir(path, MkdirOptions { recursive })?;
         Ok(())
     })();
     outcome_unit(scope, result)
@@ -751,7 +751,7 @@ fn op_vael_fs_remove<'s, 'i>(
     let result = (|| {
         let path = read_path(scope, path, "path must be a string")?;
         let recursive = recursive_option(scope, options)?;
-        vaeljs_fs_core::remove(path, RemoveOptions { recursive })?;
+        vaeljs_std::fs::remove(path, RemoveOptions { recursive })?;
         Ok(())
     })();
     outcome_unit(scope, result)
@@ -766,7 +766,7 @@ fn op_vael_fs_rename<'s, 'i>(
     let result = (|| {
         let from = read_path(scope, from, "from must be a string")?;
         let to = read_path(scope, to, "to must be a string")?;
-        vaeljs_fs_core::rename(from, to)?;
+        vaeljs_std::fs::rename(from, to)?;
         Ok(())
     })();
     outcome_unit(scope, result)
@@ -783,7 +783,7 @@ fn op_vael_fs_copy_file<'s, 'i>(
         let from = read_path(scope, from, "from must be a string")?;
         let to = read_path(scope, to, "to must be a string")?;
         let options = copy_options(scope, options)?;
-        vaeljs_fs_core::copy_file(from, to, options)?;
+        vaeljs_std::fs::copy_file(from, to, options)?;
         Ok(())
     })();
     outcome_unit(scope, result)
@@ -796,7 +796,7 @@ fn op_vael_fs_realpath<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let result = (|| {
         let path = read_path(scope, path, "path must be a string")?;
-        let resolved = path_to_string(vaeljs_fs_core::realpath(path)?)?;
+        let resolved = path_to_string(vaeljs_std::fs::realpath(path)?)?;
         v8::String::new(scope, &resolved)
             .map(Into::into)
             .ok_or_else(|| {

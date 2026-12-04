@@ -1,7 +1,7 @@
 //! Core synchronous POSIX mode, ACL, extended attribute (`xattr`), and Windows
 //! DACL host ops for `vael:fs/acl` on V8.
 //!
-//! All ACL/mode/xattr operations live in [`vaeljs_fs_core::acl`]. This module
+//! All ACL/mode/xattr operations live in [`vaeljs_std::fs::acl`]. This module
 //! parses V8 arguments strictly (own-property plain-object validation,
 //! rejecting Proxies, accessors, `SharedArrayBuffer`, `ResizableArrayBuffer`,
 //! and detached views) and returns null-prototype frozen objects.
@@ -12,7 +12,7 @@ use std::path::Path;
 
 use deno_core::op2;
 use deno_core::v8;
-use vaeljs_fs_core::acl::{
+use vaeljs_std::fs::acl::{
     AclEntry, AclError, AclInfo, AclScheme, MAX_XATTR_SIZE, ModeInfo, SetAclOptions, capabilities,
     get_acl, get_mode, get_xattr, list_xattrs, remove_xattr, set_acl, set_mode, set_xattr,
 };

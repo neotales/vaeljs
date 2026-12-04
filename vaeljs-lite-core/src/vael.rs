@@ -59,10 +59,10 @@ pub(super) struct VaelState {
     pub(super) hash_proto: Option<Persistent<Object<'static>>>,
     /// Per-context bounded table of open stateful ciphers.
     #[cfg(feature = "vael-crypto")]
-    pub(super) cipher_table: RefCell<vaeljs_crypto_core::cipher::CipherTable>,
+    pub(super) cipher_table: RefCell<vaeljs_std::crypto::cipher::CipherTable>,
     /// Per-context bounded table of open incremental hashes / HMACs.
     #[cfg(feature = "vael-crypto")]
-    pub(super) digest_table: RefCell<vaeljs_crypto_core::hash::DigestTable>,
+    pub(super) digest_table: RefCell<vaeljs_std::crypto::hash::DigestTable>,
     /// Internal QuickJS class ID for `SharedArrayBuffer`, if available.
     #[cfg(any(
         feature = "vael-archive",
@@ -168,7 +168,7 @@ pub(super) struct VaelState {
     /// Per-context handle table of open SSH connections, dropped when the
     /// QuickJS context drops.
     #[cfg(feature = "vael-ssh")]
-    pub(super) ssh_state: RefCell<vaeljs_ssh_core::SshState>,
+    pub(super) ssh_state: RefCell<vaeljs_std::ssh::SshState>,
     /// The frozen public `vael:strings` object, when the feature is selected.
     #[cfg(feature = "vael-strings")]
     pub(super) strings: Option<Persistent<Object<'static>>>,
@@ -487,12 +487,12 @@ pub(super) fn install<'js>(
     }
     #[cfg(all(feature = "vael-fs", not(feature = "virtual-fs")))]
     if fs.is_some() {
-        list.set(index, vaeljs_fs_core::SPECIFIER)?;
+        list.set(index, vaeljs_std::fs::SPECIFIER)?;
         index += 1;
     }
     #[cfg(all(feature = "vael-fs", feature = "virtual-fs"))]
     if fs.is_some() || virtual_fs_obj.is_some() {
-        list.set(index, vaeljs_fs_core::SPECIFIER)?;
+        list.set(index, vaeljs_std::fs::SPECIFIER)?;
         index += 1;
     }
     #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
@@ -527,7 +527,7 @@ pub(super) fn install<'js>(
     }
     #[cfg(feature = "vael-ssh")]
     if ssh.is_some() {
-        list.set(index, vaeljs_ssh_core::SPECIFIER)?;
+        list.set(index, vaeljs_std::ssh::SPECIFIER)?;
         index += 1;
     }
     #[cfg(feature = "vael-strings")]
@@ -575,9 +575,9 @@ pub(super) fn install<'js>(
         #[cfg(feature = "vael-crypto")]
         hash_proto: hash_proto.map(|proto| Persistent::save(ctx, proto)),
         #[cfg(feature = "vael-crypto")]
-        cipher_table: RefCell::new(vaeljs_crypto_core::cipher::CipherTable::default()),
+        cipher_table: RefCell::new(vaeljs_std::crypto::cipher::CipherTable::default()),
         #[cfg(feature = "vael-crypto")]
-        digest_table: RefCell::new(vaeljs_crypto_core::hash::DigestTable::default()),
+        digest_table: RefCell::new(vaeljs_std::crypto::hash::DigestTable::default()),
         #[cfg(any(
             feature = "vael-archive",
             feature = "vael-crypto",
@@ -642,7 +642,7 @@ pub(super) fn install<'js>(
         #[cfg(feature = "vael-ssh")]
         ssh_gc,
         #[cfg(feature = "vael-ssh")]
-        ssh_state: RefCell::new(vaeljs_ssh_core::SshState::new()),
+        ssh_state: RefCell::new(vaeljs_std::ssh::SshState::new()),
         #[cfg(feature = "vael-strings")]
         strings: strings.map(|strings| Persistent::save(ctx, strings)),
         #[cfg(feature = "vael-strings")]
@@ -962,7 +962,7 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
         return Ok(vfs_obj.clone().restore(&ctx)?.into_value());
     }
     #[cfg(feature = "vael-fs")]
-    if name == vaeljs_fs_core::SPECIFIER {
+    if name == vaeljs_std::fs::SPECIFIER {
         let Some(fs) = state.fs.as_ref() else {
             return Ok(Value::new_undefined(ctx.clone()));
         };
@@ -1004,7 +1004,7 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
         return Ok(slices.clone().restore(&ctx)?.into_value());
     }
     #[cfg(feature = "vael-ssh")]
-    if name == vaeljs_ssh_core::SPECIFIER {
+    if name == vaeljs_std::ssh::SPECIFIER {
         let Some(ssh) = state.ssh.as_ref() else {
             return Ok(Value::new_undefined(ctx.clone()));
         };

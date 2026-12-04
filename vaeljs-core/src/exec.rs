@@ -2,7 +2,7 @@
 //!
 //! All argv-only process spawning, bounded concurrent pipe draining, timeout
 //! escalation, safe `PATH` lookup (`which` / `which_all`), and symlink-safe OS
-//! advisory file locking live in the engine-neutral [`vaeljs_exec_core`] crate.
+//! advisory file locking live in the engine-neutral [`vaeljs_std::exec`] crate.
 //! This module validates V8 arguments without consulting prototypes, getters,
 //! or Proxy traps, tracks live [`ChildProcess`] and [`FileLock`] handles in the
 //! isolate's `ResourceTable` for deterministic cleanup on dispose or runtime
@@ -36,7 +36,7 @@ use deno_core::op2;
 use deno_core::v8;
 use deno_error::JsErrorBox;
 use tokio::sync::Mutex as AsyncMutex;
-use vaeljs_exec_core::{
+use vaeljs_std::exec::{
     CommandOutput, CommandSpec, CommandStatus, ExecError, FileLock, LockMode, LockOptions,
     MAX_OUTPUT_BYTES, Signal, SpawnedChild, StdioMode, env_var, exec_sync, expand_env_path,
     is_executable_file, run_sync, spawn, which, which_all,
@@ -264,7 +264,7 @@ fn set_failure<'s>(
             allow_not_found_on_path,
         } => {
             let is_not_found_on_path =
-                *allow_not_found_on_path && err.code() == vaeljs_exec_core::ExecErrorCode::NotFound;
+                *allow_not_found_on_path && err.code() == vaeljs_std::exec::ExecErrorCode::NotFound;
             if is_not_found_on_path {
                 set_string(scope, object, "name", "NotFoundOnPathError");
             } else {

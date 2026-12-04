@@ -2,9 +2,9 @@
 //!
 //! All core SSH transport, mandatory host-key / `known_hosts` verification,
 //! credential validation & `Zeroizing` wiping, bounded deadlines, handle
-//! lifecycle, and `VAEL_SSH_*` error codes live in [`vaeljs_ssh_core`]. This
+//! lifecycle, and `VAEL_SSH_*` error codes live in [`vaeljs_std::ssh`]. This
 //! module builds one frozen registry object per context with the exports in
-//! [`vaeljs_ssh_core::LITE_EXPORTS`] and shares that exact `connectSync`
+//! [`vaeljs_std::ssh::LITE_EXPORTS`] and shares that exact `connectSync`
 //! function across `Vael.getBuiltInModule("vael:ssh")` and
 //! `import ... from "vael:ssh"`.
 
@@ -22,7 +22,7 @@ use rquickjs::{
     object::{Accessor, Property},
     qjs,
 };
-use vaeljs_ssh_core::{
+use vaeljs_std::ssh::{
     AuthConfig, ConnectOptions, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_EXEC_TIMEOUT_MS,
     DEFAULT_SFTP_MAX_BYTES, DEFAULT_SFTP_TIMEOUT_MS, HARD_MAX_SFTP_BYTES, HostTrust,
     MAX_AGENT_SOCKET_BYTES, MAX_COMMAND_BYTES, MAX_CONNECT_TIMEOUT_MS, MAX_EXEC_TIMEOUT_MS,
@@ -828,7 +828,7 @@ fn build_connection_object<'js>(ctx: &Ctx<'js>, id: u32) -> Result<Object<'js>> 
 fn with_ssh_state<R>(
     ctx: &Ctx<'_>,
     id: u32,
-    op: impl FnOnce(&mut vaeljs_ssh_core::SshState) -> std::result::Result<R, SshError>,
+    op: impl FnOnce(&mut vaeljs_std::ssh::SshState) -> std::result::Result<R, SshError>,
 ) -> Result<R> {
     let (res, closed) = {
         let state = ctx
@@ -1230,7 +1230,7 @@ pub(super) struct SshModule;
 
 impl ModuleDef for SshModule {
     fn declare(declarations: &rquickjs::module::Declarations<'_>) -> Result<()> {
-        for name in vaeljs_ssh_core::LITE_EXPORTS {
+        for name in vaeljs_std::ssh::LITE_EXPORTS {
             declarations.declare(*name)?;
         }
         Ok(())
@@ -1244,7 +1244,7 @@ impl ModuleDef for SshModule {
             return Err(rquickjs::Error::Unknown);
         };
         let object = ssh.clone().restore(ctx)?;
-        for name in vaeljs_ssh_core::LITE_EXPORTS {
+        for name in vaeljs_std::ssh::LITE_EXPORTS {
             let value: Value<'js> = object.get(*name)?;
             exports.export(*name, value)?;
         }

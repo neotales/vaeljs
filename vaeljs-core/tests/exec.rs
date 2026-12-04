@@ -6,7 +6,7 @@ use std::fs;
 use std::time::{Duration, Instant};
 
 use vaeljs_core::Runtime;
-use vaeljs_exec_core::{FileLock, LockMode, LockOptions};
+use vaeljs_std::exec::{FileLock, LockMode, LockOptions};
 
 fn run_js(source: &str) {
     let dir = tempfile::tempdir().expect("temp dir");

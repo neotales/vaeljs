@@ -25,7 +25,7 @@ const TEST_SEQUENCE_ONE_HEX: &str = "5641454c5f544553545f445552494e475f52554e";
 /// `system clock is outside the UUID version 7 timestamp range` from `vaeljs-builtins/src/uuid.rs`.
 const UUID_SEQUENCE_ONE_HEX: &str = "73797374656d20636c6f636b206973206f7574736964652074686520555549442076657273696f6e20372074696d657374616d702072616e6765";
 
-/// `malformed or unsupported crypto envelope` from `vaeljs-crypto-core/src/envelope.rs`.
+/// `malformed or unsupported crypto envelope` from `vaeljs-std/src/crypto/envelope.rs`.
 const CRYPTO_SEQUENCE_ONE_HEX: &str =
     "6d616c666f726d6564206f7220756e737570706f727465642063727970746f20656e76656c6f7065";
 
@@ -47,7 +47,7 @@ const ANSI_SEQUENCE_ONE_HEX: &str =
 const FMT_SEQUENCE_ONE_HEX: &str =
     "7661656c3a666d7420686f73742e77726974655374646f7574206d75737420626520612066756e6374696f6e";
 
-/// `create_new and append cannot both be enabled` from `vaeljs-fs-core/src/ops.rs`.
+/// `create_new and append cannot both be enabled` from `vaeljs-std/src/fs/ops.rs`.
 const FS_SEQUENCE_ONE_HEX: &str =
     "6372656174655f6e657720616e6420617070656e642063616e6e6f7420626f746820626520656e61626c6564";
 
@@ -55,7 +55,7 @@ const FS_SEQUENCE_ONE_HEX: &str =
 const NODE_COMPAT_SEQUENCE_ONE_HEX: &str = "6e6f64653a6368696c645f70726f63657373";
 
 /// `connect requires exactly one of hostKey or knownHosts; no insecure default is available`
-/// from `vaeljs-ssh-core/src/error.rs`.
+/// from `vaeljs-std/src/ssh/error.rs`.
 const SSH_SEQUENCE_ONE_HEX: &str = "636f6e6e6563742072657175697265732065786163746c79206f6e65206f6620686f73744b6579206f72206b6e6f776e486f7374733b206e6f20696e7365637572652064656661756c7420697320617661696c61626c65";
 
 /// A string that is always in the shim, proving the scan reads real source bytes.

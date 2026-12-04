@@ -2,7 +2,7 @@
 //!
 //! All hardened TAR/TAR.GZ/TAR.ZST/ZIP parsing, writing, path traversal
 //! validation, zip-bomb defense, and symlink-safe extraction live in
-//! [`vaeljs_archive_core`]. This module parses V8 arguments strictly (rejecting
+//! [`vaeljs_std::archive`]. This module parses V8 arguments strictly (rejecting
 //! non-plain objects, getters, Proxies, `SharedArrayBuffer`,
 //! `ResizableArrayBuffer`, and detached buffers), offloads file I/O in async
 //! ops onto `tokio::task::spawn_blocking`, and materializes null-prototype
@@ -20,7 +20,7 @@ use deno_core::ToV8;
 use deno_core::op2;
 use deno_core::v8;
 use deno_error::JsErrorBox;
-use vaeljs_archive_core::{
+use vaeljs_std::archive::{
     ArchiveEntryInfo, ArchiveEntryKind, ArchiveError, ArchiveErrorCode, ArchiveFormat,
     ArchiveLimits, CreateOptions, CreateResult, CreateSource, DEFAULT_MAX_FILE_BYTES,
     DEFAULT_MAX_TOTAL_BYTES, ExtractOptions, ExtractResult, HARD_MAX_ENTRIES, PackEntry,

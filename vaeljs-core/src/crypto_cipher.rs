@@ -1,7 +1,7 @@
 //! Bounded, stateful AES-256-CBC and AES-256-GCM cipher ops for `vael:crypto`.
 //!
 //! Pure cipher state management, padding, AEAD tag handling, and per-runtime
-//! buffer/open-object budgets live in [`vaeljs_crypto_core::cipher`]. This
+//! buffer/open-object budgets live in [`vaeljs_std::crypto::cipher`]. This
 //! module owns V8 typed-array/options validation, `deno_core::Resource`
 //! lifetime, and host op serialization.
 
@@ -14,7 +14,7 @@ use deno_core::Resource;
 use deno_core::ResourceId;
 use deno_core::op2;
 use deno_core::v8;
-use vaeljs_crypto_core::cipher::{
+use vaeljs_std::crypto::cipher::{
     CipherAlgorithm as Algorithm, CipherBudget, CipherDirection as Direction,
     CipherError as CoreCipherError, CipherErrorCode as CoreCipherErrorCode, CipherLimits,
     CipherState, OpenReservation,

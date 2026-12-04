@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaeljs_archive_core::{ArchiveFormat, ArchiveLimits, detect_format_from_bytes, unpack_bytes};
+use vaeljs_std::archive::{ArchiveFormat, ArchiveLimits, detect_format_from_bytes, unpack_bytes};
 
 fuzz_target!(|data: &[u8]| {
     let _ = detect_format_from_bytes(data);

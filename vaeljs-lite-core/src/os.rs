@@ -2,7 +2,7 @@
 //!
 //! Build-target constants (`platform`, `arch`) come from `vaeljs_builtins::os`,
 //! while host OS release metadata (`release()`) and standard / XDG / `.NET SpecialFolder`
-//! directory resolution (`vael:os/dirs`) come from `vaeljs_os_core`. Both
+//! directory resolution (`vael:os/dirs`) come from `vaeljs_std::os`. Both
 //! modules expose frozen objects and share exact function identity between
 //! `Vael.getBuiltInModule(...)` and `import ... from ...`.
 
@@ -13,7 +13,7 @@ use rquickjs::{
     module::ModuleDef, object::Property,
 };
 use vaeljs_builtins::os as logic;
-use vaeljs_os_core as os_core;
+use vaeljs_std::os as os_core;
 
 use crate::native::{freeze_native, set_null_proto};
 

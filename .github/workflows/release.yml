@@ -632,7 +632,6 @@ jobs:
               "vaeljs",
               "vaeljs-core",
               "vaeljs-dbapi",
-              "vaeljs-http-core",
               "vaeljs-lsp",
               "vaeljs-messaging-core",
               "vendor/deno_core",

@@ -2,13 +2,13 @@
 //!
 //! Pure cryptographic logic (NEO1 envelope construction, associated-data
 //! binding, size policy, and fallible OS CSPRNG calls) lives in
-//! [`vaeljs_crypto_core::envelope`]. This module retains only the V8 typed-array
+//! [`vaeljs_std::crypto::envelope`]. This module retains only the V8 typed-array
 //! validation, result-object protocol, and `deno_core` ops.
 
 use deno_core::op2;
 use deno_core::v8;
 
-pub(crate) use vaeljs_crypto_core::envelope::{
+pub(crate) use vaeljs_std::crypto::envelope::{
     CryptoLimits, EnvelopeError, EnvelopeErrorCode, KEY_LEN, MAX_ASSOCIATED_DATA_BYTES,
     MAX_ENVELOPE_BYTES, MAX_RANDOM_BYTES, TAG_LEN, decrypt, encrypt, generate_envelope_key,
     random_bytes,

@@ -9,8 +9,8 @@ use rquickjs::{
     function::{Rest, This},
     object::Property,
 };
-use vaeljs_crypto_core::Zeroizing;
-use vaeljs_crypto_core::hash::{
+use vaeljs_std::crypto::Zeroizing;
+use vaeljs_std::crypto::hash::{
     HashAlgorithm, HashError, HashErrorCode, MAX_HMAC_KEY_BYTES, OutputEncoding,
 };
 

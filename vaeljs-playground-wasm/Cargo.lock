@@ -1968,25 +1968,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "vaeljs-crypto-core"
-version = "0.0.0-alpha.3"
-dependencies = [
- "aes",
- "aes-gcm",
- "bcrypt",
- "blake2",
- "blake3",
- "cbc",
- "getrandom",
- "hmac",
- "pbkdf2",
- "scrypt",
- "sha2",
- "thiserror",
- "zeroize",
-]
-
-[[package]]
 name = "vaeljs-lite-core"
 version = "0.0.0-alpha.3"
 dependencies = [
@@ -1995,10 +1976,8 @@ dependencies = [
  "thiserror",
  "url",
  "vaeljs-builtins",
- "vaeljs-crypto-core",
  "vaeljs-module-policy",
- "vaeljs-os-core",
- "vaeljs-template-core",
+ "vaeljs-std",
 ]
 
 [[package]]
@@ -2007,13 +1986,6 @@ version = "0.0.0-alpha.3"
 dependencies = [
  "deno_ast",
  "url",
-]
-
-[[package]]
-name = "vaeljs-os-core"
-version = "0.0.0-alpha.3"
-dependencies = [
- "windows-sys",
 ]
 
 [[package]]
@@ -2029,13 +2001,26 @@ dependencies = [
 ]
 
 [[package]]
-name = "vaeljs-template-core"
+name = "vaeljs-std"
 version = "0.0.0-alpha.3"
 dependencies = [
+ "aes",
+ "aes-gcm",
+ "bcrypt",
+ "blake2",
+ "blake3",
+ "cbc",
+ "getrandom",
+ "hmac",
  "neotales-gotmpl",
  "neotales-sprig",
+ "pbkdf2",
+ "scrypt",
  "serde_json",
+ "sha2",
  "thiserror",
+ "windows-sys",
+ "zeroize",
 ]
 
 [[package]]

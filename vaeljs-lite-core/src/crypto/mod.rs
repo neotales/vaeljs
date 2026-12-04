@@ -2,7 +2,7 @@
 //!
 //! All pure cryptographic primitives, bounded stateful `CipherTable` /
 //! `DigestTable` handle tables, BLAKE2/BLAKE3, password hashing, and Shamir
-//! secret sharing live in [`vaeljs_crypto_core`]. This module exposes the 18
+//! secret sharing live in [`vaeljs_std::crypto`]. This module exposes the 18
 //! synchronous exports in [`EXPORTS`] on one frozen registry object per context
 //! and serves those exact function objects from both
 //! `Vael.getBuiltInModule("vael:crypto")` and `import ... from "vael:crypto"`.
@@ -17,8 +17,8 @@ use rquickjs::{
     Ctx, Exception, Function, Object, Result, TypedArray, Value, function::Rest, module::ModuleDef,
     object::Property, qjs,
 };
-use vaeljs_crypto_core::Zeroizing;
-use vaeljs_crypto_core::envelope::{
+use vaeljs_std::crypto::Zeroizing;
+use vaeljs_std::crypto::envelope::{
     CryptoLimits, EnvelopeError, EnvelopeErrorCode, KEY_LEN, MAX_ASSOCIATED_DATA_BYTES,
     MAX_ENVELOPE_BYTES, MAX_PLAINTEXT_BYTES, MAX_RANDOM_BYTES, decrypt as core_decrypt,
     encrypt as core_encrypt, generate_envelope_key as core_generate_envelope_key,

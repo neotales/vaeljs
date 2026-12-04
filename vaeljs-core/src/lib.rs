@@ -219,7 +219,7 @@
 //! `"linux"`, `"windows"`, etc.) and `arch` (`"amd64"`, `"arm64"`, `"386"`,
 //! etc.) alongside `release()` probing host OS release metadata (`id`, `name`,
 //! `prettyName`, `version`, `versionId`, `codename`, `build`, `edition`,
-//! `variant`) via `vaeljs-os-core`. The companion `os/dirs` module exposes
+//! `variant`) via `vaeljs-std (os)`. The companion `os/dirs` module exposes
 //! standard user directories, `xdgDirs()`, and `specialFolder()`. `vaeljs`
 //! installs no `os` global. User, keyring, and scheduler surfaces are not
 //! implemented.
@@ -267,25 +267,27 @@
 //! The module does not coerce arguments and calls no host op; it adds no
 //! capability beyond the strings it is given.
 //!
-//! `ssh` is a synchronous command-execution slice over the MIT-licensed
-//! `neotales-ssh` crate: `connect` dials one host, completes the SSH handshake
-//! and exactly one of password, in-memory-private-key, or explicit Unix-agent
-//! authentication, and `exec` runs one command and captures bounded stdout and
-//! its exit status until the channel closes. Trust is mandatory and fail-closed:
-//! exactly one of an explicit Ed25519 host-key `Uint8Array` or an explicit
-//! `known_hosts` text is required, and there is no unknown-host mode. In
-//! password and private-key modes the module reads no file, environment
-//! variable, or agent. `agent: true` reads `SSH_AUTH_SOCK` once, only after the
-//! host key is trusted, tries at most 16 identities, and never forwards the
-//! agent; Windows agent pipes are rejected. The Unix socket connect may block,
-//! and the backend's 30-second agent read/write timeout is inactivity-based,
-//! not a hard wall clock. Sessions are closed before `exec`
-//! returns, and a fatal `exec` failure closes the connection. It is not a
-//! shell, PTY, SCP, SFTP, port forwarder, or agent client, and it is not a
-//! permission system. Both `connect` and `exec` block the isolate and have
-//! documented deadlines; there is no asynchronous or callback form. See
-//! `vaeljs-core/src/ssh.rs` for the trust, credential, deadline, bound, and
-//! error contracts.
+//! `ssh` is an async-first and synchronous command-execution and SFTP slice
+//! over the MIT-licensed `neotales-ssh` crate (wrapped by `vaeljs_std::ssh`):
+//! `connect` / `connectSync` dial one host, complete the SSH handshake and
+//! exactly one of password, in-memory-private-key, or explicit agent
+//! authentication, `exec` / `execSync` run one command and capture bounded
+//! stdout and its exit status until the channel closes, and `sftp` exposes
+//! bounded remote filesystem operations (`stat`, `readDir`, `mkdir`, `remove`,
+//! `rmdir`, `upload`, `download`, and their `*Sync` variants). Trust is
+//! mandatory and fail-closed: exactly one of an explicit Ed25519 host-key
+//! `Uint8Array` or an explicit `known_hosts` text is required, and there is no
+//! unknown-host mode. In password and private-key modes the module reads no
+//! file, environment variable, or agent. Explicit agent opt-in (`agent: true`
+//! or `agentSocket`) contacts `agentSocket`, `SSH_AUTH_SOCK` (Unix), or the
+//! Windows OpenSSH agent named pipe (`\\.\pipe\openssh-ssh-agent`) only after
+//! the host key is trusted, tries at most 16 identities, and never forwards the
+//! agent. Sessions are closed before `exec` / `execSync` returns, and a fatal
+//! transport or timeout error closes the connection. It is not a shell, PTY,
+//! SCP, port forwarder, or agent-forwarding client, and it is not a permission
+//! system. Both async ops (offloaded onto a bounded SSH blocking pool) and
+//! `*Sync` ops enforce documented deadlines. See `vaeljs-core/src/ssh.rs` for
+//! the trust, credential, deadline, bound, and error contracts.
 //!
 //! `path` is lexical POSIX and Windows path manipulation adapted from NeoLiteJS
 //! `vael:path` and `@neotales/path`. It exposes frozen `posix` and `win32`
@@ -472,7 +474,7 @@ pub mod test_support {
     /// the host op and the JavaScript `closed` state without relying on a
     /// racy TCP reset. It has no effect unless the feature is enabled.
     pub fn fail_next_peer_close_reply() {
-        vaeljs_ssh_core::test_support::fail_next_peer_close_reply();
+        vaeljs_std::ssh::test_support::fail_next_peer_close_reply();
     }
 
     /// Install a deterministic cwd sequence for `f` and return its call count.

@@ -2,7 +2,7 @@
 //!
 //! All SSRF guards, redirect validation, bounded reads, atomic temporary-file
 //! streaming, SHA-256 verification, and `VAEL_FETCH_*` error codes live in
-//! [`vaeljs_fetch_core`]. This module wires synchronous QuickJS host
+//! [`vaeljs_std::fetch`]. This module wires synchronous QuickJS host
 //! operations into `fetch.js` (which captures ECMAScript primordials at realm
 //! initialization), builds one frozen registry object per context, and serves
 //! those exact exports from both `Vael.getBuiltInModule("vael:fetch")` and
@@ -17,7 +17,7 @@ use rquickjs::{
     Array, Ctx, Exception, Function, Object, Result, String as JsString, TypedArray, Value,
     function::Rest, module::ModuleDef, object::Property, qjs,
 };
-use vaeljs_fetch_core::{
+use vaeljs_std::fetch::{
     DownloadOptions, DownloadProgress, FetchBody, FetchError, FetchErrorCode, FetchOptions,
     MAX_ALLOWED_DOWNLOAD_BYTES, MAX_ALLOWED_REDIRECTS, MAX_ALLOWED_RESPONSE_BYTES, MAX_TIMEOUT,
     Zeroizing, download_sync_cancellable, fetch_sync,
@@ -28,7 +28,7 @@ use crate::native::{
 };
 
 /// Canonical module specifier for `vael:fetch`.
-pub(super) const SPECIFIER: &str = vaeljs_fetch_core::MODULE_SPECIFIER;
+pub(super) const SPECIFIER: &str = vaeljs_std::fetch::MODULE_SPECIFIER;
 
 /// Exact sorted named exports of `vael:fetch`.
 pub(super) const EXPORTS: &[&str] = &["FetchError", "downloadSync", "fetchSync"];

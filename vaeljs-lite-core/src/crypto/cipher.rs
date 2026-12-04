@@ -8,11 +8,11 @@ use rquickjs::{
     function::{Rest, This},
     object::Property,
 };
-use vaeljs_crypto_core::Zeroizing;
-use vaeljs_crypto_core::cipher::{
+use vaeljs_std::crypto::Zeroizing;
+use vaeljs_std::crypto::cipher::{
     CipherAlgorithm, CipherDirection, CipherError, CipherErrorCode, MAX_CIPHER_AAD_BYTES,
 };
-use vaeljs_crypto_core::envelope::{KEY_LEN, TAG_LEN};
+use vaeljs_std::crypto::envelope::{KEY_LEN, TAG_LEN};
 
 use super::{
     bytes_to_uint8_array, define_method, read_ascii_or_utf8_string, read_uint8_bytes,

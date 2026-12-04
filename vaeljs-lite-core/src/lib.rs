@@ -76,10 +76,10 @@
 //!   `vaeljs-builtins` (`chars`, `os`, `strings`, and `uuid` bound as native
 //!   QuickJS modules; `ansi`, `assert`, `console`, `fmt`, `path`, `slices`,
 //!   and `test` evaluated from the shared ECMAScript factories with native
-//!   QuickJS host hooks), `vaeljs-crypto-core`
+//!   QuickJS host hooks), `vaeljs-std (crypto)`
 //!   (`crypto` synchronous exports bound as a native QuickJS module),
-//!   `vaeljs-fs-core` (`fs` bound as a native QuickJS module), and
-//!   `vaeljs-ssh-core` (`ssh` bound as a native QuickJS module).
+//!   `vaeljs-std (fs)` (`fs` bound as a native QuickJS module), and
+//!   `vaeljs-std (ssh)` (`ssh` bound as a native QuickJS module).
 //!
 //! # What is not implemented yet
 //!

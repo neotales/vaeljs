@@ -13,8 +13,7 @@ authors.workspace = true
 base64.workspace = true
 crc32fast.workspace = true
 flate2.workspace = true
-vaeljs-crypto-core.workspace = true
-vaeljs-fs-core.workspace = true
+vaeljs-std = { workspace = true, features = ["crypto", "fs"] }
 thiserror.workspace = true
 url.workspace = true
 

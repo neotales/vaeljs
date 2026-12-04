@@ -2,7 +2,7 @@
 //! asynchronous one-shot variants.
 //!
 //! Pure SHA-2 hashing, HMAC, output encodings, and bounds live in
-//! [`vaeljs_crypto_core::hash`]. This module retains the V8 resource table,
+//! [`vaeljs_std::crypto::hash`]. This module retains the V8 resource table,
 //! Tokio blocking-pool worker dispatch, per-runtime pending-job/byte budget,
 //! test-only placement/cancellation hooks, and `deno_core` ops.
 
@@ -33,7 +33,7 @@ use tokio::runtime::Handle;
 use tokio::runtime::RuntimeFlavor;
 use tokio::task::AbortHandle;
 use tokio::task::JoinHandle;
-use vaeljs_crypto_core::hash::{
+use vaeljs_std::crypto::hash::{
     DigestState as CoreDigestState, HashAlgorithm as Algorithm, HashError as CoreHashError,
     HashErrorCode as CoreHashErrorCode, MAX_HASH_INPUT_BYTES, MAX_HMAC_KEY_BYTES, MAX_OPEN_DIGESTS,
     OutputEncoding, encode_digest,
@@ -54,7 +54,7 @@ mod password;
 /// Test-only hook to make the next bcrypt salt draw fail.
 #[cfg(feature = "test-support")]
 pub(crate) fn fail_next_bcrypt_random() {
-    vaeljs_crypto_core::test_support::fail_next_bcrypt_random();
+    vaeljs_std::crypto::test_support::fail_next_bcrypt_random();
 }
 
 /// Largest amount of copied input allowed to be pending across asynchronous

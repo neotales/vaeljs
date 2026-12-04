@@ -7,7 +7,7 @@ use std::fmt;
 use std::io;
 
 use thiserror::Error;
-use vaeljs_fs_core::{FsError, FsErrorCode};
+use vaeljs_std::fs::{FsError, FsErrorCode};
 
 /// Stable machine-readable error codes for [`NodeCoreError`].
 ///
@@ -38,7 +38,7 @@ pub enum NodeCoreErrorCode {
     InvalidUtf8,
     /// Requested host property is unavailable in the current environment.
     Unavailable,
-    /// Underlying [`FsError`] forwarded from `vaeljs-fs-core`.
+    /// Underlying [`FsError`] forwarded from `vaeljs-std (fs)`.
     Fs,
 }
 
@@ -154,7 +154,7 @@ pub enum NodeCoreError {
         /// Human-readable description.
         reason: &'static str,
     },
-    /// Error forwarded from `vaeljs-fs-core`.
+    /// Error forwarded from `vaeljs-std (fs)`.
     #[error(transparent)]
     Fs(#[from] FsError),
 }

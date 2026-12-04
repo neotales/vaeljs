@@ -20,16 +20,14 @@ Jobs:
   `clippy -D warnings` across the default workspace,
   standalone `vaeljs-core`, `vaeljs --no-default-features`,
   `vaeljs-builtins --all-features`, `vaeljs-module-policy --all-features`,
-  `vaeljs-crypto-core --all-features`, `vaeljs-remote --no-default-features`,
+  `vaeljs-std --all-features`, `vaeljs-remote --no-default-features`,
   `vaeljs-npm --all-features`, `vaeljs-lsp`, and `vaeljs-lite-core`/`vaeljs-lite` feature
   combinations; checks `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps`
-  across the engine-neutral/Lite crates (`vaeljs-http-core`, `vaeljs-node-core`,
-  `vaeljs-template-core`, `vaeljs-dbapi`, `vaeljs-npm`, `vaeljs-dts`, `vaeljs-lsp`,
-  `vaeljs-fs-core`, `vaeljs-ssh-core`, `vaeljs-crypto-core`, `vaeljs-os-core`,
-  `vaeljs-archive-core`, `vaeljs-manifest`, `vaeljs-module-policy`,
-  `vaeljs-remote`, `vaeljs-lite-core`, `vaeljs-lite`) plus
-  `vaeljs-remote --no-default-features`, `vaeljs-module-policy --all-features`,
-  and `vaeljs-messaging-core --all-features`;
+  across the engine-neutral/Lite crates (`vaeljs-node-core`, `vaeljs-dbapi`,
+  `vaeljs-npm`, `vaeljs-dts`, `vaeljs-lsp`, `vaeljs-manifest`,
+  `vaeljs-module-policy`, `vaeljs-remote`, `vaeljs-lite-core`, `vaeljs-lite`)
+  plus `vaeljs-std --all-features`, `vaeljs-remote --no-default-features`,
+  `vaeljs-module-policy --all-features`, and `vaeljs-messaging-core --all-features`;
   and runs `shellcheck` on `eng/size/*.sh`.
 - **test-v8**: Runs `cargo test --locked` across the default V8 and shared workspace
   crates, runs `cargo test --locked -p vaeljs-core -p vaeljs --no-default-features`,
@@ -37,10 +35,11 @@ Jobs:
   `tests/js/shared/*.test.js` and `tests/js/shared/*.test.ts`, and runs
   `cargo run --locked -p vaeljs --bin vjs -- test examples/webapp/app.test.ts`.
 - **test-lite**: Runs `cargo test --locked` for `vaeljs-builtins` (`--all-features`
-  and `--no-default-features`), `vaeljs-crypto-core --all-features`,
+  and `--no-default-features`), `vaeljs-std` (`--all-features`,
+  `--no-default-features`, and solo-feature checks),
   `vaeljs-remote --no-default-features`, `vaeljs-npm --all-features`,
   `vaeljs-module-policy` (`--no-default-features` and `--all-features`),
-  `vaeljs-http-core`, `vaeljs-node-core`, `vaeljs-template-core`, `vaeljs-dbapi`,
+  `vaeljs-node-core`, `vaeljs-dbapi`,
   and `vaeljs-lite-core`/`vaeljs-lite` across default and `--no-default-features`
   configurations, `vaeljs-lite-core --features virtual-fs --test virtual_fs`,
   standalone `vaeljs-playground-wasm` host tests and `wasm32-unknown-unknown`
@@ -51,28 +50,23 @@ Jobs:
   2. `vaeljs-lite` excludes `deno_core`, `deno_v8`, `v8`, `tokio`, `hyper`, `tar`, `vaeljs-messaging-core`, and `vaeljs-lsp`.
   3. `vaeljs-dts` has zero normal dependencies.
   4. `vaeljs-module-policy --no-default-features` has zero normal dependencies.
-  5. `vaeljs-archive-core`, `vaeljs-builtins`, `vaeljs-crypto-core`, `vaeljs-fs-core`, `vaeljs-http-core`, `vaeljs-lsp`, `vaeljs-node-core`, `vaeljs-os-core`, `vaeljs-ssh-core`, and `vaeljs-template-core` normal graphs exclude JS engines, `tokio`, and `hyper` (`vaeljs-dbapi` and `vaeljs-messaging-core` exclude JS engines).
+  5. `vaeljs-builtins`, `vaeljs-lsp`, `vaeljs-node-core`, and `vaeljs-std --all-features` normal graphs exclude JS engines, `tokio`, and `hyper` (`vaeljs-dbapi` and `vaeljs-messaging-core` exclude JS engines), and `vaeljs-std --no-default-features --features crypto,os,template` excludes `neotales-ssh`.
   6. `vaeljs-remote --no-default-features` and `vaeljs-npm` normal graphs exclude `ureq` and JS engines.
-  7. `vaeljs-lite-core --no-default-features` normal graph excludes `deno_ast`, `deno_core`, `deno_v8`, `v8`, `vaeljs-builtins`, `vaeljs-crypto-core`, `vaeljs-dts`, `vaeljs-fs-core`, `vaeljs-manifest`, `vaeljs-node-core`, `vaeljs-ssh-core`, and `vaeljs-template-core`.
+  7. `vaeljs-lite-core --no-default-features` normal graph excludes `deno_ast`, `deno_core`, `deno_v8`, `v8`, `vaeljs-builtins`, `vaeljs-dts`, `vaeljs-manifest`, `vaeljs-node-core`, `vaeljs-npm`, `vaeljs-remote`, and `vaeljs-std`.
 - **size-gate**: Populates Cargo metadata (`cargo fetch --locked`) and runs
   `bash eng/size/check.sh`.
 - **fuzz-smoke (`ubuntu-24.04`)**: Runs all 9 deterministic parser fuzz and
   property test harnesses (`vaeljs-manifest --test fuzz_jsonc`,
-  `vaeljs-archive-core --test fuzz_archives`,
   `vaeljs-npm --test fuzz_semver_exports --test fuzz_npmrc`,
   `vaeljs-remote --test fuzz_jsr_url`,
-  `vaeljs-http-core --test fuzz_http_router_cookies`,
   `vaeljs-dbapi --test fuzz_sql_rewriter`,
-  `vaeljs-template-core --test fuzz_templates`,
-  `vaeljs-crypto-core --test fuzz_crypto_envelopes`) plus `cargo test --locked -p vaeljs-lsp`.
+  `vaeljs-std --all-features --test fuzz_archives --test fuzz_http_router_cookies --test fuzz_templates --test fuzz_crypto_envelopes`) plus `cargo test --locked -p vaeljs-lsp`.
 - **test-cross-os (`macos-15` `aarch64-apple-darwin` & `windows-latest` `x86_64-pc-windows-msvc`, `fail-fast: false`, `shell: bash`)**:
   Runs full `cargo test --locked` across all shared/engine-neutral crates
-  (`vaeljs-builtins --all-features`, `vaeljs-crypto-core --all-features`,
+  (`vaeljs-builtins --all-features`, `vaeljs-std --all-features`,
   `vaeljs-module-policy --all-features`, `vaeljs-npm --all-features`,
-  `vaeljs-messaging-core --all-features`, `vaeljs-os-core`, `vaeljs-archive-core`,
-  `vaeljs-fs-core`, `vaeljs-exec-core`, `vaeljs-fetch-core`, `vaeljs-http-core`,
-  `vaeljs-node-core`, `vaeljs-template-core`, `vaeljs-dbapi`, `vaeljs-manifest`,
-  `vaeljs-remote`, `vaeljs-dts`, `vaeljs-lsp`, `vaeljs-ssh-core`), tests
+  `vaeljs-messaging-core --all-features`, `vaeljs-node-core`, `vaeljs-dbapi`,
+  `vaeljs-manifest`, `vaeljs-remote`, `vaeljs-dts`, `vaeljs-lsp`), tests
   `vaeljs-lite-core` + `vaeljs-lite` and `vaeljs-core` + `vaeljs`, and runs
   `tests/js/shared/*.test.{js,ts}` plus `tests/node_compat/wpt_url.test.js` on
   both `vjs-lite` and `vjs`.
@@ -153,7 +147,7 @@ Jobs:
       `rquickjs` components.
     - `vjs-lite-<tag>.cdx.json`: generated in an isolated temporary workspace
       excluding V8/Tokio/DB/LSP/Messaging crates (`vaeljs`, `vaeljs-core`,
-      `vaeljs-dbapi`, `vaeljs-http-core`, `vaeljs-lsp`, `vaeljs-messaging-core`,
+      `vaeljs-dbapi`, `vaeljs-lsp`, `vaeljs-messaging-core`,
       and `vendor/deno_core`) with the exact pinned `Cargo.lock` so workspace
       feature unification cannot attach `deno_core`'s `deno_error/tokio`
       feature to `vaeljs-lite`; verified against `Cargo.lock` and via `jq -e`

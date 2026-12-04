@@ -2,7 +2,7 @@
 //!
 //! All Go `text/template` parsing, Sprig helper execution, HTML escaping,
 //! layout/partial composition, and resource limits live in the engine-neutral
-//! [`vaeljs_template_core`] crate. This module builds one frozen registry
+//! [`vaeljs_std::template`] crate. This module builds one frozen registry
 //! object per context, shares those exact functions across
 //! `Vael.getBuiltInModule("vael:template")` and `import ... from "vael:template"`
 //! (including the default export), and brands `Template` / `TemplateSet`
@@ -21,7 +21,7 @@ use rquickjs::{
     object::Property,
     qjs,
 };
-use vaeljs_template_core::{CompiledTemplate, TemplateError, TemplateOptions, TemplateSet};
+use vaeljs_std::template::{CompiledTemplate, TemplateError, TemplateOptions, TemplateSet};
 
 use crate::native::{freeze_native, parse_options, throw_coded_error};
 
@@ -832,7 +832,7 @@ fn render<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<String> {
     };
     let options = parse_template_options(&ctx, args.0.get(2))?;
     let data = js_data_to_json(&ctx, args.0.get(1))?;
-    vaeljs_template_core::render(&source, &data, &options)
+    vaeljs_std::template::render(&source, &data, &options)
         .map_err(|err| throw_template_error(&ctx, err))
 }
 
@@ -1070,7 +1070,7 @@ fn escape_html<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<String> {
             ));
         }
     };
-    Ok(vaeljs_template_core::escape_html(&input))
+    Ok(vaeljs_std::template::escape_html(&input))
 }
 
 /// The native QuickJS module served for `vael:template`.

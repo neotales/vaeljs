@@ -13,14 +13,11 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 serde_json = "1"
 url = "2"
-vaeljs-archive-core = { path = "../vaeljs-archive-core" }
-vaeljs-crypto-core = { path = "../vaeljs-crypto-core" }
 vaeljs-dbapi = { path = "../vaeljs-dbapi" }
-vaeljs-http-core = { path = "../vaeljs-http-core" }
 vaeljs-manifest = { path = "../vaeljs-manifest" }
 vaeljs-npm = { path = "../vaeljs-npm" }
 vaeljs-remote = { path = "../vaeljs-remote", default-features = false }
-vaeljs-template-core = { path = "../vaeljs-template-core" }
+vaeljs-std = { path = "../vaeljs-std", default-features = false, features = ["archive", "crypto", "http", "template"] }
 
 [[bin]]
 name = "jsonc"

@@ -2,7 +2,7 @@
 //!
 //! All SSRF guarding, URL/header/option validation, redirect handling,
 //! credential redaction, bounded body reading, and atomic streaming downloads
-//! live in the engine-neutral [`vaeljs_fetch_core`] crate. This module parses
+//! live in the engine-neutral [`vaeljs_std::fetch`] crate. This module parses
 //! V8 arguments without invoking getters or Proxy traps, dispatches blocking
 //! I/O on `tokio::task::spawn_blocking` for async variants, and returns
 //! null-prototype outcome objects to [`crate::builtins`].
@@ -26,7 +26,7 @@ use deno_core::op2;
 use deno_core::v8;
 use deno_error::JsErrorBox;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
-use vaeljs_fetch_core::{
+use vaeljs_std::fetch::{
     DownloadOptions, DownloadProgress, DownloadResult, FetchBody, FetchError, FetchOptions,
     FetchResponse, Zeroizing, download_sync_cancellable, fetch_sync,
 };

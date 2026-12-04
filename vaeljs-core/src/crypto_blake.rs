@@ -1,7 +1,7 @@
 //! BLAKE3 (hash, keyed MAC, KDF with XOF) and BLAKE2b/BLAKE2s host ops for
 //! `vael:crypto`.
 //!
-//! Pure cryptographic primitives live in [`vaeljs_crypto_core::blake`]. This
+//! Pure cryptographic primitives live in [`vaeljs_std::crypto::blake`]. This
 //! module enforces V8 buffer safety (rejecting `SharedArrayBuffer`,
 //! `ResizableArrayBuffer`, and detached buffers), strict own-property
 //! plain-object option validation, and zeroized key copies.
@@ -10,12 +10,12 @@
 
 use deno_core::op2;
 use deno_core::v8;
-use vaeljs_crypto_core::blake::{
+use vaeljs_std::crypto::blake::{
     BLAKE2B_MAX_KEY, BLAKE2B_MAX_OUTPUT, BLAKE2S_MAX_KEY, BLAKE2S_MAX_OUTPUT, BLAKE3_KEY_LEN,
     BlakeError, BlakeErrorCode, DEFAULT_BLAKE3_OUTPUT_BYTES, MAX_BLAKE3_OUTPUT_BYTES, blake2b,
     blake2s, blake3_derive_key, blake3_hash, blake3_keyed,
 };
-use vaeljs_crypto_core::hash::MAX_HASH_INPUT_BYTES;
+use vaeljs_std::crypto::hash::MAX_HASH_INPUT_BYTES;
 use zeroize::Zeroizing;
 
 use crate::crypto::{bytes_to_v8, response, set, set_failure_parts};

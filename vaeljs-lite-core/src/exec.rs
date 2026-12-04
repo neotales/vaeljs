@@ -2,7 +2,7 @@
 //!
 //! All argv-only process spawning, concurrent bounded stdio draining, timeout
 //! escalation, PATH lookup, advisory file locking, and `VAEL_EXEC_*` error
-//! codes live in [`vaeljs_exec_core`]. This module wires synchronous QuickJS
+//! codes live in [`vaeljs_std::exec`]. This module wires synchronous QuickJS
 //! host operations into `exec.js` (which captures ECMAScript primordials at
 //! realm initialization), tracks active [`FileLock`] handles in per-context
 //! [`ExecLockTable`] state so locks release on `unlock()`, `[Symbol.dispose]()`,
@@ -26,7 +26,7 @@ use rquickjs::{
     object::Property,
     qjs,
 };
-use vaeljs_exec_core::{
+use vaeljs_std::exec::{
     CommandSpec, ExecError, ExecErrorCode, FileLock, LockMode, LockOptions, MAX_OUTPUT_BYTES,
     Signal, StdioMode, env_var, exec_sync, expand_env_path, is_executable_file, run_sync, which,
     which_all,
@@ -37,7 +37,7 @@ use crate::native::{
 };
 
 /// Canonical module specifier for `vael:exec`.
-pub(super) const SPECIFIER: &str = vaeljs_exec_core::SPECIFIER;
+pub(super) const SPECIFIER: &str = vaeljs_std::exec::SPECIFIER;
 
 /// Exact sorted named exports of `vael:exec`.
 pub(super) const EXPORTS: &[&str] = &[

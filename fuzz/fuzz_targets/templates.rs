@@ -2,7 +2,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use serde_json::json;
-use vaeljs_template_core::{CompiledTemplate, TemplateOptions, TemplateSet, escape_html};
+use vaeljs_std::template::{CompiledTemplate, TemplateOptions, TemplateSet, escape_html};
 
 fuzz_target!(|data: &[u8]| {
     let Ok(src) = std::str::from_utf8(data) else {

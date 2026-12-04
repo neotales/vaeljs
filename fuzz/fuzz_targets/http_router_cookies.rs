@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaeljs_http_core::{
+use vaeljs_std::http::{
     Router, SameSite, SetCookie, format_set_cookie, parse_cookies, validate_header_name,
     validate_header_value,
 };

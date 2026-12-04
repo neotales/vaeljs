@@ -23,8 +23,8 @@ default = ["vael-ansi", "vael-archive", "vael-chars", "vael-db", "vael-exec", "v
 # The shared `vael:ansi` module backed by `vaeljs-builtins/ansi`.
 vael-ansi = ["vaeljs-builtins/ansi"]
 # The `vael:archive` hardened archive module (`tar`, `tar.gz`, `tar.zst`, `zip`)
-# backed by `vaeljs-archive-core`. Opt-outable with `--no-default-features`.
-vael-archive = ["dep:vaeljs-archive-core"]
+# backed by `vaeljs-std/archive`. Opt-outable with `--no-default-features`.
+vael-archive = ["vaeljs-std/archive"]
 # The native `chars` binding and its canonical V8 registration. This enables
 # the shared `chars` module in `vaeljs-builtins`.
 vael-chars = ["vaeljs-builtins/chars"]
@@ -37,18 +37,18 @@ vael-db-mariadb = ["vael-db", "vaeljs-dbapi/mariadb"]
 vael-db-mssql = ["vael-db", "vaeljs-dbapi/mssql"]
 vael-db-all = ["vael-db-postgres", "vael-db-mysql", "vael-db-mariadb", "vael-db-mssql"]
 # The `vael:exec` argv-only process execution, PATH lookup, and advisory file
-# locking module backed by `vaeljs-exec-core`.
-vael-exec = ["dep:vaeljs-exec-core"]
+# locking module backed by `vaeljs-std/exec`.
+vael-exec = ["vaeljs-std/exec"]
 # The `vael:fetch` SSRF-guarded HTTP fetch and atomic streaming download module
-# backed by `vaeljs-fetch-core`.
-vael-fetch = ["dep:vaeljs-fetch-core", "dep:serde_json"]
+# backed by `vaeljs-std/fetch`.
+vael-fetch = ["vaeljs-std/fetch", "dep:serde_json"]
 # The shared `vael:fmt` (`vael:fmt`, `vael:fmt/printf`, `vael:fmt/inspect`,
 # `vael:fmt/strip-ansi-code`, `vael:fmt/bytes`, `vael:fmt/duration`) modules
 # backed by `vaeljs-builtins/fmt`.
 vael-fmt = ["vaeljs-builtins/fmt"]
 # The `vael:http` HTTP/1.1 server, router, static file, and cookie surface
-# backed by `vaeljs-http-core`, `hyper`, and `tokio`.
-vael-http = ["dep:http", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:vaeljs-http-core"]
+# backed by `vaeljs-std/http`, `hyper`, and `tokio`.
+vael-http = ["dep:http", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "vaeljs-std/http"]
 # Opt-in messaging clients (`vael:redis`, `vael:nats`, `vael:amqp`) backed by `vaeljs-messaging-core`.
 vael-redis = ["dep:vaeljs-messaging-core", "vaeljs-messaging-core/redis", "dep:serde_json"]
 vael-nats = ["dep:vaeljs-messaging-core", "vaeljs-messaging-core/nats", "dep:serde_json"]
@@ -61,8 +61,8 @@ vael-slices = ["vael-chars", "vaeljs-builtins/slices"]
 # the shared `strings` module in `vaeljs-builtins`.
 vael-strings = ["vaeljs-builtins/strings"]
 # The `vael:template` Go text/template + Sprig module backed by
-# `vaeljs-template-core`. Opt-outable with `--no-default-features`.
-vael-template = ["dep:vaeljs-template-core", "dep:serde_json"]
+# `vaeljs-std/template`. Opt-outable with `--no-default-features`.
+vael-template = ["vaeljs-std/template", "dep:serde_json"]
 # Node.js compatibility modules (39 `node:*` specifiers). Enabled by default;
 # opt-outable at compile time via `--no-default-features` and at runtime via
 # `RuntimeOptions::with_node_compat(false)`.
@@ -79,7 +79,7 @@ node-compat = [
 npm = ["dep:vaeljs-npm"]
 # Test-only fault injection for the peer-close reply branch. Never enabled by a
 # normal build; `vaeljs` enables it only for its own dev/test targets.
-test-support = ["vaeljs-crypto-core/test-support", "vaeljs-remote/test-support", "vaeljs-ssh-core/test-support"]
+test-support = ["vaeljs-remote/test-support", "vaeljs-std/test-support"]
 
 [dependencies]
 deno_core.workspace = true
@@ -89,23 +89,15 @@ http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
-vaeljs-archive-core = { workspace = true, optional = true }
 vaeljs-builtins = { workspace = true, features = ["assert", "console", "os", "path", "test", "uuid"] }
-vaeljs-crypto-core.workspace = true
 vaeljs-dbapi = { workspace = true, optional = true }
-vaeljs-exec-core = { workspace = true, optional = true }
-vaeljs-fetch-core = { workspace = true, optional = true }
-vaeljs-fs-core.workspace = true
-vaeljs-http-core = { workspace = true, optional = true }
 vaeljs-manifest.workspace = true
 vaeljs-messaging-core = { workspace = true, optional = true }
 vaeljs-module-policy = { version = "0.0.0-alpha.3", path = "../vaeljs-module-policy", features = ["typescript"] }
 vaeljs-node-core = { workspace = true, optional = true }
 vaeljs-npm = { workspace = true, optional = true }
-vaeljs-os-core.workspace = true
 vaeljs-remote.workspace = true
-vaeljs-ssh-core.workspace = true
-vaeljs-template-core = { workspace = true, optional = true }
+vaeljs-std = { workspace = true, features = ["crypto", "fs", "os", "ssh"] }
 neotales-age.workspace = true
 rustls = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }

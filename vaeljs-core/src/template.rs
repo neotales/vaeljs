@@ -2,7 +2,7 @@
 //!
 //! All Go `text/template` parsing, Sprig helper execution, HTML escaping,
 //! layout/partial composition, and resource limits live in the engine-neutral
-//! [`vaeljs_template_core`] crate. This module validates V8 arguments, converts
+//! [`vaeljs_std::template`] crate. This module validates V8 arguments, converts
 //! plain options and bounded JSON data without running user getters or Proxy
 //! traps, stores compiled templates and template sets in `ResourceTable` under a
 //! per-runtime handle cap, and returns null-prototype outcome objects to
@@ -12,7 +12,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 
 use deno_core::{OpState, Resource, ResourceId, op2, v8};
-use vaeljs_template_core::{CompiledTemplate, TemplateError, TemplateOptions, TemplateSet};
+use vaeljs_std::template::{CompiledTemplate, TemplateError, TemplateOptions, TemplateSet};
 
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 const MAX_DATA_DEPTH: usize = 128;
@@ -814,7 +814,7 @@ fn op_vael_template_render<'s, 'i>(
         )?;
         let options = parse_options(scope, options)?;
         let data = js_data_to_json(scope, state, data)?;
-        let rendered = vaeljs_template_core::render(&source, &data, &options)?;
+        let rendered = vaeljs_std::template::render(&source, &data, &options)?;
         v8_string(scope, &rendered)
     })();
     outcome_value(scope, result)
@@ -993,7 +993,7 @@ fn op_vael_template_escape_html<'s, 'i>(
             "input must be a string",
             TemplateError::InvalidData,
         )?;
-        let escaped = vaeljs_template_core::escape_html(&input);
+        let escaped = vaeljs_std::template::escape_html(&input);
         v8_string(scope, &escaped)
     })();
     outcome_value(scope, result)

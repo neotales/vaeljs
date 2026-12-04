@@ -4,8 +4,8 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
-use vaeljs_crypto_core::envelope::random_bytes;
-use vaeljs_fs_core::{FsError, FsErrorCode};
+use vaeljs_std::crypto::envelope::random_bytes;
+use vaeljs_std::fs::{FsError, FsErrorCode};
 
 use crate::error::{NodeCoreError, NodeCoreErrorCode, map_io_error};
 

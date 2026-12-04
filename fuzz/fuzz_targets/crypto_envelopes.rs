@@ -1,14 +1,14 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaeljs_crypto_core::blake::{blake2b, blake2s, blake3_hash};
-use vaeljs_crypto_core::cipher::{SymmetricAlgorithm, cipher_decrypt};
-use vaeljs_crypto_core::envelope::{CryptoLimits, decrypt};
-use vaeljs_crypto_core::hash::HashAlgorithm;
-use vaeljs_crypto_core::hkdf::hkdf;
-use vaeljs_crypto_core::password::is_valid_bcrypt_hash;
-use vaeljs_crypto_core::scrypt::scrypt_derive;
-use vaeljs_crypto_core::shamir::parse_split_payload;
+use vaeljs_std::crypto::blake::{blake2b, blake2s, blake3_hash};
+use vaeljs_std::crypto::cipher::{SymmetricAlgorithm, cipher_decrypt};
+use vaeljs_std::crypto::envelope::{CryptoLimits, decrypt};
+use vaeljs_std::crypto::hash::HashAlgorithm;
+use vaeljs_std::crypto::hkdf::hkdf;
+use vaeljs_std::crypto::password::is_valid_bcrypt_hash;
+use vaeljs_std::crypto::scrypt::scrypt_derive;
+use vaeljs_std::crypto::shamir::parse_split_payload;
 
 fuzz_target!(|data: &[u8]| {
     let key = [0x42u8; 32];

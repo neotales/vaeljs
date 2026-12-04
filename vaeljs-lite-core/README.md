@@ -143,16 +143,11 @@ This is not the V8 runtime's full built-in surface. Other V8 modules (`vael:age`
 `node:readline/promises`, `node:timers`, `node:timers/promises`, `node:tls`,
 async `node:zlib`, and `*Async` crypto helpers) are not importable, and the
 `Vael` list does not claim them. See
-[`vaeljs-archive-core/README.md`](../vaeljs-archive-core/README.md),
 [`vaeljs-builtins/README.md`](../vaeljs-builtins/README.md),
-[`vaeljs-crypto-core/README.md`](../vaeljs-crypto-core/README.md),
-[`vaeljs-fs-core/README.md`](../vaeljs-fs-core/README.md),
 [`vaeljs-node-core/README.md`](../vaeljs-node-core/README.md),
 [`vaeljs-npm/README.md`](../vaeljs-npm/README.md),
-[`vaeljs-os-core/README.md`](../vaeljs-os-core/README.md),
-[`vaeljs-remote/README.md`](../vaeljs-remote/README.md),
-[`vaeljs-ssh-core/README.md`](../vaeljs-ssh-core/README.md), and
-[`vaeljs-template-core/README.md`](../vaeljs-template-core/README.md).
+[`vaeljs-remote/README.md`](../vaeljs-remote/README.md), and
+[`vaeljs-std/README.md`](../vaeljs-std/README.md).
 
 ## Lifecycle
 
@@ -205,7 +200,7 @@ WebAssembly, and native addons are the same.
 * `with_max_stack_size(bytes)` — bound QuickJS VM/native stack depth (clamped to >= 16 KiB; defaults to 256 KiB on `wasm32` and clamped to `16 KiB..=256 KiB`).
 * `with_interrupt_budget(max_ticks)` — abort runaway loops after `max_ticks` QuickJS interrupt polls (armed after built-in startup).
 * `with_force_tty(is_tty)` — override `isStdoutTty` detection for `vael:ansi`.
-* `with_virtual_fs(files)` (with the opt-in `virtual-fs` Cargo feature, zero new dependencies) — run inside a bounded in-memory POSIX filesystem rooted at `/` (128 files, 128 directories, 1024-byte paths, 32-level depth, 1 MiB per file, 4 MiB total). When configured, `Runtime::run_virtual_file` / `Runtime::run_file`, module loading, `vael:fs` (matching `vaeljs-fs-core`'s 14 exports), `vael:path` (`resolve(".") === "/"`), `vael:os` (no host `/etc/os-release` or user-dir reads), `vael:template` (hermetic-only with tight ceilings), and `vael:ansi`/`vael:fmt` env lookups stay isolated from host `std::fs` and `std::env`, and `Runtime::virtual_fs_snapshot()` returns the resulting files.
+* `with_virtual_fs(files)` (with the opt-in `virtual-fs` Cargo feature, zero new dependencies) — run inside a bounded in-memory POSIX filesystem rooted at `/` (128 files, 128 directories, 1024-byte paths, 32-level depth, 1 MiB per file, 4 MiB total). When configured, `Runtime::run_virtual_file` / `Runtime::run_file`, module loading, `vael:fs` (matching `vaeljs_std::fs`'s 14 exports), `vael:path` (`resolve(".") === "/"`), `vael:os` (no host `/etc/os-release` or user-dir reads), `vael:template` (hermetic-only with tight ceilings), and `vael:ansi`/`vael:fmt` env lookups stay isolated from host `std::fs` and `std::env`, and `Runtime::virtual_fs_snapshot()` returns the resulting files.
 
 ## Build features
 
@@ -218,10 +213,8 @@ A default build enables `vael-ansi`, `vael-archive`, `vael-assert`, `vael-chars`
 virtual filesystem.
 
 With `default-features = false`, all optional runtime dependencies
-(`vaeljs-archive-core`, `vaeljs-builtins`, `vaeljs-crypto-core`,
-`vaeljs-exec-core`, `vaeljs-fetch-core`, `vaeljs-fs-core`, `vaeljs-manifest`,
-`vaeljs-node-core`, `vaeljs-npm`, `vaeljs-os-core`, `vaeljs-remote`,
-`vaeljs-ssh-core`, `vaeljs-template-core`, and `deno_ast`), built-in modules,
+(`vaeljs-builtins`, `vaeljs-manifest`, `vaeljs-node-core`, `vaeljs-npm`,
+`vaeljs-remote`, `vaeljs-std`, and `deno_ast`), built-in modules,
 remote/JSR/npm loaders, and TypeScript stripping are omitted.
 
 ```sh

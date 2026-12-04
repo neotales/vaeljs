@@ -2,7 +2,7 @@
 //!
 //! All path-traversal hardening, special-entry rejection, streaming bounds,
 //! compression-bomb checks, atomic archive creation, and pure-Rust TAR/ZIP
-//! codecs live in [`vaeljs_archive_core`]. This module wires synchronous host
+//! codecs live in [`vaeljs_std::archive`]. This module wires synchronous host
 //! functions into `archive.js` (primordial-safe `ArchiveError` class and
 //! wrappers) and exports one frozen registry object shared across
 //! `Vael.getBuiltInModule("vael:archive")` and `import ... from "vael:archive"`.
@@ -13,7 +13,7 @@ use rquickjs::{
     Array, Ctx, Exception, Function, Object, Result, String as JsString, TypedArray, Value,
     function::Rest, module::ModuleDef, object::Property, qjs,
 };
-use vaeljs_archive_core::{
+use vaeljs_std::archive::{
     ArchiveEntryInfo, ArchiveEntryKind, ArchiveError, ArchiveErrorCode, ArchiveFormat,
     ArchiveLimits, CreateOptions, CreateResult, CreateSource, DEFAULT_MAX_FILE_BYTES,
     DEFAULT_MAX_TOTAL_BYTES, ExtractOptions, ExtractResult, HARD_MAX_ENTRIES, PackEntry,
@@ -26,7 +26,7 @@ use crate::native::{
 };
 
 /// Canonical module specifier for `vael:archive`.
-pub(super) const SPECIFIER: &str = vaeljs_archive_core::SPECIFIER;
+pub(super) const SPECIFIER: &str = vaeljs_std::archive::SPECIFIER;
 
 /// Exact sorted named exports of `vael:archive`.
 pub(super) const EXPORTS: &[&str] = &[

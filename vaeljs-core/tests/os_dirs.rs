@@ -72,9 +72,9 @@ if (!bareRejected) throw new Error("bare os/dirs import was accepted");
 
 #[test]
 fn directories_and_xdg_dirs_match_host_core() {
-    let expected_temp = vaeljs_os_core::temp_dir().to_string_lossy().into_owned();
-    let expected_home = vaeljs_os_core::home_dir().map(|p| p.to_string_lossy().into_owned());
-    let expected_xdg = vaeljs_os_core::xdg_dirs();
+    let expected_temp = vaeljs_std::os::temp_dir().to_string_lossy().into_owned();
+    let expected_home = vaeljs_std::os::home_dir().map(|p| p.to_string_lossy().into_owned());
+    let expected_xdg = vaeljs_std::os::xdg_dirs();
     let expected_data_dirs: Vec<String> = expected_xdg
         .data_dirs
         .iter()

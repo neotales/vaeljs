@@ -1,5 +1,5 @@
 //! Bounded in-memory virtual filesystem (`virtual-fs` feature) and safe
-//! synchronous `vael:fs` virtual module surface matching `vaeljs-fs-core`.
+//! synchronous `vael:fs` virtual module surface matching `vaeljs-std (fs)`.
 //!
 //! All paths are POSIX paths rooted at `/`. Empty paths, NUL bytes, and `..`
 //! traversal segments are rejected cleanly. Quotas enforce at most
@@ -24,7 +24,7 @@ use crate::native::{freeze_native, parse_options, throw_coded_error, with_uint8_
 /// Canonical `vael:fs` module specifier served when `virtual-fs` is active.
 pub(super) const SPECIFIER: &str = "vael:fs";
 
-/// Exact named exports of `vael:fs`, matching `vaeljs-fs-core::EXPORTS`.
+/// Exact named exports of `vael:fs`, matching `vaeljs-std (fs)::EXPORTS`.
 pub(super) const EXPORTS: &[&str] = &[
     "readFile",
     "readTextFile",
@@ -57,7 +57,7 @@ pub(crate) const MAX_VFS_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 
-/// Stable machine-readable error codes matching `vaeljs-fs-core::FsErrorCode`.
+/// Stable machine-readable error codes matching `vaeljs-std (fs)::FsErrorCode`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum VfsErrorCode {
     NotFound,
@@ -1537,7 +1537,7 @@ fn realpath_js<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> JsResult<String> {
 }
 
 /// Builds the frozen virtual `vael:fs` registry object matching
-/// `vaeljs-fs-core::EXPORTS`.
+/// `vaeljs-std (fs)::EXPORTS`.
 pub(super) fn object<'js>(ctx: &Ctx<'js>) -> JsResult<Object<'js>> {
     let object = Object::new(ctx.clone())?;
     object.set(

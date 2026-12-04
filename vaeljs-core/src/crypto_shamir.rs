@@ -2,7 +2,7 @@
 //!
 //! Pure GF(256) polynomial evaluation, Lagrange interpolation, CSPRNG
 //! coefficient generation, and packed splitting live in
-//! [`vaeljs_crypto_core::shamir`]. This module retains V8 share-plan validation,
+//! [`vaeljs_std::crypto::shamir`]. This module retains V8 share-plan validation,
 //! `SharedArrayBuffer` rejection, zeroizing V8 backing-store deleters, Tokio
 //! blocking-pool jobs, and `deno_core` ops.
 
@@ -19,7 +19,7 @@ use tokio::runtime::Handle;
 use tokio::runtime::RuntimeFlavor;
 use tokio::task::AbortHandle;
 use tokio::task::JoinHandle;
-use vaeljs_crypto_core::shamir::{
+use vaeljs_std::crypto::shamir::{
     MAX_SHAMIR_PACKED_BYTES, MAX_SHAMIR_SECRET_BYTES, MAX_SHAMIR_SHARES, ShamirError as CoreError,
     ShamirErrorCode as CoreErrorCode, ShamirShare, check_total, noise_size, parse_split_payload,
     shamir_combine, shamir_split, shamir_split_packed, validate_split,
@@ -177,7 +177,7 @@ struct SharePlan<'s> {
 
 #[cfg(feature = "test-support")]
 pub(crate) fn fail_next_shamir_random() {
-    vaeljs_crypto_core::test_support::fail_next_shamir_random();
+    vaeljs_std::crypto::test_support::fail_next_shamir_random();
 }
 
 fn zeroed_vec(length: usize) -> Result<Vec<u8>, ShamirError> {

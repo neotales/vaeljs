@@ -1,8 +1,8 @@
 //! Native `vael:fs` bindings for QuickJS.
 //!
-//! All core filesystem operations live in the engine-neutral [`vaeljs_fs_core`]
+//! All core filesystem operations live in the engine-neutral [`vaeljs_std::fs`]
 //! crate. This module builds one frozen `FsObject` per context with the 14
-//! exports in [`vaeljs_fs_core::EXPORTS`] and shares those exact function objects
+//! exports in [`vaeljs_std::fs::EXPORTS`] and shares those exact function objects
 //! across `Vael.getBuiltInModule("vael:fs")` and `import ... from "vael:fs"`.
 
 use std::path::PathBuf;
@@ -11,7 +11,7 @@ use rquickjs::{
     Array, Ctx, Exception, Function, Object, Result, String as JsString, TypedArray, Value,
     function::Rest, module::ModuleDef, object::Property,
 };
-use vaeljs_fs_core::{
+use vaeljs_std::fs::{
     AtomicWriteOptions, CopyOptions, DirEntry, FileInfo, FsError, MkdirOptions, ReadOptions,
     RemoveOptions, WriteOptions,
 };
@@ -402,7 +402,7 @@ fn read_file<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<TypedArray<'j
     }
     let path = read_path(&ctx, &args.0[0], "path must be a string")?;
     let options = read_options(&ctx, args.0.get(1))?;
-    let bytes = vaeljs_fs_core::read_file(path, options).map_err(|e| throw_fs_error(&ctx, e))?;
+    let bytes = vaeljs_std::fs::read_file(path, options).map_err(|e| throw_fs_error(&ctx, e))?;
     TypedArray::<u8>::new(ctx, bytes)
 }
 
@@ -415,7 +415,7 @@ fn read_text_file<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<String> 
     }
     let path = read_path(&ctx, &args.0[0], "path must be a string")?;
     let options = read_options(&ctx, args.0.get(1))?;
-    vaeljs_fs_core::read_text_file(path, options).map_err(|e| throw_fs_error(&ctx, e))
+    vaeljs_std::fs::read_text_file(path, options).map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn write_file<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<()> {
@@ -428,7 +428,7 @@ fn write_file<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<()> {
     let path = read_path(&ctx, &args.0[0], "path must be a string")?;
     let bytes = read_uint8_array(&ctx, &args.0[1], "data must be a Uint8Array")?;
     let options = write_options(&ctx, args.0.get(2))?;
-    vaeljs_fs_core::write_file(path, bytes, options).map_err(|e| throw_fs_error(&ctx, e))
+    vaeljs_std::fs::write_file(path, bytes, options).map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn write_text_file<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<()> {
@@ -441,7 +441,7 @@ fn write_text_file<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<()> {
     let path = read_path(&ctx, &args.0[0], "path must be a string")?;
     let text = read_text(&ctx, &args.0[1], "text must be a string")?;
     let options = write_options(&ctx, args.0.get(2))?;
-    vaeljs_fs_core::write_text_file(path, text, options).map_err(|e| throw_fs_error(&ctx, e))
+    vaeljs_std::fs::write_text_file(path, text, options).map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn write_file_atomic<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<()> {
@@ -458,7 +458,7 @@ fn write_file_atomic<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<()> {
         read_uint8_array(&ctx, &args.0[1], "data must be a Uint8Array or string")?
     };
     let options = atomic_write_options(&ctx, args.0.get(2))?;
-    vaeljs_fs_core::write_file_atomic(path, bytes, options).map_err(|e| throw_fs_error(&ctx, e))
+    vaeljs_std::fs::write_file_atomic(path, bytes, options).map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn exists<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<bool> {
@@ -469,7 +469,7 @@ fn exists<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<bool> {
         ));
     }
     let path = read_path(&ctx, &args.0[0], "path must be a string")?;
-    vaeljs_fs_core::exists(path).map_err(|e| throw_fs_error(&ctx, e))
+    vaeljs_std::fs::exists(path).map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn stat<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
@@ -480,7 +480,7 @@ fn stat<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
         ));
     }
     let path = read_path(&ctx, &args.0[0], "path must be a string")?;
-    let info = vaeljs_fs_core::stat(path).map_err(|e| throw_fs_error(&ctx, e))?;
+    let info = vaeljs_std::fs::stat(path).map_err(|e| throw_fs_error(&ctx, e))?;
     file_info_to_js(&ctx, info)
 }
 
@@ -492,7 +492,7 @@ fn lstat<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
         ));
     }
     let path = read_path(&ctx, &args.0[0], "path must be a string")?;
-    let info = vaeljs_fs_core::lstat(path).map_err(|e| throw_fs_error(&ctx, e))?;
+    let info = vaeljs_std::fs::lstat(path).map_err(|e| throw_fs_error(&ctx, e))?;
     file_info_to_js(&ctx, info)
 }
 
@@ -504,7 +504,7 @@ fn read_dir<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Array<'js>> {
         ));
     }
     let path = read_path(&ctx, &args.0[0], "path must be a string")?;
-    let entries = vaeljs_fs_core::read_dir(path).map_err(|e| throw_fs_error(&ctx, e))?;
+    let entries = vaeljs_std::fs::read_dir(path).map_err(|e| throw_fs_error(&ctx, e))?;
     dir_entries_to_js(&ctx, entries)
 }
 
@@ -517,7 +517,7 @@ fn mkdir<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<()> {
     }
     let path = read_path(&ctx, &args.0[0], "path must be a string")?;
     let recursive = recursive_option(&ctx, args.0.get(1))?;
-    vaeljs_fs_core::mkdir(path, MkdirOptions { recursive }).map_err(|e| throw_fs_error(&ctx, e))
+    vaeljs_std::fs::mkdir(path, MkdirOptions { recursive }).map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn remove<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<()> {
@@ -529,7 +529,7 @@ fn remove<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<()> {
     }
     let path = read_path(&ctx, &args.0[0], "path must be a string")?;
     let recursive = recursive_option(&ctx, args.0.get(1))?;
-    vaeljs_fs_core::remove(path, RemoveOptions { recursive }).map_err(|e| throw_fs_error(&ctx, e))
+    vaeljs_std::fs::remove(path, RemoveOptions { recursive }).map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn rename<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<()> {
@@ -541,7 +541,7 @@ fn rename<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<()> {
     }
     let from = read_path(&ctx, &args.0[0], "from must be a string")?;
     let to = read_path(&ctx, &args.0[1], "to must be a string")?;
-    vaeljs_fs_core::rename(from, to).map_err(|e| throw_fs_error(&ctx, e))
+    vaeljs_std::fs::rename(from, to).map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn copy_file<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<()> {
@@ -554,7 +554,7 @@ fn copy_file<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<()> {
     let from = read_path(&ctx, &args.0[0], "from must be a string")?;
     let to = read_path(&ctx, &args.0[1], "to must be a string")?;
     let options = copy_options(&ctx, args.0.get(2))?;
-    vaeljs_fs_core::copy_file(from, to, options).map_err(|e| throw_fs_error(&ctx, e))
+    vaeljs_std::fs::copy_file(from, to, options).map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn realpath<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<String> {
@@ -565,7 +565,7 @@ fn realpath<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<String> {
         ));
     }
     let path = read_path(&ctx, &args.0[0], "path must be a string")?;
-    let resolved = vaeljs_fs_core::realpath(path).map_err(|e| throw_fs_error(&ctx, e))?;
+    let resolved = vaeljs_std::fs::realpath(path).map_err(|e| throw_fs_error(&ctx, e))?;
     path_to_string(&ctx, resolved)
 }
 
@@ -574,7 +574,7 @@ pub(super) struct FsModule;
 
 impl ModuleDef for FsModule {
     fn declare(declarations: &rquickjs::module::Declarations<'_>) -> Result<()> {
-        for name in vaeljs_fs_core::EXPORTS {
+        for name in vaeljs_std::fs::EXPORTS {
             declarations.declare(*name)?;
         }
         Ok(())
@@ -588,7 +588,7 @@ impl ModuleDef for FsModule {
             return Err(rquickjs::Error::Unknown);
         };
         let object = fs.clone().restore(ctx)?;
-        for name in vaeljs_fs_core::EXPORTS {
+        for name in vaeljs_std::fs::EXPORTS {
             let value: Value<'js> = object.get(*name)?;
             exports.export(*name, value)?;
         }

@@ -2,7 +2,7 @@
 //!
 //! All engine-neutral SSH session management, mandatory host-key / `known_hosts`
 //! verification, credential validation & `Zeroizing` wiping, bounded deadlines,
-//! and `VAEL_SSH_*` error codes live in [`vaeljs_ssh_core`]. This module parses
+//! and `VAEL_SSH_*` error codes live in [`vaeljs_std::ssh`]. This module parses
 //! V8 JavaScript arguments into pure-Rust `Send` values inside `PinScope`,
 //! manages per-connection resources in `OpState::resource_table` with a
 //! non-blocking `in_flight` guard and abortive [`ShutdownHandle`], offloads
@@ -26,7 +26,7 @@ use deno_core::ToV8;
 use deno_core::op2;
 use deno_core::v8;
 use deno_error::JsErrorBox;
-use vaeljs_ssh_core::{
+use vaeljs_std::ssh::{
     AuthConfig, ConnectOptions, Connection, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_EXEC_TIMEOUT_MS,
     DEFAULT_SFTP_MAX_BYTES, DEFAULT_SFTP_TIMEOUT_MS, ExecOutput, HARD_MAX_SFTP_BYTES, HostTrust,
     MAX_AGENT_SOCKET_BYTES, MAX_COMMAND_BYTES, MAX_CONNECT_TIMEOUT_MS, MAX_EXEC_TIMEOUT_MS,
@@ -1556,7 +1556,7 @@ async fn op_vael_ssh_connect(
     };
     let cancelled_for_worker = Arc::clone(&cancelled);
     let join = match spawn_blocking_work(&state, move || {
-        vaeljs_ssh_core::connect_with_cancel(options, &cancelled_for_worker)
+        vaeljs_std::ssh::connect_with_cancel(options, &cancelled_for_worker)
     }) {
         Ok(h) => h,
         Err(err) => return SshOpOutcome::err(err, false),
@@ -1597,7 +1597,7 @@ fn op_vael_ssh_connect_sync<'s, 'i>(
         Ok(res) => res,
         Err(error) => return failure(scope, error.into()),
     };
-    let conn = match vaeljs_ssh_core::connect(options) {
+    let conn = match vaeljs_std::ssh::connect(options) {
         Ok(conn) => conn,
         Err(error) => return failure(scope, error.into()),
     };
@@ -2095,7 +2095,7 @@ deno_core::extension!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vaeljs_ssh_core::SshErrorCode;
+    use vaeljs_std::ssh::SshErrorCode;
 
     // Unit test (unreasonable fixture): covering 1024 concurrent slots through the
     // public API requires 1024 live SSH sockets.

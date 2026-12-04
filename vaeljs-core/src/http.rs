@@ -2,7 +2,7 @@
 //!
 //! All deterministic HTTP routing, static-file resolution, cookie
 //! parsing/formatting, and RFC 9110 header validation live in
-//! [`vaeljs_http_core`]. This module wires `vaeljs-http-core`, `hyper 1`, and
+//! [`vaeljs_std::http`]. This module wires `vaeljs-std (http)`, `hyper 1`, and
 //! `tokio::net::TcpListener` into `vaeljs-core` behind the `vael-http` feature.
 
 #![forbid(unsafe_code)]
@@ -34,7 +34,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use vaeljs_http_core::{
+use vaeljs_std::http::{
     DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_HEADER_BYTES, HttpCoreError, RouteMatch, Router, SameSite,
     SetCookie, format_set_cookie, parse_cookies, resolve_static_relative_path,
     validate_header_name, validate_header_value,

@@ -64,7 +64,7 @@ deny = [
   { name = "native-tls", wrappers = [] },
   # vaeljs-npm uses a custom zero-unsafe bounded gzip/tar parser.
   { name = "tar", wrappers = [] },
-  # vaeljs-ssh-core uses pure-Rust neotales-ssh.
+  # vaeljs-std (ssh) uses pure-Rust neotales-ssh.
   { name = "ssh2", wrappers = [] },
 ]
 

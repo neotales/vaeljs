@@ -3,8 +3,8 @@
 use rquickjs::{
     Array, Ctx, Exception, Object, Result, TypedArray, Value, function::Rest, object::Property, qjs,
 };
-use vaeljs_crypto_core::Zeroizing;
-use vaeljs_crypto_core::shamir::{
+use vaeljs_std::crypto::Zeroizing;
+use vaeljs_std::crypto::shamir::{
     MAX_SHAMIR_SECRET_BYTES, MAX_SHAMIR_SHARES, ShamirError, ShamirErrorCode, ShamirShare,
     check_total, shamir_combine as core_shamir_combine, shamir_split as core_shamir_split,
     validate_split,

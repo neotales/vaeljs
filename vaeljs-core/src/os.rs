@@ -1,7 +1,7 @@
 //! Host ops for `vael:os` (`release()`) and `vael:os/dirs` on V8.
 //!
 //! All operating-system release parsing and standard directory resolution live
-//! in the engine-neutral [`vaeljs_os_core`] crate. This module translates those
+//! in the engine-neutral [`vaeljs_std::os`] crate. This module translates those
 //! results into null-prototype frozen V8 objects and arrays.
 
 #![forbid(unsafe_code)]
@@ -74,7 +74,7 @@ fn path_list_to_v8<'s>(
 
 #[op2]
 fn op_vael_os_release<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    let rel = vaeljs_os_core::release();
+    let rel = vaeljs_std::os::release();
     let obj = response(scope);
     set_string(scope, obj, "id", &rel.id);
     set_string(scope, obj, "name", &rel.name);
@@ -91,44 +91,44 @@ fn op_vael_os_release<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s,
 
 #[op2]
 fn op_vael_os_dirs_home<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    path_to_v8(scope, vaeljs_os_core::home_dir())
+    path_to_v8(scope, vaeljs_std::os::home_dir())
 }
 
 #[op2]
 fn op_vael_os_dirs_config<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    path_to_v8(scope, vaeljs_os_core::config_dir())
+    path_to_v8(scope, vaeljs_std::os::config_dir())
 }
 
 #[op2]
 fn op_vael_os_dirs_data<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    path_to_v8(scope, vaeljs_os_core::data_dir())
+    path_to_v8(scope, vaeljs_std::os::data_dir())
 }
 
 #[op2]
 fn op_vael_os_dirs_local_data<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
 ) -> v8::Local<'s, v8::Value> {
-    path_to_v8(scope, vaeljs_os_core::local_data_dir())
+    path_to_v8(scope, vaeljs_std::os::local_data_dir())
 }
 
 #[op2]
 fn op_vael_os_dirs_cache<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    path_to_v8(scope, vaeljs_os_core::cache_dir())
+    path_to_v8(scope, vaeljs_std::os::cache_dir())
 }
 
 #[op2]
 fn op_vael_os_dirs_state<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    path_to_v8(scope, vaeljs_os_core::state_dir())
+    path_to_v8(scope, vaeljs_std::os::state_dir())
 }
 
 #[op2]
 fn op_vael_os_dirs_runtime<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    path_to_v8(scope, vaeljs_os_core::runtime_dir())
+    path_to_v8(scope, vaeljs_std::os::runtime_dir())
 }
 
 #[op2]
 fn op_vael_os_dirs_temp<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    let path = vaeljs_os_core::temp_dir();
+    let path = vaeljs_std::os::temp_dir();
     let s = path.to_string_lossy();
     v8::String::new(scope, &s)
         .map(Into::into)
@@ -137,22 +137,22 @@ fn op_vael_os_dirs_temp<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'
 
 #[op2]
 fn op_vael_os_dirs_desktop<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    path_to_v8(scope, vaeljs_os_core::desktop_dir())
+    path_to_v8(scope, vaeljs_std::os::desktop_dir())
 }
 
 #[op2]
 fn op_vael_os_dirs_documents<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    path_to_v8(scope, vaeljs_os_core::documents_dir())
+    path_to_v8(scope, vaeljs_std::os::documents_dir())
 }
 
 #[op2]
 fn op_vael_os_dirs_downloads<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    path_to_v8(scope, vaeljs_os_core::downloads_dir())
+    path_to_v8(scope, vaeljs_std::os::downloads_dir())
 }
 
 #[op2]
 fn op_vael_os_dirs_pictures<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    path_to_v8(scope, vaeljs_os_core::pictures_dir())
+    path_to_v8(scope, vaeljs_std::os::pictures_dir())
 }
 
 #[op2]
@@ -177,12 +177,12 @@ fn op_vael_os_dirs_special_folder<'s, 'i>(
         return result.into();
     }
     let name = string.to_rust_string_lossy(scope);
-    let Some(sf) = vaeljs_os_core::SpecialFolder::parse(&name) else {
+    let Some(sf) = vaeljs_std::os::SpecialFolder::parse(&name) else {
         set(scope, result, "ok", v8::Boolean::new(scope, false).into());
         set_string(scope, result, "message", "unknown special folder");
         return result.into();
     };
-    let value = path_to_v8(scope, vaeljs_os_core::special_folder(sf));
+    let value = path_to_v8(scope, vaeljs_std::os::special_folder(sf));
     set(scope, result, "ok", v8::Boolean::new(scope, true).into());
     set(scope, result, "value", value);
     result.into()
@@ -190,7 +190,7 @@ fn op_vael_os_dirs_special_folder<'s, 'i>(
 
 #[op2]
 fn op_vael_os_dirs_xdg<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    let xdg = vaeljs_os_core::xdg_dirs();
+    let xdg = vaeljs_std::os::xdg_dirs();
     let obj = response(scope);
     let config_home = path_to_v8(scope, xdg.config_home);
     set(scope, obj, "configHome", config_home);

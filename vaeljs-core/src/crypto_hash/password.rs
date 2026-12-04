@@ -1,7 +1,7 @@
 //! PBKDF2 and bcrypt password hashing ops for `vael:crypto`.
 //!
 //! Pure PBKDF2 and bcrypt logic, bounds, and zeroizing copies live in
-//! [`vaeljs_crypto_core::password`]. This module retains V8 secret input copying,
+//! [`vaeljs_std::crypto::password`]. This module retains V8 secret input copying,
 //! Tokio blocking-pool worker dispatch, shared budget reservations, and
 //! `deno_core` ops.
 
@@ -16,7 +16,7 @@ use deno_core::v8;
 use tokio::runtime::Handle;
 use tokio::runtime::RuntimeFlavor;
 use tokio::task::JoinHandle;
-use vaeljs_crypto_core::password::{
+use vaeljs_std::crypto::password::{
     BCRYPT_HASH_BYTES, DEFAULT_BCRYPT_COST, MAX_BCRYPT_COST, MAX_BCRYPT_PASSWORD_BYTES,
     MAX_PBKDF2_INPUT_BYTES, MAX_PBKDF2_ITERATIONS, MAX_PBKDF2_OUTPUT_BYTES, MIN_BCRYPT_COST,
     PasswordError as CorePasswordError, PasswordErrorCode as CorePasswordErrorCode, bcrypt_hash,

@@ -77,8 +77,8 @@ jobs:
       - name: Clippy vaeljs-module-policy (all features)
         run: cargo clippy --locked -p vaeljs-module-policy --all-features --all-targets -- -D warnings
 
-      - name: Clippy vaeljs-crypto-core (all features)
-        run: cargo clippy --locked -p vaeljs-crypto-core --all-features --all-targets -- -D warnings
+      - name: Clippy vaeljs-std (all features)
+        run: cargo clippy --locked -p vaeljs-std --all-features --all-targets -- -D warnings
 
       - name: Clippy vaeljs-remote (no default features)
         run: cargo clippy --locked -p vaeljs-remote --no-default-features --all-targets -- -D warnings
@@ -102,23 +102,18 @@ jobs:
         run: |
           set -euo pipefail
           RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps \
-            -p vaeljs-http-core \
             -p vaeljs-node-core \
-            -p vaeljs-template-core \
             -p vaeljs-dbapi \
             -p vaeljs-npm \
             -p vaeljs-dts \
             -p vaeljs-lsp \
-            -p vaeljs-fs-core \
-            -p vaeljs-ssh-core \
-            -p vaeljs-crypto-core \
-            -p vaeljs-os-core \
-            -p vaeljs-archive-core \
             -p vaeljs-manifest \
             -p vaeljs-module-policy \
             -p vaeljs-remote \
             -p vaeljs-lite-core \
             -p vaeljs-lite
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps \
+            -p vaeljs-std --all-features
           RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps \
             -p vaeljs-remote --no-default-features
           RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps \
@@ -215,8 +210,18 @@ jobs:
       - name: Test vaeljs-builtins (no default features)
         run: cargo test --locked -p vaeljs-builtins --no-default-features
 
-      - name: Test vaeljs-crypto-core (all features)
-        run: cargo test --locked -p vaeljs-crypto-core --all-features
+      - name: Test vaeljs-std (all features and no default features)
+        run: |
+          set -euo pipefail
+          cargo test --locked -p vaeljs-std --all-features
+          cargo test --locked -p vaeljs-std --no-default-features
+
+      - name: Verify vaeljs-std solo-feature compilation
+        run: |
+          set -euo pipefail
+          for feat in archive crypto exec fetch fs http os ssh template; do
+            cargo check --locked -p vaeljs-std --no-default-features --features "${feat}" --all-targets
+          done
 
       - name: Test vaeljs-remote (no default features)
         run: cargo test --locked -p vaeljs-remote --no-default-features
@@ -233,13 +238,8 @@ jobs:
       - name: Test engine-neutral core crates
         run: |
           cargo test --locked \
-            -p vaeljs-http-core \
             -p vaeljs-node-core \
-            -p vaeljs-template-core \
-            -p vaeljs-dbapi \
-            -p vaeljs-os-core \
-            -p vaeljs-archive-core \
-            -p vaeljs-ssh-core
+            -p vaeljs-dbapi
 
       - name: Test vaeljs-dbapi (all features and no default features)
         run: |
@@ -393,16 +393,9 @@ jobs:
           set -euo pipefail
           js_engines='deno_core|deno_v8|v8|rquickjs|rquickjs-core|rquickjs-sys'
           for pkg in \
-            vaeljs-archive-core \
             vaeljs-builtins \
-            vaeljs-crypto-core \
-            vaeljs-fs-core \
-            vaeljs-http-core \
             vaeljs-lsp \
-            vaeljs-node-core \
-            vaeljs-os-core \
-            vaeljs-ssh-core \
-            vaeljs-template-core; do
+            vaeljs-node-core; do
             tree=$(cargo tree --locked -e normal -p "${pkg}" --prefix none)
             if grep -Eq "^(${js_engines}|tokio|hyper) v" <<<"${tree}"; then
               echo "ERROR: ${pkg} normal graph unexpectedly contains a JS engine, tokio, or hyper" >&2
@@ -410,6 +403,20 @@ jobs:
               exit 1
             fi
           done
+
+          std_tree=$(cargo tree --locked -e normal -p vaeljs-std --all-features --prefix none)
+          if grep -Eq "^(${js_engines}|tokio|hyper) v" <<<"${std_tree}"; then
+            echo "ERROR: vaeljs-std --all-features normal graph unexpectedly contains a JS engine, tokio, or hyper" >&2
+            grep -E "^(${js_engines}|tokio|hyper) v" <<<"${std_tree}" >&2
+            exit 1
+          fi
+
+          std_wasm_tree=$(cargo tree --locked -e normal -p vaeljs-std --no-default-features --features crypto,os,template --prefix none)
+          if grep -Eq '^neotales-ssh v' <<<"${std_wasm_tree}"; then
+            echo "ERROR: vaeljs-std --features crypto,os,template unexpectedly contains neotales-ssh" >&2
+            grep -E '^neotales-ssh v' <<<"${std_wasm_tree}" >&2
+            exit 1
+          fi
 
           # vaeljs-dbapi wraps async neotales-dbapi-sqlite/sqlx (which depends on tokio),
           # so it must remain free of JS engines without forbidding tokio.
@@ -450,7 +457,7 @@ jobs:
         run: |
           set -euo pipefail
           lite_core_minimal_tree=$(cargo tree --locked -e normal -p vaeljs-lite-core --no-default-features --prefix none)
-          forbidden='^(deno_ast|deno_core|deno_v8|v8|vaeljs-builtins|vaeljs-crypto-core|vaeljs-dts|vaeljs-fs-core|vaeljs-manifest|vaeljs-node-core|vaeljs-npm|vaeljs-remote|vaeljs-ssh-core|vaeljs-template-core) v'
+          forbidden='^(deno_ast|deno_core|deno_v8|v8|vaeljs-builtins|vaeljs-dts|vaeljs-manifest|vaeljs-node-core|vaeljs-npm|vaeljs-remote|vaeljs-std) v'
           if grep -Eq "${forbidden}" <<<"${lite_core_minimal_tree}"; then
             echo "ERROR: vaeljs-lite-core --no-default-features normal graph unexpectedly contains excluded crates" >&2
             grep -E "${forbidden}" <<<"${lite_core_minimal_tree}" >&2
@@ -501,13 +508,10 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p vaeljs-manifest --test fuzz_jsonc
-          cargo test --locked -p vaeljs-archive-core --test fuzz_archives
           cargo test --locked -p vaeljs-npm --test fuzz_semver_exports --test fuzz_npmrc
           cargo test --locked -p vaeljs-remote --test fuzz_jsr_url
-          cargo test --locked -p vaeljs-http-core --test fuzz_http_router_cookies
           cargo test --locked -p vaeljs-dbapi --test fuzz_sql_rewriter
-          cargo test --locked -p vaeljs-template-core --test fuzz_templates
-          cargo test --locked -p vaeljs-crypto-core --test fuzz_crypto_envelopes
+          cargo test --locked -p vaeljs-std --all-features --test fuzz_archives --test fuzz_http_router_cookies --test fuzz_templates --test fuzz_crypto_envelopes
 
       - name: Run vaeljs-lsp test suite
         run: cargo test --locked -p vaeljs-lsp
@@ -548,7 +552,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p vaeljs-builtins --all-features
-          cargo test --locked -p vaeljs-crypto-core --all-features
+          cargo test --locked -p vaeljs-std --all-features
           cargo test --locked -p vaeljs-module-policy --all-features
           cargo test --locked -p vaeljs-npm --all-features
           cargo test --locked -p vaeljs-messaging-core --all-features
@@ -558,20 +562,12 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked \
-            -p vaeljs-os-core \
-            -p vaeljs-archive-core \
-            -p vaeljs-fs-core \
-            -p vaeljs-exec-core \
-            -p vaeljs-fetch-core \
-            -p vaeljs-http-core \
             -p vaeljs-node-core \
-            -p vaeljs-template-core \
             -p vaeljs-dbapi \
             -p vaeljs-manifest \
             -p vaeljs-remote \
             -p vaeljs-dts \
-            -p vaeljs-lsp \
-            -p vaeljs-ssh-core
+            -p vaeljs-lsp
 
       - name: Test vaeljs-lite-core and vaeljs-lite
         shell: bash

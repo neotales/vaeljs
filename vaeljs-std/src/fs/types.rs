@@ -1,0 +1,189 @@
+//! Option structs and metadata result types for `vael:fs`.
+
+/// Options controlling [`crate::fs::read_file`] and [`crate::fs::read_text_file`].
+///
+/// By default (`ReadOptions::default()`), `max_bytes` is `None` (no size limit).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReadOptions {
+    /// Maximum number of bytes allowed when reading a file.
+    ///
+    /// When set, files larger than `max_bytes` fail with
+    /// [`crate::fs::FsErrorCode::TooLarge`] before allocating the full buffer.
+    pub max_bytes: Option<u64>,
+}
+
+/// Options controlling [`crate::fs::write_file`] and [`crate::fs::write_text_file`].
+///
+/// Default values are `create: true`, `create_new: false`, and `append: false`,
+/// which creates the file if missing and truncates it if it already exists.
+/// Setting both `create_new` and `append` to `true` is rejected with
+/// [`crate::fs::FsErrorCode::InvalidArgument`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WriteOptions {
+    /// Create the file if it does not already exist (default: `true`).
+    pub create: bool,
+    /// Require exclusive creation and fail with [`crate::fs::FsErrorCode::AlreadyExists`]
+    /// if the file already exists (default: `false`).
+    pub create_new: bool,
+    /// Append writes to the end of the file instead of truncating it (default: `false`).
+    pub append: bool,
+}
+
+impl Default for WriteOptions {
+    fn default() -> Self {
+        Self {
+            create: true,
+            create_new: false,
+            append: false,
+        }
+    }
+}
+
+/// Options controlling [`crate::fs::write_file_atomic`].
+///
+/// Default values are `sync: true` and `overwrite: true`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AtomicWriteOptions {
+    /// Call `sync_all` on the temporary file before replacing the target
+    /// (default: `true`).
+    pub sync: bool,
+    /// Replace an existing target file if present (default: `true`).
+    ///
+    /// When `false`, existing files and symlinks are never overwritten and fail
+    /// with [`crate::fs::FsErrorCode::AlreadyExists`].
+    pub overwrite: bool,
+}
+
+impl Default for AtomicWriteOptions {
+    fn default() -> Self {
+        Self {
+            sync: true,
+            overwrite: true,
+        }
+    }
+}
+
+/// Options controlling [`crate::fs::mkdir`].
+///
+/// Default value is `recursive: false`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MkdirOptions {
+    /// Create missing parent directories and succeed if the directory already
+    /// exists (default: `false`).
+    pub recursive: bool,
+}
+
+/// Options controlling [`crate::fs::remove`].
+///
+/// Default value is `recursive: false`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RemoveOptions {
+    /// Recursively remove directory contents without following symbolic links
+    /// (default: `false`).
+    pub recursive: bool,
+}
+
+/// Options controlling [`crate::fs::copy_file`].
+///
+/// Default value is `overwrite: false`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CopyOptions {
+    /// Overwrite the destination file if it already exists (default: `false`).
+    ///
+    /// When `false`, the destination is opened with exclusive creation
+    /// (`create_new(true)`) so existing targets fail with
+    /// [`crate::fs::FsErrorCode::AlreadyExists`] without TOCTOU clobbering.
+    pub overwrite: bool,
+}
+
+/// Target kind hint for [`crate::fs::symlink`] (used on Windows; ignored on Unix).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SymlinkKind {
+    /// Symlink targeting a file.
+    #[default]
+    File,
+    /// Symlink targeting a directory.
+    Dir,
+    /// Directory junction / directory symlink on Windows.
+    Junction,
+}
+
+/// Options controlling recursive copy via [`crate::fs::cp`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CpOptions {
+    /// Copy directories recursively (default: `false`).
+    pub recursive: bool,
+    /// Overwrite existing non-directory targets (default: `true`).
+    pub force: bool,
+    /// When `force` is `false` and the destination exists, fail with
+    /// [`crate::fs::FsErrorCode::AlreadyExists`] (default: `false`).
+    pub error_on_exist: bool,
+    /// Dereference symbolic links in `src` rather than copying links themselves
+    /// (default: `false`).
+    pub dereference: bool,
+    /// Preserve relative symlink target strings verbatim rather than resolving
+    /// them against `src`'s parent directory (default: `false`).
+    pub verbatim_symlinks: bool,
+}
+
+impl Default for CpOptions {
+    fn default() -> Self {
+        Self {
+            recursive: false,
+            force: true,
+            error_on_exist: false,
+            dereference: false,
+            verbatim_symlinks: false,
+        }
+    }
+}
+
+/// Snapshot metadata returned by [`crate::fs::stat`], [`crate::fs::lstat`], and [`crate::fs::FdTable::fstat`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FileInfo {
+    /// Whether the entry is a regular file.
+    pub is_file: bool,
+    /// Whether the entry is a directory.
+    pub is_directory: bool,
+    /// Whether the entry is a symbolic link (always `false` for [`crate::fs::stat`]).
+    pub is_symlink: bool,
+    /// Size of the entry in bytes.
+    pub size: u64,
+    /// Last modification time in whole milliseconds since the Unix epoch, if
+    /// available from the filesystem and representable as `i64`.
+    pub modified_ms: Option<i64>,
+    /// Whether the entry's permissions mark it as read-only.
+    pub readonly: bool,
+    /// POSIX mode bits (`st_mode` on Unix, synthesized mode bits on Windows).
+    pub mode: u32,
+    /// Last access time in milliseconds since the Unix epoch, if available.
+    pub atime_ms: Option<f64>,
+    /// Last metadata/status change time in milliseconds since the Unix epoch, if available.
+    pub ctime_ms: Option<f64>,
+    /// Creation/birth time in milliseconds since the Unix epoch, if available.
+    pub birthtime_ms: Option<f64>,
+    /// Whether the entry is a FIFO (named pipe).
+    pub is_fifo: bool,
+    /// Whether the entry is a Unix domain socket.
+    pub is_socket: bool,
+    /// Whether the entry is a block device.
+    pub is_block_device: bool,
+    /// Whether the entry is a character device.
+    pub is_char_device: bool,
+}
+
+/// Type alias for [`FileInfo`] for `node:fs` stat/fstat callers.
+pub type FsStat = FileInfo;
+
+/// Snapshot directory entry returned in sorted order by [`crate::fs::read_dir`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DirEntry {
+    /// Single path component name (valid UTF-8).
+    pub name: String,
+    /// Whether the entry is a regular file (does not follow symlinks).
+    pub is_file: bool,
+    /// Whether the entry is a directory (does not follow symlinks).
+    pub is_directory: bool,
+    /// Whether the entry is a symbolic link.
+    pub is_symlink: bool,
+}

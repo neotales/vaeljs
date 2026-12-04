@@ -40,8 +40,8 @@ mod enabled {
     use std::fs::{self, File};
 
     use tempfile::tempdir;
-    use vaeljs_exec_core::{ExecErrorCode, FileLock, LockOptions};
     use vaeljs_lite_core::Runtime;
+    use vaeljs_std::exec::{ExecErrorCode, FileLock, LockOptions};
 
     use super::run_js;
 
