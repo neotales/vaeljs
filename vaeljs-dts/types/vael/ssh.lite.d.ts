@@ -30,7 +30,7 @@
  * console.log(entries.length);
  * ```
  *
- * @since 0.0.0-alpha.3
+ * @since 0.0.0-alpha.4
  */
 declare module "vael:ssh" {
   /**
@@ -65,7 +65,7 @@ declare module "vael:ssh" {
    * Error codes reported on `SshError.code` (`name = "SshError"`).
    *
    * `"VAEL_SSH_SFTP"` was added in `0.0.0-alpha.2`.
-   * `"VAEL_SSH_BUSY"` was added in `0.0.0-alpha.3`.
+   * `"VAEL_SSH_BUSY"` was added in `0.0.0-alpha.4`.
    *
    * @since 0.0.0-alpha.0
    */
@@ -84,7 +84,7 @@ declare module "vael:ssh" {
     | "VAEL_SSH_SESSION"
     | "VAEL_SSH_LIMIT"
     | "VAEL_SSH_CLOSED"
-    /** Non-fatal concurrent-operation rejection; connection remains open. @since 0.0.0-alpha.3 */
+    /** Non-fatal concurrent-operation rejection; connection remains open. @since 0.0.0-alpha.4 */
     | "VAEL_SSH_BUSY"
     | "VAEL_SSH_IO"
     /** SFTP protocol or remote filesystem error. @since 0.0.0-alpha.2 */
@@ -330,7 +330,7 @@ declare module "vael:ssh" {
    * errors (`"VAEL_SSH_SFTP"`) leave the parent `SshConnection` open. Fatal
    * transport, session, or `sftpTimeoutMs` deadline errors close the connection.
    *
-   * @since 0.0.0-alpha.3
+   * @since 0.0.0-alpha.4
    */
   export interface SshSftp {
     /**
@@ -338,7 +338,7 @@ declare module "vael:ssh" {
      *
      * @param remotePath Remote file or directory path (non-empty, max 4096 bytes, no NUL bytes).
      * @returns Remote metadata attributes.
-     * @since 0.0.0-alpha.3
+     * @since 0.0.0-alpha.4
      */
     statSync(remotePath: string): SftpStat;
 
@@ -348,7 +348,7 @@ declare module "vael:ssh" {
      * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
      * @param options Optional directory listing limits.
      * @returns Array of directory entries and their metadata.
-     * @since 0.0.0-alpha.3
+     * @since 0.0.0-alpha.4
      */
     readDirSync(remotePath: string, options?: SftpReadDirOptions): readonly SftpDirEntry[];
 
@@ -357,7 +357,7 @@ declare module "vael:ssh" {
      *
      * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
      * @param options Optional POSIX directory permissions.
-     * @since 0.0.0-alpha.3
+     * @since 0.0.0-alpha.4
      */
     mkdirSync(remotePath: string, options?: SftpMkdirOptions): void;
 
@@ -365,7 +365,7 @@ declare module "vael:ssh" {
      * Synchronously remove a remote file or symbolic link at `remotePath`.
      *
      * @param remotePath Remote file or symlink path (non-empty, max 4096 bytes, no NUL bytes).
-     * @since 0.0.0-alpha.3
+     * @since 0.0.0-alpha.4
      */
     removeSync(remotePath: string): void;
 
@@ -373,7 +373,7 @@ declare module "vael:ssh" {
      * Synchronously remove an empty remote directory at `remotePath`.
      *
      * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
-     * @since 0.0.0-alpha.3
+     * @since 0.0.0-alpha.4
      */
     rmdirSync(remotePath: string): void;
 
@@ -384,7 +384,7 @@ declare module "vael:ssh" {
      * @param remotePath Remote destination file path (non-empty, max 4096 bytes, no NUL bytes).
      * @param options Optional transfer size, overwrite, mode, and symlink settings.
      * @returns Transfer summary containing `bytesTransferred`.
-     * @since 0.0.0-alpha.3
+     * @since 0.0.0-alpha.4
      */
     uploadSync(
       localPath: string,
@@ -399,7 +399,7 @@ declare module "vael:ssh" {
      * @param localPath Local destination file path.
      * @param options Optional transfer size and overwrite settings.
      * @returns Transfer summary containing `bytesTransferred`.
-     * @since 0.0.0-alpha.3
+     * @since 0.0.0-alpha.4
      */
     downloadSync(
       remotePath: string,
@@ -438,7 +438,7 @@ declare module "vael:ssh" {
      *
      * @param command UTF-8 string or raw bytes (max `MAX_COMMAND_BYTES`).
      * @returns `{ stdout, status }` result from the remote command.
-     * @since 0.0.0-alpha.3
+     * @since 0.0.0-alpha.4
      */
     execSync(command: string | Uint8Array): SshExecResult;
 
@@ -446,14 +446,14 @@ declare module "vael:ssh" {
      * Synchronously close the underlying socket. Idempotent; does not send an
      * SSH disconnect message.
      *
-     * @since 0.0.0-alpha.3
+     * @since 0.0.0-alpha.4
      */
     closeSync(): void;
 
     /**
      * Close the connection synchronously when disposed via `using`.
      *
-     * @since 0.0.0-alpha.3
+     * @since 0.0.0-alpha.4
      */
     [Symbol.dispose](): void;
   }
@@ -466,7 +466,7 @@ declare module "vael:ssh" {
    *
    * @param options Connection, mandatory host-trust, and authentication options.
    * @returns Authenticated `SshConnection` handle.
-   * @since 0.0.0-alpha.3
+   * @since 0.0.0-alpha.4
    */
   export function connectSync(options: SshConnectOptions): SshConnection;
 }

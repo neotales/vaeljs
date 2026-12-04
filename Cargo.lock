@@ -4617,7 +4617,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs"
-version = "0.0.0-alpha.3"
+version = "0.0.0-alpha.4"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -4639,7 +4639,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-builtins"
-version = "0.0.0-alpha.3"
+version = "0.0.0-alpha.4"
 dependencies = [
  "getrandom 0.4.3",
  "sha2",
@@ -4649,7 +4649,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-core"
-version = "0.0.0-alpha.3"
+version = "0.0.0-alpha.4"
 dependencies = [
  "base64 0.23.1",
  "deno_core",
@@ -4689,7 +4689,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-dbapi"
-version = "0.0.0-alpha.3"
+version = "0.0.0-alpha.4"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-mariadb",
@@ -4712,11 +4712,11 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-dts"
-version = "0.0.0-alpha.3"
+version = "0.0.0-alpha.4"
 
 [[package]]
 name = "vaeljs-lite"
-version = "0.0.0-alpha.3"
+version = "0.0.0-alpha.4"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -4731,7 +4731,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-lite-core"
-version = "0.0.0-alpha.3"
+version = "0.0.0-alpha.4"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -4754,7 +4754,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-lsp"
-version = "0.0.0-alpha.3"
+version = "0.0.0-alpha.4"
 dependencies = [
  "deno_ast",
  "serde",
@@ -4770,7 +4770,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-manifest"
-version = "0.0.0-alpha.3"
+version = "0.0.0-alpha.4"
 dependencies = [
  "glob",
  "semver",
@@ -4783,7 +4783,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-messaging-core"
-version = "0.0.0-alpha.3"
+version = "0.0.0-alpha.4"
 dependencies = [
  "getrandom 0.4.3",
  "rustls",
@@ -4799,7 +4799,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-module-policy"
-version = "0.0.0-alpha.3"
+version = "0.0.0-alpha.4"
 dependencies = [
  "deno_ast",
  "glob",
@@ -4808,7 +4808,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-node-core"
-version = "0.0.0-alpha.3"
+version = "0.0.0-alpha.4"
 dependencies = [
  "base64 0.23.1",
  "crc32fast",
@@ -4821,7 +4821,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-npm"
-version = "0.0.0-alpha.3"
+version = "0.0.0-alpha.4"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -4841,7 +4841,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-remote"
-version = "0.0.0-alpha.3"
+version = "0.0.0-alpha.4"
 dependencies = [
  "httpdate",
  "rcgen",
@@ -4859,7 +4859,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-std"
-version = "0.0.0-alpha.3"
+version = "0.0.0-alpha.4"
 dependencies = [
  "aes",
  "aes-gcm",

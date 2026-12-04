@@ -5,13 +5,13 @@
 # - Workflow-level permissions are `contents: read`, so `verify-tag`,
 #   `security-gates`, and all 6 `build` matrix jobs remain strictly read-only.
 # - Tag builds run without `Swatinem/rust-cache` (cold build cache isolation)
-#   so shipped release binaries compile cleanly from `Cargo.lock` + `vendor/`.
+#   so shipped release binaries compile cleanly from `Cargo.lock`.
 # - Only `publish-release` grants `contents: write`, `id-token: write`, and
 #   `attestations: write` to generate CycloneDX/SPDX SBOMs, `SHA256SUMS.txt`,
 #   SLSA build provenance / SBOM attestations, and create an immutable GitHub
 #   Release (failing closed if a release already exists for the tag).
-# - OS code-signing and any future crates.io publishing remain outside this
-#   workflow (`publish = false` on all crates).
+# - OS code-signing remains outside this workflow; crates.io publishing is
+#   handled independently by `publish-crates.yml` via Trusted Publishing OIDC.
 # - All GitHub Actions are pinned to immutable 40-char commit SHAs (Node 24 / composite).
 
 name: Release
@@ -83,15 +83,15 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
           rustup default "${RUST_TOOLCHAIN}"
 
-      - name: Verify all workspace versions and publish = false guard
+      - name: Verify workspace version consistency and publish readiness
         run: |
           set -euo pipefail
           tag_version="${GITHUB_REF_NAME#v}"
           metadata=$(cargo metadata --no-deps --locked --format-version 1)
 
           pkg_count=$(jq '.packages | length' <<<"${metadata}")
-          if [ "${pkg_count}" -eq 0 ]; then
-            echo "ERROR: cargo metadata returned zero workspace packages" >&2
+          if [ "${pkg_count}" -ne 15 ]; then
+            echo "ERROR: expected 15 workspace packages, cargo metadata returned ${pkg_count}" >&2
             exit 1
           fi
 
@@ -104,11 +104,13 @@ jobs:
             exit 1
           fi
 
-          mapfile -t publishable < <(
-            jq -r '.packages[] | select(.publish != []) | "\(.name)=\(.publish)"' <<<"${metadata}"
+          python3 eng/version-consistency.py --verify
+
+          mapfile -t unpublishable < <(
+            jq -r '.packages[] | select(.publish == []) | "\(.name)=\(.publish)"' <<<"${metadata}"
           )
-          if [ "${#publishable[@]}" -gt 0 ]; then
-            echo "ERROR: workspace packages must set publish = false (publish == []): ${publishable[*]}" >&2
+          if [ "${#unpublishable[@]}" -gt 0 ]; then
+            echo "ERROR: workspace packages must not set publish = false (publish == []): ${unpublishable[*]}" >&2
             exit 1
           fi
 

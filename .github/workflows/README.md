@@ -104,9 +104,10 @@ Jobs:
   - Checks out full tag history (`fetch-depth: 0`) and rejects lightweight tags
     (`git cat-file -t refs/tags/<tag>` must equal `tag`).
   - Verifies `eng/size/toolchain` matches `RUST_TOOLCHAIN` (`1.100.0`).
-  - Verifies via `cargo metadata --no-deps --locked --format-version 1` and `jq`
-    that every workspace package has `.version == "${GITHUB_REF_NAME#v}"` and
-    `.publish == []` (`publish = false`).
+  - Verifies via `cargo metadata --no-deps --locked --format-version 1`, `jq`, and
+    `python3 eng/version-consistency.py --verify` that all 15 workspace packages
+    have `.version == "${GITHUB_REF_NAME#v}"`, consistent internal pins, and none
+    have `.publish == []` (`publish = false`).
   - Generates canonical V8 and Lite TypeScript declaration trees once via
     `cargo run --locked -p vaeljs-lite --bin vjs-lite -- types --profile v8 --out-dir dist-types/v8`
     and `--profile lite --out-dir dist-types/lite`, uploading `release-types`.
@@ -172,9 +173,9 @@ Jobs:
 ### Documented failure modes (`release.yml`)
 - **Lightweight tag pushed**: `git cat-file -t refs/tags/<tag>` returns `commit`
   instead of `tag`. Recreate as an annotated tag (`git tag -a vX.Y.Z -m "..."`).
-- **Version or `publish = false` mismatch**: Any workspace crate `.version` differs
-  from `${GITHUB_REF_NAME#v}` or lacks `publish = false` (`publish != []`).
-  Align all workspace manifests before tagging.
+- **Version or publish readiness mismatch**: Any workspace crate `.version` differs
+  from `${GITHUB_REF_NAME#v}`, fails `eng/version-consistency.py --verify`, or sets
+  `publish = false` (`.publish == []`). Align all workspace manifests before tagging.
 - **Unavailable `macos-amd64` execution runner**: `macos-amd64` smoke is
   strictly fail-closed; if `arch -x86_64` (Rosetta 2 or an Intel macOS runner)
   is unavailable or fails, the `build` job fails rather than skipping execution

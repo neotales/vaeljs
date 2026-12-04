@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.4] - 2026-12-04
+
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.4` makes `vael:ssh` async-first on `vjs` with `*Sync` counterparts and sync-only `*Sync` parity on `vjs-lite`, consolidates 9 synchronous stdlib core crates into feature-gated `vaeljs-std`, drops the `vendor/deno_core` patch in favor of stock `deno_core 0.413.0`, prepares all 15 workspace crates for `crates.io` Trusted Publishing (`publish = true`), and upgrades the `neotales-*` dependency stack to eliminate `rsa 0.9.10` (`RUSTSEC-2023-0071`). Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`.
+
+### Breaking Changes
+
+- **`vael:ssh` Async-First API on `vjs` (`vaeljs-core` / `vaeljs-dts`):**
+  - `connect()`, `SshConnection.exec()`, `SshConnection.close()`, and all `conn.sftp.*` methods (`stat`, `readDir`, `mkdir`, `remove`, `rmdir`, `upload`, `download`) on `vjs` now return `Promise`s executed off the V8 event loop.
+  - Synchronous counterparts (`connectSync()`, `execSync()`, `closeSync()`, and `conn.sftp.*Sync`) are exposed explicitly on `vjs` for callers needing blocking execution.
+- **`vael:ssh` Strictly Sync-Only on `vjs-lite` (`vaeljs-lite-core` / `vaeljs-dts`):**
+  - `vjs-lite` now exposes only `connectSync()`, `execSync()`, `closeSync()`, `[Symbol.dispose]()`, and `conn.sftp.*Sync`; async methods and `close()` are omitted on `vjs-lite` (use `closeSync()` or `using`).
+- **Workspace Crate Consolidation (`vaeljs-std`):**
+  - Consolidated 9 synchronous stdlib core crates (`vaeljs-archive-core`, `vaeljs-crypto-core`, `vaeljs-exec-core`, `vaeljs-fetch-core`, `vaeljs-fs-core`, `vaeljs-http-core`, `vaeljs-os-core`, `vaeljs-ssh-core`, and `vaeljs-template-core`) into a single feature-gated `vaeljs-std` crate (`default = []`; opt-in `archive`, `crypto`, `exec`, `fetch`, `fs`, `http`, `os`, `ssh`, `template`, and `test-support` features), reducing the workspace from 23 crates to 15.
+
+### Added
+
+- **Non-Blocking SSH Concurrency, Cancellation & Resource Cleanup (`vael:ssh`):**
+  - Added `"VAEL_SSH_BUSY"` (`SshErrorCode`) for non-fatal per-connection operation serialization without closing healthy connections.
+  - Added a dedicated bounded `SshBlockingPool` in `vaeljs-core` and abortive `ShutdownHandle` in `vaeljs-std::ssh` so `close()`, `closeSync()`, `[Symbol.asyncDispose]()`, and `[Symbol.dispose]()` immediately abort in-flight operations.
+  - Added `FinalizationRegistry` GC fallback cleanup for unclosed `SshConnection` handles and profile-specific `vaeljs-dts/types/vael/ssh.lite.d.ts` declarations (`@since 0.0.0-alpha.4`).
+- **`vaeljs-std` Consolidated Stdlib Crate:**
+  - Unified Rust module paths under `vaeljs_std::{archive, crypto, exec, fetch, fs, http, os, ssh, template}` while keeping `crypto`, `os`, and `template` `wasm32`-portable and zero JS-engine/Tokio/Hyper dependencies.
+- **`crates.io` Packaging, Preflight & Trusted Publishing Tooling:**
+  - Prepared all 15 workspace crates with `publish = true`, `homepage`, `keywords`, `categories`, per-crate `LICENSE.md`, and standardized `crates.io`-ready `README.md` files verified via `#[cfg(doctest)]` (`include_str!("../README.md")`).
+  - Added `eng/version-consistency.py` for atomic workspace version bumps and manifest verification across the 15 workspace crates and `vaeljs-playground-wasm`.
+  - Added `eng/package-preflight.py` for topological publish ordering, dry-run `cargo package` / `cargo publish --dry-run` checks, HTTP 429 retry-window parsing, and sparse-index sibling-lag classification.
+  - Added `eng/publish-crates.sh` with idempotent already-published checks, `>= 60s` rate-limit backoff retries, and `--from <crate>` resume support.
+  - Added `.github/workflows/publish-crates.yml` for OIDC Trusted Publishing on `v*` tags and read-only `workflow_dispatch` preflight checks, plus `RELEASE.md`.
+
+### Changed
+
+- **Stock `deno_core 0.413.0` (`vaeljs-core`):**
+  - Removed the entire `vendor/deno_core` directory and `[patch.crates-io]` override from `Cargo.toml`; `vaeljs-core` now builds directly against unmodified `deno_core 0.413.0` from crates.io.
+- **Dependency Upgrades:**
+  - Upgraded `neotales-age` `0.0.0-alpha.1` → `0.0.0-alpha.4`, `neotales-ssh` `0.0.0-alpha.2` → `0.0.0-alpha.3`, `neotales-dbapi*` `0.0.0-alpha.1` → `0.0.0-alpha.2`, and `neotales-migration*` `0.0.0-alpha.1` → `0.0.0-alpha.2`.
+  - Unified `zeroize` `1.9.0` → `1.9.2`, upgraded `rsa` `0.9.10` → `0.10.0`, `cc` `1.12.0` → `1.13.0`, `rcgen` `0.14.10` → `0.14.11`, and `sys_traits` `0.1.29` → `0.1.30`.
+
+### Security
+
+- **Eliminated `rsa 0.9.10` / `RUSTSEC-2023-0071`:**
+  - Upgrading `neotales-age`, `neotales-ssh`, and `neotales-x509` migrated `rsa` to `0.10.0`, eliminating `rsa 0.9.10` from `Cargo.lock` and removing the `RUSTSEC-2023-0071` ignore exception from `deny.toml` and `.cargo/audit.toml`.
+  - Pruned 10 obsolete `[bans].skip` multi-version entries from `deny.toml` (`sha2 0.10.9`, `getrandom 0.3.4`, `rand_chacha 0.3.1`, `const-oid 0.9.6`, `der 0.7.10`, `pem-rfc7468 0.7.0`, `pkcs1 0.7.5`, `pkcs8 0.10.2`, `spki 0.7.3`, `signature 2.2.0`).
+
+### Fixed
+
+- **CycloneDX SBOM Isolation in `.github/workflows/release.yml`:**
+  - Isolated `vjs-lite` CycloneDX SBOM generation into a temporary workspace excluding V8, Tokio, DB, LSP, and messaging crates, preventing workspace feature unification from pulling `deno_error/tokio` into the `vjs-lite` SBOM.
+- **Rustdoc Warnings (`vaeljs-builtins`):**
+  - Fixed private intra-doc link and bare URL warnings in `vaeljs-builtins` (`strings.rs`, `strings/case_fold.rs`, and `scripts/generate_case_fold.py`) so `RUSTDOCFLAGS="-D warnings" cargo doc` passes cleanly.
+
 ## [0.0.0-alpha.3] - 2026-12-03
 
 > **Alpha Pre-Release Notice:** `v0.0.0-alpha.3` (superseding the unpublished `v0.0.0-alpha.2` tag, which failed during CycloneDX SBOM generation before any GitHub Release was published) expands VaelJS across Milestones M1–M10 to **75 built-in V8 modules** (36 `vael:*` + 39 `node:*`) and **54 built-in Lite modules** (27 `vael:*` + 27 `node:*`), adds multi-driver `vael:db` with a zero-ORM fluent query builder, tagged SQL templates, savepoints, `vael:db/migrate`, and `vjs db migrate`, ships `vaeljs-lsp` (`vjs lsp`) and Track A `vaeljs-playground-wasm`, and hardens supply-chain, TLS, SSRF, template, and SQL security defaults. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`. All 23 workspace crates and `vaeljs-playground-wasm` remain `publish = false`.
@@ -132,7 +182,8 @@ Unpublished release tag superseded by [`0.0.0-alpha.3`](#000-alpha3---2026-12-03
 - Pre-release APIs across Rust crates and `vael:*` modules may change before `0.1.0` and `1.0.0`.
 - **Explicitly deferred beyond `0.0.0-alpha.0`:** crates.io publishing (`publish = false`), network DB drivers (Postgres, MySQL, MariaDB, and SQL Server remain feature-deferred), `vael:os/dirs`, `vael:fs/acl`, `vael:archive`, `vjs lsp`, and cute dragon mascot / logo assets.
 
-[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.3...HEAD
+[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.4...HEAD
+[0.0.0-alpha.4]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.3...v0.0.0-alpha.4
 [0.0.0-alpha.3]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.2...v0.0.0-alpha.3
 [0.0.0-alpha.2]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.1...v0.0.0-alpha.2
 [0.0.0-alpha.1]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.0...v0.0.0-alpha.1
