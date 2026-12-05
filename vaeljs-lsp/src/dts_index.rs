@@ -1,6 +1,6 @@
 //! Embedded TypeScript declaration index built from `vaeljs-dts`.
 //!
-//! Parses all V8 profile `.d.ts` files (`35` `vael:*` and `39` `node:*`
+//! Parses all V8 profile `.d.ts` files (`41` `vael:*` and `39` `node:*`
 //! modules) using `deno_ast` so hover, completions, diagnostics, and
 //! go-to-definition resolve 1:1 against the runtime declaration bundles.
 
@@ -644,9 +644,9 @@ mod tests {
         let index = DtsIndex::build_v8();
         let vael_count = index.vael_specifiers().count();
         let node_count = index.node_specifiers().count();
-        assert_eq!(vael_count, 36, "expected 36 V8 vael:* modules");
+        assert_eq!(vael_count, 41, "expected 41 V8 vael:* modules");
         assert_eq!(node_count, 39, "expected 39 V8 node:* modules");
-        assert_eq!(index.modules().len(), 75);
+        assert_eq!(index.modules().len(), 80);
 
         for expected in expected_exports(Profile::V8) {
             let mod_doc = index
@@ -699,11 +699,69 @@ mod tests {
     #[test]
     fn indexes_lite_profile_modules() {
         let index = DtsIndex::build(Profile::Lite);
-        assert_eq!(index.vael_specifiers().count(), 27);
+        assert_eq!(index.vael_specifiers().count(), 32);
         assert_eq!(index.node_specifiers().count(), 27);
         assert!(index.module("vael:fs").is_some());
         assert!(index.module("vael:db").is_none());
+        assert!(index.module("vael:error").is_some());
+        assert!(index.module("vael:results").is_some());
+        assert!(index.module("vael:concurrency").is_some());
+        assert!(index.module("vael:resilience").is_some());
+        assert!(index.module("vael:resilience/http").is_some());
         assert!(index.module("node:fs").is_some());
         assert!(index.module("node:fs/promises").is_none());
+    }
+
+    #[test]
+    fn indexes_wave5_foundation_modules_and_symbols() {
+        let index = DtsIndex::build_v8();
+        let expected_modules = [
+            (
+                "vael:error",
+                "vael/error.d.ts",
+                "TaggedError",
+                SymbolKind::Function,
+            ),
+            (
+                "vael:results",
+                "vael/results.d.ts",
+                "gen",
+                SymbolKind::Function,
+            ),
+            (
+                "vael:concurrency",
+                "vael/concurrency.d.ts",
+                "Scope",
+                SymbolKind::Class,
+            ),
+            (
+                "vael:resilience",
+                "vael/resilience.d.ts",
+                "Pipeline",
+                SymbolKind::Class,
+            ),
+            (
+                "vael:resilience/http",
+                "vael/resilience/http.d.ts",
+                "retryAfter",
+                SymbolKind::Function,
+            ),
+        ];
+
+        for (specifier, dts_path, symbol_name, expected_kind) in expected_modules {
+            let mod_doc = index
+                .module(specifier)
+                .unwrap_or_else(|| panic!("missing module {specifier}"));
+            assert_eq!(mod_doc.dts_path, dts_path);
+            assert_eq!(mod_doc.since.as_deref(), Some("0.0.0-alpha.5"));
+
+            let sym = mod_doc
+                .symbols
+                .get(symbol_name)
+                .unwrap_or_else(|| panic!("missing symbol {symbol_name} in {specifier}"));
+            assert_eq!(sym.kind, expected_kind);
+            assert_eq!(sym.dts_path, dts_path);
+            assert_eq!(sym.since.as_deref(), Some("0.0.0-alpha.5"));
+        }
     }
 }
