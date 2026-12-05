@@ -27,6 +27,11 @@ assert = []
 # explicitly. Cargo features are additive across the dependency graph, so a
 # module is present whenever any dependent enables it.
 chars = ["dep:unicode-general-category"]
+# The shared `vael:concurrency` ECMAScript installer, ESM wrapper, and
+# descriptor. Zero engine dependencies and zero I/O; depends on `error` for
+# `CancelledError` and `TimeoutError`, with optional host timer hooks
+# (`createTimer`, `cancelTimer`) and optional `vael:results` for `Task.result()`.
+concurrency = ["error"]
 # The shared `vael:console` ECMAScript installer, ESM wrapper, and descriptor.
 # Zero engine dependencies and zero I/O; each engine supplies a print hook.
 console = []
@@ -44,6 +49,11 @@ os = []
 # The shared `vael:path` ECMAScript implementation, ESM wrapper, and Rust host
 # helpers (`is_windows`, `current_dir`). Zero engine dependencies.
 path = []
+# The shared `vael:resilience` (`vael:resilience`, `vael:resilience/http`)
+# ECMAScript installer, ESM wrappers, and descriptors. Zero engine dependencies
+# and zero I/O; depends on `error`, `results`, and `concurrency`, with an
+# optional monotonic `nowMs` host hook.
+resilience = ["error", "results", "concurrency"]
 # The shared `vael:results` ECMAScript installer, ESM wrapper, and descriptor.
 # Zero engine dependencies and zero I/O; depends on `error` for `Panic`,
 # `UnhandledError`, `CancelledError`, and `isTaggedError`.

@@ -78,6 +78,8 @@ pub mod ansi;
 pub mod assert;
 #[cfg(feature = "chars")]
 pub mod chars;
+#[cfg(feature = "concurrency")]
+pub mod concurrency;
 #[cfg(feature = "console")]
 pub mod console;
 #[cfg(feature = "error")]
@@ -88,6 +90,8 @@ pub mod fmt;
 pub mod os;
 #[cfg(feature = "path")]
 pub mod path;
+#[cfg(feature = "resilience")]
+pub mod resilience;
 #[cfg(feature = "results")]
 pub mod results;
 #[cfg(feature = "slices")]
@@ -107,6 +111,8 @@ pub static MODULES: &[BuiltinModule] = &[
     assert::MODULE,
     #[cfg(feature = "chars")]
     chars::MODULE,
+    #[cfg(feature = "concurrency")]
+    concurrency::MODULE,
     #[cfg(feature = "console")]
     console::MODULE,
     #[cfg(feature = "error")]
@@ -127,6 +133,10 @@ pub static MODULES: &[BuiltinModule] = &[
     os::MODULE,
     #[cfg(feature = "path")]
     path::MODULE,
+    #[cfg(feature = "resilience")]
+    resilience::MODULE,
+    #[cfg(feature = "resilience")]
+    resilience::HTTP_MODULE,
     #[cfg(feature = "results")]
     results::MODULE,
     #[cfg(feature = "slices")]
@@ -225,6 +235,24 @@ mod tests {
         #[cfg(not(feature = "chars"))]
         {
             assert!(module("vael:chars").is_none());
+        }
+
+        #[cfg(feature = "concurrency")]
+        {
+            assert_eq!(
+                module("vael:concurrency").map(|builtin| builtin.specifier),
+                Some("vael:concurrency")
+            );
+            assert!(module("concurrency").is_none());
+            assert!(module("VAEL:concurrency").is_none());
+            assert!(module("vael:concurrency?x").is_none());
+            assert!(module("vael:concurrency#x").is_none());
+            assert_eq!(concurrency::MODULE.specifier, "vael:concurrency");
+            assert_eq!(concurrency::MODULE.backend, Backend::Ecmascript);
+        }
+        #[cfg(not(feature = "concurrency"))]
+        {
+            assert!(module("vael:concurrency").is_none());
         }
 
         #[cfg(feature = "console")]
@@ -350,6 +378,35 @@ mod tests {
             assert!(module("vael:path").is_none());
         }
 
+        #[cfg(feature = "resilience")]
+        {
+            for specifier in ["vael:resilience", "vael:resilience/http"] {
+                assert_eq!(
+                    module(specifier).map(|builtin| builtin.specifier),
+                    Some(specifier)
+                );
+            }
+            for invalid in [
+                "resilience",
+                "resilience/http",
+                "VAEL:resilience",
+                "vael:resilience?x",
+                "vael:resilience#x",
+                "vael:resilience/unknown",
+            ] {
+                assert!(module(invalid).is_none(), "{invalid}");
+            }
+            assert_eq!(resilience::MODULE.specifier, "vael:resilience");
+            assert_eq!(resilience::MODULE.backend, Backend::Ecmascript);
+            assert_eq!(resilience::HTTP_MODULE.specifier, "vael:resilience/http");
+            assert_eq!(resilience::HTTP_MODULE.backend, Backend::Ecmascript);
+        }
+        #[cfg(not(feature = "resilience"))]
+        {
+            assert!(module("vael:resilience").is_none());
+            assert!(module("vael:resilience/http").is_none());
+        }
+
         #[cfg(feature = "results")]
         {
             assert_eq!(
@@ -458,11 +515,13 @@ mod tests {
             feature = "ansi",
             feature = "assert",
             feature = "chars",
+            feature = "concurrency",
             feature = "console",
             feature = "error",
             feature = "fmt",
             feature = "os",
             feature = "path",
+            feature = "resilience",
             feature = "results",
             feature = "slices",
             feature = "strings",
@@ -484,6 +543,7 @@ mod tests {
                 }
                 "vael:ansi"
                 | "vael:assert"
+                | "vael:concurrency"
                 | "vael:console"
                 | "vael:error"
                 | "vael:fmt"
@@ -493,6 +553,8 @@ mod tests {
                 | "vael:fmt/bytes"
                 | "vael:fmt/duration"
                 | "vael:path"
+                | "vael:resilience"
+                | "vael:resilience/http"
                 | "vael:results"
                 | "vael:slices"
                 | "vael:test" => {
