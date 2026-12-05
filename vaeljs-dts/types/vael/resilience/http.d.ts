@@ -1,0 +1,90 @@
+/**
+ * HTTP retry classification and `Retry-After` header parsing helpers.
+ *
+ * Available in both `vjs` (`vaeljs`) and `vjs-lite` (`vaeljs-lite`) runtimes.
+ * Provides RFC-compliant `Retry-After` parsing (`delta-seconds`, IMF-fixdate,
+ * RFC 850, and ANSI C `asctime`), retryable HTTP status classification, and
+ * idempotent HTTP method checks.
+ *
+ * @example
+ * ```ts
+ * import { mayRetryMethod, retryAfter, retryStatus } from "vael:resilience/http";
+ *
+ * if (mayRetryMethod("GET") && retryStatus(429)) {
+ *   const delayMs = retryAfter("120", { maxMs: 30_000 }) ?? 1000;
+ *   console.log("Retry after ms:", delayMs);
+ * }
+ * ```
+ *
+ * @since 0.0.0-alpha.5
+ */
+declare module "vael:resilience/http" {
+  /**
+   * Options accepted by `retryAfter(headerValue, options)`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface RetryAfterOptions {
+    /**
+     * Current epoch timestamp in milliseconds used to compute relative
+     * HTTP-date deltas (defaults to `Date.now()`).
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly nowMs?: number;
+
+    /**
+     * Maximum delay cap in milliseconds (`>= 0` or `Infinity`, defaults to
+     * `Infinity`).
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly maxMs?: number;
+  }
+
+  /**
+   * Return whether an HTTP response `status` code is retryable (`408`, `429`,
+   * or `500..=599`).
+   *
+   * Non-integer or non-numeric values return `false`.
+   *
+   * @param status HTTP status code to classify.
+   * @returns `true` if `status` is `408`, `429`, or `500..=599`.
+   * @since 0.0.0-alpha.5
+   */
+  export function retryStatus(status: number): boolean;
+
+  /**
+   * Parse an HTTP `Retry-After` header value (`delta-seconds` or IMF-fixdate /
+   * RFC 850 / `asctime` HTTP-date) into milliseconds clamped to `0..=maxMs`.
+   *
+   * Returns `null` when `headerValue` is `null`, `undefined`, empty,
+   * malformed, or in the past relative to `nowMs`.
+   *
+   * @param headerValue Raw `Retry-After` header string, `null`, or `undefined`.
+   * @param options Optional `{ nowMs, maxMs }` overrides.
+   * @returns Delay in milliseconds (`0..=maxMs`), or `null` if absent, invalid, or expired.
+   * @throws {TypeError} when `headerValue` is not a string, `null`, or `undefined`, or `options` is invalid.
+   * @throws {RangeError} when `nowMs` is non-finite or `maxMs` is negative or `NaN`.
+   * @since 0.0.0-alpha.5
+   */
+  export function retryAfter(
+    headerValue: string | null | undefined,
+    options?: RetryAfterOptions,
+  ): number | null;
+
+  /**
+   * Return whether an HTTP `method` may be safely retried: `GET`, `HEAD`,
+   * `OPTIONS`, and `TRACE` unconditionally; `PUT` and `DELETE` only when
+   * `bodyRewindable` is truthy.
+   *
+   * Input is trimmed and matched case-insensitively.
+   *
+   * @param method HTTP method name (for example `"GET"`, `"POST"`, `"PUT"`).
+   * @param bodyRewindable Whether the request body can be replayed on retry (defaults to `false`).
+   * @returns `true` if the method is safe to retry.
+   * @throws {TypeError} when `method` is not a string.
+   * @since 0.0.0-alpha.5
+   */
+  export function mayRetryMethod(method: string, bodyRewindable?: boolean): boolean;
+}

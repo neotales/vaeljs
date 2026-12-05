@@ -36,11 +36,13 @@ const V8_SPECIFIERS: &[&str] = &[
     "vael:archive",
     "vael:assert",
     "vael:chars",
+    "vael:concurrency",
     "vael:console",
     "vael:cron",
     "vael:crypto",
     "vael:db",
     "vael:db/migrate",
+    "vael:error",
     "vael:exec",
     "vael:fetch",
     "vael:fmt",
@@ -57,6 +59,9 @@ const V8_SPECIFIERS: &[&str] = &[
     "vael:os/dirs",
     "vael:path",
     "vael:redis",
+    "vael:resilience",
+    "vael:resilience/http",
+    "vael:results",
     "vael:slices",
     "vael:ssh",
     "vael:stdio",
@@ -112,8 +117,10 @@ const LITE_SPECIFIERS: &[&str] = &[
     "vael:archive",
     "vael:assert",
     "vael:chars",
+    "vael:concurrency",
     "vael:console",
     "vael:crypto",
+    "vael:error",
     "vael:exec",
     "vael:fetch",
     "vael:fmt",
@@ -127,6 +134,9 @@ const LITE_SPECIFIERS: &[&str] = &[
     "vael:os",
     "vael:os/dirs",
     "vael:path",
+    "vael:resilience",
+    "vael:resilience/http",
+    "vael:results",
     "vael:slices",
     "vael:ssh",
     "vael:strings",
@@ -980,4 +990,34 @@ fn parse_declared_exports_handles_escaped_multibyte_utf8_without_panicking() {
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0].specifier, "vael:utf8");
     assert_eq!(parsed[0].exports, vec!["escaped", "ok"]);
+}
+
+#[test]
+fn wave2_modules_exist_in_both_profiles_and_match_runtime_export_counts() {
+    let expected_counts = [
+        ("vael:error", 15usize),
+        ("vael:results", 23usize),
+        ("vael:concurrency", 19usize),
+        ("vael:resilience", 12usize),
+        ("vael:resilience/http", 3usize),
+    ];
+
+    for (specifier, count) in expected_counts {
+        let v8_dts = module_dts(Profile::V8, specifier).expect("V8 module dts present");
+        let lite_dts = module_dts(Profile::Lite, specifier).expect("Lite module dts present");
+        assert_eq!(
+            v8_dts, lite_dts,
+            "{specifier} should share identical V8/Lite dts"
+        );
+
+        let parsed = parse_declared_exports(v8_dts);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].specifier, specifier);
+        assert!(!parsed[0].has_default);
+        assert_eq!(
+            parsed[0].exports.len(),
+            count,
+            "{specifier} parsed runtime export count mismatch"
+        );
+    }
 }

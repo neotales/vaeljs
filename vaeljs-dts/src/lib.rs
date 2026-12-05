@@ -10,13 +10,13 @@
 //! # Profiles
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
-//!   `console.{log,debug,info,warn,error}`, 36 `vael:*` built-in modules — 33 default
-//!   plus 3 opt-in messaging modules — and 39 `node:*` compatibility modules — 75
+//!   `console.{log,debug,info,warn,error}`, 41 `vael:*` built-in modules — 38 default
+//!   plus 3 opt-in messaging modules — and 39 `node:*` compatibility modules — 80
 //!   modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   27 `vael:*` built-in modules, and 27 `node:*` compatibility modules —
-//!   54 modules total).
+//!   32 `vael:*` built-in modules, and 27 `node:*` compatibility modules —
+//!   59 modules total).
 //!
 //! # Example
 //!
@@ -46,12 +46,12 @@ use std::path::{Component, Path, PathBuf};
 #[non_exhaustive]
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
-    /// methods, 36 `vael:*` built-ins — 33 default + 3 opt-in messaging — and
-    /// 39 `node:*` compatibility modules — 75 modules total).
+    /// methods, 41 `vael:*` built-ins — 38 default + 3 opt-in messaging — and
+    /// 39 `node:*` compatibility modules — 80 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 27 `vael:*` built-ins, and 27
-    /// `node:*` compatibility modules — 54 modules total).
+    /// `console.{log,debug,info,warn,error}`, 32 `vael:*` built-ins, and 27
+    /// `node:*` compatibility modules — 59 modules total).
     Lite,
 }
 
@@ -200,12 +200,14 @@ const VAEL_ARCHIVE_DTS: &str = include_str!("../types/vael/archive.d.ts");
 const VAEL_ARCHIVE_LITE_DTS: &str = include_str!("../types/vael/archive.lite.d.ts");
 const VAEL_ASSERT_DTS: &str = include_str!("../types/vael/assert.d.ts");
 const VAEL_CHARS_DTS: &str = include_str!("../types/vael/chars.d.ts");
+const VAEL_CONCURRENCY_DTS: &str = include_str!("../types/vael/concurrency.d.ts");
 const VAEL_CONSOLE_DTS: &str = include_str!("../types/vael/console.d.ts");
 const VAEL_CRON_DTS: &str = include_str!("../types/vael/cron.d.ts");
 const VAEL_CRYPTO_DTS: &str = include_str!("../types/vael/crypto.d.ts");
 const VAEL_CRYPTO_LITE_DTS: &str = include_str!("../types/vael/crypto-lite.d.ts");
 const VAEL_DB_DTS: &str = include_str!("../types/vael/db.d.ts");
 const VAEL_DB_MIGRATE_DTS: &str = include_str!("../types/vael/db/migrate.d.ts");
+const VAEL_ERROR_DTS: &str = include_str!("../types/vael/error.d.ts");
 const VAEL_EXEC_DTS: &str = include_str!("../types/vael/exec.d.ts");
 const VAEL_EXEC_LITE_DTS: &str = include_str!("../types/vael/exec.lite.d.ts");
 const VAEL_FETCH_DTS: &str = include_str!("../types/vael/fetch.d.ts");
@@ -224,6 +226,9 @@ const VAEL_OS_DTS: &str = include_str!("../types/vael/os.d.ts");
 const VAEL_OS_DIRS_DTS: &str = include_str!("../types/vael/os/dirs.d.ts");
 const VAEL_PATH_DTS: &str = include_str!("../types/vael/path.d.ts");
 const VAEL_REDIS_DTS: &str = include_str!("../types/vael/redis.d.ts");
+const VAEL_RESILIENCE_DTS: &str = include_str!("../types/vael/resilience.d.ts");
+const VAEL_RESILIENCE_HTTP_DTS: &str = include_str!("../types/vael/resilience/http.d.ts");
+const VAEL_RESULTS_DTS: &str = include_str!("../types/vael/results.d.ts");
 const VAEL_SLICES_DTS: &str = include_str!("../types/vael/slices.d.ts");
 const VAEL_SSH_DTS: &str = include_str!("../types/vael/ssh.d.ts");
 const VAEL_SSH_LITE_DTS: &str = include_str!("../types/vael/ssh.lite.d.ts");
@@ -323,6 +328,11 @@ const V8_FILES: &[DtsFile] = &[
         content: VAEL_CHARS_DTS,
     },
     DtsFile {
+        path: "vael/concurrency.d.ts",
+        specifier: Some("vael:concurrency"),
+        content: VAEL_CONCURRENCY_DTS,
+    },
+    DtsFile {
         path: "vael/console.d.ts",
         specifier: Some("vael:console"),
         content: VAEL_CONSOLE_DTS,
@@ -346,6 +356,11 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/db/migrate.d.ts",
         specifier: Some("vael:db/migrate"),
         content: VAEL_DB_MIGRATE_DTS,
+    },
+    DtsFile {
+        path: "vael/error.d.ts",
+        specifier: Some("vael:error"),
+        content: VAEL_ERROR_DTS,
     },
     DtsFile {
         path: "vael/exec.d.ts",
@@ -426,6 +441,21 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/redis.d.ts",
         specifier: Some("vael:redis"),
         content: VAEL_REDIS_DTS,
+    },
+    DtsFile {
+        path: "vael/resilience.d.ts",
+        specifier: Some("vael:resilience"),
+        content: VAEL_RESILIENCE_DTS,
+    },
+    DtsFile {
+        path: "vael/resilience/http.d.ts",
+        specifier: Some("vael:resilience/http"),
+        content: VAEL_RESILIENCE_HTTP_DTS,
+    },
+    DtsFile {
+        path: "vael/results.d.ts",
+        specifier: Some("vael:results"),
+        content: VAEL_RESULTS_DTS,
     },
     DtsFile {
         path: "vael/slices.d.ts",
@@ -701,6 +731,11 @@ const LITE_FILES: &[DtsFile] = &[
         content: VAEL_CHARS_DTS,
     },
     DtsFile {
+        path: "vael/concurrency.d.ts",
+        specifier: Some("vael:concurrency"),
+        content: VAEL_CONCURRENCY_DTS,
+    },
+    DtsFile {
         path: "vael/console.d.ts",
         specifier: Some("vael:console"),
         content: VAEL_CONSOLE_DTS,
@@ -709,6 +744,11 @@ const LITE_FILES: &[DtsFile] = &[
         path: "vael/crypto.d.ts",
         specifier: Some("vael:crypto"),
         content: VAEL_CRYPTO_LITE_DTS,
+    },
+    DtsFile {
+        path: "vael/error.d.ts",
+        specifier: Some("vael:error"),
+        content: VAEL_ERROR_DTS,
     },
     DtsFile {
         path: "vael/exec.d.ts",
@@ -774,6 +814,21 @@ const LITE_FILES: &[DtsFile] = &[
         path: "vael/path.d.ts",
         specifier: Some("vael:path"),
         content: VAEL_PATH_DTS,
+    },
+    DtsFile {
+        path: "vael/resilience.d.ts",
+        specifier: Some("vael:resilience"),
+        content: VAEL_RESILIENCE_DTS,
+    },
+    DtsFile {
+        path: "vael/resilience/http.d.ts",
+        specifier: Some("vael:resilience/http"),
+        content: VAEL_RESILIENCE_HTTP_DTS,
+    },
+    DtsFile {
+        path: "vael/results.d.ts",
+        specifier: Some("vael:results"),
+        content: VAEL_RESULTS_DTS,
     },
     DtsFile {
         path: "vael/slices.d.ts",
@@ -1150,6 +1205,32 @@ const CHARS_EXPORTS: ModuleExports = ModuleExports {
     has_default: false,
 };
 
+const CONCURRENCY_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:concurrency",
+    exports: &[
+        "CancellationSignal",
+        "CancellationSource",
+        "ConcurrencyError",
+        "Deferred",
+        "Latch",
+        "Mutex",
+        "Queue",
+        "Scope",
+        "Semaphore",
+        "all",
+        "allSettled",
+        "hasTimers",
+        "linkSignals",
+        "map",
+        "race",
+        "raceOk",
+        "scoped",
+        "sleep",
+        "timeout",
+    ],
+    has_default: false,
+};
+
 const CONSOLE_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:console",
     exports: &["log", "debug", "info", "warn", "error"],
@@ -1249,6 +1330,28 @@ const DB_MIGRATE_EXPORTS: ModuleExports = ModuleExports {
         "status",
         "up",
         "verify",
+    ],
+    has_default: false,
+};
+
+const ERROR_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:error",
+    exports: &[
+        "CancelledError",
+        "Panic",
+        "TaggedError",
+        "TimeoutError",
+        "UnhandledError",
+        "VaelError",
+        "causeChain",
+        "findCause",
+        "formatError",
+        "hasCode",
+        "isPanic",
+        "isTaggedError",
+        "matchError",
+        "matchErrorPartial",
+        "panic",
     ],
     has_default: false,
 };
@@ -1509,6 +1612,61 @@ const PATH_EXPORTS: ModuleExports = ModuleExports {
 const REDIS_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:redis",
     exports: &["RedisError", "connect"],
+    has_default: false,
+};
+
+const RESILIENCE_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:resilience",
+    exports: &[
+        "Bulkhead",
+        "CircuitBreaker",
+        "Delay",
+        "ManualClock",
+        "Pipeline",
+        "Policy",
+        "RateLimiter",
+        "ResilienceError",
+        "SystemClock",
+        "outcomeToResult",
+        "retry",
+        "retrySync",
+    ],
+    has_default: false,
+};
+
+const RESILIENCE_HTTP_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:resilience/http",
+    exports: &["mayRetryMethod", "retryAfter", "retryStatus"],
+    has_default: false,
+};
+
+const RESULTS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:results",
+    exports: &[
+        "Fail",
+        "Ok",
+        "Result",
+        "ResultError",
+        "all",
+        "allSettled",
+        "allSettledSync",
+        "allSync",
+        "fail",
+        "failFrom",
+        "fromNullable",
+        "fromPredicate",
+        "gen",
+        "isFail",
+        "isOk",
+        "isResult",
+        "match",
+        "ok",
+        "partition",
+        "partitionSync",
+        "step",
+        "tryCatch",
+        "tryCatchSync",
+    ],
     has_default: false,
 };
 
@@ -2503,11 +2661,13 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     ARCHIVE_EXPORTS,
     ASSERT_EXPORTS,
     CHARS_EXPORTS,
+    CONCURRENCY_EXPORTS,
     CONSOLE_EXPORTS,
     CRON_EXPORTS,
     CRYPTO_EXPORTS,
     DB_EXPORTS,
     DB_MIGRATE_EXPORTS,
+    ERROR_EXPORTS,
     EXEC_EXPORTS,
     FETCH_EXPORTS,
     FMT_EXPORTS,
@@ -2524,6 +2684,9 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     OS_DIRS_EXPORTS,
     PATH_EXPORTS,
     REDIS_EXPORTS,
+    RESILIENCE_EXPORTS,
+    RESILIENCE_HTTP_EXPORTS,
+    RESULTS_EXPORTS,
     SLICES_EXPORTS,
     SSH_EXPORTS,
     STDIO_EXPORTS,
@@ -2579,8 +2742,10 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     ARCHIVE_LITE_EXPORTS,
     ASSERT_EXPORTS,
     CHARS_EXPORTS,
+    CONCURRENCY_EXPORTS,
     CONSOLE_EXPORTS,
     CRYPTO_LITE_EXPORTS,
+    ERROR_EXPORTS,
     EXEC_LITE_EXPORTS,
     FETCH_LITE_EXPORTS,
     FMT_EXPORTS,
@@ -2594,6 +2759,9 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     OS_EXPORTS,
     OS_DIRS_EXPORTS,
     PATH_EXPORTS,
+    RESILIENCE_EXPORTS,
+    RESILIENCE_HTTP_EXPORTS,
+    RESULTS_EXPORTS,
     SLICES_EXPORTS,
     SSH_LITE_EXPORTS,
     STRINGS_EXPORTS,

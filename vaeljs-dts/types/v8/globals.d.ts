@@ -94,6 +94,8 @@ interface VaelBuiltInModuleMap {
   "vael:assert": typeof import("vael:assert")["default"];
   /** Built-in `vael:chars` module object. @since 0.0.0-alpha.0 */
   "vael:chars": typeof import("vael:chars");
+  /** Built-in `vael:concurrency` module object. @since 0.0.0-alpha.5 */
+  "vael:concurrency": typeof import("vael:concurrency");
   /** Built-in `vael:console` live console object. @since 0.0.0-alpha.0 */
   "vael:console": typeof import("vael:console")["default"];
   /** Built-in `vael:cron` module object. @since 0.0.0-alpha.0 */
@@ -104,6 +106,8 @@ interface VaelBuiltInModuleMap {
   "vael:db": typeof import("vael:db");
   /** Built-in `vael:db/migrate` module object. @since 0.0.0-alpha.2 */
   "vael:db/migrate": typeof import("vael:db/migrate");
+  /** Built-in `vael:error` module object. @since 0.0.0-alpha.5 */
+  "vael:error": typeof import("vael:error");
   /** Built-in `vael:exec` module object. @since 0.0.0-alpha.2 */
   "vael:exec": typeof import("vael:exec");
   /** Built-in `vael:fetch` module object. @since 0.0.0-alpha.2 */
@@ -136,6 +140,12 @@ interface VaelBuiltInModuleMap {
   "vael:path": typeof import("vael:path");
   /** Opt-in built-in `vael:redis` module object (requires Cargo feature `vael-redis`). @since 0.0.0-alpha.2 */
   "vael:redis": typeof import("vael:redis");
+  /** Built-in `vael:resilience` module object. @since 0.0.0-alpha.5 */
+  "vael:resilience": typeof import("vael:resilience");
+  /** Built-in `vael:resilience/http` module object. @since 0.0.0-alpha.5 */
+  "vael:resilience/http": typeof import("vael:resilience/http");
+  /** Built-in `vael:results` module object. @since 0.0.0-alpha.5 */
+  "vael:results": typeof import("vael:results");
   /** Built-in `vael:slices` module object. @since 0.0.0-alpha.0 */
   "vael:slices": typeof import("vael:slices");
   /** Built-in `vael:ssh` module object. @since 0.0.0-alpha.0 */

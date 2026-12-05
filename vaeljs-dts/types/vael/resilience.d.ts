@@ -1,0 +1,1217 @@
+/**
+ * Composable fault-tolerance primitives (`Policy`, `Pipeline`), retry loops
+ * (`retry`, `retrySync`, `Delay`), circuit breakers (`CircuitBreaker`),
+ * bulkheads (`Bulkhead`), rate limiters (`RateLimiter`), and deterministic
+ * clocks (`SystemClock`, `ManualClock`).
+ *
+ * Available in both `vjs` (`vaeljs`) and `vjs-lite` (`vaeljs-lite`) runtimes.
+ * Policy state is isolate-local (never shared across isolates). Operations in
+ * `Pipeline.execute()` / `Pipeline.executeSync()` and `retry()` / `retrySync()`
+ * return `Result` values rather than throwing expected failures.
+ *
+ * @example
+ * ```ts
+ * import { ok, fail } from "vael:results";
+ * import {
+ *   CircuitBreaker,
+ *   Delay,
+ *   Pipeline,
+ *   Policy,
+ *   outcomeToResult,
+ * } from "vael:resilience";
+ *
+ * const breaker = new CircuitBreaker({ threshold: 3, breakForMs: 5000 });
+ * const pipeline = new Pipeline([
+ *   Policy.timeout(1000),
+ *   Policy.retry({ maxAttempts: 3, delay: Delay.exponential({ baseMs: 25, maxMs: 250 }) }),
+ *   Policy.breaker(breaker),
+ * ]);
+ *
+ * const outcome = await pipeline.execute(async (signal) => {
+ *   if (signal.aborted) return fail("aborted");
+ *   return ok("ready");
+ * }, { idempotent: true });
+ *
+ * const res = outcomeToResult(outcome);
+ * console.log(res.valueOr("unavailable"));
+ * ```
+ *
+ * @since 0.0.0-alpha.5
+ */
+declare module "vael:resilience" {
+  /**
+   * Machine-readable error codes raised on `ResilienceError.code`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export type ResilienceErrorCode =
+    | "VAEL_RESILIENCE_INVALID_POLICY"
+    | "VAEL_RESILIENCE_REJECTED";
+
+  /**
+   * Lifecycle and rejection reason tags reported on `Outcome` (`kind: "rejected"`),
+   * `ResilienceError.reason`, and `ResilienceEvent.reason`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export type ResilienceReason =
+    | "completed"
+    | "handled_failure"
+    | "unhandled_failure"
+    | "caller_cancelled"
+    | "deadline"
+    | "breaker_open"
+    | "breaker_closed"
+    | "breaker_half_open"
+    | "bulkhead_full"
+    | "rate_limited"
+    | "not_idempotent"
+    | "async_only"
+    | "retry"
+    | "hedge"
+    | "fallback";
+
+  /**
+   * Classification assigned to a failure, timeout, or rejection by `classify`.
+   *
+   * `"handled"` failures trigger retries, fallback, and circuit-breaker
+   * failure counting; `"unhandled"` failures bypass those policies.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export type FailureClass = "handled" | "unhandled";
+
+  /**
+   * Current state of a `CircuitBreaker`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export type BreakerState = "closed" | "open" | "half_open";
+
+  /**
+   * Options accepted by `new ResilienceError(code, message, options)`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface ResilienceErrorOptions {
+    /**
+     * Optional rejection reason associated with `VAEL_RESILIENCE_REJECTED`.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly reason?: ResilienceReason;
+
+    /**
+     * Underlying error or thrown value stored on `error.cause`.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly cause?: unknown;
+  }
+
+  /**
+   * Error raised by `vael:resilience` for invalid policy configuration or
+   * rejected execution outcomes (`breaker_open`, `bulkhead_full`, etc.).
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export class ResilienceError extends Error {
+    /**
+     * Construct a `ResilienceError` with `code`, optional `message`, and
+     * optional metadata.
+     *
+     * @param code Machine-readable error code.
+     * @param message Human-readable error message (defaults to `code`).
+     * @param options Optional `cause` and `reason`.
+     * @throws {TypeError} when `code` is not a non-empty string or `options` is invalid.
+     * @since 0.0.0-alpha.5
+     */
+    constructor(
+      code: ResilienceErrorCode,
+      message?: string,
+      options?: ResilienceErrorOptions,
+    );
+
+    /**
+     * Error class name (`"ResilienceError"`).
+     *
+     * @since 0.0.0-alpha.5
+     */
+    override readonly name: "ResilienceError";
+
+    /**
+     * Machine-readable error code.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly code: ResilienceErrorCode;
+
+    /**
+     * Rejection reason attached when `code === "VAEL_RESILIENCE_REJECTED"`.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly reason?: ResilienceReason;
+  }
+
+  /**
+   * Injectable monotonic clock contract used by `CircuitBreaker`,
+   * `RateLimiter`, `Pipeline`, and `retry`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface Clock {
+    /**
+     * Return the current clock timestamp in milliseconds.
+     *
+     * @returns Non-negative timestamp in milliseconds.
+     * @since 0.0.0-alpha.5
+     */
+    nowMs(): number;
+  }
+
+  /**
+   * Monotonic-clamped system clock backed by the host monotonic timer (or
+   * `Date.now()`).
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export const SystemClock: Clock;
+
+  /**
+   * Deterministic injectable clock whose time advances only via `advance()` or
+   * `set()`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export class ManualClock implements Clock {
+    /**
+     * Construct a `ManualClock` starting at `initialMs` (defaults to `0`).
+     *
+     * @param initialMs Initial finite non-negative timestamp in milliseconds.
+     * @throws {RangeError} when `initialMs` is negative or non-finite.
+     * @since 0.0.0-alpha.5
+     */
+    constructor(initialMs?: number);
+
+    /**
+     * Return the current manual clock timestamp in milliseconds.
+     *
+     * @returns Current timestamp in milliseconds.
+     * @since 0.0.0-alpha.5
+     */
+    nowMs(): number;
+
+    /**
+     * Advance the clock forward by `ms` milliseconds.
+     *
+     * @param ms Non-negative finite duration to add.
+     * @throws {RangeError} when `ms` is negative or non-finite.
+     * @since 0.0.0-alpha.5
+     */
+    advance(ms: number): void;
+
+    /**
+     * Set the clock timestamp to an absolute value `ms`.
+     *
+     * @param ms Non-negative finite timestamp in milliseconds.
+     * @throws {RangeError} when `ms` is negative or non-finite.
+     * @since 0.0.0-alpha.5
+     */
+    set(ms: number): void;
+  }
+
+  /**
+   * Exponential backoff options accepted by `Delay.exponential`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface ExponentialDelayOptions {
+    /** Initial delay in milliseconds (finite `>= 0`). @since 0.0.0-alpha.5 */
+    readonly baseMs: number;
+    /** Maximum delay cap in milliseconds (finite `>= 0`). @since 0.0.0-alpha.5 */
+    readonly maxMs: number;
+  }
+
+  /**
+   * Jittered exponential backoff options accepted by `Delay.jitteredExponential`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface JitteredExponentialDelayOptions extends ExponentialDelayOptions {
+    /**
+     * Optional deterministic RNG returning values in `[0, 1]` (defaults to `Math.random`).
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly random?: () => number;
+  }
+
+  /**
+   * Immutable retry backoff strategy descriptor produced by `Delay`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export type DelayConfig =
+    | { readonly kind: "fixed"; readonly ms: number }
+    | { readonly kind: "exponential"; readonly baseMs: number; readonly maxMs: number }
+    | {
+        readonly kind: "jittered_exponential";
+        readonly baseMs: number;
+        readonly maxMs: number;
+        readonly random?: () => number;
+      };
+
+  /**
+   * Retry backoff delay builders.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export const Delay: {
+    /**
+     * Constant delay of `ms` milliseconds between retry attempts.
+     *
+     * @param ms Finite non-negative delay in milliseconds.
+     * @returns Frozen `DelayConfig`.
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `ms` is invalid.
+     * @since 0.0.0-alpha.5
+     */
+    fixed(ms: number): DelayConfig;
+
+    /**
+     * Deterministic doubling backoff starting at `baseMs` and capped at `maxMs`.
+     *
+     * @param options `{ baseMs, maxMs }` configuration.
+     * @returns Frozen `DelayConfig`.
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when options are invalid.
+     * @since 0.0.0-alpha.5
+     */
+    exponential(options: ExponentialDelayOptions): DelayConfig;
+
+    /**
+     * Decorrelated jittered exponential backoff bounded by `[baseMs, maxMs]`.
+     *
+     * @param options `{ baseMs, maxMs, random? }` configuration.
+     * @returns Frozen `DelayConfig`.
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when options are invalid.
+     * @since 0.0.0-alpha.5
+     */
+    jitteredExponential(options: JitteredExponentialDelayOptions): DelayConfig;
+  };
+
+  /**
+   * Input passed to a custom `classify(item)` predicate.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export type ClassifiedItem<E> =
+    | { readonly kind: "failure"; readonly error: E }
+    | { readonly kind: "timeout"; readonly timeoutMs: number }
+    | { readonly kind: "rejected"; readonly reason: ResilienceReason };
+
+  /**
+   * Predicate classifying a failure, timeout, or rejection as `"handled"` or
+   * `"unhandled"`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export type Classifier<E> = (item: ClassifiedItem<E>) => FailureClass;
+
+  /**
+   * Structured outcome returned by `Pipeline.execute` / `Pipeline.executeSync`,
+   * `CircuitBreaker.execute` / `executeSync`, and `Bulkhead.execute` /
+   * `executeSync`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export type Outcome<T, E> =
+    | { readonly kind: "success"; readonly value: T; readonly attempt: number }
+    | {
+        readonly kind: "failure";
+        readonly error: E;
+        readonly class: FailureClass;
+        readonly attempt: number;
+      }
+    | { readonly kind: "cancelled"; readonly reason?: unknown; readonly attempt: number }
+    | { readonly kind: "timed_out"; readonly timeoutMs: number; readonly attempt: number }
+    | {
+        readonly kind: "rejected";
+        readonly reason: ResilienceReason;
+        readonly attempt: number;
+      };
+
+  /**
+   * Observability event emitted to `options.onEvent` during `Pipeline`,
+   * `CircuitBreaker`, or `Bulkhead` execution.
+   *
+   * Observer callbacks are wrapped in `try/catch`; observer throws never alter
+   * resilience outcomes.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface ResilienceEvent {
+    /** Outcome kind associated with the event. @since 0.0.0-alpha.5 */
+    readonly kind: Outcome<unknown, unknown>["kind"];
+    /** Attempt counter when the event occurred. @since 0.0.0-alpha.5 */
+    readonly attempt: number;
+    /** Specific lifecycle reason or transition tag. @since 0.0.0-alpha.5 */
+    readonly reason: ResilienceReason;
+  }
+
+  /**
+   * Convert an `Outcome<T, E>` into a `Result` (`Ok<T>` for `"success"`,
+   * `Fail<never, E>` for `"failure"`, `Fail<never, TimeoutError>` for `"timed_out"`,
+   * `Fail<never, CancelledError | Error>` for `"cancelled"`, or
+   * `Fail<never, ResilienceError>` with `VAEL_RESILIENCE_REJECTED` for `"rejected"`).
+   *
+   * @param outcome Outcome returned by a `Pipeline`, `CircuitBreaker`, or `Bulkhead`.
+   * @returns Corresponding `Result` value.
+   * @throws {TypeError} when `outcome` is not a valid `Outcome` object.
+   * @since 0.0.0-alpha.5
+   */
+  export function outcomeToResult<T, E>(
+    outcome: Outcome<T, E>,
+  ): import("vael:results").Result<
+    T,
+    E | import("vael:error").TimeoutError | import("vael:error").CancelledError | ResilienceError
+  >;
+
+  /**
+   * Options accepted by `CircuitBreaker.execute` / `executeSync` and
+   * `Bulkhead.execute` / `executeSync`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface GuardExecOptions<E> {
+    /**
+     * Caller cancellation signal propagated into the guarded operation.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly signal?: import("vael:concurrency").AbortSignalLike;
+
+    /**
+     * Optional classifier marking failures, timeouts, or rejections as
+     * `"handled"` or `"unhandled"`.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly classify?: Classifier<E>;
+
+    /**
+     * Optional event observer invoked on state transitions and final outcomes.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly onEvent?: (event: ResilienceEvent) => void;
+  }
+
+  /**
+   * Configuration for a consecutive-failure `CircuitBreaker`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface ConsecutiveCircuitBreakerOptions {
+    /** Failure counting mode (`"consecutive"`, the default). @since 0.0.0-alpha.5 */
+    readonly mode?: "consecutive";
+    /** Consecutive handled failures required to open the circuit (`>= 1`). @since 0.0.0-alpha.5 */
+    readonly threshold: number;
+    /** Open duration in milliseconds before admitting a `half_open` probe (`>= 0`). @since 0.0.0-alpha.5 */
+    readonly breakForMs: number;
+    /** Optional clock (defaults to `SystemClock`). @since 0.0.0-alpha.5 */
+    readonly clock?: Clock;
+  }
+
+  /**
+   * Configuration for a sliding-count failure-rate `CircuitBreaker`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface RateCircuitBreakerOptions {
+    /** Failure counting mode (`"rate"`). @since 0.0.0-alpha.5 */
+    readonly mode: "rate";
+    /** Failure ratio in `(0, 1]` required to trip the breaker once `minimumCalls` is reached. @since 0.0.0-alpha.5 */
+    readonly failureRateThreshold: number;
+    /** Minimum recorded calls before evaluating `failureRateThreshold` (`>= 1`). @since 0.0.0-alpha.5 */
+    readonly minimumCalls: number;
+    /** Ring-buffer sample count (`>= minimumCalls`). @since 0.0.0-alpha.5 */
+    readonly windowSize: number;
+    /** Open duration in milliseconds before admitting a `half_open` probe (`>= 0`). @since 0.0.0-alpha.5 */
+    readonly breakForMs: number;
+    /** Optional clock (defaults to `SystemClock`). @since 0.0.0-alpha.5 */
+    readonly clock?: Clock;
+  }
+
+  /**
+   * Options accepted by `new CircuitBreaker(options)`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export type CircuitBreakerOptions =
+    | ConsecutiveCircuitBreakerOptions
+    | RateCircuitBreakerOptions;
+
+  /**
+   * Isolate-local circuit breaker supporting `"consecutive"` (default) and
+   * `"rate"` failure modes, single `half_open` probe admission, `isolate()`,
+   * `reset()`, and direct `execute` / `executeSync`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export class CircuitBreaker {
+    /**
+     * Construct a `CircuitBreaker` in `"closed"` state.
+     *
+     * @param options Consecutive or rate-based breaker configuration.
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when options are invalid.
+     * @since 0.0.0-alpha.5
+     */
+    constructor(options: CircuitBreakerOptions);
+
+    /** Current circuit state (`"closed"`, `"open"`, or `"half_open"`). @since 0.0.0-alpha.5 */
+    readonly state: BreakerState;
+
+    /**
+     * Force the circuit breaker back to `"closed"`, clearing failure counters
+     * and manual isolation.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    reset(): void;
+
+    /**
+     * Manually isolate the breaker in `"open"` state (rejecting all calls
+     * until `reset()` is called).
+     *
+     * @since 0.0.0-alpha.5
+     */
+    isolate(): void;
+
+    /**
+     * Execute an async or sync `Result`-returning operation through this breaker.
+     *
+     * @param operation Function receiving the attempt `CancellationSignal` and returning a `Result`.
+     * @param options Optional guard execution options (`signal`, `classify`, `onEvent`).
+     * @returns Promise resolving to the execution `Outcome<T, E>`.
+     * @throws {TypeError} when `operation` is not a function or does not return a `Result`.
+     * @since 0.0.0-alpha.5
+     */
+    execute<T, E>(
+      operation: (
+        signal: import("vael:concurrency").CancellationSignal,
+      ) => PromiseLike<import("vael:results").Result<T, E>> | import("vael:results").Result<T, E>,
+      options?: GuardExecOptions<NoInfer<E>>,
+    ): Promise<Outcome<T, E>>;
+
+    /**
+     * Synchronously execute a `Result`-returning operation through this breaker.
+     *
+     * @param operation Synchronous function returning a `Result`.
+     * @param options Optional guard execution options (`signal`, `classify`, `onEvent`).
+     * @returns Synchronous execution `Outcome<T, E>`.
+     * @throws {TypeError} when `operation` is not a function or does not return a `Result`.
+     * @since 0.0.0-alpha.5
+     */
+    executeSync<T, E>(
+      operation: (
+        signal: import("vael:concurrency").CancellationSignal,
+      ) => import("vael:results").Result<T, E>,
+      options?: GuardExecOptions<NoInfer<E>>,
+    ): Outcome<T, E>;
+  }
+
+  /**
+   * Options accepted by `new Bulkhead(options)`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface BulkheadOptions {
+    /** Maximum concurrent executions admitted (`>= 1`). @since 0.0.0-alpha.5 */
+    readonly maxInFlight: number;
+    /** Maximum queued waiters when `maxInFlight` is saturated (`>= 0`, defaults to `0`). @since 0.0.0-alpha.5 */
+    readonly maxQueue?: number;
+  }
+
+  /**
+   * Concurrency bulkhead with `maxInFlight` slots, optional bounded FIFO
+   * `maxQueue`, `tryAcquire()`, cancellable `acquire()`, and `execute`/`executeSync`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export class Bulkhead {
+    /**
+     * Construct a `Bulkhead` with `maxInFlight` and optional `maxQueue`.
+     *
+     * @param options Bulkhead capacity configuration.
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when options are invalid.
+     * @since 0.0.0-alpha.5
+     */
+    constructor(options: BulkheadOptions);
+
+    /** Configured maximum concurrent slots. @since 0.0.0-alpha.5 */
+    readonly maxInFlight: number;
+
+    /** Configured maximum waiting queue length. @since 0.0.0-alpha.5 */
+    readonly maxQueue: number;
+
+    /** Current number of active in-flight slots. @since 0.0.0-alpha.5 */
+    readonly inFlight: number;
+
+    /** Current number of queued waiters. @since 0.0.0-alpha.5 */
+    readonly queued: number;
+
+    /**
+     * Attempt to acquire an execution slot immediately without queueing.
+     *
+     * @returns Disposable `Permit` on success, or `null` if `inFlight >= maxInFlight`.
+     * @since 0.0.0-alpha.5
+     */
+    tryAcquire(): import("vael:concurrency").Permit | null;
+
+    /**
+     * Asynchronously acquire an execution slot, queueing up to `maxQueue`
+     * waiters in FIFO order.
+     *
+     * @param options Optional `{ signal }` to cancel waiting.
+     * @returns Promise resolving to a disposable `Permit`.
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_REJECTED`, `reason: "bulkhead_full"`) when queue capacity is full.
+     * @since 0.0.0-alpha.5
+     */
+    acquire(options?: {
+      readonly signal?: import("vael:concurrency").AbortSignalLike;
+    }): Promise<import("vael:concurrency").Permit>;
+
+    /**
+     * Execute an async or sync `Result`-returning operation guarded by this bulkhead.
+     *
+     * @param operation Function receiving the attempt `CancellationSignal` and returning a `Result`.
+     * @param options Optional guard execution options (`signal`, `classify`, `onEvent`).
+     * @returns Promise resolving to the execution `Outcome<T, E>`.
+     * @since 0.0.0-alpha.5
+     */
+    execute<T, E>(
+      operation: (
+        signal: import("vael:concurrency").CancellationSignal,
+      ) => PromiseLike<import("vael:results").Result<T, E>> | import("vael:results").Result<T, E>,
+      options?: GuardExecOptions<NoInfer<E>>,
+    ): Promise<Outcome<T, E>>;
+
+    /**
+     * Synchronously execute a `Result`-returning operation guarded by this bulkhead
+     * using non-blocking `tryAcquire()`.
+     *
+     * @param operation Synchronous function returning a `Result`.
+     * @param options Optional guard execution options (`signal`, `classify`, `onEvent`).
+     * @returns Execution `Outcome<T, E>` (`kind: "rejected", reason: "bulkhead_full"` if saturated).
+     * @since 0.0.0-alpha.5
+     */
+    executeSync<T, E>(
+      operation: (
+        signal: import("vael:concurrency").CancellationSignal,
+      ) => import("vael:results").Result<T, E>,
+      options?: GuardExecOptions<NoInfer<E>>,
+    ): Outcome<T, E>;
+  }
+
+  /**
+   * Token-bucket options for `RateLimiter.tokenBucket` (and `new RateLimiter`).
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface TokenBucketRateLimiterOptions {
+    /** Maximum token burst capacity (`>= 1`). @since 0.0.0-alpha.5 */
+    readonly capacity: number;
+    /** Tokens added per `intervalMs` (`>= 0`). @since 0.0.0-alpha.5 */
+    readonly refill: number;
+    /** Refill interval in milliseconds (`> 0`). @since 0.0.0-alpha.5 */
+    readonly intervalMs: number;
+    /** Optional clock (defaults to `SystemClock`). @since 0.0.0-alpha.5 */
+    readonly clock?: Clock;
+  }
+
+  /**
+   * Options for `RateLimiter.fixedWindow` (and `new RateLimiter`).
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface FixedWindowRateLimiterOptions {
+    /** Maximum admitted cost per interval (`>= 1`). @since 0.0.0-alpha.5 */
+    readonly limit: number;
+    /** Interval duration in milliseconds (`> 0`). @since 0.0.0-alpha.5 */
+    readonly windowMs: number;
+    /** Optional clock (defaults to `SystemClock`). @since 0.0.0-alpha.5 */
+    readonly clock?: Clock;
+  }
+
+  /**
+   * Discriminated options accepted by `new RateLimiter(options)`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export type RateLimiterOptions =
+    | ({ readonly algorithm: "token_bucket" } & TokenBucketRateLimiterOptions)
+    | ({ readonly algorithm: "fixed_window" } & FixedWindowRateLimiterOptions);
+
+  /**
+   * Asynchronous sleep hook signature accepted by `RateLimiter.acquire`,
+   * `RetryConfig`, `retry`, and `Pipeline.execute`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export type AsyncSleeper = (
+    ms: number,
+    signal: import("vael:concurrency").AbortSignalLike,
+  ) => PromiseLike<void> | void;
+
+  /**
+   * Synchronous sleep hook signature accepted by `retrySync` and
+   * `Pipeline.executeSync`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export type SyncSleeper = (ms: number) => void;
+
+  /**
+   * Options accepted by `RateLimiter.acquire(options)`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface RateLimiterAcquireOptions {
+    /** Token cost to consume (integer `1..=capacity|limit`, defaults to `1`). @since 0.0.0-alpha.5 */
+    readonly cost?: number;
+    /** Optional cancellation signal to abort waiting. @since 0.0.0-alpha.5 */
+    readonly signal?: import("vael:concurrency").AbortSignalLike;
+    /** Optional custom async sleep hook (useful with `ManualClock`). @since 0.0.0-alpha.5 */
+    readonly sleeper?: AsyncSleeper;
+  }
+
+  /**
+   * Token-bucket and `fixed_window` rate limiter with injectable `Clock`,
+   * non-blocking `tryAcquire(cost?)`, and waiting `acquire(options?)`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export class RateLimiter {
+    /**
+     * Construct a `RateLimiter` using `"token_bucket"` or `"fixed_window"`.
+     *
+     * @param options Discriminated rate-limiter configuration.
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when options are invalid.
+     * @since 0.0.0-alpha.5
+     */
+    constructor(options: RateLimiterOptions);
+
+    /**
+     * Construct a token-bucket `RateLimiter`.
+     *
+     * @param options `{ capacity, refill, intervalMs, clock? }`.
+     * @returns Configured `RateLimiter`.
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when options are invalid.
+     * @since 0.0.0-alpha.5
+     */
+    static tokenBucket(options: TokenBucketRateLimiterOptions): RateLimiter;
+
+    /**
+     * Construct a `fixed_window` `RateLimiter`.
+     *
+     * @param options `{ limit, windowMs, clock? }`.
+     * @returns Configured `RateLimiter`.
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when options are invalid.
+     * @since 0.0.0-alpha.5
+     */
+    static fixedWindow(options: FixedWindowRateLimiterOptions): RateLimiter;
+
+    /**
+     * Attempt to consume `cost` tokens immediately without waiting.
+     *
+     * @param cost Token cost to consume (defaults to `1`).
+     * @returns `true` if admitted, `false` if rate limited.
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `cost` is invalid.
+     * @since 0.0.0-alpha.5
+     */
+    tryAcquire(cost?: number): boolean;
+
+    /**
+     * Wait until `cost` tokens are available and consume them.
+     *
+     * @param options Optional `{ cost, signal, sleeper }`.
+     * @returns Promise resolving once the cost is admitted.
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `cost` is invalid or `refill === 0` with a deficit.
+     * @throws {TypeError} when `sleeper` or `signal` is invalid.
+     * @since 0.0.0-alpha.5
+     */
+    acquire(options?: RateLimiterAcquireOptions): Promise<void>;
+  }
+
+  /**
+   * Configuration accepted by `Policy.retry(config)` and `retry(op, config)`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface RetryConfig<E = unknown> {
+    /** Total maximum attempts including the initial attempt (`>= 1`). @since 0.0.0-alpha.5 */
+    readonly maxAttempts: number;
+    /** Backoff delay strategy built via `Delay`. @since 0.0.0-alpha.5 */
+    readonly delay: DelayConfig;
+    /** Optional elapsed retry time budget in milliseconds (`>= 0`). @since 0.0.0-alpha.5 */
+    readonly budgetMs?: number;
+    /** Optional predicate deciding whether a failure should be retried. @since 0.0.0-alpha.5 */
+    readonly shouldRetry?: (error: E, attempt: number) => boolean;
+    /** Optional observer called before sleeping between retry attempts. @since 0.0.0-alpha.5 */
+    readonly onRetry?: (attempt: number, delayMs: number) => void;
+    /** Optional clock used for `budgetMs` accounting (defaults to `SystemClock`). @since 0.0.0-alpha.5 */
+    readonly clock?: Clock;
+    /** Optional async sleep hook (useful with `ManualClock`). @since 0.0.0-alpha.5 */
+    readonly sleeper?: AsyncSleeper;
+  }
+
+  /**
+   * Options accepted by `Policy.hedge(options)`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface HedgeOptions {
+    /** Total hedged attempts to launch (`>= 1`). @since 0.0.0-alpha.5 */
+    readonly maxHedges: number;
+    /** Delay in milliseconds before launching each subsequent hedged attempt (`>= 0`). @since 0.0.0-alpha.5 */
+    readonly delayMs: number;
+  }
+
+  /**
+   * Execution mode of a `PolicySpec` or `Pipeline` (`"sync"` or `"async"`).
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export type PolicyMode = "sync" | "async";
+
+  /**
+   * Extract the success value type contributed by a `Policy.fallback` return
+   * value `R` (`T` for `Ok<T, unknown>`, `never` for `Fail`, or `R` directly).
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export type FallbackValue<R> =
+    R extends import("vael:results").Ok<infer T, unknown> ? T :
+    R extends import("vael:results").Fail<unknown, unknown> ? never :
+    R;
+
+  /**
+   * Extract the error type contributed by a `Policy.fallback` return value `R`
+   * (`E` for `Fail<unknown, E>` or `Ok<unknown, E>`, otherwise `never`).
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export type FallbackError<R> =
+    R extends import("vael:results").Fail<unknown, infer E> ? E :
+    R extends import("vael:results").Ok<unknown, infer E> ? E :
+    never;
+
+  const POLICY_SPEC_BRAND: unique symbol;
+
+  /**
+   * Opaque variance-annotated frozen policy descriptor created by `Policy.*`
+   * factories and passed to `new Pipeline(policies)`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface PolicySpec<
+    in InT = unknown,
+    in InE = unknown,
+    out OutT = never,
+    out OutE = never,
+    out Mode extends PolicyMode = "sync",
+  > {
+    /** Policy variant identifier. @since 0.0.0-alpha.5 */
+    readonly kind: "retry" | "timeout" | "breaker" | "bulkhead" | "rate_limit" | "hedge" | "fallback";
+
+    /**
+     * Phantom brand carrying input/output type and mode variance for
+     * `Pipeline` inference.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly [POLICY_SPEC_BRAND]: (t: InT, e: InE) => readonly [OutT, OutE, Mode];
+  }
+
+  /**
+   * Policy factory constructors for `Pipeline`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export const Policy: {
+    /**
+     * Create a retry policy (requires `{ idempotent: true }` on `Pipeline.execute` / `executeSync`).
+     *
+     * @param config Retry attempt limit, delay strategy, and optional budget/hooks.
+     * @returns Frozen `PolicySpec`.
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `config` is invalid.
+     * @since 0.0.0-alpha.5
+     */
+    retry<InE = unknown>(config: RetryConfig<InE>): PolicySpec<unknown, InE, never, never, "sync">;
+
+    /**
+     * Create a timeout policy bounding downstream execution to `timeoutMs` ms.
+     *
+     * @param timeoutMs Finite non-negative timeout duration in milliseconds.
+     * @returns Frozen `PolicySpec`.
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `timeoutMs` is invalid.
+     * @since 0.0.0-alpha.5
+     */
+    timeout(timeoutMs: number): PolicySpec<unknown, unknown, never, never, "sync">;
+
+    /**
+     * Create a circuit-breaker policy wrapping an existing `CircuitBreaker` instance.
+     *
+     * @param breaker Shared isolate-local `CircuitBreaker`.
+     * @returns Frozen `PolicySpec`.
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `breaker` is not a `CircuitBreaker`.
+     * @since 0.0.0-alpha.5
+     */
+    breaker(breaker: CircuitBreaker): PolicySpec<unknown, unknown, never, never, "sync">;
+
+    /**
+     * Create a concurrency-limiting bulkhead policy wrapping a `Bulkhead` instance.
+     *
+     * @param bulkhead Shared `Bulkhead` instance.
+     * @returns Frozen `PolicySpec`.
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `bulkhead` is not a `Bulkhead`.
+     * @since 0.0.0-alpha.5
+     */
+    bulkhead(bulkhead: Bulkhead): PolicySpec<unknown, unknown, never, never, "sync">;
+
+    /**
+     * Create a rate-limit policy calling `limiter.tryAcquire(1)`.
+     *
+     * @param limiter Shared `RateLimiter` instance.
+     * @returns Frozen `PolicySpec`.
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `limiter` is not a `RateLimiter`.
+     * @since 0.0.0-alpha.5
+     */
+    rateLimit(limiter: RateLimiter): PolicySpec<unknown, unknown, never, never, "sync">;
+
+    /**
+     * Create a hedging policy (async `Pipeline.execute` only; requires `{ idempotent: true }`).
+     *
+     * @param options `{ maxHedges, delayMs }` configuration.
+     * @returns Frozen async-mode `PolicySpec`.
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when options are invalid.
+     * @since 0.0.0-alpha.5
+     */
+    hedge(options: {
+      readonly maxHedges: number;
+      readonly delayMs: number;
+    }): PolicySpec<unknown, unknown, never, never, "async">;
+
+    /**
+     * Create an async fallback policy invoked when a downstream outcome is a
+     * handled failure, handled timeout, or handled rejection.
+     *
+     * Returning a `Result` preserves `Ok`/`Fail` semantics; returning any other
+     * value produces a `"success"` outcome.
+     *
+     * @param create Async fallback producer receiving the handled `Outcome`.
+     * @returns Frozen async-mode `PolicySpec`.
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `create` is not a function.
+     * @since 0.0.0-alpha.5
+     */
+    fallback<InT = unknown, InE = unknown, R = never>(
+      create: (outcome: Outcome<InT, InE>) => PromiseLike<R>,
+    ): PolicySpec<InT, InE, FallbackValue<R>, FallbackError<R>, "async">;
+
+    /**
+     * Create a synchronous fallback policy invoked when a downstream outcome is
+     * a handled failure, handled timeout, or handled rejection.
+     *
+     * Returning a `Result` preserves `Ok`/`Fail` semantics; returning any other
+     * value produces a `"success"` outcome.
+     *
+     * @param create Synchronous fallback producer receiving the handled `Outcome`.
+     * @returns Frozen sync-mode `PolicySpec`.
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `create` is not a function.
+     * @since 0.0.0-alpha.5
+     */
+    fallback<InT = unknown, InE = unknown, R = never>(
+      create: (outcome: Outcome<InT, InE>) => R extends PromiseLike<unknown> ? never : R,
+    ): PolicySpec<InT, InE, FallbackValue<R>, FallbackError<R>, "sync">;
+  };
+
+  /**
+   * Options accepted by `Pipeline.execute`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface ExecOptions<E> {
+    /**
+     * Explicitly declare that the operation is safe for `retry` and `hedge`
+     * policies (defaults to `false`; omitting yields `rejected: "not_idempotent"`).
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly idempotent?: boolean;
+
+    /**
+     * Caller cancellation signal propagated into the pipeline.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly signal?: import("vael:concurrency").AbortSignalLike;
+
+    /**
+     * Optional clock overriding policy clocks and `SystemClock`.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly clock?: Clock;
+
+    /**
+     * Optional classifier marking failures, timeouts, or rejections as
+     * `"handled"` or `"unhandled"`.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly classify?: Classifier<E>;
+
+    /**
+     * Optional event observer invoked on retries, hedges, fallbacks, breaker
+     * transitions, and final outcomes.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly onEvent?: (event: ResilienceEvent) => void;
+
+    /**
+     * Optional async sleep hook overriding host timers for retry, timeout, and
+     * hedge delays.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly sleeper?: (
+      ms: number,
+      signal: import("vael:concurrency").AbortSignalLike,
+    ) => Promise<void>;
+  }
+
+  /**
+   * Options accepted by `Pipeline.executeSync`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export interface SyncExecOptions<E> {
+    /**
+     * Explicitly declare that the operation is safe for `retry` policies
+     * (defaults to `false`; omitting yields `rejected: "not_idempotent"`).
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly idempotent?: boolean;
+
+    /**
+     * Caller cancellation signal propagated into the pipeline.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly signal?: import("vael:concurrency").AbortSignalLike;
+
+    /**
+     * Optional clock overriding policy clocks and `SystemClock`.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly clock?: Clock;
+
+    /**
+     * Optional classifier marking failures, timeouts, or rejections as
+     * `"handled"` or `"unhandled"`.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly classify?: Classifier<E>;
+
+    /**
+     * Optional event observer invoked on retries, fallbacks, breaker
+     * transitions, and final outcomes.
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly onEvent?: (event: ResilienceEvent) => void;
+
+    /**
+     * Optional synchronous sleep hook (required if `executeSync` retries with
+     * `delayMs > 0`).
+     *
+     * @since 0.0.0-alpha.5
+     */
+    readonly sleeper?: (ms: number) => void;
+  }
+
+  type PolicyOutT<P> = P extends PolicySpec<any, any, infer OutT, any, any> ? OutT : never;
+  type PolicyOutE<P> = P extends PolicySpec<any, any, any, infer OutE, any> ? OutE : never;
+  type PolicyModeOf<P> = P extends PolicySpec<any, any, any, any, infer Mode> ? Mode : "sync";
+
+  /**
+   * Intersection of input value constraints required across all `Policies` in
+   * a `Pipeline`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export type PipelineInT<Policies extends readonly PolicySpec<any, any, any, any, any>[]> =
+    [Policies[number]] extends [never]
+      ? unknown
+      : {
+          [K in keyof Policies]: (
+            t: Policies[K] extends PolicySpec<infer InT, any, any, any, any> ? InT : unknown,
+          ) => void;
+        }[number] extends (t: infer AllInT) => void
+          ? AllInT
+          : unknown;
+
+  /**
+   * Intersection of input error constraints required across all `Policies` in
+   * a `Pipeline`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export type PipelineInE<Policies extends readonly PolicySpec<any, any, any, any, any>[]> =
+    [Policies[number]] extends [never]
+      ? unknown
+      : {
+          [K in keyof Policies]: (
+            e: Policies[K] extends PolicySpec<any, infer InE, any, any, any> ? InE : unknown,
+          ) => void;
+        }[number] extends (e: infer AllInE) => void
+          ? AllInE
+          : unknown;
+
+  /**
+   * Union of additional success value types contributed by policies (such as
+   * `Policy.fallback`) in a `Pipeline`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export type PipelineOutT<Policies extends readonly PolicySpec<any, any, any, any, any>[]> =
+    PolicyOutT<Policies[number]>;
+
+  /**
+   * Union of additional error types contributed by policies (such as
+   * `Policy.fallback`) in a `Pipeline`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export type PipelineOutE<Policies extends readonly PolicySpec<any, any, any, any, any>[]> =
+    PolicyOutE<Policies[number]>;
+
+  /**
+   * Effective execution mode (`"sync"` or `"async"`) derived from `Policies`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export type PipelineMode<Policies extends readonly PolicySpec<any, any, any, any, any>[]> =
+    [Policies[number]] extends [never] ? "sync" : PolicyModeOf<Policies[number]>;
+
+  /**
+   * Ordered policy composition pipeline (outermost policy at index `0`),
+   * supporting both async `execute()` and synchronous `executeSync()`.
+   *
+   * @since 0.0.0-alpha.5
+   */
+  export class Pipeline<
+    const Policies extends readonly PolicySpec<any, any, any, any, any>[] = readonly [],
+  > {
+    /**
+     * Construct a `Pipeline` from an ordered tuple/array of `Policy.*` specs.
+     *
+     * @param policies Ordered `PolicySpec` list (outermost first).
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `policies` is invalid or contains non-`PolicySpec` items.
+     * @since 0.0.0-alpha.5
+     */
+    constructor(policies: Policies);
+
+    /**
+     * Execute an async or sync `Result`-returning `operation` through the
+     * policy pipeline.
+     *
+     * @param operation Function receiving the attempt `CancellationSignal` and returning a `Result`.
+     * @param options Optional execution configuration.
+     * @returns Promise resolving to the final `Outcome`.
+     * @throws {TypeError} when `operation` is not a function or does not return a `Result`.
+     * @since 0.0.0-alpha.5
+     */
+    execute<OpT extends PipelineInT<Policies>, OpE extends PipelineInE<Policies>>(
+      operation: (
+        signal: import("vael:concurrency").CancellationSignal,
+      ) =>
+        | PromiseLike<import("vael:results").Result<OpT, OpE>>
+        | import("vael:results").Result<OpT, OpE>,
+      options?: ExecOptions<NoInfer<OpE>>,
+    ): Promise<Outcome<OpT | PipelineOutT<Policies>, OpE | PipelineOutE<Policies>>>;
+
+    /**
+     * Synchronously execute a `Result`-returning `operation` through the policy
+     * pipeline.
+     *
+     * Compile-time constrained to synchronous pipelines (`PipelineMode<Policies> extends "sync"`).
+     * Async-only policies (`hedge`, async fallback, or `PromiseLike`-returning
+     * operations) settle as `{ kind: "rejected", reason: "async_only" }`.
+     *
+     * @param operation Synchronous function receiving `CancellationSignal` and returning a `Result`.
+     * @param options Optional synchronous execution configuration.
+     * @returns Final `Outcome`.
+     * @throws {TypeError} when `operation` is not a function or does not return a `Result`.
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when retrying with `delayMs > 0` without a sync `sleeper`.
+     * @since 0.0.0-alpha.5
+     */
+    executeSync<OpT extends PipelineInT<Policies>, OpE extends PipelineInE<Policies>>(
+      this: PipelineMode<Policies> extends "sync" ? this : never,
+      operation: (
+        signal: import("vael:concurrency").CancellationSignal,
+      ) => import("vael:results").Result<OpT, OpE>,
+      options?: SyncExecOptions<NoInfer<OpE>>,
+    ): Outcome<OpT | PipelineOutT<Policies>, OpE | PipelineOutE<Policies>>;
+  }
+
+  /**
+   * Standalone async-first retry runner for `Result`-returning operations.
+   *
+   * Unlike `Pipeline` + `Policy.retry`, does not need an `idempotent` flag.
+   *
+   * @param operation Async or sync function receiving `{ attempt, signal }` and returning a `Result`.
+   * @param options Retry configuration including `maxAttempts` and `delay`.
+   * @returns Promise resolving to the winning `Ok<T>` or final `Fail<never, E>`.
+   * @throws {TypeError} when `operation` is not a function or returns a non-`Result`.
+   * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `options` are invalid.
+   * @since 0.0.0-alpha.5
+   */
+  export function retry<T, E>(
+    operation: (context: {
+      readonly attempt: number;
+      readonly signal: import("vael:concurrency").CancellationSignal;
+    }) => PromiseLike<import("vael:results").Result<T, E>> | import("vael:results").Result<T, E>,
+    options: RetryConfig<E> & {
+      readonly signal?: import("vael:concurrency").AbortSignalLike;
+    },
+  ): Promise<import("vael:results").Result<T, E>>;
+
+  /**
+   * Synchronous counterpart to `retry()` for synchronous `Result`-returning
+   * operations.
+   *
+   * Non-zero retry delays must supply a synchronous `sleeper`.
+   *
+   * @param operation Synchronous function receiving `{ attempt, signal }` and returning a `Result`.
+   * @param options Synchronous retry configuration.
+   * @returns Winning `Ok<T>` or final `Fail<never, E>`.
+   * @throws {TypeError} when `operation` is not a function or returns a non-`Result`.
+   * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when returning a `PromiseLike` or retrying `delayMs > 0` without a sync `sleeper`.
+   * @since 0.0.0-alpha.5
+   */
+  export function retrySync<T, E>(
+    operation: (context: {
+      readonly attempt: number;
+      readonly signal: import("vael:concurrency").CancellationSignal;
+    }) => import("vael:results").Result<T, E>,
+    options: Omit<RetryConfig<E>, "sleeper"> & {
+      readonly signal?: import("vael:concurrency").AbortSignalLike;
+      readonly sleeper?: (ms: number) => void;
+    },
+  ): import("vael:results").Result<T, E>;
+}
