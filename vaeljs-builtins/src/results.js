@@ -1,0 +1,1636 @@
+(function installVaelResults(host) {
+    "use strict";
+
+    const NativeError = Error;
+    const NativeTypeError = TypeError;
+    const NativeRangeError = RangeError;
+    const NativeArray = Array;
+    const NativePromise = Promise;
+    const NativeSymbol = Symbol;
+    const NativeAggregateError =
+        typeof AggregateError === "function" ? AggregateError : null;
+    const defineProperty = Object.defineProperty;
+    const getPrototypeOf = Object.getPrototypeOf;
+    const setPrototypeOf = Object.setPrototypeOf;
+    const objectKeys = Object.keys;
+    const freeze = Object.freeze;
+    const isArray = Array.isArray;
+    const hasOwn =
+        typeof Object.hasOwn === "function"
+            ? Object.hasOwn
+            : Function.prototype.call.bind(Object.prototype.hasOwnProperty);
+    const arrayPush = Function.prototype.call.bind(Array.prototype.push);
+    const makeWeakSet = WeakSet;
+    const weakSetHas = Function.prototype.call.bind(WeakSet.prototype.has);
+    const weakSetAdd = Function.prototype.call.bind(WeakSet.prototype.add);
+    const toNativeString = String;
+    const numberIsInteger = Number.isInteger;
+    const mathMin = Math.min;
+    const promiseResolve = NativePromise.resolve.bind(NativePromise);
+    const promiseReject = NativePromise.reject.bind(NativePromise);
+    const captureStackTrace = NativeError.captureStackTrace;
+    const symbolIterator = NativeSymbol.iterator;
+    const symbolAsyncIterator = NativeSymbol.asyncIterator;
+    const symbolHasInstance = NativeSymbol.hasInstance;
+    const symbolDispose =
+        typeof NativeSymbol.dispose === "symbol" ? NativeSymbol.dispose : null;
+
+    if (!host || typeof host !== "object") {
+        throw new NativeTypeError("vael:results host must be an object");
+    }
+
+    const errMod =
+        typeof host.error === "object" && host.error !== null
+            ? host.error
+            : typeof host.getModule === "function"
+              ? host.getModule("vael:error")
+              : host;
+
+    if (
+        !errMod ||
+        typeof errMod !== "object" ||
+        typeof errMod.Panic !== "function" ||
+        typeof errMod.UnhandledError !== "function" ||
+        typeof errMod.CancelledError !== "function" ||
+        typeof errMod.isPanic !== "function" ||
+        typeof errMod.isTaggedError !== "function" ||
+        typeof errMod.formatError !== "function"
+    ) {
+        throw new NativeTypeError(
+            "vael:results host requires vael:error exports (Panic, UnhandledError, CancelledError, isPanic, isTaggedError, formatError)",
+        );
+    }
+
+    const Panic = errMod.Panic;
+    const UnhandledError = errMod.UnhandledError;
+    const CancelledError = errMod.CancelledError;
+    const isPanic = errMod.isPanic;
+    const isTaggedError = errMod.isTaggedError;
+    const formatError = errMod.formatError;
+
+    const hostIsNativePromise =
+        typeof host.isNativePromise === "function" ? host.isNativePromise : () => false;
+    const hostCreateCancellationSource =
+        typeof host.createCancellationSource === "function"
+            ? host.createCancellationSource
+            : null;
+
+    const GEN_FAIL = NativeSymbol("vael.results.genFail");
+
+    // Private unforgeable instance registries.
+    const okInstances = new makeWeakSet();
+    const failInstances = new makeWeakSet();
+    const genYieldTokens = new makeWeakSet();
+
+    function noop() {}
+
+    function defineOwnData(
+        target,
+        key,
+        value,
+        enumerable,
+        writable,
+        configurable = true,
+    ) {
+        defineProperty(target, key, {
+            __proto__: null,
+            value,
+            enumerable,
+            writable,
+            configurable,
+        });
+    }
+
+    function readOwn(obj, key) {
+        return hasOwn(obj, key) ? obj[key] : undefined;
+    }
+
+    function isPromiseLike(value) {
+        if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+            return false;
+        }
+        try {
+            return typeof value.then === "function";
+        } catch {
+            return false;
+        }
+    }
+
+    function toDefect(err) {
+        if (isPanic(err)) return err;
+        const msg =
+            err instanceof NativeError && typeof err.message === "string" && err.message
+                ? err.message
+                : formatError(err);
+        return new Panic(msg || "Unexpected defect", { __proto__: null, cause: err });
+    }
+
+    function toThrownError(payload) {
+        if (payload instanceof NativeError) {
+            return payload;
+        }
+        return new ResultError(formatError(payload), {
+            __proto__: null,
+            cause: payload,
+        });
+    }
+
+    function toCancelError(reason) {
+        if (reason instanceof NativeError) {
+            return reason;
+        }
+        if (reason === undefined) {
+            return new CancelledError();
+        }
+        return new CancelledError({ __proto__: null, reason });
+    }
+
+    /**
+     * Error thrown when unwrapping a failed `Result` carrying a non-`Error`
+     * payload or when `.valueOrThrow("message")` fails.
+     */
+    class ResultError extends NativeError {
+        constructor(message, options) {
+            if (options !== undefined && options !== null && typeof options !== "object") {
+                throw new NativeTypeError("ResultError options must be an object");
+            }
+            const msg = message === undefined ? "Result failed" : toNativeString(message);
+            const hasCause = options != null && hasOwn(options, "cause");
+            super(msg, hasCause ? { __proto__: null, cause: options.cause } : undefined);
+
+            defineOwnData(this, "name", "ResultError", false, false);
+            defineOwnData(this, "code", "VAEL_RESULTS_FAILED", true, false, false);
+
+            if (typeof captureStackTrace === "function" && new.target !== undefined) {
+                captureStackTrace(this, new.target);
+            }
+            setPrototypeOf(this, new.target.prototype);
+        }
+    }
+    freeze(ResultError.prototype);
+    freeze(ResultError);
+
+    function makeTupleIterator(first, second) {
+        let stepIndex = 0;
+        const iterator = {
+            next() {
+                if (stepIndex === 0) {
+                    stepIndex = 1;
+                    return { done: false, value: first };
+                }
+                if (stepIndex === 1) {
+                    stepIndex = 2;
+                    return { done: false, value: second };
+                }
+                return { done: true, value: undefined };
+            },
+            [symbolIterator]() {
+                return iterator;
+            },
+        };
+        return iterator;
+    }
+
+    /** Check whether `value` is an unforgeable `Ok` or `Fail` `Result` instance. */
+    function isResult(value) {
+        return weakSetHas(okInstances, value) || weakSetHas(failInstances, value);
+    }
+
+    /** Check whether `result` is an unforgeable `Ok` instance. */
+    function isOk(result) {
+        return weakSetHas(okInstances, result);
+    }
+
+    /** Check whether `result` is an unforgeable `Fail` instance. */
+    function isFail(result) {
+        return weakSetHas(failInstances, result);
+    }
+
+    function validateHandlers(handlers, callerName) {
+        if (
+            handlers === null ||
+            handlers === undefined ||
+            typeof handlers !== "object" ||
+            typeof handlers.ok !== "function" ||
+            typeof handlers.fail !== "function"
+        ) {
+            throw new NativeTypeError(
+                callerName + " expected { ok, fail } handler functions",
+            );
+        }
+    }
+
+    /**
+     * Base runtime identity for `Result` (`Ok | Fail`). Supports `x instanceof Result`
+     * via `[Symbol.hasInstance]` and exposes `Result.isResult`.
+     * Deliberately defines no `.then` property so `Result` is never a Thenable.
+     */
+    class ResultBase {
+        constructor() {
+            if (new.target === ResultBase) {
+                throw new NativeTypeError(
+                    "Result cannot be instantiated directly; use ok() or fail()",
+                );
+            }
+        }
+
+        static isResult(value) {
+            return isResult(value);
+        }
+
+        static [symbolHasInstance](value) {
+            return isResult(value);
+        }
+    }
+
+    /** Successful `Result` variant holding a value of type `T`. */
+    class Ok extends ResultBase {
+        #value;
+
+        constructor(value) {
+            super();
+            this.#value = value;
+            weakSetAdd(okInstances, this);
+            freeze(this);
+        }
+
+        get ok() {
+            return true;
+        }
+
+        get failed() {
+            return false;
+        }
+
+        get status() {
+            return "ok";
+        }
+
+        get value() {
+            return this.#value;
+        }
+
+        get error() {
+            return undefined;
+        }
+
+        get tuple() {
+            return freeze([null, this.#value]);
+        }
+
+        [symbolIterator]() {
+            return makeTupleIterator(null, this.#value);
+        }
+
+        /**
+         * Return the contained value on `Ok`, or `fallback` (invoking `fallback(error)`
+         * lazily if it is a function) on `Fail`.
+         *
+         * Functions passed to `valueOr` are always invoked as `(error) => fallback`.
+         * When `T` itself is a function value, wrap it in a thunk:
+         * `res.valueOr(() => defaultFn)`.
+         */
+        valueOr(_fallback) {
+            return this.#value;
+        }
+
+        valueOrThrow(_messageOrMapError) {
+            return this.#value;
+        }
+
+        map(fn) {
+            if (typeof fn !== "function") {
+                throw new NativeTypeError("Ok.map expected a function");
+            }
+            let mapped;
+            try {
+                mapped = fn(this.#value);
+            } catch (err) {
+                throw toDefect(err);
+            }
+            return new Ok(mapped);
+        }
+
+        flatMap(fn) {
+            if (typeof fn !== "function") {
+                throw new NativeTypeError("Ok.flatMap expected a function");
+            }
+            let next;
+            try {
+                next = fn(this.#value);
+            } catch (err) {
+                throw toDefect(err);
+            }
+            if (!isResult(next)) {
+                throw new Panic("Result.flatMap callback must return a Result");
+            }
+            return next;
+        }
+
+        async flatMapAsync(fn) {
+            if (typeof fn !== "function") {
+                throw new NativeTypeError("Ok.flatMapAsync expected a function");
+            }
+            let next;
+            try {
+                next = await fn(this.#value);
+            } catch (err) {
+                throw toDefect(err);
+            }
+            if (!isResult(next)) {
+                throw new Panic("Result.flatMapAsync callback must return a Result");
+            }
+            return next;
+        }
+
+        mapError(fn) {
+            if (typeof fn !== "function") {
+                throw new NativeTypeError("Ok.mapError expected a function");
+            }
+            return this;
+        }
+
+        recover(fn) {
+            if (typeof fn !== "function") {
+                throw new NativeTypeError("Ok.recover expected a function");
+            }
+            return this;
+        }
+
+        async recoverAsync(fn) {
+            if (typeof fn !== "function") {
+                throw new NativeTypeError("Ok.recoverAsync expected a function");
+            }
+            return this;
+        }
+
+        match(handlers) {
+            validateHandlers(handlers, "Ok.match");
+            try {
+                return handlers.ok(this.#value);
+            } catch (err) {
+                throw toDefect(err);
+            }
+        }
+
+        onOk(fn) {
+            if (typeof fn !== "function") {
+                throw new NativeTypeError("Ok.onOk expected a function");
+            }
+            try {
+                fn(this.#value);
+            } catch (err) {
+                throw toDefect(err);
+            }
+            return this;
+        }
+
+        onError(fn) {
+            if (typeof fn !== "function") {
+                throw new NativeTypeError("Ok.onError expected a function");
+            }
+            return this;
+        }
+
+        toPromise() {
+            return promiseResolve(this.#value);
+        }
+
+        toJSON() {
+            return { ok: true, value: this.#value };
+        }
+    }
+
+    /** Failed `Result` variant holding a non-nullish error of type `E`. */
+    class Fail extends ResultBase {
+        #error;
+
+        constructor(error) {
+            if (error === null || error === undefined) {
+                throw new NativeTypeError(
+                    "Result error cannot be null or undefined; use failFrom() for unknown thrown values",
+                );
+            }
+            super();
+            this.#error = error;
+            weakSetAdd(failInstances, this);
+            freeze(this);
+        }
+
+        get ok() {
+            return false;
+        }
+
+        get failed() {
+            return true;
+        }
+
+        get status() {
+            return "error";
+        }
+
+        get value() {
+            throw toThrownError(this.#error);
+        }
+
+        get error() {
+            return this.#error;
+        }
+
+        get tuple() {
+            return freeze([this.#error, undefined]);
+        }
+
+        [symbolIterator]() {
+            return makeTupleIterator(this.#error, undefined);
+        }
+
+        /**
+         * Return the contained value on `Ok`, or `fallback` (invoking `fallback(error)`
+         * lazily if it is a function) on `Fail`.
+         *
+         * Functions passed to `valueOr` are always invoked as `(error) => fallback`.
+         * When `T` itself is a function value, wrap it in a thunk:
+         * `res.valueOr(() => defaultFn)`.
+         */
+        valueOr(fallback) {
+            if (typeof fallback === "function") {
+                try {
+                    return fallback(this.#error);
+                } catch (err) {
+                    throw toDefect(err);
+                }
+            }
+            return fallback;
+        }
+
+        valueOrThrow(messageOrMapError) {
+            if (messageOrMapError === undefined) {
+                throw toThrownError(this.#error);
+            }
+            if (typeof messageOrMapError === "string") {
+                throw new ResultError(messageOrMapError, {
+                    __proto__: null,
+                    cause: this.#error,
+                });
+            }
+            if (typeof messageOrMapError === "function") {
+                let mapped;
+                try {
+                    mapped = messageOrMapError(this.#error);
+                } catch (err) {
+                    throw toDefect(err);
+                }
+                throw toThrownError(mapped);
+            }
+            throw new NativeTypeError(
+                "valueOrThrow argument must be a string, function, or undefined",
+            );
+        }
+
+        map(fn) {
+            if (typeof fn !== "function") {
+                throw new NativeTypeError("Fail.map expected a function");
+            }
+            return this;
+        }
+
+        flatMap(fn) {
+            if (typeof fn !== "function") {
+                throw new NativeTypeError("Fail.flatMap expected a function");
+            }
+            return this;
+        }
+
+        async flatMapAsync(fn) {
+            if (typeof fn !== "function") {
+                throw new NativeTypeError("Fail.flatMapAsync expected a function");
+            }
+            return this;
+        }
+
+        mapError(fn) {
+            if (typeof fn !== "function") {
+                throw new NativeTypeError("Fail.mapError expected a function");
+            }
+            let nextErr;
+            try {
+                nextErr = fn(this.#error);
+            } catch (err) {
+                throw toDefect(err);
+            }
+            return new Fail(nextErr);
+        }
+
+        recover(fn) {
+            if (typeof fn !== "function") {
+                throw new NativeTypeError("Fail.recover expected a function");
+            }
+            let next;
+            try {
+                next = fn(this.#error);
+            } catch (err) {
+                throw toDefect(err);
+            }
+            if (!isResult(next)) {
+                throw new Panic("Result.recover callback must return a Result");
+            }
+            return next;
+        }
+
+        async recoverAsync(fn) {
+            if (typeof fn !== "function") {
+                throw new NativeTypeError("Fail.recoverAsync expected a function");
+            }
+            let next;
+            try {
+                next = await fn(this.#error);
+            } catch (err) {
+                throw toDefect(err);
+            }
+            if (!isResult(next)) {
+                throw new Panic("Result.recoverAsync callback must return a Result");
+            }
+            return next;
+        }
+
+        match(handlers) {
+            validateHandlers(handlers, "Fail.match");
+            try {
+                return handlers.fail(this.#error);
+            } catch (err) {
+                throw toDefect(err);
+            }
+        }
+
+        onOk(fn) {
+            if (typeof fn !== "function") {
+                throw new NativeTypeError("Fail.onOk expected a function");
+            }
+            return this;
+        }
+
+        onError(fn) {
+            if (typeof fn !== "function") {
+                throw new NativeTypeError("Fail.onError expected a function");
+            }
+            try {
+                fn(this.#error);
+            } catch (err) {
+                throw toDefect(err);
+            }
+            return this;
+        }
+
+        toPromise() {
+            return promiseReject(toThrownError(this.#error));
+        }
+
+        toJSON() {
+            return { ok: false, error: this.#error };
+        }
+    }
+
+    defineOwnData(ResultBase, "name", "Result", false, false);
+    freeze(ResultBase.prototype);
+    freeze(ResultBase);
+    freeze(Ok.prototype);
+    freeze(Ok);
+    freeze(Fail.prototype);
+    freeze(Fail);
+
+    const Result = ResultBase;
+
+    /** Construct a successful `Result` wrapping `value` (or `undefined` with no arguments). */
+    function ok(value) {
+        return new Ok(value);
+    }
+
+    /** Construct a failed `Result` carrying a non-nullish `error`. */
+    function fail(error) {
+        return new Fail(error);
+    }
+
+    /**
+     * Normalize an unknown thrown value into a `Fail<never, Error>`, keeping `Error`
+     * instances intact and wrapping non-`Error` values in `UnhandledError`.
+     */
+    function failFrom(thrown) {
+        if (thrown instanceof NativeError) {
+            return new Fail(thrown);
+        }
+        return new Fail(new UnhandledError(thrown));
+    }
+
+    /** Convert a nullable value into `Ok<T>` or `Fail<E>` via `onNull()`. */
+    function fromNullable(value, onNull) {
+        if (typeof onNull !== "function") {
+            throw new NativeTypeError("fromNullable expected an onNull function");
+        }
+        if (value === null || value === undefined) {
+            return new Fail(onNull());
+        }
+        return new Ok(value);
+    }
+
+    /** Convert `value` into `Ok` if `predicate(value)` holds, else `Fail(onFalse(value))`. */
+    function fromPredicate(value, predicate, onFalse) {
+        if (typeof predicate !== "function") {
+            throw new NativeTypeError("fromPredicate expected a predicate function");
+        }
+        if (typeof onFalse !== "function") {
+            throw new NativeTypeError("fromPredicate expected an onFalse function");
+        }
+        if (predicate(value)) {
+            return new Ok(value);
+        }
+        return new Fail(onFalse(value));
+    }
+
+    /** Exhaustively pattern-match a `Result` with `{ ok, fail }` handlers. */
+    function match(result, handlers) {
+        if (!isResult(result)) {
+            throw new NativeTypeError("match expected a Result");
+        }
+        return result.match(handlers);
+    }
+
+    /**
+     * Async-first error boundary: executes `fn()`, awaits any returned `PromiseLike`,
+     * and converts throws/rejections into `Fail` (via `mapError` or `UnhandledError`).
+     * `Panic` defects and `mapError` throws propagate as rejected `Panic`.
+     */
+    async function tryCatch(fn, mapError) {
+        if (typeof fn !== "function") {
+            throw new NativeTypeError("tryCatch expected a function");
+        }
+        if (mapError !== undefined && typeof mapError !== "function") {
+            throw new NativeTypeError("tryCatch mapError must be a function");
+        }
+        try {
+            const value = await fn();
+            return new Ok(value);
+        } catch (thrown) {
+            if (isPanic(thrown)) {
+                throw thrown;
+            }
+            if (mapError === undefined) {
+                return new Fail(new UnhandledError(thrown));
+            }
+            let mapped;
+            try {
+                mapped = mapError(thrown);
+            } catch (mapErr) {
+                throw toDefect(mapErr);
+            }
+            return new Fail(mapped);
+        }
+    }
+
+    /**
+     * Synchronous counterpart to `tryCatch`: executes `fn()` synchronously and
+     * rejects `PromiseLike` return values with `Panic`.
+     */
+    function tryCatchSync(fn, mapError) {
+        if (typeof fn !== "function") {
+            throw new NativeTypeError("tryCatchSync expected a function");
+        }
+        if (mapError !== undefined && typeof mapError !== "function") {
+            throw new NativeTypeError("tryCatchSync mapError must be a function");
+        }
+        let value;
+        try {
+            value = fn();
+        } catch (thrown) {
+            if (isPanic(thrown)) {
+                throw thrown;
+            }
+            if (mapError === undefined) {
+                return new Fail(new UnhandledError(thrown));
+            }
+            let mapped;
+            try {
+                mapped = mapError(thrown);
+            } catch (mapErr) {
+                throw toDefect(mapErr);
+            }
+            return new Fail(mapped);
+        }
+        if (hostIsNativePromise(value) || isPromiseLike(value)) {
+            if (isPromiseLike(value)) {
+                try {
+                    value.then(noop, noop);
+                } catch {
+                    // Ignore observation errors on pathological thenables.
+                }
+            }
+            throw new Panic(
+                "tryCatchSync callback returned a Promise or PromiseLike; use tryCatch() instead",
+            );
+        }
+        return new Ok(value);
+    }
+
+    // -------------------------------------------------------------------------
+    // gen / step ($)
+    // -------------------------------------------------------------------------
+
+    function makeYieldToken(failResult) {
+        const token = freeze({ __proto__: null, [GEN_FAIL]: failResult });
+        weakSetAdd(genYieldTokens, token);
+        return token;
+    }
+
+    function makeSyncResultIterable(res) {
+        return {
+            [symbolIterator]() {
+                if (isOk(res)) {
+                    const val = res.value;
+                    return {
+                        next() {
+                            return { done: true, value: val };
+                        },
+                    };
+                }
+                let yielded = false;
+                return {
+                    next() {
+                        if (!yielded) {
+                            yielded = true;
+                            return { done: false, value: makeYieldToken(res) };
+                        }
+                        throw new Panic("Generator resumed after Result short-circuit");
+                    },
+                };
+            },
+        };
+    }
+
+    function makeAsyncResultIterable(promise) {
+        return {
+            [symbolAsyncIterator]() {
+                let yielded = false;
+                return {
+                    async next() {
+                        if (yielded) {
+                            throw new Panic(
+                                "AsyncGenerator resumed after Result short-circuit",
+                            );
+                        }
+                        let resolved;
+                        try {
+                            resolved = await promise;
+                        } catch (err) {
+                            if (isPanic(err)) throw err;
+                            throw new Panic(
+                                "step($) awaited a rejected Promise; wrap throwing async operations with tryCatch()",
+                                { __proto__: null, cause: err },
+                            );
+                        }
+                        if (!isResult(resolved)) {
+                            throw new Panic(
+                                "step($) expected Promise to resolve to a Result",
+                                { __proto__: null, cause: resolved },
+                            );
+                        }
+                        if (isOk(resolved)) {
+                            return { done: true, value: resolved.value };
+                        }
+                        yielded = true;
+                        return { done: false, value: makeYieldToken(resolved) };
+                    },
+                };
+            },
+        };
+    }
+
+    /**
+     * Adapter passed as `$` to `gen` bodies (and exported for helper generators)
+     * supporting `Result`, branded `TaggedError`, and `PromiseLike<Result>`.
+     */
+    function step(input) {
+        if (isResult(input)) {
+            return makeSyncResultIterable(input);
+        }
+        if (isTaggedError(input)) {
+            return makeSyncResultIterable(new Fail(input));
+        }
+        if (hostIsNativePromise(input) || isPromiseLike(input)) {
+            return makeAsyncResultIterable(input);
+        }
+        throw new Panic(
+            "step($) expected a Result, Promise<Result>, or TaggedError",
+        );
+    }
+
+    function runGenSync(iter) {
+        let stepResult;
+        try {
+            stepResult = iter.next();
+        } catch (thrown) {
+            throw toDefect(thrown);
+        }
+        if (!stepResult || typeof stepResult !== "object") {
+            throw new Panic("Generator returned an invalid iterator result");
+        }
+        if (stepResult.done) {
+            if (!isResult(stepResult.value)) {
+                throw new Panic("gen body must return a Result");
+            }
+            return stepResult.value;
+        }
+
+        const yielded = stepResult.value;
+        if (!weakSetHas(genYieldTokens, yielded)) {
+            if (typeof iter.return === "function") {
+                try {
+                    iter.return();
+                } catch (cleanupErr) {
+                    throw new Panic(
+                        "gen received unexpected yield outside step($) and cleanup threw",
+                        {
+                            __proto__: null,
+                            cause: cleanupErr,
+                            suppressed: yielded,
+                        },
+                    );
+                }
+            }
+            throw new Panic("gen received unexpected yield; use yield* $(result)");
+        }
+
+        const failResult = yielded[GEN_FAIL];
+        if (typeof iter.return === "function") {
+            let returnResult;
+            try {
+                returnResult = iter.return();
+            } catch (cleanupErr) {
+                throw new Panic(
+                    "Cleanup threw while unwinding Result failure in gen",
+                    {
+                        __proto__: null,
+                        cause: cleanupErr,
+                        suppressed: failResult.error,
+                    },
+                );
+            }
+            if (returnResult && returnResult.done === false) {
+                throw new Panic(
+                    "Unexpected yield inside finally block during gen unwind",
+                );
+            }
+        }
+        return failResult;
+    }
+
+    async function runGenAsync(iter) {
+        let stepResult;
+        try {
+            stepResult = await iter.next();
+        } catch (thrown) {
+            throw toDefect(thrown);
+        }
+        if (!stepResult || typeof stepResult !== "object") {
+            throw new Panic("AsyncGenerator returned an invalid iterator result");
+        }
+        if (stepResult.done) {
+            if (!isResult(stepResult.value)) {
+                throw new Panic("gen body must return a Result");
+            }
+            return stepResult.value;
+        }
+
+        const yielded = stepResult.value;
+        if (!weakSetHas(genYieldTokens, yielded)) {
+            if (typeof iter.return === "function") {
+                try {
+                    await iter.return();
+                } catch (cleanupErr) {
+                    throw new Panic(
+                        "gen received unexpected yield outside step($) and cleanup threw",
+                        {
+                            __proto__: null,
+                            cause: cleanupErr,
+                            suppressed: yielded,
+                        },
+                    );
+                }
+            }
+            throw new Panic("gen received unexpected yield; use yield* $(result)");
+        }
+
+        const failResult = yielded[GEN_FAIL];
+        if (typeof iter.return === "function") {
+            let returnResult;
+            try {
+                returnResult = await iter.return();
+            } catch (cleanupErr) {
+                throw new Panic(
+                    "Cleanup threw while unwinding Result failure in gen",
+                    {
+                        __proto__: null,
+                        cause: cleanupErr,
+                        suppressed: failResult.error,
+                    },
+                );
+            }
+            if (returnResult && returnResult.done === false) {
+                throw new Panic(
+                    "Unexpected yield inside finally block during gen unwind",
+                );
+            }
+        }
+        return failResult;
+    }
+
+    /**
+     * Run a generator (`function* ($)`) or async generator (`async function* ($)`)
+     * with deterministic short-circuiting and resource cleanup (`finally`, `using`,
+     * `await using`).
+     */
+    function gen(body) {
+        if (typeof body !== "function") {
+            throw new NativeTypeError("gen expected a generator function");
+        }
+        let iter;
+        try {
+            iter = body(step);
+        } catch (thrown) {
+            throw toDefect(thrown);
+        }
+        if (
+            iter !== null &&
+            typeof iter === "object" &&
+            typeof iter[symbolAsyncIterator] === "function"
+        ) {
+            return runGenAsync(iter);
+        }
+        if (
+            iter !== null &&
+            typeof iter === "object" &&
+            typeof iter[symbolIterator] === "function"
+        ) {
+            return runGenSync(iter);
+        }
+        throw new Panic("gen expected body to return a Generator or AsyncGenerator");
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal CancellationSource for async combinators (shared contract with
+    // vael:concurrency; no circular module dependency)
+    // -------------------------------------------------------------------------
+
+    function validateAbortSignal(signal) {
+        if (
+            signal === null ||
+            typeof signal !== "object" ||
+            typeof signal.aborted !== "boolean" ||
+            typeof signal.addEventListener !== "function"
+        ) {
+            throw new NativeTypeError(
+                "signal must implement AbortSignalLike (aborted, addEventListener)",
+            );
+        }
+    }
+
+    function createInternalCancellationSource(parentSignal) {
+        if (parentSignal !== undefined) {
+            validateAbortSignal(parentSignal);
+        }
+        if (hostCreateCancellationSource !== null) {
+            return hostCreateCancellationSource(parentSignal);
+        }
+
+        let aborted = false;
+        let cancelReason;
+        const abortListeners = [];
+        const cancelListeners = [];
+        let unlinkParent = null;
+
+        const signal = {
+            get aborted() {
+                return aborted;
+            },
+            get reason() {
+                return cancelReason;
+            },
+            addEventListener(type, listener, options) {
+                if (type !== "abort" || typeof listener !== "function") return;
+                if (aborted) return;
+                const once = Boolean(options && options.once);
+                for (let i = 0; i < abortListeners.length; i++) {
+                    if (abortListeners[i].listener === listener) return;
+                }
+                arrayPush(abortListeners, { listener, once });
+            },
+            removeEventListener(type, listener) {
+                if (type !== "abort") return;
+                for (let i = 0; i < abortListeners.length; i++) {
+                    if (abortListeners[i].listener === listener) {
+                        abortListeners.splice(i, 1);
+                        return;
+                    }
+                }
+            },
+            onCancel(listener) {
+                if (typeof listener !== "function") {
+                    throw new NativeTypeError("onCancel listener must be a function");
+                }
+                if (aborted) {
+                    listener(cancelReason);
+                    return noop;
+                }
+                arrayPush(cancelListeners, listener);
+                let active = true;
+                return () => {
+                    if (!active) return;
+                    active = false;
+                    for (let i = 0; i < cancelListeners.length; i++) {
+                        if (cancelListeners[i] === listener) {
+                            cancelListeners.splice(i, 1);
+                            return;
+                        }
+                    }
+                };
+            },
+            throwIfAborted() {
+                if (!aborted) return;
+                throw toCancelError(cancelReason);
+            },
+        };
+
+        function cleanupParent() {
+            if (unlinkParent !== null) {
+                const fn = unlinkParent;
+                unlinkParent = null;
+                fn();
+            }
+        }
+
+        function cancel(reason) {
+            if (aborted) return;
+            aborted = true;
+            cancelReason = reason === undefined ? new CancelledError() : reason;
+            try {
+                cleanupParent();
+            } finally {
+                const thrown = [];
+                const abortSnapshot = abortListeners.slice();
+                abortListeners.length = 0;
+                for (let i = 0; i < abortSnapshot.length; i++) {
+                    try {
+                        abortSnapshot[i].listener();
+                    } catch (err) {
+                        arrayPush(thrown, err);
+                    }
+                }
+                const cancelSnapshot = cancelListeners.slice();
+                cancelListeners.length = 0;
+                for (let i = 0; i < cancelSnapshot.length; i++) {
+                    try {
+                        cancelSnapshot[i](cancelReason);
+                    } catch (err) {
+                        arrayPush(thrown, err);
+                    }
+                }
+                if (thrown.length === 1) {
+                    throw thrown[0];
+                }
+                if (thrown.length > 1) {
+                    if (NativeAggregateError !== null) {
+                        throw new NativeAggregateError(
+                            thrown,
+                            "Cancellation listeners threw",
+                        );
+                    }
+                    throw thrown[0];
+                }
+            }
+        }
+
+        if (parentSignal !== undefined) {
+            if (parentSignal.aborted) {
+                aborted = true;
+                cancelReason =
+                    parentSignal.reason !== undefined
+                        ? parentSignal.reason
+                        : new CancelledError();
+            } else {
+                const onParentAbort = () => {
+                    const reason =
+                        parentSignal.reason !== undefined
+                            ? parentSignal.reason
+                            : new CancelledError();
+                    cancel(reason);
+                };
+                unlinkParent = () => {
+                    if (typeof parentSignal.removeEventListener === "function") {
+                        parentSignal.removeEventListener("abort", onParentAbort);
+                    }
+                };
+                parentSignal.addEventListener("abort", onParentAbort, {
+                    __proto__: null,
+                    once: true,
+                });
+            }
+        }
+
+        const source = {
+            signal,
+            cancel,
+            unlinkParent: cleanupParent,
+        };
+        if (symbolDispose !== null) {
+            source[symbolDispose] = () => {
+                cancel(
+                    new CancelledError({
+                        __proto__: null,
+                        message: "CancellationSource disposed",
+                    }),
+                );
+            };
+        }
+        return source;
+    }
+
+    // -------------------------------------------------------------------------
+    // Sync combinators: allSync, allSettledSync, partitionSync
+    // -------------------------------------------------------------------------
+
+    function isPlainRecord(value) {
+        if (value === null || typeof value !== "object" || isArray(value)) return false;
+        const proto = getPrototypeOf(value);
+        return proto === Object.prototype || proto === null;
+    }
+
+    /**
+     * Synchronously combine an array, iterable, or record of `Result` values,
+     * short-circuiting on the first `Fail`.
+     */
+    function allSync(results) {
+        if (results === null || typeof results !== "object") {
+            throw new NativeTypeError(
+                "allSync expected an array, iterable, or record of Result values",
+            );
+        }
+        if (typeof results[symbolIterator] === "function") {
+            const out = [];
+            for (const item of results) {
+                if (!isResult(item)) {
+                    throw new NativeTypeError(
+                        "allSync expected every element to be a Result",
+                    );
+                }
+                if (isFail(item)) {
+                    return item;
+                }
+                arrayPush(out, item.value);
+            }
+            return new Ok(out);
+        }
+        if (!isPlainRecord(results)) {
+            throw new NativeTypeError(
+                "allSync expected an iterable or plain record of Result values",
+            );
+        }
+        const keys = objectKeys(results);
+        const out = {};
+        for (let i = 0; i < keys.length; i++) {
+            const key = keys[i];
+            if (key === "__proto__") continue;
+            const item = results[key];
+            if (!isResult(item)) {
+                throw new NativeTypeError(
+                    "allSync expected every record value to be a Result",
+                );
+            }
+            if (isFail(item)) {
+                return item;
+            }
+            defineOwnData(out, key, item.value, true, true);
+        }
+        return new Ok(out);
+    }
+
+    /** Synchronously collect all `Result` entries from an iterable without short-circuiting. */
+    function allSettledSync(results) {
+        if (
+            results === null ||
+            results === undefined ||
+            typeof results[symbolIterator] !== "function"
+        ) {
+            throw new NativeTypeError(
+                "allSettledSync expected an iterable of Result values",
+            );
+        }
+        const out = [];
+        for (const item of results) {
+            if (!isResult(item)) {
+                throw new NativeTypeError(
+                    "allSettledSync expected every element to be a Result",
+                );
+            }
+            arrayPush(out, item);
+        }
+        return out;
+    }
+
+    /** Synchronously partition an iterable of `Result` values into `{ ok, errors }`. */
+    function partitionSync(results) {
+        if (
+            results === null ||
+            results === undefined ||
+            typeof results[symbolIterator] !== "function"
+        ) {
+            throw new NativeTypeError(
+                "partitionSync expected an iterable of Result values",
+            );
+        }
+        const okValues = [];
+        const errors = [];
+        for (const item of results) {
+            if (!isResult(item)) {
+                throw new NativeTypeError(
+                    "partitionSync expected every element to be a Result",
+                );
+            }
+            if (isOk(item)) {
+                arrayPush(okValues, item.value);
+            } else {
+                arrayPush(errors, item.error);
+            }
+        }
+        return { ok: okValues, errors };
+    }
+
+    // -------------------------------------------------------------------------
+    // Async combinators: all, allSettled, partition
+    // -------------------------------------------------------------------------
+
+    function observeBatchPromises(items) {
+        for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            if (isPromiseLike(item) || hostIsNativePromise(item)) {
+                try {
+                    promiseResolve(item).then(noop, noop);
+                } catch {
+                    // Ignore pathological thenable observation errors.
+                }
+            }
+        }
+    }
+
+    function classifyEntries(entries, callerName) {
+        let sawFn = false;
+        let sawPromise = false;
+        for (let i = 0; i < entries.length; i++) {
+            const entry = entries[i];
+            if (typeof entry === "function") {
+                sawFn = true;
+            } else if (hostIsNativePromise(entry) || isPromiseLike(entry)) {
+                sawPromise = true;
+            } else {
+                throw new NativeTypeError(
+                    callerName +
+                        " expected task functions or PromiseLike<Result> values",
+                );
+            }
+            if (sawFn && sawPromise) {
+                throw new NativeTypeError(
+                    callerName +
+                        " cannot mix lazy task functions and pre-started promises",
+                );
+            }
+        }
+        return sawFn ? "tasks" : "promises";
+    }
+
+    function parseAsyncOptions(options, mode, entries, callerName) {
+        if (options !== undefined && options !== null && typeof options !== "object") {
+            if (mode === "promises") observeBatchPromises(entries);
+            throw new NativeTypeError(callerName + " options must be an object");
+        }
+        const rawConcurrency =
+            options != null ? readOwn(options, "concurrency") : undefined;
+        const signal = options != null ? readOwn(options, "signal") : undefined;
+
+        if (mode === "promises") {
+            observeBatchPromises(entries);
+            if (rawConcurrency !== undefined) {
+                throw new NativeTypeError(
+                    callerName +
+                        " concurrency option is only supported for lazy task functions, not pre-started promises",
+                );
+            }
+        }
+
+        let concurrency = Infinity;
+        if (rawConcurrency !== undefined) {
+            if (typeof rawConcurrency !== "number") {
+                throw new NativeTypeError(callerName + " concurrency must be a number");
+            }
+            if (
+                rawConcurrency !== Infinity &&
+                (!numberIsInteger(rawConcurrency) || rawConcurrency < 1)
+            ) {
+                throw new NativeRangeError(
+                    callerName +
+                        " concurrency must be a positive integer or Infinity",
+                );
+            }
+            concurrency = rawConcurrency;
+        }
+
+        if (signal !== undefined) {
+            validateAbortSignal(signal);
+        }
+
+        return { concurrency, signal };
+    }
+
+    function runAsyncBatch(entries, mode, concurrency, extSignal, shortCircuit, buildOk) {
+        const n = entries.length;
+        if (n === 0) {
+            if (extSignal !== undefined && extSignal.aborted) {
+                return promiseReject(toCancelError(extSignal.reason));
+            }
+            return promiseResolve(buildOk([]));
+        }
+
+        if (extSignal !== undefined && extSignal.aborted) {
+            return promiseReject(toCancelError(extSignal.reason));
+        }
+
+        const source = createInternalCancellationSource(extSignal);
+
+        return new NativePromise((resolve, reject) => {
+            let settled = false;
+            let completed = 0;
+            let active = 0;
+            let nextIdx = 0;
+            const results = new NativeArray(n);
+            const limit =
+                mode === "tasks"
+                    ? concurrency === Infinity
+                        ? n
+                        : mathMin(concurrency, n)
+                    : n;
+
+            function unlink() {
+                if (typeof source.unlinkParent === "function") {
+                    source.unlinkParent();
+                }
+            }
+
+            function finishReject(err) {
+                if (settled) return;
+                settled = true;
+                try {
+                    source.cancel(err);
+                } catch {
+                    // Preserve primary failure if listener throws.
+                }
+                reject(err);
+            }
+
+            function finishFail(failRes) {
+                if (settled) return;
+                settled = true;
+                try {
+                    source.cancel(failRes.error);
+                } catch {
+                    // Preserve primary Fail if listener throws.
+                }
+                resolve(failRes);
+            }
+
+            if (extSignal !== undefined && typeof source.signal.onCancel === "function") {
+                source.signal.onCancel((reason) => {
+                    if (settled) return;
+                    settled = true;
+                    reject(toCancelError(reason));
+                });
+            }
+
+            function handleItemResult(idx, res) {
+                if (settled) return;
+                if (!isResult(res)) {
+                    finishReject(
+                        new Panic(
+                            "Async Result combinator expected every task/promise to resolve to a Result",
+                        ),
+                    );
+                    return;
+                }
+                if (shortCircuit && isFail(res)) {
+                    finishFail(res);
+                    return;
+                }
+                results[idx] = res;
+                completed += 1;
+                active -= 1;
+                if (completed === n) {
+                    settled = true;
+                    unlink();
+                    resolve(buildOk(results));
+                    return;
+                }
+                if (mode === "tasks") {
+                    pumpTasks();
+                }
+            }
+
+            function handleItemReject(err) {
+                if (settled) return;
+                finishReject(toDefect(err));
+            }
+
+            function pumpTasks() {
+                while (!settled && active < limit && nextIdx < n) {
+                    const idx = nextIdx;
+                    nextIdx += 1;
+                    active += 1;
+                    let p;
+                    try {
+                        p = promiseResolve(entries[idx](source.signal));
+                    } catch (err) {
+                        finishReject(toDefect(err));
+                        return;
+                    }
+                    p.then(
+                        (res) => handleItemResult(idx, res),
+                        (err) => handleItemReject(err),
+                    );
+                }
+            }
+
+            if (mode === "promises") {
+                active = n;
+                for (let i = 0; i < n; i++) {
+                    const idx = i;
+                    promiseResolve(entries[idx]).then(
+                        (res) => handleItemResult(idx, res),
+                        (err) => handleItemReject(err),
+                    );
+                }
+            } else {
+                pumpTasks();
+            }
+        });
+    }
+
+    /**
+     * Async-first `all`: runs lazy task functions (with optional `concurrency`) or
+     * awaits pre-started `PromiseLike<Result>` values, preserving tuple/array/record
+     * shape and short-circuiting on the first `Fail`.
+     */
+    async function all(inputs, options) {
+        if (inputs === null || typeof inputs !== "object") {
+            throw new NativeTypeError(
+                "all expected an array, iterable, or record of tasks or promises",
+            );
+        }
+
+        const isIterable = typeof inputs[symbolIterator] === "function";
+        let keys = null;
+        const entries = [];
+
+        if (isIterable) {
+            for (const item of inputs) {
+                arrayPush(entries, item);
+            }
+        } else {
+            if (!isPlainRecord(inputs)) {
+                throw new NativeTypeError(
+                    "all expected an iterable or plain record of tasks or promises",
+                );
+            }
+            keys = objectKeys(inputs);
+            for (let i = 0; i < keys.length; i++) {
+                const key = keys[i];
+                if (key === "__proto__") continue;
+                arrayPush(entries, inputs[key]);
+            }
+        }
+
+        const mode = entries.length === 0 ? "tasks" : classifyEntries(entries, "all");
+        const { concurrency, signal } = parseAsyncOptions(options, mode, entries, "all");
+
+        return runAsyncBatch(entries, mode, concurrency, signal, true, (results) => {
+            if (keys === null) {
+                const values = new NativeArray(results.length);
+                for (let i = 0; i < results.length; i++) {
+                    values[i] = results[i].value;
+                }
+                return new Ok(values);
+            }
+            const out = {};
+            let rIdx = 0;
+            for (let i = 0; i < keys.length; i++) {
+                const key = keys[i];
+                if (key === "__proto__") continue;
+                defineOwnData(out, key, results[rIdx].value, true, true);
+                rIdx += 1;
+            }
+            return new Ok(out);
+        });
+    }
+
+    /**
+     * Async-first `allSettled`: runs lazy task functions or awaits pre-started
+     * `PromiseLike<Result>` values without short-circuiting on `Fail`.
+     */
+    async function allSettled(inputs, options) {
+        if (
+            inputs === null ||
+            inputs === undefined ||
+            typeof inputs[symbolIterator] !== "function"
+        ) {
+            throw new NativeTypeError(
+                "allSettled expected an iterable of tasks or promises",
+            );
+        }
+        const entries = [];
+        for (const item of inputs) {
+            arrayPush(entries, item);
+        }
+        const mode =
+            entries.length === 0 ? "tasks" : classifyEntries(entries, "allSettled");
+        const { concurrency, signal } = parseAsyncOptions(
+            options,
+            mode,
+            entries,
+            "allSettled",
+        );
+
+        return runAsyncBatch(entries, mode, concurrency, signal, false, (results) => results);
+    }
+
+    /**
+     * Async-first `partition`: runs lazy task functions or awaits pre-started
+     * `PromiseLike<Result>` values and partitions outcomes into `{ ok, errors }`.
+     */
+    async function partition(inputs, options) {
+        if (
+            inputs === null ||
+            inputs === undefined ||
+            typeof inputs[symbolIterator] !== "function"
+        ) {
+            throw new NativeTypeError(
+                "partition expected an iterable of tasks or promises",
+            );
+        }
+        const entries = [];
+        for (const item of inputs) {
+            arrayPush(entries, item);
+        }
+        const mode =
+            entries.length === 0 ? "tasks" : classifyEntries(entries, "partition");
+        const { concurrency, signal } = parseAsyncOptions(
+            options,
+            mode,
+            entries,
+            "partition",
+        );
+
+        return runAsyncBatch(entries, mode, concurrency, signal, false, (results) => {
+            const okValues = [];
+            const errors = [];
+            for (let i = 0; i < results.length; i++) {
+                const res = results[i];
+                if (isOk(res)) {
+                    arrayPush(okValues, res.value);
+                } else {
+                    arrayPush(errors, res.error);
+                }
+            }
+            return { ok: okValues, errors };
+        });
+    }
+
+    return freeze({
+        Fail,
+        Ok,
+        Result,
+        ResultError,
+        all,
+        allSettled,
+        allSettledSync,
+        allSync,
+        fail,
+        failFrom,
+        fromNullable,
+        fromPredicate,
+        gen,
+        isFail,
+        isOk,
+        isResult,
+        match,
+        ok,
+        partition,
+        partitionSync,
+        step,
+        tryCatch,
+        tryCatchSync,
+    });
+})

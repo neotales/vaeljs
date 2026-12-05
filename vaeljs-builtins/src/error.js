@@ -1,0 +1,941 @@
+(function installVaelError(host) {
+    "use strict";
+
+    const NativeError = Error;
+    const NativeTypeError = TypeError;
+    const NativeRangeError = RangeError;
+    const NativeSuppressedError =
+        typeof SuppressedError === "function" ? SuppressedError : null;
+    const defineProperty = Object.defineProperty;
+    const getPrototypeOf = Object.getPrototypeOf;
+    const setPrototypeOf = Object.setPrototypeOf;
+    const objectCreate = Object.create;
+    const objectKeys = Object.keys;
+    const freeze = Object.freeze;
+    const isArray = Array.isArray;
+    const hasOwn =
+        typeof Object.hasOwn === "function"
+            ? Object.hasOwn
+            : Function.prototype.call.bind(Object.prototype.hasOwnProperty);
+    const arrayPush = Function.prototype.call.bind(Array.prototype.push);
+    const arrayJoin = Function.prototype.call.bind(Array.prototype.join);
+    const strIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
+    const makeWeakSet = WeakSet;
+    const weakSetHas = Function.prototype.call.bind(WeakSet.prototype.has);
+    const weakSetAdd = Function.prototype.call.bind(WeakSet.prototype.add);
+    const weakSetDelete = Function.prototype.call.bind(WeakSet.prototype.delete);
+    const makeSet = Set;
+    const setHas = Function.prototype.call.bind(Set.prototype.has);
+    const setAdd = Function.prototype.call.bind(Set.prototype.add);
+    const toNativeString = String;
+    const numberIsInteger = Number.isInteger;
+    const numberIsFinite = Number.isFinite;
+    const numberIsNaN = Number.isNaN;
+    const jsonStringify = JSON.stringify;
+    const captureStackTrace = NativeError.captureStackTrace;
+
+    if (host !== undefined && host !== null && typeof host !== "object") {
+        throw new NativeTypeError("vael:error host must be an object when provided");
+    }
+
+    const MAX_SERIALIZE_DEPTH = 8;
+    const MAX_CAUSE_STACK_DEPTH = 8;
+    const DEFAULT_CAUSE_DEPTH = 32;
+    const MAX_CAUSE_NODES = 256;
+
+    // Private unforgeable brand registries. Using WeakSets ensures user code
+    // cannot inspect or forge brand symbols via Object.getOwnPropertySymbols.
+    const taggedErrors = new makeWeakSet();
+    const panicErrors = new makeWeakSet();
+
+    function defineOwnData(
+        target,
+        key,
+        value,
+        enumerable,
+        writable,
+        configurable = true,
+    ) {
+        defineProperty(target, key, {
+            __proto__: null,
+            value,
+            enumerable,
+            writable,
+            configurable,
+        });
+    }
+
+    function readOwn(obj, key) {
+        return hasOwn(obj, key) ? obj[key] : undefined;
+    }
+
+    function safeRead(obj, key) {
+        try {
+            return obj[key];
+        } catch {
+            return undefined;
+        }
+    }
+
+    function safeHasProp(obj, key) {
+        try {
+            return key in obj;
+        } catch {
+            return false;
+        }
+    }
+
+    function assertOptionalOptions(options, name) {
+        if (options !== undefined && options !== null && typeof options !== "object") {
+            throw new NativeTypeError(name + " options must be an object when provided");
+        }
+    }
+
+    function formatSummary(value) {
+        switch (typeof value) {
+            case "string":
+                return value;
+            case "undefined":
+                return "undefined";
+            case "boolean":
+            case "number":
+            case "symbol":
+                return toNativeString(value);
+            case "bigint":
+                return toNativeString(value) + "n";
+            case "function":
+                return value.name ? "[Function: " + value.name + "]" : "[Function]";
+            case "object": {
+                if (value === null) return "null";
+                if (value instanceof NativeError) {
+                    const name = safeRead(value, "name");
+                    const msg = safeRead(value, "message");
+                    const n = typeof name === "string" && name ? name : "Error";
+                    return typeof msg === "string" && msg ? n + ": " + msg : n;
+                }
+                try {
+                    const text = jsonStringify(value);
+                    return text !== undefined ? text : "[Object]";
+                } catch {
+                    return "[Object]";
+                }
+            }
+        }
+    }
+
+    function serializeValue(value, active, depth) {
+        if (value === null || value === undefined) return value;
+        switch (typeof value) {
+            case "string":
+            case "number":
+            case "boolean":
+                return value;
+            case "bigint":
+                return toNativeString(value) + "n";
+            case "symbol":
+                return toNativeString(value);
+            case "function":
+                return value.name ? "[Function: " + value.name + "]" : "[Function]";
+            case "object":
+                break;
+        }
+
+        if (depth >= MAX_SERIALIZE_DEPTH) return "[MaxDepth]";
+        if (weakSetHas(active, value)) return "[Circular]";
+
+        weakSetAdd(active, value);
+        try {
+            if (isArray(value)) {
+                const arr = [];
+                for (let i = 0; i < value.length; i++) {
+                    defineOwnData(
+                        arr,
+                        i,
+                        serializeValue(value[i], active, depth + 1),
+                        true,
+                        true,
+                    );
+                }
+                return arr;
+            }
+
+            if (value instanceof NativeError) {
+                const out = {};
+                const errName = safeRead(value, "name");
+                const errMsg = safeRead(value, "message");
+                defineOwnData(
+                    out,
+                    "name",
+                    typeof errName === "string" ? errName : "Error",
+                    true,
+                    true,
+                );
+                if (hasOwn(value, "code")) {
+                    defineOwnData(
+                        out,
+                        "code",
+                        serializeValue(value.code, active, depth + 1),
+                        true,
+                        true,
+                    );
+                }
+                defineOwnData(
+                    out,
+                    "message",
+                    typeof errMsg === "string" ? errMsg : "",
+                    true,
+                    true,
+                );
+                const keys = objectKeys(value);
+                for (let i = 0; i < keys.length; i++) {
+                    const key = keys[i];
+                    if (
+                        key === "__proto__" ||
+                        key === "name" ||
+                        key === "code" ||
+                        key === "message" ||
+                        key === "cause"
+                    ) {
+                        continue;
+                    }
+                    defineOwnData(
+                        out,
+                        key,
+                        serializeValue(value[key], active, depth + 1),
+                        true,
+                        true,
+                    );
+                }
+                if (hasOwn(value, "cause")) {
+                    defineOwnData(
+                        out,
+                        "cause",
+                        serializeValue(value.cause, active, depth + 1),
+                        true,
+                        true,
+                    );
+                }
+                return out;
+            }
+
+            const out = {};
+            const keys = objectKeys(value);
+            for (let i = 0; i < keys.length; i++) {
+                const key = keys[i];
+                if (key === "__proto__") continue;
+                defineOwnData(
+                    out,
+                    key,
+                    serializeValue(value[key], active, depth + 1),
+                    true,
+                    true,
+                );
+            }
+            return out;
+        } finally {
+            weakSetDelete(active, value);
+        }
+    }
+
+    function appendCauseStack(errInstance, cause) {
+        const baseStack = safeRead(errInstance, "stack");
+        if (typeof baseStack !== "string" || baseStack.length === 0) return;
+
+        const visited = new makeWeakSet();
+        weakSetAdd(visited, errInstance);
+
+        const parts = [baseStack];
+        let cur = cause;
+        let depth = 0;
+
+        while (cur !== undefined && cur !== null && depth < MAX_CAUSE_STACK_DEPTH) {
+            if (typeof cur === "object" || typeof cur === "function") {
+                if (weakSetHas(visited, cur)) {
+                    arrayPush(parts, "Caused by: [Circular]");
+                    break;
+                }
+                weakSetAdd(visited, cur);
+            }
+
+            if (cur instanceof NativeError) {
+                const curStack = safeRead(cur, "stack");
+                if (typeof curStack === "string" && curStack.length > 0) {
+                    arrayPush(parts, "Caused by: " + curStack);
+                    if (strIndexOf(curStack, "\nCaused by: ") !== -1) {
+                        break;
+                    }
+                } else {
+                    arrayPush(parts, "Caused by: " + formatSummary(cur));
+                }
+                cur = hasOwn(cur, "cause") ? safeRead(cur, "cause") : undefined;
+                depth += 1;
+            } else {
+                arrayPush(parts, "Caused by: " + formatSummary(cur));
+                break;
+            }
+        }
+
+        if (parts.length > 1) {
+            defineOwnData(errInstance, "stack", arrayJoin(parts, "\n"), false, true);
+        }
+    }
+
+    /**
+     * Base error class for Vael error types with a non-enumerable `name`,
+     * enumerable `code`, optional `helpUrl`, cause chaining, and cycle-safe
+     * `toJSON()`.
+     */
+    class VaelError extends NativeError {
+        constructor(message, options) {
+            assertOptionalOptions(options, "VaelError");
+            const msg = message === undefined ? "" : toNativeString(message);
+            const hasCause = options != null && hasOwn(options, "cause");
+            const cause = hasCause ? options.cause : undefined;
+            super(msg, hasCause ? { __proto__: null, cause } : undefined);
+
+            defineOwnData(this, "name", "VaelError", false, false);
+
+            const rawCode = options != null ? readOwn(options, "code") : undefined;
+            const code = rawCode !== undefined ? toNativeString(rawCode) : "VAEL_ERROR";
+            defineOwnData(this, "code", code, true, false);
+
+            const rawHelpUrl = options != null ? readOwn(options, "helpUrl") : undefined;
+            if (rawHelpUrl !== undefined) {
+                defineOwnData(this, "helpUrl", toNativeString(rawHelpUrl), true, false);
+            }
+
+            if (typeof captureStackTrace === "function" && new.target !== undefined) {
+                captureStackTrace(this, new.target);
+            }
+            if (hasCause && cause !== undefined) {
+                appendCauseStack(this, cause);
+            }
+            setPrototypeOf(this, new.target.prototype);
+        }
+
+        toJSON() {
+            const active = new makeWeakSet();
+            weakSetAdd(active, this);
+            try {
+                const out = {};
+                const name = safeRead(this, "name");
+                defineOwnData(
+                    out,
+                    "name",
+                    typeof name === "string" ? name : "VaelError",
+                    true,
+                    true,
+                );
+                if (hasOwn(this, "_tag")) {
+                    defineOwnData(out, "_tag", this._tag, true, true);
+                }
+                defineOwnData(out, "code", this.code, true, true);
+                defineOwnData(
+                    out,
+                    "message",
+                    typeof this.message === "string" ? this.message : "",
+                    true,
+                    true,
+                );
+                if (hasOwn(this, "helpUrl") && this.helpUrl !== undefined) {
+                    defineOwnData(out, "helpUrl", this.helpUrl, true, true);
+                }
+                const keys = objectKeys(this);
+                for (let i = 0; i < keys.length; i++) {
+                    const key = keys[i];
+                    if (
+                        key === "__proto__" ||
+                        key === "name" ||
+                        key === "_tag" ||
+                        key === "code" ||
+                        key === "message" ||
+                        key === "helpUrl" ||
+                        key === "cause"
+                    ) {
+                        continue;
+                    }
+                    defineOwnData(
+                        out,
+                        key,
+                        serializeValue(this[key], active, 1),
+                        true,
+                        true,
+                    );
+                }
+                if (hasOwn(this, "cause")) {
+                    defineOwnData(
+                        out,
+                        "cause",
+                        serializeValue(this.cause, active, 1),
+                        true,
+                        true,
+                    );
+                }
+                return out;
+            } finally {
+                weakSetDelete(active, this);
+            }
+        }
+
+        toString() {
+            const name = typeof this.name === "string" && this.name ? this.name : "Error";
+            const code = typeof this.code === "string" && this.code ? this.code : "";
+            const msg = typeof this.message === "string" ? this.message : "";
+            const prefix = code && code !== name ? name + " [" + code + "]" : name;
+            return msg ? prefix + ": " + msg : prefix;
+        }
+    }
+
+    const RESERVED_TAGGED_KEYS = {
+        __proto__: true,
+        _tag: true,
+        name: true,
+        code: true,
+        message: true,
+        cause: true,
+        helpUrl: true,
+        stack: true,
+    };
+
+    /**
+     * Create a base class for discriminated tagged errors with an unforgeable
+     * runtime brand, readonly `_tag`, stable `code`, and cause propagation.
+     */
+    function TaggedError(tag, defaults) {
+        if (typeof tag !== "string" || tag.length === 0) {
+            throw new NativeTypeError("TaggedError tag must be a non-empty string");
+        }
+        assertOptionalOptions(defaults, "TaggedError");
+
+        const rawDefaultCode = defaults != null ? readOwn(defaults, "code") : undefined;
+        if (rawDefaultCode !== undefined && typeof rawDefaultCode !== "string") {
+            throw new NativeTypeError("TaggedError defaults.code must be a string");
+        }
+        const defaultCode = rawDefaultCode !== undefined ? rawDefaultCode : tag;
+
+        const rawDefaultHelpUrl =
+            defaults != null ? readOwn(defaults, "helpUrl") : undefined;
+        if (rawDefaultHelpUrl !== undefined && typeof rawDefaultHelpUrl !== "string") {
+            throw new NativeTypeError("TaggedError defaults.helpUrl must be a string");
+        }
+        const defaultHelpUrl = rawDefaultHelpUrl;
+
+        class TaggedErrorClass extends VaelError {
+            constructor(props) {
+                if (props !== undefined && props !== null && typeof props !== "object") {
+                    throw new NativeTypeError("TaggedError props must be an object");
+                }
+                const rawMsg = props != null ? readOwn(props, "message") : undefined;
+                const msg = rawMsg !== undefined ? toNativeString(rawMsg) : tag;
+
+                const rawCode = props != null ? readOwn(props, "code") : undefined;
+                const code = rawCode !== undefined ? toNativeString(rawCode) : defaultCode;
+
+                const rawHelpUrl = props != null ? readOwn(props, "helpUrl") : undefined;
+                const helpUrl =
+                    rawHelpUrl !== undefined ? toNativeString(rawHelpUrl) : defaultHelpUrl;
+
+                const hasCause = props != null && hasOwn(props, "cause");
+                const opts = { __proto__: null, code };
+                if (helpUrl !== undefined) {
+                    opts.helpUrl = helpUrl;
+                }
+                if (hasCause) {
+                    opts.cause = props.cause;
+                }
+
+                super(msg, opts);
+
+                defineOwnData(this, "name", tag, false, false);
+                defineOwnData(this, "_tag", tag, true, false, false);
+
+                if (props != null) {
+                    const keys = objectKeys(props);
+                    for (let i = 0; i < keys.length; i++) {
+                        const key = keys[i];
+                        if (hasOwn(RESERVED_TAGGED_KEYS, key)) continue;
+                        defineOwnData(this, key, props[key], true, false);
+                    }
+                }
+
+                setPrototypeOf(this, new.target.prototype);
+                weakSetAdd(taggedErrors, this);
+            }
+
+            static is(value) {
+                return weakSetHas(taggedErrors, value) && value instanceof this;
+            }
+        }
+
+        defineOwnData(TaggedErrorClass, "tag", tag, true, false, false);
+        defineOwnData(TaggedErrorClass, "name", tag, false, false);
+        return TaggedErrorClass;
+    }
+
+    /**
+     * Defect class representing programming bugs and invariant violations.
+     * Deliberately not branded as a `TaggedError`, so typed `Result` error
+     * boundaries (`gen`, `step`, `tryCatch`) propagate it rather than catching.
+     */
+    class Panic extends NativeError {
+        constructor(message, options) {
+            assertOptionalOptions(options, "Panic");
+            const msg = message === undefined ? "Panic" : toNativeString(message);
+            const hasCause = options != null && hasOwn(options, "cause");
+            const cause = hasCause ? options.cause : undefined;
+            super(msg, hasCause ? { __proto__: null, cause } : undefined);
+
+            defineOwnData(this, "name", "Panic", false, false);
+            defineOwnData(this, "_tag", "Panic", true, false, false);
+            defineOwnData(this, "code", "VAEL_ERROR_PANIC", true, false, false);
+
+            if (options != null && hasOwn(options, "suppressed") && options.suppressed !== undefined) {
+                defineOwnData(this, "suppressed", options.suppressed, true, false);
+            }
+
+            if (typeof captureStackTrace === "function" && new.target !== undefined) {
+                captureStackTrace(this, new.target);
+            }
+            if (hasCause && cause !== undefined) {
+                appendCauseStack(this, cause);
+            }
+            setPrototypeOf(this, new.target.prototype);
+            weakSetAdd(panicErrors, this);
+        }
+
+        static is(value) {
+            return weakSetHas(panicErrors, value) && value instanceof this;
+        }
+
+        toJSON() {
+            const active = new makeWeakSet();
+            weakSetAdd(active, this);
+            try {
+                const out = {};
+                defineOwnData(out, "name", "Panic", true, true);
+                defineOwnData(out, "_tag", "Panic", true, true);
+                defineOwnData(out, "code", "VAEL_ERROR_PANIC", true, true);
+                defineOwnData(out, "message", this.message, true, true);
+                if (hasOwn(this, "suppressed")) {
+                    defineOwnData(
+                        out,
+                        "suppressed",
+                        serializeValue(this.suppressed, active, 1),
+                        true,
+                        true,
+                    );
+                }
+                if (hasOwn(this, "cause")) {
+                    defineOwnData(
+                        out,
+                        "cause",
+                        serializeValue(this.cause, active, 1),
+                        true,
+                        true,
+                    );
+                }
+                return out;
+            } finally {
+                weakSetDelete(active, this);
+            }
+        }
+
+        toString() {
+            return this.message
+                ? "Panic [VAEL_ERROR_PANIC]: " + this.message
+                : "Panic [VAEL_ERROR_PANIC]";
+        }
+    }
+
+    /** Throw a `Panic` defect with `message` and optional `cause`. */
+    function panic(message, cause) {
+        if (arguments.length >= 2) {
+            throw new Panic(message, { __proto__: null, cause });
+        }
+        throw new Panic(message);
+    }
+
+    /** Return whether `value` is an unforgeable `Panic` instance. */
+    function isPanic(value) {
+        return weakSetHas(panicErrors, value);
+    }
+
+    /**
+     * Branded `TaggedError` wrapping an unknown thrown value captured by
+     * `tryCatch`, `tryCatchSync`, or `failFrom`.
+     */
+    class UnhandledError extends VaelError {
+        constructor(cause, message) {
+            const msg =
+                message !== undefined
+                    ? toNativeString(message)
+                    : cause instanceof NativeError &&
+                        typeof cause.message === "string" &&
+                        cause.message.length > 0
+                      ? cause.message
+                      : formatSummary(cause);
+            super(msg, {
+                __proto__: null,
+                code: "VAEL_ERROR_UNHANDLED",
+                cause,
+            });
+            defineOwnData(this, "name", "UnhandledError", false, false);
+            defineOwnData(this, "_tag", "UnhandledError", true, false, false);
+            setPrototypeOf(this, new.target.prototype);
+            weakSetAdd(taggedErrors, this);
+        }
+
+        static is(value) {
+            return weakSetHas(taggedErrors, value) && value instanceof this;
+        }
+    }
+    defineOwnData(UnhandledError, "tag", "UnhandledError", true, false, false);
+
+    /** Branded `TaggedError` raised when an operation exceeds its timeout. */
+    class TimeoutError extends VaelError {
+        constructor(options) {
+            if (options === null || options === undefined || typeof options !== "object") {
+                throw new NativeTypeError("TimeoutError options must be an object");
+            }
+            const timeoutMs = readOwn(options, "timeoutMs");
+            if (typeof timeoutMs !== "number") {
+                throw new NativeTypeError("TimeoutError timeoutMs must be a number");
+            }
+            if (!numberIsFinite(timeoutMs) || timeoutMs < 0) {
+                throw new NativeRangeError(
+                    "TimeoutError timeoutMs must be a finite non-negative number",
+                );
+            }
+            const rawMsg = readOwn(options, "message");
+            const msg =
+                rawMsg !== undefined
+                    ? toNativeString(rawMsg)
+                    : "Operation timed out after " + timeoutMs + "ms";
+
+            const opts = { __proto__: null, code: "VAEL_TIMEOUT" };
+            if (hasOwn(options, "cause")) {
+                opts.cause = options.cause;
+            }
+            super(msg, opts);
+
+            defineOwnData(this, "name", "TimeoutError", false, false);
+            defineOwnData(this, "_tag", "TimeoutError", true, false, false);
+            defineOwnData(this, "timeoutMs", timeoutMs, true, false);
+            setPrototypeOf(this, new.target.prototype);
+            weakSetAdd(taggedErrors, this);
+        }
+
+        static is(value) {
+            return weakSetHas(taggedErrors, value) && value instanceof this;
+        }
+    }
+    defineOwnData(TimeoutError, "tag", "TimeoutError", true, false, false);
+
+    /** Branded `TaggedError` raised when a cancellable operation is aborted. */
+    class CancelledError extends VaelError {
+        constructor(options) {
+            assertOptionalOptions(options, "CancelledError");
+            const hasReason =
+                options != null &&
+                hasOwn(options, "reason") &&
+                options.reason !== undefined;
+            const reason = hasReason ? options.reason : undefined;
+            const rawMsg = options != null ? readOwn(options, "message") : undefined;
+            let msg;
+            if (rawMsg !== undefined) {
+                msg = toNativeString(rawMsg);
+            } else if (
+                hasReason &&
+                reason instanceof NativeError &&
+                typeof reason.message === "string" &&
+                reason.message.length > 0
+            ) {
+                msg = reason.message;
+            } else if (typeof reason === "string" && reason.length > 0) {
+                msg = reason;
+            } else {
+                msg = "Operation cancelled";
+            }
+
+            const opts = { __proto__: null, code: "VAEL_CANCELLED" };
+            if (options != null && hasOwn(options, "cause")) {
+                opts.cause = options.cause;
+            }
+            super(msg, opts);
+
+            defineOwnData(this, "name", "CancelledError", false, false);
+            defineOwnData(this, "_tag", "CancelledError", true, false, false);
+            if (options != null && hasOwn(options, "reason")) {
+                defineOwnData(this, "reason", options.reason, true, false);
+            }
+            setPrototypeOf(this, new.target.prototype);
+            weakSetAdd(taggedErrors, this);
+        }
+
+        static is(value) {
+            return weakSetHas(taggedErrors, value) && value instanceof this;
+        }
+    }
+    defineOwnData(CancelledError, "tag", "CancelledError", true, false, false);
+
+    /** Check whether `value` is an unforgeable branded `TaggedError` (and optional `tag`). */
+    function isTaggedError(value, tag) {
+        if (!weakSetHas(taggedErrors, value)) return false;
+        if (tag !== undefined) {
+            if (typeof tag !== "string") {
+                throw new NativeTypeError("isTaggedError tag must be a string");
+            }
+            return value._tag === tag;
+        }
+        return true;
+    }
+
+    /** Check whether `value` is an error-like object carrying a string `code` (matching `code` if provided). */
+    function hasCode(value, code) {
+        if (code !== undefined && typeof code !== "string") {
+            throw new NativeTypeError("hasCode code must be a string");
+        }
+        if (value === null || typeof value !== "object") return false;
+        const valueCode = safeRead(value, "code");
+        if (typeof valueCode !== "string") return false;
+        return code === undefined ? true : valueCode === code;
+    }
+
+    /** Exhaustively match a branded `TaggedError` by `_tag`; throws `Panic` if unbranded or unhandled. */
+    function matchError(error, handlers) {
+        if (handlers === null || typeof handlers !== "object") {
+            throw new NativeTypeError("matchError handlers must be an object");
+        }
+        if (!weakSetHas(taggedErrors, error)) {
+            throw new Panic("matchError expected a branded TaggedError instance", {
+                __proto__: null,
+                cause: error,
+            });
+        }
+        const tag = error._tag;
+        if (!hasOwn(handlers, tag) || typeof handlers[tag] !== "function") {
+            throw new Panic("Unhandled error tag in matchError: " + tag, {
+                __proto__: null,
+                cause: error,
+            });
+        }
+        return handlers[tag](error);
+    }
+
+    /**
+     * Partially match a branded `TaggedError` by `_tag`, invoking `onFallback`
+     * when no handler is defined (or when a handler property is `undefined`).
+     */
+    function matchErrorPartial(error, handlers, onFallback) {
+        if (handlers === null || typeof handlers !== "object") {
+            throw new NativeTypeError("matchErrorPartial handlers must be an object");
+        }
+        if (typeof onFallback !== "function") {
+            throw new NativeTypeError("matchErrorPartial onFallback must be a function");
+        }
+        if (!weakSetHas(taggedErrors, error)) {
+            throw new Panic("matchErrorPartial expected a branded TaggedError instance", {
+                __proto__: null,
+                cause: error,
+            });
+        }
+        const tag = error._tag;
+        if (hasOwn(handlers, tag)) {
+            const handler = handlers[tag];
+            if (handler !== undefined) {
+                if (typeof handler !== "function") {
+                    throw new NativeTypeError(
+                        "matchErrorPartial handler for " + tag + " must be a function",
+                    );
+                }
+                return handler(error);
+            }
+        }
+        return onFallback(error);
+    }
+
+    /**
+     * Collect the breadth-first, depth-bounded, cycle-safe cause chain starting
+     * at `error` (traversing `.cause`, `SuppressedError`/`.suppressed`, and
+     * `AggregateError.errors`).
+     */
+    function causeChain(error, maxDepth = DEFAULT_CAUSE_DEPTH) {
+        if (typeof maxDepth !== "number" || numberIsNaN(maxDepth)) {
+            throw new NativeTypeError("causeChain maxDepth must be a number");
+        }
+        if (!numberIsInteger(maxDepth) || maxDepth < 0) {
+            throw new NativeRangeError("causeChain maxDepth must be a non-negative integer");
+        }
+        if (error === undefined || error === null) {
+            return [];
+        }
+
+        const out = [];
+        const visited = new makeSet();
+        const queue = [{ node: error, depth: 0 }];
+        let head = 0;
+
+        while (head < queue.length && out.length < MAX_CAUSE_NODES) {
+            const entry = queue[head];
+            head += 1;
+            const node = entry.node;
+            const depth = entry.depth;
+
+            if (node === undefined || node === null) continue;
+            if (typeof node === "object" || typeof node === "function") {
+                if (setHas(visited, node)) continue;
+                setAdd(visited, node);
+            }
+
+            arrayPush(out, node);
+
+            if (depth >= maxDepth || typeof node !== "object") continue;
+
+            if (safeHasProp(node, "cause")) {
+                const nextCause = safeRead(node, "cause");
+                if (nextCause !== undefined && nextCause !== null) {
+                    arrayPush(queue, { node: nextCause, depth: depth + 1 });
+                }
+            }
+
+            const hasSuppressed = safeHasProp(node, "suppressed");
+            const isSuppressedError =
+                NativeSuppressedError !== null && node instanceof NativeSuppressedError;
+            if ((hasSuppressed || isSuppressedError) && safeHasProp(node, "error")) {
+                const innerErr = safeRead(node, "error");
+                if (innerErr !== undefined && innerErr !== null) {
+                    arrayPush(queue, { node: innerErr, depth: depth + 1 });
+                }
+            }
+            if (hasSuppressed) {
+                const suppressedVal = safeRead(node, "suppressed");
+                if (suppressedVal !== undefined && suppressedVal !== null) {
+                    arrayPush(queue, { node: suppressedVal, depth: depth + 1 });
+                }
+            }
+
+            const errorsArr = safeRead(node, "errors");
+            if (isArray(errorsArr)) {
+                for (
+                    let i = 0;
+                    i < errorsArr.length && queue.length < MAX_CAUSE_NODES * 2;
+                    i++
+                ) {
+                    const subErr = errorsArr[i];
+                    if (subErr !== undefined && subErr !== null) {
+                        arrayPush(queue, { node: subErr, depth: depth + 1 });
+                    }
+                }
+            }
+        }
+
+        return out;
+    }
+
+    function isErrorConstructor(fn) {
+        if (fn === NativeError) return true;
+        const proto = safeRead(fn, "prototype");
+        if (proto === null || typeof proto !== "object") return false;
+        return proto instanceof NativeError || typeof fn.is === "function";
+    }
+
+    /**
+     * Walk `causeChain(error)` and return the first entry matching `matcher`
+     * (either an `Error`/`TaggedError` constructor or a predicate function).
+     */
+    function findCause(error, matcher) {
+        if (typeof matcher !== "function") {
+            throw new NativeTypeError(
+                "findCause matcher must be an error constructor or predicate function",
+            );
+        }
+        const chain = causeChain(error);
+        if (isErrorConstructor(matcher)) {
+            const useIs =
+                typeof matcher.is === "function" &&
+                (matcher === Panic ||
+                    getPrototypeOf(matcher) === VaelError ||
+                    matcher.prototype instanceof VaelError);
+            for (let i = 0; i < chain.length; i++) {
+                const item = chain[i];
+                if (useIs ? matcher.is(item) : item instanceof matcher) {
+                    return item;
+                }
+            }
+            return undefined;
+        }
+        for (let i = 0; i < chain.length; i++) {
+            const item = chain[i];
+            if (matcher(item)) {
+                return item;
+            }
+        }
+        return undefined;
+    }
+
+    /** Format an error and its bounded cause chain into human-readable text. */
+    function formatError(error, options) {
+        assertOptionalOptions(options, "formatError");
+        const includeStack =
+            options != null ? Boolean(readOwn(options, "includeStack")) : false;
+        const rawMaxDepth = options != null ? readOwn(options, "maxDepth") : undefined;
+        const maxDepth = rawMaxDepth !== undefined ? rawMaxDepth : DEFAULT_CAUSE_DEPTH;
+
+        const chain = causeChain(error, maxDepth);
+        if (chain.length === 0) return formatSummary(error);
+
+        const lines = [];
+        for (let i = 0; i < chain.length; i++) {
+            const item = chain[i];
+            let entryText;
+            if (item !== null && typeof item === "object") {
+                const code = safeRead(item, "code");
+                const name = safeRead(item, "name");
+                const tag = safeRead(item, "_tag");
+                const msg = safeRead(item, "message");
+                const codePrefix =
+                    typeof code === "string" && code.length > 0 ? "[" + code + "] " : "";
+                const label =
+                    typeof name === "string" && name.length > 0
+                        ? name
+                        : typeof tag === "string" && tag.length > 0
+                          ? tag
+                          : "Error";
+                if (typeof msg === "string") {
+                    entryText =
+                        msg.length > 0 ? codePrefix + label + ": " + msg : codePrefix + label;
+                } else {
+                    entryText = codePrefix + formatSummary(item);
+                }
+                if (includeStack) {
+                    const stack = safeRead(item, "stack");
+                    if (typeof stack === "string" && stack.length > 0) {
+                        entryText += "\n" + stack;
+                    }
+                }
+            } else {
+                entryText = formatSummary(item);
+            }
+            arrayPush(lines, i === 0 ? entryText : "  Caused by: " + entryText);
+        }
+        return arrayJoin(lines, "\n");
+    }
+
+    return freeze({
+        CancelledError,
+        Panic,
+        TaggedError,
+        TimeoutError,
+        UnhandledError,
+        VaelError,
+        causeChain,
+        findCause,
+        formatError,
+        hasCode,
+        isPanic,
+        isTaggedError,
+        matchError,
+        matchErrorPartial,
+        panic,
+    });
+})

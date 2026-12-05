@@ -80,12 +80,16 @@ pub mod assert;
 pub mod chars;
 #[cfg(feature = "console")]
 pub mod console;
+#[cfg(feature = "error")]
+pub mod error;
 #[cfg(feature = "fmt")]
 pub mod fmt;
 #[cfg(feature = "os")]
 pub mod os;
 #[cfg(feature = "path")]
 pub mod path;
+#[cfg(feature = "results")]
+pub mod results;
 #[cfg(feature = "slices")]
 pub mod slices;
 #[cfg(feature = "strings")]
@@ -105,6 +109,8 @@ pub static MODULES: &[BuiltinModule] = &[
     chars::MODULE,
     #[cfg(feature = "console")]
     console::MODULE,
+    #[cfg(feature = "error")]
+    error::MODULE,
     #[cfg(feature = "fmt")]
     fmt::MODULE,
     #[cfg(feature = "fmt")]
@@ -121,6 +127,8 @@ pub static MODULES: &[BuiltinModule] = &[
     os::MODULE,
     #[cfg(feature = "path")]
     path::MODULE,
+    #[cfg(feature = "results")]
+    results::MODULE,
     #[cfg(feature = "slices")]
     slices::MODULE,
     #[cfg(feature = "strings")]
@@ -237,6 +245,24 @@ mod tests {
             assert!(module("vael:console").is_none());
         }
 
+        #[cfg(feature = "error")]
+        {
+            assert_eq!(
+                module("vael:error").map(|builtin| builtin.specifier),
+                Some("vael:error")
+            );
+            assert!(module("error").is_none());
+            assert!(module("VAEL:error").is_none());
+            assert!(module("vael:error?x").is_none());
+            assert!(module("vael:error#x").is_none());
+            assert_eq!(error::MODULE.specifier, "vael:error");
+            assert_eq!(error::MODULE.backend, Backend::Ecmascript);
+        }
+        #[cfg(not(feature = "error"))]
+        {
+            assert!(module("vael:error").is_none());
+        }
+
         #[cfg(feature = "fmt")]
         {
             for specifier in [
@@ -322,6 +348,24 @@ mod tests {
         #[cfg(not(feature = "path"))]
         {
             assert!(module("vael:path").is_none());
+        }
+
+        #[cfg(feature = "results")]
+        {
+            assert_eq!(
+                module("vael:results").map(|builtin| builtin.specifier),
+                Some("vael:results")
+            );
+            assert!(module("results").is_none());
+            assert!(module("VAEL:results").is_none());
+            assert!(module("vael:results?x").is_none());
+            assert!(module("vael:results#x").is_none());
+            assert_eq!(results::MODULE.specifier, "vael:results");
+            assert_eq!(results::MODULE.backend, Backend::Ecmascript);
+        }
+        #[cfg(not(feature = "results"))]
+        {
+            assert!(module("vael:results").is_none());
         }
 
         #[cfg(feature = "slices")]
@@ -415,9 +459,11 @@ mod tests {
             feature = "assert",
             feature = "chars",
             feature = "console",
+            feature = "error",
             feature = "fmt",
             feature = "os",
             feature = "path",
+            feature = "results",
             feature = "slices",
             feature = "strings",
             feature = "test",
@@ -439,6 +485,7 @@ mod tests {
                 "vael:ansi"
                 | "vael:assert"
                 | "vael:console"
+                | "vael:error"
                 | "vael:fmt"
                 | "vael:fmt/printf"
                 | "vael:fmt/inspect"
@@ -446,6 +493,7 @@ mod tests {
                 | "vael:fmt/bytes"
                 | "vael:fmt/duration"
                 | "vael:path"
+                | "vael:results"
                 | "vael:slices"
                 | "vael:test" => {
                     assert_eq!(builtin.backend, Backend::Ecmascript)

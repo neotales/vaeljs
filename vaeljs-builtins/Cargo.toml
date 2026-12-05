@@ -30,6 +30,9 @@ chars = ["dep:unicode-general-category"]
 # The shared `vael:console` ECMAScript installer, ESM wrapper, and descriptor.
 # Zero engine dependencies and zero I/O; each engine supplies a print hook.
 console = []
+# The shared `vael:error` ECMAScript installer, ESM wrapper, and descriptor.
+# Zero engine dependencies and zero I/O.
+error = []
 # The shared `vael:fmt` (`vael:fmt`, `vael:fmt/printf`, `vael:fmt/inspect`,
 # `vael:fmt/strip-ansi-code`, `vael:fmt/bytes`, `vael:fmt/duration`) ECMAScript
 # installer, ESM wrappers, and descriptors. Zero engine dependencies and zero
@@ -41,6 +44,10 @@ os = []
 # The shared `vael:path` ECMAScript implementation, ESM wrapper, and Rust host
 # helpers (`is_windows`, `current_dir`). Zero engine dependencies.
 path = []
+# The shared `vael:results` ECMAScript installer, ESM wrapper, and descriptor.
+# Zero engine dependencies and zero I/O; depends on `error` for `Panic`,
+# `UnhandledError`, `CancelledError`, and `isTaggedError`.
+results = ["error"]
 # The shared `vael:slices` ECMAScript implementation and ESM wrapper. It depends
 # on `chars` because `CharSlice` captures `chars.toUpper` and `chars.toLower`.
 slices = ["chars"]
