@@ -92,14 +92,50 @@ tagged checkout:
    ```bash
    ./eng/publish-crates.sh --wait-rate-limit 60
    ```
+   Or publish in smaller manual batches using `--max-crates` (and `--new-crate-burst 0`
+   when resuming immediately after an earlier depleted burst):
+   ```bash
+   # Batch 1: publish the initial 5-crate burst and exit 0
+   ./eng/publish-crates.sh --max-crates 5
+
+   # Batch 2: resume immediately, waiting 610s before the next brand-new crate
+   ./eng/publish-crates.sh --from vaeljs-messaging-core --new-crate-burst 0 --max-crates 5
+   ```
    **Rate-limit & index-lag behavior:**
-   - crates.io enforces strict burst limits when publishing brand-new crates.
-   - Whenever `cargo publish` fails with HTTP `429` / `Too Many Requests` /
-     `rate limit` / `Please try again after ...`, `eng/publish-crates.sh` invokes
-     `eng/package-preflight.py --parse-rate-limit` to parse the server's
-     `Please try again after <HTTP-date>` timestamp (`ceil(retry_at - now) + 5`s,
-     with a floor of `--wait-rate-limit`, minimum **60 seconds**), logs the
-     exact wait duration, sleeps, and retries.
+   - crates.io enforces two distinct rate-limit tiers:
+     1. **Brand-new crates** (first-time publish, `HTTP 404` on
+        `GET /api/v1/crates/<crate>`): burst of **5** new crates, then **1 new
+        crate every 10 minutes (600s)** (~100 minutes total for all 15
+        brand-new crates).
+     2. **Existing crate versions** (`HTTP 200` on
+        `GET /api/v1/crates/<crate>`): burst of **30** versions, then **1
+        version every 1 minute (60s)**, so all 15 crates in future `alpha.5`+
+        releases fit within the 30-crate burst and publish without the
+        10-minute cooldown.
+   - After confirming `<crate>/<version>` is not already published (`HTTP 200`),
+     `eng/publish-crates.sh` checks `GET https://crates.io/api/v1/crates/<crate>`:
+     - `404` marks the crate as brand-new and enables proactive token-bucket
+       pacing once `--new-crate-burst` (default `5`) new crates have been
+       published in the current run, sleeping until `--new-crate-cooldown`
+       (default `610s` = 10 min + 10s clock-skew buffer; `0` disables proactive
+       sleep) has elapsed since crate #1 (after the burst) or the previous new
+       crate, and printing the exact UTC resume timestamp.
+     - `200` marks the crate as **existing**, so future releases (e.g., `alpha.5`+)
+       **automatically skip** the 10-minute new-crate cooldown and publish
+       without multi-minute waits.
+     - `--dry-run` never performs proactive 10-minute sleeps.
+     - `--max-crates <n>` stops cleanly with exit `0` after publishing `<n>`
+       crates in that invocation (default publishes all remaining crates
+       continuously).
+   - Whenever `cargo publish` hits a reactive HTTP `429` / `Too Many Requests` /
+     `rate limit`, `eng/publish-crates.sh` invokes
+     `eng/package-preflight.py --parse-rate-limit` to parse RFC 2822 HTTP dates,
+     ISO-8601/RFC 3339 timestamps (`...Z`, `+00:00`, fractional seconds), or
+     relative durations (`try again in 10 minutes`, `try again in 598 seconds`,
+     `Retry-After: 600`) with a `+5s` safety buffer. Unparsed bare `429`
+     responses fall back to `--wait-rate-limit` (default `60s`) for existing
+     crates and `max(--wait-rate-limit, --new-crate-cooldown)` (default `610s`)
+     for brand-new crates, logging the exact UTC resume timestamp before sleeping.
    - Whenever an immediately preceding sibling has not yet propagated into the
      crates.io sparse index, `eng/package-preflight.py --classify` verifies the
      failure is strictly an unpublished workspace sibling at the shared version
@@ -160,7 +196,9 @@ Pushing `vX.Y.Z` triggers **both**:
 - [`.github/workflows/publish-crates.yml`](.github/workflows/publish-crates.yml) —
   runs preflight checks, verifies `github.ref_name == "vX.Y.Z"`, exchanges an
   OIDC token via `rust-lang/crates-io-auth-action`, and publishes all 15 crates
-  in topological order.
+  in topological order. Because all 15 crates already exist after initial
+  bootstrap, `eng/publish-crates.sh` automatically skips the 10-minute
+  brand-new crate cooldown on subsequent tag-driven releases.
 
 Triggering `publish-crates.yml` via `workflow_dispatch` runs only the read-only
 `check` job (dry-run preflight) and **never publishes**.
@@ -175,7 +213,9 @@ Triggering `publish-crates.yml` via `workflow_dispatch` runs only the read-only
   `https://crates.io/api/v1/crates/<crate>/<version>`; HTTP `200` skips the crate.
 - If a race or retry hits `"already uploaded"`, it treats that crate as done and
   continues to the next crate.
-- To resume manually from a specific crate in the 15-crate list:
+- To resume manually from a specific crate in the 15-crate list (add
+  `--new-crate-burst 0` if continuing immediately after a prior brand-new crate
+  burst was exhausted, or `--max-crates <n>` to cap the batch):
   ```bash
   ./eng/publish-crates.sh --from <crate> --wait-rate-limit 60
   ```
@@ -206,7 +246,7 @@ Triggering `publish-crates.yml` via `workflow_dispatch` runs only the read-only
 | Version drift | `version-consistency.py --verify` fails on `Cargo.toml`, wasm pin, or metadata | Run `python3 eng/version-consistency.py --set X.Y.Z && cargo update --workspace` and verify again |
 | Missing crate docs | `missing required crate file` for `README.md` or `LICENSE.md` | Restore the missing `README.md` or `LICENSE.md` in the crate directory |
 | Tag / version mismatch | `version` job fails with `tag 'v...' != expected 'v...'` | Delete/retag `vX.Y.Z` on the commit whose `Cargo.toml` version is `X.Y.Z` |
-| HTTP 429 burst rate limit | `rate limited; sleeping <N>s before retry` (at least `60s`) | Wait for automatic retry; if `--max-attempts` exhausts, re-run workflow or `./eng/publish-crates.sh --from <crate>` |
+| HTTP 429 / new-crate cooldown | `new-crate cooldown; sleeping <N>s until <UTC>` or `rate limited; sleeping <N>s until <UTC> before retry` (`>=60s` existing, `>=610s` brand-new bare 429) | Wait for automatic retry/cooldown; if `--max-attempts` exhausts or batch stopped via `--max-crates`, re-run workflow or `./eng/publish-crates.sh --from <crate> --new-crate-burst 0` |
 | Sibling index lag | `unpublished workspace sibling(s) pending crates.io index` | `publish-crates.sh` sleeps `20s` and retries; re-run if `--max-attempts` exhausts |
 | OIDC auth failure | `crates-io-auth-action` or `cargo publish` returns 401/403 | Verify Trusted Publisher (`neotales/vaeljs`, `publish-crates.yml`, empty environment) on the failing crate |
 | Non-retryable `cargo publish` failure | Compile error, tarball verification error, or external dep error | Aborts immediately with exit `1`; fix the crate on `dev`/`main` and cut a new patch release |

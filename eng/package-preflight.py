@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import email.utils
+import io
 import json
 import math
 import os
@@ -69,12 +71,41 @@ FATAL_FAILURE_MARKERS: tuple[str, ...] = (
 
 RATE_LIMIT_DETECT_RE = re.compile(
     r"(?i)(?:\bhttp(?:/[0-9.]+)?\s+429\b|\bstatus(?:\s+code)?[:\s]+429\b|\b429\s+too\s+many\s+requests\b|"
-    r"\brate[\s_-]*limit(?:ed|ing)?\b|\btoo\s+many\s+requests\b|\bplease\s+try\s+again\s+after\b)"
+    r"\brate[\s_-]*limit(?:ed|ing)?\b|\btoo\s+many\s+requests\b|\b(?:please\s+)?try\s+again\s+(?:after|in)\b|"
+    r"\bretry-after\s*:)"
 )
 RETRY_AFTER_DATE_RE = re.compile(
-    r"(?i)please\s+try\s+again\s+after\s+"
+    r"(?i)(?:(?:please\s+)?try\s+again\s+after\s+|retry-after\s*:\s*)"
     r"((?:[A-Za-z]{3},\s*)?\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+(?:GMT|UTC|[+-]\d{4}))"
 )
+RETRY_AFTER_ISO_RE = re.compile(
+    r"(?i)(?:(?:please\s+)?try\s+again\s+after\s+|retry-after\s*:\s*)"
+    r"(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:?\d{2}))"
+)
+RETRY_IN_DURATION_RE = re.compile(
+    r"(?i)\btry\s+again\s+in\s+(\d+(?:\.\d+)?)\s*"
+    r"(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\b"
+)
+RETRY_AFTER_SECONDS_RE = re.compile(
+    r"(?i)\bretry-after\s*:\s*(\d+(?:\.\d+)?)\s*(?:seconds?|secs?|s)?(?=$|[\s.,;)\]}])"
+)
+DURATION_UNIT_SECONDS: dict[str, int] = {
+    "s": 1,
+    "sec": 1,
+    "secs": 1,
+    "second": 1,
+    "seconds": 1,
+    "m": 60,
+    "min": 60,
+    "mins": 60,
+    "minute": 60,
+    "minutes": 60,
+    "h": 3600,
+    "hr": 3600,
+    "hrs": 3600,
+    "hour": 3600,
+    "hours": 3600,
+}
 
 
 def repo_root_from_script() -> pathlib.Path:
@@ -257,10 +288,14 @@ def parse_rate_limit(
     raw_output: str,
     *,
     min_wait: int = 60,
+    fallback_wait: int | None = None,
     now: datetime.datetime | None = None,
 ) -> int | None:
     if min_wait < 1:
         raise ValueError(f"min_wait must be >= 1, got {min_wait}")
+    if fallback_wait is not None and fallback_wait < 1:
+        raise ValueError(f"fallback_wait must be >= 1, got {fallback_wait}")
+    effective_fallback = min_wait if fallback_wait is None else fallback_wait
 
     cleaned = strip_ansi(raw_output)
     if not RATE_LIMIT_DETECT_RE.search(cleaned):
@@ -270,15 +305,38 @@ def parse_rate_limit(
     if ref_now.tzinfo is None:
         ref_now = ref_now.replace(tzinfo=datetime.timezone.utc)
 
-    best_wait = min_wait
+    retry_datetimes: list[datetime.datetime] = []
     for date_str in RETRY_AFTER_DATE_RE.findall(cleaned):
         try:
-            retry_at = email.utils.parsedate_to_datetime(date_str.strip())
+            retry_datetimes.append(email.utils.parsedate_to_datetime(date_str.strip()))
         except (TypeError, ValueError):
             continue
+
+    for iso_str in RETRY_AFTER_ISO_RE.findall(cleaned):
+        try:
+            retry_datetimes.append(datetime.datetime.fromisoformat(iso_str.strip()))
+        except ValueError:
+            continue
+
+    candidate_deltas: list[float] = []
+    for retry_at in retry_datetimes:
         if retry_at.tzinfo is None:
             retry_at = retry_at.replace(tzinfo=datetime.timezone.utc)
-        delta_secs = (retry_at - ref_now).total_seconds()
+        candidate_deltas.append((retry_at - ref_now).total_seconds())
+
+    for amount_str, unit in RETRY_IN_DURATION_RE.findall(cleaned):
+        multiplier = DURATION_UNIT_SECONDS.get(unit.lower())
+        if multiplier is not None:
+            candidate_deltas.append(float(amount_str) * multiplier)
+
+    for secs_str in RETRY_AFTER_SECONDS_RE.findall(cleaned):
+        candidate_deltas.append(float(secs_str))
+
+    if not candidate_deltas:
+        return max(min_wait, effective_fallback)
+
+    best_wait = min_wait
+    for delta_secs in candidate_deltas:
         candidate = max(min_wait, math.ceil(delta_secs) + 5)
         if candidate > best_wait:
             best_wait = candidate
@@ -469,10 +527,59 @@ def run_self_test(real_root: pathlib.Path) -> int:
     wait_future = parse_rate_limit(future_429, min_wait=60, now=fixed_now)
     assert wait_future is not None and wait_future >= 185, f"expected >=185s, got {wait_future}"
 
+    ten_min_dt = fixed_now + datetime.timedelta(seconds=600)
+    ten_min_http = email.utils.format_datetime(ten_min_dt, usegmt=True)
+    ten_min_429 = (
+        "error: failed to publish to registry at https://crates.io\n\n"
+        "Caused by:\n"
+        "  the remote server responded with an error (status 429 Too Many Requests): "
+        f"You have published too many new crates in a short period of time. Please try again after {ten_min_http} or email help@crates.io.\n"
+    )
+    wait_ten_min = parse_rate_limit(ten_min_429, min_wait=60, now=fixed_now)
+    assert wait_ten_min is not None and wait_ten_min >= 605, f"expected >=605s, got {wait_ten_min}"
+
+    iso_z_429 = (
+        "HTTP/1.1 429 Too Many Requests\n"
+        "Please try again after 2026-12-04T18:10:00Z\n"
+    )
+    wait_iso_z = parse_rate_limit(iso_z_429, min_wait=60, now=fixed_now)
+    assert wait_iso_z is not None and wait_iso_z >= 605, f"expected >=605s for ISO Z, got {wait_iso_z}"
+
+    iso_offset_429 = "Please try again after 2026-12-04T18:10:00.250+00:00"
+    wait_iso_offset = parse_rate_limit(iso_offset_429, min_wait=60, now=fixed_now)
+    assert wait_iso_offset is not None and wait_iso_offset >= 606, (
+        f"expected >=606s for fractional ISO +00:00, got {wait_iso_offset}"
+    )
+
+    rel_min_429 = "status 429 Too Many Requests: try again in 10 minutes"
+    wait_rel_min = parse_rate_limit(rel_min_429, min_wait=60, now=fixed_now)
+    assert wait_rel_min is not None and wait_rel_min >= 605, f"expected >=605s, got {wait_rel_min}"
+
+    rel_sec_429 = "try again in 598 seconds"
+    wait_rel_sec = parse_rate_limit(rel_sec_429, min_wait=60, now=fixed_now)
+    assert wait_rel_sec is not None and wait_rel_sec >= 603, f"expected >=603s, got {wait_rel_sec}"
+
+    retry_after_429 = "HTTP/1.1 429 Too Many Requests\nRetry-After: 300\n"
+    wait_retry_after = parse_rate_limit(retry_after_429, min_wait=60, now=fixed_now)
+    assert wait_retry_after is not None and wait_retry_after >= 305, (
+        f"expected >=305s for Retry-After: 300, got {wait_retry_after}"
+    )
+
+    assert parse_rate_limit(bare_429, min_wait=610, now=fixed_now) == 610
+    assert parse_rate_limit(bare_429, min_wait=60, fallback_wait=610, now=fixed_now) == 610
+
     short_dt = fixed_now + datetime.timedelta(seconds=12)
     short_http = email.utils.format_datetime(short_dt, usegmt=True)
     short_429 = f"Please try again after {short_http}"
     assert parse_rate_limit(short_429, min_wait=60, now=fixed_now) == 60
+
+    short_45_dt = fixed_now + datetime.timedelta(seconds=45)
+    short_45_http = email.utils.format_datetime(short_45_dt, usegmt=True)
+    short_45_429 = (
+        "status 429 Too Many Requests: "
+        f"Please try again after {short_45_http} or email help@crates.io."
+    )
+    assert parse_rate_limit(short_45_429, min_wait=60, fallback_wait=610, now=fixed_now) == 60
 
     past_dt = fixed_now - datetime.timedelta(seconds=45)
     past_http = email.utils.format_datetime(past_dt, usegmt=True)
@@ -492,12 +599,18 @@ def run_self_test(real_root: pathlib.Path) -> int:
         log_rl = pathlib.Path(tmp) / "rate.log"
         log_rl.write_text(bare_429, encoding="utf-8")
         assert main(["--parse-rate-limit", str(log_rl), "--min-wait", "60"]) == 0
+        assert main(["--parse-rate-limit", str(log_rl), "--min-wait", "610"]) == 0
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            assert main(["--parse-rate-limit", str(log_rl), "--min-wait", "60", "--fallback-wait", "610"]) == 0
+        assert buf.getvalue().strip() == "610", f"expected CLI 610, got {buf.getvalue()!r}"
+        assert main(["--parse-rate-limit", str(log_rl), "--min-wait", "60", "--fallback-wait", "0"]) == 1
 
         log_non_rl = pathlib.Path(tmp) / "compile.log"
         log_non_rl.write_text(non_429, encoding="utf-8")
         assert main(["--parse-rate-limit", str(log_non_rl), "--min-wait", "60"]) == 1
 
-    print("package-preflight.py self-test: PASS (order + 10 classify + 5 rate-limit + CLI checks)")
+    print("package-preflight.py self-test: PASS (order + 10 classify + 14 rate-limit + CLI checks)")
     return 0
 
 
@@ -512,6 +625,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--status", type=int, help="Cargo exit status (required with --classify).")
     parser.add_argument("--parse-rate-limit", metavar="FILE", type=pathlib.Path, help="Parse rate limit wait seconds.")
     parser.add_argument("--min-wait", type=int, default=60, help="Minimum sleep seconds for rate limits (default: 60).")
+    parser.add_argument(
+        "--fallback-wait",
+        type=int,
+        default=None,
+        help="Fallback sleep seconds for bare 429 without timestamp (default: --min-wait).",
+    )
     parser.add_argument("--self-test", action="store_true", help="Run offline unit tests.")
     parser.add_argument("--root", type=pathlib.Path, default=None, help="Override repository root path.")
     args = parser.parse_args(argv)
@@ -551,7 +670,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.parse_rate_limit is not None:
         raw = args.parse_rate_limit.read_text(encoding="utf-8", errors="replace")
         try:
-            wait_secs = parse_rate_limit(raw, min_wait=args.min_wait)
+            wait_secs = parse_rate_limit(raw, min_wait=args.min_wait, fallback_wait=args.fallback_wait)
         except ValueError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
