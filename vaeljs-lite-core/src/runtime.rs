@@ -1560,10 +1560,7 @@ impl Runtime {
             return Ok(());
         }
         match result {
-            Ok(()) => {
-                self.clear_timer_roots();
-                self.report_unhandled_rejections(display_name)
-            }
+            Ok(()) => self.report_unhandled_rejections(display_name),
             Err(error) => {
                 self.clear_timer_roots();
                 self.clear_rejection_roots();

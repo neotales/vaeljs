@@ -177,7 +177,7 @@ jobs:
       - name: Verify vaeljs-core solo-feature compilation and clippy
         run: |
           set -euo pipefail
-          for feat in node-compat vael-redis vael-nats vael-amqp; do
+          for feat in node-compat vael-redis vael-nats vael-amqp vael-error vael-results vael-concurrency vael-resilience; do
             cargo check --locked -p vaeljs-core --no-default-features --features "${feat}" --all-targets
             cargo clippy --locked -p vaeljs-core --no-default-features --features "${feat}" --all-targets -- -D warnings
           done
@@ -297,17 +297,18 @@ jobs:
       - name: Test vaeljs-lite-core (--no-default-features)
         run: cargo test --locked -p vaeljs-lite-core --no-default-features
 
-      - name: Verify vaeljs-lite-core solo-feature compilation
+      - name: Verify vaeljs-lite-core solo-feature compilation and clippy
         run: |
           set -euo pipefail
-          for feat in vael-fs node-compat vael-archive vael-os vael-crypto vael-ssh; do
+          for feat in vael-fs node-compat vael-archive vael-os vael-crypto vael-ssh vael-error vael-results vael-concurrency vael-resilience timers; do
             cargo check --locked -p vaeljs-lite-core --no-default-features --features "${feat}" --all-targets
+            cargo clippy --locked -p vaeljs-lite-core --no-default-features --features "${feat}" --all-targets -- -D warnings
           done
 
       - name: Test vaeljs-lite-core without vael-archive
         run: |
           cargo test --locked -p vaeljs-lite-core --no-default-features \
-            --features "vael-ansi,vael-assert,vael-chars,vael-console,vael-crypto,vael-exec,vael-fetch,vael-fmt,vael-fs,vael-os,vael-path,vael-slices,vael-ssh,vael-strings,vael-template,vael-test,vael-uuid,node-compat,typescript,remote,npm"
+            --features "timers,vael-ansi,vael-assert,vael-chars,vael-concurrency,vael-console,vael-crypto,vael-error,vael-exec,vael-fetch,vael-fmt,vael-fs,vael-os,vael-path,vael-resilience,vael-results,vael-slices,vael-ssh,vael-strings,vael-template,vael-test,vael-uuid,node-compat,typescript,remote,npm"
 
       - name: Run shared JS/TS tests on vjs-lite
         run: |
@@ -335,6 +336,7 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo test --locked --manifest-path vaeljs-playground-wasm/Cargo.toml
           cargo clippy --locked --manifest-path vaeljs-playground-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked -p vaeljs-lite-core --target wasm32-unknown-unknown --no-default-features --features "vael-error,vael-results,vael-concurrency,vael-resilience,timers" -- -D warnings
 
   engine-isolation:
     name: Engine Graph Isolation

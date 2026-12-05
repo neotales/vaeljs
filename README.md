@@ -43,8 +43,8 @@ Remote loading (`https:`, `gh:`, `github:`, `jsr:`, and network `npm:` fetches) 
 | **JS Engine** | V8 (`deno_core 0.413.0`) | QuickJS-NG (`rquickjs 0.15.0`) |
 | **Rust `Vael.engine`** | `"vael"` | `"vael-lite"` |
 | **Erasable `.ts` / `.mts`** | Yes (`deno_ast`) | Yes (`deno_ast`, opt-outable) |
-| **Async I/O, Timers & Server** | Yes (Tokio + Hyper + `vael:http` / `vael:db` / `vael:cron`) | Job queue only (no host timers or TCP server) |
-| **Built-in Modules** | 72 default (`33 vael:*` + `39 node:*`; +3 opt-in `vael:{redis,nats,amqp}`; 75 total) | 54 total (`27 vael:*` + `27 node:*`, opt-outable) |
+| **Async I/O, Timers & Server** | Yes (Tokio + Hyper + `vael:http` / `vael:db` / `vael:cron`) | Zero-Tokio native timers (`vael:concurrency`, `vael:resilience`) + job queue (no TCP/HTTP server or `vael:test` timeout) |
+| **Built-in Modules** | 77 default (`38 vael:*` + `39 node:*`; +3 opt-in `vael:{redis,nats,amqp}`; 80 total) | 59 total (`32 vael:*` + `27 node:*`, opt-outable) |
 | **`npm:`, Remote & `vael.jsonc`** | Yes (`npm:`, `jsr:`, `gh:`/`github:`, `https:`, `vael.jsonc`; remote opt-in) | Yes (`npm:`, `jsr:`, `gh:`/`github:`, `https:`, `vael.jsonc`; blocking `ureq` + `rustls`, opt-outable) |
 | **Embedding Footprint** | Full V8 + Tokio + Hyper (`vaeljs-core`) | Small, zero-V8 / zero-Tokio / zero-Hyper (`vaeljs-lite-core`, `--no-default-features`) |
 
@@ -68,6 +68,9 @@ Built-ins are imported strictly by canonical `vael:*` or `node:*` specifiers (ba
 | `vael:os`, `vael:os/dirs`, `vael:path` | Host target constants, OS release probe, XDG/SpecialFolder dirs, and lexical POSIX/Win32 paths | Both | [vael:os](https://vaeljs.com/modules/vael-os/), [vael:path](https://vaeljs.com/modules/vael-path/) |
 | `vael:chars`, `vael:strings`, `vael:slices` | Unicode char classes, Unicode 16.0 case-folding, live array/char slices | Both | [vael:chars](https://vaeljs.com/modules/vael-chars/), [vael:strings](https://vaeljs.com/modules/vael-strings/), [vael:slices](https://vaeljs.com/modules/vael-slices/) |
 | `vael:test`, `vael:assert` | Registration test runner and structural/Promise assertions | Both | [vael:test](https://vaeljs.com/modules/vael-test/), [vael:assert](https://vaeljs.com/modules/vael-assert/) |
+| `vael:error`, `vael:results` | Tagged errors, cause chains, `Panic`, anti-Thenable `Result` (`Ok`/`Fail`), `gen`/`step`, `tryCatch` | Both | [all modules](https://vaeljs.com/modules/overview/) |
+| `vael:concurrency` | Structured scopes (`Scope`/`scoped`), `CancellationSource`, `all`/`map`/`race`, `Semaphore`/`Mutex`/`Queue`, `sleep`/`timeout` | Both | [all modules](https://vaeljs.com/modules/overview/) |
+| `vael:resilience`, `vael:resilience/http` | `Pipeline`, `Policy`, `CircuitBreaker`, `Bulkhead`, `RateLimiter`, `retry`, `ManualClock`, HTTP retry helpers | Both | [all modules](https://vaeljs.com/modules/overview/) |
 | `vael:cron`, `vael:console`, `vael:stdio`, `vael:uuid` | UTC cron (`vjs`), formatted console, stdio (`vjs`), UUID v4/v7 | Both / `vjs` | [vael:cron](https://vaeljs.com/modules/vael-cron/), [vael:console](https://vaeljs.com/modules/vael-console/), [vael:stdio](https://vaeljs.com/modules/vael-stdio/), [vael:uuid](https://vaeljs.com/modules/vael-uuid/) |
 | `node:*` | `assert` (`strict`), `async_hooks` (`vjs`), `buffer`, `child_process`, `console`, `crypto`, `diagnostics_channel`, `dns` (`promises`, `vjs`), `events`, `fs`, `fs/promises` (`vjs`), `http` (`vjs`), `https` (`vjs`), `module`, `net` (`vjs`), `os`, `path` (`posix`, `win32`), `perf_hooks`, `process`, `querystring`, `readline` (`promises`, `vjs`), `stream` (`promises`, `web`, `consumers`), `string_decoder`, `timers` (`promises`, `vjs`), `tls` (`vjs`), `tty`, `url`, `util` (`types`), `zlib` | Both | [all modules](https://vaeljs.com/modules/overview/) |
 
@@ -104,7 +107,7 @@ fn main() -> Result<(), vaeljs_lite_core::Error> {
 }
 ```
 
-Default features include `remote` (blocking `ureq` + `rustls`, zero Tokio/hyper), `npm`, `node-compat`, `typescript`, and sync `vael:*` modules; opt out with `--no-default-features` and enable only what you need (`vael-fs`, `vael-crypto`, `vael-template`, `manifest`, `remote`, `npm`, `typescript`, etc.). See the [Embedding Guide](https://vaeljs.com/guides/embedding-vaeljs-lite/).
+Default features include `timers` (zero-Tokio native timers), `remote` (blocking `ureq` + `rustls`, zero Tokio/hyper), `npm`, `node-compat`, `typescript`, and shared/sync `vael:*` modules; opt out with `--no-default-features` and enable only what you need (`timers`, `vael-fs`, `vael-crypto`, `vael-error`, `vael-results`, `vael-concurrency`, `vael-resilience`, `vael-template`, `manifest`, `remote`, `npm`, `typescript`, etc.). See the [Embedding Guide](https://vaeljs.com/guides/embedding-vaeljs-lite/).
 
 ## Building & Testing from Source
 

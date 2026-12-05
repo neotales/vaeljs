@@ -17,6 +17,7 @@
             ? Object.hasOwn
             : Function.prototype.call.bind(Object.prototype.hasOwnProperty);
     const arrayPush = Function.prototype.call.bind(Array.prototype.push);
+    const arrayPop = Function.prototype.call.bind(Array.prototype.pop);
     const arraySlice = Function.prototype.call.bind(Array.prototype.slice);
     const arraySplice = Function.prototype.call.bind(Array.prototype.splice);
     const strTrim = Function.prototype.call.bind(String.prototype.trim);
@@ -1751,7 +1752,7 @@
 
                         const sleeperFn = frame.execSleeper;
                         if (sleeperFn === undefined && !hasTimers) {
-                            deadlines.pop();
+                            arrayPop(deadlines);
                             innerLinked.unlink();
                             sleepLinked.unlink();
                             throw new ConcurrencyError(
@@ -1831,7 +1832,7 @@
                             }
                             return { kind: "timed_out", timeoutMs, attempt: frame.attempts };
                         } finally {
-                            deadlines.pop();
+                            arrayPop(deadlines);
                             innerLinked.unlink();
                             sleepLinked.unlink();
                         }
@@ -2322,7 +2323,7 @@
                         try {
                             outcome = dispatchSync(index + 1);
                         } finally {
-                            frame.deadlines.pop();
+                            arrayPop(frame.deadlines);
                         }
                         if (opts.signal !== undefined && opts.signal.aborted && isConvertibleOutcome(outcome)) {
                             return makeCancelOutcome(opts.signal, outcome.attempt);

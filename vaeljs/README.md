@@ -98,7 +98,7 @@ console.log(res.status, res.json());
 
 `vaeljs` (`vjs`) is the V8-backed command-line runtime wrapping [`vaeljs-core`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-core/README.md), [`vaeljs-dbapi`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-dbapi/README.md) (`vjs db migrate`), [`vaeljs-lsp`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-lsp/README.md) (`vjs lsp`), and [`vaeljs-dts`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-dts/README.md) (`vjs types`).
 
-* **Built-in modules:** 72 default modules (`33 vael:*` specifiers including subpaths + `39 node:*` compatibility modules), plus 3 opt-in messaging modules (`vael:redis`, `vael:nats`, `vael:amqp`) for 75 total. Canonical `vael:`/`node:` specifiers are never shadowed by `vael.jsonc` or `package.json`.
+* **Built-in modules:** 77 default modules (`38 vael:*` specifiers including subpaths + `39 node:*` compatibility modules), plus 3 opt-in messaging modules (`vael:redis`, `vael:nats`, `vael:amqp`) for 80 total (`41 vael:*` + `39 node:*`). Canonical `vael:`/`node:` specifiers are never shadowed by `vael.jsonc` or `package.json`.
 * **Manifest & workspaces:** Discovers `vael.jsonc` upward for `imports`, `workspaces`, and `db` migration config (`--config <path>` or `--no-config` to override).
 * **Offline-first remote & npm:** Remote loading (`https:`, `gh:`/`github:`, `jsr:`, and network `npm:` fetches) is disabled by default; pass `--allow-remote` or set `VAELJS_ALLOW_REMOTE=1` (`--no-allow-remote` overrides). `npm:` and `package.json` resolve via the verified CAS cache and `vael.lock` v1 without `node_modules` or install scripts (`--no-npm`, `--frozen-lockfile`, `--offline`).
 * **Exit codes:** `0` on clean exit or all tests passing, `1` on module/test failure (or if a test file registers no tests), and `2` on startup, argument, manifest, or glob errors.
@@ -109,12 +109,14 @@ console.log(res.status, res.json());
 | --- | --- | --- |
 | `vael-ansi` | Yes | `vael:ansi` terminal styling and color detection. |
 | `vael-archive` | Yes | `vael:archive` hardened `tar`, `tar.gz`, `tar.zst`, `zip` (8 sync + 4 async). |
+| `vael-concurrency` | Yes | `vael:concurrency` structured concurrency, cancellation, and timers (implies `vael-error`, `vael-results`). |
 | `vael-db` | Yes | `vael:db`, `vael:db/migrate`, and `vjs db migrate` (SQLite by default). |
 | `vael-db-postgres` | No | Opt-in PostgreSQL driver for `vael:db` and `vjs db migrate`. |
 | `vael-db-mysql` | No | Opt-in MySQL driver for `vael:db` and `vjs db migrate`. |
 | `vael-db-mariadb` | No | Opt-in MariaDB driver for `vael:db` and `vjs db migrate`. |
 | `vael-db-mssql` | No | Opt-in Microsoft SQL Server driver for `vael:db` and `vjs db migrate`. |
 | `vael-db-all` | No | Enables all four network SQL drivers alongside `vael-db`. |
+| `vael-error` | Yes | `vael:error` tagged errors, `Panic`, cause chains, and formatting. |
 | `vael-exec` | Yes | `vael:exec` argv-only process execution, `which`, and file locking. |
 | `vael-fetch` | Yes | `vael:fetch` SSRF-guarded HTTP fetch and atomic streaming download. |
 | `vael-fmt` | Yes | `vael:fmt` and its 5 subpaths (`bytes`, `duration`, `inspect`, `printf`, `strip-ansi-code`). |
@@ -123,6 +125,8 @@ console.log(res.status, res.json());
 | `vael-nats` | No | Opt-in `vael:nats` + JetStream client. |
 | `vael-amqp` | No | Opt-in `vael:amqp` 0-9-1 client. |
 | `vael-messaging` | No | Enables `vael-redis`, `vael-nats`, and `vael-amqp`. |
+| `vael-resilience` | Yes | `vael:resilience` and `vael:resilience/http` policies, breakers, limiters, and retry (implies `vael-error`, `vael-results`, `vael-concurrency`). |
+| `vael-results` | Yes | `vael:results` anti-Thenable `Result` (`Ok`/`Fail`), `gen`/`step`, and `tryCatch` (implies `vael-error`). |
 | `vael-template` | Yes | `vael:template` Go `text/template` + Sprig helpers. |
 | `node-compat` | Yes | 39 `node:*` compatibility modules (`--no-node-compat` to disable at runtime). |
 | `npm` | Yes | `npm:`, `package.json`, and `vael.lock` CAS resolution. |

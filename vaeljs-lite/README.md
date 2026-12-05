@@ -85,17 +85,17 @@ vjs-lite types --profile v8 > vjs.d.ts
 
 ## Scope
 
-`vaeljs-lite` (`vjs-lite`) is the secondary command-line wrapper around [`vaeljs-lite-core`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-lite-core/README.md), providing a synchronous QuickJS-NG CLI with zero `tokio`, zero `hyper`, and zero V8.
+`vaeljs-lite` (`vjs-lite`) is the secondary command-line wrapper around [`vaeljs-lite-core`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-lite-core/README.md), providing a QuickJS-NG CLI with zero `tokio`, zero `hyper`, and zero V8 (plus zero-Tokio native timers for `vael:concurrency` and `vael:resilience`).
 
 * **Manifest discovery (`vael.jsonc`):** Local modules discover `vael.jsonc` upward for `imports` and `workspaces` (including enclosing workspace roots when running inside a member directory) unless `--config <path>` or `--no-config` is passed.
 * **Remote loading (`--allow-remote` / `VAELJS_ALLOW_REMOTE`):** Offline by default. `--allow-remote` (or `VAELJS_ALLOW_REMOTE=1`/`true`) enables `https:`, `gh:`/`github:`, and `jsr:` entrypoints and imports plus online `npm:` registry fetches. `--no-allow-remote` overrides `VAELJS_ALLOW_REMOTE`. Plaintext `http://` and credentialed URLs are rejected.
 * **npm & `package.json`:** Resolves `npm:` specifiers, nearest `package.json` (`dependencies`, `exports`, `#imports`, peer deps), `vael.lock`, and `.npmrc` scoped registries with HTTPS-only Bearer auth via the verified CAS cache with zero `node_modules` and zero lifecycle scripts. Control with `--no-npm`, `--frozen-lockfile`, and `--offline`.
-* **Built-in modules:** Exposes 27 `vael:*` specifiers (`vael:ansi`, `vael:archive` sync, `vael:assert`, `vael:chars`, `vael:console`, `vael:crypto` sync, `vael:exec` sync, `vael:fetch` sync, `vael:fmt` + 5 subpaths, `vael:fs`, `vael:fs/acl`, `vael:os`, `vael:os/dirs`, `vael:path`, `vael:slices`, `vael:ssh` `*Sync`, `vael:strings`, `vael:template`, `vael:test`, `vael:uuid`, `vael:uuid/v4`, `vael:uuid/v7`) and 27 synchronous/pure-JS `node:*` compatibility modules (`--no-node-compat` to disable).
+* **Built-in modules:** Exposes 32 `vael:*` specifiers (`vael:ansi`, `vael:archive` sync, `vael:assert`, `vael:chars`, `vael:concurrency`, `vael:console`, `vael:crypto` sync, `vael:error`, `vael:exec` sync, `vael:fetch` sync, `vael:fmt` + 5 subpaths, `vael:fs`, `vael:fs/acl`, `vael:os`, `vael:os/dirs`, `vael:path`, `vael:resilience`, `vael:resilience/http`, `vael:results`, `vael:slices`, `vael:ssh` `*Sync`, `vael:strings`, `vael:template`, `vael:test`, `vael:uuid`, `vael:uuid/v4`, `vael:uuid/v7`) and 27 synchronous/pure-JS `node:*` compatibility modules (`--no-node-compat` to disable) for 59 total.
 * **Exit codes:** `0` on success, `1` on module/test/unsettled/unhandled failure (or when a test file registers no tests), and `2` on startup, flag, manifest, or glob errors.
 
 ## Features
 
-`vaeljs-lite` selects its core modules (`manifest`, `vael-assert`, `vael-chars`, `vael-console`, `vael-crypto`, `vael-fs`, `vael-os`, `vael-path`, `vael-slices`, `vael-ssh`, `vael-strings`, `vael-test`, `vael-uuid`, `typescript`) explicitly from `vaeljs-lite-core` and exposes the following opt-outable features:
+`vaeljs-lite` selects its core modules (`manifest`, `timers`, `vael-assert`, `vael-chars`, `vael-concurrency`, `vael-console`, `vael-crypto`, `vael-error`, `vael-fs`, `vael-os`, `vael-path`, `vael-resilience`, `vael-results`, `vael-slices`, `vael-ssh`, `vael-strings`, `vael-test`, `vael-uuid`, `typescript`) explicitly from `vaeljs-lite-core` and exposes the following opt-outable features:
 
 | Feature | Default | What it enables |
 | --- | --- | --- |
@@ -111,7 +111,7 @@ vjs-lite types --profile v8 > vjs.d.ts
 
 ## Limitations
 
-* **Zero Tokio, zero V8, zero Hyper:** No host timers or external async event loop. Top-level `await` settles only via QuickJS's job queue, and `test(..., { timeout })` is rejected with `VAEL_TEST_NO_TIMER`.
+* **Zero Tokio, zero V8, zero Hyper:** No TCP/HTTP server or external async event loop. Zero-Tokio native `timers` (bounded min-heap + `std::thread::sleep`) power `vael:concurrency` (`sleep`, `timeout`, `CancellationSignal.timeout`) and `vael:resilience` delayed policies, while `vael:test` `test(..., { timeout })` remains V8-only (`VAEL_TEST_NO_TIMER`).
 * **Sync-only `vael:ssh` (`*Sync`):** Only `connectSync`, `execSync`, `closeSync`, `[Symbol.dispose]()`, and `conn.sftp.*Sync` are exported; async `connect`/`exec`/`sftp.*` APIs are V8-only.
 * **V8-only async/server modules are absent:** `vael:age`, `vael:amqp`, `vael:cron`, `vael:db`, `vael:http`, `vael:nats`, `vael:redis`, `vael:stdio`, `*Async` crypto/archive helpers, and async `node:*` modules (`node:async_hooks`, `node:dns`, `node:fs/promises`, `node:http`, `node:https`, `node:net`, `node:readline`, `node:timers`, `node:tls`, async `node:zlib`/`node:crypto`) are not importable.
 * **No non-erasable TypeScript, JSX, or type checking:** `enum`, `namespace`, parameter properties, `.tsx`, `.jsx`, `.cts`, and `.d.ts` files are rejected.
