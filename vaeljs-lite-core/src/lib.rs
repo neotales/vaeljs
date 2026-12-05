@@ -41,7 +41,7 @@
 //!   manifest discovery.
 //! * Top-level `await` works when it settles from the QuickJS job queue or
 //!   (when `timers` is enabled on native targets) from the zero-Tokio native
-//!   [`TimerQueue`](timers::TimerQueue), for example `await Promise.resolve(value)`
+//!   `TimerQueue`, for example `await Promise.resolve(value)`
 //!   or `await sleep(10)`.
 //! * After the entry settles, queued jobs are drained, so a trailing `.then` or
 //!   an unawaited dynamic import still runs. The drain is bounded and fails
