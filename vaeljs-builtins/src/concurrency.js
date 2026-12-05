@@ -28,6 +28,18 @@
     const makeWeakMap = WeakMap;
     const weakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
     const weakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);
+    const NativeSet = Set;
+    const setAdd = Function.prototype.call.bind(NativeSet.prototype.add);
+    const setDelete = Function.prototype.call.bind(NativeSet.prototype.delete);
+    const setHas = Function.prototype.call.bind(NativeSet.prototype.has);
+    const setClear = Function.prototype.call.bind(NativeSet.prototype.clear);
+    const setForEach = Function.prototype.call.bind(NativeSet.prototype.forEach);
+    const NativeMap = Map;
+    const mapSet = Function.prototype.call.bind(NativeMap.prototype.set);
+    const mapDelete = Function.prototype.call.bind(NativeMap.prototype.delete);
+    const mapHas = Function.prototype.call.bind(NativeMap.prototype.has);
+    const mapClear = Function.prototype.call.bind(NativeMap.prototype.clear);
+    const mapForEach = Function.prototype.call.bind(NativeMap.prototype.forEach);
     const toNativeString = String;
     const numberIsInteger = Number.isInteger;
     const numberIsFinite = Number.isFinite;
@@ -297,10 +309,8 @@
             if (type !== "abort" || typeof listener !== "function") return;
             const state = this.#state;
             if (state.aborted) return;
-            for (let i = 0; i < state.abortListeners.length; i++) {
-                if (state.abortListeners[i].listener === listener) return;
-            }
-            arrayPush(state.abortListeners, {
+            if (mapHas(state.abortListeners, listener)) return;
+            mapSet(state.abortListeners, listener, {
                 listener,
                 once: Boolean(options && options.once),
             });
@@ -308,13 +318,7 @@
 
         removeEventListener(type, listener) {
             if (type !== "abort") return;
-            const list = this.#state.abortListeners;
-            for (let i = 0; i < list.length; i++) {
-                if (list[i].listener === listener) {
-                    arraySplice(list, i, 1);
-                    return;
-                }
-            }
+            mapDelete(this.#state.abortListeners, listener);
         }
 
         onCancel(listener) {
@@ -326,18 +330,13 @@
                 listener(state.reason);
                 return noop;
             }
-            arrayPush(state.cancelListeners, listener);
+            const entry = { fn: listener };
+            setAdd(state.cancelListeners, entry);
             let active = true;
             return () => {
                 if (!active) return;
                 active = false;
-                const list = state.cancelListeners;
-                for (let i = 0; i < list.length; i++) {
-                    if (list[i] === listener) {
-                        arraySplice(list, i, 1);
-                        return;
-                    }
-                }
+                setDelete(state.cancelListeners, entry);
             };
         }
 
@@ -404,8 +403,8 @@
             const state = {
                 aborted: false,
                 reason: undefined,
-                abortListeners: [],
-                cancelListeners: [],
+                abortListeners: new NativeMap(),
+                cancelListeners: new NativeSet(),
             };
             this.#state = state;
             this.#signal = new CancellationSignal(SIGNAL_TOKEN, state);
@@ -470,8 +469,11 @@
                 if (unlinker) unlinker.unlinkAll();
             } finally {
                 const thrown = [];
-                const abortSnapshot = arraySlice(state.abortListeners);
-                state.abortListeners.length = 0;
+                const abortSnapshot = [];
+                mapForEach(state.abortListeners, (entry) => {
+                    arrayPush(abortSnapshot, entry);
+                });
+                mapClear(state.abortListeners);
                 for (let i = 0; i < abortSnapshot.length; i++) {
                     try {
                         abortSnapshot[i].listener();
@@ -479,11 +481,14 @@
                         arrayPush(thrown, err);
                     }
                 }
-                const cancelSnapshot = arraySlice(state.cancelListeners);
-                state.cancelListeners.length = 0;
+                const cancelSnapshot = [];
+                setForEach(state.cancelListeners, (entry) => {
+                    arrayPush(cancelSnapshot, entry);
+                });
+                setClear(state.cancelListeners);
                 for (let i = 0; i < cancelSnapshot.length; i++) {
                     try {
-                        cancelSnapshot[i](state.reason);
+                        cancelSnapshot[i].fn(state.reason);
                     } catch (err) {
                         arrayPush(thrown, err);
                     }

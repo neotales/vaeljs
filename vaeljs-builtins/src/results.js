@@ -25,6 +25,18 @@
     const makeWeakSet = WeakSet;
     const weakSetHas = Function.prototype.call.bind(WeakSet.prototype.has);
     const weakSetAdd = Function.prototype.call.bind(WeakSet.prototype.add);
+    const NativeSet = Set;
+    const setAdd = Function.prototype.call.bind(NativeSet.prototype.add);
+    const setDelete = Function.prototype.call.bind(NativeSet.prototype.delete);
+    const setHas = Function.prototype.call.bind(NativeSet.prototype.has);
+    const setClear = Function.prototype.call.bind(NativeSet.prototype.clear);
+    const setForEach = Function.prototype.call.bind(NativeSet.prototype.forEach);
+    const NativeMap = Map;
+    const mapSet = Function.prototype.call.bind(NativeMap.prototype.set);
+    const mapDelete = Function.prototype.call.bind(NativeMap.prototype.delete);
+    const mapHas = Function.prototype.call.bind(NativeMap.prototype.has);
+    const mapClear = Function.prototype.call.bind(NativeMap.prototype.clear);
+    const mapForEach = Function.prototype.call.bind(NativeMap.prototype.forEach);
     const toNativeString = String;
     const numberIsInteger = Number.isInteger;
     const mathMin = Math.min;
@@ -1016,8 +1028,8 @@
 
         let aborted = false;
         let cancelReason;
-        const abortListeners = [];
-        const cancelListeners = [];
+        const abortListeners = new NativeMap();
+        const cancelListeners = new NativeSet();
         let unlinkParent = null;
 
         const signal = {
@@ -1030,20 +1042,15 @@
             addEventListener(type, listener, options) {
                 if (type !== "abort" || typeof listener !== "function") return;
                 if (aborted) return;
-                const once = Boolean(options && options.once);
-                for (let i = 0; i < abortListeners.length; i++) {
-                    if (abortListeners[i].listener === listener) return;
-                }
-                arrayPush(abortListeners, { listener, once });
+                if (mapHas(abortListeners, listener)) return;
+                mapSet(abortListeners, listener, {
+                    listener,
+                    once: Boolean(options && options.once),
+                });
             },
             removeEventListener(type, listener) {
                 if (type !== "abort") return;
-                for (let i = 0; i < abortListeners.length; i++) {
-                    if (abortListeners[i].listener === listener) {
-                        arraySplice(abortListeners, i, 1);
-                        return;
-                    }
-                }
+                mapDelete(abortListeners, listener);
             },
             onCancel(listener) {
                 if (typeof listener !== "function") {
@@ -1053,17 +1060,13 @@
                     listener(cancelReason);
                     return noop;
                 }
-                arrayPush(cancelListeners, listener);
+                const entry = { fn: listener };
+                setAdd(cancelListeners, entry);
                 let active = true;
                 return () => {
                     if (!active) return;
                     active = false;
-                    for (let i = 0; i < cancelListeners.length; i++) {
-                        if (cancelListeners[i] === listener) {
-                            arraySplice(cancelListeners, i, 1);
-                            return;
-                        }
-                    }
+                    setDelete(cancelListeners, entry);
                 };
             },
             throwIfAborted() {
@@ -1088,8 +1091,11 @@
                 cleanupParent();
             } finally {
                 const thrown = [];
-                const abortSnapshot = arraySlice(abortListeners);
-                abortListeners.length = 0;
+                const abortSnapshot = [];
+                mapForEach(abortListeners, (entry) => {
+                    arrayPush(abortSnapshot, entry);
+                });
+                mapClear(abortListeners);
                 for (let i = 0; i < abortSnapshot.length; i++) {
                     try {
                         abortSnapshot[i].listener();
@@ -1097,11 +1103,14 @@
                         arrayPush(thrown, err);
                     }
                 }
-                const cancelSnapshot = arraySlice(cancelListeners);
-                cancelListeners.length = 0;
+                const cancelSnapshot = [];
+                setForEach(cancelListeners, (entry) => {
+                    arrayPush(cancelSnapshot, entry);
+                });
+                setClear(cancelListeners);
                 for (let i = 0; i < cancelSnapshot.length; i++) {
                     try {
-                        cancelSnapshot[i](cancelReason);
+                        cancelSnapshot[i].fn(cancelReason);
                     } catch (err) {
                         arrayPush(thrown, err);
                     }

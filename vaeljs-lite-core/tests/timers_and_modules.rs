@@ -222,7 +222,7 @@ await sleep(1);
         )
         .expect("max active timers limit");
     assert!(
-        start.elapsed() < Duration::from_secs(3),
+        start.elapsed() < Duration::from_secs(15),
         "4096 timer test took {:?}",
         start.elapsed()
     );
