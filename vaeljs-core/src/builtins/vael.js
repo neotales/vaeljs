@@ -3362,19 +3362,27 @@
     // __VAEL_TEMPLATE_IMPL__
 
     const testCore = Deno.core;
+    const coreIsPromise = testCore.isPromise;
+    const coreCreateTimer = testCore.createTimer;
+    const coreCancelTimer = testCore.cancelTimer;
     const testHarness = (
         // __VAEL_TEST_IMPL__
     )({
-        isNativePromise: Deno.core.isPromise,
+        isNativePromise: coreIsPromise,
         observePromise: cryptoOps.op_vael_assert_observe_promise,
         print: testCore.print,
-        createTimer: testCore.createTimer,
-        cancelTimer: testCore.cancelTimer,
+        createTimer: coreCreateTimer,
+        cancelTimer: coreCancelTimer,
         setUnhandledRejectionHandler: testCore.setUnhandledPromiseRejectionHandler,
         eventLoopHasMoreWork: testCore.eventLoopHasMoreWork,
     });
     const testModule = testHarness.module;
     const testEnsureHandler = testHarness.ensureHandler;
+
+    // __VAEL_ERROR_IMPL__
+    // __VAEL_RESULTS_IMPL__
+    // __VAEL_CONCURRENCY_IMPL__
+    // __VAEL_RESILIENCE_IMPL__
 
     // __VAEL_HTTP_IMPL__
     // __VAEL_REDIS_IMPL__
@@ -3390,10 +3398,12 @@
         // __VAEL_ARCHIVE_REGISTRY_ENTRY__
         ["vael:assert", assert],
         // __VAEL_NATIVE_ENTRIES__
+        // __VAEL_CONCURRENCY_REGISTRY_ENTRY__
         ["vael:console", consoleModule],
         ["vael:cron", cron],
         ["vael:crypto", crypto],
         // __VAEL_DB_REGISTRY_ENTRY__
+        // __VAEL_ERROR_REGISTRY_ENTRY__
         // __VAEL_EXEC_REGISTRY_ENTRY__
         // __VAEL_FETCH_REGISTRY_ENTRY__
         // __VAEL_FMT_REGISTRY_ENTRIES__
@@ -3405,6 +3415,8 @@
         ["vael:os/dirs", osDirs],
         ["vael:path", path],
         // __VAEL_REDIS_REGISTRY_ENTRY__
+        // __VAEL_RESILIENCE_REGISTRY_ENTRIES__
+        // __VAEL_RESULTS_REGISTRY_ENTRY__
         // __VAEL_SLICES_REGISTRY_ENTRY__
         ["vael:ssh", ssh],
         ["vael:stdio", stdio],

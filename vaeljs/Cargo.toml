@@ -19,11 +19,13 @@ name = "vjs"
 path = "src/main.rs"
 
 [features]
-default = ["vael-ansi", "vael-archive", "vael-db", "vael-exec", "vael-fetch", "vael-fmt", "vael-http", "vael-template", "node-compat", "npm"]
+default = ["vael-ansi", "vael-archive", "vael-concurrency", "vael-db", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-http", "vael-resilience", "vael-results", "vael-template", "node-compat", "npm"]
 # Enables `vael:ansi` in `vaeljs-core`. Opt-outable with `--no-default-features`.
 vael-ansi = ["vaeljs-core/vael-ansi"]
 # Enables `vael:archive` in `vaeljs-core`. Opt-outable with `--no-default-features`.
 vael-archive = ["vaeljs-core/vael-archive"]
+# Enables `vael:concurrency` in `vaeljs-core`. Opt-outable with `--no-default-features`.
+vael-concurrency = ["vaeljs-core/vael-concurrency"]
 # Enables `vael:db` in `vaeljs-core` and `vjs db migrate`. Opt-outable with `--no-default-features`.
 vael-db = ["vaeljs-core/vael-db", "dep:vaeljs-dbapi", "dep:serde_json", "dep:tokio", "dep:zeroize"]
 # Opt-in network SQL drivers for `vael:db`.
@@ -32,6 +34,8 @@ vael-db-mysql = ["vael-db", "vaeljs-core/vael-db-mysql"]
 vael-db-mariadb = ["vael-db", "vaeljs-core/vael-db-mariadb"]
 vael-db-mssql = ["vael-db", "vaeljs-core/vael-db-mssql"]
 vael-db-all = ["vael-db-postgres", "vael-db-mysql", "vael-db-mariadb", "vael-db-mssql"]
+# Enables `vael:error` in `vaeljs-core`. Opt-outable with `--no-default-features`.
+vael-error = ["vaeljs-core/vael-error"]
 # Enables `vael:exec` in `vaeljs-core`. Opt-outable with `--no-default-features`.
 vael-exec = ["vaeljs-core/vael-exec"]
 # Enables `vael:fetch` in `vaeljs-core`. Opt-outable with `--no-default-features`.
@@ -45,6 +49,10 @@ vael-redis = ["vaeljs-core/vael-redis"]
 vael-nats = ["vaeljs-core/vael-nats"]
 vael-amqp = ["vaeljs-core/vael-amqp"]
 vael-messaging = ["vaeljs-core/vael-messaging"]
+# Enables `vael:resilience` and `vael:resilience/http` in `vaeljs-core`. Opt-outable with `--no-default-features`.
+vael-resilience = ["vaeljs-core/vael-resilience"]
+# Enables `vael:results` in `vaeljs-core`. Opt-outable with `--no-default-features`.
+vael-results = ["vaeljs-core/vael-results"]
 # Enables `vael:template` in `vaeljs-core`. Opt-outable with `--no-default-features`.
 vael-template = ["vaeljs-core/vael-template"]
 # Enables `node:*` compatibility modules in `vaeljs-core`. Opt-outable with `--no-default-features`.

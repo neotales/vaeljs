@@ -161,6 +161,8 @@ neotales-migration-mssql = "=0.0.0-alpha.2"
 # Pure Go text/template engine and deterministic Sprig helper library. Both are
 # alpha releases with unstable Rust APIs, so they are pinned exactly.
 neotales-gotmpl = "=0.0.0-alpha.1"
+neotales-resilience = "=0.0.0-alpha.1"
+neotales-retry = "=0.0.0-alpha.1"
 neotales-sprig = "=0.0.0-alpha.1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net", "sync", "signal"] }

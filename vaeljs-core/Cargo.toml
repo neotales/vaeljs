@@ -23,7 +23,7 @@ categories = ["compilers", "web-programming", "asynchronous"]
 # under `vael-slices`, so it is not embedded in a disabled binary. Features are
 # additive and unify across the dependency graph; this is surface selection,
 # not a sandbox.
-default = ["vael-ansi", "vael-archive", "vael-chars", "vael-db", "vael-exec", "vael-fetch", "vael-fmt", "vael-http", "vael-slices", "vael-strings", "vael-template", "node-compat", "npm"]
+default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-db", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-http", "vael-resilience", "vael-results", "vael-slices", "vael-strings", "vael-template", "node-compat", "npm"]
 # The shared `vael:ansi` module backed by `vaeljs-builtins/ansi`.
 vael-ansi = ["vaeljs-builtins/ansi"]
 # The `vael:archive` hardened archive module (`tar`, `tar.gz`, `tar.zst`, `zip`)
@@ -32,6 +32,8 @@ vael-archive = ["vaeljs-std/archive"]
 # The native `chars` binding and its canonical V8 registration. This enables
 # the shared `chars` module in `vaeljs-builtins`.
 vael-chars = ["vaeljs-builtins/chars"]
+# The shared `vael:concurrency` structured concurrency module backed by `vaeljs-builtins/concurrency`.
+vael-concurrency = ["vael-error", "vael-results", "vaeljs-builtins/concurrency"]
 # The `vael:db` built-in module backed by `vaeljs-dbapi` (SQLite by default).
 vael-db = ["dep:vaeljs-dbapi", "dep:serde_json"]
 # Opt-in network SQL drivers for `vael:db`.
@@ -40,6 +42,8 @@ vael-db-mysql = ["vael-db", "vaeljs-dbapi/mysql"]
 vael-db-mariadb = ["vael-db", "vaeljs-dbapi/mariadb"]
 vael-db-mssql = ["vael-db", "vaeljs-dbapi/mssql"]
 vael-db-all = ["vael-db-postgres", "vael-db-mysql", "vael-db-mariadb", "vael-db-mssql"]
+# The shared `vael:error` tagged error and cause-chain module backed by `vaeljs-builtins/error`.
+vael-error = ["vaeljs-builtins/error"]
 # The `vael:exec` argv-only process execution, PATH lookup, and advisory file
 # locking module backed by `vaeljs-std/exec`.
 vael-exec = ["vaeljs-std/exec"]
@@ -58,6 +62,10 @@ vael-redis = ["dep:vaeljs-messaging-core", "vaeljs-messaging-core/redis", "dep:s
 vael-nats = ["dep:vaeljs-messaging-core", "vaeljs-messaging-core/nats", "dep:serde_json"]
 vael-amqp = ["dep:vaeljs-messaging-core", "vaeljs-messaging-core/amqp", "dep:serde_json"]
 vael-messaging = ["vael-redis", "vael-nats", "vael-amqp"]
+# The shared `vael:resilience` and `vael:resilience/http` modules backed by `vaeljs-builtins/resilience`.
+vael-resilience = ["vael-error", "vael-results", "vael-concurrency", "vaeljs-builtins/resilience"]
+# The shared `vael:results` Result/Ok/Fail module backed by `vaeljs-builtins/results`.
+vael-results = ["vael-error", "vaeljs-builtins/results"]
 # `slices` and its loader/registry entries. It cannot be built without `chars`:
 # `CharSlice` captures `chars.toUpper` and `chars.toLower`.
 vael-slices = ["vael-chars", "vaeljs-builtins/slices"]
@@ -119,6 +127,8 @@ base64.workspace = true
 ed25519-dalek = { version = "3.0.0", features = ["pkcs8"] }
 flate2.workspace = true
 vaeljs-dts.workspace = true
+neotales-resilience.workspace = true
+neotales-retry.workspace = true
 neotales-ssh.workspace = true
 rcgen = "0.14"
 serde_json.workspace = true

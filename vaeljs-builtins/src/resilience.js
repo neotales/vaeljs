@@ -1370,10 +1370,11 @@
             if (isOk(produced)) {
                 return { kind: "success", value: produced.value, attempt };
             }
+            const error = produced.error;
             return {
                 kind: "failure",
-                error: produced.error,
-                class: "unhandled",
+                error,
+                class: classify({ kind: "failure", error }),
                 attempt,
             };
         }

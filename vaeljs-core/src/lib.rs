@@ -438,6 +438,8 @@ mod npm_loader;
 mod os;
 mod path;
 mod remote_redact;
+#[cfg(feature = "vael-resilience")]
+mod resilience_clock;
 mod runtime;
 mod ssh;
 mod stdio;

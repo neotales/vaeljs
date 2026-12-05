@@ -4662,6 +4662,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "neotales-age",
+ "neotales-resilience",
+ "neotales-retry",
  "neotales-ssh",
  "rcgen",
  "rustls",

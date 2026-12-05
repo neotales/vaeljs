@@ -271,6 +271,30 @@ const NATS_REGISTRY_TOKEN: &str = "// __VAEL_NATS_REGISTRY_ENTRY__";
 const AMQP_IMPL_TOKEN: &str = "// __VAEL_AMQP_IMPL__";
 const AMQP_REGISTRY_TOKEN: &str = "// __VAEL_AMQP_REGISTRY_ENTRY__";
 
+/// The marker replaced with the `error` implementation source.
+const ERROR_IMPL_TOKEN: &str = "// __VAEL_ERROR_IMPL__";
+
+/// The marker replaced with the `error` registry entry.
+const ERROR_REGISTRY_TOKEN: &str = "// __VAEL_ERROR_REGISTRY_ENTRY__";
+
+/// The marker replaced with the `results` implementation source.
+const RESULTS_IMPL_TOKEN: &str = "// __VAEL_RESULTS_IMPL__";
+
+/// The marker replaced with the `results` registry entry.
+const RESULTS_REGISTRY_TOKEN: &str = "// __VAEL_RESULTS_REGISTRY_ENTRY__";
+
+/// The marker replaced with the `concurrency` implementation source.
+const CONCURRENCY_IMPL_TOKEN: &str = "// __VAEL_CONCURRENCY_IMPL__";
+
+/// The marker replaced with the `concurrency` registry entry.
+const CONCURRENCY_REGISTRY_TOKEN: &str = "// __VAEL_CONCURRENCY_REGISTRY_ENTRY__";
+
+/// The marker replaced with the `resilience` implementation source.
+const RESILIENCE_IMPL_TOKEN: &str = "// __VAEL_RESILIENCE_IMPL__";
+
+/// The marker replaced with the `resilience` registry entries.
+const RESILIENCE_REGISTRY_TOKEN: &str = "// __VAEL_RESILIENCE_REGISTRY_ENTRIES__";
+
 /// Returns the shim with the build target's `os` constants substituted and the
 /// selected built-in source and registration spliced in.
 ///
@@ -471,6 +495,72 @@ pub(crate) fn vael_shim() -> String {
         .replace(AMQP_IMPL_TOKEN, "")
         .replace(AMQP_REGISTRY_TOKEN, "");
 
+    #[cfg(feature = "vael-error")]
+    let shim = shim
+        .replace(
+            ERROR_IMPL_TOKEN,
+            &format!(
+                "const errorMod = (\n{}\n)();",
+                vaeljs_builtins::error::INSTALLER_SOURCE,
+            ),
+        )
+        .replace(ERROR_REGISTRY_TOKEN, "[\"vael:error\", errorMod],");
+    #[cfg(not(feature = "vael-error"))]
+    let shim = shim
+        .replace(ERROR_IMPL_TOKEN, "")
+        .replace(ERROR_REGISTRY_TOKEN, "");
+
+    #[cfg(feature = "vael-results")]
+    let shim = shim
+        .replace(
+            RESULTS_IMPL_TOKEN,
+            &format!(
+                "const resultsMod = (\n{}\n)({{\n        error: errorMod,\n        isNativePromise: coreIsPromise,\n    }});",
+                vaeljs_builtins::results::INSTALLER_SOURCE,
+            ),
+        )
+        .replace(RESULTS_REGISTRY_TOKEN, "[\"vael:results\", resultsMod],");
+    #[cfg(not(feature = "vael-results"))]
+    let shim = shim
+        .replace(RESULTS_IMPL_TOKEN, "")
+        .replace(RESULTS_REGISTRY_TOKEN, "");
+
+    #[cfg(feature = "vael-concurrency")]
+    let shim = shim
+        .replace(
+            CONCURRENCY_IMPL_TOKEN,
+            &format!(
+                "const concurrencyMod = (\n{}\n)({{\n        error: errorMod,\n        results: resultsMod,\n        isNativePromise: coreIsPromise,\n        createTimer: (ms, onFire) => coreCreateTimer(onFire, ms, undefined, false, true, false),\n        cancelTimer: (timer) => coreCancelTimer(timer),\n    }});",
+                vaeljs_builtins::concurrency::INSTALLER_SOURCE,
+            ),
+        )
+        .replace(
+            CONCURRENCY_REGISTRY_TOKEN,
+            "[\"vael:concurrency\", concurrencyMod],",
+        );
+    #[cfg(not(feature = "vael-concurrency"))]
+    let shim = shim
+        .replace(CONCURRENCY_IMPL_TOKEN, "")
+        .replace(CONCURRENCY_REGISTRY_TOKEN, "");
+
+    #[cfg(feature = "vael-resilience")]
+    let shim = shim
+        .replace(
+            RESILIENCE_IMPL_TOKEN,
+            &format!(
+                "const resilienceBundle = (\n{}\n)({{\n        error: errorMod,\n        results: resultsMod,\n        concurrency: concurrencyMod,\n        nowMs: cryptoOps.op_vael_monotonic_now_ms,\n    }});",
+                vaeljs_builtins::resilience::INSTALLER_SOURCE,
+            ),
+        )
+        .replace(
+            RESILIENCE_REGISTRY_TOKEN,
+            "[\"vael:resilience\", resilienceBundle[\"vael:resilience\"]],\n        [\"vael:resilience/http\", resilienceBundle[\"vael:resilience/http\"]],",
+        );
+    #[cfg(not(feature = "vael-resilience"))]
+    let shim = shim
+        .replace(RESILIENCE_IMPL_TOKEN, "")
+        .replace(RESILIENCE_REGISTRY_TOKEN, "");
+
     debug_assert!(!shim.contains(ASSERT_IMPL_TOKEN));
     debug_assert!(!shim.contains(ANSI_IMPL_TOKEN));
     debug_assert!(!shim.contains(ANSI_REGISTRY_TOKEN));
@@ -501,6 +591,14 @@ pub(crate) fn vael_shim() -> String {
     debug_assert!(!shim.contains(NATS_REGISTRY_TOKEN));
     debug_assert!(!shim.contains(AMQP_IMPL_TOKEN));
     debug_assert!(!shim.contains(AMQP_REGISTRY_TOKEN));
+    debug_assert!(!shim.contains(ERROR_IMPL_TOKEN));
+    debug_assert!(!shim.contains(ERROR_REGISTRY_TOKEN));
+    debug_assert!(!shim.contains(RESULTS_IMPL_TOKEN));
+    debug_assert!(!shim.contains(RESULTS_REGISTRY_TOKEN));
+    debug_assert!(!shim.contains(CONCURRENCY_IMPL_TOKEN));
+    debug_assert!(!shim.contains(CONCURRENCY_REGISTRY_TOKEN));
+    debug_assert!(!shim.contains(RESILIENCE_IMPL_TOKEN));
+    debug_assert!(!shim.contains(RESILIENCE_REGISTRY_TOKEN));
     shim
 }
 
@@ -591,6 +689,14 @@ const ASSERT_MODULE: &str = vaeljs_builtins::assert::ESM_SOURCE;
 /// off, the specifier is absent from the name table and the loader rejects it.
 #[cfg(feature = "vael-chars")]
 pub(crate) const CHARS_SPECIFIER: &str = "vael:chars";
+
+/// The canonical module specifier for the `concurrency` built-in.
+#[cfg(feature = "vael-concurrency")]
+pub(crate) const CONCURRENCY_SPECIFIER: &str = vaeljs_builtins::concurrency::SPECIFIER;
+
+/// The ECMAScript module source served for [`CONCURRENCY_SPECIFIER`].
+#[cfg(feature = "vael-concurrency")]
+const CONCURRENCY_MODULE: &str = vaeljs_builtins::concurrency::ESM_SOURCE;
 
 /// The canonical module specifier for the `console` built-in.
 ///
@@ -684,6 +790,14 @@ pub(crate) const AMQP_SPECIFIER: &str = "vael:amqp";
 /// The ECMAScript module source served for [`AMQP_SPECIFIER`].
 #[cfg(feature = "vael-amqp")]
 const AMQP_MODULE: &str = include_str!("builtins/amqp.esm.js");
+
+/// The canonical module specifier for the `error` built-in.
+#[cfg(feature = "vael-error")]
+pub(crate) const ERROR_SPECIFIER: &str = vaeljs_builtins::error::SPECIFIER;
+
+/// The ECMAScript module source served for [`ERROR_SPECIFIER`].
+#[cfg(feature = "vael-error")]
+const ERROR_MODULE: &str = vaeljs_builtins::error::ESM_SOURCE;
 
 /// The canonical module specifier for the `exec` built-in.
 ///
@@ -867,6 +981,30 @@ const PATH_MODULE: &str = vaeljs_builtins::path::ESM_SOURCE;
 #[cfg(feature = "vael-slices")]
 pub(crate) const SLICES_SPECIFIER: &str = vaeljs_builtins::slices::SPECIFIER;
 
+/// The canonical module specifier for the `resilience` built-in.
+#[cfg(feature = "vael-resilience")]
+pub(crate) const RESILIENCE_SPECIFIER: &str = vaeljs_builtins::resilience::SPECIFIER;
+
+/// The ECMAScript module source served for [`RESILIENCE_SPECIFIER`].
+#[cfg(feature = "vael-resilience")]
+const RESILIENCE_MODULE: &str = vaeljs_builtins::resilience::ESM_SOURCE;
+
+/// The canonical module specifier for the `resilience/http` built-in.
+#[cfg(feature = "vael-resilience")]
+pub(crate) const RESILIENCE_HTTP_SPECIFIER: &str = vaeljs_builtins::resilience::HTTP_SPECIFIER;
+
+/// The ECMAScript module source served for [`RESILIENCE_HTTP_SPECIFIER`].
+#[cfg(feature = "vael-resilience")]
+const RESILIENCE_HTTP_MODULE: &str = vaeljs_builtins::resilience::HTTP_ESM_SOURCE;
+
+/// The canonical module specifier for the `results` built-in.
+#[cfg(feature = "vael-results")]
+pub(crate) const RESULTS_SPECIFIER: &str = vaeljs_builtins::results::SPECIFIER;
+
+/// The ECMAScript module source served for [`RESULTS_SPECIFIER`].
+#[cfg(feature = "vael-results")]
+const RESULTS_MODULE: &str = vaeljs_builtins::results::ESM_SOURCE;
+
 /// The ECMAScript module source served for [`SLICES_SPECIFIER`].
 ///
 /// It re-exports the view classes and factories from the public `slices` module
@@ -980,6 +1118,8 @@ const BUILTINS: &[(&str, &str)] = &[
     ("assert", ASSERT_SPECIFIER),
     #[cfg(feature = "vael-chars")]
     ("chars", CHARS_SPECIFIER),
+    #[cfg(feature = "vael-concurrency")]
+    ("concurrency", CONCURRENCY_SPECIFIER),
     ("console", CONSOLE_SPECIFIER),
     ("cron", CRON_SPECIFIER),
     ("crypto", CRYPTO_SPECIFIER),
@@ -987,6 +1127,8 @@ const BUILTINS: &[(&str, &str)] = &[
     ("db", DB_SPECIFIER),
     #[cfg(feature = "vael-db")]
     ("db/migrate", DB_MIGRATE_SPECIFIER),
+    #[cfg(feature = "vael-error")]
+    ("error", ERROR_SPECIFIER),
     #[cfg(feature = "vael-exec")]
     ("exec", EXEC_SPECIFIER),
     #[cfg(feature = "vael-fetch")]
@@ -1014,6 +1156,12 @@ const BUILTINS: &[(&str, &str)] = &[
     ("path", PATH_SPECIFIER),
     #[cfg(feature = "vael-redis")]
     ("redis", REDIS_SPECIFIER),
+    #[cfg(feature = "vael-resilience")]
+    ("resilience", RESILIENCE_SPECIFIER),
+    #[cfg(feature = "vael-resilience")]
+    ("resilience/http", RESILIENCE_HTTP_SPECIFIER),
+    #[cfg(feature = "vael-results")]
+    ("results", RESULTS_SPECIFIER),
     #[cfg(feature = "vael-slices")]
     ("slices", SLICES_SPECIFIER),
     ("ssh", SSH_SPECIFIER),
@@ -1078,6 +1226,8 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         // native module and never compiles this source.
         #[cfg(feature = "vael-chars")]
         CHARS_SPECIFIER => Some(""),
+        #[cfg(feature = "vael-concurrency")]
+        CONCURRENCY_SPECIFIER => Some(CONCURRENCY_MODULE),
         CONSOLE_SPECIFIER => Some(CONSOLE_MODULE),
         CRON_SPECIFIER => Some(CRON_MODULE),
         CRYPTO_SPECIFIER => Some(CRYPTO_MODULE),
@@ -1085,6 +1235,8 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         DB_SPECIFIER => Some(DB_MODULE),
         #[cfg(feature = "vael-db")]
         DB_MIGRATE_SPECIFIER => Some(DB_MIGRATE_MODULE),
+        #[cfg(feature = "vael-error")]
+        ERROR_SPECIFIER => Some(ERROR_MODULE),
         #[cfg(feature = "vael-exec")]
         EXEC_SPECIFIER => Some(EXEC_MODULE),
         #[cfg(feature = "vael-fetch")]
@@ -1112,6 +1264,12 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         PATH_SPECIFIER => Some(PATH_MODULE),
         #[cfg(feature = "vael-redis")]
         REDIS_SPECIFIER => Some(REDIS_MODULE),
+        #[cfg(feature = "vael-resilience")]
+        RESILIENCE_SPECIFIER => Some(RESILIENCE_MODULE),
+        #[cfg(feature = "vael-resilience")]
+        RESILIENCE_HTTP_SPECIFIER => Some(RESILIENCE_HTTP_MODULE),
+        #[cfg(feature = "vael-results")]
+        RESULTS_SPECIFIER => Some(RESULTS_MODULE),
         #[cfg(feature = "vael-slices")]
         SLICES_SPECIFIER => Some(SLICES_MODULE),
         SSH_SPECIFIER => Some(SSH_MODULE),
@@ -1152,11 +1310,13 @@ mod tests {
     use super::vael_shim;
     use super::{
         ANSI_IMPL_TOKEN, ANSI_REGISTRY_TOKEN, ARCHIVE_IMPL_TOKEN, ARCHIVE_REGISTRY_TOKEN,
-        ASSERT_IMPL_TOKEN, DB_IMPL_TOKEN, DB_REGISTRY_TOKEN, EXEC_IMPL_TOKEN, EXEC_REGISTRY_TOKEN,
-        FETCH_IMPL_TOKEN, FETCH_REGISTRY_TOKEN, FMT_IMPL_TOKEN, FMT_REGISTRY_TOKEN,
-        FS_ACL_IMPL_TOKEN, NATIVE_ENTRIES_TOKEN, NATIVE_STRINGS_TOKEN, PATH_IMPL_TOKEN,
-        SLICES_IMPL_TOKEN, SLICES_REGISTRY_TOKEN, TEMPLATE_IMPL_TOKEN, TEMPLATE_REGISTRY_TOKEN,
-        TEST_IMPL_TOKEN,
+        ASSERT_IMPL_TOKEN, CONCURRENCY_IMPL_TOKEN, CONCURRENCY_REGISTRY_TOKEN, DB_IMPL_TOKEN,
+        DB_REGISTRY_TOKEN, ERROR_IMPL_TOKEN, ERROR_REGISTRY_TOKEN, EXEC_IMPL_TOKEN,
+        EXEC_REGISTRY_TOKEN, FETCH_IMPL_TOKEN, FETCH_REGISTRY_TOKEN, FMT_IMPL_TOKEN,
+        FMT_REGISTRY_TOKEN, FS_ACL_IMPL_TOKEN, NATIVE_ENTRIES_TOKEN, NATIVE_STRINGS_TOKEN,
+        PATH_IMPL_TOKEN, RESILIENCE_IMPL_TOKEN, RESILIENCE_REGISTRY_TOKEN, RESULTS_IMPL_TOKEN,
+        RESULTS_REGISTRY_TOKEN, SLICES_IMPL_TOKEN, SLICES_REGISTRY_TOKEN, TEMPLATE_IMPL_TOKEN,
+        TEMPLATE_REGISTRY_TOKEN, TEST_IMPL_TOKEN,
     };
     use deno_core::url::Url;
 
@@ -1241,6 +1401,14 @@ mod tests {
         assert!(!shim.contains(FETCH_REGISTRY_TOKEN));
         assert!(!shim.contains(TEMPLATE_IMPL_TOKEN));
         assert!(!shim.contains(TEMPLATE_REGISTRY_TOKEN));
+        assert!(!shim.contains(ERROR_IMPL_TOKEN));
+        assert!(!shim.contains(ERROR_REGISTRY_TOKEN));
+        assert!(!shim.contains(RESULTS_IMPL_TOKEN));
+        assert!(!shim.contains(RESULTS_REGISTRY_TOKEN));
+        assert!(!shim.contains(CONCURRENCY_IMPL_TOKEN));
+        assert!(!shim.contains(CONCURRENCY_REGISTRY_TOKEN));
+        assert!(!shim.contains(RESILIENCE_IMPL_TOKEN));
+        assert!(!shim.contains(RESILIENCE_REGISTRY_TOKEN));
         assert!(
             shim.contains(&format!(
                 "platform: \"{}\"",
@@ -1472,6 +1640,118 @@ mod tests {
                 "the disabled fmt registry entry is present"
             );
         }
+
+        #[cfg(feature = "vael-error")]
+        {
+            assert!(
+                shim.contains("installVaelError"),
+                "the error implementation is missing"
+            );
+            assert!(
+                shim.contains("[\"vael:error\", errorMod],"),
+                "the error registry entry is missing"
+            );
+        }
+        #[cfg(not(feature = "vael-error"))]
+        {
+            assert!(
+                !shim.contains("installVaelError"),
+                "the disabled error implementation is present"
+            );
+            assert!(
+                !shim.contains("[\"vael:error\", errorMod],"),
+                "the disabled error registry entry is present"
+            );
+        }
+
+        #[cfg(feature = "vael-results")]
+        {
+            assert!(
+                shim.contains("installVaelResults"),
+                "the results implementation is missing"
+            );
+            assert!(
+                shim.contains("[\"vael:results\", resultsMod],"),
+                "the results registry entry is missing"
+            );
+        }
+        #[cfg(not(feature = "vael-results"))]
+        {
+            assert!(
+                !shim.contains("installVaelResults"),
+                "the disabled results implementation is present"
+            );
+            assert!(
+                !shim.contains("[\"vael:results\", resultsMod],"),
+                "the disabled results registry entry is present"
+            );
+        }
+
+        #[cfg(feature = "vael-concurrency")]
+        {
+            assert!(
+                shim.contains("installVaelConcurrency"),
+                "the concurrency implementation is missing"
+            );
+            assert!(
+                shim.contains("[\"vael:concurrency\", concurrencyMod],"),
+                "the concurrency registry entry is missing"
+            );
+        }
+        #[cfg(not(feature = "vael-concurrency"))]
+        {
+            assert!(
+                !shim.contains("installVaelConcurrency"),
+                "the disabled concurrency implementation is present"
+            );
+            assert!(
+                !shim.contains("[\"vael:concurrency\", concurrencyMod],"),
+                "the disabled concurrency registry entry is present"
+            );
+        }
+
+        #[cfg(feature = "vael-resilience")]
+        {
+            assert!(
+                shim.contains("installVaelResilience"),
+                "the resilience implementation is missing"
+            );
+            assert!(
+                shim.contains("op_vael_monotonic_now_ms"),
+                "the resilience clock op is missing"
+            );
+            assert!(
+                shim.contains("[\"vael:resilience\", resilienceBundle[\"vael:resilience\"]],"),
+                "the resilience registry entry is missing"
+            );
+            assert!(
+                shim.contains(
+                    "[\"vael:resilience/http\", resilienceBundle[\"vael:resilience/http\"]],"
+                ),
+                "the resilience/http registry entry is missing"
+            );
+        }
+        #[cfg(not(feature = "vael-resilience"))]
+        {
+            assert!(
+                !shim.contains("installVaelResilience"),
+                "the disabled resilience implementation is present"
+            );
+            assert!(
+                !shim.contains("op_vael_monotonic_now_ms"),
+                "the disabled resilience clock op is present"
+            );
+            assert!(
+                !shim.contains("[\"vael:resilience\", resilienceBundle[\"vael:resilience\"]],"),
+                "the disabled resilience registry entry is present"
+            );
+            assert!(
+                !shim.contains(
+                    "[\"vael:resilience/http\", resilienceBundle[\"vael:resilience/http\"]],"
+                ),
+                "the disabled resilience/http registry entry is present"
+            );
+        }
     }
 
     /// A disabled module must be absent from both the name table the loader
@@ -1601,6 +1881,104 @@ mod tests {
                 assert!(super::source(&url).is_none());
                 assert!(!super::implemented_specifiers().contains(spec));
             }
+        }
+
+        let error_url = Url::parse("vael:error").expect("valid error specifier");
+        #[cfg(feature = "vael-error")]
+        {
+            assert_eq!(super::resolve("vael:error"), Some(super::ERROR_SPECIFIER));
+            assert_eq!(super::resolve_name("error"), Some(super::ERROR_SPECIFIER));
+            assert!(super::source(&error_url).is_some());
+            assert!(super::implemented_specifiers().contains("vael:error"));
+        }
+        #[cfg(not(feature = "vael-error"))]
+        {
+            assert_eq!(super::resolve("vael:error"), None);
+            assert_eq!(super::resolve_name("error"), None);
+            assert!(super::source(&error_url).is_none());
+            assert!(!super::implemented_specifiers().contains("vael:error"));
+        }
+
+        let results_url = Url::parse("vael:results").expect("valid results specifier");
+        #[cfg(feature = "vael-results")]
+        {
+            assert_eq!(
+                super::resolve("vael:results"),
+                Some(super::RESULTS_SPECIFIER)
+            );
+            assert_eq!(
+                super::resolve_name("results"),
+                Some(super::RESULTS_SPECIFIER)
+            );
+            assert!(super::source(&results_url).is_some());
+            assert!(super::implemented_specifiers().contains("vael:results"));
+        }
+        #[cfg(not(feature = "vael-results"))]
+        {
+            assert_eq!(super::resolve("vael:results"), None);
+            assert_eq!(super::resolve_name("results"), None);
+            assert!(super::source(&results_url).is_none());
+            assert!(!super::implemented_specifiers().contains("vael:results"));
+        }
+
+        let concurrency_url = Url::parse("vael:concurrency").expect("valid concurrency specifier");
+        #[cfg(feature = "vael-concurrency")]
+        {
+            assert_eq!(
+                super::resolve("vael:concurrency"),
+                Some(super::CONCURRENCY_SPECIFIER)
+            );
+            assert_eq!(
+                super::resolve_name("concurrency"),
+                Some(super::CONCURRENCY_SPECIFIER)
+            );
+            assert!(super::source(&concurrency_url).is_some());
+            assert!(super::implemented_specifiers().contains("vael:concurrency"));
+        }
+        #[cfg(not(feature = "vael-concurrency"))]
+        {
+            assert_eq!(super::resolve("vael:concurrency"), None);
+            assert_eq!(super::resolve_name("concurrency"), None);
+            assert!(super::source(&concurrency_url).is_none());
+            assert!(!super::implemented_specifiers().contains("vael:concurrency"));
+        }
+
+        let resilience_url = Url::parse("vael:resilience").expect("valid resilience specifier");
+        let resilience_http_url =
+            Url::parse("vael:resilience/http").expect("valid resilience/http specifier");
+        #[cfg(feature = "vael-resilience")]
+        {
+            assert_eq!(
+                super::resolve("vael:resilience"),
+                Some(super::RESILIENCE_SPECIFIER)
+            );
+            assert_eq!(
+                super::resolve_name("resilience"),
+                Some(super::RESILIENCE_SPECIFIER)
+            );
+            assert!(super::source(&resilience_url).is_some());
+            assert!(super::implemented_specifiers().contains("vael:resilience"));
+            assert_eq!(
+                super::resolve("vael:resilience/http"),
+                Some(super::RESILIENCE_HTTP_SPECIFIER)
+            );
+            assert_eq!(
+                super::resolve_name("resilience/http"),
+                Some(super::RESILIENCE_HTTP_SPECIFIER)
+            );
+            assert!(super::source(&resilience_http_url).is_some());
+            assert!(super::implemented_specifiers().contains("vael:resilience/http"));
+        }
+        #[cfg(not(feature = "vael-resilience"))]
+        {
+            assert_eq!(super::resolve("vael:resilience"), None);
+            assert_eq!(super::resolve_name("resilience"), None);
+            assert!(super::source(&resilience_url).is_none());
+            assert!(!super::implemented_specifiers().contains("vael:resilience"));
+            assert_eq!(super::resolve("vael:resilience/http"), None);
+            assert_eq!(super::resolve_name("resilience/http"), None);
+            assert!(super::source(&resilience_http_url).is_none());
+            assert!(!super::implemented_specifiers().contains("vael:resilience/http"));
         }
     }
 }

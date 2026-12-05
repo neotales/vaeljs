@@ -28,10 +28,16 @@ fn expected_specifiers() -> String {
     if cfg!(feature = "vael-chars") {
         entries.push("vael:chars");
     }
+    if cfg!(feature = "vael-concurrency") {
+        entries.push("vael:concurrency");
+    }
     entries.extend(["vael:console", "vael:cron", "vael:crypto"]);
     if cfg!(feature = "vael-db") {
         entries.push("vael:db");
         entries.push("vael:db/migrate");
+    }
+    if cfg!(feature = "vael-error") {
+        entries.push("vael:error");
     }
     if cfg!(feature = "vael-exec") {
         entries.push("vael:exec");
@@ -59,6 +65,12 @@ fn expected_specifiers() -> String {
     entries.extend(["vael:os", "vael:os/dirs", "vael:path"]);
     if cfg!(feature = "vael-redis") {
         entries.push("vael:redis");
+    }
+    if cfg!(feature = "vael-resilience") {
+        entries.extend(["vael:resilience", "vael:resilience/http"]);
+    }
+    if cfg!(feature = "vael-results") {
+        entries.push("vael:results");
     }
     if cfg!(feature = "vael-slices") {
         entries.push("vael:slices");

@@ -1254,15 +1254,16 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
     if cfg!(feature = "vael-archive") {
         expected_specifiers.push("vael:archive");
     }
-    expected_specifiers.extend([
-        "vael:assert",
-        "vael:chars",
-        "vael:console",
-        "vael:cron",
-        "vael:crypto",
-    ]);
+    expected_specifiers.extend(["vael:assert", "vael:chars"]);
+    if cfg!(feature = "vael-concurrency") {
+        expected_specifiers.push("vael:concurrency");
+    }
+    expected_specifiers.extend(["vael:console", "vael:cron", "vael:crypto"]);
     if cfg!(feature = "vael-db") {
         expected_specifiers.extend(["vael:db", "vael:db/migrate"]);
+    }
+    if cfg!(feature = "vael-error") {
+        expected_specifiers.push("vael:error");
     }
     if cfg!(feature = "vael-exec") {
         expected_specifiers.push("vael:exec");
@@ -1284,15 +1285,14 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
     if cfg!(feature = "vael-http") {
         expected_specifiers.push("vael:http");
     }
-    expected_specifiers.extend([
-        "vael:os",
-        "vael:os/dirs",
-        "vael:path",
-        "vael:slices",
-        "vael:ssh",
-        "vael:stdio",
-        "vael:strings",
-    ]);
+    expected_specifiers.extend(["vael:os", "vael:os/dirs", "vael:path"]);
+    if cfg!(feature = "vael-resilience") {
+        expected_specifiers.extend(["vael:resilience", "vael:resilience/http"]);
+    }
+    if cfg!(feature = "vael-results") {
+        expected_specifiers.push("vael:results");
+    }
+    expected_specifiers.extend(["vael:slices", "vael:ssh", "vael:stdio", "vael:strings"]);
     if cfg!(feature = "vael-template") {
         expected_specifiers.push("vael:template");
     }

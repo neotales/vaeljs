@@ -887,3 +887,223 @@ if (imported) throw new Error("vael:amqp was importable while disabled");
 "#)
     .expect("amqp absent");
 }
+
+#[test]
+#[cfg(feature = "vael-error")]
+fn error_is_present_when_its_feature_is_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (!list.includes("vael:error")) {
+    throw new Error(`error is missing from the list: ${JSON.stringify(list)}`);
+}
+if (list.includes("error")) {
+    throw new Error(`a bare error name is listed: ${JSON.stringify(list)}`);
+}
+const registry = Vael.getBuiltInModule("vael:error");
+if (!registry || typeof registry !== "object" || !Object.isFrozen(registry)) {
+    throw new Error("the error registry object is missing or unfrozen");
+}
+if (Vael.getBuiltInModule("error") !== undefined) {
+    throw new Error("the registry accepted a bare error name");
+}
+const ns = await import("vael:error");
+if (ns === registry || ns.TaggedError !== registry.TaggedError || ns.Panic !== registry.Panic) {
+    throw new Error("vael:error namespace/registry mismatch");
+}
+if ("default" in ns) {
+    throw new Error("vael:error must not have a default export");
+}
+const E = ns.TaggedError("FeatureErr", { code: "VAEL_FEAT_ERR" });
+const err = new E();
+if (!(err instanceof Error) || !ns.isTaggedError(err, "FeatureErr") || err.code !== "VAEL_FEAT_ERR") {
+    throw new Error("vael:error TaggedError failed");
+}
+"#)
+    .expect("error feature");
+}
+
+#[test]
+#[cfg(not(feature = "vael-error"))]
+fn error_is_absent_when_its_feature_is_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (list.includes("vael:error") || list.includes("error")) {
+    throw new Error(`error is still listed: ${JSON.stringify(list)}`);
+}
+if (Vael.getBuiltInModule("vael:error") !== undefined || Vael.getBuiltInModule("error") !== undefined) {
+    throw new Error("error registry entry is still present");
+}
+let imported = false;
+try { await import("vael:error"); imported = true; } catch {}
+if (imported) throw new Error("vael:error was importable while disabled");
+"#)
+    .expect("error absent");
+}
+
+#[test]
+#[cfg(feature = "vael-results")]
+fn results_is_present_when_its_feature_is_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (!list.includes("vael:results")) {
+    throw new Error(`results is missing from the list: ${JSON.stringify(list)}`);
+}
+if (list.includes("results")) {
+    throw new Error(`a bare results name is listed: ${JSON.stringify(list)}`);
+}
+const registry = Vael.getBuiltInModule("vael:results");
+if (!registry || typeof registry !== "object" || !Object.isFrozen(registry)) {
+    throw new Error("the results registry object is missing or unfrozen");
+}
+if (Vael.getBuiltInModule("results") !== undefined) {
+    throw new Error("the registry accepted a bare results name");
+}
+const ns = await import("vael:results");
+if (ns === registry || ns.ok !== registry.ok || ns.fail !== registry.fail) {
+    throw new Error("vael:results namespace/registry mismatch");
+}
+if ("default" in ns) {
+    throw new Error("vael:results must not have a default export");
+}
+const res = ns.ok(42);
+if ("then" in res || !res.ok || res.value !== 42) {
+    throw new Error("vael:results ok(42) failed");
+}
+const [err, val] = res.tuple;
+if (err !== null || val !== 42) {
+    throw new Error("vael:results tuple failed");
+}
+"#)
+    .expect("results feature");
+}
+
+#[test]
+#[cfg(not(feature = "vael-results"))]
+fn results_is_absent_when_its_feature_is_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (list.includes("vael:results") || list.includes("results")) {
+    throw new Error(`results is still listed: ${JSON.stringify(list)}`);
+}
+if (Vael.getBuiltInModule("vael:results") !== undefined || Vael.getBuiltInModule("results") !== undefined) {
+    throw new Error("results registry entry is still present");
+}
+let imported = false;
+try { await import("vael:results"); imported = true; } catch {}
+if (imported) throw new Error("vael:results was importable while disabled");
+"#)
+    .expect("results absent");
+}
+
+#[test]
+#[cfg(feature = "vael-concurrency")]
+fn concurrency_is_present_when_its_feature_is_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (!list.includes("vael:concurrency")) {
+    throw new Error(`concurrency is missing from the list: ${JSON.stringify(list)}`);
+}
+if (list.includes("concurrency")) {
+    throw new Error(`a bare concurrency name is listed: ${JSON.stringify(list)}`);
+}
+const registry = Vael.getBuiltInModule("vael:concurrency");
+if (!registry || typeof registry !== "object" || !Object.isFrozen(registry)) {
+    throw new Error("the concurrency registry object is missing or unfrozen");
+}
+if (Vael.getBuiltInModule("concurrency") !== undefined) {
+    throw new Error("the registry accepted a bare concurrency name");
+}
+const ns = await import("vael:concurrency");
+if (ns === registry || ns.Scope !== registry.Scope || ns.sleep !== registry.sleep) {
+    throw new Error("vael:concurrency namespace/registry mismatch");
+}
+if ("default" in ns) {
+    throw new Error("vael:concurrency must not have a default export");
+}
+if (ns.hasTimers !== true) {
+    throw new Error("vael:concurrency hasTimers must be true on V8");
+}
+await ns.sleep(1);
+"#)
+    .expect("concurrency feature");
+}
+
+#[test]
+#[cfg(not(feature = "vael-concurrency"))]
+fn concurrency_is_absent_when_its_feature_is_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (list.includes("vael:concurrency") || list.includes("concurrency")) {
+    throw new Error(`concurrency is still listed: ${JSON.stringify(list)}`);
+}
+if (Vael.getBuiltInModule("vael:concurrency") !== undefined || Vael.getBuiltInModule("concurrency") !== undefined) {
+    throw new Error("concurrency registry entry is still present");
+}
+let imported = false;
+try { await import("vael:concurrency"); imported = true; } catch {}
+if (imported) throw new Error("vael:concurrency was importable while disabled");
+"#)
+    .expect("concurrency absent");
+}
+
+#[test]
+#[cfg(feature = "vael-resilience")]
+fn resilience_is_present_when_its_feature_is_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+for (const spec of ["vael:resilience", "vael:resilience/http"]) {
+    if (!list.includes(spec)) {
+        throw new Error(`${spec} is missing from the list: ${JSON.stringify(list)}`);
+    }
+    const bare = spec.slice("vael:".length);
+    if (list.includes(bare)) {
+        throw new Error(`a bare ${bare} name is listed: ${JSON.stringify(list)}`);
+    }
+    const registry = Vael.getBuiltInModule(spec);
+    if (!registry || typeof registry !== "object" || !Object.isFrozen(registry)) {
+        throw new Error(`${spec} registry object is missing or unfrozen`);
+    }
+    if (Vael.getBuiltInModule(bare) !== undefined) {
+        throw new Error(`the registry accepted bare name ${bare}`);
+    }
+    const ns = await import(spec);
+    if (ns === registry) {
+        throw new Error(`${spec} ES module namespace must be distinct from the registry object`);
+    }
+    if ("default" in ns) {
+        throw new Error(`${spec} must not have a default export`);
+    }
+}
+const res = await import("vael:resilience");
+const http = await import("vael:resilience/http");
+const t0 = res.SystemClock.nowMs();
+if (typeof t0 !== "number" || !Number.isFinite(t0) || t0 < 0) {
+    throw new Error(`unexpected SystemClock.nowMs(): ${t0}`);
+}
+if (!http.retryStatus(503) || http.retryStatus(400) || !http.mayRetryMethod("GET", false)) {
+    throw new Error("vael:resilience/http predicates failed");
+}
+"#)
+    .expect("resilience feature");
+}
+
+#[test]
+#[cfg(not(feature = "vael-resilience"))]
+fn resilience_is_absent_when_its_feature_is_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+for (const spec of ["vael:resilience", "vael:resilience/http"]) {
+    const bare = spec.slice("vael:".length);
+    if (list.includes(spec) || list.includes(bare)) {
+        throw new Error(`${spec} is still listed: ${JSON.stringify(list)}`);
+    }
+    if (Vael.getBuiltInModule(spec) !== undefined || Vael.getBuiltInModule(bare) !== undefined) {
+        throw new Error(`${spec} registry entry is still present`);
+    }
+    let imported = false;
+    try { await import(spec); imported = true; } catch {}
+    if (imported) throw new Error(`${spec} was importable while disabled`);
+}
+"#)
+    .expect("resilience absent");
+}
