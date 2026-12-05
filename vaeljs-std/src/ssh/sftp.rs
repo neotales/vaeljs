@@ -937,7 +937,11 @@ mod tests {
         let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
         let deadline = Instant::now() + Duration::from_secs(5);
         let deadline_cell = Arc::new(Mutex::new(Some(deadline)));
-        let io = DeadlineTcpStream::new(stream, Arc::clone(&deadline_cell));
+        let io = DeadlineTcpStream::new(
+            stream,
+            Arc::clone(&deadline_cell),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
         let mut key_seed = [21_u8; 32];
         let host_pub = *Ed25519Signer::from_seed(&mut key_seed).public_key();
         let mut transport = ClientConfig::new()

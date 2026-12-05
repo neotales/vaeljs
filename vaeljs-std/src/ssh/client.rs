@@ -58,22 +58,59 @@ use crate::ssh::types::validate_agent_socket;
 pub(crate) static FAIL_NEXT_PEER_CLOSE_REPLY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Wraps a [`TcpStream`] with a shared per-operation deadline cell so every
-/// `Read` / `Write` call applies `SO_RCVTIMEO` / `SO_SNDTIMEO` directly on the
-/// exact socket handle performing I/O.
+#[cfg(windows)]
+const DEFAULT_SOCKET_POLL_SLICE: Option<Duration> = Some(Duration::from_millis(50));
+#[cfg(not(windows))]
+const DEFAULT_SOCKET_POLL_SLICE: Option<Duration> = None;
+
+/// Wraps a [`TcpStream`] with a shared per-operation deadline cell and
+/// cancellation flag so every `Read` / `Write` call applies `SO_RCVTIMEO` /
+/// `SO_SNDTIMEO` directly on the exact socket handle performing I/O.
 ///
 /// On Windows, `TcpStream::try_clone()` duplicates the socket handle without
-/// sharing socket timeouts across handles; updating timeouts on the live
-/// stream owned by [`ClientTransport`] avoids stalled handshakes, `exec`, and
-/// `sftp` calls hanging past their deadline.
+/// sharing socket timeouts across handles, and `shutdown(Shutdown::Both)` on a
+/// cloned handle does not wake a thread blocked in synchronous `recv()` against
+/// a silent peer. Bounding each blocking call to a short `poll_slice` lets
+/// `DeadlineTcpStream` observe [`ShutdownHandle::shutdown`] promptly without
+/// waiting for the full operation deadline.
 pub(crate) struct DeadlineTcpStream {
     stream: TcpStream,
     deadline: Arc<Mutex<Option<Instant>>>,
+    cancelled: Arc<AtomicBool>,
+    poll_slice: Option<Duration>,
 }
 
 impl DeadlineTcpStream {
-    pub(crate) fn new(stream: TcpStream, deadline: Arc<Mutex<Option<Instant>>>) -> Self {
-        Self { stream, deadline }
+    pub(crate) fn new(
+        stream: TcpStream,
+        deadline: Arc<Mutex<Option<Instant>>>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Self {
+        Self::with_poll_slice(stream, deadline, cancelled, DEFAULT_SOCKET_POLL_SLICE)
+    }
+
+    fn with_poll_slice(
+        stream: TcpStream,
+        deadline: Arc<Mutex<Option<Instant>>>,
+        cancelled: Arc<AtomicBool>,
+        poll_slice: Option<Duration>,
+    ) -> Self {
+        Self {
+            stream,
+            deadline,
+            cancelled,
+            poll_slice,
+        }
+    }
+
+    fn check_cancelled(&self) -> io::Result<()> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "SSH connection shut down",
+            ));
+        }
+        Ok(())
     }
 
     fn remaining_deadline(&self) -> io::Result<Option<Duration>> {
@@ -95,30 +132,57 @@ impl DeadlineTcpStream {
         // blocking while still failing almost immediately at the deadline.
         Ok(Some((dl - now).max(Duration::from_millis(1))))
     }
+
+    fn next_socket_timeout(&self) -> io::Result<Option<Duration>> {
+        self.check_cancelled()?;
+        let remaining = self.remaining_deadline()?;
+        Ok(match (remaining, self.poll_slice) {
+            (Some(rem), Some(slice)) => Some(rem.min(slice).max(Duration::from_millis(1))),
+            (None, Some(slice)) => Some(slice.max(Duration::from_millis(1))),
+            (rem, None) => rem,
+        })
+    }
+
+    fn with_socket_loop<T>(
+        &mut self,
+        is_read: bool,
+        mut op: impl FnMut(&mut TcpStream) -> io::Result<T>,
+    ) -> io::Result<T> {
+        loop {
+            if let Some(timeout) = self.next_socket_timeout()? {
+                if is_read {
+                    self.stream.set_read_timeout(Some(timeout))?;
+                } else {
+                    self.stream.set_write_timeout(Some(timeout))?;
+                }
+            }
+            match op(&mut self.stream) {
+                Ok(value) => return Ok(value),
+                Err(err)
+                    if err.kind() == io::ErrorKind::Interrupted
+                        || (self.poll_slice.is_some() && is_timeout(&err)) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
 }
 
 impl io::Read for DeadlineTcpStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if let Some(timeout) = self.remaining_deadline()? {
-            self.stream.set_read_timeout(Some(timeout))?;
-        }
-        self.stream.read(buf)
+        self.with_socket_loop(true, |stream| stream.read(buf))
     }
 }
 
 impl io::Write for DeadlineTcpStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if let Some(timeout) = self.remaining_deadline()? {
-            self.stream.set_write_timeout(Some(timeout))?;
-        }
-        self.stream.write(buf)
+        self.with_socket_loop(false, |stream| stream.write(buf))
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if let Some(timeout) = self.remaining_deadline()? {
-            self.stream.set_write_timeout(Some(timeout))?;
-        }
-        self.stream.flush()
+        self.with_socket_loop(false, io::Write::flush)
     }
 }
 
@@ -136,22 +200,35 @@ impl Drop for ActiveConnection {
 
 /// Cloneable abortive shutdown handle for an authenticated [`Connection`].
 ///
-/// Calling [`ShutdownHandle::shutdown`] shuts down the underlying TCP socket
-/// immediately so any blocking worker I/O unblocks without locking the session
-/// mutex. [`Connection::exec`] and SFTP operations never lock this handle.
+/// Calling [`ShutdownHandle::shutdown`] marks the connection cancelled and
+/// shuts down the underlying TCP socket immediately so any blocking worker I/O
+/// unblocks without locking the session mutex. [`Connection::exec`] and SFTP
+/// operations never lock this handle.
 #[derive(Clone)]
-pub struct ShutdownHandle(Arc<Mutex<Option<TcpStream>>>);
+pub struct ShutdownHandle {
+    stream: Arc<Mutex<Option<TcpStream>>>,
+    cancelled: Arc<AtomicBool>,
+}
 
 impl ShutdownHandle {
     pub(crate) fn new(stream: TcpStream) -> Self {
-        Self(Arc::new(Mutex::new(Some(stream))))
+        Self {
+            stream: Arc::new(Mutex::new(Some(stream))),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
     }
 
-    /// Shuts down the underlying TCP socket immediately in both directions.
+    pub(crate) fn cancelled_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+
+    /// Marks the connection cancelled and shuts down the underlying TCP socket
+    /// immediately in both directions.
     ///
     /// Idempotent: only the first call takes and shuts down the socket handle.
     pub fn shutdown(&self) {
-        let stream = match self.0.lock() {
+        self.cancelled.store(true, Ordering::Release);
+        let stream = match self.stream.lock() {
             Ok(mut guard) => guard.take(),
             Err(poisoned) => poisoned.into_inner().take(),
         };
@@ -672,7 +749,11 @@ fn connect_validated(
     let shutdown_stream = stream.try_clone().map_err(SshError::connect)?;
     let shutdown_handle = ShutdownHandle::new(shutdown_stream);
     let deadline_cell = Arc::new(Mutex::new(Some(deadline)));
-    let io = DeadlineTcpStream::new(stream, Arc::clone(&deadline_cell));
+    let io = DeadlineTcpStream::new(
+        stream,
+        Arc::clone(&deadline_cell),
+        shutdown_handle.cancelled_flag(),
+    );
 
     let config = ClientConfig::new();
     let mut transport = match options.trust {
@@ -1660,7 +1741,8 @@ mod tests {
         let _cloned_handle = raw.try_clone().expect("clone");
         let deadline = Instant::now() + Duration::from_millis(60);
         let cell = Arc::new(Mutex::new(Some(deadline)));
-        let mut io = DeadlineTcpStream::new(raw, Arc::clone(&cell));
+        let mut io =
+            DeadlineTcpStream::new(raw, Arc::clone(&cell), Arc::new(AtomicBool::new(false)));
 
         let mut buf = [0_u8; 8];
         let err = io
@@ -1672,6 +1754,97 @@ mod tests {
         let expired = io.read(&mut buf).expect_err("expired deadline must fail");
         assert_eq!(expired.kind(), io::ErrorKind::TimedOut);
 
+        peer.join().expect("peer");
+    }
+
+    // Unit test (`code-ergonomics.md § Testing: integration first`): exercises
+    // private helper `DeadlineTcpStream::with_poll_slice` with Windows-specific
+    // poll-slice branching unreachable via the Unix public path.
+    #[test]
+    fn deadline_tcp_stream_poll_slice_unblocks_on_cancel_without_socket_shutdown() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (drop_tx, drop_rx) = std::sync::mpsc::channel::<()>();
+        let peer = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().expect("accept");
+            let _ = drop_rx.recv();
+            drop(conn);
+        });
+
+        let raw = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let cell = Arc::new(Mutex::new(Some(deadline)));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut io = DeadlineTcpStream::with_poll_slice(
+            raw,
+            Arc::clone(&cell),
+            Arc::clone(&cancelled),
+            Some(Duration::from_millis(25)),
+        );
+
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            cancelled.store(true, Ordering::Release);
+        });
+
+        let start = Instant::now();
+        let mut buf = [0_u8; 8];
+        let err = io
+            .read(&mut buf)
+            .expect_err("read must abort when cancelled flag is set");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "poll-sliced read took too long to unblock: {:?}",
+            start.elapsed()
+        );
+
+        trigger.join().expect("trigger");
+        drop(drop_tx);
+        peer.join().expect("peer");
+    }
+
+    // Unit test (`code-ergonomics.md § Testing: integration first`): exercises
+    // private helper `DeadlineTcpStream::with_poll_slice` deadline expiry path
+    // with Windows-specific poll-slice branching unreachable via the Unix public path.
+    #[test]
+    fn deadline_tcp_stream_poll_slice_maps_expired_deadline_to_timed_out() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (drop_tx, drop_rx) = std::sync::mpsc::channel::<()>();
+        let peer = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().expect("accept");
+            let _ = drop_rx.recv();
+            drop(conn);
+        });
+
+        let raw = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(120);
+        let cell = Arc::new(Mutex::new(Some(deadline)));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut io = DeadlineTcpStream::with_poll_slice(
+            raw,
+            Arc::clone(&cell),
+            cancelled,
+            Some(Duration::from_millis(25)),
+        );
+
+        let mut buf = [0_u8; 8];
+        let err = io
+            .read(&mut buf)
+            .expect_err("read must time out when deadline expires");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() >= Duration::from_millis(120));
+        assert!(start.elapsed() < Duration::from_secs(1));
+
+        drop(drop_tx);
         peer.join().expect("peer");
     }
 
