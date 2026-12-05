@@ -56,6 +56,9 @@ jobs:
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - name: Prune stale v8 build cache when gn_out archive is missing
+        run: bash eng/prune-stale-v8-cache.sh
+
       - name: Check formatting
         run: |
           set -euo pipefail
@@ -131,7 +134,7 @@ jobs:
         run: |
           set -euo pipefail
           shellcheck -x -P eng/size eng/size/*.sh
-          shellcheck eng/publish-crates.sh
+          shellcheck eng/publish-crates.sh eng/prune-stale-v8-cache.sh
 
   test-v8:
     name: Test V8 Runtime
@@ -149,6 +152,9 @@ jobs:
 
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Prune stale v8 build cache when gn_out archive is missing
+        run: bash eng/prune-stale-v8-cache.sh
 
       - name: Run V8 workspace tests
         run: cargo test --locked
@@ -555,6 +561,10 @@ jobs:
 
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Prune stale v8 build cache when gn_out archive is missing
+        shell: bash
+        run: bash eng/prune-stale-v8-cache.sh
 
       - name: Test feature-gated shared crates (--all-features)
         shell: bash

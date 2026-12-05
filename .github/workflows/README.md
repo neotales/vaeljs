@@ -31,7 +31,7 @@ Jobs:
   verifies workspace crate version consistency, `README.md`/`LICENSE.md` presence,
   and topological publish ordering via `python3 eng/version-consistency.py --verify`
   and `python3 eng/package-preflight.py --self-test`;
-  and runs `shellcheck` on `eng/size/*.sh` and `eng/publish-crates.sh`.
+  and runs `shellcheck` on `eng/size/*.sh`, `eng/publish-crates.sh`, and `eng/prune-stale-v8-cache.sh`.
 - **test-v8**: Runs `cargo test --locked` across the default V8 and shared workspace
   crates, runs `cargo test --locked -p vaeljs-core -p vaeljs --no-default-features`,
   runs `cargo run --locked -p vaeljs --bin vjs -- test` over
@@ -87,6 +87,13 @@ Jobs:
   `cargo tree -e normal -p <pkg>`.
 - **Rustdoc warning regression**: Broken intra-doc links or bare URLs in the
   documented crates fail `RUSTDOCFLAGS="-D warnings" cargo doc`.
+- **Stale `v8` partial cache (`could not find native static library 'rusty_v8'`)**:
+  `Swatinem/rust-cache` prunes `gn_out` (non-crate build directory) while
+  keeping `v8` build/fingerprint state, causing Cargo to skip `v8`'s `build.rs`
+  on cache restore. The V8-compiling jobs (`fmt-and-lint`, `test-v8`,
+  `test-cross-os`) run `bash eng/prune-stale-v8-cache.sh` immediately after
+  `Swatinem/rust-cache` to invalidate stale `v8` build/fingerprint directories
+  whenever `gn_out/obj/{librusty_v8.a,rusty_v8.lib}` is missing or empty.
 
 ## `release.yml`
 
@@ -238,6 +245,10 @@ Jobs:
 - **Non-retryable `cargo publish` error**: Compile errors, tarball verification
   failures, missing external dependencies, or manifest errors fail immediately
   with exit `1`. Fix the underlying crate issue and cut a new patch tag.
+- **Stale `v8` partial cache (`could not find native static library 'rusty_v8'`)**:
+  Both `check` and `publish` run `bash eng/prune-stale-v8-cache.sh` immediately
+  after `Swatinem/rust-cache` so missing `gn_out` static archives force `v8`'s
+  `build.rs` to re-run instead of failing to link `rusty_v8`.
 
 ## `security.yml`
 
