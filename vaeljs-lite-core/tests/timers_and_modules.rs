@@ -36,13 +36,13 @@ assert(hasTimers === true);
 
 const order = [];
 await scoped(async (scope) => {
-    scope.spawn(async () => { await sleep(30); order.push("30"); });
-    scope.spawn(async () => { await sleep(5); order.push("5-a"); });
-    scope.spawn(async () => { await sleep(5); order.push("5-b"); });
+    scope.spawn(async () => { await sleep(80); order.push("80"); });
+    scope.spawn(async () => { await sleep(25); order.push("25-a"); });
+    scope.spawn(async () => { await sleep(25); order.push("25-b"); });
     scope.spawn(async () => { await sleep(0); order.push("0-a"); });
     scope.spawn(async () => { await sleep(0); order.push("0-b"); });
 });
-assert.equals(order, ["0-a", "0-b", "5-a", "5-b", "30"]);
+assert.equals(order, ["0-a", "0-b", "25-a", "25-b", "80"]);
 "#,
         )
         .expect("sleep ordering");
@@ -400,6 +400,101 @@ test("leaked timer is flagged as unsettled", () => {
     assert!(
         start.elapsed() < Duration::from_secs(3),
         "leaked timer in vael:test took {:?}",
+        start.elapsed()
+    );
+}
+
+#[cfg(all(
+    feature = "vael-concurrency",
+    feature = "timers",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn unrefed_cancellation_signal_timeout_does_not_hang_exit() {
+    let start = Instant::now();
+    let mut runtime = Runtime::new().expect("runtime");
+    runtime
+        .run_source(
+            "unref-signal-timeout.js",
+            r#"
+import assert from "vael:assert";
+import { CancellationSignal } from "vael:concurrency";
+
+const sig = CancellationSignal.timeout(60_000);
+assert(sig.aborted === false);
+"#,
+        )
+        .expect("unrefed CancellationSignal.timeout");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "unrefed CancellationSignal.timeout(60_000) took {:?}",
+        start.elapsed()
+    );
+}
+
+#[cfg(all(
+    feature = "vael-test",
+    feature = "vael-concurrency",
+    feature = "timers",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn vael_test_does_not_flag_unrefed_cancellation_signal_timeout_as_unsettled() {
+    let start = Instant::now();
+    let mut runtime = Runtime::new().expect("runtime");
+    runtime
+        .run_source(
+            "test-unref-signal-timeout.js",
+            r#"
+import test from "vael:test";
+import assert from "vael:assert";
+import { CancellationSignal } from "vael:concurrency";
+
+test("unrefed CancellationSignal.timeout does not block test runner", () => {
+    const sig = CancellationSignal.timeout(60_000);
+    assert(sig.aborted === false);
+});
+"#,
+        )
+        .expect("run test registration");
+    let report = runtime.run_tests().expect("run tests");
+    assert!(report.all_passed(), "{report:?}");
+    assert_eq!(report.unsettled, 0);
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[cfg(all(
+    feature = "vael-resilience",
+    feature = "timers",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn sub_ms_sleep_and_rate_limiter_acquire_do_not_spin_zero() {
+    let start = Instant::now();
+    let mut runtime = Runtime::new().expect("runtime");
+    runtime
+        .run_source(
+            "sub-ms-timers.js",
+            r#"
+import assert from "vael:assert";
+import { sleep } from "vael:concurrency";
+import { RateLimiter } from "vael:resilience";
+
+await sleep(0.5);
+
+// Sub-ms interval (0.5ms): if TimerQueue truncated <1ms to 0ms, acquire() would
+// spin sleep(0) until wall-clock caught up. With sub-ms Duration::from_secs_f64,
+// a single wait suffices.
+const limiter = RateLimiter.tokenBucket({ capacity: 1, refill: 1, intervalMs: 0.5 });
+assert(limiter.tryAcquire() === true);
+assert(limiter.tryAcquire() === false);
+await limiter.acquire();
+"#,
+        )
+        .expect("sub-ms sleep and RateLimiter.acquire");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "sub-ms test took {:?}",
         start.elapsed()
     );
 }

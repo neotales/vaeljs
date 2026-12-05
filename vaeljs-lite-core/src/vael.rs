@@ -237,12 +237,8 @@ pub(super) struct VaelState {
     /// The frozen public `vael:uuid/v7` object, when the feature is selected.
     #[cfg(feature = "vael-uuid")]
     pub(super) uuid_v7: Option<Persistent<Object<'static>>>,
-    /// Shared native timer queue for `vael:concurrency` and `vael:test` unsettled checks.
-    #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
-    #[cfg_attr(
-        not(any(feature = "vael-concurrency", feature = "vael-test")),
-        allow(dead_code)
-    )]
+    /// Shared native timer queue for `vael:test` unsettled checks.
+    #[cfg(all(feature = "timers", feature = "vael-test", not(target_arch = "wasm32")))]
     pub(super) timers: Rc<RefCell<crate::timers::TimerQueue>>,
     /// The frozen canonical module list returned for every call.
     pub(super) list: Persistent<Array<'static>>,
@@ -277,6 +273,12 @@ pub(super) fn install<'js>(
     let _ = stderr;
     #[cfg(not(feature = "vael-ansi"))]
     let _ = force_tty;
+    #[cfg(all(
+        feature = "timers",
+        not(target_arch = "wasm32"),
+        not(any(feature = "vael-concurrency", feature = "vael-test"))
+    ))]
+    let _ = timers;
     #[cfg(feature = "virtual-fs")]
     let in_virtual_fs = virtual_fs.is_some();
     #[cfg(not(feature = "virtual-fs"))]
@@ -773,7 +775,7 @@ pub(super) fn install<'js>(
         uuid_v4: Some(Persistent::save(ctx, uuid_objects.v4)),
         #[cfg(feature = "vael-uuid")]
         uuid_v7: Some(Persistent::save(ctx, uuid_objects.v7)),
-        #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "timers", feature = "vael-test", not(target_arch = "wasm32")))]
         timers: Rc::clone(timers),
         list: Persistent::save(ctx, list),
     })
@@ -949,7 +951,8 @@ fn build_concurrency<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>,
                       delay_ms: Opt<Value<'js>>,
-                      callback: Opt<Value<'js>>|
+                      callback: Opt<Value<'js>>,
+                      unref: Opt<Value<'js>>|
                       -> Result<f64> {
                     let delay_ms = delay_ms
                         .0
@@ -963,9 +966,10 @@ fn build_concurrency<'js>(
                             "timer callback must be a function",
                         ));
                     };
+                    let unref = unref.0.and_then(|v| v.as_bool()).unwrap_or(false);
                     schedule_timers
                         .borrow_mut()
-                        .schedule(&ctx, delay_ms, callback)
+                        .schedule(&ctx, delay_ms, callback, unref)
                 },
             )?,
         )?;
@@ -1095,7 +1099,7 @@ fn test_is_job_pending(ctx: Ctx<'_>) -> bool {
             return true;
         }
         ctx.userdata::<VaelState>()
-            .is_some_and(|state| state.timers.borrow().has_active())
+            .is_some_and(|state| state.timers.borrow().has_active_refed())
     }
     #[cfg(not(all(feature = "timers", not(target_arch = "wasm32"))))]
     crate::runtime::is_job_pending(&ctx)

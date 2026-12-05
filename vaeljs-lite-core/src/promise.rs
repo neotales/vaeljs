@@ -5,7 +5,9 @@
 //! settlement without reading a user-overridden `then` property or invoking
 //! `Symbol.species`.
 
-use rquickjs::{Ctx, Exception, Result, Value, function::Opt, qjs};
+#[cfg(any(feature = "vael-assert", feature = "vael-test"))]
+use rquickjs::{Ctx, Exception, Result};
+use rquickjs::{Value, function::Opt, qjs};
 
 /// Returns whether `value` is a genuine native Promise.
 ///
@@ -24,6 +26,7 @@ pub(super) fn is_native_promise(value: Opt<Value<'_>>) -> bool {
 /// `constructor`, and `Symbol.species` getters. Marks the unused derived
 /// promise as handled before freeing it so callback errors cannot create a
 /// spurious unhandled rejection.
+#[cfg(any(feature = "vael-assert", feature = "vael-test"))]
 pub(super) fn observe_promise<'js>(
     ctx: Ctx<'js>,
     promise: Opt<Value<'js>>,

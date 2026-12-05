@@ -773,3 +773,199 @@ test("sleep and timeout use real host timers cleanly with cancellation and no un
   lateReject.reject(new Error("late rejection after timeout"));
   await sleep(5);
 });
+
+test("Wave 6 regressions: Semaphore head-of-line cancel, Queue wakeups/drop-oldest/validation, Scope queued cancel, re-entrancy, syncThrow.result, error rules, Task anti-thenable, and timeout unref", async () => {
+  // 1. Semaphore head-of-line large waiter cancellation wakes smaller queued waiter immediately.
+  const sem = new Semaphore(3);
+  const held = sem.tryAcquire(2)!;
+  assert.strictEquals(sem.available, 1);
+
+  const largeCancelSrc = new CancellationSource();
+  const largeWait = sem.acquire({ permits: 3, signal: largeCancelSrc.signal });
+  let smallWoke = false;
+  const smallWait = sem.acquire({ permits: 1 }).then((p) => {
+    smallWoke = true;
+    return p;
+  });
+  await Promise.resolve();
+  assert.strictEquals(smallWoke, false);
+
+  largeCancelSrc.cancel("abort-head");
+  await assert.rejects(() => largeWait, CancelledError);
+  const smallPermit = await smallWait;
+  assert.strictEquals(smallWoke, true);
+  smallPermit.release();
+  held.release();
+
+  // 2. Queue close/fail wake blocked pushers & takers, tryPush/tryTake unblock waiters, drop-oldest + compaction, rejects camelCase.
+  const invalidOverflow = assert.throws(
+    () => new Queue({ capacity: 2, overflow: "dropNewest" as unknown as "drop-newest" }),
+    ConcurrencyError,
+  );
+  assert.strictEquals(invalidOverflow.code, "VAEL_CONCURRENCY_INVALID_ARGUMENT");
+
+  const closeWakeQ = new Queue<number>({ capacity: 1 });
+  await closeWakeQ.push(1);
+  const blockedPush = closeWakeQ.push(2);
+  closeWakeQ.close();
+  await assert.rejects(() => blockedPush, ConcurrencyError);
+  assert.strictEquals(await closeWakeQ.take(), 1);
+  const emptyTakeQ = new Queue<number>({ capacity: 1 });
+  const blockedTake = emptyTakeQ.take();
+  emptyTakeQ.close();
+  await assert.rejects(() => blockedTake, ConcurrencyError);
+
+  const failWakeQ = new Queue<number>({ capacity: 1 });
+  await failWakeQ.push(10);
+  const blockedFailPush = failWakeQ.push(20);
+  const qErr = new RangeError("q-fail");
+  failWakeQ.fail(qErr);
+  await assert.rejects(() => blockedFailPush, ConcurrencyError);
+  const failTakeQ = new Queue<number>({ capacity: 1 });
+  const blockedFailTake = failTakeQ.take();
+  failTakeQ.fail(qErr);
+  assert.strictEquals(await assert.rejects(() => blockedFailTake, RangeError), qErr);
+
+  // tryPush unblocks waiting take; tryTake unblocks waiting push.
+  const wakeQ = new Queue<number>({ capacity: 1 });
+  const waitingTake = wakeQ.take();
+  assert.strictEquals(wakeQ.tryPush(77), true);
+  assert.strictEquals(await waitingTake, 77);
+  assert.strictEquals(wakeQ.tryPush(88), true);
+  const waitingPush = wakeQ.push(99);
+  assert.equals(wakeQ.tryTake(), { ok: true, value: 88 });
+  assert.strictEquals(await waitingPush, true);
+  assert.equals(wakeQ.tryTake(), { ok: true, value: 99 });
+
+  // drop-oldest + head compaction (> 64 dequeues).
+  const compactQ = new Queue<number>({ capacity: 4, overflow: "drop-oldest" });
+  for (let i = 0; i < 140; i++) {
+    assert.strictEquals(compactQ.tryPush(i), true);
+  }
+  assert.strictEquals(compactQ.size, 4);
+  assert.equals(compactQ.tryTake(), { ok: true, value: 136 });
+  assert.equals(compactQ.tryTake(), { ok: true, value: 137 });
+  assert.equals(compactQ.tryTake(), { ok: true, value: 138 });
+  assert.equals(compactQ.tryTake(), { ok: true, value: 139 });
+  assert.strictEquals(compactQ.size, 0);
+
+  // 3. Scope queued task cancellation under { concurrency } transitions to "cancelled" and unlinks cleanly.
+  const queuedScope = new Scope({ concurrency: 1 });
+  const gate = new Deferred<void>();
+  const t1 = queuedScope.spawn(async () => {
+    await gate.promise;
+    return 1;
+  });
+  const tQueued = queuedScope.spawn(async () => 2);
+  tQueued.cancel("cancel-while-queued");
+  gate.resolve();
+  assert.strictEquals(await t1.join(), 1);
+  await assert.rejects(() => tQueued.join(), CancelledError);
+  assert.strictEquals(tQueued.status, "cancelled");
+  await queuedScope.close();
+
+  // 4. Re-entrant scope.close() inside onCancel returns the exact same promise.
+  const reentScope = new Scope();
+  let reentPromise: Promise<void> | null = null;
+  reentScope.signal.onCancel(() => {
+    reentPromise = reentScope.close();
+  });
+  const outerClosePromise = reentScope.close();
+  assert.strictEquals(reentPromise, outerClosePromise);
+  await outerClosePromise;
+
+  // 5. scope.spawn(syncThrowingFn).result() does not cascade cancel siblings.
+  let syncResSiblingAborted = false;
+  await scoped(async (scope) => {
+    const sibling = scope.spawn(async (signal) => {
+      signal.onCancel(() => {
+        syncResSiblingAborted = true;
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      return "ok";
+    });
+    const res = await scope
+      .spawn(() => {
+        throw new RangeError("sync-throw");
+      })
+      .result();
+    assert.strictEquals(isFail(res), true);
+    assert.strictEquals(await sibling.join(), "ok");
+  });
+  assert.strictEquals(syncResSiblingAborted, false);
+
+  // 6. Uncancelled task throwing CancelledError STILL fails Scope.close().
+  await assert.rejects(
+    () =>
+      scoped(async (scope) => {
+        scope.spawn(async () => {
+          throw new CancelledError({ message: "domain-cancelled" });
+        });
+      }),
+    CancelledError,
+  );
+
+  // 7. task.cancel(new Error(...)) is cleanly cancelled on close().
+  await scoped(async (scope) => {
+    const tc = scope.spawn(async (signal) => {
+      const d = new Deferred<void>();
+      signal.onCancel(() => d.resolve());
+      await d.promise;
+      signal.throwIfAborted();
+    });
+    tc.cancel(new RangeError("custom-cancel-err"));
+  });
+
+  // 8. External signal abort with unjoined tasks settles cleanly.
+  const extSrc = new CancellationSource();
+  await scoped(
+    async (scope) => {
+      scope.spawn(async (signal) => {
+        const d = new Deferred<void>();
+        signal.onCancel(() => d.resolve());
+        await d.promise;
+        signal.throwIfAborted();
+      });
+      extSrc.cancel(new RangeError("ext-abort"));
+    },
+    { signal: extSrc.signal },
+  );
+
+  // 9. await using task surfaces pre-existing failure (if already settled as "failed" before block exits).
+  await assert.rejects(
+    () =>
+      scoped(async (scope) => {
+        await using preFailed = scope.spawn(async () => {
+          throw new RangeError("pre-existing-fail");
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.strictEquals(preFailed.status, "failed");
+      }),
+    RangeError,
+  );
+
+  // 10. Unawaited CancellationSignal.timeout(60_000) does not hang or trigger unsettled failures.
+  const unrefSig = CancellationSignal.timeout(60_000);
+  assert.strictEquals(unrefSig.aborted, false);
+
+  // 11. Object.prototype.then poisoning does not make Task a thenable.
+  const antiThenScope = new Scope();
+  const antiThenTask = antiThenScope.spawn(async () => 42);
+  const origThen = (Object.prototype as unknown as { then?: unknown }).then;
+  try {
+    (Object.prototype as unknown as { then: unknown }).then = () => {};
+    assert.strictEquals("then" in antiThenTask, false);
+    const resolvedTask = await Promise.resolve(antiThenTask);
+    assert.strictEquals(resolvedTask, antiThenTask);
+    assert.strictEquals(await antiThenTask.join(), 42);
+  } finally {
+    if (origThen === undefined) {
+      delete (Object.prototype as unknown as { then?: unknown }).then;
+    } else {
+      (Object.prototype as unknown as { then?: unknown }).then = origThen;
+    }
+  }
+  await antiThenScope.close();
+});

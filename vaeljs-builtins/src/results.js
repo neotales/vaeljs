@@ -20,6 +20,8 @@
             ? Object.hasOwn
             : Function.prototype.call.bind(Object.prototype.hasOwnProperty);
     const arrayPush = Function.prototype.call.bind(Array.prototype.push);
+    const arraySlice = Function.prototype.call.bind(Array.prototype.slice);
+    const arraySplice = Function.prototype.call.bind(Array.prototype.splice);
     const makeWeakSet = WeakSet;
     const weakSetHas = Function.prototype.call.bind(WeakSet.prototype.has);
     const weakSetAdd = Function.prototype.call.bind(WeakSet.prototype.add);
@@ -28,6 +30,7 @@
     const mathMin = Math.min;
     const promiseResolve = NativePromise.resolve.bind(NativePromise);
     const promiseReject = NativePromise.reject.bind(NativePromise);
+    const promiseThen = Function.prototype.call.bind(NativePromise.prototype.then);
     const captureStackTrace = NativeError.captureStackTrace;
     const symbolIterator = NativeSymbol.iterator;
     const symbolAsyncIterator = NativeSymbol.asyncIterator;
@@ -106,13 +109,29 @@
     }
 
     function isPromiseLike(value) {
-        if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+        if (
+            value === null ||
+            (typeof value !== "object" && typeof value !== "function") ||
+            isResult(value)
+        ) {
             return false;
         }
         try {
             return typeof value.then === "function";
         } catch {
             return false;
+        }
+    }
+
+    function observePromiseItem(item) {
+        try {
+            if (hostIsNativePromise(item)) {
+                promiseThen(item, noop, noop);
+            } else if (isPromiseLike(item)) {
+                promiseThen(promiseResolve(item), noop, noop);
+            }
+        } catch {
+            // Ignore pathological thenable observation errors.
         }
     }
 
@@ -717,13 +736,7 @@
             return new Fail(mapped);
         }
         if (hostIsNativePromise(value) || isPromiseLike(value)) {
-            if (isPromiseLike(value)) {
-                try {
-                    value.then(noop, noop);
-                } catch {
-                    // Ignore observation errors on pathological thenables.
-                }
-            }
+            observePromiseItem(value);
             throw new Panic(
                 "tryCatchSync callback returned a Promise or PromiseLike; use tryCatch() instead",
             );
@@ -1027,7 +1040,7 @@
                 if (type !== "abort") return;
                 for (let i = 0; i < abortListeners.length; i++) {
                     if (abortListeners[i].listener === listener) {
-                        abortListeners.splice(i, 1);
+                        arraySplice(abortListeners, i, 1);
                         return;
                     }
                 }
@@ -1047,7 +1060,7 @@
                     active = false;
                     for (let i = 0; i < cancelListeners.length; i++) {
                         if (cancelListeners[i] === listener) {
-                            cancelListeners.splice(i, 1);
+                            arraySplice(cancelListeners, i, 1);
                             return;
                         }
                     }
@@ -1075,7 +1088,7 @@
                 cleanupParent();
             } finally {
                 const thrown = [];
-                const abortSnapshot = abortListeners.slice();
+                const abortSnapshot = arraySlice(abortListeners);
                 abortListeners.length = 0;
                 for (let i = 0; i < abortSnapshot.length; i++) {
                     try {
@@ -1084,7 +1097,7 @@
                         arrayPush(thrown, err);
                     }
                 }
-                const cancelSnapshot = cancelListeners.slice();
+                const cancelSnapshot = arraySlice(cancelListeners);
                 cancelListeners.length = 0;
                 for (let i = 0; i < cancelSnapshot.length; i++) {
                     try {
@@ -1270,17 +1283,14 @@
     function observeBatchPromises(items) {
         for (let i = 0; i < items.length; i++) {
             const item = items[i];
-            if (isPromiseLike(item) || hostIsNativePromise(item)) {
-                try {
-                    promiseResolve(item).then(noop, noop);
-                } catch {
-                    // Ignore pathological thenable observation errors.
-                }
+            if (typeof item !== "function") {
+                observePromiseItem(item);
             }
         }
     }
 
     function classifyEntries(entries, callerName) {
+        observeBatchPromises(entries);
         let sawFn = false;
         let sawPromise = false;
         for (let i = 0; i < entries.length; i++) {
@@ -1364,7 +1374,10 @@
         const source = createInternalCancellationSource(extSignal);
 
         return new NativePromise((resolve, reject) => {
+            let stopping = false;
             let settled = false;
+            let outcomeKind = "";
+            let outcomeValue;
             let completed = 0;
             let active = 0;
             let nextIdx = 0;
@@ -1375,6 +1388,7 @@
                         ? n
                         : mathMin(concurrency, n)
                     : n;
+            let unsubCancel = noop;
 
             function unlink() {
                 if (typeof source.unlinkParent === "function") {
@@ -1382,38 +1396,71 @@
                 }
             }
 
-            function finishReject(err) {
+            function maybeFinish() {
                 if (settled) return;
+                if (mode === "tasks") {
+                    if (!stopping || active > 0) return;
+                } else {
+                    if (!stopping) return;
+                }
                 settled = true;
+                unsubCancel();
+                unlink();
+                if (outcomeKind === "reject") {
+                    reject(outcomeValue);
+                } else {
+                    resolve(outcomeValue);
+                }
+            }
+
+            function finishReject(err) {
+                if (stopping) {
+                    maybeFinish();
+                    return;
+                }
+                stopping = true;
+                outcomeKind = "reject";
+                outcomeValue = err;
                 try {
                     source.cancel(err);
                 } catch {
                     // Preserve primary failure if listener throws.
                 }
-                reject(err);
+                maybeFinish();
             }
 
             function finishFail(failRes) {
-                if (settled) return;
-                settled = true;
+                if (stopping) {
+                    maybeFinish();
+                    return;
+                }
+                stopping = true;
+                outcomeKind = "fail";
+                outcomeValue = failRes;
                 try {
                     source.cancel(failRes.error);
                 } catch {
                     // Preserve primary Fail if listener throws.
                 }
-                resolve(failRes);
+                maybeFinish();
             }
 
             if (extSignal !== undefined && typeof source.signal.onCancel === "function") {
-                source.signal.onCancel((reason) => {
-                    if (settled) return;
-                    settled = true;
-                    reject(toCancelError(reason));
+                unsubCancel = source.signal.onCancel((reason) => {
+                    if (stopping) return;
+                    stopping = true;
+                    outcomeKind = "reject";
+                    outcomeValue = toCancelError(reason);
+                    maybeFinish();
                 });
             }
 
             function handleItemResult(idx, res) {
-                if (settled) return;
+                active -= 1;
+                if (stopping) {
+                    maybeFinish();
+                    return;
+                }
                 if (!isResult(res)) {
                     finishReject(
                         new Panic(
@@ -1428,11 +1475,11 @@
                 }
                 results[idx] = res;
                 completed += 1;
-                active -= 1;
                 if (completed === n) {
-                    settled = true;
-                    unlink();
-                    resolve(buildOk(results));
+                    stopping = true;
+                    outcomeKind = "ok";
+                    outcomeValue = buildOk(results);
+                    maybeFinish();
                     return;
                 }
                 if (mode === "tasks") {
@@ -1441,12 +1488,15 @@
             }
 
             function handleItemReject(err) {
-                if (settled) return;
+                if (stopping) {
+                    maybeFinish();
+                    return;
+                }
                 finishReject(toDefect(err));
             }
 
             function pumpTasks() {
-                while (!settled && active < limit && nextIdx < n) {
+                while (!stopping && active < limit && nextIdx < n) {
                     const idx = nextIdx;
                     nextIdx += 1;
                     active += 1;
@@ -1454,12 +1504,18 @@
                     try {
                         p = promiseResolve(entries[idx](source.signal));
                     } catch (err) {
-                        finishReject(toDefect(err));
+                        active -= 1;
+                        handleItemReject(err);
                         return;
                     }
-                    p.then(
+                    promiseThen(p, noop, noop);
+                    promiseThen(
+                        p,
                         (res) => handleItemResult(idx, res),
-                        (err) => handleItemReject(err),
+                        (err) => {
+                            active -= 1;
+                            handleItemReject(err);
+                        },
                     );
                 }
             }
@@ -1468,9 +1524,15 @@
                 active = n;
                 for (let i = 0; i < n; i++) {
                     const idx = i;
-                    promiseResolve(entries[idx]).then(
+                    const p = promiseResolve(entries[idx]);
+                    promiseThen(p, noop, noop);
+                    promiseThen(
+                        p,
                         (res) => handleItemResult(idx, res),
-                        (err) => handleItemReject(err),
+                        (err) => {
+                            active -= 1;
+                            handleItemReject(err);
+                        },
                     );
                 }
             } else {

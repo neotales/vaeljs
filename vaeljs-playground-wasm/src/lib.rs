@@ -456,6 +456,24 @@ try {
 }
 assert(timeoutCode === "VAEL_CONCURRENCY_NO_TIMER", `got ${timeoutCode}`);
 
+let policyTimeoutCode = "";
+try {
+    await new Pipeline([Policy.timeout(10)]).execute(async () => ok(1));
+} catch (e) {
+    assert(e instanceof ConcurrencyError);
+    policyTimeoutCode = e.code;
+}
+assert(policyTimeoutCode === "VAEL_CONCURRENCY_NO_TIMER", `got ${policyTimeoutCode}`);
+
+let policyHedgeCode = "";
+try {
+    await new Pipeline([Policy.hedge({ maxHedges: 2, delayMs: 10 })]).execute(async () => ok(1), { idempotent: true });
+} catch (e) {
+    assert(e instanceof ConcurrencyError);
+    policyHedgeCode = e.code;
+}
+assert(policyHedgeCode === "VAEL_CONCURRENCY_NO_TIMER", `got ${policyHedgeCode}`);
+
 const clock = new ManualClock(100);
 const sleeper = async (ms: number) => { clock.advance(ms); };
 let attempts = 0;

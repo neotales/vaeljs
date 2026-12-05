@@ -42,6 +42,8 @@
     const promiseResolve = NativePromise.resolve.bind(NativePromise);
     const promiseReject = NativePromise.reject.bind(NativePromise);
     const promiseAllSettled = NativePromise.allSettled.bind(NativePromise);
+    const promiseRace = NativePromise.race.bind(NativePromise);
+    const promiseThen = Function.prototype.call.bind(NativePromise.prototype.then);
     const captureStackTrace = NativeError.captureStackTrace;
     const symbolIterator = NativeSymbol.iterator;
     const symbolDispose =
@@ -67,8 +69,11 @@
 
     if (
         !errMod ||
+        typeof errMod !== "object" ||
         typeof errMod.CancelledError !== "function" ||
-        typeof errMod.TimeoutError !== "function"
+        typeof errMod.TimeoutError !== "function" ||
+        typeof errMod.CancelledError.is !== "function" ||
+        typeof errMod.TimeoutError.is !== "function"
     ) {
         throw new NativeTypeError(
             "vael:resilience host requires vael:error exports (CancelledError, TimeoutError)",
@@ -102,6 +107,8 @@
 
     const CancelledError = errMod.CancelledError;
     const TimeoutError = errMod.TimeoutError;
+    const isCancelledError = CancelledError.is.bind(CancelledError);
+    const isTimeoutError = TimeoutError.is.bind(TimeoutError);
     const isResult = resMod.isResult;
     const isOk = resMod.isOk;
     const isFail = resMod.isFail;
@@ -115,8 +122,15 @@
     const hostNowMs =
         typeof host.nowMs === "function" ? host.nowMs : () => NativeDate.now();
 
+    const MAX_TIMER_MS = 2147483647;
+    const MAX_BREAKER_WINDOW_SIZE = 100000;
+
     const policySpecs = new makeWeakSet();
     const policyPayloads = new makeWeakMap();
+    const resilienceErrors = new makeWeakSet();
+    const circuitBreakers = new makeWeakSet();
+    const bulkheads = new makeWeakSet();
+    const rateLimiters = new makeWeakSet();
 
     function noop() {}
 
@@ -148,13 +162,25 @@
     }
 
     function isPromiseLike(value) {
-        if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+        if (
+            value === null ||
+            (typeof value !== "object" && typeof value !== "function") ||
+            isResult(value)
+        ) {
             return false;
         }
         try {
             return typeof value.then === "function";
         } catch {
             return false;
+        }
+    }
+
+    function observeThenable(value) {
+        try {
+            promiseThen(promiseResolve(value), noop, noop);
+        } catch {
+            // Ignore observation errors on pathological thenables.
         }
     }
 
@@ -218,6 +244,7 @@
                 captureStackTrace(this, new.target);
             }
             setPrototypeOf(this, new.target.prototype);
+            weakSetAdd(resilienceErrors, this);
         }
     }
     freeze(ResilienceError.prototype);
@@ -276,6 +303,9 @@
                 throw new NativeRangeError(
                     "ManualClock.set ms must be a finite non-negative number",
                 );
+            }
+            if (ms < this.#nowMs) {
+                throw new NativeRangeError("ManualClock.set cannot move backwards");
             }
             this.#nowMs = ms;
         }
@@ -358,7 +388,14 @@
             } else if (r > 1) {
                 r = 1;
             }
-            drawn = base + (ceiling - base) * r;
+            if (r === 0) {
+                drawn = base;
+            } else if (!numberIsFinite(ceiling)) {
+                drawn = delay.maxMs;
+            } else {
+                const diff = ceiling - base;
+                drawn = numberIsFinite(diff) ? base + diff * r : delay.maxMs;
+            }
         }
         return mathMin(drawn, delay.maxMs);
     }
@@ -541,6 +578,7 @@
         #windowPos;
         #windowCount;
         #windowFailures;
+        #epoch;
 
         constructor(options) {
             if (options === null || typeof options !== "object") {
@@ -598,11 +636,13 @@
                 if (
                     typeof winSize !== "number" ||
                     !numberIsInteger(winSize) ||
-                    winSize < minCalls
+                    winSize < minCalls ||
+                    winSize > MAX_BREAKER_WINDOW_SIZE
                 ) {
                     throw new ResilienceError(
                         "VAEL_RESILIENCE_INVALID_POLICY",
-                        "CircuitBreaker windowSize must be an integer >= minimumCalls",
+                        "CircuitBreaker windowSize must be an integer between minimumCalls and " +
+                            MAX_BREAKER_WINDOW_SIZE,
                     );
                 }
                 this.#threshold = 0;
@@ -620,12 +660,14 @@
             this.#windowPos = 0;
             this.#windowCount = 0;
             this.#windowFailures = 0;
+            this.#epoch = 0;
 
+            weakSetAdd(circuitBreakers, this);
             weakMapSet(breakerInternals, this, {
                 admit: () => this.#admit(),
                 settle: (ticket, outcome, counts) => this.#settle(ticket, outcome, counts),
                 releaseUnsettled: (ticket) => {
-                    if (!ticket.settled && ticket.probe) {
+                    if (!ticket.settled && ticket.probe && ticket.epoch === this.#epoch) {
                         this.#probe = false;
                     }
                 },
@@ -637,6 +679,7 @@
         }
 
         reset() {
+            this.#epoch += 1;
             this.#phase = "closed";
             this.#consecutive = 0;
             this.#openedAt = null;
@@ -646,6 +689,7 @@
         }
 
         isolate() {
+            this.#epoch += 1;
             this.#isolated = true;
             this.#phase = "open";
             this.#probe = false;
@@ -676,11 +720,12 @@
         }
 
         #admit() {
+            const epoch = this.#epoch;
             if (this.#isolated) {
-                return { kind: "rejected", probe: false, settled: true };
+                return { kind: "rejected", probe: false, settled: true, epoch };
             }
             if (this.#phase === "closed") {
-                return { kind: "allowed", probe: false, settled: false };
+                return { kind: "allowed", probe: false, settled: false, epoch };
             }
             if (this.#phase === "open") {
                 const nowMs = this.#clock.nowMs();
@@ -689,20 +734,23 @@
                 if (elapsed >= this.#breakForMs && !this.#probe) {
                     this.#phase = "half_open";
                     this.#probe = true;
-                    return { kind: "probe", probe: true, settled: false };
+                    return { kind: "probe", probe: true, settled: false, epoch };
                 }
-                return { kind: "rejected", probe: false, settled: true };
+                return { kind: "rejected", probe: false, settled: true, epoch };
             }
             // half_open
             if (this.#probe) {
-                return { kind: "rejected", probe: false, settled: true };
+                return { kind: "rejected", probe: false, settled: true, epoch };
             }
             this.#probe = true;
-            return { kind: "probe", probe: true, settled: false };
+            return { kind: "probe", probe: true, settled: false, epoch };
         }
 
         #settle(ticket, outcome, countsAsHandled) {
             ticket.settled = true;
+            if (ticket.epoch !== this.#epoch) {
+                return;
+            }
             if (ticket.probe) {
                 this.#probe = false;
             }
@@ -713,14 +761,20 @@
                 return;
             }
             if (outcome.kind === "success") {
-                if (ticket.probe || this.#phase === "half_open") {
+                if (ticket.probe) {
                     this.#clearWindow();
-                } else if (this.#mode === "rate") {
+                    this.#consecutive = 0;
+                    this.#phase = "closed";
+                    this.#openedAt = null;
+                    return;
+                }
+                if (this.#phase !== "closed") {
+                    return;
+                }
+                if (this.#mode === "rate") {
                     this.#recordWindow(false);
                 }
                 this.#consecutive = 0;
-                this.#phase = "closed";
-                this.#openedAt = null;
                 return;
             }
             if (!countsAsHandled) {
@@ -731,6 +785,9 @@
                 this.#openedAt = this.#clock.nowMs();
                 this.#consecutive = 0;
                 this.#clearWindow();
+                return;
+            }
+            if (this.#phase !== "closed") {
                 return;
             }
             if (this.#mode === "consecutive") {
@@ -858,6 +915,7 @@
             this.#maxQueue = maxQueue;
             this.#inFlight = 0;
             this.#waiters = [];
+            weakSetAdd(bulkheads, this);
         }
 
         get maxInFlight() {
@@ -1057,6 +1115,7 @@
                     "RateLimiter algorithm must be 'token_bucket' or 'fixed_window'",
                 );
             }
+            weakSetAdd(rateLimiters, this);
         }
 
         static tokenBucket(options) {
@@ -1289,10 +1348,16 @@
         },
         timeout(timeoutMs) {
             assertNonNegativeFinite(timeoutMs, "Policy.timeout timeoutMs");
+            if (timeoutMs > MAX_TIMER_MS) {
+                throw new ResilienceError(
+                    "VAEL_RESILIENCE_INVALID_POLICY",
+                    "Policy.timeout timeoutMs must be <= " + MAX_TIMER_MS,
+                );
+            }
             return makePolicySpec("timeout", { timeoutMs });
         },
         breaker(breaker) {
-            if (!(breaker instanceof CircuitBreaker)) {
+            if (!weakSetHas(circuitBreakers, breaker)) {
                 throw new ResilienceError(
                     "VAEL_RESILIENCE_INVALID_POLICY",
                     "Policy.breaker expected a CircuitBreaker instance",
@@ -1301,7 +1366,7 @@
             return makePolicySpec("breaker", { breaker });
         },
         bulkhead(bulkhead) {
-            if (!(bulkhead instanceof Bulkhead)) {
+            if (!weakSetHas(bulkheads, bulkhead)) {
                 throw new ResilienceError(
                     "VAEL_RESILIENCE_INVALID_POLICY",
                     "Policy.bulkhead expected a Bulkhead instance",
@@ -1310,7 +1375,7 @@
             return makePolicySpec("bulkhead", { bulkhead });
         },
         rateLimit(limiter) {
-            if (!(limiter instanceof RateLimiter)) {
+            if (!weakSetHas(rateLimiters, limiter)) {
                 throw new ResilienceError(
                     "VAEL_RESILIENCE_INVALID_POLICY",
                     "Policy.rateLimit expected a RateLimiter instance",
@@ -1416,12 +1481,12 @@
         };
     }
 
-    function checkDeadlinesExpired(deadlines, clock) {
+    function checkDeadlinesExpired(deadlines) {
         if (deadlines.length === 0) return null;
-        const nowMs = clock.nowMs();
         for (let i = 0; i < deadlines.length; i++) {
-            if (nowMs >= deadlines[i].deadlineMs) {
-                return deadlines[i].timeoutMs;
+            const entry = deadlines[i];
+            if (entry.clock.nowMs() >= entry.deadlineMs) {
+                return entry.timeoutMs;
             }
         }
         return null;
@@ -1551,7 +1616,7 @@
                     }
                     if (attemptSource.signal.aborted) {
                         const r = attemptSource.signal.reason;
-                        if (r instanceof TimeoutError) {
+                        if (isTimeoutError(r)) {
                             return { kind: "timed_out", timeoutMs: r.timeoutMs, attempt };
                         }
                         return makeCancelOutcome(attemptSource.signal, attempt);
@@ -1574,7 +1639,7 @@
                 return { kind: "failure", error, class: cls, attempt };
             }
 
-            async function dispatch(index, attemptSource) {
+            async function dispatch(index, attemptSource, deadlines) {
                 if (index >= policies.length) {
                     return leaf(attemptSource);
                 }
@@ -1604,7 +1669,7 @@
                             if (attemptSource.signal.aborted) {
                                 return makeCancelOutcome(attemptSource.signal, frame.attempts);
                             }
-                            const expiredTimeout = checkDeadlinesExpired(frame.deadlines, clock);
+                            const expiredTimeout = checkDeadlinesExpired(deadlines);
                             if (expiredTimeout !== null) {
                                 return {
                                     kind: "timed_out",
@@ -1613,7 +1678,7 @@
                                 };
                             }
 
-                            const outcome = await dispatch(index + 1, attemptSource);
+                            const outcome = await dispatch(index + 1, attemptSource, deadlines);
                             retryCount += 1;
 
                             if (!isHandledOutcome(frame.classify, outcome)) {
@@ -1675,8 +1740,9 @@
                         const deadlineEntry = {
                             deadlineMs: deadlineClock.nowMs() + timeoutMs,
                             timeoutMs,
+                            clock: deadlineClock,
                         };
-                        arrayPush(frame.deadlines, deadlineEntry);
+                        arrayPush(deadlines, deadlineEntry);
 
                         const innerLinked = createLinkedSource(attemptSource.signal);
                         const innerSource = innerLinked.source;
@@ -1685,7 +1751,7 @@
 
                         const sleeperFn = frame.execSleeper;
                         if (sleeperFn === undefined && !hasTimers) {
-                            frame.deadlines.pop();
+                            deadlines.pop();
                             innerLinked.unlink();
                             sleepLinked.unlink();
                             throw new ConcurrencyError(
@@ -1694,23 +1760,25 @@
                             );
                         }
 
-                        const innerPromise = dispatch(index + 1, innerSource);
-                        innerPromise.catch(noop);
+                        const innerPromise = dispatch(index + 1, innerSource, deadlines);
+                        promiseThen(innerPromise, noop, noop);
 
                         const timerPromise = sleepWithFallback(
                             timeoutMs,
                             sleepCancelSource.signal,
                             sleeperFn,
                         );
-                        timerPromise.catch(noop);
+                        promiseThen(timerPromise, noop, noop);
 
                         try {
-                            const raced = await NativePromise.race([
-                                innerPromise.then(
+                            const raced = await promiseRace([
+                                promiseThen(
+                                    innerPromise,
                                     (outcome) => ({ kind: "inner", outcome }),
                                     (err) => ({ kind: "inner_err", err }),
                                 ),
-                                timerPromise.then(
+                                promiseThen(
+                                    timerPromise,
                                     () => ({ kind: "timeout" }),
                                     (err) => ({ kind: "timer_err", err }),
                                 ),
@@ -1763,7 +1831,7 @@
                             }
                             return { kind: "timed_out", timeoutMs, attempt: frame.attempts };
                         } finally {
-                            frame.deadlines.pop();
+                            deadlines.pop();
                             innerLinked.unlink();
                             sleepLinked.unlink();
                         }
@@ -1789,7 +1857,7 @@
                             });
                         }
                         try {
-                            const outcome = await dispatch(index + 1, attemptSource);
+                            const outcome = await dispatch(index + 1, attemptSource, deadlines);
                             const counts = isHandledOutcome(frame.classify, outcome);
                             internal.settle(ticket, outcome, counts);
                             noteBreakerTransition(
@@ -1813,20 +1881,20 @@
                                 signal: attemptSource.signal,
                             });
                         } catch (err) {
-                            if (err instanceof ResilienceError && err.reason === "bulkhead_full") {
+                            if (weakSetHas(resilienceErrors, err) && err.reason === "bulkhead_full") {
                                 return {
                                     kind: "rejected",
                                     reason: "bulkhead_full",
                                     attempt: frame.attempts,
                                 };
                             }
-                            if (attemptSource.signal.aborted || err instanceof CancelledError) {
+                            if (attemptSource.signal.aborted || isCancelledError(err)) {
                                 return makeCancelOutcome(attemptSource.signal, frame.attempts);
                             }
                             throw err;
                         }
                         try {
-                            return await dispatch(index + 1, attemptSource);
+                            return await dispatch(index + 1, attemptSource, deadlines);
                         } finally {
                             permit.release();
                         }
@@ -1841,7 +1909,7 @@
                                 attempt: frame.attempts,
                             };
                         }
-                        return dispatch(index + 1, attemptSource);
+                        return dispatch(index + 1, attemptSource, deadlines);
                     }
 
                     case "hedge": {
@@ -1851,6 +1919,9 @@
                                 reason: "not_idempotent",
                                 attempt: frame.attempts,
                             };
+                        }
+                        if (attemptSource.signal.aborted) {
+                            return makeCancelOutcome(attemptSource.signal, frame.attempts);
                         }
                         const maxHedges = p.maxHedges;
                         const delayMs = p.delayMs;
@@ -1903,105 +1974,156 @@
                             }
                         }
 
-                        return new NativePromise((resolveHedge, rejectHedge) => {
-                            let failedFatal = false;
+                        try {
+                            return await new NativePromise((resolveHedge, rejectHedge) => {
+                                let failedFatal = false;
+                                let unsubParentCancel = noop;
 
-                            function checkAllDone() {
-                                if (settled || failedFatal) return;
-                                if (inFlight === 0 && started >= maxHedges) {
+                                unsubParentCancel = attemptSource.signal.onCancel((reason) => {
+                                    if (settled || failedFatal) return;
                                     settled = true;
                                     cancelAllHedges(null);
-                                    resolveHedge(
-                                        lastNonWinOutcome !== null
-                                            ? lastNonWinOutcome
-                                            : {
-                                                  kind: "rejected",
-                                                  reason: "not_idempotent",
-                                                  attempt: frame.attempts,
-                                              },
+                                    unsubParentCancel();
+                                    resolveHedge({
+                                        kind: "cancelled",
+                                        reason,
+                                        attempt: frame.attempts,
+                                    });
+                                });
+
+                                function checkAllDone() {
+                                    if (settled || failedFatal) return;
+                                    if (inFlight === 0 && started >= maxHedges) {
+                                        settled = true;
+                                        cancelAllHedges(null);
+                                        unsubParentCancel();
+                                        resolveHedge(
+                                            lastNonWinOutcome !== null
+                                                ? lastNonWinOutcome
+                                                : {
+                                                      kind: "rejected",
+                                                      reason: "not_idempotent",
+                                                      attempt: frame.attempts,
+                                                  },
+                                        );
+                                    }
+                                }
+
+                                function launchAttempt() {
+                                    if (settled || failedFatal || started >= maxHedges) return;
+                                    started += 1;
+                                    inFlight += 1;
+                                    const hLinked = createLinkedSource(attemptSource.signal);
+                                    const hSource = hLinked.source;
+                                    arrayPush(hedgeSources, hSource);
+                                    arrayPush(hedgeUnlinks, hLinked.unlink);
+
+                                    const branchDeadlines = arraySlice(deadlines);
+                                    const hp = dispatch(index + 1, hSource, branchDeadlines);
+                                    promiseThen(hp, noop, noop);
+                                    arrayPush(hedgePromises, hp);
+                                    promiseThen(
+                                        hp,
+                                        (outcome) => {
+                                            inFlight -= 1;
+                                            if (settled || failedFatal) return;
+                                            if (stopsHedge(frame.classify, outcome)) {
+                                                settled = true;
+                                                winnerOutcome = outcome;
+                                                cancelAllHedges(hSource);
+                                                unsubParentCancel();
+                                                resolveHedge(winnerOutcome);
+                                                return;
+                                            }
+                                            lastNonWinOutcome = outcome;
+                                            checkAllDone();
+                                        },
+                                        (err) => {
+                                            inFlight -= 1;
+                                            if (settled || failedFatal) return;
+                                            failedFatal = true;
+                                            cancelAllHedges(hSource);
+                                            unsubParentCancel();
+                                            rejectHedge(err);
+                                        },
                                     );
                                 }
-                            }
 
-                            function launchAttempt() {
-                                if (settled || failedFatal || started >= maxHedges) return;
-                                started += 1;
-                                inFlight += 1;
-                                const hLinked = createLinkedSource(attemptSource.signal);
-                                const hSource = hLinked.source;
-                                arrayPush(hedgeSources, hSource);
-                                arrayPush(hedgeUnlinks, hLinked.unlink);
-
-                                const hp = dispatch(index + 1, hSource);
-                                hp.catch(noop);
-                                arrayPush(hedgePromises, hp);
-                                hp.then(
-                                    (outcome) => {
-                                        inFlight -= 1;
-                                        if (settled || failedFatal) return;
-                                        if (stopsHedge(frame.classify, outcome)) {
-                                            settled = true;
-                                            winnerOutcome = outcome;
-                                            cancelAllHedges(hSource);
-                                            resolveHedge(winnerOutcome);
+                                async function scheduleRemaining() {
+                                    while (!settled && !failedFatal && started < maxHedges) {
+                                        const tLinked = createLinkedSource(attemptSource.signal);
+                                        timerSource = tLinked.source;
+                                        timerUnlink = tLinked.unlink;
+                                        try {
+                                            await sleepWithFallback(
+                                                delayMs,
+                                                timerSource.signal,
+                                                sleeperFn,
+                                            );
+                                        } catch (err) {
+                                            if (!settled && !failedFatal) {
+                                                if (attemptSource.signal.aborted) {
+                                                    settled = true;
+                                                    cancelAllHedges(null);
+                                                    unsubParentCancel();
+                                                    resolveHedge(
+                                                        makeCancelOutcome(
+                                                            attemptSource.signal,
+                                                            frame.attempts,
+                                                        ),
+                                                    );
+                                                } else {
+                                                    failedFatal = true;
+                                                    cancelAllHedges(null);
+                                                    unsubParentCancel();
+                                                    rejectHedge(err);
+                                                }
+                                            }
+                                            return;
+                                        } finally {
+                                            tLinked.unlink();
+                                            if (timerSource === tLinked.source) {
+                                                timerSource = null;
+                                                timerUnlink = noop;
+                                            }
+                                        }
+                                        if (settled || failedFatal || attemptSource.signal.aborted) {
+                                            if (!settled && !failedFatal && attemptSource.signal.aborted) {
+                                                settled = true;
+                                                cancelAllHedges(null);
+                                                unsubParentCancel();
+                                                resolveHedge(
+                                                    makeCancelOutcome(
+                                                        attemptSource.signal,
+                                                        frame.attempts,
+                                                    ),
+                                                );
+                                            }
                                             return;
                                         }
-                                        lastNonWinOutcome = outcome;
-                                        checkAllDone();
-                                        // If another attempt hasn't been launched yet and we are waiting,
-                                        // we could let the timer launch it or check if done.
-                                    },
-                                    (err) => {
-                                        inFlight -= 1;
-                                        if (settled || failedFatal) return;
-                                        failedFatal = true;
-                                        cancelAllHedges(hSource);
-                                        rejectHedge(err);
-                                    },
-                                );
-                            }
-
-                            async function scheduleRemaining() {
-                                while (!settled && !failedFatal && started < maxHedges) {
-                                    safeEmit(frame.onEvent, {
-                                        kind: "failure",
-                                        attempt: started,
-                                        reason: "hedge",
-                                    });
-                                    const tLinked = createLinkedSource(attemptSource.signal);
-                                    timerSource = tLinked.source;
-                                    timerUnlink = tLinked.unlink;
-                                    try {
-                                        await sleepWithFallback(
-                                            delayMs,
-                                            timerSource.signal,
-                                            sleeperFn,
-                                        );
-                                    } catch {
-                                        return;
-                                    } finally {
-                                        tLinked.unlink();
+                                        safeEmit(frame.onEvent, {
+                                            kind: "failure",
+                                            attempt: started,
+                                            reason: "hedge",
+                                        });
+                                        launchAttempt();
                                     }
-                                    if (settled || failedFatal || attemptSource.signal.aborted) {
-                                        return;
-                                    }
-                                    launchAttempt();
                                 }
-                            }
 
-                            launchAttempt();
-                            if (!settled && !failedFatal && started < maxHedges) {
-                                scheduleRemaining();
-                            }
-                        }).finally(() => {
+                                launchAttempt();
+                                if (!settled && !failedFatal && started < maxHedges) {
+                                    scheduleRemaining();
+                                }
+                            });
+                        } finally {
                             if (hedgePromises.length > 0) {
-                                return promiseAllSettled(hedgePromises).then(noop);
+                                await promiseAllSettled(hedgePromises);
                             }
-                        });
+                        }
                     }
 
                     case "fallback": {
-                        const outcome = await dispatch(index + 1, attemptSource);
+                        const outcome = await dispatch(index + 1, attemptSource, deadlines);
                         if (!isHandledOutcome(frame.classify, outcome)) {
                             return outcome;
                         }
@@ -2023,7 +2145,7 @@
 
             let finalOutcome;
             try {
-                finalOutcome = await dispatch(0, rootSource);
+                finalOutcome = await dispatch(0, rootSource, frame.deadlines);
             } finally {
                 rootLinked.unlink();
             }
@@ -2070,19 +2192,15 @@
                 frame.attempts += 1;
                 const attempt = frame.attempts;
                 const res = operation(rootSource.signal);
-                if (isPromiseLike(res)) {
-                    try {
-                        res.then(noop, noop);
-                    } catch {
-                        // Ignore observation errors.
-                    }
-                    return {
-                        kind: "rejected",
-                        reason: "async_only",
-                        attempt,
-                    };
-                }
                 if (!isResult(res)) {
+                    if (isPromiseLike(res)) {
+                        observeThenable(res);
+                        return {
+                            kind: "rejected",
+                            reason: "async_only",
+                            attempt,
+                        };
+                    }
                     throw new NativeTypeError(
                         "Pipeline.executeSync operation must return a Result",
                     );
@@ -2124,7 +2242,7 @@
                             if (opts.signal !== undefined && opts.signal.aborted) {
                                 return makeCancelOutcome(opts.signal, frame.attempts);
                             }
-                            const expiredTimeout = checkDeadlinesExpired(frame.deadlines, clock);
+                            const expiredTimeout = checkDeadlinesExpired(frame.deadlines);
                             if (expiredTimeout !== null) {
                                 return {
                                     kind: "timed_out",
@@ -2199,7 +2317,7 @@
                         const timeoutMs = p.timeoutMs;
                         const clock = frame.execClock;
                         const deadlineMs = clock.nowMs() + timeoutMs;
-                        arrayPush(frame.deadlines, { deadlineMs, timeoutMs });
+                        arrayPush(frame.deadlines, { deadlineMs, timeoutMs, clock });
                         let outcome;
                         try {
                             outcome = dispatchSync(index + 1);
@@ -2291,12 +2409,8 @@
                             return outcome;
                         }
                         const produced = p.createFn(outcome);
-                        if (isPromiseLike(produced)) {
-                            try {
-                                produced.then(noop, noop);
-                            } catch {
-                                // Ignore observation errors.
-                            }
+                        if (!isResult(produced) && isPromiseLike(produced)) {
+                            observeThenable(produced);
                             return {
                                 kind: "rejected",
                                 reason: "async_only",
@@ -2440,18 +2554,14 @@
                 }
                 attempt += 1;
                 const res = operation({ attempt, signal: source.signal });
-                if (isPromiseLike(res)) {
-                    try {
-                        res.then(noop, noop);
-                    } catch {
-                        // Ignore observation errors.
-                    }
-                    throw new ResilienceError(
-                        "VAEL_RESILIENCE_INVALID_POLICY",
-                        "retrySync operation returned a PromiseLike; use retry() instead",
-                    );
-                }
                 if (!isResult(res)) {
+                    if (isPromiseLike(res)) {
+                        observeThenable(res);
+                        throw new ResilienceError(
+                            "VAEL_RESILIENCE_INVALID_POLICY",
+                            "retrySync operation returned a PromiseLike; use retry() instead",
+                        );
+                    }
                     throw new NativeTypeError("retrySync operation must return a Result");
                 }
                 if (isOk(res)) {
@@ -2707,6 +2817,9 @@
         const targetMs = parseHttpDate(trimmed);
         if (targetMs === null) return null;
         const delta = targetMs - nowMs;
+        if (!numberIsFinite(delta)) {
+            return targetMs > nowMs ? maxMs : null;
+        }
         if (delta < 0) return null;
         return mathMin(delta, maxMs);
     }

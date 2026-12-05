@@ -639,3 +639,203 @@ test("all, allSettled, and partition handle lazy tasks, concurrency bounds, pre-
   assert.equals(partAsync.ok, ["x", "y"]);
   assert.equals(partAsync.errors, [1, 2]);
 });
+
+test("Wave 6 regressions: validation unhandled rejections, lazy sibling finally settlement, gen/step edge Panics, and Object.prototype.then immunity", async () => {
+  // 1. Pre-rejected promises in invalid all/allSettled/partition calls cause zero unhandled rejections.
+  await assert.rejects(
+    () =>
+      all([Promise.reject(new Error("obs-mixed")), 123] as unknown as readonly Promise<
+        ResultType<number, Error>
+      >[]),
+    TypeError,
+  );
+  await assert.rejects(
+    () =>
+      all(
+        [Promise.reject(new Error("obs-conc"))],
+        { concurrency: 0 } as unknown as { readonly signal?: AbortSignalLike },
+      ),
+    TypeError,
+  );
+  await assert.rejects(
+    () =>
+      allSettled([Promise.reject(new Error("obs-settled")), 456] as unknown as readonly Promise<
+        ResultType<number, Error>
+      >[]),
+    TypeError,
+  );
+  await assert.rejects(
+    () =>
+      partition([Promise.reject(new Error("obs-part")), 789] as unknown as readonly Promise<
+        ResultType<number, Error>
+      >[]),
+    TypeError,
+  );
+  await Promise.resolve();
+
+  // 2. results.all in lazy-task mode waits for cancelled sibling finally cleanup before returning Fail or rejecting Panic.
+  let siblingFinallyCompleted = false;
+  const failWithCleanup = await all([
+    async (signal) => {
+      try {
+        await new Promise<void>((resolve) => {
+          signal.onCancel(() => resolve());
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        return ok("cleaned");
+      } finally {
+        await Promise.resolve();
+        siblingFinallyCompleted = true;
+      }
+    },
+    async () => fail("short-circuit-fail"),
+  ]);
+  assert.strictEquals(isFail(failWithCleanup), true);
+  assert.strictEquals(failWithCleanup.error, "short-circuit-fail");
+  assert.strictEquals(siblingFinallyCompleted, true);
+
+  let panicSiblingCleaned = false;
+  await assert.rejects(
+    () =>
+      all([
+        async (signal) => {
+          try {
+            await new Promise<void>((resolve) => {
+              signal.onCancel(() => resolve());
+            });
+            return ok(1);
+          } finally {
+            await Promise.resolve();
+            panicSiblingCleaned = true;
+          }
+        },
+        async () => {
+          throw new Error("boom-panic");
+        },
+      ]),
+    Panic,
+  );
+  assert.strictEquals(panicSiblingCleaned, true);
+
+  // 3. Delegated yield* helper generator short-circuit cleanup (sync & async).
+  let helperSyncCleaned = false;
+  function* syncHelper() {
+    try {
+      yield* step(fail("helper-sync-fail"));
+      return 1;
+    } finally {
+      helperSyncCleaned = true;
+    }
+  }
+  const delSyncRes = gen(function* () {
+    const val = yield* syncHelper();
+    return ok(val);
+  });
+  assert.strictEquals(isFail(delSyncRes), true);
+  assert.strictEquals(delSyncRes.error, "helper-sync-fail");
+  assert.strictEquals(helperSyncCleaned, true);
+
+  let helperAsyncCleaned = false;
+  async function* asyncHelper() {
+    try {
+      yield* step(Promise.resolve(fail("helper-async-fail")));
+      return 1;
+    } finally {
+      await Promise.resolve();
+      helperAsyncCleaned = true;
+    }
+  }
+  const delAsyncRes = await gen(async function* () {
+    const val = yield* asyncHelper();
+    return ok(val);
+  });
+  assert.strictEquals(isFail(delAsyncRes), true);
+  assert.strictEquals(delAsyncRes.error, "helper-async-fail");
+  assert.strictEquals(helperAsyncCleaned, true);
+
+  // 4. Error inside finally during short-circuit produces Panic with suppressed = failResult.error.
+  const finallyPanic = assert.throws(
+    () =>
+      gen(function* ($) {
+        try {
+          yield* $(fail("original-fail"));
+          return ok(1);
+        } finally {
+          throw new Error("finally-boom");
+        }
+      }),
+    Panic,
+  );
+  assert.strictEquals(finallyPanic.suppressed, "original-fail");
+
+  const asyncFinallyPanic = await assert.rejects(
+    () =>
+      gen(async function* ($) {
+        try {
+          yield* $(Promise.resolve(fail("async-original-fail")));
+          return ok(1);
+        } finally {
+          throw new Error("async-finally-boom");
+        }
+      }),
+    Panic,
+  );
+  assert.strictEquals(asyncFinallyPanic.suppressed, "async-original-fail");
+
+  // 5. step($) invariants and forgetting `*` (`yield $(ok(1))`).
+  assert.throws(() => step(123 as unknown as ResultType<number, never>), Panic);
+  await assert.rejects(
+    () =>
+      gen(async function* ($) {
+        yield* $(Promise.reject(new Error("rejected-step")) as unknown as Promise<
+          ResultType<number, Error>
+        >);
+        return ok(1);
+      }),
+    Panic,
+  );
+  await assert.rejects(
+    () =>
+      gen(async function* ($) {
+        yield* $(Promise.resolve("not-a-result") as unknown as Promise<
+          ResultType<string, never>
+        >);
+        return ok(1);
+      }),
+    Panic,
+  );
+  assert.throws(
+    () =>
+      gen(function* ($) {
+        yield $(ok(1)) as unknown as never;
+        return ok(1);
+      }),
+    Panic,
+  );
+
+  // 6. Object.prototype.then poisoning never turns Ok/Fail into a PromiseLike in tryCatchSync or all().
+  const origThen = (Object.prototype as unknown as { then?: unknown }).then;
+  try {
+    (Object.prototype as unknown as { then: unknown }).then = () => {};
+    const syncRes = tryCatchSync(() => ok(9));
+    assert.strictEquals(isOk(syncRes), true);
+    assert.strictEquals(syncRes.value.value, 9);
+    const syncFailRes = tryCatchSync(() => fail("kept"));
+    assert.strictEquals(isOk(syncFailRes), true);
+    assert.strictEquals(syncFailRes.value.error, "kept");
+    let allTypeErr: unknown = null;
+    try {
+      await all([ok(1)] as unknown as readonly Promise<ResultType<number, never>>[]);
+    } catch (err) {
+      allTypeErr = err;
+    }
+    assert.strictEquals(allTypeErr instanceof TypeError, true);
+  } finally {
+    if (origThen === undefined) {
+      delete (Object.prototype as unknown as { then?: unknown }).then;
+    } else {
+      (Object.prototype as unknown as { then?: unknown }).then = origThen;
+    }
+  }
+});

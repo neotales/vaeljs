@@ -212,10 +212,10 @@ declare module "vael:resilience" {
     advance(ms: number): void;
 
     /**
-     * Set the clock timestamp to an absolute value `ms`.
+     * Set the clock timestamp to an absolute value `ms` (monotonic: `ms >= nowMs()`).
      *
-     * @param ms Non-negative finite timestamp in milliseconds.
-     * @throws {RangeError} when `ms` is negative or non-finite.
+     * @param ms Non-negative finite timestamp in milliseconds (`>= nowMs()`).
+     * @throws {RangeError} when `ms` is negative, non-finite, or `< nowMs()`.
      * @since 0.0.0-alpha.5
      */
     set(ms: number): void;
@@ -343,6 +343,9 @@ declare module "vael:resilience" {
   /**
    * Observability event emitted to `options.onEvent` during `Pipeline`,
    * `CircuitBreaker`, or `Bulkhead` execution.
+   *
+   * Note: `breaker_half_open` probe admission emits `kind: "rejected"` with
+   * `reason: "breaker_half_open"` (matching `neotales-resilience` 1:1).
    *
    * Observer callbacks are wrapped in `try/catch`; observer throws never alter
    * resilience outcomes.
@@ -840,14 +843,41 @@ declare module "vael:resilience" {
    */
   export const Policy: {
     /**
-     * Create a retry policy (requires `{ idempotent: true }` on `Pipeline.execute` / `executeSync`).
+     * Create an async-mode retry policy with an explicit `AsyncSleeper`
+     * (requires `{ idempotent: true }` on `Pipeline.execute`; disallowed in
+     * `Pipeline.executeSync` at compile time).
      *
-     * @param config Retry attempt limit, delay strategy, and optional budget/hooks.
-     * @returns Frozen `PolicySpec`.
+     * @param config Retry attempt limit, delay strategy, and `AsyncSleeper`.
+     * @returns Frozen async-mode `PolicySpec`.
      * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `config` is invalid.
      * @since 0.0.0-alpha.5
      */
-    retry<InE = unknown>(config: RetryConfig<InE>): PolicySpec<unknown, InE, never, never, "sync">;
+    retry<InE = unknown>(
+      config: RetryConfig<InE> & { readonly sleeper: AsyncSleeper },
+    ): PolicySpec<unknown, InE, never, never, "async">;
+
+    /**
+     * Create a retry policy (requires `{ idempotent: true }` on `Pipeline.execute` / `executeSync`).
+     *
+     * @param config Retry attempt limit, delay strategy, and optional budget/hooks.
+     * @returns Frozen sync-compatible `PolicySpec`.
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `config` is invalid.
+     * @since 0.0.0-alpha.5
+     */
+    retry<InE = unknown>(
+      config: Omit<RetryConfig<InE>, "sleeper"> & { readonly sleeper?: undefined },
+    ): PolicySpec<unknown, InE, never, never, "sync">;
+
+    /**
+     * Create a retry policy from a generic `RetryConfig` (treated as async-mode
+     * when `sleeper` may be present).
+     *
+     * @param config Retry configuration.
+     * @returns Frozen async-mode `PolicySpec`.
+     * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `config` is invalid.
+     * @since 0.0.0-alpha.5
+     */
+    retry<InE = unknown>(config: RetryConfig<InE>): PolicySpec<unknown, InE, never, never, "async">;
 
     /**
      * Create a timeout policy bounding downstream execution to `timeoutMs` ms.
@@ -985,10 +1015,7 @@ declare module "vael:resilience" {
      *
      * @since 0.0.0-alpha.5
      */
-    readonly sleeper?: (
-      ms: number,
-      signal: import("vael:concurrency").AbortSignalLike,
-    ) => Promise<void>;
+    readonly sleeper?: AsyncSleeper;
   }
 
   /**

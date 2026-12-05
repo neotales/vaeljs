@@ -1560,7 +1560,10 @@ impl Runtime {
             return Ok(());
         }
         match result {
-            Ok(()) => self.report_unhandled_rejections(display_name),
+            Ok(()) => {
+                self.clear_timer_roots();
+                self.report_unhandled_rejections(display_name)
+            }
             Err(error) => {
                 self.clear_timer_roots();
                 self.clear_rejection_roots();
@@ -2061,6 +2064,17 @@ fn drive_promise<'js, T: rquickjs::FromJs<'js>>(
                 redactions,
             )?;
             continue;
+        }
+
+        if let Some(output) = settled_output.take() {
+            #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+            if timers.borrow().has_active_refed() {
+                settled_output = Some(output);
+            } else {
+                return Ok(output);
+            }
+            #[cfg(not(all(feature = "timers", not(target_arch = "wasm32"))))]
+            return Ok(output);
         }
 
         #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]

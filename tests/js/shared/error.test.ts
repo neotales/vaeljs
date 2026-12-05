@@ -513,3 +513,122 @@ test("formatError formats default, stack-included, depth-bounded, and cyclic err
   assert.strictEquals(formatError(null), "null");
   assert.throws(() => formatError(top, { maxDepth: -1 }), RangeError);
 });
+
+test("Wave 6 regressions: DAG/sparse-array DoS bounds, cross-class prototype forgery, __proto__, static descriptors, findCause poisoning, and subclass .stack line 1", () => {
+  // 1. DAG blowup in toJSON() is bounded by MAX_SERIALIZE_NODES = 1024.
+  let dag: Record<string, unknown> = { a: 1, b: 2, c: 3, d: 4 };
+  for (let i = 0; i < 8; i++) {
+    dag = { n1: dag, n2: dag, n3: dag, n4: dag };
+  }
+  const dagErr = new VaelError("dag", { cause: dag });
+  const dagJson = JSON.stringify(dagErr.toJSON());
+  assert.ok(dagJson.includes("[MaxNodes]"), "expected [MaxNodes] truncation in DAG toJSON()");
+
+  // 2. Sparse array in toJSON() and AggregateError.errors in causeChain() does not hang.
+  const sparse: unknown[] = [];
+  sparse[1e8] = "sparse-tail";
+  const sparseErr = new VaelError("sparse", { cause: sparse });
+  const sparseJson = sparseErr.toJSON();
+  assert.equals(sparseJson.cause, ["sparse-tail"]);
+
+  const sparseAggErrs: Error[] = [];
+  const hiddenCause = new RangeError("sparse-agg-cause");
+  sparseAggErrs[1e8] = hiddenCause;
+  const sparseAgg = new AggregateError([], "sparse agg");
+  Object.defineProperty(sparseAgg, "errors", { value: sparseAggErrs });
+  const chain = causeChain(sparseAgg);
+  assert.strictEquals(chain.includes(hiddenCause), true);
+
+  // 3. Cross-class prototype forgery and same-base sibling subclass forgery are rejected by .is().
+  class ErrA extends TaggedError("SameTag")<{ readonly x: number }> {}
+  class ErrB extends TaggedError("SameTag")<{ readonly x: number }> {}
+  class SubA1 extends ErrA {}
+  class SubA2 extends ErrA {}
+
+  const errA = new ErrA({ x: 1 });
+  Object.setPrototypeOf(errA, ErrB.prototype);
+  assert.strictEquals(ErrB.is(errA), false);
+  assert.strictEquals(ErrA.is(errA), true);
+
+  const sub1 = new SubA1({ x: 2 });
+  Object.setPrototypeOf(sub1, SubA2.prototype);
+  assert.strictEquals(SubA2.is(sub1), false);
+  assert.strictEquals(SubA1.is(sub1), true);
+  assert.strictEquals(ErrA.is(sub1), true);
+
+  // Built-in classes also reject cross-class prototype forgery and expose non-writable/non-configurable .is/.tag.
+  const u = new UnhandledError("x");
+  Object.setPrototypeOf(u, TimeoutError.prototype);
+  assert.strictEquals(TimeoutError.is(u), false);
+  assert.strictEquals(UnhandledError.is(u), true);
+
+  const BaseErrA = TaggedError("BaseTagA");
+  const isDesc = Object.getOwnPropertyDescriptor(BaseErrA, "is");
+  assert.strictEquals(isDesc?.writable, false);
+  assert.strictEquals(isDesc?.configurable, false);
+  const tagDesc = Object.getOwnPropertyDescriptor(BaseErrA, "tag");
+  assert.strictEquals(tagDesc?.writable, false);
+  assert.strictEquals(tagDesc?.configurable, false);
+
+  const timeoutIsDesc = Object.getOwnPropertyDescriptor(TimeoutError, "is");
+  assert.strictEquals(timeoutIsDesc?.writable, false);
+  assert.strictEquals(timeoutIsDesc?.configurable, false);
+
+  // 4. __proto__ property in TaggedError props is ignored (via Object.create(null) RESERVED_TAGGED_KEYS).
+  const protoPayload = JSON.parse('{"__proto__":{"evil":true},"x":42}') as { readonly x: number };
+  const safeErr = new ErrA(protoPayload);
+  assert.strictEquals("evil" in safeErr, false);
+  assert.strictEquals(Object.prototype.hasOwnProperty.call(safeErr, "__proto__"), false);
+  assert.strictEquals(safeErr.x, 42);
+
+  // 5. Poisoning Function.prototype.is / Object.prototype.is does not hijack findCause.
+  const origFnIs = (Function.prototype as unknown as { is?: unknown }).is;
+  const origObjIs = (Object.prototype as unknown as { is?: unknown }).is;
+  try {
+    (Function.prototype as unknown as { is: () => boolean }).is = () => false;
+    (Object.prototype as unknown as { is: () => boolean }).is = () => false;
+    const rootRange = new RangeError("inner-range");
+    const wrapped = new ErrA({ x: 3, cause: rootRange });
+    assert.strictEquals(
+      findCause(wrapped, (e: unknown) => e instanceof RangeError),
+      rootRange,
+    );
+    assert.strictEquals(findCause(wrapped, ErrA), wrapped);
+    assert.strictEquals(findCause(wrapped, RangeError), rootRange);
+  } finally {
+    if (origFnIs === undefined) {
+      delete (Function.prototype as unknown as { is?: unknown }).is;
+    } else {
+      (Function.prototype as unknown as { is?: unknown }).is = origFnIs;
+    }
+    if (origObjIs === undefined) {
+      delete (Object.prototype as unknown as { is?: unknown }).is;
+    } else {
+      (Object.prototype as unknown as { is?: unknown }).is = origObjIs;
+    }
+  }
+
+  // 6. VaelError subclass .stack line 1 starts with subclass tag/name even when cause is passed.
+  class StackTagErr extends TaggedError("StackTagErr") {}
+  const cause = new Error("root-cause");
+  const taggedWithCause = new StackTagErr({ message: "boom", cause });
+  const timeoutWithCause = new TimeoutError({ timeoutMs: 10, cause });
+  const cancelledWithCause = new CancelledError({ message: "abort", cause });
+  assert.strictEquals((taggedWithCause.stack ?? "").startsWith("VaelError:"), false);
+  assert.strictEquals((timeoutWithCause.stack ?? "").startsWith("VaelError:"), false);
+  assert.strictEquals((cancelledWithCause.stack ?? "").startsWith("VaelError:"), false);
+  if ((Vael.engine as string) !== "vael-lite") {
+    assert.ok(
+      (taggedWithCause.stack ?? "").startsWith("StackTagErr: boom"),
+      `unexpected stack: ${taggedWithCause.stack}`,
+    );
+    assert.ok(
+      (timeoutWithCause.stack ?? "").startsWith("TimeoutError: "),
+      `unexpected stack: ${timeoutWithCause.stack}`,
+    );
+    assert.ok(
+      (cancelledWithCause.stack ?? "").startsWith("CancelledError: abort"),
+      `unexpected stack: ${cancelledWithCause.stack}`,
+    );
+  }
+});

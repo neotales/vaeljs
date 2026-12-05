@@ -35,6 +35,7 @@
     const promiseResolve = NativePromise.resolve.bind(NativePromise);
     const promiseReject = NativePromise.reject.bind(NativePromise);
     const promiseAllSettled = NativePromise.allSettled.bind(NativePromise);
+    const promiseThen = Function.prototype.call.bind(NativePromise.prototype.then);
     const captureStackTrace = NativeError.captureStackTrace;
     const symbolIterator = NativeSymbol.iterator;
     const symbolAsyncIterator = NativeSymbol.asyncIterator;
@@ -58,7 +59,9 @@
         !errMod ||
         typeof errMod !== "object" ||
         typeof errMod.CancelledError !== "function" ||
-        typeof errMod.TimeoutError !== "function"
+        typeof errMod.TimeoutError !== "function" ||
+        typeof errMod.CancelledError.is !== "function" ||
+        typeof errMod.TimeoutError.is !== "function"
     ) {
         throw new NativeTypeError(
             "vael:concurrency host requires vael:error exports (CancelledError, TimeoutError)",
@@ -67,6 +70,7 @@
 
     const CancelledError = errMod.CancelledError;
     const TimeoutError = errMod.TimeoutError;
+    const isCancelledError = CancelledError.is.bind(CancelledError);
 
     let resMod = null;
     if (typeof host.results === "object" && host.results !== null) {
@@ -94,6 +98,7 @@
     const SIGNAL_TOKEN = NativeSymbol("vael.concurrency.signal");
     const closeCancelErrors = new makeWeakSet();
     const cascadeCancelErrors = new makeWeakSet();
+    const concurrencyErrors = new makeWeakSet();
     const sourceUnlinkers = new makeWeakMap();
 
     function noop() {}
@@ -186,6 +191,7 @@
                 captureStackTrace(this, new.target);
             }
             setPrototypeOf(this, new.target.prototype);
+            weakSetAdd(concurrencyErrors, this);
         }
     }
     freeze(ConcurrencyError.prototype);
@@ -362,13 +368,17 @@
                 );
             }
             const source = new CancellationSource();
-            hostCreateTimer(ms, () => {
-                try {
-                    source.cancel(new TimeoutError({ __proto__: null, timeoutMs: ms }));
-                } catch {
-                    // Ignore listener errors on timer expiry.
-                }
-            });
+            hostCreateTimer(
+                ms,
+                () => {
+                    try {
+                        source.cancel(new TimeoutError({ __proto__: null, timeoutMs: ms }));
+                    } catch {
+                        // Ignore listener errors on timer expiry.
+                    }
+                },
+                true,
+            );
             return source.signal;
         }
     }
@@ -902,9 +912,9 @@
     freeze(Latch.prototype);
 
     /**
-     * Bounded async FIFO queue supporting `"block"`, `"drop-newest"` / `"dropNewest"`,
-     * `"drop-oldest"` / `"dropOldest"`, and `"reject"` overflow strategies,
-     * backpressure, `close()`, `fail()`, and `[Symbol.asyncIterator]()`.
+     * Bounded async FIFO queue supporting `"block"`, `"drop-newest"`,
+     * `"drop-oldest"`, and `"reject"` overflow strategies, backpressure,
+     * `close()`, `fail()`, and `[Symbol.asyncIterator]()`.
      */
     class Queue {
         #capacity;
@@ -928,9 +938,9 @@
             let overflow;
             if (rawOverflow === undefined || rawOverflow === "block") {
                 overflow = "block";
-            } else if (rawOverflow === "drop-newest" || rawOverflow === "dropNewest") {
+            } else if (rawOverflow === "drop-newest") {
                 overflow = "drop-newest";
-            } else if (rawOverflow === "drop-oldest" || rawOverflow === "dropOldest") {
+            } else if (rawOverflow === "drop-oldest") {
                 overflow = "drop-oldest";
             } else if (rawOverflow === "reject") {
                 overflow = "reject";
@@ -1203,7 +1213,7 @@
                     } catch (err) {
                         if (
                             !queue.#failed &&
-                            err instanceof ConcurrencyError &&
+                            weakSetHas(concurrencyErrors, err) &&
                             err.code === "VAEL_CONCURRENCY_CLOSED"
                         ) {
                             return { done: true, value: undefined };
@@ -1317,21 +1327,28 @@
             let selfCancelled = false;
             let settled = false;
 
+            const record = {
+                execPromise: null,
+                status: "running",
+                isObserved: () => observed,
+            };
+
             const execPromise = (async () => {
                 let permit = null;
-                if (this.#sem !== null) {
-                    permit = await this.#sem.acquire({
-                        __proto__: null,
-                        permits: 1,
-                        signal: taskSource.signal,
-                    });
-                }
                 try {
+                    if (this.#sem !== null) {
+                        permit = await this.#sem.acquire({
+                            __proto__: null,
+                            permits: 1,
+                            signal: taskSource.signal,
+                        });
+                    }
                     taskSource.signal.throwIfAborted();
                     const value = await fn(taskSource.signal);
                     if (!settled) {
                         settled = true;
                         status = "succeeded";
+                        record.status = "succeeded";
                     }
                     return value;
                 } catch (err) {
@@ -1342,23 +1359,33 @@
                             isInternalCancel(err) ||
                             (taskSource.signal.aborted &&
                                 (err === taskSource.signal.reason ||
-                                    err instanceof CancelledError));
+                                    isCancelledError(err)));
                         if (wasCancelled) {
                             status = "cancelled";
+                            record.status = "cancelled";
                         } else {
                             status = "failed";
-                            if (!failureHandled && !this.#source.signal.aborted) {
-                                const siblingErr = new CancelledError({
-                                    __proto__: null,
-                                    message: "Sibling task failed in Scope",
-                                    cause: err,
+                            record.status = "failed";
+                            if (!failureHandled && !this.#closed && !this.#source.signal.aborted) {
+                                promiseThen(promiseResolve(undefined), () => {
+                                    if (
+                                        !failureHandled &&
+                                        !this.#closed &&
+                                        !this.#source.signal.aborted
+                                    ) {
+                                        const siblingErr = new CancelledError({
+                                            __proto__: null,
+                                            message: "Sibling task failed in Scope",
+                                            cause: err,
+                                        });
+                                        weakSetAdd(cascadeCancelErrors, siblingErr);
+                                        try {
+                                            this.#source.cancel(siblingErr);
+                                        } catch (listenerErr) {
+                                            arrayPush(this.#cleanupErrors, listenerErr);
+                                        }
+                                    }
                                 });
-                                weakSetAdd(cascadeCancelErrors, siblingErr);
-                                try {
-                                    this.#source.cancel(siblingErr);
-                                } catch (listenerErr) {
-                                    arrayPush(this.#cleanupErrors, listenerErr);
-                                }
                             }
                         }
                     }
@@ -1373,41 +1400,69 @@
                 }
             })();
 
+            record.execPromise = execPromise;
+
             // Observe immediately so unjoined task failures never trigger
             // unhandled-rejection process aborts.
-            execPromise.catch(noop);
+            promiseThen(execPromise, noop, noop);
 
             // Anti-Thenable Task object: `"then" in task === false`.
-            const task = {
-                get status() {
+            const task = create(null);
+            defineProperty(task, "status", {
+                __proto__: null,
+                get() {
                     return status;
                 },
-                join() {
+                enumerable: true,
+                configurable: true,
+            });
+            defineOwnData(
+                task,
+                "join",
+                function join() {
                     observed = true;
                     return execPromise;
                 },
-                result() {
+                true,
+                true,
+            );
+            defineOwnData(
+                task,
+                "result",
+                function result() {
                     observed = true;
-                    if (!settled) {
-                        failureHandled = true;
-                    }
+                    failureHandled = true;
                     const r = requireResultsMod("Task.result");
-                    return execPromise.then(
+                    return promiseThen(
+                        execPromise,
                         (val) => r.ok(val),
                         (err) => r.failFrom(err),
                     );
                 },
-                cancel(reason) {
-                    selfCancelled = true;
+                true,
+                true,
+            );
+            defineOwnData(
+                task,
+                "cancel",
+                function cancel(reason) {
+                    if (!settled) {
+                        selfCancelled = true;
+                    }
                     taskSource.cancel(reason);
                 },
-            };
+                true,
+                true,
+            );
 
             if (symbolAsyncDispose !== null) {
                 defineOwnData(
                     task,
                     symbolAsyncDispose,
                     function disposeTask() {
+                        if (settled) {
+                            return promiseThen(execPromise, noop, noop);
+                        }
                         selfCancelled = true;
                         observed = true;
                         let cancelErr;
@@ -1423,7 +1478,8 @@
                             cancelErr = err;
                             hasCancelErr = true;
                         }
-                        return execPromise.then(
+                        return promiseThen(
+                            execPromise,
                             () => {
                                 if (hasCancelErr) throw cancelErr;
                             },
@@ -1437,11 +1493,7 @@
                 );
             }
 
-            arrayPush(this.#tasks, {
-                execPromise,
-                isObserved: () => observed,
-                isSelfCancelled: () => selfCancelled,
-            });
+            arrayPush(this.#tasks, record);
 
             return freeze(task);
         }
@@ -1495,85 +1547,81 @@
                 return this.#closePromise;
             }
             this.#closed = true;
+            const closeDeferred = new Deferred();
+            this.#closePromise = closeDeferred.promise;
 
-            this.#closePromise = (async () => {
-                if (!this.#source.signal.aborted) {
-                    const closeErr = new CancelledError({
-                        __proto__: null,
-                        message: "Scope closed",
-                    });
-                    weakSetAdd(closeCancelErrors, closeErr);
-                    try {
-                        this.#source.cancel(closeErr);
-                    } catch (listenerErr) {
-                        arrayPush(this.#cleanupErrors, listenerErr);
+            promiseThen(
+                (async () => {
+                    if (!this.#source.signal.aborted) {
+                        const closeErr = new CancelledError({
+                            __proto__: null,
+                            message: "Scope closed",
+                        });
+                        weakSetAdd(closeCancelErrors, closeErr);
+                        try {
+                            this.#source.cancel(closeErr);
+                        } catch (listenerErr) {
+                            arrayPush(this.#cleanupErrors, listenerErr);
+                        }
+                    } else {
+                        const unlinker = weakMapGet(sourceUnlinkers, this.#source);
+                        if (unlinker) unlinker.unlinkAll();
                     }
-                } else {
-                    const unlinker = weakMapGet(sourceUnlinkers, this.#source);
-                    if (unlinker) unlinker.unlinkAll();
-                }
 
-                const taskRecords = arraySlice(this.#tasks);
-                const taskPromises = [];
-                for (let i = 0; i < taskRecords.length; i++) {
-                    arrayPush(taskPromises, taskRecords[i].execPromise);
-                }
-                const settled = await promiseAllSettled(taskPromises);
-
-                const cleanups = arraySlice(this.#cleanups);
-                this.#cleanups.length = 0;
-                for (let i = cleanups.length - 1; i >= 0; i--) {
-                    try {
-                        await cleanups[i]();
-                    } catch (err) {
-                        arrayPush(this.#cleanupErrors, err);
+                    const taskRecords = arraySlice(this.#tasks);
+                    const taskPromises = [];
+                    for (let i = 0; i < taskRecords.length; i++) {
+                        arrayPush(taskPromises, taskRecords[i].execPromise);
                     }
-                }
+                    const settled = await promiseAllSettled(taskPromises);
 
-                const taskErrors = [];
-                const scopeCancelledInternally = isInternalCancel(
-                    this.#source.signal.reason,
-                );
-                for (let i = 0; i < settled.length; i++) {
-                    const entry = settled[i];
-                    if (entry.status !== "rejected") continue;
-                    if (taskRecords[i].isObserved()) continue;
-                    const err = entry.reason;
-                    if (isInternalCancel(err)) continue;
-                    if (
-                        (scopeCancelledInternally || taskRecords[i].isSelfCancelled()) &&
-                        err instanceof CancelledError
-                    ) {
-                        continue;
+                    const cleanups = arraySlice(this.#cleanups);
+                    this.#cleanups.length = 0;
+                    for (let i = cleanups.length - 1; i >= 0; i--) {
+                        try {
+                            await cleanups[i]();
+                        } catch (err) {
+                            arrayPush(this.#cleanupErrors, err);
+                        }
                     }
-                    arrayPush(taskErrors, err);
-                }
 
-                const primary =
-                    taskErrors.length === 1
-                        ? taskErrors[0]
-                        : taskErrors.length > 1
-                          ? makeAggregate(taskErrors, "Multiple tasks failed in Scope")
-                          : undefined;
+                    const taskErrors = [];
+                    for (let i = 0; i < settled.length; i++) {
+                        const entry = settled[i];
+                        if (entry.status !== "rejected") continue;
+                        if (taskRecords[i].isObserved()) continue;
+                        if (taskRecords[i].status === "cancelled") continue;
+                        arrayPush(taskErrors, entry.reason);
+                    }
 
-                const cleanupErrors = this.#cleanupErrors;
-                const cleanupErr =
-                    cleanupErrors.length === 1
-                        ? cleanupErrors[0]
-                        : cleanupErrors.length > 1
-                          ? makeAggregate(cleanupErrors, "Scope cleanup threw")
-                          : undefined;
+                    const primary =
+                        taskErrors.length === 1
+                            ? taskErrors[0]
+                            : taskErrors.length > 1
+                              ? makeAggregate(taskErrors, "Multiple tasks failed in Scope")
+                              : undefined;
 
-                if (primary !== undefined && cleanupErr !== undefined) {
-                    throw combineErrors(primary, cleanupErr);
-                }
-                if (primary !== undefined) {
-                    throw primary;
-                }
-                if (cleanupErr !== undefined) {
-                    throw cleanupErr;
-                }
-            })();
+                    const cleanupErrors = this.#cleanupErrors;
+                    const cleanupErr =
+                        cleanupErrors.length === 1
+                            ? cleanupErrors[0]
+                            : cleanupErrors.length > 1
+                              ? makeAggregate(cleanupErrors, "Scope cleanup threw")
+                              : undefined;
+
+                    if (primary !== undefined && cleanupErr !== undefined) {
+                        throw combineErrors(primary, cleanupErr);
+                    }
+                    if (primary !== undefined) {
+                        throw primary;
+                    }
+                    if (cleanupErr !== undefined) {
+                        throw cleanupErr;
+                    }
+                })(),
+                (val) => closeDeferred.resolve(val),
+                (err) => closeDeferred.reject(err),
+            );
 
             return this.#closePromise;
         }
@@ -1757,9 +1805,10 @@
                         triggerFailure(err);
                         return;
                     }
-                    p.catch(noop);
+                    promiseThen(p, noop, noop);
                     arrayPush(startedPromises, p);
-                    p.then(
+                    promiseThen(
+                        p,
                         (val) => {
                             active -= 1;
                             if (!failed && !source.signal.aborted) {
@@ -1920,9 +1969,10 @@
                         active -= 1;
                         continue;
                     }
-                    p.catch(noop);
+                    promiseThen(p, noop, noop);
                     arrayPush(startedPromises, p);
-                    p.then(
+                    promiseThen(
+                        p,
                         (val) => {
                             results[idx] = r.ok(val);
                             completed += 1;
@@ -2031,9 +2081,10 @@
                     finish("rejected", err);
                     break;
                 }
-                p.catch(noop);
+                promiseThen(p, noop, noop);
                 arrayPush(startedPromises, p);
-                p.then(
+                promiseThen(
+                    p,
                     (val) => finish("fulfilled", val),
                     (err) => finish("rejected", err),
                 );
@@ -2125,9 +2176,10 @@
                     }
                     continue;
                 }
-                p.catch(noop);
+                promiseThen(p, noop, noop);
                 arrayPush(startedPromises, p);
-                p.then(
+                promiseThen(
+                    p,
                     (val) => finish("fulfilled", val),
                     (err) => {
                         if (settled) return;
@@ -2238,7 +2290,11 @@
 
         if (isProm) {
             try {
-                promiseResolve(taskOrPromise).then(noop, noop);
+                if (hostIsNativePromise(taskOrPromise)) {
+                    promiseThen(taskOrPromise, noop, noop);
+                } else {
+                    promiseThen(promiseResolve(taskOrPromise), noop, noop);
+                }
             } catch {
                 // Ignore pathological thenable observation errors.
             }
@@ -2347,8 +2403,9 @@
                 opPromise = promiseResolve(taskOrPromise);
             }
 
-            opPromise.catch(noop);
-            opPromise.then(
+            promiseThen(opPromise, noop, noop);
+            promiseThen(
+                opPromise,
                 (val) => {
                     if (settled) return;
                     settled = true;

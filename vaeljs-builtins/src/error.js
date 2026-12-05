@@ -24,6 +24,9 @@
     const weakSetHas = Function.prototype.call.bind(WeakSet.prototype.has);
     const weakSetAdd = Function.prototype.call.bind(WeakSet.prototype.add);
     const weakSetDelete = Function.prototype.call.bind(WeakSet.prototype.delete);
+    const makeWeakMap = WeakMap;
+    const weakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
+    const weakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);
     const makeSet = Set;
     const setHas = Function.prototype.call.bind(Set.prototype.has);
     const setAdd = Function.prototype.call.bind(Set.prototype.add);
@@ -31,6 +34,7 @@
     const numberIsInteger = Number.isInteger;
     const numberIsFinite = Number.isFinite;
     const numberIsNaN = Number.isNaN;
+    const mathMin = Math.min;
     const jsonStringify = JSON.stringify;
     const captureStackTrace = NativeError.captureStackTrace;
 
@@ -39,14 +43,21 @@
     }
 
     const MAX_SERIALIZE_DEPTH = 8;
+    const MAX_SERIALIZE_NODES = 1024;
     const MAX_CAUSE_STACK_DEPTH = 8;
     const DEFAULT_CAUSE_DEPTH = 32;
     const MAX_CAUSE_NODES = 256;
 
-    // Private unforgeable brand registries. Using WeakSets ensures user code
-    // cannot inspect or forge brand symbols via Object.getOwnPropertySymbols.
+    // Private unforgeable brand registries. Using WeakSets/WeakMaps ensures user
+    // code cannot inspect or forge brand symbols or bypass class checks via
+    // Object.setPrototypeOf().
     const taggedErrors = new makeWeakSet();
     const panicErrors = new makeWeakSet();
+    const unhandledErrors = new makeWeakSet();
+    const timeoutErrors = new makeWeakSet();
+    const cancelledErrors = new makeWeakSet();
+    const instanceCtor = new makeWeakMap();
+    const errorCtors = new makeWeakSet();
 
     function defineOwnData(
         target,
@@ -114,7 +125,13 @@
                     return typeof msg === "string" && msg ? n + ": " + msg : n;
                 }
                 try {
-                    const text = jsonStringify(value);
+                    const bounded = serializeValue(
+                        value,
+                        new makeWeakSet(),
+                        0,
+                        { nodes: 0 },
+                    );
+                    const text = jsonStringify(bounded);
                     return text !== undefined ? text : "[Object]";
                 } catch {
                     return "[Object]";
@@ -123,7 +140,26 @@
         }
     }
 
-    function serializeValue(value, active, depth) {
+    function isConstructorOrSubclass(actualCtor, targetCtor) {
+        let cur = actualCtor;
+        while (typeof cur === "function") {
+            if (cur === targetCtor) return true;
+            cur = getPrototypeOf(cur);
+        }
+        return false;
+    }
+
+    function checkBrand(brandSet, targetCtor, value) {
+        if (typeof targetCtor !== "function") return false;
+        if (!weakSetHas(brandSet, value)) return false;
+        const actualCtor = weakMapGet(instanceCtor, value);
+        return isConstructorOrSubclass(actualCtor, targetCtor);
+    }
+
+    function serializeValue(value, active, depth, state) {
+        if (state.nodes >= MAX_SERIALIZE_NODES) return "[MaxNodes]";
+        state.nodes += 1;
+
         if (value === null || value === undefined) return value;
         switch (typeof value) {
             case "string":
@@ -147,14 +183,19 @@
         try {
             if (isArray(value)) {
                 const arr = [];
-                for (let i = 0; i < value.length; i++) {
-                    defineOwnData(
-                        arr,
-                        i,
-                        serializeValue(value[i], active, depth + 1),
-                        true,
-                        true,
-                    );
+                const keys = objectKeys(value);
+                for (let i = 0; i < keys.length; i++) {
+                    if (state.nodes >= MAX_SERIALIZE_NODES) {
+                        arrayPush(arr, "[MaxNodes]");
+                        break;
+                    }
+                    const key = keys[i];
+                    if (key === "__proto__") continue;
+                    const idx = +key;
+                    if (!numberIsInteger(idx) || idx < 0 || toNativeString(idx) !== key) {
+                        continue;
+                    }
+                    arrayPush(arr, serializeValue(value[key], active, depth + 1, state));
                 }
                 return arr;
             }
@@ -174,7 +215,7 @@
                     defineOwnData(
                         out,
                         "code",
-                        serializeValue(value.code, active, depth + 1),
+                        serializeValue(value.code, active, depth + 1, state),
                         true,
                         true,
                     );
@@ -198,10 +239,14 @@
                     ) {
                         continue;
                     }
+                    if (state.nodes >= MAX_SERIALIZE_NODES) {
+                        defineOwnData(out, key, "[MaxNodes]", true, true);
+                        break;
+                    }
                     defineOwnData(
                         out,
                         key,
-                        serializeValue(value[key], active, depth + 1),
+                        serializeValue(value[key], active, depth + 1, state),
                         true,
                         true,
                     );
@@ -210,7 +255,7 @@
                     defineOwnData(
                         out,
                         "cause",
-                        serializeValue(value.cause, active, depth + 1),
+                        serializeValue(value.cause, active, depth + 1, state),
                         true,
                         true,
                     );
@@ -223,10 +268,14 @@
             for (let i = 0; i < keys.length; i++) {
                 const key = keys[i];
                 if (key === "__proto__") continue;
+                if (state.nodes >= MAX_SERIALIZE_NODES) {
+                    defineOwnData(out, key, "[MaxNodes]", true, true);
+                    break;
+                }
                 defineOwnData(
                     out,
                     key,
-                    serializeValue(value[key], active, depth + 1),
+                    serializeValue(value[key], active, depth + 1, state),
                     true,
                     true,
                 );
@@ -293,7 +342,19 @@
             const cause = hasCause ? options.cause : undefined;
             super(msg, hasCause ? { __proto__: null, cause } : undefined);
 
-            defineOwnData(this, "name", "VaelError", false, false);
+            let initialName = "VaelError";
+            if (new.target !== undefined && new.target !== VaelError) {
+                const targetTag = safeRead(new.target, "tag");
+                if (typeof targetTag === "string" && targetTag.length > 0) {
+                    initialName = targetTag;
+                } else {
+                    const targetName = safeRead(new.target, "name");
+                    if (typeof targetName === "string" && targetName.length > 0) {
+                        initialName = targetName;
+                    }
+                }
+            }
+            defineOwnData(this, "name", initialName, false, false);
 
             const rawCode = options != null ? readOwn(options, "code") : undefined;
             const code = rawCode !== undefined ? toNativeString(rawCode) : "VAEL_ERROR";
@@ -304,18 +365,21 @@
                 defineOwnData(this, "helpUrl", toNativeString(rawHelpUrl), true, false);
             }
 
+            if (new.target !== undefined) {
+                setPrototypeOf(this, new.target.prototype);
+            }
             if (typeof captureStackTrace === "function" && new.target !== undefined) {
                 captureStackTrace(this, new.target);
             }
             if (hasCause && cause !== undefined) {
                 appendCauseStack(this, cause);
             }
-            setPrototypeOf(this, new.target.prototype);
         }
 
         toJSON() {
             const active = new makeWeakSet();
             weakSetAdd(active, this);
+            const state = { nodes: 1 };
             try {
                 const out = {};
                 const name = safeRead(this, "name");
@@ -354,10 +418,14 @@
                     ) {
                         continue;
                     }
+                    if (state.nodes >= MAX_SERIALIZE_NODES) {
+                        defineOwnData(out, key, "[MaxNodes]", true, true);
+                        break;
+                    }
                     defineOwnData(
                         out,
                         key,
-                        serializeValue(this[key], active, 1),
+                        serializeValue(this[key], active, 1, state),
                         true,
                         true,
                     );
@@ -366,7 +434,7 @@
                     defineOwnData(
                         out,
                         "cause",
-                        serializeValue(this.cause, active, 1),
+                        serializeValue(this.cause, active, 1, state),
                         true,
                         true,
                     );
@@ -386,16 +454,15 @@
         }
     }
 
-    const RESERVED_TAGGED_KEYS = {
-        __proto__: true,
-        _tag: true,
-        name: true,
-        code: true,
-        message: true,
-        cause: true,
-        helpUrl: true,
-        stack: true,
-    };
+    const RESERVED_TAGGED_KEYS = objectCreate(null);
+    RESERVED_TAGGED_KEYS["__proto__"] = true;
+    RESERVED_TAGGED_KEYS._tag = true;
+    RESERVED_TAGGED_KEYS.name = true;
+    RESERVED_TAGGED_KEYS.code = true;
+    RESERVED_TAGGED_KEYS.message = true;
+    RESERVED_TAGGED_KEYS.cause = true;
+    RESERVED_TAGGED_KEYS.helpUrl = true;
+    RESERVED_TAGGED_KEYS.stack = true;
 
     /**
      * Create a base class for discriminated tagged errors with an unforgeable
@@ -419,6 +486,8 @@
             throw new NativeTypeError("TaggedError defaults.helpUrl must be a string");
         }
         const defaultHelpUrl = rawDefaultHelpUrl;
+
+        const classBrand = new makeWeakSet();
 
         class TaggedErrorClass extends VaelError {
             constructor(props) {
@@ -460,13 +529,22 @@
 
                 setPrototypeOf(this, new.target.prototype);
                 weakSetAdd(taggedErrors, this);
-            }
-
-            static is(value) {
-                return weakSetHas(taggedErrors, value) && value instanceof this;
+                weakSetAdd(classBrand, this);
+                weakMapSet(instanceCtor, this, new.target);
             }
         }
 
+        weakSetAdd(errorCtors, TaggedErrorClass);
+        defineOwnData(
+            TaggedErrorClass,
+            "is",
+            function is(value) {
+                return checkBrand(classBrand, this, value);
+            },
+            false,
+            false,
+            false,
+        );
         defineOwnData(TaggedErrorClass, "tag", tag, true, false, false);
         defineOwnData(TaggedErrorClass, "name", tag, false, false);
         return TaggedErrorClass;
@@ -501,15 +579,13 @@
             }
             setPrototypeOf(this, new.target.prototype);
             weakSetAdd(panicErrors, this);
-        }
-
-        static is(value) {
-            return weakSetHas(panicErrors, value) && value instanceof this;
+            weakMapSet(instanceCtor, this, new.target);
         }
 
         toJSON() {
             const active = new makeWeakSet();
             weakSetAdd(active, this);
+            const state = { nodes: 1 };
             try {
                 const out = {};
                 defineOwnData(out, "name", "Panic", true, true);
@@ -520,7 +596,7 @@
                     defineOwnData(
                         out,
                         "suppressed",
-                        serializeValue(this.suppressed, active, 1),
+                        serializeValue(this.suppressed, active, 1, state),
                         true,
                         true,
                     );
@@ -529,7 +605,7 @@
                     defineOwnData(
                         out,
                         "cause",
-                        serializeValue(this.cause, active, 1),
+                        serializeValue(this.cause, active, 1, state),
                         true,
                         true,
                     );
@@ -546,6 +622,17 @@
                 : "Panic [VAEL_ERROR_PANIC]";
         }
     }
+    weakSetAdd(errorCtors, Panic);
+    defineOwnData(
+        Panic,
+        "is",
+        function is(value) {
+            return checkBrand(panicErrors, this, value);
+        },
+        false,
+        false,
+        false,
+    );
 
     /** Throw a `Panic` defect with `message` and optional `cause`. */
     function panic(message, cause) {
@@ -583,12 +670,21 @@
             defineOwnData(this, "_tag", "UnhandledError", true, false, false);
             setPrototypeOf(this, new.target.prototype);
             weakSetAdd(taggedErrors, this);
-        }
-
-        static is(value) {
-            return weakSetHas(taggedErrors, value) && value instanceof this;
+            weakSetAdd(unhandledErrors, this);
+            weakMapSet(instanceCtor, this, new.target);
         }
     }
+    weakSetAdd(errorCtors, UnhandledError);
+    defineOwnData(
+        UnhandledError,
+        "is",
+        function is(value) {
+            return checkBrand(unhandledErrors, this, value);
+        },
+        false,
+        false,
+        false,
+    );
     defineOwnData(UnhandledError, "tag", "UnhandledError", true, false, false);
 
     /** Branded `TaggedError` raised when an operation exceeds its timeout. */
@@ -623,12 +719,21 @@
             defineOwnData(this, "timeoutMs", timeoutMs, true, false);
             setPrototypeOf(this, new.target.prototype);
             weakSetAdd(taggedErrors, this);
-        }
-
-        static is(value) {
-            return weakSetHas(taggedErrors, value) && value instanceof this;
+            weakSetAdd(timeoutErrors, this);
+            weakMapSet(instanceCtor, this, new.target);
         }
     }
+    weakSetAdd(errorCtors, TimeoutError);
+    defineOwnData(
+        TimeoutError,
+        "is",
+        function is(value) {
+            return checkBrand(timeoutErrors, this, value);
+        },
+        false,
+        false,
+        false,
+    );
     defineOwnData(TimeoutError, "tag", "TimeoutError", true, false, false);
 
     /** Branded `TaggedError` raised when a cancellable operation is aborted. */
@@ -670,12 +775,21 @@
             }
             setPrototypeOf(this, new.target.prototype);
             weakSetAdd(taggedErrors, this);
-        }
-
-        static is(value) {
-            return weakSetHas(taggedErrors, value) && value instanceof this;
+            weakSetAdd(cancelledErrors, this);
+            weakMapSet(instanceCtor, this, new.target);
         }
     }
+    weakSetAdd(errorCtors, CancelledError);
+    defineOwnData(
+        CancelledError,
+        "is",
+        function is(value) {
+            return checkBrand(cancelledErrors, this, value);
+        },
+        false,
+        false,
+        false,
+    );
     defineOwnData(CancelledError, "tag", "CancelledError", true, false, false);
 
     /** Check whether `value` is an unforgeable branded `TaggedError` (and optional `tag`). */
@@ -816,14 +930,30 @@
 
             const errorsArr = safeRead(node, "errors");
             if (isArray(errorsArr)) {
-                for (
-                    let i = 0;
-                    i < errorsArr.length && queue.length < MAX_CAUSE_NODES * 2;
-                    i++
-                ) {
-                    const subErr = errorsArr[i];
-                    if (subErr !== undefined && subErr !== null) {
-                        arrayPush(queue, { node: subErr, depth: depth + 1 });
+                if (errorsArr.length <= MAX_CAUSE_NODES * 2) {
+                    for (
+                        let i = 0;
+                        i < errorsArr.length && queue.length < MAX_CAUSE_NODES * 2;
+                        i++
+                    ) {
+                        const subErr = errorsArr[i];
+                        if (subErr !== undefined && subErr !== null) {
+                            arrayPush(queue, { node: subErr, depth: depth + 1 });
+                        }
+                    }
+                } else {
+                    const errKeys = objectKeys(errorsArr);
+                    const maxKeys = mathMin(errKeys.length, MAX_CAUSE_NODES * 2);
+                    for (let i = 0; i < maxKeys && queue.length < MAX_CAUSE_NODES * 2; i++) {
+                        const key = errKeys[i];
+                        const idx = +key;
+                        if (!numberIsInteger(idx) || idx < 0 || toNativeString(idx) !== key) {
+                            continue;
+                        }
+                        const subErr = errorsArr[key];
+                        if (subErr !== undefined && subErr !== null) {
+                            arrayPush(queue, { node: subErr, depth: depth + 1 });
+                        }
                     }
                 }
             }
@@ -832,11 +962,20 @@
         return out;
     }
 
+    function isBrandedErrorClass(fn) {
+        let cur = fn;
+        while (typeof cur === "function") {
+            if (weakSetHas(errorCtors, cur)) return true;
+            cur = getPrototypeOf(cur);
+        }
+        return false;
+    }
+
     function isErrorConstructor(fn) {
-        if (fn === NativeError) return true;
+        if (fn === NativeError || isBrandedErrorClass(fn)) return true;
         const proto = safeRead(fn, "prototype");
         if (proto === null || typeof proto !== "object") return false;
-        return proto instanceof NativeError || typeof fn.is === "function";
+        return proto instanceof NativeError || (hasOwn(fn, "is") && typeof fn.is === "function");
     }
 
     /**
@@ -852,10 +991,12 @@
         const chain = causeChain(error);
         if (isErrorConstructor(matcher)) {
             const useIs =
-                typeof matcher.is === "function" &&
-                (matcher === Panic ||
-                    getPrototypeOf(matcher) === VaelError ||
-                    matcher.prototype instanceof VaelError);
+                isBrandedErrorClass(matcher) ||
+                (hasOwn(matcher, "is") &&
+                    typeof matcher.is === "function" &&
+                    (matcher === Panic ||
+                        getPrototypeOf(matcher) === VaelError ||
+                        matcher.prototype instanceof VaelError));
             for (let i = 0; i < chain.length; i++) {
                 const item = chain[i];
                 if (useIs ? matcher.is(item) : item instanceof matcher) {

@@ -214,7 +214,7 @@ declare module "vael:results" {
      * @throws {TypeError} when `fn` is not a function.
      * @since 0.0.0-alpha.5
      */
-    mapError<F>(fn: (error: E) => F): Result<T, NonNullable<F>>;
+    mapError<F>(fn: (error: E) => NonNullable<F>): Result<T, NonNullable<F>>;
 
     /**
      * No-op on `Ok`; validates that `fn` is a function and returns `this`.
@@ -302,7 +302,7 @@ declare module "vael:results" {
      * @throws {TypeError} when `error` is `null` or `undefined`.
      * @since 0.0.0-alpha.5
      */
-    constructor(error: E);
+    constructor(error: NonNullable<E>);
 
     /** Discriminant boolean (`false`). @since 0.0.0-alpha.5 */
     readonly ok: false;
@@ -404,7 +404,7 @@ declare module "vael:results" {
      * @throws {Panic} when `fn` throws.
      * @since 0.0.0-alpha.5
      */
-    mapError<F>(fn: (error: E) => F): Result<T, NonNullable<F>>;
+    mapError<F>(fn: (error: E) => NonNullable<F>): Result<T, NonNullable<F>>;
 
     /**
      * Recover from this failure by calling `fn(error)` to produce a new `Result`.

@@ -712,3 +712,248 @@ test("vael:resilience/http covers retryStatus, mayRetryMethod, and RFC-compliant
     null,
   );
 });
+
+test("Wave 6 regressions: Policy.hedge abort/events/deadlines, CircuitBreaker epochs/stale/rate wraparound, timeout clock/bounds, Delay overflow, ManualClock.set monotonic, and branding", async () => {
+  // 1. Policy.hedge abort during delayMs after attempt 1 fails settles immediately (no hang).
+  const hedgeAbortSrc = new CancellationSource();
+  const hedgeGate = new Deferred<void>();
+  const hedgeAbortPipe = new Pipeline([Policy.hedge({ maxHedges: 2, delayMs: 60_000 })]);
+  let hedgeAttemptCount = 0;
+  const startAbort = Date.now();
+  const hedgeAbortOut = await hedgeAbortPipe.execute(
+    async () => {
+      hedgeAttemptCount += 1;
+      hedgeGate.resolve();
+      return fail("handled-first");
+    },
+    {
+      idempotent: true,
+      signal: hedgeAbortSrc.signal,
+      sleeper: async (_ms, sig) => {
+        hedgeAbortSrc.cancel("abort-during-hedge-delay");
+        await new Promise<void>((_resolve, reject) => {
+          if (sig.aborted) {
+            reject(sig.reason);
+            return;
+          }
+          sig.addEventListener("abort", () => reject(sig.reason), { once: true });
+        });
+      },
+    },
+  );
+  await hedgeGate.promise;
+  assert.strictEquals(hedgeAttemptCount, 1);
+  assert.strictEquals(hedgeAbortOut.kind, "cancelled");
+  assert.ok(Date.now() - startAbort < 2000);
+
+  // 2. Policy.hedge does NOT emit "hedge" event when attempt 1 wins immediately.
+  const winEvents: ResilienceEvent[] = [];
+  const immediateHedgePipe = new Pipeline([Policy.hedge({ maxHedges: 2, delayMs: 50 })]);
+  const winOut = await immediateHedgePipe.execute(
+    async () => ok("fast-win"),
+    {
+      idempotent: true,
+      onEvent: (ev) => winEvents.push(ev),
+    },
+  );
+  assert.strictEquals(winOut.kind, "success");
+  assert.strictEquals(
+    winEvents.some((e) => e.reason === "hedge"),
+    false,
+  );
+
+  // 3. Policy.hedge + Policy.timeout + Policy.retry per-branch deadline isolation.
+  const branchClock = new ManualClock(0);
+  const isolatedPipe = new Pipeline([
+    Policy.hedge({ maxHedges: 2, delayMs: 1 }),
+    Policy.timeout(100),
+    Policy.retry({ maxAttempts: 2, delay: Delay.fixed(0) }),
+  ]);
+  let branchCalls = 0;
+  const isoOut = await isolatedPipe.execute(
+    async (signal) => {
+      branchCalls += 1;
+      if (branchCalls === 1) {
+        await new Promise<void>((resolve) => {
+          signal.onCancel(() => resolve());
+        });
+        return fail("slow-1");
+      }
+      return ok("branch-2-ok");
+    },
+    {
+      idempotent: true,
+      clock: branchClock,
+      sleeper: async (ms, sig) => {
+        if (ms === 1) return;
+        await new Promise<void>((_r, reject) => {
+          if (sig.aborted) {
+            reject(sig.reason);
+            return;
+          }
+          sig.addEventListener("abort", () => reject(sig.reason), { once: true });
+        });
+      },
+    },
+  );
+  assert.strictEquals(isoOut.kind, "success");
+
+  // 4. CircuitBreaker stale pre-open success does NOT close an open breaker.
+  const staleBreaker = new CircuitBreaker({ threshold: 1, breakForMs: 500 });
+  const b1Entered = new Deferred<void>();
+  const b1Release = new Deferred<void>();
+  const b2Done = new Deferred<void>();
+  const call1 = staleBreaker.execute(async () => {
+    b1Entered.resolve();
+    await b1Release.promise;
+    return ok("stale-success");
+  });
+  await b1Entered.promise;
+  const call2 = staleBreaker.execute(async () => {
+    b2Done.resolve();
+    return fail("trip-open");
+  });
+  await call2;
+  assert.strictEquals(staleBreaker.state, "open");
+  b1Release.resolve();
+  await call1;
+  assert.strictEquals(staleBreaker.state, "open");
+
+  // 5. CircuitBreaker reset() epoch isolation, half_open probe throw releasing lock, and rate mode ring-buffer wraparound.
+  const epochClock = new ManualClock(0);
+  const epochBreaker = new CircuitBreaker({ threshold: 1, breakForMs: 100, clock: epochClock });
+  epochBreaker.executeSync(() => fail("trip"));
+  assert.strictEquals(epochBreaker.state, "open");
+  epochClock.advance(100);
+  const probeStarted = new Deferred<void>();
+  const probeRelease = new Deferred<void>();
+  const oldProbe = epochBreaker.execute(async () => {
+    probeStarted.resolve();
+    await probeRelease.promise;
+    return fail("old-probe-fail");
+  });
+  await probeStarted.promise;
+  assert.strictEquals(epochBreaker.state, "half_open");
+  epochBreaker.reset();
+  assert.strictEquals(epochBreaker.state, "closed");
+  probeRelease.resolve();
+  await oldProbe;
+  assert.strictEquals(epochBreaker.state, "closed");
+
+  // Throwing probe in half_open releases probe lock cleanly.
+  epochBreaker.executeSync(() => fail("trip-2"));
+  epochClock.advance(100);
+  await assert.rejects(
+    () =>
+      epochBreaker.execute(async () => {
+        throw new Error("probe-threw");
+      }),
+    Error,
+  );
+  const nextProbe = epochBreaker.executeSync(() => ok("recovered"));
+  assert.strictEquals(nextProbe.kind, "success");
+  assert.strictEquals(epochBreaker.state, "closed");
+
+  // Rate mode ring-buffer wraparound (> windowSize calls).
+  const wrapBreaker = new CircuitBreaker({
+    mode: "rate",
+    failureRateThreshold: 0.5,
+    minimumCalls: 3,
+    windowSize: 3,
+    breakForMs: 100,
+    clock: epochClock,
+  });
+  // First 3 calls: [fail, ok, ok] -> 1/3 < 0.5 (closed)
+  assert.strictEquals(wrapBreaker.executeSync(() => fail("f1")).kind, "failure");
+  assert.strictEquals(wrapBreaker.executeSync(() => ok(1)).kind, "success");
+  assert.strictEquals(wrapBreaker.executeSync(() => ok(2)).kind, "success");
+  assert.strictEquals(wrapBreaker.state, "closed");
+  // Next 2 calls: [ok, fail] -> window is [ok, ok, fail] -> 1/3 < 0.5 (closed)
+  assert.strictEquals(wrapBreaker.executeSync(() => ok(3)).kind, "success");
+  assert.strictEquals(wrapBreaker.executeSync(() => fail("f2")).kind, "failure");
+  assert.strictEquals(wrapBreaker.state, "closed");
+  // Next call: fail -> window is [ok, fail, fail] -> 2/3 >= 0.5 -> opens!
+  assert.strictEquals(wrapBreaker.executeSync(() => fail("f3")).kind, "failure");
+  assert.strictEquals(wrapBreaker.state, "open");
+
+  // 6. Policy.timeout + Policy.retry({ clock: ManualClock }) has no clock epoch mismatch.
+  const retryClock = new ManualClock(1_000_000);
+  const mixClockPipe = new Pipeline([
+    Policy.timeout(50),
+    Policy.retry({ maxAttempts: 2, delay: Delay.fixed(0), clock: retryClock }),
+  ]);
+  let mixAttempts = 0;
+  const mixOut = await mixClockPipe.execute(
+    async () => {
+      mixAttempts += 1;
+      return mixAttempts < 2 ? fail("first") : ok("second-ok");
+    },
+    { idempotent: true },
+  );
+  assert.strictEquals(mixOut.kind, "success");
+  assert.strictEquals(mixAttempts, 2);
+
+  // 7. Policy.timeout > 2_147_483_647 and CircuitBreaker windowSize > 100_000 rejected.
+  const tooBigTimeout = assert.throws(() => Policy.timeout(3_000_000_000), ResilienceError);
+  assert.strictEquals(tooBigTimeout.code, "VAEL_RESILIENCE_INVALID_POLICY");
+
+  const tooBigWin = assert.throws(
+    () =>
+      new CircuitBreaker({
+        mode: "rate",
+        failureRateThreshold: 0.5,
+        minimumCalls: 1,
+        windowSize: 100_001,
+        breakForMs: 100,
+      }),
+    ResilienceError,
+  );
+  assert.strictEquals(tooBigWin.code, "VAEL_RESILIENCE_INVALID_POLICY");
+
+  // 8. ManualClock.set backwards throws RangeError.
+  const monoClock = new ManualClock(100);
+  monoClock.set(200);
+  assert.throws(() => monoClock.set(150), RangeError);
+
+  // 9. Delay.jitteredExponential huge baseMs with random: () => 0 never returns NaN.
+  const hugeJitter = Delay.jitteredExponential({
+    baseMs: Number.MAX_VALUE / 2,
+    maxMs: Number.MAX_VALUE,
+    random: () => 0,
+  });
+  const hugeDelays: number[] = [];
+  retrySync(() => fail("e"), {
+    maxAttempts: 3,
+    delay: hugeJitter,
+    sleeper: () => {},
+    onRetry: (_a, ms) => hugeDelays.push(ms),
+  });
+  assert.strictEquals(Number.isNaN(hugeDelays[0]), false);
+  assert.strictEquals(hugeDelays[0], Number.MAX_VALUE / 2);
+
+  // 10. Forged Policy.breaker / bulkhead / rateLimit objects are rejected.
+  const forgedBreaker = Object.create(CircuitBreaker.prototype) as CircuitBreaker;
+  assert.throws(() => Policy.breaker(forgedBreaker), ResilienceError);
+  assert.throws(() => Policy.breaker({} as unknown as CircuitBreaker), ResilienceError);
+  assert.throws(() => Policy.bulkhead({} as unknown as Bulkhead), ResilienceError);
+  assert.throws(() => Policy.rateLimit({} as unknown as RateLimiter), ResilienceError);
+
+  // 11. Object.prototype.then poisoning does not break executeSync / retrySync returning Result.
+  const origThen = (Object.prototype as unknown as { then?: unknown }).then;
+  try {
+    (Object.prototype as unknown as { then: unknown }).then = () => {};
+    const syncOut = new Pipeline([]).executeSync(() => ok(123));
+    assert.equals(syncOut, { kind: "success", value: 123, attempt: 1 });
+    const syncRetried = retrySync(() => ok("ok"), {
+      maxAttempts: 1,
+      delay: Delay.fixed(0),
+    });
+    assert.strictEquals(syncRetried.value, "ok");
+  } finally {
+    if (origThen === undefined) {
+      delete (Object.prototype as unknown as { then?: unknown }).then;
+    } else {
+      (Object.prototype as unknown as { then?: unknown }).then = origThen;
+    }
+  }
+});

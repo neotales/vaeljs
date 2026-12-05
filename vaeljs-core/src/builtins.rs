@@ -530,7 +530,7 @@ pub(crate) fn vael_shim() -> String {
         .replace(
             CONCURRENCY_IMPL_TOKEN,
             &format!(
-                "const concurrencyMod = (\n{}\n)({{\n        error: errorMod,\n        results: resultsMod,\n        isNativePromise: coreIsPromise,\n        createTimer: (ms, onFire) => coreCreateTimer(onFire, ms, undefined, false, true, false),\n        cancelTimer: (timer) => coreCancelTimer(timer),\n    }});",
+                "const concurrencyMod = (\n{}\n)({{\n        error: errorMod,\n        results: resultsMod,\n        isNativePromise: coreIsPromise,\n        createTimer: (ms, onFire, unref) => coreCreateTimer(onFire, ms, undefined, false, !unref, false),\n        cancelTimer: (timer) => coreCancelTimer(timer),\n    }});",
                 vaeljs_builtins::concurrency::INSTALLER_SOURCE,
             ),
         )

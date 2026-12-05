@@ -1207,3 +1207,187 @@ return {
     assert_eq!(js.outcome_val, 99);
     assert_eq!(js.timed_out_tag, "TimeoutError");
 }
+
+#[test]
+fn retry_budget_ms_parity_with_neotales_retry() {
+    // Zero budget: always executes attempt 1, never sleeps or retries.
+    let zero_policy = RetryPolicy::new(5, Delay::Fixed(Duration::from_millis(10)))
+        .unwrap()
+        .with_budget(Duration::ZERO);
+    let mut rust_zero_attempts = 0u32;
+    let mut rust_zero_sleeps = 0u32;
+    let rust_zero_err = zero_policy
+        .run_with_sleeper(
+            || {
+                rust_zero_attempts += 1;
+                Err::<(), _>("fail")
+            },
+            |_| true,
+            || 0,
+            |_| {
+                rust_zero_sleeps += 1;
+            },
+        )
+        .unwrap_err();
+
+    // Non-zero budget with fixed delay: stops once elapsed >= budget.
+    let bounded_policy = RetryPolicy::new(10, Delay::Fixed(Duration::from_millis(12)))
+        .unwrap()
+        .with_budget(Duration::from_millis(20));
+    let mut rust_bounded_attempts = 0u32;
+    let _ = bounded_policy.run(
+        || {
+            rust_bounded_attempts += 1;
+            Err::<(), _>("fail")
+        },
+        |_| true,
+        || 0,
+    );
+
+    let raw_js = run_js_value(
+        r#"
+let zeroAttempts = 0;
+let zeroSleeps = 0;
+const zeroRes = retrySync(
+    () => {
+        zeroAttempts += 1;
+        return fail("fail");
+    },
+    {
+        maxAttempts: 5,
+        delay: Delay.fixed(10),
+        budgetMs: 0,
+        sleeper: () => {
+            zeroSleeps += 1;
+        },
+    },
+);
+
+const clock = new ManualClock(0);
+let boundedAttempts = 0;
+const boundedRes = retrySync(
+    () => {
+        boundedAttempts += 1;
+        return fail("fail");
+    },
+    {
+        maxAttempts: 10,
+        delay: Delay.fixed(12),
+        budgetMs: 20,
+        clock,
+        sleeper: (ms) => clock.advance(ms),
+    },
+);
+
+return {
+    zeroAttempts,
+    zeroSleeps,
+    zeroErr: zeroRes.error,
+    boundedAttempts,
+    boundedErr: boundedRes.error,
+    clockMs: clock.nowMs(),
+};
+"#,
+    );
+
+    assert_eq!(rust_zero_attempts, 1);
+    assert_eq!(rust_zero_sleeps, 0);
+    assert_eq!(rust_zero_err, "fail");
+    assert_eq!(raw_js["zeroAttempts"].as_u64(), Some(1));
+    assert_eq!(raw_js["zeroSleeps"].as_u64(), Some(0));
+    assert_eq!(raw_js["zeroErr"].as_str(), Some("fail"));
+
+    // Both Rust wall-clock and JS deterministic ManualClock stop after 2 attempts (0 -> 12 -> 24 >= 20).
+    assert!(
+        (2..=3).contains(&rust_bounded_attempts),
+        "rust={rust_bounded_attempts}"
+    );
+    assert_eq!(raw_js["boundedAttempts"].as_u64(), Some(2));
+    assert_eq!(raw_js["clockMs"].as_u64(), Some(24));
+    assert_eq!(raw_js["boundedErr"].as_str(), Some("fail"));
+}
+
+#[test]
+fn bulkhead_queueing_and_rate_limiter_acquire_parity() {
+    // Rust Bulkhead queueing & overflow
+    let bh = Bulkhead::new(1, 1);
+    let cancel = Arc::new(neotales_resilience::Cancellation::new());
+    let p1 = bh.try_acquire().expect("slot 1");
+    let bh_clone = bh.clone();
+    let cancel_clone = Arc::clone(&cancel);
+    let waiter = std::thread::spawn(move || {
+        let p2 = bh_clone.acquire(&cancel_clone).expect("queued acquire");
+        drop(p2);
+        true
+    });
+    // Wait until thread enters queue
+    while bh.try_acquire().is_some() {
+        std::thread::yield_now();
+    }
+    // Note: give waiter a brief moment to enqueue if needed, then verify try_acquire fails
+    std::thread::sleep(Duration::from_millis(10));
+    assert!(bh.try_acquire().is_none());
+    drop(p1);
+    assert!(waiter.join().expect("waiter join"));
+
+    // Rust RateLimiter: exact time advancement needed to admit next token
+    let tb_clock = Arc::new(ManualClock::new());
+    let tb = RateLimiter::token_bucket_with_clock(
+        2,
+        1,
+        Duration::from_millis(50),
+        ManualClock::handle(&tb_clock),
+    )
+    .unwrap();
+    assert!(tb.try_acquire());
+    assert!(tb.try_acquire());
+    assert!(!tb.try_acquire());
+    tb_clock.advance(Duration::from_millis(49));
+    assert!(!tb.try_acquire());
+    tb_clock.advance(Duration::from_millis(1));
+    assert!(tb.try_acquire());
+
+    let raw_js = run_js_value(
+        r#"
+const bh = new Bulkhead({ maxInFlight: 1, maxQueue: 1 });
+const p1 = bh.tryAcquire();
+let queuedDone = false;
+const p2Promise = bh.acquire().then((p2) => {
+    queuedDone = true;
+    return p2;
+});
+const fullOut = bh.executeSync(() => ok("nope"));
+p1.release();
+const p2 = await p2Promise;
+p2.release();
+
+const tbClock = new ManualClock(0);
+const tb = RateLimiter.tokenBucket({ capacity: 2, refill: 1, intervalMs: 50, clock: tbClock });
+const initial = [tb.tryAcquire(1), tb.tryAcquire(1), tb.tryAcquire(1)];
+const slept = [];
+await tb.acquire({
+    cost: 1,
+    sleeper: async (ms) => {
+        slept.push(ms);
+        tbClock.advance(ms);
+    },
+});
+
+return {
+    queuedDone,
+    fullKind: fullOut.kind,
+    fullReason: fullOut.kind === "rejected" ? fullOut.reason : null,
+    initial,
+    slept,
+    clockNow: tbClock.nowMs(),
+};
+"#,
+    );
+
+    assert_eq!(raw_js["queuedDone"].as_bool(), Some(true));
+    assert_eq!(raw_js["fullKind"].as_str(), Some("rejected"));
+    assert_eq!(raw_js["fullReason"].as_str(), Some("bulkhead_full"));
+    assert_eq!(as_bool_vec(&raw_js["initial"]), vec![true, true, false]);
+    assert_eq!(as_u64_vec(&raw_js["slept"]), vec![50]);
+    assert_eq!(raw_js["clockNow"].as_u64(), Some(50));
+}
