@@ -59,11 +59,17 @@ fn expected_list() -> (String, usize) {
     if cfg!(feature = "vael-chars") {
         entries.push(r#""vael:chars""#);
     }
+    if cfg!(feature = "vael-concurrency") {
+        entries.push(r#""vael:concurrency""#);
+    }
     if cfg!(feature = "vael-console") {
         entries.push(r#""vael:console""#);
     }
     if cfg!(feature = "vael-crypto") {
         entries.push(r#""vael:crypto""#);
+    }
+    if cfg!(feature = "vael-error") {
+        entries.push(r#""vael:error""#);
     }
     if cfg!(feature = "vael-exec") {
         entries.push(r#""vael:exec""#);
@@ -89,6 +95,13 @@ fn expected_list() -> (String, usize) {
     }
     if cfg!(feature = "vael-path") {
         entries.push(r#""vael:path""#);
+    }
+    if cfg!(feature = "vael-resilience") {
+        entries.push(r#""vael:resilience""#);
+        entries.push(r#""vael:resilience/http""#);
+    }
+    if cfg!(feature = "vael-results") {
+        entries.push(r#""vael:results""#);
     }
     if cfg!(feature = "vael-slices") {
         entries.push(r#""vael:slices""#);

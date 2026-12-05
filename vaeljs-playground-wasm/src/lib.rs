@@ -379,9 +379,14 @@ mod tests {
         for expected in [
             "vael:ansi",
             "vael:assert",
+            "vael:concurrency",
             "vael:crypto",
+            "vael:error",
             "vael:fmt",
             "vael:fs",
+            "vael:resilience",
+            "vael:resilience/http",
+            "vael:results",
             "vael:template",
             "vael:test",
             "vael:uuid",
@@ -391,6 +396,96 @@ mod tests {
                 "missing module {expected} in {modules:?}"
             );
         }
+    }
+
+    #[test]
+    fn error_results_concurrency_and_resilience_work_without_timers() {
+        let resp = run_req(serde_json::json!({
+            "entry": "/main.ts",
+            "files": {
+                "/main.ts": r#"
+import assert from "vael:assert";
+import { TaggedError, hasCode } from "vael:error";
+import { ok, fail, gen } from "vael:results";
+import { hasTimers, sleep, timeout, scoped, Queue, ConcurrencyError } from "vael:concurrency";
+import { Delay, ManualClock, Pipeline, Policy, retry } from "vael:resilience";
+import { mayRetryMethod, retryStatus, retryAfter } from "vael:resilience/http";
+
+class NotFoundError extends TaggedError("NotFoundError", { code: "E_NOT_FOUND" })<{ id: string }> {}
+
+assert(hasTimers === false, "wasm playground must report hasTimers === false");
+
+const err = new NotFoundError({ id: "u1" });
+assert(hasCode(err, "E_NOT_FOUND"));
+
+const g = gen(function* ($) {
+    const a = yield* $(ok(20));
+    const b = yield* $(ok(22));
+    return ok(a + b);
+});
+assert(g.ok && g.value === 42);
+
+const f = fail(err);
+assert(f.failed);
+
+const queue = new Queue<number>({ capacity: 4 });
+await scoped(async (scope) => {
+    scope.spawn(async () => {
+        await queue.push(7);
+        queue.close();
+    });
+    const item = await queue.take();
+    assert(item === 7);
+});
+
+let sleepCode = "";
+try {
+    await sleep(10);
+} catch (e) {
+    assert(e instanceof ConcurrencyError);
+    sleepCode = e.code;
+}
+assert(sleepCode === "VAEL_CONCURRENCY_NO_TIMER", `got ${sleepCode}`);
+
+let timeoutCode = "";
+try {
+    await timeout(Promise.resolve(1), 10);
+} catch (e) {
+    assert(e instanceof ConcurrencyError);
+    timeoutCode = e.code;
+}
+assert(timeoutCode === "VAEL_CONCURRENCY_NO_TIMER", `got ${timeoutCode}`);
+
+const clock = new ManualClock(100);
+const sleeper = async (ms: number) => { clock.advance(ms); };
+let attempts = 0;
+const retried = await retry(
+    async () => {
+        attempts += 1;
+        return attempts < 3 ? fail("transient") : ok("done");
+    },
+    { maxAttempts: 3, delay: Delay.fixed(25), clock, sleeper },
+);
+assert(retried.ok && retried.value === "done" && attempts === 3 && clock.nowMs() === 150);
+
+const pipe = new Pipeline([
+    Policy.retry({ maxAttempts: 2, delay: Delay.fixed(10) }),
+    Policy.fallback(() => Promise.resolve("fallback")),
+]);
+const pipeOutcome = await pipe.execute(async () => fail("boom"), { idempotent: true, sleeper });
+assert(pipeOutcome.kind === "success" && pipeOutcome.value === "fallback");
+
+assert(mayRetryMethod("GET") === true);
+assert(mayRetryMethod("POST") === false);
+assert(retryStatus(503) === true);
+assert(retryAfter("2") === 2000);
+
+console.log("playground-wave3-ok");
+"#
+            }
+        }));
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["stdout"], "playground-wave3-ok\n");
     }
 
     #[test]

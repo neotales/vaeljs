@@ -233,9 +233,13 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
         feature = "vael-ansi",
         feature = "vael-assert",
         feature = "vael-chars",
+        feature = "vael-concurrency",
         feature = "vael-console",
+        feature = "vael-error",
         feature = "vael-fmt",
         feature = "vael-path",
+        feature = "vael-resilience",
+        feature = "vael-results",
         feature = "vael-slices",
         feature = "vael-strings",
         feature = "vael-test",
@@ -1123,9 +1127,13 @@ impl Loader for FileLoader {
             feature = "vael-ansi",
             feature = "vael-assert",
             feature = "vael-chars",
+            feature = "vael-concurrency",
             feature = "vael-console",
+            feature = "vael-error",
             feature = "vael-fmt",
             feature = "vael-path",
+            feature = "vael-resilience",
+            feature = "vael-results",
             feature = "vael-slices",
             feature = "vael-strings",
             feature = "vael-test",
@@ -1145,6 +1153,14 @@ impl Loader for FileLoader {
                 vaeljs_builtins::chars::SPECIFIER => {
                     return Module::declare_def::<crate::chars::CharsModule, _>(ctx.clone(), name);
                 }
+                #[cfg(feature = "vael-concurrency")]
+                vaeljs_builtins::concurrency::SPECIFIER => {
+                    return Module::declare(
+                        ctx.clone(),
+                        name,
+                        vaeljs_builtins::concurrency::ESM_SOURCE,
+                    );
+                }
                 #[cfg(feature = "vael-console")]
                 vaeljs_builtins::console::SPECIFIER => {
                     return Module::declare(
@@ -1152,6 +1168,10 @@ impl Loader for FileLoader {
                         name,
                         vaeljs_builtins::console::ESM_SOURCE,
                     );
+                }
+                #[cfg(feature = "vael-error")]
+                vaeljs_builtins::error::SPECIFIER => {
+                    return Module::declare(ctx.clone(), name, vaeljs_builtins::error::ESM_SOURCE);
                 }
                 #[cfg(feature = "vael-fmt")]
                 vaeljs_builtins::fmt::SPECIFIER => {
@@ -1200,6 +1220,30 @@ impl Loader for FileLoader {
                 #[cfg(feature = "vael-path")]
                 vaeljs_builtins::path::SPECIFIER => {
                     return Module::declare(ctx.clone(), name, vaeljs_builtins::path::ESM_SOURCE);
+                }
+                #[cfg(feature = "vael-resilience")]
+                vaeljs_builtins::resilience::SPECIFIER => {
+                    return Module::declare(
+                        ctx.clone(),
+                        name,
+                        vaeljs_builtins::resilience::ESM_SOURCE,
+                    );
+                }
+                #[cfg(feature = "vael-resilience")]
+                vaeljs_builtins::resilience::HTTP_SPECIFIER => {
+                    return Module::declare(
+                        ctx.clone(),
+                        name,
+                        vaeljs_builtins::resilience::HTTP_ESM_SOURCE,
+                    );
+                }
+                #[cfg(feature = "vael-results")]
+                vaeljs_builtins::results::SPECIFIER => {
+                    return Module::declare(
+                        ctx.clone(),
+                        name,
+                        vaeljs_builtins::results::ESM_SOURCE,
+                    );
                 }
                 #[cfg(feature = "vael-slices")]
                 vaeljs_builtins::slices::SPECIFIER => {

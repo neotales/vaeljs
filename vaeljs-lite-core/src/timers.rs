@@ -1,0 +1,275 @@
+//! Zero-Tokio native timer queue for `vaeljs-lite-core`.
+//!
+//! Uses only Rust standard library primitives (`BinaryHeap`, `HashMap`,
+//! `Instant`, `Duration`) so `vaeljs-lite` stays completely free of Tokio,
+//! hyper, V8, and `deno_core` while supporting `vael:concurrency` (`sleep`,
+//! `timeout`) and `vael:resilience` delayed policies on native targets.
+
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+use std::time::{Duration, Instant};
+
+use rquickjs::{Ctx, Exception, Function, Persistent, Result};
+
+/// Maximum number of concurrently active host timers per QuickJS runtime.
+pub(crate) const MAX_ACTIVE_TIMERS: usize = 4096;
+
+/// Maximum timer ID representable exactly as an IEEE-754 JS safe integer.
+const MAX_TIMER_ID: u64 = (1u64 << 53) - 1;
+
+/// Maximum supported timer delay in milliseconds (2^31 - 1, matching Node/Deno/Web).
+const MAX_DELAY_MS: u64 = 2_147_483_647;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+struct TimerDeadline {
+    deadline: Instant,
+    id: u64,
+}
+
+/// Bounded min-heap timer table storing rooted QuickJS callbacks.
+///
+/// Every `Persistent<Function<'static>>` stored here **must** be cleared via
+/// [`TimerQueue::clear`] while its QuickJS `Context` is still alive (before
+/// `rquickjs::Runtime` drops).
+#[derive(Debug)]
+pub(crate) struct TimerQueue {
+    callbacks: HashMap<u64, Persistent<Function<'static>>>,
+    heap: BinaryHeap<Reverse<TimerDeadline>>,
+    next_id: u64,
+}
+
+impl Default for TimerQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TimerQueue {
+    /// Creates an empty timer queue starting IDs at `1`.
+    pub(crate) fn new() -> Self {
+        Self {
+            callbacks: HashMap::new(),
+            heap: BinaryHeap::new(),
+            next_id: 1,
+        }
+    }
+
+    /// Schedules `callback` to fire after `delay_ms` milliseconds, returning its
+    /// monotonic timer ID as a JS safe integer.
+    pub(crate) fn schedule<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        delay_ms: f64,
+        callback: Function<'js>,
+    ) -> Result<f64> {
+        if !delay_ms.is_finite() || delay_ms < 0.0 || delay_ms > MAX_DELAY_MS as f64 {
+            return Err(Exception::throw_range(
+                ctx,
+                "timer delay must be a finite number between 0 and 2147483647 ms",
+            ));
+        }
+        if self.callbacks.len() >= MAX_ACTIVE_TIMERS {
+            return Err(Exception::throw_range(
+                ctx,
+                "too many active timers (limit 4096)",
+            ));
+        }
+        if self.next_id > MAX_TIMER_ID {
+            return Err(Exception::throw_range(ctx, "timer ID space exhausted"));
+        }
+
+        let ms = delay_ms.trunc() as u64;
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(ms))
+            .unwrap_or_else(Instant::now);
+
+        let id = self.next_id;
+        self.next_id += 1;
+
+        self.callbacks.insert(id, Persistent::save(ctx, callback));
+        self.heap.push(Reverse(TimerDeadline { deadline, id }));
+
+        // Bound tombstone buildup under create/cancel churn strictly to
+        // O(MAX_ACTIVE_TIMERS).
+        if self.heap.len() > self.callbacks.len().saturating_mul(2).max(64) {
+            let active = &self.callbacks;
+            let retained: Vec<_> = self
+                .heap
+                .drain()
+                .filter(|entry| active.contains_key(&entry.0.id))
+                .collect();
+            self.heap = BinaryHeap::from(retained);
+        }
+
+        Ok(id as f64)
+    }
+
+    /// Cancels an active timer by ID, immediately dropping its `Persistent`
+    /// callback root. Idempotent for unknown or already-fired IDs.
+    pub(crate) fn cancel(&mut self, id: f64) -> bool {
+        if !id.is_finite() || id < 1.0 || id > MAX_TIMER_ID as f64 || id.fract() != 0.0 {
+            return false;
+        }
+        self.callbacks.remove(&(id as u64)).is_some()
+    }
+
+    /// Returns `true` if at least one active timer has not yet fired or been
+    /// cancelled.
+    pub(crate) fn has_active(&self) -> bool {
+        !self.callbacks.is_empty()
+    }
+
+    /// Pops any cancelled/stale tombstones from the top of the heap and returns
+    /// the earliest active deadline, if any.
+    pub(crate) fn next_deadline(&mut self) -> Option<Instant> {
+        while self
+            .heap
+            .peek()
+            .is_some_and(|top| !self.callbacks.contains_key(&top.0.id))
+        {
+            self.heap.pop();
+        }
+        self.heap.peek().map(|top| top.0.deadline)
+    }
+
+    /// Pops stale tombstones and returns the single earliest active timer due
+    /// at or before `now` in deterministic `(deadline, id)` FIFO order.
+    pub(crate) fn pop_next_due(&mut self, now: Instant) -> Option<Persistent<Function<'static>>> {
+        while let Some(top) = self.heap.peek().copied() {
+            if !self.callbacks.contains_key(&top.0.id) {
+                self.heap.pop();
+                continue;
+            }
+            if top.0.deadline > now {
+                return None;
+            }
+            self.heap.pop();
+            if let Some(callback) = self.callbacks.remove(&top.0.id) {
+                return Some(callback);
+            }
+        }
+        None
+    }
+
+    /// Drops all rooted callbacks and clears the deadline heap.
+    ///
+    /// Must be called while the QuickJS `Context` is still alive.
+    pub(crate) fn clear(&mut self) {
+        self.callbacks.clear();
+        self.heap.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rquickjs::{Context, Runtime};
+
+    #[test]
+    fn equal_deadlines_pop_in_fifo_id_order() {
+        let rt = Runtime::new().expect("runtime");
+        let ctx = Context::full(&rt).expect("context");
+        ctx.with(|ctx| {
+            let mut queue = TimerQueue::new();
+            let f1: Function<'_> = ctx.eval("() => 1").expect("fn 1");
+            let f2: Function<'_> = ctx.eval("() => 2").expect("fn 2");
+            let f3: Function<'_> = ctx.eval("() => 3").expect("fn 3");
+
+            let id1 = queue.schedule(&ctx, 0.0, f1).expect("schedule 1");
+            let id2 = queue.schedule(&ctx, 0.0, f2).expect("schedule 2");
+            let id3 = queue.schedule(&ctx, 0.0, f3).expect("schedule 3");
+            assert_eq!((id1, id2, id3), (1.0, 2.0, 3.0));
+            assert!(queue.has_active());
+
+            let cutoff = Instant::now() + Duration::from_secs(1);
+            let mut values = Vec::new();
+            while let Some(cb) = queue.pop_next_due(cutoff) {
+                values.push(
+                    cb.restore(&ctx)
+                        .expect("restore")
+                        .call::<_, i32>(())
+                        .expect("call"),
+                );
+            }
+            assert_eq!(values, vec![1, 2, 3]);
+            assert!(queue.pop_next_due(cutoff).is_none());
+            assert!(!queue.has_active());
+            queue.clear();
+        });
+    }
+
+    #[test]
+    fn cancellation_is_idempotent_and_clears_next_deadline() {
+        let rt = Runtime::new().expect("runtime");
+        let ctx = Context::full(&rt).expect("context");
+        ctx.with(|ctx| {
+            let mut queue = TimerQueue::new();
+            let f1: Function<'_> = ctx.eval("() => 1").expect("fn 1");
+            let f2: Function<'_> = ctx.eval("() => 2").expect("fn 2");
+
+            let id1 = queue.schedule(&ctx, 5_000.0, f1).expect("schedule 1");
+            let id2 = queue.schedule(&ctx, 10_000.0, f2).expect("schedule 2");
+            assert!(queue.next_deadline().is_some());
+
+            assert!(queue.cancel(id1));
+            assert!(!queue.cancel(id1));
+            assert!(!queue.cancel(f64::NAN));
+            assert!(!queue.cancel(-1.0));
+            assert!(!queue.cancel(0.5));
+            assert!(queue.has_active());
+            assert!(queue.next_deadline().is_some());
+
+            assert!(queue.cancel(id2));
+            assert!(!queue.has_active());
+            assert!(queue.next_deadline().is_none());
+            queue.clear();
+        });
+    }
+
+    #[test]
+    fn tombstone_compaction_bounds_heap_size_under_churn() {
+        let rt = Runtime::new().expect("runtime");
+        let ctx = Context::full(&rt).expect("context");
+        ctx.with(|ctx| {
+            let mut queue = TimerQueue::new();
+            let cb: Function<'_> = ctx.eval("() => {}").expect("fn");
+            for _ in 0..500 {
+                let id = queue.schedule(&ctx, 1_000.0, cb.clone()).expect("schedule");
+                assert!(queue.cancel(id));
+            }
+            // With 0 active callbacks, heap length is bounded at <= 64.
+            assert!(!queue.has_active());
+            assert!(queue.heap.len() <= 64, "heap len was {}", queue.heap.len());
+            queue.clear();
+        });
+    }
+
+    #[test]
+    fn max_active_timers_limit_enforced_and_invalid_delays_rejected() {
+        let rt = Runtime::new().expect("runtime");
+        let ctx = Context::full(&rt).expect("context");
+        ctx.with(|ctx| {
+            let mut queue = TimerQueue::new();
+            let cb: Function<'_> = ctx.eval("() => {}").expect("fn");
+
+            for bad in [-1.0, f64::NAN, f64::INFINITY, (MAX_DELAY_MS as f64) + 1.0] {
+                assert!(
+                    queue.schedule(&ctx, bad, cb.clone()).is_err(),
+                    "expected error for delay {bad}"
+                );
+            }
+
+            let mut ids = Vec::with_capacity(MAX_ACTIVE_TIMERS);
+            for _ in 0..MAX_ACTIVE_TIMERS {
+                ids.push(queue.schedule(&ctx, 1_000.0, cb.clone()).expect("schedule"));
+            }
+            assert_eq!(queue.callbacks.len(), MAX_ACTIVE_TIMERS);
+            assert!(queue.schedule(&ctx, 1_000.0, cb.clone()).is_err());
+
+            // Cancelling one frees a slot immediately.
+            assert!(queue.cancel(ids[0]));
+            assert!(queue.schedule(&ctx, 1_000.0, cb).is_ok());
+            queue.clear();
+        });
+    }
+}

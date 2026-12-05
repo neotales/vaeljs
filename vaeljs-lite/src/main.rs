@@ -1090,7 +1090,14 @@ fn vael_modules_help() -> String {
     if cfg!(feature = "vael-archive") {
         modules.push("vael:archive");
     }
-    modules.extend_from_slice(&["vael:assert", "vael:chars", "vael:console", "vael:crypto"]);
+    modules.extend_from_slice(&[
+        "vael:assert",
+        "vael:chars",
+        "vael:concurrency",
+        "vael:console",
+        "vael:crypto",
+        "vael:error",
+    ]);
     if cfg!(feature = "vael-exec") {
         modules.push("vael:exec");
     }
@@ -1113,6 +1120,9 @@ fn vael_modules_help() -> String {
         "vael:os",
         "vael:os/dirs",
         "vael:path",
+        "vael:resilience",
+        "vael:resilience/http",
+        "vael:results",
         "vael:slices",
         "vael:ssh",
         "vael:strings",

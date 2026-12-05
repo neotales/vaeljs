@@ -79,7 +79,7 @@ console.log(typeof Vael.getBuiltInModule("vael:uuid"));
 
     let output = run(&[file.as_os_str()]);
     assert!(output.status.success(), "{}", stderr(&output));
-    let expected_count = 16
+    let expected_count = 21
         + usize::from(cfg!(feature = "vael-ansi"))
         + usize::from(cfg!(feature = "vael-archive"))
         + usize::from(cfg!(feature = "vael-exec"))

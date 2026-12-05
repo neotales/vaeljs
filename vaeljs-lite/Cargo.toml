@@ -45,13 +45,18 @@ npm = ["vaeljs-lite-core/npm", "remote"]
 # silently change what the command advertises. This is not a sandbox.
 vaeljs-lite-core = { workspace = true, default-features = false, features = [
     "manifest",
+    "timers",
     "vael-assert",
     "vael-chars",
+    "vael-concurrency",
     "vael-console",
     "vael-crypto",
+    "vael-error",
     "vael-fs",
     "vael-os",
     "vael-path",
+    "vael-resilience",
+    "vael-results",
     "vael-slices",
     "vael-ssh",
     "vael-strings",

@@ -796,6 +796,8 @@ pub struct Runtime {
     context: Context,
     _runtime: rquickjs::Runtime,
     rejections: Rc<RefCell<RejectionState>>,
+    #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+    timers: Rc<RefCell<crate::timers::TimerQueue>>,
     exit_state: Rc<RefCell<ProcessExitState>>,
     #[cfg(feature = "remote")]
     remote: Option<Rc<RemoteState>>,
@@ -813,17 +815,20 @@ impl Runtime {
     /// `console` and the native `Vael` introspection global.
     ///
     /// `Vael.engine` is `"vael-lite"`. With the default `vael-ansi`,
-    /// `vael-archive`, `vael-assert`, `vael-chars`, `vael-console`,
-    /// `vael-crypto`, `vael-exec`, `vael-fetch`, `vael-fmt`, `vael-fs`,
-    /// `vael-os`, `vael-path`, `vael-slices`, `vael-ssh`, `vael-strings`,
+    /// `vael-archive`, `vael-assert`, `vael-chars`, `vael-concurrency`,
+    /// `vael-console`, `vael-crypto`, `vael-error`, `vael-exec`, `vael-fetch`,
+    /// `vael-fmt`, `vael-fs`, `vael-os`, `vael-path`, `vael-resilience`,
+    /// `vael-results`, `vael-slices`, `vael-ssh`, `vael-strings`,
     /// `vael-template`, `vael-test`, and `vael-uuid` features the registry
     /// contains the canonical modules `vael:ansi`, `vael:archive`,
-    /// `vael:assert`, `vael:chars`, `vael:console`, `vael:crypto`, `vael:exec`,
-    /// `vael:fetch`, `vael:fmt`, `vael:fmt/bytes`, `vael:fmt/duration`,
-    /// `vael:fmt/inspect`, `vael:fmt/printf`, `vael:fmt/strip-ansi-code`,
-    /// `vael:fs`, `vael:fs/acl`, `vael:os`, `vael:os/dirs`, `vael:path`,
-    /// `vael:slices`, `vael:ssh`, `vael:strings`, `vael:template`, `vael:test`,
-    /// `vael:uuid`, `vael:uuid/v4`, and `vael:uuid/v7`. `Vael.getBuiltInModulesList()` returns
+    /// `vael:assert`, `vael:chars`, `vael:concurrency`, `vael:console`,
+    /// `vael:crypto`, `vael:error`, `vael:exec`, `vael:fetch`, `vael:fmt`,
+    /// `vael:fmt/bytes`, `vael:fmt/duration`, `vael:fmt/inspect`,
+    /// `vael:fmt/printf`, `vael:fmt/strip-ansi-code`, `vael:fs`, `vael:fs/acl`,
+    /// `vael:os`, `vael:os/dirs`, `vael:path`, `vael:resilience`,
+    /// `vael:resilience/http`, `vael:results`, `vael:slices`, `vael:ssh`,
+    /// `vael:strings`, `vael:template`, `vael:test`, `vael:uuid`,
+    /// `vael:uuid/v4`, and `vael:uuid/v7`. `Vael.getBuiltInModulesList()` returns
     /// one frozen array of canonical specifiers, and
     /// `Vael.getBuiltInModule(specifier)` returns the cached registry object
     /// (frozen for every module except `vael:console`, which is the live mutable
@@ -1153,6 +1158,8 @@ impl Runtime {
             runtime.set_max_stack_size(bytes);
         }
         let rejections = Rc::new(RefCell::new(RejectionState::default()));
+        #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+        let timers = Rc::new(RefCell::new(crate::timers::TimerQueue::new()));
         let tracker_rejections = Rc::clone(&rejections);
         runtime.set_host_promise_rejection_tracker(Some(Box::new(
             move |ctx: Ctx<'_>, promise: Value<'_>, reason: Value<'_>, handled: bool| {
@@ -1226,6 +1233,8 @@ impl Runtime {
                     virtual_fs.as_ref(),
                     #[cfg(feature = "vael-test")]
                     &rejections,
+                    #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+                    &timers,
                 )?;
                 #[cfg(feature = "node-compat")]
                 if node_compat {
@@ -1247,6 +1256,8 @@ impl Runtime {
             context,
             _runtime: runtime,
             rejections,
+            #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+            timers,
             exit_state,
             #[cfg(feature = "remote")]
             remote,
@@ -1525,6 +1536,9 @@ impl Runtime {
                 &promise,
                 "top-level await could not settle; host asynchronous work is not implemented in vaeljs-lite yet",
                 true,
+                &self.exit_state,
+                #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+                &self.timers,
                 #[cfg(feature = "remote")]
                 redactions,
             )?;
@@ -1541,12 +1555,14 @@ impl Runtime {
             Ok(())
         });
         if self.exit_state.borrow().exited {
+            self.clear_timer_roots();
             self.clear_rejection_roots();
             return Ok(());
         }
         match result {
             Ok(()) => self.report_unhandled_rejections(display_name),
             Err(error) => {
+                self.clear_timer_roots();
                 self.clear_rejection_roots();
                 Err(error)
             }
@@ -1594,6 +1610,9 @@ impl Runtime {
                     &promise,
                     "test runner did not settle; a test returned a Promise that never resolved",
                     false,
+                    &self.exit_state,
+                    #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+                    &self.timers,
                     #[cfg(feature = "remote")]
                     redactions,
                 )
@@ -1611,6 +1630,7 @@ impl Runtime {
                 }
                 read_test_report(&ctx, report_value)
             });
+            self.clear_timer_roots();
             self.clear_rejection_roots();
             result
         }
@@ -1620,6 +1640,12 @@ impl Runtime {
     fn clear_rejection_roots(&self) {
         self.context
             .with(|_ctx| self.rejections.borrow_mut().clear());
+    }
+
+    /// Releases every retained timer callback root while the context is alive.
+    fn clear_timer_roots(&self) {
+        #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+        self.context.with(|_ctx| self.timers.borrow_mut().clear());
     }
 
     /// Turns rejections still unhandled after the drain into one error.
@@ -1665,10 +1691,12 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        // The tracker closure holds another `Rc` to this state, so clearing it
-        // here is what releases rooted promises and reasons while the context
+        // The tracker and timer closures hold other `Rc`s to these states, so
+        // clearing them here releases all `Persistent` roots while the context
         // is still alive. Dropping them later with the runtime would call into
         // a freed context.
+        #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+        self.timers.borrow_mut().clear();
         self.rejections.borrow_mut().clear();
     }
 }
@@ -1965,30 +1993,41 @@ fn step_job(
     }
 }
 
-/// Drives `promise` to settlement, optionally draining trailing queued jobs.
+/// Drives `promise` to settlement, optionally draining trailing queued jobs
+/// and native timers.
 ///
 /// QuickJS's `Promise::finish` stops as soon as the entry promise settles. For
 /// module entries (`drain_trailing == true`), a `.then` callback, dynamic import,
-/// or module side effect queued just before settlement would then be dropped,
-/// so the loop continues until the queue is empty. For `run_tests`
+/// timer, or module side effect queued just before settlement would then be
+/// dropped, so the loop continues until both the microtask queue and the
+/// native timer queue (when enabled) are empty. For `run_tests`
 /// (`drain_trailing == false`), the test runner has its own bounded settle
 /// window (`TEST_SETTLE_ROUNDS`), so driving stops once the runner promise
 /// resolves with its `TestReport`.
 ///
-/// The same budget bounds both phases so a nonconverging queue fails closed.
+/// The same budget bounds both phases so a nonconverging queue or timer loop
+/// fails closed.
+#[allow(clippy::too_many_arguments)]
 fn drive_promise<'js, T: rquickjs::FromJs<'js>>(
     ctx: &Ctx<'js>,
     module: &str,
     promise: &rquickjs::Promise<'js>,
     unsettled_message: &str,
     drain_trailing: bool,
+    exit_state: &Rc<RefCell<ProcessExitState>>,
+    #[cfg(all(feature = "timers", not(target_arch = "wasm32")))] timers: &Rc<
+        RefCell<crate::timers::TimerQueue>,
+    >,
     #[cfg(feature = "remote")] redactions: Option<&Redactions>,
 ) -> Result<T, Error> {
     let mut jobs = 0usize;
-    let output;
+    let mut settled_output: Option<T> = None;
+
     loop {
-        if let Some(result) = promise.result::<T>() {
-            output = result.map_err(|error| Error::Module {
+        if settled_output.is_none()
+            && let Some(result) = promise.result::<T>()
+        {
+            let output = result.map_err(|error| Error::Module {
                 module: module.to_owned(),
                 message: caught_message(
                     ctx,
@@ -1997,25 +2036,23 @@ fn drive_promise<'js, T: rquickjs::FromJs<'js>>(
                     redactions,
                 ),
             })?;
-            break;
+            if !drain_trailing {
+                return Ok(output);
+            }
+            settled_output = Some(output);
         }
-        if !is_job_pending(ctx) {
+
+        if exit_state.borrow().exited {
+            if let Some(output) = settled_output {
+                return Ok(output);
+            }
             return Err(Error::Module {
                 module: module.to_owned(),
-                message: unsettled_message.to_owned(),
+                message: "process exited".to_string(),
             });
         }
-        step_job(
-            ctx,
-            module,
-            &mut jobs,
-            #[cfg(feature = "remote")]
-            redactions,
-        )?;
-    }
 
-    if drain_trailing {
-        while is_job_pending(ctx) {
+        if is_job_pending(ctx) {
             step_job(
                 ctx,
                 module,
@@ -2023,9 +2060,65 @@ fn drive_promise<'js, T: rquickjs::FromJs<'js>>(
                 #[cfg(feature = "remote")]
                 redactions,
             )?;
+            continue;
         }
+
+        #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+        {
+            let next_deadline = timers.borrow_mut().next_deadline();
+            if let Some(deadline) = next_deadline {
+                let now = std::time::Instant::now();
+                if deadline > now {
+                    std::thread::sleep(deadline.saturating_duration_since(now));
+                }
+                let next_callback = timers.borrow_mut().pop_next_due(std::time::Instant::now());
+                if let Some(callback) = next_callback {
+                    if jobs >= JOB_BUDGET {
+                        return Err(Error::NonConvergingJobs {
+                            module: module.to_owned(),
+                            jobs,
+                        });
+                    }
+                    jobs += 1;
+                    let func = callback.restore(ctx).map_err(|error| Error::Module {
+                        module: module.to_owned(),
+                        message: caught_message(
+                            ctx,
+                            error,
+                            #[cfg(feature = "remote")]
+                            redactions,
+                        ),
+                    })?;
+                    let call_result = func.call::<_, Value<'js>>(());
+                    if let Err(error) = call_result
+                        && !exit_state.borrow().exited
+                    {
+                        return Err(Error::Module {
+                            module: module.to_owned(),
+                            message: format!(
+                                "uncaught exception in timer callback: {}",
+                                caught_message(
+                                    ctx,
+                                    error,
+                                    #[cfg(feature = "remote")]
+                                    redactions,
+                                )
+                            ),
+                        });
+                    }
+                }
+                continue;
+            }
+        }
+
+        if let Some(output) = settled_output {
+            return Ok(output);
+        }
+        return Err(Error::Module {
+            module: module.to_owned(),
+            message: unsettled_message.to_owned(),
+        });
     }
-    Ok(output)
 }
 
 /// Formats a QuickJS error, retrieving and clearing any pending exception.

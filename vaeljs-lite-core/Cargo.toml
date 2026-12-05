@@ -15,19 +15,23 @@ categories = ["compilers", "web-programming"]
 
 [features]
 # A default Lite build keeps the shared `vael:ansi`, `vael:assert`, `vael:chars`,
-# `vael:console`, `vael:crypto`, `vael:exec`, `vael:fetch`, `vael:fmt`
-# (`vael:fmt`, `vael:fmt/bytes`, `vael:fmt/duration`, `vael:fmt/inspect`,
-# `vael:fmt/printf`, `vael:fmt/strip-ansi-code`), `vael:fs`, `vael:os`,
-# `vael:path`, `vael:slices`, `vael:ssh`, `vael:strings`, `vael:template`,
-# `vael:test`, and `vael:uuid` (`vael:uuid`, `vael:uuid/v4`, `vael:uuid/v7`)
-# modules plus erasable TypeScript stripping (`typescript`). A consumer that
-# wants the smallest QuickJS runtime can disable default features; the CLI
-# below selects the features explicitly so a change to these defaults cannot
-# silently change what the command advertises. Cargo features are additive and
-# unify across the dependency graph: a feature is present whenever any
-# dependent enables it. Selection is compile-time surface selection, not a
-# sandbox.
-default = ["vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-console", "vael-crypto", "vael-exec", "vael-fetch", "vael-fmt", "vael-fs", "vael-os", "vael-path", "vael-slices", "vael-ssh", "vael-strings", "vael-template", "vael-test", "vael-uuid", "node-compat", "typescript", "remote", "npm"]
+# `vael:concurrency`, `vael:console`, `vael:crypto`, `vael:error`, `vael:exec`,
+# `vael:fetch`, `vael:fmt` (`vael:fmt`, `vael:fmt/bytes`, `vael:fmt/duration`,
+# `vael:fmt/inspect`, `vael:fmt/printf`, `vael:fmt/strip-ansi-code`), `vael:fs`,
+# `vael:os`, `vael:path`, `vael:resilience` (`vael:resilience`,
+# `vael:resilience/http`), `vael:results`, `vael:slices`, `vael:ssh`,
+# `vael:strings`, `vael:template`, `vael:test`, and `vael:uuid` (`vael:uuid`,
+# `vael:uuid/v4`, `vael:uuid/v7`) modules plus native zero-Tokio `timers` and
+# erasable TypeScript stripping (`typescript`). A consumer that wants the
+# smallest QuickJS runtime can disable default features; the CLI below selects
+# the features explicitly so a change to these defaults cannot silently change
+# what the command advertises. Cargo features are additive and unify across the
+# dependency graph: a feature is present whenever any dependent enables it.
+# Selection is compile-time surface selection, not a sandbox.
+default = ["timers", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-console", "vael-crypto", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-fs", "vael-os", "vael-path", "vael-resilience", "vael-results", "vael-slices", "vael-ssh", "vael-strings", "vael-template", "vael-test", "vael-uuid", "node-compat", "typescript", "remote", "npm"]
+# Zero-Tokio native `TimerQueue` backing `vael:concurrency` (`sleep`, `timeout`)
+# and `vael:resilience` on non-`wasm32` targets.
+timers = []
 # The shared `ansi` (`vael:ansi`) terminal ANSI escape codes, styling, and color
 # detection module. Enables `vaeljs-builtins/ansi`.
 vael-ansi = ["dep:vaeljs-builtins", "vaeljs-builtins/ansi"]
@@ -42,6 +46,10 @@ vael-assert = ["dep:vaeljs-builtins", "vaeljs-builtins/assert"]
 # declaration, and introspection list entry. This enables the optional
 # `vaeljs-builtins` dependency and its `chars` module.
 vael-chars = ["dep:vaeljs-builtins", "vaeljs-builtins/chars"]
+# The shared `concurrency` (`vael:concurrency`) structured concurrency,
+# cancellation, and optional host timer module. Enables `vaeljs-builtins/concurrency`,
+# `vael-error`, and `vael-results`.
+vael-concurrency = ["dep:vaeljs-builtins", "vaeljs-builtins/concurrency", "vael-error", "vael-results"]
 # The shared `console` (`vael:console`) formatted global console (`log`, `debug`,
 # `info`, `warn`, `error`) and ESM wrapper. Enables `vaeljs-builtins/console`.
 vael-console = ["dep:vaeljs-builtins", "vaeljs-builtins/console"]
@@ -50,6 +58,9 @@ vael-console = ["dep:vaeljs-builtins", "vaeljs-builtins/console"]
 # enables `vaeljs-std/crypto`; `--no-default-features` keeps it and all
 # RustCrypto crates out.
 vael-crypto = ["dep:vaeljs-std", "vaeljs-std/crypto"]
+# The shared `error` (`vael:error`) tagged error hierarchy, `Panic`, and
+# formatting utilities. Enables `vaeljs-builtins/error`.
+vael-error = ["dep:vaeljs-builtins", "vaeljs-builtins/error"]
 # The shared `exec` (`vael:exec`) synchronous process execution, PATH lookup,
 # and advisory file locking module backed by `vaeljs-std/exec` (zero Tokio/hyper).
 # `--no-default-features` keeps it out.
@@ -74,6 +85,14 @@ vael-os = ["dep:vaeljs-builtins", "vaeljs-builtins/os", "dep:vaeljs-std", "vaelj
 # The shared `path` (`vael:path`) lexical path implementation, host cwd helper,
 # and ESM wrapper. Enables `vaeljs-builtins/path`.
 vael-path = ["dep:vaeljs-builtins", "vaeljs-builtins/path"]
+# The shared `resilience` (`vael:resilience`, `vael:resilience/http`) circuit
+# breaker, bulkhead, rate limiter, retry, fallback, hedge, and HTTP policy
+# helpers. Enables `vaeljs-builtins/resilience`, `vael-error`, `vael-results`,
+# and `vael-concurrency`.
+vael-resilience = ["dep:vaeljs-builtins", "vaeljs-builtins/resilience", "vael-error", "vael-results", "vael-concurrency"]
+# The shared `results` (`vael:results`) `Result`/`Ok`/`Fail`/`gen`/`tryCatch`
+# module. Enables `vaeljs-builtins/results` and `vael-error`.
+vael-results = ["dep:vaeljs-builtins", "vaeljs-builtins/results", "vael-error"]
 # The shared `slices` (`vael:slices`) live Array/TypedArray/CharSlice views and
 # ESM wrapper. Requires `vael-chars` because `CharSlice` captures `chars.toUpper`
 # and `chars.toLower`.

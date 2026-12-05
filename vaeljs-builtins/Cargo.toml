@@ -29,9 +29,9 @@ assert = []
 chars = ["dep:unicode-general-category"]
 # The shared `vael:concurrency` ECMAScript installer, ESM wrapper, and
 # descriptor. Zero engine dependencies and zero I/O; depends on `error` for
-# `CancelledError` and `TimeoutError`, with optional host timer hooks
-# (`createTimer`, `cancelTimer`) and optional `vael:results` for `Task.result()`.
-concurrency = ["error"]
+# `CancelledError` and `TimeoutError` and `results` for `Task.result()` and
+# `allSettled()`, with optional host timer hooks (`createTimer`, `cancelTimer`).
+concurrency = ["error", "results"]
 # The shared `vael:console` ECMAScript installer, ESM wrapper, and descriptor.
 # Zero engine dependencies and zero I/O; each engine supplies a print hook.
 console = []

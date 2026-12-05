@@ -39,8 +39,10 @@
 //!   `Workspace::load` + `ImportResolver::from_workspace`), and pass it to
 //!   `Runtime::with_import_resolver`; [`Runtime::new`] performs zero implicit
 //!   manifest discovery.
-//! * Top-level `await` works when it settles from the QuickJS job queue, for
-//!   example `await Promise.resolve(value)`.
+//! * Top-level `await` works when it settles from the QuickJS job queue or
+//!   (when `timers` is enabled on native targets) from the zero-Tokio native
+//!   [`TimerQueue`](timers::TimerQueue), for example `await Promise.resolve(value)`
+//!   or `await sleep(10)`.
 //! * After the entry settles, queued jobs are drained, so a trailing `.then` or
 //!   an unawaited dynamic import still runs. The drain is bounded and fails
 //!   closed on a nonconverging chain. A queued job that throws is an error.
@@ -53,17 +55,20 @@
 //!   stdout/stderr (when `vael-console` is enabled; minimal `log`/`error` when
 //!   opted out).
 //! * A minimal `Vael` global reports `engine` `"vael-lite"`. With the default
-//!   `vael-ansi`, `vael-archive`, `vael-assert`, `vael-chars`, `vael-console`,
-//!   `vael-crypto`, `vael-exec`, `vael-fetch`, `vael-fmt`, `vael-fs`,
-//!   `vael-os`, `vael-path`, `vael-slices`, `vael-ssh`, `vael-strings`,
-//!   `vael-template`, `vael-test`, and `vael-uuid` features the registry
-//!   contains the canonical shared modules `vael:ansi`, `vael:archive`,
-//!   `vael:assert`, `vael:chars`, `vael:console`, `vael:crypto`, `vael:exec`,
-//!   `vael:fetch`, `vael:fmt`, `vael:fmt/bytes`, `vael:fmt/duration`,
-//!   `vael:fmt/inspect`, `vael:fmt/printf`, `vael:fmt/strip-ansi-code`,
-//!   `vael:fs`, `vael:fs/acl`, `vael:os`, `vael:os/dirs`, `vael:path`,
-//!   `vael:slices`, `vael:ssh`, `vael:strings`, `vael:template`, `vael:test`,
-//!   `vael:uuid`, `vael:uuid/v4`, and `vael:uuid/v7`.
+//!   `vael-ansi`, `vael-archive`, `vael-assert`, `vael-chars`,
+//!   `vael-concurrency`, `vael-console`, `vael-crypto`, `vael-error`,
+//!   `vael-exec`, `vael-fetch`, `vael-fmt`, `vael-fs`, `vael-os`, `vael-path`,
+//!   `vael-resilience`, `vael-results`, `vael-slices`, `vael-ssh`,
+//!   `vael-strings`, `vael-template`, `vael-test`, and `vael-uuid` features
+//!   the registry contains the canonical shared modules `vael:ansi`,
+//!   `vael:archive`, `vael:assert`, `vael:chars`, `vael:concurrency`,
+//!   `vael:console`, `vael:crypto`, `vael:error`, `vael:exec`, `vael:fetch`,
+//!   `vael:fmt`, `vael:fmt/bytes`, `vael:fmt/duration`, `vael:fmt/inspect`,
+//!   `vael:fmt/printf`, `vael:fmt/strip-ansi-code`, `vael:fs`, `vael:fs/acl`,
+//!   `vael:os`, `vael:os/dirs`, `vael:path`, `vael:resilience`,
+//!   `vael:resilience/http`, `vael:results`, `vael:slices`, `vael:ssh`,
+//!   `vael:strings`, `vael:template`, `vael:test`, `vael:uuid`, `vael:uuid/v4`,
+//!   and `vael:uuid/v7`.
 //!   `Vael.getBuiltInModulesList()` returns one frozen array of canonical
 //!   specifiers, and `Vael.getBuiltInModule(specifier)` returns the cached
 //!   registry object (frozen for every module except `vael:console`, which is
@@ -74,9 +79,10 @@
 //!   `TypeError`. With `default-features = false` the registry and list are
 //!   empty and no module source is compiled in. The implementations come from
 //!   `vaeljs-builtins` (`chars`, `os`, `strings`, and `uuid` bound as native
-//!   QuickJS modules; `ansi`, `assert`, `console`, `fmt`, `path`, `slices`,
-//!   and `test` evaluated from the shared ECMAScript factories with native
-//!   QuickJS host hooks), `vaeljs-std (crypto)`
+//!   QuickJS modules; `ansi`, `assert`, `concurrency`, `console`, `error`,
+//!   `fmt`, `path`, `resilience`, `resilience/http`, `results`, `slices`, and
+//!   `test` evaluated from the shared ECMAScript factories with native QuickJS
+//!   host hooks), `vaeljs-std (crypto)`
 //!   (`crypto` synchronous exports bound as a native QuickJS module),
 //!   `vaeljs-std (fs)` (`fs` bound as a native QuickJS module), and
 //!   `vaeljs-std (ssh)` (`ssh` bound as a native QuickJS module).
@@ -90,20 +96,25 @@
 //!   and `.mts` syntax is supported (and only when the `typescript` feature is
 //!   enabled). Transforms (`enum`, `namespace`, parameter properties), `.tsx`,
 //!   `.jsx`, `.cts`, and declaration files are rejected.
-//! * **No host timers or external asynchrony.** There are no timers and no event
-//!   loop beyond QuickJS's own job queue. A top-level `await` that depends on
-//!   an external event fails with an error instead of hanging, and
-//!   `test(..., { timeout })` is rejected explicitly.
+//! * **Bounded zero-Tokio timers only (no external async I/O event loop).**
+//!   With `timers` enabled on native targets, `vael:concurrency` (`sleep`,
+//!   `timeout`) and `vael:resilience` delayed policies run on a bounded
+//!   zero-Tokio `TimerQueue`. There is no async socket/file I/O event loop,
+//!   `test(..., { timeout })` is rejected explicitly, and a top-level `await`
+//!   that depends on an unresolved external event fails with an error instead
+//!   of hanging. On `wasm32` or without `timers`, `hasTimers` is `false` and
+//!   timer-backed calls fail explicitly with `VAEL_CONCURRENCY_NO_TIMER`.
 //! * **Most V8-only async/platform `vael:` modules are absent.** With their
 //!   features enabled this crate implements the shared `vael:ansi`,
-//!   `vael:archive`, `vael:assert`, `vael:chars`, `vael:console`, `vael:crypto`
-//!   (18 synchronous exports only), `vael:exec` (synchronous exports only),
-//!   `vael:fetch` (synchronous exports only), `vael:fmt`, `vael:fmt/bytes`,
-//!   `vael:fmt/duration`, `vael:fmt/inspect`, `vael:fmt/printf`,
-//!   `vael:fmt/strip-ansi-code`, `vael:fs`, `vael:fs/acl`, `vael:os`,
-//!   `vael:os/dirs`, `vael:path`, `vael:slices`, `vael:ssh`, `vael:strings`,
-//!   `vael:template`, `vael:test`, `vael:uuid`, `vael:uuid/v4`, and
-//!   `vael:uuid/v7` modules only.
+//!   `vael:archive`, `vael:assert`, `vael:chars`, `vael:concurrency`,
+//!   `vael:console`, `vael:crypto` (18 synchronous exports only), `vael:error`,
+//!   `vael:exec` (synchronous exports only), `vael:fetch` (synchronous exports
+//!   only), `vael:fmt`, `vael:fmt/bytes`, `vael:fmt/duration`,
+//!   `vael:fmt/inspect`, `vael:fmt/printf`, `vael:fmt/strip-ansi-code`,
+//!   `vael:fs`, `vael:fs/acl`, `vael:os`, `vael:os/dirs`, `vael:path`,
+//!   `vael:resilience`, `vael:resilience/http`, `vael:results`, `vael:slices`,
+//!   `vael:ssh`, `vael:strings`, `vael:template`, `vael:test`, `vael:uuid`,
+//!   `vael:uuid/v4`, and `vael:uuid/v7` modules only.
 //!   Other V8 modules (`vael:age`, `vael:cron`, `vael:stdio`, and `*Async`
 //!   crypto helpers) are not importable here, and the `Vael` list does not
 //!   claim them.
@@ -149,7 +160,12 @@ mod node_compat;
 mod npm_loader;
 #[cfg(feature = "vael-os")]
 mod os;
-#[cfg(any(feature = "vael-assert", feature = "vael-test"))]
+#[cfg(any(
+    feature = "vael-assert",
+    feature = "vael-test",
+    feature = "vael-results",
+    feature = "vael-concurrency"
+))]
 mod promise;
 #[cfg(feature = "remote")]
 mod remote_loader;
@@ -159,6 +175,8 @@ mod ssh;
 mod strings;
 #[cfg(feature = "vael-template")]
 mod template;
+#[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+mod timers;
 #[cfg(feature = "vael-uuid")]
 mod uuid;
 mod vael;
