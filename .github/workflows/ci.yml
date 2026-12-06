@@ -308,6 +308,12 @@ jobs:
       - name: Test vaeljs-lite-core (--no-default-features)
         run: cargo test --locked -p vaeljs-lite-core --no-default-features
 
+      - name: Test vaeljs-lite-core (--no-default-features --features node-compat)
+        run: cargo test --locked -p vaeljs-lite-core --no-default-features --features node-compat
+
+      - name: Test vaeljs-lite-core (manifest feature)
+        run: cargo test --locked -p vaeljs-lite-core --features manifest --test manifest --test embedder_host --test remote_npm
+
       - name: Verify vaeljs-lite-core solo-feature compilation and clippy
         run: |
           set -euo pipefail

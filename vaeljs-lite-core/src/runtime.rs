@@ -505,9 +505,17 @@ pub enum Error {
         jobs: usize,
     },
 
-    /// [`Runtime::run_file`], [`Runtime::run_url`], or [`Runtime::run_source`]
-    /// was called after an entry module had already started.
-    #[error("the runtime has already run an entry module; create a new runtime")]
+    /// The runtime was already consumed by a single-shot run or `process.exit()`,
+    /// or a single-shot run was attempted after starting a multi-turn session.
+    ///
+    /// Single-shot execution ([`Runtime::run_file`], [`Runtime::run_url`],
+    /// [`Runtime::run_source`], and their `*_async` counterparts) runs at most
+    /// one entry module. Multi-turn sessions ([`Runtime::load_file`],
+    /// [`Runtime::load_source`], [`Runtime::call_function`],
+    /// [`Runtime::call_export`], and their `*_async` counterparts) remain
+    /// reusable until `process.exit()` runs, but cannot transition back to
+    /// single-shot `run_*`. Create a new runtime instead.
+    #[error("this Runtime has already been consumed or exited; create a new Runtime")]
     RuntimeConsumed,
 
     /// A remote entry module was requested from a runtime without remote
@@ -632,13 +640,6 @@ fn install_test_gc(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     ctx.globals().set("__vaeljsLiteGc", collect)
 }
 
-/// An embeddable QuickJS runtime that executes one ECMAScript module entry.
-///
-/// Module identity is the entry file's canonical absolute path. Relative imports
-/// resolve from the importing module, not from the process working directory.
-/// One runtime evaluates one entry; create another for later work. The loader is
-/// installed on a private QuickJS runtime, so multiple [`Runtime`] values do not
-/// share modules or globals.
 /// Shared state recording whether JS code called `node:process` `exit(code)` or
 /// assigned `process.exitCode`.
 #[derive(Debug, Default)]
@@ -713,9 +714,13 @@ impl RuntimeOptions {
         }
     }
 
-    /// Redirects stdout writes from `console`, `vael:test`, and `vael:fmt` to `writer`.
+    /// Redirects stdout writes from `console`, `vael:test`, `vael:fmt`, and
+    /// `node:process` to `writer`.
     ///
-    /// By default stdout writes go to the process standard output.
+    /// By default stdout writes go to the process standard output. When a
+    /// custom sink is configured, `node:process` (`process.stdout.isTTY`) and
+    /// `node:tty` (`isatty(1)`) report `false` unless overridden via
+    /// [`RuntimeOptions::with_force_tty`].
     pub fn with_stdout<W: io::Write + Send + 'static>(
         mut self,
         writer: std::sync::Arc<std::sync::Mutex<W>>,
@@ -724,10 +729,13 @@ impl RuntimeOptions {
         self
     }
 
-    /// Redirects stderr writes from `console`, `vael:test`, and fallback console
-    /// error output to `writer`.
+    /// Redirects stderr writes from `console`, `vael:test`, fallback console
+    /// error output, and `node:process` to `writer`.
     ///
-    /// By default stderr writes go to the process standard error.
+    /// By default stderr writes go to the process standard error. When a
+    /// custom sink is configured, `node:process` (`process.stderr.isTTY`) and
+    /// `node:tty` (`isatty(2)`) report `false` unless overridden via
+    /// [`RuntimeOptions::with_force_tty`].
     pub fn with_stderr<W: io::Write + Send + 'static>(
         mut self,
         writer: std::sync::Arc<std::sync::Mutex<W>>,
@@ -918,6 +926,16 @@ enum LifecycleState {
 
 static NEXT_RUNTIME_ID: AtomicUsize = AtomicUsize::new(1);
 
+/// An embeddable QuickJS runtime supporting single-shot ECMAScript/TypeScript
+/// entry execution and multi-turn module sessions.
+///
+/// Module identity is the entry file's canonical absolute path. Relative imports
+/// resolve from the importing module, not from the process working directory.
+/// Single-shot runs (`run_*`) evaluate one entry and consume the runtime;
+/// multi-turn sessions (`load_*`, `call_export`, `call_function`) keep the
+/// context alive across turns until dropped or `process.exit()` runs. The
+/// loader is installed on a private QuickJS runtime, so multiple [`Runtime`]
+/// values do not share modules or globals.
 pub struct Runtime {
     context: Option<Context>,
     _runtime: Option<rquickjs::Runtime>,
@@ -1581,6 +1599,16 @@ impl Runtime {
             return Err(Error::MemoryLimitExceeded);
         }
         if self.lifecycle == LifecycleState::SingleShotConsumed || self.exit_state.borrow().exited {
+            return Err(Error::RuntimeConsumed);
+        }
+        Ok(())
+    }
+
+    fn check_ready_for_tests(&self) -> Result<(), Error> {
+        if self.oom_hit {
+            return Err(Error::MemoryLimitExceeded);
+        }
+        if self.exit_state.borrow().exited {
             return Err(Error::RuntimeConsumed);
         }
         Ok(())
@@ -2250,7 +2278,15 @@ impl Runtime {
                 true,
             )
             .map(|_| ());
-        self.finish_evaluation(display_name, drive_res)?;
+        self.finish_evaluation(display_name.clone(), drive_res)?;
+        if self.exit_state.borrow().exited {
+            self.clear_timer_roots();
+            self.clear_rejection_roots();
+            return Err(Error::Module {
+                module: display_name,
+                message: "process exited".to_string(),
+            });
+        }
         let module_id = self.next_module_id;
         self.next_module_id += 1;
         self.loaded_namespaces.insert(module_id, ns_root);
@@ -2289,7 +2325,15 @@ impl Runtime {
             )
             .await
             .map(|_| ());
-        self.finish_evaluation(display_name, drive_res)?;
+        self.finish_evaluation(display_name.clone(), drive_res)?;
+        if self.exit_state.borrow().exited {
+            self.clear_timer_roots();
+            self.clear_rejection_roots();
+            return Err(Error::Module {
+                module: display_name,
+                message: "process exited".to_string(),
+            });
+        }
         let module_id = self.next_module_id;
         self.next_module_id += 1;
         self.loaded_namespaces.insert(module_id, ns_root);
@@ -2543,6 +2587,7 @@ impl Runtime {
     /// returns [`Error::BlockingInAsyncContext`]; use
     /// [`Runtime::run_tests_async`] there.
     pub fn run_tests(&mut self) -> Result<TestReport, Error> {
+        self.check_ready_for_tests()?;
         self.check_not_in_tokio()?;
         #[cfg(not(feature = "vael-test"))]
         {
@@ -2573,6 +2618,7 @@ impl Runtime {
 
     /// Asynchronous counterpart of [`Runtime::run_tests`].
     pub async fn run_tests_async(&mut self) -> Result<TestReport, Error> {
+        self.check_ready_for_tests()?;
         #[cfg(not(feature = "vael-test"))]
         {
             Err(Error::TestRunner(

@@ -19,7 +19,19 @@ fn escape_js_str(path: &Path) -> String {
 
 #[test]
 fn all_30_lite_modules_import_and_rejects_v8_only_tier2_and_globals() {
-    run(r#"
+    let timers_supported = if cfg!(feature = "timers") {
+        r#"    "node:timers",
+    "node:timers/promises","#
+    } else {
+        ""
+    };
+    let timers_rejected = if cfg!(feature = "timers") {
+        ""
+    } else {
+        r#"    "node:timers",
+    "node:timers/promises","#
+    };
+    let script = r#"
 import dcDefault, {
     Channel,
     TracingChannel,
@@ -115,8 +127,8 @@ for (const key of [
     strictEqual(globalThis[key], undefined, `globalThis.${key} must be undefined`);
 }
 
-// Dynamic import of all 30 Lite-supported node:* modules
-const all30 = [
+// Dynamic import of all Lite-supported node:* modules (30 with `timers`, 28 without)
+const supported = [
     "node:assert",
     "node:assert/strict",
     "node:buffer",
@@ -140,22 +152,21 @@ const all30 = [
     "node:stream/promises",
     "node:stream/web",
     "node:string_decoder",
-    "node:timers",
-    "node:timers/promises",
+__TIMERS_SUPPORTED__
     "node:tty",
     "node:url",
     "node:util",
     "node:util/types",
     "node:zlib",
 ];
-for (const spec of all30) {
+for (const spec of supported) {
     const ns = await import(spec);
     if (!ns || ns.default === undefined) {
         throw new Error(`dynamic import(${spec}) missing default export`);
     }
 }
 
-// V8-only Tier 2 modules must be rejected on Lite
+// V8-only Tier 2 modules (and feature-disabled timers) must be rejected on Lite
 for (const v8Only of [
     "node:net",
     "node:tls",
@@ -166,6 +177,7 @@ for (const v8Only of [
     "node:readline",
     "node:readline/promises",
     "node:async_hooks",
+__TIMERS_REJECTED__
 ]) {
     let loaded = false;
     try {
@@ -176,8 +188,10 @@ for (const v8Only of [
     }
     strictEqual(loaded, false, `${v8Only} must be rejected on Lite`);
 }
-"#)
-    .expect("all 30 Lite modules and V8-only rejections");
+"#
+    .replace("__TIMERS_SUPPORTED__", timers_supported)
+    .replace("__TIMERS_REJECTED__", timers_rejected);
+    run(&script).expect("all Lite modules and V8-only rejections");
 }
 
 #[test]
@@ -306,6 +320,18 @@ fn node_module_exports_and_find_package_json() {
     let expected_pkg = escape_js_str(&pkg_json);
     let entry_str = escape_js_str(&entry_file);
 
+    let expected_builtin_count = if cfg!(feature = "timers") { 30 } else { 28 };
+    let expected_builtins = if cfg!(feature = "timers") {
+        r#"["fs", "fs/promises", "path", "console", "diagnostics_channel", "perf_hooks", "timers", "timers/promises", "tty", "module"]"#
+    } else {
+        r#"["fs", "fs/promises", "path", "console", "diagnostics_channel", "perf_hooks", "tty", "module"]"#
+    };
+    let rejected_timers = if cfg!(feature = "timers") {
+        ""
+    } else {
+        r#", "timers", "timers/promises""#
+    };
+
     let script = format!(
         r#"
 import {{ strictEqual, ok, throws }} from "node:assert";
@@ -317,11 +343,11 @@ import {{
     syncBuiltinESMExports,
 }} from "node:module";
 
-strictEqual(builtinModules.length, 30);
-for (const expected of ["fs", "fs/promises", "path", "console", "diagnostics_channel", "perf_hooks", "timers", "timers/promises", "tty", "module"]) {{
+strictEqual(builtinModules.length, {expected_builtin_count});
+for (const expected of {expected_builtins}) {{
     ok(builtinModules.includes(expected), `missing ${{expected}}`);
 }}
-for (const v8Only of ["http", "https", "net", "tls", "dns", "readline", "async_hooks"]) {{
+for (const v8Only of ["http", "https", "net", "tls", "dns", "readline", "async_hooks"{rejected_timers}]) {{
     strictEqual(builtinModules.includes(v8Only), false, `Lite must not list ${{v8Only}}`);
 }}
 

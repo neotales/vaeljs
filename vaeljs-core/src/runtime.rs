@@ -1224,12 +1224,7 @@ impl Runtime {
     /// outside it. Asynchronous `crypto` calls work here, because this method
     /// drives the async-op driver.
     pub fn run_file(&mut self, path: impl AsRef<Path>) -> Result<(), Error> {
-        if self.oom_flag.load(Ordering::Acquire) {
-            return Err(Error::MemoryLimitExceeded);
-        }
-        if self.lifecycle != LifecycleState::Fresh {
-            return Err(Error::RuntimeConsumed);
-        }
+        self.check_ready_for_single_shot()?;
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(Error::BlockingInAsyncContext);
         }
@@ -1274,12 +1269,7 @@ impl Runtime {
     /// This method blocks; calling it from inside a Tokio runtime returns
     /// [`Error::BlockingInAsyncContext`]. Use [`Runtime::run_url_async`] there.
     pub fn run_url(&mut self, url: &str) -> Result<(), Error> {
-        if self.oom_flag.load(Ordering::Acquire) {
-            return Err(Error::MemoryLimitExceeded);
-        }
-        if self.lifecycle != LifecycleState::Fresh {
-            return Err(Error::RuntimeConsumed);
-        }
+        self.check_ready_for_single_shot()?;
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(Error::BlockingInAsyncContext);
         }
@@ -1321,9 +1311,7 @@ impl Runtime {
     /// starts, dropping the future leaves the runtime consumed and the module
     /// may already have run.
     pub async fn run_url_async(&mut self, url: &str) -> Result<(), Error> {
-        if self.oom_flag.load(Ordering::Acquire) {
-            return Err(Error::MemoryLimitExceeded);
-        }
+        self.check_ready_for_single_shot()?;
         let remote = self.remote.clone().ok_or(Error::RemoteDisabled)?;
         let loader = self.loader.clone().ok_or(Error::RemoteDisabled)?;
         let redactions = self.redactions.clone();
@@ -1370,9 +1358,7 @@ impl Runtime {
     /// a queued `crypto` job is aborted only when the [`Runtime`] is dropped,
     /// and a job already running on the blocking pool cannot be stopped.
     pub async fn run_file_async(&mut self, path: impl AsRef<Path>) -> Result<(), Error> {
-        if self.oom_flag.load(Ordering::Acquire) {
-            return Err(Error::MemoryLimitExceeded);
-        }
+        self.check_ready_for_single_shot()?;
         let redactions = self.redactions.clone();
         let js = self.js.as_mut().expect("the isolate is present until Drop");
         let res = run_entry(js, &mut self.lifecycle, path.as_ref())
@@ -1390,12 +1376,7 @@ impl Runtime {
     /// Calling inside a Tokio runtime returns [`Error::BlockingInAsyncContext`];
     /// use [`Runtime::run_source_async`] there.
     pub fn run_source(&mut self, name: &str, source: &str) -> Result<(), Error> {
-        if self.oom_flag.load(Ordering::Acquire) {
-            return Err(Error::MemoryLimitExceeded);
-        }
-        if self.lifecycle != LifecycleState::Fresh {
-            return Err(Error::RuntimeConsumed);
-        }
+        self.check_ready_for_single_shot()?;
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(Error::BlockingInAsyncContext);
         }
@@ -1418,15 +1399,23 @@ impl Runtime {
 
     /// Asynchronous counterpart of [`Runtime::run_source`].
     pub async fn run_source_async(&mut self, name: &str, source: &str) -> Result<(), Error> {
-        if self.oom_flag.load(Ordering::Acquire) {
-            return Err(Error::MemoryLimitExceeded);
-        }
+        self.check_ready_for_single_shot()?;
         let redactions = self.redactions.clone();
         let js = self.js.as_mut().expect("the isolate is present until Drop");
         let res = run_source_entry(js, &mut self.lifecycle, name, source)
             .await
             .map_err(|error| redact_error(error, redactions.as_ref()));
         handle_unit_run_result(js, &self.exit_state, &self.oom_flag, res)
+    }
+
+    fn check_ready_for_single_shot(&self) -> Result<(), Error> {
+        if self.oom_flag.load(Ordering::Acquire) {
+            return Err(Error::MemoryLimitExceeded);
+        }
+        if self.lifecycle != LifecycleState::Fresh || self.exit_state.borrow().exited {
+            return Err(Error::RuntimeConsumed);
+        }
+        Ok(())
     }
 
     fn check_ready_for_session(&self) -> Result<(), Error> {

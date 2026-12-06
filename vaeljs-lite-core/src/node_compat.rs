@@ -2160,8 +2160,17 @@ fn host_util_is_proxy(value: Value<'_>) -> bool {
     value.is_proxy()
 }
 
-fn host_tty_isatty(fd: i32) -> bool {
-    tty_isatty(fd)
+fn host_tty_isatty(
+    stdout: Option<&crate::runtime::StdoutSink>,
+    stderr: Option<&crate::runtime::StdoutSink>,
+    force_tty: Option<bool>,
+    fd: i32,
+) -> bool {
+    match fd {
+        1 => crate::runtime::is_stdout_tty(stdout, force_tty, false),
+        2 => crate::runtime::is_stderr_tty(stderr, force_tty),
+        _ => tty_isatty(fd),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3995,6 +4004,8 @@ pub(super) fn install<'js>(
         "processExecPath",
         Function::new(ctx.clone(), host_process_exec_path)?,
     )?;
+    let tty_stdout = stdout.clone();
+    let tty_stderr = stderr.clone();
     let out_sink = stdout;
     host.set(
         "processWriteStdout",
@@ -4292,7 +4303,12 @@ pub(super) fn install<'js>(
         "utilIsProxy",
         Function::new(ctx.clone(), host_util_is_proxy)?,
     )?;
-    host.set("ttyIsatty", Function::new(ctx.clone(), host_tty_isatty)?)?;
+    host.set(
+        "ttyIsatty",
+        Function::new(ctx.clone(), move |fd| {
+            host_tty_isatty(tty_stdout.as_ref(), tty_stderr.as_ref(), force_tty, fd)
+        })?,
+    )?;
 
     #[cfg(not(target_arch = "wasm32"))]
     {

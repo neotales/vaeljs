@@ -573,18 +573,29 @@ fn js_bigint_to_host<'js>(
             .clone()
             .restore(ctx)
             .map_err(|_| HostMarshalError::error("failed to restore BigInt bounds helper"))?;
-        checker
-            .call::<_, i32>((value.clone(),))
-            .map_err(|_| HostMarshalError::type_error("failed to inspect BigInt"))?
+        checker.call::<_, i32>((value.clone(),)).map_err(|_| {
+            if ctx.has_exception() {
+                let _ = ctx.catch();
+            }
+            HostMarshalError::type_error("failed to inspect BigInt")
+        })?
     } else {
         let checker: Function<'js> = ctx
             .eval(format!(
                 "(() => {{ const l = 10n ** {MAX_BIGINT_DECIMAL_DIGITS}n; const mn = -(1n << 63n); const mx = (1n << 63n) - 1n; return (v) => (v >= mn && v <= mx) ? 0 : (v > -l && v < l) ? 1 : -1; }})()"
             ))
-            .map_err(|_| HostMarshalError::type_error("failed to inspect BigInt"))?;
-        checker
-            .call::<_, i32>((value.clone(),))
-            .map_err(|_| HostMarshalError::type_error("failed to inspect BigInt"))?
+            .map_err(|_| {
+                if ctx.has_exception() {
+                    let _ = ctx.catch();
+                }
+                HostMarshalError::type_error("failed to inspect BigInt")
+            })?;
+        checker.call::<_, i32>((value.clone(),)).map_err(|_| {
+            if ctx.has_exception() {
+                let _ = ctx.catch();
+            }
+            HostMarshalError::type_error("failed to inspect BigInt")
+        })?
     };
 
     if class == 0 {
@@ -1033,8 +1044,12 @@ fn host_bigint_to_js<'js>(
             .get::<_, Function<'js>>("BigInt")
             .map_err(|_| HostMarshalError::error("BigInt constructor unavailable"))?,
     };
-    ctor.call::<_, Value<'js>>((bi.as_decimal(),))
-        .map_err(|_| HostMarshalError::range_error("failed to construct BigInt from decimal"))
+    ctor.call::<_, Value<'js>>((bi.as_decimal(),)).map_err(|_| {
+        if ctx.has_exception() {
+            let _ = ctx.catch();
+        }
+        HostMarshalError::range_error("failed to construct BigInt from decimal")
+    })
 }
 
 fn host_to_js_inner<'js>(

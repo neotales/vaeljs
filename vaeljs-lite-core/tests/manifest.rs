@@ -197,8 +197,9 @@ fn resolves_manifest_targets_rejects_remote_and_preserves_builtins() {
         .run_file(&os_entry)
         .expect("vael:os and VAEL:os succeed");
 
-    // `node:fs` must use the built-in (never `./fake-fs.js`), while unsupported
-    // `node:fs/promises` and disabled `node-compat` stay rejected.
+    // `node:fs` must use the built-in (never `./fake-fs.js`), `node:fs/promises`
+    // must succeed under `node-compat`, while V8-only `node:net` and disabled
+    // `node-compat` stay rejected.
     #[cfg(feature = "node-compat")]
     {
         let node_entry = write(
@@ -210,6 +211,16 @@ fn resolves_manifest_targets_rejects_remote_and_preserves_builtins() {
             .expect("runtime")
             .run_file(&node_entry)
             .expect("node:fs succeeds and is not shadowed");
+
+        let node_promises_entry = write(
+            dir.path(),
+            "node_promises.js",
+            "import { readFile } from 'node:fs/promises';\nif (typeof readFile !== 'function') throw new Error('missing readFile');\n",
+        );
+        Runtime::with_import_resolver(resolver.clone())
+            .expect("runtime")
+            .run_file(&node_promises_entry)
+            .expect("node:fs/promises succeeds on lite");
 
         let node_disabled_err = Runtime::with_options(
             vaeljs_lite_core::RuntimeOptions::new()
@@ -235,15 +246,11 @@ fn resolves_manifest_targets_rejects_remote_and_preserves_builtins() {
         assert!(node_err.to_string().contains("node:"), "{node_err}");
     }
 
-    let unsupported_entry = write(
-        dir.path(),
-        "node_promises.js",
-        "import 'node:fs/promises';\n",
-    );
+    let unsupported_entry = write(dir.path(), "node_net.js", "import 'node:net';\n");
     let node_err = Runtime::with_import_resolver(resolver.clone())
         .expect("runtime")
         .run_file(&unsupported_entry)
-        .expect_err("node:fs/promises must fail on lite");
+        .expect_err("node:net must fail on lite");
     assert!(node_err.to_string().contains("node:"), "{node_err}");
 
     // Remote `https:`, `gh:`, `jsr:` targets fail closed without `Runtime::with_remote`,

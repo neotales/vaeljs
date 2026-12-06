@@ -926,7 +926,7 @@ if (add(20, 22) !== 42) throw new Error("ts strip in run_source failed");
     }
 }
 
-#[cfg(feature = "timers")]
+#[cfg(all(feature = "timers", feature = "vael-concurrency"))]
 #[test]
 fn multi_turn_session_error_preserves_live_timers() {
     let mut rt = Runtime::new().expect("runtime");
@@ -989,8 +989,12 @@ fn node_process_stdout_stderr_and_tty_follow_embedder_sinks() {
             "proc_io.js",
             r#"
 import process from "node:process";
+import tty from "node:tty";
 if (process.stdout.isTTY !== false || process.stderr.isTTY !== false) {
     throw new Error(`expected isTTY=false with custom sinks, got stdout=${process.stdout.isTTY} stderr=${process.stderr.isTTY}`);
+}
+if (tty.isatty(1) !== false || tty.isatty(2) !== false) {
+    throw new Error(`expected tty.isatty(1/2)=false with custom sinks, got ${tty.isatty(1)}/${tty.isatty(2)}`);
 }
 process.stdout.write("hello-out");
 process.stderr.write("hello-err");
@@ -1020,8 +1024,30 @@ process.stderr.write("hello-err");
             "proc_tty.js",
             r#"
 import process from "node:process";
+import tty from "node:tty";
 if (process.stdout.isTTY !== true || process.stderr.isTTY !== true) {
     throw new Error("expected isTTY=true under with_force_tty(true)");
+}
+if (tty.isatty(1) !== true || tty.isatty(2) !== true) {
+    throw new Error("expected tty.isatty(1/2)=true under with_force_tty(true)");
+}
+"#,
+        )
+        .expect("proc_tty forced true");
+
+    let mut rt_forced_false = Runtime::with_options(RuntimeOptions::new().with_force_tty(false))
+        .expect("runtime with force_tty(false)");
+    rt_forced_false
+        .run_source(
+            "proc_tty_false.js",
+            r#"
+import process from "node:process";
+import tty from "node:tty";
+if (process.stdout.isTTY !== false || process.stderr.isTTY !== false) {
+    throw new Error("expected isTTY=false under with_force_tty(false)");
+}
+if (tty.isatty(1) !== false || tty.isatty(2) !== false) {
+    throw new Error("expected tty.isatty(1/2)=false under with_force_tty(false)");
 }
 "#,
         )
@@ -1109,4 +1135,85 @@ if (!errMsg.includes("virtual-fs")) {
             .run_virtual_file("/vfs_async.js")
             .expect("vfs yielding async op rejects cleanly without lazy Tokio");
     }
+}
+
+#[cfg(feature = "node-compat")]
+#[test]
+fn load_source_and_run_tests_process_exit_parity() {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    fn poll_ready<F: Future>(fut: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fut = pin!(fut);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => return out,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+
+    // 1. Sync `process.exit()` in `load_source` errors and locks out `run_tests`.
+    let mut rt_sync = Runtime::new().expect("rt_sync");
+    let err = rt_sync
+        .load_source(
+            "exit_sync_load.js",
+            "import process from 'node:process'; process.exit(13);",
+        )
+        .expect_err("sync process.exit in load_source must fail");
+    assert!(err.to_string().contains("process exited"), "{err}");
+    assert_eq!(rt_sync.exit_code(), Some(13));
+    assert!(matches!(rt_sync.run_tests(), Err(Error::RuntimeConsumed)));
+    assert!(matches!(
+        poll_ready(rt_sync.run_tests_async()),
+        Err(Error::RuntimeConsumed)
+    ));
+
+    // 2. Async `await ...; process.exit()` in `load_source` errors and locks out `run_tests`.
+    let mut rt_async_load = Runtime::new().expect("rt_async_load");
+    let err = rt_async_load
+        .load_source(
+            "exit_async_load.js",
+            "import process from 'node:process'; await Promise.resolve(); process.exit(14);",
+        )
+        .expect_err("async process.exit in load_source must fail");
+    assert!(err.to_string().contains("process exited"), "{err}");
+    assert_eq!(rt_async_load.exit_code(), Some(14));
+    assert!(matches!(
+        rt_async_load.run_tests(),
+        Err(Error::RuntimeConsumed)
+    ));
+
+    // 3. Async `await ...; process.exit()` in `load_source_async` errors and locks out `run_tests_async`.
+    let mut rt_async_fn = Runtime::new().expect("rt_async_fn");
+    let err = poll_ready(rt_async_fn.load_source_async(
+        "exit_async_fn.js",
+        "import process from 'node:process'; await Promise.resolve(); process.exit(15);",
+    ))
+    .expect_err("async process.exit in load_source_async must fail");
+    assert!(err.to_string().contains("process exited"), "{err}");
+    assert_eq!(rt_async_fn.exit_code(), Some(15));
+    assert!(matches!(
+        poll_ready(rt_async_fn.run_tests_async()),
+        Err(Error::RuntimeConsumed)
+    ));
+
+    // 4. `process.exit()` inside `call_export` locks out `run_tests`.
+    let mut rt_call = Runtime::new().expect("rt_call");
+    let loaded = rt_call
+        .load_source(
+            "exit_call.js",
+            "import process from 'node:process'; export function bye() { process.exit(16); }",
+        )
+        .expect("load exit_call.js");
+    assert_eq!(
+        rt_call
+            .call_export(&loaded, "bye", vec![])
+            .expect("call_export process.exit"),
+        HostValue::Undefined
+    );
+    assert_eq!(rt_call.exit_code(), Some(16));
+    assert!(matches!(rt_call.run_tests(), Err(Error::RuntimeConsumed)));
 }
