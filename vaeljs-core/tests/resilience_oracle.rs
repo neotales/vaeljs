@@ -1230,19 +1230,28 @@ fn retry_budget_ms_parity_with_neotales_retry() {
         )
         .unwrap_err();
 
-    // Non-zero budget with fixed delay: stops once elapsed >= budget.
-    let bounded_policy = RetryPolicy::new(10, Delay::Fixed(Duration::from_millis(12)))
+    // Non-zero budget with fixed delay: stops once elapsed >= budget after sleeping.
+    // Delay (130ms) > budget (120ms) so attempt 1 (<120ms) sleeps once, and the post-sleep
+    // deadline check (>=120ms) stops before attempt 2 deterministically even under CI jitter.
+    let bounded_policy = RetryPolicy::new(10, Delay::Fixed(Duration::from_millis(130)))
         .unwrap()
-        .with_budget(Duration::from_millis(20));
+        .with_budget(Duration::from_millis(120));
     let mut rust_bounded_attempts = 0u32;
-    let _ = bounded_policy.run(
-        || {
-            rust_bounded_attempts += 1;
-            Err::<(), _>("fail")
-        },
-        |_| true,
-        || 0,
-    );
+    let mut rust_bounded_sleeps = 0u32;
+    let rust_bounded_err = bounded_policy
+        .run_with_sleeper(
+            || {
+                rust_bounded_attempts += 1;
+                Err::<(), _>("fail")
+            },
+            |_| true,
+            || 0,
+            |wait| {
+                rust_bounded_sleeps += 1;
+                std::thread::sleep(wait);
+            },
+        )
+        .unwrap_err();
 
     let raw_js = run_js_value(
         r#"
@@ -1265,6 +1274,7 @@ const zeroRes = retrySync(
 
 const clock = new ManualClock(0);
 let boundedAttempts = 0;
+let boundedSleeps = 0;
 const boundedRes = retrySync(
     () => {
         boundedAttempts += 1;
@@ -1272,10 +1282,13 @@ const boundedRes = retrySync(
     },
     {
         maxAttempts: 10,
-        delay: Delay.fixed(12),
-        budgetMs: 20,
+        delay: Delay.fixed(130),
+        budgetMs: 120,
         clock,
-        sleeper: (ms) => clock.advance(ms),
+        sleeper: (ms) => {
+            boundedSleeps += 1;
+            clock.advance(ms);
+        },
     },
 );
 
@@ -1284,6 +1297,7 @@ return {
     zeroSleeps,
     zeroErr: zeroRes.error,
     boundedAttempts,
+    boundedSleeps,
     boundedErr: boundedRes.error,
     clockMs: clock.nowMs(),
 };
@@ -1297,13 +1311,14 @@ return {
     assert_eq!(raw_js["zeroSleeps"].as_u64(), Some(0));
     assert_eq!(raw_js["zeroErr"].as_str(), Some("fail"));
 
-    // Both Rust wall-clock and JS deterministic ManualClock stop after 2 attempts (0 -> 12 -> 24 >= 20).
-    assert!(
-        (2..=3).contains(&rust_bounded_attempts),
-        "rust={rust_bounded_attempts}"
-    );
-    assert_eq!(raw_js["boundedAttempts"].as_u64(), Some(2));
-    assert_eq!(raw_js["clockMs"].as_u64(), Some(24));
+    // Both Rust wall-clock and JS deterministic ManualClock sleep once (0 -> 130 >= 120)
+    // and stop before starting attempt 2.
+    assert_eq!(rust_bounded_attempts, 1);
+    assert_eq!(rust_bounded_sleeps, 1);
+    assert_eq!(rust_bounded_err, "fail");
+    assert_eq!(raw_js["boundedAttempts"].as_u64(), Some(1));
+    assert_eq!(raw_js["boundedSleeps"].as_u64(), Some(1));
+    assert_eq!(raw_js["clockMs"].as_u64(), Some(130));
     assert_eq!(raw_js["boundedErr"].as_str(), Some("fail"));
 }
 
