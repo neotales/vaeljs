@@ -347,6 +347,19 @@ declare module "vael:ssh" {
      *
      * @param remotePath Remote file or directory path (non-empty, max 4096 bytes, no NUL bytes).
      * @returns Promise resolving to remote metadata attributes.
+     * @example
+     * ```ts
+     * import { connect } from "vael:ssh";
+     *
+     * await using conn = await connect({
+     *   host: "127.0.0.1",
+     *   username: "deploy",
+     *   knownHosts: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+     *   agent: true,
+     * });
+     * const info = await conn.sftp.stat("/etc/os-release");
+     * console.log(info.isFile, info.size);
+     * ```
      * @since 0.0.0-alpha.4
      */
     stat(remotePath: string): Promise<SftpStat>;
@@ -356,6 +369,19 @@ declare module "vael:ssh" {
      *
      * @param remotePath Remote file or directory path (non-empty, max 4096 bytes, no NUL bytes).
      * @returns Remote metadata attributes.
+     * @example
+     * ```ts
+     * import { connectSync } from "vael:ssh";
+     *
+     * using conn = connectSync({
+     *   host: "127.0.0.1",
+     *   username: "deploy",
+     *   knownHosts: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+     *   agent: true,
+     * });
+     * const info = conn.sftp.statSync("/etc/os-release");
+     * console.log(info.size);
+     * ```
      * @since 0.0.0-alpha.4
      */
     statSync(remotePath: string): SftpStat;
@@ -366,6 +392,19 @@ declare module "vael:ssh" {
      * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
      * @param options Optional directory listing limits.
      * @returns Promise resolving to directory entries and their metadata.
+     * @example
+     * ```ts
+     * import { connect } from "vael:ssh";
+     *
+     * await using conn = await connect({
+     *   host: "127.0.0.1",
+     *   username: "deploy",
+     *   knownHosts: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+     *   agent: true,
+     * });
+     * const entries = await conn.sftp.readDir("/var/log", { maxEntries: 500 });
+     * console.log(entries.map((e) => e.name));
+     * ```
      * @since 0.0.0-alpha.4
      */
     readDir(remotePath: string, options?: SftpReadDirOptions): Promise<readonly SftpDirEntry[]>;
@@ -376,6 +415,19 @@ declare module "vael:ssh" {
      * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
      * @param options Optional directory listing limits.
      * @returns Array of directory entries and their metadata.
+     * @example
+     * ```ts
+     * import { connectSync } from "vael:ssh";
+     *
+     * using conn = connectSync({
+     *   host: "127.0.0.1",
+     *   username: "deploy",
+     *   knownHosts: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+     *   agent: true,
+     * });
+     * const entries = conn.sftp.readDirSync("/tmp");
+     * console.log(entries.length);
+     * ```
      * @since 0.0.0-alpha.4
      */
     readDirSync(remotePath: string, options?: SftpReadDirOptions): readonly SftpDirEntry[];
@@ -385,6 +437,18 @@ declare module "vael:ssh" {
      *
      * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
      * @param options Optional POSIX directory permissions.
+     * @example
+     * ```ts
+     * import { connect } from "vael:ssh";
+     *
+     * await using conn = await connect({
+     *   host: "127.0.0.1",
+     *   username: "deploy",
+     *   knownHosts: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+     *   agent: true,
+     * });
+     * await conn.sftp.mkdir("/tmp/releases", { mode: 0o755 });
+     * ```
      * @since 0.0.0-alpha.4
      */
     mkdir(remotePath: string, options?: SftpMkdirOptions): Promise<void>;
@@ -394,6 +458,18 @@ declare module "vael:ssh" {
      *
      * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
      * @param options Optional POSIX directory permissions.
+     * @example
+     * ```ts
+     * import { connectSync } from "vael:ssh";
+     *
+     * using conn = connectSync({
+     *   host: "127.0.0.1",
+     *   username: "deploy",
+     *   knownHosts: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+     *   agent: true,
+     * });
+     * conn.sftp.mkdirSync("/tmp/releases", { mode: 0o755 });
+     * ```
      * @since 0.0.0-alpha.4
      */
     mkdirSync(remotePath: string, options?: SftpMkdirOptions): void;
@@ -402,6 +478,18 @@ declare module "vael:ssh" {
      * Asynchronously remove a remote file or symbolic link at `remotePath`.
      *
      * @param remotePath Remote file or symlink path (non-empty, max 4096 bytes, no NUL bytes).
+     * @example
+     * ```ts
+     * import { connect } from "vael:ssh";
+     *
+     * await using conn = await connect({
+     *   host: "127.0.0.1",
+     *   username: "deploy",
+     *   knownHosts: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+     *   agent: true,
+     * });
+     * await conn.sftp.remove("/tmp/old-artifact.tar.gz");
+     * ```
      * @since 0.0.0-alpha.4
      */
     remove(remotePath: string): Promise<void>;
@@ -410,6 +498,18 @@ declare module "vael:ssh" {
      * Synchronously remove a remote file or symbolic link at `remotePath`.
      *
      * @param remotePath Remote file or symlink path (non-empty, max 4096 bytes, no NUL bytes).
+     * @example
+     * ```ts
+     * import { connectSync } from "vael:ssh";
+     *
+     * using conn = connectSync({
+     *   host: "127.0.0.1",
+     *   username: "deploy",
+     *   knownHosts: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+     *   agent: true,
+     * });
+     * conn.sftp.removeSync("/tmp/old-artifact.tar.gz");
+     * ```
      * @since 0.0.0-alpha.4
      */
     removeSync(remotePath: string): void;
@@ -418,6 +518,18 @@ declare module "vael:ssh" {
      * Asynchronously remove an empty remote directory at `remotePath`.
      *
      * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
+     * @example
+     * ```ts
+     * import { connect } from "vael:ssh";
+     *
+     * await using conn = await connect({
+     *   host: "127.0.0.1",
+     *   username: "deploy",
+     *   knownHosts: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+     *   agent: true,
+     * });
+     * await conn.sftp.rmdir("/tmp/empty-staging");
+     * ```
      * @since 0.0.0-alpha.4
      */
     rmdir(remotePath: string): Promise<void>;
@@ -426,6 +538,18 @@ declare module "vael:ssh" {
      * Synchronously remove an empty remote directory at `remotePath`.
      *
      * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
+     * @example
+     * ```ts
+     * import { connectSync } from "vael:ssh";
+     *
+     * using conn = connectSync({
+     *   host: "127.0.0.1",
+     *   username: "deploy",
+     *   knownHosts: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+     *   agent: true,
+     * });
+     * conn.sftp.rmdirSync("/tmp/empty-staging");
+     * ```
      * @since 0.0.0-alpha.4
      */
     rmdirSync(remotePath: string): void;
@@ -437,6 +561,22 @@ declare module "vael:ssh" {
      * @param remotePath Remote destination file path (non-empty, max 4096 bytes, no NUL bytes).
      * @param options Optional transfer size, overwrite, mode, and symlink settings.
      * @returns Promise resolving to transfer summary containing `bytesTransferred`.
+     * @example
+     * ```ts
+     * import { connect } from "vael:ssh";
+     *
+     * await using conn = await connect({
+     *   host: "127.0.0.1",
+     *   username: "deploy",
+     *   knownHosts: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+     *   agent: true,
+     * });
+     * const res = await conn.sftp.upload("./app.tar.gz", "/tmp/app.tar.gz", {
+     *   overwrite: true,
+     *   mode: 0o644,
+     * });
+     * console.log(res.bytesTransferred);
+     * ```
      * @since 0.0.0-alpha.4
      */
     upload(
@@ -452,6 +592,19 @@ declare module "vael:ssh" {
      * @param remotePath Remote destination file path (non-empty, max 4096 bytes, no NUL bytes).
      * @param options Optional transfer size, overwrite, mode, and symlink settings.
      * @returns Transfer summary containing `bytesTransferred`.
+     * @example
+     * ```ts
+     * import { connectSync } from "vael:ssh";
+     *
+     * using conn = connectSync({
+     *   host: "127.0.0.1",
+     *   username: "deploy",
+     *   knownHosts: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+     *   agent: true,
+     * });
+     * const res = conn.sftp.uploadSync("./app.tar.gz", "/tmp/app.tar.gz", { overwrite: true });
+     * console.log(res.bytesTransferred);
+     * ```
      * @since 0.0.0-alpha.4
      */
     uploadSync(
@@ -467,6 +620,19 @@ declare module "vael:ssh" {
      * @param localPath Local destination file path.
      * @param options Optional transfer size and overwrite settings.
      * @returns Promise resolving to transfer summary containing `bytesTransferred`.
+     * @example
+     * ```ts
+     * import { connect } from "vael:ssh";
+     *
+     * await using conn = await connect({
+     *   host: "127.0.0.1",
+     *   username: "deploy",
+     *   knownHosts: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+     *   agent: true,
+     * });
+     * const res = await conn.sftp.download("/var/log/app.log", "./app.log", { overwrite: true });
+     * console.log(res.bytesTransferred);
+     * ```
      * @since 0.0.0-alpha.4
      */
     download(
@@ -482,6 +648,19 @@ declare module "vael:ssh" {
      * @param localPath Local destination file path.
      * @param options Optional transfer size and overwrite settings.
      * @returns Transfer summary containing `bytesTransferred`.
+     * @example
+     * ```ts
+     * import { connectSync } from "vael:ssh";
+     *
+     * using conn = connectSync({
+     *   host: "127.0.0.1",
+     *   username: "deploy",
+     *   knownHosts: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+     *   agent: true,
+     * });
+     * const res = conn.sftp.downloadSync("/var/log/app.log", "./app.log", { overwrite: true });
+     * console.log(res.bytesTransferred);
+     * ```
      * @since 0.0.0-alpha.4
      */
     downloadSync(
@@ -522,6 +701,19 @@ declare module "vael:ssh" {
      *
      * @param command UTF-8 string or raw bytes (max `MAX_COMMAND_BYTES`).
      * @returns Promise resolving to `{ stdout, status }` from the remote command.
+     * @example
+     * ```ts
+     * import { connect } from "vael:ssh";
+     *
+     * await using conn = await connect({
+     *   host: "127.0.0.1",
+     *   username: "deploy",
+     *   knownHosts: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+     *   agent: true,
+     * });
+     * const res = await conn.exec("id -un");
+     * console.log(res.status, new TextDecoder().decode(res.stdout).trim());
+     * ```
      * @since 0.0.0-alpha.4
      */
     exec(command: string | Uint8Array): Promise<SshExecResult>;
@@ -531,6 +723,19 @@ declare module "vael:ssh" {
      *
      * @param command UTF-8 string or raw bytes (max `MAX_COMMAND_BYTES`).
      * @returns `{ stdout, status }` result from the remote command.
+     * @example
+     * ```ts
+     * import { connectSync } from "vael:ssh";
+     *
+     * using conn = connectSync({
+     *   host: "127.0.0.1",
+     *   username: "deploy",
+     *   knownHosts: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+     *   agent: true,
+     * });
+     * const res = conn.execSync("uname -s");
+     * console.log(res.status, res.stdout.byteLength);
+     * ```
      * @since 0.0.0-alpha.4
      */
     execSync(command: string | Uint8Array): SshExecResult;
@@ -540,6 +745,19 @@ declare module "vael:ssh" {
      * operation immediately). Idempotent; does not send an SSH disconnect
      * packet.
      *
+     * @example
+     * ```ts
+     * import { connect } from "vael:ssh";
+     *
+     * const conn = await connect({
+     *   host: "127.0.0.1",
+     *   username: "deploy",
+     *   knownHosts: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+     *   agent: true,
+     * });
+     * await conn.close();
+     * console.log(conn.closed); // true
+     * ```
      * @since 0.0.0-alpha.4
      */
     close(): Promise<void>;
@@ -549,6 +767,19 @@ declare module "vael:ssh" {
      * operation immediately). Idempotent; does not send an SSH disconnect
      * packet.
      *
+     * @example
+     * ```ts
+     * import { connectSync } from "vael:ssh";
+     *
+     * const conn = connectSync({
+     *   host: "127.0.0.1",
+     *   username: "deploy",
+     *   knownHosts: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+     *   agent: true,
+     * });
+     * conn.closeSync();
+     * console.log(conn.closed); // true
+     * ```
      * @since 0.0.0-alpha.4
      */
     closeSync(): void;
@@ -556,6 +787,18 @@ declare module "vael:ssh" {
     /**
      * Close the connection asynchronously when disposed via `await using`.
      *
+     * @example
+     * ```ts
+     * import { connect } from "vael:ssh";
+     *
+     * await using conn = await connect({
+     *   host: "127.0.0.1",
+     *   username: "deploy",
+     *   knownHosts: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+     *   agent: true,
+     * });
+     * console.log(conn.closed); // false
+     * ```
      * @since 0.0.0-alpha.4
      */
     [Symbol.asyncDispose](): Promise<void>;
@@ -563,6 +806,18 @@ declare module "vael:ssh" {
     /**
      * Close the connection synchronously when disposed via `using`.
      *
+     * @example
+     * ```ts
+     * import { connectSync } from "vael:ssh";
+     *
+     * using conn = connectSync({
+     *   host: "127.0.0.1",
+     *   username: "deploy",
+     *   knownHosts: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+     *   agent: true,
+     * });
+     * console.log(conn.closed); // false
+     * ```
      * @since 0.0.0-alpha.4
      */
     [Symbol.dispose](): void;
@@ -576,6 +831,33 @@ declare module "vael:ssh" {
    *
    * @param options Connection, mandatory host-trust, and authentication options.
    * @returns Promise resolving to an authenticated `SshConnection` handle.
+   * @example
+   * ```ts
+   * import { connect } from "vael:ssh";
+   *
+   * await using conn = await connect({
+   *   host: "127.0.0.1",
+   *   port: 2222,
+   *   username: "deploy",
+   *   knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+   *   agent: true,
+   * });
+   * console.log((await conn.exec("uptime")).status);
+   * ```
+   * @example
+   * ```ts
+   * import { readFile } from "vael:fs";
+   * import { connect } from "vael:ssh";
+   *
+   * await using conn = await connect({
+   *   host: "10.0.0.15",
+   *   username: "ci",
+   *   hostKey: readFile("./host_ed25519.pub.bin"),
+   *   privateKey: readFile("./id_ed25519"),
+   *   connectTimeoutMs: 5_000,
+   * });
+   * console.log((await conn.sftp.stat("/etc/hostname")).size);
+   * ```
    * @since 0.0.0-alpha.4
    */
   export function connect(options: SshConnectOptions): Promise<SshConnection>;
@@ -588,6 +870,31 @@ declare module "vael:ssh" {
    *
    * @param options Connection, mandatory host-trust, and authentication options.
    * @returns Authenticated `SshConnection` handle.
+   * @example
+   * ```ts
+   * import { connectSync } from "vael:ssh";
+   *
+   * using conn = connectSync({
+   *   host: "127.0.0.1",
+   *   username: "deploy",
+   *   knownHosts: "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+   *   agentSocket: "/run/user/1000/ssh-agent.sock",
+   * });
+   * console.log(conn.execSync("hostname").status);
+   * ```
+   * @example
+   * ```ts
+   * import { readFile } from "vael:fs";
+   * import { connectSync } from "vael:ssh";
+   *
+   * using conn = connectSync({
+   *   host: "10.0.0.15",
+   *   username: "ci",
+   *   knownHosts: "10.0.0.15 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+   *   privateKey: readFile("./id_ed25519"),
+   * });
+   * console.log(conn.sftp.readDirSync("/tmp").length);
+   * ```
    * @since 0.0.0-alpha.4
    */
   export function connectSync(options: SshConnectOptions): SshConnection;

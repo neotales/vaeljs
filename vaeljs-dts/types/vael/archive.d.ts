@@ -496,6 +496,13 @@ declare module "vael:archive" {
      *
      * @param code Machine-readable `ArchiveErrorCode`.
      * @param message Human-readable error message.
+     * @example
+     * ```ts
+     * import { ArchiveError } from "vael:archive";
+     *
+     * const err = new ArchiveError("VAEL_ARCHIVE_UNSAFE_PATH", "path traversal rejected");
+     * console.log(err.name, err.code);
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(code: ArchiveErrorCode, message: string);
@@ -508,6 +515,13 @@ declare module "vael:archive" {
    * @param input Raw leading archive bytes or a file path/name string.
    * @returns Detected canonical `ArchiveFormat`, or `null` if unrecognized.
    * @throws {TypeError} when `input` is neither a `Uint8Array` nor a string.
+   * @example
+   * ```ts
+   * import { detectFormat } from "vael:archive";
+   *
+   * console.log(detectFormat("release.tar.zst")); // "tar.zst"
+   * console.log(detectFormat(new Uint8Array([0x50, 0x4b, 0x03, 0x04]))); // "zip"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function detectFormat(input: Uint8Array | string): ArchiveFormat | null;
@@ -524,6 +538,16 @@ declare module "vael:archive" {
    * @returns Encoded archive bytes.
    * @throws {TypeError} on invalid argument types.
    * @throws {ArchiveError} on invalid format, unsafe path, duplicate entry, or limit exceeded.
+   * @example
+   * ```ts
+   * import { packBytesSync } from "vael:archive";
+   *
+   * const bytes = packBytesSync(
+   *   [{ path: "app/hello.txt", data: "hello\n", mode: 0o644 }],
+   *   { format: "tar.gz", level: 6 },
+   * );
+   * console.log(bytes.byteLength);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function packBytesSync(entries: readonly PackEntry[], options: PackOptions): Uint8Array;
@@ -540,6 +564,14 @@ declare module "vael:archive" {
    * @returns Array of unpacked entries with payload bytes.
    * @throws {TypeError} on invalid argument types.
    * @throws {ArchiveError} on invalid format, corrupt archive, unsafe path, limit exceeded, or zip bomb.
+   * @example
+   * ```ts
+   * import { packBytesSync, unpackBytesSync } from "vael:archive";
+   *
+   * const raw = packBytesSync([{ path: "note.txt", data: "hi" }], { format: "zip" });
+   * const entries = unpackBytesSync(raw, { limits: { maxEntries: 100 } });
+   * console.log(entries[0].path, entries[0].size);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function unpackBytesSync(
@@ -558,6 +590,13 @@ declare module "vael:archive" {
    * @returns Promise resolving to an array of `ArchiveEntryInfo` records.
    * @throws {TypeError} on invalid argument types.
    * @throws {ArchiveError} on invalid format, corrupt archive, unsafe path, limit exceeded, or I/O error.
+   * @example
+   * ```ts
+   * import { list } from "vael:archive";
+   *
+   * const entries = await list("./release.tar.gz");
+   * console.log(entries.map((e) => `${e.path} (${e.size})`));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function list(path: string, options?: UnpackOptions): Promise<ArchiveEntryInfo[]>;
@@ -571,6 +610,13 @@ declare module "vael:archive" {
    * @returns Array of `ArchiveEntryInfo` records.
    * @throws {TypeError} on invalid argument types.
    * @throws {ArchiveError} on invalid format, corrupt archive, unsafe path, limit exceeded, or I/O error.
+   * @example
+   * ```ts
+   * import { listSync } from "vael:archive";
+   *
+   * const entries = listSync("./bundle.zip");
+   * console.log(entries.length);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function listSync(path: string, options?: UnpackOptions): ArchiveEntryInfo[];
@@ -587,6 +633,13 @@ declare module "vael:archive" {
    * @returns Promise resolving to the uncompressed file bytes.
    * @throws {TypeError} on invalid argument types.
    * @throws {ArchiveError} on missing entry, directory entry, unsafe path, limit exceeded, zip bomb, or I/O error.
+   * @example
+   * ```ts
+   * import { readEntry } from "vael:archive";
+   *
+   * const bytes = await readEntry("./release.tar.gz", "pkg/manifest.json");
+   * console.log(new TextDecoder().decode(bytes));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function readEntry(
@@ -605,6 +658,13 @@ declare module "vael:archive" {
    * @returns Uncompressed file bytes.
    * @throws {TypeError} on invalid argument types.
    * @throws {ArchiveError} on missing entry, directory entry, unsafe path, limit exceeded, zip bomb, or I/O error.
+   * @example
+   * ```ts
+   * import { readEntrySync } from "vael:archive";
+   *
+   * const bytes = readEntrySync("./bundle.zip", "README.md");
+   * console.log(bytes.byteLength);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function readEntrySync(
@@ -625,6 +685,24 @@ declare module "vael:archive" {
    * @returns Promise resolving to `ExtractResult` summary counts.
    * @throws {TypeError} on invalid argument types.
    * @throws {ArchiveError} on unsafe path, existing target (`overwrite: false`), limit exceeded, zip bomb, or I/O error.
+   * @example
+   * ```ts
+   * import { extract } from "vael:archive";
+   *
+   * const res = await extract("./release.tar.gz", "./out");
+   * console.log(res.filesExtracted, res.totalBytes);
+   * ```
+   * @example
+   * ```ts
+   * import { extract } from "vael:archive";
+   *
+   * const res = await extract("./pkg.tar.zst", "./app", {
+   *   stripComponents: 1,
+   *   overwrite: true,
+   *   limits: { maxFileBytes: 16 * 1024 * 1024 },
+   * });
+   * console.log(res.dirsCreated, res.filesExtracted);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function extract(
@@ -643,6 +721,23 @@ declare module "vael:archive" {
    * @returns `ExtractResult` summary counts.
    * @throws {TypeError} on invalid argument types.
    * @throws {ArchiveError} on unsafe path, existing target (`overwrite: false`), limit exceeded, zip bomb, or I/O error.
+   * @example
+   * ```ts
+   * import { extractSync } from "vael:archive";
+   *
+   * const res = extractSync("./bundle.zip", "./dist");
+   * console.log(res.filesExtracted, res.totalBytes);
+   * ```
+   * @example
+   * ```ts
+   * import { extractSync } from "vael:archive";
+   *
+   * const res = extractSync("./release.tar.gz", "./dist", {
+   *   stripComponents: 1,
+   *   overwrite: true,
+   * });
+   * console.log(res.filesExtracted);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function extractSync(
@@ -664,6 +759,23 @@ declare module "vael:archive" {
    * @returns Promise resolving to `CreateResult` summary.
    * @throws {TypeError} on invalid argument types.
    * @throws {ArchiveError} on existing destination (`overwrite: false`), unsafe path, or I/O error.
+   * @example
+   * ```ts
+   * import { create } from "vael:archive";
+   *
+   * const res = await create("./dist.tar.gz", ["./build", "./README.md"]);
+   * console.log(res.entriesWritten, res.archiveBytes);
+   * ```
+   * @example
+   * ```ts
+   * import { create } from "vael:archive";
+   *
+   * const res = await create("./release.zip", [
+   *   { path: "./target/release/vjs", archivePath: "bin/vjs" },
+   *   { path: "./README.md", archivePath: "docs/README.md" },
+   * ], { format: "zip", level: 9, overwrite: true });
+   * console.log(res.path, res.entriesWritten);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function create(
@@ -683,6 +795,22 @@ declare module "vael:archive" {
    * @returns `CreateResult` summary.
    * @throws {TypeError} on invalid argument types.
    * @throws {ArchiveError} on existing destination (`overwrite: false`), unsafe path, or I/O error.
+   * @example
+   * ```ts
+   * import { createSync } from "vael:archive";
+   *
+   * const res = createSync("./backup.tar.zst", ["./config"], { level: 3 });
+   * console.log(res.entriesWritten, res.archiveBytes);
+   * ```
+   * @example
+   * ```ts
+   * import { createSync } from "vael:archive";
+   *
+   * const res = createSync("./artifact.zip", [
+   *   { path: "./dist/app.js", archivePath: "app/index.js" },
+   * ], { overwrite: true });
+   * console.log(res.path);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function createSync(

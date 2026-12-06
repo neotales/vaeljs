@@ -125,6 +125,7 @@
 //! and the crate-level documentation for the surface that exists today.
 
 mod loader;
+mod reactor;
 mod runtime;
 
 #[cfg(feature = "vael-archive")]
@@ -133,6 +134,8 @@ mod archive;
 mod chars;
 #[cfg(feature = "vael-crypto")]
 mod crypto;
+#[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
+mod db;
 #[cfg(feature = "vael-exec")]
 mod exec;
 #[cfg(feature = "vael-fetch")]
@@ -141,6 +144,7 @@ mod fetch;
 mod fs;
 #[cfg(feature = "vael-fs")]
 mod fs_acl;
+mod host_bridge;
 #[cfg(any(
     feature = "vael-archive",
     feature = "vael-crypto",
@@ -183,11 +187,21 @@ mod vael;
 #[cfg(feature = "virtual-fs")]
 mod virtual_fs;
 
+/// Engine-neutral host plugin contract (`HostModule`, `HostValue`, `HostError`,
+/// `JsFunctionHandle`, etc.) re-exported from [`vaeljs_module_policy::host`].
+pub mod host {
+    pub use vaeljs_module_policy::host::*;
+}
+
 #[cfg(feature = "npm")]
 pub use npm_loader::NpmOptions;
-pub use runtime::{Error, Runtime, RuntimeOptions, TestReport};
+pub use runtime::{Error, LoadedModule, Runtime, RuntimeOptions, TestReport};
 #[cfg(feature = "manifest")]
 pub use vaeljs_manifest::ImportResolver;
+pub use vaeljs_module_policy::host::{
+    HostAsyncFn, HostAsyncFuture, HostBigInt, HostCallContext, HostError, HostMarshalLimits,
+    HostModule, HostModuleValidationError, HostSyncFn, HostValue, JsFunctionHandle,
+};
 #[cfg(feature = "remote")]
 pub use vaeljs_remote::RemoteOptions;
 

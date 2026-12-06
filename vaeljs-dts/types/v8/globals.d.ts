@@ -42,6 +42,10 @@ interface VaelConsole {
    * Write formatted debug arguments separated by spaces to stdout, followed by a newline.
    *
    * @param args Values to format and write to stdout.
+   * @example
+   * ```ts
+   * console.debug("cache hit:", "user:1");
+   * ```
    * @since 0.0.0-alpha.0
    */
   debug(...args: unknown[]): void;
@@ -50,6 +54,10 @@ interface VaelConsole {
    * Write formatted informational arguments separated by spaces to stdout, followed by a newline.
    *
    * @param args Values to format and write to stdout.
+   * @example
+   * ```ts
+   * console.info("server listening on", 8080);
+   * ```
    * @since 0.0.0-alpha.0
    */
   info(...args: unknown[]): void;
@@ -58,6 +66,10 @@ interface VaelConsole {
    * Write formatted warning arguments separated by spaces to stderr, followed by a newline.
    *
    * @param args Values to format and write to stderr.
+   * @example
+   * ```ts
+   * console.warn("slow query:", 420);
+   * ```
    * @since 0.0.0-alpha.0
    */
   warn(...args: unknown[]): void;
@@ -191,6 +203,11 @@ interface VaelGlobal {
    * ```ts
    * const os = Vael.getBuiltInModule("vael:os");
    * console.log(os.platform);
+   * ```
+   * @example
+   * ```ts
+   * const maybeMod = Vael.getBuiltInModule("vael:unknown");
+   * console.log(maybeMod === undefined); // true
    * ```
    * @since 0.0.0-alpha.0
    */

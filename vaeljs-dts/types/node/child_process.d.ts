@@ -140,6 +140,20 @@ declare module "node:child_process" {
    * const res = spawnSync("echo", ["raw-bytes"]);
    * console.log(Buffer.from(res.stdout).toString("utf8").trim());
    * ```
+   * @example
+   * ```ts
+   * import { spawnSync } from "node:child_process";
+   *
+   * const res = spawnSync("echo", ["hello"], { encoding: "utf8" });
+   * console.log(res.status, res.stdout.trim());
+   * ```
+   * @example
+   * ```ts
+   * import { spawnSync } from "node:child_process";
+   *
+   * const res = spawnSync("pwd", { encoding: "utf8" });
+   * console.log(res.stdout);
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function spawnSync(command: string, args?: readonly string[], options?: ChildProcessOptions & { encoding?: "buffer" | null }): SpawnSyncReturns<Uint8Array>;
@@ -189,6 +203,20 @@ declare module "node:child_process" {
    *
    * const out = execFileSync("echo", ["hello"], { encoding: "utf8" });
    * console.log(out.trim());
+   * ```
+   * @example
+   * ```ts
+   * import { execFileSync } from "node:child_process";
+   *
+   * const bytes = execFileSync("echo", ["raw"]);
+   * console.log(bytes.byteLength);
+   * ```
+   * @example
+   * ```ts
+   * import { execFileSync } from "node:child_process";
+   *
+   * const pwd = execFileSync("pwd", { encoding: "utf8" });
+   * console.log(pwd);
    * ```
    * @since 0.0.0-alpha.0
    */
@@ -244,6 +272,21 @@ declare module "node:child_process" {
    *     ? stdout.trim()
    *     : Buffer.from(stdout).toString("utf8").trim(),
    * );
+   * ```
+   * @example
+   * ```ts
+   * import { execFile } from "node:child_process";
+   *
+   * const { stdout } = await execFile("pwd", { encoding: "utf8" });
+   * console.log(stdout);
+   * ```
+   * @example
+   * ```ts
+   * import { execFile } from "node:child_process";
+   *
+   * execFile("echo", ["cb"], { encoding: "utf8" }, (err, stdout) => {
+   *   if (!err) console.log(stdout);
+   * });
    * ```
    * @since 0.0.0-alpha.0
    */

@@ -228,6 +228,13 @@ declare module "vael:fmt" {
    *
    * @param noColor Pass `true` to disable colors or `false` to allow colors.
    * @throws {TypeError} when `noColor` is not a boolean.
+   * @example
+   * ```ts
+   * import { setNoColor, sprintf } from "vael:fmt";
+   *
+   * setNoColor(true);
+   * console.log(sprintf("%i", { ok: true }));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function setNoColor(noColor: boolean): void;

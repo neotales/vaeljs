@@ -301,13 +301,16 @@ fn canonical_supported_and_bare_node_modules() {
     assert!(!is_known_bare_node_module("lodash"));
 
     assert_eq!(SUPPORTED_NODE_MODULES.len(), 39);
-    assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 27);
+    assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 30);
     for spec in [
         "node:diagnostics_channel",
         "node:perf_hooks",
         "node:tty",
         "node:module",
         "node:console",
+        "node:timers",
+        "node:timers/promises",
+        "node:fs/promises",
     ] {
         assert!(is_supported_node_module(spec));
         assert!(is_supported_lite_node_module(spec));

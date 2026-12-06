@@ -45,6 +45,12 @@ declare module "vael:strings" {
    * @param prefix Prefix string to match.
    * @returns `true` if `text` starts with `prefix` under case folding.
    * @throws {TypeError} when `text` or `prefix` is not a string.
+   * @example
+   * ```ts
+   * import { startsWithFold } from "vael:strings";
+   *
+   * console.log(startsWithFold("Bearer token", "bearer ")); // true
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function startsWithFold(text: string, prefix: string): boolean;
@@ -57,6 +63,12 @@ declare module "vael:strings" {
    * @param suffix Suffix string to match.
    * @returns `true` if `text` ends with `suffix` under case folding.
    * @throws {TypeError} when `text` or `suffix` is not a string.
+   * @example
+   * ```ts
+   * import { endsWithFold } from "vael:strings";
+   *
+   * console.log(endsWithFold("README.MD", ".md")); // true
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function endsWithFold(text: string, suffix: string): boolean;
@@ -93,6 +105,12 @@ declare module "vael:strings" {
    * @returns UTF-16 code-unit index of the last match, or `-1`.
    * @throws {TypeError} when `text` or `search` is not a string, or `fromIndex` is defined and not a number.
    * @throws {RangeError} when `fromIndex` is `NaN` or a non-integer finite number.
+   * @example
+   * ```ts
+   * import { lastIndexOfFold } from "vael:strings";
+   *
+   * console.log(lastIndexOfFold("foo FOO foo", "FOO", 7)); // 4
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function lastIndexOfFold(text: string, search: string, fromIndex?: number): number;
@@ -125,6 +143,12 @@ declare module "vael:strings" {
    * @param chars Optional cutset string of code points to strip from the start.
    * @returns String with matching leading code points removed.
    * @throws {TypeError} when `text` is not a string, or `chars` is defined and not a string.
+   * @example
+   * ```ts
+   * import { trimStart } from "vael:strings";
+   *
+   * console.log(trimStart("///usr/bin", "/")); // "usr/bin"
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function trimStart(text: string, chars?: string): string;
@@ -137,6 +161,12 @@ declare module "vael:strings" {
    * @param chars Optional cutset string of code points to strip from the end.
    * @returns String with matching trailing code points removed.
    * @throws {TypeError} when `text` is not a string, or `chars` is defined and not a string.
+   * @example
+   * ```ts
+   * import { trimEnd } from "vael:strings";
+   *
+   * console.log(trimEnd("hello!!!", "!")); // "hello"
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function trimEnd(text: string, chars?: string): string;

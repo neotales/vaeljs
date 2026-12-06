@@ -57,6 +57,13 @@ declare module "vael:amqp" {
      *
      * @param code Machine-readable `AmqpErrorCode`.
      * @param message Human-readable redacted error description.
+     * @example
+     * ```ts
+     * import { AmqpError } from "vael:amqp";
+     *
+     * const err = new AmqpError("VAEL_AMQP_TIMEOUT", "Channel RPC timed out");
+     * console.log(err.name, err.code, err.message);
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(code: AmqpErrorCode, message: string);
@@ -252,57 +259,243 @@ declare module "vael:amqp" {
    * @since 0.0.0-alpha.2
    */
   export interface AmqpChannel {
-    /** Declare or verify an exchange (`Exchange.Declare`). @since 0.0.0-alpha.2 */
+    /**
+     * Declare or verify an exchange (`Exchange.Declare`).
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * await ch.declareExchange("events", "topic", { durable: true });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     declareExchange(
       exchange: string,
       type: "direct" | "fanout" | "topic" | "headers" | (string & {}),
       options?: AmqpExchangeOptions,
     ): Promise<void>;
-    /** Delete an exchange (`Exchange.Delete`). @since 0.0.0-alpha.2 */
+    /**
+     * Delete an exchange (`Exchange.Delete`).
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * await ch.deleteExchange("events", { ifUnused: true });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     deleteExchange(exchange: string, options?: AmqpDeleteExchangeOptions): Promise<void>;
-    /** Declare or verify a queue (`Queue.Declare`), returning queue metadata. @since 0.0.0-alpha.2 */
+    /**
+     * Declare or verify a queue (`Queue.Declare`), returning queue metadata.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * const info = await ch.declareQueue("tasks", { durable: true });
+     * console.log(info.queue, info.messageCount);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     declareQueue(
       queue: string,
       options?: AmqpQueueOptions,
     ): Promise<{ queue: string; messageCount: number; consumerCount: number }>;
-    /** Delete a queue (`Queue.Delete`), returning purged message count. @since 0.0.0-alpha.2 */
+    /**
+     * Delete a queue (`Queue.Delete`), returning purged message count.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * const res = await ch.deleteQueue("tasks.old", { ifEmpty: true });
+     * console.log(res.messageCount);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     deleteQueue(
       queue: string,
       options?: AmqpDeleteQueueOptions,
     ): Promise<{ messageCount: number }>;
-    /** Bind `queue` to `exchange` using `routingKey` (`Queue.Bind`). @since 0.0.0-alpha.2 */
+    /**
+     * Bind `queue` to `exchange` using `routingKey` (`Queue.Bind`).
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * await ch.declareExchange("events", "topic", { durable: true });
+     * await ch.declareQueue("orders", { durable: true });
+     * await ch.bindQueue("orders", "events", "order.*");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     bindQueue(
       queue: string,
       exchange: string,
       routingKey: string,
       args?: Record<string, unknown>,
     ): Promise<void>;
-    /** Publish a message to `exchange` with `routingKey` (`Basic.Publish`). @since 0.0.0-alpha.2 */
+    /**
+     * Publish a message to `exchange` with `routingKey` (`Basic.Publish`).
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * await ch.publish("events", "order.created", JSON.stringify({ id: 1 }), {
+     *   contentType: "application/json",
+     *   deliveryMode: 2,
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     publish(
       exchange: string,
       routingKey: string,
       content: string | Uint8Array,
       options?: AmqpPublishOptions,
     ): Promise<void>;
-    /** Poll a single message from `queue` (`Basic.Get`), or `null` if empty. @since 0.0.0-alpha.2 */
+    /**
+     * Poll a single message from `queue` (`Basic.Get`), or `null` if empty.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * const msg = await ch.get("tasks");
+     * if (msg) {
+     *   console.log(new TextDecoder().decode(msg.content));
+     *   await ch.ack(msg.deliveryTag);
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     get(queue: string, options?: { noAck?: boolean }): Promise<AmqpMessage | null>;
-    /** Subscribe a callback consumer (`Basic.Consume`) and resolve with its consumer tag. @since 0.0.0-alpha.2 */
+    /**
+     * Subscribe a callback consumer (`Basic.Consume`) and resolve with its consumer tag.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * const tag = await ch.consume("tasks", async (msg) => {
+     *   console.log(msg.routingKey);
+     *   await ch.ack(msg.deliveryTag);
+     * });
+     * console.log("Consumer:", tag);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     consume(
       queue: string,
       onMessage: (message: AmqpMessage) => void | Promise<void>,
       options?: AmqpConsumeOptions,
     ): Promise<string>;
-    /** Cancel an active consumer (`Basic.Cancel`). @since 0.0.0-alpha.2 */
+    /**
+     * Cancel an active consumer (`Basic.Cancel`).
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * const tag = await ch.consume("tasks", () => {});
+     * await ch.cancel(tag);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     cancel(consumerTag: string): Promise<void>;
-    /** Acknowledge one or more deliveries (`Basic.Ack`). @since 0.0.0-alpha.2 */
+    /**
+     * Acknowledge one or more deliveries (`Basic.Ack`).
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * const msg = await ch.get("tasks");
+     * if (msg) await ch.ack(msg.deliveryTag);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     ack(deliveryTag: number | bigint, multiple?: boolean): Promise<void>;
-    /** Negatively acknowledge one or more deliveries (`Basic.Nack`). @since 0.0.0-alpha.2 */
+    /**
+     * Negatively acknowledge one or more deliveries (`Basic.Nack`).
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * const msg = await ch.get("tasks");
+     * if (msg) await ch.nack(msg.deliveryTag, false, true);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     nack(deliveryTag: number | bigint, multiple?: boolean, requeue?: boolean): Promise<void>;
-    /** Configure channel QoS prefetch count (`Basic.Qos`). @since 0.0.0-alpha.2 */
+    /**
+     * Configure channel QoS prefetch count (`Basic.Qos`).
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * await ch.qos(10);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     qos(prefetchCount: number, global?: boolean): Promise<void>;
-    /** Close this AMQP channel. Idempotent. @since 0.0.0-alpha.2 */
+    /**
+     * Close this AMQP channel. Idempotent.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * const ch = await conn.createChannel();
+     * await ch.close();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     close(): Promise<void>;
-    /** Close the channel asynchronously when disposed via `await using`. @since 0.0.0-alpha.2 */
+    /**
+     * Close the channel asynchronously when disposed via `await using`.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * await ch.declareQueue("tasks");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     [Symbol.asyncDispose](): Promise<void>;
   }
 
@@ -312,11 +505,46 @@ declare module "vael:amqp" {
    * @since 0.0.0-alpha.2
    */
   export interface AmqpConnection {
-    /** Open a new multiplexed `AmqpChannel` on this connection. @since 0.0.0-alpha.2 */
+    /**
+     * Open a new multiplexed `AmqpChannel` on this connection.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * await ch.qos(16);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     createChannel(): Promise<AmqpChannel>;
-    /** Close the AMQP connection and all open channels. Idempotent. @since 0.0.0-alpha.2 */
+    /**
+     * Close the AMQP connection and all open channels. Idempotent.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * const conn = await connect({ host: "127.0.0.1" });
+     * await conn.close();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     close(): Promise<void>;
-    /** Close the connection asynchronously when disposed via `await using`. @since 0.0.0-alpha.2 */
+    /**
+     * Close the connection asynchronously when disposed via `await using`.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:amqp";
+     *
+     * await using conn = await connect({ host: "127.0.0.1" });
+     * await using ch = await conn.createChannel();
+     * await ch.publish("", "tasks", "hello");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     [Symbol.asyncDispose](): Promise<void>;
   }
 
@@ -327,6 +555,28 @@ declare module "vael:amqp" {
    * @returns Promise resolving to a connected `AmqpConnection`.
    * @throws {TypeError} on invalid argument types.
    * @throws {AmqpError} on connection, authentication, TLS, or timeout failures.
+   * @example
+   * ```ts
+   * import { connect } from "vael:amqp";
+   *
+   * await using conn = await connect({ host: "127.0.0.1", port: 5672 });
+   * await using ch = await conn.createChannel();
+   * await ch.declareQueue("tasks", { durable: true });
+   * ```
+   * @example
+   * ```ts
+   * import { connect } from "vael:amqp";
+   *
+   * await using conn = await connect({
+   *   host: "rmq.example.internal",
+   *   port: 5671,
+   *   tls: true,
+   *   vhost: "/prod",
+   *   username: "svc",
+   *   password: "secret",
+   * });
+   * await using ch = await conn.createChannel();
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function connect(options: AmqpConnectOptions): Promise<AmqpConnection>;

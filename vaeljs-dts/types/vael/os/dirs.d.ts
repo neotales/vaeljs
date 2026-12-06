@@ -120,6 +120,12 @@ declare module "vael:os/dirs" {
    *
    * @returns Absolute home directory path, or `null`.
    * @throws {TypeError} when any argument is supplied.
+   * @example
+   * ```ts
+   * import { homeDir } from "vael:os/dirs";
+   *
+   * console.log(homeDir());
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function homeDir(): string | null;
@@ -131,6 +137,12 @@ declare module "vael:os/dirs" {
    *
    * @returns Configuration directory path, or `null`.
    * @throws {TypeError} when any argument is supplied.
+   * @example
+   * ```ts
+   * import { configDir } from "vael:os/dirs";
+   *
+   * console.log(configDir());
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function configDir(): string | null;
@@ -142,6 +154,12 @@ declare module "vael:os/dirs" {
    *
    * @returns Data directory path, or `null`.
    * @throws {TypeError} when any argument is supplied.
+   * @example
+   * ```ts
+   * import { dataDir } from "vael:os/dirs";
+   *
+   * console.log(dataDir());
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function dataDir(): string | null;
@@ -153,6 +171,12 @@ declare module "vael:os/dirs" {
    *
    * @returns Local data directory path, or `null`.
    * @throws {TypeError} when any argument is supplied.
+   * @example
+   * ```ts
+   * import { localDataDir } from "vael:os/dirs";
+   *
+   * console.log(localDataDir());
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function localDataDir(): string | null;
@@ -164,6 +188,12 @@ declare module "vael:os/dirs" {
    *
    * @returns Cache directory path, or `null`.
    * @throws {TypeError} when any argument is supplied.
+   * @example
+   * ```ts
+   * import { cacheDir } from "vael:os/dirs";
+   *
+   * console.log(cacheDir());
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function cacheDir(): string | null;
@@ -174,6 +204,12 @@ declare module "vael:os/dirs" {
    *
    * @returns State directory path, or `null`.
    * @throws {TypeError} when any argument is supplied.
+   * @example
+   * ```ts
+   * import { stateDir } from "vael:os/dirs";
+   *
+   * console.log(stateDir());
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function stateDir(): string | null;
@@ -184,6 +220,12 @@ declare module "vael:os/dirs" {
    *
    * @returns Runtime directory path, or `null`.
    * @throws {TypeError} when any argument is supplied.
+   * @example
+   * ```ts
+   * import { runtimeDir } from "vael:os/dirs";
+   *
+   * console.log(runtimeDir());
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function runtimeDir(): string | null;
@@ -208,6 +250,12 @@ declare module "vael:os/dirs" {
    *
    * @returns Desktop directory path, or `null`.
    * @throws {TypeError} when any argument is supplied.
+   * @example
+   * ```ts
+   * import { desktopDir } from "vael:os/dirs";
+   *
+   * console.log(desktopDir());
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function desktopDir(): string | null;
@@ -217,6 +265,12 @@ declare module "vael:os/dirs" {
    *
    * @returns Documents directory path, or `null`.
    * @throws {TypeError} when any argument is supplied.
+   * @example
+   * ```ts
+   * import { documentsDir } from "vael:os/dirs";
+   *
+   * console.log(documentsDir());
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function documentsDir(): string | null;
@@ -226,6 +280,12 @@ declare module "vael:os/dirs" {
    *
    * @returns Downloads directory path, or `null`.
    * @throws {TypeError} when any argument is supplied.
+   * @example
+   * ```ts
+   * import { downloadsDir } from "vael:os/dirs";
+   *
+   * console.log(downloadsDir());
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function downloadsDir(): string | null;
@@ -235,6 +295,12 @@ declare module "vael:os/dirs" {
    *
    * @returns Pictures directory path, or `null`.
    * @throws {TypeError} when any argument is supplied.
+   * @example
+   * ```ts
+   * import { picturesDir } from "vael:os/dirs";
+   *
+   * console.log(picturesDir());
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function picturesDir(): string | null;
@@ -273,6 +339,13 @@ declare module "vael:os/dirs" {
    *
    * const tmp = specialFolder("Temp");
    * console.log(tmp);
+   * ```
+   * @example
+   * ```ts
+   * import { specialFolder } from "vael:os/dirs";
+   *
+   * const appData = specialFolder("ApplicationData");
+   * console.log(appData ?? "unavailable");
    * ```
    * @since 0.0.0-alpha.2
    */

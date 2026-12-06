@@ -12,21 +12,8 @@
 //! constructed once per context from their factories with native QuickJS host
 //! hooks.
 
-#[cfg(any(
-    feature = "vael-crypto",
-    feature = "vael-exec",
-    feature = "vael-test",
-    feature = "vael-ssh",
-    feature = "virtual-fs",
-    all(feature = "timers", not(target_arch = "wasm32"))
-))]
 use std::cell::RefCell;
-#[cfg(any(
-    feature = "vael-exec",
-    feature = "vael-test",
-    feature = "virtual-fs",
-    all(feature = "timers", not(target_arch = "wasm32"))
-))]
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use rquickjs::{
@@ -62,6 +49,15 @@ pub(super) struct VaelState {
     /// The frozen public `vael:crypto` object, when the feature is selected.
     #[cfg(feature = "vael-crypto")]
     pub(super) crypto: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:db` object, when `vael-db` is enabled (and not virtual-fs).
+    #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
+    pub(super) db: RefCell<Option<Persistent<Object<'static>>>>,
+    /// The frozen public `vael:db/migrate` object, when `vael-db` is enabled (and not virtual-fs).
+    #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
+    pub(super) db_migrate: RefCell<Option<Persistent<Object<'static>>>>,
+    /// Per-context database connection & transaction registry.
+    #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
+    pub(super) db_state: RefCell<crate::db::DbState>,
     /// The frozen public `vael:error` object, when selected.
     #[cfg(feature = "vael-error")]
     pub(super) error: Option<Persistent<Object<'static>>>,
@@ -77,6 +73,9 @@ pub(super) struct VaelState {
     /// Per-context bounded table of open incremental hashes / HMACs.
     #[cfg(feature = "vael-crypto")]
     pub(super) digest_table: RefCell<vaeljs_std::crypto::hash::DigestTable>,
+    /// Shared pending job & byte budget for `*Async` `vael:crypto` helpers.
+    #[cfg(feature = "vael-crypto")]
+    pub(super) crypto_async_budget: std::sync::Arc<crate::crypto::CryptoAsyncBudget>,
     /// Internal QuickJS class ID for `SharedArrayBuffer`, if available.
     #[cfg(any(
         feature = "vael-archive",
@@ -96,9 +95,16 @@ pub(super) struct VaelState {
     /// the QuickJS context drops.
     #[cfg(feature = "vael-exec")]
     pub(super) exec_locks: Rc<RefCell<crate::exec::ExecLockTable>>,
+    /// Per-context handle table of active spawned child processes, killed and
+    /// reaped when the QuickJS context drops.
+    #[cfg(feature = "vael-exec")]
+    pub(super) exec_children: Rc<RefCell<crate::exec::ExecChildTable>>,
     /// The frozen public `vael:fetch` object, when the feature is selected.
     #[cfg(feature = "vael-fetch")]
     pub(super) fetch: Option<Persistent<Object<'static>>>,
+    /// Active async download slot counter capped at `MAX_OPEN_DOWNLOADS`.
+    #[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+    pub(super) open_downloads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// The frozen public `vael:fmt` object, when the feature is selected.
     #[cfg(feature = "vael-fmt")]
     pub(super) fmt: Option<Persistent<Object<'static>>>,
@@ -191,7 +197,7 @@ pub(super) struct VaelState {
     /// Per-context handle table of open SSH connections, dropped when the
     /// QuickJS context drops.
     #[cfg(feature = "vael-ssh")]
-    pub(super) ssh_state: RefCell<vaeljs_std::ssh::SshState>,
+    pub(super) ssh_state: RefCell<crate::ssh::LiteSshState>,
     /// The frozen public `vael:strings` object, when the feature is selected.
     #[cfg(feature = "vael-strings")]
     pub(super) strings: Option<Persistent<Object<'static>>>,
@@ -237,11 +243,15 @@ pub(super) struct VaelState {
     /// The frozen public `vael:uuid/v7` object, when the feature is selected.
     #[cfg(feature = "vael-uuid")]
     pub(super) uuid_v7: Option<Persistent<Object<'static>>>,
-    /// Shared native timer queue for `vael:test` unsettled checks.
-    #[cfg(all(feature = "timers", feature = "vael-test", not(target_arch = "wasm32")))]
-    pub(super) timers: Rc<RefCell<crate::timers::TimerQueue>>,
+    /// Shared host event-loop reactor (timers, completions, worker pool).
+    #[allow(dead_code)]
+    pub(super) reactor: Rc<RefCell<crate::reactor::HostReactor>>,
+    /// Frozen snapshots of embedder `vael:*` host modules (including opt-in overrides).
+    pub(super) host_modules: RefCell<BTreeMap<String, Persistent<Object<'static>>>>,
+    /// Specifiers currently included in `list`.
+    pub(super) list_entries: RefCell<Vec<String>>,
     /// The frozen canonical module list returned for every call.
-    pub(super) list: Persistent<Array<'static>>,
+    pub(super) list: RefCell<Persistent<Array<'static>>>,
 }
 
 // `VaelState` holds no `'js` value directly: `Persistent` is runtime-rooted and
@@ -263,9 +273,7 @@ pub(super) fn install<'js>(
     force_tty: Option<bool>,
     #[cfg(feature = "virtual-fs")] virtual_fs: Option<&Rc<RefCell<crate::virtual_fs::VirtualFs>>>,
     #[cfg(feature = "vael-test")] rejections: &Rc<RefCell<crate::runtime::RejectionState>>,
-    #[cfg(all(feature = "timers", not(target_arch = "wasm32")))] timers: &Rc<
-        RefCell<crate::timers::TimerQueue>,
-    >,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
 ) -> Result<()> {
     #[cfg(not(any(feature = "vael-ansi", feature = "vael-fmt", feature = "vael-test")))]
     let _ = stdout;
@@ -273,12 +281,14 @@ pub(super) fn install<'js>(
     let _ = stderr;
     #[cfg(not(feature = "vael-ansi"))]
     let _ = force_tty;
+    #[cfg(not(all(feature = "timers", not(target_arch = "wasm32"))))]
+    let _ = reactor;
     #[cfg(all(
         feature = "timers",
         not(target_arch = "wasm32"),
         not(any(feature = "vael-concurrency", feature = "vael-test"))
     ))]
-    let _ = timers;
+    let _ = reactor;
     #[cfg(feature = "virtual-fs")]
     let in_virtual_fs = virtual_fs.is_some();
     #[cfg(not(feature = "virtual-fs"))]
@@ -311,7 +321,7 @@ pub(super) fn install<'js>(
             error_obj,
             results_obj,
             #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
-            timers,
+            reactor,
         )?)
     };
     #[cfg(feature = "vael-resilience")]
@@ -356,6 +366,8 @@ pub(super) fn install<'js>(
     };
     #[cfg(feature = "vael-exec")]
     let exec_locks = Rc::new(RefCell::new(crate::exec::ExecLockTable::new()));
+    #[cfg(feature = "vael-exec")]
+    let exec_children = Rc::new(RefCell::new(crate::exec::ExecChildTable::new()));
     #[cfg(feature = "vael-exec")]
     let exec: Option<Object<'js>> = if !in_virtual_fs {
         Some(super::exec::object(ctx, &exec_locks)?)
@@ -466,7 +478,14 @@ pub(super) fn install<'js>(
         Persistent::save(ctx, ctor)
     };
     #[cfg(feature = "vael-test")]
-    let (test_module, test_ensure_handler) = build_test(ctx, stdout, stderr, rejections)?;
+    let (test_module, test_ensure_handler) = build_test(
+        ctx,
+        stdout,
+        stderr,
+        rejections,
+        #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+        reactor,
+    )?;
     #[cfg(feature = "vael-uuid")]
     let uuid_objects = super::uuid::objects(ctx)?;
 
@@ -533,6 +552,13 @@ pub(super) fn install<'js>(
     #[cfg(feature = "vael-crypto")]
     if crypto.is_some() {
         list.set(index, super::crypto::SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
+    if !in_virtual_fs {
+        list.set(index, vaeljs_builtins::db::SPECIFIER)?;
+        index += 1;
+        list.set(index, vaeljs_builtins::db::MIGRATE_SPECIFIER)?;
         index += 1;
     }
     #[cfg(feature = "vael-error")]
@@ -647,7 +673,13 @@ pub(super) fn install<'js>(
         index += 1;
     }
     let _ = index;
+    let mut list_entries = Vec::with_capacity(list.len());
+    for entry in list.iter::<String>() {
+        list_entries.push(entry?);
+    }
     freeze(ctx, list.as_object())?;
+    #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
+    let db_state = crate::db::DbState::new(ctx)?;
 
     ctx.store_userdata(VaelState {
         #[cfg(feature = "vael-ansi")]
@@ -664,6 +696,12 @@ pub(super) fn install<'js>(
         console: console.map(|console| Persistent::save(ctx, console)),
         #[cfg(feature = "vael-crypto")]
         crypto: crypto.map(|crypto| Persistent::save(ctx, crypto)),
+        #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
+        db: RefCell::new(None),
+        #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
+        db_migrate: RefCell::new(None),
+        #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
+        db_state: RefCell::new(db_state),
         #[cfg(feature = "vael-error")]
         error: error.map(|error| Persistent::save(ctx, error)),
         #[cfg(feature = "vael-crypto")]
@@ -674,6 +712,8 @@ pub(super) fn install<'js>(
         cipher_table: RefCell::new(vaeljs_std::crypto::cipher::CipherTable::default()),
         #[cfg(feature = "vael-crypto")]
         digest_table: RefCell::new(vaeljs_std::crypto::hash::DigestTable::default()),
+        #[cfg(feature = "vael-crypto")]
+        crypto_async_budget: std::sync::Arc::new(crate::crypto::CryptoAsyncBudget::default()),
         #[cfg(any(
             feature = "vael-archive",
             feature = "vael-crypto",
@@ -689,8 +729,12 @@ pub(super) fn install<'js>(
         exec: exec.map(|exec| Persistent::save(ctx, exec)),
         #[cfg(feature = "vael-exec")]
         exec_locks,
+        #[cfg(feature = "vael-exec")]
+        exec_children,
         #[cfg(feature = "vael-fetch")]
         fetch: fetch.map(|fetch| Persistent::save(ctx, fetch)),
+        #[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+        open_downloads: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         #[cfg(feature = "vael-fmt")]
         fmt: Some(Persistent::save(ctx, fmt_objects.fmt)),
         #[cfg(feature = "vael-fmt")]
@@ -746,7 +790,7 @@ pub(super) fn install<'js>(
         #[cfg(feature = "vael-ssh")]
         ssh_gc,
         #[cfg(feature = "vael-ssh")]
-        ssh_state: RefCell::new(vaeljs_std::ssh::SshState::new()),
+        ssh_state: RefCell::new(crate::ssh::LiteSshState::new()),
         #[cfg(feature = "vael-strings")]
         strings: strings.map(|strings| Persistent::save(ctx, strings)),
         #[cfg(feature = "vael-strings")]
@@ -775,11 +819,24 @@ pub(super) fn install<'js>(
         uuid_v4: Some(Persistent::save(ctx, uuid_objects.v4)),
         #[cfg(feature = "vael-uuid")]
         uuid_v7: Some(Persistent::save(ctx, uuid_objects.v7)),
-        #[cfg(all(feature = "timers", feature = "vael-test", not(target_arch = "wasm32")))]
-        timers: Rc::clone(timers),
-        list: Persistent::save(ctx, list),
+        reactor: Rc::clone(reactor),
+        host_modules: RefCell::new(BTreeMap::new()),
+        list_entries: RefCell::new(list_entries),
+        list: RefCell::new(Persistent::save(ctx, list)),
     })
     .map_err(|_| rquickjs::Error::Unknown)?;
+
+    #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
+    if !in_virtual_fs {
+        let (db_obj, db_migrate_obj) = crate::db::install_modules(ctx)?;
+        freeze(ctx, &db_obj)?;
+        freeze(ctx, &db_migrate_obj)?;
+        let state = ctx
+            .userdata::<VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        *state.db.borrow_mut() = Some(Persistent::save(ctx, db_obj));
+        *state.db_migrate.borrow_mut() = Some(Persistent::save(ctx, db_migrate_obj));
+    }
 
     let vael = Object::new(ctx.clone())?;
     vael.prop("engine", "vael-lite")?;
@@ -930,8 +987,8 @@ fn build_concurrency<'js>(
     ctx: &Ctx<'js>,
     error: &Object<'js>,
     results: &Object<'js>,
-    #[cfg(all(feature = "timers", not(target_arch = "wasm32")))] timers: &Rc<
-        RefCell<crate::timers::TimerQueue>,
+    #[cfg(all(feature = "timers", not(target_arch = "wasm32")))] reactor: &Rc<
+        RefCell<crate::reactor::HostReactor>,
     >,
 ) -> Result<Object<'js>> {
     let factory: Function<'js> = ctx.eval(vaeljs_builtins::concurrency::INSTALLER_SOURCE)?;
@@ -944,7 +1001,7 @@ fn build_concurrency<'js>(
     )?;
     #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
     {
-        let schedule_timers = Rc::clone(timers);
+        let schedule_reactor = Rc::clone(reactor);
         host.set(
             "createTimer",
             Function::new(
@@ -967,18 +1024,18 @@ fn build_concurrency<'js>(
                         ));
                     };
                     let unref = unref.0.and_then(|v| v.as_bool()).unwrap_or(false);
-                    schedule_timers
+                    schedule_reactor
                         .borrow_mut()
-                        .schedule(&ctx, delay_ms, callback, unref)
+                        .schedule_timer(&ctx, delay_ms, callback, unref)
                 },
             )?,
         )?;
-        let cancel_timers = Rc::clone(timers);
+        let cancel_reactor = Rc::clone(reactor);
         host.set(
             "cancelTimer",
             Function::new(ctx.clone(), move |id: Opt<Value<'js>>| -> bool {
                 match id.0.and_then(|v| v.as_number().filter(|_| v.is_number())) {
-                    Some(num) => cancel_timers.borrow_mut().cancel(num),
+                    Some(num) => cancel_reactor.borrow_mut().cancel_timer(num),
                     None => false,
                 }
             })?,
@@ -1039,6 +1096,9 @@ fn build_test<'js>(
     stdout: Option<&crate::runtime::StdoutSink>,
     stderr: Option<&crate::runtime::StdoutSink>,
     rejections: &Rc<RefCell<crate::runtime::RejectionState>>,
+    #[cfg(all(feature = "timers", not(target_arch = "wasm32")))] reactor: &Rc<
+        RefCell<crate::reactor::HostReactor>,
+    >,
 ) -> Result<(Object<'js>, Function<'js>)> {
     let factory: Function<'js> = ctx.eval(vaeljs_builtins::test::FACTORY_SOURCE)?;
     let host = Object::new(ctx.clone())?;
@@ -1073,6 +1133,53 @@ fn build_test<'js>(
             crate::runtime::flush_unhandled_rejections(&ctx, &flush_rejections)
         })?,
     )?;
+    #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+    {
+        let schedule_reactor = Rc::clone(reactor);
+        // 6-arg adapter matching `vaeljs-builtins/src/test.js`:
+        // `(callback, delayMs, _arg, _repeat, isRefed, _extra)`.
+        host.set(
+            "createTimer",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      callback: Opt<Value<'js>>,
+                      delay_ms: Opt<Value<'js>>,
+                      _arg: Opt<Value<'js>>,
+                      _repeat: Opt<Value<'js>>,
+                      is_refed: Opt<Value<'js>>,
+                      _extra: Opt<Value<'js>>|
+                      -> Result<f64> {
+                    let Some(callback) = callback.0.and_then(|v| v.into_function()) else {
+                        return Err(Exception::throw_type(
+                            &ctx,
+                            "timer callback must be a function",
+                        ));
+                    };
+                    let delay_ms = delay_ms
+                        .0
+                        .and_then(|v| v.as_number().filter(|_| v.is_number()))
+                        .ok_or_else(|| {
+                            Exception::throw_type(&ctx, "timer delay must be a number")
+                        })?;
+                    let is_refed = is_refed.0.and_then(|v| v.as_bool()).unwrap_or(true);
+                    schedule_reactor
+                        .borrow_mut()
+                        .schedule_timer(&ctx, delay_ms, callback, !is_refed)
+                },
+            )?,
+        )?;
+        let cancel_reactor = Rc::clone(reactor);
+        host.set(
+            "cancelTimer",
+            Function::new(ctx.clone(), move |id: Opt<Value<'js>>| -> bool {
+                match id.0.and_then(|v| v.as_number().filter(|_| v.is_number())) {
+                    Some(num) => cancel_reactor.borrow_mut().cancel_timer(num),
+                    None => false,
+                }
+            })?,
+        )?;
+    }
     let harness: Object<'js> = factory.call((host,))?;
     let module: Object<'js> = harness.get("module")?;
     let ensure_handler: Function<'js> = harness.get("ensureHandler")?;
@@ -1093,15 +1200,15 @@ fn test_set_rejection_handler<'js>(ctx: Ctx<'js>, handler: Opt<Value<'js>>) -> R
 
 #[cfg(feature = "vael-test")]
 fn test_is_job_pending(ctx: Ctx<'_>) -> bool {
-    #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+    #[cfg(not(target_arch = "wasm32"))]
     {
         if crate::runtime::is_job_pending(&ctx) {
             return true;
         }
         ctx.userdata::<VaelState>()
-            .is_some_and(|state| state.timers.borrow().has_active_refed())
+            .is_some_and(|state| state.reactor.borrow().has_active_refed_work())
     }
-    #[cfg(not(all(feature = "timers", not(target_arch = "wasm32"))))]
+    #[cfg(target_arch = "wasm32")]
     crate::runtime::is_job_pending(&ctx)
 }
 
@@ -1117,6 +1224,9 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
     let state = ctx
         .userdata::<VaelState>()
         .ok_or(rquickjs::Error::Unknown)?;
+    if let Some(host_obj) = state.host_modules.borrow().get(&name) {
+        return Ok(host_obj.clone().restore(&ctx)?.into_value());
+    }
     #[cfg(feature = "vael-ansi")]
     if name == vaeljs_builtins::ansi::SPECIFIER {
         let Some(ansi) = state.ansi.as_ref() else {
@@ -1165,6 +1275,22 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
             return Ok(Value::new_undefined(ctx.clone()));
         };
         return Ok(crypto.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
+    if name == vaeljs_builtins::db::SPECIFIER {
+        let db_guard = state.db.borrow();
+        let Some(db) = db_guard.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(db.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
+    if name == vaeljs_builtins::db::MIGRATE_SPECIFIER {
+        let migrate_guard = state.db_migrate.borrow();
+        let Some(migrate) = migrate_guard.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(migrate.clone().restore(&ctx)?.into_value());
     }
     #[cfg(feature = "vael-error")]
     if name == vaeljs_builtins::error::SPECIFIER {
@@ -1329,33 +1455,157 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
         };
         return Ok(uuid_v7.clone().restore(&ctx)?.into_value());
     }
+    Ok(Value::new_undefined(ctx.clone()))
+}
+
+/// Returns the list of built-in `vael:*` specifiers active for a runtime
+/// configured with `in_virtual_fs`.
+pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
+    #[allow(unused_mut)]
+    let mut specs = Vec::new();
+    #[cfg(feature = "vael-ansi")]
+    specs.push(vaeljs_builtins::ansi::SPECIFIER);
+    #[cfg(feature = "vael-archive")]
+    if !in_virtual_fs {
+        specs.push(super::archive::SPECIFIER);
+    }
+    #[cfg(feature = "vael-assert")]
+    specs.push(vaeljs_builtins::assert::SPECIFIER);
+    #[cfg(feature = "vael-chars")]
+    specs.push(vaeljs_builtins::chars::SPECIFIER);
+    #[cfg(feature = "vael-concurrency")]
+    specs.push(vaeljs_builtins::concurrency::SPECIFIER);
+    #[cfg(feature = "vael-console")]
+    specs.push(vaeljs_builtins::console::SPECIFIER);
+    #[cfg(feature = "vael-crypto")]
+    specs.push(super::crypto::SPECIFIER);
+    #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
+    if !in_virtual_fs {
+        specs.push(vaeljs_builtins::db::SPECIFIER);
+        specs.push(vaeljs_builtins::db::MIGRATE_SPECIFIER);
+    }
+    #[cfg(feature = "vael-error")]
+    specs.push(vaeljs_builtins::error::SPECIFIER);
+    #[cfg(feature = "vael-exec")]
+    if !in_virtual_fs {
+        specs.push(super::exec::SPECIFIER);
+    }
+    #[cfg(feature = "vael-fetch")]
+    if !in_virtual_fs {
+        specs.push(super::fetch::SPECIFIER);
+    }
+    #[cfg(feature = "vael-fmt")]
+    {
+        specs.push(vaeljs_builtins::fmt::SPECIFIER);
+        specs.push(vaeljs_builtins::fmt::BYTES_SPECIFIER);
+        specs.push(vaeljs_builtins::fmt::DURATION_SPECIFIER);
+        specs.push(vaeljs_builtins::fmt::INSPECT_SPECIFIER);
+        specs.push(vaeljs_builtins::fmt::PRINTF_SPECIFIER);
+        specs.push(vaeljs_builtins::fmt::STRIP_ANSI_CODE_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-fs", not(feature = "virtual-fs")))]
+    {
+        let _ = in_virtual_fs;
+        specs.push(vaeljs_std::fs::SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-fs", feature = "virtual-fs"))]
+    {
+        specs.push(vaeljs_std::fs::SPECIFIER);
+    }
+    #[cfg(all(feature = "virtual-fs", not(feature = "vael-fs")))]
+    if in_virtual_fs {
+        specs.push(super::virtual_fs::SPECIFIER);
+    }
+    #[cfg(feature = "vael-fs")]
+    if !in_virtual_fs {
+        specs.push(super::fs_acl::SPECIFIER);
+    }
+    #[cfg(feature = "vael-os")]
+    {
+        specs.push(super::os::SPECIFIER);
+        specs.push(super::os::DIRS_SPECIFIER);
+    }
+    #[cfg(feature = "vael-path")]
+    specs.push(vaeljs_builtins::path::SPECIFIER);
+    #[cfg(feature = "vael-resilience")]
+    {
+        specs.push(vaeljs_builtins::resilience::SPECIFIER);
+        specs.push(vaeljs_builtins::resilience::HTTP_SPECIFIER);
+    }
+    #[cfg(feature = "vael-results")]
+    specs.push(vaeljs_builtins::results::SPECIFIER);
+    #[cfg(feature = "vael-slices")]
+    specs.push(vaeljs_builtins::slices::SPECIFIER);
+    #[cfg(feature = "vael-ssh")]
+    if !in_virtual_fs {
+        specs.push(vaeljs_std::ssh::SPECIFIER);
+    }
+    #[cfg(feature = "vael-strings")]
+    specs.push(vaeljs_builtins::strings::SPECIFIER);
+    #[cfg(feature = "vael-template")]
+    specs.push(super::template::SPECIFIER);
+    #[cfg(feature = "vael-test")]
+    specs.push(vaeljs_builtins::test::SPECIFIER);
+    #[cfg(feature = "vael-uuid")]
+    {
+        specs.push(vaeljs_builtins::uuid::SPECIFIER);
+        specs.push(vaeljs_builtins::uuid::V4_SPECIFIER);
+        specs.push(vaeljs_builtins::uuid::V7_SPECIFIER);
+    }
     #[cfg(not(any(
-        feature = "vael-ansi",
         feature = "vael-archive",
-        feature = "vael-assert",
-        feature = "vael-chars",
-        feature = "vael-concurrency",
-        feature = "vael-console",
-        feature = "vael-crypto",
-        feature = "vael-error",
+        feature = "vael-db",
         feature = "vael-exec",
         feature = "vael-fetch",
-        feature = "vael-fmt",
         feature = "vael-fs",
-        feature = "vael-os",
-        feature = "vael-path",
-        feature = "vael-resilience",
-        feature = "vael-results",
-        feature = "vael-slices",
         feature = "vael-ssh",
-        feature = "vael-strings",
-        feature = "vael-template",
-        feature = "vael-test",
-        feature = "vael-uuid",
         feature = "virtual-fs"
     )))]
-    let _ = (&state, &name);
-    Ok(Value::new_undefined(ctx.clone()))
+    let _ = in_virtual_fs;
+    specs
+}
+
+/// Registers (or overrides) a `vael:*` embedder [`HostModule`] namespace in
+/// `Vael.getBuiltInModule` and `Vael.getBuiltInModulesList`.
+pub(super) fn register_host_module<'js>(
+    ctx: &Ctx<'js>,
+    specifier: &str,
+    namespace: &Object<'js>,
+) -> Result<()> {
+    let snapshot = Object::new(ctx.clone())?;
+    for entry in namespace.props::<String, Value<'js>>() {
+        let (key, val) = entry?;
+        snapshot.set(key, val)?;
+    }
+    freeze(ctx, &snapshot)?;
+
+    let state = ctx
+        .userdata::<VaelState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    state
+        .host_modules
+        .borrow_mut()
+        .insert(specifier.to_owned(), Persistent::save(ctx, snapshot));
+
+    let mut added = false;
+    {
+        let mut entries = state.list_entries.borrow_mut();
+        if !entries.iter().any(|existing| existing == specifier) {
+            entries.push(specifier.to_owned());
+            entries.sort();
+            added = true;
+        }
+    }
+    if added {
+        let entries = state.list_entries.borrow();
+        let next_list = Array::new(ctx.clone())?;
+        for (idx, item) in entries.iter().enumerate() {
+            next_list.set(idx, item.as_str())?;
+        }
+        freeze(ctx, next_list.as_object())?;
+        *state.list.borrow_mut() = Persistent::save(ctx, next_list);
+    }
+    Ok(())
 }
 
 /// Returns the frozen canonical module list.
@@ -1363,7 +1613,7 @@ fn get_builtin_list<'js>(ctx: Ctx<'js>) -> Result<Value<'js>> {
     let state = ctx
         .userdata::<VaelState>()
         .ok_or(rquickjs::Error::Unknown)?;
-    Ok(state.list.clone().restore(&ctx)?.into_value())
+    Ok(state.list.borrow().clone().restore(&ctx)?.into_value())
 }
 
 /// Freezes an object with the realm's `Object.freeze` intrinsic.

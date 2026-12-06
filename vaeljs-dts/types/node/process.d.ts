@@ -84,6 +84,14 @@ declare module "node:process" {
    * @param directory Target directory path.
    * @throws {TypeError} when `directory` is not a string.
    * @throws {Error} with `code` `"ENOENT"`, `"ENOTDIR"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * @example
+   * ```ts
+   * import { chdir, cwd } from "node:process";
+   *
+   * const prev = cwd();
+   * chdir("/tmp");
+   * chdir(prev);
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function chdir(directory: string): void;
@@ -160,21 +168,106 @@ declare module "node:process" {
     readonly fd: number;
     /** Whether the stream is connected to an interactive terminal (TTY). @since 0.0.0-alpha.2 */
     readonly isTTY?: boolean;
-    /** Set character encoding for decoded data events. @since 0.0.0-alpha.2 */
+    /**
+     * Set character encoding for decoded data events.
+     *
+     * @example
+     * ```ts
+     * import { stdin } from "node:process";
+     *
+     * stdin.setEncoding("utf8");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setEncoding(encoding: string): this;
-    /** Read buffered data synchronously if available. @since 0.0.0-alpha.2 */
+    /**
+     * Read buffered data synchronously if available.
+     *
+     * @example
+     * ```ts
+     * import { stdin } from "node:process";
+     *
+     * const chunk = stdin.read(64);
+     * console.log(chunk);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     read(size?: number): unknown;
-    /** Pause data events. @since 0.0.0-alpha.2 */
+    /**
+     * Pause data events.
+     *
+     * @example
+     * ```ts
+     * import { stdin } from "node:process";
+     *
+     * stdin.pause();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     pause(): this;
-    /** Resume data events. @since 0.0.0-alpha.2 */
+    /**
+     * Resume data events.
+     *
+     * @example
+     * ```ts
+     * import { stdin } from "node:process";
+     *
+     * stdin.resume();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resume(): this;
-    /** Register a stream event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register a stream event listener.
+     *
+     * @example
+     * ```ts
+     * import { stdin } from "node:process";
+     *
+     * stdin.on("data", (chunk) => console.log(chunk));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     on(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Register a one-time stream event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register a one-time stream event listener.
+     *
+     * @example
+     * ```ts
+     * import { stdin } from "node:process";
+     *
+     * stdin.once("end", () => console.log("EOF"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     once(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Remove a stream event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Remove a stream event listener.
+     *
+     * @example
+     * ```ts
+     * import { stdin } from "node:process";
+     *
+     * const onData = (chunk: unknown) => console.log(chunk);
+     * stdin.on("data", onData);
+     * stdin.off("data", onData);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     off(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Iterate asynchronously over stdin chunks. @since 0.0.0-alpha.2 */
+    /**
+     * Iterate asynchronously over stdin chunks.
+     *
+     * @example
+     * ```ts
+     * import { stdin } from "node:process";
+     *
+     * for await (const chunk of stdin) {
+     *   console.log(chunk);
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     [Symbol.asyncIterator](): AsyncIterableIterator<any>;
   }
 
@@ -198,6 +291,20 @@ declare module "node:process" {
      * @param chunk String or byte view to write.
      * @param callback Optional completion callback.
      * @returns `true` if flushed immediately, `false` under backpressure.
+     * @example
+     * ```ts
+     * import { stdout } from "node:process";
+     *
+     * stdout.write("hello\n");
+     * ```
+     * @example
+     * ```ts
+     * import { stdout } from "node:process";
+     *
+     * stdout.write("hello\n", "utf8", () => {
+     *   console.log("flushed");
+     * });
+     * ```
      * @since 0.0.0-alpha.2
      */
     write(chunk: string | Uint8Array | ArrayBufferView, callback?: (err?: Error | null) => void): boolean;
@@ -215,11 +322,43 @@ declare module "node:process" {
       encoding: string,
       callback?: (err?: Error | null) => void,
     ): boolean;
-    /** Register a stream event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register a stream event listener.
+     *
+     * @example
+     * ```ts
+     * import { stdout } from "node:process";
+     *
+     * stdout.on("drain", () => console.log("drained"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     on(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Register a one-time stream event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register a one-time stream event listener.
+     *
+     * @example
+     * ```ts
+     * import { stderr } from "node:process";
+     *
+     * stderr.once("drain", () => console.log("stderr ready"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     once(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Remove a stream event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Remove a stream event listener.
+     *
+     * @example
+     * ```ts
+     * import { stdout } from "node:process";
+     *
+     * const onDrain = () => {};
+     * stdout.on("drain", onDrain);
+     * stdout.off("drain", onDrain);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     off(eventName: string | symbol, listener: (...args: any[]) => void): this;
   }
 
@@ -337,6 +476,14 @@ declare module "node:process" {
    * @param callback Function invoked on the next tick.
    * @param args Additional arguments forwarded to `callback`.
    * @throws {TypeError} when `callback` is not a function.
+   * @example
+   * ```ts
+   * import { nextTick } from "node:process";
+   *
+   * nextTick((label: string) => {
+   *   console.log(label);
+   * }, "deferred");
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function nextTick<TArgs extends any[]>(
@@ -347,6 +494,12 @@ declare module "node:process" {
    * Return the number of seconds the current process has been running.
    *
    * @returns Process uptime in seconds.
+   * @example
+   * ```ts
+   * import { uptime } from "node:process";
+   *
+   * console.log(uptime().toFixed(3));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function uptime(): number;
@@ -356,6 +509,14 @@ declare module "node:process" {
    * @param eventName Event name or symbol.
    * @param listener Callback invoked when `eventName` is emitted.
    * @returns The `process` object for chaining.
+   * @example
+   * ```ts
+   * import { on } from "node:process";
+   *
+   * on("beforeExit", (code) => {
+   *   console.log("exiting with", code);
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function on(
@@ -368,6 +529,14 @@ declare module "node:process" {
    * @param eventName Event name or symbol.
    * @param listener Callback invoked at most once.
    * @returns The `process` object for chaining.
+   * @example
+   * ```ts
+   * import { once } from "node:process";
+   *
+   * once("exit", (code) => {
+   *   console.log("exited", code);
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function once(
@@ -380,6 +549,14 @@ declare module "node:process" {
    * @param eventName Event name or symbol.
    * @param listener Listener function to remove.
    * @returns The `process` object for chaining.
+   * @example
+   * ```ts
+   * import { on, off } from "node:process";
+   *
+   * const handler = () => {};
+   * on("custom", handler);
+   * off("custom", handler);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function off(
@@ -392,6 +569,13 @@ declare module "node:process" {
    * @param eventName Event name or symbol.
    * @param args Arguments passed to listeners.
    * @returns `true` if any listeners ran, otherwise `false`.
+   * @example
+   * ```ts
+   * import { on, emit } from "node:process";
+   *
+   * on("app:ready", (port) => console.log("listening on", port));
+   * emit("app:ready", 3000);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function emit(eventName: string | symbol, ...args: any[]): boolean;
@@ -401,6 +585,14 @@ declare module "node:process" {
    * @param eventName Event name or symbol.
    * @param listener Callback invoked when `eventName` is emitted.
    * @returns The `process` object for chaining.
+   * @example
+   * ```ts
+   * import { addListener } from "node:process";
+   *
+   * addListener("unhandledRejection", (reason) => {
+   *   console.error(reason);
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function addListener(
@@ -413,6 +605,14 @@ declare module "node:process" {
    * @param eventName Event name or symbol.
    * @param listener Listener function to remove.
    * @returns The `process` object for chaining.
+   * @example
+   * ```ts
+   * import { addListener, removeListener } from "node:process";
+   *
+   * const fn = () => {};
+   * addListener("custom", fn);
+   * removeListener("custom", fn);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function removeListener(
@@ -424,6 +624,13 @@ declare module "node:process" {
    *
    * @param eventName Optional event name or symbol.
    * @returns The `process` object for chaining.
+   * @example
+   * ```ts
+   * import { on, removeAllListeners } from "node:process";
+   *
+   * on("custom", () => {});
+   * removeAllListeners("custom");
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function removeAllListeners(eventName?: string | symbol): ProcessObject;
@@ -432,6 +639,13 @@ declare module "node:process" {
    *
    * @param eventName Event name or symbol.
    * @returns Array of registered listener functions.
+   * @example
+   * ```ts
+   * import { on, listeners } from "node:process";
+   *
+   * on("custom", () => {});
+   * console.log(listeners("custom").length);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function listeners(eventName: string | symbol): Array<(...args: any[]) => void>;
@@ -441,6 +655,13 @@ declare module "node:process" {
    * @param eventName Event name or symbol.
    * @param listener Optional specific listener to count.
    * @returns Number of matching listeners.
+   * @example
+   * ```ts
+   * import { on, listenerCount } from "node:process";
+   *
+   * on("custom", () => {});
+   * console.log(listenerCount("custom")); // 1
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function listenerCount(

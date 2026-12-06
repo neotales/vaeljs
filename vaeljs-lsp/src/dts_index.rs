@@ -700,7 +700,7 @@ mod tests {
     fn indexes_lite_profile_modules() {
         let index = DtsIndex::build(Profile::Lite);
         assert_eq!(index.vael_specifiers().count(), 32);
-        assert_eq!(index.node_specifiers().count(), 27);
+        assert_eq!(index.node_specifiers().count(), 30);
         assert!(index.module("vael:fs").is_some());
         assert!(index.module("vael:db").is_none());
         assert!(index.module("vael:error").is_some());
@@ -709,7 +709,9 @@ mod tests {
         assert!(index.module("vael:resilience").is_some());
         assert!(index.module("vael:resilience/http").is_some());
         assert!(index.module("node:fs").is_some());
-        assert!(index.module("node:fs/promises").is_none());
+        assert!(index.module("node:fs/promises").is_some());
+        assert!(index.module("node:timers").is_some());
+        assert!(index.module("node:timers/promises").is_some());
     }
 
     #[test]

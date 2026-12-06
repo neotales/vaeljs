@@ -21,6 +21,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is an `ArrayBuffer` or `SharedArrayBuffer`.
+   * @example
+   * ```ts
+   * import { isAnyArrayBuffer } from "node:util/types";
+   *
+   * console.log(isAnyArrayBuffer(new ArrayBuffer(8))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isAnyArrayBuffer(value: unknown): value is ArrayBufferLike;
@@ -29,6 +35,15 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is an `arguments` object.
+   * @example
+   * ```ts
+   * import { isArgumentsObject } from "node:util/types";
+   *
+   * function inspectArgs(..._args: unknown[]) {
+   *   console.log(isArgumentsObject(arguments)); // true
+   * }
+   * inspectArgs(1, 2);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isArgumentsObject(value: unknown): boolean;
@@ -37,6 +52,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is an `ArrayBuffer`.
+   * @example
+   * ```ts
+   * import { isArrayBuffer } from "node:util/types";
+   *
+   * console.log(isArrayBuffer(new ArrayBuffer(4))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isArrayBuffer(value: unknown): value is ArrayBuffer;
@@ -45,6 +66,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is an `ArrayBufferView`.
+   * @example
+   * ```ts
+   * import { isArrayBufferView } from "node:util/types";
+   *
+   * console.log(isArrayBufferView(new Uint8Array(4))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isArrayBufferView(value: unknown): value is ArrayBufferView;
@@ -53,6 +80,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is an async function.
+   * @example
+   * ```ts
+   * import { isAsyncFunction } from "node:util/types";
+   *
+   * console.log(isAsyncFunction(async () => {})); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isAsyncFunction(value: unknown): boolean;
@@ -61,6 +94,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `BigInt64Array`.
+   * @example
+   * ```ts
+   * import { isBigInt64Array } from "node:util/types";
+   *
+   * console.log(isBigInt64Array(new BigInt64Array(2))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isBigInt64Array(value: unknown): value is BigInt64Array;
@@ -69,6 +108,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `BigUint64Array`.
+   * @example
+   * ```ts
+   * import { isBigUint64Array } from "node:util/types";
+   *
+   * console.log(isBigUint64Array(new BigUint64Array(2))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isBigUint64Array(value: unknown): value is BigUint64Array;
@@ -77,6 +122,13 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `Boolean` object wrapper.
+   * @example
+   * ```ts
+   * import { isBooleanObject } from "node:util/types";
+   *
+   * console.log(isBooleanObject(new Boolean(true))); // true
+   * console.log(isBooleanObject(true)); // false
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isBooleanObject(value: unknown): boolean;
@@ -85,6 +137,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a boxed primitive object.
+   * @example
+   * ```ts
+   * import { isBoxedPrimitive } from "node:util/types";
+   *
+   * console.log(isBoxedPrimitive(new Number(42))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isBoxedPrimitive(value: unknown): boolean;
@@ -93,6 +151,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `DataView`.
+   * @example
+   * ```ts
+   * import { isDataView } from "node:util/types";
+   *
+   * console.log(isDataView(new DataView(new ArrayBuffer(8)))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isDataView(value: unknown): value is DataView;
@@ -101,6 +165,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `Date`.
+   * @example
+   * ```ts
+   * import { isDate } from "node:util/types";
+   *
+   * console.log(isDate(new Date())); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isDate(value: unknown): value is Date;
@@ -109,6 +179,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `Float32Array`.
+   * @example
+   * ```ts
+   * import { isFloat32Array } from "node:util/types";
+   *
+   * console.log(isFloat32Array(new Float32Array(4))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isFloat32Array(value: unknown): value is Float32Array;
@@ -117,6 +193,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `Float64Array`.
+   * @example
+   * ```ts
+   * import { isFloat64Array } from "node:util/types";
+   *
+   * console.log(isFloat64Array(new Float64Array(4))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isFloat64Array(value: unknown): value is Float64Array;
@@ -125,6 +207,13 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a generator function.
+   * @example
+   * ```ts
+   * import { isGeneratorFunction } from "node:util/types";
+   *
+   * function* gen() { yield 1; }
+   * console.log(isGeneratorFunction(gen)); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isGeneratorFunction(value: unknown): boolean;
@@ -133,6 +222,13 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a generator object.
+   * @example
+   * ```ts
+   * import { isGeneratorObject } from "node:util/types";
+   *
+   * function* gen() { yield 1; }
+   * console.log(isGeneratorObject(gen())); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isGeneratorObject(value: unknown): boolean;
@@ -141,6 +237,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is an `Int8Array`.
+   * @example
+   * ```ts
+   * import { isInt8Array } from "node:util/types";
+   *
+   * console.log(isInt8Array(new Int8Array(4))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isInt8Array(value: unknown): value is Int8Array;
@@ -149,6 +251,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is an `Int16Array`.
+   * @example
+   * ```ts
+   * import { isInt16Array } from "node:util/types";
+   *
+   * console.log(isInt16Array(new Int16Array(4))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isInt16Array(value: unknown): value is Int16Array;
@@ -157,6 +265,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is an `Int32Array`.
+   * @example
+   * ```ts
+   * import { isInt32Array } from "node:util/types";
+   *
+   * console.log(isInt32Array(new Int32Array(4))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isInt32Array(value: unknown): value is Int32Array;
@@ -165,6 +279,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `Map`.
+   * @example
+   * ```ts
+   * import { isMap } from "node:util/types";
+   *
+   * console.log(isMap(new Map())); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isMap(value: unknown): value is Map<unknown, unknown>;
@@ -173,6 +293,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `Map` iterator.
+   * @example
+   * ```ts
+   * import { isMapIterator } from "node:util/types";
+   *
+   * console.log(isMapIterator(new Map().entries())); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isMapIterator(value: unknown): boolean;
@@ -181,6 +307,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a module namespace object.
+   * @example
+   * ```ts
+   * import * as typesNs from "node:util/types";
+   *
+   * console.log(typesNs.isModuleNamespaceObject(typesNs)); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isModuleNamespaceObject(value: unknown): boolean;
@@ -189,6 +321,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a native `Error`.
+   * @example
+   * ```ts
+   * import { isNativeError } from "node:util/types";
+   *
+   * console.log(isNativeError(new Error("boom"))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isNativeError(value: unknown): value is Error;
@@ -197,6 +335,13 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `Number` object wrapper.
+   * @example
+   * ```ts
+   * import { isNumberObject } from "node:util/types";
+   *
+   * console.log(isNumberObject(new Number(1))); // true
+   * console.log(isNumberObject(1)); // false
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isNumberObject(value: unknown): boolean;
@@ -205,6 +350,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `Promise`.
+   * @example
+   * ```ts
+   * import { isPromise } from "node:util/types";
+   *
+   * console.log(isPromise(Promise.resolve(1))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isPromise(value: unknown): value is Promise<unknown>;
@@ -213,6 +364,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `Proxy`.
+   * @example
+   * ```ts
+   * import { isProxy } from "node:util/types";
+   *
+   * console.log(isProxy(new Proxy({}, {}))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isProxy(value: unknown): boolean;
@@ -221,6 +378,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `RegExp`.
+   * @example
+   * ```ts
+   * import { isRegExp } from "node:util/types";
+   *
+   * console.log(isRegExp(/abc/)); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isRegExp(value: unknown): value is RegExp;
@@ -229,6 +392,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `Set`.
+   * @example
+   * ```ts
+   * import { isSet } from "node:util/types";
+   *
+   * console.log(isSet(new Set([1, 2]))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isSet(value: unknown): value is Set<unknown>;
@@ -237,6 +406,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `Set` iterator.
+   * @example
+   * ```ts
+   * import { isSetIterator } from "node:util/types";
+   *
+   * console.log(isSetIterator(new Set().values())); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isSetIterator(value: unknown): boolean;
@@ -245,6 +420,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `SharedArrayBuffer`.
+   * @example
+   * ```ts
+   * import { isSharedArrayBuffer } from "node:util/types";
+   *
+   * console.log(isSharedArrayBuffer(new SharedArrayBuffer(8))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isSharedArrayBuffer(value: unknown): value is SharedArrayBuffer;
@@ -253,6 +434,13 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `String` object wrapper.
+   * @example
+   * ```ts
+   * import { isStringObject } from "node:util/types";
+   *
+   * console.log(isStringObject(new String("hi"))); // true
+   * console.log(isStringObject("hi")); // false
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isStringObject(value: unknown): boolean;
@@ -261,6 +449,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `Symbol` object wrapper.
+   * @example
+   * ```ts
+   * import { isSymbolObject } from "node:util/types";
+   *
+   * console.log(isSymbolObject(Object(Symbol("id")))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isSymbolObject(value: unknown): boolean;
@@ -269,6 +463,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `TypedArray`.
+   * @example
+   * ```ts
+   * import { isTypedArray } from "node:util/types";
+   *
+   * console.log(isTypedArray(new Int16Array(4))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isTypedArray(value: unknown): value is ArrayBufferView;
@@ -277,6 +477,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `Uint8Array`.
+   * @example
+   * ```ts
+   * import { isUint8Array } from "node:util/types";
+   *
+   * console.log(isUint8Array(new Uint8Array(4))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isUint8Array(value: unknown): value is Uint8Array;
@@ -285,6 +491,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `Uint8ClampedArray`.
+   * @example
+   * ```ts
+   * import { isUint8ClampedArray } from "node:util/types";
+   *
+   * console.log(isUint8ClampedArray(new Uint8ClampedArray(4))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isUint8ClampedArray(value: unknown): value is Uint8ClampedArray;
@@ -293,6 +505,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `Uint16Array`.
+   * @example
+   * ```ts
+   * import { isUint16Array } from "node:util/types";
+   *
+   * console.log(isUint16Array(new Uint16Array(4))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isUint16Array(value: unknown): value is Uint16Array;
@@ -301,6 +519,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `Uint32Array`.
+   * @example
+   * ```ts
+   * import { isUint32Array } from "node:util/types";
+   *
+   * console.log(isUint32Array(new Uint32Array(4))); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isUint32Array(value: unknown): value is Uint32Array;
@@ -309,6 +533,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `WeakMap`.
+   * @example
+   * ```ts
+   * import { isWeakMap } from "node:util/types";
+   *
+   * console.log(isWeakMap(new WeakMap())); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isWeakMap(value: unknown): value is WeakMap<object, unknown>;
@@ -317,6 +547,12 @@ declare module "node:util/types" {
    *
    * @param value Value to inspect.
    * @returns `true` if `value` is a `WeakSet`.
+   * @example
+   * ```ts
+   * import { isWeakSet } from "node:util/types";
+   *
+   * console.log(isWeakSet(new WeakSet())); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isWeakSet(value: unknown): value is WeakSet<object>;

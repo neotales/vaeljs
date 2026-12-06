@@ -37,6 +37,15 @@ declare module "vael:http" {
      *
      * @param name Parameter name.
      * @returns First parameter value, or `null`.
+     * @example
+     * ```ts
+     * import { createRouter, text } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.get("/search", (req) => text(req.query.get("q") ?? ""));
+     * const res = await router.fetch("/search?q=vael");
+     * console.log(res.text()); // "vael"
+     * ```
      * @since 0.0.0-alpha.0
      */
     get(name: string): string | null;
@@ -46,6 +55,15 @@ declare module "vael:http" {
      *
      * @param name Parameter name.
      * @returns Array of matching parameter values.
+     * @example
+     * ```ts
+     * import { createRouter, json } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.get("/items", (req) => json(req.query.getAll("tag")));
+     * const res = await router.fetch("/items?tag=a&tag=b");
+     * console.log(res.json()); // ["a", "b"]
+     * ```
      * @since 0.0.0-alpha.0
      */
     getAll(name: string): string[];
@@ -55,6 +73,15 @@ declare module "vael:http" {
      *
      * @param name Parameter name.
      * @returns `true` if `name` exists.
+     * @example
+     * ```ts
+     * import { createRouter, json } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.get("/items", (req) => json({ debug: req.query.has("debug") }));
+     * const res = await router.fetch("/items?debug=1");
+     * console.log(res.json()); // { debug: true }
+     * ```
      * @since 0.0.0-alpha.0
      */
     has(name: string): boolean;
@@ -63,6 +90,15 @@ declare module "vael:http" {
      * Iterate parameter names in insertion order.
      *
      * @returns Iterator over parameter names.
+     * @example
+     * ```ts
+     * import { createRouter, json } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.get("/echo", (req) => json([...req.query.keys()]));
+     * const res = await router.fetch("/echo?a=1&b=2");
+     * console.log(res.json()); // ["a", "b"]
+     * ```
      * @since 0.0.0-alpha.0
      */
     keys(): IterableIterator<string>;
@@ -71,6 +107,15 @@ declare module "vael:http" {
      * Iterate parameter values in insertion order.
      *
      * @returns Iterator over parameter values.
+     * @example
+     * ```ts
+     * import { createRouter, json } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.get("/echo", (req) => json([...req.query.values()]));
+     * const res = await router.fetch("/echo?a=1&b=2");
+     * console.log(res.json()); // ["1", "2"]
+     * ```
      * @since 0.0.0-alpha.0
      */
     values(): IterableIterator<string>;
@@ -79,6 +124,15 @@ declare module "vael:http" {
      * Iterate `[name, value]` pairs in insertion order.
      *
      * @returns Iterator over `[name, value]` entries.
+     * @example
+     * ```ts
+     * import { createRouter, json } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.get("/echo", (req) => json([...req.query.entries()]));
+     * const res = await router.fetch("/echo?a=1");
+     * console.log(res.json()); // [["a", "1"]]
+     * ```
      * @since 0.0.0-alpha.0
      */
     entries(): IterableIterator<[string, string]>;
@@ -87,6 +141,15 @@ declare module "vael:http" {
      * Default iterator yielding `[name, value]` pairs in insertion order.
      *
      * @returns Iterator over `[name, value]` entries.
+     * @example
+     * ```ts
+     * import { createRouter, json } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.get("/echo", (req) => json(Object.fromEntries(req.query)));
+     * const res = await router.fetch("/echo?a=1&b=2");
+     * console.log(res.json()); // { a: "1", b: "2" }
+     * ```
      * @since 0.0.0-alpha.0
      */
     [Symbol.iterator](): IterableIterator<[string, string]>;
@@ -95,6 +158,16 @@ declare module "vael:http" {
      * Invoke `callback` once for each `[name, value]` entry in insertion order.
      *
      * @param callback Callback receiving `(value, key, parent)`.
+     * @example
+     * ```ts
+     * import { createRouter, text } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.get("/log", (req) => {
+     *   req.query.forEach((value, key) => console.log(key, value));
+     *   return text("ok");
+     * });
+     * ```
      * @since 0.0.0-alpha.0
      */
     forEach(callback: (value: string, key: string, parent: QueryParams) => void): void;
@@ -103,6 +176,15 @@ declare module "vael:http" {
      * Serialize all parameters as a URL-encoded query string.
      *
      * @returns URL-encoded query string without a leading `"?"`.
+     * @example
+     * ```ts
+     * import { createRouter, text } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.get("/qs", (req) => text(req.query.toString()));
+     * const res = await router.fetch("/qs?a=1&b=hello+world");
+     * console.log(res.text());
+     * ```
      * @since 0.0.0-alpha.0
      */
     toString(): string;
@@ -123,6 +205,16 @@ declare module "vael:http" {
      * @param type Event type (`"abort"`).
      * @param listener Callback invoked upon abort.
      * @param options Optional listener options (`{ once }`).
+     * @example
+     * ```ts
+     * import { serve, text } from "vael:http";
+     *
+     * const ac = new AbortController();
+     * ac.signal.addEventListener("abort", () => console.log("shutting down"), { once: true });
+     * const server = serve({ port: 0, signal: ac.signal }, () => text("ok"));
+     * ac.abort();
+     * await server.finished;
+     * ```
      * @since 0.0.0-alpha.0
      */
     addEventListener(type: "abort", listener: () => void, options?: { once?: boolean }): void;
@@ -132,6 +224,14 @@ declare module "vael:http" {
      *
      * @param type Event type (`"abort"`).
      * @param listener Listener callback to remove.
+     * @example
+     * ```ts
+     * import type { AbortSignalLike } from "vael:http";
+     *
+     * function detach(signal: AbortSignalLike, onAbort: () => void) {
+     *   signal.removeEventListener?.("abort", onAbort);
+     * }
+     * ```
      * @since 0.0.0-alpha.0
      */
     removeEventListener?(type: "abort", listener: () => void): void;
@@ -222,6 +322,15 @@ declare module "vael:http" {
      *
      * @param name Header field name.
      * @returns Header value, or `undefined` if not present.
+     * @example
+     * ```ts
+     * import { createRouter, text } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.get("/ua", (req) => text(req.header("User-Agent") ?? "unknown"));
+     * const res = await router.fetch("/ua", { headers: { "user-agent": "vael-test" } });
+     * console.log(res.text()); // "vael-test"
+     * ```
      * @since 0.0.0-alpha.0
      */
     header(name: string): string | undefined;
@@ -231,6 +340,15 @@ declare module "vael:http" {
      *
      * @param name Route wildcard parameter name.
      * @returns Captured parameter string, or `undefined` if absent.
+     * @example
+     * ```ts
+     * import { createRouter, json } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.get("/users/{id}", (req) => json({ id: req.param("id") }));
+     * const res = await router.fetch("/users/42");
+     * console.log(res.json()); // { id: "42" }
+     * ```
      * @since 0.0.0-alpha.0
      */
     param(name: string): string | undefined;
@@ -239,6 +357,15 @@ declare module "vael:http" {
      * Return a fresh copy of the raw request body bytes.
      *
      * @returns Fresh `Uint8Array` copy of the request body.
+     * @example
+     * ```ts
+     * import { createRouter, json } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.post("/upload", (req) => json({ bytes: req.bodyBytes().byteLength }));
+     * const res = await router.fetch("/upload", { method: "POST", body: "abc" });
+     * console.log(res.json()); // { bytes: 3 }
+     * ```
      * @since 0.0.0-alpha.0
      */
     bodyBytes(): Uint8Array;
@@ -248,6 +375,15 @@ declare module "vael:http" {
      *
      * @returns Promise resolving to the UTF-8 request body string.
      * @throws {HttpError} with `status = 400` on invalid UTF-8 bytes.
+     * @example
+     * ```ts
+     * import { createRouter, text } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.post("/echo", async (req) => text(await req.text()));
+     * const res = await router.fetch("/echo", { method: "POST", body: "hello" });
+     * console.log(res.text()); // "hello"
+     * ```
      * @since 0.0.0-alpha.0
      */
     text(): Promise<string>;
@@ -257,6 +393,16 @@ declare module "vael:http" {
      *
      * @returns Promise resolving to the parsed JSON value.
      * @throws {HttpError} with `status = 400` on invalid UTF-8 or malformed JSON.
+     * @example
+     * ```ts
+     * import { createRouter, json } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.post("/users", async (req) => {
+     *   const body = await req.json<{ name: string }>();
+     *   return json({ created: body.name }, { status: 201 });
+     * });
+     * ```
      * @since 0.0.0-alpha.0
      */
     json<T = unknown>(): Promise<T>;
@@ -266,6 +412,16 @@ declare module "vael:http" {
      *
      * @returns Promise resolving to parsed form parameters.
      * @throws {HttpError} with `status = 400` on invalid UTF-8 or malformed form data.
+     * @example
+     * ```ts
+     * import { createRouter, json } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.post("/login", async (req) => {
+     *   const form = await req.form();
+     *   return json({ user: form.get("username") });
+     * });
+     * ```
      * @since 0.0.0-alpha.0
      */
     form(): Promise<QueryParams>;
@@ -289,6 +445,13 @@ declare module "vael:http" {
      *
      * @param name Header field name.
      * @returns Header value, or `undefined` if absent.
+     * @example
+     * ```ts
+     * import { json } from "vael:http";
+     *
+     * const res = json({ ok: true });
+     * console.log(res.header("Content-Type"));
+     * ```
      * @since 0.0.0-alpha.0
      */
     header(name: string): string | undefined;
@@ -298,6 +461,14 @@ declare module "vael:http" {
      *
      * @param name Header field name.
      * @returns Array of header values in emission order.
+     * @example
+     * ```ts
+     * import { noContent, setCookie } from "vael:http";
+     *
+     * let res = setCookie(noContent(), { name: "sid", value: "abc", httpOnly: true });
+     * res = setCookie(res, { name: "theme", value: "dark" });
+     * console.log(res.headerValues("set-cookie").length); // 2
+     * ```
      * @since 0.0.0-alpha.0
      */
     headerValues(name: string): string[];
@@ -306,6 +477,13 @@ declare module "vael:http" {
      * Return a fresh copy of the response body bytes.
      *
      * @returns Fresh `Uint8Array` copy of the response body.
+     * @example
+     * ```ts
+     * import { text } from "vael:http";
+     *
+     * const res = text("hello");
+     * console.log(res.bytes().byteLength); // 5
+     * ```
      * @since 0.0.0-alpha.0
      */
     bytes(): Uint8Array;
@@ -315,6 +493,15 @@ declare module "vael:http" {
      *
      * @returns UTF-8 decoded response body string.
      * @throws {TypeError} if the response body is not valid UTF-8.
+     * @example
+     * ```ts
+     * import { createRouter, text } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.get("/hi", () => text("hello"));
+     * const res = await router.fetch("/hi");
+     * console.log(res.text()); // "hello"
+     * ```
      * @since 0.0.0-alpha.0
      */
     text(): string;
@@ -324,6 +511,15 @@ declare module "vael:http" {
      *
      * @returns Parsed JSON value.
      * @throws {SyntaxError} if the body is not valid JSON.
+     * @example
+     * ```ts
+     * import { createRouter, json } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.get("/health", () => json({ ok: true }));
+     * const res = await router.fetch("/health");
+     * console.log(res.json<{ ok: boolean }>().ok); // true
+     * ```
      * @since 0.0.0-alpha.0
      */
     json<T = unknown>(): T;
@@ -381,6 +577,14 @@ declare module "vael:http" {
      * @param message Optional error message.
      * @param code Optional machine-readable error code.
      * @param details Optional structured error details.
+     * @example
+     * ```ts
+     * import { HttpError } from "vael:http";
+     *
+     * throw new HttpError(422, "Invalid payload", "VALIDATION_FAILED", {
+     *   field: "email",
+     * });
+     * ```
      * @since 0.0.0-alpha.0
      */
     constructor(status: number, message?: string, code?: string, details?: unknown);
@@ -440,6 +644,13 @@ declare module "vael:http" {
     /**
      * Create an empty `ServeMux` router.
      *
+     * @example
+     * ```ts
+     * import { ServeMux, text } from "vael:http";
+     *
+     * const mux = new ServeMux();
+     * mux.get("/health", () => text("ok"));
+     * ```
      * @since 0.0.0-alpha.0
      */
     constructor();
@@ -451,6 +662,14 @@ declare module "vael:http" {
      * @param handler Route handler function.
      * @returns `this` for chaining.
      * @throws {TypeError} when `pattern` is invalid or conflicts with an existing route.
+     * @example
+     * ```ts
+     * import { createRouter, json, text } from "vael:http";
+     *
+     * const router = createRouter()
+     *   .handle("GET /users/{id}", (req) => json({ id: req.param("id") }))
+     *   .handle("/files/{path...}", (req) => text(req.param("path") ?? ""));
+     * ```
      * @since 0.0.0-alpha.0
      */
     handle(pattern: string, handler: Handler): ServeMux;
@@ -461,6 +680,13 @@ declare module "vael:http" {
      * @param path Route path pattern.
      * @param handler Route handler function.
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { createRouter, json } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.get("/items/{id}", (req) => json({ id: req.param("id") }));
+     * ```
      * @since 0.0.0-alpha.0
      */
     get(path: string, handler: Handler): ServeMux;
@@ -471,6 +697,13 @@ declare module "vael:http" {
      * @param path Route path pattern.
      * @param handler Route handler function.
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { createRouter, json } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.post("/items", async (req) => json(await req.json(), { status: 201 }));
+     * ```
      * @since 0.0.0-alpha.0
      */
     post(path: string, handler: Handler): ServeMux;
@@ -481,6 +714,13 @@ declare module "vael:http" {
      * @param path Route path pattern.
      * @param handler Route handler function.
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { createRouter, json } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.put("/items/{id}", async (req) => json({ id: req.param("id"), body: await req.json() }));
+     * ```
      * @since 0.0.0-alpha.0
      */
     put(path: string, handler: Handler): ServeMux;
@@ -491,6 +731,13 @@ declare module "vael:http" {
      * @param path Route path pattern.
      * @param handler Route handler function.
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { createRouter, json } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.patch("/items/{id}", async (req) => json({ id: req.param("id"), patch: await req.json() }));
+     * ```
      * @since 0.0.0-alpha.0
      */
     patch(path: string, handler: Handler): ServeMux;
@@ -501,6 +748,13 @@ declare module "vael:http" {
      * @param path Route path pattern.
      * @param handler Route handler function.
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { createRouter, noContent } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.delete("/items/{id}", () => noContent());
+     * ```
      * @since 0.0.0-alpha.0
      */
     delete(path: string, handler: Handler): ServeMux;
@@ -510,6 +764,13 @@ declare module "vael:http" {
      *
      * @param middlewares Middleware functions applied in left-to-right order.
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { createRouter, logger, recover, requestId } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.use(recover(), requestId(), logger());
+     * ```
      * @since 0.0.0-alpha.0
      */
     use(...middlewares: Middleware[]): ServeMux;
@@ -540,6 +801,20 @@ declare module "vael:http" {
      * @param rootDir Local filesystem directory root.
      * @param options Optional static serving options (`{ index }`).
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { createRouter } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.static("/assets", "./public");
+     * ```
+     * @example
+     * ```ts
+     * import { createRouter } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.static("/downloads", "./files", { index: null });
+     * ```
      * @since 0.0.0-alpha.0
      */
     static(urlPrefix: string, rootDir: string, options?: StaticOptions): ServeMux;
@@ -559,6 +834,19 @@ declare module "vael:http" {
      * const res = await router.fetch("/ping");
      * console.log(res.status, res.text());
      * ```
+     * @example
+     * ```ts
+     * import { createRouter, json } from "vael:http";
+     *
+     * const router = createRouter();
+     * router.post("/echo", async (req) => json(await req.json()));
+     * const res = await router.fetch("/echo", {
+     *   method: "POST",
+     *   headers: { "content-type": "application/json" },
+     *   body: JSON.stringify({ hello: "world" }),
+     * });
+     * console.log(res.json());
+     * ```
      * @since 0.0.0-alpha.0
      */
     fetch(input: string | FetchInput, init?: FetchInit): Promise<HttpResponse>;
@@ -577,6 +865,16 @@ declare module "vael:http" {
    * const res = await router.fetch("/");
    * console.log(res.json());
    * ```
+   * @example
+   * ```ts
+   * import { createRouter, json, recover, requestId } from "vael:http";
+   *
+   * const router = createRouter();
+   * router.use(recover(), requestId());
+   * router.group("/v1", (v1) => {
+   *   v1.get("/status", () => json({ ok: true }));
+   * });
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function createRouter(): ServeMux;
@@ -588,6 +886,16 @@ declare module "vael:http" {
    * @param init Optional status code and headers.
    * @returns Immutable `HttpResponse`.
    * @throws {TypeError} on invalid status code or unsafe header values.
+   * @example
+   * ```ts
+   * import { response } from "vael:http";
+   *
+   * const res = response("Created", {
+   *   status: 201,
+   *   headers: { "content-type": "text/plain; charset=utf-8" },
+   * });
+   * console.log(res.status, res.text());
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function response(body?: string | Uint8Array | null, init?: ResponseInit): HttpResponse;
@@ -615,6 +923,13 @@ declare module "vael:http" {
    * @param body HTML body string.
    * @param init Optional status code and headers.
    * @returns Immutable HTML `HttpResponse`.
+   * @example
+   * ```ts
+   * import { html } from "vael:http";
+   *
+   * const res = html("<h1>Welcome</h1>");
+   * console.log(res.status, res.header("content-type"));
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function html(body: string, init?: ResponseInit): HttpResponse;
@@ -625,6 +940,13 @@ declare module "vael:http" {
    * @param body Plain-text body string.
    * @param init Optional status code and headers.
    * @returns Immutable plain-text `HttpResponse`.
+   * @example
+   * ```ts
+   * import { text } from "vael:http";
+   *
+   * const res = text("pong");
+   * console.log(res.status, res.text());
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function text(body: string, init?: ResponseInit): HttpResponse;
@@ -636,6 +958,13 @@ declare module "vael:http" {
    * @param status Redirect status code (`301`, `302`, `303`, `307`, or `308`, default `302`).
    * @returns Immutable redirect `HttpResponse`.
    * @throws {TypeError} on invalid status code or unsafe `location`.
+   * @example
+   * ```ts
+   * import { redirect } from "vael:http";
+   *
+   * const res = redirect("/login", 303);
+   * console.log(res.status, res.header("location"));
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function redirect(location: string, status?: RedirectStatus): HttpResponse;
@@ -645,6 +974,13 @@ declare module "vael:http" {
    *
    * @param init Optional status/headers overrides (defaults to status `204`).
    * @returns Immutable empty `HttpResponse`.
+   * @example
+   * ```ts
+   * import { noContent } from "vael:http";
+   *
+   * const res = noContent({ headers: { "x-deleted": "true" } });
+   * console.log(res.status, res.body.byteLength); // 204 0
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function noContent(init?: ResponseInit): HttpResponse;
@@ -656,6 +992,18 @@ declare module "vael:http" {
    * @param cookie Cookie name, value, and attributes.
    * @returns New `HttpResponse` with the `Set-Cookie` header appended.
    * @throws {TypeError} when cookie name, value, or attributes fail validation.
+   * @example
+   * ```ts
+   * import { json, setCookie } from "vael:http";
+   *
+   * const res = setCookie(json({ signedIn: true }), {
+   *   name: "session",
+   *   value: "tok_123",
+   *   path: "/",
+   *   httpOnly: true,
+   *   sameSite: "Lax",
+   * });
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function setCookie(res: HttpResponse, cookie: SetCookieOptions): HttpResponse;
@@ -668,6 +1016,12 @@ declare module "vael:http" {
    * @param code Optional machine-readable error code.
    * @param details Optional structured error details.
    * @returns New `HttpError` instance.
+   * @example
+   * ```ts
+   * import { httpError } from "vael:http";
+   *
+   * throw httpError(429, "Rate limit exceeded", "RATE_LIMITED", { retryAfter: 60 });
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function httpError(status: number, message?: string, code?: string, details?: unknown): HttpError;
@@ -678,6 +1032,12 @@ declare module "vael:http" {
    * @param message Optional error message.
    * @param code Optional machine-readable error code.
    * @returns `HttpError` with `status = 400`.
+   * @example
+   * ```ts
+   * import { badRequest } from "vael:http";
+   *
+   * throw badRequest("Missing query parameter 'id'", "MISSING_ID");
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function badRequest(message?: string, code?: string): HttpError;
@@ -688,6 +1048,12 @@ declare module "vael:http" {
    * @param message Optional error message.
    * @param code Optional machine-readable error code.
    * @returns `HttpError` with `status = 401`.
+   * @example
+   * ```ts
+   * import { unauthorized } from "vael:http";
+   *
+   * throw unauthorized("Authentication required", "AUTH_REQUIRED");
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function unauthorized(message?: string, code?: string): HttpError;
@@ -698,6 +1064,12 @@ declare module "vael:http" {
    * @param message Optional error message.
    * @param code Optional machine-readable error code.
    * @returns `HttpError` with `status = 403`.
+   * @example
+   * ```ts
+   * import { forbidden } from "vael:http";
+   *
+   * throw forbidden("Admin role required", "FORBIDDEN");
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function forbidden(message?: string, code?: string): HttpError;
@@ -708,6 +1080,12 @@ declare module "vael:http" {
    * @param message Optional error message.
    * @param code Optional machine-readable error code.
    * @returns `HttpError` with `status = 404`.
+   * @example
+   * ```ts
+   * import { notFound } from "vael:http";
+   *
+   * throw notFound("User not found", "USER_NOT_FOUND");
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function notFound(message?: string, code?: string): HttpError;
@@ -718,6 +1096,12 @@ declare module "vael:http" {
    * @param message Optional error message.
    * @param code Optional machine-readable error code.
    * @returns `HttpError` with `status = 409`.
+   * @example
+   * ```ts
+   * import { conflict } from "vael:http";
+   *
+   * throw conflict("Email already registered", "EMAIL_TAKEN");
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function conflict(message?: string, code?: string): HttpError;
@@ -728,6 +1112,12 @@ declare module "vael:http" {
    * @param allow Optional list of allowed HTTP methods for the `Allow` header.
    * @param message Optional error message.
    * @returns `HttpError` with `status = 405`.
+   * @example
+   * ```ts
+   * import { methodNotAllowed } from "vael:http";
+   *
+   * throw methodNotAllowed(["GET", "HEAD"]);
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function methodNotAllowed(allow?: string[], message?: string): HttpError;
@@ -747,6 +1137,13 @@ declare module "vael:http" {
    *
    * @param options Optional `{ onError }` observer.
    * @returns Composable `Middleware` function.
+   * @example
+   * ```ts
+   * import { createRouter, recover } from "vael:http";
+   *
+   * const router = createRouter();
+   * router.use(recover({ onError: (err, req) => console.error(req.path, err) }));
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function recover(options?: RecoverOptions): Middleware;
@@ -768,6 +1165,14 @@ declare module "vael:http" {
    *
    * @param options Optional `{ headerName, generator }` configuration.
    * @returns Composable `Middleware` function.
+   * @example
+   * ```ts
+   * import { createRouter, json, requestId } from "vael:http";
+   *
+   * const router = createRouter();
+   * router.use(requestId());
+   * router.get("/", (_req, ctx) => json({ requestId: ctx.state.requestId }));
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function requestId(options?: RequestIdOptions): Middleware;
@@ -805,6 +1210,13 @@ declare module "vael:http" {
    *
    * @param options Optional `{ sink }` configuration.
    * @returns Composable `Middleware` function.
+   * @example
+   * ```ts
+   * import { createRouter, logger } from "vael:http";
+   *
+   * const router = createRouter();
+   * router.use(logger({ sink: (entry) => console.log(JSON.stringify(entry)) }));
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function logger(options?: LoggerOptions): Middleware;
@@ -828,6 +1240,13 @@ declare module "vael:http" {
    *
    * @param options Optional header overrides or `false` flags to disable individual headers.
    * @returns Composable `Middleware` function.
+   * @example
+   * ```ts
+   * import { createRouter, securityHeaders } from "vael:http";
+   *
+   * const router = createRouter();
+   * router.use(securityHeaders({ frameOptions: "SAMEORIGIN" }));
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function securityHeaders(options?: SecurityHeadersOptions): Middleware;
@@ -857,6 +1276,13 @@ declare module "vael:http" {
    *
    * @param options Optional CORS policy configuration.
    * @returns Composable `Middleware` function.
+   * @example
+   * ```ts
+   * import { cors, createRouter } from "vael:http";
+   *
+   * const router = createRouter();
+   * router.use(cors({ origin: ["https://app.example.com"], credentials: true }));
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function cors(options?: CorsOptions): Middleware;
@@ -866,6 +1292,14 @@ declare module "vael:http" {
    *
    * @param middlewares Middleware functions to compose.
    * @returns Combined `Middleware` function.
+   * @example
+   * ```ts
+   * import { compose, createRouter, logger, recover, requestId } from "vael:http";
+   *
+   * const standardStack = compose(recover(), requestId(), logger());
+   * const router = createRouter();
+   * router.use(standardStack);
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function compose(...middlewares: Middleware[]): Middleware;
@@ -904,6 +1338,14 @@ declare module "vael:http" {
      * Gracefully stop accepting connections and close the HTTP server.
      *
      * @returns Promise resolving once shutdown finishes.
+     * @example
+     * ```ts
+     * import { serve, text } from "vael:http";
+     *
+     * const server = serve({ port: 0 }, () => text("ok"));
+     * console.log("Listening on", server.url);
+     * await server.close();
+     * ```
      * @since 0.0.0-alpha.0
      */
     close(): Promise<void>;
@@ -913,6 +1355,13 @@ declare module "vael:http" {
      * Async disposal hook (`await using`) delegating to `close()`.
      *
      * @returns Promise resolving once the server has closed.
+     * @example
+     * ```ts
+     * import { serve, text } from "vael:http";
+     *
+     * await using server = serve({ port: 0 }, () => text("ok"));
+     * console.log(server.port);
+     * ```
      * @since 0.0.0-alpha.0
      */
     [Symbol.asyncDispose](): Promise<void>;
@@ -927,13 +1376,22 @@ declare module "vael:http" {
    * @throws {Error} on bind failure.
    * @example
    * ```ts
+   * import { serve, text } from "vael:http";
+   *
+   * await using server = serve((req) => text(`Hello ${req.path}`));
+   * console.log(server.url);
+   * ```
+   * @example
+   * ```ts
    * import { createRouter, serve, text } from "vael:http";
    *
    * const router = createRouter();
    * router.get("/", () => text("ok"));
-   * const server = serve({ host: "127.0.0.1", port: 0 }, router);
+   * const ac = new AbortController();
+   * const server = serve({ host: "127.0.0.1", port: 0, signal: ac.signal }, router);
    * console.log(server.url);
-   * await server.close();
+   * ac.abort();
+   * await server.finished;
    * ```
    * @since 0.0.0-alpha.0
    */
@@ -957,6 +1415,13 @@ declare module "vael:http" {
    *
    * @param header Raw `Cookie` header value.
    * @returns Record mapping cookie names to decoded string values.
+   * @example
+   * ```ts
+   * import { parseCookies } from "vael:http";
+   *
+   * const cookies = parseCookies("sid=abc123; theme=dark");
+   * console.log(cookies.sid, cookies.theme);
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function parseCookies(header: string): Record<string, string>;
@@ -967,6 +1432,19 @@ declare module "vael:http" {
    * @param options Cookie name, value, and attributes.
    * @returns Formatted `Set-Cookie` header string.
    * @throws {TypeError} when cookie name, value, or attributes fail validation.
+   * @example
+   * ```ts
+   * import { formatSetCookie } from "vael:http";
+   *
+   * const header = formatSetCookie({
+   *   name: "sid",
+   *   value: "abc123",
+   *   httpOnly: true,
+   *   secure: true,
+   *   sameSite: "Strict",
+   * });
+   * console.log(header);
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function formatSetCookie(options: SetCookieOptions): string;

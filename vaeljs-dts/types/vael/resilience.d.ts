@@ -124,6 +124,15 @@ declare module "vael:resilience" {
      * @param message Human-readable error message (defaults to `code`).
      * @param options Optional `cause` and `reason`.
      * @throws {TypeError} when `code` is not a non-empty string or `options` is invalid.
+     * @example
+     * ```ts
+     * import { ResilienceError } from "vael:resilience";
+     *
+     * const err = new ResilienceError("VAEL_RESILIENCE_REJECTED", "breaker open", {
+     *   reason: "breaker_open",
+     * });
+     * console.log(err.code, err.reason); // "VAEL_RESILIENCE_REJECTED" "breaker_open"
+     * ```
      * @since 0.0.0-alpha.5
      */
     constructor(
@@ -165,6 +174,13 @@ declare module "vael:resilience" {
      * Return the current clock timestamp in milliseconds.
      *
      * @returns Non-negative timestamp in milliseconds.
+     * @example
+     * ```ts
+     * import { SystemClock } from "vael:resilience";
+     *
+     * const t0 = SystemClock.nowMs();
+     * console.log(t0 >= 0); // true
+     * ```
      * @since 0.0.0-alpha.5
      */
     nowMs(): number;
@@ -190,6 +206,13 @@ declare module "vael:resilience" {
      *
      * @param initialMs Initial finite non-negative timestamp in milliseconds.
      * @throws {RangeError} when `initialMs` is negative or non-finite.
+     * @example
+     * ```ts
+     * import { ManualClock } from "vael:resilience";
+     *
+     * const clock = new ManualClock(1000);
+     * console.log(clock.nowMs()); // 1000
+     * ```
      * @since 0.0.0-alpha.5
      */
     constructor(initialMs?: number);
@@ -198,6 +221,14 @@ declare module "vael:resilience" {
      * Return the current manual clock timestamp in milliseconds.
      *
      * @returns Current timestamp in milliseconds.
+     * @example
+     * ```ts
+     * import { ManualClock } from "vael:resilience";
+     *
+     * const clock = new ManualClock();
+     * clock.advance(250);
+     * console.log(clock.nowMs()); // 250
+     * ```
      * @since 0.0.0-alpha.5
      */
     nowMs(): number;
@@ -207,6 +238,14 @@ declare module "vael:resilience" {
      *
      * @param ms Non-negative finite duration to add.
      * @throws {RangeError} when `ms` is negative or non-finite.
+     * @example
+     * ```ts
+     * import { ManualClock } from "vael:resilience";
+     *
+     * const clock = new ManualClock();
+     * clock.advance(500);
+     * console.log(clock.nowMs()); // 500
+     * ```
      * @since 0.0.0-alpha.5
      */
     advance(ms: number): void;
@@ -216,6 +255,14 @@ declare module "vael:resilience" {
      *
      * @param ms Non-negative finite timestamp in milliseconds (`>= nowMs()`).
      * @throws {RangeError} when `ms` is negative, non-finite, or `< nowMs()`.
+     * @example
+     * ```ts
+     * import { ManualClock } from "vael:resilience";
+     *
+     * const clock = new ManualClock(100);
+     * clock.set(500);
+     * console.log(clock.nowMs()); // 500
+     * ```
      * @since 0.0.0-alpha.5
      */
     set(ms: number): void;
@@ -274,6 +321,13 @@ declare module "vael:resilience" {
      * @param ms Finite non-negative delay in milliseconds.
      * @returns Frozen `DelayConfig`.
      * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `ms` is invalid.
+     * @example
+     * ```ts
+     * import { Delay } from "vael:resilience";
+     *
+     * const backoff = Delay.fixed(100);
+     * console.log(backoff.kind); // "fixed"
+     * ```
      * @since 0.0.0-alpha.5
      */
     fixed(ms: number): DelayConfig;
@@ -284,6 +338,13 @@ declare module "vael:resilience" {
      * @param options `{ baseMs, maxMs }` configuration.
      * @returns Frozen `DelayConfig`.
      * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when options are invalid.
+     * @example
+     * ```ts
+     * import { Delay } from "vael:resilience";
+     *
+     * const backoff = Delay.exponential({ baseMs: 50, maxMs: 2000 });
+     * console.log(backoff.kind); // "exponential"
+     * ```
      * @since 0.0.0-alpha.5
      */
     exponential(options: ExponentialDelayOptions): DelayConfig;
@@ -294,6 +355,13 @@ declare module "vael:resilience" {
      * @param options `{ baseMs, maxMs, random? }` configuration.
      * @returns Frozen `DelayConfig`.
      * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when options are invalid.
+     * @example
+     * ```ts
+     * import { Delay } from "vael:resilience";
+     *
+     * const backoff = Delay.jitteredExponential({ baseMs: 25, maxMs: 1000 });
+     * console.log(backoff.kind); // "jittered_exponential"
+     * ```
      * @since 0.0.0-alpha.5
      */
     jitteredExponential(options: JitteredExponentialDelayOptions): DelayConfig;
@@ -370,6 +438,16 @@ declare module "vael:resilience" {
    * @param outcome Outcome returned by a `Pipeline`, `CircuitBreaker`, or `Bulkhead`.
    * @returns Corresponding `Result` value.
    * @throws {TypeError} when `outcome` is not a valid `Outcome` object.
+   * @example
+   * ```ts
+   * import { ok } from "vael:results";
+   * import { Pipeline, Policy, outcomeToResult } from "vael:resilience";
+   *
+   * const pipeline = new Pipeline([Policy.timeout(500)]);
+   * const outcome = await pipeline.execute(async () => ok("pong"));
+   * const res = outcomeToResult(outcome);
+   * console.log(res.valueOr("timeout")); // "pong"
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function outcomeToResult<T, E>(
@@ -467,6 +545,28 @@ declare module "vael:resilience" {
      *
      * @param options Consecutive or rate-based breaker configuration.
      * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when options are invalid.
+     * @example
+     * ```ts
+     * import { CircuitBreaker } from "vael:resilience";
+     *
+     * const breaker = new CircuitBreaker({ threshold: 3, breakForMs: 5000 });
+     * console.log(breaker.state); // "closed"
+     * ```
+     * @example
+     * ```ts
+     * import { CircuitBreaker, ManualClock } from "vael:resilience";
+     *
+     * const clock = new ManualClock();
+     * const breaker = new CircuitBreaker({
+     *   mode: "rate",
+     *   failureRateThreshold: 0.5,
+     *   minimumCalls: 4,
+     *   windowSize: 10,
+     *   breakForMs: 1000,
+     *   clock,
+     * });
+     * console.log(breaker.state); // "closed"
+     * ```
      * @since 0.0.0-alpha.5
      */
     constructor(options: CircuitBreakerOptions);
@@ -478,6 +578,15 @@ declare module "vael:resilience" {
      * Force the circuit breaker back to `"closed"`, clearing failure counters
      * and manual isolation.
      *
+     * @example
+     * ```ts
+     * import { CircuitBreaker } from "vael:resilience";
+     *
+     * const breaker = new CircuitBreaker({ threshold: 1, breakForMs: 5000 });
+     * breaker.isolate();
+     * breaker.reset();
+     * console.log(breaker.state); // "closed"
+     * ```
      * @since 0.0.0-alpha.5
      */
     reset(): void;
@@ -486,6 +595,14 @@ declare module "vael:resilience" {
      * Manually isolate the breaker in `"open"` state (rejecting all calls
      * until `reset()` is called).
      *
+     * @example
+     * ```ts
+     * import { CircuitBreaker } from "vael:resilience";
+     *
+     * const breaker = new CircuitBreaker({ threshold: 3, breakForMs: 5000 });
+     * breaker.isolate();
+     * console.log(breaker.state); // "open"
+     * ```
      * @since 0.0.0-alpha.5
      */
     isolate(): void;
@@ -497,6 +614,26 @@ declare module "vael:resilience" {
      * @param options Optional guard execution options (`signal`, `classify`, `onEvent`).
      * @returns Promise resolving to the execution `Outcome<T, E>`.
      * @throws {TypeError} when `operation` is not a function or does not return a `Result`.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     * import { CircuitBreaker, outcomeToResult } from "vael:resilience";
+     *
+     * const breaker = new CircuitBreaker({ threshold: 2, breakForMs: 5000 });
+     * const outcome = await breaker.execute(async () => ok("healthy"));
+     * console.log(outcomeToResult(outcome).valueOr("down")); // "healthy"
+     * ```
+     * @example
+     * ```ts
+     * import { fail } from "vael:results";
+     * import { CircuitBreaker } from "vael:resilience";
+     *
+     * const breaker = new CircuitBreaker({ threshold: 1, breakForMs: 1000 });
+     * await breaker.execute(async () => fail("404"), {
+     *   classify: (item) => (item.kind === "failure" && item.error === "404" ? "unhandled" : "handled"),
+     * });
+     * console.log(breaker.state); // "closed"
+     * ```
      * @since 0.0.0-alpha.5
      */
     execute<T, E>(
@@ -513,6 +650,25 @@ declare module "vael:resilience" {
      * @param options Optional guard execution options (`signal`, `classify`, `onEvent`).
      * @returns Synchronous execution `Outcome<T, E>`.
      * @throws {TypeError} when `operation` is not a function or does not return a `Result`.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     * import { CircuitBreaker } from "vael:resilience";
+     *
+     * const breaker = new CircuitBreaker({ threshold: 2, breakForMs: 5000 });
+     * const outcome = breaker.executeSync(() => ok(42));
+     * console.log(outcome.kind); // "success"
+     * ```
+     * @example
+     * ```ts
+     * import { fail } from "vael:results";
+     * import { CircuitBreaker, outcomeToResult } from "vael:resilience";
+     *
+     * const breaker = new CircuitBreaker({ threshold: 1, breakForMs: 5000 });
+     * breaker.executeSync(() => fail("E_DOWN"));
+     * const rejected = breaker.executeSync(() => fail("E_DOWN"));
+     * console.log(outcomeToResult(rejected).failed, breaker.state); // true "open"
+     * ```
      * @since 0.0.0-alpha.5
      */
     executeSync<T, E>(
@@ -547,6 +703,13 @@ declare module "vael:resilience" {
      *
      * @param options Bulkhead capacity configuration.
      * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when options are invalid.
+     * @example
+     * ```ts
+     * import { Bulkhead } from "vael:resilience";
+     *
+     * const bulkhead = new Bulkhead({ maxInFlight: 4, maxQueue: 8 });
+     * console.log(bulkhead.maxInFlight, bulkhead.maxQueue); // 4 8
+     * ```
      * @since 0.0.0-alpha.5
      */
     constructor(options: BulkheadOptions);
@@ -567,6 +730,14 @@ declare module "vael:resilience" {
      * Attempt to acquire an execution slot immediately without queueing.
      *
      * @returns Disposable `Permit` on success, or `null` if `inFlight >= maxInFlight`.
+     * @example
+     * ```ts
+     * import { Bulkhead } from "vael:resilience";
+     *
+     * const bulkhead = new Bulkhead({ maxInFlight: 1 });
+     * using slot = bulkhead.tryAcquire();
+     * console.log(slot !== null, bulkhead.tryAcquire()); // true null
+     * ```
      * @since 0.0.0-alpha.5
      */
     tryAcquire(): import("vael:concurrency").Permit | null;
@@ -578,6 +749,14 @@ declare module "vael:resilience" {
      * @param options Optional `{ signal }` to cancel waiting.
      * @returns Promise resolving to a disposable `Permit`.
      * @throws {ResilienceError} (`VAEL_RESILIENCE_REJECTED`, `reason: "bulkhead_full"`) when queue capacity is full.
+     * @example
+     * ```ts
+     * import { Bulkhead } from "vael:resilience";
+     *
+     * const bulkhead = new Bulkhead({ maxInFlight: 2, maxQueue: 4 });
+     * using slot = await bulkhead.acquire();
+     * console.log(bulkhead.inFlight); // 1
+     * ```
      * @since 0.0.0-alpha.5
      */
     acquire(options?: {
@@ -590,6 +769,15 @@ declare module "vael:resilience" {
      * @param operation Function receiving the attempt `CancellationSignal` and returning a `Result`.
      * @param options Optional guard execution options (`signal`, `classify`, `onEvent`).
      * @returns Promise resolving to the execution `Outcome<T, E>`.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     * import { Bulkhead } from "vael:resilience";
+     *
+     * const bulkhead = new Bulkhead({ maxInFlight: 2, maxQueue: 2 });
+     * const outcome = await bulkhead.execute(async () => ok("processed"));
+     * console.log(outcome.kind); // "success"
+     * ```
      * @since 0.0.0-alpha.5
      */
     execute<T, E>(
@@ -606,6 +794,15 @@ declare module "vael:resilience" {
      * @param operation Synchronous function returning a `Result`.
      * @param options Optional guard execution options (`signal`, `classify`, `onEvent`).
      * @returns Execution `Outcome<T, E>` (`kind: "rejected", reason: "bulkhead_full"` if saturated).
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     * import { Bulkhead } from "vael:resilience";
+     *
+     * const bulkhead = new Bulkhead({ maxInFlight: 1 });
+     * const outcome = bulkhead.executeSync(() => ok("fast"));
+     * console.log(outcome.kind); // "success"
+     * ```
      * @since 0.0.0-alpha.5
      */
     executeSync<T, E>(
@@ -700,6 +897,18 @@ declare module "vael:resilience" {
      *
      * @param options Discriminated rate-limiter configuration.
      * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when options are invalid.
+     * @example
+     * ```ts
+     * import { RateLimiter } from "vael:resilience";
+     *
+     * const limiter = new RateLimiter({
+     *   algorithm: "token_bucket",
+     *   capacity: 10,
+     *   refill: 5,
+     *   intervalMs: 1000,
+     * });
+     * console.log(limiter.tryAcquire()); // true
+     * ```
      * @since 0.0.0-alpha.5
      */
     constructor(options: RateLimiterOptions);
@@ -710,6 +919,13 @@ declare module "vael:resilience" {
      * @param options `{ capacity, refill, intervalMs, clock? }`.
      * @returns Configured `RateLimiter`.
      * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when options are invalid.
+     * @example
+     * ```ts
+     * import { RateLimiter } from "vael:resilience";
+     *
+     * const limiter = RateLimiter.tokenBucket({ capacity: 5, refill: 1, intervalMs: 200 });
+     * console.log(limiter.tryAcquire(2)); // true
+     * ```
      * @since 0.0.0-alpha.5
      */
     static tokenBucket(options: TokenBucketRateLimiterOptions): RateLimiter;
@@ -720,6 +936,13 @@ declare module "vael:resilience" {
      * @param options `{ limit, windowMs, clock? }`.
      * @returns Configured `RateLimiter`.
      * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when options are invalid.
+     * @example
+     * ```ts
+     * import { RateLimiter } from "vael:resilience";
+     *
+     * const limiter = RateLimiter.fixedWindow({ limit: 3, windowMs: 1000 });
+     * console.log(limiter.tryAcquire(3), limiter.tryAcquire(1)); // true false
+     * ```
      * @since 0.0.0-alpha.5
      */
     static fixedWindow(options: FixedWindowRateLimiterOptions): RateLimiter;
@@ -730,6 +953,13 @@ declare module "vael:resilience" {
      * @param cost Token cost to consume (defaults to `1`).
      * @returns `true` if admitted, `false` if rate limited.
      * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `cost` is invalid.
+     * @example
+     * ```ts
+     * import { RateLimiter } from "vael:resilience";
+     *
+     * const limiter = RateLimiter.fixedWindow({ limit: 2, windowMs: 1000 });
+     * console.log(limiter.tryAcquire(), limiter.tryAcquire(), limiter.tryAcquire()); // true true false
+     * ```
      * @since 0.0.0-alpha.5
      */
     tryAcquire(cost?: number): boolean;
@@ -741,6 +971,16 @@ declare module "vael:resilience" {
      * @returns Promise resolving once the cost is admitted.
      * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `cost` is invalid or `refill === 0` with a deficit.
      * @throws {TypeError} when `sleeper` or `signal` is invalid.
+     * @example
+     * ```ts
+     * import { ManualClock, RateLimiter } from "vael:resilience";
+     *
+     * const clock = new ManualClock();
+     * const limiter = RateLimiter.tokenBucket({ capacity: 1, refill: 1, intervalMs: 100, clock });
+     * await limiter.acquire({ sleeper: (ms) => clock.advance(ms) });
+     * await limiter.acquire({ sleeper: (ms) => clock.advance(ms) });
+     * console.log(clock.nowMs()); // 100
+     * ```
      * @since 0.0.0-alpha.5
      */
     acquire(options?: RateLimiterAcquireOptions): Promise<void>;
@@ -850,6 +1090,41 @@ declare module "vael:resilience" {
      * @param config Retry attempt limit, delay strategy, and `AsyncSleeper`.
      * @returns Frozen async-mode `PolicySpec`.
      * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `config` is invalid.
+     * @example
+     * ```ts
+     * import { fail, ok } from "vael:results";
+     * import { Delay, Pipeline, Policy } from "vael:resilience";
+     *
+     * let calls = 0;
+     * const pipeline = new Pipeline([
+     *   Policy.retry({
+     *     maxAttempts: 3,
+     *     delay: Delay.exponential({ baseMs: 10, maxMs: 100 }),
+     *   }),
+     * ]);
+     * const out = await pipeline.execute(async () => (++calls < 2 ? fail("E_TMP") : ok("ok")), {
+     *   idempotent: true,
+     * });
+     * console.log(out.kind); // "success"
+     * ```
+     * @example
+     * ```ts
+     * import { fail, ok } from "vael:results";
+     * import { Delay, ManualClock, Pipeline, Policy } from "vael:resilience";
+     *
+     * const clock = new ManualClock();
+     * const pipeline = new Pipeline([
+     *   Policy.retry<string>({
+     *     maxAttempts: 3,
+     *     delay: Delay.fixed(50),
+     *     shouldRetry: (err) => err === "RETRYABLE",
+     *     clock,
+     *     sleeper: (ms) => clock.advance(ms),
+     *   }),
+     * ]);
+     * const out = await pipeline.execute(async () => ok("done"), { idempotent: true });
+     * console.log(out.kind); // "success"
+     * ```
      * @since 0.0.0-alpha.5
      */
     retry<InE = unknown>(
@@ -885,6 +1160,15 @@ declare module "vael:resilience" {
      * @param timeoutMs Finite non-negative timeout duration in milliseconds.
      * @returns Frozen `PolicySpec`.
      * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `timeoutMs` is invalid.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     * import { Pipeline, Policy } from "vael:resilience";
+     *
+     * const pipeline = new Pipeline([Policy.timeout(250)]);
+     * const outcome = await pipeline.execute(async () => ok("fast"));
+     * console.log(outcome.kind); // "success"
+     * ```
      * @since 0.0.0-alpha.5
      */
     timeout(timeoutMs: number): PolicySpec<unknown, unknown, never, never, "sync">;
@@ -895,6 +1179,27 @@ declare module "vael:resilience" {
      * @param breaker Shared isolate-local `CircuitBreaker`.
      * @returns Frozen `PolicySpec`.
      * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `breaker` is not a `CircuitBreaker`.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     * import { CircuitBreaker, Pipeline, Policy } from "vael:resilience";
+     *
+     * const breaker = new CircuitBreaker({ threshold: 3, breakForMs: 5000 });
+     * const pipeline = new Pipeline([Policy.breaker(breaker)]);
+     * const outcome = await pipeline.execute(async () => ok("connected"));
+     * console.log(outcome.kind); // "success"
+     * ```
+     * @example
+     * ```ts
+     * import { fail } from "vael:results";
+     * import { CircuitBreaker, Pipeline, Policy, outcomeToResult } from "vael:resilience";
+     *
+     * const breaker = new CircuitBreaker({ threshold: 1, breakForMs: 5000 });
+     * const pipeline = new Pipeline([Policy.breaker(breaker)]);
+     * pipeline.executeSync(() => fail("E_DOWN"));
+     * const second = pipeline.executeSync(() => fail("E_DOWN"));
+     * console.log(outcomeToResult(second).error);
+     * ```
      * @since 0.0.0-alpha.5
      */
     breaker(breaker: CircuitBreaker): PolicySpec<unknown, unknown, never, never, "sync">;
@@ -905,6 +1210,16 @@ declare module "vael:resilience" {
      * @param bulkhead Shared `Bulkhead` instance.
      * @returns Frozen `PolicySpec`.
      * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `bulkhead` is not a `Bulkhead`.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     * import { Bulkhead, Pipeline, Policy } from "vael:resilience";
+     *
+     * const bulkhead = new Bulkhead({ maxInFlight: 4, maxQueue: 8 });
+     * const pipeline = new Pipeline([Policy.bulkhead(bulkhead)]);
+     * const outcome = await pipeline.execute(async () => ok("admitted"));
+     * console.log(outcome.kind); // "success"
+     * ```
      * @since 0.0.0-alpha.5
      */
     bulkhead(bulkhead: Bulkhead): PolicySpec<unknown, unknown, never, never, "sync">;
@@ -915,6 +1230,16 @@ declare module "vael:resilience" {
      * @param limiter Shared `RateLimiter` instance.
      * @returns Frozen `PolicySpec`.
      * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `limiter` is not a `RateLimiter`.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     * import { Pipeline, Policy, RateLimiter } from "vael:resilience";
+     *
+     * const limiter = RateLimiter.fixedWindow({ limit: 5, windowMs: 1000 });
+     * const pipeline = new Pipeline([Policy.rateLimit(limiter)]);
+     * const outcome = pipeline.executeSync(() => ok("ok"));
+     * console.log(outcome.kind); // "success"
+     * ```
      * @since 0.0.0-alpha.5
      */
     rateLimit(limiter: RateLimiter): PolicySpec<unknown, unknown, never, never, "sync">;
@@ -925,6 +1250,34 @@ declare module "vael:resilience" {
      * @param options `{ maxHedges, delayMs }` configuration.
      * @returns Frozen async-mode `PolicySpec`.
      * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when options are invalid.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     * import { Pipeline, Policy } from "vael:resilience";
+     *
+     * const pipeline = new Pipeline([Policy.hedge({ maxHedges: 2, delayMs: 25 })]);
+     * const outcome = await pipeline.execute(async () => ok("fast-replica"), {
+     *   idempotent: true,
+     * });
+     * console.log(outcome.kind); // "success"
+     * ```
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     * import { sleep } from "vael:concurrency";
+     * import { Pipeline, Policy } from "vael:resilience";
+     *
+     * let attempt = 0;
+     * const pipeline = new Pipeline([
+     *   Policy.timeout(500),
+     *   Policy.hedge({ maxHedges: 2, delayMs: 10 }),
+     * ]);
+     * const out = await pipeline.execute(async (signal) => {
+     *   if (++attempt === 1) await sleep(200, { signal });
+     *   return ok(`attempt-${attempt}`);
+     * }, { idempotent: true });
+     * console.log(out.kind); // "success"
+     * ```
      * @since 0.0.0-alpha.5
      */
     hedge(options: {
@@ -942,6 +1295,28 @@ declare module "vael:resilience" {
      * @param create Async fallback producer receiving the handled `Outcome`.
      * @returns Frozen async-mode `PolicySpec`.
      * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `create` is not a function.
+     * @example
+     * ```ts
+     * import { fail, ok } from "vael:results";
+     * import { Pipeline, Policy, outcomeToResult } from "vael:resilience";
+     *
+     * const pipeline = new Pipeline([
+     *   Policy.fallback(async () => ok("cached-value")),
+     * ]);
+     * const outcome = await pipeline.execute(async () => fail("E_DOWN"));
+     * console.log(outcomeToResult(outcome).valueOr("")); // "cached-value"
+     * ```
+     * @example
+     * ```ts
+     * import { fail } from "vael:results";
+     * import { Pipeline, Policy, outcomeToResult } from "vael:resilience";
+     *
+     * const pipeline = new Pipeline([
+     *   Policy.fallback(() => "degraded-default"),
+     * ]);
+     * const outcome = pipeline.executeSync(() => fail("E_CACHE"));
+     * console.log(outcomeToResult(outcome).valueOr("")); // "degraded-default"
+     * ```
      * @since 0.0.0-alpha.5
      */
     fallback<InT = unknown, InE = unknown, R = never>(
@@ -1149,6 +1524,18 @@ declare module "vael:resilience" {
      *
      * @param policies Ordered `PolicySpec` list (outermost first).
      * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `policies` is invalid or contains non-`PolicySpec` items.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     * import { Delay, Pipeline, Policy } from "vael:resilience";
+     *
+     * const pipeline = new Pipeline([
+     *   Policy.timeout(1000),
+     *   Policy.retry({ maxAttempts: 2, delay: Delay.fixed(20) }),
+     * ]);
+     * const outcome = await pipeline.execute(async () => ok("ready"), { idempotent: true });
+     * console.log(outcome.kind); // "success"
+     * ```
      * @since 0.0.0-alpha.5
      */
     constructor(policies: Policies);
@@ -1161,6 +1548,18 @@ declare module "vael:resilience" {
      * @param options Optional execution configuration.
      * @returns Promise resolving to the final `Outcome`.
      * @throws {TypeError} when `operation` is not a function or does not return a `Result`.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     * import { Pipeline, Policy, outcomeToResult } from "vael:resilience";
+     *
+     * const pipeline = new Pipeline([Policy.timeout(500)]);
+     * const outcome = await pipeline.execute(async (signal) => {
+     *   signal.throwIfAborted();
+     *   return ok(200);
+     * });
+     * console.log(outcomeToResult(outcome).valueOr(500)); // 200
+     * ```
      * @since 0.0.0-alpha.5
      */
     execute<OpT extends PipelineInT<Policies>, OpE extends PipelineInE<Policies>>(
@@ -1185,6 +1584,20 @@ declare module "vael:resilience" {
      * @returns Final `Outcome`.
      * @throws {TypeError} when `operation` is not a function or does not return a `Result`.
      * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when retrying with `delayMs > 0` without a sync `sleeper`.
+     * @example
+     * ```ts
+     * import { fail, ok } from "vael:results";
+     * import { Delay, Pipeline, Policy } from "vael:resilience";
+     *
+     * let tries = 0;
+     * const pipeline = new Pipeline([
+     *   Policy.retry({ maxAttempts: 2, delay: Delay.fixed(0) }),
+     * ]);
+     * const outcome = pipeline.executeSync(() => (++tries < 2 ? fail("E_AGAIN") : ok("ok")), {
+     *   idempotent: true,
+     * });
+     * console.log(outcome.kind); // "success"
+     * ```
      * @since 0.0.0-alpha.5
      */
     executeSync<OpT extends PipelineInT<Policies>, OpE extends PipelineInE<Policies>>(
@@ -1206,6 +1619,18 @@ declare module "vael:resilience" {
    * @returns Promise resolving to the winning `Ok<T>` or final `Fail<never, E>`.
    * @throws {TypeError} when `operation` is not a function or returns a non-`Result`.
    * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when `options` are invalid.
+   * @example
+   * ```ts
+   * import { fail, ok } from "vael:results";
+   * import { Delay, retry } from "vael:resilience";
+   *
+   * let calls = 0;
+   * const res = await retry(
+   *   async () => (++calls < 2 ? fail("E_TRANSIENT") : ok("connected")),
+   *   { maxAttempts: 3, delay: Delay.exponential({ baseMs: 10, maxMs: 100 }) },
+   * );
+   * console.log(res.valueOr("failed")); // "connected"
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function retry<T, E>(
@@ -1229,6 +1654,18 @@ declare module "vael:resilience" {
    * @returns Winning `Ok<T>` or final `Fail<never, E>`.
    * @throws {TypeError} when `operation` is not a function or returns a non-`Result`.
    * @throws {ResilienceError} (`VAEL_RESILIENCE_INVALID_POLICY`) when returning a `PromiseLike` or retrying `delayMs > 0` without a sync `sleeper`.
+   * @example
+   * ```ts
+   * import { fail, ok } from "vael:results";
+   * import { Delay, retrySync } from "vael:resilience";
+   *
+   * let attempts = 0;
+   * const res = retrySync(
+   *   () => (++attempts < 2 ? fail("E_BUSY") : ok("ready")),
+   *   { maxAttempts: 3, delay: Delay.fixed(0) },
+   * );
+   * console.log(res.valueOr("unavailable")); // "ready"
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function retrySync<T, E>(

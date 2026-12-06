@@ -13,8 +13,16 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::{self, Read as _, Write as _};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::process::{ChildStderr, ChildStdin, ChildStdout};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rquickjs::{
@@ -27,20 +35,24 @@ use rquickjs::{
     qjs,
 };
 use vaeljs_std::exec::{
-    CommandSpec, ExecError, ExecErrorCode, FileLock, LockMode, LockOptions, MAX_OUTPUT_BYTES,
-    Signal, StdioMode, env_var, exec_sync, expand_env_path, is_executable_file, run_sync, which,
-    which_all,
+    CommandOutput, CommandSpec, CommandStatus, ExecError, ExecErrorCode, FileLock, LockMode,
+    LockOptions, MAX_OUTPUT_BYTES, Signal, SpawnedChild, StdioMode, env_var, exec_sync,
+    expand_env_path, is_executable_file, run_sync, spawn, which, which_all,
 };
 
 use crate::native::{
-    freeze_native, own_array_element, own_data_property, parse_options, with_uint8_array_bytes,
+    catch_to_rejected_promise, freeze_native, own_array_element, own_data_property, parse_options,
+    resolved_promise, with_uint8_array_bytes,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::reactor::{CancelHandle, JsOutcome, WorkerDispatchError};
 
 /// Canonical module specifier for `vael:exec`.
 pub(super) const SPECIFIER: &str = vaeljs_std::exec::SPECIFIER;
 
 /// Exact sorted named exports of `vael:exec`.
 pub(super) const EXPORTS: &[&str] = &[
+    "ChildProcess",
     "Command",
     "CommandError",
     "FileLock",
@@ -50,10 +62,16 @@ pub(super) const EXPORTS: &[&str] = &[
     "addLogger",
     "clearLoggers",
     "cmd",
+    "exec",
     "execSync",
+    "lockFile",
     "lockFileSync",
     "pathFinder",
+    "run",
     "runSync",
+    "spawn",
+    "which",
+    "whichAll",
     "whichAllSync",
     "whichSync",
 ];
@@ -61,6 +79,8 @@ pub(super) const EXPORTS: &[&str] = &[
 const FACTORY_SOURCE: &str = include_str!("exec.js");
 const MAX_ARRAY_LEN: usize = 16_384;
 const MAX_OPEN_LOCKS: usize = 1_024;
+const MAX_OPEN_CHILDREN: usize = 256;
+const DEFAULT_READ_CHUNK_BYTES: usize = 64 * 1024;
 
 fn set_null_proto<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> Result<()> {
     let rc = unsafe { qjs::JS_SetPrototype(ctx.as_raw().as_ptr(), obj.as_raw(), qjs::JS_NULL) };
@@ -140,6 +160,124 @@ impl<'js> JsClass<'js> for FileLockBrand {
     }
 }
 
+struct ChildInner {
+    max_output_bytes: usize,
+    timeout: Option<Duration>,
+    kill_signal: Signal,
+    kill_grace: Duration,
+    child: Mutex<Option<SpawnedChild>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    stdout: Arc<Mutex<Option<ChildStdout>>>,
+    stderr: Arc<Mutex<Option<ChildStderr>>>,
+    stdin_closed: AtomicBool,
+    disposed: AtomicBool,
+}
+
+impl ChildInner {
+    fn dispose_blocking(&self) {
+        self.disposed.store(true, Ordering::Release);
+        self.stdin_closed.store(true, Ordering::Release);
+        if let Ok(mut g) = self.stdin.try_lock() {
+            drop(g.take());
+        }
+        if let Ok(mut g) = self.stdout.try_lock() {
+            drop(g.take());
+        }
+        if let Ok(mut g) = self.stderr.try_lock() {
+            drop(g.take());
+        }
+        let mut guard = self
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill(Signal::SigKill);
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Per-context table owning active spawned child processes so dropping the
+/// QuickJS context kills and reaps any processes not explicitly disposed.
+#[derive(Default)]
+pub(super) struct ExecChildTable {
+    children: BTreeMap<u64, Arc<ChildInner>>,
+    next_id: u64,
+}
+
+impl ExecChildTable {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    fn is_full(&self) -> bool {
+        self.children.len() >= MAX_OPEN_CHILDREN
+    }
+
+    fn insert(&mut self, inner: Arc<ChildInner>) -> Option<u64> {
+        if self.is_full() {
+            return None;
+        }
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = self.next_id;
+        self.children.insert(id, inner);
+        Some(id)
+    }
+
+    fn get(&self, id: u64) -> Option<Arc<ChildInner>> {
+        self.children
+            .get(&id)
+            .filter(|inner| !inner.disposed.load(Ordering::Acquire))
+            .cloned()
+    }
+
+    fn take(&mut self, id: u64) -> Option<Arc<ChildInner>> {
+        self.children.remove(&id)
+    }
+}
+
+impl Drop for ExecChildTable {
+    fn drop(&mut self) {
+        let remaining: Vec<Arc<ChildInner>> = self.children.values().cloned().collect();
+        self.children.clear();
+        for inner in remaining {
+            inner.dispose_blocking();
+        }
+    }
+}
+
+struct ChildProcessBrand {
+    id: u64,
+    table: Weak<RefCell<ExecChildTable>>,
+}
+
+impl Drop for ChildProcessBrand {
+    fn drop(&mut self) {
+        if let Some(table) = self.table.upgrade()
+            && let Some(inner) = table.borrow_mut().take(self.id)
+        {
+            inner.dispose_blocking();
+        }
+    }
+}
+
+impl<'js> Trace<'js> for ChildProcessBrand {
+    fn trace<'a>(&self, _tracer: Tracer<'a, 'js>) {}
+}
+
+unsafe impl<'js> JsLifetime<'js> for ChildProcessBrand {
+    type Changed<'to> = ChildProcessBrand;
+}
+
+impl<'js> JsClass<'js> for ChildProcessBrand {
+    const NAME: &'static str = "ChildProcessHandle";
+    type Mutable = Readable;
+
+    fn constructor(_ctx: &Ctx<'js>) -> Result<Option<Constructor<'js>>> {
+        Ok(None)
+    }
+}
+
 /// Creates the frozen public registry object for `vael:exec`.
 pub(super) fn object<'js>(
     ctx: &Ctx<'js>,
@@ -185,9 +323,81 @@ pub(super) fn object<'js>(
             .with_length(1)?,
     )?;
     host.set(
+        "execAsync",
+        Function::new(ctx.clone(), host_exec_async)?
+            .with_name("execAsync")?
+            .with_length(1)?,
+    )?;
+    host.set(
         "runSync",
         Function::new(ctx.clone(), host_run_sync)?
             .with_name("runSync")?
+            .with_length(1)?,
+    )?;
+    host.set(
+        "runAsync",
+        Function::new(ctx.clone(), host_run_async)?
+            .with_name("runAsync")?
+            .with_length(1)?,
+    )?;
+    host.set(
+        "spawn",
+        Function::new(ctx.clone(), host_spawn)?
+            .with_name("spawn")?
+            .with_length(1)?,
+    )?;
+    host.set(
+        "childWriteStdin",
+        Function::new(ctx.clone(), host_child_write_stdin)?
+            .with_name("childWriteStdin")?
+            .with_length(2)?,
+    )?;
+    host.set(
+        "childCloseStdin",
+        Function::new(ctx.clone(), host_child_close_stdin)?
+            .with_name("childCloseStdin")?
+            .with_length(1)?,
+    )?;
+    host.set(
+        "childReadStdout",
+        Function::new(ctx.clone(), host_child_read_stdout)?
+            .with_name("childReadStdout")?
+            .with_length(2)?,
+    )?;
+    host.set(
+        "childReadStderr",
+        Function::new(ctx.clone(), host_child_read_stderr)?
+            .with_name("childReadStderr")?
+            .with_length(2)?,
+    )?;
+    host.set(
+        "childKill",
+        Function::new(ctx.clone(), host_child_kill)?
+            .with_name("childKill")?
+            .with_length(2)?,
+    )?;
+    host.set(
+        "childTryWait",
+        Function::new(ctx.clone(), host_child_try_wait)?
+            .with_name("childTryWait")?
+            .with_length(1)?,
+    )?;
+    host.set(
+        "childWait",
+        Function::new(ctx.clone(), host_child_wait)?
+            .with_name("childWait")?
+            .with_length(1)?,
+    )?;
+    host.set(
+        "childOutput",
+        Function::new(ctx.clone(), host_child_output)?
+            .with_name("childOutput")?
+            .with_length(2)?,
+    )?;
+    host.set(
+        "childDispose",
+        Function::new(ctx.clone(), host_child_dispose)?
+            .with_name("childDispose")?
             .with_length(1)?,
     )?;
     host.set(
@@ -197,15 +407,33 @@ pub(super) fn object<'js>(
             .with_length(2)?,
     )?;
     host.set(
+        "whichAsync",
+        Function::new(ctx.clone(), host_which_async)?
+            .with_name("whichAsync")?
+            .with_length(2)?,
+    )?;
+    host.set(
         "whichAllSync",
         Function::new(ctx.clone(), host_which_all_sync)?
             .with_name("whichAllSync")?
             .with_length(2)?,
     )?;
     host.set(
+        "whichAllAsync",
+        Function::new(ctx.clone(), host_which_all_async)?
+            .with_name("whichAllAsync")?
+            .with_length(2)?,
+    )?;
+    host.set(
         "lockFileSync",
         Function::new(ctx.clone(), host_lock_file_sync)?
             .with_name("lockFileSync")?
+            .with_length(2)?,
+    )?;
+    host.set(
+        "lockFileAsync",
+        Function::new(ctx.clone(), host_lock_file_async)?
+            .with_name("lockFileAsync")?
             .with_length(2)?,
     )?;
     host.set(
@@ -1463,21 +1691,10 @@ fn build_spec_from_js<'js>(
     Ok(Ok(spec))
 }
 
-fn host_exec_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
-    let Some(spec_val) = args.0.first() else {
-        return Err(Exception::throw_type(&ctx, "execSync requires a spec"));
-    };
-    let spec = match build_spec_from_js(&ctx, spec_val)? {
-        Ok(s) => s,
-        Err(e) => return error_object(&ctx, &e),
-    };
-    let output = match exec_sync(&spec) {
-        Ok(o) => o,
-        Err(e) => return error_object(&ctx, &e),
-    };
+fn command_output_to_js<'js>(ctx: &Ctx<'js>, output: CommandOutput) -> Result<Object<'js>> {
     let stdout_ta = TypedArray::<u8>::new(ctx.clone(), output.stdout)?;
     let stderr_ta = TypedArray::<u8>::new(ctx.clone(), output.stderr)?;
-    let out = ok_object(&ctx)?;
+    let out = ok_object(ctx)?;
     out.prop(
         "stdoutBytes",
         Property::from(stdout_ta)
@@ -1534,19 +1751,8 @@ fn host_exec_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'
     Ok(out)
 }
 
-fn host_run_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
-    let Some(spec_val) = args.0.first() else {
-        return Err(Exception::throw_type(&ctx, "runSync requires a spec"));
-    };
-    let spec = match build_spec_from_js(&ctx, spec_val)? {
-        Ok(s) => s,
-        Err(e) => return error_object(&ctx, &e),
-    };
-    let status = match run_sync(&spec) {
-        Ok(s) => s,
-        Err(e) => return error_object(&ctx, &e),
-    };
-    let out = ok_object(&ctx)?;
+fn command_status_to_js<'js>(ctx: &Ctx<'js>, status: CommandStatus) -> Result<Object<'js>> {
+    let out = ok_object(ctx)?;
     out.prop(
         "code",
         Property::from(f64::from(status.code))
@@ -1580,6 +1786,1136 @@ fn host_run_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'j
             .configurable(),
     )?;
     Ok(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn dispatch_exec_worker<'js, R, F, M>(
+    ctx: &Ctx<'js>,
+    cancel: Option<CancelHandle>,
+    work: F,
+    to_js: M,
+) -> Result<Value<'js>>
+where
+    R: Send + 'static,
+    F: FnOnce() -> R + Send + 'static,
+    M: for<'a> FnOnce(&Ctx<'a>, R) -> Result<Object<'a>> + Send + 'static,
+{
+    let state = ctx
+        .userdata::<super::vael::VaelState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let mut reactor = state.reactor.borrow_mut();
+    let completions = reactor.completions_handle();
+    let (op_id, promise) = reactor.create_promise(ctx, false, cancel)?;
+    let dispatch = reactor.spawn_worker(Box::new(move || {
+        let res = work();
+        completions.push_resolve(
+            op_id,
+            Box::new(move |ctx| match to_js(ctx, res) {
+                Ok(obj) => Ok(JsOutcome::Resolve(obj.into_value())),
+                Err(rquickjs::Error::Exception) if ctx.has_exception() => {
+                    Ok(JsOutcome::Reject(ctx.catch()))
+                }
+                Err(err) => Err(err),
+            }),
+        );
+    }));
+    if let Err(err) = dispatch {
+        let _ = reactor.cancel_op(op_id);
+        drop(reactor);
+        let msg = match err {
+            WorkerDispatchError::QueueFull => "exec worker queue is full",
+            WorkerDispatchError::Closed => "exec worker pool is closed",
+        };
+        let obj = error_object(
+            ctx,
+            &ExecError::Io {
+                context: "async exec worker",
+                source: io::Error::other(msg),
+            },
+        )?;
+        return resolved_promise(ctx, obj.into_value());
+    }
+    Ok(promise.into_value())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn dispatch_exec_worker<'js, R, F, M>(
+    ctx: &Ctx<'js>,
+    _cancel: Option<()>,
+    _work: F,
+    _to_js: M,
+) -> Result<Value<'js>>
+where
+    R: Send + 'static,
+    F: FnOnce() -> R + Send + 'static,
+    M: for<'a> FnOnce(&Ctx<'a>, R) -> Result<Object<'a>> + Send + 'static,
+{
+    let obj = error_object(
+        ctx,
+        &ExecError::Io {
+            context: "async exec worker",
+            source: io::Error::other("async exec is unavailable on this target"),
+        },
+    )?;
+    resolved_promise(ctx, obj.into_value())
+}
+
+fn host_exec_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let Some(spec_val) = args.0.first() else {
+        return Err(Exception::throw_type(&ctx, "execSync requires a spec"));
+    };
+    let spec = match build_spec_from_js(&ctx, spec_val)? {
+        Ok(s) => s,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    let output = match exec_sync(&spec) {
+        Ok(o) => o,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    command_output_to_js(&ctx, output)
+}
+
+fn host_exec_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let Some(spec_val) = args.0.first() else {
+            return Err(Exception::throw_type(ctx, "execAsync requires a spec"));
+        };
+        let spec = match build_spec_from_js(ctx, spec_val)? {
+            Ok(s) => s,
+            Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
+        };
+        dispatch_exec_worker(
+            ctx,
+            None,
+            move || exec_sync(&spec),
+            |ctx, res| match res {
+                Ok(out) => command_output_to_js(ctx, out),
+                Err(e) => error_object(ctx, &e),
+            },
+        )
+    })
+}
+
+fn host_run_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let Some(spec_val) = args.0.first() else {
+        return Err(Exception::throw_type(&ctx, "runSync requires a spec"));
+    };
+    let spec = match build_spec_from_js(&ctx, spec_val)? {
+        Ok(s) => s,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    let status = match run_sync(&spec) {
+        Ok(s) => s,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    command_status_to_js(&ctx, status)
+}
+
+fn host_run_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let Some(spec_val) = args.0.first() else {
+            return Err(Exception::throw_type(ctx, "runAsync requires a spec"));
+        };
+        let spec = match build_spec_from_js(ctx, spec_val)? {
+            Ok(s) => s,
+            Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
+        };
+        dispatch_exec_worker(
+            ctx,
+            None,
+            move || run_sync(&spec),
+            |ctx, res| match res {
+                Ok(status) => command_status_to_js(ctx, status),
+                Err(e) => error_object(ctx, &e),
+            },
+        )
+    })
+}
+
+fn disposed_child_error() -> ExecError {
+    ExecError::InvalidArgument {
+        reason: "child process handle is disposed",
+    }
+}
+
+fn get_child_inner(
+    ctx: &Ctx<'_>,
+    handle_val: &Value<'_>,
+) -> Result<std::result::Result<(u64, Arc<ChildInner>), ExecError>> {
+    let cls = handle_val
+        .as_object()
+        .and_then(Class::<ChildProcessBrand>::from_object)
+        .ok_or_else(|| Exception::throw_type(ctx, "invalid ChildProcess receiver"))?;
+    let (id, table_opt) = {
+        let brand = cls.borrow();
+        (brand.id, brand.table.upgrade())
+    };
+    let Some(table) = table_opt else {
+        return Ok(Err(disposed_child_error()));
+    };
+    match table.borrow().get(id) {
+        Some(inner) => Ok(Ok((id, inner))),
+        None => Ok(Err(disposed_child_error())),
+    }
+}
+
+fn host_spawn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let Some(spec_val) = args.0.first() else {
+        return Err(Exception::throw_type(&ctx, "spawn requires a spec"));
+    };
+    let spec = match build_spec_from_js(&ctx, spec_val)? {
+        Ok(s) => s,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    {
+        let state = ctx
+            .userdata::<super::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        if state.exec_children.borrow().is_full() {
+            return error_object(
+                &ctx,
+                &ExecError::InvalidArgument {
+                    reason: "maximum number of open ChildProcess handles exceeded",
+                },
+            );
+        }
+    }
+
+    let max_output_bytes = spec.get_max_output_bytes();
+    let timeout = spec.get_timeout();
+    let kill_signal = spec.get_kill_signal();
+    let kill_grace = spec.get_kill_grace();
+
+    let mut spawned = match spawn(&spec) {
+        Ok(child) => child,
+        Err(e) => return error_object(&ctx, &e),
+    };
+
+    let pid = spawned.pid();
+    let stdin = spawned.take_stdin();
+    let stdout = spawned.take_stdout();
+    let stderr = spawned.take_stderr();
+
+    let inner = Arc::new(ChildInner {
+        max_output_bytes,
+        timeout,
+        kill_signal,
+        kill_grace,
+        child: Mutex::new(Some(spawned)),
+        stdin: Arc::new(Mutex::new(stdin)),
+        stdout: Arc::new(Mutex::new(stdout)),
+        stderr: Arc::new(Mutex::new(stderr)),
+        stdin_closed: AtomicBool::new(false),
+        disposed: AtomicBool::new(false),
+    });
+
+    let (id, weak_table) = {
+        let state = ctx
+            .userdata::<super::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let Some(id) = state.exec_children.borrow_mut().insert(Arc::clone(&inner)) else {
+            inner.dispose_blocking();
+            return error_object(
+                &ctx,
+                &ExecError::InvalidArgument {
+                    reason: "maximum number of open ChildProcess handles exceeded",
+                },
+            );
+        };
+        (id, Rc::downgrade(&state.exec_children))
+    };
+
+    let handle = Class::instance(
+        ctx.clone(),
+        ChildProcessBrand {
+            id,
+            table: weak_table,
+        },
+    )?;
+
+    let out = ok_object(&ctx)?;
+    out.prop(
+        "handle",
+        Property::from(handle)
+            .writable()
+            .enumerable()
+            .configurable(),
+    )?;
+    out.prop(
+        "pid",
+        Property::from(f64::from(pid))
+            .writable()
+            .enumerable()
+            .configurable(),
+    )?;
+    Ok(out)
+}
+
+fn host_child_write_stdin<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let Some(handle_val) = args.0.first() else {
+            return Err(Exception::throw_type(ctx, "invalid ChildProcess handle"));
+        };
+        let Some(data_val) = args.0.get(1) else {
+            return Err(Exception::throw_type(ctx, "writeStdin requires data"));
+        };
+        let bytes = if data_val.is_string() {
+            match read_strict_string(
+                ctx,
+                data_val,
+                "stdin data must be a Uint8Array or string",
+                "stdin string contains an unpaired UTF-16 surrogate",
+            )? {
+                Ok(s) => s.into_bytes(),
+                Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
+            }
+        } else {
+            with_uint8_array_bytes(
+                ctx,
+                data_val,
+                "stdin data must be a Uint8Array or string",
+                |slice| Ok(slice.to_vec()),
+            )?
+        };
+        let (_, inner) = match get_child_inner(ctx, handle_val)? {
+            Ok(pair) => pair,
+            Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
+        };
+        if inner.stdin_closed.load(Ordering::Acquire) || inner.disposed.load(Ordering::Acquire) {
+            return resolved_promise(
+                ctx,
+                error_object(
+                    ctx,
+                    &ExecError::InvalidArgument {
+                        reason: "child stdin is not piped or already closed",
+                    },
+                )?
+                .into_value(),
+            );
+        }
+        dispatch_exec_worker(
+            ctx,
+            None,
+            move || {
+                let mut guard = inner
+                    .stdin
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if inner.stdin_closed.load(Ordering::Acquire)
+                    || inner.disposed.load(Ordering::Acquire)
+                {
+                    *guard = None;
+                    return Err(ExecError::InvalidArgument {
+                        reason: "child stdin is not piped or already closed",
+                    });
+                }
+                let Some(ref mut pipe) = *guard else {
+                    return Err(ExecError::InvalidArgument {
+                        reason: "child stdin is not piped or already closed",
+                    });
+                };
+                let res = pipe
+                    .write_all(&bytes)
+                    .and_then(|()| pipe.flush())
+                    .map_err(|err| ExecError::Io {
+                        context: "write child stdin",
+                        source: err,
+                    });
+                if inner.stdin_closed.load(Ordering::Acquire)
+                    || inner.disposed.load(Ordering::Acquire)
+                {
+                    *guard = None;
+                }
+                res
+            },
+            |ctx, res| match res {
+                Ok(()) => ok_object(ctx),
+                Err(e) => error_object(ctx, &e),
+            },
+        )
+    })
+}
+
+fn host_child_close_stdin<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let Some(handle_val) = args.0.first() else {
+        return Err(Exception::throw_type(&ctx, "invalid ChildProcess handle"));
+    };
+    if let Ok((_, inner)) = get_child_inner(&ctx, handle_val)? {
+        inner.stdin_closed.store(true, Ordering::Release);
+        if let Ok(mut guard) = inner.stdin.try_lock() {
+            drop(guard.take());
+        }
+    }
+    ok_object(&ctx)
+}
+
+fn parse_read_max_bytes(
+    ctx: &Ctx<'_>,
+    val: Option<&Value<'_>>,
+) -> Result<std::result::Result<usize, ExecError>> {
+    let Some(val) = val else {
+        return Ok(Ok(DEFAULT_READ_CHUNK_BYTES));
+    };
+    if val.is_undefined() {
+        return Ok(Ok(DEFAULT_READ_CHUNK_BYTES));
+    }
+    let Some(num) = val.as_number().filter(|_| val.is_number()) else {
+        return Err(Exception::throw_type(ctx, "maxBytes must be a number"));
+    };
+    if !num.is_finite() || num.fract() != 0.0 || num < 0.0 || num > MAX_OUTPUT_BYTES as f64 {
+        return Ok(Err(ExecError::InvalidArgument {
+            reason: "maxBytes exceeds hard limit of 64 MiB",
+        }));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Ok(Ok(num as usize))
+}
+
+fn read_pipe_chunk(
+    pipe: &mut impl io::Read,
+    max_bytes: usize,
+    context: &'static str,
+) -> std::result::Result<Vec<u8>, ExecError> {
+    if max_bytes == 0 {
+        return Ok(Vec::new());
+    }
+    let mut buf = vec![0u8; max_bytes.min(DEFAULT_READ_CHUNK_BYTES)];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(n) => {
+                buf.truncate(n);
+                return Ok(buf);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(ExecError::Io {
+                    context,
+                    source: err,
+                });
+            }
+        }
+    }
+}
+
+fn read_child_pipe_async<'js, P>(
+    ctx: &Ctx<'js>,
+    args: &Rest<Value<'js>>,
+    select: fn(&ChildInner) -> &Arc<Mutex<Option<P>>>,
+    missing_reason: &'static str,
+    context: &'static str,
+) -> Result<Value<'js>>
+where
+    P: io::Read + Send + 'static,
+{
+    let Some(handle_val) = args.0.first() else {
+        return Err(Exception::throw_type(ctx, "invalid ChildProcess handle"));
+    };
+    let max_bytes = match parse_read_max_bytes(ctx, args.0.get(1))? {
+        Ok(n) => n,
+        Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
+    };
+    let (_, inner) = match get_child_inner(ctx, handle_val)? {
+        Ok(pair) => pair,
+        Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
+    };
+    let pipe_arc = Arc::clone(select(&inner));
+    dispatch_exec_worker(
+        ctx,
+        None,
+        move || {
+            let mut guard = pipe_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if inner.disposed.load(Ordering::Acquire) {
+                *guard = None;
+                return Err(disposed_child_error());
+            }
+            let Some(ref mut pipe) = *guard else {
+                return Err(ExecError::InvalidArgument {
+                    reason: missing_reason,
+                });
+            };
+            let res = read_pipe_chunk(pipe, max_bytes, context);
+            if inner.disposed.load(Ordering::Acquire) {
+                *guard = None;
+            }
+            res
+        },
+        |ctx, res| match res {
+            Ok(bytes) => {
+                let ta = TypedArray::<u8>::new(ctx.clone(), bytes)?;
+                let out = ok_object(ctx)?;
+                out.prop(
+                    "bytes",
+                    Property::from(ta).writable().enumerable().configurable(),
+                )?;
+                Ok(out)
+            }
+            Err(e) => error_object(ctx, &e),
+        },
+    )
+}
+
+fn host_child_read_stdout<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        read_child_pipe_async(
+            ctx,
+            &args,
+            |inner| &inner.stdout,
+            "child stdout is not piped or already taken",
+            "read child stdout",
+        )
+    })
+}
+
+fn host_child_read_stderr<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        read_child_pipe_async(
+            ctx,
+            &args,
+            |inner| &inner.stderr,
+            "child stderr is not piped or already taken",
+            "read child stderr",
+        )
+    })
+}
+
+fn host_child_kill<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let Some(handle_val) = args.0.first() else {
+        return Err(Exception::throw_type(&ctx, "invalid ChildProcess handle"));
+    };
+    let signal = match args.0.get(1) {
+        Some(sig_val) if !sig_val.is_undefined() => {
+            let sig_str = match read_strict_string(
+                &ctx,
+                sig_val,
+                "signal must be a string",
+                "signal contains an unpaired UTF-16 surrogate",
+            )? {
+                Ok(s) => s,
+                Err(e) => return error_object(&ctx, &e),
+            };
+            match Signal::parse(&sig_str) {
+                Ok(s) => s,
+                Err(e) => return error_object(&ctx, &e),
+            }
+        }
+        _ => Signal::SigTerm,
+    };
+    let (_, inner) = match get_child_inner(&ctx, handle_val)? {
+        Ok(pair) => pair,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    let mut guard = inner
+        .child
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(ref mut child) = *guard else {
+        return ok_object(&ctx);
+    };
+    match child.kill(signal) {
+        Ok(()) => ok_object(&ctx),
+        Err(e) => error_object(&ctx, &e),
+    }
+}
+
+fn host_child_try_wait<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let Some(handle_val) = args.0.first() else {
+        return Err(Exception::throw_type(&ctx, "invalid ChildProcess handle"));
+    };
+    let (_, inner) = match get_child_inner(&ctx, handle_val)? {
+        Ok(pair) => pair,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    let mut guard = inner
+        .child
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(ref mut child) = *guard else {
+        return error_object(&ctx, &disposed_child_error());
+    };
+    match child.try_wait() {
+        Ok(Some(status)) => {
+            let status_obj = command_status_to_js(&ctx, status)?;
+            let out = ok_object(&ctx)?;
+            out.prop(
+                "status",
+                Property::from(status_obj)
+                    .writable()
+                    .enumerable()
+                    .configurable(),
+            )?;
+            Ok(out)
+        }
+        Ok(None) => {
+            let out = ok_object(&ctx)?;
+            out.prop(
+                "status",
+                Property::from(Value::new_null(ctx.clone()))
+                    .writable()
+                    .enumerable()
+                    .configurable(),
+            )?;
+            Ok(out)
+        }
+        Err(e) => error_object(&ctx, &e),
+    }
+}
+
+fn wait_with_optional_timeout(
+    inner: &ChildInner,
+    timeout_override: Option<Duration>,
+    output_exceeded: Option<(&Arc<AtomicBool>, &Arc<AtomicBool>)>,
+) -> std::result::Result<(CommandStatus, bool), ExecError> {
+    let deadline = timeout_override
+        .or(inner.timeout)
+        .and_then(|d| Instant::now().checked_add(d));
+    let mut sleep_dur = Duration::from_millis(1);
+    let mut timed_out = false;
+    let mut escalated = false;
+    let mut escalate_at: Option<Instant> = None;
+
+    loop {
+        if inner.disposed.load(Ordering::Acquire) {
+            return Err(disposed_child_error());
+        }
+        {
+            let mut guard = inner
+                .child
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(ref mut child) = *guard else {
+                return Err(disposed_child_error());
+            };
+            if child.try_wait()?.is_some() {
+                let mut status = child.wait()?;
+                if timed_out {
+                    status.timed_out = true;
+                    status.success = false;
+                }
+                return Ok((status, timed_out));
+            }
+            if let Some((out_ex, err_ex)) = output_exceeded
+                && (out_ex.load(Ordering::Acquire) || err_ex.load(Ordering::Acquire))
+            {
+                let _ = child.kill(Signal::SigKill);
+                let mut status = child.wait()?;
+                if timed_out {
+                    status.timed_out = true;
+                    status.success = false;
+                }
+                return Ok((status, timed_out));
+            }
+            let now = Instant::now();
+            if !timed_out
+                && let Some(dl) = deadline
+                && now >= dl
+            {
+                timed_out = true;
+                let _ = child.kill(inner.kill_signal);
+                if inner.kill_signal == Signal::SigKill || inner.kill_grace.is_zero() {
+                    if inner.kill_signal != Signal::SigKill {
+                        let _ = child.kill(Signal::SigKill);
+                    }
+                    escalated = true;
+                } else {
+                    escalate_at = now.checked_add(inner.kill_grace);
+                }
+            }
+            if timed_out
+                && !escalated
+                && let Some(ea) = escalate_at
+                && now >= ea
+            {
+                let _ = child.kill(Signal::SigKill);
+                escalated = true;
+            }
+        }
+        std::thread::sleep(sleep_dur);
+        sleep_dur = (sleep_dur * 2).min(Duration::from_millis(10));
+    }
+}
+
+#[derive(Default)]
+struct PipeDrainState {
+    buf: Vec<u8>,
+    done: bool,
+    err: Option<io::Error>,
+}
+
+struct PipeDrainHandle {
+    signal: Arc<(Mutex<PipeDrainState>, Condvar)>,
+    cancel: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PipeDrainHandle {
+    fn collect(&self, deadline: Option<Instant>) -> (Vec<u8>, Option<io::Error>) {
+        let (lock, cvar) = &*self.signal;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = match deadline {
+            None => cvar
+                .wait_while(guard, |s| !s.done)
+                .unwrap_or_else(|e| e.into_inner()),
+            Some(dl) => {
+                let remaining = dl.saturating_duration_since(Instant::now());
+                if !guard.done && !remaining.is_zero() {
+                    cvar.wait_timeout_while(guard, remaining, |s| !s.done)
+                        .map(|(g, _)| g)
+                        .unwrap_or_else(|e| e.into_inner().0)
+                } else {
+                    guard
+                }
+            }
+        };
+        (std::mem::take(&mut state.buf), state.err.take())
+    }
+
+    fn finish(self, force_stop: bool) {
+        if force_stop {
+            self.cancel.store(true, Ordering::Release);
+        }
+        if let Some(join) = self.join {
+            #[cfg(unix)]
+            {
+                let _ = join.join();
+            }
+            #[cfg(not(unix))]
+            if !force_stop {
+                let _ = join.join();
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn spawn_unix_pipe_drain<P: Into<OwnedFd>>(
+    pipe: P,
+    max_bytes: usize,
+    exceeded: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+) -> PipeDrainHandle {
+    let mut stream = UnixStream::from(pipe.into());
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+    let signal = Arc::new((Mutex::new(PipeDrainState::default()), Condvar::new()));
+    let worker_signal = Arc::clone(&signal);
+    let worker_cancel = Arc::clone(&cancel);
+    let join = std::thread::spawn(move || {
+        let mut scratch = [0u8; 64 * 1024];
+        loop {
+            if worker_cancel.load(Ordering::Acquire) {
+                let (lock, cvar) = &*worker_signal;
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.done = true;
+                cvar.notify_all();
+                break;
+            }
+            match stream.read(&mut scratch) {
+                Ok(0) => {
+                    let (lock, cvar) = &*worker_signal;
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    state.done = true;
+                    cvar.notify_all();
+                    break;
+                }
+                Ok(n) => {
+                    let (lock, cvar) = &*worker_signal;
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let remaining = max_bytes.saturating_sub(state.buf.len());
+                    if n > remaining {
+                        state.buf.extend_from_slice(&scratch[..remaining]);
+                        exceeded.store(true, Ordering::Release);
+                        state.done = true;
+                        cvar.notify_all();
+                        drop(state);
+                        drop(stream);
+                        break;
+                    }
+                    state.buf.extend_from_slice(&scratch[..n]);
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => {
+                    let (lock, cvar) = &*worker_signal;
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    state.err = Some(err);
+                    state.done = true;
+                    cvar.notify_all();
+                    drop(state);
+                    drop(stream);
+                    break;
+                }
+            }
+        }
+    });
+    PipeDrainHandle {
+        signal,
+        cancel,
+        join: Some(join),
+    }
+}
+
+#[cfg(not(unix))]
+fn spawn_generic_pipe_drain(
+    mut pipe: impl io::Read + Send + 'static,
+    max_bytes: usize,
+    exceeded: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+) -> PipeDrainHandle {
+    let signal = Arc::new((Mutex::new(PipeDrainState::default()), Condvar::new()));
+    let worker_signal = Arc::clone(&signal);
+    let worker_cancel = Arc::clone(&cancel);
+    let join = std::thread::spawn(move || {
+        let mut scratch = [0u8; 64 * 1024];
+        loop {
+            if worker_cancel.load(Ordering::Acquire) {
+                let (lock, cvar) = &*worker_signal;
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.done = true;
+                cvar.notify_all();
+                break;
+            }
+            match pipe.read(&mut scratch) {
+                Ok(0) => {
+                    let (lock, cvar) = &*worker_signal;
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    state.done = true;
+                    cvar.notify_all();
+                    break;
+                }
+                Ok(n) => {
+                    let (lock, cvar) = &*worker_signal;
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let remaining = max_bytes.saturating_sub(state.buf.len());
+                    if n > remaining {
+                        state.buf.extend_from_slice(&scratch[..remaining]);
+                        exceeded.store(true, Ordering::Release);
+                        state.done = true;
+                        cvar.notify_all();
+                        drop(state);
+                        drop(pipe);
+                        break;
+                    }
+                    state.buf.extend_from_slice(&scratch[..n]);
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    let (lock, cvar) = &*worker_signal;
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    state.err = Some(err);
+                    state.done = true;
+                    cvar.notify_all();
+                    break;
+                }
+            }
+        }
+    });
+    PipeDrainHandle {
+        signal,
+        cancel,
+        join: Some(join),
+    }
+}
+
+fn host_child_wait<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let Some(handle_val) = args.0.first() else {
+            return Err(Exception::throw_type(ctx, "invalid ChildProcess handle"));
+        };
+        let (_, inner) = match get_child_inner(ctx, handle_val)? {
+            Ok(pair) => pair,
+            Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let cancel = Some(CancelHandle::Custom(Box::new({
+            let cancel_inner = Arc::clone(&inner);
+            move || cancel_inner.disposed.store(true, Ordering::Release)
+        })));
+        #[cfg(target_arch = "wasm32")]
+        let cancel = None;
+
+        dispatch_exec_worker(
+            ctx,
+            cancel,
+            move || wait_with_optional_timeout(&inner, None, None).map(|(s, _)| s),
+            |ctx, res| match res {
+                Ok(status) => command_status_to_js(ctx, status),
+                Err(e) => error_object(ctx, &e),
+            },
+        )
+    })
+}
+
+fn host_child_output<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let Some(handle_val) = args.0.first() else {
+            return Err(Exception::throw_type(ctx, "invalid ChildProcess handle"));
+        };
+        let mut max_output_bytes: Option<usize> = None;
+        let mut timeout_override: Option<Duration> = None;
+        let mut max_val: Option<Value<'js>> = None;
+        let mut timeout_val: Option<Value<'js>> = None;
+        let mut timeout_ms_val: Option<Value<'js>> = None;
+        let mut unknown = false;
+        parse_options(
+            ctx,
+            args.0.get(1),
+            "waitWithOutput options must be a plain object",
+            |_ctx, key, val| {
+                if unknown {
+                    return Ok(());
+                }
+                match key {
+                    "maxOutputBytes" => max_val = Some(val.clone()),
+                    "timeout" => timeout_val = Some(val.clone()),
+                    "timeoutMs" => timeout_ms_val = Some(val.clone()),
+                    _ => unknown = true,
+                }
+                Ok(())
+            },
+        )?;
+        if unknown {
+            return Err(Exception::throw_type(ctx, "unknown waitWithOutput option"));
+        }
+        if let Some(ref val) = max_val
+            && !val.is_undefined()
+        {
+            let Some(num) = val.as_number().filter(|_| val.is_number()) else {
+                return Err(Exception::throw_type(
+                    ctx,
+                    "maxOutputBytes must be a number",
+                ));
+            };
+            if !num.is_finite() || num.fract() != 0.0 || num < 0.0 || num > MAX_OUTPUT_BYTES as f64
+            {
+                return resolved_promise(
+                    ctx,
+                    error_object(
+                        ctx,
+                        &ExecError::InvalidArgument {
+                            reason: "maxOutputBytes exceeds hard limit of 64 MiB",
+                        },
+                    )?
+                    .into_value(),
+                );
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                let n = num as usize;
+                if let Err(e) = CommandSpec::new("p").and_then(|s| s.max_output_bytes(n)) {
+                    return resolved_promise(ctx, error_object(ctx, &e)?.into_value());
+                }
+                max_output_bytes = Some(n);
+            }
+        }
+        let eff_timeout = match (timeout_ms_val, timeout_val) {
+            (Some(a), Some(b)) if !a.is_undefined() && !b.is_undefined() => {
+                return resolved_promise(
+                    ctx,
+                    error_object(
+                        ctx,
+                        &ExecError::InvalidArgument {
+                            reason: "cannot specify both timeout and timeoutMs",
+                        },
+                    )?
+                    .into_value(),
+                );
+            }
+            (Some(a), _) if !a.is_undefined() => Some(a),
+            (_, Some(b)) if !b.is_undefined() => Some(b),
+            _ => None,
+        };
+        if let Some(ref val) = eff_timeout {
+            let dur = match parse_duration_ms(ctx, val, false, "timeout")? {
+                Ok(d) => d,
+                Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
+            };
+            if let Err(e) = CommandSpec::new("p").and_then(|s| s.timeout(dur)) {
+                return resolved_promise(ctx, error_object(ctx, &e)?.into_value());
+            }
+            timeout_override = Some(dur);
+        }
+
+        let (_, inner) = match get_child_inner(ctx, handle_val)? {
+            Ok(pair) => pair,
+            Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
+        };
+
+        inner.stdin_closed.store(true, Ordering::Release);
+        if let Ok(mut g) = inner.stdin.try_lock() {
+            drop(g.take());
+        }
+        let stdout_pipe = inner.stdout.try_lock().ok().and_then(|mut g| g.take());
+        let stderr_pipe = inner.stderr.try_lock().ok().and_then(|mut g| g.take());
+        if inner.disposed.load(Ordering::Acquire) {
+            return resolved_promise(
+                ctx,
+                error_object(ctx, &disposed_child_error())?.into_value(),
+            );
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let cancel = Some(CancelHandle::Custom(Box::new({
+            let cancel_inner = Arc::clone(&inner);
+            move || cancel_inner.disposed.store(true, Ordering::Release)
+        })));
+        #[cfg(target_arch = "wasm32")]
+        let cancel = None;
+
+        dispatch_exec_worker(
+            ctx,
+            cancel,
+            move || {
+                let overall_deadline = timeout_override
+                    .or(inner.timeout)
+                    .and_then(|d| Instant::now().checked_add(d));
+                let max_bytes = max_output_bytes.unwrap_or(inner.max_output_bytes);
+                let out_exceeded = Arc::new(AtomicBool::new(false));
+                let err_exceeded = Arc::new(AtomicBool::new(false));
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+
+                #[cfg(unix)]
+                let out_handle = stdout_pipe.map(|p| {
+                    spawn_unix_pipe_drain(
+                        p,
+                        max_bytes,
+                        Arc::clone(&out_exceeded),
+                        Arc::clone(&cancel_flag),
+                    )
+                });
+                #[cfg(not(unix))]
+                let out_handle = stdout_pipe.map(|p| {
+                    spawn_generic_pipe_drain(
+                        p,
+                        max_bytes,
+                        Arc::clone(&out_exceeded),
+                        Arc::clone(&cancel_flag),
+                    )
+                });
+
+                #[cfg(unix)]
+                let err_handle = stderr_pipe.map(|p| {
+                    spawn_unix_pipe_drain(
+                        p,
+                        max_bytes,
+                        Arc::clone(&err_exceeded),
+                        Arc::clone(&cancel_flag),
+                    )
+                });
+                #[cfg(not(unix))]
+                let err_handle = stderr_pipe.map(|p| {
+                    spawn_generic_pipe_drain(
+                        p,
+                        max_bytes,
+                        Arc::clone(&err_exceeded),
+                        Arc::clone(&cancel_flag),
+                    )
+                });
+
+                let wait_res = wait_with_optional_timeout(
+                    &inner,
+                    timeout_override,
+                    Some((&out_exceeded, &err_exceeded)),
+                );
+                let timed_out = wait_res.as_ref().is_ok_and(|(_, t)| *t);
+                let exceeded =
+                    out_exceeded.load(Ordering::Acquire) || err_exceeded.load(Ordering::Acquire);
+                let drain_deadline = if timed_out || wait_res.is_err() || exceeded {
+                    Instant::now().checked_add(Duration::from_millis(75))
+                } else {
+                    overall_deadline
+                };
+
+                let (stdout, out_err) = out_handle
+                    .as_ref()
+                    .map_or((Vec::new(), None), |h| h.collect(drain_deadline));
+                let (stderr, err_err) = err_handle
+                    .as_ref()
+                    .map_or((Vec::new(), None), |h| h.collect(drain_deadline));
+
+                if drain_deadline.is_some() {
+                    cancel_flag.store(true, Ordering::Release);
+                }
+                if let Some(h) = out_handle {
+                    h.finish(drain_deadline.is_some());
+                }
+                if let Some(h) = err_handle {
+                    h.finish(drain_deadline.is_some());
+                }
+
+                let (status, timed_out) = wait_res?;
+                if out_exceeded.load(Ordering::Acquire) {
+                    return Err(ExecError::OutputTooLarge {
+                        limit: max_bytes,
+                        stream: "stdout",
+                    });
+                }
+                if err_exceeded.load(Ordering::Acquire) {
+                    return Err(ExecError::OutputTooLarge {
+                        limit: max_bytes,
+                        stream: "stderr",
+                    });
+                }
+                if let Some(e) = out_err.or(err_err)
+                    && !timed_out
+                {
+                    return Err(ExecError::Io {
+                        context: "read child process output",
+                        source: e,
+                    });
+                }
+
+                Ok(CommandOutput {
+                    code: status.code,
+                    signal: status.signal,
+                    success: status.success,
+                    stdout,
+                    stderr,
+                    timed_out,
+                    truncated: false,
+                })
+            },
+            |ctx, res| match res {
+                Ok(out) => command_output_to_js(ctx, out),
+                Err(e) => error_object(ctx, &e),
+            },
+        )
+    })
+}
+
+fn host_child_dispose<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let Some(handle_val) = args.0.first() else {
+            return Err(Exception::throw_type(ctx, "invalid ChildProcess handle"));
+        };
+        let cls = handle_val
+            .as_object()
+            .and_then(Class::<ChildProcessBrand>::from_object)
+            .ok_or_else(|| Exception::throw_type(ctx, "invalid ChildProcess receiver"))?;
+        let (id, table_opt) = {
+            let brand = cls.borrow();
+            (brand.id, brand.table.upgrade())
+        };
+        let Some(inner) = table_opt.and_then(|table| table.borrow_mut().take(id)) else {
+            return resolved_promise(ctx, ok_object(ctx)?.into_value());
+        };
+        inner.disposed.store(true, Ordering::Release);
+        inner.stdin_closed.store(true, Ordering::Release);
+        dispatch_exec_worker(
+            ctx,
+            None,
+            move || inner.dispose_blocking(),
+            |ctx, ()| ok_object(ctx),
+        )
+    })
 }
 
 fn parse_which_prepend<'js>(
@@ -1643,21 +2979,33 @@ fn parse_which_prepend<'js>(
     Ok(Ok(None))
 }
 
-fn host_which_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+fn parse_which_args<'js>(
+    ctx: &Ctx<'js>,
+    args: &Rest<Value<'js>>,
+    missing_msg: &str,
+) -> Result<std::result::Result<(String, Option<OsString>), ExecError>> {
     let Some(name_val) = args.0.first() else {
-        return Err(Exception::throw_type(&ctx, "whichSync requires a name"));
+        return Err(Exception::throw_type(ctx, missing_msg));
     };
     let name = match read_strict_string(
-        &ctx,
+        ctx,
         name_val,
         "executable name must be a string",
         "executable name contains an unpaired UTF-16 surrogate",
     )? {
         Ok(s) => s,
-        Err(e) => return error_object(&ctx, &e),
+        Err(e) => return Ok(Err(e)),
     };
-    let prepend = match parse_which_prepend(&ctx, args.0.get(1))? {
+    let prepend = match parse_which_prepend(ctx, args.0.get(1))? {
         Ok(p) => p,
+        Err(e) => return Ok(Err(e)),
+    };
+    Ok(Ok((name, prepend)))
+}
+
+fn host_which_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let (name, prepend) = match parse_which_args(&ctx, &args, "whichSync requires a name")? {
+        Ok(pair) => pair,
         Err(e) => return error_object(&ctx, &e),
     };
     let found = match which(&name, prepend.as_deref()) {
@@ -1679,21 +3027,43 @@ fn host_which_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<
     Ok(out)
 }
 
+fn host_which_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let (name, prepend) = match parse_which_args(ctx, &args, "whichAsync requires a name")? {
+            Ok(pair) => pair,
+            Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
+        };
+        dispatch_exec_worker(
+            ctx,
+            None,
+            move || which(&name, prepend.as_deref()),
+            |ctx, res| match res {
+                Ok(found) => {
+                    let out = ok_object(ctx)?;
+                    let path_val = match found {
+                        Some(p) => {
+                            JsString::from_str(ctx.clone(), &p.to_string_lossy())?.into_value()
+                        }
+                        None => Value::new_null(ctx.clone()),
+                    };
+                    out.prop(
+                        "path",
+                        Property::from(path_val)
+                            .writable()
+                            .enumerable()
+                            .configurable(),
+                    )?;
+                    Ok(out)
+                }
+                Err(e) => error_object(ctx, &e),
+            },
+        )
+    })
+}
+
 fn host_which_all_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
-    let Some(name_val) = args.0.first() else {
-        return Err(Exception::throw_type(&ctx, "whichAllSync requires a name"));
-    };
-    let name = match read_strict_string(
-        &ctx,
-        name_val,
-        "executable name must be a string",
-        "executable name contains an unpaired UTF-16 surrogate",
-    )? {
-        Ok(s) => s,
-        Err(e) => return error_object(&ctx, &e),
-    };
-    let prepend = match parse_which_prepend(&ctx, args.0.get(1))? {
-        Ok(p) => p,
+    let (name, prepend) = match parse_which_args(&ctx, &args, "whichAllSync requires a name")? {
+        Ok(pair) => pair,
         Err(e) => return error_object(&ctx, &e),
     };
     let found = match which_all(&name, prepend.as_deref()) {
@@ -1718,18 +3088,90 @@ fn host_which_all_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
     Ok(out)
 }
 
-fn host_lock_file_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+fn host_which_all_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let (name, prepend) = match parse_which_args(ctx, &args, "whichAllAsync requires a name")? {
+            Ok(pair) => pair,
+            Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
+        };
+        dispatch_exec_worker(
+            ctx,
+            None,
+            move || which_all(&name, prepend.as_deref()),
+            |ctx, res| match res {
+                Ok(found) => {
+                    let arr = Array::new(ctx.clone())?;
+                    for (idx, p) in found.into_iter().enumerate() {
+                        arr.as_object().prop(
+                            idx as u32,
+                            Property::from(p.to_string_lossy().into_owned())
+                                .writable()
+                                .enumerable()
+                                .configurable(),
+                        )?;
+                    }
+                    let out = ok_object(ctx)?;
+                    out.prop(
+                        "paths",
+                        Property::from(arr).writable().enumerable().configurable(),
+                    )?;
+                    Ok(out)
+                }
+                Err(e) => error_object(ctx, &e),
+            },
+        )
+    })
+}
+
+fn lock_limit_err() -> ExecError {
+    ExecError::Io {
+        context: "file lock limit",
+        source: io::Error::other("maximum number of open file locks exceeded (1024)"),
+    }
+}
+
+fn lock_error_object<'js>(ctx: &Ctx<'js>, err: &ExecError) -> Result<Object<'js>> {
+    // `ExecError::NotFound` on a lock file path is a `CommandError`
+    // (not `NotFoundOnPathError`), so omit `notFound`.
+    let obj = Object::new(ctx.clone())?;
+    set_null_proto(ctx, &obj)?;
+    obj.prop(
+        "ok",
+        Property::from(false).writable().enumerable().configurable(),
+    )?;
+    obj.prop(
+        "code",
+        Property::from(err.code().as_str())
+            .writable()
+            .enumerable()
+            .configurable(),
+    )?;
+    obj.prop(
+        "message",
+        Property::from(err.to_string())
+            .writable()
+            .enumerable()
+            .configurable(),
+    )?;
+    Ok(obj)
+}
+
+fn parse_lock_file_args<'js>(
+    ctx: &Ctx<'js>,
+    args: &Rest<Value<'js>>,
+    missing_msg: &str,
+) -> Result<std::result::Result<(String, LockOptions), ExecError>> {
     let Some(path_val) = args.0.first() else {
-        return Err(Exception::throw_type(&ctx, "lockFileSync requires a path"));
+        return Err(Exception::throw_type(ctx, missing_msg));
     };
     let path_str = match read_strict_string(
-        &ctx,
+        ctx,
         path_val,
         "lock path must be a string",
         "lock path contains an unpaired UTF-16 surrogate",
     )? {
         Ok(s) => s,
-        Err(e) => return error_object(&ctx, &e),
+        Err(e) => return Ok(Err(e)),
     };
 
     let mut lock_opts = LockOptions::default();
@@ -1741,7 +3183,7 @@ fn host_lock_file_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
     let mut unknown = false;
 
     parse_options(
-        &ctx,
+        ctx,
         args.0.get(1),
         "lock options must be a plain object",
         |_ctx, key, val| {
@@ -1760,31 +3202,28 @@ fn host_lock_file_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
         },
     )?;
     if unknown {
-        return Err(Exception::throw_type(&ctx, "unknown lock option"));
+        return Err(Exception::throw_type(ctx, "unknown lock option"));
     }
 
     if let Some(ref val) = mode_val
         && !val.is_undefined()
     {
         let mode_str = match read_strict_string(
-            &ctx,
+            ctx,
             val,
             "lock mode must be a string",
             "lock mode contains an unpaired UTF-16 surrogate",
         )? {
             Ok(s) => s,
-            Err(e) => return error_object(&ctx, &e),
+            Err(e) => return Ok(Err(e)),
         };
         lock_opts.mode = match mode_str.as_str() {
             "exclusive" => LockMode::Exclusive,
             "shared" => LockMode::Shared,
             _ => {
-                return error_object(
-                    &ctx,
-                    &ExecError::InvalidArgument {
-                        reason: "lock mode must be 'exclusive' or 'shared'",
-                    },
-                );
+                return Ok(Err(ExecError::InvalidArgument {
+                    reason: "lock mode must be 'exclusive' or 'shared'",
+                }));
             }
         };
     }
@@ -1794,7 +3233,7 @@ fn host_lock_file_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
     {
         let Some(b) = val.as_bool() else {
             return Err(Exception::throw_type(
-                &ctx,
+                ctx,
                 "options.create must be a boolean",
             ));
         };
@@ -1806,7 +3245,7 @@ fn host_lock_file_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
     {
         let Some(b) = val.as_bool() else {
             return Err(Exception::throw_type(
-                &ctx,
+                ctx,
                 "options.nonBlocking must be a boolean",
             ));
         };
@@ -1815,67 +3254,26 @@ fn host_lock_file_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
 
     let eff_timeout = match (timeout_ms_val, timeout_val) {
         (Some(a), Some(b)) if !a.is_undefined() && !b.is_undefined() => {
-            return error_object(
-                &ctx,
-                &ExecError::InvalidArgument {
-                    reason: "cannot specify both timeout and timeoutMs",
-                },
-            );
+            return Ok(Err(ExecError::InvalidArgument {
+                reason: "cannot specify both timeout and timeoutMs",
+            }));
         }
         (Some(a), _) if !a.is_undefined() => Some(a),
         (_, Some(b)) if !b.is_undefined() => Some(b),
         _ => None,
     };
     if let Some(val) = eff_timeout {
-        let dur = match parse_duration_ms(&ctx, &val, false, "timeout")? {
+        let dur = match parse_duration_ms(ctx, &val, false, "timeout")? {
             Ok(d) => d,
-            Err(e) => return error_object(&ctx, &e),
+            Err(e) => return Ok(Err(e)),
         };
         lock_opts.timeout = Some(dur);
     }
 
-    let lock_limit_err = || ExecError::Io {
-        context: "file lock limit",
-        source: std::io::Error::other("maximum number of open file locks exceeded (1024)"),
-    };
-    {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        if state.exec_locks.borrow().is_full() {
-            return error_object(&ctx, &lock_limit_err());
-        }
-    }
+    Ok(Ok((path_str, lock_opts)))
+}
 
-    let lock = match FileLock::acquire(Path::new(&path_str), &lock_opts) {
-        Ok(l) => l,
-        Err(e) => {
-            // `ExecError::NotFound` on a lock file path is a `CommandError`
-            // (not `NotFoundOnPathError`), so omit `notFound`.
-            let obj = Object::new(ctx.clone())?;
-            set_null_proto(&ctx, &obj)?;
-            obj.prop(
-                "ok",
-                Property::from(false).writable().enumerable().configurable(),
-            )?;
-            obj.prop(
-                "code",
-                Property::from(e.code().as_str())
-                    .writable()
-                    .enumerable()
-                    .configurable(),
-            )?;
-            obj.prop(
-                "message",
-                Property::from(e.to_string())
-                    .writable()
-                    .enumerable()
-                    .configurable(),
-            )?;
-            return Ok(obj);
-        }
-    };
-
+fn lock_to_js_result<'js>(ctx: &Ctx<'js>, lock: FileLock) -> Result<Object<'js>> {
     let mode_label = match lock.mode() {
         LockMode::Exclusive => "exclusive",
         LockMode::Shared => "shared",
@@ -1886,7 +3284,7 @@ fn host_lock_file_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
             .userdata::<super::vael::VaelState>()
             .ok_or(rquickjs::Error::Unknown)?;
         let Some(id) = state.exec_locks.borrow_mut().insert(lock) else {
-            return error_object(&ctx, &lock_limit_err());
+            return error_object(ctx, &lock_limit_err());
         };
         (id, Rc::downgrade(&state.exec_locks))
     };
@@ -1899,7 +3297,7 @@ fn host_lock_file_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
         },
     )?;
 
-    let out = ok_object(&ctx)?;
+    let out = ok_object(ctx)?;
     out.prop(
         "handle",
         Property::from(handle)
@@ -1915,6 +3313,55 @@ fn host_lock_file_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
             .configurable(),
     )?;
     Ok(out)
+}
+
+fn host_lock_file_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let (path_str, lock_opts) =
+        match parse_lock_file_args(&ctx, &args, "lockFileSync requires a path")? {
+            Ok(pair) => pair,
+            Err(e) => return error_object(&ctx, &e),
+        };
+    {
+        let state = ctx
+            .userdata::<super::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        if state.exec_locks.borrow().is_full() {
+            return error_object(&ctx, &lock_limit_err());
+        }
+    }
+
+    let lock = match FileLock::acquire(Path::new(&path_str), &lock_opts) {
+        Ok(l) => l,
+        Err(e) => return lock_error_object(&ctx, &e),
+    };
+    lock_to_js_result(&ctx, lock)
+}
+
+fn host_lock_file_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let (path_str, lock_opts) =
+            match parse_lock_file_args(ctx, &args, "lockFileAsync requires a path")? {
+                Ok(pair) => pair,
+                Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
+            };
+        {
+            let state = ctx
+                .userdata::<super::vael::VaelState>()
+                .ok_or(rquickjs::Error::Unknown)?;
+            if state.exec_locks.borrow().is_full() {
+                return resolved_promise(ctx, error_object(ctx, &lock_limit_err())?.into_value());
+            }
+        }
+        dispatch_exec_worker(
+            ctx,
+            None,
+            move || FileLock::acquire(Path::new(&path_str), &lock_opts),
+            |ctx, res| match res {
+                Ok(lock) => lock_to_js_result(ctx, lock),
+                Err(e) => lock_error_object(ctx, &e),
+            },
+        )
+    })
 }
 
 fn host_lock_unlock<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {

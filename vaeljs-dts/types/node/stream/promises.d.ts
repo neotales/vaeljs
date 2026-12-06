@@ -34,6 +34,14 @@ declare module "node:stream/promises" {
      * @param type Event type (`"abort"`).
      * @param listener Callback invoked on abort.
      * @param options Optional listener options.
+     * @example
+     * ```ts
+     * import type { AbortSignalLike } from "node:stream/promises";
+     *
+     * const ac = new AbortController();
+     * const signal: AbortSignalLike = ac.signal;
+     * signal.addEventListener("abort", () => console.log("aborted"), { once: true });
+     * ```
      * @since 0.0.0-alpha.2
      */
     addEventListener(type: string, listener: (...args: any[]) => void, options?: { once?: boolean }): void;
@@ -42,6 +50,16 @@ declare module "node:stream/promises" {
      *
      * @param type Event type (`"abort"`).
      * @param listener Callback to remove.
+     * @example
+     * ```ts
+     * import type { AbortSignalLike } from "node:stream/promises";
+     *
+     * const ac = new AbortController();
+     * const signal: AbortSignalLike = ac.signal;
+     * const onAbort = () => console.log("aborted");
+     * signal.addEventListener("abort", onAbort);
+     * signal.removeEventListener?.("abort", onAbort);
+     * ```
      * @since 0.0.0-alpha.2
      */
     removeEventListener?(type: string, listener: (...args: any[]) => void): void;
@@ -84,6 +102,24 @@ declare module "node:stream/promises" {
    * @param streams Ordered sequence of source, transform, and destination stages.
    * @param options Optional pipeline configuration.
    * @returns Promise resolving with the final stage result or `undefined`.
+   * @example
+   * ```ts
+   * import { PassThrough, Readable } from "node:stream";
+   * import { pipeline } from "node:stream/promises";
+   *
+   * const ac = new AbortController();
+   * await pipeline([Readable.from(["hello"]), new PassThrough()], { signal: ac.signal });
+   * ```
+   * @example
+   * ```ts
+   * import { PassThrough, Readable, Transform } from "node:stream";
+   * import { pipeline } from "node:stream/promises";
+   *
+   * const upper = new Transform({
+   *   transform(chunk, _enc, cb) { cb(null, String(chunk).toUpperCase()); },
+   * });
+   * await pipeline(Readable.from(["hello"]), upper, new PassThrough());
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function pipeline(
@@ -107,6 +143,15 @@ declare module "node:stream/promises" {
    * @param stream Node or Web stream to observe.
    * @param options Optional completion flags and abort signal.
    * @returns Promise resolving when `stream` finishes, or rejecting on error/abort.
+   * @example
+   * ```ts
+   * import { PassThrough } from "node:stream";
+   * import { finished } from "node:stream/promises";
+   *
+   * const pass = new PassThrough();
+   * pass.end("done");
+   * await finished(pass);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function finished(stream: unknown, options?: FinishedOptions): Promise<void>;

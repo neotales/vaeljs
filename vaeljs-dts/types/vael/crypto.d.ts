@@ -170,6 +170,18 @@ declare module "vael:crypto" {
      * @returns Always an empty `Uint8Array`; finalized bytes are returned by `final()`.
      * @throws {TypeError} on wrong argument types or supplying an encoding with binary input.
      * @throws {Error} with `code` `"VAEL_CRYPTO_CLOSED"`, `"VAEL_CRYPTO_STATE"`, `"VAEL_CRYPTO_LIMIT"`, or `"VAEL_CRYPTO_DETACHED"`.
+     * @example
+     * ```ts
+     * import { createEncryptor, randomBytes } from "vael:crypto";
+     *
+     * const enc = createEncryptor("aes-256-gcm", randomBytes(32), randomBytes(12));
+     * try {
+     *   enc.update("chunk-1", "utf8");
+     *   console.log(enc.final().byteLength);
+     * } finally {
+     *   enc.close();
+     * }
+     * ```
      * @since 0.0.0-alpha.0
      */
     update(data: Uint8Array | string, encoding?: InputEncoding): Uint8Array;
@@ -182,6 +194,19 @@ declare module "vael:crypto" {
      * @returns Finalized ciphertext or authenticated plaintext bytes.
      * @throws {TypeError} when any argument is supplied.
      * @throws {Error} with `code` `"VAEL_CRYPTO_CLOSED"`, `"VAEL_CRYPTO_STATE"`, `"VAEL_CRYPTO_AUTH"`, `"VAEL_CRYPTO_PADDING"`, `"VAEL_CRYPTO_TAG"`, or `"VAEL_CRYPTO_LIMIT"`.
+     * @example
+     * ```ts
+     * import { createEncryptor, randomBytes } from "vael:crypto";
+     *
+     * const enc = createEncryptor("aes-256-cbc", randomBytes(32), randomBytes(16));
+     * try {
+     *   enc.update("secret");
+     *   const ciphertext = enc.final();
+     *   console.log(ciphertext.byteLength);
+     * } finally {
+     *   enc.close();
+     * }
+     * ```
      * @since 0.0.0-alpha.0
      */
     final(): Uint8Array;
@@ -194,6 +219,18 @@ declare module "vael:crypto" {
      * @returns `this` for chaining.
      * @throws {TypeError} when `aad` is not a `Uint8Array` or arity is wrong.
      * @throws {Error} with `code` `"VAEL_CRYPTO_CLOSED"`, `"VAEL_CRYPTO_STATE"`, `"VAEL_CRYPTO_UNSUPPORTED"`, or `"VAEL_CRYPTO_LIMIT"`.
+     * @example
+     * ```ts
+     * import { createEncryptor, randomBytes } from "vael:crypto";
+     *
+     * const enc = createEncryptor("aes-256-gcm", randomBytes(32), randomBytes(12));
+     * try {
+     *   enc.setAAD(new Uint8Array([1, 2])).update("payload");
+     *   console.log(enc.final().byteLength);
+     * } finally {
+     *   enc.close();
+     * }
+     * ```
      * @since 0.0.0-alpha.0
      */
     setAAD(aad: Uint8Array): this;
@@ -206,6 +243,22 @@ declare module "vael:crypto" {
      * @returns `this` for chaining.
      * @throws {TypeError} when `tag` is not a `Uint8Array` or arity is wrong.
      * @throws {Error} with `code` `"VAEL_CRYPTO_CLOSED"`, `"VAEL_CRYPTO_STATE"`, `"VAEL_CRYPTO_UNSUPPORTED"`, or `"VAEL_CRYPTO_TAG"`.
+     * @example
+     * ```ts
+     * import { createDecryptor, createEncryptor, randomBytes } from "vael:crypto";
+     *
+     * const key = randomBytes(32);
+     * const iv = randomBytes(12);
+     * const enc = createEncryptor("aes-256-gcm", key, iv);
+     * enc.update("msg");
+     * const ct = enc.final();
+     * const tag = enc.getAuthTag();
+     * enc.close();
+     * const dec = createDecryptor("aes-256-gcm", key, iv);
+     * dec.setAuthTag(tag).update(ct);
+     * console.log(dec.final().byteLength);
+     * dec.close();
+     * ```
      * @since 0.0.0-alpha.0
      */
     setAuthTag(tag: Uint8Array): this;
@@ -217,6 +270,19 @@ declare module "vael:crypto" {
      * @returns The 16-byte GCM authentication tag.
      * @throws {TypeError} when any argument is supplied.
      * @throws {Error} with `code` `"VAEL_CRYPTO_CLOSED"`, `"VAEL_CRYPTO_STATE"`, or `"VAEL_CRYPTO_UNSUPPORTED"`.
+     * @example
+     * ```ts
+     * import { createEncryptor, randomBytes } from "vael:crypto";
+     *
+     * const enc = createEncryptor("aes-256-gcm", randomBytes(32), randomBytes(12));
+     * try {
+     *   enc.update("data");
+     *   enc.final();
+     *   console.log(enc.getAuthTag().byteLength); // 16
+     * } finally {
+     *   enc.close();
+     * }
+     * ```
      * @since 0.0.0-alpha.0
      */
     getAuthTag(): Uint8Array;
@@ -228,6 +294,18 @@ declare module "vael:crypto" {
      * @returns `this` for chaining.
      * @throws {TypeError} when `enabled` is not a boolean or arity is wrong.
      * @throws {Error} with `code` `"VAEL_CRYPTO_CLOSED"`, `"VAEL_CRYPTO_STATE"`, or `"VAEL_CRYPTO_UNSUPPORTED"`.
+     * @example
+     * ```ts
+     * import { createEncryptor, randomBytes } from "vael:crypto";
+     *
+     * const enc = createEncryptor("aes-256-cbc", randomBytes(32), randomBytes(16));
+     * try {
+     *   enc.setAutoPadding(false).update(new Uint8Array(16));
+     *   console.log(enc.final().byteLength); // 16
+     * } finally {
+     *   enc.close();
+     * }
+     * ```
      * @since 0.0.0-alpha.0
      */
     setAutoPadding(enabled: boolean): this;
@@ -236,6 +314,13 @@ declare module "vael:crypto" {
      * Release this cipher's native slot and buffered bytes. Idempotent.
      * Later calls throw `VAEL_CRYPTO_CLOSED`.
      *
+     * @example
+     * ```ts
+     * import { createEncryptor, randomBytes } from "vael:crypto";
+     *
+     * const enc = createEncryptor("aes-256-gcm", randomBytes(32), randomBytes(12));
+     * enc.close();
+     * ```
      * @since 0.0.0-alpha.0
      */
     close(): void;
@@ -243,6 +328,13 @@ declare module "vael:crypto" {
     /**
      * Alias for `close()`. Idempotent.
      *
+     * @example
+     * ```ts
+     * import { createEncryptor, randomBytes } from "vael:crypto";
+     *
+     * const enc = createEncryptor("aes-256-gcm", randomBytes(32), randomBytes(12));
+     * enc.dispose();
+     * ```
      * @since 0.0.0-alpha.0
      */
     dispose(): void;
@@ -266,6 +358,13 @@ declare module "vael:crypto" {
      * @returns `this` for chaining.
      * @throws {TypeError} on wrong argument types or supplying an encoding with binary input.
      * @throws {Error} with `code` `"VAEL_CRYPTO_CLOSED"`, `"VAEL_CRYPTO_DIGESTED"`, `"VAEL_CRYPTO_LIMIT"`, or `"VAEL_CRYPTO_DETACHED"`.
+     * @example
+     * ```ts
+     * import { createHash } from "vael:crypto";
+     *
+     * const hash = createHash("sha256").update("part-1").update("part-2");
+     * console.log(hash.digest("hex"));
+     * ```
      * @since 0.0.0-alpha.0
      */
     update(data: Uint8Array | string, encoding?: InputEncoding): this;
@@ -275,6 +374,20 @@ declare module "vael:crypto" {
      *
      * @returns Raw digest bytes.
      * @throws {Error} with `code` `"VAEL_CRYPTO_CLOSED"`, `"VAEL_CRYPTO_DIGESTED"`, or `"VAEL_CRYPTO_LIMIT"`.
+     * @example
+     * ```ts
+     * import { createHash } from "vael:crypto";
+     *
+     * const raw = createHash("sha256").update("hello").digest();
+     * console.log(raw.byteLength); // 32
+     * ```
+     * @example
+     * ```ts
+     * import { createHash } from "vael:crypto";
+     *
+     * const hex = createHash("sha256").update("hello").digest("hex");
+     * console.log(hex.length); // 64
+     * ```
      * @since 0.0.0-alpha.0
      */
     digest(): Uint8Array;
@@ -293,6 +406,13 @@ declare module "vael:crypto" {
     /**
      * Release native state without producing a digest. Idempotent.
      *
+     * @example
+     * ```ts
+     * import { createHash } from "vael:crypto";
+     *
+     * const hash = createHash("sha256").update("partial");
+     * hash.close();
+     * ```
      * @since 0.0.0-alpha.0
      */
     close(): void;
@@ -300,6 +420,13 @@ declare module "vael:crypto" {
     /**
      * Alias for `close()`. Idempotent.
      *
+     * @example
+     * ```ts
+     * import { createHmac } from "vael:crypto";
+     *
+     * const hmac = createHmac("sha256", "key").update("partial");
+     * hmac.dispose();
+     * ```
      * @since 0.0.0-alpha.0
      */
     dispose(): void;
@@ -358,6 +485,14 @@ declare module "vael:crypto" {
    * import { decrypt, encrypt, generateEnvelopeKey } from "vael:crypto";
    *
    * const key = generateEnvelopeKey();
+   * const sealed = encrypt(key, new Uint8Array([10, 20, 30]));
+   * console.log(decrypt(key, sealed));
+   * ```
+   * @example
+   * ```ts
+   * import { decrypt, encrypt, generateEnvelopeKey } from "vael:crypto";
+   *
+   * const key = generateEnvelopeKey();
    * const aad = new Uint8Array([1, 2]);
    * const sealed = encrypt(key, new Uint8Array([10, 20, 30]), aad);
    * console.log(decrypt(key, sealed, aad));
@@ -381,6 +516,23 @@ declare module "vael:crypto" {
    * @returns Authenticated plaintext bytes.
    * @throws {TypeError} on invalid argument types or arity.
    * @throws {Error} with `code` `"VAEL_CRYPTO_AUTH"`, `"VAEL_CRYPTO_FORMAT"`, `"VAEL_CRYPTO_KEY"`, `"VAEL_CRYPTO_LIMIT"`, or `"VAEL_CRYPTO_DETACHED"`.
+   * @example
+   * ```ts
+   * import { decrypt, encrypt, generateEnvelopeKey } from "vael:crypto";
+   *
+   * const key = generateEnvelopeKey();
+   * const sealed = encrypt(key, new Uint8Array([1, 2, 3]));
+   * console.log(decrypt(key, sealed));
+   * ```
+   * @example
+   * ```ts
+   * import { decrypt, encrypt, generateEnvelopeKey } from "vael:crypto";
+   *
+   * const key = generateEnvelopeKey();
+   * const aad = new TextEncoder().encode("tenant:42");
+   * const sealed = encrypt(key, new TextEncoder().encode("token"), aad);
+   * console.log(new TextDecoder().decode(decrypt(key, sealed, aad)));
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function decrypt(
@@ -443,6 +595,24 @@ declare module "vael:crypto" {
    * @returns Stateful `Cipher` decryptor instance; call `close()` in `finally`.
    * @throws {TypeError} on invalid arguments or unsupported options.
    * @throws {Error} with `code` `"VAEL_CRYPTO_ALGORITHM"`, `"VAEL_CRYPTO_KEY"`, `"VAEL_CRYPTO_IV"`, `"VAEL_CRYPTO_DETACHED"`, or `"VAEL_CRYPTO_TOO_MANY_OBJECTS"`.
+   * @example
+   * ```ts
+   * import { createDecryptor, createEncryptor, randomBytes } from "vael:crypto";
+   *
+   * const key = randomBytes(32);
+   * const iv = randomBytes(16);
+   * const enc = createEncryptor("aes-256-cbc", key, iv);
+   * enc.update("hello");
+   * const ct = enc.final();
+   * enc.close();
+   * const dec = createDecryptor("aes-256-cbc", key, iv);
+   * try {
+   *   dec.update(ct);
+   *   console.log(new TextDecoder().decode(dec.final())); // "hello"
+   * } finally {
+   *   dec.close();
+   * }
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function createDecryptor(
@@ -504,6 +674,13 @@ declare module "vael:crypto" {
    * ```ts
    * import { hashAsync } from "vael:crypto";
    *
+   * const bytes = await hashAsync("sha256", new Uint8Array([1, 2, 3]));
+   * console.log(bytes.byteLength); // 32
+   * ```
+   * @example
+   * ```ts
+   * import { hashAsync } from "vael:crypto";
+   *
    * const hex = await hashAsync("sha256", "hello", "hex");
    * console.log(hex);
    * ```
@@ -538,6 +715,20 @@ declare module "vael:crypto" {
    * @returns Promise resolving to raw HMAC digest bytes.
    * @throws {TypeError} on invalid arguments.
    * @throws {Error} with `code` `"VAEL_CRYPTO_ALGORITHM"`, `"VAEL_CRYPTO_LIMIT"`, `"VAEL_CRYPTO_DETACHED"`, `"VAEL_CRYPTO_BUSY"`, or `"VAEL_CRYPTO_NO_EXECUTOR"`.
+   * @example
+   * ```ts
+   * import { hmacAsync } from "vael:crypto";
+   *
+   * const bytes = await hmacAsync("sha256", new Uint8Array([1, 2, 3]), "payload");
+   * console.log(bytes.byteLength); // 32
+   * ```
+   * @example
+   * ```ts
+   * import { hmacAsync } from "vael:crypto";
+   *
+   * const mac = await hmacAsync("sha256", "secret-key", "payload", "hex");
+   * console.log(mac);
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function hmacAsync(
@@ -609,6 +800,14 @@ declare module "vael:crypto" {
    * @throws {TypeError} on wrong argument types or arity.
    * @throws {RangeError} when `iterations` or `length` is outside its bounds.
    * @throws {Error} with `code` `"VAEL_CRYPTO_ALGORITHM"`, `"VAEL_CRYPTO_LIMIT"`, `"VAEL_CRYPTO_DETACHED"`, `"VAEL_CRYPTO_BUSY"`, or `"VAEL_CRYPTO_NO_EXECUTOR"`.
+   * @example
+   * ```ts
+   * import { pbkdf2Async, randomBytes } from "vael:crypto";
+   *
+   * const salt = randomBytes(16);
+   * const key = await pbkdf2Async("sha256", "passphrase", salt, 100_000, 32);
+   * console.log(key.byteLength); // 32
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function pbkdf2Async(
@@ -650,6 +849,13 @@ declare module "vael:crypto" {
    * @throws {TypeError} on wrong argument types or arity.
    * @throws {RangeError} when `cost` is not an integer in `4..=16`.
    * @throws {Error} with `code` `"VAEL_CRYPTO_LIMIT"`, `"VAEL_CRYPTO_RANDOM"`, `"VAEL_CRYPTO_DETACHED"`, `"VAEL_CRYPTO_BUSY"`, or `"VAEL_CRYPTO_NO_EXECUTOR"`.
+   * @example
+   * ```ts
+   * import { bcryptHashAsync, bcryptVerifyAsync } from "vael:crypto";
+   *
+   * const hash = await bcryptHashAsync("correct horse battery staple", 4);
+   * console.log(await bcryptVerifyAsync("correct horse battery staple", hash)); // true
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function bcryptHashAsync(password: Uint8Array | string, cost?: number): Promise<string>;
@@ -665,6 +871,13 @@ declare module "vael:crypto" {
    * @returns `true` if `password` matches `hash`.
    * @throws {TypeError} on wrong argument types or arity.
    * @throws {Error} with `code = "VAEL_CRYPTO_DETACHED"` when a detached buffer is supplied.
+   * @example
+   * ```ts
+   * import { bcryptHash, bcryptVerify } from "vael:crypto";
+   *
+   * const hash = bcryptHash("s3cret", 4);
+   * console.log(bcryptVerify("s3cret", hash), bcryptVerify("wrong", hash)); // true false
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function bcryptVerify(password: Uint8Array | string, hash: string): boolean;
@@ -677,6 +890,13 @@ declare module "vael:crypto" {
    * @returns Promise resolving to `true` if `password` matches `hash`.
    * @throws {TypeError} on wrong argument types or arity.
    * @throws {Error} with `code` `"VAEL_CRYPTO_DETACHED"`, `"VAEL_CRYPTO_BUSY"`, or `"VAEL_CRYPTO_NO_EXECUTOR"`.
+   * @example
+   * ```ts
+   * import { bcryptHashAsync, bcryptVerifyAsync } from "vael:crypto";
+   *
+   * const hash = await bcryptHashAsync("s3cret", 4);
+   * console.log(await bcryptVerifyAsync("s3cret", hash)); // true
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function bcryptVerifyAsync(password: Uint8Array | string, hash: string): Promise<boolean>;
@@ -722,6 +942,14 @@ declare module "vael:crypto" {
    * @throws {TypeError} on wrong argument types or arity.
    * @throws {RangeError} when `threshold` or `shareCount` is out of range.
    * @throws {Error} with `code` `"VAEL_CRYPTO_LIMIT"`, `"VAEL_CRYPTO_RANDOM"`, `"VAEL_CRYPTO_DETACHED"`, `"VAEL_CRYPTO_SHAMIR_SHARED"`, `"VAEL_CRYPTO_BUSY"`, or `"VAEL_CRYPTO_NO_EXECUTOR"`.
+   * @example
+   * ```ts
+   * import { shamirCombineAsync, shamirSplitAsync } from "vael:crypto";
+   *
+   * const shares = await shamirSplitAsync(new Uint8Array([9, 8, 7]), 2, 3);
+   * const recovered = await shamirCombineAsync([shares[0], shares[1]]);
+   * console.log(recovered);
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function shamirSplitAsync(
@@ -742,6 +970,14 @@ declare module "vael:crypto" {
    * @throws {TypeError} on wrong argument types or arity.
    * @throws {RangeError} when `threshold` or share index is out of range.
    * @throws {Error} with `code` `"VAEL_CRYPTO_LIMIT"`, `"VAEL_CRYPTO_DETACHED"`, `"VAEL_CRYPTO_SHAMIR_DUPLICATE"`, `"VAEL_CRYPTO_SHAMIR_LENGTH"`, or `"VAEL_CRYPTO_SHAMIR_SHARED"`.
+   * @example
+   * ```ts
+   * import { shamirCombine, shamirSplit } from "vael:crypto";
+   *
+   * const shares = shamirSplit(new Uint8Array([42, 99]), 2, 4);
+   * const secret = shamirCombine([shares[1], shares[3]], 2);
+   * console.log(secret); // Uint8Array(2) [ 42, 99 ]
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function shamirCombine(shares: readonly ShamirShare[], threshold?: number): Uint8Array;
@@ -755,6 +991,14 @@ declare module "vael:crypto" {
    * @throws {TypeError} on wrong argument types or arity.
    * @throws {RangeError} when `threshold` or share index is out of range.
    * @throws {Error} with `code` `"VAEL_CRYPTO_LIMIT"`, `"VAEL_CRYPTO_DETACHED"`, `"VAEL_CRYPTO_SHAMIR_DUPLICATE"`, `"VAEL_CRYPTO_SHAMIR_LENGTH"`, `"VAEL_CRYPTO_SHAMIR_SHARED"`, `"VAEL_CRYPTO_BUSY"`, or `"VAEL_CRYPTO_NO_EXECUTOR"`.
+   * @example
+   * ```ts
+   * import { shamirCombineAsync, shamirSplitAsync } from "vael:crypto";
+   *
+   * const shares = await shamirSplitAsync(new Uint8Array([42, 99]), 2, 4);
+   * const secret = await shamirCombineAsync([shares[0], shares[2]], 2);
+   * console.log(secret);
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function shamirCombineAsync(
@@ -776,8 +1020,14 @@ declare module "vael:crypto" {
    * import { blake3 } from "vael:crypto";
    *
    * const digest = blake3("hello");
-   * const xof = blake3("hello", { outputLength: 64 });
-   * console.log(digest.byteLength, xof.byteLength);
+   * console.log(digest.byteLength); // 32
+   * ```
+   * @example
+   * ```ts
+   * import { blake3 } from "vael:crypto";
+   *
+   * const xof = blake3(new Uint8Array([1, 2, 3]), { outputLength: 64 });
+   * console.log(xof.byteLength); // 64
    * ```
    * @since 0.0.0-alpha.2
    */
@@ -794,6 +1044,14 @@ declare module "vael:crypto" {
    * @throws {TypeError} on invalid argument types or arity.
    * @throws {RangeError} when `outputLength` is outside `1..=65_536`.
    * @throws {Error} with `code` `"VAEL_CRYPTO_KEY"`, `"VAEL_CRYPTO_DETACHED"`, or `"VAEL_CRYPTO_LIMIT"`.
+   * @example
+   * ```ts
+   * import { blake3Keyed, randomBytes } from "vael:crypto";
+   *
+   * const key = randomBytes(32);
+   * const mac = blake3Keyed(key, "message");
+   * console.log(mac.byteLength); // 32
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function blake3Keyed(
@@ -813,6 +1071,14 @@ declare module "vael:crypto" {
    * @throws {TypeError} on invalid argument types or arity.
    * @throws {RangeError} when `outputLength` is outside `1..=65_536`.
    * @throws {Error} with `code` `"VAEL_CRYPTO_DETACHED"` or `"VAEL_CRYPTO_LIMIT"`.
+   * @example
+   * ```ts
+   * import { blake3DeriveKey, randomBytes } from "vael:crypto";
+   *
+   * const ikm = randomBytes(32);
+   * const subkey = blake3DeriveKey("vaeljs 2026 session key", ikm, { outputLength: 32 });
+   * console.log(subkey.byteLength); // 32
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function blake3DeriveKey(
@@ -830,6 +1096,13 @@ declare module "vael:crypto" {
    * @throws {TypeError} on invalid argument types or arity.
    * @throws {RangeError} when `outputLength` is outside `1..=64`.
    * @throws {Error} with `code` `"VAEL_CRYPTO_KEY"`, `"VAEL_CRYPTO_DETACHED"`, or `"VAEL_CRYPTO_LIMIT"`.
+   * @example
+   * ```ts
+   * import { blake2b } from "vael:crypto";
+   *
+   * console.log(blake2b("hello").byteLength); // 64
+   * console.log(blake2b("hello", { outputLength: 32 }).byteLength); // 32
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function blake2b(data: Uint8Array | string, options?: Blake2Options): Uint8Array;
@@ -843,6 +1116,13 @@ declare module "vael:crypto" {
    * @throws {TypeError} on invalid argument types or arity.
    * @throws {RangeError} when `outputLength` is outside `1..=32`.
    * @throws {Error} with `code` `"VAEL_CRYPTO_KEY"`, `"VAEL_CRYPTO_DETACHED"`, or `"VAEL_CRYPTO_LIMIT"`.
+   * @example
+   * ```ts
+   * import { blake2s, randomBytes } from "vael:crypto";
+   *
+   * const mac = blake2s("hello", { key: randomBytes(32), outputLength: 16 });
+   * console.log(mac.byteLength); // 16
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function blake2s(data: Uint8Array | string, options?: Blake2Options): Uint8Array;

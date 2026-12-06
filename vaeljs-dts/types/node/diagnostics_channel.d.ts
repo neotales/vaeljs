@@ -38,6 +38,15 @@ declare module "node:diagnostics_channel" {
      * @param fn Callback to invoke.
      * @param args Arguments forwarded to `fn`.
      * @returns Return value of `fn`.
+     * @example
+     * ```ts
+     * import { AsyncLocalStorage } from "node:async_hooks";
+     * import type { ChannelStore } from "node:diagnostics_channel";
+     *
+     * const store: ChannelStore<string> = new AsyncLocalStorage<string>();
+     * const result = store.run("req-1", (prefix: string) => `${prefix}:ok`, "id");
+     * console.log(result);
+     * ```
      * @since 0.0.0-alpha.2
      */
     run<R, TArgs extends any[] = any[]>(context: T, fn: (...args: TArgs) => R, ...args: TArgs): R;
@@ -96,6 +105,13 @@ declare module "node:diagnostics_channel" {
      * Construct a standalone `Channel` instance.
      *
      * @param name Channel name or symbol.
+     * @example
+     * ```ts
+     * import { Channel } from "node:diagnostics_channel";
+     *
+     * const ch = new Channel("custom:metrics");
+     * console.log(ch.name, ch.hasSubscribers);
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(name: string | symbol);
@@ -104,6 +120,15 @@ declare module "node:diagnostics_channel" {
      * Publish `message` synchronously to every current subscriber.
      *
      * @param message Payload delivered to subscribers.
+     * @example
+     * ```ts
+     * import { channel } from "node:diagnostics_channel";
+     *
+     * const ch = channel("http:request");
+     * if (ch.hasSubscribers) {
+     *   ch.publish({ method: "GET", url: "/health" });
+     * }
+     * ```
      * @since 0.0.0-alpha.2
      */
     publish(message: unknown): void;
@@ -112,6 +137,15 @@ declare module "node:diagnostics_channel" {
      * Attach a listener function to this channel.
      *
      * @param onMessage Subscriber callback.
+     * @example
+     * ```ts
+     * import { channel } from "node:diagnostics_channel";
+     *
+     * const ch = channel("db:query");
+     * ch.subscribe((message, name) => {
+     *   console.log(name, message);
+     * });
+     * ```
      * @since 0.0.0-alpha.2
      */
     subscribe(onMessage: ChannelListener): void;
@@ -121,6 +155,15 @@ declare module "node:diagnostics_channel" {
      *
      * @param onMessage Subscriber callback to remove.
      * @returns `true` if `onMessage` was registered and removed, otherwise `false`.
+     * @example
+     * ```ts
+     * import { channel } from "node:diagnostics_channel";
+     *
+     * const ch = channel("db:query");
+     * const listener = (msg: unknown) => console.log(msg);
+     * ch.subscribe(listener);
+     * console.log(ch.unsubscribe(listener)); // true
+     * ```
      * @since 0.0.0-alpha.2
      */
     unsubscribe(onMessage: ChannelListener): boolean;
@@ -130,6 +173,15 @@ declare module "node:diagnostics_channel" {
      *
      * @param store Store instance to bind.
      * @param transform Optional context mapper `(context) => storeValue`.
+     * @example
+     * ```ts
+     * import { AsyncLocalStorage } from "node:async_hooks";
+     * import { channel } from "node:diagnostics_channel";
+     *
+     * const als = new AsyncLocalStorage<string>();
+     * const ch = channel("jobs:run");
+     * ch.bindStore(als, (ctx) => (ctx as { jobId: string }).jobId);
+     * ```
      * @since 0.0.0-alpha.2
      */
     bindStore<T = unknown>(store: ChannelStore<T>, transform?: (context: unknown) => T): void;
@@ -139,6 +191,16 @@ declare module "node:diagnostics_channel" {
      *
      * @param store Store instance to remove.
      * @returns `true` if `store` was bound and removed, otherwise `false`.
+     * @example
+     * ```ts
+     * import { AsyncLocalStorage } from "node:async_hooks";
+     * import { channel } from "node:diagnostics_channel";
+     *
+     * const als = new AsyncLocalStorage<string>();
+     * const ch = channel("jobs:run");
+     * ch.bindStore(als);
+     * console.log(ch.unbindStore(als)); // true
+     * ```
      * @since 0.0.0-alpha.2
      */
     unbindStore(store: ChannelStore<any>): boolean;
@@ -151,6 +213,17 @@ declare module "node:diagnostics_channel" {
      * @param thisArg Optional `this` binding for `fn`.
      * @param args Positional arguments forwarded to `fn`.
      * @returns Return value of `fn`.
+     * @example
+     * ```ts
+     * import { AsyncLocalStorage } from "node:async_hooks";
+     * import { channel } from "node:diagnostics_channel";
+     *
+     * const als = new AsyncLocalStorage<{ id: number }>();
+     * const ch = channel("jobs:run");
+     * ch.bindStore(als);
+     * const id = ch.runStores({ id: 7 }, () => als.getStore()?.id);
+     * console.log(id); // 7
+     * ```
      * @since 0.0.0-alpha.2
      */
     runStores<R, TArgs extends any[] = any[]>(
@@ -185,6 +258,25 @@ declare module "node:diagnostics_channel" {
      * Construct a `TracingChannel` from a base channel name or channel map.
      *
      * @param nameOrChannels Base channel name or existing `TracingChannelCollection`.
+     * @example
+     * ```ts
+     * import { TracingChannel } from "node:diagnostics_channel";
+     *
+     * const tc = new TracingChannel<{ op: string }>("app:db");
+     * console.log(tc.start.name);
+     * ```
+     * @example
+     * ```ts
+     * import { channel, TracingChannel } from "node:diagnostics_channel";
+     *
+     * const tc = new TracingChannel({
+     *   start: channel("app:start"),
+     *   end: channel("app:end"),
+     *   asyncStart: channel("app:asyncStart"),
+     *   asyncEnd: channel("app:asyncEnd"),
+     *   error: channel("app:error"),
+     * });
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(nameOrChannels: string | TracingChannelCollection);
@@ -193,6 +285,20 @@ declare module "node:diagnostics_channel" {
      * Subscribe handlers to the matching channels of this `TracingChannel`.
      *
      * @param subscribers Map of channel callbacks to register.
+     * @example
+     * ```ts
+     * import { tracingChannel } from "node:diagnostics_channel";
+     *
+     * const tc = tracingChannel<{ route: string }>("http:handler");
+     * tc.subscribe({
+     *   start(ctx) {
+     *     console.log("starting:", ctx.route);
+     *   },
+     *   error(ctx) {
+     *     console.error("failed:", ctx.route);
+     *   },
+     * });
+     * ```
      * @since 0.0.0-alpha.2
      */
     subscribe(subscribers: TracingChannelSubscribers<ContextType>): void;
@@ -202,6 +308,15 @@ declare module "node:diagnostics_channel" {
      *
      * @param subscribers Map of channel callbacks to remove.
      * @returns `true` if all specified handlers were removed, otherwise `false`.
+     * @example
+     * ```ts
+     * import { tracingChannel } from "node:diagnostics_channel";
+     *
+     * const tc = tracingChannel<{ route: string }>("http:handler");
+     * const handlers = { start: (ctx: { route: string }) => console.log(ctx.route) };
+     * tc.subscribe(handlers);
+     * console.log(tc.unsubscribe(handlers)); // true
+     * ```
      * @since 0.0.0-alpha.2
      */
     unsubscribe(subscribers: TracingChannelSubscribers<ContextType>): boolean;
@@ -214,6 +329,14 @@ declare module "node:diagnostics_channel" {
      * @param thisArg Optional `this` binding for `fn`.
      * @param args Positional arguments forwarded to `fn`.
      * @returns Return value of `fn`.
+     * @example
+     * ```ts
+     * import { tracingChannel } from "node:diagnostics_channel";
+     *
+     * const tc = tracingChannel<{ name: string }>("math:add");
+     * const sum = tc.traceSync((a: number, b: number) => a + b, { name: "add" }, undefined, 2, 3);
+     * console.log(sum); // 5
+     * ```
      * @since 0.0.0-alpha.2
      */
     traceSync<T, TArgs extends any[] = any[], TThis = unknown>(
@@ -232,6 +355,14 @@ declare module "node:diagnostics_channel" {
      * @param thisArg Optional `this` binding for `fn`.
      * @param args Positional arguments forwarded to `fn`.
      * @returns Promise returned by `fn`.
+     * @example
+     * ```ts
+     * import { tracingChannel } from "node:diagnostics_channel";
+     *
+     * const tc = tracingChannel<{ url: string }>("http:json");
+     * const data = await tc.tracePromise(async (u: string) => ({ ok: true, u }), { url: "/api" }, undefined, "/api");
+     * console.log(data.ok);
+     * ```
      * @since 0.0.0-alpha.2
      */
     tracePromise<T, TArgs extends any[] = any[], TThis = unknown>(
@@ -251,6 +382,19 @@ declare module "node:diagnostics_channel" {
      * @param thisArg Optional `this` binding for `fn`.
      * @param args Positional arguments forwarded to `fn`.
      * @returns Return value of `fn`.
+     * @example
+     * ```ts
+     * import { tracingChannel } from "node:diagnostics_channel";
+     *
+     * const tc = tracingChannel<{ task: string }>("io:read");
+     * tc.traceCallback(
+     *   (cb: (err: Error | null, val: string) => void) => cb(null, "done"),
+     *   -1,
+     *   { task: "read" },
+     *   undefined,
+     *   (_err: Error | null, val: string) => console.log(val),
+     * );
+     * ```
      * @since 0.0.0-alpha.2
      */
     traceCallback<TArgs extends any[] = any[], TThis = unknown>(
@@ -267,6 +411,13 @@ declare module "node:diagnostics_channel" {
    *
    * @param name Channel name or symbol.
    * @returns The shared `Channel` instance for `name`.
+   * @example
+   * ```ts
+   * import { channel } from "node:diagnostics_channel";
+   *
+   * const ch = channel("cache:hit");
+   * ch.publish({ key: "user:1" });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function channel(name: string | symbol): Channel;
@@ -276,6 +427,14 @@ declare module "node:diagnostics_channel" {
    *
    * @param name Channel name or symbol.
    * @returns `true` if subscribers exist, otherwise `false`.
+   * @example
+   * ```ts
+   * import { channel, hasSubscribers } from "node:diagnostics_channel";
+   *
+   * if (hasSubscribers("cache:hit")) {
+   *   channel("cache:hit").publish({ key: "user:1" });
+   * }
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function hasSubscribers(name: string | symbol): boolean;
@@ -285,6 +444,14 @@ declare module "node:diagnostics_channel" {
    *
    * @param name Channel name or symbol.
    * @param onMessage Subscriber callback.
+   * @example
+   * ```ts
+   * import { subscribe } from "node:diagnostics_channel";
+   *
+   * subscribe("cache:hit", (message) => {
+   *   console.log("cache hit:", message);
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function subscribe(name: string | symbol, onMessage: ChannelListener): void;
@@ -295,6 +462,14 @@ declare module "node:diagnostics_channel" {
    * @param name Channel name or symbol.
    * @param onMessage Subscriber callback to remove.
    * @returns `true` if the listener was registered and removed, otherwise `false`.
+   * @example
+   * ```ts
+   * import { subscribe, unsubscribe } from "node:diagnostics_channel";
+   *
+   * const onHit = (msg: unknown) => console.log(msg);
+   * subscribe("cache:hit", onHit);
+   * unsubscribe("cache:hit", onHit);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function unsubscribe(name: string | symbol, onMessage: ChannelListener): boolean;
@@ -304,6 +479,17 @@ declare module "node:diagnostics_channel" {
    *
    * @param nameOrChannels Base channel name or existing `TracingChannelCollection`.
    * @returns A `TracingChannel` instance.
+   * @example
+   * ```ts
+   * import { tracingChannel } from "node:diagnostics_channel";
+   *
+   * const tc = tracingChannel<{ op: string }>("sql:query");
+   * tc.subscribe({
+   *   start(ctx) {
+   *     console.log("start", ctx.op);
+   *   },
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function tracingChannel<ContextType = unknown>(

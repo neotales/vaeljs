@@ -89,6 +89,13 @@ declare module "node:buffer" {
      * Invoked automatically by `JSON.stringify()`.
      *
      * @returns Plain object with `type: "Buffer"` and byte values in `data`.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.from([1, 2, 3]);
+     * console.log(buf.toJSON()); // { type: "Buffer", data: [1, 2, 3] }
+     * ```
      * @since 0.0.0-alpha.0
      */
     toJSON(): { type: "Buffer"; data: number[] };
@@ -98,6 +105,14 @@ declare module "node:buffer" {
      * @param otherBuffer Other `Buffer` or `Uint8Array` to compare against.
      * @returns `true` if both buffers have the same length and identical byte values.
      * @throws {TypeError} when `otherBuffer` is not a `Uint8Array`.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const a = Buffer.from("abc");
+     * const b = Buffer.from([97, 98, 99]);
+     * console.log(a.equals(b)); // true
+     * ```
      * @since 0.0.0-alpha.0
      */
     equals(otherBuffer: Uint8Array): boolean;
@@ -107,6 +122,23 @@ declare module "node:buffer" {
      * @param string String to encode into `this`.
      * @param encoding Character encoding (default `"utf8"`).
      * @returns Number of bytes written.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(16);
+     * const n = buf.write("hello", "utf8");
+     * console.log(buf.subarray(0, n).toString("utf8")); // "hello"
+     * ```
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(10);
+     * buf.write("abc", 2, "utf8");
+     * buf.write("xyz", 5, 2, "ascii");
+     * console.log(buf.subarray(2, 7).toString("utf8")); // "abcxy"
+     * ```
      * @since 0.0.0-alpha.2
      */
     write(string: string, encoding?: BufferEncoding): number;
@@ -139,6 +171,15 @@ declare module "node:buffer" {
      * @param sourceStart Source start offset (default `0`).
      * @param sourceEnd Source end offset, exclusive (default `this.length`).
      * @returns Number of bytes copied.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const src = Buffer.from("abcdef");
+     * const dst = Buffer.alloc(4);
+     * src.copy(dst, 0, 2, 6);
+     * console.log(dst.toString("utf8")); // "cdef"
+     * ```
      * @since 0.0.0-alpha.2
      */
     copy(
@@ -156,6 +197,14 @@ declare module "node:buffer" {
      * @param sourceStart Start offset in `this` (default `0`).
      * @param sourceEnd End offset in `this` (default `this.length`).
      * @returns `-1`, `0`, or `1` indicating sort order.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const a = Buffer.from("abc");
+     * const b = Buffer.from("abd");
+     * console.log(a.compare(b)); // -1
+     * ```
      * @since 0.0.0-alpha.2
      */
     compare(
@@ -172,6 +221,13 @@ declare module "node:buffer" {
      * @param byteOffset Starting byte index (default `0`).
      * @param encoding Encoding used when `value` is a string (default `"utf8"`).
      * @returns First matching byte index, or `-1` if not found.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.from("vaeljs-runtime");
+     * console.log(buf.indexOf("runtime")); // 7
+     * ```
      * @since 0.0.0-alpha.2
      */
     indexOf(
@@ -186,6 +242,13 @@ declare module "node:buffer" {
      * @param byteOffset Starting byte index searching backwards (default `this.length - 1`).
      * @param encoding Encoding used when `value` is a string (default `"utf8"`).
      * @returns Last matching byte index, or `-1` if not found.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.from("foo-bar-foo");
+     * console.log(buf.lastIndexOf("foo")); // 8
+     * ```
      * @since 0.0.0-alpha.2
      */
     lastIndexOf(
@@ -200,6 +263,13 @@ declare module "node:buffer" {
      * @param byteOffset Starting byte index (default `0`).
      * @param encoding Encoding used when `value` is a string (default `"utf8"`).
      * @returns `true` if found, otherwise `false`.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.from("hello vaeljs");
+     * console.log(buf.includes("vaeljs")); // true
+     * ```
      * @since 0.0.0-alpha.2
      */
     includes(
@@ -213,6 +283,13 @@ declare module "node:buffer" {
      * @param begin Start offset (default `0`).
      * @param end End offset, exclusive (default `this.length`).
      * @returns Sliced `Buffer` view sharing memory with `this`.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.from("abcdef");
+     * console.log(buf.subarray(1, 4).toString("utf8")); // "bcd"
+     * ```
      * @since 0.0.0-alpha.2
      */
     subarray(begin?: number, end?: number): Buffer;
@@ -222,6 +299,13 @@ declare module "node:buffer" {
      * @param start Start offset (default `0`).
      * @param end End offset, exclusive (default `this.length`).
      * @returns Sliced `Buffer` view sharing memory with `this`.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.from("abcdef");
+     * console.log(buf.slice(0, 3).toString("utf8")); // "abc"
+     * ```
      * @since 0.0.0-alpha.2
      */
     slice(start?: number, end?: number): Buffer;
@@ -233,6 +317,13 @@ declare module "node:buffer" {
      * @param end End offset, exclusive (default `this.length`).
      * @param encoding Encoding used when `value` is a string (default `"utf8"`).
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(6).fill("xy", 0, 6, "utf8");
+     * console.log(buf.toString("utf8")); // "xyxyxy"
+     * ```
      * @since 0.0.0-alpha.2
      */
     fill(
@@ -241,83 +332,524 @@ declare module "node:buffer" {
       end?: number,
       encoding?: BufferEncoding,
     ): this;
-    /** Read an unsigned 8-bit integer at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Read an unsigned 8-bit integer at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * console.log(Buffer.from([0xfe]).readUInt8(0)); // 254
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     readUInt8(offset?: number): number;
-    /** Read a signed 8-bit integer at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Read a signed 8-bit integer at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * console.log(Buffer.from([0xfe]).readInt8(0)); // -2
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     readInt8(offset?: number): number;
-    /** Read an unsigned big-endian 16-bit integer at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Read an unsigned big-endian 16-bit integer at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * console.log(Buffer.from([0x12, 0x34]).readUInt16BE(0)); // 0x1234
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     readUInt16BE(offset?: number): number;
-    /** Read an unsigned little-endian 16-bit integer at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Read an unsigned little-endian 16-bit integer at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * console.log(Buffer.from([0x34, 0x12]).readUInt16LE(0)); // 0x1234
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     readUInt16LE(offset?: number): number;
-    /** Read a signed big-endian 16-bit integer at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Read a signed big-endian 16-bit integer at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * console.log(Buffer.from([0xff, 0xfe]).readInt16BE(0)); // -2
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     readInt16BE(offset?: number): number;
-    /** Read a signed little-endian 16-bit integer at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Read a signed little-endian 16-bit integer at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * console.log(Buffer.from([0xfe, 0xff]).readInt16LE(0)); // -2
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     readInt16LE(offset?: number): number;
-    /** Read an unsigned big-endian 32-bit integer at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Read an unsigned big-endian 32-bit integer at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * console.log(Buffer.from([0x00, 0x01, 0x00, 0x00]).readUInt32BE(0)); // 65536
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     readUInt32BE(offset?: number): number;
-    /** Read an unsigned little-endian 32-bit integer at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Read an unsigned little-endian 32-bit integer at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * console.log(Buffer.from([0x00, 0x00, 0x01, 0x00]).readUInt32LE(0)); // 65536
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     readUInt32LE(offset?: number): number;
-    /** Read a signed big-endian 32-bit integer at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Read a signed big-endian 32-bit integer at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * console.log(Buffer.from([0xff, 0xff, 0xff, 0xff]).readInt32BE(0)); // -1
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     readInt32BE(offset?: number): number;
-    /** Read a signed little-endian 32-bit integer at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Read a signed little-endian 32-bit integer at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * console.log(Buffer.from([0xff, 0xff, 0xff, 0xff]).readInt32LE(0)); // -1
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     readInt32LE(offset?: number): number;
-    /** Read an unsigned big-endian 64-bit integer as `bigint` at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Read an unsigned big-endian 64-bit integer as `bigint` at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.from([0, 0, 0, 0, 0, 0, 0, 42]);
+     * console.log(buf.readBigUInt64BE(0)); // 42n
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     readBigUInt64BE(offset?: number): bigint;
-    /** Read an unsigned little-endian 64-bit integer as `bigint` at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Read an unsigned little-endian 64-bit integer as `bigint` at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.from([42, 0, 0, 0, 0, 0, 0, 0]);
+     * console.log(buf.readBigUInt64LE(0)); // 42n
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     readBigUInt64LE(offset?: number): bigint;
-    /** Read a signed big-endian 64-bit integer as `bigint` at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Read a signed big-endian 64-bit integer as `bigint` at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(8, 0xff);
+     * console.log(buf.readBigInt64BE(0)); // -1n
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     readBigInt64BE(offset?: number): bigint;
-    /** Read a signed little-endian 64-bit integer as `bigint` at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Read a signed little-endian 64-bit integer as `bigint` at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(8, 0xff);
+     * console.log(buf.readBigInt64LE(0)); // -1n
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     readBigInt64LE(offset?: number): bigint;
-    /** Read a big-endian 32-bit IEEE 754 float at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Read a big-endian 32-bit IEEE 754 float at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(4);
+     * buf.writeFloatBE(1.5, 0);
+     * console.log(buf.readFloatBE(0)); // 1.5
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     readFloatBE(offset?: number): number;
-    /** Read a little-endian 32-bit IEEE 754 float at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Read a little-endian 32-bit IEEE 754 float at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(4);
+     * buf.writeFloatLE(1.5, 0);
+     * console.log(buf.readFloatLE(0)); // 1.5
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     readFloatLE(offset?: number): number;
-    /** Read a big-endian 64-bit IEEE 754 double at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Read a big-endian 64-bit IEEE 754 double at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(8);
+     * buf.writeDoubleBE(3.14, 0);
+     * console.log(buf.readDoubleBE(0)); // 3.14
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     readDoubleBE(offset?: number): number;
-    /** Read a little-endian 64-bit IEEE 754 double at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Read a little-endian 64-bit IEEE 754 double at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(8);
+     * buf.writeDoubleLE(3.14, 0);
+     * console.log(buf.readDoubleLE(0)); // 3.14
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     readDoubleLE(offset?: number): number;
-    /** Write an unsigned 8-bit integer at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Write an unsigned 8-bit integer at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(2);
+     * buf.writeUInt8(255, 0);
+     * console.log(buf[0]); // 255
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeUInt8(value: number, offset?: number): number;
-    /** Write a signed 8-bit integer at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Write a signed 8-bit integer at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(1);
+     * buf.writeInt8(-5, 0);
+     * console.log(buf.readInt8(0)); // -5
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeInt8(value: number, offset?: number): number;
-    /** Write an unsigned big-endian 16-bit integer at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Write an unsigned big-endian 16-bit integer at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(2);
+     * buf.writeUInt16BE(0x1234, 0);
+     * console.log(buf.toString("hex")); // "1234"
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeUInt16BE(value: number, offset?: number): number;
-    /** Write an unsigned little-endian 16-bit integer at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Write an unsigned little-endian 16-bit integer at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(2);
+     * buf.writeUInt16LE(0x1234, 0);
+     * console.log(buf.toString("hex")); // "3412"
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeUInt16LE(value: number, offset?: number): number;
-    /** Write a signed big-endian 16-bit integer at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Write a signed big-endian 16-bit integer at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(2);
+     * buf.writeInt16BE(-2, 0);
+     * console.log(buf.readInt16BE(0)); // -2
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeInt16BE(value: number, offset?: number): number;
-    /** Write a signed little-endian 16-bit integer at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Write a signed little-endian 16-bit integer at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(2);
+     * buf.writeInt16LE(-2, 0);
+     * console.log(buf.readInt16LE(0)); // -2
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeInt16LE(value: number, offset?: number): number;
-    /** Write an unsigned big-endian 32-bit integer at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Write an unsigned big-endian 32-bit integer at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(4);
+     * buf.writeUInt32BE(0x01020304, 0);
+     * console.log(buf.toString("hex")); // "01020304"
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeUInt32BE(value: number, offset?: number): number;
-    /** Write an unsigned little-endian 32-bit integer at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Write an unsigned little-endian 32-bit integer at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(4);
+     * buf.writeUInt32LE(0x01020304, 0);
+     * console.log(buf.toString("hex")); // "04030201"
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeUInt32LE(value: number, offset?: number): number;
-    /** Write a signed big-endian 32-bit integer at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Write a signed big-endian 32-bit integer at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(4);
+     * buf.writeInt32BE(-100, 0);
+     * console.log(buf.readInt32BE(0)); // -100
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeInt32BE(value: number, offset?: number): number;
-    /** Write a signed little-endian 32-bit integer at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Write a signed little-endian 32-bit integer at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(4);
+     * buf.writeInt32LE(-100, 0);
+     * console.log(buf.readInt32LE(0)); // -100
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeInt32LE(value: number, offset?: number): number;
-    /** Write an unsigned big-endian 64-bit `bigint` at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Write an unsigned big-endian 64-bit `bigint` at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(8);
+     * buf.writeBigUInt64BE(42n, 0);
+     * console.log(buf.readBigUInt64BE(0)); // 42n
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeBigUInt64BE(value: bigint, offset?: number): number;
-    /** Write an unsigned little-endian 64-bit `bigint` at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Write an unsigned little-endian 64-bit `bigint` at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(8);
+     * buf.writeBigUInt64LE(42n, 0);
+     * console.log(buf.readBigUInt64LE(0)); // 42n
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeBigUInt64LE(value: bigint, offset?: number): number;
-    /** Write a signed big-endian 64-bit `bigint` at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Write a signed big-endian 64-bit `bigint` at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(8);
+     * buf.writeBigInt64BE(-42n, 0);
+     * console.log(buf.readBigInt64BE(0)); // -42n
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeBigInt64BE(value: bigint, offset?: number): number;
-    /** Write a signed little-endian 64-bit `bigint` at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Write a signed little-endian 64-bit `bigint` at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(8);
+     * buf.writeBigInt64LE(-42n, 0);
+     * console.log(buf.readBigInt64LE(0)); // -42n
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeBigInt64LE(value: bigint, offset?: number): number;
-    /** Write a big-endian 32-bit IEEE 754 float at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Write a big-endian 32-bit IEEE 754 float at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(4);
+     * buf.writeFloatBE(2.5, 0);
+     * console.log(buf.readFloatBE(0)); // 2.5
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeFloatBE(value: number, offset?: number): number;
-    /** Write a little-endian 32-bit IEEE 754 float at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Write a little-endian 32-bit IEEE 754 float at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(4);
+     * buf.writeFloatLE(2.5, 0);
+     * console.log(buf.readFloatLE(0)); // 2.5
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeFloatLE(value: number, offset?: number): number;
-    /** Write a big-endian 64-bit IEEE 754 double at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Write a big-endian 64-bit IEEE 754 double at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(8);
+     * buf.writeDoubleBE(6.25, 0);
+     * console.log(buf.readDoubleBE(0)); // 6.25
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeDoubleBE(value: number, offset?: number): number;
-    /** Write a little-endian 64-bit IEEE 754 double at `offset`. @since 0.0.0-alpha.2 */
+    /**
+     * Write a little-endian 64-bit IEEE 754 double at `offset`.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.alloc(8);
+     * buf.writeDoubleLE(6.25, 0);
+     * console.log(buf.readDoubleLE(0)); // 6.25
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeDoubleLE(value: number, offset?: number): number;
-    /** Interpret `this` as 16-bit integers and swap byte order in place. @since 0.0.0-alpha.2 */
+    /**
+     * Interpret `this` as 16-bit integers and swap byte order in place.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.from([0x01, 0x02, 0x03, 0x04]).swap16();
+     * console.log(buf.toString("hex")); // "02010403"
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     swap16(): this;
-    /** Interpret `this` as 32-bit integers and swap byte order in place. @since 0.0.0-alpha.2 */
+    /**
+     * Interpret `this` as 32-bit integers and swap byte order in place.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.from([0x01, 0x02, 0x03, 0x04]).swap32();
+     * console.log(buf.toString("hex")); // "04030201"
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     swap32(): this;
-    /** Interpret `this` as 64-bit integers and swap byte order in place. @since 0.0.0-alpha.2 */
+    /**
+     * Interpret `this` as 64-bit integers and swap byte order in place.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]).swap64();
+     * console.log(buf[0], buf[7]); // 8, 1
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     swap64(): this;
   }
 
@@ -327,7 +859,26 @@ declare module "node:buffer" {
    * @since 0.0.0-alpha.0
    */
   export interface BufferConstructor {
-    /** Allocate a zero-filled `Buffer` of `length` bytes. @since 0.0.0-alpha.0 */
+    /**
+     * Allocate a zero-filled `Buffer` of `length` bytes.
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const buf = new Buffer(8);
+     * console.log(buf.length); // 8
+     * ```
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const ab = new ArrayBuffer(8);
+     * const view = new Buffer(ab, 2, 4);
+     * console.log(view.length); // 4
+     * ```
+     * @since 0.0.0-alpha.0
+     */
     new (length: number): Buffer;
     /** Create a `Buffer` copied from an array-like or backed by an `ArrayBuffer`. @since 0.0.0-alpha.0 */
     new (array: ArrayLike<number> | ArrayBuffer | SharedArrayBuffer): Buffer;
@@ -351,6 +902,21 @@ declare module "node:buffer" {
      *
      * const bytes = Buffer.from("6869", "hex");
      * console.log(bytes.toString("utf8")); // "hi"
+     * ```
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const ab = new Uint8Array([10, 20, 30, 40]).buffer;
+     * const view = Buffer.from(ab, 1, 2);
+     * console.log(view[0], view[1]); // 20, 30
+     * ```
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const copied = Buffer.from([0x76, 0x61, 0x65, 0x6c]);
+     * console.log(copied.toString("utf8")); // "vael"
      * ```
      * @since 0.0.0-alpha.0
      */
@@ -404,6 +970,13 @@ declare module "node:buffer" {
      * @param size Number of bytes to allocate (non-negative integer).
      * @returns Newly allocated `Buffer` of length `size`.
      * @throws {RangeError} when `size` is negative or not an integer.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const scratch = Buffer.allocUnsafe(16);
+     * console.log(scratch.length); // 16
+     * ```
      * @since 0.0.0-alpha.0
      */
     allocUnsafe(size: number): Buffer;
@@ -430,6 +1003,13 @@ declare module "node:buffer" {
      *
      * @param value Value to inspect.
      * @returns `true` if `value` is an instance of `Buffer`, otherwise `false`.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * console.log(Buffer.isBuffer(Buffer.from("hi"))); // true
+     * console.log(Buffer.isBuffer(new Uint8Array(2))); // false
+     * ```
      * @since 0.0.0-alpha.0
      */
     isBuffer(value: unknown): value is Buffer;
@@ -454,6 +1034,12 @@ declare module "node:buffer" {
      * @param buf1 First buffer to compare.
      * @param buf2 Second buffer to compare.
      * @returns `-1` if `buf1 < buf2`, `1` if `buf1 > buf2`, or `0` if equal.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * console.log(Buffer.compare(Buffer.from("a"), Buffer.from("b"))); // -1
+     * ```
      * @since 0.0.0-alpha.2
      */
     compare(buf1: Uint8Array, buf2: Uint8Array): -1 | 0 | 1;
@@ -464,6 +1050,14 @@ declare module "node:buffer" {
      * @param offset Element offset in `view` to start copying from (default `0`).
      * @param length Number of elements to copy (default: remainder of `view`).
      * @returns Newly allocated `Buffer` containing copied bytes.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const u16 = new Uint16Array([0x0102, 0x0304, 0x0506]);
+     * const buf = Buffer.copyBytesFrom(u16, 1, 2);
+     * console.log(buf.byteLength); // 4
+     * ```
      * @since 0.0.0-alpha.2
      */
     copyBytesFrom(view: ArrayBufferView, offset?: number, length?: number): Buffer;
@@ -512,19 +1106,73 @@ declare module "node:buffer" {
      *
      * @param sources Sequence of strings, `ArrayBufferView`s, `ArrayBuffer`s, or `Blob`s.
      * @param options Optional MIME type and line-ending mode.
+     * @example
+     * ```ts
+     * import { Blob } from "node:buffer";
+     *
+     * const blob = new Blob(["hello ", "vaeljs"], { type: "text/plain" });
+     * console.log(blob.size, blob.type); // 12, "text/plain"
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(
       sources?: readonly (string | ArrayBufferView | ArrayBuffer | Blob)[],
       options?: BlobOptions,
     );
-    /** Read blob contents into a new `ArrayBuffer`. @since 0.0.0-alpha.2 */
+    /**
+     * Read blob contents into a new `ArrayBuffer`.
+     *
+     * @example
+     * ```ts
+     * import { Blob } from "node:buffer";
+     *
+     * const blob = new Blob(["abc"]);
+     * const ab = await blob.arrayBuffer();
+     * console.log(ab.byteLength); // 3
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     arrayBuffer(): Promise<ArrayBuffer>;
-    /** Read blob contents into a `Uint8Array`. @since 0.0.0-alpha.2 */
+    /**
+     * Read blob contents into a `Uint8Array`.
+     *
+     * @example
+     * ```ts
+     * import { Blob } from "node:buffer";
+     *
+     * const blob = new Blob(["abc"]);
+     * const bytes = await blob.bytes();
+     * console.log(bytes[0]); // 97
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     bytes(): Promise<Uint8Array>;
-    /** Decode blob contents as a UTF-8 string. @since 0.0.0-alpha.2 */
+    /**
+     * Decode blob contents as a UTF-8 string.
+     *
+     * @example
+     * ```ts
+     * import { Blob } from "node:buffer";
+     *
+     * const blob = new Blob(["hello"]);
+     * console.log(await blob.text()); // "hello"
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     text(): Promise<string>;
-    /** Return a new `Blob` containing bytes `[start, end)`. @since 0.0.0-alpha.2 */
+    /**
+     * Return a new `Blob` containing bytes `[start, end)`.
+     *
+     * @example
+     * ```ts
+     * import { Blob } from "node:buffer";
+     *
+     * const blob = new Blob(["hello world"], { type: "text/plain" });
+     * const sub = blob.slice(0, 5, "text/plain");
+     * console.log(await sub.text()); // "hello"
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     slice(start?: number, end?: number, contentType?: string): Blob;
   }
 
@@ -551,6 +1199,12 @@ declare module "node:buffer" {
    *
    * @param data Base64-encoded string.
    * @returns Decoded binary string (one character per byte).
+   * @example
+   * ```ts
+   * import { atob } from "node:buffer";
+   *
+   * console.log(atob("dmFlbGpz")); // "vaeljs"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function atob(data: string): string;
@@ -559,6 +1213,12 @@ declare module "node:buffer" {
    *
    * @param data Binary string to encode.
    * @returns Base64-encoded ASCII string.
+   * @example
+   * ```ts
+   * import { btoa } from "node:buffer";
+   *
+   * console.log(btoa("vaeljs")); // "dmFlbGpz"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function btoa(data: string): string;
@@ -567,6 +1227,13 @@ declare module "node:buffer" {
    *
    * @param input Byte buffer or view to validate.
    * @returns `true` if valid UTF-8, otherwise `false`.
+   * @example
+   * ```ts
+   * import { Buffer, isUtf8 } from "node:buffer";
+   *
+   * console.log(isUtf8(Buffer.from("café", "utf8"))); // true
+   * console.log(isUtf8(new Uint8Array([0xff, 0xfe]))); // false
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isUtf8(input: ArrayBufferView | ArrayBuffer): boolean;
@@ -575,6 +1242,13 @@ declare module "node:buffer" {
    *
    * @param input Byte buffer or view to validate.
    * @returns `true` if all bytes are ASCII, otherwise `false`.
+   * @example
+   * ```ts
+   * import { Buffer, isAscii } from "node:buffer";
+   *
+   * console.log(isAscii(Buffer.from("hello"))); // true
+   * console.log(isAscii(Buffer.from("café", "utf8"))); // false
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isAscii(input: ArrayBufferView | ArrayBuffer): boolean;

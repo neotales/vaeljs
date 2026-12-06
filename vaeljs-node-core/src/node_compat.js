@@ -6,6 +6,7 @@
     const hasFsPromises = host.hasFsPromises !== undefined ? Boolean(host.hasFsPromises) : isV8;
     const hasAsyncZlib = host.hasAsyncZlib !== undefined ? Boolean(host.hasAsyncZlib) : isV8;
     const hasAsyncCrypto = host.hasAsyncCrypto !== undefined ? Boolean(host.hasAsyncCrypto) : isV8;
+    const hasAsyncChildProcess = host.hasAsyncChildProcess !== undefined ? Boolean(host.hasAsyncChildProcess) : isV8;
     let wrapAsyncCallback = null;
 
     const MAX_CHILD_ARGS = 4096;
@@ -1709,7 +1710,7 @@
         },
     };
 
-    if (isV8) {
+    if (hasAsyncChildProcess) {
         childSyncFields.execFile = function execFile(file, argsOrOptsOrCb, optsOrCb, maybeCb) {
             let argsOrOpts = argsOrOptsOrCb;
             let maybeOpts = optsOrCb;

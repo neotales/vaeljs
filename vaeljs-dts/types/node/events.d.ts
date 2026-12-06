@@ -69,6 +69,14 @@ declare module "node:events" {
      * @param type Event type (`"abort"`).
      * @param listener Callback invoked when aborted.
      * @param options Optional listener options (`{ once }`).
+     * @example
+     * ```ts
+     * import type { AbortSignalLike } from "node:events";
+     *
+     * const ac = new AbortController();
+     * const signal: AbortSignalLike = ac.signal;
+     * signal.addEventListener("abort", () => console.log("aborted"), { once: true });
+     * ```
      * @since 0.0.0-alpha.2
      */
     addEventListener(type: string, listener: (...args: any[]) => void, options?: { once?: boolean }): void;
@@ -77,6 +85,16 @@ declare module "node:events" {
      *
      * @param type Event type (`"abort"`).
      * @param listener Callback to remove.
+     * @example
+     * ```ts
+     * import type { AbortSignalLike } from "node:events";
+     *
+     * const ac = new AbortController();
+     * const signal: AbortSignalLike = ac.signal;
+     * const onAbort = () => console.log("aborted");
+     * signal.addEventListener("abort", onAbort);
+     * signal.removeEventListener?.("abort", onAbort);
+     * ```
      * @since 0.0.0-alpha.2
      */
     removeEventListener?(type: string, listener: (...args: any[]) => void): void;
@@ -94,6 +112,13 @@ declare module "node:events" {
      * @param type Event type name.
      * @param listener Callback invoked when the event fires.
      * @param options Optional listener options.
+     * @example
+     * ```ts
+     * import type { EventTargetLike } from "node:events";
+     *
+     * const target: EventTargetLike = new EventTarget();
+     * target.addEventListener("ping", () => console.log("pong"), { once: true });
+     * ```
      * @since 0.0.0-alpha.2
      */
     addEventListener(type: string, listener: (...args: any[]) => void, options?: { once?: boolean }): void;
@@ -102,6 +127,15 @@ declare module "node:events" {
      *
      * @param type Event type name.
      * @param listener Callback to remove.
+     * @example
+     * ```ts
+     * import type { EventTargetLike } from "node:events";
+     *
+     * const target: EventTargetLike = new EventTarget();
+     * const onPing = () => console.log("pong");
+     * target.addEventListener("ping", onPing);
+     * target.removeEventListener("ping", onPing);
+     * ```
      * @since 0.0.0-alpha.2
      */
     removeEventListener(type: string, listener: (...args: any[]) => void): void;
@@ -130,6 +164,15 @@ declare module "node:events" {
     /**
      * Remove the abort listener when disposed via `using`.
      *
+     * @example
+     * ```ts
+     * import { addAbortListener } from "node:events";
+     *
+     * const ac = new AbortController();
+     * {
+     *   using _sub = addAbortListener(ac.signal, () => console.log("aborted"));
+     * }
+     * ```
      * @since 0.0.0-alpha.2
      */
     [Symbol.dispose](): void;
@@ -215,6 +258,15 @@ declare module "node:events" {
      * @param name Event name to wait for.
      * @param options Optional abort signal configuration.
      * @returns Promise resolving with the array of event arguments.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ee = new EventEmitter();
+     * queueMicrotask(() => ee.emit("ready", "ok"));
+     * const [status] = await EventEmitter.once(ee, "ready");
+     * console.log(status); // "ok"
+     * ```
      * @since 0.0.0-alpha.2
      */
     static once(
@@ -229,6 +281,20 @@ declare module "node:events" {
      * @param name Event name to iterate over.
      * @param options Optional abort signal configuration.
      * @returns Async iterator of emitted argument arrays.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ee = new EventEmitter();
+     * const ac = new AbortController();
+     * queueMicrotask(() => {
+     *   ee.emit("tick", 1);
+     *   ac.abort();
+     * });
+     * for await (const [n] of EventEmitter.on(ee, "tick", { signal: ac.signal })) {
+     *   console.log(n);
+     * }
+     * ```
      * @since 0.0.0-alpha.2
      */
     static on(
@@ -242,6 +308,14 @@ declare module "node:events" {
      * @param emitter Emitter or event target to inspect.
      * @param name Event name to query.
      * @returns Array of registered listener functions.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ee = new EventEmitter();
+     * ee.on("msg", () => {});
+     * console.log(EventEmitter.getEventListeners(ee, "msg").length); // 1
+     * ```
      * @since 0.0.0-alpha.2
      */
     static getEventListeners(
@@ -253,6 +327,14 @@ declare module "node:events" {
      *
      * @param n Maximum listener limit (default `defaultMaxListeners`).
      * @param eventTargets Optional emitter or event target instances to configure.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ee = new EventEmitter();
+     * EventEmitter.setMaxListeners(20, ee);
+     * console.log(ee.getMaxListeners()); // 20
+     * ```
      * @since 0.0.0-alpha.2
      */
     static setMaxListeners(
@@ -265,6 +347,14 @@ declare module "node:events" {
      * @param signal Abort signal to observe.
      * @param resource Callback invoked when `signal` aborts.
      * @returns Disposable handle that removes the listener on disposal.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ac = new AbortController();
+     * const handle = EventEmitter.addAbortListener(ac.signal, () => console.log("aborted"));
+     * handle[Symbol.dispose]();
+     * ```
      * @since 0.0.0-alpha.2
      */
     static addAbortListener(
@@ -277,6 +367,14 @@ declare module "node:events" {
      * @param emitter Emitter instance to inspect.
      * @param eventName Event name to count.
      * @returns Number of registered listeners.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ee = new EventEmitter();
+     * ee.on("ping", () => {});
+     * console.log(EventEmitter.listenerCount(ee, "ping")); // 1
+     * ```
      * @since 0.0.0-alpha.2
      */
     static listenerCount(emitter: EventEmitter, eventName: EventName): number;
@@ -285,6 +383,13 @@ declare module "node:events" {
      * Construct a new `EventEmitter`.
      *
      * @param options Optional emitter configuration.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ee = new EventEmitter({ captureRejections: true });
+     * ee.on("error", (err: unknown) => console.error(err));
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(options?: EventEmitterOptions);
@@ -295,6 +400,14 @@ declare module "node:events" {
      * @param eventName Event name to subscribe to.
      * @param listener Callback invoked when `eventName` is emitted.
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ee = new EventEmitter();
+     * ee.addListener("open", () => console.log("opened"));
+     * ee.emit("open");
+     * ```
      * @since 0.0.0-alpha.2
      */
     addListener(eventName: EventName, listener: EventListener): this;
@@ -304,6 +417,14 @@ declare module "node:events" {
      * @param eventName Event name to subscribe to.
      * @param listener Callback invoked when `eventName` is emitted.
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ee = new EventEmitter();
+     * ee.on("message", (text: string) => console.log(text));
+     * ee.emit("message", "hello");
+     * ```
      * @since 0.0.0-alpha.2
      */
     on(eventName: EventName, listener: EventListener): this;
@@ -313,6 +434,14 @@ declare module "node:events" {
      * @param eventName Event name to subscribe to.
      * @param listener Callback invoked at most once.
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ee = new EventEmitter();
+     * ee.once("connect", () => console.log("connected"));
+     * ee.emit("connect");
+     * ```
      * @since 0.0.0-alpha.2
      */
     once(eventName: EventName, listener: EventListener): this;
@@ -322,6 +451,15 @@ declare module "node:events" {
      * @param eventName Event name.
      * @param listener Listener function to remove.
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ee = new EventEmitter();
+     * const fn = () => {};
+     * ee.on("data", fn);
+     * ee.removeListener("data", fn);
+     * ```
      * @since 0.0.0-alpha.2
      */
     removeListener(eventName: EventName, listener: EventListener): this;
@@ -331,6 +469,14 @@ declare module "node:events" {
      * @param eventName Event name.
      * @param listener Listener function to remove.
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ee = new EventEmitter();
+     * const fn = () => {};
+     * ee.on("data", fn).off("data", fn);
+     * ```
      * @since 0.0.0-alpha.2
      */
     off(eventName: EventName, listener: EventListener): this;
@@ -339,6 +485,13 @@ declare module "node:events" {
      *
      * @param eventName Optional event name to clear.
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ee = new EventEmitter();
+     * ee.on("close", () => {}).removeAllListeners("close");
+     * ```
      * @since 0.0.0-alpha.2
      */
     removeAllListeners(eventName?: EventName): this;
@@ -347,6 +500,13 @@ declare module "node:events" {
      *
      * @param n Maximum listener limit (`0` or `Infinity` for unlimited).
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ee = new EventEmitter().setMaxListeners(50);
+     * console.log(ee.getMaxListeners()); // 50
+     * ```
      * @since 0.0.0-alpha.2
      */
     setMaxListeners(n: number): this;
@@ -354,6 +514,13 @@ declare module "node:events" {
      * Return the current maximum listener limit for this `EventEmitter` instance.
      *
      * @returns Maximum listener count.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ee = new EventEmitter();
+     * console.log(ee.getMaxListeners());
+     * ```
      * @since 0.0.0-alpha.2
      */
     getMaxListeners(): number;
@@ -362,6 +529,14 @@ declare module "node:events" {
      *
      * @param eventName Event name to query.
      * @returns Array of listener functions.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ee = new EventEmitter();
+     * ee.once("init", () => {});
+     * console.log(ee.listeners("init").length); // 1
+     * ```
      * @since 0.0.0-alpha.2
      */
     listeners(eventName: EventName): EventListener[];
@@ -370,6 +545,14 @@ declare module "node:events" {
      *
      * @param eventName Event name to query.
      * @returns Array of raw listener functions and wrappers.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ee = new EventEmitter();
+     * ee.once("init", () => {});
+     * console.log(ee.rawListeners("init").length); // 1
+     * ```
      * @since 0.0.0-alpha.2
      */
     rawListeners(eventName: EventName): EventListener[];
@@ -379,6 +562,14 @@ declare module "node:events" {
      * @param eventName Event name to emit.
      * @param args Arguments forwarded to each listener.
      * @returns `true` if the event had listeners, otherwise `false`.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ee = new EventEmitter();
+     * ee.on("sum", (a: number, b: number) => console.log(a + b));
+     * console.log(ee.emit("sum", 2, 3)); // true
+     * ```
      * @since 0.0.0-alpha.2
      */
     emit(eventName: EventName, ...args: any[]): boolean;
@@ -388,6 +579,14 @@ declare module "node:events" {
      * @param eventName Event name to count.
      * @param listener Optional specific listener to count.
      * @returns Number of matching listeners.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ee = new EventEmitter();
+     * ee.on("tick", () => {});
+     * console.log(ee.listenerCount("tick")); // 1
+     * ```
      * @since 0.0.0-alpha.2
      */
     listenerCount(eventName: EventName, listener?: EventListener): number;
@@ -397,6 +596,15 @@ declare module "node:events" {
      * @param eventName Event name to subscribe to.
      * @param listener Callback invoked when `eventName` is emitted.
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ee = new EventEmitter();
+     * ee.on("step", () => console.log("second"));
+     * ee.prependListener("step", () => console.log("first"));
+     * ee.emit("step");
+     * ```
      * @since 0.0.0-alpha.2
      */
     prependListener(eventName: EventName, listener: EventListener): this;
@@ -406,6 +614,14 @@ declare module "node:events" {
      * @param eventName Event name to subscribe to.
      * @param listener Callback invoked at most once.
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ee = new EventEmitter();
+     * ee.prependOnceListener("boot", () => console.log("early init"));
+     * ee.emit("boot");
+     * ```
      * @since 0.0.0-alpha.2
      */
     prependOnceListener(eventName: EventName, listener: EventListener): this;
@@ -413,6 +629,14 @@ declare module "node:events" {
      * Return an array listing the events for which the emitter has registered listeners.
      *
      * @returns Array of event names and symbols.
+     * @example
+     * ```ts
+     * import { EventEmitter } from "node:events";
+     *
+     * const ee = new EventEmitter();
+     * ee.on("start", () => {}).on("stop", () => {});
+     * console.log(ee.eventNames()); // ["start", "stop"]
+     * ```
      * @since 0.0.0-alpha.2
      */
     eventNames(): EventName[];
@@ -452,6 +676,20 @@ declare module "node:events" {
    * @param options Optional abort signal configuration.
    * @returns Async iterator yielding event argument arrays.
    * @throws {TypeError} when `emitter` is invalid.
+   * @example
+   * ```ts
+   * import { EventEmitter, on } from "node:events";
+   *
+   * const ee = new EventEmitter();
+   * const ac = new AbortController();
+   * queueMicrotask(() => {
+   *   ee.emit("item", "a");
+   *   ac.abort();
+   * });
+   * for await (const [item] of on(ee, "item", { signal: ac.signal })) {
+   *   console.log(item);
+   * }
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function on(
@@ -466,6 +704,14 @@ declare module "node:events" {
    * @param emitter Emitter or event target to inspect.
    * @param name Event name to query.
    * @returns Array of registered listener functions.
+   * @example
+   * ```ts
+   * import { EventEmitter, getEventListeners } from "node:events";
+   *
+   * const ee = new EventEmitter();
+   * ee.on("log", () => {});
+   * console.log(getEventListeners(ee, "log").length); // 1
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function getEventListeners(
@@ -479,6 +725,14 @@ declare module "node:events" {
    * @param n Maximum listener limit (default `defaultMaxListeners`).
    * @param eventTargets Optional `EventEmitter` or `EventTargetLike` instances.
    * @throws {RangeError} when `n` is negative or `NaN`.
+   * @example
+   * ```ts
+   * import { EventEmitter, setMaxListeners } from "node:events";
+   *
+   * const ee = new EventEmitter();
+   * setMaxListeners(25, ee);
+   * console.log(ee.getMaxListeners()); // 25
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function setMaxListeners(
@@ -493,6 +747,15 @@ declare module "node:events" {
    * @param resource Callback invoked when `signal` aborts.
    * @returns Disposable handle removing the listener on `[Symbol.dispose]()`.
    * @throws {TypeError} when `signal` or `resource` is invalid.
+   * @example
+   * ```ts
+   * import { addAbortListener } from "node:events";
+   *
+   * const ac = new AbortController();
+   * const d = addAbortListener(ac.signal, () => console.log("aborted"));
+   * ac.abort();
+   * d[Symbol.dispose]();
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function addAbortListener(
@@ -506,6 +769,14 @@ declare module "node:events" {
    * @param emitter Emitter instance to inspect.
    * @param eventName Event name to count.
    * @returns Number of registered listeners.
+   * @example
+   * ```ts
+   * import { EventEmitter, listenerCount } from "node:events";
+   *
+   * const ee = new EventEmitter();
+   * ee.on("data", () => {});
+   * console.log(listenerCount(ee, "data")); // 1
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function listenerCount(emitter: EventEmitter, eventName: EventName): number;

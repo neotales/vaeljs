@@ -49,9 +49,35 @@ declare module "node:http" {
     readonly aborted: boolean;
     /** Optional abort reason value. @since 0.0.0-alpha.2 */
     readonly reason?: unknown;
-    /** Register an `"abort"` listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register an `"abort"` listener.
+     *
+     * @example
+     * ```ts
+     * import type { AbortSignalLike } from "node:http";
+     *
+     * const ac = new AbortController();
+     * const signal: AbortSignalLike = ac.signal;
+     * signal.addEventListener("abort", () => console.log("aborted"), { once: true });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     addEventListener(type: string, listener: (...args: any[]) => void, options?: { once?: boolean }): void;
-    /** Unregister an `"abort"` listener. @since 0.0.0-alpha.2 */
+    /**
+     * Unregister an `"abort"` listener.
+     *
+     * @example
+     * ```ts
+     * import type { AbortSignalLike } from "node:http";
+     *
+     * const ac = new AbortController();
+     * const signal: AbortSignalLike = ac.signal;
+     * const onAbort = () => console.log("aborted");
+     * signal.addEventListener("abort", onAbort);
+     * signal.removeEventListener?.("abort", onAbort);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     removeEventListener?(type: string, listener: (...args: any[]) => void): void;
   }
 
@@ -173,13 +199,45 @@ declare module "node:http" {
      * Construct a new HTTP `Agent`.
      *
      * @param options Optional connection pooling and keep-alive settings.
+     * @example
+     * ```ts
+     * import { Agent, request } from "node:http";
+     *
+     * const agent = new Agent({ keepAlive: true, maxSockets: 10 });
+     * const req = request("http://127.0.0.1:8080/health", { agent }, (res) => {
+     *   res.resume();
+     * });
+     * req.end();
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(options?: AgentOptions);
 
-    /** Destroy all sockets currently managed by this agent. @since 0.0.0-alpha.2 */
+    /**
+     * Destroy all sockets currently managed by this agent.
+     *
+     * @example
+     * ```ts
+     * import { Agent } from "node:http";
+     *
+     * const agent = new Agent({ keepAlive: true });
+     * agent.destroy();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     destroy(): void;
-    /** Return the canonical pool key string for `options`. @since 0.0.0-alpha.2 */
+    /**
+     * Return the canonical pool key string for `options`.
+     *
+     * @example
+     * ```ts
+     * import { Agent } from "node:http";
+     *
+     * const agent = new Agent();
+     * console.log(agent.getName({ host: "localhost", port: 8080 }));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getName(options?: RequestOptions): string;
   }
 
@@ -232,36 +290,196 @@ declare module "node:http" {
      * Construct an `IncomingMessage`.
      *
      * @param socket Underlying socket object.
+     * @example
+     * ```ts
+     * import { IncomingMessage } from "node:http";
+     * import { Socket } from "node:net";
+     *
+     * const msg = new IncomingMessage(new Socket());
+     * console.log(msg.httpVersion);
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(socket: unknown);
 
-    /** Set inactivity timeout on the underlying socket. @since 0.0.0-alpha.2 */
+    /**
+     * Set inactivity timeout on the underlying socket.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((req, res) => {
+     *   req.setTimeout(5000, () => res.destroy());
+     *   res.end("ok");
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setTimeout(msecs: number, callback?: () => void): this;
-    /** Set character encoding for emitted `"data"` chunks. @since 0.0.0-alpha.2 */
+    /**
+     * Set character encoding for emitted `"data"` chunks.
+     *
+     * @example
+     * ```ts
+     * import { get } from "node:http";
+     *
+     * get("http://127.0.0.1:8080/", (res) => {
+     *   res.setEncoding("utf8");
+     *   res.on("data", (chunk) => console.log(chunk));
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setEncoding(encoding: string): this;
-    /** Pull buffered body chunks. @since 0.0.0-alpha.2 */
+    /**
+     * Pull buffered body chunks.
+     *
+     * @example
+     * ```ts
+     * import { get } from "node:http";
+     *
+     * get("http://127.0.0.1:8080/", (res) => {
+     *   res.on("readable", () => {
+     *     console.log(res.read());
+     *   });
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     read(size?: number): any;
-    /** Pause `"data"` event emission. @since 0.0.0-alpha.2 */
+    /**
+     * Pause `"data"` event emission.
+     *
+     * @example
+     * ```ts
+     * import { get } from "node:http";
+     *
+     * get("http://127.0.0.1:8080/", (res) => {
+     *   res.pause();
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     pause(): this;
-    /** Resume `"data"` event emission. @since 0.0.0-alpha.2 */
+    /**
+     * Resume `"data"` event emission.
+     *
+     * @example
+     * ```ts
+     * import { get } from "node:http";
+     *
+     * get("http://127.0.0.1:8080/", (res) => {
+     *   res.resume(); // Drain response body
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resume(): this;
-    /** Destroy the message stream. @since 0.0.0-alpha.2 */
+    /**
+     * Destroy the message stream.
+     *
+     * @example
+     * ```ts
+     * import { get } from "node:http";
+     *
+     * get("http://127.0.0.1:8080/", (res) => {
+     *   res.destroy();
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     destroy(error?: Error): this;
-    /** Pipe body chunks into `destination`. @since 0.0.0-alpha.2 */
+    /**
+     * Pipe body chunks into `destination`.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((req, res) => {
+     *   req.pipe(res);
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     pipe<T extends { write(chunk: any, ...args: any[]): any; end(...args: any[]): any }>(
       destination: T,
       options?: { end?: boolean },
     ): T;
-    /** Register an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register an event listener.
+     *
+     * @example
+     * ```ts
+     * import { get } from "node:http";
+     *
+     * get("http://127.0.0.1:8080/", (res) => {
+     *   res.on("data", (chunk) => console.log(chunk));
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     on(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Register a one-time event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register a one-time event listener.
+     *
+     * @example
+     * ```ts
+     * import { get } from "node:http";
+     *
+     * get("http://127.0.0.1:8080/", (res) => {
+     *   res.once("end", () => console.log("complete"));
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     once(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Remove an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Remove an event listener.
+     *
+     * @example
+     * ```ts
+     * import { get } from "node:http";
+     *
+     * get("http://127.0.0.1:8080/", (res) => {
+     *   const onData = (chunk: unknown) => console.log(chunk);
+     *   res.on("data", onData).off("data", onData);
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     off(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Synchronously emit an event. @since 0.0.0-alpha.2 */
+    /**
+     * Synchronously emit an event.
+     *
+     * @example
+     * ```ts
+     * import { IncomingMessage } from "node:http";
+     * import { Socket } from "node:net";
+     *
+     * const msg = new IncomingMessage(new Socket());
+     * msg.on("close", () => console.log("closed"));
+     * msg.emit("close");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     emit(eventName: string | symbol, ...args: any[]): boolean;
-    /** Iterate asynchronously over body chunks. @since 0.0.0-alpha.2 */
+    /**
+     * Iterate asynchronously over body chunks.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer(async (req, res) => {
+     *   let body = "";
+     *   for await (const chunk of req) body += chunk;
+     *   res.end(body);
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     [Symbol.asyncIterator](): AsyncIterableIterator<any>;
   }
 
@@ -294,53 +512,299 @@ declare module "node:http" {
     /**
      * Construct an `OutgoingMessage`.
      *
+     * @example
+     * ```ts
+     * import { OutgoingMessage } from "node:http";
+     *
+     * const msg = new OutgoingMessage();
+     * msg.setHeader("x-powered-by", "vaeljs");
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor();
 
-    /** Append `value` to an existing outgoing header `name`. @since 0.0.0-alpha.2 */
+    /**
+     * Append `value` to an existing outgoing header `name`.
+     *
+     * @example
+     * ```ts
+     * import { OutgoingMessage } from "node:http";
+     *
+     * const msg = new OutgoingMessage();
+     * msg.appendHeader("set-cookie", "a=1");
+     * msg.appendHeader("set-cookie", "b=2");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     appendHeader(name: string, value: OutgoingHttpHeader): this;
-    /** Flush queued outgoing HTTP headers immediately. @since 0.0.0-alpha.2 */
+    /**
+     * Flush queued outgoing HTTP headers immediately.
+     *
+     * @example
+     * ```ts
+     * import { OutgoingMessage } from "node:http";
+     *
+     * const msg = new OutgoingMessage();
+     * msg.setHeader("content-type", "text/plain");
+     * msg.flushHeaders();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     flushHeaders(): void;
-    /** Retrieve the current value of outgoing header `name`. @since 0.0.0-alpha.2 */
+    /**
+     * Retrieve the current value of outgoing header `name`.
+     *
+     * @example
+     * ```ts
+     * import { OutgoingMessage } from "node:http";
+     *
+     * const msg = new OutgoingMessage();
+     * msg.setHeader("content-type", "application/json");
+     * console.log(msg.getHeader("content-type"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getHeader(name: string): OutgoingHttpHeader | undefined;
-    /** Return lowercased names of all queued outgoing headers. @since 0.0.0-alpha.2 */
+    /**
+     * Return lowercased names of all queued outgoing headers.
+     *
+     * @example
+     * ```ts
+     * import { OutgoingMessage } from "node:http";
+     *
+     * const msg = new OutgoingMessage();
+     * msg.setHeader("X-Request-Id", "1");
+     * console.log(msg.getHeaderNames()); // ["x-request-id"]
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getHeaderNames(): string[];
-    /** Return a shallow copy of all queued outgoing headers. @since 0.0.0-alpha.2 */
+    /**
+     * Return a shallow copy of all queued outgoing headers.
+     *
+     * @example
+     * ```ts
+     * import { OutgoingMessage } from "node:http";
+     *
+     * const msg = new OutgoingMessage();
+     * msg.setHeader("x-env", "prod");
+     * console.log(msg.getHeaders());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getHeaders(): OutgoingHttpHeaders;
-    /** Return `true` if outgoing header `name` has been set. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if outgoing header `name` has been set.
+     *
+     * @example
+     * ```ts
+     * import { OutgoingMessage } from "node:http";
+     *
+     * const msg = new OutgoingMessage();
+     * msg.setHeader("accept", "application/json");
+     * console.log(msg.hasHeader("accept")); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     hasHeader(name: string): boolean;
-    /** Delete outgoing header `name` before headers are sent. @since 0.0.0-alpha.2 */
+    /**
+     * Delete outgoing header `name` before headers are sent.
+     *
+     * @example
+     * ```ts
+     * import { OutgoingMessage } from "node:http";
+     *
+     * const msg = new OutgoingMessage();
+     * msg.setHeader("x-temp", "1");
+     * msg.removeHeader("x-temp");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     removeHeader(name: string): void;
-    /** Set or overwrite outgoing header `name`. @since 0.0.0-alpha.2 */
+    /**
+     * Set or overwrite outgoing header `name`.
+     *
+     * @example
+     * ```ts
+     * import { OutgoingMessage } from "node:http";
+     *
+     * const msg = new OutgoingMessage();
+     * msg.setHeader("cache-control", "no-store");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setHeader(name: string, value: OutgoingHttpHeader): this;
-    /** Set socket inactivity timeout in milliseconds. @since 0.0.0-alpha.2 */
+    /**
+     * Set socket inactivity timeout in milliseconds.
+     *
+     * @example
+     * ```ts
+     * import { OutgoingMessage } from "node:http";
+     *
+     * const msg = new OutgoingMessage();
+     * msg.setTimeout(5000, () => msg.destroy());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setTimeout(msecs: number, callback?: () => void): this;
-    /** Add trailing HTTP headers sent after the chunked body. @since 0.0.0-alpha.2 */
+    /**
+     * Add trailing HTTP headers sent after the chunked body.
+     *
+     * @example
+     * ```ts
+     * import { OutgoingMessage } from "node:http";
+     *
+     * const msg = new OutgoingMessage();
+     * msg.write("chunk");
+     * msg.addTrailers({ "Content-MD5": "abc123==" });
+     * msg.end();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     addTrailers(headers: OutgoingHttpHeaders | ReadonlyArray<readonly [string, string]>): void;
-    /** Write a body chunk. @since 0.0.0-alpha.2 */
+    /**
+     * Write a body chunk.
+     *
+     * @example
+     * ```ts
+     * import { OutgoingMessage } from "node:http";
+     *
+     * const msg = new OutgoingMessage();
+     * msg.write("hello ");
+     * ```
+     * @example
+     * ```ts
+     * import { OutgoingMessage } from "node:http";
+     *
+     * const msg = new OutgoingMessage();
+     * msg.write("world", "utf8", () => console.log("written"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     write(chunk: string | Uint8Array, callback?: (error?: Error | null) => void): boolean;
     /** Write a string body chunk with explicit encoding. @since 0.0.0-alpha.2 */
     write(chunk: string, encoding: string, callback?: (error?: Error | null) => void): boolean;
-    /** Finish writing the HTTP message. @since 0.0.0-alpha.2 */
+    /**
+     * Finish writing the HTTP message.
+     *
+     * @example
+     * ```ts
+     * import { OutgoingMessage } from "node:http";
+     *
+     * const msg = new OutgoingMessage();
+     * msg.end();
+     * ```
+     * @example
+     * ```ts
+     * import { OutgoingMessage } from "node:http";
+     *
+     * const msg = new OutgoingMessage();
+     * msg.end("done\n", "utf8", () => console.log("finished"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     end(callback?: () => void): this;
     /** Write a final chunk and finish the HTTP message. @since 0.0.0-alpha.2 */
     end(chunk: string | Uint8Array, callback?: () => void): this;
     /** Write a final string chunk with encoding and finish the HTTP message. @since 0.0.0-alpha.2 */
     end(chunk: string, encoding: string, callback?: () => void): this;
-    /** Buffer subsequent writes in memory. @since 0.0.0-alpha.2 */
+    /**
+     * Buffer subsequent writes in memory.
+     *
+     * @example
+     * ```ts
+     * import { OutgoingMessage } from "node:http";
+     *
+     * const msg = new OutgoingMessage();
+     * msg.cork();
+     * msg.write("part-1");
+     * msg.write("part-2");
+     * msg.uncork();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     cork(): void;
-    /** Flush buffered writes. @since 0.0.0-alpha.2 */
+    /**
+     * Flush buffered writes.
+     *
+     * @example
+     * ```ts
+     * import { OutgoingMessage } from "node:http";
+     *
+     * const msg = new OutgoingMessage();
+     * msg.cork();
+     * msg.write("buffered");
+     * msg.uncork();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     uncork(): void;
-    /** Destroy the outgoing message stream. @since 0.0.0-alpha.2 */
+    /**
+     * Destroy the outgoing message stream.
+     *
+     * @example
+     * ```ts
+     * import { OutgoingMessage } from "node:http";
+     *
+     * const msg = new OutgoingMessage();
+     * msg.destroy();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     destroy(error?: Error): this;
-    /** Register an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register an event listener.
+     *
+     * @example
+     * ```ts
+     * import { OutgoingMessage } from "node:http";
+     *
+     * const msg = new OutgoingMessage();
+     * msg.on("finish", () => console.log("sent"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     on(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Register a one-time event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register a one-time event listener.
+     *
+     * @example
+     * ```ts
+     * import { OutgoingMessage } from "node:http";
+     *
+     * const msg = new OutgoingMessage();
+     * msg.once("close", () => console.log("closed"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     once(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Remove an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Remove an event listener.
+     *
+     * @example
+     * ```ts
+     * import { OutgoingMessage } from "node:http";
+     *
+     * const msg = new OutgoingMessage();
+     * const onDrain = () => {};
+     * msg.on("drain", onDrain).off("drain", onDrain);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     off(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Synchronously emit an event. @since 0.0.0-alpha.2 */
+    /**
+     * Synchronously emit an event.
+     *
+     * @example
+     * ```ts
+     * import { OutgoingMessage } from "node:http";
+     *
+     * const msg = new OutgoingMessage();
+     * msg.on("drain", () => console.log("drained"));
+     * msg.emit("drain");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     emit(eventName: string | symbol, ...args: any[]): boolean;
   }
 
@@ -375,11 +839,42 @@ declare module "node:http" {
      * Construct a `ServerResponse` bound to `req`.
      *
      * @param req Associated `IncomingMessage`.
+     * @example
+     * ```ts
+     * import { IncomingMessage, ServerResponse } from "node:http";
+     * import { Socket } from "node:net";
+     *
+     * const req = new IncomingMessage(new Socket());
+     * const res = new ServerResponse(req);
+     * console.log(res.statusCode); // 200
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(req: IncomingMessage);
 
-    /** Write status code, optional reason message, and response headers. @since 0.0.0-alpha.2 */
+    /**
+     * Write status code, optional reason message, and response headers.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   res.writeHead(201, "Created", { "content-type": "application/json" });
+     *   res.end('{"created":true}');
+     * });
+     * ```
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   res.writeHead(200, { "content-type": "text/plain" });
+     *   res.end("ok");
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeHead(
       statusCode: number,
       statusMessage?: string,
@@ -390,55 +885,370 @@ declare module "node:http" {
       statusCode: number,
       headers?: OutgoingHttpHeaders | ReadonlyArray<string>,
     ): this;
-    /** Send an HTTP `100 Continue` interim response. @since 0.0.0-alpha.2 */
+    /**
+     * Send an HTTP `100 Continue` interim response.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * const server = createServer();
+     * server.on("checkContinue", (_req, res) => {
+     *   res.writeContinue(() => res.end("accepted"));
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeContinue(callback?: () => void): void;
-    /** Send an HTTP `103 Early Hints` interim response. @since 0.0.0-alpha.2 */
+    /**
+     * Send an HTTP `103 Early Hints` interim response.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   res.writeEarlyHints({ link: "</style.css>; rel=preload; as=style" });
+     *   res.end("<html></html>");
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeEarlyHints(hints: Record<string, string | string[]>, callback?: () => void): void;
-    /** Send an HTTP `102 Processing` interim response. @since 0.0.0-alpha.2 */
+    /**
+     * Send an HTTP `102 Processing` interim response.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   res.writeProcessing();
+     *   res.end("done");
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeProcessing(): void;
-    /** Append `value` to an existing response header `name`. @since 0.0.0-alpha.2 */
+    /**
+     * Append `value` to an existing response header `name`.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   res.appendHeader("vary", "Origin");
+     *   res.appendHeader("vary", "Accept-Encoding");
+     *   res.end("ok");
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     appendHeader(name: string, value: OutgoingHttpHeader): this;
-    /** Flush queued response headers immediately. @since 0.0.0-alpha.2 */
+    /**
+     * Flush queued response headers immediately.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   res.setHeader("content-type", "text/event-stream");
+     *   res.flushHeaders();
+     *   res.end("data: hi\n\n");
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     flushHeaders(): void;
-    /** Retrieve response header `name`. @since 0.0.0-alpha.2 */
+    /**
+     * Retrieve response header `name`.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   res.setHeader("x-id", "42");
+     *   console.log(res.getHeader("x-id"));
+     *   res.end();
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getHeader(name: string): OutgoingHttpHeader | undefined;
-    /** Return lowercased names of all queued response headers. @since 0.0.0-alpha.2 */
+    /**
+     * Return lowercased names of all queued response headers.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   res.setHeader("Content-Type", "text/plain");
+     *   console.log(res.getHeaderNames());
+     *   res.end();
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getHeaderNames(): string[];
-    /** Return a shallow copy of all queued response headers. @since 0.0.0-alpha.2 */
+    /**
+     * Return a shallow copy of all queued response headers.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   res.setHeader("x-ok", "1");
+     *   console.log(res.getHeaders());
+     *   res.end();
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getHeaders(): OutgoingHttpHeaders;
-    /** Return `true` if response header `name` has been set. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if response header `name` has been set.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   if (!res.hasHeader("content-type")) res.setHeader("content-type", "text/plain");
+     *   res.end("ok");
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     hasHeader(name: string): boolean;
-    /** Delete response header `name`. @since 0.0.0-alpha.2 */
+    /**
+     * Delete response header `name`.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   res.setHeader("x-debug", "1");
+     *   res.removeHeader("x-debug");
+     *   res.end("ok");
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     removeHeader(name: string): void;
-    /** Set or overwrite response header `name`. @since 0.0.0-alpha.2 */
+    /**
+     * Set or overwrite response header `name`.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   res.setHeader("content-type", "application/json");
+     *   res.end('{"ok":true}');
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setHeader(name: string, value: OutgoingHttpHeader): this;
-    /** Add trailing response headers. @since 0.0.0-alpha.2 */
+    /**
+     * Add trailing response headers.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   res.writeHead(200, { Trailer: "X-Checksum" });
+     *   res.write("payload");
+     *   res.addTrailers({ "X-Checksum": "deadbeef" });
+     *   res.end();
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     addTrailers(headers: OutgoingHttpHeaders | ReadonlyArray<readonly [string, string]>): void;
-    /** Set socket inactivity timeout in milliseconds. @since 0.0.0-alpha.2 */
+    /**
+     * Set socket inactivity timeout in milliseconds.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   res.setTimeout(5000, () => res.destroy());
+     *   res.end("ok");
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setTimeout(msecs: number, callback?: () => void): this;
-    /** Write a response body chunk. @since 0.0.0-alpha.2 */
+    /**
+     * Write a response body chunk.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   res.write("line 1\n");
+     *   res.end("line 2\n");
+     * });
+     * ```
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   res.write("chunk", "utf8", () => res.end());
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     write(chunk: string | Uint8Array, callback?: (error?: Error | null) => void): boolean;
     /** Write a response string chunk with explicit encoding. @since 0.0.0-alpha.2 */
     write(chunk: string, encoding: string, callback?: (error?: Error | null) => void): boolean;
-    /** Finish sending the HTTP response. @since 0.0.0-alpha.2 */
+    /**
+     * Finish sending the HTTP response.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   res.statusCode = 204;
+     *   res.end();
+     * });
+     * ```
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   res.end("hello\n", "utf8", () => console.log("response sent"));
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     end(callback?: () => void): this;
     /** Write a final chunk and finish the HTTP response. @since 0.0.0-alpha.2 */
     end(chunk: string | Uint8Array, callback?: () => void): this;
     /** Write a final string chunk with encoding and finish the HTTP response. @since 0.0.0-alpha.2 */
     end(chunk: string, encoding: string, callback?: () => void): this;
-    /** Buffer subsequent response writes. @since 0.0.0-alpha.2 */
+    /**
+     * Buffer subsequent response writes.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   res.cork();
+     *   res.write("a");
+     *   res.write("b");
+     *   res.uncork();
+     *   res.end();
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     cork(): void;
-    /** Flush buffered response writes. @since 0.0.0-alpha.2 */
+    /**
+     * Flush buffered response writes.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   res.cork();
+     *   res.write("hello");
+     *   res.uncork();
+     *   res.end();
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     uncork(): void;
-    /** Destroy the response stream. @since 0.0.0-alpha.2 */
+    /**
+     * Destroy the response stream.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   res.destroy();
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     destroy(error?: Error): this;
-    /** Register an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register an event listener.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   res.on("finish", () => console.log("flushed"));
+     *   res.end("ok");
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     on(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Register a one-time event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register a one-time event listener.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   res.once("close", () => console.log("connection closed"));
+     *   res.end("ok");
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     once(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Remove an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Remove an event listener.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * createServer((_req, res) => {
+     *   const onFinish = () => {};
+     *   res.on("finish", onFinish).off("finish", onFinish);
+     *   res.end("ok");
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     off(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Synchronously emit an event. @since 0.0.0-alpha.2 */
+    /**
+     * Synchronously emit an event.
+     *
+     * @example
+     * ```ts
+     * import { IncomingMessage, ServerResponse } from "node:http";
+     * import { Socket } from "node:net";
+     *
+     * const res = new ServerResponse(new IncomingMessage(new Socket()));
+     * res.on("drain", () => console.log("drained"));
+     * res.emit("drain");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     emit(eventName: string | symbol, ...args: any[]): boolean;
   }
 
@@ -478,6 +1288,15 @@ declare module "node:http" {
      *
      * @param options Request URL or options object.
      * @param cb Optional `"response"` event listener.
+     * @example
+     * ```ts
+     * import { ClientRequest } from "node:http";
+     *
+     * const req = new ClientRequest("http://127.0.0.1:8080/ping", (res) => {
+     *   console.log(res.statusCode);
+     * });
+     * req.end();
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(
@@ -485,49 +1304,291 @@ declare module "node:http" {
       cb?: (res: IncomingMessage) => void,
     );
 
-    /** Abort the in-flight request. @since 0.0.0-alpha.2 */
+    /**
+     * Abort the in-flight request.
+     *
+     * @example
+     * ```ts
+     * import { get } from "node:http";
+     *
+     * const req = get("http://127.0.0.1:8080/slow");
+     * req.abort();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     abort(): void;
-    /** Flush queued request headers immediately. @since 0.0.0-alpha.2 */
+    /**
+     * Flush queued request headers immediately.
+     *
+     * @example
+     * ```ts
+     * import { request } from "node:http";
+     *
+     * const req = request({ host: "127.0.0.1", port: 8080, method: "POST" });
+     * req.flushHeaders();
+     * req.end("body");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     flushHeaders(): void;
-    /** Retrieve request header `name`. @since 0.0.0-alpha.2 */
+    /**
+     * Retrieve request header `name`.
+     *
+     * @example
+     * ```ts
+     * import { request } from "node:http";
+     *
+     * const req = request("http://127.0.0.1:8080/");
+     * req.setHeader("x-trace", "abc");
+     * console.log(req.getHeader("x-trace"));
+     * req.end();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getHeader(name: string): OutgoingHttpHeader | undefined;
-    /** Return lowercased names of all queued request headers. @since 0.0.0-alpha.2 */
+    /**
+     * Return lowercased names of all queued request headers.
+     *
+     * @example
+     * ```ts
+     * import { request } from "node:http";
+     *
+     * const req = request("http://127.0.0.1:8080/", { headers: { Authorization: "Bearer x" } });
+     * console.log(req.getHeaderNames());
+     * req.end();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getHeaderNames(): string[];
-    /** Return a shallow copy of all queued request headers. @since 0.0.0-alpha.2 */
+    /**
+     * Return a shallow copy of all queued request headers.
+     *
+     * @example
+     * ```ts
+     * import { request } from "node:http";
+     *
+     * const req = request("http://127.0.0.1:8080/");
+     * req.setHeader("x-client", "vael");
+     * console.log(req.getHeaders());
+     * req.end();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getHeaders(): OutgoingHttpHeaders;
-    /** Return header names in their original casing. @since 0.0.0-alpha.2 */
+    /**
+     * Return header names in their original casing.
+     *
+     * @example
+     * ```ts
+     * import { request } from "node:http";
+     *
+     * const req = request("http://127.0.0.1:8080/");
+     * req.setHeader("X-Custom-Id", "123");
+     * console.log(req.getRawHeaderNames());
+     * req.end();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getRawHeaderNames(): string[];
-    /** Return `true` if request header `name` is set. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if request header `name` is set.
+     *
+     * @example
+     * ```ts
+     * import { request } from "node:http";
+     *
+     * const req = request("http://127.0.0.1:8080/");
+     * req.setHeader("accept", "application/json");
+     * console.log(req.hasHeader("accept")); // true
+     * req.end();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     hasHeader(name: string): boolean;
-    /** Delete request header `name`. @since 0.0.0-alpha.2 */
+    /**
+     * Delete request header `name`.
+     *
+     * @example
+     * ```ts
+     * import { request } from "node:http";
+     *
+     * const req = request("http://127.0.0.1:8080/");
+     * req.setHeader("x-temp", "1");
+     * req.removeHeader("x-temp");
+     * req.end();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     removeHeader(name: string): void;
-    /** Set or overwrite request header `name`. @since 0.0.0-alpha.2 */
+    /**
+     * Set or overwrite request header `name`.
+     *
+     * @example
+     * ```ts
+     * import { request } from "node:http";
+     *
+     * const req = request({ host: "127.0.0.1", port: 8080, method: "POST" });
+     * req.setHeader("content-type", "application/json");
+     * req.end('{"hello":"world"}');
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setHeader(name: string, value: OutgoingHttpHeader): this;
-    /** Configure `TCP_NODELAY` on the underlying socket. @since 0.0.0-alpha.2 */
+    /**
+     * Configure `TCP_NODELAY` on the underlying socket.
+     *
+     * @example
+     * ```ts
+     * import { request } from "node:http";
+     *
+     * const req = request("http://127.0.0.1:8080/");
+     * req.setNoDelay(true);
+     * req.end();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setNoDelay(noDelay?: boolean): void;
-    /** Configure TCP keep-alive on the underlying socket. @since 0.0.0-alpha.2 */
+    /**
+     * Configure TCP keep-alive on the underlying socket.
+     *
+     * @example
+     * ```ts
+     * import { request } from "node:http";
+     *
+     * const req = request("http://127.0.0.1:8080/");
+     * req.setSocketKeepAlive(true, 10_000);
+     * req.end();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setSocketKeepAlive(enable?: boolean, initialDelay?: number): void;
-    /** Set inactivity timeout in milliseconds. @since 0.0.0-alpha.2 */
+    /**
+     * Set inactivity timeout in milliseconds.
+     *
+     * @example
+     * ```ts
+     * import { request } from "node:http";
+     *
+     * const req = request("http://127.0.0.1:8080/");
+     * req.setTimeout(3000, () => req.destroy(new Error("timeout")));
+     * req.end();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setTimeout(timeout: number, callback?: () => void): this;
-    /** Write a request body chunk. @since 0.0.0-alpha.2 */
+    /**
+     * Write a request body chunk.
+     *
+     * @example
+     * ```ts
+     * import { request } from "node:http";
+     *
+     * const req = request({ host: "127.0.0.1", port: 8080, method: "POST" });
+     * req.write("part=1&");
+     * req.end("part=2");
+     * ```
+     * @example
+     * ```ts
+     * import { request } from "node:http";
+     *
+     * const req = request({ host: "127.0.0.1", port: 8080, method: "POST" });
+     * req.write("payload", "utf8", () => req.end());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     write(chunk: string | Uint8Array, callback?: (error?: Error | null) => void): boolean;
     /** Write a request string chunk with explicit encoding. @since 0.0.0-alpha.2 */
     write(chunk: string, encoding: string, callback?: (error?: Error | null) => void): boolean;
-    /** Finish sending the HTTP request. @since 0.0.0-alpha.2 */
+    /**
+     * Finish sending the HTTP request.
+     *
+     * @example
+     * ```ts
+     * import { request } from "node:http";
+     *
+     * const req = request("http://127.0.0.1:8080/");
+     * req.end();
+     * ```
+     * @example
+     * ```ts
+     * import { request } from "node:http";
+     *
+     * const req = request({ host: "127.0.0.1", port: 8080, method: "POST" });
+     * req.end('{"ok":true}', "utf8", () => console.log("request sent"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     end(callback?: () => void): this;
     /** Write a final chunk and finish sending the HTTP request. @since 0.0.0-alpha.2 */
     end(chunk: string | Uint8Array, callback?: () => void): this;
     /** Write a final string chunk with encoding and finish the HTTP request. @since 0.0.0-alpha.2 */
     end(chunk: string, encoding: string, callback?: () => void): this;
-    /** Destroy the request stream. @since 0.0.0-alpha.2 */
+    /**
+     * Destroy the request stream.
+     *
+     * @example
+     * ```ts
+     * import { get } from "node:http";
+     *
+     * const req = get("http://127.0.0.1:8080/");
+     * req.destroy();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     destroy(error?: Error): this;
-    /** Register an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register an event listener.
+     *
+     * @example
+     * ```ts
+     * import { get } from "node:http";
+     *
+     * const req = get("http://127.0.0.1:8080/");
+     * req.on("response", (res) => console.log(res.statusCode));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     on(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Register a one-time event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register a one-time event listener.
+     *
+     * @example
+     * ```ts
+     * import { get } from "node:http";
+     *
+     * const req = get("http://127.0.0.1:8080/");
+     * req.once("error", (err) => console.error(err));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     once(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Remove an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Remove an event listener.
+     *
+     * @example
+     * ```ts
+     * import { get } from "node:http";
+     *
+     * const req = get("http://127.0.0.1:8080/");
+     * const onError = (err: Error) => console.error(err);
+     * req.on("error", onError).off("error", onError);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     off(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Synchronously emit an event. @since 0.0.0-alpha.2 */
+    /**
+     * Synchronously emit an event.
+     *
+     * @example
+     * ```ts
+     * import { ClientRequest } from "node:http";
+     *
+     * const req = new ClientRequest("http://127.0.0.1:8080/");
+     * req.on("abort", () => console.log("aborted"));
+     * req.emit("abort");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     emit(eventName: string | symbol, ...args: any[]): boolean;
   }
 
@@ -556,6 +1617,20 @@ declare module "node:http" {
      * Construct an HTTP `Server` with an optional `"request"` listener.
      *
      * @param requestListener Callback invoked for each HTTP request.
+     * @example
+     * ```ts
+     * import { Server } from "node:http";
+     *
+     * const server = new Server((_req, res) => res.end("ok"));
+     * server.listen(0, "127.0.0.1");
+     * ```
+     * @example
+     * ```ts
+     * import { Server } from "node:http";
+     *
+     * const server = new Server({ keepAliveTimeout: 10_000 }, (_req, res) => res.end("ok"));
+     * server.listen(0, "127.0.0.1");
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(requestListener?: RequestListener);
@@ -568,7 +1643,25 @@ declare module "node:http" {
      */
     constructor(options: ServerOptions, requestListener?: RequestListener);
 
-    /** Start listening for HTTP connections on `port`. @since 0.0.0-alpha.2 */
+    /**
+     * Start listening for HTTP connections on `port`.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * const server = createServer((_req, res) => res.end("ok"));
+     * server.listen(8080, "127.0.0.1", () => console.log("listening"));
+     * ```
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * const server = createServer((_req, res) => res.end("ok"));
+     * server.listen({ port: 0, host: "127.0.0.1" }, () => console.log(server.address()));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     listen(port?: number, hostname?: string, listeningListener?: () => void): this;
     /** Start listening on `port` with optional listener. @since 0.0.0-alpha.2 */
     listen(port?: number, listeningListener?: () => void): this;
@@ -577,29 +1670,167 @@ declare module "node:http" {
       options: { port?: number; host?: string; backlog?: number; path?: string },
       listeningListener?: () => void,
     ): this;
-    /** Stop accepting new connections and close once active requests finish. @since 0.0.0-alpha.2 */
+    /**
+     * Stop accepting new connections and close once active requests finish.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * const server = createServer().listen(0);
+     * server.close(() => console.log("stopped"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     close(callback?: (err?: Error) => void): this;
-    /** Immediately close all connected sockets. @since 0.0.0-alpha.2 */
+    /**
+     * Immediately close all connected sockets.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * const server = createServer().listen(0);
+     * server.closeAllConnections();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     closeAllConnections(): void;
-    /** Close all idle keep-alive sockets not currently handling a request. @since 0.0.0-alpha.2 */
+    /**
+     * Close all idle keep-alive sockets not currently handling a request.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * const server = createServer().listen(0);
+     * server.closeIdleConnections();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     closeIdleConnections(): void;
-    /** Set default socket inactivity timeout and optional `"timeout"` listener. @since 0.0.0-alpha.2 */
+    /**
+     * Set default socket inactivity timeout and optional `"timeout"` listener.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * const server = createServer();
+     * server.setTimeout(30_000, (socket) => console.log("socket timed out", socket));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setTimeout(msecs?: number, callback?: () => void): this;
-    /** Return bound local address metadata or `null`. @since 0.0.0-alpha.2 */
+    /**
+     * Return bound local address metadata or `null`.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * const server = createServer().listen(0, "127.0.0.1", () => {
+     *   console.log(server.address());
+     *   server.close();
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     address(): { address: string; family: string; port: number } | string | null;
-    /** Keep the event loop active while listening. @since 0.0.0-alpha.2 */
+    /**
+     * Keep the event loop active while listening.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * const server = createServer().listen(0);
+     * server.unref().ref();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     ref(): this;
-    /** Allow the event loop to exit if the server is the only active handle. @since 0.0.0-alpha.2 */
+    /**
+     * Allow the event loop to exit if the server is the only active handle.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * const server = createServer().listen(0);
+     * server.unref();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     unref(): this;
-    /** Register an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register an event listener.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * const server = createServer();
+     * server.on("request", (_req, res) => res.end("hello"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     on(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Register a one-time event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register a one-time event listener.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * const server = createServer().listen(0);
+     * server.once("listening", () => console.log("listening"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     once(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Remove an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Remove an event listener.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * const server = createServer();
+     * const onError = (err: Error) => console.error(err);
+     * server.on("error", onError).off("error", onError);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     off(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Synchronously emit an event. @since 0.0.0-alpha.2 */
+    /**
+     * Synchronously emit an event.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * const server = createServer();
+     * server.on("close", () => console.log("closed"));
+     * server.emit("close");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     emit(eventName: string | symbol, ...args: any[]): boolean;
-    /** Close the server asynchronously when disposed via `await using`. @since 0.0.0-alpha.2 */
+    /**
+     * Close the server asynchronously when disposed via `await using`.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * {
+     *   await using server = createServer((_req, res) => res.end("ok")).listen(0, "127.0.0.1");
+     *   console.log(server.address());
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     [Symbol.asyncDispose](): Promise<void>;
   }
 
@@ -637,6 +1868,25 @@ declare module "node:http" {
    *
    * @param requestListener Optional `"request"` event listener.
    * @returns New HTTP `Server`.
+   * @example
+   * ```ts
+   * import { createServer } from "node:http";
+   *
+   * const server = createServer((req, res) => {
+   *   res.writeHead(200, { "content-type": "text/plain" });
+   *   res.end(`Hello from ${req.url}\n`);
+   * });
+   * server.listen(0, "127.0.0.1");
+   * ```
+   * @example
+   * ```ts
+   * import { createServer } from "node:http";
+   *
+   * const server = createServer({ keepAliveTimeout: 5000 }, (_req, res) => {
+   *   res.end("ok");
+   * });
+   * server.listen(0, "127.0.0.1");
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function createServer(requestListener?: RequestListener): Server;
@@ -659,6 +1909,25 @@ declare module "node:http" {
    * @param options Request options or URL string.
    * @param callback Optional `"response"` listener.
    * @returns Outgoing `ClientRequest`.
+   * @example
+   * ```ts
+   * import { request } from "node:http";
+   *
+   * const req = request({ hostname: "127.0.0.1", port: 8080, path: "/items", method: "POST" }, (res) => {
+   *   console.log(res.statusCode);
+   *   res.resume();
+   * });
+   * req.end('{"name":"vael"}');
+   * ```
+   * @example
+   * ```ts
+   * import { request } from "node:http";
+   *
+   * const req = request("http://127.0.0.1:8080/items", { method: "DELETE" }, (res) => {
+   *   console.log(res.statusCode);
+   * });
+   * req.end();
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function request(
@@ -687,6 +1956,24 @@ declare module "node:http" {
    * @param options Request options or URL string.
    * @param callback Optional `"response"` listener.
    * @returns Outgoing `ClientRequest`.
+   * @example
+   * ```ts
+   * import { get } from "node:http";
+   *
+   * get("http://127.0.0.1:8080/health", (res) => {
+   *   console.log(res.statusCode);
+   *   res.resume();
+   * });
+   * ```
+   * @example
+   * ```ts
+   * import { get } from "node:http";
+   *
+   * get("http://127.0.0.1:8080/data", { headers: { accept: "application/json" } }, (res) => {
+   *   res.setEncoding("utf8");
+   *   res.on("data", (chunk) => console.log(chunk));
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function get(
@@ -713,6 +2000,12 @@ declare module "node:http" {
    *
    * @param name Header name to validate.
    * @throws {TypeError} with `code = "ERR_INVALID_HTTP_TOKEN"` when invalid.
+   * @example
+   * ```ts
+   * import { validateHeaderName } from "node:http";
+   *
+   * validateHeaderName("x-request-id"); // OK
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function validateHeaderName(name: string): void;
@@ -723,6 +2016,12 @@ declare module "node:http" {
    * @param name Header name (used in error diagnostics).
    * @param value Header value to validate.
    * @throws {TypeError} with `code = "ERR_INVALID_CHAR"` or `"ERR_HTTP_INVALID_HEADER_VALUE"` when invalid.
+   * @example
+   * ```ts
+   * import { validateHeaderValue } from "node:http";
+   *
+   * validateHeaderValue("content-type", "application/json"); // OK
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function validateHeaderValue(name: string, value: unknown): void;

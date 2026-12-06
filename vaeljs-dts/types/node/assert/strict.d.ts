@@ -57,6 +57,17 @@ declare module "node:assert/strict" {
      * Construct an `AssertionError`.
      *
      * @param options Optional failure metadata.
+     * @example
+     * ```ts
+     * import { AssertionError } from "node:assert/strict";
+     *
+     * const err = new AssertionError({
+     *   actual: "1",
+     *   expected: 1,
+     *   operator: "strictEqual",
+     * });
+     * console.log(err.code, err.name); // "ERR_ASSERTION", "AssertionError"
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(options?: AssertionErrorOptions);
@@ -85,6 +96,14 @@ declare module "node:assert/strict" {
      * @param value Value tested for truthiness.
      * @param message Optional failure message or `Error` instance to throw.
      * @throws {AssertionError} when `value` is falsy.
+     * @example
+     * ```ts
+     * import assert from "node:assert/strict";
+     *
+     * const token: string | undefined = "abc";
+     * assert(token, "Missing token");
+     * console.log(token.length);
+     * ```
      * @since 0.0.0-alpha.2
      */
     (value: unknown, message?: string | Error): asserts value;
@@ -134,6 +153,12 @@ declare module "node:assert/strict" {
    * @param value Value tested for truthiness.
    * @param message Optional failure message or `Error` instance.
    * @throws {AssertionError} when `value` is falsy.
+   * @example
+   * ```ts
+   * import { ok } from "node:assert/strict";
+   *
+   * ok(2 * 3 === 6);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function ok(value: unknown, message?: string | Error): asserts value;
@@ -145,6 +170,12 @@ declare module "node:assert/strict" {
    * @param expected Expected value.
    * @param message Optional failure message or `Error` instance.
    * @throws {AssertionError} when `!Object.is(actual, expected)`.
+   * @example
+   * ```ts
+   * import { equal } from "node:assert/strict";
+   *
+   * equal(42, 42);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function equal<T>(
@@ -160,6 +191,12 @@ declare module "node:assert/strict" {
    * @param expected Value that `actual` must not match under `Object.is`.
    * @param message Optional failure message or `Error` instance.
    * @throws {AssertionError} when `Object.is(actual, expected)`.
+   * @example
+   * ```ts
+   * import { notEqual } from "node:assert/strict";
+   *
+   * notEqual("42", 42);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function notEqual(actual: unknown, expected: unknown, message?: string | Error): void;
@@ -171,6 +208,12 @@ declare module "node:assert/strict" {
    * @param expected Expected value.
    * @param message Optional failure message or `Error` instance.
    * @throws {AssertionError} when `!Object.is(actual, expected)`.
+   * @example
+   * ```ts
+   * import { strictEqual } from "node:assert/strict";
+   *
+   * strictEqual("vael", "vael");
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function strictEqual<T>(
@@ -186,6 +229,12 @@ declare module "node:assert/strict" {
    * @param expected Value that `actual` must not match under `Object.is`.
    * @param message Optional failure message or `Error` instance.
    * @throws {AssertionError} when `Object.is(actual, expected)`.
+   * @example
+   * ```ts
+   * import { notStrictEqual } from "node:assert/strict";
+   *
+   * notStrictEqual(1, 2);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function notStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
@@ -197,6 +246,12 @@ declare module "node:assert/strict" {
    * @param expected Expected value.
    * @param message Optional failure message or `Error` instance.
    * @throws {AssertionError} when values are not deeply strictly equal.
+   * @example
+   * ```ts
+   * import { deepEqual } from "node:assert/strict";
+   *
+   * deepEqual({ a: [1, 2] }, { a: [1, 2] });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function deepEqual<T>(
@@ -212,6 +267,12 @@ declare module "node:assert/strict" {
    * @param expected Value that `actual` must not deeply strictly equal.
    * @param message Optional failure message or `Error` instance.
    * @throws {AssertionError} when values are deeply strictly equal.
+   * @example
+   * ```ts
+   * import { notDeepEqual } from "node:assert/strict";
+   *
+   * notDeepEqual({ a: 1 }, { a: "1" });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function notDeepEqual(actual: unknown, expected: unknown, message?: string | Error): void;
@@ -223,6 +284,12 @@ declare module "node:assert/strict" {
    * @param expected Expected value.
    * @param message Optional failure message or `Error` instance.
    * @throws {AssertionError} when values are not deeply strictly equal.
+   * @example
+   * ```ts
+   * import { deepStrictEqual } from "node:assert/strict";
+   *
+   * deepStrictEqual({ ok: true }, { ok: true });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function deepStrictEqual<T>(
@@ -238,6 +305,12 @@ declare module "node:assert/strict" {
    * @param expected Value that `actual` must not deeply strictly equal.
    * @param message Optional failure message or `Error` instance.
    * @throws {AssertionError} when values are deeply strictly equal.
+   * @example
+   * ```ts
+   * import { notDeepStrictEqual } from "node:assert/strict";
+   *
+   * notDeepStrictEqual([1, 2], [1, 3]);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function notDeepStrictEqual(
@@ -253,6 +326,22 @@ declare module "node:assert/strict" {
    * @param error Optional `RegExp`, constructor, predicate function, or property pattern.
    * @param message Optional failure message or `Error` instance.
    * @throws {AssertionError} when `fn` does not throw or the error does not match.
+   * @example
+   * ```ts
+   * import { throws } from "node:assert/strict";
+   *
+   * throws(() => {
+   *   throw new TypeError("invalid");
+   * }, TypeError);
+   * ```
+   * @example
+   * ```ts
+   * import { throws } from "node:assert/strict";
+   *
+   * throws(() => {
+   *   throw new Error("boom");
+   * }, "Expected throw");
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function throws(fn: () => unknown, error?: AssertPredicate, message?: string | Error): void;
@@ -273,6 +362,18 @@ declare module "node:assert/strict" {
    * @param error Optional error class or `RegExp` that must not be thrown.
    * @param message Optional failure message or `Error` instance.
    * @throws {AssertionError} when `fn` throws a matching error.
+   * @example
+   * ```ts
+   * import { doesNotThrow } from "node:assert/strict";
+   *
+   * doesNotThrow(() => JSON.parse('{"ok":true}'), SyntaxError);
+   * ```
+   * @example
+   * ```ts
+   * import { doesNotThrow } from "node:assert/strict";
+   *
+   * doesNotThrow(() => 1 + 1, "Unexpected throw");
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function doesNotThrow(
@@ -297,6 +398,20 @@ declare module "node:assert/strict" {
    * @param error Optional `RegExp`, constructor, predicate function, or property pattern.
    * @param message Optional failure message or `Error` instance.
    * @returns Promise that resolves when rejection matches or rejects with `AssertionError`.
+   * @example
+   * ```ts
+   * import { rejects } from "node:assert/strict";
+   *
+   * await rejects(async () => {
+   *   throw new RangeError("bad range");
+   * }, RangeError);
+   * ```
+   * @example
+   * ```ts
+   * import { rejects } from "node:assert/strict";
+   *
+   * await rejects(Promise.reject(new Error("fail")), "Expected rejection");
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function rejects(
@@ -324,6 +439,18 @@ declare module "node:assert/strict" {
    * @param error Optional error class or `RegExp` that must not be rejected with.
    * @param message Optional failure message or `Error` instance.
    * @returns Promise that resolves when `fn` fulfills or rejects with `AssertionError`.
+   * @example
+   * ```ts
+   * import { doesNotReject } from "node:assert/strict";
+   *
+   * await doesNotReject(async () => "ok", TypeError);
+   * ```
+   * @example
+   * ```ts
+   * import { doesNotReject } from "node:assert/strict";
+   *
+   * await doesNotReject(Promise.resolve(42), "Unexpected rejection");
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function doesNotReject(
@@ -351,6 +478,12 @@ declare module "node:assert/strict" {
    * @param regexp Regular expression expected to match.
    * @param message Optional failure message or `Error` instance.
    * @throws {AssertionError} when `string` is not a string or does not match `regexp`.
+   * @example
+   * ```ts
+   * import { match } from "node:assert/strict";
+   *
+   * match("vaeljs", /^vael/);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function match(string: string, regexp: RegExp, message?: string | Error): void;
@@ -362,6 +495,12 @@ declare module "node:assert/strict" {
    * @param regexp Regular expression expected not to match.
    * @param message Optional failure message or `Error` instance.
    * @throws {AssertionError} when `string` matches `regexp`.
+   * @example
+   * ```ts
+   * import { doesNotMatch } from "node:assert/strict";
+   *
+   * doesNotMatch("vaeljs", /\d+/);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function doesNotMatch(string: string, regexp: RegExp, message?: string | Error): void;
@@ -370,6 +509,13 @@ declare module "node:assert/strict" {
    * Throw `value` if `value` is not `undefined` and not `null`.
    *
    * @param value Error value to check.
+   * @example
+   * ```ts
+   * import { ifError } from "node:assert/strict";
+   *
+   * ifError(null);
+   * ifError(undefined);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function ifError(value: unknown): asserts value is null | undefined;
@@ -380,6 +526,16 @@ declare module "node:assert/strict" {
    * @param message Optional error message or `Error` instance.
    * @returns Never returns normally.
    * @throws {AssertionError} always (or the passed `Error`).
+   * @example
+   * ```ts
+   * import { fail } from "node:assert/strict";
+   *
+   * try {
+   *   fail("unreachable branch");
+   * } catch (err) {
+   *   console.log((err as Error).name);
+   * }
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function fail(message?: string | Error): never;

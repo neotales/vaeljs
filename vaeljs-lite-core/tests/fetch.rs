@@ -232,7 +232,7 @@ if ("fetch" in globalThis) {
 }
 const ns = await import("vael:fetch");
 const reg = Vael.getBuiltInModule("vael:fetch");
-if (Object.keys(ns).sort().join(",") !== "FetchError,downloadSync,fetchSync") {
+if (Object.keys(ns).sort().join(",") !== "FetchError,download,downloadSync,fetch,fetchSync") {
     throw new Error(`unexpected exports: ${Object.keys(ns).sort().join(",")}`);
 }
 if ("default" in ns) {
@@ -241,7 +241,13 @@ if ("default" in ns) {
 if (!Object.isFrozen(reg)) {
     throw new Error("registry object must be frozen");
 }
-if (ns.FetchError !== reg.FetchError || ns.fetchSync !== reg.fetchSync || ns.downloadSync !== reg.downloadSync) {
+if (
+    ns.FetchError !== reg.FetchError ||
+    ns.fetch !== reg.fetch ||
+    ns.fetchSync !== reg.fetchSync ||
+    ns.download !== reg.download ||
+    ns.downloadSync !== reg.downloadSync
+) {
     throw new Error("namespace/registry export identity mismatch");
 }
 

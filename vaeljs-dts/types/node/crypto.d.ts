@@ -52,6 +52,14 @@ declare module "node:crypto" {
      * @returns `this` for method chaining.
      * @throws {Error} if `digest()` was already called, or with `code = "VAEL_CRYPTO_LIMIT"` if cumulative input exceeds 16 MiB.
      * @throws {TypeError} when `data` has an invalid type or `inputEncoding` is unknown (`ERR_UNKNOWN_ENCODING`).
+     * @example
+     * ```ts
+     * import { createHash } from "node:crypto";
+     *
+     * const h = createHash("sha256");
+     * h.update("part-1").update("part-2");
+     * console.log(h.digest("hex"));
+     * ```
      * @since 0.0.0-alpha.0
      */
     update(data: BinaryLike, inputEncoding?: string): this;
@@ -62,6 +70,20 @@ declare module "node:crypto" {
      *
      * @returns Raw digest bytes as a `Buffer` (`Uint8Array` subclass).
      * @throws {Error} if `digest()` was already called.
+     * @example
+     * ```ts
+     * import { createHash } from "node:crypto";
+     *
+     * const raw = createHash("sha256").update("hello").digest();
+     * console.log(raw.byteLength); // 32
+     * ```
+     * @example
+     * ```ts
+     * import { createHash } from "node:crypto";
+     *
+     * const hex = createHash("sha256").update("hello").digest("hex");
+     * console.log(hex.length); // 64
+     * ```
      * @since 0.0.0-alpha.0
      */
     digest(): Uint8Array;
@@ -96,6 +118,13 @@ declare module "node:crypto" {
      * @returns `this` for method chaining.
      * @throws {Error} if `digest()` was already called, or with `code = "VAEL_CRYPTO_LIMIT"` if cumulative input exceeds 16 MiB.
      * @throws {TypeError} when `data` has an invalid type or `inputEncoding` is unknown (`ERR_UNKNOWN_ENCODING`).
+     * @example
+     * ```ts
+     * import { createHmac } from "node:crypto";
+     *
+     * const mac = createHmac("sha256", "secret").update("header.").update("body");
+     * console.log(mac.digest("hex"));
+     * ```
      * @since 0.0.0-alpha.0
      */
     update(data: BinaryLike, inputEncoding?: string): this;
@@ -106,6 +135,20 @@ declare module "node:crypto" {
      *
      * @returns Raw HMAC tag bytes as a `Buffer` (`Uint8Array` subclass).
      * @throws {Error} if `digest()` was already called.
+     * @example
+     * ```ts
+     * import { createHmac } from "node:crypto";
+     *
+     * const tag = createHmac("sha256", "key").update("msg").digest();
+     * console.log(tag.byteLength); // 32
+     * ```
+     * @example
+     * ```ts
+     * import { createHmac } from "node:crypto";
+     *
+     * const b64 = createHmac("sha256", "key").update("msg").digest("base64url");
+     * console.log(b64);
+     * ```
      * @since 0.0.0-alpha.0
      */
     digest(): Uint8Array;
@@ -139,7 +182,27 @@ declare module "node:crypto" {
    * @since 0.0.0-alpha.2
    */
   export interface Cipher {
-    /** Encrypt `data` as raw bytes. @since 0.0.0-alpha.2 */
+    /**
+     * Encrypt `data` as raw bytes.
+     *
+     * @example
+     * ```ts
+     * import { createCipheriv, randomBytes } from "node:crypto";
+     *
+     * const cipher = createCipheriv("aes-256-gcm", randomBytes(32), randomBytes(12));
+     * const chunk = cipher.update("secret payload", "utf8");
+     * console.log(chunk.byteLength);
+     * ```
+     * @example
+     * ```ts
+     * import { createCipheriv, randomBytes } from "node:crypto";
+     *
+     * const cipher = createCipheriv("aes-256-cbc", randomBytes(32), randomBytes(16));
+     * const hex = cipher.update("hello", "utf8", "hex") + cipher.final("hex");
+     * console.log(hex);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     update(data: BinaryLike, inputEncoding?: string): Uint8Array;
     /** Encrypt `data` and encode ciphertext as a string. @since 0.0.0-alpha.2 */
     update(
@@ -147,15 +210,75 @@ declare module "node:crypto" {
       inputEncoding: string | undefined,
       outputEncoding: DigestEncoding,
     ): string;
-    /** Finalize encryption and return remaining ciphertext bytes. @since 0.0.0-alpha.2 */
+    /**
+     * Finalize encryption and return remaining ciphertext bytes.
+     *
+     * @example
+     * ```ts
+     * import { createCipheriv, randomBytes } from "node:crypto";
+     *
+     * const cipher = createCipheriv("aes-256-gcm", randomBytes(32), randomBytes(12));
+     * const tail = cipher.final();
+     * console.log(tail.byteLength);
+     * ```
+     * @example
+     * ```ts
+     * import { createCipheriv, randomBytes } from "node:crypto";
+     *
+     * const cipher = createCipheriv("aes-256-cbc", randomBytes(32), randomBytes(16));
+     * cipher.update("data", "utf8", "base64");
+     * const tail = cipher.final("base64");
+     * console.log(tail);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     final(): Uint8Array;
     /** Finalize encryption and encode remaining ciphertext as a string. @since 0.0.0-alpha.2 */
     final(outputEncoding: DigestEncoding): string;
-    /** Enable or disable PKCS#7 automatic padding for block ciphers. @since 0.0.0-alpha.2 */
+    /**
+     * Enable or disable PKCS#7 automatic padding for block ciphers.
+     *
+     * @example
+     * ```ts
+     * import { createCipheriv, randomBytes } from "node:crypto";
+     *
+     * const cipher = createCipheriv("aes-256-cbc", randomBytes(32), randomBytes(16));
+     * cipher.setAutoPadding(false);
+     * console.log(cipher.update(new Uint8Array(16)).byteLength); // 16
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setAutoPadding(autoPadding?: boolean): this;
-    /** Supply additional authenticated data (AAD) for AEAD ciphers (GCM). @since 0.0.0-alpha.2 */
+    /**
+     * Supply additional authenticated data (AAD) for AEAD ciphers (GCM).
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     * import { createCipheriv, randomBytes } from "node:crypto";
+     *
+     * const cipher = createCipheriv("aes-256-gcm", randomBytes(32), randomBytes(12));
+     * cipher.setAAD?.(Buffer.from("header-v1"));
+     * cipher.update("body");
+     * cipher.final();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setAAD?(buffer: ArrayBufferView, options?: { plaintextLength?: number }): this;
-    /** Return the AEAD authentication tag after `final()`. @since 0.0.0-alpha.2 */
+    /**
+     * Return the AEAD authentication tag after `final()`.
+     *
+     * @example
+     * ```ts
+     * import { createCipheriv, randomBytes } from "node:crypto";
+     *
+     * const cipher = createCipheriv("aes-256-gcm", randomBytes(32), randomBytes(12));
+     * cipher.update("secret");
+     * cipher.final();
+     * console.log(cipher.getAuthTag?.().byteLength); // 16
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getAuthTag?(): Uint8Array;
   }
 
@@ -165,7 +288,33 @@ declare module "node:crypto" {
    * @since 0.0.0-alpha.2
    */
   export interface Decipher {
-    /** Decrypt `data` as raw bytes. @since 0.0.0-alpha.2 */
+    /**
+     * Decrypt `data` as raw bytes.
+     *
+     * @example
+     * ```ts
+     * import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+     *
+     * const key = randomBytes(32);
+     * const iv = randomBytes(16);
+     * const enc = createCipheriv("aes-256-cbc", key, iv);
+     * const ct = enc.update("secret", "utf8");
+     * const dec = createDecipheriv("aes-256-cbc", key, iv);
+     * console.log(dec.update(ct).byteLength + dec.final().byteLength);
+     * ```
+     * @example
+     * ```ts
+     * import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+     *
+     * const key = randomBytes(32);
+     * const iv = randomBytes(16);
+     * const enc = createCipheriv("aes-256-cbc", key, iv);
+     * const hex = enc.update("hi", "utf8", "hex") + enc.final("hex");
+     * const dec = createDecipheriv("aes-256-cbc", key, iv);
+     * console.log(dec.update(hex, "hex", "utf8") + dec.final("utf8")); // "hi"
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     update(data: BinaryLike, inputEncoding?: string): Uint8Array;
     /** Decrypt `data` and decode plaintext as a string. @since 0.0.0-alpha.2 */
     update(
@@ -173,15 +322,82 @@ declare module "node:crypto" {
       inputEncoding: string | undefined,
       outputEncoding: string,
     ): string;
-    /** Finalize decryption and return remaining plaintext bytes. @since 0.0.0-alpha.2 */
+    /**
+     * Finalize decryption and return remaining plaintext bytes.
+     *
+     * @example
+     * ```ts
+     * import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+     *
+     * const key = randomBytes(32);
+     * const iv = randomBytes(16);
+     * const enc = createCipheriv("aes-256-cbc", key, iv);
+     * const ct = Uint8Array.from([...enc.update("hello"), ...enc.final()]);
+     * const dec = createDecipheriv("aes-256-cbc", key, iv);
+     * console.log(dec.update(ct).byteLength + dec.final().byteLength);
+     * ```
+     * @example
+     * ```ts
+     * import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+     *
+     * const key = randomBytes(32);
+     * const iv = randomBytes(16);
+     * const enc = createCipheriv("aes-256-cbc", key, iv);
+     * const b64 = enc.update("hello", "utf8", "base64") + enc.final("base64");
+     * const dec = createDecipheriv("aes-256-cbc", key, iv);
+     * console.log(dec.update(b64, "base64", "utf8") + dec.final("utf8")); // "hello"
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     final(): Uint8Array;
     /** Finalize decryption and decode remaining plaintext as a string. @since 0.0.0-alpha.2 */
     final(outputEncoding: string): string;
-    /** Enable or disable PKCS#7 automatic padding for block ciphers. @since 0.0.0-alpha.2 */
+    /**
+     * Enable or disable PKCS#7 automatic padding for block ciphers.
+     *
+     * @example
+     * ```ts
+     * import { createDecipheriv, randomBytes } from "node:crypto";
+     *
+     * const dec = createDecipheriv("aes-256-cbc", randomBytes(32), randomBytes(16));
+     * dec.setAutoPadding(false);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setAutoPadding(autoPadding?: boolean): this;
-    /** Supply additional authenticated data (AAD) for AEAD ciphers (GCM). @since 0.0.0-alpha.2 */
+    /**
+     * Supply additional authenticated data (AAD) for AEAD ciphers (GCM).
+     *
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     * import { createDecipheriv, randomBytes } from "node:crypto";
+     *
+     * const dec = createDecipheriv("aes-256-gcm", randomBytes(32), randomBytes(12));
+     * dec.setAAD?.(Buffer.from("header-v1"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setAAD?(buffer: ArrayBufferView, options?: { plaintextLength?: number }): this;
-    /** Set the expected AEAD authentication tag before calling `final()`. @since 0.0.0-alpha.2 */
+    /**
+     * Set the expected AEAD authentication tag before calling `final()`.
+     *
+     * @example
+     * ```ts
+     * import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+     *
+     * const key = randomBytes(32);
+     * const iv = randomBytes(12);
+     * const enc = createCipheriv("aes-256-gcm", key, iv);
+     * const ct = enc.update("msg");
+     * enc.final();
+     * const dec = createDecipheriv("aes-256-gcm", key, iv);
+     * dec.setAuthTag?.(enc.getAuthTag!());
+     * dec.update(ct);
+     * dec.final();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setAuthTag?(buffer: ArrayBufferView): this;
   }
 
@@ -241,40 +457,128 @@ declare module "node:crypto" {
    * @since 0.0.0-alpha.2
    */
   export interface WebSubtleCrypto {
-    /** Compute a cryptographic digest. @since 0.0.0-alpha.2 */
+    /**
+     * Compute a cryptographic digest.
+     *
+     * @example
+     * ```ts
+     * import { webcrypto } from "node:crypto";
+     *
+     * const bytes = new TextEncoder().encode("hello");
+     * const sum = await webcrypto.subtle.digest("SHA-256", bytes);
+     * console.log(sum.byteLength); // 32
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     digest(algorithm: string | { name: string }, data: ArrayBufferView | ArrayBuffer): Promise<ArrayBuffer>;
-    /** Encrypt data using `key` and `algorithm`. @since 0.0.0-alpha.2 */
+    /**
+     * Encrypt data using `key` and `algorithm`.
+     *
+     * @example
+     * ```ts
+     * import { webcrypto, type WebCryptoKey } from "node:crypto";
+     *
+     * const key = (await webcrypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt"])) as WebCryptoKey;
+     * const iv = webcrypto.getRandomValues(new Uint8Array(12));
+     * const ct = await webcrypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode("hi"));
+     * console.log(ct.byteLength);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     encrypt(
       algorithm: string | Record<string, unknown>,
       key: WebCryptoKey,
       data: ArrayBufferView | ArrayBuffer,
     ): Promise<ArrayBuffer>;
-    /** Decrypt data using `key` and `algorithm`. @since 0.0.0-alpha.2 */
+    /**
+     * Decrypt data using `key` and `algorithm`.
+     *
+     * @example
+     * ```ts
+     * import { webcrypto, type WebCryptoKey } from "node:crypto";
+     *
+     * const key = (await webcrypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"])) as WebCryptoKey;
+     * const iv = webcrypto.getRandomValues(new Uint8Array(12));
+     * const ct = await webcrypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode("hi"));
+     * const pt = await webcrypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ct);
+     * console.log(new TextDecoder().decode(pt)); // "hi"
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     decrypt(
       algorithm: string | Record<string, unknown>,
       key: WebCryptoKey,
       data: ArrayBufferView | ArrayBuffer,
     ): Promise<ArrayBuffer>;
-    /** Generate a digital signature. @since 0.0.0-alpha.2 */
+    /**
+     * Generate a digital signature.
+     *
+     * @example
+     * ```ts
+     * import { webcrypto, type WebCryptoKey } from "node:crypto";
+     *
+     * const key = (await webcrypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, false, ["sign"])) as WebCryptoKey;
+     * const sig = await webcrypto.subtle.sign("HMAC", key, new TextEncoder().encode("payload"));
+     * console.log(sig.byteLength); // 32
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     sign(
       algorithm: string | Record<string, unknown>,
       key: WebCryptoKey,
       data: ArrayBufferView | ArrayBuffer,
     ): Promise<ArrayBuffer>;
-    /** Verify a digital signature. @since 0.0.0-alpha.2 */
+    /**
+     * Verify a digital signature.
+     *
+     * @example
+     * ```ts
+     * import { webcrypto, type WebCryptoKey } from "node:crypto";
+     *
+     * const key = (await webcrypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"])) as WebCryptoKey;
+     * const msg = new TextEncoder().encode("payload");
+     * const sig = await webcrypto.subtle.sign("HMAC", key, msg);
+     * console.log(await webcrypto.subtle.verify("HMAC", key, sig, msg)); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     verify(
       algorithm: string | Record<string, unknown>,
       key: WebCryptoKey,
       signature: ArrayBufferView | ArrayBuffer,
       data: ArrayBufferView | ArrayBuffer,
     ): Promise<boolean>;
-    /** Derive raw bits from a base key. @since 0.0.0-alpha.2 */
+    /**
+     * Derive raw bits from a base key.
+     *
+     * @example
+     * ```ts
+     * import { webcrypto } from "node:crypto";
+     *
+     * const base = await webcrypto.subtle.importKey("raw", new TextEncoder().encode("pw"), "PBKDF2", false, ["deriveBits"]);
+     * const bits = await webcrypto.subtle.deriveBits({ name: "PBKDF2", salt: new Uint8Array(16), iterations: 1000, hash: "SHA-256" }, base, 256);
+     * console.log(bits.byteLength); // 32
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     deriveBits(
       algorithm: string | Record<string, unknown>,
       baseKey: WebCryptoKey,
       length: number,
     ): Promise<ArrayBuffer>;
-    /** Derive a `WebCryptoKey` from a base key. @since 0.0.0-alpha.2 */
+    /**
+     * Derive a `WebCryptoKey` from a base key.
+     *
+     * @example
+     * ```ts
+     * import { webcrypto } from "node:crypto";
+     *
+     * const base = await webcrypto.subtle.importKey("raw", new TextEncoder().encode("pw"), "PBKDF2", false, ["deriveKey"]);
+     * const aesKey = await webcrypto.subtle.deriveKey({ name: "PBKDF2", salt: new Uint8Array(16), iterations: 1000, hash: "SHA-256" }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+     * console.log(aesKey.type); // "secret"
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     deriveKey(
       algorithm: string | Record<string, unknown>,
       baseKey: WebCryptoKey,
@@ -282,13 +586,35 @@ declare module "node:crypto" {
       extractable: boolean,
       keyUsages: readonly string[],
     ): Promise<WebCryptoKey>;
-    /** Generate a symmetric key or asymmetric key pair. @since 0.0.0-alpha.2 */
+    /**
+     * Generate a symmetric key or asymmetric key pair.
+     *
+     * @example
+     * ```ts
+     * import { webcrypto, type WebCryptoKey } from "node:crypto";
+     *
+     * const key = (await webcrypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"])) as WebCryptoKey;
+     * console.log(key.extractable); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     generateKey(
       algorithm: string | Record<string, unknown>,
       extractable: boolean,
       keyUsages: readonly string[],
     ): Promise<WebCryptoKey | WebCryptoKeyPair>;
-    /** Import raw, PKCS#8, SPKI, or JWK key material. @since 0.0.0-alpha.2 */
+    /**
+     * Import raw, PKCS#8, SPKI, or JWK key material.
+     *
+     * @example
+     * ```ts
+     * import { randomBytes, webcrypto } from "node:crypto";
+     *
+     * const key = await webcrypto.subtle.importKey("raw", randomBytes(32), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+     * console.log(key.type); // "secret"
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     importKey(
       format: "raw" | "pkcs8" | "spki" | "jwk",
       keyData: ArrayBufferView | ArrayBuffer | Record<string, unknown>,
@@ -296,7 +622,27 @@ declare module "node:crypto" {
       extractable: boolean,
       keyUsages: readonly string[],
     ): Promise<WebCryptoKey>;
-    /** Export key material in raw, PKCS#8, SPKI, or JWK format. @since 0.0.0-alpha.2 */
+    /**
+     * Export key material in raw, PKCS#8, SPKI, or JWK format.
+     *
+     * @example
+     * ```ts
+     * import { webcrypto, type WebCryptoKey } from "node:crypto";
+     *
+     * const key = (await webcrypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt"])) as WebCryptoKey;
+     * const raw = await webcrypto.subtle.exportKey("raw", key);
+     * console.log(raw.byteLength); // 32
+     * ```
+     * @example
+     * ```ts
+     * import { webcrypto, type WebCryptoKey } from "node:crypto";
+     *
+     * const key = (await webcrypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt"])) as WebCryptoKey;
+     * const jwk = await webcrypto.subtle.exportKey("jwk", key);
+     * console.log(jwk.kty);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     exportKey(format: "raw" | "pkcs8" | "spki", key: WebCryptoKey): Promise<ArrayBuffer>;
     /** Export key material in JWK format. @since 0.0.0-alpha.2 */
     exportKey(format: "jwk", key: WebCryptoKey): Promise<Record<string, unknown>>;
@@ -310,9 +656,30 @@ declare module "node:crypto" {
   export interface WebCrypto {
     /** Subtle cryptographic primitives interface. @since 0.0.0-alpha.2 */
     readonly subtle: WebSubtleCrypto;
-    /** Fill `typedArray` with cryptographically strong random values. @since 0.0.0-alpha.2 */
+    /**
+     * Fill `typedArray` with cryptographically strong random values.
+     *
+     * @example
+     * ```ts
+     * import { webcrypto } from "node:crypto";
+     *
+     * const buf = webcrypto.getRandomValues(new Uint8Array(16));
+     * console.log(buf.byteLength); // 16
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getRandomValues<T extends ArrayBufferView>(typedArray: T): T;
-    /** Generate a random RFC 4122/9562 v4 UUID string. @since 0.0.0-alpha.2 */
+    /**
+     * Generate a random RFC 4122/9562 v4 UUID string.
+     *
+     * @example
+     * ```ts
+     * import { webcrypto } from "node:crypto";
+     *
+     * console.log(webcrypto.randomUUID());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     randomUUID(): string;
   }
 
@@ -460,6 +827,14 @@ declare module "node:crypto" {
    * @param iv Initialization vector (or `null` for ECB modes).
    * @param options Optional cipher configuration (`authTagLength`).
    * @returns Symmetric `Cipher` instance.
+   * @example
+   * ```ts
+   * import { createCipheriv, randomBytes } from "node:crypto";
+   *
+   * const cipher = createCipheriv("aes-256-gcm", randomBytes(32), randomBytes(12));
+   * const ct = cipher.update("hello", "utf8", "hex") + cipher.final("hex");
+   * console.log(ct, cipher.getAuthTag?.().byteLength);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function createCipheriv(
@@ -476,6 +851,17 @@ declare module "node:crypto" {
    * @param iv Initialization vector (or `null` for ECB modes).
    * @param options Optional cipher configuration (`authTagLength`).
    * @returns Symmetric `Decipher` instance.
+   * @example
+   * ```ts
+   * import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+   *
+   * const key = randomBytes(32);
+   * const iv = randomBytes(16);
+   * const enc = createCipheriv("aes-256-cbc", key, iv);
+   * const hex = enc.update("secret", "utf8", "hex") + enc.final("hex");
+   * const dec = createDecipheriv("aes-256-cbc", key, iv);
+   * console.log(dec.update(hex, "hex", "utf8") + dec.final("utf8")); // "secret"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function createDecipheriv(
@@ -492,6 +878,14 @@ declare module "node:crypto" {
    * @param keylen Derived key length in bytes.
    * @param options Optional cost parameters (`N`, `r`, `p`, `maxmem`).
    * @returns Derived key bytes as a `Buffer` (`Uint8Array` subclass).
+   * @example
+   * ```ts
+   * import { Buffer } from "node:buffer";
+   * import { scryptSync } from "node:crypto";
+   *
+   * const key = scryptSync("password", "salt", 32, { N: 16384, r: 8, p: 1 });
+   * console.log(Buffer.from(key).toString("hex"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function scryptSync(
@@ -509,6 +903,22 @@ declare module "node:crypto" {
    * @param salt Salt bytes or UTF-8 string.
    * @param keylen Derived key length in bytes.
    * @param callback Callback receiving `(err, derivedKey)`.
+   * @example
+   * ```ts
+   * import { scrypt } from "node:crypto";
+   *
+   * scrypt("password", "salt", 32, (err, derivedKey) => {
+   *   if (!err) console.log(derivedKey.byteLength); // 32
+   * });
+   * ```
+   * @example
+   * ```ts
+   * import { scrypt } from "node:crypto";
+   *
+   * scrypt("password", "salt", 32, { N: 16384, r: 8, p: 1 }, (err, key) => {
+   *   if (!err) console.log(key.byteLength); // 32
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function scrypt(
@@ -545,6 +955,13 @@ declare module "node:crypto" {
    * @param info Context/application-specific info bytes or UTF-8 string.
    * @param keylen Derived key length in bytes.
    * @returns `ArrayBuffer` containing the derived key.
+   * @example
+   * ```ts
+   * import { hkdfSync } from "node:crypto";
+   *
+   * const key = hkdfSync("sha256", "ikm-secret", "salt", "app-info", 32);
+   * console.log(key.byteLength); // 32
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function hkdfSync(
@@ -565,6 +982,14 @@ declare module "node:crypto" {
    * @param info Context/application-specific info bytes or UTF-8 string.
    * @param keylen Derived key length in bytes.
    * @param callback Callback receiving `(err, derivedKey)`.
+   * @example
+   * ```ts
+   * import { hkdf } from "node:crypto";
+   *
+   * hkdf("sha256", "ikm-secret", "salt", "app-info", 32, (err, derivedKey) => {
+   *   if (!err) console.log(derivedKey.byteLength); // 32
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function hkdf(
@@ -586,6 +1011,14 @@ declare module "node:crypto" {
    * @param keylen Derived key length in bytes.
    * @param digest Hash algorithm name (`"sha256"`, `"sha384"`, or `"sha512"`).
    * @param callback Callback receiving `(err, derivedKey)`.
+   * @example
+   * ```ts
+   * import { pbkdf2 } from "node:crypto";
+   *
+   * pbkdf2("passphrase", "salt", 10000, 32, "sha256", (err, derivedKey) => {
+   *   if (!err) console.log(derivedKey.byteLength); // 32
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function pbkdf2(
@@ -603,6 +1036,19 @@ declare module "node:crypto" {
    * @param data Input bytes or UTF-8 string.
    * @param outputEncoding Output encoding (default `"hex"`).
    * @returns Encoded digest string.
+   * @example
+   * ```ts
+   * import { hash } from "node:crypto";
+   *
+   * console.log(hash("sha256", "hello", "hex"));
+   * ```
+   * @example
+   * ```ts
+   * import { hash } from "node:crypto";
+   *
+   * const raw = hash("sha256", "hello", "buffer");
+   * console.log(raw.byteLength); // 32
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function hash(
@@ -629,6 +1075,18 @@ declare module "node:crypto" {
    *
    * @param max Exclusive upper bound.
    * @returns Uniformly distributed random integer.
+   * @example
+   * ```ts
+   * import { randomInt } from "node:crypto";
+   *
+   * console.log(randomInt(100));
+   * ```
+   * @example
+   * ```ts
+   * import { randomInt } from "node:crypto";
+   *
+   * console.log(randomInt(10, 20));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function randomInt(max: number): number;
@@ -648,6 +1106,14 @@ declare module "node:crypto" {
    * @param offset Element/byte offset to start filling (default `0`).
    * @param size Number of elements/bytes to fill.
    * @returns The mutated `buffer`.
+   * @example
+   * ```ts
+   * import { randomFillSync } from "node:crypto";
+   *
+   * const buf = new Uint8Array(16);
+   * randomFillSync(buf, 4, 8);
+   * console.log(buf.byteLength); // 16
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function randomFillSync<T extends ArrayBufferView>(
@@ -662,6 +1128,22 @@ declare module "node:crypto" {
    *
    * @param buffer Destination `ArrayBufferView`.
    * @param callback Callback receiving `(err, buf)`.
+   * @example
+   * ```ts
+   * import { randomFill } from "node:crypto";
+   *
+   * randomFill(new Uint8Array(16), (err, buf) => {
+   *   if (!err) console.log(buf.byteLength); // 16
+   * });
+   * ```
+   * @example
+   * ```ts
+   * import { randomFill } from "node:crypto";
+   *
+   * randomFill(new Uint8Array(16), 4, 8, (err, buf) => {
+   *   if (!err) console.log(buf.byteLength); // 16
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function randomFill<T extends ArrayBufferView>(
@@ -704,6 +1186,12 @@ declare module "node:crypto" {
    * Return an array of supported hash algorithm names.
    *
    * @returns Array of hash algorithm identifiers (such as `["sha256", "sha384", "sha512"]`).
+   * @example
+   * ```ts
+   * import { getHashes } from "node:crypto";
+   *
+   * console.log(getHashes());
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function getHashes(): string[];

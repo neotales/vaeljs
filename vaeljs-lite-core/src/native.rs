@@ -38,7 +38,9 @@ use rquickjs::Function;
     feature = "virtual-fs"
 ))]
 use rquickjs::TypedArray;
-use rquickjs::{Ctx, Exception, Object, Result, String as JsString, Value, object::Property, qjs};
+use rquickjs::{
+    Ctx, Exception, Object, Promise, Result, String as JsString, Value, object::Property, qjs,
+};
 
 #[cfg_attr(
     not(any(
@@ -269,6 +271,50 @@ pub(super) fn own_getter<'js>(
     getter.into_function().ok_or(rquickjs::Error::Unknown)
 }
 
+/// Creates an intrinsic `Error` value with own data properties `message`,
+/// `code`, and optional `name` defined via `[[DefineOwnProperty]]` so hostile
+/// setters on `Error.prototype` or `Object.prototype` cannot intercept them.
+#[cfg_attr(
+    not(any(
+        feature = "vael-crypto",
+        feature = "vael-exec",
+        feature = "vael-fetch",
+        feature = "vael-fs",
+        feature = "vael-ssh",
+        feature = "vael-template",
+        feature = "node-compat"
+    )),
+    allow(dead_code)
+)]
+pub(super) fn make_coded_error<'js>(
+    ctx: &Ctx<'js>,
+    name: Option<&str>,
+    code: &str,
+    message: &str,
+) -> Result<Value<'js>> {
+    let raw = unsafe { qjs::JS_NewError(ctx.as_raw().as_ptr()) };
+    if unsafe { qjs::JS_IsException(raw) } {
+        return Err(if ctx.has_exception() {
+            rquickjs::Error::Exception
+        } else {
+            rquickjs::Error::Unknown
+        });
+    }
+    let value = unsafe { Value::from_raw(ctx.clone(), raw) };
+    let Some(object) = value.into_object() else {
+        return Err(rquickjs::Error::Unknown);
+    };
+    if let Some(name) = name {
+        object.prop("name", Property::from(name).writable().configurable())?;
+    }
+    object.prop("message", Property::from(message).writable().configurable())?;
+    object.prop(
+        "code",
+        Property::from(code).writable().enumerable().configurable(),
+    )?;
+    Ok(object.into_value())
+}
+
 /// Throws an intrinsic `Error` with own data properties `message`, `code`, and
 /// optional `name` defined via `[[DefineOwnProperty]]` so hostile setters on
 /// `Error.prototype` or `Object.prototype` cannot intercept them.
@@ -290,33 +336,10 @@ pub(super) fn throw_coded_error(
     code: &str,
     message: &str,
 ) -> rquickjs::Error {
-    let raw = unsafe { qjs::JS_NewError(ctx.as_raw().as_ptr()) };
-    if unsafe { qjs::JS_IsException(raw) } {
-        return if ctx.has_exception() {
-            rquickjs::Error::Exception
-        } else {
-            rquickjs::Error::Unknown
-        };
+    match make_coded_error(ctx, name, code, message) {
+        Ok(err_val) => ctx.throw(err_val),
+        Err(err) => err,
     }
-    let value = unsafe { Value::from_raw(ctx.clone(), raw) };
-    let Some(object) = value.into_object() else {
-        return rquickjs::Error::Unknown;
-    };
-    if let Some(name) = name
-        && let Err(err) = object.prop("name", Property::from(name).writable().configurable())
-    {
-        return err;
-    }
-    if let Err(err) = object.prop("message", Property::from(message).writable().configurable()) {
-        return err;
-    }
-    if let Err(err) = object.prop(
-        "code",
-        Property::from(code).writable().enumerable().configurable(),
-    ) {
-        return err;
-    }
-    ctx.throw(object.into_value())
 }
 
 /// Validates a `Uint8Array` view (including resizable-`ArrayBuffer` views) and
@@ -634,4 +657,37 @@ pub(super) fn parse_options<'js>(
         on_field(ctx, &key, &field_val)?;
     }
     Ok(())
+}
+
+/// Runs `f` and wraps any thrown QuickJS JS exception into an immediately
+/// rejected `Promise`, matching JS `async function` validation semantics.
+#[cfg_attr(
+    not(any(feature = "vael-exec", feature = "vael-ssh")),
+    allow(dead_code)
+)]
+pub(super) fn catch_to_rejected_promise<'js>(
+    ctx: &Ctx<'js>,
+    f: impl FnOnce(&Ctx<'js>) -> Result<Value<'js>>,
+) -> Result<Value<'js>> {
+    match f(ctx) {
+        Ok(val) => Ok(val),
+        Err(rquickjs::Error::Exception) if ctx.has_exception() => {
+            let exc = ctx.catch();
+            let (promise, _, reject) = Promise::new(ctx)?;
+            let _ = reject.call::<_, Value<'js>>((exc,))?;
+            Ok(promise.into_value())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Returns an immediately resolved QuickJS `Promise` holding `value`.
+#[cfg_attr(
+    not(any(feature = "vael-exec", feature = "vael-ssh")),
+    allow(dead_code)
+)]
+pub(super) fn resolved_promise<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Value<'js>> {
+    let (promise, resolve, _) = Promise::new(ctx)?;
+    let _ = resolve.call::<_, Value<'js>>((value,))?;
+    Ok(promise.into_value())
 }

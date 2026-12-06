@@ -1,13 +1,18 @@
-//! Native `vael:archive` synchronous bindings for QuickJS.
+//! Native `vael:archive` synchronous and asynchronous bindings for QuickJS.
 //!
 //! All path-traversal hardening, special-entry rejection, streaming bounds,
 //! compression-bomb checks, atomic archive creation, and pure-Rust TAR/ZIP
-//! codecs live in [`vaeljs_std::archive`]. This module wires synchronous host
-//! functions into `archive.js` (primordial-safe `ArchiveError` class and
-//! wrappers) and exports one frozen registry object shared across
-//! `Vael.getBuiltInModule("vael:archive")` and `import ... from "vael:archive"`.
+//! codecs live in [`vaeljs_std::archive`]. This module wires synchronous and
+//! `HostReactor`-backed asynchronous host functions into `archive.js`
+//! (primordial-safe `ArchiveError` class and wrappers) and exports one frozen
+//! registry object shared across `Vael.getBuiltInModule("vael:archive")` and
+//! `import ... from "vael:archive"`.
 
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rquickjs::{
     Array, Ctx, Exception, Function, Object, Result, String as JsString, TypedArray, Value,
@@ -31,11 +36,15 @@ pub(super) const SPECIFIER: &str = vaeljs_std::archive::SPECIFIER;
 /// Exact sorted named exports of `vael:archive`.
 pub(super) const EXPORTS: &[&str] = &[
     "ArchiveError",
+    "create",
     "createSync",
     "detectFormat",
+    "extract",
     "extractSync",
+    "list",
     "listSync",
     "packBytesSync",
+    "readEntry",
     "readEntrySync",
     "unpackBytesSync",
 ];
@@ -108,9 +117,21 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             .with_length(2)?,
     )?;
     host.set(
+        "list",
+        Function::new(ctx.clone(), host_list)?
+            .with_name("list")?
+            .with_length(2)?,
+    )?;
+    host.set(
         "readEntrySync",
         Function::new(ctx.clone(), host_read_entry_sync)?
             .with_name("readEntrySync")?
+            .with_length(3)?,
+    )?;
+    host.set(
+        "readEntry",
+        Function::new(ctx.clone(), host_read_entry)?
+            .with_name("readEntry")?
             .with_length(3)?,
     )?;
     host.set(
@@ -120,9 +141,21 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             .with_length(3)?,
     )?;
     host.set(
+        "extract",
+        Function::new(ctx.clone(), host_extract)?
+            .with_name("extract")?
+            .with_length(3)?,
+    )?;
+    host.set(
         "createSync",
         Function::new(ctx.clone(), host_create_sync)?
             .with_name("createSync")?
+            .with_length(3)?,
+    )?;
+    host.set(
+        "create",
+        Function::new(ctx.clone(), host_create)?
+            .with_name("create")?
             .with_length(3)?,
     )?;
     let module: Object<'js> = factory.call((host,))?;
@@ -796,6 +829,104 @@ fn host_unpack_bytes_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<
     }
 }
 
+fn resolved_outcome_promise<'js>(ctx: &Ctx<'js>, outcome: Object<'js>) -> Result<Value<'js>> {
+    let (promise, resolve, _) = rquickjs::Promise::new(ctx)?;
+    let _ = resolve.call::<_, Value<'js>>((outcome,))?;
+    Ok(promise.into_value())
+}
+
+fn spawn_archive_op<'js, T: Send + 'static>(
+    ctx: &Ctx<'js>,
+    work: impl FnOnce() -> std::result::Result<T, ArchiveError> + Send + 'static,
+    to_js: impl for<'a> FnOnce(&Ctx<'a>, T) -> Result<Object<'a>> + Send + 'static,
+) -> Result<Value<'js>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (work, to_js);
+        let obj = err_result(
+            ctx,
+            &ArchiveError::Io {
+                reason: "async archive operations are unavailable on wasm32".to_owned(),
+                source: None,
+            },
+        )?;
+        return resolved_outcome_promise(ctx, obj);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let state = ctx
+            .userdata::<super::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        if state.in_virtual_fs {
+            let obj = err_result(
+                ctx,
+                &ArchiveError::Io {
+                    reason: "vael:archive is unavailable in virtual-fs mode".to_owned(),
+                    source: None,
+                },
+            )?;
+            return resolved_outcome_promise(ctx, obj);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let mut reactor = state.reactor.borrow_mut();
+        let completions = reactor.completions_handle();
+        let (op_id, promise) = reactor.create_promise(
+            ctx,
+            false,
+            Some(crate::reactor::CancelHandle::Flag(Arc::clone(&cancel))),
+        )?;
+        let job = Box::new(move || {
+            if cancel_worker.load(Ordering::Acquire) {
+                return;
+            }
+            let res = work();
+            completions.push_resolve(
+                op_id,
+                Box::new(move |ctx| {
+                    let obj = match res {
+                        Ok(val) => to_js(ctx, val)?,
+                        Err(err) => err_result(ctx, &err)?,
+                    };
+                    Ok(crate::reactor::JsOutcome::Resolve(obj.into_value()))
+                }),
+            );
+        });
+        if let Err(err) = reactor.spawn_worker(job) {
+            let _ = reactor.cancel_op(op_id);
+            let msg = match err {
+                crate::reactor::WorkerDispatchError::QueueFull => "worker pool queue is full",
+                crate::reactor::WorkerDispatchError::Closed => "runtime is shutting down",
+            };
+            let obj = err_result(
+                ctx,
+                &ArchiveError::Io {
+                    reason: msg.to_owned(),
+                    source: None,
+                },
+            )?;
+            return resolved_outcome_promise(ctx, obj);
+        }
+        Ok(promise.into_value())
+    }
+}
+
+fn list_entries_to_js<'js>(ctx: &Ctx<'js>, entries: Vec<ArchiveEntryInfo>) -> Result<Object<'js>> {
+    let out = Array::new(ctx.clone())?;
+    for (idx, entry) in entries.into_iter().enumerate() {
+        let js_entry = entry_info_to_js(ctx, entry)?;
+        out.as_object().prop(
+            idx as u32,
+            Property::from(js_entry)
+                .writable()
+                .enumerable()
+                .configurable(),
+        )?;
+    }
+    ok_result(ctx, out)
+}
+
 fn host_list_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
     if args.0.is_empty() || args.0.len() > 2 {
         return Err(Exception::throw_type(
@@ -810,22 +941,31 @@ fn host_list_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'
     };
 
     match list_file(Path::new(&path), format, &limits) {
-        Ok(entries) => {
-            let out = Array::new(ctx.clone())?;
-            for (idx, entry) in entries.into_iter().enumerate() {
-                let js_entry = entry_info_to_js(&ctx, entry)?;
-                out.as_object().prop(
-                    idx as u32,
-                    Property::from(js_entry)
-                        .writable()
-                        .enumerable()
-                        .configurable(),
-                )?;
-            }
-            ok_result(&ctx, out)
-        }
+        Ok(entries) => list_entries_to_js(&ctx, entries),
         Err(err) => err_result(&ctx, &err),
     }
+}
+
+fn host_list<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    if args.0.is_empty() || args.0.len() > 2 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "list takes one or two arguments",
+        ));
+    }
+    let path = read_strict_string(&ctx, &args.0[0], "path must be a string")?;
+    let (format, limits) = match parse_unpack_options(&ctx, args.0.get(1))? {
+        Ok(v) => v,
+        Err(err) => {
+            let obj = err_result(&ctx, &err)?;
+            return resolved_outcome_promise(&ctx, obj);
+        }
+    };
+    spawn_archive_op(
+        &ctx,
+        move || list_file(Path::new(&path), format, &limits),
+        list_entries_to_js,
+    )
 }
 
 fn host_read_entry_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
@@ -851,6 +991,32 @@ fn host_read_entry_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Ob
     }
 }
 
+fn host_read_entry<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    if args.0.len() < 2 || args.0.len() > 3 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "readEntry takes two or three arguments",
+        ));
+    }
+    let path = read_strict_string(&ctx, &args.0[0], "path must be a string")?;
+    let entry_path = read_strict_string(&ctx, &args.0[1], "entryPath must be a string")?;
+    let (format, limits) = match parse_unpack_options(&ctx, args.0.get(2))? {
+        Ok(v) => v,
+        Err(err) => {
+            let obj = err_result(&ctx, &err)?;
+            return resolved_outcome_promise(&ctx, obj);
+        }
+    };
+    spawn_archive_op(
+        &ctx,
+        move || read_entry_file(Path::new(&path), &entry_path, format, &limits),
+        |ctx, bytes| {
+            let ta = TypedArray::<u8>::new(ctx.clone(), bytes)?;
+            ok_result(ctx, ta)
+        },
+    )
+}
+
 fn host_extract_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
     if args.0.len() < 2 || args.0.len() > 3 {
         return Err(Exception::throw_type(
@@ -872,6 +1038,32 @@ fn host_extract_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Objec
         }
         Err(err) => err_result(&ctx, &err),
     }
+}
+
+fn host_extract<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    if args.0.len() < 2 || args.0.len() > 3 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "extract takes two or three arguments",
+        ));
+    }
+    let archive_path = read_strict_string(&ctx, &args.0[0], "archivePath must be a string")?;
+    let dest_dir = read_strict_string(&ctx, &args.0[1], "destDir must be a string")?;
+    let options = match parse_extract_options(&ctx, args.0.get(2))? {
+        Ok(v) => v,
+        Err(err) => {
+            let obj = err_result(&ctx, &err)?;
+            return resolved_outcome_promise(&ctx, obj);
+        }
+    };
+    spawn_archive_op(
+        &ctx,
+        move || extract_file(Path::new(&archive_path), Path::new(&dest_dir), &options),
+        |ctx, res| {
+            let js_res = extract_result_to_js(ctx, res)?;
+            ok_result(ctx, js_res)
+        },
+    )
 }
 
 fn parse_create_source<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<CreateSource> {
@@ -920,37 +1112,41 @@ fn parse_create_source<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Create
     })
 }
 
-fn host_create_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+type ParsedCreateArgs =
+    std::result::Result<(String, Vec<CreateSource>, CreateOptions), ArchiveError>;
+
+fn parse_create_args<'js>(
+    ctx: &Ctx<'js>,
+    args: &Rest<Value<'js>>,
+    fn_name: &str,
+) -> Result<ParsedCreateArgs> {
     if args.0.len() < 2 || args.0.len() > 3 {
         return Err(Exception::throw_type(
-            &ctx,
-            "createSync takes two or three arguments",
+            ctx,
+            &format!("{fn_name} takes two or three arguments"),
         ));
     }
-    let dest_path = read_strict_string(&ctx, &args.0[0], "destPath must be a string")?;
-    let arr = require_array(&ctx, &args.0[1], "sources must be an array")?;
+    let dest_path = read_strict_string(ctx, &args.0[0], "destPath must be a string")?;
+    let arr = require_array(ctx, &args.0[1], "sources must be an array")?;
     if arr.len() > HARD_MAX_ENTRIES {
-        return err_result(
-            &ctx,
-            &ArchiveError::LimitExceeded {
-                reason: format!(
-                    "source count {} exceeds hard limit of {HARD_MAX_ENTRIES}",
-                    arr.len()
-                ),
-            },
-        );
+        return Ok(Err(ArchiveError::LimitExceeded {
+            reason: format!(
+                "source count {} exceeds hard limit of {HARD_MAX_ENTRIES}",
+                arr.len()
+            ),
+        }));
     }
     let mut sources = Vec::with_capacity(arr.len());
     for i in 0..arr.len() as u32 {
         let Some(elem) =
-            own_array_element(&ctx, &arr, i, "source element must not use an accessor")?
+            own_array_element(ctx, &arr, i, "source element must not use an accessor")?
         else {
             return Err(Exception::throw_type(
-                &ctx,
+                ctx,
                 "each source must be a string or { path, archivePath? } object",
             ));
         };
-        sources.push(parse_create_source(&ctx, &elem)?);
+        sources.push(parse_create_source(ctx, &elem)?);
     }
 
     let mut format_val: Option<Value<'js>> = None;
@@ -959,7 +1155,7 @@ fn host_create_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object
         && !opts_val.is_undefined()
     {
         parse_options(
-            &ctx,
+            ctx,
             Some(opts_val),
             "options must be a plain object",
             |ctx, key, val| match key {
@@ -1005,24 +1201,29 @@ fn host_create_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object
     }
 
     let format = match format_val {
-        Some(fval) => match parse_format_value(&ctx, &fval, "options.format")? {
+        Some(fval) => match parse_format_value(ctx, &fval, "options.format")? {
             Ok(f) => f,
-            Err(err) => return err_result(&ctx, &err),
+            Err(err) => return Ok(Err(err)),
         },
         None => match detect_format_from_path(Path::new(&dest_path)) {
             Some(f) => f,
             None => {
-                return err_result(
-                    &ctx,
-                    &ArchiveError::InvalidFormat {
-                        reason: "unable to infer archive format from destination path".to_owned(),
-                    },
-                );
+                return Ok(Err(ArchiveError::InvalidFormat {
+                    reason: "unable to infer archive format from destination path".to_owned(),
+                }));
             }
         },
     };
-    validate_level_for_format(&ctx, format, opts.level)?;
+    validate_level_for_format(ctx, format, opts.level)?;
     opts.format = Some(format);
+    Ok(Ok((dest_path, sources, opts)))
+}
+
+fn host_create_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let (dest_path, sources, opts) = match parse_create_args(&ctx, &args, "createSync")? {
+        Ok(v) => v,
+        Err(err) => return err_result(&ctx, &err),
+    };
 
     match create_file(Path::new(&dest_path), &sources, &opts) {
         Ok(res) => {
@@ -1031,6 +1232,25 @@ fn host_create_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object
         }
         Err(err) => err_result(&ctx, &err),
     }
+}
+
+fn host_create<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    let (dest_path, sources, opts) = match parse_create_args(&ctx, &args, "create")? {
+        Ok(v) => v,
+        Err(err) => {
+            let obj = err_result(&ctx, &err)?;
+            return resolved_outcome_promise(&ctx, obj);
+        }
+    };
+    let dest_for_worker = dest_path.clone();
+    spawn_archive_op(
+        &ctx,
+        move || create_file(Path::new(&dest_for_worker), &sources, &opts),
+        move |ctx, res| {
+            let js_res = create_result_to_js(ctx, &dest_path, res)?;
+            ok_result(ctx, js_res)
+        },
+    )
 }
 
 /// The native QuickJS module served for `vael:archive`.

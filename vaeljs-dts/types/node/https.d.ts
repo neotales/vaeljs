@@ -27,9 +27,35 @@ declare module "node:https" {
     readonly aborted: boolean;
     /** Optional abort reason value. @since 0.0.0-alpha.2 */
     readonly reason?: unknown;
-    /** Register an `"abort"` listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register an `"abort"` listener.
+     *
+     * @example
+     * ```ts
+     * import type { AbortSignalLike } from "node:https";
+     *
+     * const ac = new AbortController();
+     * const signal: AbortSignalLike = ac.signal;
+     * signal.addEventListener("abort", () => console.log("aborted"), { once: true });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     addEventListener(type: string, listener: (...args: any[]) => void, options?: { once?: boolean }): void;
-    /** Unregister an `"abort"` listener. @since 0.0.0-alpha.2 */
+    /**
+     * Unregister an `"abort"` listener.
+     *
+     * @example
+     * ```ts
+     * import type { AbortSignalLike } from "node:https";
+     *
+     * const ac = new AbortController();
+     * const signal: AbortSignalLike = ac.signal;
+     * const onAbort = () => console.log("aborted");
+     * signal.addEventListener("abort", onAbort);
+     * signal.removeEventListener?.("abort", onAbort);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     removeEventListener?(type: string, listener: (...args: any[]) => void): void;
   }
 
@@ -160,13 +186,45 @@ declare module "node:https" {
      * Construct a new HTTPS `Agent`.
      *
      * @param options Optional pooling and TLS configuration.
+     * @example
+     * ```ts
+     * import { Agent, get } from "node:https";
+     *
+     * const agent = new Agent({ keepAlive: true, rejectUnauthorized: true });
+     * get("https://example.com/", { agent }, (res) => {
+     *   console.log(res.statusCode);
+     *   res.resume();
+     * });
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(options?: AgentOptions);
 
-    /** Destroy all sockets currently managed by this agent. @since 0.0.0-alpha.2 */
+    /**
+     * Destroy all sockets currently managed by this agent.
+     *
+     * @example
+     * ```ts
+     * import { Agent } from "node:https";
+     *
+     * const agent = new Agent({ keepAlive: true });
+     * agent.destroy();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     destroy(): void;
-    /** Return the canonical pool key string for `options`. @since 0.0.0-alpha.2 */
+    /**
+     * Return the canonical pool key string for `options`.
+     *
+     * @example
+     * ```ts
+     * import { Agent } from "node:https";
+     *
+     * const agent = new Agent();
+     * console.log(agent.getName({ host: "example.com", port: 443 }));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getName(options?: RequestOptions): string;
   }
 
@@ -193,6 +251,21 @@ declare module "node:https" {
      * Construct an HTTPS `Server` with an optional `"request"` listener.
      *
      * @param requestListener Callback invoked for each HTTPS request.
+     * @example
+     * ```ts
+     * import { Server } from "node:https";
+     *
+     * const server = new Server((_req, res) => res.end("ok"));
+     * ```
+     * @example
+     * ```ts
+     * import { Server } from "node:https";
+     *
+     * const server = new Server({ key: "...", cert: "..." }, (_req, res) => {
+     *   res.end("secure ok");
+     * });
+     * server.listen(0, "127.0.0.1");
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(requestListener?: RequestListener);
@@ -205,7 +278,25 @@ declare module "node:https" {
      */
     constructor(options: ServerOptions, requestListener?: RequestListener);
 
-    /** Start listening for HTTPS connections on `port`. @since 0.0.0-alpha.2 */
+    /**
+     * Start listening for HTTPS connections on `port`.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:https";
+     *
+     * const server = createServer({ key: "...", cert: "..." }, (_req, res) => res.end("ok"));
+     * server.listen(8443, "127.0.0.1", () => console.log("listening"));
+     * ```
+     * @example
+     * ```ts
+     * import { createServer } from "node:https";
+     *
+     * const server = createServer({ key: "...", cert: "..." });
+     * server.listen({ port: 0, host: "127.0.0.1" }, () => console.log(server.address()));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     listen(port?: number, hostname?: string, listeningListener?: () => void): this;
     /** Start listening on `port` with optional listener. @since 0.0.0-alpha.2 */
     listen(port?: number, listeningListener?: () => void): this;
@@ -214,33 +305,193 @@ declare module "node:https" {
       options: { port?: number; host?: string; backlog?: number; path?: string },
       listeningListener?: () => void,
     ): this;
-    /** Stop accepting new connections and close once active requests finish. @since 0.0.0-alpha.2 */
+    /**
+     * Stop accepting new connections and close once active requests finish.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:https";
+     *
+     * const server = createServer({ key: "...", cert: "..." }).listen(0);
+     * server.close(() => console.log("stopped"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     close(callback?: (err?: Error) => void): this;
-    /** Immediately close all connected sockets. @since 0.0.0-alpha.2 */
+    /**
+     * Immediately close all connected sockets.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:https";
+     *
+     * const server = createServer({ key: "...", cert: "..." }).listen(0);
+     * server.closeAllConnections();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     closeAllConnections(): void;
-    /** Close all idle keep-alive sockets. @since 0.0.0-alpha.2 */
+    /**
+     * Close all idle keep-alive sockets.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:https";
+     *
+     * const server = createServer({ key: "...", cert: "..." }).listen(0);
+     * server.closeIdleConnections();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     closeIdleConnections(): void;
-    /** Set default socket inactivity timeout. @since 0.0.0-alpha.2 */
+    /**
+     * Set default socket inactivity timeout.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:https";
+     *
+     * const server = createServer({ key: "...", cert: "..." });
+     * server.setTimeout(30_000, () => console.log("timeout"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setTimeout(msecs?: number, callback?: () => void): this;
-    /** Replace the server's default TLS credentials and options. @since 0.0.0-alpha.2 */
+    /**
+     * Replace the server's default TLS credentials and options.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:https";
+     *
+     * const server = createServer({ key: "...", cert: "..." });
+     * server.setSecureContext({ key: "...", cert: "..." });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setSecureContext(options: import("node:tls").SecureContextOptions): void;
-    /** Register an SNI hostname-specific `SecureContextOptions`. @since 0.0.0-alpha.2 */
+    /**
+     * Register an SNI hostname-specific `SecureContextOptions`.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:https";
+     *
+     * const server = createServer({ key: "...", cert: "..." });
+     * server.addContext("api.example.com", { key: "...", cert: "..." });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     addContext(hostname: string, context: import("node:tls").SecureContextOptions): void;
-    /** Return bound local address metadata or `null`. @since 0.0.0-alpha.2 */
+    /**
+     * Return bound local address metadata or `null`.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:https";
+     *
+     * const server = createServer({ key: "...", cert: "..." }).listen(0, "127.0.0.1", () => {
+     *   console.log(server.address());
+     *   server.close();
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     address(): { address: string; family: string; port: number } | string | null;
-    /** Keep the event loop active while listening. @since 0.0.0-alpha.2 */
+    /**
+     * Keep the event loop active while listening.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:https";
+     *
+     * const server = createServer({ key: "...", cert: "..." }).listen(0);
+     * server.unref().ref();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     ref(): this;
-    /** Allow the event loop to exit if the server is the only active handle. @since 0.0.0-alpha.2 */
+    /**
+     * Allow the event loop to exit if the server is the only active handle.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:https";
+     *
+     * const server = createServer({ key: "...", cert: "..." }).listen(0);
+     * server.unref();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     unref(): this;
-    /** Register an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register an event listener.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:https";
+     *
+     * const server = createServer({ key: "...", cert: "..." });
+     * server.on("request", (_req, res) => res.end("ok"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     on(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Register a one-time event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register a one-time event listener.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:https";
+     *
+     * const server = createServer({ key: "...", cert: "..." }).listen(0);
+     * server.once("listening", () => console.log("HTTPS ready"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     once(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Remove an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Remove an event listener.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:https";
+     *
+     * const server = createServer({ key: "...", cert: "..." });
+     * const onErr = (err: Error) => console.error(err);
+     * server.on("error", onErr).off("error", onErr);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     off(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Synchronously emit an event. @since 0.0.0-alpha.2 */
+    /**
+     * Synchronously emit an event.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:https";
+     *
+     * const server = createServer({ key: "...", cert: "..." });
+     * server.on("close", () => console.log("closed"));
+     * server.emit("close");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     emit(eventName: string | symbol, ...args: any[]): boolean;
-    /** Close the server asynchronously when disposed via `await using`. @since 0.0.0-alpha.2 */
+    /**
+     * Close the server asynchronously when disposed via `await using`.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:https";
+     *
+     * {
+     *   await using server = createServer({ key: "...", cert: "..." }).listen(0, "127.0.0.1");
+     *   console.log(server.address());
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     [Symbol.asyncDispose](): Promise<void>;
   }
 
@@ -257,6 +508,22 @@ declare module "node:https" {
    * @param options TLS certificates and HTTP server configuration.
    * @param requestListener Optional `"request"` event listener.
    * @returns New HTTPS `Server`.
+   * @example
+   * ```ts
+   * import { createServer } from "node:https";
+   *
+   * const server = createServer({ key: "...", cert: "..." }, (_req, res) => {
+   *   res.writeHead(200);
+   *   res.end("secure ok\n");
+   * });
+   * server.listen(0, "127.0.0.1");
+   * ```
+   * @example
+   * ```ts
+   * import { createServer } from "node:https";
+   *
+   * const server = createServer((_req, res) => res.end("ok"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function createServer(
@@ -278,6 +545,25 @@ declare module "node:https" {
    * @param options Request options or URL string.
    * @param callback Optional `"response"` listener.
    * @returns Outgoing `ClientRequest`.
+   * @example
+   * ```ts
+   * import { request } from "node:https";
+   *
+   * const req = request({ hostname: "example.com", port: 443, path: "/api", method: "POST" }, (res) => {
+   *   console.log(res.statusCode);
+   *   res.resume();
+   * });
+   * req.end('{"hello":"world"}');
+   * ```
+   * @example
+   * ```ts
+   * import { request } from "node:https";
+   *
+   * const req = request("https://example.com/status", { method: "HEAD" }, (res) => {
+   *   console.log(res.headers);
+   * });
+   * req.end();
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function request(
@@ -306,6 +592,24 @@ declare module "node:https" {
    * @param options Request options or URL string.
    * @param callback Optional `"response"` listener.
    * @returns Outgoing `ClientRequest`.
+   * @example
+   * ```ts
+   * import { get } from "node:https";
+   *
+   * get("https://example.com/", (res) => {
+   *   console.log(res.statusCode);
+   *   res.resume();
+   * });
+   * ```
+   * @example
+   * ```ts
+   * import { get } from "node:https";
+   *
+   * get("https://example.com/json", { rejectUnauthorized: true }, (res) => {
+   *   res.setEncoding("utf8");
+   *   res.on("data", (chunk) => console.log(chunk));
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function get(

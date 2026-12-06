@@ -29,6 +29,19 @@ declare module "node:console" {
      *
      * @param chunk Formatted string or byte chunk.
      * @returns `boolean` or `void`.
+     * @example
+     * ```ts
+     * import { Console, type ConsoleWritableStream } from "node:console";
+     *
+     * const lines: string[] = [];
+     * const stream: ConsoleWritableStream = {
+     *   write(chunk) {
+     *     lines.push(String(chunk));
+     *     return true;
+     *   },
+     * };
+     * new Console(stream).log("hello");
+     * ```
      * @since 0.0.0-alpha.2
      */
     write(chunk: string | Uint8Array): boolean | void;
@@ -96,6 +109,26 @@ declare module "node:console" {
      * @param stdout Stream for standard output methods.
      * @param stderr Optional stream for warning and error output (defaults to `stdout`).
      * @param ignoreErrors Ignore underlying write failures when `true`.
+     * @example
+     * ```ts
+     * import { Console } from "node:console";
+     * import process from "node:process";
+     *
+     * const logger = new Console(process.stdout, process.stderr);
+     * logger.log("ready");
+     * ```
+     * @example
+     * ```ts
+     * import { Console } from "node:console";
+     * import process from "node:process";
+     *
+     * const logger = new Console({
+     *   stdout: process.stdout,
+     *   stderr: process.stderr,
+     *   colorMode: false,
+     * });
+     * logger.info("configured");
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(
@@ -111,79 +144,496 @@ declare module "node:console" {
      */
     constructor(options: ConsoleConstructorOptions);
 
-    /** Log an assertion failure to `stderr` when `value` is falsy. @since 0.0.0-alpha.2 */
+    /**
+     * Log an assertion failure to `stderr` when `value` is falsy.
+     *
+     * @example
+     * ```ts
+     * import { Console } from "node:console";
+     * import process from "node:process";
+     *
+     * const logger = new Console(process.stdout, process.stderr);
+     * logger.assert(1 + 1 === 2, "Math failed");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     assert(value: unknown, message?: string, ...optionalParams: unknown[]): void;
-    /** Clear console output when supported by the target stream. @since 0.0.0-alpha.2 */
+    /**
+     * Clear console output when supported by the target stream.
+     *
+     * @example
+     * ```ts
+     * import { Console } from "node:console";
+     * import process from "node:process";
+     *
+     * const logger = new Console(process.stdout);
+     * logger.clear();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     clear(): void;
-    /** Increment and log an invocation counter for `label`. @since 0.0.0-alpha.2 */
+    /**
+     * Increment and log an invocation counter for `label`.
+     *
+     * @example
+     * ```ts
+     * import { Console } from "node:console";
+     * import process from "node:process";
+     *
+     * const logger = new Console(process.stdout);
+     * logger.count("request");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     count(label?: string): void;
-    /** Reset the invocation counter for `label`. @since 0.0.0-alpha.2 */
+    /**
+     * Reset the invocation counter for `label`.
+     *
+     * @example
+     * ```ts
+     * import { Console } from "node:console";
+     * import process from "node:process";
+     *
+     * const logger = new Console(process.stdout);
+     * logger.count("request");
+     * logger.countReset("request");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     countReset(label?: string): void;
-    /** Format and write debug arguments to `stdout`. @since 0.0.0-alpha.2 */
+    /**
+     * Format and write debug arguments to `stdout`.
+     *
+     * @example
+     * ```ts
+     * import { Console } from "node:console";
+     * import process from "node:process";
+     *
+     * const logger = new Console(process.stdout);
+     * logger.debug("state", { step: 1 });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     debug(message?: unknown, ...optionalParams: unknown[]): void;
-    /** Inspect `item` with optional formatting options and write to `stdout`. @since 0.0.0-alpha.2 */
+    /**
+     * Inspect `item` with optional formatting options and write to `stdout`.
+     *
+     * @example
+     * ```ts
+     * import { Console } from "node:console";
+     * import process from "node:process";
+     *
+     * const logger = new Console(process.stdout);
+     * logger.dir({ a: { b: 1 } }, { depth: 2 });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     dir(item?: unknown, options?: ConsoleInspectOptions): void;
-    /** Format and write error arguments to `stderr`. @since 0.0.0-alpha.2 */
+    /**
+     * Format and write error arguments to `stderr`.
+     *
+     * @example
+     * ```ts
+     * import { Console } from "node:console";
+     * import process from "node:process";
+     *
+     * const logger = new Console(process.stdout, process.stderr);
+     * logger.error("failed to connect");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     error(message?: unknown, ...optionalParams: unknown[]): void;
-    /** Increase indentation level and optionally log a group header. @since 0.0.0-alpha.2 */
+    /**
+     * Increase indentation level and optionally log a group header.
+     *
+     * @example
+     * ```ts
+     * import { Console } from "node:console";
+     * import process from "node:process";
+     *
+     * const logger = new Console(process.stdout);
+     * logger.group("build");
+     * logger.log("compiling");
+     * logger.groupEnd();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     group(...label: unknown[]): void;
-    /** Alias for `group()`. @since 0.0.0-alpha.2 */
+    /**
+     * Alias for `group()`.
+     *
+     * @example
+     * ```ts
+     * import { Console } from "node:console";
+     * import process from "node:process";
+     *
+     * const logger = new Console(process.stdout);
+     * logger.groupCollapsed("details");
+     * logger.log("item");
+     * logger.groupEnd();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     groupCollapsed(...label: unknown[]): void;
-    /** Decrease the active group indentation level. @since 0.0.0-alpha.2 */
+    /**
+     * Decrease the active group indentation level.
+     *
+     * @example
+     * ```ts
+     * import { Console } from "node:console";
+     * import process from "node:process";
+     *
+     * const logger = new Console(process.stdout);
+     * logger.group("phase");
+     * logger.groupEnd();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     groupEnd(): void;
-    /** Format and write informational arguments to `stdout`. @since 0.0.0-alpha.2 */
+    /**
+     * Format and write informational arguments to `stdout`.
+     *
+     * @example
+     * ```ts
+     * import { Console } from "node:console";
+     * import process from "node:process";
+     *
+     * const logger = new Console(process.stdout);
+     * logger.info("server listening on port %d", 8080);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     info(message?: unknown, ...optionalParams: unknown[]): void;
-    /** Format and write arguments to `stdout`. @since 0.0.0-alpha.2 */
+    /**
+     * Format and write arguments to `stdout`.
+     *
+     * @example
+     * ```ts
+     * import { Console } from "node:console";
+     * import process from "node:process";
+     *
+     * const logger = new Console(process.stdout);
+     * logger.log("hello %s", "vaeljs");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     log(message?: unknown, ...optionalParams: unknown[]): void;
-    /** Format `tabularData` as an ASCII table and write to `stdout`. @since 0.0.0-alpha.2 */
+    /**
+     * Format `tabularData` as an ASCII table and write to `stdout`.
+     *
+     * @example
+     * ```ts
+     * import { Console } from "node:console";
+     * import process from "node:process";
+     *
+     * const logger = new Console(process.stdout);
+     * logger.table([{ name: "a", count: 1 }, { name: "b", count: 2 }]);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     table(tabularData: unknown, properties?: readonly string[]): void;
-    /** Start a named high-resolution timer. @since 0.0.0-alpha.2 */
+    /**
+     * Start a named high-resolution timer.
+     *
+     * @example
+     * ```ts
+     * import { Console } from "node:console";
+     * import process from "node:process";
+     *
+     * const logger = new Console(process.stdout);
+     * logger.time("task");
+     * logger.timeEnd("task");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     time(label?: string): void;
-    /** Stop a named timer and log elapsed duration to `stdout`. @since 0.0.0-alpha.2 */
+    /**
+     * Stop a named timer and log elapsed duration to `stdout`.
+     *
+     * @example
+     * ```ts
+     * import { Console } from "node:console";
+     * import process from "node:process";
+     *
+     * const logger = new Console(process.stdout);
+     * logger.time("db");
+     * logger.timeEnd("db");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     timeEnd(label?: string): void;
-    /** Log elapsed duration for an active timer without stopping it. @since 0.0.0-alpha.2 */
+    /**
+     * Log elapsed duration for an active timer without stopping it.
+     *
+     * @example
+     * ```ts
+     * import { Console } from "node:console";
+     * import process from "node:process";
+     *
+     * const logger = new Console(process.stdout);
+     * logger.time("job");
+     * logger.timeLog("job", "step 1");
+     * logger.timeEnd("job");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     timeLog(label?: string, ...data: unknown[]): void;
-    /** Write a formatted stack trace to `stderr`. @since 0.0.0-alpha.2 */
+    /**
+     * Write a formatted stack trace to `stderr`.
+     *
+     * @example
+     * ```ts
+     * import { Console } from "node:console";
+     * import process from "node:process";
+     *
+     * const logger = new Console(process.stdout, process.stderr);
+     * logger.trace("checkpoint");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     trace(message?: unknown, ...optionalParams: unknown[]): void;
-    /** Format and write warning arguments to `stderr`. @since 0.0.0-alpha.2 */
+    /**
+     * Format and write warning arguments to `stderr`.
+     *
+     * @example
+     * ```ts
+     * import { Console } from "node:console";
+     * import process from "node:process";
+     *
+     * const logger = new Console(process.stdout, process.stderr);
+     * logger.warn("deprecated option");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     warn(message?: unknown, ...optionalParams: unknown[]): void;
   }
 
-  /** Write an assertion failure message to stderr when `value` is falsy. @since 0.0.0-alpha.2 */
+  /**
+   * Write an assertion failure message to stderr when `value` is falsy.
+   *
+   * @example
+   * ```ts
+   * import { assert } from "node:console";
+   *
+   * assert(2 > 1, "Expected 2 > 1");
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function assert(value: unknown, message?: string, ...optionalParams: unknown[]): void;
-  /** Clear console output when connected to a TTY. @since 0.0.0-alpha.2 */
+  /**
+   * Clear console output when connected to a TTY.
+   *
+   * @example
+   * ```ts
+   * import { clear } from "node:console";
+   *
+   * clear();
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function clear(): void;
-  /** Increment and log the invocation count for `label` (default `"default"`). @since 0.0.0-alpha.2 */
+  /**
+   * Increment and log the invocation count for `label` (default `"default"`).
+   *
+   * @example
+   * ```ts
+   * import { count } from "node:console";
+   *
+   * count("hit");
+   * count("hit");
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function count(label?: string): void;
-  /** Reset the invocation counter for `label` (default `"default"`). @since 0.0.0-alpha.2 */
+  /**
+   * Reset the invocation counter for `label` (default `"default"`).
+   *
+   * @example
+   * ```ts
+   * import { count, countReset } from "node:console";
+   *
+   * count("hit");
+   * countReset("hit");
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function countReset(label?: string): void;
-  /** Format and write debug output to stdout. @since 0.0.0-alpha.2 */
+  /**
+   * Format and write debug output to stdout.
+   *
+   * @example
+   * ```ts
+   * import { debug } from "node:console";
+   *
+   * debug("debug value:", 42);
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function debug(message?: unknown, ...optionalParams: unknown[]): void;
-  /** Inspect `item` using `options` and write to stdout. @since 0.0.0-alpha.2 */
+  /**
+   * Inspect `item` using `options` and write to stdout.
+   *
+   * @example
+   * ```ts
+   * import { dir } from "node:console";
+   *
+   * dir({ nested: { ok: true } }, { depth: 2, colors: false });
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function dir(item?: unknown, options?: ConsoleInspectOptions): void;
-  /** Format and write error output to stderr. @since 0.0.0-alpha.2 */
+  /**
+   * Format and write error output to stderr.
+   *
+   * @example
+   * ```ts
+   * import { error } from "node:console";
+   *
+   * error("error code:", 500);
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function error(message?: unknown, ...optionalParams: unknown[]): void;
-  /** Increase indentation for subsequent log output and optionally print `label`. @since 0.0.0-alpha.2 */
+  /**
+   * Increase indentation for subsequent log output and optionally print `label`.
+   *
+   * @example
+   * ```ts
+   * import { group, groupEnd, log } from "node:console";
+   *
+   * group("section");
+   * log("indented");
+   * groupEnd();
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function group(...label: unknown[]): void;
-  /** Alias for `group()`. @since 0.0.0-alpha.2 */
+  /**
+   * Alias for `group()`.
+   *
+   * @example
+   * ```ts
+   * import { groupCollapsed, groupEnd, log } from "node:console";
+   *
+   * groupCollapsed("details");
+   * log("line");
+   * groupEnd();
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function groupCollapsed(...label: unknown[]): void;
-  /** Decrease the current group indentation level. @since 0.0.0-alpha.2 */
+  /**
+   * Decrease the current group indentation level.
+   *
+   * @example
+   * ```ts
+   * import { group, groupEnd } from "node:console";
+   *
+   * group("section");
+   * groupEnd();
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function groupEnd(): void;
-  /** Format and write informational output to stdout. @since 0.0.0-alpha.2 */
+  /**
+   * Format and write informational output to stdout.
+   *
+   * @example
+   * ```ts
+   * import { info } from "node:console";
+   *
+   * info("started on port %d", 3000);
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function info(message?: unknown, ...optionalParams: unknown[]): void;
-  /** Format and write standard output to stdout. @since 0.0.0-alpha.2 */
+  /**
+   * Format and write standard output to stdout.
+   *
+   * @example
+   * ```ts
+   * import { log } from "node:console";
+   *
+   * log("hello %s", "world");
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function log(message?: unknown, ...optionalParams: unknown[]): void;
-  /** Format `tabularData` as a table and write to stdout. @since 0.0.0-alpha.2 */
+  /**
+   * Format `tabularData` as a table and write to stdout.
+   *
+   * @example
+   * ```ts
+   * import { table } from "node:console";
+   *
+   * table([{ id: 1, name: "alpha" }], ["id", "name"]);
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function table(tabularData: unknown, properties?: readonly string[]): void;
-  /** Start a timer keyed by `label` (default `"default"`). @since 0.0.0-alpha.2 */
+  /**
+   * Start a timer keyed by `label` (default `"default"`).
+   *
+   * @example
+   * ```ts
+   * import { time, timeEnd } from "node:console";
+   *
+   * time("parse");
+   * timeEnd("parse");
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function time(label?: string): void;
-  /** Stop timer `label` and log elapsed time to stdout. @since 0.0.0-alpha.2 */
+  /**
+   * Stop timer `label` and log elapsed time to stdout.
+   *
+   * @example
+   * ```ts
+   * import { time, timeEnd } from "node:console";
+   *
+   * time("work");
+   * timeEnd("work");
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function timeEnd(label?: string): void;
-  /** Log current elapsed time for active timer `label` along with `data`. @since 0.0.0-alpha.2 */
+  /**
+   * Log current elapsed time for active timer `label` along with `data`.
+   *
+   * @example
+   * ```ts
+   * import { time, timeEnd, timeLog } from "node:console";
+   *
+   * time("job");
+   * timeLog("job", "halfway");
+   * timeEnd("job");
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function timeLog(label?: string, ...data: unknown[]): void;
-  /** Write `"Trace: ..."` and the current stack trace to stderr. @since 0.0.0-alpha.2 */
+  /**
+   * Write `"Trace: ..."` and the current stack trace to stderr.
+   *
+   * @example
+   * ```ts
+   * import { trace } from "node:console";
+   *
+   * trace("reached checkpoint");
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function trace(message?: unknown, ...optionalParams: unknown[]): void;
-  /** Format and write warning output to stderr. @since 0.0.0-alpha.2 */
+  /**
+   * Format and write warning output to stderr.
+   *
+   * @example
+   * ```ts
+   * import { warn } from "node:console";
+   *
+   * warn("low disk space");
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function warn(message?: unknown, ...optionalParams: unknown[]): void;
 
   /**

@@ -7,6 +7,7 @@
     const makeRegExp = RegExp;
     const makeUint8Array = Uint8Array;
     const makeMap = Map;
+    const makeWeakMap = WeakMap;
     const freeze = Object.freeze;
     const defineProperty = Object.defineProperty;
     const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
@@ -30,9 +31,14 @@
     const mapDelete = fnCallBind(makeMap.prototype.delete);
     const mapClear = fnCallBind(makeMap.prototype.clear);
     const mapForEach = fnCallBind(makeMap.prototype.forEach);
+    const weakMapGet = fnCallBind(makeWeakMap.prototype.get);
+    const weakMapSet = fnCallBind(makeWeakMap.prototype.set);
     const symbolDispose = typeof Symbol.dispose === "symbol"
         ? Symbol.dispose
         : Symbol.for("Symbol.dispose");
+    const symbolAsyncDispose = typeof Symbol.asyncDispose === "symbol"
+        ? Symbol.asyncDispose
+        : null;
 
     const CAMEL_BOUNDARY_RE = makeRegExp("([a-z0-9])([A-Z])", "g");
     const NON_ALNUM_RE = makeRegExp("[^a-zA-Z0-9]+", "g");
@@ -55,10 +61,25 @@
     const hostParseEnvObject = host.parseEnvObject;
     const hostParseCommandOptions = host.parseCommandOptions;
     const hostExecSync = host.execSync;
+    const hostExecAsync = host.execAsync;
     const hostRunSync = host.runSync;
+    const hostRunAsync = host.runAsync;
+    const hostSpawn = host.spawn;
+    const hostChildWriteStdin = host.childWriteStdin;
+    const hostChildCloseStdin = host.childCloseStdin;
+    const hostChildReadStdout = host.childReadStdout;
+    const hostChildReadStderr = host.childReadStderr;
+    const hostChildKill = host.childKill;
+    const hostChildTryWait = host.childTryWait;
+    const hostChildWait = host.childWait;
+    const hostChildOutput = host.childOutput;
+    const hostChildDispose = host.childDispose;
     const hostWhichSync = host.whichSync;
+    const hostWhichAsync = host.whichAsync;
     const hostWhichAllSync = host.whichAllSync;
+    const hostWhichAllAsync = host.whichAllAsync;
     const hostLockFileSync = host.lockFileSync;
+    const hostLockFileAsync = host.lockFileAsync;
     const hostLockUnlock = host.lockUnlock;
     const hostLockIsLocked = host.lockIsLocked;
     const hostDecodeUtf8Lossy = host.decodeUtf8Lossy;
@@ -602,12 +623,7 @@
             return record;
         }
 
-        findExeSync(name) {
-            if (arguments.length !== 1) {
-                throw new makeTypeError("PathFinder.findExeSync takes exactly one argument");
-            }
-            const record = this.#ensureRecord(name);
-
+        #resolveEnvOrCached(record) {
             if (record.envVariable !== undefined && record.envVariable.length > 0) {
                 const rawEnv = hostEnvVar(record.envVariable);
                 if (rawEnv !== null && rawEnv !== undefined && rawEnv.length > 0) {
@@ -637,14 +653,10 @@
             if (record.noCache !== true && record.cached !== undefined && record.cached.length > 0) {
                 return record.cached;
             }
+            return undefined;
+        }
 
-            const target = record.executable !== undefined ? record.executable : name;
-            const onPath = whichSync(target);
-            if (onPath !== null && onPath !== undefined) {
-                if (record.noCache !== true) record.cached = onPath;
-                return onPath;
-            }
-
+        #resolveFallback(record) {
             const os = hostPlatform();
             const lists = [];
             if (os === "windows") {
@@ -671,6 +683,40 @@
                 }
             }
             return undefined;
+        }
+
+        findExeSync(name) {
+            if (arguments.length !== 1) {
+                throw new makeTypeError("PathFinder.findExeSync takes exactly one argument");
+            }
+            const record = this.#ensureRecord(name);
+            const early = this.#resolveEnvOrCached(record);
+            if (early !== undefined) return early;
+
+            const target = record.executable !== undefined ? record.executable : name;
+            const onPath = whichSync(target);
+            if (onPath !== null && onPath !== undefined) {
+                if (record.noCache !== true) record.cached = onPath;
+                return onPath;
+            }
+            return this.#resolveFallback(record);
+        }
+
+        async findExe(name) {
+            if (arguments.length !== 1) {
+                throw new makeTypeError("PathFinder.findExe takes exactly one argument");
+            }
+            const record = this.#ensureRecord(name);
+            const early = this.#resolveEnvOrCached(record);
+            if (early !== undefined) return early;
+
+            const target = record.executable !== undefined ? record.executable : name;
+            const onPath = await which(target);
+            if (onPath !== null && onPath !== undefined) {
+                if (record.noCache !== true) record.cached = onPath;
+                return onPath;
+            }
+            return this.#resolveFallback(record);
         }
     }
     freeze(PathFinder.prototype);
@@ -831,16 +877,8 @@
             }
         }
 
-        #prepareSync(mode) {
+        #finishPrepare(resolvedFile, mode) {
             const spec = this.#spec;
-            let resolvedFile = spec.program;
-            if (pathFinder.find(spec.program) !== undefined) {
-                const found = pathFinder.findExeSync(spec.program);
-                if (found === undefined) {
-                    throw new NotFoundOnPathError(spec.program);
-                }
-                resolvedFile = found;
-            }
             this.#runLogHooks(resolvedFile, mode);
             if (resolvedFile === spec.program) {
                 return spec;
@@ -859,6 +897,32 @@
             defineOwn(copy, "killSignal", spec.killSignal, true, true);
             defineOwn(copy, "killGraceMs", spec.killGraceMs, true, true);
             return copy;
+        }
+
+        #prepareSync(mode) {
+            const spec = this.#spec;
+            let resolvedFile = spec.program;
+            if (pathFinder.find(spec.program) !== undefined) {
+                const found = pathFinder.findExeSync(spec.program);
+                if (found === undefined) {
+                    throw new NotFoundOnPathError(spec.program);
+                }
+                resolvedFile = found;
+            }
+            return this.#finishPrepare(resolvedFile, mode);
+        }
+
+        async #prepareAsync(mode) {
+            const spec = this.#spec;
+            let resolvedFile = spec.program;
+            if (pathFinder.find(spec.program) !== undefined) {
+                const found = await pathFinder.findExe(spec.program);
+                if (found === undefined) {
+                    throw new NotFoundOnPathError(spec.program);
+                }
+                resolvedFile = found;
+            }
+            return this.#finishPrepare(resolvedFile, mode);
         }
 
         log(handler) {
@@ -1065,26 +1129,241 @@
             return this.outputSync();
         }
 
+        async output() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("output takes no arguments");
+            }
+            const spec = await this.#prepareAsync("exec");
+            const res = await hostExecAsync(spec);
+            if (!res.ok) {
+                throwExecFailure(res, spec.program);
+            }
+            return new Output(INTERNAL_TOKEN, res);
+        }
+
+        async exec() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("exec takes no arguments");
+            }
+            return await this.output();
+        }
+
         statusSync() {
             const spec = this.#prepareSync("runSync");
             const res = hostRunSync(spec);
             if (!res.ok) {
                 throwExecFailure(res, spec.program);
             }
-            const status = objectCreate(null);
-            defineOwn(status, "code", res.code, true, false);
-            defineOwn(status, "signal", res.signal, true, false);
-            defineOwn(status, "success", res.success, true, false);
-            defineOwn(status, "timedOut", res.timedOut, true, false);
-            return freeze(status);
+            return freezeStatus(res);
         }
 
         runSync() {
             return this.statusSync();
         }
+
+        async status() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("status takes no arguments");
+            }
+            const spec = await this.#prepareAsync("run");
+            const res = await hostRunAsync(spec);
+            if (!res.ok) {
+                throwExecFailure(res, spec.program);
+            }
+            return freezeStatus(res);
+        }
+
+        async run() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("run takes no arguments");
+            }
+            return await this.status();
+        }
+
+        spawn() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("spawn takes no arguments");
+            }
+            const spec = this.#prepareSync("spawn");
+            const res = hostSpawn(spec);
+            if (!res.ok) {
+                throwExecFailure(res, spec.program);
+            }
+            return new ChildProcess(INTERNAL_TOKEN, res.handle, res.pid, spec.program);
+        }
+
+        async text() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("text takes no arguments");
+            }
+            return (await this.output()).validate().text();
+        }
+
+        async lines() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("lines takes no arguments");
+            }
+            return (await this.output()).validate().lines();
+        }
+
+        async json() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("json takes no arguments");
+            }
+            return (await this.output()).validate().json();
+        }
     }
     freeze(Command.prototype);
     freeze(Command);
+
+    function freezeStatus(res) {
+        const status = objectCreate(null);
+        defineOwn(status, "code", res.code, true, false);
+        defineOwn(status, "signal", res.signal, true, false);
+        defineOwn(status, "success", res.success, true, false);
+        defineOwn(status, "timedOut", res.timedOut, true, false);
+        return freeze(status);
+    }
+
+    const childDisposers = new makeWeakMap();
+
+    function disposedChildError(fileName) {
+        return new CommandError("VAEL_EXEC_INVALID_ARGUMENT", "child process handle is disposed", {
+            __proto__: null,
+            fileName,
+        });
+    }
+
+    class ChildProcess {
+        #handle;
+        #pid;
+        #fileName;
+        #disposed = false;
+
+        constructor(token, handle, pid, fileName) {
+            if (token !== INTERNAL_TOKEN) {
+                throw new makeTypeError(
+                    "ChildProcess cannot be constructed directly; use spawn()",
+                );
+            }
+            this.#handle = handle;
+            this.#pid = pid;
+            this.#fileName = fileName;
+            weakMapSet(childDisposers, this, async () => {
+                if (this.#disposed) return;
+                this.#disposed = true;
+                const res = await hostChildDispose(this.#handle);
+                if (!res.ok) {
+                    throwExecFailure(res, this.#fileName);
+                }
+            });
+            freeze(this);
+        }
+
+        get pid() {
+            return this.#pid;
+        }
+
+        async writeStdin(data) {
+            if (arguments.length !== 1) {
+                throw new makeTypeError("writeStdin takes exactly one argument");
+            }
+            if (this.#disposed) throw disposedChildError(this.#fileName);
+            const res = await hostChildWriteStdin(this.#handle, data);
+            if (!res.ok) throwExecFailure(res, this.#fileName);
+        }
+
+        closeStdin() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("closeStdin takes no arguments");
+            }
+            if (this.#disposed) return;
+            const res = hostChildCloseStdin(this.#handle);
+            if (!res.ok) throwExecFailure(res, this.#fileName);
+        }
+
+        async readStdout(maxBytes) {
+            if (arguments.length > 1) {
+                throw new makeTypeError("readStdout takes zero or one argument");
+            }
+            if (this.#disposed) throw disposedChildError(this.#fileName);
+            const res = await hostChildReadStdout(this.#handle, maxBytes);
+            if (!res.ok) throwExecFailure(res, this.#fileName);
+            return res.bytes;
+        }
+
+        async readStderr(maxBytes) {
+            if (arguments.length > 1) {
+                throw new makeTypeError("readStderr takes zero or one argument");
+            }
+            if (this.#disposed) throw disposedChildError(this.#fileName);
+            const res = await hostChildReadStderr(this.#handle, maxBytes);
+            if (!res.ok) throwExecFailure(res, this.#fileName);
+            return res.bytes;
+        }
+
+        kill(signal) {
+            if (arguments.length > 1) {
+                throw new makeTypeError("kill takes zero or one argument");
+            }
+            if (this.#disposed) throw disposedChildError(this.#fileName);
+            const res = hostChildKill(this.#handle, signal);
+            if (!res.ok) throwExecFailure(res, this.#fileName);
+        }
+
+        tryWait() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("tryWait takes no arguments");
+            }
+            if (this.#disposed) throw disposedChildError(this.#fileName);
+            const res = hostChildTryWait(this.#handle);
+            if (!res.ok) throwExecFailure(res, this.#fileName);
+            return res.status === null ? null : freezeStatus(res.status);
+        }
+
+        async wait() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("wait takes no arguments");
+            }
+            if (this.#disposed) throw disposedChildError(this.#fileName);
+            const res = await hostChildWait(this.#handle);
+            if (!res.ok) throwExecFailure(res, this.#fileName);
+            return freezeStatus(res);
+        }
+
+        async waitWithOutput(options) {
+            if (arguments.length > 1) {
+                throw new makeTypeError("waitWithOutput takes zero or one argument");
+            }
+            if (this.#disposed) throw disposedChildError(this.#fileName);
+            const res = await hostChildOutput(this.#handle, options);
+            if (!res.ok) throwExecFailure(res, this.#fileName);
+            return new Output(INTERNAL_TOKEN, res);
+        }
+
+        async output() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("output takes no arguments");
+            }
+            return await this.waitWithOutput();
+        }
+    }
+    if (symbolAsyncDispose !== null) {
+        defineProperty(ChildProcess.prototype, symbolAsyncDispose, {
+            __proto__: null,
+            value: async function () {
+                const fn = weakMapGet(childDisposers, this);
+                if (fn !== undefined) {
+                    await fn();
+                }
+            },
+            enumerable: false,
+            writable: false,
+            configurable: false,
+        });
+    }
+    freeze(ChildProcess.prototype);
+    freeze(ChildProcess);
 
     class FileLock {
         #handle;
@@ -1094,7 +1373,7 @@
         constructor(token, handle, path, mode) {
             if (token !== INTERNAL_TOKEN) {
                 throw new makeTypeError(
-                    "FileLock cannot be constructed directly; use lockFileSync()",
+                    "FileLock cannot be constructed directly; use lockFile() or lockFileSync()",
                 );
             }
             this.#handle = handle;
@@ -1123,11 +1402,29 @@
     }
 
     defineOwn(FileLock.prototype, symbolDispose, FileLock.prototype.unlock, false, true);
+    if (symbolAsyncDispose !== null) {
+        defineProperty(FileLock.prototype, symbolAsyncDispose, {
+            __proto__: null,
+            value: async function () {
+                this.unlock();
+            },
+            enumerable: false,
+            writable: false,
+            configurable: false,
+        });
+    }
     freeze(FileLock.prototype);
     freeze(FileLock);
 
     function cmd(programOrArgv, argsOrOptions, maybeOptions) {
         return new Command(programOrArgv, argsOrOptions, maybeOptions);
+    }
+
+    async function exec(programOrArgv, argsOrOptions, maybeOptions) {
+        if (arguments.length === 1 && programOrArgv instanceof Command) {
+            return await programOrArgv.output();
+        }
+        return await new Command(programOrArgv, argsOrOptions, maybeOptions).output();
     }
 
     function execSync(programOrArgv, argsOrOptions, maybeOptions) {
@@ -1137,11 +1434,39 @@
         return new Command(programOrArgv, argsOrOptions, maybeOptions).outputSync();
     }
 
+    async function run(programOrArgv, argsOrOptions, maybeOptions) {
+        if (arguments.length === 1 && programOrArgv instanceof Command) {
+            return await programOrArgv.status();
+        }
+        return await new Command(programOrArgv, argsOrOptions, maybeOptions).status();
+    }
+
     function runSync(programOrArgv, argsOrOptions, maybeOptions) {
         if (arguments.length === 1 && programOrArgv instanceof Command) {
             return programOrArgv.statusSync();
         }
         return new Command(programOrArgv, argsOrOptions, maybeOptions).statusSync();
+    }
+
+    function spawnFn(programOrArgv, argsOrOptions, maybeOptions) {
+        if (arguments.length === 1 && programOrArgv instanceof Command) {
+            return programOrArgv.spawn();
+        }
+        return new Command(programOrArgv, argsOrOptions, maybeOptions).spawn();
+    }
+
+    async function which(name, options) {
+        if (arguments.length < 1 || arguments.length > 2) {
+            throw new makeTypeError("which takes one or two arguments");
+        }
+        if (typeof name !== "string") {
+            throw new makeTypeError("executable name must be a string");
+        }
+        const res = await hostWhichAsync(name, options);
+        if (!res.ok) {
+            throwExecFailure(res);
+        }
+        return res.path;
     }
 
     function whichSync(name, options) {
@@ -1155,6 +1480,20 @@
         return res.path;
     }
 
+    async function whichAll(name, options) {
+        if (arguments.length < 1 || arguments.length > 2) {
+            throw new makeTypeError("whichAll takes one or two arguments");
+        }
+        if (typeof name !== "string") {
+            throw new makeTypeError("executable name must be a string");
+        }
+        const res = await hostWhichAllAsync(name, options);
+        if (!res.ok) {
+            throwExecFailure(res);
+        }
+        return res.paths;
+    }
+
     function whichAllSync(name, options) {
         if (typeof name !== "string") {
             throw new makeTypeError("executable name must be a string");
@@ -1164,6 +1503,20 @@
             throwExecFailure(res);
         }
         return res.paths;
+    }
+
+    async function lockFile(path, options) {
+        if (arguments.length < 1 || arguments.length > 2) {
+            throw new makeTypeError("lockFile takes one or two arguments");
+        }
+        if (typeof path !== "string") {
+            throw new makeTypeError("lock path must be a string");
+        }
+        const res = await hostLockFileAsync(path, options);
+        if (!res.ok) {
+            throwExecFailure(res);
+        }
+        return new FileLock(INTERNAL_TOKEN, res.handle, path, res.mode);
     }
 
     function lockFileSync(path, options) {
@@ -1178,6 +1531,7 @@
     }
 
     const mod = objectCreate(null);
+    defineOwn(mod, "ChildProcess", ChildProcess, true, false);
     defineOwn(mod, "Command", Command, true, false);
     defineOwn(mod, "CommandError", CommandError, true, false);
     defineOwn(mod, "FileLock", FileLock, true, false);
@@ -1187,10 +1541,16 @@
     defineOwn(mod, "addLogger", addLogger, true, false);
     defineOwn(mod, "clearLoggers", clearLoggers, true, false);
     defineOwn(mod, "cmd", cmd, true, false);
+    defineOwn(mod, "exec", exec, true, false);
     defineOwn(mod, "execSync", execSync, true, false);
+    defineOwn(mod, "lockFile", lockFile, true, false);
     defineOwn(mod, "lockFileSync", lockFileSync, true, false);
     defineOwn(mod, "pathFinder", pathFinder, true, false);
+    defineOwn(mod, "run", run, true, false);
     defineOwn(mod, "runSync", runSync, true, false);
+    defineOwn(mod, "spawn", spawnFn, true, false);
+    defineOwn(mod, "which", which, true, false);
+    defineOwn(mod, "whichAll", whichAll, true, false);
     defineOwn(mod, "whichAllSync", whichAllSync, true, false);
     defineOwn(mod, "whichSync", whichSync, true, false);
     return freeze(mod);

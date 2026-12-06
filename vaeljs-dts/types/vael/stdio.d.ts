@@ -58,6 +58,14 @@ declare module "vael:stdio" {
      * @param bytes Attached source byte view (at most `MAX_BYTES`).
      * @throws {TypeError} when `bytes` is not a `Uint8Array` or arity is wrong.
      * @throws {Error} (`name = "StdioError"`) with `code` `"VAEL_STDIO_DETACHED"` or `"VAEL_STDIO_LIMIT"`.
+     * @example
+     * ```ts
+     * import { Readable } from "vael:stdio";
+     *
+     * const reader = new Readable(new Uint8Array([65, 66, 67]));
+     * console.log(reader.remaining); // 3
+     * reader.close();
+     * ```
      * @since 0.0.0-alpha.0
      */
     constructor(bytes: Uint8Array);
@@ -93,6 +101,14 @@ declare module "vael:stdio" {
     /**
      * Release the owned byte snapshot. Idempotent.
      *
+     * @example
+     * ```ts
+     * import { Readable } from "vael:stdio";
+     *
+     * const reader = new Readable(new Uint8Array([1, 2]));
+     * reader.close();
+     * console.log(reader.closed, reader.remaining); // true 0
+     * ```
      * @since 0.0.0-alpha.0
      */
     close(): void;
@@ -109,6 +125,14 @@ declare module "vael:stdio" {
      * Create an empty memory-backed writer (capacity bounded by `MAX_BYTES`).
      *
      * @throws {TypeError} when any argument is supplied.
+     * @example
+     * ```ts
+     * import { Writable } from "vael:stdio";
+     *
+     * const writer = new Writable();
+     * console.log(writer.kind, writer.length); // "memory" 0
+     * writer.close();
+     * ```
      * @since 0.0.0-alpha.0
      */
     constructor();
@@ -153,6 +177,16 @@ declare module "vael:stdio" {
     /**
      * Stop accepting writes while keeping memory-backed content readable. Idempotent.
      *
+     * @example
+     * ```ts
+     * import { Writable } from "vael:stdio";
+     *
+     * const writer = new Writable();
+     * writer.writeSync("done");
+     * writer.end();
+     * console.log(writer.ended, writer.toUint8Array().byteLength); // true 4
+     * writer.close();
+     * ```
      * @since 0.0.0-alpha.0
      */
     end(): void;
@@ -163,6 +197,16 @@ declare module "vael:stdio" {
      * @returns Fresh `Uint8Array` copy of accumulated bytes.
      * @throws {Error} (`name = "StdioError"`) with `code` `"VAEL_STDIO_CLOSED"`
      * or `"VAEL_STDIO_NOT_MEMORY"` (when called on `stdout` or `stderr`).
+     * @example
+     * ```ts
+     * import { Writable } from "vael:stdio";
+     *
+     * const writer = new Writable();
+     * writer.writeSync(new Uint8Array([10, 20]));
+     * const copy = writer.toUint8Array();
+     * console.log(copy.byteLength); // 2
+     * writer.close();
+     * ```
      * @since 0.0.0-alpha.0
      */
     toUint8Array(): Uint8Array;
@@ -171,6 +215,15 @@ declare module "vael:stdio" {
      * Release memory-backed content and retire the writer. Idempotent.
      * Does not close the underlying OS file descriptor for `stdout`/`stderr`.
      *
+     * @example
+     * ```ts
+     * import { Writable } from "vael:stdio";
+     *
+     * const writer = new Writable();
+     * writer.writeSync("temp");
+     * writer.close();
+     * console.log(writer.closed, writer.length); // true 0
+     * ```
      * @since 0.0.0-alpha.0
      */
     close(): void;

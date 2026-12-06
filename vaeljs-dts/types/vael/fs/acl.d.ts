@@ -328,6 +328,13 @@ declare module "vael:fs/acl" {
      *
      * @param code Machine-readable `AclErrorCode`.
      * @param message Human-readable error message.
+     * @example
+     * ```ts
+     * import { AclError } from "vael:fs/acl";
+     *
+     * const err = new AclError("VAEL_FS_ACL_SYMLINK_REFUSED", "refused symlink target");
+     * console.log(err.name, err.code);
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(code: AclErrorCode, message: string);
@@ -338,6 +345,13 @@ declare module "vael:fs/acl" {
    *
    * @returns Frozen `AclCapabilities` object describing supported host features.
    * @throws {TypeError} when any argument is supplied.
+   * @example
+   * ```ts
+   * import { capabilities } from "vael:fs/acl";
+   *
+   * const caps = capabilities();
+   * console.log(caps.platform, caps.posixMode, caps.xattr);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function capabilities(): AclCapabilities;
@@ -353,6 +367,13 @@ declare module "vael:fs/acl" {
    * @returns Frozen `ModeInfo` snapshot.
    * @throws {TypeError} on wrong argument types.
    * @throws {AclError} on invalid path, missing target, permission error, or I/O failure.
+   * @example
+   * ```ts
+   * import { getModeSync } from "vael:fs/acl";
+   *
+   * const info = getModeSync("./secret.txt");
+   * console.log(info.permissions.toString(8), info.owner, info.readonly);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function getModeSync(path: string, options?: AclPathOptions): ModeInfo;
@@ -370,6 +391,12 @@ declare module "vael:fs/acl" {
    * @param options Optional symlink-handling options.
    * @throws {TypeError} on wrong argument types.
    * @throws {AclError} on invalid mode/path, symlink refusal, unsupported bits, or I/O error.
+   * @example
+   * ```ts
+   * import { setModeSync } from "vael:fs/acl";
+   *
+   * setModeSync("./deploy.key", 0o600);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function setModeSync(path: string, mode: number, options?: AclPathOptions): void;
@@ -385,6 +412,13 @@ declare module "vael:fs/acl" {
    * @returns Frozen `AclInfo` snapshot.
    * @throws {TypeError} on wrong argument types.
    * @throws {AclError} on invalid path, missing target, permission error, or unsupported OS.
+   * @example
+   * ```ts
+   * import { getAclSync } from "vael:fs/acl";
+   *
+   * const acl = getAclSync("./secret.txt");
+   * console.log(acl.scheme, acl.entries.length);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function getAclSync(path: string, options?: AclPathOptions): AclInfo;
@@ -402,6 +436,16 @@ declare module "vael:fs/acl" {
    * @param options Optional scheme, replace mode, and symlink-handling options.
    * @throws {TypeError} on wrong argument types.
    * @throws {AclError} on invalid argument, symlink refusal, unsupported scheme/entry, or I/O error.
+   * @example
+   * ```ts
+   * import { setAclSync } from "vael:fs/acl";
+   *
+   * setAclSync("./secret.txt", [
+   *   { principal: "owner", read: true, write: true, execute: false },
+   *   { principal: "group", read: false, write: false, execute: false },
+   *   { principal: "other", read: false, write: false, execute: false },
+   * ], { scheme: "posix" });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function setAclSync(
@@ -422,6 +466,14 @@ declare module "vael:fs/acl" {
    * @returns Sorted array of extended attribute names.
    * @throws {TypeError} on wrong argument types.
    * @throws {AclError} on unsupported OS/filesystem, missing path, limit exceeded, or I/O error.
+   * @example
+   * ```ts
+   * import { capabilities, listXattrsSync } from "vael:fs/acl";
+   *
+   * if (capabilities().xattr) {
+   *   console.log(listXattrsSync("./artifact.bin"));
+   * }
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function listXattrsSync(path: string, options?: AclPathOptions): string[];
@@ -437,6 +489,13 @@ declare module "vael:fs/acl" {
    * @returns Raw attribute bytes, or `null` if absent.
    * @throws {TypeError} on wrong argument types.
    * @throws {AclError} on unsupported OS/filesystem, invalid name/path, limit exceeded, or I/O error.
+   * @example
+   * ```ts
+   * import { getXattrSync } from "vael:fs/acl";
+   *
+   * const raw = getXattrSync("./artifact.bin", "user.checksum");
+   * console.log(raw ? raw.byteLength : null);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function getXattrSync(
@@ -457,6 +516,12 @@ declare module "vael:fs/acl" {
    * @param options Optional symlink-handling options.
    * @throws {TypeError} on wrong argument types.
    * @throws {AclError} on unsupported OS/filesystem, symlink refusal, limit exceeded, or I/O error.
+   * @example
+   * ```ts
+   * import { setXattrSync } from "vael:fs/acl";
+   *
+   * setXattrSync("./artifact.bin", "user.origin", "ci-build-42");
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function setXattrSync(
@@ -478,6 +543,12 @@ declare module "vael:fs/acl" {
    * @param options Optional symlink-handling options.
    * @throws {TypeError} on wrong argument types.
    * @throws {AclError} on unsupported OS/filesystem, symlink refusal, missing attribute, or I/O error.
+   * @example
+   * ```ts
+   * import { removeXattrSync } from "vael:fs/acl";
+   *
+   * removeXattrSync("./artifact.bin", "user.origin");
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function removeXattrSync(path: string, name: string, options?: AclPathOptions): void;

@@ -43,6 +43,20 @@ declare module "node:url" {
      *
      * @param init Query string, existing `URLSearchParams`, array/iterable of `[name, value]` tuples, or key/value record.
      * @throws {TypeError} when a sequence or iterable element is not a `[name, value]` pair of length 2.
+     * @example
+     * ```ts
+     * import { URLSearchParams } from "node:url";
+     *
+     * const p1 = new URLSearchParams("a=1&b=2");
+     * console.log(p1.get("b")); // "2"
+     * ```
+     * @example
+     * ```ts
+     * import { URLSearchParams } from "node:url";
+     *
+     * const p2 = new URLSearchParams([["tag", "js"], ["tag", "ts"]]);
+     * console.log(p2.getAll("tag")); // ["js", "ts"]
+     * ```
      * @since 0.0.0-alpha.0
      */
     constructor(init?: string | URLSearchParams | readonly [string, string][] | Iterable<[string, string]> | Record<string, string>);
@@ -57,6 +71,14 @@ declare module "node:url" {
      *
      * @param name Parameter name.
      * @param value Parameter value.
+     * @example
+     * ```ts
+     * import { URLSearchParams } from "node:url";
+     *
+     * const params = new URLSearchParams("tag=a");
+     * params.append("tag", "b");
+     * console.log(params.toString()); // "tag=a&tag=b"
+     * ```
      * @since 0.0.0-alpha.0
      */
     append(name: string, value: string): void;
@@ -65,6 +87,14 @@ declare module "node:url" {
      *
      * @param name Parameter name to remove.
      * @param value Optional value; when provided, only entries matching both `name` and `value` are removed.
+     * @example
+     * ```ts
+     * import { URLSearchParams } from "node:url";
+     *
+     * const params = new URLSearchParams("tag=a&tag=b");
+     * params.delete("tag", "a");
+     * console.log(params.toString()); // "tag=b"
+     * ```
      * @since 0.0.0-alpha.0
      */
     delete(name: string, value?: string): void;
@@ -73,6 +103,13 @@ declare module "node:url" {
      *
      * @param name Parameter name to look up.
      * @returns First matching value, or `null` if not present.
+     * @example
+     * ```ts
+     * import { URLSearchParams } from "node:url";
+     *
+     * const params = new URLSearchParams("mode=fast");
+     * console.log(params.get("mode")); // "fast"
+     * ```
      * @since 0.0.0-alpha.0
      */
     get(name: string): string | null;
@@ -81,6 +118,13 @@ declare module "node:url" {
      *
      * @param name Parameter name to look up.
      * @returns Array of all matching values in insertion order.
+     * @example
+     * ```ts
+     * import { URLSearchParams } from "node:url";
+     *
+     * const params = new URLSearchParams("k=1&k=2");
+     * console.log(params.getAll("k")); // ["1", "2"]
+     * ```
      * @since 0.0.0-alpha.0
      */
     getAll(name: string): string[];
@@ -90,6 +134,13 @@ declare module "node:url" {
      * @param name Parameter name to test.
      * @param value Optional value to match alongside `name`.
      * @returns `true` if a matching parameter exists, otherwise `false`.
+     * @example
+     * ```ts
+     * import { URLSearchParams } from "node:url";
+     *
+     * const params = new URLSearchParams("debug=1");
+     * console.log(params.has("debug")); // true
+     * ```
      * @since 0.0.0-alpha.0
      */
     has(name: string, value?: string): boolean;
@@ -98,12 +149,28 @@ declare module "node:url" {
      *
      * @param name Parameter name.
      * @param value New parameter value.
+     * @example
+     * ```ts
+     * import { URLSearchParams } from "node:url";
+     *
+     * const params = new URLSearchParams("page=1&page=2");
+     * params.set("page", "3");
+     * console.log(params.toString()); // "page=3"
+     * ```
      * @since 0.0.0-alpha.0
      */
     set(name: string, value: string): void;
     /**
      * Sort all key/value pairs in place by key code units.
      *
+     * @example
+     * ```ts
+     * import { URLSearchParams } from "node:url";
+     *
+     * const params = new URLSearchParams("b=2&a=1");
+     * params.sort();
+     * console.log(params.toString()); // "a=1&b=2"
+     * ```
      * @since 0.0.0-alpha.0
      */
     sort(): void;
@@ -111,6 +178,13 @@ declare module "node:url" {
      * Serialize parameters as a URL query string without leading `?`.
      *
      * @returns Form-urlencoded query string.
+     * @example
+     * ```ts
+     * import { URLSearchParams } from "node:url";
+     *
+     * const params = new URLSearchParams({ q: "hello world" });
+     * console.log(params.toString()); // "q=hello+world"
+     * ```
      * @since 0.0.0-alpha.0
      */
     toString(): string;
@@ -120,6 +194,14 @@ declare module "node:url" {
      * @param callback Function called with `(value, name, parent)` for each entry.
      * @param thisArg Optional `this` binding passed to `callback`.
      * @throws {TypeError} when `callback` is not a function.
+     * @example
+     * ```ts
+     * import { URLSearchParams } from "node:url";
+     *
+     * new URLSearchParams("a=1&b=2").forEach((value, name) => {
+     *   console.log(name, value);
+     * });
+     * ```
      * @since 0.0.0-alpha.0
      */
     forEach(callback: (value: string, name: string, parent: URLSearchParams) => void, thisArg?: unknown): void;
@@ -127,6 +209,13 @@ declare module "node:url" {
      * Iterate over all parameter names.
      *
      * @returns Iterator yielding each parameter name in order.
+     * @example
+     * ```ts
+     * import { URLSearchParams } from "node:url";
+     *
+     * const params = new URLSearchParams("a=1&b=2");
+     * console.log([...params.keys()]); // ["a", "b"]
+     * ```
      * @since 0.0.0-alpha.0
      */
     keys(): IterableIterator<string>;
@@ -134,6 +223,13 @@ declare module "node:url" {
      * Iterate over all parameter values.
      *
      * @returns Iterator yielding each parameter value in order.
+     * @example
+     * ```ts
+     * import { URLSearchParams } from "node:url";
+     *
+     * const params = new URLSearchParams("a=1&b=2");
+     * console.log([...params.values()]); // ["1", "2"]
+     * ```
      * @since 0.0.0-alpha.0
      */
     values(): IterableIterator<string>;
@@ -141,6 +237,13 @@ declare module "node:url" {
      * Iterate over all `[name, value]` pairs.
      *
      * @returns Iterator yielding `[name, value]` pairs in order.
+     * @example
+     * ```ts
+     * import { URLSearchParams } from "node:url";
+     *
+     * const params = new URLSearchParams("a=1&b=2");
+     * console.log([...params.entries()]); // [["a", "1"], ["b", "2"]]
+     * ```
      * @since 0.0.0-alpha.0
      */
     entries(): IterableIterator<[string, string]>;
@@ -148,6 +251,14 @@ declare module "node:url" {
      * Default `[Symbol.iterator]` yielding `[name, value]` pairs.
      *
      * @returns Iterator yielding `[name, value]` pairs in order.
+     * @example
+     * ```ts
+     * import { URLSearchParams } from "node:url";
+     *
+     * for (const [k, v] of new URLSearchParams("x=1&y=2")) {
+     *   console.log(k, v);
+     * }
+     * ```
      * @since 0.0.0-alpha.0
      */
     [Symbol.iterator](): IterableIterator<[string, string]>;
@@ -176,6 +287,20 @@ declare module "node:url" {
      * @param base Optional base URL used when `url` is relative.
      * @throws {TypeError} with `code = "ERR_INVALID_URL"` when `url` or `base` is invalid or contains NUL, or when called with no arguments.
      * @throws {RangeError} with `code = "ERR_OUT_OF_RANGE"` when `url` or `base` exceeds 64 KiB.
+     * @example
+     * ```ts
+     * import { URL } from "node:url";
+     *
+     * const u = new URL("https://example.com:8080/api?v=1");
+     * console.log(u.hostname, u.port, u.pathname);
+     * ```
+     * @example
+     * ```ts
+     * import { URL } from "node:url";
+     *
+     * const resolved = new URL("../v2/items", "https://api.example.com/v1/users");
+     * console.log(resolved.href); // "https://api.example.com/v2/items"
+     * ```
      * @since 0.0.0-alpha.0
      */
     constructor(url: string | URL, base?: string | URL);
@@ -255,6 +380,13 @@ declare module "node:url" {
      * Return the serialized URL string (`href`).
      *
      * @returns Serialized URL string.
+     * @example
+     * ```ts
+     * import { URL } from "node:url";
+     *
+     * const u = new URL("https://example.com/docs");
+     * console.log(u.toString()); // "https://example.com/docs"
+     * ```
      * @since 0.0.0-alpha.0
      */
     toString(): string;
@@ -262,6 +394,13 @@ declare module "node:url" {
      * Return the serialized URL string for JSON serialization.
      *
      * @returns Serialized URL string (`href`).
+     * @example
+     * ```ts
+     * import { URL } from "node:url";
+     *
+     * const u = new URL("https://example.com/docs");
+     * console.log(JSON.stringify({ endpoint: u }));
+     * ```
      * @since 0.0.0-alpha.0
      */
     toJSON(): string;

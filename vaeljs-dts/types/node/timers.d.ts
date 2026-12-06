@@ -34,6 +34,14 @@ declare module "node:timers" {
      * @param type Event type (`"abort"`).
      * @param listener Callback invoked on abort.
      * @param options Optional listener options.
+     * @example
+     * ```ts
+     * import type { AbortSignalLike } from "node:timers";
+     *
+     * const ac = new AbortController();
+     * const signal: AbortSignalLike = ac.signal;
+     * signal.addEventListener("abort", () => console.log("aborted"), { once: true });
+     * ```
      * @since 0.0.0-alpha.2
      */
     addEventListener(type: string, listener: (...args: any[]) => void, options?: { once?: boolean }): void;
@@ -42,6 +50,16 @@ declare module "node:timers" {
      *
      * @param type Event type (`"abort"`).
      * @param listener Callback to remove.
+     * @example
+     * ```ts
+     * import type { AbortSignalLike } from "node:timers";
+     *
+     * const ac = new AbortController();
+     * const signal: AbortSignalLike = ac.signal;
+     * const onAbort = () => console.log("aborted");
+     * signal.addEventListener("abort", onAbort);
+     * signal.removeEventListener?.("abort", onAbort);
+     * ```
      * @since 0.0.0-alpha.2
      */
     removeEventListener?(type: string, listener: (...args: any[]) => void): void;
@@ -69,6 +87,13 @@ declare module "node:timers" {
      * Keep the event loop active while this timer remains scheduled.
      *
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { setTimeout } from "node:timers";
+     *
+     * const timer = setTimeout(() => {}, 100).unref();
+     * timer.ref();
+     * ```
      * @since 0.0.0-alpha.2
      */
     ref(): this;
@@ -76,6 +101,13 @@ declare module "node:timers" {
      * Allow the event loop to exit if this timer is the only pending work.
      *
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { setInterval } from "node:timers";
+     *
+     * const timer = setInterval(() => {}, 1000);
+     * timer.unref();
+     * ```
      * @since 0.0.0-alpha.2
      */
     unref(): this;
@@ -83,6 +115,14 @@ declare module "node:timers" {
      * Return `true` if this timer currently keeps the event loop alive.
      *
      * @returns `true` if ref'd, otherwise `false`.
+     * @example
+     * ```ts
+     * import { setTimeout, clearTimeout } from "node:timers";
+     *
+     * const timer = setTimeout(() => {}, 100);
+     * console.log(timer.hasRef()); // true
+     * clearTimeout(timer);
+     * ```
      * @since 0.0.0-alpha.2
      */
     hasRef(): boolean;
@@ -90,12 +130,28 @@ declare module "node:timers" {
      * Reset the timer's start time to now and reschedule it with the original delay.
      *
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { setTimeout, clearTimeout } from "node:timers";
+     *
+     * const timer = setTimeout(() => console.log("done"), 50);
+     * timer.refresh();
+     * clearTimeout(timer);
+     * ```
      * @since 0.0.0-alpha.2
      */
     refresh(): this;
     /**
      * Cancel the timer when disposed via `using`.
      *
+     * @example
+     * ```ts
+     * import { setTimeout } from "node:timers";
+     *
+     * {
+     *   using _timer = setTimeout(() => console.log("never"), 5000);
+     * }
+     * ```
      * @since 0.0.0-alpha.2
      */
     [Symbol.dispose](): void;
@@ -111,6 +167,13 @@ declare module "node:timers" {
      * Keep the event loop active while this immediate remains scheduled.
      *
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { setImmediate } from "node:timers";
+     *
+     * const imm = setImmediate(() => {}).unref();
+     * imm.ref();
+     * ```
      * @since 0.0.0-alpha.2
      */
     ref(): this;
@@ -118,6 +181,13 @@ declare module "node:timers" {
      * Allow the event loop to exit if this immediate is the only pending work.
      *
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { setImmediate } from "node:timers";
+     *
+     * const imm = setImmediate(() => {});
+     * imm.unref();
+     * ```
      * @since 0.0.0-alpha.2
      */
     unref(): this;
@@ -125,12 +195,28 @@ declare module "node:timers" {
      * Return `true` if this immediate currently keeps the event loop alive.
      *
      * @returns `true` if ref'd, otherwise `false`.
+     * @example
+     * ```ts
+     * import { setImmediate, clearImmediate } from "node:timers";
+     *
+     * const imm = setImmediate(() => {});
+     * console.log(imm.hasRef()); // true
+     * clearImmediate(imm);
+     * ```
      * @since 0.0.0-alpha.2
      */
     hasRef(): boolean;
     /**
      * Cancel the immediate when disposed via `using`.
      *
+     * @example
+     * ```ts
+     * import { setImmediate } from "node:timers";
+     *
+     * {
+     *   using _imm = setImmediate(() => console.log("cancelled"));
+     * }
+     * ```
      * @since 0.0.0-alpha.2
      */
     [Symbol.dispose](): void;
@@ -148,6 +234,12 @@ declare module "node:timers" {
      * @param delay Wait duration in milliseconds (default `0`).
      * @param options Optional abort signal configuration.
      * @returns Promise resolving after `delay` ms.
+     * @example
+     * ```ts
+     * import { promises } from "node:timers";
+     *
+     * await promises.scheduler.wait(25);
+     * ```
      * @since 0.0.0-alpha.2
      */
     wait(delay?: number, options?: { signal?: AbortSignalLike }): Promise<void>;
@@ -155,6 +247,12 @@ declare module "node:timers" {
      * Yield control to the event loop and resolve on a subsequent turn.
      *
      * @returns Promise resolving after yielding.
+     * @example
+     * ```ts
+     * import { promises } from "node:timers";
+     *
+     * await promises.scheduler.yield();
+     * ```
      * @since 0.0.0-alpha.2
      */
     yield(): Promise<void>;
@@ -173,6 +271,13 @@ declare module "node:timers" {
      * @param value Optional fulfillment value.
      * @param options Optional abort signal and ref settings.
      * @returns Promise resolving to `value`.
+     * @example
+     * ```ts
+     * import { promises } from "node:timers";
+     *
+     * const res = await promises.setTimeout(10, "ok");
+     * console.log(res); // "ok"
+     * ```
      * @since 0.0.0-alpha.2
      */
     setTimeout<T = void>(delay?: number, value?: T, options?: TimerOptions): Promise<T>;
@@ -183,6 +288,16 @@ declare module "node:timers" {
      * @param value Optional yielded value.
      * @param options Optional abort signal and ref settings.
      * @returns Async iterator yielding `value` on each tick.
+     * @example
+     * ```ts
+     * import { promises } from "node:timers";
+     *
+     * const ac = new AbortController();
+     * for await (const tick of promises.setInterval(10, "tick", { signal: ac.signal })) {
+     *   console.log(tick);
+     *   ac.abort();
+     * }
+     * ```
      * @since 0.0.0-alpha.2
      */
     setInterval<T = void>(
@@ -196,6 +311,13 @@ declare module "node:timers" {
      * @param value Optional fulfillment value.
      * @param options Optional abort signal and ref settings.
      * @returns Promise resolving to `value`.
+     * @example
+     * ```ts
+     * import { promises } from "node:timers";
+     *
+     * const val = await promises.setImmediate("ready");
+     * console.log(val); // "ready"
+     * ```
      * @since 0.0.0-alpha.2
      */
     setImmediate<T = void>(value?: T, options?: TimerOptions): Promise<T>;
@@ -214,6 +336,22 @@ declare module "node:timers" {
    * @param delay Delay in milliseconds (default `1`).
    * @param args Additional arguments forwarded to `callback`.
    * @returns `Timeout` handle for cancellation or ref management.
+   * @example
+   * ```ts
+   * import { setTimeout } from "node:timers";
+   *
+   * setTimeout(() => {
+   *   console.log("timeout fired");
+   * }, 20);
+   * ```
+   * @example
+   * ```ts
+   * import { setTimeout } from "node:timers";
+   *
+   * setTimeout((a: string, b: number) => {
+   *   console.log(a, b);
+   * }, 10, "count", 2);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function setTimeout<TArgs extends any[]>(
@@ -226,6 +364,13 @@ declare module "node:timers" {
    * Cancel a `Timeout` scheduled by `setTimeout`.
    *
    * @param id `Timeout` handle or numeric timer ID to cancel.
+   * @example
+   * ```ts
+   * import { setTimeout, clearTimeout } from "node:timers";
+   *
+   * const id = setTimeout(() => console.log("never"), 1000);
+   * clearTimeout(id);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function clearTimeout(id: Timeout | string | number | undefined): void;
@@ -237,6 +382,23 @@ declare module "node:timers" {
    * @param delay Interval duration in milliseconds (default `1`).
    * @param args Additional arguments forwarded to `callback`.
    * @returns `Timeout` handle for cancellation or ref management.
+   * @example
+   * ```ts
+   * import { setInterval, clearInterval } from "node:timers";
+   *
+   * const id = setInterval(() => {
+   *   clearInterval(id);
+   * }, 10);
+   * ```
+   * @example
+   * ```ts
+   * import { setInterval, clearInterval } from "node:timers";
+   *
+   * const id = setInterval((msg: string) => {
+   *   console.log(msg);
+   *   clearInterval(id);
+   * }, 10, "tick");
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function setInterval<TArgs extends any[]>(
@@ -249,6 +411,13 @@ declare module "node:timers" {
    * Cancel a repeating `Timeout` scheduled by `setInterval`.
    *
    * @param id `Timeout` handle or numeric timer ID to cancel.
+   * @example
+   * ```ts
+   * import { setInterval, clearInterval } from "node:timers";
+   *
+   * const id = setInterval(() => {}, 50);
+   * clearInterval(id);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function clearInterval(id: Timeout | string | number | undefined): void;
@@ -259,6 +428,14 @@ declare module "node:timers" {
    * @param callback Function invoked on the immediate turn.
    * @param args Additional arguments forwarded to `callback`.
    * @returns `Immediate` handle for cancellation or ref management.
+   * @example
+   * ```ts
+   * import { setImmediate } from "node:timers";
+   *
+   * setImmediate((tag: string) => {
+   *   console.log(tag);
+   * }, "next-turn");
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function setImmediate<TArgs extends any[]>(
@@ -270,6 +447,13 @@ declare module "node:timers" {
    * Cancel an `Immediate` scheduled by `setImmediate`.
    *
    * @param id `Immediate` handle to cancel.
+   * @example
+   * ```ts
+   * import { setImmediate, clearImmediate } from "node:timers";
+   *
+   * const imm = setImmediate(() => console.log("never"));
+   * clearImmediate(imm);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function clearImmediate(id: Immediate | undefined): void;

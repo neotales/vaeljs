@@ -45,6 +45,13 @@ declare module "node:tty" {
      *
      * @param fd Numeric file descriptor (for example `0`).
      * @param options Optional stream configuration.
+     * @example
+     * ```ts
+     * import { ReadStream } from "node:tty";
+     *
+     * const stdin = new ReadStream(0);
+     * console.log(stdin.isTTY); // true
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(fd: number, options?: Record<string, unknown>);
@@ -54,39 +61,219 @@ declare module "node:tty" {
      *
      * @param mode `true` to enable raw mode, `false` to restore cooked mode.
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { ReadStream } from "node:tty";
+     *
+     * const input = new ReadStream(0);
+     * input.setRawMode(true);
+     * input.setRawMode(false);
+     * ```
      * @since 0.0.0-alpha.2
      */
     setRawMode(mode: boolean): this;
 
-    /** Set character encoding for emitted data chunks. @since 0.0.0-alpha.2 */
+    /**
+     * Set character encoding for emitted data chunks.
+     *
+     * @example
+     * ```ts
+     * import { ReadStream } from "node:tty";
+     *
+     * const input = new ReadStream(0);
+     * input.setEncoding("utf8");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setEncoding(encoding: string): this;
-    /** Pull buffered data from the stream. @since 0.0.0-alpha.2 */
+    /**
+     * Pull buffered data from the stream.
+     *
+     * @example
+     * ```ts
+     * import { ReadStream } from "node:tty";
+     *
+     * const input = new ReadStream(0);
+     * const chunk = input.read(16);
+     * console.log(chunk);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     read(size?: number): any;
-    /** Pause `"data"` event emission. @since 0.0.0-alpha.2 */
+    /**
+     * Pause `"data"` event emission.
+     *
+     * @example
+     * ```ts
+     * import { ReadStream } from "node:tty";
+     *
+     * const input = new ReadStream(0);
+     * input.pause();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     pause(): this;
-    /** Resume `"data"` event emission. @since 0.0.0-alpha.2 */
+    /**
+     * Resume `"data"` event emission.
+     *
+     * @example
+     * ```ts
+     * import { ReadStream } from "node:tty";
+     *
+     * const input = new ReadStream(0);
+     * input.resume();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resume(): this;
-    /** Destroy the stream. @since 0.0.0-alpha.2 */
+    /**
+     * Destroy the stream.
+     *
+     * @example
+     * ```ts
+     * import { ReadStream } from "node:tty";
+     *
+     * const input = new ReadStream(0);
+     * input.destroy();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     destroy(error?: Error): this;
-    /** Keep the event loop active while this stream is open. @since 0.0.0-alpha.2 */
+    /**
+     * Keep the event loop active while this stream is open.
+     *
+     * @example
+     * ```ts
+     * import { ReadStream } from "node:tty";
+     *
+     * const input = new ReadStream(0);
+     * input.ref();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     ref(): this;
-    /** Allow the event loop to exit if this stream is the only active handle. @since 0.0.0-alpha.2 */
+    /**
+     * Allow the event loop to exit if this stream is the only active handle.
+     *
+     * @example
+     * ```ts
+     * import { ReadStream } from "node:tty";
+     *
+     * const input = new ReadStream(0);
+     * input.unref();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     unref(): this;
-    /** Register an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register an event listener.
+     *
+     * @example
+     * ```ts
+     * import { ReadStream } from "node:tty";
+     *
+     * const input = new ReadStream(0);
+     * input.on("data", (chunk) => console.log(chunk));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     on(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Register a one-time event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register a one-time event listener.
+     *
+     * @example
+     * ```ts
+     * import { ReadStream } from "node:tty";
+     *
+     * const input = new ReadStream(0);
+     * input.once("end", () => console.log("EOF"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     once(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Remove an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Remove an event listener.
+     *
+     * @example
+     * ```ts
+     * import { ReadStream } from "node:tty";
+     *
+     * const input = new ReadStream(0);
+     * const onData = (chunk: unknown) => console.log(chunk);
+     * input.on("data", onData).off("data", onData);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     off(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Register an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register an event listener.
+     *
+     * @example
+     * ```ts
+     * import { ReadStream } from "node:tty";
+     *
+     * const input = new ReadStream(0);
+     * input.addListener("data", (chunk) => console.log(chunk));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     addListener(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Remove an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Remove an event listener.
+     *
+     * @example
+     * ```ts
+     * import { ReadStream } from "node:tty";
+     *
+     * const input = new ReadStream(0);
+     * const onData = (chunk: unknown) => console.log(chunk);
+     * input.addListener("data", onData).removeListener("data", onData);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     removeListener(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Remove all listeners for `eventName` or all events. @since 0.0.0-alpha.2 */
+    /**
+     * Remove all listeners for `eventName` or all events.
+     *
+     * @example
+     * ```ts
+     * import { ReadStream } from "node:tty";
+     *
+     * const input = new ReadStream(0);
+     * input.removeAllListeners("data");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     removeAllListeners(eventName?: string | symbol): this;
-    /** Synchronously emit an event. @since 0.0.0-alpha.2 */
+    /**
+     * Synchronously emit an event.
+     *
+     * @example
+     * ```ts
+     * import { ReadStream } from "node:tty";
+     *
+     * const input = new ReadStream(0);
+     * input.on("pause", () => console.log("paused"));
+     * input.emit("pause");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     emit(eventName: string | symbol, ...args: any[]): boolean;
-    /** Iterate asynchronously over input chunks. @since 0.0.0-alpha.2 */
+    /**
+     * Iterate asynchronously over input chunks.
+     *
+     * @example
+     * ```ts
+     * import { ReadStream } from "node:tty";
+     *
+     * const input = new ReadStream(0);
+     * for await (const chunk of input) {
+     *   console.log(chunk);
+     *   break;
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     [Symbol.asyncIterator](): AsyncIterableIterator<any>;
   }
 
@@ -111,6 +298,13 @@ declare module "node:tty" {
      * Construct a TTY `WriteStream` for file descriptor `fd`.
      *
      * @param fd Numeric file descriptor (for example `1` or `2`).
+     * @example
+     * ```ts
+     * import { WriteStream } from "node:tty";
+     *
+     * const stdout = new WriteStream(1);
+     * console.log(stdout.columns, stdout.rows);
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(fd: number);
@@ -121,6 +315,15 @@ declare module "node:tty" {
      * @param dir `-1` (left), `0` (entire line), or `1` (right).
      * @param callback Optional completion callback.
      * @returns `false` if the stream asks the caller to wait for `"drain"`, otherwise `true`.
+     * @example
+     * ```ts
+     * import { WriteStream } from "node:tty";
+     *
+     * const out = new WriteStream(1);
+     * out.clearLine(0, () => {
+     *   out.cursorTo(0);
+     * });
+     * ```
      * @since 0.0.0-alpha.2
      */
     clearLine(dir: Direction, callback?: () => void): boolean;
@@ -130,6 +333,13 @@ declare module "node:tty" {
      *
      * @param callback Optional completion callback.
      * @returns `false` if backpressure is active, otherwise `true`.
+     * @example
+     * ```ts
+     * import { WriteStream } from "node:tty";
+     *
+     * const out = new WriteStream(1);
+     * out.clearScreenDown();
+     * ```
      * @since 0.0.0-alpha.2
      */
     clearScreenDown(callback?: () => void): boolean;
@@ -141,6 +351,13 @@ declare module "node:tty" {
      * @param y Optional zero-based row index, or completion callback.
      * @param callback Optional completion callback.
      * @returns `false` if backpressure is active, otherwise `true`.
+     * @example
+     * ```ts
+     * import { WriteStream } from "node:tty";
+     *
+     * const out = new WriteStream(1);
+     * out.cursorTo(0, 0);
+     * ```
      * @since 0.0.0-alpha.2
      */
     cursorTo(x: number, y?: number | (() => void), callback?: () => void): boolean;
@@ -152,6 +369,13 @@ declare module "node:tty" {
      * @param dy Vertical row delta.
      * @param callback Optional completion callback.
      * @returns `false` if backpressure is active, otherwise `true`.
+     * @example
+     * ```ts
+     * import { WriteStream } from "node:tty";
+     *
+     * const out = new WriteStream(1);
+     * out.moveCursor(4, -1);
+     * ```
      * @since 0.0.0-alpha.2
      */
     moveCursor(dx: number, dy: number, callback?: () => void): boolean;
@@ -161,6 +385,13 @@ declare module "node:tty" {
      *
      * @param env Optional environment variable override map.
      * @returns Color bit depth.
+     * @example
+     * ```ts
+     * import { WriteStream } from "node:tty";
+     *
+     * const out = new WriteStream(1);
+     * console.log(out.getColorDepth({ COLORTERM: "truecolor" }));
+     * ```
      * @since 0.0.0-alpha.2
      */
     getColorDepth(env?: Record<string, string | undefined>): number;
@@ -171,6 +402,20 @@ declare module "node:tty" {
      * @param count Minimum color count or environment map.
      * @param env Optional environment variable override map.
      * @returns `true` if supported, otherwise `false`.
+     * @example
+     * ```ts
+     * import { WriteStream } from "node:tty";
+     *
+     * const out = new WriteStream(1);
+     * console.log(out.hasColors(256));
+     * ```
+     * @example
+     * ```ts
+     * import { WriteStream } from "node:tty";
+     *
+     * const out = new WriteStream(1);
+     * console.log(out.hasColors({ TERM: "xterm-256color" }));
+     * ```
      * @since 0.0.0-alpha.2
      */
     hasColors(count?: number, env?: Record<string, string | undefined>): boolean;
@@ -187,11 +432,37 @@ declare module "node:tty" {
      * Return `[columns, rows]` representing the current terminal dimensions.
      *
      * @returns Two-element `[columns, rows]` tuple.
+     * @example
+     * ```ts
+     * import { WriteStream } from "node:tty";
+     *
+     * const out = new WriteStream(1);
+     * const [cols, rows] = out.getWindowSize();
+     * console.log(`${cols}x${rows}`);
+     * ```
      * @since 0.0.0-alpha.2
      */
     getWindowSize(): [number, number];
 
-    /** Write data to the TTY stream. @since 0.0.0-alpha.2 */
+    /**
+     * Write data to the TTY stream.
+     *
+     * @example
+     * ```ts
+     * import { WriteStream } from "node:tty";
+     *
+     * const out = new WriteStream(1);
+     * out.write("hello\n");
+     * ```
+     * @example
+     * ```ts
+     * import { WriteStream } from "node:tty";
+     *
+     * const out = new WriteStream(1);
+     * out.write("status: ok\n", "utf8", () => console.log("flushed"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     write(chunk: string | Uint8Array, callback?: (error?: Error | null) => void): boolean;
     /** Write string data with explicit encoding to the TTY stream. @since 0.0.0-alpha.2 */
     write(
@@ -199,25 +470,134 @@ declare module "node:tty" {
       encoding: string,
       callback?: (error?: Error | null) => void,
     ): boolean;
-    /** Finish writing to the stream. @since 0.0.0-alpha.2 */
+    /**
+     * Finish writing to the stream.
+     *
+     * @example
+     * ```ts
+     * import { WriteStream } from "node:tty";
+     *
+     * const out = new WriteStream(1);
+     * out.end();
+     * ```
+     * @example
+     * ```ts
+     * import { WriteStream } from "node:tty";
+     *
+     * const out = new WriteStream(1);
+     * out.end("done\n", () => console.log("closed"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     end(callback?: () => void): this;
     /** Write a final chunk and finish the stream. @since 0.0.0-alpha.2 */
     end(chunk: string | Uint8Array, callback?: () => void): this;
-    /** Destroy the stream. @since 0.0.0-alpha.2 */
+    /**
+     * Destroy the stream.
+     *
+     * @example
+     * ```ts
+     * import { WriteStream } from "node:tty";
+     *
+     * const out = new WriteStream(1);
+     * out.destroy();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     destroy(error?: Error): this;
-    /** Register an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register an event listener.
+     *
+     * @example
+     * ```ts
+     * import { WriteStream } from "node:tty";
+     *
+     * const out = new WriteStream(1);
+     * out.on("resize", () => console.log(out.columns, out.rows));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     on(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Register a one-time event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register a one-time event listener.
+     *
+     * @example
+     * ```ts
+     * import { WriteStream } from "node:tty";
+     *
+     * const out = new WriteStream(1);
+     * out.once("drain", () => console.log("drained"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     once(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Remove an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Remove an event listener.
+     *
+     * @example
+     * ```ts
+     * import { WriteStream } from "node:tty";
+     *
+     * const out = new WriteStream(1);
+     * const onResize = () => console.log("resized");
+     * out.on("resize", onResize).off("resize", onResize);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     off(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Register an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register an event listener.
+     *
+     * @example
+     * ```ts
+     * import { WriteStream } from "node:tty";
+     *
+     * const out = new WriteStream(1);
+     * out.addListener("resize", () => console.log(out.getWindowSize()));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     addListener(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Remove an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Remove an event listener.
+     *
+     * @example
+     * ```ts
+     * import { WriteStream } from "node:tty";
+     *
+     * const out = new WriteStream(1);
+     * const onResize = () => {};
+     * out.addListener("resize", onResize).removeListener("resize", onResize);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     removeListener(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Remove all listeners for `eventName` or all events. @since 0.0.0-alpha.2 */
+    /**
+     * Remove all listeners for `eventName` or all events.
+     *
+     * @example
+     * ```ts
+     * import { WriteStream } from "node:tty";
+     *
+     * const out = new WriteStream(1);
+     * out.removeAllListeners("resize");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     removeAllListeners(eventName?: string | symbol): this;
-    /** Synchronously emit an event. @since 0.0.0-alpha.2 */
+    /**
+     * Synchronously emit an event.
+     *
+     * @example
+     * ```ts
+     * import { WriteStream } from "node:tty";
+     *
+     * const out = new WriteStream(1);
+     * out.on("resize", () => console.log("resized"));
+     * out.emit("resize");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     emit(eventName: string | symbol, ...args: any[]): boolean;
   }
 
@@ -226,6 +606,14 @@ declare module "node:tty" {
    *
    * @param fd Numeric file descriptor (for example `0`, `1`, or `2`).
    * @returns `true` if `fd` is associated with a TTY, otherwise `false`.
+   * @example
+   * ```ts
+   * import { isatty } from "node:tty";
+   *
+   * if (isatty(1)) {
+   *   console.log("Interactive terminal attached to stdout");
+   * }
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isatty(fd: number): boolean;

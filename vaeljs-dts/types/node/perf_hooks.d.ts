@@ -57,11 +57,54 @@ declare module "node:perf_hooks" {
    * @since 0.0.0-alpha.2
    */
   export interface PerformanceObserverEntryList {
-    /** Return all observed entries in chronological order. @since 0.0.0-alpha.2 */
+    /**
+     * Return all observed entries in chronological order.
+     *
+     * @example
+     * ```ts
+     * import { PerformanceObserver } from "node:perf_hooks";
+     *
+     * const observer = new PerformanceObserver((list) => {
+     *   for (const entry of list.getEntries()) {
+     *     console.log(entry.name, entry.duration);
+     *   }
+     * });
+     * observer.observe({ entryTypes: ["mark"] });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getEntries(): PerformanceEntry[];
-    /** Return observed entries matching `name` and optional `type`. @since 0.0.0-alpha.2 */
+    /**
+     * Return observed entries matching `name` and optional `type`.
+     *
+     * @example
+     * ```ts
+     * import { PerformanceObserver } from "node:perf_hooks";
+     *
+     * const observer = new PerformanceObserver((list) => {
+     *   const matches = list.getEntriesByName("init", "mark");
+     *   console.log(matches.length);
+     * });
+     * observer.observe({ entryTypes: ["mark"] });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getEntriesByName(name: string, type?: string): PerformanceEntry[];
-    /** Return observed entries matching `type`. @since 0.0.0-alpha.2 */
+    /**
+     * Return observed entries matching `type`.
+     *
+     * @example
+     * ```ts
+     * import { PerformanceObserver } from "node:perf_hooks";
+     *
+     * const observer = new PerformanceObserver((list) => {
+     *   const measures = list.getEntriesByType("measure");
+     *   console.log(measures.length);
+     * });
+     * observer.observe({ entryTypes: ["measure"] });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getEntriesByType(type: string): PerformanceEntry[];
   }
 
@@ -138,6 +181,13 @@ declare module "node:perf_hooks" {
      * Return a plain JSON-serializable representation of this entry.
      *
      * @returns Entry summary object.
+     * @example
+     * ```ts
+     * import { performance } from "node:perf_hooks";
+     *
+     * const mark = performance.mark("checkpoint");
+     * console.log(JSON.stringify(mark.toJSON()));
+     * ```
      * @since 0.0.0-alpha.2
      */
     toJSON(): {
@@ -165,6 +215,13 @@ declare module "node:perf_hooks" {
      *
      * @param name Mark identifier.
      * @param options Optional mark timestamp and detail payload.
+     * @example
+     * ```ts
+     * import { PerformanceMark } from "node:perf_hooks";
+     *
+     * const mark = new PerformanceMark("task:start", { detail: { step: 1 } });
+     * console.log(mark.name, mark.entryType, mark.detail);
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(name: string, options?: PerformanceMarkOptions);
@@ -194,6 +251,15 @@ declare module "node:perf_hooks" {
      * Construct a `PerformanceObserver`.
      *
      * @param callback Callback invoked with matching performance entries.
+     * @example
+     * ```ts
+     * import { PerformanceObserver } from "node:perf_hooks";
+     *
+     * const observer = new PerformanceObserver((list) => {
+     *   console.log(list.getEntries().length);
+     * });
+     * observer.observe({ entryTypes: ["measure"] });
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(callback: PerformanceObserverCallback);
@@ -202,6 +268,16 @@ declare module "node:perf_hooks" {
      * Begin observing entries matching `options`.
      *
      * @param options Entry type filter and buffering configuration.
+     * @example
+     * ```ts
+     * import { PerformanceObserver, performance } from "node:perf_hooks";
+     *
+     * const observer = new PerformanceObserver((list) => {
+     *   console.log(list.getEntries().map((e) => e.name));
+     * });
+     * observer.observe({ type: "mark", buffered: true });
+     * performance.mark("ready");
+     * ```
      * @since 0.0.0-alpha.2
      */
     observe(options: PerformanceObserverObserveOptions): void;
@@ -209,6 +285,14 @@ declare module "node:perf_hooks" {
     /**
      * Stop receiving performance entry notifications.
      *
+     * @example
+     * ```ts
+     * import { PerformanceObserver } from "node:perf_hooks";
+     *
+     * const observer = new PerformanceObserver(() => {});
+     * observer.observe({ entryTypes: ["mark"] });
+     * observer.disconnect();
+     * ```
      * @since 0.0.0-alpha.2
      */
     disconnect(): void;
@@ -217,6 +301,16 @@ declare module "node:perf_hooks" {
      * Drain and return any queued entries not yet delivered to the callback.
      *
      * @returns Array of buffered `PerformanceEntry` items.
+     * @example
+     * ```ts
+     * import { PerformanceObserver, performance } from "node:perf_hooks";
+     *
+     * const observer = new PerformanceObserver(() => {});
+     * observer.observe({ entryTypes: ["mark"] });
+     * performance.mark("queued");
+     * const pending = observer.takeRecords();
+     * console.log(pending.length);
+     * ```
      * @since 0.0.0-alpha.2
      */
     takeRecords(): PerformanceEntry[];
@@ -230,27 +324,136 @@ declare module "node:perf_hooks" {
   export interface Performance {
     /** High-resolution Unix epoch origin timestamp in milliseconds. @since 0.0.0-alpha.2 */
     readonly timeOrigin: number;
-    /** Return current high-resolution monotonic timestamp in milliseconds. @since 0.0.0-alpha.2 */
+    /**
+     * Return current high-resolution monotonic timestamp in milliseconds.
+     *
+     * @example
+     * ```ts
+     * import { performance } from "node:perf_hooks";
+     *
+     * const t0 = performance.now();
+     * const t1 = performance.now();
+     * console.log(t1 - t0);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     now(): number;
-    /** Record a named timestamp mark in the performance timeline. @since 0.0.0-alpha.2 */
+    /**
+     * Record a named timestamp mark in the performance timeline.
+     *
+     * @example
+     * ```ts
+     * import { performance } from "node:perf_hooks";
+     *
+     * const mark = performance.mark("db:start", { detail: { query: "SELECT 1" } });
+     * console.log(mark.startTime);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     mark(name: string, options?: PerformanceMarkOptions): PerformanceMark;
-    /** Record a duration measurement between marks or timestamps. @since 0.0.0-alpha.2 */
+    /**
+     * Record a duration measurement between marks or timestamps.
+     *
+     * @example
+     * ```ts
+     * import { performance } from "node:perf_hooks";
+     *
+     * performance.mark("a");
+     * performance.mark("b");
+     * const entry = performance.measure("a-to-b", "a", "b");
+     * console.log(entry.duration);
+     * ```
+     * @example
+     * ```ts
+     * import { performance } from "node:perf_hooks";
+     *
+     * const start = performance.now();
+     * const entry = performance.measure("explicit", { start, duration: 12.5 });
+     * console.log(entry.duration); // 12.5
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     measure(
       name: string,
       startOrMeasureOptions?: string | PerformanceMeasureOptions,
       endMark?: string,
     ): PerformanceMeasure;
-    /** Remove named mark(s) or all marks from the timeline. @since 0.0.0-alpha.2 */
+    /**
+     * Remove named mark(s) or all marks from the timeline.
+     *
+     * @example
+     * ```ts
+     * import { performance } from "node:perf_hooks";
+     *
+     * performance.mark("temp");
+     * performance.clearMarks("temp");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     clearMarks(name?: string): void;
-    /** Remove named measure(s) or all measures from the timeline. @since 0.0.0-alpha.2 */
+    /**
+     * Remove named measure(s) or all measures from the timeline.
+     *
+     * @example
+     * ```ts
+     * import { performance } from "node:perf_hooks";
+     *
+     * performance.measure("op");
+     * performance.clearMeasures("op");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     clearMeasures(name?: string): void;
-    /** Return all recorded entries in chronological order. @since 0.0.0-alpha.2 */
+    /**
+     * Return all recorded entries in chronological order.
+     *
+     * @example
+     * ```ts
+     * import { performance } from "node:perf_hooks";
+     *
+     * performance.mark("step-1");
+     * console.log(performance.getEntries().length);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getEntries(): PerformanceEntry[];
-    /** Return recorded entries matching `name` and optional `type`. @since 0.0.0-alpha.2 */
+    /**
+     * Return recorded entries matching `name` and optional `type`.
+     *
+     * @example
+     * ```ts
+     * import { performance } from "node:perf_hooks";
+     *
+     * performance.mark("render");
+     * console.log(performance.getEntriesByName("render", "mark").length);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getEntriesByName(name: string, type?: string): PerformanceEntry[];
-    /** Return recorded entries matching `type`. @since 0.0.0-alpha.2 */
+    /**
+     * Return recorded entries matching `type`.
+     *
+     * @example
+     * ```ts
+     * import { performance } from "node:perf_hooks";
+     *
+     * performance.mark("boot");
+     * console.log(performance.getEntriesByType("mark").length);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getEntriesByType(type: string): PerformanceEntry[];
-    /** Return a JSON representation containing `timeOrigin`. @since 0.0.0-alpha.2 */
+    /**
+     * Return a JSON representation containing `timeOrigin`.
+     *
+     * @example
+     * ```ts
+     * import { performance } from "node:perf_hooks";
+     *
+     * console.log(performance.toJSON().timeOrigin);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     toJSON(): { timeOrigin: number };
   }
 
@@ -284,13 +487,63 @@ declare module "node:perf_hooks" {
     readonly exceeds: number;
     /** Map of recorded percentile buckets to nanosecond values. @since 0.0.0-alpha.2 */
     readonly percentiles: Map<number, number>;
-    /** Start collecting event-loop delay samples. @since 0.0.0-alpha.2 */
+    /**
+     * Start collecting event-loop delay samples.
+     *
+     * @example
+     * ```ts
+     * import { monitorEventLoopDelay } from "node:perf_hooks";
+     *
+     * const histogram = monitorEventLoopDelay({ resolution: 20 });
+     * console.log(histogram.enable());
+     * histogram.disable();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     enable(): boolean;
-    /** Stop collecting event-loop delay samples. @since 0.0.0-alpha.2 */
+    /**
+     * Stop collecting event-loop delay samples.
+     *
+     * @example
+     * ```ts
+     * import { monitorEventLoopDelay } from "node:perf_hooks";
+     *
+     * const histogram = monitorEventLoopDelay();
+     * histogram.enable();
+     * console.log(histogram.disable());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     disable(): boolean;
-    /** Reset all collected histogram statistics. @since 0.0.0-alpha.2 */
+    /**
+     * Reset all collected histogram statistics.
+     *
+     * @example
+     * ```ts
+     * import { monitorEventLoopDelay } from "node:perf_hooks";
+     *
+     * const histogram = monitorEventLoopDelay();
+     * histogram.enable();
+     * histogram.reset();
+     * histogram.disable();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     reset(): void;
-    /** Return the delay value at the given `percentile` (`0 < percentile <= 100`). @since 0.0.0-alpha.2 */
+    /**
+     * Return the delay value at the given `percentile` (`0 < percentile <= 100`).
+     *
+     * @example
+     * ```ts
+     * import { monitorEventLoopDelay } from "node:perf_hooks";
+     *
+     * const histogram = monitorEventLoopDelay();
+     * histogram.enable();
+     * console.log(histogram.percentile(99));
+     * histogram.disable();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     percentile(percentile: number): number;
   }
 
@@ -313,6 +566,15 @@ declare module "node:perf_hooks" {
    *
    * @param options Optional sampling resolution configuration.
    * @returns An `IntervalHistogram` monitor (call `.enable()` to begin sampling).
+   * @example
+   * ```ts
+   * import { monitorEventLoopDelay } from "node:perf_hooks";
+   *
+   * const h = monitorEventLoopDelay({ resolution: 10 });
+   * h.enable();
+   * console.log(h.mean, h.max);
+   * h.disable();
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function monitorEventLoopDelay(options?: EventLoopDelayMonitorOptions): IntervalHistogram;

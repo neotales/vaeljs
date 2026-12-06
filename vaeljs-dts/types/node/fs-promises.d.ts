@@ -100,6 +100,13 @@ declare module "node:fs/promises" {
      * Return `true` if the entry is a regular file.
      *
      * @returns `true` for a regular file, otherwise `false`.
+     * @example
+     * ```ts
+     * import { stat } from "node:fs/promises";
+     *
+     * const s = await stat("/etc/hosts");
+     * console.log(s.isFile());
+     * ```
      * @since 0.0.0-alpha.0
      */
     isFile(): boolean;
@@ -107,6 +114,13 @@ declare module "node:fs/promises" {
      * Return `true` if the entry is a directory.
      *
      * @returns `true` for a directory, otherwise `false`.
+     * @example
+     * ```ts
+     * import { stat } from "node:fs/promises";
+     *
+     * const s = await stat("/tmp");
+     * console.log(s.isDirectory()); // true
+     * ```
      * @since 0.0.0-alpha.0
      */
     isDirectory(): boolean;
@@ -114,6 +128,13 @@ declare module "node:fs/promises" {
      * Return `true` if the entry is a symbolic link.
      *
      * @returns `true` for a symbolic link, otherwise `false`.
+     * @example
+     * ```ts
+     * import { lstat } from "node:fs/promises";
+     *
+     * const s = await lstat("/tmp");
+     * console.log(s.isSymbolicLink());
+     * ```
      * @since 0.0.0-alpha.0
      */
     isSymbolicLink(): boolean;
@@ -121,6 +142,13 @@ declare module "node:fs/promises" {
      * Return `true` if the entry is a FIFO (named pipe).
      *
      * @returns `true` for a FIFO, otherwise `false`.
+     * @example
+     * ```ts
+     * import { stat } from "node:fs/promises";
+     *
+     * const s = await stat("/tmp");
+     * console.log(s.isFIFO()); // false
+     * ```
      * @since 0.0.0-alpha.2
      */
     isFIFO(): boolean;
@@ -128,6 +156,13 @@ declare module "node:fs/promises" {
      * Return `true` if the entry is a socket.
      *
      * @returns `true` for a socket, otherwise `false`.
+     * @example
+     * ```ts
+     * import { stat } from "node:fs/promises";
+     *
+     * const s = await stat("/tmp");
+     * console.log(s.isSocket()); // false
+     * ```
      * @since 0.0.0-alpha.2
      */
     isSocket(): boolean;
@@ -135,6 +170,13 @@ declare module "node:fs/promises" {
      * Return `true` if the entry is a block device.
      *
      * @returns `true` for a block device, otherwise `false`.
+     * @example
+     * ```ts
+     * import { stat } from "node:fs/promises";
+     *
+     * const s = await stat("/tmp");
+     * console.log(s.isBlockDevice()); // false
+     * ```
      * @since 0.0.0-alpha.2
      */
     isBlockDevice(): boolean;
@@ -142,6 +184,13 @@ declare module "node:fs/promises" {
      * Return `true` if the entry is a character device.
      *
      * @returns `true` for a character device, otherwise `false`.
+     * @example
+     * ```ts
+     * import { stat } from "node:fs/promises";
+     *
+     * const s = await stat("/dev/null");
+     * console.log(s.isCharacterDevice());
+     * ```
      * @since 0.0.0-alpha.2
      */
     isCharacterDevice(): boolean;
@@ -169,6 +218,13 @@ declare module "node:fs/promises" {
      * Return `true` if the entry is a regular file.
      *
      * @returns `true` for a regular file, otherwise `false`.
+     * @example
+     * ```ts
+     * import { readdir } from "node:fs/promises";
+     *
+     * const entries = await readdir("/tmp", { withFileTypes: true });
+     * console.log(entries.filter((e) => e.isFile()).map((e) => e.name));
+     * ```
      * @since 0.0.0-alpha.0
      */
     isFile(): boolean;
@@ -176,6 +232,13 @@ declare module "node:fs/promises" {
      * Return `true` if the entry is a directory.
      *
      * @returns `true` for a directory, otherwise `false`.
+     * @example
+     * ```ts
+     * import { readdir } from "node:fs/promises";
+     *
+     * const entries = await readdir("/tmp", { withFileTypes: true });
+     * console.log(entries.filter((e) => e.isDirectory()).map((e) => e.name));
+     * ```
      * @since 0.0.0-alpha.0
      */
     isDirectory(): boolean;
@@ -183,6 +246,13 @@ declare module "node:fs/promises" {
      * Return `true` if the entry is a symbolic link.
      *
      * @returns `true` for a symbolic link, otherwise `false`.
+     * @example
+     * ```ts
+     * import { readdir } from "node:fs/promises";
+     *
+     * const entries = await readdir("/tmp", { withFileTypes: true });
+     * console.log(entries.some((e) => e.isSymbolicLink()));
+     * ```
      * @since 0.0.0-alpha.0
      */
     isSymbolicLink(): boolean;
@@ -254,6 +324,14 @@ declare module "node:fs/promises" {
      * @param type Event type (`"abort"`).
      * @param listener Callback invoked on abort.
      * @param options Optional listener options.
+     * @example
+     * ```ts
+     * import type { AbortSignalLike } from "node:fs/promises";
+     *
+     * const ac = new AbortController();
+     * const signal: AbortSignalLike = ac.signal;
+     * signal.addEventListener("abort", () => console.log("watch stopped"), { once: true });
+     * ```
      * @since 0.0.0-alpha.2
      */
     addEventListener(type: string, listener: (...args: any[]) => void, options?: { once?: boolean }): void;
@@ -262,6 +340,16 @@ declare module "node:fs/promises" {
      *
      * @param type Event type (`"abort"`).
      * @param listener Callback to remove.
+     * @example
+     * ```ts
+     * import type { AbortSignalLike } from "node:fs/promises";
+     *
+     * const ac = new AbortController();
+     * const signal: AbortSignalLike = ac.signal;
+     * const onAbort = () => console.log("aborted");
+     * signal.addEventListener("abort", onAbort);
+     * signal.removeEventListener?.("abort", onAbort);
+     * ```
      * @since 0.0.0-alpha.2
      */
     removeEventListener?(type: string, listener: (...args: any[]) => void): void;
@@ -349,14 +437,47 @@ declare module "node:fs/promises" {
   export interface FileHandle {
     /** Underlying numeric file descriptor. @since 0.0.0-alpha.2 */
     readonly fd: number;
-    /** Read bytes from the file handle into `buffer`. @since 0.0.0-alpha.2 */
+    /**
+     * Read bytes from the file handle into `buffer`.
+     *
+     * @example
+     * ```ts
+     * import { open } from "node:fs/promises";
+     *
+     * await using handle = await open("/etc/hosts", "r");
+     * const buf = new Uint8Array(64);
+     * const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
+     * console.log(bytesRead);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     read<T extends ArrayBufferView>(
       buffer: T,
       offset?: number | null,
       length?: number | null,
       position?: number | null,
     ): Promise<FileReadResult<T>>;
-    /** Write bytes from `buffer` to the file handle. @since 0.0.0-alpha.2 */
+    /**
+     * Write bytes from `buffer` to the file handle.
+     *
+     * @example
+     * ```ts
+     * import { open } from "node:fs/promises";
+     *
+     * await using handle = await open("/tmp/vael-fh.bin", "w");
+     * const { bytesWritten } = await handle.write(new Uint8Array([1, 2, 3]), 0, 3, 0);
+     * console.log(bytesWritten); // 3
+     * ```
+     * @example
+     * ```ts
+     * import { open } from "node:fs/promises";
+     *
+     * await using handle = await open("/tmp/vael-fh.txt", "w");
+     * const { bytesWritten } = await handle.write("hello", 0, "utf8");
+     * console.log(bytesWritten); // 5
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     write<T extends ArrayBufferView>(
       buffer: T,
       offset?: number | null,
@@ -365,33 +486,157 @@ declare module "node:fs/promises" {
     ): Promise<FileWriteResult<T>>;
     /** Write string `data` to the file handle. @since 0.0.0-alpha.2 */
     write(data: string, position?: number | null, encoding?: TextEncoding): Promise<FileWriteResult<string>>;
-    /** Read remaining contents of the handle as bytes. @since 0.0.0-alpha.2 */
+    /**
+     * Read remaining contents of the handle as bytes.
+     *
+     * @example
+     * ```ts
+     * import { open } from "node:fs/promises";
+     *
+     * await using handle = await open("/etc/hosts", "r");
+     * const raw = await handle.readFile();
+     * console.log(raw.byteLength);
+     * ```
+     * @example
+     * ```ts
+     * import { open } from "node:fs/promises";
+     *
+     * await using handle = await open("/etc/hosts", "r");
+     * const text = await handle.readFile("utf8");
+     * console.log(text.length);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     readFile(options?: { encoding?: null | undefined } | null): Promise<Uint8Array>;
     /** Read remaining contents of the handle as a decoded string. @since 0.0.0-alpha.2 */
     readFile(options: TextEncoding | { encoding: TextEncoding }): Promise<string>;
-    /** Write `data` to the file handle. @since 0.0.0-alpha.2 */
+    /**
+     * Write `data` to the file handle.
+     *
+     * @example
+     * ```ts
+     * import { open } from "node:fs/promises";
+     *
+     * await using handle = await open("/tmp/vael-fh-write.txt", "w");
+     * await handle.writeFile("payload", "utf8");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     writeFile(
       data: string | Uint8Array | ArrayBufferView,
       options?: TextEncoding | { encoding?: TextEncoding | null },
     ): Promise<void>;
-    /** Append `data` to the file handle. @since 0.0.0-alpha.2 */
+    /**
+     * Append `data` to the file handle.
+     *
+     * @example
+     * ```ts
+     * import { open } from "node:fs/promises";
+     *
+     * await using handle = await open("/tmp/vael-fh-append.txt", "a");
+     * await handle.appendFile("line\n", "utf8");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     appendFile(
       data: string | Uint8Array | ArrayBufferView,
       options?: TextEncoding | { encoding?: TextEncoding | null },
     ): Promise<void>;
-    /** Return `Stats` for the open file handle. @since 0.0.0-alpha.2 */
+    /**
+     * Return `Stats` for the open file handle.
+     *
+     * @example
+     * ```ts
+     * import { open } from "node:fs/promises";
+     *
+     * await using handle = await open("/etc/hosts", "r");
+     * console.log((await handle.stat()).size);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     stat(): Promise<Stats>;
-    /** Flush modified file data and metadata to disk. @since 0.0.0-alpha.2 */
+    /**
+     * Flush modified file data and metadata to disk.
+     *
+     * @example
+     * ```ts
+     * import { open } from "node:fs/promises";
+     *
+     * await using handle = await open("/tmp/vael-sync.txt", "w");
+     * await handle.writeFile("important", "utf8");
+     * await handle.sync();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     sync(): Promise<void>;
-    /** Flush modified file data (without metadata) to disk. @since 0.0.0-alpha.2 */
+    /**
+     * Flush modified file data (without metadata) to disk.
+     *
+     * @example
+     * ```ts
+     * import { open } from "node:fs/promises";
+     *
+     * await using handle = await open("/tmp/vael-datasync.txt", "w");
+     * await handle.writeFile("data", "utf8");
+     * await handle.datasync();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     datasync(): Promise<void>;
-    /** Truncate or extend the file to `len` bytes (default `0`). @since 0.0.0-alpha.2 */
+    /**
+     * Truncate or extend the file to `len` bytes (default `0`).
+     *
+     * @example
+     * ```ts
+     * import { open } from "node:fs/promises";
+     *
+     * await using handle = await open("/tmp/vael-trunc.txt", "w+");
+     * await handle.writeFile("abcdef", "utf8");
+     * await handle.truncate(3);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     truncate(len?: number): Promise<void>;
-    /** Change file permissions on the open handle. @since 0.0.0-alpha.2 */
+    /**
+     * Change file permissions on the open handle.
+     *
+     * @example
+     * ```ts
+     * import { open } from "node:fs/promises";
+     *
+     * await using handle = await open("/tmp/vael-chmod.txt", "w");
+     * await handle.chmod(0o600);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     chmod(mode: string | number): Promise<void>;
-    /** Close the file handle. @since 0.0.0-alpha.2 */
+    /**
+     * Close the file handle.
+     *
+     * @example
+     * ```ts
+     * import { open } from "node:fs/promises";
+     *
+     * const handle = await open("/etc/hosts", "r");
+     * await handle.close();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     close(): Promise<void>;
-    /** Close the file handle automatically on `await using`. @since 0.0.0-alpha.2 */
+    /**
+     * Close the file handle automatically on `await using`.
+     *
+     * @example
+     * ```ts
+     * import { open } from "node:fs/promises";
+     *
+     * {
+     *   await using handle = await open("/etc/hosts", "r");
+     *   console.log(handle.fd);
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     [Symbol.asyncDispose](): Promise<void>;
   }
 
@@ -409,6 +654,13 @@ declare module "node:fs/promises" {
    *
    * const bytes = await readFile("/etc/hosts");
    * console.log(bytes.byteLength);
+   * ```
+   * @example
+   * ```ts
+   * import { readFile } from "node:fs/promises";
+   *
+   * const text = await readFile("/etc/hosts", { encoding: "utf8" });
+   * console.log(text.length);
    * ```
    * @since 0.0.0-alpha.0
    */
@@ -452,6 +704,12 @@ declare module "node:fs/promises" {
    * @returns Promise resolving when the append completes.
    * @throws {TypeError} on invalid argument types or unknown encoding (`ERR_UNKNOWN_ENCODING`).
    * @throws {Error} with `code` `"ENOENT"`, `"EACCES"`, `"EISDIR"`, `"EINVAL"`, or `"EIO"`.
+   * @example
+   * ```ts
+   * import { appendFile } from "node:fs/promises";
+   *
+   * await appendFile("/tmp/vael-log.txt", "entry\n", "utf8");
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function appendFile(path: PathInput, data: string | Uint8Array | ArrayBufferView, options?: TextEncoding | { encoding?: TextEncoding | null }): Promise<void>;
@@ -479,6 +737,13 @@ declare module "node:fs/promises" {
    * @returns Promise resolving to `Stats` for the entry itself (including symlinks).
    * @throws {TypeError} when `path` has an invalid type.
    * @throws {Error} with `code` `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * @example
+   * ```ts
+   * import { lstat } from "node:fs/promises";
+   *
+   * const info = await lstat("/tmp");
+   * console.log(info.isSymbolicLink());
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function lstat(path: PathInput): Promise<Stats>;
@@ -496,6 +761,13 @@ declare module "node:fs/promises" {
    *
    * const names = await readdir("/tmp");
    * console.log(names.length);
+   * ```
+   * @example
+   * ```ts
+   * import { readdir } from "node:fs/promises";
+   *
+   * const entries = await readdir("/tmp", { withFileTypes: true });
+   * console.log(entries.map((e) => e.name));
    * ```
    * @since 0.0.0-alpha.0
    */
@@ -519,6 +791,12 @@ declare module "node:fs/promises" {
    * @returns Promise resolving when the directory exists.
    * @throws {TypeError} when `path` has an invalid type.
    * @throws {Error} with `code` `"EEXIST"`, `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * @example
+   * ```ts
+   * import { mkdir } from "node:fs/promises";
+   *
+   * await mkdir("/tmp/vael-app/logs", { recursive: true });
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function mkdir(path: PathInput, options?: { recursive?: boolean }): Promise<void>;
@@ -530,6 +808,12 @@ declare module "node:fs/promises" {
    * @returns Promise resolving when removal completes.
    * @throws {TypeError} when `path` has an invalid type.
    * @throws {Error} with `code` `"ENOENT"` (unless `force: true`), `"EISDIR"`, `"ENOTEMPTY"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * @example
+   * ```ts
+   * import { rm } from "node:fs/promises";
+   *
+   * await rm("/tmp/vael-app", { recursive: true, force: true });
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function rm(path: PathInput, options?: { recursive?: boolean; force?: boolean }): Promise<void>;
@@ -540,6 +824,13 @@ declare module "node:fs/promises" {
    * @returns Promise resolving when the entry is removed.
    * @throws {TypeError} when `path` has an invalid type.
    * @throws {Error} with `code` `"ENOENT"`, `"EISDIR"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * @example
+   * ```ts
+   * import { unlink, writeFile } from "node:fs/promises";
+   *
+   * await writeFile("/tmp/vael-temp.txt", "tmp");
+   * await unlink("/tmp/vael-temp.txt");
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function unlink(path: PathInput): Promise<void>;
@@ -551,6 +842,13 @@ declare module "node:fs/promises" {
    * @returns Promise resolving when the rename completes.
    * @throws {TypeError} when `oldPath` or `newPath` has an invalid type.
    * @throws {Error} with `code` `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * @example
+   * ```ts
+   * import { rename, writeFile } from "node:fs/promises";
+   *
+   * await writeFile("/tmp/vael-old.txt", "data");
+   * await rename("/tmp/vael-old.txt", "/tmp/vael-new.txt");
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function rename(oldPath: PathInput, newPath: PathInput): Promise<void>;
@@ -563,6 +861,13 @@ declare module "node:fs/promises" {
    * @returns Promise resolving when the copy completes.
    * @throws {TypeError} when `src` or `dest` has an invalid type.
    * @throws {Error} with `code` `"ENOENT"`, `"EEXIST"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * @example
+   * ```ts
+   * import { constants, copyFile, writeFile } from "node:fs/promises";
+   *
+   * await writeFile("/tmp/vael-src.txt", "copy");
+   * await copyFile("/tmp/vael-src.txt", "/tmp/vael-dst.txt", constants.COPYFILE_EXCL);
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function copyFile(src: PathInput, dest: PathInput, mode?: number): Promise<void>;
@@ -573,6 +878,12 @@ declare module "node:fs/promises" {
    * @returns Promise resolving to the canonicalized path string.
    * @throws {TypeError} when `path` has an invalid type.
    * @throws {Error} with `code` `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * @example
+   * ```ts
+   * import { realpath } from "node:fs/promises";
+   *
+   * console.log(await realpath("/tmp"));
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function realpath(path: PathInput): Promise<string>;
@@ -604,6 +915,13 @@ declare module "node:fs/promises" {
    * @param flags Open flags string or numeric bitmask (default `"r"`).
    * @param mode POSIX file permissions when creating a file (default `0o666`).
    * @returns Promise resolving to an open `FileHandle`.
+   * @example
+   * ```ts
+   * import { open } from "node:fs/promises";
+   *
+   * await using fh = await open("/etc/hosts", "r");
+   * console.log((await fh.stat()).size);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function open(
@@ -617,6 +935,12 @@ declare module "node:fs/promises" {
    * @param path Filesystem path or `file://` URL.
    * @param mode Optional accessibility bitmask (`F_OK`, `R_OK`, `W_OK`, `X_OK`, default `F_OK`).
    * @returns Promise resolving if accessible, or rejecting on failure.
+   * @example
+   * ```ts
+   * import { access, constants } from "node:fs/promises";
+   *
+   * await access("/etc/hosts", constants.R_OK);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function access(path: PathInput, mode?: number): Promise<void>;
@@ -627,6 +951,12 @@ declare module "node:fs/promises" {
    * @param path Symbolic link path to create.
    * @param type Optional Windows symlink hint (`"dir"`, `"file"`, or `"junction"`).
    * @returns Promise resolving when the symlink is created.
+   * @example
+   * ```ts
+   * import { symlink } from "node:fs/promises";
+   *
+   * await symlink("/etc/hosts", "/tmp/vael-hosts-link", "file");
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function symlink(
@@ -640,6 +970,20 @@ declare module "node:fs/promises" {
    * @param path Symbolic link path or `file://` URL.
    * @param options Optional encoding (`"utf8"` default).
    * @returns Promise resolving to the symlink target string.
+   * @example
+   * ```ts
+   * import { readlink } from "node:fs/promises";
+   *
+   * const target = await readlink("/tmp/vael-hosts-link");
+   * console.log(target);
+   * ```
+   * @example
+   * ```ts
+   * import { readlink } from "node:fs/promises";
+   *
+   * const raw = await readlink("/tmp/vael-hosts-link", "buffer");
+   * console.log(raw.byteLength);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function readlink(
@@ -664,6 +1008,13 @@ declare module "node:fs/promises" {
    * @param path Filesystem path or `file://` URL.
    * @param mode Numeric or octal string file mode.
    * @returns Promise resolving when permissions are updated.
+   * @example
+   * ```ts
+   * import { chmod, writeFile } from "node:fs/promises";
+   *
+   * await writeFile("/tmp/vael-script.sh", "#!/bin/sh\n");
+   * await chmod("/tmp/vael-script.sh", 0o755);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function chmod(path: PathInput, mode: string | number): Promise<void>;
@@ -674,6 +1025,12 @@ declare module "node:fs/promises" {
    * @param dest Destination path.
    * @param options Optional copy behavior (`recursive`, `force`, `filter`, etc.).
    * @returns Promise resolving when the copy completes.
+   * @example
+   * ```ts
+   * import { cp } from "node:fs/promises";
+   *
+   * await cp("/tmp/vael-src-dir", "/tmp/vael-dst-dir", { recursive: true, force: true });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function cp(src: PathInput, dest: PathInput, options?: CpOptions): Promise<void>;
@@ -683,6 +1040,13 @@ declare module "node:fs/promises" {
    * @param path Filesystem path or `file://` URL.
    * @param len Target byte length (default `0`).
    * @returns Promise resolving when truncation completes.
+   * @example
+   * ```ts
+   * import { truncate, writeFile } from "node:fs/promises";
+   *
+   * await writeFile("/tmp/vael-trunc.txt", "hello world");
+   * await truncate("/tmp/vael-trunc.txt", 5);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function truncate(path: PathInput, len?: number): Promise<void>;
@@ -692,6 +1056,16 @@ declare module "node:fs/promises" {
    * @param filename File or directory path to watch.
    * @param options Optional watch settings or encoding string.
    * @returns Async iterator of `FileChangeInfo` events.
+   * @example
+   * ```ts
+   * import { watch } from "node:fs/promises";
+   *
+   * const ac = new AbortController();
+   * for await (const ev of watch("/tmp", { signal: ac.signal })) {
+   *   console.log(ev.eventType, ev.filename);
+   *   ac.abort();
+   * }
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function watch(

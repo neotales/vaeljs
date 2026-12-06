@@ -601,9 +601,10 @@ if (namespace === registry) {
     throw new Error("the ES module namespace must be distinct from the registry object");
 }
 if (
+    typeof namespace.connect !== "function" ||
+    namespace.connect !== registry.connect ||
     typeof namespace.connectSync !== "function" ||
     namespace.connectSync !== registry.connectSync ||
-    namespace.connect !== undefined ||
     namespace.MAX_COMMAND_BYTES !== registry.MAX_COMMAND_BYTES ||
     namespace.MAX_OUTPUT_BYTES !== registry.MAX_OUTPUT_BYTES ||
     namespace.DEFAULT_CONNECT_TIMEOUT_MS !== registry.DEFAULT_CONNECT_TIMEOUT_MS ||
@@ -731,7 +732,9 @@ if (namespace === registry) {
 }
 const expected = [
     "bcryptHash",
+    "bcryptHashAsync",
     "bcryptVerify",
+    "bcryptVerifyAsync",
     "blake2b",
     "blake2s",
     "blake3",
@@ -744,10 +747,15 @@ const expected = [
     "decrypt",
     "encrypt",
     "generateEnvelopeKey",
+    "hashAsync",
+    "hmacAsync",
     "pbkdf2",
+    "pbkdf2Async",
     "randomBytes",
     "shamirCombine",
+    "shamirCombineAsync",
     "shamirSplit",
+    "shamirSplitAsync",
 ];
 if (JSON.stringify(Object.keys(registry).sort()) !== JSON.stringify(expected)) {
     throw new Error(`unexpected registry keys: ${JSON.stringify(Object.keys(registry).sort())}`);
@@ -769,8 +777,8 @@ for (const asyncName of [
     "shamirCombineAsync",
     "shamirSplitAsync",
 ]) {
-    if (asyncName in registry || asyncName in namespace) {
-        throw new Error(`unexpected async export ${asyncName} in vaeljs-lite`);
+    if (typeof registry[asyncName] !== "function" || typeof namespace[asyncName] !== "function") {
+        throw new Error(`missing async export ${asyncName}`);
     }
 }
 "#)
@@ -826,6 +834,7 @@ if (namespace === registry) {
     throw new Error("the ES module namespace must be distinct from the registry object");
 }
 const expected = [
+    "ChildProcess",
     "Command",
     "CommandError",
     "FileLock",
@@ -835,10 +844,16 @@ const expected = [
     "addLogger",
     "clearLoggers",
     "cmd",
+    "exec",
     "execSync",
+    "lockFile",
     "lockFileSync",
     "pathFinder",
+    "run",
     "runSync",
+    "spawn",
+    "which",
+    "whichAll",
     "whichAllSync",
     "whichSync",
 ];
@@ -908,7 +923,7 @@ const namespace = await import("vael:fetch");
 if (namespace === registry) {
     throw new Error("the ES module namespace must be distinct from the registry object");
 }
-const expected = ["FetchError", "downloadSync", "fetchSync"];
+const expected = ["FetchError", "download", "downloadSync", "fetch", "fetchSync"];
 if (JSON.stringify(Object.keys(registry).sort()) !== JSON.stringify(expected)) {
     throw new Error(`unexpected fetch registry keys: ${JSON.stringify(Object.keys(registry).sort())}`);
 }
@@ -1130,14 +1145,18 @@ const nodePath = await import("node:path");
 if (nodePath.posix.join("a", "b") !== "a/b") {
     throw new Error("node:path failed");
 }
-let promisesImported = false;
-try {
-    await import("node:fs/promises");
-    promisesImported = true;
-} catch {
-    // Expected: node:fs/promises is V8-only.
+let promisesMod = await import("node:fs/promises");
+if (typeof promisesMod.readFile !== "function") {
+    throw new Error("node:fs/promises.readFile must be available in vaeljs-lite");
 }
-if (promisesImported) throw new Error("node:fs/promises must not be available in vaeljs-lite");
+let netImported = false;
+try {
+    await import("node:net");
+    netImported = true;
+} catch {
+    // Expected: node:net is V8-only Tier 2.
+}
+if (netImported) throw new Error("node:net must not be available in vaeljs-lite");
 let bareImported = false;
 try {
     await import("fs");
@@ -1344,11 +1363,15 @@ if (namespace === registry || "default" in namespace) {
 }
 const expected = [
     "ArchiveError",
+    "create",
     "createSync",
     "detectFormat",
+    "extract",
     "extractSync",
+    "list",
     "listSync",
     "packBytesSync",
+    "readEntry",
     "readEntrySync",
     "unpackBytesSync",
 ];

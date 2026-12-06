@@ -154,6 +154,7 @@ const LITE_SPECIFIERS: &[&str] = &[
     "node:diagnostics_channel",
     "node:events",
     "node:fs",
+    "node:fs/promises",
     "node:module",
     "node:os",
     "node:path",
@@ -167,6 +168,8 @@ const LITE_SPECIFIERS: &[&str] = &[
     "node:stream/promises",
     "node:stream/web",
     "node:string_decoder",
+    "node:timers",
+    "node:timers/promises",
     "node:tty",
     "node:url",
     "node:util",
@@ -187,14 +190,11 @@ const V8_ONLY_SPECIFIERS: &[&str] = &[
     "node:async_hooks",
     "node:dns",
     "node:dns/promises",
-    "node:fs/promises",
     "node:http",
     "node:https",
     "node:net",
     "node:readline",
     "node:readline/promises",
-    "node:timers",
-    "node:timers/promises",
     "node:tls",
 ];
 
@@ -345,6 +345,7 @@ fn assert_no_forbidden_globals(label: &str, source: &str, is_node_module: bool) 
             "",
         )
         .replace(".fetch(", ".(")
+        .replace(".setTimeout(", ".(")
         .replace("vael:fetch", "vael:")
         .replace("./vael/fetch.d.ts", "./vael/.d.ts");
 
@@ -369,7 +370,7 @@ fn assert_no_forbidden_globals(label: &str, source: &str, is_node_module: bool) 
     // `globals.d.ts` and every other module.
     if label.ends_with("::node/timers.d.ts") || label.ends_with("::node/timers/promises.d.ts") {
         sanitized = strip_node_timers_module_exports(&sanitized);
-    } else if label == "vjs" {
+    } else if label == "vjs" || label == "vjs-lite" {
         for needle in [
             "declare module \"node:timers\"",
             "declare module \"node:timers/promises\"",
@@ -475,7 +476,7 @@ fn profile_specifiers_and_metadata_match_expectations() {
             .iter()
             .filter(|s| s.starts_with("node:"))
             .count(),
-        27
+        30
     );
 }
 
@@ -670,7 +671,7 @@ fn globals_and_index_match_profile_surfaces() {
 
     let lite_crypto = module_dts(Profile::Lite, "vael:crypto").expect("Lite vael:crypto dts");
     let v8_crypto = module_dts(Profile::V8, "vael:crypto").expect("V8 vael:crypto dts");
-    for async_name in [
+    for shared_name in [
         "hashAsync",
         "hmacAsync",
         "pbkdf2Async",
@@ -678,17 +679,6 @@ fn globals_and_index_match_profile_surfaces() {
         "bcryptVerifyAsync",
         "shamirSplitAsync",
         "shamirCombineAsync",
-    ] {
-        assert!(
-            !lite_crypto.contains(async_name),
-            "Profile::Lite vael:crypto must not declare `{async_name}`"
-        );
-        assert!(
-            v8_crypto.contains(async_name),
-            "Profile::V8 vael:crypto must declare `{async_name}`"
-        );
-    }
-    for blake_name in [
         "export function blake3(",
         "export function blake3Keyed(",
         "export function blake3DeriveKey(",
@@ -696,167 +686,69 @@ fn globals_and_index_match_profile_surfaces() {
         "export function blake2s(",
     ] {
         assert!(
-            lite_crypto.contains(blake_name),
-            "Profile::Lite vael:crypto must declare `{blake_name}`"
+            lite_crypto.contains(shared_name),
+            "Profile::Lite vael:crypto must declare `{shared_name}`"
         );
         assert!(
-            v8_crypto.contains(blake_name),
-            "Profile::V8 vael:crypto must declare `{blake_name}`"
+            v8_crypto.contains(shared_name),
+            "Profile::V8 vael:crypto must declare `{shared_name}`"
         );
     }
 
     let lite_archive = module_dts(Profile::Lite, "vael:archive").expect("Lite vael:archive dts");
     let v8_archive = module_dts(Profile::V8, "vael:archive").expect("V8 vael:archive dts");
-    for async_name in [
-        "export function create(",
-        "export function extract(",
-        "export function list(",
-        "export function readEntry(",
-    ] {
-        assert!(
-            !lite_archive.contains(async_name),
-            "Profile::Lite vael:archive must not declare `{async_name}`"
-        );
-        assert!(
-            v8_archive.contains(async_name),
-            "Profile::V8 vael:archive must declare `{async_name}`"
-        );
-    }
+    assert_eq!(
+        lite_archive, v8_archive,
+        "vael:archive shares canonical V8/Lite dts"
+    );
 
     let lite_fetch = module_dts(Profile::Lite, "vael:fetch").expect("Lite vael:fetch dts");
     let v8_fetch = module_dts(Profile::V8, "vael:fetch").expect("V8 vael:fetch dts");
-    for async_name in ["export function fetch(", "export function download("] {
-        assert!(
-            !lite_fetch.contains(async_name),
-            "Profile::Lite vael:fetch must not declare `{async_name}`"
-        );
-        assert!(
-            v8_fetch.contains(async_name),
-            "Profile::V8 vael:fetch must declare `{async_name}`"
-        );
-    }
+    assert_eq!(
+        lite_fetch, v8_fetch,
+        "vael:fetch shares canonical V8/Lite dts"
+    );
 
     let lite_exec = module_dts(Profile::Lite, "vael:exec").expect("Lite vael:exec dts");
     let v8_exec = module_dts(Profile::V8, "vael:exec").expect("V8 vael:exec dts");
-    for v8_only_decl in [
-        "export class ChildProcess",
-        "export function exec(",
-        "export function run(",
-        "export function spawn(",
-        "export function which(",
-        "export function whichAll(",
-        "export function lockFile(",
-    ] {
-        assert!(
-            !lite_exec.contains(v8_only_decl),
-            "Profile::Lite vael:exec must not declare `{v8_only_decl}`"
-        );
-        assert!(
-            v8_exec.contains(v8_only_decl),
-            "Profile::V8 vael:exec must declare `{v8_only_decl}`"
-        );
-    }
+    assert_eq!(lite_exec, v8_exec, "vael:exec shares canonical V8/Lite dts");
 
     let lite_ssh = module_dts(Profile::Lite, "vael:ssh").expect("Lite vael:ssh dts");
     let v8_ssh = module_dts(Profile::V8, "vael:ssh").expect("V8 vael:ssh dts");
-    for v8_only_ssh in [
-        "export function connect(",
-        "exec(",
-        "close(",
-        "[Symbol.asyncDispose](",
-        "stat(",
-        "readDir(",
-        "mkdir(",
-        "remove(",
-        "rmdir(",
-        "upload(",
-        "download(",
-    ] {
-        assert!(
-            !lite_ssh.contains(v8_only_ssh),
-            "Profile::Lite vael:ssh must not declare `{v8_only_ssh}`"
-        );
-        assert!(
-            v8_ssh.contains(v8_only_ssh),
-            "Profile::V8 vael:ssh must declare `{v8_only_ssh}`"
-        );
-    }
-    for sync_ssh in [
-        "export function connectSync(",
-        "execSync(",
-        "closeSync(",
-        "[Symbol.dispose](",
-        "statSync(",
-        "readDirSync(",
-        "mkdirSync(",
-        "removeSync(",
-        "rmdirSync(",
-        "uploadSync(",
-        "downloadSync(",
-    ] {
-        assert!(
-            lite_ssh.contains(sync_ssh),
-            "Profile::Lite vael:ssh must declare `{sync_ssh}`"
-        );
-        assert!(
-            v8_ssh.contains(sync_ssh),
-            "Profile::V8 vael:ssh must declare `{sync_ssh}`"
-        );
-    }
+    assert_eq!(lite_ssh, v8_ssh, "vael:ssh shares canonical V8/Lite dts");
+
+    let lite_node_child =
+        module_dts(Profile::Lite, "node:child_process").expect("Lite node:child_process dts");
+    let v8_node_child =
+        module_dts(Profile::V8, "node:child_process").expect("V8 node:child_process dts");
+    assert_eq!(lite_node_child, v8_node_child);
 
     let lite_node_crypto = module_dts(Profile::Lite, "node:crypto").expect("Lite node:crypto dts");
     let v8_node_crypto = module_dts(Profile::V8, "node:crypto").expect("V8 node:crypto dts");
-    for async_decl in [
-        "export function scrypt(",
-        "export function hkdf(",
-        "export function pbkdf2(",
-        "export function randomFill<",
-    ] {
-        assert!(
-            !lite_node_crypto.contains(async_decl),
-            "Profile::Lite node:crypto must not declare `{async_decl}`"
-        );
-        assert!(
-            v8_node_crypto.contains(async_decl),
-            "Profile::V8 node:crypto must declare `{async_decl}`"
-        );
-    }
+    assert_eq!(lite_node_crypto, v8_node_crypto);
 
     let lite_node_zlib = module_dts(Profile::Lite, "node:zlib").expect("Lite node:zlib dts");
     let v8_node_zlib = module_dts(Profile::V8, "node:zlib").expect("V8 node:zlib dts");
-    for v8_only_zlib in [
-        "export function gzip(",
-        "export function gunzip(",
-        "export function createGzip(",
-        "export function createUnzip(",
-    ] {
-        assert!(
-            !lite_node_zlib.contains(v8_only_zlib),
-            "Profile::Lite node:zlib must not declare `{v8_only_zlib}`"
-        );
-        assert!(
-            v8_node_zlib.contains(v8_only_zlib),
-            "Profile::V8 node:zlib must declare `{v8_only_zlib}`"
-        );
-    }
+    assert_eq!(lite_node_zlib, v8_node_zlib);
 
     let lite_node_fs = module_dts(Profile::Lite, "node:fs").expect("Lite node:fs dts");
     let v8_node_fs = module_dts(Profile::V8, "node:fs").expect("V8 node:fs dts");
-    for v8_only_fs in [
-        "export function createReadStream(",
-        "export function createWriteStream(",
-        "export function watch(",
-        "export const promises:",
-    ] {
-        assert!(
-            !lite_node_fs.contains(v8_only_fs),
-            "Profile::Lite node:fs must not declare `{v8_only_fs}`"
-        );
-        assert!(
-            v8_node_fs.contains(v8_only_fs),
-            "Profile::V8 node:fs must declare `{v8_only_fs}`"
-        );
-    }
+    assert_eq!(lite_node_fs, v8_node_fs);
+
+    let lite_node_fsp =
+        module_dts(Profile::Lite, "node:fs/promises").expect("Lite node:fs/promises dts");
+    let v8_node_fsp = module_dts(Profile::V8, "node:fs/promises").expect("V8 node:fs/promises dts");
+    assert_eq!(lite_node_fsp, v8_node_fsp);
+
+    let lite_node_timers = module_dts(Profile::Lite, "node:timers").expect("Lite node:timers dts");
+    let v8_node_timers = module_dts(Profile::V8, "node:timers").expect("V8 node:timers dts");
+    assert_eq!(lite_node_timers, v8_node_timers);
+
+    let lite_node_timers_p =
+        module_dts(Profile::Lite, "node:timers/promises").expect("Lite node:timers/promises dts");
+    let v8_node_timers_p =
+        module_dts(Profile::V8, "node:timers/promises").expect("V8 node:timers/promises dts");
+    assert_eq!(lite_node_timers_p, v8_node_timers_p);
 
     let lite_perf = module_dts(Profile::Lite, "node:perf_hooks").expect("Lite node:perf_hooks dts");
     let v8_perf = module_dts(Profile::V8, "node:perf_hooks").expect("V8 node:perf_hooks dts");
@@ -1020,4 +912,324 @@ fn wave2_modules_exist_in_both_profiles_and_match_runtime_export_counts() {
             "{specifier} parsed runtime export count mismatch"
         );
     }
+}
+
+fn find_missing_jsdoc_examples(label: &str, source: &str) -> Vec<String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ContainerKind {
+        Module,
+        CallableContainer,
+        TypeObject,
+    }
+
+    let mut violations = Vec::new();
+    let lines: Vec<&str> = source.lines().collect();
+    let mut stack: Vec<(ContainerKind, Option<(String, bool)>)> = Vec::new();
+    let mut in_block_comment = false;
+    let mut current_jsdoc = String::new();
+    let mut in_jsdoc = false;
+    let mut last_completed_jsdoc: Option<String> = None;
+
+    let mut pending_decl_line: Option<usize> = None;
+    let mut pending_decl_header = String::new();
+    let mut pending_decl_jsdoc: Option<String> = None;
+    let mut paren_depth: i32 = 0;
+    let mut angle_depth: i32 = 0;
+    let mut brace_depth_inside_decl: i32 = 0;
+
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+
+        // Update block/JSDoc comment state line-by-line (`.d.ts` JSDoc blocks are line-structured).
+        if in_block_comment {
+            if in_jsdoc {
+                current_jsdoc.push_str(trimmed);
+                current_jsdoc.push('\n');
+            }
+            if let Some(end_pos) = trimmed.find("*/") {
+                in_block_comment = false;
+                if in_jsdoc {
+                    in_jsdoc = false;
+                    last_completed_jsdoc = Some(std::mem::take(&mut current_jsdoc));
+                }
+                let rest = trimmed[end_pos + 2..].trim();
+                if rest.is_empty() {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        }
+
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+
+        if let Some(after_start) = trimmed.strip_prefix("/*") {
+            let is_jsdoc = trimmed.starts_with("/**");
+            if let Some(end_pos) = after_start.find("*/") {
+                if is_jsdoc {
+                    last_completed_jsdoc = Some(trimmed[..end_pos + 4].to_string());
+                }
+                continue;
+            }
+            in_block_comment = true;
+            in_jsdoc = is_jsdoc;
+            if is_jsdoc {
+                current_jsdoc.clear();
+                current_jsdoc.push_str(trimmed);
+                current_jsdoc.push('\n');
+            }
+            continue;
+        }
+
+        // If we are inside a multiline declaration signature (e.g. parameters/return object type)
+        if let Some(start_line) = pending_decl_line {
+            for ch in trimmed.chars() {
+                match ch {
+                    '(' => paren_depth += 1,
+                    ')' => paren_depth -= 1,
+                    '<' => angle_depth += 1,
+                    '>' if angle_depth > 0 => angle_depth -= 1,
+                    '{' => brace_depth_inside_decl += 1,
+                    '}' if brace_depth_inside_decl > 0 => brace_depth_inside_decl -= 1,
+                    _ => {}
+                }
+            }
+            if paren_depth <= 0 && brace_depth_inside_decl == 0 && trimmed.ends_with(';') {
+                if let Some(target_name) = classify_callable_decl(&pending_decl_header) {
+                    let has_example = pending_decl_jsdoc
+                        .as_deref()
+                        .is_some_and(|j| j.contains("@example") && j.contains("```ts"));
+                    let inherited = stack
+                        .last()
+                        .and_then(|(_, last)| last.as_ref())
+                        .is_some_and(|(prev_name, prev_ok)| *prev_name == target_name && *prev_ok);
+                    let group_ok = has_example || inherited;
+                    if let Some((_, last)) = stack.last_mut() {
+                        *last = Some((target_name.clone(), group_ok));
+                    }
+                    if !group_ok {
+                        violations.push(format!(
+                            "{label}:{start_line}: `{target_name}` missing @example ```ts block"
+                        ));
+                    }
+                }
+                pending_decl_line = None;
+                pending_decl_header.clear();
+                pending_decl_jsdoc = None;
+                paren_depth = 0;
+                angle_depth = 0;
+                brace_depth_inside_decl = 0;
+            }
+            continue;
+        }
+
+        // Closing container brace
+        if trimmed == "}" || trimmed == "};" {
+            stack.pop();
+            last_completed_jsdoc = None;
+            continue;
+        }
+
+        // Opening a container (`declare module`, `interface`, `class`, `namespace`, or `const _default: {`)
+        if trimmed.ends_with('{') && !trimmed.contains(';') {
+            let kind = if trimmed.starts_with("declare module ")
+                || trimmed.starts_with("export namespace ")
+                || trimmed.starts_with("namespace ")
+            {
+                ContainerKind::Module
+            } else if is_callable_container_header(trimmed) {
+                ContainerKind::CallableContainer
+            } else {
+                ContainerKind::TypeObject
+            };
+            stack.push((kind, None));
+            last_completed_jsdoc = None;
+            continue;
+        }
+
+        // Only check top-level/module exported functions and interface/class methods.
+        let cur_kind = stack.last().map(|(k, _)| *k);
+        let check_decl = matches!(
+            cur_kind,
+            Some(ContainerKind::Module) | Some(ContainerKind::CallableContainer) | None
+        );
+        if !check_decl {
+            // Check if a declaration starts a multi-line property object type containing `{ ... }`
+            if trimmed.contains('{') {
+                stack.push((ContainerKind::TypeObject, None));
+            }
+            last_completed_jsdoc = None;
+            continue;
+        }
+
+        // Track multiline member/function declarations
+        let jsdoc = last_completed_jsdoc.take();
+        let mut line_paren = 0i32;
+        let mut line_angle = 0i32;
+        let mut line_brace = 0i32;
+        for ch in trimmed.chars() {
+            match ch {
+                '(' => line_paren += 1,
+                ')' => line_paren -= 1,
+                '<' => line_angle += 1,
+                '>' if line_angle > 0 => line_angle -= 1,
+                '{' => line_brace += 1,
+                '}' if line_brace > 0 => line_brace -= 1,
+                _ => {}
+            }
+        }
+
+        if trimmed.ends_with(';') && line_paren <= 0 && line_brace == 0 {
+            if let Some(target_name) = classify_callable_decl(trimmed) {
+                let has_example = jsdoc
+                    .as_deref()
+                    .is_some_and(|j| j.contains("@example") && j.contains("```ts"));
+                let inherited = stack
+                    .last()
+                    .and_then(|(_, last)| last.as_ref())
+                    .is_some_and(|(prev_name, prev_ok)| *prev_name == target_name && *prev_ok);
+                let group_ok = has_example || inherited;
+                if let Some((_, last)) = stack.last_mut() {
+                    *last = Some((target_name.clone(), group_ok));
+                }
+                if !group_ok {
+                    violations.push(format!(
+                        "{label}:{line_no}: `{target_name}` missing @example ```ts block"
+                    ));
+                }
+            }
+        } else {
+            pending_decl_line = Some(line_no);
+            pending_decl_header = trimmed.to_string();
+            pending_decl_jsdoc = jsdoc;
+            paren_depth = line_paren;
+            angle_depth = line_angle;
+            brace_depth_inside_decl = line_brace;
+        }
+    }
+
+    violations
+}
+
+fn is_callable_container_header(trimmed: &str) -> bool {
+    let s = trimmed
+        .strip_prefix("export ")
+        .unwrap_or(trimmed)
+        .strip_prefix("declare ")
+        .unwrap_or(trimmed);
+    let s = s.strip_prefix("export ").unwrap_or(s);
+    let s = s.strip_prefix("abstract ").unwrap_or(s);
+    s.starts_with("interface ") || s.starts_with("class ")
+}
+
+fn classify_callable_decl(header: &str) -> Option<String> {
+    let s = header.trim();
+    if s.starts_with("export function ") || s.starts_with("export declare function ") {
+        let rest = s
+            .strip_prefix("export function ")
+            .or_else(|| s.strip_prefix("export declare function "))
+            .unwrap();
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+            .collect();
+        return (!name.is_empty()).then_some(name);
+    }
+
+    // Inside interface / class: skip constructors, properties, index signatures, call/construct sigs, type/const exports.
+    for prefix in [
+        "export ",
+        "declare ",
+        "type ",
+        "interface ",
+        "class ",
+        "const ",
+        "readonly ",
+        "constructor(",
+        "new(",
+        "new (",
+        "new<",
+        "(",
+        "<",
+    ] {
+        if s.starts_with(prefix) {
+            return None;
+        }
+    }
+
+    let mut rest = s;
+    for modifier in [
+        "static ",
+        "abstract ",
+        "override ",
+        "async ",
+        "get ",
+        "set ",
+    ] {
+        if let Some(after) = rest.strip_prefix(modifier) {
+            // Do not treat `get(...)` or `set(...)` method names as getters/setters!
+            if !after.starts_with('(') && !after.starts_with('<') {
+                rest = after.trim_start();
+            }
+        }
+    }
+
+    // Computed symbol method like `[Symbol.asyncDispose](): ...`
+    if rest.starts_with('[') {
+        if let Some(close_bracket) = rest.find(']') {
+            let after_bracket = rest[close_bracket + 1..].trim_start();
+            if after_bracket.starts_with('(')
+                || after_bracket.starts_with("?(")
+                || after_bracket.starts_with('<')
+            {
+                return Some(rest[..=close_bracket].to_string());
+            }
+        }
+        return None;
+    }
+
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+        .collect();
+    if name.is_empty() || name == "constructor" {
+        return None;
+    }
+    let after_name = rest[name.len()..].trim_start();
+    let after_opt = after_name
+        .strip_prefix('?')
+        .unwrap_or(after_name)
+        .trim_start();
+    if after_opt.starts_with('(') || after_opt.starts_with('<') {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn every_exported_function_and_method_has_jsdoc_example() {
+    let mut all_violations = Vec::new();
+    let mut checked_paths = BTreeSet::new();
+
+    for profile in [Profile::V8, Profile::Lite] {
+        for file in files(profile) {
+            let unique_key = format!("{}::{}", file.path, file.content.len());
+            if !checked_paths.insert(unique_key) {
+                continue;
+            }
+            let label = format!("{}::{}", profile.name(), file.path);
+            all_violations.extend(find_missing_jsdoc_examples(&label, file.content));
+        }
+    }
+
+    assert!(
+        all_violations.is_empty(),
+        "Missing JSDoc @example blocks ({} total):\n{}",
+        all_violations.len(),
+        all_violations.join("\n")
+    );
 }

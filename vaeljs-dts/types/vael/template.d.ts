@@ -94,6 +94,13 @@ declare module "vael:template" {
      * const tpl = compile("Hi {{ .user }}");
      * console.log(tpl.render({ user: "Ada" }));
      * ```
+     * @example
+     * ```ts
+     * import { compile } from "vael:template";
+     *
+     * const tpl = compile("<p>{{ .bio }}</p>", { htmlEscape: true });
+     * console.log(tpl.render({ bio: "<script>" })); // "<p>&lt;script&gt;</p>"
+     * ```
      * @since 0.0.0-alpha.0
      */
     render(data?: unknown): string;
@@ -115,6 +122,15 @@ declare module "vael:template" {
      * @returns `this` for chaining.
      * @throws {Error} with `code` `"INVALID_NAME"`, `"INVALID_DATA"`,
      * `"LIMIT_EXCEEDED"`, or `"PARSE"`.
+     * @example
+     * ```ts
+     * import { createTemplateSet } from "vael:template";
+     *
+     * const set = createTemplateSet()
+     *   .add("header", "=== {{ .title }} ===")
+     *   .add("doc", "{{ template \"header\" . }}\n{{ .body }}");
+     * console.log(set.names()); // ["doc", "header"]
+     * ```
      * @since 0.0.0-alpha.0
      */
     add(name: string, source: string): TemplateSet;
@@ -127,6 +143,23 @@ declare module "vael:template" {
      * @returns Rendered template output string.
      * @throws {Error} with `code` `"TEMPLATE_NOT_FOUND"`, `"INVALID_NAME"`,
      * `"INVALID_DATA"`, `"LIMIT_EXCEEDED"`, `"PARSE"`, or `"RENDER"`.
+     * @example
+     * ```ts
+     * import { createTemplateSet } from "vael:template";
+     *
+     * const set = createTemplateSet()
+     *   .add("greet", "Hello, {{ .name }}!");
+     * console.log(set.render("greet", { name: "Ada" }));
+     * ```
+     * @example
+     * ```ts
+     * import { createTemplateSet } from "vael:template";
+     *
+     * const set = createTemplateSet({ htmlEscape: true })
+     *   .add("layout", "<div>{{ block \"body\" . }}{{ end }}</div>")
+     *   .add("page", "{{ template \"layout\" . }}{{ define \"body\" }}{{ .msg }}{{ end }}");
+     * console.log(set.render("page", { msg: "<b>ok</b>" }));
+     * ```
      * @since 0.0.0-alpha.0
      */
     render(name: string, data?: unknown): string;
@@ -135,6 +168,13 @@ declare module "vael:template" {
      * Return the registered template names in sorted order.
      *
      * @returns Lexicographically sorted list of registered template names.
+     * @example
+     * ```ts
+     * import { createTemplateSet } from "vael:template";
+     *
+     * const set = createTemplateSet().add("z", "1").add("a", "2");
+     * console.log(set.names()); // ["a", "z"]
+     * ```
      * @since 0.0.0-alpha.0
      */
     names(): string[];
@@ -156,6 +196,16 @@ declare module "vael:template" {
    *
    * console.log(render("Items: {{ len .items }}", { items: [1, 2, 3] }));
    * ```
+   * @example
+   * ```ts
+   * import { render } from "vael:template";
+   *
+   * const html = render("<p>{{ .text }}</p>", { text: "<ok>" }, {
+   *   htmlEscape: true,
+   *   hermetic: true,
+   * });
+   * console.log(html); // "<p>&lt;ok&gt;</p>"
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function render(
@@ -172,6 +222,13 @@ declare module "vael:template" {
    * @returns Pre-compiled `Template` handle.
    * @throws {TypeError} on wrong argument types.
    * @throws {Error} with `code: TemplateErrorCode`.
+   * @example
+   * ```ts
+   * import { compile } from "vael:template";
+   *
+   * const tpl = compile("{{ upper .env }}: {{ .port }}");
+   * console.log(tpl.render({ env: "prod", port: 8080 }));
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function compile(
@@ -185,6 +242,14 @@ declare module "vael:template" {
    * @param options Optional Sprig, HTML-escaping, and resource limit options.
    * @returns Empty `TemplateSet` instance.
    * @throws {Error} with `code` `"INVALID_DATA"` on invalid options.
+   * @example
+   * ```ts
+   * import { createTemplateSet } from "vael:template";
+   *
+   * const set = createTemplateSet({ hermetic: true })
+   *   .add("hello", "Hello {{ .who }}");
+   * console.log(set.render("hello", { who: "world" }));
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function createTemplateSet(options?: TemplateOptions): TemplateSet;

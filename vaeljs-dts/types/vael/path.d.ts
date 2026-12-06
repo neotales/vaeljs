@@ -85,6 +85,13 @@ declare module "vael:path" {
      * @param paths Path segments to join.
      * @returns Normalized joined path string.
      * @throws {TypeError} when any segment is not a string or contains NUL.
+     * @example
+     * ```ts
+     * import { posix, win32 } from "vael:path";
+     *
+     * console.log(posix.join("/etc", "nginx", "conf.d")); // "/etc/nginx/conf.d"
+     * console.log(win32.join("C:\\app", "bin", "vjs.exe")); // "C:\\app\\bin\\vjs.exe"
+     * ```
      * @since 0.0.0-alpha.0
      */
     join(...paths: string[]): string;
@@ -95,6 +102,12 @@ declare module "vael:path" {
      * @param path Path string to normalize.
      * @returns Normalized path string.
      * @throws {TypeError} when `path` is not a string or contains NUL.
+     * @example
+     * ```ts
+     * import { posix } from "vael:path";
+     *
+     * console.log(posix.normalize("/var/log/../lib//app/")); // "/var/lib/app/"
+     * ```
      * @since 0.0.0-alpha.0
      */
     normalize(path: string): string;
@@ -106,6 +119,12 @@ declare module "vael:path" {
      * @param suffix Optional trailing suffix to strip when matched.
      * @returns Final path component.
      * @throws {TypeError} on non-string arguments or NUL bytes.
+     * @example
+     * ```ts
+     * import { posix } from "vael:path";
+     *
+     * console.log(posix.basename("/srv/app/server.ts", ".ts")); // "server"
+     * ```
      * @since 0.0.0-alpha.0
      */
     basename(path: string, suffix?: string): string;
@@ -116,6 +135,12 @@ declare module "vael:path" {
      * @param path Path string.
      * @returns Directory portion of `path`.
      * @throws {TypeError} on non-string `path` or NUL bytes.
+     * @example
+     * ```ts
+     * import { posix } from "vael:path";
+     *
+     * console.log(posix.dirname("/srv/app/server.ts")); // "/srv/app"
+     * ```
      * @since 0.0.0-alpha.0
      */
     dirname(path: string): string;
@@ -126,6 +151,12 @@ declare module "vael:path" {
      * @param path Path string.
      * @returns Extension string or `""`.
      * @throws {TypeError} on non-string `path` or NUL bytes.
+     * @example
+     * ```ts
+     * import { posix } from "vael:path";
+     *
+     * console.log(posix.extname("archive.tar.gz")); // ".gz"
+     * ```
      * @since 0.0.0-alpha.0
      */
     extname(path: string): string;
@@ -136,6 +167,13 @@ declare module "vael:path" {
      * @param path Path string to test.
      * @returns `true` when `path` is absolute in this dialect.
      * @throws {TypeError} on non-string `path` or NUL bytes.
+     * @example
+     * ```ts
+     * import { posix, win32 } from "vael:path";
+     *
+     * console.log(posix.isAbsolute("/etc/hosts")); // true
+     * console.log(win32.isAbsolute("C:\\Windows")); // true
+     * ```
      * @since 0.0.0-alpha.0
      */
     isAbsolute(path: string): boolean;
@@ -146,6 +184,12 @@ declare module "vael:path" {
      * @param path Path string to split.
      * @returns `ParsedPath` component record.
      * @throws {TypeError} on non-string `path` or NUL bytes.
+     * @example
+     * ```ts
+     * import { posix } from "vael:path";
+     *
+     * console.log(posix.parse("/home/user/notes.md"));
+     * ```
      * @since 0.0.0-alpha.0
      */
     parse(path: string): ParsedPath;
@@ -156,6 +200,12 @@ declare module "vael:path" {
      * @param pathObject Partial path component object.
      * @returns Formatted path string.
      * @throws {TypeError} on invalid `pathObject` or NUL bytes.
+     * @example
+     * ```ts
+     * import { posix } from "vael:path";
+     *
+     * console.log(posix.format({ dir: "/var/log", name: "app", ext: ".log" }));
+     * ```
      * @since 0.0.0-alpha.0
      */
     format(pathObject: FormatInputPathObject): string;
@@ -166,6 +216,12 @@ declare module "vael:path" {
      * @param paths Array of path strings to compare.
      * @returns Common directory prefix string.
      * @throws {TypeError} on invalid array or path strings.
+     * @example
+     * ```ts
+     * import { posix } from "vael:path";
+     *
+     * console.log(posix.common(["/srv/app/a.ts", "/srv/app/b/c.ts"])); // "/srv/app"
+     * ```
      * @since 0.0.0-alpha.0
      */
     common(paths: readonly string[]): string;
@@ -177,6 +233,12 @@ declare module "vael:path" {
      * @returns Absolute resolved path string.
      * @throws {TypeError} on non-string segments or NUL bytes.
      * @throws {Error} with `code: PathErrorCode` if working directory resolution fails.
+     * @example
+     * ```ts
+     * import { posix } from "vael:path";
+     *
+     * console.log(posix.resolve("/srv/app", "../config/app.json")); // "/srv/config/app.json"
+     * ```
      * @since 0.0.0-alpha.0
      */
     resolve(...paths: string[]): string;
@@ -189,6 +251,12 @@ declare module "vael:path" {
      * @returns Relative path from `from` to `to`.
      * @throws {TypeError} on non-string arguments or NUL bytes.
      * @throws {Error} with `code: PathErrorCode` if working directory resolution fails.
+     * @example
+     * ```ts
+     * import { posix } from "vael:path";
+     *
+     * console.log(posix.relative("/srv/app/src", "/srv/app/dist/main.js")); // "../dist/main.js"
+     * ```
      * @since 0.0.0-alpha.0
      */
     relative(from: string, to: string): string;
@@ -200,6 +268,12 @@ declare module "vael:path" {
      * @returns Namespaced path (on `win32`) or `path` unchanged (on `posix`).
      * @throws {TypeError} on non-string `path` or NUL bytes.
      * @throws {Error} with `code: PathErrorCode` if working directory resolution fails.
+     * @example
+     * ```ts
+     * import { win32 } from "vael:path";
+     *
+     * console.log(win32.toNamespacedPath("C:\\data\\file.txt"));
+     * ```
      * @since 0.0.0-alpha.0
      */
     toNamespacedPath(path: string): string;
@@ -241,6 +315,12 @@ declare module "vael:path" {
    * @param path Path string to normalize.
    * @returns Normalized path string.
    * @throws {TypeError} when `path` is not a string or contains NUL.
+   * @example
+   * ```ts
+   * import { normalize } from "vael:path";
+   *
+   * console.log(normalize("src/utils/../main.ts"));
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function normalize(path: string): string;
@@ -268,6 +348,12 @@ declare module "vael:path" {
    * @param path Path string.
    * @returns Directory portion of `path`.
    * @throws {TypeError} on non-string `path` or NUL bytes.
+   * @example
+   * ```ts
+   * import { dirname } from "vael:path";
+   *
+   * console.log(dirname("/srv/app/config.json")); // "/srv/app"
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function dirname(path: string): string;
@@ -278,6 +364,12 @@ declare module "vael:path" {
    * @param path Path string.
    * @returns Extension string or `""`.
    * @throws {TypeError} on non-string `path` or NUL bytes.
+   * @example
+   * ```ts
+   * import { extname } from "vael:path";
+   *
+   * console.log(extname("README.md")); // ".md"
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function extname(path: string): string;
@@ -288,6 +380,12 @@ declare module "vael:path" {
    * @param path Path string to test.
    * @returns `true` if `path` is absolute.
    * @throws {TypeError} on non-string `path` or NUL bytes.
+   * @example
+   * ```ts
+   * import { isAbsolute } from "vael:path";
+   *
+   * console.log(isAbsolute("/etc/hosts"), isAbsolute("relative/file.txt"));
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function isAbsolute(path: string): boolean;
@@ -314,6 +412,12 @@ declare module "vael:path" {
    * @param pathObject Partial path component object.
    * @returns Formatted path string.
    * @throws {TypeError} on invalid `pathObject` or NUL bytes.
+   * @example
+   * ```ts
+   * import { format } from "vael:path";
+   *
+   * console.log(format({ dir: "/etc/nginx", base: "nginx.conf" }));
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function format(pathObject: FormatInputPathObject): string;
@@ -325,6 +429,12 @@ declare module "vael:path" {
    * @param paths Array of path strings to compare.
    * @returns Shared component-boundary prefix string.
    * @throws {TypeError} on invalid array or path strings.
+   * @example
+   * ```ts
+   * import { common } from "vael:path";
+   *
+   * console.log(common(["/srv/app/a.ts", "/srv/app/b.ts"]));
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function common(paths: readonly string[]): string;
@@ -356,6 +466,12 @@ declare module "vael:path" {
    * @returns Relative path string from `from` to `to`.
    * @throws {TypeError} on non-string arguments or NUL bytes.
    * @throws {Error} with `code: PathErrorCode` if the working directory is unavailable.
+   * @example
+   * ```ts
+   * import { relative } from "vael:path";
+   *
+   * console.log(relative("/srv/app/src", "/srv/app/README.md"));
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function relative(from: string, to: string): string;
@@ -367,6 +483,12 @@ declare module "vael:path" {
    * @returns Namespaced path on Windows, or `path` unchanged on POSIX.
    * @throws {TypeError} on non-string `path` or NUL bytes.
    * @throws {Error} with `code: PathErrorCode` if working directory resolution fails.
+   * @example
+   * ```ts
+   * import { toNamespacedPath } from "vael:path";
+   *
+   * console.log(toNamespacedPath("README.md"));
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function toNamespacedPath(path: string): string;

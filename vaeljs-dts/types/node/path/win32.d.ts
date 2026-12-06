@@ -116,6 +116,13 @@ declare module "node:path/win32" {
      * @param paths Path segments to join.
      * @returns Normalized joined path string.
      * @throws {TypeError} when any segment is not a string.
+     * @example
+     * ```ts
+     * import win32, { type PlatformPath } from "node:path/win32";
+     *
+     * const p: PlatformPath = win32;
+     * console.log(p.join("C:\\Users", "dev", "app.ts"));
+     * ```
      * @since 0.0.0-alpha.0
      */
     join(...paths: string[]): string;
@@ -125,6 +132,13 @@ declare module "node:path/win32" {
      * @param paths Sequence of path segments processed from right to left.
      * @returns Resolved absolute path string.
      * @throws {TypeError} when any segment is not a string.
+     * @example
+     * ```ts
+     * import win32, { type PlatformPath } from "node:path/win32";
+     *
+     * const p: PlatformPath = win32;
+     * console.log(p.resolve("C:\\work", "..\\build\\out.exe"));
+     * ```
      * @since 0.0.0-alpha.0
      */
     resolve(...paths: string[]): string;
@@ -134,6 +148,13 @@ declare module "node:path/win32" {
      * @param path Path string to normalize.
      * @returns Normalized path string.
      * @throws {TypeError} when `path` is not a string.
+     * @example
+     * ```ts
+     * import win32, { type PlatformPath } from "node:path/win32";
+     *
+     * const p: PlatformPath = win32;
+     * console.log(p.normalize("C:\\foo\\\\bar\\..\\baz"));
+     * ```
      * @since 0.0.0-alpha.0
      */
     normalize(path: string): string;
@@ -144,6 +165,13 @@ declare module "node:path/win32" {
      * @param to Destination path.
      * @returns Relative path string from `from` to `to`.
      * @throws {TypeError} when `from` or `to` is not a string.
+     * @example
+     * ```ts
+     * import win32, { type PlatformPath } from "node:path/win32";
+     *
+     * const p: PlatformPath = win32;
+     * console.log(p.relative("C:\\proj\\src", "C:\\proj\\dist\\app.js"));
+     * ```
      * @since 0.0.0-alpha.0
      */
     relative(from: string, to: string): string;
@@ -153,6 +181,13 @@ declare module "node:path/win32" {
      * @param path Path string to inspect.
      * @returns Parent directory portion of `path`.
      * @throws {TypeError} when `path` is not a string.
+     * @example
+     * ```ts
+     * import win32, { type PlatformPath } from "node:path/win32";
+     *
+     * const p: PlatformPath = win32;
+     * console.log(p.dirname("C:\\Users\\dev\\notes.txt"));
+     * ```
      * @since 0.0.0-alpha.0
      */
     dirname(path: string): string;
@@ -163,6 +198,13 @@ declare module "node:path/win32" {
      * @param suffix Optional trailing extension or suffix to remove.
      * @returns Final path component.
      * @throws {TypeError} when `path` or `suffix` (when provided) is not a string.
+     * @example
+     * ```ts
+     * import win32, { type PlatformPath } from "node:path/win32";
+     *
+     * const p: PlatformPath = win32;
+     * console.log(p.basename("C:\\temp\\report.txt", ".txt"));
+     * ```
      * @since 0.0.0-alpha.0
      */
     basename(path: string, suffix?: string): string;
@@ -172,6 +214,13 @@ declare module "node:path/win32" {
      * @param path Path string to inspect.
      * @returns Extension string including leading dot, or `""` if none.
      * @throws {TypeError} when `path` is not a string.
+     * @example
+     * ```ts
+     * import win32, { type PlatformPath } from "node:path/win32";
+     *
+     * const p: PlatformPath = win32;
+     * console.log(p.extname("C:\\app\\config.json")); // ".json"
+     * ```
      * @since 0.0.0-alpha.0
      */
     extname(path: string): string;
@@ -181,6 +230,13 @@ declare module "node:path/win32" {
      * @param path Path string to parse.
      * @returns Object describing the constituent components of `path`.
      * @throws {TypeError} when `path` is not a string.
+     * @example
+     * ```ts
+     * import win32, { type PlatformPath } from "node:path/win32";
+     *
+     * const p: PlatformPath = win32;
+     * console.log(p.parse("C:\\Users\\dev\\main.ts").root); // "C:\\"
+     * ```
      * @since 0.0.0-alpha.0
      */
     parse(path: string): ParsedPath;
@@ -190,6 +246,13 @@ declare module "node:path/win32" {
      * @param pathObject Object specifying path components.
      * @returns Formatted path string.
      * @throws {TypeError} when `pathObject` is not an object or any present component is not a string.
+     * @example
+     * ```ts
+     * import win32, { type PlatformPath } from "node:path/win32";
+     *
+     * const p: PlatformPath = win32;
+     * console.log(p.format({ dir: "C:\\app", base: "index.ts" }));
+     * ```
      * @since 0.0.0-alpha.0
      */
     format(pathObject: FormatInputPathObject): string;
@@ -199,6 +262,13 @@ declare module "node:path/win32" {
      * @param path Path string to test.
      * @returns `true` if `path` is absolute, otherwise `false`.
      * @throws {TypeError} when `path` is not a string.
+     * @example
+     * ```ts
+     * import win32, { type PlatformPath } from "node:path/win32";
+     *
+     * const p: PlatformPath = win32;
+     * console.log(p.isAbsolute("C:\\Windows")); // true
+     * ```
      * @since 0.0.0-alpha.0
      */
     isAbsolute(path: string): boolean;
@@ -209,6 +279,13 @@ declare module "node:path/win32" {
      * @param pattern Glob pattern string.
      * @returns `true` if `path` matches `pattern`, otherwise `false`.
      * @throws {TypeError} when `path` or `pattern` is not a string.
+     * @example
+     * ```ts
+     * import win32, { type PlatformPath } from "node:path/win32";
+     *
+     * const p: PlatformPath = win32;
+     * console.log(p.matchesGlob("src\\app.ts", "src\\*.ts"));
+     * ```
      * @since 0.0.0-alpha.2
      */
     matchesGlob(path: string, pattern: string): boolean;
@@ -218,6 +295,13 @@ declare module "node:path/win32" {
      * @param path Windows path string to convert.
      * @returns Namespace-prefixed path string.
      * @throws {TypeError} when `path` is not a string.
+     * @example
+     * ```ts
+     * import win32, { type PlatformPath } from "node:path/win32";
+     *
+     * const p: PlatformPath = win32;
+     * console.log(p.toNamespacedPath("C:\\Users\\dev\\file.txt"));
+     * ```
      * @since 0.0.0-alpha.2
      */
     toNamespacedPath(path: string): string;
@@ -268,6 +352,12 @@ declare module "node:path/win32" {
    * @param paths Sequence of path segments processed from right to left.
    * @returns Resolved absolute Windows path string.
    * @throws {TypeError} when any segment is not a string.
+   * @example
+   * ```ts
+   * import { resolve } from "node:path/win32";
+   *
+   * console.log(resolve("C:\\Users\\dev", "..\\public")); // "C:\\Users\\public"
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function resolve(...paths: string[]): string;
@@ -277,6 +367,12 @@ declare module "node:path/win32" {
    * @param path Windows path string to normalize.
    * @returns Normalized Windows path string.
    * @throws {TypeError} when `path` is not a string.
+   * @example
+   * ```ts
+   * import { normalize } from "node:path/win32";
+   *
+   * console.log(normalize("C:\\temp\\\\logs\\..\\app.log"));
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function normalize(path: string): string;
@@ -287,6 +383,12 @@ declare module "node:path/win32" {
    * @param to Destination Windows path.
    * @returns Relative Windows path string from `from` to `to`.
    * @throws {TypeError} when `from` or `to` is not a string.
+   * @example
+   * ```ts
+   * import { relative } from "node:path/win32";
+   *
+   * console.log(relative("C:\\data\\test", "C:\\data\\impl\\run.ts"));
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function relative(from: string, to: string): string;
@@ -296,6 +398,12 @@ declare module "node:path/win32" {
    * @param path Windows path string to inspect.
    * @returns Parent directory portion of `path`.
    * @throws {TypeError} when `path` is not a string.
+   * @example
+   * ```ts
+   * import { dirname } from "node:path/win32";
+   *
+   * console.log(dirname("C:\\Users\\dev\\config.json")); // "C:\\Users\\dev"
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function dirname(path: string): string;
@@ -306,6 +414,12 @@ declare module "node:path/win32" {
    * @param suffix Optional trailing suffix to strip when matched.
    * @returns Final path component.
    * @throws {TypeError} when `path` or `suffix` (when provided) is not a string.
+   * @example
+   * ```ts
+   * import { basename } from "node:path/win32";
+   *
+   * console.log(basename("C:\\app\\server.exe", ".exe")); // "server"
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function basename(path: string, suffix?: string): string;
@@ -315,6 +429,12 @@ declare module "node:path/win32" {
    * @param path Windows path string to inspect.
    * @returns Extension including leading dot, or `""` if none.
    * @throws {TypeError} when `path` is not a string.
+   * @example
+   * ```ts
+   * import { extname } from "node:path/win32";
+   *
+   * console.log(extname("C:\\docs\\readme.md")); // ".md"
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function extname(path: string): string;
@@ -324,6 +444,12 @@ declare module "node:path/win32" {
    * @param path Windows path string to parse.
    * @returns Parsed path components.
    * @throws {TypeError} when `path` is not a string.
+   * @example
+   * ```ts
+   * import { parse } from "node:path/win32";
+   *
+   * console.log(parse("C:\\Users\\dev\\notes.txt"));
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function parse(path: string): ParsedPath;
@@ -333,6 +459,12 @@ declare module "node:path/win32" {
    * @param pathObject Object specifying path components.
    * @returns Formatted Windows path string.
    * @throws {TypeError} when `pathObject` is not an object or any component is not a string.
+   * @example
+   * ```ts
+   * import { format } from "node:path/win32";
+   *
+   * console.log(format({ root: "C:\\", dir: "C:\\temp", base: "out.log" }));
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function format(pathObject: FormatInputPathObject): string;
@@ -342,6 +474,12 @@ declare module "node:path/win32" {
    * @param path Windows path string to test.
    * @returns `true` if `path` is an absolute Windows path (drive root or UNC path), otherwise `false`.
    * @throws {TypeError} when `path` is not a string.
+   * @example
+   * ```ts
+   * import { isAbsolute } from "node:path/win32";
+   *
+   * console.log(isAbsolute("D:\\Projects")); // true
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function isAbsolute(path: string): boolean;
@@ -352,6 +490,12 @@ declare module "node:path/win32" {
    * @param pattern Glob pattern string.
    * @returns `true` if `path` matches `pattern`, otherwise `false`.
    * @throws {TypeError} when `path` or `pattern` is not a string.
+   * @example
+   * ```ts
+   * import { matchesGlob } from "node:path/win32";
+   *
+   * console.log(matchesGlob("C:\\src\\main.ts", "C:\\src\\*.ts"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function matchesGlob(path: string, pattern: string): boolean;
@@ -361,6 +505,12 @@ declare module "node:path/win32" {
    * @param path Windows path string to convert.
    * @returns Namespace-prefixed path string.
    * @throws {TypeError} when `path` is not a string.
+   * @example
+   * ```ts
+   * import { toNamespacedPath } from "node:path/win32";
+   *
+   * console.log(toNamespacedPath("C:\\very\\long\\path"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function toNamespacedPath(path: string): string;

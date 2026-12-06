@@ -62,6 +62,13 @@ declare module "node:querystring" {
    * @param eq Key/value assignment delimiter substring (default `"="`).
    * @param options Optional `maxKeys` and custom `decodeURIComponent`.
    * @returns Parsed query object.
+   * @example
+   * ```ts
+   * import { parse } from "node:querystring";
+   *
+   * console.log(parse("name=vael&tag=a&tag=b"));
+   * // { name: "vael", tag: ["a", "b"] }
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function parse(
@@ -79,6 +86,13 @@ declare module "node:querystring" {
    * @param eq Key/value assignment delimiter substring (default `"="`).
    * @param options Optional custom `encodeURIComponent`.
    * @returns Serialized query string.
+   * @example
+   * ```ts
+   * import { stringify } from "node:querystring";
+   *
+   * console.log(stringify({ name: "vael", tag: ["a", "b"] }));
+   * // "name=vael&tag=a&tag=b"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function stringify(
@@ -93,6 +107,12 @@ declare module "node:querystring" {
    *
    * @param str String to percent-encode.
    * @returns Percent-encoded string.
+   * @example
+   * ```ts
+   * import { escape } from "node:querystring";
+   *
+   * console.log(escape("hello world&more=1")); // "hello%20world%26more%3D1"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function escape(str: string): string;
@@ -102,6 +122,12 @@ declare module "node:querystring" {
    *
    * @param str Percent-encoded string to decode.
    * @returns Decoded string.
+   * @example
+   * ```ts
+   * import { unescape } from "node:querystring";
+   *
+   * console.log(unescape("hello+world%21")); // "hello world!"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function unescape(str: string): string;

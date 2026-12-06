@@ -35,9 +35,35 @@ declare module "node:readline" {
     readonly aborted: boolean;
     /** Optional abort reason value. @since 0.0.0-alpha.2 */
     readonly reason?: unknown;
-    /** Register an `"abort"` listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register an `"abort"` listener.
+     *
+     * @example
+     * ```ts
+     * import type { AbortSignalLike } from "node:readline";
+     *
+     * const controller = new AbortController();
+     * const signal: AbortSignalLike = controller.signal;
+     * signal.addEventListener("abort", () => console.log("aborted"), { once: true });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     addEventListener(type: string, listener: (...args: any[]) => void, options?: { once?: boolean }): void;
-    /** Unregister an `"abort"` listener. @since 0.0.0-alpha.2 */
+    /**
+     * Unregister an `"abort"` listener.
+     *
+     * @example
+     * ```ts
+     * import type { AbortSignalLike } from "node:readline";
+     *
+     * const controller = new AbortController();
+     * const signal: AbortSignalLike = controller.signal;
+     * const onAbort = () => console.log("aborted");
+     * signal.addEventListener("abort", onAbort);
+     * signal.removeEventListener?.("abort", onAbort);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     removeEventListener?(type: string, listener: (...args: any[]) => void): void;
   }
 
@@ -47,11 +73,47 @@ declare module "node:readline" {
    * @since 0.0.0-alpha.2
    */
   export interface ReadlineInputStream {
-    /** Register a stream event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register a stream event listener.
+     *
+     * @example
+     * ```ts
+     * import process from "node:process";
+     * import type { ReadlineInputStream } from "node:readline";
+     *
+     * const input: ReadlineInputStream = process.stdin;
+     * input.on("data", (chunk) => console.log(chunk));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     on(eventName: string | symbol, listener: (...args: any[]) => void): unknown;
-    /** Pause stream reading. @since 0.0.0-alpha.2 */
+    /**
+     * Pause stream reading.
+     *
+     * @example
+     * ```ts
+     * import process from "node:process";
+     * import type { ReadlineInputStream } from "node:readline";
+     *
+     * const input: ReadlineInputStream = process.stdin;
+     * input.pause?.();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     pause?(): unknown;
-    /** Resume stream reading. @since 0.0.0-alpha.2 */
+    /**
+     * Resume stream reading.
+     *
+     * @example
+     * ```ts
+     * import process from "node:process";
+     * import type { ReadlineInputStream } from "node:readline";
+     *
+     * const input: ReadlineInputStream = process.stdin;
+     * input.resume?.();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resume?(): unknown;
   }
 
@@ -61,7 +123,19 @@ declare module "node:readline" {
    * @since 0.0.0-alpha.2
    */
   export interface ReadlineOutputStream {
-    /** Write text or bytes to the destination stream. @since 0.0.0-alpha.2 */
+    /**
+     * Write text or bytes to the destination stream.
+     *
+     * @example
+     * ```ts
+     * import process from "node:process";
+     * import type { ReadlineOutputStream } from "node:readline";
+     *
+     * const output: ReadlineOutputStream = process.stdout;
+     * output.write("Prompt> ");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     write(chunk: string | Uint8Array, callback?: () => void): boolean;
   }
 
@@ -150,13 +224,78 @@ declare module "node:readline" {
     /** Current cursor offset within `line`. @since 0.0.0-alpha.2 */
     readonly cursor: number;
 
-    /** Return the current prompt string. @since 0.0.0-alpha.2 */
+    /**
+     * Return the current prompt string.
+     *
+     * @example
+     * ```ts
+     * import process from "node:process";
+     * import { createInterface } from "node:readline";
+     *
+     * const rl = createInterface({ input: process.stdin, prompt: "app> " });
+     * console.log(rl.getPrompt()); // "app> "
+     * rl.close();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getPrompt(): string;
-    /** Set the prompt string rendered by `prompt()`. @since 0.0.0-alpha.2 */
+    /**
+     * Set the prompt string rendered by `prompt()`.
+     *
+     * @example
+     * ```ts
+     * import process from "node:process";
+     * import { createInterface } from "node:readline";
+     *
+     * const rl = createInterface({ input: process.stdin, output: process.stdout });
+     * rl.setPrompt("cli> ");
+     * rl.prompt();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setPrompt(prompt: string): void;
-    /** Write the configured prompt to `output` and await user input. @since 0.0.0-alpha.2 */
+    /**
+     * Write the configured prompt to `output` and await user input.
+     *
+     * @example
+     * ```ts
+     * import process from "node:process";
+     * import { createInterface } from "node:readline";
+     *
+     * const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: "$ " });
+     * rl.prompt(true);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     prompt(preserveCursor?: boolean): void;
-    /** Display `query` as a prompt and pass the user's answer line to `callback`. @since 0.0.0-alpha.2 */
+    /**
+     * Display `query` as a prompt and pass the user's answer line to `callback`.
+     *
+     * @example
+     * ```ts
+     * import process from "node:process";
+     * import { createInterface } from "node:readline";
+     *
+     * const rl = createInterface({ input: process.stdin, output: process.stdout });
+     * rl.question("Name? ", (answer) => {
+     *   console.log(`Hello, ${answer}`);
+     *   rl.close();
+     * });
+     * ```
+     * @example
+     * ```ts
+     * import process from "node:process";
+     * import { createInterface } from "node:readline";
+     *
+     * const ac = new AbortController();
+     * const rl = createInterface({ input: process.stdin, output: process.stdout });
+     * rl.question("Token? ", { signal: ac.signal }, (answer) => {
+     *   console.log(answer);
+     *   rl.close();
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     question(query: string, callback: (answer: string) => void): void;
     /** Display `query` with abort options and pass the answer line to `callback`. @since 0.0.0-alpha.2 */
     question(
@@ -164,27 +303,168 @@ declare module "node:readline" {
       options: { signal?: AbortSignalLike },
       callback: (answer: string) => void,
     ): void;
-    /** Pause reading from `input`. @since 0.0.0-alpha.2 */
+    /**
+     * Pause reading from `input`.
+     *
+     * @example
+     * ```ts
+     * import process from "node:process";
+     * import { createInterface } from "node:readline";
+     *
+     * const rl = createInterface({ input: process.stdin });
+     * rl.pause();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     pause(): this;
-    /** Resume reading from `input`. @since 0.0.0-alpha.2 */
+    /**
+     * Resume reading from `input`.
+     *
+     * @example
+     * ```ts
+     * import process from "node:process";
+     * import { createInterface } from "node:readline";
+     *
+     * const rl = createInterface({ input: process.stdin });
+     * rl.pause().resume();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resume(): this;
-    /** Close the interface and release ownership of `input` and `output`. @since 0.0.0-alpha.2 */
+    /**
+     * Close the interface and release ownership of `input` and `output`.
+     *
+     * @example
+     * ```ts
+     * import process from "node:process";
+     * import { createInterface } from "node:readline";
+     *
+     * const rl = createInterface({ input: process.stdin });
+     * rl.close();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     close(): void;
-    /** Simulate writing `data` or `key` input to the interface. @since 0.0.0-alpha.2 */
+    /**
+     * Simulate writing `data` or `key` input to the interface.
+     *
+     * @example
+     * ```ts
+     * import process from "node:process";
+     * import { createInterface } from "node:readline";
+     *
+     * const rl = createInterface({ input: process.stdin, output: process.stdout });
+     * rl.write("help\n");
+     * rl.close();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     write(data: string | Uint8Array | null, key?: Key): void;
-    /** Return the current prompt cursor `{ rows, cols }`. @since 0.0.0-alpha.2 */
+    /**
+     * Return the current prompt cursor `{ rows, cols }`.
+     *
+     * @example
+     * ```ts
+     * import process from "node:process";
+     * import { createInterface } from "node:readline";
+     *
+     * const rl = createInterface({ input: process.stdin, output: process.stdout });
+     * const { rows, cols } = rl.getCursorPos();
+     * console.log(rows, cols);
+     * rl.close();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getCursorPos(): CursorPos;
-    /** Register an event listener (`"line"`, `"close"`, `"pause"`, `"resume"`, `"SIGINT"`, etc.). @since 0.0.0-alpha.2 */
+    /**
+     * Register an event listener (`"line"`, `"close"`, `"pause"`, `"resume"`, `"SIGINT"`, etc.).
+     *
+     * @example
+     * ```ts
+     * import process from "node:process";
+     * import { createInterface } from "node:readline";
+     *
+     * const rl = createInterface({ input: process.stdin });
+     * rl.on("line", (line) => console.log("line:", line));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     on(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Register a one-time event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register a one-time event listener.
+     *
+     * @example
+     * ```ts
+     * import process from "node:process";
+     * import { createInterface } from "node:readline";
+     *
+     * const rl = createInterface({ input: process.stdin });
+     * rl.once("close", () => console.log("closed"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     once(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Remove an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Remove an event listener.
+     *
+     * @example
+     * ```ts
+     * import process from "node:process";
+     * import { createInterface } from "node:readline";
+     *
+     * const rl = createInterface({ input: process.stdin });
+     * const onLine = (line: string) => console.log(line);
+     * rl.on("line", onLine).off("line", onLine);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     off(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Synchronously emit an event. @since 0.0.0-alpha.2 */
+    /**
+     * Synchronously emit an event.
+     *
+     * @example
+     * ```ts
+     * import process from "node:process";
+     * import { createInterface } from "node:readline";
+     *
+     * const rl = createInterface({ input: process.stdin });
+     * rl.on("pause", () => console.log("paused"));
+     * rl.emit("pause");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     emit(eventName: string | symbol, ...args: any[]): boolean;
-    /** Iterate asynchronously over input lines. @since 0.0.0-alpha.2 */
+    /**
+     * Iterate asynchronously over input lines.
+     *
+     * @example
+     * ```ts
+     * import process from "node:process";
+     * import { createInterface } from "node:readline";
+     *
+     * const rl = createInterface({ input: process.stdin });
+     * for await (const line of rl) {
+     *   console.log(line);
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     [Symbol.asyncIterator](): AsyncIterableIterator<string>;
-    /** Close the interface when disposed via `using`. @since 0.0.0-alpha.2 */
+    /**
+     * Close the interface when disposed via `using`.
+     *
+     * @example
+     * ```ts
+     * import process from "node:process";
+     * import { createInterface } from "node:readline";
+     *
+     * {
+     *   using rl = createInterface({ input: process.stdin });
+     *   rl.setPrompt("> ");
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     [Symbol.dispose](): void;
   }
 
@@ -209,6 +489,15 @@ declare module "node:readline" {
    * @param dir `-1` (left), `0` (entire line), or `1` (right).
    * @param callback Optional completion callback.
    * @returns `false` if stream backpressure is active, otherwise `true`.
+   * @example
+   * ```ts
+   * import process from "node:process";
+   * import { clearLine } from "node:readline";
+   *
+   * clearLine(process.stdout, 0, () => {
+   *   process.stdout.write("cleared\n");
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function clearLine(
@@ -223,6 +512,13 @@ declare module "node:readline" {
    * @param stream Target writable TTY stream.
    * @param callback Optional completion callback.
    * @returns `false` if stream backpressure is active, otherwise `true`.
+   * @example
+   * ```ts
+   * import process from "node:process";
+   * import { clearScreenDown } from "node:readline";
+   *
+   * clearScreenDown(process.stdout);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function clearScreenDown(
@@ -238,6 +534,26 @@ declare module "node:readline" {
    * @param completer Optional tab-completion callback.
    * @param terminal Treat streams as TTY when `true`.
    * @returns New `Interface` instance.
+   * @example
+   * ```ts
+   * import process from "node:process";
+   * import { createInterface } from "node:readline";
+   *
+   * const rl = createInterface(process.stdin, process.stdout);
+   * rl.on("line", (line) => console.log(line));
+   * ```
+   * @example
+   * ```ts
+   * import process from "node:process";
+   * import { createInterface } from "node:readline";
+   *
+   * const rl = createInterface({
+   *   input: process.stdin,
+   *   output: process.stdout,
+   *   prompt: "vjs> ",
+   * });
+   * rl.prompt();
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function createInterface(
@@ -263,6 +579,13 @@ declare module "node:readline" {
    * @param y Optional zero-based row coordinate.
    * @param callback Optional completion callback.
    * @returns `false` if stream backpressure is active, otherwise `true`.
+   * @example
+   * ```ts
+   * import process from "node:process";
+   * import { cursorTo } from "node:readline";
+   *
+   * cursorTo(process.stdout, 0, 0);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function cursorTo(
@@ -277,6 +600,16 @@ declare module "node:readline" {
    *
    * @param stream Readable input stream.
    * @param readlineInterface Optional associated `Interface`.
+   * @example
+   * ```ts
+   * import process from "node:process";
+   * import { emitKeypressEvents } from "node:readline";
+   *
+   * emitKeypressEvents(process.stdin);
+   * process.stdin.on("keypress", (_str, key) => {
+   *   console.log(key);
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function emitKeypressEvents(
@@ -292,6 +625,13 @@ declare module "node:readline" {
    * @param dy Vertical row delta.
    * @param callback Optional completion callback.
    * @returns `false` if stream backpressure is active, otherwise `true`.
+   * @example
+   * ```ts
+   * import process from "node:process";
+   * import { moveCursor } from "node:readline";
+   *
+   * moveCursor(process.stdout, 2, -1);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function moveCursor(

@@ -1,23 +1,33 @@
 //! Native `node:*` compatibility module bindings for QuickJS.
 //!
 //! All pure logic lives in [`vaeljs_node_core`]; this module wires synchronous
-//! QuickJS host functions into [`vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE`],
-//! stores the resulting module objects in context-local [`NodeCompatState`]
-//! userdata, and serves the 27 Lite-supported `node:*` modules via
-//! `Module::declare_def`. V8-only modules (`node:fs/promises`, `node:timers`,
-//! `node:timers/promises`, `node:net`, `node:tls`, `node:http`, `node:https`,
-//! `node:dns`, `node:dns/promises`, `node:readline`, `node:readline/promises`,
-//! and `node:async_hooks`) are excluded here.
+//! and `HostReactor`-backed asynchronous QuickJS host functions into
+//! [`vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE`], stores the resulting
+//! module objects in context-local [`NodeCompatState`] userdata, and serves the
+//! 30 Lite-supported `node:*` modules via `Module::declare_def`. V8-only Tier 2
+//! modules (`node:net`, `node:tls`, `node:http`, `node:https`, `node:dns`,
+//! `node:dns/promises`, `node:readline`, `node:readline/promises`, and
+//! `node:async_hooks`) are excluded here.
 
 use std::cell::RefCell;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::{BTreeMap, HashMap};
 use std::io::IsTerminal as _;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Condvar;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, SystemTime};
 
 use rquickjs::{
-    Array, Ctx, Exception, Function, JsLifetime, Object, Persistent, Result, String as JsString,
-    TypedArray, Value,
+    Array, Ctx, Exception, Function, JsLifetime, Object, Persistent, Promise, Result,
+    String as JsString, TypedArray, Value,
     function::{Opt, Rest},
     module::{Declarations, Exports, ModuleDef},
     object::Property,
@@ -28,7 +38,7 @@ use vaeljs_node_core::buffer::{
     is_utf8 as buf_is_utf8, try_encode as buf_try_encode,
 };
 use vaeljs_node_core::child_process::{
-    DEFAULT_MAX_BUFFER, MAX_MAX_BUFFER, SpawnOptions, spawn_sync,
+    DEFAULT_MAX_BUFFER, MAX_MAX_BUFFER, SpawnOptions, SpawnOutput, spawn_sync,
 };
 use vaeljs_node_core::crypto::Zeroizing;
 use vaeljs_node_core::crypto::cipher::{
@@ -74,6 +84,8 @@ use vaeljs_node_core::zlib::{
 };
 use vaeljs_node_core::{NodeCoreError, NodeCoreErrorCode};
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::native::make_coded_error;
 use crate::native::{
     own_array_element, throw_coded_error, with_uint8_array_bytes_mut,
     with_uint8_array_bytes_non_shared,
@@ -181,10 +193,49 @@ const FS_EXPORTS: &[&str] = &[
     "readlinkSync",
     "chmodSync",
     "cpSync",
+    #[cfg(not(target_arch = "wasm32"))]
+    "createReadStream",
+    #[cfg(not(target_arch = "wasm32"))]
+    "createWriteStream",
+    #[cfg(not(target_arch = "wasm32"))]
+    "watch",
+    "constants",
+    #[cfg(not(target_arch = "wasm32"))]
+    "promises",
+];
+
+#[cfg(not(target_arch = "wasm32"))]
+const FS_PROMISES_EXPORTS: &[&str] = &[
+    "readFile",
+    "writeFile",
+    "appendFile",
+    "stat",
+    "lstat",
+    "readdir",
+    "mkdir",
+    "rm",
+    "unlink",
+    "rename",
+    "copyFile",
+    "realpath",
+    "mkdtemp",
+    "open",
+    "access",
+    "symlink",
+    "readlink",
+    "chmod",
+    "cp",
+    "truncate",
+    "watch",
     "constants",
 ];
 
-const CHILD_PROCESS_EXPORTS: &[&str] = &["spawnSync", "execFileSync"];
+const CHILD_PROCESS_EXPORTS: &[&str] = &[
+    "spawnSync",
+    "execFileSync",
+    #[cfg(not(target_arch = "wasm32"))]
+    "execFile",
+];
 const BUFFER_EXPORTS: &[&str] = &[
     "Buffer",
     "Blob",
@@ -205,10 +256,18 @@ const CRYPTO_EXPORTS: &[&str] = &[
     "createCipheriv",
     "createDecipheriv",
     "scryptSync",
+    #[cfg(not(target_arch = "wasm32"))]
+    "scrypt",
     "hkdfSync",
+    #[cfg(not(target_arch = "wasm32"))]
+    "hkdf",
+    #[cfg(not(target_arch = "wasm32"))]
+    "pbkdf2",
     "hash",
     "randomInt",
     "randomFillSync",
+    #[cfg(not(target_arch = "wasm32"))]
+    "randomFill",
     "getHashes",
     "webcrypto",
     "constants",
@@ -353,9 +412,50 @@ const ZLIB_EXPORTS: &[&str] = &[
     "inflateRawSync",
     "unzipSync",
     "crc32",
+    #[cfg(not(target_arch = "wasm32"))]
+    "gzip",
+    #[cfg(not(target_arch = "wasm32"))]
+    "gunzip",
+    #[cfg(not(target_arch = "wasm32"))]
+    "deflate",
+    #[cfg(not(target_arch = "wasm32"))]
+    "inflate",
+    #[cfg(not(target_arch = "wasm32"))]
+    "deflateRaw",
+    #[cfg(not(target_arch = "wasm32"))]
+    "inflateRaw",
+    #[cfg(not(target_arch = "wasm32"))]
+    "unzip",
+    #[cfg(not(target_arch = "wasm32"))]
+    "createGzip",
+    #[cfg(not(target_arch = "wasm32"))]
+    "createGunzip",
+    #[cfg(not(target_arch = "wasm32"))]
+    "createDeflate",
+    #[cfg(not(target_arch = "wasm32"))]
+    "createInflate",
+    #[cfg(not(target_arch = "wasm32"))]
+    "createDeflateRaw",
+    #[cfg(not(target_arch = "wasm32"))]
+    "createInflateRaw",
+    #[cfg(not(target_arch = "wasm32"))]
+    "createUnzip",
     "constants",
     "codes",
 ];
+#[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+const TIMERS_EXPORTS: &[&str] = &[
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    "clearInterval",
+    "setImmediate",
+    "clearImmediate",
+    "promises",
+];
+#[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+const TIMERS_PROMISES_EXPORTS: &[&str] =
+    &["setTimeout", "setInterval", "setImmediate", "scheduler"];
 const DIAGNOSTICS_CHANNEL_EXPORTS: &[&str] = &[
     "Channel",
     "TracingChannel",
@@ -413,6 +513,8 @@ pub(super) struct NodeCompatState {
     pub(super) os: Persistent<Object<'static>>,
     pub(super) process: Persistent<Object<'static>>,
     pub(super) fs: Persistent<Object<'static>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fs_promises: Persistent<Object<'static>>,
     pub(super) child_process: Persistent<Object<'static>>,
     pub(super) buffer: Persistent<Object<'static>>,
     pub(super) url: Persistent<Object<'static>>,
@@ -422,6 +524,10 @@ pub(super) struct NodeCompatState {
     pub(super) util_types: Persistent<Object<'static>>,
     pub(super) assert: Persistent<Object<'static>>,
     pub(super) assert_strict: Persistent<Object<'static>>,
+    #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+    pub(super) timers: Persistent<Object<'static>>,
+    #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+    pub(super) timers_promises: Persistent<Object<'static>>,
     pub(super) stream: Persistent<Object<'static>>,
     pub(super) stream_promises: Persistent<Object<'static>>,
     pub(super) stream_web: Persistent<Object<'static>>,
@@ -434,9 +540,16 @@ pub(super) struct NodeCompatState {
     pub(super) tty: Persistent<Object<'static>>,
     pub(super) module: Persistent<Object<'static>>,
     pub(super) console: Persistent<Object<'static>>,
-    pub(super) fd_table: RefCell<FdTable>,
+    pub(super) fd_table: Arc<Mutex<FdTable>>,
     pub(super) digest_table: RefCell<DigestTable>,
     pub(super) cipher_table: RefCell<CipherTable>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) pending_read_targets:
+        RefCell<HashMap<crate::reactor::OpId, Persistent<Value<'static>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) crypto_async_budget: Arc<NodeCryptoAsyncBudget>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) open_watchers: Arc<AtomicUsize>,
 }
 
 unsafe impl<'js> JsLifetime<'js> for NodeCompatState {
@@ -444,8 +557,16 @@ unsafe impl<'js> JsLifetime<'js> for NodeCompatState {
 }
 
 /// Resolves an exact canonical `node:*` specifier supported by QuickJS
-/// (lowercase `node:` prefix only, excluding V8-only Tier 1 and Tier 2 modules).
+/// (lowercase `node:` prefix only, excluding V8-only Tier 2 modules).
 pub(super) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
+    #[cfg(not(all(feature = "timers", not(target_arch = "wasm32"))))]
+    if matches!(specifier, "node:timers" | "node:timers/promises") {
+        return None;
+    }
+    #[cfg(target_arch = "wasm32")]
+    if specifier == "node:fs/promises" {
+        return None;
+    }
     vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES
         .iter()
         .copied()
@@ -1100,19 +1221,18 @@ fn host_fs_mkdtemp_sync(ctx: Ctx<'_>, prefix: String) -> Result<String> {
         .and_then(|p| path_to_string(&ctx, p))
 }
 
-fn host_fs_open_sync<'js>(
-    ctx: Ctx<'js>,
-    path: String,
+fn parse_open_args<'js>(
+    ctx: &Ctx<'js>,
     flags: Value<'js>,
     mode: Opt<Value<'js>>,
-) -> Result<u32> {
+) -> Result<(u32, u32)> {
     let flag_bits = if let Some(s) = flags.as_string() {
-        parse_open_flags(&s.to_string()?).map_err(|e| throw_fs_error(&ctx, e))?
+        parse_open_flags(&s.to_string()?).map_err(|e| throw_fs_error(ctx, e))?
     } else if let Some(n) = flags.as_number() {
-        let val = parse_non_neg_u64(&ctx, n, "flags")?;
+        let val = parse_non_neg_u64(ctx, n, "flags")?;
         u32::try_from(val).map_err(|_| {
             throw_with_code(
-                &ctx,
+                ctx,
                 Some("RangeError"),
                 Some("ERR_OUT_OF_RANGE"),
                 "flags out of range",
@@ -1120,7 +1240,7 @@ fn host_fs_open_sync<'js>(
         })?
     } else {
         return Err(Exception::throw_type(
-            &ctx,
+            ctx,
             "flags must be a string or integer",
         ));
     };
@@ -1131,11 +1251,11 @@ fn host_fs_open_sync<'js>(
         Some(v) => {
             let num = v
                 .as_number()
-                .ok_or_else(|| Exception::throw_type(&ctx, "mode must be a number"))?;
-            let val = parse_non_neg_u64(&ctx, num, "mode")?;
+                .ok_or_else(|| Exception::throw_type(ctx, "mode must be a number"))?;
+            let val = parse_non_neg_u64(ctx, num, "mode")?;
             u32::try_from(val).map_err(|_| {
                 throw_with_code(
-                    &ctx,
+                    ctx,
                     Some("RangeError"),
                     Some("ERR_OUT_OF_RANGE"),
                     "mode out of range",
@@ -1144,10 +1264,20 @@ fn host_fs_open_sync<'js>(
         }
     };
 
+    Ok((flag_bits, mode_bits))
+}
+
+fn host_fs_open_sync<'js>(
+    ctx: Ctx<'js>,
+    path: String,
+    flags: Value<'js>,
+    mode: Opt<Value<'js>>,
+) -> Result<u32> {
+    let (flag_bits, mode_bits) = parse_open_args(&ctx, flags, mode)?;
     let state = ctx
         .userdata::<NodeCompatState>()
         .ok_or(rquickjs::Error::Unknown)?;
-    let mut table = state.fd_table.borrow_mut();
+    let mut table = state.fd_table.lock().unwrap_or_else(|e| e.into_inner());
     table
         .open(path, flag_bits, mode_bits)
         .map_err(|e| throw_fs_error(&ctx, e))
@@ -1168,7 +1298,7 @@ fn host_fs_read_sync<'js>(
         let state = ctx
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
-        let mut table = state.fd_table.borrow_mut();
+        let mut table = state.fd_table.lock().unwrap_or_else(|e| e.into_inner());
         table
             .read(fd, slice, pos)
             .map_err(|e| throw_fs_error(&ctx, e))
@@ -1190,7 +1320,7 @@ fn host_fs_write_sync<'js>(
         let state = ctx
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
-        let mut table = state.fd_table.borrow_mut();
+        let mut table = state.fd_table.lock().unwrap_or_else(|e| e.into_inner());
         table
             .write(fd, slice, pos)
             .map_err(|e| throw_fs_error(&ctx, e))
@@ -1202,7 +1332,7 @@ fn host_fs_close_sync(ctx: Ctx<'_>, fd: f64) -> Result<()> {
     let state = ctx
         .userdata::<NodeCompatState>()
         .ok_or(rquickjs::Error::Unknown)?;
-    let mut table = state.fd_table.borrow_mut();
+    let mut table = state.fd_table.lock().unwrap_or_else(|e| e.into_inner());
     table.close(fd).map_err(|e| throw_fs_error(&ctx, e))
 }
 
@@ -1212,7 +1342,7 @@ fn host_fs_fstat_sync<'js>(ctx: Ctx<'js>, fd: f64) -> Result<Object<'js>> {
         let state = ctx
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
-        let table = state.fd_table.borrow();
+        let table = state.fd_table.lock().unwrap_or_else(|e| e.into_inner());
         table.fstat(fd).map_err(|e| throw_fs_error(&ctx, e))?
     };
     stat_to_js(&ctx, info)
@@ -1223,7 +1353,7 @@ fn host_fs_fsync_sync(ctx: Ctx<'_>, fd: f64) -> Result<()> {
     let state = ctx
         .userdata::<NodeCompatState>()
         .ok_or(rquickjs::Error::Unknown)?;
-    let table = state.fd_table.borrow();
+    let table = state.fd_table.lock().unwrap_or_else(|e| e.into_inner());
     table.fsync(fd).map_err(|e| throw_fs_error(&ctx, e))
 }
 
@@ -1233,7 +1363,7 @@ fn host_fs_ftruncate_sync(ctx: Ctx<'_>, fd: f64, len: f64) -> Result<()> {
     let state = ctx
         .userdata::<NodeCompatState>()
         .ok_or(rquickjs::Error::Unknown)?;
-    let mut table = state.fd_table.borrow_mut();
+    let mut table = state.fd_table.lock().unwrap_or_else(|e| e.into_inner());
     table
         .ftruncate(fd, len)
         .map_err(|e| throw_fs_error(&ctx, e))
@@ -1257,25 +1387,27 @@ fn host_fs_access_sync(ctx: Ctx<'_>, path: String, mode: f64) -> Result<()> {
     access(path, mode_u32).map_err(|e| throw_fs_error(&ctx, e))
 }
 
+fn parse_symlink_kind(ctx: &Ctx<'_>, kind: Opt<Option<String>>) -> Result<SymlinkKind> {
+    match kind.0.flatten().as_deref() {
+        None | Some("file") => Ok(SymlinkKind::File),
+        Some("dir") => Ok(SymlinkKind::Dir),
+        Some("junction") => Ok(SymlinkKind::Junction),
+        Some(_) => Err(throw_with_code(
+            ctx,
+            Some("TypeError"),
+            Some("ERR_FS_INVALID_SYMLINK_TYPE"),
+            "symlink type must be 'file', 'dir', or 'junction'",
+        )),
+    }
+}
+
 fn host_fs_symlink_sync(
     ctx: Ctx<'_>,
     target: String,
     path: String,
     kind: Opt<Option<String>>,
 ) -> Result<()> {
-    let symlink_kind = match kind.0.flatten().as_deref() {
-        None | Some("file") => SymlinkKind::File,
-        Some("dir") => SymlinkKind::Dir,
-        Some("junction") => SymlinkKind::Junction,
-        Some(_) => {
-            return Err(throw_with_code(
-                &ctx,
-                Some("TypeError"),
-                Some("ERR_FS_INVALID_SYMLINK_TYPE"),
-                "symlink type must be 'file', 'dir', or 'junction'",
-            ));
-        }
-    };
+    let symlink_kind = parse_symlink_kind(&ctx, kind)?;
     symlink(target, path, symlink_kind).map_err(|e| throw_fs_error(&ctx, e))
 }
 
@@ -1283,17 +1415,31 @@ fn host_fs_readlink_sync(ctx: Ctx<'_>, path: String) -> Result<String> {
     readlink(path).map_err(|e| throw_fs_error(&ctx, e))
 }
 
-fn host_fs_chmod_sync(ctx: Ctx<'_>, path: String, mode: f64) -> Result<()> {
-    let raw = parse_non_neg_u64(&ctx, mode, "mode")?;
-    let mode_u32 = u32::try_from(raw).map_err(|_| {
+fn parse_mode_u32(ctx: &Ctx<'_>, mode: f64) -> Result<u32> {
+    let raw = parse_non_neg_u64(ctx, mode, "mode")?;
+    u32::try_from(raw).map_err(|_| {
         throw_with_code(
-            &ctx,
+            ctx,
             Some("RangeError"),
             Some("ERR_OUT_OF_RANGE"),
             "mode out of range",
         )
-    })?;
+    })
+}
+
+fn host_fs_chmod_sync(ctx: Ctx<'_>, path: String, mode: f64) -> Result<()> {
+    let mode_u32 = parse_mode_u32(&ctx, mode)?;
     chmod(path, mode_u32).map_err(|e| throw_fs_error(&ctx, e))
+}
+
+fn parse_cp_options<'js>(opts_obj: &Object<'js>) -> Result<CpOptions> {
+    Ok(CpOptions {
+        recursive: opts_obj.get("recursive")?,
+        force: opts_obj.get("force")?,
+        error_on_exist: opts_obj.get("errorOnExist")?,
+        dereference: opts_obj.get("dereference")?,
+        verbatim_symlinks: opts_obj.get("verbatimSymlinks")?,
+    })
 }
 
 fn host_fs_cp_sync<'js>(
@@ -1302,29 +1448,22 @@ fn host_fs_cp_sync<'js>(
     dest: String,
     opts_obj: Object<'js>,
 ) -> Result<()> {
-    let cp_opts = CpOptions {
-        recursive: opts_obj.get("recursive")?,
-        force: opts_obj.get("force")?,
-        error_on_exist: opts_obj.get("errorOnExist")?,
-        dereference: opts_obj.get("dereference")?,
-        verbatim_symlinks: opts_obj.get("verbatimSymlinks")?,
-    };
+    let cp_opts = parse_cp_options(&opts_obj)?;
     cp(src, dest, &cp_opts).map_err(|e| throw_fs_error(&ctx, e))
 }
 
-fn host_child_spawn_sync<'js>(
-    ctx: Ctx<'js>,
-    command: String,
+fn parse_spawn_options<'js>(
+    ctx: &Ctx<'js>,
     args: Array<'js>,
     opts_obj: Object<'js>,
-) -> Result<Object<'js>> {
-    let args_vec = read_string_vec(&ctx, args)?;
+) -> Result<(Vec<String>, SpawnOptions)> {
+    let args_vec = read_string_vec(ctx, args)?;
     let mut spawn_opts = SpawnOptions::default();
 
     let cwd_val: Value<'js> = opts_obj.get("cwd")?;
     if !cwd_val.is_undefined() && !cwd_val.is_null() {
         let Some(s) = cwd_val.as_string() else {
-            return Err(Exception::throw_type(&ctx, "cwd must be a string"));
+            return Err(Exception::throw_type(ctx, "cwd must be a string"));
         };
         spawn_opts.cwd = Some(PathBuf::from(s.to_string()?));
     }
@@ -1332,52 +1471,48 @@ fn host_child_spawn_sync<'js>(
     let env_val: Value<'js> = opts_obj.get("env")?;
     if !env_val.is_undefined() && !env_val.is_null() {
         let Some(env_arr) = env_val.into_array() else {
-            return Err(Exception::throw_type(&ctx, "env must be an array"));
+            return Err(Exception::throw_type(ctx, "env must be an array"));
         };
-        let count = array_length(&ctx, &env_arr)?;
+        let count = array_length(ctx, &env_arr)?;
         if count > MAX_CHILD_ENV {
             return Err(Exception::throw_range(
-                &ctx,
+                ctx,
                 &format!("env length exceeds maximum ({MAX_CHILD_ENV})"),
             ));
         }
         let mut pairs = Vec::new();
         pairs
             .try_reserve_exact(count)
-            .map_err(|_| Exception::throw_range(&ctx, "env allocation failed"))?;
+            .map_err(|_| Exception::throw_range(ctx, "env allocation failed"))?;
         for idx in 0..count {
             let index = u32::try_from(idx)
-                .map_err(|_| Exception::throw_range(&ctx, "env index out of range"))?;
+                .map_err(|_| Exception::throw_range(ctx, "env index out of range"))?;
             let entry = own_array_element(
-                &ctx,
+                ctx,
                 &env_arr,
                 index,
                 "env entries must be plain data properties",
             )?
-            .ok_or_else(|| Exception::throw_type(&ctx, "env entries must be [key, value] pairs"))?;
+            .ok_or_else(|| Exception::throw_type(ctx, "env entries must be [key, value] pairs"))?;
             let Some(pair) = entry.into_array() else {
                 return Err(Exception::throw_type(
-                    &ctx,
+                    ctx,
                     "env entries must be [key, value] pairs",
                 ));
             };
-            let k_val = own_array_element(
-                &ctx,
-                &pair,
-                0,
-                "env entry key must be a plain data property",
-            )?
-            .ok_or_else(|| Exception::throw_type(&ctx, "env entry key must be a string"))?;
+            let k_val =
+                own_array_element(ctx, &pair, 0, "env entry key must be a plain data property")?
+                    .ok_or_else(|| Exception::throw_type(ctx, "env entry key must be a string"))?;
             let v_val = own_array_element(
-                &ctx,
+                ctx,
                 &pair,
                 1,
                 "env entry value must be a plain data property",
             )?
-            .ok_or_else(|| Exception::throw_type(&ctx, "env entry value must be a string"))?;
+            .ok_or_else(|| Exception::throw_type(ctx, "env entry value must be a string"))?;
             let (Some(k), Some(v)) = (k_val.as_string(), v_val.as_string()) else {
                 return Err(Exception::throw_type(
-                    &ctx,
+                    ctx,
                     "env entries must be [string, string] pairs",
                 ));
             };
@@ -1389,13 +1524,13 @@ fn host_child_spawn_sync<'js>(
 
     let input_val: Value<'js> = opts_obj.get("input")?;
     if !input_val.is_undefined() && !input_val.is_null() {
-        spawn_opts.stdin = Some(read_bytes(&ctx, &input_val, "input must be a Uint8Array")?);
+        spawn_opts.stdin = Some(read_bytes(ctx, &input_val, "input must be a Uint8Array")?);
     }
 
     let timeout_val: Value<'js> = opts_obj.get("timeoutMs")?;
     if !timeout_val.is_undefined() && !timeout_val.is_null() {
         let Some(ms) = timeout_val.as_number() else {
-            return Err(Exception::throw_type(&ctx, "timeout must be a number"));
+            return Err(Exception::throw_type(ctx, "timeout must be a number"));
         };
         spawn_opts.timeout_ms = Some(ms as u64);
     }
@@ -1403,11 +1538,11 @@ fn host_child_spawn_sync<'js>(
     let max_buf_val: Value<'js> = opts_obj.get("maxBuffer")?;
     if !max_buf_val.is_undefined() && !max_buf_val.is_null() {
         let Some(n) = max_buf_val.as_number() else {
-            return Err(Exception::throw_type(&ctx, "maxBuffer must be a number"));
+            return Err(Exception::throw_type(ctx, "maxBuffer must be a number"));
         };
         if !n.is_finite() || n < 0.0 || n > MAX_MAX_BUFFER as f64 {
             return Err(Exception::throw_range(
-                &ctx,
+                ctx,
                 &format!("options.maxBuffer must be between 0 and {MAX_MAX_BUFFER}"),
             ));
         }
@@ -1416,8 +1551,15 @@ fn host_child_spawn_sync<'js>(
         spawn_opts.max_buffer = DEFAULT_MAX_BUFFER;
     }
 
+    Ok((args_vec, spawn_opts))
+}
+
+fn spawn_outcome_to_js<'js>(
+    ctx: &Ctx<'js>,
+    outcome: std::result::Result<SpawnOutput, NodeCoreError>,
+) -> Result<std::result::Result<Object<'js>, NodeCoreError>> {
     let res_obj = Object::new(ctx.clone())?;
-    match spawn_sync(&command, &args_vec, &spawn_opts) {
+    match outcome {
         Ok(out) => {
             match out.status {
                 Some(code) => res_obj.set("status", code)?,
@@ -1437,7 +1579,7 @@ fn host_child_spawn_sync<'js>(
                 res_obj.set("errorMessage", Value::new_null(ctx.clone()))?;
             }
             res_obj.set("timedOut", out.timed_out)?;
-            Ok(res_obj)
+            Ok(Ok(res_obj))
         }
         Err(err)
             if matches!(
@@ -1455,8 +1597,22 @@ fn host_child_spawn_sync<'js>(
             res_obj.set("errorCode", node_error_code_str(&err))?;
             res_obj.set("errorMessage", err.to_string())?;
             res_obj.set("timedOut", false)?;
-            Ok(res_obj)
+            Ok(Ok(res_obj))
         }
+        Err(err) => Ok(Err(err)),
+    }
+}
+
+fn host_child_spawn_sync<'js>(
+    ctx: Ctx<'js>,
+    command: String,
+    args: Array<'js>,
+    opts_obj: Object<'js>,
+) -> Result<Object<'js>> {
+    let (args_vec, spawn_opts) = parse_spawn_options(&ctx, args, opts_obj)?;
+    let outcome = spawn_sync(&command, &args_vec, &spawn_opts);
+    match spawn_outcome_to_js(&ctx, outcome)? {
+        Ok(obj) => Ok(obj),
         Err(err) => Err(throw_core_error(&ctx, err)),
     }
 }
@@ -1979,18 +2135,1769 @@ fn host_tty_isatty(fd: i32) -> bool {
     tty_isatty(fd)
 }
 
+// ---------------------------------------------------------------------------
+// Async host helpers (non-wasm32)
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_PENDING_NODE_CRYPTO_JOBS: usize = 64;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_PENDING_NODE_CRYPTO_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const WATCH_POLL_INTERVAL_MS: u64 = 50;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_OPEN_WATCHERS: usize = 64;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_WATCH_DEPTH: usize = 64;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_WATCH_ENTRIES: usize = 10_000;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct NodeCryptoBudgetState {
+    pending_jobs: usize,
+    pending_bytes: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(super) struct NodeCryptoAsyncBudget {
+    state: Mutex<NodeCryptoBudgetState>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl NodeCryptoAsyncBudget {
+    fn reserve(self: &Arc<Self>, bytes: usize) -> Option<NodeCryptoReservation> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.pending_jobs >= MAX_PENDING_NODE_CRYPTO_JOBS {
+            return None;
+        }
+        let next_bytes = guard.pending_bytes.checked_add(bytes)?;
+        if next_bytes > MAX_PENDING_NODE_CRYPTO_BYTES {
+            return None;
+        }
+        guard.pending_jobs += 1;
+        guard.pending_bytes = next_bytes;
+        Some(NodeCryptoReservation {
+            budget: Arc::clone(self),
+            bytes,
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct NodeCryptoReservation {
+    budget: Arc<NodeCryptoAsyncBudget>,
+    bytes: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for NodeCryptoReservation {
+    fn drop(&mut self) {
+        let mut guard = self.budget.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending_jobs = guard.pending_jobs.saturating_sub(1);
+        guard.pending_bytes = guard.pending_bytes.saturating_sub(self.bytes);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn make_error_value<'js>(
+    ctx: &Ctx<'js>,
+    kind: Option<&str>,
+    code: Option<&str>,
+    message: &str,
+) -> Result<Value<'js>> {
+    match (kind, code) {
+        (Some("RangeError"), _) => {
+            let _ = Exception::throw_range(ctx, message);
+            let exc = ctx.catch();
+            if let (Some(c), Some(obj)) = (code, exc.as_object()) {
+                let _ = obj.prop(
+                    "code",
+                    Property::from(c).writable().enumerable().configurable(),
+                );
+            }
+            Ok(exc)
+        }
+        (Some("TypeError"), _) => {
+            let _ = Exception::throw_type(ctx, message);
+            let exc = ctx.catch();
+            if let (Some(c), Some(obj)) = (code, exc.as_object()) {
+                let _ = obj.prop(
+                    "code",
+                    Property::from(c).writable().enumerable().configurable(),
+                );
+            }
+            Ok(exc)
+        }
+        (_, Some(c)) => make_coded_error(ctx, None, c, message),
+        (_, None) => {
+            let _ = Exception::throw_message(ctx, message);
+            Ok(ctx.catch())
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fs_error_outcome<'js>(ctx: &Ctx<'js>, err: FsError) -> Result<crate::reactor::JsOutcome<'js>> {
+    let val = make_error_value(ctx, None, Some(fs_error_code_str(&err)), &err.to_string())?;
+    Ok(crate::reactor::JsOutcome::Reject(val))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn core_error_outcome<'js>(
+    ctx: &Ctx<'js>,
+    err: NodeCoreError,
+) -> Result<crate::reactor::JsOutcome<'js>> {
+    let kind = match err.code() {
+        NodeCoreErrorCode::InputTooLarge => Some("RangeError"),
+        NodeCoreErrorCode::InvalidEncoding => Some("TypeError"),
+        _ => None,
+    };
+    let val = make_error_value(ctx, kind, Some(node_error_code_str(&err)), &err.to_string())?;
+    Ok(crate::reactor::JsOutcome::Reject(val))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn rejected_promise<'js>(ctx: &Ctx<'js>, err: Value<'js>) -> Result<Value<'js>> {
+    let (promise, _, reject) = Promise::new(ctx)?;
+    let _ = reject.call::<_, Value<'js>>((err,))?;
+    Ok(promise.into_value())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn catch_to_rejected_promise<'js>(
+    ctx: &Ctx<'js>,
+    f: impl FnOnce(&Ctx<'js>) -> Result<Value<'js>>,
+) -> Result<Value<'js>> {
+    match f(ctx) {
+        Ok(val) => Ok(val),
+        Err(rquickjs::Error::Exception) if ctx.has_exception() => {
+            let exc = ctx.catch();
+            rejected_promise(ctx, exc)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_node_async<'js, T: Send + 'static>(
+    ctx: &Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    work: impl FnOnce() -> T + Send + 'static,
+    to_js: impl for<'a> FnOnce(&Ctx<'a>, T) -> Result<crate::reactor::JsOutcome<'a>> + Send + 'static,
+) -> Result<Value<'js>> {
+    let mut reactor_ref = reactor.borrow_mut();
+    let completions = reactor_ref.completions_handle();
+    let (op_id, promise) = reactor_ref.create_promise(ctx, false, None)?;
+    let job = Box::new(move || {
+        let output = work();
+        completions.push_resolve(op_id, Box::new(move |ctx| to_js(ctx, output)));
+    });
+    if let Err(err) = reactor_ref.spawn_worker(job) {
+        let _ = reactor_ref.cancel_op(op_id);
+        let msg = match err {
+            crate::reactor::WorkerDispatchError::QueueFull => {
+                "too many pending asynchronous operations"
+            }
+            crate::reactor::WorkerDispatchError::Closed => "runtime is shutting down",
+        };
+        let val = make_error_value(ctx, None, Some("EAGAIN"), msg)?;
+        return rejected_promise(ctx, val);
+    }
+    Ok(promise.into_value())
+}
+
+// ---------------------------------------------------------------------------
+// node:fs/promises async host bindings
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_read_file_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+) -> Result<Value<'js>> {
+    spawn_node_async(
+        &ctx,
+        reactor,
+        move || {
+            read_file(
+                path,
+                ReadOptions {
+                    max_bytes: Some(DEFAULT_MAX_FS_READ_BYTES),
+                },
+            )
+        },
+        |ctx, res| match res {
+            Ok(bytes) => Ok(crate::reactor::JsOutcome::Resolve(
+                TypedArray::<u8>::new(ctx.clone(), bytes)?.into_value(),
+            )),
+            Err(err) => fs_error_outcome(ctx, err),
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_write_file_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+    data: Value<'js>,
+    append: bool,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let bytes = read_bytes(ctx, &data, "data must be a Uint8Array")?;
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || {
+                write_file(
+                    path,
+                    &bytes,
+                    WriteOptions {
+                        create: true,
+                        create_new: false,
+                        append,
+                    },
+                )
+            },
+            |ctx, res| match res {
+                Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                    ctx.clone(),
+                ))),
+                Err(err) => fs_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_stat_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+    follow: bool,
+) -> Result<Value<'js>> {
+    spawn_node_async(
+        &ctx,
+        reactor,
+        move || if follow { stat(path) } else { lstat(path) },
+        |ctx, res| match res {
+            Ok(info) => Ok(crate::reactor::JsOutcome::Resolve(
+                stat_to_js(ctx, info)?.into_value(),
+            )),
+            Err(err) => fs_error_outcome(ctx, err),
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_readdir_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+) -> Result<Value<'js>> {
+    spawn_node_async(
+        &ctx,
+        reactor,
+        move || {
+            let entries = read_dir(&path)?;
+            Ok::<_, FsError>((entries, path))
+        },
+        |ctx, res| match res {
+            Ok((entries, path)) => Ok(crate::reactor::JsOutcome::Resolve(
+                dir_entries_to_js(ctx, entries, &path)?.into_value(),
+            )),
+            Err(err) => fs_error_outcome(ctx, err),
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_mkdir_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+    recursive: bool,
+) -> Result<Value<'js>> {
+    spawn_node_async(
+        &ctx,
+        reactor,
+        move || mkdir(path, MkdirOptions { recursive }),
+        |ctx, res| match res {
+            Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                ctx.clone(),
+            ))),
+            Err(err) => fs_error_outcome(ctx, err),
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_rm_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+    recursive: bool,
+    force: bool,
+) -> Result<Value<'js>> {
+    spawn_node_async(
+        &ctx,
+        reactor,
+        move || match remove(path, RemoveOptions { recursive }) {
+            Ok(()) => Ok(()),
+            Err(err) if force && err.code() == FsErrorCode::NotFound => Ok(()),
+            Err(err) => Err(err),
+        },
+        |ctx, res| match res {
+            Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                ctx.clone(),
+            ))),
+            Err(err) => fs_error_outcome(ctx, err),
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_unlink_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+) -> Result<Value<'js>> {
+    spawn_node_async(
+        &ctx,
+        reactor,
+        move || -> std::result::Result<(), (Option<&'static str>, String)> {
+            let info = lstat(&path).map_err(|e| (Some(fs_error_code_str(&e)), e.to_string()))?;
+            if info.is_directory {
+                return Err((
+                    Some("EISDIR"),
+                    "illegal operation on a directory, unlink".to_owned(),
+                ));
+            }
+            remove(path, RemoveOptions { recursive: false })
+                .map_err(|e| (Some(fs_error_code_str(&e)), e.to_string()))
+        },
+        |ctx, res| match res {
+            Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                ctx.clone(),
+            ))),
+            Err((code, msg)) => {
+                let val = make_error_value(ctx, None, code, &msg)?;
+                Ok(crate::reactor::JsOutcome::Reject(val))
+            }
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_rename_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    old_path: String,
+    new_path: String,
+) -> Result<Value<'js>> {
+    spawn_node_async(
+        &ctx,
+        reactor,
+        move || rename(old_path, new_path),
+        |ctx, res| match res {
+            Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                ctx.clone(),
+            ))),
+            Err(err) => fs_error_outcome(ctx, err),
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_copy_file_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    src: String,
+    dest: String,
+    overwrite: bool,
+) -> Result<Value<'js>> {
+    spawn_node_async(
+        &ctx,
+        reactor,
+        move || copy_file(src, dest, CopyOptions { overwrite }),
+        |ctx, res| match res {
+            Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                ctx.clone(),
+            ))),
+            Err(err) => fs_error_outcome(ctx, err),
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_realpath_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+) -> Result<Value<'js>> {
+    spawn_node_async(
+        &ctx,
+        reactor,
+        move || realpath(path),
+        |ctx, res| match res {
+            Ok(p) => match path_to_string(ctx, p) {
+                Ok(s) => Ok(crate::reactor::JsOutcome::Resolve(
+                    JsString::from_str(ctx.clone(), &s)?.into_value(),
+                )),
+                Err(_) => {
+                    let exc = ctx.catch();
+                    Ok(crate::reactor::JsOutcome::Reject(exc))
+                }
+            },
+            Err(err) => fs_error_outcome(ctx, err),
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_mkdtemp_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    prefix: String,
+) -> Result<Value<'js>> {
+    spawn_node_async(
+        &ctx,
+        reactor,
+        move || mkdtemp(&prefix),
+        |ctx, res| match res {
+            Ok(p) => match path_to_string(ctx, p) {
+                Ok(s) => Ok(crate::reactor::JsOutcome::Resolve(
+                    JsString::from_str(ctx.clone(), &s)?.into_value(),
+                )),
+                Err(_) => {
+                    let exc = ctx.catch();
+                    Ok(crate::reactor::JsOutcome::Reject(exc))
+                }
+            },
+            Err(err) => core_error_outcome(ctx, err),
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_open_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+    flags: Value<'js>,
+    mode: Opt<Value<'js>>,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let (flag_bits, mode_bits) = parse_open_args(ctx, flags, mode)?;
+        let state = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let fd_table = Arc::clone(&state.fd_table);
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || {
+                let mut table = fd_table.lock().unwrap_or_else(|e| e.into_inner());
+                table.open(path, flag_bits, mode_bits)
+            },
+            |ctx, res| match res {
+                Ok(fd) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_number(
+                    ctx.clone(),
+                    f64::from(fd),
+                ))),
+                Err(err) => fs_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_read_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    fd: f64,
+    target_view: Value<'js>,
+    position: Opt<Value<'js>>,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let fd = parse_fd_arg(ctx, fd)?;
+        let pos = match position.0 {
+            Some(v) => parse_opt_non_neg_u64(ctx, v, "position")?,
+            None => None,
+        };
+        let max_len =
+            with_uint8_array_bytes_non_shared(ctx, &target_view, "expected Uint8Array", |s| {
+                Ok(s.len())
+            })?;
+        let state = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let fd_table = Arc::clone(&state.fd_table);
+
+        let mut reactor_ref = reactor.borrow_mut();
+        let completions = reactor_ref.completions_handle();
+        let (op_id, promise) = reactor_ref.create_promise(ctx, false, None)?;
+        state
+            .pending_read_targets
+            .borrow_mut()
+            .insert(op_id, Persistent::save(ctx, target_view));
+
+        let job = Box::new(move || {
+            type ReadAsyncResult =
+                std::result::Result<Vec<u8>, (Option<&'static str>, Option<&'static str>, String)>;
+            let res: ReadAsyncResult = (|| {
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(max_len).map_err(|_| {
+                    (
+                        Some("RangeError"),
+                        Some("ENOMEM"),
+                        "read buffer allocation failed".to_owned(),
+                    )
+                })?;
+                buf.resize(max_len, 0);
+                let mut table = fd_table.lock().unwrap_or_else(|e| e.into_inner());
+                let n = table
+                    .read(fd, &mut buf, pos)
+                    .map_err(|e| (None, Some(fs_error_code_str(&e)), e.to_string()))?;
+                buf.truncate(n);
+                Ok(buf)
+            })();
+            completions.push_resolve(
+                op_id,
+                Box::new(move |ctx| {
+                    let target_root = ctx
+                        .userdata::<NodeCompatState>()
+                        .and_then(|s| s.pending_read_targets.borrow_mut().remove(&op_id));
+                    match res {
+                        Ok(data) => {
+                            let Some(root) = target_root else {
+                                let val = make_error_value(
+                                    ctx,
+                                    None,
+                                    Some("EIO"),
+                                    "read target buffer missing",
+                                )?;
+                                return Ok(crate::reactor::JsOutcome::Reject(val));
+                            };
+                            let view = root.restore(ctx)?;
+                            let copy_len = with_uint8_array_bytes_mut(
+                                ctx,
+                                &view,
+                                "expected Uint8Array",
+                                |slice| {
+                                    let len = data.len().min(slice.len());
+                                    slice[..len].copy_from_slice(&data[..len]);
+                                    Ok(len)
+                                },
+                            )?;
+                            Ok(crate::reactor::JsOutcome::Resolve(Value::new_number(
+                                ctx.clone(),
+                                copy_len as f64,
+                            )))
+                        }
+                        Err((kind, code, msg)) => {
+                            let val = make_error_value(ctx, kind, code, &msg)?;
+                            Ok(crate::reactor::JsOutcome::Reject(val))
+                        }
+                    }
+                }),
+            );
+        });
+        if let Err(err) = reactor_ref.spawn_worker(job) {
+            let _ = reactor_ref.cancel_op(op_id);
+            state.pending_read_targets.borrow_mut().remove(&op_id);
+            let msg = match err {
+                crate::reactor::WorkerDispatchError::QueueFull => {
+                    "too many pending asynchronous operations"
+                }
+                crate::reactor::WorkerDispatchError::Closed => "runtime is shutting down",
+            };
+            let val = make_error_value(ctx, None, Some("EAGAIN"), msg)?;
+            return rejected_promise(ctx, val);
+        }
+        Ok(promise.into_value())
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_write_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    fd: f64,
+    data: Value<'js>,
+    position: Opt<Value<'js>>,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let fd = parse_fd_arg(ctx, fd)?;
+        let pos = match position.0 {
+            Some(v) => parse_opt_non_neg_u64(ctx, v, "position")?,
+            None => None,
+        };
+        let bytes = read_bytes(ctx, &data, "expected Uint8Array")?;
+        let state = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let fd_table = Arc::clone(&state.fd_table);
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || {
+                let mut table = fd_table.lock().unwrap_or_else(|e| e.into_inner());
+                table.write(fd, &bytes, pos)
+            },
+            |ctx, res| match res {
+                Ok(n) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_number(
+                    ctx.clone(),
+                    n as f64,
+                ))),
+                Err(err) => fs_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_close_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    fd: f64,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let fd = parse_fd_arg(ctx, fd)?;
+        let state = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let fd_table = Arc::clone(&state.fd_table);
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || {
+                let mut table = fd_table.lock().unwrap_or_else(|e| e.into_inner());
+                table.close(fd)
+            },
+            |ctx, res| match res {
+                Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                    ctx.clone(),
+                ))),
+                Err(err) => fs_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_fstat_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    fd: f64,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let fd = parse_fd_arg(ctx, fd)?;
+        let state = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let fd_table = Arc::clone(&state.fd_table);
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || {
+                let table = fd_table.lock().unwrap_or_else(|e| e.into_inner());
+                table.fstat(fd)
+            },
+            |ctx, res| match res {
+                Ok(info) => Ok(crate::reactor::JsOutcome::Resolve(
+                    stat_to_js(ctx, info)?.into_value(),
+                )),
+                Err(err) => fs_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_fsync_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    fd: f64,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let fd = parse_fd_arg(ctx, fd)?;
+        let state = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let fd_table = Arc::clone(&state.fd_table);
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || {
+                let table = fd_table.lock().unwrap_or_else(|e| e.into_inner());
+                table.fsync(fd)
+            },
+            |ctx, res| match res {
+                Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                    ctx.clone(),
+                ))),
+                Err(err) => fs_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_ftruncate_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    fd: f64,
+    len: f64,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let fd = parse_fd_arg(ctx, fd)?;
+        let len = parse_non_neg_u64(ctx, len, "len")?;
+        let state = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let fd_table = Arc::clone(&state.fd_table);
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || {
+                let mut table = fd_table.lock().unwrap_or_else(|e| e.into_inner());
+                table.ftruncate(fd, len)
+            },
+            |ctx, res| match res {
+                Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                    ctx.clone(),
+                ))),
+                Err(err) => fs_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_fchmod_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    fd: f64,
+    mode: f64,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let fd = parse_fd_arg(ctx, fd)?;
+        let mode_u32 = parse_mode_u32(ctx, mode)?;
+        let state = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let fd_table = Arc::clone(&state.fd_table);
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || {
+                let table = fd_table.lock().unwrap_or_else(|e| e.into_inner());
+                table.fchmod(fd, mode_u32)
+            },
+            |ctx, res| match res {
+                Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                    ctx.clone(),
+                ))),
+                Err(err) => fs_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_truncate_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+    len: f64,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let len = parse_non_neg_u64(ctx, len, "len")?;
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || truncate(path, len),
+            |ctx, res| match res {
+                Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                    ctx.clone(),
+                ))),
+                Err(err) => fs_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_access_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+    mode: f64,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let mode_u32 = parse_mode_u32(ctx, mode)?;
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || access(path, mode_u32),
+            |ctx, res| match res {
+                Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                    ctx.clone(),
+                ))),
+                Err(err) => fs_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_symlink_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    target: String,
+    path: String,
+    kind: Opt<Option<String>>,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let symlink_kind = parse_symlink_kind(ctx, kind)?;
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || symlink(target, path, symlink_kind),
+            |ctx, res| match res {
+                Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                    ctx.clone(),
+                ))),
+                Err(err) => fs_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_readlink_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+) -> Result<Value<'js>> {
+    spawn_node_async(
+        &ctx,
+        reactor,
+        move || readlink(path),
+        |ctx, res| match res {
+            Ok(target) => Ok(crate::reactor::JsOutcome::Resolve(
+                JsString::from_str(ctx.clone(), &target)?.into_value(),
+            )),
+            Err(err) => fs_error_outcome(ctx, err),
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_chmod_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+    mode: f64,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let mode_u32 = parse_mode_u32(ctx, mode)?;
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || chmod(path, mode_u32),
+            |ctx, res| match res {
+                Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                    ctx.clone(),
+                ))),
+                Err(err) => fs_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_cp_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    src: String,
+    dest: String,
+    opts_obj: Object<'js>,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let cp_opts = parse_cp_options(&opts_obj)?;
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || cp(src, dest, &cp_opts),
+            |ctx, res| match res {
+                Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                    ctx.clone(),
+                ))),
+                Err(err) => fs_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------
+// node:fs / node:fs/promises polling watcher (non-wasm32)
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, PartialEq, Eq)]
+struct WatchFileSnap {
+    is_dir: bool,
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum WatchTargetSnap {
+    File {
+        name: String,
+        state: Option<WatchFileSnap>,
+    },
+    Dir(BTreeMap<String, WatchFileSnap>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct WatchState {
+    path: PathBuf,
+    recursive: bool,
+    snapshot: WatchTargetSnap,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct WatchEvent {
+    event_type: &'static str,
+    filename: Option<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct WatcherSlotGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for WatcherSlotGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn map_watch_io_error(context: &'static str, err: std::io::Error) -> (&'static str, String) {
+    let code = match err.kind() {
+        std::io::ErrorKind::NotFound => "ENOENT",
+        std::io::ErrorKind::PermissionDenied => "EACCES",
+        std::io::ErrorKind::AlreadyExists => "EEXIST",
+        std::io::ErrorKind::NotADirectory => "ENOTDIR",
+        std::io::ErrorKind::IsADirectory => "EISDIR",
+        _ => "EIO",
+    };
+    (code, format!("{context}: {err}"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn scan_dir_snapshot(
+    root: &Path,
+    recursive: bool,
+) -> std::result::Result<BTreeMap<String, WatchFileSnap>, (&'static str, String)> {
+    let mut map = BTreeMap::new();
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
+    while let Some((dir, prefix, depth)) = stack.pop() {
+        let entries =
+            std::fs::read_dir(&dir).map_err(|e| map_watch_io_error("watch directory", e))?;
+        for item in entries {
+            let Ok(entry) = item else { continue };
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            let rel = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let entry_path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            let is_dir = meta.is_dir();
+            if map.len() < MAX_WATCH_ENTRIES {
+                map.insert(
+                    rel.clone(),
+                    WatchFileSnap {
+                        is_dir,
+                        modified: meta.modified().ok(),
+                        len: meta.len(),
+                    },
+                );
+            }
+            if recursive && is_dir && depth < MAX_WATCH_DEPTH && map.len() < MAX_WATCH_ENTRIES {
+                stack.push((entry_path, rel, depth + 1));
+            }
+        }
+    }
+    Ok(map)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn take_initial_snapshot(
+    path: &Path,
+    recursive: bool,
+) -> std::result::Result<WatchTargetSnap, (&'static str, String)> {
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|err| map_watch_io_error("watch path", err))?;
+    if meta.is_dir() {
+        let map = scan_dir_snapshot(path, recursive)?;
+        Ok(WatchTargetSnap::Dir(map))
+    } else {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_owned();
+        Ok(WatchTargetSnap::File {
+            name,
+            state: Some(WatchFileSnap {
+                is_dir: false,
+                modified: meta.modified().ok(),
+                len: meta.len(),
+            }),
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn poll_watch_diff(
+    state: &mut WatchState,
+) -> std::result::Result<Vec<WatchEvent>, (&'static str, String)> {
+    let mut events = Vec::new();
+    let path = state.path.clone();
+    let recursive = state.recursive;
+    match &mut state.snapshot {
+        WatchTargetSnap::File { name, state: prev } => match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                let current = WatchFileSnap {
+                    is_dir: meta.is_dir(),
+                    modified: meta.modified().ok(),
+                    len: meta.len(),
+                };
+                match prev {
+                    None => {
+                        events.push(WatchEvent {
+                            event_type: "rename",
+                            filename: if name.is_empty() {
+                                None
+                            } else {
+                                Some(name.clone())
+                            },
+                        });
+                        *prev = Some(current);
+                    }
+                    Some(old) if old != &current => {
+                        events.push(WatchEvent {
+                            event_type: "change",
+                            filename: if name.is_empty() {
+                                None
+                            } else {
+                                Some(name.clone())
+                            },
+                        });
+                        *prev = Some(current);
+                    }
+                    _ => {}
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if prev.is_some() {
+                    events.push(WatchEvent {
+                        event_type: "rename",
+                        filename: if name.is_empty() {
+                            None
+                        } else {
+                            Some(name.clone())
+                        },
+                    });
+                    *prev = None;
+                }
+            }
+            Err(err) => {
+                return Err(map_watch_io_error("watch path", err));
+            }
+        },
+        WatchTargetSnap::Dir(old_map) => {
+            let new_map = scan_dir_snapshot(&path, recursive)?;
+            for (rel, new_snap) in &new_map {
+                match old_map.get(rel) {
+                    None => events.push(WatchEvent {
+                        event_type: "rename",
+                        filename: Some(rel.clone()),
+                    }),
+                    Some(old_snap) if old_snap != new_snap => events.push(WatchEvent {
+                        event_type: "change",
+                        filename: Some(rel.clone()),
+                    }),
+                    _ => {}
+                }
+            }
+            for rel in old_map.keys() {
+                if !new_map.contains_key(rel) {
+                    events.push(WatchEvent {
+                        event_type: "rename",
+                        filename: Some(rel.clone()),
+                    });
+                }
+            }
+            *old_map = new_map;
+        }
+    }
+    Ok(events)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_op_id(id: f64) -> Option<crate::reactor::OpId> {
+    if !id.is_finite() || id < 1.0 || id > MAX_SAFE_INTEGER_F64 || id.fract() != 0.0 {
+        return None;
+    }
+    Some(id as u64)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_watch<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    target_path: String,
+    opts_obj: Object<'js>,
+    on_event: Function<'js>,
+) -> Result<f64> {
+    if target_path.is_empty() || target_path.as_bytes().contains(&0) {
+        return Err(throw_with_code(
+            &ctx,
+            None,
+            Some("EINVAL"),
+            "invalid watch path",
+        ));
+    }
+    let persistent = opts_obj
+        .get::<_, Option<bool>>("persistent")?
+        .unwrap_or(true);
+    let recursive = opts_obj
+        .get::<_, Option<bool>>("recursive")?
+        .unwrap_or(false);
+    let path_buf =
+        std::path::absolute(&target_path).unwrap_or_else(|_| PathBuf::from(&target_path));
+    let snapshot = take_initial_snapshot(&path_buf, recursive)
+        .map_err(|(code, msg)| throw_with_code(&ctx, None, Some(code), &msg))?;
+
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let counter = Arc::clone(&state.open_watchers);
+    loop {
+        let cur = counter.load(Ordering::Acquire);
+        if cur >= MAX_OPEN_WATCHERS {
+            return Err(throw_with_code(
+                &ctx,
+                Some("RangeError"),
+                Some("EMFILE"),
+                &format!("too many open watchers (limit {MAX_OPEN_WATCHERS})"),
+            ));
+        }
+        if counter
+            .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            break;
+        }
+    }
+    let slot_guard = WatcherSlotGuard { counter };
+
+    let cancel_state = Arc::new((Mutex::new(false), Condvar::new()));
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_state_cb = Arc::clone(&cancel_state);
+    let cancel_flag_cb = Arc::clone(&cancel_flag);
+    let cancel_handle = crate::reactor::CancelHandle::Custom(Box::new(move || {
+        cancel_flag_cb.store(true, Ordering::Release);
+        let mut closed = cancel_state_cb.0.lock().unwrap_or_else(|e| e.into_inner());
+        *closed = true;
+        cancel_state_cb.1.notify_all();
+    }));
+
+    let mut reactor_ref = reactor.borrow_mut();
+    let completions = reactor_ref.completions_handle();
+    let (op_id, _promise) = reactor_ref.create_promise(&ctx, !persistent, Some(cancel_handle))?;
+    reactor_ref.register_stream(&ctx, op_id, on_event);
+
+    let mut watch_state = WatchState {
+        path: path_buf,
+        recursive,
+        snapshot,
+    };
+    let spawn_res = std::thread::Builder::new()
+        .name(format!("vael-lite-watch-{op_id}"))
+        .spawn(move || {
+            let _slot = slot_guard;
+            let (lock, cv) = &*cancel_state;
+            let interval = Duration::from_millis(WATCH_POLL_INTERVAL_MS);
+            loop {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if *guard || cancel_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let (next_guard, _) = cv
+                    .wait_timeout(guard, interval)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+                if *guard || cancel_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                drop(guard);
+
+                match poll_watch_diff(&mut watch_state) {
+                    Ok(events) if !events.is_empty() => {
+                        let ok = completions.push_stream(
+                            op_id,
+                            Box::new(move |ctx, cb| {
+                                for ev in events {
+                                    let fname = match ev.filename {
+                                        Some(s) => {
+                                            JsString::from_str(ctx.clone(), &s)?.into_value()
+                                        }
+                                        None => Value::new_undefined(ctx.clone()),
+                                    };
+                                    let _ = cb.call::<_, Value<'_>>((
+                                        ev.event_type,
+                                        fname,
+                                        Value::new_undefined(ctx.clone()),
+                                    ))?;
+                                }
+                                Ok(true)
+                            }),
+                        );
+                        if !ok {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err((code, msg)) => {
+                        let _ = completions.push_stream(
+                            op_id,
+                            Box::new(move |ctx, cb| {
+                                let err = make_coded_error(ctx, None, code, &msg)?;
+                                let _ = cb.call::<_, Value<'_>>((
+                                    Value::new_undefined(ctx.clone()),
+                                    Value::new_undefined(ctx.clone()),
+                                    err,
+                                ))?;
+                                Ok(false)
+                            }),
+                        );
+                        break;
+                    }
+                }
+            }
+        });
+
+    if let Err(err) = spawn_res {
+        let _ = reactor_ref.cancel_op(op_id);
+        return Err(throw_with_code(
+            &ctx,
+            None,
+            Some("EIO"),
+            &format!("failed to start watcher thread: {err}"),
+        ));
+    }
+
+    Ok(op_id as f64)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_watch_close(reactor: &Rc<RefCell<crate::reactor::HostReactor>>, id: f64) {
+    if let Some(op_id) = parse_op_id(id) {
+        let _ = reactor.borrow_mut().cancel_op(op_id);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_watch_ref(reactor: &Rc<RefCell<crate::reactor::HostReactor>>, id: f64) {
+    if let Some(op_id) = parse_op_id(id) {
+        reactor.borrow_mut().set_op_unref(op_id, false);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_watch_unref(reactor: &Rc<RefCell<crate::reactor::HostReactor>>, id: f64) {
+    if let Some(op_id) = parse_op_id(id) {
+        reactor.borrow_mut().set_op_unref(op_id, true);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// node:child_process.execFile async host binding
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_child_exec_file_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    command: String,
+    args: Array<'js>,
+    opts_obj: Object<'js>,
+) -> Result<Value<'js>> {
+    let (args_vec, spawn_opts) = parse_spawn_options(&ctx, args, opts_obj)?;
+    spawn_node_async(
+        &ctx,
+        reactor,
+        move || spawn_sync(&command, &args_vec, &spawn_opts),
+        |ctx, outcome| match spawn_outcome_to_js(ctx, outcome)? {
+            Ok(obj) => Ok(crate::reactor::JsOutcome::Resolve(obj.into_value())),
+            Err(err) => core_error_outcome(ctx, err),
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// node:crypto async host bindings
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_crypto_pbkdf2_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    password: Value<'js>,
+    salt: Value<'js>,
+    iterations: u32,
+    keylen: usize,
+    digest: String,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let alg = HashAlgorithm::parse(&digest).ok_or_else(|| {
+            throw_with_code(
+                ctx,
+                Some("TypeError"),
+                Some("ERR_CRYPTO_INVALID_DIGEST"),
+                "Invalid digest",
+            )
+        })?;
+        let pw_bytes = Zeroizing::new(read_bytes(ctx, &password, "password must be a Uint8Array")?);
+        let salt_bytes = Zeroizing::new(read_bytes(ctx, &salt, "salt must be a Uint8Array")?);
+        if keylen == 0 {
+            let (promise, resolve, _) = Promise::new(ctx)?;
+            let empty = TypedArray::<u8>::new(ctx.clone(), Vec::new())?;
+            let _ = resolve.call::<_, Value<'js>>((empty,))?;
+            return Ok(promise.into_value());
+        }
+        let pending_bytes = pw_bytes
+            .len()
+            .checked_add(salt_bytes.len())
+            .ok_or_else(|| {
+                throw_with_code(
+                    ctx,
+                    Some("RangeError"),
+                    Some("ERR_CRYPTO_BUSY"),
+                    "too much asynchronous crypto work is pending",
+                )
+            })?;
+        let state = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let reservation = state
+            .crypto_async_budget
+            .reserve(pending_bytes)
+            .ok_or_else(|| {
+                throw_with_code(
+                    ctx,
+                    Some("RangeError"),
+                    Some("ERR_CRYPTO_BUSY"),
+                    "too much asynchronous crypto work is pending",
+                )
+            })?;
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || {
+                let _reservation = reservation;
+                core_pbkdf2_zeroizing(alg, &pw_bytes, &salt_bytes, iterations, keylen)
+                    .map(Zeroizing::new)
+            },
+            |ctx, res| match res {
+                Ok(out) => Ok(crate::reactor::JsOutcome::Resolve(
+                    TypedArray::<u8>::new_copy(ctx.clone(), &out)?.into_value(),
+                )),
+                Err(e) => {
+                    let kind = match e.code() {
+                        vaeljs_node_core::crypto::password::PasswordErrorCode::Range => {
+                            Some("RangeError")
+                        }
+                        _ => None,
+                    };
+                    let val = make_error_value(ctx, kind, e.code().as_str(), e.message())?;
+                    Ok(crate::reactor::JsOutcome::Reject(val))
+                }
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_crypto_scrypt_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    args: Rest<Value<'js>>,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        if args.0.len() < 6 || args.0.len() > 7 {
+            return Err(Exception::throw_type(
+                ctx,
+                "cryptoScryptAsync expects 6 or 7 arguments",
+            ));
+        }
+        let pw_bytes = Zeroizing::new(read_bytes(
+            ctx,
+            &args.0[0],
+            "password must be a Uint8Array",
+        )?);
+        let salt_bytes = Zeroizing::new(read_bytes(ctx, &args.0[1], "salt must be a Uint8Array")?);
+        let keylen_num = args.0[2]
+            .as_number()
+            .ok_or_else(|| Exception::throw_type(ctx, "keylen must be a number"))?;
+        let keylen_u64 = parse_non_neg_u64(ctx, keylen_num, "keylen")?;
+        let keylen_usize = usize::try_from(keylen_u64).unwrap_or(usize::MAX);
+        let parse_u32_arg = |val: &Value<'js>, name: &str| -> Result<u32> {
+            let num = val
+                .as_number()
+                .ok_or_else(|| Exception::throw_type(ctx, &format!("{name} must be a number")))?;
+            let raw = parse_non_neg_u64(ctx, num, name)?;
+            Ok(u32::try_from(raw).unwrap_or(u32::MAX))
+        };
+        let log_n = parse_u32_arg(&args.0[3], "logN")?;
+        let r = parse_u32_arg(&args.0[4], "r")?;
+        let p = parse_u32_arg(&args.0[5], "p")?;
+        let maxmem_opt = match args.0.get(6) {
+            Some(v) => parse_opt_non_neg_u64(ctx, v.clone(), "maxmem")?
+                .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+            None => None,
+        };
+        let log_n_u8 = u8::try_from(log_n).unwrap_or(u8::MAX);
+        let pending_bytes = pw_bytes
+            .len()
+            .checked_add(salt_bytes.len())
+            .ok_or_else(|| {
+                throw_with_code(
+                    ctx,
+                    Some("RangeError"),
+                    Some("ERR_CRYPTO_BUSY"),
+                    "too much asynchronous crypto work is pending",
+                )
+            })?;
+        let state = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let reservation = state
+            .crypto_async_budget
+            .reserve(pending_bytes)
+            .ok_or_else(|| {
+                throw_with_code(
+                    ctx,
+                    Some("RangeError"),
+                    Some("ERR_CRYPTO_BUSY"),
+                    "too much asynchronous crypto work is pending",
+                )
+            })?;
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || {
+                let _reservation = reservation;
+                core_scrypt_derive(
+                    &pw_bytes,
+                    &salt_bytes,
+                    keylen_usize,
+                    log_n_u8,
+                    r,
+                    p,
+                    maxmem_opt,
+                )
+                .map(Zeroizing::new)
+            },
+            |ctx, res| match res {
+                Ok(out) => Ok(crate::reactor::JsOutcome::Resolve(
+                    TypedArray::<u8>::new_copy(ctx.clone(), &out)?.into_value(),
+                )),
+                Err(e) => {
+                    let kind = match e.code() {
+                        ScryptErrorCode::Limit | ScryptErrorCode::Range => Some("RangeError"),
+                        _ => None,
+                    };
+                    let val = make_error_value(ctx, kind, e.code().as_str(), e.message())?;
+                    Ok(crate::reactor::JsOutcome::Reject(val))
+                }
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_crypto_hkdf_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    digest: String,
+    ikm: Value<'js>,
+    salt: Value<'js>,
+    info: Value<'js>,
+    keylen: f64,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let alg = HashAlgorithm::parse(&digest).ok_or_else(|| {
+            throw_with_code(
+                ctx,
+                Some("TypeError"),
+                Some("ERR_CRYPTO_INVALID_DIGEST"),
+                "Invalid digest",
+            )
+        })?;
+        let keylen_u64 = parse_non_neg_u64(ctx, keylen, "keylen")?;
+        let keylen_usize = usize::try_from(keylen_u64).unwrap_or(usize::MAX);
+        let ikm_bytes = Zeroizing::new(read_bytes(ctx, &ikm, "ikm must be a Uint8Array")?);
+        let salt_bytes = Zeroizing::new(read_bytes(ctx, &salt, "salt must be a Uint8Array")?);
+        let info_bytes = Zeroizing::new(read_bytes(ctx, &info, "info must be a Uint8Array")?);
+        let pending_bytes = ikm_bytes
+            .len()
+            .checked_add(salt_bytes.len())
+            .and_then(|n| n.checked_add(info_bytes.len()))
+            .ok_or_else(|| {
+                throw_with_code(
+                    ctx,
+                    Some("RangeError"),
+                    Some("ERR_CRYPTO_BUSY"),
+                    "too much asynchronous crypto work is pending",
+                )
+            })?;
+        let state = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let reservation = state
+            .crypto_async_budget
+            .reserve(pending_bytes)
+            .ok_or_else(|| {
+                throw_with_code(
+                    ctx,
+                    Some("RangeError"),
+                    Some("ERR_CRYPTO_BUSY"),
+                    "too much asynchronous crypto work is pending",
+                )
+            })?;
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || {
+                let _reservation = reservation;
+                core_hkdf(alg, &ikm_bytes, &salt_bytes, &info_bytes, keylen_usize)
+                    .map(Zeroizing::new)
+            },
+            |ctx, res| match res {
+                Ok(out) => Ok(crate::reactor::JsOutcome::Resolve(
+                    TypedArray::<u8>::new_copy(ctx.clone(), &out)?.into_value(),
+                )),
+                Err(e) => {
+                    let kind = match e.code() {
+                        HkdfErrorCode::Limit | HkdfErrorCode::Range => Some("RangeError"),
+                        _ => None,
+                    };
+                    let val = make_error_value(ctx, kind, e.code().as_str(), e.message())?;
+                    Ok(crate::reactor::JsOutcome::Reject(val))
+                }
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_crypto_random_bytes_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    size: usize,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let state = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let reservation = state.crypto_async_budget.reserve(size).ok_or_else(|| {
+            throw_with_code(
+                ctx,
+                Some("RangeError"),
+                Some("ERR_CRYPTO_BUSY"),
+                "too much asynchronous crypto work is pending",
+            )
+        })?;
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || {
+                let _reservation = reservation;
+                random_bytes(size).map(Zeroizing::new)
+            },
+            |ctx, res| match res {
+                Ok(out) => Ok(crate::reactor::JsOutcome::Resolve(
+                    TypedArray::<u8>::new_copy(ctx.clone(), &out)?.into_value(),
+                )),
+                Err(err) => {
+                    let kind = match err.code() {
+                        EnvelopeErrorCode::Limit => Some("RangeError"),
+                        _ => None,
+                    };
+                    let val =
+                        make_error_value(ctx, kind, Some(err.code().as_str()), &err.to_string())?;
+                    Ok(crate::reactor::JsOutcome::Reject(val))
+                }
+            },
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------
+// node:zlib async host bindings
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_arch = "wasm32"))]
+fn zlib_compress_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    data: Value<'js>,
+    arg: Opt<Value<'js>>,
+    op: ZlibCompressFn,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let level = parse_zlib_level(ctx, arg)?;
+        let bytes = read_bytes(ctx, &data, "expected Uint8Array")?;
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || op(&bytes, level),
+            |ctx, res| match res {
+                Ok(out) => Ok(crate::reactor::JsOutcome::Resolve(
+                    TypedArray::<u8>::new(ctx.clone(), out)?.into_value(),
+                )),
+                Err(err) => core_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn zlib_decompress_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    data: Value<'js>,
+    arg: Opt<Value<'js>>,
+    op: ZlibDecompressFn,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let max_output = parse_zlib_max_output(ctx, arg)?;
+        let bytes = read_bytes(ctx, &data, "expected Uint8Array")?;
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || op(&bytes, max_output),
+            |ctx, res| match res {
+                Ok(out) => Ok(crate::reactor::JsOutcome::Resolve(
+                    TypedArray::<u8>::new(ctx.clone(), out)?.into_value(),
+                )),
+                Err(err) => core_error_outcome(ctx, err),
+            },
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------
+// node:timers & node:timers/promises host bindings
+// ---------------------------------------------------------------------------
+
+#[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+fn host_timer_schedule<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    delay_ms: f64,
+    is_repeat: bool,
+    callback: Function<'js>,
+) -> Result<f64> {
+    let ms = if !delay_ms.is_finite() || delay_ms <= 0.0 {
+        0.0
+    } else {
+        delay_ms.min(2_147_483_647.0)
+    };
+    let repeat_ms = if is_repeat {
+        Some((ms as u64).max(1))
+    } else {
+        None
+    };
+    reactor
+        .borrow_mut()
+        .schedule_timer_repeat(&ctx, ms, repeat_ms, callback, false)
+}
+
+#[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+fn host_timer_immediate<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    callback: Function<'js>,
+) -> Result<f64> {
+    reactor
+        .borrow_mut()
+        .schedule_immediate(&ctx, callback, false)
+}
+
+#[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+fn host_timer_cancel(reactor: &Rc<RefCell<crate::reactor::HostReactor>>, id: Value<'_>) {
+    let num = if let Some(n) = id.as_number() {
+        Some(n)
+    } else if let Some(s) = id.as_string() {
+        s.to_string()
+            .ok()
+            .and_then(|text| text.trim().parse::<f64>().ok())
+    } else {
+        None
+    };
+    if let Some(num) = num {
+        reactor.borrow_mut().cancel_timer(num);
+    }
+}
+
+#[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+fn host_timer_ref(reactor: &Rc<RefCell<crate::reactor::HostReactor>>, id: f64) {
+    reactor.borrow_mut().set_timer_unref(id, false);
+}
+
+#[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+fn host_timer_unref(reactor: &Rc<RefCell<crate::reactor::HostReactor>>, id: f64) {
+    reactor.borrow_mut().set_timer_unref(id, true);
+}
+
 /// Evaluates [`vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE`] with QuickJS host
 /// bindings and stores the resulting module objects in context userdata.
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
 pub(super) fn install<'js>(
     ctx: &Ctx<'js>,
     exit_state: Rc<RefCell<ProcessExitState>>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
 ) -> Result<()> {
     let host = Object::new(ctx.clone())?;
     host.set("isV8", false)?;
-    host.set("hasTimers", false)?;
-    host.set("hasFsPromises", false)?;
-    host.set("hasAsyncZlib", false)?;
-    host.set("hasAsyncCrypto", false)?;
+    host.set(
+        "hasTimers",
+        cfg!(all(feature = "timers", not(target_arch = "wasm32"))),
+    )?;
+    host.set("hasFsPromises", cfg!(not(target_arch = "wasm32")))?;
+    host.set("hasAsyncZlib", cfg!(not(target_arch = "wasm32")))?;
+    host.set("hasAsyncCrypto", cfg!(not(target_arch = "wasm32")))?;
+    host.set("hasAsyncChildProcess", cfg!(not(target_arch = "wasm32")))?;
 
     host.set("pathInfo", Function::new(ctx.clone(), host_path_info)?)?;
     host.set("pathJoin", Function::new(ctx.clone(), host_path_join)?)?;
@@ -2345,6 +4252,270 @@ pub(super) fn install<'js>(
     )?;
     host.set("ttyIsatty", Function::new(ctx.clone(), host_tty_isatty)?)?;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        macro_rules! bind_reactor {
+            ($name:expr, |$ctx:ident, $r:ident $(, $arg:ident : $ty:ty)*| $body:expr) => {{
+                let r_clone = Rc::clone(reactor);
+                host.set(
+                    $name,
+                    Function::new(ctx.clone(), move |$ctx: Ctx<'js> $(, $arg: $ty)*| {
+                        let $r = &r_clone;
+                        $body
+                    })?,
+                )?;
+            }};
+        }
+
+        bind_reactor!("fsReadFileAsync", |ctx, r, path: String| {
+            host_fs_read_file_async(ctx, r, path)
+        });
+        bind_reactor!(
+            "fsWriteFileAsync",
+            |ctx, r, path: String, data: Value<'js>, append: bool| {
+                host_fs_write_file_async(ctx, r, path, data, append)
+            }
+        );
+        bind_reactor!("fsStatAsync", |ctx, r, path: String, follow: bool| {
+            host_fs_stat_async(ctx, r, path, follow)
+        });
+        bind_reactor!("fsReaddirAsync", |ctx, r, path: String| {
+            host_fs_readdir_async(ctx, r, path)
+        });
+        bind_reactor!("fsMkdirAsync", |ctx, r, path: String, recursive: bool| {
+            host_fs_mkdir_async(ctx, r, path, recursive)
+        });
+        bind_reactor!(
+            "fsRmAsync",
+            |ctx, r, path: String, recursive: bool, force: bool| {
+                host_fs_rm_async(ctx, r, path, recursive, force)
+            }
+        );
+        bind_reactor!("fsUnlinkAsync", |ctx, r, path: String| {
+            host_fs_unlink_async(ctx, r, path)
+        });
+        bind_reactor!(
+            "fsRenameAsync",
+            |ctx, r, old_path: String, new_path: String| {
+                host_fs_rename_async(ctx, r, old_path, new_path)
+            }
+        );
+        bind_reactor!(
+            "fsCopyFileAsync",
+            |ctx, r, src: String, dest: String, overwrite: bool| {
+                host_fs_copy_file_async(ctx, r, src, dest, overwrite)
+            }
+        );
+        bind_reactor!("fsRealpathAsync", |ctx, r, path: String| {
+            host_fs_realpath_async(ctx, r, path)
+        });
+        bind_reactor!("fsMkdtempAsync", |ctx, r, prefix: String| {
+            host_fs_mkdtemp_async(ctx, r, prefix)
+        });
+        bind_reactor!(
+            "fsOpenAsync",
+            |ctx, r, path: String, flags: Value<'js>, mode: Opt<Value<'js>>| {
+                host_fs_open_async(ctx, r, path, flags, mode)
+            }
+        );
+        bind_reactor!(
+            "fsReadAsync",
+            |ctx, r, fd: f64, target: Value<'js>, pos: Opt<Value<'js>>| {
+                host_fs_read_async(ctx, r, fd, target, pos)
+            }
+        );
+        bind_reactor!(
+            "fsWriteAsync",
+            |ctx, r, fd: f64, data: Value<'js>, pos: Opt<Value<'js>>| {
+                host_fs_write_async(ctx, r, fd, data, pos)
+            }
+        );
+        bind_reactor!("fsCloseAsync", |ctx, r, fd: f64| {
+            host_fs_close_async(ctx, r, fd)
+        });
+        bind_reactor!("fsFstatAsync", |ctx, r, fd: f64| {
+            host_fs_fstat_async(ctx, r, fd)
+        });
+        bind_reactor!("fsFsyncAsync", |ctx, r, fd: f64| {
+            host_fs_fsync_async(ctx, r, fd)
+        });
+        bind_reactor!("fsFdatasyncAsync", |ctx, r, fd: f64| {
+            host_fs_fsync_async(ctx, r, fd)
+        });
+        bind_reactor!("fsFtruncateAsync", |ctx, r, fd: f64, len: f64| {
+            host_fs_ftruncate_async(ctx, r, fd, len)
+        });
+        bind_reactor!("fsFchmodAsync", |ctx, r, fd: f64, mode: f64| {
+            host_fs_fchmod_async(ctx, r, fd, mode)
+        });
+        bind_reactor!("fsTruncateAsync", |ctx, r, path: String, len: f64| {
+            host_fs_truncate_async(ctx, r, path, len)
+        });
+        bind_reactor!("fsAccessAsync", |ctx, r, path: String, mode: f64| {
+            host_fs_access_async(ctx, r, path, mode)
+        });
+        bind_reactor!(
+            "fsSymlinkAsync",
+            |ctx, r, target: String, path: String, kind: Opt<Option<String>>| {
+                host_fs_symlink_async(ctx, r, target, path, kind)
+            }
+        );
+        bind_reactor!("fsReadlinkAsync", |ctx, r, path: String| {
+            host_fs_readlink_async(ctx, r, path)
+        });
+        bind_reactor!("fsChmodAsync", |ctx, r, path: String, mode: f64| {
+            host_fs_chmod_async(ctx, r, path, mode)
+        });
+        bind_reactor!(
+            "fsCpAsync",
+            |ctx, r, src: String, dest: String, opts_obj: Object<'js>| {
+                host_fs_cp_async(ctx, r, src, dest, opts_obj)
+            }
+        );
+        bind_reactor!(
+            "fsWatch",
+            |ctx, r, target_path: String, opts_obj: Object<'js>, on_event: Function<'js>| {
+                host_fs_watch(ctx, r, target_path, opts_obj, on_event)
+            }
+        );
+        {
+            let r_close = Rc::clone(reactor);
+            host.set(
+                "fsWatchClose",
+                Function::new(ctx.clone(), move |id: f64| {
+                    host_fs_watch_close(&r_close, id)
+                })?,
+            )?;
+            let r_ref = Rc::clone(reactor);
+            host.set(
+                "fsWatchRef",
+                Function::new(ctx.clone(), move |id: f64| host_fs_watch_ref(&r_ref, id))?,
+            )?;
+            let r_unref = Rc::clone(reactor);
+            host.set(
+                "fsWatchUnref",
+                Function::new(ctx.clone(), move |id: f64| {
+                    host_fs_watch_unref(&r_unref, id)
+                })?,
+            )?;
+        }
+
+        bind_reactor!(
+            "childExecFileAsync",
+            |ctx, r, command: String, args: Array<'js>, opts_obj: Object<'js>| {
+                host_child_exec_file_async(ctx, r, command, args, opts_obj)
+            }
+        );
+
+        bind_reactor!(
+            "cryptoPbkdf2Async",
+            |ctx,
+             r,
+             pw: Value<'js>,
+             salt: Value<'js>,
+             iterations: u32,
+             keylen: usize,
+             digest: String| {
+                host_crypto_pbkdf2_async(ctx, r, pw, salt, iterations, keylen, digest)
+            }
+        );
+        bind_reactor!("cryptoScryptAsync", |ctx, r, args: Rest<Value<'js>>| {
+            host_crypto_scrypt_async(ctx, r, args)
+        });
+        bind_reactor!(
+            "cryptoHkdfAsync",
+            |ctx,
+             r,
+             digest: String,
+             ikm: Value<'js>,
+             salt: Value<'js>,
+             info: Value<'js>,
+             keylen: f64| {
+                host_crypto_hkdf_async(ctx, r, digest, ikm, salt, info, keylen)
+            }
+        );
+        bind_reactor!("cryptoRandomBytesAsync", |ctx, r, size: usize| {
+            host_crypto_random_bytes_async(ctx, r, size)
+        });
+
+        bind_reactor!(
+            "zlibGzipAsync",
+            |ctx, r, data: Value<'js>, arg: Opt<Value<'js>>| {
+                zlib_compress_async(ctx, r, data, arg, zlib_gzip)
+            }
+        );
+        bind_reactor!(
+            "zlibGunzipAsync",
+            |ctx, r, data: Value<'js>, arg: Opt<Value<'js>>| {
+                zlib_decompress_async(ctx, r, data, arg, zlib_gunzip)
+            }
+        );
+        bind_reactor!(
+            "zlibDeflateAsync",
+            |ctx, r, data: Value<'js>, arg: Opt<Value<'js>>| {
+                zlib_compress_async(ctx, r, data, arg, zlib_deflate)
+            }
+        );
+        bind_reactor!(
+            "zlibInflateAsync",
+            |ctx, r, data: Value<'js>, arg: Opt<Value<'js>>| {
+                zlib_decompress_async(ctx, r, data, arg, zlib_inflate)
+            }
+        );
+        bind_reactor!(
+            "zlibDeflateRawAsync",
+            |ctx, r, data: Value<'js>, arg: Opt<Value<'js>>| {
+                zlib_compress_async(ctx, r, data, arg, zlib_deflate_raw)
+            }
+        );
+        bind_reactor!(
+            "zlibInflateRawAsync",
+            |ctx, r, data: Value<'js>, arg: Opt<Value<'js>>| {
+                zlib_decompress_async(ctx, r, data, arg, zlib_inflate_raw)
+            }
+        );
+        bind_reactor!(
+            "zlibUnzipAsync",
+            |ctx, r, data: Value<'js>, arg: Opt<Value<'js>>| {
+                zlib_decompress_async(ctx, r, data, arg, zlib_unzip)
+            }
+        );
+
+        #[cfg(feature = "timers")]
+        {
+            bind_reactor!(
+                "timerSchedule",
+                |ctx, r, delay_ms: f64, is_repeat: bool, cb: Function<'js>| {
+                    host_timer_schedule(ctx, r, delay_ms, is_repeat, cb)
+                }
+            );
+            bind_reactor!("timerImmediate", |ctx, r, cb: Function<'js>| {
+                host_timer_immediate(ctx, r, cb)
+            });
+            let r_cancel = Rc::clone(reactor);
+            host.set(
+                "timerCancel",
+                Function::new(ctx.clone(), move |id: Value<'_>| {
+                    host_timer_cancel(&r_cancel, id);
+                })?,
+            )?;
+            let r_ref = Rc::clone(reactor);
+            host.set(
+                "timerRef",
+                Function::new(ctx.clone(), move |id: f64| {
+                    host_timer_ref(&r_ref, id);
+                })?,
+            )?;
+            let r_unref = Rc::clone(reactor);
+            host.set(
+                "timerUnref",
+                Function::new(ctx.clone(), move |id: f64| {
+                    host_timer_unref(&r_unref, id);
+                })?,
+            )?;
+        }
+    }
+
     let factory_src = format!("({})", vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE);
     let factory: Function<'js> = ctx.eval(factory_src)?;
     let root: Object<'js> = factory.call((host,))?;
@@ -2366,6 +4537,8 @@ pub(super) fn install<'js>(
         os: get_mod("node:os")?,
         process: get_mod("node:process")?,
         fs: get_mod("node:fs")?,
+        #[cfg(not(target_arch = "wasm32"))]
+        fs_promises: get_mod("node:fs/promises")?,
         child_process: get_mod("node:child_process")?,
         buffer: get_mod("node:buffer")?,
         url: get_mod("node:url")?,
@@ -2375,6 +4548,10 @@ pub(super) fn install<'js>(
         util_types: get_mod("node:util/types")?,
         assert: get_mod("node:assert")?,
         assert_strict: get_mod("node:assert/strict")?,
+        #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+        timers: get_mod("node:timers")?,
+        #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+        timers_promises: get_mod("node:timers/promises")?,
         stream: get_mod("node:stream")?,
         stream_promises: get_mod("node:stream/promises")?,
         stream_web: get_mod("node:stream/web")?,
@@ -2387,9 +4564,15 @@ pub(super) fn install<'js>(
         tty: get_mod("node:tty")?,
         module: get_mod("node:module")?,
         console: get_mod("node:console")?,
-        fd_table: RefCell::new(FdTable::new()),
+        fd_table: Arc::new(Mutex::new(FdTable::new())),
         digest_table: RefCell::new(DigestTable::default()),
         cipher_table: RefCell::new(CipherTable::new(CipherLimits::default(), cipher_budget)),
+        #[cfg(not(target_arch = "wasm32"))]
+        pending_read_targets: RefCell::new(HashMap::new()),
+        #[cfg(not(target_arch = "wasm32"))]
+        crypto_async_budget: Arc::new(NodeCryptoAsyncBudget::default()),
+        #[cfg(not(target_arch = "wasm32"))]
+        open_watchers: Arc::new(AtomicUsize::new(0)),
     };
     let _ = ctx.store_userdata(state);
     Ok(())
@@ -2448,6 +4631,8 @@ node_module_def!(NodePathWin32Module, PATH_EXPORTS, path_win32);
 node_module_def!(NodeOsModule, OS_EXPORTS, os);
 node_module_def!(NodeProcessModule, PROCESS_EXPORTS, process);
 node_module_def!(NodeFsModule, FS_EXPORTS, fs);
+#[cfg(not(target_arch = "wasm32"))]
+node_module_def!(NodeFsPromisesModule, FS_PROMISES_EXPORTS, fs_promises);
 node_module_def!(NodeChildProcessModule, CHILD_PROCESS_EXPORTS, child_process);
 node_module_def!(NodeBufferModule, BUFFER_EXPORTS, buffer);
 node_module_def!(NodeUrlModule, URL_EXPORTS, url);
@@ -2462,6 +4647,14 @@ node_module_def!(NodeUtilModule, UTIL_EXPORTS, util);
 node_module_def!(NodeUtilTypesModule, UTIL_TYPES_EXPORTS, util_types);
 node_module_def!(NodeAssertModule, ASSERT_EXPORTS, assert);
 node_module_def!(NodeAssertStrictModule, ASSERT_EXPORTS, assert_strict);
+#[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+node_module_def!(NodeTimersModule, TIMERS_EXPORTS, timers);
+#[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+node_module_def!(
+    NodeTimersPromisesModule,
+    TIMERS_PROMISES_EXPORTS,
+    timers_promises
+);
 node_module_def!(NodeStreamModule, STREAM_EXPORTS, stream, Some("Stream"));
 node_module_def!(
     NodeStreamPromisesModule,
@@ -2503,6 +4696,10 @@ pub(super) fn declare_module<'js>(
         "node:os" => Module::declare_def::<NodeOsModule, _>(ctx.clone(), canonical),
         "node:process" => Module::declare_def::<NodeProcessModule, _>(ctx.clone(), canonical),
         "node:fs" => Module::declare_def::<NodeFsModule, _>(ctx.clone(), canonical),
+        #[cfg(not(target_arch = "wasm32"))]
+        "node:fs/promises" => {
+            Module::declare_def::<NodeFsPromisesModule, _>(ctx.clone(), canonical)
+        }
         "node:child_process" => {
             Module::declare_def::<NodeChildProcessModule, _>(ctx.clone(), canonical)
         }
@@ -2515,6 +4712,12 @@ pub(super) fn declare_module<'js>(
         "node:assert" => Module::declare_def::<NodeAssertModule, _>(ctx.clone(), canonical),
         "node:assert/strict" => {
             Module::declare_def::<NodeAssertStrictModule, _>(ctx.clone(), canonical)
+        }
+        #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+        "node:timers" => Module::declare_def::<NodeTimersModule, _>(ctx.clone(), canonical),
+        #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+        "node:timers/promises" => {
+            Module::declare_def::<NodeTimersPromisesModule, _>(ctx.clone(), canonical)
         }
         "node:stream" => Module::declare_def::<NodeStreamModule, _>(ctx.clone(), canonical),
         "node:stream/promises" => {

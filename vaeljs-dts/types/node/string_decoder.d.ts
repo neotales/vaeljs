@@ -54,6 +54,13 @@ declare module "node:string_decoder" {
      *
      * @param encoding Character encoding name.
      * @throws {TypeError} with `code = "ERR_UNKNOWN_ENCODING"` when `encoding` is unsupported.
+     * @example
+     * ```ts
+     * import { StringDecoder } from "node:string_decoder";
+     *
+     * const decoder = new StringDecoder("utf8");
+     * console.log(decoder.encoding); // "utf8"
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(encoding?: StringDecoderEncoding | string);
@@ -64,6 +71,15 @@ declare module "node:string_decoder" {
      *
      * @param buffer Byte buffer or view to decode.
      * @returns Decoded string for all complete characters so far.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     * import { StringDecoder } from "node:string_decoder";
+     *
+     * const decoder = new StringDecoder("utf8");
+     * console.log(decoder.write(Buffer.from([0xe2, 0x82]))); // ""
+     * console.log(decoder.write(Buffer.from([0xac]))); // "€"
+     * ```
      * @since 0.0.0-alpha.2
      */
     write(buffer: Uint8Array | ArrayBufferView): string;
@@ -74,6 +90,15 @@ declare module "node:string_decoder" {
      *
      * @param buffer Optional final byte buffer or view.
      * @returns Remaining decoded string.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     * import { StringDecoder } from "node:string_decoder";
+     *
+     * const decoder = new StringDecoder("utf8");
+     * decoder.write(Buffer.from([0xe2, 0x82]));
+     * console.log(decoder.end(Buffer.from([0xac]))); // "€"
+     * ```
      * @since 0.0.0-alpha.2
      */
     end(buffer?: Uint8Array | ArrayBufferView): string;

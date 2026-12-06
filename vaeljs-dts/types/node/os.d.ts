@@ -220,6 +220,12 @@ declare module "node:os" {
    * Return an estimate of the default amount of parallelism a program should use.
    *
    * @returns Positive integer count of available parallel execution units.
+   * @example
+   * ```ts
+   * import { availableParallelism } from "node:os";
+   *
+   * console.log(availableParallelism());
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function availableParallelism(): number;
@@ -227,6 +233,12 @@ declare module "node:os" {
    * Return the operating system release string.
    *
    * @returns OS release version string (for example `"6.8.0"` or `"23.4.0"`).
+   * @example
+   * ```ts
+   * import { release } from "node:os";
+   *
+   * console.log(release());
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function release(): string;

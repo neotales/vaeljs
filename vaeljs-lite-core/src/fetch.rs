@@ -10,7 +10,8 @@
 
 use std::mem::MaybeUninit;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rquickjs::{
@@ -18,9 +19,9 @@ use rquickjs::{
     function::Rest, module::ModuleDef, object::Property, qjs,
 };
 use vaeljs_std::fetch::{
-    DownloadOptions, DownloadProgress, FetchBody, FetchError, FetchErrorCode, FetchOptions,
-    MAX_ALLOWED_DOWNLOAD_BYTES, MAX_ALLOWED_REDIRECTS, MAX_ALLOWED_RESPONSE_BYTES, MAX_TIMEOUT,
-    Zeroizing, download_sync_cancellable, fetch_sync,
+    DownloadOptions, DownloadProgress, DownloadResult, FetchBody, FetchError, FetchErrorCode,
+    FetchOptions, FetchResponse, MAX_ALLOWED_DOWNLOAD_BYTES, MAX_ALLOWED_REDIRECTS,
+    MAX_ALLOWED_RESPONSE_BYTES, MAX_TIMEOUT, Zeroizing, download_sync_cancellable, fetch_sync,
 };
 
 use crate::native::{
@@ -31,7 +32,16 @@ use crate::native::{
 pub(super) const SPECIFIER: &str = vaeljs_std::fetch::MODULE_SPECIFIER;
 
 /// Exact sorted named exports of `vael:fetch`.
-pub(super) const EXPORTS: &[&str] = &["FetchError", "downloadSync", "fetchSync"];
+pub(super) const EXPORTS: &[&str] = &[
+    "FetchError",
+    "download",
+    "downloadSync",
+    "fetch",
+    "fetchSync",
+];
+
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_OPEN_DOWNLOADS: usize = 64;
 
 const FACTORY_SOURCE: &str = include_str!("fetch.js");
 const MAX_PAIR_COUNT: u32 = 4096;
@@ -78,10 +88,28 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             .with_length(2)?,
     )?;
     host.set(
+        "fetchStart",
+        Function::new(ctx.clone(), host_fetch_start)?
+            .with_name("fetchStart")?
+            .with_length(2)?,
+    )?;
+    host.set(
         "downloadSync",
         Function::new(ctx.clone(), host_download_sync)?
             .with_name("downloadSync")?
             .with_length(3)?,
+    )?;
+    host.set(
+        "downloadStart",
+        Function::new(ctx.clone(), host_download_start)?
+            .with_name("downloadStart")?
+            .with_length(3)?,
+    )?;
+    host.set(
+        "cancelOp",
+        Function::new(ctx.clone(), host_cancel_op)?
+            .with_name("cancelOp")?
+            .with_length(2)?,
     )?;
     host.set(
         "decodeUtf8Strict",
@@ -605,12 +633,92 @@ struct RawFetchFields<'js> {
     max_redirects: Option<Value<'js>>,
     allow_private_ips: Option<Value<'js>>,
     user_agent: Option<Value<'js>>,
+    signal: Option<Value<'js>>,
+}
+
+struct ParsedSignal<'js> {
+    has_signal: bool,
+    aborted: bool,
+    reason: Option<Value<'js>>,
+}
+
+fn validate_signal_opt<'js>(
+    ctx: &Ctx<'js>,
+    value: Option<&Value<'js>>,
+) -> Result<ParsedSignal<'js>> {
+    let Some(val) = value else {
+        return Ok(ParsedSignal {
+            has_signal: false,
+            aborted: false,
+            reason: None,
+        });
+    };
+    if val.is_undefined() {
+        return Ok(ParsedSignal {
+            has_signal: false,
+            aborted: false,
+            reason: None,
+        });
+    }
+    let Some(obj) = val.as_object() else {
+        return Err(Exception::throw_type(
+            ctx,
+            "options.signal must be an AbortSignal",
+        ));
+    };
+    let aborted_val: Value<'js> = obj.get("aborted")?;
+    let Some(aborted) = aborted_val.as_bool() else {
+        return Err(Exception::throw_type(
+            ctx,
+            "options.signal must be an AbortSignal",
+        ));
+    };
+    let add_listener: Value<'js> = obj.get("addEventListener")?;
+    if !add_listener.is_function() {
+        return Err(Exception::throw_type(
+            ctx,
+            "options.signal must be an AbortSignal",
+        ));
+    }
+    let reason = if aborted {
+        Some(obj.get::<_, Value<'js>>("reason")?)
+    } else {
+        None
+    };
+    Ok(ParsedSignal {
+        has_signal: true,
+        aborted,
+        reason,
+    })
+}
+
+fn aborted_object<'js>(ctx: &Ctx<'js>, reason: Option<Value<'js>>) -> Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    set_null_proto(ctx, &obj)?;
+    obj.prop(
+        "ok",
+        Property::from(false).writable().enumerable().configurable(),
+    )?;
+    obj.prop(
+        "aborted",
+        Property::from(true).writable().enumerable().configurable(),
+    )?;
+    if let Some(reason) = reason {
+        obj.prop(
+            "reason",
+            Property::from(reason)
+                .writable()
+                .enumerable()
+                .configurable(),
+        )?;
+    }
+    Ok(obj)
 }
 
 fn build_fetch_options<'js>(
     ctx: &Ctx<'js>,
     value: Option<&Value<'js>>,
-) -> Result<std::result::Result<FetchOptions, FetchError>> {
+) -> Result<std::result::Result<(FetchOptions, ParsedSignal<'js>), FetchError>> {
     let mut fields = RawFetchFields::default();
     let mut unknown = false;
     parse_options(
@@ -633,6 +741,7 @@ fn build_fetch_options<'js>(
                 "maxRedirects" => fields.max_redirects = Some(val.clone()),
                 "allowPrivateIps" => fields.allow_private_ips = Some(val.clone()),
                 "userAgent" => fields.user_agent = Some(val.clone()),
+                "signal" => fields.signal = Some(val.clone()),
                 _ => unknown = true,
             }
             Ok(())
@@ -641,6 +750,7 @@ fn build_fetch_options<'js>(
     if unknown {
         return Err(Exception::throw_type(ctx, "unknown fetch option"));
     }
+    let signal = validate_signal_opt(ctx, fields.signal.as_ref())?;
 
     let mut opts = FetchOptions::new();
 
@@ -734,7 +844,7 @@ fn build_fetch_options<'js>(
         opts.user_agent = ua;
     }
 
-    Ok(Ok(opts))
+    Ok(Ok((opts, signal)))
 }
 
 #[derive(Default)]
@@ -750,12 +860,16 @@ struct RawDownloadFields<'js> {
     expected_sha256: Option<Value<'js>>,
     overwrite: Option<Value<'js>>,
     on_progress: Option<Value<'js>>,
+    signal: Option<Value<'js>>,
 }
+
+type ParsedDownloadOptions<'js> =
+    std::result::Result<(DownloadOptions, Option<Function<'js>>, ParsedSignal<'js>), FetchError>;
 
 fn build_download_options<'js>(
     ctx: &Ctx<'js>,
     value: Option<&Value<'js>>,
-) -> Result<std::result::Result<(DownloadOptions, Option<Function<'js>>), FetchError>> {
+) -> Result<ParsedDownloadOptions<'js>> {
     let mut fields = RawDownloadFields::default();
     let mut unknown = false;
     parse_options(
@@ -778,6 +892,7 @@ fn build_download_options<'js>(
                 "expectedSha256" => fields.expected_sha256 = Some(val.clone()),
                 "overwrite" => fields.overwrite = Some(val.clone()),
                 "onProgress" => fields.on_progress = Some(val.clone()),
+                "signal" => fields.signal = Some(val.clone()),
                 _ => unknown = true,
             }
             Ok(())
@@ -786,6 +901,7 @@ fn build_download_options<'js>(
     if unknown {
         return Err(Exception::throw_type(ctx, "unknown download option"));
     }
+    let signal = validate_signal_opt(ctx, fields.signal.as_ref())?;
 
     let mut opts = DownloadOptions::new();
 
@@ -895,28 +1011,10 @@ fn build_download_options<'js>(
         None
     };
 
-    Ok(Ok((opts, on_progress)))
+    Ok(Ok((opts, on_progress, signal)))
 }
 
-fn host_fetch_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
-    if args.0.len() != 2 {
-        return Err(Exception::throw_type(
-            &ctx,
-            "internal fetchSync arity error",
-        ));
-    }
-    let url = read_strict_string_type(&ctx, &args.0[0], "URL must be a string")?;
-
-    let opts = match build_fetch_options(&ctx, args.0.get(1))? {
-        Ok(opts) => opts,
-        Err(e) => return error_object(&ctx, &e),
-    };
-
-    let response = match fetch_sync(&url, &opts) {
-        Ok(resp) => resp,
-        Err(e) => return error_object(&ctx, &e),
-    };
-
+fn fetch_response_to_js<'js>(ctx: &Ctx<'js>, response: FetchResponse) -> Result<Object<'js>> {
     let headers_arr = Array::new(ctx.clone())?;
     for (idx, (k, v)) in response.headers.into_iter().enumerate() {
         let pair = Array::new(ctx.clone())?;
@@ -936,7 +1034,7 @@ fn host_fetch_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<
 
     let body = TypedArray::<u8>::new(ctx.clone(), response.body)?;
     let out = Object::new(ctx.clone())?;
-    set_null_proto(&ctx, &out)?;
+    set_null_proto(ctx, &out)?;
     out.prop(
         "ok",
         Property::from(true).writable().enumerable().configurable(),
@@ -990,87 +1088,9 @@ fn host_fetch_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<
     Ok(out)
 }
 
-fn host_download_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
-    if args.0.len() != 3 {
-        return Err(Exception::throw_type(
-            &ctx,
-            "internal downloadSync arity error",
-        ));
-    }
-    let url = read_strict_string_type(&ctx, &args.0[0], "URL must be a string")?;
-    let dest_path = read_strict_string_type(&ctx, &args.0[1], "destPath must be a string")?;
-
-    let (opts, on_progress) = match build_download_options(&ctx, args.0.get(2))? {
-        Ok(pair) => pair,
-        Err(e) => return error_object(&ctx, &e),
-    };
-
-    let cancel = AtomicBool::new(false);
-    let mut callback_error: Option<Value<'js>> = None;
-    let result = if let Some(func) = on_progress {
-        let mut cb = |progress: DownloadProgress| -> std::result::Result<(), FetchError> {
-            if callback_error.is_some() {
-                return Err(FetchError::Io {
-                    reason: "aborted by onProgress".to_owned(),
-                });
-            }
-            let obj = Object::new(ctx.clone()).map_err(|_| FetchError::Io {
-                reason: "failed to allocate progress object".to_owned(),
-            })?;
-            set_null_proto(&ctx, &obj).map_err(|_| FetchError::Io {
-                reason: "failed to initialize progress object".to_owned(),
-            })?;
-            obj.prop(
-                "bytesWritten",
-                Property::from(progress.bytes_written as f64).enumerable(),
-            )
-            .map_err(|_| FetchError::Io {
-                reason: "failed to set progress bytesWritten".to_owned(),
-            })?;
-            let total = match progress.total_bytes {
-                Some(n) => Value::new_number(ctx.clone(), n as f64),
-                None => Value::new_null(ctx.clone()),
-            };
-            obj.prop("totalBytes", Property::from(total).enumerable())
-                .map_err(|_| FetchError::Io {
-                    reason: "failed to set progress totalBytes".to_owned(),
-                })?;
-            freeze_native(&ctx, &obj).map_err(|_| FetchError::Io {
-                reason: "failed to freeze progress object".to_owned(),
-            })?;
-            if let Err(err) = func.call::<_, Value<'js>>((obj,)) {
-                if matches!(err, rquickjs::Error::Exception) && ctx.has_exception() {
-                    callback_error = Some(ctx.catch());
-                }
-                cancel.store(true, Ordering::Release);
-                return Err(FetchError::Io {
-                    reason: "aborted by onProgress".to_owned(),
-                });
-            }
-            Ok(())
-        };
-        download_sync_cancellable(
-            &url,
-            Path::new(&dest_path),
-            &opts,
-            Some(&cancel),
-            Some(&mut cb),
-        )
-    } else {
-        download_sync_cancellable(&url, Path::new(&dest_path), &opts, None, None)
-    };
-
-    if let Some(exc) = callback_error {
-        return Err(ctx.throw(exc));
-    }
-
-    let info = match result {
-        Ok(info) => info,
-        Err(e) => return error_object(&ctx, &e),
-    };
-
+fn download_result_to_js<'js>(ctx: &Ctx<'js>, info: DownloadResult) -> Result<Object<'js>> {
     let out = Object::new(ctx.clone())?;
-    set_null_proto(&ctx, &out)?;
+    set_null_proto(ctx, &out)?;
     out.prop(
         "ok",
         Property::from(true).writable().enumerable().configurable(),
@@ -1130,6 +1150,440 @@ fn host_download_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obje
         Property::from(etag).writable().enumerable().configurable(),
     )?;
     Ok(out)
+}
+
+fn progress_to_js<'js>(ctx: &Ctx<'js>, progress: DownloadProgress) -> Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    set_null_proto(ctx, &obj)?;
+    obj.prop(
+        "bytesWritten",
+        Property::from(progress.bytes_written as f64).enumerable(),
+    )?;
+    let total = match progress.total_bytes {
+        Some(n) => Value::new_number(ctx.clone(), n as f64),
+        None => Value::new_null(ctx.clone()),
+    };
+    obj.prop("totalBytes", Property::from(total).enumerable())?;
+    freeze_native(ctx, &obj)?;
+    Ok(obj)
+}
+
+fn host_fetch_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    if args.0.len() != 2 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "internal fetchSync arity error",
+        ));
+    }
+    let url = read_strict_string_type(&ctx, &args.0[0], "URL must be a string")?;
+
+    let (opts, signal) = match build_fetch_options(&ctx, args.0.get(1))? {
+        Ok(pair) => pair,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    if signal.aborted {
+        return aborted_object(&ctx, signal.reason);
+    }
+
+    let response = match fetch_sync(&url, &opts) {
+        Ok(resp) => resp,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    fetch_response_to_js(&ctx, response)
+}
+
+fn host_fetch_start<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    if args.0.len() != 2 {
+        return Err(Exception::throw_type(&ctx, "internal fetch arity error"));
+    }
+    let url = read_strict_string_type(&ctx, &args.0[0], "URL must be a string")?;
+
+    let (opts, signal) = match build_fetch_options(&ctx, args.0.get(1))? {
+        Ok(pair) => pair,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    if signal.aborted {
+        return aborted_object(&ctx, signal.reason);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (url, opts);
+        return error_object(
+            &ctx,
+            &FetchError::Io {
+                reason: "async fetch is unavailable on wasm32".to_owned(),
+            },
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let state = ctx
+            .userdata::<super::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        if state.in_virtual_fs {
+            return error_object(
+                &ctx,
+                &FetchError::Io {
+                    reason: "vael:fetch is unavailable in virtual-fs mode".to_owned(),
+                },
+            );
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let (op_id, promise) = {
+            let mut reactor = state.reactor.borrow_mut();
+            let completions = reactor.completions_handle();
+            let (op_id, promise) = reactor.create_promise(
+                &ctx,
+                false,
+                Some(crate::reactor::CancelHandle::Flag(Arc::clone(&cancel))),
+            )?;
+            let job = Box::new(move || {
+                if cancel_worker.load(Ordering::Acquire) {
+                    return;
+                }
+                let res = fetch_sync(&url, &opts);
+                completions.push_resolve(
+                    op_id,
+                    Box::new(move |ctx| {
+                        let obj = match res {
+                            Ok(resp) => fetch_response_to_js(ctx, resp)?,
+                            Err(err) => error_object(ctx, &err)?,
+                        };
+                        Ok(crate::reactor::JsOutcome::Resolve(obj.into_value()))
+                    }),
+                );
+            });
+            if let Err(err) = reactor.spawn_worker(job) {
+                let _ = reactor.cancel_op(op_id);
+                let msg = match err {
+                    crate::reactor::WorkerDispatchError::QueueFull => "worker pool queue is full",
+                    crate::reactor::WorkerDispatchError::Closed => "runtime is shutting down",
+                };
+                return error_object(
+                    &ctx,
+                    &FetchError::Io {
+                        reason: msg.to_owned(),
+                    },
+                );
+            }
+            (op_id, promise)
+        };
+
+        let out = Object::new(ctx.clone())?;
+        set_null_proto(&ctx, &out)?;
+        out.prop(
+            "ok",
+            Property::from(true).writable().enumerable().configurable(),
+        )?;
+        out.prop(
+            "opId",
+            Property::from(op_id as f64)
+                .writable()
+                .enumerable()
+                .configurable(),
+        )?;
+        out.prop(
+            "hasSignal",
+            Property::from(signal.has_signal)
+                .writable()
+                .enumerable()
+                .configurable(),
+        )?;
+        out.prop(
+            "promise",
+            Property::from(promise)
+                .writable()
+                .enumerable()
+                .configurable(),
+        )?;
+        Ok(out)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct DownloadSlotGuard(Arc<AtomicUsize>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for DownloadSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn host_download_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    if args.0.len() != 3 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "internal downloadSync arity error",
+        ));
+    }
+    let url = read_strict_string_type(&ctx, &args.0[0], "URL must be a string")?;
+    let dest_path = read_strict_string_type(&ctx, &args.0[1], "destPath must be a string")?;
+
+    let (opts, on_progress, signal) = match build_download_options(&ctx, args.0.get(2))? {
+        Ok(tuple) => tuple,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    if signal.aborted {
+        return aborted_object(&ctx, signal.reason);
+    }
+
+    let cancel = AtomicBool::new(false);
+    let mut callback_error: Option<Value<'js>> = None;
+    let result = if let Some(func) = on_progress {
+        let mut cb = |progress: DownloadProgress| -> std::result::Result<(), FetchError> {
+            if callback_error.is_some() {
+                return Err(FetchError::Io {
+                    reason: "aborted by onProgress".to_owned(),
+                });
+            }
+            let obj = progress_to_js(&ctx, progress).map_err(|_| FetchError::Io {
+                reason: "failed to allocate progress object".to_owned(),
+            })?;
+            if let Err(err) = func.call::<_, Value<'js>>((obj,)) {
+                if matches!(err, rquickjs::Error::Exception) && ctx.has_exception() {
+                    callback_error = Some(ctx.catch());
+                }
+                cancel.store(true, Ordering::Release);
+                return Err(FetchError::Io {
+                    reason: "aborted by onProgress".to_owned(),
+                });
+            }
+            Ok(())
+        };
+        download_sync_cancellable(
+            &url,
+            Path::new(&dest_path),
+            &opts,
+            Some(&cancel),
+            Some(&mut cb),
+        )
+    } else {
+        download_sync_cancellable(&url, Path::new(&dest_path), &opts, None, None)
+    };
+
+    if let Some(exc) = callback_error {
+        return Err(ctx.throw(exc));
+    }
+
+    let info = match result {
+        Ok(info) => info,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    download_result_to_js(&ctx, info)
+}
+
+fn host_download_start<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    if args.0.len() != 3 {
+        return Err(Exception::throw_type(&ctx, "internal download arity error"));
+    }
+    let url = read_strict_string_type(&ctx, &args.0[0], "URL must be a string")?;
+    let dest_path = read_strict_string_type(&ctx, &args.0[1], "destPath must be a string")?;
+
+    let (opts, on_progress, signal) = match build_download_options(&ctx, args.0.get(2))? {
+        Ok(tuple) => tuple,
+        Err(e) => return error_object(&ctx, &e),
+    };
+    if signal.aborted {
+        return aborted_object(&ctx, signal.reason);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (url, dest_path, opts, on_progress);
+        return error_object(
+            &ctx,
+            &FetchError::Io {
+                reason: "async download is unavailable on wasm32".to_owned(),
+            },
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let state = ctx
+            .userdata::<super::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        if state.in_virtual_fs {
+            return error_object(
+                &ctx,
+                &FetchError::Io {
+                    reason: "vael:fetch is unavailable in virtual-fs mode".to_owned(),
+                },
+            );
+        }
+
+        let open_downloads = Arc::clone(&state.open_downloads);
+        let prev = open_downloads.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_OPEN_DOWNLOADS {
+            open_downloads.fetch_sub(1, Ordering::AcqRel);
+            return error_object(
+                &ctx,
+                &FetchError::Io {
+                    reason: "maximum number of open concurrent downloads exceeded".to_owned(),
+                },
+            );
+        }
+        let slot_guard = DownloadSlotGuard(open_downloads);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let has_progress = on_progress.is_some();
+
+        let (op_id, promise) = {
+            let mut reactor = state.reactor.borrow_mut();
+            let completions = reactor.completions_handle();
+            let (op_id, promise) = reactor.create_promise(
+                &ctx,
+                false,
+                Some(crate::reactor::CancelHandle::Flag(Arc::clone(&cancel))),
+            )?;
+            if let Some(func) = on_progress {
+                reactor.register_stream(&ctx, op_id, func);
+            }
+
+            let job = Box::new(move || {
+                let _slot = slot_guard;
+                if cancel_worker.load(Ordering::Acquire) {
+                    return;
+                }
+                let res = if has_progress {
+                    let mut cb =
+                        |progress: DownloadProgress| -> std::result::Result<(), FetchError> {
+                            if cancel_worker.load(Ordering::Acquire) {
+                                return Err(FetchError::Io {
+                                    reason: "download cancelled".to_owned(),
+                                });
+                            }
+                            let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+                            let pushed = completions.push_stream(
+                                op_id,
+                                Box::new(move |ctx, func| {
+                                    let obj = progress_to_js(ctx, progress)?;
+                                    match func.call::<_, Value<'_>>((obj,)) {
+                                        Ok(_) => {
+                                            let _ = ack_tx.send(true);
+                                            Ok(true)
+                                        }
+                                        Err(err) => {
+                                            let _ = ack_tx.send(false);
+                                            Err(err)
+                                        }
+                                    }
+                                }),
+                            );
+                            if !pushed {
+                                return Err(FetchError::Io {
+                                    reason: "download cancelled".to_owned(),
+                                });
+                            }
+                            match ack_rx.recv() {
+                                Ok(true) => Ok(()),
+                                _ => Err(FetchError::Io {
+                                    reason: "download aborted by onProgress callback".to_owned(),
+                                }),
+                            }
+                        };
+                    download_sync_cancellable(
+                        &url,
+                        Path::new(&dest_path),
+                        &opts,
+                        Some(&cancel_worker),
+                        Some(&mut cb),
+                    )
+                } else {
+                    download_sync_cancellable(
+                        &url,
+                        Path::new(&dest_path),
+                        &opts,
+                        Some(&cancel_worker),
+                        None,
+                    )
+                };
+
+                completions.push_resolve(
+                    op_id,
+                    Box::new(move |ctx| {
+                        let obj = match res {
+                            Ok(info) => download_result_to_js(ctx, info)?,
+                            Err(err) => error_object(ctx, &err)?,
+                        };
+                        Ok(crate::reactor::JsOutcome::Resolve(obj.into_value()))
+                    }),
+                );
+            });
+
+            if let Err(err) = reactor.spawn_worker(job) {
+                let _ = reactor.cancel_op(op_id);
+                let msg = match err {
+                    crate::reactor::WorkerDispatchError::QueueFull => "worker pool queue is full",
+                    crate::reactor::WorkerDispatchError::Closed => "runtime is shutting down",
+                };
+                return error_object(
+                    &ctx,
+                    &FetchError::Io {
+                        reason: msg.to_owned(),
+                    },
+                );
+            }
+            (op_id, promise)
+        };
+
+        let out = Object::new(ctx.clone())?;
+        set_null_proto(&ctx, &out)?;
+        out.prop(
+            "ok",
+            Property::from(true).writable().enumerable().configurable(),
+        )?;
+        out.prop(
+            "opId",
+            Property::from(op_id as f64)
+                .writable()
+                .enumerable()
+                .configurable(),
+        )?;
+        out.prop(
+            "hasSignal",
+            Property::from(signal.has_signal)
+                .writable()
+                .enumerable()
+                .configurable(),
+        )?;
+        out.prop(
+            "promise",
+            Property::from(promise)
+                .writable()
+                .enumerable()
+                .configurable(),
+        )?;
+        Ok(out)
+    }
+}
+
+fn host_cancel_op<'js>(ctx: Ctx<'js>, op_id: f64, reason: Value<'js>) -> Result<()> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (ctx, op_id, reason);
+        Ok(())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if !op_id.is_finite() || op_id < 1.0 || op_id.fract() != 0.0 {
+            return Ok(());
+        }
+        let Some(state) = ctx.userdata::<super::vael::VaelState>() else {
+            return Ok(());
+        };
+        let pending = state.reactor.borrow_mut().cancel_op(op_id as u64);
+        if let Some(pending) = pending {
+            let reject = pending.reject.restore(&ctx)?;
+            let _ = reject.call::<_, Value<'js>>((reason,));
+        }
+        Ok(())
+    }
 }
 
 fn host_decode_utf8_strict<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {

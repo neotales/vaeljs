@@ -277,6 +277,15 @@ declare module "vael:exec" {
     /**
      * Unregister this specific log handler subscription idempotently.
      *
+     * @example
+     * ```ts
+     * import { addLogger, execSync } from "vael:exec";
+     *
+     * const sub = addLogger((file) => console.log("running", file));
+     * execSync("echo", ["hello"]);
+     * sub.dispose();
+     * console.log(sub.active); // false
+     * ```
      * @since 0.0.0-alpha.2
      */
     dispose(): void;
@@ -284,6 +293,15 @@ declare module "vael:exec" {
     /**
      * Dispose this subscription automatically when exiting a `using` block.
      *
+     * @example
+     * ```ts
+     * import { addLogger, execSync } from "vael:exec";
+     *
+     * {
+     *   using _sub = addLogger((file, args) => console.log(file, args));
+     *   execSync("echo", ["scoped"]);
+     * }
+     * ```
      * @since 0.0.0-alpha.2
      */
     [Symbol.dispose](): void;
@@ -510,6 +528,16 @@ declare module "vael:exec" {
      * @param code Machine-readable `ExecErrorCode` or custom code string.
      * @param message Human-readable error message.
      * @param options Optional failure metadata.
+     * @example
+     * ```ts
+     * import { CommandError } from "vael:exec";
+     *
+     * const err = new CommandError("VAEL_EXEC_NON_ZERO", "command exited 2", {
+     *   exitCode: 2,
+     *   fileName: "grep",
+     * });
+     * console.log(err.code, err.exitCode); // "VAEL_EXEC_NON_ZERO" 2
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(code: ExecErrorCode | string, message: string, options?: CommandErrorOptions);
@@ -548,6 +576,13 @@ declare module "vael:exec" {
      *
      * @param fileName Program name or path that was not found.
      * @param message Optional custom human-readable error message.
+     * @example
+     * ```ts
+     * import { NotFoundOnPathError } from "vael:exec";
+     *
+     * const err = new NotFoundOnPathError("my-missing-tool");
+     * console.log(err.code, err.fileName); // "VAEL_EXEC_NOT_FOUND" "my-missing-tool"
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(fileName: string, message?: string);
@@ -613,6 +648,13 @@ declare module "vael:exec" {
      * Decode `stdout` as UTF-8 (replacing invalid sequences with `U+FFFD`).
      *
      * @returns Decoded standard output string.
+     * @example
+     * ```ts
+     * import { execSync } from "vael:exec";
+     *
+     * const out = execSync("echo", ["hello"]);
+     * console.log(out.text().trim()); // "hello"
+     * ```
      * @since 0.0.0-alpha.2
      */
     text(): string;
@@ -621,6 +663,13 @@ declare module "vael:exec" {
      * Split decoded `stdout` into lines, stripping `\n` and `\r\n` line endings.
      *
      * @returns Array of standard output lines.
+     * @example
+     * ```ts
+     * import { execSync } from "vael:exec";
+     *
+     * const out = execSync("printf", ["a\\nb\\n"]);
+     * console.log(out.lines()); // ["a", "b"]
+     * ```
      * @since 0.0.0-alpha.2
      */
     lines(): string[];
@@ -629,6 +678,13 @@ declare module "vael:exec" {
      * Decode `stdout` as UTF-8 and parse it as JSON.
      *
      * @returns Parsed JSON value.
+     * @example
+     * ```ts
+     * import { execSync } from "vael:exec";
+     *
+     * const out = execSync("printf", ['{"ok":true}']);
+     * console.log(out.json<{ ok: boolean }>().ok); // true
+     * ```
      * @since 0.0.0-alpha.2
      */
     json<T = unknown>(): T;
@@ -637,6 +693,13 @@ declare module "vael:exec" {
      * Decode `stderr` as UTF-8 (replacing invalid sequences with `U+FFFD`).
      *
      * @returns Decoded standard error string.
+     * @example
+     * ```ts
+     * import { execSync } from "vael:exec";
+     *
+     * const out = execSync("sh", ["-c", "echo warn >&2"]);
+     * console.log(out.errorText().trim()); // "warn"
+     * ```
      * @since 0.0.0-alpha.2
      */
     errorText(): string;
@@ -645,6 +708,13 @@ declare module "vael:exec" {
      * Split decoded `stderr` into lines, stripping `\n` and `\r\n` line endings.
      *
      * @returns Array of standard error lines.
+     * @example
+     * ```ts
+     * import { execSync } from "vael:exec";
+     *
+     * const out = execSync("sh", ["-c", "printf 'e1\\ne2\\n' >&2"]);
+     * console.log(out.errorLines()); // ["e1", "e2"]
+     * ```
      * @since 0.0.0-alpha.2
      */
     errorLines(): string[];
@@ -653,6 +723,13 @@ declare module "vael:exec" {
      * Decode `stderr` as UTF-8 and parse it as JSON.
      *
      * @returns Parsed JSON value.
+     * @example
+     * ```ts
+     * import { execSync } from "vael:exec";
+     *
+     * const out = execSync("sh", ["-c", 'printf \'{"err":"bad"}\' >&2']);
+     * console.log(out.errorJson<{ err: string }>().err); // "bad"
+     * ```
      * @since 0.0.0-alpha.2
      */
     errorJson<T = unknown>(): T;
@@ -672,6 +749,14 @@ declare module "vael:exec" {
      *
      * const text = execSync(["echo", "ok"]).validate().text();
      * console.log(text);
+     * ```
+     * @example
+     * ```ts
+     * import { execSync } from "vael:exec";
+     *
+     * const out = execSync("grep", ["-q", "needle", "README.md"])
+     *   .validate((code) => code === 0 || code === 1, true);
+     * console.log(out.code);
      * ```
      * @since 0.0.0-alpha.2
      */
@@ -694,6 +779,27 @@ declare module "vael:exec" {
      * @param argsOrOptions Literal argument array or command options.
      * @param options Optional command configuration when `argsOrOptions` is an argument array.
      * @throws {Error} (`"VAEL_EXEC_INVALID_ARGUMENT"`) when `program` is empty or contains NUL bytes.
+     * @example
+     * ```ts
+     * import { Command } from "vael:exec";
+     *
+     * const c = new Command("echo", { args: ["hello"] });
+     * console.log(c.execSync().text().trim());
+     * ```
+     * @example
+     * ```ts
+     * import { Command } from "vael:exec";
+     *
+     * const c = new Command("git", ["status", "--short"], { cwd: "." });
+     * console.log(c.toArgs());
+     * ```
+     * @example
+     * ```ts
+     * import { Command } from "vael:exec";
+     *
+     * const c = new Command(["uname", "-a"], { timeoutMs: 2_000 });
+     * console.log(c.execSync().success);
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(program: string, options?: CommandOptions);
@@ -706,6 +812,13 @@ declare module "vael:exec" {
      * @param value Literal argument string (must not contain NUL bytes).
      * @returns `this` for fluent chaining.
      * @throws {Error} (`"VAEL_EXEC_INVALID_ARGUMENT"`) if `value` contains a NUL byte.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const out = await cmd("echo").arg("hello world").text();
+     * console.log(out.trim());
+     * ```
      * @since 0.0.0-alpha.2
      */
     arg(value: string): this;
@@ -716,6 +829,13 @@ declare module "vael:exec" {
      * @param values Array of literal argument strings.
      * @returns `this` for fluent chaining.
      * @throws {Error} (`"VAEL_EXEC_INVALID_ARGUMENT"`) if any argument contains a NUL byte.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const out = cmd("printf").args(["%s-%s", "a", "b"]).execSync();
+     * console.log(out.text()); // "a-b"
+     * ```
      * @since 0.0.0-alpha.2
      */
     args(values: readonly string[]): this;
@@ -726,6 +846,13 @@ declare module "vael:exec" {
      * @param path Non-empty NUL-free directory path.
      * @returns `this` for fluent chaining.
      * @throws {Error} (`"VAEL_EXEC_INVALID_ARGUMENT"`) if `path` is empty or contains NUL bytes.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const dir = (await cmd("pwd").cwd("/tmp").text()).trim();
+     * console.log(dir);
+     * ```
      * @since 0.0.0-alpha.2
      */
     cwd(path: string): this;
@@ -737,6 +864,13 @@ declare module "vael:exec" {
      * @param value Environment variable value (no NUL).
      * @returns `this` for fluent chaining.
      * @throws {Error} (`"VAEL_EXEC_INVALID_ARGUMENT"`) on invalid key or NUL-containing value.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const out = cmd("env").envClear().env("APP_ENV", "prod").execSync();
+     * console.log(out.text().trim()); // "APP_ENV=prod"
+     * ```
      * @since 0.0.0-alpha.2
      */
     env(key: string, value: string): this;
@@ -747,6 +881,13 @@ declare module "vael:exec" {
      * @param vars Plain object map (`undefined` values are skipped).
      * @returns `this` for fluent chaining.
      * @throws {Error} (`"VAEL_EXEC_INVALID_ARGUMENT"`) on invalid keys or NUL-containing values.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const out = cmd("env").envClear().envs({ A: "1", B: "2" }).execSync();
+     * console.log(out.lines());
+     * ```
      * @since 0.0.0-alpha.2
      */
     envs(vars: Record<string, string | undefined>): this;
@@ -757,6 +898,13 @@ declare module "vael:exec" {
      * @param key Non-empty environment variable name (no `'='` or NUL).
      * @returns `this` for fluent chaining.
      * @throws {Error} (`"VAEL_EXEC_INVALID_ARGUMENT"`) on invalid key.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const out = await cmd("env").envRemove("SECRET_TOKEN").output();
+     * console.log(out.success);
+     * ```
      * @since 0.0.0-alpha.2
      */
     envRemove(key: string): this;
@@ -765,6 +913,13 @@ declare module "vael:exec" {
      * Clear all inherited and previously configured environment variables.
      *
      * @returns `this` for fluent chaining.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const out = cmd("env").envClear().env("ONLY", "1").execSync();
+     * console.log(out.lines()); // ["ONLY=1"]
+     * ```
      * @since 0.0.0-alpha.2
      */
     envClear(): this;
@@ -775,6 +930,22 @@ declare module "vael:exec" {
      *
      * @param mode Standard input mode or byte payload.
      * @returns `this` for fluent chaining.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const out = await cmd("cat").stdin("hello stdin\n").text();
+     * console.log(out.trim()); // "hello stdin"
+     * ```
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * await using child = cmd("cat").stdin("piped").stdout("piped").spawn();
+     * await child.writeStdin(new Uint8Array([104, 105]));
+     * child.closeStdin();
+     * console.log((await child.waitWithOutput()).text()); // "hi"
+     * ```
      * @since 0.0.0-alpha.2
      */
     stdin(mode: StdioMode | string | Uint8Array): this;
@@ -784,6 +955,13 @@ declare module "vael:exec" {
      *
      * @param mode Standard output wiring mode.
      * @returns `this` for fluent chaining.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const status = await cmd("echo", ["quiet"]).stdout("null").status();
+     * console.log(status.success); // true
+     * ```
      * @since 0.0.0-alpha.2
      */
     stdout(mode: StdioMode): this;
@@ -793,6 +971,13 @@ declare module "vael:exec" {
      *
      * @param mode Standard error wiring mode.
      * @returns `this` for fluent chaining.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const out = cmd("ls", ["/nonexistent"]).stderr("piped").execSync();
+     * console.log(out.code !== 0, out.errorText().length > 0);
+     * ```
      * @since 0.0.0-alpha.2
      */
     stderr(mode: StdioMode): this;
@@ -803,6 +988,13 @@ declare module "vael:exec" {
      * @param ms Timeout duration in milliseconds (`> 0`).
      * @returns `this` for fluent chaining.
      * @throws {Error} (`"VAEL_EXEC_INVALID_ARGUMENT"`) if `ms <= 0` or non-finite.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const out = await cmd("echo", ["fast"]).timeout(5_000).output();
+     * console.log(out.timedOut); // false
+     * ```
      * @since 0.0.0-alpha.2
      */
     timeout(ms: number): this;
@@ -812,6 +1004,13 @@ declare module "vael:exec" {
      *
      * @param signal Signal name.
      * @returns `this` for fluent chaining.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const c = cmd("sleep", ["10"]).timeout(200).killSignal("SIGINT");
+     * console.log(c.toArgs());
+     * ```
      * @since 0.0.0-alpha.2
      */
     killSignal(signal: Signal): this;
@@ -822,6 +1021,13 @@ declare module "vael:exec" {
      *
      * @param ms Grace duration in milliseconds (`>= 0`).
      * @returns `this` for fluent chaining.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const c = cmd("sleep", ["10"]).timeout(200).killGrace(500);
+     * console.log(c.toArgs());
+     * ```
      * @since 0.0.0-alpha.2
      */
     killGrace(ms: number): this;
@@ -833,6 +1039,13 @@ declare module "vael:exec" {
      * @param bytes Maximum bytes per stream (`0..=67_108_864`).
      * @returns `this` for fluent chaining.
      * @throws {Error} (`"VAEL_EXEC_INVALID_ARGUMENT"`) if `bytes` exceeds 64 MiB.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const out = await cmd("echo", ["bounded"]).maxOutputBytes(1024 * 1024).output();
+     * console.log(out.truncated); // false
+     * ```
      * @since 0.0.0-alpha.2
      */
     maxOutputBytes(bytes: number): this;
@@ -842,6 +1055,12 @@ declare module "vael:exec" {
      * command.
      *
      * @returns Copy of the `[program, ...args]` argument array.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * console.log(cmd("git").args(["log", "-n", "1"]).toArgs());
+     * ```
      * @since 0.0.0-alpha.2
      */
     toArgs(): string[];
@@ -854,6 +1073,20 @@ declare module "vael:exec" {
      * @returns Promise resolving to captured `Output`.
      * @throws {NotFoundOnPathError} if the executable cannot be found.
      * @throws {Error} with `code: ExecErrorCode` on spawn, timeout, or output-limit failure.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const out = await cmd("echo", ["hello"]).output();
+     * console.log(out.success, out.code, out.text().trim());
+     * ```
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const out = await cmd("cat").stdin("input").timeout(2_000).output();
+     * console.log(out.validate().text());
+     * ```
      * @since 0.0.0-alpha.2
      */
     output(): Promise<Output>;
@@ -864,6 +1097,13 @@ declare module "vael:exec" {
      * Available in `vjs` (`vaeljs`) only.
      *
      * @returns Promise resolving to captured `Output`.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const out = await cmd("uname", ["-s"]).exec();
+     * console.log(out.text().trim());
+     * ```
      * @since 0.0.0-alpha.2
      */
     exec(): Promise<Output>;
@@ -874,6 +1114,13 @@ declare module "vael:exec" {
      * @returns Captured `Output`.
      * @throws {NotFoundOnPathError} if the executable cannot be found.
      * @throws {Error} with `code: ExecErrorCode` on spawn, timeout, or output-limit failure.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const out = cmd("echo", ["sync"]).outputSync();
+     * console.log(out.validate().text().trim());
+     * ```
      * @since 0.0.0-alpha.2
      */
     outputSync(): Output;
@@ -882,6 +1129,13 @@ declare module "vael:exec" {
      * Alias for `outputSync()`.
      *
      * @returns Captured `Output`.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const out = cmd("pwd").cwd("/tmp").execSync();
+     * console.log(out.text().trim());
+     * ```
      * @since 0.0.0-alpha.2
      */
     execSync(): Output;
@@ -894,6 +1148,13 @@ declare module "vael:exec" {
      * @returns Promise resolving to `CommandStatus`.
      * @throws {NotFoundOnPathError} if the executable cannot be found.
      * @throws {Error} with `code: ExecErrorCode` on spawn or timeout failure.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const st = await cmd("true").status();
+     * console.log(st.success, st.code); // true 0
+     * ```
      * @since 0.0.0-alpha.2
      */
     status(): Promise<CommandStatus>;
@@ -904,6 +1165,13 @@ declare module "vael:exec" {
      * Available in `vjs` (`vaeljs`) only.
      *
      * @returns Promise resolving to `CommandStatus`.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const st = await cmd("echo", ["running"]).run();
+     * console.log(st.success);
+     * ```
      * @since 0.0.0-alpha.2
      */
     run(): Promise<CommandStatus>;
@@ -914,6 +1182,13 @@ declare module "vael:exec" {
      * @returns `CommandStatus`.
      * @throws {NotFoundOnPathError} if the executable cannot be found.
      * @throws {Error} with `code: ExecErrorCode` on spawn or timeout failure.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const st = cmd("true").statusSync();
+     * console.log(st.success, st.code); // true 0
+     * ```
      * @since 0.0.0-alpha.2
      */
     statusSync(): CommandStatus;
@@ -922,6 +1197,13 @@ declare module "vael:exec" {
      * Alias for `statusSync()`.
      *
      * @returns `CommandStatus`.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const st = cmd("echo", ["ok"]).runSync();
+     * console.log(st.success);
+     * ```
      * @since 0.0.0-alpha.2
      */
     runSync(): CommandStatus;
@@ -930,6 +1212,13 @@ declare module "vael:exec" {
      * Execute asynchronously, validate zero exit status, and decode `stdout` as UTF-8 text.
      *
      * @returns Promise resolving to decoded `stdout` text.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const version = await cmd("uname", ["-r"]).text();
+     * console.log(version.trim());
+     * ```
      * @since 0.0.0-alpha.2
      */
     text(): Promise<string>;
@@ -938,6 +1227,13 @@ declare module "vael:exec" {
      * Execute asynchronously, validate zero exit status, and split `stdout` into lines.
      *
      * @returns Promise resolving to `stdout` lines.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const lines = await cmd("printf", ["one\\ntwo\\n"]).lines();
+     * console.log(lines); // ["one", "two"]
+     * ```
      * @since 0.0.0-alpha.2
      */
     lines(): Promise<string[]>;
@@ -946,6 +1242,13 @@ declare module "vael:exec" {
      * Execute asynchronously, validate zero exit status, and parse `stdout` as JSON.
      *
      * @returns Promise resolving to parsed JSON value.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const data = await cmd("printf", ['{"count":3}']).json<{ count: number }>();
+     * console.log(data.count); // 3
+     * ```
      * @since 0.0.0-alpha.2
      */
     json<T = unknown>(): Promise<T>;
@@ -956,6 +1259,15 @@ declare module "vael:exec" {
      * @param handler Pre-spawn hook or `null` to clear.
      * @returns `this` for fluent chaining.
      * @throws {TypeError} if `handler` is neither a function nor `null`.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const out = cmd("echo", ["logged"])
+     *   .log((file, args, ev) => console.log(ev.mode, file, args))
+     *   .execSync();
+     * console.log(out.success);
+     * ```
      * @since 0.0.0-alpha.2
      */
     log(handler: CommandLogHandler | null): this;
@@ -966,6 +1278,14 @@ declare module "vael:exec" {
      * @param handler Pre-spawn log/audit callback.
      * @returns Frozen `CommandLogSubscription` handle.
      * @throws {TypeError} if `handler` is not a function.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const command = cmd("echo", ["hi"]);
+     * using _sub = command.addLogger((file, args) => console.log(file, args));
+     * command.execSync();
+     * ```
      * @since 0.0.0-alpha.2
      */
     addLogger(handler: CommandLogHandler): CommandLogSubscription;
@@ -975,6 +1295,13 @@ declare module "vael:exec" {
      * this command, marking existing subscriptions inactive.
      *
      * @returns `this` for fluent chaining.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * const command = cmd("echo", ["quiet"]).log((f) => console.log(f));
+     * command.clearLoggers().execSync();
+     * ```
      * @since 0.0.0-alpha.2
      */
     clearLoggers(): this;
@@ -987,6 +1314,25 @@ declare module "vael:exec" {
      * @returns Spawned `ChildProcess` handle.
      * @throws {NotFoundOnPathError} if the executable cannot be found.
      * @throws {Error} with `code: ExecErrorCode` on spawn failure.
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * await using child = cmd("cat").spawn();
+     * await child.writeStdin("ping\n");
+     * child.closeStdin();
+     * const out = await child.waitWithOutput();
+     * console.log(out.text().trim());
+     * ```
+     * @example
+     * ```ts
+     * import { cmd } from "vael:exec";
+     *
+     * await using child = cmd("echo", ["streamed"]).stdout("piped").spawn();
+     * const chunk = await child.readStdout();
+     * console.log(new TextDecoder().decode(chunk).trim());
+     * await child.wait();
+     * ```
      * @since 0.0.0-alpha.2
      */
     spawn(): ChildProcess;
@@ -1013,6 +1359,24 @@ declare module "vael:exec" {
      * @param data Text or bytes to write to `stdin`.
      * @returns Promise resolving when the write and flush complete.
      * @throws {Error} (`"VAEL_EXEC_INVALID_ARGUMENT"` or `"VAEL_EXEC_IO"`) if `stdin` is not piped or closed.
+     * @example
+     * ```ts
+     * import { spawn } from "vael:exec";
+     *
+     * await using child = spawn("cat");
+     * await child.writeStdin("line 1\n");
+     * child.closeStdin();
+     * console.log((await child.waitWithOutput()).text().trim());
+     * ```
+     * @example
+     * ```ts
+     * import { spawn } from "vael:exec";
+     *
+     * await using child = spawn("wc", ["-c"]);
+     * await child.writeStdin(new Uint8Array([1, 2, 3, 4]));
+     * child.closeStdin();
+     * console.log((await child.waitWithOutput()).text().trim()); // "4"
+     * ```
      * @since 0.0.0-alpha.2
      */
     writeStdin(data: string | Uint8Array): Promise<void>;
@@ -1020,6 +1384,15 @@ declare module "vael:exec" {
     /**
      * Close the parent's handle to `stdin` (sending EOF to the subprocess).
      *
+     * @example
+     * ```ts
+     * import { spawn } from "vael:exec";
+     *
+     * await using child = spawn("cat");
+     * await child.writeStdin("done");
+     * child.closeStdin();
+     * console.log((await child.waitWithOutput()).text()); // "done"
+     * ```
      * @since 0.0.0-alpha.2
      */
     closeStdin(): void;
@@ -1031,6 +1404,27 @@ declare module "vael:exec" {
      * @param maxBytes Maximum bytes to read (capped at 64 MiB).
      * @returns Promise resolving to the read chunk (`Uint8Array`).
      * @throws {Error} (`"VAEL_EXEC_INVALID_ARGUMENT"` or `"VAEL_EXEC_IO"`) if `stdout` is not piped.
+     * @example
+     * ```ts
+     * import { spawn } from "vael:exec";
+     *
+     * await using child = spawn("echo", ["hello"]);
+     * const chunk = await child.readStdout(4096);
+     * console.log(new TextDecoder().decode(chunk).trim());
+     * await child.wait();
+     * ```
+     * @example
+     * ```ts
+     * import { spawn } from "vael:exec";
+     *
+     * await using child = spawn("printf", ["a\\nb\\n"]);
+     * while (true) {
+     *   const chunk = await child.readStdout();
+     *   if (chunk.byteLength === 0) break;
+     *   console.log(chunk.byteLength);
+     * }
+     * await child.wait();
+     * ```
      * @since 0.0.0-alpha.2
      */
     readStdout(maxBytes?: number): Promise<Uint8Array>;
@@ -1042,6 +1436,15 @@ declare module "vael:exec" {
      * @param maxBytes Maximum bytes to read (capped at 64 MiB).
      * @returns Promise resolving to the read chunk (`Uint8Array`).
      * @throws {Error} (`"VAEL_EXEC_INVALID_ARGUMENT"` or `"VAEL_EXEC_IO"`) if `stderr` is not piped.
+     * @example
+     * ```ts
+     * import { spawn } from "vael:exec";
+     *
+     * await using child = spawn("sh", ["-c", "echo err >&2"]);
+     * const chunk = await child.readStderr(4096);
+     * console.log(new TextDecoder().decode(chunk).trim());
+     * await child.wait();
+     * ```
      * @since 0.0.0-alpha.2
      */
     readStderr(maxBytes?: number): Promise<Uint8Array>;
@@ -1052,6 +1455,23 @@ declare module "vael:exec" {
      *
      * @param signal Signal to send (`"SIGTERM"`, `"SIGKILL"`, etc.).
      * @throws {Error} (`"VAEL_EXEC_UNSUPPORTED_SIGNAL"` or `"VAEL_EXEC_IO"`) if signaling fails.
+     * @example
+     * ```ts
+     * import { spawn } from "vael:exec";
+     *
+     * await using child = spawn("sleep", ["30"]);
+     * child.kill();
+     * const st = await child.wait();
+     * console.log(st.signal); // "SIGTERM"
+     * ```
+     * @example
+     * ```ts
+     * import { spawn } from "vael:exec";
+     *
+     * await using child = spawn("sleep", ["30"]);
+     * child.kill("SIGKILL");
+     * console.log((await child.wait()).signal); // "SIGKILL"
+     * ```
      * @since 0.0.0-alpha.2
      */
     kill(signal?: Signal): void;
@@ -1060,6 +1480,15 @@ declare module "vael:exec" {
      * Non-blocking poll checking whether the subprocess has exited.
      *
      * @returns `CommandStatus` if exited, or `null` if still running.
+     * @example
+     * ```ts
+     * import { spawn } from "vael:exec";
+     *
+     * await using child = spawn("sleep", ["1"]);
+     * console.log(child.tryWait()); // null while running
+     * child.kill("SIGTERM");
+     * await child.wait();
+     * ```
      * @since 0.0.0-alpha.2
      */
     tryWait(): CommandStatus | null;
@@ -1068,6 +1497,14 @@ declare module "vael:exec" {
      * Wait for the subprocess to exit and reap it.
      *
      * @returns Promise resolving to `CommandStatus`.
+     * @example
+     * ```ts
+     * import { spawn } from "vael:exec";
+     *
+     * await using child = spawn("true");
+     * const status = await child.wait();
+     * console.log(status.success, status.code); // true 0
+     * ```
      * @since 0.0.0-alpha.2
      */
     wait(): Promise<CommandStatus>;
@@ -1078,6 +1515,23 @@ declare module "vael:exec" {
      *
      * @param options Optional `{ maxOutputBytes, timeout }` bounds.
      * @returns Promise resolving to captured `Output`.
+     * @example
+     * ```ts
+     * import { spawn } from "vael:exec";
+     *
+     * await using child = spawn("cat");
+     * await child.writeStdin("buffered\n");
+     * const out = await child.waitWithOutput();
+     * console.log(out.text().trim());
+     * ```
+     * @example
+     * ```ts
+     * import { spawn } from "vael:exec";
+     *
+     * await using child = spawn("echo", ["bounded"]);
+     * const out = await child.waitWithOutput({ timeoutMs: 2_000, maxOutputBytes: 65_536 });
+     * console.log(out.success, out.truncated);
+     * ```
      * @since 0.0.0-alpha.2
      */
     waitWithOutput(options?: {
@@ -1093,6 +1547,14 @@ declare module "vael:exec" {
      * Alias for `waitWithOutput()`.
      *
      * @returns Promise resolving to captured `Output`.
+     * @example
+     * ```ts
+     * import { spawn } from "vael:exec";
+     *
+     * await using child = spawn("echo", ["done"]);
+     * const out = await child.output();
+     * console.log(out.text().trim());
+     * ```
      * @since 0.0.0-alpha.2
      */
     output(): Promise<Output>;
@@ -1102,6 +1564,15 @@ declare module "vael:exec" {
      * `"SIGTERM"` if still running and waiting for exit.
      *
      * @returns Promise resolving once the subprocess has been reaped.
+     * @example
+     * ```ts
+     * import { spawn } from "vael:exec";
+     *
+     * {
+     *   await using child = spawn("sleep", ["60"]);
+     *   console.log(child.pid);
+     * }
+     * ```
      * @since 0.0.0-alpha.2
      */
     [Symbol.asyncDispose](): Promise<void>;
@@ -1142,6 +1613,14 @@ declare module "vael:exec" {
      * subsequent calls after release.
      *
      * @throws {Error} (`"VAEL_EXEC_IO"`) if the OS unlock operation fails.
+     * @example
+     * ```ts
+     * import { lockFileSync } from "vael:exec";
+     *
+     * const lock = lockFileSync("./job.lock");
+     * lock.unlock();
+     * console.log(lock.locked); // false
+     * ```
      * @since 0.0.0-alpha.2
      */
     unlock(): void;
@@ -1149,6 +1628,15 @@ declare module "vael:exec" {
     /**
      * Release the advisory file lock when exiting a `using` scope.
      *
+     * @example
+     * ```ts
+     * import { lockFileSync } from "vael:exec";
+     *
+     * {
+     *   using lock = lockFileSync("./state.lock");
+     *   console.log(lock.locked, lock.mode); // true "exclusive"
+     * }
+     * ```
      * @since 0.0.0-alpha.2
      */
     [Symbol.dispose](): void;
@@ -1157,6 +1645,15 @@ declare module "vael:exec" {
      * Release the advisory file lock when exiting an `await using` scope.
      *
      * @returns Promise resolving after unlocking.
+     * @example
+     * ```ts
+     * import { lockFile } from "vael:exec";
+     *
+     * {
+     *   await using lock = await lockFile("./state.lock");
+     *   console.log(lock.locked, lock.path);
+     * }
+     * ```
      * @since 0.0.0-alpha.2
      */
     [Symbol.asyncDispose](): Promise<void>;
@@ -1172,10 +1669,24 @@ declare module "vael:exec" {
    * @throws {Error} (`"VAEL_EXEC_INVALID_ARGUMENT"`) if `program` is empty or contains NUL bytes.
    * @example
    * ```ts
-   * import { cmd, execSync } from "vael:exec";
+   * import { cmd } from "vael:exec";
    *
    * const command = cmd("env").envClear().env("FOO", "bar");
    * console.log(command.toArgs());
+   * ```
+   * @example
+   * ```ts
+   * import { cmd } from "vael:exec";
+   *
+   * const out = await cmd("git", ["status", "--short"], { cwd: "." }).output();
+   * console.log(out.success);
+   * ```
+   * @example
+   * ```ts
+   * import { cmd } from "vael:exec";
+   *
+   * const out = cmd(["echo", "hello"], { timeoutMs: 1_000 }).execSync();
+   * console.log(out.text().trim());
    * ```
    * @since 0.0.0-alpha.2
    */
@@ -1197,6 +1708,27 @@ declare module "vael:exec" {
    * @returns Promise resolving to captured `Output`.
    * @throws {NotFoundOnPathError} if the executable cannot be found.
    * @throws {Error} with `code: ExecErrorCode` on invalid arguments, timeout, or output overflow.
+   * @example
+   * ```ts
+   * import { cmd, exec } from "vael:exec";
+   *
+   * const out = await exec(cmd("echo").arg("from-builder"));
+   * console.log(out.validate().text().trim());
+   * ```
+   * @example
+   * ```ts
+   * import { exec } from "vael:exec";
+   *
+   * const out = await exec(["uname", "-s"], { timeoutMs: 2_000 });
+   * console.log(out.text().trim());
+   * ```
+   * @example
+   * ```ts
+   * import { exec } from "vael:exec";
+   *
+   * const out = await exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: "." });
+   * console.log(out.text().trim());
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function exec(command: Command): Promise<Output>;
@@ -1247,6 +1779,27 @@ declare module "vael:exec" {
    * @returns Captured `Output`.
    * @throws {NotFoundOnPathError} if the executable cannot be found.
    * @throws {Error} with `code: ExecErrorCode` on invalid arguments, timeout, or output overflow.
+   * @example
+   * ```ts
+   * import { cmd, execSync } from "vael:exec";
+   *
+   * const out = execSync(cmd("echo").arg("sync"));
+   * console.log(out.text().trim());
+   * ```
+   * @example
+   * ```ts
+   * import { execSync } from "vael:exec";
+   *
+   * const out = execSync(["echo", "argv"]);
+   * console.log(out.validate().text().trim());
+   * ```
+   * @example
+   * ```ts
+   * import { execSync } from "vael:exec";
+   *
+   * const out = execSync("pwd", { cwd: "/tmp" });
+   * console.log(out.text().trim());
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function execSync(command: Command): Output;
@@ -1295,6 +1848,27 @@ declare module "vael:exec" {
    *
    * @param command Configured `Command` builder.
    * @returns Promise resolving to `CommandStatus`.
+   * @example
+   * ```ts
+   * import { cmd, run } from "vael:exec";
+   *
+   * const status = await run(cmd("true"));
+   * console.log(status.success, status.code); // true 0
+   * ```
+   * @example
+   * ```ts
+   * import { run } from "vael:exec";
+   *
+   * const status = await run(["echo", "running"], { stdout: "null" });
+   * console.log(status.success);
+   * ```
+   * @example
+   * ```ts
+   * import { run } from "vael:exec";
+   *
+   * const status = await run("ls", ["-la"], { cwd: "/tmp", stdout: "null" });
+   * console.log(status.code);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function run(command: Command): Promise<CommandStatus>;
@@ -1344,6 +1918,27 @@ declare module "vael:exec" {
    *
    * @param command Configured `Command` builder.
    * @returns `CommandStatus`.
+   * @example
+   * ```ts
+   * import { cmd, runSync } from "vael:exec";
+   *
+   * const status = runSync(cmd("true"));
+   * console.log(status.success); // true
+   * ```
+   * @example
+   * ```ts
+   * import { runSync } from "vael:exec";
+   *
+   * const status = runSync(["echo", "hello"], { stdout: "null" });
+   * console.log(status.code); // 0
+   * ```
+   * @example
+   * ```ts
+   * import { runSync } from "vael:exec";
+   *
+   * const status = runSync("ls", ["/tmp"], { stdout: "null" });
+   * console.log(status.success);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function runSync(command: Command): CommandStatus;
@@ -1393,6 +1988,31 @@ declare module "vael:exec" {
    *
    * @param command Configured `Command` builder.
    * @returns Spawned `ChildProcess` handle.
+   * @example
+   * ```ts
+   * import { cmd, spawn } from "vael:exec";
+   *
+   * await using child = spawn(cmd("cat"));
+   * await child.writeStdin("hello\n");
+   * child.closeStdin();
+   * console.log((await child.waitWithOutput()).text().trim());
+   * ```
+   * @example
+   * ```ts
+   * import { spawn } from "vael:exec";
+   *
+   * await using child = spawn(["echo", "streamed"]);
+   * console.log((await child.output()).text().trim());
+   * ```
+   * @example
+   * ```ts
+   * import { spawn } from "vael:exec";
+   *
+   * await using child = spawn("wc", ["-w"]);
+   * await child.writeStdin("one two three");
+   * child.closeStdin();
+   * console.log((await child.waitWithOutput()).text().trim()); // "3"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function spawn(command: Command): ChildProcess;
@@ -1442,6 +2062,13 @@ declare module "vael:exec" {
    * @param prependPath Optional `PATH`-formatted prefix searched before `PATH`.
    * @returns Promise resolving to the resolved executable path, or `null` if not found.
    * @throws {Error} (`"VAEL_EXEC_INVALID_ARGUMENT"`) if `name` is empty or contains NUL bytes.
+   * @example
+   * ```ts
+   * import { which } from "vael:exec";
+   *
+   * const gitPath = await which("git");
+   * console.log(gitPath);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function which(
@@ -1459,6 +2086,13 @@ declare module "vael:exec" {
    * @param prependPath Optional `PATH`-formatted prefix or options object `{ prependPath? }`.
    * @returns Resolved executable path, or `null` if not found.
    * @throws {Error} (`"VAEL_EXEC_INVALID_ARGUMENT"`) if `name` is empty or contains NUL bytes.
+   * @example
+   * ```ts
+   * import { whichSync } from "vael:exec";
+   *
+   * const shPath = whichSync("sh", { prependPath: "/usr/local/bin" });
+   * console.log(shPath);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function whichSync(
@@ -1476,6 +2110,13 @@ declare module "vael:exec" {
    * @param prependPath Optional `PATH`-formatted prefix or options object `{ prependPath? }`.
    * @returns Promise resolving to an array of matching executable paths.
    * @throws {Error} (`"VAEL_EXEC_INVALID_ARGUMENT"`) if `name` is empty or contains NUL bytes.
+   * @example
+   * ```ts
+   * import { whichAll } from "vael:exec";
+   *
+   * const bins = await whichAll("python3");
+   * console.log(bins);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function whichAll(
@@ -1493,6 +2134,13 @@ declare module "vael:exec" {
    * @param prependPath Optional `PATH`-formatted prefix or options object `{ prependPath? }`.
    * @returns Array of matching executable paths in search order.
    * @throws {Error} (`"VAEL_EXEC_INVALID_ARGUMENT"`) if `name` is empty or contains NUL bytes.
+   * @example
+   * ```ts
+   * import { whichAllSync } from "vael:exec";
+   *
+   * const bins = whichAllSync("sh");
+   * console.log(bins.length);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function whichAllSync(
@@ -1510,6 +2158,24 @@ declare module "vael:exec" {
    * @param options Optional `{ mode, create, nonBlocking, timeout }` settings.
    * @returns Promise resolving to an active `FileLock` guard.
    * @throws {Error} with `code` `"VAEL_EXEC_LOCK_WOULD_BLOCK"`, `"VAEL_EXEC_LOCK_TIMEOUT"`, `"VAEL_EXEC_INVALID_ARGUMENT"`, or `"VAEL_EXEC_IO"`.
+   * @example
+   * ```ts
+   * import { lockFile } from "vael:exec";
+   *
+   * await using lock = await lockFile("./deploy.lock");
+   * console.log(lock.mode, lock.locked); // "exclusive" true
+   * ```
+   * @example
+   * ```ts
+   * import { lockFile } from "vael:exec";
+   *
+   * const lock = await lockFile("./cache.lock", { mode: "shared", timeout: 2_000 });
+   * try {
+   *   console.log(lock.mode);
+   * } finally {
+   *   lock.unlock();
+   * }
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function lockFile(path: string, options?: LockOptions): Promise<FileLock>;
@@ -1535,6 +2201,13 @@ declare module "vael:exec" {
    *   lock.unlock();
    * }
    * ```
+   * @example
+   * ```ts
+   * import { lockFileSync } from "vael:exec";
+   *
+   * using lock = lockFileSync("./reader.lock", { mode: "shared", timeout: 1_000 });
+   * console.log(lock.locked, lock.path);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function lockFileSync(path: string, options?: LockOptions): FileLock;
@@ -1552,6 +2225,17 @@ declare module "vael:exec" {
      * @param options Validated `PathFinderOptions` configuration.
      * @returns `this` for chaining.
      * @throws {TypeError} if `name` or `options` is invalid.
+     * @example
+     * ```ts
+     * import { PathFinder } from "vael:exec";
+     *
+     * const finder = new PathFinder().set("git", {
+     *   name: "git",
+     *   envVariable: "GIT_BIN",
+     *   linux: ["/usr/bin/git"],
+     * });
+     * console.log(finder.has("git")); // true
+     * ```
      * @since 0.0.0-alpha.2
      */
     set(name: string, options: PathFinderOptions): this;
@@ -1561,6 +2245,13 @@ declare module "vael:exec" {
      *
      * @param name Registry key name.
      * @returns Cloned `PathFinderOptions` or `undefined`.
+     * @example
+     * ```ts
+     * import { PathFinder } from "vael:exec";
+     *
+     * const finder = new PathFinder().set("sh", { name: "sh" });
+     * console.log(finder.get("sh")?.name); // "sh"
+     * ```
      * @since 0.0.0-alpha.2
      */
     get(name: string): PathFinderOptions | undefined;
@@ -1569,6 +2260,13 @@ declare module "vael:exec" {
      * Return `true` if exact key `name` is registered.
      *
      * @param name Registry key name.
+     * @example
+     * ```ts
+     * import { PathFinder } from "vael:exec";
+     *
+     * const finder = new PathFinder().set("tar", { name: "tar" });
+     * console.log(finder.has("tar"), finder.has("missing")); // true false
+     * ```
      * @since 0.0.0-alpha.2
      */
     has(name: string): boolean;
@@ -1578,6 +2276,13 @@ declare module "vael:exec" {
      *
      * @param name Registry key name.
      * @returns `true` if an entry was removed.
+     * @example
+     * ```ts
+     * import { PathFinder } from "vael:exec";
+     *
+     * const finder = new PathFinder().set("tar", { name: "tar" });
+     * console.log(finder.delete("tar")); // true
+     * ```
      * @since 0.0.0-alpha.2
      */
     delete(name: string): boolean;
@@ -1585,6 +2290,14 @@ declare module "vael:exec" {
     /**
      * Remove all entries from the registry.
      *
+     * @example
+     * ```ts
+     * import { PathFinder } from "vael:exec";
+     *
+     * const finder = new PathFinder().set("tar", { name: "tar" });
+     * finder.clear();
+     * console.log(finder.has("tar")); // false
+     * ```
      * @since 0.0.0-alpha.2
      */
     clear(): void;
@@ -1595,6 +2308,13 @@ declare module "vael:exec" {
      *
      * @param name Executable key, name, or cached path.
      * @returns Cloned `PathFinderOptions` or `undefined`.
+     * @example
+     * ```ts
+     * import { PathFinder } from "vael:exec";
+     *
+     * const finder = new PathFinder().set("Git", { name: "git" });
+     * console.log(finder.find("git")?.name); // "git"
+     * ```
      * @since 0.0.0-alpha.2
      */
     find(name: string): PathFinderOptions | undefined;
@@ -1605,6 +2325,12 @@ declare module "vael:exec" {
      *
      * @param name Executable key or name.
      * @returns Resolved executable path, or `undefined` if not found.
+     * @example
+     * ```ts
+     * import { pathFinder } from "vael:exec";
+     *
+     * console.log(pathFinder.findExeSync("sh"));
+     * ```
      * @since 0.0.0-alpha.2
      */
     findExeSync(name: string): string | undefined;
@@ -1617,6 +2343,12 @@ declare module "vael:exec" {
      *
      * @param name Executable key or name.
      * @returns Promise resolving to the executable path, or `undefined`.
+     * @example
+     * ```ts
+     * import { pathFinder } from "vael:exec";
+     *
+     * console.log(await pathFinder.findExe("git"));
+     * ```
      * @since 0.0.0-alpha.2
      */
     findExe(name: string): Promise<string | undefined>;
@@ -1651,6 +2383,14 @@ declare module "vael:exec" {
    * Unregister all global command execution log handlers and mark existing
    * subscriptions inactive.
    *
+   * @example
+   * ```ts
+   * import { addLogger, clearLoggers } from "vael:exec";
+   *
+   * const sub = addLogger((file) => console.log(file));
+   * clearLoggers();
+   * console.log(sub.active); // false
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function clearLoggers(): void;

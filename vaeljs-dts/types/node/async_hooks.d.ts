@@ -57,6 +57,13 @@ declare module "node:async_hooks" {
      * Construct a new `AsyncLocalStorage` instance.
      *
      * @param options Optional `defaultValue` and `name`.
+     * @example
+     * ```ts
+     * import { AsyncLocalStorage } from "node:async_hooks";
+     *
+     * const als = new AsyncLocalStorage<{ userId: string }>({ name: "auth" });
+     * console.log(als.name);
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(options?: AsyncLocalStorageOptions<T>);
@@ -64,6 +71,15 @@ declare module "node:async_hooks" {
     /**
      * Disable this `AsyncLocalStorage` instance and clear its current store binding.
      *
+     * @example
+     * ```ts
+     * import { AsyncLocalStorage } from "node:async_hooks";
+     *
+     * const als = new AsyncLocalStorage<string>();
+     * als.enterWith("active");
+     * als.disable();
+     * console.log(als.getStore()); // undefined
+     * ```
      * @since 0.0.0-alpha.2
      */
     disable(): void;
@@ -72,6 +88,14 @@ declare module "node:async_hooks" {
      * Return the current store value, or `undefined` (or `defaultValue`) outside `run()` / `enterWith()`.
      *
      * @returns Current bound store value, or `undefined`.
+     * @example
+     * ```ts
+     * import { AsyncLocalStorage } from "node:async_hooks";
+     *
+     * const als = new AsyncLocalStorage<number>({ defaultValue: 0 });
+     * console.log(als.getStore()); // 0
+     * als.run(42, () => console.log(als.getStore())); // 42
+     * ```
      * @since 0.0.0-alpha.2
      */
     getStore(): T | undefined;
@@ -84,6 +108,25 @@ declare module "node:async_hooks" {
      * @param callback Function to invoke inside the store context.
      * @param args Additional arguments forwarded to `callback`.
      * @returns Return value of `callback`.
+     * @example
+     * ```ts
+     * import { AsyncLocalStorage } from "node:async_hooks";
+     *
+     * const als = new AsyncLocalStorage<{ traceId: string }>();
+     * const out = await als.run({ traceId: "t-100" }, async () => {
+     *   await Promise.resolve();
+     *   return als.getStore()?.traceId;
+     * });
+     * console.log(out);
+     * ```
+     * @example
+     * ```ts
+     * import { AsyncLocalStorage } from "node:async_hooks";
+     *
+     * const als = new AsyncLocalStorage<string>();
+     * const total = als.run("ctx", (a: number, b: number) => a + b, 2, 3);
+     * console.log(total); // 5
+     * ```
      * @since 0.0.0-alpha.2
      */
     run<R, TArgs extends any[] = any[]>(
@@ -98,6 +141,16 @@ declare module "node:async_hooks" {
      * @param callback Function to invoke without this store bound.
      * @param args Additional arguments forwarded to `callback`.
      * @returns Return value of `callback`.
+     * @example
+     * ```ts
+     * import { AsyncLocalStorage } from "node:async_hooks";
+     *
+     * const als = new AsyncLocalStorage<string>();
+     * als.run("inside", () => {
+     *   const outside = als.exit(() => als.getStore());
+     *   console.log(outside); // undefined
+     * });
+     * ```
      * @since 0.0.0-alpha.2
      */
     exit<R, TArgs extends any[] = any[]>(callback: (...args: TArgs) => R, ...args: TArgs): R;
@@ -106,6 +159,14 @@ declare module "node:async_hooks" {
      * Bind `store` into the remainder of the current synchronous execution turn.
      *
      * @param store Context store value.
+     * @example
+     * ```ts
+     * import { AsyncLocalStorage } from "node:async_hooks";
+     *
+     * const als = new AsyncLocalStorage<{ role: string }>();
+     * als.enterWith({ role: "admin" });
+     * console.log(als.getStore()?.role);
+     * ```
      * @since 0.0.0-alpha.2
      */
     enterWith(store: T): void;
@@ -115,6 +176,14 @@ declare module "node:async_hooks" {
      *
      * @param fn Function to wrap.
      * @returns Wrapped function preserving the captured context.
+     * @example
+     * ```ts
+     * import { AsyncLocalStorage } from "node:async_hooks";
+     *
+     * const als = new AsyncLocalStorage<string>();
+     * const bound = als.run("req-9", () => AsyncLocalStorage.bind(() => als.getStore()));
+     * console.log(bound()); // "req-9"
+     * ```
      * @since 0.0.0-alpha.2
      */
     static bind<Func extends (...args: any[]) => any>(fn: Func): Func;
@@ -124,6 +193,14 @@ declare module "node:async_hooks" {
      * callbacks inside that captured snapshot.
      *
      * @returns Snapshot runner `(fn, ...args) => result`.
+     * @example
+     * ```ts
+     * import { AsyncLocalStorage } from "node:async_hooks";
+     *
+     * const als = new AsyncLocalStorage<number>();
+     * const runInSnapshot = als.run(7, () => AsyncLocalStorage.snapshot());
+     * console.log(runInSnapshot(() => als.getStore())); // 7
+     * ```
      * @since 0.0.0-alpha.2
      */
     static snapshot(): <R, TArgs extends any[]>(
@@ -144,6 +221,23 @@ declare module "node:async_hooks" {
      *
      * @param type Resource category label (for example `"HTTPRequest"`).
      * @param triggerAsyncId Optional triggering async ID or `AsyncResourceOptions`.
+     * @example
+     * ```ts
+     * import { AsyncResource } from "node:async_hooks";
+     *
+     * const res = new AsyncResource("JobQueue");
+     * console.log(res.asyncId());
+     * ```
+     * @example
+     * ```ts
+     * import { AsyncResource, executionAsyncId } from "node:async_hooks";
+     *
+     * const res = new AsyncResource("DBQuery", {
+     *   triggerAsyncId: executionAsyncId(),
+     *   requireManualDestroy: true,
+     * });
+     * res.emitDestroy();
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(type: string, triggerAsyncId?: number | AsyncResourceOptions);
@@ -155,6 +249,14 @@ declare module "node:async_hooks" {
      * @param type Optional resource type name.
      * @param thisArg Optional `this` binding for `fn`.
      * @returns Context-bound function wrapper.
+     * @example
+     * ```ts
+     * import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
+     *
+     * const als = new AsyncLocalStorage<string>();
+     * const wrapped = als.run("job-1", () => AsyncResource.bind(() => als.getStore(), "Timer"));
+     * console.log(wrapped()); // "job-1"
+     * ```
      * @since 0.0.0-alpha.2
      */
     static bind<Func extends (...args: any[]) => any, ThisArg = unknown>(
@@ -168,6 +270,15 @@ declare module "node:async_hooks" {
      *
      * @param fn Function to bind.
      * @returns Context-bound function wrapper.
+     * @example
+     * ```ts
+     * import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
+     *
+     * const als = new AsyncLocalStorage<string>();
+     * const resource = als.run("req-42", () => new AsyncResource("CustomTask"));
+     * const fn = resource.bind(() => als.getStore());
+     * console.log(fn()); // "req-42"
+     * ```
      * @since 0.0.0-alpha.2
      */
     bind<Func extends (...args: any[]) => any>(fn: Func): Func;
@@ -179,6 +290,15 @@ declare module "node:async_hooks" {
      * @param thisArg Optional `this` binding for `fn`.
      * @param args Positional arguments forwarded to `fn`.
      * @returns Return value of `fn`.
+     * @example
+     * ```ts
+     * import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
+     *
+     * const als = new AsyncLocalStorage<string>();
+     * const resource = als.run("ctx-a", () => new AsyncResource("Worker"));
+     * const val = resource.runInAsyncScope((x: number) => `${als.getStore()}:${x}`, undefined, 5);
+     * console.log(val); // "ctx-a:5"
+     * ```
      * @since 0.0.0-alpha.2
      */
     runInAsyncScope<This, Result, TArgs extends any[] = any[]>(
@@ -191,6 +311,13 @@ declare module "node:async_hooks" {
      * Explicitly signal that this async resource has been destroyed.
      *
      * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { AsyncResource } from "node:async_hooks";
+     *
+     * const resource = new AsyncResource("PoolItem", { requireManualDestroy: true });
+     * resource.emitDestroy();
+     * ```
      * @since 0.0.0-alpha.2
      */
     emitDestroy(): this;
@@ -199,6 +326,13 @@ declare module "node:async_hooks" {
      * Return the unique async ID assigned to this `AsyncResource`.
      *
      * @returns Numeric async ID.
+     * @example
+     * ```ts
+     * import { AsyncResource } from "node:async_hooks";
+     *
+     * const resource = new AsyncResource("Task");
+     * console.log(resource.asyncId() > 0);
+     * ```
      * @since 0.0.0-alpha.2
      */
     asyncId(): number;
@@ -207,6 +341,13 @@ declare module "node:async_hooks" {
      * Return the async ID of the context that triggered creation of this resource.
      *
      * @returns Triggering async ID.
+     * @example
+     * ```ts
+     * import { AsyncResource } from "node:async_hooks";
+     *
+     * const resource = new AsyncResource("Task");
+     * console.log(resource.triggerAsyncId());
+     * ```
      * @since 0.0.0-alpha.2
      */
     triggerAsyncId(): number;
@@ -216,6 +357,12 @@ declare module "node:async_hooks" {
    * Return the unique numeric ID of the current async execution context.
    *
    * @returns Current execution async ID (`0` when outside an async scope).
+   * @example
+   * ```ts
+   * import { executionAsyncId } from "node:async_hooks";
+   *
+   * console.log(executionAsyncId());
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function executionAsyncId(): number;
@@ -224,6 +371,14 @@ declare module "node:async_hooks" {
    * Return the async ID of the context that scheduled the current execution.
    *
    * @returns Triggering async ID.
+   * @example
+   * ```ts
+   * import { triggerAsyncId } from "node:async_hooks";
+   *
+   * Promise.resolve().then(() => {
+   *   console.log("trigger:", triggerAsyncId());
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function triggerAsyncId(): number;

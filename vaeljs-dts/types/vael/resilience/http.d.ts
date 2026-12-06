@@ -50,6 +50,13 @@ declare module "vael:resilience/http" {
    *
    * @param status HTTP status code to classify.
    * @returns `true` if `status` is `408`, `429`, or `500..=599`.
+   * @example
+   * ```ts
+   * import { retryStatus } from "vael:resilience/http";
+   *
+   * console.log(retryStatus(429)); // true
+   * console.log(retryStatus(404)); // false
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function retryStatus(status: number): boolean;
@@ -66,6 +73,14 @@ declare module "vael:resilience/http" {
    * @returns Delay in milliseconds (`0..=maxMs`), or `null` if absent, invalid, or expired.
    * @throws {TypeError} when `headerValue` is not a string, `null`, or `undefined`, or `options` is invalid.
    * @throws {RangeError} when `nowMs` is non-finite or `maxMs` is negative or `NaN`.
+   * @example
+   * ```ts
+   * import { retryAfter } from "vael:resilience/http";
+   *
+   * console.log(retryAfter("30")); // 30000
+   * console.log(retryAfter("120", { maxMs: 60_000 })); // 60000
+   * console.log(retryAfter(null)); // null
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function retryAfter(
@@ -84,6 +99,14 @@ declare module "vael:resilience/http" {
    * @param bodyRewindable Whether the request body can be replayed on retry (defaults to `false`).
    * @returns `true` if the method is safe to retry.
    * @throws {TypeError} when `method` is not a string.
+   * @example
+   * ```ts
+   * import { mayRetryMethod } from "vael:resilience/http";
+   *
+   * console.log(mayRetryMethod("GET")); // true
+   * console.log(mayRetryMethod("POST")); // false
+   * console.log(mayRetryMethod("PUT", true)); // true
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function mayRetryMethod(method: string, bodyRewindable?: boolean): boolean;

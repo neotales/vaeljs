@@ -6,21 +6,42 @@
 //! `timeout`) and `vael:resilience` delayed policies on native targets.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use rquickjs::{Ctx, Exception, Function, Persistent, Result};
 
 /// Maximum number of concurrently active host timers per QuickJS runtime.
-#[cfg_attr(not(feature = "vael-concurrency"), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        feature = "vael-concurrency",
+        feature = "vael-test",
+        feature = "node-compat"
+    )),
+    allow(dead_code)
+)]
 pub(crate) const MAX_ACTIVE_TIMERS: usize = 4096;
 
 /// Maximum timer ID representable exactly as an IEEE-754 JS safe integer.
-#[cfg_attr(not(feature = "vael-concurrency"), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        feature = "vael-concurrency",
+        feature = "vael-test",
+        feature = "node-compat"
+    )),
+    allow(dead_code)
+)]
 const MAX_TIMER_ID: u64 = (1u64 << 53) - 1;
 
 /// Maximum supported timer delay in milliseconds (2^31 - 1, matching Node/Deno/Web).
-#[cfg_attr(not(feature = "vael-concurrency"), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        feature = "vael-concurrency",
+        feature = "vael-test",
+        feature = "node-compat"
+    )),
+    allow(dead_code)
+)]
 const MAX_DELAY_MS: u64 = 2_147_483_647;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
@@ -33,9 +54,17 @@ struct TimerDeadline {
 struct TimerEntry {
     callback: Persistent<Function<'static>>,
     unref: bool,
+    repeat_ms: Option<u64>,
 }
 
-/// Bounded min-heap timer table storing rooted QuickJS callbacks.
+#[derive(Debug)]
+struct ImmediateEntry {
+    id: u64,
+    callback: Persistent<Function<'static>>,
+    unref: bool,
+}
+
+/// Bounded min-heap timer and FIFO immediate table storing rooted QuickJS callbacks.
 ///
 /// Every `Persistent<Function<'static>>` stored here **must** be cleared via
 /// [`TimerQueue::clear`] while its QuickJS `Context` is still alive (before
@@ -44,6 +73,7 @@ struct TimerEntry {
 pub(crate) struct TimerQueue {
     callbacks: HashMap<u64, TimerEntry>,
     heap: BinaryHeap<Reverse<TimerDeadline>>,
+    immediates: VecDeque<ImmediateEntry>,
     next_id: u64,
     refed_count: usize,
 }
@@ -60,18 +90,54 @@ impl TimerQueue {
         Self {
             callbacks: HashMap::new(),
             heap: BinaryHeap::new(),
+            immediates: VecDeque::new(),
             next_id: 1,
             refed_count: 0,
         }
     }
 
+    fn parse_timer_id(id: f64) -> Option<u64> {
+        if !id.is_finite() || id < 1.0 || id > MAX_TIMER_ID as f64 || id.fract() != 0.0 {
+            return None;
+        }
+        Some(id as u64)
+    }
+
     /// Schedules `callback` to fire after `delay_ms` milliseconds, returning its
     /// monotonic timer ID as a JS safe integer.
-    #[cfg_attr(not(feature = "vael-concurrency"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            feature = "vael-concurrency",
+            feature = "vael-test",
+            feature = "node-compat"
+        )),
+        allow(dead_code)
+    )]
     pub(crate) fn schedule<'js>(
         &mut self,
         ctx: &Ctx<'js>,
         delay_ms: f64,
+        callback: Function<'js>,
+        unref: bool,
+    ) -> Result<f64> {
+        self.schedule_with_repeat(ctx, delay_ms, None, callback, unref)
+    }
+
+    /// Schedules `callback` to fire after `delay_ms` milliseconds, optionally
+    /// repeating every `repeat_ms` milliseconds (`[1, MAX_DELAY_MS]`).
+    #[cfg_attr(
+        not(any(
+            feature = "vael-concurrency",
+            feature = "vael-test",
+            feature = "node-compat"
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn schedule_with_repeat<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        delay_ms: f64,
+        repeat_ms: Option<u64>,
         callback: Function<'js>,
         unref: bool,
     ) -> Result<f64> {
@@ -81,7 +147,8 @@ impl TimerQueue {
                 "timer delay must be a finite number between 0 and 2147483647 ms",
             ));
         }
-        if self.callbacks.len() >= MAX_ACTIVE_TIMERS {
+        let repeat_ms = repeat_ms.map(|ms| ms.clamp(1, MAX_DELAY_MS));
+        if self.callbacks.len() + self.immediates.len() >= MAX_ACTIVE_TIMERS {
             return Err(Exception::throw_range(
                 ctx,
                 "too many active timers (limit 4096)",
@@ -108,6 +175,7 @@ impl TimerQueue {
             TimerEntry {
                 callback: Persistent::save(ctx, callback),
                 unref,
+                repeat_ms,
             },
         );
         if !unref {
@@ -130,34 +198,127 @@ impl TimerQueue {
         Ok(id as f64)
     }
 
-    /// Cancels an active timer by ID, immediately dropping its `Persistent`
-    /// callback root. Idempotent for unknown or already-fired IDs.
-    #[cfg_attr(not(feature = "vael-concurrency"), allow(dead_code))]
-    pub(crate) fn cancel(&mut self, id: f64) -> bool {
-        if !id.is_finite() || id < 1.0 || id > MAX_TIMER_ID as f64 || id.fract() != 0.0 {
-            return false;
+    /// Schedules a `setImmediate`-style macrotask callback in FIFO order.
+    #[allow(dead_code)]
+    pub(crate) fn schedule_immediate<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        callback: Function<'js>,
+        unref: bool,
+    ) -> Result<f64> {
+        if self.callbacks.len() + self.immediates.len() >= MAX_ACTIVE_TIMERS {
+            return Err(Exception::throw_range(
+                ctx,
+                "too many active timers (limit 4096)",
+            ));
         }
-        if let Some(entry) = self.callbacks.remove(&(id as u64)) {
+        if self.next_id > MAX_TIMER_ID {
+            return Err(Exception::throw_range(ctx, "timer ID space exhausted"));
+        }
+
+        let id = self.next_id;
+        self.next_id += 1;
+
+        self.immediates.push_back(ImmediateEntry {
+            id,
+            callback: Persistent::save(ctx, callback),
+            unref,
+        });
+        if !unref {
+            self.refed_count += 1;
+        }
+
+        Ok(id as f64)
+    }
+
+    /// Cancels an active timer or immediate by ID, immediately dropping its
+    /// `Persistent` callback root. Idempotent for unknown or already-fired IDs.
+    #[cfg_attr(
+        not(any(
+            feature = "vael-concurrency",
+            feature = "vael-test",
+            feature = "node-compat"
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn cancel(&mut self, id: f64) -> bool {
+        let Some(id) = Self::parse_timer_id(id) else {
+            return false;
+        };
+        if let Some(entry) = self.callbacks.remove(&id) {
             if !entry.unref {
                 self.refed_count = self.refed_count.saturating_sub(1);
             }
-            true
-        } else {
-            false
+            return true;
         }
+        if let Some(pos) = self.immediates.iter().position(|entry| entry.id == id)
+            && let Some(entry) = self.immediates.remove(pos)
+        {
+            if !entry.unref {
+                self.refed_count = self.refed_count.saturating_sub(1);
+            }
+            return true;
+        }
+        false
     }
 
-    /// Returns `true` if at least one active refed (non-unrefed) timer has not
-    /// yet fired or been cancelled.
+    /// Updates whether the active timer or immediate identified by `id` is
+    /// unrefed (`unref == true`) or refed (`unref == false`), adjusting
+    /// `refed_count` dynamically. Returns `false` if `id` is not active.
+    #[allow(dead_code)]
+    pub(crate) fn set_unref(&mut self, id: f64, unref: bool) -> bool {
+        let Some(id) = Self::parse_timer_id(id) else {
+            return false;
+        };
+        if let Some(entry) = self.callbacks.get_mut(&id) {
+            if entry.unref != unref {
+                entry.unref = unref;
+                if unref {
+                    self.refed_count = self.refed_count.saturating_sub(1);
+                } else {
+                    self.refed_count += 1;
+                }
+            }
+            return true;
+        }
+        if let Some(entry) = self.immediates.iter_mut().find(|entry| entry.id == id) {
+            if entry.unref != unref {
+                entry.unref = unref;
+                if unref {
+                    self.refed_count = self.refed_count.saturating_sub(1);
+                } else {
+                    self.refed_count += 1;
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Returns `true` if at least one active refed (non-unrefed) timer or
+    /// immediate has not yet fired or been cancelled.
     pub(crate) fn has_active_refed(&self) -> bool {
         self.refed_count > 0
     }
 
-    /// Returns `true` if at least one active timer has not yet fired or been
-    /// cancelled.
-    #[cfg(test)]
+    /// Returns `true` if at least one active timer or immediate has not yet
+    /// fired or been cancelled.
     pub(crate) fn has_active(&self) -> bool {
-        !self.callbacks.is_empty()
+        !self.callbacks.is_empty() || !self.immediates.is_empty()
+    }
+
+    /// Returns `true` if at least one immediate callback is queued.
+    pub(crate) fn has_immediates(&self) -> bool {
+        !self.immediates.is_empty()
+    }
+
+    /// Pops the next queued immediate callback in FIFO order.
+    pub(crate) fn pop_next_immediate(&mut self) -> Option<Persistent<Function<'static>>> {
+        let entry = self.immediates.pop_front()?;
+        if !entry.unref {
+            self.refed_count = self.refed_count.saturating_sub(1);
+        }
+        Some(entry.callback)
     }
 
     /// Pops any cancelled/stale tombstones from the top of the heap and returns
@@ -175,6 +336,10 @@ impl TimerQueue {
 
     /// Pops stale tombstones and returns the single earliest active timer due
     /// at or before `now` in deterministic `(deadline, id)` FIFO order.
+    ///
+    /// Repeating timers (`repeat_ms: Some(...)`) remain registered and are
+    /// re-queued for `now + repeat_ms` so their callback may cancel them via
+    /// [`TimerQueue::cancel`].
     pub(crate) fn pop_next_due(&mut self, now: Instant) -> Option<Persistent<Function<'static>>> {
         while let Some(top) = self.heap.peek().copied() {
             if !self.callbacks.contains_key(&top.0.id) {
@@ -185,6 +350,17 @@ impl TimerQueue {
                 return None;
             }
             self.heap.pop();
+            if let Some(repeat_ms) = self.callbacks.get(&top.0.id).and_then(|e| e.repeat_ms) {
+                let callback = self.callbacks.get(&top.0.id).map(|e| e.callback.clone())?;
+                let next_deadline = now
+                    .checked_add(Duration::from_millis(repeat_ms))
+                    .unwrap_or(now);
+                self.heap.push(Reverse(TimerDeadline {
+                    deadline: next_deadline,
+                    id: top.0.id,
+                }));
+                return Some(callback);
+            }
             if let Some(entry) = self.callbacks.remove(&top.0.id) {
                 if !entry.unref {
                     self.refed_count = self.refed_count.saturating_sub(1);
@@ -195,12 +371,13 @@ impl TimerQueue {
         None
     }
 
-    /// Drops all rooted callbacks and clears the deadline heap.
+    /// Drops all rooted callbacks and clears the deadline heap and immediate queue.
     ///
     /// Must be called while the QuickJS `Context` is still alive.
     pub(crate) fn clear(&mut self) {
         self.callbacks.clear();
         self.heap.clear();
+        self.immediates.clear();
         self.refed_count = 0;
     }
 }
@@ -336,6 +513,71 @@ mod tests {
             // Cancelling one frees a slot immediately.
             assert!(queue.cancel(ids[0]));
             assert!(queue.schedule(&ctx, 1_000.0, cb, false).is_ok());
+            queue.clear();
+        });
+    }
+
+    #[test]
+    fn repeating_timer_reschedules_until_cancelled_and_unref_tracks_count() {
+        let rt = Runtime::new().expect("runtime");
+        let ctx = Context::full(&rt).expect("context");
+        ctx.with(|ctx| {
+            let mut queue = TimerQueue::new();
+            let cb: Function<'_> = ctx.eval("() => 7").expect("fn");
+            let id = queue
+                .schedule_with_repeat(&ctx, 1.0, Some(10), cb, false)
+                .expect("schedule repeat");
+            assert!(queue.has_active_refed());
+            assert!(queue.set_unref(id, true));
+            assert!(queue.has_active());
+            assert!(!queue.has_active_refed());
+            assert!(queue.set_unref(id, false));
+            assert!(queue.has_active_refed());
+
+            let far = Instant::now() + Duration::from_secs(1);
+            let fired1 = queue.pop_next_due(far).expect("first fire");
+            assert_eq!(fired1.restore(&ctx).unwrap().call::<_, i32>(()).unwrap(), 7);
+            assert!(queue.has_active_refed());
+            assert!(queue.next_deadline().is_some());
+
+            assert!(queue.cancel(id));
+            assert!(!queue.has_active());
+            assert!(!queue.has_active_refed());
+            assert!(!queue.set_unref(id, true));
+            queue.clear();
+        });
+    }
+
+    #[test]
+    fn immediates_pop_fifo_and_support_cancel_and_unref() {
+        let rt = Runtime::new().expect("runtime");
+        let ctx = Context::full(&rt).expect("context");
+        ctx.with(|ctx| {
+            let mut queue = TimerQueue::new();
+            let f1: Function<'_> = ctx.eval("() => 1").expect("fn1");
+            let f2: Function<'_> = ctx.eval("() => 2").expect("fn2");
+            let f3: Function<'_> = ctx.eval("() => 3").expect("fn3");
+
+            let id1 = queue.schedule_immediate(&ctx, f1, false).expect("imm1");
+            let id2 = queue.schedule_immediate(&ctx, f2, false).expect("imm2");
+            let id3 = queue.schedule_immediate(&ctx, f3, true).expect("imm3");
+
+            assert!(queue.has_immediates());
+            assert!(queue.has_active_refed());
+            assert!(queue.set_unref(id1, true));
+            assert!(queue.has_active_refed());
+            assert!(queue.cancel(id2));
+            assert!(!queue.has_active_refed());
+            assert!(queue.set_unref(id3, false));
+            assert!(queue.has_active_refed());
+
+            let p1 = queue.pop_next_immediate().expect("pop 1");
+            assert_eq!(p1.restore(&ctx).unwrap().call::<_, i32>(()).unwrap(), 1);
+            let p3 = queue.pop_next_immediate().expect("pop 3");
+            assert_eq!(p3.restore(&ctx).unwrap().call::<_, i32>(()).unwrap(), 3);
+            assert!(queue.pop_next_immediate().is_none());
+            assert!(!queue.has_immediates());
+            assert!(!queue.has_active_refed());
             queue.clear();
         });
     }

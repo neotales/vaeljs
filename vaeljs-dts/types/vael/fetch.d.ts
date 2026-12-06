@@ -1,9 +1,8 @@
 /**
  * SSRF-hardened HTTP/HTTPS client and streaming atomic file downloader.
  *
- * Available in the `vjs` (`vaeljs`) runtime (`fetch`, `fetchSync`, `download`,
- * `downloadSync`); `vjs-lite` (`vaeljs-lite`) exposes synchronous `fetchSync`
- * and `downloadSync` only. Never installed on `globalThis` — import explicitly
+ * Available in both the `vjs` (`vaeljs`) and `vjs-lite` (`vaeljs-lite`)
+ * runtimes. Never installed on `globalThis` — import explicitly
  * from `"vael:fetch"`.
  *
  * Enforces `http:`/`https:`-only URLs without embedded credentials, blocks
@@ -108,6 +107,13 @@ declare module "vael:fetch" {
      *
      * @param code Machine-readable `FetchErrorCode`.
      * @param message Human-readable redacted error message.
+     * @example
+     * ```ts
+     * import { FetchError } from "vael:fetch";
+     *
+     * const err = new FetchError("VAEL_FETCH_TIMEOUT", "request timed out");
+     * console.log(err.name, err.code); // "FetchError" "VAEL_FETCH_TIMEOUT"
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(code: FetchErrorCode, message: string);
@@ -271,6 +277,13 @@ declare module "vael:fetch" {
      *
      * @param name HTTP header field name.
      * @returns Header value, or `undefined` if absent.
+     * @example
+     * ```ts
+     * import { fetch } from "vael:fetch";
+     *
+     * const res = await fetch("https://example.com");
+     * console.log(res.header("Content-Type"));
+     * ```
      * @since 0.0.0-alpha.2
      */
     header(name: string): string | undefined;
@@ -281,6 +294,13 @@ declare module "vael:fetch" {
      *
      * @param name HTTP header field name.
      * @returns Array of matching header values.
+     * @example
+     * ```ts
+     * import { fetch } from "vael:fetch";
+     *
+     * const res = await fetch("https://example.com");
+     * console.log(res.headerValues("set-cookie"));
+     * ```
      * @since 0.0.0-alpha.2
      */
     headerValues(name: string): string[];
@@ -289,6 +309,13 @@ declare module "vael:fetch" {
      * Return a defensive copy of the buffered response body bytes.
      *
      * @returns Freshly copied `Uint8Array` of the response body.
+     * @example
+     * ```ts
+     * import { fetchSync } from "vael:fetch";
+     *
+     * const res = fetchSync("https://example.com/logo.png");
+     * console.log(res.bytes().byteLength);
+     * ```
      * @since 0.0.0-alpha.2
      */
     bytes(): Uint8Array;
@@ -298,6 +325,13 @@ declare module "vael:fetch" {
      *
      * @returns Decoded UTF-8 response body string.
      * @throws {FetchError} with code `"VAEL_FETCH_INVALID_UTF8"` if `body` is not valid UTF-8.
+     * @example
+     * ```ts
+     * import { fetch } from "vael:fetch";
+     *
+     * const res = await fetch("https://example.com");
+     * console.log(res.text());
+     * ```
      * @since 0.0.0-alpha.2
      */
     text(): string;
@@ -307,6 +341,14 @@ declare module "vael:fetch" {
      *
      * @returns Parsed JSON value.
      * @throws {FetchError} with code `"VAEL_FETCH_INVALID_JSON"` if `body` is not valid JSON.
+     * @example
+     * ```ts
+     * import { fetch } from "vael:fetch";
+     *
+     * const res = await fetch("https://example.com/status.json");
+     * const data = res.json<{ ok: boolean }>();
+     * console.log(data.ok);
+     * ```
      * @since 0.0.0-alpha.2
      */
     json<T = unknown>(): T;
@@ -498,8 +540,20 @@ declare module "vael:fetch" {
    * ```ts
    * import { fetch } from "vael:fetch";
    *
+   * const res = await fetch("https://example.com/search", {
+   *   query: { q: "vael", page: "1" },
+   *   headers: { accept: "application/json" },
+   *   timeoutMs: 10_000,
+   * });
+   * console.log(res.status, res.json());
+   * ```
+   * @example
+   * ```ts
+   * import { fetch } from "vael:fetch";
+   *
    * const res = await fetch("https://example.com/api", {
    *   method: "POST",
+   *   bearerToken: "tok_live_example",
    *   json: { ping: true },
    * });
    * console.log(res.status, res.text());
@@ -525,6 +579,17 @@ declare module "vael:fetch" {
    *
    * const res = fetchSync("https://example.com/health");
    * console.log(res.ok, res.status);
+   * ```
+   * @example
+   * ```ts
+   * import { fetchSync } from "vael:fetch";
+   *
+   * const res = fetchSync("https://example.com/events", {
+   *   method: "POST",
+   *   bearerToken: "tok_live_example",
+   *   json: { event: "deploy" },
+   * });
+   * console.log(res.status, res.text());
    * ```
    * @since 0.0.0-alpha.2
    */
@@ -554,6 +619,18 @@ declare module "vael:fetch" {
    *   overwrite: true,
    * });
    * console.log(res.bytesWritten, res.sha256);
+   * ```
+   * @example
+   * ```ts
+   * import { download } from "vael:fetch";
+   *
+   * const res = await download("https://example.com/bundle.tar.gz", "./bundle.tar.gz", {
+   *   maxBytes: 64 * 1024 * 1024,
+   *   onProgress: ({ bytesWritten, totalBytes }) => {
+   *     console.log(bytesWritten, totalBytes);
+   *   },
+   * });
+   * console.log(res.path, res.etag);
    * ```
    * @since 0.0.0-alpha.2
    */
@@ -586,6 +663,16 @@ declare module "vael:fetch" {
    *   overwrite: true,
    * });
    * console.log(res.bytesWritten, res.sha256);
+   * ```
+   * @example
+   * ```ts
+   * import { downloadSync } from "vael:fetch";
+   *
+   * const res = downloadSync("https://example.com/checksums.txt", "./checksums.txt", {
+   *   expectedSha256: "0".repeat(64),
+   *   timeoutMs: 15_000,
+   * });
+   * console.log(res.status, res.sha256);
    * ```
    * @since 0.0.0-alpha.2
    */

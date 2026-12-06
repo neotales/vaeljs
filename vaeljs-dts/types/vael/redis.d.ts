@@ -55,6 +55,13 @@ declare module "vael:redis" {
      *
      * @param code Machine-readable `RedisErrorCode`.
      * @param message Human-readable redacted error description.
+     * @example
+     * ```ts
+     * import { RedisError } from "vael:redis";
+     *
+     * const err = new RedisError("VAEL_REDIS_TIMEOUT", "Command timed out");
+     * console.log(err.name, err.code, err.message);
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(code: RedisErrorCode, message: string);
@@ -129,11 +136,48 @@ declare module "vael:redis" {
    * @since 0.0.0-alpha.2
    */
   export interface RedisSubscription {
-    /** Unsubscribe from specific channels, or close the subscription if no channels are provided. @since 0.0.0-alpha.2 */
+    /**
+     * Unsubscribe from specific channels, or close the subscription if no channels are provided.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * const sub = await client.subscribe(["events:a", "events:b"], (msg) => console.log(msg));
+     * await sub.unsubscribe("events:a");
+     * await sub.unsubscribe();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     unsubscribe(...channels: string[]): Promise<void>;
-    /** Close the Pub/Sub subscription and release its dedicated connection. @since 0.0.0-alpha.2 */
+    /**
+     * Close the Pub/Sub subscription and release its dedicated connection.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * const sub = await client.subscribe("jobs", (msg) => console.log(msg));
+     * await sub.close();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     close(): Promise<void>;
-    /** Close the subscription asynchronously when disposed via `await using`. @since 0.0.0-alpha.2 */
+    /**
+     * Close the subscription asynchronously when disposed via `await using`.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * await using sub = await client.subscribe("jobs", (msg) => console.log(msg));
+     * console.log(typeof sub.close);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     [Symbol.asyncDispose](): Promise<void>;
   }
 
@@ -143,56 +187,311 @@ declare module "vael:redis" {
    * @since 0.0.0-alpha.2
    */
   export interface RedisClient {
-    /** Execute an arbitrary Redis command with raw arguments. @since 0.0.0-alpha.2 */
+    /**
+     * Execute an arbitrary Redis command with raw arguments.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * const added = await client.command<number>("SADD", "tags", "ts", "rust");
+     * console.log(added);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     command<T = RedisValue>(cmd: string, ...args: Array<string | number | Uint8Array>): Promise<T>;
-    /** Send `PING` with an optional message and return the server reply. @since 0.0.0-alpha.2 */
+    /**
+     * Send `PING` with an optional message and return the server reply.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * console.log(await client.ping()); // "PONG"
+     * console.log(await client.ping("hello")); // "hello"
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     ping(message?: string): Promise<string>;
-    /** Get string/binary value for `key`, or `null` if absent. @since 0.0.0-alpha.2 */
+    /**
+     * Get string/binary value for `key`, or `null` if absent.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * const value = await client.get("session:42");
+     * console.log(value ?? "missing");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     get(key: string): Promise<string | Uint8Array | null>;
-    /** Set `key` to `value` with optional expiration/condition flags. @since 0.0.0-alpha.2 */
+    /**
+     * Set `key` to `value` with optional expiration/condition flags.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * await client.set("lock:job", "worker-1", { ex: 30, nx: true });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     set(
       key: string,
       value: string | number | Uint8Array,
       options?: RedisSetOptions,
     ): Promise<string | Uint8Array | null>;
-    /** Delete one or more keys and return the number of keys removed. @since 0.0.0-alpha.2 */
+    /**
+     * Delete one or more keys and return the number of keys removed.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * const removed = await client.del("cache:a", "cache:b");
+     * console.log(removed);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     del(...keys: string[]): Promise<number>;
-    /** Count how many of the specified keys exist. @since 0.0.0-alpha.2 */
+    /**
+     * Count how many of the specified keys exist.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * const present = await client.exists("cache:a", "cache:b");
+     * console.log(present);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     exists(...keys: string[]): Promise<number>;
-    /** Set a timeout on `key` in seconds (`1` if timeout was set, `0` otherwise). @since 0.0.0-alpha.2 */
+    /**
+     * Set a timeout on `key` in seconds (`1` if timeout was set, `0` otherwise).
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * await client.set("temp", "1");
+     * const ok = await client.expire("temp", 120);
+     * console.log(ok);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     expire(key: string, seconds: number): Promise<number | bigint>;
-    /** Atomically increment integer key by `1`. @since 0.0.0-alpha.2 */
+    /**
+     * Atomically increment integer key by `1`.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * const visits = await client.incr("page:visits");
+     * console.log(visits);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     incr(key: string): Promise<number | bigint>;
-    /** Get field value from hash `key`, or `null` if missing. @since 0.0.0-alpha.2 */
+    /**
+     * Get field value from hash `key`, or `null` if missing.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * const role = await client.hget("user:1", "role");
+     * console.log(role);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     hget(key: string, field: string): Promise<string | Uint8Array | null>;
-    /** Set `field` in hash `key` to `value`, returning number of new fields added. @since 0.0.0-alpha.2 */
+    /**
+     * Set `field` in hash `key` to `value`, returning number of new fields added.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * await client.hset("user:1", "role", "admin");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     hset(key: string, field: string, value: string | number | Uint8Array): Promise<number>;
-    /** Return all fields and values of hash `key`. @since 0.0.0-alpha.2 */
+    /**
+     * Return all fields and values of hash `key`.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * const user = await client.hgetall("user:1");
+     * console.log(user);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     hgetall(key: string): Promise<Record<string, string | Uint8Array>>;
-    /** Prepend values to list `key`, returning resulting list length. @since 0.0.0-alpha.2 */
+    /**
+     * Prepend values to list `key`, returning resulting list length.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * const len = await client.lpush("queue:high", "job-2", "job-1");
+     * console.log(len);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     lpush(key: string, ...values: Array<string | number | Uint8Array>): Promise<number>;
-    /** Append values to list `key`, returning resulting list length. @since 0.0.0-alpha.2 */
+    /**
+     * Append values to list `key`, returning resulting list length.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * const len = await client.rpush("queue:jobs", "job-1", "job-2");
+     * console.log(len);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     rpush(key: string, ...values: Array<string | number | Uint8Array>): Promise<number>;
-    /** Remove and return the first element of list `key`, or `null`. @since 0.0.0-alpha.2 */
+    /**
+     * Remove and return the first element of list `key`, or `null`.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * const next = await client.lpop("queue:jobs");
+     * console.log(next);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     lpop(key: string): Promise<string | Uint8Array | null>;
-    /** Remove and return the last element of list `key`, or `null`. @since 0.0.0-alpha.2 */
+    /**
+     * Remove and return the last element of list `key`, or `null`.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * const last = await client.rpop("queue:jobs");
+     * console.log(last);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     rpop(key: string): Promise<string | Uint8Array | null>;
-    /** Return elements `[start, stop]` from list `key`. @since 0.0.0-alpha.2 */
+    /**
+     * Return elements `[start, stop]` from list `key`.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * const items = await client.lrange("queue:jobs", 0, -1);
+     * console.log(items);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     lrange(key: string, start: number, stop: number): Promise<Array<string | Uint8Array>>;
-    /** Publish `message` to `channel`, returning subscriber delivery count. @since 0.0.0-alpha.2 */
+    /**
+     * Publish `message` to `channel`, returning subscriber delivery count.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * const delivered = await client.publish("notifications", JSON.stringify({ id: 1 }));
+     * console.log(delivered);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     publish(channel: string, message: string | number | Uint8Array): Promise<number>;
-    /** Subscribe to one or more Pub/Sub channels with an async/sync message handler. @since 0.0.0-alpha.2 */
+    /**
+     * Subscribe to one or more Pub/Sub channels with an async/sync message handler.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * await using sub = await client.subscribe("notifications", (message, channel) => {
+     *   console.log(channel, message);
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     subscribe(
       channels: string | readonly string[],
       onMessage: (message: string | Uint8Array, channel: string) => void | Promise<void>,
     ): Promise<RedisSubscription>;
-    /** Execute a batch of commands in a single pipeline round-trip. @since 0.0.0-alpha.2 */
+    /**
+     * Execute a batch of commands in a single pipeline round-trip.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * const replies = await client.pipeline([
+     *   ["SET", "k1", "v1"],
+     *   ["INCR", "counter"],
+     *   ["GET", "k1"],
+     * ]);
+     * console.log(replies);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     pipeline(
       commands: ReadonlyArray<ReadonlyArray<string | number | Uint8Array>>,
     ): Promise<Array<RedisValue | RedisError>>;
-    /** Close the Redis client connection pool. Idempotent. @since 0.0.0-alpha.2 */
+    /**
+     * Close the Redis client connection pool. Idempotent.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * const client = await connect({ host: "127.0.0.1" });
+     * await client.ping();
+     * await client.close();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     close(): Promise<void>;
-    /** Close the client asynchronously when disposed via `await using`. @since 0.0.0-alpha.2 */
+    /**
+     * Close the client asynchronously when disposed via `await using`.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:redis";
+     *
+     * await using client = await connect({ host: "127.0.0.1" });
+     * console.log(await client.ping());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     [Symbol.asyncDispose](): Promise<void>;
   }
 
@@ -203,6 +502,29 @@ declare module "vael:redis" {
    * @returns Promise resolving to a connected `RedisClient`.
    * @throws {TypeError} on invalid argument types.
    * @throws {RedisError} on connection, authentication, TLS, or timeout failures.
+   * @example
+   * ```ts
+   * import { connect } from "vael:redis";
+   *
+   * await using client = await connect({ host: "127.0.0.1", port: 6379 });
+   * await client.set("greeting", "hello", { ex: 60 });
+   * console.log(await client.get("greeting"));
+   * ```
+   * @example
+   * ```ts
+   * import { connect } from "vael:redis";
+   *
+   * await using client = await connect({
+   *   host: "redis.example.internal",
+   *   port: 6380,
+   *   tls: true,
+   *   username: "worker",
+   *   password: "secret",
+   *   protocol: 3,
+   *   commandTimeoutMs: 5_000,
+   * });
+   * console.log(await client.ping());
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function connect(options: RedisConnectOptions): Promise<RedisClient>;

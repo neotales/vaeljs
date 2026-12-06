@@ -58,6 +58,13 @@ declare module "vael:cron" {
      *
      * @param code Machine-readable `CronErrorCode`.
      * @param message Human-readable error message.
+     * @example
+     * ```ts
+     * import { CronError } from "vael:cron";
+     *
+     * const err = new CronError("VAEL_CRON_EXPRESSION", "invalid minute field");
+     * console.log(err.name, err.code); // "CronError" "VAEL_CRON_EXPRESSION"
+     * ```
      * @since 0.0.0-alpha.0
      */
     constructor(code: CronErrorCode, message: string);
@@ -122,6 +129,15 @@ declare module "vael:cron" {
      * Cancel any pending timer wait and release the host job resource.
      * Idempotent; does not interrupt a callback that is already running.
      *
+     * @example
+     * ```ts
+     * import { cron } from "vael:cron";
+     *
+     * const job = cron("5 * * * *", () => {
+     *   console.log("check");
+     * });
+     * job.dispose();
+     * ```
      * @since 0.0.0-alpha.0
      */
     dispose(): void;

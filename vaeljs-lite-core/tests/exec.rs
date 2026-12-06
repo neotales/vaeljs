@@ -56,6 +56,7 @@ mod enabled {
 const ns = await import("vael:exec");
 const reg = Vael.getBuiltInModule("vael:exec");
 const expected = [
+    "ChildProcess",
     "Command",
     "CommandError",
     "FileLock",
@@ -65,10 +66,16 @@ const expected = [
     "addLogger",
     "clearLoggers",
     "cmd",
+    "exec",
     "execSync",
+    "lockFile",
     "lockFileSync",
     "pathFinder",
+    "run",
     "runSync",
+    "spawn",
+    "which",
+    "whichAll",
     "whichAllSync",
     "whichSync",
 ];

@@ -60,6 +60,13 @@ declare module "vael:results" {
      * @param message Error message (defaults to `"Result failed"`).
      * @param options Standard `ErrorOptions` (for example `{ cause }`).
      * @throws {TypeError} when `options` is provided and not an object.
+     * @example
+     * ```ts
+     * import { ResultError } from "vael:results";
+     *
+     * const err = new ResultError("missing config", { cause: "ENOENT" });
+     * console.log(err.code, err.cause); // "VAEL_RESULTS_FAILED" "ENOENT"
+     * ```
      * @since 0.0.0-alpha.5
      */
     constructor(message?: string, options?: ErrorOptions);
@@ -117,6 +124,13 @@ declare module "vael:results" {
      * Construct a frozen `Ok` wrapping `value`.
      *
      * @param value Success payload.
+     * @example
+     * ```ts
+     * import { Ok } from "vael:results";
+     *
+     * const res = new Ok(42);
+     * console.log(res.ok, res.value); // true 42
+     * ```
      * @since 0.0.0-alpha.5
      */
     constructor(value: T);
@@ -143,6 +157,13 @@ declare module "vael:results" {
      * Iterate `[null, value]` for array destructuring (`const [err, val] = res`).
      *
      * @returns Two-element iterator yielding `null` then `value`.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     *
+     * const [err, value] = ok("ready");
+     * console.log(err, value); // null "ready"
+     * ```
      * @since 0.0.0-alpha.5
      */
     [Symbol.iterator](): IterableIterator<null | T>;
@@ -156,6 +177,20 @@ declare module "vael:results" {
      *
      * @param fallback Fallback value or lazy `(error) => U` factory.
      * @returns The contained `value`.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     *
+     * const port = ok(8080).valueOr(3000);
+     * console.log(port); // 8080
+     * ```
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     *
+     * const fn = ok(() => "live").valueOr(() => () => "default");
+     * console.log(fn()); // "live"
+     * ```
      * @since 0.0.0-alpha.5
      */
     valueOr<U>(
@@ -167,6 +202,18 @@ declare module "vael:results" {
      *
      * @param messageOrMapError Optional custom `ResultError` message or error mapper invoked if `Fail`.
      * @returns The contained `value`.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     *
+     * console.log(ok("ok").valueOrThrow()); // "ok"
+     * ```
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     *
+     * console.log(ok(42).valueOrThrow("missing number")); // 42
+     * ```
      * @since 0.0.0-alpha.5
      */
     valueOrThrow(messageOrMapError?: string | ((error: E) => unknown)): T;
@@ -178,6 +225,12 @@ declare module "vael:results" {
      * @returns New `Result` carrying `fn(value)`.
      * @throws {TypeError} when `fn` is not a function.
      * @throws {Panic} when `fn` throws.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     *
+     * console.log(ok(21).map((n) => n * 2).valueOr(0)); // 42
+     * ```
      * @since 0.0.0-alpha.5
      */
     map<U>(fn: (value: T) => U): Result<U, E>;
@@ -189,6 +242,13 @@ declare module "vael:results" {
      * @returns The `Result` returned by `fn`.
      * @throws {TypeError} when `fn` is not a function.
      * @throws {Panic} when `fn` throws or returns a non-`Result`.
+     * @example
+     * ```ts
+     * import { fail, ok } from "vael:results";
+     *
+     * const res = ok(10).flatMap((n) => (n > 0 ? ok(100 / n) : fail(new Error("zero"))));
+     * console.log(res.valueOr(0)); // 10
+     * ```
      * @since 0.0.0-alpha.5
      */
     flatMap<U, F>(fn: (value: T) => Result<U, F>): Result<U, E | F>;
@@ -200,6 +260,13 @@ declare module "vael:results" {
      * @returns Promise resolving to the `Result` returned by `fn`.
      * @throws {TypeError} when `fn` is not a function.
      * @throws {Panic} when `fn` throws/rejects or resolves to a non-`Result`.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     *
+     * const res = await ok("cfg").flatMapAsync(async (name) => ok(`${name}.toml`));
+     * console.log(res.valueOr("")); // "cfg.toml"
+     * ```
      * @since 0.0.0-alpha.5
      */
     flatMapAsync<U, F>(
@@ -212,6 +279,13 @@ declare module "vael:results" {
      * @param fn Error mapping function (invoked only on `Fail`).
      * @returns This `Ok` instance.
      * @throws {TypeError} when `fn` is not a function.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     *
+     * const res = ok(1).mapError((e) => new Error(String(e)));
+     * console.log(res.ok); // true
+     * ```
      * @since 0.0.0-alpha.5
      */
     mapError<F>(fn: (error: E) => NonNullable<F>): Result<T, NonNullable<F>>;
@@ -222,6 +296,13 @@ declare module "vael:results" {
      * @param fn Recovery function (invoked only on `Fail`).
      * @returns This `Ok` instance.
      * @throws {TypeError} when `fn` is not a function.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     *
+     * const res = ok("cached").recover(() => ok("fallback"));
+     * console.log(res.valueOr("")); // "cached"
+     * ```
      * @since 0.0.0-alpha.5
      */
     recover<U, F = never>(fn: (error: E) => Result<U, F>): Result<T | U, F>;
@@ -232,6 +313,13 @@ declare module "vael:results" {
      * @param fn Async recovery function (invoked only on `Fail`).
      * @returns Promise resolving to this `Ok` instance.
      * @throws {TypeError} when `fn` is not a function.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     *
+     * const res = await ok("cached").recoverAsync(async () => ok("fallback"));
+     * console.log(res.valueOr("")); // "cached"
+     * ```
      * @since 0.0.0-alpha.5
      */
     recoverAsync<U, F = never>(
@@ -245,6 +333,16 @@ declare module "vael:results" {
      * @returns Return value of `handlers.ok`.
      * @throws {TypeError} when `handlers` is missing `ok` or `fail` functions.
      * @throws {Panic} when `handlers.ok` throws.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     *
+     * const msg = ok(200).match({
+     *   ok: (code) => `status ${code}`,
+     *   fail: () => "error",
+     * });
+     * console.log(msg); // "status 200"
+     * ```
      * @since 0.0.0-alpha.5
      */
     match<R1, R2 = R1>(handlers: MatchHandlers<T, E, R1, R2>): R1;
@@ -256,6 +354,13 @@ declare module "vael:results" {
      * @returns This `Ok` instance.
      * @throws {TypeError} when `fn` is not a function.
      * @throws {Panic} when `fn` throws.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     *
+     * const res = ok(7).onOk((v) => console.log("got:", v));
+     * console.log(res.ok); // true
+     * ```
      * @since 0.0.0-alpha.5
      */
     onOk(fn: (value: T) => void): this;
@@ -266,6 +371,13 @@ declare module "vael:results" {
      * @param fn Side-effect callback (invoked only on `Fail`).
      * @returns This `Ok` instance.
      * @throws {TypeError} when `fn` is not a function.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     *
+     * const res = ok(7).onError((e) => console.error(e));
+     * console.log(res.ok); // true
+     * ```
      * @since 0.0.0-alpha.5
      */
     onError(fn: (error: E) => void): this;
@@ -274,6 +386,13 @@ declare module "vael:results" {
      * Convert this `Ok` into a fulfilled `Promise` resolving to `value`.
      *
      * @returns Fulfilled `Promise<T>`.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     *
+     * const val = await ok("done").toPromise();
+     * console.log(val); // "done"
+     * ```
      * @since 0.0.0-alpha.5
      */
     toPromise(): Promise<T>;
@@ -282,6 +401,12 @@ declare module "vael:results" {
      * Serialize this `Ok` as `{ ok: true, value }`.
      *
      * @returns Plain JSON representation.
+     * @example
+     * ```ts
+     * import { ok } from "vael:results";
+     *
+     * console.log(JSON.stringify(ok({ id: 1 }))); // '{"ok":true,"value":{"id":1}}'
+     * ```
      * @since 0.0.0-alpha.5
      */
     toJSON(): { readonly ok: true; readonly value: T };
@@ -300,6 +425,13 @@ declare module "vael:results" {
      *
      * @param error Non-nullish error payload.
      * @throws {TypeError} when `error` is `null` or `undefined`.
+     * @example
+     * ```ts
+     * import { Fail } from "vael:results";
+     *
+     * const res = new Fail(new Error("boom"));
+     * console.log(res.failed, res.error.message); // true "boom"
+     * ```
      * @since 0.0.0-alpha.5
      */
     constructor(error: NonNullable<E>);
@@ -331,6 +463,13 @@ declare module "vael:results" {
      * Iterate `[error, undefined]` for array destructuring (`const [err, val] = res`).
      *
      * @returns Two-element iterator yielding `error` then `undefined`.
+     * @example
+     * ```ts
+     * import { fail } from "vael:results";
+     *
+     * const [err, value] = fail("ENOENT");
+     * console.log(err, value); // "ENOENT" undefined
+     * ```
      * @since 0.0.0-alpha.5
      */
     [Symbol.iterator](): IterableIterator<E | undefined>;
@@ -345,6 +484,19 @@ declare module "vael:results" {
      * @param fallback Fallback value or lazy `(error) => U` factory.
      * @returns Fallback value.
      * @throws {Panic} when `fallback` is a function and throws.
+     * @example
+     * ```ts
+     * import { fail } from "vael:results";
+     *
+     * console.log(fail("not_found").valueOr("default")); // "default"
+     * ```
+     * @example
+     * ```ts
+     * import { fail } from "vael:results";
+     *
+     * const msg = fail(404).valueOr((code) => `fallback(${code})`);
+     * console.log(msg); // "fallback(404)"
+     * ```
      * @since 0.0.0-alpha.5
      */
     valueOr<U>(
@@ -359,6 +511,19 @@ declare module "vael:results" {
      * @param messageOrMapError Optional custom `ResultError` message or error transformation callback.
      * @throws {Error} unconditionally.
      * @throws {Panic} when `mapError` throws.
+     * @example
+     * ```ts
+     * import { fail } from "vael:results";
+     *
+     * // Throws ResultError("invalid config", { cause: "BAD_TOML" })
+     * fail("BAD_TOML").valueOrThrow("invalid config");
+     * ```
+     * @example
+     * ```ts
+     * import { fail } from "vael:results";
+     *
+     * fail("E_TIMEOUT").valueOrThrow((code) => new RangeError(`Failed: ${code}`));
+     * ```
      * @since 0.0.0-alpha.5
      */
     valueOrThrow(messageOrMapError?: string | ((error: E) => unknown)): never;
@@ -369,6 +534,13 @@ declare module "vael:results" {
      * @param fn Value mapping function (invoked only on `Ok`).
      * @returns This `Fail` instance.
      * @throws {TypeError} when `fn` is not a function.
+     * @example
+     * ```ts
+     * import { fail } from "vael:results";
+     *
+     * const res = fail("bad").map((n: number) => n + 1);
+     * console.log(res.failed); // true
+     * ```
      * @since 0.0.0-alpha.5
      */
     map<U>(fn: (value: T) => U): Result<U, E>;
@@ -379,6 +551,13 @@ declare module "vael:results" {
      * @param fn Chained mapping function (invoked only on `Ok`).
      * @returns This `Fail` instance.
      * @throws {TypeError} when `fn` is not a function.
+     * @example
+     * ```ts
+     * import { fail, ok } from "vael:results";
+     *
+     * const res = fail("bad").flatMap((n: number) => ok(n + 1));
+     * console.log(res.failed); // true
+     * ```
      * @since 0.0.0-alpha.5
      */
     flatMap<U, F>(fn: (value: T) => Result<U, F>): Result<U, E | F>;
@@ -389,6 +568,13 @@ declare module "vael:results" {
      * @param fn Async chained mapping function (invoked only on `Ok`).
      * @returns Promise resolving to this `Fail` instance.
      * @throws {TypeError} when `fn` is not a function.
+     * @example
+     * ```ts
+     * import { fail, ok } from "vael:results";
+     *
+     * const res = await fail("bad").flatMapAsync(async () => ok(1));
+     * console.log(res.failed); // true
+     * ```
      * @since 0.0.0-alpha.5
      */
     flatMapAsync<U, F>(
@@ -402,6 +588,13 @@ declare module "vael:results" {
      * @returns New `Result` carrying `fn(error)`.
      * @throws {TypeError} when `fn` is not a function or `fn(error)` is nullish.
      * @throws {Panic} when `fn` throws.
+     * @example
+     * ```ts
+     * import { fail } from "vael:results";
+     *
+     * const res = fail("ENOENT").mapError((code) => new Error(`File missing: ${code}`));
+     * console.log(res.error?.message);
+     * ```
      * @since 0.0.0-alpha.5
      */
     mapError<F>(fn: (error: E) => NonNullable<F>): Result<T, NonNullable<F>>;
@@ -413,6 +606,13 @@ declare module "vael:results" {
      * @returns The `Result` returned by `fn`.
      * @throws {TypeError} when `fn` is not a function.
      * @throws {Panic} when `fn` throws or returns a non-`Result`.
+     * @example
+     * ```ts
+     * import { fail, ok } from "vael:results";
+     *
+     * const res = fail("not_found").recover(() => ok("default-profile"));
+     * console.log(res.valueOr("")); // "default-profile"
+     * ```
      * @since 0.0.0-alpha.5
      */
     recover<U, F = never>(fn: (error: E) => Result<U, F>): Result<T | U, F>;
@@ -424,6 +624,13 @@ declare module "vael:results" {
      * @returns Promise resolving to the `Result` returned by `fn`.
      * @throws {TypeError} when `fn` is not a function.
      * @throws {Panic} when `fn` throws/rejects or resolves to a non-`Result`.
+     * @example
+     * ```ts
+     * import { fail, ok } from "vael:results";
+     *
+     * const res = await fail("cache_miss").recoverAsync(async () => ok("from-db"));
+     * console.log(res.valueOr("")); // "from-db"
+     * ```
      * @since 0.0.0-alpha.5
      */
     recoverAsync<U, F = never>(
@@ -437,6 +644,16 @@ declare module "vael:results" {
      * @returns Return value of `handlers.fail`.
      * @throws {TypeError} when `handlers` is missing `ok` or `fail` functions.
      * @throws {Panic} when `handlers.fail` throws.
+     * @example
+     * ```ts
+     * import { fail } from "vael:results";
+     *
+     * const msg = fail("denied").match({
+     *   ok: () => "allowed",
+     *   fail: (err) => `error: ${err}`,
+     * });
+     * console.log(msg); // "error: denied"
+     * ```
      * @since 0.0.0-alpha.5
      */
     match<R1, R2 = R1>(handlers: MatchHandlers<T, E, R1, R2>): R2;
@@ -447,6 +664,13 @@ declare module "vael:results" {
      * @param fn Side-effect callback (invoked only on `Ok`).
      * @returns This `Fail` instance.
      * @throws {TypeError} when `fn` is not a function.
+     * @example
+     * ```ts
+     * import { fail } from "vael:results";
+     *
+     * const res = fail("err").onOk(() => console.log("skipped"));
+     * console.log(res.failed); // true
+     * ```
      * @since 0.0.0-alpha.5
      */
     onOk(fn: (value: T) => void): this;
@@ -458,6 +682,13 @@ declare module "vael:results" {
      * @returns This `Fail` instance.
      * @throws {TypeError} when `fn` is not a function.
      * @throws {Panic} when `fn` throws.
+     * @example
+     * ```ts
+     * import { fail } from "vael:results";
+     *
+     * const res = fail("EIO").onError((e) => console.error("failed:", e));
+     * console.log(res.failed); // true
+     * ```
      * @since 0.0.0-alpha.5
      */
     onError(fn: (error: E) => void): this;
@@ -467,6 +698,14 @@ declare module "vael:results" {
      * (or `ResultError` wrapping non-`Error` payloads).
      *
      * @returns Rejected `Promise<never>`.
+     * @example
+     * ```ts
+     * import { fail } from "vael:results";
+     *
+     * await fail(new Error("bad request")).toPromise().catch((err) => {
+     *   console.log(err.message); // "bad request"
+     * });
+     * ```
      * @since 0.0.0-alpha.5
      */
     toPromise(): Promise<never>;
@@ -475,6 +714,12 @@ declare module "vael:results" {
      * Serialize this `Fail` as `{ ok: false, error }`.
      *
      * @returns Plain JSON representation.
+     * @example
+     * ```ts
+     * import { fail } from "vael:results";
+     *
+     * console.log(JSON.stringify(fail("E_BAD"))); // '{"ok":false,"error":"E_BAD"}'
+     * ```
      * @since 0.0.0-alpha.5
      */
     toJSON(): { readonly ok: false; readonly error: E };
@@ -506,6 +751,13 @@ declare module "vael:results" {
      *
      * @param value Candidate value to test.
      * @returns `true` if `value` is a genuine `Result`.
+     * @example
+     * ```ts
+     * import { Result, ok } from "vael:results";
+     *
+     * console.log(Result.isResult(ok(1))); // true
+     * console.log(Result.isResult({ ok: true, value: 1 })); // false
+     * ```
      * @since 0.0.0-alpha.5
      */
     isResult(value: unknown): value is Result<unknown, unknown>;
@@ -515,6 +767,12 @@ declare module "vael:results" {
      *
      * @param value Candidate value to test.
      * @returns `true` if `value` is a genuine `Result`.
+     * @example
+     * ```ts
+     * import { Result, fail } from "vael:results";
+     *
+     * console.log(fail("oops") instanceof Result); // true
+     * ```
      * @since 0.0.0-alpha.5
      */
     [Symbol.hasInstance](value: unknown): value is Result<unknown, unknown>;
@@ -524,6 +782,20 @@ declare module "vael:results" {
    * Construct a successful `Ok<void, never>` wrapping `undefined`.
    *
    * @returns Frozen `Ok<void, never>` instance.
+   * @example
+   * ```ts
+   * import { ok } from "vael:results";
+   *
+   * const done = ok();
+   * console.log(done.ok, done.value); // true undefined
+   * ```
+   * @example
+   * ```ts
+   * import { ok } from "vael:results";
+   *
+   * const res = ok({ port: 8080 });
+   * console.log(res.value.port); // 8080
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function ok(): Ok<void, never>;
@@ -543,6 +815,13 @@ declare module "vael:results" {
    * @param error Non-nullish error payload.
    * @returns Frozen `Fail<never, NonNullable<E>>` instance.
    * @throws {TypeError} when `error` is `null` or `undefined`.
+   * @example
+   * ```ts
+   * import { fail } from "vael:results";
+   *
+   * const res = fail(new Error("invalid token"));
+   * console.log(res.failed, res.error.message); // true "invalid token"
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function fail<E>(error: NonNullable<E>): Fail<never, NonNullable<E>>;
@@ -554,6 +833,13 @@ declare module "vael:results" {
    *
    * @param thrown Arbitrary thrown or rejected value.
    * @returns Frozen `Fail` carrying an `Error` instance.
+   * @example
+   * ```ts
+   * import { failFrom } from "vael:results";
+   *
+   * const res = failFrom("raw string error");
+   * console.log(res.error.name, res.error.cause); // "UnhandledError" "raw string error"
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function failFrom(thrown: unknown): Fail<never, Error>;
@@ -566,6 +852,14 @@ declare module "vael:results" {
    * @param onNull Factory producing the non-nullish error when `value == null`.
    * @returns `Ok<T, never>` or `Fail<never, NonNullable<E>>`.
    * @throws {TypeError} when `onNull` is not a function or returns `null`/`undefined`.
+   * @example
+   * ```ts
+   * import { fromNullable } from "vael:results";
+   *
+   * const rawPort: string | undefined = undefined;
+   * const found = fromNullable(rawPort, () => new Error("PORT missing"));
+   * console.log(found.valueOr("3000"));
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function fromNullable<T, E>(
@@ -582,6 +876,25 @@ declare module "vael:results" {
    * @param onFalse Factory producing the error when `predicate` returns `false`.
    * @returns Narrowed `Result<S, NonNullable<E>>`.
    * @throws {TypeError} when `predicate` or `onFalse` is not a function or `onFalse` returns nullish.
+   * @example
+   * ```ts
+   * import { fromPredicate } from "vael:results";
+   *
+   * const raw: unknown = "hello";
+   * const res = fromPredicate(
+   *   raw,
+   *   (v): v is string => typeof v === "string",
+   *   () => new TypeError("expected string"),
+   * );
+   * console.log(res.valueOr("")); // "hello"
+   * ```
+   * @example
+   * ```ts
+   * import { fromPredicate } from "vael:results";
+   *
+   * const port = fromPredicate(8080, (n) => n >= 1 && n <= 65535, (n) => `Bad port: ${n}`);
+   * console.log(port.ok); // true
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function fromPredicate<T, S extends T, E>(
@@ -612,6 +925,13 @@ declare module "vael:results" {
    *
    * @param value Candidate value to test.
    * @returns `true` if `value` is a genuine `Result`.
+   * @example
+   * ```ts
+   * import { isResult, ok } from "vael:results";
+   *
+   * console.log(isResult(ok(123))); // true
+   * console.log(isResult(null)); // false
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function isResult(value: unknown): value is Result<unknown, unknown>;
@@ -621,6 +941,22 @@ declare module "vael:results" {
    *
    * @param result Result to test.
    * @returns `true` if `result` is `Ok`.
+   * @example
+   * ```ts
+   * import { isOk, ok, fail } from "vael:results";
+   *
+   * const res = Math.random() > 0.5 ? ok(1) : fail("err");
+   * if (isOk(res)) {
+   *   console.log(res.value);
+   * }
+   * ```
+   * @example
+   * ```ts
+   * import { isOk, ok } from "vael:results";
+   *
+   * const maybe: unknown = ok("hi");
+   * console.log(isOk(maybe)); // true
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function isOk<T, E>(result: Result<T, E>): result is Ok<T, E>;
@@ -639,6 +975,22 @@ declare module "vael:results" {
    *
    * @param result Result to test.
    * @returns `true` if `result` is `Fail`.
+   * @example
+   * ```ts
+   * import { fail, isFail, ok } from "vael:results";
+   *
+   * const res = Math.random() > 0.5 ? ok(1) : fail("err");
+   * if (isFail(res)) {
+   *   console.error(res.error);
+   * }
+   * ```
+   * @example
+   * ```ts
+   * import { fail, isFail } from "vael:results";
+   *
+   * const maybe: unknown = fail("boom");
+   * console.log(isFail(maybe)); // true
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function isFail<T, E>(result: Result<T, E>): result is Fail<T, E>;
@@ -660,6 +1012,16 @@ declare module "vael:results" {
    * @returns Value returned by the matching handler.
    * @throws {TypeError} when `result` is not a `Result` or `handlers` is invalid.
    * @throws {Panic} when the invoked handler throws.
+   * @example
+   * ```ts
+   * import { match, ok } from "vael:results";
+   *
+   * const text = match(ok(42), {
+   *   ok: (n) => `value=${n}`,
+   *   fail: (e) => `error=${String(e)}`,
+   * });
+   * console.log(text); // "value=42"
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function match<T, E, R1, R2 = R1>(
@@ -677,6 +1039,27 @@ declare module "vael:results" {
    * @returns Promise resolving to `Ok<Awaited<R>>` or `Fail<never, UnhandledError>`.
    * @throws {TypeError} when `fn` is not a function.
    * @throws {Panic} when `fn` throws or rejects with a `Panic`.
+   * @example
+   * ```ts
+   * import { tryCatch } from "vael:results";
+   *
+   * const res = await tryCatch(async () => JSON.parse('{"ok":true}'));
+   * const [err, data] = res.tuple;
+   * if (!err) console.log(data.ok);
+   * ```
+   * @example
+   * ```ts
+   * import { TaggedError } from "vael:error";
+   * import { tryCatch } from "vael:results";
+   *
+   * class ParseError extends TaggedError("ParseError") {}
+   *
+   * const res = await tryCatch(
+   *   async () => JSON.parse("{"),
+   *   (cause) => new ParseError({ message: "Invalid JSON", cause }),
+   * );
+   * console.log(res.failed); // true
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function tryCatch<R>(
@@ -711,6 +1094,26 @@ declare module "vael:results" {
    * @returns `Ok<T>` or `Fail<never, UnhandledError>`.
    * @throws {TypeError} when `fn` is not a function.
    * @throws {Panic} when `fn` returns a `PromiseLike` or throws a `Panic`.
+   * @example
+   * ```ts
+   * import { tryCatchSync } from "vael:results";
+   *
+   * const res = tryCatchSync(() => JSON.parse('{"port":8080}'));
+   * console.log(res.valueOr({ port: 3000 }));
+   * ```
+   * @example
+   * ```ts
+   * import { TaggedError } from "vael:error";
+   * import { tryCatchSync } from "vael:results";
+   *
+   * class ConfigParseError extends TaggedError("ConfigParseError") {}
+   *
+   * const res = tryCatchSync(
+   *   () => JSON.parse("invalid"),
+   *   (cause) => new ConfigParseError({ message: "Bad config", cause }),
+   * );
+   * console.log(res.error?._tag); // "ConfigParseError"
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function tryCatchSync<T>(
@@ -767,6 +1170,34 @@ declare module "vael:results" {
      * @param input `Result` value to unwrap or `TaggedErrorInstance` to fail with.
      * @returns Generator yielding `GenYield` on failure or returning `T`.
      * @throws {Panic} when `input` is not a `Result`, `TaggedErrorInstance`, or `PromiseLike`.
+     * @example
+     * ```ts
+     * import { TaggedError } from "vael:error";
+     * import { gen, ok, step } from "vael:results";
+     *
+     * class EmptyError extends TaggedError("EmptyError") {}
+     *
+     * function* requireNonEmpty(s: string) {
+     *   if (!s) return yield* step(new EmptyError({ message: "blank" }));
+     *   return s;
+     * }
+     *
+     * const res = gen(function* ($) {
+     *   const text = yield* requireNonEmpty("vael");
+     *   return ok(text.toUpperCase());
+     * });
+     * console.log(res.valueOr("")); // "VAEL"
+     * ```
+     * @example
+     * ```ts
+     * import { gen, ok } from "vael:results";
+     *
+     * const res = await gen(async function* ($) {
+     *   const n = yield* $(Promise.resolve(ok(21)));
+     *   return ok(n * 2);
+     * });
+     * console.log(res.valueOr(0)); // 42
+     * ```
      * @since 0.0.0-alpha.5
      */
     <Input extends Result<any, any> | import("vael:error").TaggedErrorInstance>(
@@ -810,6 +1241,33 @@ declare module "vael:results" {
    * @returns Final `Result` combining yielded and returned error types.
    * @throws {TypeError} when `body` is not a function.
    * @throws {Panic} when `body` does not return a generator, yields outside `$`, throws, or returns a non-`Result`.
+   * @example
+   * ```ts
+   * import { fail, gen, ok } from "vael:results";
+   *
+   * const parse = (s: string) => {
+   *   const n = Number(s);
+   *   return Number.isFinite(n) ? ok(n) : fail("NAN" as const);
+   * };
+   *
+   * const total = gen(function* ($) {
+   *   const a = yield* $(parse("10"));
+   *   const b = yield* $(parse("32"));
+   *   return ok(a + b);
+   * });
+   * console.log(total.valueOr(0)); // 42
+   * ```
+   * @example
+   * ```ts
+   * import { gen, ok, tryCatch } from "vael:results";
+   *
+   * const out = await gen(async function* ($) {
+   *   const a = yield* $(tryCatch(async () => 20));
+   *   const b = yield* $(Promise.resolve(ok(22)));
+   *   return ok(a + b);
+   * });
+   * console.log(out.valueOrThrow()); // 42
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function gen<Yield extends GenYield<unknown>, Return extends Result<unknown, unknown>>(
@@ -914,6 +1372,27 @@ declare module "vael:results" {
    * @throws {TypeError} when inputs mix tasks and promises or options are invalid.
    * @throws {RangeError} when `concurrency` is not a positive integer or `Infinity`.
    * @throws {Panic} when a task throws/rejects or resolves to a non-`Result`.
+   * @example
+   * ```ts
+   * import { all, ok } from "vael:results";
+   *
+   * const res = await all([
+   *   async () => ok(1),
+   *   async () => ok("two"),
+   * ], { concurrency: 2 });
+   * console.log(res.valueOr([0, ""])); // [1, "two"]
+   * ```
+   * @example
+   * ```ts
+   * import { all, ok } from "vael:results";
+   *
+   * const res = await all({
+   *   user: async () => ok({ name: "Ada" }),
+   *   roles: async () => ok(["admin"]),
+   * });
+   * const [err, data] = res.tuple;
+   * if (!err) console.log(data.user.name, data.roles);
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function all<const T extends readonly AsyncResultTaskFn<unknown, unknown>[]>(
@@ -1026,6 +1505,20 @@ declare module "vael:results" {
    * @param results Tuple or array of `Result` instances.
    * @returns `Ok` containing the mapped tuple/array of values, or the first `Fail`.
    * @throws {TypeError} when `results` is invalid or contains a non-`Result`.
+   * @example
+   * ```ts
+   * import { allSync, ok } from "vael:results";
+   *
+   * const res = allSync([ok(1), ok("two")]);
+   * console.log(res.valueOr([0, ""])); // [1, "two"]
+   * ```
+   * @example
+   * ```ts
+   * import { allSync, fail, ok } from "vael:results";
+   *
+   * const res = allSync({ host: ok("localhost"), port: fail("MISSING_PORT") });
+   * console.log(res.error); // "MISSING_PORT"
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function allSync<const T extends readonly Result<unknown, unknown>[]>(
@@ -1066,6 +1559,23 @@ declare module "vael:results" {
    * @param tasks Iterable of lazy task functions.
    * @param options Optional `concurrency` cap and `signal`.
    * @returns Promise resolving to an array of `Result<T, E>` in input order.
+   * @example
+   * ```ts
+   * import { allSettled, fail, ok } from "vael:results";
+   *
+   * const settled = await allSettled([
+   *   async () => ok(1),
+   *   async () => fail("E_ITEM"),
+   * ], { concurrency: 2 });
+   * console.log(settled.map((r) => r.status)); // ["ok", "error"]
+   * ```
+   * @example
+   * ```ts
+   * import { allSettled, ok } from "vael:results";
+   *
+   * const settled = await allSettled([Promise.resolve(ok("a")), Promise.resolve(ok("b"))]);
+   * console.log(settled.length); // 2
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function allSettled<T, E>(
@@ -1100,6 +1610,13 @@ declare module "vael:results" {
    * @param results Iterable of `Result` instances.
    * @returns Array of `Result<T, E>` entries in input order.
    * @throws {TypeError} when `results` is not iterable or contains a non-`Result`.
+   * @example
+   * ```ts
+   * import { allSettledSync, fail, ok } from "vael:results";
+   *
+   * const settled = allSettledSync([ok(1), fail("bad")]);
+   * console.log(settled.map((r) => r.ok)); // [true, false]
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function allSettledSync<T, E>(results: Iterable<Result<T, E>>): Result<T, E>[];
@@ -1111,6 +1628,23 @@ declare module "vael:results" {
    * @param tasks Iterable of lazy task functions.
    * @param options Optional `concurrency` cap and `signal`.
    * @returns Promise resolving to `{ readonly ok: T[]; readonly errors: E[] }`.
+   * @example
+   * ```ts
+   * import { fail, ok, partition } from "vael:results";
+   *
+   * const { ok: values, errors } = await partition([
+   *   async () => ok(1),
+   *   async () => fail("bad"),
+   * ]);
+   * console.log(values, errors); // [1] ["bad"]
+   * ```
+   * @example
+   * ```ts
+   * import { ok, partition } from "vael:results";
+   *
+   * const { ok: values } = await partition([Promise.resolve(ok("x"))]);
+   * console.log(values); // ["x"]
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function partition<T, E>(
@@ -1144,6 +1678,13 @@ declare module "vael:results" {
    * @param results Iterable of `Result` instances.
    * @returns Object containing `ok` values and `errors` in input order.
    * @throws {TypeError} when `results` is not iterable or contains a non-`Result`.
+   * @example
+   * ```ts
+   * import { fail, ok, partitionSync } from "vael:results";
+   *
+   * const { ok: values, errors } = partitionSync([ok(10), fail("E1"), ok(20)]);
+   * console.log(values, errors); // [10, 20] ["E1"]
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function partitionSync<T, E>(

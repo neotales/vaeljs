@@ -185,19 +185,93 @@ declare module "node:dns" {
      * Construct a new DNS `Resolver`.
      *
      * @param options Optional timeout and retry configuration.
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     *
+     * const resolver = new Resolver({ timeout: 2000, tries: 2 });
+     * resolver.setServers(["1.1.1.1"]);
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(options?: ResolverOptions);
 
-    /** Cancel all outstanding DNS queries on this resolver. @since 0.0.0-alpha.2 */
+    /**
+     * Cancel all outstanding DNS queries on this resolver.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     *
+     * const resolver = new Resolver();
+     * resolver.resolve4("example.com", (err) => console.log(err?.message));
+     * resolver.cancel();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     cancel(): void;
-    /** Return the list of configured DNS server IP addresses. @since 0.0.0-alpha.2 */
+    /**
+     * Return the list of configured DNS server IP addresses.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     *
+     * const resolver = new Resolver();
+     * console.log(resolver.getServers());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getServers(): string[];
-    /** Set the DNS server IP addresses used by this resolver. @since 0.0.0-alpha.2 */
+    /**
+     * Set the DNS server IP addresses used by this resolver.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     *
+     * const resolver = new Resolver();
+     * resolver.setServers(["8.8.8.8", "[2001:4860:4860::8888]"]);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setServers(servers: readonly string[]): void;
-    /** Set local source IPv4/IPv6 addresses for outgoing DNS queries. @since 0.0.0-alpha.2 */
+    /**
+     * Set local source IPv4/IPv6 addresses for outgoing DNS queries.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     *
+     * const resolver = new Resolver();
+     * resolver.setLocalAddress("0.0.0.0");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setLocalAddress(ipv4?: string, ipv6?: string): void;
-    /** Resolve DNS records of `rrtype` (default `"A"`) for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve DNS records of `rrtype` (default `"A"`) for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     *
+     * const resolver = new Resolver();
+     * resolver.resolve("example.com", (err, addresses) => {
+     *   if (!err) console.log(addresses);
+     * });
+     * ```
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     *
+     * const resolver = new Resolver();
+     * resolver.resolve("example.com", "MX", (err, records) => {
+     *   if (!err) console.log(records);
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolve(hostname: string, callback: (err: Error | null, addresses: string[]) => void): void;
     /** Resolve DNS records of explicit `rrtype` for `hostname`. @since 0.0.0-alpha.2 */
     resolve(
@@ -205,7 +279,29 @@ declare module "node:dns" {
       rrtype: string,
       callback: (err: Error | null, addresses: unknown) => void,
     ): void;
-    /** Resolve IPv4 (`A`) records for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve IPv4 (`A`) records for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     *
+     * const resolver = new Resolver();
+     * resolver.resolve4("example.com", (err, addresses) => {
+     *   if (!err) console.log(addresses);
+     * });
+     * ```
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     *
+     * const resolver = new Resolver();
+     * resolver.resolve4("example.com", { ttl: true }, (err, records) => {
+     *   if (!err) console.log(records);
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolve4(hostname: string, callback: (err: Error | null, addresses: string[]) => void): void;
     /** Resolve IPv4 (`A`) records with options for `hostname`. @since 0.0.0-alpha.2 */
     resolve4(
@@ -213,7 +309,29 @@ declare module "node:dns" {
       options: ResolveOptions,
       callback: (err: Error | null, addresses: string[] | RecordWithTtl[]) => void,
     ): void;
-    /** Resolve IPv6 (`AAAA`) records for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve IPv6 (`AAAA`) records for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     *
+     * const resolver = new Resolver();
+     * resolver.resolve6("example.com", (err, addresses) => {
+     *   if (!err) console.log(addresses);
+     * });
+     * ```
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     *
+     * const resolver = new Resolver();
+     * resolver.resolve6("example.com", { ttl: true }, (err, records) => {
+     *   if (!err) console.log(records);
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolve6(hostname: string, callback: (err: Error | null, addresses: string[]) => void): void;
     /** Resolve IPv6 (`AAAA`) records with options for `hostname`. @since 0.0.0-alpha.2 */
     resolve6(
@@ -221,28 +339,158 @@ declare module "node:dns" {
       options: ResolveOptions,
       callback: (err: Error | null, addresses: string[] | RecordWithTtl[]) => void,
     ): void;
-    /** Resolve all available DNS records (`ANY`) for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve all available DNS records (`ANY`) for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     *
+     * const resolver = new Resolver();
+     * resolver.resolveAny("example.com", (err, records) => {
+     *   if (!err) console.log(records);
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolveAny(hostname: string, callback: (err: Error | null, addresses: AnyRecord[]) => void): void;
-    /** Resolve `CNAME` records for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve `CNAME` records for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     *
+     * const resolver = new Resolver();
+     * resolver.resolveCname("www.example.com", (err, aliases) => {
+     *   if (!err) console.log(aliases);
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolveCname(hostname: string, callback: (err: Error | null, addresses: string[]) => void): void;
-    /** Resolve `MX` records for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve `MX` records for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     *
+     * const resolver = new Resolver();
+     * resolver.resolveMx("example.com", (err, records) => {
+     *   if (!err) console.log(records);
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolveMx(hostname: string, callback: (err: Error | null, addresses: MxRecord[]) => void): void;
-    /** Resolve `NAPTR` records for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve `NAPTR` records for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     *
+     * const resolver = new Resolver();
+     * resolver.resolveNaptr("example.com", (err, records) => {
+     *   if (!err) console.log(records);
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolveNaptr(
       hostname: string,
       callback: (err: Error | null, addresses: NaptrRecord[]) => void,
     ): void;
-    /** Resolve `NS` records for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve `NS` records for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     *
+     * const resolver = new Resolver();
+     * resolver.resolveNs("example.com", (err, nameservers) => {
+     *   if (!err) console.log(nameservers);
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolveNs(hostname: string, callback: (err: Error | null, addresses: string[]) => void): void;
-    /** Resolve `PTR` records for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve `PTR` records for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     *
+     * const resolver = new Resolver();
+     * resolver.resolvePtr("1.0.0.127.in-addr.arpa", (err, names) => {
+     *   if (!err) console.log(names);
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolvePtr(hostname: string, callback: (err: Error | null, addresses: string[]) => void): void;
-    /** Resolve `SOA` record for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve `SOA` record for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     *
+     * const resolver = new Resolver();
+     * resolver.resolveSoa("example.com", (err, soa) => {
+     *   if (!err) console.log(soa.nsname, soa.serial);
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolveSoa(hostname: string, callback: (err: Error | null, address: SoaRecord) => void): void;
-    /** Resolve `SRV` records for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve `SRV` records for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     *
+     * const resolver = new Resolver();
+     * resolver.resolveSrv("_xmpp._tcp.example.com", (err, records) => {
+     *   if (!err) console.log(records);
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolveSrv(hostname: string, callback: (err: Error | null, addresses: SrvRecord[]) => void): void;
-    /** Resolve `TXT` records for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve `TXT` records for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     *
+     * const resolver = new Resolver();
+     * resolver.resolveTxt("example.com", (err, records) => {
+     *   if (!err) console.log(records);
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolveTxt(hostname: string, callback: (err: Error | null, addresses: string[][]) => void): void;
-    /** Reverse-resolve IP address `ip` to hostnames. @since 0.0.0-alpha.2 */
+    /**
+     * Reverse-resolve IP address `ip` to hostnames.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns";
+     *
+     * const resolver = new Resolver();
+     * resolver.reverse("127.0.0.1", (err, hostnames) => {
+     *   if (!err) console.log(hostnames);
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     reverse(ip: string, callback: (err: Error | null, hostnames: string[]) => void): void;
   }
 
@@ -355,6 +603,12 @@ declare module "node:dns" {
    * `"ipv4first"`, or `"ipv6first"`).
    *
    * @returns Current default `ResultOrder`.
+   * @example
+   * ```ts
+   * import { getDefaultResultOrder } from "node:dns";
+   *
+   * console.log(getDefaultResultOrder());
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function getDefaultResultOrder(): ResultOrder;
@@ -363,6 +617,12 @@ declare module "node:dns" {
    * Set the default result ordering used by `dns.lookup()`.
    *
    * @param order `"ipv4first"`, `"ipv6first"`, or `"verbatim"`.
+   * @example
+   * ```ts
+   * import { setDefaultResultOrder } from "node:dns";
+   *
+   * setDefaultResultOrder("ipv4first");
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function setDefaultResultOrder(order: ResultOrder): void;
@@ -371,6 +631,12 @@ declare module "node:dns" {
    * Return the array of IP address strings currently configured for DNS resolution.
    *
    * @returns Array of DNS server IP strings.
+   * @example
+   * ```ts
+   * import { getServers } from "node:dns";
+   *
+   * console.log(getServers());
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function getServers(): string[];
@@ -379,6 +645,12 @@ declare module "node:dns" {
    * Replace the array of DNS server IP addresses used by default queries.
    *
    * @param servers Array of IPv4 or IPv6 server strings (with optional `:port`).
+   * @example
+   * ```ts
+   * import { setServers } from "node:dns";
+   *
+   * setServers(["1.1.1.1", "8.8.8.8"]);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function setServers(servers: readonly string[]): void;
@@ -388,6 +660,30 @@ declare module "node:dns" {
    *
    * @param hostname Hostname or IP literal to resolve.
    * @param callback Callback invoked with `(err, address, family)`.
+   * @example
+   * ```ts
+   * import { lookup } from "node:dns";
+   *
+   * lookup("localhost", (err, address, family) => {
+   *   if (!err) console.log(address, family);
+   * });
+   * ```
+   * @example
+   * ```ts
+   * import { lookup } from "node:dns";
+   *
+   * lookup("localhost", 4, (err, address, family) => {
+   *   if (!err) console.log(address, family);
+   * });
+   * ```
+   * @example
+   * ```ts
+   * import { lookup } from "node:dns";
+   *
+   * lookup("localhost", { all: true }, (err, addresses) => {
+   *   if (!err) console.log(addresses);
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function lookup(
@@ -440,6 +736,14 @@ declare module "node:dns" {
    * @param address IPv4 or IPv6 address string.
    * @param port Numeric port (`0..=65535`).
    * @param callback Callback invoked with `(err, hostname, service)`.
+   * @example
+   * ```ts
+   * import { lookupService } from "node:dns";
+   *
+   * lookupService("127.0.0.1", 80, (err, hostname, service) => {
+   *   if (!err) console.log(hostname, service);
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function lookupService(
@@ -453,6 +757,22 @@ declare module "node:dns" {
    *
    * @param hostname Domain name to query.
    * @param callback Callback invoked with `(err, addresses)`.
+   * @example
+   * ```ts
+   * import { resolve } from "node:dns";
+   *
+   * resolve("example.com", (err, addresses) => {
+   *   if (!err) console.log(addresses);
+   * });
+   * ```
+   * @example
+   * ```ts
+   * import { resolve } from "node:dns";
+   *
+   * resolve("example.com", "TXT", (err, records) => {
+   *   if (!err) console.log(records);
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function resolve(
@@ -473,7 +793,27 @@ declare module "node:dns" {
     callback: (err: Error | null, addresses: unknown) => void,
   ): void;
 
-  /** Resolve IPv4 (`A`) records for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve IPv4 (`A`) records for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolve4 } from "node:dns";
+   *
+   * resolve4("example.com", (err, addresses) => {
+   *   if (!err) console.log(addresses);
+   * });
+   * ```
+   * @example
+   * ```ts
+   * import { resolve4 } from "node:dns";
+   *
+   * resolve4("example.com", { ttl: true }, (err, records) => {
+   *   if (!err) console.log(records);
+   * });
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolve4(
     hostname: string,
     callback: (err: Error | null, addresses: string[]) => void,
@@ -485,7 +825,27 @@ declare module "node:dns" {
     callback: (err: Error | null, addresses: string[] | RecordWithTtl[]) => void,
   ): void;
 
-  /** Resolve IPv6 (`AAAA`) records for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve IPv6 (`AAAA`) records for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolve6 } from "node:dns";
+   *
+   * resolve6("example.com", (err, addresses) => {
+   *   if (!err) console.log(addresses);
+   * });
+   * ```
+   * @example
+   * ```ts
+   * import { resolve6 } from "node:dns";
+   *
+   * resolve6("example.com", { ttl: true }, (err, records) => {
+   *   if (!err) console.log(records);
+   * });
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolve6(
     hostname: string,
     callback: (err: Error | null, addresses: string[]) => void,
@@ -497,61 +857,181 @@ declare module "node:dns" {
     callback: (err: Error | null, addresses: string[] | RecordWithTtl[]) => void,
   ): void;
 
-  /** Resolve all available (`ANY`) records for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve all available (`ANY`) records for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolveAny } from "node:dns";
+   *
+   * resolveAny("example.com", (err, records) => {
+   *   if (!err) console.log(records);
+   * });
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolveAny(
     hostname: string,
     callback: (err: Error | null, addresses: AnyRecord[]) => void,
   ): void;
 
-  /** Resolve `CNAME` records for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve `CNAME` records for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolveCname } from "node:dns";
+   *
+   * resolveCname("www.example.com", (err, aliases) => {
+   *   if (!err) console.log(aliases);
+   * });
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolveCname(
     hostname: string,
     callback: (err: Error | null, addresses: string[]) => void,
   ): void;
 
-  /** Resolve `MX` records for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve `MX` records for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolveMx } from "node:dns";
+   *
+   * resolveMx("example.com", (err, records) => {
+   *   if (!err) console.log(records);
+   * });
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolveMx(
     hostname: string,
     callback: (err: Error | null, addresses: MxRecord[]) => void,
   ): void;
 
-  /** Resolve `NAPTR` records for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve `NAPTR` records for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolveNaptr } from "node:dns";
+   *
+   * resolveNaptr("example.com", (err, records) => {
+   *   if (!err) console.log(records);
+   * });
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolveNaptr(
     hostname: string,
     callback: (err: Error | null, addresses: NaptrRecord[]) => void,
   ): void;
 
-  /** Resolve `NS` records for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve `NS` records for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolveNs } from "node:dns";
+   *
+   * resolveNs("example.com", (err, nameservers) => {
+   *   if (!err) console.log(nameservers);
+   * });
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolveNs(
     hostname: string,
     callback: (err: Error | null, addresses: string[]) => void,
   ): void;
 
-  /** Resolve `PTR` records for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve `PTR` records for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolvePtr } from "node:dns";
+   *
+   * resolvePtr("1.0.0.127.in-addr.arpa", (err, names) => {
+   *   if (!err) console.log(names);
+   * });
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolvePtr(
     hostname: string,
     callback: (err: Error | null, addresses: string[]) => void,
   ): void;
 
-  /** Resolve the `SOA` record for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve the `SOA` record for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolveSoa } from "node:dns";
+   *
+   * resolveSoa("example.com", (err, soa) => {
+   *   if (!err) console.log(soa.nsname, soa.serial);
+   * });
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolveSoa(
     hostname: string,
     callback: (err: Error | null, address: SoaRecord) => void,
   ): void;
 
-  /** Resolve `SRV` records for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve `SRV` records for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolveSrv } from "node:dns";
+   *
+   * resolveSrv("_xmpp._tcp.example.com", (err, records) => {
+   *   if (!err) console.log(records);
+   * });
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolveSrv(
     hostname: string,
     callback: (err: Error | null, addresses: SrvRecord[]) => void,
   ): void;
 
-  /** Resolve `TXT` records for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve `TXT` records for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolveTxt } from "node:dns";
+   *
+   * resolveTxt("example.com", (err, records) => {
+   *   if (!err) console.log(records);
+   * });
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolveTxt(
     hostname: string,
     callback: (err: Error | null, addresses: string[][]) => void,
   ): void;
 
-  /** Reverse-resolve IP address `ip` to hostnames. @since 0.0.0-alpha.2 */
+  /**
+   * Reverse-resolve IP address `ip` to hostnames.
+   *
+   * @example
+   * ```ts
+   * import { reverse } from "node:dns";
+   *
+   * reverse("127.0.0.1", (err, hostnames) => {
+   *   if (!err) console.log(hostnames);
+   * });
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function reverse(
     ip: string,
     callback: (err: Error | null, hostnames: string[]) => void,

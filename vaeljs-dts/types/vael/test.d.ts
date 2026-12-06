@@ -128,6 +128,13 @@ declare module "vael:test" {
      *
      * @param message Summary failure message.
      * @param failures Individual formatted failure strings.
+     * @example
+     * ```ts
+     * import { TestFailureError } from "vael:test";
+     *
+     * const err = new TestFailureError("1 test failed", ["math: expected 4, got 5"]);
+     * console.log(err.code, err.failures.length); // "VAEL_TEST_FAILURES" 1
+     * ```
      * @since 0.0.0-alpha.0
      */
     constructor(message: string, failures: string[]);
@@ -139,6 +146,32 @@ declare module "vael:test" {
    * @param name Non-blank test name.
    * @throws {TypeError} on invalid `name`.
    * @throws {Error} with `code` `"VAEL_TEST_DURING_RUN"` or `"VAEL_TEST_LIMIT"`.
+   * @example
+   * ```ts
+   * import assert from "vael:assert";
+   * import { test } from "vael:test";
+   *
+   * test("adds numbers", () => {
+   *   assert.strictEquals(1 + 2, 3);
+   * });
+   * ```
+   * @example
+   * ```ts
+   * import assert from "vael:assert";
+   * import { test } from "vael:test";
+   *
+   * test("completes within timeout", async () => {
+   *   const value = await Promise.resolve("ok");
+   *   assert.strictEquals(value, "ok");
+   * }, { timeout: 5000 });
+   * ```
+   * @example
+   * ```ts
+   * import { test } from "vael:test";
+   *
+   * // Register a pending test (marks the run failed until implemented)
+   * test("todo: handle edge case");
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function test(name: string): void;

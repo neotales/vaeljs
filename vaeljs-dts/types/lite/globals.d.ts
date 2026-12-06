@@ -42,6 +42,10 @@ interface VaelConsole {
    * Write formatted debug arguments separated by spaces to stdout, followed by a newline.
    *
    * @param args Values to format and write to stdout.
+   * @example
+   * ```ts
+   * console.debug("cache hit:", "user:1");
+   * ```
    * @since 0.0.0-alpha.0
    */
   debug(...args: unknown[]): void;
@@ -50,6 +54,10 @@ interface VaelConsole {
    * Write formatted informational arguments separated by spaces to stdout, followed by a newline.
    *
    * @param args Values to format and write to stdout.
+   * @example
+   * ```ts
+   * console.info("server ready");
+   * ```
    * @since 0.0.0-alpha.0
    */
   info(...args: unknown[]): void;
@@ -58,6 +66,10 @@ interface VaelConsole {
    * Write formatted warning arguments separated by spaces to stderr, followed by a newline.
    *
    * @param args Values to format and write to stderr.
+   * @example
+   * ```ts
+   * console.warn("retrying connection");
+   * ```
    * @since 0.0.0-alpha.0
    */
   warn(...args: unknown[]): void;
@@ -85,7 +97,7 @@ interface VaelConsole {
 interface VaelBuiltInModuleMap {
   /** Built-in `vael:ansi` module object. @since 0.0.0-alpha.2 */
   "vael:ansi": typeof import("vael:ansi");
-  /** Built-in `vael:archive` synchronous module object. @since 0.0.0-alpha.2 */
+  /** Built-in `vael:archive` module object. @since 0.0.0-alpha.2 */
   "vael:archive": typeof import("vael:archive");
   /** Built-in `vael:assert` callable assertion object. @since 0.0.0-alpha.0 */
   "vael:assert": typeof import("vael:assert")["default"];
@@ -95,13 +107,13 @@ interface VaelBuiltInModuleMap {
   "vael:concurrency": typeof import("vael:concurrency");
   /** Built-in `vael:console` live console object. @since 0.0.0-alpha.0 */
   "vael:console": typeof import("vael:console")["default"];
-  /** Built-in `vael:crypto` synchronous module object. @since 0.0.0-alpha.0 */
+  /** Built-in `vael:crypto` module object. @since 0.0.0-alpha.0 */
   "vael:crypto": typeof import("vael:crypto");
   /** Built-in `vael:error` module object. @since 0.0.0-alpha.5 */
   "vael:error": typeof import("vael:error");
-  /** Built-in `vael:exec` synchronous module object. @since 0.0.0-alpha.2 */
+  /** Built-in `vael:exec` module object. @since 0.0.0-alpha.2 */
   "vael:exec": typeof import("vael:exec");
-  /** Built-in `vael:fetch` synchronous module object. @since 0.0.0-alpha.2 */
+  /** Built-in `vael:fetch` module object. @since 0.0.0-alpha.2 */
   "vael:fetch": typeof import("vael:fetch");
   /** Built-in `vael:fmt` module object. @since 0.0.0-alpha.2 */
   "vael:fmt": typeof import("vael:fmt");
@@ -175,6 +187,11 @@ interface VaelGlobal {
    * ```ts
    * const os = Vael.getBuiltInModule("vael:os");
    * console.log(os.platform);
+   * ```
+   * @example
+   * ```ts
+   * const maybeMod = Vael.getBuiltInModule("vael:http");
+   * console.log(maybeMod === undefined); // true in vjs-lite
    * ```
    * @since 0.0.0-alpha.0
    */

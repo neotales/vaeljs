@@ -65,6 +65,18 @@ declare module "node:util" {
      * @param depth Maximum recursion depth (`null` for unlimited).
      * @param color Enable ANSI colors when `true`.
      * @returns Formatted representation of `object`.
+     * @example
+     * ```ts
+     * import { inspect } from "node:util";
+     *
+     * console.log(inspect({ a: { b: [1, 2] } }, false, 2, false));
+     * ```
+     * @example
+     * ```ts
+     * import { inspect } from "node:util";
+     *
+     * console.log(inspect({ user: "dev", roles: ["admin"] }, { depth: null, compact: true }));
+     * ```
      * @since 0.0.0-alpha.2
      */
     (object: unknown, showHidden?: boolean, depth?: number | null, color?: boolean): string;
@@ -96,6 +108,26 @@ declare module "node:util" {
      *
      * @param fn Callback-style function `(callback) => void`.
      * @returns Function returning `Promise<TResult>`.
+     * @example
+     * ```ts
+     * import { promisify } from "node:util";
+     *
+     * function getPort(cb: (err: unknown, port: number) => void): void {
+     *   cb(null, 8080);
+     * }
+     * const getPortAsync = promisify(getPort);
+     * console.log(await getPortAsync()); // 8080
+     * ```
+     * @example
+     * ```ts
+     * import { promisify } from "node:util";
+     *
+     * function addCb(a: number, b: number, cb: (err: unknown, sum: number) => void): void {
+     *   cb(null, a + b);
+     * }
+     * const addAsync = promisify(addCb);
+     * console.log(await addAsync(2, 3)); // 5
+     * ```
      * @since 0.0.0-alpha.2
      */
     <TResult>(fn: (callback: (err: unknown, result: TResult) => void) => void): () => Promise<TResult>;
@@ -304,81 +336,469 @@ declare module "node:util" {
    * @since 0.0.0-alpha.2
    */
   export interface UtilTypes {
-    /** Return `true` if `value` is an `ArrayBuffer` or `SharedArrayBuffer`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is an `ArrayBuffer` or `SharedArrayBuffer`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isAnyArrayBuffer(new ArrayBuffer(8))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isAnyArrayBuffer(value: unknown): value is ArrayBufferLike;
-    /** Return `true` if `value` is an `arguments` object. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is an `arguments` object.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * function check(..._args: unknown[]) {
+     *   console.log(types.isArgumentsObject(arguments)); // true
+     * }
+     * check(1, 2);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isArgumentsObject(value: unknown): boolean;
-    /** Return `true` if `value` is an `ArrayBuffer`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is an `ArrayBuffer`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isArrayBuffer(new ArrayBuffer(4))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isArrayBuffer(value: unknown): value is ArrayBuffer;
-    /** Return `true` if `value` is an `ArrayBufferView` (`TypedArray` or `DataView`). @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is an `ArrayBufferView` (`TypedArray` or `DataView`).
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isArrayBufferView(new Uint8Array(4))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isArrayBufferView(value: unknown): value is ArrayBufferView;
-    /** Return `true` if `value` is an `async` function. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is an `async` function.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isAsyncFunction(async () => {})); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isAsyncFunction(value: unknown): boolean;
-    /** Return `true` if `value` is a `BigInt64Array`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a `BigInt64Array`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isBigInt64Array(new BigInt64Array(2))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isBigInt64Array(value: unknown): value is BigInt64Array;
-    /** Return `true` if `value` is a `BigUint64Array`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a `BigUint64Array`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isBigUint64Array(new BigUint64Array(2))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isBigUint64Array(value: unknown): value is BigUint64Array;
-    /** Return `true` if `value` is a boxed `Boolean` object. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a boxed `Boolean` object.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isBooleanObject(new Boolean(true))); // true
+     * console.log(types.isBooleanObject(true)); // false
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isBooleanObject(value: unknown): boolean;
-    /** Return `true` if `value` is a boxed primitive object (`Boolean`, `Number`, `String`, `Symbol`, `BigInt`). @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a boxed primitive object (`Boolean`, `Number`, `String`, `Symbol`, `BigInt`).
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isBoxedPrimitive(new Number(42))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isBoxedPrimitive(value: unknown): boolean;
-    /** Return `true` if `value` is a `DataView`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a `DataView`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isDataView(new DataView(new ArrayBuffer(8)))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isDataView(value: unknown): value is DataView;
-    /** Return `true` if `value` is a `Date`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a `Date`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isDate(new Date())); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isDate(value: unknown): value is Date;
-    /** Return `true` if `value` is a `Float32Array`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a `Float32Array`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isFloat32Array(new Float32Array(4))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isFloat32Array(value: unknown): value is Float32Array;
-    /** Return `true` if `value` is a `Float64Array`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a `Float64Array`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isFloat64Array(new Float64Array(4))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isFloat64Array(value: unknown): value is Float64Array;
-    /** Return `true` if `value` is a generator function. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a generator function.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * function* gen() { yield 1; }
+     * console.log(types.isGeneratorFunction(gen)); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isGeneratorFunction(value: unknown): boolean;
-    /** Return `true` if `value` is a generator object. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a generator object.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * function* gen() { yield 1; }
+     * console.log(types.isGeneratorObject(gen())); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isGeneratorObject(value: unknown): boolean;
-    /** Return `true` if `value` is an `Int8Array`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is an `Int8Array`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isInt8Array(new Int8Array(4))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isInt8Array(value: unknown): value is Int8Array;
-    /** Return `true` if `value` is an `Int16Array`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is an `Int16Array`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isInt16Array(new Int16Array(4))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isInt16Array(value: unknown): value is Int16Array;
-    /** Return `true` if `value` is an `Int32Array`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is an `Int32Array`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isInt32Array(new Int32Array(4))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isInt32Array(value: unknown): value is Int32Array;
-    /** Return `true` if `value` is a `Map`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a `Map`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isMap(new Map())); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isMap(value: unknown): value is Map<unknown, unknown>;
-    /** Return `true` if `value` is a `Map` iterator. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a `Map` iterator.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isMapIterator(new Map().entries())); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isMapIterator(value: unknown): boolean;
-    /** Return `true` if `value` is an ES module namespace object. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is an ES module namespace object.
+     *
+     * @example
+     * ```ts
+     * import * as utilNs from "node:util";
+     *
+     * console.log(utilNs.types.isModuleNamespaceObject(utilNs)); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isModuleNamespaceObject(value: unknown): boolean;
-    /** Return `true` if `value` is a native `Error` instance. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a native `Error` instance.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isNativeError(new TypeError("bad"))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isNativeError(value: unknown): value is Error;
-    /** Return `true` if `value` is a boxed `Number` object. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a boxed `Number` object.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isNumberObject(new Number(1))); // true
+     * console.log(types.isNumberObject(1)); // false
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isNumberObject(value: unknown): boolean;
-    /** Return `true` if `value` is a native `Promise`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a native `Promise`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isPromise(Promise.resolve(1))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isPromise(value: unknown): value is Promise<unknown>;
-    /** Return `true` if `value` is a `Proxy`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a `Proxy`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isProxy(new Proxy({}, {}))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isProxy(value: unknown): boolean;
-    /** Return `true` if `value` is a `RegExp`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a `RegExp`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isRegExp(/abc/)); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isRegExp(value: unknown): value is RegExp;
-    /** Return `true` if `value` is a `Set`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a `Set`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isSet(new Set([1, 2]))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isSet(value: unknown): value is Set<unknown>;
-    /** Return `true` if `value` is a `Set` iterator. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a `Set` iterator.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isSetIterator(new Set().values())); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isSetIterator(value: unknown): boolean;
-    /** Return `true` if `value` is a `SharedArrayBuffer`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a `SharedArrayBuffer`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isSharedArrayBuffer(new SharedArrayBuffer(8))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isSharedArrayBuffer(value: unknown): value is SharedArrayBuffer;
-    /** Return `true` if `value` is a boxed `String` object. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a boxed `String` object.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isStringObject(new String("hi"))); // true
+     * console.log(types.isStringObject("hi")); // false
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isStringObject(value: unknown): boolean;
-    /** Return `true` if `value` is a boxed `Symbol` object. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a boxed `Symbol` object.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isSymbolObject(Object(Symbol("id")))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isSymbolObject(value: unknown): boolean;
-    /** Return `true` if `value` is a `TypedArray`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a `TypedArray`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isTypedArray(new Int16Array(4))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isTypedArray(value: unknown): value is ArrayBufferView;
-    /** Return `true` if `value` is a `Uint8Array`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a `Uint8Array`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isUint8Array(new Uint8Array(4))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isUint8Array(value: unknown): value is Uint8Array;
-    /** Return `true` if `value` is a `Uint8ClampedArray`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a `Uint8ClampedArray`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isUint8ClampedArray(new Uint8ClampedArray(4))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isUint8ClampedArray(value: unknown): value is Uint8ClampedArray;
-    /** Return `true` if `value` is a `Uint16Array`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a `Uint16Array`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isUint16Array(new Uint16Array(4))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isUint16Array(value: unknown): value is Uint16Array;
-    /** Return `true` if `value` is a `Uint32Array`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a `Uint32Array`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isUint32Array(new Uint32Array(4))); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isUint32Array(value: unknown): value is Uint32Array;
-    /** Return `true` if `value` is a `WeakMap`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a `WeakMap`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isWeakMap(new WeakMap())); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isWeakMap(value: unknown): value is WeakMap<object, unknown>;
-    /** Return `true` if `value` is a `WeakSet`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if `value` is a `WeakSet`.
+     *
+     * @example
+     * ```ts
+     * import { types } from "node:util";
+     *
+     * console.log(types.isWeakSet(new WeakSet())); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isWeakSet(value: unknown): value is WeakSet<object>;
   }
 
@@ -388,6 +808,18 @@ declare module "node:util" {
    * @param format Format template or first value to format.
    * @param param Additional values interpolated or appended to the output.
    * @returns Formatted string.
+   * @example
+   * ```ts
+   * import { format } from "node:util";
+   *
+   * console.log(format("%s:%d", "port", 8080)); // "port:8080"
+   * ```
+   * @example
+   * ```ts
+   * import { format } from "node:util";
+   *
+   * console.log(format("items:", { count: 2 }, [1, 2]));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function format(format?: unknown, ...param: unknown[]): string;
@@ -399,6 +831,12 @@ declare module "node:util" {
    * @param format Format template or first value to format.
    * @param param Additional values interpolated or appended to the output.
    * @returns Formatted string.
+   * @example
+   * ```ts
+   * import { formatWithOptions } from "node:util";
+   *
+   * console.log(formatWithOptions({ colors: false, depth: 3 }, "data: %O", { nested: { ok: true } }));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function formatWithOptions(
@@ -427,6 +865,15 @@ declare module "node:util" {
    * @param fn Async function to wrap.
    * @returns Callback-style wrapper function.
    * @throws {TypeError} when `fn` is not a function.
+   * @example
+   * ```ts
+   * import { callbackify } from "node:util";
+   *
+   * const fn = callbackify(async (n: number) => n * 2);
+   * fn(21, (err, res) => {
+   *   if (!err) console.log(res); // 42
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function callbackify<TArgs extends any[], TResult>(
@@ -440,6 +887,13 @@ declare module "node:util" {
    * @param msg Deprecation warning message.
    * @param code Optional deprecation code (for example `"DEP0001"`).
    * @returns Wrapped function forwarding all arguments and `this`.
+   * @example
+   * ```ts
+   * import { deprecate } from "node:util";
+   *
+   * const oldApi = deprecate((x: number) => x + 1, "oldApi is deprecated", "DEP0001");
+   * console.log(oldApi(41)); // 42
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function deprecate<T extends (...args: any[]) => any>(
@@ -454,6 +908,16 @@ declare module "node:util" {
    * @param constructor Subclass constructor function.
    * @param superConstructor Superclass constructor function.
    * @throws {TypeError} when either argument is invalid.
+   * @example
+   * ```ts
+   * import { EventEmitter } from "node:events";
+   * import { inherits } from "node:util";
+   *
+   * function MyBus(this: EventEmitter) {
+   *   EventEmitter.call(this);
+   * }
+   * inherits(MyBus, EventEmitter);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function inherits(constructor: unknown, superConstructor: unknown): void;
@@ -464,6 +928,24 @@ declare module "node:util" {
    * @param config Optional argument vector, option schema, and parser flags.
    * @returns Parsed `values`, `positionals`, and optional `tokens`.
    * @throws {TypeError} on invalid configuration or unknown/malformed arguments in strict mode.
+   * @example
+   * ```ts
+   * import { parseArgs } from "node:util";
+   *
+   * const { values, positionals } = parseArgs({
+   *   args: ["-v", "--port", "3000", "serve"],
+   *   options: { verbose: { type: "boolean", short: "v" }, port: { type: "string" } },
+   *   allowPositionals: true,
+   * });
+   * console.log(values.verbose, values.port, positionals);
+   * ```
+   * @example
+   * ```ts
+   * import { parseArgs } from "node:util";
+   *
+   * const { tokens } = parseArgs({ args: ["--flag", "file.ts"], options: { flag: { type: "boolean" } }, allowPositionals: true, tokens: true });
+   * console.log(tokens?.length);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function parseArgs(config?: ParseArgsConfig): ParsedArgs;
@@ -475,6 +957,18 @@ declare module "node:util" {
    * @param text Input text to style.
    * @param options Optional stream validation settings.
    * @returns Styled string (or `text` unchanged when color is disabled).
+   * @example
+   * ```ts
+   * import { styleText } from "node:util";
+   *
+   * console.log(styleText("green", "ok"));
+   * ```
+   * @example
+   * ```ts
+   * import { styleText } from "node:util";
+   *
+   * console.log(styleText(["bold", "red"], "failed", { validateStream: false }));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function styleText(
@@ -489,6 +983,12 @@ declare module "node:util" {
    * @param str String potentially containing ANSI/VT control sequences.
    * @returns Plain string with control sequences stripped.
    * @throws {TypeError} when `str` is not a string.
+   * @example
+   * ```ts
+   * import { stripVTControlCharacters } from "node:util";
+   *
+   * console.log(stripVTControlCharacters("\x1b[31merror\x1b[0m")); // "error"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function stripVTControlCharacters(str: string): string;
@@ -510,6 +1010,13 @@ declare module "node:util" {
      *
      * @param input Input string (default `""`).
      * @returns Newly allocated UTF-8 byte array.
+     * @example
+     * ```ts
+     * import { TextEncoder } from "node:util";
+     *
+     * const encoder = new TextEncoder();
+     * console.log(encoder.encode("hi")); // Uint8Array(2) [ 104, 105 ]
+     * ```
      * @since 0.0.0-alpha.2
      */
     encode(input?: string): Uint8Array;
@@ -519,6 +1026,14 @@ declare module "node:util" {
      * @param source Input string to encode.
      * @param destination Destination buffer receiving UTF-8 bytes.
      * @returns Object reporting UTF-16 code units `read` and UTF-8 bytes `written`.
+     * @example
+     * ```ts
+     * import { TextEncoder } from "node:util";
+     *
+     * const encoder = new TextEncoder();
+     * const out = new Uint8Array(8);
+     * console.log(encoder.encodeInto("abc", out)); // { read: 3, written: 3 }
+     * ```
      * @since 0.0.0-alpha.2
      */
     encodeInto(source: string, destination: Uint8Array): { read: number; written: number };
@@ -554,6 +1069,13 @@ declare module "node:util" {
      * @param label Encoding label.
      * @param options Decoder options (`fatal`, `ignoreBOM`).
      * @throws {RangeError} when `label` is unsupported.
+     * @example
+     * ```ts
+     * import { TextDecoder } from "node:util";
+     *
+     * const decoder = new TextDecoder("utf-8", { fatal: true });
+     * console.log(decoder.encoding, decoder.fatal); // "utf-8", true
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(label?: string, options?: TextDecoderOptions);
@@ -564,6 +1086,13 @@ declare module "node:util" {
      * @param options Optional streaming flag.
      * @returns Decoded string.
      * @throws {TypeError} when `fatal` is `true` and input contains invalid byte sequences.
+     * @example
+     * ```ts
+     * import { TextDecoder } from "node:util";
+     *
+     * const decoder = new TextDecoder();
+     * console.log(decoder.decode(new Uint8Array([104, 105]))); // "hi"
+     * ```
      * @since 0.0.0-alpha.2
      */
     decode(input?: ArrayBufferView | ArrayBuffer, options?: TextDecodeOptions): string;
@@ -575,6 +1104,13 @@ declare module "node:util" {
    * @param val1 First value to compare.
    * @param val2 Second value to compare.
    * @returns `true` if deeply strictly equal, otherwise `false`.
+   * @example
+   * ```ts
+   * import { isDeepStrictEqual } from "node:util";
+   *
+   * console.log(isDeepStrictEqual({ a: [1, 2] }, { a: [1, 2] })); // true
+   * console.log(isDeepStrictEqual({ a: 1 }, { a: "1" })); // false
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isDeepStrictEqual(val1: unknown, val2: unknown): boolean;

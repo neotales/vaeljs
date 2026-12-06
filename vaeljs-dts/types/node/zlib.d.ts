@@ -66,30 +66,152 @@ declare module "node:zlib" {
   export interface ZlibStream {
     /** Number of bytes written to the underlying zlib engine. @since 0.0.0-alpha.2 */
     readonly bytesWritten: number;
-    /** Register a stream event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register a stream event listener.
+     *
+     * @example
+     * ```ts
+     * import { createGzip } from "node:zlib";
+     *
+     * const gzip = createGzip();
+     * gzip.on("data", (chunk) => console.log(chunk.length));
+     * gzip.end("hello");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     on(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Register a one-time stream event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register a one-time stream event listener.
+     *
+     * @example
+     * ```ts
+     * import { createGzip } from "node:zlib";
+     *
+     * const gzip = createGzip();
+     * gzip.once("end", () => console.log("done"));
+     * gzip.end("hello");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     once(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Remove a stream event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Remove a stream event listener.
+     *
+     * @example
+     * ```ts
+     * import { createGzip } from "node:zlib";
+     *
+     * const gzip = createGzip();
+     * const onData = () => {};
+     * gzip.on("data", onData);
+     * gzip.off("data", onData);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     off(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Pipe compressed/decompressed output into `destination`. @since 0.0.0-alpha.2 */
+    /**
+     * Pipe compressed/decompressed output into `destination`.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     * import { createGzip } from "node:zlib";
+     *
+     * const gzip = createGzip();
+     * gzip.pipe(new PassThrough());
+     * gzip.end("hello");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     pipe<T extends { write(chunk: any, ...args: any[]): any; end(...args: any[]): any }>(
       destination: T,
       options?: { end?: boolean },
     ): T;
-    /** Write input chunk to the compression stream. @since 0.0.0-alpha.2 */
+    /**
+     * Write input chunk to the compression stream.
+     *
+     * @example
+     * ```ts
+     * import { createGzip } from "node:zlib";
+     *
+     * const gzip = createGzip();
+     * gzip.write(new Uint8Array([1, 2, 3]));
+     * gzip.end();
+     * ```
+     * @example
+     * ```ts
+     * import { createGzip } from "node:zlib";
+     *
+     * const gzip = createGzip();
+     * gzip.write("hello", "utf8", () => console.log("chunk written"));
+     * gzip.end();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     write(chunk: InputType, callback?: (error?: Error | null) => void): boolean;
     /** Write input chunk with encoding to the compression stream. @since 0.0.0-alpha.2 */
     write(chunk: string, encoding: string, callback?: (error?: Error | null) => void): boolean;
-    /** Finish writing to the stream. @since 0.0.0-alpha.2 */
+    /**
+     * Finish writing to the stream.
+     *
+     * @example
+     * ```ts
+     * import { createGzip } from "node:zlib";
+     *
+     * const gzip = createGzip();
+     * gzip.end(() => console.log("flushed"));
+     * ```
+     * @example
+     * ```ts
+     * import { createGzip } from "node:zlib";
+     *
+     * const gzip = createGzip();
+     * gzip.end("final payload", () => console.log("done"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     end(callback?: () => void): this;
     /** Write final chunk and finish the stream. @since 0.0.0-alpha.2 */
     end(chunk: InputType, callback?: () => void): this;
-    /** Flush pending output from the zlib stream. @since 0.0.0-alpha.2 */
+    /**
+     * Flush pending output from the zlib stream.
+     *
+     * @example
+     * ```ts
+     * import { constants, createGzip } from "node:zlib";
+     *
+     * const gzip = createGzip();
+     * gzip.write("chunk");
+     * gzip.flush(constants.Z_SYNC_FLUSH, () => console.log("synced"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     flush(kind?: number | (() => void), callback?: () => void): void;
-    /** Close and release the underlying zlib state. @since 0.0.0-alpha.2 */
+    /**
+     * Close and release the underlying zlib state.
+     *
+     * @example
+     * ```ts
+     * import { createGzip } from "node:zlib";
+     *
+     * const gzip = createGzip();
+     * gzip.close(() => console.log("closed"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     close(callback?: () => void): void;
-    /** Destroy the stream. @since 0.0.0-alpha.2 */
+    /**
+     * Destroy the stream.
+     *
+     * @example
+     * ```ts
+     * import { createGzip } from "node:zlib";
+     *
+     * const gzip = createGzip();
+     * gzip.destroy();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     destroy(error?: Error): this;
   }
 
@@ -179,6 +301,20 @@ declare module "node:zlib" {
    * @param buf Input data.
    * @param options Optional compression parameters.
    * @returns Gzip-compressed `Buffer` (`Uint8Array` subclass).
+   * @example
+   * ```ts
+   * import { gzipSync } from "node:zlib";
+   *
+   * const compressed = gzipSync("hello vaeljs");
+   * console.log(compressed.byteLength);
+   * ```
+   * @example
+   * ```ts
+   * import { constants, gzipSync } from "node:zlib";
+   *
+   * const compressed = gzipSync("payload", { level: constants.Z_BEST_COMPRESSION });
+   * console.log(compressed.byteLength);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function gzipSync(buf: InputType, options?: ZlibOptions): Uint8Array;
@@ -188,6 +324,13 @@ declare module "node:zlib" {
    * @param buf Gzip-compressed input data.
    * @param options Optional decompression parameters.
    * @returns Decompressed `Buffer` (`Uint8Array` subclass).
+   * @example
+   * ```ts
+   * import { gunzipSync, gzipSync } from "node:zlib";
+   *
+   * const raw = gunzipSync(gzipSync("hello"));
+   * console.log(new TextDecoder().decode(raw)); // "hello"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function gunzipSync(buf: InputType, options?: ZlibOptions): Uint8Array;
@@ -197,6 +340,13 @@ declare module "node:zlib" {
    * @param buf Input data.
    * @param options Optional compression parameters.
    * @returns Deflate-compressed `Buffer` (`Uint8Array` subclass).
+   * @example
+   * ```ts
+   * import { deflateSync } from "node:zlib";
+   *
+   * const deflated = deflateSync("hello vaeljs");
+   * console.log(deflated.byteLength);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function deflateSync(buf: InputType, options?: ZlibOptions): Uint8Array;
@@ -206,6 +356,13 @@ declare module "node:zlib" {
    * @param buf Deflate-compressed input data.
    * @param options Optional decompression parameters.
    * @returns Decompressed `Buffer` (`Uint8Array` subclass).
+   * @example
+   * ```ts
+   * import { deflateSync, inflateSync } from "node:zlib";
+   *
+   * const raw = inflateSync(deflateSync("hello"));
+   * console.log(new TextDecoder().decode(raw)); // "hello"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function inflateSync(buf: InputType, options?: ZlibOptions): Uint8Array;
@@ -215,6 +372,13 @@ declare module "node:zlib" {
    * @param buf Input data.
    * @param options Optional compression parameters.
    * @returns Raw-deflate compressed `Buffer` (`Uint8Array` subclass).
+   * @example
+   * ```ts
+   * import { deflateRawSync } from "node:zlib";
+   *
+   * const rawDeflated = deflateRawSync("hello raw");
+   * console.log(rawDeflated.byteLength);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function deflateRawSync(buf: InputType, options?: ZlibOptions): Uint8Array;
@@ -224,6 +388,13 @@ declare module "node:zlib" {
    * @param buf Raw-deflate compressed input data.
    * @param options Optional decompression parameters.
    * @returns Decompressed `Buffer` (`Uint8Array` subclass).
+   * @example
+   * ```ts
+   * import { deflateRawSync, inflateRawSync } from "node:zlib";
+   *
+   * const raw = inflateRawSync(deflateRawSync("hello raw"));
+   * console.log(new TextDecoder().decode(raw)); // "hello raw"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function inflateRawSync(buf: InputType, options?: ZlibOptions): Uint8Array;
@@ -233,6 +404,13 @@ declare module "node:zlib" {
    * @param buf Compressed input data.
    * @param options Optional decompression parameters.
    * @returns Decompressed `Buffer` (`Uint8Array` subclass).
+   * @example
+   * ```ts
+   * import { gzipSync, unzipSync } from "node:zlib";
+   *
+   * const raw = unzipSync(gzipSync("auto-detected"));
+   * console.log(new TextDecoder().decode(raw));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function unzipSync(buf: InputType, options?: ZlibOptions): Uint8Array;
@@ -242,6 +420,14 @@ declare module "node:zlib" {
    * @param data Input bytes or UTF-8 string.
    * @param value Optional initial CRC-32 seed (for incremental updates).
    * @returns Unsigned 32-bit CRC-32 integer.
+   * @example
+   * ```ts
+   * import { crc32 } from "node:zlib";
+   *
+   * const first = crc32("hello ");
+   * const full = crc32("world", first);
+   * console.log(full === crc32("hello world")); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function crc32(data: InputType, value?: number): number;
@@ -251,6 +437,22 @@ declare module "node:zlib" {
    *
    * @param buf Input data.
    * @param callback Callback receiving `(err, result)`.
+   * @example
+   * ```ts
+   * import { gzip } from "node:zlib";
+   *
+   * gzip("hello", (err, result) => {
+   *   if (!err) console.log(result.byteLength);
+   * });
+   * ```
+   * @example
+   * ```ts
+   * import { constants, gzip } from "node:zlib";
+   *
+   * gzip("hello", { level: constants.Z_BEST_SPEED }, (err, result) => {
+   *   if (!err) console.log(result.byteLength);
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function gzip(buf: InputType, callback: CompressCallback): void;
@@ -269,6 +471,22 @@ declare module "node:zlib" {
    *
    * @param buf Gzip-compressed input data.
    * @param callback Callback receiving `(err, result)`.
+   * @example
+   * ```ts
+   * import { gunzip, gzipSync } from "node:zlib";
+   *
+   * gunzip(gzipSync("hello"), (err, result) => {
+   *   if (!err) console.log(new TextDecoder().decode(result));
+   * });
+   * ```
+   * @example
+   * ```ts
+   * import { gunzip, gzipSync } from "node:zlib";
+   *
+   * gunzip(gzipSync("hello"), { maxOutputLength: 1024 }, (err, result) => {
+   *   if (!err) console.log(result.byteLength);
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function gunzip(buf: InputType, callback: CompressCallback): void;
@@ -287,6 +505,22 @@ declare module "node:zlib" {
    *
    * @param buf Input data.
    * @param callback Callback receiving `(err, result)`.
+   * @example
+   * ```ts
+   * import { deflate } from "node:zlib";
+   *
+   * deflate("hello", (err, result) => {
+   *   if (!err) console.log(result.byteLength);
+   * });
+   * ```
+   * @example
+   * ```ts
+   * import { constants, deflate } from "node:zlib";
+   *
+   * deflate("hello", { level: constants.Z_BEST_COMPRESSION }, (err, result) => {
+   *   if (!err) console.log(result.byteLength);
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function deflate(buf: InputType, callback: CompressCallback): void;
@@ -305,6 +539,22 @@ declare module "node:zlib" {
    *
    * @param buf Deflate-compressed input data.
    * @param callback Callback receiving `(err, result)`.
+   * @example
+   * ```ts
+   * import { deflateSync, inflate } from "node:zlib";
+   *
+   * inflate(deflateSync("hello"), (err, result) => {
+   *   if (!err) console.log(new TextDecoder().decode(result));
+   * });
+   * ```
+   * @example
+   * ```ts
+   * import { deflateSync, inflate } from "node:zlib";
+   *
+   * inflate(deflateSync("hello"), { maxOutputLength: 1024 }, (err, result) => {
+   *   if (!err) console.log(result.byteLength);
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function inflate(buf: InputType, callback: CompressCallback): void;
@@ -323,6 +573,22 @@ declare module "node:zlib" {
    *
    * @param buf Input data.
    * @param callback Callback receiving `(err, result)`.
+   * @example
+   * ```ts
+   * import { deflateRaw } from "node:zlib";
+   *
+   * deflateRaw("hello", (err, result) => {
+   *   if (!err) console.log(result.byteLength);
+   * });
+   * ```
+   * @example
+   * ```ts
+   * import { constants, deflateRaw } from "node:zlib";
+   *
+   * deflateRaw("hello", { level: constants.Z_BEST_SPEED }, (err, result) => {
+   *   if (!err) console.log(result.byteLength);
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function deflateRaw(buf: InputType, callback: CompressCallback): void;
@@ -345,6 +611,22 @@ declare module "node:zlib" {
    *
    * @param buf Raw-deflate compressed input data.
    * @param callback Callback receiving `(err, result)`.
+   * @example
+   * ```ts
+   * import { deflateRawSync, inflateRaw } from "node:zlib";
+   *
+   * inflateRaw(deflateRawSync("hello"), (err, result) => {
+   *   if (!err) console.log(new TextDecoder().decode(result));
+   * });
+   * ```
+   * @example
+   * ```ts
+   * import { deflateRawSync, inflateRaw } from "node:zlib";
+   *
+   * inflateRaw(deflateRawSync("hello"), { maxOutputLength: 1024 }, (err, result) => {
+   *   if (!err) console.log(result.byteLength);
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function inflateRaw(buf: InputType, callback: CompressCallback): void;
@@ -367,6 +649,22 @@ declare module "node:zlib" {
    *
    * @param buf Compressed input data.
    * @param callback Callback receiving `(err, result)`.
+   * @example
+   * ```ts
+   * import { gzipSync, unzip } from "node:zlib";
+   *
+   * unzip(gzipSync("hello"), (err, result) => {
+   *   if (!err) console.log(new TextDecoder().decode(result));
+   * });
+   * ```
+   * @example
+   * ```ts
+   * import { deflateSync, unzip } from "node:zlib";
+   *
+   * unzip(deflateSync("hello"), { maxOutputLength: 1024 }, (err, result) => {
+   *   if (!err) console.log(result.byteLength);
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function unzip(buf: InputType, callback: CompressCallback): void;
@@ -385,6 +683,14 @@ declare module "node:zlib" {
    *
    * @param options Optional compression options.
    * @returns Gzip `ZlibStream` transform.
+   * @example
+   * ```ts
+   * import { createGzip } from "node:zlib";
+   *
+   * const gzip = createGzip();
+   * gzip.on("data", (chunk) => console.log(chunk.byteLength));
+   * gzip.end("streaming payload");
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function createGzip(options?: ZlibOptions): ZlibStream;
@@ -393,6 +699,14 @@ declare module "node:zlib" {
    *
    * @param options Optional decompression options.
    * @returns Gunzip `ZlibStream` transform.
+   * @example
+   * ```ts
+   * import { createGunzip, gzipSync } from "node:zlib";
+   *
+   * const gunzip = createGunzip();
+   * gunzip.on("data", (chunk) => console.log(new TextDecoder().decode(chunk)));
+   * gunzip.end(gzipSync("hello"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function createGunzip(options?: ZlibOptions): ZlibStream;
@@ -401,6 +715,14 @@ declare module "node:zlib" {
    *
    * @param options Optional compression options.
    * @returns Deflate `ZlibStream` transform.
+   * @example
+   * ```ts
+   * import { createDeflate } from "node:zlib";
+   *
+   * const deflate = createDeflate();
+   * deflate.on("data", (chunk) => console.log(chunk.byteLength));
+   * deflate.end("streaming payload");
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function createDeflate(options?: ZlibOptions): ZlibStream;
@@ -409,6 +731,14 @@ declare module "node:zlib" {
    *
    * @param options Optional decompression options.
    * @returns Inflate `ZlibStream` transform.
+   * @example
+   * ```ts
+   * import { createInflate, deflateSync } from "node:zlib";
+   *
+   * const inflate = createInflate();
+   * inflate.on("data", (chunk) => console.log(new TextDecoder().decode(chunk)));
+   * inflate.end(deflateSync("hello"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function createInflate(options?: ZlibOptions): ZlibStream;
@@ -417,6 +747,14 @@ declare module "node:zlib" {
    *
    * @param options Optional compression options.
    * @returns Raw deflate `ZlibStream` transform.
+   * @example
+   * ```ts
+   * import { createDeflateRaw } from "node:zlib";
+   *
+   * const deflateRaw = createDeflateRaw();
+   * deflateRaw.on("data", (chunk) => console.log(chunk.byteLength));
+   * deflateRaw.end("raw stream");
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function createDeflateRaw(options?: ZlibOptions): ZlibStream;
@@ -425,6 +763,14 @@ declare module "node:zlib" {
    *
    * @param options Optional decompression options.
    * @returns Raw inflate `ZlibStream` transform.
+   * @example
+   * ```ts
+   * import { createInflateRaw, deflateRawSync } from "node:zlib";
+   *
+   * const inflateRaw = createInflateRaw();
+   * inflateRaw.on("data", (chunk) => console.log(new TextDecoder().decode(chunk)));
+   * inflateRaw.end(deflateRawSync("raw stream"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function createInflateRaw(options?: ZlibOptions): ZlibStream;
@@ -433,6 +779,14 @@ declare module "node:zlib" {
    *
    * @param options Optional decompression options.
    * @returns Unzip `ZlibStream` transform.
+   * @example
+   * ```ts
+   * import { createUnzip, gzipSync } from "node:zlib";
+   *
+   * const unzip = createUnzip();
+   * unzip.on("data", (chunk) => console.log(new TextDecoder().decode(chunk)));
+   * unzip.end(gzipSync("hello"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function createUnzip(options?: ZlibOptions): ZlibStream;

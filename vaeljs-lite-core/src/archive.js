@@ -15,9 +15,13 @@
     const hostPackBytesSync = host.packBytesSync;
     const hostUnpackBytesSync = host.unpackBytesSync;
     const hostListSync = host.listSync;
+    const hostList = host.list;
     const hostReadEntrySync = host.readEntrySync;
+    const hostReadEntry = host.readEntry;
     const hostExtractSync = host.extractSync;
+    const hostExtract = host.extract;
     const hostCreateSync = host.createSync;
+    const hostCreate = host.create;
 
     function defineOwn(target, key, value, enumerable = true, writable = true) {
         const desc = objectCreate(null);
@@ -81,11 +85,25 @@
         return unwrapResult(hostListSync(path, options));
     }
 
+    async function list(path, options) {
+        if (arguments.length < 1 || arguments.length > 2) {
+            throw new makeTypeError("list takes one or two arguments");
+        }
+        return unwrapResult(await hostList(path, options));
+    }
+
     function readEntrySync(path, entryPath, options) {
         if (arguments.length < 2 || arguments.length > 3) {
             throw new makeTypeError("readEntrySync takes two or three arguments");
         }
         return unwrapResult(hostReadEntrySync(path, entryPath, options));
+    }
+
+    async function readEntry(path, entryPath, options) {
+        if (arguments.length < 2 || arguments.length > 3) {
+            throw new makeTypeError("readEntry takes two or three arguments");
+        }
+        return unwrapResult(await hostReadEntry(path, entryPath, options));
     }
 
     function extractSync(archivePath, destDir, options) {
@@ -95,6 +113,13 @@
         return unwrapResult(hostExtractSync(archivePath, destDir, options));
     }
 
+    async function extract(archivePath, destDir, options) {
+        if (arguments.length < 2 || arguments.length > 3) {
+            throw new makeTypeError("extract takes two or three arguments");
+        }
+        return unwrapResult(await hostExtract(archivePath, destDir, options));
+    }
+
     function createSync(destPath, sources, options) {
         if (arguments.length < 2 || arguments.length > 3) {
             throw new makeTypeError("createSync takes two or three arguments");
@@ -102,13 +127,24 @@
         return unwrapResult(hostCreateSync(destPath, sources, options));
     }
 
+    async function create(destPath, sources, options) {
+        if (arguments.length < 2 || arguments.length > 3) {
+            throw new makeTypeError("create takes two or three arguments");
+        }
+        return unwrapResult(await hostCreate(destPath, sources, options));
+    }
+
     const mod = objectCreate(null);
     defineOwn(mod, "ArchiveError", ArchiveError, true, false);
+    defineOwn(mod, "create", create, true, false);
     defineOwn(mod, "createSync", createSync, true, false);
     defineOwn(mod, "detectFormat", detectFormat, true, false);
+    defineOwn(mod, "extract", extract, true, false);
     defineOwn(mod, "extractSync", extractSync, true, false);
+    defineOwn(mod, "list", list, true, false);
     defineOwn(mod, "listSync", listSync, true, false);
     defineOwn(mod, "packBytesSync", packBytesSync, true, false);
+    defineOwn(mod, "readEntry", readEntry, true, false);
     defineOwn(mod, "readEntrySync", readEntrySync, true, false);
     defineOwn(mod, "unpackBytesSync", unpackBytesSync, true, false);
     return freeze(mod);

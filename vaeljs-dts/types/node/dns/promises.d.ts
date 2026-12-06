@@ -26,21 +26,112 @@ declare module "node:dns/promises" {
      * Construct a promise-based DNS `Resolver`.
      *
      * @param options Optional timeout and retry configuration.
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     *
+     * const resolver = new Resolver({ timeout: 2000, tries: 2 });
+     * resolver.setServers(["1.1.1.1"]);
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(options?: import("node:dns").ResolverOptions);
 
-    /** Cancel all outstanding DNS queries on this resolver. @since 0.0.0-alpha.2 */
+    /**
+     * Cancel all outstanding DNS queries on this resolver.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     *
+     * const resolver = new Resolver();
+     * const query = resolver.resolve4("example.com").catch(() => []);
+     * resolver.cancel();
+     * await query;
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     cancel(): void;
-    /** Return the list of configured DNS server IP addresses. @since 0.0.0-alpha.2 */
+    /**
+     * Return the list of configured DNS server IP addresses.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     *
+     * const resolver = new Resolver();
+     * console.log(resolver.getServers());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getServers(): string[];
-    /** Set the DNS server IP addresses used by this resolver. @since 0.0.0-alpha.2 */
+    /**
+     * Set the DNS server IP addresses used by this resolver.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     *
+     * const resolver = new Resolver();
+     * resolver.setServers(["8.8.8.8", "1.1.1.1"]);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setServers(servers: readonly string[]): void;
-    /** Set local source IPv4/IPv6 addresses for outgoing DNS queries. @since 0.0.0-alpha.2 */
+    /**
+     * Set local source IPv4/IPv6 addresses for outgoing DNS queries.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     *
+     * const resolver = new Resolver();
+     * resolver.setLocalAddress("0.0.0.0");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setLocalAddress(ipv4?: string, ipv6?: string): void;
-    /** Resolve DNS records of `rrtype` (default `"A"`) for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve DNS records of `rrtype` (default `"A"`) for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     *
+     * const resolver = new Resolver();
+     * console.log(await resolver.resolve("example.com"));
+     * ```
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     *
+     * const resolver = new Resolver();
+     * console.log(await resolver.resolve("example.com", "MX"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolve(hostname: string, rrtype?: string): Promise<unknown>;
-    /** Resolve IPv4 (`A`) records for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve IPv4 (`A`) records for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     *
+     * const resolver = new Resolver();
+     * const ips = await resolver.resolve4("example.com");
+     * console.log(ips);
+     * ```
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     *
+     * const resolver = new Resolver();
+     * const records = await resolver.resolve4("example.com", { ttl: true });
+     * console.log(records);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolve4(hostname: string): Promise<string[]>;
     /** Resolve IPv4 (`A`) records with TTL metadata when `options.ttl` is `true`. @since 0.0.0-alpha.2 */
     resolve4(
@@ -52,7 +143,27 @@ declare module "node:dns/promises" {
       hostname: string,
       options?: import("node:dns").ResolveOptions,
     ): Promise<string[] | import("node:dns").RecordWithTtl[]>;
-    /** Resolve IPv6 (`AAAA`) records for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve IPv6 (`AAAA`) records for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     *
+     * const resolver = new Resolver();
+     * const ips = await resolver.resolve6("example.com");
+     * console.log(ips);
+     * ```
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     *
+     * const resolver = new Resolver();
+     * const records = await resolver.resolve6("example.com", { ttl: true });
+     * console.log(records);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolve6(hostname: string): Promise<string[]>;
     /** Resolve IPv6 (`AAAA`) records with TTL metadata when `options.ttl` is `true`. @since 0.0.0-alpha.2 */
     resolve6(
@@ -64,25 +175,136 @@ declare module "node:dns/promises" {
       hostname: string,
       options?: import("node:dns").ResolveOptions,
     ): Promise<string[] | import("node:dns").RecordWithTtl[]>;
-    /** Resolve `ANY` records for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve `ANY` records for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     *
+     * const resolver = new Resolver();
+     * console.log(await resolver.resolveAny("example.com"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolveAny(hostname: string): Promise<import("node:dns").AnyRecord[]>;
-    /** Resolve `CNAME` records for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve `CNAME` records for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     *
+     * const resolver = new Resolver();
+     * console.log(await resolver.resolveCname("www.example.com"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolveCname(hostname: string): Promise<string[]>;
-    /** Resolve `MX` records for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve `MX` records for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     *
+     * const resolver = new Resolver();
+     * console.log(await resolver.resolveMx("example.com"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolveMx(hostname: string): Promise<import("node:dns").MxRecord[]>;
-    /** Resolve `NAPTR` records for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve `NAPTR` records for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     *
+     * const resolver = new Resolver();
+     * console.log(await resolver.resolveNaptr("example.com"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolveNaptr(hostname: string): Promise<import("node:dns").NaptrRecord[]>;
-    /** Resolve `NS` records for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve `NS` records for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     *
+     * const resolver = new Resolver();
+     * console.log(await resolver.resolveNs("example.com"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolveNs(hostname: string): Promise<string[]>;
-    /** Resolve `PTR` records for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve `PTR` records for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     *
+     * const resolver = new Resolver();
+     * console.log(await resolver.resolvePtr("1.0.0.127.in-addr.arpa"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolvePtr(hostname: string): Promise<string[]>;
-    /** Resolve `SOA` record for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve `SOA` record for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     *
+     * const resolver = new Resolver();
+     * const soa = await resolver.resolveSoa("example.com");
+     * console.log(soa.nsname, soa.serial);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolveSoa(hostname: string): Promise<import("node:dns").SoaRecord>;
-    /** Resolve `SRV` records for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve `SRV` records for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     *
+     * const resolver = new Resolver();
+     * console.log(await resolver.resolveSrv("_xmpp._tcp.example.com"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolveSrv(hostname: string): Promise<import("node:dns").SrvRecord[]>;
-    /** Resolve `TXT` records for `hostname`. @since 0.0.0-alpha.2 */
+    /**
+     * Resolve `TXT` records for `hostname`.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     *
+     * const resolver = new Resolver();
+     * console.log(await resolver.resolveTxt("example.com"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resolveTxt(hostname: string): Promise<string[][]>;
-    /** Reverse-resolve IP address `ip` to hostnames. @since 0.0.0-alpha.2 */
+    /**
+     * Reverse-resolve IP address `ip` to hostnames.
+     *
+     * @example
+     * ```ts
+     * import { Resolver } from "node:dns/promises";
+     *
+     * const resolver = new Resolver();
+     * console.log(await resolver.reverse("127.0.0.1"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     reverse(ip: string): Promise<string[]>;
   }
 
@@ -142,16 +364,56 @@ declare module "node:dns/promises" {
   /** DNS error code: error finding network parameters on Windows. @since 0.0.0-alpha.2 */
   export const ADDRGETNETWORKPARAMS: string;
 
-  /** Return the default result ordering used by `lookup()`. @since 0.0.0-alpha.2 */
+  /**
+   * Return the default result ordering used by `lookup()`.
+   *
+   * @example
+   * ```ts
+   * import { getDefaultResultOrder } from "node:dns/promises";
+   *
+   * console.log(getDefaultResultOrder());
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function getDefaultResultOrder(): import("node:dns").ResultOrder;
 
-  /** Set the default result ordering used by `lookup()`. @since 0.0.0-alpha.2 */
+  /**
+   * Set the default result ordering used by `lookup()`.
+   *
+   * @example
+   * ```ts
+   * import { setDefaultResultOrder } from "node:dns/promises";
+   *
+   * setDefaultResultOrder("verbatim");
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function setDefaultResultOrder(order: import("node:dns").ResultOrder): void;
 
-  /** Return the array of configured DNS server IP strings. @since 0.0.0-alpha.2 */
+  /**
+   * Return the array of configured DNS server IP strings.
+   *
+   * @example
+   * ```ts
+   * import { getServers } from "node:dns/promises";
+   *
+   * console.log(getServers());
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function getServers(): string[];
 
-  /** Replace the array of configured DNS server IP strings. @since 0.0.0-alpha.2 */
+  /**
+   * Replace the array of configured DNS server IP strings.
+   *
+   * @example
+   * ```ts
+   * import { setServers } from "node:dns/promises";
+   *
+   * setServers(["1.1.1.1", "8.8.8.8"]);
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function setServers(servers: readonly string[]): void;
 
   /**
@@ -160,6 +422,20 @@ declare module "node:dns/promises" {
    * @param hostname Hostname or IP literal.
    * @param options Lookup options with `all: true`.
    * @returns Promise resolving to an array of `LookupAddress` objects.
+   * @example
+   * ```ts
+   * import { lookup } from "node:dns/promises";
+   *
+   * const addresses = await lookup("localhost", { all: true });
+   * console.log(addresses);
+   * ```
+   * @example
+   * ```ts
+   * import { lookup } from "node:dns/promises";
+   *
+   * const { address, family } = await lookup("localhost", 4);
+   * console.log(address, family);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function lookup(
@@ -185,6 +461,13 @@ declare module "node:dns/promises" {
    * @param address IPv4 or IPv6 address string.
    * @param port Numeric port (`0..=65535`).
    * @returns Promise resolving to `{ hostname, service }`.
+   * @example
+   * ```ts
+   * import { lookupService } from "node:dns/promises";
+   *
+   * const info = await lookupService("127.0.0.1", 80);
+   * console.log(info.hostname, info.service);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function lookupService(
@@ -192,10 +475,42 @@ declare module "node:dns/promises" {
     port: number,
   ): Promise<{ hostname: string; service: string }>;
 
-  /** Resolve DNS records of `rrtype` (default `"A"`) for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve DNS records of `rrtype` (default `"A"`) for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolve } from "node:dns/promises";
+   *
+   * console.log(await resolve("example.com"));
+   * ```
+   * @example
+   * ```ts
+   * import { resolve } from "node:dns/promises";
+   *
+   * console.log(await resolve("example.com", "TXT"));
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolve(hostname: string, rrtype?: string): Promise<unknown>;
 
-  /** Resolve IPv4 (`A`) records for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve IPv4 (`A`) records for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolve4 } from "node:dns/promises";
+   *
+   * console.log(await resolve4("example.com"));
+   * ```
+   * @example
+   * ```ts
+   * import { resolve4 } from "node:dns/promises";
+   *
+   * console.log(await resolve4("example.com", { ttl: true }));
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolve4(hostname: string): Promise<string[]>;
   /** Resolve IPv4 (`A`) records with TTL metadata when `options.ttl` is `true`. @since 0.0.0-alpha.2 */
   export function resolve4(
@@ -208,7 +523,23 @@ declare module "node:dns/promises" {
     options?: import("node:dns").ResolveOptions,
   ): Promise<string[] | import("node:dns").RecordWithTtl[]>;
 
-  /** Resolve IPv6 (`AAAA`) records for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve IPv6 (`AAAA`) records for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolve6 } from "node:dns/promises";
+   *
+   * console.log(await resolve6("example.com"));
+   * ```
+   * @example
+   * ```ts
+   * import { resolve6 } from "node:dns/promises";
+   *
+   * console.log(await resolve6("example.com", { ttl: true }));
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolve6(hostname: string): Promise<string[]>;
   /** Resolve IPv6 (`AAAA`) records with TTL metadata when `options.ttl` is `true`. @since 0.0.0-alpha.2 */
   export function resolve6(
@@ -221,25 +552,126 @@ declare module "node:dns/promises" {
     options?: import("node:dns").ResolveOptions,
   ): Promise<string[] | import("node:dns").RecordWithTtl[]>;
 
-  /** Resolve `ANY` records for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve `ANY` records for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolveAny } from "node:dns/promises";
+   *
+   * console.log(await resolveAny("example.com"));
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolveAny(hostname: string): Promise<import("node:dns").AnyRecord[]>;
-  /** Resolve `CNAME` records for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve `CNAME` records for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolveCname } from "node:dns/promises";
+   *
+   * console.log(await resolveCname("www.example.com"));
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolveCname(hostname: string): Promise<string[]>;
-  /** Resolve `MX` records for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve `MX` records for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolveMx } from "node:dns/promises";
+   *
+   * console.log(await resolveMx("example.com"));
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolveMx(hostname: string): Promise<import("node:dns").MxRecord[]>;
-  /** Resolve `NAPTR` records for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve `NAPTR` records for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolveNaptr } from "node:dns/promises";
+   *
+   * console.log(await resolveNaptr("example.com"));
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolveNaptr(hostname: string): Promise<import("node:dns").NaptrRecord[]>;
-  /** Resolve `NS` records for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve `NS` records for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolveNs } from "node:dns/promises";
+   *
+   * console.log(await resolveNs("example.com"));
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolveNs(hostname: string): Promise<string[]>;
-  /** Resolve `PTR` records for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve `PTR` records for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolvePtr } from "node:dns/promises";
+   *
+   * console.log(await resolvePtr("1.0.0.127.in-addr.arpa"));
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolvePtr(hostname: string): Promise<string[]>;
-  /** Resolve `SOA` record for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve `SOA` record for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolveSoa } from "node:dns/promises";
+   *
+   * const soa = await resolveSoa("example.com");
+   * console.log(soa.nsname, soa.serial);
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolveSoa(hostname: string): Promise<import("node:dns").SoaRecord>;
-  /** Resolve `SRV` records for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve `SRV` records for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolveSrv } from "node:dns/promises";
+   *
+   * console.log(await resolveSrv("_xmpp._tcp.example.com"));
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolveSrv(hostname: string): Promise<import("node:dns").SrvRecord[]>;
-  /** Resolve `TXT` records for `hostname`. @since 0.0.0-alpha.2 */
+  /**
+   * Resolve `TXT` records for `hostname`.
+   *
+   * @example
+   * ```ts
+   * import { resolveTxt } from "node:dns/promises";
+   *
+   * console.log(await resolveTxt("example.com"));
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function resolveTxt(hostname: string): Promise<string[][]>;
-  /** Reverse-resolve IP address `ip` to hostnames. @since 0.0.0-alpha.2 */
+  /**
+   * Reverse-resolve IP address `ip` to hostnames.
+   *
+   * @example
+   * ```ts
+   * import { reverse } from "node:dns/promises";
+   *
+   * console.log(await reverse("127.0.0.1"));
+   * ```
+   * @since 0.0.0-alpha.2
+   */
   export function reverse(ip: string): Promise<string[]>;
 
   /**

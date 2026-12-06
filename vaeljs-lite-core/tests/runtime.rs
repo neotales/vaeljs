@@ -892,7 +892,7 @@ test("unhandled", () => {
     );
 }
 
-#[cfg(feature = "vael-test")]
+#[cfg(all(feature = "vael-test", not(feature = "timers")))]
 #[test]
 fn run_tests_rejects_timeout_option_explicitly_without_timers() {
     let mut runtime = Runtime::new().expect("runtime");
@@ -912,6 +912,47 @@ test("with timeout", () => {}, { timeout: 50 });
     assert!(
         message.contains("timer support is unavailable"),
         "{message}"
+    );
+}
+
+#[cfg(all(feature = "vael-test", feature = "timers", not(target_arch = "wasm32")))]
+#[test]
+fn run_tests_enforces_timeout_option_pass_and_failure() {
+    let start = std::time::Instant::now();
+    let mut runtime = Runtime::new().expect("runtime");
+    runtime
+        .run_source(
+            "memory.js",
+            r#"
+import test from "vael:test";
+import { sleep } from "vael:concurrency";
+
+test("fast test passes within timeout", async () => {
+    await sleep(5);
+}, { timeout: 500 });
+
+test("slow test fails on timeout", async () => {
+    await sleep(60_000);
+}, { timeout: 25 });
+"#,
+        )
+        .expect("register tests");
+    let report = runtime.run_tests().expect("run tests");
+    assert_eq!(report.total, 2);
+    assert_eq!(report.passed, 1);
+    assert_eq!(report.failed, 1);
+    assert!(
+        report
+            .failures
+            .iter()
+            .any(|line| line.contains("did not settle within 25 ms")),
+        "{:?}",
+        report.failures
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(3),
+        "timed-out test took {:?}",
+        start.elapsed()
     );
 }
 
@@ -968,7 +1009,7 @@ if (touched !== 0) {
         .expect("native promise observation");
 }
 
-#[cfg(feature = "vael-test")]
+#[cfg(all(feature = "vael-test", not(feature = "timers")))]
 #[test]
 fn run_tests_reports_unsettled_for_long_microtask_chain() {
     let mut runtime = Runtime::new().expect("runtime");
@@ -1006,7 +1047,7 @@ test("long microtask chain", () => {
     );
 }
 
-#[cfg(feature = "vael-test")]
+#[cfg(all(feature = "vael-test", not(feature = "timers")))]
 #[test]
 fn run_tests_reports_unsettled_for_non_converging_microtask_loop() {
     let mut runtime = Runtime::new().expect("runtime");
@@ -1072,7 +1113,7 @@ test("lone \ud800 name", () => {
     );
 }
 
-#[cfg(feature = "vael-test")]
+#[cfg(all(feature = "vael-test", not(feature = "timers")))]
 #[test]
 fn run_tests_fails_clearly_for_unresolved_promise() {
     let mut runtime = Runtime::new().expect("runtime");

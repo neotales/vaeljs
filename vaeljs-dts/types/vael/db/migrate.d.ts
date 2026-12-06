@@ -60,7 +60,23 @@ declare module "vael:db/migrate" {
   export interface MigrationDatabase {
     /** Native SQL dialect of this handle. @since 0.0.0-alpha.2 */
     readonly dialect: import("vael:db").DbDialect;
-    /** Close the database pool handle. @since 0.0.0-alpha.2 */
+    /**
+     * Close the database pool handle.
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     * import { status } from "vael:db/migrate";
+     *
+     * const db = await openSqlite(":memory:");
+     * try {
+     *   console.log((await status(db, "./migrations")).pending.length);
+     * } finally {
+     *   await db.close();
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     close(): Promise<void>;
   }
 
@@ -403,6 +419,16 @@ declare module "vael:db/migrate" {
    * @param opts Optional binding, baseline, and dialect options.
    * @returns Frozen array of validated `LoadedMigration` objects sorted by version.
    * @throws {DbError} (`"MIGRATION_INVALID"`, `"IO"`, `"INVALID_PARAM"`) on invalid files or bounds.
+   * @example
+   * ```ts
+   * import { loadMigrations } from "vael:db/migrate";
+   *
+   * const migrations = await loadMigrations("./migrations", {
+   *   bindings: { app_schema: "public" },
+   *   dialect: "postgres",
+   * });
+   * console.log(migrations.map((m) => `${m.version}_${m.name}`));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function loadMigrations(
@@ -417,6 +443,15 @@ declare module "vael:db/migrate" {
    * @param migrations Directory path or pre-loaded `LoadedMigration[]`.
    * @param opts Optional ledger, schema, module, and binding configuration.
    * @returns Read-only migration status snapshot.
+   * @example
+   * ```ts
+   * import { openSqlite } from "vael:db";
+   * import { status } from "vael:db/migrate";
+   *
+   * await using db = await openSqlite("./app.db");
+   * const state = await status(db, "./migrations");
+   * console.log(state.currentVersion, state.pending.length, state.healthy);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function status(
@@ -432,6 +467,17 @@ declare module "vael:db/migrate" {
    * @param migrations Directory path or pre-loaded `LoadedMigration[]`.
    * @param opts Optional direction (`"up"` | `"down"`), `step`, `to`, and ledger options.
    * @returns Ordered dry-run plan.
+   * @example
+   * ```ts
+   * import { openSqlite } from "vael:db";
+   * import { plan } from "vael:db/migrate";
+   *
+   * await using db = await openSqlite("./app.db");
+   * const dryRun = await plan(db, "./migrations", { direction: "up", step: 2 });
+   * for (const step of dryRun.steps) {
+   *   console.log(step.version, step.sql);
+   * }
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function plan(
@@ -447,6 +493,29 @@ declare module "vael:db/migrate" {
    * @param migrations Directory path or pre-loaded `LoadedMigration[]`.
    * @param opts Optional `step`, `to`, and ledger configuration.
    * @returns Applied migration summary.
+   * @example
+   * ```ts
+   * import { openSqlite } from "vael:db";
+   * import { up } from "vael:db/migrate";
+   *
+   * await using db = await openSqlite("./app.db");
+   * const result = await up(db, "./migrations");
+   * console.log("Head version:", result.currentVersion, "Applied:", result.applied.length);
+   * ```
+   * @example
+   * ```ts
+   * import { loadMigrations, up } from "vael:db/migrate";
+   *
+   * const migrations = await loadMigrations("./migrations", {
+   *   bindings: { tenant_schema: "billing" },
+   * });
+   * const result = await up("postgres://user:pass@127.0.0.1:5432/app", migrations, {
+   *   module: "billing",
+   *   step: 1,
+   *   bindings: { tenant_schema: "billing" },
+   * });
+   * console.log(result.applied);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function up(
@@ -462,6 +531,15 @@ declare module "vael:db/migrate" {
    * @param migrations Directory path or pre-loaded `LoadedMigration[]`.
    * @param opts Optional `step`, `to`, and ledger configuration.
    * @returns Reverted migration summary.
+   * @example
+   * ```ts
+   * import { openSqlite } from "vael:db";
+   * import { down } from "vael:db/migrate";
+   *
+   * await using db = await openSqlite("./app.db");
+   * const reverted = await down(db, "./migrations", { step: 1 });
+   * console.log("Reverted to:", reverted.currentVersion);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function down(
@@ -477,6 +555,16 @@ declare module "vael:db/migrate" {
    * @param target Optional `Database` handle, `DbConfig` object, or DSN string.
    * @param opts Optional ledger, schema, module, and binding configuration.
    * @returns Verification summary; throws `DbError` on drift, dirty state, or invalid files.
+   * @example
+   * ```ts
+   * import { openSqlite } from "vael:db";
+   * import { verify } from "vael:db/migrate";
+   *
+   * const offline = await verify("./migrations");
+   * await using db = await openSqlite("./app.db");
+   * const live = await verify("./migrations", db);
+   * console.log(offline.localCount, live.pendingCount);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function verify(
@@ -491,6 +579,15 @@ declare module "vael:db/migrate" {
    * @param target Open `Database` handle, `DbConfig` object, or DSN string.
    * @param opts Migration set, operator-verified outcome, and ledger options.
    * @throws {DbError} (`"UNSUPPORTED"`) on SQLite, PostgreSQL, and SQL Server.
+   * @example
+   * ```ts
+   * import { reconcile } from "vael:db/migrate";
+   *
+   * await reconcile("mysql://user:pass@127.0.0.1:3306/app", {
+   *   migrations: "./migrations",
+   *   outcome: "notApplied",
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function reconcile(target: MigrationTarget, opts: ReconcileOptions): Promise<void>;
@@ -501,6 +598,17 @@ declare module "vael:db/migrate" {
    * @param target Open `Database` handle, `DbConfig` object, or DSN string.
    * @param manifest Legacy migrations, baseline file or definition, and ledger options.
    * @throws {DbError} (`"UNSUPPORTED"`) on MySQL, MariaDB, and SQL Server.
+   * @example
+   * ```ts
+   * import { openSqlite } from "vael:db";
+   * import { flatten } from "vael:db/migrate";
+   *
+   * await using db = await openSqlite("./app.db");
+   * await flatten(db, {
+   *   legacy: "./migrations-legacy",
+   *   baseline: "./migrations/0010_baseline.up.sql",
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function flatten(target: MigrationTarget, manifest: FlattenOptions): Promise<void>;

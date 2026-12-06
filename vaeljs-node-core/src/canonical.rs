@@ -49,17 +49,18 @@ pub const SUPPORTED_NODE_MODULES: &[&str] = &[
 
 /// Canonical `node:*` module specifiers supported in the QuickJS (`vaeljs-lite`) runtime.
 ///
-/// Includes all synchronous/Web-compatible entries from [`SUPPORTED_NODE_MODULES`],
-/// excluding async-only Tier 1 modules (`"node:fs/promises"`, `"node:timers"`,
-/// `"node:timers/promises"`) and V8-only Tier 2 modules (`"node:net"`, `"node:tls"`,
-/// `"node:http"`, `"node:https"`, `"node:dns"`, `"node:dns/promises"`,
-/// `"node:readline"`, `"node:readline/promises"`, `"node:async_hooks"`).
+/// Includes all Tier 1 synchronous, Web-compatible, and worker-offloaded async
+/// entries from [`SUPPORTED_NODE_MODULES`], excluding V8-only Tier 2 modules
+/// (`"node:net"`, `"node:tls"`, `"node:http"`, `"node:https"`, `"node:dns"`,
+/// `"node:dns/promises"`, `"node:readline"`, `"node:readline/promises"`,
+/// `"node:async_hooks"`).
 pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = &[
     "node:path",
     "node:path/posix",
     "node:path/win32",
     "node:os",
     "node:fs",
+    "node:fs/promises",
     "node:process",
     "node:child_process",
     "node:url",
@@ -70,6 +71,8 @@ pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = &[
     "node:util/types",
     "node:assert",
     "node:assert/strict",
+    "node:timers",
+    "node:timers/promises",
     "node:stream",
     "node:stream/promises",
     "node:stream/web",
@@ -175,8 +178,9 @@ pub fn is_supported_node_module(specifier: &str) -> bool {
 /// use vaeljs_node_core::canonical::is_supported_lite_node_module;
 ///
 /// assert!(is_supported_lite_node_module("node:zlib"));
-/// assert!(!is_supported_lite_node_module("node:fs/promises"));
-/// assert!(!is_supported_lite_node_module("node:timers"));
+/// assert!(is_supported_lite_node_module("node:fs/promises"));
+/// assert!(is_supported_lite_node_module("node:timers"));
+/// assert!(!is_supported_lite_node_module("node:net"));
 /// ```
 #[must_use]
 pub fn is_supported_lite_node_module(specifier: &str) -> bool {
@@ -247,11 +251,8 @@ mod tests {
     #[test]
     fn lite_supported_list_matches_v8_minus_v8_only_modules() {
         assert_eq!(SUPPORTED_NODE_MODULES.len(), 39);
-        assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 27);
+        assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 30);
         let v8_only = [
-            "node:fs/promises",
-            "node:timers",
-            "node:timers/promises",
             "node:net",
             "node:tls",
             "node:http",

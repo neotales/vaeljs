@@ -94,6 +94,17 @@ declare module "vael:assert" {
      *
      * @param message Optional failure message.
      * @param options Optional operator, actual, and expected metadata.
+     * @example
+     * ```ts
+     * import { AssertionError } from "vael:assert";
+     *
+     * const err = new AssertionError("mismatch", {
+     *   operator: "strictEquals",
+     *   actual: 1,
+     *   expected: 2,
+     * });
+     * console.log(err.code, err.operator); // "VAEL_ASSERT" "strictEquals"
+     * ```
      * @since 0.0.0-alpha.0
      */
     constructor(message?: string, options?: AssertionErrorOptions);
@@ -112,6 +123,14 @@ declare module "vael:assert" {
      * @param message Optional failure message.
      * @throws {TypeError} when `message` is not a string or arity is wrong.
      * @throws {AssertionError} (`code = "VAEL_ASSERT"`) when `value` is falsy.
+     * @example
+     * ```ts
+     * import assert from "vael:assert";
+     *
+     * const port: number | undefined = 8080;
+     * assert(port !== undefined, "port is required");
+     * console.log(port);
+     * ```
      * @since 0.0.0-alpha.0
      */
     (value: unknown, message?: string): asserts value;
@@ -200,6 +219,12 @@ declare module "vael:assert" {
    * @param message Optional failure message.
    * @throws {TypeError} when `message` is not a string or arity is wrong.
    * @throws {AssertionError} (`code = "VAEL_ASSERT"`) when values are structurally equal.
+   * @example
+   * ```ts
+   * import { notEquals } from "vael:assert";
+   *
+   * notEquals({ a: 1 }, { a: 2 });
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function notEquals(actual: unknown, expected: unknown, message?: string): void;
@@ -230,6 +255,12 @@ declare module "vael:assert" {
    * @param message Optional failure message.
    * @throws {TypeError} when `message` is not a string or arity is wrong.
    * @throws {AssertionError} (`code = "VAEL_ASSERT"`) when `Object.is(actual, expected)` is true.
+   * @example
+   * ```ts
+   * import { notStrictEquals } from "vael:assert";
+   *
+   * notStrictEquals(-0, 0);
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function notStrictEquals(actual: unknown, expected: unknown, message?: string): void;
@@ -241,6 +272,14 @@ declare module "vael:assert" {
    * @returns Never returns normally.
    * @throws {TypeError} when `message` is not a string or arity is wrong.
    * @throws {AssertionError} always.
+   * @example
+   * ```ts
+   * import { fail } from "vael:assert";
+   *
+   * function assertNever(mode: never): never {
+   *   fail(`Unexpected mode: ${String(mode)}`);
+   * }
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function fail(message?: string): never;
@@ -263,6 +302,14 @@ declare module "vael:assert" {
    *
    * const err = throws(() => JSON.parse("{"), SyntaxError);
    * console.log(err.name);
+   * ```
+   * @example
+   * ```ts
+   * import { throws } from "vael:assert";
+   *
+   * throws(() => {
+   *   throw new Error("missing token");
+   * }, /missing token/);
    * ```
    * @since 0.0.0-alpha.0
    */
@@ -301,6 +348,13 @@ declare module "vael:assert" {
    * @returns The value returned by `callback`.
    * @throws {TypeError} on invalid arguments or Promise-returning callback.
    * @throws {AssertionError} (`code = "VAEL_ASSERT"`) when `callback` throws.
+   * @example
+   * ```ts
+   * import { doesNotThrow } from "vael:assert";
+   *
+   * const parsed = doesNotThrow(() => JSON.parse('{"ok":true}'));
+   * console.log(parsed.ok); // true
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function doesNotThrow<T>(callback: () => T, message?: string): T;
@@ -322,6 +376,12 @@ declare module "vael:assert" {
    * await rejects(async () => {
    *   throw new TypeError("bad input");
    * }, TypeError);
+   * ```
+   * @example
+   * ```ts
+   * import { rejects } from "vael:assert";
+   *
+   * await rejects(() => Promise.reject(new Error("connection refused")), /refused/);
    * ```
    * @since 0.0.0-alpha.0
    */
@@ -358,6 +418,13 @@ declare module "vael:assert" {
    * @returns Promise resolving to the fulfillment value of `callback`.
    * @throws {TypeError} when arguments are invalid.
    * @throws {AssertionError} (`code = "VAEL_ASSERT"`) when `callback` throws, rejects, or returns non-thenable.
+   * @example
+   * ```ts
+   * import { doesNotReject } from "vael:assert";
+   *
+   * const value = await doesNotReject(async () => 42);
+   * console.log(value); // 42
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function doesNotReject<T>(callback: () => PromiseLike<T>, message?: string): Promise<T>;

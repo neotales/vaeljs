@@ -18,7 +18,7 @@ fn escape_js_str(path: &Path) -> String {
 }
 
 #[test]
-fn all_27_lite_modules_import_and_rejects_v8_only_tier2_and_globals() {
+fn all_30_lite_modules_import_and_rejects_v8_only_tier2_and_globals() {
     run(r#"
 import dcDefault, {
     Channel,
@@ -115,8 +115,8 @@ for (const key of [
     strictEqual(globalThis[key], undefined, `globalThis.${key} must be undefined`);
 }
 
-// Dynamic import of all 27 Lite-supported node:* modules
-const all27 = [
+// Dynamic import of all 30 Lite-supported node:* modules
+const all30 = [
     "node:assert",
     "node:assert/strict",
     "node:buffer",
@@ -126,6 +126,7 @@ const all27 = [
     "node:diagnostics_channel",
     "node:events",
     "node:fs",
+    "node:fs/promises",
     "node:module",
     "node:os",
     "node:path",
@@ -139,24 +140,23 @@ const all27 = [
     "node:stream/promises",
     "node:stream/web",
     "node:string_decoder",
+    "node:timers",
+    "node:timers/promises",
     "node:tty",
     "node:url",
     "node:util",
     "node:util/types",
     "node:zlib",
 ];
-for (const spec of all27) {
+for (const spec of all30) {
     const ns = await import(spec);
     if (!ns || ns.default === undefined) {
         throw new Error(`dynamic import(${spec}) missing default export`);
     }
 }
 
-// V8-only Tier 1 and Tier 2 modules must be rejected on Lite
+// V8-only Tier 2 modules must be rejected on Lite
 for (const v8Only of [
-    "node:fs/promises",
-    "node:timers",
-    "node:timers/promises",
     "node:net",
     "node:tls",
     "node:http",
@@ -177,7 +177,7 @@ for (const v8Only of [
     strictEqual(loaded, false, `${v8Only} must be rejected on Lite`);
 }
 "#)
-    .expect("all 27 Lite modules and V8-only rejections");
+    .expect("all 30 Lite modules and V8-only rejections");
 }
 
 #[test]
@@ -317,11 +317,11 @@ import {{
     syncBuiltinESMExports,
 }} from "node:module";
 
-strictEqual(builtinModules.length, 27);
-for (const expected of ["fs", "path", "console", "diagnostics_channel", "perf_hooks", "tty", "module"]) {{
+strictEqual(builtinModules.length, 30);
+for (const expected of ["fs", "fs/promises", "path", "console", "diagnostics_channel", "perf_hooks", "timers", "timers/promises", "tty", "module"]) {{
     ok(builtinModules.includes(expected), `missing ${{expected}}`);
 }}
-for (const v8Only of ["http", "https", "net", "tls", "dns", "readline", "async_hooks", "fs/promises", "timers"]) {{
+for (const v8Only of ["http", "https", "net", "tls", "dns", "readline", "async_hooks"]) {{
     strictEqual(builtinModules.includes(v8Only), false, `Lite must not list ${{v8Only}}`);
 }}
 

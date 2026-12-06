@@ -117,6 +117,13 @@ declare module "vael:db" {
      * @param databaseKind Optional provider error category.
      * @param reason Optional static invalid-argument reason.
      * @param constraintKind Optional static constraint classification.
+     * @example
+     * ```ts
+     * import { DbError } from "vael:db";
+     *
+     * const err = new DbError("CARDINALITY", "Expected 1 row", "NoRows");
+     * console.log(err.code, err.databaseKind);
+     * ```
      * @since 0.0.0-alpha.0
      */
     constructor(
@@ -315,6 +322,13 @@ declare module "vael:db" {
      *
      * @param dialect Target SQL dialect.
      * @throws {DbError} (`"INVALID_PARAM"` or `"SQL"`) on invalid SQL or placeholder syntax.
+     * @example
+     * ```ts
+     * import { sql } from "vael:db";
+     *
+     * const frag = sql`SELECT * FROM users WHERE id = ${42}`;
+     * console.log(frag.toSql("postgres"));
+     * ```
      * @since 0.0.0-alpha.2
      */
     toSql(dialect: DbDialect): RenderedSql;
@@ -368,22 +382,89 @@ declare module "vael:db" {
    * @since 0.0.0-alpha.2
    */
   export interface AnySelectBuilder<out SelectedRow = DbRow> {
-    /** Render this query for `dialect` (or the bound handle's dialect). @since 0.0.0-alpha.2 */
+    /**
+     * Render this query for `dialect` (or the bound handle's dialect).
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").select("id", "name").where("active", true);
+     * console.log(q.toSql("postgres"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     toSql(dialect?: DbDialect): RenderedSql;
-    /** Execute and return all matching rows (bounded by `DbQueryOptions`). @since 0.0.0-alpha.2 */
+    /**
+     * Execute and return all matching rows (bounded by `DbQueryOptions`).
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const rows = await db.from("users").select("id", "name").all();
+     * console.log(rows);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     all(): Promise<SelectedRow[]>;
-    /** Execute with `LIMIT 1` and return the first row, or `null`. @since 0.0.0-alpha.2 */
+    /**
+     * Execute with `LIMIT 1` and return the first row, or `null`.
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const user = await db.from("users").where("email", "ada@example.com").first();
+     * console.log(user);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     first(): Promise<SelectedRow | null>;
     /**
      * Execute with `LIMIT 2` and return the single matching row.
      *
      * @throws {DbError} (`"CARDINALITY"` / `NoRows` or `TooManyRows`) unless exactly 1 row matches.
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const user = await db.from("users").where("id", 1).one();
+     * console.log(user);
+     * ```
      * @since 0.0.0-alpha.2
      */
     one(): Promise<SelectedRow>;
-    /** Execute an `EXISTS (...)` check and return whether at least one row matches. @since 0.0.0-alpha.2 */
+    /**
+     * Execute an `EXISTS (...)` check and return whether at least one row matches.
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const hasAdmin = await db.from("users").where("role", "admin").exists();
+     * console.log(hasAdmin);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     exists(): Promise<boolean>;
-    /** Execute `SELECT COUNT(*)` and return the row count. @since 0.0.0-alpha.2 */
+    /**
+     * Execute `SELECT COUNT(*)` and return the row count.
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const total = await db.from("users").where("active", true).count();
+     * console.log(total);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     count(): Promise<number | bigint>;
   }
 
@@ -395,18 +476,73 @@ declare module "vael:db" {
    */
   export interface AnyMutationBuilder<out ReturningRow = never> {
     readonly __vaelReturning?: ReturningRow;
-    /** Render this mutation query for `dialect` (or the bound handle's dialect). @since 0.0.0-alpha.2 */
+    /**
+     * Render this mutation query for `dialect` (or the bound handle's dialect).
+     *
+     * @example
+     * ```ts
+     * import { insertInto } from "vael:db";
+     *
+     * const q = insertInto("users").values({ name: "Ada" });
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     toSql(dialect?: DbDialect): RenderedSql;
-    /** Execute the mutation without `RETURNING` rows and return `{ rowsAffected }`. @since 0.0.0-alpha.2 */
+    /**
+     * Execute the mutation without `RETURNING` rows and return `{ rowsAffected }`.
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const res = await db.update("users").set("active", false).where("id", 5).execute();
+     * console.log(res.rowsAffected);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     execute(): Promise<DbExecuteResult>;
-    /** Execute with `RETURNING` and return all affected rows. @since 0.0.0-alpha.2 */
+    /**
+     * Execute with `RETURNING` and return all affected rows.
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const rows = await db.insertInto("users").values([{ name: "Ada" }, { name: "Grace" }]).returningAll().all();
+     * console.log(rows);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     all(): Promise<ReturningRow[]>;
-    /** Execute with `RETURNING` and return the first row, or `null`. @since 0.0.0-alpha.2 */
+    /**
+     * Execute with `RETURNING` and return the first row, or `null`.
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const row = await db.update("users").set("name", "Ada Lovelace").where("id", 1).returningAll().first();
+     * console.log(row);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     first(): Promise<ReturningRow | null>;
     /**
      * Execute with `RETURNING` and expect exactly one affected row.
      *
      * @throws {DbError} (`"CARDINALITY"` / `NoRows` or `TooManyRows`) unless exactly 1 row is returned.
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const created = await db.insertInto("users").values({ name: "Ada" }).returning("id").one();
+     * console.log(created.id);
+     * ```
      * @since 0.0.0-alpha.2
      */
     one(): Promise<ReturningRow>;
@@ -419,19 +555,101 @@ declare module "vael:db" {
    * @since 0.0.0-alpha.2
    */
   export interface ExprBuilder<Row = DbRow> {
-    /** Reference an unqualified column in `Row`. @since 0.0.0-alpha.2 */
+    /**
+     * Reference an unqualified column in `Row`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.gt(eb.col("age"), 18));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").join("orders", (eb) =>
+     *   eb.eq(eb.col("users", "id"), eb.col("orders", "user_id")),
+     * );
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     col<K extends keyof Row & string>(column: K): DbExpr<Row[K]>;
     /** Reference a table-qualified column (`table.column`). @since 0.0.0-alpha.2 */
     col(table: string, column: string): DbExpr<unknown>;
-    /** Bind a literal scalar, binary, or typed parameter value. @since 0.0.0-alpha.2 */
+    /**
+     * Bind a literal scalar, binary, or typed parameter value.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.gt(eb.lit(100), eb.col("score")));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     lit<V extends DbParamValue>(value: V): DbExpr<V>;
-    /** Alias for `lit(value)`: bind a parameter value. @since 0.0.0-alpha.2 */
+    /**
+     * Alias for `lit(value)`: bind a parameter value.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.eq("role", eb.val("admin")));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     val<V extends DbParamValue>(value: V): DbExpr<V>;
-    /** Emit a SQL `NULL` literal expression. @since 0.0.0-alpha.2 */
+    /**
+     * Emit a SQL `NULL` literal expression.
+     *
+     * @example
+     * ```ts
+     * import { update } from "vael:db";
+     *
+     * const q = update("users").set("name", "anon").where((eb) => eb.ne("name", eb.null()));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     null(): DbExpr<null>;
-    /** Reference `EXCLUDED.<column>` (or `VALUES(<column>)` on MySQL/MariaDB) in conflict updates. @since 0.0.0-alpha.2 */
+    /**
+     * Reference `EXCLUDED.<column>` (or `VALUES(<column>)` on MySQL/MariaDB) in conflict updates.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("counters").where((eb) => eb.gt(eb.excluded("total"), 0));
+     * console.log(q.toSql("postgres"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     excluded(column: string): DbExpr<unknown>;
-    /** Build `lhs = rhs`. @since 0.0.0-alpha.2 */
+    /**
+     * Build `lhs = rhs`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.eq("status", "active"));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.eq(eb.col("users", "id"), eb.lit(7)));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     eq<K extends keyof Row & string>(
       column: K,
       value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
@@ -441,7 +659,25 @@ declare module "vael:db" {
       lhs: DbExpr<unknown> | DbColumnRef | SqlFragment | string,
       rhs: DbExpr<unknown> | DbColumnRef | SqlFragment | DbParamValue,
     ): DbExpr<boolean>;
-    /** Build `lhs <> rhs`. @since 0.0.0-alpha.2 */
+    /**
+     * Build `lhs <> rhs`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.ne("role", "guest"));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.ne(eb.col("users", "status"), "deleted"));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     ne<K extends keyof Row & string>(
       column: K,
       value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
@@ -451,7 +687,25 @@ declare module "vael:db" {
       lhs: DbExpr<unknown> | DbColumnRef | SqlFragment | string,
       rhs: DbExpr<unknown> | DbColumnRef | SqlFragment | DbParamValue,
     ): DbExpr<boolean>;
-    /** Build `lhs < rhs`. @since 0.0.0-alpha.2 */
+    /**
+     * Build `lhs < rhs`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("orders").where((eb) => eb.lt("total", 100));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("orders").where((eb) => eb.lt(eb.col("paid"), eb.col("total")));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     lt<K extends keyof Row & string>(
       column: K,
       value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
@@ -461,7 +715,25 @@ declare module "vael:db" {
       lhs: DbExpr<unknown> | DbColumnRef | SqlFragment | string,
       rhs: DbExpr<unknown> | DbColumnRef | SqlFragment | DbParamValue,
     ): DbExpr<boolean>;
-    /** Build `lhs <= rhs`. @since 0.0.0-alpha.2 */
+    /**
+     * Build `lhs <= rhs`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("orders").where((eb) => eb.lte("retries", 3));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("orders").where((eb) => eb.lte(eb.col("discount"), eb.col("subtotal")));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     lte<K extends keyof Row & string>(
       column: K,
       value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
@@ -471,12 +743,41 @@ declare module "vael:db" {
       lhs: DbExpr<unknown> | DbColumnRef | SqlFragment | string,
       rhs: DbExpr<unknown> | DbColumnRef | SqlFragment | DbParamValue,
     ): DbExpr<boolean>;
-    /** Alias for `lte(lhs, rhs)`: build `lhs <= rhs`. @since 0.0.0-alpha.2 */
+    /**
+     * Alias for `lte(lhs, rhs)`: build `lhs <= rhs`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("orders").where((eb) => eb.le("retries", 3));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     le(
       lhs: DbExpr<unknown> | DbColumnRef | SqlFragment | string,
       rhs: DbExpr<unknown> | DbColumnRef | SqlFragment | DbParamValue,
     ): DbExpr<boolean>;
-    /** Build `lhs > rhs`. @since 0.0.0-alpha.2 */
+    /**
+     * Build `lhs > rhs`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.gt("age", 21));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.gt(eb.func("LENGTH", eb.col("name")), 3));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     gt<K extends keyof Row & string>(
       column: K,
       value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
@@ -486,7 +787,25 @@ declare module "vael:db" {
       lhs: DbExpr<unknown> | DbColumnRef | SqlFragment | string,
       rhs: DbExpr<unknown> | DbColumnRef | SqlFragment | DbParamValue,
     ): DbExpr<boolean>;
-    /** Build `lhs >= rhs`. @since 0.0.0-alpha.2 */
+    /**
+     * Build `lhs >= rhs`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.gte("score", 10));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("orders").having((eb) => eb.gte(eb.countAll(), 5));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     gte<K extends keyof Row & string>(
       column: K,
       value: Row[K] | DbExpr<Row[K]> | DbColumnRef | DbTypedParam,
@@ -496,28 +815,138 @@ declare module "vael:db" {
       lhs: DbExpr<unknown> | DbColumnRef | SqlFragment | string,
       rhs: DbExpr<unknown> | DbColumnRef | SqlFragment | DbParamValue,
     ): DbExpr<boolean>;
-    /** Alias for `gte(lhs, rhs)`: build `lhs >= rhs`. @since 0.0.0-alpha.2 */
+    /**
+     * Alias for `gte(lhs, rhs)`: build `lhs >= rhs`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.ge("score", 10));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     ge(
       lhs: DbExpr<unknown> | DbColumnRef | SqlFragment | string,
       rhs: DbExpr<unknown> | DbColumnRef | SqlFragment | DbParamValue,
     ): DbExpr<boolean>;
-    /** Build `lhs LIKE pattern`. @since 0.0.0-alpha.2 */
+    /**
+     * Build `lhs LIKE pattern`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.like("email", "%@example.com"));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.like(eb.col("users", "name"), "Ada%"));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     like<K extends keyof Row & string>(column: K, pattern: string | DbExpr<string>): DbExpr<boolean>;
     /** Build `lhs LIKE pattern`. @since 0.0.0-alpha.2 */
     like(lhs: DbExpr<unknown> | DbColumnRef | string, pattern: string | DbExpr<string>): DbExpr<boolean>;
-    /** Build `lhs NOT LIKE pattern`. @since 0.0.0-alpha.2 */
+    /**
+     * Build `lhs NOT LIKE pattern`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.notLike("email", "%@spam.test"));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     notLike(lhs: DbExpr<unknown> | DbColumnRef | string, pattern: string | DbExpr<string>): DbExpr<boolean>;
-    /** Build dialect-portable case-insensitive `ILIKE` (`ILIKE` on PostgreSQL, `LOWER(...) LIKE LOWER(...)` elsewhere). @since 0.0.0-alpha.2 */
+    /**
+     * Build dialect-portable case-insensitive `ILIKE` (`ILIKE` on PostgreSQL, `LOWER(...) LIKE LOWER(...)` elsewhere).
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.iLike("name", "%ada%"));
+     * console.log(q.toSql("postgres"));
+     * ```
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.iLike(eb.col("users", "email"), "%@EXAMPLE.COM"));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     iLike<K extends keyof Row & string>(column: K, pattern: string | DbExpr<string>): DbExpr<boolean>;
     /** Build dialect-portable case-insensitive `ILIKE`. @since 0.0.0-alpha.2 */
     iLike(lhs: DbExpr<unknown> | DbColumnRef | string, pattern: string | DbExpr<string>): DbExpr<boolean>;
-    /** Alias for `iLike`. @since 0.0.0-alpha.2 */
+    /**
+     * Alias for `iLike`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.ilike("name", "ada%"));
+     * console.log(q.toSql("postgres"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     ilike(lhs: DbExpr<unknown> | DbColumnRef | string, pattern: string | DbExpr<string>): DbExpr<boolean>;
-    /** Build negated case-insensitive `NOT (lhs ILIKE pattern)`. @since 0.0.0-alpha.2 */
+    /**
+     * Build negated case-insensitive `NOT (lhs ILIKE pattern)`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.notILike("email", "%@blocked.org"));
+     * console.log(q.toSql("postgres"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     notILike(lhs: DbExpr<unknown> | DbColumnRef | string, pattern: string | DbExpr<string>): DbExpr<boolean>;
-    /** Alias for `notILike`. @since 0.0.0-alpha.2 */
+    /**
+     * Alias for `notILike`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.notIlike("email", "%@blocked.org"));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     notIlike(lhs: DbExpr<unknown> | DbColumnRef | string, pattern: string | DbExpr<string>): DbExpr<boolean>;
-    /** Build `column IN (...)` from a value list or scalar subquery. @since 0.0.0-alpha.2 */
+    /**
+     * Build `column IN (...)` from a value list or scalar subquery.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.inList("role", ["admin", "editor"]));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const activeIds = select("memberships").select("user_id").where("active", true);
+     * const q = select("users").where((eb) => eb.inList(eb.col("users", "id"), activeIds));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     inList<K extends keyof Row & string>(
       column: K,
       values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder<unknown>,
@@ -527,12 +956,42 @@ declare module "vael:db" {
       lhs: DbExpr<unknown> | DbColumnRef | string,
       values: readonly DbParamValue[] | AnySelectBuilder<unknown>,
     ): DbExpr<boolean>;
-    /** Alias for `inList`. @since 0.0.0-alpha.2 */
+    /**
+     * Alias for `inList`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.in("status", ["open", "pending"]));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     in(
       lhs: DbExpr<unknown> | DbColumnRef | string,
       values: readonly DbParamValue[] | AnySelectBuilder<unknown>,
     ): DbExpr<boolean>;
-    /** Build `column NOT IN (...)` from a value list or scalar subquery. @since 0.0.0-alpha.2 */
+    /**
+     * Build `column NOT IN (...)` from a value list or scalar subquery.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.notInList("status", ["banned", "deleted"]));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const blocked = select("blocked_users").select("user_id");
+     * const q = select("users").where((eb) => eb.notInList(eb.col("id"), blocked));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     notInList<K extends keyof Row & string>(
       column: K,
       values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder<unknown>,
@@ -542,16 +1001,67 @@ declare module "vael:db" {
       lhs: DbExpr<unknown> | DbColumnRef | string,
       values: readonly DbParamValue[] | AnySelectBuilder<unknown>,
     ): DbExpr<boolean>;
-    /** Alias for `notInList`. @since 0.0.0-alpha.2 */
+    /**
+     * Alias for `notInList`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.notIn("role", ["guest"]));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     notIn(
       lhs: DbExpr<unknown> | DbColumnRef | string,
       values: readonly DbParamValue[] | AnySelectBuilder<unknown>,
     ): DbExpr<boolean>;
-    /** Build `column IS NULL`. @since 0.0.0-alpha.2 */
+    /**
+     * Build `column IS NULL`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.isNull("deleted_at"));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isNull(column: (keyof Row & string) | DbExpr<unknown> | DbColumnRef): DbExpr<boolean>;
-    /** Build `column IS NOT NULL`. @since 0.0.0-alpha.2 */
+    /**
+     * Build `column IS NOT NULL`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.isNotNull("verified_at"));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isNotNull(column: (keyof Row & string) | DbExpr<unknown> | DbColumnRef): DbExpr<boolean>;
-    /** Build `column BETWEEN low AND high`. @since 0.0.0-alpha.2 */
+    /**
+     * Build `column BETWEEN low AND high`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("orders").where((eb) => eb.between("total", 10, 100));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("orders").where((eb) => eb.between(eb.col("orders", "age"), 18, 65));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     between<K extends keyof Row & string>(
       column: K,
       low: Row[K] | DbExpr<Row[K]> | DbTypedParam,
@@ -563,56 +1073,311 @@ declare module "vael:db" {
       low: DbParamValue | DbExpr<unknown>,
       high: DbParamValue | DbExpr<unknown>,
     ): DbExpr<boolean>;
-    /** Build `lhs NOT BETWEEN low AND high`. @since 0.0.0-alpha.2 */
+    /**
+     * Build `lhs NOT BETWEEN low AND high`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("events").where((eb) => eb.notBetween("priority", 1, 3));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     notBetween(
       lhs: DbExpr<unknown> | DbColumnRef | string,
       low: DbParamValue | DbExpr<unknown>,
       high: DbParamValue | DbExpr<unknown>,
     ): DbExpr<boolean>;
-    /** Combine predicates with logical `AND`. @since 0.0.0-alpha.2 */
+    /**
+     * Combine predicates with logical `AND`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) =>
+     *   eb.and(eb.eq("active", true), eb.gte("age", 18)),
+     * );
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     and(...predicates: readonly (DbExpr<boolean> | SqlFragment)[]): DbExpr<boolean>;
-    /** Combine predicates with logical `OR`. @since 0.0.0-alpha.2 */
+    /**
+     * Combine predicates with logical `OR`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) =>
+     *   eb.or(eb.eq("role", "admin"), eb.eq("role", "owner")),
+     * );
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     or(...predicates: readonly (DbExpr<boolean> | SqlFragment)[]): DbExpr<boolean>;
-    /** Negate a predicate with `NOT (...)`. @since 0.0.0-alpha.2 */
+    /**
+     * Negate a predicate with `NOT (...)`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.not(eb.eq("archived", true)));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     not(predicate: DbExpr<boolean> | SqlFragment): DbExpr<boolean>;
-    /** Build arithmetic addition `(lhs + rhs)`. @since 0.0.0-alpha.2 */
+    /**
+     * Build arithmetic addition `(lhs + rhs)`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("items").where((eb) => eb.gt(eb.add(eb.col("price"), eb.col("tax")), 100));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     add(lhs: DbExpr<unknown> | DbColumnRef | DbParamValue, rhs: DbExpr<unknown> | DbColumnRef | DbParamValue): DbExpr<number>;
-    /** Build arithmetic subtraction `(lhs - rhs)`. @since 0.0.0-alpha.2 */
+    /**
+     * Build arithmetic subtraction `(lhs - rhs)`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("accounts").where((eb) => eb.gte(eb.sub(eb.col("balance"), eb.col("hold")), 0));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     sub(lhs: DbExpr<unknown> | DbColumnRef | DbParamValue, rhs: DbExpr<unknown> | DbColumnRef | DbParamValue): DbExpr<number>;
-    /** Build arithmetic multiplication `(lhs * rhs)`. @since 0.0.0-alpha.2 */
+    /**
+     * Build arithmetic multiplication `(lhs * rhs)`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("line_items").where((eb) => eb.gt(eb.mul(eb.col("qty"), eb.col("price")), 50));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     mul(lhs: DbExpr<unknown> | DbColumnRef | DbParamValue, rhs: DbExpr<unknown> | DbColumnRef | DbParamValue): DbExpr<number>;
-    /** Build arithmetic division `(lhs / rhs)`. @since 0.0.0-alpha.2 */
+    /**
+     * Build arithmetic division `(lhs / rhs)`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("stats").where((eb) => eb.gt(eb.div(eb.col("hits"), eb.col("visits")), 0.5));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     div(lhs: DbExpr<unknown> | DbColumnRef | DbParamValue, rhs: DbExpr<unknown> | DbColumnRef | DbParamValue): DbExpr<number>;
-    /** Build arithmetic negation `(-expr)`. @since 0.0.0-alpha.2 */
+    /**
+     * Build arithmetic negation `(-expr)`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("ledger").where((eb) => eb.lt(eb.neg(eb.col("delta")), 0));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     neg(expr: DbExpr<unknown> | DbColumnRef | DbParamValue): DbExpr<number>;
-    /** Build a validated SQL function call `name(...args)`. @since 0.0.0-alpha.2 */
+    /**
+     * Build a validated SQL function call `name(...args)`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.eq(eb.func("LOWER", eb.col("email")), "ada@example.com"));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     func<V = unknown>(name: string, ...args: readonly unknown[]): DbExpr<V>;
-    /** Build `COUNT(*)`. @since 0.0.0-alpha.2 */
+    /**
+     * Build `COUNT(*)`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("orders").groupBy("user_id").having((eb) => eb.gt(eb.countAll(), 3));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     countAll(): DbExpr<number | bigint>;
-    /** Build `COUNT(*)` or `COUNT(expr)`. @since 0.0.0-alpha.2 */
+    /**
+     * Build `COUNT(*)` or `COUNT(expr)`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("orders").groupBy("user_id").having((eb) => eb.gte(eb.count(eb.col("id")), 1));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     count(expr?: unknown): DbExpr<number | bigint>;
-    /** Build `SUM(expr)`. @since 0.0.0-alpha.2 */
+    /**
+     * Build `SUM(expr)`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("orders").groupBy("user_id").having((eb) => eb.gt(eb.sum(eb.col("total")), 1000));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     sum(expr: unknown): DbExpr<number | bigint | string | null>;
-    /** Build `AVG(expr)`. @since 0.0.0-alpha.2 */
+    /**
+     * Build `AVG(expr)`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("reviews").groupBy("product_id").having((eb) => eb.gte(eb.avg(eb.col("rating")), 4));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     avg(expr: unknown): DbExpr<number | null>;
-    /** Build `MIN(expr)`. @since 0.0.0-alpha.2 */
+    /**
+     * Build `MIN(expr)`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("prices").groupBy("sku").having((eb) => eb.lt(eb.min(eb.col("cents")), 500));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     min<V = unknown>(expr: unknown): DbExpr<V | null>;
-    /** Build `MAX(expr)`. @since 0.0.0-alpha.2 */
+    /**
+     * Build `MAX(expr)`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("prices").groupBy("sku").having((eb) => eb.gt(eb.max(eb.col("cents")), 5000));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     max<V = unknown>(expr: unknown): DbExpr<V | null>;
-    /** Build `COALESCE(...args)`. @since 0.0.0-alpha.2 */
+    /**
+     * Build `COALESCE(...args)`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) => eb.eq(eb.coalesce(eb.col("nickname"), eb.col("name")), "Ada"));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     coalesce<V = unknown>(...args: readonly unknown[]): DbExpr<V>;
-    /** Build a searched `CASE WHEN ... THEN ... [ELSE ...] END` expression. @since 0.0.0-alpha.2 */
+    /**
+     * Build a searched `CASE WHEN ... THEN ... [ELSE ...] END` expression.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where((eb) =>
+     *   eb.eq(
+     *     eb.caseWhen([[eb.gte("score", 90), "A"]], "B"),
+     *     "A",
+     *   ),
+     * );
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     caseWhen<V = unknown>(
       arms: readonly (readonly [DbExpr<boolean> | SqlFragment, unknown] | { readonly when: DbExpr<boolean> | SqlFragment; readonly then: unknown })[],
       elseExpr?: unknown,
     ): DbExpr<V>;
-    /** Build an `EXISTS (SELECT ...)` predicate. @since 0.0.0-alpha.2 */
+    /**
+     * Build an `EXISTS (SELECT ...)` predicate.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const sub = select("orders").select("id").where("status", "paid");
+     * const q = select("users").where((eb) => eb.exists(sub));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     exists(subquery: AnySelectBuilder<unknown>): DbExpr<boolean>;
-    /** Embed a scalar `SelectBuilder` as a parenthesized subquery expression. @since 0.0.0-alpha.2 */
+    /**
+     * Embed a scalar `SelectBuilder` as a parenthesized subquery expression.
+     *
+     * @example
+     * ```ts
+     * import { func, select } from "vael:db";
+     *
+     * const maxScore = select("scores").select({ m: func("MAX", "points") });
+     * const q = select("scores").where((eb) => eb.eq("points", eb.subquery(maxScore)));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     subquery<V = unknown>(subquery: AnySelectBuilder<unknown>): DbExpr<V>;
-    /** Embed a validated raw SQL expression fragment (`sql.raw` semantics). @since 0.0.0-alpha.2 */
+    /**
+     * Embed a validated raw SQL expression fragment (`sql.raw` semantics).
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("events").where((eb) => eb.eq(eb.raw("strftime('%Y', created_at)"), "2026"));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     raw(fragment: SqlFragment | string, params?: readonly DbParamValue[]): DbExpr<unknown>;
-    /** Select a dialect-specific expression with an optional default fallback. @since 0.0.0-alpha.2 */
+    /**
+     * Select a dialect-specific expression with an optional default fallback.
+     *
+     * @example
+     * ```ts
+     * import { select, sql } from "vael:db";
+     *
+     * const q = select("users").where((eb) =>
+     *   eb.eq("created_day", eb.byDialect(sql.raw("CURRENT_DATE"), { postgres: sql.raw("CURRENT_DATE") })),
+     * );
+     * console.log(q.toSql("postgres"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     byDialect<V = unknown>(
       defaultExpr: unknown,
       overrides: Partial<Record<DbDialect, unknown>>,
@@ -669,20 +1434,96 @@ declare module "vael:db" {
     /**
      * Set or replace the `FROM` table or CTE name.
      *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const recent = select("events").select("id", "kind").limit(10);
+     * const q = select().with("recent", recent).from("recent").select("kind");
+     * console.log(q.toSql("sqlite"));
+     * ```
      * @since 0.0.0-alpha.2
      */
     from<NextT extends (keyof DB & string) | (string & {}) | DbTableRef>(
       table: NextT,
     ): SelectBuilder<DB, TableNameOf<NextT>, ResolveTableRow<DB, NextT>, ResolveTableRow<DB, NextT>>;
-    /** Attach a non-recursive Common Table Expression (`WITH name AS (...)`). @since 0.0.0-alpha.2 */
+    /**
+     * Attach a non-recursive Common Table Expression (`WITH name AS (...)`).
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const activeUsers = select("users").select("id", "name").where("active", true);
+     * const q = select().with("active_users", activeUsers).from("active_users").select("id", "name");
+     * console.log(q.toSql("postgres"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     with(name: string, cte: AnySelectBuilder<unknown>): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Attach a recursive Common Table Expression (`WITH RECURSIVE name AS (...)`). @since 0.0.0-alpha.2 */
+    /**
+     * Attach a recursive Common Table Expression (`WITH RECURSIVE name AS (...)`).
+     *
+     * @example
+     * ```ts
+     * import { select, sql } from "vael:db";
+     *
+     * const tree = select("categories").whereNull("parent_id").unionAll(
+     *   select("categories").join("tree", "categories.parent_id", "tree.id"),
+     * );
+     * const q = select().withRecursive("tree", tree).from("tree").select("id", "name");
+     * console.log(q.toSql("postgres"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     withRecursive(name: string, cte: AnySelectBuilder<unknown>): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Emit `SELECT DISTINCT`. @since 0.0.0-alpha.2 */
+    /**
+     * Emit `SELECT DISTINCT`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").select("country").distinct();
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     distinct(): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /**
      * Project one or more columns from `TableRow`. Chained `.select()` calls append items.
      *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").select("id", "email");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").select(["id", "name"]);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { func, select } from "vael:db";
+     *
+     * const q = select("orders").select({
+     *   userId: "user_id",
+     *   orderCount: func("COUNT", "*"),
+     * }).groupBy("user_id");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, select, sql } from "vael:db";
+     *
+     * const q = select("users").select(col("users", "id"), sql`LOWER(email) AS email_lc`);
+     * console.log(q.toSql("sqlite"));
+     * ```
      * @since 0.0.0-alpha.2
      */
     select<K extends keyof TableRow & string>(
@@ -711,11 +1552,60 @@ declare module "vael:db" {
       first: (keyof TableRow & string) | DbExpr | DbColumnRef | SqlFragment,
       ...rest: readonly ((keyof TableRow & string) | DbExpr | DbColumnRef | SqlFragment)[]
     ): SelectBuilder<DB, T, TableRow, DbRow>;
-    /** Append `*` to the projection list. @since 0.0.0-alpha.2 */
+    /**
+     * Append `*` to the projection list.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").selectAll().where("active", true);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     selectAll(): SelectBuilder<DB, T, TableRow, TableRow>;
-    /** Append `table.*` to the projection list. @since 0.0.0-alpha.2 */
+    /**
+     * Append `table.*` to the projection list.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").join("profiles", "users.id", "profiles.user_id").selectTableAll("users");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     selectTableAll(table: string): SelectBuilder<DB, T, TableRow, DbRow>;
-    /** Add an `AND` equality condition (`column = value`). @since 0.0.0-alpha.2 */
+    /**
+     * Add an `AND` equality condition (`column = value`).
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where("role", "admin").where("age", ">=", 18);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where({ role: "member", active: true });
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, select } from "vael:db";
+     *
+     * const q = select("users")
+     *   .where((eb) => eb.or(eb.eq("role", "admin"), eb.eq("role", "owner")))
+     *   .where(col("users", "deleted_at"), "=", null);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     where<K extends keyof TableRow & string>(
       column: K,
       value: TableRow[K] | DbExpr<TableRow[K]> | DbColumnRef | SqlFragment | DbTypedParam,
@@ -738,7 +1628,27 @@ declare module "vael:db" {
       opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
       maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Add an `OR` equality condition (`column = value`). @since 0.0.0-alpha.2 */
+    /**
+     * Add an `OR` equality condition (`column = value`).
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").where("role", "admin").orWhere("role", "owner");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users")
+     *   .where("active", true)
+     *   .orWhere((eb) => eb.gte("score", 100));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     orWhere<K extends keyof TableRow & string>(
       column: K,
       value: TableRow[K] | DbExpr<TableRow[K]> | DbColumnRef | SqlFragment | DbTypedParam,
@@ -761,7 +1671,26 @@ declare module "vael:db" {
       opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
       maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Add `AND column IN (...)`. @since 0.0.0-alpha.2 */
+    /**
+     * Add `AND column IN (...)`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").whereIn("status", ["active", "trial"]);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, select } from "vael:db";
+     *
+     * const paidUsers = select("orders").select("user_id").where("status", "paid");
+     * const q = select("users").whereIn(col("users", "id"), paidUsers);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereIn<K extends keyof TableRow & string>(
       column: K,
       values: readonly (TableRow[K] | DbTypedParam)[] | AnySelectBuilder<unknown>,
@@ -771,7 +1700,26 @@ declare module "vael:db" {
       column: DbColumnRef | DbExpr<unknown>,
       values: readonly DbParamValue[] | AnySelectBuilder<unknown>,
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Add `AND column NOT IN (...)`. @since 0.0.0-alpha.2 */
+    /**
+     * Add `AND column NOT IN (...)`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").whereNotIn("role", ["banned", "deleted"]);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, select } from "vael:db";
+     *
+     * const suspended = select("suspensions").select("user_id");
+     * const q = select("users").whereNotIn(col("users", "id"), suspended);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereNotIn<K extends keyof TableRow & string>(
       column: K,
       values: readonly (TableRow[K] | DbTypedParam)[] | AnySelectBuilder<unknown>,
@@ -781,11 +1729,51 @@ declare module "vael:db" {
       column: DbColumnRef | DbExpr<unknown>,
       values: readonly DbParamValue[] | AnySelectBuilder<unknown>,
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Add `AND column IS NULL`. @since 0.0.0-alpha.2 */
+    /**
+     * Add `AND column IS NULL`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").whereNull("deleted_at");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereNull(column: (keyof TableRow & string) | DbColumnRef | DbExpr<unknown>): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Add `AND column IS NOT NULL`. @since 0.0.0-alpha.2 */
+    /**
+     * Add `AND column IS NOT NULL`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").whereNotNull("email_verified_at");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereNotNull(column: (keyof TableRow & string) | DbColumnRef | DbExpr<unknown>): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Add `AND column BETWEEN low AND high`. @since 0.0.0-alpha.2 */
+    /**
+     * Add `AND column BETWEEN low AND high`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("orders").whereBetween("total", 50, 200);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, select } from "vael:db";
+     *
+     * const q = select("orders").whereBetween(col("orders", "created_day"), "2026-01-01", "2026-12-31");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereBetween<K extends keyof TableRow & string>(
       column: K,
       low: TableRow[K] | DbTypedParam,
@@ -797,7 +1785,25 @@ declare module "vael:db" {
       low: DbParamValue | DbExpr<unknown>,
       high: DbParamValue | DbExpr<unknown>,
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Add `AND column NOT BETWEEN low AND high`. @since 0.0.0-alpha.2 */
+    /**
+     * Add `AND column NOT BETWEEN low AND high`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("events").whereNotBetween("priority", 1, 2);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, select } from "vael:db";
+     *
+     * const q = select("events").whereNotBetween(col("events", "score"), 0, 10);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereNotBetween<K extends keyof TableRow & string>(
       column: K,
       low: TableRow[K] | DbTypedParam,
@@ -809,22 +1815,102 @@ declare module "vael:db" {
       low: DbParamValue | DbExpr<unknown>,
       high: DbParamValue | DbExpr<unknown>,
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Add `AND column LIKE pattern`. @since 0.0.0-alpha.2 */
+    /**
+     * Add `AND column LIKE pattern`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").whereLike("email", "%@example.com");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, select } from "vael:db";
+     *
+     * const q = select("users").whereLike(col("users", "name"), "Ada%");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereLike<K extends keyof TableRow & string>(column: K, pattern: string): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Add `AND lhs LIKE pattern`. @since 0.0.0-alpha.2 */
     whereLike(column: DbColumnRef | DbExpr<unknown>, pattern: string): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Add dialect-portable case-insensitive `AND column ILIKE pattern`. @since 0.0.0-alpha.2 */
+    /**
+     * Add dialect-portable case-insensitive `AND column ILIKE pattern`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").whereILike("name", "%ada%");
+     * console.log(q.toSql("postgres"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, select } from "vael:db";
+     *
+     * const q = select("users").whereILike(col("users", "email"), "%@EXAMPLE.COM");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereILike<K extends keyof TableRow & string>(column: K, pattern: string): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /** Add dialect-portable case-insensitive `AND lhs ILIKE pattern`. @since 0.0.0-alpha.2 */
     whereILike(column: DbColumnRef | DbExpr<unknown>, pattern: string): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Add `AND EXISTS (subquery)`. @since 0.0.0-alpha.2 */
+    /**
+     * Add `AND EXISTS (subquery)`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const paid = select("orders").select("id").where("status", "paid");
+     * const q = select("users").whereExists(paid);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereExists(subquery: AnySelectBuilder<unknown>): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Conditionally transform this builder when `condition` is truthy. @since 0.0.0-alpha.2 */
+    /**
+     * Conditionally transform this builder when `condition` is truthy.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const roleFilter: string | undefined = "admin";
+     * const q = select("users").when(roleFilter, (qb) => qb.where("role", roleFilter!));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     when<NextSelectedRow = SelectedRow>(
       condition: unknown,
       apply: (q: SelectBuilder<DB, T, TableRow, SelectedRow>) => SelectBuilder<DB, T, TableRow, NextSelectedRow>,
     ): SelectBuilder<DB, T, TableRow, NextSelectedRow>;
-    /** Add an `INNER JOIN table ON ...` clause. @since 0.0.0-alpha.2 */
+    /**
+     * Add an `INNER JOIN table ON ...` clause.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").join("orders", "users.id", "orders.user_id");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").join("orders", (eb) =>
+     *   eb.and(eb.eq(eb.col("users", "id"), eb.col("orders", "user_id")), eb.eq(eb.col("orders", "paid"), true)),
+     * );
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     join(
       table: string | DbTableRef,
       on: DbExpr<boolean> | SqlFragment | ((eb: ExprBuilder<DbRow>) => DbExpr<boolean> | SqlFragment),
@@ -835,7 +1921,27 @@ declare module "vael:db" {
       lhs: string | DbColumnRef | DbExpr<unknown> | SqlFragment,
       rhs: string | DbColumnRef | DbExpr<unknown> | SqlFragment,
     ): SelectBuilder<DB, T, DbRow, JoinSelectedRow<TableRow, SelectedRow>>;
-    /** Add an `INNER JOIN table ON ...` clause. @since 0.0.0-alpha.2 */
+    /**
+     * Add an `INNER JOIN table ON ...` clause.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").innerJoin("profiles", "users.id", "profiles.user_id");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").innerJoin("profiles", (eb) =>
+     *   eb.eq(eb.col("users", "id"), eb.col("profiles", "user_id")),
+     * );
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     innerJoin(
       table: string | DbTableRef,
       on: DbExpr<boolean> | SqlFragment | ((eb: ExprBuilder<DbRow>) => DbExpr<boolean> | SqlFragment),
@@ -846,7 +1952,27 @@ declare module "vael:db" {
       lhs: string | DbColumnRef | DbExpr<unknown> | SqlFragment,
       rhs: string | DbColumnRef | DbExpr<unknown> | SqlFragment,
     ): SelectBuilder<DB, T, DbRow, JoinSelectedRow<TableRow, SelectedRow>>;
-    /** Add a `LEFT JOIN table ON ...` clause. @since 0.0.0-alpha.2 */
+    /**
+     * Add a `LEFT JOIN table ON ...` clause.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").leftJoin("profiles", "users.id", "profiles.user_id");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").leftJoin("profiles", (eb) =>
+     *   eb.eq(eb.col("users", "id"), eb.col("profiles", "user_id")),
+     * );
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     leftJoin(
       table: string | DbTableRef,
       on: DbExpr<boolean> | SqlFragment | ((eb: ExprBuilder<DbRow>) => DbExpr<boolean> | SqlFragment),
@@ -857,7 +1983,27 @@ declare module "vael:db" {
       lhs: string | DbColumnRef | DbExpr<unknown> | SqlFragment,
       rhs: string | DbColumnRef | DbExpr<unknown> | SqlFragment,
     ): SelectBuilder<DB, T, DbRow, JoinSelectedRow<TableRow, SelectedRow>>;
-    /** Add a `RIGHT JOIN table ON ...` clause. @since 0.0.0-alpha.2 */
+    /**
+     * Add a `RIGHT JOIN table ON ...` clause.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("orders").rightJoin("users", "orders.user_id", "users.id");
+     * console.log(q.toSql("postgres"));
+     * ```
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("orders").rightJoin("users", (eb) =>
+     *   eb.eq(eb.col("orders", "user_id"), eb.col("users", "id")),
+     * );
+     * console.log(q.toSql("postgres"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     rightJoin(
       table: string | DbTableRef,
       on: DbExpr<boolean> | SqlFragment | ((eb: ExprBuilder<DbRow>) => DbExpr<boolean> | SqlFragment),
@@ -868,7 +2014,27 @@ declare module "vael:db" {
       lhs: string | DbColumnRef | DbExpr<unknown> | SqlFragment,
       rhs: string | DbColumnRef | DbExpr<unknown> | SqlFragment,
     ): SelectBuilder<DB, T, DbRow, JoinSelectedRow<TableRow, SelectedRow>>;
-    /** Add a `FULL OUTER JOIN table ON ...` clause (unsupported on SQLite/MySQL/MariaDB). @since 0.0.0-alpha.2 */
+    /**
+     * Add a `FULL OUTER JOIN table ON ...` clause (unsupported on SQLite/MySQL/MariaDB).
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("left_items").fullJoin("right_items", "left_items.key", "right_items.key");
+     * console.log(q.toSql("postgres"));
+     * ```
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("left_items").fullJoin("right_items", (eb) =>
+     *   eb.eq(eb.col("left_items", "key"), eb.col("right_items", "key")),
+     * );
+     * console.log(q.toSql("postgres"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     fullJoin(
       table: string | DbTableRef,
       on: DbExpr<boolean> | SqlFragment | ((eb: ExprBuilder<DbRow>) => DbExpr<boolean> | SqlFragment),
@@ -879,9 +2045,38 @@ declare module "vael:db" {
       lhs: string | DbColumnRef | DbExpr<unknown> | SqlFragment,
       rhs: string | DbColumnRef | DbExpr<unknown> | SqlFragment,
     ): SelectBuilder<DB, T, DbRow, JoinSelectedRow<TableRow, SelectedRow>>;
-    /** Add a `CROSS JOIN table` clause. @since 0.0.0-alpha.2 */
+    /**
+     * Add a `CROSS JOIN table` clause.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("sizes").crossJoin("colors");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     crossJoin(table: string | DbTableRef): SelectBuilder<DB, T, DbRow, JoinSelectedRow<TableRow, SelectedRow>>;
-    /** Append `GROUP BY` columns or expressions. @since 0.0.0-alpha.2 */
+    /**
+     * Append `GROUP BY` columns or expressions.
+     *
+     * @example
+     * ```ts
+     * import { func, select } from "vael:db";
+     *
+     * const q = select("orders").select({ user_id: "user_id", total: func("SUM", "cents") }).groupBy("user_id");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { func, select } from "vael:db";
+     *
+     * const q = select("orders").select({ n: func("COUNT", "*") }).groupBy(["country", "currency"]);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     groupBy(
       ...columns: readonly ((keyof TableRow & string) | DbExpr | DbColumnRef | SqlFragment)[]
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
@@ -889,11 +2084,43 @@ declare module "vael:db" {
     groupBy(
       columns: readonly ((keyof TableRow & string) | DbExpr | DbColumnRef | SqlFragment)[],
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Add an `AND` `HAVING` predicate. @since 0.0.0-alpha.2 */
+    /**
+     * Add an `AND` `HAVING` predicate.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("orders")
+     *   .select("user_id")
+     *   .groupBy("user_id")
+     *   .having((eb) => eb.gte(eb.countAll(), 5));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     having(
       predicate: DbExpr<boolean> | SqlFragment | ((eb: ExprBuilder<TableRow>) => DbExpr<boolean> | SqlFragment),
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Append an `ORDER BY` term with optional direction and nulls placement (`SQLite`/`PostgreSQL`). @since 0.0.0-alpha.2 */
+    /**
+     * Append an `ORDER BY` term with optional direction and nulls placement (`SQLite`/`PostgreSQL`).
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").orderBy("created_at", "desc");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").orderBy("last_login", { dir: "desc", nulls: "last" });
+     * console.log(q.toSql("postgres"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     orderBy(
       column: (keyof TableRow & string) | DbExpr | DbColumnRef | SqlFragment,
       dir?: "asc" | "desc",
@@ -904,26 +2131,88 @@ declare module "vael:db" {
       column: (keyof TableRow & string) | DbExpr | DbColumnRef | SqlFragment,
       opts: { readonly dir?: "asc" | "desc"; readonly nulls?: "first" | "last" },
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Append `ORDER BY column ASC` with optional nulls placement (`SQLite`/`PostgreSQL`). @since 0.0.0-alpha.2 */
+    /**
+     * Append `ORDER BY column ASC` with optional nulls placement (`SQLite`/`PostgreSQL`).
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").orderAsc("name", { nulls: "last" });
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     orderAsc(
       column: (keyof TableRow & string) | DbExpr | DbColumnRef | SqlFragment,
       opts?: { readonly nulls?: "first" | "last" },
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Append `ORDER BY column DESC` with optional nulls placement (`SQLite`/`PostgreSQL`). @since 0.0.0-alpha.2 */
+    /**
+     * Append `ORDER BY column DESC` with optional nulls placement (`SQLite`/`PostgreSQL`).
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("posts").orderDesc("published_at", { nulls: "last" });
+     * console.log(q.toSql("postgres"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     orderDesc(
       column: (keyof TableRow & string) | DbExpr | DbColumnRef | SqlFragment,
       opts?: { readonly nulls?: "first" | "last" },
     ): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Set `LIMIT count`. @since 0.0.0-alpha.2 */
+    /**
+     * Set `LIMIT count`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").orderDesc("id").limit(25);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     limit(count: number): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Set `OFFSET count`. @since 0.0.0-alpha.2 */
+    /**
+     * Set `OFFSET count`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").orderAsc("id").limit(20).offset(40);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     offset(count: number): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Set both `LIMIT` and `OFFSET` in one call. @since 0.0.0-alpha.2 */
+    /**
+     * Set both `LIMIT` and `OFFSET` in one call.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").orderAsc("id").page(25, 50);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     page(limit: number, offset: number): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /**
      * Add row-level `FOR UPDATE` locking (`"update" | "skipLocked" | "nowait"`).
      * Unsupported on SQLite and MSSQL (`DbError` `DATABASE` / `Unsupported`).
      *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("jobs").where("status", "queued").limit(1).forUpdate("skipLocked");
+     * console.log(q.toSql("postgres"));
+     * ```
      * @since 0.0.0-alpha.2
      */
     forUpdate(mode?: "update" | "skipLocked" | "nowait"): SelectBuilder<DB, T, TableRow, SelectedRow>;
@@ -931,18 +2220,81 @@ declare module "vael:db" {
      * Add row-level `FOR SHARE` / `LOCK IN SHARE MODE` locking.
      * Unsupported on SQLite and MSSQL (`DbError` `DATABASE` / `Unsupported`).
      *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("accounts").where("id", 1).forShare();
+     * console.log(q.toSql("postgres"));
+     * ```
      * @since 0.0.0-alpha.2
      */
     forShare(): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Combine with another query using `UNION`. @since 0.0.0-alpha.2 */
+    /**
+     * Combine with another query using `UNION`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("leads").select("email").union(select("users").select("email"));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     union(other: AnySelectBuilder<unknown>): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Combine with another query using `UNION ALL`. @since 0.0.0-alpha.2 */
+    /**
+     * Combine with another query using `UNION ALL`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("events_2025").select("id").unionAll(select("events_2026").select("id"));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     unionAll(other: AnySelectBuilder<unknown>): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Combine with another query using `INTERSECT`. @since 0.0.0-alpha.2 */
+    /**
+     * Combine with another query using `INTERSECT`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("pro_users").select("user_id").intersect(select("beta_users").select("user_id"));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     intersect(other: AnySelectBuilder<unknown>): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Combine with another query using `EXCEPT`. @since 0.0.0-alpha.2 */
+    /**
+     * Combine with another query using `EXCEPT`.
+     *
+     * @example
+     * ```ts
+     * import { select } from "vael:db";
+     *
+     * const q = select("users").select("id").except(select("banned_users").select("user_id"));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     except(other: AnySelectBuilder<unknown>): SelectBuilder<DB, T, TableRow, SelectedRow>;
-    /** Merge per-query execution options (`maxRows`, `maxBytes`, `timeoutMs`). @since 0.0.0-alpha.2 */
+    /**
+     * Merge per-query execution options (`maxRows`, `maxBytes`, `timeoutMs`).
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const rows = await db.from("events").options({ maxRows: 5000 }).all();
+     * console.log(rows.length);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     options(opts: DbQueryOptions): SelectBuilder<DB, T, TableRow, SelectedRow>;
     /**
      * Fetch the scalar value of `column` from the first matching row.
@@ -951,6 +2303,22 @@ declare module "vael:db" {
      * column value is SQL `NULL` (use `.first()` if you need to distinguish the two).
      *
      * @param column Column name or alias present in `SelectedRow`.
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const email = await db.from("users").where("id", 1).value("email");
+     * console.log(email);
+     * ```
+     * @example
+     * ```ts
+     * import { col, openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const name = await db.from("users").where("id", 1).value(col("users", "name"));
+     * console.log(name);
+     * ```
      * @since 0.0.0-alpha.2
      */
     value<K extends keyof SelectedRow & string>(column: K): Promise<SelectedRow[K] | null>;
@@ -961,7 +2329,27 @@ declare module "vael:db" {
      * @since 0.0.0-alpha.2
      */
     value(column: DbColumnRef): Promise<unknown>;
-    /** Fetch an array of scalar values for `column` across all matching rows. @since 0.0.0-alpha.2 */
+    /**
+     * Fetch an array of scalar values for `column` across all matching rows.
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const ids = await db.from("users").where("active", true).pluck("id");
+     * console.log(ids);
+     * ```
+     * @example
+     * ```ts
+     * import { col, openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const names = await db.from("users").pluck(col("users", "name"));
+     * console.log(names);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     pluck<K extends keyof SelectedRow & string>(column: K): Promise<SelectedRow[K][]>;
     /** Fetch an array of scalar values for a `DbColumnRef` across all matching rows. @since 0.0.0-alpha.2 */
     pluck(column: DbColumnRef): Promise<unknown[]>;
@@ -982,6 +2370,20 @@ declare module "vael:db" {
      * Append one or more rows to insert. Keys set to `undefined` are omitted
      * so database `DEFAULT` values apply, while `null` explicitly binds SQL `NULL`.
      *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * await db.insertInto("users").values({ name: "Ada", role: "admin" }).execute();
+     * ```
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * await db.insertInto("users").values([{ name: "Ada" }, { name: "Grace" }]).execute();
+     * ```
      * @since 0.0.0-alpha.2
      */
     values(
@@ -995,6 +2397,17 @@ declare module "vael:db" {
      * Supported on SQLite and PostgreSQL; rejects MySQL/MariaDB/MSSQL with
      * `DbError` (`DATABASE` / `Unsupported`) — use `onDuplicateKeyUpdate()` on MySQL/MariaDB.
      *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * await db
+     *   .insertInto("settings")
+     *   .values({ key: "theme", value: "dark" })
+     *   .upsert(["key"], ["value"])
+     *   .execute();
+     * ```
      * @since 0.0.0-alpha.2
      */
     upsert(
@@ -1007,6 +2420,27 @@ declare module "vael:db" {
      * Supported on SQLite and PostgreSQL; rejects MySQL/MariaDB/MSSQL with
      * `DbError` (`DATABASE` / `Unsupported`).
      *
+     * @example
+     * ```ts
+     * import { insertInto } from "vael:db";
+     *
+     * const q = insertInto("tags")
+     *   .values({ slug: "ts", label: "TypeScript" })
+     *   .onConflict(["slug"], { action: "ignore" });
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { insertInto, sql } from "vael:db";
+     *
+     * const q = insertInto("counters")
+     *   .values({ name: "views", count: 1 })
+     *   .onConflict(["name"], {
+     *     action: "update",
+     *     set: { count: sql`counters.count + excluded.count` },
+     *   });
+     * console.log(q.toSql("postgres"));
+     * ```
      * @since 0.0.0-alpha.2
      */
     onConflict(
@@ -1025,6 +2459,13 @@ declare module "vael:db" {
      * Emit MySQL/MariaDB `INSERT IGNORE INTO ...`.
      * Rejects other dialects with `DbError` (`DATABASE` / `Unsupported`).
      *
+     * @example
+     * ```ts
+     * import { insertInto } from "vael:db";
+     *
+     * const q = insertInto("tags").values({ slug: "sql" }).insertIgnore();
+     * console.log(q.toSql("mysql"));
+     * ```
      * @since 0.0.0-alpha.2
      */
     insertIgnore(): InsertBuilder<DB, T, Row, ReturningRow>;
@@ -1032,6 +2473,15 @@ declare module "vael:db" {
      * Emit MySQL/MariaDB `ON DUPLICATE KEY UPDATE ...`.
      * Rejects other dialects with `DbError` (`DATABASE` / `Unsupported`).
      *
+     * @example
+     * ```ts
+     * import { insertInto } from "vael:db";
+     *
+     * const q = insertInto("settings")
+     *   .values({ key: "theme", value: "light" })
+     *   .onDuplicateKeyUpdate(["value"]);
+     * console.log(q.toSql("mysql"));
+     * ```
      * @since 0.0.0-alpha.2
      */
     onDuplicateKeyUpdate(
@@ -1044,6 +2494,28 @@ declare module "vael:db" {
      * Emit `RETURNING` (or MSSQL `OUTPUT INSERTED`) for one or more columns.
      * Note: MySQL does not support `INSERT ... RETURNING`.
      *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const row = await db.insertInto("users").values({ name: "Ada" }).returning("id", "name").one();
+     * console.log(row.id, row.name);
+     * ```
+     * @example
+     * ```ts
+     * import { insertInto } from "vael:db";
+     *
+     * const q = insertInto("users").values({ name: "Ada" }).returning(["id", "created_at"]);
+     * console.log(q.toSql("postgres"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, insertInto } from "vael:db";
+     *
+     * const q = insertInto("users").values({ name: "Ada" }).returning(col("id"));
+     * console.log(q.toSql("sqlite"));
+     * ```
      * @since 0.0.0-alpha.2
      */
     returning<K extends keyof Row & string>(
@@ -1059,15 +2531,84 @@ declare module "vael:db" {
       first: (keyof Row & string) | DbExpr | DbColumnRef | SqlFragment,
       ...rest: readonly ((keyof Row & string) | DbExpr | DbColumnRef | SqlFragment)[]
     ): InsertBuilder<DB, T, Row, DbRow>;
-    /** Emit `RETURNING *` (or MSSQL `OUTPUT INSERTED.*`). @since 0.0.0-alpha.2 */
+    /**
+     * Emit `RETURNING *` (or MSSQL `OUTPUT INSERTED.*`).
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const inserted = await db.insertInto("users").values({ name: "Ada" }).returningAll().one();
+     * console.log(inserted);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     returningAll(): InsertBuilder<DB, T, Row, Row>;
-    /** Merge per-query execution options (`maxRows`, `maxBytes`, `timeoutMs`). @since 0.0.0-alpha.2 */
+    /**
+     * Merge per-query execution options (`maxRows`, `maxBytes`, `timeoutMs`).
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const rows = await db
+     *   .insertInto("items")
+     *   .values([{ name: "a" }, { name: "b" }])
+     *   .returningAll()
+     *   .options({ maxRows: 100 })
+     *   .all();
+     * console.log(rows.length);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     options(opts: DbQueryOptions): InsertBuilder<DB, T, Row, ReturningRow>;
-    /** Execute with `RETURNING` and return all inserted rows (`never` unless `.returning*()` was called). @since 0.0.0-alpha.2 */
+    /**
+     * Execute with `RETURNING` and return all inserted rows (`never` unless `.returning*()` was called).
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const rows = await db
+     *   .insertInto("users")
+     *   .values([{ name: "Ada" }, { name: "Grace" }])
+     *   .returning("id", "name")
+     *   .all();
+     * console.log(rows);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     all(): [ReturningRow] extends [never] ? never : Promise<ReturningRow[]>;
-    /** Execute with `RETURNING` and return the first inserted row or `null` (`never` unless `.returning*()` was called). @since 0.0.0-alpha.2 */
+    /**
+     * Execute with `RETURNING` and return the first inserted row or `null` (`never` unless `.returning*()` was called).
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const first = await db.insertInto("users").values({ name: "Ada" }).returningAll().first();
+     * console.log(first);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     first(): [ReturningRow] extends [never] ? never : Promise<ReturningRow | null>;
-    /** Execute with `RETURNING` and expect one inserted row (`never` unless `.returning*()` was called). @since 0.0.0-alpha.2 */
+    /**
+     * Execute with `RETURNING` and expect one inserted row (`never` unless `.returning*()` was called).
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const user = await db.insertInto("users").values({ name: "Ada" }).returning("id").one();
+     * console.log(user.id);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     one(): [ReturningRow] extends [never] ? never : Promise<ReturningRow>;
   }
 
@@ -1087,6 +2628,20 @@ declare module "vael:db" {
      * Assign multiple columns (`undefined` keys are skipped for PATCH semantics;
      * `null` explicitly sets SQL `NULL`).
      *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * await db.update("users").set({ name: "Ada Lovelace", bio: null }).where("id", 1).execute();
+     * ```
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * await db.update("users").set("active", false).where("id", 1).execute();
+     * ```
      * @since 0.0.0-alpha.2
      */
     set(
@@ -1097,7 +2652,35 @@ declare module "vael:db" {
       column: K,
       value: Row[K] | DbExpr<Row[K]> | DbColumnRef | SqlFragment | DbTypedParam<Row[K]> | undefined,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
-    /** Add an `AND` equality condition (`column = value`). @since 0.0.0-alpha.2 */
+    /**
+     * Add an `AND` equality condition (`column = value`).
+     *
+     * @example
+     * ```ts
+     * import { update } from "vael:db";
+     *
+     * const q = update("users").set("active", false).where("role", "guest").where("age", "<", 18);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { update } from "vael:db";
+     *
+     * const q = update("users").set("verified", true).where({ id: 7, active: true });
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, update } from "vael:db";
+     *
+     * const q = update("users")
+     *   .set("archived", true)
+     *   .where((eb) => eb.isNull("deleted_at"))
+     *   .where(col("users", "id"), "=", 7);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     where<K extends keyof Row & string>(
       column: K,
       value: Row[K] | DbExpr<Row[K]> | DbColumnRef | SqlFragment | DbTypedParam,
@@ -1120,7 +2703,25 @@ declare module "vael:db" {
       opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
       maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
-    /** Add an `OR` equality condition (`column = value`). @since 0.0.0-alpha.2 */
+    /**
+     * Add an `OR` equality condition (`column = value`).
+     *
+     * @example
+     * ```ts
+     * import { update } from "vael:db";
+     *
+     * const q = update("users").set("active", false).where("role", "guest").orWhere("role", "temp");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { update } from "vael:db";
+     *
+     * const q = update("users").set("flagged", true).where("warnings", ">=", 3).orWhere((eb) => eb.eq("banned", true));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     orWhere<K extends keyof Row & string>(
       column: K,
       value: Row[K] | DbExpr<Row[K]> | DbColumnRef | SqlFragment | DbTypedParam,
@@ -1143,7 +2744,26 @@ declare module "vael:db" {
       opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
       maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
-    /** Add `AND column IN (...)`. @since 0.0.0-alpha.2 */
+    /**
+     * Add `AND column IN (...)`.
+     *
+     * @example
+     * ```ts
+     * import { update } from "vael:db";
+     *
+     * const q = update("users").set("active", false).whereIn("id", [1, 2, 3]);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, select, update } from "vael:db";
+     *
+     * const stale = select("sessions").select("user_id").where("expired", true);
+     * const q = update("users").set("online", false).whereIn(col("id"), stale);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereIn<K extends keyof Row & string>(
       column: K,
       values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder<unknown>,
@@ -1153,7 +2773,26 @@ declare module "vael:db" {
       column: DbColumnRef | DbExpr<unknown>,
       values: readonly DbParamValue[] | AnySelectBuilder<unknown>,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
-    /** Add `AND column NOT IN (...)`. @since 0.0.0-alpha.2 */
+    /**
+     * Add `AND column NOT IN (...)`.
+     *
+     * @example
+     * ```ts
+     * import { update } from "vael:db";
+     *
+     * const q = update("users").set("tier", "free").whereNotIn("role", ["admin", "staff"]);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, select, update } from "vael:db";
+     *
+     * const keep = select("vip_users").select("user_id");
+     * const q = update("users").set("archived", true).whereNotIn(col("id"), keep);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereNotIn<K extends keyof Row & string>(
       column: K,
       values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder<unknown>,
@@ -1163,11 +2802,51 @@ declare module "vael:db" {
       column: DbColumnRef | DbExpr<unknown>,
       values: readonly DbParamValue[] | AnySelectBuilder<unknown>,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
-    /** Add `AND column IS NULL`. @since 0.0.0-alpha.2 */
+    /**
+     * Add `AND column IS NULL`.
+     *
+     * @example
+     * ```ts
+     * import { update } from "vael:db";
+     *
+     * const q = update("users").set("role", "member").whereNull("role");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereNull(column: (keyof Row & string) | DbColumnRef | DbExpr<unknown>): UpdateBuilder<DB, T, Row, ReturningRow>;
-    /** Add `AND column IS NOT NULL`. @since 0.0.0-alpha.2 */
+    /**
+     * Add `AND column IS NOT NULL`.
+     *
+     * @example
+     * ```ts
+     * import { update } from "vael:db";
+     *
+     * const q = update("users").set("active", false).whereNotNull("deleted_at");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereNotNull(column: (keyof Row & string) | DbColumnRef | DbExpr<unknown>): UpdateBuilder<DB, T, Row, ReturningRow>;
-    /** Add `AND column BETWEEN low AND high`. @since 0.0.0-alpha.2 */
+    /**
+     * Add `AND column BETWEEN low AND high`.
+     *
+     * @example
+     * ```ts
+     * import { update } from "vael:db";
+     *
+     * const q = update("orders").set("status", "review").whereBetween("total", 1000, 5000);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, update } from "vael:db";
+     *
+     * const q = update("orders").set("flagged", true).whereBetween(col("risk"), 70, 100);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereBetween<K extends keyof Row & string>(
       column: K,
       low: Row[K] | DbTypedParam,
@@ -1179,15 +2858,66 @@ declare module "vael:db" {
       low: DbParamValue | DbExpr<unknown>,
       high: DbParamValue | DbExpr<unknown>,
     ): UpdateBuilder<DB, T, Row, ReturningRow>;
-    /** Add `AND column LIKE pattern`. @since 0.0.0-alpha.2 */
+    /**
+     * Add `AND column LIKE pattern`.
+     *
+     * @example
+     * ```ts
+     * import { update } from "vael:db";
+     *
+     * const q = update("users").set("verified", false).whereLike("email", "%@temp.invalid");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, update } from "vael:db";
+     *
+     * const q = update("users").set("group_name", "legacy").whereLike(col("username"), "old_%");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereLike<K extends keyof Row & string>(column: K, pattern: string): UpdateBuilder<DB, T, Row, ReturningRow>;
     /** Add `AND lhs LIKE pattern`. @since 0.0.0-alpha.2 */
     whereLike(column: DbColumnRef | DbExpr<unknown>, pattern: string): UpdateBuilder<DB, T, Row, ReturningRow>;
-    /** Add dialect-portable case-insensitive `AND column ILIKE pattern`. @since 0.0.0-alpha.2 */
+    /**
+     * Add dialect-portable case-insensitive `AND column ILIKE pattern`.
+     *
+     * @example
+     * ```ts
+     * import { update } from "vael:db";
+     *
+     * const q = update("users").set("blocked", true).whereILike("email", "%@spam.test");
+     * console.log(q.toSql("postgres"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, update } from "vael:db";
+     *
+     * const q = update("users").set("role", "guest").whereILike(col("name"), "test%");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereILike<K extends keyof Row & string>(column: K, pattern: string): UpdateBuilder<DB, T, Row, ReturningRow>;
     /** Add dialect-portable case-insensitive `AND lhs ILIKE pattern`. @since 0.0.0-alpha.2 */
     whereILike(column: DbColumnRef | DbExpr<unknown>, pattern: string): UpdateBuilder<DB, T, Row, ReturningRow>;
-    /** Conditionally transform this builder when `condition` is truthy. @since 0.0.0-alpha.2 */
+    /**
+     * Conditionally transform this builder when `condition` is truthy.
+     *
+     * @example
+     * ```ts
+     * import { update } from "vael:db";
+     *
+     * const tenantId: string | undefined = "t1";
+     * const q = update("users")
+     *   .set("active", false)
+     *   .where("id", 42)
+     *   .when(tenantId, (qb) => qb.where("tenant_id", tenantId!));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     when(
       condition: unknown,
       apply: (q: UpdateBuilder<DB, T, Row, ReturningRow>) => UpdateBuilder<DB, T, Row, ReturningRow>,
@@ -1196,6 +2926,13 @@ declare module "vael:db" {
      * Explicitly allow an `UPDATE` with no `WHERE` clause (full-table update).
      * Without `.where(...)` or `.unfiltered()`, rendering rejects with `reason === "MissingWhereClause"`.
      *
+     * @example
+     * ```ts
+     * import { update } from "vael:db";
+     *
+     * const q = update("sessions").set("revoked", true).unfiltered();
+     * console.log(q.toSql("sqlite"));
+     * ```
      * @since 0.0.0-alpha.2
      */
     unfiltered(): UpdateBuilder<DB, T, Row, ReturningRow>;
@@ -1203,6 +2940,28 @@ declare module "vael:db" {
      * Emit `RETURNING` (or MSSQL `OUTPUT INSERTED`) for one or more columns.
      * Note: MySQL/MariaDB do not support `UPDATE ... RETURNING`.
      *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const updated = await db.update("users").set("active", true).where("id", 1).returning("id", "active").one();
+     * console.log(updated);
+     * ```
+     * @example
+     * ```ts
+     * import { update } from "vael:db";
+     *
+     * const q = update("users").set("active", true).where("id", 1).returning(["id", "updated_at"]);
+     * console.log(q.toSql("postgres"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, update } from "vael:db";
+     *
+     * const q = update("users").set("active", true).where("id", 1).returning(col("id"));
+     * console.log(q.toSql("sqlite"));
+     * ```
      * @since 0.0.0-alpha.2
      */
     returning<K extends keyof Row & string>(
@@ -1218,15 +2977,81 @@ declare module "vael:db" {
       first: (keyof Row & string) | DbExpr | DbColumnRef | SqlFragment,
       ...rest: readonly ((keyof Row & string) | DbExpr | DbColumnRef | SqlFragment)[]
     ): UpdateBuilder<DB, T, Row, DbRow>;
-    /** Emit `RETURNING *` (or MSSQL `OUTPUT INSERTED.*`). @since 0.0.0-alpha.2 */
+    /**
+     * Emit `RETURNING *` (or MSSQL `OUTPUT INSERTED.*`).
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const updated = await db.update("users").set("name", "Ada").where("id", 1).returningAll().first();
+     * console.log(updated);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     returningAll(): UpdateBuilder<DB, T, Row, Row>;
-    /** Merge per-query execution options (`maxRows`, `maxBytes`, `timeoutMs`). @since 0.0.0-alpha.2 */
+    /**
+     * Merge per-query execution options (`maxRows`, `maxBytes`, `timeoutMs`).
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const rows = await db
+     *   .update("users")
+     *   .set("active", false)
+     *   .where("role", "guest")
+     *   .returning("id")
+     *   .options({ maxRows: 500 })
+     *   .all();
+     * console.log(rows.length);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     options(opts: DbQueryOptions): UpdateBuilder<DB, T, Row, ReturningRow>;
-    /** Execute with `RETURNING` and return all updated rows (`never` unless `.returning*()` was called). @since 0.0.0-alpha.2 */
+    /**
+     * Execute with `RETURNING` and return all updated rows (`never` unless `.returning*()` was called).
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const rows = await db.update("users").set("tier", "pro").where("active", true).returning("id").all();
+     * console.log(rows);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     all(): [ReturningRow] extends [never] ? never : Promise<ReturningRow[]>;
-    /** Execute with `RETURNING` and return the first updated row or `null` (`never` unless `.returning*()` was called). @since 0.0.0-alpha.2 */
+    /**
+     * Execute with `RETURNING` and return the first updated row or `null` (`never` unless `.returning*()` was called).
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const row = await db.update("users").set("name", "Ada").where("id", 1).returningAll().first();
+     * console.log(row);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     first(): [ReturningRow] extends [never] ? never : Promise<ReturningRow | null>;
-    /** Execute with `RETURNING` and expect one updated row (`never` unless `.returning*()` was called). @since 0.0.0-alpha.2 */
+    /**
+     * Execute with `RETURNING` and expect one updated row (`never` unless `.returning*()` was called).
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const row = await db.update("users").set("name", "Ada").where("id", 1).returning("id").one();
+     * console.log(row.id);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     one(): [ReturningRow] extends [never] ? never : Promise<ReturningRow>;
   }
 
@@ -1242,7 +3067,34 @@ declare module "vael:db" {
     Row = DbRowFor<DB, T>,
     ReturningRow = never,
   > extends AnyMutationBuilder<ReturningRow> {
-    /** Add an `AND` equality condition (`column = value`). @since 0.0.0-alpha.2 */
+    /**
+     * Add an `AND` equality condition (`column = value`).
+     *
+     * @example
+     * ```ts
+     * import { deleteFrom } from "vael:db";
+     *
+     * const q = deleteFrom("sessions").where("user_id", 42).where("revoked", true);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { deleteFrom } from "vael:db";
+     *
+     * const q = deleteFrom("sessions").where({ user_id: 42, expired: true });
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, deleteFrom } from "vael:db";
+     *
+     * const q = deleteFrom("sessions")
+     *   .where((eb) => eb.lt("expires_at", "2026-01-01"))
+     *   .where(col("sessions", "revoked"), "=", true);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     where<K extends keyof Row & string>(
       column: K,
       value: Row[K] | DbExpr<Row[K]> | DbColumnRef | SqlFragment | DbTypedParam,
@@ -1265,7 +3117,27 @@ declare module "vael:db" {
       opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
       maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
-    /** Add an `OR` equality condition (`column = value`). @since 0.0.0-alpha.2 */
+    /**
+     * Add an `OR` equality condition (`column = value`).
+     *
+     * @example
+     * ```ts
+     * import { deleteFrom } from "vael:db";
+     *
+     * const q = deleteFrom("sessions").where("revoked", true).orWhere("expired", true);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { deleteFrom } from "vael:db";
+     *
+     * const q = deleteFrom("tokens")
+     *   .where("used", true)
+     *   .orWhere((eb) => eb.lt("expires_at", "2026-01-01"));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     orWhere<K extends keyof Row & string>(
       column: K,
       value: Row[K] | DbExpr<Row[K]> | DbColumnRef | SqlFragment | DbTypedParam,
@@ -1288,7 +3160,26 @@ declare module "vael:db" {
       opOrVal: CompareOp | DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
       maybeVal?: DbParamValue | DbExpr<unknown> | DbColumnRef | SqlFragment,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
-    /** Add `AND column IN (...)`. @since 0.0.0-alpha.2 */
+    /**
+     * Add `AND column IN (...)`.
+     *
+     * @example
+     * ```ts
+     * import { deleteFrom } from "vael:db";
+     *
+     * const q = deleteFrom("sessions").whereIn("id", ["s1", "s2"]);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, deleteFrom, select } from "vael:db";
+     *
+     * const inactiveUsers = select("users").select("id").where("active", false);
+     * const q = deleteFrom("sessions").whereIn(col("user_id"), inactiveUsers);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereIn<K extends keyof Row & string>(
       column: K,
       values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder<unknown>,
@@ -1298,7 +3189,26 @@ declare module "vael:db" {
       column: DbColumnRef | DbExpr<unknown>,
       values: readonly DbParamValue[] | AnySelectBuilder<unknown>,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
-    /** Add `AND column NOT IN (...)`. @since 0.0.0-alpha.2 */
+    /**
+     * Add `AND column NOT IN (...)`.
+     *
+     * @example
+     * ```ts
+     * import { deleteFrom } from "vael:db";
+     *
+     * const q = deleteFrom("jobs").whereNotIn("status", ["running", "queued"]);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, deleteFrom, select } from "vael:db";
+     *
+     * const pinned = select("pinned_items").select("item_id");
+     * const q = deleteFrom("cache_items").whereNotIn(col("id"), pinned);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereNotIn<K extends keyof Row & string>(
       column: K,
       values: readonly (Row[K] | DbTypedParam)[] | AnySelectBuilder<unknown>,
@@ -1308,11 +3218,51 @@ declare module "vael:db" {
       column: DbColumnRef | DbExpr<unknown>,
       values: readonly DbParamValue[] | AnySelectBuilder<unknown>,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
-    /** Add `AND column IS NULL`. @since 0.0.0-alpha.2 */
+    /**
+     * Add `AND column IS NULL`.
+     *
+     * @example
+     * ```ts
+     * import { deleteFrom } from "vael:db";
+     *
+     * const q = deleteFrom("drafts").whereNull("published_at");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereNull(column: (keyof Row & string) | DbColumnRef | DbExpr<unknown>): DeleteBuilder<DB, T, Row, ReturningRow>;
-    /** Add `AND column IS NOT NULL`. @since 0.0.0-alpha.2 */
+    /**
+     * Add `AND column IS NOT NULL`.
+     *
+     * @example
+     * ```ts
+     * import { deleteFrom } from "vael:db";
+     *
+     * const q = deleteFrom("users").whereNotNull("deleted_at");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereNotNull(column: (keyof Row & string) | DbColumnRef | DbExpr<unknown>): DeleteBuilder<DB, T, Row, ReturningRow>;
-    /** Add `AND column BETWEEN low AND high`. @since 0.0.0-alpha.2 */
+    /**
+     * Add `AND column BETWEEN low AND high`.
+     *
+     * @example
+     * ```ts
+     * import { deleteFrom } from "vael:db";
+     *
+     * const q = deleteFrom("audit_logs").whereBetween("created_day", "2020-01-01", "2020-12-31");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, deleteFrom } from "vael:db";
+     *
+     * const q = deleteFrom("audit_logs").whereBetween(col("seq"), 1, 1000);
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereBetween<K extends keyof Row & string>(
       column: K,
       low: Row[K] | DbTypedParam,
@@ -1324,15 +3274,65 @@ declare module "vael:db" {
       low: DbParamValue | DbExpr<unknown>,
       high: DbParamValue | DbExpr<unknown>,
     ): DeleteBuilder<DB, T, Row, ReturningRow>;
-    /** Add `AND column LIKE pattern`. @since 0.0.0-alpha.2 */
+    /**
+     * Add `AND column LIKE pattern`.
+     *
+     * @example
+     * ```ts
+     * import { deleteFrom } from "vael:db";
+     *
+     * const q = deleteFrom("temp_keys").whereLike("key", "tmp:%");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, deleteFrom } from "vael:db";
+     *
+     * const q = deleteFrom("temp_keys").whereLike(col("scope"), "test_%");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereLike<K extends keyof Row & string>(column: K, pattern: string): DeleteBuilder<DB, T, Row, ReturningRow>;
     /** Add `AND lhs LIKE pattern`. @since 0.0.0-alpha.2 */
     whereLike(column: DbColumnRef | DbExpr<unknown>, pattern: string): DeleteBuilder<DB, T, Row, ReturningRow>;
-    /** Add dialect-portable case-insensitive `AND column ILIKE pattern`. @since 0.0.0-alpha.2 */
+    /**
+     * Add dialect-portable case-insensitive `AND column ILIKE pattern`.
+     *
+     * @example
+     * ```ts
+     * import { deleteFrom } from "vael:db";
+     *
+     * const q = deleteFrom("invites").whereILike("email", "%@example.invalid");
+     * console.log(q.toSql("postgres"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, deleteFrom } from "vael:db";
+     *
+     * const q = deleteFrom("invites").whereILike(col("code"), "dev-%");
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     whereILike<K extends keyof Row & string>(column: K, pattern: string): DeleteBuilder<DB, T, Row, ReturningRow>;
     /** Add dialect-portable case-insensitive `AND lhs ILIKE pattern`. @since 0.0.0-alpha.2 */
     whereILike(column: DbColumnRef | DbExpr<unknown>, pattern: string): DeleteBuilder<DB, T, Row, ReturningRow>;
-    /** Conditionally transform this builder when `condition` is truthy. @since 0.0.0-alpha.2 */
+    /**
+     * Conditionally transform this builder when `condition` is truthy.
+     *
+     * @example
+     * ```ts
+     * import { deleteFrom } from "vael:db";
+     *
+     * const orgId: string | undefined = "org-1";
+     * const q = deleteFrom("sessions")
+     *   .where("expired", true)
+     *   .when(orgId, (qb) => qb.where("org_id", orgId!));
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     when(
       condition: unknown,
       apply: (q: DeleteBuilder<DB, T, Row, ReturningRow>) => DeleteBuilder<DB, T, Row, ReturningRow>,
@@ -1341,6 +3341,13 @@ declare module "vael:db" {
      * Explicitly allow a `DELETE` with no `WHERE` clause (full-table delete).
      * Without `.where(...)` or `.unfiltered()`, rendering rejects with `reason === "MissingWhereClause"`.
      *
+     * @example
+     * ```ts
+     * import { deleteFrom } from "vael:db";
+     *
+     * const q = deleteFrom("staging_rows").unfiltered();
+     * console.log(q.toSql("sqlite"));
+     * ```
      * @since 0.0.0-alpha.2
      */
     unfiltered(): DeleteBuilder<DB, T, Row, ReturningRow>;
@@ -1348,6 +3355,28 @@ declare module "vael:db" {
      * Emit `RETURNING` (or MSSQL `OUTPUT DELETED`) for one or more columns.
      * Note: MySQL does not support `DELETE ... RETURNING`.
      *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const deleted = await db.deleteFrom("sessions").where("expired", true).returning("id").all();
+     * console.log(deleted);
+     * ```
+     * @example
+     * ```ts
+     * import { deleteFrom } from "vael:db";
+     *
+     * const q = deleteFrom("sessions").where("expired", true).returning(["id", "user_id"]);
+     * console.log(q.toSql("postgres"));
+     * ```
+     * @example
+     * ```ts
+     * import { col, deleteFrom } from "vael:db";
+     *
+     * const q = deleteFrom("sessions").where("expired", true).returning(col("id"));
+     * console.log(q.toSql("sqlite"));
+     * ```
      * @since 0.0.0-alpha.2
      */
     returning<K extends keyof Row & string>(
@@ -1363,15 +3392,80 @@ declare module "vael:db" {
       first: (keyof Row & string) | DbExpr | DbColumnRef | SqlFragment,
       ...rest: readonly ((keyof Row & string) | DbExpr | DbColumnRef | SqlFragment)[]
     ): DeleteBuilder<DB, T, Row, DbRow>;
-    /** Emit `RETURNING *` (or MSSQL `OUTPUT DELETED.*`). @since 0.0.0-alpha.2 */
+    /**
+     * Emit `RETURNING *` (or MSSQL `OUTPUT DELETED.*`).
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const removed = await db.deleteFrom("users").where("id", 9).returningAll().first();
+     * console.log(removed);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     returningAll(): DeleteBuilder<DB, T, Row, Row>;
-    /** Merge per-query execution options (`maxRows`, `maxBytes`, `timeoutMs`). @since 0.0.0-alpha.2 */
+    /**
+     * Merge per-query execution options (`maxRows`, `maxBytes`, `timeoutMs`).
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const rows = await db
+     *   .deleteFrom("logs")
+     *   .where("archived", true)
+     *   .returning("id")
+     *   .options({ maxRows: 1000 })
+     *   .all();
+     * console.log(rows.length);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     options(opts: DbQueryOptions): DeleteBuilder<DB, T, Row, ReturningRow>;
-    /** Execute with `RETURNING` and return all deleted rows (`never` unless `.returning*()` was called). @since 0.0.0-alpha.2 */
+    /**
+     * Execute with `RETURNING` and return all deleted rows (`never` unless `.returning*()` was called).
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const deleted = await db.deleteFrom("tokens").where("revoked", true).returning("id").all();
+     * console.log(deleted);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     all(): [ReturningRow] extends [never] ? never : Promise<ReturningRow[]>;
-    /** Execute with `RETURNING` and return the first deleted row or `null` (`never` unless `.returning*()` was called). @since 0.0.0-alpha.2 */
+    /**
+     * Execute with `RETURNING` and return the first deleted row or `null` (`never` unless `.returning*()` was called).
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const popped = await db.deleteFrom("tokens").where("id", 1).returningAll().first();
+     * console.log(popped);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     first(): [ReturningRow] extends [never] ? never : Promise<ReturningRow | null>;
-    /** Execute with `RETURNING` and expect one deleted row (`never` unless `.returning*()` was called). @since 0.0.0-alpha.2 */
+    /**
+     * Execute with `RETURNING` and expect one deleted row (`never` unless `.returning*()` was called).
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const removed = await db.deleteFrom("tokens").where("id", 1).returning("id").one();
+     * console.log(removed.id);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     one(): [ReturningRow] extends [never] ? never : Promise<ReturningRow>;
   }
 
@@ -1381,20 +3475,88 @@ declare module "vael:db" {
    * @since 0.0.0-alpha.2
    */
   export interface BoundSqlRunner<Row = DbRow> {
-    /** Merge per-query execution options (`maxRows`, `maxBytes`, `timeoutMs`). @since 0.0.0-alpha.2 */
+    /**
+     * Merge per-query execution options (`maxRows`, `maxBytes`, `timeoutMs`).
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const rows = await db.sql`SELECT id, name FROM users`.options({ maxRows: 250 }).all();
+     * console.log(rows.length);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     options(opts: DbQueryOptions): BoundSqlRunner<Row>;
-    /** Render this template for `dialect` (or the bound handle's dialect). @since 0.0.0-alpha.2 */
+    /**
+     * Render this template for `dialect` (or the bound handle's dialect).
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const rendered = db.sql`SELECT id FROM users WHERE active = ${true}`.toSql("postgres");
+     * console.log(rendered.sql, rendered.params);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     toSql(dialect?: DbDialect): RenderedSql;
-    /** Execute the statement without returning rows and return `{ rowsAffected }`. @since 0.0.0-alpha.2 */
+    /**
+     * Execute the statement without returning rows and return `{ rowsAffected }`.
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const res = await db.sql`DELETE FROM sessions WHERE user_id = ${42}`.execute();
+     * console.log(res.rowsAffected);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     execute(): Promise<DbExecuteResult>;
-    /** Execute and return all rows (bounded by `DbQueryOptions`). @since 0.0.0-alpha.2 */
+    /**
+     * Execute and return all rows (bounded by `DbQueryOptions`).
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const rows = await db.sql<{ id: number }>`SELECT id FROM users WHERE active = ${true}`.all();
+     * console.log(rows);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     all(): Promise<Row[]>;
-    /** Execute and return the first row, or `null`. @since 0.0.0-alpha.2 */
+    /**
+     * Execute and return the first row, or `null`.
+     *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const user = await db.sql`SELECT id, name FROM users WHERE id = ${1}`.first();
+     * console.log(user);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     first(): Promise<Row | null>;
     /**
      * Execute and expect a single matching row.
      *
      * @throws {DbError} (`"CARDINALITY"` or `"DATABASE"` `NoRows` / `TooManyRows`) unless 1 row matched.
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const row = await db.sql<{ count: number }>`SELECT COUNT(*) AS count FROM users`.one();
+     * console.log(row.count);
+     * ```
      * @since 0.0.0-alpha.2
      */
     one(): Promise<Row>;
@@ -1406,45 +3568,205 @@ declare module "vael:db" {
    * @since 0.0.0-alpha.2
    */
   export interface SqlTag {
-    /** Build a parameterized `SqlFragment` from a tagged template literal. @since 0.0.0-alpha.2 */
+    /**
+     * Build a parameterized `SqlFragment` from a tagged template literal.
+     *
+     * @example
+     * ```ts
+     * import { openSqlite, sql } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const frag = sql`SELECT id, name FROM users WHERE role = ${"admin"}`;
+     * const rows = await db.query(frag);
+     * console.log(rows);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     (strings: TemplateStringsArray, ...values: readonly unknown[]): SqlFragment;
-    /** Construct a quoted identifier reference (`"name"`). @since 0.0.0-alpha.2 */
+    /**
+     * Construct a quoted identifier reference (`"name"`).
+     *
+     * @example
+     * ```ts
+     * import { sql } from "vael:db";
+     *
+     * const frag = sql`SELECT ${sql.ident("display_name")} FROM ${sql.ident("users")}`;
+     * console.log(frag.toSql("postgres"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     ident(name: string): DbColumnRef;
-    /** Construct a table-qualified column reference (`"table"."column"`). @since 0.0.0-alpha.2 */
+    /**
+     * Construct a table-qualified column reference (`"table"."column"`).
+     *
+     * @example
+     * ```ts
+     * import { sql } from "vael:db";
+     *
+     * const frag = sql`SELECT ${sql.col("u", "email")} FROM users AS u`;
+     * console.log(frag.toSql("postgres"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     col(table: string, column: string): DbColumnRef;
     /**
      * Construct a validated raw SQL expression fragment (rejects semicolons and
      * unbalanced parentheses; `?` placeholders must match `params.length`).
      *
+     * @example
+     * ```ts
+     * import { sql } from "vael:db";
+     *
+     * const filter = sql.raw("age >= ? AND active = ?", [18, true]);
+     * const frag = sql`SELECT id FROM users WHERE ${filter}`;
+     * console.log(frag.toSql("sqlite"));
+     * ```
      * @since 0.0.0-alpha.2
      */
     raw(sql: string, params?: readonly DbParamValue[]): SqlFragment;
-    /** Join fragments, identifiers, or parameter values with `separator` (defaults to `", "`). @since 0.0.0-alpha.2 */
+    /**
+     * Join fragments, identifiers, or parameter values with `separator` (defaults to `", "`).
+     *
+     * @example
+     * ```ts
+     * import { sql } from "vael:db";
+     *
+     * const frag = sql`SELECT * FROM users WHERE role IN (${sql.join(["admin", "editor"])})`;
+     * console.log(frag.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     join(
       parts: readonly (SqlFragment | DbColumnRef | DbTableRef | DbParamValue)[],
       separator?: string,
     ): SqlFragment;
-    /** Bind a non-null UUID (canonical string or 16-byte `Uint8Array`). @since 0.0.0-alpha.2 */
+    /**
+     * Bind a non-null UUID (canonical string or 16-byte `Uint8Array`).
+     *
+     * @example
+     * ```ts
+     * import { sql } from "vael:db";
+     *
+     * const frag = sql`SELECT * FROM accounts WHERE id = ${sql.uuid("550e8400-e29b-41d4-a716-446655440000")}`;
+     * console.log(frag.toSql("postgres"));
+     * ```
+     * @example
+     * ```ts
+     * import { sql } from "vael:db";
+     *
+     * const maybeId: string | null = null;
+     * const frag = sql`UPDATE users SET org_id = ${sql.uuid(maybeId)} WHERE id = ${1}`;
+     * console.log(frag.toSql("postgres"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     uuid(value: string | Uint8Array): DbTypedParam<string>;
     /** Bind a nullable UUID (`null` emits typed SQL `NULL`). @since 0.0.0-alpha.2 */
     uuid(value: string | Uint8Array | null): DbTypedParam<string | null>;
-    /** Bind a non-null ISO-8601 `DATE` (`YYYY-MM-DD` string or `Date`). @since 0.0.0-alpha.2 */
+    /**
+     * Bind a non-null ISO-8601 `DATE` (`YYYY-MM-DD` string or `Date`).
+     *
+     * @example
+     * ```ts
+     * import { sql } from "vael:db";
+     *
+     * const frag = sql`SELECT * FROM invoices WHERE due_date = ${sql.date("2026-06-30")}`;
+     * console.log(frag.toSql("postgres"));
+     * ```
+     * @example
+     * ```ts
+     * import { sql } from "vael:db";
+     *
+     * const closedOn: Date | null = null;
+     * const frag = sql`UPDATE tickets SET closed_on = ${sql.date(closedOn)} WHERE id = ${1}`;
+     * console.log(frag.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     date(value: string | Date): DbTypedParam<string>;
     /** Bind a nullable `DATE` (`null` emits typed SQL `NULL`). @since 0.0.0-alpha.2 */
     date(value: string | Date | null): DbTypedParam<string | null>;
-    /** Bind a non-null `TIMESTAMP` (ISO-8601 string, `Date`, or Unix microseconds `bigint`). @since 0.0.0-alpha.2 */
+    /**
+     * Bind a non-null `TIMESTAMP` (ISO-8601 string, `Date`, or Unix microseconds `bigint`).
+     *
+     * @example
+     * ```ts
+     * import { sql } from "vael:db";
+     *
+     * const frag = sql`INSERT INTO events (occurred_at) VALUES (${sql.timestamp(new Date())})`;
+     * console.log(frag.toSql("postgres"));
+     * ```
+     * @example
+     * ```ts
+     * import { sql } from "vael:db";
+     *
+     * const deletedAt: string | null = null;
+     * const frag = sql`UPDATE items SET deleted_at = ${sql.timestamp(deletedAt)} WHERE id = ${1}`;
+     * console.log(frag.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     timestamp(value: string | Date | bigint): DbTypedParam<string>;
     /** Bind a nullable `TIMESTAMP` (`null` emits typed SQL `NULL`). @since 0.0.0-alpha.2 */
     timestamp(value: string | Date | bigint | null): DbTypedParam<string | null>;
-    /** Bind a non-null `TIMESTAMPTZ` (ISO-8601 string with offset, `Date`, or Unix microseconds `bigint`). @since 0.0.0-alpha.2 */
+    /**
+     * Bind a non-null `TIMESTAMPTZ` (ISO-8601 string with offset, `Date`, or Unix microseconds `bigint`).
+     *
+     * @example
+     * ```ts
+     * import { sql } from "vael:db";
+     *
+     * const frag = sql`SELECT * FROM logs WHERE created_at >= ${sql.timestampTz("2026-01-01T00:00:00Z")}`;
+     * console.log(frag.toSql("postgres"));
+     * ```
+     * @example
+     * ```ts
+     * import { sql } from "vael:db";
+     *
+     * const expiresAt: Date | null = null;
+     * const frag = sql`UPDATE tokens SET expires_at = ${sql.timestampTz(expiresAt)} WHERE id = ${1}`;
+     * console.log(frag.toSql("postgres"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     timestampTz(value: string | Date | bigint): DbTypedParam<string>;
     /** Bind a nullable `TIMESTAMPTZ` (`null` emits typed SQL `NULL`). @since 0.0.0-alpha.2 */
     timestampTz(value: string | Date | bigint | null): DbTypedParam<string | null>;
-    /** Bind an exact base-10 `DECIMAL` (`string`, finite `number`, or `bigint`). @since 0.0.0-alpha.2 */
+    /**
+     * Bind an exact base-10 `DECIMAL` (`string`, finite `number`, or `bigint`).
+     *
+     * @example
+     * ```ts
+     * import { sql } from "vael:db";
+     *
+     * const frag = sql`INSERT INTO ledger (amount) VALUES (${sql.decimal("199.95")})`;
+     * console.log(frag.toSql("postgres"));
+     * ```
+     * @example
+     * ```ts
+     * import { sql } from "vael:db";
+     *
+     * const discount: string | null = null;
+     * const frag = sql`UPDATE orders SET discount = ${sql.decimal(discount)} WHERE id = ${1}`;
+     * console.log(frag.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     decimal(value: string | number | bigint): DbTypedParam<string>;
     /** Bind a nullable `DECIMAL` (`null` emits typed SQL `NULL`). @since 0.0.0-alpha.2 */
     decimal(value: string | number | bigint | null): DbTypedParam<string | null>;
-    /** Bind an RFC 8259 JSON payload (cannot be `undefined`). @since 0.0.0-alpha.2 */
+    /**
+     * Bind an RFC 8259 JSON payload (cannot be `undefined`).
+     *
+     * @example
+     * ```ts
+     * import { sql } from "vael:db";
+     *
+     * const frag = sql`INSERT INTO configs (payload) VALUES (${sql.json({ retries: 3, tags: ["prod"] })})`;
+     * console.log(frag.toSql("postgres"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     json<T = unknown>(value: T): DbTypedParam<T>;
   }
 
@@ -1465,6 +3787,23 @@ declare module "vael:db" {
     /**
      * Start a fluent `SELECT` query against `table` (a schema table, CTE name, or `DbTableRef`).
      *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const rows = await db.from("users").select("id", "name").where("active", true).all();
+     * console.log(rows);
+     * ```
+     * @example
+     * ```ts
+     * import { openSqlite, table } from "vael:db";
+     *
+     * type Schema = { users: { id: number; email: string } };
+     * await using db = await openSqlite<Schema>(":memory:");
+     * const rows = await db.from(table("users", { as: "u" })).select("id", "email").all();
+     * console.log(rows);
+     * ```
      * @since 0.0.0-alpha.2
      */
     from<T extends (keyof DB & string) | (string & {}) | DbTableRef>(
@@ -1474,6 +3813,14 @@ declare module "vael:db" {
     /**
      * Start a fluent `INSERT INTO` query against `table`.
      *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const created = await db.insertInto("users").values({ name: "Ada" }).returning("id").one();
+     * console.log(created.id);
+     * ```
      * @since 0.0.0-alpha.2
      */
     insertInto<T extends (keyof DB & string) | DbTableRef>(
@@ -1483,6 +3830,14 @@ declare module "vael:db" {
     /**
      * Start a fluent `UPDATE` query against `table`.
      *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const res = await db.update("users").set({ active: false }).where("id", 1).execute();
+     * console.log(res.rowsAffected);
+     * ```
      * @since 0.0.0-alpha.2
      */
     update<T extends (keyof DB & string) | DbTableRef>(
@@ -1492,6 +3847,14 @@ declare module "vael:db" {
     /**
      * Start a fluent `DELETE FROM` query against `table`.
      *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const res = await db.deleteFrom("sessions").where("expired", true).execute();
+     * console.log(res.rowsAffected);
+     * ```
      * @since 0.0.0-alpha.2
      */
     deleteFrom<T extends (keyof DB & string) | DbTableRef>(
@@ -1501,6 +3864,26 @@ declare module "vael:db" {
     /**
      * Build an executable parameterized SQL query from a tagged template.
      *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const user = await db.sql<{ id: number; name: string }>`
+     *   SELECT id, name FROM users WHERE email = ${"ada@example.com"}
+     * `.first();
+     * console.log(user);
+     * ```
+     * @example
+     * ```ts
+     * import { openSqlite, sql } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const res = await db.sql`
+     *   INSERT INTO events (id, payload) VALUES (${sql.uuid("550e8400-e29b-41d4-a716-446655440000")}, ${sql.json({ ok: true })})
+     * `.execute();
+     * console.log(res.rowsAffected);
+     * ```
      * @since 0.0.0-alpha.2
      */
     sql<Row = DbRow>(
@@ -1511,6 +3894,33 @@ declare module "vael:db" {
     /**
      * Execute a standalone unbound `SelectBuilder` on this handle and return its rows.
      *
+     * @example
+     * ```ts
+     * import { openSqlite, select } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const q = select("users").select("id", "name").where("active", true);
+     * const rows = await db.run(q);
+     * console.log(rows);
+     * ```
+     * @example
+     * ```ts
+     * import { insertInto, openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const ins = insertInto("users").values({ name: "Ada" });
+     * const res = await db.run(ins);
+     * console.log(res.rowsAffected);
+     * ```
+     * @example
+     * ```ts
+     * import { openSqlite, sql } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const frag = sql`SELECT id, name FROM users WHERE id = ${1}`;
+     * const rows = await db.run<{ id: number; name: string }>(frag);
+     * console.log(rows);
+     * ```
      * @since 0.0.0-alpha.2
      */
     run<Row = DbRow>(
@@ -1540,6 +3950,23 @@ declare module "vael:db" {
     /**
      * Execute a raw SQL statement with positional (`?`) or named (`@name`) parameters.
      *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * await db.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
+     * const res = await db.execute("INSERT INTO users (name) VALUES (?)", ["Ada"]);
+     * console.log(res.rowsAffected);
+     * ```
+     * @example
+     * ```ts
+     * import { openSqlite, sql } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const res = await db.execute(sql`DELETE FROM users WHERE name = ${"Ada"}`);
+     * console.log(res.rowsAffected);
+     * ```
      * @since 0.0.0-alpha.0
      */
     execute(sql: string, params?: DbParams, options?: DbQueryOptions): Promise<DbExecuteResult>;
@@ -1561,6 +3988,24 @@ declare module "vael:db" {
      * within `[Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER]` and `bigint`
      * outside it.
      *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const rows = await db.query("SELECT id, name FROM users WHERE role = ?", ["admin"], {
+     *   maxRows: 100,
+     * });
+     * console.log(rows);
+     * ```
+     * @example
+     * ```ts
+     * import { openSqlite, select } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const rows = await db.query(select("users").select("id", "name").limit(10));
+     * console.log(rows);
+     * ```
      * @since 0.0.0-alpha.0
      */
     query(sql: string, params?: DbParams, options?: DbQueryOptions): Promise<DbRow[]>;
@@ -1579,6 +4024,22 @@ declare module "vael:db" {
      * Query at most one row, or `null` when no row matched.
      * Rejects with `code === "CARDINALITY"` if more than one row matched.
      *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const user = await db.queryOne("SELECT id, name FROM users WHERE id = ?", [1]);
+     * console.log(user);
+     * ```
+     * @example
+     * ```ts
+     * import { openSqlite, sql } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const user = await db.queryOne<{ id: number }>(sql`SELECT id FROM users WHERE email = ${"ada@example.com"}`);
+     * console.log(user?.id);
+     * ```
      * @since 0.0.0-alpha.0
      */
     queryOne(sql: string, params?: DbParams, options?: DbQueryOptions): Promise<DbRow | null>;
@@ -1597,6 +4058,17 @@ declare module "vael:db" {
      * Close a pool handle and wait for worker cleanup (idempotent).
      * On a `Transaction`, calling `close()` directly throws `DbError` (`code === "SQL"`).
      *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * const db = await openSqlite(":memory:");
+     * try {
+     *   console.log(db.dialect);
+     * } finally {
+     *   await db.close();
+     * }
+     * ```
      * @since 0.0.0-alpha.0
      */
     close(): Promise<void>;
@@ -1606,6 +4078,13 @@ declare module "vael:db" {
      * `Transaction` handle, resolves cleanly as a no-op because the enclosing
      * `transaction()` / `savepoint()` owns commit and rollback.
      *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+     * ```
      * @since 0.0.0-alpha.0
      */
     [Symbol.asyncDispose](): Promise<void>;
@@ -1625,6 +4104,32 @@ declare module "vael:db" {
      * `DbError` (`code === "SQL"`); use nested `sp.savepoint(...)` on the child
      * handle or await sequential calls instead.
      *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * await db.transaction(async (tx) => {
+     *   await tx.insertInto("users").values({ name: "Ada" }).execute();
+     *   await tx.savepoint("optional_step", async (sp) => {
+     *     await sp.insertInto("audit").values({ msg: "ok" }).execute();
+     *   });
+     * });
+     * ```
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * await db.transaction(async (tx) => {
+     *   await tx.insertInto("users").values({ name: "Ada" }).execute();
+     *   await tx.savepoint("nested_outer", async (sp1) => {
+     *     await sp1.savepoint("nested_inner", async (sp2) => {
+     *       await sp2.execute("INSERT INTO logs (msg) VALUES (?)", ["inner"]);
+     *     });
+     *   }).catch(() => {});
+     * });
+     * ```
      * @since 0.0.0-alpha.2
      */
     savepoint<R>(name: string, fn: (sp: Transaction<DB>) => Promise<R> | R): Promise<R>;
@@ -1633,6 +4138,17 @@ declare module "vael:db" {
      * Nested `transaction()` calls on an active transaction handle always
      * reject with `DbError` (`code === "SQL"`); use `savepoint()` instead.
      *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * await db.transaction(async (tx) => {
+     *   await tx.savepoint("inner", async (sp) => {
+     *     await sp.execute("SELECT 1");
+     *   });
+     * });
+     * ```
      * @since 0.0.0-alpha.0
      */
     transaction<R>(fn: (tx: Transaction<DB>) => Promise<R> | R): Promise<R>;
@@ -1647,6 +4163,28 @@ declare module "vael:db" {
     /**
      * Execute `fn` inside a database transaction (`COMMIT` on resolve, `ROLLBACK` on reject).
      *
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * const userId = await db.transaction(async (tx) => {
+     *   const row = await tx.insertInto("users").values({ name: "Ada" }).returning("id").one();
+     *   await tx.insertInto("profiles").values({ user_id: row.id }).execute();
+     *   return row.id;
+     * });
+     * console.log(userId);
+     * ```
+     * @example
+     * ```ts
+     * import { openSqlite } from "vael:db";
+     *
+     * await using db = await openSqlite(":memory:");
+     * await db.transaction(async (tx) => {
+     *   await tx.sql`UPDATE accounts SET balance = balance - ${100} WHERE id = ${1}`.execute();
+     *   await tx.sql`UPDATE accounts SET balance = balance + ${100} WHERE id = ${2}`.execute();
+     * });
+     * ```
      * @since 0.0.0-alpha.0
      */
     transaction<R>(fn: (tx: Transaction<DB>) => Promise<R> | R): Promise<R>;
@@ -1662,6 +4200,13 @@ declare module "vael:db" {
   /**
    * Construct a schema-qualified or aliased table reference.
    *
+   * @example
+   * ```ts
+   * import { select, table } from "vael:db";
+   *
+   * const q = select(table("users", { schema: "public", as: "u" })).select("id", "email");
+   * console.log(q.toSql("postgres"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function table<Name extends string, Alias extends string = Name>(
@@ -1672,6 +4217,20 @@ declare module "vael:db" {
   /**
    * Construct an explicit SQL column reference (`col("id")` or `col("u", "id")`).
    *
+   * @example
+   * ```ts
+   * import { col, select } from "vael:db";
+   *
+   * const q = select("users").join("orders", col("users", "id"), col("orders", "user_id"));
+   * console.log(q.toSql("sqlite"));
+   * ```
+   * @example
+   * ```ts
+   * import { col, select } from "vael:db";
+   *
+   * const q = select("users").where(col("active"), "=", true);
+   * console.log(q.toSql("sqlite"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function col<T extends string, C extends string>(table: T, column: C): DbColumnRef<T, C>;
@@ -1683,13 +4242,59 @@ declare module "vael:db" {
    * @since 0.0.0-alpha.2
    */
   export const func: {
+    /**
+     * Construct a validated SQL function call expression (`name(...args)`).
+     *
+     * @example
+     * ```ts
+     * import { col, func, select } from "vael:db";
+     *
+     * const q = select("users").select({
+     *   total: func<number>("COUNT", "*"),
+     *   firstEmail: func<string>("MIN", col("email")),
+     * });
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     <V = unknown>(name: string, ...args: readonly unknown[]): DbExpr<V>;
+    /**
+     * Construct a validated SQL aggregate call with `DISTINCT` (`name(DISTINCT ...args)`).
+     *
+     * @example
+     * ```ts
+     * import { col, func, select } from "vael:db";
+     *
+     * const q = select("orders").select({
+     *   uniqueBuyers: func.distinct<number>("COUNT", col("user_id")),
+     * });
+     * console.log(q.toSql("sqlite"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     distinct<V = unknown>(name: string, ...args: readonly unknown[]): DbExpr<V>;
   };
 
   /**
    * Construct an unbound `SELECT` query builder.
    *
+   * @example
+   * ```ts
+   * import { openSqlite, select } from "vael:db";
+   *
+   * await using db = await openSqlite(":memory:");
+   * const q = select("users").select("id", "name").where("active", true);
+   * const rows = await db.run(q);
+   * console.log(rows);
+   * ```
+   * @example
+   * ```ts
+   * import { select } from "vael:db";
+   *
+   * const cte = select("orders").select("user_id").where("paid", true);
+   * const q = select().with("paid_orders", cte).from("paid_orders").select("user_id");
+   * console.log(q.toSql("postgres"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function select<DB = DbSchema>(): SelectBuilder<DB, string, DbRow, DbRow>;
@@ -1701,6 +4306,15 @@ declare module "vael:db" {
   /**
    * Construct an unbound `INSERT INTO` query builder.
    *
+   * @example
+   * ```ts
+   * import { insertInto, openSqlite } from "vael:db";
+   *
+   * await using db = await openSqlite(":memory:");
+   * const q = insertInto("users").values({ name: "Ada" });
+   * const res = await db.run(q);
+   * console.log(res.rowsAffected);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function insertInto<
@@ -1711,6 +4325,15 @@ declare module "vael:db" {
   /**
    * Construct an unbound `UPDATE` query builder.
    *
+   * @example
+   * ```ts
+   * import { openSqlite, update } from "vael:db";
+   *
+   * await using db = await openSqlite(":memory:");
+   * const q = update("users").set("active", false).where("id", 1);
+   * const res = await db.run(q);
+   * console.log(res.rowsAffected);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function update<
@@ -1721,6 +4344,15 @@ declare module "vael:db" {
   /**
    * Construct an unbound `DELETE FROM` query builder.
    *
+   * @example
+   * ```ts
+   * import { deleteFrom, openSqlite } from "vael:db";
+   *
+   * await using db = await openSqlite(":memory:");
+   * const q = deleteFrom("sessions").where("expired", true);
+   * const res = await db.run(q);
+   * console.log(res.rowsAffected);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function deleteFrom<
@@ -1731,6 +4363,34 @@ declare module "vael:db" {
   /**
    * Open a database from a strict configuration object or JSON configuration string.
    *
+   * @example
+   * ```ts
+   * import { open } from "vael:db";
+   *
+   * await using db = await open({
+   *   driver: "sqlite",
+   *   database: "./app.db",
+   *   busy_timeout_ms: 5_000,
+   * });
+   * console.log(db.dialect);
+   * ```
+   * @example
+   * ```ts
+   * import { open } from "vael:db";
+   *
+   * type AppSchema = { users: { id: number; email: string } };
+   * await using db = await open<AppSchema>({
+   *   driver: "postgres",
+   *   host: "127.0.0.1",
+   *   port: 5432,
+   *   database: "app",
+   *   user: "app_user",
+   *   password: "secret",
+   *   tlsMode: "verifyFull",
+   * });
+   * const users = await db.from("users").select("id", "email").all();
+   * console.log(users);
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function open<DB = DbSchema>(
@@ -1740,6 +4400,22 @@ declare module "vael:db" {
   /**
    * Open a SQLite database (defaults to `":memory:"`).
    *
+   * @example
+   * ```ts
+   * import { openSqlite } from "vael:db";
+   *
+   * await using db = await openSqlite();
+   * await db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
+   * ```
+   * @example
+   * ```ts
+   * import { openSqlite } from "vael:db";
+   *
+   * type Schema = { users: { id: number; name: string } };
+   * await using db = await openSqlite<Schema>("./data/app.db");
+   * const users = await db.from("users").select("id", "name").all();
+   * console.log(users);
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function openSqlite<DB = DbSchema>(

@@ -19,6 +19,12 @@ declare module "node:tty" {
    *
    * @param fd Numeric file descriptor (for example `0`, `1`, or `2`).
    * @returns `true` if `fd` is associated with a TTY, otherwise `false`.
+   * @example
+   * ```ts
+   * import { isatty } from "node:tty";
+   *
+   * console.log(isatty(1));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isatty(fd: number): boolean;

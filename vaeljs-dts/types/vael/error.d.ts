@@ -92,6 +92,16 @@ declare module "vael:error" {
      * @param message Human-readable error description (defaults to `""`).
      * @param options Optional `code`, `cause`, and `helpUrl` metadata.
      * @throws {TypeError} when `options` is provided and not an object.
+     * @example
+     * ```ts
+     * import { VaelError } from "vael:error";
+     *
+     * const err = new VaelError("failed to load config", {
+     *   code: "VAEL_CONFIG",
+     *   helpUrl: "https://vaeljs.com/docs/config",
+     * });
+     * console.log(err.code, err.helpUrl);
+     * ```
      * @since 0.0.0-alpha.5
      */
     constructor(message?: string, options?: VaelErrorOptions);
@@ -122,6 +132,13 @@ declare module "vael:error" {
      * bounded to depth 8.
      *
      * @returns Plain object containing `name`, `code`, `message`, optional `_tag`, `helpUrl`, extra own fields, and serialized `cause`.
+     * @example
+     * ```ts
+     * import { VaelError } from "vael:error";
+     *
+     * const err = new VaelError("boom", { code: "E_BOOM" });
+     * console.log(JSON.stringify(err));
+     * ```
      * @since 0.0.0-alpha.5
      */
     toJSON(): Record<string, unknown>;
@@ -131,6 +148,13 @@ declare module "vael:error" {
      * `code === name`).
      *
      * @returns Formatted single-line error summary.
+     * @example
+     * ```ts
+     * import { VaelError } from "vael:error";
+     *
+     * const err = new VaelError("connection lost", { code: "E_CONN" });
+     * console.log(err.toString()); // "VaelError [E_CONN]: connection lost"
+     * ```
      * @since 0.0.0-alpha.5
      */
     toString(): string;
@@ -237,6 +261,17 @@ declare module "vael:error" {
      * cannot be overwritten.
      *
      * @throws {TypeError} when `props` is provided and not an object.
+     * @example
+     * ```ts
+     * import { TaggedError } from "vael:error";
+     *
+     * class NotFoundError extends TaggedError("NotFoundError")<{
+     *   readonly id: string;
+     * }> {}
+     *
+     * const err = new NotFoundError({ id: "user_1", message: "User not found" });
+     * console.log(err._tag, err.id);
+     * ```
      * @since 0.0.0-alpha.5
      */
     new <Props extends object = object>(
@@ -257,6 +292,15 @@ declare module "vael:error" {
      *
      * @param value Candidate value to test.
      * @returns `true` if `value` was constructed by this class (or subclass) and branded.
+     * @example
+     * ```ts
+     * import { TaggedError } from "vael:error";
+     *
+     * class AuthError extends TaggedError("AuthError") {}
+     * const err = new AuthError({ message: "Unauthorized" });
+     * console.log(AuthError.is(err)); // true
+     * console.log(AuthError.is({ _tag: "AuthError" })); // false
+     * ```
      * @since 0.0.0-alpha.5
      */
     is<T extends TaggedErrorInstance<Tag>>(
@@ -283,6 +327,18 @@ declare module "vael:error" {
    *
    * const err = new ConfigError({ path: "/etc/app.toml", message: "Bad TOML" });
    * console.log(ConfigError.is(err), err._tag, err.path);
+   * ```
+   * @example
+   * ```ts
+   * import { TaggedError } from "vael:error";
+   *
+   * class DbError extends TaggedError("DbError", {
+   *   code: "E_DB",
+   *   helpUrl: "https://vaeljs.com/docs/db",
+   * }) {}
+   *
+   * const wrapped = new DbError({ message: "Query failed", cause: new Error("ECONNREFUSED") });
+   * console.log(wrapped.code, wrapped.cause);
    * ```
    * @since 0.0.0-alpha.5
    */
@@ -329,6 +385,13 @@ declare module "vael:error" {
      * @param message Human-readable defect description (defaults to `"Panic"`).
      * @param options Optional `cause` and `suppressed` fields.
      * @throws {TypeError} when `options` is provided and not an object.
+     * @example
+     * ```ts
+     * import { Panic } from "vael:error";
+     *
+     * const defect = new Panic("unreachable state", { cause: new Error("invariant") });
+     * console.log(defect.code, defect._tag); // "VAEL_ERROR_PANIC" "Panic"
+     * ```
      * @since 0.0.0-alpha.5
      */
     constructor(message?: string, options?: PanicOptions);
@@ -338,6 +401,13 @@ declare module "vael:error" {
      *
      * @param value Candidate value to test.
      * @returns `true` if `value` is a genuine `Panic` instance.
+     * @example
+     * ```ts
+     * import { Panic } from "vael:error";
+     *
+     * console.log(Panic.is(new Panic("bug"))); // true
+     * console.log(Panic.is({ _tag: "Panic" })); // false
+     * ```
      * @since 0.0.0-alpha.5
      */
     static is(value: unknown): value is Panic;
@@ -374,6 +444,13 @@ declare module "vael:error" {
      * Serialize the panic into a plain cycle-safe JSON-compatible object.
      *
      * @returns Plain object containing `name`, `_tag`, `code`, `message`, and optional `suppressed`/`cause`.
+     * @example
+     * ```ts
+     * import { Panic } from "vael:error";
+     *
+     * const defect = new Panic("bad invariant");
+     * console.log(defect.toJSON().code); // "VAEL_ERROR_PANIC"
+     * ```
      * @since 0.0.0-alpha.5
      */
     toJSON(): Record<string, unknown>;
@@ -382,6 +459,12 @@ declare module "vael:error" {
      * Format the panic as `"Panic [VAEL_ERROR_PANIC]: message"`.
      *
      * @returns Formatted panic summary.
+     * @example
+     * ```ts
+     * import { Panic } from "vael:error";
+     *
+     * console.log(new Panic("corrupt state").toString());
+     * ```
      * @since 0.0.0-alpha.5
      */
     toString(): string;
@@ -393,6 +476,15 @@ declare module "vael:error" {
    * @param message Defect description (defaults to `"Panic"`).
    * @param cause Optional underlying cause stored on `panic.cause`.
    * @throws {Panic} unconditionally.
+   * @example
+   * ```ts
+   * import { panic } from "vael:error";
+   *
+   * function assertPositive(n: number): number {
+   *   if (n <= 0) panic("expected positive integer");
+   *   return n;
+   * }
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function panic(message?: string, cause?: unknown): never;
@@ -404,6 +496,13 @@ declare module "vael:error" {
    *
    * @param value Candidate value to test.
    * @returns `true` if `value` is a genuine `Panic` instance.
+   * @example
+   * ```ts
+   * import { Panic, isPanic } from "vael:error";
+   *
+   * console.log(isPanic(new Panic("bug"))); // true
+   * console.log(isPanic(new Error("normal"))); // false
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function isPanic(value: unknown): value is Panic;
@@ -437,6 +536,13 @@ declare module "vael:error" {
      *
      * @param value Candidate value to test.
      * @returns `true` if `value` is a genuine `UnhandledError` instance.
+     * @example
+     * ```ts
+     * import { UnhandledError } from "vael:error";
+     *
+     * const err = new UnhandledError("unexpected string throw");
+     * console.log(UnhandledError.is(err)); // true
+     * ```
      * @since 0.0.0-alpha.5
      */
     static is(value: unknown): value is UnhandledError;
@@ -446,6 +552,13 @@ declare module "vael:error" {
      *
      * @param cause Unknown thrown value stored on `error.cause`.
      * @param message Optional custom message (defaults to `cause.message` or summary).
+     * @example
+     * ```ts
+     * import { UnhandledError } from "vael:error";
+     *
+     * const err = new UnhandledError({ reason: "boom" }, "Task crashed");
+     * console.log(err.code, err.cause); // "VAEL_ERROR_UNHANDLED" { reason: "boom" }
+     * ```
      * @since 0.0.0-alpha.5
      */
     constructor(cause: unknown, message?: string);
@@ -535,6 +648,13 @@ declare module "vael:error" {
      *
      * @param value Candidate value to test.
      * @returns `true` if `value` is a genuine `TimeoutError` instance.
+     * @example
+     * ```ts
+     * import { TimeoutError } from "vael:error";
+     *
+     * const err = new TimeoutError({ timeoutMs: 500 });
+     * console.log(TimeoutError.is(err)); // true
+     * ```
      * @since 0.0.0-alpha.5
      */
     static is(value: unknown): value is TimeoutError;
@@ -545,6 +665,13 @@ declare module "vael:error" {
      * @param options Required timeout configuration containing `timeoutMs`.
      * @throws {TypeError} when `options` is not an object or `timeoutMs` is not a number.
      * @throws {RangeError} when `timeoutMs` is negative or non-finite.
+     * @example
+     * ```ts
+     * import { TimeoutError } from "vael:error";
+     *
+     * const err = new TimeoutError({ timeoutMs: 250, message: "RPC timed out" });
+     * console.log(err.code, err.timeoutMs); // "VAEL_TIMEOUT" 250
+     * ```
      * @since 0.0.0-alpha.5
      */
     constructor(options: TimeoutErrorOptions);
@@ -634,6 +761,13 @@ declare module "vael:error" {
      *
      * @param value Candidate value to test.
      * @returns `true` if `value` is a genuine `CancelledError` instance.
+     * @example
+     * ```ts
+     * import { CancelledError } from "vael:error";
+     *
+     * const err = new CancelledError({ reason: "shutdown" });
+     * console.log(CancelledError.is(err)); // true
+     * ```
      * @since 0.0.0-alpha.5
      */
     static is(value: unknown): value is CancelledError;
@@ -643,6 +777,13 @@ declare module "vael:error" {
      *
      * @param options Optional cancellation metadata.
      * @throws {TypeError} when `options` is provided and not an object.
+     * @example
+     * ```ts
+     * import { CancelledError } from "vael:error";
+     *
+     * const err = new CancelledError({ reason: "user_aborted" });
+     * console.log(err.code, err.reason); // "VAEL_CANCELLED" "user_aborted"
+     * ```
      * @since 0.0.0-alpha.5
      */
     constructor(options?: CancelledErrorOptions);
@@ -681,6 +822,23 @@ declare module "vael:error" {
    *
    * @param value Candidate value to test.
    * @returns `true` if `value` is a branded `TaggedError`.
+   * @example
+   * ```ts
+   * import { TimeoutError, isTaggedError } from "vael:error";
+   *
+   * const err: unknown = new TimeoutError({ timeoutMs: 100 });
+   * if (isTaggedError(err)) {
+   *   console.log(err._tag, err.code);
+   * }
+   * ```
+   * @example
+   * ```ts
+   * import { TimeoutError, isTaggedError } from "vael:error";
+   *
+   * const err: unknown = new TimeoutError({ timeoutMs: 100 });
+   * console.log(isTaggedError(err, "TimeoutError")); // true
+   * console.log(isTaggedError({ _tag: "TimeoutError" })); // false
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function isTaggedError(value: unknown): value is TaggedErrorInstance<string>;
@@ -705,6 +863,22 @@ declare module "vael:error" {
    *
    * @param value Candidate error or object to test.
    * @returns `true` if `value` is an object with `typeof value.code === "string"`.
+   * @example
+   * ```ts
+   * import { VaelError, hasCode } from "vael:error";
+   *
+   * const err: unknown = new VaelError("denied", { code: "EACCES" });
+   * if (hasCode(err)) {
+   *   console.log(err.code); // "EACCES"
+   * }
+   * ```
+   * @example
+   * ```ts
+   * import { VaelError, hasCode } from "vael:error";
+   *
+   * const err: unknown = new VaelError("denied", { code: "EACCES" });
+   * console.log(hasCode(err, "EACCES")); // true
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function hasCode(value: unknown): value is { readonly code: string };
@@ -731,6 +905,32 @@ declare module "vael:error" {
    * @returns Value returned by the matching handler.
    * @throws {TypeError} when `handlers` is not an object.
    * @throws {Panic} when `error` is unbranded or `handlers[error._tag]` is missing.
+   * @example
+   * ```ts
+   * import { TaggedError, matchError } from "vael:error";
+   *
+   * class NotFound extends TaggedError("NotFound") {}
+   * class Forbidden extends TaggedError("Forbidden") {}
+   * type ApiError = NotFound | Forbidden;
+   *
+   * function toHttpStatus(err: ApiError): number {
+   *   return matchError(err, {
+   *     NotFound: () => 404,
+   *     Forbidden: () => 403,
+   *   });
+   * }
+   * ```
+   * @example
+   * ```ts
+   * import { CancelledError, TimeoutError, matchError } from "vael:error";
+   *
+   * const err = new TimeoutError({ timeoutMs: 200 }) as TimeoutError | CancelledError;
+   * const summary = matchError(err, {
+   *   TimeoutError: (e) => `timed out at ${e.timeoutMs}ms`,
+   *   CancelledError: (e) => `cancelled: ${String(e.reason ?? "none")}`,
+   * });
+   * console.log(summary);
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function matchError<E extends { readonly _tag: string }, R>(
@@ -767,6 +967,19 @@ declare module "vael:error" {
    * @returns Value returned by the matching handler or `onFallback`.
    * @throws {TypeError} when `handlers` is not an object, `onFallback` is not a function, or a defined handler is not a function.
    * @throws {Panic} when `error` is not a branded `TaggedError` instance.
+   * @example
+   * ```ts
+   * import { CancelledError, TimeoutError, UnhandledError, matchErrorPartial } from "vael:error";
+   *
+   * type OpError = TimeoutError | CancelledError | UnhandledError;
+   * const err = new CancelledError({ reason: "abort" }) as OpError;
+   * const msg = matchErrorPartial(
+   *   err,
+   *   { TimeoutError: (e) => `timeout ${e.timeoutMs}ms` },
+   *   (other) => `other: ${other._tag}`,
+   * );
+   * console.log(msg);
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function matchErrorPartial<
@@ -793,6 +1006,14 @@ declare module "vael:error" {
    * @returns Readonly array of unique reachable error/cause nodes in breadth-first order.
    * @throws {TypeError} when `maxDepth` is not a number (or is `NaN`).
    * @throws {RangeError} when `maxDepth` is negative or not an integer.
+   * @example
+   * ```ts
+   * import { causeChain } from "vael:error";
+   *
+   * const root = new Error("disk full");
+   * const top = new Error("write failed", { cause: root });
+   * console.log(causeChain(top).length); // 2
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function causeChain(error: unknown, maxDepth?: number): readonly unknown[];
@@ -808,6 +1029,22 @@ declare module "vael:error" {
    * @param matcher Error or `TaggedError` constructor to match.
    * @returns First matching cause node, or `undefined` if none match.
    * @throws {TypeError} when `matcher` is not a function.
+   * @example
+   * ```ts
+   * import { TimeoutError, VaelError, findCause } from "vael:error";
+   *
+   * const inner = new TimeoutError({ timeoutMs: 500 });
+   * const outer = new VaelError("request failed", { cause: inner });
+   * console.log(findCause(outer, TimeoutError)?.timeoutMs); // 500
+   * ```
+   * @example
+   * ```ts
+   * import { findCause, hasCode } from "vael:error";
+   *
+   * const err = new Error("wrapper", { cause: Object.assign(new Error("io"), { code: "EIO" }) });
+   * const found = findCause(err, (node) => hasCode(node, "EIO"));
+   * console.log(found?.code); // "EIO"
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function findCause<T>(
@@ -874,6 +1111,14 @@ declare module "vael:error" {
    * @returns Formatted diagnostic string.
    * @throws {TypeError} when `options` is invalid or `maxDepth` is not a number.
    * @throws {RangeError} when `maxDepth` is negative or not an integer.
+   * @example
+   * ```ts
+   * import { VaelError, formatError } from "vael:error";
+   *
+   * const root = new VaelError("ECONNRESET", { code: "E_NET" });
+   * const outer = new VaelError("request failed", { cause: root });
+   * console.log(formatError(outer, { includeStack: false }));
+   * ```
    * @since 0.0.0-alpha.5
    */
   export function formatError(error: unknown, options?: FormatErrorOptions): string;

@@ -13,9 +13,13 @@ mod hash;
 mod password;
 mod shamir;
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
 use rquickjs::{
-    Ctx, Exception, Function, Object, Result, TypedArray, Value, function::Rest, module::ModuleDef,
-    object::Property, qjs,
+    Ctx, Exception, Function, Object, Promise, Result, TypedArray, Value, function::Rest,
+    module::ModuleDef, object::Property, qjs,
 };
 use vaeljs_std::crypto::Zeroizing;
 use vaeljs_std::crypto::envelope::{
@@ -25,7 +29,9 @@ use vaeljs_std::crypto::envelope::{
     random_bytes as core_random_bytes,
 };
 
-use crate::native::{freeze_native, throw_coded_error, with_uint8_array_bytes_ex};
+use crate::native::{
+    freeze_native, make_coded_error, throw_coded_error, with_uint8_array_bytes_ex,
+};
 
 pub(super) use self::cipher::build_cipher_proto;
 pub(super) use self::hash::build_hash_proto;
@@ -33,10 +39,12 @@ pub(super) use self::hash::build_hash_proto;
 /// Canonical module specifier for `vael:crypto`.
 pub(super) const SPECIFIER: &str = "vael:crypto";
 
-/// Synchronous exports exposed by `vael:crypto` in QuickJS (`Vael.engine === "vael-lite"`).
+/// All exports exposed by `vael:crypto` in QuickJS (`Vael.engine === "vael-lite"`).
 pub(super) const EXPORTS: &[&str] = &[
     "bcryptHash",
+    "bcryptHashAsync",
     "bcryptVerify",
+    "bcryptVerifyAsync",
     "blake2b",
     "blake2s",
     "blake3",
@@ -49,11 +57,208 @@ pub(super) const EXPORTS: &[&str] = &[
     "decrypt",
     "encrypt",
     "generateEnvelopeKey",
+    "hashAsync",
+    "hmacAsync",
     "pbkdf2",
+    "pbkdf2Async",
     "randomBytes",
     "shamirCombine",
+    "shamirCombineAsync",
     "shamirSplit",
+    "shamirSplitAsync",
 ];
+
+/// Maximum number of concurrently queued/running async crypto jobs.
+pub(crate) const MAX_PENDING_ASYNC_JOBS: usize = 64;
+/// Maximum total pending input bytes across async crypto jobs (64 MiB).
+pub(crate) const MAX_PENDING_ASYNC_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Default)]
+struct CryptoBudgetState {
+    pending_jobs: usize,
+    pending_bytes: usize,
+}
+
+/// Shared admission budget across all 7 `*Async` `vael:crypto` helpers.
+#[derive(Default)]
+pub(crate) struct CryptoAsyncBudget {
+    state: Mutex<CryptoBudgetState>,
+}
+
+impl CryptoAsyncBudget {
+    pub(super) fn reserve(self: &Arc<Self>, bytes: usize) -> Option<CryptoPendingReservation> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.pending_jobs >= MAX_PENDING_ASYNC_JOBS {
+            return None;
+        }
+        let next_bytes = guard.pending_bytes.checked_add(bytes)?;
+        if next_bytes > MAX_PENDING_ASYNC_BYTES {
+            return None;
+        }
+        guard.pending_jobs += 1;
+        guard.pending_bytes = next_bytes;
+        Some(CryptoPendingReservation {
+            budget: Arc::clone(self),
+            bytes,
+        })
+    }
+}
+
+pub(super) struct CryptoPendingReservation {
+    budget: Arc<CryptoAsyncBudget>,
+    bytes: usize,
+}
+
+impl Drop for CryptoPendingReservation {
+    fn drop(&mut self) {
+        let mut guard = self.budget.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending_jobs = guard.pending_jobs.saturating_sub(1);
+        guard.pending_bytes = guard.pending_bytes.saturating_sub(self.bytes);
+    }
+}
+
+pub(super) fn busy_error(ctx: &Ctx<'_>, message: &str) -> rquickjs::Error {
+    throw_crypto_error(ctx, "VAEL_CRYPTO_BUSY", message)
+}
+
+pub(super) fn reserve_async_budget(
+    ctx: &Ctx<'_>,
+    bytes: usize,
+    busy_msg: &str,
+) -> Result<CryptoPendingReservation> {
+    let state = ctx
+        .userdata::<crate::vael::VaelState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    state
+        .crypto_async_budget
+        .reserve(bytes)
+        .ok_or_else(|| busy_error(ctx, busy_msg))
+}
+
+pub(super) fn catch_to_rejected_promise<'js>(
+    ctx: &Ctx<'js>,
+    f: impl FnOnce(&Ctx<'js>) -> Result<Value<'js>>,
+) -> Result<Value<'js>> {
+    match f(ctx) {
+        Ok(val) => Ok(val),
+        Err(rquickjs::Error::Exception) if ctx.has_exception() => {
+            let exc = ctx.catch();
+            let (promise, _, reject) = Promise::new(ctx)?;
+            let _ = reject.call::<_, Value<'js>>((exc,))?;
+            Ok(promise.into_value())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) fn resolved_promise<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Value<'js>> {
+    let (promise, resolve, _) = Promise::new(ctx)?;
+    let _ = resolve.call::<_, Value<'js>>((value,))?;
+    Ok(promise.into_value())
+}
+
+pub(super) fn rejected_coded_error<'js>(
+    ctx: &Ctx<'js>,
+    code: &str,
+    message: &str,
+) -> Result<Value<'js>> {
+    let err = make_coded_error(ctx, None, code, message)?;
+    let (promise, _, reject) = Promise::new(ctx)?;
+    let _ = reject.call::<_, Value<'js>>((err,))?;
+    Ok(promise.into_value())
+}
+
+pub(super) enum CryptoAsyncOutcome<'js> {
+    Resolve(Value<'js>),
+    RejectCoded { code: &'static str, message: String },
+    RejectRange(String),
+}
+
+fn finish_crypto_inline<'js, T>(
+    ctx: &Ctx<'js>,
+    reservation: CryptoPendingReservation,
+    work: impl FnOnce() -> T,
+    to_js: impl FnOnce(&Ctx<'js>, T) -> Result<CryptoAsyncOutcome<'js>>,
+) -> Result<Value<'js>> {
+    let output = work();
+    drop(reservation);
+    match to_js(ctx, output)? {
+        CryptoAsyncOutcome::Resolve(val) => resolved_promise(ctx, val),
+        CryptoAsyncOutcome::RejectCoded { code, message } => {
+            rejected_coded_error(ctx, code, &message)
+        }
+        CryptoAsyncOutcome::RejectRange(msg) => {
+            let err = Exception::throw_range(ctx, &msg);
+            Err(err)
+        }
+    }
+}
+
+pub(super) fn spawn_crypto_async<'js, T: Send + 'static>(
+    ctx: &Ctx<'js>,
+    reservation: CryptoPendingReservation,
+    work: impl FnOnce() -> T + Send + 'static,
+    to_js: impl for<'a> FnOnce(&Ctx<'a>, T) -> Result<CryptoAsyncOutcome<'a>> + Send + 'static,
+) -> Result<Value<'js>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        finish_crypto_inline(ctx, reservation, work, |c, out| to_js(c, out))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let state = ctx
+            .userdata::<crate::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        if state.in_virtual_fs || !state.reactor.borrow().allow_host_workers() {
+            return finish_crypto_inline(ctx, reservation, work, |c, out| to_js(c, out));
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let mut reactor = state.reactor.borrow_mut();
+        let completions = reactor.completions_handle();
+        let (op_id, promise) = reactor.create_promise(
+            ctx,
+            false,
+            Some(crate::reactor::CancelHandle::Flag(Arc::clone(&cancel))),
+        )?;
+        let job = Box::new(move || {
+            let _reservation = reservation;
+            if cancel_worker.load(Ordering::Acquire) {
+                return;
+            }
+            let output = work();
+            drop(_reservation);
+            completions.push_resolve(
+                op_id,
+                Box::new(move |ctx| match to_js(ctx, output)? {
+                    CryptoAsyncOutcome::Resolve(val) => Ok(crate::reactor::JsOutcome::Resolve(val)),
+                    CryptoAsyncOutcome::RejectCoded { code, message } => {
+                        let err = make_coded_error(ctx, None, code, &message)?;
+                        Ok(crate::reactor::JsOutcome::Reject(err))
+                    }
+                    CryptoAsyncOutcome::RejectRange(msg) => {
+                        let _ = Exception::throw_range(ctx, &msg);
+                        let exc = ctx.catch();
+                        Ok(crate::reactor::JsOutcome::Reject(exc))
+                    }
+                }),
+            );
+        });
+        if let Err(err) = reactor.spawn_worker(job) {
+            let _ = reactor.cancel_op(op_id);
+            let msg = match err {
+                crate::reactor::WorkerDispatchError::QueueFull => {
+                    "too much asynchronous crypto work is pending"
+                }
+                crate::reactor::WorkerDispatchError::Closed => "runtime is shutting down",
+            };
+            return rejected_coded_error(ctx, "VAEL_CRYPTO_BUSY", msg);
+        }
+        Ok(promise.into_value())
+    }
+}
 
 pub(super) fn define_method<'js>(
     object: &Object<'js>,
@@ -80,8 +285,20 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     )?;
     define_method(
         &object,
+        "bcryptHashAsync",
+        Function::new(ctx.clone(), password::bcrypt_hash_async)?,
+        2,
+    )?;
+    define_method(
+        &object,
         "bcryptVerify",
         Function::new(ctx.clone(), password::bcrypt_verify)?,
+        2,
+    )?;
+    define_method(
+        &object,
+        "bcryptVerifyAsync",
+        Function::new(ctx.clone(), password::bcrypt_verify_async)?,
         2,
     )?;
     define_method(
@@ -148,8 +365,26 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     )?;
     define_method(
         &object,
+        "hashAsync",
+        Function::new(ctx.clone(), hash::hash_async)?,
+        3,
+    )?;
+    define_method(
+        &object,
+        "hmacAsync",
+        Function::new(ctx.clone(), hash::hmac_async)?,
+        4,
+    )?;
+    define_method(
+        &object,
         "pbkdf2",
         Function::new(ctx.clone(), password::pbkdf2)?,
+        5,
+    )?;
+    define_method(
+        &object,
+        "pbkdf2Async",
+        Function::new(ctx.clone(), password::pbkdf2_async)?,
         5,
     )?;
     define_method(
@@ -166,8 +401,20 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     )?;
     define_method(
         &object,
+        "shamirCombineAsync",
+        Function::new(ctx.clone(), shamir::shamir_combine_async)?,
+        2,
+    )?;
+    define_method(
+        &object,
         "shamirSplit",
         Function::new(ctx.clone(), shamir::shamir_split)?,
+        3,
+    )?;
+    define_method(
+        &object,
+        "shamirSplitAsync",
+        Function::new(ctx.clone(), shamir::shamir_split_async)?,
         3,
     )?;
     freeze_native(ctx, &object)?;

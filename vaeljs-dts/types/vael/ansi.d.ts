@@ -240,6 +240,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { dim } from "vael:ansi";
+   *
+   * console.log(dim("secondary note"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function dim(text: string): string;
@@ -250,6 +256,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { italic } from "vael:ansi";
+   *
+   * console.log(italic("emphasis"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function italic(text: string): string;
@@ -260,6 +272,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { underline } from "vael:ansi";
+   *
+   * console.log(underline("Section Title"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function underline(text: string): string;
@@ -270,6 +288,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { blink } from "vael:ansi";
+   *
+   * console.log(blink("ATTENTION"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function blink(text: string): string;
@@ -280,6 +304,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { inverse } from "vael:ansi";
+   *
+   * console.log(inverse(" SELECTED "));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function inverse(text: string): string;
@@ -290,6 +320,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { hidden } from "vael:ansi";
+   *
+   * console.log(hidden("secret"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function hidden(text: string): string;
@@ -300,6 +336,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { strikethrough } from "vael:ansi";
+   *
+   * console.log(strikethrough("deprecated"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function strikethrough(text: string): string;
@@ -310,6 +352,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { overline } from "vael:ansi";
+   *
+   * console.log(overline("header"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function overline(text: string): string;
@@ -320,6 +368,12 @@ declare module "vael:ansi" {
    * @param text Input string to wrap with reset sequences.
    * @returns Reset-wrapped string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { reset } from "vael:ansi";
+   *
+   * console.log(reset("plain text"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function reset(text: string): string;
@@ -330,6 +384,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { black } from "vael:ansi";
+   *
+   * console.log(black("ink"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function black(text: string): string;
@@ -340,6 +400,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { red } from "vael:ansi";
+   *
+   * console.log(red("ERROR"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function red(text: string): string;
@@ -350,6 +416,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { green } from "vael:ansi";
+   *
+   * console.log(green("PASS"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function green(text: string): string;
@@ -360,6 +432,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { yellow } from "vael:ansi";
+   *
+   * console.log(yellow("WARN"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function yellow(text: string): string;
@@ -370,6 +448,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { blue } from "vael:ansi";
+   *
+   * console.log(blue("INFO"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function blue(text: string): string;
@@ -380,6 +464,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { magenta } from "vael:ansi";
+   *
+   * console.log(magenta("DEBUG"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function magenta(text: string): string;
@@ -390,6 +480,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { cyan } from "vael:ansi";
+   *
+   * console.log(cyan("https://vaeljs.com"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function cyan(text: string): string;
@@ -400,6 +496,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { white } from "vael:ansi";
+   *
+   * console.log(white("foreground"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function white(text: string): string;
@@ -410,6 +512,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { gray } from "vael:ansi";
+   *
+   * console.log(gray("muted"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function gray(text: string): string;
@@ -420,6 +528,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { brightBlack } from "vael:ansi";
+   *
+   * console.log(brightBlack("comment"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function brightBlack(text: string): string;
@@ -430,6 +544,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { brightRed } from "vael:ansi";
+   *
+   * console.log(brightRed("FAIL"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function brightRed(text: string): string;
@@ -440,6 +560,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { brightGreen } from "vael:ansi";
+   *
+   * console.log(brightGreen("OK"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function brightGreen(text: string): string;
@@ -450,6 +576,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { brightYellow } from "vael:ansi";
+   *
+   * console.log(brightYellow("NOTICE"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function brightYellow(text: string): string;
@@ -460,6 +592,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { brightBlue } from "vael:ansi";
+   *
+   * console.log(brightBlue("link"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function brightBlue(text: string): string;
@@ -470,6 +608,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { brightMagenta } from "vael:ansi";
+   *
+   * console.log(brightMagenta("tag"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function brightMagenta(text: string): string;
@@ -480,6 +624,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { brightCyan } from "vael:ansi";
+   *
+   * console.log(brightCyan("hint"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function brightCyan(text: string): string;
@@ -490,6 +640,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { brightWhite } from "vael:ansi";
+   *
+   * console.log(brightWhite("heading"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function brightWhite(text: string): string;
@@ -500,6 +656,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { bgBlack, white } from "vael:ansi";
+   *
+   * console.log(bgBlack(white("badge")));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function bgBlack(text: string): string;
@@ -510,6 +672,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { bgRed, white } from "vael:ansi";
+   *
+   * console.log(bgRed(white(" ERR ")));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function bgRed(text: string): string;
@@ -520,6 +688,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { bgGreen, black } from "vael:ansi";
+   *
+   * console.log(bgGreen(black(" PASS ")));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function bgGreen(text: string): string;
@@ -530,6 +704,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { bgYellow, black } from "vael:ansi";
+   *
+   * console.log(bgYellow(black(" WARN ")));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function bgYellow(text: string): string;
@@ -540,6 +720,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { bgBlue, white } from "vael:ansi";
+   *
+   * console.log(bgBlue(white(" INFO ")));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function bgBlue(text: string): string;
@@ -550,6 +736,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { bgMagenta, white } from "vael:ansi";
+   *
+   * console.log(bgMagenta(white(" TAG ")));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function bgMagenta(text: string): string;
@@ -560,6 +752,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { bgCyan, black } from "vael:ansi";
+   *
+   * console.log(bgCyan(black(" NOTE ")));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function bgCyan(text: string): string;
@@ -570,6 +768,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { bgWhite, black } from "vael:ansi";
+   *
+   * console.log(bgWhite(black(" LABEL ")));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function bgWhite(text: string): string;
@@ -580,6 +784,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { bgBrightBlack } from "vael:ansi";
+   *
+   * console.log(bgBrightBlack(" chip "));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function bgBrightBlack(text: string): string;
@@ -590,6 +800,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { bgBrightRed, black } from "vael:ansi";
+   *
+   * console.log(bgBrightRed(black(" ALERT ")));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function bgBrightRed(text: string): string;
@@ -600,6 +816,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { bgBrightGreen, black } from "vael:ansi";
+   *
+   * console.log(bgBrightGreen(black(" DONE ")));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function bgBrightGreen(text: string): string;
@@ -610,6 +832,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { bgBrightYellow, black } from "vael:ansi";
+   *
+   * console.log(bgBrightYellow(black(" HIGHLIGHT ")));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function bgBrightYellow(text: string): string;
@@ -620,6 +848,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { bgBrightBlue, black } from "vael:ansi";
+   *
+   * console.log(bgBrightBlue(black(" STEP ")));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function bgBrightBlue(text: string): string;
@@ -630,6 +864,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { bgBrightMagenta, black } from "vael:ansi";
+   *
+   * console.log(bgBrightMagenta(black(" META ")));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function bgBrightMagenta(text: string): string;
@@ -640,6 +880,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { bgBrightCyan, black } from "vael:ansi";
+   *
+   * console.log(bgBrightCyan(black(" TIP ")));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function bgBrightCyan(text: string): string;
@@ -650,6 +896,12 @@ declare module "vael:ansi" {
    * @param text Input string to style.
    * @returns Styled string.
    * @throws {TypeError} when `text` is not a string.
+   * @example
+   * ```ts
+   * import { bgBrightWhite, black } from "vael:ansi";
+   *
+   * console.log(bgBrightWhite(black(" INVERTED ")));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function bgBrightWhite(text: string): string;
@@ -680,6 +932,12 @@ declare module "vael:ansi" {
    * @returns Styled string (`\x1b[48;5;<code>m...\x1b[49m`).
    * @throws {TypeError} when `code` is not a number or `text` is not a string.
    * @throws {RangeError} when `code` is not an integer in `0..=255`.
+   * @example
+   * ```ts
+   * import { bgRgb256 } from "vael:ansi";
+   *
+   * console.log(bgRgb256(24, "Status"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function bgRgb256(code: number, text: string): string;
@@ -714,6 +972,12 @@ declare module "vael:ansi" {
    * @returns Styled string.
    * @throws {TypeError} when any channel is not a number or `text` is not a string.
    * @throws {RangeError} when any channel is not an integer in `0..=255`.
+   * @example
+   * ```ts
+   * import { bgRgb24 } from "vael:ansi";
+   *
+   * console.log(bgRgb24(30, 60, 90, "Header"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function bgRgb24(r: number, g: number, b: number, text: string): string;
@@ -744,6 +1008,12 @@ declare module "vael:ansi" {
    * @returns Styled string.
    * @throws {TypeError} when `color` or `text` is not a string.
    * @throws {RangeError} when `color` is not a valid hex color.
+   * @example
+   * ```ts
+   * import { bgHex } from "vael:ansi";
+   *
+   * console.log(bgHex("#113355", "Panel"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function bgHex(color: string, text: string): string;
@@ -774,6 +1044,12 @@ declare module "vael:ansi" {
    * @returns CSI cursor-up escape sequence.
    * @throws {TypeError} when `n` is defined and not a number.
    * @throws {RangeError} when `n` is negative, `NaN`, infinite, or non-integer.
+   * @example
+   * ```ts
+   * import { cursorUp } from "vael:ansi";
+   *
+   * console.log(cursorUp(2).length > 0);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function cursorUp(n?: number): string;
@@ -785,6 +1061,12 @@ declare module "vael:ansi" {
    * @returns CSI cursor-down escape sequence.
    * @throws {TypeError} when `n` is defined and not a number.
    * @throws {RangeError} when `n` is negative, `NaN`, infinite, or non-integer.
+   * @example
+   * ```ts
+   * import { cursorDown } from "vael:ansi";
+   *
+   * console.log(JSON.stringify(cursorDown(3))); // "\\u001b[3B"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function cursorDown(n?: number): string;
@@ -796,6 +1078,12 @@ declare module "vael:ansi" {
    * @returns CSI cursor-forward escape sequence.
    * @throws {TypeError} when `n` is defined and not a number.
    * @throws {RangeError} when `n` is negative, `NaN`, infinite, or non-integer.
+   * @example
+   * ```ts
+   * import { cursorForward } from "vael:ansi";
+   *
+   * console.log(JSON.stringify(cursorForward(4))); // "\\u001b[4C"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function cursorForward(n?: number): string;
@@ -807,6 +1095,12 @@ declare module "vael:ansi" {
    * @returns CSI cursor-back escape sequence.
    * @throws {TypeError} when `n` is defined and not a number.
    * @throws {RangeError} when `n` is negative, `NaN`, infinite, or non-integer.
+   * @example
+   * ```ts
+   * import { cursorBack } from "vael:ansi";
+   *
+   * console.log(JSON.stringify(cursorBack(2))); // "\\u001b[2D"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function cursorBack(n?: number): string;
@@ -818,6 +1112,12 @@ declare module "vael:ansi" {
    * @returns CSI cursor-next-line escape sequence.
    * @throws {TypeError} when `n` is defined and not a number.
    * @throws {RangeError} when `n` is negative, `NaN`, infinite, or non-integer.
+   * @example
+   * ```ts
+   * import { cursorNextLine } from "vael:ansi";
+   *
+   * console.log(JSON.stringify(cursorNextLine(2))); // "\\u001b[2E"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function cursorNextLine(n?: number): string;
@@ -829,6 +1129,12 @@ declare module "vael:ansi" {
    * @returns CSI cursor-previous-line escape sequence.
    * @throws {TypeError} when `n` is defined and not a number.
    * @throws {RangeError} when `n` is negative, `NaN`, infinite, or non-integer.
+   * @example
+   * ```ts
+   * import { cursorPrevLine } from "vael:ansi";
+   *
+   * console.log(JSON.stringify(cursorPrevLine(1))); // "\\u001b[1F"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function cursorPrevLine(n?: number): string;
@@ -840,6 +1146,12 @@ declare module "vael:ansi" {
    * @returns CSI cursor-horizontal-absolute escape sequence.
    * @throws {TypeError} when `col` is defined and not a number.
    * @throws {RangeError} when `col` is `< 1`, `NaN`, infinite, or non-integer.
+   * @example
+   * ```ts
+   * import { cursorHorizontalAbsolute } from "vael:ansi";
+   *
+   * console.log(JSON.stringify(cursorHorizontalAbsolute(10))); // "\\u001b[10G"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function cursorHorizontalAbsolute(col?: number): string;
@@ -853,6 +1165,12 @@ declare module "vael:ansi" {
    * @returns CSI cursor positioning escape sequence.
    * @throws {TypeError} when `col` or defined `row` is not a number.
    * @throws {RangeError} when coordinates are `< 1`, `NaN`, infinite, or non-integer.
+   * @example
+   * ```ts
+   * import { cursorTo } from "vael:ansi";
+   *
+   * console.log(JSON.stringify(cursorTo(5, 2))); // "\\u001b[2;5H"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function cursorTo(col: number, row?: number): string;
@@ -866,6 +1184,12 @@ declare module "vael:ansi" {
    * @returns Concatenated CSI cursor movement sequences (empty string if both are `0`).
    * @throws {TypeError} when `dx` or defined `dy` is not a number.
    * @throws {RangeError} when `dx` or `dy` is `NaN`, infinite, or non-integer.
+   * @example
+   * ```ts
+   * import { cursorMove } from "vael:ansi";
+   *
+   * console.log(JSON.stringify(cursorMove(3, -1))); // "\\u001b[3C\\u001b[1A"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function cursorMove(dx: number, dy?: number): string;
@@ -874,6 +1198,12 @@ declare module "vael:ansi" {
    * Move the cursor to the top-left home position (`\x1b[H`).
    *
    * @returns CSI cursor-home escape sequence.
+   * @example
+   * ```ts
+   * import { cursorHome } from "vael:ansi";
+   *
+   * console.log(JSON.stringify(cursorHome())); // "\\u001b[H"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function cursorHome(): string;
@@ -882,6 +1212,13 @@ declare module "vael:ansi" {
    * Save the current cursor position (`\x1b7` / DECSC or `\x1b[s`).
    *
    * @returns Cursor-save escape sequence.
+   * @example
+   * ```ts
+   * import { cursorRestore, cursorSave, cursorTo } from "vael:ansi";
+   *
+   * const seq = cursorSave() + cursorTo(1, 1) + "Header" + cursorRestore();
+   * console.log(seq.length > 0);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function cursorSave(): string;
@@ -890,6 +1227,13 @@ declare module "vael:ansi" {
    * Restore the previously saved cursor position (`\x1b8` / DECRC or `\x1b[u`).
    *
    * @returns Cursor-restore escape sequence.
+   * @example
+   * ```ts
+   * import { cursorRestore, cursorSave } from "vael:ansi";
+   *
+   * const frame = cursorSave() + "status" + cursorRestore();
+   * console.log(frame.includes("status"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function cursorRestore(): string;
@@ -898,6 +1242,13 @@ declare module "vael:ansi" {
    * Hide the terminal cursor (`\x1b[?25l`).
    *
    * @returns DEC private mode hide-cursor escape sequence.
+   * @example
+   * ```ts
+   * import { cursorHide, cursorShow } from "vael:ansi";
+   *
+   * const spinnerFrame = cursorHide() + "Loading..." + cursorShow();
+   * console.log(spinnerFrame.includes("Loading..."));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function cursorHide(): string;
@@ -906,6 +1257,12 @@ declare module "vael:ansi" {
    * Show the terminal cursor (`\x1b[?25h`).
    *
    * @returns DEC private mode show-cursor escape sequence.
+   * @example
+   * ```ts
+   * import { cursorShow } from "vael:ansi";
+   *
+   * console.log(JSON.stringify(cursorShow())); // "\\u001b[?25h"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function cursorShow(): string;
@@ -917,6 +1274,12 @@ declare module "vael:ansi" {
    * @returns DECSCUSR escape sequence.
    * @throws {TypeError} when `shape` is defined and not a number.
    * @throws {RangeError} when `shape` is not an integer in `0..=6`.
+   * @example
+   * ```ts
+   * import { CursorShape, cursorShape } from "vael:ansi";
+   *
+   * console.log(JSON.stringify(cursorShape(CursorShape.BAR))); // "\\u001b[6 q"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function cursorShape(shape?: CursorShapeValue): string;
@@ -925,6 +1288,12 @@ declare module "vael:ansi" {
    * Erase the entire screen (`\x1b[2J`).
    *
    * @returns CSI erase-screen escape sequence.
+   * @example
+   * ```ts
+   * import { eraseScreen } from "vael:ansi";
+   *
+   * console.log(JSON.stringify(eraseScreen())); // "\\u001b[2J"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function eraseScreen(): string;
@@ -933,6 +1302,12 @@ declare module "vael:ansi" {
    * Erase from the cursor to the end of the screen (`\x1b[0J` or `\x1b[J`).
    *
    * @returns CSI erase-to-end-of-screen escape sequence.
+   * @example
+   * ```ts
+   * import { eraseScreenToEnd } from "vael:ansi";
+   *
+   * console.log(eraseScreenToEnd().startsWith("\x1b["));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function eraseScreenToEnd(): string;
@@ -941,6 +1316,12 @@ declare module "vael:ansi" {
    * Erase from the start of the screen to the cursor (`\x1b[1J`).
    *
    * @returns CSI erase-to-start-of-screen escape sequence.
+   * @example
+   * ```ts
+   * import { eraseScreenToStart } from "vael:ansi";
+   *
+   * console.log(JSON.stringify(eraseScreenToStart())); // "\\u001b[1J"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function eraseScreenToStart(): string;
@@ -949,6 +1330,12 @@ declare module "vael:ansi" {
    * Erase the terminal scrollback buffer (`\x1b[3J`).
    *
    * @returns CSI erase-scrollback escape sequence.
+   * @example
+   * ```ts
+   * import { eraseScrollback } from "vael:ansi";
+   *
+   * console.log(JSON.stringify(eraseScrollback())); // "\\u001b[3J"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function eraseScrollback(): string;
@@ -957,6 +1344,12 @@ declare module "vael:ansi" {
    * Clear the screen and move the cursor home (`\x1b[2J\x1b[3J\x1b[H` or `\x1b[2J\x1b[H`).
    *
    * @returns Screen-clear escape sequence.
+   * @example
+   * ```ts
+   * import { clearScreen } from "vael:ansi";
+   *
+   * console.log(clearScreen().endsWith("\x1b[H")); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function clearScreen(): string;
@@ -965,6 +1358,12 @@ declare module "vael:ansi" {
    * Erase the entire current line (`\x1b[2K`).
    *
    * @returns CSI erase-line escape sequence.
+   * @example
+   * ```ts
+   * import { eraseLine } from "vael:ansi";
+   *
+   * console.log(JSON.stringify(eraseLine())); // "\\u001b[2K"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function eraseLine(): string;
@@ -973,6 +1372,12 @@ declare module "vael:ansi" {
    * Erase from the cursor to the end of the current line (`\x1b[0K` or `\x1b[K`).
    *
    * @returns CSI erase-to-end-of-line escape sequence.
+   * @example
+   * ```ts
+   * import { eraseLineToEnd } from "vael:ansi";
+   *
+   * console.log(eraseLineToEnd().startsWith("\x1b["));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function eraseLineToEnd(): string;
@@ -981,6 +1386,12 @@ declare module "vael:ansi" {
    * Erase from the start of the current line to the cursor (`\x1b[1K`).
    *
    * @returns CSI erase-to-start-of-line escape sequence.
+   * @example
+   * ```ts
+   * import { eraseLineToStart } from "vael:ansi";
+   *
+   * console.log(JSON.stringify(eraseLineToStart())); // "\\u001b[1K"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function eraseLineToStart(): string;
@@ -993,6 +1404,12 @@ declare module "vael:ansi" {
    * @returns Escape sequence erasing `n` lines.
    * @throws {TypeError} when `n` is not a number.
    * @throws {RangeError} when `n` is negative, `NaN`, infinite, or non-integer.
+   * @example
+   * ```ts
+   * import { eraseLines } from "vael:ansi";
+   *
+   * console.log(eraseLines(3).length > 0); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function eraseLines(n: number): string;
@@ -1004,6 +1421,12 @@ declare module "vael:ansi" {
    * @returns CSI scroll-up escape sequence.
    * @throws {TypeError} when `n` is defined and not a number.
    * @throws {RangeError} when `n` is negative, `NaN`, infinite, or non-integer.
+   * @example
+   * ```ts
+   * import { scrollUp } from "vael:ansi";
+   *
+   * console.log(JSON.stringify(scrollUp(2))); // "\\u001b[2S"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function scrollUp(n?: number): string;
@@ -1015,6 +1438,12 @@ declare module "vael:ansi" {
    * @returns CSI scroll-down escape sequence.
    * @throws {TypeError} when `n` is defined and not a number.
    * @throws {RangeError} when `n` is negative, `NaN`, infinite, or non-integer.
+   * @example
+   * ```ts
+   * import { scrollDown } from "vael:ansi";
+   *
+   * console.log(JSON.stringify(scrollDown(2))); // "\\u001b[2T"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function scrollDown(n?: number): string;
@@ -1023,6 +1452,13 @@ declare module "vael:ansi" {
    * Switch to the terminal alternate screen buffer (`\x1b[?1049h`).
    *
    * @returns Alternate screen enter escape sequence.
+   * @example
+   * ```ts
+   * import { enterAltScreen, exitAltScreen } from "vael:ansi";
+   *
+   * const session = enterAltScreen() + "TUI View" + exitAltScreen();
+   * console.log(session.includes("TUI View"));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function enterAltScreen(): string;
@@ -1031,6 +1467,12 @@ declare module "vael:ansi" {
    * Return from the terminal alternate screen buffer (`\x1b[?1049l`).
    *
    * @returns Alternate screen exit escape sequence.
+   * @example
+   * ```ts
+   * import { exitAltScreen } from "vael:ansi";
+   *
+   * console.log(JSON.stringify(exitAltScreen())); // "\\u001b[?1049l"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function exitAltScreen(): string;
@@ -1039,6 +1481,12 @@ declare module "vael:ansi" {
    * Enable automatic terminal line wrapping (`\x1b[?7h`).
    *
    * @returns DEC private mode enable-line-wrap escape sequence.
+   * @example
+   * ```ts
+   * import { enableLineWrap } from "vael:ansi";
+   *
+   * console.log(JSON.stringify(enableLineWrap())); // "\\u001b[?7h"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function enableLineWrap(): string;
@@ -1047,6 +1495,12 @@ declare module "vael:ansi" {
    * Disable automatic terminal line wrapping (`\x1b[?7l`).
    *
    * @returns DEC private mode disable-line-wrap escape sequence.
+   * @example
+   * ```ts
+   * import { disableLineWrap } from "vael:ansi";
+   *
+   * console.log(JSON.stringify(disableLineWrap())); // "\\u001b[?7l"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function disableLineWrap(): string;
@@ -1058,6 +1512,12 @@ declare module "vael:ansi" {
    * @param title Desired terminal title string.
    * @returns Sanitized OSC title escape sequence.
    * @throws {TypeError} when `title` is not a string.
+   * @example
+   * ```ts
+   * import { setTitle } from "vael:ansi";
+   *
+   * console.log(setTitle("VaelJS Build").includes("VaelJS Build")); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function setTitle(title: string): string;
@@ -1088,6 +1548,12 @@ declare module "vael:ansi" {
    * @param content Frame payload to bracket in synchronized output markers.
    * @returns Bracketed output string.
    * @throws {TypeError} when `content` is not a string.
+   * @example
+   * ```ts
+   * import { syncOutput } from "vael:ansi";
+   *
+   * console.log(syncOutput("Frame 1").includes("Frame 1")); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function syncOutput(content: string): string;
@@ -1096,6 +1562,13 @@ declare module "vael:ansi" {
    * Begin a DEC 2026 synchronized output frame (`\x1b[?2026h`).
    *
    * @returns Synchronized output start escape sequence.
+   * @example
+   * ```ts
+   * import { syncOutputEnd, syncOutputStart } from "vael:ansi";
+   *
+   * const frame = syncOutputStart() + "tick" + syncOutputEnd();
+   * console.log(frame.includes("tick")); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function syncOutputStart(): string;
@@ -1104,6 +1577,12 @@ declare module "vael:ansi" {
    * End a DEC 2026 synchronized output frame (`\x1b[?2026l`).
    *
    * @returns Synchronized output end escape sequence.
+   * @example
+   * ```ts
+   * import { syncOutputEnd } from "vael:ansi";
+   *
+   * console.log(JSON.stringify(syncOutputEnd())); // "\\u001b[?2026l"
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function syncOutputEnd(): string;
@@ -1112,6 +1591,12 @@ declare module "vael:ansi" {
    * Return the terminal audible/visual bell character (`"\x07"`).
    *
    * @returns ASCII BEL sequence.
+   * @example
+   * ```ts
+   * import { beep } from "vael:ansi";
+   *
+   * console.log(beep() === "\x07"); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function beep(): string;
@@ -1195,6 +1680,14 @@ declare module "vael:ansi" {
    * environment and TTY capabilities.
    *
    * @returns Detected `ColorLevelValue` (`0`, `1`, `2`, or `3`).
+   * @example
+   * ```ts
+   * import { ColorLevel, detectColorLevel } from "vael:ansi";
+   *
+   * if (detectColorLevel() >= ColorLevel.TRUECOLOR) {
+   *   console.log("24-bit RGB supported");
+   * }
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function detectColorLevel(): ColorLevelValue;
@@ -1204,6 +1697,13 @@ declare module "vael:ansi" {
    * (`detectColorLevel() > 0`).
    *
    * @returns Whether ANSI color output is enabled.
+   * @example
+   * ```ts
+   * import { green, isColorEnabled } from "vael:ansi";
+   *
+   * const label = isColorEnabled() ? green("OK") : "OK";
+   * console.log(label);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isColorEnabled(): boolean;

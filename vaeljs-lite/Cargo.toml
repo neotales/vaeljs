@@ -38,6 +38,20 @@ node-compat = ["vaeljs-lite-core/node-compat"]
 remote = ["vaeljs-lite-core/remote"]
 # Enables `npm:`, `package.json`, and `vael.lock` resolution in `vaeljs-lite-core`.
 npm = ["vaeljs-lite-core/npm", "remote"]
+# Opt-in Tokio async host reactor in `vaeljs-lite-core`. Off by default.
+tokio-reactor = ["vaeljs-lite-core/tokio-reactor"]
+# Opt-in `vael:db` (SQLite) in `vaeljs-lite-core`. Off by default.
+vael-db = ["vaeljs-lite-core/vael-db"]
+# Opt-in PostgreSQL driver for `vael:db`. Off by default.
+vael-db-postgres = ["vaeljs-lite-core/vael-db-postgres"]
+# Opt-in MySQL driver for `vael:db`. Off by default.
+vael-db-mysql = ["vaeljs-lite-core/vael-db-mysql"]
+# Opt-in MariaDB driver for `vael:db`. Off by default.
+vael-db-mariadb = ["vaeljs-lite-core/vael-db-mariadb"]
+# Opt-in Microsoft SQL Server driver for `vael:db`. Off by default.
+vael-db-mssql = ["vaeljs-lite-core/vael-db-mssql"]
+# Opt-in bundle enabling all `vael:db` drivers. Off by default.
+vael-db-all = ["vaeljs-lite-core/vael-db-all"]
 
 [dependencies]
 # The command's module bundle is explicit rather than inherited from

@@ -42,6 +42,13 @@ declare module "vael:chars" {
    *
    * @param value Candidate value to test.
    * @returns `true` when `value` is an integer in `0..=0x7F`.
+   * @example
+   * ```ts
+   * import { isAscii } from "vael:chars";
+   *
+   * console.log(isAscii(0x41)); // true
+   * console.log(isAscii(0xe9)); // false
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function isAscii(value: unknown): boolean;
@@ -51,6 +58,13 @@ declare module "vael:chars" {
    *
    * @param value Candidate value to test.
    * @returns `true` when `value` is an integer in `0..=0xFF`.
+   * @example
+   * ```ts
+   * import { isLatin1 } from "vael:chars";
+   *
+   * console.log(isLatin1(0xe9)); // true ("é")
+   * console.log(isLatin1(0x100)); // false
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function isLatin1(value: unknown): boolean;
@@ -60,6 +74,13 @@ declare module "vael:chars" {
    *
    * @param value Candidate value to test.
    * @returns `true` when `value` is a Unicode control scalar.
+   * @example
+   * ```ts
+   * import { isControl } from "vael:chars";
+   *
+   * console.log(isControl(0x0a)); // true ("\n")
+   * console.log(isControl(0x20)); // false (" ")
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function isControl(value: unknown): boolean;
@@ -69,6 +90,13 @@ declare module "vael:chars" {
    *
    * @param value Candidate value to test.
    * @returns `true` when `value` is a Unicode decimal digit scalar.
+   * @example
+   * ```ts
+   * import { isDigit } from "vael:chars";
+   *
+   * console.log(isDigit("9".codePointAt(0))); // true
+   * console.log(isDigit("a".codePointAt(0))); // false
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function isDigit(value: unknown): boolean;
@@ -78,6 +106,13 @@ declare module "vael:chars" {
    *
    * @param value Candidate value to test.
    * @returns `true` when `value` is a Unicode letter scalar.
+   * @example
+   * ```ts
+   * import { isLetter } from "vael:chars";
+   *
+   * console.log(isLetter("λ".codePointAt(0))); // true
+   * console.log(isLetter("5".codePointAt(0))); // false
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function isLetter(value: unknown): boolean;
@@ -87,6 +122,13 @@ declare module "vael:chars" {
    *
    * @param value Candidate value to test.
    * @returns `true` when `value` is a Unicode letter or decimal digit scalar.
+   * @example
+   * ```ts
+   * import { isLetterOrDigit } from "vael:chars";
+   *
+   * console.log(isLetterOrDigit("7".codePointAt(0))); // true
+   * console.log(isLetterOrDigit("-".codePointAt(0))); // false
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function isLetterOrDigit(value: unknown): boolean;
@@ -96,6 +138,13 @@ declare module "vael:chars" {
    *
    * @param value Candidate value to test.
    * @returns `true` when `value` is a Unicode lowercase letter scalar.
+   * @example
+   * ```ts
+   * import { isLower } from "vael:chars";
+   *
+   * console.log(isLower("a".codePointAt(0))); // true
+   * console.log(isLower("A".codePointAt(0))); // false
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function isLower(value: unknown): boolean;
@@ -105,6 +154,13 @@ declare module "vael:chars" {
    *
    * @param value Candidate value to test.
    * @returns `true` when `value` is a Unicode uppercase letter scalar.
+   * @example
+   * ```ts
+   * import { isUpper } from "vael:chars";
+   *
+   * console.log(isUpper("A".codePointAt(0))); // true
+   * console.log(isUpper("a".codePointAt(0))); // false
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function isUpper(value: unknown): boolean;
@@ -114,6 +170,13 @@ declare module "vael:chars" {
    *
    * @param value Candidate value to test.
    * @returns `true` when `value` is a Unicode punctuation scalar.
+   * @example
+   * ```ts
+   * import { isPunc } from "vael:chars";
+   *
+   * console.log(isPunc("!".codePointAt(0))); // true
+   * console.log(isPunc("a".codePointAt(0))); // false
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function isPunc(value: unknown): boolean;
@@ -127,6 +190,13 @@ declare module "vael:chars" {
    *
    * @param value Candidate value to test.
    * @returns `true` when `value` is a Unicode whitespace scalar.
+   * @example
+   * ```ts
+   * import { isSpace } from "vael:chars";
+   *
+   * console.log(isSpace("\t".codePointAt(0))); // true
+   * console.log(isSpace(0x200b)); // false
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function isSpace(value: unknown): boolean;
@@ -136,6 +206,13 @@ declare module "vael:chars" {
    *
    * @param value Candidate value to test.
    * @returns `true` when `value` is a Unicode symbol scalar.
+   * @example
+   * ```ts
+   * import { isSymbol } from "vael:chars";
+   *
+   * console.log(isSymbol("+".codePointAt(0))); // true
+   * console.log(isSymbol("a".codePointAt(0))); // false
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function isSymbol(value: unknown): boolean;

@@ -11,14 +11,17 @@ use rquickjs::{
 };
 use vaeljs_std::crypto::Zeroizing;
 use vaeljs_std::crypto::hash::{
-    HashAlgorithm, HashError, HashErrorCode, MAX_HMAC_KEY_BYTES, OutputEncoding,
+    DigestState, HashAlgorithm, HashError, HashErrorCode, MAX_HASH_INPUT_BYTES, MAX_HMAC_KEY_BYTES,
+    OutputEncoding, encode_digest,
 };
 
 use super::{
-    bytes_to_uint8_array, define_method, read_ascii_or_utf8_string, read_uint8_bytes,
-    read_utf8_bytes, throw_crypto_error,
+    CryptoAsyncOutcome, busy_error, bytes_to_uint8_array, catch_to_rejected_promise, define_method,
+    detached_error, limit_error, read_ascii_or_utf8_string, read_uint8_bytes, read_utf8_bytes,
+    reserve_async_budget, spawn_crypto_async, throw_crypto_error, utf8_len_with_replacement,
+    with_string_utf16,
 };
-use crate::native::freeze_native;
+use crate::native::{freeze_native, with_uint8_array_bytes_ex};
 
 #[derive(Clone, Copy)]
 struct HashHandle {
@@ -403,4 +406,176 @@ fn close_hash_handle(ctx: &Ctx<'_>, handle: &Cell<HashHandle>) -> Result<()> {
         .ok_or(rquickjs::Error::Unknown)?;
     state.digest_table.borrow_mut().close(cur.id);
     Ok(())
+}
+
+fn measure_hash_input_len<'js>(ctx: &Ctx<'js>, value: &Value<'js>, limit: usize) -> Result<usize> {
+    if value.is_string() {
+        with_string_utf16(ctx, value, "expected a Uint8Array or a string", |units| {
+            let len = utf8_len_with_replacement(units);
+            if len > limit {
+                return Err(limit_error(ctx, "input exceeds the hash size limit"));
+            }
+            Ok(len)
+        })
+    } else {
+        with_uint8_array_bytes_ex(
+            ctx,
+            value,
+            "expected a Uint8Array or a string",
+            detached_error,
+            |slice, _| {
+                if slice.len() > limit {
+                    return Err(limit_error(ctx, "input exceeds the hash size limit"));
+                }
+                Ok(slice.len())
+            },
+        )
+    }
+}
+
+fn read_hash_input_zeroizing<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    limit: usize,
+) -> Result<Zeroizing<Vec<u8>>> {
+    if value.is_string() {
+        read_utf8_bytes(
+            ctx,
+            value,
+            "expected a Uint8Array or a string",
+            limit,
+            "input exceeds the hash size limit",
+        )
+    } else {
+        read_uint8_bytes(
+            ctx,
+            value,
+            "expected a Uint8Array or a string",
+            limit,
+            "input exceeds the hash size limit",
+            true,
+        )
+    }
+}
+
+fn encoded_digest_to_js<'js>(
+    ctx: &Ctx<'js>,
+    encoding: OutputEncoding,
+    bytes: &[u8],
+) -> Result<Value<'js>> {
+    match encoding {
+        OutputEncoding::Binary => Ok(bytes_to_uint8_array(ctx, bytes)?.into_value()),
+        OutputEncoding::Latin1 => {
+            let text: String = bytes.iter().copied().map(char::from).collect();
+            JsString::from_str(ctx.clone(), &text).map(JsString::into_value)
+        }
+        OutputEncoding::Hex | OutputEncoding::Base64 | OutputEncoding::Base64Url => {
+            let text = std::str::from_utf8(bytes).map_err(|_| {
+                throw_crypto_error(ctx, "VAEL_CRYPTO_INTERNAL", "invalid encoded digest")
+            })?;
+            text.into_js(ctx)
+        }
+    }
+}
+
+pub(super) fn hash_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        if args.0.len() < 2 || args.0.len() > 3 {
+            return Err(Exception::throw_type(
+                ctx,
+                "hashAsync takes two or three arguments",
+            ));
+        }
+        let encoding = parse_output_encoding(ctx, args.0.get(2))?;
+        let algorithm = parse_hash_algorithm(
+            ctx,
+            &args.0[0],
+            "VAEL_CRYPTO_ALGORITHM",
+            "unsupported hash algorithm",
+        )?;
+        let data_len = measure_hash_input_len(ctx, &args.0[1], MAX_HASH_INPUT_BYTES)?;
+        let reservation =
+            reserve_async_budget(ctx, data_len, "too much asynchronous hash work is pending")?;
+        let data = read_hash_input_zeroizing(ctx, &args.0[1], MAX_HASH_INPUT_BYTES)?;
+        spawn_crypto_async(
+            ctx,
+            reservation,
+            move || -> std::result::Result<Zeroizing<Vec<u8>>, HashError> {
+                let mut state = DigestState::hash(algorithm);
+                state.update(&data)?;
+                let digest = Zeroizing::new(state.finalize());
+                Ok(Zeroizing::new(encode_digest(&digest, encoding)))
+            },
+            move |ctx, res| match res {
+                Ok(encoded) => Ok(CryptoAsyncOutcome::Resolve(encoded_digest_to_js(
+                    ctx, encoding, &encoded,
+                )?)),
+                Err(err) => {
+                    let code = match err.code() {
+                        HashErrorCode::Digested | HashErrorCode::Closed => "VAEL_CRYPTO_DIGESTED",
+                        other => other.as_str(),
+                    };
+                    Ok(CryptoAsyncOutcome::RejectCoded {
+                        code,
+                        message: err.message().to_owned(),
+                    })
+                }
+            },
+        )
+    })
+}
+
+pub(super) fn hmac_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        if args.0.len() < 3 || args.0.len() > 4 {
+            return Err(Exception::throw_type(
+                ctx,
+                "hmacAsync takes three or four arguments",
+            ));
+        }
+        let encoding = parse_output_encoding(ctx, args.0.get(3))?;
+        let algorithm = parse_hash_algorithm(
+            ctx,
+            &args.0[0],
+            "VAEL_CRYPTO_ALGORITHM",
+            "unsupported hash algorithm",
+        )?;
+        let key_len = measure_hash_input_len(ctx, &args.0[1], MAX_HMAC_KEY_BYTES)?;
+        let data_len = measure_hash_input_len(ctx, &args.0[2], MAX_HASH_INPUT_BYTES)?;
+        let pending_bytes = key_len
+            .checked_add(data_len)
+            .ok_or_else(|| busy_error(ctx, "too much asynchronous hash work is pending"))?;
+        let reservation = reserve_async_budget(
+            ctx,
+            pending_bytes,
+            "too much asynchronous hash work is pending",
+        )?;
+        let key = read_hash_input_zeroizing(ctx, &args.0[1], MAX_HMAC_KEY_BYTES)?;
+        let data = read_hash_input_zeroizing(ctx, &args.0[2], MAX_HASH_INPUT_BYTES)?;
+        spawn_crypto_async(
+            ctx,
+            reservation,
+            move || -> std::result::Result<Zeroizing<Vec<u8>>, HashError> {
+                let mut state = DigestState::hmac(algorithm, &key)?;
+                state.update(&data)?;
+                let digest = Zeroizing::new(state.finalize());
+                Ok(Zeroizing::new(encode_digest(&digest, encoding)))
+            },
+            move |ctx, res| match res {
+                Ok(encoded) => Ok(CryptoAsyncOutcome::Resolve(encoded_digest_to_js(
+                    ctx, encoding, &encoded,
+                )?)),
+                Err(err) => {
+                    let code = match err.code() {
+                        HashErrorCode::Digested | HashErrorCode::Closed => "VAEL_CRYPTO_DIGESTED",
+                        other => other.as_str(),
+                    };
+                    Ok(CryptoAsyncOutcome::RejectCoded {
+                        code,
+                        message: err.message().to_owned(),
+                    })
+                }
+            },
+        )
+    })
 }

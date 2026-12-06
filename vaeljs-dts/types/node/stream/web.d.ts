@@ -38,6 +38,14 @@ declare module "node:stream/web" {
      * @param type Event type (`"abort"`).
      * @param listener Callback invoked on abort.
      * @param options Optional listener options.
+     * @example
+     * ```ts
+     * import type { AbortSignalLike } from "node:stream/web";
+     *
+     * const ac = new AbortController();
+     * const signal: AbortSignalLike = ac.signal;
+     * signal.addEventListener("abort", () => console.log("aborted"), { once: true });
+     * ```
      * @since 0.0.0-alpha.2
      */
     addEventListener(type: string, listener: (...args: any[]) => void, options?: { once?: boolean }): void;
@@ -46,6 +54,16 @@ declare module "node:stream/web" {
      *
      * @param type Event type (`"abort"`).
      * @param listener Callback to remove.
+     * @example
+     * ```ts
+     * import type { AbortSignalLike } from "node:stream/web";
+     *
+     * const ac = new AbortController();
+     * const signal: AbortSignalLike = ac.signal;
+     * const onAbort = () => console.log("aborted");
+     * signal.addEventListener("abort", onAbort);
+     * signal.removeEventListener?.("abort", onAbort);
+     * ```
      * @since 0.0.0-alpha.2
      */
     removeEventListener?(type: string, listener: (...args: any[]) => void): void;
@@ -142,11 +160,54 @@ declare module "node:stream/web" {
   export class ReadableStreamDefaultController<R = any> {
     /** Desired queue size to fill up to the high-water mark (`null` if closed/errored). @since 0.0.0-alpha.2 */
     readonly desiredSize: number | null;
-    /** Close the controlled `ReadableStream`. @since 0.0.0-alpha.2 */
+    /**
+     * Close the controlled `ReadableStream`.
+     *
+     * @example
+     * ```ts
+     * import { ReadableStream } from "node:stream/web";
+     *
+     * const stream = new ReadableStream<string>({
+     *   start(controller) {
+     *     controller.close();
+     *   },
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     close(): void;
-    /** Enqueue `chunk` into the stream's internal queue. @since 0.0.0-alpha.2 */
+    /**
+     * Enqueue `chunk` into the stream's internal queue.
+     *
+     * @example
+     * ```ts
+     * import { ReadableStream } from "node:stream/web";
+     *
+     * const stream = new ReadableStream<number>({
+     *   start(controller) {
+     *     controller.enqueue(1);
+     *     controller.close();
+     *   },
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     enqueue(chunk?: R): void;
-    /** Transition the controlled `ReadableStream` into an errored state. @since 0.0.0-alpha.2 */
+    /**
+     * Transition the controlled `ReadableStream` into an errored state.
+     *
+     * @example
+     * ```ts
+     * import { ReadableStream } from "node:stream/web";
+     *
+     * const stream = new ReadableStream({
+     *   start(controller) {
+     *     controller.error(new Error("source failure"));
+     *   },
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     error(e?: any): void;
   }
 
@@ -158,13 +219,61 @@ declare module "node:stream/web" {
   export class ReadableStreamDefaultReader<R = any> {
     /** Promise resolving when the stream closes or rejecting if it errors. @since 0.0.0-alpha.2 */
     readonly closed: Promise<void>;
-    /** Construct a reader locked to `stream`. @since 0.0.0-alpha.2 */
+    /**
+     * Construct a reader locked to `stream`.
+     *
+     * @example
+     * ```ts
+     * import { ReadableStream, ReadableStreamDefaultReader } from "node:stream/web";
+     *
+     * const stream = ReadableStream.from(["a", "b"]);
+     * const reader = new ReadableStreamDefaultReader(stream);
+     * console.log(await reader.read());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     constructor(stream: ReadableStream<R>);
-    /** Cancel the underlying stream with `reason`. @since 0.0.0-alpha.2 */
+    /**
+     * Cancel the underlying stream with `reason`.
+     *
+     * @example
+     * ```ts
+     * import { ReadableStream } from "node:stream/web";
+     *
+     * const reader = ReadableStream.from([1, 2, 3]).getReader();
+     * await reader.cancel("stop");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     cancel(reason?: any): Promise<void>;
-    /** Read the next chunk from the stream. @since 0.0.0-alpha.2 */
+    /**
+     * Read the next chunk from the stream.
+     *
+     * @example
+     * ```ts
+     * import { ReadableStream } from "node:stream/web";
+     *
+     * const reader = ReadableStream.from(["hello"]).getReader();
+     * const { value, done } = await reader.read();
+     * console.log(value, done);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     read(): Promise<ReadableStreamReadResult<R>>;
-    /** Release the reader's lock on the stream. @since 0.0.0-alpha.2 */
+    /**
+     * Release the reader's lock on the stream.
+     *
+     * @example
+     * ```ts
+     * import { ReadableStream } from "node:stream/web";
+     *
+     * const stream = ReadableStream.from(["hello"]);
+     * const reader = stream.getReader();
+     * reader.releaseLock();
+     * console.log(stream.locked); // false
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     releaseLock(): void;
   }
 
@@ -181,30 +290,137 @@ declare module "node:stream/web" {
      *
      * @param underlyingSource Optional source callbacks.
      * @param strategy Optional queuing strategy.
+     * @example
+     * ```ts
+     * import { CountQueuingStrategy, ReadableStream } from "node:stream/web";
+     *
+     * const stream = new ReadableStream<string>(
+     *   { start(c) { c.enqueue("item"); c.close(); } },
+     *   new CountQueuingStrategy({ highWaterMark: 4 }),
+     * );
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(
       underlyingSource?: UnderlyingSource<R>,
       strategy?: QueuingStrategy<R>,
     );
-    /** Cancel the stream with optional `reason`. @since 0.0.0-alpha.2 */
+    /**
+     * Cancel the stream with optional `reason`.
+     *
+     * @example
+     * ```ts
+     * import { ReadableStream } from "node:stream/web";
+     *
+     * const stream = ReadableStream.from([1, 2, 3]);
+     * await stream.cancel("no longer needed");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     cancel(reason?: any): Promise<void>;
-    /** Acquire a reader and lock the stream. @since 0.0.0-alpha.2 */
+    /**
+     * Acquire a reader and lock the stream.
+     *
+     * @example
+     * ```ts
+     * import { ReadableStream } from "node:stream/web";
+     *
+     * const stream = ReadableStream.from(["x"]);
+     * const reader = stream.getReader();
+     * console.log(stream.locked); // true
+     * reader.releaseLock();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getReader(): ReadableStreamDefaultReader<R>;
-    /** Pipe chunks through a readable/writable transform pair. @since 0.0.0-alpha.2 */
+    /**
+     * Pipe chunks through a readable/writable transform pair.
+     *
+     * @example
+     * ```ts
+     * import { ReadableStream, TransformStream } from "node:stream/web";
+     *
+     * const upper = new TransformStream<string, string>({
+     *   transform(chunk, controller) { controller.enqueue(chunk.toUpperCase()); },
+     * });
+     * const out = ReadableStream.from(["hi"]).pipeThrough(upper);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     pipeThrough<T>(
       transform: { readable: ReadableStream<T>; writable: WritableStream<R> },
       options?: StreamPipeOptions,
     ): ReadableStream<T>;
-    /** Pipe all chunks to `destination`. @since 0.0.0-alpha.2 */
+    /**
+     * Pipe all chunks to `destination`.
+     *
+     * @example
+     * ```ts
+     * import { ReadableStream, WritableStream } from "node:stream/web";
+     *
+     * const items: string[] = [];
+     * const sink = new WritableStream<string>({ write(chunk) { items.push(chunk); } });
+     * await ReadableStream.from(["a", "b"]).pipeTo(sink);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     pipeTo(destination: WritableStream<R>, options?: StreamPipeOptions): Promise<void>;
-    /** Split the stream into two independent readable branches. @since 0.0.0-alpha.2 */
+    /**
+     * Split the stream into two independent readable branches.
+     *
+     * @example
+     * ```ts
+     * import { ReadableStream } from "node:stream/web";
+     *
+     * const [branchA, branchB] = ReadableStream.from(["hello"]).tee();
+     * console.log(branchA.locked, branchB.locked);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     tee(): [ReadableStream<R>, ReadableStream<R>];
-    /** Return an async iterator over chunks in the stream. @since 0.0.0-alpha.2 */
+    /**
+     * Return an async iterator over chunks in the stream.
+     *
+     * @example
+     * ```ts
+     * import { ReadableStream } from "node:stream/web";
+     *
+     * const stream = ReadableStream.from([1, 2]);
+     * for await (const n of stream.values({ preventCancel: true })) {
+     *   console.log(n);
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     values(options?: { preventCancel?: boolean }): AsyncIterableIterator<R>;
-    /** Default async iterator yielding chunks from the stream. @since 0.0.0-alpha.2 */
+    /**
+     * Default async iterator yielding chunks from the stream.
+     *
+     * @example
+     * ```ts
+     * import { ReadableStream } from "node:stream/web";
+     *
+     * for await (const chunk of ReadableStream.from(["a", "b"])) {
+     *   console.log(chunk);
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     [Symbol.asyncIterator](): AsyncIterableIterator<R>;
-    /** Create a `ReadableStream` from an iterable or async iterable. @since 0.0.0-alpha.2 */
+    /**
+     * Create a `ReadableStream` from an iterable or async iterable.
+     *
+     * @example
+     * ```ts
+     * import { ReadableStream } from "node:stream/web";
+     *
+     * const stream = ReadableStream.from(["one", "two"]);
+     * for await (const v of stream) {
+     *   console.log(v);
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     static from<T>(iterable: Iterable<T> | AsyncIterable<T>): ReadableStream<T>;
   }
 
@@ -216,7 +432,21 @@ declare module "node:stream/web" {
   export class WritableStreamDefaultController {
     /** Abort signal aborted when the stream is aborted. @since 0.0.0-alpha.2 */
     readonly signal: AbortSignalLike;
-    /** Error the controlled `WritableStream`. @since 0.0.0-alpha.2 */
+    /**
+     * Error the controlled `WritableStream`.
+     *
+     * @example
+     * ```ts
+     * import { WritableStream } from "node:stream/web";
+     *
+     * const sink = new WritableStream({
+     *   write(_chunk, controller) {
+     *     controller.error(new Error("sink failure"));
+     *   },
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     error(e?: any): void;
   }
 
@@ -232,15 +462,77 @@ declare module "node:stream/web" {
     readonly desiredSize: number | null;
     /** Promise resolving when backpressure clears. @since 0.0.0-alpha.2 */
     readonly ready: Promise<void>;
-    /** Construct a writer locked to `stream`. @since 0.0.0-alpha.2 */
+    /**
+     * Construct a writer locked to `stream`.
+     *
+     * @example
+     * ```ts
+     * import { WritableStream, WritableStreamDefaultWriter } from "node:stream/web";
+     *
+     * const stream = new WritableStream<string>();
+     * const writer = new WritableStreamDefaultWriter(stream);
+     * await writer.write("hello");
+     * await writer.close();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     constructor(stream: WritableStream<W>);
-    /** Abort the stream with `reason`. @since 0.0.0-alpha.2 */
+    /**
+     * Abort the stream with `reason`.
+     *
+     * @example
+     * ```ts
+     * import { WritableStream } from "node:stream/web";
+     *
+     * const writer = new WritableStream().getWriter();
+     * await writer.abort("cancelled");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     abort(reason?: any): Promise<void>;
-    /** Close the writable stream after pending writes complete. @since 0.0.0-alpha.2 */
+    /**
+     * Close the writable stream after pending writes complete.
+     *
+     * @example
+     * ```ts
+     * import { WritableStream } from "node:stream/web";
+     *
+     * const writer = new WritableStream<string>().getWriter();
+     * await writer.write("done");
+     * await writer.close();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     close(): Promise<void>;
-    /** Release the writer's lock on the stream. @since 0.0.0-alpha.2 */
+    /**
+     * Release the writer's lock on the stream.
+     *
+     * @example
+     * ```ts
+     * import { WritableStream } from "node:stream/web";
+     *
+     * const stream = new WritableStream();
+     * const writer = stream.getWriter();
+     * writer.releaseLock();
+     * console.log(stream.locked); // false
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     releaseLock(): void;
-    /** Write `chunk` to the stream. @since 0.0.0-alpha.2 */
+    /**
+     * Write `chunk` to the stream.
+     *
+     * @example
+     * ```ts
+     * import { WritableStream } from "node:stream/web";
+     *
+     * const writer = new WritableStream<string>().getWriter();
+     * await writer.ready;
+     * await writer.write("payload");
+     * await writer.close();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     write(chunk?: W): Promise<void>;
   }
 
@@ -257,17 +549,60 @@ declare module "node:stream/web" {
      *
      * @param underlyingSink Optional sink callbacks.
      * @param strategy Optional queuing strategy.
+     * @example
+     * ```ts
+     * import { WritableStream } from "node:stream/web";
+     *
+     * const sink = new WritableStream<string>({
+     *   write(chunk) { console.log(chunk); },
+     * });
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(
       underlyingSink?: UnderlyingSink<W>,
       strategy?: QueuingStrategy<W>,
     );
-    /** Abort the stream with optional `reason`. @since 0.0.0-alpha.2 */
+    /**
+     * Abort the stream with optional `reason`.
+     *
+     * @example
+     * ```ts
+     * import { WritableStream } from "node:stream/web";
+     *
+     * const sink = new WritableStream();
+     * await sink.abort("timeout");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     abort(reason?: any): Promise<void>;
-    /** Close the stream. @since 0.0.0-alpha.2 */
+    /**
+     * Close the stream.
+     *
+     * @example
+     * ```ts
+     * import { WritableStream } from "node:stream/web";
+     *
+     * const sink = new WritableStream();
+     * await sink.close();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     close(): Promise<void>;
-    /** Acquire a writer and lock the stream. @since 0.0.0-alpha.2 */
+    /**
+     * Acquire a writer and lock the stream.
+     *
+     * @example
+     * ```ts
+     * import { WritableStream } from "node:stream/web";
+     *
+     * const sink = new WritableStream<string>();
+     * const writer = sink.getWriter();
+     * await writer.write("line");
+     * await writer.close();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getWriter(): WritableStreamDefaultWriter<W>;
   }
 
@@ -279,11 +614,53 @@ declare module "node:stream/web" {
   export class TransformStreamDefaultController<O = any> {
     /** Desired queue size on the readable side (`null` if closed/errored). @since 0.0.0-alpha.2 */
     readonly desiredSize: number | null;
-    /** Enqueue `chunk` to the readable side. @since 0.0.0-alpha.2 */
+    /**
+     * Enqueue `chunk` to the readable side.
+     *
+     * @example
+     * ```ts
+     * import { TransformStream } from "node:stream/web";
+     *
+     * const ts = new TransformStream<string, string>({
+     *   transform(chunk, controller) {
+     *     controller.enqueue(chunk.trim());
+     *   },
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     enqueue(chunk?: O): void;
-    /** Error both sides of the `TransformStream`. @since 0.0.0-alpha.2 */
+    /**
+     * Error both sides of the `TransformStream`.
+     *
+     * @example
+     * ```ts
+     * import { TransformStream } from "node:stream/web";
+     *
+     * const ts = new TransformStream({
+     *   transform(_chunk, controller) {
+     *     controller.error(new Error("invalid chunk"));
+     *   },
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     error(reason?: any): void;
-    /** Close the readable side and error the writable side. @since 0.0.0-alpha.2 */
+    /**
+     * Close the readable side and error the writable side.
+     *
+     * @example
+     * ```ts
+     * import { TransformStream } from "node:stream/web";
+     *
+     * const ts = new TransformStream({
+     *   transform(_chunk, controller) {
+     *     controller.terminate();
+     *   },
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     terminate(): void;
   }
 
@@ -303,6 +680,16 @@ declare module "node:stream/web" {
      * @param transformer Optional transform callbacks.
      * @param writableStrategy Optional writable-side queuing strategy.
      * @param readableStrategy Optional readable-side queuing strategy.
+     * @example
+     * ```ts
+     * import { TransformStream } from "node:stream/web";
+     *
+     * const ts = new TransformStream<string, number>({
+     *   transform(chunk, controller) {
+     *     controller.enqueue(chunk.length);
+     *   },
+     * });
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(
@@ -324,10 +711,28 @@ declare module "node:stream/web" {
      * Construct a `ByteLengthQueuingStrategy`.
      *
      * @param init Configuration containing `highWaterMark`.
+     * @example
+     * ```ts
+     * import { ByteLengthQueuingStrategy, WritableStream } from "node:stream/web";
+     *
+     * const strategy = new ByteLengthQueuingStrategy({ highWaterMark: 1024 });
+     * const stream = new WritableStream<Uint8Array>({}, strategy);
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(init: { highWaterMark: number });
-    /** Return `chunk.byteLength`. @since 0.0.0-alpha.2 */
+    /**
+     * Return `chunk.byteLength`.
+     *
+     * @example
+     * ```ts
+     * import { ByteLengthQueuingStrategy } from "node:stream/web";
+     *
+     * const strategy = new ByteLengthQueuingStrategy({ highWaterMark: 64 });
+     * console.log(strategy.size(new Uint8Array(16))); // 16
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     size(chunk: ArrayBufferView): number;
   }
 
@@ -343,10 +748,28 @@ declare module "node:stream/web" {
      * Construct a `CountQueuingStrategy`.
      *
      * @param init Configuration containing `highWaterMark`.
+     * @example
+     * ```ts
+     * import { CountQueuingStrategy, ReadableStream } from "node:stream/web";
+     *
+     * const strategy = new CountQueuingStrategy({ highWaterMark: 8 });
+     * const stream = new ReadableStream({}, strategy);
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(init: { highWaterMark: number });
-    /** Return `1` for every chunk. @since 0.0.0-alpha.2 */
+    /**
+     * Return `1` for every chunk.
+     *
+     * @example
+     * ```ts
+     * import { CountQueuingStrategy } from "node:stream/web";
+     *
+     * const strategy = new CountQueuingStrategy({ highWaterMark: 4 });
+     * console.log(strategy.size()); // 1
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     size(): 1;
   }
 

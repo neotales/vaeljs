@@ -254,57 +254,304 @@ declare module "node:tls" {
      *
      * @param socket Underlying TCP socket or duplex stream.
      * @param options Optional TLS socket configuration.
+     * @example
+     * ```ts
+     * import { Socket } from "node:net";
+     * import { TLSSocket } from "node:tls";
+     *
+     * const raw = new Socket();
+     * const tlsSocket = new TLSSocket(raw, { servername: "example.com" });
+     * console.log(tlsSocket.encrypted); // true
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(socket: unknown, options?: TLSSocketOptions);
 
-    /** Return the peer certificate object (or `{}` if none). @since 0.0.0-alpha.2 */
+    /**
+     * Return the peer certificate object (or `{}` if none).
+     *
+     * @example
+     * ```ts
+     * import { connect } from "node:tls";
+     *
+     * const socket = connect(443, "example.com", () => {
+     *   const cert = socket.getPeerCertificate(true);
+     *   console.log(cert.subject, cert.issuerCertificate?.subject);
+     * });
+     * ```
+     * @example
+     * ```ts
+     * import { connect } from "node:tls";
+     *
+     * const socket = connect(443, "example.com", () => {
+     *   console.log(socket.getPeerCertificate().fingerprint256);
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getPeerCertificate(detailed: true): DetailedPeerCertificate;
     /** Return the peer certificate object. @since 0.0.0-alpha.2 */
     getPeerCertificate(detailed?: false): PeerCertificate;
     /** Return the peer certificate object. @since 0.0.0-alpha.2 */
     getPeerCertificate(detailed?: boolean): PeerCertificate | DetailedPeerCertificate;
 
-    /** Return negotiated cipher suite and TLS version details. @since 0.0.0-alpha.2 */
+    /**
+     * Return negotiated cipher suite and TLS version details.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "node:tls";
+     *
+     * const socket = connect(443, "example.com", () => {
+     *   const cipher = socket.getCipher();
+     *   console.log(cipher.name, cipher.version);
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getCipher(): CipherNameAndProtocol;
-    /** Return the negotiated TLS protocol string (for example `"TLSv1.3"`), or `null`. @since 0.0.0-alpha.2 */
+    /**
+     * Return the negotiated TLS protocol string (for example `"TLSv1.3"`), or `null`.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "node:tls";
+     *
+     * const socket = connect(443, "example.com", () => {
+     *   console.log(socket.getProtocol());
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getProtocol(): string | null;
-    /** Return serialized TLS session data, if available. @since 0.0.0-alpha.2 */
+    /**
+     * Return serialized TLS session data, if available.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "node:tls";
+     *
+     * const socket = connect(443, "example.com");
+     * socket.on("session", () => {
+     *   console.log(socket.getSession()?.byteLength);
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getSession(): Uint8Array | undefined;
-    /** Initiate TLS renegotiation where supported. @since 0.0.0-alpha.2 */
+    /**
+     * Initiate TLS renegotiation where supported.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "node:tls";
+     *
+     * const socket = connect(443, "example.com", () => {
+     *   socket.renegotiate({ rejectUnauthorized: true }, (err) => {
+     *     if (err) console.error(err);
+     *   });
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     renegotiate(
       options: { rejectUnauthorized?: boolean; requestCert?: boolean },
       callback: (err: Error | null) => void,
     ): boolean | undefined;
-    /** Configure maximum plaintext fragment size per TLS record. @since 0.0.0-alpha.2 */
+    /**
+     * Configure maximum plaintext fragment size per TLS record.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "node:tls";
+     *
+     * const socket = connect(443, "example.com");
+     * socket.setMaxSendFragment(1024);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setMaxSendFragment(size: number): boolean;
-    /** Set socket inactivity timeout in milliseconds. @since 0.0.0-alpha.2 */
+    /**
+     * Set socket inactivity timeout in milliseconds.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "node:tls";
+     *
+     * const socket = connect(443, "example.com");
+     * socket.setTimeout(5000, () => socket.destroy());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setTimeout(timeout: number, callback?: () => void): this;
-    /** Write encrypted data to the socket. @since 0.0.0-alpha.2 */
+    /**
+     * Write encrypted data to the socket.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "node:tls";
+     *
+     * const socket = connect(443, "example.com", () => {
+     *   socket.write("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+     * });
+     * ```
+     * @example
+     * ```ts
+     * import { connect } from "node:tls";
+     *
+     * const socket = connect(443, "example.com", () => {
+     *   socket.write("PING\r\n", "utf8", () => console.log("sent"));
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     write(chunk: string | Uint8Array, callback?: (err?: Error | null) => void): boolean;
     /** Write string data with encoding to the socket. @since 0.0.0-alpha.2 */
     write(chunk: string, encoding: string, callback?: (err?: Error | null) => void): boolean;
-    /** Half-close the TLS socket. @since 0.0.0-alpha.2 */
+    /**
+     * Half-close the TLS socket.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "node:tls";
+     *
+     * const socket = connect(443, "example.com", () => {
+     *   socket.end();
+     * });
+     * ```
+     * @example
+     * ```ts
+     * import { connect } from "node:tls";
+     *
+     * const socket = connect(443, "example.com", () => {
+     *   socket.end("QUIT\r\n", () => console.log("closed"));
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     end(callback?: () => void): this;
     /** Write a final chunk and half-close the TLS socket. @since 0.0.0-alpha.2 */
     end(chunk: string | Uint8Array, callback?: () => void): this;
-    /** Destroy the TLS socket immediately. @since 0.0.0-alpha.2 */
+    /**
+     * Destroy the TLS socket immediately.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "node:tls";
+     *
+     * const socket = connect(443, "example.com");
+     * socket.destroy();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     destroy(error?: Error): this;
-    /** Pause `"data"` event emission. @since 0.0.0-alpha.2 */
+    /**
+     * Pause `"data"` event emission.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "node:tls";
+     *
+     * const socket = connect(443, "example.com");
+     * socket.pause();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     pause(): this;
-    /** Resume `"data"` event emission. @since 0.0.0-alpha.2 */
+    /**
+     * Resume `"data"` event emission.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "node:tls";
+     *
+     * const socket = connect(443, "example.com");
+     * socket.pause().resume();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resume(): this;
-    /** Set encoding for decoded `"data"` chunks. @since 0.0.0-alpha.2 */
+    /**
+     * Set encoding for decoded `"data"` chunks.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "node:tls";
+     *
+     * const socket = connect(443, "example.com");
+     * socket.setEncoding("utf8");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setEncoding(encoding?: string): this;
-    /** Register an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register an event listener.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "node:tls";
+     *
+     * const socket = connect(443, "example.com");
+     * socket.on("data", (chunk) => console.log(chunk));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     on(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Register a one-time event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register a one-time event listener.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "node:tls";
+     *
+     * const socket = connect(443, "example.com");
+     * socket.once("secureConnect", () => console.log("TLS ready"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     once(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Remove an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Remove an event listener.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "node:tls";
+     *
+     * const socket = connect(443, "example.com");
+     * const onData = (chunk: unknown) => console.log(chunk);
+     * socket.on("data", onData).off("data", onData);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     off(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Synchronously emit an event. @since 0.0.0-alpha.2 */
+    /**
+     * Synchronously emit an event.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "node:tls";
+     *
+     * const socket = connect(443, "example.com");
+     * socket.on("custom", (msg) => console.log(msg));
+     * socket.emit("custom", "ready");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     emit(eventName: string | symbol, ...args: any[]): boolean;
-    /** Iterate asynchronously over decrypted chunks. @since 0.0.0-alpha.2 */
+    /**
+     * Iterate asynchronously over decrypted chunks.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "node:tls";
+     *
+     * const socket = connect(443, "example.com");
+     * for await (const chunk of socket) {
+     *   console.log(chunk);
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     [Symbol.asyncIterator](): AsyncIterableIterator<any>;
   }
 
@@ -321,6 +568,23 @@ declare module "node:tls" {
      * Construct a `tls.Server` with an optional `"secureConnection"` listener.
      *
      * @param secureConnectionListener Callback invoked with each authenticated `TLSSocket`.
+     * @example
+     * ```ts
+     * import { Server } from "node:tls";
+     *
+     * const server = new Server((socket) => {
+     *   socket.end("hello\n");
+     * });
+     * ```
+     * @example
+     * ```ts
+     * import { Server } from "node:tls";
+     *
+     * const server = new Server({ key: "...", cert: "..." }, (socket) => {
+     *   socket.end("secure\n");
+     * });
+     * server.listen(0, "127.0.0.1");
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(secureConnectionListener?: (socket: TLSSocket) => void);
@@ -336,37 +600,204 @@ declare module "node:tls" {
       secureConnectionListener?: (socket: TLSSocket) => void,
     );
 
-    /** Start listening for TLS connections on `port`. @since 0.0.0-alpha.2 */
+    /**
+     * Start listening for TLS connections on `port`.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:tls";
+     *
+     * const server = createServer({ key: "...", cert: "..." });
+     * server.listen(8443, "127.0.0.1", () => console.log("listening"));
+     * ```
+     * @example
+     * ```ts
+     * import { createServer } from "node:tls";
+     *
+     * const server = createServer({ key: "...", cert: "..." });
+     * server.listen({ port: 0, host: "127.0.0.1" }, () => console.log(server.address()));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     listen(port?: number, hostname?: string, listeningListener?: () => void): this;
     /** Start listening on `port` with optional listener. @since 0.0.0-alpha.2 */
     listen(port?: number, listeningListener?: () => void): this;
     /** Start listening using explicit options. @since 0.0.0-alpha.2 */
     listen(options: { port?: number; host?: string; backlog?: number; path?: string }, listeningListener?: () => void): this;
-    /** Stop accepting new TLS connections. @since 0.0.0-alpha.2 */
+    /**
+     * Stop accepting new TLS connections.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:tls";
+     *
+     * const server = createServer({ key: "...", cert: "..." }).listen(0);
+     * server.close(() => console.log("closed"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     close(callback?: (err?: Error) => void): this;
-    /** Return bound local address metadata or `null`. @since 0.0.0-alpha.2 */
+    /**
+     * Return bound local address metadata or `null`.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:tls";
+     *
+     * const server = createServer({ key: "...", cert: "..." }).listen(0, "127.0.0.1", () => {
+     *   console.log(server.address());
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     address(): { address: string; family: string; port: number } | string | null;
-    /** Register an SNI hostname-specific `SecureContextOptions`. @since 0.0.0-alpha.2 */
+    /**
+     * Register an SNI hostname-specific `SecureContextOptions`.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:tls";
+     *
+     * const server = createServer({ key: "...", cert: "..." });
+     * server.addContext("api.example.com", { key: "...", cert: "..." });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     addContext(hostname: string, context: SecureContextOptions): void;
-    /** Replace the server's default TLS credentials and options. @since 0.0.0-alpha.2 */
+    /**
+     * Replace the server's default TLS credentials and options.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:tls";
+     *
+     * const server = createServer({ key: "...", cert: "..." });
+     * server.setSecureContext({ key: "...", cert: "..." });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setSecureContext(options: SecureContextOptions): void;
-    /** Return the current 48-byte TLS session ticket keys. @since 0.0.0-alpha.2 */
+    /**
+     * Return the current 48-byte TLS session ticket keys.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:tls";
+     *
+     * const server = createServer({ key: "...", cert: "..." });
+     * const keys = server.getTicketKeys();
+     * console.log(keys.byteLength); // 48
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getTicketKeys(): Uint8Array;
-    /** Replace the 48-byte TLS session ticket keys. @since 0.0.0-alpha.2 */
+    /**
+     * Replace the 48-byte TLS session ticket keys.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:tls";
+     *
+     * const server = createServer({ key: "...", cert: "..." });
+     * server.setTicketKeys(new Uint8Array(48));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setTicketKeys(keys: Uint8Array): void;
-    /** Keep the event loop active while listening. @since 0.0.0-alpha.2 */
+    /**
+     * Keep the event loop active while listening.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:tls";
+     *
+     * const server = createServer({ key: "...", cert: "..." }).listen(0);
+     * server.unref().ref();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     ref(): this;
-    /** Allow the event loop to exit if the server is the only active handle. @since 0.0.0-alpha.2 */
+    /**
+     * Allow the event loop to exit if the server is the only active handle.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:tls";
+     *
+     * const server = createServer({ key: "...", cert: "..." }).listen(0);
+     * server.unref();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     unref(): this;
-    /** Register an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register an event listener.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:tls";
+     *
+     * const server = createServer({ key: "...", cert: "..." });
+     * server.on("secureConnection", (socket) => socket.end("ok\n"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     on(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Register a one-time event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register a one-time event listener.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:tls";
+     *
+     * const server = createServer({ key: "...", cert: "..." });
+     * server.once("listening", () => console.log("TLS server listening"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     once(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Remove an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Remove an event listener.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:tls";
+     *
+     * const server = createServer({ key: "...", cert: "..." });
+     * const onErr = (err: Error) => console.error(err);
+     * server.on("tlsClientError", onErr).off("tlsClientError", onErr);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     off(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Synchronously emit an event. @since 0.0.0-alpha.2 */
+    /**
+     * Synchronously emit an event.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:tls";
+     *
+     * const server = createServer({ key: "...", cert: "..." });
+     * server.on("keylog", (line) => console.log(line));
+     * server.emit("keylog", new Uint8Array());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     emit(eventName: string | symbol, ...args: any[]): boolean;
-    /** Close the server asynchronously when disposed via `await using`. @since 0.0.0-alpha.2 */
+    /**
+     * Close the server asynchronously when disposed via `await using`.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:tls";
+     *
+     * {
+     *   await using server = createServer({ key: "...", cert: "..." }).listen(0);
+     *   console.log(server.address());
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     [Symbol.asyncDispose](): Promise<void>;
   }
 
@@ -387,6 +818,15 @@ declare module "node:tls" {
    * @param hostname Expected server hostname or IP address.
    * @param cert Peer certificate metadata to verify.
    * @returns `undefined` when valid, or an `Error` describing the mismatch.
+   * @example
+   * ```ts
+   * import { checkServerIdentity, connect } from "node:tls";
+   *
+   * const socket = connect(443, "example.com", () => {
+   *   const err = checkServerIdentity("example.com", socket.getPeerCertificate());
+   *   console.log(err === undefined);
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function checkServerIdentity(hostname: string, cert: PeerCertificate): Error | undefined;
@@ -397,6 +837,31 @@ declare module "node:tls" {
    * @param options TLS connection options.
    * @param secureConnectListener Optional `"secureConnect"` listener.
    * @returns Connected `TLSSocket`.
+   * @example
+   * ```ts
+   * import { connect } from "node:tls";
+   *
+   * const socket = connect({ host: "example.com", port: 443, servername: "example.com" }, () => {
+   *   console.log("authorized:", socket.authorized);
+   *   socket.end();
+   * });
+   * ```
+   * @example
+   * ```ts
+   * import { connect } from "node:tls";
+   *
+   * const socket = connect(443, "example.com", { minVersion: "TLSv1.2" }, () => {
+   *   console.log(socket.getProtocol());
+   * });
+   * ```
+   * @example
+   * ```ts
+   * import { connect } from "node:tls";
+   *
+   * const socket = connect(8443, { rejectUnauthorized: false }, () => {
+   *   socket.end("hello\n");
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function connect(
@@ -439,6 +904,13 @@ declare module "node:tls" {
    *
    * @param options Secure context configuration.
    * @returns Initialized `SecureContext`.
+   * @example
+   * ```ts
+   * import { createSecureContext } from "node:tls";
+   *
+   * const ctx = createSecureContext({ minVersion: "TLSv1.2", maxVersion: "TLSv1.3" });
+   * console.log(ctx.context !== undefined);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function createSecureContext(options?: SecureContextOptions): SecureContext;
@@ -448,6 +920,23 @@ declare module "node:tls" {
    *
    * @param secureConnectionListener Optional `"secureConnection"` listener.
    * @returns New `tls.Server` instance.
+   * @example
+   * ```ts
+   * import { createServer } from "node:tls";
+   *
+   * const server = createServer((socket) => {
+   *   socket.end("connected\n");
+   * });
+   * ```
+   * @example
+   * ```ts
+   * import { createServer } from "node:tls";
+   *
+   * const server = createServer({ key: "...", cert: "...", minVersion: "TLSv1.2" }, (socket) => {
+   *   socket.end("ok\n");
+   * });
+   * server.listen(0, "127.0.0.1");
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function createServer(secureConnectionListener?: (socket: TLSSocket) => void): Server;
@@ -468,6 +957,12 @@ declare module "node:tls" {
    * Return the list of supported TLS cipher suite names in lowercase.
    *
    * @returns Array of cipher suite names.
+   * @example
+   * ```ts
+   * import { getCiphers } from "node:tls";
+   *
+   * console.log(getCiphers().slice(0, 5));
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function getCiphers(): string[];

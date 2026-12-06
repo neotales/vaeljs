@@ -143,6 +143,21 @@ virtual-fs = []
 # Test-only streaming-read counters and remote transport hooks. Never enabled by
 # a normal build.
 test-support = ["vaeljs-remote?/test-support"]
+# Off-by-default opt-in Tokio async host reactor (`RuntimeOptions::with_tokio_handle`)
+# for embedders and `vael:db`. Strictly disabled in default builds.
+tokio-reactor = ["dep:tokio"]
+# Off-by-default `vael:db` and `vael:db/migrate` SQLite database surface.
+vael-db = ["tokio-reactor", "dep:vaeljs-dbapi", "dep:vaeljs-builtins", "vaeljs-builtins/db", "dep:serde_json"]
+# Off-by-default PostgreSQL driver for `vael:db`.
+vael-db-postgres = ["vael-db", "vaeljs-dbapi/postgres"]
+# Off-by-default MySQL driver for `vael:db`.
+vael-db-mysql = ["vael-db", "vaeljs-dbapi/mysql"]
+# Off-by-default MariaDB driver for `vael:db`.
+vael-db-mariadb = ["vael-db", "vaeljs-dbapi/mariadb"]
+# Off-by-default Microsoft SQL Server driver for `vael:db`.
+vael-db-mssql = ["vael-db", "vaeljs-dbapi/mssql"]
+# Off-by-default bundle enabling all `vael:db` drivers.
+vael-db-all = ["vael-db-postgres", "vael-db-mysql", "vael-db-mariadb", "vael-db-mssql"]
 
 [dependencies]
 # The shared `vael:chars` Rust logic is enabled by the `vael-chars` feature.
@@ -160,6 +175,10 @@ rquickjs = { version = "=0.15.0", default-features = false, features = ["loader"
 serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
 url.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"], optional = true }
+vaeljs-dbapi = { workspace = true, default-features = false, features = ["sqlite"], optional = true }
 
 [dev-dependencies]
 base64.workspace = true

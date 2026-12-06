@@ -22,7 +22,7 @@
 //! * [`tty`]: Standard I/O terminal detection (`isatty`).
 //! * [`net`]: Strict IPv4/IPv6 parsing, CIDR/`BlockList` containment helpers, and
 //!   bounded RFC 1035 DNS wire-format query/response codecs.
-//! * [`canonical`]: Supported `node:*` module lists (39 V8 / 27 Lite) and bare-name guard.
+//! * [`canonical`]: Supported `node:*` module lists (39 V8 / 30 Lite) and bare-name guard.
 //! * [`fs`] and [`crypto`]: Direct re-exports of [`vaeljs_std::fs`] and
 //!   [`vaeljs_std::crypto`] for `node:fs`, `node:fs/promises`, and `node:crypto`.
 //!

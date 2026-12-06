@@ -4,13 +4,15 @@
 //! credential validation & `Zeroizing` wiping, bounded deadlines, handle
 //! lifecycle, and `VAEL_SSH_*` error codes live in [`vaeljs_std::ssh`]. This
 //! module builds one frozen registry object per context with the exports in
-//! [`vaeljs_std::ssh::LITE_EXPORTS`] and shares that exact `connectSync`
+//! [`vaeljs_std::ssh::EXPORTS`] and shares that exact `connect` and `connectSync`
 //! function across `Vael.getBuiltInModule("vael:ssh")` and
 //! `import ... from "vael:ssh"`.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rquickjs::{
@@ -23,22 +25,32 @@ use rquickjs::{
     qjs,
 };
 use vaeljs_std::ssh::{
-    AuthConfig, ConnectOptions, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_EXEC_TIMEOUT_MS,
-    DEFAULT_SFTP_MAX_BYTES, DEFAULT_SFTP_TIMEOUT_MS, HARD_MAX_SFTP_BYTES, HostTrust,
+    AuthConfig, ConnectOptions, Connection, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_EXEC_TIMEOUT_MS,
+    DEFAULT_SFTP_MAX_BYTES, DEFAULT_SFTP_TIMEOUT_MS, ExecOutput, HARD_MAX_SFTP_BYTES, HostTrust,
     MAX_AGENT_SOCKET_BYTES, MAX_COMMAND_BYTES, MAX_CONNECT_TIMEOUT_MS, MAX_EXEC_TIMEOUT_MS,
-    MAX_HOST_BYTES, MAX_HOST_KEY_BYTES, MAX_KNOWN_HOSTS_BYTES, MAX_OUTPUT_BYTES,
-    MAX_PASSPHRASE_BYTES, MAX_PASSWORD_BYTES, MAX_PRIVATE_KEY_BYTES, MAX_SFTP_DIR_ENTRIES,
-    MAX_SFTP_PATH_BYTES, MAX_SFTP_TIMEOUT_MS, MAX_USERNAME_BYTES, SftpDirEntry, SftpStat,
-    SftpTransferOptions, SftpTransferResult, SshError, Zeroizing, validate_host, validate_username,
+    MAX_HOST_BYTES, MAX_HOST_KEY_BYTES, MAX_KNOWN_HOSTS_BYTES, MAX_OPEN_CONNECTIONS,
+    MAX_OUTPUT_BYTES, MAX_PASSPHRASE_BYTES, MAX_PASSWORD_BYTES, MAX_PRIVATE_KEY_BYTES,
+    MAX_SFTP_DIR_ENTRIES, MAX_SFTP_PATH_BYTES, MAX_SFTP_TIMEOUT_MS, MAX_USERNAME_BYTES,
+    SftpDirEntry, SftpStat, SftpTransferOptions, SftpTransferResult, ShutdownHandle, SshError,
+    Zeroizing, validate_host, validate_username,
 };
 
 use crate::native::{
-    freeze_native, parse_options, set_null_proto, throw_coded_error, with_uint8_array_bytes_ex,
+    catch_to_rejected_promise, freeze_native, make_coded_error, parse_options, resolved_promise,
+    set_null_proto, throw_coded_error, with_uint8_array_bytes_ex,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::reactor::{CancelHandle, JsOutcome, WorkerPool};
 
 /// Creates the frozen public registry object for `vael:ssh`.
 pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let object = Object::new(ctx.clone())?;
+    object.set(
+        "connect",
+        Function::new(ctx.clone(), connect_async)?
+            .with_name("connect")?
+            .with_length(1)?,
+    )?;
     object.set(
         "connectSync",
         Function::new(ctx.clone(), connect_sync)?
@@ -195,6 +207,283 @@ impl Drop for SshSlotGuard<'_, '_> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_SSH_WORKERS: usize = 16;
+
+struct SlotReservation {
+    open_connections: Option<Arc<AtomicUsize>>,
+}
+
+impl SlotReservation {
+    fn reserve(open_connections: &Arc<AtomicUsize>) -> std::result::Result<Self, SshError> {
+        open_connections
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < MAX_OPEN_CONNECTIONS).then_some(current + 1)
+            })
+            .map_err(|_| SshError::limit("too many open SSH connections"))?;
+        Ok(Self {
+            open_connections: Some(Arc::clone(open_connections)),
+        })
+    }
+
+    fn disarm(mut self) -> Arc<AtomicUsize> {
+        self.open_connections
+            .take()
+            .expect("SlotReservation disarmed more than once")
+    }
+}
+
+impl Drop for SlotReservation {
+    fn drop(&mut self) {
+        if let Some(open_connections) = self.open_connections.take() {
+            open_connections.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+struct SshConnInner {
+    conn: Mutex<Option<Connection>>,
+    shutdown: ShutdownHandle,
+    closed: AtomicBool,
+    in_flight: AtomicBool,
+    open_slot_held: AtomicBool,
+    open_connections: Arc<AtomicUsize>,
+}
+
+impl SshConnInner {
+    fn new(conn: Connection, open_connections: Arc<AtomicUsize>) -> Self {
+        let shutdown = conn.shutdown_handle();
+        Self {
+            conn: Mutex::new(Some(conn)),
+            shutdown,
+            closed: AtomicBool::new(false),
+            in_flight: AtomicBool::new(false),
+            open_slot_held: AtomicBool::new(true),
+            open_connections,
+        }
+    }
+
+    fn close_abortive(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.shutdown.shutdown();
+        if self.open_slot_held.swap(false, Ordering::AcqRel) {
+            self.open_connections.fetch_sub(1, Ordering::AcqRel);
+        }
+        if let Ok(mut guard) = self.conn.try_lock() {
+            drop(guard.take());
+        }
+    }
+}
+
+struct InFlightGuard {
+    inner: Arc<SshConnInner>,
+}
+
+impl InFlightGuard {
+    fn acquire(inner: &Arc<SshConnInner>) -> std::result::Result<Self, (SshError, bool)> {
+        if inner
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return if inner.closed.load(Ordering::Acquire) {
+                Err((SshError::Closed, true))
+            } else {
+                Err((SshError::busy(), false))
+            };
+        }
+        let guard = Self {
+            inner: Arc::clone(inner),
+        };
+        if inner.closed.load(Ordering::Acquire) {
+            drop(guard);
+            return Err((SshError::Closed, true));
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.inner.in_flight.store(false, Ordering::Release);
+    }
+}
+
+struct PanicCloseGuard<'a> {
+    inner: &'a Arc<SshConnInner>,
+}
+
+impl Drop for PanicCloseGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let mut guard = self
+                .inner
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = None;
+            drop(guard);
+            self.inner.close_abortive();
+        }
+    }
+}
+
+fn run_on_connection<R>(
+    inner: &Arc<SshConnInner>,
+    _in_flight: InFlightGuard,
+    op: impl FnOnce(&mut Connection) -> std::result::Result<R, SshError>,
+) -> std::result::Result<R, (SshError, bool)> {
+    let _panic_guard = PanicCloseGuard { inner };
+    let Ok(mut guard) = inner.conn.lock() else {
+        inner.close_abortive();
+        return Err((SshError::Closed, true));
+    };
+    let Some(conn) = guard.as_mut() else {
+        drop(guard);
+        inner.close_abortive();
+        return Err((SshError::Closed, true));
+    };
+    let op_res = op(conn);
+    let conn_closed = conn.is_closed();
+    let abort_closed = inner.closed.load(Ordering::Acquire);
+    if conn_closed || abort_closed {
+        *guard = None;
+    }
+    drop(guard);
+    let post_abort_closed = inner.closed.load(Ordering::Acquire);
+    if post_abort_closed
+        && !conn_closed
+        && !abort_closed
+        && let Ok(mut g) = inner.conn.lock()
+    {
+        *g = None;
+    }
+    if conn_closed || abort_closed || post_abort_closed {
+        inner.close_abortive();
+    }
+    match op_res {
+        Ok(val) => Ok(val),
+        Err(err) => {
+            if abort_closed || post_abort_closed {
+                Err((SshError::Closed, true))
+            } else {
+                Err((err, conn_closed))
+            }
+        }
+    }
+}
+
+/// Per-runtime SSH connection table and bounded blocking worker pool.
+pub(super) struct LiteSshState {
+    open_connections: Arc<AtomicUsize>,
+    cancelled: Arc<AtomicBool>,
+    next_id: u32,
+    connections: BTreeMap<u32, Arc<SshConnInner>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pool: Option<WorkerPool>,
+}
+
+impl LiteSshState {
+    /// Creates an empty SSH state with zero open connections and no spawned workers.
+    pub(super) fn new() -> Self {
+        Self {
+            open_connections: Arc::new(AtomicUsize::new(0)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            next_id: 1,
+            connections: BTreeMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pool: None,
+        }
+    }
+
+    fn reserve_slot(&self) -> std::result::Result<SlotReservation, SshError> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(SshError::Closed);
+        }
+        SlotReservation::reserve(&self.open_connections)
+    }
+
+    fn insert_connection(&mut self, conn: Connection, reservation: SlotReservation) -> u32 {
+        let open_connections = reservation.disarm();
+        let inner = Arc::new(SshConnInner::new(conn, open_connections));
+        loop {
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            if let std::collections::btree_map::Entry::Vacant(entry) = self.connections.entry(id) {
+                entry.insert(inner);
+                return id;
+            }
+        }
+    }
+
+    fn acquire_op(
+        &mut self,
+        id: u32,
+    ) -> std::result::Result<(Arc<SshConnInner>, InFlightGuard), (SshError, bool)> {
+        let Some(inner) = self.connections.get(&id).cloned() else {
+            return Err((SshError::Closed, true));
+        };
+        if inner.closed.load(Ordering::Acquire) {
+            self.connections.remove(&id);
+            return Err((SshError::Closed, true));
+        }
+        match InFlightGuard::acquire(&inner) {
+            Ok(guard) => Ok((inner, guard)),
+            Err((err, closed)) => {
+                if closed {
+                    self.connections.remove(&id);
+                }
+                Err((err, closed))
+            }
+        }
+    }
+
+    fn is_open(&self, id: u32) -> bool {
+        self.connections
+            .get(&id)
+            .is_some_and(|inner| !inner.closed.load(Ordering::Acquire))
+    }
+
+    pub(super) fn close(&mut self, id: u32) -> bool {
+        let Some(inner) = self.connections.remove(&id) else {
+            return false;
+        };
+        inner.close_abortive();
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_worker(&mut self, job: Box<dyn FnOnce() + Send>) -> std::result::Result<(), SshError> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(SshError::Closed);
+        }
+        if self.pool.is_none() {
+            let pool =
+                WorkerPool::spawn_named("vael-lite-ssh", MAX_SSH_WORKERS, MAX_OPEN_CONNECTIONS)
+                    .map_err(|_| SshError::internal())?;
+            self.pool = Some(pool);
+        }
+        let Some(pool) = self.pool.as_ref() else {
+            return Err(SshError::internal());
+        };
+        pool.submit(job).map_err(|_| SshError::internal())
+    }
+}
+
+impl Drop for LiteSshState {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        for inner in self.connections.values() {
+            inner.close_abortive();
+        }
+        self.connections.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(mut pool) = self.pool.take() {
+            pool.shutdown();
+        }
+    }
+}
+
 fn symbol_dispose<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
     let symbol_obj: Object<'js> = ctx.globals().get("Symbol")?;
     let dispose: Value<'js> = symbol_obj.get("dispose")?;
@@ -205,7 +494,17 @@ fn symbol_dispose<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
     for_fn.call(("Symbol.dispose",))
 }
 
-/// Creates the frozen `SshConnection` prototype carrying `[Symbol.dispose]`.
+fn symbol_async_dispose<'js>(ctx: &Ctx<'js>) -> Result<Option<Value<'js>>> {
+    let symbol_obj: Object<'js> = ctx.globals().get("Symbol")?;
+    let dispose: Value<'js> = symbol_obj.get("asyncDispose")?;
+    if dispose.is_symbol() {
+        return Ok(Some(dispose));
+    }
+    Ok(None)
+}
+
+/// Creates the frozen `SshConnection` prototype carrying `[Symbol.dispose]`
+/// and `[Symbol.asyncDispose]`.
 pub(super) fn connection_proto<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let proto = Object::new(ctx.clone())?;
     let dispose_sym = symbol_dispose(ctx)?;
@@ -224,8 +523,40 @@ pub(super) fn connection_proto<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     .with_length(0)?;
     let atom = rquickjs::Atom::from_value(ctx.clone(), &dispose_sym)?;
     proto.prop(atom, Property::from(dispose_fn))?;
+
+    if let Some(async_dispose_sym) = symbol_async_dispose(ctx)? {
+        let async_dispose_fn = Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, this: This<Value<'js>>| -> Result<Value<'js>> {
+                catch_to_rejected_promise(&ctx, |ctx| {
+                    let cls = this
+                        .0
+                        .as_object()
+                        .and_then(Class::<SshConnectionBrand>::from_object)
+                        .ok_or_else(|| Exception::throw_type(ctx, "SshConnection expected"))?;
+                    let id = cls.borrow().id;
+                    close_and_unregister_ssh(ctx, id)?;
+                    resolved_promise(ctx, Value::new_undefined(ctx.clone()))
+                })
+            },
+        )?
+        .with_length(0)?;
+        let atom = rquickjs::Atom::from_value(ctx.clone(), &async_dispose_sym)?;
+        proto.prop(atom, Property::from(async_dispose_fn))?;
+    }
+
     freeze_native(ctx, &proto)?;
     Ok(proto)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn make_ssh_error<'js>(ctx: &Ctx<'js>, error: SshError) -> Result<Value<'js>> {
+    make_coded_error(
+        ctx,
+        Some("SshError"),
+        error.code().as_str(),
+        &error.to_string(),
+    )
 }
 
 fn throw_ssh_error(ctx: &Ctx<'_>, error: SshError) -> rquickjs::Error {
@@ -705,6 +1036,93 @@ fn parse_connect_options<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Conn
         .with_sftp_timeout(sftp_timeout))
 }
 
+fn connect_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        if args.0.len() != 1 {
+            return Err(Exception::throw_type(
+                ctx,
+                "connect takes exactly one argument",
+            ));
+        }
+        let options = parse_connect_options(ctx, &args.0[0])?;
+        let state = ctx
+            .userdata::<super::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let reservation = state
+            .ssh_state
+            .borrow()
+            .reserve_slot()
+            .map_err(|e| throw_ssh_error(ctx, e))?;
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (options, reservation);
+            return Err(throw_ssh_error(ctx, SshError::internal()));
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let op_cancelled = Arc::new(AtomicBool::new(false));
+            let state_cancelled = Arc::clone(&state.ssh_state.borrow().cancelled);
+            let worker_cancelled = Arc::clone(&op_cancelled);
+            let mut reactor = state.reactor.borrow_mut();
+            let completions = reactor.completions_handle();
+            let (op_id, promise) = reactor.create_promise(
+                ctx,
+                false,
+                Some(CancelHandle::Flag(Arc::clone(&op_cancelled))),
+            )?;
+            drop(reactor);
+
+            let dispatch_res = state.ssh_state.borrow_mut().spawn_worker(Box::new(move || {
+                let res = vaeljs_std::ssh::connect_with_cancel(options, &worker_cancelled);
+                completions.push_resolve(
+                    op_id,
+                    Box::new(move |ctx| match res {
+                        Ok(conn) => {
+                            if worker_cancelled.load(Ordering::Acquire)
+                                || state_cancelled.load(Ordering::Acquire)
+                            {
+                                drop(conn);
+                                drop(reservation);
+                                return Ok(JsOutcome::Reject(make_ssh_error(
+                                    ctx,
+                                    SshError::Closed,
+                                )?));
+                            }
+                            let id = {
+                                let state = ctx
+                                    .userdata::<super::vael::VaelState>()
+                                    .ok_or(rquickjs::Error::Unknown)?;
+                                state
+                                    .ssh_state
+                                    .borrow_mut()
+                                    .insert_connection(conn, reservation)
+                            };
+                            match build_connection_object(ctx, id) {
+                                Ok(obj) => Ok(JsOutcome::Resolve(obj.into_value())),
+                                Err(rquickjs::Error::Exception) if ctx.has_exception() => {
+                                    Ok(JsOutcome::Reject(ctx.catch()))
+                                }
+                                Err(err) => Err(err),
+                            }
+                        }
+                        Err(err) => {
+                            drop(reservation);
+                            Ok(JsOutcome::Reject(make_ssh_error(ctx, err)?))
+                        }
+                    }),
+                );
+            }));
+            if let Err(err) = dispatch_res {
+                let _ = state.reactor.borrow_mut().cancel_op(op_id);
+                return Err(throw_ssh_error(ctx, err));
+            }
+            Ok(promise.into_value())
+        }
+    })
+}
+
 fn connect_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
     if args.0.len() != 1 {
         return Err(Exception::throw_type(
@@ -713,15 +1131,19 @@ fn connect_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js
         ));
     }
     let options = parse_connect_options(&ctx, &args.0[0])?;
-    let id = {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let mut ssh_state = state.ssh_state.borrow_mut();
-        ssh_state
-            .connect(options)
-            .map_err(|e| throw_ssh_error(&ctx, e))?
-    };
+    let state = ctx
+        .userdata::<super::vael::VaelState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let reservation = state
+        .ssh_state
+        .borrow()
+        .reserve_slot()
+        .map_err(|e| throw_ssh_error(&ctx, e))?;
+    let conn = vaeljs_std::ssh::connect(options).map_err(|e| throw_ssh_error(&ctx, e))?;
+    let id = state
+        .ssh_state
+        .borrow_mut()
+        .insert_connection(conn, reservation);
     build_connection_object(&ctx, id)
 }
 
@@ -756,23 +1178,44 @@ fn build_sftp_object<'js>(ctx: &Ctx<'js>, id: u32, conn: &Object<'js>) -> Result
     let sftp_cls = Class::instance(ctx.clone(), SftpBrand(conn.clone()))?;
     let sftp = (*sftp_cls).clone();
     set_null_proto(ctx, &sftp)?;
+    define_sftp_method(ctx, &sftp, "stat", 1, move |ctx: Ctx<'js>, args| {
+        sftp_stat_async(&ctx, id, args)
+    })?;
     define_sftp_method(ctx, &sftp, "statSync", 1, move |ctx: Ctx<'js>, args| {
         sftp_stat(&ctx, id, args)
+    })?;
+    define_sftp_method(ctx, &sftp, "readDir", 1, move |ctx: Ctx<'js>, args| {
+        sftp_read_dir_async(&ctx, id, args)
     })?;
     define_sftp_method(ctx, &sftp, "readDirSync", 1, move |ctx: Ctx<'js>, args| {
         sftp_read_dir(&ctx, id, args)
     })?;
+    define_sftp_method(ctx, &sftp, "mkdir", 1, move |ctx: Ctx<'js>, args| {
+        sftp_mkdir_async(&ctx, id, args)
+    })?;
     define_sftp_method(ctx, &sftp, "mkdirSync", 1, move |ctx: Ctx<'js>, args| {
         sftp_mkdir(&ctx, id, args)
+    })?;
+    define_sftp_method(ctx, &sftp, "remove", 1, move |ctx: Ctx<'js>, args| {
+        sftp_remove_async(&ctx, id, args)
     })?;
     define_sftp_method(ctx, &sftp, "removeSync", 1, move |ctx: Ctx<'js>, args| {
         sftp_remove(&ctx, id, args)
     })?;
+    define_sftp_method(ctx, &sftp, "rmdir", 1, move |ctx: Ctx<'js>, args| {
+        sftp_rmdir_async(&ctx, id, args)
+    })?;
     define_sftp_method(ctx, &sftp, "rmdirSync", 1, move |ctx: Ctx<'js>, args| {
         sftp_rmdir(&ctx, id, args)
     })?;
+    define_sftp_method(ctx, &sftp, "upload", 2, move |ctx: Ctx<'js>, args| {
+        sftp_upload_async(&ctx, id, args)
+    })?;
     define_sftp_method(ctx, &sftp, "uploadSync", 2, move |ctx: Ctx<'js>, args| {
         sftp_upload(&ctx, id, args)
+    })?;
+    define_sftp_method(ctx, &sftp, "download", 2, move |ctx: Ctx<'js>, args| {
+        sftp_download_async(&ctx, id, args)
     })?;
     define_sftp_method(ctx, &sftp, "downloadSync", 2, move |ctx: Ctx<'js>, args| {
         sftp_download(&ctx, id, args)
@@ -795,11 +1238,23 @@ fn build_connection_object<'js>(ctx: &Ctx<'js>, id: u32) -> Result<Object<'js>> 
             .restore(ctx)?
     };
     let conn = Class::instance_proto(SshConnectionBrand { id }, proto)?;
+    let exec_async_fn =
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            exec_connection_async(&ctx, id, args)
+        })?
+        .with_name("exec")?
+        .with_length(1)?;
     let exec_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
         exec_connection(&ctx, id, args)
     })?
     .with_name("execSync")?
     .with_length(1)?;
+    let close_async_fn =
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            close_connection_async(&ctx, id, args)
+        })?
+        .with_name("close")?
+        .with_length(0)?;
     let close_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
         close_connection(&ctx, id, args)
     })?
@@ -807,8 +1262,16 @@ fn build_connection_object<'js>(ctx: &Ctx<'js>, id: u32) -> Result<Object<'js>> 
     .with_length(0)?;
     let sftp_obj = build_sftp_object(ctx, id, &conn)?;
     conn.prop(
+        "exec",
+        Property::from(exec_async_fn).writable().configurable(),
+    )?;
+    conn.prop(
         "execSync",
         Property::from(exec_fn).writable().configurable(),
+    )?;
+    conn.prop(
+        "close",
+        Property::from(close_async_fn).writable().configurable(),
     )?;
     conn.prop(
         "closeSync",
@@ -825,24 +1288,112 @@ fn build_connection_object<'js>(ctx: &Ctx<'js>, id: u32) -> Result<Object<'js>> 
     Ok((*conn).clone())
 }
 
-fn with_ssh_state<R>(
-    ctx: &Ctx<'_>,
-    id: u32,
-    op: impl FnOnce(&mut vaeljs_std::ssh::SshState) -> std::result::Result<R, SshError>,
-) -> Result<R> {
-    let (res, closed) = {
+fn acquire_op_from_ctx(ctx: &Ctx<'_>, id: u32) -> Result<(Arc<SshConnInner>, InFlightGuard)> {
+    let res = {
         let state = ctx
             .userdata::<super::vael::VaelState>()
             .ok_or(rquickjs::Error::Unknown)?;
         let mut ssh_state = state.ssh_state.borrow_mut();
-        let res = op(&mut ssh_state);
-        let closed = !ssh_state.is_open(id);
-        (res, closed)
+        ssh_state.acquire_op(id)
     };
-    if closed {
-        unregister_gc(ctx, id);
+    match res {
+        Ok(pair) => Ok(pair),
+        Err((err, closed)) => {
+            if closed {
+                unregister_gc(ctx, id);
+            }
+            Err(throw_ssh_error(ctx, err))
+        }
     }
-    res.map_err(|e| throw_ssh_error(ctx, e))
+}
+
+fn run_sync_conn_op<R>(
+    ctx: &Ctx<'_>,
+    id: u32,
+    op: impl FnOnce(&mut Connection) -> std::result::Result<R, SshError>,
+) -> Result<R> {
+    let (inner, guard) = acquire_op_from_ctx(ctx, id)?;
+    let res = run_on_connection(&inner, guard, op);
+    match res {
+        Ok(val) => {
+            if inner.closed.load(Ordering::Acquire) {
+                let _ = close_and_unregister_ssh(ctx, id);
+            }
+            Ok(val)
+        }
+        Err((err, closed)) => {
+            if closed {
+                let _ = close_and_unregister_ssh(ctx, id);
+            }
+            Err(throw_ssh_error(ctx, err))
+        }
+    }
+}
+
+fn run_async_conn_op<'js, R, F, M>(
+    ctx: &Ctx<'js>,
+    id: u32,
+    work: F,
+    map_ok: M,
+) -> Result<Value<'js>>
+where
+    R: Send + 'static,
+    F: FnOnce(&mut Connection) -> std::result::Result<R, SshError> + Send + 'static,
+    M: for<'a> FnOnce(&Ctx<'a>, R) -> Result<Value<'a>> + Send + 'static,
+{
+    let (inner, guard) = acquire_op_from_ctx(ctx, id)?;
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (work, map_ok, guard, inner);
+        return Err(throw_ssh_error(ctx, SshError::internal()));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let state = ctx
+            .userdata::<super::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let cancel_inner = Arc::clone(&inner);
+        let cancel = CancelHandle::Custom(Box::new(move || cancel_inner.close_abortive()));
+        let mut reactor = state.reactor.borrow_mut();
+        let completions = reactor.completions_handle();
+        let (op_id, promise) = reactor.create_promise(ctx, false, Some(cancel))?;
+        drop(reactor);
+
+        let worker_inner = Arc::clone(&inner);
+        let dispatch_res = state.ssh_state.borrow_mut().spawn_worker(Box::new(move || {
+            let result = run_on_connection(&worker_inner, guard, work);
+            completions.push_resolve(
+                op_id,
+                Box::new(move |ctx| match result {
+                    Ok(val) => {
+                        if worker_inner.closed.load(Ordering::Acquire) {
+                            let _ = close_and_unregister_ssh(ctx, id);
+                        }
+                        match map_ok(ctx, val) {
+                            Ok(js_val) => Ok(JsOutcome::Resolve(js_val)),
+                            Err(rquickjs::Error::Exception) if ctx.has_exception() => {
+                                Ok(JsOutcome::Reject(ctx.catch()))
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
+                    Err((err, closed)) => {
+                        if closed {
+                            let _ = close_and_unregister_ssh(ctx, id);
+                        }
+                        Ok(JsOutcome::Reject(make_ssh_error(ctx, err)?))
+                    }
+                }),
+            );
+        }));
+        if let Err(err) = dispatch_res {
+            let _ = state.reactor.borrow_mut().cancel_op(op_id);
+            return Err(throw_ssh_error(ctx, err));
+        }
+        Ok(promise.into_value())
+    }
 }
 
 fn ensure_connection_open(ctx: &Ctx<'_>, id: u32) -> Result<()> {
@@ -850,6 +1401,8 @@ fn ensure_connection_open(ctx: &Ctx<'_>, id: u32) -> Result<()> {
         .userdata::<super::vael::VaelState>()
         .ok_or(rquickjs::Error::Unknown)?;
     if !state.ssh_state.borrow().is_open(id) {
+        drop(state);
+        unregister_gc(ctx, id);
         return Err(throw_ssh_error(ctx, SshError::Closed));
     }
     Ok(())
@@ -916,46 +1469,44 @@ fn sftp_transfer_result_to_js<'js>(
     Ok(obj)
 }
 
-fn sftp_stat<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+fn parse_single_remote_path<'js>(
+    ctx: &Ctx<'js>,
+    id: u32,
+    args: &Rest<Value<'js>>,
+    arity_msg: &str,
+) -> Result<String> {
     if args.0.len() != 1 {
-        return Err(Exception::throw_type(
-            ctx,
-            "sftp.statSync takes exactly one argument",
-        ));
+        return Err(Exception::throw_type(ctx, arity_msg));
     }
     require_string_arg(ctx, &args.0[0], "remotePath must be a string")?;
     ensure_connection_open(ctx, id)?;
-    let remote_path = copy_remote_path(ctx, &args.0[0])?;
-    let stat = with_ssh_state(ctx, id, |s| s.sftp_stat(id, &remote_path))?;
-    sftp_stat_to_js(ctx, stat)
+    copy_remote_path(ctx, &args.0[0])
 }
 
-fn sftp_read_dir<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<Array<'js>> {
+fn parse_read_dir_args<'js>(
+    ctx: &Ctx<'js>,
+    id: u32,
+    args: &Rest<Value<'js>>,
+    arity_msg: &str,
+    opts_msg: &str,
+) -> Result<(String, Option<usize>)> {
     if args.0.is_empty() || args.0.len() > 2 {
-        return Err(Exception::throw_type(
-            ctx,
-            "sftp.readDirSync takes one or two arguments",
-        ));
+        return Err(Exception::throw_type(ctx, arity_msg));
     }
     require_string_arg(ctx, &args.0[0], "remotePath must be a string")?;
     let mut max_entries_val: Option<Value<'js>> = None;
-    parse_options(
-        ctx,
-        args.0.get(1),
-        "sftp.readDirSync options must be a plain object",
-        |ctx, key, val| {
-            match key {
-                "maxEntries" => max_entries_val = Some(val.clone()),
-                _ => {
-                    return Err(Exception::throw_type(
-                        ctx,
-                        &format!("unknown SFTP readDir option `{key}`"),
-                    ));
-                }
+    parse_options(ctx, args.0.get(1), opts_msg, |ctx, key, val| {
+        match key {
+            "maxEntries" => max_entries_val = Some(val.clone()),
+            _ => {
+                return Err(Exception::throw_type(
+                    ctx,
+                    &format!("unknown SFTP readDir option `{key}`"),
+                ));
             }
-            Ok(())
-        },
-    )?;
+        }
+        Ok(())
+    })?;
     let max_entries = match max_entries_val {
         Some(ref val) if !val.is_undefined() => Some(optional_int_range(
             ctx,
@@ -969,74 +1520,48 @@ fn sftp_read_dir<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result
     };
     ensure_connection_open(ctx, id)?;
     let remote_path = copy_remote_path(ctx, &args.0[0])?;
-    let entries = with_ssh_state(ctx, id, |s| s.sftp_read_dir(id, &remote_path, max_entries))?;
-    sftp_dir_entries_to_js(ctx, entries)
+    Ok((remote_path, max_entries))
 }
 
-fn sftp_mkdir<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<()> {
+fn parse_mkdir_args<'js>(
+    ctx: &Ctx<'js>,
+    id: u32,
+    args: &Rest<Value<'js>>,
+    arity_msg: &str,
+    opts_msg: &str,
+) -> Result<(String, Option<u32>)> {
     if args.0.is_empty() || args.0.len() > 2 {
-        return Err(Exception::throw_type(
-            ctx,
-            "sftp.mkdirSync takes one or two arguments",
-        ));
+        return Err(Exception::throw_type(ctx, arity_msg));
     }
     require_string_arg(ctx, &args.0[0], "remotePath must be a string")?;
     let mut mode_val: Option<Value<'js>> = None;
-    parse_options(
-        ctx,
-        args.0.get(1),
-        "sftp.mkdirSync options must be a plain object",
-        |ctx, key, val| {
-            match key {
-                "mode" => mode_val = Some(val.clone()),
-                _ => {
-                    return Err(Exception::throw_type(
-                        ctx,
-                        &format!("unknown SFTP mkdir option `{key}`"),
-                    ));
-                }
+    parse_options(ctx, args.0.get(1), opts_msg, |ctx, key, val| {
+        match key {
+            "mode" => mode_val = Some(val.clone()),
+            _ => {
+                return Err(Exception::throw_type(
+                    ctx,
+                    &format!("unknown SFTP mkdir option `{key}`"),
+                ));
             }
-            Ok(())
-        },
-    )?;
+        }
+        Ok(())
+    })?;
     let mode = optional_mode(ctx, mode_val.as_ref())?;
     ensure_connection_open(ctx, id)?;
     let remote_path = copy_remote_path(ctx, &args.0[0])?;
-    with_ssh_state(ctx, id, |s| s.sftp_mkdir(id, &remote_path, mode))
+    Ok((remote_path, mode))
 }
 
-fn sftp_remove<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<()> {
-    if args.0.len() != 1 {
-        return Err(Exception::throw_type(
-            ctx,
-            "sftp.removeSync takes exactly one argument",
-        ));
-    }
-    require_string_arg(ctx, &args.0[0], "remotePath must be a string")?;
-    ensure_connection_open(ctx, id)?;
-    let remote_path = copy_remote_path(ctx, &args.0[0])?;
-    with_ssh_state(ctx, id, |s| s.sftp_remove(id, &remote_path))
-}
-
-fn sftp_rmdir<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<()> {
-    if args.0.len() != 1 {
-        return Err(Exception::throw_type(
-            ctx,
-            "sftp.rmdirSync takes exactly one argument",
-        ));
-    }
-    require_string_arg(ctx, &args.0[0], "remotePath must be a string")?;
-    ensure_connection_open(ctx, id)?;
-    let remote_path = copy_remote_path(ctx, &args.0[0])?;
-    with_ssh_state(ctx, id, |s| s.sftp_rmdir(id, &remote_path))
-}
-
-fn sftp_upload<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+fn parse_upload_args<'js>(
+    ctx: &Ctx<'js>,
+    id: u32,
+    args: &Rest<Value<'js>>,
+    arity_msg: &str,
+    opts_msg: &str,
+) -> Result<(String, String, SftpTransferOptions)> {
     if args.0.len() < 2 || args.0.len() > 3 {
-        return Err(Exception::throw_type(
-            ctx,
-            "sftp.uploadSync takes two or three arguments",
-        ));
+        return Err(Exception::throw_type(ctx, arity_msg));
     }
     require_string_arg(ctx, &args.0[0], "localPath must be a string")?;
     require_string_arg(ctx, &args.0[1], "remotePath must be a string")?;
@@ -1044,26 +1569,21 @@ fn sftp_upload<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<O
     let mut overwrite_val: Option<Value<'js>> = None;
     let mut mode_val: Option<Value<'js>> = None;
     let mut follow_symlinks_val: Option<Value<'js>> = None;
-    parse_options(
-        ctx,
-        args.0.get(2),
-        "sftp.uploadSync options must be a plain object",
-        |ctx, key, val| {
-            match key {
-                "maxBytes" => max_bytes_val = Some(val.clone()),
-                "overwrite" => overwrite_val = Some(val.clone()),
-                "mode" => mode_val = Some(val.clone()),
-                "followSymlinks" => follow_symlinks_val = Some(val.clone()),
-                _ => {
-                    return Err(Exception::throw_type(
-                        ctx,
-                        &format!("unknown SFTP upload option `{key}`"),
-                    ));
-                }
+    parse_options(ctx, args.0.get(2), opts_msg, |ctx, key, val| {
+        match key {
+            "maxBytes" => max_bytes_val = Some(val.clone()),
+            "overwrite" => overwrite_val = Some(val.clone()),
+            "mode" => mode_val = Some(val.clone()),
+            "followSymlinks" => follow_symlinks_val = Some(val.clone()),
+            _ => {
+                return Err(Exception::throw_type(
+                    ctx,
+                    &format!("unknown SFTP upload option `{key}`"),
+                ));
             }
-            Ok(())
-        },
-    )?;
+        }
+        Ok(())
+    })?;
     let transfer_opts = SftpTransferOptions {
         max_bytes: optional_int_range(
             ctx,
@@ -1090,41 +1610,36 @@ fn sftp_upload<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<O
     ensure_connection_open(ctx, id)?;
     let local_path = copy_local_path(ctx, &args.0[0])?;
     let remote_path = copy_remote_path(ctx, &args.0[1])?;
-    let result = with_ssh_state(ctx, id, |s| {
-        s.sftp_upload(id, Path::new(&local_path), &remote_path, &transfer_opts)
-    })?;
-    sftp_transfer_result_to_js(ctx, result)
+    Ok((local_path, remote_path, transfer_opts))
 }
 
-fn sftp_download<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+fn parse_download_args<'js>(
+    ctx: &Ctx<'js>,
+    id: u32,
+    args: &Rest<Value<'js>>,
+    arity_msg: &str,
+    opts_msg: &str,
+) -> Result<(String, String, SftpTransferOptions)> {
     if args.0.len() < 2 || args.0.len() > 3 {
-        return Err(Exception::throw_type(
-            ctx,
-            "sftp.downloadSync takes two or three arguments",
-        ));
+        return Err(Exception::throw_type(ctx, arity_msg));
     }
     require_string_arg(ctx, &args.0[0], "remotePath must be a string")?;
     require_string_arg(ctx, &args.0[1], "localPath must be a string")?;
     let mut max_bytes_val: Option<Value<'js>> = None;
     let mut overwrite_val: Option<Value<'js>> = None;
-    parse_options(
-        ctx,
-        args.0.get(2),
-        "sftp.downloadSync options must be a plain object",
-        |ctx, key, val| {
-            match key {
-                "maxBytes" => max_bytes_val = Some(val.clone()),
-                "overwrite" => overwrite_val = Some(val.clone()),
-                _ => {
-                    return Err(Exception::throw_type(
-                        ctx,
-                        &format!("unknown SFTP download option `{key}`"),
-                    ));
-                }
+    parse_options(ctx, args.0.get(2), opts_msg, |ctx, key, val| {
+        match key {
+            "maxBytes" => max_bytes_val = Some(val.clone()),
+            "overwrite" => overwrite_val = Some(val.clone()),
+            _ => {
+                return Err(Exception::throw_type(
+                    ctx,
+                    &format!("unknown SFTP download option `{key}`"),
+                ));
             }
-            Ok(())
-        },
-    )?;
+        }
+        Ok(())
+    })?;
     let transfer_opts = SftpTransferOptions {
         max_bytes: optional_int_range(
             ctx,
@@ -1145,8 +1660,188 @@ fn sftp_download<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result
     ensure_connection_open(ctx, id)?;
     let remote_path = copy_remote_path(ctx, &args.0[0])?;
     let local_path = copy_local_path(ctx, &args.0[1])?;
-    let result = with_ssh_state(ctx, id, |s| {
-        s.sftp_download(id, &remote_path, Path::new(&local_path), &transfer_opts)
+    Ok((remote_path, local_path, transfer_opts))
+}
+
+fn sftp_stat_async<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(ctx, |ctx| {
+        let remote_path =
+            parse_single_remote_path(ctx, id, &args, "sftp.stat takes exactly one argument")?;
+        run_async_conn_op(
+            ctx,
+            id,
+            move |conn| conn.sftp_stat(&remote_path),
+            |ctx, stat| Ok(sftp_stat_to_js(ctx, stat)?.into_value()),
+        )
+    })
+}
+
+fn sftp_stat<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let remote_path =
+        parse_single_remote_path(ctx, id, &args, "sftp.statSync takes exactly one argument")?;
+    let stat = run_sync_conn_op(ctx, id, |conn| conn.sftp_stat(&remote_path))?;
+    sftp_stat_to_js(ctx, stat)
+}
+
+fn sftp_read_dir_async<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(ctx, |ctx| {
+        let (remote_path, max_entries) = parse_read_dir_args(
+            ctx,
+            id,
+            &args,
+            "sftp.readDir takes one or two arguments",
+            "sftp.readDir options must be a plain object",
+        )?;
+        run_async_conn_op(
+            ctx,
+            id,
+            move |conn| conn.sftp_read_dir(&remote_path, max_entries),
+            |ctx, entries| Ok(sftp_dir_entries_to_js(ctx, entries)?.into_value()),
+        )
+    })
+}
+
+fn sftp_read_dir<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<Array<'js>> {
+    let (remote_path, max_entries) = parse_read_dir_args(
+        ctx,
+        id,
+        &args,
+        "sftp.readDirSync takes one or two arguments",
+        "sftp.readDirSync options must be a plain object",
+    )?;
+    let entries = run_sync_conn_op(ctx, id, |conn| {
+        conn.sftp_read_dir(&remote_path, max_entries)
+    })?;
+    sftp_dir_entries_to_js(ctx, entries)
+}
+
+fn sftp_mkdir_async<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(ctx, |ctx| {
+        let (remote_path, mode) = parse_mkdir_args(
+            ctx,
+            id,
+            &args,
+            "sftp.mkdir takes one or two arguments",
+            "sftp.mkdir options must be a plain object",
+        )?;
+        run_async_conn_op(
+            ctx,
+            id,
+            move |conn| conn.sftp_mkdir(&remote_path, mode),
+            |ctx, ()| Ok(Value::new_undefined(ctx.clone())),
+        )
+    })
+}
+
+fn sftp_mkdir<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<()> {
+    let (remote_path, mode) = parse_mkdir_args(
+        ctx,
+        id,
+        &args,
+        "sftp.mkdirSync takes one or two arguments",
+        "sftp.mkdirSync options must be a plain object",
+    )?;
+    run_sync_conn_op(ctx, id, |conn| conn.sftp_mkdir(&remote_path, mode))
+}
+
+fn sftp_remove_async<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(ctx, |ctx| {
+        let remote_path =
+            parse_single_remote_path(ctx, id, &args, "sftp.remove takes exactly one argument")?;
+        run_async_conn_op(
+            ctx,
+            id,
+            move |conn| conn.sftp_remove(&remote_path),
+            |ctx, ()| Ok(Value::new_undefined(ctx.clone())),
+        )
+    })
+}
+
+fn sftp_remove<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<()> {
+    let remote_path =
+        parse_single_remote_path(ctx, id, &args, "sftp.removeSync takes exactly one argument")?;
+    run_sync_conn_op(ctx, id, |conn| conn.sftp_remove(&remote_path))
+}
+
+fn sftp_rmdir_async<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(ctx, |ctx| {
+        let remote_path =
+            parse_single_remote_path(ctx, id, &args, "sftp.rmdir takes exactly one argument")?;
+        run_async_conn_op(
+            ctx,
+            id,
+            move |conn| conn.sftp_rmdir(&remote_path),
+            |ctx, ()| Ok(Value::new_undefined(ctx.clone())),
+        )
+    })
+}
+
+fn sftp_rmdir<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<()> {
+    let remote_path =
+        parse_single_remote_path(ctx, id, &args, "sftp.rmdirSync takes exactly one argument")?;
+    run_sync_conn_op(ctx, id, |conn| conn.sftp_rmdir(&remote_path))
+}
+
+fn sftp_upload_async<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(ctx, |ctx| {
+        let (local_path, remote_path, transfer_opts) = parse_upload_args(
+            ctx,
+            id,
+            &args,
+            "sftp.upload takes two or three arguments",
+            "sftp.upload options must be a plain object",
+        )?;
+        run_async_conn_op(
+            ctx,
+            id,
+            move |conn| conn.sftp_upload(Path::new(&local_path), &remote_path, &transfer_opts),
+            |ctx, res| Ok(sftp_transfer_result_to_js(ctx, res)?.into_value()),
+        )
+    })
+}
+
+fn sftp_upload<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let (local_path, remote_path, transfer_opts) = parse_upload_args(
+        ctx,
+        id,
+        &args,
+        "sftp.uploadSync takes two or three arguments",
+        "sftp.uploadSync options must be a plain object",
+    )?;
+    let result = run_sync_conn_op(ctx, id, |conn| {
+        conn.sftp_upload(Path::new(&local_path), &remote_path, &transfer_opts)
+    })?;
+    sftp_transfer_result_to_js(ctx, result)
+}
+
+fn sftp_download_async<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(ctx, |ctx| {
+        let (remote_path, local_path, transfer_opts) = parse_download_args(
+            ctx,
+            id,
+            &args,
+            "sftp.download takes two or three arguments",
+            "sftp.download options must be a plain object",
+        )?;
+        run_async_conn_op(
+            ctx,
+            id,
+            move |conn| conn.sftp_download(&remote_path, Path::new(&local_path), &transfer_opts),
+            |ctx, res| Ok(sftp_transfer_result_to_js(ctx, res)?.into_value()),
+        )
+    })
+}
+
+fn sftp_download<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    let (remote_path, local_path, transfer_opts) = parse_download_args(
+        ctx,
+        id,
+        &args,
+        "sftp.downloadSync takes two or three arguments",
+        "sftp.downloadSync options must be a plain object",
+    )?;
+    let result = run_sync_conn_op(ctx, id, |conn| {
+        conn.sftp_download(&remote_path, Path::new(&local_path), &transfer_opts)
     })?;
     sftp_transfer_result_to_js(ctx, result)
 }
@@ -1169,17 +1864,7 @@ fn read_command<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Vec<u8>> {
     )
 }
 
-fn exec_connection<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<Object<'js>> {
-    if args.0.len() != 1 {
-        return Err(Exception::throw_type(
-            ctx,
-            "execSync takes exactly one argument",
-        ));
-    }
-    ensure_connection_open(ctx, id)?;
-    let command = read_command(ctx, &args.0[0])?;
-    let output = with_ssh_state(ctx, id, |s| s.exec(id, &command))?;
-
+fn exec_output_to_js<'js>(ctx: &Ctx<'js>, id: u32, output: ExecOutput) -> Result<Object<'js>> {
     let stdout = match TypedArray::<u8>::new(ctx.clone(), output.stdout) {
         Ok(array) => array,
         Err(err) => {
@@ -1203,6 +1888,56 @@ fn exec_connection<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Resu
             .configurable(),
     )?;
     Ok(result)
+}
+
+fn exec_connection_async<'js>(
+    ctx: &Ctx<'js>,
+    id: u32,
+    args: Rest<Value<'js>>,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(ctx, |ctx| {
+        if args.0.len() != 1 {
+            return Err(Exception::throw_type(
+                ctx,
+                "exec takes exactly one argument",
+            ));
+        }
+        ensure_connection_open(ctx, id)?;
+        let command = read_command(ctx, &args.0[0])?;
+        run_async_conn_op(
+            ctx,
+            id,
+            move |conn| conn.exec(&command),
+            move |ctx, output| Ok(exec_output_to_js(ctx, id, output)?.into_value()),
+        )
+    })
+}
+
+fn exec_connection<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    if args.0.len() != 1 {
+        return Err(Exception::throw_type(
+            ctx,
+            "execSync takes exactly one argument",
+        ));
+    }
+    ensure_connection_open(ctx, id)?;
+    let command = read_command(ctx, &args.0[0])?;
+    let output = run_sync_conn_op(ctx, id, |conn| conn.exec(&command))?;
+    exec_output_to_js(ctx, id, output)
+}
+
+fn close_connection_async<'js>(
+    ctx: &Ctx<'js>,
+    id: u32,
+    args: Rest<Value<'js>>,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(ctx, |ctx| {
+        if !args.0.is_empty() {
+            return Err(Exception::throw_type(ctx, "close takes no arguments"));
+        }
+        close_and_unregister_ssh(ctx, id)?;
+        resolved_promise(ctx, Value::new_undefined(ctx.clone()))
+    })
 }
 
 fn close_connection<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<()> {
@@ -1230,7 +1965,7 @@ pub(super) struct SshModule;
 
 impl ModuleDef for SshModule {
     fn declare(declarations: &rquickjs::module::Declarations<'_>) -> Result<()> {
-        for name in vaeljs_std::ssh::LITE_EXPORTS {
+        for name in vaeljs_std::ssh::EXPORTS {
             declarations.declare(*name)?;
         }
         Ok(())
@@ -1244,7 +1979,7 @@ impl ModuleDef for SshModule {
             return Err(rquickjs::Error::Unknown);
         };
         let object = ssh.clone().restore(ctx)?;
-        for name in vaeljs_std::ssh::LITE_EXPORTS {
+        for name in vaeljs_std::ssh::EXPORTS {
             let value: Value<'js> = object.get(*name)?;
             exports.export(*name, value)?;
         }

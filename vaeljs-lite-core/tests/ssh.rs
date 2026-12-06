@@ -330,14 +330,14 @@ if (Vael.getBuiltInModule("vael:ssh") !== registry) throw Error("registry lookup
 if (!Object.isFrozen(registry)) throw Error("registry module is not frozen");
 if (registry.connectSync !== connectSync) throw Error("import is not the registry function");
 if (aliased.connectSync !== connectSync) throw Error("vael: import is not the registry function");
-if (registry.connect !== undefined || aliased.connect !== undefined) {
-    throw Error("vjs-lite must omit async connect");
+if (typeof registry.connect !== "function" || aliased.connect !== registry.connect) {
+    throw Error("async connect export mismatch");
 }
 const registryNames = Object.keys(registry).sort().join(",");
 const moduleNames = Object.keys(aliased).sort().join(",");
 if (registryNames !== moduleNames) throw Error("export list drifted: " + registryNames + " / " + moduleNames);
-if (registryNames !== "DEFAULT_CONNECT_TIMEOUT_MS,DEFAULT_EXEC_TIMEOUT_MS,MAX_COMMAND_BYTES,MAX_OUTPUT_BYTES,connectSync") {
-    throw Error("unexpected lite exports: " + registryNames);
+if (registryNames !== "DEFAULT_CONNECT_TIMEOUT_MS,DEFAULT_EXEC_TIMEOUT_MS,MAX_COMMAND_BYTES,MAX_OUTPUT_BYTES,connect,connectSync") {
+    throw Error("unexpected ssh exports: " + registryNames);
 }
 if (registry.MAX_COMMAND_BYTES !== 65536) throw Error("MAX_COMMAND_BYTES");
 if (registry.MAX_OUTPUT_BYTES !== 8388608) throw Error("MAX_OUTPUT_BYTES");
@@ -357,7 +357,7 @@ if (typeof globalThis.env !== "undefined") throw Error("environment capability l
         let known_hosts = js_string("[127.0.0.1]:22 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample");
         run_js(&format!(
             r#"
-import {{ connectSync }} from "vael:ssh";
+import {{ connect, connectSync }} from "vael:ssh";
 
 function expectCode(code, fn) {{
     try {{
@@ -393,7 +393,7 @@ expectCode("VAEL_SSH_HOST_KEY_REQUIRED", () => connectSync({{
         let blob = js_bytes(&host_key_blob(7));
         run_js(&format!(
             r#"
-import {{ connectSync }} from "vael:ssh";
+import {{ connect, connectSync }} from "vael:ssh";
 const base = {{
     host: "127.0.0.1",
     port: 1,
@@ -565,7 +565,7 @@ noSecret(() => connectSync({
         let wrong = js_bytes(&host_key_blob(8));
         run_js(&format!(
             r#"
-import {{ connectSync }} from "vael:ssh";
+import {{ connect, connectSync }} from "vael:ssh";
 let failed = false;
 try {{
     connectSync({{
@@ -598,7 +598,7 @@ if (!failed) throw Error("connect accepted an untrusted host key");
         let known_hosts = format_append_entry(&entry).expect("known-hosts text");
         run_js(&format!(
             r#"
-import {{ connectSync }} from "vael:ssh";
+import {{ connect, connectSync }} from "vael:ssh";
 let failed = false;
 try {{
     connectSync({{
@@ -704,7 +704,7 @@ try {{
         let known_hosts = format_append_entry(&entry).expect("known-hosts text");
         run_js(&format!(
             r#"
-import {{ connectSync }} from "vael:ssh";
+import {{ connect, connectSync }} from "vael:ssh";
 const connection = connectSync({{
     host: "127.0.0.1",
     port: {port},
@@ -738,7 +738,7 @@ connection.closeSync();
 
         run_js(&format!(
             r#"
-import {{ connectSync }} from "vael:ssh";
+import {{ connect, connectSync }} from "vael:ssh";
 
 // Wrong passphrase for encrypted OpenSSH key fails locally before dialing.
 let wrongPass = false;
@@ -810,7 +810,7 @@ connection.closeSync();
 
         run_js(&format!(
             r#"
-import {{ connectSync }} from "vael:ssh";
+import {{ connect, connectSync }} from "vael:ssh";
 
 const hostBytes = {host_bytes};
 const hostRab = new ArrayBuffer(16, {{ maxByteLength: 128 }});
@@ -932,7 +932,7 @@ if (MAX_OUTPUT_BYTES !== 8388608) throw Error("limit constant");
         let blob = js_bytes(&host_key_blob(7));
         run_js(&format!(
             r#"
-import {{ connectSync }} from "vael:ssh";
+import {{ connect, connectSync }} from "vael:ssh";
 
 let setterCalls = 0;
 Object.defineProperty(Error.prototype, "message", {{
@@ -1013,7 +1013,7 @@ connection.closeSync();
         let blob = js_bytes(&host_key_blob(7));
         let js = format!(
             r#"
-import {{ connectSync }} from "vael:ssh";
+import {{ connect, connectSync }} from "vael:ssh";
 const connection = connectSync({{
     host: "127.0.0.1",
     port: {port},
@@ -1070,7 +1070,7 @@ if (res.status !== 0) throw Error("status");
         let blob = js_bytes(&host_key_blob(7));
         run_js(&format!(
             r#"
-import {{ connectSync }} from "vael:ssh";
+import {{ connect, connectSync }} from "vael:ssh";
 
 let closedFailed = false;
 try {{
@@ -1141,7 +1141,7 @@ if (!execTimedOut || !connection.closed) throw Error("silent exec did not time o
         let blob = js_bytes(&host_key_blob(7));
         run_js(&format!(
             r#"
-import {{ connectSync }} from "vael:ssh";
+import {{ connect, connectSync }} from "vael:ssh";
 const conn = connectSync({{
     host: "127.0.0.1",
     port: {port},
@@ -1560,7 +1560,7 @@ expectCode("VAEL_SSH_CLOSED", () => conn.sftp.downloadSync("/a", "/b"), "downloa
 
         run_js(&format!(
             r#"
-import {{ connectSync }} from "vael:ssh";
+import {{ connect, connectSync }} from "vael:ssh";
 
 const conn = connectSync({{
     host: "127.0.0.1",
@@ -1714,6 +1714,47 @@ try {{
     closedFailed = true;
 }}
 if (!closedFailed) throw Error("sftp after close succeeded");
+
+// Async parity on the same live sshd + ssh-agent instance:
+{{
+    await using asyncConn = await connect({{
+        host: "127.0.0.1",
+        port: {port},
+        username: {username},
+        agentSocket: {agent_sock},
+        hostKey: {host_key},
+        connectTimeoutMs: 5000,
+        execTimeoutMs: 5000,
+        sftpTimeoutMs: 15000,
+    }});
+    const aExec = await asyncConn.exec("printf 'lite-async-sshd'");
+    if (aExec.status !== 0 || text(aExec.stdout) !== "lite-async-sshd") {{
+        throw Error("async agent exec failed");
+    }}
+    await asyncConn.sftp.mkdir({remote_dir}, {{ mode: 0o750 }});
+    const aDirStat = await asyncConn.sftp.stat({remote_dir});
+    if (!aDirStat.isDir) throw Error("async sftp stat dir");
+    const aUp = await asyncConn.sftp.upload({local_src}, {remote_file}, {{ overwrite: true, mode: 0o640 }});
+    if (aUp.bytesTransferred !== {payload_len}) throw Error("async sftp upload");
+    const aEntries = await asyncConn.sftp.readDir({remote_dir});
+    if (aEntries.length !== 1 || aEntries[0].name !== "payload.bin") throw Error("async sftp readDir");
+    const aDl = await asyncConn.sftp.download({remote_file}, {local_dst}, {{ overwrite: true }});
+    if (aDl.bytesTransferred !== {payload_len}) throw Error("async sftp download");
+    await asyncConn.sftp.remove({remote_file});
+    await asyncConn.sftp.rmdir({remote_dir});
+    var disposedRef = asyncConn;
+}}
+if (!disposedRef.closed) throw Error("await using did not close async SshConnection");
+const explicitConn = await connect({{
+    host: "127.0.0.1",
+    port: {port},
+    username: {username},
+    agentSocket: {agent_sock},
+    hostKey: {host_key},
+    connectTimeoutMs: 5000,
+}});
+await explicitConn.close();
+if (!explicitConn.closed) throw Error("async conn.close() did not mark connection closed");
 "#,
             port = port,
             username = js_string(&username),
@@ -1740,7 +1781,7 @@ if (!closedFailed) throw Error("sftp after close succeeded");
         let blob = js_bytes(&host_key_blob(7));
         run_js(&format!(
             r#"
-import {{ connectSync }} from "vael:ssh";
+import {{ connect, connectSync }} from "vael:ssh";
 
 let leaked1 = null;
 {{
@@ -1755,15 +1796,15 @@ let leaked1 = null;
     }});
     leaked1 = conn1;
 
-    // Async APIs must be omitted in vjs-lite.
-    if (conn1.exec !== undefined) throw Error("vjs-lite must omit conn.exec");
-    if (conn1.close !== undefined) throw Error("vjs-lite must omit conn.close");
-    if (typeof Symbol.asyncDispose === "symbol" && conn1[Symbol.asyncDispose] !== undefined) {{
-        throw Error("vjs-lite must omit [Symbol.asyncDispose]");
+    // Async APIs must also be exposed with full V8 parity.
+    if (typeof conn1.exec !== "function") throw Error("conn.exec missing");
+    if (typeof conn1.close !== "function") throw Error("conn.close missing");
+    if (typeof Symbol.asyncDispose === "symbol" && typeof conn1[Symbol.asyncDispose] !== "function") {{
+        throw Error("conn1[Symbol.asyncDispose] missing");
     }}
     for (const asyncMethod of ["stat", "readDir", "mkdir", "remove", "rmdir", "upload", "download"]) {{
-        if (conn1.sftp[asyncMethod] !== undefined) {{
-            throw Error(`vjs-lite must omit sftp.${{asyncMethod}}`);
+        if (typeof conn1.sftp[asyncMethod] !== "function") {{
+            throw Error(`sftp.${{asyncMethod}} missing`);
         }}
     }}
     if (typeof conn1[Symbol.dispose] !== "function") {{
@@ -1809,7 +1850,7 @@ if (!leaked2 || !leaked2.closed) throw Error("using did not close connection on 
         let blob = js_bytes(&host_key_blob(7));
         run_js(&format!(
             r#"
-import {{ connectSync }} from "vael:ssh";
+import {{ connect, connectSync }} from "vael:ssh";
 
 const conn = connectSync({{
     host: "127.0.0.1",
@@ -1867,5 +1908,147 @@ if (!conn.closed) throw Error("genuine conn[Symbol.dispose]() did not close conn
             blob = blob,
         ));
         let _ = fixture.finish();
+    }
+
+    #[test]
+    fn async_connect_exec_busy_concurrency_and_runtime_drop() {
+        let f1 = password_server(7, TEST_PASSWORD, Reply::Fixed(b"one\n", 0));
+        let f2 = password_server(7, TEST_PASSWORD, Reply::Fixed(b"two\n", 0));
+        let f_silent = password_server(7, TEST_PASSWORD, Reply::Silent);
+        let blob = js_bytes(&host_key_blob(7));
+
+        run_js(&format!(
+            r#"
+import {{ connect }} from "vael:ssh";
+
+function text(bytes) {{
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 1) out += String.fromCharCode(bytes[i]);
+    return out;
+}}
+
+const [c1, c2] = await Promise.all([
+    connect({{
+        host: "127.0.0.1",
+        port: {port1},
+        username: "fixture",
+        password: {password},
+        hostKey: {blob},
+        connectTimeoutMs: 5000,
+        execTimeoutMs: 5000,
+    }}),
+    connect({{
+        host: "127.0.0.1",
+        port: {port2},
+        username: "fixture",
+        password: {password},
+        hostKey: {blob},
+        connectTimeoutMs: 5000,
+        execTimeoutMs: 5000,
+    }}),
+]);
+const [r1, r2] = await Promise.all([c1.exec("first"), c2.exec("second")]);
+if (text(r1.stdout) !== "one\n" || text(r2.stdout) !== "two\n") {{
+    throw Error("concurrent Promise.all ssh exec mismatch");
+}}
+await Promise.all([c1.close(), c2.close()]);
+
+// Overlapping in-flight exec triggers VAEL_SSH_BUSY without closing the connection,
+// and close() aborts the stalled in-flight op cleanly.
+const cBusy = await connect({{
+    host: "127.0.0.1",
+    port: {port_silent},
+    username: "fixture",
+    password: {password},
+    hostKey: {blob},
+    connectTimeoutMs: 5000,
+    execTimeoutMs: 30000,
+}});
+const inFlight = cBusy.exec("hang");
+let busyErr = null;
+try {{
+    await cBusy.exec("concurrent");
+}} catch (err) {{
+    busyErr = err;
+}}
+if (!busyErr || busyErr.name !== "SshError" || busyErr.code !== "VAEL_SSH_BUSY") {{
+    throw Error(`expected VAEL_SSH_BUSY, got ${{busyErr && busyErr.code}}`);
+}}
+let syncBusyErr = null;
+try {{
+    cBusy.execSync("concurrent-sync");
+}} catch (err) {{
+    syncBusyErr = err;
+}}
+if (!syncBusyErr || syncBusyErr.name !== "SshError" || syncBusyErr.code !== "VAEL_SSH_BUSY") {{
+    throw Error(`expected sync VAEL_SSH_BUSY, got ${{syncBusyErr && syncBusyErr.code}}`);
+}}
+await cBusy.close();
+let abortedErr = null;
+try {{
+    await inFlight;
+}} catch (err) {{
+    abortedErr = err;
+}}
+if (!abortedErr || abortedErr.name !== "SshError" || abortedErr.code !== "VAEL_SSH_CLOSED") {{
+    throw Error(`expected VAEL_SSH_CLOSED on close(), got ${{abortedErr && abortedErr.code}}`);
+}}
+"#,
+            port1 = f1.port,
+            port2 = f2.port,
+            port_silent = f_silent.port,
+            password = js_string(TEST_PASSWORD),
+            blob = blob,
+        ));
+        let _ = f1.finish();
+        let _ = f2.finish();
+        let _ = f_silent.finish();
+
+        // Runtime::drop while an async connect is parked on a silent TCP socket must
+        // cancel cleanly and promptly without waiting for connectTimeoutMs (60s).
+        #[cfg(all(feature = "vael-test", feature = "timers"))]
+        {
+            let stalled_listener = TcpListener::bind("127.0.0.1:0").expect("bind stalled listener");
+            let stalled_port = stalled_listener.local_addr().expect("addr").port();
+            let (stop_tx, stop_rx) = mpsc::channel::<()>();
+            let accept_thread = thread::spawn(move || {
+                if let Ok((_stream, _)) = stalled_listener.accept() {
+                    let _ = stop_rx.recv_timeout(Duration::from_secs(5));
+                }
+            });
+            let started = Instant::now();
+            {
+                let mut runtime = Runtime::new().expect("runtime");
+                runtime
+                    .run_source(
+                        "ssh-drop.js",
+                        &format!(
+                            r#"
+import {{ connect }} from "vael:ssh";
+import test from "vael:test";
+test("stalled async ssh connect", () => {{
+    connect({{
+        host: "127.0.0.1",
+        port: {port},
+        username: "fixture",
+        password: {password},
+        hostKey: {blob},
+        connectTimeoutMs: 60000,
+    }}).catch(() => {{}});
+}});
+"#,
+                            port = stalled_port,
+                            password = js_string(TEST_PASSWORD),
+                            blob = blob,
+                        ),
+                    )
+                    .expect("run_source");
+                let report = runtime.run_tests().expect("run_tests");
+                assert_eq!(report.unsettled, 1, "{report:?}");
+            }
+            let _ = stop_tx.send(());
+            let _ = accept_thread.join();
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
     }
 }

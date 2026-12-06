@@ -33,6 +33,14 @@ declare module "node:stream" {
      * @param type Event type (`"abort"`).
      * @param listener Callback invoked on abort.
      * @param options Optional listener options.
+     * @example
+     * ```ts
+     * import type { AbortSignalLike } from "node:stream";
+     *
+     * const ac = new AbortController();
+     * const signal: AbortSignalLike = ac.signal;
+     * signal.addEventListener("abort", () => console.log("aborted"), { once: true });
+     * ```
      * @since 0.0.0-alpha.2
      */
     addEventListener(type: string, listener: (...args: any[]) => void, options?: { once?: boolean }): void;
@@ -41,6 +49,16 @@ declare module "node:stream" {
      *
      * @param type Event type (`"abort"`).
      * @param listener Callback to remove.
+     * @example
+     * ```ts
+     * import type { AbortSignalLike } from "node:stream";
+     *
+     * const ac = new AbortController();
+     * const signal: AbortSignalLike = ac.signal;
+     * const onAbort = () => console.log("aborted");
+     * signal.addEventListener("abort", onAbort);
+     * signal.removeEventListener?.("abort", onAbort);
+     * ```
      * @since 0.0.0-alpha.2
      */
     removeEventListener?(type: string, listener: (...args: any[]) => void): void;
@@ -120,9 +138,41 @@ declare module "node:stream" {
     extends Omit<ReadableOptions, "construct" | "destroy">,
       Omit<WritableOptions, "construct" | "destroy">
   {
-    /** Custom `_construct(callback)` hook invoked before I/O. @since 0.0.0-alpha.2 */
+    /**
+     * Custom `_construct(callback)` hook invoked before I/O.
+     *
+     * @example
+     * ```ts
+     * import { Duplex, type DuplexOptions } from "node:stream";
+     *
+     * const opts: DuplexOptions = {
+     *   construct(callback) {
+     *     callback(null);
+     *   },
+     * };
+     * const d = new Duplex(opts);
+     * d.end();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     construct?(this: Duplex, callback: (error?: Error | null) => void): void;
-    /** Custom `_destroy(err, callback)` implementation. @since 0.0.0-alpha.2 */
+    /**
+     * Custom `_destroy(err, callback)` implementation.
+     *
+     * @example
+     * ```ts
+     * import { Duplex, type DuplexOptions } from "node:stream";
+     *
+     * const opts: DuplexOptions = {
+     *   destroy(err, callback) {
+     *     callback(err);
+     *   },
+     * };
+     * const d = new Duplex(opts);
+     * d.destroy();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     destroy?(this: Duplex, error: Error | null, callback: (error?: Error | null) => void): void;
     /** Allow the readable side to stay open after the writable side ends (default `true`). @since 0.0.0-alpha.2 */
     allowHalfOpen?: boolean;
@@ -196,13 +246,57 @@ declare module "node:stream" {
     readonly size: number;
     /** MIME media type string. @since 0.0.0-alpha.2 */
     readonly type: string;
-    /** Read contents into an `ArrayBuffer`. @since 0.0.0-alpha.2 */
+    /**
+     * Read contents into an `ArrayBuffer`.
+     *
+     * @example
+     * ```ts
+     * import { Readable, consumers } from "node:stream";
+     *
+     * const b = await consumers.blob(Readable.from(["abc"]));
+     * console.log((await b.arrayBuffer()).byteLength);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     arrayBuffer(): Promise<ArrayBuffer>;
-    /** Read contents into a `Uint8Array`. @since 0.0.0-alpha.2 */
+    /**
+     * Read contents into a `Uint8Array`.
+     *
+     * @example
+     * ```ts
+     * import { Readable, consumers } from "node:stream";
+     *
+     * const b = await consumers.blob(Readable.from(["abc"]));
+     * console.log(await b.bytes());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     bytes(): Promise<Uint8Array>;
-    /** Decode contents as UTF-8 text. @since 0.0.0-alpha.2 */
+    /**
+     * Decode contents as UTF-8 text.
+     *
+     * @example
+     * ```ts
+     * import { Readable, consumers } from "node:stream";
+     *
+     * const b = await consumers.blob(Readable.from(["hello"]));
+     * console.log(await b.text());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     text(): Promise<string>;
-    /** Return a sliced `BlobLike`. @since 0.0.0-alpha.2 */
+    /**
+     * Return a sliced `BlobLike`.
+     *
+     * @example
+     * ```ts
+     * import { Readable, consumers } from "node:stream";
+     *
+     * const b = await consumers.blob(Readable.from(["abcdef"]));
+     * console.log(await b.slice(0, 3).text());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     slice(start?: number, end?: number, contentType?: string): BlobLike;
   }
 
@@ -212,11 +306,42 @@ declare module "node:stream" {
    * @since 0.0.0-alpha.2
    */
   export interface StreamPromises {
-    /** Pipe an array of streams and await completion. @since 0.0.0-alpha.2 */
+    /**
+     * Pipe an array of streams and await completion.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough, Readable, promises } from "node:stream";
+     *
+     * const src = Readable.from(["hello"]);
+     * const dst = new PassThrough();
+     * await promises.pipeline([src, dst]);
+     * ```
+     * @example
+     * ```ts
+     * import { PassThrough, Readable, promises } from "node:stream";
+     *
+     * const ac = new AbortController();
+     * await promises.pipeline(Readable.from(["hi"]), new PassThrough(), { signal: ac.signal });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     pipeline(streams: readonly unknown[], options?: PipelineOptions): Promise<unknown>;
     /** Pipe variadic stream stages and await completion. @since 0.0.0-alpha.2 */
     pipeline(...streams: unknown[]): Promise<unknown>;
-    /** Wait for a stream to finish, close, or error. @since 0.0.0-alpha.2 */
+    /**
+     * Wait for a stream to finish, close, or error.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough, promises } from "node:stream";
+     *
+     * const pass = new PassThrough();
+     * pass.end("done");
+     * await promises.finished(pass);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     finished(stream: unknown, options?: FinishedOptions): Promise<void>;
   }
 
@@ -226,17 +351,83 @@ declare module "node:stream" {
    * @since 0.0.0-alpha.2
    */
   export interface StreamConsumers {
-    /** Consume stream into an `ArrayBuffer`. @since 0.0.0-alpha.2 */
+    /**
+     * Consume stream into an `ArrayBuffer`.
+     *
+     * @example
+     * ```ts
+     * import { Readable, consumers } from "node:stream";
+     *
+     * const ab = await consumers.arrayBuffer(Readable.from(["abc"]));
+     * console.log(ab.byteLength);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     arrayBuffer(stream: AsyncIterable<unknown> | { getReader(): unknown }): Promise<ArrayBuffer>;
-    /** Consume stream into a `Blob`. @since 0.0.0-alpha.2 */
+    /**
+     * Consume stream into a `Blob`.
+     *
+     * @example
+     * ```ts
+     * import { Readable, consumers } from "node:stream";
+     *
+     * const b = await consumers.blob(Readable.from(["abc"]));
+     * console.log(b.size);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     blob(stream: AsyncIterable<unknown> | { getReader(): unknown }): Promise<BlobLike>;
-    /** Consume stream into a `Buffer` (`Uint8Array`). @since 0.0.0-alpha.2 */
+    /**
+     * Consume stream into a `Buffer` (`Uint8Array`).
+     *
+     * @example
+     * ```ts
+     * import { Readable, consumers } from "node:stream";
+     *
+     * const buf = await consumers.buffer(Readable.from(["abc"]));
+     * console.log(buf.byteLength);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     buffer(stream: AsyncIterable<unknown> | { getReader(): unknown }): Promise<Uint8Array>;
-    /** Consume stream into a `Uint8Array`. @since 0.0.0-alpha.2 */
+    /**
+     * Consume stream into a `Uint8Array`.
+     *
+     * @example
+     * ```ts
+     * import { Readable, consumers } from "node:stream";
+     *
+     * const raw = await consumers.bytes(Readable.from(["abc"]));
+     * console.log(raw.byteLength);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     bytes(stream: AsyncIterable<unknown> | { getReader(): unknown }): Promise<Uint8Array>;
-    /** Consume stream and parse JSON. @since 0.0.0-alpha.2 */
+    /**
+     * Consume stream and parse JSON.
+     *
+     * @example
+     * ```ts
+     * import { Readable, consumers } from "node:stream";
+     *
+     * const obj = await consumers.json(Readable.from(['{"ok":true}']));
+     * console.log(obj);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     json(stream: AsyncIterable<unknown> | { getReader(): unknown }): Promise<unknown>;
-    /** Consume stream and decode UTF-8 text. @since 0.0.0-alpha.2 */
+    /**
+     * Consume stream and decode UTF-8 text.
+     *
+     * @example
+     * ```ts
+     * import { Readable, consumers } from "node:stream";
+     *
+     * const s = await consumers.text(Readable.from(["hello"]));
+     * console.log(s);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     text(stream: AsyncIterable<unknown> | { getReader(): unknown }): Promise<string>;
   }
 
@@ -277,35 +468,210 @@ declare module "node:stream" {
     /** Stream consumer helpers. @since 0.0.0-alpha.2 */
     static readonly consumers: StreamConsumers;
 
-    /** Register an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register an event listener.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const s = new PassThrough();
+     * s.addListener("close", () => console.log("closed"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     addListener(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Register an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register an event listener.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const s = new PassThrough();
+     * s.on("data", (chunk) => console.log(chunk));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     on(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Register a one-time event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Register a one-time event listener.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const s = new PassThrough();
+     * s.once("end", () => console.log("ended"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     once(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Remove an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Remove an event listener.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const s = new PassThrough();
+     * const fn = () => {};
+     * s.on("data", fn);
+     * s.removeListener("data", fn);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     removeListener(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Alias for `removeListener`. @since 0.0.0-alpha.2 */
+    /**
+     * Alias for `removeListener`.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const s = new PassThrough();
+     * const fn = () => {};
+     * s.on("data", fn);
+     * s.off("data", fn);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     off(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Remove all listeners or listeners for `eventName`. @since 0.0.0-alpha.2 */
+    /**
+     * Remove all listeners or listeners for `eventName`.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const s = new PassThrough();
+     * s.on("data", () => {});
+     * s.removeAllListeners("data");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     removeAllListeners(eventName?: string | symbol): this;
-    /** Set maximum listener count. @since 0.0.0-alpha.2 */
+    /**
+     * Set maximum listener count.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const s = new PassThrough();
+     * s.setMaxListeners(20);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setMaxListeners(n: number): this;
-    /** Get maximum listener count. @since 0.0.0-alpha.2 */
+    /**
+     * Get maximum listener count.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const s = new PassThrough();
+     * console.log(s.getMaxListeners());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     getMaxListeners(): number;
-    /** Return registered listeners for `eventName`. @since 0.0.0-alpha.2 */
+    /**
+     * Return registered listeners for `eventName`.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const s = new PassThrough();
+     * s.on("data", () => {});
+     * console.log(s.listeners("data").length);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     listeners(eventName: string | symbol): Array<(...args: any[]) => void>;
-    /** Return raw listener wrappers for `eventName`. @since 0.0.0-alpha.2 */
+    /**
+     * Return raw listener wrappers for `eventName`.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const s = new PassThrough();
+     * s.once("end", () => {});
+     * console.log(s.rawListeners("end").length);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     rawListeners(eventName: string | symbol): Array<(...args: any[]) => void>;
-    /** Emit an event synchronously. @since 0.0.0-alpha.2 */
+    /**
+     * Emit an event synchronously.
+     *
+     * @example
+     * ```ts
+     * import { Stream } from "node:stream";
+     *
+     * const s = new Stream();
+     * s.on("ping", (v) => console.log(v));
+     * s.emit("ping", "ok");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     emit(eventName: string | symbol, ...args: any[]): boolean;
-    /** Return listener count for `eventName`. @since 0.0.0-alpha.2 */
+    /**
+     * Return listener count for `eventName`.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const s = new PassThrough();
+     * s.on("data", () => {});
+     * console.log(s.listenerCount("data")); // 1
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     listenerCount(eventName: string | symbol, listener?: (...args: any[]) => void): number;
-    /** Prepend an event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Prepend an event listener.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const s = new PassThrough();
+     * s.prependListener("data", (chunk) => console.log("first", chunk));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     prependListener(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Prepend a one-time event listener. @since 0.0.0-alpha.2 */
+    /**
+     * Prepend a one-time event listener.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const s = new PassThrough();
+     * s.prependOnceListener("end", () => console.log("first end"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     prependOnceListener(eventName: string | symbol, listener: (...args: any[]) => void): this;
-    /** Return all registered event names. @since 0.0.0-alpha.2 */
+    /**
+     * Return all registered event names.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const s = new PassThrough();
+     * s.on("data", () => {});
+     * console.log(s.eventNames());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     eventNames(): Array<string | symbol>;
     /**
      * Pipe output from this stream into `destination`.
@@ -313,6 +679,14 @@ declare module "node:stream" {
      * @param destination Target writable stream.
      * @param options Optional `{ end }` piping flag.
      * @returns `destination` for chaining.
+     * @example
+     * ```ts
+     * import { PassThrough, Readable } from "node:stream";
+     *
+     * const src = Readable.from(["hello"]);
+     * const dst = new PassThrough();
+     * src.pipe(dst);
+     * ```
      * @since 0.0.0-alpha.2
      */
     pipe<T extends { write(chunk: any, ...args: any[]): any; end(...args: any[]): any }>(
@@ -349,39 +723,227 @@ declare module "node:stream" {
      * Construct a `Readable` stream.
      *
      * @param options Optional stream configuration.
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * const r = new Readable({
+     *   read() {
+     *     this.push("chunk");
+     *     this.push(null);
+     *   },
+     * });
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(options?: ReadableOptions);
-    /** Internal read hook overridden by subclasses. @since 0.0.0-alpha.2 */
+    /**
+     * Internal read hook overridden by subclasses.
+     *
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * class MyReadable extends Readable {
+     *   override _read(_size: number): void {
+     *     this.push("data");
+     *     this.push(null);
+     *   }
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     _read(size: number): void;
-    /** Pull up to `size` bytes/objects from the internal buffer. @since 0.0.0-alpha.2 */
+    /**
+     * Pull up to `size` bytes/objects from the internal buffer.
+     *
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * const r = Readable.from(["abcdef"]);
+     * console.log(r.read());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     read(size?: number): any;
-    /** Set character encoding used to decode emitted chunks. @since 0.0.0-alpha.2 */
+    /**
+     * Set character encoding used to decode emitted chunks.
+     *
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * const r = Readable.from([new Uint8Array([104, 105])]);
+     * r.setEncoding("utf8");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setEncoding(encoding: string): this;
-    /** Switch out of flowing mode and pause `"data"` events. @since 0.0.0-alpha.2 */
+    /**
+     * Switch out of flowing mode and pause `"data"` events.
+     *
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * const r = Readable.from(["a", "b"]);
+     * r.pause();
+     * console.log(r.isPaused()); // true
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     pause(): this;
-    /** Switch into flowing mode and resume `"data"` events. @since 0.0.0-alpha.2 */
+    /**
+     * Switch into flowing mode and resume `"data"` events.
+     *
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * const r = Readable.from(["a", "b"]);
+     * r.pause();
+     * r.resume();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     resume(): this;
-    /** Return `true` if the stream is currently paused. @since 0.0.0-alpha.2 */
+    /**
+     * Return `true` if the stream is currently paused.
+     *
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * const r = Readable.from(["a"]);
+     * console.log(r.isPaused());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     isPaused(): boolean;
-    /** Detach one or all piped destinations. @since 0.0.0-alpha.2 */
+    /**
+     * Detach one or all piped destinations.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough, Readable } from "node:stream";
+     *
+     * const src = Readable.from(["hello"]);
+     * const dst = new PassThrough();
+     * src.pipe(dst);
+     * src.unpipe(dst);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     unpipe(destination?: Writable): this;
-    /** Push `chunk` back to the front of the read queue. @since 0.0.0-alpha.2 */
+    /**
+     * Push `chunk` back to the front of the read queue.
+     *
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * const r = new Readable({ read() {} });
+     * r.push("world");
+     * r.unshift("hello ");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     unshift(chunk: any, encoding?: string): void;
-    /** Push `chunk` into the read queue (`null` signals EOF). @since 0.0.0-alpha.2 */
+    /**
+     * Push `chunk` into the read queue (`null` signals EOF).
+     *
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * const r = new Readable({ read() {} });
+     * r.push("hello");
+     * r.push(null);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     push(chunk: any, encoding?: string): boolean;
-    /** Destroy the stream and optionally emit `"error"`. @since 0.0.0-alpha.2 */
+    /**
+     * Destroy the stream and optionally emit `"error"`.
+     *
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * const r = Readable.from(["data"]);
+     * r.destroy();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     destroy(error?: Error): this;
-    /** Iterate asynchronously over emitted chunks. @since 0.0.0-alpha.2 */
+    /**
+     * Iterate asynchronously over emitted chunks.
+     *
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * for await (const chunk of Readable.from(["a", "b"])) {
+     *   console.log(chunk);
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     [Symbol.asyncIterator](): AsyncIterableIterator<any>;
-    /** Create a `Readable` stream from an iterable or async iterable. @since 0.0.0-alpha.2 */
+    /**
+     * Create a `Readable` stream from an iterable or async iterable.
+     *
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * const r = Readable.from(["one", "two"]);
+     * for await (const item of r) {
+     *   console.log(item);
+     * }
+     * ```
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * async function* gen() {
+     *   yield "async-chunk";
+     * }
+     * const r = Readable.from(gen(), { objectMode: true });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     static from(
       iterable: Iterable<any> | AsyncIterable<any>,
       options?: ReadableOptions,
     ): Readable;
-    /** Convert a `Readable` into a WHATWG `ReadableStream`. @since 0.0.0-alpha.2 */
+    /**
+     * Convert a `Readable` into a WHATWG `ReadableStream`.
+     *
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     *
+     * const webStream = Readable.toWeb(Readable.from(["hello"]));
+     * console.log(webStream);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     static toWeb(streamReadable: Readable): unknown;
-    /** Convert a WHATWG `ReadableStream` into a Node `Readable`. @since 0.0.0-alpha.2 */
+    /**
+     * Convert a WHATWG `ReadableStream` into a Node `Readable`.
+     *
+     * @example
+     * ```ts
+     * import { Readable } from "node:stream";
+     * import { ReadableStream } from "node:stream/web";
+     *
+     * const webStream = ReadableStream.from(["hello"]);
+     * const nodeReadable = Readable.fromWeb(webStream);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     static fromWeb(readableStream: unknown, options?: ReadableOptions): Readable;
   }
 
@@ -415,16 +977,63 @@ declare module "node:stream" {
      * Construct a `Writable` stream.
      *
      * @param options Optional stream configuration.
+     * @example
+     * ```ts
+     * import { Writable } from "node:stream";
+     *
+     * const chunks: unknown[] = [];
+     * const w = new Writable({
+     *   write(chunk, _enc, cb) {
+     *     chunks.push(chunk);
+     *     cb();
+     *   },
+     * });
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(options?: WritableOptions);
-    /** Internal write hook overridden by subclasses. @since 0.0.0-alpha.2 */
+    /**
+     * Internal write hook overridden by subclasses.
+     *
+     * @example
+     * ```ts
+     * import { Writable } from "node:stream";
+     *
+     * class LogWritable extends Writable {
+     *   override _write(chunk: unknown, _enc: string, cb: (err?: Error | null) => void): void {
+     *     console.log(String(chunk));
+     *     cb();
+     *   }
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     _write(
       chunk: any,
       encoding: string,
       callback: (error?: Error | null) => void,
     ): void;
-    /** Write `chunk` to the stream. @since 0.0.0-alpha.2 */
+    /**
+     * Write `chunk` to the stream.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const w = new PassThrough();
+     * w.write("hello");
+     * w.end();
+     * ```
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const w = new PassThrough();
+     * w.write("hello", "utf8", () => console.log("written"));
+     * w.end();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     write(chunk: any, callback?: (error?: Error | null) => void): boolean;
     /** Write `chunk` with explicit string `encoding` to the stream. @since 0.0.0-alpha.2 */
     write(
@@ -432,23 +1041,113 @@ declare module "node:stream" {
       encoding: string,
       callback?: (error?: Error | null) => void,
     ): boolean;
-    /** Signal that no more data will be written. @since 0.0.0-alpha.2 */
+    /**
+     * Signal that no more data will be written.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const w = new PassThrough();
+     * w.end(() => console.log("finished"));
+     * ```
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const w = new PassThrough();
+     * w.end("final chunk", "utf8", () => console.log("done"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     end(callback?: () => void): this;
     /** Write a final `chunk` and close the writable stream. @since 0.0.0-alpha.2 */
     end(chunk: any, callback?: () => void): this;
     /** Write a final `chunk` with `encoding` and close the writable stream. @since 0.0.0-alpha.2 */
     end(chunk: any, encoding: string, callback?: () => void): this;
-    /** Buffer subsequent writes in memory until `uncork()` is called. @since 0.0.0-alpha.2 */
+    /**
+     * Buffer subsequent writes in memory until `uncork()` is called.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const w = new PassThrough();
+     * w.cork();
+     * w.write("a");
+     * w.write("b");
+     * w.uncork();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     cork(): void;
-    /** Flush all writes buffered since `cork()`. @since 0.0.0-alpha.2 */
+    /**
+     * Flush all writes buffered since `cork()`.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const w = new PassThrough();
+     * w.cork();
+     * w.write("buffered");
+     * w.uncork();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     uncork(): void;
-    /** Set the default string encoding for `write()`. @since 0.0.0-alpha.2 */
+    /**
+     * Set the default string encoding for `write()`.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const w = new PassThrough();
+     * w.setDefaultEncoding("utf8");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setDefaultEncoding(encoding: string): this;
-    /** Destroy the stream and optionally emit `"error"`. @since 0.0.0-alpha.2 */
+    /**
+     * Destroy the stream and optionally emit `"error"`.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const w = new PassThrough();
+     * w.destroy();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     destroy(error?: Error): this;
-    /** Convert a `Writable` into a WHATWG `WritableStream`. @since 0.0.0-alpha.2 */
+    /**
+     * Convert a `Writable` into a WHATWG `WritableStream`.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough, Writable } from "node:stream";
+     *
+     * const webWritable = Writable.toWeb(new PassThrough());
+     * console.log(webWritable);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     static toWeb(streamWritable: Writable): unknown;
-    /** Convert a WHATWG `WritableStream` into a Node `Writable`. @since 0.0.0-alpha.2 */
+    /**
+     * Convert a WHATWG `WritableStream` into a Node `Writable`.
+     *
+     * @example
+     * ```ts
+     * import { Writable } from "node:stream";
+     * import { WritableStream } from "node:stream/web";
+     *
+     * const webWritable = new WritableStream();
+     * const nodeWritable = Writable.fromWeb(webWritable);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     static fromWeb(writableStream: unknown, options?: WritableOptions): Writable;
   }
 
@@ -478,16 +1177,63 @@ declare module "node:stream" {
      * Construct a `Duplex` stream.
      *
      * @param options Optional duplex stream configuration.
+     * @example
+     * ```ts
+     * import { Duplex } from "node:stream";
+     *
+     * const d = new Duplex({
+     *   read() {
+     *     this.push(null);
+     *   },
+     *   write(_chunk, _enc, cb) {
+     *     cb();
+     *   },
+     * });
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(options?: DuplexOptions);
-    /** Internal write hook overridden by subclasses. @since 0.0.0-alpha.2 */
+    /**
+     * Internal write hook overridden by subclasses.
+     *
+     * @example
+     * ```ts
+     * import { Duplex } from "node:stream";
+     *
+     * class EchoDuplex extends Duplex {
+     *   override _read(_size: number): void {}
+     *   override _write(chunk: unknown, _enc: string, cb: (err?: Error | null) => void): void {
+     *     this.push(chunk);
+     *     cb();
+     *   }
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     _write(
       chunk: any,
       encoding: string,
       callback: (error?: Error | null) => void,
     ): void;
-    /** Write `chunk` to the writable side. @since 0.0.0-alpha.2 */
+    /**
+     * Write `chunk` to the writable side.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const d = new PassThrough();
+     * d.write("ping");
+     * ```
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const d = new PassThrough();
+     * d.write("ping", "utf8", () => console.log("sent"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     write(chunk: any, callback?: (error?: Error | null) => void): boolean;
     /** Write `chunk` with explicit `encoding` to the writable side. @since 0.0.0-alpha.2 */
     write(
@@ -495,23 +1241,114 @@ declare module "node:stream" {
       encoding: string,
       callback?: (error?: Error | null) => void,
     ): boolean;
-    /** End the writable side of the duplex stream. @since 0.0.0-alpha.2 */
+    /**
+     * End the writable side of the duplex stream.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const d = new PassThrough();
+     * d.end();
+     * ```
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const d = new PassThrough();
+     * d.end("last", "utf8", () => console.log("ended"));
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     end(callback?: () => void): this;
     /** Write a final `chunk` and end the writable side. @since 0.0.0-alpha.2 */
     end(chunk: any, callback?: () => void): this;
     /** Write a final `chunk` with `encoding` and end the writable side. @since 0.0.0-alpha.2 */
     end(chunk: any, encoding: string, callback?: () => void): this;
-    /** Buffer subsequent writes until `uncork()`. @since 0.0.0-alpha.2 */
+    /**
+     * Buffer subsequent writes until `uncork()`.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const d = new PassThrough();
+     * d.cork();
+     * d.write("a");
+     * d.uncork();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     cork(): void;
-    /** Flush buffered writes. @since 0.0.0-alpha.2 */
+    /**
+     * Flush buffered writes.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const d = new PassThrough();
+     * d.cork();
+     * d.write("a");
+     * d.uncork();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     uncork(): void;
-    /** Set the default string encoding for `write()`. @since 0.0.0-alpha.2 */
+    /**
+     * Set the default string encoding for `write()`.
+     *
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const d = new PassThrough();
+     * d.setDefaultEncoding("utf8");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     setDefaultEncoding(encoding: string): this;
-    /** Create a `Duplex` stream from a string, buffer, iterable, or stream pair. @since 0.0.0-alpha.2 */
+    /**
+     * Create a `Duplex` stream from a string, buffer, iterable, or stream pair.
+     *
+     * @example
+     * ```ts
+     * import { Duplex } from "node:stream";
+     *
+     * const d = Duplex.from("hello");
+     * for await (const chunk of d) {
+     *   console.log(chunk);
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     static from(src: unknown): Duplex;
-    /** Convert a `Duplex` into a `{ readable, writable }` WHATWG pair. @since 0.0.0-alpha.2 */
+    /**
+     * Convert a `Duplex` into a `{ readable, writable }` WHATWG pair.
+     *
+     * @example
+     * ```ts
+     * import { Duplex, PassThrough } from "node:stream";
+     *
+     * const pair = Duplex.toWeb(new PassThrough());
+     * console.log(pair.readable, pair.writable);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     static toWeb(streamDuplex: Duplex): { readable: unknown; writable: unknown };
-    /** Convert a `{ readable, writable }` WHATWG pair into a `Duplex`. @since 0.0.0-alpha.2 */
+    /**
+     * Convert a `{ readable, writable }` WHATWG pair into a `Duplex`.
+     *
+     * @example
+     * ```ts
+     * import { Duplex } from "node:stream";
+     * import { TransformStream } from "node:stream/web";
+     *
+     * const ts = new TransformStream();
+     * const d = Duplex.fromWeb({ readable: ts.readable, writable: ts.writable });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     static fromWeb(
       pair: { readable: unknown; writable: unknown },
       options?: DuplexOptions,
@@ -528,16 +1365,54 @@ declare module "node:stream" {
      * Construct a `Transform` stream.
      *
      * @param options Optional transform hooks and stream configuration.
+     * @example
+     * ```ts
+     * import { Transform } from "node:stream";
+     *
+     * const upper = new Transform({
+     *   transform(chunk, _enc, cb) {
+     *     cb(null, String(chunk).toUpperCase());
+     *   },
+     * });
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(options?: TransformOptions);
-    /** Internal transform hook overridden by subclasses. @since 0.0.0-alpha.2 */
+    /**
+     * Internal transform hook overridden by subclasses.
+     *
+     * @example
+     * ```ts
+     * import { Transform } from "node:stream";
+     *
+     * class UpperTransform extends Transform {
+     *   override _transform(chunk: unknown, _enc: string, cb: (err?: Error | null, data?: unknown) => void): void {
+     *     cb(null, String(chunk).toUpperCase());
+     *   }
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     _transform(
       chunk: any,
       encoding: string,
       callback: (error?: Error | null, data?: any) => void,
     ): void;
-    /** Internal flush hook invoked before the readable side ends. @since 0.0.0-alpha.2 */
+    /**
+     * Internal flush hook invoked before the readable side ends.
+     *
+     * @example
+     * ```ts
+     * import { Transform } from "node:stream";
+     *
+     * class FooterTransform extends Transform {
+     *   override _flush(cb: (err?: Error | null, data?: unknown) => void): void {
+     *     cb(null, "\n--end--");
+     *   }
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     _flush(callback: (error?: Error | null, data?: any) => void): void;
   }
 
@@ -551,6 +1426,13 @@ declare module "node:stream" {
      * Construct a `PassThrough` stream.
      *
      * @param options Optional transform stream configuration.
+     * @example
+     * ```ts
+     * import { PassThrough } from "node:stream";
+     *
+     * const pass = new PassThrough();
+     * pass.end("echo");
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(options?: TransformOptions);
@@ -562,6 +1444,25 @@ declare module "node:stream" {
    *
    * @param streams Streams and transforms ending with a completion callback.
    * @returns The final destination stream.
+   * @example
+   * ```ts
+   * import { PassThrough, Readable, pipeline } from "node:stream";
+   *
+   * pipeline(Readable.from(["hello"]), new PassThrough(), (err) => {
+   *   if (err) console.error(err);
+   * });
+   * ```
+   * @example
+   * ```ts
+   * import { PassThrough, Readable, Transform, pipeline } from "node:stream";
+   *
+   * const upper = new Transform({
+   *   transform(chunk, _enc, cb) { cb(null, String(chunk).toUpperCase()); },
+   * });
+   * pipeline(Readable.from(["hi"]), upper, new PassThrough(), (err) => {
+   *   console.log("done", err ?? "ok");
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function pipeline(...streams: any[]): any;
@@ -573,6 +1474,26 @@ declare module "node:stream" {
    * @param stream Stream to observe.
    * @param callback Completion callback `(err?: Error | null) => void`.
    * @returns Cleanup function removing the registered listeners.
+   * @example
+   * ```ts
+   * import { PassThrough, finished } from "node:stream";
+   *
+   * const pass = new PassThrough();
+   * const cleanup = finished(pass, (err) => {
+   *   console.log("finished", err ?? "ok");
+   * });
+   * pass.end("data");
+   * ```
+   * @example
+   * ```ts
+   * import { PassThrough, finished } from "node:stream";
+   *
+   * const ac = new AbortController();
+   * const pass = new PassThrough();
+   * finished(pass, { signal: ac.signal, writable: true }, (err) => {
+   *   console.log(err?.message ?? "closed");
+   * });
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function finished(
@@ -599,6 +1520,16 @@ declare module "node:stream" {
    *
    * @param streams Ordered pipeline stages to compose.
    * @returns Composed `Duplex` stream.
+   * @example
+   * ```ts
+   * import { PassThrough, Transform, compose } from "node:stream";
+   *
+   * const upper = new Transform({
+   *   transform(chunk, _enc, cb) { cb(null, String(chunk).toUpperCase()); },
+   * });
+   * const composed = compose(upper, new PassThrough());
+   * composed.end("hello");
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function compose(...streams: any[]): Duplex;
@@ -609,6 +1540,15 @@ declare module "node:stream" {
    * @param signal Abort signal to observe.
    * @param stream Target stream to destroy on abort.
    * @returns The same `stream` instance.
+   * @example
+   * ```ts
+   * import { PassThrough, addAbortSignal } from "node:stream";
+   *
+   * const ac = new AbortController();
+   * const pass = addAbortSignal(ac.signal, new PassThrough());
+   * ac.abort();
+   * console.log(pass.destroyed);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function addAbortSignal<T extends Stream>(signal: AbortSignalLike, stream: T): T;
@@ -618,6 +1558,13 @@ declare module "node:stream" {
    *
    * @param stream Stream instance to inspect.
    * @returns `true` if `stream` is in an errored state.
+   * @example
+   * ```ts
+   * import { PassThrough, isErrored } from "node:stream";
+   *
+   * const pass = new PassThrough();
+   * console.log(isErrored(pass)); // false
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isErrored(stream: unknown): boolean;
@@ -627,6 +1574,13 @@ declare module "node:stream" {
    *
    * @param stream Stream instance to inspect.
    * @returns `true` if `stream` is readable.
+   * @example
+   * ```ts
+   * import { Readable, isReadable } from "node:stream";
+   *
+   * const r = Readable.from(["hi"]);
+   * console.log(isReadable(r)); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isReadable(stream: unknown): boolean;
@@ -636,6 +1590,13 @@ declare module "node:stream" {
    *
    * @param stream Stream instance to inspect.
    * @returns `true` if `stream` is writable.
+   * @example
+   * ```ts
+   * import { PassThrough, isWritable } from "node:stream";
+   *
+   * const pass = new PassThrough();
+   * console.log(isWritable(pass)); // true
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isWritable(stream: unknown): boolean;

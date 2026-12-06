@@ -27,6 +27,12 @@ declare module "vael:console" {
      * Write formatted arguments separated by spaces to stdout, followed by a newline.
      *
      * @param args Values to format and write to stdout.
+     * @example
+     * ```ts
+     * import console from "vael:console";
+     *
+     * console.log("worker ready", { pid: 1 });
+     * ```
      * @since 0.0.0-alpha.0
      */
     log(...args: unknown[]): void;
@@ -35,6 +41,12 @@ declare module "vael:console" {
      * Write formatted debug arguments separated by spaces to stdout, followed by a newline.
      *
      * @param args Values to format and write to stdout.
+     * @example
+     * ```ts
+     * import console from "vael:console";
+     *
+     * console.debug("cache miss for key", "session:42");
+     * ```
      * @since 0.0.0-alpha.0
      */
     debug(...args: unknown[]): void;
@@ -43,6 +55,12 @@ declare module "vael:console" {
      * Write formatted informational arguments separated by spaces to stdout, followed by a newline.
      *
      * @param args Values to format and write to stdout.
+     * @example
+     * ```ts
+     * import console from "vael:console";
+     *
+     * console.info("listening on", 8080);
+     * ```
      * @since 0.0.0-alpha.0
      */
     info(...args: unknown[]): void;
@@ -51,6 +69,12 @@ declare module "vael:console" {
      * Write formatted warning arguments separated by spaces to stderr, followed by a newline.
      *
      * @param args Values to format and write to stderr.
+     * @example
+     * ```ts
+     * import console from "vael:console";
+     *
+     * console.warn("retrying request");
+     * ```
      * @since 0.0.0-alpha.0
      */
     warn(...args: unknown[]): void;
@@ -59,6 +83,12 @@ declare module "vael:console" {
      * Write formatted error arguments separated by spaces to stderr, followed by a newline.
      *
      * @param args Values to format and write to stderr.
+     * @example
+     * ```ts
+     * import console from "vael:console";
+     *
+     * console.error("unexpected failure");
+     * ```
      * @since 0.0.0-alpha.0
      */
     error(...args: unknown[]): void;
@@ -82,6 +112,12 @@ declare module "vael:console" {
    * Write formatted debug arguments separated by spaces to stdout, followed by a newline.
    *
    * @param args Values to format and write to stdout.
+   * @example
+   * ```ts
+   * import { debug } from "vael:console";
+   *
+   * debug("parsed config:", { retries: 3 });
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function debug(...args: unknown[]): void;
@@ -90,6 +126,12 @@ declare module "vael:console" {
    * Write formatted informational arguments separated by spaces to stdout, followed by a newline.
    *
    * @param args Values to format and write to stdout.
+   * @example
+   * ```ts
+   * import { info } from "vael:console";
+   *
+   * info("connected to database");
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function info(...args: unknown[]): void;
@@ -98,6 +140,12 @@ declare module "vael:console" {
    * Write formatted warning arguments separated by spaces to stderr, followed by a newline.
    *
    * @param args Values to format and write to stderr.
+   * @example
+   * ```ts
+   * import { warn } from "vael:console";
+   *
+   * warn("deprecated option used");
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function warn(...args: unknown[]): void;

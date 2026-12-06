@@ -27,6 +27,17 @@ declare module "node:module" {
      * @param request Module specifier or relative path.
      * @param options Optional search path overrides.
      * @returns Resolved filesystem path or built-in specifier.
+     * @example
+     * ```ts
+     * import { createRequire } from "node:module";
+     *
+     * try {
+     *   const req = createRequire(import.meta.url);
+     *   console.log(req.resolve("./config.json"));
+     * } catch (err) {
+     *   console.error((err as NodeJS.ErrnoException).code); // "ERR_UNSUPPORTED" in VaelJS
+     * }
+     * ```
      * @since 0.0.0-alpha.2
      */
     (request: string, options?: { paths?: string[] }): string;
@@ -37,6 +48,14 @@ declare module "node:module" {
      *
      * @param request Module specifier.
      * @returns Array of lookup paths, or `null`.
+     * @example
+     * ```ts
+     * import type { RequireResolve } from "node:module";
+     *
+     * function inspectPaths(resolve: RequireResolve, id: string): string[] | null {
+     *   return resolve.paths(id);
+     * }
+     * ```
      * @since 0.0.0-alpha.2
      */
     paths(request: string): string[] | null;
@@ -56,6 +75,14 @@ declare module "node:module" {
      *
      * @param id Module specifier or path.
      * @throws {TypeError} with `code = "ERR_UNSUPPORTED"`.
+     * @example
+     * ```ts
+     * import type { NodeRequire } from "node:module";
+     *
+     * function tryRequire(req: NodeRequire, id: string): void {
+     *   req(id); // Always throws ERR_UNSUPPORTED in VaelJS
+     * }
+     * ```
      * @since 0.0.0-alpha.2
      */
     (id: string): never;
@@ -85,6 +112,16 @@ declare module "node:module" {
    * @param filename File path or `file://` URL used as the resolution anchor.
    * @returns Never returns.
    * @throws {Error} Always throws with `code = "ERR_UNSUPPORTED"`.
+   * @example
+   * ```ts
+   * import { createRequire } from "node:module";
+   *
+   * try {
+   *   createRequire(import.meta.url);
+   * } catch (err) {
+   *   console.error((err as { code?: string }).code); // "ERR_UNSUPPORTED"
+   * }
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function createRequire(filename: string | import("node:url").URL): never;
@@ -95,6 +132,20 @@ declare module "node:module" {
    * @param specifier Starting file path, directory path, or `file://` URL.
    * @param base Optional base path or URL when `specifier` is a package name.
    * @returns Path to the nearest `package.json`, or `undefined` if none is found.
+   * @example
+   * ```ts
+   * import { findPackageJSON } from "node:module";
+   *
+   * const pkgPath = findPackageJSON(import.meta.url);
+   * console.log(pkgPath);
+   * ```
+   * @example
+   * ```ts
+   * import { findPackageJSON } from "node:module";
+   *
+   * const depPkg = findPackageJSON("some-package", import.meta.url);
+   * console.log(depPkg);
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function findPackageJSON(
@@ -107,6 +158,13 @@ declare module "node:module" {
    *
    * @param moduleName Module specifier to test.
    * @returns `true` if built-in, otherwise `false`.
+   * @example
+   * ```ts
+   * import { isBuiltin } from "node:module";
+   *
+   * console.log(isBuiltin("node:fs")); // true
+   * console.log(isBuiltin("lodash")); // false
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function isBuiltin(moduleName: string): boolean;
@@ -114,6 +172,12 @@ declare module "node:module" {
   /**
    * Synchronize live bindings between ESM and CommonJS views of built-in modules.
    *
+   * @example
+   * ```ts
+   * import { syncBuiltinESMExports } from "node:module";
+   *
+   * syncBuiltinESMExports();
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function syncBuiltinESMExports(): void;

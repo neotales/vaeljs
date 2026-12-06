@@ -15,8 +15,8 @@
 //!   modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   32 `vael:*` built-in modules, and 27 `node:*` compatibility modules —
-//!   59 modules total).
+//!   32 `vael:*` built-in modules, and 30 `node:*` compatibility modules —
+//!   62 modules total).
 //!
 //! # Example
 //!
@@ -50,8 +50,8 @@ pub enum Profile {
     /// 39 `node:*` compatibility modules — 80 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 32 `vael:*` built-ins, and 27
-    /// `node:*` compatibility modules — 59 modules total).
+    /// `console.{log,debug,info,warn,error}`, 32 `vael:*` built-ins, and 30
+    /// `node:*` compatibility modules — 62 modules total).
     Lite,
 }
 
@@ -197,21 +197,17 @@ const VAEL_AGE_DTS: &str = include_str!("../types/vael/age.d.ts");
 const VAEL_AMQP_DTS: &str = include_str!("../types/vael/amqp.d.ts");
 const VAEL_ANSI_DTS: &str = include_str!("../types/vael/ansi.d.ts");
 const VAEL_ARCHIVE_DTS: &str = include_str!("../types/vael/archive.d.ts");
-const VAEL_ARCHIVE_LITE_DTS: &str = include_str!("../types/vael/archive.lite.d.ts");
 const VAEL_ASSERT_DTS: &str = include_str!("../types/vael/assert.d.ts");
 const VAEL_CHARS_DTS: &str = include_str!("../types/vael/chars.d.ts");
 const VAEL_CONCURRENCY_DTS: &str = include_str!("../types/vael/concurrency.d.ts");
 const VAEL_CONSOLE_DTS: &str = include_str!("../types/vael/console.d.ts");
 const VAEL_CRON_DTS: &str = include_str!("../types/vael/cron.d.ts");
 const VAEL_CRYPTO_DTS: &str = include_str!("../types/vael/crypto.d.ts");
-const VAEL_CRYPTO_LITE_DTS: &str = include_str!("../types/vael/crypto-lite.d.ts");
 const VAEL_DB_DTS: &str = include_str!("../types/vael/db.d.ts");
 const VAEL_DB_MIGRATE_DTS: &str = include_str!("../types/vael/db/migrate.d.ts");
 const VAEL_ERROR_DTS: &str = include_str!("../types/vael/error.d.ts");
 const VAEL_EXEC_DTS: &str = include_str!("../types/vael/exec.d.ts");
-const VAEL_EXEC_LITE_DTS: &str = include_str!("../types/vael/exec.lite.d.ts");
 const VAEL_FETCH_DTS: &str = include_str!("../types/vael/fetch.d.ts");
-const VAEL_FETCH_LITE_DTS: &str = include_str!("../types/vael/fetch.lite.d.ts");
 const VAEL_FMT_DTS: &str = include_str!("../types/vael/fmt.d.ts");
 const VAEL_FMT_BYTES_DTS: &str = include_str!("../types/vael/fmt/bytes.d.ts");
 const VAEL_FMT_DURATION_DTS: &str = include_str!("../types/vael/fmt/duration.d.ts");
@@ -231,7 +227,6 @@ const VAEL_RESILIENCE_HTTP_DTS: &str = include_str!("../types/vael/resilience/ht
 const VAEL_RESULTS_DTS: &str = include_str!("../types/vael/results.d.ts");
 const VAEL_SLICES_DTS: &str = include_str!("../types/vael/slices.d.ts");
 const VAEL_SSH_DTS: &str = include_str!("../types/vael/ssh.d.ts");
-const VAEL_SSH_LITE_DTS: &str = include_str!("../types/vael/ssh.lite.d.ts");
 const VAEL_STDIO_DTS: &str = include_str!("../types/vael/stdio.d.ts");
 const VAEL_STRINGS_DTS: &str = include_str!("../types/vael/strings.d.ts");
 const VAEL_TEMPLATE_DTS: &str = include_str!("../types/vael/template.d.ts");
@@ -245,16 +240,13 @@ const NODE_ASSERT_STRICT_DTS: &str = include_str!("../types/node/assert/strict.d
 const NODE_ASYNC_HOOKS_DTS: &str = include_str!("../types/node/async_hooks.d.ts");
 const NODE_BUFFER_DTS: &str = include_str!("../types/node/buffer.d.ts");
 const NODE_CHILD_PROCESS_DTS: &str = include_str!("../types/node/child_process.d.ts");
-const NODE_CHILD_PROCESS_LITE_DTS: &str = include_str!("../types/node/child_process-lite.d.ts");
 const NODE_CONSOLE_DTS: &str = include_str!("../types/node/console.d.ts");
 const NODE_CRYPTO_DTS: &str = include_str!("../types/node/crypto.d.ts");
-const NODE_CRYPTO_LITE_DTS: &str = include_str!("../types/node/crypto-lite.d.ts");
 const NODE_DIAGNOSTICS_CHANNEL_DTS: &str = include_str!("../types/node/diagnostics_channel.d.ts");
 const NODE_DNS_DTS: &str = include_str!("../types/node/dns.d.ts");
 const NODE_DNS_PROMISES_DTS: &str = include_str!("../types/node/dns/promises.d.ts");
 const NODE_EVENTS_DTS: &str = include_str!("../types/node/events.d.ts");
 const NODE_FS_DTS: &str = include_str!("../types/node/fs.d.ts");
-const NODE_FS_LITE_DTS: &str = include_str!("../types/node/fs-lite.d.ts");
 const NODE_FS_PROMISES_DTS: &str = include_str!("../types/node/fs-promises.d.ts");
 const NODE_HTTP_DTS: &str = include_str!("../types/node/http.d.ts");
 const NODE_HTTPS_DTS: &str = include_str!("../types/node/https.d.ts");
@@ -284,7 +276,6 @@ const NODE_URL_DTS: &str = include_str!("../types/node/url.d.ts");
 const NODE_UTIL_DTS: &str = include_str!("../types/node/util.d.ts");
 const NODE_UTIL_TYPES_DTS: &str = include_str!("../types/node/util/types.d.ts");
 const NODE_ZLIB_DTS: &str = include_str!("../types/node/zlib.d.ts");
-const NODE_ZLIB_LITE_DTS: &str = include_str!("../types/node/zlib-lite.d.ts");
 
 const V8_FILES: &[DtsFile] = &[
     DtsFile {
@@ -718,7 +709,7 @@ const LITE_FILES: &[DtsFile] = &[
     DtsFile {
         path: "vael/archive.d.ts",
         specifier: Some("vael:archive"),
-        content: VAEL_ARCHIVE_LITE_DTS,
+        content: VAEL_ARCHIVE_DTS,
     },
     DtsFile {
         path: "vael/assert.d.ts",
@@ -743,7 +734,7 @@ const LITE_FILES: &[DtsFile] = &[
     DtsFile {
         path: "vael/crypto.d.ts",
         specifier: Some("vael:crypto"),
-        content: VAEL_CRYPTO_LITE_DTS,
+        content: VAEL_CRYPTO_DTS,
     },
     DtsFile {
         path: "vael/error.d.ts",
@@ -753,12 +744,12 @@ const LITE_FILES: &[DtsFile] = &[
     DtsFile {
         path: "vael/exec.d.ts",
         specifier: Some("vael:exec"),
-        content: VAEL_EXEC_LITE_DTS,
+        content: VAEL_EXEC_DTS,
     },
     DtsFile {
         path: "vael/fetch.d.ts",
         specifier: Some("vael:fetch"),
-        content: VAEL_FETCH_LITE_DTS,
+        content: VAEL_FETCH_DTS,
     },
     DtsFile {
         path: "vael/fmt.d.ts",
@@ -838,7 +829,7 @@ const LITE_FILES: &[DtsFile] = &[
     DtsFile {
         path: "vael/ssh.d.ts",
         specifier: Some("vael:ssh"),
-        content: VAEL_SSH_LITE_DTS,
+        content: VAEL_SSH_DTS,
     },
     DtsFile {
         path: "vael/strings.d.ts",
@@ -888,7 +879,7 @@ const LITE_FILES: &[DtsFile] = &[
     DtsFile {
         path: "node/child_process.d.ts",
         specifier: Some("node:child_process"),
-        content: NODE_CHILD_PROCESS_LITE_DTS,
+        content: NODE_CHILD_PROCESS_DTS,
     },
     DtsFile {
         path: "node/console.d.ts",
@@ -898,7 +889,7 @@ const LITE_FILES: &[DtsFile] = &[
     DtsFile {
         path: "node/crypto.d.ts",
         specifier: Some("node:crypto"),
-        content: NODE_CRYPTO_LITE_DTS,
+        content: NODE_CRYPTO_DTS,
     },
     DtsFile {
         path: "node/diagnostics_channel.d.ts",
@@ -913,7 +904,12 @@ const LITE_FILES: &[DtsFile] = &[
     DtsFile {
         path: "node/fs.d.ts",
         specifier: Some("node:fs"),
-        content: NODE_FS_LITE_DTS,
+        content: NODE_FS_DTS,
+    },
+    DtsFile {
+        path: "node/fs-promises.d.ts",
+        specifier: Some("node:fs/promises"),
+        content: NODE_FS_PROMISES_DTS,
     },
     DtsFile {
         path: "node/module.d.ts",
@@ -981,6 +977,16 @@ const LITE_FILES: &[DtsFile] = &[
         content: NODE_STRING_DECODER_DTS,
     },
     DtsFile {
+        path: "node/timers.d.ts",
+        specifier: Some("node:timers"),
+        content: NODE_TIMERS_DTS,
+    },
+    DtsFile {
+        path: "node/timers/promises.d.ts",
+        specifier: Some("node:timers/promises"),
+        content: NODE_TIMERS_PROMISES_DTS,
+    },
+    DtsFile {
         path: "node/tty.d.ts",
         specifier: Some("node:tty"),
         content: NODE_TTY_LITE_DTS,
@@ -1003,7 +1009,7 @@ const LITE_FILES: &[DtsFile] = &[
     DtsFile {
         path: "node/zlib.d.ts",
         specifier: Some("node:zlib"),
-        content: NODE_ZLIB_LITE_DTS,
+        content: NODE_ZLIB_DTS,
     },
 ];
 
@@ -1150,21 +1156,6 @@ const ARCHIVE_EXPORTS: ModuleExports = ModuleExports {
     has_default: false,
 };
 
-const ARCHIVE_LITE_EXPORTS: ModuleExports = ModuleExports {
-    specifier: "vael:archive",
-    exports: &[
-        "ArchiveError",
-        "createSync",
-        "detectFormat",
-        "extractSync",
-        "listSync",
-        "packBytesSync",
-        "readEntrySync",
-        "unpackBytesSync",
-    ],
-    has_default: false,
-};
-
 const ASSERT_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:assert",
     exports: &[
@@ -1275,31 +1266,6 @@ const CRYPTO_EXPORTS: ModuleExports = ModuleExports {
     has_default: false,
 };
 
-const CRYPTO_LITE_EXPORTS: ModuleExports = ModuleExports {
-    specifier: "vael:crypto",
-    exports: &[
-        "generateEnvelopeKey",
-        "randomBytes",
-        "encrypt",
-        "decrypt",
-        "createEncryptor",
-        "createDecryptor",
-        "createHash",
-        "createHmac",
-        "pbkdf2",
-        "bcryptHash",
-        "bcryptVerify",
-        "shamirSplit",
-        "shamirCombine",
-        "blake3",
-        "blake3Keyed",
-        "blake3DeriveKey",
-        "blake2b",
-        "blake2s",
-    ],
-    has_default: false,
-};
-
 const DB_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:db",
     exports: &[
@@ -1385,28 +1351,6 @@ const EXEC_EXPORTS: ModuleExports = ModuleExports {
     has_default: false,
 };
 
-const EXEC_LITE_EXPORTS: ModuleExports = ModuleExports {
-    specifier: "vael:exec",
-    exports: &[
-        "Command",
-        "CommandError",
-        "FileLock",
-        "NotFoundOnPathError",
-        "Output",
-        "PathFinder",
-        "addLogger",
-        "clearLoggers",
-        "cmd",
-        "execSync",
-        "lockFileSync",
-        "pathFinder",
-        "runSync",
-        "whichAllSync",
-        "whichSync",
-    ],
-    has_default: false,
-};
-
 const FETCH_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:fetch",
     exports: &[
@@ -1416,12 +1360,6 @@ const FETCH_EXPORTS: ModuleExports = ModuleExports {
         "download",
         "downloadSync",
     ],
-    has_default: false,
-};
-
-const FETCH_LITE_EXPORTS: ModuleExports = ModuleExports {
-    specifier: "vael:fetch",
-    exports: &["FetchError", "fetchSync", "downloadSync"],
     has_default: false,
 };
 
@@ -1698,18 +1636,6 @@ const SSH_EXPORTS: ModuleExports = ModuleExports {
     has_default: false,
 };
 
-const SSH_LITE_EXPORTS: ModuleExports = ModuleExports {
-    specifier: "vael:ssh",
-    exports: &[
-        "MAX_COMMAND_BYTES",
-        "MAX_OUTPUT_BYTES",
-        "DEFAULT_CONNECT_TIMEOUT_MS",
-        "DEFAULT_EXEC_TIMEOUT_MS",
-        "connectSync",
-    ],
-    has_default: false,
-};
-
 const STDIO_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:stdio",
     exports: &["MAX_BYTES", "Readable", "Writable", "stdout", "stderr"],
@@ -1844,12 +1770,6 @@ const NODE_CHILD_PROCESS_EXPORTS: ModuleExports = ModuleExports {
     has_default: true,
 };
 
-const NODE_CHILD_PROCESS_LITE_EXPORTS: ModuleExports = ModuleExports {
-    specifier: "node:child_process",
-    exports: &["spawnSync", "execFileSync"],
-    has_default: true,
-};
-
 const NODE_CONSOLE_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:console",
     exports: &[
@@ -1896,29 +1816,6 @@ const NODE_CRYPTO_EXPORTS: ModuleExports = ModuleExports {
         "randomInt",
         "randomFillSync",
         "randomFill",
-        "getHashes",
-        "webcrypto",
-        "constants",
-    ],
-    has_default: true,
-};
-
-const NODE_CRYPTO_LITE_EXPORTS: ModuleExports = ModuleExports {
-    specifier: "node:crypto",
-    exports: &[
-        "randomBytes",
-        "randomUUID",
-        "createHash",
-        "createHmac",
-        "pbkdf2Sync",
-        "timingSafeEqual",
-        "createCipheriv",
-        "createDecipheriv",
-        "scryptSync",
-        "hkdfSync",
-        "hash",
-        "randomInt",
-        "randomFillSync",
         "getHashes",
         "webcrypto",
         "constants",
@@ -2103,41 +2000,6 @@ const NODE_FS_EXPORTS: ModuleExports = ModuleExports {
         "watch",
         "constants",
         "promises",
-    ],
-    has_default: true,
-};
-
-const NODE_FS_LITE_EXPORTS: ModuleExports = ModuleExports {
-    specifier: "node:fs",
-    exports: &[
-        "readFileSync",
-        "writeFileSync",
-        "appendFileSync",
-        "existsSync",
-        "statSync",
-        "lstatSync",
-        "readdirSync",
-        "mkdirSync",
-        "rmSync",
-        "unlinkSync",
-        "renameSync",
-        "copyFileSync",
-        "realpathSync",
-        "mkdtempSync",
-        "openSync",
-        "readSync",
-        "writeSync",
-        "closeSync",
-        "fstatSync",
-        "fsyncSync",
-        "ftruncateSync",
-        "truncateSync",
-        "accessSync",
-        "symlinkSync",
-        "readlinkSync",
-        "chmodSync",
-        "cpSync",
-        "constants",
     ],
     has_default: true,
 };
@@ -2637,23 +2499,6 @@ const NODE_ZLIB_EXPORTS: ModuleExports = ModuleExports {
     has_default: true,
 };
 
-const NODE_ZLIB_LITE_EXPORTS: ModuleExports = ModuleExports {
-    specifier: "node:zlib",
-    exports: &[
-        "gzipSync",
-        "gunzipSync",
-        "deflateSync",
-        "inflateSync",
-        "deflateRawSync",
-        "inflateRawSync",
-        "unzipSync",
-        "crc32",
-        "constants",
-        "codes",
-    ],
-    has_default: true,
-};
-
 const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     AGE_EXPORTS,
     AMQP_EXPORTS,
@@ -2739,15 +2584,15 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
 
 const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     ANSI_EXPORTS,
-    ARCHIVE_LITE_EXPORTS,
+    ARCHIVE_EXPORTS,
     ASSERT_EXPORTS,
     CHARS_EXPORTS,
     CONCURRENCY_EXPORTS,
     CONSOLE_EXPORTS,
-    CRYPTO_LITE_EXPORTS,
+    CRYPTO_EXPORTS,
     ERROR_EXPORTS,
-    EXEC_LITE_EXPORTS,
-    FETCH_LITE_EXPORTS,
+    EXEC_EXPORTS,
+    FETCH_EXPORTS,
     FMT_EXPORTS,
     FMT_BYTES_EXPORTS,
     FMT_DURATION_EXPORTS,
@@ -2763,7 +2608,7 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     RESILIENCE_HTTP_EXPORTS,
     RESULTS_EXPORTS,
     SLICES_EXPORTS,
-    SSH_LITE_EXPORTS,
+    SSH_EXPORTS,
     STRINGS_EXPORTS,
     TEMPLATE_EXPORTS,
     TEST_EXPORTS,
@@ -2773,12 +2618,13 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_ASSERT_EXPORTS,
     NODE_ASSERT_STRICT_EXPORTS,
     NODE_BUFFER_EXPORTS,
-    NODE_CHILD_PROCESS_LITE_EXPORTS,
+    NODE_CHILD_PROCESS_EXPORTS,
     NODE_CONSOLE_EXPORTS,
-    NODE_CRYPTO_LITE_EXPORTS,
+    NODE_CRYPTO_EXPORTS,
     NODE_DIAGNOSTICS_CHANNEL_EXPORTS,
     NODE_EVENTS_EXPORTS,
-    NODE_FS_LITE_EXPORTS,
+    NODE_FS_EXPORTS,
+    NODE_FS_PROMISES_EXPORTS,
     NODE_MODULE_EXPORTS,
     NODE_OS_EXPORTS,
     NODE_PATH_EXPORTS,
@@ -2792,11 +2638,13 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_STREAM_PROMISES_EXPORTS,
     NODE_STREAM_WEB_EXPORTS,
     NODE_STRING_DECODER_EXPORTS,
+    NODE_TIMERS_EXPORTS,
+    NODE_TIMERS_PROMISES_EXPORTS,
     NODE_TTY_LITE_EXPORTS,
     NODE_URL_EXPORTS,
     NODE_UTIL_EXPORTS,
     NODE_UTIL_TYPES_EXPORTS,
-    NODE_ZLIB_LITE_EXPORTS,
+    NODE_ZLIB_EXPORTS,
 ];
 
 /// Returns all embedded `.d.ts` files for `profile`, suitable for release

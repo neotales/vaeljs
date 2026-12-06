@@ -340,6 +340,13 @@ declare module "vael:fs" {
    * @returns Snapshot `FileInfo` metadata.
    * @throws {TypeError} on wrong argument types.
    * @throws {Error} with `code: FsErrorCode` (`VAEL_FS_NOT_FOUND` if missing or dangling symlink).
+   * @example
+   * ```ts
+   * import { stat } from "vael:fs";
+   *
+   * const info = stat("README.md");
+   * console.log(info.isFile, info.size, info.modifiedMs);
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function stat(path: string): FileInfo;
@@ -355,6 +362,13 @@ declare module "vael:fs" {
    * @returns Snapshot `FileInfo` metadata for the entry itself.
    * @throws {TypeError} on wrong argument types.
    * @throws {Error} with `code: FsErrorCode`.
+   * @example
+   * ```ts
+   * import { lstat } from "vael:fs";
+   *
+   * const info = lstat("README.md");
+   * console.log(info.isSymlink, info.readonly);
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function lstat(path: string): FileInfo;
@@ -392,6 +406,12 @@ declare module "vael:fs" {
    * @param options Optional `{ recursive }` flag.
    * @throws {TypeError} on wrong argument types.
    * @throws {Error} with `code: FsErrorCode`.
+   * @example
+   * ```ts
+   * import { mkdir } from "vael:fs";
+   *
+   * mkdir("/tmp/vael-build/assets", { recursive: true });
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function mkdir(path: string, options?: MkdirOptions): void;
@@ -407,6 +427,12 @@ declare module "vael:fs" {
    * @param options Optional `{ recursive }` flag.
    * @throws {TypeError} on wrong argument types.
    * @throws {Error} with `code: FsErrorCode`.
+   * @example
+   * ```ts
+   * import { remove } from "vael:fs";
+   *
+   * remove("/tmp/vael-build", { recursive: true });
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function remove(path: string, options?: RemoveOptions): void;
@@ -418,6 +444,12 @@ declare module "vael:fs" {
    * @param to Destination path.
    * @throws {TypeError} on wrong argument types.
    * @throws {Error} with `code: FsErrorCode`.
+   * @example
+   * ```ts
+   * import { rename } from "vael:fs";
+   *
+   * rename("/tmp/draft.txt", "/tmp/published.txt");
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function rename(from: string, to: string): void;
@@ -434,6 +466,12 @@ declare module "vael:fs" {
    * @param options Optional `{ overwrite }` flag.
    * @throws {TypeError} on wrong argument types.
    * @throws {Error} with `code: FsErrorCode` (`VAEL_FS_IS_A_DIRECTORY` if `from` is a directory).
+   * @example
+   * ```ts
+   * import { copyFile } from "vael:fs";
+   *
+   * copyFile("/tmp/source.bin", "/tmp/backup.bin", { overwrite: true });
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function copyFile(from: string, to: string, options?: CopyOptions): void;
@@ -446,6 +484,12 @@ declare module "vael:fs" {
    * @returns Canonical absolute path string.
    * @throws {TypeError} on wrong argument types.
    * @throws {Error} with `code: FsErrorCode`.
+   * @example
+   * ```ts
+   * import { realpath } from "vael:fs";
+   *
+   * console.log(realpath("./README.md"));
+   * ```
    * @since 0.0.0-alpha.0
    */
   export function realpath(path: string): string;

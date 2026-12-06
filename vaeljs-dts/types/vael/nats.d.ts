@@ -55,6 +55,13 @@ declare module "vael:nats" {
      *
      * @param code Machine-readable `NatsErrorCode`.
      * @param message Human-readable redacted error description.
+     * @example
+     * ```ts
+     * import { NatsError } from "vael:nats";
+     *
+     * const err = new NatsError("VAEL_NATS_TIMEOUT", "Request timed out");
+     * console.log(err.name, err.code, err.message);
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(code: NatsErrorCode, message: string);
@@ -138,19 +145,114 @@ declare module "vael:nats" {
     readonly headers?: Record<string, readonly string[]>;
     /** Optional NATS status code (e.g., `503` for no-responders). @since 0.0.0-alpha.2 */
     readonly status?: number;
-    /** Decode `data` as UTF-8 text. @since 0.0.0-alpha.2 */
+    /**
+     * Decode `data` as UTF-8 text.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * const sub = nc.subscribe("logs", { max: 1 });
+     * const msg = await sub.next();
+     * if (msg) console.log(msg.string());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     string(): string;
-    /** Decode `data` as UTF-8 and parse as JSON. @since 0.0.0-alpha.2 */
+    /**
+     * Decode `data` as UTF-8 and parse as JSON.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * const reply = await nc.request("math.add", JSON.stringify({ a: 2, b: 3 }));
+     * console.log(reply.json<{ sum: number }>().sum);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     json<T = unknown>(): T;
-    /** Publish a reply to `msg.reply`. Throws `NatsError` if no `reply` is present. @since 0.0.0-alpha.2 */
+    /**
+     * Publish a reply to `msg.reply`. Throws `NatsError` if no `reply` is present.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * const sub = nc.subscribe("ping");
+     * const msg = await sub.next();
+     * if (msg) await msg.respond("pong");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     respond(payload?: string | Uint8Array, options?: NatsPublishOptions): Promise<void>;
-    /** Send a JetStream positive acknowledgment (`+ACK`) if `reply` is present. @since 0.0.0-alpha.2 */
+    /**
+     * Send a JetStream positive acknowledgment (`+ACK`) if `reply` is present.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * const msgs = await nc.jetstream().fetch("ORDERS", "worker", { maxMessages: 1 });
+     * for (const msg of msgs) {
+     *   await msg.ack();
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     ack(): Promise<void>;
-    /** Send a JetStream negative acknowledgment (`-NAK`) if `reply` is present. @since 0.0.0-alpha.2 */
+    /**
+     * Send a JetStream negative acknowledgment (`-NAK`) if `reply` is present.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * const msgs = await nc.jetstream().fetch("ORDERS", "worker", { maxMessages: 1 });
+     * for (const msg of msgs) {
+     *   await msg.nak();
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     nak(): Promise<void>;
-    /** Send a JetStream terminal acknowledgment (`+TERM`) if `reply` is present. @since 0.0.0-alpha.2 */
+    /**
+     * Send a JetStream terminal acknowledgment (`+TERM`) if `reply` is present.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * const msgs = await nc.jetstream().fetch("ORDERS", "worker", { maxMessages: 1 });
+     * for (const msg of msgs) {
+     *   await msg.term();
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     term(): Promise<void>;
-    /** Notify JetStream that work is still in progress (`+WPI`) to reset ack wait if `reply` is present. @since 0.0.0-alpha.2 */
+    /**
+     * Notify JetStream that work is still in progress (`+WPI`) to reset ack wait if `reply` is present.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * const msgs = await nc.jetstream().fetch("ORDERS", "worker", { maxMessages: 1 });
+     * for (const msg of msgs) {
+     *   await msg.inProgress();
+     *   await msg.ack();
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     inProgress(): Promise<void>;
   }
 
@@ -160,11 +262,50 @@ declare module "vael:nats" {
    * @since 0.0.0-alpha.2
    */
   export interface NatsSubscription {
-    /** Await the next delivered message, or `null` once unsubscribed or exhausted. @since 0.0.0-alpha.2 */
+    /**
+     * Await the next delivered message, or `null` once unsubscribed or exhausted.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * const sub = nc.subscribe("events.created", { max: 1 });
+     * const msg = await sub.next();
+     * console.log(msg?.string());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     next(): Promise<NatsMessage | null>;
-    /** Unsubscribe and stop receiving further messages. @since 0.0.0-alpha.2 */
+    /**
+     * Unsubscribe and stop receiving further messages.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * const sub = nc.subscribe("events.*");
+     * await sub.unsubscribe();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     unsubscribe(): Promise<void>;
-    /** Iterate asynchronously over incoming messages (`for await (const msg of sub)`). @since 0.0.0-alpha.2 */
+    /**
+     * Iterate asynchronously over incoming messages (`for await (const msg of sub)`).
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * const sub = nc.subscribe("events.*", { max: 3 });
+     * for await (const msg of sub) {
+     *   console.log(msg.subject, msg.string());
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     [Symbol.asyncIterator](): AsyncIterableIterator<NatsMessage>;
   }
 
@@ -212,24 +353,108 @@ declare module "vael:nats" {
    * @since 0.0.0-alpha.2
    */
   export interface JetStreamClient {
-    /** Publish a message to a JetStream subject and await server acknowledgment. @since 0.0.0-alpha.2 */
+    /**
+     * Publish a message to a JetStream subject and await server acknowledgment.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * const js = nc.jetstream();
+     * const ack = await js.publish("orders.new", JSON.stringify({ id: 7 }), {
+     *   msgId: "order-7",
+     * });
+     * console.log(ack.stream, ack.seq, ack.duplicate);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     publish(
       subject: string,
       payload?: string | Uint8Array,
       options?: JetStreamPublishOptions,
     ): Promise<JetStreamAck>;
-    /** Retrieve JetStream stream metadata via `$JS.API.STREAM.INFO`. @since 0.0.0-alpha.2 */
+    /**
+     * Retrieve JetStream stream metadata via `$JS.API.STREAM.INFO`.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * const info = await nc.jetstream().streamInfo("ORDERS");
+     * console.log(info.state);
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     streamInfo(stream: string): Promise<Record<string, unknown>>;
-    /** Create or update a JetStream stream via `$JS.API.STREAM.CREATE`. @since 0.0.0-alpha.2 */
+    /**
+     * Create or update a JetStream stream via `$JS.API.STREAM.CREATE`.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * await nc.jetstream().createStream({
+     *   name: "ORDERS",
+     *   subjects: ["orders.*"],
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     createStream(config: Record<string, unknown>): Promise<Record<string, unknown>>;
-    /** Delete a JetStream stream via `$JS.API.STREAM.DELETE`. @since 0.0.0-alpha.2 */
+    /**
+     * Delete a JetStream stream via `$JS.API.STREAM.DELETE`.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * await nc.jetstream().deleteStream("ORDERS");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     deleteStream(stream: string): Promise<Record<string, unknown>>;
-    /** Create or update a JetStream durable/ephemeral consumer. @since 0.0.0-alpha.2 */
+    /**
+     * Create or update a JetStream durable/ephemeral consumer.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * await nc.jetstream().createConsumer("ORDERS", {
+     *   durable_name: "worker",
+     *   ack_policy: "explicit",
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     createConsumer(
       stream: string,
       config: Record<string, unknown>,
     ): Promise<Record<string, unknown>>;
-    /** Pull up to `options.maxMessages` messages from a JetStream pull consumer. @since 0.0.0-alpha.2 */
+    /**
+     * Pull up to `options.maxMessages` messages from a JetStream pull consumer.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * const batch = await nc.jetstream().fetch("ORDERS", "worker", {
+     *   maxMessages: 10,
+     *   expiresMs: 2_000,
+     * });
+     * for (const msg of batch) {
+     *   console.log(msg.subject, msg.string());
+     *   await msg.ack();
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     fetch(
       stream: string,
       consumer: string,
@@ -243,27 +468,113 @@ declare module "vael:nats" {
    * @since 0.0.0-alpha.2
    */
   export interface NatsClient {
-    /** Publish `payload` to `subject`. @since 0.0.0-alpha.2 */
+    /**
+     * Publish `payload` to `subject`.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * await nc.publish("jobs.created", JSON.stringify({ id: 1 }), {
+     *   headers: { "x-trace-id": "abc" },
+     * });
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     publish(
       subject: string,
       payload?: string | Uint8Array,
       options?: NatsPublishOptions,
     ): Promise<void>;
-    /** Send a request to `subject` and await a single `NatsMessage` reply. @since 0.0.0-alpha.2 */
+    /**
+     * Send a request to `subject` and await a single `NatsMessage` reply.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * const reply = await nc.request("auth.verify", "token-123", { timeoutMs: 2_000 });
+     * console.log(reply.json());
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     request(
       subject: string,
       payload?: string | Uint8Array,
       options?: NatsRequestOptions,
     ): Promise<NatsMessage>;
-    /** Synchronously create a subscription to `subject` (supporting `*` and `>` wildcards). @since 0.0.0-alpha.2 */
+    /**
+     * Synchronously create a subscription to `subject` (supporting `*` and `>` wildcards).
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * const sub = nc.subscribe("jobs.*", { queue: "workers" });
+     * for await (const msg of sub) {
+     *   console.log(msg.subject, msg.string());
+     * }
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     subscribe(subject: string, options?: NatsSubscribeOptions): NatsSubscription;
-    /** Send `PING` and await `PONG` round-trip to flush outbound frames. @since 0.0.0-alpha.2 */
+    /**
+     * Send `PING` and await `PONG` round-trip to flush outbound frames.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * await nc.publish("audit.events", "boot");
+     * await nc.flush();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     flush(): Promise<void>;
-    /** Return a `JetStreamClient` bound to this NATS connection. @since 0.0.0-alpha.2 */
+    /**
+     * Return a `JetStreamClient` bound to this NATS connection.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * const js = nc.jetstream();
+     * await js.publish("orders.paid", "order-1");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     jetstream(): JetStreamClient;
-    /** Close the NATS connection immediately. Idempotent. @since 0.0.0-alpha.2 */
+    /**
+     * Close the NATS connection immediately. Idempotent.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * const nc = await connect({ host: "127.0.0.1" });
+     * await nc.flush();
+     * await nc.close();
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     close(): Promise<void>;
-    /** Close the connection asynchronously when disposed via `await using`. @since 0.0.0-alpha.2 */
+    /**
+     * Close the connection asynchronously when disposed via `await using`.
+     *
+     * @example
+     * ```ts
+     * import { connect } from "vael:nats";
+     *
+     * await using nc = await connect({ host: "127.0.0.1" });
+     * await nc.publish("heartbeat", "ok");
+     * ```
+     * @since 0.0.0-alpha.2
+     */
     [Symbol.asyncDispose](): Promise<void>;
   }
 
@@ -274,6 +585,28 @@ declare module "vael:nats" {
    * @returns Promise resolving to a connected `NatsClient`.
    * @throws {TypeError} on invalid argument types.
    * @throws {NatsError} on connection, authentication, TLS, or timeout failures.
+   * @example
+   * ```ts
+   * import { connect } from "vael:nats";
+   *
+   * await using nc = await connect({ host: "127.0.0.1", port: 4222 });
+   * await nc.publish("greetings", "hello");
+   * await nc.flush();
+   * ```
+   * @example
+   * ```ts
+   * import { connect } from "vael:nats";
+   *
+   * await using nc = await connect({
+   *   host: "nats.example.internal",
+   *   port: 4222,
+   *   tls: true,
+   *   token: "s3cr3t",
+   *   name: "billing-service",
+   *   requestTimeoutMs: 5_000,
+   * });
+   * console.log((await nc.request("health")).string());
+   * ```
    * @since 0.0.0-alpha.2
    */
   export function connect(options: NatsConnectOptions): Promise<NatsClient>;

@@ -5,7 +5,6 @@
 #[cfg(feature = "virtual-fs")]
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-#[cfg(any(feature = "remote", feature = "npm", feature = "virtual-fs"))]
 use std::rc::Rc;
 
 use rquickjs::{
@@ -16,9 +15,12 @@ use rquickjs::{
 use url::Url;
 #[cfg(feature = "manifest")]
 use vaeljs_manifest::{ImportResolver, NormalizedSpecifier, ResolvedImport};
+use vaeljs_module_policy::host::HostModule;
 use vaeljs_module_policy::{ModuleFormat, is_path_specifier, module_format};
 #[cfg(feature = "remote")]
 use vaeljs_remote::{display_url, github_url};
+
+use crate::host_bridge::{NATIVE_HOST_OPS_SPECIFIER, generate_native_module_source};
 
 #[cfg(feature = "npm")]
 use crate::npm_loader::{NpmLoader, NpmReferrerAction, ProjectTarget};
@@ -197,6 +199,14 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
     if name == crate::crypto::SPECIFIER {
         return Some(crate::crypto::SPECIFIER);
     }
+    #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
+    if name == vaeljs_builtins::db::SPECIFIER {
+        return Some(vaeljs_builtins::db::SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
+    if name == vaeljs_builtins::db::MIGRATE_SPECIFIER {
+        return Some(vaeljs_builtins::db::MIGRATE_SPECIFIER);
+    }
     #[cfg(feature = "vael-exec")]
     if name == crate::exec::SPECIFIER {
         return Some(crate::exec::SPECIFIER);
@@ -252,9 +262,107 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
     None
 }
 
+/// Precompiled descriptor for a single validated embedder [`HostModule`].
+#[derive(Clone)]
+pub(super) struct HostModuleEntry {
+    pub(super) specifier: String,
+    pub(super) allow_override_builtin: bool,
+    pub(super) native_specifier: String,
+    pub(super) native_source: String,
+    pub(super) wrapper_source: String,
+}
+
+/// Collection of validated embedder [`HostModule`]s served by [`FileResolver`]
+/// and [`FileLoader`].
+#[derive(Clone, Default)]
+pub(super) struct HostModuleTable {
+    entries: Rc<Vec<HostModuleEntry>>,
+}
+
+impl HostModuleTable {
+    pub(super) fn from_modules(modules: &[HostModule]) -> Self {
+        let entries = modules
+            .iter()
+            .enumerate()
+            .map(|(idx, module)| {
+                let module_id = u32::try_from(idx).expect("host module count fits u32");
+                let native_specifier = module.native_specifier();
+                let native_source = generate_native_module_source(module_id, module);
+                let wrapper_source = module
+                    .esm_wrapper()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| module.generate_default_esm_wrapper());
+                HostModuleEntry {
+                    specifier: module.specifier().to_owned(),
+                    allow_override_builtin: module.allows_override_builtin(),
+                    native_specifier,
+                    native_source,
+                    wrapper_source,
+                }
+            })
+            .collect();
+        Self {
+            entries: Rc::new(entries),
+        }
+    }
+
+    pub(super) fn find_by_specifier(
+        &self,
+        specifier: &str,
+        override_only: Option<bool>,
+    ) -> Option<&HostModuleEntry> {
+        let match_override = |entry: &HostModuleEntry| match override_only {
+            Some(expected) => entry.allow_override_builtin == expected,
+            None => true,
+        };
+
+        if let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| match_override(entry) && entry.specifier == specifier)
+        {
+            return Some(entry);
+        }
+
+        // Case-insensitive `vael:` scheme matching without URL parser whitespace trimming.
+        let (scheme, path) = specifier.split_once(':')?;
+        if !scheme.eq_ignore_ascii_case("vael") {
+            return None;
+        }
+        if path
+            .chars()
+            .any(|character| character == ' ' || character.is_ascii_control())
+        {
+            return None;
+        }
+        self.entries.iter().find(|entry| {
+            match_override(entry)
+                && entry
+                    .specifier
+                    .strip_prefix("vael:")
+                    .is_some_and(|entry_path| entry_path == path)
+        })
+    }
+
+    pub(super) fn find_native(&self, native_specifier: &str) -> Option<&HostModuleEntry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.native_specifier == native_specifier)
+    }
+
+    pub(super) fn has_specifier(&self, specifier: &str) -> bool {
+        self.find_by_specifier(specifier, None).is_some()
+    }
+
+    pub(super) fn entries(&self) -> &[HostModuleEntry] {
+        &self.entries
+    }
+}
+
 /// Resolves relative paths, absolute paths, `file:` URLs, optional `vael.jsonc`
 /// import-map/workspace entries, optional `https:`/`gh:`/`jsr:` remote modules,
-/// optional `npm:`/`package.json` modules, and shared `vael:`/`node:` built-ins.
+/// optional `npm:`/`package.json` modules, embedder [`HostModule`]s, and shared
+/// `vael:`/`node:` built-ins.
 pub(super) struct FileResolver {
     #[cfg(feature = "manifest")]
     import_resolver: Option<ImportResolver>,
@@ -265,6 +373,7 @@ pub(super) struct FileResolver {
     #[cfg(feature = "virtual-fs")]
     virtual_fs: Option<Rc<RefCell<crate::virtual_fs::VirtualFs>>>,
     node_compat: bool,
+    host_modules: HostModuleTable,
 }
 
 impl FileResolver {
@@ -276,6 +385,7 @@ impl FileResolver {
             Rc<RefCell<crate::virtual_fs::VirtualFs>>,
         >,
         node_compat: bool,
+        host_modules: HostModuleTable,
     ) -> Self {
         Self {
             #[cfg(feature = "manifest")]
@@ -287,6 +397,7 @@ impl FileResolver {
             #[cfg(feature = "virtual-fs")]
             virtual_fs,
             node_compat,
+            host_modules,
         }
     }
 
@@ -468,15 +579,22 @@ impl FileResolver {
         })?;
         match self.npm.resolve_from_npm_referrer(&referrer_url, name) {
             Ok(NpmReferrerAction::ResolvedUrl(url)) => Ok(url.to_string()),
-            Ok(NpmReferrerAction::DelegateVaelBuiltin(spec)) => resolve_vael_builtin(&spec)
-                .map(str::to_owned)
-                .ok_or_else(|| {
-                    Error::new_resolving_message(
-                        display_referrer(base),
-                        display_specifier(name),
-                        format!("cannot resolve `{}`", display_specifier(&spec)),
-                    )
-                }),
+            Ok(NpmReferrerAction::DelegateVaelBuiltin(spec)) => {
+                if let Some(entry) = self.host_modules.find_by_specifier(&spec, Some(true)) {
+                    return Ok(entry.specifier.clone());
+                }
+                if let Some(canonical) = resolve_vael_builtin(&spec) {
+                    return Ok(canonical.to_owned());
+                }
+                if let Some(entry) = self.host_modules.find_by_specifier(&spec, Some(false)) {
+                    return Ok(entry.specifier.clone());
+                }
+                Err(Error::new_resolving_message(
+                    display_referrer(base),
+                    display_specifier(name),
+                    format!("cannot resolve `{}`", display_specifier(&spec)),
+                ))
+            }
             Ok(NpmReferrerAction::DelegateNodeBuiltin(node_spec)) => {
                 #[cfg(feature = "node-compat")]
                 if self.node_compat
@@ -557,6 +675,31 @@ impl Resolver for FileResolver {
     ) -> Result<String> {
         reject_attributes(base, name, attributes)?;
 
+        // 0a. Referrer-locked internal `vael-host-native:*` modules.
+        if is_scheme_ci(name, "vael-host-native") {
+            if name == NATIVE_HOST_OPS_SPECIFIER && self.host_modules.find_native(base).is_some() {
+                return Ok(NATIVE_HOST_OPS_SPECIFIER.to_owned());
+            }
+            if let Some(entry) = self.host_modules.find_native(name)
+                && base == entry.specifier
+            {
+                return Ok(entry.native_specifier.clone());
+            }
+            return Err(Error::new_resolving_message(
+                display_referrer(base),
+                display_specifier(name),
+                format!(
+                    "access denied for `{}`: internal host native module may only be imported by its owning host module wrapper",
+                    display_specifier(name)
+                ),
+            ));
+        }
+
+        // 0b. Opt-in `HostModule` built-in overrides (checked before built-ins & virtual-fs).
+        if let Some(entry) = self.host_modules.find_by_specifier(name, Some(true)) {
+            return Ok(entry.specifier.clone());
+        }
+
         // 1. Canonical `vael:*` (case-insensitive scheme) and `node:*` built-ins.
         #[cfg(feature = "virtual-fs")]
         if self.virtual_fs.is_some()
@@ -566,7 +709,10 @@ impl Resolver for FileResolver {
             if path == "fs" {
                 return Ok(crate::virtual_fs::SPECIFIER.to_owned());
             }
-            if matches!(path, "archive" | "exec" | "fetch" | "fs/acl" | "ssh") {
+            if matches!(
+                path,
+                "archive" | "db" | "db/migrate" | "exec" | "fetch" | "fs/acl" | "ssh"
+            ) {
                 return Err(Error::new_resolving_message(
                     display_referrer(base),
                     display_specifier(name),
@@ -579,7 +725,7 @@ impl Resolver for FileResolver {
         if let Some(canonical) = resolve_vael_builtin(name) {
             return Ok(canonical.to_owned());
         }
-        if is_scheme_ci(name, "vael") {
+        if !self.host_modules.has_specifier(name) && is_scheme_ci(name, "vael") {
             return Err(Error::new_resolving_message(
                 display_referrer(base),
                 display_specifier(name),
@@ -598,6 +744,23 @@ impl Resolver for FileResolver {
                 display_specifier(name),
                 node_unsupported_reason(self.node_compat),
             ));
+        }
+
+        // Non-override embedder `HostModule`s (checked before virtual-fs, npm,
+        // `vael.jsonc`, and `package.json` so manifests cannot shadow host modules).
+        // `npm://` referrers are handled separately so their CAS graph stays isolated.
+        let is_npm_ref = {
+            #[cfg(feature = "npm")]
+            {
+                is_npm_referrer(base)
+            }
+            #[cfg(not(feature = "npm"))]
+            {
+                false
+            }
+        };
+        if !is_npm_ref && let Some(entry) = self.host_modules.find_by_specifier(name, Some(false)) {
+            return Ok(entry.specifier.clone());
         }
 
         // 1b. Bounded in-memory virtual filesystem (never touches host `std::fs`).
@@ -1006,6 +1169,7 @@ pub(super) struct FileLoader {
     pub(super) node_compat: bool,
     #[cfg_attr(not(feature = "typescript"), allow(dead_code))]
     max_ts_file_bytes: Option<usize>,
+    host_modules: HostModuleTable,
 }
 
 impl FileLoader {
@@ -1017,6 +1181,7 @@ impl FileLoader {
         >,
         node_compat: bool,
         max_ts_file_bytes: Option<usize>,
+        host_modules: HostModuleTable,
     ) -> Self {
         Self {
             #[cfg(feature = "remote")]
@@ -1027,6 +1192,7 @@ impl FileLoader {
             virtual_fs,
             node_compat,
             max_ts_file_bytes,
+            host_modules,
         }
     }
 }
@@ -1054,6 +1220,15 @@ impl Loader for FileLoader {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> Result<Module<'js, Declared>> {
+        if name == NATIVE_HOST_OPS_SPECIFIER {
+            return Module::declare_def::<crate::host_bridge::HostOpsModule, _>(ctx.clone(), name);
+        }
+        if let Some(entry) = self.host_modules.find_native(name) {
+            return Module::declare(ctx.clone(), name, entry.native_source.as_str());
+        }
+        if let Some(entry) = self.host_modules.find_by_specifier(name, Some(true)) {
+            return Module::declare(ctx.clone(), name, entry.wrapper_source.as_str());
+        }
         #[cfg(feature = "node-compat")]
         if self.node_compat
             && let Some(canonical) = crate::node_compat::resolve_specifier(name)
@@ -1064,7 +1239,13 @@ impl Loader for FileLoader {
         if self.virtual_fs.is_some()
             && matches!(
                 name,
-                "vael:archive" | "vael:exec" | "vael:fetch" | "vael:fs/acl" | "vael:ssh"
+                "vael:archive"
+                    | "vael:db"
+                    | "vael:db/migrate"
+                    | "vael:exec"
+                    | "vael:fetch"
+                    | "vael:fs/acl"
+                    | "vael:ssh"
             )
         {
             return Err(Error::new_loading_message(
@@ -1079,6 +1260,14 @@ impl Loader for FileLoader {
         #[cfg(feature = "vael-crypto")]
         if name == crate::crypto::SPECIFIER {
             return Module::declare_def::<crate::crypto::CryptoModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
+        if name == vaeljs_builtins::db::SPECIFIER {
+            return Module::declare(ctx.clone(), name, vaeljs_builtins::db::ESM_SOURCE);
+        }
+        #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
+        if name == vaeljs_builtins::db::MIGRATE_SPECIFIER {
+            return Module::declare(ctx.clone(), name, vaeljs_builtins::db::MIGRATE_ESM_SOURCE);
         }
         #[cfg(feature = "vael-exec")]
         if name == crate::exec::SPECIFIER {
@@ -1279,6 +1468,10 @@ impl Loader for FileLoader {
                     ));
                 }
             }
+        }
+
+        if let Some(entry) = self.host_modules.find_by_specifier(name, Some(false)) {
+            return Module::declare(ctx.clone(), name, entry.wrapper_source.as_str());
         }
 
         // Virtual `npm://` modules from verified CAS storage.

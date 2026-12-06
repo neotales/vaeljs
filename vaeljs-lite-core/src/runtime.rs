@@ -1,16 +1,21 @@
 //! The embeddable runtime, its single-entry rule, and its error type.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[cfg(feature = "vael-console")]
-use rquickjs::Object;
-use rquickjs::function::Opt;
+use rquickjs::function::{Args, Opt};
 use rquickjs::{
-    CatchResultExt, CaughtError, Context, Ctx, Function, Module, Persistent, Value, qjs,
+    CatchResultExt, CaughtError, Context, Ctx, Function, Module, Object, Persistent, Promise,
+    Value, qjs,
+};
+use vaeljs_module_policy::host::{
+    HostMarshalLimits, HostModule, HostModuleValidationError, HostValue, JsFunctionHandle,
+    validate_host_modules,
 };
 use vaeljs_module_policy::{ModuleFormat, module_format};
 #[cfg(feature = "remote")]
@@ -515,6 +520,41 @@ pub enum Error {
     /// the counts could not be trusted, so they are not returned.
     #[error("test runner failed: {0}")]
     TestRunner(String),
+
+    /// An embedder [`HostModule`] configuration was rejected by shared
+    /// policy validation.
+    #[error("invalid host module configuration: {0}")]
+    HostModule(#[from] HostModuleValidationError),
+
+    /// QuickJS exceeded its configured [`RuntimeOptions::with_memory_limit`].
+    #[error("runtime memory limit exceeded")]
+    MemoryLimitExceeded,
+
+    /// An unknown or already-released [`JsFunctionHandle`] was passed to
+    /// [`Runtime::call_function`].
+    #[error("invalid or released JS function handle {0}")]
+    InvalidFunctionHandle(u64),
+
+    /// A requested export was not found on a loaded module, or the handle came
+    /// from another runtime instance.
+    #[error("export `{export}` not found on module `{module}`")]
+    ExportNotFound {
+        /// Canonical module specifier.
+        module: String,
+        /// Missing export name.
+        export: String,
+    },
+
+    /// A value could not be converted across the JS <-> Rust host boundary.
+    #[error("host value marshal error: {0}")]
+    HostMarshal(String),
+
+    /// A blocking [`Runtime`] method was called from inside an active Tokio
+    /// runtime; use its `*_async` counterpart instead.
+    #[error(
+        "cannot call blocking Runtime method inside an active Tokio runtime; use the `*_async` counterpart instead"
+    )]
+    BlockingInAsyncContext,
 }
 
 /// Cumulative counts from the `vael:test` built-in in one runtime.
@@ -606,6 +646,10 @@ pub struct RuntimeOptions {
     max_ts_file_bytes: Option<usize>,
     #[cfg(feature = "virtual-fs")]
     virtual_fs: Option<std::collections::BTreeMap<String, Vec<u8>>>,
+    host_modules: Vec<HostModule>,
+    marshal_limits: HostMarshalLimits,
+    #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
+    tokio_handle: Option<tokio::runtime::Handle>,
 }
 
 impl Default for RuntimeOptions {
@@ -640,6 +684,10 @@ impl RuntimeOptions {
             max_ts_file_bytes: None,
             #[cfg(feature = "virtual-fs")]
             virtual_fs: None,
+            host_modules: Vec::new(),
+            marshal_limits: HostMarshalLimits::default(),
+            #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
+            tokio_handle: None,
         }
     }
 
@@ -790,14 +838,77 @@ impl RuntimeOptions {
         self.npm = self.npm.with_cache_dir(dir);
         self
     }
+
+    /// Registers one embedder-defined [`HostModule`] for ESM `import` (and
+    /// `Vael.getBuiltInModule` when its specifier uses the `vael:` scheme).
+    pub fn with_host_module(mut self, module: HostModule) -> Self {
+        self.host_modules.push(module);
+        self
+    }
+
+    /// Registers multiple embedder-defined [`HostModule`]s at once.
+    pub fn with_host_modules(mut self, modules: impl IntoIterator<Item = HostModule>) -> Self {
+        self.host_modules.extend(modules);
+        self
+    }
+
+    /// Overrides the structural marshaling bounds ([`HostMarshalLimits`])
+    /// enforced across JS <-> Rust [`HostValue`] conversions.
+    pub fn with_marshal_limits(mut self, limits: HostMarshalLimits) -> Self {
+        self.marshal_limits = limits;
+        self
+    }
+
+    /// Shares an existing Tokio runtime handle with async `HostModule` ops and
+    /// `vael:db` futures on this runtime instead of lazily spawning a private
+    /// internal Tokio runtime.
+    #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
+    pub fn with_tokio_handle(mut self, handle: tokio::runtime::Handle) -> Self {
+        self.tokio_handle = Some(handle);
+        self
+    }
 }
 
+/// Handle to a module loaded via [`Runtime::load_file`] or
+/// [`Runtime::load_source`] for invoking exported JS functions via
+/// [`Runtime::call_export`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedModule {
+    runtime_id: usize,
+    module_id: usize,
+    specifier: String,
+}
+
+impl LoadedModule {
+    /// Returns the canonical specifier (for example a file path, virtual path,
+    /// or caller-supplied name) under which this module was loaded.
+    pub fn specifier(&self) -> &str {
+        &self.specifier
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LifecycleState {
+    Fresh,
+    SingleShotConsumed,
+    SessionActive,
+}
+
+static NEXT_RUNTIME_ID: AtomicUsize = AtomicUsize::new(1);
+
 pub struct Runtime {
-    context: Context,
-    _runtime: rquickjs::Runtime,
+    context: Option<Context>,
+    _runtime: Option<rquickjs::Runtime>,
+    runtime_id: usize,
+    next_module_id: usize,
+    loaded_namespaces: HashMap<usize, Persistent<Object<'static>>>,
+    loaded_specifiers: HashSet<String>,
+    callbacks: crate::host_bridge::SharedHostCallbackRegistry,
+    marshal_limits: HostMarshalLimits,
+    memory_limit: Option<usize>,
+    oom_hit: bool,
     rejections: Rc<RefCell<RejectionState>>,
-    #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
-    timers: Rc<RefCell<crate::timers::TimerQueue>>,
+    reactor: Rc<RefCell<crate::reactor::HostReactor>>,
     exit_state: Rc<RefCell<ProcessExitState>>,
     #[cfg(feature = "remote")]
     remote: Option<Rc<RemoteState>>,
@@ -807,7 +918,7 @@ pub struct Runtime {
     virtual_fs: Option<Rc<RefCell<crate::virtual_fs::VirtualFs>>>,
     #[cfg_attr(not(feature = "typescript"), allow(dead_code))]
     max_ts_file_bytes: Option<usize>,
-    consumed: bool,
+    lifecycle: LifecycleState,
 }
 
 impl Runtime {
@@ -905,6 +1016,10 @@ impl Runtime {
             });
             (state, cache_dir)
         };
+        let host_modules = options.host_modules;
+        let marshal_limits = options.marshal_limits;
+        #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
+        let tokio_handle = options.tokio_handle;
         Self::build_with_remote(
             #[cfg(feature = "manifest")]
             options.import_resolver,
@@ -924,6 +1039,10 @@ impl Runtime {
             options.max_ts_file_bytes,
             #[cfg(feature = "virtual-fs")]
             options.virtual_fs,
+            host_modules,
+            marshal_limits,
+            #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
+            tokio_handle,
         )
     }
 
@@ -1033,6 +1152,10 @@ impl Runtime {
                 options.max_ts_file_bytes,
             ))
         });
+        let host_modules = options.host_modules;
+        let marshal_limits = options.marshal_limits;
+        #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
+        let tokio_handle = options.tokio_handle;
         Self::build_with_remote(
             #[cfg(feature = "manifest")]
             options.import_resolver,
@@ -1050,6 +1173,10 @@ impl Runtime {
             options.max_ts_file_bytes,
             #[cfg(feature = "virtual-fs")]
             options.virtual_fs,
+            host_modules,
+            marshal_limits,
+            #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
+            tokio_handle,
         )
     }
 
@@ -1083,6 +1210,11 @@ impl Runtime {
         #[cfg(feature = "virtual-fs")] virtual_fs_files: Option<
             std::collections::BTreeMap<String, Vec<u8>>,
         >,
+        host_modules: Vec<HostModule>,
+        marshal_limits: HostMarshalLimits,
+        #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))] tokio_handle: Option<
+            tokio::runtime::Handle,
+        >,
     ) -> Result<Self, Error> {
         #[cfg(feature = "virtual-fs")]
         let virtual_fs = match virtual_fs_files {
@@ -1098,6 +1230,8 @@ impl Runtime {
         let in_virtual_fs = virtual_fs.is_some();
         #[cfg(not(feature = "virtual-fs"))]
         let in_virtual_fs = false;
+        validate_host_modules(&host_modules, crate::vael::active_specifiers(in_virtual_fs))?;
+        let host_table = crate::loader::HostModuleTable::from_modules(&host_modules);
         let node_compat = node_compat && !in_virtual_fs;
         #[cfg(feature = "npm")]
         let npm = {
@@ -1128,6 +1262,7 @@ impl Runtime {
             #[cfg(feature = "virtual-fs")]
             virtual_fs.as_ref().map(Rc::clone),
             node_compat,
+            host_table.clone(),
         );
         let loader = FileLoader::new(
             #[cfg(feature = "remote")]
@@ -1138,6 +1273,7 @@ impl Runtime {
             virtual_fs.as_ref().map(Rc::clone),
             node_compat,
             max_ts_file_bytes,
+            host_table.clone(),
         );
 
         let runtime = rquickjs::Runtime::new().map_err(|error| Error::Init {
@@ -1158,8 +1294,20 @@ impl Runtime {
             runtime.set_max_stack_size(bytes);
         }
         let rejections = Rc::new(RefCell::new(RejectionState::default()));
-        #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
-        let timers = Rc::new(RefCell::new(crate::timers::TimerQueue::new()));
+        #[cfg(feature = "virtual-fs")]
+        let allow_host_workers = virtual_fs.is_none();
+        #[cfg(not(feature = "virtual-fs"))]
+        let allow_host_workers = true;
+        let reactor = Rc::new(RefCell::new(crate::reactor::HostReactor::new(
+            allow_host_workers,
+        )));
+        #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
+        if let Some(handle) = tokio_handle {
+            reactor.borrow_mut().set_tokio_handle(handle);
+        }
+        let callbacks = crate::host_bridge::SharedHostCallbackRegistry::new(marshal_limits);
+        let host_plugins =
+            crate::host_bridge::HostPluginRegistry::new(&host_modules, marshal_limits);
         let tracker_rejections = Rc::clone(&rejections);
         runtime.set_host_promise_rejection_tracker(Some(Box::new(
             move |ctx: Ctx<'_>, promise: Value<'_>, reason: Value<'_>, handled: bool| {
@@ -1233,15 +1381,22 @@ impl Runtime {
                     virtual_fs.as_ref(),
                     #[cfg(feature = "vael-test")]
                     &rejections,
-                    #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
-                    &timers,
+                    &reactor,
                 )?;
                 #[cfg(feature = "node-compat")]
                 if node_compat {
-                    crate::node_compat::install(&ctx, Rc::clone(&exit_state))?;
+                    crate::node_compat::install(&ctx, Rc::clone(&exit_state), &reactor)?;
                 }
                 #[cfg(not(feature = "node-compat"))]
                 let _ = node_compat;
+                callbacks.init_intrinsics(&ctx)?;
+                ctx.store_userdata(crate::host_bridge::HostBridgeUserdata {
+                    plugins: host_plugins,
+                    shared: callbacks.clone(),
+                    limits: marshal_limits,
+                    reactor: Rc::clone(&reactor),
+                })
+                .map_err(|_| rquickjs::Error::Unknown)?;
                 #[cfg(test)]
                 install_test_gc(&ctx)?;
                 Ok(())
@@ -1252,12 +1407,20 @@ impl Runtime {
         interrupt_armed.set(true);
         #[cfg(feature = "remote")]
         let redactions = remote.as_ref().map(|state| state.redactions());
-        Ok(Self {
-            context,
-            _runtime: runtime,
+        let runtime_id = NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed);
+        let built = Self {
+            context: Some(context),
+            _runtime: Some(runtime),
+            runtime_id,
+            next_module_id: 1,
+            loaded_namespaces: HashMap::new(),
+            loaded_specifiers: HashSet::new(),
+            callbacks,
+            marshal_limits,
+            memory_limit,
+            oom_hit: false,
             rejections,
-            #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
-            timers,
+            reactor,
             exit_state,
             #[cfg(feature = "remote")]
             remote,
@@ -1266,55 +1429,150 @@ impl Runtime {
             #[cfg(feature = "virtual-fs")]
             virtual_fs,
             max_ts_file_bytes,
-            consumed: false,
-        })
+            lifecycle: LifecycleState::Fresh,
+        };
+        built.install_vael_host_modules(&host_table)?;
+        Ok(built)
     }
 
-    /// Runs one entry module file to completion.
-    ///
-    /// The runtime checks the name against the shared module policy before
-    /// reading anything. `.js`, `.mjs`, and extensionless names run; `.ts` and
-    /// `.mts` also run when the `typescript` feature is enabled (and are
-    /// rejected with [`Error::UnsupportedEntry`] when it is disabled), with the
-    /// same extension policy the V8 runtime uses. The path is canonicalized
-    /// before use so imports and error messages refer to one identity.
-    ///
-    /// This method blocks while it drives QuickJS's job queue. It writes nothing
-    /// itself, but the module's `console` calls write to the process streams.
-    /// After the entry promise settles it keeps running queued jobs until the
-    /// queue is empty, so a trailing `.then`, an unawaited dynamic import, or a
-    /// module side effect is not silently lost. At most 100,000 jobs are
-    /// executed; a chain that keeps queueing work fails with
-    /// [`Error::NonConvergingJobs`] instead of spinning forever.
-    ///
-    /// A promise that rejects without a handler by the time the queue is empty
-    /// fails with [`Error::UnhandledRejection`]. The report formats primitive
-    /// values directly and an Error's own `message`/`stack` data properties when
-    /// present; it never invokes getters, proxy traps, `toString`, or `String`.
-    /// A rejection that gains a handler before the drain finishes is not
-    /// reported. An entry or queued job that throws uses the same formatter;
-    /// native loader and engine errors keep their own messages.
-    ///
-    /// A failure before evaluation (unsupported format, unreadable file, or
-    /// TypeScript strip failure) leaves the runtime unused. Once evaluation
-    /// starts the runtime is consumed even if the module throws. A top-level
-    /// `await` that needs an external event fails with [`Error::Module`]
-    /// because this runtime has no host asynchrony.
-    pub fn run_file(&mut self, path: impl AsRef<Path>) -> Result<(), Error> {
-        if self.consumed {
+    fn ctx(&self) -> &Context {
+        self.context
+            .as_ref()
+            .expect("QuickJS context present until Drop")
+    }
+
+    fn check_not_in_tokio(&self) -> Result<(), Error> {
+        #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(Error::BlockingInAsyncContext);
+        }
+        Ok(())
+    }
+
+    fn install_vael_host_modules(
+        &self,
+        host_table: &crate::loader::HostModuleTable,
+    ) -> Result<(), Error> {
+        #[cfg(feature = "remote")]
+        let redactions = self.redactions.as_ref();
+        let memory_limited = self.memory_limit.is_some();
+        for entry in host_table.entries() {
+            if !entry.specifier.starts_with("vael:") {
+                continue;
+            }
+            let spec = entry.specifier.as_str();
+            let (promise_root, ns_root) =
+                self.ctx().with(
+                    |ctx| -> Result<
+                        (Persistent<Promise<'static>>, Persistent<Object<'static>>),
+                        Error,
+                    > {
+                        let module =
+                            Module::declare(ctx.clone(), spec, entry.wrapper_source.as_str())
+                                .map_err(|error| {
+                                    map_module_error(
+                                        &ctx,
+                                        spec,
+                                        error,
+                                        memory_limited,
+                                        #[cfg(feature = "remote")]
+                                        redactions,
+                                    )
+                                })?;
+                        let (evaluated, promise) = module.eval().map_err(|error| {
+                            map_module_error(
+                                &ctx,
+                                spec,
+                                error,
+                                memory_limited,
+                                #[cfg(feature = "remote")]
+                                redactions,
+                            )
+                        })?;
+                        let ns = evaluated.namespace().map_err(|error| {
+                            map_module_error(
+                                &ctx,
+                                spec,
+                                error,
+                                memory_limited,
+                                #[cfg(feature = "remote")]
+                                redactions,
+                            )
+                        })?;
+                        Ok((Persistent::save(&ctx, promise), Persistent::save(&ctx, ns)))
+                    },
+                )?;
+            let _ = self.drive_promise_root_sync(
+                spec,
+                promise_root,
+                "host module top-level await did not settle",
+                true,
+            )?;
+            self.ctx().with(|ctx| -> Result<(), Error> {
+                let ns = ns_root.restore(&ctx).map_err(|error| {
+                    map_module_error(
+                        &ctx,
+                        spec,
+                        error,
+                        memory_limited,
+                        #[cfg(feature = "remote")]
+                        redactions,
+                    )
+                })?;
+                crate::vael::register_host_module(&ctx, spec, &ns).map_err(|error| {
+                    map_module_error(
+                        &ctx,
+                        spec,
+                        error,
+                        memory_limited,
+                        #[cfg(feature = "remote")]
+                        redactions,
+                    )
+                })?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn check_ready_for_single_shot(&self) -> Result<(), Error> {
+        if self.oom_hit {
+            return Err(Error::MemoryLimitExceeded);
+        }
+        if self.lifecycle != LifecycleState::Fresh {
             return Err(Error::RuntimeConsumed);
         }
+        Ok(())
+    }
+
+    fn check_ready_for_session(&self) -> Result<(), Error> {
+        if self.oom_hit {
+            return Err(Error::MemoryLimitExceeded);
+        }
+        if self.lifecycle == LifecycleState::SingleShotConsumed {
+            return Err(Error::RuntimeConsumed);
+        }
+        Ok(())
+    }
+
+    fn latch_oom<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
+        if matches!(result, Err(Error::MemoryLimitExceeded)) {
+            self.oom_hit = true;
+        }
+        result
+    }
+
+    fn prepare_file_entry(&self, path: &Path) -> Result<(String, Vec<u8>), Error> {
         #[cfg(feature = "virtual-fs")]
         if self.virtual_fs.is_some() {
-            let Some(path_str) = path.as_ref().to_str() else {
+            let Some(path_str) = path.to_str() else {
                 return Err(Error::UnsupportedEntry {
-                    path: path.as_ref().to_path_buf(),
+                    path: path.to_path_buf(),
                     reason: "virtual filesystem path is not valid UTF-8".to_string(),
                 });
             };
-            return self.run_virtual_file(path_str);
+            return self.prepare_virtual_file_entry(path_str);
         }
-        let path = path.as_ref();
         let format = module_format(path).map_err(|reason| Error::UnsupportedEntry {
             path: path.to_path_buf(),
             reason,
@@ -1363,22 +1621,11 @@ impl Runtime {
             #[cfg(feature = "typescript")]
             self.max_ts_file_bytes,
         )?;
-
-        self.consumed = true;
-        self.evaluate(module, source)
+        Ok((module, source))
     }
 
-    /// Runs one entry module from the configured in-memory virtual filesystem to
-    /// completion without touching host `std::fs`.
-    ///
-    /// Accepts a POSIX virtual path rooted at `/`, validates it against the
-    /// shared module format policy, strips erasable TypeScript when enabled,
-    /// and evaluates it inside the virtual filesystem.
     #[cfg(feature = "virtual-fs")]
-    pub fn run_virtual_file(&mut self, virtual_path: &str) -> Result<(), Error> {
-        if self.consumed {
-            return Err(Error::RuntimeConsumed);
-        }
+    fn prepare_virtual_file_entry(&self, virtual_path: &str) -> Result<(String, Vec<u8>), Error> {
         let Some(vfs) = self.virtual_fs.as_ref() else {
             return Err(Error::Entry {
                 path: PathBuf::from(virtual_path),
@@ -1435,125 +1682,438 @@ impl Runtime {
             #[cfg(feature = "typescript")]
             self.max_ts_file_bytes,
         )?;
+        Ok((normalized, source))
+    }
 
-        self.consumed = true;
-        self.evaluate(normalized, source)
+    fn prepare_source_for_load(&self, name: &str, source: &str) -> Result<Vec<u8>, Error> {
+        let path = Path::new(name);
+        let is_ts = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ts") || ext.eq_ignore_ascii_case("mts"));
+        if !is_ts {
+            return Ok(source.as_bytes().to_vec());
+        }
+        #[cfg(not(feature = "typescript"))]
+        {
+            Err(Error::UnsupportedEntry {
+                path: path.to_path_buf(),
+                reason: "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js or .mjs file"
+                    .to_string(),
+            })
+        }
+        #[cfg(feature = "typescript")]
+        {
+            let meta = entry_meta_url(name);
+            let spec_url = url::Url::parse(&meta)
+                .unwrap_or_else(|_| url::Url::parse("file:///memory.ts").expect("valid URL"));
+            prepare_entry_source(
+                path,
+                ModuleFormat::TypeScript,
+                source.as_bytes().to_vec(),
+                Some(&spec_url),
+                self.max_ts_file_bytes,
+            )
+        }
+    }
+
+    /// Runs one entry module file to completion.
+    ///
+    /// Calling inside an active Tokio runtime (when `tokio-reactor` is enabled)
+    /// returns [`Error::BlockingInAsyncContext`]; use [`Runtime::run_file_async`]
+    /// there.
+    pub fn run_file(&mut self, path: impl AsRef<Path>) -> Result<(), Error> {
+        self.check_ready_for_single_shot()?;
+        self.check_not_in_tokio()?;
+        let (module, source) = self.prepare_file_entry(path.as_ref())?;
+        self.lifecycle = LifecycleState::SingleShotConsumed;
+        let res = self.evaluate(module, source);
+        self.latch_oom(res)
+    }
+
+    /// Asynchronous counterpart of [`Runtime::run_file`].
+    pub async fn run_file_async(&mut self, path: impl AsRef<Path>) -> Result<(), Error> {
+        self.check_ready_for_single_shot()?;
+        let (module, source) = self.prepare_file_entry(path.as_ref())?;
+        self.lifecycle = LifecycleState::SingleShotConsumed;
+        let res = self.evaluate_async(module, source).await;
+        self.latch_oom(res)
+    }
+
+    /// Runs one entry module from the configured in-memory virtual filesystem to
+    /// completion without touching host `std::fs`.
+    #[cfg(feature = "virtual-fs")]
+    pub fn run_virtual_file(&mut self, virtual_path: &str) -> Result<(), Error> {
+        self.check_ready_for_single_shot()?;
+        self.check_not_in_tokio()?;
+        let (normalized, source) = self.prepare_virtual_file_entry(virtual_path)?;
+        self.lifecycle = LifecycleState::SingleShotConsumed;
+        let res = self.evaluate(normalized, source);
+        self.latch_oom(res)
     }
 
     /// Runs one remote entry module (`https://...`, `gh:...`, `github:...`,
     /// or `jsr:...`) to completion.
-    ///
-    /// Remote loading must be enabled with [`Runtime::with_remote`] or
-    /// [`RuntimeOptions::with_remote`]; otherwise this returns
-    /// [`Error::RemoteDisabled`] without performing network I/O. Plaintext
-    /// `http://` and credentialed URLs are rejected. Preflight failures
-    /// (invalid URL, fetch failure, unsupported extension, invalid UTF-8, or
-    /// TypeScript stripping failure) leave the runtime unused.
     #[cfg(feature = "remote")]
     pub fn run_url(&mut self, url: &str) -> Result<(), Error> {
-        if self.consumed {
-            return Err(Error::RuntimeConsumed);
-        }
+        self.check_ready_for_single_shot()?;
+        self.check_not_in_tokio()?;
         let Some(remote) = self.remote.as_ref() else {
             return Err(Error::RemoteDisabled);
         };
         let entry = remote.prepare_url_entry(url)?;
-        self.consumed = true;
-        self.evaluate(entry.module_name, entry.source)
+        self.lifecycle = LifecycleState::SingleShotConsumed;
+        let res = self.evaluate(entry.module_name, entry.source);
+        self.latch_oom(res)
+    }
+
+    /// Asynchronous counterpart of [`Runtime::run_url`].
+    #[cfg(feature = "remote")]
+    pub async fn run_url_async(&mut self, url: &str) -> Result<(), Error> {
+        self.check_ready_for_single_shot()?;
+        let Some(remote) = self.remote.as_ref() else {
+            return Err(Error::RemoteDisabled);
+        };
+        let entry = remote.prepare_url_entry(url)?;
+        self.lifecycle = LifecycleState::SingleShotConsumed;
+        let res = self.evaluate_async(entry.module_name, entry.source).await;
+        self.latch_oom(res)
     }
 
     /// Runs one ECMAScript module from memory.
     ///
-    /// `name` is the module identity and the base for relative imports. The
-    /// entry source is not read from disk and its own extension is not checked.
-    /// If `name` is an absolute path, imports resolve from its parent directory
-    /// even when the process working directory changes. A relative `name` has
-    /// no filesystem identity: relative imports are joined to its parent and
-    /// therefore depend on the process working directory at load time. Pass an
-    /// absolute path when the source may import another file; a name with no
-    /// directory (for example `"memory.js"`) resolves imports from the process
-    /// working directory.
-    ///
-    /// Imported files still go through the loader and the shared extension
-    /// policy. Preflight does not apply to the in-memory entry because there is
-    /// no file to check. Once this method begins evaluation the runtime is
-    /// consumed, including when evaluation, the job drain, or an unhandled
-    /// rejection fails. The top-level `await`, job-drain, and rejection rules
-    /// described on [`Runtime::run_file`] apply here too.
+    /// Calling inside an active Tokio runtime (when `tokio-reactor` is enabled)
+    /// returns [`Error::BlockingInAsyncContext`]; use
+    /// [`Runtime::run_source_async`] there.
     pub fn run_source(&mut self, name: &str, source: &str) -> Result<(), Error> {
-        if self.consumed {
-            return Err(Error::RuntimeConsumed);
-        }
-        self.consumed = true;
-        self.evaluate(name.to_owned(), source.as_bytes().to_vec())
+        self.check_ready_for_single_shot()?;
+        self.check_not_in_tokio()?;
+        self.lifecycle = LifecycleState::SingleShotConsumed;
+        let res = self.evaluate(name.to_owned(), source.as_bytes().to_vec());
+        self.latch_oom(res)
     }
 
-    /// Declares and evaluates one module, drives its top-level `await`, drains
-    /// the remaining job queue, and reports unhandled rejections.
-    fn evaluate(&self, name: String, source: Vec<u8>) -> Result<(), Error> {
-        #[cfg(feature = "remote")]
-        let display_name = display_module_identity(&name);
-        #[cfg(not(feature = "remote"))]
-        let display_name = name.clone();
+    /// Asynchronous counterpart of [`Runtime::run_source`].
+    pub async fn run_source_async(&mut self, name: &str, source: &str) -> Result<(), Error> {
+        self.check_ready_for_single_shot()?;
+        self.lifecycle = LifecycleState::SingleShotConsumed;
+        let res = self
+            .evaluate_async(name.to_owned(), source.as_bytes().to_vec())
+            .await;
+        self.latch_oom(res)
+    }
+
+    /// Loads and evaluates a local ECMAScript or erasable TypeScript file in
+    /// multi-turn session mode, keeping the runtime reusable for subsequent
+    /// [`Runtime::load_file`], [`Runtime::load_source`],
+    /// [`Runtime::call_function`], and [`Runtime::call_export`] calls.
+    ///
+    /// Calling inside an active Tokio runtime (when `tokio-reactor` is enabled)
+    /// returns [`Error::BlockingInAsyncContext`]; use
+    /// [`Runtime::load_file_async`] there.
+    pub fn load_file(&mut self, path: impl AsRef<Path>) -> Result<LoadedModule, Error> {
+        self.check_ready_for_session()?;
+        self.check_not_in_tokio()?;
+        let (module, source) = self.prepare_file_entry(path.as_ref())?;
+        let res = self.load_prepared_module_sync(module, source);
+        self.latch_oom(res)
+    }
+
+    /// Asynchronous counterpart of [`Runtime::load_file`].
+    pub async fn load_file_async(&mut self, path: impl AsRef<Path>) -> Result<LoadedModule, Error> {
+        self.check_ready_for_session()?;
+        let (module, source) = self.prepare_file_entry(path.as_ref())?;
+        let res = self.load_prepared_module_async(module, source).await;
+        self.latch_oom(res)
+    }
+
+    /// Loads and evaluates an in-memory ECMAScript or erasable TypeScript
+    /// module in multi-turn session mode, keeping the runtime reusable.
+    ///
+    /// Calling inside an active Tokio runtime (when `tokio-reactor` is enabled)
+    /// returns [`Error::BlockingInAsyncContext`]; use
+    /// [`Runtime::load_source_async`] there.
+    pub fn load_source(&mut self, name: &str, source: &str) -> Result<LoadedModule, Error> {
+        self.check_ready_for_session()?;
+        self.check_not_in_tokio()?;
+        let bytes = self.prepare_source_for_load(name, source)?;
+        let res = self.load_prepared_module_sync(name.to_owned(), bytes);
+        self.latch_oom(res)
+    }
+
+    /// Asynchronous counterpart of [`Runtime::load_source`].
+    pub async fn load_source_async(
+        &mut self,
+        name: &str,
+        source: &str,
+    ) -> Result<LoadedModule, Error> {
+        self.check_ready_for_session()?;
+        let bytes = self.prepare_source_for_load(name, source)?;
+        let res = self
+            .load_prepared_module_async(name.to_owned(), bytes)
+            .await;
+        self.latch_oom(res)
+    }
+
+    /// Invokes a previously captured [`JsFunctionHandle`] with `args`, driving
+    /// any returned Promise and async host ops until settlement.
+    ///
+    /// Calling inside an active Tokio runtime (when `tokio-reactor` is enabled)
+    /// returns [`Error::BlockingInAsyncContext`]; use
+    /// [`Runtime::call_function_async`] there.
+    pub fn call_function(
+        &mut self,
+        handle: JsFunctionHandle,
+        args: Vec<HostValue>,
+    ) -> Result<HostValue, Error> {
+        self.check_ready_for_session()?;
+        self.check_not_in_tokio()?;
+        self.lifecycle = LifecycleState::SessionActive;
+        let func_root = self
+            .callbacks
+            .callbacks
+            .borrow()
+            .get(handle)
+            .ok_or_else(|| Error::InvalidFunctionHandle(handle.as_raw()))?;
+        let label = format!("<function:{}>", handle.as_raw());
+        let res = self.call_persistent_function_sync(&label, &func_root, args);
+        self.latch_oom(res)
+    }
+
+    /// Asynchronous counterpart of [`Runtime::call_function`].
+    pub async fn call_function_async(
+        &mut self,
+        handle: JsFunctionHandle,
+        args: Vec<HostValue>,
+    ) -> Result<HostValue, Error> {
+        self.check_ready_for_session()?;
+        self.lifecycle = LifecycleState::SessionActive;
+        let func_root = self
+            .callbacks
+            .callbacks
+            .borrow()
+            .get(handle)
+            .ok_or_else(|| Error::InvalidFunctionHandle(handle.as_raw()))?;
+        let label = format!("<function:{}>", handle.as_raw());
+        let res = self
+            .call_persistent_function_async(&label, &func_root, args)
+            .await;
+        self.latch_oom(res)
+    }
+
+    /// Looks up an exported function `export_name` on a loaded module and calls
+    /// it with `args`, driving any returned Promise to settlement.
+    ///
+    /// Calling inside an active Tokio runtime (when `tokio-reactor` is enabled)
+    /// returns [`Error::BlockingInAsyncContext`]; use
+    /// [`Runtime::call_export_async`] there.
+    pub fn call_export(
+        &mut self,
+        module: &LoadedModule,
+        export_name: &str,
+        args: Vec<HostValue>,
+    ) -> Result<HostValue, Error> {
+        self.check_ready_for_session()?;
+        self.check_not_in_tokio()?;
+        self.lifecycle = LifecycleState::SessionActive;
+        let func_root = self.resolve_export_function(module, export_name)?;
+        let res = self.call_persistent_function_sync(&module.specifier, &func_root, args);
+        self.latch_oom(res)
+    }
+
+    /// Asynchronous counterpart of [`Runtime::call_export`].
+    pub async fn call_export_async(
+        &mut self,
+        module: &LoadedModule,
+        export_name: &str,
+        args: Vec<HostValue>,
+    ) -> Result<HostValue, Error> {
+        self.check_ready_for_session()?;
+        self.lifecycle = LifecycleState::SessionActive;
+        let func_root = self.resolve_export_function(module, export_name)?;
+        let res = self
+            .call_persistent_function_async(&module.specifier, &func_root, args)
+            .await;
+        self.latch_oom(res)
+    }
+
+    /// Releases a captured [`JsFunctionHandle`] back to QuickJS's garbage
+    /// collector.
+    ///
+    /// Returns `true` if the handle was active and removed, or `false` if it
+    /// was already released or did not belong to this runtime.
+    pub fn release_function(&mut self, handle: JsFunctionHandle) -> bool {
+        self.callbacks.callbacks.borrow_mut().release(handle)
+    }
+
+    fn resolve_export_function(
+        &self,
+        module: &LoadedModule,
+        export_name: &str,
+    ) -> Result<Persistent<Function<'static>>, Error> {
+        if module.runtime_id != self.runtime_id {
+            return Err(Error::ExportNotFound {
+                module: module.specifier.clone(),
+                export: export_name.to_string(),
+            });
+        }
+        let ns_root = self
+            .loaded_namespaces
+            .get(&module.module_id)
+            .cloned()
+            .ok_or_else(|| Error::ExportNotFound {
+                module: module.specifier.clone(),
+                export: export_name.to_string(),
+            })?;
         #[cfg(feature = "remote")]
         let redactions = self.redactions.as_ref();
+        let memory_limited = self.memory_limit.is_some();
+        self.ctx().with(|ctx| {
+            let ns = ns_root.restore(&ctx).map_err(|error| {
+                map_module_error(
+                    &ctx,
+                    &module.specifier,
+                    error,
+                    memory_limited,
+                    #[cfg(feature = "remote")]
+                    redactions,
+                )
+            })?;
+            let exists = ns.contains_key(export_name).map_err(|error| {
+                map_module_error(
+                    &ctx,
+                    &module.specifier,
+                    error,
+                    memory_limited,
+                    #[cfg(feature = "remote")]
+                    redactions,
+                )
+            })?;
+            if !exists {
+                return Err(Error::ExportNotFound {
+                    module: module.specifier.clone(),
+                    export: export_name.to_string(),
+                });
+            }
+            let val: Value<'_> = ns.get(export_name).map_err(|error| {
+                map_module_error(
+                    &ctx,
+                    &module.specifier,
+                    error,
+                    memory_limited,
+                    #[cfg(feature = "remote")]
+                    redactions,
+                )
+            })?;
+            let Some(func) = val.into_function() else {
+                return Err(Error::HostMarshal(format!(
+                    "export `{export_name}` on `{}` is not a function",
+                    module.specifier
+                )));
+            };
+            Ok(Persistent::save(&ctx, func))
+        })
+    }
 
-        let result = self.context.with(|ctx| {
-            let module =
-                Module::declare(ctx.clone(), name.as_str(), source).map_err(|error| {
-                    Error::Module {
-                        module: display_name.clone(),
-                        message: caught_message(
-                            &ctx,
-                            error,
-                            #[cfg(feature = "remote")]
-                            redactions,
-                        ),
-                    }
+    fn declare_and_eval(
+        &self,
+        name: &str,
+        source: Vec<u8>,
+    ) -> Result<
+        (
+            String,
+            Persistent<Promise<'static>>,
+            Persistent<Object<'static>>,
+        ),
+        Error,
+    > {
+        #[cfg(feature = "remote")]
+        let display_name = display_module_identity(name);
+        #[cfg(not(feature = "remote"))]
+        let display_name = name.to_owned();
+        #[cfg(feature = "remote")]
+        let redactions = self.redactions.as_ref();
+        let memory_limited = self.memory_limit.is_some();
+
+        let (promise_root, ns_root) = self.ctx().with(
+            |ctx| -> Result<(Persistent<Promise<'static>>, Persistent<Object<'static>>), Error> {
+                let module = Module::declare(ctx.clone(), name, source).map_err(|error| {
+                    map_module_error(
+                        &ctx,
+                        &display_name,
+                        error,
+                        memory_limited,
+                        #[cfg(feature = "remote")]
+                        redactions,
+                    )
                 })?;
-            let meta_url = entry_meta_url(&name);
-            set_import_meta_url(&module, &meta_url).map_err(|error| Error::Module {
-                module: display_name.clone(),
-                message: caught_message(
-                    &ctx,
-                    error,
-                    #[cfg(feature = "remote")]
-                    redactions,
-                ),
-            })?;
-            let (_evaluated, promise) = module.eval().map_err(|error| Error::Module {
-                module: display_name.clone(),
-                message: caught_message(
-                    &ctx,
-                    error,
-                    #[cfg(feature = "remote")]
-                    redactions,
-                ),
-            })?;
-            drive_promise::<()>(
-                &ctx,
-                &display_name,
-                &promise,
-                "top-level await could not settle; host asynchronous work is not implemented in vaeljs-lite yet",
-                true,
-                &self.exit_state,
-                #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
-                &self.timers,
-                #[cfg(feature = "remote")]
-                redactions,
-            )?;
-            #[cfg(feature = "vael-test")]
-            flush_unhandled_rejections(&ctx, &self.rejections).map_err(|error| Error::Module {
-                module: display_name.clone(),
-                message: caught_message(
-                    &ctx,
-                    error,
-                    #[cfg(feature = "remote")]
-                    redactions,
-                ),
-            })?;
-            Ok(())
-        });
+                let meta_url = entry_meta_url(name);
+                set_import_meta_url(&module, &meta_url).map_err(|error| {
+                    map_module_error(
+                        &ctx,
+                        &display_name,
+                        error,
+                        memory_limited,
+                        #[cfg(feature = "remote")]
+                        redactions,
+                    )
+                })?;
+                let (evaluated, promise) = module.eval().map_err(|error| {
+                    map_module_error(
+                        &ctx,
+                        &display_name,
+                        error,
+                        memory_limited,
+                        #[cfg(feature = "remote")]
+                        redactions,
+                    )
+                })?;
+                let ns = evaluated.namespace().map_err(|error| {
+                    map_module_error(
+                        &ctx,
+                        &display_name,
+                        error,
+                        memory_limited,
+                        #[cfg(feature = "remote")]
+                        redactions,
+                    )
+                })?;
+                Ok((Persistent::save(&ctx, promise), Persistent::save(&ctx, ns)))
+            },
+        )?;
+        Ok((display_name, promise_root, ns_root))
+    }
+
+    fn finish_evaluation(
+        &self,
+        display_name: String,
+        result: Result<(), Error>,
+    ) -> Result<(), Error> {
+        #[cfg(feature = "remote")]
+        let redactions = self.redactions.as_ref();
+        #[cfg(feature = "vael-test")]
+        let memory_limited = self.memory_limit.is_some();
+        let result = match result {
+            Ok(()) => {
+                #[cfg(feature = "vael-test")]
+                {
+                    self.ctx().with(|ctx| {
+                        flush_unhandled_rejections(&ctx, &self.rejections).map_err(|error| {
+                            map_module_error(
+                                &ctx,
+                                &display_name,
+                                error,
+                                memory_limited,
+                                #[cfg(feature = "remote")]
+                                redactions,
+                            )
+                        })
+                    })
+                }
+                #[cfg(not(feature = "vael-test"))]
+                Ok(())
+            }
+            Err(err) => Err(err),
+        };
         if self.exit_state.borrow().exited {
             self.clear_timer_roots();
             self.clear_rejection_roots();
@@ -1569,14 +2129,341 @@ impl Runtime {
         }
     }
 
+    /// Declares and evaluates one module, drives its top-level `await`, drains
+    /// the remaining job queue, and reports unhandled rejections.
+    fn evaluate(&self, name: String, source: Vec<u8>) -> Result<(), Error> {
+        let (display_name, promise_root, _ns_root) = match self.declare_and_eval(&name, source) {
+            Ok(parts) => parts,
+            Err(err) => {
+                self.clear_timer_roots();
+                self.clear_rejection_roots();
+                return Err(err);
+            }
+        };
+        let drive_res = self
+            .drive_promise_root_sync(
+                &display_name,
+                promise_root,
+                "top-level await could not settle; host asynchronous work is not implemented in vaeljs-lite yet",
+                true,
+            )
+            .map(|_| ());
+        self.finish_evaluation(display_name, drive_res)
+    }
+
+    async fn evaluate_async(&self, name: String, source: Vec<u8>) -> Result<(), Error> {
+        let (display_name, promise_root, _ns_root) = match self.declare_and_eval(&name, source) {
+            Ok(parts) => parts,
+            Err(err) => {
+                self.clear_timer_roots();
+                self.clear_rejection_roots();
+                return Err(err);
+            }
+        };
+        let drive_res = self
+            .drive_promise_root_async(
+                &display_name,
+                promise_root,
+                "top-level await could not settle; host asynchronous work is not implemented in vaeljs-lite yet",
+                true,
+            )
+            .await
+            .map(|_| ());
+        self.finish_evaluation(display_name, drive_res)
+    }
+
+    fn load_prepared_module_sync(
+        &mut self,
+        name: String,
+        source: Vec<u8>,
+    ) -> Result<LoadedModule, Error> {
+        if self.loaded_specifiers.contains(&name) {
+            return Err(Error::HostMarshal(format!(
+                "module `{name}` is already loaded in this session"
+            )));
+        }
+        self.lifecycle = LifecycleState::SessionActive;
+        let (display_name, promise_root, ns_root) = match self.declare_and_eval(&name, source) {
+            Ok(parts) => parts,
+            Err(err) => {
+                self.clear_timer_roots();
+                self.clear_rejection_roots();
+                return Err(err);
+            }
+        };
+        let drive_res = self
+            .drive_promise_root_sync(
+                &display_name,
+                promise_root,
+                "top-level await could not settle; host asynchronous work is not implemented in vaeljs-lite yet",
+                true,
+            )
+            .map(|_| ());
+        self.finish_evaluation(display_name, drive_res)?;
+        let module_id = self.next_module_id;
+        self.next_module_id += 1;
+        self.loaded_namespaces.insert(module_id, ns_root);
+        self.loaded_specifiers.insert(name.clone());
+        Ok(LoadedModule {
+            runtime_id: self.runtime_id,
+            module_id,
+            specifier: name,
+        })
+    }
+
+    async fn load_prepared_module_async(
+        &mut self,
+        name: String,
+        source: Vec<u8>,
+    ) -> Result<LoadedModule, Error> {
+        if self.loaded_specifiers.contains(&name) {
+            return Err(Error::HostMarshal(format!(
+                "module `{name}` is already loaded in this session"
+            )));
+        }
+        self.lifecycle = LifecycleState::SessionActive;
+        let (display_name, promise_root, ns_root) = match self.declare_and_eval(&name, source) {
+            Ok(parts) => parts,
+            Err(err) => {
+                self.clear_timer_roots();
+                self.clear_rejection_roots();
+                return Err(err);
+            }
+        };
+        let drive_res = self
+            .drive_promise_root_async(
+                &display_name,
+                promise_root,
+                "top-level await could not settle; host asynchronous work is not implemented in vaeljs-lite yet",
+                true,
+            )
+            .await
+            .map(|_| ());
+        self.finish_evaluation(display_name, drive_res)?;
+        let module_id = self.next_module_id;
+        self.next_module_id += 1;
+        self.loaded_namespaces.insert(module_id, ns_root);
+        self.loaded_specifiers.insert(name.clone());
+        Ok(LoadedModule {
+            runtime_id: self.runtime_id,
+            module_id,
+            specifier: name,
+        })
+    }
+
+    fn invoke_persistent_function(
+        &self,
+        label: &str,
+        func_root: &Persistent<Function<'static>>,
+        args: Vec<HostValue>,
+    ) -> Result<Result<HostValue, Persistent<Promise<'static>>>, Error> {
+        #[cfg(feature = "remote")]
+        let redactions = self.redactions.as_ref();
+        let memory_limited = self.memory_limit.is_some();
+        self.ctx().with(|ctx| {
+            let func = func_root.clone().restore(&ctx).map_err(|error| {
+                map_module_error(
+                    &ctx,
+                    label,
+                    error,
+                    memory_limited,
+                    #[cfg(feature = "remote")]
+                    redactions,
+                )
+            })?;
+            let mut qjs_args = Args::new(ctx.clone(), args.len());
+            for arg in &args {
+                let js_val = crate::host_bridge::host_value_to_js(
+                    &ctx,
+                    arg,
+                    &self.callbacks,
+                    self.marshal_limits,
+                )
+                .map_err(|err| err.into_crate_error())?;
+                qjs_args.push_arg(js_val).map_err(|error| {
+                    map_module_error(
+                        &ctx,
+                        label,
+                        error,
+                        memory_limited,
+                        #[cfg(feature = "remote")]
+                        redactions,
+                    )
+                })?;
+            }
+            let result_val: Value<'_> = func.call_arg(qjs_args).map_err(|error| {
+                map_module_error(
+                    &ctx,
+                    label,
+                    error,
+                    memory_limited,
+                    #[cfg(feature = "remote")]
+                    redactions,
+                )
+            })?;
+            if let Some(promise) = result_val.clone().into_promise() {
+                return Ok(Err(Persistent::save(&ctx, promise)));
+            }
+            let mut jobs = 0usize;
+            while is_job_pending(&ctx) {
+                step_job(
+                    &ctx,
+                    label,
+                    &mut jobs,
+                    memory_limited,
+                    #[cfg(feature = "remote")]
+                    redactions,
+                )?;
+            }
+            let host_val = crate::host_bridge::js_to_host_value(&ctx, &result_val, &self.callbacks)
+                .map_err(|err| err.into_crate_error())?;
+            Ok(Ok(host_val))
+        })
+    }
+
+    fn finalize_call_value(
+        &self,
+        label: &str,
+        val_root: Persistent<Value<'static>>,
+    ) -> Result<HostValue, Error> {
+        #[cfg(feature = "remote")]
+        let redactions = self.redactions.as_ref();
+        let memory_limited = self.memory_limit.is_some();
+        let val_res = self.ctx().with(|ctx| {
+            let mut jobs = 0usize;
+            while is_job_pending(&ctx) {
+                step_job(
+                    &ctx,
+                    label,
+                    &mut jobs,
+                    memory_limited,
+                    #[cfg(feature = "remote")]
+                    redactions,
+                )?;
+            }
+            #[cfg(feature = "vael-test")]
+            flush_unhandled_rejections(&ctx, &self.rejections).map_err(|error| {
+                map_module_error(
+                    &ctx,
+                    label,
+                    error,
+                    memory_limited,
+                    #[cfg(feature = "remote")]
+                    redactions,
+                )
+            })?;
+            let val = val_root.restore(&ctx).map_err(|error| {
+                map_module_error(
+                    &ctx,
+                    label,
+                    error,
+                    memory_limited,
+                    #[cfg(feature = "remote")]
+                    redactions,
+                )
+            })?;
+            crate::host_bridge::js_to_host_value(&ctx, &val, &self.callbacks)
+                .map_err(|err| err.into_crate_error())
+        });
+        match val_res {
+            Ok(host_val) => {
+                self.report_unhandled_rejections(label.to_owned())?;
+                Ok(host_val)
+            }
+            Err(err) => {
+                self.clear_timer_roots();
+                self.clear_rejection_roots();
+                Err(err)
+            }
+        }
+    }
+
+    fn call_persistent_function_sync(
+        &self,
+        label: &str,
+        func_root: &Persistent<Function<'static>>,
+        args: Vec<HostValue>,
+    ) -> Result<HostValue, Error> {
+        let step = match self.invoke_persistent_function(label, func_root, args) {
+            Ok(step) => step,
+            Err(err) => {
+                self.clear_timer_roots();
+                self.clear_rejection_roots();
+                return Err(err);
+            }
+        };
+        match step {
+            Ok(host_val) => {
+                self.finish_evaluation(label.to_owned(), Ok(()))?;
+                Ok(host_val)
+            }
+            Err(promise_root) => {
+                let val_root = match self.drive_promise_root_sync(
+                    label,
+                    promise_root,
+                    "exported or callback Promise could not settle",
+                    false,
+                ) {
+                    Ok(root) => root,
+                    Err(err) => {
+                        self.clear_timer_roots();
+                        self.clear_rejection_roots();
+                        return Err(err);
+                    }
+                };
+                self.finalize_call_value(label, val_root)
+            }
+        }
+    }
+
+    async fn call_persistent_function_async(
+        &self,
+        label: &str,
+        func_root: &Persistent<Function<'static>>,
+        args: Vec<HostValue>,
+    ) -> Result<HostValue, Error> {
+        let step = match self.invoke_persistent_function(label, func_root, args) {
+            Ok(step) => step,
+            Err(err) => {
+                self.clear_timer_roots();
+                self.clear_rejection_roots();
+                return Err(err);
+            }
+        };
+        match step {
+            Ok(host_val) => {
+                self.finish_evaluation(label.to_owned(), Ok(()))?;
+                Ok(host_val)
+            }
+            Err(promise_root) => {
+                let val_root = match self
+                    .drive_promise_root_async(
+                        label,
+                        promise_root,
+                        "exported or callback Promise could not settle",
+                        false,
+                    )
+                    .await
+                {
+                    Ok(root) => root,
+                    Err(err) => {
+                        self.clear_timer_roots();
+                        self.clear_rejection_roots();
+                        return Err(err);
+                    }
+                };
+                self.finalize_call_value(label, val_root)
+            }
+        }
+    }
+
     /// Runs the tests registered with `vael:test` and returns their cumulative report.
     ///
-    /// Tests may be registered at top level or after a top-level await. A failing
-    /// test, a pending test, an unhandled rejection, or remaining unsettled job
-    /// queue work is recorded in the returned [`TestReport`], not as an `Err`.
-    /// `Err` means the runner itself failed, could not settle a test Promise, or
-    /// returned an inconsistent report.
+    /// Calling inside an active Tokio runtime (when `tokio-reactor` is enabled)
+    /// returns [`Error::BlockingInAsyncContext`]; use
+    /// [`Runtime::run_tests_async`] there.
     pub fn run_tests(&mut self) -> Result<TestReport, Error> {
+        self.check_not_in_tokio()?;
         #[cfg(not(feature = "vael-test"))]
         {
             Err(Error::TestRunner(
@@ -1585,67 +2472,213 @@ impl Runtime {
         }
         #[cfg(feature = "vael-test")]
         {
-            const TEST_RUN_SCRIPT: &str = r#"Vael.getBuiltInModule("vael:test").run({ throwOnFailure: false, settle: true })"#;
+            let promise_root = self.start_test_runner()?;
+            let result = match self.drive_promise_root_sync(
+                "<vaeljs:test>",
+                promise_root,
+                "test runner did not settle; a test returned a Promise that never resolved",
+                false,
+            ) {
+                Ok(val_root) => self.finish_test_runner(val_root),
+                Err(error) => Err(match error {
+                    Error::Module { message, .. } => Error::TestRunner(message),
+                    other => other,
+                }),
+            };
+            self.clear_timer_roots();
+            self.clear_rejection_roots();
+            self.latch_oom(result)
+        }
+    }
 
-            #[cfg(feature = "remote")]
-            let redactions = self.redactions.as_ref();
-            let result = self.context.with(|ctx| {
-                let value: Value<'_> = ctx.eval(TEST_RUN_SCRIPT).map_err(|error| {
-                    Error::TestRunner(caught_message(
-                        &ctx,
-                        error,
-                        #[cfg(feature = "remote")]
-                        redactions,
-                    ))
-                })?;
-                let promise = value.into_promise().ok_or_else(|| {
-                    Error::TestRunner("the test runner did not return a Promise".to_string())
-                })?;
-                // Stop driving as soon as `run()` settles so a bounded-unsettled
-                // verdict (`unsettled: 1` after 100 rounds) is returned in
-                // `TestReport` rather than turned into `NonConvergingJobs`.
-                let report_value = drive_promise::<Value<'_>>(
-                    &ctx,
+    /// Asynchronous counterpart of [`Runtime::run_tests`].
+    pub async fn run_tests_async(&mut self) -> Result<TestReport, Error> {
+        #[cfg(not(feature = "vael-test"))]
+        {
+            Err(Error::TestRunner(
+                "the `vael-test` feature is not enabled in this build".to_string(),
+            ))
+        }
+        #[cfg(feature = "vael-test")]
+        {
+            let promise_root = self.start_test_runner()?;
+            let result = match self
+                .drive_promise_root_async(
                     "<vaeljs:test>",
-                    &promise,
+                    promise_root,
                     "test runner did not settle; a test returned a Promise that never resolved",
                     false,
+                )
+                .await
+            {
+                Ok(val_root) => self.finish_test_runner(val_root),
+                Err(error) => Err(match error {
+                    Error::Module { message, .. } => Error::TestRunner(message),
+                    other => other,
+                }),
+            };
+            self.clear_timer_roots();
+            self.clear_rejection_roots();
+            self.latch_oom(result)
+        }
+    }
+
+    #[cfg(feature = "vael-test")]
+    fn start_test_runner(&self) -> Result<Persistent<Promise<'static>>, Error> {
+        const TEST_RUN_SCRIPT: &str =
+            r#"Vael.getBuiltInModule("vael:test").run({ throwOnFailure: false, settle: true })"#;
+        #[cfg(feature = "remote")]
+        let redactions = self.redactions.as_ref();
+        self.ctx().with(|ctx| {
+            let value: Value<'_> = ctx.eval(TEST_RUN_SCRIPT).map_err(|error| {
+                Error::TestRunner(caught_message(
+                    &ctx,
+                    error,
+                    #[cfg(feature = "remote")]
+                    redactions,
+                ))
+            })?;
+            let promise = value.into_promise().ok_or_else(|| {
+                Error::TestRunner("the test runner did not return a Promise".to_string())
+            })?;
+            Ok(Persistent::save(&ctx, promise))
+        })
+    }
+
+    #[cfg(feature = "vael-test")]
+    fn finish_test_runner(
+        &self,
+        val_root: Persistent<Value<'static>>,
+    ) -> Result<TestReport, Error> {
+        #[cfg(feature = "remote")]
+        let redactions = self.redactions.as_ref();
+        self.ctx().with(|ctx| {
+            if let Err(error) = flush_unhandled_rejections(&ctx, &self.rejections) {
+                return Err(Error::TestRunner(caught_message(
+                    &ctx,
+                    error,
+                    #[cfg(feature = "remote")]
+                    redactions,
+                )));
+            }
+            let report_value = val_root.restore(&ctx).map_err(|error| {
+                Error::TestRunner(caught_message(
+                    &ctx,
+                    error,
+                    #[cfg(feature = "remote")]
+                    redactions,
+                ))
+            })?;
+            read_test_report(&ctx, report_value)
+        })
+    }
+
+    fn drive_promise_root_sync(
+        &self,
+        module: &str,
+        promise_root: Persistent<Promise<'static>>,
+        unsettled_message: &str,
+        drain_trailing: bool,
+    ) -> Result<Persistent<Value<'static>>, Error> {
+        #[cfg(feature = "remote")]
+        let redactions = self.redactions.as_ref();
+        let memory_limited = self.memory_limit.is_some();
+        let mut jobs = 0usize;
+        let mut settled_output: Option<Persistent<Value<'static>>> = None;
+        self.ctx().with(|ctx| {
+            match step_drive_promise(
+                &ctx,
+                module,
+                &promise_root,
+                unsettled_message,
+                drain_trailing,
+                true,
+                &mut jobs,
+                &mut settled_output,
+                &self.exit_state,
+                &self.reactor,
+                memory_limited,
+                #[cfg(feature = "vael-test")]
+                &self.rejections,
+                #[cfg(feature = "remote")]
+                redactions,
+            )? {
+                DriveStep::Ready(val) => Ok(val),
+                DriveStep::Wait => {
+                    unreachable!("wait_in_place=true handles all parks synchronously")
+                }
+            }
+        })
+    }
+
+    async fn drive_promise_root_async(
+        &self,
+        module: &str,
+        promise_root: Persistent<Promise<'static>>,
+        unsettled_message: &str,
+        drain_trailing: bool,
+    ) -> Result<Persistent<Value<'static>>, Error> {
+        #[cfg(feature = "remote")]
+        let redactions = self.redactions.as_ref();
+        let memory_limited = self.memory_limit.is_some();
+        let mut jobs = 0usize;
+        let mut settled_output: Option<Persistent<Value<'static>>> = None;
+        let wait_in_place = !cfg!(all(feature = "tokio-reactor", not(target_arch = "wasm32")));
+        loop {
+            let step = self.ctx().with(|ctx| {
+                step_drive_promise(
+                    &ctx,
+                    module,
+                    &promise_root,
+                    unsettled_message,
+                    drain_trailing,
+                    wait_in_place,
+                    &mut jobs,
+                    &mut settled_output,
                     &self.exit_state,
-                    #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
-                    &self.timers,
+                    &self.reactor,
+                    memory_limited,
+                    #[cfg(feature = "vael-test")]
+                    &self.rejections,
                     #[cfg(feature = "remote")]
                     redactions,
                 )
-                .map_err(|error| match error {
-                    Error::Module { message, .. } => Error::TestRunner(message),
-                    other => other,
-                })?;
-                if let Err(error) = flush_unhandled_rejections(&ctx, &self.rejections) {
-                    return Err(Error::TestRunner(caught_message(
-                        &ctx,
-                        error,
-                        #[cfg(feature = "remote")]
-                        redactions,
-                    )));
+            })?;
+            match step {
+                DriveStep::Ready(val) => return Ok(val),
+                DriveStep::Wait => {
+                    #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
+                    {
+                        let notify = self.reactor.borrow().tokio_notify();
+                        let notified = notify.notified();
+                        if !self.reactor.borrow().completions_is_empty() {
+                            continue;
+                        }
+                        let wait_dur = self
+                            .reactor
+                            .borrow_mut()
+                            .next_wait_duration(std::time::Duration::from_millis(50));
+                        if wait_dur.is_zero() {
+                            tokio::task::yield_now().await;
+                        } else {
+                            let _ = tokio::time::timeout(wait_dur, notified).await;
+                        }
+                    }
                 }
-                read_test_report(&ctx, report_value)
-            });
-            self.clear_timer_roots();
-            self.clear_rejection_roots();
-            result
+            }
         }
     }
 
     /// Releases every retained promise and reason while the context is alive.
     fn clear_rejection_roots(&self) {
-        self.context
-            .with(|_ctx| self.rejections.borrow_mut().clear());
+        self.ctx().with(|_ctx| self.rejections.borrow_mut().clear());
     }
 
-    /// Releases every retained timer callback root while the context is alive.
+    /// Releases every retained timer, promise, stream, and worker root while
+    /// the context is alive.
     fn clear_timer_roots(&self) {
-        #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
-        self.context.with(|_ctx| self.timers.borrow_mut().clear());
+        self.ctx()
+            .with(|_ctx| self.reactor.borrow_mut().clear_roots_between_runs());
     }
 
     /// Turns rejections still unhandled after the drain into one error.
@@ -1657,7 +2690,7 @@ impl Runtime {
         let count = unhandled.len();
         #[cfg(feature = "remote")]
         let redactions = self.redactions.as_ref();
-        let details = self.context.with(move |ctx| {
+        let details = self.ctx().with(move |ctx| {
             clear_pending_exception(&ctx);
             let details = unhandled
                 .iter()
@@ -1691,13 +2724,36 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        // The tracker and timer closures hold other `Rc`s to these states, so
-        // clearing them here releases all `Persistent` roots while the context
-        // is still alive. Dropping them later with the runtime would call into
-        // a freed context.
-        #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
-        self.timers.borrow_mut().clear();
+        // Clear all Persistent roots and cancel/abort background work while the
+        // QuickJS Context and Runtime are still alive.
+        self.reactor.borrow_mut().shutdown_and_clear();
+        self.callbacks.clear();
+        self.loaded_namespaces.clear();
         self.rejections.borrow_mut().clear();
+
+        #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
+        let _tokio_handle = self.reactor.borrow().existing_tokio_handle();
+        #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
+        let _tokio_guard = _tokio_handle.as_ref().map(|handle| handle.enter());
+
+        if let Some(ctx) = &self.context {
+            ctx.with(|ctx| {
+                #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
+                if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
+                    state.db_state.borrow_mut().clear();
+                }
+                let _ = ctx.remove_userdata::<crate::host_bridge::HostBridgeUserdata>();
+                let _ = ctx.remove_userdata::<crate::vael::VaelState>();
+            });
+        }
+
+        drop(self.context.take());
+        drop(self._runtime.take());
+
+        #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
+        if let Some(rt) = self.reactor.borrow_mut().take_lazy_tokio() {
+            rt.shutdown_background();
+        }
     }
 }
 
@@ -1961,10 +3017,44 @@ fn execute_job(
     ))
 }
 
+fn is_oom_message(message: &str) -> bool {
+    matches!(
+        message.lines().next(),
+        Some("InternalError: out of memory" | "Error: out of memory" | "out of memory")
+    )
+}
+
+fn map_module_error(
+    ctx: &Ctx<'_>,
+    module: &str,
+    error: rquickjs::Error,
+    memory_limited: bool,
+    #[cfg(feature = "remote")] redactions: Option<&Redactions>,
+) -> Error {
+    if memory_limited && matches!(error, rquickjs::Error::Allocation) {
+        clear_pending_exception(ctx);
+        return Error::MemoryLimitExceeded;
+    }
+    let message = caught_message(
+        ctx,
+        error,
+        #[cfg(feature = "remote")]
+        redactions,
+    );
+    if memory_limited && is_oom_message(&message) {
+        return Error::MemoryLimitExceeded;
+    }
+    Error::Module {
+        module: module.to_owned(),
+        message,
+    }
+}
+
 fn step_job(
     ctx: &Ctx<'_>,
     module: &str,
     jobs: &mut usize,
+    memory_limited: bool,
     #[cfg(feature = "remote")] redactions: Option<&Redactions>,
 ) -> Result<(), Error> {
     if *jobs >= JOB_BUDGET {
@@ -1982,10 +3072,15 @@ fn step_job(
             *jobs += 1;
             Ok(())
         }
-        JobStep::Threw(message) => Err(Error::Module {
-            module: module.to_owned(),
-            message: format!("uncaught exception in queued job: {message}"),
-        }),
+        JobStep::Threw(message) => {
+            if memory_limited && is_oom_message(&message) {
+                return Err(Error::MemoryLimitExceeded);
+            }
+            Err(Error::Module {
+                module: module.to_owned(),
+                message: format!("uncaught exception in queued job: {message}"),
+            })
+        }
         JobStep::Empty => Err(Error::Module {
             module: module.to_owned(),
             message: "job queue reported pending work but no job ran".to_string(),
@@ -1993,58 +3088,67 @@ fn step_job(
     }
 }
 
-/// Drives `promise` to settlement, optionally draining trailing queued jobs
-/// and native timers.
-///
-/// QuickJS's `Promise::finish` stops as soon as the entry promise settles. For
-/// module entries (`drain_trailing == true`), a `.then` callback, dynamic import,
-/// timer, or module side effect queued just before settlement would then be
-/// dropped, so the loop continues until both the microtask queue and the
-/// native timer queue (when enabled) are empty. For `run_tests`
-/// (`drain_trailing == false`), the test runner has its own bounded settle
-/// window (`TEST_SETTLE_ROUNDS`), so driving stops once the runner promise
-/// resolves with its `TestReport`.
-///
-/// The same budget bounds both phases so a nonconverging queue or timer loop
-/// fails closed.
+enum DriveStep {
+    Ready(Persistent<Value<'static>>),
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Wait,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn drive_promise<'js, T: rquickjs::FromJs<'js>>(
+fn step_drive_promise<'js>(
     ctx: &Ctx<'js>,
     module: &str,
-    promise: &rquickjs::Promise<'js>,
+    promise_root: &Persistent<Promise<'static>>,
     unsettled_message: &str,
     drain_trailing: bool,
+    wait_in_place: bool,
+    jobs: &mut usize,
+    settled_output: &mut Option<Persistent<Value<'static>>>,
     exit_state: &Rc<RefCell<ProcessExitState>>,
-    #[cfg(all(feature = "timers", not(target_arch = "wasm32")))] timers: &Rc<
-        RefCell<crate::timers::TimerQueue>,
-    >,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    memory_limited: bool,
+    #[cfg(feature = "vael-test")] rejections: &Rc<RefCell<RejectionState>>,
     #[cfg(feature = "remote")] redactions: Option<&Redactions>,
-) -> Result<T, Error> {
-    let mut jobs = 0usize;
-    let mut settled_output: Option<T> = None;
+) -> Result<DriveStep, Error> {
+    #[cfg(target_arch = "wasm32")]
+    let _ = (reactor, wait_in_place);
+    let promise = promise_root.clone().restore(ctx).map_err(|error| {
+        map_module_error(
+            ctx,
+            module,
+            error,
+            memory_limited,
+            #[cfg(feature = "remote")]
+            redactions,
+        )
+    })?;
 
     loop {
         if settled_output.is_none()
-            && let Some(result) = promise.result::<T>()
+            && let Some(result) = promise.result::<Value<'js>>()
         {
-            let output = result.map_err(|error| Error::Module {
-                module: module.to_owned(),
-                message: caught_message(
+            let output = result.map_err(|error| {
+                map_module_error(
                     ctx,
+                    module,
                     error,
+                    memory_limited,
                     #[cfg(feature = "remote")]
                     redactions,
-                ),
+                )
             })?;
+            let saved = Persistent::save(ctx, output);
             if !drain_trailing {
-                return Ok(output);
+                return Ok(DriveStep::Ready(saved));
             }
-            settled_output = Some(output);
+            *settled_output = Some(saved);
         }
 
         if exit_state.borrow().exited {
-            if let Some(output) = settled_output {
-                return Ok(output);
+            #[cfg(not(target_arch = "wasm32"))]
+            reactor.borrow_mut().cancel_all();
+            if let Some(output) = settled_output.take() {
+                return Ok(DriveStep::Ready(output));
             }
             return Err(Error::Module {
                 module: module.to_owned(),
@@ -2056,75 +3160,287 @@ fn drive_promise<'js, T: rquickjs::FromJs<'js>>(
             step_job(
                 ctx,
                 module,
-                &mut jobs,
+                jobs,
+                memory_limited,
                 #[cfg(feature = "remote")]
                 redactions,
             )?;
             continue;
         }
 
-        if let Some(output) = settled_output.take() {
-            #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
-            if timers.borrow().has_active_refed() {
-                settled_output = Some(output);
-            } else {
-                return Ok(output);
+        #[cfg(feature = "vael-test")]
+        {
+            flush_unhandled_rejections(ctx, rejections).map_err(|error| {
+                map_module_error(
+                    ctx,
+                    module,
+                    error,
+                    memory_limited,
+                    #[cfg(feature = "remote")]
+                    redactions,
+                )
+            })?;
+            if is_job_pending(ctx) {
+                continue;
             }
-            #[cfg(not(all(feature = "timers", not(target_arch = "wasm32"))))]
-            return Ok(output);
         }
 
-        #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+        #[cfg(not(target_arch = "wasm32"))]
         {
-            let next_deadline = timers.borrow_mut().next_deadline();
-            if let Some(deadline) = next_deadline {
-                let now = std::time::Instant::now();
-                if deadline > now {
-                    std::thread::sleep(deadline.saturating_duration_since(now));
-                }
-                let next_callback = timers.borrow_mut().pop_next_due(std::time::Instant::now());
-                if let Some(callback) = next_callback {
-                    if jobs >= JOB_BUDGET {
-                        return Err(Error::NonConvergingJobs {
-                            module: module.to_owned(),
-                            jobs,
-                        });
+            let events = reactor.borrow().pop_all_completions();
+            if !events.is_empty() {
+                for event in events {
+                    if exit_state.borrow().exited {
+                        break;
                     }
-                    jobs += 1;
-                    let func = callback.restore(ctx).map_err(|error| Error::Module {
-                        module: module.to_owned(),
-                        message: caught_message(
-                            ctx,
-                            error,
-                            #[cfg(feature = "remote")]
-                            redactions,
-                        ),
-                    })?;
-                    let call_result = func.call::<_, Value<'js>>(());
-                    if let Err(error) = call_result
-                        && !exit_state.borrow().exited
-                    {
-                        return Err(Error::Module {
-                            module: module.to_owned(),
-                            message: format!(
-                                "uncaught exception in timer callback: {}",
-                                caught_message(
+                    match event.kind {
+                        crate::reactor::CompletionKind::Resolve(converter) => {
+                            let Some(pending) =
+                                reactor.borrow_mut().take_pending_promise(event.op_id)
+                            else {
+                                continue;
+                            };
+                            if *jobs >= JOB_BUDGET {
+                                return Err(Error::NonConvergingJobs {
+                                    module: module.to_owned(),
+                                    jobs: *jobs,
+                                });
+                            }
+                            *jobs += 1;
+                            let outcome = converter(ctx).map_err(|error| {
+                                map_module_error(
                                     ctx,
+                                    module,
                                     error,
+                                    memory_limited,
                                     #[cfg(feature = "remote")]
                                     redactions,
                                 )
-                            ),
-                        });
+                            })?;
+                            let (func_root, arg) = match outcome {
+                                crate::reactor::JsOutcome::Resolve(val) => (pending.resolve, val),
+                                crate::reactor::JsOutcome::Reject(err) => (pending.reject, err),
+                            };
+                            let func = func_root.restore(ctx).map_err(|error| {
+                                map_module_error(
+                                    ctx,
+                                    module,
+                                    error,
+                                    memory_limited,
+                                    #[cfg(feature = "remote")]
+                                    redactions,
+                                )
+                            })?;
+                            if let Err(error) = func.call::<_, Value<'js>>((arg,))
+                                && !exit_state.borrow().exited
+                            {
+                                let mapped = map_module_error(
+                                    ctx,
+                                    module,
+                                    error,
+                                    memory_limited,
+                                    #[cfg(feature = "remote")]
+                                    redactions,
+                                );
+                                return Err(match mapped {
+                                    Error::Module { module, message } => Error::Module {
+                                        module,
+                                        message: format!(
+                                            "uncaught exception in async completion: {message}"
+                                        ),
+                                    },
+                                    other => other,
+                                });
+                            }
+                        }
+                        crate::reactor::CompletionKind::Stream(handler) => {
+                            let Some(cb_root) = reactor.borrow().get_stream_callback(event.op_id)
+                            else {
+                                continue;
+                            };
+                            if *jobs >= JOB_BUDGET {
+                                return Err(Error::NonConvergingJobs {
+                                    module: module.to_owned(),
+                                    jobs: *jobs,
+                                });
+                            }
+                            *jobs += 1;
+                            let cb = cb_root.restore(ctx).map_err(|error| {
+                                map_module_error(
+                                    ctx,
+                                    module,
+                                    error,
+                                    memory_limited,
+                                    #[cfg(feature = "remote")]
+                                    redactions,
+                                )
+                            })?;
+                            match handler(ctx, &cb) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    let _ = reactor.borrow_mut().cancel_op(event.op_id);
+                                }
+                                Err(rquickjs::Error::Exception) if ctx.has_exception() => {
+                                    let exc = ctx.catch();
+                                    if let Some(pending) =
+                                        reactor.borrow_mut().cancel_op(event.op_id)
+                                    {
+                                        let reject =
+                                            pending.reject.restore(ctx).map_err(|error| {
+                                                map_module_error(
+                                                    ctx,
+                                                    module,
+                                                    error,
+                                                    memory_limited,
+                                                    #[cfg(feature = "remote")]
+                                                    redactions,
+                                                )
+                                            })?;
+                                        let _ = reject.call::<_, Value<'js>>((exc,));
+                                    }
+                                }
+                                Err(error) => {
+                                    let _ = reactor.borrow_mut().cancel_op(event.op_id);
+                                    if !exit_state.borrow().exited {
+                                        let mapped = map_module_error(
+                                            ctx,
+                                            module,
+                                            error,
+                                            memory_limited,
+                                            #[cfg(feature = "remote")]
+                                            redactions,
+                                        );
+                                        return Err(match mapped {
+                                            Error::Module { module, message } => Error::Module {
+                                                module,
+                                                message: format!(
+                                                    "uncaught exception in stream callback: {message}"
+                                                ),
+                                            },
+                                            other => other,
+                                        });
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 continue;
             }
         }
 
-        if let Some(output) = settled_output {
-            return Ok(output);
+        #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+        if reactor.borrow().has_immediates() {
+            let next_immediate = reactor.borrow_mut().pop_next_immediate();
+            if let Some(callback) = next_immediate {
+                if *jobs >= JOB_BUDGET {
+                    return Err(Error::NonConvergingJobs {
+                        module: module.to_owned(),
+                        jobs: *jobs,
+                    });
+                }
+                *jobs += 1;
+                let func = callback.restore(ctx).map_err(|error| {
+                    map_module_error(
+                        ctx,
+                        module,
+                        error,
+                        memory_limited,
+                        #[cfg(feature = "remote")]
+                        redactions,
+                    )
+                })?;
+                if let Err(error) = func.call::<_, Value<'js>>(())
+                    && !exit_state.borrow().exited
+                {
+                    let mapped = map_module_error(
+                        ctx,
+                        module,
+                        error,
+                        memory_limited,
+                        #[cfg(feature = "remote")]
+                        redactions,
+                    );
+                    return Err(match mapped {
+                        Error::Module { module, message } => Error::Module {
+                            module,
+                            message: format!("uncaught exception in immediate callback: {message}"),
+                        },
+                        other => other,
+                    });
+                }
+                continue;
+            }
         }
+
+        #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+        {
+            let next_callback = reactor
+                .borrow_mut()
+                .pop_next_due_timer(std::time::Instant::now());
+            if let Some(callback) = next_callback {
+                if *jobs >= JOB_BUDGET {
+                    return Err(Error::NonConvergingJobs {
+                        module: module.to_owned(),
+                        jobs: *jobs,
+                    });
+                }
+                *jobs += 1;
+                let func = callback.restore(ctx).map_err(|error| {
+                    map_module_error(
+                        ctx,
+                        module,
+                        error,
+                        memory_limited,
+                        #[cfg(feature = "remote")]
+                        redactions,
+                    )
+                })?;
+                if let Err(error) = func.call::<_, Value<'js>>(())
+                    && !exit_state.borrow().exited
+                {
+                    let mapped = map_module_error(
+                        ctx,
+                        module,
+                        error,
+                        memory_limited,
+                        #[cfg(feature = "remote")]
+                        redactions,
+                    );
+                    return Err(match mapped {
+                        Error::Module { module, message } => Error::Module {
+                            module,
+                            message: format!("uncaught exception in timer callback: {message}"),
+                        },
+                        other => other,
+                    });
+                }
+                continue;
+            }
+        }
+
+        if let Some(output) = settled_output.take() {
+            #[cfg(not(target_arch = "wasm32"))]
+            if reactor.borrow().has_active_refed_work() {
+                *settled_output = Some(output);
+            } else {
+                return Ok(DriveStep::Ready(output));
+            }
+            #[cfg(target_arch = "wasm32")]
+            return Ok(DriveStep::Ready(output));
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if reactor.borrow().has_active_work() {
+            if wait_in_place {
+                reactor
+                    .borrow_mut()
+                    .park_until_next_event(std::time::Duration::from_millis(50));
+                continue;
+            }
+            return Ok(DriveStep::Wait);
+        }
+
         return Err(Error::Module {
             module: module.to_owned(),
             message: unsettled_message.to_owned(),
@@ -2253,7 +3569,7 @@ Promise.reject(reason);
         assert!(details.contains("<rejected Object>"), "{details}");
         assert!(!details.contains("getter"), "{details}");
         let calls = runtime
-            .context
+            .ctx()
             .with(|ctx| {
                 let getters = ctx.eval::<i32, _>("__calls.getters")?;
                 let strings = ctx.eval::<i32, _>("__calls.strings")?;
@@ -2263,7 +3579,7 @@ Promise.reject(reason);
             })
             .expect("inspect getter counters");
         assert_eq!(calls, (0, 0, 0, 0), "formatting invoked user code");
-        assert!(!runtime.context.with(|ctx| ctx.has_exception()));
+        assert!(!runtime.ctx().with(|ctx| ctx.has_exception()));
     }
 
     #[test]
@@ -2293,11 +3609,11 @@ Promise.reject(error);
             "{details}"
         );
         let calls = runtime
-            .context
+            .ctx()
             .with(|ctx| ctx.eval::<i32, _>("__calls"))
             .expect("inspect getter counter");
         assert_eq!(calls, 0, "the message getter ran");
-        assert!(!runtime.context.with(|ctx| ctx.has_exception()));
+        assert!(!runtime.ctx().with(|ctx| ctx.has_exception()));
     }
 
     #[test]
@@ -2310,7 +3626,7 @@ Promise.reject(error);
             panic!("expected an unhandled rejection, got {error:?}");
         };
         assert!(details.contains("Error: safe message"), "{details}");
-        assert!(!runtime.context.with(|ctx| ctx.has_exception()));
+        assert!(!runtime.ctx().with(|ctx| ctx.has_exception()));
     }
 
     #[test]
@@ -2343,7 +3659,7 @@ Promise.resolve().then(() => {{ globalThis.__extra = 1; }});
             "{error:?}"
         );
         let extra_ran = runtime
-            .context
+            .ctx()
             .with(|ctx| ctx.eval::<bool, _>("globalThis.__extra !== undefined"))
             .expect("inspect marker");
         assert!(!extra_ran, "the over-budget job ran before failing");
@@ -2386,11 +3702,11 @@ throw error;
         );
         assert!(!message.contains("getter threw"), "{message}");
         let calls = runtime
-            .context
+            .ctx()
             .with(|ctx| ctx.eval::<i32, _>("__calls"))
             .expect("inspect getter counter");
         assert_eq!(calls, 0, "entry diagnostics invoked a getter");
-        assert!(!runtime.context.with(|ctx| ctx.has_exception()));
+        assert!(!runtime.ctx().with(|ctx| ctx.has_exception()));
     }
 
     #[test]
@@ -2428,17 +3744,17 @@ Promise.reject(reason);
         };
         assert!(details.contains("<rejected Proxy>"), "{details}");
         let traps = runtime
-            .context
+            .ctx()
             .with(|ctx| ctx.eval::<i32, _>("__traps"))
             .expect("inspect proxy trap counter");
         assert_eq!(traps, 0, "diagnostics invoked a proxy trap");
-        assert!(!runtime.context.with(|ctx| ctx.has_exception()));
+        assert!(!runtime.ctx().with(|ctx| ctx.has_exception()));
     }
 
     fn assert_roots_cleared(runtime: &Runtime) {
         assert_eq!(runtime.rejections.borrow().unhandled.len(), 0);
         runtime
-            .context
+            .ctx()
             .with(|ctx| ctx.eval::<(), _>("__vaeljsLiteGc()"))
             .expect("collect after terminal error");
     }
