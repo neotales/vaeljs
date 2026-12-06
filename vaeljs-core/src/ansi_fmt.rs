@@ -11,8 +11,9 @@
 //! * `op_vael_fmt_write_stdout(text)` writes raw UTF-8 bytes directly to
 //!   standard output without appending a newline (`vael:fmt`).
 
-use deno_core::op2;
-use deno_core::v8;
+use deno_core::{OpState, op2, v8};
+
+use crate::host_bridge::HostIoSinks;
 
 /// Reads an environment variable by name, returning `undefined` when absent,
 /// non-UTF-8, or invalid (empty, containing `'='`, or containing `'\0'`).
@@ -39,11 +40,15 @@ deno_core::extension!(
     docs = "Private environment-lookup host op for `vael:ansi` and `vael:fmt`."
 );
 
-/// Reports whether the process standard output is connected to a terminal.
+/// Reports whether the process standard output is connected to a terminal
+/// (respecting [`crate::RuntimeOptions::with_force_tty`] and redirected sinks).
 #[cfg(feature = "vael-ansi")]
 #[op2(fast)]
-fn op_vael_ansi_is_stdout_tty() -> bool {
+fn op_vael_ansi_is_stdout_tty(state: &mut OpState) -> bool {
     use std::io::IsTerminal;
+    if let Some(sinks) = state.try_borrow::<HostIoSinks>() {
+        return sinks.is_stdout_tty();
+    }
     std::io::stdout().is_terminal()
 }
 
@@ -54,14 +59,19 @@ deno_core::extension!(
     docs = "Private TTY detection host op for `vael:ansi`."
 );
 
-/// Writes raw UTF-8 bytes directly to standard output without appending a
-/// newline, retrying `WouldBlock` and `Interrupted` and flushing before return.
+/// Writes raw UTF-8 bytes directly to the configured stdout sink (or standard
+/// output) without appending a newline, retrying `WouldBlock` and `Interrupted`
+/// and flushing before return.
 #[cfg(feature = "vael-fmt")]
 #[op2(fast)]
-fn op_vael_fmt_write_stdout(#[string] text: &str) {
+fn op_vael_fmt_write_stdout(state: &mut OpState, #[string] text: &str) {
     use std::io::{ErrorKind, Write};
 
     if text.is_empty() {
+        return;
+    }
+    if let Some(sinks) = state.try_borrow::<HostIoSinks>() {
+        let _ = sinks.write_stdout(text.as_bytes());
         return;
     }
     let stdout = std::io::stdout();

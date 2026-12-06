@@ -384,7 +384,14 @@ async fn write_all_stream<W: AsyncWrite + Unpin>(
 // ---------------------------------------------------------------------------
 
 #[op2(fast)]
-pub(crate) fn op_node_tty_isatty(fd: i32) -> bool {
+pub(crate) fn op_node_tty_isatty(state: &mut OpState, fd: i32) -> bool {
+    if let Some(sinks) = state.try_borrow::<crate::host_bridge::HostIoSinks>() {
+        match fd {
+            1 => return sinks.is_stdout_tty(),
+            2 => return sinks.is_stderr_tty(),
+            _ => {}
+        }
+    }
     isatty(fd)
 }
 

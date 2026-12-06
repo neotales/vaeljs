@@ -1,0 +1,11 @@
+[package]
+name = "vaeljs-embed-v8-example"
+version = "0.0.0"
+publish = false
+edition = "2024"
+rust-version = "1.100.0"
+
+[workspace]
+
+[dependencies]
+vaeljs-core = { path = "../../vaeljs-core" }

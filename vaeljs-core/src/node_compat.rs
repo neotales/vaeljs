@@ -941,7 +941,7 @@ fn op_node_os_dev_null() -> &'static str {
 
 #[op2]
 #[serde]
-fn op_node_process_info() -> ProcessInfoDto {
+fn op_node_process_info(state: &mut OpState) -> ProcessInfoDto {
     let mut argv: Vec<String> = std::env::args_os()
         .filter_map(|a| a.into_string().ok())
         .collect();
@@ -950,6 +950,15 @@ fn op_node_process_info() -> ProcessInfoDto {
     }
     let argv0 = argv[0].clone();
     let exe = exec_path().unwrap_or_else(|_| argv0.clone());
+    let (stdout_is_tty, stderr_is_tty) =
+        if let Some(sinks) = state.try_borrow::<crate::host_bridge::HostIoSinks>() {
+            (sinks.is_stdout_tty(), sinks.is_stderr_tty())
+        } else {
+            (
+                std::io::stdout().is_terminal(),
+                std::io::stderr().is_terminal(),
+            )
+        };
     ProcessInfoDto {
         argv,
         argv0,
@@ -965,8 +974,8 @@ fn op_node_process_info() -> ProcessInfoDto {
             v8: v8::VERSION_STRING,
         },
         stdin_is_tty: std::io::stdin().is_terminal(),
-        stdout_is_tty: std::io::stdout().is_terminal(),
-        stderr_is_tty: std::io::stderr().is_terminal(),
+        stdout_is_tty,
+        stderr_is_tty,
     }
 }
 
@@ -980,9 +989,18 @@ fn op_node_process_exec_path() -> Result<String, NodeOpError> {
 #[number]
 fn op_node_process_write_stdout<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
 ) -> Result<usize, NodeOpError> {
     let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    if let Some(sinks) = state.try_borrow::<crate::host_bridge::HostIoSinks>()
+        && sinks.stdout.is_some()
+    {
+        sinks
+            .write_stdout(&bytes)
+            .map_err(|err| NodeOpError::new("Error", Some("EIO"), err.to_string()))?;
+        return Ok(bytes.len());
+    }
     write_stdout(&bytes).map_err(NodeOpError::from_core)
 }
 
@@ -990,9 +1008,18 @@ fn op_node_process_write_stdout<'s, 'i>(
 #[number]
 fn op_node_process_write_stderr<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     data: v8::Local<'s, v8::Value>,
 ) -> Result<usize, NodeOpError> {
     let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    if let Some(sinks) = state.try_borrow::<crate::host_bridge::HostIoSinks>()
+        && sinks.stderr.is_some()
+    {
+        sinks
+            .write_stderr(&bytes)
+            .map_err(|err| NodeOpError::new("Error", Some("EIO"), err.to_string()))?;
+        return Ok(bytes.len());
+    }
     write_stderr(&bytes).map_err(NodeOpError::from_core)
 }
 

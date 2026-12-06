@@ -419,6 +419,7 @@ mod exec;
 mod fetch;
 mod fs;
 mod fs_acl;
+mod host_bridge;
 #[cfg(feature = "vael-http")]
 mod http;
 // The transport-backed loader for the private JSR resolver. `Runtime::new` does
@@ -451,12 +452,21 @@ mod typescript;
 mod uuid;
 
 pub use error::Error;
+/// Shared engine-neutral embedder host plugin contract re-exported from `vaeljs-module-policy`.
+pub mod host {
+    pub use vaeljs_module_policy::host::*;
+}
 #[cfg(feature = "npm")]
 pub use npm_loader::NpmOptions;
+pub use runtime::LoadedModule;
 pub use runtime::Runtime;
 pub use runtime::RuntimeOptions;
 pub use runtime::TestReport;
 pub use vaeljs_manifest::ImportResolver;
+pub use vaeljs_module_policy::host::{
+    HostAsyncFn, HostAsyncFuture, HostBigInt, HostCallContext, HostError, HostMarshalLimits,
+    HostModule, HostModuleValidationError, HostSyncFn, HostValue, JsFunctionHandle,
+};
 pub use vaeljs_remote::RemoteOptions;
 
 /// Test-only hooks. Compiled only with the off-by-default `test-support`

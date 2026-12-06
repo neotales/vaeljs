@@ -17,8 +17,12 @@
 //! The type is not `Send` and must be used from the thread that created it.
 
 use std::cell::RefCell;
-use std::path::Path;
+use std::collections::HashSet;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use deno_core::JsRuntime;
 use deno_core::PollEventLoopOptions;
@@ -26,11 +30,15 @@ use deno_core::RuntimeOptions as DenoRuntimeOptions;
 use deno_core::url::Url;
 use deno_core::v8;
 use vaeljs_manifest::ImportResolver;
+use vaeljs_module_policy::host::{
+    HostMarshalLimits, HostModule, HostValue, JsFunctionHandle, NATIVE_HOST_SCHEME_PREFIX,
+    validate_host_modules,
+};
 
 use crate::Error;
 use crate::age::vaeljs_age;
 use crate::assert::vaeljs_assert;
-use crate::builtins::vael_shim;
+use crate::builtins::{self, vael_shim};
 use crate::cron::vaeljs_cron;
 use crate::crypto::vaeljs_crypto;
 use crate::crypto_blake::vaeljs_crypto_blake;
@@ -43,10 +51,15 @@ use crate::db::vaeljs_db;
 use crate::db_migrate::vaeljs_db_migrate;
 use crate::fs::vaeljs_fs;
 use crate::fs_acl::vaeljs_fs_acl;
+use crate::host_bridge::{
+    HostIoSinks, HostPluginRegistry, OutputSink, SharedHostCallbackRegistry, host_value_to_v8,
+    io_override_extension, poll_sync_module_future, v8_to_host_value, vaeljs_host_plugin,
+};
 use crate::jsr_loader::JsrModuleLoader;
 use crate::jsr_loader::Limits as JsrLimits;
 use crate::jsr_loader::RemoteRegistry;
 use crate::loader::FileModuleLoader;
+use crate::loader::HostModuleTable;
 use crate::loader::ModuleFormat;
 use crate::loader::PreparedEntry;
 use crate::loader::module_format;
@@ -169,23 +182,69 @@ pub(crate) struct ProcessExitState {
     pub(crate) exit_code: Option<i32>,
 }
 
-/// An ECMAScript runtime with a local-file module loader and optional HTTPS
-/// and JSR module loading.
+/// Minimum V8 heap limit enforced when [`RuntimeOptions::with_memory_limit`] is
+/// configured, so startup snapshots and built-in extensions can initialize.
+const MIN_V8_HEAP_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+/// Unwind grace added once when V8's near-heap-limit callback fires.
+const V8_OOM_UNWIND_GRACE_BYTES: usize = 4 * 1024 * 1024;
+
+static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LifecycleState {
+    Fresh,
+    SingleShotConsumed,
+    SessionActive,
+}
+
+/// Handle to an ECMAScript or TypeScript module loaded into a multi-turn
+/// [`Runtime`] session via [`Runtime::load_file`] or [`Runtime::load_source`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedModule {
+    runtime_id: u64,
+    module_id: deno_core::ModuleId,
+    specifier: String,
+}
+
+impl LoadedModule {
+    /// Returns the canonical module specifier URL for this loaded module.
+    #[must_use]
+    pub fn specifier(&self) -> &str {
+        &self.specifier
+    }
+}
+
+/// An ECMAScript runtime with a local-file module loader, optional HTTPS
+/// and JSR module loading, embedder host plugin support, and multi-turn session
+/// execution.
 ///
-/// A runtime runs at most one entry module. Create a new [`Runtime`] for each
-/// entry module. `.ts` and `.mts` entry and imported files are type-stripped
-/// before V8 sees them. The loader reads any path the process can read and, when
-/// remote loading is enabled, fetches `https:` URLs and resolves `jsr:` imports.
-/// It does not check permissions, so this type is not a sandbox.
+/// Single-shot execution ([`Runtime::run_file`], [`Runtime::run_url`],
+/// [`Runtime::run_source`]) runs at most one entry module. Multi-turn session
+/// execution ([`Runtime::load_file`], [`Runtime::load_source`],
+/// [`Runtime::call_function`], [`Runtime::call_export`]) keeps the VM open
+/// across arbitrary loads and callback invocations until the `Runtime` is
+/// dropped. `.ts` and `.mts` entry and imported files are type-stripped before
+/// V8 sees them. The loader reads any path the process can read and, when
+/// remote loading is enabled, fetches `https:` URLs and resolves `jsr:`
+/// imports. It does not check permissions, so this type is not a sandbox.
 pub struct Runtime {
+    /// Unique identifier for validating [`LoadedModule`] ownership.
+    runtime_id: u64,
     /// The isolate. It is an `Option` so `Drop` can destroy it before the
     /// drivers are stopped; it is `None` only while dropping.
     js: Option<JsRuntime>,
-    /// Whether entry-module loading has started. It is set before V8 sees the
-    /// module, because a failed load can leave the module map in a partial state.
-    consumed: bool,
+    /// Execution mode guard separating single-shot `run_*` and session `load_*`/`call_*`.
+    lifecycle: LifecycleState,
+    /// Specifiers already loaded in session mode (`load_file` / `load_source`).
+    loaded_specifiers: HashSet<String>,
     /// Process exit state populated when `node:process` sets `exitCode` or calls `exit()`.
     exit_state: Rc<RefCell<ProcessExitState>>,
+    /// Captured JS function registry shared with `OpState` and the V8 isolate slot.
+    callbacks: SharedHostCallbackRegistry,
+    /// Active value marshaling resource bounds.
+    marshal_limits: HostMarshalLimits,
+    /// Set to `true` when V8's near-heap-limit callback terminates execution.
+    oom_flag: Arc<AtomicBool>,
     /// The remote client, when [`Runtime::with_remote`] enabled HTTPS loading.
     /// The loader holds a clone; entry loading uses this copy so both paths
     /// apply the same limits.
@@ -268,6 +327,12 @@ pub struct RuntimeOptions {
     #[cfg(feature = "npm")]
     npm: NpmOptions,
     node_compat: bool,
+    host_modules: Vec<HostModule>,
+    marshal_limits: HostMarshalLimits,
+    stdout: Option<OutputSink>,
+    stderr: Option<OutputSink>,
+    force_tty: Option<bool>,
+    memory_limit: Option<usize>,
 }
 
 impl Default for RuntimeOptions {
@@ -278,6 +343,12 @@ impl Default for RuntimeOptions {
             #[cfg(feature = "npm")]
             npm: NpmOptions::default(),
             node_compat: true,
+            host_modules: Vec::new(),
+            marshal_limits: HostMarshalLimits::default(),
+            stdout: None,
+            stderr: None,
+            force_tty: None,
+            memory_limit: None,
         }
     }
 }
@@ -348,6 +419,82 @@ impl RuntimeOptions {
         self.node_compat = enabled;
         self
     }
+
+    /// Registers an embedder [`HostModule`] to expose to JavaScript modules.
+    ///
+    /// Validated during [`Runtime::with_options`]; collisions with active
+    /// built-ins fail unless [`HostModule::allow_override_builtin`]`(true)` is set.
+    #[must_use]
+    pub fn with_host_module(mut self, module: HostModule) -> Self {
+        self.host_modules.push(module);
+        self
+    }
+
+    /// Registers multiple embedder [`HostModule`]s from an iterator.
+    #[must_use]
+    pub fn with_host_modules<I>(mut self, modules: I) -> Self
+    where
+        I: IntoIterator<Item = HostModule>,
+    {
+        self.host_modules.extend(modules);
+        self
+    }
+
+    /// Sets [`HostMarshalLimits`] enforced across the JS <-> Rust [`HostValue`] boundary.
+    #[must_use]
+    pub fn with_marshal_limits(mut self, limits: HostMarshalLimits) -> Self {
+        self.marshal_limits = limits;
+        self
+    }
+
+    /// Redirects standard output from `console`, `Deno.core.print`, `vael:test`,
+    /// `vael:fmt`, `vael:stdio`, and `node:process` to `writer`.
+    #[must_use]
+    pub fn with_stdout<W: io::Write + Send + 'static>(mut self, writer: W) -> Self {
+        self.stdout = Some(OutputSink::new(writer));
+        self
+    }
+
+    /// Redirects standard error from `console`, `Deno.core.print`, `vael:test`,
+    /// `vael:stdio`, and `node:process` to `writer`.
+    #[must_use]
+    pub fn with_stderr<W: io::Write + Send + 'static>(mut self, writer: W) -> Self {
+        self.stderr = Some(OutputSink::new(writer));
+        self
+    }
+
+    /// Overrides TTY detection (`isStdoutTty` / `node:tty` `isatty`) across
+    /// `vael:ansi`, `node:process`, and `node:tty`.
+    ///
+    /// When unset and a custom stdout/stderr sink is configured, TTY detection
+    /// defaults to `false`.
+    #[must_use]
+    pub fn with_force_tty(mut self, is_tty: bool) -> Self {
+        self.force_tty = Some(is_tty);
+        self
+    }
+
+    /// Sets an upper bound (in bytes) on V8's managed JS heap (`heap_limits`)
+    /// with non-aborting OOM termination returning [`Error::MemoryLimitExceeded`].
+    ///
+    /// Values below 8 MiB are clamped up to 8 MiB so V8 startup snapshots and
+    /// built-in extensions can initialize. This bounds V8's managed JS heap
+    /// (not arbitrary Rust allocations inside host ops, and a single monolithic
+    /// JS allocation significantly larger than `bytes + 4 MiB` may still hit
+    /// V8's internal OOM handler before the near-heap-limit callback fires).
+    #[must_use]
+    pub fn with_memory_limit(mut self, bytes: usize) -> Self {
+        self.memory_limit = Some(bytes);
+        self
+    }
+}
+
+#[derive(Default)]
+struct HostRuntimeConfig {
+    host_modules: Vec<HostModule>,
+    marshal_limits: HostMarshalLimits,
+    io_sinks: HostIoSinks,
+    memory_limit: Option<usize>,
 }
 
 impl Runtime {
@@ -551,11 +698,22 @@ impl Runtime {
     /// Combines optional remote loading, an optional `vael.jsonc`
     /// [`ImportResolver`], and npm options without implicit `vael.jsonc` discovery.
     pub fn with_options(options: RuntimeOptions) -> Result<Self, Error> {
+        validate_host_modules(&options.host_modules, builtins::active_specifiers())?;
         let remote_cache_dir = options
             .remote
             .as_ref()
             .and_then(|r| r.cache_dir().map(Path::to_path_buf));
         let remote = options.remote.map(RemoteClient::new);
+        let host_config = HostRuntimeConfig {
+            host_modules: options.host_modules,
+            marshal_limits: options.marshal_limits,
+            io_sinks: HostIoSinks {
+                stdout: options.stdout,
+                stderr: options.stderr,
+                force_tty: options.force_tty,
+            },
+            memory_limit: options.memory_limit,
+        };
         Self::build(
             console_shim(),
             vael_shim(),
@@ -565,6 +723,7 @@ impl Runtime {
             #[cfg(feature = "npm")]
             options.npm,
             options.node_compat,
+            host_config,
         )
     }
 
@@ -671,6 +830,7 @@ impl Runtime {
         options: RuntimeOptions,
         transport: std::sync::Arc<dyn vaeljs_remote::RemoteTransport>,
     ) -> Result<Self, Error> {
+        validate_host_modules(&options.host_modules, builtins::active_specifiers())?;
         let remote_cache_dir = options
             .remote
             .as_ref()
@@ -678,6 +838,16 @@ impl Runtime {
         let remote = options
             .remote
             .map(|opts| RemoteClient::with_transport(opts, transport));
+        let host_config = HostRuntimeConfig {
+            host_modules: options.host_modules,
+            marshal_limits: options.marshal_limits,
+            io_sinks: HostIoSinks {
+                stdout: options.stdout,
+                stderr: options.stderr,
+                force_tty: options.force_tty,
+            },
+            memory_limit: options.memory_limit,
+        };
         Self::build(
             console_shim(),
             vael_shim(),
@@ -687,6 +857,7 @@ impl Runtime {
             #[cfg(feature = "npm")]
             options.npm,
             options.node_compat,
+            host_config,
         )
     }
 
@@ -720,7 +891,15 @@ impl Runtime {
         builtins: String,
         module_loader: Rc<dyn deno_core::ModuleLoader>,
     ) -> Result<Self, Error> {
-        Self::assemble(console.into(), builtins, module_loader, None, None, true)
+        Self::assemble(
+            console.into(),
+            builtins,
+            module_loader,
+            None,
+            None,
+            true,
+            HostRuntimeConfig::default(),
+        )
     }
 
     /// Creates a runtime with an optional remote client and optional import
@@ -730,6 +909,7 @@ impl Runtime {
     /// entry can be handed to it before loading starts. When remote loading is
     /// enabled, the loader is a [`JsrModuleLoader`] so `jsr:` imports resolve
     /// through the same transport, cache, and limits.
+    #[allow(clippy::too_many_arguments)]
     fn build(
         console: impl Into<String>,
         builtins: String,
@@ -738,7 +918,9 @@ impl Runtime {
         import_resolver: Option<ImportResolver>,
         #[cfg(feature = "npm")] npm_options: NpmOptions,
         node_compat: bool,
+        host_config: HostRuntimeConfig,
     ) -> Result<Self, Error> {
+        let host_table = HostModuleTable::from_modules(&host_config.host_modules);
         #[cfg(feature = "npm")]
         let files = Rc::new(
             FileModuleLoader::with_npm(
@@ -747,14 +929,16 @@ impl Runtime {
                 import_resolver,
                 npm_options,
             )
-            .with_node_compat(node_compat),
+            .with_node_compat(node_compat)
+            .with_host_modules(host_table),
         );
         #[cfg(not(feature = "npm"))]
         let files = {
             let _ = remote_cache_dir;
             Rc::new(
                 FileModuleLoader::new(remote.clone(), import_resolver)
-                    .with_node_compat(node_compat),
+                    .with_node_compat(node_compat)
+                    .with_host_modules(host_table),
             )
         };
         let module_loader: Rc<dyn deno_core::ModuleLoader> = match remote.clone() {
@@ -772,6 +956,7 @@ impl Runtime {
             Some(files),
             remote,
             node_compat,
+            host_config,
         )
     }
 
@@ -783,6 +968,7 @@ impl Runtime {
         loader: Option<Rc<FileModuleLoader>>,
         remote: Option<RemoteClient>,
         node_compat: bool,
+        host_config: HostRuntimeConfig,
     ) -> Result<Self, Error> {
         let mut driver_builder = tokio::runtime::Builder::new_multi_thread();
         driver_builder
@@ -881,6 +1067,8 @@ impl Runtime {
         }
         #[cfg(not(feature = "node-compat"))]
         let _ = node_compat;
+        extensions.push(vaeljs_host_plugin::init());
+        extensions.push(io_override_extension());
         #[cfg(feature = "test-support")]
         extensions.push(crate::cron::test_support_extension());
         #[cfg(feature = "test-support")]
@@ -888,19 +1076,32 @@ impl Runtime {
         #[cfg(all(feature = "vael-http", feature = "test-support"))]
         extensions.push(crate::http::test_support_extension());
         let redactions = remote.as_ref().map(RemoteClient::redactions);
+        let create_params = host_config.memory_limit.map(|limit| {
+            let effective_limit = limit.max(MIN_V8_HEAP_LIMIT_BYTES);
+            v8::Isolate::create_params().heap_limits(0, effective_limit)
+        });
         let js = {
             let _guard = driver.enter();
             JsRuntime::new(DenoRuntimeOptions {
                 module_loader: Some(module_loader),
                 extensions,
+                create_params,
                 ..Default::default()
             })
         };
         let exit_state = Rc::new(RefCell::new(ProcessExitState::default()));
+        let callbacks = SharedHostCallbackRegistry::new(host_config.marshal_limits);
+        let oom_flag = Arc::new(AtomicBool::new(false));
+        let runtime_id = NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed);
         let mut runtime = Self {
+            runtime_id,
             js: Some(js),
-            consumed: false,
+            lifecycle: LifecycleState::Fresh,
+            loaded_specifiers: HashSet::new(),
             exit_state: exit_state.clone(),
+            callbacks: callbacks.clone(),
+            marshal_limits: host_config.marshal_limits,
+            oom_flag: Arc::clone(&oom_flag),
             remote,
             redactions,
             loader,
@@ -911,9 +1112,33 @@ impl Runtime {
             .js
             .as_mut()
             .expect("the isolate is present until Drop");
-        js.op_state()
-            .borrow_mut()
-            .put(NativeModuleRegistry::default());
+        {
+            let state = js.op_state();
+            let mut state = state.borrow_mut();
+            state.put(NativeModuleRegistry::default());
+            state.put(host_config.io_sinks);
+            state.put(HostPluginRegistry::new(
+                &host_config.host_modules,
+                host_config.marshal_limits,
+            ));
+            state.put(callbacks.clone());
+        }
+        js.v8_isolate().set_slot(callbacks);
+        if host_config.memory_limit.is_some() {
+            let isolate_handle = js.v8_isolate().thread_safe_handle();
+            let oom = Arc::clone(&oom_flag);
+            let mut grace_used = false;
+            js.add_near_heap_limit_callback(move |current_limit, _initial_limit| {
+                oom.store(true, Ordering::Release);
+                isolate_handle.terminate_execution();
+                if !grace_used {
+                    grace_used = true;
+                    current_limit.saturating_add(V8_OOM_UNWIND_GRACE_BYTES)
+                } else {
+                    current_limit
+                }
+            });
+        }
         #[cfg(feature = "vael-chars")]
         crate::chars::install(js).map_err(Error::NativeBuiltins)?;
         #[cfg(feature = "vael-strings")]
@@ -939,9 +1164,16 @@ impl Runtime {
         chars_cleanup?;
         #[cfg(feature = "vael-strings")]
         strings_cleanup?;
+        let host_reg_result = install_vael_host_modules(js, &host_config.host_modules);
+        remove_host_module_hook(js);
+        host_reg_result?;
         #[cfg(feature = "node-compat")]
         if node_compat {
             crate::node_compat::install(js, exit_state).map_err(Error::NativeBuiltins)?;
+        }
+        if oom_flag.load(Ordering::Acquire) {
+            js.v8_isolate().cancel_terminate_execution();
+            return Err(Error::MemoryLimitExceeded);
         }
         Ok(runtime)
     }
@@ -987,7 +1219,10 @@ impl Runtime {
     /// outside it. Asynchronous `crypto` calls work here, because this method
     /// drives the async-op driver.
     pub fn run_file(&mut self, path: impl AsRef<Path>) -> Result<(), Error> {
-        if self.consumed {
+        if self.oom_flag.load(Ordering::Acquire) {
+            return Err(Error::MemoryLimitExceeded);
+        }
+        if self.lifecycle != LifecycleState::Fresh {
             return Err(Error::RuntimeConsumed);
         }
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -996,20 +1231,18 @@ impl Runtime {
         let redactions = self.redactions.clone();
         let Self {
             js,
-            consumed,
+            lifecycle,
             exit_state,
-            remote: _,
-            redactions: _,
-            loader: _,
-            driver: _,
+            oom_flag,
             ops,
+            ..
         } = self;
         let js = js.as_mut().expect("the isolate is present until Drop");
         let ops = ops.as_ref().expect("the ops runtime is present until Drop");
         let res = ops
-            .block_on(run_entry(js, consumed, path.as_ref()))
+            .block_on(run_entry(js, lifecycle, path.as_ref()))
             .map_err(|error| redact_error(error, redactions.as_ref()));
-        handle_run_result(js, exit_state, res)
+        handle_unit_run_result(js, exit_state, oom_flag, res)
     }
 
     /// Runs one remote entry module to completion and blocks until it finishes.
@@ -1036,7 +1269,10 @@ impl Runtime {
     /// This method blocks; calling it from inside a Tokio runtime returns
     /// [`Error::BlockingInAsyncContext`]. Use [`Runtime::run_url_async`] there.
     pub fn run_url(&mut self, url: &str) -> Result<(), Error> {
-        if self.consumed {
+        if self.oom_flag.load(Ordering::Acquire) {
+            return Err(Error::MemoryLimitExceeded);
+        }
+        if self.lifecycle != LifecycleState::Fresh {
             return Err(Error::RuntimeConsumed);
         }
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -1047,26 +1283,24 @@ impl Runtime {
         let redactions = self.redactions.clone();
         let Self {
             js,
-            consumed,
+            lifecycle,
             exit_state,
-            remote: _,
-            redactions: _,
-            loader: _,
-            driver: _,
+            oom_flag,
             ops,
+            ..
         } = self;
         let js = js.as_mut().expect("the isolate is present until Drop");
         let ops = ops.as_ref().expect("the ops runtime is present until Drop");
         let res = ops
             .block_on(run_remote_entry(
                 js,
-                consumed,
+                lifecycle,
                 loader.as_ref(),
                 &remote,
                 url,
             ))
             .map_err(|error| redact_error(error, redactions.as_ref()));
-        handle_run_result(js, exit_state, res)
+        handle_unit_run_result(js, exit_state, oom_flag, res)
     }
 
     /// Runs one remote entry module to completion on the caller's executor.
@@ -1082,14 +1316,17 @@ impl Runtime {
     /// starts, dropping the future leaves the runtime consumed and the module
     /// may already have run.
     pub async fn run_url_async(&mut self, url: &str) -> Result<(), Error> {
+        if self.oom_flag.load(Ordering::Acquire) {
+            return Err(Error::MemoryLimitExceeded);
+        }
         let remote = self.remote.clone().ok_or(Error::RemoteDisabled)?;
         let loader = self.loader.clone().ok_or(Error::RemoteDisabled)?;
         let redactions = self.redactions.clone();
         let js = self.js.as_mut().expect("the isolate is present until Drop");
-        let res = run_remote_entry(js, &mut self.consumed, loader.as_ref(), &remote, url)
+        let res = run_remote_entry(js, &mut self.lifecycle, loader.as_ref(), &remote, url)
             .await
             .map_err(|error| redact_error(error, redactions.as_ref()));
-        handle_run_result(js, &self.exit_state, res)
+        handle_unit_run_result(js, &self.exit_state, &self.oom_flag, res)
     }
 
     /// Runs one entry module to completion on the caller's executor.
@@ -1128,12 +1365,353 @@ impl Runtime {
     /// a queued `crypto` job is aborted only when the [`Runtime`] is dropped,
     /// and a job already running on the blocking pool cannot be stopped.
     pub async fn run_file_async(&mut self, path: impl AsRef<Path>) -> Result<(), Error> {
+        if self.oom_flag.load(Ordering::Acquire) {
+            return Err(Error::MemoryLimitExceeded);
+        }
         let redactions = self.redactions.clone();
         let js = self.js.as_mut().expect("the isolate is present until Drop");
-        let res = run_entry(js, &mut self.consumed, path.as_ref())
+        let res = run_entry(js, &mut self.lifecycle, path.as_ref())
             .await
             .map_err(|error| redact_error(error, redactions.as_ref()));
-        handle_run_result(js, &self.exit_state, res)
+        handle_unit_run_result(js, &self.exit_state, &self.oom_flag, res)
+    }
+
+    /// Runs an in-memory JavaScript or erasable TypeScript module once and
+    /// blocks until its event loop drains.
+    ///
+    /// `name` determines module format (`.ts` and `.mts` strip erasable
+    /// TypeScript) and serves as the base for relative imports. Single-shot:
+    /// shares the [`Error::RuntimeConsumed`] rule with [`Runtime::run_file`].
+    /// Calling inside a Tokio runtime returns [`Error::BlockingInAsyncContext`];
+    /// use [`Runtime::run_source_async`] there.
+    pub fn run_source(&mut self, name: &str, source: &str) -> Result<(), Error> {
+        if self.oom_flag.load(Ordering::Acquire) {
+            return Err(Error::MemoryLimitExceeded);
+        }
+        if self.lifecycle != LifecycleState::Fresh {
+            return Err(Error::RuntimeConsumed);
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(Error::BlockingInAsyncContext);
+        }
+        let redactions = self.redactions.clone();
+        let Self {
+            js,
+            lifecycle,
+            exit_state,
+            oom_flag,
+            ops,
+            ..
+        } = self;
+        let js = js.as_mut().expect("the isolate is present until Drop");
+        let ops = ops.as_ref().expect("the ops runtime is present until Drop");
+        let res = ops
+            .block_on(run_source_entry(js, lifecycle, name, source))
+            .map_err(|error| redact_error(error, redactions.as_ref()));
+        handle_unit_run_result(js, exit_state, oom_flag, res)
+    }
+
+    /// Asynchronous counterpart of [`Runtime::run_source`].
+    pub async fn run_source_async(&mut self, name: &str, source: &str) -> Result<(), Error> {
+        if self.oom_flag.load(Ordering::Acquire) {
+            return Err(Error::MemoryLimitExceeded);
+        }
+        let redactions = self.redactions.clone();
+        let js = self.js.as_mut().expect("the isolate is present until Drop");
+        let res = run_source_entry(js, &mut self.lifecycle, name, source)
+            .await
+            .map_err(|error| redact_error(error, redactions.as_ref()));
+        handle_unit_run_result(js, &self.exit_state, &self.oom_flag, res)
+    }
+
+    /// Loads and evaluates a local ECMAScript or erasable TypeScript file in
+    /// multi-turn session mode, keeping the runtime reusable for subsequent
+    /// [`Runtime::load_file`], [`Runtime::load_source`],
+    /// [`Runtime::call_function`], and [`Runtime::call_export`] calls.
+    ///
+    /// Calling inside a Tokio runtime returns [`Error::BlockingInAsyncContext`];
+    /// use [`Runtime::load_file_async`] there.
+    pub fn load_file(&mut self, path: impl AsRef<Path>) -> Result<LoadedModule, Error> {
+        if self.oom_flag.load(Ordering::Acquire) {
+            return Err(Error::MemoryLimitExceeded);
+        }
+        if self.lifecycle == LifecycleState::SingleShotConsumed {
+            return Err(Error::RuntimeConsumed);
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(Error::BlockingInAsyncContext);
+        }
+        let ops = self
+            .ops
+            .take()
+            .expect("the ops runtime is present until Drop");
+        let res = ops.block_on(self.load_file_async(path));
+        self.ops = Some(ops);
+        res
+    }
+
+    /// Asynchronous counterpart of [`Runtime::load_file`].
+    pub async fn load_file_async(&mut self, path: impl AsRef<Path>) -> Result<LoadedModule, Error> {
+        if self.oom_flag.load(Ordering::Acquire) {
+            return Err(Error::MemoryLimitExceeded);
+        }
+        if self.lifecycle == LifecycleState::SingleShotConsumed {
+            return Err(Error::RuntimeConsumed);
+        }
+        let (specifier, source) = prepare_entry(path.as_ref())?;
+        self.load_prepared_module(specifier, source).await
+    }
+
+    /// Loads and evaluates an in-memory ECMAScript or erasable TypeScript
+    /// module in multi-turn session mode, keeping the runtime reusable.
+    ///
+    /// Calling inside a Tokio runtime returns [`Error::BlockingInAsyncContext`];
+    /// use [`Runtime::load_source_async`] there.
+    pub fn load_source(&mut self, name: &str, source: &str) -> Result<LoadedModule, Error> {
+        if self.oom_flag.load(Ordering::Acquire) {
+            return Err(Error::MemoryLimitExceeded);
+        }
+        if self.lifecycle == LifecycleState::SingleShotConsumed {
+            return Err(Error::RuntimeConsumed);
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(Error::BlockingInAsyncContext);
+        }
+        let ops = self
+            .ops
+            .take()
+            .expect("the ops runtime is present until Drop");
+        let res = ops.block_on(self.load_source_async(name, source));
+        self.ops = Some(ops);
+        res
+    }
+
+    /// Asynchronous counterpart of [`Runtime::load_source`].
+    pub async fn load_source_async(
+        &mut self,
+        name: &str,
+        source: &str,
+    ) -> Result<LoadedModule, Error> {
+        if self.oom_flag.load(Ordering::Acquire) {
+            return Err(Error::MemoryLimitExceeded);
+        }
+        if self.lifecycle == LifecycleState::SingleShotConsumed {
+            return Err(Error::RuntimeConsumed);
+        }
+        let (specifier, stripped) = prepare_source(name, source)?;
+        self.load_prepared_module(specifier, stripped).await
+    }
+
+    async fn load_prepared_module(
+        &mut self,
+        specifier: Url,
+        source: String,
+    ) -> Result<LoadedModule, Error> {
+        let spec_str = specifier.to_string();
+        if self.loaded_specifiers.contains(&spec_str) {
+            return Err(Error::HostMarshal(format!(
+                "module `{spec_str}` is already loaded in this session"
+            )));
+        }
+        self.lifecycle = LifecycleState::SessionActive;
+        let redactions = self.redactions.clone();
+        let js = self.js.as_mut().expect("the isolate is present until Drop");
+        let res = async {
+            let mod_id = js
+                .load_side_es_module_from_code(&specifier, source)
+                .await
+                .map_err(Error::Core)?;
+            let eval_fut = js.mod_evaluate(mod_id);
+            js.with_event_loop_promise(eval_fut, PollEventLoopOptions::default())
+                .await
+                .map_err(Error::Core)?;
+            Ok::<deno_core::ModuleId, Error>(mod_id)
+        }
+        .await
+        .map_err(|error| redact_error(error, redactions.as_ref()));
+
+        match handle_run_result(js, &self.exit_state, &self.oom_flag, res) {
+            Ok(mod_id) => {
+                self.loaded_specifiers.insert(spec_str.clone());
+                Ok(LoadedModule {
+                    runtime_id: self.runtime_id,
+                    module_id: mod_id,
+                    specifier: spec_str,
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Invokes a previously captured [`JsFunctionHandle`] with `args`, driving
+    /// any returned Promise and async host ops until settlement.
+    ///
+    /// Calling inside a Tokio runtime returns [`Error::BlockingInAsyncContext`];
+    /// use [`Runtime::call_function_async`] there.
+    pub fn call_function(
+        &mut self,
+        handle: JsFunctionHandle,
+        args: Vec<HostValue>,
+    ) -> Result<HostValue, Error> {
+        if self.oom_flag.load(Ordering::Acquire) {
+            return Err(Error::MemoryLimitExceeded);
+        }
+        if self.lifecycle == LifecycleState::SingleShotConsumed {
+            return Err(Error::RuntimeConsumed);
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(Error::BlockingInAsyncContext);
+        }
+        let ops = self
+            .ops
+            .take()
+            .expect("the ops runtime is present until Drop");
+        let res = ops.block_on(self.call_function_async(handle, args));
+        self.ops = Some(ops);
+        res
+    }
+
+    /// Asynchronous counterpart of [`Runtime::call_function`].
+    pub async fn call_function_async(
+        &mut self,
+        handle: JsFunctionHandle,
+        args: Vec<HostValue>,
+    ) -> Result<HostValue, Error> {
+        if self.oom_flag.load(Ordering::Acquire) {
+            return Err(Error::MemoryLimitExceeded);
+        }
+        if self.lifecycle == LifecycleState::SingleShotConsumed {
+            return Err(Error::RuntimeConsumed);
+        }
+        let func_global = self
+            .callbacks
+            .callbacks
+            .borrow()
+            .get(handle)
+            .ok_or_else(|| Error::InvalidFunctionHandle(handle.as_raw()))?;
+        self.call_global_function_async(&func_global, args).await
+    }
+
+    /// Looks up an exported function `export_name` on a loaded module and calls
+    /// it with `args`, driving any returned Promise to settlement.
+    ///
+    /// Calling inside a Tokio runtime returns [`Error::BlockingInAsyncContext`];
+    /// use [`Runtime::call_export_async`] there.
+    pub fn call_export(
+        &mut self,
+        module: &LoadedModule,
+        export_name: &str,
+        args: Vec<HostValue>,
+    ) -> Result<HostValue, Error> {
+        if self.oom_flag.load(Ordering::Acquire) {
+            return Err(Error::MemoryLimitExceeded);
+        }
+        if self.lifecycle == LifecycleState::SingleShotConsumed {
+            return Err(Error::RuntimeConsumed);
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(Error::BlockingInAsyncContext);
+        }
+        let ops = self
+            .ops
+            .take()
+            .expect("the ops runtime is present until Drop");
+        let res = ops.block_on(self.call_export_async(module, export_name, args));
+        self.ops = Some(ops);
+        res
+    }
+
+    /// Asynchronous counterpart of [`Runtime::call_export`].
+    pub async fn call_export_async(
+        &mut self,
+        module: &LoadedModule,
+        export_name: &str,
+        args: Vec<HostValue>,
+    ) -> Result<HostValue, Error> {
+        if self.oom_flag.load(Ordering::Acquire) {
+            return Err(Error::MemoryLimitExceeded);
+        }
+        if self.lifecycle == LifecycleState::SingleShotConsumed {
+            return Err(Error::RuntimeConsumed);
+        }
+        if module.runtime_id != self.runtime_id {
+            return Err(Error::ExportNotFound {
+                module: module.specifier.clone(),
+                export: export_name.to_string(),
+            });
+        }
+        let js = self.js.as_mut().expect("the isolate is present until Drop");
+        let ns_global = js
+            .get_module_namespace(module.module_id)
+            .map_err(Error::Core)?;
+        let func_global = {
+            deno_core::scope!(scope, js);
+            let ns = v8::Local::new(scope, ns_global);
+            let key = v8::String::new(scope, export_name).ok_or_else(|| {
+                Error::HostMarshal("V8 export name allocation failed".to_string())
+            })?;
+            if ns.has_own_property(scope, key.into()) != Some(true) {
+                return Err(Error::ExportNotFound {
+                    module: module.specifier.clone(),
+                    export: export_name.to_string(),
+                });
+            }
+            let val = ns
+                .get(scope, key.into())
+                .ok_or_else(|| Error::ExportNotFound {
+                    module: module.specifier.clone(),
+                    export: export_name.to_string(),
+                })?;
+            let Ok(func) = v8::Local::<v8::Function>::try_from(val) else {
+                return Err(Error::HostMarshal(format!(
+                    "export `{export_name}` on `{}` is not a function",
+                    module.specifier
+                )));
+            };
+            v8::Global::new(scope, func)
+        };
+        self.call_global_function_async(&func_global, args).await
+    }
+
+    async fn call_global_function_async(
+        &mut self,
+        func_global: &v8::Global<v8::Function>,
+        args: Vec<HostValue>,
+    ) -> Result<HostValue, Error> {
+        let js = self.js.as_mut().expect("the isolate is present until Drop");
+        let v8_args = {
+            deno_core::scope!(scope, js);
+            let mut out = Vec::with_capacity(args.len());
+            for arg in &args {
+                let local = host_value_to_v8(scope, arg, &self.callbacks, self.marshal_limits)
+                    .map_err(|err| err.into_crate_error())?;
+                out.push(v8::Global::new(scope, local));
+            }
+            out
+        };
+        let redactions = self.redactions.clone();
+        let call_fut = js.call_with_args(func_global, &v8_args);
+        let res = js
+            .with_event_loop_promise(call_fut, PollEventLoopOptions::default())
+            .await
+            .map_err(Error::Core)
+            .map_err(|error| redact_error(error, redactions.as_ref()));
+
+        let settled = match handle_value_result(js, &self.oom_flag, res) {
+            Ok(val) => val,
+            Err(err) => return Err(err),
+        };
+        deno_core::scope!(scope, js);
+        let local = v8::Local::new(scope, settled);
+        v8_to_host_value(scope, local, &self.callbacks).map_err(|err| err.into_crate_error())
+    }
+
+    /// Releases a captured [`JsFunctionHandle`] back to V8's garbage collector.
+    ///
+    /// Returns `true` if the handle was active and removed, or `false` if it
+    /// was already released or did not belong to this runtime.
+    pub fn release_function(&mut self, handle: JsFunctionHandle) -> bool {
+        self.callbacks.callbacks.borrow_mut().release(handle)
     }
 
     /// Runs the tests registered through the `test` built-in and returns their
@@ -1175,13 +1753,19 @@ impl Runtime {
     /// # }
     /// ```
     pub fn run_tests(&mut self) -> Result<TestReport, Error> {
+        if self.oom_flag.load(Ordering::Acquire) {
+            return Err(Error::MemoryLimitExceeded);
+        }
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(Error::BlockingInAsyncContext);
         }
-        let Self { js, ops, .. } = self;
+        let Self {
+            js, ops, oom_flag, ..
+        } = self;
         let js = js.as_mut().expect("the isolate is present until Drop");
         let ops = ops.as_ref().expect("the ops runtime is present until Drop");
-        ops.block_on(run_tests(js))
+        let res = ops.block_on(run_tests(js));
+        handle_value_result(js, oom_flag, res)
     }
 
     /// Runs the registered tests on the caller's executor.
@@ -1192,8 +1776,12 @@ impl Runtime {
     /// never settles is bounded by its per-test timeout (30 seconds by default),
     /// but a callback that blocks the isolate synchronously is not interruptible.
     pub async fn run_tests_async(&mut self) -> Result<TestReport, Error> {
+        if self.oom_flag.load(Ordering::Acquire) {
+            return Err(Error::MemoryLimitExceeded);
+        }
         let js = self.js.as_mut().expect("the isolate is present until Drop");
-        run_tests(js).await
+        let res = run_tests(js).await;
+        handle_value_result(js, &self.oom_flag, res)
     }
 }
 
@@ -1205,13 +1793,37 @@ fn redact_error(error: Error, redactions: Option<&Redactions>) -> Error {
     }
 }
 
-/// Converts a V8 termination error caused by `node:process`'s `exit()` into a
-/// clean `Ok(())` while canceling V8's pending termination flag.
-fn handle_run_result(
+/// Normalizes an OOM termination or `node:process` `exit()` termination into the
+/// appropriate [`Error`] / `Ok` result while clearing V8's termination flag.
+fn handle_run_result<T>(
     js: &mut JsRuntime,
     exit_state: &Rc<RefCell<ProcessExitState>>,
+    oom_flag: &AtomicBool,
+    result: Result<T, Error>,
+) -> Result<T, Error> {
+    if oom_flag.load(Ordering::Acquire) {
+        js.v8_isolate().cancel_terminate_execution();
+        return Err(Error::MemoryLimitExceeded);
+    }
+    if exit_state.borrow().exited {
+        js.v8_isolate().cancel_terminate_execution();
+        // `run_*` callers expect `Ok(())`; `load_*` callers cannot continue if `process.exit` ran.
+    }
+    result
+}
+
+/// Variant of [`handle_run_result`] specifically for `run_*` (`Result<(), Error>`)
+/// where `process.exit()` succeeds cleanly as `Ok(())`.
+fn handle_unit_run_result(
+    js: &mut JsRuntime,
+    exit_state: &Rc<RefCell<ProcessExitState>>,
+    oom_flag: &AtomicBool,
     result: Result<(), Error>,
 ) -> Result<(), Error> {
+    if oom_flag.load(Ordering::Acquire) {
+        js.v8_isolate().cancel_terminate_execution();
+        return Err(Error::MemoryLimitExceeded);
+    }
     if exit_state.borrow().exited {
         js.v8_isolate().cancel_terminate_execution();
         return Ok(());
@@ -1219,20 +1831,33 @@ fn handle_run_result(
     result
 }
 
+fn handle_value_result<T>(
+    js: &mut JsRuntime,
+    oom_flag: &AtomicBool,
+    result: Result<T, Error>,
+) -> Result<T, Error> {
+    if oom_flag.load(Ordering::Acquire) {
+        js.v8_isolate().cancel_terminate_execution();
+        return Err(Error::MemoryLimitExceeded);
+    }
+    result
+}
+
 impl Drop for Runtime {
     /// Stops the isolate and then the driver without blocking.
     ///
-    /// The isolate goes first while `driver` is entered, so any pending futures
-    /// or resources (such as `vael:db` / `sqlx` pool connections) that spawn
-    /// cleanup work on drop see a live Tokio context. Entering `driver` also
-    /// ensures the isolate unregisters before either runtime stops so V8 cannot
-    /// post new delayed tasks during teardown. Dropping a Tokio runtime waits
-    /// for its worker threads, and Tokio panics when that happens inside an
-    /// asynchronous context; a `Runtime` may be dropped from one, so both
-    /// runtimes are shut down in the background instead.
+    /// Captured `v8::Global<v8::Function>` handles and near-heap-limit callbacks
+    /// are cleared before dropping `JsRuntime`, while `driver` is entered so any
+    /// pending futures or resources (such as `vael:db` / `sqlx` pool
+    /// connections) that spawn cleanup work on drop see a live Tokio context.
     fn drop(&mut self) {
         {
             let _guard = self.driver.as_ref().map(tokio::runtime::Runtime::enter);
+            self.callbacks.callbacks.borrow_mut().clear();
+            if let Some(js) = self.js.as_mut() {
+                js.remove_near_heap_limit_callback(0);
+                js.v8_isolate().remove_slot::<SharedHostCallbackRegistry>();
+            }
             drop(self.js.take());
         }
         if let Some(ops) = self.ops.take() {
@@ -1244,36 +1869,104 @@ impl Drop for Runtime {
     }
 }
 
+/// Pre-loads and registers all `vael:*` embedder [`HostModule`]s into the
+/// `Vael` built-in registry so `Vael.getBuiltInModule` and
+/// `Vael.getBuiltInModulesList` match ESM `import`s.
+fn install_vael_host_modules(js: &mut JsRuntime, modules: &[HostModule]) -> Result<(), Error> {
+    for module in modules {
+        if !module.specifier().starts_with("vael:") {
+            continue;
+        }
+        let spec_url = Url::parse(module.specifier()).map_err(|err| {
+            Error::NativeBuiltins(format!(
+                "invalid host module specifier `{}`: {err}",
+                module.specifier()
+            ))
+        })?;
+        let mod_id = poll_sync_module_future(Box::pin(js.load_side_es_module(&spec_url)))?;
+        let eval_fut = js.mod_evaluate(mod_id);
+        poll_sync_module_future(Box::pin(
+            js.with_event_loop_promise(eval_fut, PollEventLoopOptions::default()),
+        ))?;
+        let ns_global = js.get_module_namespace(mod_id)?;
+        deno_core::scope!(scope, js);
+        let global = scope.get_current_context().global(scope);
+        let hook_key = v8::String::new(scope, "__vaelRegisterHostModule")
+            .ok_or_else(|| Error::NativeBuiltins("V8 string allocation failed".to_string()))?;
+        let Some(hook_val) = global.get(scope, hook_key.into()) else {
+            continue;
+        };
+        let Ok(hook_fn) = v8::Local::<v8::Function>::try_from(hook_val) else {
+            continue;
+        };
+        let spec_v8 = v8::String::new(scope, module.specifier())
+            .ok_or_else(|| Error::NativeBuiltins("V8 string allocation failed".to_string()))?;
+        let ns_local = v8::Local::new(scope, ns_global);
+        let recv = v8::undefined(scope).into();
+        if hook_fn
+            .call(scope, recv, &[spec_v8.into(), ns_local.into()])
+            .is_none()
+        {
+            return Err(Error::NativeBuiltins(format!(
+                "failed to register host module `{}` on Vael registry",
+                module.specifier()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Removes the temporary `__vaelRegisterHostModule` hook from `globalThis`.
+fn remove_host_module_hook(js: &mut JsRuntime) {
+    deno_core::scope!(scope, js);
+    let global = scope.get_current_context().global(scope);
+    if let Some(hook_key) = v8::String::new(scope, "__vaelRegisterHostModule") {
+        let _ = global.delete(scope, hook_key.into());
+    }
+}
+
 /// Loads, evaluates, and runs one entry module on an existing isolate.
-///
-/// The caller decides how to drive the returned future: [`Runtime::run_file`]
-/// blocks on the runtime's current-thread `ops` runtime, while
-/// [`Runtime::run_file_async`] returns it to the caller's executor. Preparation
-/// happens synchronously when the future is first polled, before the module is
-/// marked as loaded.
-async fn run_entry(js: &mut JsRuntime, consumed: &mut bool, path: &Path) -> Result<(), Error> {
-    if *consumed {
+async fn run_entry(
+    js: &mut JsRuntime,
+    lifecycle: &mut LifecycleState,
+    path: &Path,
+) -> Result<(), Error> {
+    if *lifecycle != LifecycleState::Fresh {
         return Err(Error::RuntimeConsumed);
     }
     let (specifier, source) = prepare_entry(path)?;
-    evaluate_entry(js, consumed, specifier, source).await
+    evaluate_entry(js, lifecycle, specifier, source).await
+}
+
+/// Loads, evaluates, and runs one in-memory module on an existing isolate.
+async fn run_source_entry(
+    js: &mut JsRuntime,
+    lifecycle: &mut LifecycleState,
+    name: &str,
+    source: &str,
+) -> Result<(), Error> {
+    if *lifecycle != LifecycleState::Fresh {
+        return Err(Error::RuntimeConsumed);
+    }
+    let (specifier, stripped) = prepare_source(name, source)?;
+    evaluate_entry(js, lifecycle, specifier, stripped).await
 }
 
 /// Loads and runs one remote entry module on an existing isolate.
 async fn run_remote_entry(
     js: &mut JsRuntime,
-    consumed: &mut bool,
+    lifecycle: &mut LifecycleState,
     loader: &FileModuleLoader,
     remote: &RemoteClient,
     url: &str,
 ) -> Result<(), Error> {
-    if *consumed {
+    if *lifecycle != LifecycleState::Fresh {
         return Err(Error::RuntimeConsumed);
     }
     let entry = prepare_url_entry(remote, url)?;
     let specifier = entry.requested.clone();
     loader.set_entry(entry);
-    *consumed = true;
+    *lifecycle = LifecycleState::SingleShotConsumed;
     let module = js.load_main_es_module(&specifier).await?;
     finish_entry(js, module).await
 }
@@ -1284,11 +1977,11 @@ async fn run_remote_entry(
 /// runtime consumed.
 async fn evaluate_entry(
     js: &mut JsRuntime,
-    consumed: &mut bool,
+    lifecycle: &mut LifecycleState,
     specifier: Url,
     source: String,
 ) -> Result<(), Error> {
-    *consumed = true;
+    *lifecycle = LifecycleState::SingleShotConsumed;
     let module = js.load_main_es_module_from_code(&specifier, source).await?;
     finish_entry(js, module).await
 }
@@ -1441,6 +2134,49 @@ fn prepare_entry(path: &Path) -> Result<(Url, String), Error> {
         }
     };
     Ok((specifier, source))
+}
+
+fn prepare_source(name: &str, source: &str) -> Result<(Url, String), Error> {
+    if name
+        .get(..NATIVE_HOST_SCHEME_PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(NATIVE_HOST_SCHEME_PREFIX))
+    {
+        return Err(Error::UnsupportedEntry {
+            path: PathBuf::from(name),
+            reason: "internal host native modules cannot be loaded directly".to_string(),
+        });
+    }
+    let path = Path::new(name);
+    let format = module_format(path).map_err(|reason| Error::UnsupportedEntry {
+        path: path.to_path_buf(),
+        reason,
+    })?;
+    let specifier = match Url::parse(name) {
+        Ok(url) if url.scheme() == "file" => url,
+        _ => {
+            let absolute = std::path::absolute(path).map_err(|source| Error::Entry {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            Url::from_file_path(&absolute).map_err(|()| Error::UnsupportedEntry {
+                path: path.to_path_buf(),
+                reason: "the module name cannot be represented as a file URL; use a UTF-8 name"
+                    .to_string(),
+            })?
+        }
+    };
+    let stripped = match format {
+        ModuleFormat::JavaScript => source.to_owned(),
+        ModuleFormat::TypeScript => {
+            typescript::strip(&specifier, source.to_owned()).map_err(|reason| {
+                Error::TypeScript {
+                    path: path.to_path_buf(),
+                    reason,
+                }
+            })?
+        }
+    };
+    Ok((specifier, stripped))
 }
 
 /// Fetches and prepares a remote entry module.

@@ -151,4 +151,31 @@ pub enum Error {
     /// means the counts could not be trusted, so they are not returned.
     #[error("test runner failed: {0}")]
     TestRunner(String),
+
+    /// A registered embedder [`crate::HostModule`] failed validation.
+    #[error(transparent)]
+    HostModule(#[from] vaeljs_module_policy::host::HostModuleValidationError),
+
+    /// Execution aborted because the isolate exceeded the configured V8 heap limit.
+    #[error("V8 heap memory limit exceeded")]
+    MemoryLimitExceeded,
+
+    /// A [`crate::JsFunctionHandle`] was invalid, already released, or belonged
+    /// to a different [`crate::Runtime`].
+    #[error("invalid or released JS function handle: {0}")]
+    InvalidFunctionHandle(u64),
+
+    /// An exported function requested via [`crate::Runtime::call_export`] was not
+    /// present on the loaded module namespace.
+    #[error("export `{export}` not found on module `{module}`")]
+    ExportNotFound {
+        /// Canonical specifier of the loaded module.
+        module: String,
+        /// Requested export name.
+        export: String,
+    },
+
+    /// Marshaling a value across the JS <-> Rust [`crate::HostValue`] boundary failed.
+    #[error("host value marshaling failed: {0}")]
+    HostMarshal(String),
 }

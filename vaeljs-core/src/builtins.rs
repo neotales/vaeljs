@@ -1293,6 +1293,11 @@ pub(crate) fn implemented_specifiers() -> String {
         .join(", ")
 }
 
+/// Returns all canonical built-in specifiers enabled in this build.
+pub(crate) fn active_specifiers() -> Vec<&'static str> {
+    BUILTINS.iter().map(|(_, canonical)| *canonical).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::OS_ARCH_TOKEN;

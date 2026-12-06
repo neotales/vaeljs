@@ -3432,11 +3432,17 @@
     // order. Building this from `modules` keeps the public list aligned with
     // what `getBuiltInModule` and the loader actually implement, including the
     // `vael:uuid/v4` and `vael:uuid/v7` subpaths.
-    const builtInModuleList = [];
-    mapForEachEntry(modules, (_module, specifier) => {
-        builtInModuleList.push(specifier);
-    });
-    freeze(builtInModuleList);
+    let builtInModuleList = [];
+    const rebuildBuiltInList = () => {
+        const list = [];
+        mapForEachEntry(modules, (_module, specifier) => {
+            list.push(specifier);
+        });
+        builtInModuleList = freeze(list);
+    };
+    rebuildBuiltInList();
+
+    let testOverridden = false;
 
     /**
      * Return a built-in module by its canonical `vael:` specifier, or
@@ -3450,7 +3456,7 @@
         if (typeof name !== "string") {
             throw new makeTypeError("module name must be a string");
         }
-        if (name === "vael:test") testEnsureHandler();
+        if (name === "vael:test" && !testOverridden) testEnsureHandler();
         return mapGet(modules, name);
     }
 
@@ -3467,6 +3473,21 @@
     function getBuiltInModulesList() {
         return builtInModuleList;
     }
+
+    // One-shot host-module registration hook consumed and deleted by Rust
+    // during `Runtime::assemble` before user code runs.
+    defineProperty(globalThis, "__vaelRegisterHostModule", {
+        value(specifier, namespace) {
+            if (specifier === "vael:test") {
+                testOverridden = true;
+            }
+            mapSet(modules, specifier, freeze({ ...namespace }));
+            rebuildBuiltInList();
+        },
+        writable: false,
+        enumerable: false,
+        configurable: true,
+    });
 
     // The engine name is `vael` for this V8 runtime. The QuickJS runtime reports
     // `vael-lite` with an empty built-in module list.

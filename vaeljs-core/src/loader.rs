@@ -67,12 +67,14 @@ use std::rc::Rc;
 use vaeljs_module_policy::is_path_specifier;
 
 use crate::builtins;
+use crate::host_bridge::generate_native_module_source;
 #[cfg(feature = "npm")]
 use crate::npm_loader::{NpmLoader, NpmOptions, NpmReferrerAction};
 use crate::typescript;
 #[cfg(feature = "npm")]
 use std::path::PathBuf;
 use vaeljs_manifest::{ImportResolver, NormalizedSpecifier, ResolvedImport};
+use vaeljs_module_policy::host::HostModule;
 use vaeljs_remote::RemoteClient;
 use vaeljs_remote::diagnostic_url;
 use vaeljs_remote::display_url;
@@ -121,12 +123,103 @@ pub(crate) type FinalUrlObserver = Rc<dyn Fn(&Url, &Url) -> Result<(), String>>;
 /// specifier in a remote module resolves against the importing module's URL, so
 /// it stays remote. A remote module cannot import `file:`; that transition is
 /// rejected instead of silently reading the local filesystem.
+/// Registered embedder [`HostModule`] metadata held by [`FileModuleLoader`].
+#[derive(Clone)]
+pub(crate) struct HostModuleEntry {
+    pub(crate) specifier: String,
+    pub(crate) allow_override_builtin: bool,
+    pub(crate) native_specifier: String,
+    pub(crate) native_source: String,
+    pub(crate) wrapper_source: String,
+}
+
+/// Collection of validated embedder [`HostModule`]s served by [`FileModuleLoader`].
+#[derive(Clone, Default)]
+pub(crate) struct HostModuleTable {
+    entries: Vec<HostModuleEntry>,
+}
+
+impl HostModuleTable {
+    pub(crate) fn from_modules(modules: &[HostModule]) -> Self {
+        let entries = modules
+            .iter()
+            .enumerate()
+            .map(|(idx, module)| {
+                let module_id = u32::try_from(idx).expect("host module count fits u32");
+                let native_specifier = module.native_specifier();
+                let native_source = generate_native_module_source(module_id, module);
+                let wrapper_source = module
+                    .esm_wrapper()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| module.generate_default_esm_wrapper());
+                HostModuleEntry {
+                    specifier: module.specifier().to_owned(),
+                    allow_override_builtin: module.allows_override_builtin(),
+                    native_specifier,
+                    native_source,
+                    wrapper_source,
+                }
+            })
+            .collect();
+        Self { entries }
+    }
+
+    fn find_by_specifier(
+        &self,
+        specifier: &str,
+        override_only: Option<bool>,
+    ) -> Option<&HostModuleEntry> {
+        let match_override = |entry: &HostModuleEntry| match override_only {
+            Some(expected) => entry.allow_override_builtin == expected,
+            None => true,
+        };
+
+        if let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| match_override(entry) && entry.specifier == specifier)
+        {
+            return Some(entry);
+        }
+
+        // Case-insensitive `vael:` scheme matching without URL parser whitespace trimming.
+        let (scheme, path) = specifier.split_once(':')?;
+        if !scheme.eq_ignore_ascii_case("vael") {
+            return None;
+        }
+        if path
+            .chars()
+            .any(|character| character == ' ' || character.is_ascii_control())
+        {
+            return None;
+        }
+        self.entries.iter().find(|entry| {
+            match_override(entry)
+                && entry
+                    .specifier
+                    .strip_prefix("vael:")
+                    .is_some_and(|entry_path| entry_path == path)
+        })
+    }
+
+    fn find_native(&self, native_specifier: &str) -> Option<&HostModuleEntry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.native_specifier == native_specifier)
+    }
+
+    fn has_specifier(&self, specifier: &str) -> bool {
+        self.find_by_specifier(specifier, None).is_some()
+    }
+}
+
 pub(crate) struct FileModuleLoader {
     remote: Option<RemoteClient>,
     import_resolver: Option<ImportResolver>,
     #[cfg(feature = "npm")]
     npm: NpmLoader,
     node_compat: bool,
+    host_modules: HostModuleTable,
     /// A remote entry module prepared before loading starts.
     ///
     /// The runtime fetches and type-strips an entry before consuming itself, so
@@ -172,6 +265,7 @@ impl FileModuleLoader {
             remote,
             import_resolver,
             node_compat: true,
+            host_modules: HostModuleTable::default(),
             entry: RefCell::new(None),
             final_url_observer: RefCell::new(None),
         }
@@ -192,6 +286,7 @@ impl FileModuleLoader {
             import_resolver,
             npm,
             node_compat: true,
+            host_modules: HostModuleTable::default(),
             entry: RefCell::new(None),
             final_url_observer: RefCell::new(None),
         }
@@ -200,6 +295,12 @@ impl FileModuleLoader {
     /// Configures whether canonical `node:*` compatibility modules resolve.
     pub(crate) fn with_node_compat(mut self, enabled: bool) -> Self {
         self.node_compat = enabled;
+        self
+    }
+
+    /// Attaches validated embedder [`HostModule`]s to this loader.
+    pub(crate) fn with_host_modules(mut self, host_modules: HostModuleTable) -> Self {
+        self.host_modules = host_modules;
         self
     }
 
@@ -219,7 +320,10 @@ impl FileModuleLoader {
         if !is_file_referrer(referrer) {
             return Ok(None);
         }
-        if builtins::resolve(specifier).is_some() || case_insensitive_builtin(specifier).is_some() {
+        if builtins::resolve(specifier).is_some()
+            || case_insensitive_builtin(specifier).is_some()
+            || self.host_modules.has_specifier(specifier)
+        {
             return Ok(None);
         }
         if specifier
@@ -502,10 +606,22 @@ impl FileModuleLoader {
         match self.npm.resolve_from_npm_referrer(&referrer_url, specifier) {
             Ok(NpmReferrerAction::ResolvedUrl(url)) => Ok(url),
             Ok(NpmReferrerAction::DelegateVaelBuiltin(canonical_or_spec)) => {
+                if let Some(entry) = self
+                    .host_modules
+                    .find_by_specifier(&canonical_or_spec, Some(true))
+                {
+                    return dynamic_builtin_url(&entry.specifier);
+                }
                 if let Some(canonical) = builtins::resolve(&canonical_or_spec)
                     .or_else(|| case_insensitive_builtin(&canonical_or_spec))
                 {
                     return builtin_url(canonical);
+                }
+                if let Some(entry) = self
+                    .host_modules
+                    .find_by_specifier(&canonical_or_spec, Some(false))
+                {
+                    return dynamic_builtin_url(&entry.specifier);
                 }
                 let reason = self
                     .unsupported_specifier(&canonical_or_spec, referrer)
@@ -556,6 +672,28 @@ impl ModuleLoader for FileModuleLoader {
         referrer: &str,
         kind: ResolutionKind,
     ) -> ModuleResolveResponse {
+        // 0. Internal `vael-host-native:*` modules: strictly locked to their
+        // owning `HostModule` wrapper referrer.
+        if is_native_host_scheme_ci(specifier) {
+            if let Some(entry) = self.host_modules.find_native(specifier)
+                && referrer == entry.specifier
+            {
+                return dynamic_builtin_url(&entry.native_specifier);
+            }
+            return Err(JsErrorBox::generic(with_referrer(
+                format!(
+                    "access denied for `{}`: internal host native module may only be imported by its owning host module wrapper",
+                    display_specifier(specifier)
+                ),
+                referrer,
+            )));
+        }
+
+        // 0b. Opt-in `HostModule` built-in overrides (checked before built-ins).
+        if let Some(entry) = self.host_modules.find_by_specifier(specifier, Some(true)) {
+            return dynamic_builtin_url(&entry.specifier);
+        }
+
         // 1. `vael:*` built-ins (always canonical, never hijacked).
         if let Some(canonical) = builtins::resolve(specifier) {
             return builtin_url(canonical);
@@ -590,6 +728,12 @@ impl ModuleLoader for FileModuleLoader {
         #[cfg(feature = "npm")]
         if is_npm_referrer(referrer) {
             return self.resolve_from_npm_referrer(specifier, referrer);
+        }
+
+        // 2b. Non-override embedder `HostModule`s (checked before `vael.jsonc`
+        // and `package.json` so manifests cannot shadow host modules).
+        if let Some(entry) = self.host_modules.find_by_specifier(specifier, Some(false)) {
+            return dynamic_builtin_url(&entry.specifier);
         }
 
         // 3. `vael.jsonc` `imports` / workspace members.
@@ -680,7 +824,7 @@ impl ModuleLoader for FileModuleLoader {
     fn load(
         &self,
         module_specifier: &deno_core::ModuleSpecifier,
-        _maybe_referrer: Option<&ModuleLoadReferrer>,
+        maybe_referrer: Option<&ModuleLoadReferrer>,
         options: ModuleLoadOptions,
     ) -> ModuleLoadResponse {
         let display = display_url(module_specifier);
@@ -689,10 +833,48 @@ impl ModuleLoader for FileModuleLoader {
                 "cannot load {display}: {reason}"
             ))));
         }
+        if is_native_host_scheme_ci(module_specifier.as_str()) {
+            if let Some(entry) = self.host_modules.find_native(module_specifier.as_str())
+                && maybe_referrer
+                    .is_some_and(|referrer| referrer.specifier.as_str() == entry.specifier)
+            {
+                return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
+                    ModuleType::JavaScript,
+                    ModuleSourceCode::String(entry.native_source.clone().into()),
+                    module_specifier,
+                    None,
+                )));
+            }
+            return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                "cannot load {display}: access denied for internal host native module"
+            ))));
+        }
+        if let Some(entry) = self
+            .host_modules
+            .find_by_specifier(module_specifier.as_str(), Some(true))
+        {
+            return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
+                ModuleType::JavaScript,
+                ModuleSourceCode::String(entry.wrapper_source.clone().into()),
+                module_specifier,
+                None,
+            )));
+        }
         if let Some(source) = builtins::source(module_specifier) {
             return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
                 ModuleType::JavaScript,
                 ModuleSourceCode::String(source.to_string().into()),
+                module_specifier,
+                None,
+            )));
+        }
+        if let Some(entry) = self
+            .host_modules
+            .find_by_specifier(module_specifier.as_str(), Some(false))
+        {
+            return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
+                ModuleType::JavaScript,
+                ModuleSourceCode::String(entry.wrapper_source.clone().into()),
                 module_specifier,
                 None,
             )));
@@ -914,6 +1096,19 @@ fn builtin_url(canonical: &'static str) -> ModuleResolveResponse {
             "cannot resolve built-in module `{canonical}`: {error}"
         ))
     })
+}
+
+fn dynamic_builtin_url(canonical: &str) -> ModuleResolveResponse {
+    Url::parse(canonical).map_err(|error| {
+        JsErrorBox::generic(format!("cannot resolve host module `{canonical}`: {error}"))
+    })
+}
+
+fn is_native_host_scheme_ci(specifier: &str) -> bool {
+    const PREFIX: &str = vaeljs_module_policy::host::NATIVE_HOST_SCHEME_PREFIX;
+    specifier
+        .get(..PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
 }
 
 impl FileModuleLoader {

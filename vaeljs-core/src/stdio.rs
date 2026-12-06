@@ -122,8 +122,11 @@
 use std::io::ErrorKind;
 use std::io::Write;
 
+use deno_core::OpState;
 use deno_core::op2;
 use deno_core::v8;
+
+use crate::host_bridge::HostIoSinks;
 
 /// Largest number of bytes one memory-backed stream retains, and the largest
 /// single chunk accepted by `writeSync`.
@@ -240,7 +243,19 @@ impl Stream {
     /// can spin while a nonblocking descriptor stays full, which is the
     /// documented synchronous-blocking behaviour rather than a hidden retry
     /// queue.
-    fn write(self, bytes: &[u8]) -> Result<usize, StdioError> {
+    fn write_with_sinks(
+        self,
+        sinks: Option<&HostIoSinks>,
+        bytes: &[u8],
+    ) -> Result<usize, StdioError> {
+        if let Some(sinks) = sinks {
+            let result = match self {
+                Self::Stdout => sinks.write_stdout(bytes),
+                Self::Stderr => sinks.write_stderr(bytes),
+            };
+            result.map_err(|source| StdioError::write(self, &source))?;
+            return Ok(bytes.len());
+        }
         let result = match self {
             Self::Stdout => {
                 let stdout = std::io::stdout();
@@ -620,13 +635,15 @@ fn op_vael_stdio_slice<'s, 'i>(
 #[op2]
 fn op_vael_stdio_write<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     stream: v8::Local<'s, v8::Value>,
     value: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let result = (|| {
         let stream = Stream::from_value(scope, stream)?;
         let bytes = copy_input(scope, value, MAX_BYTES)?;
-        stream.write(&bytes)
+        let sinks = state.try_borrow::<HostIoSinks>();
+        stream.write_with_sinks(sinks, &bytes)
     })();
     number_outcome(scope, result)
 }
