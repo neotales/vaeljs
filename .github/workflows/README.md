@@ -158,7 +158,10 @@ Jobs:
       `rquickjs` components.
     - `vjs-lite-<tag>.cdx.json`: generated in an isolated temporary workspace
       excluding V8/Tokio/DB/LSP/Messaging crates (`vaeljs`, `vaeljs-core`,
-      `vaeljs-dbapi`, `vaeljs-lsp`, and `vaeljs-messaging-core`)
+      `vaeljs-dbapi`, `vaeljs-lsp`, and `vaeljs-messaging-core`; `vaeljs-dbapi`
+      is staged under `workspace.exclude` with materialized manifest fields so
+      `vaeljs-lite-core`'s off-by-default optional `vael-db` path dependency
+      resolves without activating or adding it to `workspace.members`)
       with the exact pinned `Cargo.lock` so workspace
       feature unification cannot attach `deno_core`'s `deno_error/tokio`
       feature to `vaeljs-lite`; verified against `Cargo.lock` and via `jq -e`

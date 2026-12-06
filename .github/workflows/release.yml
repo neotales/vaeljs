@@ -619,10 +619,14 @@ jobs:
           # Generate vjs-lite CycloneDX SBOM in an isolated temporary workspace
           # excluding V8/Tokio/DB/LSP/Messaging members so workspace feature
           # unification cannot pull deno_error/tokio into vjs-lite.
+          # `vaeljs-dbapi` is staged in `workspace.exclude` (not a member) with
+          # materialized manifest fields because `vaeljs-lite-core` declares it
+          # as an off-by-default optional path dependency (`vael-db`).
           lite_ws=$(mktemp -d)
           trap 'rm -rf "${lite_ws:-}"' EXIT
 
           python3 - "${lite_ws}" <<'PY'
+          import json
           import os
           import re
           import shutil
@@ -643,6 +647,8 @@ jobs:
 
           out_lines = []
           for line in raw_toml.splitlines(keepends=True):
+              if line.lstrip().startswith("exclude = ["):
+                  line = re.sub(r'^(\s*exclude\s*=\s*\[)', r'\1"vaeljs-dbapi", ', line)
               m = re.match(r'^\s*"([^"]+)",\s*$', line)
               if m and m.group(1) in excluded:
                   continue
@@ -657,19 +663,67 @@ jobs:
           assert "vaeljs-lite" in members, "vaeljs-lite missing from isolated workspace members"
           assert not (set(members) & excluded), f"excluded crates still in members: {set(members) & excluded}"
           assert not (set(default_members) & excluded), f"excluded crates still in default-members: {set(default_members) & excluded}"
+          assert "vaeljs-dbapi" in ws.get("exclude", []), "vaeljs-dbapi must be in isolated workspace.exclude"
           assert "patch" not in parsed, "[patch] section must not remain in isolated Cargo.toml"
 
           with open(os.path.join(lite_ws, "Cargo.toml"), "w", encoding="utf-8") as f:
               f.write(isolated_toml)
 
           shutil.copy2("Cargo.lock", os.path.join(lite_ws, "Cargo.lock"))
-          for member in members:
+          for crate in [*members, "vaeljs-dbapi"]:
               shutil.copytree(
-                  member,
-                  os.path.join(lite_ws, member),
+                  crate,
+                  os.path.join(lite_ws, crate),
                   symlinks=True,
                   ignore=shutil.ignore_patterns("target"),
               )
+
+          # Excluded crates cannot inherit `*.workspace = true`, so materialize
+          # `vaeljs-dbapi/Cargo.toml` against `[workspace.package]` / `[workspace.dependencies]`.
+          ws_pkg = ws["package"]
+          ws_deps = ws["dependencies"]
+          with open("vaeljs-dbapi/Cargo.toml", "rb") as f:
+              dbapi = tomllib.load(f)
+
+          supported_sections = {"package", "features", "dependencies", "dev-dependencies", "build-dependencies"}
+          unexpected_sections = set(dbapi.keys()) - supported_sections
+          assert not unexpected_sections, f"unexpected sections in vaeljs-dbapi/Cargo.toml: {unexpected_sections}"
+
+          def toml_val(v):
+              if isinstance(v, dict):
+                  items = ", ".join(f"{k} = {toml_val(val)}" for k, val in v.items())
+                  return f"{{ {items} }}"
+              return json.dumps(v)
+
+          def resolve_dep(name, spec):
+              if isinstance(spec, dict) and spec.get("workspace"):
+                  base = ws_deps[name]
+                  merged = {"version": base} if isinstance(base, str) else dict(base)
+                  for k, val in spec.items():
+                      if k == "workspace":
+                          continue
+                      if k == "features" and "features" in merged:
+                          merged["features"] = list(dict.fromkeys([*merged["features"], *val]))
+                      else:
+                          merged[k] = val
+                  return merged
+              return spec
+
+          dbapi_lines = ["[package]\n"]
+          for k, v in dbapi["package"].items():
+              if isinstance(v, dict) and v.get("workspace"):
+                  v = ws_pkg[k]
+              dbapi_lines.append(f"{k} = {toml_val(v)}\n")
+          for section in ("features", "dependencies", "dev-dependencies", "build-dependencies"):
+              if section in dbapi:
+                  dbapi_lines.append(f"\n[{section}]\n")
+                  for k, v in dbapi[section].items():
+                      if section != "features":
+                          v = resolve_dep(k, v)
+                      dbapi_lines.append(f"{k} = {toml_val(v)}\n")
+
+          with open(os.path.join(lite_ws, "vaeljs-dbapi", "Cargo.toml"), "w", encoding="utf-8") as f:
+              f.writelines(dbapi_lines)
           PY
 
           (
