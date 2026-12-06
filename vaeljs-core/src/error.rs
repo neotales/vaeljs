@@ -127,21 +127,33 @@ pub enum Error {
     #[error("cannot start the async executor: {0}")]
     Executor(#[source] io::Error),
 
-    /// [`crate::Runtime::run_file`] was called from inside a Tokio runtime.
+    /// A blocking [`crate::Runtime`] method (`run_file`, `run_url`,
+    /// `run_source`, `run_tests`, `load_file`, `load_source`, `call_function`,
+    /// or `call_export`) was called from inside an active Tokio runtime.
     ///
     /// Blocking on a second runtime from an asynchronous context would panic, so
-    /// the call fails instead. Use [`crate::Runtime::run_file_async`] there.
-    #[error("run_file cannot block inside a Tokio runtime; call run_file_async instead")]
+    /// the call fails instead. Use the corresponding `*_async` counterpart
+    /// (`run_file_async`, `run_url_async`, `run_source_async`, `run_tests_async`,
+    /// `load_file_async`, `load_source_async`, `call_function_async`, or
+    /// `call_export_async`) there.
+    #[error(
+        "cannot call blocking Runtime method inside a Tokio runtime; use its `*_async` counterpart instead"
+    )]
     BlockingInAsyncContext,
 
-    /// The runtime already loaded its one entry module.
+    /// The runtime was already consumed by a single-shot run or `process.exit()`,
+    /// or a single-shot run was attempted after starting a multi-turn session.
     ///
-    /// A [`crate::Runtime`] runs at most one entry module. Loading consumes the
-    /// runtime, and a failed or cancelled load consumes it too because V8's module
-    /// map can hold partial state. Create a new runtime for the next entry module.
-    #[error(
-        "this Runtime has already loaded an entry module; create a new Runtime for each entry module"
-    )]
+    /// Single-shot execution ([`crate::Runtime::run_file`],
+    /// [`crate::Runtime::run_url`], [`crate::Runtime::run_source`]) runs at
+    /// most one entry module; a failed or cancelled load consumes it too because
+    /// V8's module map can hold partial state. Multi-turn sessions
+    /// ([`crate::Runtime::load_file`], [`crate::Runtime::load_source`],
+    /// [`crate::Runtime::call_function`], [`crate::Runtime::call_export`], and
+    /// their `*_async` counterparts) remain reusable until `process.exit()` runs,
+    /// but cannot transition back to single-shot `run_*`. Create a new runtime
+    /// instead.
+    #[error("this Runtime has already been consumed or exited; create a new Runtime")]
     RuntimeConsumed,
 
     /// The `test` runner returned an unusable report or failed unexpectedly.

@@ -59,6 +59,16 @@ const FALLBACK_CONSOLE_SHIM: &str = r#"
 #[derive(Clone)]
 pub(super) struct StdoutSink(std::sync::Arc<std::sync::Mutex<dyn io::Write + Send>>);
 
+impl StdoutSink {
+    #[cfg(feature = "node-compat")]
+    pub(super) fn write_bytes(&self, bytes: &[u8]) -> io::Result<usize> {
+        let mut writer = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        writer.write_all(bytes)?;
+        writer.flush()?;
+        Ok(bytes.len())
+    }
+}
+
 impl std::fmt::Debug for StdoutSink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("StdoutSink(..)")
@@ -82,7 +92,7 @@ pub(super) fn write_stdout_text(sink: Option<&StdoutSink>, text: &str) {
 
 /// Returns whether stdout is an interactive terminal (`false` when redirected
 /// to a custom sink unless overridden via [`RuntimeOptions::with_force_tty`]).
-#[cfg(feature = "vael-ansi")]
+#[cfg(any(feature = "vael-ansi", feature = "node-compat"))]
 pub(super) fn is_stdout_tty(
     sink: Option<&StdoutSink>,
     force_tty: Option<bool>,
@@ -97,6 +107,18 @@ pub(super) fn is_stdout_tty(
         return false;
     }
     sink.is_none() && std::io::stdout().is_terminal()
+}
+
+/// Returns whether stderr is an interactive terminal (`false` when redirected
+/// to a custom sink unless overridden via [`RuntimeOptions::with_force_tty`]).
+#[cfg(feature = "node-compat")]
+pub(super) fn is_stderr_tty(sink: Option<&StdoutSink>, force_tty: Option<bool>) -> bool {
+    use std::io::IsTerminal as _;
+
+    if let Some(forced) = force_tty {
+        return forced;
+    }
+    sink.is_none() && std::io::stderr().is_terminal()
 }
 
 /// Writes text to stdout or stderr without an added newline and flushes.
@@ -903,6 +925,7 @@ pub struct Runtime {
     next_module_id: usize,
     loaded_namespaces: HashMap<usize, Persistent<Object<'static>>>,
     loaded_specifiers: HashSet<String>,
+    host_table: crate::loader::HostModuleTable,
     callbacks: crate::host_bridge::SharedHostCallbackRegistry,
     marshal_limits: HostMarshalLimits,
     memory_limit: Option<usize>,
@@ -1385,7 +1408,14 @@ impl Runtime {
                 )?;
                 #[cfg(feature = "node-compat")]
                 if node_compat {
-                    crate::node_compat::install(&ctx, Rc::clone(&exit_state), &reactor)?;
+                    crate::node_compat::install(
+                        &ctx,
+                        Rc::clone(&exit_state),
+                        &reactor,
+                        stdout.clone(),
+                        stderr.clone(),
+                        force_tty,
+                    )?;
                 }
                 #[cfg(not(feature = "node-compat"))]
                 let _ = node_compat;
@@ -1415,6 +1445,7 @@ impl Runtime {
             next_module_id: 1,
             loaded_namespaces: HashMap::new(),
             loaded_specifiers: HashSet::new(),
+            host_table: host_table.clone(),
             callbacks,
             marshal_limits,
             memory_limit,
@@ -1539,7 +1570,7 @@ impl Runtime {
         if self.oom_hit {
             return Err(Error::MemoryLimitExceeded);
         }
-        if self.lifecycle != LifecycleState::Fresh {
+        if self.lifecycle != LifecycleState::Fresh || self.exit_state.borrow().exited {
             return Err(Error::RuntimeConsumed);
         }
         Ok(())
@@ -1549,7 +1580,7 @@ impl Runtime {
         if self.oom_hit {
             return Err(Error::MemoryLimitExceeded);
         }
-        if self.lifecycle == LifecycleState::SingleShotConsumed {
+        if self.lifecycle == LifecycleState::SingleShotConsumed || self.exit_state.borrow().exited {
             return Err(Error::RuntimeConsumed);
         }
         Ok(())
@@ -1687,6 +1718,18 @@ impl Runtime {
 
     fn prepare_source_for_load(&self, name: &str, source: &str) -> Result<Vec<u8>, Error> {
         let path = Path::new(name);
+        if name
+            .split_once(':')
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("vael-host-native"))
+            || self.host_table.has_specifier(name)
+        {
+            return Err(Error::UnsupportedEntry {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "entry name `{name}` cannot shadow an internal or registered host module"
+                ),
+            });
+        }
         let is_ts = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("ts") || ext.eq_ignore_ascii_case("mts"));
@@ -1779,7 +1822,7 @@ impl Runtime {
         self.latch_oom(res)
     }
 
-    /// Runs one ECMAScript module from memory.
+    /// Runs one ECMAScript or erasable TypeScript module from memory.
     ///
     /// Calling inside an active Tokio runtime (when `tokio-reactor` is enabled)
     /// returns [`Error::BlockingInAsyncContext`]; use
@@ -1787,18 +1830,18 @@ impl Runtime {
     pub fn run_source(&mut self, name: &str, source: &str) -> Result<(), Error> {
         self.check_ready_for_single_shot()?;
         self.check_not_in_tokio()?;
+        let bytes = self.prepare_source_for_load(name, source)?;
         self.lifecycle = LifecycleState::SingleShotConsumed;
-        let res = self.evaluate(name.to_owned(), source.as_bytes().to_vec());
+        let res = self.evaluate(name.to_owned(), bytes);
         self.latch_oom(res)
     }
 
     /// Asynchronous counterpart of [`Runtime::run_source`].
     pub async fn run_source_async(&mut self, name: &str, source: &str) -> Result<(), Error> {
         self.check_ready_for_single_shot()?;
+        let bytes = self.prepare_source_for_load(name, source)?;
         self.lifecycle = LifecycleState::SingleShotConsumed;
-        let res = self
-            .evaluate_async(name.to_owned(), source.as_bytes().to_vec())
-            .await;
+        let res = self.evaluate_async(name.to_owned(), bytes).await;
         self.latch_oom(res)
     }
 
@@ -2122,11 +2165,22 @@ impl Runtime {
         match result {
             Ok(()) => self.report_unhandled_rejections(display_name),
             Err(error) => {
-                self.clear_timer_roots();
-                self.clear_rejection_roots();
+                self.cleanup_after_error();
                 Err(error)
             }
         }
+    }
+
+    /// Cleans up retained roots after an evaluation or call failure.
+    ///
+    /// Live session timers, streams, and reactor ops are preserved across turns
+    /// on routine errors when `SessionActive`; timer roots are only wiped for
+    /// single-shot runs, `process.exit()`, and `Runtime::drop`.
+    fn cleanup_after_error(&self) {
+        if self.exit_state.borrow().exited || self.lifecycle != LifecycleState::SessionActive {
+            self.clear_timer_roots();
+        }
+        self.clear_rejection_roots();
     }
 
     /// Declares and evaluates one module, drives its top-level `await`, drains
@@ -2135,8 +2189,7 @@ impl Runtime {
         let (display_name, promise_root, _ns_root) = match self.declare_and_eval(&name, source) {
             Ok(parts) => parts,
             Err(err) => {
-                self.clear_timer_roots();
-                self.clear_rejection_roots();
+                self.cleanup_after_error();
                 return Err(err);
             }
         };
@@ -2144,7 +2197,7 @@ impl Runtime {
             .drive_promise_root_sync(
                 &display_name,
                 promise_root,
-                "top-level await could not settle; host asynchronous work is not implemented in vaeljs-lite yet",
+                "top-level await could not settle; pending work remains without an active async driver",
                 true,
             )
             .map(|_| ());
@@ -2155,8 +2208,7 @@ impl Runtime {
         let (display_name, promise_root, _ns_root) = match self.declare_and_eval(&name, source) {
             Ok(parts) => parts,
             Err(err) => {
-                self.clear_timer_roots();
-                self.clear_rejection_roots();
+                self.cleanup_after_error();
                 return Err(err);
             }
         };
@@ -2164,7 +2216,7 @@ impl Runtime {
             .drive_promise_root_async(
                 &display_name,
                 promise_root,
-                "top-level await could not settle; host asynchronous work is not implemented in vaeljs-lite yet",
+                "top-level await could not settle; pending work remains without an active async driver",
                 true,
             )
             .await
@@ -2186,8 +2238,7 @@ impl Runtime {
         let (display_name, promise_root, ns_root) = match self.declare_and_eval(&name, source) {
             Ok(parts) => parts,
             Err(err) => {
-                self.clear_timer_roots();
-                self.clear_rejection_roots();
+                self.cleanup_after_error();
                 return Err(err);
             }
         };
@@ -2195,7 +2246,7 @@ impl Runtime {
             .drive_promise_root_sync(
                 &display_name,
                 promise_root,
-                "top-level await could not settle; host asynchronous work is not implemented in vaeljs-lite yet",
+                "top-level await could not settle; pending work remains without an active async driver",
                 true,
             )
             .map(|_| ());
@@ -2225,8 +2276,7 @@ impl Runtime {
         let (display_name, promise_root, ns_root) = match self.declare_and_eval(&name, source) {
             Ok(parts) => parts,
             Err(err) => {
-                self.clear_timer_roots();
-                self.clear_rejection_roots();
+                self.cleanup_after_error();
                 return Err(err);
             }
         };
@@ -2234,7 +2284,7 @@ impl Runtime {
             .drive_promise_root_async(
                 &display_name,
                 promise_root,
-                "top-level await could not settle; host asynchronous work is not implemented in vaeljs-lite yet",
+                "top-level await could not settle; pending work remains without an active async driver",
                 true,
             )
             .await
@@ -2365,14 +2415,18 @@ impl Runtime {
             crate::host_bridge::js_to_host_value(&ctx, &val, &self.callbacks)
                 .map_err(|err| err.into_crate_error())
         });
+        if self.exit_state.borrow().exited {
+            self.clear_timer_roots();
+            self.clear_rejection_roots();
+            return Ok(HostValue::Undefined);
+        }
         match val_res {
             Ok(host_val) => {
                 self.report_unhandled_rejections(label.to_owned())?;
                 Ok(host_val)
             }
             Err(err) => {
-                self.clear_timer_roots();
-                self.clear_rejection_roots();
+                self.cleanup_after_error();
                 Err(err)
             }
         }
@@ -2387,11 +2441,20 @@ impl Runtime {
         let step = match self.invoke_persistent_function(label, func_root, args) {
             Ok(step) => step,
             Err(err) => {
-                self.clear_timer_roots();
-                self.clear_rejection_roots();
+                if self.exit_state.borrow().exited {
+                    self.clear_timer_roots();
+                    self.clear_rejection_roots();
+                    return Ok(HostValue::Undefined);
+                }
+                self.cleanup_after_error();
                 return Err(err);
             }
         };
+        if self.exit_state.borrow().exited {
+            self.clear_timer_roots();
+            self.clear_rejection_roots();
+            return Ok(HostValue::Undefined);
+        }
         match step {
             Ok(host_val) => {
                 self.finish_evaluation(label.to_owned(), Ok(()))?;
@@ -2406,8 +2469,12 @@ impl Runtime {
                 ) {
                     Ok(root) => root,
                     Err(err) => {
-                        self.clear_timer_roots();
-                        self.clear_rejection_roots();
+                        if self.exit_state.borrow().exited {
+                            self.clear_timer_roots();
+                            self.clear_rejection_roots();
+                            return Ok(HostValue::Undefined);
+                        }
+                        self.cleanup_after_error();
                         return Err(err);
                     }
                 };
@@ -2425,11 +2492,20 @@ impl Runtime {
         let step = match self.invoke_persistent_function(label, func_root, args) {
             Ok(step) => step,
             Err(err) => {
-                self.clear_timer_roots();
-                self.clear_rejection_roots();
+                if self.exit_state.borrow().exited {
+                    self.clear_timer_roots();
+                    self.clear_rejection_roots();
+                    return Ok(HostValue::Undefined);
+                }
+                self.cleanup_after_error();
                 return Err(err);
             }
         };
+        if self.exit_state.borrow().exited {
+            self.clear_timer_roots();
+            self.clear_rejection_roots();
+            return Ok(HostValue::Undefined);
+        }
         match step {
             Ok(host_val) => {
                 self.finish_evaluation(label.to_owned(), Ok(()))?;
@@ -2447,8 +2523,12 @@ impl Runtime {
                 {
                     Ok(root) => root,
                     Err(err) => {
-                        self.clear_timer_roots();
-                        self.clear_rejection_roots();
+                        if self.exit_state.borrow().exited {
+                            self.clear_timer_roots();
+                            self.clear_rejection_roots();
+                            return Ok(HostValue::Undefined);
+                        }
+                        self.cleanup_after_error();
                         return Err(err);
                     }
                 };

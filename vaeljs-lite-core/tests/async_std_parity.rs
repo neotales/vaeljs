@@ -517,3 +517,62 @@ if (!(d instanceof Uint8Array) || d.byteLength !== 16) throw new Error("vfs pbkd
         Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files)).expect("vfs runtime");
     rt.run_file("/app/main.js").expect("vfs async inline");
 }
+
+#[cfg(all(
+    feature = "vael-crypto",
+    feature = "vael-exec",
+    feature = "vael-archive",
+    feature = "vael-fs"
+))]
+#[test]
+fn cross_module_promise_all_concurrent_dispatch() {
+    use std::fs;
+    use tempfile::tempdir;
+    use vaeljs_lite_core::Runtime;
+
+    let dir = tempdir().expect("tempdir");
+    let src_dir = dir.path().join("src");
+    fs::create_dir_all(&src_dir).expect("src_dir");
+    fs::write(src_dir.join("note.txt"), b"cross-module-payload").expect("write note");
+    let archive_path = dir.path().join("cross.tar.gz");
+    let fs_file = dir.path().join("fs_async.txt");
+
+    let src_js = serde_json::to_string(src_dir.to_str().expect("utf8")).unwrap();
+    let arch_js = serde_json::to_string(archive_path.to_str().expect("utf8")).unwrap();
+    let fs_js = serde_json::to_string(fs_file.to_str().expect("utf8")).unwrap();
+
+    let mut rt = Runtime::new().expect("runtime");
+    rt.run_source(
+        "cross_module_promise_all.js",
+        &format!(
+            r#"
+import {{ hashAsync }} from "vael:crypto";
+import {{ exec }} from "vael:exec";
+import {{ create, list }} from "vael:archive";
+import {{ writeTextFile, readTextFile }} from "vael:fs";
+
+await create({arch_js}, [{src_js}]);
+const [digest, execOut, archiveEntries, _written] = await Promise.all([
+    hashAsync("sha256", new Uint8Array([1, 2, 3, 4])),
+    exec("sh", ["-c", "printf 'parallel-exec'"]),
+    list({arch_js}),
+    writeTextFile({fs_js}, "fs-parallel-ok"),
+]);
+
+if (!(digest instanceof Uint8Array) || digest.byteLength !== 32) {{
+    throw new Error("cross-module hashAsync failed");
+}}
+if (!execOut.success || execOut.text() !== "parallel-exec") {{
+    throw new Error("cross-module exec failed");
+}}
+if (!archiveEntries.some((e) => e.path.endsWith("note.txt"))) {{
+    throw new Error("cross-module archive list failed");
+}}
+if (readTextFile({fs_js}) !== "fs-parallel-ok") {{
+    throw new Error("cross-module fs write/read failed");
+}}
+"#
+        ),
+    )
+    .expect("cross-module Promise.all");
+}

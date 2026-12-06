@@ -35,6 +35,7 @@ use vaeljs_dbapi::{
     ConstraintKind, Db, DbType, Error as DbError, ErrorKind, InvalidArgumentReason, Param, Params,
     ProviderDialect, ProviderErrorKind, Row, RowLimit, Value, compile_segments, wire,
 };
+use zeroize::{Zeroize as _, Zeroizing};
 
 #[path = "db_ast.rs"]
 mod ast;
@@ -413,7 +414,7 @@ impl<'a> FromV8<'a> for DbTextInput {
 }
 
 /// Strict `open()` configuration string or plain object parsed synchronously from V8.
-struct DbConfigInput(Result<String, DbOpError>);
+struct DbConfigInput(Result<Zeroizing<String>, DbOpError>);
 
 impl<'a> FromV8<'a> for DbConfigInput {
     type Error = JsErrorBox;
@@ -433,19 +434,20 @@ impl<'a> FromV8<'a> for DbConfigInput {
                         "configuration JSON exceeds 64 KiB limit",
                     ));
                 }
-                let raw = copy_v8_string(
+                let raw = Zeroizing::new(copy_v8_string(
                     scope,
                     string,
                     DbErrorCode::Config,
                     "configuration must be valid UTF-8",
-                )?;
+                )?);
                 return normalize_config_json(&raw);
             }
             if value.is_object() && !value.is_proxy() && !value.is_array() {
-                let json = v8_config_to_json(scope, value, 0)?;
-                let raw = serde_json::to_string(&json).map_err(|_| {
+                let mut json = ZeroizeJson(v8_config_to_json(scope, value, 0)?);
+                let raw = Zeroizing::new(serde_json::to_string(&json.0).map_err(|_| {
                     DbOpError::new(DbErrorCode::Config, "configuration could not be serialized")
-                })?;
+                })?);
+                zeroize_json_value(&mut json.0);
                 if raw.len() > MAX_CONFIG_JSON_LEN {
                     return Err(DbOpError::new(
                         DbErrorCode::Config,
@@ -1716,12 +1718,43 @@ fn row_to_v8<'s>(scope: &mut v8::PinScope<'s, '_>, row: &Row) -> Option<v8::Loca
     Some(object)
 }
 
+/// Guard that recursively zeroizes all JSON string values (including transient
+/// passwords or DSNs) when dropped.
+pub(crate) struct ZeroizeJson(pub(crate) serde_json::Value);
+
+impl Drop for ZeroizeJson {
+    fn drop(&mut self) {
+        zeroize_json_value(&mut self.0);
+    }
+}
+
+/// Recursively zeroizes all string values stored inside a `serde_json::Value`.
+pub(crate) fn zeroize_json_value(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::String(s) => s.zeroize(),
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                zeroize_json_value(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                zeroize_json_value(v);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Normalizes SQLite `:memory:` config (`max_connections: 1`) and translates
 /// JS camelCase `tlsMode` / `caFile` fields into `vaeljs-dbapi` snake_case.
-pub(crate) fn normalize_config_json(raw: &str) -> Result<String, DbOpError> {
-    let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str::<serde_json::Value>(raw)
-    else {
-        return Ok(raw.to_owned());
+pub(crate) fn normalize_config_json(raw: &str) -> Result<Zeroizing<String>, DbOpError> {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Ok(Zeroizing::new(raw.to_owned()));
+    };
+    let mut guarded = ZeroizeJson(parsed);
+    let serde_json::Value::Object(ref mut map) = guarded.0 else {
+        return Ok(Zeroizing::new(raw.to_owned()));
     };
     let driver = map
         .get("driver")
@@ -1739,14 +1772,16 @@ pub(crate) fn normalize_config_json(raw: &str) -> Result<String, DbOpError> {
         driver.as_deref(),
         Some("postgres" | "mysql" | "mariadb" | "mssql")
     ) {
-        if let Some(tls_mode_val) = map.remove("tlsMode") {
+        if let Some(mut tls_mode_val) = map.remove("tlsMode") {
             if map.contains_key("tls_mode") {
+                zeroize_json_value(&mut tls_mode_val);
                 return Err(DbOpError::new(
                     DbErrorCode::Config,
                     "tlsMode and tls_mode conflict",
                 ));
             }
             let Some(mode_str) = tls_mode_val.as_str() else {
+                zeroize_json_value(&mut tls_mode_val);
                 return Err(DbOpError::new(
                     DbErrorCode::Config,
                     "tlsMode must be a string",
@@ -1757,19 +1792,22 @@ pub(crate) fn normalize_config_json(raw: &str) -> Result<String, DbOpError> {
                 "insecure" => "insecure",
                 "plaintext" => "plaintext",
                 _ => {
+                    zeroize_json_value(&mut tls_mode_val);
                     return Err(DbOpError::new(
                         DbErrorCode::Config,
                         "tlsMode must be verifyFull, insecure, or plaintext",
                     ));
                 }
             };
+            zeroize_json_value(&mut tls_mode_val);
             map.insert(
                 "tls_mode".to_owned(),
                 serde_json::Value::String(normalized.to_owned()),
             );
         }
-        if let Some(ca_file_val) = map.remove("caFile") {
+        if let Some(mut ca_file_val) = map.remove("caFile") {
             if map.contains_key("ca_file") {
+                zeroize_json_value(&mut ca_file_val);
                 return Err(DbOpError::new(
                     DbErrorCode::Config,
                     "caFile and ca_file conflict",
@@ -1779,7 +1817,7 @@ pub(crate) fn normalize_config_json(raw: &str) -> Result<String, DbOpError> {
         }
     }
 
-    Ok(serde_json::Value::Object(map).to_string())
+    Ok(Zeroizing::new(guarded.0.to_string()))
 }
 
 pub(crate) fn get_db(state: &Rc<RefCell<OpState>>, rid: ResourceId) -> Result<Arc<Db>, DbOpError> {
@@ -1911,7 +1949,7 @@ async fn op_vael_db_open_sqlite(
                     "database path exceeds maximum length",
                 ));
             }
-            db
+            Zeroizing::new(db)
         }
         Err(mut err) => {
             err.code = DbErrorCode::Config;
@@ -1919,19 +1957,22 @@ async fn op_vael_db_open_sqlite(
             return DbOpOutcome::Err(err);
         }
     };
-    let json = if database == ":memory:" {
-        serde_json::json!({
-            "driver": "sqlite",
-            "database": database,
-            "max_connections": 1,
-        })
-    } else {
-        serde_json::json!({
-            "driver": "sqlite",
-            "database": database,
-        })
-    };
-    match Db::open_json(&json.to_string()).await {
+    let json = Zeroizing::new(
+        if *database == ":memory:" {
+            serde_json::json!({
+                "driver": "sqlite",
+                "database": &*database,
+                "max_connections": 1,
+            })
+        } else {
+            serde_json::json!({
+                "driver": "sqlite",
+                "database": &*database,
+            })
+        }
+        .to_string(),
+    );
+    match Db::open_json(&json).await {
         Ok(db) => {
             let dialect = provider_dialect_str(db.provider_dialect());
             let rid = state

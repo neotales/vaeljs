@@ -2,8 +2,9 @@
  * Async-first and synchronous SSH command execution and native SFTP
  * (`conn.sftp.*`) with mandatory host-key verification.
  *
- * Available in `vjs` (`vaeljs`) with both async worker-pool methods and `*Sync`
- * counterparts (see `vjs-lite` for the sync-only subset). Enforces explicit
+ * Available in both `vjs` (`vaeljs`) and native `vjs-lite` (`vaeljs-lite`)
+ * with both async worker-pool methods and `*Sync` counterparts; not available
+ * on `wasm32`. Enforces explicit
  * host-key pinning via `hostKey` or in-memory `knownHosts`, supports password,
  * in-memory private-key, and explicit SSH agent authentication (including
  * `agentSocket` for Unix sockets and Windows OpenSSH named pipes such as

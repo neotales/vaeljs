@@ -431,6 +431,9 @@ impl HostReactor {
         if let Some(handle) = &self.embedder_tokio {
             return Ok(handle.clone());
         }
+        if !self.allow_host_workers {
+            return Err("lazy Tokio reactor is disabled in virtual-fs mode".to_string());
+        }
         if let Some(rt) = &self.lazy_tokio {
             return Ok(rt.handle().clone());
         }

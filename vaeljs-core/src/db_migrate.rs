@@ -28,11 +28,12 @@ use vaeljs_dbapi::migrate::{
     verify,
 };
 use vaeljs_dbapi::{Db, DbConfig, Driver, parse_dsn};
+use zeroize::Zeroizing;
 
 use crate::db::{
-    DbErrorCode, DbOpError, MAX_CONFIG_JSON_LEN, MAX_SAFE_INTEGER_F64, copy_v8_string,
+    DbErrorCode, DbOpError, MAX_CONFIG_JSON_LEN, MAX_SAFE_INTEGER_F64, ZeroizeJson, copy_v8_string,
     ensure_tokio_runtime, get_db, normalize_config_json, own_array_element, own_plain_entries,
-    provider_kind_str, response, set, set_string, u64_to_v8, v8_config_to_json,
+    provider_kind_str, response, set, set_string, u64_to_v8, v8_config_to_json, zeroize_json_value,
 };
 
 const MAX_BINDINGS: usize = 256;
@@ -214,7 +215,7 @@ const fn driver_str(driver: Driver) -> &'static str {
 #[derive(Clone)]
 enum DecodedTarget {
     Handle(ResourceId),
-    Dsn(String),
+    Dsn(Zeroizing<String>),
     Config(DbConfig),
 }
 
@@ -225,7 +226,7 @@ fn decode_target<'a>(
     let entries = own_plain_keys(scope, value, "target envelope must be a plain object")?;
     let mut kind: Option<String> = None;
     let mut id: Option<ResourceId> = None;
-    let mut dsn: Option<String> = None;
+    let mut dsn: Option<Zeroizing<String>> = None;
     let mut cfg_val: Option<v8::Local<'_, v8::Value>> = None;
 
     for (k, v) in entries {
@@ -235,7 +236,13 @@ fn decode_target<'a>(
                 let raw = read_u64_range(scope, v, 0, u32::MAX as u64, "invalid handle id")?;
                 id = Some(raw as ResourceId);
             }
-            "dsn" => dsn = Some(read_string(scope, v, "DSN must be a string")?),
+            "dsn" => {
+                dsn = Some(Zeroizing::new(read_string(
+                    scope,
+                    v,
+                    "DSN must be a string",
+                )?));
+            }
             "config" => cfg_val = Some(v),
             _ => return Err(MigrateOpError::invalid_param("unknown target envelope key")),
         }
@@ -252,9 +259,12 @@ fn decode_target<'a>(
         }
         Some("config") => {
             let v = cfg_val.ok_or_else(|| MigrateOpError::invalid_param("missing DbConfig"))?;
-            let json = v8_config_to_json(scope, v, 0)?;
-            let raw = serde_json::to_string(&json)
-                .map_err(|_| MigrateOpError::config("DbConfig could not be serialized"))?;
+            let mut json = ZeroizeJson(v8_config_to_json(scope, v, 0)?);
+            let raw = Zeroizing::new(
+                serde_json::to_string(&json.0)
+                    .map_err(|_| MigrateOpError::config("DbConfig could not be serialized"))?,
+            );
+            zeroize_json_value(&mut json.0);
             if raw.len() > MAX_CONFIG_JSON_LEN {
                 return Err(MigrateOpError::config("DbConfig exceeds 64 KiB limit"));
             }

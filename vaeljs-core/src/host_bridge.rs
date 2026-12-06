@@ -40,8 +40,8 @@ const MAX_BIGINT_WORDS: usize = 64;
 pub(crate) struct OutputSink(Arc<Mutex<dyn io::Write + Send>>);
 
 impl OutputSink {
-    pub(crate) fn new<W: io::Write + Send + 'static>(writer: W) -> Self {
-        Self(Arc::new(Mutex::new(writer)))
+    pub(crate) fn new<W: io::Write + Send + 'static>(writer: Arc<Mutex<W>>) -> Self {
+        Self(writer)
     }
 
     fn write_bytes(&self, bytes: &[u8]) -> io::Result<()> {
@@ -445,6 +445,8 @@ struct FromV8Context<'s> {
     ancestors: Vec<v8::Local<'s, v8::Object>>,
     cached_object_proto: Option<v8::Local<'s, v8::Value>>,
     callbacks: Rc<RefCell<HostCallbackRegistry>>,
+    captured_handles: Vec<JsFunctionHandle>,
+    committed: bool,
 }
 
 impl<'s> FromV8Context<'s> {
@@ -456,7 +458,14 @@ impl<'s> FromV8Context<'s> {
             ancestors: Vec::new(),
             cached_object_proto: None,
             callbacks: Rc::clone(&shared.callbacks),
+            captured_handles: Vec::new(),
+            committed: false,
         }
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+        self.captured_handles.clear();
     }
 
     fn count_value(&mut self) -> Result<(), HostMarshalError> {
@@ -506,6 +515,17 @@ impl<'s> FromV8Context<'s> {
 
     fn exit_container(&mut self) {
         self.ancestors.pop();
+    }
+}
+
+impl Drop for FromV8Context<'_> {
+    fn drop(&mut self) {
+        if !self.committed && !self.captured_handles.is_empty() {
+            let mut callbacks = self.callbacks.borrow_mut();
+            for handle in self.captured_handles.drain(..) {
+                callbacks.release(handle);
+            }
+        }
     }
 }
 
@@ -753,7 +773,13 @@ fn v8_to_host_inner<'s>(
             .map_err(|_| HostMarshalError::type_error("failed to convert V8 function"))?;
         let global = v8::Global::new(scope, func);
         let handle = ctx.callbacks.borrow_mut().insert(global)?;
+        ctx.captured_handles.push(handle);
         return Ok(HostValue::Function(handle));
+    }
+    if value.is_shared_array_buffer() {
+        return Err(HostMarshalError::type_error(
+            "SharedArrayBuffer cannot be marshaled across the host boundary",
+        ));
     }
     if value.is_uint8_array() {
         let view = v8::Local::<v8::Uint8Array>::try_from(value)
@@ -768,8 +794,18 @@ fn v8_to_host_inner<'s>(
                 "Uint8Array backing buffer is detached",
             ));
         }
+        if buffer.get_backing_store().is_shared() {
+            return Err(HostMarshalError::type_error(
+                "SharedArrayBuffer-backed views cannot be marshaled across the host boundary",
+            ));
+        }
         let len = view.byte_length();
         ctx.add_bytes(len)?;
+        if len > i32::MAX as usize {
+            return Err(HostMarshalError::range_error(
+                "Uint8Array exceeds maximum marshaled byte length",
+            ));
+        }
         let mut bytes = vec![0u8; len];
         let copied = view.copy_contents(&mut bytes);
         if copied != len {
@@ -785,8 +821,18 @@ fn v8_to_host_inner<'s>(
         if ab.was_detached() {
             return Err(HostMarshalError::type_error("ArrayBuffer is detached"));
         }
+        if ab.get_backing_store().is_shared() {
+            return Err(HostMarshalError::type_error(
+                "SharedArrayBuffer cannot be marshaled across the host boundary",
+            ));
+        }
         let len = ab.byte_length();
         ctx.add_bytes(len)?;
+        if len > i32::MAX as usize {
+            return Err(HostMarshalError::range_error(
+                "ArrayBuffer exceeds maximum marshaled byte length",
+            ));
+        }
         let mut bytes = vec![0u8; len];
         if len > 0 {
             let view = v8::Uint8Array::new(scope, ab, 0, len)
@@ -897,7 +943,9 @@ pub(crate) fn v8_to_host_value<'s>(
     shared: &SharedHostCallbackRegistry,
 ) -> Result<HostValue, HostMarshalError> {
     let mut ctx = FromV8Context::new(shared);
-    v8_to_host_inner(scope, value, &mut ctx, 0)
+    let converted = v8_to_host_inner(scope, value, &mut ctx, 0)?;
+    ctx.commit();
+    Ok(converted)
 }
 
 struct ToV8Context {
@@ -1025,7 +1073,11 @@ fn host_to_v8_inner<'s>(
                 let k_v8 = v8::String::new(scope, k)
                     .ok_or_else(|| HostMarshalError::error("V8 key allocation failed"))?;
                 let v_v8 = host_to_v8_inner(scope, v, ctx, depth + 1)?;
-                obj.create_data_property(scope, k_v8.into(), v_v8);
+                if obj.create_data_property(scope, k_v8.into(), v_v8) != Some(true) {
+                    return Err(HostMarshalError::error(
+                        "failed to define property on host object",
+                    ));
+                }
             }
             Ok(obj.into())
         }
@@ -1077,21 +1129,27 @@ fn host_error_to_v8<'s>(
     let mut name_desc = v8::PropertyDescriptor::new_from_value_writable(name_val.into(), true);
     name_desc.set_enumerable(false);
     name_desc.set_configurable(true);
-    obj.define_property(scope, name_key.into(), &name_desc);
+    if obj.define_property(scope, name_key.into(), &name_desc) != Some(true) {
+        return Err(HostMarshalError::error("failed to set error name property"));
+    }
 
     if let Some(code) = &err.code {
         let code_key = v8::String::new(scope, "code")
             .ok_or_else(|| HostMarshalError::error("V8 string allocation failed"))?;
         let code_val = v8::String::new(scope, code)
             .ok_or_else(|| HostMarshalError::error("V8 string allocation failed"))?;
-        obj.create_data_property(scope, code_key.into(), code_val.into());
+        if obj.create_data_property(scope, code_key.into(), code_val.into()) != Some(true) {
+            return Err(HostMarshalError::error("failed to set error code property"));
+        }
     }
 
     if let Some(meta) = &err.meta {
         let meta_key = v8::String::new(scope, "meta")
             .ok_or_else(|| HostMarshalError::error("V8 string allocation failed"))?;
         let meta_val = host_value_to_v8(scope, &HostValue::Object(meta.clone()), shared, limits)?;
-        obj.create_data_property(scope, meta_key.into(), meta_val);
+        if obj.create_data_property(scope, meta_key.into(), meta_val) != Some(true) {
+            return Err(HostMarshalError::error("failed to set error meta property"));
+        }
     }
 
     Ok(obj.into())
@@ -1154,6 +1212,7 @@ impl<'a> FromV8<'a> for HostArgsInput {
             };
             args.push(elem);
         }
+        ctx.commit();
         Ok(Self(args))
     }
 }

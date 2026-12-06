@@ -1,9 +1,10 @@
 /**
  * Node-compatible callback and promise timer utilities (`node:timers`).
  *
- * Available in `vjs` only (not available in `vjs-lite`). Enabled by default
- * unless `--no-node-compat` is passed. Never installed on `globalThis` — import
- * explicitly from `"node:timers"`.
+ * Available in `vjs` and native `vjs-lite` builds with `timers` (not
+ * available on `wasm32`). Enabled by default unless `--no-node-compat` is
+ * passed. Never installed on `globalThis` — import explicitly from
+ * `"node:timers"`.
  *
  * @example
  * ```ts

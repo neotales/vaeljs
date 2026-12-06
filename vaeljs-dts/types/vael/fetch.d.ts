@@ -529,7 +529,8 @@ declare module "vael:fetch" {
    * Perform an asynchronous SSRF-hardened HTTP/HTTPS request on a worker thread
    * and buffer the bounded response.
    *
-   * Available in `vjs` (`vaeljs`) only; use `fetchSync` in `vjs-lite`.
+   * Available in both `vjs` (`vaeljs`) and native `vjs-lite` (`vaeljs-lite`);
+   * not available on `wasm32`.
    *
    * @param url Target `http:` or `https:` URL without embedded userinfo.
    * @param options Optional request method, headers, query, body, and limits.
@@ -601,8 +602,8 @@ declare module "vael:fetch" {
    * worker thread.
    *
    * Non-2xx status codes reject with `FetchError` (`"VAEL_FETCH_HTTP_STATUS"`)
-   * without creating or modifying `destPath`. Available in `vjs` (`vaeljs`)
-   * only; use `downloadSync` in `vjs-lite`.
+   * without creating or modifying `destPath`. Available in both `vjs` (`vaeljs`)
+   * and native `vjs-lite` (`vaeljs-lite`); not available on `wasm32`.
    *
    * @param url Target `http:` or `https:` URL without embedded userinfo.
    * @param destPath Destination regular file path (parent must be a non-symlink directory).

@@ -314,3 +314,252 @@ if (Vael.getBuiltInModule("vael:db") !== undefined || Vael.getBuiltInModule("vae
         );
     }
 }
+
+#[test]
+fn db_rollback_on_drop_nested_savepoints_poisoned_tx_async_dispose_and_negative_migrate() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let drop_db = dir.path().join("drop_rollback.sqlite");
+    let drop_db_json = serde_json::to_string(drop_db.to_str().expect("utf8")).expect("json");
+
+    // 1. Rollback-on-drop: uncommitted transaction is rolled back when Runtime drops.
+    {
+        let mut rt_setup = Runtime::new().expect("setup runtime");
+        rt_setup
+            .run_source(
+                "setup.js",
+                &format!(
+                    r#"
+import {{ openSqlite }} from "vael:db";
+const db = await openSqlite({drop_db_json});
+await db.execute("CREATE TABLE items (label TEXT NOT NULL)");
+await db.execute("INSERT INTO items (label) VALUES ('committed')");
+await db.close();
+"#
+                ),
+            )
+            .expect("setup db");
+    }
+    {
+        let mut rt_drop = Runtime::new().expect("drop runtime");
+        let loaded = rt_drop
+            .load_source(
+                "uncommitted.js",
+                &format!(
+                    r#"
+import {{ openSqlite }} from "vael:db";
+const db = await openSqlite({drop_db_json});
+export function startPendingTx() {{
+    // Intentionally leave transaction pending across drop.
+    db.transaction(async (tx) => {{
+        await tx.execute("INSERT INTO items (label) VALUES ('uncommitted')");
+        await new Promise(() => {{}});
+    }}).catch(() => {{}});
+    return "started";
+}}
+"#
+                ),
+            )
+            .expect("load uncommitted");
+        assert_eq!(
+            rt_drop
+                .call_export(&loaded, "startPendingTx", vec![])
+                .expect("startPendingTx"),
+            HostValue::String("started".to_owned())
+        );
+        // Pump microtasks once so the transaction actor executes the INSERT before drop.
+        rt_drop
+            .load_source("pump.js", "await Promise.resolve();")
+            .expect("pump");
+    }
+    {
+        let mut rt_verify = Runtime::new().expect("verify runtime");
+        rt_verify
+            .run_source(
+                "verify_drop.js",
+                &format!(
+                    r#"
+import {{ openSqlite }} from "vael:db";
+const db = await openSqlite({drop_db_json});
+const rows = await db.query("SELECT label FROM items ORDER BY label");
+await db.close();
+if (rows.length !== 1 || rows[0].label !== "committed") {{
+    throw new Error(`uncommitted row leaked across drop: ${{JSON.stringify(rows)}}`);
+}}
+"#
+                ),
+            )
+            .expect("verify rollback on drop");
+    }
+
+    // 2. Nested 3-level savepoints, poisoned/closed tx error, [Symbol.asyncDispose], and DRIVER_UNAVAILABLE.
+    let mut rt = Runtime::new().expect("runtime");
+    rt.run_source(
+        "db_qa.js",
+        &format!(
+            r#"
+import {{ open, openSqlite, DbError }} from "vael:db";
+
+// [Symbol.asyncDispose] closes handle cleanly
+let disposed = null;
+{{
+    await using scoped = await openSqlite(":memory:");
+    disposed = scoped;
+    if (typeof scoped[Symbol.asyncDispose] !== "function") {{
+        throw new Error("missing Symbol.asyncDispose on Database");
+    }}
+    const row = await scoped.queryOne("SELECT 7 AS v");
+    if (!row || row.v !== 7) throw new Error("scoped query failed");
+}}
+let closedAfterDispose = null;
+try {{
+    await disposed.query("SELECT 1");
+}} catch (err) {{
+    closedAfterDispose = err;
+}}
+if (!(closedAfterDispose instanceof DbError) || closedAfterDispose.code !== "CLOSED") {{
+    throw new Error(`expected CLOSED after asyncDispose, got ${{closedAfterDispose}}`);
+}}
+
+// 3-level nested savepoints & leaked/poisoned tx handle error
+const db = await openSqlite(":memory:");
+await db.execute("CREATE TABLE log (note TEXT NOT NULL)");
+let leakedTx = null;
+await db.transaction(async (tx) => {{
+    leakedTx = tx;
+    await tx.execute("INSERT INTO log (note) VALUES ('outer')");
+    await tx.savepoint("sp1", async (sp1) => {{
+        await sp1.execute("INSERT INTO log (note) VALUES ('sp1-keep')");
+        try {{
+            await sp1.savepoint("sp2", async (sp2) => {{
+                await sp2.execute("INSERT INTO log (note) VALUES ('sp2-drop')");
+                await sp2.savepoint("sp3", async (sp3) => {{
+                    await sp3.execute("INSERT INTO log (note) VALUES ('sp3-drop')");
+                }});
+                throw new Error("abort sp2");
+            }});
+            throw new Error("sp2 did not throw");
+        }} catch (err) {{
+            if (!String(err.message).includes("abort sp2")) throw err;
+        }}
+    }});
+}});
+const logRows = await db.query("SELECT note FROM log ORDER BY rowid");
+const notes = logRows.map((r) => r.note);
+if (JSON.stringify(notes) !== JSON.stringify(["outer", "sp1-keep"])) {{
+    throw new Error(`nested savepoints mismatch: ${{JSON.stringify(notes)}}`);
+}}
+
+// Using leaked tx handle after transaction completion must fail with CLOSED.
+let poisonedErr = null;
+try {{
+    await leakedTx.execute("INSERT INTO log (note) VALUES ('after-tx')");
+}} catch (err) {{
+    poisonedErr = err;
+}}
+if (!(poisonedErr instanceof DbError) || poisonedErr.code !== "CLOSED") {{
+    throw new Error(`expected CLOSED on poisoned tx handle, got ${{poisonedErr}}`);
+}}
+await db.close();
+
+// Disabled network drivers report DRIVER_UNAVAILABLE without leaking secrets.
+const checks = [
+    ["postgres", {pg_enabled}],
+    ["mysql", {mysql_enabled}],
+    ["mariadb", {mariadb_enabled}],
+    ["mssql", {mssql_enabled}],
+];
+for (const [driver, enabled] of checks) {{
+    if (enabled) continue;
+    let err = null;
+    try {{
+        await open({{ driver, host: "secret.internal", database: "app", user: "admin", password: "pw" }});
+    }} catch (e) {{
+        err = e;
+    }}
+    if (!(err instanceof DbError) || err.code !== "DRIVER_UNAVAILABLE") {{
+        throw new Error(`${{driver}}: expected DRIVER_UNAVAILABLE, got ${{err && err.code}}`);
+    }}
+    if (err.message.includes("secret.internal") || err.message.includes("pw")) {{
+        throw new Error(`${{driver}}: error leaked credentials`);
+    }}
+}}
+"#,
+            pg_enabled = cfg!(feature = "vael-db-postgres"),
+            mysql_enabled = cfg!(feature = "vael-db-mysql"),
+            mariadb_enabled = cfg!(feature = "vael-db-mariadb"),
+            mssql_enabled = cfg!(feature = "vael-db-mssql"),
+        ),
+    )
+    .expect("db QA checks");
+
+    // 3. Negative vael:db/migrate cases (missing dir, invalid migration filename, checksum mismatch).
+    let missing_dir = dir.path().join("does_not_exist");
+    let bad_mig_dir = dir.path().join("bad_migrations");
+    std::fs::create_dir_all(&bad_mig_dir).expect("bad_mig_dir");
+    std::fs::write(bad_mig_dir.join("not_a_migration.sql"), "SELECT 1;")
+        .expect("write invalid migration");
+
+    let ok_mig_dir = dir.path().join("ok_migrations");
+    std::fs::create_dir_all(&ok_mig_dir).expect("ok_mig_dir");
+    std::fs::write(
+        ok_mig_dir.join("0001_init.up.sql"),
+        "CREATE TABLE m (id INTEGER PRIMARY KEY);",
+    )
+    .expect("write init.up.sql");
+    std::fs::write(ok_mig_dir.join("0001_init.down.sql"), "DROP TABLE m;")
+        .expect("write init.down.sql");
+
+    let mig_db = dir.path().join("neg_migrate.sqlite");
+    let mut rt_mig = Runtime::new().expect("migrate neg runtime");
+    rt_mig
+        .run_source(
+            "migrate_negative.js",
+            &format!(
+                r#"
+import {{ openSqlite, DbError }} from "vael:db";
+import {{ loadMigrations, up, verify }} from "vael:db/migrate";
+
+async function expectDbErr(fn, label) {{
+    try {{
+        await fn();
+    }} catch (err) {{
+        if (!(err instanceof DbError)) {{
+            throw new Error(`${{label}}: expected DbError, got ${{err}}`);
+        }}
+        return err;
+    }}
+    throw new Error(`${{label}}: expected failure`);
+}}
+
+await expectDbErr(() => loadMigrations({missing_json}), "missing dir");
+await expectDbErr(() => loadMigrations({bad_json}), "invalid migration file");
+
+const db = await openSqlite({mig_db_json});
+const loaded = await loadMigrations({ok_json});
+await up(db, loaded);
+
+// Tamper with checksum/SQL -> verify must report valid: false or throw DbError.
+const tampered = [{{ ...loaded[0], upSql: "CREATE TABLE m (id TEXT PRIMARY KEY);", checksum: "0000" }}];
+let verifyFailed = false;
+try {{
+    const res = await verify(tampered, db);
+    if (!res.valid) verifyFailed = true;
+}} catch (err) {{
+    if (err instanceof DbError) verifyFailed = true;
+    else throw err;
+}}
+if (!verifyFailed) {{
+    throw new Error("tampered migration passed verify()");
+}}
+await db.close();
+"#,
+                missing_json =
+                    serde_json::to_string(missing_dir.to_str().expect("utf8")).expect("json"),
+                bad_json =
+                    serde_json::to_string(bad_mig_dir.to_str().expect("utf8")).expect("json"),
+                ok_json = serde_json::to_string(ok_mig_dir.to_str().expect("utf8")).expect("json"),
+                mig_db_json = serde_json::to_string(mig_db.to_str().expect("utf8")).expect("json"),
+            ),
+        )
+        .expect("negative migrate checks");
+}

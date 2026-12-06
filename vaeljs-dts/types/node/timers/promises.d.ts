@@ -1,8 +1,9 @@
 /**
  * Node-compatible promise-based timer utilities (`node:timers/promises`).
  *
- * Available in `vjs` only (not available in `vjs-lite`). Enabled by default
- * unless `--no-node-compat` is passed.
+ * Available in `vjs` and native `vjs-lite` builds with `timers` (not
+ * available on `wasm32`). Enabled by default unless `--no-node-compat` is
+ * passed.
  *
  * @example
  * ```ts

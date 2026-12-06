@@ -2,7 +2,9 @@
  * Deterministic SQL migration loader, dry-run planner, multi-driver runner,
  * and reconciliation API for `vael:db/migrate`.
  *
- * Available in the `vjs` (`vaeljs`) runtime only; absent in `vjs-lite`.
+ * Available in the `vjs` (`vaeljs`) runtime by default and in `vaeljs-lite-core` /
+ * `vjs-lite` via the opt-in `vael-db`..`vael-db-all` Cargo features (not
+ * available on `wasm32`).
  * Supports paired `NNNN_name.up.sql` / `NNNN_name.down.sql` files and
  * single-file `NNNN_name.sql` migrations (`-- migrate:up` / `-- migrate:down`),
  * dialect identifier bindings, read-only `status()` / `plan()`, safe

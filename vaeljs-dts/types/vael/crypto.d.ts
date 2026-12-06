@@ -1,10 +1,10 @@
 /**
  * Symmetric AES-256 encryption, SHA-2 hashes/HMACs, PBKDF2, bcrypt, and Shamir secret sharing.
  *
- * Available in the `vjs` (`vaeljs`) runtime with both synchronous APIs and
- * worker-pool `*Async` APIs. In `vjs-lite`, only the synchronous exports are
- * available (`hashAsync`, `hmacAsync`, `pbkdf2Async`, `bcryptHashAsync`,
- * `bcryptVerifyAsync`, `shamirSplitAsync`, and `shamirCombineAsync` are absent).
+ * Available in both `vjs` (`vaeljs`) and native `vjs-lite` (`vaeljs-lite`)
+ * with both synchronous APIs and worker-pool `*Async` APIs (on `wasm32`,
+ * synchronous APIs work identically and `*Async` helpers execute inline rather
+ * than on a worker pool).
  *
  * @example
  * ```ts

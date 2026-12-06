@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
 use std::sync::{Arc, Mutex};
 
 use vaeljs_core::{
@@ -12,26 +11,9 @@ use vaeljs_core::{
 };
 use vaeljs_manifest::discover_manifest;
 
-/// Thread-safe in-memory writer for capturing `with_stdout` / `with_stderr`.
-#[derive(Clone, Default)]
-struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
-
-impl SharedBuffer {
-    fn text(&self) -> String {
-        let bytes = self.0.lock().expect("buffer lock").clone();
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
-}
-
-impl io::Write for SharedBuffer {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.lock().expect("buffer lock").extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+fn buffer_text(buf: &Arc<Mutex<Vec<u8>>>) -> String {
+    let bytes = buf.lock().expect("buffer lock").clone();
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 #[derive(Clone, Debug)]
@@ -138,11 +120,11 @@ fn vaelhearth_end_to_end_tasks_async_tools_and_sqlite_db() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let (tasks_mod, tools_mod) = build_vaelhearth_modules(Arc::clone(&tasks), Arc::clone(&events));
 
-    let stdout = SharedBuffer::default();
+    let stdout = Arc::new(Mutex::new(Vec::new()));
     let opts = RuntimeOptions::new()
         .with_host_module(tasks_mod)
         .with_host_module(tools_mod)
-        .with_stdout(stdout.clone());
+        .with_stdout(Arc::clone(&stdout));
 
     let mut rt = Runtime::with_options(opts).expect("runtime");
 
@@ -262,7 +244,7 @@ fn vaelhearth_end_to_end_tasks_async_tools_and_sqlite_db() {
         .expect("call_export");
     assert_eq!(summary, HostValue::String("summary:ran:check".to_string()));
 
-    assert!(stdout.text().contains("deploy-done ran:deploy-r42"));
+    assert!(buffer_text(&stdout).contains("deploy-done ran:deploy-r42"));
     assert_eq!(
         events.lock().expect("events").as_slice(),
         &["exec:deploy-r42", "exec:check"]
@@ -282,9 +264,17 @@ async fn async_session_methods_and_blocking_guard() {
     )
     .expect("runtime");
 
-    // Sync methods must fail with BlockingInAsyncContext inside Tokio.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file_path = dir.path().join("guard_file.ts");
+    fs::write(&file_path, "export const y: number = 2;").expect("write guard_file.ts");
+
+    // Sync session methods must fail with BlockingInAsyncContext inside Tokio.
     assert!(matches!(
         rt.load_source("guard.js", "export const x = 1;"),
+        Err(Error::BlockingInAsyncContext)
+    ));
+    assert!(matches!(
+        rt.load_file(&file_path),
         Err(Error::BlockingInAsyncContext)
     ));
     assert!(matches!(
@@ -296,7 +286,17 @@ async fn async_session_methods_and_blocking_guard() {
         .load_source_async(
             "async_session.ts",
             r#"
+            import { defineTask } from "vael:tasks";
             import { execTool } from "vael:tools";
+
+            defineTask({
+                name: "async-cb",
+                run: async (arg: string) => {
+                    const res = await execTool(arg);
+                    return `cb:${res.stdout}`;
+                },
+            });
+
             export async function ping(arg: string): Promise<string> {
                 const res = await execTool(arg);
                 return res.stdout;
@@ -306,11 +306,28 @@ async fn async_session_methods_and_blocking_guard() {
         .await
         .expect("load_source_async");
 
+    let cb = tasks.lock().expect("tasks")[0].run_cb;
+
+    assert!(matches!(
+        rt.call_function(cb, vec![HostValue::String("x".to_string())]),
+        Err(Error::BlockingInAsyncContext)
+    ));
+    assert!(matches!(
+        rt.call_export(&loaded, "ping", vec![HostValue::String("x".to_string())]),
+        Err(Error::BlockingInAsyncContext)
+    ));
+
     let out = rt
         .call_export_async(&loaded, "ping", vec![HostValue::String("ok".to_string())])
         .await
         .expect("call_export_async");
     assert_eq!(out, HostValue::String("ran:ok".to_string()));
+
+    let cb_out = rt
+        .call_function_async(cb, vec![HostValue::String("fn".to_string())])
+        .await
+        .expect("call_function_async");
+    assert_eq!(cb_out, HostValue::String("cb:ran:fn".to_string()));
 }
 
 #[test]
@@ -737,13 +754,13 @@ fn host_marshal_limits_and_anti_proxy_getter_cycle_guards() {
 
 #[test]
 fn output_redirection_and_force_tty_across_subsystems() {
-    let stdout = SharedBuffer::default();
-    let stderr = SharedBuffer::default();
+    let stdout = Arc::new(Mutex::new(Vec::new()));
+    let stderr = Arc::new(Mutex::new(Vec::new()));
 
     let mut rt = Runtime::with_options(
         RuntimeOptions::new()
-            .with_stdout(stdout.clone())
-            .with_stderr(stderr.clone())
+            .with_stdout(Arc::clone(&stdout))
+            .with_stderr(Arc::clone(&stderr))
             .with_force_tty(true),
     )
     .expect("runtime");
@@ -778,8 +795,8 @@ fn output_redirection_and_force_tty_across_subsystems() {
     )
     .expect("io_check");
 
-    let out = stdout.text();
-    let err = stderr.text();
+    let out = buffer_text(&stdout);
+    let err = buffer_text(&stderr);
     assert!(out.contains("console-out"), "{out}");
     assert!(out.contains("fmt-out"), "{out}");
     assert!(out.contains("stdio-out"), "{out}");
@@ -790,8 +807,9 @@ fn output_redirection_and_force_tty_across_subsystems() {
     assert!(err.contains("node-err"), "{err}");
 
     // Also verify default virtual TTY is false when stdout is redirected and force_tty is unset.
+    let non_tty_out = Arc::new(Mutex::new(Vec::new()));
     let mut rt_non_tty =
-        Runtime::with_options(RuntimeOptions::new().with_stdout(SharedBuffer::default()))
+        Runtime::with_options(RuntimeOptions::new().with_stdout(Arc::clone(&non_tty_out)))
             .expect("rt_non_tty");
     rt_non_tty
         .run_source(
@@ -894,4 +912,516 @@ fn run_source_single_shot_and_export_errors() {
         session_rt.call_export(&loaded, "boom", vec![]),
         Err(Error::Core(_))
     ));
+}
+
+#[test]
+fn shared_and_detached_buffers_are_rejected_across_host_boundary() {
+    let mod_def =
+        HostModule::new("vael:buf").with_sync_fn("sink", |_ctx, _args| Ok(HostValue::Undefined));
+    let mut rt =
+        Runtime::with_options(RuntimeOptions::new().with_host_module(mod_def)).expect("runtime");
+
+    let loaded = rt
+        .load_source(
+            "buffers.js",
+            r#"
+            import { sink } from "vael:buf";
+
+            function mustReject(fn, label) {
+                let err = null;
+                try {
+                    fn();
+                } catch (e) {
+                    err = e;
+                }
+                if (!err) {
+                    throw new Error(`expected rejection for ${label}`);
+                }
+            }
+
+            const sab = new SharedArrayBuffer(8);
+            const sabView = new Uint8Array(sab);
+            mustReject(() => sink(sab), "SharedArrayBuffer");
+            mustReject(() => sink(sabView), "Uint8Array(SharedArrayBuffer)");
+            mustReject(() => sink({ nested: sabView }), "nested Uint8Array(SharedArrayBuffer)");
+
+            const ab = new ArrayBuffer(8);
+            ab.transfer();
+            mustReject(() => sink(ab), "detached ArrayBuffer");
+
+            const view = new Uint8Array(new ArrayBuffer(8));
+            view.buffer.transfer();
+            mustReject(() => sink(view), "detached Uint8Array");
+
+            const zeroView = new Uint8Array(new ArrayBuffer(0));
+            zeroView.buffer.transfer();
+            mustReject(() => sink(zeroView), "detached 0-byte Uint8Array");
+
+            export function returnSab() {
+                return new SharedArrayBuffer(4);
+            }
+            export function returnSabView() {
+                return new Uint8Array(new SharedArrayBuffer(4));
+            }
+            export function returnDetachedAb() {
+                const buf = new ArrayBuffer(4);
+                buf.transfer();
+                return buf;
+            }
+            export function returnDetachedView() {
+                const u8 = new Uint8Array(new ArrayBuffer(4));
+                u8.buffer.transfer();
+                return u8;
+            }
+            "#,
+        )
+        .expect("load buffers.js");
+
+    for export_name in [
+        "returnSab",
+        "returnSabView",
+        "returnDetachedAb",
+        "returnDetachedView",
+    ] {
+        let err = rt
+            .call_export(&loaded, export_name, vec![])
+            .expect_err(export_name);
+        assert!(
+            matches!(err, Error::HostMarshal(_)),
+            "{export_name}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn partial_marshaling_failure_rolls_back_captured_function_handles() {
+    let limits = HostMarshalLimits::new().with_max_captured_functions(2);
+    let captured = Arc::new(Mutex::new(Vec::<JsFunctionHandle>::new()));
+    let captured_slot = Arc::clone(&captured);
+
+    let mod_def = HostModule::new("vael:rollback").with_sync_fn("capture", move |_ctx, args| {
+        if let Some(HostValue::Array(items)) = args.into_iter().next() {
+            for item in items {
+                if let HostValue::Function(h) = item {
+                    captured_slot.lock().expect("captured").push(h);
+                }
+            }
+        }
+        Ok(HostValue::Undefined)
+    });
+
+    let mut rt = Runtime::with_options(
+        RuntimeOptions::new()
+            .with_marshal_limits(limits)
+            .with_host_module(mod_def),
+    )
+    .expect("runtime");
+
+    let loaded = rt
+        .load_source(
+            "rollback.js",
+            r#"
+            import { capture } from "vael:rollback";
+
+            // Repeatedly capture 2 valid functions followed by an invalid sibling.
+            // If handles were not rolled back on partial failure, iteration 2 would
+            // exhaust max_captured_functions = 2.
+            for (let i = 0; i < 10; i++) {
+                let threw = false;
+                try {
+                    capture([() => i, () => i + 1, new Proxy({}, {})]);
+                } catch {
+                    threw = true;
+                }
+                if (!threw) throw new Error("expected Proxy failure");
+
+                threw = false;
+                try {
+                    capture({ a: () => i, b: () => i + 1, c: new Uint8Array(new SharedArrayBuffer(4)) });
+                } catch {
+                    threw = true;
+                }
+                if (!threw) throw new Error("expected SharedArrayBuffer failure");
+
+                threw = false;
+                try {
+                    capture(() => i, () => i + 1, Symbol("bad"));
+                } catch {
+                    threw = true;
+                }
+                if (!threw) throw new Error("expected multi-arg Symbol failure");
+            }
+
+            export function returnPartialFailure() {
+                return [() => 1, () => 2, Symbol("bad")];
+            }
+
+            export function succeedAfterFailures() {
+                capture([() => 10, () => 20]);
+                return true;
+            }
+            "#,
+        )
+        .expect("load rollback.js");
+
+    // Also test rollback on return value marshaling from JS -> Rust (`v8_to_host_value`).
+    for _ in 0..5 {
+        let err = rt
+            .call_export(&loaded, "returnPartialFailure", vec![])
+            .expect_err("Symbol in return array must fail");
+        assert!(matches!(err, Error::HostMarshal(_)), "{err:?}");
+    }
+
+    // Registry capacity (2) must still be completely available.
+    let ok = rt
+        .call_export(&loaded, "succeedAfterFailures", vec![])
+        .expect("succeedAfterFailures must not see leaked handles");
+    assert_eq!(ok, HostValue::Bool(true));
+    assert_eq!(captured.lock().expect("captured").len(), 2);
+}
+
+#[test]
+fn host_value_function_roundtrip_and_cross_runtime_rejection() {
+    let saved = Arc::new(Mutex::new(None::<JsFunctionHandle>));
+    let saved_set = Arc::clone(&saved);
+    let saved_get = Arc::clone(&saved);
+
+    let mod_def = HostModule::new("vael:fnbridge")
+        .with_sync_fn("store", move |_ctx, args| {
+            let Some(HostValue::Function(h)) = args.into_iter().next() else {
+                return Err(HostError::type_error("expected function"));
+            };
+            *saved_set.lock().expect("saved") = Some(h);
+            Ok(HostValue::Undefined)
+        })
+        .with_sync_fn("load", move |_ctx, _args| {
+            let h = saved_get
+                .lock()
+                .expect("saved")
+                .ok_or_else(|| HostError::new("no stored function"))?;
+            Ok(HostValue::Function(h))
+        });
+
+    let mut rt1 =
+        Runtime::with_options(RuntimeOptions::new().with_host_module(mod_def)).expect("rt1");
+    let loaded1 = rt1
+        .load_source(
+            "fn_roundtrip.js",
+            r#"
+            import { store, load } from "vael:fnbridge";
+
+            store((a, b) => a + b);
+
+            const restored = load();
+            if (typeof restored !== "function" || restored(20, 22) !== 42) {
+                throw new Error("HostValue::Function op roundtrip failed");
+            }
+
+            export function invokePassedFn(fn, x, y) {
+                return fn(x, y);
+            }
+            "#,
+        )
+        .expect("load fn_roundtrip.js");
+
+    let handle = saved.lock().expect("saved").expect("stored handle");
+    let via_export = rt1
+        .call_export(
+            &loaded1,
+            "invokePassedFn",
+            vec![
+                HostValue::Function(handle),
+                HostValue::Int(100),
+                HostValue::Int(23),
+            ],
+        )
+        .expect("invokePassedFn");
+    assert_eq!(via_export, HostValue::Int(123));
+
+    // Cross-Runtime rejection: another Runtime must reject `handle` from `rt1`.
+    let mut rt2 = Runtime::new().expect("rt2");
+    let loaded2 = rt2
+        .load_source("rt2.js", "export function id(x) { return x; }")
+        .expect("load rt2.js");
+
+    assert!(matches!(
+        rt2.call_function(handle, vec![]),
+        Err(Error::InvalidFunctionHandle(id)) if id == handle.as_raw()
+    ));
+    assert!(matches!(
+        rt2.call_export(&loaded2, "id", vec![HostValue::Function(handle)]),
+        Err(Error::InvalidFunctionHandle(id)) if id == handle.as_raw()
+    ));
+    assert!(!rt2.release_function(handle));
+}
+
+#[test]
+fn proto_and_nul_keys_roundtrip_without_prototype_pollution() {
+    let mod_def = HostModule::new("vael:keys").with_sync_fn("echo", |_ctx, args| {
+        Ok(args.into_iter().next().unwrap_or(HostValue::Undefined))
+    });
+    let mut rt =
+        Runtime::with_options(RuntimeOptions::new().with_host_module(mod_def)).expect("runtime");
+
+    let loaded = rt
+        .load_source(
+            "keys.js",
+            r#"
+            import { echo } from "vael:keys";
+
+            const input = Object.create(Object.prototype);
+            Object.defineProperty(input, "__proto__", {
+                value: { polluted: "nope" },
+                enumerable: true,
+                configurable: true,
+                writable: true,
+            });
+            input["a\0b"] = "nul-mid";
+            input["\0"] = "nul-only";
+
+            const out = echo(input);
+            if (({}).polluted !== undefined) {
+                throw new Error("Object.prototype was polluted!");
+            }
+            if (Object.getPrototypeOf(out) !== Object.prototype) {
+                throw new Error("prototype changed");
+            }
+            const desc = Object.getOwnPropertyDescriptor(out, "__proto__");
+            if (!desc || !desc.enumerable || desc.value?.polluted !== "nope") {
+                throw new Error("own __proto__ data property lost");
+            }
+            if (out["a\0b"] !== "nul-mid" || out["\0"] !== "nul-only") {
+                throw new Error("NUL key mismatch");
+            }
+
+            export function checkRustMap(obj) {
+                if (({}).polluted !== undefined) {
+                    throw new Error("Object.prototype was polluted by Rust->JS!");
+                }
+                if (Object.getPrototypeOf(obj) !== Object.prototype) {
+                    throw new Error("Rust->JS prototype changed");
+                }
+                const d = Object.getOwnPropertyDescriptor(obj, "__proto__");
+                if (!d || d.value !== "safe-proto") {
+                    throw new Error("Rust->JS __proto__ own property missing");
+                }
+                return obj;
+            }
+            "#,
+        )
+        .expect("load keys.js");
+
+    let mut map = BTreeMap::new();
+    map.insert(
+        "__proto__".to_string(),
+        HostValue::String("safe-proto".to_string()),
+    );
+    map.insert(
+        "a\0b".to_string(),
+        HostValue::String("rust-nul-mid".to_string()),
+    );
+    map.insert("\0".to_string(), HostValue::String("rust-nul".to_string()));
+
+    let round = rt
+        .call_export(
+            &loaded,
+            "checkRustMap",
+            vec![HostValue::Object(map.clone())],
+        )
+        .expect("checkRustMap");
+    assert_eq!(round, HostValue::Object(map));
+}
+
+#[test]
+fn session_process_exit_returns_undefined_preserves_exit_code_and_terminates_cleanly() {
+    let reg_cb = Arc::new(Mutex::new(None::<JsFunctionHandle>));
+    let reg_cb_slot = Arc::clone(&reg_cb);
+
+    let mod_def = HostModule::new("vael:wait")
+        .with_async_fn("pause", |_ctx, _args| async move {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            Ok(HostValue::Undefined)
+        })
+        .with_sync_fn("reg", move |_ctx, args| {
+            if let Some(HostValue::Function(h)) = args.into_iter().next() {
+                *reg_cb_slot.lock().expect("reg_cb") = Some(h);
+            }
+            Ok(HostValue::Undefined)
+        });
+
+    let mut rt =
+        Runtime::with_options(RuntimeOptions::new().with_host_module(mod_def)).expect("runtime");
+    let loaded = rt
+        .load_source(
+            "exit_session.js",
+            r#"
+            import process from "node:process";
+            import { pause, reg } from "vael:wait";
+
+            reg(() => {
+                process.exit(17);
+            });
+
+            export function setCodeOnly(code) {
+                process.exitCode = code;
+                return "alive";
+            }
+
+            export async function exitAsync(code) {
+                await pause();
+                process.exit(code);
+                return "unreachable";
+            }
+
+            export function ping() {
+                return "pong";
+            }
+            "#,
+        )
+        .expect("load exit_session.js");
+
+    // `process.exitCode = 23` leaves the session open and updates `exit_code()`.
+    assert_eq!(
+        rt.call_export(&loaded, "setCodeOnly", vec![HostValue::Int(23)])
+            .expect("setCodeOnly"),
+        HostValue::String("alive".to_string())
+    );
+    assert_eq!(rt.exit_code(), Some(23));
+    assert_eq!(
+        rt.call_export(&loaded, "ping", vec![]).expect("ping"),
+        HostValue::String("pong".to_string())
+    );
+
+    // Sync callback calling `process.exit(17)` returns `Ok(HostValue::Undefined)` and sets `exit_code`.
+    let cb = reg_cb.lock().expect("reg_cb").expect("registered callback");
+    let exit_res = rt
+        .call_function(cb, vec![])
+        .expect("process.exit in call_function must succeed cleanly");
+    assert_eq!(exit_res, HostValue::Undefined);
+    assert_eq!(rt.exit_code(), Some(17));
+
+    // Subsequent session calls after `process.exit()` fail deterministically with `RuntimeConsumed`.
+    assert!(matches!(
+        rt.call_export(&loaded, "ping", vec![]),
+        Err(Error::RuntimeConsumed)
+    ));
+    assert!(matches!(
+        rt.call_function(cb, vec![]),
+        Err(Error::RuntimeConsumed)
+    ));
+    assert!(matches!(
+        rt.load_source("after_exit.js", "export const z = 1;"),
+        Err(Error::RuntimeConsumed)
+    ));
+    assert_eq!(rt.exit_code(), Some(17));
+}
+
+#[tokio::test]
+async fn async_session_process_exit_mid_export_returns_undefined_and_cancels_termination() {
+    let cb_slot = Arc::new(Mutex::new(None::<JsFunctionHandle>));
+    let cb_writer = Arc::clone(&cb_slot);
+
+    let mod_def = HostModule::new("vael:wait")
+        .with_async_fn("pause", |_ctx, _args| async move {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            Ok(HostValue::Undefined)
+        })
+        .with_sync_fn("reg", move |_ctx, args| {
+            if let Some(HostValue::Function(h)) = args.into_iter().next() {
+                *cb_writer.lock().expect("cb_writer") = Some(h);
+            }
+            Ok(HostValue::Undefined)
+        });
+    let mut rt =
+        Runtime::with_options(RuntimeOptions::new().with_host_module(mod_def)).expect("runtime");
+
+    let loaded = rt
+        .load_source_async(
+            "exit_async.js",
+            r#"
+            import process from "node:process";
+            import { pause, reg } from "vael:wait";
+
+            reg(async () => {
+                await pause();
+                process.exit(55);
+                return "unreachable";
+            });
+
+            export async function exitAfterAwait() {
+                await pause();
+                process.exit(42);
+                return "unreachable";
+            }
+
+            export function ping() {
+                return "pong";
+            }
+            "#,
+        )
+        .await
+        .expect("load_source_async");
+
+    let res = rt
+        .call_export_async(&loaded, "exitAfterAwait", vec![])
+        .await
+        .expect("async process.exit in call_export_async must return Ok(Undefined)");
+    assert_eq!(res, HostValue::Undefined);
+    assert_eq!(rt.exit_code(), Some(42));
+    assert!(matches!(
+        rt.call_export_async(&loaded, "ping", vec![]).await,
+        Err(Error::RuntimeConsumed)
+    ));
+    assert_eq!(rt.exit_code(), Some(42));
+
+    // Also verify `call_function_async` with `process.exit()` mid-callback.
+    let mut rt_fn = Runtime::with_options(
+        RuntimeOptions::new().with_host_module(
+            HostModule::new("vael:wait")
+                .with_async_fn("pause", |_ctx, _args| async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                    Ok(HostValue::Undefined)
+                })
+                .with_sync_fn("reg", {
+                    let cb_writer = Arc::clone(&cb_slot);
+                    move |_ctx, args| {
+                        if let Some(HostValue::Function(h)) = args.into_iter().next() {
+                            *cb_writer.lock().expect("cb_writer") = Some(h);
+                        }
+                        Ok(HostValue::Undefined)
+                    }
+                }),
+        ),
+    )
+    .expect("rt_fn");
+
+    let _ = rt_fn
+        .load_source_async(
+            "exit_async_fn.js",
+            r#"
+            import process from "node:process";
+            import { pause, reg } from "vael:wait";
+
+            reg(async () => {
+                await pause();
+                process.exit(55);
+                return "unreachable";
+            });
+            "#,
+        )
+        .await
+        .expect("load exit_async_fn.js");
+
+    let cb = cb_slot.lock().expect("cb_slot").expect("registered fn");
+    let fn_res = rt_fn
+        .call_function_async(cb, vec![])
+        .await
+        .expect("async process.exit in call_function_async must return Ok(Undefined)");
+    assert_eq!(fn_res, HostValue::Undefined);
+    assert_eq!(rt_fn.exit_code(), Some(55));
+    assert!(matches!(
+        rt_fn.call_function_async(cb, vec![]).await,
+        Err(Error::RuntimeConsumed)
+    ));
+    assert_eq!(rt_fn.exit_code(), Some(55));
 }

@@ -19,13 +19,42 @@ fn escape_js_str(path: &Path) -> String {
 
 #[test]
 fn all_30_lite_modules_import_and_rejects_v8_only_and_globals() {
-    run(r#"
-import assertDefault, { strictEqual } from "node:assert";
+    let timers_imports = if cfg!(feature = "timers") {
+        r#"
+import timersMod from "node:timers";
+import timersPromisesMod from "node:timers/promises";
+strictEqual(typeof timersMod.setTimeout, "function");
+strictEqual(typeof timersPromisesMod.setTimeout, "function");
+"#
+    } else {
+        ""
+    };
+    let timers_dyn = if cfg!(feature = "timers") {
+        r#"
+all.push("node:timers", "node:timers/promises");
+strictEqual(all.length, 30);
+"#
+    } else {
+        r#"
+for (const disabledTimer of ["node:timers", "node:timers/promises"]) {
+    let loaded = false;
+    try {
+        await import(disabledTimer);
+        loaded = true;
+    } catch {}
+    strictEqual(loaded, false, `${disabledTimer} must be rejected without timers feature`);
+}
+strictEqual(all.length, 28);
+"#
+    };
+    let script = format!(
+        r#"
+import assertDefault, {{ strictEqual }} from "node:assert";
 import assertStrictDefault from "node:assert/strict";
 import bufferMod from "node:buffer";
 import childMod from "node:child_process";
 import cryptoMod from "node:crypto";
-import EventEmitter, { once as eventsOnce } from "node:events";
+import EventEmitter, {{ once as eventsOnce }} from "node:events";
 import fsMod from "node:fs";
 import fsPromisesMod from "node:fs/promises";
 import osMod from "node:os";
@@ -34,13 +63,12 @@ import pathPosix from "node:path/posix";
 import pathWin32 from "node:path/win32";
 import procMod from "node:process";
 import qsMod from "node:querystring";
-import Stream, { Readable } from "node:stream";
+import Stream, {{ Readable }} from "node:stream";
 import streamConsumers from "node:stream/consumers";
 import streamPromises from "node:stream/promises";
 import streamWeb from "node:stream/web";
 import sdMod from "node:string_decoder";
-import timersMod from "node:timers";
-import timersPromisesMod from "node:timers/promises";
+{timers_imports}
 import urlMod from "node:url";
 import utilMod from "node:util";
 import utilTypesMod from "node:util/types";
@@ -52,8 +80,6 @@ strictEqual(typeof bufferMod.Buffer, "function");
 strictEqual(typeof childMod.spawnSync, "function");
 strictEqual(typeof childMod.execFile, "function");
 strictEqual(typeof fsPromisesMod.readFile, "function");
-strictEqual(typeof timersMod.setTimeout, "function");
-strictEqual(typeof timersPromisesMod.setTimeout, "function");
 strictEqual(typeof cryptoMod.createCipheriv, "function");
 strictEqual(typeof EventEmitter, "function");
 strictEqual(typeof eventsOnce, "function");
@@ -76,12 +102,12 @@ strictEqual(typeof utilTypesMod.isProxy, "function");
 strictEqual(typeof zlibMod.gzipSync, "function");
 
 // Zero ambient global leakage
-for (const key of ["process", "Buffer", "URL", "setTimeout", "ReadableStream", "TextEncoder", "crypto"]) {
-    strictEqual(globalThis[key], undefined, `globalThis.${key} must be undefined`);
-}
+for (const key of ["process", "Buffer", "URL", "setTimeout", "ReadableStream", "TextEncoder", "crypto"]) {{
+    strictEqual(globalThis[key], undefined, `globalThis.${{key}} must be undefined`);
+}}
 
-// Dynamic import of all 30 supported Lite modules
-const all30 = [
+// Dynamic import of all supported Lite modules
+const all = [
     "node:assert",
     "node:assert/strict",
     "node:buffer",
@@ -104,8 +130,6 @@ const all30 = [
     "node:stream/promises",
     "node:stream/web",
     "node:string_decoder",
-    "node:timers",
-    "node:timers/promises",
     "node:tty",
     "node:url",
     "node:util",
@@ -113,28 +137,29 @@ const all30 = [
     "node:zlib",
 ];
 // Note: node:console also imports cleanly via dynamic import
-all30.push("node:console");
-strictEqual(all30.length, 30);
-for (const spec of all30) {
+all.push("node:console");
+{timers_dyn}
+for (const spec of all) {{
     const ns = await import(spec);
-    if (!ns || ns.default === undefined) {
-        throw new Error(`dynamic import(${spec}) missing default export`);
-    }
-}
+    if (!ns || ns.default === undefined) {{
+        throw new Error(`dynamic import(${{spec}}) missing default export`);
+    }}
+}}
 
 // V8-only modules must be rejected on Lite
-for (const v8Only of ["node:net", "node:http", "node:https"]) {
+for (const v8Only of ["node:net", "node:http", "node:https"]) {{
     let loaded = false;
-    try {
+    try {{
         await import(v8Only);
         loaded = true;
-    } catch {
+    }} catch {{
         // expected
-    }
-    strictEqual(loaded, false, `${v8Only} must be rejected on Lite`);
-}
-"#)
-    .expect("all 30 modules and rejections");
+    }}
+    strictEqual(loaded, false, `${{v8Only}} must be rejected on Lite`);
+}}
+"#
+    );
+    run(&script).expect("all supported modules and rejections");
 
     for v8_only in ["node:net", "node:http", "node:https"] {
         let mut rt = Runtime::new().expect("runtime");
@@ -740,43 +765,31 @@ fn lite_node_async_parity_surfaces() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root_str = escape_js_str(dir.path());
 
-    let script = format!(
+    let timers_block = if cfg!(feature = "timers") {
         r#"
-import assert from "node:assert/strict";
-import {{ Buffer }} from "node:buffer";
-import childProcess from "node:child_process";
-import crypto from "node:crypto";
-import fs from "node:fs";
-import fsp from "node:fs/promises";
-import path from "node:path";
-import process from "node:process";
-import {{ pipeline }} from "node:stream/promises";
-import timers from "node:timers";
-import timersPromises from "node:timers/promises";
-import zlib from "node:zlib";
-
-assert.strictEqual(fs.promises, fsp);
+const timers = (await import("node:timers")).default;
+const timersPromises = (await import("node:timers/promises")).default;
 
 // 1. node:timers & node:timers/promises
 const timerOrder = [];
-await new Promise((resolve) => {{
+await new Promise((resolve) => {
     const cancelled = timers.setTimeout(() => timerOrder.push("cancelled"), 5);
     timers.clearTimeout(cancelled);
 
     timers.setImmediate(() => timerOrder.push("immediate"));
     let ticks = 0;
-    const iv = timers.setInterval(() => {{
+    const iv = timers.setInterval(() => {
         ticks++;
-        timerOrder.push(`iv-${{ticks}}`);
-        if (ticks === 2) {{
+        timerOrder.push(`iv-${ticks}`);
+        if (ticks === 2) {
             timers.clearInterval(iv);
-            timers.setTimeout(() => {{
+            timers.setTimeout(() => {
                 timerOrder.push("done");
                 resolve();
-            }}, 5);
-        }}
-    }}, 5);
-}});
+            }, 5);
+        }
+    }, 5);
+});
 assert.ok(timerOrder.includes("immediate"));
 assert.ok(!timerOrder.includes("cancelled"));
 assert.ok(timerOrder.includes("iv-1"));
@@ -789,12 +802,50 @@ const iVal = await timersPromises.setImmediate("imm-ok");
 assert.strictEqual(iVal, "imm-ok");
 
 let ivCount = 0;
-for await (const tick of timersPromises.setInterval(5, "pulse")) {{
+for await (const tick of timersPromises.setInterval(5, "pulse")) {
     assert.strictEqual(tick, "pulse");
     ivCount++;
     if (ivCount === 2) break;
-}}
+}
 assert.strictEqual(ivCount, 2);
+"#
+    } else {
+        ""
+    };
+
+    let watch_block = if cfg!(feature = "timers") {
+        r#"
+// fs.watch polling watcher
+const watchEvents = [];
+const watcher = fs.watch(subDir, (eventType, filename) => {
+    watchEvents.push({ eventType, filename });
+});
+await timersPromises.setTimeout(80);
+await fsp.writeFile(path.join(subDir, "watched.txt"), "ping");
+await timersPromises.setTimeout(150);
+watcher.close();
+assert.ok(watchEvents.some((e) => e.filename && e.filename.includes("watched.txt")));
+"#
+    } else {
+        ""
+    };
+
+    let script = format!(
+        r#"
+import assert from "node:assert/strict";
+import {{ Buffer }} from "node:buffer";
+import childProcess from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import process from "node:process";
+import {{ pipeline }} from "node:stream/promises";
+import zlib from "node:zlib";
+
+assert.strictEqual(fs.promises, fsp);
+
+{timers_block}
 
 // 2. node:fs/promises + fs streams + fs.watch
 const root = "{root_str}";
@@ -841,16 +892,7 @@ const readBack = await new Promise((resolve, reject) => {{
 }});
 assert.strictEqual(readBack, "part1-part2");
 
-// fs.watch polling watcher
-const watchEvents = [];
-const watcher = fs.watch(subDir, (eventType, filename) => {{
-    watchEvents.push({{ eventType, filename }});
-}});
-await timersPromises.setTimeout(80);
-await fsp.writeFile(path.join(subDir, "watched.txt"), "ping");
-await timersPromises.setTimeout(150);
-watcher.close();
-assert.ok(watchEvents.some((e) => e.filename && e.filename.includes("watched.txt")));
+{watch_block}
 
 // 3. node:zlib async + Transform streams
 const zlibInput = "vaeljs async zlib payload ".repeat(16);
@@ -957,8 +999,147 @@ assert.strictEqual(execOut.stderr, "");
 
 const execBufOut = await childProcess.execFile(cmd, args);
 assert.strictEqual(execBufOut.stdout.toString("utf8").trim(), "hello-execfile");
+
+// 6. node:fs/promises error codes: ENOENT, EEXIST, EBADF
+let enoentErr = null;
+try {{
+    await fsp.readFile(path.join(root, "does-not-exist.txt"));
+}} catch (err) {{
+    enoentErr = err;
+}}
+assert.strictEqual(enoentErr && enoentErr.code, "ENOENT");
+
+let eexistErr = null;
+try {{
+    await fsp.mkdir(subDir, {{ recursive: false }});
+}} catch (err) {{
+    eexistErr = err;
+}}
+assert.strictEqual(eexistErr && eexistErr.code, "EEXIST");
+
+const fhClosed = await fsp.open(f2, "r");
+await fhClosed.close();
+let ebadfErr = null;
+try {{
+    await fhClosed.read(Buffer.alloc(4), 0, 4, 0);
+}} catch (err) {{
+    ebadfErr = err;
+}}
+assert.strictEqual(ebadfErr && ebadfErr.code, "EBADF");
 "#
     );
 
     run(&script).expect("Lite Node async parity surfaces");
+}
+
+#[cfg(feature = "timers")]
+#[test]
+fn node_timers_ref_unref_abort_signal_and_scheduler_wait() {
+    use std::time::{Duration, Instant};
+
+    let started = Instant::now();
+    run(r#"
+import assert from "node:assert/strict";
+import timers from "node:timers";
+import timersPromises, { scheduler } from "node:timers/promises";
+
+// Unrefed long timer must NOT delay completion once active work finishes.
+const unrefed = timers.setTimeout(() => {
+    throw new Error("unrefed 60s timer should never fire");
+}, 60_000);
+assert.strictEqual(typeof unrefed.ref, "function");
+assert.strictEqual(typeof unrefed.unref, "function");
+unrefed.ref();
+unrefed.unref();
+
+function makeSignal() {
+    const listeners = [];
+    const signal = {
+        aborted: false,
+        addEventListener(name, cb) {
+            if (name === "abort") listeners.push(cb);
+        },
+        removeEventListener(name, cb) {
+            if (name === "abort") {
+                const idx = listeners.indexOf(cb);
+                if (idx >= 0) listeners.splice(idx, 1);
+            }
+        },
+    };
+    return {
+        signal,
+        abort() {
+            if (!signal.aborted) {
+                signal.aborted = true;
+                for (const cb of listeners.slice()) cb({ type: "abort" });
+            }
+        },
+    };
+}
+
+// AbortSignal on timers/promises.setTimeout rejects with AbortError.
+const ac = makeSignal();
+const pAbort = timersPromises.setTimeout(60_000, "never", { signal: ac.signal });
+ac.abort();
+let abortErr = null;
+try {
+    await pAbort;
+} catch (err) {
+    abortErr = err;
+}
+assert.strictEqual(abortErr && abortErr.name, "AbortError");
+
+// scheduler.wait resolves and also respects AbortSignal.
+await scheduler.wait(5);
+const acSched = makeSignal();
+const pSched = scheduler.wait(60_000, { signal: acSched.signal });
+acSched.abort();
+let schedAbortErr = null;
+try {
+    await pSched;
+} catch (err) {
+    schedAbortErr = err;
+}
+assert.strictEqual(schedAbortErr && schedAbortErr.name, "AbortError");
+"#)
+    .expect("node:timers ref/unref/AbortSignal/scheduler.wait");
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn process_exit_mid_flight_and_post_exit_session_consumed() {
+    use vaeljs_lite_core::{Error, HostValue};
+
+    let mut rt = Runtime::new().expect("runtime");
+    let loaded = rt
+        .load_source(
+            "exit_session.js",
+            r#"
+import process from "node:process";
+export async function exitAsync() {
+    await Promise.resolve();
+    process.exit(37);
+    return "unreachable";
+}
+export function ping() {
+    return "alive";
+}
+"#,
+        )
+        .expect("load exit_session.js");
+
+    let out = rt
+        .call_export(&loaded, "exitAsync", vec![])
+        .expect("process.exit() in session callback returns Undefined cleanly");
+    assert_eq!(out, HostValue::Undefined);
+    assert_eq!(rt.exit_code(), Some(37));
+
+    let err = rt
+        .call_export(&loaded, "ping", vec![])
+        .expect_err("post-exit session call must return RuntimeConsumed");
+    assert!(
+        matches!(err, Error::RuntimeConsumed),
+        "expected RuntimeConsumed, got {err:?}"
+    );
+    assert_eq!(rt.exit_code(), Some(37));
 }

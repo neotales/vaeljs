@@ -4754,6 +4754,7 @@ dependencies = [
  "vaeljs-npm",
  "vaeljs-remote",
  "vaeljs-std",
+ "zeroize",
 ]
 
 [[package]]

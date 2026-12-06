@@ -111,7 +111,7 @@ Key registration rules enforced by `vaeljs_module_policy::host::validate_host_mo
 | `Float(f64)` | `number` | Non-integer finite floats, `NaN`, `±Infinity`, and out-of-range integers. |
 | `BigInt(HostBigInt)` | `bigint` | Canonical signed decimal representation (`HostBigInt::from_i64`, `from_u64`, `from_i128`, `from_u128`, `parse_decimal`). Capped at 1,024 decimal digits across the boundary. |
 | `String(String)` | `string` | UTF-8 string counted toward `max_bytes`. |
-| `Bytes(Vec<u8>)` | `Uint8Array` | `Uint8Array` / `ArrayBuffer` / `ArrayBufferView` on JS → Rust; fresh `Uint8Array` copy on Rust → JS. Detached `ArrayBuffer`s are rejected. |
+| `Bytes(Vec<u8>)` | `Uint8Array` | Accepts `Uint8Array` / `ArrayBuffer` (excluding `SharedArrayBuffer` and detached buffers) on JS → Rust; fresh `Uint8Array` copy on Rust → JS. |
 | `Array(Vec<HostValue>)` | `Array` | Dense indexed elements `0..len` (missing holes become `Undefined`). |
 | `Object(BTreeMap<String, HostValue>)` | Plain `Object` | Reads own enumerable data properties only. **Rejects `Proxy` objects, own accessor descriptors (`get`/`set`), and cycles** so marshaling never invokes untrusted JS traps or getters. |
 | `Function(JsFunctionHandle)` | `Function` | Captures JS function into the runtime's callback registry (`max_captured_functions`) or resolves an active handle back to JS. Fails if released or from another `Runtime`. |
@@ -127,7 +127,7 @@ Key registration rules enforced by `vaeljs_module_policy::host::validate_host_mo
 `HostError` conversions:
 
 * `HostError::new("msg")` → JS `Error`
-* `HostError::with_code("CODE", "msg")` → JS `VaelError` (when `vael:error` is enabled) or `Error` with `err.code = "CODE"` (works with `hasCode` / `formatError` from `"vael:error"`)
+* `HostError::with_code("CODE", "msg")` → JS `Error` with `err.name = "VaelError"` and `err.code = "CODE"` (matching `hasCode` / `formatError` from `"vael:error"`)
 * `HostError::type_error("msg")` / `HostError::range_error("msg")` → JS `TypeError` / `RangeError`
 * `.with_name(...)`, `.with_meta(...)`, `.with_meta_entry(k, v)` → sets `err.name` and `err.meta`
 
@@ -154,9 +154,8 @@ Single-shot (`run_*`) and multi-turn session (`load_*` / `call_*`) lifecycles ar
 
 Both crates share `with_host_module`, `with_host_modules`, `with_marshal_limits`, `with_stdout`, `with_stderr`, `with_force_tty`, and `with_memory_limit`:
 
-* **Stream writer signature note:**
-  * `vaeljs_core::RuntimeOptions::with_stdout<W: io::Write + Send + 'static>(writer: W)` takes any `io::Write + Send + 'static` value directly (for example a `Clone` wrapper around `Arc<Mutex<Vec<u8>>>`).
-  * `vaeljs_lite_core::RuntimeOptions::with_stdout<W: io::Write + Send + 'static>(writer: Arc<Mutex<W>>)` takes an `Arc<Mutex<W>>`.
+* **Stream writer signature:**
+  * Both `vaeljs_core::RuntimeOptions` and `vaeljs_lite_core::RuntimeOptions` share the exact same `with_stdout<W: io::Write + Send + 'static>(writer: Arc<Mutex<W>>)` and `with_stderr<W: io::Write + Send + 'static>(writer: Arc<Mutex<W>>)` signatures.
   * Both intercept `console`, `vael:test`, `vael:fmt`, `vael:stdio` (where enabled), and `node:process` / `node:console`.
   * When a custom stdout/stderr sink is installed and `with_force_tty` is unset, TTY detection defaults to `false`.
 * **V8 vs QuickJS memory limit caveats:**

@@ -71,25 +71,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 **Embed host plugins (`HostModule`), multi-turn sessions, and stream/heap controls.** Register synchronous or async Rust ops without importing `deno_core` or `v8`, keep the isolate alive across `load_file` / `load_source` / `call_function` / `call_export` / `release_function`, capture stdout/stderr, and bound V8's heap. See [`../EMBEDDING.md`](../EMBEDDING.md) and [`examples/embed-v8/`](../examples/embed-v8/README.md).
 
 ```rust,no_run
-use std::io;
 use std::sync::{Arc, Mutex};
 use vaeljs_core::{
     HostError, HostModule, HostValue, JsFunctionHandle, Runtime, RuntimeOptions,
 };
-
-#[derive(Clone, Default)]
-struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
-
-impl io::Write for SharedBuffer {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 
 fn main() -> Result<(), vaeljs_core::Error> {
     let callbacks: Arc<Mutex<Vec<JsFunctionHandle>>> = Arc::new(Mutex::new(Vec::new()));
@@ -115,10 +100,10 @@ fn main() -> Result<(), vaeljs_core::Error> {
             "#,
         );
 
-    let stdout = SharedBuffer::default();
+    let stdout = Arc::new(Mutex::new(Vec::new()));
     let options = RuntimeOptions::new()
         .with_host_module(tasks)
-        .with_stdout(stdout)
+        .with_stdout(Arc::clone(&stdout))
         .with_force_tty(false)
         .with_memory_limit(128 * 1024 * 1024);
 

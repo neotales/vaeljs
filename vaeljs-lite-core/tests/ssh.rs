@@ -1974,6 +1974,15 @@ try {{
 if (!busyErr || busyErr.name !== "SshError" || busyErr.code !== "VAEL_SSH_BUSY") {{
     throw Error(`expected VAEL_SSH_BUSY, got ${{busyErr && busyErr.code}}`);
 }}
+let sftpBusyErr = null;
+try {{
+    await cBusy.sftp.stat("/tmp");
+}} catch (err) {{
+    sftpBusyErr = err;
+}}
+if (!sftpBusyErr || sftpBusyErr.name !== "SshError" || sftpBusyErr.code !== "VAEL_SSH_BUSY") {{
+    throw Error(`expected async sftp VAEL_SSH_BUSY, got ${{sftpBusyErr && sftpBusyErr.code}}`);
+}}
 let syncBusyErr = null;
 try {{
     cBusy.execSync("concurrent-sync");

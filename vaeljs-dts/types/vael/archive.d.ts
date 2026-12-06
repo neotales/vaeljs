@@ -2,9 +2,9 @@
  * Hardened archive creation, listing, reading, and extraction (`tar`, `tar.gz`,
  * `tar.zst`, `zip`).
  *
- * Available in the `vjs` (`vaeljs`) runtime with both synchronous and async
- * worker-thread APIs (`create`, `extract`, `list`, `readEntry`); `vjs-lite`
- * (`vaeljs-lite`) exposes the synchronous APIs only. Never installed on
+ * Available in both `vjs` (`vaeljs`) and native `vjs-lite` (`vaeljs-lite`)
+ * with both synchronous and async worker-thread APIs (`create`, `extract`,
+ * `list`, `readEntry`); not available on `wasm32`. Never installed on
  * `globalThis` — import explicitly from `"vael:archive"`.
  *
  * Enforces path-traversal rejection, symlink/hardlink/special-entry blocking,
@@ -583,7 +583,8 @@ declare module "vael:archive" {
    * Asynchronously list validated entry metadata in an archive file on disk
    * without retaining entry payloads.
    *
-   * Available in `vjs` (`vaeljs`) only; use `listSync` in `vjs-lite`.
+   * Available in both `vjs` (`vaeljs`) and native `vjs-lite` (`vaeljs-lite`);
+   * not available on `wasm32`.
    *
    * @param path Path to the archive file on disk.
    * @param options Optional format override and resource limits.
@@ -625,7 +626,8 @@ declare module "vael:archive" {
    * Asynchronously read and verify a single regular file entry from an archive
    * file on disk.
    *
-   * Available in `vjs` (`vaeljs`) only; use `readEntrySync` in `vjs-lite`.
+   * Available in both `vjs` (`vaeljs`) and native `vjs-lite` (`vaeljs-lite`);
+   * not available on `wasm32`.
    *
    * @param path Path to the archive file on disk.
    * @param entryPath Normalized archive-relative path of the regular file entry.
@@ -677,7 +679,8 @@ declare module "vael:archive" {
    * Asynchronously extract an archive file into `destDir` with symlink guards,
    * canonical containment checks, and atomic overwrite policy.
    *
-   * Available in `vjs` (`vaeljs`) only; use `extractSync` in `vjs-lite`.
+   * Available in both `vjs` (`vaeljs`) and native `vjs-lite` (`vaeljs-lite`);
+   * not available on `wasm32`.
    *
    * @param archivePath Path to the archive file on disk.
    * @param destDir Destination directory on disk.
@@ -751,7 +754,8 @@ declare module "vael:archive" {
    * directories without following symlinks, writing via a sibling temp file
    * and atomic commit.
    *
-   * Available in `vjs` (`vaeljs`) only; use `createSync` in `vjs-lite`.
+   * Available in both `vjs` (`vaeljs`) and native `vjs-lite` (`vaeljs-lite`);
+   * not available on `wasm32`.
    *
    * @param destPath Destination archive file path.
    * @param sources Host file/directory paths or `CreateSource` mappings.

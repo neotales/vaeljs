@@ -1,8 +1,8 @@
 /**
  * Node-compatible synchronous, callback, and streaming zlib compression (`node:zlib`).
  *
- * Available in `vjs` (`vjs-lite` provides synchronous compression/decompression
- * and `crc32` only; callback and streaming APIs are `vjs`-only). Enabled by
+ * Available in both `vjs` and native `vjs-lite` runtimes (synchronous,
+ * callback, and streaming APIs; not available on `wasm32`). Enabled by
  * default unless `--no-node-compat` is passed.
  *
  * @example

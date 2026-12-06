@@ -969,7 +969,12 @@ fn host_os_dev_null() -> &'static str {
     dev_null()
 }
 
-fn host_process_info<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
+fn host_process_info<'js>(
+    ctx: Ctx<'js>,
+    stdout: Option<&crate::runtime::StdoutSink>,
+    stderr: Option<&crate::runtime::StdoutSink>,
+    force_tty: Option<bool>,
+) -> Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
     let argv = Array::new(ctx.clone())?;
     let mut args: Vec<String> = std::env::args_os()
@@ -994,8 +999,14 @@ fn host_process_info<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
     obj.set("execPath", exec_path_val)?;
     obj.set("execArgv", exec_argv)?;
     obj.set("stdinIsTTY", std::io::stdin().is_terminal())?;
-    obj.set("stdoutIsTTY", std::io::stdout().is_terminal())?;
-    obj.set("stderrIsTTY", std::io::stderr().is_terminal())?;
+    obj.set(
+        "stdoutIsTTY",
+        crate::runtime::is_stdout_tty(stdout, force_tty, false),
+    )?;
+    obj.set(
+        "stderrIsTTY",
+        crate::runtime::is_stderr_tty(stderr, force_tty),
+    )?;
     obj.set("pid", pid())?;
     obj.set("platform", os_platform())?;
     obj.set("arch", os_arch())?;
@@ -1008,13 +1019,31 @@ fn host_process_exec_path(ctx: Ctx<'_>) -> Result<String> {
     exec_path().map_err(|e| throw_core_error(&ctx, e))
 }
 
-fn host_process_write_stdout<'js>(ctx: Ctx<'js>, data: Value<'js>) -> Result<usize> {
+fn host_process_write_stdout<'js>(
+    ctx: Ctx<'js>,
+    sink: Option<&crate::runtime::StdoutSink>,
+    data: Value<'js>,
+) -> Result<usize> {
     let bytes = read_bytes(&ctx, &data, "expected Uint8Array")?;
+    if let Some(sink) = sink {
+        return sink
+            .write_bytes(&bytes)
+            .map_err(|e| Exception::throw_message(&ctx, &e.to_string()));
+    }
     write_stdout(&bytes).map_err(|e| throw_core_error(&ctx, e))
 }
 
-fn host_process_write_stderr<'js>(ctx: Ctx<'js>, data: Value<'js>) -> Result<usize> {
+fn host_process_write_stderr<'js>(
+    ctx: Ctx<'js>,
+    sink: Option<&crate::runtime::StdoutSink>,
+    data: Value<'js>,
+) -> Result<usize> {
     let bytes = read_bytes(&ctx, &data, "expected Uint8Array")?;
+    if let Some(sink) = sink {
+        return sink
+            .write_bytes(&bytes)
+            .map_err(|e| Exception::throw_message(&ctx, &e.to_string()));
+    }
     write_stderr(&bytes).map_err(|e| throw_core_error(&ctx, e))
 }
 
@@ -3887,6 +3916,9 @@ pub(super) fn install<'js>(
     ctx: &Ctx<'js>,
     exit_state: Rc<RefCell<ProcessExitState>>,
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    stdout: Option<crate::runtime::StdoutSink>,
+    stderr: Option<crate::runtime::StdoutSink>,
+    force_tty: Option<bool>,
 ) -> Result<()> {
     let host = Object::new(ctx.clone())?;
     host.set("isV8", false)?;
@@ -3951,21 +3983,31 @@ pub(super) fn install<'js>(
     host.set("osRelease", Function::new(ctx.clone(), host_os_release)?)?;
     host.set("osDevNull", Function::new(ctx.clone(), host_os_dev_null)?)?;
 
+    let info_stdout = stdout.clone();
+    let info_stderr = stderr.clone();
     host.set(
         "processInfo",
-        Function::new(ctx.clone(), host_process_info)?,
+        Function::new(ctx.clone(), move |ctx| {
+            host_process_info(ctx, info_stdout.as_ref(), info_stderr.as_ref(), force_tty)
+        })?,
     )?;
     host.set(
         "processExecPath",
         Function::new(ctx.clone(), host_process_exec_path)?,
     )?;
+    let out_sink = stdout;
     host.set(
         "processWriteStdout",
-        Function::new(ctx.clone(), host_process_write_stdout)?,
+        Function::new(ctx.clone(), move |ctx, data| {
+            host_process_write_stdout(ctx, out_sink.as_ref(), data)
+        })?,
     )?;
+    let err_sink = stderr;
     host.set(
         "processWriteStderr",
-        Function::new(ctx.clone(), host_process_write_stderr)?,
+        Function::new(ctx.clone(), move |ctx, data| {
+            host_process_write_stderr(ctx, err_sink.as_ref(), data)
+        })?,
     )?;
     host.set("processCwd", Function::new(ctx.clone(), host_process_cwd)?)?;
     host.set(

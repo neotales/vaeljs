@@ -2,11 +2,11 @@
  * Argv-only subprocess execution, PATH executable lookup, and OS advisory file
  * locking.
  *
- * Available in the `vjs` (`vaeljs`) runtime (`exec`, `execSync`, `run`,
- * `runSync`, `spawn`, `which`, `whichSync`, `whichAll`, `whichAllSync`,
- * `lockFile`, `lockFileSync`, `cmd`, `Command`, `ChildProcess`, `Output`,
- * `CommandError`, `NotFoundOnPathError`, `FileLock`); `vjs-lite`
- * (`vaeljs-lite`) exposes the synchronous APIs only.
+ * Available in both `vjs` (`vaeljs`) and native `vjs-lite` (`vaeljs-lite`)
+ * with both async and `*Sync` APIs (`exec`, `execSync`, `run`, `runSync`,
+ * `spawn`, `which`, `whichSync`, `whichAll`, `whichAllSync`, `lockFile`,
+ * `lockFileSync`, `cmd`, `Command`, `ChildProcess`, `Output`, `CommandError`,
+ * `NotFoundOnPathError`, `FileLock`); not available on `wasm32`.
  *
  * Never invokes a shell (`sh -c` or `cmd.exe /c`). All program names,
  * arguments, working directories, and environment entries are validated against
@@ -1341,7 +1341,8 @@ declare module "vael:exec" {
   /**
    * Managed streaming subprocess handle returned by `spawn`.
    *
-   * Available in the `vjs` (`vaeljs`) runtime only; absent in `vjs-lite`.
+   * Available in both `vjs` (`vaeljs`) and native `vjs-lite` (`vaeljs-lite`);
+   * not available on `wasm32`.
    *
    * @since 0.0.0-alpha.2
    */
@@ -1702,7 +1703,8 @@ declare module "vael:exec" {
    * Execute a command asynchronously and capture `stdout` and `stderr`
    * (defaulting `stdin` to `"null"` and `stdout`/`stderr` to `"piped"`).
    *
-   * Available in `vjs` (`vaeljs`) only; use `execSync` in `vjs-lite`.
+   * Available in both `vjs` (`vaeljs`) and native `vjs-lite` (`vaeljs-lite`);
+   * not available on `wasm32`.
    *
    * @param command Configured `Command` builder.
    * @returns Promise resolving to captured `Output`.
@@ -1844,7 +1846,8 @@ declare module "vael:exec" {
    * Execute a command asynchronously with inherited standard streams by default
    * and return exit status metadata.
    *
-   * Available in `vjs` (`vaeljs`) only; use `runSync` in `vjs-lite`.
+   * Available in both `vjs` (`vaeljs`) and native `vjs-lite` (`vaeljs-lite`);
+   * not available on `wasm32`.
    *
    * @param command Configured `Command` builder.
    * @returns Promise resolving to `CommandStatus`.
@@ -1984,7 +1987,8 @@ declare module "vael:exec" {
    * Spawn a `Command` as a managed `ChildProcess` handle with piped streams by
    * default.
    *
-   * Available in `vjs` (`vaeljs`) only.
+   * Available in both `vjs` (`vaeljs`) and native `vjs-lite` (`vaeljs-lite`);
+   * not available on `wasm32`.
    *
    * @param command Configured `Command` builder.
    * @returns Spawned `ChildProcess` handle.
@@ -2056,7 +2060,8 @@ declare module "vael:exec" {
    * Asynchronously find the first executable matching `name` on `PATH`
    * (optionally prepended by `prependPath`).
    *
-   * Available in `vjs` (`vaeljs`) only; use `whichSync` in `vjs-lite`.
+   * Available in both `vjs` (`vaeljs`) and native `vjs-lite` (`vaeljs-lite`);
+   * not available on `wasm32`.
    *
    * @param name Bare executable name or explicit path.
    * @param prependPath Optional `PATH`-formatted prefix searched before `PATH`.
@@ -2104,7 +2109,8 @@ declare module "vael:exec" {
    * Asynchronously find all executables matching `name` across `prependPath`
    * and `PATH` in search order.
    *
-   * Available in `vjs` (`vaeljs`) only; use `whichAllSync` in `vjs-lite`.
+   * Available in both `vjs` (`vaeljs`) and native `vjs-lite` (`vaeljs-lite`);
+   * not available on `wasm32`.
    *
    * @param name Bare executable name or explicit path.
    * @param prependPath Optional `PATH`-formatted prefix or options object `{ prependPath? }`.
@@ -2152,7 +2158,8 @@ declare module "vael:exec" {
    * Asynchronously acquire an OS advisory file lock on `path` (rejecting
    * symbolic links).
    *
-   * Available in `vjs` (`vaeljs`) only; use `lockFileSync` in `vjs-lite`.
+   * Available in both `vjs` (`vaeljs`) and native `vjs-lite` (`vaeljs-lite`);
+   * not available on `wasm32`.
    *
    * @param path Target lock file path (must not be a symlink or end with `.`).
    * @param options Optional `{ mode, create, nonBlocking, timeout }` settings.
@@ -2339,7 +2346,8 @@ declare module "vael:exec" {
      * Asynchronously resolve `name` to an executable file path via env
      * overrides, cache, `PATH`, and platform fallback candidates.
      *
-     * Available in `vjs` (`vaeljs`) only; use `findExeSync` in `vjs-lite`.
+     * Available in both `vjs` (`vaeljs`) and native `vjs-lite` (`vaeljs-lite`);
+     * not available on `wasm32`.
      *
      * @param name Executable key or name.
      * @returns Promise resolving to the executable path, or `undefined`.

@@ -430,6 +430,7 @@ fn host_module_cannot_be_shadowed_by_manifest() {
     std::fs::write(
         &manifest_path,
         r#"{
+            "name": "@test/app",
             "imports": {
                 "vael:tasks": "./shadow.js",
                 "hearth:tools": "./shadow.js"
@@ -645,4 +646,467 @@ export async function run(x) { return await delayDouble(x); }
     tokio_rt.block_on(async {
         drop(lazy_rt);
     });
+}
+
+#[test]
+fn security_and_parity_regressions() {
+    // 1. SharedArrayBuffer, Uint8Array(SAB), detached ArrayBuffer, Array.prototype[0] trap,
+    //    partial marshal handle rollback, oversized BigInt, 1n<<100n accuracy, __proto__ & NUL keys,
+    //    HostValue::Function roundtrip & cross-Runtime rejection.
+    let mut rt = Runtime::with_options(
+        RuntimeOptions::new()
+            .with_host_module(build_tasks_module())
+            .with_host_module(
+                HostModule::new("hearth:sec")
+                    .with_sync_fn("echo", |_ctx, args| {
+                        Ok(args.into_iter().next().unwrap_or(HostValue::Undefined))
+                    })
+                    .with_sync_fn("retArray", |_ctx, _args| {
+                        Ok(HostValue::Array(vec![
+                            HostValue::Int(10),
+                            HostValue::String("ok".to_owned()),
+                        ]))
+                    })
+                    .with_sync_fn("retSpecialObj", |_ctx, _args| {
+                        let mut m = BTreeMap::new();
+                        m.insert("__proto__".to_owned(), HostValue::Int(123));
+                        m.insert("a\0b".to_owned(), HostValue::String("nul-ok".to_owned()));
+                        Ok(HostValue::Object(m))
+                    }),
+            )
+            .with_marshal_limits(HostMarshalLimits {
+                max_captured_functions: 2,
+                ..HostMarshalLimits::default()
+            }),
+    )
+    .expect("runtime");
+
+    let loaded = rt
+        .load_source(
+            "sec.js",
+            r#"
+import { echo, retArray, retSpecialObj } from "hearth:sec";
+
+let trapFired = 0;
+Object.defineProperty(Array.prototype, 0, {
+    configurable: true,
+    set() { trapFired += 1; },
+});
+const arr = retArray();
+if (trapFired !== 0 || arr[0] !== 10 || arr[1] !== "ok") {
+    throw new Error(`Array.prototype[0] trap fired (${trapFired}) or wrong array`);
+}
+delete Array.prototype[0];
+
+// SharedArrayBuffer & Uint8Array(SAB) rejected cleanly without dirty exception leak.
+if (typeof SharedArrayBuffer === "function") {
+    const sab = new SharedArrayBuffer(4);
+    const sabView = new Uint8Array(sab);
+    for (const bad of [sab, sabView]) {
+        let threw = false;
+        try {
+            echo(bad);
+        } catch (err) {
+            threw = true;
+            if (!(err instanceof TypeError)) {
+                throw new Error(`expected TypeError for SAB, got ${err}`);
+            }
+        }
+        if (!threw) throw new Error("SAB passed host boundary");
+    }
+}
+
+// Detached ArrayBuffer & detached Uint8Array rejected cleanly.
+if (typeof ArrayBuffer.prototype.transfer === "function") {
+    const ab = new ArrayBuffer(4);
+    const view = new Uint8Array(ab);
+    ab.transfer();
+    for (const detached of [ab, view]) {
+        let threw = false;
+        try {
+            echo(detached);
+        } catch (err) {
+            threw = true;
+            if (!(err instanceof TypeError)) {
+                throw new Error(`expected TypeError for detached buffer, got ${err}`);
+            }
+        }
+        if (!threw) throw new Error("detached buffer passed host boundary");
+    }
+}
+
+// Plain object echo still works cleanly after SAB / detached checks (no dirty exception!).
+const plain = echo({ hello: "world", nested: { ok: true } });
+if (plain.hello !== "world" || plain.nested.ok !== true) {
+    throw new Error("plain object roundtrip failed after rejected buffers");
+}
+
+// __proto__ & NUL object keys roundtrip cleanly without mutating prototype chain.
+const special = retSpecialObj();
+if (Object.getPrototypeOf(special) !== Object.prototype) {
+    throw new Error("__proto__ key mutated prototype");
+}
+if (!Object.prototype.hasOwnProperty.call(special, "__proto__") || special["__proto__"] !== 123) {
+    throw new Error("__proto__ own property missing");
+}
+if (special["a\0b"] !== "nul-ok") {
+    throw new Error(`NUL key corrupted: ${JSON.stringify(Object.keys(special))}`);
+}
+const echoedSpecial = echo({ ["__proto__"]: 456, "x\0y": "roundtrip" });
+if (!Object.prototype.hasOwnProperty.call(echoedSpecial, "__proto__") || echoedSpecial["__proto__"] !== 456) {
+    throw new Error("echoed __proto__ own property missing");
+}
+if (echoedSpecial["x\0y"] !== "roundtrip") {
+    throw new Error("echoed NUL key corrupted");
+}
+
+// Oversized BigInt (10n ** 5000n) rejected cleanly without DoS; 1n << 100n & i64 bounds stay exact.
+let bigErr = null;
+try {
+    echo(10n ** 5000n);
+} catch (err) {
+    bigErr = err;
+}
+if (!(bigErr instanceof RangeError)) {
+    throw new Error(`expected RangeError for 10n**5000n, got ${bigErr}`);
+}
+const exactBig = echo([
+    -(1n << 63n),
+    (1n << 63n) - 1n,
+    1n << 100n,
+    -(10n ** 200n),
+]);
+if (
+    exactBig[0] !== -(1n << 63n) ||
+    exactBig[1] !== (1n << 63n) - 1n ||
+    exactBig[2] !== (1n << 100n) ||
+    exactBig[3] !== -(10n ** 200n)
+) {
+    throw new Error(`BigInt roundtrip precision mismatch: ${exactBig.map(String).join(",")}`);
+}
+
+// Partial marshal failure rolls back ALL captured JsFunctionHandles (even multiple per call)
+// so max_captured_functions (2) is never exhausted.
+for (let i = 0; i < 6; i += 1) {
+    let failed = false;
+    try {
+        echo([() => i, () => i + 1, new Proxy({}, {})]);
+    } catch {
+        failed = true;
+    }
+    if (!failed) throw new Error("expected partial marshal failure");
+}
+export function makePair() {
+    return [(x) => x + 1, (x) => x + 2];
+}
+export function invokeReceivedFn(fn, arg) {
+    return fn(arg);
+}
+export function returnHostFn() {
+    return (n) => n * 3;
+}
+"#,
+        )
+        .expect("load sec.js");
+
+    // Verify 2 valid functions can still be captured and invoked after 6 failed partial marshals.
+    let pair = rt
+        .call_export(&loaded, "makePair", vec![])
+        .expect("makePair after failed marshals");
+    let HostValue::Array(handles) = pair else {
+        panic!("expected array");
+    };
+    assert_eq!(handles.len(), 2);
+    let HostValue::Function(h1) = handles[0] else {
+        panic!("expected function handle 1");
+    };
+    let HostValue::Function(h2) = handles[1] else {
+        panic!("expected function handle 2");
+    };
+    assert_eq!(
+        rt.call_function(h1, vec![HostValue::Int(10)]).expect("h1"),
+        HostValue::Int(11)
+    );
+    assert_eq!(
+        rt.call_function(h2, vec![HostValue::Int(10)]).expect("h2"),
+        HostValue::Int(12)
+    );
+
+    // HostValue::Function Rust -> JS roundtrip.
+    let back = rt
+        .call_export(
+            &loaded,
+            "invokeReceivedFn",
+            vec![HostValue::Function(h1), HostValue::Int(41)],
+        )
+        .expect("invokeReceivedFn");
+    assert_eq!(back, HostValue::Int(42));
+
+    // Cross-Runtime JsFunctionHandle rejection.
+    let mut rt_other = Runtime::new().expect("other runtime");
+    let other_mod = rt_other
+        .load_source("other.js", "export function f() { return (x) => x; }")
+        .expect("load other");
+    let HostValue::Function(foreign_handle) = rt_other
+        .call_export(&other_mod, "f", vec![])
+        .expect("other handle")
+    else {
+        panic!("expected foreign handle");
+    };
+    let foreign_err = rt
+        .call_function(foreign_handle, vec![])
+        .expect_err("foreign handle must fail");
+    assert!(
+        matches!(foreign_err, Error::InvalidFunctionHandle(_)),
+        "expected InvalidFunctionHandle, got {foreign_err:?}"
+    );
+    let foreign_to_js_err = rt
+        .call_export(
+            &loaded,
+            "invokeReceivedFn",
+            vec![HostValue::Function(foreign_handle), HostValue::Int(1)],
+        )
+        .expect_err("foreign handle passed to JS must fail");
+    assert!(
+        matches!(foreign_to_js_err, Error::InvalidFunctionHandle(_)),
+        "expected InvalidFunctionHandle, got {foreign_to_js_err:?}"
+    );
+}
+
+#[test]
+fn entry_names_cannot_shadow_host_or_native_modules_and_run_source_strips_ts() {
+    for bad_name in [
+        "vael-host-native:__ops",
+        "VAEL-HOST-NATIVE:__ops",
+        "vael-host-native:hearth:tools",
+        "hearth:tools",
+        "vael:tasks",
+        "VAEL:tasks",
+    ] {
+        let mut rt_run = Runtime::with_options(
+            RuntimeOptions::new()
+                .with_host_module(build_tasks_module())
+                .with_host_module(HostModule::new("hearth:tools")),
+        )
+        .expect("rt_run");
+        let err = rt_run
+            .run_source(bad_name, "export const x = 1;")
+            .expect_err("run_source must reject shadowed host/native entry");
+        assert!(
+            matches!(err, Error::UnsupportedEntry { .. }),
+            "expected UnsupportedEntry for {bad_name}, got {err:?}"
+        );
+
+        let mut rt_load = Runtime::with_options(
+            RuntimeOptions::new()
+                .with_host_module(build_tasks_module())
+                .with_host_module(HostModule::new("hearth:tools")),
+        )
+        .expect("rt_load");
+        let err = rt_load
+            .load_source(bad_name, "export const x = 1;")
+            .expect_err("load_source must reject shadowed host/native entry");
+        assert!(
+            matches!(err, Error::UnsupportedEntry { .. }),
+            "expected UnsupportedEntry for {bad_name}, got {err:?}"
+        );
+    }
+
+    #[cfg(feature = "typescript")]
+    {
+        let mut rt = Runtime::new().expect("rt");
+        rt.run_source(
+            "run_inline.ts",
+            r#"
+const add = (a: number, b: number): number => a + b;
+if (add(20, 22) !== 42) throw new Error("ts strip in run_source failed");
+"#,
+        )
+        .expect("run_source strips .ts");
+    }
+}
+
+#[cfg(feature = "timers")]
+#[test]
+fn multi_turn_session_error_preserves_live_timers() {
+    let mut rt = Runtime::new().expect("runtime");
+    let loaded = rt
+        .load_source(
+            "timers_session.js",
+            r#"
+import { sleep } from "vael:concurrency";
+
+let fired = false;
+export function armTimer() {
+    sleep(25).then(() => {
+        fired = true;
+    });
+    return "armed";
+}
+export function boom() {
+    throw new Error("routine turn error");
+}
+export async function awaitTimer() {
+    await sleep(60);
+    return fired;
+}
+"#,
+        )
+        .expect("load timers_session.js");
+
+    assert_eq!(
+        rt.call_export(&loaded, "armTimer", vec![])
+            .expect("armTimer"),
+        HostValue::String("armed".to_owned())
+    );
+    let err = rt
+        .call_export(&loaded, "boom", vec![])
+        .expect_err("boom should fail");
+    assert!(err.to_string().contains("routine turn error"), "{err}");
+
+    let fired = rt
+        .call_export(&loaded, "awaitTimer", vec![])
+        .expect("awaitTimer after error");
+    assert_eq!(fired, HostValue::Bool(true));
+}
+
+#[cfg(feature = "node-compat")]
+#[test]
+fn node_process_stdout_stderr_and_tty_follow_embedder_sinks() {
+    use std::sync::Mutex;
+
+    let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let err_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let mut rt_default_tty = Runtime::with_options(
+        RuntimeOptions::new()
+            .with_stdout(Arc::clone(&out_buf))
+            .with_stderr(Arc::clone(&err_buf)),
+    )
+    .expect("runtime with sinks");
+    rt_default_tty
+        .run_source(
+            "proc_io.js",
+            r#"
+import process from "node:process";
+if (process.stdout.isTTY !== false || process.stderr.isTTY !== false) {
+    throw new Error(`expected isTTY=false with custom sinks, got stdout=${process.stdout.isTTY} stderr=${process.stderr.isTTY}`);
+}
+process.stdout.write("hello-out");
+process.stderr.write("hello-err");
+"#,
+        )
+        .expect("proc_io default tty");
+    assert_eq!(
+        String::from_utf8(out_buf.lock().unwrap().clone()).unwrap(),
+        "hello-out"
+    );
+    assert_eq!(
+        String::from_utf8(err_buf.lock().unwrap().clone()).unwrap(),
+        "hello-err"
+    );
+
+    let out_tty: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let err_tty: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut rt_forced_tty = Runtime::with_options(
+        RuntimeOptions::new()
+            .with_stdout(out_tty)
+            .with_stderr(err_tty)
+            .with_force_tty(true),
+    )
+    .expect("runtime with force_tty");
+    rt_forced_tty
+        .run_source(
+            "proc_tty.js",
+            r#"
+import process from "node:process";
+if (process.stdout.isTTY !== true || process.stderr.isTTY !== true) {
+    throw new Error("expected isTTY=true under with_force_tty(true)");
+}
+"#,
+        )
+        .expect("proc_tty forced true");
+}
+
+#[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
+#[test]
+fn tokio_blocking_guard_all_sync_methods_and_virtual_fs_no_lazy_tokio() {
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let mut rt =
+        Runtime::with_options(RuntimeOptions::new().with_tokio_handle(tokio_rt.handle().clone()))
+            .expect("rt");
+    let loaded = rt
+        .load_source(
+            "sync_check.js",
+            r#"
+export function id(x) { return x; }
+export function makeFn() { return (x) => x; }
+"#,
+        )
+        .expect("load");
+    let HostValue::Function(cb) = rt.call_export(&loaded, "makeFn", vec![]).expect("makeFn") else {
+        panic!("expected fn");
+    };
+
+    tokio_rt.block_on(async {
+        let mut rt_fresh = Runtime::new().expect("fresh rt");
+        assert!(matches!(
+            rt_fresh.run_source("x.js", "1;"),
+            Err(Error::BlockingInAsyncContext)
+        ));
+        assert!(matches!(
+            rt.call_export(&loaded, "id", vec![HostValue::Int(1)]),
+            Err(Error::BlockingInAsyncContext)
+        ));
+        assert!(matches!(
+            rt.call_function(cb, vec![HostValue::Int(1)]),
+            Err(Error::BlockingInAsyncContext)
+        ));
+        #[cfg(feature = "vael-test")]
+        assert!(matches!(rt.run_tests(), Err(Error::BlockingInAsyncContext)));
+    });
+    tokio_rt.block_on(async {
+        drop(rt);
+    });
+
+    #[cfg(feature = "virtual-fs")]
+    {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "/vfs_async.js".to_owned(),
+            br#"
+import { sleepYield } from "hearth:vfs_async";
+let errMsg = "";
+try {
+    await sleepYield();
+} catch (err) {
+    errMsg = String(err && err.message || err);
+}
+if (!errMsg.includes("virtual-fs")) {
+    throw new Error(`expected virtual-fs rejection, got: ${errMsg}`);
+}
+"#
+            .to_vec(),
+        );
+        let mut vfs_rt = Runtime::with_options(
+            RuntimeOptions::new()
+                .with_virtual_fs(files)
+                .with_host_module(HostModule::new("hearth:vfs_async").with_async_fn(
+                    "sleepYield",
+                    |_ctx, _args| async move {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        Ok(HostValue::Undefined)
+                    },
+                )),
+        )
+        .expect("vfs rt");
+        vfs_rt
+            .run_virtual_file("/vfs_async.js")
+            .expect("vfs yielding async op rejects cleanly without lazy Tokio");
+    }
 }

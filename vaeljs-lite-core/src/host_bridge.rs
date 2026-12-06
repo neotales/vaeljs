@@ -8,22 +8,20 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::CString;
 use std::fmt;
 use std::mem::MaybeUninit;
 use std::rc::Rc;
 use std::sync::Arc;
 #[cfg(all(not(feature = "tokio-reactor"), not(target_arch = "wasm32")))]
 use std::sync::atomic::AtomicBool;
-#[cfg(any(target_arch = "wasm32", not(feature = "tokio-reactor")))]
 use std::task::{Context as TaskContext, Poll, Waker};
 
 use rquickjs::function::Opt;
 use rquickjs::module::{Declarations, Exports, ModuleDef};
 use rquickjs::object::Property;
 use rquickjs::{
-    Array, ArrayBuffer, Ctx, Function, JsLifetime, Object, Persistent, Promise,
-    Result as QjsResult, String as JsString, TypedArray, Value, qjs,
+    Array, Ctx, Function, JsLifetime, Object, Persistent, Promise, Result as QjsResult,
+    String as JsString, TypedArray, Value, qjs,
 };
 use vaeljs_module_policy::host::{
     HostAsyncFn, HostBigInt, HostCallContext, HostError, HostMarshalLimits, HostModule, HostSyncFn,
@@ -100,8 +98,10 @@ impl HostCallbackRegistry {
 #[derive(Clone)]
 pub(crate) struct HostIntrinsics {
     object_class_id: qjs::JSClassID,
+    shared_array_buffer_class_id: Option<qjs::JSClassID>,
     object_proto: Persistent<Value<'static>>,
     bigint_ctor: Persistent<Function<'static>>,
+    check_bigint_bounds: Persistent<Function<'static>>,
     error_ctor: Persistent<Function<'static>>,
     type_error_ctor: Persistent<Function<'static>>,
     range_error_ctor: Persistent<Function<'static>>,
@@ -139,14 +139,38 @@ impl SharedHostCallbackRegistry {
             });
         }
         let proto_val = unsafe { Value::from_raw(ctx.clone(), proto_raw) };
+        let sab_val: Value<'_> = ctx.eval(
+            "typeof SharedArrayBuffer === 'function' ? new SharedArrayBuffer(0) : undefined",
+        )?;
+        let shared_array_buffer_class_id = if sab_val.is_object() {
+            Some(unsafe { qjs::JS_GetClassID(sab_val.as_raw()) })
+        } else {
+            None
+        };
+        let bounds_factory: Function<'_> = ctx.eval(
+            "(maxDigits) => {\
+                const limit = 10n ** BigInt(maxDigits);\
+                const i64Min = -(1n << 63n);\
+                const i64Max = (1n << 63n) - 1n;\
+                return (v) => {\
+                    if (v >= i64Min && v <= i64Max) return 0;\
+                    if (v > -limit && v < limit) return 1;\
+                    return -1;\
+                };\
+            }",
+        )?;
+        let check_bigint_bounds: Function<'_> =
+            bounds_factory.call((MAX_BIGINT_DECIMAL_DIGITS as u32,))?;
         let bigint_ctor: Function<'_> = ctx.globals().get("BigInt")?;
         let error_ctor: Function<'_> = ctx.globals().get("Error")?;
         let type_error_ctor: Function<'_> = ctx.globals().get("TypeError")?;
         let range_error_ctor: Function<'_> = ctx.globals().get("RangeError")?;
         *self.intrinsics.borrow_mut() = Some(HostIntrinsics {
             object_class_id,
+            shared_array_buffer_class_id,
             object_proto: Persistent::save(ctx, proto_val),
             bigint_ctor: Persistent::save(ctx, bigint_ctor),
+            check_bigint_bounds: Persistent::save(ctx, check_bigint_bounds),
             error_ctor: Persistent::save(ctx, error_ctor),
             type_error_ctor: Persistent::save(ctx, type_error_ctor),
             range_error_ctor: Persistent::save(ctx, range_error_ctor),
@@ -398,6 +422,20 @@ struct FromJsContext<'js> {
     intrinsics: Option<HostIntrinsics>,
     cached_object_proto: Option<Value<'js>>,
     callbacks: Rc<RefCell<HostCallbackRegistry>>,
+    captured_handles: Vec<JsFunctionHandle>,
+}
+
+impl Drop for FromJsContext<'_> {
+    fn drop(&mut self) {
+        if self.captured_handles.is_empty() {
+            return;
+        }
+        if let Ok(mut reg) = self.callbacks.try_borrow_mut() {
+            for handle in self.captured_handles.drain(..) {
+                reg.release(handle);
+            }
+        }
+    }
 }
 
 impl<'js> FromJsContext<'js> {
@@ -410,7 +448,23 @@ impl<'js> FromJsContext<'js> {
             intrinsics: shared.intrinsics(),
             cached_object_proto: None,
             callbacks: Rc::clone(&shared.callbacks),
+            captured_handles: Vec::new(),
         }
+    }
+
+    fn record_handle(&mut self, handle: JsFunctionHandle) {
+        self.captured_handles.push(handle);
+    }
+
+    fn commit(&mut self) {
+        self.captured_handles.clear();
+    }
+
+    fn is_shared_array_buffer(&self, value: &Value<'js>) -> bool {
+        self.intrinsics
+            .as_ref()
+            .and_then(|intr| intr.shared_array_buffer_class_id)
+            .is_some_and(|sab_id| unsafe { qjs::JS_GetClassID(value.as_raw()) } == sab_id)
     }
 
     fn count_value(&mut self) -> Result<(), HostMarshalError> {
@@ -510,10 +564,49 @@ fn read_js_string_lossy(ctx: &Ctx<'_>, val: qjs::JSValue) -> Result<String, Host
 fn js_bigint_to_host<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
+    fctx: &FromJsContext<'js>,
 ) -> Result<HostBigInt, HostMarshalError> {
-    // `JS_ToString` on a primitive BigInt calls `js_bigint_to_string` directly
-    // in C without consulting `BigInt.prototype.toString` or running JS.
     let raw = ctx.as_raw().as_ptr();
+    let class = if let Some(ref intr) = fctx.intrinsics {
+        let checker = intr
+            .check_bigint_bounds
+            .clone()
+            .restore(ctx)
+            .map_err(|_| HostMarshalError::error("failed to restore BigInt bounds helper"))?;
+        checker
+            .call::<_, i32>((value.clone(),))
+            .map_err(|_| HostMarshalError::type_error("failed to inspect BigInt"))?
+    } else {
+        let checker: Function<'js> = ctx
+            .eval(format!(
+                "(() => {{ const l = 10n ** {MAX_BIGINT_DECIMAL_DIGITS}n; const mn = -(1n << 63n); const mx = (1n << 63n) - 1n; return (v) => (v >= mn && v <= mx) ? 0 : (v > -l && v < l) ? 1 : -1; }})()"
+            ))
+            .map_err(|_| HostMarshalError::type_error("failed to inspect BigInt"))?;
+        checker
+            .call::<_, i32>((value.clone(),))
+            .map_err(|_| HostMarshalError::type_error("failed to inspect BigInt"))?
+    };
+
+    if class == 0 {
+        let mut i: i64 = 0;
+        let rc = unsafe { qjs::JS_ToBigInt64(raw, &mut i, value.as_raw()) };
+        if rc < 0 {
+            if ctx.has_exception() {
+                let _ = ctx.catch();
+            }
+            return Err(HostMarshalError::type_error("failed to convert BigInt"));
+        }
+        return Ok(HostBigInt::from_i64(i));
+    }
+
+    if class < 0 {
+        return Err(HostMarshalError::range_error(format!(
+            "BigInt exceeds maximum decimal digit limit ({MAX_BIGINT_DECIMAL_DIGITS})"
+        )));
+    }
+
+    // Magnitude is strictly less than 10^MAX_BIGINT_DECIMAL_DIGITS, so
+    // `JS_ToString` is bounded and cannot trigger unbounded CPU/memory work.
     let str_raw = unsafe { qjs::JS_ToString(raw, value.as_raw()) };
     if unsafe { qjs::JS_IsException(str_raw) } {
         if ctx.has_exception() {
@@ -630,7 +723,7 @@ fn js_to_host_inner<'js>(
         return Ok(HostValue::Float(n));
     }
     if value.is_big_int() {
-        return Ok(HostValue::BigInt(js_bigint_to_host(ctx, value)?));
+        return Ok(HostValue::BigInt(js_bigint_to_host(ctx, value, fctx)?));
     }
     if value.is_string() {
         let text = read_js_string_lossy(ctx, value.as_raw())?;
@@ -649,22 +742,87 @@ fn js_to_host_inner<'js>(
             .ok_or_else(|| HostMarshalError::type_error("failed to convert JS function"))?;
         let persistent = Persistent::save(ctx, func);
         let handle = fctx.callbacks.borrow_mut().insert(persistent)?;
+        fctx.record_handle(handle);
         return Ok(HostValue::Function(handle));
     }
     if value.is_object() {
-        // Check `Uint8Array` and `ArrayBuffer` before generic object check.
-        if let Ok(ta) = TypedArray::<u8>::from_value(value.clone()) {
-            let slice = unsafe { ta.as_bytes() }.ok_or_else(|| {
-                HostMarshalError::type_error("Uint8Array backing buffer is detached")
-            })?;
-            fctx.add_bytes(slice.len())?;
+        let raw_ctx = ctx.as_raw().as_ptr();
+        let raw_val = value.as_raw();
+
+        // Check `Uint8Array` and `ArrayBuffer` (plus reject `SharedArrayBuffer`)
+        // using pure C-API predicates so non-buffer objects never arm a pending
+        // `TypeError` on `rt->current_exception`.
+        if unsafe { qjs::JS_GetTypedArrayType(raw_val) }
+            == qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 as i32
+        {
+            let mut byte_offset: qjs::size_t = 0;
+            let mut byte_len: qjs::size_t = 0;
+            let buf_raw = unsafe {
+                qjs::JS_GetTypedArrayBuffer(
+                    raw_ctx,
+                    raw_val,
+                    &mut byte_offset,
+                    &mut byte_len,
+                    std::ptr::null_mut(),
+                )
+            };
+            if unsafe { qjs::JS_IsException(buf_raw) } {
+                if ctx.has_exception() {
+                    let _ = ctx.catch();
+                }
+                return Err(HostMarshalError::type_error(
+                    "Uint8Array backing buffer is detached or out of bounds",
+                ));
+            }
+            let buf_val = unsafe { Value::from_raw(ctx.clone(), buf_raw) };
+            if !unsafe { qjs::JS_IsArrayBuffer(buf_val.as_raw()) } {
+                return Err(HostMarshalError::type_error(
+                    "SharedArrayBuffer-backed Uint8Array cannot cross the host boundary",
+                ));
+            }
+            let mut buf_size: qjs::size_t = 0;
+            let buf_ptr =
+                unsafe { qjs::JS_GetArrayBuffer(raw_ctx, &mut buf_size, buf_val.as_raw()) };
+            if buf_ptr.is_null() {
+                if ctx.has_exception() {
+                    let _ = ctx.catch();
+                }
+                return Err(HostMarshalError::type_error(
+                    "Uint8Array backing buffer is detached",
+                ));
+            }
+            let offset = byte_offset as usize;
+            let len = byte_len as usize;
+            let total_size = buf_size as usize;
+            if offset.checked_add(len).is_none_or(|end| end > total_size) {
+                return Err(HostMarshalError::type_error(
+                    "Uint8Array backing buffer is out of bounds",
+                ));
+            }
+            fctx.add_bytes(len)?;
+            let slice = unsafe { std::slice::from_raw_parts(buf_ptr.add(offset), len) };
             return Ok(HostValue::Bytes(slice.to_vec()));
         }
-        if let Some(ab) = ArrayBuffer::from_value(value.clone()) {
-            let slice = unsafe { ab.as_bytes() }
-                .ok_or_else(|| HostMarshalError::type_error("ArrayBuffer is detached"))?;
-            fctx.add_bytes(slice.len())?;
+
+        if unsafe { qjs::JS_IsArrayBuffer(raw_val) } {
+            let mut buf_size: qjs::size_t = 0;
+            let buf_ptr = unsafe { qjs::JS_GetArrayBuffer(raw_ctx, &mut buf_size, raw_val) };
+            if buf_ptr.is_null() {
+                if ctx.has_exception() {
+                    let _ = ctx.catch();
+                }
+                return Err(HostMarshalError::type_error("ArrayBuffer is detached"));
+            }
+            let len = buf_size as usize;
+            fctx.add_bytes(len)?;
+            let slice = unsafe { std::slice::from_raw_parts(buf_ptr, len) };
             return Ok(HostValue::Bytes(slice.to_vec()));
+        }
+
+        if fctx.is_shared_array_buffer(value) {
+            return Err(HostMarshalError::type_error(
+                "SharedArrayBuffer cannot cross the host boundary",
+            ));
         }
         if value.is_array() {
             let arr = value
@@ -783,7 +941,9 @@ pub(crate) fn js_to_host_value<'js>(
     shared: &SharedHostCallbackRegistry,
 ) -> Result<HostValue, HostMarshalError> {
     let mut fctx = FromJsContext::new(shared);
-    js_to_host_inner(ctx, value, &mut fctx, 0)
+    let out = js_to_host_inner(ctx, value, &mut fctx, 0)?;
+    fctx.commit();
+    Ok(out)
 }
 
 struct ToJsContext {
@@ -924,10 +1084,29 @@ fn host_to_js_inner<'js>(
             }
             let arr = Array::new(ctx.clone())
                 .map_err(|_| HostMarshalError::error("QuickJS Array allocation failed"))?;
+            let raw_ctx = ctx.as_raw().as_ptr();
             for (idx, item) in items.iter().enumerate() {
+                let idx_u32 = u32::try_from(idx).map_err(|_| {
+                    HostMarshalError::range_error("host array index exceeds u32 range")
+                })?;
                 let js_item = host_to_js_inner(ctx, item, tctx, depth + 1)?;
-                arr.set(idx, js_item)
-                    .map_err(|_| HostMarshalError::error("QuickJS Array element write failed"))?;
+                let rc = unsafe {
+                    qjs::JS_DefinePropertyValueUint32(
+                        raw_ctx,
+                        arr.as_raw(),
+                        idx_u32,
+                        qjs::JS_DupValue(raw_ctx, js_item.as_raw()),
+                        qjs::JS_PROP_C_W_E as i32,
+                    )
+                };
+                if rc < 0 {
+                    if ctx.has_exception() {
+                        let _ = ctx.catch();
+                    }
+                    return Err(HostMarshalError::error(
+                        "QuickJS Array element write failed",
+                    ));
+                }
             }
             Ok(arr.into_value())
         }
@@ -951,20 +1130,28 @@ fn host_to_js_inner<'js>(
             for (k, v) in map {
                 tctx.add_bytes(k.len())?;
                 let js_v = host_to_js_inner(ctx, v, tctx, depth + 1)?;
-                let c_key = CString::new(k.as_str()).map_err(|_| {
-                    HostMarshalError::type_error("host object key must not contain NUL bytes")
-                })?;
-                // Use `JS_DefinePropertyValueStr` so `__proto__` creates an own
-                // data property rather than mutating prototype.
+                let atom = unsafe { qjs::JS_NewAtomLen(raw_ctx, k.as_ptr().cast(), k.len() as _) };
+                if atom == qjs::JS_ATOM_NULL {
+                    if ctx.has_exception() {
+                        let _ = ctx.catch();
+                    }
+                    return Err(HostMarshalError::error(
+                        "QuickJS Object property key allocation failed",
+                    ));
+                }
+                // Define own data property via atom so NUL bytes in keys
+                // round-trip without truncation and `__proto__` creates an
+                // own property without mutating the prototype chain.
                 let rc = unsafe {
-                    qjs::JS_DefinePropertyValueStr(
+                    qjs::JS_DefinePropertyValue(
                         raw_ctx,
                         obj.as_raw(),
-                        c_key.as_ptr(),
+                        atom,
                         qjs::JS_DupValue(raw_ctx, js_v.as_raw()),
                         qjs::JS_PROP_C_W_E as i32,
                     )
                 };
+                unsafe { qjs::JS_FreeAtom(raw_ctx, atom) };
                 if rc < 0 {
                     if ctx.has_exception() {
                         let _ = ctx.catch();
@@ -1118,6 +1305,7 @@ fn unpack_host_args<'js>(
         };
         out.push(elem);
     }
+    fctx.commit();
     Ok(out)
 }
 
@@ -1149,7 +1337,6 @@ fn rejected_promise_from_value<'js>(ctx: &Ctx<'js>, err_val: Value<'js>) -> QjsR
     Ok(promise.into_value())
 }
 
-#[cfg(any(target_arch = "wasm32", not(feature = "tokio-reactor")))]
 fn settled_promise_from_outcome<'js>(
     ctx: &Ctx<'js>,
     outcome: Result<HostValue, HostError>,
@@ -1269,6 +1456,19 @@ fn call_async<'js>(
 
     #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
     {
+        if !reactor.borrow().allow_host_workers()
+            && reactor.borrow().existing_tokio_handle().is_none()
+        {
+            let mut cx = TaskContext::from_waker(Waker::noop());
+            if let Poll::Ready(outcome) = fut.as_mut().poll(&mut cx) {
+                return settled_promise_from_outcome(&ctx, outcome, &shared, _limits);
+            }
+            let err_val = HostMarshalError::error(
+                "async host operations that yield are not available in virtual-fs mode",
+            )
+            .into_js_error(&ctx, &shared)?;
+            return rejected_promise_from_value(&ctx, err_val);
+        }
         let (op_id, promise) = reactor.borrow_mut().create_promise(&ctx, false, None)?;
         let handle = match reactor.borrow_mut().tokio_handle() {
             Ok(h) => h,

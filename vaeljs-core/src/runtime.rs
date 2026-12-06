@@ -21,8 +21,8 @@ use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use deno_core::JsRuntime;
 use deno_core::PollEventLoopOptions;
@@ -450,7 +450,7 @@ impl RuntimeOptions {
     /// Redirects standard output from `console`, `Deno.core.print`, `vael:test`,
     /// `vael:fmt`, `vael:stdio`, and `node:process` to `writer`.
     #[must_use]
-    pub fn with_stdout<W: io::Write + Send + 'static>(mut self, writer: W) -> Self {
+    pub fn with_stdout<W: io::Write + Send + 'static>(mut self, writer: Arc<Mutex<W>>) -> Self {
         self.stdout = Some(OutputSink::new(writer));
         self
     }
@@ -458,7 +458,7 @@ impl RuntimeOptions {
     /// Redirects standard error from `console`, `Deno.core.print`, `vael:test`,
     /// `vael:stdio`, and `node:process` to `writer`.
     #[must_use]
-    pub fn with_stderr<W: io::Write + Send + 'static>(mut self, writer: W) -> Self {
+    pub fn with_stderr<W: io::Write + Send + 'static>(mut self, writer: Arc<Mutex<W>>) -> Self {
         self.stderr = Some(OutputSink::new(writer));
         self
     }
@@ -1139,42 +1139,47 @@ impl Runtime {
                 }
             });
         }
-        #[cfg(feature = "vael-chars")]
-        crate::chars::install(js).map_err(Error::NativeBuiltins)?;
-        #[cfg(feature = "vael-strings")]
-        if let Err(error) = crate::strings::install(js).map_err(Error::NativeBuiltins) {
+        let init_result = (|| -> Result<(), Error> {
             #[cfg(feature = "vael-chars")]
-            let _ = crate::chars::remove_entries_global(js);
-            return Err(error);
-        }
-        let shim_result = (|| -> Result<(), Error> {
-            js.execute_script("<vaeljs:console>", console)
-                .map_err(|error| Error::Core(error.into()))?;
-            js.execute_script("<vaeljs:builtins>", builtins)
-                .map_err(|error| Error::Core(error.into()))?;
+            crate::chars::install(js).map_err(Error::NativeBuiltins)?;
+            #[cfg(feature = "vael-strings")]
+            if let Err(error) = crate::strings::install(js).map_err(Error::NativeBuiltins) {
+                #[cfg(feature = "vael-chars")]
+                let _ = crate::chars::remove_entries_global(js);
+                return Err(error);
+            }
+            let shim_result = (|| -> Result<(), Error> {
+                js.execute_script("<vaeljs:console>", console)
+                    .map_err(|error| Error::Core(error.into()))?;
+                js.execute_script("<vaeljs:builtins>", builtins)
+                    .map_err(|error| Error::Core(error.into()))?;
+                Ok(())
+            })();
+            #[cfg(feature = "vael-chars")]
+            let chars_cleanup =
+                crate::chars::remove_entries_global(js).map_err(Error::NativeBuiltins);
+            #[cfg(feature = "vael-strings")]
+            let strings_cleanup =
+                crate::strings::remove_entries_global(js).map_err(Error::NativeBuiltins);
+            shim_result?;
+            #[cfg(feature = "vael-chars")]
+            chars_cleanup?;
+            #[cfg(feature = "vael-strings")]
+            strings_cleanup?;
+            let host_reg_result = install_vael_host_modules(js, &host_config.host_modules);
+            remove_host_module_hook(js);
+            host_reg_result?;
+            #[cfg(feature = "node-compat")]
+            if node_compat {
+                crate::node_compat::install(js, exit_state).map_err(Error::NativeBuiltins)?;
+            }
             Ok(())
         })();
-        #[cfg(feature = "vael-chars")]
-        let chars_cleanup = crate::chars::remove_entries_global(js).map_err(Error::NativeBuiltins);
-        #[cfg(feature = "vael-strings")]
-        let strings_cleanup =
-            crate::strings::remove_entries_global(js).map_err(Error::NativeBuiltins);
-        shim_result?;
-        #[cfg(feature = "vael-chars")]
-        chars_cleanup?;
-        #[cfg(feature = "vael-strings")]
-        strings_cleanup?;
-        let host_reg_result = install_vael_host_modules(js, &host_config.host_modules);
-        remove_host_module_hook(js);
-        host_reg_result?;
-        #[cfg(feature = "node-compat")]
-        if node_compat {
-            crate::node_compat::install(js, exit_state).map_err(Error::NativeBuiltins)?;
-        }
         if oom_flag.load(Ordering::Acquire) {
             js.v8_isolate().cancel_terminate_execution();
             return Err(Error::MemoryLimitExceeded);
         }
+        init_result?;
         Ok(runtime)
     }
 
@@ -1424,6 +1429,26 @@ impl Runtime {
         handle_unit_run_result(js, &self.exit_state, &self.oom_flag, res)
     }
 
+    fn check_ready_for_session(&self) -> Result<(), Error> {
+        if self.oom_flag.load(Ordering::Acquire) {
+            return Err(Error::MemoryLimitExceeded);
+        }
+        if self.lifecycle == LifecycleState::SingleShotConsumed || self.exit_state.borrow().exited {
+            return Err(Error::RuntimeConsumed);
+        }
+        Ok(())
+    }
+
+    fn check_ready_for_tests(&self) -> Result<(), Error> {
+        if self.oom_flag.load(Ordering::Acquire) {
+            return Err(Error::MemoryLimitExceeded);
+        }
+        if self.exit_state.borrow().exited {
+            return Err(Error::RuntimeConsumed);
+        }
+        Ok(())
+    }
+
     /// Loads and evaluates a local ECMAScript or erasable TypeScript file in
     /// multi-turn session mode, keeping the runtime reusable for subsequent
     /// [`Runtime::load_file`], [`Runtime::load_source`],
@@ -1432,12 +1457,7 @@ impl Runtime {
     /// Calling inside a Tokio runtime returns [`Error::BlockingInAsyncContext`];
     /// use [`Runtime::load_file_async`] there.
     pub fn load_file(&mut self, path: impl AsRef<Path>) -> Result<LoadedModule, Error> {
-        if self.oom_flag.load(Ordering::Acquire) {
-            return Err(Error::MemoryLimitExceeded);
-        }
-        if self.lifecycle == LifecycleState::SingleShotConsumed {
-            return Err(Error::RuntimeConsumed);
-        }
+        self.check_ready_for_session()?;
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(Error::BlockingInAsyncContext);
         }
@@ -1452,12 +1472,7 @@ impl Runtime {
 
     /// Asynchronous counterpart of [`Runtime::load_file`].
     pub async fn load_file_async(&mut self, path: impl AsRef<Path>) -> Result<LoadedModule, Error> {
-        if self.oom_flag.load(Ordering::Acquire) {
-            return Err(Error::MemoryLimitExceeded);
-        }
-        if self.lifecycle == LifecycleState::SingleShotConsumed {
-            return Err(Error::RuntimeConsumed);
-        }
+        self.check_ready_for_session()?;
         let (specifier, source) = prepare_entry(path.as_ref())?;
         self.load_prepared_module(specifier, source).await
     }
@@ -1468,12 +1483,7 @@ impl Runtime {
     /// Calling inside a Tokio runtime returns [`Error::BlockingInAsyncContext`];
     /// use [`Runtime::load_source_async`] there.
     pub fn load_source(&mut self, name: &str, source: &str) -> Result<LoadedModule, Error> {
-        if self.oom_flag.load(Ordering::Acquire) {
-            return Err(Error::MemoryLimitExceeded);
-        }
-        if self.lifecycle == LifecycleState::SingleShotConsumed {
-            return Err(Error::RuntimeConsumed);
-        }
+        self.check_ready_for_session()?;
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(Error::BlockingInAsyncContext);
         }
@@ -1492,12 +1502,7 @@ impl Runtime {
         name: &str,
         source: &str,
     ) -> Result<LoadedModule, Error> {
-        if self.oom_flag.load(Ordering::Acquire) {
-            return Err(Error::MemoryLimitExceeded);
-        }
-        if self.lifecycle == LifecycleState::SingleShotConsumed {
-            return Err(Error::RuntimeConsumed);
-        }
+        self.check_ready_for_session()?;
         let (specifier, stripped) = prepare_source(name, source)?;
         self.load_prepared_module(specifier, stripped).await
     }
@@ -1553,12 +1558,7 @@ impl Runtime {
         handle: JsFunctionHandle,
         args: Vec<HostValue>,
     ) -> Result<HostValue, Error> {
-        if self.oom_flag.load(Ordering::Acquire) {
-            return Err(Error::MemoryLimitExceeded);
-        }
-        if self.lifecycle == LifecycleState::SingleShotConsumed {
-            return Err(Error::RuntimeConsumed);
-        }
+        self.check_ready_for_session()?;
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(Error::BlockingInAsyncContext);
         }
@@ -1577,12 +1577,8 @@ impl Runtime {
         handle: JsFunctionHandle,
         args: Vec<HostValue>,
     ) -> Result<HostValue, Error> {
-        if self.oom_flag.load(Ordering::Acquire) {
-            return Err(Error::MemoryLimitExceeded);
-        }
-        if self.lifecycle == LifecycleState::SingleShotConsumed {
-            return Err(Error::RuntimeConsumed);
-        }
+        self.check_ready_for_session()?;
+        self.lifecycle = LifecycleState::SessionActive;
         let func_global = self
             .callbacks
             .callbacks
@@ -1603,12 +1599,7 @@ impl Runtime {
         export_name: &str,
         args: Vec<HostValue>,
     ) -> Result<HostValue, Error> {
-        if self.oom_flag.load(Ordering::Acquire) {
-            return Err(Error::MemoryLimitExceeded);
-        }
-        if self.lifecycle == LifecycleState::SingleShotConsumed {
-            return Err(Error::RuntimeConsumed);
-        }
+        self.check_ready_for_session()?;
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(Error::BlockingInAsyncContext);
         }
@@ -1628,12 +1619,8 @@ impl Runtime {
         export_name: &str,
         args: Vec<HostValue>,
     ) -> Result<HostValue, Error> {
-        if self.oom_flag.load(Ordering::Acquire) {
-            return Err(Error::MemoryLimitExceeded);
-        }
-        if self.lifecycle == LifecycleState::SingleShotConsumed {
-            return Err(Error::RuntimeConsumed);
-        }
+        self.check_ready_for_session()?;
+        self.lifecycle = LifecycleState::SessionActive;
         if module.runtime_id != self.runtime_id {
             return Err(Error::ExportNotFound {
                 module: module.specifier.clone(),
@@ -1641,34 +1628,45 @@ impl Runtime {
             });
         }
         let js = self.js.as_mut().expect("the isolate is present until Drop");
-        let ns_global = js
+        let ns_res = js
             .get_module_namespace(module.module_id)
-            .map_err(Error::Core)?;
-        let func_global = {
+            .map_err(Error::Core);
+        let Some(ns_global) = handle_value_result(js, &self.exit_state, &self.oom_flag, ns_res)?
+        else {
+            return Ok(HostValue::Undefined);
+        };
+        let func_res = {
             deno_core::scope!(scope, js);
             let ns = v8::Local::new(scope, ns_global);
-            let key = v8::String::new(scope, export_name).ok_or_else(|| {
-                Error::HostMarshal("V8 export name allocation failed".to_string())
-            })?;
-            if ns.has_own_property(scope, key.into()) != Some(true) {
-                return Err(Error::ExportNotFound {
-                    module: module.specifier.clone(),
-                    export: export_name.to_string(),
-                });
+            match v8::String::new(scope, export_name) {
+                None => Err(Error::HostMarshal(
+                    "V8 export name allocation failed".to_string(),
+                )),
+                Some(key) if ns.has_own_property(scope, key.into()) != Some(true) => {
+                    Err(Error::ExportNotFound {
+                        module: module.specifier.clone(),
+                        export: export_name.to_string(),
+                    })
+                }
+                Some(key) => match ns.get(scope, key.into()) {
+                    None => Err(Error::ExportNotFound {
+                        module: module.specifier.clone(),
+                        export: export_name.to_string(),
+                    }),
+                    Some(val) => match v8::Local::<v8::Function>::try_from(val) {
+                        Ok(func) => Ok(v8::Global::new(scope, func)),
+                        Err(_) => Err(Error::HostMarshal(format!(
+                            "export `{export_name}` on `{}` is not a function",
+                            module.specifier
+                        ))),
+                    },
+                },
             }
-            let val = ns
-                .get(scope, key.into())
-                .ok_or_else(|| Error::ExportNotFound {
-                    module: module.specifier.clone(),
-                    export: export_name.to_string(),
-                })?;
-            let Ok(func) = v8::Local::<v8::Function>::try_from(val) else {
-                return Err(Error::HostMarshal(format!(
-                    "export `{export_name}` on `{}` is not a function",
-                    module.specifier
-                )));
-            };
-            v8::Global::new(scope, func)
+        };
+        let Some(func_global) =
+            handle_value_result(js, &self.exit_state, &self.oom_flag, func_res)?
+        else {
+            return Ok(HostValue::Undefined);
         };
         self.call_global_function_async(&func_global, args).await
     }
@@ -1679,15 +1677,27 @@ impl Runtime {
         args: Vec<HostValue>,
     ) -> Result<HostValue, Error> {
         let js = self.js.as_mut().expect("the isolate is present until Drop");
-        let v8_args = {
+        let v8_args_res = {
             deno_core::scope!(scope, js);
             let mut out = Vec::with_capacity(args.len());
+            let mut marshal_err = None;
             for arg in &args {
-                let local = host_value_to_v8(scope, arg, &self.callbacks, self.marshal_limits)
-                    .map_err(|err| err.into_crate_error())?;
-                out.push(v8::Global::new(scope, local));
+                match host_value_to_v8(scope, arg, &self.callbacks, self.marshal_limits) {
+                    Ok(local) => out.push(v8::Global::new(scope, local)),
+                    Err(err) => {
+                        marshal_err = Some(err.into_crate_error());
+                        break;
+                    }
+                }
             }
-            out
+            match marshal_err {
+                Some(err) => Err(err),
+                None => Ok(out),
+            }
+        };
+        let Some(v8_args) = handle_value_result(js, &self.exit_state, &self.oom_flag, v8_args_res)?
+        else {
+            return Ok(HostValue::Undefined);
         };
         let redactions = self.redactions.clone();
         let call_fut = js.call_with_args(func_global, &v8_args);
@@ -1697,13 +1707,18 @@ impl Runtime {
             .map_err(Error::Core)
             .map_err(|error| redact_error(error, redactions.as_ref()));
 
-        let settled = match handle_value_result(js, &self.oom_flag, res) {
-            Ok(val) => val,
-            Err(err) => return Err(err),
+        let Some(settled) = handle_value_result(js, &self.exit_state, &self.oom_flag, res)? else {
+            return Ok(HostValue::Undefined);
         };
-        deno_core::scope!(scope, js);
-        let local = v8::Local::new(scope, settled);
-        v8_to_host_value(scope, local, &self.callbacks).map_err(|err| err.into_crate_error())
+        let host_res = {
+            deno_core::scope!(scope, js);
+            let local = v8::Local::new(scope, settled);
+            v8_to_host_value(scope, local, &self.callbacks).map_err(|err| err.into_crate_error())
+        };
+        match handle_value_result(js, &self.exit_state, &self.oom_flag, host_res)? {
+            Some(val) => Ok(val),
+            None => Ok(HostValue::Undefined),
+        }
     }
 
     /// Releases a captured [`JsFunctionHandle`] back to V8's garbage collector.
@@ -1753,19 +1768,26 @@ impl Runtime {
     /// # }
     /// ```
     pub fn run_tests(&mut self) -> Result<TestReport, Error> {
-        if self.oom_flag.load(Ordering::Acquire) {
-            return Err(Error::MemoryLimitExceeded);
-        }
+        self.check_ready_for_tests()?;
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(Error::BlockingInAsyncContext);
         }
         let Self {
-            js, ops, oom_flag, ..
+            js,
+            exit_state,
+            ops,
+            oom_flag,
+            ..
         } = self;
         let js = js.as_mut().expect("the isolate is present until Drop");
         let ops = ops.as_ref().expect("the ops runtime is present until Drop");
         let res = ops.block_on(run_tests(js));
-        handle_value_result(js, oom_flag, res)
+        let Some(report) = handle_value_result(js, exit_state, oom_flag, res)? else {
+            return Err(Error::TestRunner(
+                "process exited before test runner completed".to_string(),
+            ));
+        };
+        Ok(report)
     }
 
     /// Runs the registered tests on the caller's executor.
@@ -1776,12 +1798,15 @@ impl Runtime {
     /// never settles is bounded by its per-test timeout (30 seconds by default),
     /// but a callback that blocks the isolate synchronously is not interruptible.
     pub async fn run_tests_async(&mut self) -> Result<TestReport, Error> {
-        if self.oom_flag.load(Ordering::Acquire) {
-            return Err(Error::MemoryLimitExceeded);
-        }
+        self.check_ready_for_tests()?;
         let js = self.js.as_mut().expect("the isolate is present until Drop");
         let res = run_tests(js).await;
-        handle_value_result(js, &self.oom_flag, res)
+        let Some(report) = handle_value_result(js, &self.exit_state, &self.oom_flag, res)? else {
+            return Err(Error::TestRunner(
+                "process exited before test runner completed".to_string(),
+            ));
+        };
+        Ok(report)
     }
 }
 
@@ -1833,14 +1858,19 @@ fn handle_unit_run_result(
 
 fn handle_value_result<T>(
     js: &mut JsRuntime,
+    exit_state: &Rc<RefCell<ProcessExitState>>,
     oom_flag: &AtomicBool,
     result: Result<T, Error>,
-) -> Result<T, Error> {
+) -> Result<Option<T>, Error> {
     if oom_flag.load(Ordering::Acquire) {
         js.v8_isolate().cancel_terminate_execution();
         return Err(Error::MemoryLimitExceeded);
     }
-    result
+    if exit_state.borrow().exited {
+        js.v8_isolate().cancel_terminate_execution();
+        return Ok(None);
+    }
+    result.map(Some)
 }
 
 impl Drop for Runtime {

@@ -35,9 +35,10 @@ timers = []
 # The shared `ansi` (`vael:ansi`) terminal ANSI escape codes, styling, and color
 # detection module. Enables `vaeljs-builtins/ansi`.
 vael-ansi = ["dep:vaeljs-builtins", "vaeljs-builtins/ansi"]
-# The shared `archive` (`vael:archive`) hardened synchronous archive module
-# (`tar`, `tar.gz`, `tar.zst`, `zip`) backed by `vaeljs-std/archive` (zero
-# Tokio/hyper/`tar` crate). `--no-default-features` keeps it out.
+# The shared `archive` (`vael:archive`) hardened sync and `HostReactor`-backed
+# async archive module (`tar`, `tar.gz`, `tar.zst`, `zip`) backed by
+# `vaeljs-std/archive` (zero Tokio/hyper/`tar` crate). `--no-default-features`
+# keeps it out.
 vael-archive = ["dep:vaeljs-std", "vaeljs-std/archive"]
 # The shared `assert` module and its Promise observation host hooks. This
 # enables the optional `vaeljs-builtins` dependency and its `assert` module.
@@ -53,21 +54,22 @@ vael-concurrency = ["dep:vaeljs-builtins", "vaeljs-builtins/concurrency", "vael-
 # The shared `console` (`vael:console`) formatted global console (`log`, `debug`,
 # `info`, `warn`, `error`) and ESM wrapper. Enables `vaeljs-builtins/console`.
 vael-console = ["dep:vaeljs-builtins", "vaeljs-builtins/console"]
-# The shared `crypto` (`vael:crypto`) synchronous cryptographic exports, native
-# registry object, native module declaration, and introspection list entry. This
-# enables `vaeljs-std/crypto`; `--no-default-features` keeps it and all
-# RustCrypto crates out.
+# The shared `crypto` (`vael:crypto`) sync and `HostReactor`-backed async
+# cryptographic exports, native registry object, native module declaration, and
+# introspection list entry. This enables `vaeljs-std/crypto`;
+# `--no-default-features` keeps it and all RustCrypto crates out.
 vael-crypto = ["dep:vaeljs-std", "vaeljs-std/crypto"]
 # The shared `error` (`vael:error`) tagged error hierarchy, `Panic`, and
 # formatting utilities. Enables `vaeljs-builtins/error`.
 vael-error = ["dep:vaeljs-builtins", "vaeljs-builtins/error"]
-# The shared `exec` (`vael:exec`) synchronous process execution, PATH lookup,
-# and advisory file locking module backed by `vaeljs-std/exec` (zero Tokio/hyper).
-# `--no-default-features` keeps it out.
+# The shared `exec` (`vael:exec`) sync and `HostReactor`-backed async process
+# execution, child streaming, PATH lookup, and advisory file locking module
+# backed by `vaeljs-std/exec` (zero Tokio/hyper). `--no-default-features` keeps
+# it out.
 vael-exec = ["dep:vaeljs-std", "vaeljs-std/exec"]
-# The shared `fetch` (`vael:fetch`) synchronous HTTP fetch and streaming download
-# module backed by `vaeljs-std/fetch` (zero Tokio/hyper). `--no-default-features`
-# keeps it and `ureq`/`rustls` out.
+# The shared `fetch` (`vael:fetch`) sync and `HostReactor`-backed async HTTP
+# fetch and streaming download module backed by `vaeljs-std/fetch` (zero
+# Tokio/hyper). `--no-default-features` keeps it and `ureq`/`rustls` out.
 vael-fetch = ["dep:vaeljs-std", "vaeljs-std/fetch", "dep:serde_json"]
 # The shared `fmt` (`vael:fmt`, `vael:fmt/bytes`, `vael:fmt/duration`,
 # `vael:fmt/inspect`, `vael:fmt/printf`, `vael:fmt/strip-ansi-code`) formatting,
@@ -97,9 +99,10 @@ vael-results = ["dep:vaeljs-builtins", "vaeljs-builtins/results", "vael-error"]
 # ESM wrapper. Requires `vael-chars` because `CharSlice` captures `chars.toUpper`
 # and `chars.toLower`.
 vael-slices = ["dep:vaeljs-builtins", "vaeljs-builtins/slices", "vael-chars"]
-# The shared `ssh` (`vael:ssh`) synchronous SSH client, native registry object,
-# native module declaration, and introspection list entry. This enables
-# `vaeljs-std/ssh` (and `neotales-ssh`); `--no-default-features` keeps all of them out.
+# The shared `ssh` (`vael:ssh`) sync and `HostReactor`-backed async SSH/SFTP
+# client, native registry object, native module declaration, and introspection
+# list entry. This enables `vaeljs-std/ssh` (and `neotales-ssh`);
+# `--no-default-features` keeps all of them out.
 vael-ssh = ["dep:vaeljs-std", "vaeljs-std/ssh"]
 # The shared `strings` Rust logic, native registry object, native module
 # declaration, and introspection list entry. This enables the optional
@@ -116,12 +119,13 @@ vael-test = ["dep:vaeljs-builtins", "vaeljs-builtins/test"]
 # entries. This enables `vaeljs-builtins/uuid` (and its fallible `getrandom` +
 # `uuid::Builder` dependencies); `--no-default-features` keeps all of them out.
 vael-uuid = ["dep:vaeljs-builtins", "vaeljs-builtins/uuid"]
-# Node.js compatibility modules (27 synchronous/pure-JS `node:*` specifiers;
-# excludes V8-only async/network modules `node:async_hooks`, `node:dns`,
-# `node:dns/promises`, `node:fs/promises`, `node:http`, `node:https`, `node:net`,
-# `node:readline`, `node:readline/promises`, `node:timers`,
-# `node:timers/promises`, `node:tls`, async `node:zlib`, and async `node:crypto`).
-# Enables `vaeljs-node-core` (`--no-default-features` keeps it out).
+# Node.js compatibility modules (30 sync and `HostReactor`-backed async `node:*`
+# specifiers, including `node:fs/promises`, `node:timers`,
+# `node:timers/promises`, async `node:zlib`, async `node:crypto`, and
+# `node:child_process.execFile`; excludes V8-only network/readline/async_hooks
+# modules `node:async_hooks`, `node:dns`, `node:dns/promises`, `node:http`,
+# `node:https`, `node:net`, `node:readline`, `node:readline/promises`, and
+# `node:tls`). Enables `vaeljs-node-core` (`--no-default-features` keeps it out).
 node-compat = ["dep:vaeljs-node-core"]
 # `vael.jsonc` `ImportResolver` integration for local `imports` and workspace
 # packages. Opt-in so `--no-default-features` stays free of manifest/glob deps.
@@ -146,8 +150,9 @@ test-support = ["vaeljs-remote?/test-support"]
 # Off-by-default opt-in Tokio async host reactor (`RuntimeOptions::with_tokio_handle`)
 # for embedders and `vael:db`. Strictly disabled in default builds.
 tokio-reactor = ["dep:tokio"]
-# Off-by-default `vael:db` and `vael:db/migrate` SQLite database surface.
-vael-db = ["tokio-reactor", "dep:vaeljs-dbapi", "dep:vaeljs-builtins", "vaeljs-builtins/db", "dep:serde_json"]
+# Off-by-default `vael:db` and `vael:db/migrate` database surface (SQLite +
+# opt-in network drivers).
+vael-db = ["tokio-reactor", "dep:vaeljs-dbapi", "dep:vaeljs-builtins", "vaeljs-builtins/db", "dep:serde_json", "dep:zeroize"]
 # Off-by-default PostgreSQL driver for `vael:db`.
 vael-db-postgres = ["vael-db", "vaeljs-dbapi/postgres"]
 # Off-by-default MySQL driver for `vael:db`.
@@ -175,6 +180,7 @@ rquickjs = { version = "=0.15.0", default-features = false, features = ["loader"
 serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
 url.workspace = true
+zeroize = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"], optional = true }

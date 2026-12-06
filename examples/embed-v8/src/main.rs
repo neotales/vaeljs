@@ -12,7 +12,6 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitCode;
@@ -27,26 +26,9 @@ use vaeljs_core::{
 
 const DEFAULT_MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
 
-/// Thread-safe in-memory buffer for capturing runtime `stdout` / `stderr`.
-#[derive(Clone, Default)]
-struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
-
-impl SharedBuffer {
-    fn text(&self) -> String {
-        let bytes = self.0.lock().expect("buffer lock").clone();
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
-}
-
-impl io::Write for SharedBuffer {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.lock().expect("buffer lock").extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+fn buffer_text(buf: &Arc<Mutex<Vec<u8>>>) -> String {
+    let bytes = buf.lock().expect("buffer lock").clone();
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Task definition captured from JS via `vael:tasks` (`defineTask`).
@@ -354,15 +336,15 @@ pub fn run_example_from_path(tasks_path: &Path) -> Result<RunSummary, Error> {
     let tasks = Arc::new(Mutex::new(Vec::new()));
     let installed_tools = Arc::new(Mutex::new(Vec::new()));
     let scheduled_jobs = Arc::new(Mutex::new(Vec::new()));
-    let stdout = SharedBuffer::default();
-    let stderr = SharedBuffer::default();
+    let stdout = Arc::new(Mutex::new(Vec::new()));
+    let stderr = Arc::new(Mutex::new(Vec::new()));
 
     let options = RuntimeOptions::new()
         .with_host_module(build_tasks_module(Arc::clone(&tasks)))
         .with_host_module(build_tools_module(Arc::clone(&installed_tools)))
         .with_host_module(build_cron_override_module(Arc::clone(&scheduled_jobs)))
-        .with_stdout(stdout.clone())
-        .with_stderr(stderr.clone())
+        .with_stdout(Arc::clone(&stdout))
+        .with_stderr(Arc::clone(&stderr))
         .with_memory_limit(DEFAULT_MEMORY_LIMIT_BYTES);
 
     let mut runtime = Runtime::with_options(options)?;
@@ -419,8 +401,8 @@ pub fn run_example_from_path(tasks_path: &Path) -> Result<RunSummary, Error> {
         scheduled_jobs: scheduled_jobs.lock().expect("scheduled lock").clone(),
         task_results,
         released_handles,
-        stdout: stdout.text(),
-        stderr: stderr.text(),
+        stdout: buffer_text(&stdout),
+        stderr: buffer_text(&stderr),
     })
 }
 

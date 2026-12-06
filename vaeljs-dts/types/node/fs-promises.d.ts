@@ -1,8 +1,8 @@
 /**
  * Node-compatible promise-based filesystem operations.
  *
- * Available in `vjs` only (not available in `vjs-lite`). Enabled by default
- * unless `--no-node-compat` is passed.
+ * Available in both `vjs` and native `vjs-lite` runtimes (not available on
+ * `wasm32`). Enabled by default unless `--no-node-compat` is passed.
  *
  * @example
  * ```ts

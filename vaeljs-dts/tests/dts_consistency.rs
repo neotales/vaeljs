@@ -914,12 +914,92 @@ fn wave2_modules_exist_in_both_profiles_and_match_runtime_export_counts() {
     }
 }
 
+fn clean_jsdoc_line(raw: &str) -> &str {
+    let mut s = raw.trim();
+    if let Some(after) = s.strip_prefix("/**") {
+        s = after.trim_start();
+    } else if let Some(after) = s.strip_prefix("/*") {
+        s = after.trim_start();
+    }
+    if let Some(before) = s.strip_suffix("*/") {
+        s = before.trim_end();
+    }
+    if let Some(after_star) = s.strip_prefix('*') {
+        s = after_star.strip_prefix(' ').unwrap_or(after_star);
+    }
+    s.trim()
+}
+
+fn jsdoc_has_valid_example(jsdoc: &str) -> bool {
+    let mut in_example = false;
+    let mut in_fence = false;
+    let mut has_code = false;
+    let mut in_ts_block_comment = false;
+
+    for raw_line in jsdoc.lines() {
+        let line = clean_jsdoc_line(raw_line);
+
+        if in_fence {
+            if line == "```" || line.starts_with("```") {
+                in_fence = false;
+                if has_code {
+                    return true;
+                }
+                continue;
+            }
+            let mut code_part = line;
+            if in_ts_block_comment {
+                if let Some(end) = code_part.find("*/") {
+                    in_ts_block_comment = false;
+                    code_part = code_part[end + 2..].trim();
+                } else {
+                    continue;
+                }
+            }
+            while let Some(start) = code_part.strip_prefix("/*") {
+                if let Some(end) = start.find("*/") {
+                    code_part = start[end + 2..].trim();
+                } else {
+                    in_ts_block_comment = true;
+                    code_part = "";
+                    break;
+                }
+            }
+            if !code_part.is_empty() && !code_part.starts_with("//") {
+                has_code = true;
+            }
+            continue;
+        }
+
+        if line.starts_with("@example") {
+            in_example = true;
+            continue;
+        }
+        if line.starts_with('@') {
+            in_example = false;
+            continue;
+        }
+        if in_example
+            && (line == "```ts"
+                || line.starts_with("```ts ")
+                || line == "```typescript"
+                || line.starts_with("```typescript "))
+        {
+            in_fence = true;
+            has_code = false;
+            in_ts_block_comment = false;
+        }
+    }
+
+    false
+}
+
 fn find_missing_jsdoc_examples(label: &str, source: &str) -> Vec<String> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ContainerKind {
         Module,
         CallableContainer,
-        TypeObject,
+        TypeObject(usize),
     }
 
     let mut violations = Vec::new();
@@ -933,60 +1013,69 @@ fn find_missing_jsdoc_examples(label: &str, source: &str) -> Vec<String> {
     let mut pending_decl_line: Option<usize> = None;
     let mut pending_decl_header = String::new();
     let mut pending_decl_jsdoc: Option<String> = None;
+    let mut pending_decl_kind: Option<ContainerKind> = None;
     let mut paren_depth: i32 = 0;
     let mut angle_depth: i32 = 0;
     let mut brace_depth_inside_decl: i32 = 0;
 
     for (idx, raw_line) in lines.iter().enumerate() {
         let line_no = idx + 1;
-        let trimmed = raw_line.trim();
+        let mut line_str = raw_line.trim();
 
         // Update block/JSDoc comment state line-by-line (`.d.ts` JSDoc blocks are line-structured).
         if in_block_comment {
             if in_jsdoc {
-                current_jsdoc.push_str(trimmed);
+                current_jsdoc.push_str(line_str);
                 current_jsdoc.push('\n');
             }
-            if let Some(end_pos) = trimmed.find("*/") {
+            if let Some(end_pos) = line_str.find("*/") {
                 in_block_comment = false;
                 if in_jsdoc {
                     in_jsdoc = false;
                     last_completed_jsdoc = Some(std::mem::take(&mut current_jsdoc));
                 }
-                let rest = trimmed[end_pos + 2..].trim();
+                let rest = line_str[end_pos + 2..].trim();
                 if rest.is_empty() {
                     continue;
                 }
+                line_str = rest;
             } else {
                 continue;
             }
         }
 
-        if trimmed.is_empty() || trimmed.starts_with("//") {
-            continue;
-        }
-
-        if let Some(after_start) = trimmed.strip_prefix("/*") {
-            let is_jsdoc = trimmed.starts_with("/**");
+        while let Some(after_start) = line_str.strip_prefix("/*") {
+            let is_jsdoc = line_str.starts_with("/**") && !line_str.starts_with("/**/");
             if let Some(end_pos) = after_start.find("*/") {
                 if is_jsdoc {
-                    last_completed_jsdoc = Some(trimmed[..end_pos + 4].to_string());
+                    last_completed_jsdoc = Some(line_str[..end_pos + 4].to_string());
                 }
-                continue;
+                let rest = after_start[end_pos + 2..].trim();
+                if rest.is_empty() {
+                    line_str = "";
+                    break;
+                }
+                line_str = rest;
+            } else {
+                in_block_comment = true;
+                in_jsdoc = is_jsdoc;
+                if is_jsdoc {
+                    current_jsdoc.clear();
+                    current_jsdoc.push_str(line_str);
+                    current_jsdoc.push('\n');
+                }
+                line_str = "";
+                break;
             }
-            in_block_comment = true;
-            in_jsdoc = is_jsdoc;
-            if is_jsdoc {
-                current_jsdoc.clear();
-                current_jsdoc.push_str(trimmed);
-                current_jsdoc.push('\n');
-            }
+        }
+
+        if line_str.is_empty() || line_str.starts_with("//") {
             continue;
         }
 
         // If we are inside a multiline declaration signature (e.g. parameters/return object type)
         if let Some(start_line) = pending_decl_line {
-            for ch in trimmed.chars() {
+            for ch in line_str.chars() {
                 match ch {
                     '(' => paren_depth += 1,
                     ')' => paren_depth -= 1,
@@ -997,11 +1086,14 @@ fn find_missing_jsdoc_examples(label: &str, source: &str) -> Vec<String> {
                     _ => {}
                 }
             }
-            if paren_depth <= 0 && brace_depth_inside_decl == 0 && trimmed.ends_with(';') {
-                if let Some(target_name) = classify_callable_decl(&pending_decl_header) {
+            if paren_depth <= 0 && brace_depth_inside_decl == 0 && line_str.ends_with(';') {
+                if let Some(target_name) = classify_callable_decl(
+                    &pending_decl_header,
+                    matches!(pending_decl_kind, Some(ContainerKind::CallableContainer)),
+                ) {
                     let has_example = pending_decl_jsdoc
                         .as_deref()
-                        .is_some_and(|j| j.contains("@example") && j.contains("```ts"));
+                        .is_some_and(jsdoc_has_valid_example);
                     let inherited = stack
                         .last()
                         .and_then(|(_, last)| last.as_ref())
@@ -1019,6 +1111,7 @@ fn find_missing_jsdoc_examples(label: &str, source: &str) -> Vec<String> {
                 pending_decl_line = None;
                 pending_decl_header.clear();
                 pending_decl_jsdoc = None;
+                pending_decl_kind = None;
                 paren_depth = 0;
                 angle_depth = 0;
                 brace_depth_inside_decl = 0;
@@ -1026,43 +1119,50 @@ fn find_missing_jsdoc_examples(label: &str, source: &str) -> Vec<String> {
             continue;
         }
 
-        // Closing container brace
-        if trimmed == "}" || trimmed == "};" {
-            stack.pop();
-            last_completed_jsdoc = None;
-            continue;
-        }
-
-        // Opening a container (`declare module`, `interface`, `class`, `namespace`, or `const _default: {`)
-        if trimmed.ends_with('{') && !trimmed.contains(';') {
-            let kind = if trimmed.starts_with("declare module ")
-                || trimmed.starts_with("export namespace ")
-                || trimmed.starts_with("namespace ")
-            {
-                ContainerKind::Module
-            } else if is_callable_container_header(trimmed) {
-                ContainerKind::CallableContainer
-            } else {
-                ContainerKind::TypeObject
-            };
-            stack.push((kind, None));
-            last_completed_jsdoc = None;
-            continue;
-        }
-
-        // Only check top-level/module exported functions and interface/class methods.
-        let cur_kind = stack.last().map(|(k, _)| *k);
-        let check_decl = matches!(
-            cur_kind,
-            Some(ContainerKind::Module) | Some(ContainerKind::CallableContainer) | None
-        );
-        if !check_decl {
-            // Check if a declaration starts a multi-line property object type containing `{ ... }`
-            if trimmed.contains('{') {
-                stack.push((ContainerKind::TypeObject, None));
+        // Inside a non-callable TypeObject, track balanced braces until the TypeObject closes.
+        if let Some((ContainerKind::TypeObject(depth), _)) = stack.last_mut() {
+            for ch in line_str.chars() {
+                match ch {
+                    '{' => *depth += 1,
+                    '}' => *depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            if *depth == 0 {
+                stack.pop();
             }
             last_completed_jsdoc = None;
             continue;
+        }
+
+        // Closing container brace
+        if line_str.starts_with('}') {
+            stack.pop();
+            if line_str.ends_with('{') && !line_str.contains(';') {
+                stack.push((ContainerKind::TypeObject(1), None));
+            }
+            last_completed_jsdoc = None;
+            continue;
+        }
+
+        let cur_kind = stack.last().map(|(k, _)| *k);
+        let in_callable_container = matches!(cur_kind, Some(ContainerKind::CallableContainer));
+
+        // Opening a container (`declare module`, `interface`, `class`, `namespace`, or `export const X: {`)
+        if line_str.ends_with('{') && !line_str.contains(';') {
+            if is_module_container_header(line_str) {
+                stack.push((ContainerKind::Module, None));
+                last_completed_jsdoc = None;
+                continue;
+            } else if is_callable_container_header(line_str) {
+                stack.push((ContainerKind::CallableContainer, None));
+                last_completed_jsdoc = None;
+                continue;
+            } else if classify_callable_decl(line_str, in_callable_container).is_none() {
+                stack.push((ContainerKind::TypeObject(1), None));
+                last_completed_jsdoc = None;
+                continue;
+            }
         }
 
         // Track multiline member/function declarations
@@ -1070,7 +1170,7 @@ fn find_missing_jsdoc_examples(label: &str, source: &str) -> Vec<String> {
         let mut line_paren = 0i32;
         let mut line_angle = 0i32;
         let mut line_brace = 0i32;
-        for ch in trimmed.chars() {
+        for ch in line_str.chars() {
             match ch {
                 '(' => line_paren += 1,
                 ')' => line_paren -= 1,
@@ -1082,11 +1182,9 @@ fn find_missing_jsdoc_examples(label: &str, source: &str) -> Vec<String> {
             }
         }
 
-        if trimmed.ends_with(';') && line_paren <= 0 && line_brace == 0 {
-            if let Some(target_name) = classify_callable_decl(trimmed) {
-                let has_example = jsdoc
-                    .as_deref()
-                    .is_some_and(|j| j.contains("@example") && j.contains("```ts"));
+        if line_str.ends_with(';') && line_paren <= 0 && line_brace == 0 {
+            if let Some(target_name) = classify_callable_decl(line_str, in_callable_container) {
+                let has_example = jsdoc.as_deref().is_some_and(jsdoc_has_valid_example);
                 let inherited = stack
                     .last()
                     .and_then(|(_, last)| last.as_ref())
@@ -1103,43 +1201,102 @@ fn find_missing_jsdoc_examples(label: &str, source: &str) -> Vec<String> {
             }
         } else {
             pending_decl_line = Some(line_no);
-            pending_decl_header = trimmed.to_string();
+            pending_decl_header = line_str.to_string();
             pending_decl_jsdoc = jsdoc;
+            pending_decl_kind = cur_kind;
             paren_depth = line_paren;
             angle_depth = line_angle;
             brace_depth_inside_decl = line_brace;
         }
     }
 
+    if !stack.is_empty() {
+        violations.push(format!(
+            "{label}: unclosed container stack at EOF (depth {})",
+            stack.len()
+        ));
+    }
+    if let Some(start_line) = pending_decl_line {
+        violations.push(format!(
+            "{label}:{start_line}: unterminated declaration at EOF: {pending_decl_header}"
+        ));
+    }
+
     violations
 }
 
-fn is_callable_container_header(trimmed: &str) -> bool {
-    let s = trimmed
-        .strip_prefix("export ")
-        .unwrap_or(trimmed)
-        .strip_prefix("declare ")
-        .unwrap_or(trimmed);
-    let s = s.strip_prefix("export ").unwrap_or(s);
-    let s = s.strip_prefix("abstract ").unwrap_or(s);
-    s.starts_with("interface ") || s.starts_with("class ")
+fn strip_decl_prefixes(mut s: &str) -> &str {
+    loop {
+        if let Some(after) = s.strip_prefix("export ") {
+            s = after.trim_start();
+        } else if let Some(after) = s.strip_prefix("default ") {
+            s = after.trim_start();
+        } else if let Some(after) = s.strip_prefix("declare ") {
+            s = after.trim_start();
+        } else if let Some(after) = s.strip_prefix("abstract ") {
+            s = after.trim_start();
+        } else {
+            return s;
+        }
+    }
 }
 
-fn classify_callable_decl(header: &str) -> Option<String> {
-    let s = header.trim();
-    if s.starts_with("export function ") || s.starts_with("export declare function ") {
-        let rest = s
-            .strip_prefix("export function ")
-            .or_else(|| s.strip_prefix("export declare function "))
-            .unwrap();
-        let name: String = rest
+fn is_module_container_header(trimmed: &str) -> bool {
+    let s = strip_decl_prefixes(trimmed);
+    s.starts_with("module ") || s.starts_with("namespace ") || s == "global {"
+}
+
+fn is_callable_container_header(trimmed: &str) -> bool {
+    let s = strip_decl_prefixes(trimmed);
+    if s.starts_with("interface ") || s.starts_with("class ") {
+        return true;
+    }
+    if let Some(after_const) = s.strip_prefix("const ") {
+        let name: String = after_const
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
             .collect();
-        return (!name.is_empty()).then_some(name);
+        if name.is_empty() || name == "_default" {
+            return false;
+        }
+        let after_name = after_const[name.len()..].trim_start();
+        if let Some(after_colon) = after_name.strip_prefix(':') {
+            return after_colon.trim_start().starts_with('{');
+        }
+    }
+    false
+}
+
+fn classify_callable_decl(header: &str, in_callable_container: bool) -> Option<String> {
+    let s = header.trim();
+    if !in_callable_container {
+        let mut rest = s;
+        loop {
+            if let Some(after) = rest.strip_prefix("export ") {
+                rest = after.trim_start();
+            } else if let Some(after) = rest.strip_prefix("default ") {
+                rest = after.trim_start();
+            } else if let Some(after) = rest.strip_prefix("declare ") {
+                rest = after.trim_start();
+            } else {
+                break;
+            }
+        }
+        if rest.starts_with("function(") || rest.starts_with("function<") {
+            return Some("default".to_string());
+        }
+        if let Some(after_fn) = rest.strip_prefix("function ") {
+            let name: String = after_fn
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+                .collect();
+            return (!name.is_empty()).then_some(name);
+        }
+        return None;
     }
 
-    // Inside interface / class: skip constructors, properties, index signatures, call/construct sigs, type/const exports.
+    // Inside interface / class / exported namespace object: skip properties, nested type/const exports, and non-public members.
     for prefix in [
         "export ",
         "declare ",
@@ -1148,12 +1305,8 @@ fn classify_callable_decl(header: &str) -> Option<String> {
         "class ",
         "const ",
         "readonly ",
-        "constructor(",
-        "new(",
-        "new (",
-        "new<",
-        "(",
-        "<",
+        "private ",
+        "protected ",
     ] {
         if s.starts_with(prefix) {
             return None;
@@ -1161,30 +1314,50 @@ fn classify_callable_decl(header: &str) -> Option<String> {
     }
 
     let mut rest = s;
-    for modifier in [
-        "static ",
-        "abstract ",
-        "override ",
-        "async ",
-        "get ",
-        "set ",
-    ] {
-        if let Some(after) = rest.strip_prefix(modifier) {
-            // Do not treat `get(...)` or `set(...)` method names as getters/setters!
-            if !after.starts_with('(') && !after.starts_with('<') {
-                rest = after.trim_start();
+    loop {
+        let mut matched = false;
+        for modifier in [
+            "public ",
+            "static ",
+            "abstract ",
+            "override ",
+            "async ",
+            "get ",
+            "set ",
+        ] {
+            if let Some(after) = rest.strip_prefix(modifier) {
+                let after_trimmed = after.trim_start();
+                // Do not treat `get(...)` or `set(...)` method/property names as modifiers!
+                if !after_trimmed.starts_with('(')
+                    && !after_trimmed.starts_with('<')
+                    && !after_trimmed.starts_with(':')
+                    && !after_trimmed.starts_with('?')
+                {
+                    rest = after_trimmed;
+                    matched = true;
+                    break;
+                }
             }
         }
+        if !matched {
+            break;
+        }
+    }
+
+    // Call signatures: `(...): ...` or `<T>(...): ...`
+    if rest.starts_with('(') || rest.starts_with('<') {
+        return Some("()".to_string());
     }
 
     // Computed symbol method like `[Symbol.asyncDispose](): ...`
     if rest.starts_with('[') {
         if let Some(close_bracket) = rest.find(']') {
             let after_bracket = rest[close_bracket + 1..].trim_start();
-            if after_bracket.starts_with('(')
-                || after_bracket.starts_with("?(")
-                || after_bracket.starts_with('<')
-            {
+            let after_opt = after_bracket
+                .strip_prefix('?')
+                .unwrap_or(after_bracket)
+                .trim_start();
+            if after_opt.starts_with('(') || after_opt.starts_with('<') {
                 return Some(rest[..=close_bracket].to_string());
             }
         }
@@ -1195,7 +1368,7 @@ fn classify_callable_decl(header: &str) -> Option<String> {
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
         .collect();
-    if name.is_empty() || name == "constructor" {
+    if name.is_empty() {
         return None;
     }
     let after_name = rest[name.len()..].trim_start();
@@ -1232,4 +1405,97 @@ fn every_exported_function_and_method_has_jsdoc_example() {
         all_violations.len(),
         all_violations.join("\n")
     );
+}
+
+#[test]
+fn jsdoc_example_audit_catches_all_callable_forms_and_rejects_empty_examples() {
+    let fixture = r#"
+declare module "vael:fixture" {
+  /** Missing example on export function */ export function inlineMissing(): void;
+
+  /**
+   * Valid example with ```typescript fence.
+   *
+   * @example
+   * ```typescript
+   * import { inlineOk } from "vael:fixture";
+   * inlineOk();
+   * ```
+   */ export function inlineOk(): void;
+
+  /**
+   * Comment-only example must fail.
+   *
+   * @example
+   * ```ts
+   * // just a comment
+   * /* block comment *\/
+   * ```
+   */
+  export default function defaultFn(): void;
+
+  /**
+   * Empty example must fail.
+   *
+   * @example
+   * ```ts
+   *
+   * ```
+   */
+  declare function declaredFn(): void;
+
+  function bareModuleFn(): void;
+
+  export declare abstract class Widget {
+    constructor(name: string);
+  }
+
+  export interface CallableIface {
+    new (size: number): Widget;
+    (input: string): number;
+    readonly onEvent?: (x: number) => void;
+    nested?: {
+      (x: number): void;
+      cb: (y: string) => void;
+    };
+  }
+
+  export type CallbackAlias = {
+    (x: number): void;
+    helper(): void;
+  };
+
+  export const NamespaceObj: {
+    run(): void;
+    /**
+     * Valid method inside namespace object.
+     *
+     * @example
+     * ```ts
+     * NamespaceObj.ok();
+     * ```
+     */
+    ok(): void;
+  };
+
+  const _default: {
+    readonly inlineOk: typeof inlineOk;
+  };
+}
+"#;
+    let violations = find_missing_jsdoc_examples("fixture.d.ts", fixture);
+    let joined = violations.join("\n");
+    assert_eq!(violations.len(), 8, "unexpected violations:\n{joined}");
+    assert!(joined.contains("inlineMissing"));
+    assert!(joined.contains("defaultFn"));
+    assert!(joined.contains("declaredFn"));
+    assert!(joined.contains("bareModuleFn"));
+    assert!(joined.contains("constructor"));
+    assert!(joined.contains("`new`"));
+    assert!(joined.contains("`()`"));
+    assert!(joined.contains("`run`"));
+    // Check CallbackAlias / _default / inlineOk / nested / onEvent were not flagged
+    assert!(!joined.contains("inlineOk"));
+    assert!(!joined.contains("helper"));
+    assert!(!joined.contains("onEvent"));
 }

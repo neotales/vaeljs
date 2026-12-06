@@ -21,12 +21,13 @@ use vaeljs_dbapi::migrate::{
     verify,
 };
 use vaeljs_dbapi::{Db, DbConfig, Driver, parse_dsn};
+use zeroize::Zeroizing;
 
 use super::{
-    DbErrorCode, DbOpError, MAX_CONFIG_JSON_LEN, MAX_SAFE_INTEGER_F64, get_db, js_bigint_to_i64,
-    js_config_to_json, normalize_config_json, null_proto_response, own_array_element,
-    own_enumerable_string_entries, provider_kind_str, read_js_string, resolved_promise, set,
-    set_string, spawn_db_op, u64_to_js,
+    DbErrorCode, DbOpError, MAX_CONFIG_JSON_LEN, MAX_SAFE_INTEGER_F64, ZeroizeJson, get_db,
+    js_bigint_to_i64, js_config_to_json, normalize_config_json, null_proto_response,
+    own_array_element, own_enumerable_string_entries, provider_kind_str, read_js_string,
+    resolved_promise, set, set_string, spawn_db_op, u64_to_js, zeroize_json_value,
 };
 
 const MAX_BINDINGS: usize = 256;
@@ -196,7 +197,7 @@ const fn driver_str(driver: Driver) -> &'static str {
 #[derive(Clone)]
 enum DecodedTarget {
     Handle(u32),
-    Dsn(String),
+    Dsn(Zeroizing<String>),
     Config(DbConfig),
 }
 
@@ -204,7 +205,7 @@ fn decode_target<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<DecodedTarge
     let entries = own_plain_keys(ctx, value, "target envelope must be a plain object")?;
     let mut kind: Option<String> = None;
     let mut id: Option<u32> = None;
-    let mut dsn: Option<String> = None;
+    let mut dsn: Option<Zeroizing<String>> = None;
     let mut cfg_val: Option<Value<'_>> = None;
 
     for (k, v) in entries {
@@ -214,7 +215,13 @@ fn decode_target<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<DecodedTarge
                 let raw = read_u64_range(ctx, &v, 0, u64::from(u32::MAX), "invalid handle id")?;
                 id = Some(raw as u32);
             }
-            "dsn" => dsn = Some(read_string(ctx, &v, "DSN must be a string")?),
+            "dsn" => {
+                dsn = Some(Zeroizing::new(read_string(
+                    ctx,
+                    &v,
+                    "DSN must be a string",
+                )?));
+            }
             "config" => cfg_val = Some(v),
             _ => return Err(MigrateOpError::invalid_param("unknown target envelope key")),
         }
@@ -231,9 +238,12 @@ fn decode_target<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<DecodedTarge
         }
         Some("config") => {
             let v = cfg_val.ok_or_else(|| MigrateOpError::invalid_param("missing DbConfig"))?;
-            let json = js_config_to_json(ctx, &v, 0)?;
-            let raw = serde_json::to_string(&json)
-                .map_err(|_| MigrateOpError::config("DbConfig could not be serialized"))?;
+            let mut json = ZeroizeJson(js_config_to_json(ctx, &v, 0)?);
+            let raw = Zeroizing::new(
+                serde_json::to_string(&json.0)
+                    .map_err(|_| MigrateOpError::config("DbConfig could not be serialized"))?,
+            );
+            zeroize_json_value(&mut json.0);
             if raw.len() > MAX_CONFIG_JSON_LEN {
                 return Err(MigrateOpError::config("DbConfig exceeds 64 KiB limit"));
             }

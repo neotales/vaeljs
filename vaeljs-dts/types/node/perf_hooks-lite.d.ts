@@ -210,6 +210,13 @@ declare module "node:perf_hooks" {
      *
      * @param name Mark identifier.
      * @param options Optional mark timestamp and detail payload.
+     * @example
+     * ```ts
+     * import { PerformanceMark } from "node:perf_hooks";
+     *
+     * const mark = new PerformanceMark("task:start", { detail: { step: 1 } });
+     * console.log(mark.name, mark.entryType, mark.detail);
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(name: string, options?: PerformanceMarkOptions);
@@ -239,6 +246,15 @@ declare module "node:perf_hooks" {
      * Construct a `PerformanceObserver`.
      *
      * @param callback Callback invoked with matching performance entries.
+     * @example
+     * ```ts
+     * import { PerformanceObserver } from "node:perf_hooks";
+     *
+     * const observer = new PerformanceObserver((list) => {
+     *   console.log(list.getEntries().length);
+     * });
+     * observer.observe({ entryTypes: ["measure"] });
+     * ```
      * @since 0.0.0-alpha.2
      */
     constructor(callback: PerformanceObserverCallback);

@@ -2,8 +2,9 @@
  * Sequential registration-based test runner and reporting API.
  *
  * Available in both `vjs` (`vaeljs`) and `vjs-lite` (`vaeljs-lite`) runtimes.
- * Note that `TestOptions.timeout` is only supported in `vjs` (`vaeljs`);
- * specifying `timeout` in `vjs-lite` throws `VAEL_TEST_NO_TIMER`.
+ * Note that `TestOptions.timeout` requires host timers (enabled by default in
+ * `vjs` and native `vjs-lite`; throws `VAEL_TEST_NO_TIMER` when timers are
+ * disabled or on `wasm32`).
  *
  * @example
  * ```ts
@@ -55,8 +56,9 @@ declare module "vael:test" {
      * Per-test timeout in milliseconds (`1..=2_147_483_647`, default `30_000`
      * in `vjs` V8).
      *
-     * Not supported in `vjs-lite` (throws `VAEL_TEST_NO_TIMER` because QuickJS
-     * has no host timers).
+     * Supported in `vjs` and native `vjs-lite` builds with `timers`; throws
+     * `VAEL_TEST_NO_TIMER` when host timers are absent (such as `wasm32` or
+     * builds without `timers`).
      *
      * @since 0.0.0-alpha.0
      */

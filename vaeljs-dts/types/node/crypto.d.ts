@@ -897,7 +897,7 @@ declare module "node:crypto" {
   /**
    * Asynchronously derive a key using `scrypt` and invoke `callback`.
    *
-   * Available in `vjs` only (`vjs-lite` provides synchronous `scryptSync` only).
+   * Available in both `vjs` and native `vjs-lite` runtimes.
    *
    * @param password Input password bytes or UTF-8 string.
    * @param salt Salt bytes or UTF-8 string.
@@ -930,7 +930,7 @@ declare module "node:crypto" {
   /**
    * Asynchronously derive a key using `scrypt` with `options` and invoke `callback`.
    *
-   * Available in `vjs` only (`vjs-lite` provides synchronous `scryptSync` only).
+   * Available in both `vjs` and native `vjs-lite` runtimes.
    *
    * @param password Input password bytes or UTF-8 string.
    * @param salt Salt bytes or UTF-8 string.
@@ -974,7 +974,7 @@ declare module "node:crypto" {
   /**
    * Asynchronously derive a key using HKDF (RFC 5869) and invoke `callback`.
    *
-   * Available in `vjs` only (`vjs-lite` provides synchronous `hkdfSync` only).
+   * Available in both `vjs` and native `vjs-lite` runtimes.
    *
    * @param digest Hash algorithm name (`"sha256"`, `"sha384"`, or `"sha512"`).
    * @param ikm Input keying material.
@@ -1003,7 +1003,7 @@ declare module "node:crypto" {
   /**
    * Asynchronously derive a key using PBKDF2-HMAC and invoke `callback`.
    *
-   * Available in `vjs` only (`vjs-lite` provides synchronous `pbkdf2Sync` only).
+   * Available in both `vjs` and native `vjs-lite` runtimes.
    *
    * @param password Input password bytes or UTF-8 string.
    * @param salt Cryptographic salt bytes or UTF-8 string.
@@ -1124,7 +1124,7 @@ declare module "node:crypto" {
   /**
    * Asynchronously fill `buffer` with cryptographically strong random bytes.
    *
-   * Available in `vjs` only (`vjs-lite` provides synchronous `randomFillSync` only).
+   * Available in both `vjs` and native `vjs-lite` runtimes.
    *
    * @param buffer Destination `ArrayBufferView`.
    * @param callback Callback receiving `(err, buf)`.
@@ -1153,7 +1153,7 @@ declare module "node:crypto" {
   /**
    * Asynchronously fill `buffer` starting at `offset` with random bytes.
    *
-   * Available in `vjs` only (`vjs-lite` provides synchronous `randomFillSync` only).
+   * Available in both `vjs` and native `vjs-lite` runtimes.
    *
    * @param buffer Destination `ArrayBufferView`.
    * @param offset Byte/element offset.
@@ -1168,7 +1168,7 @@ declare module "node:crypto" {
   /**
    * Asynchronously fill `size` units of `buffer` starting at `offset` with random bytes.
    *
-   * Available in `vjs` only (`vjs-lite` provides synchronous `randomFillSync` only).
+   * Available in both `vjs` and native `vjs-lite` runtimes.
    *
    * @param buffer Destination `ArrayBufferView`.
    * @param offset Byte/element offset.

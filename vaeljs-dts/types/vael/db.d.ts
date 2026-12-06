@@ -2,7 +2,9 @@
  * Zero-ORM fluent SQL query builder, safe tagged templates, savepoints, rich
  * SQL types, and strict JSON configuration for `vael:db`.
  *
- * Available in the `vjs` (`vaeljs`) runtime only; absent in `vjs-lite`.
+ * Available in the `vjs` (`vaeljs`) runtime by default and in `vaeljs-lite-core` /
+ * `vjs-lite` via the opt-in `vael-db`..`vael-db-all` Cargo features (not
+ * available on `wasm32`).
  * Provides async SQLite queries by default, plus optional feature-gated
  * PostgreSQL (`vael-db-postgres`), MySQL (`vael-db-mysql`), MariaDB
  * (`vael-db-mariadb`), and Microsoft SQL Server (`vael-db-mssql`) providers

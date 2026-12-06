@@ -35,6 +35,10 @@ fn expected_list() -> String {
     if cfg!(feature = "vael-crypto") {
         entries.push(r#""vael:crypto""#);
     }
+    if cfg!(feature = "vael-db") {
+        entries.push(r#""vael:db""#);
+        entries.push(r#""vael:db/migrate""#);
+    }
     if cfg!(feature = "vael-error") {
         entries.push(r#""vael:error""#);
     }

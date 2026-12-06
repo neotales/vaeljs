@@ -14,12 +14,20 @@
 //!
 //! # What works
 //!
-//! * [`Runtime::run_file`] reads an entry module (`.js`, `.mjs`, extensionless,
-//!   and `.ts`/`.mts` when the `typescript` feature is enabled) and evaluates it.
-//! * [`Runtime::run_source`] evaluates an in-memory module; its name is the
-//!   identity and base for relative imports.
-//! * [`Runtime::run_tests`] runs tests registered with `vael:test` and returns a
-//!   [`TestReport`] with pass/fail/pending/unhandled/unsettled counts.
+//! * [`Runtime::run_file`] / [`Runtime::run_file_async`] read an entry module
+//!   (`.js`, `.mjs`, extensionless, and `.ts`/`.mts` when the `typescript`
+//!   feature is enabled) and evaluate it.
+//! * [`Runtime::run_source`] / [`Runtime::run_source_async`] evaluate an
+//!   in-memory module (stripping erasable `.ts`/`.mts` when `typescript` is
+//!   enabled); their name is the identity and base for relative imports.
+//! * Multi-turn sessions via [`Runtime::load_file`], [`Runtime::load_source`],
+//!   [`Runtime::call_export`], [`Runtime::call_function`], and their `*_async`
+//!   counterparts preserve module state, captured [`JsFunctionHandle`]s, and
+//!   live `HostReactor` timers/streams across turns, with optional embedder
+//!   [`HostModule`] plugins and [`HostMarshalLimits`].
+//! * [`Runtime::run_tests`] / [`Runtime::run_tests_async`] run tests
+//!   registered with `vael:test` and return a [`TestReport`] with
+//!   pass/fail/pending/unhandled/unsettled counts.
 //! * Relative imports, absolute paths, and `file:` URLs are resolved from the
 //!   importing module. Static imports and dynamic `import()` use the same loader.
 //! * Erasable TypeScript (`.ts` and `.mts`), enabled by default via the
@@ -39,10 +47,10 @@
 //!   `Workspace::load` + `ImportResolver::from_workspace`), and pass it to
 //!   `Runtime::with_import_resolver`; [`Runtime::new`] performs zero implicit
 //!   manifest discovery.
-//! * Top-level `await` works when it settles from the QuickJS job queue or
-//!   (when `timers` is enabled on native targets) from the zero-Tokio native
-//!   `TimerQueue`, for example `await Promise.resolve(value)`
-//!   or `await sleep(10)`.
+//! * Top-level `await` works when it settles from the QuickJS job queue or from
+//!   the zero-Tokio `HostReactor` (combining the native `TimerQueue` with a
+//!   bounded background worker pool for async `vael:*` and `node:*` ops on
+//!   non-`wasm32` targets, or an opt-in `tokio-reactor` handle when configured).
 //! * After the entry settles, queued jobs are drained, so a trailing `.then` or
 //!   an unawaited dynamic import still runs. The drain is bounded and fails
 //!   closed on a nonconverging chain. A queued job that throws is an error.
@@ -54,72 +62,57 @@
 //! * `console.{log, debug, info, warn, error}` write formatted arguments to
 //!   stdout/stderr (when `vael-console` is enabled; minimal `log`/`error` when
 //!   opted out).
-//! * A minimal `Vael` global reports `engine` `"vael-lite"`. With the default
-//!   `vael-ansi`, `vael-archive`, `vael-assert`, `vael-chars`,
-//!   `vael-concurrency`, `vael-console`, `vael-crypto`, `vael-error`,
-//!   `vael-exec`, `vael-fetch`, `vael-fmt`, `vael-fs`, `vael-os`, `vael-path`,
-//!   `vael-resilience`, `vael-results`, `vael-slices`, `vael-ssh`,
-//!   `vael-strings`, `vael-template`, `vael-test`, and `vael-uuid` features
-//!   the registry contains the canonical shared modules `vael:ansi`,
-//!   `vael:archive`, `vael:assert`, `vael:chars`, `vael:concurrency`,
-//!   `vael:console`, `vael:crypto`, `vael:error`, `vael:exec`, `vael:fetch`,
-//!   `vael:fmt`, `vael:fmt/bytes`, `vael:fmt/duration`, `vael:fmt/inspect`,
-//!   `vael:fmt/printf`, `vael:fmt/strip-ansi-code`, `vael:fs`, `vael:fs/acl`,
-//!   `vael:os`, `vael:os/dirs`, `vael:path`, `vael:resilience`,
-//!   `vael:resilience/http`, `vael:results`, `vael:slices`, `vael:ssh`,
-//!   `vael:strings`, `vael:template`, `vael:test`, `vael:uuid`, `vael:uuid/v4`,
-//!   and `vael:uuid/v7`.
+//! * A minimal `Vael` global reports `engine` `"vael-lite"`. With default
+//!   features enabled, Lite ships 62 built-in modules: 32 canonical `vael:*`
+//!   modules (`vael:ansi`, `vael:archive`, `vael:assert`, `vael:chars`,
+//!   `vael:concurrency`, `vael:console`, `vael:crypto`, `vael:error`,
+//!   `vael:exec`, `vael:fetch`, `vael:fmt`, `vael:fmt/bytes`,
+//!   `vael:fmt/duration`, `vael:fmt/inspect`, `vael:fmt/printf`,
+//!   `vael:fmt/strip-ansi-code`, `vael:fs`, `vael:fs/acl`, `vael:os`,
+//!   `vael:os/dirs`, `vael:path`, `vael:resilience`, `vael:resilience/http`,
+//!   `vael:results`, `vael:slices`, `vael:ssh`, `vael:strings`,
+//!   `vael:template`, `vael:test`, `vael:uuid`, `vael:uuid/v4`, and
+//!   `vael:uuid/v7`) plus 30 `node:*` compatibility modules (`node-compat`),
+//!   with both sync and `HostReactor`-backed async surfaces. Opt-in
+//!   `tokio-reactor` and `vael-db`..`vael-db-all` add `vael:db` and
+//!   `vael:db/migrate` on non-`wasm32` targets without putting Tokio in default
+//!   builds.
 //!   `Vael.getBuiltInModulesList()` returns one frozen array of canonical
-//!   specifiers, and `Vael.getBuiltInModule(specifier)` returns the cached
-//!   registry object (frozen for every module except `vael:console`, which is
-//!   the live mutable `globalThis.console` object) whose named exports share
-//!   identity with the module namespace exports; the namespace itself is a
-//!   distinct object. A bare name
-//!   or another scheme returns `undefined`; a non-string name throws
-//!   `TypeError`. With `default-features = false` the registry and list are
-//!   empty and no module source is compiled in. The implementations come from
-//!   `vaeljs-builtins` (`chars`, `os`, `strings`, and `uuid` bound as native
-//!   QuickJS modules; `ansi`, `assert`, `concurrency`, `console`, `error`,
-//!   `fmt`, `path`, `resilience`, `resilience/http`, `results`, `slices`, and
-//!   `test` evaluated from the shared ECMAScript factories with native QuickJS
-//!   host hooks), `vaeljs-std (crypto)`
-//!   (`crypto` synchronous exports bound as a native QuickJS module),
-//!   `vaeljs-std (fs)` (`fs` bound as a native QuickJS module), and
-//!   `vaeljs-std (ssh)` (`ssh` bound as a native QuickJS module).
+//!   `vael:*` specifiers, and `Vael.getBuiltInModule(specifier)` returns the
+//!   cached registry object (frozen for every module except `vael:console`,
+//!   which is the live mutable `globalThis.console` object) whose named exports
+//!   share identity with the module namespace exports; the namespace itself is
+//!   a distinct object. A bare name, `node:*` specifier, or another scheme
+//!   returns `undefined`; a non-string name throws `TypeError`. With
+//!   `default-features = false` the registry and list are empty and no module
+//!   source is compiled in.
 //!
-//! # What is not implemented yet
+//! # Scope and boundaries
 //!
-//! The runtime is deliberately focused and does **not** claim parity with
-//! `vaeljs` (V8):
+//! The runtime is deliberately focused and does **not** claim parity with the
+//! entire `vaeljs` (V8) surface:
 //!
 //! * **No non-erasable TypeScript, JSX, or type checking.** Only erasable `.ts`
 //!   and `.mts` syntax is supported (and only when the `typescript` feature is
 //!   enabled). Transforms (`enum`, `namespace`, parameter properties), `.tsx`,
 //!   `.jsx`, `.cts`, and declaration files are rejected.
-//! * **Bounded zero-Tokio timers only (no external async I/O event loop).**
-//!   With `timers` enabled on native targets, `vael:concurrency` (`sleep`,
-//!   `timeout`) and `vael:resilience` delayed policies run on a bounded
-//!   zero-Tokio `TimerQueue`. There is no async socket/file I/O event loop,
-//!   `test(..., { timeout })` is rejected explicitly, and a top-level `await`
-//!   that depends on an unresolved external event fails with an error instead
-//!   of hanging. On `wasm32` or without `timers`, `hasTimers` is `false` and
-//!   timer-backed calls fail explicitly with `VAEL_CONCURRENCY_NO_TIMER`.
-//! * **Most V8-only async/platform `vael:` modules are absent.** With their
-//!   features enabled this crate implements the shared `vael:ansi`,
-//!   `vael:archive`, `vael:assert`, `vael:chars`, `vael:concurrency`,
-//!   `vael:console`, `vael:crypto` (18 synchronous exports only), `vael:error`,
-//!   `vael:exec` (synchronous exports only), `vael:fetch` (synchronous exports
-//!   only), `vael:fmt`, `vael:fmt/bytes`, `vael:fmt/duration`,
-//!   `vael:fmt/inspect`, `vael:fmt/printf`, `vael:fmt/strip-ansi-code`,
-//!   `vael:fs`, `vael:fs/acl`, `vael:os`, `vael:os/dirs`, `vael:path`,
-//!   `vael:resilience`, `vael:resilience/http`, `vael:results`, `vael:slices`,
-//!   `vael:ssh`, `vael:strings`, `vael:template`, `vael:test`, `vael:uuid`,
-//!   `vael:uuid/v4`, and `vael:uuid/v7` modules only.
-//!   Other V8 modules (`vael:age`, `vael:cron`, `vael:stdio`, and `*Async`
-//!   crypto helpers) are not importable here, and the `Vael` list does not
-//!   claim them.
+//! * **Zero-Tokio `HostReactor` (opt-in `tokio-reactor` for `vael:db*`).**
+//!   With `timers` enabled on native targets, `vael:concurrency`,
+//!   `vael:resilience`, `node:timers`, and `node:timers/promises` run on the
+//!   zero-Tokio `TimerQueue`, while async `vael:archive`, `vael:crypto`,
+//!   `vael:exec`, `vael:fetch`, `vael:fs`, `vael:ssh`, `node:fs/promises`,
+//!   `node:zlib`, `node:crypto`, and `node:child_process.execFile` run on a
+//!   bounded `HostReactor` worker pool (never spawning Tokio unless an embedder
+//!   explicitly enables `tokio-reactor` / `vael-db*`). On `wasm32` (and in
+//!   `virtual-fs` mode for yielding ops), background host workers are disabled
+//!   and unresolved external awaits fail closed instead of hanging.
+//! * **V8-only modules are absent.** `vael:age`, `vael:cron`, `vael:stdio`,
+//!   and Tier 2 network/readline/async-hooks `node:*` modules (`node:net`,
+//!   `node:tls`, `node:http`, `node:https`, `node:dns`, `node:dns/promises`,
+//!   `node:readline`, `node:readline/promises`, `node:async_hooks`) are not
+//!   importable here, and the `Vael` list does not claim them.
 //! * **No sandbox.** Permissions, host capabilities, and isolation are not
-//!   implemented.
+//!   implemented (outside opt-in `virtual-fs` path/module confinement).
 //!
 //! These are current limitations, not planned API contracts. Check the tests
 //! and the crate-level documentation for the surface that exists today.

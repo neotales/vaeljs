@@ -261,6 +261,9 @@ writeTextFile("{escaped_path}", lines.join("\n"));
     let expected = expected_exports(Profile::Lite);
     let bundle = render_bundle(Profile::Lite);
     let declared = parse_declared_exports(&bundle);
+    let v8_expected = expected_exports(Profile::V8);
+    let v8_bundle = render_bundle(Profile::V8);
+    let v8_declared = parse_declared_exports(&v8_bundle);
 
     let expected_specs: Vec<&str> = expected.iter().map(|m| m.specifier).collect();
     let expected_vael: Vec<_> = expected
@@ -276,9 +279,18 @@ writeTextFile("{escaped_path}", lines.join("\n"));
     let expected_vael_specs: Vec<&str> = expected_vael.iter().map(|(m, _)| m.specifier).collect();
     let declared_specs: Vec<&str> = declared.iter().map(|m| m.specifier.as_str()).collect();
     let observed_specs: Vec<&str> = observed.list.iter().map(String::as_str).collect();
+    let observed_lite_specs: Vec<&str> = observed_specs
+        .iter()
+        .copied()
+        .filter(|s| !(cfg!(feature = "vael-db") && (*s == "vael:db" || *s == "vael:db/migrate")))
+        .collect();
+    if cfg!(feature = "vael-db") {
+        assert!(observed_specs.contains(&"vael:db"));
+        assert!(observed_specs.contains(&"vael:db/migrate"));
+    }
 
     assert_eq!(
-        observed_specs, expected_vael_specs,
+        observed_lite_specs, expected_vael_specs,
         "Vael.getBuiltInModulesList() drifted from vaeljs_dts vael:* expected_exports(Profile::Lite)"
     );
     assert_eq!(
@@ -286,7 +298,7 @@ writeTextFile("{escaped_path}", lines.join("\n"));
         "parse_declared_exports(render_bundle(Profile::Lite)) drifted from expected_exports"
     );
 
-    for spec in &observed_specs {
+    for spec in &observed_lite_specs {
         assert!(
             globals.contains(&format!("\"{spec}\":")),
             "Lite globals.d.ts VaelBuiltInModuleMap missing `{spec}`"
@@ -299,8 +311,43 @@ writeTextFile("{escaped_path}", lines.join("\n"));
 
     // 3. Per-module 1:1 export parity across live ESM namespace, registry,
     //    expected_exports, bundle parse_declared_exports, and standalone module_dts.
-    assert_eq!(observed.modules.len(), expected_vael.len());
-    for (live, (exp, decl)) in observed.modules.iter().zip(expected_vael.iter()) {
+    let expected_vael_all: Vec<_> = observed
+        .modules
+        .iter()
+        .map(|live| {
+            if cfg!(feature = "vael-db")
+                && (live.specifier == "vael:db" || live.specifier == "vael:db/migrate")
+            {
+                let exp = v8_expected
+                    .iter()
+                    .find(|m| m.specifier == live.specifier)
+                    .unwrap_or_else(|| panic!("missing {} in V8 expected_exports", live.specifier));
+                let decl = v8_declared
+                    .iter()
+                    .find(|m| m.specifier == live.specifier)
+                    .unwrap_or_else(|| panic!("missing {} in V8 declared_exports", live.specifier));
+                (Profile::V8, exp, decl)
+            } else {
+                let (exp, decl) = expected_vael
+                    .iter()
+                    .find(|(m, _)| m.specifier == live.specifier)
+                    .unwrap_or_else(|| {
+                        panic!("missing {} in Lite expected_exports", live.specifier)
+                    });
+                (Profile::Lite, *exp, *decl)
+            }
+        })
+        .collect();
+    assert_eq!(
+        observed
+            .modules
+            .iter()
+            .filter(|m| !(cfg!(feature = "vael-db")
+                && (m.specifier == "vael:db" || m.specifier == "vael:db/migrate")))
+            .count(),
+        expected_vael.len()
+    );
+    for (live, (profile, exp, decl)) in observed.modules.iter().zip(expected_vael_all.iter()) {
         assert_eq!(live.specifier, exp.specifier);
         assert_eq!(decl.specifier, exp.specifier);
 
@@ -330,7 +377,7 @@ writeTextFile("{escaped_path}", lines.join("\n"));
             live.specifier
         );
 
-        let standalone_src = module_dts(Profile::Lite, exp.specifier)
+        let standalone_src = module_dts(*profile, exp.specifier)
             .unwrap_or_else(|| panic!("missing module_dts for {}", exp.specifier));
         let standalone_parsed = parse_declared_exports(standalone_src);
         assert_eq!(standalone_parsed.len(), 1);

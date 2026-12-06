@@ -1,9 +1,9 @@
 /**
  * Node-compatible synchronous and async child process execution without a shell.
  *
- * Available in `vjs` (`vjs-lite` omits async `execFile` and exposes only
- * synchronous `spawnSync` and `execFileSync`). Enabled by default unless
- * `--no-node-compat` is passed.
+ * Available in both `vjs` and native `vjs-lite` runtimes (including async
+ * `execFile`, `spawnSync`, and `execFileSync`; not available on `wasm32`).
+ * Enabled by default unless `--no-node-compat` is passed.
  *
  * For safety, executables are invoked directly without spawning a shell;
  * passing `shell: true` fails with `ERR_UNSUPPORTED`.
@@ -252,8 +252,8 @@ declare module "node:child_process" {
    *
    * Resolves to `{ stdout, stderr }` when called without a callback, or invokes
    * `callback(err, stdout, stderr)` when a trailing callback is provided.
-   * Available in `vjs` only (`vjs-lite` provides synchronous `spawnSync` and
-   * `execFileSync` only).
+   * Available in both `vjs` and native `vjs-lite` runtimes (not available on
+   * `wasm32`).
    *
    * @param file Executable name or path.
    * @param options Execution options.

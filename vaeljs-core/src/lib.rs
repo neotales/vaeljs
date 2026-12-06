@@ -1,8 +1,13 @@
-//! Runs ECMAScript modules on V8 through Deno's Rust bindings.
+//! Runs ECMAScript and erasable TypeScript modules on V8 through Deno's Rust bindings.
 //!
-//! [`Runtime`] loads one entry module from the local filesystem, evaluates it,
-//! and drains V8's event loop. A runtime is single-use; a second entry module
-//! returns [`Error::RuntimeConsumed`].
+//! [`Runtime`] supports both single-shot execution ([`Runtime::run_file`],
+//! [`Runtime::run_url`], [`Runtime::run_source`], plus `*_async` counterparts,
+//! which consume the runtime after one entry module and return
+//! [`Error::RuntimeConsumed`] on subsequent runs) and multi-turn sessions
+//! ([`Runtime::load_file`], [`Runtime::load_source`], [`Runtime::call_function`],
+//! [`Runtime::call_export`], and their `*_async` counterparts, which keep the
+//! isolate open across turns until [`Runtime`] is dropped or `process.exit()`
+//! runs).
 //!
 //! [`Runtime::new`] is local-only with zero implicit `vael.jsonc` discovery.
 //! [`Runtime::with_import_resolver`] and [`Runtime::with_options`] (via
