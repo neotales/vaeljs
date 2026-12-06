@@ -85,7 +85,7 @@ pub struct FetchOptions {
     /// Allow connections to private, loopback, link-local, or metadata IPs.
     /// Default: `false` (SSRF protection active).
     pub allow_private_ips: bool,
-    /// Optional `User-Agent` header. Default: `Some("vaeljs/0.0.0-alpha.6")` (via [`DEFAULT_USER_AGENT`]).
+    /// Optional `User-Agent` header. Default: `Some("vaeljs/0.0.0-alpha.7")` (via [`DEFAULT_USER_AGENT`]).
     pub user_agent: Option<String>,
 }
 
@@ -233,7 +233,7 @@ pub struct DownloadOptions {
     /// Allow connections to private, loopback, link-local, or metadata IPs.
     /// Default: `false` (SSRF protection active).
     pub allow_private_ips: bool,
-    /// Optional `User-Agent` header. Default: `Some("vaeljs/0.0.0-alpha.6")` (via [`DEFAULT_USER_AGENT`]).
+    /// Optional `User-Agent` header. Default: `Some("vaeljs/0.0.0-alpha.7")` (via [`DEFAULT_USER_AGENT`]).
     pub user_agent: Option<String>,
     /// Maximum bytes allowed to be written to disk.
     /// Default: `256 MiB`; must be `> 0` and `<= 4 GiB`.

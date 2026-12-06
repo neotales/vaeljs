@@ -183,7 +183,7 @@ Embedders that already run on Tokio or want `vael:db` / `vael:db/migrate` on Qui
 ```toml
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-vaeljs-lite-core = { version = "0.0.0-alpha.6", features = ["vael-db-all"] }
+vaeljs-lite-core = { version = "0.0.0-alpha.7", features = ["vael-db-all"] }
 ```
 
 ```rust,ignore

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.7] - 2026-12-06
+
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.7` supersedes `v0.0.0-alpha.6` (which published all 15 workspace crates to `crates.io` before hitting the isolated `vjs-lite` CycloneDX SBOM manifest bug in `.github/workflows/release.yml`), delivering matching 6-platform GitHub Release binaries, SPDX/CycloneDX SBOMs, SLSA provenance attestations, and `crates.io` packages at `0.0.0-alpha.7`. No runtime or public API changes from `v0.0.0-alpha.6`.
+
+### Fixed
+
+- **Release Workflow SBOM Packaging (`.github/workflows/release.yml`, `.github/workflows/README.md`):**
+  - Updated the isolated `vjs-lite` CycloneDX SBOM workspace staging so `vaeljs-dbapi` is placed in `workspace.exclude` with materialized manifest fields resolved from `[workspace.package]` and `[workspace.dependencies]`, allowing `vaeljs-lite-core`'s off-by-default optional `vael-db` path dependency to resolve cleanly without adding `vaeljs-dbapi` to `workspace.members` or activating Tokio/DB dependencies.
+
 ## [0.0.0-alpha.6] - 2026-12-06
 
 > **Alpha Pre-Release Notice:** `v0.0.0-alpha.6` introduces the shared engine-neutral **Embedder Host Plugin API** across `vaeljs-core` and `vaeljs-lite-core`, expands default `vjs-lite` to **62 built-in modules (32 `vael:*` + 30 `node:*`)** with unified zero-Tokio `HostReactor` async parity and opt-in `tokio-reactor` / `vael-db*` features, achieves 100% JSDoc `@example` coverage across all TypeScript declarations, and documents explicit `wasm32` compatibility matrices. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`.
@@ -242,7 +251,8 @@ Unpublished release tag superseded by [`0.0.0-alpha.3`](#000-alpha3---2026-12-03
 - Pre-release APIs across Rust crates and `vael:*` modules may change before `0.1.0` and `1.0.0`.
 - **Explicitly deferred beyond `0.0.0-alpha.0`:** crates.io publishing (`publish = false`), network DB drivers (Postgres, MySQL, MariaDB, and SQL Server remain feature-deferred), `vael:os/dirs`, `vael:fs/acl`, `vael:archive`, `vjs lsp`, and cute dragon mascot / logo assets.
 
-[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.6...HEAD
+[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.7...HEAD
+[0.0.0-alpha.7]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.6...v0.0.0-alpha.7
 [0.0.0-alpha.6]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.5...v0.0.0-alpha.6
 [0.0.0-alpha.5]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.4...v0.0.0-alpha.5
 [0.0.0-alpha.4]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.3...v0.0.0-alpha.4
