@@ -1466,7 +1466,7 @@ fn call_async<'js>(
             "async host operations that suspend are not supported on wasm32 without Tokio/threads",
         )
         .into_js_error(&ctx, &shared)?;
-        return rejected_promise_from_value(&ctx, err_val);
+        rejected_promise_from_value(&ctx, err_val)
     }
 
     #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
