@@ -1,0 +1,17 @@
+[package]
+name = "vaeljs-embed-lite-tokio-example"
+version = "0.0.0"
+publish = false
+edition = "2024"
+rust-version = "1.100.0"
+
+[workspace]
+
+[dependencies]
+# `vaeljs-lite-core` keeps Tokio and SQL databases out of its default feature set.
+# Here the host opts into `tokio-reactor` (for `RuntimeOptions::with_tokio_handle`)
+# and `vael-db` (SQLite). To enable all 5 SQL drivers (SQLite, PostgreSQL, MySQL,
+# MariaDB, MSSQL), swap `"vael-db"` for `"vael-db-all"` or pick individual drivers
+# via `"vael-db-postgres"`, `"vael-db-mysql"`, `"vael-db-mariadb"`, `"vael-db-mssql"`.
+vaeljs-lite-core = { path = "../../vaeljs-lite-core", features = ["tokio-reactor", "vael-db"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

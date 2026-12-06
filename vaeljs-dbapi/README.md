@@ -115,6 +115,51 @@ async fn transfer(db: &Db) -> Result<(), vaeljs_dbapi::Error> {
 }
 ```
 
+**Compile engine-neutral `vael:db` query-builder ASTs (`ast` module).** Both `vaeljs-core` (V8) and `vaeljs-lite-core` (QuickJS, with `vael-db`) decode their JS query objects into [`vaeljs_dbapi::ast::ParsedJsQuery`] and call `compile` so SQL dialect rendering and parameter bounds (`MAX_AST_DEPTH`, `MAX_AST_NODES`, `MAX_AST_PARAMS`) are identical across engines:
+
+```rust
+use vaeljs_dbapi::ast::{
+    CompiledJsQuery, JsBinOp, JsExpr, JsSelect, JsSelectItem, JsTableRef, ParsedJsAst,
+    ParsedJsQuery, compile, provider_dialect_from_str,
+};
+use vaeljs_dbapi::Value;
+
+let query = ParsedJsQuery {
+    ast: ParsedJsAst::Select(JsSelect {
+        ctes: Vec::new(),
+        distinct: false,
+        items: vec![JsSelectItem::Star],
+        from: Some(JsTableRef {
+            name: "users".to_owned(),
+            schema: None,
+            alias: None,
+        }),
+        joins: Vec::new(),
+        where_expr: Some(JsExpr::Binary {
+            op: JsBinOp::Eq,
+            left: Box::new(JsExpr::Col {
+                table: None,
+                column: "id".to_owned(),
+            }),
+            right: Box::new(JsExpr::Param(0)),
+        }),
+        group_by: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        lock: None,
+        set_ops: Vec::new(),
+    }),
+    params: vec![Value::I64(7)],
+};
+
+let dialect = provider_dialect_from_str("sqlite").unwrap();
+let compiled = compile(query, dialect)?;
+assert!(matches!(compiled, CompiledJsQuery::Select(_)));
+# Ok::<(), vaeljs_dbapi::ast::AstError>(())
+```
+
 **Inspect, plan, and apply deterministic SQL migrations.** `vaeljs_dbapi::migrate` supports paired `.up.sql`/`.down.sql` and single-file `-- migrate:up` / `-- migrate:down` migrations, read-only `status` and `plan`, `up` / `down`, `verify`, `reconcile`, `flatten`, and `scaffold_migration`.
 
 ```rust,no_run
@@ -146,7 +191,7 @@ async fn run_migrations() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Scope
 
-`vaeljs-dbapi` is an engine-neutral Rust database and migration library built over `neotales-dbapi` and `neotales-migration`. It contains no V8, QuickJS, or `vaeljs-core` dependency (the JavaScript `vael:db` and `vael:db/migrate` bindings live in [`vaeljs-core`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-core/README.md); see the [Database API architecture note](https://vaeljs.com/architecture/db-api/)).
+`vaeljs-dbapi` is an engine-neutral Rust database, SQL AST compiler, and migration library built over `neotales-dbapi` and `neotales-migration`. It contains no V8, QuickJS, or `vaeljs-core` dependency and backs `vael:db` and `vael:db/migrate` in both [`vaeljs-core`](../vaeljs-core/README.md) and opt-in [`vaeljs-lite-core`](../vaeljs-lite-core/README.md) (`vael-db`..`vael-db-all` features); see the [Database API architecture note](https://vaeljs.com/architecture/db-api/).
 
 * **Strict configuration (`DbConfig` & `parse_dsn`):** JSON documents require exact lower-case `driver` (`sqlite`, `postgres`, `mysql`, `mariadb`, `mssql`) and reject unknown fields, wrong types, empty strings, and out-of-range numbers. Network drivers default to `tls: true` / `TlsMode::VerifyFull` (fail-closed certificate + hostname verification; opt into cleartext with `tls: false` or `tls_mode: "plaintext"`), default ports `5432`/`3306`/`3306`/`1433`, `max_connections` `1..=1024` (default `5`), and `connect_timeout_ms` `1..=300000` (default `15000`). SQLite accepts `database`, `busy_timeout_ms` (`1..=2147483647`, default `5000`), and `max_connections` (`1..=1024`, default `5`, or `1` for `:memory:`). `password` is wiped on drop and redacted from `Debug`.
 * **Portable SQL subset:** Named `@name` and positional `?` placeholders cannot be mixed in one statement; PostgreSQL requires `@name` because bare `?` is its jsonb operator. `?NNN`, `:name`, `$name`, `??`, bare `@`, multi-statement SQL, trigger bodies, MySQL `/*! ... */` / MariaDB `/*M! ... */` executable comments, and ambiguous backslash-escaped strings are rejected rather than guessed.
@@ -168,7 +213,8 @@ When a driver's feature is not compiled in, its configuration and DSN still pars
 
 ## Limitations
 
-* **No implicit runtime:** The crate does not spawn a Tokio runtime; async callers must run inside one.
+* **Native-only (not `wasm32`):** Requires native SQLite/C bindings (`rusqlite`) and/or Tokio network SQL drivers; `vaeljs-dbapi` is excluded from `wasm32-unknown-unknown` builds.
+* **No implicit runtime:** The crate does not spawn a Tokio runtime; network driver callers (`postgres`, `mysql`, `mariadb`, `mssql`) must run inside one.
 * **Dropping futures and uncertain write outcomes:** Dropping an in-flight future cancels without returning a result; effects on the database must be treated as possibly applied. For returned errors, SQLite maps a standalone write with an unknown dispatch outcome to `WriteOutcomeUnknown` and a dispatched `COMMIT` error to `CommitOutcomeUnknown` (`Error::database_kind()`). Do not retry post-dispatch errors automatically: acquire a new connection and verify state.
 * **Dropping an uncommitted `Transaction`:** Leaves cleanup to the provider, which discards possibly-active connections instead of returning them to the pool.
 * **SQLite `timeoutMs`:** Per-query timeouts via `QueryAst` are rejected by SQLite with `Unsupported`; use `busy_timeout_ms` for lock waits.

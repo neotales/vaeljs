@@ -64,6 +64,8 @@ jobs:
           set -euo pipefail
           cargo fmt --all -- --check
           cargo fmt --manifest-path vaeljs-playground-wasm/Cargo.toml -- --check
+          cargo fmt --manifest-path examples/embed-v8/Cargo.toml -- --check
+          cargo fmt --manifest-path examples/embed-lite-tokio/Cargo.toml -- --check
 
       - name: Verify crate version consistency and publish preflight self-test
         run: |
@@ -103,6 +105,9 @@ jobs:
 
       - name: Clippy vaeljs-lite-core (--no-default-features)
         run: cargo clippy --locked -p vaeljs-lite-core --no-default-features --all-targets -- -D warnings
+
+      - name: Clippy vaeljs-lite-core (tokio-reactor, vael-db)
+        run: cargo clippy --locked -p vaeljs-lite-core --features tokio-reactor,vael-db --all-targets -- -D warnings
 
       - name: Clippy vaeljs-lsp
         run: cargo clippy --locked -p vaeljs-lsp --all-targets -- -D warnings
@@ -201,6 +206,9 @@ jobs:
 
       - name: Run webapp example tests on vjs
         run: cargo run --locked -p vaeljs --bin vjs -- test examples/webapp/app.test.ts
+
+      - name: Test standalone embed-v8 example
+        run: CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target" cargo test --locked --manifest-path examples/embed-v8/Cargo.toml
 
   test-lite:
     name: Test Lite Runtime and Shared Crates
@@ -330,6 +338,21 @@ jobs:
       - name: Test vaeljs-lite-core virtual-fs feature
         run: cargo test --locked -p vaeljs-lite-core --features virtual-fs --test virtual_fs
 
+      - name: Test vaeljs-lite-core (tokio-reactor)
+        run: cargo test --locked -p vaeljs-lite-core --features tokio-reactor --test embedder_host --test async_std_parity --test node_compat_tier1 --test runtime
+
+      - name: Test vaeljs-lite-core (tokio-reactor, vael-db)
+        run: cargo test --locked -p vaeljs-lite-core --features tokio-reactor,vael-db --test db --test embedder_host
+
+      - name: Check vaeljs-lite-core and vaeljs-lite (vael-db-all)
+        run: |
+          set -euo pipefail
+          cargo check --locked -p vaeljs-lite-core --features vael-db-all
+          cargo check --locked -p vaeljs-lite --features vael-db-all
+
+      - name: Test standalone embed-lite-tokio example
+        run: CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target" cargo test --locked --manifest-path examples/embed-lite-tokio/Cargo.toml
+
       - name: Test and wasm32 clippy vaeljs-playground-wasm
         run: |
           set -euo pipefail
@@ -380,13 +403,15 @@ jobs:
       - name: Verify QuickJS graph excludes V8, deno_core, tokio, hyper, tar, vaeljs-messaging-core, and vaeljs-lsp
         run: |
           set -euo pipefail
-          lite_tree=$(cargo tree --locked -p vaeljs-lite --prefix none)
           forbidden='^(deno_core|deno_v8|v8|tokio|hyper|tar|vaeljs-messaging-core|vaeljs-lsp) v'
-          if grep -Eq "${forbidden}" <<<"${lite_tree}"; then
-            echo "ERROR: vaeljs-lite graph unexpectedly contains V8, deno_core, tokio, hyper, tar, vaeljs-messaging-core, or vaeljs-lsp" >&2
-            grep -E "${forbidden}" <<<"${lite_tree}" >&2
-            exit 1
-          fi
+          for pkg in vaeljs-lite vaeljs-lite-core; do
+            lite_tree=$(cargo tree --locked -p "${pkg}" --prefix none)
+            if grep -Eq "${forbidden}" <<<"${lite_tree}"; then
+              echo "ERROR: ${pkg} graph unexpectedly contains V8, deno_core, tokio, hyper, tar, vaeljs-messaging-core, or vaeljs-lsp" >&2
+              grep -E "${forbidden}" <<<"${lite_tree}" >&2
+              exit 1
+            fi
+          done
 
       - name: Verify zero normal dependencies in vaeljs-dts and vaeljs-module-policy
         run: |

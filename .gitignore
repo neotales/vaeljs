@@ -1,3 +1,5 @@
 /target/
 /vaeljs-playground-wasm/pkg/
 /vaeljs-playground-wasm/target/
+/examples/embed-v8/target/
+/examples/embed-lite-tokio/target/

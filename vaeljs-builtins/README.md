@@ -61,6 +61,24 @@ assert!(MODULES.iter().any(|m| m.specifier == "vael:path"));
 let _ = (is_windows(), current_dir());
 ```
 
+**Inspect canonical `vael:db` & `vael:db/migrate` factory metadata (`db` feature, opt-in).** Both `vaeljs-core` (`vael-db`) and `vaeljs-lite-core` (opt-in `vael-db`..`vael-db-all`) share the exact same parameterized `db.js` / `db_migrate.js` installers and `.esm.js` wrappers (`vaeljs_builtins::db` is not enabled by the default doctest feature set, so this example uses `rust,ignore`):
+
+```rust,ignore
+use vaeljs_builtins::db::{
+    ESM_SOURCE, EXPORTS, INSTALLER_SOURCE, MIGRATE_ESM_SOURCE, MIGRATE_EXPORTS,
+    MIGRATE_INSTALLER_SOURCE, MIGRATE_SPECIFIER, SPECIFIER,
+};
+
+assert_eq!(SPECIFIER, "vael:db");
+assert_eq!(MIGRATE_SPECIFIER, "vael:db/migrate");
+assert!(EXPORTS.contains(&"openSqlite"));
+assert!(MIGRATE_EXPORTS.contains(&"up"));
+assert!(!INSTALLER_SOURCE.is_empty());
+assert!(!MIGRATE_INSTALLER_SOURCE.is_empty());
+assert!(!ESM_SOURCE.is_empty());
+assert!(!MIGRATE_ESM_SOURCE.is_empty());
+```
+
 ## Scope
 
 `vaeljs-builtins` holds Rust logic, shared ECMAScript factory/wrapper sources, and `BuiltinModule` metadata shared by `vaeljs-core` (V8) and `vaeljs-lite-core` (QuickJS). It uses `#![forbid(unsafe_code)]`, has zero `deno_core` or `rquickjs` dependencies, and performs no host I/O, so it sits in both engine graphs without crossing the engine boundary.
@@ -70,14 +88,14 @@ let _ = (is_windows(), current_dir());
 Each module contributes a `BuiltinModule` descriptor with its canonical `vael:` specifier, exact export names, and `Backend` (`Backend::Rust` or `Backend::Ecmascript`):
 
 * **`Backend::Rust` (`chars`, `os`, `strings`, `uuid`)**: pure Rust implementations with total predicates, target constants, or explicit error results. V8 binds native V8 function objects or host ops; QuickJS exports native QuickJS values and functions from native modules.
-* **`Backend::Ecmascript` (`ansi`, `assert`, `concurrency`, `console`, `error`, `fmt`, `path`, `resilience`, `results`, `slices`, `test`)**: shared ECMAScript factory functions (`ansi.js`, `assert.js`, `concurrency.js`, `console.js`, `error.js`, `fmt.js`, `path.js`, `resilience.js`, `results.js`, `slices.js`, `test.js`) and `.esm.js` re-export wrappers parameterized by engine-supplied host hooks (`getEnv`, `isStdoutTty`, `writeStdout`, `isNativePromise`, `observePromise`, `print`, `isWindows`, `readCwd`, `chars` case mappers, rejection tracking, job/event-loop checks, and optional `createTimer`/`cancelTimer`/`nowMs` timers).
+* **`Backend::Ecmascript` (`ansi`, `assert`, `concurrency`, `console`, `db`, `error`, `fmt`, `path`, `resilience`, `results`, `slices`, `test`)**: shared ECMAScript factory functions (`ansi.js`, `assert.js`, `concurrency.js`, `console.js`, `db.js`, `db_migrate.js`, `error.js`, `fmt.js`, `path.js`, `resilience.js`, `results.js`, `slices.js`, `test.js`) and `.esm.js` re-export wrappers parameterized by engine-supplied host hooks (`getEnv`, `isStdoutTty`, `writeStdout`, `isNativePromise`, `observePromise`, `print`, `isWindows`, `readCwd`, `chars` case mappers, rejection tracking, job/event-loop checks, optional `createTimer`/`cancelTimer`/`nowMs` timers, and database/migration host ops + `isProxy`).
 
 In both engines, the registry entry and the ES module exports share function and class identity while the ES module namespace remains a distinct object (for `vael:console`, the registry entry is the live mutable `globalThis.console` object).
 
 ### Runtime selection & cross-engine surface
 
-* `vaeljs-core` enables `assert`, `console`, `os`, `path`, `test`, and `uuid` unconditionally and `ansi`, `chars`, `concurrency`, `error`, `fmt`, `resilience`, `results`, `slices`, and `strings` in its default feature set.
-* `vaeljs-lite-core` enables `vael-ansi`, `vael-assert`, `vael-chars`, `vael-concurrency`, `vael-console`, `vael-error`, `vael-fmt`, `vael-os`, `vael-path`, `vael-resilience`, `vael-results`, `vael-slices`, `vael-strings`, `vael-test`, and `vael-uuid` in its default feature set; `--no-default-features` removes the `vaeljs-builtins` dependency (and transitive `getrandom`/`uuid`), registry entries, loader entries, and introspection entries.
+* `vaeljs-core` enables `assert`, `console`, `os`, `path`, `test`, and `uuid` unconditionally and `ansi`, `chars`, `concurrency`, `db`, `error`, `fmt`, `resilience`, `results`, `slices`, and `strings` in its default feature set.
+* `vaeljs-lite-core` enables `vael-ansi`, `vael-assert`, `vael-chars`, `vael-concurrency`, `vael-console`, `vael-error`, `vael-fmt`, `vael-os`, `vael-path`, `vael-resilience`, `vael-results`, `vael-slices`, `vael-strings`, `vael-test`, and `vael-uuid` in its default feature set (`vaeljs-builtins/db` is opt-in via `vael-db`..`vael-db-all` on non-`wasm32` targets); `--no-default-features` removes the `vaeljs-builtins` dependency (and transitive `getrandom`/`uuid`), registry entries, loader entries, and introspection entries.
 * `vaeljs-builtins` itself has no default module features.
 
 ### Module contracts
@@ -91,6 +109,7 @@ In both engines, the registry entry and the ES module exports share function and
 * **`vael:results`** (`results`, implies `error`): 23 exports — anti-Thenable `Result` (`Ok`/`Fail`), `.value`, `.valueOrThrow`, `.valueOr`, `.tuple` + `[Symbol.iterator]`, `gen`/`step` with `using`/`await using` cleanup, and async-first `tryCatch`/`all`/`allSettled`/`partition` plus `*Sync` counterparts.
 * **`vael:concurrency`** (`concurrency`, implies `error`, `results`): 19 exports (`CancellationSource`/`CancellationSignal`/`linkSignals`, `Scope`/`scoped`/`Task`, `all`/`map`/`allSettled`/`race`/`raceOk`, `Deferred`, `Semaphore`, `Mutex`, `Latch`, `Queue`, `sleep`, `timeout`, `hasTimers`). Optional `{ createTimer, cancelTimer }` host hooks power `sleep`, `timeout`, and `CancellationSignal.timeout`; when absent (e.g., `wasm32` / `vaeljs-playground-wasm` or builds without `timers`), timer operations reject with `VAEL_CONCURRENCY_NO_TIMER`.
 * **`vael:resilience` & `vael:resilience/http`** (`resilience`, implies `error`, `results`, `concurrency`): 12 exports on `vael:resilience` (`Pipeline`, `Policy` with `retry`/`timeout`/`breaker`/`bulkhead`/`rateLimit`/`hedge`/`fallback`, `CircuitBreaker` consecutive & rate, `Bulkhead`, `RateLimiter` `tokenBucket` & `fixedWindow`, `Delay`, `SystemClock`/`ManualClock`, `retry`/`retrySync`, `outcomeToResult`) plus 3 exports on `vael:resilience/http` (`retryStatus`, `retryAfter`, `mayRetryMethod`), with an optional monotonic `nowMs` host hook.
+* **`vael:db` & `vael:db/migrate`** (`db`): shared parameterized JS query builders, `sql` tagged templates, `Database`/`Connection`/`Transaction`/`Savepoint` wrappers, `DbError`, and SQL migration helpers (`open`, `openSqlite`, `select`, `insertInto`, `update`, `deleteFrom`, `table`, `col`, `func`, `sql`, plus `loadMigrations`, `status`, `plan`, `up`, `down`, `verify`, `reconcile`, `flatten`) wired to native database/migration host ops and an `isProxy` predicate in `vaeljs-core` and opt-in `vaeljs-lite-core`.
 
 #### `vael:chars`
 
@@ -145,6 +164,7 @@ All module features are opt-in (`default = []`):
 | `chars` | No | `vael:chars` Rust Unicode 16.0 predicates and case mappers (`unicode-general-category`) |
 | `concurrency` | No | `vael:concurrency` structured concurrency, cancellation, and sync primitives (implies `error`, `results`) |
 | `console` | No | `vael:console` ECMAScript installer, ESM wrapper, and descriptor |
+| `db` | No | `vael:db` and `vael:db/migrate` parameterized ECMAScript installers, ESM wrappers, and descriptors |
 | `error` | No | `vael:error` tagged errors, `Panic`, cause chains, and formatting |
 | `fmt` | No | `vael:fmt`, `vael:fmt/printf`, `vael:fmt/inspect`, `vael:fmt/strip-ansi-code`, `vael:fmt/bytes`, `vael:fmt/duration` |
 | `os` | No | `vael:os` Rust build-target `platform` and `arch` constants |

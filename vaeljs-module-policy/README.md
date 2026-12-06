@@ -45,6 +45,31 @@ assert!(is_path_specifier("./mod.ts"));
 assert!(!is_path_specifier("vael:fs"));
 ```
 
+**Define and validate engine-neutral embedder host modules (`host` module, zero dependencies, `wasm32`-compatible).** Both `vaeljs-core` (V8) and `vaeljs-lite-core` (QuickJS) re-export `vaeljs_module_policy::host` (`HostModule`, `HostValue`, `HostBigInt`, `HostError`, `HostCallContext`, `HostMarshalLimits`, `JsFunctionHandle`) so host plugins compile identically against either runtime with zero extra dependencies:
+
+```rust
+use vaeljs_module_policy::host::{
+    HostError, HostMarshalLimits, HostModule, HostValue, JsFunctionHandle, validate_host_modules,
+};
+
+let module = HostModule::new("vael:tasks")
+    .with_sync_fn("ping", |_ctx, args| {
+        let who = args.first().and_then(HostValue::as_str).unwrap_or("world");
+        Ok(HostValue::String(format!("pong:{who}")))
+    })
+    .with_esm_wrapper(
+        r#"
+        import * as native from "vael-host-native:vael:tasks";
+        export const ping = native.ping;
+        "#,
+    );
+
+validate_host_modules([&module], ["vael:fs", "vael:cron"]).unwrap();
+assert_eq!(HostMarshalLimits::default().max_depth, 64);
+assert_eq!(JsFunctionHandle::from_raw(1).unwrap().as_raw(), 1);
+assert_eq!(HostError::with_code("E_BAD", "invalid").code.as_deref(), Some("E_BAD"));
+```
+
 **Erase TypeScript syntax while preserving source positions (`typescript` feature) and expand test globs (`test-glob` feature).**
 
 ```rust
@@ -59,11 +84,12 @@ assert!(!js.contains(": number"));
 
 ## Scope
 
-`vaeljs-module-policy` holds the module-classification and stripping decisions shared by both `vaeljs-core` (V8) and `vaeljs-lite-core` (QuickJS) so both runtimes accept and reject the exact same module extensions, package-boundary rules, and TypeScript syntax with identical diagnostics:
+`vaeljs-module-policy` holds the module-classification, stripping, and embedder host-plugin contract shared by both `vaeljs-core` (V8) and `vaeljs-lite-core` (QuickJS) so both runtimes accept and reject the exact same module extensions, package-boundary rules, TypeScript syntax, and `HostModule` / `HostValue` plugin contracts with identical diagnostics:
 
 * **Zero engine dependencies:** Carries `#![forbid(unsafe_code)]` and zero `v8`, `deno_core`, or `rquickjs` dependencies.
-* **Zero dependencies by default:** With `default = []`, `module_format`, `package_module_format`, and `is_path_specifier` have zero external dependencies and perform zero I/O.
-* **Runtime separation:** Reading files, loading modules, and raising JS errors remain in each runtime crate.
+* **Zero dependencies by default (`wasm32`-compatible):** With `default = []`, `module_format`, `package_module_format`, `is_path_specifier`, and the entire `host` module (`HostModule`, `HostValue`, `HostBigInt`, `HostError`, `HostMarshalLimits`, `JsFunctionHandle`, `validate_host_specifier`, `validate_host_op_name`, `validate_host_modules`) have zero external dependencies, perform zero I/O, and compile identically on `wasm32-unknown-unknown`.
+* **Fail-closed host validation:** `validate_host_specifier` rejects reserved schemes (`file:`, `http:`, `https:`, `data:`, `blob:`, `npm:`, `jsr:`, `gh:`, `github:`, `node:`, `vael-host-native:`) and path traversal, `validate_host_op_name` rejects JS reserved/hazardous names (`__proto__`, `constructor`, `prototype`, `eval`, `arguments`), and `validate_host_modules` blocks built-in shadowing unless `allow_override_builtin(true)` is set.
+* **Runtime separation:** Reading files, loading modules, marshaling engine values, and raising JS errors remain in each runtime crate.
 
 ## Features
 

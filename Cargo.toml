@@ -19,7 +19,7 @@ members = [
 ]
 # The excluded crates are standalone packages; they must not
 # inherit this workspace's manifest or lint configuration.
-exclude = ["fuzz", "vaeljs-playground-wasm"]
+exclude = ["fuzz", "vaeljs-playground-wasm", "examples/embed-v8", "examples/embed-lite-tokio"]
 # The V8 runtime is the default build. QuickJS crates are opt-in with `-p`, so
 # `cargo build`, `cargo test`, and `cargo clippy` without a package selection do
 # not compile QuickJS or put `rquickjs` in the default dependency graph.

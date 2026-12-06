@@ -68,6 +68,79 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+**Embed host plugins (`HostModule`), multi-turn sessions, and stream/heap controls.** Register synchronous or async Rust ops without importing `deno_core` or `v8`, keep the isolate alive across `load_file` / `load_source` / `call_function` / `call_export` / `release_function`, capture stdout/stderr, and bound V8's heap. See [`../EMBEDDING.md`](../EMBEDDING.md) and [`examples/embed-v8/`](../examples/embed-v8/README.md).
+
+```rust,no_run
+use std::io;
+use std::sync::{Arc, Mutex};
+use vaeljs_core::{
+    HostError, HostModule, HostValue, JsFunctionHandle, Runtime, RuntimeOptions,
+};
+
+#[derive(Clone, Default)]
+struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for SharedBuffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn main() -> Result<(), vaeljs_core::Error> {
+    let callbacks: Arc<Mutex<Vec<JsFunctionHandle>>> = Arc::new(Mutex::new(Vec::new()));
+    let reg = Arc::clone(&callbacks);
+
+    let tasks = HostModule::new("vael:tasks")
+        .with_sync_fn("register", move |_ctx, args| {
+            let Some(HostValue::Function(cb)) = args.into_iter().next() else {
+                return Err(HostError::type_error("register requires a function"));
+            };
+            reg.lock().unwrap().push(cb);
+            Ok(HostValue::Undefined)
+        })
+        .with_async_fn("greetAsync", |_ctx, args| async move {
+            let who = args.first().and_then(HostValue::as_str).unwrap_or("world");
+            Ok(HostValue::String(format!("hello, {who}")))
+        })
+        .with_esm_wrapper(
+            r#"
+            import * as native from "vael-host-native:vael:tasks";
+            export function register(fn) { native.register(fn); }
+            export async function greet(who) { return await native.greetAsync(who); }
+            "#,
+        );
+
+    let stdout = SharedBuffer::default();
+    let options = RuntimeOptions::new()
+        .with_host_module(tasks)
+        .with_stdout(stdout)
+        .with_force_tty(false)
+        .with_memory_limit(128 * 1024 * 1024);
+
+    let mut runtime = Runtime::with_options(options)?;
+    let loaded = runtime.load_source(
+        "session.ts",
+        r#"
+        import { greet, register } from "vael:tasks";
+        register(async (name: string) => await greet(name));
+        export function version(): number { return 1; }
+        "#,
+    )?;
+
+    assert_eq!(runtime.call_export(&loaded, "version", vec![])?, HostValue::Int(1));
+    let cb = callbacks.lock().unwrap().pop().unwrap();
+    let out = runtime.call_function(cb, vec![HostValue::String("vael".into())])?;
+    assert_eq!(out, HostValue::String("hello, vael".into()));
+    runtime.release_function(cb);
+    Ok(())
+}
+```
+
 **Run `vael:test` suites and inspect structured results.** `Runtime::run_tests` runs registered tests with a bounded event-loop settle check and returns a `TestReport`.
 
 ```rust,no_run
@@ -86,7 +159,8 @@ fn main() -> Result<(), vaeljs_core::Error> {
 
 `vaeljs-core` is the embeddable V8 runtime backing [`vaeljs`](https://github.com/neotales/vaeljs/blob/dev/vaeljs/README.md) (`vjs`).
 
-* **V8 + Tokio + Hyper:** Uses `deno_core` (`0.413.0`), owns a multi-thread Tokio driver (for V8 GC tasks, `vael:cron`, `vael:http`, `vael:db`, async `vael:crypto`, async `vael:archive`, async `vael:ssh`, and messaging pools) plus a current-thread Tokio runtime for isolate execution. `Runtime` is single-use and single-threaded per isolate.
+* **V8 + Tokio + Hyper:** Uses `deno_core` (`0.413.0`), owns a multi-thread Tokio driver (for V8 GC tasks, `vael:cron`, `vael:http`, `vael:db`, async `vael:crypto`, async `vael:archive`, async `vael:ssh`, and messaging pools) plus a current-thread Tokio runtime for isolate execution. `Runtime` is single-threaded per isolate and supports either single-shot (`run_file` / `run_url` / `run_source` / `run_tests`) or multi-turn session (`load_file` / `load_source` / `call_function` / `call_export` / `release_function`) execution.
+* **Shared Embedder Host Plugin API:** Shares `HostModule`, `HostValue`, `HostError`, `HostMarshalLimits`, and `JsFunctionHandle` (from [`vaeljs-module-policy`](../vaeljs-module-policy/README.md)) identically with [`vaeljs-lite-core`](../vaeljs-lite-core/README.md). Supports `with_stdout`, `with_stderr`, `with_force_tty`, and non-aborting `with_memory_limit` (`8 MiB` floor, +4 MiB emergency unwind grace returning `Error::MemoryLimitExceeded`). See [`../EMBEDDING.md`](../EMBEDDING.md).
 * **Shared policy & built-ins:** Shares `vaeljs-module-policy`, `vaeljs-builtins`, `vaeljs-std`, `vaeljs-node-core`, `vaeljs-manifest`, `vaeljs-remote`, and `vaeljs-npm` with `vaeljs-lite-core`.
 * **Built-in `vael:*` surface:** Core modules (`vael:age`, `vael:assert`, `vael:console`, `vael:cron`, `vael:crypto` sync + `*Async`, `vael:fs`, `vael:fs/acl`, `vael:os`, `vael:os/dirs`, `vael:path`, `vael:ssh` async-first + `*Sync`, `vael:stdio`, `vael:test`, `vael:uuid`, `vael:uuid/v4`, `vael:uuid/v7`) plus feature-gated `vael:ansi`, `vael:archive`, `vael:chars`, `vael:concurrency`, `vael:db` / `vael:db/migrate`, `vael:error`, `vael:exec`, `vael:fetch`, `vael:fmt` (+ 5 subpaths), `vael:http`, `vael:resilience` / `vael:resilience/http`, `vael:results`, `vael:slices`, `vael:strings`, `vael:template`, and opt-in `vael:redis`, `vael:nats`, `vael:amqp`. Default builds expose `38` `vael:*` and `39` `node:*` compatibility specifiers (`77` default; `80` total with all 3 opt-in messaging modules).
 * **`Vael` global:** Frozen global with `Vael.engine === "vael"`, `Vael.getBuiltInModulesList()`, and `Vael.getBuiltInModule(specifier)`. Canonical `vael:`/`node:` specifiers cannot be shadowed by `vael.jsonc` or `package.json`.
@@ -125,9 +199,11 @@ fn main() -> Result<(), vaeljs_core::Error> {
 
 ## Limitations
 
+* **Native-only (not `wasm32`):** V8 (`deno_core`) and Tokio require native OS targets. For `wasm32-unknown-unknown`, use [`vaeljs-lite-core`](../vaeljs-lite-core/README.md) (see the [Wasm compatibility matrix](../EMBEDDING.md#5-explicit-wasm-wasm32-unknown-unknown-compatibility-matrix)).
 * **Not a sandbox:** Local and remote modules run with the host process's filesystem and network authority; `RemoteOptions` is not SSRF protection or a host allowlist.
+* **Memory limit caveats:** `with_memory_limit` bounds V8's managed JS heap (not Rust heap allocations inside host ops or Tokio buffers); a single monolithic JS allocation far larger than `limit + 4 MiB` can still hit V8's internal OOM handler.
 * **No non-erasable TypeScript, JSX, or type checking:** `enum`, `namespace`, parameter properties, `.tsx`, `.jsx`, `.cts`, `.cjs`, `.d.ts`, Wasm, and native addons are rejected.
-* **Single-use runtime:** Calling a second entry module returns `Error::RuntimeConsumed`; cancelling `run_file_async` after preflight also consumes the runtime.
+* **Single-shot vs session exclusivity:** Calling a second `run_*` entry (or mixing `run_*` with `load_*`) returns `Error::RuntimeConsumed`; cancelling `run_file_async` after preflight also consumes the runtime.
 
 ## Verification
 
