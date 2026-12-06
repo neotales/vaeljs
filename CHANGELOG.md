@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.6] - 2026-12-06
+
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.6` introduces the shared engine-neutral **Embedder Host Plugin API** across `vaeljs-core` and `vaeljs-lite-core`, expands default `vjs-lite` to **62 built-in modules (32 `vael:*` + 30 `node:*`)** with unified zero-Tokio `HostReactor` async parity and opt-in `tokio-reactor` / `vael-db*` features, achieves 100% JSDoc `@example` coverage across all TypeScript declarations, and documents explicit `wasm32` compatibility matrices. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`.
+
+### Added
+
+- **Shared Embedder Host Plugin API (`vaeljs-module-policy`, `vaeljs-core`, `vaeljs-lite-core`):**
+  - Added the engine-neutral host plugin contract in `vaeljs_module_policy::host` (`HostModule`, `HostValue`, `HostBigInt`, `HostError`, `HostCallContext`, `HostMarshalLimits`, `JsFunctionHandle`, `HostModuleValidationError`), re-exported identically at the crate root and `::host` module of both `vaeljs-core` and `vaeljs-lite-core`.
+  - Added declarative sync/async native ops (`with_sync_fn`, `with_async_fn`), `with_esm_wrapper` facades backed by isolated `"vael-host-native:<specifier>"` bridges, opt-in `allow_override_builtin(true)`, and `Vael.getBuiltInModulesList()` / `Vael.getBuiltInModule()` introspection for canonical `vael:*` host modules.
+  - Added multi-turn session methods (`load_file`, `load_source`, `call_function`, `call_export`, `release_function`, `exit_code`, and `*_async` counterparts) with unified `Arc<Mutex<W>>` `with_stdout` / `with_stderr` / `with_force_tty` sinks (intercepting `console`, `vael:fmt`, `vael:test`, `vael:stdio`, `vael:ansi`, `node:process`, and `node:tty`), non-aborting `with_memory_limit` on V8 (`near_heap_limit_callback` with 8 MiB floor and +4 MiB grace), and deterministic `MemoryLimitedAllocator` OOM detection (plus `with_max_stack_size` and `with_interrupt_budget`) on QuickJS.
+  - Added `EMBEDDING.md` and standalone unshipped reference examples (`examples/embed-v8/`, `examples/embed-lite-tokio/`).
+- **VaelJS Lite Async Parity & Opt-In Tokio / `vael:db` (`vaeljs-lite-core`, `vaeljs-lite`, `vaeljs-dbapi`, `vaeljs-builtins`):**
+  - Added unified zero-Tokio `HostReactor` (`std::sync::{Mutex, Condvar}` + bounded `WorkerPool` + `TimerQueue`), bringing async parity to `vaeljs-std` modules (`vael:fetch`, `vael:ssh`, `vael:archive`, `vael:crypto`, `vael:exec` + `ChildProcess`, `vael:test { timeout }`) and Node.js compatibility modules (`node:timers`, `node:timers/promises`, `node:fs/promises`, async `node:zlib`, `node:crypto`, `node:child_process.execFile`).
+  - Expanded default `vjs-lite` to **62 built-in modules (32 `vael:*` + 30 `node:*`)** and retired 9 `.lite.d.ts` / `-lite.d.ts` declaration split files (`vael/archive.lite.d.ts`, `vael/crypto-lite.d.ts`, `vael/exec.lite.d.ts`, `vael/fetch.lite.d.ts`, `vael/ssh.lite.d.ts`, `node/child_process-lite.d.ts`, `node/crypto-lite.d.ts`, `node/fs-lite.d.ts`, `node/zlib-lite.d.ts`).
+  - Extracted shared `vael:db` AST validation/building (`vaeljs-dbapi/src/ast.rs`) and JS built-ins (`vaeljs-builtins/src/db.js`, `db.esm.js`, `db_migrate.js`, `db_migrate.esm.js`), and added off-by-default opt-in `tokio-reactor` (`RuntimeOptions::with_tokio_handle`) and `vael-db`..`vael-db-all` features on `vaeljs-lite-core` (preserving zero-Tokio defaults for `vaeljs-lite-core` and `vjs-lite`).
+- **100% JSDoc `@example` Coverage & Wasm Compatibility Documentation (`vaeljs-dts`, `README.md`, `EMBEDDING.md`, crate READMEs):**
+  - Added TypeScript `@example` code blocks to every exported function, method, constructor, and namespace callable across all `vael:*` and `node:*` declarations, enforced by `every_exported_function_and_method_has_jsdoc_example` in `vaeljs-dts/tests/dts_consistency.rs`.
+  - Documented explicit `wasm32-unknown-unknown` compatibility matrices across `README.md`, `EMBEDDING.md`, and crate READMEs.
+
+### Security
+
+- **Host Boundary, Marshaling & Secret Hygiene (`vaeljs-module-policy`, `vaeljs-core`, `vaeljs-lite-core`, `vaeljs-dbapi`):**
+  - Enforced fail-closed referrer locking so `"vael-host-native:<specifier>"` is resolvable solely by its matching `HostModule` ESM wrapper, and rejected unregistered `HostModule` specifiers, `HostModule` entry-name collisions, `SharedArrayBuffer` / detached buffers, `Proxy` objects, own accessor descriptors, and cycles across the JS ↔ Rust boundary.
+  - Added prototype-pollution-free array/object marshaling with NUL-key preservation, RAII `JsFunctionHandle` rollback on partial marshaling errors, `O(1)` BigInt magnitude bounds prior to decimal stringification, and recursive zeroization of transient `vael:db` / `vael:db/migrate` DSN and configuration JSON buffers.
+- **Supply-Chain (`Cargo.lock`):**
+  - Downgraded yanked transitive dependency `pretty-hex` (`0.4.3` → `0.4.2`).
+
+### Fixed
+
+- **Cross-Runtime & Platform Parity (`vaeljs-core`, `vaeljs-lite-core`):**
+  - Aligned `node:tty.isatty` with custom stdout/stderr sinks and `with_force_tty`, aligned `exit_code()` / process exit behavior across runtimes, fixed Windows `vael:exec` parity, and resolved `clippy::needless_return` on `wasm32`.
+
 ## [0.0.0-alpha.5] - 2026-12-05
 
 > **Alpha Pre-Release Notice:** `v0.0.0-alpha.5` adds 5 shared built-in modules (`vael:error`, `vael:results`, `vael:concurrency`, `vael:resilience`, `vael:resilience/http`) bringing totals to **80 V8 modules (41 `vael:*` + 39 `node:*`)** and **59 Lite modules (32 `vael:*` + 27 `node:*`)**, introduces zero-Tokio native QuickJS timers in `vaeljs-lite-core`, and marks the first automated `crates.io` OIDC Trusted Publishing release across all 15 workspace crates. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`.
@@ -210,7 +242,8 @@ Unpublished release tag superseded by [`0.0.0-alpha.3`](#000-alpha3---2026-12-03
 - Pre-release APIs across Rust crates and `vael:*` modules may change before `0.1.0` and `1.0.0`.
 - **Explicitly deferred beyond `0.0.0-alpha.0`:** crates.io publishing (`publish = false`), network DB drivers (Postgres, MySQL, MariaDB, and SQL Server remain feature-deferred), `vael:os/dirs`, `vael:fs/acl`, `vael:archive`, `vjs lsp`, and cute dragon mascot / logo assets.
 
-[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.5...HEAD
+[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.6...HEAD
+[0.0.0-alpha.6]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.5...v0.0.0-alpha.6
 [0.0.0-alpha.5]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.4...v0.0.0-alpha.5
 [0.0.0-alpha.4]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.3...v0.0.0-alpha.4
 [0.0.0-alpha.3]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.2...v0.0.0-alpha.3
