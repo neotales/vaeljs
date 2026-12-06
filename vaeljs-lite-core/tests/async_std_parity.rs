@@ -171,19 +171,106 @@ fn exec_async_commands_spawn_child_process_lock_file_and_runtime_drop() {
     let pid_file = dir.path().join("spawned.pid");
     let bin_dir = dir.path().join("bin");
     fs::create_dir_all(&bin_dir).expect("bin dir");
+
+    #[cfg(windows)]
+    let helper_bin = bin_dir.join("vael-test-helper.cmd");
+    #[cfg(not(windows))]
     let helper_bin = bin_dir.join("vael-test-helper");
-    fs::write(&helper_bin, "#!/bin/sh\necho helper-ok\n").expect("write helper");
-    #[cfg(unix)]
+    #[cfg(windows)]
+    fs::write(&helper_bin, "@echo helper-ok\r\n").expect("write helper");
+    #[cfg(not(windows))]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mut perms = fs::metadata(&helper_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&helper_bin, perms).unwrap();
+        fs::write(&helper_bin, "#!/bin/sh\necho helper-ok\n").expect("write helper");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut perms = fs::metadata(&helper_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&helper_bin, perms).unwrap();
+        }
     }
+
+    #[cfg(windows)]
+    let json_helper = bin_dir.join("vael-json-helper.cmd");
+    #[cfg(windows)]
+    fs::write(&json_helper, "@echo {\"k\":7}\r\n").expect("write json helper");
+    #[cfg(windows)]
+    let pipe_helper = bin_dir.join("vael-pipe-helper.cmd");
+    #[cfg(windows)]
+    fs::write(
+        &pipe_helper,
+        "@echo off\r\nset /p line=\r\necho out:%line%\r\necho err:%line%>&2\r\n",
+    )
+    .expect("write pipe helper");
 
     let lock_js = serde_json::to_string(lock_path.to_str().unwrap()).unwrap();
     let bin_dir_js = serde_json::to_string(bin_dir.to_str().unwrap()).unwrap();
-    let pid_file_js = serde_json::to_string(pid_file.to_str().unwrap()).unwrap();
+
+    #[cfg(windows)]
+    let (
+        shell_js,
+        exec_args_js,
+        run_args_js,
+        text_args_js,
+        lines_args_js,
+        json_cmd_js,
+        json_args_js,
+        pipe_cmd_js,
+        pipe_args_js,
+        sleeper_cmd_js,
+        sleeper_args_js,
+        kill_call,
+        expected_suffix_js,
+    ) = (
+        serde_json::to_string("cmd").unwrap(),
+        serde_json::to_string(&["/C", "echo async-exec"]).unwrap(),
+        serde_json::to_string(&["/C", "exit /b 0"]).unwrap(),
+        serde_json::to_string(&["/C", "echo hello-text"]).unwrap(),
+        serde_json::to_string(&["/C", "echo a& echo b"]).unwrap(),
+        serde_json::to_string(json_helper.to_str().unwrap()).unwrap(),
+        "[]",
+        serde_json::to_string(pipe_helper.to_str().unwrap()).unwrap(),
+        "[]",
+        serde_json::to_string("ping").unwrap(),
+        serde_json::to_string(&["-n", "31", "127.0.0.1"]).unwrap(),
+        "sleeper.kill();",
+        serde_json::to_string("vael-test-helper.cmd").unwrap(),
+    );
+
+    #[cfg(not(windows))]
+    let (
+        shell_js,
+        exec_args_js,
+        run_args_js,
+        text_args_js,
+        lines_args_js,
+        json_cmd_js,
+        json_args_js,
+        pipe_cmd_js,
+        pipe_args_js,
+        sleeper_cmd_js,
+        sleeper_args_js,
+        kill_call,
+        expected_suffix_js,
+    ) = (
+        serde_json::to_string("sh").unwrap(),
+        serde_json::to_string(&["-c", "printf 'async-exec'"]).unwrap(),
+        serde_json::to_string(&["-c", "exit 0"]).unwrap(),
+        serde_json::to_string(&["-c", "printf 'hello-text'"]).unwrap(),
+        serde_json::to_string(&["-c", "printf 'a\\nb\\n'"]).unwrap(),
+        serde_json::to_string("sh").unwrap(),
+        serde_json::to_string(&["-c", "printf '{\"k\":7}'"]).unwrap(),
+        serde_json::to_string("sh").unwrap(),
+        serde_json::to_string(&[
+            "-c",
+            "read line; echo \"out:$line\"; echo \"err:$line\" >&2",
+        ])
+        .unwrap(),
+        serde_json::to_string("sh").unwrap(),
+        serde_json::to_string(&["-c", "sleep 30"]).unwrap(),
+        "sleeper.kill(\"SIGTERM\");",
+        serde_json::to_string("vael-test-helper").unwrap(),
+    );
 
     let mut runtime = Runtime::new().expect("runtime");
     runtime
@@ -204,26 +291,28 @@ import {{
 }} from "vael:exec";
 
 const [out, status, foundOne, foundAll, textOut, linesOut, jsonOut] = await Promise.all([
-    exec("sh", ["-c", "printf 'async-exec'"]),
-    run("sh", ["-c", "exit 0"]),
+    exec({shell_js}, {exec_args_js}),
+    run({shell_js}, {run_args_js}),
     which("vael-test-helper", {{ prependPath: {bin_dir_js} }}),
     whichAll("vael-test-helper", {{ prependPath: {bin_dir_js} }}),
-    cmd("sh", ["-c", "printf 'hello-text'"]).text(),
-    cmd("sh", ["-c", "printf 'a\\nb\\n'"]).lines(),
-    cmd("sh", ["-c", "printf '{{\"k\":7}}'"]).json(),
+    cmd({shell_js}, {text_args_js}).text(),
+    cmd({shell_js}, {lines_args_js}).lines(),
+    cmd({json_cmd_js}, {json_args_js}).json(),
 ]);
-if (out.text() !== "async-exec" || !out.success) throw new Error("exec() mismatch");
+if (out.text().trim() !== "async-exec" || !out.success) throw new Error("exec() mismatch");
 if (!status.success || status.code !== 0) throw new Error("run() mismatch");
-if (!foundOne || !foundOne.endsWith("vael-test-helper")) throw new Error("which() mismatch");
+if (!foundOne || !foundOne.toLowerCase().endsWith({expected_suffix_js})) {{
+    throw new Error(`which() mismatch: ${{foundOne}}`);
+}}
 if (!Array.isArray(foundAll) || foundAll.length < 1) throw new Error("whichAll() mismatch");
-if (textOut !== "hello-text") throw new Error("cmd().text() mismatch");
+if (textOut.trim() !== "hello-text") throw new Error("cmd().text() mismatch");
 if (linesOut.join(",") !== "a,b") throw new Error("cmd().lines() mismatch");
 if (jsonOut.k !== 7) throw new Error("cmd().json() mismatch");
 
 const pf = new PathFinder();
-pf.set("sh", {{ name: "sh", executable: "sh" }});
-const foundSh = await pf.findExe("sh");
-if (typeof foundSh !== "string" || foundSh.length === 0) throw new Error("PathFinder.findExe");
+pf.set({shell_js}, {{ name: {shell_js}, executable: {shell_js} }});
+const foundShell = await pf.findExe({shell_js});
+if (typeof foundShell !== "string" || foundShell.length === 0) throw new Error("PathFinder.findExe");
 
 {{
     await using lock = await lockFile({lock_js}, {{ create: true, mode: "exclusive" }});
@@ -231,7 +320,7 @@ if (typeof foundSh !== "string" || foundSh.length === 0) throw new Error("PathFi
 }}
 
 // Spawn ChildProcess with piped stdio and verify read/write/waitWithOutput/kill/[Symbol.asyncDispose].
-const child = spawn("sh", ["-c", "read line; echo \"out:$line\"; echo \"err:$line\" >&2"], {{
+const child = spawn({pipe_cmd_js}, {pipe_args_js}, {{
     stdin: "piped",
     stdout: "piped",
     stderr: "piped",
@@ -258,8 +347,8 @@ await child[Symbol.asyncDispose]();
 
 // Spawned child waitWithOutput & kill + await using cleanup
 {{
-    await using sleeper = spawn("sh", ["-c", "sleep 30"], {{ stdout: "piped", stderr: "piped" }});
-    sleeper.kill("SIGTERM");
+    await using sleeper = spawn({sleeper_cmd_js}, {sleeper_args_js}, {{ stdout: "piped", stderr: "piped" }});
+    {kill_call}
     const killedOut = await sleeper.output();
     if (killedOut.success) throw new Error("killed sleeper should not succeed");
 }}
@@ -269,6 +358,27 @@ await child[Symbol.asyncDispose]();
         .expect("exec async parity");
 
     // Verify Runtime::drop kills and reaps any undisposed live ChildProcess.
+    #[cfg(windows)]
+    let (drop_cmd_js, drop_args_js, wait_iters) = {
+        let escaped_pid_path = pid_file.to_str().unwrap().replace('\'', "''");
+        let ps_script =
+            format!("[IO.File]::WriteAllText('{escaped_pid_path}', $PID); Start-Sleep -Seconds 60");
+        (
+            serde_json::to_string("powershell").unwrap(),
+            serde_json::to_string(&["-NoProfile", "-Command", &ps_script]).unwrap(),
+            500,
+        )
+    };
+    #[cfg(not(windows))]
+    let (drop_cmd_js, drop_args_js, wait_iters) = {
+        let escaped_pid_path = pid_file.to_str().unwrap().replace('\'', "'\\''");
+        let sh_script = format!("echo $$ > '{escaped_pid_path}'; exec sleep 60");
+        (
+            serde_json::to_string("sh").unwrap(),
+            serde_json::to_string(&["-c", &sh_script]).unwrap(),
+            50,
+        )
+    };
     {
         let mut drop_rt = Runtime::new().expect("drop runtime");
         drop_rt
@@ -277,15 +387,14 @@ await child[Symbol.asyncDispose]();
                 &format!(
                     r#"
 import {{ spawn }} from "vael:exec";
-const c = spawn("sh", ["-c", `echo $$ > {pid}; exec sleep 60`]);
+const c = spawn({drop_cmd_js}, {drop_args_js});
 globalThis.__keptChild = c;
 "#,
-                    pid = pid_file.to_str().unwrap(),
                 ),
             )
             .expect("spawn kept child");
-        // Wait briefly for `echo $$` to write pid before Runtime::drop kills it.
-        for _ in 0..50 {
+        // Wait briefly for the child to write its pid before Runtime::drop kills it.
+        for _ in 0..wait_iters {
             if pid_file.exists() && !fs::read_to_string(&pid_file).unwrap().trim().is_empty() {
                 break;
             }
@@ -295,6 +404,7 @@ globalThis.__keptChild = c;
     let pid_text = fs::read_to_string(&pid_file).expect("pid file");
     let pid_num: i32 = pid_text.trim().parse().expect("pid int");
     // Give the kernel a brief moment if needed, though ChildInner::dispose_blocking waits synchronously.
+    #[cfg(target_os = "linux")]
     assert!(
         !std::path::Path::new(&format!("/proc/{pid_num}")).exists()
             || fs::read_to_string(format!("/proc/{pid_num}/stat"))
@@ -302,7 +412,30 @@ globalThis.__keptChild = c;
                 .unwrap_or(true),
         "spawned child {pid_num} was not killed & reaped on Runtime::drop"
     );
-    let _ = pid_file_js;
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid_num.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(
+            !alive,
+            "spawned child {pid_num} was not killed & reaped on Runtime::drop"
+        );
+    }
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid_num}"), "/NH"])
+            .output()
+            .expect("tasklist");
+        let listing = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !listing.contains(&pid_num.to_string()),
+            "spawned child {pid_num} was not killed & reaped on Runtime::drop: {listing}"
+        );
+    }
 }
 
 #[cfg(all(feature = "vael-fetch", feature = "vael-test", feature = "timers"))]

@@ -417,6 +417,37 @@ export function captureThirdFn() {
     );
 }
 
+#[test]
+fn memory_limit_inside_iife_returns_memory_limit_exceeded() {
+    let mut mem_rt =
+        Runtime::with_options(RuntimeOptions::new().with_memory_limit(8 * 1024 * 1024))
+            .expect("mem_rt");
+    let oom_err = mem_rt
+        .run_source(
+            "oom_iife.js",
+            "(function() { const a = []; while (true) a.push(new Uint8Array(65536)); })();",
+        )
+        .expect_err("oom inside iife must abort");
+    assert!(
+        matches!(oom_err, Error::MemoryLimitExceeded),
+        "expected MemoryLimitExceeded, got {oom_err:?}"
+    );
+}
+
+#[test]
+fn explicit_throw_null_under_memory_limit_returns_module_error() {
+    let mut mem_rt =
+        Runtime::with_options(RuntimeOptions::new().with_memory_limit(8 * 1024 * 1024))
+            .expect("mem_rt");
+    let err = mem_rt
+        .run_source("throw_null.js", "throw null;")
+        .expect_err("throw null must fail");
+    assert!(
+        matches!(&err, Error::Module { message, .. } if message.contains("null")),
+        "expected Error::Module containing \"null\", got {err:?}"
+    );
+}
+
 #[cfg(feature = "manifest")]
 #[test]
 fn host_module_cannot_be_shadowed_by_manifest() {

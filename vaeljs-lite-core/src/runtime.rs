@@ -5,9 +5,12 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
+use std::ptr;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use rquickjs::allocator::{Allocator, RustAllocator};
 use rquickjs::function::{Args, Opt};
 use rquickjs::{
     CatchResultExt, CaughtError, Context, Ctx, Function, Module, Object, Persistent, Promise,
@@ -926,6 +929,124 @@ enum LifecycleState {
 
 static NEXT_RUNTIME_ID: AtomicUsize = AtomicUsize::new(1);
 
+/// QuickJS heap allocator wrapper enforcing an exact byte ceiling and
+/// recording OOM deterministically across all platforms and error fallbacks.
+struct MemoryLimitedAllocator {
+    inner: RustAllocator,
+    used: usize,
+    limit: usize,
+    oom_flag: Arc<AtomicBool>,
+}
+
+impl MemoryLimitedAllocator {
+    fn new(limit: usize, oom_flag: Arc<AtomicBool>) -> Self {
+        Self {
+            inner: RustAllocator,
+            used: 0,
+            limit,
+            oom_flag,
+        }
+    }
+
+    fn record_oom(&self) -> *mut u8 {
+        self.oom_flag.store(true, Ordering::Release);
+        ptr::null_mut()
+    }
+}
+
+// SAFETY: Every allocation delegates to `rquickjs::allocator::RustAllocator`,
+// tracks usable byte counts against `limit`, preserves the C `realloc`
+// contract on failure (leaving the old pointer valid), and uses
+// `RustAllocator::usable_size` for all allocated pointers.
+unsafe impl Allocator for MemoryLimitedAllocator {
+    fn alloc(&mut self, size: usize) -> *mut u8 {
+        if size > isize::MAX as usize || self.used.checked_add(size).is_none_or(|n| n > self.limit)
+        {
+            return self.record_oom();
+        }
+        let ptr = self.inner.alloc(size);
+        if ptr.is_null() {
+            return self.record_oom();
+        }
+        // SAFETY: `ptr` was just allocated by `self.inner`.
+        let actual = unsafe { RustAllocator::usable_size(ptr) };
+        if self.used.checked_add(actual).is_none_or(|n| n > self.limit) {
+            // SAFETY: `ptr` was allocated by `self.inner` and has not been freed.
+            unsafe { self.inner.dealloc(ptr) };
+            return self.record_oom();
+        }
+        self.used += actual;
+        ptr
+    }
+
+    fn calloc(&mut self, count: usize, size: usize) -> *mut u8 {
+        if count == 0 || size == 0 {
+            return ptr::null_mut();
+        }
+        let Some(total) = count.checked_mul(size) else {
+            return self.record_oom();
+        };
+        if total > isize::MAX as usize
+            || self.used.checked_add(total).is_none_or(|n| n > self.limit)
+        {
+            return self.record_oom();
+        }
+        let ptr = self.inner.calloc(count, size);
+        if ptr.is_null() {
+            return self.record_oom();
+        }
+        // SAFETY: `ptr` was just allocated by `self.inner`.
+        let actual = unsafe { RustAllocator::usable_size(ptr) };
+        if self.used.checked_add(actual).is_none_or(|n| n > self.limit) {
+            // SAFETY: `ptr` was allocated by `self.inner` and has not been freed.
+            unsafe { self.inner.dealloc(ptr) };
+            return self.record_oom();
+        }
+        self.used += actual;
+        ptr
+    }
+
+    unsafe fn dealloc(&mut self, ptr: *mut u8) {
+        if !ptr.is_null() {
+            // SAFETY: caller guarantees `ptr` was allocated by `self.inner`.
+            let actual = unsafe { RustAllocator::usable_size(ptr) };
+            self.used = self.used.saturating_sub(actual);
+            // SAFETY: caller guarantees `ptr` is valid for deallocation once.
+            unsafe { self.inner.dealloc(ptr) };
+        }
+    }
+
+    unsafe fn realloc(&mut self, ptr: *mut u8, new_size: usize) -> *mut u8 {
+        if ptr.is_null() {
+            return self.alloc(new_size);
+        }
+        // SAFETY: caller guarantees `ptr` was allocated by `self.inner`.
+        let old_actual = unsafe { RustAllocator::usable_size(ptr) };
+        let base_used = self.used.saturating_sub(old_actual);
+        if new_size > isize::MAX as usize
+            || base_used
+                .checked_add(new_size)
+                .is_none_or(|n| n > self.limit)
+        {
+            return self.record_oom();
+        }
+        // SAFETY: caller guarantees `ptr` was allocated by `self.inner`.
+        let new_ptr = unsafe { self.inner.realloc(ptr, new_size) };
+        if new_ptr.is_null() {
+            return self.record_oom();
+        }
+        // SAFETY: `new_ptr` was just returned by `self.inner.realloc`.
+        let new_actual = unsafe { RustAllocator::usable_size(new_ptr) };
+        self.used = base_used.saturating_add(new_actual);
+        new_ptr
+    }
+
+    unsafe fn usable_size(ptr: *mut u8) -> usize {
+        // SAFETY: caller guarantees `ptr` was allocated by `RustAllocator`.
+        unsafe { RustAllocator::usable_size(ptr) }
+    }
+}
+
 /// An embeddable QuickJS runtime supporting single-shot ECMAScript/TypeScript
 /// entry execution and multi-turn module sessions.
 ///
@@ -947,7 +1068,7 @@ pub struct Runtime {
     callbacks: crate::host_bridge::SharedHostCallbackRegistry,
     marshal_limits: HostMarshalLimits,
     memory_limit: Option<usize>,
-    oom_hit: bool,
+    oom_flag: Arc<AtomicBool>,
     rejections: Rc<RefCell<RejectionState>>,
     reactor: Rc<RefCell<crate::reactor::HostReactor>>,
     exit_state: Rc<RefCell<ProcessExitState>>,
@@ -1317,12 +1438,24 @@ impl Runtime {
             host_table.clone(),
         );
 
-        let runtime = rquickjs::Runtime::new().map_err(|error| Error::Init {
-            message: error.to_string(),
-        })?;
-        if let Some(bytes) = memory_limit {
-            runtime.set_memory_limit(bytes.max(MIN_MEMORY_LIMIT_BYTES));
+        let oom_flag = Arc::new(AtomicBool::new(false));
+        let runtime = if let Some(limit) = memory_limit {
+            rquickjs::Runtime::new_with_alloc(MemoryLimitedAllocator::new(
+                limit.max(MIN_MEMORY_LIMIT_BYTES),
+                Arc::clone(&oom_flag),
+            ))
+        } else {
+            rquickjs::Runtime::new()
         }
+        .map_err(|error| {
+            if oom_flag.load(Ordering::Acquire) {
+                Error::MemoryLimitExceeded
+            } else {
+                Error::Init {
+                    message: error.to_string(),
+                }
+            }
+        })?;
         #[cfg(target_arch = "wasm32")]
         let effective_max_stack_size = Some(
             max_stack_size
@@ -1377,8 +1510,14 @@ impl Runtime {
             false
         })));
         runtime.set_loader(resolver, loader);
-        let context = Context::full(&runtime).map_err(|error| Error::Init {
-            message: error.to_string(),
+        let context = Context::full(&runtime).map_err(|error| {
+            if oom_flag.load(Ordering::Acquire) {
+                Error::MemoryLimitExceeded
+            } else {
+                Error::Init {
+                    message: error.to_string(),
+                }
+            }
         })?;
         context
             .with(|ctx| -> rquickjs::Result<()> {
@@ -1449,8 +1588,14 @@ impl Runtime {
                 install_test_gc(&ctx)?;
                 Ok(())
             })
-            .map_err(|error| Error::Init {
-                message: error.to_string(),
+            .map_err(|error| {
+                if oom_flag.load(Ordering::Acquire) {
+                    Error::MemoryLimitExceeded
+                } else {
+                    Error::Init {
+                        message: error.to_string(),
+                    }
+                }
             })?;
         interrupt_armed.set(true);
         #[cfg(feature = "remote")]
@@ -1467,7 +1612,7 @@ impl Runtime {
             callbacks,
             marshal_limits,
             memory_limit,
-            oom_hit: false,
+            oom_flag,
             rejections,
             reactor,
             exit_state,
@@ -1505,6 +1650,7 @@ impl Runtime {
         #[cfg(feature = "remote")]
         let redactions = self.redactions.as_ref();
         let memory_limited = self.memory_limit.is_some();
+        let oom_flag = &self.oom_flag;
         for entry in host_table.entries() {
             if !entry.specifier.starts_with("vael:") {
                 continue;
@@ -1524,6 +1670,7 @@ impl Runtime {
                                         spec,
                                         error,
                                         memory_limited,
+                                        oom_flag,
                                         #[cfg(feature = "remote")]
                                         redactions,
                                     )
@@ -1534,6 +1681,7 @@ impl Runtime {
                                 spec,
                                 error,
                                 memory_limited,
+                                oom_flag,
                                 #[cfg(feature = "remote")]
                                 redactions,
                             )
@@ -1544,6 +1692,7 @@ impl Runtime {
                                 spec,
                                 error,
                                 memory_limited,
+                                oom_flag,
                                 #[cfg(feature = "remote")]
                                 redactions,
                             )
@@ -1564,6 +1713,7 @@ impl Runtime {
                         spec,
                         error,
                         memory_limited,
+                        oom_flag,
                         #[cfg(feature = "remote")]
                         redactions,
                     )
@@ -1574,6 +1724,7 @@ impl Runtime {
                         spec,
                         error,
                         memory_limited,
+                        oom_flag,
                         #[cfg(feature = "remote")]
                         redactions,
                     )
@@ -1585,7 +1736,7 @@ impl Runtime {
     }
 
     fn check_ready_for_single_shot(&self) -> Result<(), Error> {
-        if self.oom_hit {
+        if self.oom_flag.load(Ordering::Acquire) {
             return Err(Error::MemoryLimitExceeded);
         }
         if self.lifecycle != LifecycleState::Fresh || self.exit_state.borrow().exited {
@@ -1595,7 +1746,7 @@ impl Runtime {
     }
 
     fn check_ready_for_session(&self) -> Result<(), Error> {
-        if self.oom_hit {
+        if self.oom_flag.load(Ordering::Acquire) {
             return Err(Error::MemoryLimitExceeded);
         }
         if self.lifecycle == LifecycleState::SingleShotConsumed || self.exit_state.borrow().exited {
@@ -1605,7 +1756,7 @@ impl Runtime {
     }
 
     fn check_ready_for_tests(&self) -> Result<(), Error> {
-        if self.oom_hit {
+        if self.oom_flag.load(Ordering::Acquire) {
             return Err(Error::MemoryLimitExceeded);
         }
         if self.exit_state.borrow().exited {
@@ -1615,8 +1766,11 @@ impl Runtime {
     }
 
     fn latch_oom<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
-        if matches!(result, Err(Error::MemoryLimitExceeded)) {
-            self.oom_hit = true;
+        if self.oom_flag.load(Ordering::Acquire)
+            || matches!(result, Err(Error::MemoryLimitExceeded))
+        {
+            self.oom_flag.store(true, Ordering::Release);
+            return Err(Error::MemoryLimitExceeded);
         }
         result
     }
@@ -2038,6 +2192,7 @@ impl Runtime {
         #[cfg(feature = "remote")]
         let redactions = self.redactions.as_ref();
         let memory_limited = self.memory_limit.is_some();
+        let oom_flag = &self.oom_flag;
         self.ctx().with(|ctx| {
             let ns = ns_root.restore(&ctx).map_err(|error| {
                 map_module_error(
@@ -2045,6 +2200,7 @@ impl Runtime {
                     &module.specifier,
                     error,
                     memory_limited,
+                    oom_flag,
                     #[cfg(feature = "remote")]
                     redactions,
                 )
@@ -2055,6 +2211,7 @@ impl Runtime {
                     &module.specifier,
                     error,
                     memory_limited,
+                    oom_flag,
                     #[cfg(feature = "remote")]
                     redactions,
                 )
@@ -2071,6 +2228,7 @@ impl Runtime {
                     &module.specifier,
                     error,
                     memory_limited,
+                    oom_flag,
                     #[cfg(feature = "remote")]
                     redactions,
                 )
@@ -2104,6 +2262,7 @@ impl Runtime {
         #[cfg(feature = "remote")]
         let redactions = self.redactions.as_ref();
         let memory_limited = self.memory_limit.is_some();
+        let oom_flag = &self.oom_flag;
 
         let (promise_root, ns_root) = self.ctx().with(
             |ctx| -> Result<(Persistent<Promise<'static>>, Persistent<Object<'static>>), Error> {
@@ -2113,6 +2272,7 @@ impl Runtime {
                         &display_name,
                         error,
                         memory_limited,
+                        oom_flag,
                         #[cfg(feature = "remote")]
                         redactions,
                     )
@@ -2124,6 +2284,7 @@ impl Runtime {
                         &display_name,
                         error,
                         memory_limited,
+                        oom_flag,
                         #[cfg(feature = "remote")]
                         redactions,
                     )
@@ -2134,6 +2295,7 @@ impl Runtime {
                         &display_name,
                         error,
                         memory_limited,
+                        oom_flag,
                         #[cfg(feature = "remote")]
                         redactions,
                     )
@@ -2144,6 +2306,7 @@ impl Runtime {
                         &display_name,
                         error,
                         memory_limited,
+                        oom_flag,
                         #[cfg(feature = "remote")]
                         redactions,
                     )
@@ -2163,6 +2326,8 @@ impl Runtime {
         let redactions = self.redactions.as_ref();
         #[cfg(feature = "vael-test")]
         let memory_limited = self.memory_limit.is_some();
+        #[cfg(feature = "vael-test")]
+        let oom_flag = &self.oom_flag;
         let result = match result {
             Ok(()) => {
                 #[cfg(feature = "vael-test")]
@@ -2174,6 +2339,7 @@ impl Runtime {
                                 &display_name,
                                 error,
                                 memory_limited,
+                                oom_flag,
                                 #[cfg(feature = "remote")]
                                 redactions,
                             )
@@ -2354,6 +2520,7 @@ impl Runtime {
         #[cfg(feature = "remote")]
         let redactions = self.redactions.as_ref();
         let memory_limited = self.memory_limit.is_some();
+        let oom_flag = &self.oom_flag;
         self.ctx().with(|ctx| {
             let func = func_root.clone().restore(&ctx).map_err(|error| {
                 map_module_error(
@@ -2361,6 +2528,7 @@ impl Runtime {
                     label,
                     error,
                     memory_limited,
+                    oom_flag,
                     #[cfg(feature = "remote")]
                     redactions,
                 )
@@ -2380,6 +2548,7 @@ impl Runtime {
                         label,
                         error,
                         memory_limited,
+                        oom_flag,
                         #[cfg(feature = "remote")]
                         redactions,
                     )
@@ -2391,6 +2560,7 @@ impl Runtime {
                     label,
                     error,
                     memory_limited,
+                    oom_flag,
                     #[cfg(feature = "remote")]
                     redactions,
                 )
@@ -2405,6 +2575,7 @@ impl Runtime {
                     label,
                     &mut jobs,
                     memory_limited,
+                    oom_flag,
                     #[cfg(feature = "remote")]
                     redactions,
                 )?;
@@ -2423,6 +2594,7 @@ impl Runtime {
         #[cfg(feature = "remote")]
         let redactions = self.redactions.as_ref();
         let memory_limited = self.memory_limit.is_some();
+        let oom_flag = &self.oom_flag;
         let val_res = self.ctx().with(|ctx| {
             let mut jobs = 0usize;
             while is_job_pending(&ctx) {
@@ -2431,6 +2603,7 @@ impl Runtime {
                     label,
                     &mut jobs,
                     memory_limited,
+                    oom_flag,
                     #[cfg(feature = "remote")]
                     redactions,
                 )?;
@@ -2442,6 +2615,7 @@ impl Runtime {
                     label,
                     error,
                     memory_limited,
+                    oom_flag,
                     #[cfg(feature = "remote")]
                     redactions,
                 )
@@ -2452,6 +2626,7 @@ impl Runtime {
                     label,
                     error,
                     memory_limited,
+                    oom_flag,
                     #[cfg(feature = "remote")]
                     redactions,
                 )
@@ -2724,6 +2899,7 @@ impl Runtime {
                 &self.exit_state,
                 &self.reactor,
                 memory_limited,
+                &self.oom_flag,
                 #[cfg(feature = "vael-test")]
                 &self.rejections,
                 #[cfg(feature = "remote")]
@@ -2764,6 +2940,7 @@ impl Runtime {
                     &self.exit_state,
                     &self.reactor,
                     memory_limited,
+                    &self.oom_flag,
                     #[cfg(feature = "vael-test")]
                     &self.rejections,
                     #[cfg(feature = "remote")]
@@ -3155,9 +3332,12 @@ fn map_module_error(
     module: &str,
     error: rquickjs::Error,
     memory_limited: bool,
+    oom_flag: &AtomicBool,
     #[cfg(feature = "remote")] redactions: Option<&Redactions>,
 ) -> Error {
-    if memory_limited && matches!(error, rquickjs::Error::Allocation) {
+    if oom_flag.load(Ordering::Acquire)
+        || (memory_limited && matches!(error, rquickjs::Error::Allocation))
+    {
         clear_pending_exception(ctx);
         return Error::MemoryLimitExceeded;
     }
@@ -3181,6 +3361,7 @@ fn step_job(
     module: &str,
     jobs: &mut usize,
     memory_limited: bool,
+    oom_flag: &AtomicBool,
     #[cfg(feature = "remote")] redactions: Option<&Redactions>,
 ) -> Result<(), Error> {
     if *jobs >= JOB_BUDGET {
@@ -3196,10 +3377,13 @@ fn step_job(
     ) {
         JobStep::Ran => {
             *jobs += 1;
+            if oom_flag.load(Ordering::Acquire) {
+                return Err(Error::MemoryLimitExceeded);
+            }
             Ok(())
         }
         JobStep::Threw(message) => {
-            if memory_limited && is_oom_message(&message) {
+            if oom_flag.load(Ordering::Acquire) || (memory_limited && is_oom_message(&message)) {
                 return Err(Error::MemoryLimitExceeded);
             }
             Err(Error::Module {
@@ -3233,6 +3417,7 @@ fn step_drive_promise<'js>(
     exit_state: &Rc<RefCell<ProcessExitState>>,
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
     memory_limited: bool,
+    oom_flag: &AtomicBool,
     #[cfg(feature = "vael-test")] rejections: &Rc<RefCell<RejectionState>>,
     #[cfg(feature = "remote")] redactions: Option<&Redactions>,
 ) -> Result<DriveStep, Error> {
@@ -3244,6 +3429,7 @@ fn step_drive_promise<'js>(
             module,
             error,
             memory_limited,
+            oom_flag,
             #[cfg(feature = "remote")]
             redactions,
         )
@@ -3259,6 +3445,7 @@ fn step_drive_promise<'js>(
                     module,
                     error,
                     memory_limited,
+                    oom_flag,
                     #[cfg(feature = "remote")]
                     redactions,
                 )
@@ -3288,6 +3475,7 @@ fn step_drive_promise<'js>(
                 module,
                 jobs,
                 memory_limited,
+                oom_flag,
                 #[cfg(feature = "remote")]
                 redactions,
             )?;
@@ -3302,6 +3490,7 @@ fn step_drive_promise<'js>(
                     module,
                     error,
                     memory_limited,
+                    oom_flag,
                     #[cfg(feature = "remote")]
                     redactions,
                 )
@@ -3339,6 +3528,7 @@ fn step_drive_promise<'js>(
                                     module,
                                     error,
                                     memory_limited,
+                                    oom_flag,
                                     #[cfg(feature = "remote")]
                                     redactions,
                                 )
@@ -3353,6 +3543,7 @@ fn step_drive_promise<'js>(
                                     module,
                                     error,
                                     memory_limited,
+                                    oom_flag,
                                     #[cfg(feature = "remote")]
                                     redactions,
                                 )
@@ -3365,6 +3556,7 @@ fn step_drive_promise<'js>(
                                     module,
                                     error,
                                     memory_limited,
+                                    oom_flag,
                                     #[cfg(feature = "remote")]
                                     redactions,
                                 );
@@ -3397,6 +3589,7 @@ fn step_drive_promise<'js>(
                                     module,
                                     error,
                                     memory_limited,
+                                    oom_flag,
                                     #[cfg(feature = "remote")]
                                     redactions,
                                 )
@@ -3418,6 +3611,7 @@ fn step_drive_promise<'js>(
                                                     module,
                                                     error,
                                                     memory_limited,
+                                                    oom_flag,
                                                     #[cfg(feature = "remote")]
                                                     redactions,
                                                 )
@@ -3433,6 +3627,7 @@ fn step_drive_promise<'js>(
                                             module,
                                             error,
                                             memory_limited,
+                                            oom_flag,
                                             #[cfg(feature = "remote")]
                                             redactions,
                                         );
@@ -3472,6 +3667,7 @@ fn step_drive_promise<'js>(
                         module,
                         error,
                         memory_limited,
+                        oom_flag,
                         #[cfg(feature = "remote")]
                         redactions,
                     )
@@ -3484,6 +3680,7 @@ fn step_drive_promise<'js>(
                         module,
                         error,
                         memory_limited,
+                        oom_flag,
                         #[cfg(feature = "remote")]
                         redactions,
                     );
@@ -3518,6 +3715,7 @@ fn step_drive_promise<'js>(
                         module,
                         error,
                         memory_limited,
+                        oom_flag,
                         #[cfg(feature = "remote")]
                         redactions,
                     )
@@ -3530,6 +3728,7 @@ fn step_drive_promise<'js>(
                         module,
                         error,
                         memory_limited,
+                        oom_flag,
                         #[cfg(feature = "remote")]
                         redactions,
                     );

@@ -11,6 +11,7 @@ use vaeljs_core::{
 };
 use vaeljs_manifest::discover_manifest;
 
+#[allow(dead_code)]
 fn buffer_text(buf: &Arc<Mutex<Vec<u8>>>) -> String {
     let bytes = buf.lock().expect("buffer lock").clone();
     String::from_utf8_lossy(&bytes).into_owned()
@@ -114,6 +115,7 @@ fn build_vaelhearth_modules(
     (tasks_mod, tools_mod)
 }
 
+#[cfg(feature = "vael-db")]
 #[test]
 fn vaelhearth_end_to_end_tasks_async_tools_and_sqlite_db() {
     let tasks = Arc::new(Mutex::new(Vec::new()));
@@ -752,6 +754,7 @@ fn host_marshal_limits_and_anti_proxy_getter_cycle_guards() {
     .expect("limits test");
 }
 
+#[cfg(all(feature = "vael-fmt", feature = "vael-ansi", feature = "node-compat"))]
 #[test]
 fn output_redirection_and_force_tty_across_subsystems() {
     let stdout = Arc::new(Mutex::new(Vec::new()));
@@ -1232,6 +1235,7 @@ fn proto_and_nul_keys_roundtrip_without_prototype_pollution() {
     assert_eq!(round, HostValue::Object(map));
 }
 
+#[cfg(feature = "node-compat")]
 #[test]
 fn session_process_exit_returns_undefined_preserves_exit_code_and_terminates_cleanly() {
     let reg_cb = Arc::new(Mutex::new(None::<JsFunctionHandle>));
@@ -1316,6 +1320,7 @@ fn session_process_exit_returns_undefined_preserves_exit_code_and_terminates_cle
     assert_eq!(rt.exit_code(), Some(17));
 }
 
+#[cfg(feature = "node-compat")]
 #[tokio::test]
 async fn async_session_process_exit_mid_export_returns_undefined_and_cancels_termination() {
     let cb_slot = Arc::new(Mutex::new(None::<JsFunctionHandle>));

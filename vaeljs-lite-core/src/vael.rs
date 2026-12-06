@@ -1460,6 +1460,7 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
 
 /// Returns the list of built-in `vael:*` specifiers active for a runtime
 /// configured with `in_virtual_fs`.
+#[allow(clippy::vec_init_then_push)]
 pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
     #[allow(unused_mut)]
     let mut specs = Vec::new();
