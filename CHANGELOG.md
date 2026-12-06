@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.5] - 2026-12-05
+
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.5` adds 5 shared built-in modules (`vael:error`, `vael:results`, `vael:concurrency`, `vael:resilience`, `vael:resilience/http`) bringing totals to **80 V8 modules (41 `vael:*` + 39 `node:*`)** and **59 Lite modules (32 `vael:*` + 27 `node:*`)**, introduces zero-Tokio native QuickJS timers in `vaeljs-lite-core`, and marks the first automated `crates.io` OIDC Trusted Publishing release across all 15 workspace crates. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`.
+
+### Added
+
+- **Error Handling, Results, Structured Concurrency & Resilience (`vael:error`, `vael:results`, `vael:concurrency`, `vael:resilience`, `vael:resilience/http`):**
+  - Implemented the 5 shared ECMAScript modules in `vaeljs-builtins` (`error`, `results`, `concurrency`, `resilience`, `resilience/http`) with zero engine dependencies and zero I/O.
+  - Wired all 5 modules into both V8 (`vaeljs-core` / `vaeljs` via `vael-error`, `vael-results`, `vael-concurrency`, `vael-resilience` features) and QuickJS (`vaeljs-lite-core` / `vaeljs-lite` / `vaeljs-playground-wasm`), complete with `vaeljs-dts` declarations (`@since 0.0.0-alpha.5`) and `vaeljs-lsp` declaration indexing.
+  - Added 4 cross-engine TypeScript test suites (`tests/js/shared/error.test.ts`, `results.test.ts`, `concurrency.test.ts`, `resilience.test.ts`) plus a Rust differential oracle (`vaeljs-core/tests/resilience_oracle.rs`) cross-checking `vael:resilience` against `neotales-retry` and `neotales-resilience` (`0.0.0-alpha.1`).
+- **Zero-Tokio Native QuickJS Timers (`vaeljs-lite-core`):**
+  - Added a bounded stdlib-only `TimerQueue` under the `timers` feature (supporting sub-millisecond durations, `unref` timer accounting, and `MAX_ACTIVE_TIMERS = 4096`), keeping `vaeljs-lite` completely free of Tokio, Hyper, V8, and `deno_core`.
+- **Per-Runtime Monotonic Clock Op (`vaeljs-core`):**
+  - Added `op_vael_monotonic_now_ms` backed by a per-isolate `MonotonicOrigin` in `OpState` for `SystemClock.nowMs()` in `vael:resilience`.
+
+### Security
+
+- **Class Branding & DoS Bounds (`vael:error`):**
+  - Hardened tagged/structured error class branding with unforgeable `WeakSet` checks and added DAG and sparse-array traversal bounds to prevent cycle and memory/CPU DoS attacks.
+
+### Fixed
+
+- **Resilience & Structured Concurrency Correctness (`vael:resilience`, `vael:concurrency`, `vael:results`):**
+  - Fixed `Policy.hedge` abort propagation and per-branch deadline handling, added `CircuitBreaker` `#epoch` and stale-settlement guards, fixed `Scope` re-entrancy and cancellation races, and switched cancellation signal listeners to `O(1)` `Map`/`Set` storage.
+- **Packaging & Rustdoc:**
+  - Fixed `vaeljs-dbapi` `crates.io` category slug to `"database"` in `vaeljs-dbapi/Cargo.toml`.
+  - Fixed private intra-doc link warning to `TimerQueue` in `vaeljs-lite-core/src/lib.rs` so `RUSTDOCFLAGS="-D warnings" cargo doc` builds cleanly.
+
 ## [0.0.0-alpha.4] - 2026-12-04
 
 > **Alpha Pre-Release Notice:** `v0.0.0-alpha.4` makes `vael:ssh` async-first on `vjs` with `*Sync` counterparts and sync-only `*Sync` parity on `vjs-lite`, consolidates 9 synchronous stdlib core crates into feature-gated `vaeljs-std`, drops the `vendor/deno_core` patch in favor of stock `deno_core 0.413.0`, prepares all 15 workspace crates for `crates.io` Trusted Publishing (`publish = true`), and upgrades the `neotales-*` dependency stack to eliminate `rsa 0.9.10` (`RUSTSEC-2023-0071`). Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`.
@@ -182,7 +210,8 @@ Unpublished release tag superseded by [`0.0.0-alpha.3`](#000-alpha3---2026-12-03
 - Pre-release APIs across Rust crates and `vael:*` modules may change before `0.1.0` and `1.0.0`.
 - **Explicitly deferred beyond `0.0.0-alpha.0`:** crates.io publishing (`publish = false`), network DB drivers (Postgres, MySQL, MariaDB, and SQL Server remain feature-deferred), `vael:os/dirs`, `vael:fs/acl`, `vael:archive`, `vjs lsp`, and cute dragon mascot / logo assets.
 
-[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.4...HEAD
+[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.5...HEAD
+[0.0.0-alpha.5]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.4...v0.0.0-alpha.5
 [0.0.0-alpha.4]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.3...v0.0.0-alpha.4
 [0.0.0-alpha.3]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.2...v0.0.0-alpha.3
 [0.0.0-alpha.2]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.1...v0.0.0-alpha.2
