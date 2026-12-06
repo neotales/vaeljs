@@ -6,23 +6,16 @@ import {
     DEFAULT_EXEC_TIMEOUT_MS,
     MAX_COMMAND_BYTES,
     MAX_OUTPUT_BYTES,
+    connect,
     connectSync,
 } from "vael:ssh";
 
-const HAS_ASYNC_SSH = Vael.engine === "vael";
-const EXPECTED_V8_EXPORTS = [
+const EXPECTED_EXPORTS = [
     "DEFAULT_CONNECT_TIMEOUT_MS",
     "DEFAULT_EXEC_TIMEOUT_MS",
     "MAX_COMMAND_BYTES",
     "MAX_OUTPUT_BYTES",
     "connect",
-    "connectSync",
-];
-const EXPECTED_LITE_EXPORTS = [
-    "DEFAULT_CONNECT_TIMEOUT_MS",
-    "DEFAULT_EXEC_TIMEOUT_MS",
-    "MAX_COMMAND_BYTES",
-    "MAX_OUTPUT_BYTES",
     "connectSync",
 ];
 
@@ -193,23 +186,18 @@ test("vael:ssh exposes frozen module registry, constants, and profile-accurate n
 
     const dyn = await import("vael:ssh");
     assert.strictEquals(dyn, sshNs);
-    const expected = HAS_ASYNC_SSH ? EXPECTED_V8_EXPORTS : EXPECTED_LITE_EXPORTS;
-    assert.equals(Object.keys(sshNs).sort(), expected);
-    assert.equals(Object.keys(reg).sort(), expected);
+    assert.equals(Object.keys(sshNs).sort(), EXPECTED_EXPORTS);
+    assert.equals(Object.keys(reg).sort(), EXPECTED_EXPORTS);
 
     assert.strictEquals(typeof reg.connectSync, "function");
     assert.strictEquals(sshNs.connectSync, reg.connectSync);
     assert.strictEquals(dyn.connectSync, reg.connectSync);
     assert.strictEquals(connectSync, reg.connectSync);
 
-    if (HAS_ASYNC_SSH) {
-        assert.strictEquals(typeof reg.connect, "function");
-        assert.strictEquals(sshNs.connect, reg.connect);
-        assert.strictEquals(dyn.connect, reg.connect);
-    } else {
-        assert.strictEquals(reg.connect, undefined);
-        assert.strictEquals(sshNs.connect, undefined);
-    }
+    assert.strictEquals(typeof reg.connect, "function");
+    assert.strictEquals(sshNs.connect, reg.connect);
+    assert.strictEquals(dyn.connect, reg.connect);
+    assert.strictEquals(connect, reg.connect);
 
     assert.strictEquals(MAX_COMMAND_BYTES, 65536);
     assert.strictEquals(MAX_OUTPUT_BYTES, 8388608);
@@ -273,14 +261,12 @@ test("vael:ssh connectSync rejects wrong arity, non-plain options, unknown keys,
     assertTypeError(() => connectSync(withSftpTimeoutGetter), "getter on sftpTimeoutMs");
     assert.strictEquals(sftpTimeoutGetterRan, false, "sftpTimeoutMs getter must not execute");
 
-    if (HAS_ASYNC_SSH) {
-        await assertRejectsTypeError(() => sshNs.connect(), "async no argument");
-        await assertRejectsTypeError(() => sshNs.connect(null), "async null options");
-        await assertRejectsTypeError(
-            () => sshNs.connect(baseOptions({ unknownOption: true })),
-            "async unknown option",
-        );
-    }
+    await assertRejectsTypeError(() => sshNs.connect(), "async no argument");
+    await assertRejectsTypeError(() => sshNs.connect(null), "async null options");
+    await assertRejectsTypeError(
+        () => sshNs.connect(baseOptions({ unknownOption: true })),
+        "async unknown option",
+    );
 });
 
 test("vael:ssh enforces mandatory host-trust pinning", async () => {
@@ -305,18 +291,16 @@ test("vael:ssh enforces mandatory host-trust pinning", async () => {
         "invalid knownHosts text",
     );
 
-    if (HAS_ASYNC_SSH) {
-        await assertRejectsSshError(
-            () => sshNs.connect(baseOptions({ hostKey: undefined })),
-            "VAEL_SSH_HOST_KEY_REQUIRED",
-            "async missing hostKey and knownHosts",
-        );
-        await assertRejectsSshError(
-            () => sshNs.connect(baseOptions({ hostKey: Uint8Array.from([1, 2, 3]) })),
-            "VAEL_SSH_HOST_KEY",
-            "async invalid hostKey blob",
-        );
-    }
+    await assertRejectsSshError(
+        () => sshNs.connect(baseOptions({ hostKey: undefined })),
+        "VAEL_SSH_HOST_KEY_REQUIRED",
+        "async missing hostKey and knownHosts",
+    );
+    await assertRejectsSshError(
+        () => sshNs.connect(baseOptions({ hostKey: Uint8Array.from([1, 2, 3]) })),
+        "VAEL_SSH_HOST_KEY",
+        "async invalid hostKey blob",
+    );
 });
 
 test("vael:ssh validates agentSocket type, bounds, and mutually exclusive auth combinations", () => {
@@ -406,12 +390,10 @@ test("vael:ssh validates sftpTimeoutMs type and range before connecting", async 
         );
     }
 
-    if (HAS_ASYNC_SSH) {
-        await assertRejectsRangeError(
-            () => sshNs.connect(baseOptions({ sftpTimeoutMs: 0 })),
-            "async sftpTimeoutMs out of range",
-        );
-    }
+    await assertRejectsRangeError(
+        () => sshNs.connect(baseOptions({ sftpTimeoutMs: 0 })),
+        "async sftpTimeoutMs out of range",
+    );
 });
 
 test("vael:ssh connection failure on closed loopback port reports VAEL_SSH_CONNECT without leaking secrets or agentSocket", async () => {
@@ -466,29 +448,27 @@ test("vael:ssh connection failure on closed loopback port reports VAEL_SSH_CONNE
         "VAEL_SSH_CONNECT error must not leak agentSocket path (knownHosts)",
     );
 
-    if (HAS_ASYNC_SSH) {
-        const asyncErr = await assertRejectsSshError(
-            () =>
-                sshNs.connect(
-                    baseOptions({
-                        password: undefined,
-                        agentSocket: sentinelSocket,
-                        connectTimeoutMs: 10000,
-                    }),
-                ),
-            "VAEL_SSH_CONNECT",
-            "async connect to non-listening loopback port with agentSocket",
-        );
-        const asyncRendered = [
-            String(asyncErr),
-            String(asyncErr.message),
-            String(asyncErr.stack),
-        ].join("\n");
-        assert.ok(
-            !asyncRendered.includes(sentinelSocket),
-            "async VAEL_SSH_CONNECT error must not leak agentSocket path",
-        );
-    }
+    const asyncErr = await assertRejectsSshError(
+        () =>
+            sshNs.connect(
+                baseOptions({
+                    password: undefined,
+                    agentSocket: sentinelSocket,
+                    connectTimeoutMs: 10000,
+                }),
+            ),
+        "VAEL_SSH_CONNECT",
+        "async connect to non-listening loopback port with agentSocket",
+    );
+    const asyncRendered = [
+        String(asyncErr),
+        String(asyncErr.message),
+        String(asyncErr.stack),
+    ].join("\n");
+    assert.ok(
+        !asyncRendered.includes(sentinelSocket),
+        "async VAEL_SSH_CONNECT error must not leak agentSocket path",
+    );
 
     const secretPassword = "UNIQUE-SSH-PASSWORD-7f3a9c";
     const secretPassphrase = "UNIQUE-SSH-PASSPHRASE-2b8d41";
@@ -521,10 +501,8 @@ test("vael:ssh rejects SharedArrayBuffer-backed Uint8Array inputs with TypeError
         "SharedArrayBuffer-backed privateKey",
     );
 
-    if (HAS_ASYNC_SSH) {
-        await assertRejectsTypeError(
-            () => sshNs.connect(baseOptions({ hostKey: sabHostKey })),
-            "async SharedArrayBuffer-backed hostKey",
-        );
-    }
+    await assertRejectsTypeError(
+        () => sshNs.connect(baseOptions({ hostKey: sabHostKey })),
+        "async SharedArrayBuffer-backed hostKey",
+    );
 });

@@ -3,7 +3,9 @@ import assert from "vael:assert";
 import * as cryptoNs from "vael:crypto";
 import {
     bcryptHash,
+    bcryptHashAsync,
     bcryptVerify,
+    bcryptVerifyAsync,
     blake2b,
     blake2s,
     blake3,
@@ -16,10 +18,15 @@ import {
     decrypt,
     encrypt,
     generateEnvelopeKey,
+    hashAsync,
+    hmacAsync,
     pbkdf2,
+    pbkdf2Async,
     randomBytes,
     shamirCombine,
+    shamirCombineAsync,
     shamirSplit,
+    shamirSplitAsync,
 } from "vael:crypto";
 
 const SYNC_EXPORTS = [
@@ -52,6 +59,8 @@ const ASYNC_EXPORTS = [
     "shamirCombineAsync",
     "shamirSplitAsync",
 ];
+
+const ALL_EXPORTS = [...SYNC_EXPORTS, ...ASYNC_EXPORTS].sort();
 
 function fromHex(text) {
     const out = new Uint8Array(text.length / 2);
@@ -99,7 +108,9 @@ test("vael:crypto exposes frozen module and identical synchronous function refer
 
     const namedMap = {
         bcryptHash,
+        bcryptHashAsync,
         bcryptVerify,
+        bcryptVerifyAsync,
         blake2b,
         blake2s,
         blake3,
@@ -112,25 +123,25 @@ test("vael:crypto exposes frozen module and identical synchronous function refer
         decrypt,
         encrypt,
         generateEnvelopeKey,
+        hashAsync,
+        hmacAsync,
         pbkdf2,
+        pbkdf2Async,
         randomBytes,
         shamirCombine,
+        shamirCombineAsync,
         shamirSplit,
+        shamirSplitAsync,
     };
 
-    for (const name of SYNC_EXPORTS) {
+    assert.equals(Object.keys(reg).sort(), ALL_EXPORTS);
+    assert.equals(Object.keys(cryptoNs).sort(), ALL_EXPORTS);
+
+    for (const name of ALL_EXPORTS) {
         assert.strictEquals(typeof reg[name], "function", `${name} missing`);
         assert.strictEquals(cryptoNs[name], reg[name], `${name} namespace identity mismatch`);
+        assert.strictEquals(dyn[name], reg[name], `${name} dynamic import identity mismatch`);
         assert.strictEquals(namedMap[name], reg[name], `${name} named import identity mismatch`);
-    }
-
-    if (Vael.engine === "vael-lite") {
-        assert.equals(Object.keys(reg).sort(), SYNC_EXPORTS);
-        assert.equals(Object.keys(cryptoNs).sort(), SYNC_EXPORTS);
-        for (const asyncName of ASYNC_EXPORTS) {
-            assert.ok(!(asyncName in reg), `${asyncName} must not be on vael-lite registry`);
-            assert.ok(!(asyncName in cryptoNs), `${asyncName} must not be on vael-lite namespace`);
-        }
     }
 });
 

@@ -8,6 +8,7 @@ import { exists, mkdir, realpath, remove, writeTextFile } from "vael:fs";
 import { v4 } from "vael:uuid";
 import * as execMod from "vael:exec";
 import {
+    ChildProcess,
     Command,
     CommandError,
     FileLock,
@@ -17,33 +18,21 @@ import {
     addLogger,
     clearLoggers,
     cmd,
+    exec,
     execSync,
+    lockFile,
     lockFileSync,
     pathFinder,
+    run,
     runSync,
+    spawn,
+    which,
+    whichAll,
     whichAllSync,
     whichSync,
 } from "vael:exec";
 
-const EXPECTED_LITE_EXPORTS = [
-    "Command",
-    "CommandError",
-    "FileLock",
-    "NotFoundOnPathError",
-    "Output",
-    "PathFinder",
-    "addLogger",
-    "clearLoggers",
-    "cmd",
-    "execSync",
-    "lockFileSync",
-    "pathFinder",
-    "runSync",
-    "whichAllSync",
-    "whichSync",
-];
-
-const EXPECTED_V8_EXPORTS = [
+const EXPECTED_EXPORTS = [
     "ChildProcess",
     "Command",
     "CommandError",
@@ -129,29 +118,38 @@ test("vael:exec registry, module namespace, and profile exports", async () => {
     assert.strictEquals(dyn, execMod);
     assert.ok(execMod !== reg, "module namespace must be distinct from registry");
 
-    const expected = Vael.engine === "vael" ? EXPECTED_V8_EXPORTS : EXPECTED_LITE_EXPORTS;
-    assert.equals(Object.keys(execMod).sort(), expected);
-    assert.equals(Object.keys(reg).sort(), expected);
+    assert.equals(Object.keys(execMod).sort(), EXPECTED_EXPORTS);
+    assert.equals(Object.keys(reg).sort(), EXPECTED_EXPORTS);
 
-    for (const name of EXPECTED_LITE_EXPORTS) {
+    const namedMap = {
+        ChildProcess,
+        Command,
+        CommandError,
+        FileLock,
+        NotFoundOnPathError,
+        Output,
+        PathFinder,
+        addLogger,
+        clearLoggers,
+        cmd,
+        exec,
+        execSync,
+        lockFile,
+        lockFileSync,
+        pathFinder,
+        run,
+        runSync,
+        spawn,
+        which,
+        whichAll,
+        whichAllSync,
+        whichSync,
+    };
+    for (const name of EXPECTED_EXPORTS) {
         assert.strictEquals(execMod[name], reg[name], `${name} namespace identity mismatch`);
         assert.strictEquals(dyn[name], reg[name], `${name} dynamic import identity mismatch`);
+        assert.strictEquals(namedMap[name], reg[name], `${name} named import identity mismatch`);
     }
-    assert.strictEquals(Command, reg.Command);
-    assert.strictEquals(CommandError, reg.CommandError);
-    assert.strictEquals(FileLock, reg.FileLock);
-    assert.strictEquals(NotFoundOnPathError, reg.NotFoundOnPathError);
-    assert.strictEquals(Output, reg.Output);
-    assert.strictEquals(PathFinder, reg.PathFinder);
-    assert.strictEquals(addLogger, reg.addLogger);
-    assert.strictEquals(clearLoggers, reg.clearLoggers);
-    assert.strictEquals(cmd, reg.cmd);
-    assert.strictEquals(execSync, reg.execSync);
-    assert.strictEquals(lockFileSync, reg.lockFileSync);
-    assert.strictEquals(pathFinder, reg.pathFinder);
-    assert.strictEquals(runSync, reg.runSync);
-    assert.strictEquals(whichAllSync, reg.whichAllSync);
-    assert.strictEquals(whichSync, reg.whichSync);
 });
 
 test("whichSync and whichAllSync resolve cross-platform executables", () => {
@@ -472,32 +470,30 @@ test("PathFinder registry and global/per-instance command loggers work across en
     }
 });
 
-if (Vael.engine === "vael") {
-    test("V8 async exec, which, lockFile, and spawn APIs", async () => {
-        const out = await execMod.exec([VJS_BIN, "--version"]);
-        assert.ok(out instanceof Output);
-        assert.strictEquals(out.success, true);
+test("async exec, which, lockFile, and spawn APIs", async () => {
+    const out = await execMod.exec([VJS_BIN, "--version"]);
+    assert.ok(out instanceof Output);
+    assert.strictEquals(out.success, true);
 
-        const found = await execMod.which(VJS_BIN);
-        assert.strictEquals(found, whichSync(VJS_BIN));
+    const found = await execMod.which(VJS_BIN);
+    assert.strictEquals(found, whichSync(VJS_BIN));
 
-        const child = execMod.spawn([VJS_BIN, "--version"]);
-        assert.ok(child instanceof execMod.ChildProcess);
-        assert.strictEquals(typeof child.pid, "number");
-        const childOut = await child.waitWithOutput();
-        assert.strictEquals(childOut.success, true);
+    const child = execMod.spawn([VJS_BIN, "--version"]);
+    assert.ok(child instanceof execMod.ChildProcess);
+    assert.strictEquals(typeof child.pid, "number");
+    const childOut = await child.waitWithOutput();
+    assert.strictEquals(childOut.success, true);
 
-        const dir = join(tmpdir(), `vaeljs-exec-async-${v4()}`);
-        mkdir(dir, { recursive: true });
-        try {
-            const lock = await execMod.lockFile(join(dir, "async.lock"), {
-                mode: "exclusive",
-                nonBlocking: true,
-            });
-            assert.ok(lock instanceof FileLock);
-            lock.unlock();
-        } finally {
-            remove(dir, { recursive: true });
-        }
-    });
-}
+    const dir = join(tmpdir(), `vaeljs-exec-async-${v4()}`);
+    mkdir(dir, { recursive: true });
+    try {
+        const lock = await execMod.lockFile(join(dir, "async.lock"), {
+            mode: "exclusive",
+            nonBlocking: true,
+        });
+        assert.ok(lock instanceof FileLock);
+        lock.unlock();
+    } finally {
+        remove(dir, { recursive: true });
+    }
+});

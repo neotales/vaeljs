@@ -17,6 +17,7 @@ fn buffer_text(buf: &Arc<Mutex<Vec<u8>>>) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+#[cfg_attr(not(feature = "vael-db"), allow(dead_code))]
 #[derive(Clone, Debug)]
 struct TaskDef {
     name: String,

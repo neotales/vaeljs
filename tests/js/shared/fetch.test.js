@@ -5,10 +5,9 @@ import { join } from "vael:path";
 import { exists, mkdir, remove } from "vael:fs";
 import { v4 } from "vael:uuid";
 import * as fetchMod from "vael:fetch";
-import { FetchError, downloadSync, fetchSync } from "vael:fetch";
+import { FetchError, download, downloadSync, fetch, fetchSync } from "vael:fetch";
 
-const EXPECTED_LITE_EXPORTS = ["FetchError", "downloadSync", "fetchSync"];
-const EXPECTED_V8_EXPORTS = ["FetchError", "download", "downloadSync", "fetch", "fetchSync"];
+const EXPECTED_EXPORTS = ["FetchError", "download", "downloadSync", "fetch", "fetchSync"];
 
 function withTempDir(fn) {
     const root = join(tmpdir(), `vaeljs-fetch-test-${v4()}`);
@@ -91,18 +90,18 @@ test("vael:fetch registry, module namespace, and global isolation", async () => 
     assert.strictEquals(dyn, fetchMod);
     assert.ok(fetchMod !== reg, "module namespace must be distinct from registry");
 
-    const expected = Vael.engine === "vael" ? EXPECTED_V8_EXPORTS : EXPECTED_LITE_EXPORTS;
-    assert.equals(Object.keys(fetchMod).sort(), expected);
-    assert.equals(Object.keys(reg).sort(), expected);
+    assert.equals(Object.keys(fetchMod).sort(), EXPECTED_EXPORTS);
+    assert.equals(Object.keys(reg).sort(), EXPECTED_EXPORTS);
 
     assert.strictEquals(FetchError, reg.FetchError);
+    assert.strictEquals(fetch, reg.fetch);
     assert.strictEquals(fetchSync, reg.fetchSync);
+    assert.strictEquals(download, reg.download);
     assert.strictEquals(downloadSync, reg.downloadSync);
-    assert.strictEquals(fetchMod.FetchError, reg.FetchError);
-    assert.strictEquals(fetchMod.fetchSync, reg.fetchSync);
-    assert.strictEquals(fetchMod.downloadSync, reg.downloadSync);
-    assert.strictEquals(dyn.fetchSync, reg.fetchSync);
-    assert.strictEquals(dyn.downloadSync, reg.downloadSync);
+    for (const name of EXPECTED_EXPORTS) {
+        assert.strictEquals(fetchMod[name], reg[name], `${name} namespace mismatch`);
+        assert.strictEquals(dyn[name], reg[name], `${name} dynamic import mismatch`);
+    }
 });
 
 test("FetchError prototype, name, and code", () => {
@@ -237,41 +236,39 @@ test("downloadSync enforces SSRF blocking, URL validation, and SHA-256 option va
     });
 });
 
-if (Vael.engine === "vael") {
-    test("V8 async fetch and download reject SSRF and invalid options", async () => {
-        await assertFetchRejects(() => fetchMod.fetch("http://127.0.0.1:1/"), "VAEL_FETCH_SSRF_BLOCKED");
-        await assertFetchRejects(
-            () => fetchMod.fetch("http://169.254.169.254/latest/meta-data/"),
-            "VAEL_FETCH_SSRF_BLOCKED",
-        );
-        await assertFetchRejects(
-            () => fetchMod.fetch("file:///etc/passwd"),
-            "VAEL_FETCH_INVALID_URL",
-        );
+test("async fetch and download reject SSRF and invalid options", async () => {
+    await assertFetchRejects(() => fetchMod.fetch("http://127.0.0.1:1/"), "VAEL_FETCH_SSRF_BLOCKED");
+    await assertFetchRejects(
+        () => fetchMod.fetch("http://169.254.169.254/latest/meta-data/"),
+        "VAEL_FETCH_SSRF_BLOCKED",
+    );
+    await assertFetchRejects(
+        () => fetchMod.fetch("file:///etc/passwd"),
+        "VAEL_FETCH_INVALID_URL",
+    );
+    await assertFetchRejects(
+        () =>
+            fetchMod.fetch("https://example.com/", {
+                method: "POST",
+                body: "x",
+                json: { x: 1 },
+            }),
+        "VAEL_FETCH_INVALID_OPTION",
+    );
+
+    const dir = join(tmpdir(), `vaeljs-fetch-async-${v4()}`);
+    mkdir(dir, { recursive: true });
+    try {
+        const dest = join(dir, "dl.bin");
         await assertFetchRejects(
             () =>
-                fetchMod.fetch("https://example.com/", {
-                    method: "POST",
-                    body: "x",
-                    json: { x: 1 },
+                fetchMod.download("https://example.com/dl.bin", dest, {
+                    expectedSha256: "invalid",
                 }),
             "VAEL_FETCH_INVALID_OPTION",
         );
-
-        const dir = join(tmpdir(), `vaeljs-fetch-async-${v4()}`);
-        mkdir(dir, { recursive: true });
-        try {
-            const dest = join(dir, "dl.bin");
-            await assertFetchRejects(
-                () =>
-                    fetchMod.download("https://example.com/dl.bin", dest, {
-                        expectedSha256: "invalid",
-                    }),
-                "VAEL_FETCH_INVALID_OPTION",
-            );
-            assert.strictEquals(exists(dest), false);
-        } finally {
-            remove(dir, { recursive: true });
-        }
-    });
-}
+        assert.strictEquals(exists(dest), false);
+    } finally {
+        remove(dir, { recursive: true });
+    }
+});

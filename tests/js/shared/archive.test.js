@@ -7,27 +7,20 @@ import { v4 } from "vael:uuid";
 import * as archiveMod from "vael:archive";
 import {
     ArchiveError,
+    create,
     createSync,
     detectFormat,
+    extract,
     extractSync,
+    list,
     listSync,
     packBytesSync,
+    readEntry,
     readEntrySync,
     unpackBytesSync,
 } from "vael:archive";
 
-const EXPECTED_LITE_EXPORTS = [
-    "ArchiveError",
-    "createSync",
-    "detectFormat",
-    "extractSync",
-    "listSync",
-    "packBytesSync",
-    "readEntrySync",
-    "unpackBytesSync",
-];
-
-const EXPECTED_V8_EXPORTS = [
+const EXPECTED_EXPORTS = [
     "ArchiveError",
     "create",
     "createSync",
@@ -226,9 +219,12 @@ function buildMaliciousZipEntry(entryPath, payloadText) {
 }
 
 test("vael:archive exposes frozen module shape matching profile", async () => {
-    const list = Vael.getBuiltInModulesList();
-    assert.ok(list.includes("vael:archive"), "vael:archive missing from Vael.getBuiltInModulesList()");
-    assert.ok(!list.includes("archive"), "bare archive must not be listed");
+    const builtinsList = Vael.getBuiltInModulesList();
+    assert.ok(
+        builtinsList.includes("vael:archive"),
+        "vael:archive missing from Vael.getBuiltInModulesList()",
+    );
+    assert.ok(!builtinsList.includes("archive"), "bare archive must not be listed");
     assert.strictEquals(Vael.getBuiltInModule("archive"), undefined);
 
     const reg = Vael.getBuiltInModule("vael:archive");
@@ -242,21 +238,24 @@ test("vael:archive exposes frozen module shape matching profile", async () => {
     assert.strictEquals(dyn, archiveMod);
     assert.ok(archiveMod !== reg, "module namespace must be distinct from registry");
 
-    const expected = Vael.engine === "vael" ? EXPECTED_V8_EXPORTS : EXPECTED_LITE_EXPORTS;
-    assert.equals(Object.keys(archiveMod).sort(), expected);
-    assert.equals(Object.keys(reg).sort(), expected);
+    assert.equals(Object.keys(archiveMod).sort(), EXPECTED_EXPORTS);
+    assert.equals(Object.keys(reg).sort(), EXPECTED_EXPORTS);
 
-    const syncMap = {
+    const namedMap = {
         ArchiveError,
+        create,
         createSync,
         detectFormat,
+        extract,
         extractSync,
+        list,
         listSync,
         packBytesSync,
+        readEntry,
         readEntrySync,
         unpackBytesSync,
     };
-    for (const [name, fn] of Object.entries(syncMap)) {
+    for (const [name, fn] of Object.entries(namedMap)) {
         assert.strictEquals(fn, reg[name], `${name} named import mismatch`);
         assert.strictEquals(archiveMod[name], reg[name], `${name} namespace mismatch`);
         assert.strictEquals(dyn[name], reg[name], `${name} dynamic import mismatch`);
@@ -358,36 +357,34 @@ test("vael:archive createSync, listSync, readEntrySync, and extractSync round-tr
     });
 });
 
-if (Vael.engine === "vael") {
-    test("vael:archive async create, list, readEntry, and extract round-trip on V8", async () => {
-        await withTempDirAsync(async (root) => {
-            const srcDir = join(root, "src");
-            mkdir(srcDir, { recursive: true });
-            writeTextFile(join(srcDir, "async.txt"), "async archive payload");
+test("vael:archive async create, list, readEntry, and extract round-trip", async () => {
+    await withTempDirAsync(async (root) => {
+        const srcDir = join(root, "src");
+        mkdir(srcDir, { recursive: true });
+        writeTextFile(join(srcDir, "async.txt"), "async archive payload");
 
-            const archivePath = join(root, "async.tar.zst");
-            const outDir = join(root, "out");
-            mkdir(outDir, { recursive: true });
+        const archivePath = join(root, "async.tar.zst");
+        const outDir = join(root, "out");
+        mkdir(outDir, { recursive: true });
 
-            const created = await archiveMod.create(
-                archivePath,
-                [{ path: srcDir, archivePath: "app" }],
-                { format: "tar.zst" },
-            );
-            assert.ok(created.entriesWritten >= 2);
+        const created = await archiveMod.create(
+            archivePath,
+            [{ path: srcDir, archivePath: "app" }],
+            { format: "tar.zst" },
+        );
+        assert.ok(created.entriesWritten >= 2);
 
-            const listing = await archiveMod.list(archivePath);
-            assert.ok(listing.some((entry) => entry.path === "app/async.txt"));
+        const listing = await archiveMod.list(archivePath);
+        assert.ok(listing.some((entry) => entry.path === "app/async.txt"));
 
-            const bytes = await archiveMod.readEntry(archivePath, "app/async.txt");
-            assert.equals(Array.from(bytes), Array.from(utf8Bytes("async archive payload")));
+        const bytes = await archiveMod.readEntry(archivePath, "app/async.txt");
+        assert.equals(Array.from(bytes), Array.from(utf8Bytes("async archive payload")));
 
-            const extracted = await archiveMod.extract(archivePath, outDir);
-            assert.strictEquals(extracted.filesExtracted, 1);
-            assert.strictEquals(readTextFile(join(outDir, "app", "async.txt")), "async archive payload");
-        });
+        const extracted = await archiveMod.extract(archivePath, outDir);
+        assert.strictEquals(extracted.filesExtracted, 1);
+        assert.strictEquals(readTextFile(join(outDir, "app", "async.txt")), "async archive payload");
     });
-}
+});
 
 test("vael:archive blocks zip-slip ../escape traversal and enforces overwrite: false", () => {
     assertArchiveError(
