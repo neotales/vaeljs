@@ -1,5 +1,12 @@
-((internalBridge) => {
-    const dbOps = Deno.core.ops;
+(function installVaelDb(host) {
+    "use strict";
+
+    if (!host || typeof host !== "object") {
+        throw new TypeError("vael:db host must be an object");
+    }
+
+    const dbOps =
+        host.ops !== null && typeof host.ops === "object" ? host.ops : host;
     const opOpen = dbOps.op_vael_db_open;
     const opOpenSqlite = dbOps.op_vael_db_open_sqlite;
     const opExecute = dbOps.op_vael_db_execute;
@@ -13,7 +20,10 @@
     const opTxCommit = dbOps.op_vael_db_tx_commit;
     const opTxRollback = dbOps.op_vael_db_tx_rollback;
     const opTxSavepoint = dbOps.op_vael_db_tx_savepoint;
-    const opIsProxy = dbOps.op_vael_db_is_proxy;
+    const opIsProxy =
+        typeof host.isProxy === "function"
+            ? host.isProxy
+            : dbOps.op_vael_db_is_proxy;
     const opQueryToSql = dbOps.op_vael_db_query_to_sql;
     const opQueryExecute = dbOps.op_vael_db_query_execute;
     const opQueryAll = dbOps.op_vael_db_query_all;
@@ -21,6 +31,8 @@
     const opQueryStrictOne = dbOps.op_vael_db_query_strict_one;
     const opQueryOneCardinality = dbOps.op_vael_db_query_one_cardinality;
     const opQueryExists = dbOps.op_vael_db_query_exists;
+    const registerHandle =
+        typeof host.registerHandle === "function" ? host.registerHandle : null;
 
     const dbError = Error;
     const dbTypeError = TypeError;
@@ -2961,8 +2973,8 @@
         };
         addHandleBuilderMethods(handle, target, opExecute, opQuery, opQueryOne);
         const frozenHandle = attachAsyncDispose(handle, close);
-        if (internalBridge && typeof internalBridge.registerHandle === "function") {
-            internalBridge.registerHandle(frozenHandle, { id, isClosed: () => closed });
+        if (registerHandle !== null) {
+            registerHandle(frozenHandle, { id, isClosed: () => closed });
         }
         return frozenHandle;
     }

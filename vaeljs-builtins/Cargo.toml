@@ -35,6 +35,10 @@ concurrency = ["error", "results"]
 # The shared `vael:console` ECMAScript installer, ESM wrapper, and descriptor.
 # Zero engine dependencies and zero I/O; each engine supplies a print hook.
 console = []
+# The shared `vael:db` and `vael:db/migrate` ECMAScript installers, ESM
+# wrappers, and descriptors. Zero engine dependencies and zero I/O; each engine
+# supplies host database/migration ops and an `isProxy` predicate.
+db = []
 # The shared `vael:error` ECMAScript installer, ESM wrapper, and descriptor.
 # Zero engine dependencies and zero I/O.
 error = []

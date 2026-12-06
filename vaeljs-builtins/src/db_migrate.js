@@ -1,8 +1,16 @@
-((bridge) => {
+(function installVaelDbMigrate(host) {
     "use strict";
 
-    const ops = Deno.core.ops;
-    const opIsProxy = ops.op_vael_db_is_proxy;
+    if (!host || typeof host !== "object") {
+        throw new TypeError("vael:db/migrate host must be an object");
+    }
+
+    const ops =
+        host.ops !== null && typeof host.ops === "object" ? host.ops : host;
+    const opIsProxy =
+        typeof host.isProxy === "function"
+            ? host.isProxy
+            : ops.op_vael_db_is_proxy;
     const opLoad = ops.op_vael_db_migrate_load;
     const opStatus = ops.op_vael_db_migrate_status;
     const opPlan = ops.op_vael_db_migrate_plan;
@@ -12,8 +20,8 @@
     const opReconcile = ops.op_vael_db_migrate_reconcile;
     const opFlatten = ops.op_vael_db_migrate_flatten;
 
-    const DbError = bridge.DbError;
-    const getHandle = bridge.getHandle;
+    const DbError = host.DbError;
+    const getHandle = host.getHandle;
     const dbFreeze = Object.freeze;
     const dbIsArray = Array.isArray;
 

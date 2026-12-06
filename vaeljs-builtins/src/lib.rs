@@ -82,6 +82,8 @@ pub mod chars;
 pub mod concurrency;
 #[cfg(feature = "console")]
 pub mod console;
+#[cfg(feature = "db")]
+pub mod db;
 #[cfg(feature = "error")]
 pub mod error;
 #[cfg(feature = "fmt")]
@@ -115,6 +117,10 @@ pub static MODULES: &[BuiltinModule] = &[
     concurrency::MODULE,
     #[cfg(feature = "console")]
     console::MODULE,
+    #[cfg(feature = "db")]
+    db::MODULE,
+    #[cfg(feature = "db")]
+    db::MIGRATE_MODULE,
     #[cfg(feature = "error")]
     error::MODULE,
     #[cfg(feature = "fmt")]
@@ -271,6 +277,35 @@ mod tests {
         #[cfg(not(feature = "console"))]
         {
             assert!(module("vael:console").is_none());
+        }
+
+        #[cfg(feature = "db")]
+        {
+            for specifier in ["vael:db", "vael:db/migrate"] {
+                assert_eq!(
+                    module(specifier).map(|builtin| builtin.specifier),
+                    Some(specifier)
+                );
+            }
+            for invalid in [
+                "db",
+                "db/migrate",
+                "VAEL:db",
+                "vael:db?x",
+                "vael:db#x",
+                "vael:db/unknown",
+            ] {
+                assert!(module(invalid).is_none(), "{invalid}");
+            }
+            assert_eq!(db::MODULE.specifier, "vael:db");
+            assert_eq!(db::MODULE.backend, Backend::Ecmascript);
+            assert_eq!(db::MIGRATE_MODULE.specifier, "vael:db/migrate");
+            assert_eq!(db::MIGRATE_MODULE.backend, Backend::Ecmascript);
+        }
+        #[cfg(not(feature = "db"))]
+        {
+            assert!(module("vael:db").is_none());
+            assert!(module("vael:db/migrate").is_none());
         }
 
         #[cfg(feature = "error")]
@@ -517,6 +552,7 @@ mod tests {
             feature = "chars",
             feature = "concurrency",
             feature = "console",
+            feature = "db",
             feature = "error",
             feature = "fmt",
             feature = "os",
@@ -545,6 +581,8 @@ mod tests {
                 | "vael:assert"
                 | "vael:concurrency"
                 | "vael:console"
+                | "vael:db"
+                | "vael:db/migrate"
                 | "vael:error"
                 | "vael:fmt"
                 | "vael:fmt/printf"

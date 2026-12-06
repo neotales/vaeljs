@@ -34,8 +34,9 @@ vael-archive = ["vaeljs-std/archive"]
 vael-chars = ["vaeljs-builtins/chars"]
 # The shared `vael:concurrency` structured concurrency module backed by `vaeljs-builtins/concurrency`.
 vael-concurrency = ["vael-error", "vael-results", "vaeljs-builtins/concurrency"]
-# The `vael:db` built-in module backed by `vaeljs-dbapi` (SQLite by default).
-vael-db = ["dep:vaeljs-dbapi", "dep:serde_json"]
+# The `vael:db` built-in module backed by `vaeljs-dbapi` (SQLite by default)
+# and `vaeljs-builtins/db`.
+vael-db = ["dep:vaeljs-dbapi", "dep:serde_json", "vaeljs-builtins/db"]
 # Opt-in network SQL drivers for `vael:db`.
 vael-db-postgres = ["vael-db", "vaeljs-dbapi/postgres"]
 vael-db-mysql = ["vael-db", "vaeljs-dbapi/mysql"]

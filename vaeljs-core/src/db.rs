@@ -26,6 +26,10 @@ use deno_core::op2;
 use deno_core::v8;
 use deno_error::JsErrorBox;
 use tokio::sync::{mpsc, oneshot};
+use vaeljs_dbapi::ast::{
+    AstError, CompiledJsQuery, ParsedJsAst, ParsedJsQuery, compile as compile_ast,
+    provider_dialect_from_str,
+};
 use vaeljs_dbapi::query::{Ident, savepoint_statements};
 use vaeljs_dbapi::{
     ConstraintKind, Db, DbType, Error as DbError, ErrorKind, InvalidArgumentReason, Param, Params,
@@ -35,7 +39,7 @@ use vaeljs_dbapi::{
 #[path = "db_ast.rs"]
 mod ast;
 
-use ast::{CompiledJsQuery, ParsedJsAst, ParsedJsQuery, decode_ast, decode_value_list};
+use ast::{decode_ast, decode_value_list};
 
 /// Maximum JavaScript safe integer (`2^53 - 1`), used for `i64` <-> `number`/`bigint`.
 const MAX_SAFE_INTEGER_I64: i64 = 9_007_199_254_740_991;
@@ -185,16 +189,18 @@ const fn provider_dialect_str(dialect: ProviderDialect) -> &'static str {
     }
 }
 
-fn provider_dialect_from_str(name: &str) -> Result<ProviderDialect, DbOpError> {
-    match name {
-        "sqlite" => Ok(ProviderDialect::Sqlite),
-        "postgres" => Ok(ProviderDialect::Postgres),
-        "mysql" => Ok(ProviderDialect::MySql),
-        "mariadb" => Ok(ProviderDialect::MariaDb),
-        "mssql" => Ok(ProviderDialect::Mssql),
-        _ => Err(DbOpError::invalid_param(
-            "dialect must be sqlite, postgres, mysql, mariadb, or mssql",
-        )),
+impl From<AstError> for DbOpError {
+    fn from(error: AstError) -> Self {
+        match error {
+            AstError::InvalidParam { message, reason } => Self {
+                code: DbErrorCode::InvalidParam,
+                message,
+                database_kind: reason.map(|_| "InvalidArgument"),
+                reason: reason.map(reason_str),
+                constraint_kind: None,
+            },
+            AstError::Db(err) => Self::from(err),
+        }
     }
 }
 
@@ -2101,17 +2107,18 @@ async fn run_tx_task(
                 timeout,
                 reply,
             } => {
-                let outcome = match query.compile(tx.provider_dialect()) {
-                    Ok(CompiledJsQuery::SqlSegments(segs)) => tx
-                        .execute_segments(&segs, timeout)
-                        .await
-                        .map_err(DbOpError::from),
-                    Ok(compiled) => match compiled.as_query() {
-                        Some(q) => tx.execute_query(q, timeout).await.map_err(DbOpError::from),
-                        None => Err(DbOpError::invalid_param("unsupported AST query")),
-                    },
-                    Err(err) => Err(err),
-                };
+                let outcome =
+                    match compile_ast(query, tx.provider_dialect()).map_err(DbOpError::from) {
+                        Ok(CompiledJsQuery::SqlSegments(segs)) => tx
+                            .execute_segments(&segs, timeout)
+                            .await
+                            .map_err(DbOpError::from),
+                        Ok(compiled) => match compiled.as_query() {
+                            Some(q) => tx.execute_query(q, timeout).await.map_err(DbOpError::from),
+                            None => Err(DbOpError::invalid_param("unsupported AST query")),
+                        },
+                        Err(err) => Err(err),
+                    };
                 let _ = reply.send(outcome);
             }
             TxCommand::AstAll {
@@ -2120,20 +2127,21 @@ async fn run_tx_task(
                 timeout,
                 reply,
             } => {
-                let outcome = match query.compile(tx.provider_dialect()) {
-                    Ok(CompiledJsQuery::SqlSegments(segs)) => tx
-                        .query_segments(&segs, limit, timeout)
-                        .await
-                        .map_err(DbOpError::from),
-                    Ok(compiled) => match compiled.as_query() {
-                        Some(q) => tx
-                            .query_ast(q, limit, timeout)
+                let outcome =
+                    match compile_ast(query, tx.provider_dialect()).map_err(DbOpError::from) {
+                        Ok(CompiledJsQuery::SqlSegments(segs)) => tx
+                            .query_segments(&segs, limit, timeout)
                             .await
                             .map_err(DbOpError::from),
-                        None => Err(DbOpError::invalid_param("unsupported AST query")),
-                    },
-                    Err(err) => Err(err),
-                };
+                        Ok(compiled) => match compiled.as_query() {
+                            Some(q) => tx
+                                .query_ast(q, limit, timeout)
+                                .await
+                                .map_err(DbOpError::from),
+                            None => Err(DbOpError::invalid_param("unsupported AST query")),
+                        },
+                        Err(err) => Err(err),
+                    };
                 let _ = reply.send(outcome);
             }
             TxCommand::AstFirst {
@@ -2142,20 +2150,21 @@ async fn run_tx_task(
                 timeout,
                 reply,
             } => {
-                let outcome = match query.compile(tx.provider_dialect()) {
-                    Ok(CompiledJsQuery::SqlSegments(segs)) => tx
-                        .query_first_segments(&segs, limit, timeout)
-                        .await
-                        .map_err(DbOpError::from),
-                    Ok(compiled) => match compiled.as_query() {
-                        Some(q) => tx
-                            .query_first_ast(q, limit, timeout)
+                let outcome =
+                    match compile_ast(query, tx.provider_dialect()).map_err(DbOpError::from) {
+                        Ok(CompiledJsQuery::SqlSegments(segs)) => tx
+                            .query_first_segments(&segs, limit, timeout)
                             .await
                             .map_err(DbOpError::from),
-                        None => Err(DbOpError::invalid_param("unsupported AST query")),
-                    },
-                    Err(err) => Err(err),
-                };
+                        Ok(compiled) => match compiled.as_query() {
+                            Some(q) => tx
+                                .query_first_ast(q, limit, timeout)
+                                .await
+                                .map_err(DbOpError::from),
+                            None => Err(DbOpError::invalid_param("unsupported AST query")),
+                        },
+                        Err(err) => Err(err),
+                    };
                 let _ = reply.send(outcome);
             }
             TxCommand::AstStrictOne {
@@ -2164,20 +2173,21 @@ async fn run_tx_task(
                 timeout,
                 reply,
             } => {
-                let outcome = match query.compile(tx.provider_dialect()) {
-                    Ok(CompiledJsQuery::SqlSegments(segs)) => tx
-                        .query_strict_one_segments(&segs, limit, timeout)
-                        .await
-                        .map_err(DbOpError::from),
-                    Ok(compiled) => match compiled.as_query() {
-                        Some(q) => tx
-                            .query_strict_one_ast(q, limit, timeout)
+                let outcome =
+                    match compile_ast(query, tx.provider_dialect()).map_err(DbOpError::from) {
+                        Ok(CompiledJsQuery::SqlSegments(segs)) => tx
+                            .query_strict_one_segments(&segs, limit, timeout)
                             .await
                             .map_err(DbOpError::from),
-                        None => Err(DbOpError::invalid_param("unsupported AST query")),
-                    },
-                    Err(err) => Err(err),
-                };
+                        Ok(compiled) => match compiled.as_query() {
+                            Some(q) => tx
+                                .query_strict_one_ast(q, limit, timeout)
+                                .await
+                                .map_err(DbOpError::from),
+                            None => Err(DbOpError::invalid_param("unsupported AST query")),
+                        },
+                        Err(err) => Err(err),
+                    };
                 let _ = reply.send(outcome);
             }
             TxCommand::AstOneCardinality {
@@ -2186,20 +2196,21 @@ async fn run_tx_task(
                 timeout,
                 reply,
             } => {
-                let outcome = match query.compile(tx.provider_dialect()) {
-                    Ok(CompiledJsQuery::SqlSegments(segs)) => tx
-                        .query_one_segments(&segs, limit, timeout)
-                        .await
-                        .map_err(DbOpError::from),
-                    Ok(compiled) => match compiled.as_query() {
-                        Some(q) => tx
-                            .query_one_ast(q, limit, timeout)
+                let outcome =
+                    match compile_ast(query, tx.provider_dialect()).map_err(DbOpError::from) {
+                        Ok(CompiledJsQuery::SqlSegments(segs)) => tx
+                            .query_one_segments(&segs, limit, timeout)
                             .await
                             .map_err(DbOpError::from),
-                        None => Err(DbOpError::invalid_param("unsupported AST query")),
-                    },
-                    Err(err) => Err(err),
-                };
+                        Ok(compiled) => match compiled.as_query() {
+                            Some(q) => tx
+                                .query_one_ast(q, limit, timeout)
+                                .await
+                                .map_err(DbOpError::from),
+                            None => Err(DbOpError::invalid_param("unsupported AST query")),
+                        },
+                        Err(err) => Err(err),
+                    };
                 let _ = reply.send(outcome);
             }
             TxCommand::AstExists {
@@ -2208,16 +2219,17 @@ async fn run_tx_task(
                 timeout,
                 reply,
             } => {
-                let outcome = match query.compile(tx.provider_dialect()) {
-                    Ok(CompiledJsQuery::Select(sel)) => tx
-                        .exists_ast(&sel, limit, timeout)
-                        .await
-                        .map_err(DbOpError::from),
-                    Ok(_) => Err(DbOpError::invalid_param(
-                        "exists() is only supported on SELECT queries",
-                    )),
-                    Err(err) => Err(err),
-                };
+                let outcome =
+                    match compile_ast(query, tx.provider_dialect()).map_err(DbOpError::from) {
+                        Ok(CompiledJsQuery::Select(sel)) => tx
+                            .exists_ast(&sel, limit, timeout)
+                            .await
+                            .map_err(DbOpError::from),
+                        Ok(_) => Err(DbOpError::invalid_param(
+                            "exists() is only supported on SELECT queries",
+                        )),
+                        Err(err) => Err(err),
+                    };
                 let _ = reply.send(outcome);
             }
             TxCommand::SavepointEnter { name, reply } => {
@@ -2574,15 +2586,15 @@ fn op_vael_db_query_to_sql(
     };
     let provider_dialect = match provider_dialect_from_str(&dialect_name) {
         Ok(d) => d,
-        Err(err) => return DbOpOutcome::Err(err),
+        Err(err) => return DbOpOutcome::Err(err.into()),
     };
     let query = match unpack_query_input(ast, params) {
         Ok(q) => q,
         Err(err) => return DbOpOutcome::Err(err),
     };
-    let compiled = match query.compile(provider_dialect) {
+    let compiled = match compile_ast(query, provider_dialect) {
         Ok(c) => c,
-        Err(err) => return DbOpOutcome::Err(err),
+        Err(err) => return DbOpOutcome::Err(err.into()),
     };
     let (sql, parameters) = match compiled {
         CompiledJsQuery::SqlSegments(segs) => match compile_segments(&segs, provider_dialect) {
@@ -2644,9 +2656,9 @@ async fn op_vael_db_query_execute(
             Ok(db) => db,
             Err(err) => return DbOpOutcome::Err(err),
         };
-        let compiled = match query.compile(db.provider_dialect()) {
+        let compiled = match compile_ast(query, db.provider_dialect()) {
             Ok(c) => c,
-            Err(err) => return DbOpOutcome::Err(err),
+            Err(err) => return DbOpOutcome::Err(err.into()),
         };
         let res = match compiled {
             CompiledJsQuery::SqlSegments(segs) => db
@@ -2706,9 +2718,9 @@ async fn op_vael_db_query_all(
             Ok(db) => db,
             Err(err) => return DbOpOutcome::Err(err),
         };
-        let compiled = match query.compile(db.provider_dialect()) {
+        let compiled = match compile_ast(query, db.provider_dialect()) {
             Ok(c) => c,
-            Err(err) => return DbOpOutcome::Err(err),
+            Err(err) => return DbOpOutcome::Err(err.into()),
         };
         let res = match compiled {
             CompiledJsQuery::SqlSegments(segs) => db
@@ -2771,9 +2783,9 @@ async fn op_vael_db_query_first(
             Ok(db) => db,
             Err(err) => return DbOpOutcome::Err(err),
         };
-        let compiled = match query.compile(db.provider_dialect()) {
+        let compiled = match compile_ast(query, db.provider_dialect()) {
             Ok(c) => c,
-            Err(err) => return DbOpOutcome::Err(err),
+            Err(err) => return DbOpOutcome::Err(err.into()),
         };
         let res = match compiled {
             CompiledJsQuery::SqlSegments(segs) => db
@@ -2836,9 +2848,9 @@ async fn op_vael_db_query_strict_one(
             Ok(db) => db,
             Err(err) => return DbOpOutcome::Err(err),
         };
-        let compiled = match query.compile(db.provider_dialect()) {
+        let compiled = match compile_ast(query, db.provider_dialect()) {
             Ok(c) => c,
-            Err(err) => return DbOpOutcome::Err(err),
+            Err(err) => return DbOpOutcome::Err(err.into()),
         };
         let res = match compiled {
             CompiledJsQuery::SqlSegments(segs) => db
@@ -2901,9 +2913,9 @@ async fn op_vael_db_query_one_cardinality(
             Ok(db) => db,
             Err(err) => return DbOpOutcome::Err(err),
         };
-        let compiled = match query.compile(db.provider_dialect()) {
+        let compiled = match compile_ast(query, db.provider_dialect()) {
             Ok(c) => c,
-            Err(err) => return DbOpOutcome::Err(err),
+            Err(err) => return DbOpOutcome::Err(err.into()),
         };
         let res = match compiled {
             CompiledJsQuery::SqlSegments(segs) => db
@@ -2966,9 +2978,9 @@ async fn op_vael_db_query_exists(
             Ok(db) => db,
             Err(err) => return DbOpOutcome::Err(err),
         };
-        let compiled = match query.compile(db.provider_dialect()) {
+        let compiled = match compile_ast(query, db.provider_dialect()) {
             Ok(c) => c,
-            Err(err) => return DbOpOutcome::Err(err),
+            Err(err) => return DbOpOutcome::Err(err.into()),
         };
         let res = match compiled {
             CompiledJsQuery::Select(sel) => db

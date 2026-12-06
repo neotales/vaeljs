@@ -220,14 +220,6 @@ const DB_IMPL_TOKEN: &str = "// __VAEL_DB_IMPL__";
 /// The marker replaced with the `db` registry entry.
 const DB_REGISTRY_TOKEN: &str = "// __VAEL_DB_REGISTRY_ENTRY__";
 
-/// Source for the `vael:db` registry object, compiled only when `vael-db` is enabled.
-#[cfg(feature = "vael-db")]
-const DB_IMPL_SOURCE: &str = include_str!("builtins/db.impl.js");
-
-/// Source for the `vael:db/migrate` registry object, compiled only when `vael-db` is enabled.
-#[cfg(feature = "vael-db")]
-const DB_MIGRATE_IMPL_SOURCE: &str = include_str!("builtins/db_migrate.impl.js");
-
 /// The marker replaced with the `exec` implementation source.
 const EXEC_IMPL_TOKEN: &str = "// __VAEL_EXEC_IMPL__";
 
@@ -411,7 +403,9 @@ pub(crate) fn vael_shim() -> String {
         .replace(
             DB_IMPL_TOKEN,
             &format!(
-                "const dbHandles = new WeakMap();\n    const dbWeakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);\n    const dbWeakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);\n    const db = (\n{DB_IMPL_SOURCE}\n)({{ registerHandle: (handle, meta) => dbWeakMapSet(dbHandles, handle, meta) }});\n    const dbMigrate = (\n{DB_MIGRATE_IMPL_SOURCE}\n)({{ DbError: db.DbError, getHandle: (handle) => dbWeakMapGet(dbHandles, handle) }});"
+                "const dbHandles = new WeakMap();\n    const dbWeakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);\n    const dbWeakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);\n    const dbOps = Deno.core.ops;\n    const db = (\n{}\n)({{ ops: dbOps, isProxy: dbOps.op_vael_db_is_proxy, registerHandle: (handle, meta) => dbWeakMapSet(dbHandles, handle, meta) }});\n    const dbMigrate = (\n{}\n)({{ ops: dbOps, isProxy: dbOps.op_vael_db_is_proxy, DbError: db.DbError, getHandle: (handle) => dbWeakMapGet(dbHandles, handle) }});",
+                vaeljs_builtins::db::INSTALLER_SOURCE,
+                vaeljs_builtins::db::MIGRATE_INSTALLER_SOURCE,
             ),
         )
         .replace(
@@ -750,22 +744,22 @@ const CRYPTO_MODULE: &str = include_str!("builtins/crypto.esm.js");
 /// Only `vael:db` resolves to this URL. With `vael-db` off, the specifier is
 /// absent from the name and source tables and the loader rejects it.
 #[cfg(feature = "vael-db")]
-pub(crate) const DB_SPECIFIER: &str = "vael:db";
+pub(crate) const DB_SPECIFIER: &str = vaeljs_builtins::db::SPECIFIER;
 
 /// The ECMAScript module source served for [`DB_SPECIFIER`].
 #[cfg(feature = "vael-db")]
-const DB_MODULE: &str = include_str!("builtins/db.esm.js");
+const DB_MODULE: &str = vaeljs_builtins::db::ESM_SOURCE;
 
 /// The canonical module specifier for the `db/migrate` built-in.
 ///
 /// Only `vael:db/migrate` resolves to this URL. With `vael-db` off, the
 /// specifier is absent from the name and source tables and the loader rejects it.
 #[cfg(feature = "vael-db")]
-pub(crate) const DB_MIGRATE_SPECIFIER: &str = "vael:db/migrate";
+pub(crate) const DB_MIGRATE_SPECIFIER: &str = vaeljs_builtins::db::MIGRATE_SPECIFIER;
 
 /// The ECMAScript module source served for [`DB_MIGRATE_SPECIFIER`].
 #[cfg(feature = "vael-db")]
-const DB_MIGRATE_MODULE: &str = include_str!("builtins/db_migrate.esm.js");
+const DB_MIGRATE_MODULE: &str = vaeljs_builtins::db::MIGRATE_ESM_SOURCE;
 
 /// The canonical module specifier for the `redis` built-in.
 #[cfg(feature = "vael-redis")]

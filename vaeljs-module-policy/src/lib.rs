@@ -22,6 +22,7 @@
 
 use std::path::Path;
 
+pub mod host;
 #[cfg(feature = "test-glob")]
 pub mod test_glob;
 #[cfg(feature = "typescript")]
