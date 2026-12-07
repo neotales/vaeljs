@@ -1,9 +1,12 @@
 # Releasing `vaeljs`
 
-This repository releases both prebuilt multi-target CLI archives (via
-[`.github/workflows/release.yml`](.github/workflows/release.yml)) and 15 workspace
+This repository releases prebuilt multi-target CLI archives (via
+[`.github/workflows/release.yml`](.github/workflows/release.yml)), 15 workspace
 crates to crates.io (via [`.github/workflows/publish-crates.yml`](.github/workflows/publish-crates.yml)
-and [`eng/publish-crates.sh`](eng/publish-crates.sh)).
+and [`eng/publish-crates.sh`](eng/publish-crates.sh)), and the
+`@neotales/types-vaeljs` TypeScript declaration package to npm (via
+[`.github/workflows/publish-npm-types.yml`](.github/workflows/publish-npm-types.yml)
+and [`eng/build-npm-types.py`](eng/build-npm-types.py)).
 
 ---
 
@@ -169,6 +172,34 @@ After verifying Trusted Publishing across all 15 crates:
 
 ---
 
+## 4a. `@neotales/types-vaeljs` Bootstrap & npm Trusted Publisher Setup
+
+npmjs.com requires `@neotales/types-vaeljs` to exist before Trusted Publishing
+(OIDC) can be configured on the package. Perform the initial bootstrap once from
+a clean, tagged checkout, then configure OIDC:
+
+1. Stage and verify the package locally in a clean temporary directory:
+   ```bash
+   python3 eng/build-npm-types.py --self-test
+   tmp_stage=$(mktemp -d)
+   python3 eng/build-npm-types.py stage "${tmp_stage}"
+   dist_tag=$(python3 eng/build-npm-types.py dist-tag "$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')")
+   (cd "${tmp_stage}" && npm publish --access public --tag "${dist_tag}")
+   rm -rf "${tmp_stage}"
+   ```
+   *(Authenticate the one-time bootstrap CLI session interactively via `npm login`;
+   never commit npm tokens or write them into workflows.)*
+2. On npmjs.com, open `@neotales/types-vaeljs` -> *Settings* -> *Trusted Publisher* -> *GitHub Actions* and configure:
+   - **Organization / Owner:** `neotales`
+   - **Repository:** `vaeljs`
+   - **Workflow filename:** `publish-npm-types.yml`
+   - **Environment name:** `production`
+3. Require Trusted Publishing / 2FA on `@neotales/types-vaeljs` and revoke any
+   temporary granular access token used for bootstrap. Subsequent `v*` tags
+   publish automatically via OIDC with zero `NPM_TOKEN`.
+
+---
+
 ## 5. Subsequent Tag-Driven Releases
 
 1. Set the new version and refresh `Cargo.lock`:
@@ -181,6 +212,7 @@ After verifying Trusted Publishing across all 15 crates:
    ```bash
    python3 eng/version-consistency.py --verify
    python3 eng/package-preflight.py --self-test
+   python3 eng/build-npm-types.py --self-test
    ```
 4. Commit and merge the release prep PR to `main`.
 5. Create and push an annotated tag matching `v<workspace_version>`:
@@ -189,7 +221,7 @@ After verifying Trusted Publishing across all 15 crates:
    git push origin vX.Y.Z
    ```
 
-Pushing `vX.Y.Z` triggers **both**:
+Pushing `vX.Y.Z` triggers **all three**:
 - [`.github/workflows/release.yml`](.github/workflows/release.yml) — builds 6-target
   `vjs` and `vjs-lite` release archives, SBOMs, SLSA attestations, and creates
   the immutable GitHub Release.
@@ -199,9 +231,12 @@ Pushing `vX.Y.Z` triggers **both**:
   in topological order. Because all 15 crates already exist after initial
   bootstrap, `eng/publish-crates.sh` automatically skips the 10-minute
   brand-new crate cooldown on subsequent tag-driven releases.
+- [`.github/workflows/publish-npm-types.yml`](.github/workflows/publish-npm-types.yml) —
+  stages `@neotales/types-vaeljs`, verifies `npm pack`, checks `registry.npmjs.org`
+  for idempotency, and publishes via GitHub Actions OIDC (`--provenance`).
 
-Triggering `publish-crates.yml` via `workflow_dispatch` runs only the read-only
-`check` job (dry-run preflight) and **never publishes**.
+Triggering `publish-crates.yml` or `publish-npm-types.yml` via `workflow_dispatch`
+runs only the read-only `check` job and **never publishes**.
 
 ---
 
@@ -235,6 +270,10 @@ Triggering `publish-crates.yml` via `workflow_dispatch` runs only the read-only
   unless all 15 crates on crates.io are updated to require that exact environment.
 - **Never grant `contents: write`** to `publish-crates.yml` (`publish` requires
   only `id-token: write` and `contents: read`).
+- **Keep `publish-npm-types.yml`'s `publish` job locked to `environment: production`
+  with `id-token: write` and `contents: read` only** (zero `contents: write`,
+  zero `NPM_TOKEN`, and cold build isolation without `Swatinem/rust-cache` or
+  `actions/cache`).
 - **Never use unpinned `@vN` GitHub Actions tags** or unpinned Rust toolchains.
 
 ---
@@ -250,3 +289,5 @@ Triggering `publish-crates.yml` via `workflow_dispatch` runs only the read-only
 | Sibling index lag | `unpublished workspace sibling(s) pending crates.io index` | `publish-crates.sh` sleeps `20s` and retries; re-run if `--max-attempts` exhausts |
 | OIDC auth failure | `crates-io-auth-action` or `cargo publish` returns 401/403 | Verify Trusted Publisher (`neotales/vaeljs`, `publish-crates.yml`, empty environment) on the failing crate |
 | Non-retryable `cargo publish` failure | Compile error, tarball verification error, or external dep error | Aborts immediately with exit `1`; fix the crate on `dev`/`main` and cut a new patch release |
+| npm OIDC / Trusted Publisher failure | `npm publish --provenance` fails with 401/403/404 | Verify package bootstrap and Trusted Publisher (`neotales/vaeljs`, `publish-npm-types.yml`, `environment: production`) on npmjs.com |
+| npm tarball content drift | `eng/build-npm-types.py check-registry` exits `1` with SHA-256 diff | Never republish over an existing version; cut a new patch or prerelease tag |

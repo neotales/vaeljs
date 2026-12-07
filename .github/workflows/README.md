@@ -1,8 +1,10 @@
 # GitHub Actions Workflows
 
-All GitHub Actions referenced in `ci.yml`, `release.yml`, `publish-crates.yml`, `security.yml`, and `nightly-smoke.yml`
+All GitHub Actions referenced in `ci.yml`, `release.yml`, `publish-crates.yml`,
+`publish-npm-types.yml`, `security.yml`, and `nightly-smoke.yml`
 are pinned by immutable 40-character commit SHAs to Node 24 / composite releases
 (`actions/checkout` v7.0.1 with `persist-credentials: false`,
+`actions/setup-node` v7.1.0 at `949feb2413d6458794dcd2491c4babbbce0c15c1`,
 `actions/cache` v6.1.0, `actions/upload-artifact` v7.0.2,
 `actions/download-artifact` v8.0.2, `Swatinem/rust-cache` v2.9.3,
 `taiki-e/install-action` v2.90.13, `anchore/sbom-action` v0.24.4,
@@ -12,7 +14,8 @@ are pinned by immutable 40-character commit SHAs to Node 24 / composite releases
 
 Workflow-level `permissions` are strictly `contents: read` everywhere; elevated
 permissions are scoped exclusively to the jobs that require them (`publish-release`
-in `release.yml`, `publish` in `publish-crates.yml`, and `codeql` in `security.yml`).
+in `release.yml`, `publish` in `publish-crates.yml`, `publish` in
+`publish-npm-types.yml`, and `codeql` in `security.yml`).
 
 ## `ci.yml`
 
@@ -45,7 +48,9 @@ Jobs:
 - **fmt-and-lint (`ubuntu-24.04`)**: Verifies `eng/size/toolchain` matches `RUST_TOOLCHAIN` (`1.100.0`),
   checks `rustfmt` (workspace plus `vaeljs-playground-wasm`, `examples/embed-v8`, and
   `examples/embed-lite-tokio`), runs `python3 eng/version-consistency.py --verify`,
-  `python3 eng/package-preflight.py --self-test`, and `python3 eng/generate-lite-sbom-ws.py --self-test`,
+  `python3 eng/package-preflight.py --self-test`,
+  `python3 eng/generate-lite-sbom-ws.py --self-test`, and
+  `python3 eng/build-npm-types.py --self-test`,
   runs `clippy -D warnings` across the default workspace, standalone `vaeljs-core`,
   `vaeljs --no-default-features`, `vaeljs-builtins --all-features`,
   `vaeljs-module-policy --all-features`, `vaeljs-std --all-features`,
@@ -112,7 +117,7 @@ Jobs:
 
 ### Documented failure modes (`ci.yml`)
 - **Toolchain drift**: `eng/size/toolchain` was updated without updating
-  `RUST_TOOLCHAIN` in `ci.yml` / `release.yml` / `publish-crates.yml` / `security.yml` /
+  `RUST_TOOLCHAIN` in `ci.yml` / `release.yml` / `publish-crates.yml` / `publish-npm-types.yml` / `security.yml` /
   `nightly-smoke.yml` (or vice versa). Update all together in one deliberate commit.
 - **Offline size-gate failure (`cargo tree failed`)**: `eng/size/measure.sh`
   invokes `cargo tree --offline`; `cargo fetch --locked` must run (or be restored
@@ -279,6 +284,67 @@ Jobs:
   failures, missing external dependencies, or manifest errors fail immediately
   with exit `1`. Fix the underlying crate issue and cut a new patch tag.
 
+## `publish-npm-types.yml`
+
+Tag-driven (`v*`) npm Trusted Publishing (OIDC) workflow for
+`@neotales/types-vaeljs`. Workflow-level permissions are strictly
+`contents: read`; `workflow_dispatch` runs only the read-only `check` job
+(self-test + `npm pack` verification) and never publishes. Runs with
+`CARGO_INCREMENTAL: "0"`, `persist-credentials: false`, `NODE_VERSION: "26.13.0"`
+(`actions/setup-node` v7.1.0 with `package-manager-cache: false`), and cold build
+cache isolation (no `Swatinem/rust-cache` or `actions/cache`).
+
+Jobs:
+- **check (`ubuntu-24.04`)**:
+  - Verifies `eng/size/toolchain` matches `RUST_TOOLCHAIN` (`1.100.0`).
+  - Installs pinned Rust `1.100.0` and Node `26.13.0`, runs
+    `python3 eng/version-consistency.py --verify`,
+    `python3 eng/build-npm-types.py --self-test`, and
+    `python3 eng/build-npm-types.py dist-tag <ws_version>`.
+  - Stages `@neotales/types-vaeljs` (including ambient `./vael`, `./v8/vael`, `./lite/vael`, `./vael/modules`, `./v8/vael/modules`, `./lite/vael/modules`, and ESM subpath exports) into a temporary directory, runs
+    `npm pack --dry-run` and `npm pack`, and verifies the resulting `.tgz`
+    contains only `package/{package.json,README.md,LICENSE.md,v8/**/*.d.ts,lite/**/*.d.ts,esm/**/*.d.ts}`
+    plus all required entry points.
+- **version (`if: startsWith(github.ref, 'refs/tags/v')`, `ubuntu-24.04`)**:
+  - Verifies annotated tag (`git cat-file -t == tag`), tag target commit equals
+    `HEAD` and `GITHUB_SHA`, branch ancestry on `origin/dev` or `origin/main`,
+    `python3 eng/version-consistency.py --verify`, and
+    `GITHUB_REF_NAME == "v<workspace_version>"`.
+- **publish (`if: startsWith(github.ref, 'refs/tags/v')`, `needs: [check, version]`, `environment: production`, `permissions: contents: read, id-token: write`)**:
+  - Runs `step-security/harden-runner` (`egress-policy: audit`), re-verifies
+    annotated tag (`git cat-file -t == tag`), tag target commit == `GITHUB_SHA`,
+    and `HEAD == GITHUB_SHA`, and installs pinned Rust `1.100.0` and Node `26.13.0`.
+  - Uses `environment: production` to match the npmjs.com Trusted Publisher
+    configuration (`owner: neotales`, `repository: vaeljs`,
+    `workflow: publish-npm-types.yml`, `environment: production`).
+  - Stages the package via `eng/build-npm-types.py stage`, resolves the strict
+    SemVer dist-tag (`latest`, `alpha`, `beta`, or `rc`), and runs
+    `eng/build-npm-types.py check-registry`:
+    - If `skip` (exact SHA-256 tarball match already on npm), exits `0`
+      idempotently.
+    - If `publish`, runs `npm publish --access public --provenance --tag "${dist_tag}"`
+      with zero `NPM_TOKEN` (pure GitHub Actions OIDC) and polls
+      `https://registry.npmjs.org/@neotales%2ftypes-vaeljs/<version>` until
+      HTTP `200` is confirmed.
+
+### Documented failure modes (`publish-npm-types.yml`)
+- **Unsupported prerelease tag (`dist-tag` fails closed)**: Versions outside
+  `X.Y.Z`, `X.Y.Z-alpha.N`, `X.Y.Z-beta.N`, or `X.Y.Z-rc.N` fail `dist-tag`
+  with exit `2` rather than guessing `latest`. Use a supported SemVer tag.
+- **Registry content drift on re-run (`check-registry` exits `1`)**:
+  `check-registry` detected that `<version>` already exists on npm with a
+  different tarball SHA-256 or `package.json` `version`/`types`/`exports`. Never
+  overwrite published npm versions; cut a new patch/prerelease version.
+- **npm OIDC Trusted Publisher mismatch / missing `production` environment**:
+  `npm publish --provenance` fails with 401/403/404 if `@neotales/types-vaeljs`
+  has not been bootstrapped on npmjs.com or lacks the matching Trusted Publisher
+  (`neotales/vaeljs`, `publish-npm-types.yml`, `environment: production`). See
+  [RELEASE.md](../../RELEASE.md).
+- **Registry propagation timeout**: If `registry.npmjs.org` takes longer than
+  30s to return HTTP `200` after `npm publish`, re-run the workflow;
+  `check-registry` will verify the published tarball SHA-256 and exit `0`
+  idempotently.
+
 ## `security.yml`
 
 Runs on pushes/PRs to `dev` and `main` (with `paths-ignore: ['**/*.md', 'docs/**', 'LICENSE.md', '.gitignore', '.gitattributes']`),
@@ -323,7 +389,7 @@ temporary directories (`XDG_CACHE_HOME` isolated per run, cleaned up on exit):
   the pinned `npm:`, `jsr:`, or `https:`/`gh:`/`github:` targets under `--allow-remote`,
   inspect `vaeljs-remote` / `vaeljs-npm` HTTP client and cache handling.
 
-## `.github/dependabot.yml` & `eng/generate-lite-sbom-ws.py`
+## `.github/dependabot.yml`, `eng/generate-lite-sbom-ws.py`, & `eng/build-npm-types.py`
 
 - **`.github/dependabot.yml`**: Schedules weekly dependency updates for
   `github-actions` (`/`) and `cargo` across `/` (root workspace),
@@ -332,3 +398,9 @@ temporary directories (`XDG_CACHE_HOME` isolated per run, cleaned up on exit):
   workspace used by `release.yml` to generate `vjs-lite-<tag>.cdx.json` without
   workspace feature unification pulling `deno_error/tokio` or V8/DB crates; also
   exposes `--self-test`, run on every CI push/PR in `engine-isolation` and `fmt-and-lint`.
+- **`eng/build-npm-types.py`**: Python 3 stdlib CLI (`dist-tag`, `stage`,
+  `check-registry`, `--self-test`) that generates `@neotales/types-vaeljs` from
+  `vaeljs-dts`, filters `vael-only.d.ts` entry points without `node:*`, validates
+  all `exports` / `typesVersions` / `/// <reference>` targets and file
+  allowlists, and performs SHA-256 registry idempotency verification. Also
+  exercised via `--self-test` in `ci.yml` (`fmt-and-lint`).

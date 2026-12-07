@@ -106,12 +106,13 @@ jobs:
           cargo fmt --manifest-path examples/embed-v8/Cargo.toml -- --check
           cargo fmt --manifest-path examples/embed-lite-tokio/Cargo.toml -- --check
 
-      - name: Verify crate version consistency, publish preflight, and Lite SBOM workspace self-tests
+      - name: Verify crate version consistency, publish preflight, Lite SBOM, and npm types self-tests
         run: |
           set -euo pipefail
           python3 eng/version-consistency.py --verify
           python3 eng/package-preflight.py --self-test
           python3 eng/generate-lite-sbom-ws.py --self-test
+          python3 eng/build-npm-types.py --self-test
 
       - name: Clippy default workspace (V8 + shared crates)
         run: cargo clippy --locked --all-targets -- -D warnings
