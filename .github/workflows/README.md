@@ -5,7 +5,7 @@ are pinned by immutable 40-character commit SHAs to Node 24 / composite releases
 (`actions/checkout` v7.0.1 with `persist-credentials: false`,
 `actions/cache` v6.1.0, `actions/upload-artifact` v7.0.2,
 `actions/download-artifact` v8.0.2, `Swatinem/rust-cache` v2.9.3,
-`taiki-e/install-action` v2.90.11, `anchore/sbom-action` v0.24.4,
+`taiki-e/install-action` v2.90.13, `anchore/sbom-action` v0.24.4,
 `actions/attest-build-provenance` v4.2.2, `actions/attest` v4.2.2,
 `github/codeql-action` v4.39.5, `rust-lang/crates-io-auth-action` v1.0.6, and
 `step-security/harden-runner` v2.24.0).
