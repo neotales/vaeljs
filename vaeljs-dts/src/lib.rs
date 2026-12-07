@@ -241,6 +241,14 @@ const VAEL_TEST_DTS: &str = include_str!("../types/vael/test.d.ts");
 const VAEL_UUID_DTS: &str = include_str!("../types/vael/uuid.d.ts");
 const VAEL_UUID_V4_DTS: &str = include_str!("../types/vael/uuid/v4.d.ts");
 const VAEL_UUID_V7_DTS: &str = include_str!("../types/vael/uuid/v7.d.ts");
+const VAEL_WIN32_ACCOUNTS_DTS: &str = include_str!("../types/vael/win32/accounts.d.ts");
+const VAEL_WIN32_CRED_DTS: &str = include_str!("../types/vael/win32/cred.d.ts");
+const VAEL_WIN32_ENV_DTS: &str = include_str!("../types/vael/win32/env.d.ts");
+const VAEL_WIN32_PE_DTS: &str = include_str!("../types/vael/win32/pe.d.ts");
+const VAEL_WIN32_REGISTRY_DTS: &str = include_str!("../types/vael/win32/registry.d.ts");
+const VAEL_WIN32_SCHEDULER_DTS: &str = include_str!("../types/vael/win32/scheduler.d.ts");
+const VAEL_WIN32_SERVICE_DTS: &str = include_str!("../types/vael/win32/service.d.ts");
+const VAEL_WIN32_SHORTCUT_DTS: &str = include_str!("../types/vael/win32/shortcut.d.ts");
 
 const NODE_ASSERT_DTS: &str = include_str!("../types/node/assert.d.ts");
 const NODE_ASSERT_STRICT_DTS: &str = include_str!("../types/node/assert/strict.d.ts");
@@ -534,6 +542,46 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/uuid/v7.d.ts",
         specifier: Some("vael:uuid/v7"),
         content: VAEL_UUID_V7_DTS,
+    },
+    DtsFile {
+        path: "vael/win32/accounts.d.ts",
+        specifier: Some("vael:win32/accounts"),
+        content: VAEL_WIN32_ACCOUNTS_DTS,
+    },
+    DtsFile {
+        path: "vael/win32/cred.d.ts",
+        specifier: Some("vael:win32/cred"),
+        content: VAEL_WIN32_CRED_DTS,
+    },
+    DtsFile {
+        path: "vael/win32/env.d.ts",
+        specifier: Some("vael:win32/env"),
+        content: VAEL_WIN32_ENV_DTS,
+    },
+    DtsFile {
+        path: "vael/win32/pe.d.ts",
+        specifier: Some("vael:win32/pe"),
+        content: VAEL_WIN32_PE_DTS,
+    },
+    DtsFile {
+        path: "vael/win32/registry.d.ts",
+        specifier: Some("vael:win32/registry"),
+        content: VAEL_WIN32_REGISTRY_DTS,
+    },
+    DtsFile {
+        path: "vael/win32/scheduler.d.ts",
+        specifier: Some("vael:win32/scheduler"),
+        content: VAEL_WIN32_SCHEDULER_DTS,
+    },
+    DtsFile {
+        path: "vael/win32/service.d.ts",
+        specifier: Some("vael:win32/service"),
+        content: VAEL_WIN32_SERVICE_DTS,
+    },
+    DtsFile {
+        path: "vael/win32/shortcut.d.ts",
+        specifier: Some("vael:win32/shortcut"),
+        content: VAEL_WIN32_SHORTCUT_DTS,
     },
     DtsFile {
         path: "node/assert.d.ts",
@@ -937,6 +985,46 @@ const LITE_FILES: &[DtsFile] = &[
         path: "vael/uuid/v7.d.ts",
         specifier: Some("vael:uuid/v7"),
         content: VAEL_UUID_V7_DTS,
+    },
+    DtsFile {
+        path: "vael/win32/accounts.d.ts",
+        specifier: Some("vael:win32/accounts"),
+        content: VAEL_WIN32_ACCOUNTS_DTS,
+    },
+    DtsFile {
+        path: "vael/win32/cred.d.ts",
+        specifier: Some("vael:win32/cred"),
+        content: VAEL_WIN32_CRED_DTS,
+    },
+    DtsFile {
+        path: "vael/win32/env.d.ts",
+        specifier: Some("vael:win32/env"),
+        content: VAEL_WIN32_ENV_DTS,
+    },
+    DtsFile {
+        path: "vael/win32/pe.d.ts",
+        specifier: Some("vael:win32/pe"),
+        content: VAEL_WIN32_PE_DTS,
+    },
+    DtsFile {
+        path: "vael/win32/registry.d.ts",
+        specifier: Some("vael:win32/registry"),
+        content: VAEL_WIN32_REGISTRY_DTS,
+    },
+    DtsFile {
+        path: "vael/win32/scheduler.d.ts",
+        specifier: Some("vael:win32/scheduler"),
+        content: VAEL_WIN32_SCHEDULER_DTS,
+    },
+    DtsFile {
+        path: "vael/win32/service.d.ts",
+        specifier: Some("vael:win32/service"),
+        content: VAEL_WIN32_SERVICE_DTS,
+    },
+    DtsFile {
+        path: "vael/win32/shortcut.d.ts",
+        specifier: Some("vael:win32/shortcut"),
+        content: VAEL_WIN32_SHORTCUT_DTS,
     },
     DtsFile {
         path: "node/assert.d.ts",
@@ -1853,6 +1941,188 @@ const UUID_V7_EXPORTS: ModuleExports = ModuleExports {
     has_default: true,
 };
 
+const WIN32_ACCOUNTS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:win32/accounts",
+    exports: &[
+        "isAvailable",
+        "listUsers",
+        "listUsersSync",
+        "getUser",
+        "getUserSync",
+        "createUser",
+        "createUserSync",
+        "updateUser",
+        "updateUserSync",
+        "deleteUser",
+        "deleteUserSync",
+        "listGroups",
+        "listGroupsSync",
+        "getGroup",
+        "getGroupSync",
+        "createGroup",
+        "createGroupSync",
+        "deleteGroup",
+        "deleteGroupSync",
+        "listGroupMembers",
+        "listGroupMembersSync",
+        "addGroupMember",
+        "addGroupMemberSync",
+        "removeGroupMember",
+        "removeGroupMemberSync",
+    ],
+    has_default: false,
+};
+
+const WIN32_CRED_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:win32/cred",
+    exports: &[
+        "isAvailable",
+        "getSecret",
+        "getSecretSync",
+        "getSecretString",
+        "getSecretStringSync",
+        "saveSecret",
+        "saveSecretSync",
+        "removeSecret",
+        "removeSecretSync",
+        "listSecrets",
+        "listSecretsSync",
+        "listAccounts",
+        "listAccountsSync",
+    ],
+    has_default: false,
+};
+
+const WIN32_ENV_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:win32/env",
+    exports: &[
+        "isAvailable",
+        "get",
+        "getSync",
+        "set",
+        "setSync",
+        "setExpand",
+        "setExpandSync",
+        "remove",
+        "removeSync",
+        "list",
+        "listSync",
+        "getPath",
+        "getPathSync",
+        "appendPath",
+        "appendPathSync",
+        "prependPath",
+        "prependPathSync",
+        "removePath",
+        "removePathSync",
+        "broadcastChange",
+        "broadcastChangeSync",
+    ],
+    has_default: false,
+};
+
+const WIN32_PE_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:win32/pe",
+    exports: &[
+        "isAvailable",
+        "parseVersionInfo",
+        "readVersionInfo",
+        "readVersionInfoSync",
+        "verifySignature",
+        "verifySignatureSync",
+    ],
+    has_default: false,
+};
+
+const WIN32_REGISTRY_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:win32/registry",
+    exports: &[
+        "isAvailable",
+        "parseRegistryPath",
+        "getValue",
+        "getValueSync",
+        "setValue",
+        "setValueSync",
+        "deleteValue",
+        "deleteValueSync",
+        "deleteKey",
+        "deleteKeySync",
+        "deleteTree",
+        "deleteTreeSync",
+        "listKeys",
+        "listKeysSync",
+        "listValues",
+        "listValuesSync",
+        "statKey",
+        "statKeySync",
+        "openKey",
+        "openKeySync",
+        "createKey",
+        "createKeySync",
+    ],
+    has_default: false,
+};
+
+const WIN32_SCHEDULER_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:win32/scheduler",
+    exports: &[
+        "isAvailable",
+        "buildTaskXml",
+        "parseTaskXml",
+        "list",
+        "listSync",
+        "get",
+        "getSync",
+        "register",
+        "registerSync",
+        "registerXml",
+        "registerXmlSync",
+        "deleteTask",
+        "deleteTaskSync",
+        "run",
+        "runSync",
+        "stop",
+        "stopSync",
+        "setEnabled",
+        "setEnabledSync",
+    ],
+    has_default: false,
+};
+
+const WIN32_SERVICE_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:win32/service",
+    exports: &[
+        "isAvailable",
+        "list",
+        "listSync",
+        "status",
+        "statusSync",
+        "config",
+        "configSync",
+        "start",
+        "startSync",
+        "stop",
+        "stopSync",
+        "restart",
+        "restartSync",
+        "create",
+        "createSync",
+        "deleteService",
+        "deleteServiceSync",
+        "setStartType",
+        "setStartTypeSync",
+        "waitForState",
+        "waitForStateSync",
+    ],
+    has_default: false,
+};
+
+const WIN32_SHORTCUT_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:win32/shortcut",
+    exports: &["isAvailable", "create", "createSync", "read", "readSync"],
+    has_default: false,
+};
+
 const NODE_ASSERT_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:assert",
     exports: &[
@@ -2714,6 +2984,14 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     UUID_EXPORTS,
     UUID_V4_EXPORTS,
     UUID_V7_EXPORTS,
+    WIN32_ACCOUNTS_EXPORTS,
+    WIN32_CRED_EXPORTS,
+    WIN32_ENV_EXPORTS,
+    WIN32_PE_EXPORTS,
+    WIN32_REGISTRY_EXPORTS,
+    WIN32_SCHEDULER_EXPORTS,
+    WIN32_SERVICE_EXPORTS,
+    WIN32_SHORTCUT_EXPORTS,
     NODE_ASSERT_EXPORTS,
     NODE_ASSERT_STRICT_EXPORTS,
     NODE_ASYNC_HOOKS_EXPORTS,
@@ -2795,6 +3073,14 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     UUID_EXPORTS,
     UUID_V4_EXPORTS,
     UUID_V7_EXPORTS,
+    WIN32_ACCOUNTS_EXPORTS,
+    WIN32_CRED_EXPORTS,
+    WIN32_ENV_EXPORTS,
+    WIN32_PE_EXPORTS,
+    WIN32_REGISTRY_EXPORTS,
+    WIN32_SCHEDULER_EXPORTS,
+    WIN32_SERVICE_EXPORTS,
+    WIN32_SHORTCUT_EXPORTS,
     NODE_ASSERT_EXPORTS,
     NODE_ASSERT_STRICT_EXPORTS,
     NODE_BUFFER_EXPORTS,

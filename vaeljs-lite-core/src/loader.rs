@@ -267,6 +267,38 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
     if name == crate::template::SPECIFIER {
         return Some(crate::template::SPECIFIER);
     }
+    #[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
+    if name == crate::win32::PE_SPECIFIER {
+        return Some(crate::win32::PE_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if name == crate::win32::ACCOUNTS_SPECIFIER {
+        return Some(crate::win32::ACCOUNTS_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if name == crate::win32::CRED_SPECIFIER {
+        return Some(crate::win32::CRED_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if name == crate::win32::ENV_SPECIFIER {
+        return Some(crate::win32::ENV_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if name == crate::win32::REGISTRY_SPECIFIER {
+        return Some(crate::win32::REGISTRY_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if name == crate::win32::SCHEDULER_SPECIFIER {
+        return Some(crate::win32::SCHEDULER_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if name == crate::win32::SERVICE_SPECIFIER {
+        return Some(crate::win32::SERVICE_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if name == crate::win32::SHORTCUT_SPECIFIER {
+        return Some(crate::win32::SHORTCUT_SPECIFIER);
+    }
     #[cfg(any(
         feature = "vael-ansi",
         feature = "vael-assert",
@@ -751,6 +783,13 @@ impl Resolver for FileResolver {
                     | "os/sysinfo"
                     | "os/user"
                     | "ssh"
+                    | "win32/accounts"
+                    | "win32/cred"
+                    | "win32/env"
+                    | "win32/registry"
+                    | "win32/scheduler"
+                    | "win32/service"
+                    | "win32/shortcut"
             ) {
                 return Err(Error::new_resolving_message(
                     display_referrer(base),
@@ -1292,6 +1331,13 @@ impl Loader for FileLoader {
                     | "os/sysinfo"
                     | "os/user"
                     | "ssh"
+                    | "win32/accounts"
+                    | "win32/cred"
+                    | "win32/env"
+                    | "win32/registry"
+                    | "win32/scheduler"
+                    | "win32/service"
+                    | "win32/shortcut"
             )
         {
             return Err(Error::new_loading_message(
@@ -1385,6 +1431,38 @@ impl Loader for FileLoader {
         #[cfg(feature = "vael-template")]
         if name == crate::template::SPECIFIER {
             return Module::declare_def::<crate::template::TemplateModule, _>(ctx.clone(), name);
+        }
+        #[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
+        if name == crate::win32::PE_SPECIFIER {
+            return Module::declare_def::<crate::win32::Win32PeModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+        if name == crate::win32::ACCOUNTS_SPECIFIER {
+            return Module::declare_def::<crate::win32::Win32AccountsModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+        if name == crate::win32::CRED_SPECIFIER {
+            return Module::declare_def::<crate::win32::Win32CredModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+        if name == crate::win32::ENV_SPECIFIER {
+            return Module::declare_def::<crate::win32::Win32EnvModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+        if name == crate::win32::REGISTRY_SPECIFIER {
+            return Module::declare_def::<crate::win32::Win32RegistryModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+        if name == crate::win32::SCHEDULER_SPECIFIER {
+            return Module::declare_def::<crate::win32::Win32SchedulerModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+        if name == crate::win32::SERVICE_SPECIFIER {
+            return Module::declare_def::<crate::win32::Win32ServiceModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+        if name == crate::win32::SHORTCUT_SPECIFIER {
+            return Module::declare_def::<crate::win32::Win32ShortcutModule, _>(ctx.clone(), name);
         }
         #[cfg(any(
             feature = "vael-ansi",
@@ -1788,6 +1866,20 @@ mod tests {
                 "VAEL:os/sysinfo",
                 "vael:os/user",
                 "VAEL:os/user",
+                "vael:win32/accounts",
+                "VAEL:win32/accounts",
+                "vael:win32/cred",
+                "VAEL:win32/cred",
+                "vael:win32/env",
+                "VAEL:win32/env",
+                "vael:win32/registry",
+                "VAEL:win32/registry",
+                "vael:win32/scheduler",
+                "VAEL:win32/scheduler",
+                "vael:win32/service",
+                "VAEL:win32/service",
+                "vael:win32/shortcut",
+                "VAEL:win32/shortcut",
             ] {
                 let res_err = resolver
                     .resolve(&ctx, "/main.js", spec, None)

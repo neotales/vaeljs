@@ -3049,6 +3049,10 @@ impl Drop for Runtime {
                 if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
                     state.db_state.borrow_mut().clear();
                 }
+                #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+                if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
+                    state.win32_reg_keys.borrow_mut().clear();
+                }
                 let _ = ctx.remove_userdata::<crate::host_bridge::HostBridgeUserdata>();
                 let _ = ctx.remove_userdata::<crate::vael::VaelState>();
             });

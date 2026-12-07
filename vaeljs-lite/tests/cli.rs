@@ -80,6 +80,14 @@ console.log(typeof Vael.getBuiltInModule("vael:ssh"));
 console.log(typeof Vael.getBuiltInModule("vael:strings"));
 console.log(typeof Vael.getBuiltInModule("vael:template"));
 console.log(typeof Vael.getBuiltInModule("vael:uuid"));
+console.log(typeof Vael.getBuiltInModule("vael:win32/accounts"));
+console.log(typeof Vael.getBuiltInModule("vael:win32/cred"));
+console.log(typeof Vael.getBuiltInModule("vael:win32/env"));
+console.log(typeof Vael.getBuiltInModule("vael:win32/pe"));
+console.log(typeof Vael.getBuiltInModule("vael:win32/registry"));
+console.log(typeof Vael.getBuiltInModule("vael:win32/scheduler"));
+console.log(typeof Vael.getBuiltInModule("vael:win32/service"));
+console.log(typeof Vael.getBuiltInModule("vael:win32/shortcut"));
 "#,
     );
     let file = dir.path().join("main.js");
@@ -94,7 +102,12 @@ console.log(typeof Vael.getBuiltInModule("vael:uuid"));
         + usize::from(cfg!(feature = "vael-exec"))
         + usize::from(cfg!(feature = "vael-fetch"))
         + 6 * usize::from(cfg!(feature = "vael-fmt"))
-        + usize::from(cfg!(feature = "vael-template"));
+        + usize::from(cfg!(feature = "vael-template"))
+        + if cfg!(feature = "vael-win32") {
+            8
+        } else {
+            usize::from(cfg!(feature = "vael-win32-pe"))
+        };
     let expected_ansi = if cfg!(feature = "vael-ansi") {
         "object"
     } else {
@@ -135,8 +148,18 @@ console.log(typeof Vael.getBuiltInModule("vael:uuid"));
     } else {
         "undefined"
     };
+    let expected_win32_host = if cfg!(feature = "vael-win32") {
+        "object"
+    } else {
+        "undefined"
+    };
+    let expected_win32_pe = if cfg!(any(feature = "vael-win32", feature = "vael-win32-pe")) {
+        "object"
+    } else {
+        "undefined"
+    };
     let expected = format!(
-        "vael-lite\n{expected_count}\ntrue\nundefined\nundefined\n{expected_ansi}\n{expected_archive}\nobject\nobject\nobject\n{expected_dotenv}\n{expected_env}\n{expected_exec}\n{expected_fetch}\n{expected_fmt}\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\n{expected_template}\nobject\n"
+        "vael-lite\n{expected_count}\ntrue\nundefined\nundefined\n{expected_ansi}\n{expected_archive}\nobject\nobject\nobject\n{expected_dotenv}\n{expected_env}\n{expected_exec}\n{expected_fetch}\n{expected_fmt}\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\n{expected_template}\nobject\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_pe}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n"
     );
     assert_eq!(stdout(&output), expected);
     assert_eq!(stderr(&output), "");

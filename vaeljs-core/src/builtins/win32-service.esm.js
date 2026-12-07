@@ -1,0 +1,23 @@
+const m = Vael.getBuiltInModule("vael:win32/service");
+
+export const isAvailable = m.isAvailable;
+export const list = m.list;
+export const listSync = m.listSync;
+export const status = m.status;
+export const statusSync = m.statusSync;
+export const config = m.config;
+export const configSync = m.configSync;
+export const start = m.start;
+export const startSync = m.startSync;
+export const stop = m.stop;
+export const stopSync = m.stopSync;
+export const restart = m.restart;
+export const restartSync = m.restartSync;
+export const create = m.create;
+export const createSync = m.createSync;
+export const deleteService = m.deleteService;
+export const deleteServiceSync = m.deleteServiceSync;
+export const setStartType = m.setStartType;
+export const setStartTypeSync = m.setStartTypeSync;
+export const waitForState = m.waitForState;
+export const waitForStateSync = m.waitForStateSync;

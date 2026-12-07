@@ -1142,6 +1142,20 @@ fn vael_modules_help() -> String {
         modules.push("vael:template");
     }
     modules.extend_from_slice(&["vael:test", "vael:uuid", "vael:uuid/v4", "vael:uuid/v7"]);
+    if cfg!(feature = "vael-win32") {
+        modules.extend_from_slice(&[
+            "vael:win32/accounts",
+            "vael:win32/cred",
+            "vael:win32/env",
+            "vael:win32/pe",
+            "vael:win32/registry",
+            "vael:win32/scheduler",
+            "vael:win32/service",
+            "vael:win32/shortcut",
+        ]);
+    } else if cfg!(feature = "vael-win32-pe") {
+        modules.push("vael:win32/pe");
+    }
     format!("  {}", modules.join(", "))
 }
 

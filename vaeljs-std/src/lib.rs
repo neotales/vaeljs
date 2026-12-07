@@ -71,8 +71,8 @@ pub mod ssh;
 #[forbid(unsafe_code)]
 pub mod template;
 
-#[cfg(feature = "win32-pe")]
-#[forbid(unsafe_code)]
+#[cfg(any(feature = "win32", feature = "win32-pe"))]
+#[cfg_attr(not(feature = "win32"), forbid(unsafe_code))]
 pub mod win32;
 
 #[cfg(all(

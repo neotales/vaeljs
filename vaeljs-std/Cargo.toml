@@ -57,6 +57,8 @@ http = ["dep:thiserror"]
 darwin-plist = []
 # Pure-Rust bounded PE `VS_VERSIONINFO` resource reader.
 win32-pe = []
+# Win32 host integration cores (Credential Manager, Registry, Env, PE Verify, Accounts, Shortcuts, SCM, Task Scheduler).
+win32 = ["win32-pe", "dep:thiserror", "dep:windows-sys", "dep:zeroize"]
 # OS release metadata, user/group identity, XDG Base Directory, and .NET SpecialFolder core.
 os = ["dep:libc", "dep:thiserror", "dep:windows-sys", "win32-pe", "darwin-plist"]
 # Synchronous SSH command execution and SFTP core for `vael:ssh`.
@@ -103,19 +105,25 @@ windows-sys = { version = "0.61.2", optional = true, features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_NetManagement",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
+    "Win32_Security_WinTrust",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Memory",
     "Win32_System_Registry",
+    "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]
@@ -210,3 +218,11 @@ required-features = ["template"]
 [[test]]
 name = "fuzz_templates"
 required-features = ["template"]
+
+[[test]]
+name = "win32_pe"
+required-features = ["win32"]
+
+[[test]]
+name = "win32_suite"
+required-features = ["win32"]

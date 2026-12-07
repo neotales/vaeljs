@@ -394,6 +394,7 @@ mod tests {
             "vael:template",
             "vael:test",
             "vael:uuid",
+            "vael:win32/pe",
         ] {
             assert!(
                 modules.iter().any(|m| m == expected),
@@ -406,6 +407,13 @@ mod tests {
             "vael:os/signals",
             "vael:os/sysinfo",
             "vael:os/user",
+            "vael:win32/accounts",
+            "vael:win32/cred",
+            "vael:win32/env",
+            "vael:win32/registry",
+            "vael:win32/scheduler",
+            "vael:win32/service",
+            "vael:win32/shortcut",
         ] {
             assert!(
                 !modules.iter().any(|m| m == absent),
@@ -840,5 +848,150 @@ await import("/gen.ts");
         }));
         assert_eq!(re_tpl_resp["ok"], true, "{re_tpl_resp}");
         assert_eq!(re_tpl_resp["stdout"], "true 3\n");
+    }
+
+    #[test]
+    fn win32_pe_parses_synthetic_pe_in_playground_while_host_win32_modules_stay_absent() {
+        let resp = run_req(serde_json::json!({
+            "entry": "/main.ts",
+            "files": {
+                "/main.ts": r#"
+import assert from "vael:assert";
+import * as pe from "vael:win32/pe";
+
+assert(pe.isAvailable() === false, "wasm playground must report pe.isAvailable() === false");
+
+function wU16(buf: Uint8Array, off: number, val: number) {
+    buf[off] = val & 0xff;
+    buf[off + 1] = (val >>> 8) & 0xff;
+}
+function wU32(buf: Uint8Array, off: number, val: number) {
+    buf[off] = val & 0xff;
+    buf[off + 1] = (val >>> 8) & 0xff;
+    buf[off + 2] = (val >>> 16) & 0xff;
+    buf[off + 3] = (val >>> 24) & 0xff;
+}
+function utf16(s: string): Uint8Array {
+    const out = new Uint8Array((s.length + 1) * 2);
+    for (let i = 0; i < s.length; i++) wU16(out, i * 2, s.charCodeAt(i));
+    return out;
+}
+function align4(n: number): number { return (n + 3) & ~3; }
+function verBlock(key: string, val: Uint8Array, isText: boolean, children: Uint8Array[]): Uint8Array {
+    const keyBytes = utf16(key);
+    const hdr = 6 + keyBytes.length;
+    const valOff = align4(hdr);
+    let len = valOff + val.length;
+    if (children.length > 0) len = align4(len);
+    const childOffs: number[] = [];
+    for (const c of children) {
+        len = align4(len);
+        childOffs.push(len);
+        len += c.length;
+    }
+    const out = new Uint8Array(len);
+    wU16(out, 0, len);
+    wU16(out, 2, isText ? Math.floor(val.length / 2) : val.length);
+    wU16(out, 4, isText ? 1 : 0);
+    out.set(keyBytes, 6);
+    out.set(val, valOff);
+    for (let i = 0; i < children.length; i++) out.set(children[i], childOffs[i]);
+    return out;
+}
+function strEntry(k: string, v: string): Uint8Array {
+    return verBlock(k, utf16(v), true, []);
+}
+
+const fixed = new Uint8Array(52);
+wU32(fixed, 0, 0xFEEF04BD);
+wU32(fixed, 8, (1 << 16) | 2);
+wU32(fixed, 12, (3 << 16) | 4);
+wU32(fixed, 16, (1 << 16) | 2);
+wU32(fixed, 20, (3 << 16) | 4);
+const st = verBlock("040904B0", new Uint8Array(0), true, [
+    strEntry("ProductVersion", "1.2.3.4"),
+    strEntry("CompanyName", "Vael Labs"),
+]);
+const sfi = verBlock("StringFileInfo", new Uint8Array(0), true, [st]);
+const vsVer = verBlock("VS_VERSION_INFO", fixed, false, [sfi]);
+
+const rsrcSize = 0x60 + vsVer.length;
+const image = new Uint8Array(0x400 + rsrcSize);
+image[0] = 0x4d; image[1] = 0x5a;
+wU32(image, 0x3c, 0x80);
+image[0x80] = 0x50; image[0x81] = 0x45;
+wU16(image, 0x84, 0x8664);
+wU16(image, 0x86, 1);
+wU16(image, 0x94, 240);
+const opt = 0x98;
+wU16(image, opt, 0x020b);
+wU16(image, opt + 68, 3);
+wU32(image, opt + 108, 16);
+const dirOff = opt + 112 + 16;
+wU32(image, dirOff, 0x2000);
+wU32(image, dirOff + 4, rsrcSize);
+const sec = opt + 240;
+image.set([0x2e, 0x72, 0x73, 0x72, 0x63], sec);
+wU32(image, sec + 8, rsrcSize);
+wU32(image, sec + 12, 0x2000);
+wU32(image, sec + 16, rsrcSize);
+wU32(image, sec + 20, 0x400);
+const rb = 0x400;
+wU16(image, rb + 14, 1);
+wU32(image, rb + 16, 16);
+wU32(image, rb + 20, 0x80000018);
+wU16(image, rb + 24 + 14, 1);
+wU32(image, rb + 40, 1);
+wU32(image, rb + 44, 0x80000030);
+wU16(image, rb + 48 + 14, 1);
+wU32(image, rb + 64, 0x0409);
+wU32(image, rb + 68, 0x48);
+wU32(image, rb + 72, 0x2000 + 0x60);
+wU32(image, rb + 76, vsVer.length);
+image.set(vsVer, rb + 0x60);
+
+const info = pe.parseVersionInfo(image);
+assert(info !== null && info.machineArch === "amd64", "machineArch mismatch");
+assert(info.fixed?.fileVersion === "1.2.3.4", "fileVersion mismatch");
+assert(info.fixed?.productVersion === "1.2.3.4", "productVersion mismatch");
+assert(info.strings.ProductVersion === "1.2.3.4", "strings.ProductVersion mismatch");
+assert(info.strings.CompanyName === "Vael Labs", "strings.CompanyName mismatch");
+
+for (const fn of [
+    () => pe.readVersionInfo("app.exe"),
+    () => pe.verifySignature("app.exe"),
+]) {
+    let code = "";
+    try {
+        await fn();
+    } catch (e) {
+        code = e?.code ?? "";
+    }
+    assert(code === "VAEL_UNSUPPORTED_PLATFORM", `expected VAEL_UNSUPPORTED_PLATFORM, got ${code}`);
+}
+
+for (const hostSpec of [
+    "vael:win32/accounts",
+    "vael:win32/cred",
+    "vael:win32/env",
+    "vael:win32/registry",
+    "vael:win32/scheduler",
+    "vael:win32/service",
+    "vael:win32/shortcut",
+]) {
+    let failed = false;
+    try {
+        await import(hostSpec);
+    } catch {
+        failed = true;
+    }
+    assert(failed, `${hostSpec} must fail to import in playground`);
+}
+console.log("wasm-win32-pe-ok");
+"#
+            }
+        }));
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["stdout"], "wasm-win32-pe-ok\n");
     }
 }

@@ -108,6 +108,20 @@ fn expected_list() -> String {
         entries.push(r#""vael:uuid/v4""#);
         entries.push(r#""vael:uuid/v7""#);
     }
+    if cfg!(all(feature = "vael-win32", not(target_arch = "wasm32"))) {
+        entries.push(r#""vael:win32/accounts""#);
+        entries.push(r#""vael:win32/cred""#);
+        entries.push(r#""vael:win32/env""#);
+    }
+    if cfg!(any(feature = "vael-win32", feature = "vael-win32-pe")) {
+        entries.push(r#""vael:win32/pe""#);
+    }
+    if cfg!(all(feature = "vael-win32", not(target_arch = "wasm32"))) {
+        entries.push(r#""vael:win32/registry""#);
+        entries.push(r#""vael:win32/scheduler""#);
+        entries.push(r#""vael:win32/service""#);
+        entries.push(r#""vael:win32/shortcut""#);
+    }
     format!("[{}]", entries.join(", "))
 }
 
@@ -1694,4 +1708,117 @@ for (const spec of ["vael:resilience", "vael:resilience/http"]) {
 }
 "#)
     .expect("resilience absent");
+}
+
+#[test]
+#[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+fn win32_is_present_when_its_feature_is_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+for (const spec of [
+    "vael:win32/accounts",
+    "vael:win32/cred",
+    "vael:win32/env",
+    "vael:win32/pe",
+    "vael:win32/registry",
+    "vael:win32/scheduler",
+    "vael:win32/service",
+    "vael:win32/shortcut",
+]) {
+    if (!list.includes(spec)) {
+        throw new Error(`${spec} is missing from module list: ${JSON.stringify(list)}`);
+    }
+    const modObj = Vael.getBuiltInModule(spec);
+    if (!modObj || typeof modObj !== "object" || !Object.isFrozen(modObj)) {
+        throw new Error(`${spec} registry object invalid`);
+    }
+    const ns = await import(spec);
+    if (typeof ns.isAvailable !== "function") {
+        throw new Error(`${spec} missing isAvailable()`);
+    }
+}
+const { parseRegistryPath } = await import("vael:win32/registry");
+const parsed = parseRegistryPath("HKCU\\Software\\VaelJS");
+if (parsed.root !== "HKCU" || parsed.subkey !== "Software\\VaelJS") {
+    throw new Error(`unexpected parseRegistryPath result: ${JSON.stringify(parsed)}`);
+}
+const { buildTaskXml, parseTaskXml } = await import("vael:win32/scheduler");
+const xml = buildTaskXml({
+    name: "\\Vael\\Test",
+    command: "C:\\Tools\\app.exe",
+    trigger: { kind: "at-startup" },
+});
+const parsedTask = parseTaskXml("\\Vael\\Test", xml);
+if (parsedTask.command !== "C:\\Tools\\app.exe" || parsedTask.name !== "\\Vael\\Test") {
+    throw new Error(`unexpected parseTaskXml result: ${JSON.stringify(parsedTask)}`);
+}
+"#)
+    .expect("win32 feature");
+}
+
+#[test]
+#[cfg(all(feature = "vael-win32-pe", not(feature = "vael-win32")))]
+fn win32_pe_only_exposes_pe_without_host_win32_modules() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (!list.includes("vael:win32/pe")) {
+    throw new Error(`vael:win32/pe missing in vael-win32-pe build: ${JSON.stringify(list)}`);
+}
+for (const hostSpec of [
+    "vael:win32/accounts",
+    "vael:win32/cred",
+    "vael:win32/env",
+    "vael:win32/registry",
+    "vael:win32/scheduler",
+    "vael:win32/service",
+    "vael:win32/shortcut",
+]) {
+    if (list.includes(hostSpec) || Vael.getBuiltInModule(hostSpec) !== undefined) {
+        throw new Error(`${hostSpec} must be absent in vael-win32-pe-only build`);
+    }
+    let imported = false;
+    try {
+        await import(hostSpec);
+        imported = true;
+    } catch {}
+    if (imported) throw new Error(`${hostSpec} was importable in vael-win32-pe-only build`);
+}
+const pe = await import("vael:win32/pe");
+if (typeof pe.parseVersionInfo !== "function" || pe.isAvailable() !== false) {
+    throw new Error("vael:win32/pe contract mismatch in vael-win32-pe build");
+}
+"#)
+    .expect("win32-pe-only feature");
+}
+
+#[test]
+#[cfg(not(any(feature = "vael-win32", feature = "vael-win32-pe")))]
+fn win32_is_absent_when_its_feature_is_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+for (const spec of [
+    "vael:win32/accounts",
+    "vael:win32/cred",
+    "vael:win32/env",
+    "vael:win32/pe",
+    "vael:win32/registry",
+    "vael:win32/scheduler",
+    "vael:win32/service",
+    "vael:win32/shortcut",
+]) {
+    if (list.includes(spec)) {
+        throw new Error(`${spec} is still listed: ${JSON.stringify(list)}`);
+    }
+    if (Vael.getBuiltInModule(spec) !== undefined) {
+        throw new Error(`${spec} registry object is still present`);
+    }
+    let imported = false;
+    try {
+        await import(spec);
+        imported = true;
+    } catch {}
+    if (imported) throw new Error(`${spec} was importable while disabled`);
+}
+"#)
+    .expect("win32 absent");
 }

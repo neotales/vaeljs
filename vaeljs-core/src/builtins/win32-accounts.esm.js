@@ -1,0 +1,27 @@
+const m = Vael.getBuiltInModule("vael:win32/accounts");
+
+export const isAvailable = m.isAvailable;
+export const listUsers = m.listUsers;
+export const listUsersSync = m.listUsersSync;
+export const getUser = m.getUser;
+export const getUserSync = m.getUserSync;
+export const createUser = m.createUser;
+export const createUserSync = m.createUserSync;
+export const updateUser = m.updateUser;
+export const updateUserSync = m.updateUserSync;
+export const deleteUser = m.deleteUser;
+export const deleteUserSync = m.deleteUserSync;
+export const listGroups = m.listGroups;
+export const listGroupsSync = m.listGroupsSync;
+export const getGroup = m.getGroup;
+export const getGroupSync = m.getGroupSync;
+export const createGroup = m.createGroup;
+export const createGroupSync = m.createGroupSync;
+export const deleteGroup = m.deleteGroup;
+export const deleteGroupSync = m.deleteGroupSync;
+export const listGroupMembers = m.listGroupMembers;
+export const listGroupMembersSync = m.listGroupMembersSync;
+export const addGroupMember = m.addGroupMember;
+export const addGroupMemberSync = m.addGroupMemberSync;
+export const removeGroupMember = m.removeGroupMember;
+export const removeGroupMemberSync = m.removeGroupMemberSync;

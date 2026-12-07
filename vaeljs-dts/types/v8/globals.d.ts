@@ -190,6 +190,22 @@ interface VaelBuiltInModuleMap {
   "vael:uuid/v4": typeof import("vael:uuid/v4");
   /** Built-in `vael:uuid/v7` module object. @since 0.0.0-alpha.0 */
   "vael:uuid/v7": typeof import("vael:uuid/v7");
+  /** Built-in `vael:win32/accounts` module object. @since 0.0.0-alpha.8 */
+  "vael:win32/accounts": typeof import("vael:win32/accounts");
+  /** Built-in `vael:win32/cred` module object. @since 0.0.0-alpha.8 */
+  "vael:win32/cred": typeof import("vael:win32/cred");
+  /** Built-in `vael:win32/env` module object. @since 0.0.0-alpha.8 */
+  "vael:win32/env": typeof import("vael:win32/env");
+  /** Built-in `vael:win32/pe` module object. @since 0.0.0-alpha.8 */
+  "vael:win32/pe": typeof import("vael:win32/pe");
+  /** Built-in `vael:win32/registry` module object. @since 0.0.0-alpha.8 */
+  "vael:win32/registry": typeof import("vael:win32/registry");
+  /** Built-in `vael:win32/scheduler` module object. @since 0.0.0-alpha.8 */
+  "vael:win32/scheduler": typeof import("vael:win32/scheduler");
+  /** Built-in `vael:win32/service` module object. @since 0.0.0-alpha.8 */
+  "vael:win32/service": typeof import("vael:win32/service");
+  /** Built-in `vael:win32/shortcut` module object. @since 0.0.0-alpha.8 */
+  "vael:win32/shortcut": typeof import("vael:win32/shortcut");
 }
 
 /**

@@ -98,6 +98,18 @@ fn expected_specifiers() -> String {
         entries.push("vael:template");
     }
     entries.extend(["vael:test", "vael:uuid", "vael:uuid/v4", "vael:uuid/v7"]);
+    if cfg!(feature = "vael-win32") {
+        entries.extend([
+            "vael:win32/accounts",
+            "vael:win32/cred",
+            "vael:win32/env",
+            "vael:win32/pe",
+            "vael:win32/registry",
+            "vael:win32/scheduler",
+            "vael:win32/service",
+            "vael:win32/shortcut",
+        ]);
+    }
     format!(
         "[{}]",
         entries

@@ -1312,6 +1312,18 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
         expected_specifiers.push("vael:template");
     }
     expected_specifiers.extend(["vael:test", "vael:uuid", "vael:uuid/v4", "vael:uuid/v7"]);
+    if cfg!(feature = "vael-win32") {
+        expected_specifiers.extend([
+            "vael:win32/accounts",
+            "vael:win32/cred",
+            "vael:win32/env",
+            "vael:win32/pe",
+            "vael:win32/registry",
+            "vael:win32/scheduler",
+            "vael:win32/service",
+            "vael:win32/shortcut",
+        ]);
+    }
     let expected_list = format!("vaeljs implements {}", expected_specifiers.join(", "));
     assert!(message.contains(&expected_list), "{message}");
 }

@@ -676,6 +676,441 @@ fn parse_var_file_info(
     Ok(())
 }
 
+#[cfg(feature = "win32")]
+mod win32_extras {
+    use std::fs::File;
+    use std::io::Read;
+    use std::path::Path;
+
+    use super::{MAX_PE_BYTES, PeError, PeVersionInfo, parse_pe_version};
+    use crate::win32::Win32Error;
+
+    /// Options controlling Windows Authenticode signature verification via
+    /// [`verify_signature`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct VerifySignatureOptions {
+        /// Whether to perform certificate revocation checks (`true` by default).
+        pub revocation_check: bool,
+        /// Whether to disable MD2/MD4 weak signature algorithms (`true` by default).
+        pub disable_weak_hashes: bool,
+    }
+
+    impl Default for VerifySignatureOptions {
+        fn default() -> Self {
+            Self {
+                revocation_check: true,
+                disable_weak_hashes: true,
+            }
+        }
+    }
+
+    /// Result of Windows Authenticode signature verification.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SignatureInfo {
+        /// `true` when `WinVerifyTrust` returned `ERROR_SUCCESS` (`0`).
+        pub valid: bool,
+        /// Raw `LONG` status returned by `WinVerifyTrust` (`0` = trusted).
+        pub status_code: i32,
+        /// Signer certificate subject common/display name, when embedded.
+        pub subject: Option<String>,
+        /// Signer certificate issuer display name, when embedded.
+        pub issuer: Option<String>,
+        /// Lowercase SHA-1 certificate thumbprint hex string, when embedded.
+        pub thumbprint_sha1: Option<String>,
+    }
+
+    /// Returns `true` when running on Windows where `WinVerifyTrust` is available.
+    #[must_use]
+    pub const fn is_available() -> bool {
+        cfg!(target_os = "windows")
+    }
+
+    fn map_io_error(err: &std::io::Error) -> Win32Error {
+        match err.kind() {
+            std::io::ErrorKind::NotFound => Win32Error::NotFound,
+            std::io::ErrorKind::PermissionDenied => Win32Error::AccessDenied,
+            _ => Win32Error::System {
+                code: err.raw_os_error().map_or(0, |c| c as u32),
+                message: err.to_string(),
+            },
+        }
+    }
+
+    fn map_pe_error(err: PeError) -> Win32Error {
+        match err {
+            PeError::TooLarge(msg) => Win32Error::LimitExceeded(msg.to_owned()),
+            PeError::MissingVersionResource => Win32Error::NotFound,
+            PeError::InvalidHeader(msg) | PeError::InvalidVersionResource(msg) => {
+                Win32Error::InvalidArgument(msg.to_owned())
+            }
+        }
+    }
+
+    /// Reads up to [`MAX_PE_BYTES`] from `path` and parses PE `VS_VERSIONINFO`
+    /// metadata. Works on all operating systems.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Win32Error`] if `path` is invalid, unreadable, exceeds
+    /// [`MAX_PE_BYTES`], or lacks valid PE version metadata.
+    pub fn read_version_info(path: &Path) -> Result<PeVersionInfo, Win32Error> {
+        let raw_str = path
+            .to_str()
+            .ok_or_else(|| Win32Error::InvalidArgument("PE path must be valid UTF-8".to_owned()))?;
+        if raw_str.is_empty() || raw_str.contains('\0') {
+            return Err(Win32Error::InvalidArgument(
+                "PE path must be non-empty without NUL bytes".to_owned(),
+            ));
+        }
+
+        let file = File::open(path).map_err(|e| map_io_error(&e))?;
+        let meta_len = file.metadata().map_err(|e| map_io_error(&e))?.len();
+        if meta_len > MAX_PE_BYTES as u64 {
+            return Err(Win32Error::LimitExceeded(
+                "PE file exceeds 64 MiB limit".to_owned(),
+            ));
+        }
+
+        let mut buf = Vec::with_capacity(usize::try_from(meta_len).unwrap_or(0));
+        let mut limited = file.take((MAX_PE_BYTES as u64) + 1);
+        limited
+            .read_to_end(&mut buf)
+            .map_err(|e| map_io_error(&e))?;
+        if buf.len() > MAX_PE_BYTES {
+            return Err(Win32Error::LimitExceeded(
+                "PE file exceeds 64 MiB limit".to_owned(),
+            ));
+        }
+        parse_pe_version(&buf).map_err(map_pe_error)
+    }
+
+    /// Verifies the Windows Authenticode signature of `path` using
+    /// `WinVerifyTrust` and inspects the embedded signer certificate via
+    /// `CryptQueryObject`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Win32Error::UnsupportedPlatform`] on non-Windows hosts or
+    /// [`Win32Error::InvalidArgument`] if `path` is empty or contains NUL bytes.
+    pub fn verify_signature(
+        path: &Path,
+        options: VerifySignatureOptions,
+    ) -> Result<SignatureInfo, Win32Error> {
+        let raw_str = path
+            .to_str()
+            .ok_or_else(|| Win32Error::InvalidArgument("PE path must be valid UTF-8".to_owned()))?;
+        if raw_str.is_empty() || raw_str.contains('\0') {
+            return Err(Win32Error::InvalidArgument(
+                "PE path must be non-empty without NUL bytes".to_owned(),
+            ));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            win_impl::verify_signature(raw_str, options)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = options;
+            Err(Win32Error::UnsupportedPlatform)
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[allow(unsafe_code)]
+    mod win_impl {
+        use core::ffi::c_void;
+        use std::ptr;
+
+        use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND};
+        use windows_sys::Win32::Security::Cryptography::{
+            CERT_CONTEXT, CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_NAME_ISSUER_FLAG,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CERT_SHA1_HASH_PROP_ID,
+            CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM, CertCloseStore, CertFindCertificateInStore,
+            CertFreeCertificateContext, CertGetCertificateContextProperty, CertGetNameStringW,
+            CryptMsgClose, CryptMsgGetParam, CryptQueryObject, HCERTSTORE, PKCS_7_ASN_ENCODING,
+            X509_ASN_ENCODING,
+        };
+        use windows_sys::Win32::Security::WinTrust::{
+            WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
+            WTD_CHOICE_FILE, WTD_DISABLE_MD2_MD4, WTD_REVOCATION_CHECK_CHAIN,
+            WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE, WTD_REVOKE_WHOLECHAIN,
+            WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTD_UICONTEXT_EXECUTE,
+            WinVerifyTrust,
+        };
+
+        use super::{SignatureInfo, VerifySignatureOptions, map_io_error};
+        use crate::win32::{Win32Error, to_wide_nul};
+
+        struct WvtStateGuard {
+            action: windows_sys::core::GUID,
+            data: WINTRUST_DATA,
+            active: bool,
+        }
+
+        impl Drop for WvtStateGuard {
+            fn drop(&mut self) {
+                if self.active {
+                    self.data.dwStateAction = WTD_STATEACTION_CLOSE;
+                    // SAFETY: `action` and `data` were initialized for `WTD_STATEACTION_VERIFY`.
+                    unsafe {
+                        WinVerifyTrust(
+                            ptr::null_mut(),
+                            &raw mut self.action,
+                            (&raw mut self.data).cast(),
+                        );
+                    }
+                }
+            }
+        }
+
+        struct CertStoreGuard(HCERTSTORE);
+        impl Drop for CertStoreGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: Store handle obtained from `CryptQueryObject`.
+                    unsafe { CertCloseStore(self.0, 0) };
+                }
+            }
+        }
+
+        struct CryptMsgGuard(*mut c_void);
+        impl Drop for CryptMsgGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: Message handle obtained from `CryptQueryObject`.
+                    unsafe { CryptMsgClose(self.0) };
+                }
+            }
+        }
+
+        struct CertContextGuard(*const CERT_CONTEXT);
+        impl Drop for CertContextGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: Context obtained from `CertFindCertificateInStore`.
+                    unsafe { CertFreeCertificateContext(self.0) };
+                }
+            }
+        }
+
+        fn cert_display_name(ctx: *const CERT_CONTEXT, flags: u32) -> Option<String> {
+            // SAFETY: `ctx` is a valid `CERT_CONTEXT` pointer.
+            let len = unsafe {
+                CertGetNameStringW(
+                    ctx,
+                    CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                    flags,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    0,
+                )
+            };
+            if len <= 1 {
+                return None;
+            }
+            let cap = usize::try_from(len).ok()?.min(4096);
+            let mut buf = vec![0u16; cap];
+            // SAFETY: `buf` holds `cap` `u16` elements.
+            let written = unsafe {
+                CertGetNameStringW(
+                    ctx,
+                    CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                    flags,
+                    ptr::null(),
+                    buf.as_mut_ptr(),
+                    u32::try_from(buf.len()).unwrap_or(0),
+                )
+            };
+            if written <= 1 {
+                return None;
+            }
+            let n = usize::try_from(written - 1).unwrap_or(0).min(buf.len());
+            Some(String::from_utf16_lossy(&buf[..n]))
+        }
+
+        fn cert_sha1_thumbprint(ctx: *const CERT_CONTEXT) -> Option<String> {
+            let mut hash = [0u8; 20];
+            let mut cb = u32::try_from(hash.len()).unwrap_or(20);
+            // SAFETY: `hash` has 20 writable bytes.
+            let ok = unsafe {
+                CertGetCertificateContextProperty(
+                    ctx,
+                    CERT_SHA1_HASH_PROP_ID,
+                    hash.as_mut_ptr().cast(),
+                    &raw mut cb,
+                )
+            };
+            if ok == 0 || cb != 20 {
+                return None;
+            }
+            let mut hex = String::with_capacity(40);
+            for b in hash {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            Some(hex)
+        }
+
+        fn extract_signer_details(
+            wide_path: &[u16],
+        ) -> (Option<String>, Option<String>, Option<String>) {
+            let mut encoding: u32 = 0;
+            let mut content_type: u32 = 0;
+            let mut format_type: u32 = 0;
+            let mut store: HCERTSTORE = ptr::null_mut();
+            let mut msg: *mut c_void = ptr::null_mut();
+            // SAFETY: `wide_path` is NUL-terminated UTF-16.
+            let ok = unsafe {
+                CryptQueryObject(
+                    CERT_QUERY_OBJECT_FILE,
+                    wide_path.as_ptr().cast(),
+                    CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+                    CERT_QUERY_FORMAT_FLAG_BINARY,
+                    0,
+                    &raw mut encoding,
+                    &raw mut content_type,
+                    &raw mut format_type,
+                    &raw mut store,
+                    &raw mut msg,
+                    ptr::null_mut(),
+                )
+            };
+            let _store_guard = CertStoreGuard(store);
+            let _msg_guard = CryptMsgGuard(msg);
+            if ok == 0 || store.is_null() || msg.is_null() {
+                return (None, None, None);
+            }
+
+            let mut signer_len: u32 = 0;
+            // SAFETY: `msg` is a valid HCRYPTMSG.
+            let ok_len = unsafe {
+                CryptMsgGetParam(
+                    msg,
+                    CMSG_SIGNER_INFO_PARAM,
+                    0,
+                    ptr::null_mut(),
+                    &raw mut signer_len,
+                )
+            };
+            if ok_len == 0
+                || (signer_len as usize) < std::mem::size_of::<CMSG_SIGNER_INFO>()
+                || signer_len > 1024 * 1024
+            {
+                return (None, None, None);
+            }
+            let mut buf = vec![0u8; signer_len as usize];
+            // SAFETY: `buf` has `signer_len` writable bytes.
+            let ok_data = unsafe {
+                CryptMsgGetParam(
+                    msg,
+                    CMSG_SIGNER_INFO_PARAM,
+                    0,
+                    buf.as_mut_ptr().cast(),
+                    &raw mut signer_len,
+                )
+            };
+            if ok_data == 0 || (signer_len as usize) < std::mem::size_of::<CMSG_SIGNER_INFO>() {
+                return (None, None, None);
+            }
+
+            // SAFETY: `buf` is at least `size_of::<CMSG_SIGNER_INFO>()` bytes; read unaligned to avoid alignment UB.
+            let signer_info =
+                unsafe { ptr::read_unaligned(buf.as_ptr().cast::<CMSG_SIGNER_INFO>()) };
+            let mut cert_id = CERT_INFO {
+                Issuer: signer_info.Issuer,
+                SerialNumber: signer_info.SerialNumber,
+                ..Default::default()
+            };
+            // SAFETY: `store` and `cert_id` are valid; `buf` remains live during the lookup.
+            let cert_ctx = unsafe {
+                CertFindCertificateInStore(
+                    store,
+                    X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                    0,
+                    CERT_FIND_SUBJECT_CERT,
+                    (&raw mut cert_id).cast(),
+                    ptr::null(),
+                )
+            };
+            let _ctx_guard = CertContextGuard(cert_ctx);
+            if cert_ctx.is_null() {
+                return (None, None, None);
+            }
+            let subject = cert_display_name(cert_ctx, 0);
+            let issuer = cert_display_name(cert_ctx, CERT_NAME_ISSUER_FLAG);
+            let thumbprint_sha1 = cert_sha1_thumbprint(cert_ctx);
+            (subject, issuer, thumbprint_sha1)
+        }
+
+        pub(super) fn verify_signature(
+            path: &str,
+            options: VerifySignatureOptions,
+        ) -> Result<SignatureInfo, Win32Error> {
+            std::fs::metadata(path).map_err(|e| map_io_error(&e))?;
+            let wide_path = to_wide_nul(path)?;
+            let mut file_info = WINTRUST_FILE_INFO {
+                cbStruct: u32::try_from(std::mem::size_of::<WINTRUST_FILE_INFO>()).unwrap_or(0),
+                pcwszFilePath: wide_path.as_ptr(),
+                hFile: ptr::null_mut(),
+                pgKnownSubject: ptr::null_mut(),
+            };
+            let mut prov_flags = if options.revocation_check {
+                WTD_REVOCATION_CHECK_CHAIN
+            } else {
+                WTD_REVOCATION_CHECK_NONE
+            };
+            if options.disable_weak_hashes {
+                prov_flags |= WTD_DISABLE_MD2_MD4;
+            }
+            let data = WINTRUST_DATA {
+                cbStruct: u32::try_from(std::mem::size_of::<WINTRUST_DATA>()).unwrap_or(0),
+                pPolicyCallbackData: ptr::null_mut(),
+                pSIPClientData: ptr::null_mut(),
+                dwUIChoice: WTD_UI_NONE,
+                fdwRevocationChecks: if options.revocation_check {
+                    WTD_REVOKE_WHOLECHAIN
+                } else {
+                    WTD_REVOKE_NONE
+                },
+                dwUnionChoice: WTD_CHOICE_FILE,
+                Anonymous: WINTRUST_DATA_0 {
+                    pFile: &raw mut file_info,
+                },
+                dwStateAction: WTD_STATEACTION_VERIFY,
+                hWVTStateData: ptr::null_mut(),
+                pwszURLReference: ptr::null_mut(),
+                dwProvFlags: prov_flags,
+                dwUIContext: WTD_UICONTEXT_EXECUTE,
+                pSignatureSettings: ptr::null_mut(),
+            };
+            let mut guard = WvtStateGuard {
+                action: WINTRUST_ACTION_GENERIC_VERIFY_V2,
+                data,
+                active: true,
+            };
+            let hwnd: HWND = ptr::null_mut();
+            // SAFETY: `guard.action`, `guard.data`, `file_info`, and `wide_path` all remain pinned on stack for the call and `Drop` closes `hWVTStateData`.
+            let status_code = unsafe {
+                WinVerifyTrust(hwnd, &raw mut guard.action, (&raw mut guard.data).cast())
+            };
+            let (subject, issuer, thumbprint_sha1) = extract_signer_details(&wide_path);
+            Ok(SignatureInfo {
+                valid: status_code == ERROR_SUCCESS as i32,
+                status_code,
+                subject,
+                issuer,
+                thumbprint_sha1,
+            })
+        }
+    }
+}
+
+#[cfg(feature = "win32")]
+pub use win32_extras::{
+    SignatureInfo, VerifySignatureOptions, is_available, read_version_info, verify_signature,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

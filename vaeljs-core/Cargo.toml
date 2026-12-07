@@ -23,7 +23,7 @@ categories = ["compilers", "web-programming", "asynchronous"]
 # under `vael-slices`, so it is not embedded in a disabled binary. Features are
 # additive and unify across the dependency graph; this is surface selection,
 # not a sandbox.
-default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-http", "vael-resilience", "vael-results", "vael-slices", "vael-strings", "vael-template", "node-compat", "npm"]
+default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-http", "vael-resilience", "vael-results", "vael-slices", "vael-strings", "vael-template", "vael-win32", "node-compat", "npm"]
 # The shared `vael:ansi` module backed by `vaeljs-builtins/ansi`.
 vael-ansi = ["vaeljs-builtins/ansi"]
 # The `vael:archive` hardened archive module (`tar`, `tar.gz`, `tar.zst`, `zip`)
@@ -82,6 +82,9 @@ vael-strings = ["vaeljs-builtins/strings"]
 # The `vael:template` Go text/template + Sprig module backed by
 # `vaeljs-std/template`. Opt-outable with `--no-default-features`.
 vael-template = ["vaeljs-std/template", "dep:serde_json"]
+# The 8 `vael:win32/*` host integration and PE metadata modules backed by
+# `vaeljs-std/win32`. Opt-outable with `--no-default-features`.
+vael-win32 = ["vaeljs-std/win32"]
 # Node.js compatibility modules (39 `node:*` specifiers). Enabled by default;
 # opt-outable at compile time via `--no-default-features` and at runtime via
 # `RuntimeOptions::with_node_compat(false)`.

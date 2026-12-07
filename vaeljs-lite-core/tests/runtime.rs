@@ -141,6 +141,20 @@ fn expected_list() -> (String, usize) {
         entries.push(r#""vael:uuid/v4""#);
         entries.push(r#""vael:uuid/v7""#);
     }
+    if cfg!(all(feature = "vael-win32", not(target_arch = "wasm32"))) {
+        entries.push(r#""vael:win32/accounts""#);
+        entries.push(r#""vael:win32/cred""#);
+        entries.push(r#""vael:win32/env""#);
+    }
+    if cfg!(any(feature = "vael-win32", feature = "vael-win32-pe")) {
+        entries.push(r#""vael:win32/pe""#);
+    }
+    if cfg!(all(feature = "vael-win32", not(target_arch = "wasm32"))) {
+        entries.push(r#""vael:win32/registry""#);
+        entries.push(r#""vael:win32/scheduler""#);
+        entries.push(r#""vael:win32/service""#);
+        entries.push(r#""vael:win32/shortcut""#);
+    }
     (format!("[{}]", entries.join(", ")), entries.len())
 }
 
@@ -1710,4 +1724,77 @@ send(current().pid, "SIGUSR1");
         "{message}"
     );
     assert!(message.contains("listener boom"), "{message}");
+}
+
+#[cfg(feature = "vael-win32")]
+#[test]
+fn win32_modules_and_host_reactor_async_behavior_work() {
+    let mut runtime = Runtime::new().expect("runtime");
+    runtime
+        .run_source(
+            "win32-check.js",
+            r#"
+import * as accounts from "vael:win32/accounts";
+import * as cred from "vael:win32/cred";
+import * as env from "vael:win32/env";
+import * as pe from "vael:win32/pe";
+import * as registry from "vael:win32/registry";
+import * as scheduler from "vael:win32/scheduler";
+import * as service from "vael:win32/service";
+import * as shortcut from "vael:win32/shortcut";
+
+for (const [spec, mod] of [
+    ["vael:win32/accounts", accounts],
+    ["vael:win32/cred", cred],
+    ["vael:win32/env", env],
+    ["vael:win32/pe", pe],
+    ["vael:win32/registry", registry],
+    ["vael:win32/scheduler", scheduler],
+    ["vael:win32/service", service],
+    ["vael:win32/shortcut", shortcut],
+]) {
+    if (Object.isExtensible(mod) || !Object.isFrozen(Vael.getBuiltInModule(spec))) {
+        throw new Error(`${spec} module surface must be non-extensible and frozen in registry`);
+    }
+}
+
+const parsed = registry.parseRegistryPath("HKLM\\SOFTWARE\\Microsoft\\Windows NT");
+if (parsed.root !== "HKLM" || parsed.subkey !== "SOFTWARE\\Microsoft\\Windows NT") {
+    throw new Error("parseRegistryPath failed");
+}
+
+const xml = scheduler.buildTaskXml({
+    name: "\\Vael\\Test",
+    command: "C:\\App\\bin.exe",
+    trigger: { kind: "at-startup" },
+});
+const task = scheduler.parseTaskXml("\\Vael\\Test", xml);
+if (task.command !== "C:\\App\\bin.exe" || task.name !== "\\Vael\\Test") {
+    throw new Error("scheduler XML roundtrip failed");
+}
+
+let proxyErr = false;
+try {
+    await pe.verifySignature("dummy.exe", new Proxy({}, {}));
+} catch (err) {
+    proxyErr = err instanceof TypeError;
+}
+if (!proxyErr) {
+    throw new Error("Proxy options must throw TypeError");
+}
+
+if (!pe.isAvailable()) {
+    let code = null;
+    try {
+        await pe.verifySignature("dummy.exe");
+    } catch (err) {
+        code = err?.code;
+    }
+    if (code !== "VAEL_UNSUPPORTED_PLATFORM") {
+        throw new Error(`expected VAEL_UNSUPPORTED_PLATFORM from HostReactor async op, got ${code}`);
+    }
+}
+"#,
+        )
+        .expect("win32 runtime checks");
 }

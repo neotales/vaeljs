@@ -42,6 +42,7 @@ mod crypto_shamir;
     feature = "vael-slices",
     feature = "vael-strings",
     feature = "vael-template",
+    feature = "vael-win32",
     feature = "node-compat"
 ))]
 #[path = "core_suite/dts_drift.rs"]
@@ -90,3 +91,6 @@ mod strings_streaming;
 mod uuid;
 #[path = "core_suite/vael.rs"]
 mod vael;
+#[cfg(feature = "vael-win32")]
+#[path = "core_suite/win32.rs"]
+mod win32;

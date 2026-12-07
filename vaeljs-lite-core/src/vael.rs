@@ -93,6 +93,8 @@ pub(super) struct VaelState {
         feature = "vael-fetch",
         feature = "vael-fs",
         feature = "vael-ssh",
+        feature = "vael-win32",
+        feature = "vael-win32-pe",
         feature = "node-compat",
         feature = "virtual-fs",
         all(feature = "vael-os", not(target_arch = "wasm32"))
@@ -153,7 +155,8 @@ pub(super) struct VaelState {
             feature = "vael-fmt",
             feature = "vael-os",
             feature = "vael-path",
-            feature = "vael-template"
+            feature = "vael-template",
+            all(feature = "vael-win32", not(target_arch = "wasm32"))
         )),
         allow(dead_code)
     )]
@@ -171,6 +174,8 @@ pub(super) struct VaelState {
         feature = "vael-fetch",
         feature = "vael-fs",
         feature = "vael-ssh",
+        feature = "vael-win32",
+        feature = "vael-win32-pe",
         feature = "node-compat",
         feature = "virtual-fs",
         all(feature = "vael-os", not(target_arch = "wasm32"))
@@ -276,6 +281,33 @@ pub(super) struct VaelState {
     /// The frozen public `vael:uuid/v7` object, when the feature is selected.
     #[cfg(feature = "vael-uuid")]
     pub(super) uuid_v7: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:win32/pe` object, when `vael-win32-pe` or `vael-win32` is selected.
+    #[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
+    pub(super) win32_pe: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:win32/cred` object, when native `vael-win32` is active.
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    pub(super) win32_cred: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:win32/registry` object, when native `vael-win32` is active.
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    pub(super) win32_registry: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:win32/env` object, when native `vael-win32` is active.
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    pub(super) win32_env: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:win32/accounts` object, when native `vael-win32` is active.
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    pub(super) win32_accounts: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:win32/shortcut` object, when native `vael-win32` is active.
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    pub(super) win32_shortcut: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:win32/service` object, when native `vael-win32` is active.
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    pub(super) win32_service: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:win32/scheduler` object, when native `vael-win32` is active.
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    pub(super) win32_scheduler: Option<Persistent<Object<'static>>>,
+    /// Open `RegistryKey` handle table cleaned up on `close()` or `Runtime::drop`.
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    pub(super) win32_reg_keys: RefCell<crate::win32::RegKeyTable>,
     /// Shared host event-loop reactor (timers, completions, worker pool).
     #[allow(dead_code)]
     pub(super) reactor: Rc<RefCell<crate::reactor::HostReactor>>,
@@ -390,6 +422,8 @@ pub(super) fn install<'js>(
         feature = "vael-fetch",
         feature = "vael-fs",
         feature = "vael-ssh",
+        feature = "vael-win32",
+        feature = "vael-win32-pe",
         feature = "node-compat",
         feature = "virtual-fs",
         all(feature = "vael-os", not(target_arch = "wasm32"))
@@ -447,6 +481,8 @@ pub(super) fn install<'js>(
         feature = "vael-fetch",
         feature = "vael-fs",
         feature = "vael-ssh",
+        feature = "vael-win32",
+        feature = "vael-win32-pe",
         feature = "node-compat",
         feature = "virtual-fs",
         all(feature = "vael-os", not(target_arch = "wasm32"))
@@ -559,6 +595,50 @@ pub(super) fn install<'js>(
     )?;
     #[cfg(feature = "vael-uuid")]
     let uuid_objects = super::uuid::objects(ctx)?;
+    #[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
+    let win32_pe: Option<Object<'js>> = Some(super::win32::pe_object(ctx)?);
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    let win32_cred: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::win32::cred_object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    let win32_registry: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::win32::registry_object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    let win32_env: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::win32::env_object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    let win32_accounts: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::win32::accounts_object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    let win32_shortcut: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::win32::shortcut_object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    let win32_service: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::win32::service_object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    let win32_scheduler: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::win32::scheduler_object(ctx)?)
+    } else {
+        None
+    };
 
     let list = Array::new(ctx.clone())?;
     #[cfg_attr(
@@ -585,6 +665,8 @@ pub(super) fn install<'js>(
             feature = "vael-template",
             feature = "vael-test",
             feature = "vael-uuid",
+            feature = "vael-win32",
+            feature = "vael-win32-pe",
             feature = "virtual-fs"
         )),
         allow(unused_mut)
@@ -778,6 +860,46 @@ pub(super) fn install<'js>(
         list.set(index, vaeljs_builtins::uuid::V7_SPECIFIER)?;
         index += 1;
     }
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if win32_accounts.is_some() {
+        list.set(index, super::win32::ACCOUNTS_SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if win32_cred.is_some() {
+        list.set(index, super::win32::CRED_SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if win32_env.is_some() {
+        list.set(index, super::win32::ENV_SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
+    if win32_pe.is_some() {
+        list.set(index, super::win32::PE_SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if win32_registry.is_some() {
+        list.set(index, super::win32::REGISTRY_SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if win32_scheduler.is_some() {
+        list.set(index, super::win32::SCHEDULER_SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if win32_service.is_some() {
+        list.set(index, super::win32::SERVICE_SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if win32_shortcut.is_some() {
+        list.set(index, super::win32::SHORTCUT_SPECIFIER)?;
+        index += 1;
+    }
     let _ = index;
     let mut list_entries = Vec::with_capacity(list.len());
     for entry in list.iter::<String>() {
@@ -833,6 +955,8 @@ pub(super) fn install<'js>(
             feature = "vael-fetch",
             feature = "vael-fs",
             feature = "vael-ssh",
+            feature = "vael-win32",
+            feature = "vael-win32-pe",
             feature = "node-compat",
             feature = "virtual-fs",
             all(feature = "vael-os", not(target_arch = "wasm32"))
@@ -876,6 +1000,8 @@ pub(super) fn install<'js>(
             feature = "vael-fetch",
             feature = "vael-fs",
             feature = "vael-ssh",
+            feature = "vael-win32",
+            feature = "vael-win32-pe",
             feature = "node-compat",
             feature = "virtual-fs",
             all(feature = "vael-os", not(target_arch = "wasm32"))
@@ -947,6 +1073,24 @@ pub(super) fn install<'js>(
         uuid_v4: Some(Persistent::save(ctx, uuid_objects.v4)),
         #[cfg(feature = "vael-uuid")]
         uuid_v7: Some(Persistent::save(ctx, uuid_objects.v7)),
+        #[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
+        win32_pe: win32_pe.map(|o| Persistent::save(ctx, o)),
+        #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+        win32_cred: win32_cred.map(|o| Persistent::save(ctx, o)),
+        #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+        win32_registry: win32_registry.map(|o| Persistent::save(ctx, o)),
+        #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+        win32_env: win32_env.map(|o| Persistent::save(ctx, o)),
+        #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+        win32_accounts: win32_accounts.map(|o| Persistent::save(ctx, o)),
+        #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+        win32_shortcut: win32_shortcut.map(|o| Persistent::save(ctx, o)),
+        #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+        win32_service: win32_service.map(|o| Persistent::save(ctx, o)),
+        #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+        win32_scheduler: win32_scheduler.map(|o| Persistent::save(ctx, o)),
+        #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+        win32_reg_keys: RefCell::new(crate::win32::RegKeyTable::new(ctx, in_virtual_fs)?),
         reactor: Rc::clone(reactor),
         host_modules: RefCell::new(BTreeMap::new()),
         list_entries: RefCell::new(list_entries),
@@ -1632,6 +1776,62 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
         };
         return Ok(uuid_v7.clone().restore(&ctx)?.into_value());
     }
+    #[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
+    if name == super::win32::PE_SPECIFIER {
+        let Some(obj) = state.win32_pe.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(obj.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if name == super::win32::CRED_SPECIFIER {
+        let Some(obj) = state.win32_cred.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(obj.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if name == super::win32::REGISTRY_SPECIFIER {
+        let Some(obj) = state.win32_registry.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(obj.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if name == super::win32::ENV_SPECIFIER {
+        let Some(obj) = state.win32_env.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(obj.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if name == super::win32::ACCOUNTS_SPECIFIER {
+        let Some(obj) = state.win32_accounts.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(obj.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if name == super::win32::SHORTCUT_SPECIFIER {
+        let Some(obj) = state.win32_shortcut.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(obj.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if name == super::win32::SERVICE_SPECIFIER {
+        let Some(obj) = state.win32_service.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(obj.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if name == super::win32::SCHEDULER_SPECIFIER {
+        let Some(obj) = state.win32_scheduler.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(obj.clone().restore(&ctx)?.into_value());
+    }
     Ok(Value::new_undefined(ctx.clone()))
 }
 
@@ -1639,6 +1839,7 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
 /// configured with `in_virtual_fs`.
 #[allow(clippy::vec_init_then_push)]
 pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
+    let _ = in_virtual_fs;
     #[allow(unused_mut)]
     let mut specs = Vec::new();
     #[cfg(feature = "vael-ansi")]
@@ -1742,6 +1943,21 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
         specs.push(vaeljs_builtins::uuid::V4_SPECIFIER);
         specs.push(vaeljs_builtins::uuid::V7_SPECIFIER);
     }
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if !in_virtual_fs {
+        specs.push(super::win32::ACCOUNTS_SPECIFIER);
+        specs.push(super::win32::CRED_SPECIFIER);
+        specs.push(super::win32::ENV_SPECIFIER);
+    }
+    #[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
+    specs.push(super::win32::PE_SPECIFIER);
+    #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+    if !in_virtual_fs {
+        specs.push(super::win32::REGISTRY_SPECIFIER);
+        specs.push(super::win32::SCHEDULER_SPECIFIER);
+        specs.push(super::win32::SERVICE_SPECIFIER);
+        specs.push(super::win32::SHORTCUT_SPECIFIER);
+    }
     #[cfg(not(any(
         feature = "vael-archive",
         feature = "vael-db",
@@ -1749,6 +1965,7 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
         feature = "vael-fetch",
         feature = "vael-fs",
         feature = "vael-ssh",
+        feature = "vael-win32",
         feature = "virtual-fs",
         all(feature = "vael-os", not(target_arch = "wasm32"))
     )))]

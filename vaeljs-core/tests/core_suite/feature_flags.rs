@@ -1107,3 +1107,68 @@ for (const spec of ["vael:resilience", "vael:resilience/http"]) {
 "#)
     .expect("resilience absent");
 }
+
+#[test]
+#[cfg(feature = "vael-win32")]
+fn win32_is_present_when_its_feature_is_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+for (const spec of [
+    "vael:win32/accounts",
+    "vael:win32/cred",
+    "vael:win32/env",
+    "vael:win32/pe",
+    "vael:win32/registry",
+    "vael:win32/scheduler",
+    "vael:win32/service",
+    "vael:win32/shortcut",
+]) {
+    if (!list.includes(spec)) {
+        throw new Error(`${spec} missing from list: ${JSON.stringify(list)}`);
+    }
+    const bare = spec.slice("vael:".length);
+    if (list.includes(bare) || Vael.getBuiltInModule(bare) !== undefined) {
+        throw new Error(`bare ${bare} leaked into list/registry`);
+    }
+    const reg = Vael.getBuiltInModule(spec);
+    if (!reg || Object.getPrototypeOf(reg) !== null || !Object.isFrozen(reg)) {
+        throw new Error(`${spec} must be frozen null-prototype`);
+    }
+    const ns = await import(spec);
+    if (ns === reg || "default" in ns || ns.isAvailable !== reg.isAvailable) {
+        throw new Error(`${spec} namespace/registry mismatch`);
+    }
+}
+"#)
+    .expect("win32 feature");
+}
+
+#[test]
+#[cfg(not(feature = "vael-win32"))]
+fn win32_is_absent_when_its_feature_is_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+for (const spec of [
+    "vael:win32/accounts",
+    "vael:win32/cred",
+    "vael:win32/env",
+    "vael:win32/pe",
+    "vael:win32/registry",
+    "vael:win32/scheduler",
+    "vael:win32/service",
+    "vael:win32/shortcut",
+]) {
+    const bare = spec.slice("vael:".length);
+    if (list.includes(spec) || list.includes(bare)) {
+        throw new Error(`${spec} still listed: ${JSON.stringify(list)}`);
+    }
+    if (Vael.getBuiltInModule(spec) !== undefined || Vael.getBuiltInModule(bare) !== undefined) {
+        throw new Error(`${spec} registry entry still present`);
+    }
+    let imported = false;
+    try { await import(spec); imported = true; } catch {}
+    if (imported) throw new Error(`${spec} importable while disabled`);
+}
+"#)
+    .expect("win32 absent");
+}

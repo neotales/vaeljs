@@ -1,0 +1,21 @@
+const m = Vael.getBuiltInModule("vael:win32/scheduler");
+
+export const isAvailable = m.isAvailable;
+export const buildTaskXml = m.buildTaskXml;
+export const parseTaskXml = m.parseTaskXml;
+export const list = m.list;
+export const listSync = m.listSync;
+export const get = m.get;
+export const getSync = m.getSync;
+export const register = m.register;
+export const registerSync = m.registerSync;
+export const registerXml = m.registerXml;
+export const registerXmlSync = m.registerXmlSync;
+export const deleteTask = m.deleteTask;
+export const deleteTaskSync = m.deleteTaskSync;
+export const run = m.run;
+export const runSync = m.runSync;
+export const stop = m.stop;
+export const stopSync = m.stopSync;
+export const setEnabled = m.setEnabled;
+export const setEnabledSync = m.setEnabledSync;

@@ -299,6 +299,20 @@ assert(!Vael.getBuiltInModulesList().includes("vael:os/release"));
 assert(!Vael.getBuiltInModulesList().includes("vael:os/signals"));
 assert(!Vael.getBuiltInModulesList().includes("vael:os/sysinfo"));
 assert(!Vael.getBuiltInModulesList().includes("vael:os/user"));
+for (const hostWin32 of [
+    "vael:win32/accounts",
+    "vael:win32/cred",
+    "vael:win32/env",
+    "vael:win32/registry",
+    "vael:win32/scheduler",
+    "vael:win32/service",
+    "vael:win32/shortcut",
+]) {
+    assert(!Vael.getBuiltInModulesList().includes(hostWin32));
+    assert(Vael.getBuiltInModule(hostWin32) === undefined);
+}
+assert(Vael.getBuiltInModulesList().includes("vael:win32/pe"));
+assert(Vael.getBuiltInModule("vael:win32/pe")?.isAvailable() === false);
 assert(Vael.getBuiltInModule("vael:os/proc") === undefined);
 assert(Vael.getBuiltInModule("vael:os/release") === undefined);
 assert(Vael.getBuiltInModule("vael:os/signals") === undefined);
@@ -316,6 +330,20 @@ for (const blocked of [
     "VAEL:os/sysinfo",
     "vael:os/user",
     "VAEL:os/user",
+    "vael:win32/accounts",
+    "VAEL:win32/accounts",
+    "vael:win32/cred",
+    "VAEL:win32/cred",
+    "vael:win32/env",
+    "VAEL:win32/env",
+    "vael:win32/registry",
+    "VAEL:win32/registry",
+    "vael:win32/scheduler",
+    "VAEL:win32/scheduler",
+    "vael:win32/service",
+    "VAEL:win32/service",
+    "vael:win32/shortcut",
+    "VAEL:win32/shortcut",
 ]) {
     let errMsg = "";
     try {
@@ -349,6 +377,41 @@ try {
     rangeErr = err instanceof RangeError && err.code === "INVALID_DATA";
 }
 assert(rangeErr);
+
+const peMod = Vael.getBuiltInModule("vael:win32/pe");
+if (peMod) {
+    let parseErr = "";
+    try {
+        peMod.parseVersionInfo(new Uint8Array([1, 2, 3]));
+    } catch (err) {
+        parseErr = err?.code ?? "";
+    }
+    assert(parseErr === "VAEL_WIN32_INVALID_ARGUMENT", `expected VAEL_WIN32_INVALID_ARGUMENT, got ${parseErr}`);
+    for (const syncCall of [
+        () => peMod.readVersionInfoSync("/app.exe"),
+        () => peMod.verifySignatureSync("/app.exe"),
+    ]) {
+        let code = "";
+        try {
+            syncCall();
+        } catch (err) {
+            code = err?.code ?? "";
+        }
+        assert(code === "VAEL_UNSUPPORTED_PLATFORM", `expected VAEL_UNSUPPORTED_PLATFORM, got ${code}`);
+    }
+    for (const asyncCall of [
+        () => peMod.readVersionInfo("/app.exe"),
+        () => peMod.verifySignature("/app.exe"),
+    ]) {
+        let code = "";
+        try {
+            await asyncCall();
+        } catch (err) {
+            code = err?.code ?? "";
+        }
+        assert(code === "VAEL_UNSUPPORTED_PLATFORM", `expected VAEL_UNSUPPORTED_PLATFORM, got ${code}`);
+    }
+}
 "#
         .to_vec(),
     );
@@ -436,6 +499,13 @@ for (const forbidden of [
     "vael:os/sysinfo",
     "vael:os/user",
     "vael:ssh",
+    "vael:win32/accounts",
+    "vael:win32/cred",
+    "vael:win32/env",
+    "vael:win32/registry",
+    "vael:win32/scheduler",
+    "vael:win32/service",
+    "vael:win32/shortcut",
 ]) {
     assert(!builtins.includes(forbidden), `${forbidden} must be omitted from builtins list`);
     assert(
@@ -470,6 +540,20 @@ for (const spec of [
     "VAEL:os/user",
     "vael:ssh",
     "VAEL:ssh",
+    "vael:win32/accounts",
+    "VAEL:win32/accounts",
+    "vael:win32/cred",
+    "VAEL:win32/cred",
+    "vael:win32/env",
+    "VAEL:win32/env",
+    "vael:win32/registry",
+    "VAEL:win32/registry",
+    "vael:win32/scheduler",
+    "VAEL:win32/scheduler",
+    "vael:win32/service",
+    "VAEL:win32/service",
+    "vael:win32/shortcut",
+    "VAEL:win32/shortcut",
     "node:fs",
     "node:process",
     "node:child_process",

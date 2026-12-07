@@ -13,6 +13,7 @@ use std::mem::MaybeUninit;
     feature = "vael-fetch",
     feature = "vael-exec",
     feature = "vael-fs",
+    all(feature = "vael-win32", not(target_arch = "wasm32")),
     feature = "node-compat"
 ))]
 use rquickjs::Array;
@@ -23,6 +24,8 @@ use rquickjs::Array;
     feature = "vael-fetch",
     feature = "vael-fs",
     feature = "vael-ssh",
+    feature = "vael-win32",
+    feature = "vael-win32-pe",
     feature = "node-compat",
     feature = "virtual-fs",
     all(feature = "vael-os", not(target_arch = "wasm32"))
@@ -35,6 +38,8 @@ use rquickjs::Function;
     feature = "vael-fetch",
     feature = "vael-fs",
     feature = "vael-ssh",
+    feature = "vael-win32",
+    feature = "vael-win32-pe",
     feature = "node-compat",
     feature = "virtual-fs",
     all(feature = "vael-os", not(target_arch = "wasm32"))
@@ -52,6 +57,8 @@ use rquickjs::{
         feature = "vael-fetch",
         feature = "vael-fs",
         feature = "vael-ssh",
+        feature = "vael-win32",
+        feature = "vael-win32-pe",
         feature = "virtual-fs",
         all(feature = "vael-os", not(target_arch = "wasm32"))
     )),
@@ -80,7 +87,9 @@ impl Drop for PropertyEnumGuard {
         feature = "vael-dotenv",
         feature = "vael-env",
         feature = "vael-fs",
-        feature = "vael-os"
+        feature = "vael-os",
+        feature = "vael-win32",
+        feature = "vael-win32-pe"
     )),
     allow(dead_code)
 )]
@@ -109,6 +118,8 @@ pub(super) fn set_null_proto<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Resul
         feature = "vael-fs",
         feature = "vael-os",
         feature = "vael-ssh",
+        feature = "vael-win32",
+        feature = "vael-win32-pe",
         feature = "virtual-fs"
     )),
     allow(dead_code)
@@ -135,6 +146,8 @@ pub(super) fn freeze_native<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Result
         feature = "vael-fs",
         feature = "vael-ssh",
         feature = "vael-template",
+        feature = "vael-win32",
+        feature = "vael-win32-pe",
         feature = "node-compat",
         feature = "virtual-fs",
         all(feature = "vael-os", not(target_arch = "wasm32"))
@@ -190,6 +203,7 @@ pub(super) fn own_data_property<'js>(
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
+    all(feature = "vael-win32", not(target_arch = "wasm32")),
     feature = "node-compat"
 ))]
 pub(super) fn own_array_element<'js>(
@@ -212,6 +226,7 @@ pub(super) fn own_array_element<'js>(
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
+    all(feature = "vael-win32", not(target_arch = "wasm32")),
     feature = "node-compat"
 ))]
 fn own_data_property_by_atom<'js>(
@@ -251,6 +266,8 @@ fn own_data_property_by_atom<'js>(
     feature = "vael-fetch",
     feature = "vael-fs",
     feature = "vael-ssh",
+    feature = "vael-win32",
+    feature = "vael-win32-pe",
     feature = "node-compat",
     feature = "virtual-fs",
     all(feature = "vael-os", not(target_arch = "wasm32"))
@@ -295,6 +312,8 @@ pub(super) fn own_getter<'js>(
         feature = "vael-fs",
         feature = "vael-ssh",
         feature = "vael-template",
+        feature = "vael-win32",
+        feature = "vael-win32-pe",
         feature = "node-compat",
         all(feature = "vael-os", not(target_arch = "wasm32"))
     )),
@@ -340,6 +359,8 @@ pub(super) fn make_coded_error<'js>(
         feature = "vael-fs",
         feature = "vael-ssh",
         feature = "vael-template",
+        feature = "vael-win32",
+        feature = "vael-win32-pe",
         feature = "node-compat"
     )),
     allow(dead_code)
@@ -382,7 +403,11 @@ pub(super) fn with_uint8_array_bytes<'js, T>(
     )
 }
 
-#[cfg(feature = "node-compat")]
+#[cfg(any(
+    feature = "vael-win32",
+    feature = "vael-win32-pe",
+    feature = "node-compat"
+))]
 pub(super) fn with_uint8_array_bytes_non_shared<'js, T>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
@@ -413,6 +438,8 @@ pub(super) fn with_uint8_array_bytes_non_shared<'js, T>(
     feature = "vael-fetch",
     feature = "vael-fs",
     feature = "vael-ssh",
+    feature = "vael-win32",
+    feature = "vael-win32-pe",
     feature = "node-compat",
     feature = "virtual-fs",
     all(feature = "vael-os", not(target_arch = "wasm32"))
@@ -433,6 +460,8 @@ struct ResolvedUint8Buffer<'js> {
     feature = "vael-fetch",
     feature = "vael-fs",
     feature = "vael-ssh",
+    feature = "vael-win32",
+    feature = "vael-win32-pe",
     feature = "node-compat",
     feature = "virtual-fs",
     all(feature = "vael-os", not(target_arch = "wasm32"))
@@ -530,6 +559,8 @@ fn resolve_uint8_array_buffer<'js>(
     feature = "vael-fetch",
     feature = "vael-fs",
     feature = "vael-ssh",
+    feature = "vael-win32",
+    feature = "vael-win32-pe",
     feature = "node-compat",
     feature = "virtual-fs",
     all(feature = "vael-os", not(target_arch = "wasm32"))
@@ -589,6 +620,8 @@ pub(super) fn with_uint8_array_bytes_mut<'js, T>(
         feature = "vael-fetch",
         feature = "vael-fs",
         feature = "vael-ssh",
+        feature = "vael-win32",
+        feature = "vael-win32-pe",
         feature = "virtual-fs",
         all(feature = "vael-os", not(target_arch = "wasm32"))
     )),
@@ -684,6 +717,8 @@ pub(super) fn parse_options<'js>(
     not(any(
         feature = "vael-exec",
         feature = "vael-ssh",
+        feature = "vael-win32",
+        feature = "vael-win32-pe",
         all(feature = "vael-os", not(target_arch = "wasm32"))
     )),
     allow(dead_code)

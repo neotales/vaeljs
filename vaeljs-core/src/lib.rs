@@ -459,6 +459,8 @@ mod strings;
 mod template;
 mod typescript;
 mod uuid;
+#[cfg(feature = "vael-win32")]
+mod win32;
 
 pub use error::Error;
 /// Shared engine-neutral embedder host plugin contract re-exported from `vaeljs-module-policy`.

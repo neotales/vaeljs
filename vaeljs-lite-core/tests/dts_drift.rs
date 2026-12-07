@@ -23,6 +23,7 @@
     feature = "vael-template",
     feature = "vael-test",
     feature = "vael-uuid",
+    feature = "vael-win32",
     feature = "node-compat"
 ))]
 

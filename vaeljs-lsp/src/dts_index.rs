@@ -644,9 +644,9 @@ mod tests {
         let index = DtsIndex::build_v8();
         let vael_count = index.vael_specifiers().count();
         let node_count = index.node_specifiers().count();
-        assert_eq!(vael_count, 48, "expected 48 V8 vael:* modules");
+        assert_eq!(vael_count, 56, "expected 56 V8 vael:* modules");
         assert_eq!(node_count, 39, "expected 39 V8 node:* modules");
-        assert_eq!(index.modules().len(), 87);
+        assert_eq!(index.modules().len(), 95);
 
         for expected in expected_exports(Profile::V8) {
             let mod_doc = index
@@ -699,7 +699,7 @@ mod tests {
     #[test]
     fn indexes_lite_profile_modules() {
         let index = DtsIndex::build(Profile::Lite);
-        assert_eq!(index.vael_specifiers().count(), 39);
+        assert_eq!(index.vael_specifiers().count(), 47);
         assert_eq!(index.node_specifiers().count(), 30);
         assert!(index.module("vael:fs").is_some());
         assert!(index.module("vael:db").is_none());

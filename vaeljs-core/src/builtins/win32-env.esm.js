@@ -1,0 +1,23 @@
+const m = Vael.getBuiltInModule("vael:win32/env");
+
+export const isAvailable = m.isAvailable;
+export const get = m.get;
+export const getSync = m.getSync;
+export const set = m.set;
+export const setSync = m.setSync;
+export const setExpand = m.setExpand;
+export const setExpandSync = m.setExpandSync;
+export const remove = m.remove;
+export const removeSync = m.removeSync;
+export const list = m.list;
+export const listSync = m.listSync;
+export const getPath = m.getPath;
+export const getPathSync = m.getPathSync;
+export const appendPath = m.appendPath;
+export const appendPathSync = m.appendPathSync;
+export const prependPath = m.prependPath;
+export const prependPathSync = m.prependPathSync;
+export const removePath = m.removePath;
+export const removePathSync = m.removePathSync;
+export const broadcastChange = m.broadcastChange;
+export const broadcastChangeSync = m.broadcastChangeSync;

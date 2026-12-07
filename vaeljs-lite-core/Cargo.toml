@@ -28,7 +28,7 @@ categories = ["compilers", "web-programming"]
 # what the command advertises. Cargo features are additive and unify across the
 # dependency graph: a feature is present whenever any dependent enables it.
 # Selection is compile-time surface selection, not a sandbox.
-default = ["timers", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-console", "vael-crypto", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-fs", "vael-os", "vael-path", "vael-resilience", "vael-results", "vael-slices", "vael-ssh", "vael-strings", "vael-template", "vael-test", "vael-uuid", "node-compat", "typescript", "remote", "npm"]
+default = ["timers", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-console", "vael-crypto", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-fs", "vael-os", "vael-path", "vael-resilience", "vael-results", "vael-slices", "vael-ssh", "vael-strings", "vael-template", "vael-test", "vael-uuid", "vael-win32", "node-compat", "typescript", "remote", "npm"]
 # Zero-Tokio native `TimerQueue` backing `vael:concurrency` (`sleep`, `timeout`)
 # and `vael:resilience` on non-`wasm32` targets.
 timers = []
@@ -126,6 +126,12 @@ vael-test = ["dep:vaeljs-builtins", "vaeljs-builtins/test"]
 # entries. This enables `vaeljs-builtins/uuid` (and its fallible `getrandom` +
 # `uuid::Builder` dependencies); `--no-default-features` keeps all of them out.
 vael-uuid = ["dep:vaeljs-builtins", "vaeljs-builtins/uuid"]
+# Pure-Rust PE `VS_VERSIONINFO` byte parser (`vael:win32/pe` `parseVersionInfo`)
+# backed by `vaeljs-std/win32-pe` (zero `unsafe`, zero Tokio, zero `windows-sys`).
+vael-win32-pe = ["dep:vaeljs-std", "vaeljs-std/win32-pe"]
+# All 8 `vael:win32/*` modules backed by `vaeljs-std/win32` (zero Tokio; async
+# wrappers use `HostReactor`).
+vael-win32 = ["vael-win32-pe", "dep:vaeljs-std", "vaeljs-std/win32", "dep:zeroize"]
 # Node.js compatibility modules (30 sync and `HostReactor`-backed async `node:*`
 # specifiers, including `node:fs/promises`, `node:timers`,
 # `node:timers/promises`, async `node:zlib`, async `node:crypto`, and
@@ -237,6 +243,7 @@ required-features = [
     "vael-template",
     "vael-test",
     "vael-uuid",
+    "vael-win32",
     "node-compat",
 ]
 

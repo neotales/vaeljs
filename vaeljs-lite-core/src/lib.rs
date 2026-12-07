@@ -153,6 +153,8 @@ mod host_bridge;
     feature = "vael-os",
     feature = "vael-ssh",
     feature = "vael-template",
+    feature = "vael-win32",
+    feature = "vael-win32-pe",
     feature = "node-compat",
     feature = "virtual-fs"
 ))]
@@ -185,6 +187,8 @@ mod uuid;
 mod vael;
 #[cfg(feature = "virtual-fs")]
 mod virtual_fs;
+#[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
+mod win32;
 
 /// Engine-neutral host plugin contract (`HostModule`, `HostValue`, `HostError`,
 /// `JsFunctionHandle`, etc.) re-exported from [`vaeljs_module_policy::host`].

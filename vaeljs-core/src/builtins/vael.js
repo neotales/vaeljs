@@ -3721,6 +3721,7 @@
     // __VAEL_FMT_IMPL__
     // __VAEL_FS_ACL_IMPL__
     // __VAEL_TEMPLATE_IMPL__
+    // __VAEL_WIN32_IMPL__
 
     // __VAEL_TEST_IMPL__
     const testModule = testHarness.module;
@@ -3780,6 +3781,7 @@
         ["vael:uuid", uuid],
         ["vael:uuid/v4", uuidV4Module],
         ["vael:uuid/v7", uuidV7Module],
+        // __VAEL_WIN32_REGISTRY_ENTRIES__
     ]);
 
     // One canonical `vael:` specifier per built-in, in the registry's insertion

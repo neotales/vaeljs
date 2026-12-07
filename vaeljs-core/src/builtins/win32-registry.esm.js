@@ -1,0 +1,24 @@
+const m = Vael.getBuiltInModule("vael:win32/registry");
+
+export const isAvailable = m.isAvailable;
+export const parseRegistryPath = m.parseRegistryPath;
+export const getValue = m.getValue;
+export const getValueSync = m.getValueSync;
+export const setValue = m.setValue;
+export const setValueSync = m.setValueSync;
+export const deleteValue = m.deleteValue;
+export const deleteValueSync = m.deleteValueSync;
+export const deleteKey = m.deleteKey;
+export const deleteKeySync = m.deleteKeySync;
+export const deleteTree = m.deleteTree;
+export const deleteTreeSync = m.deleteTreeSync;
+export const listKeys = m.listKeys;
+export const listKeysSync = m.listKeysSync;
+export const listValues = m.listValues;
+export const listValuesSync = m.listValuesSync;
+export const statKey = m.statKey;
+export const statKeySync = m.statKeySync;
+export const openKey = m.openKey;
+export const openKeySync = m.openKeySync;
+export const createKey = m.createKey;
+export const createKeySync = m.createKeySync;

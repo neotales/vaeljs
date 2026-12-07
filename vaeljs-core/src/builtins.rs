@@ -292,6 +292,16 @@ const TEMPLATE_IMPL_TOKEN: &str = "// __VAEL_TEMPLATE_IMPL__";
 /// The marker replaced with the `template` registry entry.
 const TEMPLATE_REGISTRY_TOKEN: &str = "// __VAEL_TEMPLATE_REGISTRY_ENTRY__";
 
+/// The marker replaced with the `win32` implementation source.
+const WIN32_IMPL_TOKEN: &str = "// __VAEL_WIN32_IMPL__";
+
+/// The marker replaced with the `win32` registry entries.
+const WIN32_REGISTRY_TOKEN: &str = "// __VAEL_WIN32_REGISTRY_ENTRIES__";
+
+/// The `vael:win32/*` factory source, compiled in only when `vael-win32` is enabled.
+#[cfg(feature = "vael-win32")]
+const WIN32_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/win32.js"), "\n)");
+
 const REDIS_IMPL_TOKEN: &str = "// __VAEL_REDIS_IMPL__";
 const REDIS_REGISTRY_TOKEN: &str = "// __VAEL_REDIS_REGISTRY_ENTRY__";
 const NATS_IMPL_TOKEN: &str = "// __VAEL_NATS_IMPL__";
@@ -572,6 +582,28 @@ pub(crate) fn vael_shim() -> String {
     let shim = shim
         .replace(TEMPLATE_IMPL_TOKEN, "")
         .replace(TEMPLATE_REGISTRY_TOKEN, "");
+
+    #[cfg(feature = "vael-win32")]
+    let shim = shim
+        .replace(
+            WIN32_IMPL_TOKEN,
+            &format!("const win32Mod = (\n{WIN32_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"),
+        )
+        .replace(
+            WIN32_REGISTRY_TOKEN,
+            "[\"vael:win32/accounts\", win32Mod.accounts],\n\
+             [\"vael:win32/cred\", win32Mod.cred],\n\
+             [\"vael:win32/env\", win32Mod.env],\n\
+             [\"vael:win32/pe\", win32Mod.pe],\n\
+             [\"vael:win32/registry\", win32Mod.registry],\n\
+             [\"vael:win32/scheduler\", win32Mod.scheduler],\n\
+             [\"vael:win32/service\", win32Mod.service],\n\
+             [\"vael:win32/shortcut\", win32Mod.shortcut],",
+        );
+    #[cfg(not(feature = "vael-win32"))]
+    let shim = shim
+        .replace(WIN32_IMPL_TOKEN, "")
+        .replace(WIN32_REGISTRY_TOKEN, "");
 
     #[cfg(feature = "vael-redis")]
     let shim = shim
@@ -1206,6 +1238,39 @@ pub(crate) const TEMPLATE_SPECIFIER: &str = "vael:template";
 #[cfg(feature = "vael-template")]
 const TEMPLATE_MODULE: &str = include_str!("builtins/template.esm.js");
 
+#[cfg(feature = "vael-win32")]
+pub(crate) const WIN32_ACCOUNTS_SPECIFIER: &str = "vael:win32/accounts";
+#[cfg(feature = "vael-win32")]
+const WIN32_ACCOUNTS_MODULE: &str = include_str!("builtins/win32-accounts.esm.js");
+#[cfg(feature = "vael-win32")]
+pub(crate) const WIN32_CRED_SPECIFIER: &str = "vael:win32/cred";
+#[cfg(feature = "vael-win32")]
+const WIN32_CRED_MODULE: &str = include_str!("builtins/win32-cred.esm.js");
+#[cfg(feature = "vael-win32")]
+pub(crate) const WIN32_ENV_SPECIFIER: &str = "vael:win32/env";
+#[cfg(feature = "vael-win32")]
+const WIN32_ENV_MODULE: &str = include_str!("builtins/win32-env.esm.js");
+#[cfg(feature = "vael-win32")]
+pub(crate) const WIN32_PE_SPECIFIER: &str = "vael:win32/pe";
+#[cfg(feature = "vael-win32")]
+const WIN32_PE_MODULE: &str = include_str!("builtins/win32-pe.esm.js");
+#[cfg(feature = "vael-win32")]
+pub(crate) const WIN32_REGISTRY_SPECIFIER: &str = "vael:win32/registry";
+#[cfg(feature = "vael-win32")]
+const WIN32_REGISTRY_MODULE: &str = include_str!("builtins/win32-registry.esm.js");
+#[cfg(feature = "vael-win32")]
+pub(crate) const WIN32_SCHEDULER_SPECIFIER: &str = "vael:win32/scheduler";
+#[cfg(feature = "vael-win32")]
+const WIN32_SCHEDULER_MODULE: &str = include_str!("builtins/win32-scheduler.esm.js");
+#[cfg(feature = "vael-win32")]
+pub(crate) const WIN32_SERVICE_SPECIFIER: &str = "vael:win32/service";
+#[cfg(feature = "vael-win32")]
+const WIN32_SERVICE_MODULE: &str = include_str!("builtins/win32-service.esm.js");
+#[cfg(feature = "vael-win32")]
+pub(crate) const WIN32_SHORTCUT_SPECIFIER: &str = "vael:win32/shortcut";
+#[cfg(feature = "vael-win32")]
+const WIN32_SHORTCUT_MODULE: &str = include_str!("builtins/win32-shortcut.esm.js");
+
 /// The canonical module specifier for the `test` built-in.
 ///
 /// Only `vael:test` resolves to this URL. It is the canonical and only module
@@ -1346,6 +1411,22 @@ const BUILTINS: &[(&str, &str)] = &[
     ("uuid", UUID_SPECIFIER),
     ("uuid/v4", UUID_V4_SPECIFIER),
     ("uuid/v7", UUID_V7_SPECIFIER),
+    #[cfg(feature = "vael-win32")]
+    ("win32/accounts", WIN32_ACCOUNTS_SPECIFIER),
+    #[cfg(feature = "vael-win32")]
+    ("win32/cred", WIN32_CRED_SPECIFIER),
+    #[cfg(feature = "vael-win32")]
+    ("win32/env", WIN32_ENV_SPECIFIER),
+    #[cfg(feature = "vael-win32")]
+    ("win32/pe", WIN32_PE_SPECIFIER),
+    #[cfg(feature = "vael-win32")]
+    ("win32/registry", WIN32_REGISTRY_SPECIFIER),
+    #[cfg(feature = "vael-win32")]
+    ("win32/scheduler", WIN32_SCHEDULER_SPECIFIER),
+    #[cfg(feature = "vael-win32")]
+    ("win32/service", WIN32_SERVICE_SPECIFIER),
+    #[cfg(feature = "vael-win32")]
+    ("win32/shortcut", WIN32_SHORTCUT_SPECIFIER),
 ];
 
 /// Returns the canonical specifier for a built-in registry name, or `None`.
@@ -1467,6 +1548,22 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         UUID_SPECIFIER => Some(UUID_MODULE),
         UUID_V4_SPECIFIER => Some(UUID_V4_MODULE),
         UUID_V7_SPECIFIER => Some(UUID_V7_MODULE),
+        #[cfg(feature = "vael-win32")]
+        WIN32_ACCOUNTS_SPECIFIER => Some(WIN32_ACCOUNTS_MODULE),
+        #[cfg(feature = "vael-win32")]
+        WIN32_CRED_SPECIFIER => Some(WIN32_CRED_MODULE),
+        #[cfg(feature = "vael-win32")]
+        WIN32_ENV_SPECIFIER => Some(WIN32_ENV_MODULE),
+        #[cfg(feature = "vael-win32")]
+        WIN32_PE_SPECIFIER => Some(WIN32_PE_MODULE),
+        #[cfg(feature = "vael-win32")]
+        WIN32_REGISTRY_SPECIFIER => Some(WIN32_REGISTRY_MODULE),
+        #[cfg(feature = "vael-win32")]
+        WIN32_SCHEDULER_SPECIFIER => Some(WIN32_SCHEDULER_MODULE),
+        #[cfg(feature = "vael-win32")]
+        WIN32_SERVICE_SPECIFIER => Some(WIN32_SERVICE_MODULE),
+        #[cfg(feature = "vael-win32")]
+        WIN32_SHORTCUT_SPECIFIER => Some(WIN32_SHORTCUT_MODULE),
         _ => None,
     }
 }
@@ -1513,7 +1610,7 @@ mod tests {
         FMT_REGISTRY_TOKEN, FS_ACL_IMPL_TOKEN, NATIVE_ENTRIES_TOKEN, NATIVE_STRINGS_TOKEN,
         PATH_IMPL_TOKEN, RESILIENCE_IMPL_TOKEN, RESILIENCE_REGISTRY_TOKEN, RESULTS_IMPL_TOKEN,
         RESULTS_REGISTRY_TOKEN, SLICES_IMPL_TOKEN, SLICES_REGISTRY_TOKEN, TEMPLATE_IMPL_TOKEN,
-        TEMPLATE_REGISTRY_TOKEN, TEST_IMPL_TOKEN,
+        TEMPLATE_REGISTRY_TOKEN, TEST_IMPL_TOKEN, WIN32_IMPL_TOKEN, WIN32_REGISTRY_TOKEN,
     };
     use deno_core::url::Url;
 
@@ -1567,7 +1664,11 @@ mod tests {
             (false, false, false) => "vael:age, vael:assert",
         };
         assert!(list.starts_with(expected_prefix));
-        assert!(list.ends_with("vael:uuid/v4, vael:uuid/v7"));
+        assert!(list.ends_with(if cfg!(feature = "vael-win32") {
+            "vael:win32/shortcut"
+        } else {
+            "vael:uuid/v4, vael:uuid/v7"
+        }));
         assert!(!list.contains(", age"));
     }
 
@@ -1612,6 +1713,8 @@ mod tests {
         assert!(!shim.contains(FETCH_REGISTRY_TOKEN));
         assert!(!shim.contains(TEMPLATE_IMPL_TOKEN));
         assert!(!shim.contains(TEMPLATE_REGISTRY_TOKEN));
+        assert!(!shim.contains(WIN32_IMPL_TOKEN));
+        assert!(!shim.contains(WIN32_REGISTRY_TOKEN));
         assert!(!shim.contains(ERROR_IMPL_TOKEN));
         assert!(!shim.contains(ERROR_REGISTRY_TOKEN));
         assert!(!shim.contains(RESULTS_IMPL_TOKEN));

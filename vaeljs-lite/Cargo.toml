@@ -19,7 +19,7 @@ name = "vjs-lite"
 path = "src/main.rs"
 
 [features]
-default = ["vael-ansi", "vael-archive", "vael-dotenv", "vael-env", "vael-exec", "vael-fetch", "vael-fmt", "vael-template", "node-compat", "remote", "npm"]
+default = ["vael-ansi", "vael-archive", "vael-dotenv", "vael-env", "vael-exec", "vael-fetch", "vael-fmt", "vael-template", "vael-win32", "node-compat", "remote", "npm"]
 # Enables `vael:ansi` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 vael-ansi = ["vaeljs-lite-core/vael-ansi"]
 # Enables `vael:archive` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
@@ -36,6 +36,10 @@ vael-fetch = ["vaeljs-lite-core/vael-fetch"]
 vael-fmt = ["vaeljs-lite-core/vael-fmt"]
 # Enables `vael:template` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 vael-template = ["vaeljs-lite-core/vael-template"]
+# Enables pure-Rust `vael:win32/pe` in `vaeljs-lite-core`.
+vael-win32-pe = ["vaeljs-lite-core/vael-win32-pe"]
+# Enables all 8 `vael:win32/*` modules in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
+vael-win32 = ["vaeljs-lite-core/vael-win32"]
 # Enables `node:*` compatibility modules in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 node-compat = ["vaeljs-lite-core/node-compat"]
 # Enables `https:`, `gh:`/`github:`, and `jsr:` remote module loading in `vaeljs-lite-core`.
