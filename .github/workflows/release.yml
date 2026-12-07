@@ -167,7 +167,7 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Install pinned security scanners
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-audit@0.23.0,cargo-deny@0.22.1
 
@@ -664,7 +664,7 @@ jobs:
           rustup default "${RUST_TOOLCHAIN}"
 
       - name: Install pinned cargo-cyclonedx
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-cyclonedx@0.5.10
 
