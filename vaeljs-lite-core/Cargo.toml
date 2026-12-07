@@ -28,7 +28,7 @@ categories = ["compilers", "web-programming"]
 # what the command advertises. Cargo features are additive and unify across the
 # dependency graph: a feature is present whenever any dependent enables it.
 # Selection is compile-time surface selection, not a sandbox.
-default = ["timers", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-console", "vael-crypto", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-fs", "vael-os", "vael-path", "vael-resilience", "vael-results", "vael-slices", "vael-ssh", "vael-strings", "vael-template", "vael-test", "vael-uuid", "node-compat", "typescript", "remote", "npm"]
+default = ["timers", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-console", "vael-crypto", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-fs", "vael-os", "vael-path", "vael-resilience", "vael-results", "vael-slices", "vael-ssh", "vael-strings", "vael-template", "vael-test", "vael-uuid", "node-compat", "typescript", "remote", "npm"]
 # Zero-Tokio native `TimerQueue` backing `vael:concurrency` (`sleep`, `timeout`)
 # and `vael:resilience` on non-`wasm32` targets.
 timers = []
@@ -59,6 +59,13 @@ vael-console = ["dep:vaeljs-builtins", "vaeljs-builtins/console"]
 # introspection list entry. This enables `vaeljs-std/crypto`;
 # `--no-default-features` keeps it and all RustCrypto crates out.
 vael-crypto = ["dep:vaeljs-std", "vaeljs-std/crypto"]
+# The shared `dotenv` (`vael:dotenv`) pure dotenv parser, document builder, and
+# expansion module backed by `vaeljs-std/dotenv`. `--no-default-features` keeps
+# it out.
+vael-dotenv = ["dep:vaeljs-std", "vaeljs-std/dotenv", "dep:serde_json"]
+# The shared `env` (`vael:env`) environment store, PATH, expansion, and shell
+# diff module backed by `vaeljs-std/env`. `--no-default-features` keeps it out.
+vael-env = ["dep:vaeljs-std", "vaeljs-std/env", "dep:serde_json"]
 # The shared `error` (`vael:error`) tagged error hierarchy, `Panic`, and
 # formatting utilities. Enables `vaeljs-builtins/error`.
 vael-error = ["dep:vaeljs-builtins", "vaeljs-builtins/error"]
@@ -213,6 +220,8 @@ required-features = [
     "vael-concurrency",
     "vael-console",
     "vael-crypto",
+    "vael-dotenv",
+    "vael-env",
     "vael-error",
     "vael-exec",
     "vael-fetch",

@@ -850,6 +850,8 @@ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.2",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -908,6 +910,24 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "neotales-dotenv"
+version = "0.0.0-alpha.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe55aeab0be49413e2b9fbbdbbf7e75fcfb139e8d6225e051e3f79a08cc8b54f"
+dependencies = [
+ "indexmap",
+]
+
+[[package]]
+name = "neotales-env"
+version = "0.0.0-alpha.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b95e8aef48ce602ad0bedfbfff775233487e1a56367a00897bcca67f47d0c45b"
+dependencies = [
+ "indexmap",
+]
 
 [[package]]
 name = "neotales-gotmpl"
@@ -2012,6 +2032,9 @@ dependencies = [
  "cbc",
  "getrandom",
  "hmac",
+ "indexmap",
+ "neotales-dotenv",
+ "neotales-env",
  "neotales-gotmpl",
  "neotales-sprig",
  "pbkdf2",

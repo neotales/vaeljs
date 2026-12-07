@@ -1,0 +1,549 @@
+/**
+ * Pure, zero-I/O dotenv parsing, source-preserving `DotenvDocument` construction and
+ * editing, expansion, and `vael:env` loading.
+ *
+ * Available identically in `vjs` (`vaeljs`), `vjs-lite` (`vaeljs-lite`), and
+ * `wasm32`.
+ *
+ * @example
+ * ```ts
+ * import { load, parse, parseDocument, stringify } from "vael:dotenv";
+ *
+ * const parsed = parse("HOST=localhost\nPORT=8080\n");
+ * console.log(parsed.HOST, parsed.PORT);
+ *
+ * const doc = parseDocument("# app config\nNAME='vael'\n");
+ * doc.set("NAME", "vaeljs");
+ * console.log(stringify(doc));
+ *
+ * load("APP_GREETING=hi\nAPP_BANNER=${APP_GREETING}_world\n");
+ * ```
+ *
+ * @since 0.0.0-alpha.8
+ */
+declare module "vael:dotenv" {
+  /**
+   * One-based source span inside a parsed `DotenvDocument`.
+   *
+   * @since 0.0.0-alpha.8
+   */
+  export interface DotenvSpan {
+    /** Starting line (1-based; 0 for programmatically added nodes). @since 0.0.0-alpha.8 */
+    readonly line: number;
+    /** Starting column (1-based; 0 for programmatically added nodes). @since 0.0.0-alpha.8 */
+    readonly column: number;
+    /** Ending line (1-based; 0 for programmatically added nodes). @since 0.0.0-alpha.8 */
+    readonly endLine: number;
+    /** Ending column (1-based; 0 for programmatically added nodes). @since 0.0.0-alpha.8 */
+    readonly endColumn: number;
+  }
+
+  /**
+   * Quoting style used by a dotenv assignment value.
+   *
+   * @since 0.0.0-alpha.8
+   */
+  export type DotenvQuoteStyle = "unquoted" | "single" | "double" | "raw";
+
+  /**
+   * Discriminated union representing one element of a `DotenvDocument` in
+   * source order.
+   *
+   * @since 0.0.0-alpha.8
+   */
+  export type DotenvNode =
+    | {
+        readonly kind: "blank";
+        readonly span: DotenvSpan;
+      }
+    | {
+        readonly kind: "comment";
+        readonly text: string;
+        readonly span: DotenvSpan;
+      }
+    | {
+        readonly kind: "assignment";
+        readonly exported: boolean;
+        readonly key: string;
+        readonly value: string;
+        readonly quote: DotenvQuoteStyle;
+        readonly inlineComment?: string | null;
+        readonly span: DotenvSpan;
+      }
+    | {
+        readonly kind: "invalid";
+        readonly text: string;
+        readonly message: string;
+        readonly span: DotenvSpan;
+      };
+
+  /**
+   * First recoverable parse error reported by `DotenvDocument.firstInvalid()`.
+   *
+   * @since 0.0.0-alpha.8
+   */
+  export interface DotenvInvalid {
+    /** Description of the syntax problem. @since 0.0.0-alpha.8 */
+    readonly message: string;
+    /** Source span of the invalid line(s). @since 0.0.0-alpha.8 */
+    readonly span: DotenvSpan;
+  }
+
+  /**
+   * Options accepted by `load`.
+   *
+   * @since 0.0.0-alpha.8
+   */
+  export interface LoadOptions {
+    /**
+     * Overwrite existing keys in `vael:env` when `true` (default: `false`).
+     *
+     * @since 0.0.0-alpha.8
+     */
+    override?: boolean;
+
+    /**
+     * Expand interpolated values before loading (default: `true`), or pass
+     * explicit `ExpandOptions`.
+     *
+     * @since 0.0.0-alpha.8
+     */
+    expand?: boolean | import("vael:env").ExpandOptions;
+  }
+
+  /**
+   * Source-preserving `DotenvDocument` keeping original order, blank lines,
+   * comments, inline comments, quoting styles, and `export` prefixes.
+   *
+   * @since 0.0.0-alpha.8
+   */
+  export class DotenvDocument {
+    /**
+     * Create an empty `DotenvDocument`.
+     *
+     * @example
+     * ```ts
+     * import { DotenvDocument } from "vael:dotenv";
+     *
+     * const doc = new DotenvDocument().addVariable("APP", "vael");
+     * console.log(doc.toString());
+     * ```
+     * @since 0.0.0-alpha.8
+     */
+    constructor();
+
+    /** Number of nodes in this `DotenvDocument`. @since 0.0.0-alpha.8 */
+    readonly length: number;
+
+    /** Original source string this `DotenvDocument` was parsed from. @since 0.0.0-alpha.8 */
+    readonly source: string;
+
+    /**
+     * Return the node at zero-based `index`, or `undefined` when out of bounds.
+     *
+     * @param index Zero-based node index.
+     * @returns Node at `index` or `undefined`.
+     * @example
+     * ```ts
+     * import { parseDocument } from "vael:dotenv";
+     *
+     * const doc = parseDocument("# comment\nKEY=val\n");
+     * console.log(doc.at(0)?.kind); // "comment"
+     * ```
+     * @since 0.0.0-alpha.8
+     */
+    at(index: number): DotenvNode | undefined;
+
+    /**
+     * Return all `DotenvDocument` nodes in source order.
+     *
+     * @returns Array of `DotenvNode` entries.
+     * @example
+     * ```ts
+     * import { parseDocument } from "vael:dotenv";
+     *
+     * const doc = parseDocument("A=1\nB=2\n");
+     * console.log(doc.nodes().length); // 2
+     * ```
+     * @since 0.0.0-alpha.8
+     */
+    nodes(): DotenvNode[];
+
+    /**
+     * Alias of `nodes()` returning all `DotenvDocument` nodes in source order.
+     *
+     * @returns Array of `DotenvNode` entries.
+     * @example
+     * ```ts
+     * import { parseDocument } from "vael:dotenv";
+     *
+     * const doc = parseDocument("A=1\n");
+     * console.log(doc.toArray().length); // 1
+     * ```
+     * @since 0.0.0-alpha.8
+     */
+    toArray(): DotenvNode[];
+
+    /**
+     * Return the value assigned to `key`, or `undefined` if absent.
+     *
+     * @param key Variable name.
+     * @returns Value string or `undefined`.
+     * @example
+     * ```ts
+     * import { parseDocument } from "vael:dotenv";
+     *
+     * const doc = parseDocument("HOST=localhost\n");
+     * console.log(doc.get("HOST")); // "localhost"
+     * ```
+     * @since 0.0.0-alpha.8
+     */
+    get(key: string): string | undefined;
+
+    /**
+     * Check whether `key` is defined in this `DotenvDocument`.
+     *
+     * @param key Variable name.
+     * @returns `true` if `key` is present.
+     * @example
+     * ```ts
+     * import { parseDocument } from "vael:dotenv";
+     *
+     * const doc = parseDocument("HOST=localhost\n");
+     * console.log(doc.has("HOST")); // true
+     * ```
+     * @since 0.0.0-alpha.8
+     */
+    has(key: string): boolean;
+
+    /**
+     * Update `key` in place (preserving position and quote style where valid)
+     * or append a new assignment.
+     *
+     * @param key Variable name.
+     * @param value Variable value.
+     * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { parseDocument } from "vael:dotenv";
+     *
+     * const doc = parseDocument("PORT=80\n").set("PORT", "443");
+     * console.log(doc.get("PORT")); // "443"
+     * ```
+     * @since 0.0.0-alpha.8
+     */
+    set(key: string, value: string): this;
+
+    /**
+     * Remove all assignments matching `key` while preserving surrounding comments
+     * and blank lines.
+     *
+     * @param key Variable name to remove.
+     * @returns `true` if `key` was present and removed.
+     * @example
+     * ```ts
+     * import { parseDocument } from "vael:dotenv";
+     *
+     * const doc = parseDocument("A=1\nB=2\n");
+     * console.log(doc.remove("A"), doc.has("A")); // true false
+     * ```
+     * @since 0.0.0-alpha.8
+     */
+    remove(key: string): boolean;
+
+    /**
+     * Return all unique variable keys in insertion order.
+     *
+     * @returns Array of variable names.
+     * @example
+     * ```ts
+     * import { parseDocument } from "vael:dotenv";
+     *
+     * const doc = parseDocument("A=1\nB=2\n");
+     * console.log(doc.keys()); // ["A", "B"]
+     * ```
+     * @since 0.0.0-alpha.8
+     */
+    keys(): string[];
+
+    /**
+     * Return all full-line and inline comments in source order (without leading `#`).
+     *
+     * @returns Array of comment strings.
+     * @example
+     * ```ts
+     * import { parseDocument } from "vael:dotenv";
+     *
+     * const doc = parseDocument("# top\nA=1 # side\n");
+     * console.log(doc.comments()); // ["top", "side"]
+     * ```
+     * @since 0.0.0-alpha.8
+     */
+    comments(): string[];
+
+    /**
+     * Append a blank line to this `DotenvDocument`.
+     *
+     * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { DotenvDocument } from "vael:dotenv";
+     *
+     * const doc = new DotenvDocument().addComment("env").addBlank().addVariable("A", "1");
+     * console.log(doc.length); // 3
+     * ```
+     * @since 0.0.0-alpha.8
+     */
+    addBlank(): this;
+
+    /**
+     * Append a full-line `#` comment to this `DotenvDocument`.
+     *
+     * @param text Comment text (without leading `#`).
+     * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { DotenvDocument } from "vael:dotenv";
+     *
+     * const doc = new DotenvDocument().addComment("Database settings");
+     * console.log(doc.toString()); // "# Database settings"
+     * ```
+     * @since 0.0.0-alpha.8
+     */
+    addComment(text: string): this;
+
+    /**
+     * Attach an inline comment to the preceding variable assignment, or append
+     * a full-line comment if the previous node is not an assignment.
+     *
+     * @param text Inline comment text (without leading `#`).
+     * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { DotenvDocument } from "vael:dotenv";
+     *
+     * const doc = new DotenvDocument().addVariable("PORT", "8080").addInlineComment("HTTP port");
+     * console.log(doc.toString()); // "PORT=8080 # HTTP port"
+     * ```
+     * @since 0.0.0-alpha.8
+     */
+    addInlineComment(text: string): this;
+
+    /**
+     * Append or update a `KEY=value` assignment, automatically quoting when needed.
+     *
+     * @param key Variable name.
+     * @param value Variable value.
+     * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { DotenvDocument } from "vael:dotenv";
+     *
+     * const doc = new DotenvDocument().addVariable("GREETING", "hello world");
+     * console.log(doc.toString());
+     * ```
+     * @since 0.0.0-alpha.8
+     */
+    addVariable(key: string, value: string): this;
+
+    /**
+     * Append or update an `export KEY=value` assignment.
+     *
+     * @param key Variable name.
+     * @param value Variable value.
+     * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { DotenvDocument } from "vael:dotenv";
+     *
+     * const doc = new DotenvDocument().addExportedVariable("MODE", "prod");
+     * console.log(doc.toString()); // "export MODE=prod"
+     * ```
+     * @since 0.0.0-alpha.8
+     */
+    addExportedVariable(key: string, value: string): this;
+
+    /**
+     * Apply every key from `other` into `this` using `set`.
+     *
+     * @param other Source `DotenvDocument` to merge from.
+     * @returns `this` for chaining.
+     * @example
+     * ```ts
+     * import { parseDocument } from "vael:dotenv";
+     *
+     * const base = parseDocument("A=1\nB=2\n");
+     * const overrides = parseDocument("B=20\nC=30\n");
+     * console.log(base.merge(overrides).toObject());
+     * ```
+     * @since 0.0.0-alpha.8
+     */
+    merge(other: DotenvDocument): this;
+
+    /**
+     * Return the first recoverable parse error in this `DotenvDocument`, or `undefined`
+     * when valid.
+     *
+     * @returns First invalid line diagnostic or `undefined`.
+     * @example
+     * ```ts
+     * import { parseDocument } from "vael:dotenv";
+     *
+     * const doc = parseDocument("OK=1\nnot-an-assignment\n");
+     * console.log(doc.firstInvalid()?.span.line); // 2
+     * ```
+     * @since 0.0.0-alpha.8
+     */
+    firstInvalid(): DotenvInvalid | undefined;
+
+    /**
+     * Return all key-value pairs as a plain object in insertion order.
+     *
+     * @returns Plain object mapping variable names to string values.
+     * @example
+     * ```ts
+     * import { parseDocument } from "vael:dotenv";
+     *
+     * const doc = parseDocument("A=1\nB=2\n");
+     * console.log(doc.toObject()); // { A: "1", B: "2" }
+     * ```
+     * @since 0.0.0-alpha.8
+     */
+    toObject(): Record<string, string>;
+
+    /**
+     * Render this `DotenvDocument` back into dotenv text preserving comments and quotes.
+     *
+     * @returns Serialized dotenv string.
+     * @example
+     * ```ts
+     * import { parseDocument } from "vael:dotenv";
+     *
+     * const doc = parseDocument("# header\nA=1\n");
+     * console.log(doc.toString());
+     * ```
+     * @since 0.0.0-alpha.8
+     */
+    toString(): string;
+
+    /**
+     * Render this `DotenvDocument` with `export ` prefixed on every assignment line.
+     *
+     * @returns Serialized dotenv string with `export` prefixes.
+     * @example
+     * ```ts
+     * import { parseDocument } from "vael:dotenv";
+     *
+     * const doc = parseDocument("A=1\nB=2\n");
+     * console.log(doc.toExports()); // "export A=1\nexport B=2\n"
+     * ```
+     * @since 0.0.0-alpha.8
+     */
+    toExports(): string;
+  }
+
+  /**
+   * Parse dotenv `content` into a plain key-value record without interpolation
+   * or I/O.
+   *
+   * @param content Raw dotenv text.
+   * @returns Parsed key-value record.
+   * @example
+   * ```ts
+   * import { parse } from "vael:dotenv";
+   *
+   * console.log(parse("NAME=vael\nPORT=8080\n"));
+   * ```
+   * @since 0.0.0-alpha.8
+   */
+  export function parse(content: string): Record<string, string>;
+
+  /**
+   * Parse dotenv `content` into a source-preserving `DotenvDocument`.
+   *
+   * @param content Raw dotenv text.
+   * @returns Parsed `DotenvDocument`.
+   * @example
+   * ```ts
+   * import { parseDocument } from "vael:dotenv";
+   *
+   * const doc = parseDocument("# config\nPORT=8080\n");
+   * console.log(doc.get("PORT"));
+   * ```
+   * @since 0.0.0-alpha.8
+   */
+  export function parseDocument(content: string): DotenvDocument;
+
+  /**
+   * Serialize a key-value record or `DotenvDocument` into dotenv text.
+   *
+   * @param data Key-value record (skipping `undefined` values) or `DotenvDocument`.
+   * @returns Serialized dotenv text.
+   * @example
+   * ```ts
+   * import { stringify } from "vael:dotenv";
+   *
+   * console.log(stringify({ HOST: "localhost", PORT: "8080" }));
+   * ```
+   * @since 0.0.0-alpha.8
+   */
+  export function stringify(data: Record<string, string | undefined> | DotenvDocument): string;
+
+  /**
+   * Serialize a `DotenvDocument` into dotenv text.
+   *
+   * @param doc Source `DotenvDocument`.
+   * @returns Serialized dotenv text.
+   * @example
+   * ```ts
+   * import { parseDocument, stringifyDocument } from "vael:dotenv";
+   *
+   * const doc = parseDocument("A=1\n");
+   * console.log(stringifyDocument(doc));
+   * ```
+   * @since 0.0.0-alpha.8
+   */
+  export function stringifyDocument(doc: DotenvDocument): string;
+
+  /**
+   * Expand interpolated variables in `data` against `data` and `vael:env`
+   * without mutating the host environment unless `:=` / `=` explicitly stores.
+   *
+   * @param data Input key-value record.
+   * @param options Optional expansion options.
+   * @returns New expanded key-value record.
+   * @example
+   * ```ts
+   * import { expand } from "vael:dotenv";
+   *
+   * const out = expand({ HOST: "localhost", URL: "http://${HOST}:8080" });
+   * console.log(out.URL); // "http://localhost:8080"
+   * ```
+   * @since 0.0.0-alpha.8
+   */
+  export function expand(
+    data: Record<string, string>,
+    options?: import("vael:env").ExpandOptions,
+  ): Record<string, string>;
+
+  /**
+   * Parse (if string), expand (unless `expand: false`), and load variables into
+   * `vael:env`, respecting `override` (default `false`).
+   *
+   * @param source Raw dotenv text, plain record, or `DotenvDocument`.
+   * @param options Optional load and expansion options.
+   * @returns Loaded (and expanded) key-value record.
+   * @example
+   * ```ts
+   * import { load } from "vael:dotenv";
+   *
+   * const envVars = load("APP_NAME=vael\nAPP_URL=https://${APP_NAME}.dev\n");
+   * console.log(envVars.APP_URL); // "https://vael.dev"
+   * ```
+   * @since 0.0.0-alpha.8
+   */
+  export function load(
+    source: string | Record<string, string> | DotenvDocument,
+    options?: LoadOptions,
+  ): Record<string, string>;
+}

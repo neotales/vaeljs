@@ -207,6 +207,14 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
     if name == vaeljs_builtins::db::MIGRATE_SPECIFIER {
         return Some(vaeljs_builtins::db::MIGRATE_SPECIFIER);
     }
+    #[cfg(feature = "vael-dotenv")]
+    if name == crate::dotenv::SPECIFIER {
+        return Some(crate::dotenv::SPECIFIER);
+    }
+    #[cfg(feature = "vael-env")]
+    if name == crate::env::SPECIFIER {
+        return Some(crate::env::SPECIFIER);
+    }
     #[cfg(feature = "vael-exec")]
     if name == crate::exec::SPECIFIER {
         return Some(crate::exec::SPECIFIER);
@@ -1268,6 +1276,14 @@ impl Loader for FileLoader {
         #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
         if name == vaeljs_builtins::db::MIGRATE_SPECIFIER {
             return Module::declare(ctx.clone(), name, vaeljs_builtins::db::MIGRATE_ESM_SOURCE);
+        }
+        #[cfg(feature = "vael-dotenv")]
+        if name == crate::dotenv::SPECIFIER {
+            return Module::declare_def::<crate::dotenv::DotenvModule, _>(ctx.clone(), name);
+        }
+        #[cfg(feature = "vael-env")]
+        if name == crate::env::SPECIFIER {
+            return Module::declare_def::<crate::env::EnvModule, _>(ctx.clone(), name);
         }
         #[cfg(feature = "vael-exec")]
         if name == crate::exec::SPECIFIER {

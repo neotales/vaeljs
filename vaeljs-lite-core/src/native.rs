@@ -72,7 +72,13 @@ impl Drop for PropertyEnumGuard {
 
 /// Sets `object`'s internal `[[Prototype]]` to `null`.
 #[cfg_attr(
-    not(any(feature = "vael-archive", feature = "vael-fs", feature = "vael-os")),
+    not(any(
+        feature = "vael-archive",
+        feature = "vael-dotenv",
+        feature = "vael-env",
+        feature = "vael-fs",
+        feature = "vael-os"
+    )),
     allow(dead_code)
 )]
 pub(super) fn set_null_proto<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Result<()> {
@@ -93,6 +99,8 @@ pub(super) fn set_null_proto<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Resul
     not(any(
         feature = "vael-archive",
         feature = "vael-crypto",
+        feature = "vael-dotenv",
+        feature = "vael-env",
         feature = "vael-exec",
         feature = "vael-fetch",
         feature = "vael-fs",

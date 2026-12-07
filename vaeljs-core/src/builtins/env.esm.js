@@ -1,0 +1,30 @@
+// The `env` built-in module as seen by `import ... from "vael:env"`.
+const env = Vael.getBuiltInModule("vael:env");
+
+export const get = env.get;
+export const set = env.set;
+export const has = env.has;
+export const remove = env.remove;
+export const toObject = env.toObject;
+export const merge = env.merge;
+export const union = env.union;
+export const proxy = env.proxy;
+export const home = env.home;
+export const hostname = env.hostname;
+export const shell = env.shell;
+export const os = env.os;
+export const user = env.user;
+export const path = env.path;
+export const getPath = env.getPath;
+export const setPath = env.setPath;
+export const splitPath = env.splitPath;
+export const joinPath = env.joinPath;
+export const prependPath = env.prependPath;
+export const appendPath = env.appendPath;
+export const hasPath = env.hasPath;
+export const removePath = env.removePath;
+export const replacePath = env.replacePath;
+export const expand = env.expand;
+export const expandAsync = env.expandAsync;
+export const EnvDiff = env.EnvDiff;
+export const UnpermittedCommandError = env.UnpermittedCommandError;

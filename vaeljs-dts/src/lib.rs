@@ -10,13 +10,13 @@
 //! # Profiles
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
-//!   `console.{log,debug,info,warn,error}`, 41 `vael:*` built-in modules — 38 default
-//!   plus 3 opt-in messaging modules — and 39 `node:*` compatibility modules — 80
+//!   `console.{log,debug,info,warn,error}`, 43 `vael:*` built-in modules — 40 default
+//!   plus 3 opt-in messaging modules — and 39 `node:*` compatibility modules — 82
 //!   modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   32 `vael:*` built-in modules, and 30 `node:*` compatibility modules —
-//!   62 modules total).
+//!   34 `vael:*` built-in modules, and 30 `node:*` compatibility modules —
+//!   64 modules total).
 //!
 //! # Example
 //!
@@ -46,12 +46,12 @@ use std::path::{Component, Path, PathBuf};
 #[non_exhaustive]
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
-    /// methods, 41 `vael:*` built-ins — 38 default + 3 opt-in messaging — and
-    /// 39 `node:*` compatibility modules — 80 modules total).
+    /// methods, 43 `vael:*` built-ins — 40 default + 3 opt-in messaging — and
+    /// 39 `node:*` compatibility modules — 82 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 32 `vael:*` built-ins, and 30
-    /// `node:*` compatibility modules — 62 modules total).
+    /// `console.{log,debug,info,warn,error}`, 34 `vael:*` built-ins, and 30
+    /// `node:*` compatibility modules — 64 modules total).
     Lite,
 }
 
@@ -205,6 +205,8 @@ const VAEL_CRON_DTS: &str = include_str!("../types/vael/cron.d.ts");
 const VAEL_CRYPTO_DTS: &str = include_str!("../types/vael/crypto.d.ts");
 const VAEL_DB_DTS: &str = include_str!("../types/vael/db.d.ts");
 const VAEL_DB_MIGRATE_DTS: &str = include_str!("../types/vael/db/migrate.d.ts");
+const VAEL_DOTENV_DTS: &str = include_str!("../types/vael/dotenv.d.ts");
+const VAEL_ENV_DTS: &str = include_str!("../types/vael/env.d.ts");
 const VAEL_ERROR_DTS: &str = include_str!("../types/vael/error.d.ts");
 const VAEL_EXEC_DTS: &str = include_str!("../types/vael/exec.d.ts");
 const VAEL_FETCH_DTS: &str = include_str!("../types/vael/fetch.d.ts");
@@ -347,6 +349,16 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/db/migrate.d.ts",
         specifier: Some("vael:db/migrate"),
         content: VAEL_DB_MIGRATE_DTS,
+    },
+    DtsFile {
+        path: "vael/dotenv.d.ts",
+        specifier: Some("vael:dotenv"),
+        content: VAEL_DOTENV_DTS,
+    },
+    DtsFile {
+        path: "vael/env.d.ts",
+        specifier: Some("vael:env"),
+        content: VAEL_ENV_DTS,
     },
     DtsFile {
         path: "vael/error.d.ts",
@@ -735,6 +747,16 @@ const LITE_FILES: &[DtsFile] = &[
         path: "vael/crypto.d.ts",
         specifier: Some("vael:crypto"),
         content: VAEL_CRYPTO_DTS,
+    },
+    DtsFile {
+        path: "vael/dotenv.d.ts",
+        specifier: Some("vael:dotenv"),
+        content: VAEL_DOTENV_DTS,
+    },
+    DtsFile {
+        path: "vael/env.d.ts",
+        specifier: Some("vael:env"),
+        content: VAEL_ENV_DTS,
     },
     DtsFile {
         path: "vael/error.d.ts",
@@ -1414,6 +1436,54 @@ const FMT_PRINTF_EXPORTS: ModuleExports = ModuleExports {
 const FMT_STRIP_ANSI_CODE_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:fmt/strip-ansi-code",
     exports: &["stripAnsiCode"],
+    has_default: false,
+};
+
+const DOTENV_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:dotenv",
+    exports: &[
+        "parse",
+        "parseDocument",
+        "stringify",
+        "stringifyDocument",
+        "expand",
+        "load",
+        "DotenvDocument",
+    ],
+    has_default: false,
+};
+
+const ENV_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:env",
+    exports: &[
+        "EnvDiff",
+        "UnpermittedCommandError",
+        "get",
+        "set",
+        "has",
+        "remove",
+        "toObject",
+        "merge",
+        "union",
+        "proxy",
+        "home",
+        "hostname",
+        "shell",
+        "os",
+        "user",
+        "path",
+        "getPath",
+        "setPath",
+        "splitPath",
+        "joinPath",
+        "prependPath",
+        "appendPath",
+        "hasPath",
+        "removePath",
+        "replacePath",
+        "expand",
+        "expandAsync",
+    ],
     has_default: false,
 };
 
@@ -2512,6 +2582,8 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     CRYPTO_EXPORTS,
     DB_EXPORTS,
     DB_MIGRATE_EXPORTS,
+    DOTENV_EXPORTS,
+    ENV_EXPORTS,
     ERROR_EXPORTS,
     EXEC_EXPORTS,
     FETCH_EXPORTS,
@@ -2590,6 +2662,8 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     CONCURRENCY_EXPORTS,
     CONSOLE_EXPORTS,
     CRYPTO_EXPORTS,
+    DOTENV_EXPORTS,
+    ENV_EXPORTS,
     ERROR_EXPORTS,
     EXEC_EXPORTS,
     FETCH_EXPORTS,

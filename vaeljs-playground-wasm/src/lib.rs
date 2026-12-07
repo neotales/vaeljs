@@ -381,6 +381,8 @@ mod tests {
             "vael:assert",
             "vael:concurrency",
             "vael:crypto",
+            "vael:dotenv",
+            "vael:env",
             "vael:error",
             "vael:fmt",
             "vael:fs",
@@ -565,6 +567,47 @@ console.log("playground-wave3-ok");
         }));
         assert_eq!(resp["ok"], true, "{resp}");
         assert_eq!(resp["stdout"], "VAEL\n");
+    }
+
+    #[test]
+    fn env_and_dotenv_are_isolated_and_reject_commands_on_wasm() {
+        let resp = run_req(serde_json::json!({
+            "entry": "/main.ts",
+            "files": {
+                "/main.ts": r#"
+import assert from "vael:assert";
+import * as env from "vael:env";
+import * as dotenv from "vael:dotenv";
+
+const initial = env.toObject();
+assert.strictEquals(Object.prototype.hasOwnProperty.call(initial, "PATH"), false);
+assert.strictEquals(Object.prototype.hasOwnProperty.call(initial, "HOME"), false);
+assert.strictEquals(env.get("PATH"), undefined);
+assert.strictEquals(env.get("HOME"), undefined);
+
+env.set("APP_ENV", "playground");
+assert.strictEquals(env.get("APP_ENV"), "playground");
+assert.strictEquals(env.proxy.APP_ENV, "playground");
+env.prependPath("/opt/bin");
+assert.ok(env.hasPath("/opt/bin"));
+
+const loaded = dotenv.load("GREETING=hello\nMSG=${GREETING}-world\n");
+assert.strictEquals(loaded.MSG, "hello-world");
+assert.strictEquals(env.get("MSG"), "hello-world");
+
+let caughtCode = "";
+try {
+    env.expand("$(echo hi)", { commands: true });
+} catch (err) {
+    caughtCode = err.code;
+}
+assert.strictEquals(caughtCode, "VAEL_UNSUPPORTED_PLATFORM");
+console.log("env-dotenv-playground-ok");
+"#
+            }
+        }));
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["stdout"], "env-dotenv-playground-ok\n");
     }
 
     #[test]

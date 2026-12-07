@@ -3319,6 +3319,8 @@
     // __VAEL_ARCHIVE_IMPL__
     // __VAEL_SLICES_IMPL__
     // __VAEL_DB_IMPL__
+    // __VAEL_ENV_IMPL__
+    // __VAEL_DOTENV_IMPL__
     // __VAEL_EXEC_IMPL__
     // __VAEL_FETCH_IMPL__
     // __VAEL_FMT_IMPL__
@@ -3353,6 +3355,8 @@
         ["vael:cron", cron],
         ["vael:crypto", crypto],
         // __VAEL_DB_REGISTRY_ENTRY__
+        // __VAEL_DOTENV_REGISTRY_ENTRY__
+        // __VAEL_ENV_REGISTRY_ENTRY__
         // __VAEL_ERROR_REGISTRY_ENTRY__
         // __VAEL_EXEC_REGISTRY_ENTRY__
         // __VAEL_FETCH_REGISTRY_ENTRY__

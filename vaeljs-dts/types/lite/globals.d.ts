@@ -109,6 +109,10 @@ interface VaelBuiltInModuleMap {
   "vael:console": typeof import("vael:console")["default"];
   /** Built-in `vael:crypto` module object. @since 0.0.0-alpha.0 */
   "vael:crypto": typeof import("vael:crypto");
+  /** Built-in `vael:dotenv` module object. @since 0.0.0-alpha.8 */
+  "vael:dotenv": typeof import("vael:dotenv");
+  /** Built-in `vael:env` module object. @since 0.0.0-alpha.8 */
+  "vael:env": typeof import("vael:env");
   /** Built-in `vael:error` module object. @since 0.0.0-alpha.5 */
   "vael:error": typeof import("vael:error");
   /** Built-in `vael:exec` module object. @since 0.0.0-alpha.2 */

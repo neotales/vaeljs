@@ -6,6 +6,8 @@
     feature = "vael-concurrency",
     feature = "vael-console",
     feature = "vael-crypto",
+    feature = "vael-dotenv",
+    feature = "vael-env",
     feature = "vael-error",
     feature = "vael-exec",
     feature = "vael-fetch",

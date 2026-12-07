@@ -445,3 +445,57 @@ for (const spec of [
         .run_virtual_file("/main.js")
         .expect("run_virtual_file");
 }
+
+#[cfg(all(
+    feature = "virtual-fs",
+    feature = "vael-env",
+    feature = "vael-dotenv",
+    feature = "vael-assert"
+))]
+#[test]
+fn virtual_fs_isolates_env_and_dotenv_from_host() {
+    use std::collections::BTreeMap;
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "/main.js".to_owned(),
+        br#"
+import * as env from "vael:env";
+import * as dotenv from "vael:dotenv";
+import assert from "vael:assert";
+
+const initial = env.toObject();
+assert(!Object.prototype.hasOwnProperty.call(initial, "PATH"), "host PATH must not leak into virtual-fs env");
+assert(!Object.prototype.hasOwnProperty.call(initial, "HOME"), "host HOME must not leak into virtual-fs env");
+assert(env.get("PATH") === undefined);
+assert(env.get("HOME") === undefined);
+
+const loaded = dotenv.load("GREETING=hello\nMSG=${GREETING}-vfs\n");
+assert(loaded.MSG === "hello-vfs");
+assert(env.get("MSG") === "hello-vfs");
+
+let syncCode = "";
+try {
+    env.expand("$(echo hi)", { commands: true });
+} catch (err) {
+    syncCode = err.code;
+}
+assert(syncCode === "VAEL_UNSUPPORTED_PLATFORM", `expected VAEL_UNSUPPORTED_PLATFORM, got ${syncCode}`);
+
+let asyncCode = "";
+try {
+    await env.expandAsync("$(echo hi)", { commands: true });
+} catch (err) {
+    asyncCode = err.code;
+}
+assert(asyncCode === "VAEL_UNSUPPORTED_PLATFORM", `expected VAEL_UNSUPPORTED_PLATFORM, got ${asyncCode}`);
+"#
+        .to_vec(),
+    );
+
+    let mut runtime =
+        Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files)).expect("runtime");
+    runtime
+        .run_virtual_file("/main.js")
+        .expect("run_virtual_file");
+}

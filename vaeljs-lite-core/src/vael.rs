@@ -58,6 +58,15 @@ pub(super) struct VaelState {
     /// Per-context database connection & transaction registry.
     #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
     pub(super) db_state: RefCell<crate::db::DbState>,
+    /// The frozen public `vael:dotenv` object, when the feature is selected.
+    #[cfg(feature = "vael-dotenv")]
+    pub(super) dotenv: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:env` object, when the feature is selected.
+    #[cfg(feature = "vael-env")]
+    pub(super) env: Option<Persistent<Object<'static>>>,
+    /// Per-runtime isolated environment store for `wasm32` / `virtual-fs`.
+    #[cfg(feature = "vael-env")]
+    pub(super) env_memory: RefCell<vaeljs_std::env::MemoryEnvStore>,
     /// The frozen public `vael:error` object, when selected.
     #[cfg(feature = "vael-error")]
     pub(super) error: Option<Persistent<Object<'static>>>,
@@ -139,6 +148,7 @@ pub(super) struct VaelState {
     #[cfg_attr(
         not(any(
             feature = "vael-ansi",
+            feature = "vael-env",
             feature = "vael-fmt",
             feature = "vael-os",
             feature = "vael-path",
@@ -307,6 +317,12 @@ pub(super) fn install<'js>(
     let chars: Option<Object<'js>> = Some(super::chars::object(ctx)?);
     #[cfg(feature = "vael-error")]
     let error: Option<Object<'js>> = Some(build_error(ctx)?);
+    #[cfg(feature = "vael-env")]
+    let env: Option<Object<'js>> = Some(super::env::object(ctx, in_virtual_fs)?);
+    #[cfg(all(feature = "vael-dotenv", feature = "vael-env"))]
+    let dotenv: Option<Object<'js>> = Some(super::dotenv::object(ctx, env.as_ref())?);
+    #[cfg(all(feature = "vael-dotenv", not(feature = "vael-env")))]
+    let dotenv: Option<Object<'js>> = Some(super::dotenv::object(ctx, None)?);
     #[cfg(feature = "vael-results")]
     let results: Option<Object<'js>> = {
         let error_obj = error.as_ref().ok_or(rquickjs::Error::Unknown)?;
@@ -561,6 +577,16 @@ pub(super) fn install<'js>(
         list.set(index, vaeljs_builtins::db::MIGRATE_SPECIFIER)?;
         index += 1;
     }
+    #[cfg(feature = "vael-dotenv")]
+    if dotenv.is_some() {
+        list.set(index, super::dotenv::SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(feature = "vael-env")]
+    if env.is_some() {
+        list.set(index, super::env::SPECIFIER)?;
+        index += 1;
+    }
     #[cfg(feature = "vael-error")]
     if error.is_some() {
         list.set(index, vaeljs_builtins::error::SPECIFIER)?;
@@ -702,6 +728,12 @@ pub(super) fn install<'js>(
         db_migrate: RefCell::new(None),
         #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
         db_state: RefCell::new(db_state),
+        #[cfg(feature = "vael-dotenv")]
+        dotenv: dotenv.map(|dotenv| Persistent::save(ctx, dotenv)),
+        #[cfg(feature = "vael-env")]
+        env: env.map(|env| Persistent::save(ctx, env)),
+        #[cfg(feature = "vael-env")]
+        env_memory: RefCell::new(vaeljs_std::env::MemoryEnvStore::default()),
         #[cfg(feature = "vael-error")]
         error: error.map(|error| Persistent::save(ctx, error)),
         #[cfg(feature = "vael-crypto")]
@@ -1292,6 +1324,20 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
         };
         return Ok(migrate.clone().restore(&ctx)?.into_value());
     }
+    #[cfg(feature = "vael-dotenv")]
+    if name == super::dotenv::SPECIFIER {
+        let Some(dotenv) = state.dotenv.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(dotenv.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(feature = "vael-env")]
+    if name == super::env::SPECIFIER {
+        let Some(env) = state.env.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(env.clone().restore(&ctx)?.into_value());
+    }
     #[cfg(feature = "vael-error")]
     if name == vaeljs_builtins::error::SPECIFIER {
         let Some(error) = state.error.as_ref() else {
@@ -1485,6 +1531,10 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
         specs.push(vaeljs_builtins::db::SPECIFIER);
         specs.push(vaeljs_builtins::db::MIGRATE_SPECIFIER);
     }
+    #[cfg(feature = "vael-dotenv")]
+    specs.push(super::dotenv::SPECIFIER);
+    #[cfg(feature = "vael-env")]
+    specs.push(super::env::SPECIFIER);
     #[cfg(feature = "vael-error")]
     specs.push(vaeljs_builtins::error::SPECIFIER);
     #[cfg(feature = "vael-exec")]

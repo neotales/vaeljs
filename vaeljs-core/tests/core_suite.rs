@@ -30,6 +30,8 @@ mod crypto_shamir;
     feature = "vael-chars",
     feature = "vael-concurrency",
     feature = "vael-db",
+    feature = "vael-dotenv",
+    feature = "vael-env",
     feature = "vael-error",
     feature = "vael-exec",
     feature = "vael-fetch",

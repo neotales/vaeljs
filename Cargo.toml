@@ -164,6 +164,9 @@ neotales-gotmpl = "=0.0.0-alpha.1"
 neotales-resilience = "=0.0.0-alpha.1"
 neotales-retry = "=0.0.0-alpha.1"
 neotales-sprig = "=0.0.0-alpha.1"
+# Pure environment and dotenv primitives used by `vael:env` and `vael:dotenv`.
+neotales-dotenv = "=0.0.0-alpha.1"
+neotales-env = "=0.0.0-alpha.1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net", "sync", "signal"] }
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }

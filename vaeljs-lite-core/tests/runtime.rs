@@ -72,6 +72,12 @@ fn expected_list() -> (String, usize) {
         entries.push(r#""vael:db""#);
         entries.push(r#""vael:db/migrate""#);
     }
+    if cfg!(feature = "vael-dotenv") {
+        entries.push(r#""vael:dotenv""#);
+    }
+    if cfg!(feature = "vael-env") {
+        entries.push(r#""vael:env""#);
+    }
     if cfg!(feature = "vael-error") {
         entries.push(r#""vael:error""#);
     }

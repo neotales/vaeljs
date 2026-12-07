@@ -1,0 +1,825 @@
+function createVaelEnv(host) {
+    "use strict";
+
+    const makeError = Error;
+    const makeTypeError = TypeError;
+    const makeRangeError = RangeError;
+    const makeProxy = Proxy;
+    const makeRegExp = RegExp;
+    const freeze = Object.freeze;
+    const defineProperty = Object.defineProperty;
+    const objectCreate = Object.create;
+    const objectKeys = Object.keys;
+    const hasOwn = Object.hasOwn;
+    const arrayIsArray = Array.isArray;
+    const numberIsSafeInteger = Number.isSafeInteger;
+    const jsonParse = JSON.parse;
+    const jsonStringify = JSON.stringify;
+    const MAX_COMMAND_TIMEOUT_MS = 86400000;
+    const MAX_COMMAND_MAX_SIZE = 67108864;
+    const URL_LIKE_RE = makeRegExp("^[a-zA-Z][a-zA-Z0-9+.-]*://");
+
+    const hostGet = host.get;
+    const hostSet = host.set;
+    const hostHas = host.has;
+    const hostRemove = host.remove;
+    const hostToObject = host.toObject;
+    const hostMerge = host.merge;
+    const hostUnion = host.union;
+    const hostHome = host.home;
+    const hostHostname = host.hostname;
+    const hostShell = host.shell;
+    const hostOs = host.os;
+    const hostUser = host.user;
+    const hostPath = host.path;
+    const hostSetPath = host.setPath;
+    const hostSplitPath = host.splitPath;
+    const hostJoinPath = host.joinPath;
+    const hostPrependPath = host.prependPath;
+    const hostAppendPath = host.appendPath;
+    const hostHasPath = host.hasPath;
+    const hostRemovePath = host.removePath;
+    const hostReplacePath = host.replacePath;
+    const hostParseTemplate = host.parseTemplate;
+    const hostExecCommandSync = host.execCommandSync;
+    const hostExecCommandAsync = host.execCommandAsync;
+    const hostCommandsUnsupported = host.commandsUnsupported;
+    const hostDiffCreate = host.diffCreate;
+    const hostDiffSet = host.diffSet;
+    const hostDiffUnset = host.diffUnset;
+    const hostDiffPathPrepend = host.diffPathPrepend;
+    const hostDiffPathAppend = host.diffPathAppend;
+    const hostDiffRender = host.diffRender;
+
+    function defineOwn(target, key, value, enumerable, writable) {
+        defineProperty(target, key, {
+            __proto__: null,
+            value,
+            writable,
+            enumerable,
+            configurable: true,
+        });
+    }
+
+    function neutralizeToJson(arr) {
+        defineOwn(arr, "toJSON", undefined, false, true);
+        return arr;
+    }
+
+    class UnpermittedCommandError extends makeError {
+        constructor(command, message) {
+            super(message || "Command substitution is not permitted.");
+            defineOwn(this, "name", "UnpermittedCommandError", false, true);
+            defineOwn(this, "code", "VAEL_ENV_UNPERMITTED_COMMAND", true, false);
+            defineOwn(this, "command", command, true, false);
+        }
+    }
+    freeze(UnpermittedCommandError.prototype);
+    freeze(UnpermittedCommandError);
+
+    function throwOutcome(outcome) {
+        if (outcome.name === "UnpermittedCommandError") {
+            throw new UnpermittedCommandError(outcome.command, outcome.message);
+        }
+        let error;
+        if (outcome.name === "TypeError") {
+            error = new makeTypeError(outcome.message);
+        } else if (outcome.name === "RangeError") {
+            error = new makeRangeError(outcome.message);
+        } else {
+            error = new makeError(outcome.message);
+        }
+        if (hasOwn(outcome, "code") && outcome.code !== undefined) {
+            defineOwn(error, "code", outcome.code, true, true);
+        }
+        throw error;
+    }
+
+    function unwrapValue(outcome) {
+        if (!outcome.ok) throwOutcome(outcome);
+        return outcome.value;
+    }
+
+    function unwrapUnit(outcome) {
+        if (!outcome.ok) throwOutcome(outcome);
+    }
+
+    function requireObject(val, msg) {
+        if (typeof val !== "object" || val === null || arrayIsArray(val)) {
+            throw new makeTypeError(msg);
+        }
+    }
+
+    function collectEntries(values, fnName) {
+        requireObject(values, `${fnName} expects an object`);
+        const keys = objectKeys(values);
+        const out = neutralizeToJson([]);
+        for (let i = 0; i < keys.length; i += 1) {
+            const k = keys[i];
+            const v = values[k];
+            if (v === undefined) {
+                out.push(neutralizeToJson([k, null]));
+            } else if (typeof v === "string") {
+                out.push(neutralizeToJson([k, v]));
+            } else {
+                throw new makeTypeError(`${fnName} values must be string or undefined`);
+            }
+        }
+        return out;
+    }
+
+    function parseAllowedList(rawAllowed) {
+        if (!arrayIsArray(rawAllowed)) {
+            throw new makeTypeError("commands.allowed must be an array");
+        }
+        const out = neutralizeToJson([]);
+        for (let i = 0; i < rawAllowed.length; i += 1) {
+            const entry = rawAllowed[i];
+            if (typeof entry === "string") {
+                out.push(entry);
+            } else if (arrayIsArray(entry)) {
+                const prefix = neutralizeToJson([]);
+                for (let j = 0; j < entry.length; j += 1) {
+                    if (typeof entry[j] !== "string") {
+                        throw new makeTypeError("commands.allowed entries must be strings or string arrays");
+                    }
+                    prefix.push(entry[j]);
+                }
+                out.push(prefix);
+            } else {
+                throw new makeTypeError("commands.allowed entries must be strings or string arrays");
+            }
+        }
+        return out;
+    }
+
+    function parseCommandsOption(rawCommands) {
+        if (rawCommands === undefined || rawCommands === false) {
+            return {
+                __proto__: null,
+                enabled: false,
+                allowed: null,
+                shell: false,
+                timeoutMs: 30000,
+                maxSize: 1048576,
+            };
+        }
+        if (rawCommands === true) {
+            return {
+                __proto__: null,
+                enabled: true,
+                allowed: null,
+                shell: false,
+                timeoutMs: 30000,
+                maxSize: 1048576,
+            };
+        }
+        if (typeof rawCommands !== "object" || rawCommands === null || arrayIsArray(rawCommands)) {
+            throw new makeTypeError("options.commands must be a boolean or object");
+        }
+        let enabled = false;
+        if (hasOwn(rawCommands, "enabled") && rawCommands.enabled !== undefined) {
+            if (typeof rawCommands.enabled !== "boolean") {
+                throw new makeTypeError("commands.enabled must be a boolean");
+            }
+            enabled = rawCommands.enabled;
+        }
+        let shell = false;
+        if (hasOwn(rawCommands, "shell") && rawCommands.shell !== undefined) {
+            if (typeof rawCommands.shell !== "boolean") {
+                throw new makeTypeError("commands.shell must be a boolean");
+            }
+            shell = rawCommands.shell;
+        }
+        let allowed = null;
+        if (hasOwn(rawCommands, "allowed") && rawCommands.allowed !== undefined) {
+            allowed = parseAllowedList(rawCommands.allowed);
+        }
+        if (allowed !== null && shell) {
+            throw new makeTypeError("command substitution cannot combine allowed with shell: true");
+        }
+        let timeoutMs = 30000;
+        if (hasOwn(rawCommands, "timeout") && rawCommands.timeout !== undefined) {
+            if (
+                !numberIsSafeInteger(rawCommands.timeout) ||
+                rawCommands.timeout <= 0 ||
+                rawCommands.timeout > MAX_COMMAND_TIMEOUT_MS
+            ) {
+                throw new makeRangeError(
+                    `commands.timeout must be an integer between 1 and ${MAX_COMMAND_TIMEOUT_MS}`,
+                );
+            }
+            timeoutMs = rawCommands.timeout;
+        }
+        let maxSize = 1048576;
+        if (hasOwn(rawCommands, "maxSize") && rawCommands.maxSize !== undefined) {
+            if (
+                !numberIsSafeInteger(rawCommands.maxSize) ||
+                rawCommands.maxSize <= 0 ||
+                rawCommands.maxSize > MAX_COMMAND_MAX_SIZE
+            ) {
+                throw new makeRangeError(
+                    `commands.maxSize must be an integer between 1 and ${MAX_COMMAND_MAX_SIZE}`,
+                );
+            }
+            maxSize = rawCommands.maxSize;
+        }
+        return {
+            __proto__: null,
+            enabled,
+            allowed,
+            shell,
+            timeoutMs,
+            maxSize,
+        };
+    }
+
+    function parseExpandOptions(options, allowProtocolHandler) {
+        let userGet = null;
+        let userSet = null;
+        let windowsVariables = false;
+        let unixAssignment = true;
+        let protocolHandler = null;
+        let rawCommands;
+
+        if (options !== undefined) {
+            requireObject(options, "options must be an object");
+            if (hasOwn(options, "get") && options.get !== undefined) {
+                if (typeof options.get !== "function") {
+                    throw new makeTypeError("options.get must be a function");
+                }
+                userGet = options.get;
+            }
+            if (hasOwn(options, "set") && options.set !== undefined) {
+                if (typeof options.set !== "function") {
+                    throw new makeTypeError("options.set must be a function");
+                }
+                userSet = options.set;
+            }
+            if (hasOwn(options, "windowsVariables") && options.windowsVariables !== undefined) {
+                if (typeof options.windowsVariables !== "boolean") {
+                    throw new makeTypeError("options.windowsVariables must be a boolean");
+                }
+                windowsVariables = options.windowsVariables;
+            }
+            if (hasOwn(options, "unixAssignment") && options.unixAssignment !== undefined) {
+                if (typeof options.unixAssignment !== "boolean") {
+                    throw new makeTypeError("options.unixAssignment must be a boolean");
+                }
+                unixAssignment = options.unixAssignment;
+            }
+            if (hasOwn(options, "commands")) {
+                rawCommands = options.commands;
+            }
+            if (allowProtocolHandler && hasOwn(options, "protocolHandler") && options.protocolHandler !== undefined) {
+                if (typeof options.protocolHandler !== "function") {
+                    throw new makeTypeError("options.protocolHandler must be a function");
+                }
+                protocolHandler = options.protocolHandler;
+            }
+        }
+
+        const commands = parseCommandsOption(rawCommands);
+        if (commands.enabled && hostCommandsUnsupported) {
+            const err = new makeError("Command substitution is not supported on this platform.");
+            defineOwn(err, "code", "VAEL_UNSUPPORTED_PLATFORM", true, true);
+            throw err;
+        }
+        return {
+            __proto__: null,
+            userGet,
+            userSet,
+            windowsVariables,
+            unixAssignment,
+            commands,
+            protocolHandler,
+        };
+    }
+
+    function evalNodesSync(nodes, ctx) {
+        let out = "";
+        for (let i = 0; i < nodes.length; i += 1) {
+            const node = nodes[i];
+            if (node.kind === "literal") {
+                out += node.text;
+            } else if (node.kind === "winVar") {
+                const v = ctx.readVar(node.name);
+                if (v !== undefined) out += v;
+            } else if (node.kind === "var") {
+                const val = ctx.readVar(node.name);
+                const op = node.op;
+                if (op === "plain") {
+                    if (val !== undefined) out += val;
+                } else if (op === "defaultIfEmpty") {
+                    if (val !== undefined && val !== "") {
+                        out += val;
+                    } else {
+                        out += evalNodesSync(node.operand, ctx);
+                    }
+                } else if (op === "defaultIfUnset") {
+                    if (val !== undefined) {
+                        out += val;
+                    } else {
+                        out += evalNodesSync(node.operand, ctx);
+                    }
+                } else if (op === "assignIfEmpty") {
+                    if (val !== undefined && val !== "") {
+                        out += val;
+                    } else {
+                        const resolved = evalNodesSync(node.operand, ctx);
+                        if (ctx.unixAssignment) {
+                            ctx.writeVar(node.name, resolved);
+                            ctx.extraEnv[node.name] = resolved;
+                        }
+                        out += resolved;
+                    }
+                } else if (op === "assignIfUnset") {
+                    if (val !== undefined) {
+                        out += val;
+                    } else {
+                        const resolved = evalNodesSync(node.operand, ctx);
+                        if (ctx.unixAssignment) {
+                            ctx.writeVar(node.name, resolved);
+                            ctx.extraEnv[node.name] = resolved;
+                        }
+                        out += resolved;
+                    }
+                } else if (op === "errorIfEmpty") {
+                    if (val !== undefined && val !== "") {
+                        out += val;
+                    } else {
+                        const msg = evalNodesSync(node.operand, ctx);
+                        const err = new makeError(
+                            msg === "" ? `${node.name}: parameter null or not set` : msg,
+                        );
+                        defineOwn(err, "code", "VAEL_ENV_REQUIRED", true, true);
+                        throw err;
+                    }
+                } else if (op === "errorIfUnset") {
+                    if (val !== undefined) {
+                        out += val;
+                    } else {
+                        const msg = evalNodesSync(node.operand, ctx);
+                        const err = new makeError(
+                            msg === "" ? `${node.name}: parameter not set` : msg,
+                        );
+                        defineOwn(err, "code", "VAEL_ENV_REQUIRED", true, true);
+                        throw err;
+                    }
+                } else if (op === "altIfNonEmpty") {
+                    if (val !== undefined && val !== "") {
+                        out += evalNodesSync(node.operand, ctx);
+                    }
+                } else if (op === "altIfSet") {
+                    if (val !== undefined) {
+                        out += evalNodesSync(node.operand, ctx);
+                    }
+                }
+            } else if (node.kind === "command") {
+                const argv = neutralizeToJson([]);
+                if (!ctx.commands.shell) {
+                    for (let w = 0; w < node.words.length; w += 1) {
+                        const segs = node.words[w];
+                        let text = "";
+                        for (let s = 0; s < segs.length; s += 1) {
+                            const seg = segs[s];
+                            if (seg.kind === "literal") {
+                                text += seg.text;
+                            } else {
+                                text += evalNodesSync(seg.nodes, ctx);
+                            }
+                        }
+                        argv.push(text);
+                    }
+                }
+                const payload = jsonStringify({
+                    __proto__: null,
+                    argv,
+                    raw: node.raw,
+                    enabled: ctx.commands.enabled,
+                    allowed: ctx.commands.allowed,
+                    shell: ctx.commands.shell,
+                    timeoutMs: ctx.commands.timeoutMs,
+                    maxSize: ctx.commands.maxSize,
+                    extraEnv: ctx.extraEnv,
+                });
+                out += unwrapValue(hostExecCommandSync(payload));
+            }
+        }
+        return out;
+    }
+
+    async function maybeResolveProtocol(val, key, protocolHandler) {
+        if (val !== undefined && val !== "" && protocolHandler !== null && URL_LIKE_RE.test(val)) {
+            const resolved = await protocolHandler(val, key);
+            if (typeof resolved !== "string") {
+                throw new makeTypeError("options.protocolHandler must return a string");
+            }
+            return resolved;
+        }
+        return val;
+    }
+
+    async function evalNodesAsync(nodes, ctx) {
+        let out = "";
+        for (let i = 0; i < nodes.length; i += 1) {
+            const node = nodes[i];
+            if (node.kind === "literal") {
+                out += node.text;
+            } else if (node.kind === "winVar") {
+                const rawVal = await ctx.readVar(node.name);
+                const v = await maybeResolveProtocol(rawVal, node.name, ctx.protocolHandler);
+                if (v !== undefined) out += v;
+            } else if (node.kind === "var") {
+                const rawVal = await ctx.readVar(node.name);
+                const val = await maybeResolveProtocol(rawVal, node.name, ctx.protocolHandler);
+                const op = node.op;
+                if (op === "plain") {
+                    if (val !== undefined) out += val;
+                } else if (op === "defaultIfEmpty") {
+                    if (val !== undefined && val !== "") {
+                        out += val;
+                    } else {
+                        const rawFb = await evalNodesAsync(node.operand, ctx);
+                        out += await maybeResolveProtocol(rawFb, node.name, ctx.protocolHandler);
+                    }
+                } else if (op === "defaultIfUnset") {
+                    if (val !== undefined) {
+                        out += val;
+                    } else {
+                        const rawFb = await evalNodesAsync(node.operand, ctx);
+                        out += await maybeResolveProtocol(rawFb, node.name, ctx.protocolHandler);
+                    }
+                } else if (op === "assignIfEmpty") {
+                    if (val !== undefined && val !== "") {
+                        out += val;
+                    } else {
+                        const rawFb = await evalNodesAsync(node.operand, ctx);
+                        const resolved = await maybeResolveProtocol(
+                            rawFb,
+                            node.name,
+                            ctx.protocolHandler,
+                        );
+                        if (ctx.unixAssignment) {
+                            await ctx.writeVar(node.name, resolved);
+                            ctx.extraEnv[node.name] = resolved;
+                        }
+                        out += resolved;
+                    }
+                } else if (op === "assignIfUnset") {
+                    if (val !== undefined) {
+                        out += val;
+                    } else {
+                        const rawFb = await evalNodesAsync(node.operand, ctx);
+                        const resolved = await maybeResolveProtocol(
+                            rawFb,
+                            node.name,
+                            ctx.protocolHandler,
+                        );
+                        if (ctx.unixAssignment) {
+                            await ctx.writeVar(node.name, resolved);
+                            ctx.extraEnv[node.name] = resolved;
+                        }
+                        out += resolved;
+                    }
+                } else if (op === "errorIfEmpty") {
+                    if (val !== undefined && val !== "") {
+                        out += val;
+                    } else {
+                        const msg = await evalNodesAsync(node.operand, ctx);
+                        const err = new makeError(
+                            msg === "" ? `${node.name}: parameter null or not set` : msg,
+                        );
+                        defineOwn(err, "code", "VAEL_ENV_REQUIRED", true, true);
+                        throw err;
+                    }
+                } else if (op === "errorIfUnset") {
+                    if (val !== undefined) {
+                        out += val;
+                    } else {
+                        const msg = await evalNodesAsync(node.operand, ctx);
+                        const err = new makeError(
+                            msg === "" ? `${node.name}: parameter not set` : msg,
+                        );
+                        defineOwn(err, "code", "VAEL_ENV_REQUIRED", true, true);
+                        throw err;
+                    }
+                } else if (op === "altIfNonEmpty") {
+                    if (val !== undefined && val !== "") {
+                        const rawAlt = await evalNodesAsync(node.operand, ctx);
+                        out += await maybeResolveProtocol(rawAlt, node.name, ctx.protocolHandler);
+                    }
+                } else if (op === "altIfSet") {
+                    if (val !== undefined) {
+                        const rawAlt = await evalNodesAsync(node.operand, ctx);
+                        out += await maybeResolveProtocol(rawAlt, node.name, ctx.protocolHandler);
+                    }
+                }
+            } else if (node.kind === "command") {
+                const argv = neutralizeToJson([]);
+                if (!ctx.commands.shell) {
+                    for (let w = 0; w < node.words.length; w += 1) {
+                        const segs = node.words[w];
+                        let text = "";
+                        for (let s = 0; s < segs.length; s += 1) {
+                            const seg = segs[s];
+                            if (seg.kind === "literal") {
+                                text += seg.text;
+                            } else {
+                                text += await evalNodesAsync(seg.nodes, ctx);
+                            }
+                        }
+                        argv.push(text);
+                    }
+                }
+                const payload = jsonStringify({
+                    __proto__: null,
+                    argv,
+                    raw: node.raw,
+                    enabled: ctx.commands.enabled,
+                    allowed: ctx.commands.allowed,
+                    shell: ctx.commands.shell,
+                    timeoutMs: ctx.commands.timeoutMs,
+                    maxSize: ctx.commands.maxSize,
+                    extraEnv: ctx.extraEnv,
+                });
+                const outcome = jsonParse(await hostExecCommandAsync(payload));
+                out += unwrapValue(outcome);
+            }
+        }
+        return out;
+    }
+
+    function get(key) {
+        return unwrapValue(hostGet(key));
+    }
+
+    function set(key, value) {
+        unwrapUnit(hostSet(key, value));
+    }
+
+    function has(key) {
+        return unwrapValue(hostHas(key));
+    }
+
+    function remove(key) {
+        unwrapUnit(hostRemove(key));
+    }
+
+    function toObject() {
+        return unwrapValue(hostToObject());
+    }
+
+    function merge(values) {
+        const entries = collectEntries(values, "merge");
+        unwrapUnit(hostMerge(jsonStringify(entries)));
+    }
+
+    function union(values) {
+        const entries = collectEntries(values, "union");
+        unwrapUnit(hostUnion(jsonStringify(entries)));
+    }
+
+    const proxy = new makeProxy(objectCreate(null), {
+        get(_target, prop) {
+            if (typeof prop === "symbol") return undefined;
+            return get(prop);
+        },
+        set(_target, prop, value) {
+            if (typeof prop === "symbol") return false;
+            if (value === undefined) {
+                remove(prop);
+                return true;
+            }
+            set(prop, value);
+            return true;
+        },
+        deleteProperty(_target, prop) {
+            if (typeof prop === "symbol") return false;
+            remove(prop);
+            return true;
+        },
+        has(_target, prop) {
+            if (typeof prop === "symbol") return false;
+            return has(prop);
+        },
+        ownKeys() {
+            return objectKeys(toObject());
+        },
+        getOwnPropertyDescriptor(_target, prop) {
+            if (typeof prop === "symbol") return undefined;
+            const value = get(prop);
+            if (value === undefined) return undefined;
+            return {
+                __proto__: null,
+                value,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+            };
+        },
+    });
+
+    function home() {
+        return unwrapValue(hostHome());
+    }
+
+    function hostname() {
+        return unwrapValue(hostHostname());
+    }
+
+    function shell() {
+        return unwrapValue(hostShell());
+    }
+
+    function os() {
+        return unwrapValue(hostOs());
+    }
+
+    function user() {
+        return unwrapValue(hostUser());
+    }
+
+    function path() {
+        return unwrapValue(hostPath());
+    }
+
+    function getPath() {
+        return unwrapValue(hostPath());
+    }
+
+    function setPath(value) {
+        unwrapUnit(hostSetPath(value));
+    }
+
+    function splitPath(value) {
+        return unwrapValue(hostSplitPath(value));
+    }
+
+    function joinPath(entries) {
+        return unwrapValue(hostJoinPath(entries));
+    }
+
+    function prependPath(entry) {
+        unwrapUnit(hostPrependPath(entry));
+    }
+
+    function appendPath(entry) {
+        unwrapUnit(hostAppendPath(entry));
+    }
+
+    function hasPath(entry) {
+        return unwrapValue(hostHasPath(entry));
+    }
+
+    function removePath(entry) {
+        unwrapUnit(hostRemovePath(entry));
+    }
+
+    function replacePath(oldEntry, newEntry) {
+        unwrapUnit(hostReplacePath(oldEntry, newEntry));
+    }
+
+    function expand(template, options) {
+        if (typeof template !== "string") {
+            throw new makeTypeError("template must be a string");
+        }
+        const opts = parseExpandOptions(options, false);
+        const astJson = unwrapValue(
+            hostParseTemplate(template, opts.windowsVariables, opts.commands.enabled),
+        );
+        const ast = jsonParse(astJson);
+        const extraEnv = objectCreate(null);
+        const readVar = (name) => {
+            if (opts.userGet !== null) {
+                const v = opts.userGet(name);
+                if (v !== undefined && typeof v !== "string") {
+                    throw new makeTypeError("options.get must return string or undefined");
+                }
+                return v;
+            }
+            return get(name);
+        };
+        const writeVar = (name, value) => {
+            if (opts.userSet !== null) {
+                opts.userSet(name, value);
+                return;
+            }
+            set(name, value);
+        };
+        return evalNodesSync(ast, {
+            __proto__: null,
+            readVar,
+            writeVar,
+            unixAssignment: opts.unixAssignment,
+            commands: opts.commands,
+            extraEnv,
+        });
+    }
+
+    async function expandAsync(template, options) {
+        if (typeof template !== "string") {
+            throw new makeTypeError("template must be a string");
+        }
+        const opts = parseExpandOptions(options, true);
+        const astJson = unwrapValue(
+            hostParseTemplate(template, opts.windowsVariables, opts.commands.enabled),
+        );
+        const ast = jsonParse(astJson);
+        const extraEnv = objectCreate(null);
+        const readVar = async (name) => {
+            if (opts.userGet !== null) {
+                const v = await opts.userGet(name);
+                if (v !== undefined && typeof v !== "string") {
+                    throw new makeTypeError("options.get must return string or undefined");
+                }
+                return v;
+            }
+            return get(name);
+        };
+        const writeVar = async (name, value) => {
+            if (opts.userSet !== null) {
+                await opts.userSet(name, value);
+                return;
+            }
+            set(name, value);
+        };
+        return evalNodesAsync(ast, {
+            __proto__: null,
+            readVar,
+            writeVar,
+            unixAssignment: opts.unixAssignment,
+            commands: opts.commands,
+            protocolHandler: opts.protocolHandler,
+            extraEnv,
+        });
+    }
+
+    class EnvDiff {
+        #handle;
+
+        constructor() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("EnvDiff constructor takes no arguments");
+            }
+            this.#handle = unwrapValue(hostDiffCreate());
+            freeze(this);
+        }
+
+        set(key, value) {
+            unwrapUnit(hostDiffSet(this.#handle, key, value));
+            return this;
+        }
+
+        unset(key) {
+            unwrapUnit(hostDiffUnset(this.#handle, key));
+            return this;
+        }
+
+        pathPrepend(key, entry) {
+            unwrapUnit(hostDiffPathPrepend(this.#handle, key, entry));
+            return this;
+        }
+
+        pathAppend(key, entry) {
+            unwrapUnit(hostDiffPathAppend(this.#handle, key, entry));
+            return this;
+        }
+
+        render(shellName) {
+            return unwrapValue(hostDiffRender(this.#handle, shellName));
+        }
+    }
+    freeze(EnvDiff.prototype);
+    freeze(EnvDiff);
+
+    return freeze({
+        get,
+        set,
+        has,
+        remove,
+        toObject,
+        merge,
+        union,
+        proxy,
+        home,
+        hostname,
+        shell,
+        os,
+        user,
+        path,
+        getPath,
+        setPath,
+        splitPath,
+        joinPath,
+        prependPath,
+        appendPath,
+        hasPath,
+        removePath,
+        replacePath,
+        expand,
+        expandAsync,
+        EnvDiff,
+        UnpermittedCommandError,
+    });
+}

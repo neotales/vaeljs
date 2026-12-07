@@ -33,6 +33,10 @@ crypto = [
     "dep:thiserror",
     "dep:zeroize",
 ]
+# Pure, zero-I/O dotenv parsing, document editing, and expansion core for `vael:dotenv`.
+dotenv = ["dep:neotales-dotenv"]
+# Environment store, PATH manipulation, expansion, and shell diff core for `vael:env`.
+env = ["dep:indexmap", "dep:neotales-env", "dep:thiserror"]
 # Argv-only synchronous process execution, PATH lookup, and advisory file locking core for `vael:exec`.
 exec = ["dep:libc", "dep:thiserror"]
 # Synchronous SSRF-guarded HTTP fetch and streaming atomic download core for `vael:fetch`.
@@ -69,6 +73,9 @@ cbc = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
+indexmap = { workspace = true, optional = true }
+neotales-dotenv = { workspace = true, optional = true }
+neotales-env = { workspace = true, optional = true }
 neotales-gotmpl = { workspace = true, optional = true }
 neotales-sprig = { workspace = true, optional = true }
 neotales-ssh = { workspace = true, optional = true }
@@ -114,6 +121,14 @@ required-features = ["archive"]
 [[test]]
 name = "fuzz_crypto_envelopes"
 required-features = ["crypto"]
+
+[[test]]
+name = "dotenv"
+required-features = ["dotenv"]
+
+[[test]]
+name = "env"
+required-features = ["env"]
 
 [[test]]
 name = "exec"

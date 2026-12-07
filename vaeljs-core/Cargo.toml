@@ -23,7 +23,7 @@ categories = ["compilers", "web-programming", "asynchronous"]
 # under `vael-slices`, so it is not embedded in a disabled binary. Features are
 # additive and unify across the dependency graph; this is surface selection,
 # not a sandbox.
-default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-db", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-http", "vael-resilience", "vael-results", "vael-slices", "vael-strings", "vael-template", "node-compat", "npm"]
+default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-http", "vael-resilience", "vael-results", "vael-slices", "vael-strings", "vael-template", "node-compat", "npm"]
 # The shared `vael:ansi` module backed by `vaeljs-builtins/ansi`.
 vael-ansi = ["vaeljs-builtins/ansi"]
 # The `vael:archive` hardened archive module (`tar`, `tar.gz`, `tar.zst`, `zip`)
@@ -43,6 +43,12 @@ vael-db-mysql = ["vael-db", "vaeljs-dbapi/mysql"]
 vael-db-mariadb = ["vael-db", "vaeljs-dbapi/mariadb"]
 vael-db-mssql = ["vael-db", "vaeljs-dbapi/mssql"]
 vael-db-all = ["vael-db-postgres", "vael-db-mysql", "vael-db-mariadb", "vael-db-mssql"]
+# The `vael:dotenv` pure dotenv parser, document builder, and expansion module
+# backed by `vaeljs-std/dotenv`. Opt-outable with `--no-default-features`.
+vael-dotenv = ["vaeljs-std/dotenv", "dep:serde_json"]
+# The `vael:env` process/store environment, PATH, expansion, and shell diff
+# module backed by `vaeljs-std/env`. Opt-outable with `--no-default-features`.
+vael-env = ["vaeljs-std/env", "dep:serde", "dep:serde_json"]
 # The shared `vael:error` tagged error and cause-chain module backed by `vaeljs-builtins/error`.
 vael-error = ["vaeljs-builtins/error"]
 # The `vael:exec` argv-only process execution, PATH lookup, and advisory file

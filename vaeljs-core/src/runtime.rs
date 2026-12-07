@@ -1039,6 +1039,10 @@ impl Runtime {
         extensions.push(vaeljs_db::init());
         #[cfg(feature = "vael-db")]
         extensions.push(vaeljs_db_migrate::init());
+        #[cfg(feature = "vael-dotenv")]
+        extensions.push(crate::dotenv::vaeljs_dotenv::init());
+        #[cfg(feature = "vael-env")]
+        extensions.push(crate::env::vaeljs_env::init());
         #[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]
         extensions.push(crate::ansi_fmt::vaeljs_ansi_fmt_env::init());
         #[cfg(feature = "vael-ansi")]

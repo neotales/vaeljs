@@ -1262,6 +1262,12 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
     if cfg!(feature = "vael-db") {
         expected_specifiers.extend(["vael:db", "vael:db/migrate"]);
     }
+    if cfg!(feature = "vael-dotenv") {
+        expected_specifiers.push("vael:dotenv");
+    }
+    if cfg!(feature = "vael-env") {
+        expected_specifiers.push("vael:env");
+    }
     if cfg!(feature = "vael-error") {
         expected_specifiers.push("vael:error");
     }

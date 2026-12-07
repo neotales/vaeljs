@@ -36,6 +36,12 @@ fn expected_specifiers() -> String {
         entries.push("vael:db");
         entries.push("vael:db/migrate");
     }
+    if cfg!(feature = "vael-dotenv") {
+        entries.push("vael:dotenv");
+    }
+    if cfg!(feature = "vael-env") {
+        entries.push("vael:env");
+    }
     if cfg!(feature = "vael-error") {
         entries.push("vael:error");
     }

@@ -1096,8 +1096,14 @@ fn vael_modules_help() -> String {
         "vael:concurrency",
         "vael:console",
         "vael:crypto",
-        "vael:error",
     ]);
+    if cfg!(feature = "vael-dotenv") {
+        modules.push("vael:dotenv");
+    }
+    if cfg!(feature = "vael-env") {
+        modules.push("vael:env");
+    }
+    modules.push("vael:error");
     if cfg!(feature = "vael-exec") {
         modules.push("vael:exec");
     }

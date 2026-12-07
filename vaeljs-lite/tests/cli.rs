@@ -55,6 +55,8 @@ console.log(typeof Vael.getBuiltInModule("vael:archive"));
 console.log(typeof Vael.getBuiltInModule("vael:chars"));
 console.log(typeof Vael.getBuiltInModule("vael:console"));
 console.log(typeof Vael.getBuiltInModule("vael:crypto"));
+console.log(typeof Vael.getBuiltInModule("vael:dotenv"));
+console.log(typeof Vael.getBuiltInModule("vael:env"));
 console.log(typeof Vael.getBuiltInModule("vael:exec"));
 console.log(typeof Vael.getBuiltInModule("vael:fetch"));
 console.log(typeof Vael.getBuiltInModule("vael:fmt"));
@@ -82,6 +84,8 @@ console.log(typeof Vael.getBuiltInModule("vael:uuid"));
     let expected_count = 21
         + usize::from(cfg!(feature = "vael-ansi"))
         + usize::from(cfg!(feature = "vael-archive"))
+        + usize::from(cfg!(feature = "vael-dotenv"))
+        + usize::from(cfg!(feature = "vael-env"))
         + usize::from(cfg!(feature = "vael-exec"))
         + usize::from(cfg!(feature = "vael-fetch"))
         + 6 * usize::from(cfg!(feature = "vael-fmt"))
@@ -92,6 +96,16 @@ console.log(typeof Vael.getBuiltInModule("vael:uuid"));
         "undefined"
     };
     let expected_archive = if cfg!(feature = "vael-archive") {
+        "object"
+    } else {
+        "undefined"
+    };
+    let expected_dotenv = if cfg!(feature = "vael-dotenv") {
+        "object"
+    } else {
+        "undefined"
+    };
+    let expected_env = if cfg!(feature = "vael-env") {
         "object"
     } else {
         "undefined"
@@ -117,7 +131,7 @@ console.log(typeof Vael.getBuiltInModule("vael:uuid"));
         "undefined"
     };
     let expected = format!(
-        "vael-lite\n{expected_count}\ntrue\nundefined\nundefined\n{expected_ansi}\n{expected_archive}\nobject\nobject\nobject\n{expected_exec}\n{expected_fetch}\n{expected_fmt}\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\n{expected_template}\nobject\n"
+        "vael-lite\n{expected_count}\ntrue\nundefined\nundefined\n{expected_ansi}\n{expected_archive}\nobject\nobject\nobject\n{expected_dotenv}\n{expected_env}\n{expected_exec}\n{expected_fetch}\n{expected_fmt}\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\n{expected_template}\nobject\n"
     );
     assert_eq!(stdout(&output), expected);
     assert_eq!(stderr(&output), "");

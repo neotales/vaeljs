@@ -10,6 +10,8 @@
 //!
 //! * `archive` -> [`archive`] (`vael:archive`)
 //! * `crypto` -> [`crypto`] (`vael:crypto`)
+//! * `dotenv` -> [`dotenv`] (`vael:dotenv`)
+//! * `env` -> [`mod@env`] (`vael:env`)
 //! * `exec` -> [`exec`] (`vael:exec`)
 //! * `fetch` -> [`fetch`] (`vael:fetch`)
 //! * `fs` -> [`fs`] (`vael:fs`, `vael:fs/acl`)
@@ -31,6 +33,14 @@ pub mod archive;
 #[cfg(feature = "crypto")]
 #[forbid(unsafe_code)]
 pub mod crypto;
+
+#[cfg(feature = "dotenv")]
+#[forbid(unsafe_code)]
+pub mod dotenv;
+
+#[cfg(feature = "env")]
+#[forbid(unsafe_code)]
+pub mod env;
 
 #[cfg(feature = "exec")]
 pub mod exec;

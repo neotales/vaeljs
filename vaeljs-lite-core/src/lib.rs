@@ -129,6 +129,10 @@ mod chars;
 mod crypto;
 #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
 mod db;
+#[cfg(feature = "vael-dotenv")]
+mod dotenv;
+#[cfg(feature = "vael-env")]
+mod env;
 #[cfg(feature = "vael-exec")]
 mod exec;
 #[cfg(feature = "vael-fetch")]
@@ -141,6 +145,8 @@ mod host_bridge;
 #[cfg(any(
     feature = "vael-archive",
     feature = "vael-crypto",
+    feature = "vael-dotenv",
+    feature = "vael-env",
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",

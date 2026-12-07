@@ -417,6 +417,10 @@ mod crypto_shamir;
 mod db;
 #[cfg(feature = "vael-db")]
 mod db_migrate;
+#[cfg(feature = "vael-dotenv")]
+mod dotenv;
+#[cfg(feature = "vael-env")]
+mod env;
 mod error;
 #[cfg(feature = "vael-exec")]
 mod exec;

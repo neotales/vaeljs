@@ -220,6 +220,26 @@ const DB_IMPL_TOKEN: &str = "// __VAEL_DB_IMPL__";
 /// The marker replaced with the `db` registry entry.
 const DB_REGISTRY_TOKEN: &str = "// __VAEL_DB_REGISTRY_ENTRY__";
 
+/// The marker replaced with the `env` implementation source.
+const ENV_IMPL_TOKEN: &str = "// __VAEL_ENV_IMPL__";
+
+/// The marker replaced with the `env` registry entry.
+const ENV_REGISTRY_TOKEN: &str = "// __VAEL_ENV_REGISTRY_ENTRY__";
+
+/// The `vael:env` factory source, compiled in only when `vael-env` is enabled.
+#[cfg(feature = "vael-env")]
+const ENV_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/env.js"), "\n)");
+
+/// The marker replaced with the `dotenv` implementation source.
+const DOTENV_IMPL_TOKEN: &str = "// __VAEL_DOTENV_IMPL__";
+
+/// The marker replaced with the `dotenv` registry entry.
+const DOTENV_REGISTRY_TOKEN: &str = "// __VAEL_DOTENV_REGISTRY_ENTRY__";
+
+/// The `vael:dotenv` factory source, compiled in only when `vael-dotenv` is enabled.
+#[cfg(feature = "vael-dotenv")]
+const DOTENV_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/dotenv.js"), "\n)");
+
 /// The marker replaced with the `exec` implementation source.
 const EXEC_IMPL_TOKEN: &str = "// __VAEL_EXEC_IMPL__";
 
@@ -434,6 +454,37 @@ pub(crate) fn vael_shim() -> String {
     let shim = shim
         .replace(DB_IMPL_TOKEN, "")
         .replace(DB_REGISTRY_TOKEN, "");
+
+    #[cfg(feature = "vael-env")]
+    let shim = shim
+        .replace(
+            ENV_IMPL_TOKEN,
+            &format!("const envMod = (\n{ENV_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"),
+        )
+        .replace(ENV_REGISTRY_TOKEN, "[\"vael:env\", envMod],");
+    #[cfg(not(feature = "vael-env"))]
+    let shim = shim
+        .replace(ENV_IMPL_TOKEN, "")
+        .replace(ENV_REGISTRY_TOKEN, "");
+
+    #[cfg(feature = "vael-dotenv")]
+    let shim = shim
+        .replace(
+            DOTENV_IMPL_TOKEN,
+            &format!(
+                "const dotenvMod = (\n{DOTENV_IMPL_SOURCE}\n)({{ ops: Deno.core.ops, env: {} }});",
+                if cfg!(feature = "vael-env") {
+                    "envMod"
+                } else {
+                    "null"
+                }
+            ),
+        )
+        .replace(DOTENV_REGISTRY_TOKEN, "[\"vael:dotenv\", dotenvMod],");
+    #[cfg(not(feature = "vael-dotenv"))]
+    let shim = shim
+        .replace(DOTENV_IMPL_TOKEN, "")
+        .replace(DOTENV_REGISTRY_TOKEN, "");
 
     #[cfg(feature = "vael-exec")]
     let shim = shim
@@ -803,6 +854,22 @@ pub(crate) const AMQP_SPECIFIER: &str = "vael:amqp";
 #[cfg(feature = "vael-amqp")]
 const AMQP_MODULE: &str = include_str!("builtins/amqp.esm.js");
 
+/// The canonical module specifier for the `dotenv` built-in.
+#[cfg(feature = "vael-dotenv")]
+pub(crate) const DOTENV_SPECIFIER: &str = vaeljs_std::dotenv::SPECIFIER;
+
+/// The ECMAScript module source served for [`DOTENV_SPECIFIER`].
+#[cfg(feature = "vael-dotenv")]
+const DOTENV_MODULE: &str = include_str!("builtins/dotenv.esm.js");
+
+/// The canonical module specifier for the `env` built-in.
+#[cfg(feature = "vael-env")]
+pub(crate) const ENV_SPECIFIER: &str = vaeljs_std::env::SPECIFIER;
+
+/// The ECMAScript module source served for [`ENV_SPECIFIER`].
+#[cfg(feature = "vael-env")]
+const ENV_MODULE: &str = include_str!("builtins/env.esm.js");
+
 /// The canonical module specifier for the `error` built-in.
 #[cfg(feature = "vael-error")]
 pub(crate) const ERROR_SPECIFIER: &str = vaeljs_builtins::error::SPECIFIER;
@@ -1139,6 +1206,10 @@ const BUILTINS: &[(&str, &str)] = &[
     ("db", DB_SPECIFIER),
     #[cfg(feature = "vael-db")]
     ("db/migrate", DB_MIGRATE_SPECIFIER),
+    #[cfg(feature = "vael-dotenv")]
+    ("dotenv", DOTENV_SPECIFIER),
+    #[cfg(feature = "vael-env")]
+    ("env", ENV_SPECIFIER),
     #[cfg(feature = "vael-error")]
     ("error", ERROR_SPECIFIER),
     #[cfg(feature = "vael-exec")]
@@ -1247,6 +1318,10 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         DB_SPECIFIER => Some(DB_MODULE),
         #[cfg(feature = "vael-db")]
         DB_MIGRATE_SPECIFIER => Some(DB_MIGRATE_MODULE),
+        #[cfg(feature = "vael-dotenv")]
+        DOTENV_SPECIFIER => Some(DOTENV_MODULE),
+        #[cfg(feature = "vael-env")]
+        ENV_SPECIFIER => Some(ENV_MODULE),
         #[cfg(feature = "vael-error")]
         ERROR_SPECIFIER => Some(ERROR_MODULE),
         #[cfg(feature = "vael-exec")]
@@ -1328,7 +1403,8 @@ mod tests {
     use super::{
         ANSI_IMPL_TOKEN, ANSI_REGISTRY_TOKEN, ARCHIVE_IMPL_TOKEN, ARCHIVE_REGISTRY_TOKEN,
         ASSERT_IMPL_TOKEN, CONCURRENCY_IMPL_TOKEN, CONCURRENCY_REGISTRY_TOKEN, DB_IMPL_TOKEN,
-        DB_REGISTRY_TOKEN, ERROR_IMPL_TOKEN, ERROR_REGISTRY_TOKEN, EXEC_IMPL_TOKEN,
+        DB_REGISTRY_TOKEN, DOTENV_IMPL_TOKEN, DOTENV_REGISTRY_TOKEN, ENV_IMPL_TOKEN,
+        ENV_REGISTRY_TOKEN, ERROR_IMPL_TOKEN, ERROR_REGISTRY_TOKEN, EXEC_IMPL_TOKEN,
         EXEC_REGISTRY_TOKEN, FETCH_IMPL_TOKEN, FETCH_REGISTRY_TOKEN, FMT_IMPL_TOKEN,
         FMT_REGISTRY_TOKEN, FS_ACL_IMPL_TOKEN, NATIVE_ENTRIES_TOKEN, NATIVE_STRINGS_TOKEN,
         PATH_IMPL_TOKEN, RESILIENCE_IMPL_TOKEN, RESILIENCE_REGISTRY_TOKEN, RESULTS_IMPL_TOKEN,
@@ -1412,6 +1488,10 @@ mod tests {
         assert!(!shim.contains(SLICES_REGISTRY_TOKEN));
         assert!(!shim.contains(DB_IMPL_TOKEN));
         assert!(!shim.contains(DB_REGISTRY_TOKEN));
+        assert!(!shim.contains(ENV_IMPL_TOKEN));
+        assert!(!shim.contains(ENV_REGISTRY_TOKEN));
+        assert!(!shim.contains(DOTENV_IMPL_TOKEN));
+        assert!(!shim.contains(DOTENV_REGISTRY_TOKEN));
         assert!(!shim.contains(EXEC_IMPL_TOKEN));
         assert!(!shim.contains(EXEC_REGISTRY_TOKEN));
         assert!(!shim.contains(FETCH_IMPL_TOKEN));

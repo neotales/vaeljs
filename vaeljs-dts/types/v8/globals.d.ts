@@ -118,6 +118,10 @@ interface VaelBuiltInModuleMap {
   "vael:db": typeof import("vael:db");
   /** Built-in `vael:db/migrate` module object. @since 0.0.0-alpha.2 */
   "vael:db/migrate": typeof import("vael:db/migrate");
+  /** Built-in `vael:dotenv` module object. @since 0.0.0-alpha.8 */
+  "vael:dotenv": typeof import("vael:dotenv");
+  /** Built-in `vael:env` module object. @since 0.0.0-alpha.8 */
+  "vael:env": typeof import("vael:env");
   /** Built-in `vael:error` module object. @since 0.0.0-alpha.5 */
   "vael:error": typeof import("vael:error");
   /** Built-in `vael:exec` module object. @since 0.0.0-alpha.2 */
