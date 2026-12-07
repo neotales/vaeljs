@@ -16,7 +16,7 @@ Host plugins written against `HostModule`, `HostValue`, `HostError`, `HostMarsha
 | **JS Engine** | V8 (`deno_core 0.413.0`) | QuickJS-NG (`rquickjs 0.15.0`) | QuickJS-NG (`rquickjs 0.15.0`) | QuickJS-NG (`rquickjs 0.15.0`) |
 | **`Vael.engine`** | `"vael"` | `"vael-lite"` | `"vael-lite"` | `"vael-lite"` |
 | **Tokio Dependency** | Always (internal `driver` + `ops` Tokio runtimes) | **Zero Tokio** (`HostReactor` + `Condvar` + `WorkerPool`) | **Opt-in Tokio** (`RuntimeOptions::with_tokio_handle` or lazy runtime) | **Zero Tokio** (`tokio` compiled out) |
-| **Default Built-ins** | `38 vael:*` + `39 node:*` (`77` default; `80` with messaging) | `32 vael:*` + `30 node:*` (`62` default) | `62` default + `vael:db` & `vael:db/migrate` (`sqlite`..`all`) | Up to `27` pure `vael:*` modules (see [Wasm Matrix](#5-explicit-wasm-wasm32-unknown-unknown-compatibility-matrix)) |
+| **Default Built-ins** | `68 vael:*` + `39 node:*` (`107` default; `110` with opt-in messaging) | `62 vael:*` + `30 node:*` (`92` default) | `92` default + `vael:db` & `vael:db/migrate` (`sqlite`..`all`) | Up to `32` pure/VFS `vael:*` modules (see [Wasm Matrix](#5-explicit-wasm-wasm32-unknown-unknown-compatibility-matrix)) |
 | **HTTP Server / Brokers** | `vael:http` (`hyper`), opt-in `vael:{redis,nats,amqp}` | Absent (use V8 or host plugins) | Absent (use V8 or host plugins) | Absent |
 | **Memory Bounds** | `with_memory_limit` (8 MiB floor, V8 heap + 4 MiB grace) | Exact `js_malloc` (`64 KiB` floor) + `with_max_stack_size` | Exact `js_malloc` (`64 KiB` floor) + `with_max_stack_size` | Exact `js_malloc` + `256 KiB` Wasm stack cap |
 | **Loop Budget** | Process / host supervision | `with_interrupt_budget(ticks)` (VM opcode poll counter) | `with_interrupt_budget(ticks)` (VM opcode poll counter) | `with_interrupt_budget(ticks)` |
@@ -183,7 +183,7 @@ Embedders that already run on Tokio or want `vael:db` / `vael:db/migrate` on Qui
 ```toml
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-vaeljs-lite-core = { version = "0.0.0-alpha.7", features = ["vael-db-all"] }
+vaeljs-lite-core = { version = "0.0.0-alpha.8", features = ["vael-db-all"] }
 ```
 
 ```rust,ignore
@@ -253,7 +253,8 @@ Unshipped standalone examples live under `examples/` (excluded from the root Car
 | **`with_memory_limit`** | Yes (8 MiB floor, caveats) | Yes (exact `js_malloc`) | Yes (exact `js_malloc`) | Yes (exact `js_malloc`) | QuickJS bounds every allocation down to 64 KiB; V8 has an 8 MiB floor and monolithic allocation caveat. |
 | **`with_interrupt_budget` / `with_max_stack_size`** | No | Yes | Yes | Yes (256 KiB stack cap) | Deterministic loop/recursion protection without OS threads on `wasm32`. |
 | **`load_file` / `run_file` / `virtual-fs`** | Physical FS only | Physical FS + `virtual-fs` | Physical FS + `virtual-fs` | **`virtual-fs` only** | Physical `std::fs` is unavailable on `wasm32`; `with_virtual_fs` runs `vael:fs` in memory. |
-| **27 pure `vael:*` modules** (`ansi`, `assert`, `chars`, `concurrency`, `console`, `crypto` sync, `error`, `fmt` + 5 subpaths, `fs` via `virtual-fs`, `os`, `os/dirs`, `path`, `resilience`, `resilience/http`, `results`, `slices`, `strings`, `template`, `test`, `uuid`, `uuid/v4`, `uuid/v7`) | Yes | Yes | Yes | Yes | Matches `vaeljs-playground-wasm` (`timers`/`vael:test { timeout }` fail deterministically without native threads). |
+| **32 Wasm-compatible `vael:*` modules** (`ansi`, `assert`, `chars`, `concurrency`, `console`, `crypto` sync, `darwin/plist` [pure byte codec], `dotenv`, `env` [in-memory store, no `$(cmd)`], `error`, `fmt` + 5 subpaths, `fs` via `virtual-fs`, `html`, `os` [pure constants], `os/dirs` [pure path/env resolution], `path`, `resilience`, `resilience/http`, `results`, `slices`, `strings`, `template` [hermetic], `test`, `uuid`, `uuid/v4`, `uuid/v7`, `win32/pe` [pure byte parser]) | Yes | Yes | Yes | Yes | Matches `vaeljs-playground-wasm` (`timers`/`vael:test { timeout }` fail deterministically without native threads; `darwin/plist` FS helpers and `env` `$(cmd)` reject with `VAEL_UNSUPPORTED_PLATFORM`). |
+| **Native-only host OS & platform built-ins** (`vael:os/{release,user,signals,sysinfo,proc,service,keyring}`, `vael:win32/{accounts,cred,env,registry,scheduler,service,shortcut}`, `vael:unix/*`, `vael:linux/*`, `vael:darwin/{keychain,launchd}`, `vael:freebsd/*`) | Yes | Yes | Yes | **No** | Host OS probes, user/group lookups, signal hooks, system services, keyrings, registries, jails, and systemd/launchd are compiled out on `wasm32-unknown-unknown` (`not(target_arch = "wasm32")`). |
 | **Native I/O built-ins** (`timers`, `vael:fs` host, `vael:fs/acl`, `vael:exec`, `vael:fetch`, `vael:ssh`, `vael:archive`) | Yes | Yes (feature-gated) | Yes | **No** | OS threads, sockets, processes, and disk I/O are unavailable on `wasm32-unknown-unknown`. |
 | **`node:*` compatibility (`node-compat`)** | Yes (`39` modules) | Yes (`30` modules) | Yes (`30` modules) | **No** | `vaeljs-node-core` requires native OS/filesystem/process surfaces. |
 | **`vael:db` & `vael:db/migrate`** | Yes (`sqlite`..`all`) | Off (zero-Tokio default) | Yes (`vael-db`..`vael-db-all`) | **No** | Requires Tokio + SQLite/network drivers; compiled out on `wasm32`. |

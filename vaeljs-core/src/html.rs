@@ -1235,7 +1235,8 @@ fn read_token_vec(
     }
     let arr = v8::Local::<v8::Array>::try_from(tokens_val)
         .map_err(|_| BindingError::Type("tokens must be an array of strings"))?;
-    let mut tokens = Vec::with_capacity(arr.length() as usize);
+    let len = arr.length() as usize;
+    let mut tokens = Vec::with_capacity(len.min(1024));
     for i in 0..arr.length() {
         let item = arr
             .get_index(scope, i)

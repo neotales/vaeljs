@@ -90,7 +90,7 @@ vjs-lite types --profile v8 > vjs.d.ts
 * **Manifest discovery (`vael.jsonc`):** Local modules discover `vael.jsonc` upward for `imports` and `workspaces` (including enclosing workspace roots when running inside a member directory) unless `--config <path>` or `--no-config` is passed.
 * **Remote loading (`--allow-remote` / `VAELJS_ALLOW_REMOTE`):** Offline by default. `--allow-remote` (or `VAELJS_ALLOW_REMOTE=1`/`true`) enables `https:`, `gh:`/`github:`, and `jsr:` entrypoints and imports plus online `npm:` registry fetches. `--no-allow-remote` overrides `VAELJS_ALLOW_REMOTE`. Plaintext `http://` and credentialed URLs are rejected.
 * **npm & `package.json`:** Resolves `npm:` specifiers, nearest `package.json` (`dependencies`, `exports`, `#imports`, peer deps), `vael.lock`, and `.npmrc` scoped registries with HTTPS-only Bearer auth via the verified CAS cache with zero `node_modules` and zero lifecycle scripts. Control with `--no-npm`, `--frozen-lockfile`, and `--offline`.
-* **Built-in modules (`62` default):** Exposes `32` `vael:*` specifiers (`vael:ansi`, `vael:archive` sync + async, `vael:assert`, `vael:chars`, `vael:concurrency`, `vael:console`, `vael:crypto` 18 sync + 7 `*Async`, `vael:error`, `vael:exec` sync + async, `vael:fetch` sync + async `fetch`/`download`, `vael:fmt` + 5 subpaths, `vael:fs`, `vael:fs/acl`, `vael:os`, `vael:os/dirs`, `vael:path`, `vael:resilience`, `vael:resilience/http`, `vael:results`, `vael:slices`, `vael:ssh` async + `*Sync`, `vael:strings`, `vael:template`, `vael:test` including `{ timeout }`, `vael:uuid`, `vael:uuid/v4`, `vael:uuid/v7`) and `30` `node:*` compatibility modules (`--no-node-compat` to disable, including `node:timers`, `node:timers/promises`, `node:fs/promises`, async `node:zlib`, async `node:crypto`, and `node:child_process.execFile`).
+* **Built-in modules (`92` default):** Exposes `62` `vael:*` specifiers (`vael:ansi`, `vael:archive` sync + async, `vael:assert`, `vael:chars`, `vael:concurrency`, `vael:console`, `vael:crypto` 18 sync + 7 `*Async`, `vael:darwin/*` [3], `vael:dotenv`, `vael:env`, `vael:error`, `vael:exec` sync + async, `vael:fetch` sync + async `fetch`/`download`, `vael:fmt` + 5 subpaths, `vael:freebsd/*` [2], `vael:fs`, `vael:fs/acl`, `vael:html`, `vael:linux/*` [4], `vael:os`, `vael:os/{dirs,keyring,proc,release,service,signals,sysinfo,user}`, `vael:path`, `vael:resilience`, `vael:resilience/http`, `vael:results`, `vael:slices`, `vael:ssh` async + `*Sync`, `vael:strings`, `vael:template`, `vael:test` including `{ timeout }`, `vael:unix/*` [3], `vael:uuid`, `vael:uuid/v4`, `vael:uuid/v7`, `vael:win32/*` [8]) and `30` `node:*` compatibility modules (`--no-node-compat` to disable, including `node:timers`, `node:timers/promises`, `node:fs/promises`, async `node:zlib`, async `node:crypto`, and `node:child_process.execFile`), plus opt-in `vael:db` & `vael:db/migrate` via `vael-db`..`vael-db-all`.
 * **Exit codes:** `0` on success, `1` on module/test/unsettled/unhandled failure (or when a test file registers no tests), and `2` on startup, flag, manifest, or glob errors.
 
 ## Features
@@ -101,10 +101,21 @@ vjs-lite types --profile v8 > vjs.d.ts
 | --- | --- | --- |
 | `vael-ansi` | Yes | `vael:ansi` terminal styling and color detection. |
 | `vael-archive` | Yes | `vael:archive` hardened `tar`, `tar.gz`, `tar.zst`, and `zip` helpers (8 sync + 4 async). |
+| `vael-darwin-plist` | Yes | Pure-Rust `vael:darwin/plist` XML & binary `bplist00` property list codec. |
+| `vael-darwin` | Yes | All 3 `vael:darwin/*` macOS modules (`keychain`, `launchd`, `plist`). |
+| `vael-dotenv` | Yes | `vael:dotenv` zero-I/O dotenv parser, document builder, and expansion. |
+| `vael-env` | Yes | `vael:env` process/store env store, `PATH` helpers, expansion, and `EnvDiff`. |
 | `vael-exec` | Yes | `vael:exec` argv-only sync + async process execution, `which`, file locks, and `spawn`. |
 | `vael-fetch` | Yes | `vael:fetch` SSRF-guarded sync + async `fetch` and `download` with `AbortSignal`. |
 | `vael-fmt` | Yes | `vael:fmt` and its 5 subpaths (`bytes`, `duration`, `inspect`, `printf`, `strip-ansi-code`). |
+| `vael-freebsd` | Yes | Both `vael:freebsd/*` modules (`jails`, `rc`). |
+| `vael-html` | Yes | `vael:html` synchronous HTML5 parser, CSS selector queries, and DOM manipulation. |
+| `vael-linux` | Yes | All 4 `vael:linux/*` modules (`keyring`, `libsecret`, `mounts`, `systemd`). |
+| `vael-os-facades` | Yes | Cross-platform `vael:os/keyring` and `vael:os/service` facades. |
 | `vael-template` | Yes | `vael:template` Go `text/template` and Sprig helpers. |
+| `vael-unix` | Yes | All 3 `vael:unix/*` POSIX modules (`rlimit`, `signals`, `user`). |
+| `vael-win32-pe` | Yes | Pure-Rust `vael:win32/pe` PE `VS_VERSIONINFO` resource parser. |
+| `vael-win32` | Yes | All 8 `vael:win32/*` Windows host modules and `win32/pe`. |
 | `node-compat` | Yes | `30` `node:*` compatibility modules (including `node:timers*`, `node:fs/promises`, async `zlib`/`crypto`, `child_process.execFile`). |
 | `remote` | Yes | `https:`, `gh:`/`github:`, and `jsr:` remote module loading (`--allow-remote`). |
 | `npm` | Yes | `npm:`, `package.json`, and `vael.lock` CAS resolution (implies `remote`). |

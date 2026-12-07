@@ -387,6 +387,7 @@ declare module "vael:db" {
     /**
      * Render this query for `dialect` (or the bound handle's dialect).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`) when the query AST is incomplete, dialect is invalid, or compilation fails.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -400,6 +401,7 @@ declare module "vael:db" {
     /**
      * Execute and return all matching rows (bounded by `DbQueryOptions`).
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, limit exceeded, or database error.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -414,6 +416,7 @@ declare module "vael:db" {
     /**
      * Execute with `LIMIT 1` and return the first row, or `null`.
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, limit exceeded, or database error.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -443,6 +446,7 @@ declare module "vael:db" {
     /**
      * Execute an `EXISTS (...)` check and return whether at least one row matches.
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, limit exceeded, or database error.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -457,6 +461,7 @@ declare module "vael:db" {
     /**
      * Execute `SELECT COUNT(*)` and return the row count.
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) if combined with explicit projection/`distinct`/CTEs/`groupBy`/`having`/`orderBy`/`limit`/`offset`/lock, or on query failure.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -481,6 +486,7 @@ declare module "vael:db" {
     /**
      * Render this mutation query for `dialect` (or the bound handle's dialect).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`) when the query AST is incomplete, dialect is invalid, or compilation fails.
      * @example
      * ```ts
      * import { insertInto } from "vael:db";
@@ -494,6 +500,7 @@ declare module "vael:db" {
     /**
      * Execute the mutation without `RETURNING` rows and return `{ rowsAffected }`.
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, or database error.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -508,6 +515,7 @@ declare module "vael:db" {
     /**
      * Execute with `RETURNING` and return all affected rows.
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, limit exceeded, or database error.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -522,6 +530,7 @@ declare module "vael:db" {
     /**
      * Execute with `RETURNING` and return the first row, or `null`.
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, limit exceeded, or database error.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -560,6 +569,7 @@ declare module "vael:db" {
     /**
      * Reference an unqualified column in `Row`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, table reference, or argument type.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -623,6 +633,7 @@ declare module "vael:db" {
     /**
      * Reference `EXCLUDED.<column>` (or `VALUES(<column>)` on MySQL/MariaDB) in conflict updates.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -636,6 +647,7 @@ declare module "vael:db" {
     /**
      * Build `lhs = rhs`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -664,6 +676,7 @@ declare module "vael:db" {
     /**
      * Build `lhs <> rhs`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -692,6 +705,7 @@ declare module "vael:db" {
     /**
      * Build `lhs < rhs`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -720,6 +734,7 @@ declare module "vael:db" {
     /**
      * Build `lhs <= rhs`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -748,6 +763,7 @@ declare module "vael:db" {
     /**
      * Alias for `lte(lhs, rhs)`: build `lhs <= rhs`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -764,6 +780,7 @@ declare module "vael:db" {
     /**
      * Build `lhs > rhs`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -792,6 +809,7 @@ declare module "vael:db" {
     /**
      * Build `lhs >= rhs`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -820,6 +838,7 @@ declare module "vael:db" {
     /**
      * Alias for `gte(lhs, rhs)`: build `lhs >= rhs`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -836,6 +855,7 @@ declare module "vael:db" {
     /**
      * Build `lhs LIKE pattern`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -858,6 +878,7 @@ declare module "vael:db" {
     /**
      * Build `lhs NOT LIKE pattern`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -871,6 +892,7 @@ declare module "vael:db" {
     /**
      * Build dialect-portable case-insensitive `ILIKE` (`ILIKE` on PostgreSQL, `LOWER(...) LIKE LOWER(...)` elsewhere).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -893,6 +915,7 @@ declare module "vael:db" {
     /**
      * Alias for `iLike`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -906,6 +929,7 @@ declare module "vael:db" {
     /**
      * Build negated case-insensitive `NOT (lhs ILIKE pattern)`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -919,6 +943,7 @@ declare module "vael:db" {
     /**
      * Alias for `notILike`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -932,6 +957,7 @@ declare module "vael:db" {
     /**
      * Build `column IN (...)` from a value list or scalar subquery.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -961,6 +987,7 @@ declare module "vael:db" {
     /**
      * Alias for `inList`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -977,6 +1004,7 @@ declare module "vael:db" {
     /**
      * Build `column NOT IN (...)` from a value list or scalar subquery.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1006,6 +1034,7 @@ declare module "vael:db" {
     /**
      * Alias for `notInList`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1022,6 +1051,7 @@ declare module "vael:db" {
     /**
      * Build `column IS NULL`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1035,6 +1065,7 @@ declare module "vael:db" {
     /**
      * Build `column IS NOT NULL`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1048,6 +1079,7 @@ declare module "vael:db" {
     /**
      * Build `column BETWEEN low AND high`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1078,6 +1110,7 @@ declare module "vael:db" {
     /**
      * Build `lhs NOT BETWEEN low AND high`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1095,6 +1128,7 @@ declare module "vael:db" {
     /**
      * Combine predicates with logical `AND`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1110,6 +1144,7 @@ declare module "vael:db" {
     /**
      * Combine predicates with logical `OR`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1125,6 +1160,7 @@ declare module "vael:db" {
     /**
      * Negate a predicate with `NOT (...)`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1138,6 +1174,7 @@ declare module "vael:db" {
     /**
      * Build arithmetic addition `(lhs + rhs)`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1151,6 +1188,7 @@ declare module "vael:db" {
     /**
      * Build arithmetic subtraction `(lhs - rhs)`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1164,6 +1202,7 @@ declare module "vael:db" {
     /**
      * Build arithmetic multiplication `(lhs * rhs)`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1177,6 +1216,7 @@ declare module "vael:db" {
     /**
      * Build arithmetic division `(lhs / rhs)`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1190,6 +1230,7 @@ declare module "vael:db" {
     /**
      * Build arithmetic negation `(-expr)`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1203,6 +1244,7 @@ declare module "vael:db" {
     /**
      * Build a validated SQL function call `name(...args)`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1229,6 +1271,7 @@ declare module "vael:db" {
     /**
      * Build `COUNT(*)` or `COUNT(expr)`.
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) if combined with explicit projection/`distinct`/CTEs/`groupBy`/`having`/`orderBy`/`limit`/`offset`/lock, or on query failure.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1242,6 +1285,7 @@ declare module "vael:db" {
     /**
      * Build `SUM(expr)`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1255,6 +1299,7 @@ declare module "vael:db" {
     /**
      * Build `AVG(expr)`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1268,6 +1313,7 @@ declare module "vael:db" {
     /**
      * Build `MIN(expr)`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1281,6 +1327,7 @@ declare module "vael:db" {
     /**
      * Build `MAX(expr)`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1294,6 +1341,7 @@ declare module "vael:db" {
     /**
      * Build `COALESCE(...args)`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1307,6 +1355,7 @@ declare module "vael:db" {
     /**
      * Build a searched `CASE WHEN ... THEN ... [ELSE ...] END` expression.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1328,6 +1377,7 @@ declare module "vael:db" {
     /**
      * Build an `EXISTS (SELECT ...)` predicate.
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, limit exceeded, or database error.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1342,6 +1392,7 @@ declare module "vael:db" {
     /**
      * Embed a scalar `SelectBuilder` as a parenthesized subquery expression.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { func, select } from "vael:db";
@@ -1356,6 +1407,7 @@ declare module "vael:db" {
     /**
      * Embed a validated raw SQL expression fragment (`sql.raw` semantics).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`, `"PARAMETER"`) on invalid input, Proxy value, or out-of-range typed parameter.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1369,6 +1421,7 @@ declare module "vael:db" {
     /**
      * Select a dialect-specific expression with an optional default fallback.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select, sql } from "vael:db";
@@ -1436,6 +1489,7 @@ declare module "vael:db" {
     /**
      * Set or replace the `FROM` table or CTE name.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1452,6 +1506,7 @@ declare module "vael:db" {
     /**
      * Attach a non-recursive Common Table Expression (`WITH name AS (...)`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1466,6 +1521,7 @@ declare module "vael:db" {
     /**
      * Attach a recursive Common Table Expression (`WITH RECURSIVE name AS (...)`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select, sql } from "vael:db";
@@ -1495,6 +1551,7 @@ declare module "vael:db" {
     /**
      * Project one or more columns from `TableRow`. Chained `.select()` calls append items.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, table reference, or argument type.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1570,6 +1627,7 @@ declare module "vael:db" {
     /**
      * Append `table.*` to the projection list.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1583,6 +1641,7 @@ declare module "vael:db" {
     /**
      * Add an `AND` equality condition (`column = value`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1633,6 +1692,7 @@ declare module "vael:db" {
     /**
      * Add an `OR` equality condition (`column = value`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1676,6 +1736,7 @@ declare module "vael:db" {
     /**
      * Add `AND column IN (...)`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1705,6 +1766,7 @@ declare module "vael:db" {
     /**
      * Add `AND column NOT IN (...)`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1734,6 +1796,7 @@ declare module "vael:db" {
     /**
      * Add `AND column IS NULL`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1747,6 +1810,7 @@ declare module "vael:db" {
     /**
      * Add `AND column IS NOT NULL`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1760,6 +1824,7 @@ declare module "vael:db" {
     /**
      * Add `AND column BETWEEN low AND high`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1790,6 +1855,7 @@ declare module "vael:db" {
     /**
      * Add `AND column NOT BETWEEN low AND high`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1820,6 +1886,7 @@ declare module "vael:db" {
     /**
      * Add `AND column LIKE pattern`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1842,6 +1909,7 @@ declare module "vael:db" {
     /**
      * Add dialect-portable case-insensitive `AND column ILIKE pattern`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1864,6 +1932,7 @@ declare module "vael:db" {
     /**
      * Add `AND EXISTS (subquery)`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1878,6 +1947,8 @@ declare module "vael:db" {
     /**
      * Conditionally transform this builder when `condition` is truthy.
      *
+     * @throws {TypeError} when `callback` is not a function.
+     * @throws {DbError} (`"INVALID_PARAM"`) when a callback-built clause is invalid.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1895,6 +1966,7 @@ declare module "vael:db" {
     /**
      * Add an `INNER JOIN table ON ...` clause.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`, `"PARAMETER"`) on invalid input, Proxy value, or out-of-range typed parameter.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1926,6 +1998,7 @@ declare module "vael:db" {
     /**
      * Add an `INNER JOIN table ON ...` clause.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1957,6 +2030,7 @@ declare module "vael:db" {
     /**
      * Add a `LEFT JOIN table ON ...` clause.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -1988,6 +2062,7 @@ declare module "vael:db" {
     /**
      * Add a `RIGHT JOIN table ON ...` clause.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -2019,6 +2094,7 @@ declare module "vael:db" {
     /**
      * Add a `FULL OUTER JOIN table ON ...` clause (unsupported on SQLite/MySQL/MariaDB).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -2050,6 +2126,7 @@ declare module "vael:db" {
     /**
      * Add a `CROSS JOIN table` clause.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -2063,6 +2140,7 @@ declare module "vael:db" {
     /**
      * Append `GROUP BY` columns or expressions.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { func, select } from "vael:db";
@@ -2089,6 +2167,7 @@ declare module "vael:db" {
     /**
      * Add an `AND` `HAVING` predicate.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -2107,6 +2186,7 @@ declare module "vael:db" {
     /**
      * Append an `ORDER BY` term with optional direction and nulls placement (`SQLite`/`PostgreSQL`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -2136,6 +2216,7 @@ declare module "vael:db" {
     /**
      * Append `ORDER BY column ASC` with optional nulls placement (`SQLite`/`PostgreSQL`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -2152,6 +2233,7 @@ declare module "vael:db" {
     /**
      * Append `ORDER BY column DESC` with optional nulls placement (`SQLite`/`PostgreSQL`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -2208,6 +2290,7 @@ declare module "vael:db" {
      * Add row-level `FOR UPDATE` locking (`"update" | "skipLocked" | "nowait"`).
      * Unsupported on SQLite and MSSQL (`DbError` `DATABASE` / `Unsupported`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -2235,6 +2318,7 @@ declare module "vael:db" {
     /**
      * Combine with another query using `UNION`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -2248,6 +2332,7 @@ declare module "vael:db" {
     /**
      * Combine with another query using `UNION ALL`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -2261,6 +2346,7 @@ declare module "vael:db" {
     /**
      * Combine with another query using `INTERSECT`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -2274,6 +2360,7 @@ declare module "vael:db" {
     /**
      * Combine with another query using `EXCEPT`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { select } from "vael:db";
@@ -2287,6 +2374,7 @@ declare module "vael:db" {
     /**
      * Merge per-query execution options (`maxRows`, `maxBytes`, `timeoutMs`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -2305,6 +2393,7 @@ declare module "vael:db" {
      * column value is SQL `NULL` (use `.first()` if you need to distinguish the two).
      *
      * @param column Column name or alias present in `SelectedRow`.
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, limit exceeded, or database error.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -2328,12 +2417,14 @@ declare module "vael:db" {
      * Fetch the scalar value of a `DbColumnRef` from the first matching row
      * (returns `null` both when zero rows matched and when the value is SQL `NULL`).
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, limit exceeded, or database error.
      * @since 0.0.0-alpha.2
      */
     value(column: DbColumnRef): Promise<unknown>;
     /**
      * Fetch an array of scalar values for `column` across all matching rows.
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, limit exceeded, or database error.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -2372,6 +2463,7 @@ declare module "vael:db" {
      * Append one or more rows to insert. Keys set to `undefined` are omitted
      * so database `DEFAULT` values apply, while `null` explicitly binds SQL `NULL`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`, `"DATABASE"` / `InsertArityMismatch`) when row objects are invalid or multi-row columns mismatch.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -2399,6 +2491,7 @@ declare module "vael:db" {
      * Supported on SQLite and PostgreSQL; rejects MySQL/MariaDB/MSSQL with
      * `DbError` (`DATABASE` / `Unsupported`) — use `onDuplicateKeyUpdate()` on MySQL/MariaDB.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -2422,6 +2515,7 @@ declare module "vael:db" {
      * Supported on SQLite and PostgreSQL; rejects MySQL/MariaDB/MSSQL with
      * `DbError` (`DATABASE` / `Unsupported`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { insertInto } from "vael:db";
@@ -2475,6 +2569,7 @@ declare module "vael:db" {
      * Emit MySQL/MariaDB `ON DUPLICATE KEY UPDATE ...`.
      * Rejects other dialects with `DbError` (`DATABASE` / `Unsupported`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { insertInto } from "vael:db";
@@ -2496,6 +2591,7 @@ declare module "vael:db" {
      * Emit `RETURNING` (or MSSQL `OUTPUT INSERTED`) for one or more columns.
      * Note: MySQL does not support `INSERT ... RETURNING`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -2550,6 +2646,7 @@ declare module "vael:db" {
     /**
      * Merge per-query execution options (`maxRows`, `maxBytes`, `timeoutMs`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -2569,6 +2666,7 @@ declare module "vael:db" {
     /**
      * Execute with `RETURNING` and return all inserted rows (`never` unless `.returning*()` was called).
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, limit exceeded, or database error.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -2587,6 +2685,7 @@ declare module "vael:db" {
     /**
      * Execute with `RETURNING` and return the first inserted row or `null` (`never` unless `.returning*()` was called).
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, limit exceeded, or database error.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -2601,6 +2700,7 @@ declare module "vael:db" {
     /**
      * Execute with `RETURNING` and expect one inserted row (`never` unless `.returning*()` was called).
      *
+     * @throws {DbError} (`"CARDINALITY"` / `NoRows` or `TooManyRows`, `"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) unless exactly 1 row matches or on query failure.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -2630,6 +2730,7 @@ declare module "vael:db" {
      * Assign multiple columns (`undefined` keys are skipped for PATCH semantics;
      * `null` explicitly sets SQL `NULL`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -2657,6 +2758,7 @@ declare module "vael:db" {
     /**
      * Add an `AND` equality condition (`column = value`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { update } from "vael:db";
@@ -2708,6 +2810,7 @@ declare module "vael:db" {
     /**
      * Add an `OR` equality condition (`column = value`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { update } from "vael:db";
@@ -2749,6 +2852,7 @@ declare module "vael:db" {
     /**
      * Add `AND column IN (...)`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { update } from "vael:db";
@@ -2778,6 +2882,7 @@ declare module "vael:db" {
     /**
      * Add `AND column NOT IN (...)`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { update } from "vael:db";
@@ -2807,6 +2912,7 @@ declare module "vael:db" {
     /**
      * Add `AND column IS NULL`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { update } from "vael:db";
@@ -2820,6 +2926,7 @@ declare module "vael:db" {
     /**
      * Add `AND column IS NOT NULL`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { update } from "vael:db";
@@ -2833,6 +2940,7 @@ declare module "vael:db" {
     /**
      * Add `AND column BETWEEN low AND high`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { update } from "vael:db";
@@ -2863,6 +2971,7 @@ declare module "vael:db" {
     /**
      * Add `AND column LIKE pattern`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { update } from "vael:db";
@@ -2885,6 +2994,7 @@ declare module "vael:db" {
     /**
      * Add dialect-portable case-insensitive `AND column ILIKE pattern`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { update } from "vael:db";
@@ -2907,6 +3017,8 @@ declare module "vael:db" {
     /**
      * Conditionally transform this builder when `condition` is truthy.
      *
+     * @throws {TypeError} when `callback` is not a function.
+     * @throws {DbError} (`"INVALID_PARAM"`) when a callback-built clause is invalid.
      * @example
      * ```ts
      * import { update } from "vael:db";
@@ -2942,6 +3054,7 @@ declare module "vael:db" {
      * Emit `RETURNING` (or MSSQL `OUTPUT INSERTED`) for one or more columns.
      * Note: MySQL/MariaDB do not support `UPDATE ... RETURNING`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -2996,6 +3109,7 @@ declare module "vael:db" {
     /**
      * Merge per-query execution options (`maxRows`, `maxBytes`, `timeoutMs`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -3016,6 +3130,7 @@ declare module "vael:db" {
     /**
      * Execute with `RETURNING` and return all updated rows (`never` unless `.returning*()` was called).
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, limit exceeded, or database error.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -3030,6 +3145,7 @@ declare module "vael:db" {
     /**
      * Execute with `RETURNING` and return the first updated row or `null` (`never` unless `.returning*()` was called).
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, limit exceeded, or database error.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -3044,6 +3160,7 @@ declare module "vael:db" {
     /**
      * Execute with `RETURNING` and expect one updated row (`never` unless `.returning*()` was called).
      *
+     * @throws {DbError} (`"CARDINALITY"` / `NoRows` or `TooManyRows`, `"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) unless exactly 1 row matches or on query failure.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -3072,6 +3189,7 @@ declare module "vael:db" {
     /**
      * Add an `AND` equality condition (`column = value`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { deleteFrom } from "vael:db";
@@ -3122,6 +3240,7 @@ declare module "vael:db" {
     /**
      * Add an `OR` equality condition (`column = value`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { deleteFrom } from "vael:db";
@@ -3165,6 +3284,7 @@ declare module "vael:db" {
     /**
      * Add `AND column IN (...)`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { deleteFrom } from "vael:db";
@@ -3194,6 +3314,7 @@ declare module "vael:db" {
     /**
      * Add `AND column NOT IN (...)`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { deleteFrom } from "vael:db";
@@ -3223,6 +3344,7 @@ declare module "vael:db" {
     /**
      * Add `AND column IS NULL`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { deleteFrom } from "vael:db";
@@ -3236,6 +3358,7 @@ declare module "vael:db" {
     /**
      * Add `AND column IS NOT NULL`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { deleteFrom } from "vael:db";
@@ -3249,6 +3372,7 @@ declare module "vael:db" {
     /**
      * Add `AND column BETWEEN low AND high`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { deleteFrom } from "vael:db";
@@ -3279,6 +3403,7 @@ declare module "vael:db" {
     /**
      * Add `AND column LIKE pattern`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { deleteFrom } from "vael:db";
@@ -3301,6 +3426,7 @@ declare module "vael:db" {
     /**
      * Add dialect-portable case-insensitive `AND column ILIKE pattern`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { deleteFrom } from "vael:db";
@@ -3323,6 +3449,8 @@ declare module "vael:db" {
     /**
      * Conditionally transform this builder when `condition` is truthy.
      *
+     * @throws {TypeError} when `callback` is not a function.
+     * @throws {DbError} (`"INVALID_PARAM"`) when a callback-built clause is invalid.
      * @example
      * ```ts
      * import { deleteFrom } from "vael:db";
@@ -3357,6 +3485,7 @@ declare module "vael:db" {
      * Emit `RETURNING` (or MSSQL `OUTPUT DELETED`) for one or more columns.
      * Note: MySQL does not support `DELETE ... RETURNING`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -3411,6 +3540,7 @@ declare module "vael:db" {
     /**
      * Merge per-query execution options (`maxRows`, `maxBytes`, `timeoutMs`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -3430,6 +3560,7 @@ declare module "vael:db" {
     /**
      * Execute with `RETURNING` and return all deleted rows (`never` unless `.returning*()` was called).
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, limit exceeded, or database error.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -3444,6 +3575,7 @@ declare module "vael:db" {
     /**
      * Execute with `RETURNING` and return the first deleted row or `null` (`never` unless `.returning*()` was called).
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, limit exceeded, or database error.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -3458,6 +3590,7 @@ declare module "vael:db" {
     /**
      * Execute with `RETURNING` and expect one deleted row (`never` unless `.returning*()` was called).
      *
+     * @throws {DbError} (`"CARDINALITY"` / `NoRows` or `TooManyRows`, `"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) unless exactly 1 row matches or on query failure.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -3480,6 +3613,7 @@ declare module "vael:db" {
     /**
      * Merge per-query execution options (`maxRows`, `maxBytes`, `timeoutMs`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -3494,6 +3628,7 @@ declare module "vael:db" {
     /**
      * Render this template for `dialect` (or the bound handle's dialect).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`) when the query AST is incomplete, dialect is invalid, or compilation fails.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -3508,6 +3643,7 @@ declare module "vael:db" {
     /**
      * Execute the statement without returning rows and return `{ rowsAffected }`.
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, or database error.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -3522,6 +3658,7 @@ declare module "vael:db" {
     /**
      * Execute and return all rows (bounded by `DbQueryOptions`).
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, limit exceeded, or database error.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -3536,6 +3673,7 @@ declare module "vael:db" {
     /**
      * Execute and return the first row, or `null`.
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, limit exceeded, or database error.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -3573,6 +3711,7 @@ declare module "vael:db" {
     /**
      * Build a parameterized `SqlFragment` from a tagged template literal.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) when not called as a tagged template literal or when interpolated values are invalid.
      * @example
      * ```ts
      * import { openSqlite, sql } from "vael:db";
@@ -3588,6 +3727,7 @@ declare module "vael:db" {
     /**
      * Construct a quoted identifier reference (`"name"`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`, `"PARAMETER"`) on invalid input, Proxy value, or out-of-range typed parameter.
      * @example
      * ```ts
      * import { sql } from "vael:db";
@@ -3601,6 +3741,7 @@ declare module "vael:db" {
     /**
      * Construct a table-qualified column reference (`"table"."column"`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, table reference, or argument type.
      * @example
      * ```ts
      * import { sql } from "vael:db";
@@ -3615,6 +3756,7 @@ declare module "vael:db" {
      * Construct a validated raw SQL expression fragment (rejects semicolons and
      * unbalanced parentheses; `?` placeholders must match `params.length`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`, `"PARAMETER"`) on invalid input, Proxy value, or out-of-range typed parameter.
      * @example
      * ```ts
      * import { sql } from "vael:db";
@@ -3629,6 +3771,7 @@ declare module "vael:db" {
     /**
      * Join fragments, identifiers, or parameter values with `separator` (defaults to `", "`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`, `"PARAMETER"`) on invalid input, Proxy value, or out-of-range typed parameter.
      * @example
      * ```ts
      * import { sql } from "vael:db";
@@ -3645,6 +3788,7 @@ declare module "vael:db" {
     /**
      * Bind a non-null UUID (canonical string or 16-byte `Uint8Array`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`, `"PARAMETER"`) on invalid input, Proxy value, or out-of-range typed parameter.
      * @example
      * ```ts
      * import { sql } from "vael:db";
@@ -3668,6 +3812,7 @@ declare module "vael:db" {
     /**
      * Bind a non-null ISO-8601 `DATE` (`YYYY-MM-DD` string or `Date`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`, `"PARAMETER"`) on invalid input, Proxy value, or out-of-range typed parameter.
      * @example
      * ```ts
      * import { sql } from "vael:db";
@@ -3691,6 +3836,7 @@ declare module "vael:db" {
     /**
      * Bind a non-null `TIMESTAMP` (ISO-8601 string, `Date`, or Unix microseconds `bigint`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`, `"PARAMETER"`) on invalid input, Proxy value, or out-of-range typed parameter.
      * @example
      * ```ts
      * import { sql } from "vael:db";
@@ -3714,6 +3860,7 @@ declare module "vael:db" {
     /**
      * Bind a non-null `TIMESTAMPTZ` (ISO-8601 string with offset, `Date`, or Unix microseconds `bigint`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`, `"PARAMETER"`) on invalid input, Proxy value, or out-of-range typed parameter.
      * @example
      * ```ts
      * import { sql } from "vael:db";
@@ -3737,6 +3884,7 @@ declare module "vael:db" {
     /**
      * Bind an exact base-10 `DECIMAL` (`string`, finite `number`, or `bigint`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`, `"PARAMETER"`) on invalid input, Proxy value, or out-of-range typed parameter.
      * @example
      * ```ts
      * import { sql } from "vael:db";
@@ -3760,6 +3908,7 @@ declare module "vael:db" {
     /**
      * Bind an RFC 8259 JSON payload (cannot be `undefined`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`, `"PARAMETER"`) on invalid input, Proxy value, or out-of-range typed parameter.
      * @example
      * ```ts
      * import { sql } from "vael:db";
@@ -3789,6 +3938,7 @@ declare module "vael:db" {
     /**
      * Start a fluent `SELECT` query against `table` (a schema table, CTE name, or `DbTableRef`).
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, expression, Proxy object, or option.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -3815,6 +3965,7 @@ declare module "vael:db" {
     /**
      * Start a fluent `INSERT INTO` query against `table`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, table reference, or argument type.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -3832,6 +3983,7 @@ declare module "vael:db" {
     /**
      * Start a fluent `UPDATE` query against `table`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, table reference, or argument type.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -3849,6 +4001,7 @@ declare module "vael:db" {
     /**
      * Start a fluent `DELETE FROM` query against `table`.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, table reference, or argument type.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -3866,6 +4019,7 @@ declare module "vael:db" {
     /**
      * Build an executable parameterized SQL query from a tagged template.
      *
+     * @throws {DbError} (`"INVALID_PARAM"`) when not called as a tagged template literal or when interpolated values are invalid.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -3896,6 +4050,7 @@ declare module "vael:db" {
     /**
      * Execute a standalone unbound `SelectBuilder` on this handle and return its rows.
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on invalid query, closed handle, or database error.
      * @example
      * ```ts
      * import { openSqlite, select } from "vael:db";
@@ -3933,6 +4088,7 @@ declare module "vael:db" {
      * Execute a standalone unbound mutation builder on this handle, returning
      * `DbExecuteResult` unless `.returning*()` was configured.
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on invalid query, closed handle, or database error.
      * @since 0.0.0-alpha.2
      */
     run<ReturningRow = never>(
@@ -3942,6 +4098,7 @@ declare module "vael:db" {
     /**
      * Execute a standalone `SqlFragment` on this handle and return its rows.
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on invalid query, closed handle, or database error.
      * @since 0.0.0-alpha.2
      */
     run<Row = DbRow>(
@@ -3952,6 +4109,8 @@ declare module "vael:db" {
     /**
      * Execute a raw SQL statement with positional (`?`) or named (`@name`) parameters.
      *
+     * @throws {TypeError} when `sql` is not a string, `SqlFragment`, or mutation builder.
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, or database error.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -3975,6 +4134,8 @@ declare module "vael:db" {
     /**
      * Execute a `SqlFragment` or mutation builder without returning rows.
      *
+     * @throws {TypeError} when `sql` is not a string, `SqlFragment`, or mutation builder.
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, or database error.
      * @since 0.0.0-alpha.2
      */
     execute(
@@ -3990,6 +4151,8 @@ declare module "vael:db" {
      * within `[Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER]` and `bigint`
      * outside it.
      *
+     * @throws {TypeError} when `query` is not a string, `SqlFragment`, or query builder.
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, limit exceeded, or database error.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -4015,6 +4178,8 @@ declare module "vael:db" {
      * Execute a `SqlFragment`, `SelectBuilder`, or `RETURNING` mutation builder
      * and return all matching rows.
      *
+     * @throws {TypeError} when `query` is not a string, `SqlFragment`, or query builder.
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) on closed handle, invalid SQL/params, limit exceeded, or database error.
      * @since 0.0.0-alpha.2
      */
     query<Row = DbRow>(
@@ -4026,6 +4191,8 @@ declare module "vael:db" {
      * Query at most one row, or `null` when no row matched.
      * Rejects with `code === "CARDINALITY"` if more than one row matched.
      *
+     * @throws {TypeError} when `query` is not a string, `SqlFragment`, or query builder.
+     * @throws {DbError} (`"CARDINALITY"`, `"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) if more than 1 row matches or on query failure.
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -4049,6 +4216,8 @@ declare module "vael:db" {
      * Execute a `SqlFragment`, `SelectBuilder`, or `RETURNING` mutation builder
      * and return at most one row (`null` if none, `CARDINALITY` if >1).
      *
+     * @throws {TypeError} when `query` is not a string, `SqlFragment`, or query builder.
+     * @throws {DbError} (`"CARDINALITY"`, `"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"PARAMETER"`, `"DATABASE"`) if more than 1 row matches or on query failure.
      * @since 0.0.0-alpha.2
      */
     queryOne<Row = DbRow>(
@@ -4060,6 +4229,7 @@ declare module "vael:db" {
      * Close a pool handle and wait for worker cleanup (idempotent).
      * On a `Transaction`, calling `close()` directly throws `DbError` (`code === "SQL"`).
      *
+     * @throws {DbError} (`"SQL"`) when called directly on a `Transaction` handle (idempotent on `Database`).
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -4106,6 +4276,7 @@ declare module "vael:db" {
      * `DbError` (`code === "SQL"`); use nested `sp.savepoint(...)` on the child
      * handle or await sequential calls instead.
      *
+     * @throws {DbError} (`"CLOSED"`, `"INVALID_PARAM"`, `"SQL"`, `"DATABASE"`) on invalid name, overlapping savepoint, max nesting depth (64), or SQL failure (and rethrows callback errors).
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -4140,6 +4311,7 @@ declare module "vael:db" {
      * Nested `transaction()` calls on an active transaction handle always
      * reject with `DbError` (`code === "SQL"`); use `savepoint()` instead.
      *
+     * @throws {DbError} (`"SQL"`) always on an active `Transaction` handle (use `savepoint()` instead).
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -4165,6 +4337,7 @@ declare module "vael:db" {
     /**
      * Execute `fn` inside a database transaction (`COMMIT` on resolve, `ROLLBACK` on reject).
      *
+     * @throws {DbError} (`"CLOSED"`, `"SQL"`, `"DATABASE"`) on closed handle or transaction failure (and rethrows callback errors after `ROLLBACK`).
      * @example
      * ```ts
      * import { openSqlite } from "vael:db";
@@ -4202,6 +4375,7 @@ declare module "vael:db" {
   /**
    * Construct a schema-qualified or aliased table reference.
    *
+   * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, table reference, or argument type.
    * @example
    * ```ts
    * import { select, table } from "vael:db";
@@ -4219,6 +4393,7 @@ declare module "vael:db" {
   /**
    * Construct an explicit SQL column reference (`col("id")` or `col("u", "id")`).
    *
+   * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, table reference, or argument type.
    * @example
    * ```ts
    * import { col, select } from "vael:db";
@@ -4280,6 +4455,7 @@ declare module "vael:db" {
   /**
    * Construct an unbound `SELECT` query builder.
    *
+   * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, table reference, or argument type.
    * @example
    * ```ts
    * import { openSqlite, select } from "vael:db";
@@ -4308,6 +4484,7 @@ declare module "vael:db" {
   /**
    * Construct an unbound `INSERT INTO` query builder.
    *
+   * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, table reference, or argument type.
    * @example
    * ```ts
    * import { insertInto, openSqlite } from "vael:db";
@@ -4327,6 +4504,7 @@ declare module "vael:db" {
   /**
    * Construct an unbound `UPDATE` query builder.
    *
+   * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, table reference, or argument type.
    * @example
    * ```ts
    * import { openSqlite, update } from "vael:db";
@@ -4346,6 +4524,7 @@ declare module "vael:db" {
   /**
    * Construct an unbound `DELETE FROM` query builder.
    *
+   * @throws {DbError} (`"INVALID_PARAM"`) on invalid identifier, table reference, or argument type.
    * @example
    * ```ts
    * import { deleteFrom, openSqlite } from "vael:db";
@@ -4365,6 +4544,7 @@ declare module "vael:db" {
   /**
    * Open a database from a strict configuration object or JSON configuration string.
    *
+   * @throws {DbError} (`"CONFIG"`, `"DRIVER_UNAVAILABLE"`, `"DATABASE"`) on invalid configuration, disabled driver feature, or connection failure.
    * @example
    * ```ts
    * import { open } from "vael:db";
@@ -4402,6 +4582,7 @@ declare module "vael:db" {
   /**
    * Open a SQLite database (defaults to `":memory:"`).
    *
+   * @throws {DbError} (`"CONFIG"`, `"DATABASE"`) on invalid path/config or SQLite open failure.
    * @example
    * ```ts
    * import { openSqlite } from "vael:db";

@@ -7,7 +7,7 @@ By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0cr
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/vaeljs)
 
 - **Erasable TypeScript out of the box:** Run `.ts`, `.mts`, `.js`, and `.mjs` directly without a build step (`enum`, `namespace`, and transforms are rejected; no type-checking).
-- **Explicit `vael:*` standard library:** Canonical specifiers (`vael:http`, `vael:db`, `vael:template`, `vael:fs`, `vael:ssh`, `vael:crypto`, `vael:age`, `vael:cron`, `vael:test`, and more).
+- **Explicit `vael:*` standard library:** Canonical specifiers (`vael:http`, `vael:db`, `vael:template`, `vael:fs`, `vael:ssh`, `vael:crypto`, `vael:age`, `vael:cron`, `vael:env`, `vael:dotenv`, `vael:html`, `vael:test`, and platform `vael:os/*`, `vael:win32/*`, `vael:unix/*`, `vael:linux/*`, `vael:darwin/*`, `vael:freebsd/*`).
 - **Zero-`node_modules` `npm:`, remote & `vael.jsonc`:** Content-verified CAS cache, `vael.lock` v1, `.npmrc` scoped auth (`${ENV_VAR}`), `jsr:` / `gh:` / `https:` imports, `vael.jsonc` workspaces, and zero install scripts across both runtimes.
 - **Opt-outable `node:*` compatibility:** Core `node:*` modules (`39` in `vjs`, `30` in `vjs-lite`) enabled by default (`--no-node-compat` to disable).
 - **Go-style frameworkless web apps:** Immutable `(req, ctx) => Response` handlers over `vael:http` `ServeMux`, SQLite via `vael:db`, and XSS-safe `vael:template`.
@@ -44,9 +44,9 @@ Remote loading (`https:`, `gh:`, `github:`, `jsr:`, and network `npm:` fetches) 
 | **Rust `Vael.engine`** | `"vael"` | `"vael-lite"` |
 | **Erasable `.ts` / `.mts`** | Yes (`deno_ast`) | Yes (`deno_ast`, opt-outable) |
 | **Async I/O, Timers & Server** | Yes (Tokio + Hyper + `vael:http` / `vael:db` / `vael:cron`) | Zero-Tokio `HostReactor` + `WorkerPool` + native timers (`vael:{fetch,ssh,archive,crypto,exec}`, `vael:test { timeout }`, `node:{timers*,fs/promises,zlib,crypto,child_process}`; no `vael:http`/`cron` or default `vael:db`) |
-| **Built-in Modules** | 77 default (`38 vael:*` + `39 node:*`; +3 opt-in `vael:{redis,nats,amqp}`; 80 total) | 62 default (`32 vael:*` + `30 node:*`, opt-outable; +opt-in `vael:db` / `vael:db/migrate`) |
+| **Built-in Modules** | 107 default (`68 vael:*` + `39 node:*`; +3 opt-in `vael:{redis,nats,amqp}`; 110 total) | 92 default (`62 vael:*` + `30 node:*`, opt-outable; +opt-in `vael:db` / `vael:db/migrate`) |
 | **`npm:`, Remote & `vael.jsonc`** | Yes (`npm:`, `jsr:`, `gh:`/`github:`, `https:`, `vael.jsonc`; remote opt-in) | Yes (`npm:`, `jsr:`, `gh:`/`github:`, `https:`, `vael.jsonc`; blocking `ureq` + `rustls`, opt-outable) |
-| **Embedding Footprint** | Full V8 + Tokio + Hyper (`vaeljs-core`, native-only) | Small, zero-V8 / zero-Tokio / zero-Hyper default (`vaeljs-lite-core`), opt-in `tokio-reactor` / `vael-db*`, and `wasm32` support |
+| **Embedding Footprint** | Full V8 + Tokio + Hyper (`vaeljs-core`, native-only) | Small, zero-V8 / zero-Tokio / zero-Hyper default (`vaeljs-lite-core`), opt-in `tokio-reactor` / `vael-db*`, and `wasm32` support (`32 vael:*` modules) |
 
 See [vjs vs vjs-lite](https://vaeljs.com/getting-started/vjs-vs-vjs-lite/) for the complete module and flag matrix, and [`EMBEDDING.md`](EMBEDDING.md#5-explicit-wasm-wasm32-unknown-unknown-compatibility-matrix) for the Rust embedding and Wasm (`wasm32`) compatibility matrix.
 
@@ -65,7 +65,10 @@ Built-ins are imported strictly by canonical `vael:*` or `node:*` specifiers (ba
 | `vael:ssh` | Async-first (`connect` / `conn.exec` / `conn.sftp.*`) and `*Sync` (`connectSync` / `execSync` / `conn.sftp.*Sync`), `agentSocket` / Windows pipe agent, mandatory host trust (`hostKey` / `knownHosts`) | Both | [vael:ssh](https://vaeljs.com/modules/vael-ssh/) |
 | `vael:crypto` | AES-GCM/CBC, SHA-2, HMAC, BLAKE2b/2s/3, PBKDF2, bcrypt, Shamir (18 sync + 7 async) | Both | [vael:crypto](https://vaeljs.com/modules/vael-crypto/) |
 | `vael:age` | X25519 binary age v1 encryption & decryption | `vjs` | [vael:age](https://vaeljs.com/modules/vael-age/) |
-| `vael:os`, `vael:os/dirs`, `vael:path` | Host target constants, OS release probe, XDG/SpecialFolder dirs, and lexical POSIX/Win32 paths | Both | [vael:os](https://vaeljs.com/modules/vael-os/), [vael:path](https://vaeljs.com/modules/vael-path/) |
+| `vael:env`, `vael:dotenv` | Process/store env store, `PATH` helpers, Bash/Win32 expansion, reversible `EnvDiff`, and zero-I/O `.env` parser/editor (`wasm32`: in-memory store, no `$(cmd)`) | Both | [all modules](https://vaeljs.com/modules/overview/) |
+| `vael:html` | Synchronous HTML5 parser, CSS selector queries, and DOM manipulation | Both | [all modules](https://vaeljs.com/modules/overview/) |
+| `vael:os`, `vael:os/*`, `vael:path` | Pure constants (`vael:os`), dirs (`vael:os/dirs`), host OS probes (`release`, `user`, `signals`, `sysinfo`, `proc`, `service`, `keyring`), and lexical POSIX/Win32 paths | Both | [vael:os](https://vaeljs.com/modules/vael-os/), [vael:path](https://vaeljs.com/modules/vael-path/) |
+| `vael:{win32,unix,linux,darwin,freebsd}/*` | Platform modules (20 total): pure-Rust `vael:win32/pe` & `vael:darwin/plist` (Wasm-compatible codecs) plus 18 native-only host OS bindings | Both | [all modules](https://vaeljs.com/modules/overview/) |
 | `vael:chars`, `vael:strings`, `vael:slices` | Unicode char classes, Unicode 16.0 case-folding, live array/char slices | Both | [vael:chars](https://vaeljs.com/modules/vael-chars/), [vael:strings](https://vaeljs.com/modules/vael-strings/), [vael:slices](https://vaeljs.com/modules/vael-slices/) |
 | `vael:test`, `vael:assert` | Registration test runner and structural/Promise assertions | Both | [vael:test](https://vaeljs.com/modules/vael-test/), [vael:assert](https://vaeljs.com/modules/vael-assert/) |
 | `vael:error`, `vael:results` | Tagged errors, cause chains, `Panic`, anti-Thenable `Result` (`Ok`/`Fail`), `gen`/`step`, `tryCatch` | Both | [all modules](https://vaeljs.com/modules/overview/) |
@@ -107,7 +110,7 @@ fn main() -> Result<(), vaeljs_lite_core::Error> {
 }
 ```
 
-Default `vaeljs-lite-core` features include zero-Tokio `HostReactor` + `timers`, `remote` (`ureq` + `rustls`), `npm`, `node-compat`, `typescript`, and `32` `vael:*` modules; opt out with `--no-default-features` or opt in to `tokio-reactor` / `vael-db`..`vael-db-all`. Unshipped standalone embedding examples live in [`examples/embed-v8/`](examples/embed-v8/README.md) (`vaeljs-core`) and `examples/embed-lite-tokio/` (`vaeljs-lite-core` + `tokio-reactor`/`vael-db-all`). See also the [VaelJS Lite Embedding Guide](https://vaeljs.com/guides/embedding-vaeljs-lite/).
+Default `vaeljs-lite-core` features include zero-Tokio `HostReactor` + `timers`, `remote` (`ureq` + `rustls`), `npm`, `node-compat`, `typescript`, and `62` `vael:*` modules (`92` total with `30` `node:*`); opt out with `--no-default-features` or opt in to `tokio-reactor` / `vael-db`..`vael-db-all`. `vaeljs-playground-wasm` exposes `32` `vael:*` modules on `wasm32-unknown-unknown`. Unshipped standalone embedding examples live in [`examples/embed-v8/`](examples/embed-v8/README.md) (`vaeljs-core`) and `examples/embed-lite-tokio/` (`vaeljs-lite-core` + `tokio-reactor`/`vael-db-all`). See also the [VaelJS Lite Embedding Guide](https://vaeljs.com/guides/embedding-vaeljs-lite/).
 
 ## Building & Testing from Source
 

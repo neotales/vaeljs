@@ -13,21 +13,41 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    ignore:
+      # tokio, mio, socket2, deno_core, tempfile, and schannel still pin
+      # windows-sys 0.61.2; bumping earlier violates deny.toml multiple-versions = "deny".
+      - dependency-name: "windows-sys"
+        versions: [">= 0.62.0"]
 
   - package-ecosystem: "cargo"
     directory: "/vaeljs-playground-wasm"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    ignore:
+      # tokio, mio, socket2, deno_core, tempfile, and schannel still pin
+      # windows-sys 0.61.2; bumping earlier violates deny.toml multiple-versions = "deny".
+      - dependency-name: "windows-sys"
+        versions: [">= 0.62.0"]
 
   - package-ecosystem: "cargo"
     directory: "/examples/embed-v8"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    ignore:
+      # tokio, mio, socket2, deno_core, tempfile, and schannel still pin
+      # windows-sys 0.61.2; bumping earlier violates deny.toml multiple-versions = "deny".
+      - dependency-name: "windows-sys"
+        versions: [">= 0.62.0"]
 
   - package-ecosystem: "cargo"
     directory: "/examples/embed-lite-tokio"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    ignore:
+      # tokio, mio, socket2, deno_core, tempfile, and schannel still pin
+      # windows-sys 0.61.2; bumping earlier violates deny.toml multiple-versions = "deny".
+      - dependency-name: "windows-sys"
+        versions: [">= 0.62.0"]

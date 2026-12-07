@@ -147,7 +147,7 @@ fn main() -> Result<(), vaeljs_core::Error> {
 * **V8 + Tokio + Hyper:** Uses `deno_core` (`0.413.0`), owns a multi-thread Tokio driver (for V8 GC tasks, `vael:cron`, `vael:http`, `vael:db`, async `vael:crypto`, async `vael:archive`, async `vael:ssh`, and messaging pools) plus a current-thread Tokio runtime for isolate execution. `Runtime` is single-threaded per isolate and supports either single-shot (`run_file` / `run_url` / `run_source` / `run_tests`) or multi-turn session (`load_file` / `load_source` / `call_function` / `call_export` / `release_function`) execution.
 * **Shared Embedder Host Plugin API:** Shares `HostModule`, `HostValue`, `HostError`, `HostMarshalLimits`, and `JsFunctionHandle` (from [`vaeljs-module-policy`](../vaeljs-module-policy/README.md)) identically with [`vaeljs-lite-core`](../vaeljs-lite-core/README.md). Supports `with_stdout`, `with_stderr`, `with_force_tty`, and non-aborting `with_memory_limit` (`8 MiB` floor, +4 MiB emergency unwind grace returning `Error::MemoryLimitExceeded`). See [`../EMBEDDING.md`](../EMBEDDING.md).
 * **Shared policy & built-ins:** Shares `vaeljs-module-policy`, `vaeljs-builtins`, `vaeljs-std`, `vaeljs-node-core`, `vaeljs-manifest`, `vaeljs-remote`, and `vaeljs-npm` with `vaeljs-lite-core`.
-* **Built-in `vael:*` surface:** Core modules (`vael:age`, `vael:assert`, `vael:console`, `vael:cron`, `vael:crypto` sync + `*Async`, `vael:fs`, `vael:fs/acl`, `vael:os`, `vael:os/dirs`, `vael:path`, `vael:ssh` async-first + `*Sync`, `vael:stdio`, `vael:test`, `vael:uuid`, `vael:uuid/v4`, `vael:uuid/v7`) plus feature-gated `vael:ansi`, `vael:archive`, `vael:chars`, `vael:concurrency`, `vael:db` / `vael:db/migrate`, `vael:error`, `vael:exec`, `vael:fetch`, `vael:fmt` (+ 5 subpaths), `vael:http`, `vael:resilience` / `vael:resilience/http`, `vael:results`, `vael:slices`, `vael:strings`, `vael:template`, and opt-in `vael:redis`, `vael:nats`, `vael:amqp`. Default builds expose `38` `vael:*` and `39` `node:*` compatibility specifiers (`77` default; `80` total with all 3 opt-in messaging modules).
+* **Built-in `vael:*` surface:** Core modules (`vael:age`, `vael:assert`, `vael:console`, `vael:cron`, `vael:crypto` sync + `*Async`, `vael:fs`, `vael:fs/acl`, `vael:os`, `vael:os/{dirs,release,user,signals,sysinfo,proc}`, `vael:path`, `vael:ssh` async-first + `*Sync`, `vael:stdio`, `vael:test`, `vael:uuid`, `vael:uuid/v4`, `vael:uuid/v7`) plus feature-gated `vael:ansi`, `vael:archive`, `vael:chars`, `vael:concurrency`, `vael:darwin/*` (3), `vael:db` / `vael:db/migrate`, `vael:dotenv`, `vael:env`, `vael:error`, `vael:exec`, `vael:fetch`, `vael:fmt` (+ 5 subpaths), `vael:freebsd/*` (2), `vael:html`, `vael:http`, `vael:linux/*` (4), `vael:os/{keyring,service}`, `vael:resilience` / `vael:resilience/http`, `vael:results`, `vael:slices`, `vael:strings`, `vael:template`, `vael:unix/*` (3), `vael:win32/*` (8), and opt-in `vael:redis`, `vael:nats`, `vael:amqp`. Default builds expose `68` `vael:*` and `39` `node:*` compatibility specifiers (`107` default; `110` total with all 3 opt-in messaging modules).
 * **`Vael` global:** Frozen global with `Vael.engine === "vael"`, `Vael.getBuiltInModulesList()`, and `Vael.getBuiltInModule(specifier)`. Canonical `vael:`/`node:` specifiers cannot be shadowed by `vael.jsonc` or `package.json`.
 
 ## Features
@@ -158,17 +158,24 @@ fn main() -> Result<(), vaeljs_core::Error> {
 | `vael-archive` | Yes | `vael:archive` hardened `tar`, `tar.gz`, `tar.zst`, `zip` (8 sync + 4 async). |
 | `vael-chars` | Yes | `vael:chars` Unicode character predicates. |
 | `vael-concurrency` | Yes | `vael:concurrency` structured concurrency, cancellation, and timers (implies `vael-error`, `vael-results`). |
+| `vael-darwin` | Yes | All 3 `vael:darwin/*` macOS Keychain, `launchd`, and property list modules. |
 | `vael-db` | Yes | `vael:db` and `vael:db/migrate` via `vaeljs-dbapi` (SQLite by default). |
 | `vael-db-postgres` | No | Opt-in PostgreSQL driver for `vael:db` (implies `vael-db`). |
 | `vael-db-mysql` | No | Opt-in MySQL driver for `vael:db` (implies `vael-db`). |
 | `vael-db-mariadb` | No | Opt-in MariaDB driver for `vael:db` (implies `vael-db`). |
 | `vael-db-mssql` | No | Opt-in SQL Server driver for `vael:db` (implies `vael-db`). |
 | `vael-db-all` | No | Enables all four network SQL drivers alongside `vael-db`. |
+| `vael-dotenv` | Yes | `vael:dotenv` zero-I/O dotenv parser, document builder, and expansion. |
+| `vael-env` | Yes | `vael:env` process/store env store, `PATH` helpers, expansion, and `EnvDiff`. |
 | `vael-error` | Yes | `vael:error` tagged errors, `Panic`, cause chains, and formatting. |
 | `vael-exec` | Yes | `vael:exec` argv-only process execution, `which`, and file locking. |
 | `vael-fetch` | Yes | `vael:fetch` SSRF-guarded HTTP fetch and atomic streaming download. |
 | `vael-fmt` | Yes | `vael:fmt` and subpaths `bytes`, `duration`, `inspect`, `printf`, `strip-ansi-code`. |
+| `vael-freebsd` | Yes | Both `vael:freebsd/*` jail and `rc.d`/`sysrc` modules. |
+| `vael-html` | Yes | `vael:html` synchronous HTML5 parser, CSS selector queries, and DOM manipulation. |
 | `vael-http` | Yes | `vael:http` Go 1.22+ `ServeMux`, middleware, `.static()`, `serve()`, `.fetch()`. |
+| `vael-linux` | Yes | All 4 `vael:linux/*` libsecret, keyring, mounts, and systemd modules. |
+| `vael-os-facades` | Yes | Cross-platform `vael:os/keyring` and `vael:os/service` facades. |
 | `vael-redis` | No | Opt-in `vael:redis` client via `vaeljs-messaging-core/redis`. |
 | `vael-nats` | No | Opt-in `vael:nats` + JetStream client via `vaeljs-messaging-core/nats`. |
 | `vael-amqp` | No | Opt-in `vael:amqp` 0-9-1 client via `vaeljs-messaging-core/amqp`. |
@@ -178,6 +185,8 @@ fn main() -> Result<(), vaeljs_core::Error> {
 | `vael-slices` | Yes | `vael:slices` live Array/TypedArray/CharSlice views (implies `vael-chars`). |
 | `vael-strings` | Yes | `vael:strings` Unicode 16.0 case-folded search and trimming. |
 | `vael-template` | Yes | `vael:template` Go `text/template` + Sprig helpers. |
+| `vael-unix` | Yes | All 3 `vael:unix/*` POSIX user, signal, and `rlimit` modules. |
+| `vael-win32` | Yes | All 8 `vael:win32/*` host integration and PE metadata modules. |
 | `node-compat` | Yes | 39 `node:*` compatibility modules (`vaeljs-node-core`, `rustls`). |
 | `npm` | Yes | `npm:`, `package.json`, and `vael.lock` v1 CAS resolution (`vaeljs-npm`). |
 | `test-support` | No | Test-only fault-injection and clock hooks (`vaeljs_core::test_support`). |

@@ -262,6 +262,8 @@ declare module "vael:amqp" {
     /**
      * Declare or verify an exchange (`Exchange.Declare`).
      *
+     * @throws {TypeError} on invalid `exchange`, `type`, or `options` types.
+     * @throws {AmqpError} (`"VAEL_AMQP_CLOSED"`, `"VAEL_AMQP_CONFIG"`, `"VAEL_AMQP_TIMEOUT"`, `"VAEL_AMQP_SERVER"`, `"VAEL_AMQP_NOT_FOUND"`, `"VAEL_AMQP_PROTOCOL"`, `"VAEL_AMQP_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:amqp";
@@ -280,6 +282,8 @@ declare module "vael:amqp" {
     /**
      * Delete an exchange (`Exchange.Delete`).
      *
+     * @throws {TypeError} on invalid `exchange` or `options` types.
+     * @throws {AmqpError} (`"VAEL_AMQP_CLOSED"`, `"VAEL_AMQP_CONFIG"`, `"VAEL_AMQP_TIMEOUT"`, `"VAEL_AMQP_SERVER"`, `"VAEL_AMQP_NOT_FOUND"`, `"VAEL_AMQP_PROTOCOL"`, `"VAEL_AMQP_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:amqp";
@@ -294,6 +298,8 @@ declare module "vael:amqp" {
     /**
      * Declare or verify a queue (`Queue.Declare`), returning queue metadata.
      *
+     * @throws {TypeError} on invalid `queue` or `options` types.
+     * @throws {AmqpError} (`"VAEL_AMQP_CLOSED"`, `"VAEL_AMQP_CONFIG"`, `"VAEL_AMQP_TIMEOUT"`, `"VAEL_AMQP_SERVER"`, `"VAEL_AMQP_NOT_FOUND"`, `"VAEL_AMQP_PROTOCOL"`, `"VAEL_AMQP_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:amqp";
@@ -312,6 +318,8 @@ declare module "vael:amqp" {
     /**
      * Delete a queue (`Queue.Delete`), returning purged message count.
      *
+     * @throws {TypeError} on invalid `queue` or `options` types.
+     * @throws {AmqpError} (`"VAEL_AMQP_CLOSED"`, `"VAEL_AMQP_CONFIG"`, `"VAEL_AMQP_TIMEOUT"`, `"VAEL_AMQP_SERVER"`, `"VAEL_AMQP_NOT_FOUND"`, `"VAEL_AMQP_PROTOCOL"`, `"VAEL_AMQP_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:amqp";
@@ -330,6 +338,8 @@ declare module "vael:amqp" {
     /**
      * Bind `queue` to `exchange` using `routingKey` (`Queue.Bind`).
      *
+     * @throws {TypeError} on invalid argument types.
+     * @throws {AmqpError} (`"VAEL_AMQP_CLOSED"`, `"VAEL_AMQP_CONFIG"`, `"VAEL_AMQP_TIMEOUT"`, `"VAEL_AMQP_SERVER"`, `"VAEL_AMQP_NOT_FOUND"`, `"VAEL_AMQP_PROTOCOL"`, `"VAEL_AMQP_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:amqp";
@@ -351,6 +361,9 @@ declare module "vael:amqp" {
     /**
      * Publish a message to `exchange` with `routingKey` (`Basic.Publish`).
      *
+     * @throws {TypeError} on invalid `exchange`, `routingKey`, `content`, or `options` types.
+     * @throws {RangeError} when numeric option fields (`deliveryMode`, `priority`, `timestamp`) are out of range.
+     * @throws {AmqpError} (`"VAEL_AMQP_CLOSED"`, `"VAEL_AMQP_CONFIG"`, `"VAEL_AMQP_LIMIT"`, `"VAEL_AMQP_PROTOCOL"`, `"VAEL_AMQP_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:amqp";
@@ -373,6 +386,8 @@ declare module "vael:amqp" {
     /**
      * Poll a single message from `queue` (`Basic.Get`), or `null` if empty.
      *
+     * @throws {TypeError} on invalid `queue` or `options` types.
+     * @throws {AmqpError} (`"VAEL_AMQP_CLOSED"`, `"VAEL_AMQP_CONFIG"`, `"VAEL_AMQP_TIMEOUT"`, `"VAEL_AMQP_SERVER"`, `"VAEL_AMQP_NOT_FOUND"`, `"VAEL_AMQP_LIMIT"`, `"VAEL_AMQP_PROTOCOL"`, `"VAEL_AMQP_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:amqp";
@@ -391,6 +406,8 @@ declare module "vael:amqp" {
     /**
      * Subscribe a callback consumer (`Basic.Consume`) and resolve with its consumer tag.
      *
+     * @throws {TypeError} when `queue` is not a string, `onMessage` is not a function, or `options` is invalid.
+     * @throws {AmqpError} (`"VAEL_AMQP_CLOSED"`, `"VAEL_AMQP_CONFIG"`, `"VAEL_AMQP_TIMEOUT"`, `"VAEL_AMQP_SERVER"`, `"VAEL_AMQP_NOT_FOUND"`, `"VAEL_AMQP_LIMIT"`, `"VAEL_AMQP_PROTOCOL"`, `"VAEL_AMQP_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:amqp";
@@ -413,6 +430,8 @@ declare module "vael:amqp" {
     /**
      * Cancel an active consumer (`Basic.Cancel`).
      *
+     * @throws {TypeError} when `consumerTag` is not a string.
+     * @throws {AmqpError} (`"VAEL_AMQP_CLOSED"`, `"VAEL_AMQP_TIMEOUT"`, `"VAEL_AMQP_SERVER"`, `"VAEL_AMQP_PROTOCOL"`, `"VAEL_AMQP_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:amqp";
@@ -428,6 +447,9 @@ declare module "vael:amqp" {
     /**
      * Acknowledge one or more deliveries (`Basic.Ack`).
      *
+     * @throws {TypeError} when `deliveryTag` or `multiple` has an invalid type.
+     * @throws {RangeError} when `deliveryTag` is negative or outside valid integer bounds.
+     * @throws {AmqpError} (`"VAEL_AMQP_CLOSED"`, `"VAEL_AMQP_PROTOCOL"`, `"VAEL_AMQP_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:amqp";
@@ -443,6 +465,9 @@ declare module "vael:amqp" {
     /**
      * Negatively acknowledge one or more deliveries (`Basic.Nack`).
      *
+     * @throws {TypeError} when `deliveryTag`, `multiple`, or `requeue` has an invalid type.
+     * @throws {RangeError} when `deliveryTag` is negative or outside valid integer bounds.
+     * @throws {AmqpError} (`"VAEL_AMQP_CLOSED"`, `"VAEL_AMQP_PROTOCOL"`, `"VAEL_AMQP_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:amqp";
@@ -458,6 +483,9 @@ declare module "vael:amqp" {
     /**
      * Configure channel QoS prefetch count (`Basic.Qos`).
      *
+     * @throws {TypeError} when `prefetchCount` or `global` has an invalid type.
+     * @throws {RangeError} when `prefetchCount` is outside `0..=65535`.
+     * @throws {AmqpError} (`"VAEL_AMQP_CLOSED"`, `"VAEL_AMQP_TIMEOUT"`, `"VAEL_AMQP_SERVER"`, `"VAEL_AMQP_PROTOCOL"`, `"VAEL_AMQP_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:amqp";
@@ -508,6 +536,7 @@ declare module "vael:amqp" {
     /**
      * Open a new multiplexed `AmqpChannel` on this connection.
      *
+     * @throws {AmqpError} (`"VAEL_AMQP_CLOSED"`, `"VAEL_AMQP_TIMEOUT"`, `"VAEL_AMQP_LIMIT"`, `"VAEL_AMQP_SERVER"`, `"VAEL_AMQP_PROTOCOL"`, `"VAEL_AMQP_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:amqp";
@@ -553,8 +582,9 @@ declare module "vael:amqp" {
    *
    * @param options AMQP connection configuration.
    * @returns Promise resolving to a connected `AmqpConnection`.
-   * @throws {TypeError} on invalid argument types.
-   * @throws {AmqpError} on connection, authentication, TLS, or timeout failures.
+   * @throws {TypeError} on invalid argument or option types.
+   * @throws {RangeError} when `port`, `heartbeatSecs`, `frameMax`, `connectTimeoutMs`, or `commandTimeoutMs` is out of range.
+   * @throws {AmqpError} (`"VAEL_AMQP_CONFIG"`, `"VAEL_AMQP_CONNECT"`, `"VAEL_AMQP_TLS"`, `"VAEL_AMQP_AUTH"`, `"VAEL_AMQP_TIMEOUT"`, `"VAEL_AMQP_PROTOCOL"`, `"VAEL_AMQP_SERVER"`, `"VAEL_AMQP_IO"`) on connection or handshake failures.
    * @example
    * ```ts
    * import { connect } from "vael:amqp";

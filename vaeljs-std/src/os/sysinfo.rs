@@ -582,10 +582,13 @@ mod platform {
         let mut macs: HashMap<String, String> = HashMap::new();
         let mut cur = head;
         let mut count = 0usize;
-        while !cur.is_null() && count < MAX_NET_INTERFACES {
+        while let Some(node) = ptr::NonNull::new(cur) {
+            if count >= MAX_NET_INTERFACES {
+                break;
+            }
             count += 1;
-            // SAFETY: `cur` is a valid node in the `ifaddrs` list.
-            let ifa = unsafe { ptr::read_unaligned(cur) };
+            // SAFETY: `node` is a valid non-null node in the `ifaddrs` list.
+            let ifa = unsafe { ptr::read_unaligned(node.as_ptr()) };
             cur = ifa.ifa_next;
             if ifa.ifa_name.is_null() || ifa.ifa_addr.is_null() {
                 continue;
@@ -643,10 +646,13 @@ mod platform {
         let mut out: BTreeMap<String, Vec<NetworkInterfaceInfo>> = BTreeMap::new();
         cur = head;
         count = 0;
-        while !cur.is_null() && count < MAX_NET_INTERFACES {
+        while let Some(node) = ptr::NonNull::new(cur) {
+            if count >= MAX_NET_INTERFACES {
+                break;
+            }
             count += 1;
-            // SAFETY: `cur` is a valid node in the `ifaddrs` list.
-            let ifa = unsafe { ptr::read_unaligned(cur) };
+            // SAFETY: `node` is a valid non-null node in the `ifaddrs` list.
+            let ifa = unsafe { ptr::read_unaligned(node.as_ptr()) };
             cur = ifa.ifa_next;
             if ifa.ifa_name.is_null() || ifa.ifa_addr.is_null() {
                 continue;

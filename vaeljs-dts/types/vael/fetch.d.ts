@@ -536,7 +536,7 @@ declare module "vael:fetch" {
    * @param options Optional request method, headers, query, body, and limits.
    * @returns Promise resolving to the buffered `FetchResponse`.
    * @throws {TypeError} on wrong argument types.
-   * @throws {FetchError} on invalid URL/options, SSRF block, timeout, redirect limit, body limit, or network error.
+   * @throws {FetchError} (`"VAEL_FETCH_INVALID_URL"`, `"VAEL_FETCH_INVALID_OPTION"`, `"VAEL_FETCH_SSRF_BLOCKED"`, `"VAEL_FETCH_DNS_TIMEOUT"`, `"VAEL_FETCH_TIMEOUT"`, `"VAEL_FETCH_TOO_MANY_REDIRECTS"`, `"VAEL_FETCH_BODY_TOO_LARGE"`, `"VAEL_FETCH_NETWORK"`, `"VAEL_FETCH_IO"`) on invalid URL/options, SSRF block, timeout, redirect limit, body limit, or network error.
    * @example
    * ```ts
    * import { fetch } from "vael:fetch";
@@ -573,7 +573,7 @@ declare module "vael:fetch" {
    * @param options Optional request method, headers, query, body, and limits.
    * @returns Buffered `FetchResponse`.
    * @throws {TypeError} on wrong argument types.
-   * @throws {FetchError} on invalid URL/options, SSRF block, timeout, redirect limit, body limit, or network error.
+   * @throws {FetchError} (`"VAEL_FETCH_INVALID_URL"`, `"VAEL_FETCH_INVALID_OPTION"`, `"VAEL_FETCH_SSRF_BLOCKED"`, `"VAEL_FETCH_DNS_TIMEOUT"`, `"VAEL_FETCH_TIMEOUT"`, `"VAEL_FETCH_TOO_MANY_REDIRECTS"`, `"VAEL_FETCH_BODY_TOO_LARGE"`, `"VAEL_FETCH_NETWORK"`, `"VAEL_FETCH_IO"`) on invalid URL/options, SSRF block, timeout, redirect limit, body limit, or network error.
    * @example
    * ```ts
    * import { fetchSync } from "vael:fetch";
@@ -610,7 +610,7 @@ declare module "vael:fetch" {
    * @param options Optional headers, timeout, size limit, SHA-256 digest, overwrite, and progress callback.
    * @returns Promise resolving to `DownloadResult` metadata.
    * @throws {TypeError} on wrong argument types.
-   * @throws {FetchError} on invalid URL/options, SSRF block, non-2xx status, checksum mismatch, existing target, or I/O error.
+   * @throws {FetchError} (`"VAEL_FETCH_INVALID_URL"`, `"VAEL_FETCH_INVALID_OPTION"`, `"VAEL_FETCH_SSRF_BLOCKED"`, `"VAEL_FETCH_DNS_TIMEOUT"`, `"VAEL_FETCH_TIMEOUT"`, `"VAEL_FETCH_TOO_MANY_REDIRECTS"`, `"VAEL_FETCH_BODY_TOO_LARGE"`, `"VAEL_FETCH_HTTP_STATUS"`, `"VAEL_FETCH_CHECKSUM_MISMATCH"`, `"VAEL_FETCH_ALREADY_EXISTS"`, `"VAEL_FETCH_NETWORK"`, `"VAEL_FETCH_IO"`) on invalid URL/options, SSRF block, non-2xx status, checksum mismatch, existing target, or I/O error.
    * @example
    * ```ts
    * import { download } from "vael:fetch";
@@ -655,7 +655,7 @@ declare module "vael:fetch" {
    * @param options Optional headers, timeout, size limit, SHA-256 digest, overwrite, and progress callback.
    * @returns `DownloadResult` metadata.
    * @throws {TypeError} on wrong argument types.
-   * @throws {FetchError} on invalid URL/options, SSRF block, non-2xx status, checksum mismatch, existing target, or I/O error.
+   * @throws {FetchError} (`"VAEL_FETCH_INVALID_URL"`, `"VAEL_FETCH_INVALID_OPTION"`, `"VAEL_FETCH_SSRF_BLOCKED"`, `"VAEL_FETCH_DNS_TIMEOUT"`, `"VAEL_FETCH_TIMEOUT"`, `"VAEL_FETCH_TOO_MANY_REDIRECTS"`, `"VAEL_FETCH_BODY_TOO_LARGE"`, `"VAEL_FETCH_HTTP_STATUS"`, `"VAEL_FETCH_CHECKSUM_MISMATCH"`, `"VAEL_FETCH_ALREADY_EXISTS"`, `"VAEL_FETCH_NETWORK"`, `"VAEL_FETCH_IO"`) on invalid URL/options, SSRF block, non-2xx status, checksum mismatch, existing target, or I/O error.
    * @example
    * ```ts
    * import { downloadSync } from "vael:fetch";

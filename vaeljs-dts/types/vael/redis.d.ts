@@ -139,6 +139,8 @@ declare module "vael:redis" {
     /**
      * Unsubscribe from specific channels, or close the subscription if no channels are provided.
      *
+     * @throws {TypeError} when any channel argument is not a string.
+     * @throws {RedisError} (`"VAEL_REDIS_CLOSED"`, `"VAEL_REDIS_TIMEOUT"`, `"VAEL_REDIS_PROTOCOL"`, `"VAEL_REDIS_IO"`) on transport or protocol failures.
      * @example
      * ```ts
      * import { connect } from "vael:redis";
@@ -190,6 +192,8 @@ declare module "vael:redis" {
     /**
      * Execute an arbitrary Redis command with raw arguments.
      *
+     * @throws {TypeError} when `cmd` is not a non-empty string or arguments have unsupported types.
+     * @throws {RedisError} (`"VAEL_REDIS_CLOSED"`, `"VAEL_REDIS_TIMEOUT"`, `"VAEL_REDIS_SERVER"`, `"VAEL_REDIS_PROTOCOL"`, `"VAEL_REDIS_LIMIT"`, `"VAEL_REDIS_IO"`) on client or server failure.
      * @example
      * ```ts
      * import { connect } from "vael:redis";
@@ -204,6 +208,8 @@ declare module "vael:redis" {
     /**
      * Send `PING` with an optional message and return the server reply.
      *
+     * @throws {TypeError} when `message` is provided and not a string.
+     * @throws {RedisError} (`"VAEL_REDIS_CLOSED"`, `"VAEL_REDIS_TIMEOUT"`, `"VAEL_REDIS_SERVER"`, `"VAEL_REDIS_PROTOCOL"`, `"VAEL_REDIS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:redis";
@@ -218,6 +224,8 @@ declare module "vael:redis" {
     /**
      * Get string/binary value for `key`, or `null` if absent.
      *
+     * @throws {TypeError} when `key` is not a string.
+     * @throws {RedisError} (`"VAEL_REDIS_CLOSED"`, `"VAEL_REDIS_TIMEOUT"`, `"VAEL_REDIS_SERVER"`, `"VAEL_REDIS_PROTOCOL"`, `"VAEL_REDIS_LIMIT"`, `"VAEL_REDIS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:redis";
@@ -232,6 +240,9 @@ declare module "vael:redis" {
     /**
      * Set `key` to `value` with optional expiration/condition flags.
      *
+     * @throws {TypeError} on invalid `key`, `value`, or `options` types.
+     * @throws {RangeError} when `options.ex` or `options.px` is outside valid integer bounds.
+     * @throws {RedisError} (`"VAEL_REDIS_CLOSED"`, `"VAEL_REDIS_CONFIG"`, `"VAEL_REDIS_TIMEOUT"`, `"VAEL_REDIS_SERVER"`, `"VAEL_REDIS_PROTOCOL"`, `"VAEL_REDIS_LIMIT"`, `"VAEL_REDIS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:redis";
@@ -249,6 +260,8 @@ declare module "vael:redis" {
     /**
      * Delete one or more keys and return the number of keys removed.
      *
+     * @throws {TypeError} when no keys are provided or any key is not a string.
+     * @throws {RedisError} (`"VAEL_REDIS_CLOSED"`, `"VAEL_REDIS_TIMEOUT"`, `"VAEL_REDIS_SERVER"`, `"VAEL_REDIS_PROTOCOL"`, `"VAEL_REDIS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:redis";
@@ -263,6 +276,8 @@ declare module "vael:redis" {
     /**
      * Count how many of the specified keys exist.
      *
+     * @throws {TypeError} when no keys are provided or any key is not a string.
+     * @throws {RedisError} (`"VAEL_REDIS_CLOSED"`, `"VAEL_REDIS_TIMEOUT"`, `"VAEL_REDIS_SERVER"`, `"VAEL_REDIS_PROTOCOL"`, `"VAEL_REDIS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:redis";
@@ -277,6 +292,9 @@ declare module "vael:redis" {
     /**
      * Set a timeout on `key` in seconds (`1` if timeout was set, `0` otherwise).
      *
+     * @throws {TypeError} when `key` is not a string or `seconds` is not a number.
+     * @throws {RangeError} when `seconds` is not a finite integer.
+     * @throws {RedisError} (`"VAEL_REDIS_CLOSED"`, `"VAEL_REDIS_TIMEOUT"`, `"VAEL_REDIS_SERVER"`, `"VAEL_REDIS_PROTOCOL"`, `"VAEL_REDIS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:redis";
@@ -292,6 +310,8 @@ declare module "vael:redis" {
     /**
      * Atomically increment integer key by `1`.
      *
+     * @throws {TypeError} when `key` is not a string.
+     * @throws {RedisError} (`"VAEL_REDIS_CLOSED"`, `"VAEL_REDIS_TIMEOUT"`, `"VAEL_REDIS_SERVER"`, `"VAEL_REDIS_PROTOCOL"`, `"VAEL_REDIS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:redis";
@@ -306,6 +326,8 @@ declare module "vael:redis" {
     /**
      * Get field value from hash `key`, or `null` if missing.
      *
+     * @throws {TypeError} when `key` or `field` is not a string.
+     * @throws {RedisError} (`"VAEL_REDIS_CLOSED"`, `"VAEL_REDIS_TIMEOUT"`, `"VAEL_REDIS_SERVER"`, `"VAEL_REDIS_PROTOCOL"`, `"VAEL_REDIS_LIMIT"`, `"VAEL_REDIS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:redis";
@@ -320,6 +342,8 @@ declare module "vael:redis" {
     /**
      * Set `field` in hash `key` to `value`, returning number of new fields added.
      *
+     * @throws {TypeError} on invalid `key`, `field`, or `value` types.
+     * @throws {RedisError} (`"VAEL_REDIS_CLOSED"`, `"VAEL_REDIS_TIMEOUT"`, `"VAEL_REDIS_SERVER"`, `"VAEL_REDIS_PROTOCOL"`, `"VAEL_REDIS_LIMIT"`, `"VAEL_REDIS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:redis";
@@ -333,6 +357,8 @@ declare module "vael:redis" {
     /**
      * Return all fields and values of hash `key`.
      *
+     * @throws {TypeError} when `key` is not a string.
+     * @throws {RedisError} (`"VAEL_REDIS_CLOSED"`, `"VAEL_REDIS_TIMEOUT"`, `"VAEL_REDIS_SERVER"`, `"VAEL_REDIS_PROTOCOL"`, `"VAEL_REDIS_LIMIT"`, `"VAEL_REDIS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:redis";
@@ -347,6 +373,8 @@ declare module "vael:redis" {
     /**
      * Prepend values to list `key`, returning resulting list length.
      *
+     * @throws {TypeError} when `key` is not a string or no values are provided.
+     * @throws {RedisError} (`"VAEL_REDIS_CLOSED"`, `"VAEL_REDIS_TIMEOUT"`, `"VAEL_REDIS_SERVER"`, `"VAEL_REDIS_PROTOCOL"`, `"VAEL_REDIS_LIMIT"`, `"VAEL_REDIS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:redis";
@@ -361,6 +389,8 @@ declare module "vael:redis" {
     /**
      * Append values to list `key`, returning resulting list length.
      *
+     * @throws {TypeError} when `key` is not a string or no values are provided.
+     * @throws {RedisError} (`"VAEL_REDIS_CLOSED"`, `"VAEL_REDIS_TIMEOUT"`, `"VAEL_REDIS_SERVER"`, `"VAEL_REDIS_PROTOCOL"`, `"VAEL_REDIS_LIMIT"`, `"VAEL_REDIS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:redis";
@@ -375,6 +405,8 @@ declare module "vael:redis" {
     /**
      * Remove and return the first element of list `key`, or `null`.
      *
+     * @throws {TypeError} when `key` is not a string.
+     * @throws {RedisError} (`"VAEL_REDIS_CLOSED"`, `"VAEL_REDIS_TIMEOUT"`, `"VAEL_REDIS_SERVER"`, `"VAEL_REDIS_PROTOCOL"`, `"VAEL_REDIS_LIMIT"`, `"VAEL_REDIS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:redis";
@@ -389,6 +421,8 @@ declare module "vael:redis" {
     /**
      * Remove and return the last element of list `key`, or `null`.
      *
+     * @throws {TypeError} when `key` is not a string.
+     * @throws {RedisError} (`"VAEL_REDIS_CLOSED"`, `"VAEL_REDIS_TIMEOUT"`, `"VAEL_REDIS_SERVER"`, `"VAEL_REDIS_PROTOCOL"`, `"VAEL_REDIS_LIMIT"`, `"VAEL_REDIS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:redis";
@@ -403,6 +437,9 @@ declare module "vael:redis" {
     /**
      * Return elements `[start, stop]` from list `key`.
      *
+     * @throws {TypeError} when `key` is not a string or `start`/`stop` are not numbers.
+     * @throws {RangeError} when `start` or `stop` is not a safe integer.
+     * @throws {RedisError} (`"VAEL_REDIS_CLOSED"`, `"VAEL_REDIS_TIMEOUT"`, `"VAEL_REDIS_SERVER"`, `"VAEL_REDIS_PROTOCOL"`, `"VAEL_REDIS_LIMIT"`, `"VAEL_REDIS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:redis";
@@ -417,6 +454,8 @@ declare module "vael:redis" {
     /**
      * Publish `message` to `channel`, returning subscriber delivery count.
      *
+     * @throws {TypeError} when `channel` is not a string or `message` has an invalid type.
+     * @throws {RedisError} (`"VAEL_REDIS_CLOSED"`, `"VAEL_REDIS_TIMEOUT"`, `"VAEL_REDIS_SERVER"`, `"VAEL_REDIS_PROTOCOL"`, `"VAEL_REDIS_LIMIT"`, `"VAEL_REDIS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:redis";
@@ -431,6 +470,8 @@ declare module "vael:redis" {
     /**
      * Subscribe to one or more Pub/Sub channels with an async/sync message handler.
      *
+     * @throws {TypeError} when `channels` is invalid or `onMessage` is not a function.
+     * @throws {RedisError} (`"VAEL_REDIS_CLOSED"`, `"VAEL_REDIS_CONFIG"`, `"VAEL_REDIS_CONNECT"`, `"VAEL_REDIS_TLS"`, `"VAEL_REDIS_AUTH"`, `"VAEL_REDIS_TIMEOUT"`, `"VAEL_REDIS_PROTOCOL"`, `"VAEL_REDIS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:redis";
@@ -449,6 +490,8 @@ declare module "vael:redis" {
     /**
      * Execute a batch of commands in a single pipeline round-trip.
      *
+     * @throws {TypeError} when `commands` is not an array of command tuples.
+     * @throws {RedisError} (`"VAEL_REDIS_CLOSED"`, `"VAEL_REDIS_TIMEOUT"`, `"VAEL_REDIS_PROTOCOL"`, `"VAEL_REDIS_LIMIT"`, `"VAEL_REDIS_IO"`) on transport or framing failure (per-command server errors are returned as `RedisError` values in the result array).
      * @example
      * ```ts
      * import { connect } from "vael:redis";
@@ -500,8 +543,9 @@ declare module "vael:redis" {
    *
    * @param options Redis connection configuration.
    * @returns Promise resolving to a connected `RedisClient`.
-   * @throws {TypeError} on invalid argument types.
-   * @throws {RedisError} on connection, authentication, TLS, or timeout failures.
+   * @throws {TypeError} on invalid argument or option types.
+   * @throws {RangeError} when `port`, `db`, `maxConnections`, `connectTimeoutMs`, or `commandTimeoutMs` is out of range.
+   * @throws {RedisError} (`"VAEL_REDIS_CONFIG"`, `"VAEL_REDIS_CONNECT"`, `"VAEL_REDIS_TLS"`, `"VAEL_REDIS_AUTH"`, `"VAEL_REDIS_TIMEOUT"`, `"VAEL_REDIS_PROTOCOL"`, `"VAEL_REDIS_SERVER"`, `"VAEL_REDIS_IO"`) on connection or handshake failures.
    * @example
    * ```ts
    * import { connect } from "vael:redis";

@@ -769,6 +769,7 @@ declare module "vael:resilience" {
      * @param operation Function receiving the attempt `CancellationSignal` and returning a `Result`.
      * @param options Optional guard execution options (`signal`, `classify`, `onEvent`).
      * @returns Promise resolving to the execution `Outcome<T, E>`.
+     * @throws {TypeError} when `operation` is not a function or does not return a `Result`.
      * @example
      * ```ts
      * import { ok } from "vael:results";
@@ -794,6 +795,7 @@ declare module "vael:resilience" {
      * @param operation Synchronous function returning a `Result`.
      * @param options Optional guard execution options (`signal`, `classify`, `onEvent`).
      * @returns Execution `Outcome<T, E>` (`kind: "rejected", reason: "bulkhead_full"` if saturated).
+     * @throws {TypeError} when `operation` is not a function or does not return a `Result`.
      * @example
      * ```ts
      * import { ok } from "vael:results";

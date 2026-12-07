@@ -189,6 +189,10 @@ name = "html"
 required-features = ["html"]
 
 [[test]]
+name = "fuzz_html"
+required-features = ["html"]
+
+[[test]]
 name = "http"
 required-features = ["http"]
 
@@ -241,6 +245,10 @@ name = "win32_pe"
 required-features = ["win32"]
 
 [[test]]
+name = "fuzz_win32_pe"
+required-features = ["win32-pe"]
+
+[[test]]
 name = "win32_suite"
 required-features = ["win32"]
 
@@ -253,8 +261,16 @@ name = "linux_os"
 required-features = ["linux"]
 
 [[test]]
+name = "fuzz_linux_mounts"
+required-features = ["linux"]
+
+[[test]]
 name = "darwin_os"
 required-features = ["darwin"]
+
+[[test]]
+name = "fuzz_darwin_plist"
+required-features = ["darwin-plist"]
 
 [[test]]
 name = "freebsd_os"

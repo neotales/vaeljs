@@ -1780,6 +1780,7 @@ enum Win32Payload {
     Bool(bool),
     Str(String),
     OptStr(Option<String>),
+    OptSecretStr(Option<Zeroizing<String>>),
     StrList(Vec<String>),
     CredSecret(Option<CredSecret>),
     CredEntries(Vec<CredEntry>),
@@ -2013,6 +2014,12 @@ impl<'a> ToV8<'a> for Win32Outcome {
                 .map(Into::into)
                 .unwrap_or_else(|| v8::String::empty(scope).into())),
             Win32Payload::OptStr(opt) => Ok(match opt {
+                Some(s) => v8::String::new(scope, &s)
+                    .map(Into::into)
+                    .unwrap_or_else(|| v8::String::empty(scope).into()),
+                None => v8::null(scope).into(),
+            }),
+            Win32Payload::OptSecretStr(opt) => Ok(match opt {
                 Some(s) => v8::String::new(scope, &s)
                     .map(Into::into)
                     .unwrap_or_else(|| v8::String::empty(scope).into()),
@@ -2365,10 +2372,9 @@ fn op_vael_win32_cred_get_secret_string_sync(
 ) -> Win32Outcome {
     match q.into_result() {
         Err(e) => Win32Outcome(Err(e)),
-        Ok(CredQueryArg(q)) => Win32Outcome::from_res(
-            cred::get_secret_string(&q).map(|o| o.map(|z| z.to_string())),
-            Win32Payload::OptStr,
-        ),
+        Ok(CredQueryArg(q)) => {
+            Win32Outcome::from_res(cred::get_secret_string(&q), Win32Payload::OptSecretStr)
+        }
     }
 }
 
@@ -2382,8 +2388,8 @@ async fn op_vael_win32_cred_get_secret_string(
         Ok(CredQueryArg(q)) => {
             run_blocking(
                 state,
-                move || cred::get_secret_string(&q).map(|o| o.map(|z| z.to_string())),
-                Win32Payload::OptStr,
+                move || cred::get_secret_string(&q),
+                Win32Payload::OptSecretStr,
             )
             .await
         }

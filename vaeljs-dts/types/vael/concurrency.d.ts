@@ -768,6 +768,8 @@ declare module "vael:concurrency" {
      *
      * @param options Optional `{ signal }`.
      * @returns Promise resolving to a disposable `Permit`.
+     * @throws {TypeError} when `options` is provided and not an object.
+     * @throws {Error} (`CancelledError` / `TimeoutError` / signal reason) when `options.signal` aborts while waiting.
      * @example
      * ```ts
      * import { Mutex } from "vael:concurrency";
@@ -879,6 +881,8 @@ declare module "vael:concurrency" {
      *
      * @param options Optional `{ signal }` to cancel waiting.
      * @returns Promise resolving when released or immediately if `isOpen`.
+     * @throws {TypeError} when `options` is provided and not an object.
+     * @throws {Error} (`CancelledError` / `TimeoutError` / signal reason) when `options.signal` aborts while waiting.
      * @example
      * ```ts
      * import { Latch } from "vael:concurrency";
@@ -1134,6 +1138,7 @@ declare module "vael:concurrency" {
      * Await task completion, returning `T` or rejecting with the task's error.
      *
      * @returns Promise resolving to the task return value.
+     * @throws {unknown} rejecting with the task's thrown/rejected error (or `CancelledError` / `TimeoutError` if cancelled).
      * @example
      * ```ts
      * import { scoped } from "vael:concurrency";
@@ -1344,6 +1349,7 @@ declare module "vael:concurrency" {
      * via `SuppressedError` when both occur).
      *
      * @returns Promise resolving when all tasks and cleanups have completed.
+     * @throws {unknown} rethrowing any unobserved task failure or cleanup error (or `SuppressedError` when both fail).
      * @example
      * ```ts
      * import { Scope } from "vael:concurrency";
@@ -1361,6 +1367,7 @@ declare module "vael:concurrency" {
      * Alias for `close()` supporting `await using scope = new Scope()`.
      *
      * @returns Promise resolving when the scope closes.
+     * @throws {unknown} rethrowing any unobserved task failure or cleanup error (or `SuppressedError` when both fail).
      * @example
      * ```ts
      * import { Scope } from "vael:concurrency";

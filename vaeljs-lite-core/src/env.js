@@ -134,13 +134,16 @@ function createVaelEnv(host) {
         }
         const out = neutralizeToJson([]);
         for (let i = 0; i < rawAllowed.length; i += 1) {
+            if (!hasOwn(rawAllowed, i)) {
+                throw new makeTypeError("commands.allowed entries must be strings or string arrays");
+            }
             const entry = rawAllowed[i];
             if (typeof entry === "string") {
                 out.push(entry);
             } else if (arrayIsArray(entry)) {
                 const prefix = neutralizeToJson([]);
                 for (let j = 0; j < entry.length; j += 1) {
-                    if (typeof entry[j] !== "string") {
+                    if (!hasOwn(entry, j) || typeof entry[j] !== "string") {
                         throw new makeTypeError("commands.allowed entries must be strings or string arrays");
                     }
                     prefix.push(entry[j]);

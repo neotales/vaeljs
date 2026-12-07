@@ -678,6 +678,8 @@ declare module "vael:exec" {
      * Decode `stdout` as UTF-8 and parse it as JSON.
      *
      * @returns Parsed JSON value.
+     * @throws {TypeError} if any arguments are supplied.
+     * @throws {SyntaxError} if decoded `stdout` is not valid JSON.
      * @example
      * ```ts
      * import { execSync } from "vael:exec";
@@ -723,6 +725,8 @@ declare module "vael:exec" {
      * Decode `stderr` as UTF-8 and parse it as JSON.
      *
      * @returns Parsed JSON value.
+     * @throws {TypeError} if any arguments are supplied.
+     * @throws {SyntaxError} if decoded `stderr` is not valid JSON.
      * @example
      * ```ts
      * import { execSync } from "vael:exec";
@@ -930,6 +934,8 @@ declare module "vael:exec" {
      *
      * @param mode Standard input mode or byte payload.
      * @returns `this` for fluent chaining.
+     * @throws {TypeError} on wrong arity or invalid `mode` type.
+     * @throws {CommandError} (`"VAEL_EXEC_INVALID_ARGUMENT"`) if `mode` string is unrecognized or `Uint8Array` is detached.
      * @example
      * ```ts
      * import { cmd } from "vael:exec";
@@ -955,6 +961,8 @@ declare module "vael:exec" {
      *
      * @param mode Standard output wiring mode.
      * @returns `this` for fluent chaining.
+     * @throws {TypeError} on wrong arity or non-string `mode`.
+     * @throws {CommandError} (`"VAEL_EXEC_INVALID_ARGUMENT"`) if `mode` is not `"inherit"`, `"piped"`, or `"null"`.
      * @example
      * ```ts
      * import { cmd } from "vael:exec";
@@ -971,6 +979,8 @@ declare module "vael:exec" {
      *
      * @param mode Standard error wiring mode.
      * @returns `this` for fluent chaining.
+     * @throws {TypeError} on wrong arity or non-string `mode`.
+     * @throws {CommandError} (`"VAEL_EXEC_INVALID_ARGUMENT"`) if `mode` is not `"inherit"`, `"piped"`, or `"null"`.
      * @example
      * ```ts
      * import { cmd } from "vael:exec";
@@ -1004,6 +1014,8 @@ declare module "vael:exec" {
      *
      * @param signal Signal name.
      * @returns `this` for fluent chaining.
+     * @throws {TypeError} on wrong arity or non-string `signal`.
+     * @throws {CommandError} (`"VAEL_EXEC_UNSUPPORTED_SIGNAL"`, `"VAEL_EXEC_INVALID_ARGUMENT"`) if `signal` is unsupported.
      * @example
      * ```ts
      * import { cmd } from "vael:exec";
@@ -1021,6 +1033,8 @@ declare module "vael:exec" {
      *
      * @param ms Grace duration in milliseconds (`>= 0`).
      * @returns `this` for fluent chaining.
+     * @throws {TypeError} on wrong arity or non-number `ms`.
+     * @throws {CommandError} (`"VAEL_EXEC_INVALID_ARGUMENT"`) if `ms < 0` or non-finite.
      * @example
      * ```ts
      * import { cmd } from "vael:exec";
@@ -1097,6 +1111,8 @@ declare module "vael:exec" {
      * Available in `vjs` (`vaeljs`) only.
      *
      * @returns Promise resolving to captured `Output`.
+     * @throws {NotFoundOnPathError} if the executable cannot be found.
+     * @throws {CommandError} (`"VAEL_EXEC_NOT_FOUND"`, `"VAEL_EXEC_PERMISSION_DENIED"`, `"VAEL_EXEC_TIMEOUT"`, `"VAEL_EXEC_OUTPUT_TOO_LARGE"`, `"VAEL_EXEC_IO"`) on spawn, timeout, or output-limit failure.
      * @example
      * ```ts
      * import { cmd } from "vael:exec";
@@ -1129,6 +1145,8 @@ declare module "vael:exec" {
      * Alias for `outputSync()`.
      *
      * @returns Captured `Output`.
+     * @throws {NotFoundOnPathError} if the executable cannot be found.
+     * @throws {CommandError} (`"VAEL_EXEC_NOT_FOUND"`, `"VAEL_EXEC_PERMISSION_DENIED"`, `"VAEL_EXEC_TIMEOUT"`, `"VAEL_EXEC_OUTPUT_TOO_LARGE"`, `"VAEL_EXEC_IO"`) on spawn, timeout, or output-limit failure.
      * @example
      * ```ts
      * import { cmd } from "vael:exec";
@@ -1165,6 +1183,8 @@ declare module "vael:exec" {
      * Available in `vjs` (`vaeljs`) only.
      *
      * @returns Promise resolving to `CommandStatus`.
+     * @throws {NotFoundOnPathError} if the executable cannot be found.
+     * @throws {CommandError} (`"VAEL_EXEC_NOT_FOUND"`, `"VAEL_EXEC_PERMISSION_DENIED"`, `"VAEL_EXEC_TIMEOUT"`, `"VAEL_EXEC_IO"`) on spawn or timeout failure.
      * @example
      * ```ts
      * import { cmd } from "vael:exec";
@@ -1197,6 +1217,8 @@ declare module "vael:exec" {
      * Alias for `statusSync()`.
      *
      * @returns `CommandStatus`.
+     * @throws {NotFoundOnPathError} if the executable cannot be found.
+     * @throws {CommandError} (`"VAEL_EXEC_NOT_FOUND"`, `"VAEL_EXEC_PERMISSION_DENIED"`, `"VAEL_EXEC_TIMEOUT"`, `"VAEL_EXEC_IO"`) on spawn or timeout failure.
      * @example
      * ```ts
      * import { cmd } from "vael:exec";
@@ -1212,6 +1234,8 @@ declare module "vael:exec" {
      * Execute asynchronously, validate zero exit status, and decode `stdout` as UTF-8 text.
      *
      * @returns Promise resolving to decoded `stdout` text.
+     * @throws {NotFoundOnPathError} if the executable cannot be found.
+     * @throws {CommandError} (`"VAEL_EXEC_NON_ZERO"`, `"VAEL_EXEC_TIMEOUT"`, `"VAEL_EXEC_NOT_FOUND"`, `"VAEL_EXEC_PERMISSION_DENIED"`, `"VAEL_EXEC_OUTPUT_TOO_LARGE"`, `"VAEL_EXEC_IO"`) on execution failure or non-zero exit status.
      * @example
      * ```ts
      * import { cmd } from "vael:exec";
@@ -1227,6 +1251,8 @@ declare module "vael:exec" {
      * Execute asynchronously, validate zero exit status, and split `stdout` into lines.
      *
      * @returns Promise resolving to `stdout` lines.
+     * @throws {NotFoundOnPathError} if the executable cannot be found.
+     * @throws {CommandError} (`"VAEL_EXEC_NON_ZERO"`, `"VAEL_EXEC_TIMEOUT"`, `"VAEL_EXEC_NOT_FOUND"`, `"VAEL_EXEC_PERMISSION_DENIED"`, `"VAEL_EXEC_OUTPUT_TOO_LARGE"`, `"VAEL_EXEC_IO"`) on execution failure or non-zero exit status.
      * @example
      * ```ts
      * import { cmd } from "vael:exec";
@@ -1242,6 +1268,9 @@ declare module "vael:exec" {
      * Execute asynchronously, validate zero exit status, and parse `stdout` as JSON.
      *
      * @returns Promise resolving to parsed JSON value.
+     * @throws {NotFoundOnPathError} if the executable cannot be found.
+     * @throws {CommandError} (`"VAEL_EXEC_NON_ZERO"`, `"VAEL_EXEC_TIMEOUT"`, `"VAEL_EXEC_NOT_FOUND"`, `"VAEL_EXEC_PERMISSION_DENIED"`, `"VAEL_EXEC_OUTPUT_TOO_LARGE"`, `"VAEL_EXEC_IO"`) on execution failure or non-zero exit status.
+     * @throws {SyntaxError} if `stdout` is not valid JSON.
      * @example
      * ```ts
      * import { cmd } from "vael:exec";
@@ -1385,6 +1414,7 @@ declare module "vael:exec" {
     /**
      * Close the parent's handle to `stdin` (sending EOF to the subprocess).
      *
+     * @throws {CommandError} (`"VAEL_EXEC_INVALID_ARGUMENT"`, `"VAEL_EXEC_IO"`) if the handle is disposed or closing fails.
      * @example
      * ```ts
      * import { spawn } from "vael:exec";
@@ -1481,6 +1511,7 @@ declare module "vael:exec" {
      * Non-blocking poll checking whether the subprocess has exited.
      *
      * @returns `CommandStatus` if exited, or `null` if still running.
+     * @throws {CommandError} (`"VAEL_EXEC_INVALID_ARGUMENT"`, `"VAEL_EXEC_IO"`) if the handle is disposed or polling fails.
      * @example
      * ```ts
      * import { spawn } from "vael:exec";
@@ -1498,6 +1529,7 @@ declare module "vael:exec" {
      * Wait for the subprocess to exit and reap it.
      *
      * @returns Promise resolving to `CommandStatus`.
+     * @throws {CommandError} (`"VAEL_EXEC_INVALID_ARGUMENT"`, `"VAEL_EXEC_IO"`) if the handle is disposed or waiting fails.
      * @example
      * ```ts
      * import { spawn } from "vael:exec";
@@ -1516,6 +1548,8 @@ declare module "vael:exec" {
      *
      * @param options Optional `{ maxOutputBytes, timeout }` bounds.
      * @returns Promise resolving to captured `Output`.
+     * @throws {TypeError} on invalid `options` types.
+     * @throws {CommandError} (`"VAEL_EXEC_INVALID_ARGUMENT"`, `"VAEL_EXEC_TIMEOUT"`, `"VAEL_EXEC_OUTPUT_TOO_LARGE"`, `"VAEL_EXEC_IO"`) if the handle is disposed, timeout expires, or output exceeds bounds.
      * @example
      * ```ts
      * import { spawn } from "vael:exec";
@@ -1548,6 +1582,7 @@ declare module "vael:exec" {
      * Alias for `waitWithOutput()`.
      *
      * @returns Promise resolving to captured `Output`.
+     * @throws {CommandError} (`"VAEL_EXEC_INVALID_ARGUMENT"`, `"VAEL_EXEC_TIMEOUT"`, `"VAEL_EXEC_OUTPUT_TOO_LARGE"`, `"VAEL_EXEC_IO"`) if the handle is disposed, timeout expires, or output exceeds bounds.
      * @example
      * ```ts
      * import { spawn } from "vael:exec";
@@ -1851,6 +1886,9 @@ declare module "vael:exec" {
    *
    * @param command Configured `Command` builder.
    * @returns Promise resolving to `CommandStatus`.
+   * @throws {TypeError} on invalid arguments.
+   * @throws {NotFoundOnPathError} if the executable cannot be found.
+   * @throws {CommandError} (`"VAEL_EXEC_NOT_FOUND"`, `"VAEL_EXEC_PERMISSION_DENIED"`, `"VAEL_EXEC_TIMEOUT"`, `"VAEL_EXEC_IO"`) on spawn or timeout failure.
    * @example
    * ```ts
    * import { cmd, run } from "vael:exec";
@@ -1921,6 +1959,9 @@ declare module "vael:exec" {
    *
    * @param command Configured `Command` builder.
    * @returns `CommandStatus`.
+   * @throws {TypeError} on invalid arguments.
+   * @throws {NotFoundOnPathError} if the executable cannot be found.
+   * @throws {CommandError} (`"VAEL_EXEC_NOT_FOUND"`, `"VAEL_EXEC_PERMISSION_DENIED"`, `"VAEL_EXEC_TIMEOUT"`, `"VAEL_EXEC_IO"`) on spawn or timeout failure.
    * @example
    * ```ts
    * import { cmd, runSync } from "vael:exec";
@@ -1992,6 +2033,9 @@ declare module "vael:exec" {
    *
    * @param command Configured `Command` builder.
    * @returns Spawned `ChildProcess` handle.
+   * @throws {TypeError} on invalid arguments.
+   * @throws {NotFoundOnPathError} if the executable cannot be found.
+   * @throws {CommandError} (`"VAEL_EXEC_NOT_FOUND"`, `"VAEL_EXEC_PERMISSION_DENIED"`, `"VAEL_EXEC_INVALID_ARGUMENT"`, `"VAEL_EXEC_IO"`) on spawn failure.
    * @example
    * ```ts
    * import { cmd, spawn } from "vael:exec";
@@ -2332,6 +2376,7 @@ declare module "vael:exec" {
      *
      * @param name Executable key or name.
      * @returns Resolved executable path, or `undefined` if not found.
+     * @throws {TypeError} if `name` is not a string or arity is wrong.
      * @example
      * ```ts
      * import { pathFinder } from "vael:exec";
@@ -2351,6 +2396,7 @@ declare module "vael:exec" {
      *
      * @param name Executable key or name.
      * @returns Promise resolving to the executable path, or `undefined`.
+     * @throws {TypeError} if `name` is not a string or arity is wrong.
      * @example
      * ```ts
      * import { pathFinder } from "vael:exec";

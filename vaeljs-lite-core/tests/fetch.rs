@@ -46,7 +46,8 @@ mod enabled {
     use std::collections::HashMap;
     use std::fs;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
@@ -107,6 +108,7 @@ mod enabled {
     struct TestServer {
         addr: SocketAddr,
         captured: Arc<Mutex<Vec<CapturedRequest>>>,
+        shutdown: Arc<AtomicBool>,
         handle: Option<thread::JoinHandle<()>>,
     }
 
@@ -119,13 +121,23 @@ mod enabled {
             let addr = listener.local_addr().expect("local addr");
             let captured = Arc::new(Mutex::new(Vec::new()));
             let captured_bg = Arc::clone(&captured);
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let shutdown_bg = Arc::clone(&shutdown);
 
             let handle = thread::spawn(move || {
                 for idx in 0..max_requests {
+                    if shutdown_bg.load(Ordering::Acquire) {
+                        break;
+                    }
                     let (mut stream, _) = match listener.accept() {
                         Ok(pair) => pair,
                         Err(_) => break,
                     };
+                    if shutdown_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                     let req = read_http_request(&mut stream);
                     let reply = handler(idx, &req);
                     captured_bg.lock().unwrap().push(req);
@@ -133,12 +145,14 @@ mod enabled {
                         thread::sleep(reply.delay);
                     }
                     let _ = write_http_reply(&mut stream, &reply);
+                    let _ = stream.shutdown(Shutdown::Both);
                 }
             });
 
             Self {
                 addr,
                 captured,
+                shutdown,
                 handle: Some(handle),
             }
         }
@@ -155,7 +169,8 @@ mod enabled {
     impl Drop for TestServer {
         fn drop(&mut self) {
             if let Some(handle) = self.handle.take() {
-                let _ = TcpStream::connect(self.addr);
+                self.shutdown.store(true, Ordering::Release);
+                let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(500));
                 let _ = handle.join();
             }
         }
@@ -413,7 +428,7 @@ if (!r2.ok || r2.text() !== "raw-bytes") {{
 
     #[test]
     fn fetch_sync_redirects_ssrf_validation_and_error_codes() {
-        let server = TestServer::spawn(8, |_idx, req| {
+        let server = TestServer::spawn(7, |_idx, req| {
             if req.target == "/start" {
                 ScriptedReply::redirect(302, "/final")
             } else if req.target == "/final" {
@@ -428,7 +443,7 @@ if (!r2.ok || r2.text() !== "raw-bytes") {{
                     reason: "OK",
                     headers: Vec::new(),
                     body: b"late".to_vec(),
-                    delay: Duration::from_millis(250),
+                    delay: Duration::from_millis(600),
                 }
             } else {
                 ScriptedReply::ok(b"0123456789abcdef")
@@ -534,7 +549,7 @@ expectCode(
 
 // Timeout
 expectCode(
-    () => fetchSync({slow_url}, {{ timeoutMs: 40, allowPrivateIps: true }}),
+    () => fetchSync({slow_url}, {{ timeoutMs: 120, allowPrivateIps: true }}),
     "VAEL_FETCH_TIMEOUT",
 );
 "#

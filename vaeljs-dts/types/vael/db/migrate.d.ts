@@ -445,6 +445,7 @@ declare module "vael:db/migrate" {
    * @param migrations Directory path or pre-loaded `LoadedMigration[]`.
    * @param opts Optional ledger, schema, module, and binding configuration.
    * @returns Read-only migration status snapshot.
+   * @throws {DbError} (`"CLOSED"`, `"CONFIG"`, `"DRIVER_UNAVAILABLE"`, `"INVALID_PARAM"`, `"MIGRATION_INVALID"`, `"IO"`, `"DATABASE"`) on invalid target/migrations or I/O/database failure.
    * @example
    * ```ts
    * import { openSqlite } from "vael:db";
@@ -469,6 +470,7 @@ declare module "vael:db/migrate" {
    * @param migrations Directory path or pre-loaded `LoadedMigration[]`.
    * @param opts Optional direction (`"up"` | `"down"`), `step`, `to`, and ledger options.
    * @returns Ordered dry-run plan.
+   * @throws {DbError} (`"CLOSED"`, `"CONFIG"`, `"DRIVER_UNAVAILABLE"`, `"INVALID_PARAM"`, `"MIGRATION_INVALID"`, `"MIGRATION_DRIFT"`, `"MIGRATION_DIRTY"`, `"MIGRATION_MISSING_DOWN"`, `"MIGRATION_BASELINE"`, `"MIGRATION_UNTRACKED_OBJECTS"`, `"MIGRATION_UNREGISTERED"`, `"IO"`, `"DATABASE"`) on invalid arguments, drift, dirty state, or missing down script.
    * @example
    * ```ts
    * import { openSqlite } from "vael:db";
@@ -495,6 +497,7 @@ declare module "vael:db/migrate" {
    * @param migrations Directory path or pre-loaded `LoadedMigration[]`.
    * @param opts Optional `step`, `to`, and ledger configuration.
    * @returns Applied migration summary.
+   * @throws {DbError} (`"CLOSED"`, `"CONFIG"`, `"DRIVER_UNAVAILABLE"`, `"INVALID_PARAM"`, `"MIGRATION_INVALID"`, `"MIGRATION_DRIFT"`, `"MIGRATION_DIRTY"`, `"MIGRATION_UNTRACKED_OBJECTS"`, `"MIGRATION_LOCK_TIMEOUT"`, `"IO"`, `"DATABASE"`) on invalid migrations, drift, dirty state, lock timeout, or SQL failure.
    * @example
    * ```ts
    * import { openSqlite } from "vael:db";
@@ -533,6 +536,7 @@ declare module "vael:db/migrate" {
    * @param migrations Directory path or pre-loaded `LoadedMigration[]`.
    * @param opts Optional `step`, `to`, and ledger configuration.
    * @returns Reverted migration summary.
+   * @throws {DbError} (`"CLOSED"`, `"CONFIG"`, `"DRIVER_UNAVAILABLE"`, `"INVALID_PARAM"`, `"MIGRATION_INVALID"`, `"MIGRATION_DRIFT"`, `"MIGRATION_DIRTY"`, `"MIGRATION_MISSING_DOWN"`, `"MIGRATION_BASELINE"`, `"MIGRATION_UNREGISTERED"`, `"MIGRATION_LOCK_TIMEOUT"`, `"IO"`, `"DATABASE"`) on missing down script, baseline barrier, drift, dirty state, or lock timeout.
    * @example
    * ```ts
    * import { openSqlite } from "vael:db";
@@ -557,6 +561,7 @@ declare module "vael:db/migrate" {
    * @param target Optional `Database` handle, `DbConfig` object, or DSN string.
    * @param opts Optional ledger, schema, module, and binding configuration.
    * @returns Verification summary; throws `DbError` on drift, dirty state, or invalid files.
+   * @throws {DbError} (`"CLOSED"`, `"CONFIG"`, `"DRIVER_UNAVAILABLE"`, `"INVALID_PARAM"`, `"MIGRATION_INVALID"`, `"MIGRATION_DRIFT"`, `"MIGRATION_DIRTY"`, `"IO"`, `"DATABASE"`) when validation, checksums, or ledger verification fails.
    * @example
    * ```ts
    * import { openSqlite } from "vael:db";
@@ -581,6 +586,7 @@ declare module "vael:db/migrate" {
    * @param target Open `Database` handle, `DbConfig` object, or DSN string.
    * @param opts Migration set, operator-verified outcome, and ledger options.
    * @throws {DbError} (`"UNSUPPORTED"`) on SQLite, PostgreSQL, and SQL Server.
+   * @throws {DbError} (`"CLOSED"`, `"CONFIG"`, `"DRIVER_UNAVAILABLE"`, `"INVALID_PARAM"`, `"MIGRATION_INVALID"`, `"MIGRATION_NOT_DIRTY"`, `"MIGRATION_UNREGISTERED"`, `"MIGRATION_LOCK_TIMEOUT"`, `"IO"`, `"DATABASE"`) when the ledger is clean, unregistered, or reconciliation fails.
    * @example
    * ```ts
    * import { reconcile } from "vael:db/migrate";
@@ -600,6 +606,7 @@ declare module "vael:db/migrate" {
    * @param target Open `Database` handle, `DbConfig` object, or DSN string.
    * @param manifest Legacy migrations, baseline file or definition, and ledger options.
    * @throws {DbError} (`"UNSUPPORTED"`) on MySQL, MariaDB, and SQL Server.
+   * @throws {DbError} (`"CLOSED"`, `"CONFIG"`, `"DRIVER_UNAVAILABLE"`, `"INVALID_PARAM"`, `"MIGRATION_INVALID"`, `"MIGRATION_DRIFT"`, `"MIGRATION_UNREGISTERED"`, `"MIGRATION_LOCK_TIMEOUT"`, `"IO"`, `"DATABASE"`) when history mismatches, module is unregistered, or flattening fails.
    * @example
    * ```ts
    * import { openSqlite } from "vael:db";

@@ -698,6 +698,7 @@ declare module "vael:results" {
      * (or `ResultError` wrapping non-`Error` payloads).
      *
      * @returns Rejected `Promise<never>`.
+     * @throws {Error} rejecting with the contained `Error` (or `ResultError` wrapping non-`Error` payloads).
      * @example
      * ```ts
      * import { fail } from "vael:results";
@@ -1559,6 +1560,9 @@ declare module "vael:results" {
    * @param tasks Iterable of lazy task functions.
    * @param options Optional `concurrency` cap and `signal`.
    * @returns Promise resolving to an array of `Result<T, E>` in input order.
+   * @throws {TypeError} when `tasks` is not iterable or `options` is invalid.
+   * @throws {ConcurrencyError} (`"VAEL_CONCURRENCY_INVALID_ARGUMENT"`) when `options.concurrency` is invalid.
+   * @throws {Panic} when a task throws or returns a non-`Result`.
    * @example
    * ```ts
    * import { allSettled, fail, ok } from "vael:results";
@@ -1628,6 +1632,9 @@ declare module "vael:results" {
    * @param tasks Iterable of lazy task functions.
    * @param options Optional `concurrency` cap and `signal`.
    * @returns Promise resolving to `{ readonly ok: T[]; readonly errors: E[] }`.
+   * @throws {TypeError} when `tasks` is not iterable or `options` is invalid.
+   * @throws {ConcurrencyError} (`"VAEL_CONCURRENCY_INVALID_ARGUMENT"`) when `options.concurrency` is invalid.
+   * @throws {Panic} when a task throws or returns a non-`Result`.
    * @example
    * ```ts
    * import { fail, ok, partition } from "vael:results";

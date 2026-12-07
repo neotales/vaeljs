@@ -121,6 +121,8 @@ declare module "vael:dotenv" {
     /**
      * Create an empty `DotenvDocument`.
      *
+     * @throws {TypeError} when any argument is supplied.
+     * @throws {RangeError} if the per-runtime `DotenvDocument` handle limit is exceeded.
      * @example
      * ```ts
      * import { DotenvDocument } from "vael:dotenv";
@@ -143,6 +145,7 @@ declare module "vael:dotenv" {
      *
      * @param index Zero-based node index.
      * @returns Node at `index` or `undefined`.
+     * @throws {TypeError} when `index` is not a non-negative integer.
      * @example
      * ```ts
      * import { parseDocument } from "vael:dotenv";
@@ -189,6 +192,7 @@ declare module "vael:dotenv" {
      *
      * @param key Variable name.
      * @returns Value string or `undefined`.
+     * @throws {TypeError} when `key` is not a string.
      * @example
      * ```ts
      * import { parseDocument } from "vael:dotenv";
@@ -205,6 +209,7 @@ declare module "vael:dotenv" {
      *
      * @param key Variable name.
      * @returns `true` if `key` is present.
+     * @throws {TypeError} when `key` is not a string.
      * @example
      * ```ts
      * import { parseDocument } from "vael:dotenv";
@@ -223,6 +228,7 @@ declare module "vael:dotenv" {
      * @param key Variable name.
      * @param value Variable value.
      * @returns `this` for chaining.
+     * @throws {TypeError} when `key` or `value` is not a string.
      * @example
      * ```ts
      * import { parseDocument } from "vael:dotenv";
@@ -240,6 +246,7 @@ declare module "vael:dotenv" {
      *
      * @param key Variable name to remove.
      * @returns `true` if `key` was present and removed.
+     * @throws {TypeError} when `key` is not a string.
      * @example
      * ```ts
      * import { parseDocument } from "vael:dotenv";
@@ -301,6 +308,7 @@ declare module "vael:dotenv" {
      *
      * @param text Comment text (without leading `#`).
      * @returns `this` for chaining.
+     * @throws {TypeError} when `text` is not a string.
      * @example
      * ```ts
      * import { DotenvDocument } from "vael:dotenv";
@@ -318,6 +326,7 @@ declare module "vael:dotenv" {
      *
      * @param text Inline comment text (without leading `#`).
      * @returns `this` for chaining.
+     * @throws {TypeError} when `text` is not a string.
      * @example
      * ```ts
      * import { DotenvDocument } from "vael:dotenv";
@@ -335,6 +344,7 @@ declare module "vael:dotenv" {
      * @param key Variable name.
      * @param value Variable value.
      * @returns `this` for chaining.
+     * @throws {TypeError} when `key` or `value` is not a string.
      * @example
      * ```ts
      * import { DotenvDocument } from "vael:dotenv";
@@ -352,6 +362,7 @@ declare module "vael:dotenv" {
      * @param key Variable name.
      * @param value Variable value.
      * @returns `this` for chaining.
+     * @throws {TypeError} when `key` or `value` is not a string.
      * @example
      * ```ts
      * import { DotenvDocument } from "vael:dotenv";
@@ -368,6 +379,7 @@ declare module "vael:dotenv" {
      *
      * @param other Source `DotenvDocument` to merge from.
      * @returns `this` for chaining.
+     * @throws {TypeError} when `other` is not a `DotenvDocument`.
      * @example
      * ```ts
      * import { parseDocument } from "vael:dotenv";
@@ -448,6 +460,7 @@ declare module "vael:dotenv" {
    *
    * @param content Raw dotenv text.
    * @returns Parsed key-value record.
+   * @throws {TypeError} when `content` is not a string.
    * @example
    * ```ts
    * import { parse } from "vael:dotenv";
@@ -463,6 +476,8 @@ declare module "vael:dotenv" {
    *
    * @param content Raw dotenv text.
    * @returns Parsed `DotenvDocument`.
+   * @throws {TypeError} when `content` is not a string.
+   * @throws {RangeError} if the per-runtime `DotenvDocument` handle limit is exceeded.
    * @example
    * ```ts
    * import { parseDocument } from "vael:dotenv";
@@ -479,6 +494,7 @@ declare module "vael:dotenv" {
    *
    * @param data Key-value record (skipping `undefined` values) or `DotenvDocument`.
    * @returns Serialized dotenv text.
+   * @throws {TypeError} when `data` is neither a plain object of string/`undefined` values nor a `DotenvDocument`.
    * @example
    * ```ts
    * import { stringify } from "vael:dotenv";
@@ -494,6 +510,7 @@ declare module "vael:dotenv" {
    *
    * @param doc Source `DotenvDocument`.
    * @returns Serialized dotenv text.
+   * @throws {TypeError} when `doc` is not a `DotenvDocument`.
    * @example
    * ```ts
    * import { parseDocument, stringifyDocument } from "vael:dotenv";
@@ -512,6 +529,9 @@ declare module "vael:dotenv" {
    * @param data Input key-value record.
    * @param options Optional expansion options.
    * @returns New expanded key-value record.
+   * @throws {TypeError} on invalid `data` or `options`, or combining `commands.allowed` with `commands.shell: true`.
+   * @throws {RangeError} when `commands.timeout` or `commands.maxSize` is out of range.
+   * @throws {Error} (`"VAEL_ENV_SYNTAX"`, `"VAEL_ENV_REQUIRED"`, `"VAEL_ENV_UNPERMITTED_COMMAND"`, `"VAEL_ENV_COMMAND_FAILED"`, `"VAEL_ENV_COMMAND_TIMEOUT"`, `"VAEL_ENV_OUTPUT_TOO_LARGE"`, `"VAEL_UNSUPPORTED_PLATFORM"`) on expansion failure or disabled `vael:env`.
    * @example
    * ```ts
    * import { expand } from "vael:dotenv";
@@ -533,6 +553,9 @@ declare module "vael:dotenv" {
    * @param source Raw dotenv text, plain record, or `DotenvDocument`.
    * @param options Optional load and expansion options.
    * @returns Loaded (and expanded) key-value record.
+   * @throws {TypeError} on invalid `source` or `options`.
+   * @throws {RangeError} when `commands.timeout` or `commands.maxSize` is out of range.
+   * @throws {Error} (`"VAEL_ENV_INVALID_KEY"`, `"VAEL_ENV_NUL_VALUE"`, `"VAEL_ENV_SET_FAILED"`, `"VAEL_ENV_SYNTAX"`, `"VAEL_ENV_REQUIRED"`, `"VAEL_ENV_UNPERMITTED_COMMAND"`, `"VAEL_ENV_COMMAND_FAILED"`, `"VAEL_ENV_COMMAND_TIMEOUT"`, `"VAEL_ENV_OUTPUT_TOO_LARGE"`, `"VAEL_UNSUPPORTED_PLATFORM"`) on expansion/set failure or disabled `vael:env`.
    * @example
    * ```ts
    * import { load } from "vael:dotenv";

@@ -190,6 +190,7 @@ declare module "vael:env" {
     /**
      * Create an empty `EnvDiff`.
      *
+     * @throws {RangeError} if the per-runtime `EnvDiff` handle limit is exceeded.
      * @example
      * ```ts
      * import { EnvDiff } from "vael:env";
@@ -207,6 +208,8 @@ declare module "vael:env" {
      * @param key Valid environment variable name (`[A-Za-z_][A-Za-z0-9_]*`).
      * @param value Variable value without NUL bytes.
      * @returns `this` for chaining.
+     * @throws {TypeError} when `key` or `value` is not a string.
+     * @throws {Error} (`"VAEL_ENV_INVALID_KEY"`, `"VAEL_ENV_NUL_VALUE"`) when `key` is invalid or `value` contains NUL bytes.
      * @example
      * ```ts
      * import { EnvDiff } from "vael:env";
@@ -223,6 +226,8 @@ declare module "vael:env" {
      *
      * @param key Valid environment variable name.
      * @returns `this` for chaining.
+     * @throws {TypeError} when `key` is not a string.
+     * @throws {Error} (`"VAEL_ENV_INVALID_KEY"`) when `key` is invalid.
      * @example
      * ```ts
      * import { EnvDiff } from "vael:env";
@@ -240,6 +245,8 @@ declare module "vael:env" {
      * @param key Target `PATH`-style variable name.
      * @param entry Directory path to prepend.
      * @returns `this` for chaining.
+     * @throws {TypeError} when `key` or `entry` is not a string.
+     * @throws {Error} (`"VAEL_ENV_INVALID_KEY"`, `"VAEL_ENV_NUL_VALUE"`) when `key` is invalid or `entry` contains NUL bytes.
      * @example
      * ```ts
      * import { EnvDiff } from "vael:env";
@@ -257,6 +264,8 @@ declare module "vael:env" {
      * @param key Target `PATH`-style variable name.
      * @param entry Directory path to append.
      * @returns `this` for chaining.
+     * @throws {TypeError} when `key` or `entry` is not a string.
+     * @throws {Error} (`"VAEL_ENV_INVALID_KEY"`, `"VAEL_ENV_NUL_VALUE"`) when `key` is invalid or `entry` contains NUL bytes.
      * @example
      * ```ts
      * import { EnvDiff } from "vael:env";
@@ -273,6 +282,8 @@ declare module "vael:env" {
      *
      * @param shell Target shell syntax (`"sh"`, `"bash"`, `"zsh"`, `"fish"`, `"powershell"`, `"pwsh"`, `"nushell"`, or `"nu"`).
      * @returns Rendered shell script text.
+     * @throws {TypeError} when `shell` is not a string.
+     * @throws {Error} (`"VAEL_ENV_INVALID_SHELL"`) when `shell` is not a recognized dialect.
      * @example
      * ```ts
      * import { EnvDiff } from "vael:env";
@@ -290,6 +301,7 @@ declare module "vael:env" {
    *
    * @param key Environment variable name.
    * @returns Variable value or `undefined`.
+   * @throws {TypeError} when `key` is not a string.
    * @example
    * ```ts
    * import { get, set } from "vael:env";
@@ -306,6 +318,8 @@ declare module "vael:env" {
    *
    * @param key Valid environment variable name (`[A-Za-z_][A-Za-z0-9_]*`).
    * @param value Value without NUL bytes.
+   * @throws {TypeError} when `key` or `value` is not a string.
+   * @throws {Error} (`"VAEL_ENV_INVALID_KEY"`, `"VAEL_ENV_NUL_VALUE"`, `"VAEL_ENV_SET_FAILED"`) on invalid key, NUL byte in value, or host environment failure.
    * @example
    * ```ts
    * import { get, set } from "vael:env";
@@ -322,6 +336,7 @@ declare module "vael:env" {
    *
    * @param key Environment variable name.
    * @returns `true` if `key` exists.
+   * @throws {TypeError} when `key` is not a string.
    * @example
    * ```ts
    * import { has, set } from "vael:env";
@@ -337,6 +352,8 @@ declare module "vael:env" {
    * Remove environment variable `key`.
    *
    * @param key Valid environment variable name.
+   * @throws {TypeError} when `key` is not a string.
+   * @throws {Error} (`"VAEL_ENV_INVALID_KEY"`, `"VAEL_ENV_SET_FAILED"`) on invalid key or host environment failure.
    * @example
    * ```ts
    * import { has, remove, set } from "vael:env";
@@ -369,6 +386,8 @@ declare module "vael:env" {
    * Apply multiple environment updates; keys mapped to `undefined` are removed.
    *
    * @param values Map of variable names to values (or `undefined` to unset).
+   * @throws {TypeError} when `values` is not a plain object or contains non-string/non-undefined values.
+   * @throws {Error} (`"VAEL_ENV_INVALID_KEY"`, `"VAEL_ENV_NUL_VALUE"`, `"VAEL_ENV_SET_FAILED"`) on invalid key, NUL byte in value, or host failure.
    * @example
    * ```ts
    * import { get, merge } from "vael:env";
@@ -384,6 +403,8 @@ declare module "vael:env" {
    * Set non-`undefined` entries from `values` only for keys not already set.
    *
    * @param values Candidate variable defaults.
+   * @throws {TypeError} when `values` is not a plain object or contains non-string/non-undefined values.
+   * @throws {Error} (`"VAEL_ENV_INVALID_KEY"`, `"VAEL_ENV_NUL_VALUE"`, `"VAEL_ENV_SET_FAILED"`) on invalid key, NUL byte in value, or host failure.
    * @example
    * ```ts
    * import { get, set, union } from "vael:env";
@@ -510,6 +531,8 @@ declare module "vael:env" {
    * Replace the `PATH` environment variable with `value`.
    *
    * @param value Replacement `PATH` string.
+   * @throws {TypeError} when `value` is not a string.
+   * @throws {Error} (`"VAEL_ENV_NUL_VALUE"`, `"VAEL_ENV_SET_FAILED"`) if `value` contains NUL bytes or host update fails.
    * @example
    * ```ts
    * import { getPath, setPath } from "vael:env";
@@ -527,6 +550,7 @@ declare module "vael:env" {
    *
    * @param value Optional path string to split instead of current `PATH`.
    * @returns Array of path entries.
+   * @throws {TypeError} when `value` is provided (not `undefined`) and not a string.
    * @example
    * ```ts
    * import { splitPath } from "vael:env";
@@ -542,6 +566,8 @@ declare module "vael:env" {
    *
    * @param entries Path entries to join.
    * @returns Joined `PATH` string.
+   * @throws {TypeError} when `entries` is not an array of strings.
+   * @throws {Error} (`"VAEL_ENV_NUL_VALUE"`) if any entry contains NUL bytes.
    * @example
    * ```ts
    * import { joinPath } from "vael:env";
@@ -556,6 +582,8 @@ declare module "vael:env" {
    * Prepend `entry` to `PATH` unless it is already the first entry.
    *
    * @param entry Directory entry to prepend.
+   * @throws {TypeError} when `entry` is not a string.
+   * @throws {Error} (`"VAEL_ENV_NUL_VALUE"`, `"VAEL_ENV_SET_FAILED"`) if `entry` contains NUL bytes or host update fails.
    * @example
    * ```ts
    * import { hasPath, prependPath } from "vael:env";
@@ -571,6 +599,8 @@ declare module "vael:env" {
    * Append `entry` to `PATH` unless it is already the last entry.
    *
    * @param entry Directory entry to append.
+   * @throws {TypeError} when `entry` is not a string.
+   * @throws {Error} (`"VAEL_ENV_NUL_VALUE"`, `"VAEL_ENV_SET_FAILED"`) if `entry` contains NUL bytes or host update fails.
    * @example
    * ```ts
    * import { appendPath, hasPath } from "vael:env";
@@ -587,6 +617,7 @@ declare module "vael:env" {
    *
    * @param entry Directory entry to test.
    * @returns `true` if `entry` is in `PATH`.
+   * @throws {TypeError} when `entry` is not a string.
    * @example
    * ```ts
    * import { appendPath, hasPath } from "vael:env";
@@ -602,6 +633,8 @@ declare module "vael:env" {
    * Remove all occurrences of `entry` from `PATH`.
    *
    * @param entry Directory entry to remove.
+   * @throws {TypeError} when `entry` is not a string.
+   * @throws {Error} (`"VAEL_ENV_SET_FAILED"`) if host `PATH` update fails.
    * @example
    * ```ts
    * import { hasPath, prependPath, removePath } from "vael:env";
@@ -619,6 +652,8 @@ declare module "vael:env" {
    *
    * @param oldEntry Existing entry to replace.
    * @param newEntry Replacement entry.
+   * @throws {TypeError} when `oldEntry` or `newEntry` is not a string.
+   * @throws {Error} (`"VAEL_ENV_NUL_VALUE"`, `"VAEL_ENV_SET_FAILED"`) if `newEntry` contains NUL bytes or host update fails.
    * @example
    * ```ts
    * import { hasPath, prependPath, replacePath } from "vael:env";

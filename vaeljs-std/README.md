@@ -129,7 +129,7 @@ fn run_remote_command(
 
 * **Zero engine or async runtime dependencies:** Carries zero JavaScript engine crates (`v8`, `deno_core`, `deno_ast`, `rquickjs`), zero `tokio`, and zero `hyper`.
 * **Fail-closed defaults:** Secret buffers use `Zeroizing` where applicable, error messages avoid echoing secrets or caller paths, and bounded readers/limits cap memory usage.
-* **`wasm32` portable subset:** The `crypto`, `os`, and `template` features compile cleanly without OS socket or process dependencies (used by `vaeljs-playground-wasm` via `vaeljs-lite-core`). Features that require host processes, sockets, or native filesystem descriptors (`archive`, `exec`, `fetch`, `fs`, `ssh`) target native Unix/Windows hosts.
+* **`wasm32` portable subset:** The `crypto`, `darwin-plist`, `dotenv`, `env` (in-memory store, no command substitution), `html`, `os` (dirs/pure parsers), `template`, and `win32-pe` features compile cleanly without OS socket or process dependencies (used by `vaeljs-playground-wasm` via `vaeljs-lite-core`). Features that require host processes, sockets, OS services/keyrings/registries, or native filesystem descriptors (`archive`, `darwin`, `exec`, `fetch`, `freebsd`, `fs`, `linux`, `platform-facades`, `ssh`, `unix`, `win32`) target native Unix/Windows hosts.
 
 ## Features
 
@@ -139,20 +139,31 @@ All module features are opt-in (`default = []`):
 | --- | --- | --- | --- |
 | `archive` | No | `vaeljs_std::archive` | `vael:archive` (`tar`, `tar.gz`, `tar.zst`, `zip`) with traversal and zip-bomb defense |
 | `crypto` | No | `vaeljs_std::crypto` | `vael:crypto` (BLAKE2/3, SHA-2, HMAC, AES-GCM/CBC, HKDF, PBKDF2, scrypt, bcrypt, Shamir, NEO1) |
+| `darwin-plist` | No | `vaeljs_std::darwin::plist` | `vael:darwin/plist` (pure-Rust XML and binary `bplist00` property list codec; Wasm-compatible) |
+| `darwin` | No | `vaeljs_std::darwin` | `vael:darwin/{keychain,launchd,plist}` (macOS Keychain, `launchd`, property lists) |
+| `dotenv` | No | `vaeljs_std::dotenv` | `vael:dotenv` (pure zero-I/O dotenv parser, source-preserving `DotenvDocument`, expansion; Wasm-compatible) |
+| `env` | No | `vaeljs_std::env` | `vael:env` (env store, `PATH`, Bash/Win32 expansion, `EnvDiff`; Wasm-compatible store without `$(cmd)`) |
 | `exec` | No | `vaeljs_std::exec` | `vael:exec` (argv-only process execution, `which`, advisory `FileLock`) |
 | `fetch` | No | `vaeljs_std::fetch` | `vael:fetch` (SSRF-guarded synchronous HTTP fetch via `ureq` and atomic streaming download) |
+| `freebsd` | No | `vaeljs_std::freebsd` | `vael:freebsd/{jails,rc}` (FreeBSD jail introspection and `rc.d`/`sysrc`) |
 | `fs` | No | `vaeljs_std::fs` | `vael:fs` and `vael:fs/acl` (fail-closed filesystem primitives, virtual FD table, ACL/xattr) |
+| `html` | No | `vaeljs_std::html` | `vael:html` (synchronous HTML5 parser, CSS selector queries, DOM manipulation; Wasm-compatible) |
 | `http` | No | `vaeljs_std::http` | `vael:http` (`Router`, static file containment, `SetCookie`/`parse_cookies`, header/body policies) |
-| `os` | No | `vaeljs_std::os` | `vael:os` and `vael:os/dirs` (OS release parsers, XDG dirs, `.NET SpecialFolder` mapping) |
+| `linux` | No | `vaeljs_std::linux` | `vael:linux/{keyring,libsecret,mounts,systemd}` (Linux kernel keyctl, Secret Service, mounts, systemd) |
+| `os` | No | `vaeljs_std::os` | `vael:os/{dirs,release,user,signals,sysinfo,proc}` (XDG/SpecialFolder dirs, release, user, signals, sysinfo, proc) |
+| `platform-facades` | No | `vaeljs_std::os_facades` | `vael:os/{keyring,service}` (cross-platform OS credential keyring and service facades) |
 | `ssh` | No | `vaeljs_std::ssh` | `vael:ssh` (host-key-pinned SSH `Connection::exec` and SFTP via `neotales-ssh`) |
 | `template` | No | `vaeljs_std::template` | `vael:template` (Go `text/template` and deterministic Sprig via `neotales-gotmpl` / `neotales-sprig`) |
+| `unix` | No | `vaeljs_std::unix` | `vael:unix/{rlimit,signals,user}` (POSIX user/group/umask, signals, and `rlimit`) |
+| `win32-pe` | No | `vaeljs_std::win32::pe` | `vael:win32/pe` (pure-Rust PE `VS_VERSIONINFO` resource byte parser; Wasm-compatible) |
+| `win32` | No | `vaeljs_std::win32` | `vael:win32/*` (8 modules: Credential Manager, Registry, Env, PE Verify, Accounts, Shortcuts, SCM, Scheduler) |
 | `test-support` | No | — | Additive fault-injection hooks inside `crypto` and `ssh` when enabled; never enables `crypto` or `ssh` alone |
 
 ## Limitations
 
 * **Synchronous only:** Every API blocks the calling thread. Async JS wrappers (`Promise` scheduling, Tokio I/O, Hyper server loops) live in the runtime crates (`vaeljs-core` / `vaeljs-lite-core`), not here.
 * **Compile-time surface selection, not a sandbox:** Cargo features are additive across the dependency graph and select which backends are compiled in; runtime permission enforcement belongs to the host runtime.
-* **Targeted `unsafe`:** The crate root uses `#![deny(unsafe_code)]`; `archive`, `crypto`, `fetch`, `http`, `ssh`, and `template` use `#![forbid(unsafe_code)]`, while `exec`, `fs`, and `os` contain audited platform-specific FFI (`kill`, ACLs/FDs, Windows version/folder APIs).
+* **Targeted `unsafe`:** The crate root uses `#![deny(unsafe_code)]`; `archive`, `crypto`, `darwin`, `darwin-plist`, `dotenv`, `env`, `fetch`, `freebsd`, `html`, `http`, `platform-facades`, `ssh`, `template`, and `win32-pe` use `#![forbid(unsafe_code)]`, while `exec`, `fs`, `linux`, `os`, `unix`, and `win32` contain audited platform-specific FFI.
 
 ## Verification
 

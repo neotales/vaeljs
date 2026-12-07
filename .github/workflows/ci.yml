@@ -256,7 +256,7 @@ jobs:
       - name: Verify vaeljs-core solo-feature compilation and clippy
         run: |
           set -euo pipefail
-          for feat in node-compat vael-redis vael-nats vael-amqp vael-error vael-results vael-concurrency vael-resilience; do
+          for feat in node-compat vael-redis vael-nats vael-amqp vael-error vael-results vael-concurrency vael-resilience vael-env vael-dotenv vael-win32 vael-unix vael-linux vael-darwin vael-freebsd vael-os-facades vael-html; do
             cargo clippy --locked -p vaeljs-core --no-default-features --features "${feat}" --all-targets -- -D warnings
           done
 
@@ -325,7 +325,7 @@ jobs:
           set -euo pipefail
           cargo test --locked -p vaeljs-std --all-features
           cargo test --locked -p vaeljs-std --no-default-features
-          for feat in archive crypto exec fetch fs http os ssh template; do
+          for feat in archive crypto exec fetch fs http os ssh template env dotenv win32-pe win32 darwin-plist darwin unix linux freebsd platform-facades html; do
             cargo clippy --locked -p vaeljs-std --no-default-features --features "${feat}" --all-targets -- -D warnings
           done
 
@@ -431,7 +431,7 @@ jobs:
       - name: Verify vaeljs-lite-core solo-feature clippy
         run: |
           set -euo pipefail
-          for feat in vael-fs node-compat vael-archive vael-os vael-crypto vael-ssh vael-error vael-results vael-concurrency vael-resilience timers; do
+          for feat in vael-fs node-compat vael-archive vael-os vael-crypto vael-ssh vael-error vael-results vael-concurrency vael-resilience timers vael-env vael-dotenv vael-win32 vael-unix vael-linux vael-darwin vael-freebsd vael-os-facades vael-html vael-win32-pe vael-darwin-plist; do
             cargo clippy --locked -p vaeljs-lite-core --no-default-features --features "${feat}" --all-targets -- -D warnings
           done
 

@@ -577,6 +577,8 @@ declare module "vael:http" {
      * @param message Optional error message.
      * @param code Optional machine-readable error code.
      * @param details Optional structured error details.
+     * @throws {RangeError} when `status` is not an integer between `100` and `599`.
+     * @throws {TypeError} when `code` is supplied and not a string.
      * @example
      * ```ts
      * import { HttpError } from "vael:http";
@@ -680,6 +682,8 @@ declare module "vael:http" {
      * @param path Route path pattern.
      * @param handler Route handler function.
      * @returns `this` for chaining.
+     * @throws {TypeError} when `path` is invalid or `handler` is not a function.
+     * @throws {Error} (`"VAEL_HTTP_INVALID_PATTERN"`, `"VAEL_HTTP_ROUTE_CONFLICT"`, `"VAEL_HTTP_ROUTE_LIMIT_EXCEEDED"`, `"VAEL_HTTP_CLOSED"`) on invalid/conflicting route or closed router/group.
      * @example
      * ```ts
      * import { createRouter, json } from "vael:http";
@@ -697,6 +701,8 @@ declare module "vael:http" {
      * @param path Route path pattern.
      * @param handler Route handler function.
      * @returns `this` for chaining.
+     * @throws {TypeError} when `path` is invalid or `handler` is not a function.
+     * @throws {Error} (`"VAEL_HTTP_INVALID_PATTERN"`, `"VAEL_HTTP_ROUTE_CONFLICT"`, `"VAEL_HTTP_ROUTE_LIMIT_EXCEEDED"`, `"VAEL_HTTP_CLOSED"`) on invalid/conflicting route or closed router/group.
      * @example
      * ```ts
      * import { createRouter, json } from "vael:http";
@@ -714,6 +720,8 @@ declare module "vael:http" {
      * @param path Route path pattern.
      * @param handler Route handler function.
      * @returns `this` for chaining.
+     * @throws {TypeError} when `path` is invalid or `handler` is not a function.
+     * @throws {Error} (`"VAEL_HTTP_INVALID_PATTERN"`, `"VAEL_HTTP_ROUTE_CONFLICT"`, `"VAEL_HTTP_ROUTE_LIMIT_EXCEEDED"`, `"VAEL_HTTP_CLOSED"`) on invalid/conflicting route or closed router/group.
      * @example
      * ```ts
      * import { createRouter, json } from "vael:http";
@@ -731,6 +739,8 @@ declare module "vael:http" {
      * @param path Route path pattern.
      * @param handler Route handler function.
      * @returns `this` for chaining.
+     * @throws {TypeError} when `path` is invalid or `handler` is not a function.
+     * @throws {Error} (`"VAEL_HTTP_INVALID_PATTERN"`, `"VAEL_HTTP_ROUTE_CONFLICT"`, `"VAEL_HTTP_ROUTE_LIMIT_EXCEEDED"`, `"VAEL_HTTP_CLOSED"`) on invalid/conflicting route or closed router/group.
      * @example
      * ```ts
      * import { createRouter, json } from "vael:http";
@@ -748,6 +758,8 @@ declare module "vael:http" {
      * @param path Route path pattern.
      * @param handler Route handler function.
      * @returns `this` for chaining.
+     * @throws {TypeError} when `path` is invalid or `handler` is not a function.
+     * @throws {Error} (`"VAEL_HTTP_INVALID_PATTERN"`, `"VAEL_HTTP_ROUTE_CONFLICT"`, `"VAEL_HTTP_ROUTE_LIMIT_EXCEEDED"`, `"VAEL_HTTP_CLOSED"`) on invalid/conflicting route or closed router/group.
      * @example
      * ```ts
      * import { createRouter, noContent } from "vael:http";
@@ -764,6 +776,8 @@ declare module "vael:http" {
      *
      * @param middlewares Middleware functions applied in left-to-right order.
      * @returns `this` for chaining.
+     * @throws {TypeError} if any middleware argument is not a function.
+     * @throws {Error} if called on a closed route group.
      * @example
      * ```ts
      * import { createRouter, logger, recover, requestId } from "vael:http";
@@ -781,6 +795,7 @@ declare module "vael:http" {
      * @param prefix Path prefix for all routes registered inside `fn`.
      * @param fn Builder callback receiving the scoped `ServeMux` group.
      * @returns `this` for chaining.
+     * @throws {TypeError} when `prefix` does not start with `'/'` or contains whitespace/`?`/`#`, or `fn` is not a function.
      * @example
      * ```ts
      * import { createRouter, json } from "vael:http";
@@ -801,6 +816,8 @@ declare module "vael:http" {
      * @param rootDir Local filesystem directory root.
      * @param options Optional static serving options (`{ index }`).
      * @returns `this` for chaining.
+     * @throws {TypeError} on invalid `urlPrefix`, `rootDir`, or `options`.
+     * @throws {Error} (`"VAEL_HTTP_INVALID_PATH"`, `"VAEL_HTTP_INVALID_PATTERN"`, `"VAEL_HTTP_ROUTE_CONFLICT"`, `"VAEL_HTTP_ROUTE_LIMIT_EXCEEDED"`, `"VAEL_HTTP_CLOSED"`) on path/route validation failure or closed router.
      * @example
      * ```ts
      * import { createRouter } from "vael:http";
@@ -825,6 +842,8 @@ declare module "vael:http" {
      * @param input Request URL string or `FetchInput` descriptor.
      * @param init Optional request method, headers, body, and remote address overrides.
      * @returns Promise resolving to the produced `HttpResponse`.
+     * @throws {TypeError} on invalid `input` URL/object or `init` options.
+     * @throws {Error} (`"VAEL_HTTP_CLOSED"`, `"VAEL_HTTP_INVALID_HEADER"`, `"VAEL_HTTP_LIMIT"`, `"VAEL_HTTP_INTERNAL"`) when the router is closed or request headers/dispatch fail.
      * @example
      * ```ts
      * import { createRouter, text } from "vael:http";
@@ -906,6 +925,8 @@ declare module "vael:http" {
    * @param data JSON-serializable value.
    * @param init Optional status code and headers.
    * @returns Immutable JSON `HttpResponse`.
+   * @throws {TypeError} if `data` is not JSON-serializable (`undefined`, cycles, `BigInt`) or `init` is invalid.
+   * @throws {RangeError} when `init.status` is outside `100..=599`.
    * @example
    * ```ts
    * import { json } from "vael:http";
@@ -923,6 +944,8 @@ declare module "vael:http" {
    * @param body HTML body string.
    * @param init Optional status code and headers.
    * @returns Immutable HTML `HttpResponse`.
+   * @throws {TypeError} when `body` is not a string or `init` is invalid.
+   * @throws {RangeError} when `init.status` is outside `100..=599`.
    * @example
    * ```ts
    * import { html } from "vael:http";
@@ -940,6 +963,8 @@ declare module "vael:http" {
    * @param body Plain-text body string.
    * @param init Optional status code and headers.
    * @returns Immutable plain-text `HttpResponse`.
+   * @throws {TypeError} when `body` is not a string or `init` is invalid.
+   * @throws {RangeError} when `init.status` is outside `100..=599`.
    * @example
    * ```ts
    * import { text } from "vael:http";
@@ -958,6 +983,7 @@ declare module "vael:http" {
    * @param status Redirect status code (`301`, `302`, `303`, `307`, or `308`, default `302`).
    * @returns Immutable redirect `HttpResponse`.
    * @throws {TypeError} on invalid status code or unsafe `location`.
+   * @throws {RangeError} when `status` is not `301`, `302`, `303`, `307`, or `308`.
    * @example
    * ```ts
    * import { redirect } from "vael:http";
@@ -974,6 +1000,8 @@ declare module "vael:http" {
    *
    * @param init Optional status/headers overrides (defaults to status `204`).
    * @returns Immutable empty `HttpResponse`.
+   * @throws {TypeError} when `init` is invalid.
+   * @throws {RangeError} when `init.status` is outside `100..=599`.
    * @example
    * ```ts
    * import { noContent } from "vael:http";
@@ -1016,6 +1044,8 @@ declare module "vael:http" {
    * @param code Optional machine-readable error code.
    * @param details Optional structured error details.
    * @returns New `HttpError` instance.
+   * @throws {RangeError} when `status` is not an integer between `100` and `599`.
+   * @throws {TypeError} when `code` is supplied and not a string.
    * @example
    * ```ts
    * import { httpError } from "vael:http";
@@ -1112,6 +1142,7 @@ declare module "vael:http" {
    * @param allow Optional list of allowed HTTP methods for the `Allow` header.
    * @param message Optional error message.
    * @returns `HttpError` with `status = 405`.
+   * @throws {TypeError} when `allow` is provided and not an array of non-empty strings.
    * @example
    * ```ts
    * import { methodNotAllowed } from "vael:http";
@@ -1137,6 +1168,7 @@ declare module "vael:http" {
    *
    * @param options Optional `{ onError }` observer.
    * @returns Composable `Middleware` function.
+   * @throws {TypeError} when `options` is not an object or `options.onError` is not a function.
    * @example
    * ```ts
    * import { createRouter, recover } from "vael:http";
@@ -1165,6 +1197,7 @@ declare module "vael:http" {
    *
    * @param options Optional `{ headerName, generator }` configuration.
    * @returns Composable `Middleware` function.
+   * @throws {TypeError} when `options`, `options.headerName`, or `options.generator` has an invalid type.
    * @example
    * ```ts
    * import { createRouter, json, requestId } from "vael:http";
@@ -1210,6 +1243,7 @@ declare module "vael:http" {
    *
    * @param options Optional `{ sink }` configuration.
    * @returns Composable `Middleware` function.
+   * @throws {TypeError} when `options` is not an object or `options.sink` is not a function.
    * @example
    * ```ts
    * import { createRouter, logger } from "vael:http";
@@ -1240,6 +1274,7 @@ declare module "vael:http" {
    *
    * @param options Optional header overrides or `false` flags to disable individual headers.
    * @returns Composable `Middleware` function.
+   * @throws {TypeError} when `options` is not an object or any header override is neither a string nor `false`.
    * @example
    * ```ts
    * import { createRouter, securityHeaders } from "vael:http";
@@ -1276,6 +1311,8 @@ declare module "vael:http" {
    *
    * @param options Optional CORS policy configuration.
    * @returns Composable `Middleware` function.
+   * @throws {TypeError} on invalid option types or combining `origin: "*"` with `credentials: true`.
+   * @throws {RangeError} when `options.maxAge` is not a non-negative integer.
    * @example
    * ```ts
    * import { cors, createRouter } from "vael:http";
@@ -1292,6 +1329,7 @@ declare module "vael:http" {
    *
    * @param middlewares Middleware functions to compose.
    * @returns Combined `Middleware` function.
+   * @throws {TypeError} if any argument is not a function.
    * @example
    * ```ts
    * import { compose, createRouter, logger, recover, requestId } from "vael:http";
@@ -1373,7 +1411,7 @@ declare module "vael:http" {
    * @param handlerOrMux Request handler function or `ServeMux` router instance.
    * @returns Running `Server` handle.
    * @throws {TypeError} on invalid handler/router.
-   * @throws {Error} on bind failure.
+   * @throws {Error} (`"VAEL_HTTP_BIND"`, `"VAEL_HTTP_LIMIT"`, `"VAEL_HTTP_NO_EXECUTOR"`) on bind or runtime failure.
    * @example
    * ```ts
    * import { serve, text } from "vael:http";
@@ -1405,7 +1443,7 @@ declare module "vael:http" {
    * @returns Running `Server` handle.
    * @throws {TypeError} on invalid options or handler/router.
    * @throws {RangeError} when `port` or `maxBodyBytes` is out of range.
-   * @throws {Error} on bind failure.
+   * @throws {Error} (`"VAEL_HTTP_BIND"`, `"VAEL_HTTP_LIMIT"`, `"VAEL_HTTP_NO_EXECUTOR"`) on bind or runtime failure.
    * @since 0.0.0-alpha.0
    */
   export function serve(options: ServeOptions, handlerOrMux: Handler | ServeMux): Server;
@@ -1415,6 +1453,8 @@ declare module "vael:http" {
    *
    * @param header Raw `Cookie` header value.
    * @returns Record mapping cookie names to decoded string values.
+   * @throws {TypeError} when `header` is not a string.
+   * @throws {Error} (`"VAEL_HTTP_INVALID_COOKIE"`) when cookie syntax or bounds fail validation.
    * @example
    * ```ts
    * import { parseCookies } from "vael:http";

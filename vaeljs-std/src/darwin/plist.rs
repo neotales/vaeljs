@@ -11,6 +11,9 @@ use std::fmt::Write as _;
 
 /// Maximum input byte length accepted by plist parsers (`16 MiB`).
 pub const MAX_PLIST_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum cumulative decoded bytes across a `bplist00` tree (`32 MiB`),
+/// bounding shared-object DAG heap amplification.
+const MAX_DECODED_PLIST_BYTES: usize = MAX_PLIST_BYTES * 2;
 /// Maximum container nesting depth.
 pub const MAX_PLIST_DEPTH: usize = 64;
 /// Maximum total decoded or serialized plist objects.
@@ -540,6 +543,7 @@ pub fn parse_binary_plist(bytes: &[u8]) -> Result<PlistValue, PlistError> {
         object_ref_size,
         visiting: vec![false; num_objects],
         decoded_nodes: 0,
+        decoded_bytes: 0,
     };
     decoder.decode(top_object, 0)
 }
@@ -559,9 +563,19 @@ struct BplistDecoder<'a> {
     object_ref_size: usize,
     visiting: Vec<bool>,
     decoded_nodes: usize,
+    decoded_bytes: usize,
 }
 
 impl<'a> BplistDecoder<'a> {
+    fn charge_bytes(&mut self, bytes: usize) -> Result<(), PlistError> {
+        self.decoded_bytes = self.decoded_bytes.saturating_add(bytes);
+        if self.decoded_bytes > MAX_DECODED_PLIST_BYTES {
+            return Err(PlistError::LimitExceeded(
+                "bplist decoded byte budget exceeded",
+            ));
+        }
+        Ok(())
+    }
     fn read_obj_ref(&self, pos: usize) -> Result<usize, PlistError> {
         let end = pos
             .checked_add(self.object_ref_size)
@@ -628,6 +642,7 @@ impl<'a> BplistDecoder<'a> {
                 "bplist decoded object budget exceeded",
             ));
         }
+        self.charge_bytes(std::mem::size_of::<PlistValue>())?;
         if self.visiting[obj_idx] {
             return Err(PlistError::CyclicReference);
         }
@@ -712,6 +727,7 @@ impl<'a> BplistDecoder<'a> {
                         "truncated data payload".to_owned(),
                     ));
                 }
+                self.charge_bytes(len)?;
                 Ok(PlistValue::Data(self.bytes[payload_start..end].to_vec()))
             }
             _ if hi == 0x50 => {
@@ -729,6 +745,7 @@ impl<'a> BplistDecoder<'a> {
                 let s = std::str::from_utf8(&self.bytes[payload_start..end]).map_err(|err| {
                     PlistError::InvalidFormat(format!("invalid UTF-8/ASCII bplist string: {err}"))
                 })?;
+                self.charge_bytes(len)?;
                 Ok(PlistValue::String(s.to_owned()))
             }
             _ if hi == 0x60 => {
@@ -746,6 +763,7 @@ impl<'a> BplistDecoder<'a> {
                         "truncated UTF-16 string".to_owned(),
                     ));
                 }
+                self.charge_bytes(byte_len)?;
                 let mut units = Vec::with_capacity(char_count);
                 for chunk in self.bytes[payload_start..end].as_chunks::<2>().0 {
                     units.push(u16::from_be_bytes(*chunk));
@@ -753,6 +771,7 @@ impl<'a> BplistDecoder<'a> {
                 let s = String::from_utf16(&units).map_err(|err| {
                     PlistError::InvalidFormat(format!("invalid UTF-16BE bplist string: {err}"))
                 })?;
+                self.charge_bytes(s.len().saturating_sub(byte_len))?;
                 Ok(PlistValue::String(s))
             }
             _ if hi == 0xA0 => {
@@ -769,6 +788,7 @@ impl<'a> BplistDecoder<'a> {
                 if refs_end > self.offset_table_offset {
                     return Err(PlistError::InvalidFormat("truncated array refs".to_owned()));
                 }
+                self.charge_bytes(count.saturating_mul(std::mem::size_of::<PlistValue>()))?;
                 let mut items = Vec::with_capacity(count);
                 for i in 0..count {
                     let ref_pos = refs_start + i * self.object_ref_size;
@@ -794,6 +814,9 @@ impl<'a> BplistDecoder<'a> {
                 if refs_end > self.offset_table_offset {
                     return Err(PlistError::InvalidFormat("truncated dict refs".to_owned()));
                 }
+                self.charge_bytes(
+                    count.saturating_mul(std::mem::size_of::<(String, PlistValue)>()),
+                )?;
                 let val_refs_start = refs_start + half_bytes;
                 let mut map = BTreeMap::new();
                 for i in 0..count {
@@ -1748,5 +1771,43 @@ mod tests {
             leftovers.is_empty(),
             "unexpected leftover temp files: {leftovers:?}"
         );
+    }
+
+    #[test]
+    fn rejects_shared_object_dag_heap_amplification() {
+        // Construct a small valid bplist00 (~129 KiB) where object 0 is a 512-element
+        // 0xA0 Array referencing shared object 1 (a 128 KiB 0x40 Data blob) 512 times,
+        // amplifying decoded payload bytes to 64 MiB (> 32 MiB decoded byte cap).
+        const REPEAT_COUNT: u16 = 512;
+        const DATA_LEN: u32 = 128 * 1024;
+
+        let mut bytes = Vec::from(b"bplist00".as_slice());
+        let obj0_off = bytes.len() as u32;
+        bytes.extend_from_slice(&[0xAF, 0x11]);
+        bytes.extend_from_slice(&REPEAT_COUNT.to_be_bytes());
+        bytes.resize(bytes.len() + usize::from(REPEAT_COUNT), 0x01);
+
+        let obj1_off = bytes.len() as u32;
+        bytes.extend_from_slice(&[0x4F, 0x12]);
+        bytes.extend_from_slice(&DATA_LEN.to_be_bytes());
+        bytes.resize(bytes.len() + (DATA_LEN as usize), 0x41);
+
+        let offset_table_off = bytes.len() as u64;
+        bytes.extend_from_slice(&obj0_off.to_be_bytes());
+        bytes.extend_from_slice(&obj1_off.to_be_bytes());
+
+        // 32-byte trailer: offset_int_size = 4, object_ref_size = 1, num_objects = 2, top = 0.
+        bytes.extend_from_slice(&[0u8; 6]);
+        bytes.push(4);
+        bytes.push(1);
+        bytes.extend_from_slice(&2u64.to_be_bytes());
+        bytes.extend_from_slice(&0u64.to_be_bytes());
+        bytes.extend_from_slice(&offset_table_off.to_be_bytes());
+
+        assert!(bytes.len() < MAX_PLIST_BYTES);
+        assert!(matches!(
+            parse_plist(&bytes),
+            Err(PlistError::LimitExceeded(_))
+        ));
     }
 }

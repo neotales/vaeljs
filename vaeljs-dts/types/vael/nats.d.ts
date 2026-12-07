@@ -148,6 +148,7 @@ declare module "vael:nats" {
     /**
      * Decode `data` as UTF-8 text.
      *
+     * @throws {NatsError} (`"VAEL_NATS_PROTOCOL"`) if `data` is not valid UTF-8.
      * @example
      * ```ts
      * import { connect } from "vael:nats";
@@ -163,6 +164,8 @@ declare module "vael:nats" {
     /**
      * Decode `data` as UTF-8 and parse as JSON.
      *
+     * @throws {NatsError} (`"VAEL_NATS_PROTOCOL"`) if `data` is not valid UTF-8.
+     * @throws {SyntaxError} if the decoded UTF-8 payload is not valid JSON.
      * @example
      * ```ts
      * import { connect } from "vael:nats";
@@ -177,6 +180,8 @@ declare module "vael:nats" {
     /**
      * Publish a reply to `msg.reply`. Throws `NatsError` if no `reply` is present.
      *
+     * @throws {TypeError} on invalid `payload` or `options` types.
+     * @throws {NatsError} (`"VAEL_NATS_CONFIG"`, `"VAEL_NATS_CLOSED"`, `"VAEL_NATS_LIMIT"`, `"VAEL_NATS_IO"`) when `reply` is absent or publishing fails.
      * @example
      * ```ts
      * import { connect } from "vael:nats";
@@ -192,6 +197,7 @@ declare module "vael:nats" {
     /**
      * Send a JetStream positive acknowledgment (`+ACK`) if `reply` is present.
      *
+     * @throws {NatsError} (`"VAEL_NATS_CLOSED"`, `"VAEL_NATS_IO"`) if sending the acknowledgment fails.
      * @example
      * ```ts
      * import { connect } from "vael:nats";
@@ -208,6 +214,7 @@ declare module "vael:nats" {
     /**
      * Send a JetStream negative acknowledgment (`-NAK`) if `reply` is present.
      *
+     * @throws {NatsError} (`"VAEL_NATS_CLOSED"`, `"VAEL_NATS_IO"`) if sending the acknowledgment fails.
      * @example
      * ```ts
      * import { connect } from "vael:nats";
@@ -224,6 +231,7 @@ declare module "vael:nats" {
     /**
      * Send a JetStream terminal acknowledgment (`+TERM`) if `reply` is present.
      *
+     * @throws {NatsError} (`"VAEL_NATS_CLOSED"`, `"VAEL_NATS_IO"`) if sending the acknowledgment fails.
      * @example
      * ```ts
      * import { connect } from "vael:nats";
@@ -240,6 +248,7 @@ declare module "vael:nats" {
     /**
      * Notify JetStream that work is still in progress (`+WPI`) to reset ack wait if `reply` is present.
      *
+     * @throws {NatsError} (`"VAEL_NATS_CLOSED"`, `"VAEL_NATS_IO"`) if sending the progress frame fails.
      * @example
      * ```ts
      * import { connect } from "vael:nats";
@@ -265,6 +274,7 @@ declare module "vael:nats" {
     /**
      * Await the next delivered message, or `null` once unsubscribed or exhausted.
      *
+     * @throws {NatsError} (`"VAEL_NATS_PROTOCOL"`, `"VAEL_NATS_LIMIT"`, `"VAEL_NATS_IO"`) on subscription stream error.
      * @example
      * ```ts
      * import { connect } from "vael:nats";
@@ -294,6 +304,7 @@ declare module "vael:nats" {
     /**
      * Iterate asynchronously over incoming messages (`for await (const msg of sub)`).
      *
+     * @throws {NatsError} (`"VAEL_NATS_PROTOCOL"`, `"VAEL_NATS_LIMIT"`, `"VAEL_NATS_IO"`) if the underlying stream fails.
      * @example
      * ```ts
      * import { connect } from "vael:nats";
@@ -356,6 +367,9 @@ declare module "vael:nats" {
     /**
      * Publish a message to a JetStream subject and await server acknowledgment.
      *
+     * @throws {TypeError} on invalid `subject`, `payload`, or `options` types.
+     * @throws {RangeError} when `options.timeoutMs` is outside `1..=300000`.
+     * @throws {NatsError} (`"VAEL_NATS_CLOSED"`, `"VAEL_NATS_CONFIG"`, `"VAEL_NATS_TIMEOUT"`, `"VAEL_NATS_SERVER"`, `"VAEL_NATS_NOT_FOUND"`, `"VAEL_NATS_LIMIT"`, `"VAEL_NATS_PROTOCOL"`, `"VAEL_NATS_IO"`) on publish or ack failure.
      * @example
      * ```ts
      * import { connect } from "vael:nats";
@@ -377,6 +391,8 @@ declare module "vael:nats" {
     /**
      * Retrieve JetStream stream metadata via `$JS.API.STREAM.INFO`.
      *
+     * @throws {TypeError} when `stream` is not a string.
+     * @throws {NatsError} (`"VAEL_NATS_CLOSED"`, `"VAEL_NATS_CONFIG"`, `"VAEL_NATS_TIMEOUT"`, `"VAEL_NATS_SERVER"`, `"VAEL_NATS_NOT_FOUND"`, `"VAEL_NATS_PROTOCOL"`, `"VAEL_NATS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:nats";
@@ -391,6 +407,8 @@ declare module "vael:nats" {
     /**
      * Create or update a JetStream stream via `$JS.API.STREAM.CREATE`.
      *
+     * @throws {TypeError} when `config` is not a valid object.
+     * @throws {NatsError} (`"VAEL_NATS_CLOSED"`, `"VAEL_NATS_CONFIG"`, `"VAEL_NATS_TIMEOUT"`, `"VAEL_NATS_SERVER"`, `"VAEL_NATS_PROTOCOL"`, `"VAEL_NATS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:nats";
@@ -407,6 +425,8 @@ declare module "vael:nats" {
     /**
      * Delete a JetStream stream via `$JS.API.STREAM.DELETE`.
      *
+     * @throws {TypeError} when `stream` is not a string.
+     * @throws {NatsError} (`"VAEL_NATS_CLOSED"`, `"VAEL_NATS_CONFIG"`, `"VAEL_NATS_TIMEOUT"`, `"VAEL_NATS_SERVER"`, `"VAEL_NATS_NOT_FOUND"`, `"VAEL_NATS_PROTOCOL"`, `"VAEL_NATS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:nats";
@@ -420,6 +440,8 @@ declare module "vael:nats" {
     /**
      * Create or update a JetStream durable/ephemeral consumer.
      *
+     * @throws {TypeError} when `stream` is not a string or `config` is not a valid object.
+     * @throws {NatsError} (`"VAEL_NATS_CLOSED"`, `"VAEL_NATS_CONFIG"`, `"VAEL_NATS_TIMEOUT"`, `"VAEL_NATS_SERVER"`, `"VAEL_NATS_NOT_FOUND"`, `"VAEL_NATS_PROTOCOL"`, `"VAEL_NATS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:nats";
@@ -439,6 +461,9 @@ declare module "vael:nats" {
     /**
      * Pull up to `options.maxMessages` messages from a JetStream pull consumer.
      *
+     * @throws {TypeError} on invalid `stream`, `consumer`, or `options` types.
+     * @throws {RangeError} when `options.maxMessages` (`1..=1024`) or `options.expiresMs` (`1..=300000`) is out of range.
+     * @throws {NatsError} (`"VAEL_NATS_CLOSED"`, `"VAEL_NATS_CONFIG"`, `"VAEL_NATS_TIMEOUT"`, `"VAEL_NATS_SERVER"`, `"VAEL_NATS_NOT_FOUND"`, `"VAEL_NATS_LIMIT"`, `"VAEL_NATS_PROTOCOL"`, `"VAEL_NATS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:nats";
@@ -471,6 +496,8 @@ declare module "vael:nats" {
     /**
      * Publish `payload` to `subject`.
      *
+     * @throws {TypeError} on invalid `subject`, `payload`, or `options` types.
+     * @throws {NatsError} (`"VAEL_NATS_CLOSED"`, `"VAEL_NATS_CONFIG"`, `"VAEL_NATS_LIMIT"`, `"VAEL_NATS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:nats";
@@ -490,6 +517,9 @@ declare module "vael:nats" {
     /**
      * Send a request to `subject` and await a single `NatsMessage` reply.
      *
+     * @throws {TypeError} on invalid `subject`, `payload`, or `options` types.
+     * @throws {RangeError} when `options.timeoutMs` is outside `1..=300000`.
+     * @throws {NatsError} (`"VAEL_NATS_CLOSED"`, `"VAEL_NATS_CONFIG"`, `"VAEL_NATS_TIMEOUT"`, `"VAEL_NATS_NOT_FOUND"`, `"VAEL_NATS_LIMIT"`, `"VAEL_NATS_PROTOCOL"`, `"VAEL_NATS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:nats";
@@ -508,6 +538,9 @@ declare module "vael:nats" {
     /**
      * Synchronously create a subscription to `subject` (supporting `*` and `>` wildcards).
      *
+     * @throws {TypeError} on invalid `subject` or `options` types.
+     * @throws {RangeError} when `options.max` is out of range.
+     * @throws {NatsError} (`"VAEL_NATS_CLOSED"`, `"VAEL_NATS_CONFIG"`, `"VAEL_NATS_LIMIT"`, `"VAEL_NATS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:nats";
@@ -524,6 +557,7 @@ declare module "vael:nats" {
     /**
      * Send `PING` and await `PONG` round-trip to flush outbound frames.
      *
+     * @throws {NatsError} (`"VAEL_NATS_CLOSED"`, `"VAEL_NATS_TIMEOUT"`, `"VAEL_NATS_PROTOCOL"`, `"VAEL_NATS_IO"`) on failure.
      * @example
      * ```ts
      * import { connect } from "vael:nats";
@@ -583,8 +617,9 @@ declare module "vael:nats" {
    *
    * @param options NATS connection options.
    * @returns Promise resolving to a connected `NatsClient`.
-   * @throws {TypeError} on invalid argument types.
-   * @throws {NatsError} on connection, authentication, TLS, or timeout failures.
+   * @throws {TypeError} on invalid argument or option types.
+   * @throws {RangeError} when `port`, `connectTimeoutMs`, or `requestTimeoutMs` is out of range.
+   * @throws {NatsError} (`"VAEL_NATS_CONFIG"`, `"VAEL_NATS_CONNECT"`, `"VAEL_NATS_TLS"`, `"VAEL_NATS_AUTH"`, `"VAEL_NATS_TIMEOUT"`, `"VAEL_NATS_PROTOCOL"`, `"VAEL_NATS_SERVER"`, `"VAEL_NATS_IO"`) on connection or handshake failures.
    * @example
    * ```ts
    * import { connect } from "vael:nats";

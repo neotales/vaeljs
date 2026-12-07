@@ -332,6 +332,28 @@ test("expand command substitution enforces security invariants", async () => {
         });
         assert.strictEquals(asyncCmd, "hi async");
     }
+
+    // 9. Sparse commands.allowed arrays must not inherit polluted Array.prototype indices
+    const proto = Array.prototype as unknown as Record<number, unknown>;
+    proto[0] = "echo";
+    proto[1] = "echo";
+    try {
+        // deno-lint-ignore no-sparse-arrays
+        const sparseTop = [,];
+        assert.throws(
+            () => expand("$(echo hi)", { commands: { enabled: true, allowed: sparseTop as unknown as string[] } }),
+            TypeError,
+        );
+        // deno-lint-ignore no-sparse-arrays
+        const sparseInner = [["echo", ,]];
+        assert.throws(
+            () => expand("$(echo hi)", { commands: { enabled: true, allowed: sparseInner as unknown as string[][] } }),
+            TypeError,
+        );
+    } finally {
+        delete proto[0];
+        delete proto[1];
+    }
 });
 
 test("expandAsync resolves URL-like values via protocolHandler without shelling out", async () => {

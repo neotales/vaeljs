@@ -1161,7 +1161,7 @@ mod host_modules {
                         let q = parse_cred_query(ctx, &a.0[0])?;
                         run_async(
                             ctx,
-                            move || cred::get_secret_string(&q).map(|o| o.map(|z| z.to_string())),
+                            move || cred::get_secret_string(&q),
                             |ctx, o| match o {
                                 Some(s) => Ok(JsString::from_str(ctx.clone(), &s)?.into_value()),
                                 None => Ok(Value::new_null(ctx.clone())),

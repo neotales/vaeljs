@@ -984,19 +984,19 @@ mod platform {
             Ok(())
         }
 
-        fn maybe_remove_handler(&mut self) {
+        fn take_handler_removal(&mut self) -> bool {
             if self.handler_installed && self.listeners.is_empty() && self.waiters.is_empty() {
-                // SAFETY: removing our previously installed `console_ctrl_handler`.
-                unsafe {
-                    let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 0);
-                }
                 self.handler_installed = false;
+                true
+            } else {
+                false
             }
         }
     }
 
     struct Dispatcher {
         state: Mutex<DispatcherState>,
+        handler_lock: Mutex<()>,
         condvar: Condvar,
     }
 
@@ -1031,6 +1031,7 @@ mod platform {
         let init = DISPATCHER.get_or_init(|| {
             let dispatcher = Arc::new(Dispatcher {
                 state: Mutex::new(DispatcherState::new()),
+                handler_lock: Mutex::new(()),
                 condvar: Condvar::new(),
             });
             let worker_disp = Arc::clone(&dispatcher);
@@ -1057,7 +1058,7 @@ mod platform {
                 Result<Signal, SignalError>,
             )> = Vec::new();
 
-            {
+            let maybe_empty = {
                 let mut guard = dispatcher.state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     let now = Instant::now();
@@ -1135,7 +1136,25 @@ mod platform {
                     }
                 }
 
-                guard.maybe_remove_handler();
+                guard.handler_installed && guard.listeners.is_empty() && guard.waiters.is_empty()
+            };
+
+            if maybe_empty {
+                let _handler_guard = dispatcher
+                    .handler_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let should_remove = {
+                    let mut guard = dispatcher.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.take_handler_removal()
+                };
+                if should_remove {
+                    // SAFETY: removing our previously installed `console_ctrl_handler`
+                    // after releasing `dispatcher.state` so `console_ctrl_handler` cannot deadlock.
+                    unsafe {
+                        let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 0);
+                    }
+                }
             }
 
             for (sig, active, cb) in to_invoke_listeners {
@@ -1158,6 +1177,10 @@ mod platform {
         let dispatcher = get_dispatcher()?;
         let active = Arc::new(AtomicBool::new(true));
         let id = {
+            let _handler_guard = dispatcher
+                .handler_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let mut guard = dispatcher.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.ensure_handler()?;
             let id = guard.next_id;
@@ -1182,10 +1205,25 @@ mod platform {
         let Ok(dispatcher) = get_dispatcher() else {
             return;
         };
-        let mut guard = dispatcher.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = guard.listeners.iter().position(|entry| entry.id == id) {
-            guard.listeners.swap_remove(pos);
-            guard.maybe_remove_handler();
+        let _handler_guard = dispatcher
+            .handler_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let should_remove = {
+            let mut guard = dispatcher.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard.listeners.iter().position(|entry| entry.id == id) {
+                guard.listeners.swap_remove(pos);
+                guard.take_handler_removal()
+            } else {
+                false
+            }
+        };
+        if should_remove {
+            // SAFETY: removing our previously installed `console_ctrl_handler`
+            // after releasing `dispatcher.state` so `console_ctrl_handler` cannot deadlock.
+            unsafe {
+                let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 0);
+            }
         }
     }
 
@@ -1198,6 +1236,10 @@ mod platform {
         let cancelled = Arc::new(AtomicBool::new(false));
         let deadline = timeout.map(|dur| Instant::now() + dur);
         let id = {
+            let _handler_guard = dispatcher
+                .handler_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let mut guard = dispatcher.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.ensure_handler()?;
             let id = guard.next_id;
@@ -1225,10 +1267,25 @@ mod platform {
         let Ok(dispatcher) = get_dispatcher() else {
             return;
         };
-        let mut guard = dispatcher.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = guard.waiters.iter().position(|entry| entry.id == id) {
-            guard.waiters.swap_remove(pos);
-            guard.maybe_remove_handler();
+        let _handler_guard = dispatcher
+            .handler_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let should_remove = {
+            let mut guard = dispatcher.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard.waiters.iter().position(|entry| entry.id == id) {
+                guard.waiters.swap_remove(pos);
+                guard.take_handler_removal()
+            } else {
+                false
+            }
+        };
+        if should_remove {
+            // SAFETY: removing our previously installed `console_ctrl_handler`
+            // after releasing `dispatcher.state` so `console_ctrl_handler` cannot deadlock.
+            unsafe {
+                let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 0);
+            }
         }
     }
 

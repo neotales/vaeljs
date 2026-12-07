@@ -817,13 +817,28 @@ assert.strictEqual(ivCount, 2);
         r#"
 // fs.watch polling watcher
 const watchEvents = [];
+let resolveWatch;
+const watchSeen = new Promise((r) => { resolveWatch = r; });
 const watcher = fs.watch(subDir, (eventType, filename) => {
     watchEvents.push({ eventType, filename });
+    if (filename && filename.includes("watched.txt")) {
+        resolveWatch();
+    }
 });
-await timersPromises.setTimeout(80);
-await fsp.writeFile(path.join(subDir, "watched.txt"), "ping");
-await timersPromises.setTimeout(150);
-watcher.close();
+let watchTimer;
+try {
+    await timersPromises.setTimeout(80);
+    await fsp.writeFile(path.join(subDir, "watched.txt"), "ping");
+    await Promise.race([
+        watchSeen,
+        new Promise((r) => { watchTimer = timers.setTimeout(r, 5000); }),
+    ]);
+} finally {
+    if (watchTimer !== undefined) {
+        timers.clearTimeout(watchTimer);
+    }
+    watcher.close();
+}
 assert.ok(watchEvents.some((e) => e.filename && e.filename.includes("watched.txt")));
 "#
     } else {

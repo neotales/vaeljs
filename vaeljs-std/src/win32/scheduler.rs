@@ -644,27 +644,110 @@ mod win_impl {
         }
     }
 
-    fn schtasks_path() -> PathBuf {
-        if let Some(root) = std::env::var_os("SystemRoot") {
-            let candidate = PathBuf::from(root).join("System32").join("schtasks.exe");
-            if candidate.exists() {
-                return candidate;
-            }
+    const MAX_COMMAND_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+    const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    fn schtasks_path() -> Result<PathBuf, Win32Error> {
+        let Some(root) = std::env::var_os("SystemRoot") else {
+            return Err(Win32Error::System {
+                code: 0,
+                message: "SystemRoot environment variable is not set".to_owned(),
+            });
+        };
+        let candidate = PathBuf::from(root).join("System32").join("schtasks.exe");
+        if !candidate.is_file() {
+            return Err(Win32Error::System {
+                code: 0,
+                message: "System32\\schtasks.exe not found".to_owned(),
+            });
         }
-        PathBuf::from("schtasks.exe")
+        Ok(candidate)
     }
 
-    fn run_schtasks(args: &[&str]) -> Result<String, Win32Error> {
-        let output = Command::new(schtasks_path())
-            .args(args)
-            .output()
+    fn read_bounded<R: std::io::Read>(mut reader: R) -> Result<Vec<u8>, Win32Error> {
+        let mut buf = Vec::new();
+        (&mut reader)
+            .take((MAX_COMMAND_OUTPUT_BYTES as u64) + 1)
+            .read_to_end(&mut buf)
             .map_err(|e| Win32Error::System {
                 code: e.raw_os_error().map_or(0, |c| c as u32),
                 message: e.to_string(),
             })?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if buf.len() > MAX_COMMAND_OUTPUT_BYTES {
+            return Err(Win32Error::LimitExceeded(
+                "schtasks.exe output exceeded 8 MiB limit".to_owned(),
+            ));
+        }
+        Ok(buf)
+    }
+
+    fn run_schtasks(args: &[&str]) -> Result<String, Win32Error> {
+        use std::process::Stdio;
+        use std::time::Instant;
+
+        let path = schtasks_path()?;
+        let mut child = Command::new(path)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| Win32Error::System {
+                code: e.raw_os_error().map_or(0, |c| c as u32),
+                message: e.to_string(),
+            })?;
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
+        let out_handle = std::thread::spawn(move || match stdout_pipe {
+            Some(r) => read_bounded(r),
+            None => Ok(Vec::new()),
+        });
+        let err_handle = std::thread::spawn(move || match stderr_pipe {
+            Some(r) => read_bounded(r),
+            None => Ok(Vec::new()),
+        });
+
+        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = out_handle.join();
+                        let _ = err_handle.join();
+                        return Err(Win32Error::Timeout);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(Win32Error::System {
+                        code: e.raw_os_error().map_or(0, |c| c as u32),
+                        message: e.to_string(),
+                    });
+                }
+            }
+        };
+
+        let stdout_bytes = out_handle.join().map_err(|_| Win32Error::System {
+            code: 0,
+            message: "schtasks.exe stdout reader panicked".to_owned(),
+        })??;
+        let stderr_bytes = err_handle.join().map_err(|_| Win32Error::System {
+            code: 0,
+            message: "schtasks.exe stderr reader panicked".to_owned(),
+        })??;
+
+        if !status.success() {
+            let stderr = decode_schtasks_output(&stderr_bytes).trim().to_owned();
+            let stdout = decode_schtasks_output(&stdout_bytes).trim().to_owned();
             let detail = if !stderr.is_empty() { stderr } else { stdout };
             let lower = detail.to_ascii_lowercase();
             if lower.contains("access is denied") {
@@ -677,7 +760,7 @@ mod win_impl {
                 return Err(Win32Error::AlreadyExists);
             }
             return Err(Win32Error::System {
-                code: output.status.code().map_or(1, |c| c as u32),
+                code: status.code().map_or(1, |c| c as u32),
                 message: if detail.is_empty() {
                     "schtasks.exe failed".to_owned()
                 } else {
@@ -685,7 +768,7 @@ mod win_impl {
                 },
             });
         }
-        Ok(decode_schtasks_output(&output.stdout))
+        Ok(decode_schtasks_output(&stdout_bytes))
     }
 
     fn decode_schtasks_output(bytes: &[u8]) -> String {

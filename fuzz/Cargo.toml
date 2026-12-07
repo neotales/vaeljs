@@ -17,7 +17,7 @@ vaeljs-dbapi = { path = "../vaeljs-dbapi" }
 vaeljs-manifest = { path = "../vaeljs-manifest" }
 vaeljs-npm = { path = "../vaeljs-npm" }
 vaeljs-remote = { path = "../vaeljs-remote", default-features = false }
-vaeljs-std = { path = "../vaeljs-std", default-features = false, features = ["archive", "crypto", "http", "template"] }
+vaeljs-std = { path = "../vaeljs-std", default-features = false, features = ["archive", "crypto", "darwin-plist", "html", "http", "linux", "template", "win32-pe"] }
 
 [[bin]]
 name = "jsonc"
@@ -78,6 +78,34 @@ bench = false
 [[bin]]
 name = "crypto_envelopes"
 path = "fuzz_targets/crypto_envelopes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "win32_pe"
+path = "fuzz_targets/win32_pe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "darwin_plist"
+path = "fuzz_targets/darwin_plist.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "linux_mounts"
+path = "fuzz_targets/linux_mounts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "html"
+path = "fuzz_targets/html.rs"
 test = false
 doc = false
 bench = false

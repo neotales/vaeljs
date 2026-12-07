@@ -256,14 +256,14 @@ impl HtmlDocumentEntry {
         self.max_bytes.saturating_mul(2).min(MAX_ALLOWED_HTML_BYTES)
     }
 
-    fn validate_mutation(&self, html: &str) -> Result<usize, HtmlError> {
-        if html.len() > self.max_bytes {
+    fn validate_mutation_bytes(&self, added_bytes: usize) -> Result<usize, HtmlError> {
+        if added_bytes > self.max_bytes {
             return Err(HtmlError::TooLarge {
-                bytes: html.len(),
+                bytes: added_bytes,
                 limit: self.max_bytes,
             });
         }
-        let next_bytes = self.cumulative_bytes.saturating_add(html.len());
+        let next_bytes = self.cumulative_bytes.saturating_add(added_bytes);
         let limit = self.cumulative_bytes_limit();
         if next_bytes > limit {
             return Err(HtmlError::TooLarge {
@@ -272,6 +272,10 @@ impl HtmlDocumentEntry {
             });
         }
         Ok(next_bytes)
+    }
+
+    fn validate_mutation(&self, html: &str) -> Result<usize, HtmlError> {
+        self.validate_mutation_bytes(html.len())
     }
 
     fn intern_node(&mut self, dom_id: DomNodeId) -> NodeId {
@@ -1105,18 +1109,32 @@ impl HtmlStore {
             validate_class_token(tok)?;
         }
         let entry = self.entry_mut(doc_id)?;
-        let node = entry.element_ref(node_id)?;
         if tokens.is_empty() {
+            let _ = entry.element_ref(node_id)?;
             return Ok(());
         }
-        let existing_raw = node.class().map(|s| s.to_string()).unwrap_or_default();
-        let mut list = dedup_tokens(&existing_raw);
-        for tok in tokens {
-            if !list.iter().any(|existing| existing == tok) {
-                list.push((*tok).to_owned());
+        let (list, added_bytes) = {
+            let node = entry.element_ref(node_id)?;
+            let existing_raw = node.class().map(|s| s.to_string()).unwrap_or_default();
+            let mut list = dedup_tokens(&existing_raw);
+            let mut added_bytes = 0usize;
+            for tok in tokens {
+                if !list.iter().any(|existing| existing == tok) {
+                    if !list.is_empty() {
+                        added_bytes = added_bytes.saturating_add(1);
+                    }
+                    added_bytes = added_bytes.saturating_add(tok.len());
+                    list.push((*tok).to_owned());
+                }
             }
+            (list, added_bytes)
+        };
+        let next_bytes = entry.validate_mutation_bytes(added_bytes)?;
+        {
+            let node = entry.element_ref(node_id)?;
+            node.set_attr("class", &list.join(" "));
         }
-        node.set_attr("class", &list.join(" "));
+        entry.cumulative_bytes = next_bytes;
         Ok(())
     }
 
@@ -1205,26 +1223,39 @@ impl HtmlStore {
         validate_class_token(old_token)?;
         validate_class_token(new_token)?;
         let entry = self.entry_mut(doc_id)?;
-        let node = entry.element_ref(node_id)?;
-        let Some(existing_raw) = node.class() else {
-            return Ok(false);
-        };
-        let list = dedup_tokens(&existing_raw);
-        if !list.iter().any(|c| c == old_token) {
-            return Ok(false);
-        }
-        let mut replaced = Vec::with_capacity(list.len());
-        for item in list {
-            let candidate = if item == old_token {
-                new_token.to_owned()
-            } else {
-                item
+        let replaced = {
+            let node = entry.element_ref(node_id)?;
+            let Some(existing_raw) = node.class() else {
+                return Ok(false);
             };
-            if !replaced.contains(&candidate) {
-                replaced.push(candidate);
+            let list = dedup_tokens(&existing_raw);
+            if !list.iter().any(|c| c == old_token) {
+                return Ok(false);
             }
+            let mut replaced = Vec::with_capacity(list.len());
+            for item in list {
+                let candidate = if item == old_token {
+                    new_token.to_owned()
+                } else {
+                    item
+                };
+                if !replaced.contains(&candidate) {
+                    replaced.push(candidate);
+                }
+            }
+            replaced
+        };
+        let added_bytes = if new_token == old_token {
+            0
+        } else {
+            new_token.len()
+        };
+        let next_bytes = entry.validate_mutation_bytes(added_bytes)?;
+        {
+            let node = entry.element_ref(node_id)?;
+            node.set_attr("class", &replaced.join(" "));
         }
-        node.set_attr("class", &replaced.join(" "));
+        entry.cumulative_bytes = next_bytes;
         Ok(true)
     }
 
@@ -1261,32 +1292,36 @@ impl HtmlStore {
     ) -> Result<(), HtmlError> {
         validate_attr_name(name)?;
         let entry = self.entry_mut(doc_id)?;
-        let node = entry.element_ref(node_id)?;
-        let is_html = node.element_ref().is_some_and(|el| is_html_element(&el));
-        let normalized = if is_html {
-            name.to_ascii_lowercase()
-        } else {
-            name.to_owned()
-        };
-        node.update(|tree_node| {
-            if let Some(el) = tree_node.as_element_mut() {
-                if let Some(attr) = el
-                    .attrs
-                    .iter_mut()
-                    .find(|a| attr_matches_name(a, &normalized, is_html))
-                {
-                    attr.value.clear();
-                    attr.value.push_slice(value);
-                } else {
-                    let mut existing = std::mem::take(&mut el.attrs);
-                    el.set_attr(&normalized, value);
-                    if let Some(new_attr) = el.attrs.pop() {
-                        existing.push(new_attr);
+        let next_bytes = entry.validate_mutation_bytes(name.len().saturating_add(value.len()))?;
+        {
+            let node = entry.element_ref(node_id)?;
+            let is_html = node.element_ref().is_some_and(|el| is_html_element(&el));
+            let normalized = if is_html {
+                name.to_ascii_lowercase()
+            } else {
+                name.to_owned()
+            };
+            node.update(|tree_node| {
+                if let Some(el) = tree_node.as_element_mut() {
+                    if let Some(attr) = el
+                        .attrs
+                        .iter_mut()
+                        .find(|a| attr_matches_name(a, &normalized, is_html))
+                    {
+                        attr.value.clear();
+                        attr.value.push_slice(value);
+                    } else {
+                        let mut existing = std::mem::take(&mut el.attrs);
+                        el.set_attr(&normalized, value);
+                        if let Some(new_attr) = el.attrs.pop() {
+                            existing.push(new_attr);
+                        }
+                        el.attrs = existing;
                     }
-                    el.attrs = existing;
                 }
-            }
-        });
+            });
+        }
+        entry.cumulative_bytes = next_bytes;
         Ok(())
     }
 

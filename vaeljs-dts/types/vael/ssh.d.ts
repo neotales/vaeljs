@@ -348,6 +348,8 @@ declare module "vael:ssh" {
      *
      * @param remotePath Remote file or directory path (non-empty, max 4096 bytes, no NUL bytes).
      * @returns Promise resolving to remote metadata attributes.
+     * @throws {TypeError} on wrong arity or non-string `remotePath`.
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`, `"VAEL_SSH_BUSY"`, `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_SFTP"`, `"VAEL_SSH_SESSION"`, `"VAEL_SSH_IO"`, or `"VAEL_SSH_INTERNAL"`.
      * @example
      * ```ts
      * import { connect } from "vael:ssh";
@@ -370,6 +372,8 @@ declare module "vael:ssh" {
      *
      * @param remotePath Remote file or directory path (non-empty, max 4096 bytes, no NUL bytes).
      * @returns Remote metadata attributes.
+     * @throws {TypeError} on wrong arity or non-string `remotePath`.
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`, `"VAEL_SSH_BUSY"`, `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_SFTP"`, `"VAEL_SSH_SESSION"`, `"VAEL_SSH_IO"`, or `"VAEL_SSH_INTERNAL"`.
      * @example
      * ```ts
      * import { connectSync } from "vael:ssh";
@@ -393,6 +397,9 @@ declare module "vael:ssh" {
      * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
      * @param options Optional directory listing limits.
      * @returns Promise resolving to directory entries and their metadata.
+     * @throws {TypeError} on wrong arity or invalid argument/option types.
+     * @throws {RangeError} when `options.maxEntries` is outside `1..=100_000`.
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`, `"VAEL_SSH_BUSY"`, `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_LIMIT"`, `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_SFTP"`, `"VAEL_SSH_SESSION"`, `"VAEL_SSH_IO"`, or `"VAEL_SSH_INTERNAL"`.
      * @example
      * ```ts
      * import { connect } from "vael:ssh";
@@ -416,6 +423,9 @@ declare module "vael:ssh" {
      * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
      * @param options Optional directory listing limits.
      * @returns Array of directory entries and their metadata.
+     * @throws {TypeError} on wrong arity or invalid argument/option types.
+     * @throws {RangeError} when `options.maxEntries` is outside `1..=100_000`.
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`, `"VAEL_SSH_BUSY"`, `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_LIMIT"`, `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_SFTP"`, `"VAEL_SSH_SESSION"`, `"VAEL_SSH_IO"`, or `"VAEL_SSH_INTERNAL"`.
      * @example
      * ```ts
      * import { connectSync } from "vael:ssh";
@@ -438,6 +448,9 @@ declare module "vael:ssh" {
      *
      * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
      * @param options Optional POSIX directory permissions.
+     * @throws {TypeError} on wrong arity or invalid argument/option types.
+     * @throws {RangeError} when `options.mode` is outside `0..=0o7777`.
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`, `"VAEL_SSH_BUSY"`, `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_SFTP"`, `"VAEL_SSH_SESSION"`, `"VAEL_SSH_IO"`, or `"VAEL_SSH_INTERNAL"`.
      * @example
      * ```ts
      * import { connect } from "vael:ssh";
@@ -459,6 +472,9 @@ declare module "vael:ssh" {
      *
      * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
      * @param options Optional POSIX directory permissions.
+     * @throws {TypeError} on wrong arity or invalid argument/option types.
+     * @throws {RangeError} when `options.mode` is outside `0..=0o7777`.
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`, `"VAEL_SSH_BUSY"`, `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_SFTP"`, `"VAEL_SSH_SESSION"`, `"VAEL_SSH_IO"`, or `"VAEL_SSH_INTERNAL"`.
      * @example
      * ```ts
      * import { connectSync } from "vael:ssh";
@@ -479,6 +495,8 @@ declare module "vael:ssh" {
      * Asynchronously remove a remote file or symbolic link at `remotePath`.
      *
      * @param remotePath Remote file or symlink path (non-empty, max 4096 bytes, no NUL bytes).
+     * @throws {TypeError} on wrong arity or non-string `remotePath`.
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`, `"VAEL_SSH_BUSY"`, `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_SFTP"`, `"VAEL_SSH_SESSION"`, `"VAEL_SSH_IO"`, or `"VAEL_SSH_INTERNAL"`.
      * @example
      * ```ts
      * import { connect } from "vael:ssh";
@@ -499,6 +517,8 @@ declare module "vael:ssh" {
      * Synchronously remove a remote file or symbolic link at `remotePath`.
      *
      * @param remotePath Remote file or symlink path (non-empty, max 4096 bytes, no NUL bytes).
+     * @throws {TypeError} on wrong arity or non-string `remotePath`.
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`, `"VAEL_SSH_BUSY"`, `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_SFTP"`, `"VAEL_SSH_SESSION"`, `"VAEL_SSH_IO"`, or `"VAEL_SSH_INTERNAL"`.
      * @example
      * ```ts
      * import { connectSync } from "vael:ssh";
@@ -519,6 +539,8 @@ declare module "vael:ssh" {
      * Asynchronously remove an empty remote directory at `remotePath`.
      *
      * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
+     * @throws {TypeError} on wrong arity or non-string `remotePath`.
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`, `"VAEL_SSH_BUSY"`, `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_SFTP"`, `"VAEL_SSH_SESSION"`, `"VAEL_SSH_IO"`, or `"VAEL_SSH_INTERNAL"`.
      * @example
      * ```ts
      * import { connect } from "vael:ssh";
@@ -539,6 +561,8 @@ declare module "vael:ssh" {
      * Synchronously remove an empty remote directory at `remotePath`.
      *
      * @param remotePath Remote directory path (non-empty, max 4096 bytes, no NUL bytes).
+     * @throws {TypeError} on wrong arity or non-string `remotePath`.
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`, `"VAEL_SSH_BUSY"`, `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_SFTP"`, `"VAEL_SSH_SESSION"`, `"VAEL_SSH_IO"`, or `"VAEL_SSH_INTERNAL"`.
      * @example
      * ```ts
      * import { connectSync } from "vael:ssh";
@@ -562,6 +586,9 @@ declare module "vael:ssh" {
      * @param remotePath Remote destination file path (non-empty, max 4096 bytes, no NUL bytes).
      * @param options Optional transfer size, overwrite, mode, and symlink settings.
      * @returns Promise resolving to transfer summary containing `bytesTransferred`.
+     * @throws {TypeError} on wrong arity or invalid argument/option types.
+     * @throws {RangeError} when `options.maxBytes` (`1..=536_870_912`) or `options.mode` (`0..=0o7777`) is out of range.
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`, `"VAEL_SSH_BUSY"`, `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_LIMIT"`, `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_SFTP"`, `"VAEL_SSH_SESSION"`, `"VAEL_SSH_IO"`, or `"VAEL_SSH_INTERNAL"`.
      * @example
      * ```ts
      * import { connect } from "vael:ssh";
@@ -593,6 +620,9 @@ declare module "vael:ssh" {
      * @param remotePath Remote destination file path (non-empty, max 4096 bytes, no NUL bytes).
      * @param options Optional transfer size, overwrite, mode, and symlink settings.
      * @returns Transfer summary containing `bytesTransferred`.
+     * @throws {TypeError} on wrong arity or invalid argument/option types.
+     * @throws {RangeError} when `options.maxBytes` (`1..=536_870_912`) or `options.mode` (`0..=0o7777`) is out of range.
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`, `"VAEL_SSH_BUSY"`, `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_LIMIT"`, `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_SFTP"`, `"VAEL_SSH_SESSION"`, `"VAEL_SSH_IO"`, or `"VAEL_SSH_INTERNAL"`.
      * @example
      * ```ts
      * import { connectSync } from "vael:ssh";
@@ -621,6 +651,9 @@ declare module "vael:ssh" {
      * @param localPath Local destination file path.
      * @param options Optional transfer size and overwrite settings.
      * @returns Promise resolving to transfer summary containing `bytesTransferred`.
+     * @throws {TypeError} on wrong arity or invalid argument/option types.
+     * @throws {RangeError} when `options.maxBytes` is outside `1..=536_870_912`.
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`, `"VAEL_SSH_BUSY"`, `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_LIMIT"`, `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_SFTP"`, `"VAEL_SSH_SESSION"`, `"VAEL_SSH_IO"`, or `"VAEL_SSH_INTERNAL"`.
      * @example
      * ```ts
      * import { connect } from "vael:ssh";
@@ -649,6 +682,9 @@ declare module "vael:ssh" {
      * @param localPath Local destination file path.
      * @param options Optional transfer size and overwrite settings.
      * @returns Transfer summary containing `bytesTransferred`.
+     * @throws {TypeError} on wrong arity or invalid argument/option types.
+     * @throws {RangeError} when `options.maxBytes` is outside `1..=536_870_912`.
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`, `"VAEL_SSH_BUSY"`, `"VAEL_SSH_ARGUMENT"`, `"VAEL_SSH_LIMIT"`, `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_SFTP"`, `"VAEL_SSH_SESSION"`, `"VAEL_SSH_IO"`, or `"VAEL_SSH_INTERNAL"`.
      * @example
      * ```ts
      * import { connectSync } from "vael:ssh";
@@ -702,6 +738,8 @@ declare module "vael:ssh" {
      *
      * @param command UTF-8 string or raw bytes (max `MAX_COMMAND_BYTES`).
      * @returns Promise resolving to `{ stdout, status }` from the remote command.
+     * @throws {TypeError} on wrong arity or invalid `command` type (or detached `Uint8Array`).
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`, `"VAEL_SSH_BUSY"`, `"VAEL_SSH_LIMIT"`, `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_SESSION"`, `"VAEL_SSH_IO"`, or `"VAEL_SSH_INTERNAL"`.
      * @example
      * ```ts
      * import { connect } from "vael:ssh";
@@ -724,6 +762,8 @@ declare module "vael:ssh" {
      *
      * @param command UTF-8 string or raw bytes (max `MAX_COMMAND_BYTES`).
      * @returns `{ stdout, status }` result from the remote command.
+     * @throws {TypeError} on wrong arity or invalid `command` type (or detached `Uint8Array`).
+     * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`, `"VAEL_SSH_BUSY"`, `"VAEL_SSH_LIMIT"`, `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_SESSION"`, `"VAEL_SSH_IO"`, or `"VAEL_SSH_INTERNAL"`.
      * @example
      * ```ts
      * import { connectSync } from "vael:ssh";
@@ -832,6 +872,9 @@ declare module "vael:ssh" {
    *
    * @param options Connection, mandatory host-trust, and authentication options.
    * @returns Promise resolving to an authenticated `SshConnection` handle.
+   * @throws {TypeError} on wrong arity, unknown option keys, or invalid option types.
+   * @throws {RangeError} when `port` (`1..=65535`) or timeout fields (`connectTimeoutMs`, `execTimeoutMs`, `sftpTimeoutMs`) are out of range.
+   * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_HOST_KEY_REQUIRED"`, `"VAEL_SSH_HOST_KEY"`, `"VAEL_SSH_KNOWN_HOSTS"`, `"VAEL_SSH_AUTH_METHOD"`, `"VAEL_SSH_CREDENTIAL"`, `"VAEL_SSH_AGENT"`, `"VAEL_SSH_CONNECT"`, `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_HANDSHAKE"`, `"VAEL_SSH_AUTH"`, `"VAEL_SSH_LIMIT"`, `"VAEL_SSH_IO"`, `"VAEL_SSH_ARGUMENT"`, or `"VAEL_SSH_INTERNAL"`.
    * @example
    * ```ts
    * import { connect } from "vael:ssh";
@@ -871,6 +914,9 @@ declare module "vael:ssh" {
    *
    * @param options Connection, mandatory host-trust, and authentication options.
    * @returns Authenticated `SshConnection` handle.
+   * @throws {TypeError} on wrong arity, unknown option keys, or invalid option types.
+   * @throws {RangeError} when `port` (`1..=65535`) or timeout fields (`connectTimeoutMs`, `execTimeoutMs`, `sftpTimeoutMs`) are out of range.
+   * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_HOST_KEY_REQUIRED"`, `"VAEL_SSH_HOST_KEY"`, `"VAEL_SSH_KNOWN_HOSTS"`, `"VAEL_SSH_AUTH_METHOD"`, `"VAEL_SSH_CREDENTIAL"`, `"VAEL_SSH_AGENT"`, `"VAEL_SSH_CONNECT"`, `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_HANDSHAKE"`, `"VAEL_SSH_AUTH"`, `"VAEL_SSH_LIMIT"`, `"VAEL_SSH_IO"`, `"VAEL_SSH_ARGUMENT"`, or `"VAEL_SSH_INTERNAL"`.
    * @example
    * ```ts
    * import { connectSync } from "vael:ssh";

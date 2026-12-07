@@ -4,7 +4,7 @@ All GitHub Actions referenced in `ci.yml`, `release.yml`, `publish-crates.yml`,
 `publish-npm-types.yml`, `security.yml`, and `nightly-smoke.yml`
 are pinned by immutable 40-character commit SHAs to Node 24 / composite releases
 (`actions/checkout` v7.0.1 with `persist-credentials: false`,
-`actions/setup-node` v7.1.0 at `949feb2413d6458794dcd2491c4babbbce0c15c1`,
+`actions/setup-node` v7.2.0 at `8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce`,
 `actions/cache` v6.1.0, `actions/upload-artifact` v7.0.2,
 `actions/download-artifact` v8.0.2, `Swatinem/rust-cache` v2.9.3,
 `taiki-e/install-action` v2.90.13, `anchore/sbom-action` v0.24.4,
@@ -63,7 +63,7 @@ Jobs:
   plus doctests, `--no-default-features`, `vael-db-all` (`db`, `db_query_builder`,
   `db_migrate` + `vaeljs` CLI check), `vael-messaging` (`messaging`,
   `core_suite -E 'test(/^(dts_drift|feature_flags)::/)'` + `vaeljs` CLI check),
-  solo-feature `clippy` across 8 `vaeljs-core` features, single-build `./target/debug/vjs`
+  solo-feature `clippy` across 17 `vaeljs-core` features, single-build `./target/debug/vjs`
   execution of `tests/js/shared/*.test.{js,ts}`, `VJS_BIN=./target/debug/vjs ./target/debug/vjs tests/node_compat/run.mjs`
   (which includes `wpt_url.test.js` and `policy_divergences.test.js`), and
   `examples/webapp/app.test.ts`, plus standalone `examples/embed-v8` `clippy` and `test`.
@@ -81,7 +81,7 @@ Jobs:
   `vaeljs-lite-core` + `vaeljs-lite`, `vaeljs-lite --no-default-features`,
   `vaeljs-lite-core --no-default-features`, `vaeljs-lite-core --no-default-features --features node-compat`,
   `vaeljs-lite-core --features manifest` (`manifest`, `embedder_host`, `remote_npm`),
-  solo-feature `clippy` across 11 `vaeljs-lite-core` features, without-`vael-archive`
+  solo-feature `clippy` across 22 `vaeljs-lite-core` features, without-`vael-archive`
   (`feature_flags` + `runtime`), `virtual-fs` (`virtual_fs`), and single-build
   `./target/debug/vjs-lite` execution of `tests/js/shared/*.test.{js,ts}` and
   `VJS_LITE_BIN=./target/debug/vjs-lite ./target/debug/vjs-lite tests/node_compat/run.mjs`.
@@ -291,7 +291,7 @@ Tag-driven (`v*`) npm Trusted Publishing (OIDC) workflow for
 `contents: read`; `workflow_dispatch` runs only the read-only `check` job
 (self-test + `npm pack` verification) and never publishes. Runs with
 `CARGO_INCREMENTAL: "0"`, `persist-credentials: false`, `NODE_VERSION: "26.13.0"`
-(`actions/setup-node` v7.1.0 with `package-manager-cache: false`), and cold build
+(`actions/setup-node` v7.2.0 with `package-manager-cache: false`), and cold build
 cache isolation (no `Swatinem/rust-cache` or `actions/cache`).
 
 Jobs:
@@ -396,7 +396,10 @@ temporary directories (`XDG_CACHE_HOME` isolated per run, cleaned up on exit):
 
 - **`.github/dependabot.yml`**: Schedules weekly dependency updates for
   `github-actions` (`/`) and `cargo` across `/` (root workspace),
-  `/vaeljs-playground-wasm`, `/examples/embed-v8`, and `/examples/embed-lite-tokio`.
+  `/vaeljs-playground-wasm`, `/examples/embed-v8`, and `/examples/embed-lite-tokio`,
+  ignoring `windows-sys >= 0.62.0` across Cargo ecosystems while upstream
+  crates (`tokio`, `mio`, `socket2`, `deno_core`, `tempfile`, `schannel`) remain
+  pinned to `0.61.2` under `deny.toml`'s `multiple-versions = "deny"`.
 - **`eng/generate-lite-sbom-ws.py`**: Prepares and verifies the isolated temporary
   workspace used by `release.yml` to generate `vjs-lite-<tag>.cdx.json` without
   workspace feature unification pulling `deno_error/tokio` or V8/DB crates; also
