@@ -3,6 +3,7 @@ name = "vaeljs-embed-lite-tokio-example"
 version = "0.0.0"
 publish = false
 edition = "2024"
+license = "MIT"
 rust-version = "1.100.0"
 
 [workspace]

@@ -322,9 +322,8 @@ jobs:
       - name: Test vaeljs-std (all features, no default, doctests, fuzz harnesses, and solo-feature clippy)
         run: |
           set -euo pipefail
-          cargo nextest run --locked -p vaeljs-std --all-features
-          cargo nextest run --locked -p vaeljs-std --no-default-features
-          cargo test --locked --doc -p vaeljs-std --all-features
+          cargo test --locked -p vaeljs-std --all-features
+          cargo test --locked -p vaeljs-std --no-default-features
           for feat in archive crypto exec fetch fs http os ssh template; do
             cargo clippy --locked -p vaeljs-std --no-default-features --features "${feat}" --all-targets -- -D warnings
           done
@@ -351,8 +350,9 @@ jobs:
       - name: Test engine-neutral core crates (dts, manifest + fuzz_jsonc, node-core, lsp)
         run: |
           set -euo pipefail
-          cargo nextest run --locked -p vaeljs-dts -p vaeljs-manifest -p vaeljs-node-core -p vaeljs-lsp
-          cargo test --locked --doc -p vaeljs-dts -p vaeljs-manifest -p vaeljs-node-core -p vaeljs-lsp
+          cargo nextest run --locked -p vaeljs-dts -p vaeljs-manifest -p vaeljs-lsp
+          cargo test --locked --doc -p vaeljs-dts -p vaeljs-manifest -p vaeljs-lsp
+          cargo test --locked -p vaeljs-node-core
 
       - name: Test vaeljs-dbapi (all features, no default, fuzz_sql_rewriter, solo-feature check, and clippy)
         run: |
@@ -369,7 +369,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo nextest run --locked -p vaeljs-messaging-core --all-features
-          cargo nextest run --locked -p vaeljs-messaging-core --no-default-features
+          cargo test --locked -p vaeljs-messaging-core --no-default-features
           cargo test --locked --doc -p vaeljs-messaging-core --all-features
           for feat in redis nats amqp; do
             cargo check --locked -p vaeljs-messaging-core --no-default-features --features "${feat}" --all-targets
@@ -820,23 +820,25 @@ jobs:
 
       - name: Test feature-gated shared crates (--all-features)
         run: |
+          set -euo pipefail
           cargo nextest run --locked --retries 1 \
             -p vaeljs-builtins \
-            -p vaeljs-std \
             -p vaeljs-module-policy \
             -p vaeljs-npm \
             -p vaeljs-messaging-core \
             --all-features
+          cargo test --locked -p vaeljs-std --all-features
 
       - name: Test shared and engine-neutral core crates
         run: |
+          set -euo pipefail
           cargo nextest run --locked --retries 1 \
-            -p vaeljs-node-core \
             -p vaeljs-dbapi \
             -p vaeljs-manifest \
             -p vaeljs-remote \
             -p vaeljs-dts \
             -p vaeljs-lsp
+          cargo test --locked -p vaeljs-node-core
 
       - name: Test vaeljs-lite-core and vaeljs-lite
         run: cargo nextest run --locked --retries 1 -p vaeljs-lite-core -p vaeljs-lite

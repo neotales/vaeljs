@@ -860,6 +860,7 @@ jobs:
           fi
 
           if [ ! -s "${notes_file}" ]; then
+            # shellcheck disable=SC2016
             printf 'Release `%s`.\n\nSee `CHANGELOG.md` for release notes and `SHA256SUMS.txt` for archive/SBOM checksums.\n' "${tag}" > "${notes_file}"
           fi
 

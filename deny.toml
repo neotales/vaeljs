@@ -51,6 +51,9 @@ exceptions = []
 [bans]
 multiple-versions = "deny"
 wildcards = "deny"
+# Allow unversioned local path dependencies inside `publish = false` example crates
+# while continuing to deny crates.io wildcards and published crate wildcards.
+allow-wildcard-paths = true
 highlight = "all"
 
 # Block undesirable C/TLS/archive/SSH stacks so pure-Rust & bounded parsers stay intact.

@@ -224,29 +224,37 @@ def verify_workspace(
     root: pathlib.Path,
     dest_dir: pathlib.Path,
     platform: str | None = None,
+    offline: bool = False,
 ) -> tuple[int, int]:
     """Verify Cargo.lock subset and graph isolation for the prepared workspace."""
-    lock_count = assert_lockfile_subset(root / "Cargo.lock", dest_dir / "Cargo.lock")
+    assert_lockfile_subset(root / "Cargo.lock", dest_dir / "Cargo.lock")
 
+    # Note: do not pass `--locked` here because `prepare_workspace` copies the
+    # full root `Cargo.lock` (including excluded workspace members); `cargo metadata`
+    # prunes those excluded crates from `dest_dir/Cargo.lock`, and the second
+    # `assert_lockfile_subset` check below verifies no crate was added or upgraded.
     cmd = [
         "cargo",
         "metadata",
-        "--offline",
         "--manifest-path",
         str(dest_dir / "Cargo.toml"),
         "--format-version",
         "1",
     ]
+    if offline:
+        cmd.append("--offline")
     if platform:
         cmd.extend(["--filter-platform", platform])
 
     proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
     if proc.returncode != 0:
         stderr = (proc.stderr or "").strip()
+        mode = " --offline" if offline else ""
         raise RuntimeError(
-            f"cargo metadata --offline failed (exit {proc.returncode}): {stderr}"
+            f"cargo metadata{mode} failed (exit {proc.returncode}): {stderr}"
         )
 
+    lock_count = assert_lockfile_subset(root / "Cargo.lock", dest_dir / "Cargo.lock")
     meta = json.loads(proc.stdout)
     node_count = assert_graph_isolated(meta)
     return lock_count, node_count
@@ -262,12 +270,12 @@ def _expect_raises(fn: Any, needle: str, label: str) -> None:
     raise AssertionError(f"{label}: expected ValueError containing {needle!r}")
 
 
-def run_self_test(root: pathlib.Path) -> int:
+def run_self_test(root: pathlib.Path, offline: bool = False) -> int:
     with tempfile.TemporaryDirectory(prefix="vaeljs-lite-sbom-selftest-") as tmp:
         dest = pathlib.Path(tmp) / "lite-ws"
         info = prepare_workspace(root, dest)
         lock_count, node_count = verify_workspace(
-            root, dest, platform="x86_64-unknown-linux-gnu"
+            root, dest, platform="x86_64-unknown-linux-gnu", offline=offline
         )
 
         # Verify negative/failure detection paths against synthetic perturbations.
@@ -331,6 +339,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run workspace preparation and isolation verification in a temporary directory.",
     )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Pass --offline to cargo metadata (for airgapped environments).",
+    )
     subparsers = parser.add_subparsers(dest="command")
 
     prep_p = subparsers.add_parser(
@@ -347,12 +360,18 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional cargo metadata --filter-platform target triple.",
     )
+    verify_p.add_argument(
+        "--offline",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Pass --offline to cargo metadata (for airgapped environments).",
+    )
 
     args = parser.parse_args(argv)
     root = (args.root or repo_root_from_script()).resolve()
 
     if args.self_test:
-        return run_self_test(root)
+        return run_self_test(root, offline=args.offline)
 
     if args.command == "prepare":
         info = prepare_workspace(root, args.dest_dir.resolve())
@@ -363,7 +382,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "verify":
         lock_count, node_count = verify_workspace(
-            root, args.dest_dir.resolve(), platform=args.platform
+            root,
+            args.dest_dir.resolve(),
+            platform=args.platform,
+            offline=args.offline,
         )
         print(
             f"generate-lite-sbom-ws: verified ({lock_count} lock pkgs, {node_count} resolved nodes)"
