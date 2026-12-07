@@ -400,7 +400,13 @@ mod tests {
                 "missing module {expected} in {modules:?}"
             );
         }
-        for absent in ["vael:os/release", "vael:os/user"] {
+        for absent in [
+            "vael:os/proc",
+            "vael:os/release",
+            "vael:os/signals",
+            "vael:os/sysinfo",
+            "vael:os/user",
+        ] {
             assert!(
                 !modules.iter().any(|m| m == absent),
                 "native-only module {absent} must not be exposed in wasm/virtual-fs: {modules:?}"

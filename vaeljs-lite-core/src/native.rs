@@ -52,7 +52,8 @@ use rquickjs::{
         feature = "vael-fetch",
         feature = "vael-fs",
         feature = "vael-ssh",
-        feature = "virtual-fs"
+        feature = "virtual-fs",
+        all(feature = "vael-os", not(target_arch = "wasm32"))
     )),
     allow(dead_code)
 )]
@@ -135,7 +136,8 @@ pub(super) fn freeze_native<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Result
         feature = "vael-ssh",
         feature = "vael-template",
         feature = "node-compat",
-        feature = "virtual-fs"
+        feature = "virtual-fs",
+        all(feature = "vael-os", not(target_arch = "wasm32"))
     )),
     allow(dead_code)
 )]
@@ -293,7 +295,8 @@ pub(super) fn own_getter<'js>(
         feature = "vael-fs",
         feature = "vael-ssh",
         feature = "vael-template",
-        feature = "node-compat"
+        feature = "node-compat",
+        all(feature = "vael-os", not(target_arch = "wasm32"))
     )),
     allow(dead_code)
 )]
@@ -586,7 +589,8 @@ pub(super) fn with_uint8_array_bytes_mut<'js, T>(
         feature = "vael-fetch",
         feature = "vael-fs",
         feature = "vael-ssh",
-        feature = "virtual-fs"
+        feature = "virtual-fs",
+        all(feature = "vael-os", not(target_arch = "wasm32"))
     )),
     allow(dead_code)
 )]
@@ -677,7 +681,11 @@ pub(super) fn parse_options<'js>(
 /// Runs `f` and wraps any thrown QuickJS JS exception into an immediately
 /// rejected `Promise`, matching JS `async function` validation semantics.
 #[cfg_attr(
-    not(any(feature = "vael-exec", feature = "vael-ssh")),
+    not(any(
+        feature = "vael-exec",
+        feature = "vael-ssh",
+        all(feature = "vael-os", not(target_arch = "wasm32"))
+    )),
     allow(dead_code)
 )]
 pub(super) fn catch_to_rejected_promise<'js>(

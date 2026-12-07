@@ -247,6 +247,18 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
     if name == crate::os::USER_SPECIFIER {
         return Some(crate::os::USER_SPECIFIER);
     }
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    if name == crate::os::SIGNALS_SPECIFIER {
+        return Some(crate::os::SIGNALS_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    if name == crate::os::SYSINFO_SPECIFIER {
+        return Some(crate::os::SYSINFO_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    if name == crate::os::PROC_SPECIFIER {
+        return Some(crate::os::PROC_SPECIFIER);
+    }
     #[cfg(feature = "vael-ssh")]
     if name == vaeljs_std::ssh::SPECIFIER {
         return Some(vaeljs_std::ssh::SPECIFIER);
@@ -733,7 +745,10 @@ impl Resolver for FileResolver {
                     | "exec"
                     | "fetch"
                     | "fs/acl"
+                    | "os/proc"
                     | "os/release"
+                    | "os/signals"
+                    | "os/sysinfo"
                     | "os/user"
                     | "ssh"
             ) {
@@ -1261,22 +1276,27 @@ impl Loader for FileLoader {
         }
         #[cfg(feature = "virtual-fs")]
         if self.virtual_fs.is_some()
+            && let Some((scheme, path)) = name.split_once(':')
+            && scheme.eq_ignore_ascii_case("vael")
             && matches!(
-                name,
-                "vael:archive"
-                    | "vael:db"
-                    | "vael:db/migrate"
-                    | "vael:exec"
-                    | "vael:fetch"
-                    | "vael:fs/acl"
-                    | "vael:os/release"
-                    | "vael:os/user"
-                    | "vael:ssh"
+                path,
+                "archive"
+                    | "db"
+                    | "db/migrate"
+                    | "exec"
+                    | "fetch"
+                    | "fs/acl"
+                    | "os/proc"
+                    | "os/release"
+                    | "os/signals"
+                    | "os/sysinfo"
+                    | "os/user"
+                    | "ssh"
             )
         {
             return Err(Error::new_loading_message(
                 display_specifier(name),
-                format!("the requested `{name}` module is not available in virtual-fs mode"),
+                format!("the requested `vael:{path}` module is not available in virtual-fs mode"),
             ));
         }
         #[cfg(feature = "vael-archive")]
@@ -1345,6 +1365,18 @@ impl Loader for FileLoader {
         #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
         if name == crate::os::USER_SPECIFIER {
             return Module::declare_def::<crate::os::OsUserModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+        if name == crate::os::SIGNALS_SPECIFIER {
+            return Module::declare_def::<crate::os::OsSignalsModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+        if name == crate::os::SYSINFO_SPECIFIER {
+            return Module::declare_def::<crate::os::OsSysinfoModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+        if name == crate::os::PROC_SPECIFIER {
+            return Module::declare_def::<crate::os::OsProcModule, _>(ctx.clone(), name);
         }
         #[cfg(feature = "vael-ssh")]
         if name == vaeljs_std::ssh::SPECIFIER {
@@ -1701,5 +1733,77 @@ mod tests {
         assert!(is_windows_drive_path("c:/work/main.js"));
         assert!(!is_windows_drive_path("vael:assert"));
         assert!(!is_windows_drive_path("C:"));
+    }
+
+    #[cfg(all(feature = "virtual-fs", feature = "vael-os"))]
+    #[test]
+    fn virtual_fs_rejects_native_os_modules_at_both_resolve_and_load() {
+        use rquickjs::loader::{Loader, Resolver};
+
+        let rt = rquickjs::Runtime::new().expect("qjs runtime");
+        let ctx = rquickjs::Context::full(&rt).expect("qjs context");
+        let vfs = Rc::new(RefCell::new(
+            crate::virtual_fs::VirtualFs::new(std::collections::BTreeMap::new())
+                .expect("virtual fs"),
+        ));
+        #[cfg(feature = "npm")]
+        let npm = Rc::new(crate::npm_loader::NpmLoader::new(
+            crate::npm_loader::NpmOptions::new().with_enabled(false),
+            None,
+            None,
+            None,
+        ));
+
+        let mut resolver = FileResolver::new(
+            #[cfg(feature = "manifest")]
+            None,
+            #[cfg(feature = "remote")]
+            None,
+            #[cfg(feature = "npm")]
+            Rc::clone(&npm),
+            Some(Rc::clone(&vfs)),
+            false,
+            HostModuleTable::default(),
+        );
+        let mut loader = FileLoader::new(
+            #[cfg(feature = "remote")]
+            None,
+            #[cfg(feature = "npm")]
+            npm,
+            Some(vfs),
+            false,
+            None,
+            HostModuleTable::default(),
+        );
+
+        ctx.with(|ctx| {
+            for spec in [
+                "vael:os/proc",
+                "VAEL:os/proc",
+                "vael:os/release",
+                "VAEL:os/release",
+                "vael:os/signals",
+                "VAEL:os/signals",
+                "vael:os/sysinfo",
+                "VAEL:os/sysinfo",
+                "vael:os/user",
+                "VAEL:os/user",
+            ] {
+                let res_err = resolver
+                    .resolve(&ctx, "/main.js", spec, None)
+                    .expect_err("resolve must reject native-only OS module in virtual-fs");
+                assert!(
+                    format!("{res_err:?}").contains("not available in virtual-fs mode"),
+                    "unexpected resolve error for {spec}: {res_err:?}"
+                );
+                let load_err = loader
+                    .load(&ctx, spec, None)
+                    .expect_err("load must reject native-only OS module in virtual-fs");
+                assert!(
+                    format!("{load_err:?}").contains("not available in virtual-fs mode"),
+                    "unexpected load error for {spec}: {load_err:?}"
+                );
+            }
+        });
     }
 }

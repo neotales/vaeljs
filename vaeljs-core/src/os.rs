@@ -7,10 +7,15 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
-use deno_core::op2;
 use deno_core::v8;
+use deno_core::{OpState, ResourceId, op2};
 
 const MAX_PARSER_INPUT_BYTES: usize = 1024 * 1024;
 
@@ -96,6 +101,21 @@ fn err_outcome<'s>(
     let ok = v8::Boolean::new(scope, false);
     set(scope, out, "ok", ok.into());
     set_string(scope, out, "name", err_name);
+    set_string(scope, out, "message", message);
+    out.into()
+}
+
+fn err_outcome_with_code<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    err_name: &str,
+    code: &str,
+    message: &str,
+) -> v8::Local<'s, v8::Value> {
+    let out = response(scope);
+    let ok = v8::Boolean::new(scope, false);
+    set(scope, out, "ok", ok.into());
+    set_string(scope, out, "name", err_name);
+    set_string(scope, out, "code", code);
     set_string(scope, out, "message", message);
     out.into()
 }
@@ -582,6 +602,819 @@ fn op_vael_os_dirs_xdg<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s
     obj.into()
 }
 
+fn plain_object_prototype<'s>(
+    scope: &v8::PinScope<'s, '_>,
+) -> Result<v8::Local<'s, v8::Value>, (&'static str, &'static str)> {
+    let object = v8::Object::new(scope);
+    object
+        .get_prototype(scope)
+        .ok_or(("TypeError", "options must be an object"))
+}
+
+fn own_descriptor_field<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+    name: &str,
+) -> Result<Option<v8::Local<'s, v8::Value>>, (&'static str, &'static str)> {
+    let Some(key) = v8::String::new(scope, name) else {
+        return Err(("TypeError", "options must be an object"));
+    };
+    let key: v8::Local<'s, v8::Name> = key.into();
+    match object.has_own_property(scope, key) {
+        Some(true) => object
+            .get(scope, key.into())
+            .map(Some)
+            .ok_or(("TypeError", "options must be an object")),
+        Some(false) => Ok(None),
+        None => Err(("TypeError", "options must be an object")),
+    }
+}
+
+fn own_descriptor_boolean(
+    scope: &v8::PinScope<'_, '_>,
+    object: v8::Local<'_, v8::Object>,
+    name: &str,
+) -> Result<bool, (&'static str, &'static str)> {
+    let Some(value) = own_descriptor_field(scope, object, name)? else {
+        return Err(("TypeError", "options must be an object"));
+    };
+    if !value.is_boolean() {
+        return Err(("TypeError", "options must be an object"));
+    }
+    Ok(value.boolean_value(scope))
+}
+
+fn parse_options_v8<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    mut on_field: impl FnMut(
+        &v8::PinScope<'s, '_>,
+        &str,
+        v8::Local<'s, v8::Value>,
+    ) -> Result<(), (&'static str, &'static str)>,
+) -> Result<(), (&'static str, &'static str)> {
+    if value.is_undefined() {
+        return Ok(());
+    }
+    if !value.is_object() || value.is_proxy() || value.is_array() || value.is_function() {
+        return Err(("TypeError", "options must be an object"));
+    }
+    let Ok(object) = v8::Local::<v8::Object>::try_from(value) else {
+        return Err(("TypeError", "options must be an object"));
+    };
+    let Some(prototype) = object.get_prototype(scope) else {
+        return Err(("TypeError", "options must be an object"));
+    };
+    if !prototype.is_null() && prototype != plain_object_prototype(scope)? {
+        return Err(("TypeError", "options must be an object"));
+    }
+
+    let args = v8::GetPropertyNamesArgs {
+        mode: v8::KeyCollectionMode::OwnOnly,
+        property_filter: v8::PropertyFilter::ALL_PROPERTIES,
+        index_filter: v8::IndexFilter::IncludeIndices,
+        key_conversion: v8::KeyConversionMode::ConvertToString,
+    };
+    let Some(names) = object.get_own_property_names(scope, args) else {
+        return Err(("TypeError", "options must be an object"));
+    };
+    for index in 0..names.length() {
+        let Some(name_value) = names.get_index(scope, index) else {
+            return Err(("TypeError", "options must be an object"));
+        };
+        if name_value.is_symbol() {
+            return Err(("TypeError", "options must not contain symbol properties"));
+        }
+        let Ok(name) = v8::Local::<v8::Name>::try_from(name_value) else {
+            return Err(("TypeError", "options must be an object"));
+        };
+        let Some(descriptor_value) = object.get_own_property_descriptor(scope, name) else {
+            return Err(("TypeError", "options must be an object"));
+        };
+        let Ok(descriptor) = v8::Local::<v8::Object>::try_from(descriptor_value) else {
+            return Err(("TypeError", "options must be an object"));
+        };
+        if !own_descriptor_boolean(scope, descriptor, "enumerable")? {
+            return Err((
+                "TypeError",
+                "options must not contain non-enumerable properties",
+            ));
+        }
+        if own_descriptor_field(scope, descriptor, "get")?.is_some()
+            || own_descriptor_field(scope, descriptor, "set")?.is_some()
+        {
+            return Err(("TypeError", "options must not contain accessor properties"));
+        }
+        let field_value = own_descriptor_field(scope, descriptor, "value")?
+            .unwrap_or_else(|| v8::undefined(scope).into());
+        let key = name.to_rust_string_lossy(scope);
+        on_field(scope, &key, field_value)?;
+    }
+    Ok(())
+}
+
+fn read_strict_pid_v8(
+    scope: &v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+) -> Result<u32, (&'static str, &'static str)> {
+    if !value.is_number() {
+        return Err(("TypeError", "pid must be a number"));
+    }
+    let num = value
+        .number_value(scope)
+        .ok_or(("TypeError", "pid must be a number"))?;
+    if !num.is_finite() || num.fract() != 0.0 || num < 1.0 || num > 9_007_199_254_740_991.0 {
+        return Err(("RangeError", "pid must be a positive safe integer"));
+    }
+    let max_pid = if cfg!(windows) {
+        f64::from(u32::MAX)
+    } else {
+        f64::from(i32::MAX)
+    };
+    if num > max_pid {
+        return Err(("RangeError", "pid exceeds platform range"));
+    }
+    Ok(num as u32)
+}
+
+fn read_catchable_signal_v8(
+    scope: &v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+) -> Result<vaeljs_std::os::Signal, (&'static str, String)> {
+    let text = read_strict_string(scope, value, "signal must be a string", 64)
+        .map_err(|(n, m)| (n, m.to_owned()))?;
+    let Some(sig) = vaeljs_std::os::Signal::from_name(&text) else {
+        return Err(("TypeError", format!("unsupported signal: {text}")));
+    };
+    if sig.number().is_none() {
+        return Err(("TypeError", format!("unsupported signal: {text}")));
+    }
+    if !sig.is_catchable() {
+        return Err((
+            "RangeError",
+            format!("signal {} cannot be caught", sig.as_str()),
+        ));
+    }
+    Ok(sig)
+}
+
+fn read_wait_options_v8<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<Option<Duration>, (&'static str, &'static str)> {
+    let mut timeout = None;
+    parse_options_v8(scope, value, |scope, key, timeout_val| {
+        if key != "timeout" || timeout_val.is_undefined() {
+            return Ok(());
+        }
+        if !timeout_val.is_number() {
+            return Err(("TypeError", "options.timeout must be a number"));
+        }
+        let num = timeout_val
+            .number_value(scope)
+            .ok_or(("TypeError", "options.timeout must be a number"))?;
+        if !num.is_finite()
+            || num.fract() != 0.0
+            || num < 1.0
+            || num > (vaeljs_std::os::MAX_WAIT_TIMEOUT_MS as f64)
+        {
+            return Err((
+                "RangeError",
+                "options.timeout must be a safe integer between 1 and 86400000",
+            ));
+        }
+        timeout = Some(Duration::from_millis(num as u64));
+        Ok(())
+    })?;
+    Ok(timeout)
+}
+
+struct SignalWatcherInner {
+    pending: AtomicUsize,
+    closed: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+struct SignalWatcherResource {
+    inner: Arc<SignalWatcherInner>,
+    _subscription: vaeljs_std::os::Subscription,
+}
+
+impl deno_core::Resource for SignalWatcherResource {
+    fn name(&self) -> std::borrow::Cow<'_, str> {
+        "vaelOsSignalWatcher".into()
+    }
+
+    fn close(self: Rc<Self>) {
+        self.inner.closed.store(true, Ordering::Release);
+        self.inner.notify.notify_waiters();
+    }
+}
+
+struct SignalWaitResource {
+    handle: RefCell<Option<vaeljs_std::os::WaitHandle>>,
+    rx: tokio::sync::Mutex<
+        Option<
+            tokio::sync::oneshot::Receiver<
+                Result<vaeljs_std::os::Signal, vaeljs_std::os::SignalError>,
+            >,
+        >,
+    >,
+}
+
+impl deno_core::Resource for SignalWaitResource {
+    fn name(&self) -> std::borrow::Cow<'_, str> {
+        "vaelOsSignalWait".into()
+    }
+
+    fn close(self: Rc<Self>) {
+        if let Some(mut handle) = self.handle.borrow_mut().take() {
+            handle.cancel();
+        }
+    }
+}
+
+fn signal_error_outcome<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    err: &vaeljs_std::os::SignalError,
+) -> v8::Local<'s, v8::Value> {
+    match err {
+        vaeljs_std::os::SignalError::InvalidInput(msg) => err_outcome(scope, "TypeError", msg),
+        vaeljs_std::os::SignalError::OutOfRange(msg) => err_outcome(scope, "RangeError", msg),
+        vaeljs_std::os::SignalError::UnsupportedSignal(_) => {
+            err_outcome(scope, "TypeError", &err.to_string())
+        }
+        vaeljs_std::os::SignalError::UncatchableSignal(_) => {
+            err_outcome(scope, "RangeError", &err.to_string())
+        }
+        vaeljs_std::os::SignalError::Timeout(_) => {
+            err_outcome_with_code(scope, "Error", "VAEL_OS_SIGNAL_TIMEOUT", &err.to_string())
+        }
+        vaeljs_std::os::SignalError::System(_) | vaeljs_std::os::SignalError::Unsupported => {
+            err_outcome(scope, "Error", &err.to_string())
+        }
+    }
+}
+
+#[op2]
+fn op_vael_os_signals_map<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
+    let obj = response(scope);
+    for (name, num) in vaeljs_std::os::supported_signals() {
+        let val = v8::Integer::new(scope, num);
+        set(scope, obj, name, val.into());
+    }
+    let _ = obj.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+    obj.into()
+}
+
+#[op2]
+fn op_vael_os_signals_subscribe<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    signal_val: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let sig = match read_catchable_signal_v8(scope, signal_val) {
+        Ok(s) => s,
+        Err((name, msg)) => return err_outcome(scope, name, &msg),
+    };
+    let inner = Arc::new(SignalWatcherInner {
+        pending: AtomicUsize::new(0),
+        closed: AtomicBool::new(false),
+        notify: tokio::sync::Notify::new(),
+    });
+    let inner_cb = Arc::clone(&inner);
+    let subscription = match vaeljs_std::os::subscribe_signal(
+        sig,
+        Arc::new(move |_sig| {
+            if !inner_cb.closed.load(Ordering::Acquire) {
+                inner_cb.pending.fetch_add(1, Ordering::Release);
+                inner_cb.notify.notify_one();
+            }
+        }),
+    ) {
+        Ok(sub) => sub,
+        Err(err) => return signal_error_outcome(scope, &err),
+    };
+    let rid = state.resource_table.add(SignalWatcherResource {
+        inner,
+        _subscription: subscription,
+    });
+    let val = v8::Integer::new_from_unsigned(scope, rid);
+    ok_outcome(scope, val.into())
+}
+
+#[op2]
+async fn op_vael_os_signals_next(state: Rc<RefCell<OpState>>, #[smi] rid: ResourceId) -> bool {
+    let inner = {
+        let state = state.borrow();
+        let Ok(res) = state.resource_table.get::<SignalWatcherResource>(rid) else {
+            return false;
+        };
+        Arc::clone(&res.inner)
+    };
+    loop {
+        let notified = inner.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if inner.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let prev = inner.pending.load(Ordering::Acquire);
+        if prev > 0
+            && inner
+                .pending
+                .compare_exchange(prev, prev - 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return true;
+        }
+        notified.await;
+    }
+}
+
+#[op2(fast)]
+fn op_vael_os_signals_dispose(state: Rc<RefCell<OpState>>, #[smi] rid: ResourceId) -> bool {
+    let mut state = state.borrow_mut();
+    let Ok(res) = state.resource_table.take::<SignalWatcherResource>(rid) else {
+        return false;
+    };
+    res.inner.closed.store(true, Ordering::Release);
+    res.inner.notify.notify_waiters();
+    true
+}
+
+#[op2]
+fn op_vael_os_signals_wait_start<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    signal_val: v8::Local<'s, v8::Value>,
+    options_val: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let sig = match read_catchable_signal_v8(scope, signal_val) {
+        Ok(s) => s,
+        Err((name, msg)) => return err_outcome(scope, name, &msg),
+    };
+    let timeout = match read_wait_options_v8(scope, options_val) {
+        Ok(t) => t,
+        Err((name, msg)) => return err_outcome(scope, name, msg),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = match vaeljs_std::os::wait_for_signal(
+        sig,
+        timeout,
+        Box::new(move |res| {
+            let _ = tx.send(res);
+        }),
+    ) {
+        Ok(h) => h,
+        Err(err) => return signal_error_outcome(scope, &err),
+    };
+    let rid = state.resource_table.add(SignalWaitResource {
+        handle: RefCell::new(Some(handle)),
+        rx: tokio::sync::Mutex::new(Some(rx)),
+    });
+    let val = v8::Integer::new_from_unsigned(scope, rid);
+    ok_outcome(scope, val.into())
+}
+
+#[op2]
+#[string]
+async fn op_vael_os_signals_wait_join(
+    state: Rc<RefCell<OpState>>,
+    #[smi] rid: ResourceId,
+) -> String {
+    let res = {
+        let state = state.borrow();
+        match state.resource_table.get::<SignalWaitResource>(rid) {
+            Ok(r) => r,
+            Err(_) => return "cancelled".to_owned(),
+        }
+    };
+    let rx = {
+        let mut guard = res.rx.lock().await;
+        guard.take()
+    };
+    let Some(rx) = rx else {
+        return "cancelled".to_owned();
+    };
+    let outcome = match rx.await {
+        Ok(Ok(sig)) => format!("ok:{}", sig.as_str()),
+        Ok(Err(vaeljs_std::os::SignalError::Timeout(sig_name))) => {
+            format!("timeout:timed out waiting for signal {sig_name}")
+        }
+        Ok(Err(err)) => format!("err:{err}"),
+        Err(_) => "cancelled".to_owned(),
+    };
+    let mut state = state.borrow_mut();
+    if let Ok(wait_res) = state.resource_table.take::<SignalWaitResource>(rid)
+        && let Some(mut handle) = wait_res.handle.borrow_mut().take()
+    {
+        handle.cancel();
+    }
+    outcome
+}
+
+#[op2(fast)]
+fn op_vael_os_signals_wait_dispose(state: Rc<RefCell<OpState>>, #[smi] rid: ResourceId) -> bool {
+    let mut state = state.borrow_mut();
+    let Ok(res) = state.resource_table.take::<SignalWaitResource>(rid) else {
+        return false;
+    };
+    if let Some(mut handle) = res.handle.borrow_mut().take() {
+        handle.cancel();
+    }
+    true
+}
+
+#[op2]
+fn op_vael_os_signals_send<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    pid_val: v8::Local<'s, v8::Value>,
+    signal_val: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let pid = match read_strict_pid_v8(scope, pid_val) {
+        Ok(p) => p,
+        Err((name, msg)) => return err_outcome(scope, name, msg),
+    };
+    let target = if signal_val.is_undefined() {
+        vaeljs_std::os::SignalSendTarget::Signal(vaeljs_std::os::Signal::SigTerm)
+    } else if signal_val.is_string() {
+        let text =
+            match read_strict_string(scope, signal_val, "signal must be a string or number", 64) {
+                Ok(s) => s,
+                Err((name, msg)) => return err_outcome(scope, name, msg),
+            };
+        let Some(sig) = vaeljs_std::os::Signal::from_name(&text) else {
+            return err_outcome(scope, "TypeError", &format!("unsupported signal: {text}"));
+        };
+        vaeljs_std::os::SignalSendTarget::Signal(sig)
+    } else if signal_val.is_number() {
+        let Some(num) = signal_val.number_value(scope) else {
+            return err_outcome(scope, "TypeError", "signal must be a string or number");
+        };
+        if !num.is_finite() || num.fract() != 0.0 || num < 0.0 || num > 64.0 {
+            return err_outcome(
+                scope,
+                "RangeError",
+                "signal number must be an integer in 0..=64",
+            );
+        }
+        vaeljs_std::os::SignalSendTarget::Number(num as i32)
+    } else {
+        return err_outcome(scope, "TypeError", "signal must be a string or number");
+    };
+    match vaeljs_std::os::send_signal(pid, target) {
+        Ok(()) => ok_outcome(scope, v8::undefined(scope).into()),
+        Err(err) => signal_error_outcome(scope, &err),
+    }
+}
+
+#[op2]
+fn op_vael_os_sysinfo_hostname<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+) -> v8::Local<'s, v8::Value> {
+    match vaeljs_std::os::hostname() {
+        Ok(host) => match v8::String::new(scope, &host) {
+            Some(s) => ok_outcome(scope, s.into()),
+            None => err_outcome(scope, "Error", "failed to allocate hostname string"),
+        },
+        Err(err) => err_outcome(scope, "Error", &err.to_string()),
+    }
+}
+
+#[op2]
+fn op_vael_os_sysinfo_uptime<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
+    match vaeljs_std::os::uptime() {
+        Ok(secs) => {
+            let num = v8::Number::new(scope, secs);
+            ok_outcome(scope, num.into())
+        }
+        Err(err) => err_outcome(scope, "Error", &err.to_string()),
+    }
+}
+
+#[op2]
+fn op_vael_os_sysinfo_cpus<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
+    match vaeljs_std::os::cpus() {
+        Ok(list) => {
+            let mut elements = Vec::with_capacity(list.len());
+            for cpu in &list {
+                let obj = response(scope);
+                set_string(scope, obj, "model", &cpu.model);
+                set(
+                    scope,
+                    obj,
+                    "speedMHz",
+                    v8::Number::new(scope, cpu.speed_mhz).into(),
+                );
+                set(
+                    scope,
+                    obj,
+                    "logicalIndex",
+                    v8::Number::new(scope, f64::from(cpu.logical_index)).into(),
+                );
+                let _ = obj.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+                elements.push(obj.into());
+            }
+            let arr = v8::Array::new_with_elements(scope, &elements);
+            let _ = arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+            ok_outcome(scope, arr.into())
+        }
+        Err(err) => err_outcome(scope, "Error", &err.to_string()),
+    }
+}
+
+#[op2]
+fn op_vael_os_sysinfo_memory<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
+    match vaeljs_std::os::memory() {
+        Ok(mem) => {
+            let obj = response(scope);
+            set(
+                scope,
+                obj,
+                "totalBytes",
+                v8::Number::new(scope, mem.total_bytes as f64).into(),
+            );
+            set(
+                scope,
+                obj,
+                "freeBytes",
+                v8::Number::new(scope, mem.free_bytes as f64).into(),
+            );
+            set(
+                scope,
+                obj,
+                "availableBytes",
+                v8::Number::new(scope, mem.available_bytes as f64).into(),
+            );
+            set(
+                scope,
+                obj,
+                "usedBytes",
+                v8::Number::new(scope, mem.used_bytes as f64).into(),
+            );
+            set(
+                scope,
+                obj,
+                "swapTotalBytes",
+                v8::Number::new(scope, mem.swap_total_bytes as f64).into(),
+            );
+            set(
+                scope,
+                obj,
+                "swapFreeBytes",
+                v8::Number::new(scope, mem.swap_free_bytes as f64).into(),
+            );
+            let _ = obj.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+            ok_outcome(scope, obj.into())
+        }
+        Err(err) => err_outcome(scope, "Error", &err.to_string()),
+    }
+}
+
+#[op2]
+fn op_vael_os_sysinfo_disk_usage<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    path_val: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let path = match read_strict_string(scope, path_val, "path must be a string", 16_384) {
+        Ok(s) => s,
+        Err((name, msg)) => return err_outcome(scope, name, msg),
+    };
+    match vaeljs_std::os::disk_usage(&path) {
+        Ok(usage) => {
+            let obj = response(scope);
+            set_string(scope, obj, "path", &usage.path);
+            set(
+                scope,
+                obj,
+                "totalBytes",
+                v8::Number::new(scope, usage.total_bytes as f64).into(),
+            );
+            set(
+                scope,
+                obj,
+                "freeBytes",
+                v8::Number::new(scope, usage.free_bytes as f64).into(),
+            );
+            set(
+                scope,
+                obj,
+                "availableBytes",
+                v8::Number::new(scope, usage.available_bytes as f64).into(),
+            );
+            set(
+                scope,
+                obj,
+                "usedBytes",
+                v8::Number::new(scope, usage.used_bytes as f64).into(),
+            );
+            let _ = obj.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+            ok_outcome(scope, obj.into())
+        }
+        Err(vaeljs_std::os::SysInfoError::InvalidInput(msg)) => {
+            err_outcome(scope, "TypeError", msg)
+        }
+        Err(err) => err_outcome(scope, "Error", &err.to_string()),
+    }
+}
+
+#[op2]
+fn op_vael_os_sysinfo_loadavg<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+) -> v8::Local<'s, v8::Value> {
+    match vaeljs_std::os::loadavg() {
+        Ok(loads) => {
+            let els = [
+                v8::Number::new(scope, loads[0]).into(),
+                v8::Number::new(scope, loads[1]).into(),
+                v8::Number::new(scope, loads[2]).into(),
+            ];
+            let arr = v8::Array::new_with_elements(scope, &els);
+            let _ = arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+            ok_outcome(scope, arr.into())
+        }
+        Err(err) => err_outcome(scope, "Error", &err.to_string()),
+    }
+}
+
+#[op2]
+fn op_vael_os_sysinfo_network_interfaces<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+) -> v8::Local<'s, v8::Value> {
+    match vaeljs_std::os::network_interfaces() {
+        Ok(map) => {
+            let root = response(scope);
+            for (iface_name, entries) in &map {
+                let mut arr_els = Vec::with_capacity(entries.len());
+                for info in entries {
+                    let obj = response(scope);
+                    set_string(scope, obj, "address", &info.address);
+                    set_string(scope, obj, "netmask", &info.netmask);
+                    set_string(scope, obj, "family", info.family.as_str());
+                    set_string(scope, obj, "mac", &info.mac);
+                    set(
+                        scope,
+                        obj,
+                        "internal",
+                        v8::Boolean::new(scope, info.internal).into(),
+                    );
+                    set_opt_string(scope, obj, "cidr", info.cidr.as_deref());
+                    if let Some(scope_id) = info.scope_id {
+                        set(
+                            scope,
+                            obj,
+                            "scopeId",
+                            v8::Number::new(scope, f64::from(scope_id)).into(),
+                        );
+                    }
+                    let _ = obj.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+                    arr_els.push(obj.into());
+                }
+                let arr = v8::Array::new_with_elements(scope, &arr_els);
+                let _ = arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+                set(scope, root, iface_name, arr.into());
+            }
+            let _ = root.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+            ok_outcome(scope, root.into())
+        }
+        Err(err) => err_outcome(scope, "Error", &err.to_string()),
+    }
+}
+
+fn process_info_to_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    proc_info: &vaeljs_std::os::ProcessInfo,
+) -> v8::Local<'s, v8::Value> {
+    let obj = response(scope);
+    set(
+        scope,
+        obj,
+        "pid",
+        v8::Number::new(scope, f64::from(proc_info.pid)).into(),
+    );
+    set_opt_u32(scope, obj, "ppid", proc_info.ppid);
+    set_string(scope, obj, "name", &proc_info.name);
+    set_opt_string(scope, obj, "exe", proc_info.exe.as_deref());
+    let cmdline = string_list_to_v8(scope, &proc_info.cmdline);
+    set(scope, obj, "cmdline", cmdline);
+    set_opt_u32(scope, obj, "uid", proc_info.uid);
+    let _ = obj.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+    obj.into()
+}
+
+fn proc_error_outcome<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    err: &vaeljs_std::os::ProcError,
+) -> v8::Local<'s, v8::Value> {
+    match err {
+        vaeljs_std::os::ProcError::InvalidInput(msg) => err_outcome(scope, "TypeError", msg),
+        vaeljs_std::os::ProcError::OutOfRange(msg) => err_outcome(scope, "RangeError", msg),
+        vaeljs_std::os::ProcError::System(_) | vaeljs_std::os::ProcError::Unsupported => {
+            err_outcome(scope, "Error", &err.to_string())
+        }
+    }
+}
+
+#[op2]
+fn op_vael_os_proc_current<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
+    match vaeljs_std::os::current_process() {
+        Ok(info) => {
+            let val = process_info_to_v8(scope, &info);
+            ok_outcome(scope, val)
+        }
+        Err(err) => proc_error_outcome(scope, &err),
+    }
+}
+
+#[op2]
+fn op_vael_os_proc_list<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
+    match vaeljs_std::os::list_processes() {
+        Ok(list) => {
+            let mut elements = Vec::with_capacity(list.len());
+            for info in &list {
+                elements.push(process_info_to_v8(scope, info));
+            }
+            let arr = v8::Array::new_with_elements(scope, &elements);
+            let _ = arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+            ok_outcome(scope, arr.into())
+        }
+        Err(err) => proc_error_outcome(scope, &err),
+    }
+}
+
+#[op2]
+fn op_vael_os_proc_get<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    pid_val: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let pid = match read_strict_pid_v8(scope, pid_val) {
+        Ok(p) => p,
+        Err((name, msg)) => return err_outcome(scope, name, msg),
+    };
+    match vaeljs_std::os::get_process(pid) {
+        Ok(Some(info)) => {
+            let val = process_info_to_v8(scope, &info);
+            ok_outcome(scope, val)
+        }
+        Ok(None) => ok_outcome(scope, v8::null(scope).into()),
+        Err(err) => proc_error_outcome(scope, &err),
+    }
+}
+
+#[op2]
+fn op_vael_os_proc_find_by_name<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    name_val: v8::Local<'s, v8::Value>,
+    options_val: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let name = match read_strict_string(scope, name_val, "name must be a string", 4096) {
+        Ok(s) => s,
+        Err((err_name, msg)) => return err_outcome(scope, err_name, msg),
+    };
+    let default_cs = !cfg!(target_os = "windows");
+    let mut case_sensitive = default_cs;
+    if let Err((err_name, msg)) = parse_options_v8(scope, options_val, |scope, key, val| {
+        if key == "caseSensitive" && !val.is_undefined() {
+            if !val.is_boolean() {
+                return Err(("TypeError", "options.caseSensitive must be a boolean"));
+            }
+            case_sensitive = val.boolean_value(scope);
+        }
+        Ok(())
+    }) {
+        return err_outcome(scope, err_name, msg);
+    }
+
+    match vaeljs_std::os::find_processes_by_name(&name, case_sensitive) {
+        Ok(list) => {
+            let mut elements = Vec::with_capacity(list.len());
+            for info in &list {
+                elements.push(process_info_to_v8(scope, info));
+            }
+            let arr = v8::Array::new_with_elements(scope, &elements);
+            let _ = arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+            ok_outcome(scope, arr.into())
+        }
+        Err(err) => proc_error_outcome(scope, &err),
+    }
+}
+
+#[op2]
+fn op_vael_os_proc_is_running<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    pid_val: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let pid = match read_strict_pid_v8(scope, pid_val) {
+        Ok(p) => p,
+        Err((name, msg)) => return err_outcome(scope, name, msg),
+    };
+    match vaeljs_std::os::is_process_running(pid) {
+        Ok(running) => ok_outcome(scope, v8::Boolean::new(scope, running).into()),
+        Err(err) => proc_error_outcome(scope, &err),
+    }
+}
+
 deno_core::extension!(
     vaeljs_os,
     ops = [
@@ -607,6 +1440,26 @@ deno_core::extension!(
         op_vael_os_dirs_pictures,
         op_vael_os_dirs_special_folder,
         op_vael_os_dirs_xdg,
+        op_vael_os_signals_map,
+        op_vael_os_signals_subscribe,
+        op_vael_os_signals_next,
+        op_vael_os_signals_dispose,
+        op_vael_os_signals_wait_start,
+        op_vael_os_signals_wait_join,
+        op_vael_os_signals_wait_dispose,
+        op_vael_os_signals_send,
+        op_vael_os_sysinfo_hostname,
+        op_vael_os_sysinfo_uptime,
+        op_vael_os_sysinfo_cpus,
+        op_vael_os_sysinfo_memory,
+        op_vael_os_sysinfo_disk_usage,
+        op_vael_os_sysinfo_loadavg,
+        op_vael_os_sysinfo_network_interfaces,
+        op_vael_os_proc_current,
+        op_vael_os_proc_list,
+        op_vael_os_proc_get,
+        op_vael_os_proc_find_by_name,
+        op_vael_os_proc_is_running,
     ],
-    docs = "OS release, user/group, and standard directory ops behind `vael:os/release`, `vael:os/user`, and `vael:os/dirs`."
+    docs = "OS release, user/group, standard directory, signal, sysinfo, and process ops behind `vael:os/*`."
 );

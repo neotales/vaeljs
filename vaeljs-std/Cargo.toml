@@ -101,10 +101,15 @@ libc = { workspace = true, optional = true }
 windows-sys = { version = "0.61.2", optional = true, features = [
     "Wdk_System_SystemServices",
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
@@ -171,7 +176,19 @@ name = "os_dirs"
 required-features = ["os"]
 
 [[test]]
+name = "os_proc"
+required-features = ["os"]
+
+[[test]]
 name = "os_release"
+required-features = ["os"]
+
+[[test]]
+name = "os_signals"
+required-features = ["os"]
+
+[[test]]
+name = "os_sysinfo"
 required-features = ["os"]
 
 [[test]]

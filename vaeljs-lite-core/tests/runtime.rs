@@ -104,7 +104,10 @@ fn expected_list() -> (String, usize) {
         entries.push(r#""vael:os/dirs""#);
         #[cfg(not(target_arch = "wasm32"))]
         {
+            entries.push(r#""vael:os/proc""#);
             entries.push(r#""vael:os/release""#);
+            entries.push(r#""vael:os/signals""#);
+            entries.push(r#""vael:os/sysinfo""#);
             entries.push(r#""vael:os/user""#);
         }
     }
@@ -1679,4 +1682,32 @@ for (const badOpts of [null, [], { extra: 1 }, { outputLength: "32" }]) {
 "#,
         )
         .expect("crypto blake2/3");
+}
+
+#[cfg(all(unix, feature = "vael-os"))]
+#[test]
+fn os_signals_on_listener_exception_does_not_create_unhandled_rejection() {
+    let mut runtime = Runtime::new().expect("runtime");
+    let error = runtime
+        .run_source(
+            "signal-throw.js",
+            r#"
+import { on, send } from "vael:os/signals";
+import { current } from "vael:os/proc";
+
+on("SIGUSR1", () => {
+    throw new Error("listener boom");
+});
+send(current().pid, "SIGUSR1");
+"#,
+        )
+        .expect_err("throwing listener must surface error");
+    let Error::Module { message, .. } = error else {
+        panic!("expected Error::Module (not UnhandledRejection), got {error:?}");
+    };
+    assert!(
+        message.contains("uncaught exception in queued job"),
+        "{message}"
+    );
+    assert!(message.contains("listener boom"), "{message}");
 }

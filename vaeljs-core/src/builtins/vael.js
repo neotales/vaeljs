@@ -3153,6 +3153,26 @@
     const opOsDirsPictures = osOps.op_vael_os_dirs_pictures;
     const opOsDirsSpecialFolder = osOps.op_vael_os_dirs_special_folder;
     const opOsDirsXdg = osOps.op_vael_os_dirs_xdg;
+    const opOsSignalsMap = osOps.op_vael_os_signals_map;
+    const opOsSignalsSubscribe = osOps.op_vael_os_signals_subscribe;
+    const opOsSignalsNext = osOps.op_vael_os_signals_next;
+    const opOsSignalsDispose = osOps.op_vael_os_signals_dispose;
+    const opOsSignalsWaitStart = osOps.op_vael_os_signals_wait_start;
+    const opOsSignalsWaitJoin = osOps.op_vael_os_signals_wait_join;
+    const opOsSignalsWaitDispose = osOps.op_vael_os_signals_wait_dispose;
+    const opOsSignalsSend = osOps.op_vael_os_signals_send;
+    const opOsSysinfoHostname = osOps.op_vael_os_sysinfo_hostname;
+    const opOsSysinfoUptime = osOps.op_vael_os_sysinfo_uptime;
+    const opOsSysinfoCpus = osOps.op_vael_os_sysinfo_cpus;
+    const opOsSysinfoMemory = osOps.op_vael_os_sysinfo_memory;
+    const opOsSysinfoDiskUsage = osOps.op_vael_os_sysinfo_disk_usage;
+    const opOsSysinfoLoadavg = osOps.op_vael_os_sysinfo_loadavg;
+    const opOsSysinfoNetworkInterfaces = osOps.op_vael_os_sysinfo_network_interfaces;
+    const opOsProcCurrent = osOps.op_vael_os_proc_current;
+    const opOsProcList = osOps.op_vael_os_proc_list;
+    const opOsProcGet = osOps.op_vael_os_proc_get;
+    const opOsProcFindByName = osOps.op_vael_os_proc_find_by_name;
+    const opOsProcIsRunning = osOps.op_vael_os_proc_is_running;
 
     const os = Object.freeze({
         platform: __VAEL_OS_PLATFORM__,
@@ -3179,7 +3199,17 @@
         if (outcome.name === "RangeError") {
             throw new makeRangeError(outcome.message);
         }
-        throw new makeError(outcome.message);
+        const err = new makeError(outcome.message);
+        if (outcome.code !== undefined) {
+            defineProperty(err, "code", {
+                __proto__: null,
+                value: outcome.code,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+            });
+        }
+        throw err;
     }
 
     function release() {
@@ -3371,6 +3401,276 @@
         xdgDirs,
     });
 
+    const osSignals = (() => {
+        const hasOwnProp = Object.hasOwn;
+        const arrayPush = Function.prototype.call.bind(Array.prototype.push);
+        const arraySplice = Function.prototype.call.bind(Array.prototype.splice);
+        const stringStartsWith = Function.prototype.call.bind(String.prototype.startsWith);
+        const stringSlice = Function.prototype.call.bind(String.prototype.slice);
+        const sigQueueMicrotask = queueMicrotask;
+        const sigDisposeSym =
+            typeof Symbol.dispose === "symbol" ? Symbol.dispose : null;
+        const SIGNALS = opOsSignalsMap();
+        const listeners = [];
+
+        function registerListener(signal, handler, isOnce) {
+            if (typeof handler !== "function") {
+                throw new makeTypeError("signal handler must be a function");
+            }
+            const rid = unwrapOsOutcome(opOsSignalsSubscribe(signal));
+            const entry = {
+                __proto__: null,
+                signal,
+                handler,
+                rid,
+                disposed: false,
+                disposeFn: null,
+            };
+
+            function dispose() {
+                if (entry.disposed) return;
+                entry.disposed = true;
+                opOsSignalsDispose(entry.rid);
+                for (let i = 0; i < listeners.length; i += 1) {
+                    if (listeners[i] === entry) {
+                        arraySplice(listeners, i, 1);
+                        break;
+                    }
+                }
+            }
+
+            entry.disposeFn = dispose;
+            arrayPush(listeners, entry);
+
+            const subscription = {
+                __proto__: null,
+                signal,
+                dispose,
+            };
+            if (sigDisposeSym !== null) {
+                defineProperty(subscription, sigDisposeSym, {
+                    __proto__: null,
+                    value: dispose,
+                    enumerable: false,
+                    writable: false,
+                    configurable: false,
+                });
+            }
+            freeze(subscription);
+
+            async function pump() {
+                try {
+                    while (!entry.disposed) {
+                        const delivered = await opOsSignalsNext(rid);
+                        if (!delivered || entry.disposed) break;
+                        if (isOnce) {
+                            dispose();
+                        }
+                        try {
+                            handler(signal);
+                        } catch (err) {
+                            sigQueueMicrotask(() => {
+                                throw err;
+                            });
+                        }
+                        if (isOnce) break;
+                    }
+                } finally {
+                    dispose();
+                }
+            }
+
+            pump();
+            return subscription;
+        }
+
+        function on(signal, handler) {
+            if (arguments.length !== 2) {
+                throw new makeTypeError("on takes exactly two arguments");
+            }
+            return registerListener(signal, handler, false);
+        }
+
+        function once(signal, handler) {
+            if (arguments.length !== 2) {
+                throw new makeTypeError("once takes exactly two arguments");
+            }
+            return registerListener(signal, handler, true);
+        }
+
+        function off(signal, handler) {
+            if (arguments.length !== 2) {
+                throw new makeTypeError("off takes exactly two arguments");
+            }
+            if (typeof signal !== "string" || !hasOwnProp(SIGNALS, signal)) {
+                throw new makeTypeError("unsupported signal");
+            }
+            if (typeof handler !== "function") {
+                throw new makeTypeError("signal handler must be a function");
+            }
+            for (let i = 0; i < listeners.length; i += 1) {
+                const entry = listeners[i];
+                if (entry.signal === signal && entry.handler === handler && !entry.disposed) {
+                    entry.disposeFn();
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        async function waitFor(signal, options) {
+            if (arguments.length < 1 || arguments.length > 2) {
+                throw new makeTypeError("waitFor takes 1 or 2 arguments");
+            }
+            const rid = unwrapOsOutcome(opOsSignalsWaitStart(signal, options));
+            try {
+                const status = await opOsSignalsWaitJoin(rid);
+                if (stringStartsWith(status, "ok:")) {
+                    return stringSlice(status, 3);
+                }
+                if (stringStartsWith(status, "timeout:")) {
+                    const err = new makeError(stringSlice(status, 8));
+                    defineProperty(err, "code", {
+                        __proto__: null,
+                        value: "VAEL_OS_SIGNAL_TIMEOUT",
+                        writable: true,
+                        enumerable: true,
+                        configurable: true,
+                    });
+                    throw err;
+                }
+                if (stringStartsWith(status, "err:")) {
+                    throw new makeError(stringSlice(status, 4));
+                }
+                throw new makeError("signal wait was cancelled");
+            } finally {
+                opOsSignalsWaitDispose(rid);
+            }
+        }
+
+        function send(pid, signal) {
+            if (arguments.length < 1 || arguments.length > 2) {
+                throw new makeTypeError("send takes 1 or 2 arguments");
+            }
+            unwrapOsOutcome(opOsSignalsSend(pid, signal));
+        }
+
+        return freeze({
+            SIGNALS,
+            on,
+            once,
+            off,
+            waitFor,
+            send,
+        });
+    })();
+
+    const osSysinfo = (() => {
+        function hostname() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("hostname takes no arguments");
+            }
+            return unwrapOsOutcome(opOsSysinfoHostname());
+        }
+
+        function uptime() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("uptime takes no arguments");
+            }
+            return unwrapOsOutcome(opOsSysinfoUptime());
+        }
+
+        function cpus() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("cpus takes no arguments");
+            }
+            return unwrapOsOutcome(opOsSysinfoCpus());
+        }
+
+        function memory() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("memory takes no arguments");
+            }
+            return unwrapOsOutcome(opOsSysinfoMemory());
+        }
+
+        function diskUsage(path) {
+            if (arguments.length !== 1) {
+                throw new makeTypeError("diskUsage takes exactly one argument");
+            }
+            return unwrapOsOutcome(opOsSysinfoDiskUsage(path));
+        }
+
+        function loadavg() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("loadavg takes no arguments");
+            }
+            return unwrapOsOutcome(opOsSysinfoLoadavg());
+        }
+
+        function networkInterfaces() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("networkInterfaces takes no arguments");
+            }
+            return unwrapOsOutcome(opOsSysinfoNetworkInterfaces());
+        }
+
+        return freeze({
+            hostname,
+            uptime,
+            cpus,
+            memory,
+            diskUsage,
+            loadavg,
+            networkInterfaces,
+        });
+    })();
+
+    const osProc = (() => {
+        function current() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("current takes no arguments");
+            }
+            return unwrapOsOutcome(opOsProcCurrent());
+        }
+
+        function list() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("list takes no arguments");
+            }
+            return unwrapOsOutcome(opOsProcList());
+        }
+
+        function get(pid) {
+            if (arguments.length !== 1) {
+                throw new makeTypeError("get takes exactly one argument");
+            }
+            return unwrapOsOutcome(opOsProcGet(pid));
+        }
+
+        function findByName(name, options) {
+            if (arguments.length < 1 || arguments.length > 2) {
+                throw new makeTypeError("findByName takes 1 or 2 arguments");
+            }
+            return unwrapOsOutcome(opOsProcFindByName(name, options));
+        }
+
+        function isRunning(pid) {
+            if (arguments.length !== 1) {
+                throw new makeTypeError("isRunning takes exactly one argument");
+            }
+            return unwrapOsOutcome(opOsProcIsRunning(pid));
+        }
+
+        return freeze({
+            current,
+            list,
+            get,
+            findByName,
+            isRunning,
+        });
+    })();
+
     // The `vael:path` built-in module object.
     //
     // This is a lexical path implementation adapted from NeoLiteJS `neo:path` and
@@ -3462,7 +3762,10 @@
         // __VAEL_NATS_REGISTRY_ENTRY__
         ["vael:os", os],
         ["vael:os/dirs", osDirs],
+        ["vael:os/proc", osProc],
         ["vael:os/release", osRelease],
+        ["vael:os/signals", osSignals],
+        ["vael:os/sysinfo", osSysinfo],
         ["vael:os/user", osUser],
         ["vael:path", path],
         // __VAEL_REDIS_REGISTRY_ENTRY__

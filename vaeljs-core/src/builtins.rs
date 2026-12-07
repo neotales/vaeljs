@@ -1067,6 +1067,24 @@ pub(crate) const OS_USER_SPECIFIER: &str = "vael:os/user";
 /// The ECMAScript module source served for [`OS_USER_SPECIFIER`].
 const OS_USER_MODULE: &str = include_str!("builtins/os-user.esm.js");
 
+/// The canonical module specifier for the `os/signals` built-in.
+pub(crate) const OS_SIGNALS_SPECIFIER: &str = "vael:os/signals";
+
+/// The ECMAScript module source served for [`OS_SIGNALS_SPECIFIER`].
+const OS_SIGNALS_MODULE: &str = include_str!("builtins/os-signals.esm.js");
+
+/// The canonical module specifier for the `os/sysinfo` built-in.
+pub(crate) const OS_SYSINFO_SPECIFIER: &str = "vael:os/sysinfo";
+
+/// The ECMAScript module source served for [`OS_SYSINFO_SPECIFIER`].
+const OS_SYSINFO_MODULE: &str = include_str!("builtins/os-sysinfo.esm.js");
+
+/// The canonical module specifier for the `os/proc` built-in.
+pub(crate) const OS_PROC_SPECIFIER: &str = "vael:os/proc";
+
+/// The ECMAScript module source served for [`OS_PROC_SPECIFIER`].
+const OS_PROC_MODULE: &str = include_str!("builtins/os-proc.esm.js");
+
 /// The canonical module specifier for the `ssh` built-in.
 ///
 /// Only `vael:ssh` resolves to this URL. It is the canonical and only module
@@ -1302,7 +1320,10 @@ const BUILTINS: &[(&str, &str)] = &[
     ("nats", NATS_SPECIFIER),
     ("os", OS_SPECIFIER),
     ("os/dirs", OS_DIRS_SPECIFIER),
+    ("os/proc", OS_PROC_SPECIFIER),
     ("os/release", OS_RELEASE_SPECIFIER),
+    ("os/signals", OS_SIGNALS_SPECIFIER),
+    ("os/sysinfo", OS_SYSINFO_SPECIFIER),
     ("os/user", OS_USER_SPECIFIER),
     ("path", PATH_SPECIFIER),
     #[cfg(feature = "vael-redis")]
@@ -1416,7 +1437,10 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         NATS_SPECIFIER => Some(NATS_MODULE),
         OS_SPECIFIER => Some(OS_MODULE),
         OS_DIRS_SPECIFIER => Some(OS_DIRS_MODULE),
+        OS_PROC_SPECIFIER => Some(OS_PROC_MODULE),
         OS_RELEASE_SPECIFIER => Some(OS_RELEASE_MODULE),
+        OS_SIGNALS_SPECIFIER => Some(OS_SIGNALS_MODULE),
+        OS_SYSINFO_SPECIFIER => Some(OS_SYSINFO_MODULE),
         OS_USER_SPECIFIER => Some(OS_USER_MODULE),
         PATH_SPECIFIER => Some(PATH_MODULE),
         #[cfg(feature = "vael-redis")]

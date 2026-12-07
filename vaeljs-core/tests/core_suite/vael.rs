@@ -71,7 +71,10 @@ fn expected_specifiers() -> String {
     entries.extend([
         "vael:os",
         "vael:os/dirs",
+        "vael:os/proc",
         "vael:os/release",
+        "vael:os/signals",
+        "vael:os/sysinfo",
         "vael:os/user",
         "vael:path",
     ]);

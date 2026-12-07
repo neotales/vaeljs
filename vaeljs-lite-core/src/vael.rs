@@ -188,6 +188,21 @@ pub(super) struct VaelState {
     /// The frozen public `vael:os/user` object, when native `vael-os` is active.
     #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
     pub(super) os_user: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:os/signals` object, when native `vael-os` is active.
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    pub(super) os_signals: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:os/sysinfo` object, when native `vael-os` is active.
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    pub(super) os_sysinfo: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:os/proc` object, when native `vael-os` is active.
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    pub(super) os_proc: Option<Persistent<Object<'static>>>,
+    /// Active `vael:os/signals` listener records for `off()` and cleanup on `Drop`.
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    pub(super) os_signal_listeners: RefCell<Vec<super::os::SignalListenerEntry>>,
+    /// Monotonic ID generator for `os_signal_listeners`.
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    pub(super) os_signal_next_id: std::sync::atomic::AtomicU64,
     /// The frozen public `vael:path` object, when the feature is selected.
     #[cfg(feature = "vael-path")]
     pub(super) path: Option<Persistent<Object<'static>>>,
@@ -459,6 +474,24 @@ pub(super) fn install<'js>(
     } else {
         None
     };
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    let os_signals: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::os::signals_object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    let os_sysinfo: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::os::sysinfo_object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    let os_proc: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::os::proc_object(ctx)?)
+    } else {
+        None
+    };
     #[cfg(feature = "vael-path")]
     let path: Option<Object<'js>> = Some(build_path(ctx)?);
     #[cfg(feature = "vael-slices")]
@@ -670,8 +703,23 @@ pub(super) fn install<'js>(
         index += 1;
     }
     #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    if os_proc.is_some() {
+        list.set(index, super::os::PROC_SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
     if os_release.is_some() {
         list.set(index, super::os::RELEASE_SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    if os_signals.is_some() {
+        list.set(index, super::os::SIGNALS_SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    if os_sysinfo.is_some() {
+        list.set(index, super::os::SYSINFO_SPECIFIER)?;
         index += 1;
     }
     #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
@@ -841,6 +889,16 @@ pub(super) fn install<'js>(
         os_release: os_release.map(|os_release| Persistent::save(ctx, os_release)),
         #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
         os_user: os_user.map(|os_user| Persistent::save(ctx, os_user)),
+        #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+        os_signals: os_signals.map(|os_signals| Persistent::save(ctx, os_signals)),
+        #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+        os_sysinfo: os_sysinfo.map(|os_sysinfo| Persistent::save(ctx, os_sysinfo)),
+        #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+        os_proc: os_proc.map(|os_proc| Persistent::save(ctx, os_proc)),
+        #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+        os_signal_listeners: RefCell::new(Vec::new()),
+        #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+        os_signal_next_id: std::sync::atomic::AtomicU64::new(1),
         #[cfg(feature = "vael-path")]
         path: path.map(|path| Persistent::save(ctx, path)),
         #[cfg(feature = "vael-resilience")]
@@ -1457,6 +1515,27 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
         };
         return Ok(os_user.clone().restore(&ctx)?.into_value());
     }
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    if name == super::os::SIGNALS_SPECIFIER {
+        let Some(os_signals) = state.os_signals.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(os_signals.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    if name == super::os::SYSINFO_SPECIFIER {
+        let Some(os_sysinfo) = state.os_sysinfo.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(os_sysinfo.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    if name == super::os::PROC_SPECIFIER {
+        let Some(os_proc) = state.os_proc.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(os_proc.clone().restore(&ctx)?.into_value());
+    }
     #[cfg(feature = "vael-path")]
     if name == vaeljs_builtins::path::SPECIFIER {
         let Some(path) = state.path.as_ref() else {
@@ -1629,7 +1708,10 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
         specs.push(super::os::DIRS_SPECIFIER);
         #[cfg(not(target_arch = "wasm32"))]
         if !in_virtual_fs {
+            specs.push(super::os::PROC_SPECIFIER);
             specs.push(super::os::RELEASE_SPECIFIER);
+            specs.push(super::os::SIGNALS_SPECIFIER);
+            specs.push(super::os::SYSINFO_SPECIFIER);
             specs.push(super::os::USER_SPECIFIER);
         }
     }

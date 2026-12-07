@@ -10,7 +10,17 @@
 //! or registered on `wasm32` or in `virtual-fs` mode.
 
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
+use std::rc::Rc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
+use rquickjs::Persistent;
 use rquickjs::{
     Array, Ctx, Exception, Function, Object, Result, String as JsString, Value, function::Rest,
     module::ModuleDef, object::Property,
@@ -18,6 +28,8 @@ use rquickjs::{
 use vaeljs_builtins::os as logic;
 use vaeljs_std::os as os_core;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::native::{catch_to_rejected_promise, make_coded_error, parse_options};
 use crate::native::{freeze_native, set_null_proto};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -67,6 +79,48 @@ pub(super) const USER_SPECIFIER: &str = "vael:os/user";
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) const USER_EXPORTS: &[&str] =
     &["current", "lookup", "lookupGroup", "groups", "isElevated"];
+
+/// Canonical module specifier for `vael:os/signals`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const SIGNALS_SPECIFIER: &str = "vael:os/signals";
+
+/// Exact named exports of `vael:os/signals`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const SIGNALS_EXPORTS: &[&str] = &["SIGNALS", "off", "on", "once", "send", "waitFor"];
+
+/// Canonical module specifier for `vael:os/sysinfo`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const SYSINFO_SPECIFIER: &str = "vael:os/sysinfo";
+
+/// Exact named exports of `vael:os/sysinfo`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const SYSINFO_EXPORTS: &[&str] = &[
+    "cpus",
+    "diskUsage",
+    "hostname",
+    "loadavg",
+    "memory",
+    "networkInterfaces",
+    "uptime",
+];
+
+/// Canonical module specifier for `vael:os/proc`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const PROC_SPECIFIER: &str = "vael:os/proc";
+
+/// Exact named exports of `vael:os/proc`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const PROC_EXPORTS: &[&str] = &["current", "findByName", "get", "isRunning", "list"];
+
+/// Per-context tracked signal subscription for `off()` and `Runtime::drop`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct SignalListenerEntry {
+    pub(super) id: u64,
+    pub(super) op_id: crate::reactor::OpId,
+    pub(super) signal: os_core::Signal,
+    pub(super) handler: Persistent<Function<'static>>,
+    pub(super) disposed: Arc<AtomicBool>,
+}
 
 fn define_prop<'js>(
     object: &Object<'js>,
@@ -449,6 +503,826 @@ fn user_is_elevated_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<boo
     os_core::is_elevated().map_err(|err| Exception::throw_message(&ctx, &err.to_string()))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn read_strict_pid<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<u32> {
+    if !value.is_number() {
+        return Err(Exception::throw_type(ctx, "pid must be a number"));
+    }
+    let num = value
+        .as_number()
+        .ok_or_else(|| Exception::throw_type(ctx, "pid must be a number"))?;
+    if !num.is_finite() || num.fract() != 0.0 || num < 1.0 || num > 9_007_199_254_740_991.0 {
+        return Err(Exception::throw_range(
+            ctx,
+            "pid must be a positive safe integer",
+        ));
+    }
+    let max_pid = if cfg!(windows) {
+        f64::from(u32::MAX)
+    } else {
+        f64::from(i32::MAX)
+    };
+    if num > max_pid {
+        return Err(Exception::throw_range(ctx, "pid exceeds platform range"));
+    }
+    Ok(num as u32)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_catchable_signal<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<os_core::Signal> {
+    let text = read_strict_string(ctx, value, "signal must be a string", 64)?;
+    let Some(sig) = os_core::Signal::from_name(&text) else {
+        return Err(Exception::throw_type(
+            ctx,
+            &format!("unsupported signal: {text}"),
+        ));
+    };
+    if sig.number().is_none() {
+        return Err(Exception::throw_type(
+            ctx,
+            &format!("unsupported signal: {text}"),
+        ));
+    }
+    if !sig.is_catchable() {
+        return Err(Exception::throw_range(
+            ctx,
+            &format!("signal {} cannot be caught", sig.as_str()),
+        ));
+    }
+    Ok(sig)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_wait_options<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Option<Duration>> {
+    let mut timeout: Option<Duration> = None;
+    parse_options(
+        ctx,
+        Some(value),
+        "options must be an object",
+        |ctx, key, val| {
+            if key == "timeout" && !val.is_undefined() {
+                let num = val.as_number().ok_or_else(|| {
+                    Exception::throw_type(ctx, "options.timeout must be a number")
+                })?;
+                if !num.is_finite()
+                    || num.fract() != 0.0
+                    || num < 1.0
+                    || num > (os_core::MAX_WAIT_TIMEOUT_MS as f64)
+                {
+                    return Err(Exception::throw_range(
+                        ctx,
+                        "options.timeout must be a safe integer between 1 and 86400000",
+                    ));
+                }
+                timeout = Some(Duration::from_millis(num as u64));
+            }
+            Ok(())
+        },
+    )?;
+    Ok(timeout)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn throw_signal_error(ctx: &Ctx<'_>, err: &os_core::SignalError) -> rquickjs::Error {
+    match err {
+        os_core::SignalError::InvalidInput(msg) => Exception::throw_type(ctx, msg),
+        os_core::SignalError::OutOfRange(msg) => Exception::throw_range(ctx, msg),
+        os_core::SignalError::UnsupportedSignal(_) => Exception::throw_type(ctx, &err.to_string()),
+        os_core::SignalError::UncatchableSignal(_) => Exception::throw_range(ctx, &err.to_string()),
+        os_core::SignalError::Timeout(_) => {
+            match make_coded_error(ctx, None, "VAEL_OS_SIGNAL_TIMEOUT", &err.to_string()) {
+                Ok(val) => ctx.throw(val),
+                Err(e) => e,
+            }
+        }
+        os_core::SignalError::System(_) | os_core::SignalError::Unsupported => {
+            Exception::throw_message(ctx, &err.to_string())
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn symbol_dispose<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
+    let symbol_obj: Object<'js> = ctx.globals().get("Symbol")?;
+    let dispose: Value<'js> = symbol_obj.get("dispose")?;
+    if dispose.is_symbol() {
+        return Ok(dispose);
+    }
+    let for_fn: Function<'js> = symbol_obj.get("for")?;
+    for_fn.call(("Symbol.dispose",))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+unsafe extern "C" fn rethrow_signal_exc_job(
+    ctx: *mut rquickjs::qjs::JSContext,
+    argc: std::ffi::c_int,
+    argv: *mut rquickjs::qjs::JSValue,
+) -> rquickjs::qjs::JSValue {
+    if argc >= 1 && !argv.is_null() {
+        // SAFETY: `JS_EnqueueJob` retains a live reference in `argv[0]`;
+        // `JS_Throw` consumes one reference so duplicate before throwing.
+        unsafe {
+            let dup = rquickjs::qjs::JS_DupValue(ctx, *argv);
+            rquickjs::qjs::JS_Throw(ctx, dup)
+        }
+    } else {
+        rquickjs::qjs::JS_UNDEFINED
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn register_signal_listener<'js>(
+    ctx: Ctx<'js>,
+    args: Rest<Value<'js>>,
+    is_once: bool,
+) -> Result<Object<'js>> {
+    if is_virtual_fs(&ctx) {
+        return Err(Exception::throw_message(
+            &ctx,
+            "vael:os/signals is unavailable in virtual-fs mode",
+        ));
+    }
+    let fn_name = if is_once { "once" } else { "on" };
+    if args.0.len() != 2 {
+        return Err(Exception::throw_type(
+            &ctx,
+            &format!("{fn_name} takes exactly two arguments"),
+        ));
+    }
+    let sig = read_catchable_signal(&ctx, &args.0[0])?;
+    let Some(handler) = args.0[1].clone().into_function() else {
+        return Err(Exception::throw_type(
+            &ctx,
+            "signal handler must be a function",
+        ));
+    };
+
+    let (reactor, listener_id) = {
+        let state = ctx
+            .userdata::<super::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let id = state.os_signal_next_id.fetch_add(1, Ordering::Relaxed);
+        (Rc::clone(&state.reactor), id)
+    };
+
+    let disposed = Arc::new(AtomicBool::new(false));
+    let op_id = reactor
+        .borrow_mut()
+        .create_stream_op(&ctx, false, None, handler.clone())?;
+    let completions = reactor.borrow().completions_handle();
+    let disposed_cb = Arc::clone(&disposed);
+    let subscription = match os_core::subscribe_signal(
+        sig,
+        Arc::new(move |delivered_sig| {
+            if disposed_cb.load(Ordering::Acquire) {
+                return;
+            }
+            let disposed_stream = Arc::clone(&disposed_cb);
+            let sig_name = delivered_sig.as_str();
+            let _ = completions.push_stream(
+                op_id,
+                Box::new(move |ctx, cb| {
+                    if disposed_stream.load(Ordering::Acquire) {
+                        return Ok(false);
+                    }
+                    if is_once {
+                        disposed_stream.store(true, Ordering::Release);
+                        if let Some(state) = ctx.userdata::<super::vael::VaelState>() {
+                            state
+                                .os_signal_listeners
+                                .borrow_mut()
+                                .retain(|entry| entry.id != listener_id);
+                        }
+                    }
+                    if let Err(err) = cb.call::<_, Value<'_>>((sig_name,)) {
+                        if matches!(err, rquickjs::Error::Exception) && ctx.has_exception() {
+                            let exc = ctx.catch();
+                            // SAFETY: `ctx` is active and `JS_EnqueueJob` duplicates `exc`.
+                            let rc = unsafe {
+                                rquickjs::qjs::JS_EnqueueJob(
+                                    ctx.as_raw().as_ptr(),
+                                    Some(rethrow_signal_exc_job),
+                                    1,
+                                    &mut exc.as_raw(),
+                                )
+                            };
+                            if rc < 0 {
+                                return Err(if ctx.has_exception() {
+                                    rquickjs::Error::Exception
+                                } else {
+                                    rquickjs::Error::Unknown
+                                });
+                            }
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                    Ok(!is_once)
+                }),
+            );
+        }),
+    ) {
+        Ok(sub) => sub,
+        Err(err) => {
+            let _ = reactor.borrow_mut().cancel_op(op_id);
+            return Err(throw_signal_error(&ctx, &err));
+        }
+    };
+
+    let sub_slot = std::sync::Mutex::new(Some(subscription));
+    let disposed_cancel = Arc::clone(&disposed);
+    reactor.borrow_mut().attach_cancel(
+        op_id,
+        crate::reactor::CancelHandle::Custom(Box::new(move || {
+            disposed_cancel.store(true, Ordering::Release);
+            if let Ok(mut guard) = sub_slot.lock()
+                && let Some(mut sub) = guard.take()
+            {
+                sub.dispose();
+            }
+        })),
+    );
+
+    if let Some(state) = ctx.userdata::<super::vael::VaelState>() {
+        state
+            .os_signal_listeners
+            .borrow_mut()
+            .push(SignalListenerEntry {
+                id: listener_id,
+                op_id,
+                signal: sig,
+                handler: Persistent::save(&ctx, handler),
+                disposed: Arc::clone(&disposed),
+            });
+    }
+
+    let dispose_flag = Arc::clone(&disposed);
+    let dispose_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<()> {
+        if dispose_flag.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        if let Some(state) = ctx.userdata::<super::vael::VaelState>() {
+            state
+                .os_signal_listeners
+                .borrow_mut()
+                .retain(|entry| entry.id != listener_id);
+            let _ = state.reactor.borrow_mut().cancel_op(op_id);
+        }
+        Ok(())
+    })?
+    .with_length(0)?;
+
+    let sub_obj = Object::new(ctx.clone())?;
+    set_null_proto(&ctx, &sub_obj)?;
+    define_prop(&sub_obj, "signal", sig.as_str())?;
+    define_prop(&sub_obj, "dispose", dispose_fn.clone())?;
+    let dispose_sym = symbol_dispose(&ctx)?;
+    let atom = rquickjs::Atom::from_value(ctx.clone(), &dispose_sym)?;
+    sub_obj.prop(atom, Property::from(dispose_fn))?;
+    freeze_native(&ctx, &sub_obj)?;
+    Ok(sub_obj)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn signals_on_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    register_signal_listener(ctx, args, false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn signals_once_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    register_signal_listener(ctx, args, true)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn signals_off_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<bool> {
+    if is_virtual_fs(&ctx) {
+        return Err(Exception::throw_message(
+            &ctx,
+            "vael:os/signals is unavailable in virtual-fs mode",
+        ));
+    }
+    if args.0.len() != 2 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "off takes exactly two arguments",
+        ));
+    }
+    let sig_name = read_strict_string(&ctx, &args.0[0], "signal must be a string", 64)?;
+    let Some(sig) = os_core::Signal::from_name(&sig_name) else {
+        return Err(Exception::throw_type(
+            &ctx,
+            &format!("unsupported signal: {sig_name}"),
+        ));
+    };
+    if sig.number().is_none() {
+        return Err(Exception::throw_type(
+            &ctx,
+            &format!("unsupported signal: {sig_name}"),
+        ));
+    }
+    let Some(handler) = args.0[1].clone().into_function() else {
+        return Err(Exception::throw_type(
+            &ctx,
+            "signal handler must be a function",
+        ));
+    };
+
+    let state = ctx
+        .userdata::<super::vael::VaelState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let target_raw = handler.as_value().clone();
+    let mut matched_op: Option<crate::reactor::OpId> = None;
+    {
+        let mut listeners = state.os_signal_listeners.borrow_mut();
+        let mut match_idx: Option<usize> = None;
+        for (idx, entry) in listeners.iter().enumerate() {
+            if entry.signal == sig && !entry.disposed.load(Ordering::Acquire) {
+                let stored = entry.handler.clone().restore(&ctx)?;
+                if stored.as_value() == &target_raw {
+                    match_idx = Some(idx);
+                    break;
+                }
+            }
+        }
+        if let Some(idx) = match_idx {
+            let entry = listeners.remove(idx);
+            entry.disposed.store(true, Ordering::Release);
+            matched_op = Some(entry.op_id);
+        }
+    }
+    if let Some(op_id) = matched_op {
+        let _ = state.reactor.borrow_mut().cancel_op(op_id);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn signals_wait_for_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        if is_virtual_fs(ctx) {
+            return Err(Exception::throw_message(
+                ctx,
+                "vael:os/signals is unavailable in virtual-fs mode",
+            ));
+        }
+        if args.0.is_empty() || args.0.len() > 2 {
+            return Err(Exception::throw_type(ctx, "waitFor takes 1 or 2 arguments"));
+        }
+        let sig = read_catchable_signal(ctx, &args.0[0])?;
+        let timeout = match args.0.get(1) {
+            Some(v) => read_wait_options(ctx, v)?,
+            None => None,
+        };
+        let state = ctx
+            .userdata::<super::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let reactor = Rc::clone(&state.reactor);
+        let (op_id, promise) = reactor.borrow_mut().create_promise(ctx, false, None)?;
+        let completions = reactor.borrow().completions_handle();
+        let wait_handle = match os_core::wait_for_signal(
+            sig,
+            timeout,
+            Box::new(move |res| {
+                completions.push_resolve(
+                    op_id,
+                    Box::new(move |ctx| match res {
+                        Ok(delivered) => Ok(crate::reactor::JsOutcome::Resolve(
+                            JsString::from_str(ctx.clone(), delivered.as_str())?.into_value(),
+                        )),
+                        Err(os_core::SignalError::Timeout(sig_name)) => {
+                            let err = make_coded_error(
+                                ctx,
+                                None,
+                                "VAEL_OS_SIGNAL_TIMEOUT",
+                                &format!("timed out waiting for signal {sig_name}"),
+                            )?;
+                            Ok(crate::reactor::JsOutcome::Reject(err))
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            let raw = unsafe { rquickjs::qjs::JS_NewError(ctx.as_raw().as_ptr()) };
+                            let err_val = unsafe { Value::from_raw(ctx.clone(), raw) };
+                            if let Some(obj) = err_val.as_object() {
+                                let _ = obj.prop(
+                                    "message",
+                                    Property::from(msg.as_str()).writable().configurable(),
+                                );
+                            }
+                            Ok(crate::reactor::JsOutcome::Reject(err_val))
+                        }
+                    }),
+                );
+            }),
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                let _ = reactor.borrow_mut().cancel_op(op_id);
+                return Err(throw_signal_error(ctx, &err));
+            }
+        };
+        let handle_slot = std::sync::Mutex::new(Some(wait_handle));
+        reactor.borrow_mut().attach_cancel(
+            op_id,
+            crate::reactor::CancelHandle::Custom(Box::new(move || {
+                if let Ok(mut guard) = handle_slot.lock()
+                    && let Some(mut handle) = guard.take()
+                {
+                    handle.cancel();
+                }
+            })),
+        );
+        Ok(promise.into_value())
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn signals_send_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<()> {
+    if is_virtual_fs(&ctx) {
+        return Err(Exception::throw_message(
+            &ctx,
+            "vael:os/signals is unavailable in virtual-fs mode",
+        ));
+    }
+    if args.0.is_empty() || args.0.len() > 2 {
+        return Err(Exception::throw_type(&ctx, "send takes 1 or 2 arguments"));
+    }
+    let pid = read_strict_pid(&ctx, &args.0[0])?;
+    let target = match args.0.get(1) {
+        None => os_core::SignalSendTarget::Signal(os_core::Signal::SigTerm),
+        Some(v) if v.is_undefined() => os_core::SignalSendTarget::Signal(os_core::Signal::SigTerm),
+        Some(v) if v.is_string() => {
+            let text = read_strict_string(&ctx, v, "signal must be a string or number", 64)?;
+            let Some(sig) = os_core::Signal::from_name(&text) else {
+                return Err(Exception::throw_type(
+                    &ctx,
+                    &format!("unsupported signal: {text}"),
+                ));
+            };
+            os_core::SignalSendTarget::Signal(sig)
+        }
+        Some(v) if v.is_number() => {
+            let num = v
+                .as_number()
+                .ok_or_else(|| Exception::throw_type(&ctx, "signal must be a string or number"))?;
+            if !num.is_finite() || num.fract() != 0.0 || !(0.0..=64.0).contains(&num) {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    "signal number must be an integer in 0..=64",
+                ));
+            }
+            os_core::SignalSendTarget::Number(num as i32)
+        }
+        Some(_) => {
+            return Err(Exception::throw_type(
+                &ctx,
+                "signal must be a string or number",
+            ));
+        }
+    };
+    os_core::send_signal(pid, target).map_err(|err| throw_signal_error(&ctx, &err))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sysinfo_hostname_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<String> {
+    if is_virtual_fs(&ctx) {
+        return Err(Exception::throw_message(
+            &ctx,
+            "vael:os/sysinfo is unavailable in virtual-fs mode",
+        ));
+    }
+    if !args.0.is_empty() {
+        return Err(Exception::throw_type(&ctx, "hostname takes no arguments"));
+    }
+    os_core::hostname().map_err(|err| Exception::throw_message(&ctx, &err.to_string()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sysinfo_uptime_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<f64> {
+    if is_virtual_fs(&ctx) {
+        return Err(Exception::throw_message(
+            &ctx,
+            "vael:os/sysinfo is unavailable in virtual-fs mode",
+        ));
+    }
+    if !args.0.is_empty() {
+        return Err(Exception::throw_type(&ctx, "uptime takes no arguments"));
+    }
+    os_core::uptime().map_err(|err| Exception::throw_message(&ctx, &err.to_string()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sysinfo_cpus_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Array<'js>> {
+    if is_virtual_fs(&ctx) {
+        return Err(Exception::throw_message(
+            &ctx,
+            "vael:os/sysinfo is unavailable in virtual-fs mode",
+        ));
+    }
+    if !args.0.is_empty() {
+        return Err(Exception::throw_type(&ctx, "cpus takes no arguments"));
+    }
+    let list = os_core::cpus().map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
+    let array = Array::new(ctx.clone())?;
+    for (idx, cpu) in list.iter().enumerate() {
+        let obj = Object::new(ctx.clone())?;
+        set_null_proto(&ctx, &obj)?;
+        define_prop(&obj, "model", cpu.model.as_str())?;
+        define_prop(&obj, "speedMHz", cpu.speed_mhz)?;
+        define_prop(&obj, "logicalIndex", f64::from(cpu.logical_index))?;
+        freeze_native(&ctx, &obj)?;
+        array.as_object().prop(
+            idx as u32,
+            Property::from(obj).writable().enumerable().configurable(),
+        )?;
+    }
+    freeze_native(&ctx, array.as_object())?;
+    Ok(array)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sysinfo_memory_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    if is_virtual_fs(&ctx) {
+        return Err(Exception::throw_message(
+            &ctx,
+            "vael:os/sysinfo is unavailable in virtual-fs mode",
+        ));
+    }
+    if !args.0.is_empty() {
+        return Err(Exception::throw_type(&ctx, "memory takes no arguments"));
+    }
+    let mem = os_core::memory().map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
+    let obj = Object::new(ctx.clone())?;
+    set_null_proto(&ctx, &obj)?;
+    define_prop(&obj, "totalBytes", mem.total_bytes as f64)?;
+    define_prop(&obj, "freeBytes", mem.free_bytes as f64)?;
+    define_prop(&obj, "availableBytes", mem.available_bytes as f64)?;
+    define_prop(&obj, "usedBytes", mem.used_bytes as f64)?;
+    define_prop(&obj, "swapTotalBytes", mem.swap_total_bytes as f64)?;
+    define_prop(&obj, "swapFreeBytes", mem.swap_free_bytes as f64)?;
+    freeze_native(&ctx, &obj)?;
+    Ok(obj)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sysinfo_disk_usage_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    if is_virtual_fs(&ctx) {
+        return Err(Exception::throw_message(
+            &ctx,
+            "vael:os/sysinfo is unavailable in virtual-fs mode",
+        ));
+    }
+    if args.0.len() != 1 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "diskUsage takes exactly one argument",
+        ));
+    }
+    let path = read_strict_string(&ctx, &args.0[0], "path must be a string", 16_384)?;
+    let usage = match os_core::disk_usage(&path) {
+        Ok(u) => u,
+        Err(os_core::SysInfoError::InvalidInput(msg)) => {
+            return Err(Exception::throw_type(&ctx, msg));
+        }
+        Err(err) => return Err(Exception::throw_message(&ctx, &err.to_string())),
+    };
+    let obj = Object::new(ctx.clone())?;
+    set_null_proto(&ctx, &obj)?;
+    define_prop(&obj, "path", usage.path.as_str())?;
+    define_prop(&obj, "totalBytes", usage.total_bytes as f64)?;
+    define_prop(&obj, "freeBytes", usage.free_bytes as f64)?;
+    define_prop(&obj, "availableBytes", usage.available_bytes as f64)?;
+    define_prop(&obj, "usedBytes", usage.used_bytes as f64)?;
+    freeze_native(&ctx, &obj)?;
+    Ok(obj)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sysinfo_loadavg_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Array<'js>> {
+    if is_virtual_fs(&ctx) {
+        return Err(Exception::throw_message(
+            &ctx,
+            "vael:os/sysinfo is unavailable in virtual-fs mode",
+        ));
+    }
+    if !args.0.is_empty() {
+        return Err(Exception::throw_type(&ctx, "loadavg takes no arguments"));
+    }
+    let loads =
+        os_core::loadavg().map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
+    let array = Array::new(ctx.clone())?;
+    for (idx, val) in loads.into_iter().enumerate() {
+        array.as_object().prop(
+            idx as u32,
+            Property::from(val).writable().enumerable().configurable(),
+        )?;
+    }
+    freeze_native(&ctx, array.as_object())?;
+    Ok(array)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sysinfo_network_interfaces_fn<'js>(
+    ctx: Ctx<'js>,
+    args: Rest<Value<'js>>,
+) -> Result<Object<'js>> {
+    if is_virtual_fs(&ctx) {
+        return Err(Exception::throw_message(
+            &ctx,
+            "vael:os/sysinfo is unavailable in virtual-fs mode",
+        ));
+    }
+    if !args.0.is_empty() {
+        return Err(Exception::throw_type(
+            &ctx,
+            "networkInterfaces takes no arguments",
+        ));
+    }
+    let map = os_core::network_interfaces()
+        .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
+    let root = Object::new(ctx.clone())?;
+    set_null_proto(&ctx, &root)?;
+    for (iface_name, entries) in &map {
+        let array = Array::new(ctx.clone())?;
+        for (idx, info) in entries.iter().enumerate() {
+            let obj = Object::new(ctx.clone())?;
+            set_null_proto(&ctx, &obj)?;
+            define_prop(&obj, "address", info.address.as_str())?;
+            define_prop(&obj, "netmask", info.netmask.as_str())?;
+            define_prop(&obj, "family", info.family.as_str())?;
+            define_prop(&obj, "mac", info.mac.as_str())?;
+            define_prop(&obj, "internal", info.internal)?;
+            define_prop(&obj, "cidr", opt_str_to_js(&ctx, info.cidr.as_deref())?)?;
+            if let Some(scope_id) = info.scope_id {
+                define_prop(&obj, "scopeId", f64::from(scope_id))?;
+            }
+            freeze_native(&ctx, &obj)?;
+            array.as_object().prop(
+                idx as u32,
+                Property::from(obj).writable().enumerable().configurable(),
+            )?;
+        }
+        freeze_native(&ctx, array.as_object())?;
+        define_prop(&root, iface_name, array)?;
+    }
+    freeze_native(&ctx, &root)?;
+    Ok(root)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn process_info_to_js<'js>(ctx: &Ctx<'js>, info: &os_core::ProcessInfo) -> Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    set_null_proto(ctx, &obj)?;
+    define_prop(&obj, "pid", f64::from(info.pid))?;
+    define_prop(&obj, "ppid", opt_u32_to_js(ctx, info.ppid))?;
+    define_prop(&obj, "name", info.name.as_str())?;
+    define_prop(&obj, "exe", opt_str_to_js(ctx, info.exe.as_deref())?)?;
+    define_prop(
+        &obj,
+        "cmdline",
+        strings_to_frozen_array(ctx, &info.cmdline)?,
+    )?;
+    define_prop(&obj, "uid", opt_u32_to_js(ctx, info.uid))?;
+    freeze_native(ctx, &obj)?;
+    Ok(obj)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn throw_proc_error(ctx: &Ctx<'_>, err: &os_core::ProcError) -> rquickjs::Error {
+    match err {
+        os_core::ProcError::InvalidInput(msg) => Exception::throw_type(ctx, msg),
+        os_core::ProcError::OutOfRange(msg) => Exception::throw_range(ctx, msg),
+        os_core::ProcError::System(_) | os_core::ProcError::Unsupported => {
+            Exception::throw_message(ctx, &err.to_string())
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn proc_current_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
+    if is_virtual_fs(&ctx) {
+        return Err(Exception::throw_message(
+            &ctx,
+            "vael:os/proc is unavailable in virtual-fs mode",
+        ));
+    }
+    if !args.0.is_empty() {
+        return Err(Exception::throw_type(&ctx, "current takes no arguments"));
+    }
+    match os_core::current_process() {
+        Ok(info) => process_info_to_js(&ctx, &info),
+        Err(err) => Err(throw_proc_error(&ctx, &err)),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn proc_list_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Array<'js>> {
+    if is_virtual_fs(&ctx) {
+        return Err(Exception::throw_message(
+            &ctx,
+            "vael:os/proc is unavailable in virtual-fs mode",
+        ));
+    }
+    if !args.0.is_empty() {
+        return Err(Exception::throw_type(&ctx, "list takes no arguments"));
+    }
+    let list = os_core::list_processes().map_err(|err| throw_proc_error(&ctx, &err))?;
+    let array = Array::new(ctx.clone())?;
+    for (idx, info) in list.iter().enumerate() {
+        let obj = process_info_to_js(&ctx, info)?;
+        array.as_object().prop(
+            idx as u32,
+            Property::from(obj).writable().enumerable().configurable(),
+        )?;
+    }
+    freeze_native(&ctx, array.as_object())?;
+    Ok(array)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn proc_get_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    if is_virtual_fs(&ctx) {
+        return Err(Exception::throw_message(
+            &ctx,
+            "vael:os/proc is unavailable in virtual-fs mode",
+        ));
+    }
+    if args.0.len() != 1 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "get takes exactly one argument",
+        ));
+    }
+    let pid = read_strict_pid(&ctx, &args.0[0])?;
+    match os_core::get_process(pid) {
+        Ok(Some(info)) => Ok(process_info_to_js(&ctx, &info)?.into_value()),
+        Ok(None) => Ok(Value::new_null(ctx)),
+        Err(err) => Err(throw_proc_error(&ctx, &err)),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn proc_find_by_name_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Array<'js>> {
+    if is_virtual_fs(&ctx) {
+        return Err(Exception::throw_message(
+            &ctx,
+            "vael:os/proc is unavailable in virtual-fs mode",
+        ));
+    }
+    if args.0.is_empty() || args.0.len() > 2 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "findByName takes 1 or 2 arguments",
+        ));
+    }
+    let name = read_strict_string(&ctx, &args.0[0], "name must be a string", 4096)?;
+    let default_cs = !cfg!(target_os = "windows");
+    let mut case_sensitive = default_cs;
+    parse_options(
+        &ctx,
+        args.0.get(1),
+        "options must be an object",
+        |ctx, key, cs_val| {
+            if key == "caseSensitive" && !cs_val.is_undefined() {
+                case_sensitive = cs_val.as_bool().ok_or_else(|| {
+                    Exception::throw_type(ctx, "options.caseSensitive must be a boolean")
+                })?;
+            }
+            Ok(())
+        },
+    )?;
+    let list = os_core::find_processes_by_name(&name, case_sensitive)
+        .map_err(|err| throw_proc_error(&ctx, &err))?;
+    let array = Array::new(ctx.clone())?;
+    for (idx, info) in list.iter().enumerate() {
+        let obj = process_info_to_js(&ctx, info)?;
+        array.as_object().prop(
+            idx as u32,
+            Property::from(obj).writable().enumerable().configurable(),
+        )?;
+    }
+    freeze_native(&ctx, array.as_object())?;
+    Ok(array)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn proc_is_running_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<bool> {
+    if is_virtual_fs(&ctx) {
+        return Err(Exception::throw_message(
+            &ctx,
+            "vael:os/proc is unavailable in virtual-fs mode",
+        ));
+    }
+    if args.0.len() != 1 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "isRunning takes exactly one argument",
+        ));
+    }
+    let pid = read_strict_pid(&ctx, &args.0[0])?;
+    os_core::is_process_running(pid).map_err(|err| throw_proc_error(&ctx, &err))
+}
+
 fn zero_arg_opt_dir<'js>(
     ctx: Ctx<'js>,
     args: Rest<Value<'js>>,
@@ -668,6 +1542,129 @@ pub(super) fn user_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     Ok(object)
 }
 
+/// Creates the frozen public module object for `vael:os/signals`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn signals_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    let object = Object::new(ctx.clone())?;
+    let signals_map = Object::new(ctx.clone())?;
+    set_null_proto(ctx, &signals_map)?;
+    for (name, num) in os_core::supported_signals() {
+        define_prop(&signals_map, name, num)?;
+    }
+    freeze_native(ctx, &signals_map)?;
+    define_prop(&object, "SIGNALS", signals_map)?;
+    define_method(&object, "on", Function::new(ctx.clone(), signals_on_fn)?, 2)?;
+    define_method(
+        &object,
+        "once",
+        Function::new(ctx.clone(), signals_once_fn)?,
+        2,
+    )?;
+    define_method(
+        &object,
+        "off",
+        Function::new(ctx.clone(), signals_off_fn)?,
+        2,
+    )?;
+    define_method(
+        &object,
+        "waitFor",
+        Function::new(ctx.clone(), signals_wait_for_fn)?,
+        1,
+    )?;
+    define_method(
+        &object,
+        "send",
+        Function::new(ctx.clone(), signals_send_fn)?,
+        1,
+    )?;
+    freeze_native(ctx, &object)?;
+    Ok(object)
+}
+
+/// Creates the frozen public module object for `vael:os/sysinfo`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn sysinfo_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    let object = Object::new(ctx.clone())?;
+    define_method(
+        &object,
+        "hostname",
+        Function::new(ctx.clone(), sysinfo_hostname_fn)?,
+        0,
+    )?;
+    define_method(
+        &object,
+        "uptime",
+        Function::new(ctx.clone(), sysinfo_uptime_fn)?,
+        0,
+    )?;
+    define_method(
+        &object,
+        "cpus",
+        Function::new(ctx.clone(), sysinfo_cpus_fn)?,
+        0,
+    )?;
+    define_method(
+        &object,
+        "memory",
+        Function::new(ctx.clone(), sysinfo_memory_fn)?,
+        0,
+    )?;
+    define_method(
+        &object,
+        "diskUsage",
+        Function::new(ctx.clone(), sysinfo_disk_usage_fn)?,
+        1,
+    )?;
+    define_method(
+        &object,
+        "loadavg",
+        Function::new(ctx.clone(), sysinfo_loadavg_fn)?,
+        0,
+    )?;
+    define_method(
+        &object,
+        "networkInterfaces",
+        Function::new(ctx.clone(), sysinfo_network_interfaces_fn)?,
+        0,
+    )?;
+    freeze_native(ctx, &object)?;
+    Ok(object)
+}
+
+/// Creates the frozen public module object for `vael:os/proc`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn proc_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    let object = Object::new(ctx.clone())?;
+    define_method(
+        &object,
+        "current",
+        Function::new(ctx.clone(), proc_current_fn)?,
+        0,
+    )?;
+    define_method(
+        &object,
+        "list",
+        Function::new(ctx.clone(), proc_list_fn)?,
+        0,
+    )?;
+    define_method(&object, "get", Function::new(ctx.clone(), proc_get_fn)?, 1)?;
+    define_method(
+        &object,
+        "findByName",
+        Function::new(ctx.clone(), proc_find_by_name_fn)?,
+        1,
+    )?;
+    define_method(
+        &object,
+        "isRunning",
+        Function::new(ctx.clone(), proc_is_running_fn)?,
+        1,
+    )?;
+    freeze_native(ctx, &object)?;
+    Ok(object)
+}
+
 /// The native QuickJS module served for `vael:os`.
 pub(super) struct OsModule;
 
@@ -773,6 +1770,93 @@ impl ModuleDef for OsUserModule {
         };
         let object = os_user.clone().restore(ctx)?;
         for name in USER_EXPORTS {
+            let value: Value<'js> = object.get(*name)?;
+            exports.export(*name, value)?;
+        }
+        Ok(())
+    }
+}
+
+/// The native QuickJS module served for `vael:os/signals`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct OsSignalsModule;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ModuleDef for OsSignalsModule {
+    fn declare(declarations: &rquickjs::module::Declarations<'_>) -> Result<()> {
+        for name in SIGNALS_EXPORTS {
+            declarations.declare(*name)?;
+        }
+        Ok(())
+    }
+
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
+        let state = ctx
+            .userdata::<super::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let Some(os_signals) = state.os_signals.as_ref() else {
+            return Err(rquickjs::Error::Unknown);
+        };
+        let object = os_signals.clone().restore(ctx)?;
+        for name in SIGNALS_EXPORTS {
+            let value: Value<'js> = object.get(*name)?;
+            exports.export(*name, value)?;
+        }
+        Ok(())
+    }
+}
+
+/// The native QuickJS module served for `vael:os/sysinfo`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct OsSysinfoModule;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ModuleDef for OsSysinfoModule {
+    fn declare(declarations: &rquickjs::module::Declarations<'_>) -> Result<()> {
+        for name in SYSINFO_EXPORTS {
+            declarations.declare(*name)?;
+        }
+        Ok(())
+    }
+
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
+        let state = ctx
+            .userdata::<super::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let Some(os_sysinfo) = state.os_sysinfo.as_ref() else {
+            return Err(rquickjs::Error::Unknown);
+        };
+        let object = os_sysinfo.clone().restore(ctx)?;
+        for name in SYSINFO_EXPORTS {
+            let value: Value<'js> = object.get(*name)?;
+            exports.export(*name, value)?;
+        }
+        Ok(())
+    }
+}
+
+/// The native QuickJS module served for `vael:os/proc`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct OsProcModule;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ModuleDef for OsProcModule {
+    fn declare(declarations: &rquickjs::module::Declarations<'_>) -> Result<()> {
+        for name in PROC_EXPORTS {
+            declarations.declare(*name)?;
+        }
+        Ok(())
+    }
+
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
+        let state = ctx
+            .userdata::<super::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let Some(os_proc) = state.os_proc.as_ref() else {
+            return Err(rquickjs::Error::Unknown);
+        };
+        let object = os_proc.clone().restore(ctx)?;
+        for name in PROC_EXPORTS {
             let value: Value<'js> = object.get(*name)?;
             exports.export(*name, value)?;
         }

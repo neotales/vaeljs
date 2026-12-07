@@ -3041,6 +3041,10 @@ impl Drop for Runtime {
 
         if let Some(ctx) = &self.context {
             ctx.with(|ctx| {
+                #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+                if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
+                    state.os_signal_listeners.borrow_mut().clear();
+                }
                 #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
                 if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
                     state.db_state.borrow_mut().clear();
@@ -3617,6 +3621,19 @@ fn step_drive_promise<'js>(
                                                 )
                                             })?;
                                         let _ = reject.call::<_, Value<'js>>((exc,));
+                                    } else if !exit_state.borrow().exited {
+                                        let message = rejection_message(
+                                            ctx,
+                                            &exc,
+                                            #[cfg(feature = "remote")]
+                                            redactions,
+                                        );
+                                        return Err(Error::Module {
+                                            module: module.to_owned(),
+                                            message: format!(
+                                                "uncaught exception in stream callback: {message}"
+                                            ),
+                                        });
                                     }
                                 }
                                 Err(error) => {

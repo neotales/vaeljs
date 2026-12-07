@@ -294,14 +294,26 @@ assert(path.resolve(".") === "/");
 assert(typeof os.platform === "string" && typeof os.arch === "string");
 assert(typeof os.WINDOWS === "boolean" && typeof os.EOL === "string");
 assert(!("release" in os));
+assert(!Vael.getBuiltInModulesList().includes("vael:os/proc"));
 assert(!Vael.getBuiltInModulesList().includes("vael:os/release"));
+assert(!Vael.getBuiltInModulesList().includes("vael:os/signals"));
+assert(!Vael.getBuiltInModulesList().includes("vael:os/sysinfo"));
 assert(!Vael.getBuiltInModulesList().includes("vael:os/user"));
+assert(Vael.getBuiltInModule("vael:os/proc") === undefined);
 assert(Vael.getBuiltInModule("vael:os/release") === undefined);
+assert(Vael.getBuiltInModule("vael:os/signals") === undefined);
+assert(Vael.getBuiltInModule("vael:os/sysinfo") === undefined);
 assert(Vael.getBuiltInModule("vael:os/user") === undefined);
 
 for (const blocked of [
+    "vael:os/proc",
+    "VAEL:os/proc",
     "vael:os/release",
     "VAEL:os/release",
+    "vael:os/signals",
+    "VAEL:os/signals",
+    "vael:os/sysinfo",
+    "VAEL:os/sysinfo",
     "vael:os/user",
     "VAEL:os/user",
 ]) {
@@ -418,7 +430,10 @@ for (const forbidden of [
     "vael:exec",
     "vael:fetch",
     "vael:fs/acl",
+    "vael:os/proc",
     "vael:os/release",
+    "vael:os/signals",
+    "vael:os/sysinfo",
     "vael:os/user",
     "vael:ssh",
 ]) {
@@ -443,8 +458,14 @@ for (const spec of [
     "vael:exec",
     "vael:fetch",
     "vael:fs/acl",
+    "vael:os/proc",
+    "VAEL:os/proc",
     "vael:os/release",
     "VAEL:os/release",
+    "vael:os/signals",
+    "VAEL:os/signals",
+    "vael:os/sysinfo",
+    "VAEL:os/sysinfo",
     "vael:os/user",
     "VAEL:os/user",
     "vael:ssh",

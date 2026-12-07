@@ -71,7 +71,10 @@ fn expected_list() -> String {
         entries.push(r#""vael:os/dirs""#);
         #[cfg(not(target_arch = "wasm32"))]
         {
+            entries.push(r#""vael:os/proc""#);
             entries.push(r#""vael:os/release""#);
+            entries.push(r#""vael:os/signals""#);
+            entries.push(r#""vael:os/sysinfo""#);
             entries.push(r#""vael:os/user""#);
         }
     }
@@ -339,12 +342,12 @@ if (imported) throw new Error("vael:test was importable while disabled");
 fn os_is_present_when_its_feature_is_enabled() {
     run(r#"
 const list = Vael.getBuiltInModulesList();
-for (const spec of ["vael:os", "vael:os/dirs", "vael:os/release", "vael:os/user"]) {
+for (const spec of ["vael:os", "vael:os/dirs", "vael:os/proc", "vael:os/release", "vael:os/signals", "vael:os/sysinfo", "vael:os/user"]) {
     if (!list.includes(spec)) {
         throw new Error(`${spec} is missing from the list: ${JSON.stringify(list)}`);
     }
 }
-for (const bare of ["os", "os/dirs", "os/release", "os/user"]) {
+for (const bare of ["os", "os/dirs", "os/proc", "os/release", "os/signals", "os/sysinfo", "os/user"]) {
     if (list.includes(bare) || Vael.getBuiltInModule(bare) !== undefined) {
         throw new Error(`bare ${bare} leaked into list/registry`);
     }
@@ -456,7 +459,7 @@ for (const name of expectedDirs) {
 fn os_is_absent_when_its_feature_is_disabled() {
     run(r#"
 const list = Vael.getBuiltInModulesList();
-for (const spec of ["vael:os", "vael:os/dirs", "vael:os/release", "vael:os/user", "os", "os/dirs", "os/release", "os/user"]) {
+for (const spec of ["vael:os", "vael:os/dirs", "vael:os/proc", "vael:os/release", "vael:os/signals", "vael:os/sysinfo", "vael:os/user", "os", "os/dirs", "os/proc", "os/release", "os/signals", "os/sysinfo", "os/user"]) {
     if (list.includes(spec)) {
         throw new Error(`${spec} is still listed: ${JSON.stringify(list)}`);
     }
@@ -464,7 +467,7 @@ for (const spec of ["vael:os", "vael:os/dirs", "vael:os/release", "vael:os/user"
         throw new Error(`${spec} registry object is still present`);
     }
 }
-for (const spec of ["vael:os", "vael:os/dirs", "vael:os/release", "vael:os/user"]) {
+for (const spec of ["vael:os", "vael:os/dirs", "vael:os/proc", "vael:os/release", "vael:os/signals", "vael:os/sysinfo", "vael:os/user"]) {
     let imported = false;
     try {
         await import(spec);

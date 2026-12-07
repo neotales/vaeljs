@@ -69,7 +69,10 @@ console.log(typeof Vael.getBuiltInModule("vael:fs"));
 console.log(typeof Vael.getBuiltInModule("vael:fs/acl"));
 console.log(typeof Vael.getBuiltInModule("vael:os"));
 console.log(typeof Vael.getBuiltInModule("vael:os/dirs"));
+console.log(typeof Vael.getBuiltInModule("vael:os/proc"));
 console.log(typeof Vael.getBuiltInModule("vael:os/release"));
+console.log(typeof Vael.getBuiltInModule("vael:os/signals"));
+console.log(typeof Vael.getBuiltInModule("vael:os/sysinfo"));
 console.log(typeof Vael.getBuiltInModule("vael:os/user"));
 console.log(typeof Vael.getBuiltInModule("vael:path"));
 console.log(typeof Vael.getBuiltInModule("vael:slices"));
@@ -83,7 +86,7 @@ console.log(typeof Vael.getBuiltInModule("vael:uuid"));
 
     let output = run(&[file.as_os_str()]);
     assert!(output.status.success(), "{}", stderr(&output));
-    let expected_count = 23
+    let expected_count = 26
         + usize::from(cfg!(feature = "vael-ansi"))
         + usize::from(cfg!(feature = "vael-archive"))
         + usize::from(cfg!(feature = "vael-dotenv"))
@@ -133,7 +136,7 @@ console.log(typeof Vael.getBuiltInModule("vael:uuid"));
         "undefined"
     };
     let expected = format!(
-        "vael-lite\n{expected_count}\ntrue\nundefined\nundefined\n{expected_ansi}\n{expected_archive}\nobject\nobject\nobject\n{expected_dotenv}\n{expected_env}\n{expected_exec}\n{expected_fetch}\n{expected_fmt}\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\n{expected_template}\nobject\n"
+        "vael-lite\n{expected_count}\ntrue\nundefined\nundefined\n{expected_ansi}\n{expected_archive}\nobject\nobject\nobject\n{expected_dotenv}\n{expected_env}\n{expected_exec}\n{expected_fetch}\n{expected_fmt}\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\n{expected_template}\nobject\n"
     );
     assert_eq!(stdout(&output), expected);
     assert_eq!(stderr(&output), "");

@@ -1294,7 +1294,10 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
     expected_specifiers.extend([
         "vael:os",
         "vael:os/dirs",
+        "vael:os/proc",
         "vael:os/release",
+        "vael:os/signals",
+        "vael:os/sysinfo",
         "vael:os/user",
         "vael:path",
     ]);

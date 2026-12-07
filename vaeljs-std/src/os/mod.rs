@@ -1,6 +1,7 @@
-//! Engine-neutral OS release metadata, user/group introspection, and standard
-//! directory resolution for `vael:os/release`, `vael:os/user`, and
-//! `vael:os/dirs`.
+//! Engine-neutral OS release metadata, user/group introspection, standard
+//! directory resolution, signal handling, system information, and process
+//! inspection for `vael:os/release`, `vael:os/user`, `vael:os/dirs`,
+//! `vael:os/signals`, `vael:os/sysinfo`, and `vael:os/proc`.
 //!
 //! This crate is shared by both the V8 runtime (`vaeljs-core`) and the `QuickJS`
 //! runtime (`vaeljs-lite-core`). It carries zero JavaScript engine
@@ -16,9 +17,18 @@
 //! * [`dirs`] provides XDG Base Directory Specification resolution, standard
 //!   platform directory helpers, and `.NET SpecialFolder` mapping backed by a
 //!   pure [`DirEnv`] abstraction alongside real-host entrypoints.
+//! * [`signals`] provides async-signal-safe Unix self-pipe and Windows console
+//!   control signal subscriptions, async waiting, and process signaling.
+//! * [`sysinfo`] provides hostname, uptime, CPU, memory, disk usage, load
+//!   average, and network interface queries.
+//! * [`proc`] provides read-only process inspection across Linux, macOS,
+//!   FreeBSD, and Windows.
 
 pub mod dirs;
+pub mod proc;
 pub mod release;
+pub mod signals;
+pub mod sysinfo;
 pub mod user;
 
 pub use dirs::{
@@ -29,10 +39,26 @@ pub use dirs::{
     special_folder, special_folder_with, state_dir, state_dir_with, temp_dir, temp_dir_with,
     xdg_dirs, xdg_dirs_with,
 };
+pub use proc::{
+    MAX_PROCESS_COUNT, ProcError, ProcessInfo, current as current_process,
+    find_by_name as find_processes_by_name, get as get_process, is_running as is_process_running,
+    list as list_processes, parse_macos_procargs2, parse_proc_cmdline, parse_proc_stat,
+    parse_proc_status_uid,
+};
 pub use release::{
     OsRelease, OsVariant, WindowsRegistryRelease, classify_windows_release, merge_windows_release,
     normalize_architecture, parse_freebsd_version, parse_linux_os_release,
     parse_macos_system_version_plist, parse_macos_system_version_plist_bytes, release,
+};
+pub use signals::{
+    MAX_WAIT_TIMEOUT_MS, Signal, SignalCallback, SignalError, SignalSendTarget, Subscription,
+    WaitCallback, WaitHandle, send as send_signal, subscribe as subscribe_signal,
+    supported_signals, wait_for as wait_for_signal,
+};
+pub use sysinfo::{
+    CpuInfo, DiskUsage, IpFamily, MemoryInfo, NetworkInterfaceInfo, SysInfoError, cpus, disk_usage,
+    hostname, loadavg, memory, network_interfaces, parse_proc_cpuinfo, parse_proc_meminfo,
+    parse_proc_uptime, uptime,
 };
 pub use user::{
     LookupKey, OsGroup, OsUser, UserError, current as current_user, groups as user_groups,

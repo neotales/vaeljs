@@ -223,6 +223,8 @@ pub(crate) struct PendingPromise {
 #[cfg(not(target_arch = "wasm32"))]
 struct StreamEntry {
     callback: Persistent<Function<'static>>,
+    has_pending_promise: bool,
+    unref: bool,
 }
 
 /// Error returned when submitting work to the bounded [`WorkerPool`].
@@ -474,7 +476,7 @@ impl HostReactor {
     #[cfg(not(target_arch = "wasm32"))]
     #[allow(dead_code)]
     pub(crate) fn attach_cancel(&mut self, op_id: OpId, cancel: CancelHandle) {
-        if self.pending_promises.contains_key(&op_id) {
+        if self.pending_promises.contains_key(&op_id) || self.streams.contains_key(&op_id) {
             self.in_flight_cancels.insert(op_id, cancel);
         }
     }
@@ -545,8 +547,48 @@ impl HostReactor {
             op_id,
             StreamEntry {
                 callback: Persistent::save(ctx, callback),
+                has_pending_promise: true,
+                unref: false,
             },
         );
+    }
+
+    /// Allocates a stream-only [`OpId`] without creating an unused JS Promise.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(dead_code)]
+    pub(crate) fn create_stream_op<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        unref: bool,
+        cancel: Option<CancelHandle>,
+        callback: Function<'js>,
+    ) -> Result<OpId> {
+        if self.pending_promises.len() + self.streams.len() >= MAX_IN_FLIGHT_OPS {
+            return Err(Exception::throw_range(
+                ctx,
+                "too many in-flight asynchronous operations (limit 4096)",
+            ));
+        }
+        if self.next_op_id > MAX_OP_ID {
+            return Err(Exception::throw_range(ctx, "operation ID space exhausted"));
+        }
+        let op_id = self.next_op_id;
+        self.next_op_id += 1;
+        self.streams.insert(
+            op_id,
+            StreamEntry {
+                callback: Persistent::save(ctx, callback),
+                has_pending_promise: false,
+                unref,
+            },
+        );
+        if !unref {
+            self.in_flight_refed_count += 1;
+        }
+        if let Some(handle) = cancel {
+            self.in_flight_cancels.insert(op_id, handle);
+        }
+        Ok(op_id)
     }
 
     /// Submits a blocking job onto the lazily-initialized [`WorkerPool`].
@@ -578,7 +620,12 @@ impl HostReactor {
         if let Some(handle) = self.in_flight_cancels.remove(&op_id) {
             handle.trigger();
         }
-        self.streams.remove(&op_id);
+        if let Some(stream) = self.streams.remove(&op_id)
+            && !stream.has_pending_promise
+            && !stream.unref
+        {
+            self.in_flight_refed_count = self.in_flight_refed_count.saturating_sub(1);
+        }
         self.remove_pending_promise(op_id)
     }
 
@@ -660,7 +707,10 @@ impl HostReactor {
     #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::needless_bool)]
     pub(crate) fn has_active_work(&self) -> bool {
-        if !self.pending_promises.is_empty() || !self.completions.is_empty() {
+        if !self.pending_promises.is_empty()
+            || !self.streams.is_empty()
+            || !self.completions.is_empty()
+        {
             return true;
         }
         #[cfg(feature = "timers")]
@@ -679,7 +729,7 @@ impl HostReactor {
         let wait_dur = match self.timers.next_deadline() {
             Some(deadline) => {
                 let rem = deadline.saturating_duration_since(Instant::now());
-                if !self.pending_promises.is_empty() {
+                if !self.pending_promises.is_empty() || !self.streams.is_empty() {
                     rem.min(max_slice)
                 } else {
                     rem

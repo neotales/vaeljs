@@ -195,6 +195,72 @@ if (typeof userMod.isElevated() !== "boolean") {
 }
 
 #[test]
+fn os_signals_sysinfo_and_proc_work_end_to_end() {
+    run_js(
+        r#"
+import { UNIX } from "vael:os";
+import * as sigMod from "vael:os/signals";
+import * as sysMod from "vael:os/sysinfo";
+import * as procMod from "vael:os/proc";
+
+if (sigMod !== (await import("VAEL:os/signals"))) throw new Error("os/signals alias mismatch");
+if (sysMod !== (await import("VAEL:os/sysinfo"))) throw new Error("os/sysinfo alias mismatch");
+if (procMod !== (await import("VAEL:os/proc"))) throw new Error("os/proc alias mismatch");
+
+const me = procMod.current();
+if (!Object.isFrozen(me) || Object.getPrototypeOf(me) !== null || me.pid < 1) {
+    throw new Error("proc.current() invalid");
+}
+if (!procMod.isRunning(me.pid)) {
+    throw new Error("proc.isRunning(me.pid) must be true");
+}
+if (procMod.get(me.pid)?.pid !== me.pid) {
+    throw new Error("proc.get(me.pid) mismatch");
+}
+if (!procMod.list().some((p) => p.pid === me.pid)) {
+    throw new Error("proc.list() missing current process");
+}
+
+if (sysMod.hostname().trim().length === 0) throw new Error("empty hostname");
+if (sysMod.uptime() < 0) throw new Error("negative uptime");
+if (sysMod.cpus().length === 0) throw new Error("empty cpus");
+const mem = sysMod.memory();
+if (mem.totalBytes <= 0 || mem.usedBytes !== mem.totalBytes - mem.availableBytes) {
+    throw new Error("invalid memory()");
+}
+if (sysMod.diskUsage(".").totalBytes <= 0) throw new Error("invalid diskUsage()");
+if (sysMod.loadavg().length !== 3) throw new Error("invalid loadavg()");
+if (Object.keys(sysMod.networkInterfaces()).length === 0) {
+    throw new Error("empty networkInterfaces()");
+}
+
+let timeoutCode = "";
+try {
+    await sigMod.waitFor(UNIX ? "SIGALRM" : "SIGINT", { timeout: 20 });
+} catch (err) {
+    timeoutCode = err.code;
+}
+if (timeoutCode !== "VAEL_OS_SIGNAL_TIMEOUT") {
+    throw new Error(`unexpected waitFor timeout code: ${timeoutCode}`);
+}
+
+if (UNIX) {
+    const received = [];
+    const sub = sigMod.on("SIGUSR1", (s) => received.push(s));
+    const waiter = sigMod.waitFor("SIGUSR1", { timeout: 2000 });
+    sigMod.send(me.pid, "SIGUSR1");
+    if ((await waiter) !== "SIGUSR1") throw new Error("waitFor SIGUSR1 mismatch");
+    for (let i = 0; i < 10 && received.length === 0; i += 1) {
+        await Promise.resolve();
+    }
+    if (received[0] !== "SIGUSR1") throw new Error("on SIGUSR1 callback missed");
+    sub.dispose();
+}
+"#,
+    );
+}
+
+#[test]
 fn frozen_values_resist_replacement() {
     run_js(
         r#"
@@ -271,4 +337,78 @@ for (const name of ["os", "__vaelOs", "__VAEL_OS_PLATFORM__", "__VAEL_OS_ARCH__"
 }
 "#,
     );
+}
+
+#[test]
+fn os_signals_resist_object_prototype_get_set_pollution() {
+    run_js(
+        r#"
+import { UNIX } from "vael:os";
+import { on, waitFor } from "vael:os/signals";
+
+Object.defineProperty(Object.prototype, "get", {
+    __proto__: null,
+    configurable: true,
+    value() {
+        throw new Error("polluted Object.prototype.get");
+    },
+});
+Object.defineProperty(Object.prototype, "set", {
+    __proto__: null,
+    configurable: true,
+    value() {
+        throw new Error("polluted Object.prototype.set");
+    },
+});
+try {
+    const sub = on(UNIX ? "SIGUSR1" : "SIGINT", () => {});
+    if (typeof sub[Symbol.dispose] !== "function") {
+        throw new Error("missing Symbol.dispose");
+    }
+    sub[Symbol.dispose]();
+
+    let timeoutErr = null;
+    try {
+        await waitFor(UNIX ? "SIGALRM" : "SIGINT", { timeout: 15 });
+    } catch (err) {
+        timeoutErr = err;
+    }
+    if (!timeoutErr || timeoutErr.code !== "VAEL_OS_SIGNAL_TIMEOUT") {
+        throw new Error("unexpected timeout error");
+    }
+    if (!Object.prototype.propertyIsEnumerable.call(timeoutErr, "code")) {
+        throw new Error("timeoutErr.code must be enumerable");
+    }
+} finally {
+    delete Object.prototype.get;
+    delete Object.prototype.set;
+}
+"#,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn os_signals_on_listener_exception_surfaces_as_uncaught_not_unhandled_rejection() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("main.js");
+    fs::write(
+        &file,
+        r#"
+import { on, send } from "vael:os/signals";
+import { current } from "vael:os/proc";
+
+on("SIGUSR1", () => {
+    throw new Error("listener boom");
+});
+send(current().pid, "SIGUSR1");
+"#,
+    )
+    .expect("write source");
+    let mut runtime = Runtime::new().expect("runtime");
+    let err = runtime
+        .run_file(&file)
+        .expect_err("throwing listener must fail");
+    let msg = format!("{err:?}");
+    assert!(msg.contains("listener boom"), "{msg}");
 }
