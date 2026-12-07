@@ -69,6 +69,11 @@ fn expected_list() -> String {
     if cfg!(feature = "vael-os") {
         entries.push(r#""vael:os""#);
         entries.push(r#""vael:os/dirs""#);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            entries.push(r#""vael:os/release""#);
+            entries.push(r#""vael:os/user""#);
+        }
     }
     if cfg!(feature = "vael-path") {
         entries.push(r#""vael:path""#);
@@ -334,12 +339,12 @@ if (imported) throw new Error("vael:test was importable while disabled");
 fn os_is_present_when_its_feature_is_enabled() {
     run(r#"
 const list = Vael.getBuiltInModulesList();
-for (const spec of ["vael:os", "vael:os/dirs"]) {
+for (const spec of ["vael:os", "vael:os/dirs", "vael:os/release", "vael:os/user"]) {
     if (!list.includes(spec)) {
         throw new Error(`${spec} is missing from the list: ${JSON.stringify(list)}`);
     }
 }
-for (const bare of ["os", "os/dirs"]) {
+for (const bare of ["os", "os/dirs", "os/release", "os/user"]) {
     if (list.includes(bare) || Vael.getBuiltInModule(bare) !== undefined) {
         throw new Error(`bare ${bare} leaked into list/registry`);
     }
@@ -355,23 +360,56 @@ if (namespace === registry) {
 if ("default" in namespace) {
     throw new Error("vael:os must not have a default export");
 }
-const expectedOs = ["arch", "platform", "release"];
+const expectedOs = [
+    "DARWIN",
+    "DEV_NULL",
+    "DIR_SEP",
+    "EOL",
+    "EXE_EXT",
+    "FREEBSD",
+    "LINUX",
+    "PATH_SEP",
+    "UNIX",
+    "WINDOWS",
+    "arch",
+    "platform",
+];
 if (JSON.stringify(Object.keys(namespace).sort()) !== JSON.stringify(expectedOs)) {
     throw new Error(`unexpected vael:os keys: ${JSON.stringify(Object.keys(namespace).sort())}`);
 }
 if (JSON.stringify(Object.keys(registry).sort()) !== JSON.stringify(expectedOs)) {
     throw new Error(`unexpected vael:os registry keys: ${JSON.stringify(Object.keys(registry).sort())}`);
 }
-if (
-    namespace.platform !== registry.platform ||
-    namespace.arch !== registry.arch ||
-    namespace.release !== registry.release
-) {
-    throw new Error("the namespace exports do not match the registry");
+for (const name of expectedOs) {
+    if (namespace[name] !== registry[name]) {
+        throw new Error(`vael:os.${name} namespace/registry mismatch`);
+    }
 }
-const rel = namespace.release();
-if (!Object.isFrozen(rel) || typeof rel.id !== "string" || typeof rel.variant !== "string") {
-    throw new Error("vael:os.release() returned unexpected object");
+
+const relReg = Vael.getBuiltInModule("vael:os/release");
+if (relReg === undefined || typeof relReg !== "object" || !Object.isFrozen(relReg)) {
+    throw new Error("the os/release registry object is missing or unfrozen");
+}
+const relNs = await import("vael:os/release");
+if (relNs === relReg || "default" in relNs) {
+    throw new Error("vael:os/release namespace contract mismatch");
+}
+const rel = relNs.release();
+if (!Object.isFrozen(rel) || typeof rel.id !== "string" || typeof rel.variant !== "string" || !Array.isArray(rel.idLike)) {
+    throw new Error("vael:os/release.release() returned unexpected object");
+}
+
+const userReg = Vael.getBuiltInModule("vael:os/user");
+if (userReg === undefined || typeof userReg !== "object" || !Object.isFrozen(userReg)) {
+    throw new Error("the os/user registry object is missing or unfrozen");
+}
+const userNs = await import("vael:os/user");
+if (userNs === userReg || "default" in userNs) {
+    throw new Error("vael:os/user namespace contract mismatch");
+}
+const curUser = userNs.current();
+if (!Object.isFrozen(curUser) || typeof curUser.username !== "string" || curUser.username.length === 0) {
+    throw new Error("vael:os/user.current() returned unexpected object");
 }
 
 const dirsReg = Vael.getBuiltInModule("vael:os/dirs");
@@ -418,7 +456,7 @@ for (const name of expectedDirs) {
 fn os_is_absent_when_its_feature_is_disabled() {
     run(r#"
 const list = Vael.getBuiltInModulesList();
-for (const spec of ["vael:os", "vael:os/dirs", "os", "os/dirs"]) {
+for (const spec of ["vael:os", "vael:os/dirs", "vael:os/release", "vael:os/user", "os", "os/dirs", "os/release", "os/user"]) {
     if (list.includes(spec)) {
         throw new Error(`${spec} is still listed: ${JSON.stringify(list)}`);
     }
@@ -426,7 +464,7 @@ for (const spec of ["vael:os", "vael:os/dirs", "os", "os/dirs"]) {
         throw new Error(`${spec} registry object is still present`);
     }
 }
-for (const spec of ["vael:os", "vael:os/dirs"]) {
+for (const spec of ["vael:os", "vael:os/dirs", "vael:os/release", "vael:os/user"]) {
     let imported = false;
     try {
         await import(spec);

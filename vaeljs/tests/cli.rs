@@ -1291,7 +1291,13 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
     if cfg!(feature = "vael-http") {
         expected_specifiers.push("vael:http");
     }
-    expected_specifiers.extend(["vael:os", "vael:os/dirs", "vael:path"]);
+    expected_specifiers.extend([
+        "vael:os",
+        "vael:os/dirs",
+        "vael:os/release",
+        "vael:os/user",
+        "vael:path",
+    ]);
     if cfg!(feature = "vael-resilience") {
         expected_specifiers.extend(["vael:resilience", "vael:resilience/http"]);
     }

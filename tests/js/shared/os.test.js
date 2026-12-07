@@ -1,7 +1,20 @@
 import test from "vael:test";
 import assert from "vael:assert";
 import * as os from "vael:os";
-import { arch, platform, release } from "vael:os";
+import {
+    arch,
+    DARWIN,
+    DEV_NULL,
+    DIR_SEP,
+    EOL,
+    EXE_EXT,
+    FREEBSD,
+    LINUX,
+    PATH_SEP,
+    platform,
+    UNIX,
+    WINDOWS,
+} from "vael:os";
 
 // Documented Deno.build.os and normalized OCI/Go-style target arch vocabulary.
 const DENO_OS_VOCABULARY = new Set([
@@ -28,12 +41,20 @@ const NORMALIZED_ARCH_VOCABULARY = new Set([
     "loong64",
 ]);
 
-const OS_VARIANT_VOCABULARY = new Set([
-    "desktop",
-    "server",
-    "domain-controller",
-    "unknown",
-]);
+const EXPECTED_OS_EXPORTS = [
+    "DARWIN",
+    "DEV_NULL",
+    "DIR_SEP",
+    "EOL",
+    "EXE_EXT",
+    "FREEBSD",
+    "LINUX",
+    "PATH_SEP",
+    "UNIX",
+    "WINDOWS",
+    "arch",
+    "platform",
+];
 
 test("vael:os registry, list, and module namespace share frozen identity", async () => {
     const list = Vael.getBuiltInModulesList();
@@ -52,31 +73,38 @@ test("vael:os registry, list, and module namespace share frozen identity", async
     assert.strictEquals(dynamic, again);
     assert.strictEquals(dynamic, os);
     assert.ok(!("default" in os), "vael:os must not have a default export");
+    assert.ok(!("release" in os), "release() must not be on vael:os");
+    assert.ok(!("release" in registry), "release() must not be on vael:os registry");
 
     const exported = Object.keys(os).sort();
     const registered = Object.keys(registry).sort();
-    assert.equals(exported, ["arch", "platform", "release"]);
-    assert.equals(registered, ["arch", "platform", "release"]);
+    assert.equals(exported, EXPECTED_OS_EXPORTS);
+    assert.equals(registered, EXPECTED_OS_EXPORTS);
 
     assert.strictEquals(platform, os.platform);
     assert.strictEquals(arch, os.arch);
-    assert.strictEquals(release, os.release);
-    assert.strictEquals(typeof release, "function");
-    assert.strictEquals(os.platform, registry.platform);
-    assert.strictEquals(os.arch, registry.arch);
-    assert.strictEquals(os.release, registry.release);
+    assert.strictEquals(WINDOWS, os.WINDOWS);
+    assert.strictEquals(LINUX, os.LINUX);
+    assert.strictEquals(DARWIN, os.DARWIN);
+    assert.strictEquals(FREEBSD, os.FREEBSD);
+    assert.strictEquals(UNIX, os.UNIX);
+    assert.strictEquals(EOL, os.EOL);
+    assert.strictEquals(PATH_SEP, os.PATH_SEP);
+    assert.strictEquals(DIR_SEP, os.DIR_SEP);
+    assert.strictEquals(DEV_NULL, os.DEV_NULL);
+    assert.strictEquals(EXE_EXT, os.EXE_EXT);
+
+    for (const key of EXPECTED_OS_EXPORTS) {
+        assert.strictEquals(os[key], registry[key], `${key} differs from registry`);
+    }
 });
 
-test("vael:os exposes non-empty strings in normalized target vocabulary", () => {
+test("vael:os exposes consistent compile-time constants", () => {
     assert.strictEquals(typeof os.platform, "string");
     assert.strictEquals(typeof os.arch, "string");
     assert.ok(os.platform.length > 0, "platform must not be empty");
     assert.ok(os.arch.length > 0, "arch must not be empty");
 
-    // `platform` uses Deno's target vocabulary (`Deno.build.os`), not Rust's
-    // `"macos"` or Node's `"win32"`. `arch` uses normalized OCI/Go-style short
-    // names (`"amd64"`, `"arm64"`, `"386"`, etc.), not Rust's
-    // `"x86_64"`/`"aarch64"` or Node's `"x64"`/`"ia32"`.
     assert.ok(!["macos", "win32"].includes(os.platform), `unexpected non-Deno OS name: ${os.platform}`);
     assert.ok(
         !["x86_64", "aarch64", "x64", "ia32"].includes(os.arch),
@@ -87,47 +115,32 @@ test("vael:os exposes non-empty strings in normalized target vocabulary", () => 
         NORMALIZED_ARCH_VOCABULARY.has(os.arch),
         `unexpected normalized ARCH constant: ${os.arch}`,
     );
-});
 
-test("vael:os.release returns frozen OsRelease metadata with valid variant", () => {
-    const info = release();
-    assert.ok(info !== null && typeof info === "object");
-    assert.strictEquals(Object.getPrototypeOf(info), null);
-    assert.strictEquals(Object.isFrozen(info), true);
-    assert.strictEquals(release.name, "release");
-
-    const expectedFields = [
-        "id",
-        "name",
-        "prettyName",
-        "version",
-        "versionId",
-        "codename",
-        "build",
-        "edition",
-        "variant",
-    ];
-    for (const field of expectedFields) {
-        assert.strictEquals(typeof info[field], "string", `${field} must be a string`);
+    assert.strictEquals(WINDOWS, platform === "windows");
+    assert.strictEquals(LINUX, platform === "linux");
+    assert.strictEquals(DARWIN, platform === "darwin");
+    assert.strictEquals(FREEBSD, platform === "freebsd");
+    assert.strictEquals(typeof UNIX, "boolean");
+    if (WINDOWS) {
+        assert.strictEquals(UNIX, false);
+        assert.strictEquals(EOL, "\r\n");
+        assert.strictEquals(PATH_SEP, ";");
+        assert.strictEquals(DIR_SEP, "\\");
+        assert.strictEquals(DEV_NULL, "\\\\.\\nul");
+        assert.strictEquals(EXE_EXT, ".exe");
+    } else {
+        assert.strictEquals(EOL, "\n");
+        assert.strictEquals(PATH_SEP, ":");
+        assert.strictEquals(DIR_SEP, "/");
+        assert.strictEquals(DEV_NULL, "/dev/null");
+        assert.strictEquals(EXE_EXT, "");
     }
-
-    assert.ok(info.id.length > 0, "release().id must not be empty");
-    assert.ok(info.name.length > 0, "release().name must not be empty");
-    assert.ok(info.prettyName.length > 0, "release().prettyName must not be empty");
-    assert.ok(
-        OS_VARIANT_VOCABULARY.has(info.variant),
-        `unexpected release().variant: ${info.variant}`,
-    );
-
-    assert.throws(() => {
-        info.id = "mutated";
-    }, TypeError);
 });
 
 test("vael:os resists mutation and rejects bare specifiers", async () => {
     const registry = Vael.getBuiltInModule("vael:os");
 
-    for (const name of ["platform", "arch", "release"]) {
+    for (const name of EXPECTED_OS_EXPORTS) {
         assert.throws(() => {
             os[name] = "replaced";
         }, TypeError);

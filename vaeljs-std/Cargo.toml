@@ -53,8 +53,12 @@ fetch = [
 fs = ["dep:getrandom", "dep:libc", "dep:thiserror", "dep:windows-sys"]
 # Synchronous HTTP routing, static file resolution, cookie, and policy primitives for `vael:http`.
 http = ["dep:thiserror"]
-# OS release metadata, XDG Base Directory, and .NET SpecialFolder core for `vael:os` and `vael:os/dirs`.
-os = ["dep:windows-sys"]
+# Pure-Rust bounded XML and binary `bplist00` property list parser and serializer.
+darwin-plist = []
+# Pure-Rust bounded PE `VS_VERSIONINFO` resource reader.
+win32-pe = []
+# OS release metadata, user/group identity, XDG Base Directory, and .NET SpecialFolder core.
+os = ["dep:libc", "dep:thiserror", "dep:windows-sys", "win32-pe", "darwin-plist"]
 # Synchronous SSH command execution and SFTP core for `vael:ssh`.
 ssh = ["dep:neotales-ssh", "dep:thiserror", "dep:zeroize"]
 # Go `text/template` and deterministic Sprig core for `vael:template`.
@@ -101,8 +105,11 @@ windows-sys = { version = "0.61.2", optional = true, features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
+    "Win32_System_Threading",
     "Win32_UI_Shell",
 ] }
 
@@ -165,6 +172,10 @@ required-features = ["os"]
 
 [[test]]
 name = "os_release"
+required-features = ["os"]
+
+[[test]]
+name = "os_user"
 required-features = ["os"]
 
 [[test]]

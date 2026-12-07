@@ -117,30 +117,43 @@ test("get, set, has, remove, toObject, merge, union, and proxy work", () => {
 });
 
 test("convenience getters read host/store variables", () => {
-    const origHome = get("HOME");
-    const origUser = get("USER");
-    const origShell = get("SHELL");
-    const origHostname = get("HOSTNAME");
-    const origOs = get("OS");
+    const keys = [
+        "USERPROFILE",
+        "HOME",
+        "USERNAME",
+        "USER",
+        "COMPUTERNAME",
+        "HOSTNAME",
+        "COMSPEC",
+        "SHELL",
+        "OS",
+    ] as const;
+    const saved = new Map<string, string | undefined>(keys.map((k) => [k, get(k)]));
+
+    const homeKey = IS_WINDOWS ? "USERPROFILE" : "HOME";
+    const userKey = IS_WINDOWS ? "USERNAME" : "USER";
+    const hostKey = IS_WINDOWS ? "COMPUTERNAME" : "HOSTNAME";
+    const shellKey = IS_WINDOWS ? "COMSPEC" : "SHELL";
+
+    const homeVal = IS_WINDOWS ? "C:\\Users\\vaeluser" : "/tmp/vael-home";
+    const shellVal = IS_WINDOWS ? "C:\\Windows\\System32\\cmd.exe" : "/bin/sh";
 
     try {
-        set("HOME", "/tmp/vael-home");
-        set("USER", "vaeluser");
-        set("SHELL", "/bin/sh");
-        set("HOSTNAME", "vaelhost");
+        set(homeKey, homeVal);
+        set(userKey, "vaeluser");
+        set(shellKey, shellVal);
+        set(hostKey, "vaelhost");
         set("OS", "VaelOS");
 
-        assert.strictEquals(home(), "/tmp/vael-home");
+        assert.strictEquals(home(), homeVal);
         assert.strictEquals(user(), "vaeluser");
-        assert.strictEquals(shell(), "/bin/sh");
+        assert.strictEquals(shell(), shellVal);
         assert.strictEquals(hostname(), "vaelhost");
         assert.strictEquals(os(), "VaelOS");
     } finally {
-        origHome === undefined ? remove("HOME") : set("HOME", origHome);
-        origUser === undefined ? remove("USER") : set("USER", origUser);
-        origShell === undefined ? remove("SHELL") : set("SHELL", origShell);
-        origHostname === undefined ? remove("HOSTNAME") : set("HOSTNAME", origHostname);
-        origOs === undefined ? remove("OS") : set("OS", origOs);
+        for (const [k, orig] of saved) {
+            orig === undefined ? remove(k) : set(k, orig);
+        }
     }
 });
 

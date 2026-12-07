@@ -1125,6 +1125,8 @@ fn vael_modules_help() -> String {
         "vael:fs/acl",
         "vael:os",
         "vael:os/dirs",
+        "vael:os/release",
+        "vael:os/user",
         "vael:path",
         "vael:resilience",
         "vael:resilience/http",

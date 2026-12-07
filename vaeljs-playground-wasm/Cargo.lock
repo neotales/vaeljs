@@ -2033,6 +2033,7 @@ dependencies = [
  "getrandom",
  "hmac",
  "indexmap",
+ "libc",
  "neotales-dotenv",
  "neotales-env",
  "neotales-gotmpl",

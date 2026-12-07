@@ -5,8 +5,10 @@
 //! [`vael_shim`], which defines the `Vael` object, its cached built-in modules,
 //! and the introspection surface `Vael.engine` and
 //! `Vael.getBuiltInModulesList`. `console`, `os`, `slices`, and `test` are plain
-//! ECMAScript (the `os` module contains two build-target constants substituted
-//! by [`vael_shim`]); `chars` and `strings` are native Rust bindings installed
+//! ECMAScript (the `os` module contains twelve build-target constants substituted
+//! by [`vael_shim`], and `os/dirs`, `os/release`, and `os/user` call host ops
+//! registered by [`crate::os`]); `chars` and `strings` are native Rust bindings
+//! installed
 //! before the shim runs; `assert` calls one private host op registered
 //! by [`crate::assert`] to observe a genuine native Promise. `cron` calls six
 //! private host ops registered by [`crate::cron`]: it parses a UTC five-field
@@ -117,7 +119,10 @@
 //! values when the module is evaluated. `crypto`, `path`, `ssh`, and `stdio` are
 //! frozen module objects whose named exports are their synchronous classes,
 //! functions, constants, and shared stream objects; `os` is a frozen module
-//! object whose named exports are two build-target strings; `uuid` is a frozen
+//! object whose named exports are twelve build-target constants (`platform`,
+//! `arch`, `WINDOWS`, `LINUX`, `DARWIN`, `FREEBSD`, `UNIX`, `EOL`, `PATH_SEP`,
+//! `DIR_SEP`, `DEV_NULL`, `EXE_EXT`); `os/dirs`, `os/release`, and `os/user` are
+//! frozen module objects backed by [`crate::os`]; `uuid` is a frozen
 //! module object whose named exports are the two generator functions, and
 //! `uuid/v4`/`uuid/v7` are frozen module objects that expose one generator as
 //! both the named and default export. In every
@@ -147,8 +152,19 @@ const VAEL_SHIM_SOURCE: &str = include_str!("builtins/vael.js");
 /// The placeholder replaced with the build target's Deno-compatible OS name.
 const OS_PLATFORM_TOKEN: &str = "__VAEL_OS_PLATFORM__";
 
-/// The placeholder replaced with the build target's Deno-compatible arch name.
+/// The placeholder replaced with the build target's normalized arch name.
 const OS_ARCH_TOKEN: &str = "__VAEL_OS_ARCH__";
+
+const OS_WINDOWS_TOKEN: &str = "__VAEL_OS_WINDOWS__";
+const OS_LINUX_TOKEN: &str = "__VAEL_OS_LINUX__";
+const OS_DARWIN_TOKEN: &str = "__VAEL_OS_DARWIN__";
+const OS_FREEBSD_TOKEN: &str = "__VAEL_OS_FREEBSD__";
+const OS_UNIX_TOKEN: &str = "__VAEL_OS_UNIX__";
+const OS_EOL_TOKEN: &str = "__VAEL_OS_EOL__";
+const OS_PATH_SEP_TOKEN: &str = "__VAEL_OS_PATH_SEP__";
+const OS_DIR_SEP_TOKEN: &str = "__VAEL_OS_DIR_SEP__";
+const OS_DEV_NULL_TOKEN: &str = "__VAEL_OS_DEV_NULL__";
+const OS_EXE_EXT_TOKEN: &str = "__VAEL_OS_EXE_EXT__";
 
 /// The marker replaced with the native `vael:chars` registry entry.
 ///
@@ -310,11 +326,12 @@ const RESILIENCE_REGISTRY_TOKEN: &str = "// __VAEL_RESILIENCE_REGISTRY_ENTRIES__
 /// Returns the shim with the build target's `os` constants substituted and the
 /// selected built-in source and registration spliced in.
 ///
-/// [`VAEL_SHIM_SOURCE`] holds two placeholders, one per `vael:os` value. They are
-/// replaced with ECMAScript string literals for this build's
-/// `vaeljs_builtins::os::platform()` (Deno-compatible OS target) and `arch()`
-/// (normalized short architecture name), so the module reports the target the
-/// runtime was compiled for and reads no host state at runtime.
+/// [`VAEL_SHIM_SOURCE`] holds twelve placeholders, one per `vael:os` constant.
+/// They are replaced with ECMAScript literals for this build's
+/// `vaeljs_builtins::os` constants (`platform`, `arch`, `WINDOWS`, `LINUX`,
+/// `DARWIN`, `FREEBSD`, `UNIX`, `EOL`, `PATH_SEP`, `DIR_SEP`, `DEV_NULL`,
+/// `EXE_EXT`), so the module reports the target the runtime was compiled for
+/// and reads no host state at runtime.
 ///
 /// `vael-chars` spreads the native entry installed by `crate::chars::install`
 /// into the registry and the introspection list, and `vael-strings` splices the
@@ -333,6 +350,31 @@ pub(crate) fn vael_shim() -> String {
             &js_string(vaeljs_builtins::os::platform()),
         )
         .replace(OS_ARCH_TOKEN, &js_string(vaeljs_builtins::os::arch()))
+        .replace(
+            OS_WINDOWS_TOKEN,
+            if vaeljs_builtins::os::WINDOWS { "true" } else { "false" },
+        )
+        .replace(
+            OS_LINUX_TOKEN,
+            if vaeljs_builtins::os::LINUX { "true" } else { "false" },
+        )
+        .replace(
+            OS_DARWIN_TOKEN,
+            if vaeljs_builtins::os::DARWIN { "true" } else { "false" },
+        )
+        .replace(
+            OS_FREEBSD_TOKEN,
+            if vaeljs_builtins::os::FREEBSD { "true" } else { "false" },
+        )
+        .replace(
+            OS_UNIX_TOKEN,
+            if vaeljs_builtins::os::UNIX { "true" } else { "false" },
+        )
+        .replace(OS_EOL_TOKEN, &js_string(vaeljs_builtins::os::EOL))
+        .replace(OS_PATH_SEP_TOKEN, &js_string(vaeljs_builtins::os::PATH_SEP))
+        .replace(OS_DIR_SEP_TOKEN, &js_string(vaeljs_builtins::os::DIR_SEP))
+        .replace(OS_DEV_NULL_TOKEN, &js_string(vaeljs_builtins::os::DEV_NULL))
+        .replace(OS_EXE_EXT_TOKEN, &js_string(vaeljs_builtins::os::EXE_EXT))
         .replace(
             ASSERT_IMPL_TOKEN,
             &format!(
@@ -624,6 +666,18 @@ pub(crate) fn vael_shim() -> String {
         .replace(RESILIENCE_IMPL_TOKEN, "")
         .replace(RESILIENCE_REGISTRY_TOKEN, "");
 
+    debug_assert!(!shim.contains(OS_PLATFORM_TOKEN));
+    debug_assert!(!shim.contains(OS_ARCH_TOKEN));
+    debug_assert!(!shim.contains(OS_WINDOWS_TOKEN));
+    debug_assert!(!shim.contains(OS_LINUX_TOKEN));
+    debug_assert!(!shim.contains(OS_DARWIN_TOKEN));
+    debug_assert!(!shim.contains(OS_FREEBSD_TOKEN));
+    debug_assert!(!shim.contains(OS_UNIX_TOKEN));
+    debug_assert!(!shim.contains(OS_EOL_TOKEN));
+    debug_assert!(!shim.contains(OS_PATH_SEP_TOKEN));
+    debug_assert!(!shim.contains(OS_DIR_SEP_TOKEN));
+    debug_assert!(!shim.contains(OS_DEV_NULL_TOKEN));
+    debug_assert!(!shim.contains(OS_EXE_EXT_TOKEN));
     debug_assert!(!shim.contains(ASSERT_IMPL_TOKEN));
     debug_assert!(!shim.contains(ANSI_IMPL_TOKEN));
     debug_assert!(!shim.contains(ANSI_REGISTRY_TOKEN));
@@ -989,10 +1043,10 @@ pub(crate) const OS_SPECIFIER: &str = vaeljs_builtins::os::SPECIFIER;
 
 /// The ECMAScript module source served for [`OS_SPECIFIER`].
 ///
-/// Re-exports `platform`, `arch`, and `release` from the public `os` module
-/// object, so the module and `Vael.getBuiltInModule("vael:os")` share identity.
-/// `platform` and `arch` are substituted into [`vael_shim`]; `release()` is
-/// backed by [`crate::os`].
+/// Re-exports the twelve build-target constants (`platform`, `arch`,
+/// `WINDOWS`, `LINUX`, `DARWIN`, `FREEBSD`, `UNIX`, `EOL`, `PATH_SEP`,
+/// `DIR_SEP`, `DEV_NULL`, `EXE_EXT`) from the public `os` module object, so
+/// the module and `Vael.getBuiltInModule("vael:os")` share identity.
 const OS_MODULE: &str = include_str!("builtins/os.esm.js");
 
 /// The canonical module specifier for the `os/dirs` built-in.
@@ -1000,6 +1054,18 @@ pub(crate) const OS_DIRS_SPECIFIER: &str = "vael:os/dirs";
 
 /// The ECMAScript module source served for [`OS_DIRS_SPECIFIER`].
 const OS_DIRS_MODULE: &str = include_str!("builtins/os-dirs.esm.js");
+
+/// The canonical module specifier for the `os/release` built-in.
+pub(crate) const OS_RELEASE_SPECIFIER: &str = "vael:os/release";
+
+/// The ECMAScript module source served for [`OS_RELEASE_SPECIFIER`].
+const OS_RELEASE_MODULE: &str = include_str!("builtins/os-release.esm.js");
+
+/// The canonical module specifier for the `os/user` built-in.
+pub(crate) const OS_USER_SPECIFIER: &str = "vael:os/user";
+
+/// The ECMAScript module source served for [`OS_USER_SPECIFIER`].
+const OS_USER_MODULE: &str = include_str!("builtins/os-user.esm.js");
 
 /// The canonical module specifier for the `ssh` built-in.
 ///
@@ -1236,6 +1302,8 @@ const BUILTINS: &[(&str, &str)] = &[
     ("nats", NATS_SPECIFIER),
     ("os", OS_SPECIFIER),
     ("os/dirs", OS_DIRS_SPECIFIER),
+    ("os/release", OS_RELEASE_SPECIFIER),
+    ("os/user", OS_USER_SPECIFIER),
     ("path", PATH_SPECIFIER),
     #[cfg(feature = "vael-redis")]
     ("redis", REDIS_SPECIFIER),
@@ -1348,6 +1416,8 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         NATS_SPECIFIER => Some(NATS_MODULE),
         OS_SPECIFIER => Some(OS_MODULE),
         OS_DIRS_SPECIFIER => Some(OS_DIRS_MODULE),
+        OS_RELEASE_SPECIFIER => Some(OS_RELEASE_MODULE),
+        OS_USER_SPECIFIER => Some(OS_USER_MODULE),
         PATH_SPECIFIER => Some(PATH_MODULE),
         #[cfg(feature = "vael-redis")]
         REDIS_SPECIFIER => Some(REDIS_MODULE),
@@ -1394,7 +1464,17 @@ pub(crate) fn active_specifiers() -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::OS_ARCH_TOKEN;
+    use super::OS_DARWIN_TOKEN;
+    use super::OS_DEV_NULL_TOKEN;
+    use super::OS_DIR_SEP_TOKEN;
+    use super::OS_EOL_TOKEN;
+    use super::OS_EXE_EXT_TOKEN;
+    use super::OS_FREEBSD_TOKEN;
+    use super::OS_LINUX_TOKEN;
+    use super::OS_PATH_SEP_TOKEN;
     use super::OS_PLATFORM_TOKEN;
+    use super::OS_UNIX_TOKEN;
+    use super::OS_WINDOWS_TOKEN;
     use super::implemented_specifiers;
     use super::is_registry_name;
     use super::resolve;
@@ -1413,7 +1493,7 @@ mod tests {
     };
     use deno_core::url::Url;
 
-    /// The shim is not valid JavaScript until the two `os` placeholders are
+    /// The shim is not valid JavaScript until the twelve `os` placeholders are
     /// replaced, so a missing substitution must fail here rather than at the
     /// first `Runtime::new`.
     /// Only the canonical `vael:` specifier is an import specifier. A bare
@@ -1472,6 +1552,16 @@ mod tests {
         let shim = vael_shim();
         assert!(!shim.contains(OS_PLATFORM_TOKEN));
         assert!(!shim.contains(OS_ARCH_TOKEN));
+        assert!(!shim.contains(OS_WINDOWS_TOKEN));
+        assert!(!shim.contains(OS_LINUX_TOKEN));
+        assert!(!shim.contains(OS_DARWIN_TOKEN));
+        assert!(!shim.contains(OS_FREEBSD_TOKEN));
+        assert!(!shim.contains(OS_UNIX_TOKEN));
+        assert!(!shim.contains(OS_EOL_TOKEN));
+        assert!(!shim.contains(OS_PATH_SEP_TOKEN));
+        assert!(!shim.contains(OS_DIR_SEP_TOKEN));
+        assert!(!shim.contains(OS_DEV_NULL_TOKEN));
+        assert!(!shim.contains(OS_EXE_EXT_TOKEN));
         assert!(!shim.contains(ANSI_IMPL_TOKEN));
         assert!(!shim.contains(ANSI_REGISTRY_TOKEN));
         assert!(!shim.contains(ARCHIVE_IMPL_TOKEN));

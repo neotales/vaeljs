@@ -34,6 +34,10 @@ pub mod archive;
 #[forbid(unsafe_code)]
 pub mod crypto;
 
+#[cfg(feature = "darwin-plist")]
+#[forbid(unsafe_code)]
+pub mod darwin;
+
 #[cfg(feature = "dotenv")]
 #[forbid(unsafe_code)]
 pub mod dotenv;
@@ -66,6 +70,10 @@ pub mod ssh;
 #[cfg(feature = "template")]
 #[forbid(unsafe_code)]
 pub mod template;
+
+#[cfg(feature = "win32-pe")]
+#[forbid(unsafe_code)]
+pub mod win32;
 
 #[cfg(all(
     doctest,

@@ -94,7 +94,8 @@ pub(super) struct VaelState {
         feature = "vael-fs",
         feature = "vael-ssh",
         feature = "node-compat",
-        feature = "virtual-fs"
+        feature = "virtual-fs",
+        all(feature = "vael-os", not(target_arch = "wasm32"))
     ))]
     pub(super) shared_array_buffer_class_id: Option<rquickjs::qjs::JSClassID>,
     /// The frozen public `vael:exec` object, when the feature is selected.
@@ -171,7 +172,8 @@ pub(super) struct VaelState {
         feature = "vael-fs",
         feature = "vael-ssh",
         feature = "node-compat",
-        feature = "virtual-fs"
+        feature = "virtual-fs",
+        all(feature = "vael-os", not(target_arch = "wasm32"))
     ))]
     pub(super) typed_array_byte_length: Option<Persistent<Function<'static>>>,
     /// The frozen public `vael:os` object, when the feature is selected.
@@ -180,6 +182,12 @@ pub(super) struct VaelState {
     /// The frozen public `vael:os/dirs` object, when the feature is selected.
     #[cfg(feature = "vael-os")]
     pub(super) os_dirs: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:os/release` object, when native `vael-os` is active.
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    pub(super) os_release: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:os/user` object, when native `vael-os` is active.
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    pub(super) os_user: Option<Persistent<Object<'static>>>,
     /// The frozen public `vael:path` object, when the feature is selected.
     #[cfg(feature = "vael-path")]
     pub(super) path: Option<Persistent<Object<'static>>>,
@@ -368,7 +376,8 @@ pub(super) fn install<'js>(
         feature = "vael-fs",
         feature = "vael-ssh",
         feature = "node-compat",
-        feature = "virtual-fs"
+        feature = "virtual-fs",
+        all(feature = "vael-os", not(target_arch = "wasm32"))
     ))]
     let shared_array_buffer_class_id: Option<rquickjs::qjs::JSClassID> = {
         let sab_val: Value<'js> = ctx.eval(
@@ -424,7 +433,8 @@ pub(super) fn install<'js>(
         feature = "vael-fs",
         feature = "vael-ssh",
         feature = "node-compat",
-        feature = "virtual-fs"
+        feature = "virtual-fs",
+        all(feature = "vael-os", not(target_arch = "wasm32"))
     ))]
     let typed_array_byte_length: Persistent<Function<'static>> = {
         let uint8_ctor: Object<'js> = ctx.globals().get("Uint8Array")?;
@@ -437,6 +447,18 @@ pub(super) fn install<'js>(
     let os: Option<Object<'js>> = Some(super::os::object(ctx)?);
     #[cfg(feature = "vael-os")]
     let os_dirs: Option<Object<'js>> = Some(super::os::dirs_object(ctx)?);
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    let os_release: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::os::release_object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    let os_user: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::os::user_object(ctx)?)
+    } else {
+        None
+    };
     #[cfg(feature = "vael-path")]
     let path: Option<Object<'js>> = Some(build_path(ctx)?);
     #[cfg(feature = "vael-slices")]
@@ -647,6 +669,16 @@ pub(super) fn install<'js>(
         list.set(index, super::os::DIRS_SPECIFIER)?;
         index += 1;
     }
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    if os_release.is_some() {
+        list.set(index, super::os::RELEASE_SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    if os_user.is_some() {
+        list.set(index, super::os::USER_SPECIFIER)?;
+        index += 1;
+    }
     #[cfg(feature = "vael-path")]
     if path.is_some() {
         list.set(index, vaeljs_builtins::path::SPECIFIER)?;
@@ -754,7 +786,8 @@ pub(super) fn install<'js>(
             feature = "vael-fs",
             feature = "vael-ssh",
             feature = "node-compat",
-            feature = "virtual-fs"
+            feature = "virtual-fs",
+            all(feature = "vael-os", not(target_arch = "wasm32"))
         ))]
         shared_array_buffer_class_id,
         #[cfg(feature = "vael-exec")]
@@ -796,13 +829,18 @@ pub(super) fn install<'js>(
             feature = "vael-fs",
             feature = "vael-ssh",
             feature = "node-compat",
-            feature = "virtual-fs"
+            feature = "virtual-fs",
+            all(feature = "vael-os", not(target_arch = "wasm32"))
         ))]
         typed_array_byte_length: Some(typed_array_byte_length),
         #[cfg(feature = "vael-os")]
         os: os.map(|os| Persistent::save(ctx, os)),
         #[cfg(feature = "vael-os")]
         os_dirs: os_dirs.map(|os_dirs| Persistent::save(ctx, os_dirs)),
+        #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+        os_release: os_release.map(|os_release| Persistent::save(ctx, os_release)),
+        #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+        os_user: os_user.map(|os_user| Persistent::save(ctx, os_user)),
         #[cfg(feature = "vael-path")]
         path: path.map(|path| Persistent::save(ctx, path)),
         #[cfg(feature = "vael-resilience")]
@@ -1405,6 +1443,20 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
         };
         return Ok(os_dirs.clone().restore(&ctx)?.into_value());
     }
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    if name == super::os::RELEASE_SPECIFIER {
+        let Some(os_release) = state.os_release.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(os_release.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    if name == super::os::USER_SPECIFIER {
+        let Some(os_user) = state.os_user.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(os_user.clone().restore(&ctx)?.into_value());
+    }
     #[cfg(feature = "vael-path")]
     if name == vaeljs_builtins::path::SPECIFIER {
         let Some(path) = state.path.as_ref() else {
@@ -1575,6 +1627,11 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
     {
         specs.push(super::os::SPECIFIER);
         specs.push(super::os::DIRS_SPECIFIER);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !in_virtual_fs {
+            specs.push(super::os::RELEASE_SPECIFIER);
+            specs.push(super::os::USER_SPECIFIER);
+        }
     }
     #[cfg(feature = "vael-path")]
     specs.push(vaeljs_builtins::path::SPECIFIER);
@@ -1610,7 +1667,8 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
         feature = "vael-fetch",
         feature = "vael-fs",
         feature = "vael-ssh",
-        feature = "virtual-fs"
+        feature = "virtual-fs",
+        all(feature = "vael-os", not(target_arch = "wasm32"))
     )))]
     let _ = in_virtual_fs;
     specs

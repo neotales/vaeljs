@@ -24,7 +24,8 @@ use rquickjs::Array;
     feature = "vael-fs",
     feature = "vael-ssh",
     feature = "node-compat",
-    feature = "virtual-fs"
+    feature = "virtual-fs",
+    all(feature = "vael-os", not(target_arch = "wasm32"))
 ))]
 use rquickjs::Function;
 #[cfg(any(
@@ -35,7 +36,8 @@ use rquickjs::Function;
     feature = "vael-fs",
     feature = "vael-ssh",
     feature = "node-compat",
-    feature = "virtual-fs"
+    feature = "virtual-fs",
+    all(feature = "vael-os", not(target_arch = "wasm32"))
 ))]
 use rquickjs::TypedArray;
 use rquickjs::{
@@ -248,7 +250,8 @@ fn own_data_property_by_atom<'js>(
     feature = "vael-fs",
     feature = "vael-ssh",
     feature = "node-compat",
-    feature = "virtual-fs"
+    feature = "virtual-fs",
+    all(feature = "vael-os", not(target_arch = "wasm32"))
 ))]
 pub(super) fn own_getter<'js>(
     ctx: &Ctx<'js>,
@@ -358,7 +361,8 @@ pub(super) fn throw_coded_error(
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
-    feature = "virtual-fs"
+    feature = "virtual-fs",
+    all(feature = "vael-os", not(target_arch = "wasm32"))
 ))]
 pub(super) fn with_uint8_array_bytes<'js, T>(
     ctx: &Ctx<'js>,
@@ -407,7 +411,8 @@ pub(super) fn with_uint8_array_bytes_non_shared<'js, T>(
     feature = "vael-fs",
     feature = "vael-ssh",
     feature = "node-compat",
-    feature = "virtual-fs"
+    feature = "virtual-fs",
+    all(feature = "vael-os", not(target_arch = "wasm32"))
 ))]
 struct ResolvedUint8Buffer<'js> {
     _buf: Value<'js>,
@@ -426,7 +431,8 @@ struct ResolvedUint8Buffer<'js> {
     feature = "vael-fs",
     feature = "vael-ssh",
     feature = "node-compat",
-    feature = "virtual-fs"
+    feature = "virtual-fs",
+    all(feature = "vael-os", not(target_arch = "wasm32"))
 ))]
 fn resolve_uint8_array_buffer<'js>(
     ctx: &Ctx<'js>,
@@ -522,7 +528,8 @@ fn resolve_uint8_array_buffer<'js>(
     feature = "vael-fs",
     feature = "vael-ssh",
     feature = "node-compat",
-    feature = "virtual-fs"
+    feature = "virtual-fs",
+    all(feature = "vael-os", not(target_arch = "wasm32"))
 ))]
 pub(super) fn with_uint8_array_bytes_ex<'js, T>(
     ctx: &Ctx<'js>,

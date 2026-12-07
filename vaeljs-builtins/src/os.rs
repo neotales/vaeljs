@@ -1,18 +1,72 @@
 //! The engine-neutral `vael:os` implementation.
 //!
-//! Exposes the compilation-target operating system using Deno's `Deno.build.os`
-//! target vocabulary (`"darwin"`, `"linux"`, `"windows"`, etc.) and the
-//! CPU architecture using normalized OCI/Go-style short names (`"amd64"`,
-//! `"arm64"`, `"386"`, `"arm"`, `"riscv64"`, `"ppc64le"`, `"ppc64"`,
-//! `"s390x"`, `"loong64"`, etc.). The module performs no host probe, reads no
-//! environment variable, file, registry, sysctl, or process table, and installs
-//! no global.
+//! Exposes pure compile-time target constants:
+//! - `platform`: Deno-compatible target OS (`"darwin"`, `"linux"`, `"windows"`, `"freebsd"`, ...)
+//! - `arch`: normalized OCI/Go-style short CPU architecture (`"amd64"`, `"arm64"`, `"386"`, ...)
+//! - `WINDOWS`, `LINUX`, `DARWIN`, `FREEBSD`, `UNIX`: boolean target predicates
+//! - `EOL`, `PATH_SEP`, `DIR_SEP`, `DEV_NULL`, `EXE_EXT`: platform convention strings
+//!
+//! The module performs no host probe, reads no environment variable, file,
+//! registry, sysctl, or process table, and installs no global.
 
 /// The canonical import specifier and registry key.
 pub const SPECIFIER: &str = "vael:os";
 
 /// The named exports, in the module object's property order.
-pub const EXPORTS: &[&str] = &["platform", "arch"];
+pub const EXPORTS: &[&str] = &[
+    "platform", "arch", "WINDOWS", "LINUX", "DARWIN", "FREEBSD", "UNIX", "EOL", "PATH_SEP",
+    "DIR_SEP", "DEV_NULL", "EXE_EXT",
+];
+
+/// `true` when compiled for Windows (`target_os = "windows"`).
+pub const WINDOWS: bool = cfg!(target_os = "windows");
+
+/// `true` when compiled for Linux (`target_os = "linux"`).
+pub const LINUX: bool = cfg!(target_os = "linux");
+
+/// `true` when compiled for macOS / Darwin (`target_os = "macos"`).
+pub const DARWIN: bool = cfg!(target_os = "macos");
+
+/// `true` when compiled for FreeBSD (`target_os = "freebsd"`).
+pub const FREEBSD: bool = cfg!(target_os = "freebsd");
+
+/// `true` when compiled for a Unix-family target (`cfg!(unix)`).
+pub const UNIX: bool = cfg!(unix);
+
+/// Platform line ending (`"\r\n"` on Windows, `"\n"` elsewhere).
+pub const EOL: &str = if cfg!(target_os = "windows") {
+    "\r\n"
+} else {
+    "\n"
+};
+
+/// Platform `PATH` environment variable list separator (`";"` on Windows, `":"` elsewhere).
+pub const PATH_SEP: &str = if cfg!(target_os = "windows") {
+    ";"
+} else {
+    ":"
+};
+
+/// Platform filesystem directory separator (`"\\"` on Windows, `"/"` elsewhere).
+pub const DIR_SEP: &str = if cfg!(target_os = "windows") {
+    "\\"
+} else {
+    "/"
+};
+
+/// Platform null device path (`"\\\\.\\nul"` on Windows, `"/dev/null"` elsewhere).
+pub const DEV_NULL: &str = if cfg!(target_os = "windows") {
+    "\\\\.\\nul"
+} else {
+    "/dev/null"
+};
+
+/// Platform executable filename extension (`".exe"` on Windows, `""` elsewhere).
+pub const EXE_EXT: &str = if cfg!(target_os = "windows") {
+    ".exe"
+} else {
+    ""
+};
 
 /// Returns the build-target operating system in Deno's `Deno.build.os`
 /// vocabulary (`"darwin"`, `"linux"`, `"windows"`, `"freebsd"`, `"netbsd"`,
@@ -80,6 +134,24 @@ mod tests {
         assert_eq!(arch(), expected_arch);
         assert!(!platform().is_empty());
         assert!(!arch().is_empty());
+        assert_eq!(WINDOWS, cfg!(target_os = "windows"));
+        assert_eq!(LINUX, cfg!(target_os = "linux"));
+        assert_eq!(DARWIN, cfg!(target_os = "macos"));
+        assert_eq!(FREEBSD, cfg!(target_os = "freebsd"));
+        assert_eq!(UNIX, cfg!(unix));
+        if WINDOWS {
+            assert_eq!(EOL, "\r\n");
+            assert_eq!(PATH_SEP, ";");
+            assert_eq!(DIR_SEP, "\\");
+            assert_eq!(DEV_NULL, "\\\\.\\nul");
+            assert_eq!(EXE_EXT, ".exe");
+        } else {
+            assert_eq!(EOL, "\n");
+            assert_eq!(PATH_SEP, ":");
+            assert_eq!(DIR_SEP, "/");
+            assert_eq!(DEV_NULL, "/dev/null");
+            assert_eq!(EXE_EXT, "");
+        }
         if cfg!(target_os = "macos") {
             assert_eq!(platform(), "darwin");
         }
@@ -109,7 +181,13 @@ mod tests {
     #[test]
     fn descriptor_matches_module_contract() {
         assert_eq!(MODULE.specifier, "vael:os");
-        assert_eq!(MODULE.exports, &["platform", "arch"]);
+        assert_eq!(
+            MODULE.exports,
+            &[
+                "platform", "arch", "WINDOWS", "LINUX", "DARWIN", "FREEBSD", "UNIX", "EOL",
+                "PATH_SEP", "DIR_SEP", "DEV_NULL", "EXE_EXT",
+            ]
+        );
         assert_eq!(MODULE.backend, crate::Backend::Rust);
     }
 }

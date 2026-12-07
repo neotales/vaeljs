@@ -139,6 +139,10 @@ interface VaelBuiltInModuleMap {
   "vael:os": typeof import("vael:os");
   /** Built-in `vael:os/dirs` module object. @since 0.0.0-alpha.2 */
   "vael:os/dirs": typeof import("vael:os/dirs");
+  /** Built-in `vael:os/release` module object. @since 0.0.0-alpha.8 */
+  "vael:os/release": typeof import("vael:os/release");
+  /** Built-in `vael:os/user` module object. @since 0.0.0-alpha.8 */
+  "vael:os/user": typeof import("vael:os/user");
   /** Built-in `vael:path` module object. @since 0.0.0-alpha.0 */
   "vael:path": typeof import("vael:path");
   /** Built-in `vael:resilience` module object. @since 0.0.0-alpha.5 */

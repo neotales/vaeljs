@@ -68,7 +68,13 @@ fn expected_specifiers() -> String {
     if cfg!(feature = "vael-nats") {
         entries.push("vael:nats");
     }
-    entries.extend(["vael:os", "vael:os/dirs", "vael:path"]);
+    entries.extend([
+        "vael:os",
+        "vael:os/dirs",
+        "vael:os/release",
+        "vael:os/user",
+        "vael:path",
+    ]);
     if cfg!(feature = "vael-redis") {
         entries.push("vael:redis");
     }

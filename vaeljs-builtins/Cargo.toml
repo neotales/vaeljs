@@ -48,7 +48,9 @@ error = []
 # I/O; each engine supplies `writeStdout` and `getEnv` hooks.
 fmt = []
 # The shared `vael:os` Rust implementation and descriptor. Zero dependencies and
-# zero I/O; exposes the compilation-target `platform` and `arch` constants.
+# zero I/O; exposes pure compile-time target constants (`platform`, `arch`,
+# `WINDOWS`, `LINUX`, `DARWIN`, `FREEBSD`, `UNIX`, `EOL`, `PATH_SEP`, `DIR_SEP`,
+# `DEV_NULL`, `EXE_EXT`).
 os = []
 # The shared `vael:path` ECMAScript implementation, ESM wrapper, and Rust host
 # helpers (`is_windows`, `current_dir`). Zero engine dependencies.

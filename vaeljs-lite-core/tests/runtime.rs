@@ -102,6 +102,11 @@ fn expected_list() -> (String, usize) {
     if cfg!(feature = "vael-os") {
         entries.push(r#""vael:os""#);
         entries.push(r#""vael:os/dirs""#);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            entries.push(r#""vael:os/release""#);
+            entries.push(r#""vael:os/user""#);
+        }
     }
     if cfg!(feature = "vael-path") {
         entries.push(r#""vael:path""#);
@@ -1236,19 +1241,38 @@ fn os_release_and_dirs_work_end_to_end() {
         .run_source(
             "os_dirs.js",
             r#"
-import { arch, platform, release } from "vael:os";
+import { arch, platform, WINDOWS, UNIX, EOL, DIR_SEP } from "vael:os";
+import { release, parseOsRelease } from "vael:os/release";
+import { current, groups, isElevated } from "vael:os/user";
 import * as dirs from "vael:os/dirs";
 
-if (typeof arch !== "string" || typeof platform !== "string") {
-    throw new Error("arch/platform must be strings");
+if (typeof arch !== "string" || typeof platform !== "string" || typeof WINDOWS !== "boolean" || typeof UNIX !== "boolean") {
+    throw new Error("arch/platform/WINDOWS/UNIX types invalid");
+}
+if (typeof EOL !== "string" || typeof DIR_SEP !== "string") {
+    throw new Error("EOL/DIR_SEP must be strings");
 }
 const rel = release();
 if (!Object.isFrozen(rel)) throw new Error("release() must return a frozen object");
-for (const key of ["id", "name", "prettyName", "version", "versionId", "codename", "build", "edition", "variant"]) {
+if (!Array.isArray(rel.idLike) || !Object.isFrozen(rel.idLike)) {
+    throw new Error("release().idLike must be frozen array");
+}
+for (const key of ["id", "name", "prettyName", "version", "versionId", "displayVersion", "codename", "build", "ubr", "edition", "variant", "kernelVersion", "architecture"]) {
     if (typeof rel[key] !== "string") throw new Error(`release.${key} must be a string`);
 }
 if (!["desktop", "server", "domain-controller", "unknown"].includes(rel.variant)) {
     throw new Error(`unexpected variant: ${rel.variant}`);
+}
+const parsed = parseOsRelease("ID=alpine\nID_LIKE=busybox\nVERSION_ID=3.20\n", "6.6.0");
+if (parsed.id !== "alpine" || parsed.idLike[0] !== "busybox" || parsed.kernelVersion !== "6.6.0") {
+    throw new Error("parseOsRelease mismatch");
+}
+const cur = current();
+if (!Object.isFrozen(cur) || typeof cur.username !== "string" || cur.username.length === 0) {
+    throw new Error("current() invalid");
+}
+if (!Array.isArray(groups()) || typeof isElevated() !== "boolean") {
+    throw new Error("groups/isElevated invalid");
 }
 
 if (typeof dirs.tempDir() !== "string" || dirs.tempDir().length === 0) {

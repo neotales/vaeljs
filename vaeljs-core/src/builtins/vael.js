@@ -52,12 +52,12 @@
 // local-time, DST, time-zone, or fake-timer surface, and it is not Deno's
 // `Deno.cron`, Bun's `Bun.cron`, or `node-cron`.
 //
-// The `os` module exposes the build target's `platform` and `arch` constants
-// (Rust's `std::env::consts` substituted before this script runs) plus
-// `release()`, backed by a private host op from `vaeljs-std (os)`. The sibling
-// `os/dirs` module exposes standard user directories, `xdgDirs()`, and
-// `specialFolder()` backed by `vaeljs-std (os)` host ops. Neither installs any
-// global.
+// The `os` module exposes the build target's twelve compile-time constants
+// (from `vaeljs_builtins::os`, substituted before this script runs) with zero
+// runtime host probes. The sibling `os/dirs`, `os/release`, and `os/user`
+// modules expose standard user directories, host OS release metadata, and OS
+// user/group/elevation introspection backed by `vaeljs-std (os)` host ops.
+// None of them installs any global.
 //
 // The `chars` and `strings` modules are native Rust bindings shared with VaelJS
 // Lite through the engine-neutral `vaeljs-builtins` crate. The runtime creates the
@@ -2815,14 +2815,17 @@
 
     // The `vael:os` built-in module object.
     //
+    // Exposes twelve compile-time build-target constants (`platform`, `arch`,
+    // `WINDOWS`, `LINUX`, `DARWIN`, `FREEBSD`, `UNIX`, `EOL`, `PATH_SEP`,
+    // `DIR_SEP`, `DEV_NULL`, `EXE_EXT`) substituted before this script runs.
     // `platform` uses Deno's `Deno.build.os` target vocabulary (`darwin`,
     // `linux`, `windows`, etc.), and `arch` uses normalized OCI/Go-style short
     // names (`amd64`, `arm64`, `386`, etc., not Rust's `x86_64`/`aarch64` or
     // Node's `x64`/`ia32`) for the target this runtime was compiled for.
-    // `release()` probes the host OS release metadata (`id`, `name`,
-    // `prettyName`, `version`, `versionId`, `codename`, `build`, `edition`,
-    // `variant`) via `vaeljs_std::os::release()`. vaeljs installs no `os`
-    // global. User, keyring, and scheduler surfaces are not implemented here.
+    // Host release inspection (`release()`, `parseOsRelease()`,
+    // `parseSystemVersionPlist()`), user directories (`vael:os/dirs`), and
+    // user/group/elevation queries (`vael:os/user`) live in their dedicated
+    // sibling modules. vaeljs installs no `os` global.
     // The `vael:cron` built-in module object.
     //
     // This is a UTC five-field cron parser and an in-process scheduler. The
@@ -3129,6 +3132,13 @@
 
     const osOps = Deno.core.ops;
     const opOsRelease = osOps.op_vael_os_release;
+    const opOsParseOsRelease = osOps.op_vael_os_parse_os_release;
+    const opOsParseSystemVersionPlist = osOps.op_vael_os_parse_system_version_plist;
+    const opOsUserCurrent = osOps.op_vael_os_user_current;
+    const opOsUserLookup = osOps.op_vael_os_user_lookup;
+    const opOsUserLookupGroup = osOps.op_vael_os_user_lookup_group;
+    const opOsUserGroups = osOps.op_vael_os_user_groups;
+    const opOsUserIsElevated = osOps.op_vael_os_user_is_elevated;
     const opOsDirsHome = osOps.op_vael_os_dirs_home;
     const opOsDirsConfig = osOps.op_vael_os_dirs_config;
     const opOsDirsData = osOps.op_vael_os_dirs_data;
@@ -3144,6 +3154,34 @@
     const opOsDirsSpecialFolder = osOps.op_vael_os_dirs_special_folder;
     const opOsDirsXdg = osOps.op_vael_os_dirs_xdg;
 
+    const os = Object.freeze({
+        platform: __VAEL_OS_PLATFORM__,
+        arch: __VAEL_OS_ARCH__,
+        WINDOWS: __VAEL_OS_WINDOWS__,
+        LINUX: __VAEL_OS_LINUX__,
+        DARWIN: __VAEL_OS_DARWIN__,
+        FREEBSD: __VAEL_OS_FREEBSD__,
+        UNIX: __VAEL_OS_UNIX__,
+        EOL: __VAEL_OS_EOL__,
+        PATH_SEP: __VAEL_OS_PATH_SEP__,
+        DIR_SEP: __VAEL_OS_DIR_SEP__,
+        DEV_NULL: __VAEL_OS_DEV_NULL__,
+        EXE_EXT: __VAEL_OS_EXE_EXT__,
+    });
+
+    function unwrapOsOutcome(outcome) {
+        if (outcome.ok) {
+            return outcome.value;
+        }
+        if (outcome.name === "TypeError") {
+            throw new makeTypeError(outcome.message);
+        }
+        if (outcome.name === "RangeError") {
+            throw new makeRangeError(outcome.message);
+        }
+        throw new makeError(outcome.message);
+    }
+
     function release() {
         if (arguments.length !== 0) {
             throw new makeTypeError("release takes no arguments");
@@ -3151,10 +3189,67 @@
         return opOsRelease();
     }
 
-    const os = Object.freeze({
-        platform: __VAEL_OS_PLATFORM__,
-        arch: __VAEL_OS_ARCH__,
+    function parseOsRelease(content, kernelRelease) {
+        if (arguments.length < 1 || arguments.length > 2) {
+            throw new makeTypeError("parseOsRelease takes 1 or 2 arguments");
+        }
+        return unwrapOsOutcome(opOsParseOsRelease(content, kernelRelease));
+    }
+
+    function parseSystemVersionPlist(content) {
+        if (arguments.length !== 1) {
+            throw new makeTypeError("parseSystemVersionPlist takes exactly one argument");
+        }
+        return unwrapOsOutcome(opOsParseSystemVersionPlist(content));
+    }
+
+    const osRelease = Object.freeze({
         release,
+        parseOsRelease,
+        parseSystemVersionPlist,
+    });
+
+    function current() {
+        if (arguments.length !== 0) {
+            throw new makeTypeError("current takes no arguments");
+        }
+        return unwrapOsOutcome(opOsUserCurrent());
+    }
+
+    function lookup(nameOrId) {
+        if (arguments.length !== 1) {
+            throw new makeTypeError("lookup takes exactly one argument");
+        }
+        return unwrapOsOutcome(opOsUserLookup(nameOrId));
+    }
+
+    function lookupGroup(nameOrId) {
+        if (arguments.length !== 1) {
+            throw new makeTypeError("lookupGroup takes exactly one argument");
+        }
+        return unwrapOsOutcome(opOsUserLookupGroup(nameOrId));
+    }
+
+    function groups(username) {
+        if (arguments.length > 1) {
+            throw new makeTypeError("groups takes at most one argument");
+        }
+        return unwrapOsOutcome(opOsUserGroups(username));
+    }
+
+    function isElevated() {
+        if (arguments.length !== 0) {
+            throw new makeTypeError("isElevated takes no arguments");
+        }
+        return unwrapOsOutcome(opOsUserIsElevated());
+    }
+
+    const osUser = Object.freeze({
+        current,
+        lookup,
+        lookupGroup,
+        groups,
+        isElevated,
     });
 
     function homeDir() {
@@ -3367,6 +3462,8 @@
         // __VAEL_NATS_REGISTRY_ENTRY__
         ["vael:os", os],
         ["vael:os/dirs", osDirs],
+        ["vael:os/release", osRelease],
+        ["vael:os/user", osUser],
         ["vael:path", path],
         // __VAEL_REDIS_REGISTRY_ENTRY__
         // __VAEL_RESILIENCE_REGISTRY_ENTRIES__

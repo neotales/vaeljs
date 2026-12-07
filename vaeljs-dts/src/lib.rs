@@ -10,13 +10,13 @@
 //! # Profiles
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
-//!   `console.{log,debug,info,warn,error}`, 43 `vael:*` built-in modules — 40 default
-//!   plus 3 opt-in messaging modules — and 39 `node:*` compatibility modules — 82
+//!   `console.{log,debug,info,warn,error}`, 45 `vael:*` built-in modules — 42 default
+//!   plus 3 opt-in messaging modules — and 39 `node:*` compatibility modules — 84
 //!   modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   34 `vael:*` built-in modules, and 30 `node:*` compatibility modules —
-//!   64 modules total).
+//!   36 `vael:*` built-in modules, and 30 `node:*` compatibility modules —
+//!   66 modules total).
 //!
 //! # Example
 //!
@@ -46,12 +46,12 @@ use std::path::{Component, Path, PathBuf};
 #[non_exhaustive]
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
-    /// methods, 43 `vael:*` built-ins — 40 default + 3 opt-in messaging — and
-    /// 39 `node:*` compatibility modules — 82 modules total).
+    /// methods, 45 `vael:*` built-ins — 42 default + 3 opt-in messaging — and
+    /// 39 `node:*` compatibility modules — 84 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 34 `vael:*` built-ins, and 30
-    /// `node:*` compatibility modules — 64 modules total).
+    /// `console.{log,debug,info,warn,error}`, 36 `vael:*` built-ins, and 30
+    /// `node:*` compatibility modules — 66 modules total).
     Lite,
 }
 
@@ -222,6 +222,8 @@ const VAEL_HTTP_DTS: &str = include_str!("../types/vael/http.d.ts");
 const VAEL_NATS_DTS: &str = include_str!("../types/vael/nats.d.ts");
 const VAEL_OS_DTS: &str = include_str!("../types/vael/os.d.ts");
 const VAEL_OS_DIRS_DTS: &str = include_str!("../types/vael/os/dirs.d.ts");
+const VAEL_OS_RELEASE_DTS: &str = include_str!("../types/vael/os/release.d.ts");
+const VAEL_OS_USER_DTS: &str = include_str!("../types/vael/os/user.d.ts");
 const VAEL_PATH_DTS: &str = include_str!("../types/vael/path.d.ts");
 const VAEL_REDIS_DTS: &str = include_str!("../types/vael/redis.d.ts");
 const VAEL_RESILIENCE_DTS: &str = include_str!("../types/vael/resilience.d.ts");
@@ -434,6 +436,16 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/os/dirs.d.ts",
         specifier: Some("vael:os/dirs"),
         content: VAEL_OS_DIRS_DTS,
+    },
+    DtsFile {
+        path: "vael/os/release.d.ts",
+        specifier: Some("vael:os/release"),
+        content: VAEL_OS_RELEASE_DTS,
+    },
+    DtsFile {
+        path: "vael/os/user.d.ts",
+        specifier: Some("vael:os/user"),
+        content: VAEL_OS_USER_DTS,
     },
     DtsFile {
         path: "vael/path.d.ts",
@@ -822,6 +834,16 @@ const LITE_FILES: &[DtsFile] = &[
         path: "vael/os/dirs.d.ts",
         specifier: Some("vael:os/dirs"),
         content: VAEL_OS_DIRS_DTS,
+    },
+    DtsFile {
+        path: "vael/os/release.d.ts",
+        specifier: Some("vael:os/release"),
+        content: VAEL_OS_RELEASE_DTS,
+    },
+    DtsFile {
+        path: "vael/os/user.d.ts",
+        specifier: Some("vael:os/user"),
+        content: VAEL_OS_USER_DTS,
     },
     DtsFile {
         path: "vael/path.d.ts",
@@ -1568,7 +1590,10 @@ const NATS_EXPORTS: ModuleExports = ModuleExports {
 
 const OS_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:os",
-    exports: &["platform", "arch", "release"],
+    exports: &[
+        "platform", "arch", "WINDOWS", "LINUX", "DARWIN", "FREEBSD", "UNIX", "EOL", "PATH_SEP",
+        "DIR_SEP", "DEV_NULL", "EXE_EXT",
+    ],
     has_default: false,
 };
 
@@ -1590,6 +1615,18 @@ const OS_DIRS_EXPORTS: ModuleExports = ModuleExports {
         "tempDir",
         "xdgDirs",
     ],
+    has_default: false,
+};
+
+const OS_RELEASE_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:os/release",
+    exports: &["release", "parseOsRelease", "parseSystemVersionPlist"],
+    has_default: false,
+};
+
+const OS_USER_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:os/user",
+    exports: &["current", "lookup", "lookupGroup", "groups", "isElevated"],
     has_default: false,
 };
 
@@ -2599,6 +2636,8 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NATS_EXPORTS,
     OS_EXPORTS,
     OS_DIRS_EXPORTS,
+    OS_RELEASE_EXPORTS,
+    OS_USER_EXPORTS,
     PATH_EXPORTS,
     REDIS_EXPORTS,
     RESILIENCE_EXPORTS,
@@ -2677,6 +2716,8 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     FS_ACL_EXPORTS,
     OS_EXPORTS,
     OS_DIRS_EXPORTS,
+    OS_RELEASE_EXPORTS,
+    OS_USER_EXPORTS,
     PATH_EXPORTS,
     RESILIENCE_EXPORTS,
     RESILIENCE_HTTP_EXPORTS,

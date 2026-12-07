@@ -386,6 +386,8 @@ mod tests {
             "vael:error",
             "vael:fmt",
             "vael:fs",
+            "vael:os",
+            "vael:os/dirs",
             "vael:resilience",
             "vael:resilience/http",
             "vael:results",
@@ -396,6 +398,12 @@ mod tests {
             assert!(
                 modules.iter().any(|m| m == expected),
                 "missing module {expected} in {modules:?}"
+            );
+        }
+        for absent in ["vael:os/release", "vael:os/user"] {
+            assert!(
+                !modules.iter().any(|m| m == absent),
+                "native-only module {absent} must not be exposed in wasm/virtual-fs: {modules:?}"
             );
         }
     }

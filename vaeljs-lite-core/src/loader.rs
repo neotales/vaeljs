@@ -239,6 +239,14 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
     if name == crate::os::DIRS_SPECIFIER {
         return Some(crate::os::DIRS_SPECIFIER);
     }
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    if name == crate::os::RELEASE_SPECIFIER {
+        return Some(crate::os::RELEASE_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+    if name == crate::os::USER_SPECIFIER {
+        return Some(crate::os::USER_SPECIFIER);
+    }
     #[cfg(feature = "vael-ssh")]
     if name == vaeljs_std::ssh::SPECIFIER {
         return Some(vaeljs_std::ssh::SPECIFIER);
@@ -719,7 +727,15 @@ impl Resolver for FileResolver {
             }
             if matches!(
                 path,
-                "archive" | "db" | "db/migrate" | "exec" | "fetch" | "fs/acl" | "ssh"
+                "archive"
+                    | "db"
+                    | "db/migrate"
+                    | "exec"
+                    | "fetch"
+                    | "fs/acl"
+                    | "os/release"
+                    | "os/user"
+                    | "ssh"
             ) {
                 return Err(Error::new_resolving_message(
                     display_referrer(base),
@@ -1253,6 +1269,8 @@ impl Loader for FileLoader {
                     | "vael:exec"
                     | "vael:fetch"
                     | "vael:fs/acl"
+                    | "vael:os/release"
+                    | "vael:os/user"
                     | "vael:ssh"
             )
         {
@@ -1319,6 +1337,14 @@ impl Loader for FileLoader {
         #[cfg(feature = "vael-os")]
         if name == crate::os::DIRS_SPECIFIER {
             return Module::declare_def::<crate::os::OsDirsModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+        if name == crate::os::RELEASE_SPECIFIER {
+            return Module::declare_def::<crate::os::OsReleaseModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
+        if name == crate::os::USER_SPECIFIER {
+            return Module::declare_def::<crate::os::OsUserModule, _>(ctx.clone(), name);
         }
         #[cfg(feature = "vael-ssh")]
         if name == vaeljs_std::ssh::SPECIFIER {

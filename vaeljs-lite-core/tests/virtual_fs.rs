@@ -285,14 +285,38 @@ fn virtual_fs_isolates_path_os_and_template_from_host() {
         "/main.js".to_owned(),
         br#"
 import * as path from "vael:path";
-import { release } from "vael:os";
+import * as os from "vael:os";
 import { homeDir, tempDir, xdgDirs } from "vael:os/dirs";
 import { render } from "vael:template";
 import assert from "vael:assert";
 
 assert(path.resolve(".") === "/");
-assert(release().id === "");
-assert(release().variant === "unknown");
+assert(typeof os.platform === "string" && typeof os.arch === "string");
+assert(typeof os.WINDOWS === "boolean" && typeof os.EOL === "string");
+assert(!("release" in os));
+assert(!Vael.getBuiltInModulesList().includes("vael:os/release"));
+assert(!Vael.getBuiltInModulesList().includes("vael:os/user"));
+assert(Vael.getBuiltInModule("vael:os/release") === undefined);
+assert(Vael.getBuiltInModule("vael:os/user") === undefined);
+
+for (const blocked of [
+    "vael:os/release",
+    "VAEL:os/release",
+    "vael:os/user",
+    "VAEL:os/user",
+]) {
+    let errMsg = "";
+    try {
+        await import(blocked);
+    } catch (err) {
+        errMsg = String(err && err.message ? err.message : err);
+    }
+    assert(
+        errMsg.includes("not available in virtual-fs mode"),
+        `${blocked} must be rejected at resolve time in virtual-fs mode, got: ${errMsg}`,
+    );
+}
+
 assert(homeDir() === null);
 assert(tempDir() === "/tmp");
 assert(xdgDirs().configHome === null);
@@ -394,6 +418,8 @@ for (const forbidden of [
     "vael:exec",
     "vael:fetch",
     "vael:fs/acl",
+    "vael:os/release",
+    "vael:os/user",
     "vael:ssh",
 ]) {
     assert(!builtins.includes(forbidden), `${forbidden} must be omitted from builtins list`);
@@ -417,6 +443,10 @@ for (const spec of [
     "vael:exec",
     "vael:fetch",
     "vael:fs/acl",
+    "vael:os/release",
+    "VAEL:os/release",
+    "vael:os/user",
+    "VAEL:os/user",
     "vael:ssh",
     "VAEL:ssh",
     "node:fs",

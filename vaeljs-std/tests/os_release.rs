@@ -1,7 +1,12 @@
+use std::collections::BTreeMap;
+
+use vaeljs_std::darwin::plist::{PlistValue, to_binary};
 use vaeljs_std::os::{
-    OsVariant, classify_windows_release, parse_linux_os_release, parse_macos_system_version_plist,
-    release,
+    OsVariant, WindowsRegistryRelease, classify_windows_release, merge_windows_release,
+    parse_freebsd_version, parse_linux_os_release, parse_macos_system_version_plist,
+    parse_macos_system_version_plist_bytes, release,
 };
+use vaeljs_std::win32::pe::{PeVersionInfo, VsFixedFileInfo};
 
 #[test]
 fn parses_ubuntu_desktop_and_server() {
@@ -18,12 +23,14 @@ VARIANT="Desktop"
 "#;
     let parsed_desktop = parse_linux_os_release(desktop_os_release, Some("6.8.0-45-generic\n"));
     assert_eq!(parsed_desktop.id, "ubuntu");
+    assert_eq!(parsed_desktop.id_like, vec!["debian"]);
     assert_eq!(parsed_desktop.name, "Ubuntu");
     assert_eq!(parsed_desktop.pretty_name, "Ubuntu 24.04.1 LTS");
     assert_eq!(parsed_desktop.version, "24.04.1 LTS (Noble Numbat)");
     assert_eq!(parsed_desktop.version_id, "24.04");
     assert_eq!(parsed_desktop.codename, "noble");
     assert_eq!(parsed_desktop.build, "6.8.0-45-generic");
+    assert_eq!(parsed_desktop.kernel_version, "6.8.0-45-generic");
     assert_eq!(parsed_desktop.edition, "Desktop");
     assert_eq!(parsed_desktop.variant, OsVariant::Desktop);
     assert_eq!(parsed_desktop.variant.as_str(), "desktop");
@@ -247,8 +254,71 @@ fn live_host_release_returns_populated_metadata() {
     let info = release();
     assert_ne!(info.id, "");
     assert_ne!(info.name, "");
+    assert_ne!(info.architecture, "");
     assert!(matches!(
         info.variant.as_str(),
         "desktop" | "server" | "domain-controller" | "unknown"
     ));
+}
+
+#[test]
+fn parses_binary_system_version_plist_and_freebsd_and_windows_merge() {
+    let mut dict = BTreeMap::new();
+    dict.insert(
+        "ProductName".to_owned(),
+        PlistValue::String("macOS".to_owned()),
+    );
+    dict.insert(
+        "ProductVersion".to_owned(),
+        PlistValue::String("15.2".to_owned()),
+    );
+    dict.insert(
+        "ProductBuildVersion".to_owned(),
+        PlistValue::String("24C101".to_owned()),
+    );
+    let bplist = to_binary(&PlistValue::Dict(dict)).expect("bplist00");
+    let mac = parse_macos_system_version_plist_bytes(&bplist, false).expect("parse bplist");
+    assert_eq!(mac.id, "darwin");
+    assert_eq!(mac.version_id, "15.2");
+    assert_eq!(mac.codename, "Sequoia");
+    assert_eq!(mac.build, "24C101");
+
+    let fbsd = parse_freebsd_version(
+        "14.1-RELEASE-p5",
+        Some("#!/bin/sh\nUSERLAND_VERSION=\"14.1-RELEASE-p6\"\n"),
+        None,
+    );
+    assert_eq!(fbsd.id, "freebsd");
+    assert_eq!(fbsd.version_id, "14.1");
+    assert_eq!(fbsd.build, "14.1-RELEASE-p6");
+    assert_eq!(fbsd.kernel_version, "14.1-RELEASE-p5");
+
+    let reg = WindowsRegistryRelease {
+        display_version: "24H2".to_owned(),
+        ubr: "2605".to_owned(),
+        edition_id: "Professional".to_owned(),
+        current_build_number: "26100".to_owned(),
+        product_name: "Windows 10 Pro".to_owned(),
+    };
+    let pe = PeVersionInfo {
+        machine: 0x8664,
+        machine_arch: "amd64",
+        subsystem: 2,
+        fixed: Some(VsFixedFileInfo {
+            file_version_ms: (10 << 16),
+            file_version_ls: (26100 << 16) | 2605,
+            ..VsFixedFileInfo::default()
+        }),
+        ..PeVersionInfo::default()
+    };
+    // Simulate app-compat shimmed RtlGetVersion reporting 6.2.9200 (Windows 8).
+    let win = merge_windows_release(Some((6, 2, 9200, 1)), 48, &reg, Some(&pe));
+    assert_eq!(win.name, "Windows 11");
+    assert_eq!(win.version_id, "11");
+    assert_eq!(win.display_version, "24H2");
+    assert_eq!(win.build, "26100");
+    assert_eq!(win.ubr, "2605");
+    assert_eq!(win.edition, "Pro");
+    assert_eq!(win.kernel_version, "10.0.26100.2605");
+    assert_eq!(win.architecture, "amd64");
 }
