@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.8] - 2026-12-07
+
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.8` expands `vjs` to **107 default built-in modules (`68 vael:*` + `39 node:*`; `110` with opt-in messaging)**, `vjs-lite` to **92 default built-in modules (`62 vael:*` + `30 node:*`)**, and `wasm32` to **32 `vael:*` modules** with `vael:env`, `vael:dotenv`, `vael:html`, pure-constant `vael:os`, uniform `vael:os/*` probes/facades, and 20 OS-native `vael:{win32,unix,linux,darwin,freebsd}/*` modules; introduces the `@neotales/types-vaeljs` ESM npm types package and OIDC publish workflow; achieves `0` open CodeQL/Dependabot alerts with `serde_json 1.0.157`; and lands CI/release Waves A–C speedups and hardening. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`.
+
+### Breaking Changes
+
+- **Pure-Constant `vael:os` & Migration of `release()` (`vaeljs-std`, `vaeljs-core`, `vaeljs-lite-core`, `vaeljs-dts`):**
+  - Removed `release()` from `vael:os` and moved host OS release/edition/build detection to dedicated native-only `vael:os/release`.
+  - Redefined `vael:os` as 12 pure compile-time constants (`platform`, `arch`, `WINDOWS`, `LINUX`, `DARWIN`, `FREEBSD`, `UNIX`, `EOL`, `PATH_SEP`, `DIR_SEP`, `DEV_NULL`, `EXE_EXT`), keeping `vael:os` 100% pure on `wasm32`.
+
+### Added
+
+- **Environment & Dotenv (`vael:env`, `vael:dotenv`):**
+  - Added `vael:env` and `vael:dotenv` backed by pure-Rust `neotales-env = "=0.0.0-alpha.1"` and `neotales-dotenv = "=0.0.0-alpha.1"` across `vjs` (V8), `vjs-lite` (QuickJS), `vaeljs-dts`, `vaeljs-lsp`, and `vaeljs-playground-wasm` (`wasm32` uses an isolated in-memory store with command substitution rejected fail-closed).
+- **Uniform Native OS Modules (`vael:os/{release,user,signals,sysinfo,proc,service,keyring}`):**
+  - Added 7 native-only `vael:os/*` modules across `vjs` and `vjs-lite` (excluded from `wasm32` and `virtual-fs` at resolve, load, and `Vael` introspection): `vael:os/release`, `vael:os/user`, `vael:os/signals`, `vael:os/sysinfo`, `vael:os/proc`, and cross-platform facades `vael:os/service` and `vael:os/keyring`.
+- **OS-Native Namespaces (`vael:{win32,unix,linux,darwin,freebsd}/*`):**
+  - Added 20 platform modules across `vjs`, `vjs-lite`, `vaeljs-dts`, and `vaeljs-lsp`:
+    - `vael:win32/{cred,registry,env,pe,accounts,shortcut,service,scheduler}`
+    - `vael:unix/{user,signals,rlimit}`
+    - `vael:linux/{libsecret,keyring,systemd,mounts}`
+    - `vael:darwin/{keychain,plist,launchd}`
+    - `vael:freebsd/{jails,rc}`
+  - Exposed pure-Rust `vael:win32/pe` (PE `VS_VERSIONINFO` byte parser) and `vael:darwin/plist` (XML/`bplist00` codec) on all OSes and `wasm32` / `virtual-fs`, while gating the 18 host OS binding modules (plus Windows-only `WinVerifyTrust` Authenticode) to native targets with `isAvailable()` and `VAEL_UNSUPPORTED_PLATFORM`.
+- **HTML Scraping & DOM Parser (`vael:html`):**
+  - Added synchronous `vael:html` backed by pure-Rust `dom_query` (`0.30.0`, MIT, zero Tokio/C deps) across `vjs`, `vjs-lite`, `virtual-fs`, and `vaeljs-playground-wasm` (`wasm32`), exposing a pragmatic Web DOM subset returning plain `HtmlElement[]` arrays, `el.resolveUrl()`, `el.ownText`, `Symbol.dispose` + GC handle reclamation, and cumulative mutation bounds.
+- **`@neotales/types-vaeljs` ESM npm Types Package & OIDC Workflow (`eng/build-npm-types.py`, `.github/workflows/publish-npm-types.yml`):**
+  - Added `eng/build-npm-types.py`, `eng/npm-types/README.md`, and `.github/workflows/publish-npm-types.yml` generating ESM ambient, conflict-free `./vael/modules`, and per-module `.d.ts` exports directly from `vaeljs-dts` with npm OIDC `--provenance` publishing.
+- **Documentation, Fuzzing & CI/Release Pipeline (`vaeljs-dts`, `vaeljs-std`, `fuzz/`, `.github/workflows/`):**
+  - Backfilled `+503` `@throws` + `VAEL_*` error-code JSDoc tags across 14 `vael:*` `.d.ts` files (`1,927` total), updated `vael:fs/acl` examples to lead with Windows DACL workflows, and updated all crate/repo `README.md` files and `EMBEDDING.md`.
+  - Added 4 deterministic parser fuzz harnesses (`fuzz_win32_pe`, `fuzz_darwin_plist`, `fuzz_linux_mounts`, `fuzz_html`) and corresponding `fuzz/fuzz_targets/` libFuzzer binaries.
+  - Landed CI/release Waves A–C speedups and hardening (`eng/generate-lite-sbom-ws.py`, zero-dep `vaeljs-dts/examples/emit_types.rs`, `cargo-nextest`, Linux `lld`, `actions/attest` for SPDX/CycloneDX SBOMs, OIDC cold `publish-crates.yml`, `workflow_dispatch`/Dependabot, and `cargo-audit`/`cargo-deny` coverage across `vaeljs-playground-wasm` and `examples/embed-*`).
+
+### Security
+
+- **Zero Open Security Alerts & Parser/FFI Hardening (`Cargo.lock`, `vaeljs-std`, `vaeljs-core`, `vaeljs-lite-core`, `.github/codeql/`):**
+  - Bumped `serde_json` (`1.0.154` → `1.0.157`) across `Cargo.toml`, `vaeljs-playground-wasm/Cargo.toml`, and all 4 lockfiles for `RUSTSEC-2026-0649` / `RUSTSEC-2026-0650`.
+  - Eliminated JS/TS CodeQL findings cleanly in code, added `.github/codeql/codeql-config.yml` (`paths-ignore` for fuzz/test paths), and brought open Code Scanning and Dependabot alerts to `0`.
+  - Bounded `bplist00` shared-object DAG decoded bytes (32 MiB cap), preserved `Zeroizing<String>` across V8/QuickJS Win32 cred boundaries, charged cumulative mutation bytes in `vael:html` `set_attribute` / `classList` and bounded token preallocation, failed closed on absolute System32 `schtasks.exe` with timeout/output caps, released the `signals` state lock before `SetConsoleCtrlHandler` removal, and hardened `env.js` `parseAllowedList` with `Object.hasOwn`.
+
+### Fixed
+
+- **CI & Cross-OS Stability (`vaeljs-std`, `vaeljs-lite-core`):**
+  - Fixed Wave 3–4 Windows/macOS compilation and receiver brand checks (`win32/{service,shortcut}.rs`, `os_facades/service.rs`, QuickJS `RegistryKey`), replaced raw `cur` deref with `NonNull::new` in `os/sysinfo.rs`, and eliminated Windows Lite CI timing flakes in `node_compat_tier1.rs` and `fetch.rs`.
+
 ## [0.0.0-alpha.7] - 2026-12-06
 
 > **Alpha Pre-Release Notice:** `v0.0.0-alpha.7` supersedes `v0.0.0-alpha.6` (which published all 15 workspace crates to `crates.io` before hitting the isolated `vjs-lite` CycloneDX SBOM manifest bug in `.github/workflows/release.yml`), delivering matching 6-platform GitHub Release binaries, SPDX/CycloneDX SBOMs, SLSA provenance attestations, and `crates.io` packages at `0.0.0-alpha.7`. No runtime or public API changes from `v0.0.0-alpha.6`.
