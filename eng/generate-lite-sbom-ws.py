@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Prepare and verify an isolated workspace for the vjs-lite CycloneDX SBOM."""
+"""Prepare and verify an isolated workspace for the vjs-lite CycloneDX SBOM,
+and normalize CycloneDX serialNumber metadata via ensure-cdx-serial."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import tomllib
+import uuid
 from typing import Any
 
 EXCLUDED_MEMBERS: frozenset[str] = frozenset(
@@ -32,6 +36,10 @@ TOKIO_DEP_RE = re.compile(r"^(?:tokio|tokio-macros)(?:-|$)")
 SUPPORTED_DBAPI_SECTIONS: frozenset[str] = frozenset(
     {"package", "features", "dependencies", "dev-dependencies", "build-dependencies"}
 )
+CDX_SERIAL_RE = re.compile(
+    r"^urn:uuid:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+VALID_CDX_NAMES: frozenset[str] = frozenset({"vjs", "vjs-lite"})
 
 
 def repo_root_from_script() -> pathlib.Path:
@@ -260,6 +268,77 @@ def verify_workspace(
     return lock_count, node_count
 
 
+def ensure_cdx_serial(
+    cdx_json_path: pathlib.Path,
+    name: str,
+    tag: str,
+    commit: str,
+) -> str:
+    """Ensure CycloneDX JSON SBOM has a valid top-level serialNumber."""
+    if name not in VALID_CDX_NAMES:
+        raise ValueError(f"unsupported SBOM name {name!r}; expected one of {sorted(VALID_CDX_NAMES)}")
+    if not tag.strip():
+        raise ValueError("tag must be non-empty")
+    if not commit.strip():
+        raise ValueError("commit must be non-empty")
+
+    raw_text = cdx_json_path.read_text(encoding="utf-8")
+    data = json.loads(raw_text)
+    if not isinstance(data, dict):
+        raise ValueError(f"{cdx_json_path}: CycloneDX SBOM must be a JSON object")
+    if data.get("bomFormat") != "CycloneDX":
+        raise ValueError(
+            f"{cdx_json_path}: expected bomFormat == 'CycloneDX', got {data.get('bomFormat')!r}"
+        )
+    spec_version = data.get("specVersion")
+    if not isinstance(spec_version, str) or not spec_version.strip():
+        raise ValueError(f"{cdx_json_path}: missing or empty specVersion")
+
+    existing_serial = data.get("serialNumber")
+    if isinstance(existing_serial, str) and CDX_SERIAL_RE.fullmatch(existing_serial):
+        return existing_serial
+
+    deterministic_uuid = uuid.uuid5(
+        uuid.NAMESPACE_URL, f"https://vaeljs.com/sbom/{name}/{tag}/{commit}"
+    )
+    serial = f"urn:uuid:{deterministic_uuid}"
+
+    updated: dict[str, Any] = {}
+    for key, val in data.items():
+        if key == "serialNumber":
+            continue
+        updated[key] = val
+        if key == "specVersion":
+            updated["serialNumber"] = serial
+    if "serialNumber" not in updated:
+        updated["serialNumber"] = serial
+
+    payload = json.dumps(updated, indent=2) + "\n"
+    st_mode = stat.S_IMODE(cdx_json_path.stat().st_mode)
+    tmp_path: pathlib.Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=cdx_json_path.parent,
+            prefix=f".{cdx_json_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = pathlib.Path(tmp_file.name)
+            tmp_file.write(payload)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.chmod(tmp_path, st_mode)
+        os.replace(tmp_path, cdx_json_path)
+    except BaseException:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+    return serial
+
+
 def _expect_raises(fn: Any, needle: str, label: str) -> None:
     try:
         fn()
@@ -268,6 +347,167 @@ def _expect_raises(fn: Any, needle: str, label: str) -> None:
             raise AssertionError(f"{label}: expected {needle!r} in {str(exc)!r}") from exc
         return
     raise AssertionError(f"{label}: expected ValueError containing {needle!r}")
+
+
+def _test_ensure_cdx_serial(tmp_dir: pathlib.Path) -> int:
+    sample_cdx = {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "version": 1,
+        "components": [{"name": "vaeljs", "version": "0.1.0"}],
+    }
+
+    # 1. Inject deterministic serialNumber when omitted and verify idempotency.
+    cdx_a = tmp_dir / "vjs.cdx.json"
+    cdx_b = tmp_dir / "vjs-copy.cdx.json"
+    cdx_a.write_text(json.dumps(sample_cdx, indent=2) + "\n", encoding="utf-8")
+    cdx_b.write_text(json.dumps(sample_cdx, indent=2) + "\n", encoding="utf-8")
+
+    rc = main(
+        [
+            "ensure-cdx-serial",
+            str(cdx_a),
+            "--name",
+            "vjs",
+            "--tag",
+            "v0.0.0-alpha.8",
+            "--commit",
+            "deadbeef1234",
+        ]
+    )
+    assert rc == 0, f"ensure-cdx-serial CLI failed with {rc}"
+    first_bytes = cdx_a.read_text(encoding="utf-8")
+    assert first_bytes.endswith("\n"), "output JSON must end with trailing newline"
+
+    parsed = json.loads(first_bytes)
+    serial = parsed.get("serialNumber")
+    assert isinstance(serial, str) and CDX_SERIAL_RE.fullmatch(serial), (
+        f"invalid generated serialNumber: {serial!r}"
+    )
+    keys = list(parsed.keys())
+    assert keys.index("serialNumber") == keys.index("specVersion") + 1, (
+        f"serialNumber not placed immediately after specVersion: {keys}"
+    )
+
+    # Re-running on the already-updated file and on a fresh copy produces byte-identical output.
+    ensure_cdx_serial(cdx_a, "vjs", "v0.0.0-alpha.8", "deadbeef1234")
+    assert cdx_a.read_text(encoding="utf-8") == first_bytes, "second run was not byte-identical"
+    ensure_cdx_serial(cdx_b, "vjs", "v0.0.0-alpha.8", "deadbeef1234")
+    assert cdx_b.read_text(encoding="utf-8") == first_bytes, "independent run was not byte-identical"
+
+    # Different name / tag / commit must produce distinct UUIDs.
+    serial_lite = ensure_cdx_serial(
+        _write_json(tmp_dir / "diff-name.cdx.json", sample_cdx),
+        "vjs-lite",
+        "v0.0.0-alpha.8",
+        "deadbeef1234",
+    )
+    serial_tag = ensure_cdx_serial(
+        _write_json(tmp_dir / "diff-tag.cdx.json", sample_cdx),
+        "vjs",
+        "v0.0.0-alpha.9",
+        "deadbeef1234",
+    )
+    serial_commit = ensure_cdx_serial(
+        _write_json(tmp_dir / "diff-commit.cdx.json", sample_cdx),
+        "vjs",
+        "v0.0.0-alpha.8",
+        "cafebabe5678",
+    )
+    assert len({serial, serial_lite, serial_tag, serial_commit}) == 4, (
+        "distinct (name, tag, commit) inputs collided"
+    )
+
+    # 2. Preserve an existing valid serialNumber (lowercase urn:uuid: prefix, mixed-case hex) verbatim.
+    preserved_serial = "urn:uuid:12345678-1234-4234-8234-1234567890AB"
+    preserved_path = tmp_dir / "preserved.cdx.json"
+    preserved_text = (
+        json.dumps(
+            {
+                "bomFormat": "CycloneDX",
+                "specVersion": "1.5",
+                "serialNumber": preserved_serial,
+                "version": 1,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    preserved_path.write_text(preserved_text, encoding="utf-8")
+    returned = ensure_cdx_serial(preserved_path, "vjs", "v0.0.0-alpha.8", "deadbeef1234")
+    assert returned == preserved_serial, f"expected {preserved_serial!r}, got {returned!r}"
+    assert preserved_path.read_text(encoding="utf-8") == preserved_text, (
+        "existing valid serialNumber file was modified"
+    )
+
+    # 3. Replace invalid serialNumber (and uppercase URN:UUID: prefix) with deterministic UUIDv5.
+    invalid_serial_path = _write_json(
+        tmp_dir / "invalid-serial.cdx.json",
+        {**sample_cdx, "serialNumber": "not-a-urn-uuid"},
+    )
+    replaced = ensure_cdx_serial(invalid_serial_path, "vjs", "v0.0.0-alpha.8", "deadbeef1234")
+    assert replaced == serial, f"expected replacement {serial!r}, got {replaced!r}"
+    assert invalid_serial_path.read_text(encoding="utf-8") == first_bytes, (
+        "replaced invalid serialNumber file was not byte-identical to canonical output"
+    )
+
+    uppercase_urn_path = _write_json(
+        tmp_dir / "uppercase-urn.cdx.json",
+        {**sample_cdx, "serialNumber": "URN:UUID:12345678-1234-4234-8234-1234567890ab"},
+    )
+    replaced_upper = ensure_cdx_serial(
+        uppercase_urn_path, "vjs", "v0.0.0-alpha.8", "deadbeef1234"
+    )
+    assert replaced_upper == serial, f"expected replacement {serial!r}, got {replaced_upper!r}"
+    assert uppercase_urn_path.read_text(encoding="utf-8") == first_bytes, (
+        "replaced uppercase URN file was not byte-identical to canonical output"
+    )
+    assert [p for p in tmp_dir.iterdir() if p.name.endswith(".tmp")] == [], (
+        "leftover .tmp files found after atomic writes"
+    )
+
+    # 4. Fail closed on malformed/missing CycloneDX metadata.
+    missing_bom = _write_json(tmp_dir / "missing-bom.cdx.json", {"specVersion": "1.5"})
+    _expect_raises(
+        lambda: ensure_cdx_serial(missing_bom, "vjs", "v0.0.0-alpha.8", "deadbeef1234"),
+        "bomFormat",
+        "missing bomFormat",
+    )
+    wrong_bom = _write_json(
+        tmp_dir / "wrong-bom.cdx.json", {"bomFormat": "SPDX", "specVersion": "1.5"}
+    )
+    _expect_raises(
+        lambda: ensure_cdx_serial(wrong_bom, "vjs", "v0.0.0-alpha.8", "deadbeef1234"),
+        "bomFormat",
+        "non-CycloneDX bomFormat",
+    )
+    missing_spec = _write_json(tmp_dir / "missing-spec.cdx.json", {"bomFormat": "CycloneDX"})
+    _expect_raises(
+        lambda: ensure_cdx_serial(missing_spec, "vjs", "v0.0.0-alpha.8", "deadbeef1234"),
+        "specVersion",
+        "missing specVersion",
+    )
+    empty_spec = _write_json(
+        tmp_dir / "empty-spec.cdx.json", {"bomFormat": "CycloneDX", "specVersion": "  "}
+    )
+    _expect_raises(
+        lambda: ensure_cdx_serial(empty_spec, "vjs", "v0.0.0-alpha.8", "deadbeef1234"),
+        "specVersion",
+        "empty specVersion",
+    )
+    non_obj = tmp_dir / "non-obj.cdx.json"
+    non_obj.write_text("[]\n", encoding="utf-8")
+    _expect_raises(
+        lambda: ensure_cdx_serial(non_obj, "vjs", "v0.0.0-alpha.8", "deadbeef1234"),
+        "JSON object",
+        "non-object JSON",
+    )
+    return 9
+
+
+def _write_json(path: pathlib.Path, obj: Any) -> pathlib.Path:
+    path.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
+    return path
 
 
 def run_self_test(root: pathlib.Path, offline: bool = False) -> int:
@@ -317,9 +557,11 @@ def run_self_test(root: pathlib.Path, offline: bool = False) -> int:
             "Cargo.lock divergence detection",
         )
 
+        cdx_checks = _test_ensure_cdx_serial(pathlib.Path(tmp))
+
     print(
         f"generate-lite-sbom-ws: PASS ({len(info['members'])} members, "
-        f"{lock_count} lock pkgs, {node_count} resolved nodes, 3 negative checks)"
+        f"{lock_count} lock pkgs, {node_count} resolved nodes, 3 negative checks, {cdx_checks} cdx-serial checks)"
     )
     return 0
 
@@ -367,6 +609,28 @@ def main(argv: list[str] | None = None) -> int:
         help="Pass --offline to cargo metadata (for airgapped environments).",
     )
 
+    serial_p = subparsers.add_parser(
+        "ensure-cdx-serial",
+        help="Ensure a CycloneDX JSON SBOM has a valid top-level serialNumber.",
+    )
+    serial_p.add_argument("cdx_json_path", type=pathlib.Path)
+    serial_p.add_argument(
+        "--name",
+        required=True,
+        choices=sorted(VALID_CDX_NAMES),
+        help="Artifact name component for deterministic UUIDv5 derivation.",
+    )
+    serial_p.add_argument(
+        "--tag",
+        required=True,
+        help="Release tag for deterministic UUIDv5 derivation.",
+    )
+    serial_p.add_argument(
+        "--commit",
+        required=True,
+        help="Commit SHA for deterministic UUIDv5 derivation.",
+    )
+
     args = parser.parse_args(argv)
     root = (args.root or repo_root_from_script()).resolve()
 
@@ -390,6 +654,16 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"generate-lite-sbom-ws: verified ({lock_count} lock pkgs, {node_count} resolved nodes)"
         )
+        return 0
+
+    if args.command == "ensure-cdx-serial":
+        serial = ensure_cdx_serial(
+            args.cdx_json_path.resolve(),
+            name=args.name,
+            tag=args.tag,
+            commit=args.commit,
+        )
+        print(f"generate-lite-sbom-ws: serialNumber={serial} ({args.cdx_json_path})")
         return 0
 
     parser.print_help(sys.stderr)
