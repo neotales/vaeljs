@@ -626,7 +626,7 @@ pub fn set_enabled(name: &str, enabled: bool) -> Result<(), Win32Error> {
 #[cfg(target_os = "windows")]
 mod win_impl {
     use std::fs::{self, OpenOptions};
-    use std::io::Write;
+    use std::io::{Read as _, Write};
     use std::path::PathBuf;
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
