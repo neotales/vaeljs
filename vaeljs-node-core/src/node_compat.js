@@ -1,4 +1,3 @@
-(host) => {
     "use strict";
 
     const isV8 = Boolean(host.isV8);

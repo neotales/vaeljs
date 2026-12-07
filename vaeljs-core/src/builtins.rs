@@ -313,9 +313,27 @@ pub(crate) fn vael_shim() -> String {
             &js_string(vaeljs_builtins::os::platform()),
         )
         .replace(OS_ARCH_TOKEN, &js_string(vaeljs_builtins::os::arch()))
-        .replace(ASSERT_IMPL_TOKEN, vaeljs_builtins::assert::FACTORY_SOURCE)
-        .replace(PATH_IMPL_TOKEN, vaeljs_builtins::path::FACTORY_SOURCE)
-        .replace(TEST_IMPL_TOKEN, vaeljs_builtins::test::FACTORY_SOURCE)
+        .replace(
+            ASSERT_IMPL_TOKEN,
+            &format!(
+                "const assert = (\n{}\n)({{\n        isNativePromise: Deno.core.isPromise,\n        observePromise: cryptoOps.op_vael_assert_observe_promise,\n    }});",
+                vaeljs_builtins::assert::FACTORY_SOURCE,
+            ),
+        )
+        .replace(
+            PATH_IMPL_TOKEN,
+            &format!(
+                "const path = (\n{}\n)({{\n        isWindows: pathOps.op_vael_path_is_windows(),\n        readCwd: pathOps.op_vael_path_cwd,\n    }});",
+                vaeljs_builtins::path::FACTORY_SOURCE,
+            ),
+        )
+        .replace(
+            TEST_IMPL_TOKEN,
+            &format!(
+                "const testHarness = (\n{}\n)({{\n        isNativePromise: coreIsPromise,\n        observePromise: cryptoOps.op_vael_assert_observe_promise,\n        print: testCore.print,\n        createTimer: coreCreateTimer,\n        cancelTimer: coreCancelTimer,\n        setUnhandledRejectionHandler: testCore.setUnhandledPromiseRejectionHandler,\n        eventLoopHasMoreWork: testCore.eventLoopHasMoreWork,\n    }});",
+                vaeljs_builtins::test::FACTORY_SOURCE,
+            ),
+        )
         .replace(
             FS_ACL_IMPL_TOKEN,
             &format!("const fsAcl = (\n{FS_ACL_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"),

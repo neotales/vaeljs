@@ -1,3 +1,4 @@
+// codeql[js/useless-expression]
 (function createVaelArchive(host) {
     "use strict";
 

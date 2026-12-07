@@ -121,7 +121,6 @@
                     const b = view[offset];
                     if ((b & 0xc0) !== 0x80) {
                         out += host.bufferEncode(this.lastChar.subarray(0, have), "utf8");
-                        have = 0;
                         this.lastNeed = 0;
                         this.lastTotal = 0;
                         this.lastChar.fill(0);

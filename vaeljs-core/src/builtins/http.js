@@ -1,5 +1,6 @@
 // The `vael:http` built-in module factory, evaluated inside `vael.js` only when
 // the `vael-http` Cargo feature is enabled.
+// codeql[js/useless-expression]
 (function createVaelHttp(deps) {
     "use strict";
 

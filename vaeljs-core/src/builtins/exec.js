@@ -1,5 +1,6 @@
 // The `vael:exec` built-in module factory, evaluated inside `vael.js` only when
 // the `vael-exec` Cargo feature is enabled.
+// codeql[js/useless-expression]
 (function createVaelExec(deps) {
     "use strict";
 

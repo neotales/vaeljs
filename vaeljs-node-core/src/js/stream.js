@@ -1070,11 +1070,11 @@
         let cDone = !willEmitClose || isClosed;
         const onEnd = () => {
             rDone = true;
-            if (rDone && wDone && cDone) finish();
+            if (wDone && cDone) finish();
         };
         const onFinish = () => {
             wDone = true;
-            if (rDone && wDone && cDone) finish();
+            if (rDone && cDone) finish();
         };
         const onError = (err) => finish(err || new makeError("Stream error"));
         const onClose = () => {

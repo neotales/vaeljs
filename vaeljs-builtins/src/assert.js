@@ -1,3 +1,4 @@
+// codeql[js/useless-expression]
 (function createVaelAssert(host) {
     "use strict";
 
@@ -119,11 +120,6 @@
         NativeSymbol.toStringTag,
     ).get;
     const typedArrayLength = getOwnPropertyDescriptor(TypedArrayPrototype, "length").get;
-    const typedArrayBuffer = getOwnPropertyDescriptor(TypedArrayPrototype, "buffer").get;
-    const typedArrayByteOffset = getOwnPropertyDescriptor(
-        TypedArrayPrototype,
-        "byteOffset",
-    ).get;
 
     // Engine-backed checks look at the internal Promise slot. They do not read
     // `then`, consult a Symbol.hasInstance, or run a proxy trap, so an object

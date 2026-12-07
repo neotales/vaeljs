@@ -74,6 +74,7 @@ use crate::error::{NodeCoreError, NodeCoreErrorCode, map_io_error};
 /// - `host.dnsUdpQuery(hostname: string, rrtype: string, servers?: string[]) -> Promise<Array<any>>`: Wire DNS query backed by [`crate::net::build_dns_query`] and [`crate::net::parse_dns_response`].
 /// - `host.dnsGetServers?() -> string[]`: Optional host DNS server list.
 pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
+    "(host) => {\n",
     include_str!("node_compat.js"),
     "\n",
     include_str!("js/events.js"),

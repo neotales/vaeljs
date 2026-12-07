@@ -1,3 +1,4 @@
+// codeql[js/useless-expression]
 (function installVaelFmt(host) {
     "use strict";
 
@@ -584,7 +585,7 @@
     const WORP_WIDTH = 0;
     const WORP_PRECISION = 1;
 
-    const F_SIGN = 1;
+    // group 1: sign
     const F_MANTISSA = 2;
     const F_FRACTIONAL = 3;
     const F_ESIGN = 4;

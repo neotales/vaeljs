@@ -3336,21 +3336,11 @@
     // wrapped in its own scope so its captured intrinsics do not collide with the
     // other built-in modules.
     const pathOps = Deno.core.ops;
-    const path = (
-        // __VAEL_PATH_IMPL__
-    )({
-        // Capture the op functions once before user code runs; replacing a
-        // property on `Deno.core.ops` later must not change what path calls.
-        isWindows: pathOps.op_vael_path_is_windows(),
-        readCwd: pathOps.op_vael_path_cwd,
-    });
+    // Capture the op functions once before user code runs; replacing a
+    // property on `Deno.core.ops` later must not change what path calls.
+    // __VAEL_PATH_IMPL__
 
-    const assert = (
-        // __VAEL_ASSERT_IMPL__
-    )({
-        isNativePromise: Deno.core.isPromise,
-        observePromise: cryptoOps.op_vael_assert_observe_promise,
-    });
+    // __VAEL_ASSERT_IMPL__
     // __VAEL_ANSI_IMPL__
     // __VAEL_ARCHIVE_IMPL__
     // __VAEL_SLICES_IMPL__
@@ -3365,17 +3355,7 @@
     const coreIsPromise = testCore.isPromise;
     const coreCreateTimer = testCore.createTimer;
     const coreCancelTimer = testCore.cancelTimer;
-    const testHarness = (
-        // __VAEL_TEST_IMPL__
-    )({
-        isNativePromise: coreIsPromise,
-        observePromise: cryptoOps.op_vael_assert_observe_promise,
-        print: testCore.print,
-        createTimer: coreCreateTimer,
-        cancelTimer: coreCancelTimer,
-        setUnhandledRejectionHandler: testCore.setUnhandledPromiseRejectionHandler,
-        eventLoopHasMoreWork: testCore.eventLoopHasMoreWork,
-    });
+    // __VAEL_TEST_IMPL__
     const testModule = testHarness.module;
     const testEnsureHandler = testHarness.ensureHandler;
 

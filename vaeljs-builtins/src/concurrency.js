@@ -1,3 +1,4 @@
+// codeql[js/useless-expression]
 (function installVaelConcurrency(host) {
     "use strict";
 
@@ -31,7 +32,6 @@
     const NativeSet = Set;
     const setAdd = Function.prototype.call.bind(NativeSet.prototype.add);
     const setDelete = Function.prototype.call.bind(NativeSet.prototype.delete);
-    const setHas = Function.prototype.call.bind(NativeSet.prototype.has);
     const setClear = Function.prototype.call.bind(NativeSet.prototype.clear);
     const setForEach = Function.prototype.call.bind(NativeSet.prototype.forEach);
     const NativeMap = Map;

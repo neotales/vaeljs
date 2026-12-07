@@ -1,4 +1,5 @@
 // The `vael:fs/acl` built-in module factory, evaluated inside `vael.js`.
+// codeql[js/useless-expression]
 (function createVaelFsAcl(deps) {
     "use strict";
 

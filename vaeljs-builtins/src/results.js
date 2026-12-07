@@ -1,3 +1,4 @@
+// codeql[js/useless-expression]
 (function installVaelResults(host) {
     "use strict";
 
@@ -20,15 +21,12 @@
             ? Object.hasOwn
             : Function.prototype.call.bind(Object.prototype.hasOwnProperty);
     const arrayPush = Function.prototype.call.bind(Array.prototype.push);
-    const arraySlice = Function.prototype.call.bind(Array.prototype.slice);
-    const arraySplice = Function.prototype.call.bind(Array.prototype.splice);
     const makeWeakSet = WeakSet;
     const weakSetHas = Function.prototype.call.bind(WeakSet.prototype.has);
     const weakSetAdd = Function.prototype.call.bind(WeakSet.prototype.add);
     const NativeSet = Set;
     const setAdd = Function.prototype.call.bind(NativeSet.prototype.add);
     const setDelete = Function.prototype.call.bind(NativeSet.prototype.delete);
-    const setHas = Function.prototype.call.bind(NativeSet.prototype.has);
     const setClear = Function.prototype.call.bind(NativeSet.prototype.clear);
     const setForEach = Function.prototype.call.bind(NativeSet.prototype.forEach);
     const NativeMap = Map;

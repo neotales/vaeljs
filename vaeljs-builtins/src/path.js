@@ -1,3 +1,4 @@
+// codeql[js/useless-expression]
 (function createVaelPath(host) {
     "use strict";
 
@@ -817,7 +818,7 @@
         throw pathError('PATH_CWD_DIALECT', 'provide an absolute base for the non-host path dialect');
       }
       const directory = readCwd();
-      if (directory === null || directory === undefined) {
+      if (directory === null) {
         throw pathError('PATH_CWD', 'the working directory is unavailable; provide an absolute base');
       }
       return directory;

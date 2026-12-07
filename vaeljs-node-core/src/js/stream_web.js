@@ -78,7 +78,7 @@
                 s.callPullIfNeeded();
                 return;
             }
-            let chunkSize = 1;
+            let chunkSize;
             try {
                 chunkSize = Number(s.sizeAlgorithm(chunk));
                 if (!numberIsFinite(chunkSize) || chunkSize < 0) {

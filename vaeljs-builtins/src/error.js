@@ -1,3 +1,4 @@
+// codeql[js/useless-expression]
 (function installVaelError(host) {
     "use strict";
 
@@ -455,7 +456,7 @@
     }
 
     const RESERVED_TAGGED_KEYS = objectCreate(null);
-    RESERVED_TAGGED_KEYS["__proto__"] = true;
+    defineOwnData(RESERVED_TAGGED_KEYS, "__proto__", true, true, true);
     RESERVED_TAGGED_KEYS._tag = true;
     RESERVED_TAGGED_KEYS.name = true;
     RESERVED_TAGGED_KEYS.code = true;

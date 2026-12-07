@@ -454,6 +454,7 @@ test("shamirSplit and shamirCombine split, reconstruct, and enforce validation",
 
 test("Uint8Array RAB views, detached buffers, and hostile prototypes are handled safely", () => {
     const key = generateEnvelopeKey();
+    // codeql[js/superfluous-trailing-arguments]
     const rab = new ArrayBuffer(4, { maxByteLength: 16 });
     const tracked = new Uint8Array(rab);
     tracked.set([10, 20, 30, 40]);

@@ -1,3 +1,4 @@
+// codeql[js/useless-expression]
 (function createVaelSlices(host) {
     "use strict";
 

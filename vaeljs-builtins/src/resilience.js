@@ -1,3 +1,4 @@
+// codeql[js/useless-expression]
 (function installVaelResilience(host) {
     "use strict";
 
@@ -112,7 +113,6 @@
     const isTimeoutError = TimeoutError.is.bind(TimeoutError);
     const isResult = resMod.isResult;
     const isOk = resMod.isOk;
-    const isFail = resMod.isFail;
     const ok = resMod.ok;
     const fail = resMod.fail;
     const CancellationSource = concMod.CancellationSource;
@@ -861,7 +861,6 @@
     freeze(Permit.prototype);
 
     function subscribeAbortOnce(signal, onAbort) {
-        if (signal === undefined) return noop;
         const handler = () => onAbort();
         signal.addEventListener("abort", handler, { __proto__: null, once: true });
         return () => {

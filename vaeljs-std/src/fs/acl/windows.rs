@@ -275,21 +275,45 @@ fn read_dacl_from_handle(handle: HANDLE) -> Result<Vec<WindowsAce>, AclError> {
         let inherited = (u32::from(header.AceFlags) & INHERITED_ACE) != 0;
         let ace_type = u32::from(header.AceType);
         if ace_type == ACCESS_ALLOWED_ACE_TYPE {
-            // SAFETY: `AceType == ACCESS_ALLOWED_ACE_TYPE` guarantees `ACCESS_ALLOWED_ACE` layout.
-            let ace = unsafe { &*ace_ptr.cast::<ACCESS_ALLOWED_ACE>() };
-            let sid = (&raw const ace.SidStart).cast::<c_void>().cast_mut();
+            if usize::from(header.AceSize) < core::mem::size_of::<ACCESS_ALLOWED_ACE>() {
+                return Err(AclError::io("truncated Windows ACE in DACL", None));
+            }
+            // SAFETY: `AceType == ACCESS_ALLOWED_ACE_TYPE` and `AceSize >= size_of::<ACCESS_ALLOWED_ACE>()`
+            // guarantee a valid `ACCESS_ALLOWED_ACE` header, `Mask`, and trailing variable-length SID
+            // starting at `SidStart` within the Win32-allocated ACE.
+            let (mask, sid) = unsafe {
+                let ace = ace_ptr.cast::<ACCESS_ALLOWED_ACE>();
+                let mask = (&raw const (*ace).Mask).read();
+                let sid = ace_ptr
+                    .cast::<u8>()
+                    .add(core::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart))
+                    .cast::<c_void>();
+                (mask, sid)
+            };
             let principal = sid_to_string(sid)?;
             aces.push(WindowsAce {
-                entry: entry_from_mask(principal, true, ace.Mask),
+                entry: entry_from_mask(principal, true, mask),
                 inherited,
             });
         } else if ace_type == ACCESS_DENIED_ACE_TYPE {
-            // SAFETY: `AceType == ACCESS_DENIED_ACE_TYPE` guarantees `ACCESS_DENIED_ACE` layout.
-            let ace = unsafe { &*ace_ptr.cast::<ACCESS_DENIED_ACE>() };
-            let sid = (&raw const ace.SidStart).cast::<c_void>().cast_mut();
+            if usize::from(header.AceSize) < core::mem::size_of::<ACCESS_DENIED_ACE>() {
+                return Err(AclError::io("truncated Windows ACE in DACL", None));
+            }
+            // SAFETY: `AceType == ACCESS_DENIED_ACE_TYPE` and `AceSize >= size_of::<ACCESS_DENIED_ACE>()`
+            // guarantee a valid `ACCESS_DENIED_ACE` header, `Mask`, and trailing variable-length SID
+            // starting at `SidStart` within the Win32-allocated ACE.
+            let (mask, sid) = unsafe {
+                let ace = ace_ptr.cast::<ACCESS_DENIED_ACE>();
+                let mask = (&raw const (*ace).Mask).read();
+                let sid = ace_ptr
+                    .cast::<u8>()
+                    .add(core::mem::offset_of!(ACCESS_DENIED_ACE, SidStart))
+                    .cast::<c_void>();
+                (mask, sid)
+            };
             let principal = sid_to_string(sid)?;
             aces.push(WindowsAce {
-                entry: entry_from_mask(principal, false, ace.Mask),
+                entry: entry_from_mask(principal, false, mask),
                 inherited,
             });
         }

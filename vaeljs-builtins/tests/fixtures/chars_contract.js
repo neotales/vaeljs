@@ -26,10 +26,6 @@ function is(actual, label) {
     if (actual !== true) fail(`${label}: expected true, got ${String(actual)}`);
 }
 
-function isNot(actual, label) {
-    if (actual !== false) fail(`${label}: expected false, got ${String(actual)}`);
-}
-
 const registry = Vael.getBuiltInModule("__CHARS_REGISTRY_KEY__");
 
 // The registry exposes one frozen object with exactly the exported functions.

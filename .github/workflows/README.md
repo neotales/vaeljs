@@ -361,8 +361,11 @@ Jobs:
 - **gitleaks (`gitleaks` `8.30.1`, SHA-256 verified)**: Scans PR commit ranges
   (`PR_BASE_SHA..PR_HEAD_SHA`) on pull requests or full git history otherwise, using `.gitleaks.toml`.
 - **codeql**: Runs CodeQL (`security-extended,security-and-quality`) for `rust`
-  and `javascript-typescript`, caching Cargo registry/git and `target/debug/build/gn_out`
-  for the `rust` leg via `actions/cache`.
+  and `javascript-typescript`, loading `.github/codeql/codeql-config.yml`
+  (`paths-ignore: fuzz/**, **/tests/**, tests/**`) so all production source
+  remains under `security-extended,security-and-quality`, while caching Cargo
+  registry/git and `target/debug/build/gn_out` for the `rust` leg via
+  `actions/cache`.
 - **workflow-lint**: Downloads SHA-256 verified `actionlint` (`1.7.12`) and runs
   `actionlint .github/workflows/*.yml` plus `zizmor --min-severity medium .github/workflows` (`zizmor@1.33.1`).
 

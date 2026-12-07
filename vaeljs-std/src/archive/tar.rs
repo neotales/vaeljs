@@ -771,7 +771,7 @@ fn build_ustar_header(
 
 fn write_octal(dst: &mut [u8], val: u64) {
     let digits = dst.len() - 1;
-    let formatted = format!("{val:0width$o}", width = digits);
+    let formatted = format!("{:0width$o}", val, width = digits);
     let bytes = formatted.as_bytes();
     let start = bytes.len().saturating_sub(digits);
     dst[..digits].copy_from_slice(&bytes[start..]);
