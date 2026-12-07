@@ -28,7 +28,7 @@ categories = ["compilers", "web-programming"]
 # what the command advertises. Cargo features are additive and unify across the
 # dependency graph: a feature is present whenever any dependent enables it.
 # Selection is compile-time surface selection, not a sandbox.
-default = ["timers", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-console", "vael-crypto", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-fs", "vael-os", "vael-path", "vael-resilience", "vael-results", "vael-slices", "vael-ssh", "vael-strings", "vael-template", "vael-test", "vael-uuid", "vael-win32", "node-compat", "typescript", "remote", "npm"]
+default = ["timers", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-console", "vael-crypto", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-fs", "vael-linux", "vael-os", "vael-os-facades", "vael-path", "vael-resilience", "vael-results", "vael-slices", "vael-ssh", "vael-strings", "vael-template", "vael-test", "vael-unix", "vael-uuid", "vael-win32", "node-compat", "typescript", "remote", "npm"]
 # Zero-Tokio native `TimerQueue` backing `vael:concurrency` (`sleep`, `timeout`)
 # and `vael:resilience` on non-`wasm32` targets.
 timers = []
@@ -59,6 +59,12 @@ vael-console = ["dep:vaeljs-builtins", "vaeljs-builtins/console"]
 # introspection list entry. This enables `vaeljs-std/crypto`;
 # `--no-default-features` keeps it and all RustCrypto crates out.
 vael-crypto = ["dep:vaeljs-std", "vaeljs-std/crypto"]
+# Pure-Rust XML and binary `bplist00` property list codec (`vael:darwin/plist`)
+# backed by `vaeljs-std/darwin-plist` (zero `unsafe`, zero Tokio, zero `libc`).
+vael-darwin-plist = ["dep:vaeljs-std", "vaeljs-std/darwin-plist"]
+# All 3 `vael:darwin/*` modules backed by `vaeljs-std/darwin` (zero Tokio;
+# async ops use `HostReactor`).
+vael-darwin = ["vael-darwin-plist", "dep:vaeljs-std", "vaeljs-std/darwin", "dep:zeroize"]
 # The shared `dotenv` (`vael:dotenv`) pure dotenv parser, document builder, and
 # expansion module backed by `vaeljs-std/dotenv`. `--no-default-features` keeps
 # it out.
@@ -82,15 +88,24 @@ vael-fetch = ["dep:vaeljs-std", "vaeljs-std/fetch", "dep:serde_json"]
 # `vael:fmt/inspect`, `vael:fmt/printf`, `vael:fmt/strip-ansi-code`) formatting,
 # inspection, and stdout helpers. Enables `vaeljs-builtins/fmt`.
 vael-fmt = ["dep:vaeljs-builtins", "vaeljs-builtins/fmt"]
+# Both `vael:freebsd/*` modules backed by `vaeljs-std/freebsd` (zero Tokio; async
+# ops use `HostReactor`).
+vael-freebsd = ["dep:vaeljs-std", "vaeljs-std/freebsd"]
 # The shared `fs` (`vael:fs`) core filesystem operations, native registry object,
 # native module declaration, and introspection list entry. This enables
 # `vaeljs-std/fs` (and its fallible `getrandom` dependency); `--no-default-features`
 # keeps all of them out.
 vael-fs = ["dep:vaeljs-std", "vaeljs-std/fs"]
+# All 4 `vael:linux/*` modules backed by `vaeljs-std/linux` (zero Tokio; async
+# ops use `HostReactor`).
+vael-linux = ["dep:vaeljs-std", "vaeljs-std/linux", "dep:zeroize"]
 # The shared `os` (`vael:os`, `vael:os/dirs`) build constants, host release
 # metadata, XDG base dirs, and .NET SpecialFolder bindings backed by
 # `vaeljs-builtins/os` and `vaeljs-std/os`.
 vael-os = ["dep:vaeljs-builtins", "vaeljs-builtins/os", "dep:vaeljs-std", "vaeljs-std/os"]
+# Cross-platform OS facade modules (`vael:os/keyring`, `vael:os/service`) backed
+# by `vaeljs-std/platform-facades` (zero Tokio; async ops use `HostReactor`).
+vael-os-facades = ["dep:vaeljs-std", "vaeljs-std/platform-facades", "dep:zeroize"]
 # The shared `path` (`vael:path`) lexical path implementation, host cwd helper,
 # and ESM wrapper. Enables `vaeljs-builtins/path`.
 vael-path = ["dep:vaeljs-builtins", "vaeljs-builtins/path"]
@@ -121,6 +136,9 @@ vael-template = ["dep:vaeljs-std", "vaeljs-std/template", "dep:serde_json"]
 # The shared `test` module, its host hooks, and `Runtime::run_tests`. This
 # enables the optional `vaeljs-builtins` dependency and its `test` module.
 vael-test = ["dep:vaeljs-builtins", "vaeljs-builtins/test"]
+# All 3 `vael:unix/*` POSIX modules backed by `vaeljs-std/unix` (zero Tokio;
+# async ops use `HostReactor`).
+vael-unix = ["dep:vaeljs-std", "vaeljs-std/unix"]
 # The shared `uuid` (`vael:uuid`, `vael:uuid/v4`, `vael:uuid/v7`) Rust logic,
 # native registry objects, native module declarations, and introspection list
 # entries. This enables `vaeljs-builtins/uuid` (and its fallible `getrandom` +
@@ -226,14 +244,19 @@ required-features = [
     "vael-concurrency",
     "vael-console",
     "vael-crypto",
+    "vael-darwin",
+    "vael-darwin-plist",
     "vael-dotenv",
     "vael-env",
     "vael-error",
     "vael-exec",
     "vael-fetch",
     "vael-fmt",
+    "vael-freebsd",
     "vael-fs",
+    "vael-linux",
     "vael-os",
+    "vael-os-facades",
     "vael-path",
     "vael-resilience",
     "vael-results",
@@ -242,6 +265,7 @@ required-features = [
     "vael-strings",
     "vael-template",
     "vael-test",
+    "vael-unix",
     "vael-uuid",
     "vael-win32",
     "node-compat",

@@ -1065,6 +1065,16 @@ impl Runtime {
         extensions.push(crate::messaging::vaeljs_amqp::init());
         #[cfg(feature = "vael-template")]
         extensions.push(crate::template::vaeljs_template::init());
+        #[cfg(feature = "vael-unix")]
+        extensions.push(crate::platform_os::unix::vaeljs_unix::init());
+        #[cfg(feature = "vael-linux")]
+        extensions.push(crate::platform_os::linux::vaeljs_linux::init());
+        #[cfg(feature = "vael-darwin")]
+        extensions.push(crate::platform_os::darwin::vaeljs_darwin::init());
+        #[cfg(feature = "vael-freebsd")]
+        extensions.push(crate::platform_os::freebsd::vaeljs_freebsd::init());
+        #[cfg(feature = "vael-os-facades")]
+        extensions.push(crate::platform_os::os_facades::vaeljs_os_facades::init());
         #[cfg(feature = "vael-win32")]
         extensions.push(crate::win32::vaeljs_win32::init());
         #[cfg(feature = "node-compat")]

@@ -89,6 +89,8 @@ pub(super) struct VaelState {
     #[cfg(any(
         feature = "vael-archive",
         feature = "vael-crypto",
+        feature = "vael-darwin",
+        feature = "vael-darwin-plist",
         feature = "vael-exec",
         feature = "vael-fetch",
         feature = "vael-fs",
@@ -97,7 +99,14 @@ pub(super) struct VaelState {
         feature = "vael-win32-pe",
         feature = "node-compat",
         feature = "virtual-fs",
-        all(feature = "vael-os", not(target_arch = "wasm32"))
+        all(
+            not(target_arch = "wasm32"),
+            any(
+                feature = "vael-linux",
+                feature = "vael-os",
+                feature = "vael-os-facades"
+            )
+        )
     ))]
     pub(super) shared_array_buffer_class_id: Option<rquickjs::qjs::JSClassID>,
     /// The frozen public `vael:exec` object, when the feature is selected.
@@ -156,7 +165,14 @@ pub(super) struct VaelState {
             feature = "vael-os",
             feature = "vael-path",
             feature = "vael-template",
-            all(feature = "vael-win32", not(target_arch = "wasm32"))
+            all(
+                not(target_arch = "wasm32"),
+                any(
+                    feature = "vael-darwin",
+                    feature = "vael-darwin-plist",
+                    feature = "vael-win32"
+                )
+            )
         )),
         allow(dead_code)
     )]
@@ -170,6 +186,8 @@ pub(super) struct VaelState {
     #[cfg(any(
         feature = "vael-archive",
         feature = "vael-crypto",
+        feature = "vael-darwin",
+        feature = "vael-darwin-plist",
         feature = "vael-exec",
         feature = "vael-fetch",
         feature = "vael-fs",
@@ -178,7 +196,14 @@ pub(super) struct VaelState {
         feature = "vael-win32-pe",
         feature = "node-compat",
         feature = "virtual-fs",
-        all(feature = "vael-os", not(target_arch = "wasm32"))
+        all(
+            not(target_arch = "wasm32"),
+            any(
+                feature = "vael-linux",
+                feature = "vael-os",
+                feature = "vael-os-facades"
+            )
+        )
     ))]
     pub(super) typed_array_byte_length: Option<Persistent<Function<'static>>>,
     /// The frozen public `vael:os` object, when the feature is selected.
@@ -281,6 +306,41 @@ pub(super) struct VaelState {
     /// The frozen public `vael:uuid/v7` object, when the feature is selected.
     #[cfg(feature = "vael-uuid")]
     pub(super) uuid_v7: Option<Persistent<Object<'static>>>,
+    /// Captured `Date` constructor for pure-Rust `vael:darwin/plist`.
+    #[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
+    pub(super) plist_date_ctor: Option<Persistent<Function<'static>>>,
+    /// Captured `Date.prototype.getTime` for pure-Rust `vael:darwin/plist`.
+    #[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
+    pub(super) plist_date_get_time: Option<Persistent<Function<'static>>>,
+    /// Frozen `vael:darwin/plist` object, when `vael-darwin-plist` or `vael-darwin` is enabled.
+    #[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
+    pub(super) darwin_plist: Option<Persistent<Object<'static>>>,
+    #[cfg(all(feature = "vael-darwin", not(target_arch = "wasm32")))]
+    pub(super) darwin_keychain: Option<Persistent<Object<'static>>>,
+    #[cfg(all(feature = "vael-darwin", not(target_arch = "wasm32")))]
+    pub(super) darwin_launchd: Option<Persistent<Object<'static>>>,
+    #[cfg(all(feature = "vael-freebsd", not(target_arch = "wasm32")))]
+    pub(super) freebsd_jails: Option<Persistent<Object<'static>>>,
+    #[cfg(all(feature = "vael-freebsd", not(target_arch = "wasm32")))]
+    pub(super) freebsd_rc: Option<Persistent<Object<'static>>>,
+    #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+    pub(super) linux_keyring: Option<Persistent<Object<'static>>>,
+    #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+    pub(super) linux_libsecret: Option<Persistent<Object<'static>>>,
+    #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+    pub(super) linux_mounts: Option<Persistent<Object<'static>>>,
+    #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+    pub(super) linux_systemd: Option<Persistent<Object<'static>>>,
+    #[cfg(all(feature = "vael-os-facades", not(target_arch = "wasm32")))]
+    pub(super) os_keyring: Option<Persistent<Object<'static>>>,
+    #[cfg(all(feature = "vael-os-facades", not(target_arch = "wasm32")))]
+    pub(super) os_service: Option<Persistent<Object<'static>>>,
+    #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+    pub(super) unix_rlimit: Option<Persistent<Object<'static>>>,
+    #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+    pub(super) unix_signals: Option<Persistent<Object<'static>>>,
+    #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+    pub(super) unix_user: Option<Persistent<Object<'static>>>,
     /// The frozen public `vael:win32/pe` object, when `vael-win32-pe` or `vael-win32` is selected.
     #[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
     pub(super) win32_pe: Option<Persistent<Object<'static>>>,
@@ -418,6 +478,8 @@ pub(super) fn install<'js>(
     #[cfg(any(
         feature = "vael-archive",
         feature = "vael-crypto",
+        feature = "vael-darwin",
+        feature = "vael-darwin-plist",
         feature = "vael-exec",
         feature = "vael-fetch",
         feature = "vael-fs",
@@ -426,7 +488,14 @@ pub(super) fn install<'js>(
         feature = "vael-win32-pe",
         feature = "node-compat",
         feature = "virtual-fs",
-        all(feature = "vael-os", not(target_arch = "wasm32"))
+        all(
+            not(target_arch = "wasm32"),
+            any(
+                feature = "vael-linux",
+                feature = "vael-os",
+                feature = "vael-os-facades"
+            )
+        )
     ))]
     let shared_array_buffer_class_id: Option<rquickjs::qjs::JSClassID> = {
         let sab_val: Value<'js> = ctx.eval(
@@ -477,6 +546,8 @@ pub(super) fn install<'js>(
     #[cfg(any(
         feature = "vael-archive",
         feature = "vael-crypto",
+        feature = "vael-darwin",
+        feature = "vael-darwin-plist",
         feature = "vael-exec",
         feature = "vael-fetch",
         feature = "vael-fs",
@@ -485,7 +556,14 @@ pub(super) fn install<'js>(
         feature = "vael-win32-pe",
         feature = "node-compat",
         feature = "virtual-fs",
-        all(feature = "vael-os", not(target_arch = "wasm32"))
+        all(
+            not(target_arch = "wasm32"),
+            any(
+                feature = "vael-linux",
+                feature = "vael-os",
+                feature = "vael-os-facades"
+            )
+        )
     ))]
     let typed_array_byte_length: Persistent<Function<'static>> = {
         let uint8_ctor: Object<'js> = ctx.globals().get("Uint8Array")?;
@@ -595,6 +673,101 @@ pub(super) fn install<'js>(
     )?;
     #[cfg(feature = "vael-uuid")]
     let uuid_objects = super::uuid::objects(ctx)?;
+    #[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
+    let (plist_date_ctor, plist_date_get_time): (
+        Persistent<Function<'static>>,
+        Persistent<Function<'static>>,
+    ) = {
+        let date_obj: Object<'js> = ctx.globals().get("Date")?;
+        let date_ctor: Function<'js> = ctx.eval("((D) => (ms) => new D(ms))(Date)")?;
+        let date_proto: Object<'js> = date_obj.get("prototype")?;
+        let get_time: Function<'js> = date_proto.get("getTime")?;
+        (
+            Persistent::save(ctx, date_ctor),
+            Persistent::save(ctx, get_time),
+        )
+    };
+    #[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
+    let darwin_plist: Option<Object<'js>> =
+        Some(super::platform_os::darwin_plist::plist_object(ctx)?);
+    #[cfg(all(feature = "vael-darwin", not(target_arch = "wasm32")))]
+    let darwin_keychain: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::platform_os::darwin::keychain_object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "vael-darwin", not(target_arch = "wasm32")))]
+    let darwin_launchd: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::platform_os::darwin::launchd_object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "vael-freebsd", not(target_arch = "wasm32")))]
+    let freebsd_jails: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::platform_os::freebsd::jails_object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "vael-freebsd", not(target_arch = "wasm32")))]
+    let freebsd_rc: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::platform_os::freebsd::rc_object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+    let linux_keyring: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::platform_os::linux::keyring_object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+    let linux_libsecret: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::platform_os::linux::libsecret_object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+    let linux_mounts: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::platform_os::linux::mounts_object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+    let linux_systemd: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::platform_os::linux::systemd_object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "vael-os-facades", not(target_arch = "wasm32")))]
+    let os_keyring: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::platform_os::os_facades::keyring_object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "vael-os-facades", not(target_arch = "wasm32")))]
+    let os_service: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::platform_os::os_facades::service_object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+    let unix_rlimit: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::platform_os::unix::rlimit_object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+    let unix_signals: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::platform_os::unix::signals_object(ctx)?)
+    } else {
+        None
+    };
+    #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+    let unix_user: Option<Object<'js>> = if !in_virtual_fs {
+        Some(super::platform_os::unix::user_object(ctx)?)
+    } else {
+        None
+    };
     #[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
     let win32_pe: Option<Object<'js>> = Some(super::win32::pe_object(ctx)?);
     #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
@@ -650,12 +823,17 @@ pub(super) fn install<'js>(
             feature = "vael-concurrency",
             feature = "vael-console",
             feature = "vael-crypto",
+            feature = "vael-darwin",
+            feature = "vael-darwin-plist",
             feature = "vael-error",
             feature = "vael-exec",
             feature = "vael-fetch",
             feature = "vael-fmt",
+            feature = "vael-freebsd",
             feature = "vael-fs",
+            feature = "vael-linux",
             feature = "vael-os",
+            feature = "vael-os-facades",
             feature = "vael-path",
             feature = "vael-resilience",
             feature = "vael-results",
@@ -664,6 +842,7 @@ pub(super) fn install<'js>(
             feature = "vael-strings",
             feature = "vael-template",
             feature = "vael-test",
+            feature = "vael-unix",
             feature = "vael-uuid",
             feature = "vael-win32",
             feature = "vael-win32-pe",
@@ -705,6 +884,21 @@ pub(super) fn install<'js>(
     #[cfg(feature = "vael-crypto")]
     if crypto.is_some() {
         list.set(index, super::crypto::SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "vael-darwin", not(target_arch = "wasm32")))]
+    if darwin_keychain.is_some() {
+        list.set(index, super::platform_os::darwin::KEYCHAIN_SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "vael-darwin", not(target_arch = "wasm32")))]
+    if darwin_launchd.is_some() {
+        list.set(index, super::platform_os::darwin::LAUNCHD_SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
+    if darwin_plist.is_some() {
+        list.set(index, super::platform_os::darwin_plist::PLIST_SPECIFIER)?;
         index += 1;
     }
     #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
@@ -754,6 +948,16 @@ pub(super) fn install<'js>(
         list.set(index, vaeljs_builtins::fmt::STRIP_ANSI_CODE_SPECIFIER)?;
         index += 1;
     }
+    #[cfg(all(feature = "vael-freebsd", not(target_arch = "wasm32")))]
+    if freebsd_jails.is_some() {
+        list.set(index, super::platform_os::freebsd::JAILS_SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "vael-freebsd", not(target_arch = "wasm32")))]
+    if freebsd_rc.is_some() {
+        list.set(index, super::platform_os::freebsd::RC_SPECIFIER)?;
+        index += 1;
+    }
     #[cfg(all(feature = "vael-fs", not(feature = "virtual-fs")))]
     if fs.is_some() {
         list.set(index, vaeljs_std::fs::SPECIFIER)?;
@@ -774,6 +978,26 @@ pub(super) fn install<'js>(
         list.set(index, super::fs_acl::SPECIFIER)?;
         index += 1;
     }
+    #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+    if linux_keyring.is_some() {
+        list.set(index, super::platform_os::linux::KEYRING_SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+    if linux_libsecret.is_some() {
+        list.set(index, super::platform_os::linux::LIBSECRET_SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+    if linux_mounts.is_some() {
+        list.set(index, super::platform_os::linux::MOUNTS_SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+    if linux_systemd.is_some() {
+        list.set(index, super::platform_os::linux::SYSTEMD_SPECIFIER)?;
+        index += 1;
+    }
     #[cfg(feature = "vael-os")]
     if os.is_some() {
         list.set(index, super::os::SPECIFIER)?;
@@ -784,6 +1008,11 @@ pub(super) fn install<'js>(
         list.set(index, super::os::DIRS_SPECIFIER)?;
         index += 1;
     }
+    #[cfg(all(feature = "vael-os-facades", not(target_arch = "wasm32")))]
+    if os_keyring.is_some() {
+        list.set(index, super::platform_os::os_facades::KEYRING_SPECIFIER)?;
+        index += 1;
+    }
     #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
     if os_proc.is_some() {
         list.set(index, super::os::PROC_SPECIFIER)?;
@@ -792,6 +1021,11 @@ pub(super) fn install<'js>(
     #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
     if os_release.is_some() {
         list.set(index, super::os::RELEASE_SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "vael-os-facades", not(target_arch = "wasm32")))]
+    if os_service.is_some() {
+        list.set(index, super::platform_os::os_facades::SERVICE_SPECIFIER)?;
         index += 1;
     }
     #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
@@ -849,6 +1083,21 @@ pub(super) fn install<'js>(
     #[cfg(feature = "vael-test")]
     {
         list.set(index, vaeljs_builtins::test::SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+    if unix_rlimit.is_some() {
+        list.set(index, super::platform_os::unix::RLIMIT_SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+    if unix_signals.is_some() {
+        list.set(index, super::platform_os::unix::SIGNALS_SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+    if unix_user.is_some() {
+        list.set(index, super::platform_os::unix::USER_SPECIFIER)?;
         index += 1;
     }
     #[cfg(feature = "vael-uuid")]
@@ -951,6 +1200,8 @@ pub(super) fn install<'js>(
         #[cfg(any(
             feature = "vael-archive",
             feature = "vael-crypto",
+            feature = "vael-darwin",
+            feature = "vael-darwin-plist",
             feature = "vael-exec",
             feature = "vael-fetch",
             feature = "vael-fs",
@@ -959,7 +1210,14 @@ pub(super) fn install<'js>(
             feature = "vael-win32-pe",
             feature = "node-compat",
             feature = "virtual-fs",
-            all(feature = "vael-os", not(target_arch = "wasm32"))
+            all(
+                not(target_arch = "wasm32"),
+                any(
+                    feature = "vael-linux",
+                    feature = "vael-os",
+                    feature = "vael-os-facades"
+                )
+            )
         ))]
         shared_array_buffer_class_id,
         #[cfg(feature = "vael-exec")]
@@ -996,6 +1254,8 @@ pub(super) fn install<'js>(
         #[cfg(any(
             feature = "vael-archive",
             feature = "vael-crypto",
+            feature = "vael-darwin",
+            feature = "vael-darwin-plist",
             feature = "vael-exec",
             feature = "vael-fetch",
             feature = "vael-fs",
@@ -1004,7 +1264,14 @@ pub(super) fn install<'js>(
             feature = "vael-win32-pe",
             feature = "node-compat",
             feature = "virtual-fs",
-            all(feature = "vael-os", not(target_arch = "wasm32"))
+            all(
+                not(target_arch = "wasm32"),
+                any(
+                    feature = "vael-linux",
+                    feature = "vael-os",
+                    feature = "vael-os-facades"
+                )
+            )
         ))]
         typed_array_byte_length: Some(typed_array_byte_length),
         #[cfg(feature = "vael-os")]
@@ -1073,6 +1340,38 @@ pub(super) fn install<'js>(
         uuid_v4: Some(Persistent::save(ctx, uuid_objects.v4)),
         #[cfg(feature = "vael-uuid")]
         uuid_v7: Some(Persistent::save(ctx, uuid_objects.v7)),
+        #[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
+        plist_date_ctor: Some(plist_date_ctor),
+        #[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
+        plist_date_get_time: Some(plist_date_get_time),
+        #[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
+        darwin_plist: darwin_plist.map(|o| Persistent::save(ctx, o)),
+        #[cfg(all(feature = "vael-darwin", not(target_arch = "wasm32")))]
+        darwin_keychain: darwin_keychain.map(|o| Persistent::save(ctx, o)),
+        #[cfg(all(feature = "vael-darwin", not(target_arch = "wasm32")))]
+        darwin_launchd: darwin_launchd.map(|o| Persistent::save(ctx, o)),
+        #[cfg(all(feature = "vael-freebsd", not(target_arch = "wasm32")))]
+        freebsd_jails: freebsd_jails.map(|o| Persistent::save(ctx, o)),
+        #[cfg(all(feature = "vael-freebsd", not(target_arch = "wasm32")))]
+        freebsd_rc: freebsd_rc.map(|o| Persistent::save(ctx, o)),
+        #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+        linux_keyring: linux_keyring.map(|o| Persistent::save(ctx, o)),
+        #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+        linux_libsecret: linux_libsecret.map(|o| Persistent::save(ctx, o)),
+        #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+        linux_mounts: linux_mounts.map(|o| Persistent::save(ctx, o)),
+        #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+        linux_systemd: linux_systemd.map(|o| Persistent::save(ctx, o)),
+        #[cfg(all(feature = "vael-os-facades", not(target_arch = "wasm32")))]
+        os_keyring: os_keyring.map(|o| Persistent::save(ctx, o)),
+        #[cfg(all(feature = "vael-os-facades", not(target_arch = "wasm32")))]
+        os_service: os_service.map(|o| Persistent::save(ctx, o)),
+        #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+        unix_rlimit: unix_rlimit.map(|o| Persistent::save(ctx, o)),
+        #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+        unix_signals: unix_signals.map(|o| Persistent::save(ctx, o)),
+        #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+        unix_user: unix_user.map(|o| Persistent::save(ctx, o)),
         #[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
         win32_pe: win32_pe.map(|o| Persistent::save(ctx, o)),
         #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
@@ -1776,6 +2075,104 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
         };
         return Ok(uuid_v7.clone().restore(&ctx)?.into_value());
     }
+    #[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
+    if name == super::platform_os::darwin_plist::PLIST_SPECIFIER {
+        let Some(obj) = state.darwin_plist.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(obj.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-darwin", not(target_arch = "wasm32")))]
+    if name == super::platform_os::darwin::KEYCHAIN_SPECIFIER {
+        let Some(obj) = state.darwin_keychain.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(obj.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-darwin", not(target_arch = "wasm32")))]
+    if name == super::platform_os::darwin::LAUNCHD_SPECIFIER {
+        let Some(obj) = state.darwin_launchd.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(obj.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-freebsd", not(target_arch = "wasm32")))]
+    if name == super::platform_os::freebsd::JAILS_SPECIFIER {
+        let Some(obj) = state.freebsd_jails.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(obj.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-freebsd", not(target_arch = "wasm32")))]
+    if name == super::platform_os::freebsd::RC_SPECIFIER {
+        let Some(obj) = state.freebsd_rc.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(obj.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+    if name == super::platform_os::linux::KEYRING_SPECIFIER {
+        let Some(obj) = state.linux_keyring.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(obj.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+    if name == super::platform_os::linux::LIBSECRET_SPECIFIER {
+        let Some(obj) = state.linux_libsecret.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(obj.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+    if name == super::platform_os::linux::MOUNTS_SPECIFIER {
+        let Some(obj) = state.linux_mounts.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(obj.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+    if name == super::platform_os::linux::SYSTEMD_SPECIFIER {
+        let Some(obj) = state.linux_systemd.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(obj.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-os-facades", not(target_arch = "wasm32")))]
+    if name == super::platform_os::os_facades::KEYRING_SPECIFIER {
+        let Some(obj) = state.os_keyring.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(obj.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-os-facades", not(target_arch = "wasm32")))]
+    if name == super::platform_os::os_facades::SERVICE_SPECIFIER {
+        let Some(obj) = state.os_service.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(obj.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+    if name == super::platform_os::unix::RLIMIT_SPECIFIER {
+        let Some(obj) = state.unix_rlimit.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(obj.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+    if name == super::platform_os::unix::SIGNALS_SPECIFIER {
+        let Some(obj) = state.unix_signals.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(obj.clone().restore(&ctx)?.into_value());
+    }
+    #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+    if name == super::platform_os::unix::USER_SPECIFIER {
+        let Some(obj) = state.unix_user.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(obj.clone().restore(&ctx)?.into_value());
+    }
     #[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
     if name == super::win32::PE_SPECIFIER {
         let Some(obj) = state.win32_pe.as_ref() else {
@@ -1858,6 +2255,13 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
     specs.push(vaeljs_builtins::console::SPECIFIER);
     #[cfg(feature = "vael-crypto")]
     specs.push(super::crypto::SPECIFIER);
+    #[cfg(all(feature = "vael-darwin", not(target_arch = "wasm32")))]
+    if !in_virtual_fs {
+        specs.push(super::platform_os::darwin::KEYCHAIN_SPECIFIER);
+        specs.push(super::platform_os::darwin::LAUNCHD_SPECIFIER);
+    }
+    #[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
+    specs.push(super::platform_os::darwin_plist::PLIST_SPECIFIER);
     #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
     if !in_virtual_fs {
         specs.push(vaeljs_builtins::db::SPECIFIER);
@@ -1886,6 +2290,11 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
         specs.push(vaeljs_builtins::fmt::PRINTF_SPECIFIER);
         specs.push(vaeljs_builtins::fmt::STRIP_ANSI_CODE_SPECIFIER);
     }
+    #[cfg(all(feature = "vael-freebsd", not(target_arch = "wasm32")))]
+    if !in_virtual_fs {
+        specs.push(super::platform_os::freebsd::JAILS_SPECIFIER);
+        specs.push(super::platform_os::freebsd::RC_SPECIFIER);
+    }
     #[cfg(all(feature = "vael-fs", not(feature = "virtual-fs")))]
     {
         let _ = in_virtual_fs;
@@ -1903,18 +2312,40 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
     if !in_virtual_fs {
         specs.push(super::fs_acl::SPECIFIER);
     }
+    #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+    if !in_virtual_fs {
+        specs.push(super::platform_os::linux::KEYRING_SPECIFIER);
+        specs.push(super::platform_os::linux::LIBSECRET_SPECIFIER);
+        specs.push(super::platform_os::linux::MOUNTS_SPECIFIER);
+        specs.push(super::platform_os::linux::SYSTEMD_SPECIFIER);
+    }
     #[cfg(feature = "vael-os")]
     {
         specs.push(super::os::SPECIFIER);
         specs.push(super::os::DIRS_SPECIFIER);
+        #[cfg(all(feature = "vael-os-facades", not(target_arch = "wasm32")))]
+        if !in_virtual_fs {
+            specs.push(super::platform_os::os_facades::KEYRING_SPECIFIER);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if !in_virtual_fs {
             specs.push(super::os::PROC_SPECIFIER);
             specs.push(super::os::RELEASE_SPECIFIER);
+            #[cfg(feature = "vael-os-facades")]
+            specs.push(super::platform_os::os_facades::SERVICE_SPECIFIER);
             specs.push(super::os::SIGNALS_SPECIFIER);
             specs.push(super::os::SYSINFO_SPECIFIER);
             specs.push(super::os::USER_SPECIFIER);
         }
+    }
+    #[cfg(all(
+        feature = "vael-os-facades",
+        not(feature = "vael-os"),
+        not(target_arch = "wasm32")
+    ))]
+    if !in_virtual_fs {
+        specs.push(super::platform_os::os_facades::KEYRING_SPECIFIER);
+        specs.push(super::platform_os::os_facades::SERVICE_SPECIFIER);
     }
     #[cfg(feature = "vael-path")]
     specs.push(vaeljs_builtins::path::SPECIFIER);
@@ -1937,6 +2368,12 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
     specs.push(super::template::SPECIFIER);
     #[cfg(feature = "vael-test")]
     specs.push(vaeljs_builtins::test::SPECIFIER);
+    #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+    if !in_virtual_fs {
+        specs.push(super::platform_os::unix::RLIMIT_SPECIFIER);
+        specs.push(super::platform_os::unix::SIGNALS_SPECIFIER);
+        specs.push(super::platform_os::unix::USER_SPECIFIER);
+    }
     #[cfg(feature = "vael-uuid")]
     {
         specs.push(vaeljs_builtins::uuid::SPECIFIER);
@@ -1967,7 +2404,17 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
         feature = "vael-ssh",
         feature = "vael-win32",
         feature = "virtual-fs",
-        all(feature = "vael-os", not(target_arch = "wasm32"))
+        all(
+            not(target_arch = "wasm32"),
+            any(
+                feature = "vael-darwin",
+                feature = "vael-freebsd",
+                feature = "vael-linux",
+                feature = "vael-os",
+                feature = "vael-os-facades",
+                feature = "vael-unix"
+            )
+        )
     )))]
     let _ = in_virtual_fs;
     specs

@@ -10,15 +10,23 @@
 //!
 //! * `archive` -> [`archive`] (`vael:archive`)
 //! * `crypto` -> [`crypto`] (`vael:crypto`)
+//! * `darwin-plist` -> [`darwin::plist`] (`vael:darwin/plist`)
+//! * `darwin` -> [`darwin`] (`vael:darwin/keychain`, `vael:darwin/plist`, `vael:darwin/launchd`)
 //! * `dotenv` -> [`dotenv`] (`vael:dotenv`)
 //! * `env` -> [`mod@env`] (`vael:env`)
 //! * `exec` -> [`exec`] (`vael:exec`)
 //! * `fetch` -> [`fetch`] (`vael:fetch`)
+//! * `freebsd` -> [`freebsd`] (`vael:freebsd/jails`, `vael:freebsd/rc`)
 //! * `fs` -> [`fs`] (`vael:fs`, `vael:fs/acl`)
 //! * `http` -> [`http`] (`vael:http`)
+//! * `linux` -> [`linux`] (`vael:linux/libsecret`, `vael:linux/keyring`, `vael:linux/systemd`, `vael:linux/mounts`)
 //! * `os` -> [`os`] (`vael:os`, `vael:os/dirs`)
+//! * `platform-facades` -> [`os_facades`] (`vael:os/service`, `vael:os/keyring`)
 //! * `ssh` -> [`ssh`] (`vael:ssh`)
 //! * `template` -> [`template`] (`vael:template`)
+//! * `unix` -> [`unix`] (`vael:unix/user`, `vael:unix/signals`, `vael:unix/rlimit`)
+//! * `win32-pe` -> [`win32::pe`] (`vael:win32/pe`)
+//! * `win32` -> [`win32`] (`vael:win32/*`)
 //! * `test-support` -> purely additive test-only fault-injection hooks inside
 //!   [`crypto`] and [`ssh`] when those modules are enabled (never enables
 //!   `crypto` or `ssh` by itself).
@@ -34,8 +42,8 @@ pub mod archive;
 #[forbid(unsafe_code)]
 pub mod crypto;
 
-#[cfg(feature = "darwin-plist")]
-#[forbid(unsafe_code)]
+#[cfg(any(feature = "darwin", feature = "darwin-plist"))]
+#[cfg_attr(not(feature = "darwin"), forbid(unsafe_code))]
 pub mod darwin;
 
 #[cfg(feature = "dotenv")]
@@ -53,6 +61,9 @@ pub mod exec;
 #[forbid(unsafe_code)]
 pub mod fetch;
 
+#[cfg(feature = "freebsd")]
+pub mod freebsd;
+
 #[cfg(feature = "fs")]
 pub mod fs;
 
@@ -60,8 +71,15 @@ pub mod fs;
 #[forbid(unsafe_code)]
 pub mod http;
 
+#[cfg(feature = "linux")]
+pub mod linux;
+
 #[cfg(feature = "os")]
 pub mod os;
+
+#[cfg(feature = "platform-facades")]
+#[forbid(unsafe_code)]
+pub mod os_facades;
 
 #[cfg(feature = "ssh")]
 #[forbid(unsafe_code)]
@@ -70,6 +88,9 @@ pub mod ssh;
 #[cfg(feature = "template")]
 #[forbid(unsafe_code)]
 pub mod template;
+
+#[cfg(feature = "unix")]
+pub mod unix;
 
 #[cfg(any(feature = "win32", feature = "win32-pe"))]
 #[cfg_attr(not(feature = "win32"), forbid(unsafe_code))]

@@ -145,6 +145,8 @@ mod host_bridge;
 #[cfg(any(
     feature = "vael-archive",
     feature = "vael-crypto",
+    feature = "vael-darwin",
+    feature = "vael-darwin-plist",
     feature = "vael-dotenv",
     feature = "vael-env",
     feature = "vael-exec",
@@ -156,7 +158,16 @@ mod host_bridge;
     feature = "vael-win32",
     feature = "vael-win32-pe",
     feature = "node-compat",
-    feature = "virtual-fs"
+    feature = "virtual-fs",
+    all(
+        not(target_arch = "wasm32"),
+        any(
+            feature = "vael-freebsd",
+            feature = "vael-linux",
+            feature = "vael-os-facades",
+            feature = "vael-unix"
+        )
+    )
 ))]
 mod native;
 #[cfg(feature = "node-compat")]
@@ -165,6 +176,20 @@ mod node_compat;
 mod npm_loader;
 #[cfg(feature = "vael-os")]
 mod os;
+#[cfg(any(
+    feature = "vael-darwin",
+    feature = "vael-darwin-plist",
+    all(
+        not(target_arch = "wasm32"),
+        any(
+            feature = "vael-freebsd",
+            feature = "vael-linux",
+            feature = "vael-os-facades",
+            feature = "vael-unix"
+        )
+    )
+))]
+mod platform_os;
 #[cfg(any(
     feature = "vael-assert",
     feature = "vael-test",

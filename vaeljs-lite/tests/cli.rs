@@ -80,6 +80,20 @@ console.log(typeof Vael.getBuiltInModule("vael:ssh"));
 console.log(typeof Vael.getBuiltInModule("vael:strings"));
 console.log(typeof Vael.getBuiltInModule("vael:template"));
 console.log(typeof Vael.getBuiltInModule("vael:uuid"));
+console.log(typeof Vael.getBuiltInModule("vael:darwin/keychain"));
+console.log(typeof Vael.getBuiltInModule("vael:darwin/launchd"));
+console.log(typeof Vael.getBuiltInModule("vael:darwin/plist"));
+console.log(typeof Vael.getBuiltInModule("vael:freebsd/jails"));
+console.log(typeof Vael.getBuiltInModule("vael:freebsd/rc"));
+console.log(typeof Vael.getBuiltInModule("vael:linux/keyring"));
+console.log(typeof Vael.getBuiltInModule("vael:linux/libsecret"));
+console.log(typeof Vael.getBuiltInModule("vael:linux/mounts"));
+console.log(typeof Vael.getBuiltInModule("vael:linux/systemd"));
+console.log(typeof Vael.getBuiltInModule("vael:os/keyring"));
+console.log(typeof Vael.getBuiltInModule("vael:os/service"));
+console.log(typeof Vael.getBuiltInModule("vael:unix/rlimit"));
+console.log(typeof Vael.getBuiltInModule("vael:unix/signals"));
+console.log(typeof Vael.getBuiltInModule("vael:unix/user"));
 console.log(typeof Vael.getBuiltInModule("vael:win32/accounts"));
 console.log(typeof Vael.getBuiltInModule("vael:win32/cred"));
 console.log(typeof Vael.getBuiltInModule("vael:win32/env"));
@@ -103,6 +117,15 @@ console.log(typeof Vael.getBuiltInModule("vael:win32/shortcut"));
         + usize::from(cfg!(feature = "vael-fetch"))
         + 6 * usize::from(cfg!(feature = "vael-fmt"))
         + usize::from(cfg!(feature = "vael-template"))
+        + if cfg!(feature = "vael-darwin") {
+            3
+        } else {
+            usize::from(cfg!(feature = "vael-darwin-plist"))
+        }
+        + 2 * usize::from(cfg!(feature = "vael-freebsd"))
+        + 4 * usize::from(cfg!(feature = "vael-linux"))
+        + 2 * usize::from(cfg!(feature = "vael-os-facades"))
+        + 3 * usize::from(cfg!(feature = "vael-unix"))
         + if cfg!(feature = "vael-win32") {
             8
         } else {
@@ -148,6 +171,37 @@ console.log(typeof Vael.getBuiltInModule("vael:win32/shortcut"));
     } else {
         "undefined"
     };
+    let expected_darwin_host = if cfg!(feature = "vael-darwin") {
+        "object"
+    } else {
+        "undefined"
+    };
+    let expected_darwin_plist = if cfg!(any(feature = "vael-darwin", feature = "vael-darwin-plist"))
+    {
+        "object"
+    } else {
+        "undefined"
+    };
+    let expected_freebsd = if cfg!(feature = "vael-freebsd") {
+        "object"
+    } else {
+        "undefined"
+    };
+    let expected_linux = if cfg!(feature = "vael-linux") {
+        "object"
+    } else {
+        "undefined"
+    };
+    let expected_os_facades = if cfg!(feature = "vael-os-facades") {
+        "object"
+    } else {
+        "undefined"
+    };
+    let expected_unix = if cfg!(feature = "vael-unix") {
+        "object"
+    } else {
+        "undefined"
+    };
     let expected_win32_host = if cfg!(feature = "vael-win32") {
         "object"
     } else {
@@ -159,7 +213,7 @@ console.log(typeof Vael.getBuiltInModule("vael:win32/shortcut"));
         "undefined"
     };
     let expected = format!(
-        "vael-lite\n{expected_count}\ntrue\nundefined\nundefined\n{expected_ansi}\n{expected_archive}\nobject\nobject\nobject\n{expected_dotenv}\n{expected_env}\n{expected_exec}\n{expected_fetch}\n{expected_fmt}\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\n{expected_template}\nobject\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_pe}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n"
+        "vael-lite\n{expected_count}\ntrue\nundefined\nundefined\n{expected_ansi}\n{expected_archive}\nobject\nobject\nobject\n{expected_dotenv}\n{expected_env}\n{expected_exec}\n{expected_fetch}\n{expected_fmt}\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\n{expected_template}\nobject\n{expected_darwin_host}\n{expected_darwin_host}\n{expected_darwin_plist}\n{expected_freebsd}\n{expected_freebsd}\n{expected_linux}\n{expected_linux}\n{expected_linux}\n{expected_linux}\n{expected_os_facades}\n{expected_os_facades}\n{expected_unix}\n{expected_unix}\n{expected_unix}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_pe}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n"
     );
     assert_eq!(stdout(&output), expected);
     assert_eq!(stderr(&output), "");

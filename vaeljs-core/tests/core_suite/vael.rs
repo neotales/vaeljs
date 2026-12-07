@@ -32,6 +32,13 @@ fn expected_specifiers() -> String {
         entries.push("vael:concurrency");
     }
     entries.extend(["vael:console", "vael:cron", "vael:crypto"]);
+    if cfg!(feature = "vael-darwin") {
+        entries.extend([
+            "vael:darwin/keychain",
+            "vael:darwin/launchd",
+            "vael:darwin/plist",
+        ]);
+    }
     if cfg!(feature = "vael-db") {
         entries.push("vael:db");
         entries.push("vael:db/migrate");
@@ -61,18 +68,33 @@ fn expected_specifiers() -> String {
             "vael:fmt/strip-ansi-code",
         ]);
     }
+    if cfg!(feature = "vael-freebsd") {
+        entries.extend(["vael:freebsd/jails", "vael:freebsd/rc"]);
+    }
     entries.extend(["vael:fs", "vael:fs/acl"]);
     if cfg!(feature = "vael-http") {
         entries.push("vael:http");
     }
+    if cfg!(feature = "vael-linux") {
+        entries.extend([
+            "vael:linux/keyring",
+            "vael:linux/libsecret",
+            "vael:linux/mounts",
+            "vael:linux/systemd",
+        ]);
+    }
     if cfg!(feature = "vael-nats") {
         entries.push("vael:nats");
     }
+    entries.extend(["vael:os", "vael:os/dirs"]);
+    if cfg!(feature = "vael-os-facades") {
+        entries.push("vael:os/keyring");
+    }
+    entries.extend(["vael:os/proc", "vael:os/release"]);
+    if cfg!(feature = "vael-os-facades") {
+        entries.push("vael:os/service");
+    }
     entries.extend([
-        "vael:os",
-        "vael:os/dirs",
-        "vael:os/proc",
-        "vael:os/release",
         "vael:os/signals",
         "vael:os/sysinfo",
         "vael:os/user",
@@ -97,7 +119,11 @@ fn expected_specifiers() -> String {
     if cfg!(feature = "vael-template") {
         entries.push("vael:template");
     }
-    entries.extend(["vael:test", "vael:uuid", "vael:uuid/v4", "vael:uuid/v7"]);
+    entries.push("vael:test");
+    if cfg!(feature = "vael-unix") {
+        entries.extend(["vael:unix/rlimit", "vael:unix/signals", "vael:unix/user"]);
+    }
+    entries.extend(["vael:uuid", "vael:uuid/v4", "vael:uuid/v7"]);
     if cfg!(feature = "vael-win32") {
         entries.extend([
             "vael:win32/accounts",

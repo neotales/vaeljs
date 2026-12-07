@@ -1172,3 +1172,188 @@ for (const spec of [
 "#)
     .expect("win32 absent");
 }
+
+#[test]
+#[cfg(feature = "vael-unix")]
+fn unix_is_present_when_its_feature_is_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+for (const spec of ["vael:unix/rlimit", "vael:unix/signals", "vael:unix/user"]) {
+    if (!list.includes(spec)) throw new Error(`${spec} missing from list`);
+    const reg = Vael.getBuiltInModule(spec);
+    if (!reg || Object.getPrototypeOf(reg) !== null || !Object.isFrozen(reg)) {
+        throw new Error(`${spec} must be frozen null-prototype`);
+    }
+    const ns = await import(spec);
+    if (ns === reg || "default" in ns || ns.isAvailable !== reg.isAvailable) {
+        throw new Error(`${spec} namespace/registry mismatch`);
+    }
+}
+"#)
+    .expect("unix feature");
+}
+
+#[test]
+#[cfg(not(feature = "vael-unix"))]
+fn unix_is_absent_when_its_feature_is_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+for (const spec of ["vael:unix/rlimit", "vael:unix/signals", "vael:unix/user"]) {
+    if (list.includes(spec) || Vael.getBuiltInModule(spec) !== undefined) {
+        throw new Error(`${spec} still present while disabled`);
+    }
+    let imported = false;
+    try { await import(spec); imported = true; } catch {}
+    if (imported) throw new Error(`${spec} importable while disabled`);
+}
+"#)
+    .expect("unix absent");
+}
+
+#[test]
+#[cfg(feature = "vael-linux")]
+fn linux_is_present_when_its_feature_is_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+for (const spec of ["vael:linux/keyring", "vael:linux/libsecret", "vael:linux/mounts", "vael:linux/systemd"]) {
+    if (!list.includes(spec)) throw new Error(`${spec} missing from list`);
+    const reg = Vael.getBuiltInModule(spec);
+    if (!reg || Object.getPrototypeOf(reg) !== null || !Object.isFrozen(reg)) {
+        throw new Error(`${spec} must be frozen null-prototype`);
+    }
+    const ns = await import(spec);
+    if (ns === reg || "default" in ns || ns.isAvailable !== reg.isAvailable) {
+        throw new Error(`${spec} namespace/registry mismatch`);
+    }
+}
+"#)
+    .expect("linux feature");
+}
+
+#[test]
+#[cfg(not(feature = "vael-linux"))]
+fn linux_is_absent_when_its_feature_is_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+for (const spec of ["vael:linux/keyring", "vael:linux/libsecret", "vael:linux/mounts", "vael:linux/systemd"]) {
+    if (list.includes(spec) || Vael.getBuiltInModule(spec) !== undefined) {
+        throw new Error(`${spec} still present while disabled`);
+    }
+    let imported = false;
+    try { await import(spec); imported = true; } catch {}
+    if (imported) throw new Error(`${spec} importable while disabled`);
+}
+"#)
+    .expect("linux absent");
+}
+
+#[test]
+#[cfg(feature = "vael-darwin")]
+fn darwin_is_present_when_its_feature_is_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+for (const spec of ["vael:darwin/keychain", "vael:darwin/launchd", "vael:darwin/plist"]) {
+    if (!list.includes(spec)) throw new Error(`${spec} missing from list`);
+    const reg = Vael.getBuiltInModule(spec);
+    if (!reg || Object.getPrototypeOf(reg) !== null || !Object.isFrozen(reg)) {
+        throw new Error(`${spec} must be frozen null-prototype`);
+    }
+    const ns = await import(spec);
+    if (ns === reg || "default" in ns || ns.isAvailable !== reg.isAvailable) {
+        throw new Error(`${spec} namespace/registry mismatch`);
+    }
+}
+"#)
+    .expect("darwin feature");
+}
+
+#[test]
+#[cfg(not(feature = "vael-darwin"))]
+fn darwin_is_absent_when_its_feature_is_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+for (const spec of ["vael:darwin/keychain", "vael:darwin/launchd", "vael:darwin/plist"]) {
+    if (list.includes(spec) || Vael.getBuiltInModule(spec) !== undefined) {
+        throw new Error(`${spec} still present while disabled`);
+    }
+    let imported = false;
+    try { await import(spec); imported = true; } catch {}
+    if (imported) throw new Error(`${spec} importable while disabled`);
+}
+"#)
+    .expect("darwin absent");
+}
+
+#[test]
+#[cfg(feature = "vael-freebsd")]
+fn freebsd_is_present_when_its_feature_is_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+for (const spec of ["vael:freebsd/jails", "vael:freebsd/rc"]) {
+    if (!list.includes(spec)) throw new Error(`${spec} missing from list`);
+    const reg = Vael.getBuiltInModule(spec);
+    if (!reg || Object.getPrototypeOf(reg) !== null || !Object.isFrozen(reg)) {
+        throw new Error(`${spec} must be frozen null-prototype`);
+    }
+    const ns = await import(spec);
+    if (ns === reg || "default" in ns || ns.isAvailable !== reg.isAvailable) {
+        throw new Error(`${spec} namespace/registry mismatch`);
+    }
+}
+"#)
+    .expect("freebsd feature");
+}
+
+#[test]
+#[cfg(not(feature = "vael-freebsd"))]
+fn freebsd_is_absent_when_its_feature_is_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+for (const spec of ["vael:freebsd/jails", "vael:freebsd/rc"]) {
+    if (list.includes(spec) || Vael.getBuiltInModule(spec) !== undefined) {
+        throw new Error(`${spec} still present while disabled`);
+    }
+    let imported = false;
+    try { await import(spec); imported = true; } catch {}
+    if (imported) throw new Error(`${spec} importable while disabled`);
+}
+"#)
+    .expect("freebsd absent");
+}
+
+#[test]
+#[cfg(feature = "vael-os-facades")]
+fn os_facades_are_present_when_feature_is_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+for (const spec of ["vael:os/keyring", "vael:os/service"]) {
+    if (!list.includes(spec)) throw new Error(`${spec} missing from list`);
+    const reg = Vael.getBuiltInModule(spec);
+    if (!reg || Object.getPrototypeOf(reg) !== null || !Object.isFrozen(reg)) {
+        throw new Error(`${spec} must be frozen null-prototype`);
+    }
+    const ns = await import(spec);
+    if (ns === reg || "default" in ns || ns.isAvailable !== reg.isAvailable) {
+        throw new Error(`${spec} namespace/registry mismatch`);
+    }
+}
+"#)
+    .expect("os facades feature");
+}
+
+#[test]
+#[cfg(not(feature = "vael-os-facades"))]
+fn os_facades_are_absent_when_feature_is_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+for (const spec of ["vael:os/keyring", "vael:os/service"]) {
+    if (list.includes(spec) || Vael.getBuiltInModule(spec) !== undefined) {
+        throw new Error(`${spec} still present while disabled`);
+    }
+    let imported = false;
+    try { await import(spec); imported = true; } catch {}
+    if (imported) throw new Error(`${spec} importable while disabled`);
+}
+"#)
+    .expect("os facades absent");
+}

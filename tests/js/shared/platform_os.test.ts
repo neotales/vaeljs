@@ -1,0 +1,446 @@
+import test from "vael:test";
+import assert from "vael:assert";
+import { sleep } from "vael:concurrency";
+import { get as envGet, remove as envRemove, set as envSet } from "vael:env";
+import { spawn, whichSync } from "vael:exec";
+import { exists, mkdir, readTextFile, remove } from "vael:fs";
+import { DARWIN, FREEBSD, LINUX, UNIX } from "vael:os";
+import { tempDir } from "vael:os/dirs";
+import { join } from "vael:path";
+import { v4 } from "vael:uuid";
+
+import * as unixUser from "vael:unix/user";
+import * as unixSignals from "vael:unix/signals";
+import * as unixRlimit from "vael:unix/rlimit";
+import * as linuxLibsecret from "vael:linux/libsecret";
+import * as linuxKeyring from "vael:linux/keyring";
+import * as linuxSystemd from "vael:linux/systemd";
+import * as linuxMounts from "vael:linux/mounts";
+import * as darwinKeychain from "vael:darwin/keychain";
+import * as darwinPlist from "vael:darwin/plist";
+import * as darwinLaunchd from "vael:darwin/launchd";
+import * as freebsdJails from "vael:freebsd/jails";
+import * as freebsdRc from "vael:freebsd/rc";
+import * as osService from "vael:os/service";
+import * as osKeyring from "vael:os/keyring";
+
+const ALL_MODULES: ReadonlyArray<[string, Record<string, unknown>]> = [
+  ["vael:unix/user", unixUser],
+  ["vael:unix/signals", unixSignals],
+  ["vael:unix/rlimit", unixRlimit],
+  ["vael:linux/libsecret", linuxLibsecret],
+  ["vael:linux/keyring", linuxKeyring],
+  ["vael:linux/systemd", linuxSystemd],
+  ["vael:linux/mounts", linuxMounts],
+  ["vael:darwin/keychain", darwinKeychain],
+  ["vael:darwin/plist", darwinPlist],
+  ["vael:darwin/launchd", darwinLaunchd],
+  ["vael:freebsd/jails", freebsdJails],
+  ["vael:freebsd/rc", freebsdRc],
+  ["vael:os/service", osService],
+  ["vael:os/keyring", osKeyring],
+];
+
+function assertErrorCode(err: unknown, expectedCodes: readonly string[]): void {
+  assert.ok(err instanceof Error, `expected Error, got ${String(err)}`);
+  const code = (err as { code?: unknown }).code;
+  assert.strictEquals(typeof code, "string", "error.code must be a string");
+  assert.strictEquals(
+    Object.prototype.propertyIsEnumerable.call(err, "code"),
+    true,
+    "error.code must be enumerable",
+  );
+  assert.ok(
+    expectedCodes.includes(code as string),
+    `unexpected error.code=${String(code)}, expected one of ${expectedCodes.join(",")}`,
+  );
+}
+
+function assertThrowsCode(fn: () => unknown, expectedCodes: readonly string[]): void {
+  let caught: unknown = null;
+  let threw = false;
+  try {
+    fn();
+  } catch (err) {
+    threw = true;
+    caught = err;
+  }
+  assert.strictEquals(threw, true, "expected function to throw");
+  assertErrorCode(caught, expectedCodes);
+}
+
+async function assertRejectsCode(
+  fn: () => Promise<unknown>,
+  expectedCodes: readonly string[],
+): Promise<void> {
+  let caught: unknown = null;
+  let rejected = false;
+  try {
+    await fn();
+  } catch (err) {
+    rejected = true;
+    caught = err;
+  }
+  assert.strictEquals(rejected, true, "expected promise to reject");
+  assertErrorCode(caught, expectedCodes);
+}
+
+test("all 14 platform OS modules expose frozen null-prototype registry objects", async () => {
+  const builtins = Vael.getBuiltInModulesList();
+  for (const [spec, ns] of ALL_MODULES) {
+    assert.ok(builtins.includes(spec), `missing built-in ${spec}`);
+    const reg = Vael.getBuiltInModule(spec);
+    assert.ok(reg !== undefined && typeof reg === "object", `${spec} registry missing`);
+    assert.strictEquals(Object.isFrozen(reg), true, `${spec} registry must be frozen`);
+    assert.strictEquals(Object.getPrototypeOf(reg), null, `${spec} must have null prototype`);
+    assert.strictEquals(Object.isExtensible(ns), false, `${spec} namespace must not be extensible`);
+    assert.strictEquals(await import(spec), ns);
+    assert.strictEquals(typeof ns.isAvailable, "function", `${spec}.isAvailable missing`);
+  }
+
+  assert.strictEquals(unixUser.isAvailable(), UNIX);
+  assert.strictEquals(unixSignals.isAvailable(), UNIX);
+  assert.strictEquals(unixRlimit.isAvailable(), UNIX);
+  assert.strictEquals(linuxMounts.isAvailable(), LINUX);
+  assert.strictEquals(darwinPlist.isAvailable(), true);
+  assert.strictEquals(freebsdJails.isAvailable(), FREEBSD);
+  assert.strictEquals(typeof linuxLibsecret.isAvailable(), "boolean");
+  assert.strictEquals(typeof linuxKeyring.isAvailable(), "boolean");
+  assert.strictEquals(typeof linuxSystemd.isAvailable(), "boolean");
+  assert.strictEquals(typeof darwinKeychain.isAvailable(), "boolean");
+  assert.strictEquals(typeof darwinLaunchd.isAvailable(), "boolean");
+  assert.strictEquals(typeof freebsdRc.isAvailable(), "boolean");
+  assert.strictEquals(typeof osService.isAvailable(), "boolean");
+  assert.strictEquals(typeof osKeyring.isAvailable(), "boolean");
+});
+
+test("unsupported platform operations fail closed with VAEL_UNSUPPORTED_PLATFORM", async () => {
+  if (!UNIX) {
+    assertThrowsCode(() => unixUser.uid(), ["VAEL_UNSUPPORTED_PLATFORM"]);
+    assertThrowsCode(() => unixSignals.signalNumber("SIGTERM"), ["VAEL_UNSUPPORTED_PLATFORM"]);
+    assertThrowsCode(() => unixRlimit.get("nofile"), ["VAEL_UNSUPPORTED_PLATFORM"]);
+  }
+
+  if (!LINUX) {
+    assert.strictEquals(linuxMounts.isAvailable(), false);
+    assertThrowsCode(() => linuxMounts.listSync(), ["VAEL_UNSUPPORTED_PLATFORM"]);
+    await assertRejectsCode(() => linuxLibsecret.getSecret("svc", "acct"), [
+      "VAEL_UNSUPPORTED_PLATFORM",
+    ]);
+    await assertRejectsCode(() => linuxKeyring.listKeys("session"), [
+      "VAEL_UNSUPPORTED_PLATFORM",
+    ]);
+    await assertRejectsCode(() => linuxSystemd.list("system"), [
+      "VAEL_UNSUPPORTED_PLATFORM",
+    ]);
+  }
+
+  if (!DARWIN) {
+    assert.strictEquals(darwinKeychain.isAvailable(), false);
+    assert.strictEquals(darwinLaunchd.isAvailable(), false);
+    assertThrowsCode(
+      () => darwinKeychain.getSecretSync("svc", "acct"),
+      ["VAEL_UNSUPPORTED_PLATFORM"],
+    );
+    await assertRejectsCode(() => darwinKeychain.listAccounts("svc"), [
+      "VAEL_UNSUPPORTED_PLATFORM",
+    ]);
+    assertThrowsCode(() => darwinLaunchd.listSync(), ["VAEL_UNSUPPORTED_PLATFORM"]);
+    await assertRejectsCode(() => darwinLaunchd.list(), ["VAEL_UNSUPPORTED_PLATFORM"]);
+  }
+
+  if (!FREEBSD) {
+    assert.strictEquals(freebsdJails.isAvailable(), false);
+    assert.strictEquals(freebsdRc.isAvailable(), false);
+    assertThrowsCode(() => freebsdJails.listSync(), ["VAEL_UNSUPPORTED_PLATFORM"]);
+    await assertRejectsCode(() => freebsdJails.list(), ["VAEL_UNSUPPORTED_PLATFORM"]);
+    assertThrowsCode(() => freebsdRc.listSync(), ["VAEL_UNSUPPORTED_PLATFORM"]);
+    await assertRejectsCode(() => freebsdRc.list(), ["VAEL_UNSUPPORTED_PLATFORM"]);
+  }
+});
+
+test("pure-Rust parsers work identically on all platforms", () => {
+  const mounts = linuxMounts.parseMountinfo(
+    "27 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n",
+  );
+  assert.strictEquals(mounts.length, 1);
+  assert.strictEquals(mounts[0].mountPoint, "/");
+  assert.strictEquals(mounts[0].fsType, "ext4");
+
+  const unit = linuxSystemd.parseSystemctlShow(
+    "Id=app.service\nLoadState=loaded\nActiveState=active\nSubState=running\nMainPID=42\n",
+  );
+  assert.strictEquals(unit.id, "app.service");
+  assert.strictEquals(unit.activeState, "active");
+  assert.strictEquals(unit.mainPid, 42);
+
+  const units = linuxSystemd.parseSystemctlList(
+    "sshd.service loaded active running OpenSSH Daemon\n",
+  );
+  assert.strictEquals(units.length, 1);
+  assert.strictEquals(units[0].unit, "sshd.service");
+
+  const launchdXml = darwinLaunchd.renderPlist({
+    label: "com.example.worker",
+    programArguments: ["/usr/local/bin/vjs", "run"],
+    runAtLoad: true,
+  });
+  assert.ok(launchdXml instanceof Uint8Array);
+  const parsedLaunchdPlist = darwinPlist.parse(launchdXml) as Record<string, unknown>;
+  assert.strictEquals(parsedLaunchdPlist.Label, "com.example.worker");
+
+  const jobs = darwinLaunchd.parseLaunchctlList("PID\tStatus\tLabel\n123\t0\tcom.example.app\n");
+  assert.strictEquals(jobs.length, 1);
+  assert.strictEquals(jobs[0].pid, 123);
+  assert.strictEquals(jobs[0].label, "com.example.app");
+
+  const printStatus = darwinLaunchd.parseLaunchctlPrint(
+    "com.example.app",
+    "\tstate = running\n\tpid = 42\n",
+  );
+  assert.strictEquals(printStatus.label, "com.example.app");
+  assert.strictEquals(printStatus.pid, 42);
+
+  const jails = freebsdJails.parseJlsJson(
+    '{"jail-information":{"jail":[{"jid":7,"name":"web","path":"/jails/web"}]}}',
+  );
+  assert.strictEquals(jails.length, 1);
+  assert.strictEquals(jails[0].jid, 7);
+  assert.strictEquals(jails[0].name, "web");
+
+  assert.equals(freebsdRc.parseServiceList("sshd\npf\n"), ["sshd", "pf"]);
+  const rcSt = freebsdRc.parseServiceStatus("sshd", 0, "sshd is running as pid 42.\n", "");
+  assert.strictEquals(rcSt.running, true);
+  assert.strictEquals(rcSt.pid, 42);
+  const rcVars = freebsdRc.parseRcvar('sshd_enable="YES"\n# (default: "NO")\n');
+  assert.strictEquals(rcVars.length, 1);
+  assert.strictEquals(rcVars[0].name, "sshd_enable");
+  assert.strictEquals(rcVars[0].value, "YES");
+});
+
+test("options validation rejects Proxy and non-plain objects with TypeError", () => {
+  const proxyOpts = new Proxy({}, {});
+
+  if (UNIX) {
+    assert.throws(
+      () => unixSignals.kill(99999999, "SIGCONT", proxyOpts as { allowBroadcast?: boolean }),
+      TypeError,
+    );
+  }
+
+  assert.throws(
+    () => osKeyring.getSecretSync("svc", "acct", proxyOpts as { backend?: "auto" }),
+    TypeError,
+  );
+  assert.throws(
+    () => darwinKeychain.getSecretSync("svc", "acct", proxyOpts as { comment?: string }),
+    TypeError,
+  );
+  assert.throws(
+    () => linuxLibsecret.saveSecretSync("svc", "acct", "val", proxyOpts as { label?: string }),
+    TypeError,
+  );
+  assert.throws(
+    () =>
+      darwinLaunchd.renderPlist(
+        proxyOpts as unknown as { label: string; programArguments: string[] },
+      ),
+    TypeError,
+  );
+  assert.throws(
+    () =>
+      darwinLaunchd.renderPlist(
+        undefined as unknown as { label: string; programArguments: string[] },
+      ),
+    TypeError,
+  );
+});
+
+if (LINUX) {
+  test("Linux unix/{user,signals,rlimit} and linux/mounts live operations", async () => {
+    const uid = unixUser.uid();
+    const euid = unixUser.euid();
+    const gid = unixUser.gid();
+    const egid = unixUser.egid();
+    assert.strictEquals(typeof uid, "number");
+    assert.strictEquals(typeof euid, "number");
+    assert.strictEquals(typeof gid, "number");
+    assert.strictEquals(typeof egid, "number");
+
+    const syncGroups = unixUser.groupsSync();
+    const asyncGroups = await unixUser.groups();
+    assert.ok(Array.isArray(syncGroups));
+    assert.equals([...asyncGroups], [...syncGroups]);
+
+    const passwdSync = unixUser.getPasswdSync(uid);
+    const passwdAsync = await unixUser.getPasswd(uid);
+    assert.ok(passwdSync !== null);
+    assert.strictEquals(passwdSync.uid, uid);
+    assert.strictEquals(passwdAsync?.name, passwdSync.name);
+
+    const groupSync = unixUser.getGroupSync(gid);
+    const groupAsync = await unixUser.getGroup(gid);
+    assert.ok(groupSync !== null);
+    assert.strictEquals(groupSync.gid, gid);
+    assert.strictEquals(groupAsync?.gid, gid);
+
+    const oldMask = unixUser.umask();
+    assert.strictEquals(typeof oldMask, "number");
+    assert.strictEquals(unixUser.umask(oldMask), oldMask);
+
+    assert.strictEquals(unixSignals.UnixSignal.SIGTERM, "SIGTERM");
+    assert.strictEquals(Object.isFrozen(unixSignals.UnixSignal), true);
+    assert.ok(unixSignals.listSignals().includes("SIGTERM"));
+    assert.ok(unixSignals.signalNumber("SIGTERM") > 0);
+    unixSignals.raise("SIGCONT");
+    assertThrowsCode(() => unixSignals.kill(-1, "SIGCONT"), ["VAEL_UNIX_INVALID_INPUT"]);
+
+    const core = unixRlimit.get("core");
+    assert.ok(core !== null && typeof core === "object");
+    unixRlimit.set("core", core.soft, core.hard);
+    const nofile = unixRlimit.get("nofile");
+    assert.ok(nofile.soft === null || typeof nofile.soft === "number");
+
+    const mountListSync = linuxMounts.listSync();
+    assert.ok(mountListSync.length >= 1);
+    const rootMountSync = linuxMounts.findMountSync("/");
+    assert.ok(rootMountSync !== null);
+    assert.strictEquals(rootMountSync.mountPoint, "/");
+    const rootMountAsync = await linuxMounts.findMount("/");
+    assert.strictEquals(rootMountAsync?.mountPoint, "/");
+  });
+
+  test("Linux systemd sd_notify with temp Unix socket and headless systemctl check", async () => {
+    const prevNotify = envGet("NOTIFY_SOCKET");
+    envRemove("NOTIFY_SOCKET");
+    assert.strictEquals(linuxSystemd.notifySync("READY=1"), false);
+    assert.strictEquals(linuxSystemd.watchdogUsec(), null);
+
+    const py = whichSync("python3");
+    if (py !== null) {
+      const dir = join(tempDir(), `vael-sd-${v4()}`);
+      mkdir(dir, { recursive: true });
+      const sockPath = join(dir, "notify.sock");
+      const outPath = join(dir, "msgs.txt");
+      const script = [
+        "import socket, sys",
+        "sock_path, out_path = sys.argv[1], sys.argv[2]",
+        "s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)",
+        "s.settimeout(5.0)",
+        "s.bind(sock_path)",
+        "msgs = []",
+        "for _ in range(3):",
+        "    data, _ = s.recvfrom(4096)",
+        "    msgs.append(data.decode('utf-8'))",
+        "with open(out_path, 'w', encoding='utf-8') as f:",
+        "    f.write('\\n---\\n'.join(msgs))",
+        "s.close()",
+      ].join("\n");
+
+      const child = spawn([py, "-c", script, sockPath, outPath], {
+        stdin: "null",
+        stdout: "null",
+        stderr: "piped",
+      });
+      try {
+        for (let i = 0; i < 100 && !exists(sockPath); i++) {
+          await sleep(20);
+        }
+        assert.strictEquals(exists(sockPath), true, "python notify socket did not appear");
+        envSet("NOTIFY_SOCKET", sockPath);
+        assert.strictEquals(await linuxSystemd.ready(), true);
+        assert.strictEquals(linuxSystemd.notifyStatusSync("serving"), true);
+        assert.strictEquals(await linuxSystemd.stopping(), true);
+
+        const res = await child.wait();
+        assert.strictEquals(res.success, true, `python listener failed code=${res.code}`);
+        const received = readTextFile(outPath);
+        assert.ok(received.includes("READY=1"));
+        assert.ok(received.includes("STATUS=serving"));
+        assert.ok(received.includes("STOPPING=1"));
+      } finally {
+        if (prevNotify !== undefined) {
+          envSet("NOTIFY_SOCKET", prevNotify);
+        } else {
+          envRemove("NOTIFY_SOCKET");
+        }
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // already exited
+        }
+        if (exists(dir)) {
+          remove(dir, { recursive: true });
+        }
+      }
+    } else if (prevNotify !== undefined) {
+      envSet("NOTIFY_SOCKET", prevNotify);
+    }
+
+    if (!linuxSystemd.isAvailable()) {
+      await assertRejectsCode(() => linuxSystemd.list("system"), [
+        "VAEL_LINUX_UNAVAILABLE",
+        "VAEL_LINUX_COMMAND_FAILED",
+      ]);
+    }
+  });
+
+  test("Linux libsecret, kernel keyring, and os/{service,keyring} facades", async () => {
+    if (!linuxLibsecret.isAvailable()) {
+      await assertRejectsCode(() => linuxLibsecret.getSecret("vael-test", "acct"), [
+        "VAEL_LINUX_UNAVAILABLE",
+      ]);
+    } else {
+      const missing = await linuxLibsecret.getSecretString(`vael-nonexistent-${v4()}`, "acct");
+      assert.strictEquals(missing, null);
+    }
+
+    if (linuxKeyring.isAvailable()) {
+      const svc = `vaeljs-test-${v4()}`;
+      try {
+        await linuxKeyring.saveSecret("session", svc, "alice", "s3cr3t");
+        const got = await linuxKeyring.getSecretString("session", svc, "alice");
+        assert.strictEquals(got, "s3cr3t");
+        const keys = await linuxKeyring.listKeys("session");
+        assert.ok(Array.isArray(keys));
+        await linuxKeyring.setKeyTimeout("session", svc, "alice", 5);
+        const removed = await linuxKeyring.removeSecret("session", svc, "alice");
+        assert.strictEquals(removed, true);
+      } catch (err) {
+        assertErrorCode(err, [
+          "VAEL_LINUX_PERMISSION_DENIED",
+          "VAEL_LINUX_UNAVAILABLE",
+          "VAEL_LINUX_LIMIT_EXCEEDED",
+          "VAEL_LINUX_SYSTEM",
+        ]);
+      }
+    }
+
+    if (osService.isAvailable()) {
+      try {
+        const services = await osService.list("system");
+        assert.ok(Array.isArray(services));
+      } catch (err) {
+        assertErrorCode(err, [
+          "VAEL_SERVICE_UNAVAILABLE",
+          "VAEL_SERVICE_COMMAND_FAILED",
+          "VAEL_SERVICE_PERMISSION_DENIED",
+          "VAEL_SERVICE_SYSTEM",
+        ]);
+      }
+    }
+
+    if (osKeyring.isAvailable()) {
+      try {
+        const entries = await osKeyring.listSecrets(undefined, { backend: "linux-kernel" });
+        assert.ok(Array.isArray(entries));
+      } catch (err) {
+        assertErrorCode(err, [
+          "VAEL_KEYRING_PERMISSION_DENIED",
+          "VAEL_KEYRING_UNAVAILABLE",
+          "VAEL_KEYRING_SYSTEM",
+        ]);
+      }
+    }
+  });
+}

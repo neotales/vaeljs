@@ -299,7 +299,20 @@ assert(!Vael.getBuiltInModulesList().includes("vael:os/release"));
 assert(!Vael.getBuiltInModulesList().includes("vael:os/signals"));
 assert(!Vael.getBuiltInModulesList().includes("vael:os/sysinfo"));
 assert(!Vael.getBuiltInModulesList().includes("vael:os/user"));
-for (const hostWin32 of [
+for (const hostSpec of [
+    "vael:darwin/keychain",
+    "vael:darwin/launchd",
+    "vael:freebsd/jails",
+    "vael:freebsd/rc",
+    "vael:linux/keyring",
+    "vael:linux/libsecret",
+    "vael:linux/mounts",
+    "vael:linux/systemd",
+    "vael:os/keyring",
+    "vael:os/service",
+    "vael:unix/rlimit",
+    "vael:unix/signals",
+    "vael:unix/user",
     "vael:win32/accounts",
     "vael:win32/cred",
     "vael:win32/env",
@@ -308,9 +321,11 @@ for (const hostWin32 of [
     "vael:win32/service",
     "vael:win32/shortcut",
 ]) {
-    assert(!Vael.getBuiltInModulesList().includes(hostWin32));
-    assert(Vael.getBuiltInModule(hostWin32) === undefined);
+    assert(!Vael.getBuiltInModulesList().includes(hostSpec));
+    assert(Vael.getBuiltInModule(hostSpec) === undefined);
 }
+assert(Vael.getBuiltInModulesList().includes("vael:darwin/plist"));
+assert(Vael.getBuiltInModule("vael:darwin/plist")?.isAvailable() === true);
 assert(Vael.getBuiltInModulesList().includes("vael:win32/pe"));
 assert(Vael.getBuiltInModule("vael:win32/pe")?.isAvailable() === false);
 assert(Vael.getBuiltInModule("vael:os/proc") === undefined);
@@ -330,6 +345,32 @@ for (const blocked of [
     "VAEL:os/sysinfo",
     "vael:os/user",
     "VAEL:os/user",
+    "vael:darwin/keychain",
+    "VAEL:darwin/keychain",
+    "vael:darwin/launchd",
+    "VAEL:darwin/launchd",
+    "vael:freebsd/jails",
+    "VAEL:freebsd/jails",
+    "vael:freebsd/rc",
+    "VAEL:freebsd/rc",
+    "vael:linux/keyring",
+    "VAEL:linux/keyring",
+    "vael:linux/libsecret",
+    "VAEL:linux/libsecret",
+    "vael:linux/mounts",
+    "VAEL:linux/mounts",
+    "vael:linux/systemd",
+    "VAEL:linux/systemd",
+    "vael:os/keyring",
+    "VAEL:os/keyring",
+    "vael:os/service",
+    "VAEL:os/service",
+    "vael:unix/rlimit",
+    "VAEL:unix/rlimit",
+    "vael:unix/signals",
+    "VAEL:unix/signals",
+    "vael:unix/user",
+    "VAEL:unix/user",
     "vael:win32/accounts",
     "VAEL:win32/accounts",
     "vael:win32/cred",
@@ -409,6 +450,35 @@ if (peMod) {
         } catch (err) {
             code = err?.code ?? "";
         }
+        assert(code === "VAEL_UNSUPPORTED_PLATFORM", `expected VAEL_UNSUPPORTED_PLATFORM, got ${code}`);
+    }
+}
+
+const plistMod = Vael.getBuiltInModule("vael:darwin/plist");
+if (plistMod) {
+    const sample = { ok: true, count: 7, name: "vfs" };
+    const xml = plistMod.stringifyXml(sample);
+    const decoded = plistMod.parse(xml);
+    assert(decoded.ok === true && decoded.count === 7 && decoded.name === "vfs");
+    const bin = plistMod.encodeBinary(sample);
+    const decodedBin = plistMod.parseBinary(bin);
+    assert(decodedBin.ok === true && decodedBin.count === 7 && decodedBin.name === "vfs");
+    for (const syncCall of [
+        () => plistMod.readFileSync("/a.plist"),
+        () => plistMod.writeXmlFileSync("/a.plist", sample),
+        () => plistMod.writeBinaryFileSync("/a.bplist", sample),
+    ]) {
+        let code = "";
+        try { syncCall(); } catch (err) { code = err?.code ?? ""; }
+        assert(code === "VAEL_UNSUPPORTED_PLATFORM", `expected VAEL_UNSUPPORTED_PLATFORM, got ${code}`);
+    }
+    for (const asyncCall of [
+        () => plistMod.readFile("/a.plist"),
+        () => plistMod.writeXmlFile("/a.plist", sample),
+        () => plistMod.writeBinaryFile("/a.bplist", sample),
+    ]) {
+        let code = "";
+        try { await asyncCall(); } catch (err) { code = err?.code ?? ""; }
         assert(code === "VAEL_UNSUPPORTED_PLATFORM", `expected VAEL_UNSUPPORTED_PLATFORM, got ${code}`);
     }
 }
@@ -499,6 +569,19 @@ for (const forbidden of [
     "vael:os/sysinfo",
     "vael:os/user",
     "vael:ssh",
+    "vael:darwin/keychain",
+    "vael:darwin/launchd",
+    "vael:freebsd/jails",
+    "vael:freebsd/rc",
+    "vael:linux/keyring",
+    "vael:linux/libsecret",
+    "vael:linux/mounts",
+    "vael:linux/systemd",
+    "vael:os/keyring",
+    "vael:os/service",
+    "vael:unix/rlimit",
+    "vael:unix/signals",
+    "vael:unix/user",
     "vael:win32/accounts",
     "vael:win32/cred",
     "vael:win32/env",
@@ -540,6 +623,32 @@ for (const spec of [
     "VAEL:os/user",
     "vael:ssh",
     "VAEL:ssh",
+    "vael:darwin/keychain",
+    "VAEL:darwin/keychain",
+    "vael:darwin/launchd",
+    "VAEL:darwin/launchd",
+    "vael:freebsd/jails",
+    "VAEL:freebsd/jails",
+    "vael:freebsd/rc",
+    "VAEL:freebsd/rc",
+    "vael:linux/keyring",
+    "VAEL:linux/keyring",
+    "vael:linux/libsecret",
+    "VAEL:linux/libsecret",
+    "vael:linux/mounts",
+    "VAEL:linux/mounts",
+    "vael:linux/systemd",
+    "VAEL:linux/systemd",
+    "vael:os/keyring",
+    "VAEL:os/keyring",
+    "vael:os/service",
+    "VAEL:os/service",
+    "vael:unix/rlimit",
+    "VAEL:unix/rlimit",
+    "vael:unix/signals",
+    "VAEL:unix/signals",
+    "vael:unix/user",
+    "VAEL:unix/user",
     "vael:win32/accounts",
     "VAEL:win32/accounts",
     "vael:win32/cred",

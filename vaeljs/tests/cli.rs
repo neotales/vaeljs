@@ -1259,6 +1259,13 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
         expected_specifiers.push("vael:concurrency");
     }
     expected_specifiers.extend(["vael:console", "vael:cron", "vael:crypto"]);
+    if cfg!(feature = "vael-darwin") {
+        expected_specifiers.extend([
+            "vael:darwin/keychain",
+            "vael:darwin/launchd",
+            "vael:darwin/plist",
+        ]);
+    }
     if cfg!(feature = "vael-db") {
         expected_specifiers.extend(["vael:db", "vael:db/migrate"]);
     }
@@ -1287,15 +1294,30 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
             "vael:fmt/strip-ansi-code",
         ]);
     }
+    if cfg!(feature = "vael-freebsd") {
+        expected_specifiers.extend(["vael:freebsd/jails", "vael:freebsd/rc"]);
+    }
     expected_specifiers.extend(["vael:fs", "vael:fs/acl"]);
     if cfg!(feature = "vael-http") {
         expected_specifiers.push("vael:http");
     }
+    if cfg!(feature = "vael-linux") {
+        expected_specifiers.extend([
+            "vael:linux/keyring",
+            "vael:linux/libsecret",
+            "vael:linux/mounts",
+            "vael:linux/systemd",
+        ]);
+    }
+    expected_specifiers.extend(["vael:os", "vael:os/dirs"]);
+    if cfg!(feature = "vael-os-facades") {
+        expected_specifiers.push("vael:os/keyring");
+    }
+    expected_specifiers.extend(["vael:os/proc", "vael:os/release"]);
+    if cfg!(feature = "vael-os-facades") {
+        expected_specifiers.push("vael:os/service");
+    }
     expected_specifiers.extend([
-        "vael:os",
-        "vael:os/dirs",
-        "vael:os/proc",
-        "vael:os/release",
         "vael:os/signals",
         "vael:os/sysinfo",
         "vael:os/user",
@@ -1311,7 +1333,11 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
     if cfg!(feature = "vael-template") {
         expected_specifiers.push("vael:template");
     }
-    expected_specifiers.extend(["vael:test", "vael:uuid", "vael:uuid/v4", "vael:uuid/v7"]);
+    expected_specifiers.push("vael:test");
+    if cfg!(feature = "vael-unix") {
+        expected_specifiers.extend(["vael:unix/rlimit", "vael:unix/signals", "vael:unix/user"]);
+    }
+    expected_specifiers.extend(["vael:uuid", "vael:uuid/v4", "vael:uuid/v7"]);
     if cfg!(feature = "vael-win32") {
         expected_specifiers.extend([
             "vael:win32/accounts",

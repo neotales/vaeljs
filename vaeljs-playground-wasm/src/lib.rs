@@ -381,6 +381,7 @@ mod tests {
             "vael:assert",
             "vael:concurrency",
             "vael:crypto",
+            "vael:darwin/plist",
             "vael:dotenv",
             "vael:env",
             "vael:error",
@@ -407,6 +408,19 @@ mod tests {
             "vael:os/signals",
             "vael:os/sysinfo",
             "vael:os/user",
+            "vael:darwin/keychain",
+            "vael:darwin/launchd",
+            "vael:freebsd/jails",
+            "vael:freebsd/rc",
+            "vael:linux/keyring",
+            "vael:linux/libsecret",
+            "vael:linux/mounts",
+            "vael:linux/systemd",
+            "vael:os/keyring",
+            "vael:os/service",
+            "vael:unix/rlimit",
+            "vael:unix/signals",
+            "vael:unix/user",
             "vael:win32/accounts",
             "vael:win32/cred",
             "vael:win32/env",
@@ -993,5 +1007,89 @@ console.log("wasm-win32-pe-ok");
         }));
         assert_eq!(resp["ok"], true, "{resp}");
         assert_eq!(resp["stdout"], "wasm-win32-pe-ok\n");
+    }
+
+    #[test]
+    fn darwin_plist_parses_xml_and_binary_in_playground_while_host_os_modules_stay_absent() {
+        let resp = run_req(serde_json::json!({
+            "entry": "/main.ts",
+            "files": {
+                "/main.ts": r#"
+import assert from "vael:assert";
+import * as plist from "vael:darwin/plist";
+
+assert(plist.isAvailable() === true, "wasm playground must report plist.isAvailable() === true");
+
+const input = {
+    Label: "com.vaeljs.wasm.test",
+    Count: 42,
+    Ratio: 3.5,
+    Enabled: true,
+    Raw: new Uint8Array([1, 2, 3, 255]),
+    Items: ["alpha", "beta"],
+};
+const xml = plist.stringifyXml(input);
+const fromXml = plist.parse(xml) as any;
+assert(fromXml.Label === "com.vaeljs.wasm.test");
+assert(fromXml.Count === 42);
+assert(fromXml.Enabled === true);
+assert(fromXml.Raw instanceof Uint8Array && fromXml.Raw.length === 4 && fromXml.Raw[3] === 255);
+
+const bin = plist.encodeBinary(input);
+assert(bin[0] === 0x62 && bin[1] === 0x70, "expected bplist00 magic");
+const fromBin = plist.parseBinary(bin) as any;
+assert(fromBin.Label === "com.vaeljs.wasm.test");
+assert(fromBin.Count === 42);
+assert(fromBin.Items.length === 2 && fromBin.Items[1] === "beta");
+
+for (const syncFn of [
+    () => plist.readFileSync("/etc/hosts"),
+    () => plist.writeXmlFileSync("/tmp/a.plist", input),
+    () => plist.writeBinaryFileSync("/tmp/a.bplist", input),
+]) {
+    let code = "";
+    try { syncFn(); } catch (e: any) { code = e?.code ?? ""; }
+    assert(code === "VAEL_UNSUPPORTED_PLATFORM", `expected VAEL_UNSUPPORTED_PLATFORM, got ${code}`);
+}
+
+for (const asyncFn of [
+    () => plist.readFile("/etc/hosts"),
+    () => plist.writeXmlFile("/tmp/a.plist", input),
+    () => plist.writeBinaryFile("/tmp/a.bplist", input),
+]) {
+    let code = "";
+    try { await asyncFn(); } catch (e: any) { code = e?.code ?? ""; }
+    assert(code === "VAEL_UNSUPPORTED_PLATFORM", `expected VAEL_UNSUPPORTED_PLATFORM, got ${code}`);
+}
+
+for (const absentSpec of [
+    "vael:darwin/keychain",
+    "vael:darwin/launchd",
+    "vael:freebsd/jails",
+    "vael:freebsd/rc",
+    "vael:linux/keyring",
+    "vael:linux/libsecret",
+    "vael:linux/mounts",
+    "vael:linux/systemd",
+    "vael:os/keyring",
+    "vael:os/service",
+    "vael:unix/rlimit",
+    "vael:unix/signals",
+    "vael:unix/user",
+]) {
+    let failed = false;
+    try {
+        await import(absentSpec);
+    } catch {
+        failed = true;
+    }
+    assert(failed, `${absentSpec} must fail to import in playground`);
+}
+console.log("wasm-darwin-plist-ok");
+"#
+            }
+        }));
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["stdout"], "wasm-darwin-plist-ok\n");
     }
 }

@@ -55,6 +55,16 @@ fs = ["dep:getrandom", "dep:libc", "dep:thiserror", "dep:windows-sys"]
 http = ["dep:thiserror"]
 # Pure-Rust bounded XML and binary `bplist00` property list parser and serializer.
 darwin-plist = []
+# macOS / Darwin Keychain, launchd, and property list cores (`vael:darwin/*`).
+darwin = ["darwin-plist", "dep:thiserror", "dep:zeroize"]
+# FreeBSD jail introspection and rc.d / sysrc cores (`vael:freebsd/*`).
+freebsd = ["dep:thiserror"]
+# Linux libsecret, kernel keyctl keyring, systemd, and mountinfo cores (`vael:linux/*`).
+linux = ["dep:libc", "dep:thiserror", "dep:zeroize"]
+# Cross-platform OS service and credential keyring facades (`vael:os/service`, `vael:os/keyring`).
+platform-facades = ["dep:thiserror", "dep:zeroize"]
+# POSIX / Unix user/group/umask, signal table/signaling, and rlimit cores (`vael:unix/*`).
+unix = ["dep:libc", "dep:thiserror"]
 # Pure-Rust bounded PE `VS_VERSIONINFO` resource reader.
 win32-pe = []
 # Win32 host integration cores (Credential Manager, Registry, Env, PE Verify, Accounts, Shortcuts, SCM, Task Scheduler).
@@ -226,3 +236,23 @@ required-features = ["win32"]
 [[test]]
 name = "win32_suite"
 required-features = ["win32"]
+
+[[test]]
+name = "unix_os"
+required-features = ["unix"]
+
+[[test]]
+name = "linux_os"
+required-features = ["linux"]
+
+[[test]]
+name = "darwin_os"
+required-features = ["darwin"]
+
+[[test]]
+name = "freebsd_os"
+required-features = ["freebsd"]
+
+[[test]]
+name = "os_facades"
+required-features = ["platform-facades"]

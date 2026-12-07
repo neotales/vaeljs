@@ -267,6 +267,62 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
     if name == crate::template::SPECIFIER {
         return Some(crate::template::SPECIFIER);
     }
+    #[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
+    if name == crate::platform_os::darwin_plist::PLIST_SPECIFIER {
+        return Some(crate::platform_os::darwin_plist::PLIST_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-darwin", not(target_arch = "wasm32")))]
+    if name == crate::platform_os::darwin::KEYCHAIN_SPECIFIER {
+        return Some(crate::platform_os::darwin::KEYCHAIN_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-darwin", not(target_arch = "wasm32")))]
+    if name == crate::platform_os::darwin::LAUNCHD_SPECIFIER {
+        return Some(crate::platform_os::darwin::LAUNCHD_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-freebsd", not(target_arch = "wasm32")))]
+    if name == crate::platform_os::freebsd::JAILS_SPECIFIER {
+        return Some(crate::platform_os::freebsd::JAILS_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-freebsd", not(target_arch = "wasm32")))]
+    if name == crate::platform_os::freebsd::RC_SPECIFIER {
+        return Some(crate::platform_os::freebsd::RC_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+    if name == crate::platform_os::linux::KEYRING_SPECIFIER {
+        return Some(crate::platform_os::linux::KEYRING_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+    if name == crate::platform_os::linux::LIBSECRET_SPECIFIER {
+        return Some(crate::platform_os::linux::LIBSECRET_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+    if name == crate::platform_os::linux::MOUNTS_SPECIFIER {
+        return Some(crate::platform_os::linux::MOUNTS_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+    if name == crate::platform_os::linux::SYSTEMD_SPECIFIER {
+        return Some(crate::platform_os::linux::SYSTEMD_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-os-facades", not(target_arch = "wasm32")))]
+    if name == crate::platform_os::os_facades::KEYRING_SPECIFIER {
+        return Some(crate::platform_os::os_facades::KEYRING_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-os-facades", not(target_arch = "wasm32")))]
+    if name == crate::platform_os::os_facades::SERVICE_SPECIFIER {
+        return Some(crate::platform_os::os_facades::SERVICE_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+    if name == crate::platform_os::unix::RLIMIT_SPECIFIER {
+        return Some(crate::platform_os::unix::RLIMIT_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+    if name == crate::platform_os::unix::SIGNALS_SPECIFIER {
+        return Some(crate::platform_os::unix::SIGNALS_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+    if name == crate::platform_os::unix::USER_SPECIFIER {
+        return Some(crate::platform_os::unix::USER_SPECIFIER);
+    }
     #[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
     if name == crate::win32::PE_SPECIFIER {
         return Some(crate::win32::PE_SPECIFIER);
@@ -772,17 +828,30 @@ impl Resolver for FileResolver {
             if matches!(
                 path,
                 "archive"
+                    | "darwin/keychain"
+                    | "darwin/launchd"
                     | "db"
                     | "db/migrate"
                     | "exec"
                     | "fetch"
+                    | "freebsd/jails"
+                    | "freebsd/rc"
                     | "fs/acl"
+                    | "linux/keyring"
+                    | "linux/libsecret"
+                    | "linux/mounts"
+                    | "linux/systemd"
+                    | "os/keyring"
                     | "os/proc"
                     | "os/release"
+                    | "os/service"
                     | "os/signals"
                     | "os/sysinfo"
                     | "os/user"
                     | "ssh"
+                    | "unix/rlimit"
+                    | "unix/signals"
+                    | "unix/user"
                     | "win32/accounts"
                     | "win32/cred"
                     | "win32/env"
@@ -1320,17 +1389,30 @@ impl Loader for FileLoader {
             && matches!(
                 path,
                 "archive"
+                    | "darwin/keychain"
+                    | "darwin/launchd"
                     | "db"
                     | "db/migrate"
                     | "exec"
                     | "fetch"
+                    | "freebsd/jails"
+                    | "freebsd/rc"
                     | "fs/acl"
+                    | "linux/keyring"
+                    | "linux/libsecret"
+                    | "linux/mounts"
+                    | "linux/systemd"
+                    | "os/keyring"
                     | "os/proc"
                     | "os/release"
+                    | "os/service"
                     | "os/signals"
                     | "os/sysinfo"
                     | "os/user"
                     | "ssh"
+                    | "unix/rlimit"
+                    | "unix/signals"
+                    | "unix/user"
                     | "win32/accounts"
                     | "win32/cred"
                     | "win32/env"
@@ -1431,6 +1513,104 @@ impl Loader for FileLoader {
         #[cfg(feature = "vael-template")]
         if name == crate::template::SPECIFIER {
             return Module::declare_def::<crate::template::TemplateModule, _>(ctx.clone(), name);
+        }
+        #[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
+        if name == crate::platform_os::darwin_plist::PLIST_SPECIFIER {
+            return Module::declare_def::<crate::platform_os::darwin_plist::DarwinPlistModule, _>(
+                ctx.clone(),
+                name,
+            );
+        }
+        #[cfg(all(feature = "vael-darwin", not(target_arch = "wasm32")))]
+        if name == crate::platform_os::darwin::KEYCHAIN_SPECIFIER {
+            return Module::declare_def::<crate::platform_os::darwin::DarwinKeychainModule, _>(
+                ctx.clone(),
+                name,
+            );
+        }
+        #[cfg(all(feature = "vael-darwin", not(target_arch = "wasm32")))]
+        if name == crate::platform_os::darwin::LAUNCHD_SPECIFIER {
+            return Module::declare_def::<crate::platform_os::darwin::DarwinLaunchdModule, _>(
+                ctx.clone(),
+                name,
+            );
+        }
+        #[cfg(all(feature = "vael-freebsd", not(target_arch = "wasm32")))]
+        if name == crate::platform_os::freebsd::JAILS_SPECIFIER {
+            return Module::declare_def::<crate::platform_os::freebsd::FreeBsdJailsModule, _>(
+                ctx.clone(),
+                name,
+            );
+        }
+        #[cfg(all(feature = "vael-freebsd", not(target_arch = "wasm32")))]
+        if name == crate::platform_os::freebsd::RC_SPECIFIER {
+            return Module::declare_def::<crate::platform_os::freebsd::FreeBsdRcModule, _>(
+                ctx.clone(),
+                name,
+            );
+        }
+        #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+        if name == crate::platform_os::linux::KEYRING_SPECIFIER {
+            return Module::declare_def::<crate::platform_os::linux::LinuxKeyringModule, _>(
+                ctx.clone(),
+                name,
+            );
+        }
+        #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+        if name == crate::platform_os::linux::LIBSECRET_SPECIFIER {
+            return Module::declare_def::<crate::platform_os::linux::LinuxLibsecretModule, _>(
+                ctx.clone(),
+                name,
+            );
+        }
+        #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+        if name == crate::platform_os::linux::MOUNTS_SPECIFIER {
+            return Module::declare_def::<crate::platform_os::linux::LinuxMountsModule, _>(
+                ctx.clone(),
+                name,
+            );
+        }
+        #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+        if name == crate::platform_os::linux::SYSTEMD_SPECIFIER {
+            return Module::declare_def::<crate::platform_os::linux::LinuxSystemdModule, _>(
+                ctx.clone(),
+                name,
+            );
+        }
+        #[cfg(all(feature = "vael-os-facades", not(target_arch = "wasm32")))]
+        if name == crate::platform_os::os_facades::KEYRING_SPECIFIER {
+            return Module::declare_def::<crate::platform_os::os_facades::OsKeyringModule, _>(
+                ctx.clone(),
+                name,
+            );
+        }
+        #[cfg(all(feature = "vael-os-facades", not(target_arch = "wasm32")))]
+        if name == crate::platform_os::os_facades::SERVICE_SPECIFIER {
+            return Module::declare_def::<crate::platform_os::os_facades::OsServiceModule, _>(
+                ctx.clone(),
+                name,
+            );
+        }
+        #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+        if name == crate::platform_os::unix::RLIMIT_SPECIFIER {
+            return Module::declare_def::<crate::platform_os::unix::UnixRlimitModule, _>(
+                ctx.clone(),
+                name,
+            );
+        }
+        #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+        if name == crate::platform_os::unix::SIGNALS_SPECIFIER {
+            return Module::declare_def::<crate::platform_os::unix::UnixSignalsModule, _>(
+                ctx.clone(),
+                name,
+            );
+        }
+        #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+        if name == crate::platform_os::unix::USER_SPECIFIER {
+            return Module::declare_def::<crate::platform_os::unix::UnixUserModule, _>(
+                ctx.clone(),
+                name,
+            );
         }
         #[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
         if name == crate::win32::PE_SPECIFIER {
@@ -1866,6 +2046,32 @@ mod tests {
                 "VAEL:os/sysinfo",
                 "vael:os/user",
                 "VAEL:os/user",
+                "vael:darwin/keychain",
+                "VAEL:darwin/keychain",
+                "vael:darwin/launchd",
+                "VAEL:darwin/launchd",
+                "vael:freebsd/jails",
+                "VAEL:freebsd/jails",
+                "vael:freebsd/rc",
+                "VAEL:freebsd/rc",
+                "vael:linux/keyring",
+                "VAEL:linux/keyring",
+                "vael:linux/libsecret",
+                "VAEL:linux/libsecret",
+                "vael:linux/mounts",
+                "VAEL:linux/mounts",
+                "vael:linux/systemd",
+                "VAEL:linux/systemd",
+                "vael:os/keyring",
+                "VAEL:os/keyring",
+                "vael:os/service",
+                "VAEL:os/service",
+                "vael:unix/rlimit",
+                "VAEL:unix/rlimit",
+                "vael:unix/signals",
+                "VAEL:unix/signals",
+                "vael:unix/user",
+                "VAEL:unix/user",
                 "vael:win32/accounts",
                 "VAEL:win32/accounts",
                 "vael:win32/cred",

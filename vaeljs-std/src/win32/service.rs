@@ -751,7 +751,7 @@ mod win_impl {
         let wide_pw = opts
             .password
             .as_deref()
-            .map(to_wide_nul_zeroizing)
+            .map(|pw| to_wide_nul_zeroizing(pw.as_str()))
             .transpose()?;
 
         // SAFETY: All wide buffers remain alive across `CreateServiceW` and handle is closed by `ScHandleGuard`.

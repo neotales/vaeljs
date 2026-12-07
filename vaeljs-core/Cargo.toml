@@ -23,7 +23,7 @@ categories = ["compilers", "web-programming", "asynchronous"]
 # under `vael-slices`, so it is not embedded in a disabled binary. Features are
 # additive and unify across the dependency graph; this is surface selection,
 # not a sandbox.
-default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-http", "vael-resilience", "vael-results", "vael-slices", "vael-strings", "vael-template", "vael-win32", "node-compat", "npm"]
+default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-http", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-slices", "vael-strings", "vael-template", "vael-unix", "vael-win32", "node-compat", "npm"]
 # The shared `vael:ansi` module backed by `vaeljs-builtins/ansi`.
 vael-ansi = ["vaeljs-builtins/ansi"]
 # The `vael:archive` hardened archive module (`tar`, `tar.gz`, `tar.zst`, `zip`)
@@ -82,6 +82,21 @@ vael-strings = ["vaeljs-builtins/strings"]
 # The `vael:template` Go text/template + Sprig module backed by
 # `vaeljs-std/template`. Opt-outable with `--no-default-features`.
 vael-template = ["vaeljs-std/template", "dep:serde_json"]
+# The 3 `vael:darwin/*` macOS Keychain, `launchd`, and pure-Rust property list
+# modules backed by `vaeljs-std/darwin`. Opt-outable with `--no-default-features`.
+vael-darwin = ["vaeljs-std/darwin"]
+# The 2 `vael:freebsd/*` FreeBSD jail and `rc.d`/`sysrc` modules backed by
+# `vaeljs-std/freebsd`. Opt-outable with `--no-default-features`.
+vael-freebsd = ["vaeljs-std/freebsd"]
+# The 4 `vael:linux/*` Linux libsecret, keyring, systemd, and mounts modules
+# backed by `vaeljs-std/linux`. Opt-outable with `--no-default-features`.
+vael-linux = ["vaeljs-std/linux"]
+# The 2 cross-platform OS facade modules (`vael:os/keyring`, `vael:os/service`)
+# backed by `vaeljs-std/platform-facades`. Opt-outable with `--no-default-features`.
+vael-os-facades = ["vaeljs-std/platform-facades"]
+# The 3 `vael:unix/*` POSIX user, signals, and rlimit modules backed by
+# `vaeljs-std/unix`. Opt-outable with `--no-default-features`.
+vael-unix = ["vaeljs-std/unix"]
 # The 8 `vael:win32/*` host integration and PE metadata modules backed by
 # `vaeljs-std/win32`. Opt-outable with `--no-default-features`.
 vael-win32 = ["vaeljs-std/win32"]

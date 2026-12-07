@@ -109,6 +109,12 @@ interface VaelBuiltInModuleMap {
   "vael:console": typeof import("vael:console")["default"];
   /** Built-in `vael:crypto` module object. @since 0.0.0-alpha.0 */
   "vael:crypto": typeof import("vael:crypto");
+  /** Built-in `vael:darwin/keychain` module object. @since 0.0.0-alpha.8 */
+  "vael:darwin/keychain": typeof import("vael:darwin/keychain");
+  /** Built-in `vael:darwin/launchd` module object. @since 0.0.0-alpha.8 */
+  "vael:darwin/launchd": typeof import("vael:darwin/launchd");
+  /** Built-in `vael:darwin/plist` module object. @since 0.0.0-alpha.8 */
+  "vael:darwin/plist": typeof import("vael:darwin/plist");
   /** Built-in `vael:dotenv` module object. @since 0.0.0-alpha.8 */
   "vael:dotenv": typeof import("vael:dotenv");
   /** Built-in `vael:env` module object. @since 0.0.0-alpha.8 */
@@ -131,18 +137,34 @@ interface VaelBuiltInModuleMap {
   "vael:fmt/printf": typeof import("vael:fmt/printf");
   /** Built-in `vael:fmt/strip-ansi-code` module object. @since 0.0.0-alpha.2 */
   "vael:fmt/strip-ansi-code": typeof import("vael:fmt/strip-ansi-code");
+  /** Built-in `vael:freebsd/jails` module object. @since 0.0.0-alpha.8 */
+  "vael:freebsd/jails": typeof import("vael:freebsd/jails");
+  /** Built-in `vael:freebsd/rc` module object. @since 0.0.0-alpha.8 */
+  "vael:freebsd/rc": typeof import("vael:freebsd/rc");
   /** Built-in `vael:fs` module object. @since 0.0.0-alpha.0 */
   "vael:fs": typeof import("vael:fs");
   /** Built-in `vael:fs/acl` module object. @since 0.0.0-alpha.2 */
   "vael:fs/acl": typeof import("vael:fs/acl");
+  /** Built-in `vael:linux/keyring` module object. @since 0.0.0-alpha.8 */
+  "vael:linux/keyring": typeof import("vael:linux/keyring");
+  /** Built-in `vael:linux/libsecret` module object. @since 0.0.0-alpha.8 */
+  "vael:linux/libsecret": typeof import("vael:linux/libsecret");
+  /** Built-in `vael:linux/mounts` module object. @since 0.0.0-alpha.8 */
+  "vael:linux/mounts": typeof import("vael:linux/mounts");
+  /** Built-in `vael:linux/systemd` module object. @since 0.0.0-alpha.8 */
+  "vael:linux/systemd": typeof import("vael:linux/systemd");
   /** Built-in `vael:os` module object. @since 0.0.0-alpha.0 */
   "vael:os": typeof import("vael:os");
   /** Built-in `vael:os/dirs` module object. @since 0.0.0-alpha.2 */
   "vael:os/dirs": typeof import("vael:os/dirs");
+  /** Built-in `vael:os/keyring` module object. @since 0.0.0-alpha.8 */
+  "vael:os/keyring": typeof import("vael:os/keyring");
   /** Built-in `vael:os/proc` module object. @since 0.0.0-alpha.8 */
   "vael:os/proc": typeof import("vael:os/proc");
   /** Built-in `vael:os/release` module object. @since 0.0.0-alpha.8 */
   "vael:os/release": typeof import("vael:os/release");
+  /** Built-in `vael:os/service` module object. @since 0.0.0-alpha.8 */
+  "vael:os/service": typeof import("vael:os/service");
   /** Built-in `vael:os/signals` module object. @since 0.0.0-alpha.8 */
   "vael:os/signals": typeof import("vael:os/signals");
   /** Built-in `vael:os/sysinfo` module object. @since 0.0.0-alpha.8 */
@@ -167,6 +189,12 @@ interface VaelBuiltInModuleMap {
   "vael:template": Omit<typeof import("vael:template"), "default">;
   /** Built-in `vael:test` module object. @since 0.0.0-alpha.0 */
   "vael:test": Omit<typeof import("vael:test"), "default">;
+  /** Built-in `vael:unix/rlimit` module object. @since 0.0.0-alpha.8 */
+  "vael:unix/rlimit": typeof import("vael:unix/rlimit");
+  /** Built-in `vael:unix/signals` module object. @since 0.0.0-alpha.8 */
+  "vael:unix/signals": typeof import("vael:unix/signals");
+  /** Built-in `vael:unix/user` module object. @since 0.0.0-alpha.8 */
+  "vael:unix/user": typeof import("vael:unix/user");
   /** Built-in `vael:uuid` module object. @since 0.0.0-alpha.0 */
   "vael:uuid": typeof import("vael:uuid");
   /** Built-in `vael:uuid/v4` module object. @since 0.0.0-alpha.0 */

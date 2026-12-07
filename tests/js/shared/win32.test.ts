@@ -268,6 +268,21 @@ if (!WINDOWS) {
             await key.setValue("count", { type: "dword", value: 42 });
             assert.strictEquals((await key.getValue("count"))?.value, 42);
         }
+        {
+            const key = registry.openKeySync("HKCU", subkey, { rights: "read" });
+            assert.throws(() => (key.close as (...a: unknown[]) => void)(1), TypeError);
+            assert.throws(() => key.getValueSync.call({}, "hello"), TypeError);
+            key.close();
+            assert.strictEquals(key.closed, true);
+            assert.throws(() => key.getValueSync("hello"), Error);
+            let asyncFailed = false;
+            try {
+                await key.getValue("hello");
+            } catch {
+                asyncFailed = true;
+            }
+            assert.strictEquals(asyncFailed, true);
+        }
         await registry.deleteKey("HKCU", subkey);
 
         const targetName = `vaeljs-test-${suffix}`;
@@ -277,10 +292,11 @@ if (!WINDOWS) {
         );
         const loaded = await cred.getSecretString({ targetName });
         assert.strictEquals(loaded, "s3cr3t");
+        assert.strictEquals(cred.getSecretStringSync({ targetName }), "s3cr3t");
         const loadedSecret = await cred.getSecret({ targetName });
         assert.ok(loadedSecret !== null);
         assert.ok(loadedSecret.secret instanceof Uint8Array);
-        assert.strictEquals(new TextDecoder().decode(loadedSecret.secret), "s3cr3t");
+        assert.strictEquals(String.fromCharCode(...loadedSecret.secret), "s3cr3t");
         assert.strictEquals(await cred.removeSecret({ targetName }), true);
     });
 }

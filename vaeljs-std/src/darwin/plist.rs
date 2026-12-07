@@ -1344,6 +1344,224 @@ fn civil_from_days(z: i64) -> Result<(i64, u32, u32), PlistError> {
     Ok((year, m as u32, d as u32))
 }
 
+/// Error returned by bounded plist file helpers ([`read_file`],
+/// [`write_xml_file`], [`write_binary_file`]).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub enum PlistIoError {
+    /// Plist parsing or serialization failure.
+    Plist(PlistError),
+    /// Filesystem I/O failure.
+    Io(std::io::Error),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl fmt::Display for PlistIoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plist(err) => err.fmt(f),
+            Self::Io(err) => write!(f, "plist file I/O failed: {err}"),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::error::Error for PlistIoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Plist(err) => Some(err),
+            Self::Io(err) => Some(err),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<PlistError> for PlistIoError {
+    fn from(err: PlistError) -> Self {
+        Self::Plist(err)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<std::io::Error> for PlistIoError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Reads and parses a property list file (XML or binary `bplist00`), enforcing
+/// [`MAX_PLIST_BYTES`] before unbounded allocation.
+///
+/// # Errors
+///
+/// Returns [`PlistIoError::Io`] on filesystem failure or [`PlistIoError::Plist`]
+/// if the file exceeds [`MAX_PLIST_BYTES`] or is malformed.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_file(path: &std::path::Path) -> Result<PlistValue, PlistIoError> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take((MAX_PLIST_BYTES as u64) + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_PLIST_BYTES {
+        return Err(PlistIoError::Plist(PlistError::LimitExceeded(
+            "plist file exceeds MAX_PLIST_BYTES",
+        )));
+    }
+    Ok(parse_plist(&buf)?)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct PlistTempFileGuard {
+    path: std::path::PathBuf,
+    armed: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PlistTempFileGuard {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for PlistTempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_write_target_path(path: &std::path::Path) -> Result<&std::path::Path, std::io::Error> {
+    let encoded = path.as_os_str().as_encoded_bytes();
+    if encoded.is_empty() || encoded.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target path must be non-empty without NUL bytes",
+        ));
+    }
+    let last_is_sep = encoded
+        .last()
+        .copied()
+        .is_some_and(|b| b == b'/' || (cfg!(windows) && b == b'\\'));
+    let ends_with_dot = matches!(
+        path.components().next_back(),
+        Some(std::path::Component::CurDir)
+    );
+    if last_is_sep || ends_with_dot || path.file_name().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target path must name a file",
+        ));
+    }
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
+    };
+    Ok(parent)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn next_temp_file_name() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher as _, Hasher as _};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(seq);
+    hasher.write_u32(std::process::id());
+    let rand = hasher.finish();
+    format!(".vaeljs-plist-tmp-{}-{seq}-{rand:016x}", std::process::id())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_bytes_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), PlistIoError> {
+    use std::io::Write as _;
+
+    let parent = validate_write_target_path(path)?;
+    const MAX_TEMP_ATTEMPTS: usize = 64;
+
+    let mut created = None;
+    for _ in 0..MAX_TEMP_ATTEMPTS {
+        let candidate = parent.join(next_temp_file_name());
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                created = Some((PlistTempFileGuard::new(candidate), file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(PlistIoError::Io(err)),
+        }
+    }
+
+    let (mut guard, file) = created.ok_or_else(|| {
+        PlistIoError::Io(std::io::Error::other(
+            "could not allocate a unique temporary plist file",
+        ))
+    })?;
+
+    // Scope `file` so the OS handle closes before `guard` unlinks on failure.
+    {
+        let mut file = file;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+
+    std::fs::rename(guard.path(), path)?;
+    guard.disarm();
+    Ok(())
+}
+
+/// Serializes `value` as XML and atomically writes it to `path`.
+///
+/// Writes to a unique sibling temporary file via `create_new(true)`, calls
+/// `sync_all()`, and atomically renames into `path` (cleaning up the temp file
+/// on error).
+///
+/// # Errors
+///
+/// Returns [`PlistIoError`] on serialization or filesystem write failure.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_xml_file(path: &std::path::Path, value: &PlistValue) -> Result<(), PlistIoError> {
+    let xml = to_xml(value)?;
+    write_bytes_atomic(path, xml.as_bytes())
+}
+
+/// Serializes `value` as binary `bplist00` and atomically writes it to `path`.
+///
+/// Writes to a unique sibling temporary file via `create_new(true)`, calls
+/// `sync_all()`, and atomically renames into `path` (cleaning up the temp file
+/// on error).
+///
+/// # Errors
+///
+/// Returns [`PlistIoError`] on serialization or filesystem write failure.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_binary_file(path: &std::path::Path, value: &PlistValue) -> Result<(), PlistIoError> {
+    let bytes = to_binary(value)?;
+    write_bytes_atomic(path, &bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1490,5 +1708,45 @@ mod tests {
             parse_plist(&dict_bytes),
             Err(PlistError::InvalidFormat(_))
         ));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn atomic_plist_writes_overwrite_cleanly_and_cleanup_on_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let xml_path = dir.path().join("app.plist");
+        let bin_path = dir.path().join("app.bplist");
+
+        let mut d1 = BTreeMap::new();
+        d1.insert("Version".to_owned(), PlistValue::Integer(1));
+        write_xml_file(&xml_path, &PlistValue::Dict(d1)).expect("initial xml write");
+
+        let mut d2 = BTreeMap::new();
+        d2.insert("Version".to_owned(), PlistValue::Integer(2));
+        let v2 = PlistValue::Dict(d2);
+        write_xml_file(&xml_path, &v2).expect("overwrite xml");
+        assert_eq!(read_file(&xml_path).expect("read overwritten xml"), v2);
+
+        write_binary_file(&bin_path, &v2).expect("write binary");
+        assert_eq!(read_file(&bin_path).expect("read binary"), v2);
+
+        // Overwriting a directory must fail and leave zero `.vaeljs-plist-tmp-*` files behind.
+        let sub_dir = dir.path().join("subdir");
+        std::fs::create_dir(&sub_dir).expect("mkdir");
+        assert!(write_xml_file(&sub_dir, &v2).is_err());
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(".vaeljs-plist-tmp-"))
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "unexpected leftover temp files: {leftovers:?}"
+        );
     }
 }

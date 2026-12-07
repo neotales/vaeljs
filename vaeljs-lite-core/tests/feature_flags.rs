@@ -35,6 +35,13 @@ fn expected_list() -> String {
     if cfg!(feature = "vael-crypto") {
         entries.push(r#""vael:crypto""#);
     }
+    if cfg!(all(feature = "vael-darwin", not(target_arch = "wasm32"))) {
+        entries.push(r#""vael:darwin/keychain""#);
+        entries.push(r#""vael:darwin/launchd""#);
+    }
+    if cfg!(any(feature = "vael-darwin", feature = "vael-darwin-plist")) {
+        entries.push(r#""vael:darwin/plist""#);
+    }
     if cfg!(feature = "vael-db") {
         entries.push(r#""vael:db""#);
         entries.push(r#""vael:db/migrate""#);
@@ -62,21 +69,46 @@ fn expected_list() -> String {
         entries.push(r#""vael:fmt/printf""#);
         entries.push(r#""vael:fmt/strip-ansi-code""#);
     }
+    if cfg!(all(feature = "vael-freebsd", not(target_arch = "wasm32"))) {
+        entries.push(r#""vael:freebsd/jails""#);
+        entries.push(r#""vael:freebsd/rc""#);
+    }
     if cfg!(feature = "vael-fs") {
         entries.push(r#""vael:fs""#);
         entries.push(r#""vael:fs/acl""#);
     }
+    if cfg!(all(feature = "vael-linux", not(target_arch = "wasm32"))) {
+        entries.push(r#""vael:linux/keyring""#);
+        entries.push(r#""vael:linux/libsecret""#);
+        entries.push(r#""vael:linux/mounts""#);
+        entries.push(r#""vael:linux/systemd""#);
+    }
     if cfg!(feature = "vael-os") {
         entries.push(r#""vael:os""#);
         entries.push(r#""vael:os/dirs""#);
+        if cfg!(all(
+            feature = "vael-os-facades",
+            not(target_arch = "wasm32")
+        )) {
+            entries.push(r#""vael:os/keyring""#);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             entries.push(r#""vael:os/proc""#);
             entries.push(r#""vael:os/release""#);
+            if cfg!(feature = "vael-os-facades") {
+                entries.push(r#""vael:os/service""#);
+            }
             entries.push(r#""vael:os/signals""#);
             entries.push(r#""vael:os/sysinfo""#);
             entries.push(r#""vael:os/user""#);
         }
+    } else if cfg!(all(
+        feature = "vael-os-facades",
+        not(target_arch = "wasm32")
+    )) {
+        entries.push(r#""vael:os/keyring""#);
+        entries.push(r#""vael:os/service""#);
     }
     if cfg!(feature = "vael-path") {
         entries.push(r#""vael:path""#);
@@ -102,6 +134,11 @@ fn expected_list() -> String {
     }
     if cfg!(feature = "vael-test") {
         entries.push(r#""vael:test""#);
+    }
+    if cfg!(all(feature = "vael-unix", not(target_arch = "wasm32"))) {
+        entries.push(r#""vael:unix/rlimit""#);
+        entries.push(r#""vael:unix/signals""#);
+        entries.push(r#""vael:unix/user""#);
     }
     if cfg!(feature = "vael-uuid") {
         entries.push(r#""vael:uuid""#);
@@ -1821,4 +1858,97 @@ for (const spec of [
 }
 "#)
     .expect("win32 absent");
+}
+
+#[test]
+#[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
+fn darwin_plist_is_present_when_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (!list.includes("vael:darwin/plist")) {
+    throw new Error(`vael:darwin/plist missing: ${JSON.stringify(list)}`);
+}
+const mod = await import("vael:darwin/plist");
+if (mod.isAvailable() !== true) throw new Error("plist must report available");
+const xml = mod.stringifyXml({ hello: "world", ok: true, count: 42 });
+const parsed = mod.parse(xml);
+if (parsed.hello !== "world" || parsed.ok !== true || parsed.count !== 42) {
+    throw new Error("plist round-trip mismatch");
+}
+const bin = mod.encodeBinary(parsed);
+const parsedBin = mod.parse(bin);
+if (parsedBin.hello !== "world" || parsedBin.ok !== true || parsedBin.count !== 42) {
+    throw new Error("bplist round-trip mismatch");
+}
+"#)
+    .expect("darwin plist feature");
+}
+
+#[test]
+#[cfg(all(feature = "vael-darwin-plist", not(feature = "vael-darwin")))]
+fn darwin_plist_only_excludes_keychain_and_launchd() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+for (const hostSpec of ["vael:darwin/keychain", "vael:darwin/launchd"]) {
+    if (list.includes(hostSpec) || Vael.getBuiltInModule(hostSpec) !== undefined) {
+        throw new Error(`${hostSpec} leaked in plist-only build`);
+    }
+    let imported = false;
+    try { await import(hostSpec); imported = true; } catch {}
+    if (imported) throw new Error(`${hostSpec} importable in plist-only build`);
+}
+"#)
+    .expect("darwin plist-only isolation");
+}
+
+#[test]
+#[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
+fn unix_modules_are_present_when_enabled() {
+    run(r#"
+for (const spec of ["vael:unix/rlimit", "vael:unix/signals", "vael:unix/user"]) {
+    if (!Vael.getBuiltInModulesList().includes(spec)) throw new Error(`missing ${spec}`);
+    const ns = await import(spec);
+    if (typeof ns.isAvailable !== "function") throw new Error(`${spec}.isAvailable missing`);
+}
+"#)
+    .expect("unix feature");
+}
+
+#[test]
+#[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
+fn linux_modules_are_present_when_enabled() {
+    run(r#"
+for (const spec of ["vael:linux/keyring", "vael:linux/libsecret", "vael:linux/mounts", "vael:linux/systemd"]) {
+    if (!Vael.getBuiltInModulesList().includes(spec)) throw new Error(`missing ${spec}`);
+    const ns = await import(spec);
+    if (typeof ns.isAvailable !== "function") throw new Error(`${spec}.isAvailable missing`);
+}
+"#)
+    .expect("linux feature");
+}
+
+#[test]
+#[cfg(all(feature = "vael-freebsd", not(target_arch = "wasm32")))]
+fn freebsd_modules_are_present_when_enabled() {
+    run(r#"
+for (const spec of ["vael:freebsd/jails", "vael:freebsd/rc"]) {
+    if (!Vael.getBuiltInModulesList().includes(spec)) throw new Error(`missing ${spec}`);
+    const ns = await import(spec);
+    if (typeof ns.isAvailable !== "function") throw new Error(`${spec}.isAvailable missing`);
+}
+"#)
+    .expect("freebsd feature");
+}
+
+#[test]
+#[cfg(all(feature = "vael-os-facades", not(target_arch = "wasm32")))]
+fn os_facades_are_present_when_enabled() {
+    run(r#"
+for (const spec of ["vael:os/keyring", "vael:os/service"]) {
+    if (!Vael.getBuiltInModulesList().includes(spec)) throw new Error(`missing ${spec}`);
+    const ns = await import(spec);
+    if (typeof ns.isAvailable !== "function") throw new Error(`${spec}.isAvailable missing`);
+}
+"#)
+    .expect("os facades feature");
 }

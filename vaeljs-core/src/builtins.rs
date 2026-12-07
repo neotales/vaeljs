@@ -292,6 +292,43 @@ const TEMPLATE_IMPL_TOKEN: &str = "// __VAEL_TEMPLATE_IMPL__";
 /// The marker replaced with the `template` registry entry.
 const TEMPLATE_REGISTRY_TOKEN: &str = "// __VAEL_TEMPLATE_REGISTRY_ENTRY__";
 
+/// The marker replaced with the `unix` implementation source.
+const UNIX_IMPL_TOKEN: &str = "// __VAEL_UNIX_IMPL__";
+/// The marker replaced with the `unix` registry entries.
+const UNIX_REGISTRY_TOKEN: &str = "// __VAEL_UNIX_REGISTRY_ENTRIES__";
+#[cfg(feature = "vael-unix")]
+const UNIX_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/unix.js"), "\n)");
+
+/// The marker replaced with the `linux` implementation source.
+const LINUX_IMPL_TOKEN: &str = "// __VAEL_LINUX_IMPL__";
+/// The marker replaced with the `linux` registry entries.
+const LINUX_REGISTRY_TOKEN: &str = "// __VAEL_LINUX_REGISTRY_ENTRIES__";
+#[cfg(feature = "vael-linux")]
+const LINUX_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/linux.js"), "\n)");
+
+/// The marker replaced with the `darwin` implementation source.
+const DARWIN_IMPL_TOKEN: &str = "// __VAEL_DARWIN_IMPL__";
+/// The marker replaced with the `darwin` registry entries.
+const DARWIN_REGISTRY_TOKEN: &str = "// __VAEL_DARWIN_REGISTRY_ENTRIES__";
+#[cfg(feature = "vael-darwin")]
+const DARWIN_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/darwin.js"), "\n)");
+
+/// The marker replaced with the `freebsd` implementation source.
+const FREEBSD_IMPL_TOKEN: &str = "// __VAEL_FREEBSD_IMPL__";
+/// The marker replaced with the `freebsd` registry entries.
+const FREEBSD_REGISTRY_TOKEN: &str = "// __VAEL_FREEBSD_REGISTRY_ENTRIES__";
+#[cfg(feature = "vael-freebsd")]
+const FREEBSD_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/freebsd.js"), "\n)");
+
+/// The marker replaced with the `os-facades` implementation source.
+const OS_FACADES_IMPL_TOKEN: &str = "// __VAEL_OS_FACADES_IMPL__";
+/// The marker replaced with the `os/keyring` registry entry.
+const OS_FACADES_KEYRING_REGISTRY_TOKEN: &str = "// __VAEL_OS_FACADES_KEYRING_REGISTRY_ENTRY__";
+/// The marker replaced with the `os/service` registry entry.
+const OS_FACADES_SERVICE_REGISTRY_TOKEN: &str = "// __VAEL_OS_FACADES_SERVICE_REGISTRY_ENTRY__";
+#[cfg(feature = "vael-os-facades")]
+const OS_FACADES_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/os-facades.js"), "\n)");
+
 /// The marker replaced with the `win32` implementation source.
 const WIN32_IMPL_TOKEN: &str = "// __VAEL_WIN32_IMPL__";
 
@@ -582,6 +619,96 @@ pub(crate) fn vael_shim() -> String {
     let shim = shim
         .replace(TEMPLATE_IMPL_TOKEN, "")
         .replace(TEMPLATE_REGISTRY_TOKEN, "");
+
+    #[cfg(feature = "vael-unix")]
+    let shim = shim
+        .replace(
+            UNIX_IMPL_TOKEN,
+            &format!("const unixMod = (\n{UNIX_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"),
+        )
+        .replace(
+            UNIX_REGISTRY_TOKEN,
+            "[\"vael:unix/rlimit\", unixMod.rlimit],\n\
+             [\"vael:unix/signals\", unixMod.signals],\n\
+             [\"vael:unix/user\", unixMod.user],",
+        );
+    #[cfg(not(feature = "vael-unix"))]
+    let shim = shim
+        .replace(UNIX_IMPL_TOKEN, "")
+        .replace(UNIX_REGISTRY_TOKEN, "");
+
+    #[cfg(feature = "vael-linux")]
+    let shim = shim
+        .replace(
+            LINUX_IMPL_TOKEN,
+            &format!("const linuxMod = (\n{LINUX_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"),
+        )
+        .replace(
+            LINUX_REGISTRY_TOKEN,
+            "[\"vael:linux/keyring\", linuxMod.keyring],\n\
+             [\"vael:linux/libsecret\", linuxMod.libsecret],\n\
+             [\"vael:linux/mounts\", linuxMod.mounts],\n\
+             [\"vael:linux/systemd\", linuxMod.systemd],",
+        );
+    #[cfg(not(feature = "vael-linux"))]
+    let shim = shim
+        .replace(LINUX_IMPL_TOKEN, "")
+        .replace(LINUX_REGISTRY_TOKEN, "");
+
+    #[cfg(feature = "vael-darwin")]
+    let shim = shim
+        .replace(
+            DARWIN_IMPL_TOKEN,
+            &format!("const darwinMod = (\n{DARWIN_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"),
+        )
+        .replace(
+            DARWIN_REGISTRY_TOKEN,
+            "[\"vael:darwin/keychain\", darwinMod.keychain],\n\
+             [\"vael:darwin/launchd\", darwinMod.launchd],\n\
+             [\"vael:darwin/plist\", darwinMod.plist],",
+        );
+    #[cfg(not(feature = "vael-darwin"))]
+    let shim = shim
+        .replace(DARWIN_IMPL_TOKEN, "")
+        .replace(DARWIN_REGISTRY_TOKEN, "");
+
+    #[cfg(feature = "vael-freebsd")]
+    let shim = shim
+        .replace(
+            FREEBSD_IMPL_TOKEN,
+            &format!("const freebsdMod = (\n{FREEBSD_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"),
+        )
+        .replace(
+            FREEBSD_REGISTRY_TOKEN,
+            "[\"vael:freebsd/jails\", freebsdMod.jails],\n\
+             [\"vael:freebsd/rc\", freebsdMod.rc],",
+        );
+    #[cfg(not(feature = "vael-freebsd"))]
+    let shim = shim
+        .replace(FREEBSD_IMPL_TOKEN, "")
+        .replace(FREEBSD_REGISTRY_TOKEN, "");
+
+    #[cfg(feature = "vael-os-facades")]
+    let shim = shim
+        .replace(
+            OS_FACADES_IMPL_TOKEN,
+            &format!(
+                "const osFacadesMod = (\n{OS_FACADES_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"
+            ),
+        )
+        .replace(
+            OS_FACADES_KEYRING_REGISTRY_TOKEN,
+            "[\"vael:os/keyring\", osFacadesMod.keyring],",
+        )
+        .replace(
+            OS_FACADES_SERVICE_REGISTRY_TOKEN,
+            "[\"vael:os/service\", osFacadesMod.service],",
+        );
+    #[cfg(not(feature = "vael-os-facades"))]
+    let shim = shim
+        .replace(OS_FACADES_IMPL_TOKEN, "")
+        .replace(OS_FACADES_KEYRING_REGISTRY_TOKEN, "")
+        .replace(OS_FACADES_SERVICE_REGISTRY_TOKEN, "");
 
     #[cfg(feature = "vael-win32")]
     let shim = shim
@@ -1238,6 +1365,67 @@ pub(crate) const TEMPLATE_SPECIFIER: &str = "vael:template";
 #[cfg(feature = "vael-template")]
 const TEMPLATE_MODULE: &str = include_str!("builtins/template.esm.js");
 
+#[cfg(feature = "vael-darwin")]
+pub(crate) const DARWIN_KEYCHAIN_SPECIFIER: &str = "vael:darwin/keychain";
+#[cfg(feature = "vael-darwin")]
+const DARWIN_KEYCHAIN_MODULE: &str = include_str!("builtins/darwin-keychain.esm.js");
+#[cfg(feature = "vael-darwin")]
+pub(crate) const DARWIN_LAUNCHD_SPECIFIER: &str = "vael:darwin/launchd";
+#[cfg(feature = "vael-darwin")]
+const DARWIN_LAUNCHD_MODULE: &str = include_str!("builtins/darwin-launchd.esm.js");
+#[cfg(feature = "vael-darwin")]
+pub(crate) const DARWIN_PLIST_SPECIFIER: &str = "vael:darwin/plist";
+#[cfg(feature = "vael-darwin")]
+const DARWIN_PLIST_MODULE: &str = include_str!("builtins/darwin-plist.esm.js");
+
+#[cfg(feature = "vael-freebsd")]
+pub(crate) const FREEBSD_JAILS_SPECIFIER: &str = "vael:freebsd/jails";
+#[cfg(feature = "vael-freebsd")]
+const FREEBSD_JAILS_MODULE: &str = include_str!("builtins/freebsd-jails.esm.js");
+#[cfg(feature = "vael-freebsd")]
+pub(crate) const FREEBSD_RC_SPECIFIER: &str = "vael:freebsd/rc";
+#[cfg(feature = "vael-freebsd")]
+const FREEBSD_RC_MODULE: &str = include_str!("builtins/freebsd-rc.esm.js");
+
+#[cfg(feature = "vael-linux")]
+pub(crate) const LINUX_KEYRING_SPECIFIER: &str = "vael:linux/keyring";
+#[cfg(feature = "vael-linux")]
+const LINUX_KEYRING_MODULE: &str = include_str!("builtins/linux-keyring.esm.js");
+#[cfg(feature = "vael-linux")]
+pub(crate) const LINUX_LIBSECRET_SPECIFIER: &str = "vael:linux/libsecret";
+#[cfg(feature = "vael-linux")]
+const LINUX_LIBSECRET_MODULE: &str = include_str!("builtins/linux-libsecret.esm.js");
+#[cfg(feature = "vael-linux")]
+pub(crate) const LINUX_MOUNTS_SPECIFIER: &str = "vael:linux/mounts";
+#[cfg(feature = "vael-linux")]
+const LINUX_MOUNTS_MODULE: &str = include_str!("builtins/linux-mounts.esm.js");
+#[cfg(feature = "vael-linux")]
+pub(crate) const LINUX_SYSTEMD_SPECIFIER: &str = "vael:linux/systemd";
+#[cfg(feature = "vael-linux")]
+const LINUX_SYSTEMD_MODULE: &str = include_str!("builtins/linux-systemd.esm.js");
+
+#[cfg(feature = "vael-os-facades")]
+pub(crate) const OS_KEYRING_SPECIFIER: &str = "vael:os/keyring";
+#[cfg(feature = "vael-os-facades")]
+const OS_KEYRING_MODULE: &str = include_str!("builtins/os-keyring.esm.js");
+#[cfg(feature = "vael-os-facades")]
+pub(crate) const OS_SERVICE_SPECIFIER: &str = "vael:os/service";
+#[cfg(feature = "vael-os-facades")]
+const OS_SERVICE_MODULE: &str = include_str!("builtins/os-service.esm.js");
+
+#[cfg(feature = "vael-unix")]
+pub(crate) const UNIX_RLIMIT_SPECIFIER: &str = "vael:unix/rlimit";
+#[cfg(feature = "vael-unix")]
+const UNIX_RLIMIT_MODULE: &str = include_str!("builtins/unix-rlimit.esm.js");
+#[cfg(feature = "vael-unix")]
+pub(crate) const UNIX_SIGNALS_SPECIFIER: &str = "vael:unix/signals";
+#[cfg(feature = "vael-unix")]
+const UNIX_SIGNALS_MODULE: &str = include_str!("builtins/unix-signals.esm.js");
+#[cfg(feature = "vael-unix")]
+pub(crate) const UNIX_USER_SPECIFIER: &str = "vael:unix/user";
+#[cfg(feature = "vael-unix")]
+const UNIX_USER_MODULE: &str = include_str!("builtins/unix-user.esm.js");
+
 #[cfg(feature = "vael-win32")]
 pub(crate) const WIN32_ACCOUNTS_SPECIFIER: &str = "vael:win32/accounts";
 #[cfg(feature = "vael-win32")]
@@ -1351,6 +1539,12 @@ const BUILTINS: &[(&str, &str)] = &[
     ("console", CONSOLE_SPECIFIER),
     ("cron", CRON_SPECIFIER),
     ("crypto", CRYPTO_SPECIFIER),
+    #[cfg(feature = "vael-darwin")]
+    ("darwin/keychain", DARWIN_KEYCHAIN_SPECIFIER),
+    #[cfg(feature = "vael-darwin")]
+    ("darwin/launchd", DARWIN_LAUNCHD_SPECIFIER),
+    #[cfg(feature = "vael-darwin")]
+    ("darwin/plist", DARWIN_PLIST_SPECIFIER),
     #[cfg(feature = "vael-db")]
     ("db", DB_SPECIFIER),
     #[cfg(feature = "vael-db")]
@@ -1377,16 +1571,32 @@ const BUILTINS: &[(&str, &str)] = &[
     ("fmt/printf", FMT_PRINTF_SPECIFIER),
     #[cfg(feature = "vael-fmt")]
     ("fmt/strip-ansi-code", FMT_STRIP_ANSI_CODE_SPECIFIER),
+    #[cfg(feature = "vael-freebsd")]
+    ("freebsd/jails", FREEBSD_JAILS_SPECIFIER),
+    #[cfg(feature = "vael-freebsd")]
+    ("freebsd/rc", FREEBSD_RC_SPECIFIER),
     ("fs", FS_SPECIFIER),
     ("fs/acl", FS_ACL_SPECIFIER),
     #[cfg(feature = "vael-http")]
     ("http", HTTP_SPECIFIER),
+    #[cfg(feature = "vael-linux")]
+    ("linux/keyring", LINUX_KEYRING_SPECIFIER),
+    #[cfg(feature = "vael-linux")]
+    ("linux/libsecret", LINUX_LIBSECRET_SPECIFIER),
+    #[cfg(feature = "vael-linux")]
+    ("linux/mounts", LINUX_MOUNTS_SPECIFIER),
+    #[cfg(feature = "vael-linux")]
+    ("linux/systemd", LINUX_SYSTEMD_SPECIFIER),
     #[cfg(feature = "vael-nats")]
     ("nats", NATS_SPECIFIER),
     ("os", OS_SPECIFIER),
     ("os/dirs", OS_DIRS_SPECIFIER),
+    #[cfg(feature = "vael-os-facades")]
+    ("os/keyring", OS_KEYRING_SPECIFIER),
     ("os/proc", OS_PROC_SPECIFIER),
     ("os/release", OS_RELEASE_SPECIFIER),
+    #[cfg(feature = "vael-os-facades")]
+    ("os/service", OS_SERVICE_SPECIFIER),
     ("os/signals", OS_SIGNALS_SPECIFIER),
     ("os/sysinfo", OS_SYSINFO_SPECIFIER),
     ("os/user", OS_USER_SPECIFIER),
@@ -1408,6 +1618,12 @@ const BUILTINS: &[(&str, &str)] = &[
     #[cfg(feature = "vael-template")]
     ("template", TEMPLATE_SPECIFIER),
     ("test", TEST_SPECIFIER),
+    #[cfg(feature = "vael-unix")]
+    ("unix/rlimit", UNIX_RLIMIT_SPECIFIER),
+    #[cfg(feature = "vael-unix")]
+    ("unix/signals", UNIX_SIGNALS_SPECIFIER),
+    #[cfg(feature = "vael-unix")]
+    ("unix/user", UNIX_USER_SPECIFIER),
     ("uuid", UUID_SPECIFIER),
     ("uuid/v4", UUID_V4_SPECIFIER),
     ("uuid/v7", UUID_V7_SPECIFIER),
@@ -1484,6 +1700,12 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         CONSOLE_SPECIFIER => Some(CONSOLE_MODULE),
         CRON_SPECIFIER => Some(CRON_MODULE),
         CRYPTO_SPECIFIER => Some(CRYPTO_MODULE),
+        #[cfg(feature = "vael-darwin")]
+        DARWIN_KEYCHAIN_SPECIFIER => Some(DARWIN_KEYCHAIN_MODULE),
+        #[cfg(feature = "vael-darwin")]
+        DARWIN_LAUNCHD_SPECIFIER => Some(DARWIN_LAUNCHD_MODULE),
+        #[cfg(feature = "vael-darwin")]
+        DARWIN_PLIST_SPECIFIER => Some(DARWIN_PLIST_MODULE),
         #[cfg(feature = "vael-db")]
         DB_SPECIFIER => Some(DB_MODULE),
         #[cfg(feature = "vael-db")]
@@ -1510,16 +1732,32 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         FMT_PRINTF_SPECIFIER => Some(FMT_PRINTF_MODULE),
         #[cfg(feature = "vael-fmt")]
         FMT_STRIP_ANSI_CODE_SPECIFIER => Some(FMT_STRIP_ANSI_CODE_MODULE),
+        #[cfg(feature = "vael-freebsd")]
+        FREEBSD_JAILS_SPECIFIER => Some(FREEBSD_JAILS_MODULE),
+        #[cfg(feature = "vael-freebsd")]
+        FREEBSD_RC_SPECIFIER => Some(FREEBSD_RC_MODULE),
         FS_SPECIFIER => Some(FS_MODULE),
         FS_ACL_SPECIFIER => Some(FS_ACL_MODULE),
         #[cfg(feature = "vael-http")]
         HTTP_SPECIFIER => Some(HTTP_MODULE),
+        #[cfg(feature = "vael-linux")]
+        LINUX_KEYRING_SPECIFIER => Some(LINUX_KEYRING_MODULE),
+        #[cfg(feature = "vael-linux")]
+        LINUX_LIBSECRET_SPECIFIER => Some(LINUX_LIBSECRET_MODULE),
+        #[cfg(feature = "vael-linux")]
+        LINUX_MOUNTS_SPECIFIER => Some(LINUX_MOUNTS_MODULE),
+        #[cfg(feature = "vael-linux")]
+        LINUX_SYSTEMD_SPECIFIER => Some(LINUX_SYSTEMD_MODULE),
         #[cfg(feature = "vael-nats")]
         NATS_SPECIFIER => Some(NATS_MODULE),
         OS_SPECIFIER => Some(OS_MODULE),
         OS_DIRS_SPECIFIER => Some(OS_DIRS_MODULE),
+        #[cfg(feature = "vael-os-facades")]
+        OS_KEYRING_SPECIFIER => Some(OS_KEYRING_MODULE),
         OS_PROC_SPECIFIER => Some(OS_PROC_MODULE),
         OS_RELEASE_SPECIFIER => Some(OS_RELEASE_MODULE),
+        #[cfg(feature = "vael-os-facades")]
+        OS_SERVICE_SPECIFIER => Some(OS_SERVICE_MODULE),
         OS_SIGNALS_SPECIFIER => Some(OS_SIGNALS_MODULE),
         OS_SYSINFO_SPECIFIER => Some(OS_SYSINFO_MODULE),
         OS_USER_SPECIFIER => Some(OS_USER_MODULE),
@@ -1545,6 +1783,12 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         #[cfg(feature = "vael-template")]
         TEMPLATE_SPECIFIER => Some(TEMPLATE_MODULE),
         TEST_SPECIFIER => Some(TEST_MODULE),
+        #[cfg(feature = "vael-unix")]
+        UNIX_RLIMIT_SPECIFIER => Some(UNIX_RLIMIT_MODULE),
+        #[cfg(feature = "vael-unix")]
+        UNIX_SIGNALS_SPECIFIER => Some(UNIX_SIGNALS_MODULE),
+        #[cfg(feature = "vael-unix")]
+        UNIX_USER_SPECIFIER => Some(UNIX_USER_MODULE),
         UUID_SPECIFIER => Some(UUID_MODULE),
         UUID_V4_SPECIFIER => Some(UUID_V4_MODULE),
         UUID_V7_SPECIFIER => Some(UUID_V7_MODULE),
@@ -1603,14 +1847,18 @@ mod tests {
     use super::vael_shim;
     use super::{
         ANSI_IMPL_TOKEN, ANSI_REGISTRY_TOKEN, ARCHIVE_IMPL_TOKEN, ARCHIVE_REGISTRY_TOKEN,
-        ASSERT_IMPL_TOKEN, CONCURRENCY_IMPL_TOKEN, CONCURRENCY_REGISTRY_TOKEN, DB_IMPL_TOKEN,
-        DB_REGISTRY_TOKEN, DOTENV_IMPL_TOKEN, DOTENV_REGISTRY_TOKEN, ENV_IMPL_TOKEN,
-        ENV_REGISTRY_TOKEN, ERROR_IMPL_TOKEN, ERROR_REGISTRY_TOKEN, EXEC_IMPL_TOKEN,
-        EXEC_REGISTRY_TOKEN, FETCH_IMPL_TOKEN, FETCH_REGISTRY_TOKEN, FMT_IMPL_TOKEN,
-        FMT_REGISTRY_TOKEN, FS_ACL_IMPL_TOKEN, NATIVE_ENTRIES_TOKEN, NATIVE_STRINGS_TOKEN,
-        PATH_IMPL_TOKEN, RESILIENCE_IMPL_TOKEN, RESILIENCE_REGISTRY_TOKEN, RESULTS_IMPL_TOKEN,
+        ASSERT_IMPL_TOKEN, CONCURRENCY_IMPL_TOKEN, CONCURRENCY_REGISTRY_TOKEN, DARWIN_IMPL_TOKEN,
+        DARWIN_REGISTRY_TOKEN, DB_IMPL_TOKEN, DB_REGISTRY_TOKEN, DOTENV_IMPL_TOKEN,
+        DOTENV_REGISTRY_TOKEN, ENV_IMPL_TOKEN, ENV_REGISTRY_TOKEN, ERROR_IMPL_TOKEN,
+        ERROR_REGISTRY_TOKEN, EXEC_IMPL_TOKEN, EXEC_REGISTRY_TOKEN, FETCH_IMPL_TOKEN,
+        FETCH_REGISTRY_TOKEN, FMT_IMPL_TOKEN, FMT_REGISTRY_TOKEN, FREEBSD_IMPL_TOKEN,
+        FREEBSD_REGISTRY_TOKEN, FS_ACL_IMPL_TOKEN, LINUX_IMPL_TOKEN, LINUX_REGISTRY_TOKEN,
+        NATIVE_ENTRIES_TOKEN, NATIVE_STRINGS_TOKEN, OS_FACADES_IMPL_TOKEN,
+        OS_FACADES_KEYRING_REGISTRY_TOKEN, OS_FACADES_SERVICE_REGISTRY_TOKEN, PATH_IMPL_TOKEN,
+        RESILIENCE_IMPL_TOKEN, RESILIENCE_REGISTRY_TOKEN, RESULTS_IMPL_TOKEN,
         RESULTS_REGISTRY_TOKEN, SLICES_IMPL_TOKEN, SLICES_REGISTRY_TOKEN, TEMPLATE_IMPL_TOKEN,
-        TEMPLATE_REGISTRY_TOKEN, TEST_IMPL_TOKEN, WIN32_IMPL_TOKEN, WIN32_REGISTRY_TOKEN,
+        TEMPLATE_REGISTRY_TOKEN, TEST_IMPL_TOKEN, UNIX_IMPL_TOKEN, UNIX_REGISTRY_TOKEN,
+        WIN32_IMPL_TOKEN, WIN32_REGISTRY_TOKEN,
     };
     use deno_core::url::Url;
 
@@ -1713,6 +1961,17 @@ mod tests {
         assert!(!shim.contains(FETCH_REGISTRY_TOKEN));
         assert!(!shim.contains(TEMPLATE_IMPL_TOKEN));
         assert!(!shim.contains(TEMPLATE_REGISTRY_TOKEN));
+        assert!(!shim.contains(UNIX_IMPL_TOKEN));
+        assert!(!shim.contains(UNIX_REGISTRY_TOKEN));
+        assert!(!shim.contains(LINUX_IMPL_TOKEN));
+        assert!(!shim.contains(LINUX_REGISTRY_TOKEN));
+        assert!(!shim.contains(DARWIN_IMPL_TOKEN));
+        assert!(!shim.contains(DARWIN_REGISTRY_TOKEN));
+        assert!(!shim.contains(FREEBSD_IMPL_TOKEN));
+        assert!(!shim.contains(FREEBSD_REGISTRY_TOKEN));
+        assert!(!shim.contains(OS_FACADES_IMPL_TOKEN));
+        assert!(!shim.contains(OS_FACADES_KEYRING_REGISTRY_TOKEN));
+        assert!(!shim.contains(OS_FACADES_SERVICE_REGISTRY_TOKEN));
         assert!(!shim.contains(WIN32_IMPL_TOKEN));
         assert!(!shim.contains(WIN32_REGISTRY_TOKEN));
         assert!(!shim.contains(ERROR_IMPL_TOKEN));

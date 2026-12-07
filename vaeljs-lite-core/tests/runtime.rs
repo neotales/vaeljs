@@ -68,6 +68,13 @@ fn expected_list() -> (String, usize) {
     if cfg!(feature = "vael-crypto") {
         entries.push(r#""vael:crypto""#);
     }
+    if cfg!(all(feature = "vael-darwin", not(target_arch = "wasm32"))) {
+        entries.push(r#""vael:darwin/keychain""#);
+        entries.push(r#""vael:darwin/launchd""#);
+    }
+    if cfg!(any(feature = "vael-darwin", feature = "vael-darwin-plist")) {
+        entries.push(r#""vael:darwin/plist""#);
+    }
     if cfg!(feature = "vael-db") {
         entries.push(r#""vael:db""#);
         entries.push(r#""vael:db/migrate""#);
@@ -95,21 +102,46 @@ fn expected_list() -> (String, usize) {
         entries.push(r#""vael:fmt/printf""#);
         entries.push(r#""vael:fmt/strip-ansi-code""#);
     }
+    if cfg!(all(feature = "vael-freebsd", not(target_arch = "wasm32"))) {
+        entries.push(r#""vael:freebsd/jails""#);
+        entries.push(r#""vael:freebsd/rc""#);
+    }
     if cfg!(feature = "vael-fs") {
         entries.push(r#""vael:fs""#);
         entries.push(r#""vael:fs/acl""#);
     }
+    if cfg!(all(feature = "vael-linux", not(target_arch = "wasm32"))) {
+        entries.push(r#""vael:linux/keyring""#);
+        entries.push(r#""vael:linux/libsecret""#);
+        entries.push(r#""vael:linux/mounts""#);
+        entries.push(r#""vael:linux/systemd""#);
+    }
     if cfg!(feature = "vael-os") {
         entries.push(r#""vael:os""#);
         entries.push(r#""vael:os/dirs""#);
+        if cfg!(all(
+            feature = "vael-os-facades",
+            not(target_arch = "wasm32")
+        )) {
+            entries.push(r#""vael:os/keyring""#);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             entries.push(r#""vael:os/proc""#);
             entries.push(r#""vael:os/release""#);
+            if cfg!(feature = "vael-os-facades") {
+                entries.push(r#""vael:os/service""#);
+            }
             entries.push(r#""vael:os/signals""#);
             entries.push(r#""vael:os/sysinfo""#);
             entries.push(r#""vael:os/user""#);
         }
+    } else if cfg!(all(
+        feature = "vael-os-facades",
+        not(target_arch = "wasm32")
+    )) {
+        entries.push(r#""vael:os/keyring""#);
+        entries.push(r#""vael:os/service""#);
     }
     if cfg!(feature = "vael-path") {
         entries.push(r#""vael:path""#);
@@ -135,6 +167,11 @@ fn expected_list() -> (String, usize) {
     }
     if cfg!(feature = "vael-test") {
         entries.push(r#""vael:test""#);
+    }
+    if cfg!(all(feature = "vael-unix", not(target_arch = "wasm32"))) {
+        entries.push(r#""vael:unix/rlimit""#);
+        entries.push(r#""vael:unix/signals""#);
+        entries.push(r#""vael:unix/user""#);
     }
     if cfg!(feature = "vael-uuid") {
         entries.push(r#""vael:uuid""#);

@@ -19,11 +19,15 @@ name = "vjs-lite"
 path = "src/main.rs"
 
 [features]
-default = ["vael-ansi", "vael-archive", "vael-dotenv", "vael-env", "vael-exec", "vael-fetch", "vael-fmt", "vael-template", "vael-win32", "node-compat", "remote", "npm"]
+default = ["vael-ansi", "vael-archive", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-linux", "vael-os-facades", "vael-template", "vael-unix", "vael-win32", "node-compat", "remote", "npm"]
 # Enables `vael:ansi` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 vael-ansi = ["vaeljs-lite-core/vael-ansi"]
 # Enables `vael:archive` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 vael-archive = ["vaeljs-lite-core/vael-archive"]
+# Enables pure-Rust `vael:darwin/plist` in `vaeljs-lite-core`.
+vael-darwin-plist = ["vaeljs-lite-core/vael-darwin-plist"]
+# Enables all 3 `vael:darwin/*` modules in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
+vael-darwin = ["vaeljs-lite-core/vael-darwin"]
 # Enables `vael:dotenv` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 vael-dotenv = ["vaeljs-lite-core/vael-dotenv"]
 # Enables `vael:env` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
@@ -34,8 +38,16 @@ vael-exec = ["vaeljs-lite-core/vael-exec"]
 vael-fetch = ["vaeljs-lite-core/vael-fetch"]
 # Enables `vael:fmt` and its 5 subpaths in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 vael-fmt = ["vaeljs-lite-core/vael-fmt"]
+# Enables both `vael:freebsd/*` modules in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
+vael-freebsd = ["vaeljs-lite-core/vael-freebsd"]
+# Enables all 4 `vael:linux/*` modules in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
+vael-linux = ["vaeljs-lite-core/vael-linux"]
+# Enables `vael:os/keyring` and `vael:os/service` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
+vael-os-facades = ["vaeljs-lite-core/vael-os-facades"]
 # Enables `vael:template` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 vael-template = ["vaeljs-lite-core/vael-template"]
+# Enables all 3 `vael:unix/*` modules in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
+vael-unix = ["vaeljs-lite-core/vael-unix"]
 # Enables pure-Rust `vael:win32/pe` in `vaeljs-lite-core`.
 vael-win32-pe = ["vaeljs-lite-core/vael-win32-pe"]
 # Enables all 8 `vael:win32/*` modules in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.

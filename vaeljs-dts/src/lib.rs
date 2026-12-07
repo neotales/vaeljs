@@ -10,13 +10,13 @@
 //! # Profiles
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
-//!   `console.{log,debug,info,warn,error}`, 48 `vael:*` built-in modules — 45 default
-//!   plus 3 opt-in messaging modules — and 39 `node:*` compatibility modules — 87
+//!   `console.{log,debug,info,warn,error}`, 70 `vael:*` built-in modules — 67 default
+//!   plus 3 opt-in messaging modules — and 39 `node:*` compatibility modules — 109
 //!   modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   39 `vael:*` built-in modules, and 30 `node:*` compatibility modules —
-//!   69 modules total).
+//!   61 `vael:*` built-in modules, and 30 `node:*` compatibility modules —
+//!   91 modules total).
 //!
 //! # Example
 //!
@@ -46,12 +46,12 @@ use std::path::{Component, Path, PathBuf};
 #[non_exhaustive]
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
-    /// methods, 48 `vael:*` built-ins — 45 default + 3 opt-in messaging — and
-    /// 39 `node:*` compatibility modules — 87 modules total).
+    /// methods, 70 `vael:*` built-ins — 67 default + 3 opt-in messaging — and
+    /// 39 `node:*` compatibility modules — 109 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 39 `vael:*` built-ins, and 30
-    /// `node:*` compatibility modules — 69 modules total).
+    /// `console.{log,debug,info,warn,error}`, 61 `vael:*` built-ins, and 30
+    /// `node:*` compatibility modules — 91 modules total).
     Lite,
 }
 
@@ -203,6 +203,9 @@ const VAEL_CONCURRENCY_DTS: &str = include_str!("../types/vael/concurrency.d.ts"
 const VAEL_CONSOLE_DTS: &str = include_str!("../types/vael/console.d.ts");
 const VAEL_CRON_DTS: &str = include_str!("../types/vael/cron.d.ts");
 const VAEL_CRYPTO_DTS: &str = include_str!("../types/vael/crypto.d.ts");
+const VAEL_DARWIN_KEYCHAIN_DTS: &str = include_str!("../types/vael/darwin/keychain.d.ts");
+const VAEL_DARWIN_LAUNCHD_DTS: &str = include_str!("../types/vael/darwin/launchd.d.ts");
+const VAEL_DARWIN_PLIST_DTS: &str = include_str!("../types/vael/darwin/plist.d.ts");
 const VAEL_DB_DTS: &str = include_str!("../types/vael/db.d.ts");
 const VAEL_DB_MIGRATE_DTS: &str = include_str!("../types/vael/db/migrate.d.ts");
 const VAEL_DOTENV_DTS: &str = include_str!("../types/vael/dotenv.d.ts");
@@ -216,14 +219,22 @@ const VAEL_FMT_DURATION_DTS: &str = include_str!("../types/vael/fmt/duration.d.t
 const VAEL_FMT_INSPECT_DTS: &str = include_str!("../types/vael/fmt/inspect.d.ts");
 const VAEL_FMT_PRINTF_DTS: &str = include_str!("../types/vael/fmt/printf.d.ts");
 const VAEL_FMT_STRIP_ANSI_CODE_DTS: &str = include_str!("../types/vael/fmt/strip-ansi-code.d.ts");
+const VAEL_FREEBSD_JAILS_DTS: &str = include_str!("../types/vael/freebsd/jails.d.ts");
+const VAEL_FREEBSD_RC_DTS: &str = include_str!("../types/vael/freebsd/rc.d.ts");
 const VAEL_FS_DTS: &str = include_str!("../types/vael/fs.d.ts");
 const VAEL_FS_ACL_DTS: &str = include_str!("../types/vael/fs/acl.d.ts");
 const VAEL_HTTP_DTS: &str = include_str!("../types/vael/http.d.ts");
+const VAEL_LINUX_KEYRING_DTS: &str = include_str!("../types/vael/linux/keyring.d.ts");
+const VAEL_LINUX_LIBSECRET_DTS: &str = include_str!("../types/vael/linux/libsecret.d.ts");
+const VAEL_LINUX_MOUNTS_DTS: &str = include_str!("../types/vael/linux/mounts.d.ts");
+const VAEL_LINUX_SYSTEMD_DTS: &str = include_str!("../types/vael/linux/systemd.d.ts");
 const VAEL_NATS_DTS: &str = include_str!("../types/vael/nats.d.ts");
 const VAEL_OS_DTS: &str = include_str!("../types/vael/os.d.ts");
 const VAEL_OS_DIRS_DTS: &str = include_str!("../types/vael/os/dirs.d.ts");
+const VAEL_OS_KEYRING_DTS: &str = include_str!("../types/vael/os/keyring.d.ts");
 const VAEL_OS_PROC_DTS: &str = include_str!("../types/vael/os/proc.d.ts");
 const VAEL_OS_RELEASE_DTS: &str = include_str!("../types/vael/os/release.d.ts");
+const VAEL_OS_SERVICE_DTS: &str = include_str!("../types/vael/os/service.d.ts");
 const VAEL_OS_SIGNALS_DTS: &str = include_str!("../types/vael/os/signals.d.ts");
 const VAEL_OS_SYSINFO_DTS: &str = include_str!("../types/vael/os/sysinfo.d.ts");
 const VAEL_OS_USER_DTS: &str = include_str!("../types/vael/os/user.d.ts");
@@ -238,6 +249,9 @@ const VAEL_STDIO_DTS: &str = include_str!("../types/vael/stdio.d.ts");
 const VAEL_STRINGS_DTS: &str = include_str!("../types/vael/strings.d.ts");
 const VAEL_TEMPLATE_DTS: &str = include_str!("../types/vael/template.d.ts");
 const VAEL_TEST_DTS: &str = include_str!("../types/vael/test.d.ts");
+const VAEL_UNIX_RLIMIT_DTS: &str = include_str!("../types/vael/unix/rlimit.d.ts");
+const VAEL_UNIX_SIGNALS_DTS: &str = include_str!("../types/vael/unix/signals.d.ts");
+const VAEL_UNIX_USER_DTS: &str = include_str!("../types/vael/unix/user.d.ts");
 const VAEL_UUID_DTS: &str = include_str!("../types/vael/uuid.d.ts");
 const VAEL_UUID_V4_DTS: &str = include_str!("../types/vael/uuid/v4.d.ts");
 const VAEL_UUID_V7_DTS: &str = include_str!("../types/vael/uuid/v7.d.ts");
@@ -354,6 +368,21 @@ const V8_FILES: &[DtsFile] = &[
         content: VAEL_CRYPTO_DTS,
     },
     DtsFile {
+        path: "vael/darwin/keychain.d.ts",
+        specifier: Some("vael:darwin/keychain"),
+        content: VAEL_DARWIN_KEYCHAIN_DTS,
+    },
+    DtsFile {
+        path: "vael/darwin/launchd.d.ts",
+        specifier: Some("vael:darwin/launchd"),
+        content: VAEL_DARWIN_LAUNCHD_DTS,
+    },
+    DtsFile {
+        path: "vael/darwin/plist.d.ts",
+        specifier: Some("vael:darwin/plist"),
+        content: VAEL_DARWIN_PLIST_DTS,
+    },
+    DtsFile {
         path: "vael/db.d.ts",
         specifier: Some("vael:db"),
         content: VAEL_DB_DTS,
@@ -419,6 +448,16 @@ const V8_FILES: &[DtsFile] = &[
         content: VAEL_FMT_STRIP_ANSI_CODE_DTS,
     },
     DtsFile {
+        path: "vael/freebsd/jails.d.ts",
+        specifier: Some("vael:freebsd/jails"),
+        content: VAEL_FREEBSD_JAILS_DTS,
+    },
+    DtsFile {
+        path: "vael/freebsd/rc.d.ts",
+        specifier: Some("vael:freebsd/rc"),
+        content: VAEL_FREEBSD_RC_DTS,
+    },
+    DtsFile {
         path: "vael/fs.d.ts",
         specifier: Some("vael:fs"),
         content: VAEL_FS_DTS,
@@ -432,6 +471,26 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/http.d.ts",
         specifier: Some("vael:http"),
         content: VAEL_HTTP_DTS,
+    },
+    DtsFile {
+        path: "vael/linux/keyring.d.ts",
+        specifier: Some("vael:linux/keyring"),
+        content: VAEL_LINUX_KEYRING_DTS,
+    },
+    DtsFile {
+        path: "vael/linux/libsecret.d.ts",
+        specifier: Some("vael:linux/libsecret"),
+        content: VAEL_LINUX_LIBSECRET_DTS,
+    },
+    DtsFile {
+        path: "vael/linux/mounts.d.ts",
+        specifier: Some("vael:linux/mounts"),
+        content: VAEL_LINUX_MOUNTS_DTS,
+    },
+    DtsFile {
+        path: "vael/linux/systemd.d.ts",
+        specifier: Some("vael:linux/systemd"),
+        content: VAEL_LINUX_SYSTEMD_DTS,
     },
     DtsFile {
         path: "vael/nats.d.ts",
@@ -449,6 +508,11 @@ const V8_FILES: &[DtsFile] = &[
         content: VAEL_OS_DIRS_DTS,
     },
     DtsFile {
+        path: "vael/os/keyring.d.ts",
+        specifier: Some("vael:os/keyring"),
+        content: VAEL_OS_KEYRING_DTS,
+    },
+    DtsFile {
         path: "vael/os/proc.d.ts",
         specifier: Some("vael:os/proc"),
         content: VAEL_OS_PROC_DTS,
@@ -457,6 +521,11 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/os/release.d.ts",
         specifier: Some("vael:os/release"),
         content: VAEL_OS_RELEASE_DTS,
+    },
+    DtsFile {
+        path: "vael/os/service.d.ts",
+        specifier: Some("vael:os/service"),
+        content: VAEL_OS_SERVICE_DTS,
     },
     DtsFile {
         path: "vael/os/signals.d.ts",
@@ -527,6 +596,21 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/test.d.ts",
         specifier: Some("vael:test"),
         content: VAEL_TEST_DTS,
+    },
+    DtsFile {
+        path: "vael/unix/rlimit.d.ts",
+        specifier: Some("vael:unix/rlimit"),
+        content: VAEL_UNIX_RLIMIT_DTS,
+    },
+    DtsFile {
+        path: "vael/unix/signals.d.ts",
+        specifier: Some("vael:unix/signals"),
+        content: VAEL_UNIX_SIGNALS_DTS,
+    },
+    DtsFile {
+        path: "vael/unix/user.d.ts",
+        specifier: Some("vael:unix/user"),
+        content: VAEL_UNIX_USER_DTS,
     },
     DtsFile {
         path: "vael/uuid.d.ts",
@@ -827,6 +911,21 @@ const LITE_FILES: &[DtsFile] = &[
         content: VAEL_CRYPTO_DTS,
     },
     DtsFile {
+        path: "vael/darwin/keychain.d.ts",
+        specifier: Some("vael:darwin/keychain"),
+        content: VAEL_DARWIN_KEYCHAIN_DTS,
+    },
+    DtsFile {
+        path: "vael/darwin/launchd.d.ts",
+        specifier: Some("vael:darwin/launchd"),
+        content: VAEL_DARWIN_LAUNCHD_DTS,
+    },
+    DtsFile {
+        path: "vael/darwin/plist.d.ts",
+        specifier: Some("vael:darwin/plist"),
+        content: VAEL_DARWIN_PLIST_DTS,
+    },
+    DtsFile {
         path: "vael/dotenv.d.ts",
         specifier: Some("vael:dotenv"),
         content: VAEL_DOTENV_DTS,
@@ -882,6 +981,16 @@ const LITE_FILES: &[DtsFile] = &[
         content: VAEL_FMT_STRIP_ANSI_CODE_DTS,
     },
     DtsFile {
+        path: "vael/freebsd/jails.d.ts",
+        specifier: Some("vael:freebsd/jails"),
+        content: VAEL_FREEBSD_JAILS_DTS,
+    },
+    DtsFile {
+        path: "vael/freebsd/rc.d.ts",
+        specifier: Some("vael:freebsd/rc"),
+        content: VAEL_FREEBSD_RC_DTS,
+    },
+    DtsFile {
         path: "vael/fs.d.ts",
         specifier: Some("vael:fs"),
         content: VAEL_FS_DTS,
@@ -890,6 +999,26 @@ const LITE_FILES: &[DtsFile] = &[
         path: "vael/fs/acl.d.ts",
         specifier: Some("vael:fs/acl"),
         content: VAEL_FS_ACL_DTS,
+    },
+    DtsFile {
+        path: "vael/linux/keyring.d.ts",
+        specifier: Some("vael:linux/keyring"),
+        content: VAEL_LINUX_KEYRING_DTS,
+    },
+    DtsFile {
+        path: "vael/linux/libsecret.d.ts",
+        specifier: Some("vael:linux/libsecret"),
+        content: VAEL_LINUX_LIBSECRET_DTS,
+    },
+    DtsFile {
+        path: "vael/linux/mounts.d.ts",
+        specifier: Some("vael:linux/mounts"),
+        content: VAEL_LINUX_MOUNTS_DTS,
+    },
+    DtsFile {
+        path: "vael/linux/systemd.d.ts",
+        specifier: Some("vael:linux/systemd"),
+        content: VAEL_LINUX_SYSTEMD_DTS,
     },
     DtsFile {
         path: "vael/os.d.ts",
@@ -902,6 +1031,11 @@ const LITE_FILES: &[DtsFile] = &[
         content: VAEL_OS_DIRS_DTS,
     },
     DtsFile {
+        path: "vael/os/keyring.d.ts",
+        specifier: Some("vael:os/keyring"),
+        content: VAEL_OS_KEYRING_DTS,
+    },
+    DtsFile {
         path: "vael/os/proc.d.ts",
         specifier: Some("vael:os/proc"),
         content: VAEL_OS_PROC_DTS,
@@ -910,6 +1044,11 @@ const LITE_FILES: &[DtsFile] = &[
         path: "vael/os/release.d.ts",
         specifier: Some("vael:os/release"),
         content: VAEL_OS_RELEASE_DTS,
+    },
+    DtsFile {
+        path: "vael/os/service.d.ts",
+        specifier: Some("vael:os/service"),
+        content: VAEL_OS_SERVICE_DTS,
     },
     DtsFile {
         path: "vael/os/signals.d.ts",
@@ -970,6 +1109,21 @@ const LITE_FILES: &[DtsFile] = &[
         path: "vael/test.d.ts",
         specifier: Some("vael:test"),
         content: VAEL_TEST_DTS,
+    },
+    DtsFile {
+        path: "vael/unix/rlimit.d.ts",
+        specifier: Some("vael:unix/rlimit"),
+        content: VAEL_UNIX_RLIMIT_DTS,
+    },
+    DtsFile {
+        path: "vael/unix/signals.d.ts",
+        specifier: Some("vael:unix/signals"),
+        content: VAEL_UNIX_SIGNALS_DTS,
+    },
+    DtsFile {
+        path: "vael/unix/user.d.ts",
+        specifier: Some("vael:unix/user"),
+        content: VAEL_UNIX_USER_DTS,
     },
     DtsFile {
         path: "vael/uuid.d.ts",
@@ -2123,6 +2277,302 @@ const WIN32_SHORTCUT_EXPORTS: ModuleExports = ModuleExports {
     has_default: false,
 };
 
+const UNIX_RLIMIT_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:unix/rlimit",
+    exports: &["isAvailable", "get", "set"],
+    has_default: false,
+};
+
+const UNIX_SIGNALS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:unix/signals",
+    exports: &[
+        "UnixSignal",
+        "isAvailable",
+        "listSignals",
+        "signalNumber",
+        "kill",
+        "raise",
+    ],
+    has_default: false,
+};
+
+const UNIX_USER_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:unix/user",
+    exports: &[
+        "isAvailable",
+        "uid",
+        "euid",
+        "gid",
+        "egid",
+        "groups",
+        "groupsSync",
+        "getPasswd",
+        "getPasswdSync",
+        "getGroup",
+        "getGroupSync",
+        "umask",
+    ],
+    has_default: false,
+};
+
+const LINUX_KEYRING_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:linux/keyring",
+    exports: &[
+        "isAvailable",
+        "getSecret",
+        "getSecretSync",
+        "getSecretString",
+        "getSecretStringSync",
+        "saveSecret",
+        "saveSecretSync",
+        "removeSecret",
+        "removeSecretSync",
+        "listKeys",
+        "listKeysSync",
+        "setKeyTimeout",
+        "setKeyTimeoutSync",
+    ],
+    has_default: false,
+};
+
+const LINUX_LIBSECRET_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:linux/libsecret",
+    exports: &[
+        "isAvailable",
+        "getSecret",
+        "getSecretSync",
+        "getSecretString",
+        "getSecretStringSync",
+        "saveSecret",
+        "saveSecretSync",
+        "removeSecret",
+        "removeSecretSync",
+        "listSecrets",
+        "listSecretsSync",
+        "listAccounts",
+        "listAccountsSync",
+    ],
+    has_default: false,
+};
+
+const LINUX_MOUNTS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:linux/mounts",
+    exports: &[
+        "isAvailable",
+        "list",
+        "listSync",
+        "findMount",
+        "findMountSync",
+        "parseMountinfo",
+    ],
+    has_default: false,
+};
+
+const LINUX_SYSTEMD_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:linux/systemd",
+    exports: &[
+        "isAvailable",
+        "notify",
+        "notifySync",
+        "ready",
+        "readySync",
+        "reloading",
+        "reloadingSync",
+        "stopping",
+        "stoppingSync",
+        "notifyStatus",
+        "notifyStatusSync",
+        "watchdog",
+        "watchdogSync",
+        "watchdogUsec",
+        "list",
+        "listSync",
+        "unitStatus",
+        "unitStatusSync",
+        "isActive",
+        "isActiveSync",
+        "isEnabled",
+        "isEnabledSync",
+        "start",
+        "startSync",
+        "stop",
+        "stopSync",
+        "restart",
+        "restartSync",
+        "reload",
+        "reloadSync",
+        "enable",
+        "enableSync",
+        "disable",
+        "disableSync",
+        "daemonReload",
+        "daemonReloadSync",
+        "parseSystemctlShow",
+        "parseSystemctlList",
+    ],
+    has_default: false,
+};
+
+const DARWIN_KEYCHAIN_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:darwin/keychain",
+    exports: &[
+        "isAvailable",
+        "getSecret",
+        "getSecretSync",
+        "getSecretString",
+        "getSecretStringSync",
+        "saveSecret",
+        "saveSecretSync",
+        "removeSecret",
+        "removeSecretSync",
+        "listSecrets",
+        "listSecretsSync",
+        "listAccounts",
+        "listAccountsSync",
+    ],
+    has_default: false,
+};
+
+const DARWIN_LAUNCHD_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:darwin/launchd",
+    exports: &[
+        "isAvailable",
+        "list",
+        "listSync",
+        "status",
+        "statusSync",
+        "bootstrap",
+        "bootstrapSync",
+        "bootout",
+        "bootoutSync",
+        "kickstart",
+        "kickstartSync",
+        "enable",
+        "enableSync",
+        "disable",
+        "disableSync",
+        "renderPlist",
+        "parseLaunchctlList",
+        "parseLaunchctlPrint",
+    ],
+    has_default: false,
+};
+
+const DARWIN_PLIST_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:darwin/plist",
+    exports: &[
+        "isAvailable",
+        "parse",
+        "parseXml",
+        "parseBinary",
+        "stringifyXml",
+        "encodeBinary",
+        "readFile",
+        "readFileSync",
+        "writeXmlFile",
+        "writeXmlFileSync",
+        "writeBinaryFile",
+        "writeBinaryFileSync",
+    ],
+    has_default: false,
+};
+
+const FREEBSD_JAILS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:freebsd/jails",
+    exports: &[
+        "isAvailable",
+        "isJailed",
+        "currentJid",
+        "list",
+        "listSync",
+        "get",
+        "getSync",
+        "parseJlsJson",
+    ],
+    has_default: false,
+};
+
+const FREEBSD_RC_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:freebsd/rc",
+    exports: &[
+        "isAvailable",
+        "list",
+        "listSync",
+        "status",
+        "statusSync",
+        "start",
+        "startSync",
+        "stop",
+        "stopSync",
+        "restart",
+        "restartSync",
+        "reload",
+        "reloadSync",
+        "enable",
+        "enableSync",
+        "disable",
+        "disableSync",
+        "rcvar",
+        "rcvarSync",
+        "getSysrc",
+        "getSysrcSync",
+        "setSysrc",
+        "setSysrcSync",
+        "parseServiceList",
+        "parseServiceStatus",
+        "parseRcvar",
+    ],
+    has_default: false,
+};
+
+const OS_KEYRING_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:os/keyring",
+    exports: &[
+        "isAvailable",
+        "getSecret",
+        "getSecretSync",
+        "getSecretString",
+        "getSecretStringSync",
+        "saveSecret",
+        "saveSecretSync",
+        "removeSecret",
+        "removeSecretSync",
+        "listSecrets",
+        "listSecretsSync",
+        "listAccounts",
+        "listAccountsSync",
+    ],
+    has_default: false,
+};
+
+const OS_SERVICE_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:os/service",
+    exports: &[
+        "isAvailable",
+        "list",
+        "listSync",
+        "status",
+        "statusSync",
+        "isActive",
+        "isActiveSync",
+        "isEnabled",
+        "isEnabledSync",
+        "start",
+        "startSync",
+        "stop",
+        "stopSync",
+        "restart",
+        "restartSync",
+        "reload",
+        "reloadSync",
+        "enable",
+        "enableSync",
+        "disable",
+        "disableSync",
+    ],
+    has_default: false,
+};
+
 const NODE_ASSERT_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:assert",
     exports: &[
@@ -2946,6 +3396,9 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     CONSOLE_EXPORTS,
     CRON_EXPORTS,
     CRYPTO_EXPORTS,
+    DARWIN_KEYCHAIN_EXPORTS,
+    DARWIN_LAUNCHD_EXPORTS,
+    DARWIN_PLIST_EXPORTS,
     DB_EXPORTS,
     DB_MIGRATE_EXPORTS,
     DOTENV_EXPORTS,
@@ -2959,14 +3412,22 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     FMT_INSPECT_EXPORTS,
     FMT_PRINTF_EXPORTS,
     FMT_STRIP_ANSI_CODE_EXPORTS,
+    FREEBSD_JAILS_EXPORTS,
+    FREEBSD_RC_EXPORTS,
     FS_EXPORTS,
     FS_ACL_EXPORTS,
     HTTP_EXPORTS,
+    LINUX_KEYRING_EXPORTS,
+    LINUX_LIBSECRET_EXPORTS,
+    LINUX_MOUNTS_EXPORTS,
+    LINUX_SYSTEMD_EXPORTS,
     NATS_EXPORTS,
     OS_EXPORTS,
     OS_DIRS_EXPORTS,
+    OS_KEYRING_EXPORTS,
     OS_PROC_EXPORTS,
     OS_RELEASE_EXPORTS,
+    OS_SERVICE_EXPORTS,
     OS_SIGNALS_EXPORTS,
     OS_SYSINFO_EXPORTS,
     OS_USER_EXPORTS,
@@ -2981,6 +3442,9 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     STRINGS_EXPORTS,
     TEMPLATE_EXPORTS,
     TEST_EXPORTS,
+    UNIX_RLIMIT_EXPORTS,
+    UNIX_SIGNALS_EXPORTS,
+    UNIX_USER_EXPORTS,
     UUID_EXPORTS,
     UUID_V4_EXPORTS,
     UUID_V7_EXPORTS,
@@ -3041,6 +3505,9 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     CONCURRENCY_EXPORTS,
     CONSOLE_EXPORTS,
     CRYPTO_EXPORTS,
+    DARWIN_KEYCHAIN_EXPORTS,
+    DARWIN_LAUNCHD_EXPORTS,
+    DARWIN_PLIST_EXPORTS,
     DOTENV_EXPORTS,
     ENV_EXPORTS,
     ERROR_EXPORTS,
@@ -3052,12 +3519,20 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     FMT_INSPECT_EXPORTS,
     FMT_PRINTF_EXPORTS,
     FMT_STRIP_ANSI_CODE_EXPORTS,
+    FREEBSD_JAILS_EXPORTS,
+    FREEBSD_RC_EXPORTS,
     FS_EXPORTS,
     FS_ACL_EXPORTS,
+    LINUX_KEYRING_EXPORTS,
+    LINUX_LIBSECRET_EXPORTS,
+    LINUX_MOUNTS_EXPORTS,
+    LINUX_SYSTEMD_EXPORTS,
     OS_EXPORTS,
     OS_DIRS_EXPORTS,
+    OS_KEYRING_EXPORTS,
     OS_PROC_EXPORTS,
     OS_RELEASE_EXPORTS,
+    OS_SERVICE_EXPORTS,
     OS_SIGNALS_EXPORTS,
     OS_SYSINFO_EXPORTS,
     OS_USER_EXPORTS,
@@ -3070,6 +3545,9 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     STRINGS_EXPORTS,
     TEMPLATE_EXPORTS,
     TEST_EXPORTS,
+    UNIX_RLIMIT_EXPORTS,
+    UNIX_SIGNALS_EXPORTS,
+    UNIX_USER_EXPORTS,
     UUID_EXPORTS,
     UUID_V4_EXPORTS,
     UUID_V7_EXPORTS,

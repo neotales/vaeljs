@@ -10,8 +10,10 @@ use std::mem::MaybeUninit;
 #[cfg(any(
     feature = "vael-archive",
     feature = "vael-crypto",
-    feature = "vael-fetch",
+    feature = "vael-darwin",
+    feature = "vael-darwin-plist",
     feature = "vael-exec",
+    feature = "vael-fetch",
     feature = "vael-fs",
     all(feature = "vael-win32", not(target_arch = "wasm32")),
     feature = "node-compat"
@@ -20,6 +22,8 @@ use rquickjs::Array;
 #[cfg(any(
     feature = "vael-archive",
     feature = "vael-crypto",
+    feature = "vael-darwin",
+    feature = "vael-darwin-plist",
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
@@ -28,12 +32,21 @@ use rquickjs::Array;
     feature = "vael-win32-pe",
     feature = "node-compat",
     feature = "virtual-fs",
-    all(feature = "vael-os", not(target_arch = "wasm32"))
+    all(
+        not(target_arch = "wasm32"),
+        any(
+            feature = "vael-linux",
+            feature = "vael-os",
+            feature = "vael-os-facades"
+        )
+    )
 ))]
 use rquickjs::Function;
 #[cfg(any(
     feature = "vael-archive",
     feature = "vael-crypto",
+    feature = "vael-darwin",
+    feature = "vael-darwin-plist",
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
@@ -42,7 +55,14 @@ use rquickjs::Function;
     feature = "vael-win32-pe",
     feature = "node-compat",
     feature = "virtual-fs",
-    all(feature = "vael-os", not(target_arch = "wasm32"))
+    all(
+        not(target_arch = "wasm32"),
+        any(
+            feature = "vael-linux",
+            feature = "vael-os",
+            feature = "vael-os-facades"
+        )
+    )
 ))]
 use rquickjs::TypedArray;
 use rquickjs::{
@@ -53,6 +73,8 @@ use rquickjs::{
     not(any(
         feature = "vael-archive",
         feature = "vael-crypto",
+        feature = "vael-darwin",
+        feature = "vael-darwin-plist",
         feature = "vael-exec",
         feature = "vael-fetch",
         feature = "vael-fs",
@@ -60,7 +82,15 @@ use rquickjs::{
         feature = "vael-win32",
         feature = "vael-win32-pe",
         feature = "virtual-fs",
-        all(feature = "vael-os", not(target_arch = "wasm32"))
+        all(
+            not(target_arch = "wasm32"),
+            any(
+                feature = "vael-linux",
+                feature = "vael-os",
+                feature = "vael-os-facades",
+                feature = "vael-unix"
+            )
+        )
     )),
     allow(dead_code)
 )]
@@ -84,12 +114,23 @@ impl Drop for PropertyEnumGuard {
 #[cfg_attr(
     not(any(
         feature = "vael-archive",
+        feature = "vael-darwin",
+        feature = "vael-darwin-plist",
         feature = "vael-dotenv",
         feature = "vael-env",
         feature = "vael-fs",
         feature = "vael-os",
         feature = "vael-win32",
-        feature = "vael-win32-pe"
+        feature = "vael-win32-pe",
+        all(
+            not(target_arch = "wasm32"),
+            any(
+                feature = "vael-freebsd",
+                feature = "vael-linux",
+                feature = "vael-os-facades",
+                feature = "vael-unix"
+            )
+        )
     )),
     allow(dead_code)
 )]
@@ -111,6 +152,8 @@ pub(super) fn set_null_proto<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Resul
     not(any(
         feature = "vael-archive",
         feature = "vael-crypto",
+        feature = "vael-darwin",
+        feature = "vael-darwin-plist",
         feature = "vael-dotenv",
         feature = "vael-env",
         feature = "vael-exec",
@@ -120,7 +163,16 @@ pub(super) fn set_null_proto<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Resul
         feature = "vael-ssh",
         feature = "vael-win32",
         feature = "vael-win32-pe",
-        feature = "virtual-fs"
+        feature = "virtual-fs",
+        all(
+            not(target_arch = "wasm32"),
+            any(
+                feature = "vael-freebsd",
+                feature = "vael-linux",
+                feature = "vael-os-facades",
+                feature = "vael-unix"
+            )
+        )
     )),
     allow(dead_code)
 )]
@@ -141,6 +193,8 @@ pub(super) fn freeze_native<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Result
     not(any(
         feature = "vael-archive",
         feature = "vael-crypto",
+        feature = "vael-darwin",
+        feature = "vael-darwin-plist",
         feature = "vael-exec",
         feature = "vael-fetch",
         feature = "vael-fs",
@@ -150,7 +204,15 @@ pub(super) fn freeze_native<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Result
         feature = "vael-win32-pe",
         feature = "node-compat",
         feature = "virtual-fs",
-        all(feature = "vael-os", not(target_arch = "wasm32"))
+        all(
+            not(target_arch = "wasm32"),
+            any(
+                feature = "vael-linux",
+                feature = "vael-os",
+                feature = "vael-os-facades",
+                feature = "vael-unix"
+            )
+        )
     )),
     allow(dead_code)
 )]
@@ -200,6 +262,8 @@ pub(super) fn own_data_property<'js>(
 #[cfg(any(
     feature = "vael-archive",
     feature = "vael-crypto",
+    feature = "vael-darwin",
+    feature = "vael-darwin-plist",
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
@@ -223,6 +287,8 @@ pub(super) fn own_array_element<'js>(
 #[cfg(any(
     feature = "vael-archive",
     feature = "vael-crypto",
+    feature = "vael-darwin",
+    feature = "vael-darwin-plist",
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
@@ -262,6 +328,8 @@ fn own_data_property_by_atom<'js>(
 #[cfg(any(
     feature = "vael-archive",
     feature = "vael-crypto",
+    feature = "vael-darwin",
+    feature = "vael-darwin-plist",
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
@@ -270,7 +338,14 @@ fn own_data_property_by_atom<'js>(
     feature = "vael-win32-pe",
     feature = "node-compat",
     feature = "virtual-fs",
-    all(feature = "vael-os", not(target_arch = "wasm32"))
+    all(
+        not(target_arch = "wasm32"),
+        any(
+            feature = "vael-linux",
+            feature = "vael-os",
+            feature = "vael-os-facades"
+        )
+    )
 ))]
 pub(super) fn own_getter<'js>(
     ctx: &Ctx<'js>,
@@ -354,6 +429,8 @@ pub(super) fn make_coded_error<'js>(
 #[cfg_attr(
     not(any(
         feature = "vael-crypto",
+        feature = "vael-darwin",
+        feature = "vael-darwin-plist",
         feature = "vael-exec",
         feature = "vael-fetch",
         feature = "vael-fs",
@@ -361,7 +438,16 @@ pub(super) fn make_coded_error<'js>(
         feature = "vael-template",
         feature = "vael-win32",
         feature = "vael-win32-pe",
-        feature = "node-compat"
+        feature = "node-compat",
+        all(
+            not(target_arch = "wasm32"),
+            any(
+                feature = "vael-freebsd",
+                feature = "vael-linux",
+                feature = "vael-os-facades",
+                feature = "vael-unix"
+            )
+        )
     )),
     allow(dead_code)
 )]
@@ -404,9 +490,15 @@ pub(super) fn with_uint8_array_bytes<'js, T>(
 }
 
 #[cfg(any(
+    feature = "vael-darwin",
+    feature = "vael-darwin-plist",
     feature = "vael-win32",
     feature = "vael-win32-pe",
-    feature = "node-compat"
+    feature = "node-compat",
+    all(
+        not(target_arch = "wasm32"),
+        any(feature = "vael-linux", feature = "vael-os-facades")
+    )
 ))]
 pub(super) fn with_uint8_array_bytes_non_shared<'js, T>(
     ctx: &Ctx<'js>,
@@ -434,6 +526,8 @@ pub(super) fn with_uint8_array_bytes_non_shared<'js, T>(
 #[cfg(any(
     feature = "vael-archive",
     feature = "vael-crypto",
+    feature = "vael-darwin",
+    feature = "vael-darwin-plist",
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
@@ -442,7 +536,14 @@ pub(super) fn with_uint8_array_bytes_non_shared<'js, T>(
     feature = "vael-win32-pe",
     feature = "node-compat",
     feature = "virtual-fs",
-    all(feature = "vael-os", not(target_arch = "wasm32"))
+    all(
+        not(target_arch = "wasm32"),
+        any(
+            feature = "vael-linux",
+            feature = "vael-os",
+            feature = "vael-os-facades"
+        )
+    )
 ))]
 struct ResolvedUint8Buffer<'js> {
     _buf: Value<'js>,
@@ -456,6 +557,8 @@ struct ResolvedUint8Buffer<'js> {
 #[cfg(any(
     feature = "vael-archive",
     feature = "vael-crypto",
+    feature = "vael-darwin",
+    feature = "vael-darwin-plist",
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
@@ -464,7 +567,14 @@ struct ResolvedUint8Buffer<'js> {
     feature = "vael-win32-pe",
     feature = "node-compat",
     feature = "virtual-fs",
-    all(feature = "vael-os", not(target_arch = "wasm32"))
+    all(
+        not(target_arch = "wasm32"),
+        any(
+            feature = "vael-linux",
+            feature = "vael-os",
+            feature = "vael-os-facades"
+        )
+    )
 ))]
 fn resolve_uint8_array_buffer<'js>(
     ctx: &Ctx<'js>,
@@ -555,6 +665,8 @@ fn resolve_uint8_array_buffer<'js>(
 #[cfg(any(
     feature = "vael-archive",
     feature = "vael-crypto",
+    feature = "vael-darwin",
+    feature = "vael-darwin-plist",
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
@@ -563,7 +675,14 @@ fn resolve_uint8_array_buffer<'js>(
     feature = "vael-win32-pe",
     feature = "node-compat",
     feature = "virtual-fs",
-    all(feature = "vael-os", not(target_arch = "wasm32"))
+    all(
+        not(target_arch = "wasm32"),
+        any(
+            feature = "vael-linux",
+            feature = "vael-os",
+            feature = "vael-os-facades"
+        )
+    )
 ))]
 pub(super) fn with_uint8_array_bytes_ex<'js, T>(
     ctx: &Ctx<'js>,
@@ -616,6 +735,8 @@ pub(super) fn with_uint8_array_bytes_mut<'js, T>(
     not(any(
         feature = "vael-archive",
         feature = "vael-crypto",
+        feature = "vael-darwin",
+        feature = "vael-darwin-plist",
         feature = "vael-exec",
         feature = "vael-fetch",
         feature = "vael-fs",
@@ -623,7 +744,15 @@ pub(super) fn with_uint8_array_bytes_mut<'js, T>(
         feature = "vael-win32",
         feature = "vael-win32-pe",
         feature = "virtual-fs",
-        all(feature = "vael-os", not(target_arch = "wasm32"))
+        all(
+            not(target_arch = "wasm32"),
+            any(
+                feature = "vael-linux",
+                feature = "vael-os",
+                feature = "vael-os-facades",
+                feature = "vael-unix"
+            )
+        )
     )),
     allow(dead_code)
 )]
@@ -715,11 +844,22 @@ pub(super) fn parse_options<'js>(
 /// rejected `Promise`, matching JS `async function` validation semantics.
 #[cfg_attr(
     not(any(
+        feature = "vael-darwin",
+        feature = "vael-darwin-plist",
         feature = "vael-exec",
         feature = "vael-ssh",
         feature = "vael-win32",
         feature = "vael-win32-pe",
-        all(feature = "vael-os", not(target_arch = "wasm32"))
+        all(
+            not(target_arch = "wasm32"),
+            any(
+                feature = "vael-freebsd",
+                feature = "vael-linux",
+                feature = "vael-os",
+                feature = "vael-os-facades",
+                feature = "vael-unix"
+            )
+        )
     )),
     allow(dead_code)
 )]
@@ -748,4 +888,32 @@ pub(super) fn resolved_promise<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result
     let (promise, resolve, _) = Promise::new(ctx)?;
     let _ = resolve.call::<_, Value<'js>>((value,))?;
     Ok(promise.into_value())
+}
+
+#[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
+pub(super) fn is_date(val: &Value<'_>) -> bool {
+    !val.is_proxy() && unsafe { qjs::JS_IsDate(val.as_raw()) }
+}
+
+#[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
+pub(super) fn is_uint8_array(val: &Value<'_>) -> bool {
+    !val.is_proxy() && TypedArray::<u8>::from_value(val.clone()).is_ok()
+}
+
+#[cfg(any(feature = "vael-darwin", feature = "vael-darwin-plist"))]
+pub(super) fn is_plain_object_class<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<bool> {
+    if val.is_proxy()
+        || val.is_array()
+        || val.is_function()
+        || val.is_error()
+        || val.is_promise()
+        || is_date(val)
+        || is_uint8_array(val)
+    {
+        return Ok(false);
+    }
+    let plain = Object::new(ctx.clone())?;
+    let expected = unsafe { qjs::JS_GetClassID(plain.as_raw()) };
+    let actual = unsafe { qjs::JS_GetClassID(val.as_raw()) };
+    Ok(actual == expected)
 }

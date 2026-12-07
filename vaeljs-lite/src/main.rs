@@ -1097,6 +1097,15 @@ fn vael_modules_help() -> String {
         "vael:console",
         "vael:crypto",
     ]);
+    if cfg!(feature = "vael-darwin") {
+        modules.extend_from_slice(&[
+            "vael:darwin/keychain",
+            "vael:darwin/launchd",
+            "vael:darwin/plist",
+        ]);
+    } else if cfg!(feature = "vael-darwin-plist") {
+        modules.push("vael:darwin/plist");
+    }
     if cfg!(feature = "vael-dotenv") {
         modules.push("vael:dotenv");
     }
@@ -1120,13 +1129,27 @@ fn vael_modules_help() -> String {
             "vael:fmt/strip-ansi-code",
         ]);
     }
+    if cfg!(feature = "vael-freebsd") {
+        modules.extend_from_slice(&["vael:freebsd/jails", "vael:freebsd/rc"]);
+    }
+    modules.extend_from_slice(&["vael:fs", "vael:fs/acl"]);
+    if cfg!(feature = "vael-linux") {
+        modules.extend_from_slice(&[
+            "vael:linux/keyring",
+            "vael:linux/libsecret",
+            "vael:linux/mounts",
+            "vael:linux/systemd",
+        ]);
+    }
+    modules.extend_from_slice(&["vael:os", "vael:os/dirs"]);
+    if cfg!(feature = "vael-os-facades") {
+        modules.push("vael:os/keyring");
+    }
+    modules.extend_from_slice(&["vael:os/proc", "vael:os/release"]);
+    if cfg!(feature = "vael-os-facades") {
+        modules.push("vael:os/service");
+    }
     modules.extend_from_slice(&[
-        "vael:fs",
-        "vael:fs/acl",
-        "vael:os",
-        "vael:os/dirs",
-        "vael:os/proc",
-        "vael:os/release",
         "vael:os/signals",
         "vael:os/sysinfo",
         "vael:os/user",
@@ -1141,7 +1164,11 @@ fn vael_modules_help() -> String {
     if cfg!(feature = "vael-template") {
         modules.push("vael:template");
     }
-    modules.extend_from_slice(&["vael:test", "vael:uuid", "vael:uuid/v4", "vael:uuid/v7"]);
+    modules.push("vael:test");
+    if cfg!(feature = "vael-unix") {
+        modules.extend_from_slice(&["vael:unix/rlimit", "vael:unix/signals", "vael:unix/user"]);
+    }
+    modules.extend_from_slice(&["vael:uuid", "vael:uuid/v4", "vael:uuid/v7"]);
     if cfg!(feature = "vael-win32") {
         modules.extend_from_slice(&[
             "vael:win32/accounts",

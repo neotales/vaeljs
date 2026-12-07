@@ -213,6 +213,9 @@ function createVaelWin32(deps) {
         }
 
         close() {
+            if (arguments.length !== 0) {
+                throw new makeTypeError("close takes no arguments");
+            }
             if (!(#id in this)) {
                 throw new makeTypeError("Invalid RegistryKey receiver");
             }

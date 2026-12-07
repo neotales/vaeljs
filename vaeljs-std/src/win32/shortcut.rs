@@ -338,23 +338,26 @@ mod win_impl {
 
     fn create_shell_link() -> Result<(ComPtr, ComPtr), Win32Error> {
         let mut sl_raw: *mut c_void = ptr::null_mut();
-        // SAFETY: `ShellLink` and `IID_ISHELL_LINK_W` are static GUIDs.
+        let clsid = ShellLink;
+        let iid_sl = IID_ISHELL_LINK_W;
+        // SAFETY: `clsid` and `iid_sl` are stack-bound GUID values.
         let hr = unsafe {
             CoCreateInstance(
-                &raw const ShellLink,
+                &raw const clsid,
                 ptr::null_mut(),
                 CLSCTX_INPROC_SERVER,
-                &raw const IID_ISHELL_LINK_W,
+                &raw const iid_sl,
                 &raw mut sl_raw,
             )
         };
         check_hr(hr)?;
         let sl = ComPtr(sl_raw);
         let mut pf_raw: *mut c_void = ptr::null_mut();
-        // SAFETY: `sl.0` is a valid `IShellLinkW` COM pointer.
+        let iid_pf = IID_IPERSIST_FILE;
+        // SAFETY: `sl.0` is a valid `IShellLinkW` COM pointer and `iid_pf` is a stack-bound GUID.
         let qi_hr = unsafe {
             let vtbl = *(sl.0.cast::<*const IShellLinkWVtbl>());
-            ((*vtbl).base.QueryInterface)(sl.0, &raw const IID_IPERSIST_FILE, &raw mut pf_raw)
+            ((*vtbl).base.QueryInterface)(sl.0, &raw const iid_pf, &raw mut pf_raw)
         };
         check_hr(qi_hr)?;
         Ok((sl, ComPtr(pf_raw)))

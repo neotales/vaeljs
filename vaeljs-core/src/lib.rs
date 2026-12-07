@@ -447,6 +447,14 @@ mod node_net_tls_dns;
 mod npm_loader;
 mod os;
 mod path;
+#[cfg(any(
+    feature = "vael-unix",
+    feature = "vael-linux",
+    feature = "vael-darwin",
+    feature = "vael-freebsd",
+    feature = "vael-os-facades"
+))]
+mod platform_os;
 mod remote_redact;
 #[cfg(feature = "vael-resilience")]
 mod resilience_clock;

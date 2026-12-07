@@ -3721,6 +3721,11 @@
     // __VAEL_FMT_IMPL__
     // __VAEL_FS_ACL_IMPL__
     // __VAEL_TEMPLATE_IMPL__
+    // __VAEL_UNIX_IMPL__
+    // __VAEL_LINUX_IMPL__
+    // __VAEL_DARWIN_IMPL__
+    // __VAEL_FREEBSD_IMPL__
+    // __VAEL_OS_FACADES_IMPL__
     // __VAEL_WIN32_IMPL__
 
     // __VAEL_TEST_IMPL__
@@ -3750,6 +3755,7 @@
         ["vael:console", consoleModule],
         ["vael:cron", cron],
         ["vael:crypto", crypto],
+        // __VAEL_DARWIN_REGISTRY_ENTRIES__
         // __VAEL_DB_REGISTRY_ENTRY__
         // __VAEL_DOTENV_REGISTRY_ENTRY__
         // __VAEL_ENV_REGISTRY_ENTRY__
@@ -3757,14 +3763,18 @@
         // __VAEL_EXEC_REGISTRY_ENTRY__
         // __VAEL_FETCH_REGISTRY_ENTRY__
         // __VAEL_FMT_REGISTRY_ENTRIES__
+        // __VAEL_FREEBSD_REGISTRY_ENTRIES__
         ["vael:fs", fs],
         ["vael:fs/acl", fsAcl],
         // __VAEL_HTTP_REGISTRY_ENTRY__
+        // __VAEL_LINUX_REGISTRY_ENTRIES__
         // __VAEL_NATS_REGISTRY_ENTRY__
         ["vael:os", os],
         ["vael:os/dirs", osDirs],
+        // __VAEL_OS_FACADES_KEYRING_REGISTRY_ENTRY__
         ["vael:os/proc", osProc],
         ["vael:os/release", osRelease],
+        // __VAEL_OS_FACADES_SERVICE_REGISTRY_ENTRY__
         ["vael:os/signals", osSignals],
         ["vael:os/sysinfo", osSysinfo],
         ["vael:os/user", osUser],
@@ -3778,6 +3788,7 @@
         // __VAEL_NATIVE_STRINGS_ENTRY__
         // __VAEL_TEMPLATE_REGISTRY_ENTRY__
         ["vael:test", testModule],
+        // __VAEL_UNIX_REGISTRY_ENTRIES__
         ["vael:uuid", uuid],
         ["vael:uuid/v4", uuidV4Module],
         ["vael:uuid/v7", uuidV7Module],

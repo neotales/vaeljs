@@ -165,3 +165,13 @@ regexTarget = "match"
 regexes = [
   '''wrong-v8-secret-pw''',
 ]
+
+[[allowlists]]
+description = "V8 built-in op references in vaeljs-core JS wrappers (for example ops.op_vael_win32_registry_key_close)"
+condition = "AND"
+paths = [
+  '''^vaeljs-core/src/builtins/.*\.js$''',
+]
+regexes = [
+  '''\bops\.op_vael_[a-z0-9_]+\b''',
+]
