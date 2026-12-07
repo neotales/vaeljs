@@ -1,5 +1,4 @@
 //! V8 integration tests for `vael:fetch`.
-#![cfg(feature = "vael-fetch")]
 
 use std::collections::HashMap;
 use std::fs;

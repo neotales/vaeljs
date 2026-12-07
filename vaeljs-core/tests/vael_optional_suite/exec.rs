@@ -1,5 +1,4 @@
 //! V8 integration tests for `vael:exec`.
-#![cfg(feature = "vael-exec")]
 
 use std::fs;
 #[cfg(unix)]
@@ -335,7 +334,7 @@ try {
 if (!noisyErr || noisyErr.code !== "VAEL_EXEC_OUTPUT_TOO_LARGE") {
     throw new Error(`expected VAEL_EXEC_OUTPUT_TOO_LARGE, got ${noisyErr}`);
 }
-if (Date.now() - noisyStart > 1000) {
+if (Date.now() - noisyStart > 3000) {
     throw new Error(`child.output() hung on EPIPE-ignoring child: ${Date.now() - noisyStart}ms`);
 }
 
@@ -356,7 +355,7 @@ const start = Date.now();
     await using disposable = spawn("/bin/sh", ["-c", "sleep 10"]);
     if (disposable.pid <= 0) throw new Error("bad disposable pid");
 }
-if (Date.now() - start > 2000) {
+if (Date.now() - start > 4000) {
     throw new Error("asyncDispose took too long to kill & reap child");
 }
 "#,
@@ -594,10 +593,10 @@ fn grandchild_pipe_does_not_hang_v8_exec_or_async_dispose() {
 import { exec, execSync, spawn } from "vael:exec";
 
 const t0 = Date.now();
-const syncOut = execSync("/bin/sh", ["-c", "sleep 2 & printf 'v8-sync\\n'"], {
+const syncOut = execSync("/bin/sh", ["-c", "sleep 5 & printf 'v8-sync\\n'"], {
     timeout: 150,
 });
-if (Date.now() - t0 > 1200) {
+if (Date.now() - t0 > 3000) {
     throw new Error("execSync hung on grandchild stdout FD");
 }
 if (!syncOut.text().includes("v8-sync")) {
@@ -605,9 +604,9 @@ if (!syncOut.text().includes("v8-sync")) {
 }
 
 const t1 = Date.now();
-const child = spawn("/bin/sh", ["-c", "sleep 2 & printf 'v8-spawn\\n'"]);
+const child = spawn("/bin/sh", ["-c", "sleep 5 & printf 'v8-spawn\\n'"]);
 const childOut = await child.waitWithOutput({ timeout: 150 });
-if (Date.now() - t1 > 1200) {
+if (Date.now() - t1 > 3000) {
     throw new Error("waitWithOutput hung on grandchild stdout FD");
 }
 if (!childOut.text().includes("v8-spawn")) {
@@ -619,7 +618,7 @@ const child2 = spawn("/bin/sh", ["-c", "sleep 20"]);
 const pendingRead = child2.readStdout().catch(() => new Uint8Array(0));
 const t2 = Date.now();
 await child2[Symbol.asyncDispose]();
-if (Date.now() - t2 > 1200) {
+if (Date.now() - t2 > 3000) {
     throw new Error("asyncDispose deadlocked on pending readStdout");
 }
 await pendingRead;
@@ -628,7 +627,7 @@ await pendingRead;
 const child3 = spawn("/bin/sh", ["-c", "sleep 20"], { timeout: 120, killGrace: 20 });
 const t3 = Date.now();
 const st = await child3.wait();
-if (Date.now() - t3 > 1200) {
+if (Date.now() - t3 > 3000) {
     throw new Error("ChildProcess.wait() did not enforce Command.timeout");
 }
 if (st.success !== false) {

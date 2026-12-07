@@ -3,8 +3,6 @@
 //! `node:tty`, `node:readline`, `node:readline/promises`, `node:async_hooks`,
 //! `node:diagnostics_channel`, `node:perf_hooks`, `node:module`, and `node:console`.
 
-#![cfg(feature = "node-compat")]
-
 use std::fs;
 use std::net::UdpSocket;
 use std::sync::Arc;

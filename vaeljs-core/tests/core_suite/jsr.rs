@@ -9,8 +9,6 @@
 //! source. See `tests/fixtures/jsr/neotales/README.md` for source URLs and
 //! SHA-256 values. They run offline through the same scripted transport.
 
-#![cfg(feature = "test-support")]
-
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::fs;
@@ -276,20 +274,24 @@ const JOIN_JS: &[u8] = b"export function join(a, b) { return a + b; }\n";
 // Real registry fixtures captured from the public `jsr.io` origin. See
 // `tests/fixtures/jsr/neotales/README.md` for source URLs and SHA-256 values.
 // They are unmodified captures, not hand-written documents.
-const REAL_CHARS_META: &str = include_str!("fixtures/jsr/neotales/chars/meta.json");
-const REAL_CHARS_VERSION_META: &str = include_str!("fixtures/jsr/neotales/chars/0.0.0_meta.json");
-const REAL_CHARS_IS_DIGIT: &str = include_str!("fixtures/jsr/neotales/chars/0.0.0/is_digit.ts");
-const REAL_CHARS_ND: &str = include_str!("fixtures/jsr/neotales/chars/0.0.0/tables/nd.ts");
-const REAL_CHARS_LATIN1: &str = include_str!("fixtures/jsr/neotales/chars/0.0.0/tables/latin1.ts");
-const REAL_CHARS_TO_LOWER: &str = include_str!("fixtures/jsr/neotales/chars/0.0.0/to_lower.ts");
-const REAL_CHARS_TO_UPPER: &str = include_str!("fixtures/jsr/neotales/chars/0.0.0/to_upper.ts");
-const REAL_CHARS_CASE: &str = include_str!("fixtures/jsr/neotales/chars/0.0.0/tables/case.ts");
-const REAL_CHARS_CONSTANTS: &str = include_str!("fixtures/jsr/neotales/chars/0.0.0/constants.ts");
-const REAL_SLICES_META: &str = include_str!("fixtures/jsr/neotales/slices/meta.json");
-const REAL_SLICES_VERSION_META: &str = include_str!("fixtures/jsr/neotales/slices/0.0.0_meta.json");
+const REAL_CHARS_META: &str = include_str!("../fixtures/jsr/neotales/chars/meta.json");
+const REAL_CHARS_VERSION_META: &str =
+    include_str!("../fixtures/jsr/neotales/chars/0.0.0_meta.json");
+const REAL_CHARS_IS_DIGIT: &str = include_str!("../fixtures/jsr/neotales/chars/0.0.0/is_digit.ts");
+const REAL_CHARS_ND: &str = include_str!("../fixtures/jsr/neotales/chars/0.0.0/tables/nd.ts");
+const REAL_CHARS_LATIN1: &str =
+    include_str!("../fixtures/jsr/neotales/chars/0.0.0/tables/latin1.ts");
+const REAL_CHARS_TO_LOWER: &str = include_str!("../fixtures/jsr/neotales/chars/0.0.0/to_lower.ts");
+const REAL_CHARS_TO_UPPER: &str = include_str!("../fixtures/jsr/neotales/chars/0.0.0/to_upper.ts");
+const REAL_CHARS_CASE: &str = include_str!("../fixtures/jsr/neotales/chars/0.0.0/tables/case.ts");
+const REAL_CHARS_CONSTANTS: &str =
+    include_str!("../fixtures/jsr/neotales/chars/0.0.0/constants.ts");
+const REAL_SLICES_META: &str = include_str!("../fixtures/jsr/neotales/slices/meta.json");
+const REAL_SLICES_VERSION_META: &str =
+    include_str!("../fixtures/jsr/neotales/slices/0.0.0_meta.json");
 const REAL_SLICES_CAPITALIZE: &str =
-    include_str!("fixtures/jsr/neotales/slices/0.0.0/capitalize.ts");
-const REAL_SLICES_UTILS: &str = include_str!("fixtures/jsr/neotales/slices/0.0.0/utils.ts");
+    include_str!("../fixtures/jsr/neotales/slices/0.0.0/capitalize.ts");
+const REAL_SLICES_UTILS: &str = include_str!("../fixtures/jsr/neotales/slices/0.0.0/utils.ts");
 
 // Integration test through the actual runtime and the real registry URL
 // builder: a range, an exact version, a subpath, a dynamic import, erasable

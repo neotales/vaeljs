@@ -6,12 +6,17 @@
 [advisories]
 ignore = [
   # paste 1.0.15 (unmaintained proc-macro) via v8 150.4.0 -> deno_v8 -> deno_core.
+  # Compile-time proc-macro only; remove once upstream v8/deno_core replaces `paste`
+  # (e.g. with `pastey` or hand-written macros). Review-by: 2027-03-01.
   "RUSTSEC-2024-0436",
 
   # smartstring 1.0.1 (unmaintained) via swc_ecma_* -> deno_ast 0.53.3.
+  # Transitive dependency of deno_ast/swc; no runtime security vulnerability, remove once
+  # upstream swc_atoms/deno_ast migrates off `smartstring`. Review-by: 2027-03-01.
   "RUSTSEC-2026-0249",
 
   # rustls-pemfile 2.2.0 (unmaintained) pulled transitively by neotales-dbapi-tls 0.0.0-alpha.2;
-  # pending upstream migration to rustls-pki-types::pem::PemObject.
+  # pending upstream neotales-dbapi-tls migration to rustls-pki-types::pem::PemObject.
+  # Review-by: 2027-03-01.
   "RUSTSEC-2025-0134",
 ]

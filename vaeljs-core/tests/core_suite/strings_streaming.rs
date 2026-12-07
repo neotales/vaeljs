@@ -3,7 +3,6 @@
 //! A small `fromIndex` must not copy a million-code-unit V8 string. These tests
 //! drive the public `vael:strings` bindings and read the test-only counters that
 //! the native adapter increments when it copies a V8 window.
-#![cfg(all(feature = "vael-strings", feature = "test-support"))]
 
 use std::fs;
 

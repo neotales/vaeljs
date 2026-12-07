@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from typing import Any
 
@@ -58,15 +59,21 @@ ALLOWED_ERROR_PREFIXES: tuple[str, ...] = (
     "failed to select a version for `",
 )
 
-FATAL_FAILURE_MARKERS: tuple[str, ...] = (
+CORE_FATAL_FAILURE_MARKERS: tuple[str, ...] = (
     "failed to verify package tarball",
     "could not compile",
     "aborting due to",
     "failed to parse manifest",
     "failed to load manifest",
     "no matching package for override",
-    "failed to update registry",
-    "spurious network error",
+)
+
+TRANSIENT_NETWORK_RE = re.compile(
+    r"(?i)(?:\bspurious\s+network\s+error\b|\bhttp(?:/[0-9.]+)?\s+50[0234]\b|"
+    r"\bstatus(?:\s+code)?[:\s]+50[0234]\b|"
+    r"\b50[0234]\s+(?:internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+timeout)\b|"
+    r"\bconnection\s+reset\b|\btimed\s+out\b|"
+    r"\btls\b[^\n]*(?:reset|handshake|unexpected\s+eof))"
 )
 
 RATE_LIMIT_DETECT_RE = re.compile(
@@ -203,9 +210,16 @@ def classify_publish_failure(
     if RATE_LIMIT_DETECT_RE.search(cleaned):
         return (False, "rate-limit response detected (handle via --parse-rate-limit, not index lag)")
 
-    for marker in FATAL_FAILURE_MARKERS:
+    for marker in CORE_FATAL_FAILURE_MARKERS:
         if marker in lowered:
             return (False, f"fatal failure marker detected: {marker!r}")
+
+    transient_m = TRANSIENT_NETWORK_RE.search(cleaned)
+    if transient_m:
+        return (True, f"transient_network: {transient_m.group(0).strip()}")
+
+    if "failed to update registry" in lowered:
+        return (False, "fatal failure marker detected: 'failed to update registry'")
 
     for line in cleaned.splitlines():
         err_m = ERROR_LINE_RE.match(line)
@@ -366,31 +380,49 @@ def run_dry_run_preflight(root: pathlib.Path) -> int:
 
     for idx, pkg in enumerate(PACKAGES, start=1):
         cmd = ["cargo", "publish", "-p", pkg, "--dry-run", "--locked"]
-        proc = subprocess.run(
-            cmd,
-            cwd=root,
-            env=cargo_env,
-            capture_output=True,
-            text=True,
-        )
-        combined = f"{proc.stdout}\n{proc.stderr}"
-        if proc.returncode == 0:
-            print(f"[{idx:2d}/{len(PACKAGES)}] {pkg}: PASS (dry-run ok)")
-            continue
+        transient_retries = 0
+        while True:
+            proc = subprocess.run(
+                cmd,
+                cwd=root,
+                env=cargo_env,
+                capture_output=True,
+                text=True,
+            )
+            combined = f"{proc.stdout}\n{proc.stderr}"
+            if proc.returncode == 0:
+                print(f"[{idx:2d}/{len(PACKAGES)}] {pkg}: PASS (dry-run ok)")
+                break
 
-        is_sibling_lag, reason = classify_publish_failure(
-            combined,
-            pkg,
-            proc.returncode,
-            workspace_version,
-        )
-        if is_sibling_lag:
-            print(f"[{idx:2d}/{len(PACKAGES)}] {pkg}: PASS ({reason})")
-        else:
-            print(f"[{idx:2d}/{len(PACKAGES)}] {pkg}: FAIL ({reason})", file=sys.stderr)
-            if combined.strip():
-                print(combined.strip(), file=sys.stderr)
-            failures.append((pkg, reason))
+            is_retryable, reason = classify_publish_failure(
+                combined,
+                pkg,
+                proc.returncode,
+                workspace_version,
+            )
+            if is_retryable and reason.startswith("transient_network"):
+                transient_retries += 1
+                if transient_retries <= 3:
+                    print(
+                        f"[{idx:2d}/{len(PACKAGES)}] {pkg}: {reason}; retrying in 10s ({transient_retries}/3)",
+                        file=sys.stderr,
+                    )
+                    time.sleep(10)
+                    continue
+                print(f"[{idx:2d}/{len(PACKAGES)}] {pkg}: FAIL ({reason}; exhausted 3 retries)", file=sys.stderr)
+                if combined.strip():
+                    print(combined.strip(), file=sys.stderr)
+                failures.append((pkg, reason))
+                break
+
+            if is_retryable:
+                print(f"[{idx:2d}/{len(PACKAGES)}] {pkg}: PASS ({reason})")
+            else:
+                print(f"[{idx:2d}/{len(PACKAGES)}] {pkg}: FAIL ({reason})", file=sys.stderr)
+                if combined.strip():
+                    print(combined.strip(), file=sys.stderr)
+                failures.append((pkg, reason))
+            break
 
     if failures:
         print(
@@ -506,6 +538,52 @@ def run_self_test(real_root: pathlib.Path) -> int:
     ok, _ = classify_publish_failure(plain_missing, "vaeljs-core", 0, ver)
     assert not ok, "status 0 must fail"
 
+    spurious_err = (
+        "error: failed to update registry `crates-io`\n\n"
+        "Caused by:\n"
+        "  spurious network error (3 tries remaining): [56] Failure when receiving data from the peer\n"
+    )
+    ok, msg = classify_publish_failure(spurious_err, "vaeljs-manifest", 101, ver)
+    assert ok and msg.startswith("transient_network:"), f"spurious network error must retry: {msg}"
+
+    http_502 = (
+        "error: failed to publish to registry at https://crates.io\n\n"
+        "Caused by:\n"
+        "  the remote server responded with an error (status 502 Bad Gateway)\n"
+    )
+    ok, msg = classify_publish_failure(http_502, "vaeljs-manifest", 101, ver)
+    assert ok and msg.startswith("transient_network:"), f"HTTP 502 must retry: {msg}"
+
+    http_503 = "HTTP/2 503 Service Unavailable\n"
+    ok, msg = classify_publish_failure(http_503, "vaeljs-manifest", 101, ver)
+    assert ok and msg.startswith("transient_network:"), f"HTTP 503 must retry: {msg}"
+
+    conn_reset = (
+        "error: failed to update registry `crates-io`\n\n"
+        "Caused by:\n"
+        "  [56] Recv failure: Connection reset by peer\n"
+    )
+    ok, msg = classify_publish_failure(conn_reset, "vaeljs-manifest", 101, ver)
+    assert ok and msg.startswith("transient_network:"), f"connection reset must retry: {msg}"
+
+    timed_out = "error: failed to publish: operation timed out\n"
+    ok, msg = classify_publish_failure(timed_out, "vaeljs-manifest", 101, ver)
+    assert ok and msg.startswith("transient_network:"), f"timed out must retry: {msg}"
+
+    registry_fatal = (
+        "error: failed to update registry `crates-io`\n\n"
+        "Caused by:\n"
+        "  permission denied\n"
+    )
+    ok, _ = classify_publish_failure(registry_fatal, "vaeljs-manifest", 101, ver)
+    assert not ok, "non-transient registry failure must fail"
+
+    compile_with_timeout = (
+        "error: could not compile `vaeljs-manifest` (lib): timed out symbol\n"
+    )
+    ok, _ = classify_publish_failure(compile_with_timeout, "vaeljs-manifest", 101, ver)
+    assert not ok, "compile error must stay fatal even if text mentions timed out"
+
     # 3. Rate-limit detection & wait-time calculation.
     fixed_now = datetime.datetime(2026, 12, 4, 18, 0, 0, tzinfo=datetime.timezone.utc)
 
@@ -610,7 +688,16 @@ def run_self_test(real_root: pathlib.Path) -> int:
         log_non_rl.write_text(non_429, encoding="utf-8")
         assert main(["--parse-rate-limit", str(log_non_rl), "--min-wait", "60"]) == 1
 
-    print("package-preflight.py self-test: PASS (order + 10 classify + 14 rate-limit + CLI checks)")
+        log_transient = pathlib.Path(tmp) / "transient.log"
+        log_transient.write_text(spurious_err, encoding="utf-8")
+        t_buf = io.StringIO()
+        with contextlib.redirect_stdout(t_buf):
+            assert main(["--classify", str(log_transient), "--package", "vaeljs-manifest", "--status", "101"]) == 0
+        assert t_buf.getvalue().strip().startswith("transient_network:"), (
+            f"expected transient_network CLI output, got {t_buf.getvalue()!r}"
+        )
+
+    print("package-preflight.py self-test: PASS (order + 17 classify + 14 rate-limit + CLI checks)")
     return 0
 
 

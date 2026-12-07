@@ -3,6 +3,7 @@ import vaelAssert from "vael:assert";
 import { writeTextFile, mkdir, remove } from "vael:fs";
 import { join } from "vael:path";
 import { tempDir } from "vael:os/dirs";
+import { v4 } from "vael:uuid";
 
 import dcDefault, {
     Channel,
@@ -223,7 +224,7 @@ test("node:module builtinModules, isBuiltin, findPackageJSON, and createRequire"
     vaelAssert.strictEquals(createReqErr.code, "ERR_UNSUPPORTED");
     vaelAssert.strictEquals(syncBuiltinESMExports(), undefined);
 
-    const root = join(tempDir(), `vael-tier2-mod-${Date.now()}`);
+    const root = join(tempDir(), `vael-tier2-mod-${v4()}`);
     const nested = join(root, "a", "b");
     await mkdir(nested, { recursive: true });
     const pkgPath = join(root, "package.json");

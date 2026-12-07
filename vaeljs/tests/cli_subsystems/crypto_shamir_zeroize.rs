@@ -12,6 +12,7 @@ use vaeljs_core::Runtime;
 
 #[test]
 fn dropped_v8_shamir_buffers_are_zeroized_on_runtime_teardown() {
+    let _guard = crate::lock_crypto_test();
     let baseline = vaeljs_core::test_support::zeroized_shamir_buffers();
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");

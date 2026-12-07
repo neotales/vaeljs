@@ -66,7 +66,7 @@ fn run_isolated_env(script: &str, set_env: &[(&str, &str)], unset_env: &[&str]) 
     let exe = std::env::current_exe().expect("current test binary");
     let mut cmd = Command::new(exe);
     cmd.arg("--exact")
-        .arg("child_runner")
+        .arg("ansi_fmt::child_runner")
         .arg("--nocapture")
         .env("VAEL_ANSI_FMT_CHILD_SCRIPT", script);
     for key in unset_env {

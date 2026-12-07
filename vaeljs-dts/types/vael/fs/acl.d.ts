@@ -1,24 +1,58 @@
 /**
- * Cross-platform POSIX permission modes, POSIX.1e ACLs, Windows DACLs, and
- * extended attributes (`xattr`).
+ * Windows NTFS DACLs, extended POSIX.1e ACLs, extended attributes (`xattr`),
+ * and basic mode metadata.
  *
- * Available in both `vjs` (`vaeljs`) and `vjs-lite` (`vaeljs-lite`) runtimes.
- * Exposes `capabilities()` for feature detection and refuses symbolic links
- * by default (`followSymlinks: false`) with `"VAEL_FS_ACL_SYMLINK_REFUSED"`.
- * Unsupported operations on a host OS or filesystem fail explicitly with
- * `"VAEL_FS_ACL_UNSUPPORTED"`. Never installed on `globalThis` — import
- * explicitly from `"vael:fs/acl"`.
+ * Basic Unix permissions are already handled by `chmod` / `chown` (`node:fs` or
+ * `setModeSync()`); `vael:fs/acl` brings native **Windows NTFS DACLs**
+ * (`scheme: "windows"`, `icacls`-equivalent access control) alongside Linux
+ * POSIX.1e ACLs (`user:<uid>` / `group:<gid>`) and `xattr` support.
+ *
+ * Available in both native `vjs` (`vaeljs`) and `vjs-lite` (`vaeljs-lite`)
+ * runtimes; not available on `wasm32` / `virtual-fs`. On Windows, principals
+ * must be passed strictly as locale-independent SID strings (parsed via
+ * `ConvertStringSidToSidW`, e.g. `"S-1-5-18"`, `"S-1-5-32-544"`, or
+ * `"S-1-5-21-..."`, matching `icacls *S-1-5-...` without `*` — account names
+ * are not resolved). Refuses symbolic links by default
+ * (`followSymlinks: false`) with `"VAEL_FS_ACL_SYMLINK_REFUSED"`. Unsupported
+ * operations fail explicitly with `"VAEL_FS_ACL_UNSUPPORTED"`. Never installed
+ * on `globalThis` — import explicitly from `"vael:fs/acl"`.
  *
  * @example
+ * Windows NTFS `chmod 600` equivalent (lock down a private key / service secret to SYSTEM + one user SID):
  * ```ts
- * import { capabilities, getAclSync, getModeSync, setModeSync } from "vael:fs/acl";
+ * import { setAclSync } from "vael:fs/acl";
+ *
+ * // On NTFS, POSIX `chmod` is a no-op for security boundaries.
+ * // Equivalent to:
+ * //   icacls C:\secrets\id_ed25519 /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-21-...:(R)"
+ * setAclSync("C:\\secrets\\id_ed25519", [
+ *   // SYSTEM: Full Control (F) = 0x001f01ff
+ *   { principal: "S-1-5-18", allow: true, read: true, write: true, execute: true, rawMask: 0x001f01ff },
+ *   // Owning Windows user SID: Read (R) = 0x00120089 (synthesized when `rawMask` is omitted)
+ *   { principal: "S-1-5-21-3623811015-3361044348-30300820-1001", allow: true, read: true, write: false, execute: false },
+ * ], { scheme: "windows", replace: true });
+ * ```
+ *
+ * @example
+ * Cross-platform capability dispatch (Windows NTFS DACLs first, POSIX.1e ACLs fallback):
+ * ```ts
+ * import { capabilities, getAclSync, setAclSync } from "vael:fs/acl";
  *
  * const caps = capabilities();
- * if (caps.posixMode) {
- *   setModeSync("./secret.txt", 0o600);
- *   console.log(getModeSync("./secret.txt").permissions.toString(8));
+ * if (caps.windowsDacl) {
+ *   setAclSync("C:\\app\\secret.txt", [
+ *     { principal: "S-1-5-18", allow: true, read: true, write: true, execute: true, rawMask: 0x001f01ff },
+ *     { principal: "S-1-5-32-544", allow: true, read: true, write: true, execute: true, rawMask: 0x001f01ff },
+ *   ], { scheme: "windows", replace: true });
+ *   console.log(getAclSync("C:\\app\\secret.txt").entries);
+ * } else if (caps.posixAcl) {
+ *   setAclSync("./secret.txt", [
+ *     { principal: "owner", read: true, write: true, execute: false },
+ *     { principal: "group", read: false, write: false, execute: false },
+ *     { principal: "other", read: false, write: false, execute: false },
+ *     { principal: "user:1000", read: true, write: false, execute: false },
+ *   ], { scheme: "posix" });
  * }
- * console.log(getAclSync("./secret.txt").scheme);
  * ```
  *
  * @since 0.0.0-alpha.2
@@ -178,8 +212,15 @@ declare module "vael:fs/acl" {
    */
   export interface AclEntry {
     /**
-     * Principal identifier (`"owner"`, `"group"`, `"other"`, `"mask"`,
-     * `"user:<uid>"`, `"group:<gid>"` on POSIX; SID string on Windows).
+     * Principal identifier.
+     *
+     * On Windows, this is strictly a locale-independent SID string formatted by
+     * `ConvertSidToStringSidW` (for example `"S-1-5-18"` for SYSTEM,
+     * `"S-1-5-32-544"` for Administrators, `"S-1-5-32-545"` for Users,
+     * `"S-1-5-11"` for Authenticated Users, `"S-1-1-0"` for Everyone, or
+     * `"S-1-5-21-..."` for a domain/local account).
+     * On POSIX, one of `"owner"`, `"group"`, `"other"`, `"mask"`,
+     * `"user:<uid>"`, or `"group:<gid>"`.
      *
      * @since 0.0.0-alpha.2
      */
@@ -215,7 +256,8 @@ declare module "vael:fs/acl" {
 
     /**
      * Optional platform-native bitmask (`0..=7` on POSIX, Win32 `ACCESS_MASK`
-     * on Windows), or `null` if absent.
+     * on Windows such as `0x001f01ff` `(F)`, `0x001301bf` `(M)`,
+     * `0x001200a9` `(RX)`, or `0x00120089` `(R)`), or `null` if absent.
      *
      * @since 0.0.0-alpha.2
      */
@@ -229,8 +271,15 @@ declare module "vael:fs/acl" {
    */
   export interface AclEntryInput {
     /**
-     * Principal identifier (`"owner"`, `"group"`, `"other"`, `"mask"`,
-     * `"user:<uid>"`, `"group:<gid>"` on POSIX; SID string on Windows).
+     * Principal identifier.
+     *
+     * On Windows, strictly a SID string accepted by `ConvertStringSidToSidW`
+     * (e.g. `"S-1-5-18"`, `"S-1-5-32-544"`, `"S-1-5-32-545"`, `"S-1-5-11"`,
+     * `"S-1-1-0"`, or `"S-1-5-21-..."`, matching `icacls *S-1-5-...` without
+     * the `*`). Account names such as `"Administrators"` are **not** resolved
+     * and fail with `"VAEL_FS_ACL_INVALID_ARGUMENT"`.
+     * On POSIX, one of `"owner"`, `"group"`, `"other"`, `"mask"`,
+     * `"user:<uid>"`, or `"group:<gid>"`.
      *
      * @since 0.0.0-alpha.2
      */
@@ -268,6 +317,13 @@ declare module "vael:fs/acl" {
     /**
      * Optional platform-native bitmask (`0..=7` on POSIX, Win32 `ACCESS_MASK`
      * on Windows).
+     *
+     * On Windows, when `rawMask` is omitted, the mask is synthesized from
+     * `FILE_GENERIC_READ` (`0x00120089`), `FILE_GENERIC_WRITE` (`0x00120116`),
+     * and `FILE_GENERIC_EXECUTE` (`0x001200a0`) — for example
+     * `{ read: true, write: false, execute: true }` yields `0x001200a9` `(RX)`.
+     * Supply `rawMask` for exact masks such as `(F)` Full Control
+     * (`0x001f01ff`) or `(M)` Modify (`0x001301bf`).
      *
      * @since 0.0.0-alpha.2
      */
@@ -350,7 +406,12 @@ declare module "vael:fs/acl" {
    * import { capabilities } from "vael:fs/acl";
    *
    * const caps = capabilities();
-   * console.log(caps.platform, caps.posixMode, caps.xattr);
+   * console.log(caps.platform, caps.windowsDacl, caps.posixMode, caps.posixAcl, caps.xattr);
+   * if (caps.windowsDacl) {
+   *   console.log("Use SID-based Windows DACL entries via getAclSync/setAclSync");
+   * } else if (caps.posixMode) {
+   *   console.log("Use POSIX mode bits via getModeSync/setModeSync");
+   * }
    * ```
    * @since 0.0.0-alpha.2
    */
@@ -368,6 +429,15 @@ declare module "vael:fs/acl" {
    * @throws {TypeError} on wrong argument types.
    * @throws {AclError} on invalid path, missing target, permission error, or I/O failure.
    * @example
+   * Windows read-only attribute inspection (`owner`/`group` are `null`; use `getAclSync()` for NTFS DACLs):
+   * ```ts
+   * import { getModeSync } from "vael:fs/acl";
+   *
+   * const info = getModeSync("C:\\app\\config.json");
+   * console.log(info.readonly, info.permissions.toString(8), info.owner);
+   * ```
+   * @example
+   * POSIX mode and ownership inspection:
    * ```ts
    * import { getModeSync } from "vael:fs/acl";
    *
@@ -392,6 +462,16 @@ declare module "vael:fs/acl" {
    * @throws {TypeError} on wrong argument types.
    * @throws {AclError} on invalid mode/path, symlink refusal, unsupported bits, or I/O error.
    * @example
+   * Windows read-only attribute mapping (only toggles the NTFS read-only bit; use `setAclSync()` for NTFS DACLs):
+   * ```ts
+   * import { getModeSync, setModeSync } from "vael:fs/acl";
+   *
+   * setModeSync("C:\\app\\config.json", 0o444); // sets readonly: true
+   * console.log(getModeSync("C:\\app\\config.json").readonly);
+   * setModeSync("C:\\app\\config.json", 0o644); // clears readonly
+   * ```
+   * @example
+   * POSIX mode bits (basic Unix permissions are also available via `node:fs` `chmodSync`):
    * ```ts
    * import { setModeSync } from "vael:fs/acl";
    *
@@ -413,11 +493,29 @@ declare module "vael:fs/acl" {
    * @throws {TypeError} on wrong argument types.
    * @throws {AclError} on invalid path, missing target, permission error, or unsupported OS.
    * @example
+   * Windows NTFS DACL inspection (SIDs, allow/deny ACEs, and Win32 `ACCESS_MASK`):
    * ```ts
    * import { getAclSync } from "vael:fs/acl";
    *
-   * const acl = getAclSync("./secret.txt");
-   * console.log(acl.scheme, acl.entries.length);
+   * // Common Windows ACCESS_MASK values in `entry.rawMask`:
+   * //   0x001f01ff = (F) Full Control, 0x001301bf = (M) Modify,
+   * //   0x001200a9 = (RX) Read+Execute, 0x00120089 = (R) Read
+   * const acl = getAclSync("C:\\secrets\\api.key");
+   * if (acl.scheme === "windows") {
+   *   for (const entry of acl.entries) {
+   *     const kind = entry.allow ? "ALLOW" : "DENY";
+   *     const hex = entry.rawMask?.toString(16);
+   *     console.log(entry.principal, kind, entry.read, entry.write, entry.execute, hex ? `0x${hex}` : "none");
+   *   }
+   * }
+   * ```
+   * @example
+   * POSIX.1e extended ACL inspection (`user:<uid>` / `group:<gid>` on Linux):
+   * ```ts
+   * import { getAclSync } from "vael:fs/acl";
+   *
+   * const acl = getAclSync("./shared.conf");
+   * console.log(acl.scheme, acl.entries.filter((e) => e.principal.includes(":")));
    * ```
    * @since 0.0.0-alpha.2
    */
@@ -426,24 +524,76 @@ declare module "vael:fs/acl" {
   /**
    * Synchronously update the ACL of `path`.
    *
+   * On Windows, principals must be locale-independent SID strings parsed via
+   * `ConvertStringSidToSidW` (account names are not resolved); `replace: true`
+   * (default) writes a protected DACL stripping inherited ACEs (like
+   * `icacls /inheritance:r`), `replace: false` merges explicit ACEs without
+   * stripping existing explicit ACEs (like `icacls /grant`), and explicit deny
+   * ACEs (`allow: false`) are automatically placed before allow ACEs in
+   * canonical Windows NT order. When `rawMask` is omitted on Windows, it is
+   * synthesized from `FILE_GENERIC_READ` (`0x00120089`), `FILE_GENERIC_WRITE`
+   * (`0x00120116`), and `FILE_GENERIC_EXECUTE` (`0x001200a0`).
+   *
    * Refuses symbolic links with `"VAEL_FS_ACL_SYMLINK_REFUSED"` when
    * `options.followSymlinks` is `false` (default), and rejects unsupported
-   * schemes, POSIX deny ACEs, or unsupported extended entries with
-   * `"VAEL_FS_ACL_UNSUPPORTED"`.
+   * schemes, invalid SIDs, POSIX deny ACEs, or unsupported extended entries.
    *
    * @param path Target filesystem path.
    * @param entries ACL entries to apply.
    * @param options Optional scheme, replace mode, and symlink-handling options.
    * @throws {TypeError} on wrong argument types.
-   * @throws {AclError} on invalid argument, symlink refusal, unsupported scheme/entry, or I/O error.
+   * @throws {AclError} on invalid argument/SID, symlink refusal, unsupported scheme/entry, or I/O error.
    * @example
+   * Windows — Protected DACL lockdown + explicit deny (`icacls /inheritance:r /grant:r` + `/deny`):
    * ```ts
    * import { setAclSync } from "vael:fs/acl";
    *
-   * setAclSync("./secret.txt", [
+   * // Equivalent to:
+   * //   icacls C:\secrets\api.key /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)"
+   * //   icacls C:\secrets\api.key /deny "*S-1-1-0:(W)"
+   * // Canonical NT deny-before-allow ordering is enforced automatically regardless of input order.
+   * setAclSync("C:\\secrets\\api.key", [
+   *   { principal: "S-1-5-18", allow: true, read: true, write: true, execute: true, rawMask: 0x001f01ff }, // SYSTEM (F)
+   *   { principal: "S-1-5-32-544", allow: true, read: true, write: true, execute: true, rawMask: 0x001f01ff }, // Administrators (F)
+   *   { principal: "S-1-1-0", allow: false, read: false, write: true, execute: false }, // Deny Everyone Write
+   * ], { scheme: "windows", replace: true });
+   * ```
+   * @example
+   * Windows — User-account SID lockdown (`chmod 600` equivalent for OpenSSH keys / service secrets):
+   * ```ts
+   * import { setAclSync } from "vael:fs/acl";
+   *
+   * // Locks down a key file to SYSTEM + a single Windows user SID with Modify (M = 0x001301bf).
+   * setAclSync("C:\\Users\\alice\\.ssh\\id_ed25519", [
+   *   { principal: "S-1-5-18", allow: true, read: true, write: true, execute: true, rawMask: 0x001f01ff },
+   *   { principal: "S-1-5-21-3623811015-3361044348-30300820-1001", allow: true, read: true, write: true, execute: true, rawMask: 0x001301bf },
+   * ], { scheme: "windows", replace: true });
+   * ```
+   * @example
+   * Windows — Merge into existing DACL (`icacls /grant`) with synthesized vs. explicit `rawMask`:
+   * ```ts
+   * import { setAclSync } from "vael:fs/acl";
+   *
+   * // Equivalent to:
+   * //   icacls C:\app\data.db /grant "*S-1-5-32-545:(RX)" "*S-1-5-11:(R)"
+   * // `replace: false` preserves existing explicit ACEs; omitting `rawMask` on
+   * // `{ read: true, write: false, execute: true }` synthesizes `0x001200a9` (RX).
+   * setAclSync("C:\\app\\data.db", [
+   *   { principal: "S-1-5-32-545", allow: true, read: true, write: false, execute: true }, // Built-in Users (RX = 0x001200a9)
+   *   { principal: "S-1-5-11", allow: true, read: true, write: false, execute: false, rawMask: 0x00120089 }, // Authenticated Users (R)
+   * ], { scheme: "windows", replace: false });
+   * ```
+   * @example
+   * POSIX.1e — Grant extended ACL access (`user:<uid>` / `group:<gid>` on Linux):
+   * ```ts
+   * import { setAclSync } from "vael:fs/acl";
+   *
+   * setAclSync("./shared.conf", [
    *   { principal: "owner", read: true, write: true, execute: false },
-   *   { principal: "group", read: false, write: false, execute: false },
+   *   { principal: "group", read: true, write: false, execute: false },
    *   { principal: "other", read: false, write: false, execute: false },
+   *   { principal: "user:1000", read: true, write: true, execute: false },
+   *   { principal: "group:42", read: true, write: false, execute: false },
    * ], { scheme: "posix" });
    * ```
    * @since 0.0.0-alpha.2

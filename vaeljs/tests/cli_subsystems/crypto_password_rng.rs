@@ -6,11 +6,8 @@
 //! single-shot flag cannot be consumed by the other test in this binary.
 
 use std::fs;
-use std::sync::Mutex;
 
 use vaeljs_core::Runtime;
-
-static LOCK: Mutex<()> = Mutex::new(());
 
 fn run_js(source: &str) {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -22,7 +19,7 @@ fn run_js(source: &str) {
 
 #[test]
 fn synchronous_bcrypt_hash_preserves_an_injected_random_failure() {
-    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = crate::lock_crypto_test();
     vaeljs_core::test_support::fail_next_bcrypt_random();
     run_js(
         r#"
@@ -47,7 +44,7 @@ if (!hash.startsWith("$2b$04$") || hash.length !== 60) {
 
 #[test]
 fn asynchronous_bcrypt_hash_preserves_an_injected_random_failure() {
-    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = crate::lock_crypto_test();
     vaeljs_core::test_support::fail_next_bcrypt_random();
     run_js(
         r#"

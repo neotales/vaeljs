@@ -5,8 +5,6 @@
 //! their own and throw on failure, so a test is one module graph plus the Rust
 //! call that runs it.
 
-#![cfg(feature = "test-support")]
-
 use std::collections::HashMap;
 use std::fs;
 use std::future::Future;

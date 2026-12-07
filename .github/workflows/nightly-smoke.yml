@@ -8,7 +8,7 @@ name: Nightly Live Registry Smoke
 
 on:
   schedule:
-    - cron: "0 6 * * *"
+    - cron: "17 6 * * *"
   workflow_dispatch:
 
 permissions:
@@ -20,6 +20,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   # Must stay aligned with `workspace.package.rust-version` in Cargo.toml and
   # `eng/size/toolchain`.
   RUST_TOOLCHAIN: "1.100.0"
@@ -43,28 +44,82 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
           rustup default "${RUST_TOOLCHAIN}"
 
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Resolve pinned v8 version from Cargo.lock
+        id: v8_ver
+        run: |
+          set -euo pipefail
+          ver=$(python3 -c 'import tomllib; pkgs=[p["version"] for p in tomllib.load(open("Cargo.lock","rb"))["package"] if p["name"]=="v8"]; print(pkgs[0])')
+          echo "version=${ver}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache librusty_v8 build directory
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/build/gn_out
+          key: nightly-smoke-v8-${{ runner.os }}-${{ steps.v8_ver.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            nightly-smoke-v8-${{ runner.os }}-${{ steps.v8_ver.outputs.version }}-
+
+      - name: Prune stale v8 build cache when gn_out archive is missing
+        run: bash eng/prune-stale-v8-cache.sh
+
       - name: Build vjs and vjs-lite
         run: cargo build --locked -p vaeljs --bin vjs -p vaeljs-lite --bin vjs-lite
 
-      - name: Smoke test registry.npmjs.org (vael:fetch + npm:)
+      - name: "Smoke test registry.npmjs.org (vael:fetch sync/async, npm:, and offline CAS replay)"
         run: |
           set -euo pipefail
           tmp_dir=$(mktemp -d)
           trap 'rm -rf "${tmp_dir}"' EXIT
 
+          run_with_retry() {
+            local max_attempts=3
+            local attempt=1
+            while true; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "${attempt}" -ge "${max_attempts}" ]; then
+                echo "ERROR: command failed after ${max_attempts} attempts: $*" >&2
+                return 1
+              fi
+              echo "Transient live-network check failed (attempt ${attempt}/${max_attempts}); retrying in 5s..." >&2
+              sleep 5
+              attempt=$((attempt + 1))
+            done
+          }
+
           cat > "${tmp_dir}/npm_smoke.mjs" <<'EOF'
           import assert from "vael:assert";
-          import { fetchSync } from "vael:fetch";
+          import { fetch, fetchSync } from "vael:fetch";
           import escapeStringRegexp from "npm:escape-string-regexp@5.0.0";
 
           const res = fetchSync("https://registry.npmjs.org/escape-string-regexp/5.0.0", {
             timeoutMs: 15000,
           });
-          assert.strictEquals(res.ok, true, `registry.npmjs.org status ${res.status}`);
+          assert.strictEquals(res.ok, true, `registry.npmjs.org sync status ${res.status}`);
           assert.strictEquals(res.status, 200);
           const meta = res.json();
           assert.strictEquals(meta.name, "escape-string-regexp");
           assert.strictEquals(meta.version, "5.0.0");
+
+          const asyncRes = await fetch("https://registry.npmjs.org/escape-string-regexp/5.0.0", {
+            timeoutMs: 15000,
+          });
+          assert.strictEquals(asyncRes.ok, true, `registry.npmjs.org async status ${asyncRes.status}`);
+          assert.strictEquals(asyncRes.status, 200);
+          const asyncMeta = asyncRes.json();
+          assert.strictEquals(asyncMeta.name, "escape-string-regexp");
+          assert.strictEquals(asyncMeta.version, "5.0.0");
+
+          assert.strictEquals(escapeStringRegexp("a.b+c?"), "a\\.b\\+c\\?");
+          EOF
+
+          cat > "${tmp_dir}/npm_offline_replay.mjs" <<'EOF'
+          import assert from "vael:assert";
+          import escapeStringRegexp from "npm:escape-string-regexp@5.0.0";
 
           assert.strictEquals(escapeStringRegexp("a.b+c?"), "a\\.b\\+c\\?");
           EOF
@@ -72,7 +127,8 @@ jobs:
           for bin in target/debug/vjs target/debug/vjs-lite; do
             cache_dir="${tmp_dir}/cache-$(basename "${bin}")"
             mkdir -p "${cache_dir}"
-            XDG_CACHE_HOME="${cache_dir}" "${bin}" --allow-remote --no-config "${tmp_dir}/npm_smoke.mjs"
+            run_with_retry env XDG_CACHE_HOME="${cache_dir}" "${bin}" --allow-remote --no-config "${tmp_dir}/npm_smoke.mjs"
+            XDG_CACHE_HOME="${cache_dir}" "${bin}" --offline --no-config "${tmp_dir}/npm_offline_replay.mjs"
           done
 
       - name: Smoke test jsr.io (jsr:)
@@ -80,6 +136,23 @@ jobs:
           set -euo pipefail
           tmp_dir=$(mktemp -d)
           trap 'rm -rf "${tmp_dir}"' EXIT
+
+          run_with_retry() {
+            local max_attempts=3
+            local attempt=1
+            while true; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "${attempt}" -ge "${max_attempts}" ]; then
+                echo "ERROR: command failed after ${max_attempts} attempts: $*" >&2
+                return 1
+              fi
+              echo "Transient live-network check failed (attempt ${attempt}/${max_attempts}); retrying in 5s..." >&2
+              sleep 5
+              attempt=$((attempt + 1))
+            done
+          }
 
           cat > "${tmp_dir}/jsr_smoke.mjs" <<'EOF'
           import assert from "vael:assert";
@@ -92,24 +165,45 @@ jobs:
           for bin in target/debug/vjs target/debug/vjs-lite; do
             cache_dir="${tmp_dir}/cache-$(basename "${bin}")"
             mkdir -p "${cache_dir}"
-            XDG_CACHE_HOME="${cache_dir}" "${bin}" --allow-remote --no-config "${tmp_dir}/jsr_smoke.mjs"
+            run_with_retry env XDG_CACHE_HOME="${cache_dir}" "${bin}" --allow-remote --no-config "${tmp_dir}/jsr_smoke.mjs"
           done
 
-      - name: Smoke test raw.githubusercontent.com (--allow-remote HTTPS)
+      - name: "Smoke test raw.githubusercontent.com and gh:/github: (--allow-remote HTTPS)"
         run: |
           set -euo pipefail
           tmp_dir=$(mktemp -d)
           trap 'rm -rf "${tmp_dir}"' EXIT
 
+          run_with_retry() {
+            local max_attempts=3
+            local attempt=1
+            while true; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "${attempt}" -ge "${max_attempts}" ]; then
+                echo "ERROR: command failed after ${max_attempts} attempts: $*" >&2
+                return 1
+              fi
+              echo "Transient live-network check failed (attempt ${attempt}/${max_attempts}); retrying in 5s..." >&2
+              sleep 5
+              attempt=$((attempt + 1))
+            done
+          }
+
           cat > "${tmp_dir}/https_smoke.mjs" <<'EOF'
           import assert from "vael:assert";
-          import escapeStringRegexp from "https://raw.githubusercontent.com/sindresorhus/escape-string-regexp/ba9a4473850cb367936417e97f1f2191b7cc67dd/index.js";
+          import escapeStringRegexpHttps from "https://raw.githubusercontent.com/sindresorhus/escape-string-regexp/ba9a4473850cb367936417e97f1f2191b7cc67dd/index.js";
+          import escapeStringRegexpGh from "gh:sindresorhus/escape-string-regexp@ba9a4473850cb367936417e97f1f2191b7cc67dd/index.js";
+          import escapeStringRegexpGithub from "github:sindresorhus/escape-string-regexp@ba9a4473850cb367936417e97f1f2191b7cc67dd/index.js";
 
-          assert.strictEquals(escapeStringRegexp("foo.bar[0]"), "foo\\.bar\\[0\\]");
+          assert.strictEquals(escapeStringRegexpHttps("foo.bar[0]"), "foo\\.bar\\[0\\]");
+          assert.strictEquals(escapeStringRegexpGh("foo.bar[0]"), "foo\\.bar\\[0\\]");
+          assert.strictEquals(escapeStringRegexpGithub("foo.bar[0]"), "foo\\.bar\\[0\\]");
           EOF
 
           for bin in target/debug/vjs target/debug/vjs-lite; do
             cache_dir="${tmp_dir}/cache-$(basename "${bin}")"
             mkdir -p "${cache_dir}"
-            XDG_CACHE_HOME="${cache_dir}" "${bin}" --allow-remote --no-config "${tmp_dir}/https_smoke.mjs"
+            run_with_retry env XDG_CACHE_HOME="${cache_dir}" "${bin}" --allow-remote --no-config "${tmp_dir}/https_smoke.mjs"
           done

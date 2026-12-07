@@ -136,3 +136,27 @@ serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros"] }
+
+[[test]]
+name = "db"
+required-features = ["vael-db"]
+
+[[test]]
+name = "db_migrate"
+required-features = ["vael-db"]
+
+[[test]]
+name = "db_query_builder"
+required-features = ["vael-db"]
+
+[[test]]
+name = "messaging"
+required-features = ["vael-redis", "vael-nats", "vael-amqp"]
+
+[[test]]
+name = "vael_optional_suite"
+required-features = ["vael-ansi", "vael-archive", "vael-exec", "vael-fetch", "vael-fmt", "vael-http", "vael-resilience"]
+
+[[test]]
+name = "node_compat_suite"
+required-features = ["node-compat"]

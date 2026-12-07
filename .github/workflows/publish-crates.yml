@@ -26,6 +26,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   # Must stay aligned with `workspace.package.rust-version` in Cargo.toml and
   # `eng/size/toolchain`.
   RUST_TOOLCHAIN: "1.100.0"
@@ -38,6 +39,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Verify toolchain pin matches eng/size/toolchain
         run: |
@@ -54,12 +57,6 @@ jobs:
           set -euo pipefail
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component rustfmt
           rustup default "${RUST_TOOLCHAIN}"
-
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Prune stale v8 build cache when gn_out archive is missing
-        run: bash eng/prune-stale-v8-cache.sh
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -81,6 +78,35 @@ jobs:
     steps:
       - name: Checkout tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify annotated tag and branch ancestry
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          git fetch --force --no-tags origin "+refs/tags/${tag}:refs/tags/${tag}"
+          obj_type=$(git cat-file -t "refs/tags/${tag}")
+          if [ "${obj_type}" != "tag" ]; then
+            echo "ERROR: tag '${tag}' is a '${obj_type}' (lightweight tag); publishing requires an annotated tag." >&2
+            exit 1
+          fi
+          tag_commit=$(git rev-parse "refs/tags/${tag}^{commit}")
+          if [ "${tag_commit}" != "${GITHUB_SHA}" ]; then
+            echo "ERROR: tag '${tag}' resolves to commit '${tag_commit}', expected '${GITHUB_SHA}'." >&2
+            exit 1
+          fi
+
+          git fetch --no-tags origin "+refs/heads/dev:refs/remotes/origin/dev"
+          if git ls-remote --exit-code --heads origin main >/dev/null 2>&1; then
+            git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          fi
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" refs/remotes/origin/dev && \
+             { ! git show-ref --verify --quiet refs/remotes/origin/main || ! git merge-base --is-ancestor "${GITHUB_SHA}" refs/remotes/origin/main; }; then
+            echo "ERROR: tagged commit ${GITHUB_SHA} is not an ancestor of origin/dev or origin/main." >&2
+            exit 1
+          fi
 
       - name: Install pinned Rust toolchain
         run: |
@@ -112,20 +138,21 @@ jobs:
       id-token: write
       contents: read
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
       - name: Checkout tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install pinned Rust toolchain
         run: |
           set -euo pipefail
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
           rustup default "${RUST_TOOLCHAIN}"
-
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Prune stale v8 build cache when gn_out archive is missing
-        run: bash eng/prune-stale-v8-cache.sh
 
       - name: Exchange OIDC token for crates.io publish token
         id: auth

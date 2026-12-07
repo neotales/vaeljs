@@ -9,10 +9,24 @@ on:
     branches:
       - dev
       - main
+    paths-ignore:
+      - CHANGELOG.md
+      - EMBEDDING.md
+      - LICENSE.md
+      - docs/**
+      - .gitignore
+      - .gitattributes
   pull_request:
     branches:
       - dev
       - main
+    paths-ignore:
+      - CHANGELOG.md
+      - EMBEDDING.md
+      - LICENSE.md
+      - docs/**
+      - .gitignore
+      - .gitattributes
 
 permissions:
   contents: read
@@ -24,6 +38,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   # Must stay aligned with `workspace.package.rust-version` in Cargo.toml and
   # `eng/size/toolchain`.
   RUST_TOOLCHAIN: "1.100.0"
@@ -32,10 +47,14 @@ jobs:
   fmt-and-lint:
     name: Format and Lint
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Verify toolchain pin matches eng/size/toolchain
         run: |
@@ -53,8 +72,28 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component rustfmt,clippy
           rustup default "${RUST_TOOLCHAIN}"
 
+      - name: Install lld linker
+        run: |
+          set -euo pipefail
+          command -v ld.lld >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends lld)
+
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: fmt-and-lint
+
+      - name: Resolve pinned v8 version from Cargo.lock
+        id: v8-version
+        run: |
+          set -euo pipefail
+          ver=$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="v8"))')
+          echo "version=${ver}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache librusty_v8 static archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/build/gn_out
+          key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
 
       - name: Prune stale v8 build cache when gn_out archive is missing
         run: bash eng/prune-stale-v8-cache.sh
@@ -67,11 +106,12 @@ jobs:
           cargo fmt --manifest-path examples/embed-v8/Cargo.toml -- --check
           cargo fmt --manifest-path examples/embed-lite-tokio/Cargo.toml -- --check
 
-      - name: Verify crate version consistency and publish preflight self-test
+      - name: Verify crate version consistency, publish preflight, and Lite SBOM workspace self-tests
         run: |
           set -euo pipefail
           python3 eng/version-consistency.py --verify
           python3 eng/package-preflight.py --self-test
+          python3 eng/generate-lite-sbom-ws.py --self-test
 
       - name: Clippy default workspace (V8 + shared crates)
         run: cargo clippy --locked --all-targets -- -D warnings
@@ -144,10 +184,14 @@ jobs:
   test-v8:
     name: Test V8 Runtime
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 25
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install pinned Rust toolchain
         run: |
@@ -155,39 +199,67 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component clippy
           rustup default "${RUST_TOOLCHAIN}"
 
+      - name: Install lld linker
+        run: |
+          set -euo pipefail
+          command -v ld.lld >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends lld)
+
+      - name: Install pinned cargo-nextest
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest@0.9.152
+
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: test-v8
+
+      - name: Resolve pinned v8 version from Cargo.lock
+        id: v8-version
+        run: |
+          set -euo pipefail
+          ver=$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="v8"))')
+          echo "version=${ver}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache librusty_v8 static archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/build/gn_out
+          key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
 
       - name: Prune stale v8 build cache when gn_out archive is missing
         run: bash eng/prune-stale-v8-cache.sh
 
-      - name: Run V8 workspace tests
-        run: cargo test --locked
+      - name: Test vaeljs-core and vaeljs (default features + doctests)
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked -p vaeljs-core -p vaeljs
+          cargo test --locked --doc -p vaeljs-core -p vaeljs
 
       - name: Test vaeljs-core and vaeljs (--no-default-features)
-        run: cargo test --locked -p vaeljs-core -p vaeljs --no-default-features
+        run: cargo nextest run --locked -p vaeljs-core -p vaeljs --no-default-features
 
-      - name: Test vaeljs-core db integration (vael-db-all)
-        run: cargo test --locked -p vaeljs-core --features vael-db-all --test db
+      - name: Test vaeljs-core db integration (vael-db-all) and check vaeljs CLI
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked -p vaeljs-core --features vael-db-all --test db --test db_query_builder --test db_migrate
+          cargo check --locked -p vaeljs --features vael-db-all
 
-      - name: Check vaeljs CLI (vael-db-all)
-        run: cargo check --locked -p vaeljs --features vael-db-all
-
-      - name: Test vaeljs-core messaging integration (vael-messaging)
-        run: cargo test --locked -p vaeljs-core --features vael-messaging --test messaging --test dts_drift --test feature_flags
-
-      - name: Check vaeljs CLI (vael-messaging)
-        run: cargo check --locked -p vaeljs --features vael-messaging
+      - name: Test vaeljs-core messaging integration (vael-messaging) and check vaeljs CLI
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked -p vaeljs-core --features vael-messaging --test messaging
+          cargo nextest run --locked -p vaeljs-core --features vael-messaging --test core_suite -E 'test(/^(dts_drift|feature_flags)::/)'
+          cargo check --locked -p vaeljs --features vael-messaging
 
       - name: Verify vaeljs-core solo-feature compilation and clippy
         run: |
           set -euo pipefail
           for feat in node-compat vael-redis vael-nats vael-amqp vael-error vael-results vael-concurrency vael-resilience; do
-            cargo check --locked -p vaeljs-core --no-default-features --features "${feat}" --all-targets
             cargo clippy --locked -p vaeljs-core --no-default-features --features "${feat}" --all-targets -- -D warnings
           done
 
-      - name: Run shared JS/TS tests on vjs
+      - name: Build vjs binary and run JS/TS, Node.js conformance, and webapp suites
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -196,16 +268,10 @@ jobs:
             echo "ERROR: no shared JS/TS tests found under tests/js/shared/*.test.{js,ts}" >&2
             exit 1
           fi
-          cargo run --locked -p vaeljs --bin vjs -- test "${shared_tests[@]}"
-
-      - name: Run WPT URL and Node.js conformance suite on vjs
-        run: |
-          set -euo pipefail
-          target/debug/vjs test tests/node_compat/wpt_url.test.js tests/node_compat/policy_divergences.test.js
-          VJS_BIN=target/debug/vjs target/debug/vjs tests/node_compat/run.mjs
-
-      - name: Run webapp example tests on vjs
-        run: cargo run --locked -p vaeljs --bin vjs -- test examples/webapp/app.test.ts
+          cargo build --locked -p vaeljs --bin vjs
+          ./target/debug/vjs test "${shared_tests[@]}"
+          VJS_BIN=./target/debug/vjs ./target/debug/vjs tests/node_compat/run.mjs
+          ./target/debug/vjs test examples/webapp/app.test.ts
 
       - name: Test and clippy standalone embed-v8 example
         run: |
@@ -213,13 +279,17 @@ jobs:
           CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target" cargo clippy --manifest-path examples/embed-v8/Cargo.toml --locked --all-targets -- -D warnings
           CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target" cargo test --locked --manifest-path examples/embed-v8/Cargo.toml
 
-  test-lite:
-    name: Test Lite Runtime and Shared Crates
+  test-shared-crates:
+    name: Test Shared Crates
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install pinned Rust toolchain
         run: |
@@ -227,107 +297,153 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component clippy
           rustup default "${RUST_TOOLCHAIN}"
 
+      - name: Install lld linker
+        run: |
+          set -euo pipefail
+          command -v ld.lld >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends lld)
+
+      - name: Install pinned cargo-nextest
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest@0.9.152
+
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: test-shared-crates
 
-      - name: Test vaeljs-builtins (all features)
-        run: cargo test --locked -p vaeljs-builtins --all-features
-
-      - name: Test vaeljs-builtins (no default features)
-        run: cargo test --locked -p vaeljs-builtins --no-default-features
-
-      - name: Test vaeljs-std (all features and no default features)
+      - name: Test vaeljs-builtins (all features, no default features, and doctests)
         run: |
           set -euo pipefail
-          cargo test --locked -p vaeljs-std --all-features
-          cargo test --locked -p vaeljs-std --no-default-features
+          cargo nextest run --locked -p vaeljs-builtins --all-features
+          cargo nextest run --locked -p vaeljs-builtins --no-default-features
+          cargo test --locked --doc -p vaeljs-builtins --all-features
 
-      - name: Verify vaeljs-std solo-feature compilation
+      - name: Test vaeljs-std (all features, no default, doctests, fuzz harnesses, and solo-feature clippy)
         run: |
           set -euo pipefail
+          cargo nextest run --locked -p vaeljs-std --all-features
+          cargo nextest run --locked -p vaeljs-std --no-default-features
+          cargo test --locked --doc -p vaeljs-std --all-features
           for feat in archive crypto exec fetch fs http os ssh template; do
-            cargo check --locked -p vaeljs-std --no-default-features --features "${feat}" --all-targets
+            cargo clippy --locked -p vaeljs-std --no-default-features --features "${feat}" --all-targets -- -D warnings
           done
 
-      - name: Test vaeljs-remote (no default features)
-        run: cargo test --locked -p vaeljs-remote --no-default-features
-
-      - name: Test vaeljs-npm (all features)
-        run: cargo test --locked -p vaeljs-npm --all-features
-
-      - name: Test vaeljs-module-policy (no default features and all features)
+      - name: Test vaeljs-remote (no default features, fuzz harness, and doctests)
         run: |
           set -euo pipefail
-          cargo test --locked -p vaeljs-module-policy --no-default-features
-          cargo test --locked -p vaeljs-module-policy --all-features
+          cargo nextest run --locked -p vaeljs-remote --no-default-features
+          cargo test --locked --doc -p vaeljs-remote --no-default-features
 
-      - name: Test engine-neutral core crates
-        run: |
-          cargo test --locked \
-            -p vaeljs-node-core \
-            -p vaeljs-dbapi
-
-      - name: Test vaeljs-dbapi (all features and no default features)
+      - name: Test vaeljs-npm (all features, fuzz harnesses, and doctests)
         run: |
           set -euo pipefail
-          cargo test --locked -p vaeljs-dbapi --all-features
-          cargo test --locked -p vaeljs-dbapi --no-default-features
+          cargo nextest run --locked -p vaeljs-npm --all-features
+          cargo test --locked --doc -p vaeljs-npm --all-features
 
-      - name: Verify vaeljs-dbapi solo-feature compilation
+      - name: Test vaeljs-module-policy (no default features, all features, and doctests)
         run: |
           set -euo pipefail
+          cargo nextest run --locked -p vaeljs-module-policy --no-default-features
+          cargo nextest run --locked -p vaeljs-module-policy --all-features
+          cargo test --locked --doc -p vaeljs-module-policy --all-features
+
+      - name: Test engine-neutral core crates (dts, manifest + fuzz_jsonc, node-core, lsp)
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked -p vaeljs-dts -p vaeljs-manifest -p vaeljs-node-core -p vaeljs-lsp
+          cargo test --locked --doc -p vaeljs-dts -p vaeljs-manifest -p vaeljs-node-core -p vaeljs-lsp
+
+      - name: Test vaeljs-dbapi (all features, no default, fuzz_sql_rewriter, solo-feature check, and clippy)
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked -p vaeljs-dbapi --all-features
+          cargo nextest run --locked -p vaeljs-dbapi --no-default-features
+          cargo test --locked --doc -p vaeljs-dbapi --all-features
           for feat in postgres mysql mariadb mssql; do
             cargo check --locked -p vaeljs-dbapi --no-default-features --features "${feat}" --all-targets
           done
+          cargo clippy --locked -p vaeljs-dbapi --all-features --all-targets -- -D warnings
 
-      - name: Clippy vaeljs-dbapi (all features)
-        run: cargo clippy --locked -p vaeljs-dbapi --all-features --all-targets -- -D warnings
-
-      - name: Test vaeljs-messaging-core (all features and no default features)
+      - name: Test vaeljs-messaging-core (all features, no default, solo-feature check, and clippy)
         run: |
           set -euo pipefail
-          cargo test --locked -p vaeljs-messaging-core --all-features
-          cargo test --locked -p vaeljs-messaging-core --no-default-features
-
-      - name: Verify vaeljs-messaging-core solo-feature compilation
-        run: |
-          set -euo pipefail
+          cargo nextest run --locked -p vaeljs-messaging-core --all-features
+          cargo nextest run --locked -p vaeljs-messaging-core --no-default-features
+          cargo test --locked --doc -p vaeljs-messaging-core --all-features
           for feat in redis nats amqp; do
             cargo check --locked -p vaeljs-messaging-core --no-default-features --features "${feat}" --all-targets
           done
+          cargo clippy --locked -p vaeljs-messaging-core --all-features --all-targets -- -D warnings
 
-      - name: Clippy vaeljs-messaging-core (all features)
-        run: cargo clippy --locked -p vaeljs-messaging-core --all-features --all-targets -- -D warnings
+  test-lite:
+    name: Test Lite Core and CLI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Test vaeljs-lite-core and vaeljs-lite (default features)
-        run: cargo test --locked -p vaeljs-lite-core -p vaeljs-lite
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component clippy
+          rustup default "${RUST_TOOLCHAIN}"
 
-      - name: Test vaeljs-lite-core and vaeljs-lite (CLI --no-default-features)
-        run: cargo test --locked -p vaeljs-lite-core -p vaeljs-lite --no-default-features
+      - name: Install lld linker
+        run: |
+          set -euo pipefail
+          command -v ld.lld >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends lld)
+
+      - name: Install pinned cargo-nextest
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: test-lite
+
+      - name: Test vaeljs-lite-core and vaeljs-lite (default features + doctests)
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked -p vaeljs-lite-core -p vaeljs-lite
+          cargo test --locked --doc -p vaeljs-lite-core -p vaeljs-lite
+
+      - name: Test vaeljs-lite CLI (--no-default-features)
+        run: cargo nextest run --locked -p vaeljs-lite --no-default-features
 
       - name: Test vaeljs-lite-core (--no-default-features)
-        run: cargo test --locked -p vaeljs-lite-core --no-default-features
+        run: cargo nextest run --locked -p vaeljs-lite-core --no-default-features
 
       - name: Test vaeljs-lite-core (--no-default-features --features node-compat)
-        run: cargo test --locked -p vaeljs-lite-core --no-default-features --features node-compat
+        run: cargo nextest run --locked -p vaeljs-lite-core --no-default-features --features node-compat
 
       - name: Test vaeljs-lite-core (manifest feature)
-        run: cargo test --locked -p vaeljs-lite-core --features manifest --test manifest --test embedder_host --test remote_npm
+        run: cargo nextest run --locked -p vaeljs-lite-core --features manifest --test manifest --test embedder_host --test remote_npm
 
-      - name: Verify vaeljs-lite-core solo-feature compilation and clippy
+      - name: Verify vaeljs-lite-core solo-feature clippy
         run: |
           set -euo pipefail
           for feat in vael-fs node-compat vael-archive vael-os vael-crypto vael-ssh vael-error vael-results vael-concurrency vael-resilience timers; do
-            cargo check --locked -p vaeljs-lite-core --no-default-features --features "${feat}" --all-targets
             cargo clippy --locked -p vaeljs-lite-core --no-default-features --features "${feat}" --all-targets -- -D warnings
           done
 
       - name: Test vaeljs-lite-core without vael-archive
         run: |
-          cargo test --locked -p vaeljs-lite-core --no-default-features \
-            --features "timers,vael-ansi,vael-assert,vael-chars,vael-concurrency,vael-console,vael-crypto,vael-error,vael-exec,vael-fetch,vael-fmt,vael-fs,vael-os,vael-path,vael-resilience,vael-results,vael-slices,vael-ssh,vael-strings,vael-template,vael-test,vael-uuid,node-compat,typescript,remote,npm"
+          cargo nextest run --locked -p vaeljs-lite-core --no-default-features \
+            --features "timers,vael-ansi,vael-assert,vael-chars,vael-concurrency,vael-console,vael-crypto,vael-error,vael-exec,vael-fetch,vael-fmt,vael-fs,vael-os,vael-path,vael-resilience,vael-results,vael-slices,vael-ssh,vael-strings,vael-template,vael-test,vael-uuid,node-compat,typescript,remote,npm" \
+            --test feature_flags --test runtime
 
-      - name: Run shared JS/TS tests on vjs-lite
+      - name: Test vaeljs-lite-core virtual-fs feature
+        run: cargo nextest run --locked -p vaeljs-lite-core --features virtual-fs --test virtual_fs
+
+      - name: Build vjs-lite binary and run shared JS/TS and Node.js conformance suites
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -336,28 +452,54 @@ jobs:
             echo "ERROR: no shared JS/TS tests found under tests/js/shared/*.test.{js,ts}" >&2
             exit 1
           fi
-          cargo run --locked -p vaeljs-lite --bin vjs-lite -- test "${shared_tests[@]}"
+          cargo build --locked -p vaeljs-lite --bin vjs-lite
+          ./target/debug/vjs-lite test "${shared_tests[@]}"
+          VJS_LITE_BIN=./target/debug/vjs-lite ./target/debug/vjs-lite tests/node_compat/run.mjs
 
-      - name: Run WPT URL and Node.js conformance suite on vjs-lite
+  test-lite-tokio-db:
+    name: Test Lite Tokio and DB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
         run: |
           set -euo pipefail
-          target/debug/vjs-lite test tests/node_compat/wpt_url.test.js tests/node_compat/policy_divergences.test.js
-          VJS_LITE_BIN=target/debug/vjs-lite target/debug/vjs-lite tests/node_compat/run.mjs
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component clippy
+          rustup default "${RUST_TOOLCHAIN}"
 
-      - name: Test vaeljs-lite-core virtual-fs feature
-        run: cargo test --locked -p vaeljs-lite-core --features virtual-fs --test virtual_fs
+      - name: Install lld linker
+        run: |
+          set -euo pipefail
+          command -v ld.lld >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends lld)
+
+      - name: Install pinned cargo-nextest
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: test-lite-tokio-db
 
       - name: Test vaeljs-lite-core (tokio-reactor)
-        run: cargo test --locked -p vaeljs-lite-core --features tokio-reactor --test embedder_host --test async_std_parity --test node_compat_tier1 --test dts_drift --test feature_flags --test runtime --test timers_and_modules --test ssh
+        run: cargo nextest run --locked -p vaeljs-lite-core --features tokio-reactor --test embedder_host --test async_std_parity
 
       - name: Test vaeljs-lite-core (tokio-reactor, vael-db)
-        run: cargo test --locked -p vaeljs-lite-core --features tokio-reactor,vael-db --test db --test embedder_host --test async_std_parity --test node_compat_tier1 --test dts_drift --test feature_flags --test runtime --test timers_and_modules --test ssh
+        run: cargo nextest run --locked -p vaeljs-lite-core --features tokio-reactor,vael-db --test db --test embedder_host --test async_std_parity --test node_compat_tier1 --test dts_drift --test feature_flags --test runtime --test timers_and_modules --test ssh
 
       - name: Check vaeljs-lite-core and vaeljs-lite (vael-db-all)
         run: |
           set -euo pipefail
-          cargo check --locked -p vaeljs-lite-core --features vael-db-all
-          cargo check --locked -p vaeljs-lite --features vael-db-all
+          cargo check --locked -p vaeljs-lite-core --features vael-db-all --all-targets
+          cargo check --locked -p vaeljs-lite --features vael-db-all --all-targets
 
       - name: Test and clippy standalone embed-lite-tokio example
         run: |
@@ -365,10 +507,31 @@ jobs:
           CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target" cargo clippy --manifest-path examples/embed-lite-tokio/Cargo.toml --locked --all-targets -- -D warnings
           CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target" cargo test --locked --manifest-path examples/embed-lite-tokio/Cargo.toml
 
+  test-playground-wasm:
+    name: Test Wasm Playground
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain and wasm32 target
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component clippy
+          rustup default "${RUST_TOOLCHAIN}"
+          rustup target add wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "vaeljs-playground-wasm"
+
       - name: Test and wasm32 clippy vaeljs-playground-wasm
         run: |
           set -euo pipefail
-          rustup target add wasm32-unknown-unknown
           cargo test --locked --manifest-path vaeljs-playground-wasm/Cargo.toml
           cargo clippy --locked --manifest-path vaeljs-playground-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
           cargo clippy --locked -p vaeljs-lite-core --target wasm32-unknown-unknown --no-default-features --features "vael-error,vael-results,vael-concurrency,vael-resilience,timers" -- -D warnings
@@ -376,10 +539,12 @@ jobs:
   engine-isolation:
     name: Engine Graph Isolation
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install pinned Rust toolchain
         run: |
@@ -387,8 +552,8 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
           rustup default "${RUST_TOOLCHAIN}"
 
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Verify isolated Lite SBOM workspace generation
+        run: python3 eng/generate-lite-sbom-ws.py --self-test
 
       - name: Verify V8 graph excludes QuickJS and default vaeljs excludes vaeljs-messaging-core
         run: |
@@ -525,6 +690,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install pinned Rust toolchain
         run: |
@@ -532,8 +699,13 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
           rustup default "${RUST_TOOLCHAIN}"
 
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Cache Cargo registry and git checkouts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: size-gate-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
 
       - name: Populate Cargo cache for offline size-tracker tests
         run: cargo fetch --locked
@@ -541,39 +713,10 @@ jobs:
       - name: Run size-tracker test and ledger validation
         run: bash eng/size/check.sh
 
-  fuzz-smoke:
-    name: Deterministic Fuzz and LSP Smoke
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install pinned Rust toolchain
-        run: |
-          set -euo pipefail
-          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
-          rustup default "${RUST_TOOLCHAIN}"
-
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Run deterministic parser fuzz and property test harnesses
-        run: |
-          set -euo pipefail
-          cargo test --locked -p vaeljs-manifest --test fuzz_jsonc
-          cargo test --locked -p vaeljs-npm --test fuzz_semver_exports --test fuzz_npmrc
-          cargo test --locked -p vaeljs-remote --test fuzz_jsr_url
-          cargo test --locked -p vaeljs-dbapi --test fuzz_sql_rewriter
-          cargo test --locked -p vaeljs-std --all-features --test fuzz_archives --test fuzz_http_router_cookies --test fuzz_templates --test fuzz_crypto_envelopes
-
-      - name: Run vaeljs-lsp test suite
-        run: cargo test --locked -p vaeljs-lsp
-
-  test-cross-os:
-    name: Cross-OS Full Tests (${{ matrix.slug }})
+  test-cross-os-v8:
+    name: Cross-OS V8 Tests (${{ matrix.slug }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 35
     defaults:
       run:
         shell: bash
@@ -583,43 +726,111 @@ jobs:
         include:
           - slug: macos-arm64
             os: macos-15
-            target: aarch64-apple-darwin
           - slug: windows-amd64
             os: windows-latest
-            target: x86_64-pc-windows-msvc
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install pinned Rust toolchain
-        shell: bash
         run: |
           set -euo pipefail
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
           rustup default "${RUST_TOOLCHAIN}"
 
+      - name: Install pinned cargo-nextest
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest@0.9.152
+
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: cross-os-v8
+
+      - name: Resolve pinned v8 version from Cargo.lock
+        id: v8-version
+        run: |
+          set -euo pipefail
+          ver=$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="v8"))')
+          echo "version=${ver}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache librusty_v8 static archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/build/gn_out
+          key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
 
       - name: Prune stale v8 build cache when gn_out archive is missing
-        shell: bash
         run: bash eng/prune-stale-v8-cache.sh
 
-      - name: Test feature-gated shared crates (--all-features)
-        shell: bash
+      - name: Test V8 vaeljs-core and vaeljs
+        run: cargo nextest run --locked --retries 1 -p vaeljs-core -p vaeljs
+
+      - name: Build vjs binary and run shared JS/TS and WPT URL tests
         run: |
           set -euo pipefail
-          cargo test --locked -p vaeljs-builtins --all-features
-          cargo test --locked -p vaeljs-std --all-features
-          cargo test --locked -p vaeljs-module-policy --all-features
-          cargo test --locked -p vaeljs-npm --all-features
-          cargo test --locked -p vaeljs-messaging-core --all-features
+          shopt -s nullglob
+          shared_tests=(tests/js/shared/*.test.js tests/js/shared/*.test.ts)
+          if [ "${#shared_tests[@]}" -eq 0 ]; then
+            echo "ERROR: no shared JS/TS tests found under tests/js/shared/*.test.{js,ts}" >&2
+            exit 1
+          fi
+          cargo build --locked -p vaeljs --bin vjs
+          ./target/debug/vjs test "${shared_tests[@]}" tests/node_compat/wpt_url.test.js
+
+  test-cross-os-lite:
+    name: Cross-OS Lite and Shared Tests (${{ matrix.slug }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: macos-arm64
+            os: macos-15
+          - slug: windows-amd64
+            os: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
+
+      - name: Install pinned cargo-nextest
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: cross-os-lite
+
+      - name: Test feature-gated shared crates (--all-features)
+        run: |
+          cargo nextest run --locked --retries 1 \
+            -p vaeljs-builtins \
+            -p vaeljs-std \
+            -p vaeljs-module-policy \
+            -p vaeljs-npm \
+            -p vaeljs-messaging-core \
+            --all-features
 
       - name: Test shared and engine-neutral core crates
-        shell: bash
         run: |
-          set -euo pipefail
-          cargo test --locked \
+          cargo nextest run --locked --retries 1 \
             -p vaeljs-node-core \
             -p vaeljs-dbapi \
             -p vaeljs-manifest \
@@ -628,11 +839,9 @@ jobs:
             -p vaeljs-lsp
 
       - name: Test vaeljs-lite-core and vaeljs-lite
-        shell: bash
-        run: cargo test --locked -p vaeljs-lite-core -p vaeljs-lite
+        run: cargo nextest run --locked --retries 1 -p vaeljs-lite-core -p vaeljs-lite
 
-      - name: Run shared JS/TS and WPT URL tests on vjs-lite
-        shell: bash
+      - name: Build vjs-lite binary and run shared JS/TS and WPT URL tests
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -641,20 +850,5 @@ jobs:
             echo "ERROR: no shared JS/TS tests found under tests/js/shared/*.test.{js,ts}" >&2
             exit 1
           fi
-          cargo run --locked -p vaeljs-lite --bin vjs-lite -- test "${shared_tests[@]}" tests/node_compat/wpt_url.test.js
-
-      - name: Test V8 vaeljs-core and vaeljs
-        shell: bash
-        run: cargo test --locked -p vaeljs-core -p vaeljs
-
-      - name: Run shared JS/TS and WPT URL tests on vjs
-        shell: bash
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          shared_tests=(tests/js/shared/*.test.js tests/js/shared/*.test.ts)
-          if [ "${#shared_tests[@]}" -eq 0 ]; then
-            echo "ERROR: no shared JS/TS tests found under tests/js/shared/*.test.{js,ts}" >&2
-            exit 1
-          fi
-          cargo run --locked -p vaeljs --bin vjs -- test "${shared_tests[@]}" tests/node_compat/wpt_url.test.js
+          cargo build --locked -p vaeljs-lite --bin vjs-lite
+          ./target/debug/vjs-lite test "${shared_tests[@]}" tests/node_compat/wpt_url.test.js

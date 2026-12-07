@@ -15,6 +15,7 @@ ROOT=$(cd -- "${SCRIPT_DIR}/.." && pwd)
 DRY_RUN=0
 WAIT_RATE_LIMIT=60
 WAIT_INDEX_LAG=20
+WAIT_INDEX_LAG_EXPLICIT=0
 MAX_ATTEMPTS=40
 NEW_CRATE_BURST=5
 NEW_CRATE_COOLDOWN=610
@@ -63,6 +64,70 @@ format_utc_iso() {
   python3 -c 'import datetime, sys; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))' "${target_epoch}"
 }
 
+sparse_index_prefix() {
+  local name_lc
+  name_lc=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  case "${#name_lc}" in
+    1) printf '1/' ;;
+    2) printf '2/' ;;
+    3) printf '3/%s/' "${name_lc:0:1}" ;;
+    *) printf '%s/%s/' "${name_lc:0:2}" "${name_lc:2:2}" ;;
+  esac
+}
+
+poll_sparse_index() {
+  local crate_name="$1"
+  local target_version="$2"
+  local name_lc prefix url max_wait elapsed delay
+  local -a delays=(2 2 3 5)
+  local delay_idx=0
+
+  name_lc=$(printf '%s' "${crate_name}" | tr '[:upper:]' '[:lower:]')
+  prefix=$(sparse_index_prefix "${name_lc}")
+  url="https://index.crates.io/${prefix}${name_lc}"
+
+  max_wait="${WAIT_INDEX_LAG}"
+  if [ "${WAIT_INDEX_LAG_EXPLICIT}" -eq 0 ] && [ "${max_wait}" -lt 60 ]; then
+    max_wait=60
+  fi
+
+  elapsed=0
+  while [ "${elapsed}" -lt "${max_wait}" ]; do
+    if curl -fsSL --connect-timeout 10 --max-time 15 \
+      -A 'neotales-release (https://github.com/neotales/vaeljs)' \
+      "${url}" 2>/dev/null | grep -Fq "\"vers\":\"${target_version}\""; then
+      printf '  sparse index ready: %s %s (%ss)\n' "${crate_name}" "${target_version}" "${elapsed}"
+      return 0
+    fi
+
+    if [ "${delay_idx}" -lt "${#delays[@]}" ]; then
+      delay="${delays[${delay_idx}]}"
+      delay_idx=$((delay_idx + 1))
+    else
+      delay=5
+    fi
+    if [ $((elapsed + delay)) -gt "${max_wait}" ]; then
+      delay=$((max_wait - elapsed))
+    fi
+    if [ "${delay}" -le 0 ]; then
+      break
+    fi
+    sleep "${delay}"
+    elapsed=$((elapsed + delay))
+  done
+
+  if curl -fsSL --connect-timeout 10 --max-time 15 \
+    -A 'neotales-release (https://github.com/neotales/vaeljs)' \
+    "${url}" 2>/dev/null | grep -Fq "\"vers\":\"${target_version}\""; then
+    printf '  sparse index ready: %s %s (%ss)\n' "${crate_name}" "${target_version}" "${elapsed}"
+    return 0
+  fi
+
+  printf '  sparse index still pending for %s %s after %ss; retrying publish\n' \
+    "${crate_name}" "${target_version}" "${elapsed}"
+  return 1
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run)
@@ -78,6 +143,7 @@ while [ "$#" -gt 0 ]; do
     --wait-index-lag)
       [ "$#" -ge 2 ] || { printf 'ERROR: --wait-index-lag requires an argument\n' >&2; exit 2; }
       WAIT_INDEX_LAG="$2"
+      WAIT_INDEX_LAG_EXPLICIT=1
       require_positive_int "--wait-index-lag" "${WAIT_INDEX_LAG}"
       shift 2
       ;;
@@ -161,8 +227,9 @@ fi
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
 
 log_file=$(mktemp)
+api_resp_file=$(mktemp)
 cleanup() {
-  rm -f "${log_file:-}"
+  rm -f "${log_file:-}" "${api_resp_file:-}"
 }
 trap cleanup EXIT
 
@@ -191,26 +258,22 @@ for package in "${packages[@]}"; do
     fi
   fi
 
-  http_code="000"
-  http_code=$(curl -sS -o /dev/null -w '%{http_code}' \
-    --connect-timeout 15 --max-time 30 \
-    -A 'neotales-release (https://github.com/neotales/vaeljs)' \
-    "https://crates.io/api/v1/crates/${package}/${version}" 2>/dev/null) || http_code="000"
-
-  if [ "${http_code}" = "200" ]; then
-    printf '[%2d/%2d] %s %s: already published on crates.io (HTTP 200), skipping\n' \
-      "${idx}" "${total}" "${package}" "${version}"
-    continue
-  fi
-
+  : > "${api_resp_file}"
   crate_http_code="000"
-  crate_http_code=$(curl -sS -o /dev/null -w '%{http_code}' \
+  crate_http_code=$(curl -sS -o "${api_resp_file}" -w '%{http_code}' \
     --connect-timeout 15 --max-time 30 \
     -A 'neotales-release (https://github.com/neotales/vaeljs)' \
     "https://crates.io/api/v1/crates/${package}" 2>/dev/null) || crate_http_code="000"
 
   is_new_crate=0
-  if [ "${crate_http_code}" = "404" ]; then
+  if [ "${crate_http_code}" = "200" ]; then
+    if python3 -c 'import json, sys; data = json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if any(v.get("num") == sys.argv[2] for v in data.get("versions", [])) else 1)' \
+      "${api_resp_file}" "${version}" 2>/dev/null; then
+      printf '[%2d/%2d] %s %s: already published on crates.io (HTTP 200), skipping\n' \
+        "${idx}" "${total}" "${package}" "${version}"
+      continue
+    fi
+  elif [ "${crate_http_code}" = "404" ]; then
     is_new_crate=1
   fi
 
@@ -245,6 +308,7 @@ for package in "${packages[@]}"; do
   fi
 
   crate_published=0
+  transient_retries=0
   attempt=1
   while [ "${attempt}" -le "${MAX_ATTEMPTS}" ]; do
     printf '[%2d/%2d] %s %s: running %s (attempt %d/%d)\n' \
@@ -270,7 +334,7 @@ for package in "${packages[@]}"; do
       break
     fi
 
-    if grep -qi 'already uploaded' "${log_file}"; then
+    if grep -Eqi 'crate version .* is already uploaded|already exists on crates\.io index' "${log_file}"; then
       printf '[%2d/%2d] %s %s: already uploaded (idempotent skip)\n' "${idx}" "${total}" "${package}" "${version}"
       break
     fi
@@ -295,6 +359,19 @@ for package in "${packages[@]}"; do
     fi
 
     if lag_reason=$(python3 eng/package-preflight.py --classify "${log_file}" --package "${package}" --status "${status}" 2>/dev/null); then
+      if [[ "${lag_reason}" == transient_network* ]]; then
+        transient_retries=$((transient_retries + 1))
+        if [ "${transient_retries}" -gt 3 ] || [ "${attempt}" -ge "${MAX_ATTEMPTS}" ]; then
+          printf 'ERROR: %s failed with transient network error after %d retries (%s)\n' \
+            "${package}" "$((transient_retries - 1))" "${lag_reason}" >&2
+          exit 1
+        fi
+        printf '[%2d/%2d] %s: %s; sleeping 10s before transient retry (%d/3, attempt %d/%d)\n' \
+          "${idx}" "${total}" "${package}" "${lag_reason}" "${transient_retries}" "${attempt}" "${MAX_ATTEMPTS}"
+        sleep 10
+        attempt=$((attempt + 1))
+        continue
+      fi
       if [ "${DRY_RUN}" -eq 1 ]; then
         printf '[%2d/%2d] %s %s: DRY-RUN OK (%s)\n' "${idx}" "${total}" "${package}" "${version}" "${lag_reason}"
         crate_published=1
@@ -304,9 +381,17 @@ for package in "${packages[@]}"; do
         printf 'ERROR: %s blocked by index lag and exhausted max attempts (%d)\n' "${package}" "${MAX_ATTEMPTS}" >&2
         exit 1
       fi
-      printf '[%2d/%2d] %s: %s; sleeping %ss before retry (%d/%d)\n' \
-        "${idx}" "${total}" "${package}" "${lag_reason}" "${WAIT_INDEX_LAG}" "${attempt}" "${MAX_ATTEMPTS}"
-      sleep "${WAIT_INDEX_LAG}"
+      printf '[%2d/%2d] %s: %s; polling sparse index before retry (%d/%d)\n' \
+        "${idx}" "${total}" "${package}" "${lag_reason}" "${attempt}" "${MAX_ATTEMPTS}"
+      siblings_csv="${lag_reason##*: }"
+      IFS=',' read -ra lagging_siblings <<<"${siblings_csv}"
+      for raw_sib in "${lagging_siblings[@]}"; do
+        sib="${raw_sib#"${raw_sib%%[![:space:]]*}"}"
+        sib="${sib%"${sib##*[![:space:]]}"}"
+        if [ -n "${sib}" ]; then
+          poll_sparse_index "${sib}" "${version}" || true
+        fi
+      done
       attempt=$((attempt + 1))
       continue
     fi

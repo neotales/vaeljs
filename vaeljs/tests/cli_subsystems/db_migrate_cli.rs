@@ -1,7 +1,5 @@
 //! End-to-end tests for `vjs db migrate` CLI subcommands.
 
-#![cfg(feature = "vael-db")]
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

@@ -5,8 +5,6 @@
 //! requested, so a wrong raw URL or a hidden second spelling is visible instead
 //! of being absorbed by a mock.
 
-#![cfg(feature = "test-support")]
-
 use std::collections::HashMap;
 use std::fs;
 use std::future::Future;

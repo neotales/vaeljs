@@ -194,3 +194,63 @@ serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 vaeljs-dts.workspace = true
+
+[[test]]
+name = "chars"
+required-features = ["vael-chars"]
+
+[[test]]
+name = "db"
+required-features = ["vael-db"]
+
+[[test]]
+name = "dts_drift"
+required-features = [
+    "vael-ansi",
+    "vael-archive",
+    "vael-assert",
+    "vael-chars",
+    "vael-concurrency",
+    "vael-console",
+    "vael-crypto",
+    "vael-error",
+    "vael-exec",
+    "vael-fetch",
+    "vael-fmt",
+    "vael-fs",
+    "vael-os",
+    "vael-path",
+    "vael-resilience",
+    "vael-results",
+    "vael-slices",
+    "vael-ssh",
+    "vael-strings",
+    "vael-template",
+    "vael-test",
+    "vael-uuid",
+    "node-compat",
+]
+
+[[test]]
+name = "manifest"
+required-features = ["manifest"]
+
+[[test]]
+name = "node_compat_tier1"
+required-features = ["node-compat"]
+
+[[test]]
+name = "node_compat_tier2"
+required-features = ["node-compat"]
+
+[[test]]
+name = "strings"
+required-features = ["vael-strings"]
+
+[[test]]
+name = "strings_streaming"
+required-features = ["vael-strings", "test-support"]
+
+[[test]]
+name = "uuid_rng"
+required-features = ["vael-uuid", "test-support"]

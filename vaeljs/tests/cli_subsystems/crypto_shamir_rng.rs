@@ -6,11 +6,8 @@
 //! single-shot flag cannot be consumed by the other test in this binary.
 
 use std::fs;
-use std::sync::Mutex;
 
 use vaeljs_core::Runtime;
-
-static LOCK: Mutex<()> = Mutex::new(());
 
 fn run_js(source: &str) {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -22,7 +19,7 @@ fn run_js(source: &str) {
 
 #[test]
 fn synchronous_shamir_split_preserves_an_injected_random_failure() {
-    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = crate::lock_crypto_test();
     vaeljs_core::test_support::fail_next_shamir_random();
     run_js(
         r#"
@@ -48,7 +45,7 @@ if (recovered.length !== 3 || recovered[0] !== 1 || recovered[1] !== 2 || recove
 
 #[test]
 fn asynchronous_shamir_split_preserves_an_injected_random_failure() {
-    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = crate::lock_crypto_test();
     vaeljs_core::test_support::fail_next_shamir_random();
     run_js(
         r#"

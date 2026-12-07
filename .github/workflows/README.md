@@ -1,54 +1,96 @@
 # GitHub Actions Workflows
 
 All GitHub Actions referenced in `ci.yml`, `release.yml`, `publish-crates.yml`, `security.yml`, and `nightly-smoke.yml`
-are pinned by immutable 40-character commit SHAs to Node 24 releases
-(`actions/checkout` v7.0.1, `actions/upload-artifact` v7.0.2,
+are pinned by immutable 40-character commit SHAs to Node 24 / composite releases
+(`actions/checkout` v7.0.1 with `persist-credentials: false`,
+`actions/cache` v6.1.0, `actions/upload-artifact` v7.0.2,
 `actions/download-artifact` v8.0.2, `Swatinem/rust-cache` v2.9.3,
 `taiki-e/install-action` v2.90.11, `anchore/sbom-action` v0.24.4,
-`actions/attest-build-provenance` v4.2.2, `actions/attest-sbom` v4.1.0,
-`github/codeql-action` v4.39.5, and `rust-lang/crates-io-auth-action` v1.0.6).
+`actions/attest-build-provenance` v4.2.2, `actions/attest` v4.2.2,
+`github/codeql-action` v4.39.5, `rust-lang/crates-io-auth-action` v1.0.6, and
+`step-security/harden-runner` v2.24.0).
+
+Workflow-level `permissions` are strictly `contents: read` everywhere; elevated
+permissions are scoped exclusively to the jobs that require them (`publish-release`
+in `release.yml`, `publish` in `publish-crates.yml`, and `codeql` in `security.yml`).
 
 ## `ci.yml`
 
-Runs on pushes to `dev` and `main`, and on pull requests targeting `dev` or `main`.
-Stale pull-request runs are cancelled automatically; `dev` and `main` push runs
-are never cancelled.
+Runs on pushes to `dev` and `main` and on pull requests targeting `dev` or `main`,
+ignoring non-code docs/repo metadata (`CHANGELOG.md`, `EMBEDDING.md`, `LICENSE.md`,
+`docs/**`, `.gitignore`, `.gitattributes`) while keeping crate `README.md` doctests
+and all workflow/Rust/JS/TS files gated. Stale pull-request runs are cancelled
+automatically; `dev` and `main` push runs are never cancelled.
+
+Build & test speed and hardening highlights:
+- **Dev debuginfo trimming & `CARGO_INCREMENTAL=0`**: Workspace `Cargo.toml` sets
+  `[profile.dev] debug = "line-tables-only"` and `[profile.dev.package."*"] debug = 0`,
+  and `ci.yml` sets `CARGO_INCREMENTAL: "0"` workflow-wide.
+- **Fast linker (`lld`) on Linux compile/test jobs**: `fmt-and-lint`, `test-v8`,
+  `test-shared-crates`, `test-lite`, and `test-lite-tokio-db` install `lld` (if absent)
+  and set `RUSTFLAGS: "-C link-arg=-fuse-ld=lld"`. `size-gate`, `test-playground-wasm`
+  (`wasm32-unknown-unknown`), and macOS/Windows jobs never set Linux `-fuse-ld=lld`.
+- **`librusty_v8` archive cache**: Non-release V8 jobs (`fmt-and-lint`, `test-v8`,
+  `test-cross-os-v8`) extract the pinned `v8` crate version from `Cargo.lock` and
+  cache `target/debug/build/gn_out` via `actions/cache` **after** `Swatinem/rust-cache`
+  and **before** `bash eng/prune-stale-v8-cache.sh`, keeping `v8` + `deno_core` warm
+  across runs while still pruning safely on cache miss.
+- **`cargo-nextest@0.9.152` & consolidated suites**: Test jobs run with `cargo-nextest`
+  against consolidated `vaeljs-core/tests/` (`core_suite`, `vael_optional_suite`,
+  `node_compat_suite`, `db`, `db_migrate`, `db_query_builder`, `messaging`,
+  `embedder_host`), `vaeljs/tests/` (`cli`, `cli_subsystems`), and `vaeljs-lite-core/Cargo.toml`
+  `[[test]] required-features` gating, plus explicit `cargo test --locked --doc` passes.
 
 Jobs:
-- **fmt-and-lint**: Verifies `eng/size/toolchain` matches `RUST_TOOLCHAIN` (`1.100.0`),
-  checks `rustfmt` (workspace plus standalone `vaeljs-playground-wasm`), runs
-  `clippy -D warnings` across the default workspace,
-  standalone `vaeljs-core`, `vaeljs --no-default-features`,
-  `vaeljs-builtins --all-features`, `vaeljs-module-policy --all-features`,
-  `vaeljs-std --all-features`, `vaeljs-remote --no-default-features`,
-  `vaeljs-npm --all-features`, `vaeljs-lsp`, and `vaeljs-lite-core`/`vaeljs-lite` feature
-  combinations; checks `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps`
-  across the engine-neutral/Lite crates (`vaeljs-node-core`, `vaeljs-dbapi`,
-  `vaeljs-npm`, `vaeljs-dts`, `vaeljs-lsp`, `vaeljs-manifest`,
-  `vaeljs-module-policy`, `vaeljs-remote`, `vaeljs-lite-core`, `vaeljs-lite`)
-  plus `vaeljs-std --all-features`, `vaeljs-remote --no-default-features`,
-  `vaeljs-module-policy --all-features`, and `vaeljs-messaging-core --all-features`;
-  verifies workspace crate version consistency, `README.md`/`LICENSE.md` presence,
-  and topological publish ordering via `python3 eng/version-consistency.py --verify`
-  and `python3 eng/package-preflight.py --self-test`;
-  and runs `shellcheck` on `eng/size/*.sh`, `eng/publish-crates.sh`, and `eng/prune-stale-v8-cache.sh`.
-- **test-v8**: Runs `cargo test --locked` across the default V8 and shared workspace
-  crates, runs `cargo test --locked -p vaeljs-core -p vaeljs --no-default-features`,
-  runs `cargo run --locked -p vaeljs --bin vjs -- test` over
-  `tests/js/shared/*.test.js` and `tests/js/shared/*.test.ts`, and runs
-  `cargo run --locked -p vaeljs --bin vjs -- test examples/webapp/app.test.ts`.
-- **test-lite**: Runs `cargo test --locked` for `vaeljs-builtins` (`--all-features`
-  and `--no-default-features`), `vaeljs-std` (`--all-features`,
-  `--no-default-features`, and solo-feature checks),
-  `vaeljs-remote --no-default-features`, `vaeljs-npm --all-features`,
-  `vaeljs-module-policy` (`--no-default-features` and `--all-features`),
-  `vaeljs-node-core`, `vaeljs-dbapi`,
-  and `vaeljs-lite-core`/`vaeljs-lite` across default and `--no-default-features`
-  configurations, `vaeljs-lite-core --features virtual-fs --test virtual_fs`,
-  standalone `vaeljs-playground-wasm` host tests and `wasm32-unknown-unknown`
-  `clippy -D warnings`, plus `cargo run --locked -p vaeljs-lite --bin vjs-lite -- test` over
-  `tests/js/shared/*.test.js` and `tests/js/shared/*.test.ts`.
-- **engine-isolation**: Verifies via `cargo tree --locked` that:
+- **fmt-and-lint (`ubuntu-24.04`)**: Verifies `eng/size/toolchain` matches `RUST_TOOLCHAIN` (`1.100.0`),
+  checks `rustfmt` (workspace plus `vaeljs-playground-wasm`, `examples/embed-v8`, and
+  `examples/embed-lite-tokio`), runs `python3 eng/version-consistency.py --verify`,
+  `python3 eng/package-preflight.py --self-test`, and `python3 eng/generate-lite-sbom-ws.py --self-test`,
+  runs `clippy -D warnings` across the default workspace, standalone `vaeljs-core`,
+  `vaeljs --no-default-features`, `vaeljs-builtins --all-features`,
+  `vaeljs-module-policy --all-features`, `vaeljs-std --all-features`,
+  `vaeljs-remote --no-default-features`, `vaeljs-npm --all-features`, `vaeljs-lsp`,
+  and `vaeljs-lite-core`/`vaeljs-lite` feature combinations; checks
+  `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps` across the documented
+  engine-neutral/Lite crates; and runs `shellcheck` on `eng/size/*.sh`,
+  `eng/publish-crates.sh`, and `eng/prune-stale-v8-cache.sh`.
+- **test-v8 (`ubuntu-24.04`)**: Runs `cargo nextest run --locked -p vaeljs-core -p vaeljs`
+  plus doctests, `--no-default-features`, `vael-db-all` (`db`, `db_query_builder`,
+  `db_migrate` + `vaeljs` CLI check), `vael-messaging` (`messaging`,
+  `core_suite -E 'test(/^(dts_drift|feature_flags)::/)'` + `vaeljs` CLI check),
+  solo-feature `clippy` across 8 `vaeljs-core` features, single-build `./target/debug/vjs`
+  execution of `tests/js/shared/*.test.{js,ts}`, `VJS_BIN=./target/debug/vjs ./target/debug/vjs tests/node_compat/run.mjs`
+  (which includes `wpt_url.test.js` and `policy_divergences.test.js`), and
+  `examples/webapp/app.test.ts`, plus standalone `examples/embed-v8` `clippy` and `test`.
+- **test-shared-crates (`ubuntu-24.04`)**: Tests and doctests all shared/engine-neutral
+  crates in parallel with Lite and V8: `vaeljs-builtins` (all + no-default),
+  `vaeljs-std` (all + no-default + solo-feature `clippy`), `vaeljs-remote` (no-default),
+  `vaeljs-npm` (all), `vaeljs-module-policy` (no-default + all), `vaeljs-dts`,
+  `vaeljs-manifest`, `vaeljs-node-core`, `vaeljs-lsp`, `vaeljs-dbapi` (all + no-default +
+  solo-feature `check` + `clippy`), and `vaeljs-messaging-core` (all + no-default +
+  solo-feature `check` + `clippy`). Also executes all 9 deterministic parser fuzz
+  harnesses (`fuzz_jsonc`, `fuzz_semver_exports`, `fuzz_npmrc`, `fuzz_jsr_url`,
+  `fuzz_sql_rewriter`, `fuzz_archives`, `fuzz_http_router_cookies`, `fuzz_templates`,
+  `fuzz_crypto_envelopes`), replacing the former standalone `fuzz-smoke` job.
+- **test-lite (`ubuntu-24.04`)**: Runs `cargo nextest run` + doctests for
+  `vaeljs-lite-core` + `vaeljs-lite`, `vaeljs-lite --no-default-features`,
+  `vaeljs-lite-core --no-default-features`, `vaeljs-lite-core --no-default-features --features node-compat`,
+  `vaeljs-lite-core --features manifest` (`manifest`, `embedder_host`, `remote_npm`),
+  solo-feature `clippy` across 11 `vaeljs-lite-core` features, without-`vael-archive`
+  (`feature_flags` + `runtime`), `virtual-fs` (`virtual_fs`), and single-build
+  `./target/debug/vjs-lite` execution of `tests/js/shared/*.test.{js,ts}` and
+  `VJS_LITE_BIN=./target/debug/vjs-lite ./target/debug/vjs-lite tests/node_compat/run.mjs`.
+- **test-lite-tokio-db (`ubuntu-24.04`)**: Tests `vaeljs-lite-core --features tokio-reactor`
+  (`embedder_host`, `async_std_parity`), `vaeljs-lite-core --features tokio-reactor,vael-db`
+  (`db`, `embedder_host`, `async_std_parity`, `node_compat_tier1`, `dts_drift`,
+  `feature_flags`, `runtime`, `timers_and_modules`, `ssh`), checks `vael-db-all`
+  for `vaeljs-lite-core` and `vaeljs-lite`, and runs `clippy` + `test` on standalone
+  `examples/embed-lite-tokio`.
+- **test-playground-wasm (`ubuntu-24.04`)**: Caches `vaeljs-playground-wasm`, runs
+  `vaeljs-playground-wasm` host tests and `wasm32-unknown-unknown` `clippy -D warnings`,
+  plus `vaeljs-lite-core` `wasm32-unknown-unknown` `clippy -D warnings` (without Linux `lld` `RUSTFLAGS`).
+- **engine-isolation (`ubuntu-24.04`)**: Runs `python3 eng/generate-lite-sbom-ws.py --self-test`
+  and verifies via `cargo tree --locked` (without `Swatinem/rust-cache`) that:
   1. Default workspace and `vaeljs` graphs exclude `rquickjs` (`rquickjs`, `rquickjs-core`, `rquickjs-sys`).
   2. `vaeljs-lite` excludes `deno_core`, `deno_v8`, `v8`, `tokio`, `hyper`, `tar`, `vaeljs-messaging-core`, and `vaeljs-lsp`.
   3. `vaeljs-dts` has zero normal dependencies.
@@ -56,28 +98,22 @@ Jobs:
   5. `vaeljs-builtins`, `vaeljs-lsp`, `vaeljs-node-core`, and `vaeljs-std --all-features` normal graphs exclude JS engines, `tokio`, and `hyper` (`vaeljs-dbapi` and `vaeljs-messaging-core` exclude JS engines), and `vaeljs-std --no-default-features --features crypto,os,template` excludes `neotales-ssh`.
   6. `vaeljs-remote --no-default-features` and `vaeljs-npm` normal graphs exclude `ureq` and JS engines.
   7. `vaeljs-lite-core --no-default-features` normal graph excludes `deno_ast`, `deno_core`, `deno_v8`, `v8`, `vaeljs-builtins`, `vaeljs-dts`, `vaeljs-manifest`, `vaeljs-node-core`, `vaeljs-npm`, `vaeljs-remote`, and `vaeljs-std`.
-- **size-gate**: Populates Cargo metadata (`cargo fetch --locked`) and runs
-  `bash eng/size/check.sh`.
-- **fuzz-smoke (`ubuntu-24.04`)**: Runs all 9 deterministic parser fuzz and
-  property test harnesses (`vaeljs-manifest --test fuzz_jsonc`,
-  `vaeljs-npm --test fuzz_semver_exports --test fuzz_npmrc`,
-  `vaeljs-remote --test fuzz_jsr_url`,
-  `vaeljs-dbapi --test fuzz_sql_rewriter`,
-  `vaeljs-std --all-features --test fuzz_archives --test fuzz_http_router_cookies --test fuzz_templates --test fuzz_crypto_envelopes`) plus `cargo test --locked -p vaeljs-lsp`.
-- **test-cross-os (`macos-15` `aarch64-apple-darwin` & `windows-latest` `x86_64-pc-windows-msvc`, `fail-fast: false`, `shell: bash`)**:
-  Runs full `cargo test --locked` across all shared/engine-neutral crates
-  (`vaeljs-builtins --all-features`, `vaeljs-std --all-features`,
-  `vaeljs-module-policy --all-features`, `vaeljs-npm --all-features`,
-  `vaeljs-messaging-core --all-features`, `vaeljs-node-core`, `vaeljs-dbapi`,
-  `vaeljs-manifest`, `vaeljs-remote`, `vaeljs-dts`, `vaeljs-lsp`), tests
-  `vaeljs-lite-core` + `vaeljs-lite` and `vaeljs-core` + `vaeljs`, and runs
-  `tests/js/shared/*.test.{js,ts}` plus `tests/node_compat/wpt_url.test.js` on
-  both `vjs-lite` and `vjs`.
+- **size-gate (`ubuntu-24.04`)**: Caches `~/.cargo/registry/cache` and `~/.cargo/git/db`
+  (without `Swatinem/rust-cache` or `RUSTFLAGS`), populates metadata via
+  `cargo fetch --locked`, and runs `bash eng/size/check.sh`.
+- **test-cross-os-v8 (`macos-15` & `windows-latest`, `fail-fast: false`, `shell: bash`)**:
+  Uses `Swatinem/rust-cache` (`key: cross-os-v8`), `librusty_v8` archive cache,
+  `eng/prune-stale-v8-cache.sh`, and `cargo nextest run --locked --retries 1 -p vaeljs-core -p vaeljs`,
+  then builds `vjs` once and runs `tests/js/shared/*.test.{js,ts}` plus `tests/node_compat/wpt_url.test.js`.
+- **test-cross-os-lite (`macos-15` & `windows-latest`, `fail-fast: false`, `shell: bash`)**:
+  Uses `Swatinem/rust-cache` (`key: cross-os-lite`) and `cargo nextest run --locked --retries 1`
+  across shared crates (`--all-features` and engine-neutral crates) plus `vaeljs-lite-core` + `vaeljs-lite`,
+  then builds `vjs-lite` once and runs `tests/js/shared/*.test.{js,ts}` plus `tests/node_compat/wpt_url.test.js`.
 
 ### Documented failure modes (`ci.yml`)
 - **Toolchain drift**: `eng/size/toolchain` was updated without updating
-  `RUST_TOOLCHAIN` in `ci.yml` / `release.yml` (or vice versa). Update all three
-  together in one deliberate commit.
+  `RUST_TOOLCHAIN` in `ci.yml` / `release.yml` / `publish-crates.yml` / `security.yml` /
+  `nightly-smoke.yml` (or vice versa). Update all together in one deliberate commit.
 - **Offline size-gate failure (`cargo tree failed`)**: `eng/size/measure.sh`
   invokes `cargo tree --offline`; `cargo fetch --locked` must run (or be restored
   from cache) before `bash eng/size/check.sh`.
@@ -88,12 +124,16 @@ Jobs:
 - **Rustdoc warning regression**: Broken intra-doc links or bare URLs in the
   documented crates fail `RUSTDOCFLAGS="-D warnings" cargo doc`.
 - **Stale `v8` partial cache (`could not find native static library 'rusty_v8'`)**:
-  `Swatinem/rust-cache` prunes `gn_out` (non-crate build directory) while
-  keeping `v8` build/fingerprint state, causing Cargo to skip `v8`'s `build.rs`
-  on cache restore. The V8-compiling jobs (`fmt-and-lint`, `test-v8`,
-  `test-cross-os`) run `bash eng/prune-stale-v8-cache.sh` immediately after
-  `Swatinem/rust-cache` to invalidate stale `v8` build/fingerprint directories
-  whenever `gn_out/obj/{librusty_v8.a,rusty_v8.lib}` is missing or empty.
+  `Swatinem/rust-cache` prunes `gn_out` while keeping `v8` build/fingerprint state.
+  Non-release V8 jobs (`fmt-and-lint`, `test-v8`, `test-cross-os-v8`) cache
+  `target/debug/build/gn_out` via `actions/cache` **before** running
+  `bash eng/prune-stale-v8-cache.sh`; on a `gn_out` miss, `prune-stale-v8-cache.sh`
+  invalidates stale `v8` build/fingerprint directories so `v8`'s `build.rs` re-runs
+  cleanly and repopulates the cache.
+- **`lld` linker flags leaking to `wasm32` or non-Linux targets**: Keep
+  `RUSTFLAGS: "-C link-arg=-fuse-ld=lld"` scoped strictly to the 5 Linux Rust jobs
+  (`fmt-and-lint`, `test-v8`, `test-shared-crates`, `test-lite`, `test-lite-tokio-db`),
+  never on `test-playground-wasm`, `size-gate`, macOS, or Windows.
 
 ## `release.yml`
 
@@ -104,24 +144,30 @@ publishing workflow. Workflow-level permissions are strictly `contents: read` so
 `contents: write`, `id-token: write`, and `attestations: write` are granted
 exclusively to `publish-release` to generate SBOMs/attestations and create the
 GitHub Release via `GITHUB_TOKEN` (zero external secrets; no crates.io
-publishing).
+publishing). All `actions/checkout` steps set `persist-credentials: false`.
 
 Jobs:
 - **verify-tag (`ubuntu-24.04`)**:
   - Checks out full tag history (`fetch-depth: 0`) and rejects lightweight tags
-    (`git cat-file -t refs/tags/<tag>` must equal `tag`).
+    (`git cat-file -t refs/tags/<tag>` must equal `tag`) or tags not reachable
+    from `origin/dev` / `origin/main`.
   - Verifies `eng/size/toolchain` matches `RUST_TOOLCHAIN` (`1.100.0`).
   - Verifies via `cargo metadata --no-deps --locked --format-version 1`, `jq`, and
     `python3 eng/version-consistency.py --verify` that all 15 workspace packages
     have `.version == "${GITHUB_REF_NAME#v}"`, consistent internal pins, and none
     have `.publish == []` (`publish = false`).
-  - Generates canonical V8 and Lite TypeScript declaration trees once via
-    `cargo run --locked -p vaeljs-lite --bin vjs-lite -- types --profile v8 --out-dir dist-types/v8`
-    and `--profile lite --out-dir dist-types/lite`, uploading `release-types`.
+  - Generates canonical V8 and Lite TypeScript declaration trees via the zero-dep
+    `vaeljs-dts` example (`cargo run --locked -p vaeljs-dts --example emit_types -- --profile v8|lite`),
+    avoiding a full `vjs-lite` compile, and uploads `release-types`.
 - **security-gates (`needs: verify-tag`, `ubuntu-24.04`)**:
-  - Runs `cargo audit --deny warnings --deny yanked`, `cargo deny` across both
-    the V8 workspace and standalone `vaeljs-lite` (`-A unmatched-skip`), and full
-    git-history `gitleaks` scanning using `.gitleaks.toml`.
+  - Runs `cargo audit --deny warnings --deny yanked` (`cargo-audit@0.23.0`) against
+    `Cargo.lock`, `vaeljs-playground-wasm/Cargo.lock`, `examples/embed-v8/Cargo.lock`,
+    and `examples/embed-lite-tokio/Cargo.lock`.
+  - Runs `cargo deny` (`cargo-deny@0.22.1`) across the V8 workspace, standalone
+    `vaeljs-lite`, standalone `vaeljs-playground-wasm`, `examples/embed-v8`, and
+    `examples/embed-lite-tokio` (`-A unmatched-skip -A unnecessary-skip`).
+  - Downloads SHA-256 verified `gitleaks` (`8.30.1`) and scans full git history
+    using `.gitleaks.toml`.
 - **build (`needs: verify-tag`, `fail-fast: false`, 6 targets)**:
   - `linux-amd64` (`x86_64-unknown-linux-gnu` on `ubuntu-24.04`, `.tar.gz` + `.tar.zst`, native)
   - `linux-arm64` (`aarch64-unknown-linux-gnu` on `ubuntu-24.04-arm`, `.tar.gz` + `.tar.zst`, native)
@@ -129,56 +175,38 @@ Jobs:
   - `macos-amd64` (`x86_64-apple-darwin` on `macos-15`, `.tar.gz` + `.tar.zst`, cross)
   - `windows-amd64` (`x86_64-pc-windows-msvc` on `windows-2022`, `.zip`, native)
   - `windows-arm64` (`aarch64-pc-windows-msvc` on `windows-11-arm`, `.zip`, native)
-  - Builds `cargo build --release --locked --target <target> -p vaeljs -p vaeljs-lite`
-    and emits a `::error` check-run annotation summarizing the tail of the build
-    log on failure.
-  - Downloads `release-types` and stages archives per target:
-    - `vjs-<tag>-<slug>.{tar.gz,tar.zst,zip}`: `vjs` (or `vjs.exe`), `LICENSE.md`, and `types/` (V8 `.d.ts` tree).
-    - `vjs-lite-<tag>-<slug>.{tar.gz,tar.zst,zip}`: `vjs-lite` (or `vjs-lite.exe`), `LICENSE.md`, and `types/` (Lite `.d.ts` tree).
-  - Extracts each archive into a clean temporary directory (and verifies `.tar.zst`
-    extraction matches `.tar.gz` binaries byte-for-byte) and runs smoke checks:
-    - Native targets (`linux-amd64`, `linux-arm64`, `macos-arm64`, `windows-amd64`, `windows-arm64`):
-      verifies `LICENSE.md` and `types/index.d.ts`, `--version`, `--help` (exit 0),
-      `types --help` (exit 0), `--unknown-flag` (exit 2), and runs all shared JS/TS
-      tests (`tests/js/shared/*.test.js` and `tests/js/shared/*.test.ts`) with both
-      extracted binaries (`macos-arm64` also asserts `lipo -archs` equals `arm64`
-      and `file` reports `Mach-O 64-bit executable arm64`).
-    - `macos-amd64`: **strictly fail-closed** — verifies `lipo -archs` equals
-      `x86_64`, `file` reports `Mach-O 64-bit executable x86_64`, `otool -L`
-      contains no `/opt/homebrew` or `/usr/local` dylibs, checks `LICENSE.md`
-      and `types/index.d.ts`, requires `arch -x86_64 /usr/bin/true` (Rosetta 2 or
-      Intel runner) to succeed, and runs the full native smoke suite under
-      `arch -x86_64` (failing the build if `x86_64` execution is unavailable or fails).
+  - Runs `step-security/harden-runner` (`egress-policy: audit`) on Linux runners,
+    keeps cold build cache isolation (no `Swatinem/rust-cache`), fetches locked
+    dependencies with 3x retry, builds `cargo build --release --locked --target <target> -p vaeljs -p vaeljs-lite`
+    (emitting a `::error` check-run annotation on failure), and packs deterministic
+    archives (`zstd -q -19 -T0` for `.tar.zst`, `gzip`/`pigz -n` for `.tar.gz`, `7z`/ZIP for Windows).
+  - Extracts each archive into a clean temporary directory (verifying `.tar.zst`
+    extraction matches `.tar.gz` binaries byte-for-byte) and runs smoke checks
+    (including strictly fail-closed `arch -x86_64` verification on `macos-amd64`).
   - Uploads `release-archives-<slug>`.
 - **publish-release (`needs: [build, security-gates]`, `ubuntu-24.04`, `permissions: contents: write, id-token: write, attestations: write`)**:
-  - Generates an SPDX JSON SBOM (`anchore/sbom-action`) and CycloneDX JSON SBOMs:
-    - `vjs-<tag>.cdx.json`: generated from `vaeljs` in the full workspace
-      (`cargo metadata --locked --no-deps` followed by `cargo cyclonedx --format json --describe crate --all`)
-      and verified with `jq -e` to be non-empty CycloneDX with zero `sqlx` or
-      `rquickjs` components.
-    - `vjs-lite-<tag>.cdx.json`: generated in an isolated temporary workspace
-      excluding V8/Tokio/DB/LSP/Messaging crates (`vaeljs`, `vaeljs-core`,
-      `vaeljs-dbapi`, `vaeljs-lsp`, and `vaeljs-messaging-core`; `vaeljs-dbapi`
-      is staged under `workspace.exclude` with materialized manifest fields so
-      `vaeljs-lite-core`'s off-by-default optional `vael-db` path dependency
-      resolves without activating or adding it to `workspace.members`)
-      with the exact pinned `Cargo.lock` so workspace
-      feature unification cannot attach `deno_core`'s `deno_error/tokio`
-      feature to `vaeljs-lite`; verified against `Cargo.lock` and via `jq -e`
-      to have zero `tokio`, `tokio-macros`, `v8`, `deno_v8`, `deno_core`,
-      `sqlx`, `neotales-dbapi`, or `neotales-migration` components.
-  - Downloads all 20 archives (8 `.tar.gz` + 8 `.tar.zst` + 4 `.zip`) into
-    `dist/`, moves the 3 SBOMs into `dist/`, generates sorted `SHA256SUMS.txt`
-    via `sha256sum`, verifies `sha256sum -c SHA256SUMS.txt`, attests SLSA build
-    provenance (`actions/attest-build-provenance`) and the SPDX SBOM
-    (`actions/attest-sbom`), and uploads `release-bundle-<tag>` (`retention-days: 30`).
-  - Extracts the `## [<tag_version>]` section from `CHANGELOG.md` (with a
-    concise fallback referencing `CHANGELOG.md` and `SHA256SUMS.txt`), marks
-    tags containing `-` with `--prerelease`, fails closed if any release already
-    exists for `<tag>`, runs `gh release create --verify-tag` using
-    `GITHUB_TOKEN` with all 24 assets (20 archives + 3 SBOMs + `SHA256SUMS.txt`)
-    attached, and verifies `isDraft == false` and the attached asset count
-    equals `24`.
+  - Runs `step-security/harden-runner` (`egress-policy: audit`).
+  - Generates an SPDX JSON SBOM (`anchore/sbom-action`) and CycloneDX JSON SBOMs (`cargo-cyclonedx@0.5.10`):
+    - `vjs-<tag>.cdx.json`: generated from `vaeljs` in the full workspace and
+      verified with `jq -e` to be non-empty CycloneDX with zero `sqlx` or `rquickjs` components.
+    - `vjs-lite-<tag>.cdx.json`: generated via `eng/generate-lite-sbom-ws.py prepare`
+      and `verify --platform x86_64-unknown-linux-gnu` in an isolated temporary
+      workspace excluding `vaeljs`, `vaeljs-core`, `vaeljs-dbapi`, `vaeljs-lsp`,
+      and `vaeljs-messaging-core` (with `vaeljs-dbapi` staged under `workspace.exclude`
+      with materialized manifest fields so `vaeljs-lite-core`'s off-by-default
+      optional `vael-db` path dependency resolves without activating) using the
+      exact pinned `Cargo.lock`; verified via `jq -e` to have zero `tokio`,
+      `tokio-macros`, `v8`, `deno_v8`, `deno_core`, `sqlx`, `neotales-dbapi`,
+      `neotales-migration`, or `vaeljs-dbapi` components.
+  - Downloads all 20 archives into `dist/`, stages the 3 SBOMs, generates and
+    verifies `SHA256SUMS.txt`, attests SLSA build provenance (`actions/attest-build-provenance` v4.2.2)
+    and **all 3 SBOMs** via `actions/attest` v4.2.2 (SPDX SBOM across all 20 archives,
+    `vjs` CycloneDX SBOM across the 10 `vjs` archives, and `vjs-lite` CycloneDX SBOM
+    across the 10 `vjs-lite` archives), and uploads `release-bundle-<tag>` (`retention-days: 30`).
+  - Creates the release atomically as draft first (`gh release create --draft --verify-tag`),
+    promotes via `gh release edit --draft=false`, marks `-` tags `--prerelease`,
+    refuses to overwrite existing releases, and verifies `isDraft == false` and
+    asset count equals `24`.
 
 ### Documented failure modes (`release.yml`)
 - **Lightweight tag pushed**: `git cat-file -t refs/tags/<tag>` returns `commit`
@@ -193,13 +221,10 @@ Jobs:
 - **Existing release on immutable tag**: `publish-release` refuses to overwrite or
   delete an existing draft or published GitHub Release for `<tag>`. Resolve
   manually or cut a new version tag.
-- **SBOM hygiene or lockfile drift**: `publish-release` fails closed if the
-  isolated `vjs-lite` workspace diverges from `Cargo.lock`, if `deno_error`
-  pulls `tokio`/`tokio-macros`, or if either `.cdx.json` SBOM contains forbidden
-  components (`sqlx`/`rquickjs` in `vjs`; `tokio`/`tokio-macros`/`v8`/`deno_v8`/
-  `deno_core`/`sqlx`/`neotales-dbapi`/`neotales-migration` in `vjs-lite`).
-  Inspect `Cargo.toml` workspace member exclusions in `release.yml` and
-  `cargo tree -p vaeljs-lite`.
+- **SBOM hygiene or lockfile drift**: `publish-release` fails closed if
+  `eng/generate-lite-sbom-ws.py` detects `Cargo.lock` drift, `deno_error` pulling
+  `tokio`/`tokio-macros`, or forbidden components in either `.cdx.json` SBOM.
+  Inspect `eng/generate-lite-sbom-ws.py` and `cargo tree -p vaeljs-lite`.
 - **OS code signing & crates.io (`system-admin` boundary)**: This workflow does
   not perform OS binary code signing or publish crates (`publish-crates.yml`
   handles crates.io publishing independently via Trusted Publishing OIDC).
@@ -210,7 +235,8 @@ Jobs:
 Tag-driven (`v*`) crates.io Trusted Publishing (OIDC) workflow for all 15
 workspace crates in canonical topological order. Workflow-level permissions are
 strictly `contents: read`; `workflow_dispatch` runs only the read-only `check`
-job (dry-run preflight) and never publishes.
+job (dry-run preflight) and never publishes. Runs with `CARGO_INCREMENTAL: "0"`,
+`persist-credentials: false`, and cold build cache isolation (no `Swatinem/rust-cache`).
 
 Jobs:
 - **check (`ubuntu-24.04`)**:
@@ -219,18 +245,22 @@ Jobs:
     `python3 eng/package-preflight.py --self-test`, and `python3 eng/package-preflight.py`
     (dry-run preflight classifier across all 15 crates).
 - **version (`if: startsWith(github.ref, 'refs/tags/v')`, `ubuntu-24.04`)**:
-  - Verifies `python3 eng/version-consistency.py --verify` and checks that
-    `GITHUB_REF_NAME == "v<workspace_version>"`.
+  - Verifies annotated tag (`git cat-file -t == tag`), branch ancestry on
+    `origin/dev` or `origin/main`, `python3 eng/version-consistency.py --verify`,
+    and `GITHUB_REF_NAME == "v<workspace_version>"`.
 - **publish (`if: startsWith(github.ref, 'refs/tags/v')`, `needs: [check, version]`, `timeout-minutes: 60`, `permissions: id-token: write, contents: read`)**:
+  - Runs `step-security/harden-runner` (`egress-policy: audit`).
   - Intentionally omits any `environment:` key because crates.io Trusted
     Publishing compares the OIDC `environment` claim and requires an empty
     environment to match crates configured without an environment.
   - Exchanges an OIDC token via `rust-lang/crates-io-auth-action` (`v1.0.6` SHA)
     and executes `bash eng/publish-crates.sh --wait-rate-limit 60` with
     `CARGO_REGISTRY_TOKEN` passed via environment variable.
-  - Idempotent across already-published versions (`HTTP 200` / `"already uploaded"`),
-    sleeps `>= 60s` (or `"Please try again after ..."` + 5s) on HTTP `429` rate
-    limits, and sleeps `20s` on verified workspace-sibling index lag.
+  - `eng/publish-crates.sh` is idempotent across already-published versions (`HTTP 200` /
+    `"already uploaded"`), polls the crates.io sparse index (`https://index.crates.io/`)
+    with exponential backoff (`2s, 2s, 3s, 5s`...) before publishing dependent siblings,
+    handles brand-new crate bursts (`--new-crate-burst 5`, `--new-crate-cooldown 610`),
+    and waits `>= 60s` (or `"Please try again after ..."` + 5s) on HTTP `429` rate limits.
 
 ### Documented failure modes (`publish-crates.yml`)
 - **Tag / workspace version mismatch**: `GITHUB_REF_NAME` differs from
@@ -242,43 +272,47 @@ Jobs:
   empty environment), or has not yet been manually published for its initial
   release. See [RELEASE.md](../../RELEASE.md).
 - **HTTP 429 rate limit or index lag**: `eng/publish-crates.sh` automatically
-  waits (`>= 60s` for rate limits, `20s` for sibling index lag) up to
-  `--max-attempts 40`. If exhausted, re-run the workflow or resume manually with
+  polls the sparse index and waits on rate limits up to `--max-attempts 40`. If
+  exhausted, re-run the workflow or resume manually with
   `eng/publish-crates.sh --from <crate>`.
 - **Non-retryable `cargo publish` error**: Compile errors, tarball verification
   failures, missing external dependencies, or manifest errors fail immediately
   with exit `1`. Fix the underlying crate issue and cut a new patch tag.
-- **Stale `v8` partial cache (`could not find native static library 'rusty_v8'`)**:
-  Both `check` and `publish` run `bash eng/prune-stale-v8-cache.sh` immediately
-  after `Swatinem/rust-cache` so missing `gn_out` static archives force `v8`'s
-  `build.rs` to re-run instead of failing to link `rusty_v8`.
 
 ## `security.yml`
 
-Runs on pushes/PRs to `dev` and `main`, on a daily `06:00 UTC` schedule, and on
-`workflow_dispatch`:
-- **cargo-audit**: `cargo audit --deny warnings --deny yanked` against both
-  `Cargo.lock` and `vaeljs-playground-wasm/Cargo.lock`.
-- **cargo-deny**: Checks advisories, bans, licenses, and sources against
-  `deny.toml` (requires `cargo-deny >= 0.19`) for the V8 workspace,
-  standalone `vaeljs-lite` (with `-A unmatched-skip -A unnecessary-skip`), and
-  standalone `vaeljs-playground-wasm` (with `-A advisory-not-detected -A unmatched-skip -A unnecessary-skip`).
-- **gitleaks**: Scans PR commit ranges or full repository history using
-  `.gitleaks.toml`.
+Runs on pushes/PRs to `dev` and `main` (with `paths-ignore: ['**/*.md', 'docs/**', 'LICENSE.md', '.gitignore', '.gitattributes']`),
+on a daily `06:41 UTC` schedule (`41 6 * * *`), and on `workflow_dispatch`.
+All `actions/checkout` steps set `persist-credentials: false`.
+
+Jobs:
+- **cargo-audit (`cargo-audit@0.23.0`)**: `cargo audit --deny warnings --deny yanked`
+  against `Cargo.lock`, `vaeljs-playground-wasm/Cargo.lock`,
+  `examples/embed-v8/Cargo.lock`, and `examples/embed-lite-tokio/Cargo.lock`.
+- **cargo-deny (`cargo-deny@0.22.1`)**: Checks advisories, bans, licenses, and sources
+  against `deny.toml` for the V8 workspace, standalone `vaeljs-lite`, standalone
+  `vaeljs-playground-wasm`, `examples/embed-v8`, and `examples/embed-lite-tokio`.
+- **gitleaks (`gitleaks` `8.30.1`, SHA-256 verified)**: Scans PR commit ranges
+  (`PR_BASE_SHA..PR_HEAD_SHA`) on pull requests or full git history otherwise, using `.gitleaks.toml`.
 - **codeql**: Runs CodeQL (`security-extended,security-and-quality`) for `rust`
-  and `javascript-typescript`.
+  and `javascript-typescript`, caching Cargo registry/git and `target/debug/build/gn_out`
+  for the `rust` leg via `actions/cache`.
+- **workflow-lint**: Downloads SHA-256 verified `actionlint` (`1.7.12`) and runs
+  `actionlint .github/workflows/*.yml` plus `zizmor --min-severity medium .github/workflows` (`zizmor@1.33.1`).
 
 ## `nightly-smoke.yml`
 
-Runs on a daily `06:00 UTC` schedule (`0 6 * * *`) and `workflow_dispatch`, with
-read-only permissions (`contents: read`). Builds `vjs` and `vjs-lite` with pinned
-Rust `1.100.0` and executes live read-only network smoke tests in ephemeral
-temporary directories (`XDG_CACHE_HOME` isolated per run, cleaned up on exit;
-never modifies or commits to the repository):
-1. `registry.npmjs.org`: `vael:fetch` (`fetchSync`) metadata check plus live
-   `npm:` ESM package resolution (`npm:escape-string-regexp@5.0.0`).
+Runs on a daily `06:17 UTC` schedule (`17 6 * * *`) and `workflow_dispatch`, with
+read-only permissions (`contents: read`), `CARGO_INCREMENTAL: "0"`, and
+`persist-credentials: false`. Restores Cargo cache via `Swatinem/rust-cache` plus
+`target/debug/build/gn_out` via `actions/cache` before `eng/prune-stale-v8-cache.sh`,
+builds `vjs` and `vjs-lite` with pinned Rust `1.100.0`, and executes live read-only
+network smoke tests (with 3x retry on transient upstream network errors) in ephemeral
+temporary directories (`XDG_CACHE_HOME` isolated per run, cleaned up on exit):
+1. `registry.npmjs.org`: `vael:fetch` (`fetchSync` + `fetch`), live `npm:` ESM
+   resolution (`npm:escape-string-regexp@5.0.0`), and `--offline` CAS replay.
 2. `jsr.io`: live `jsr:` module resolution (`jsr:@std/bytes@1.0.4/equals`).
-3. `raw.githubusercontent.com`: `--allow-remote` HTTPS module resolution.
+3. `raw.githubusercontent.com`, `gh:`, and `github:`: `--allow-remote` HTTPS module resolution.
 
 ### Documented failure modes (`nightly-smoke.yml`)
 - **Upstream registry or CDN outage / rate limit**: Transient failures from
@@ -286,5 +320,15 @@ never modifies or commits to the repository):
   nightly run without blocking PR/push CI. Re-run via `workflow_dispatch` once
   upstream recovers.
 - **TLS / CAS / specifier regression**: If `vjs` or `vjs-lite` fails to resolve
-  the pinned `npm:`, `jsr:`, or `https:` targets under `--allow-remote`, inspect
-  `vaeljs-remote` / `vaeljs-npm` HTTP client and cache handling.
+  the pinned `npm:`, `jsr:`, or `https:`/`gh:`/`github:` targets under `--allow-remote`,
+  inspect `vaeljs-remote` / `vaeljs-npm` HTTP client and cache handling.
+
+## `.github/dependabot.yml` & `eng/generate-lite-sbom-ws.py`
+
+- **`.github/dependabot.yml`**: Schedules weekly dependency updates for
+  `github-actions` (`/`) and `cargo` across `/` (root workspace),
+  `/vaeljs-playground-wasm`, `/examples/embed-v8`, and `/examples/embed-lite-tokio`.
+- **`eng/generate-lite-sbom-ws.py`**: Prepares and verifies the isolated temporary
+  workspace used by `release.yml` to generate `vjs-lite-<tag>.cdx.json` without
+  workspace feature unification pulling `deno_error/tokio` or V8/DB crates; also
+  exposes `--self-test`, run on every CI push/PR in `engine-isolation` and `fmt-and-lint`.

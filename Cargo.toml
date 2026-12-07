@@ -189,6 +189,12 @@ unicode-general-category = "1.1.0"
 # Zstandard compression/decompression for `.tar.zst` / `.tzst` archives.
 zstd = { version = "0.14.5", default-features = false }
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
 # Strip symbol tables from shipped release binaries (`vjs` and `vjs-lite`) across
 # all 6 release targets while preserving unwind tables for clean panics.
 [profile.release]

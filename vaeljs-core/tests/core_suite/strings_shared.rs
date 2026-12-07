@@ -3,14 +3,13 @@
 //! The fixture is shared verbatim with `vaeljs-lite-core/tests/strings.rs`. Both
 //! engines use the canonical `vael:strings` specifier as the import spelling and
 //! the registry key, so the two adapter tokens are the same value.
-#![cfg(feature = "vael-strings")]
 
 use std::fs;
 
 use vaeljs_core::Runtime;
 
 /// The same fixture the QuickJS runtime runs; see the file header for the tokens.
-const CONTRACT: &str = include_str!("../../vaeljs-builtins/tests/fixtures/strings_contract.js");
+const CONTRACT: &str = include_str!("../../../vaeljs-builtins/tests/fixtures/strings_contract.js");
 
 #[test]
 fn native_strings_exports_are_native_v8_functions() {

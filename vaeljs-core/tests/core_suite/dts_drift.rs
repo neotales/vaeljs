@@ -1,22 +1,3 @@
-#![cfg(all(
-    feature = "vael-ansi",
-    feature = "vael-archive",
-    feature = "vael-chars",
-    feature = "vael-concurrency",
-    feature = "vael-db",
-    feature = "vael-error",
-    feature = "vael-exec",
-    feature = "vael-fetch",
-    feature = "vael-fmt",
-    feature = "vael-http",
-    feature = "vael-resilience",
-    feature = "vael-results",
-    feature = "vael-slices",
-    feature = "vael-strings",
-    feature = "vael-template",
-    feature = "node-compat"
-))]
-
 //! Live runtime CI drift test proving 1:1 parity between `vaeljs-dts` V8
 //! declarations (`Profile::V8`) and the live V8 `Runtime::new()` built-in
 //! globals and `vael:*` module exports.

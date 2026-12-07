@@ -113,18 +113,16 @@ test("v7 embeds the 48-bit Unix millisecond timestamp and orders across millisec
     // Advance by at least one millisecond without timers (bounded spin).
     const earlier = v7();
     const earlierMs = timestampOf(earlier);
-    const deadlineMs = Date.now() + 50;
-    while (Date.now() <= earlierMs && Date.now() < deadlineMs) {
-        // Spin briefly until Date.now() advances past earlier's millisecond.
+    const deadlineMs = Date.now() + 250;
+    let later = v7();
+    while (timestampOf(later) <= earlierMs && Date.now() < deadlineMs) {
+        later = v7();
     }
-    if (Date.now() > earlierMs) {
-        const later = v7();
-        assert.ok(
-            timestampOf(later) > earlierMs,
-            `expected later v7 timestamp (${timestampOf(later)}) > earlier (${earlierMs})`,
-        );
-        assert.ok(earlier < later, `expected ${earlier} < ${later} across millisecond boundary`);
-    }
+    assert.ok(
+        timestampOf(later) > earlierMs,
+        `expected later v7 timestamp (${timestampOf(later)}) > earlier (${earlierMs}) within 250ms`,
+    );
+    assert.ok(earlier < later, `expected ${earlier} < ${later} across millisecond boundary`);
 });
 
 test("v4 and v7 enforce zero-argument arity and frozen modules resist replacement", async () => {

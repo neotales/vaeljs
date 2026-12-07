@@ -50,6 +50,7 @@ fn poll_entry(
 
 #[test]
 fn cancelled_password_job_keeps_its_shared_reservation_until_the_worker_finishes() {
+    let _guard = crate::lock_crypto_test();
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");
     fs::write(
@@ -141,6 +142,7 @@ await pbkdf2Async("sha256", new Uint8Array({PASSWORD_BYTES}), "salt", 1, 16);
 /// released.
 #[test]
 fn dropping_runtime_pending_password_join_futures_aborts_only_the_queued_job() {
+    let _guard = crate::lock_crypto_test();
     const JOBS: usize = 5;
     const PER_JOB: usize = 1024 + SALT_BYTES;
 
@@ -255,6 +257,7 @@ await Promise.all(jobs);
 /// remain charged until the gate is released.
 #[test]
 fn dropping_an_unjoined_password_resource_aborts_only_the_queued_job() {
+    let _guard = crate::lock_crypto_test();
     const JOBS: usize = 5;
     const PER_JOB: usize = 1024 + SALT_BYTES;
 

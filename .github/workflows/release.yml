@@ -44,8 +44,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Verify tag is annotated and well-formed
+      - name: Verify tag is annotated, well-formed, and on release branch
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
@@ -64,6 +65,16 @@ jobs:
           tag_commit=$(git rev-parse "refs/tags/${tag}^{commit}")
           if [ "${tag_commit}" != "${GITHUB_SHA}" ]; then
             echo "ERROR: tag '${tag}' resolves to commit '${tag_commit}', expected checked-out commit '${GITHUB_SHA}'." >&2
+            exit 1
+          fi
+
+          git fetch --no-tags origin "+refs/heads/dev:refs/remotes/origin/dev"
+          if git ls-remote --exit-code --heads origin main >/dev/null 2>&1; then
+            git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          fi
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" refs/remotes/origin/dev && \
+             { ! git show-ref --verify --quiet refs/remotes/origin/main || ! git merge-base --is-ancestor "${GITHUB_SHA}" refs/remotes/origin/main; }; then
+            echo "ERROR: tagged commit ${GITHUB_SHA} is not an ancestor of origin/dev or origin/main." >&2
             exit 1
           fi
 
@@ -119,8 +130,8 @@ jobs:
           set -euo pipefail
           rm -rf dist-types
           mkdir -p dist-types/v8 dist-types/lite
-          cargo run --locked -p vaeljs-lite --bin vjs-lite -- types --profile v8 --out-dir dist-types/v8
-          cargo run --locked -p vaeljs-lite --bin vjs-lite -- types --profile lite --out-dir dist-types/lite
+          cargo run --locked -p vaeljs-dts --example emit_types -- --profile v8 --out-dir dist-types/v8
+          cargo run --locked -p vaeljs-dts --example emit_types -- --profile lite --out-dir dist-types/lite
           test -f dist-types/v8/index.d.ts
           test -f dist-types/lite/index.d.ts
 
@@ -147,6 +158,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install pinned Rust toolchain
         run: |
@@ -160,13 +172,21 @@ jobs:
           tool: cargo-audit@0.23.0,cargo-deny@0.22.1
 
       - name: Run RustSec advisory audit
-        run: cargo audit --deny warnings --deny yanked
+        run: |
+          set -euo pipefail
+          cargo audit --deny warnings --deny yanked
+          cargo audit --file vaeljs-playground-wasm/Cargo.lock --deny warnings --deny yanked
+          cargo audit --file examples/embed-v8/Cargo.lock --deny warnings --deny yanked
+          cargo audit --file examples/embed-lite-tokio/Cargo.lock --deny warnings --deny yanked
 
-      - name: Run cargo-deny policy checks (V8 workspace + vaeljs-lite)
+      - name: Run cargo-deny policy checks (V8 workspace + standalone graphs)
         run: |
           set -euo pipefail
           cargo deny --locked --workspace --all-features check advisories bans licenses sources
           cargo deny --locked --all-features --manifest-path vaeljs-lite/Cargo.toml check -A unmatched-skip -A unnecessary-skip advisories bans licenses sources
+          cargo deny --locked --config deny.toml --manifest-path vaeljs-playground-wasm/Cargo.toml check -A unmatched-skip -A unnecessary-skip advisories bans licenses sources
+          cargo deny --locked --config deny.toml --manifest-path examples/embed-v8/Cargo.toml check -A unmatched-skip -A unnecessary-skip advisories bans licenses sources
+          cargo deny --locked --config deny.toml --manifest-path examples/embed-lite-tokio/Cargo.toml check -A unmatched-skip -A unnecessary-skip advisories bans licenses sources
 
       - name: Download and verify pinned gitleaks binary
         run: |
@@ -217,8 +237,16 @@ jobs:
             os: windows-11-arm
             archive: zip
     steps:
+      - name: Harden runner
+        if: runner.os == 'Linux'
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install pinned Rust toolchain and target
         shell: bash
@@ -229,6 +257,28 @@ jobs:
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
           rustup default "${RUST_TOOLCHAIN}"
           rustup target add "${MATRIX_TARGET}"
+
+      - name: Fetch locked Cargo dependencies (with retry)
+        shell: bash
+        env:
+          MATRIX_SLUG: ${{ matrix.slug }}
+        run: |
+          set -euo pipefail
+          fetch_ok=0
+          for attempt in 1 2 3; do
+            if cargo fetch --locked; then
+              fetch_ok=1
+              break
+            fi
+            if [ "${attempt}" -lt 3 ]; then
+              echo "cargo fetch --locked failed (attempt ${attempt}/3); retrying in 10s..." >&2
+              sleep 10
+            fi
+          done
+          if [ "${fetch_ok}" -ne 1 ]; then
+            echo "::error title=Dependency fetch failed (${MATRIX_SLUG})::cargo fetch --locked failed after 3 attempts"
+            exit 1
+          fi
 
       - name: Build release binaries
         shell: bash
@@ -280,6 +330,11 @@ jobs:
           rm -rf stage dist
           mkdir -p stage/vjs/types stage/vjs-lite/types dist
 
+          gz_tool="gzip -n"
+          if command -v pigz >/dev/null 2>&1; then
+            gz_tool="pigz -n"
+          fi
+
           pack_tar_gz() {
             local src_dir="$1"
             local out_file="$2"
@@ -291,20 +346,18 @@ jobs:
                 --numeric-owner \
                 --owner=0 \
                 --group=0 \
-                -I 'gzip -n' \
+                -I "${gz_tool}" \
                 -cf "${out_file}" "$@"
+            elif command -v pigz >/dev/null 2>&1; then
+              COPYFILE_DISABLE=1 tar -C "${src_dir}" -cf - "$@" | pigz -n > "${out_file}"
             else
-              COPYFILE_DISABLE=1 tar -C "${src_dir}" -czf "${out_file}" "$@"
+              COPYFILE_DISABLE=1 tar -C "${src_dir}" -cf - "$@" | gzip -n > "${out_file}"
             fi
           }
 
           if ! command -v zstd >/dev/null 2>&1; then
-            if [ "$(uname -s)" = "Darwin" ]; then
-              brew install zstd
-            else
-              sudo apt-get update
-              sudo apt-get install -y --no-install-recommends zstd
-            fi
+            echo "ERROR: zstd is required on release build runners but was not found on PATH." >&2
+            exit 1
           fi
 
           pack_tar_zst() {
@@ -318,9 +371,9 @@ jobs:
                 --numeric-owner \
                 --owner=0 \
                 --group=0 \
-                -cf - "$@" | zstd -q -19 -f -o "${out_file}"
+                -cf - "$@" | zstd -q -19 -T0 -f -o "${out_file}"
             else
-              COPYFILE_DISABLE=1 tar -C "${src_dir}" -cf - "$@" | zstd -q -19 -f -o "${out_file}"
+              COPYFILE_DISABLE=1 tar -C "${src_dir}" -cf - "$@" | zstd -q -19 -T0 -f -o "${out_file}"
             fi
           }
 
@@ -354,12 +407,31 @@ jobs:
           Copy-Item "target/$target/release/vjs.exe" "stage/vjs/vjs.exe"
           Copy-Item "LICENSE.md" "stage/vjs/LICENSE.md"
           Copy-Item -Recurse "dist-types/v8" "stage/vjs/types"
-          Compress-Archive -Path "stage/vjs/*" -DestinationPath "dist/vjs-$tag-$slug.zip" -Force
 
           Copy-Item "target/$target/release/vjs-lite.exe" "stage/vjs-lite/vjs-lite.exe"
           Copy-Item "LICENSE.md" "stage/vjs-lite/LICENSE.md"
           Copy-Item -Recurse "dist-types/lite" "stage/vjs-lite/types"
-          Compress-Archive -Path "stage/vjs-lite/*" -DestinationPath "dist/vjs-lite-$tag-$slug.zip" -Force
+
+          $has7z = $null -ne (Get-Command 7z -ErrorAction SilentlyContinue)
+          foreach ($pair in @(
+            @{ Dir = "stage/vjs"; Out = "dist/vjs-$tag-$slug.zip" },
+            @{ Dir = "stage/vjs-lite"; Out = "dist/vjs-lite-$tag-$slug.zip" }
+          )) {
+            if ($has7z) {
+              $outAbs = Join-Path (Get-Location) $pair.Out
+              Push-Location $pair.Dir
+              try {
+                & 7z a -tzip -mx=9 $outAbs * | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                  throw "7z failed for $($pair.Out) (exit $LASTEXITCODE)"
+                }
+              } finally {
+                Pop-Location
+              }
+            } else {
+              Compress-Archive -Path "$($pair.Dir)/*" -DestinationPath $pair.Out -Force
+            }
+          }
 
       - name: Smoke test extracted Unix archives
         if: matrix.archive == 'tar.gz'
@@ -575,8 +647,15 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
       - name: Checkout tagged repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install pinned Rust toolchain
         run: |
@@ -608,7 +687,6 @@ jobs:
           export SOURCE_DATE_EPOCH
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
 
-          cargo metadata --locked --no-deps >/dev/null
           mkdir -p sbom
 
           # Generate vjs CycloneDX SBOM from the full workspace.
@@ -619,146 +697,15 @@ jobs:
           # Generate vjs-lite CycloneDX SBOM in an isolated temporary workspace
           # excluding V8/Tokio/DB/LSP/Messaging members so workspace feature
           # unification cannot pull deno_error/tokio into vjs-lite.
-          # `vaeljs-dbapi` is staged in `workspace.exclude` (not a member) with
-          # materialized manifest fields because `vaeljs-lite-core` declares it
-          # as an off-by-default optional path dependency (`vael-db`).
           lite_ws=$(mktemp -d)
           trap 'rm -rf "${lite_ws:-}"' EXIT
 
-          python3 - "${lite_ws}" <<'PY'
-          import json
-          import os
-          import re
-          import shutil
-          import sys
-          import tomllib
-
-          lite_ws = sys.argv[1]
-          excluded = {
-              "vaeljs",
-              "vaeljs-core",
-              "vaeljs-dbapi",
-              "vaeljs-lsp",
-              "vaeljs-messaging-core",
-          }
-
-          with open("Cargo.toml", "r", encoding="utf-8") as f:
-              raw_toml = f.read()
-
-          out_lines = []
-          for line in raw_toml.splitlines(keepends=True):
-              if line.lstrip().startswith("exclude = ["):
-                  line = re.sub(r'^(\s*exclude\s*=\s*\[)', r'\1"vaeljs-dbapi", ', line)
-              m = re.match(r'^\s*"([^"]+)",\s*$', line)
-              if m and m.group(1) in excluded:
-                  continue
-              out_lines.append(line)
-
-          isolated_toml = "".join(out_lines)
-          parsed = tomllib.loads(isolated_toml)
-          ws = parsed["workspace"]
-          members = ws["members"]
-          default_members = ws["default-members"]
-
-          assert "vaeljs-lite" in members, "vaeljs-lite missing from isolated workspace members"
-          assert not (set(members) & excluded), f"excluded crates still in members: {set(members) & excluded}"
-          assert not (set(default_members) & excluded), f"excluded crates still in default-members: {set(default_members) & excluded}"
-          assert "vaeljs-dbapi" in ws.get("exclude", []), "vaeljs-dbapi must be in isolated workspace.exclude"
-          assert "patch" not in parsed, "[patch] section must not remain in isolated Cargo.toml"
-
-          with open(os.path.join(lite_ws, "Cargo.toml"), "w", encoding="utf-8") as f:
-              f.write(isolated_toml)
-
-          shutil.copy2("Cargo.lock", os.path.join(lite_ws, "Cargo.lock"))
-          for crate in [*members, "vaeljs-dbapi"]:
-              shutil.copytree(
-                  crate,
-                  os.path.join(lite_ws, crate),
-                  symlinks=True,
-                  ignore=shutil.ignore_patterns("target"),
-              )
-
-          # Excluded crates cannot inherit `*.workspace = true`, so materialize
-          # `vaeljs-dbapi/Cargo.toml` against `[workspace.package]` / `[workspace.dependencies]`.
-          ws_pkg = ws["package"]
-          ws_deps = ws["dependencies"]
-          with open("vaeljs-dbapi/Cargo.toml", "rb") as f:
-              dbapi = tomllib.load(f)
-
-          supported_sections = {"package", "features", "dependencies", "dev-dependencies", "build-dependencies"}
-          unexpected_sections = set(dbapi.keys()) - supported_sections
-          assert not unexpected_sections, f"unexpected sections in vaeljs-dbapi/Cargo.toml: {unexpected_sections}"
-
-          def toml_val(v):
-              if isinstance(v, dict):
-                  items = ", ".join(f"{k} = {toml_val(val)}" for k, val in v.items())
-                  return f"{{ {items} }}"
-              return json.dumps(v)
-
-          def resolve_dep(name, spec):
-              if isinstance(spec, dict) and spec.get("workspace"):
-                  base = ws_deps[name]
-                  merged = {"version": base} if isinstance(base, str) else dict(base)
-                  for k, val in spec.items():
-                      if k == "workspace":
-                          continue
-                      if k == "features" and "features" in merged:
-                          merged["features"] = list(dict.fromkeys([*merged["features"], *val]))
-                      else:
-                          merged[k] = val
-                  return merged
-              return spec
-
-          dbapi_lines = ["[package]\n"]
-          for k, v in dbapi["package"].items():
-              if isinstance(v, dict) and v.get("workspace"):
-                  v = ws_pkg[k]
-              dbapi_lines.append(f"{k} = {toml_val(v)}\n")
-          for section in ("features", "dependencies", "dev-dependencies", "build-dependencies"):
-              if section in dbapi:
-                  dbapi_lines.append(f"\n[{section}]\n")
-                  for k, v in dbapi[section].items():
-                      if section != "features":
-                          v = resolve_dep(k, v)
-                      dbapi_lines.append(f"{k} = {toml_val(v)}\n")
-
-          with open(os.path.join(lite_ws, "vaeljs-dbapi", "Cargo.toml"), "w", encoding="utf-8") as f:
-              f.writelines(dbapi_lines)
-          PY
-
+          python3 eng/generate-lite-sbom-ws.py prepare "${lite_ws}"
           (
             cd "${lite_ws}"
             cargo cyclonedx --format json --describe crate --all
           )
-
-          # Verify the isolated workspace resolved strictly against pinned Cargo.lock
-          # entries (allowing only pruning of excluded V8/Tokio/DB crates).
-          python3 - "${lite_ws}/Cargo.lock" <<'PY'
-          import sys
-          import tomllib
-
-          with open("Cargo.lock", "rb") as f:
-              root_pkgs = {
-                  (p["name"], p["version"], p.get("source"), p.get("checksum"))
-                  for p in tomllib.load(f)["package"]
-              }
-          with open(sys.argv[1], "rb") as f:
-              lite_pkgs = {
-                  (p["name"], p["version"], p.get("source"), p.get("checksum"))
-                  for p in tomllib.load(f)["package"]
-              }
-
-          unexpected = lite_pkgs - root_pkgs
-          if unexpected:
-              raise SystemExit(f"ERROR: isolated vjs-lite Cargo.lock diverged from Cargo.lock: {unexpected}")
-          PY
-
-          lite_meta=$(cargo metadata --offline --manifest-path "${lite_ws}/Cargo.toml" --filter-platform x86_64-unknown-linux-gnu --format-version 1)
-          jq -e '
-            (INDEX(.packages[]; .id)) as $pkgs |
-            ([.resolve.nodes[] | select($pkgs[.id].name == "deno_error") | .dependencies[] | $pkgs[.].name | select(test("^(tokio|tokio-macros)(-|$)"))] | length) == 0
-            and ([.resolve.nodes[] | $pkgs[.id].name | select(test("^(tokio|tokio-macros|v8|deno_v8|deno_core|sqlx|neotales-dbapi|neotales-migration)(-|$)"))] | length) == 0
-          ' <<<"${lite_meta}" >/dev/null
+          python3 eng/generate-lite-sbom-ws.py verify "${lite_ws}" --platform x86_64-unknown-linux-gnu
 
           mv "${lite_ws}/vaeljs-lite/vaeljs-lite.cdx.json" "sbom/vjs-lite-${tag}.cdx.json"
           rm -rf "${lite_ws}"
@@ -778,7 +725,7 @@ jobs:
           jq -e '
             .bomFormat == "CycloneDX"
             and ((.components // []) | length > 0)
-            and ([(.components // [])[].name | select(test("^(tokio|tokio-macros|v8|deno_v8|deno_core|sqlx|neotales-dbapi|neotales-migration)(-|$)"))] | length == 0)
+            and ([(.components // [])[].name | select(test("^(tokio|tokio-macros|v8|deno_v8|deno_core|sqlx|neotales-dbapi|neotales-migration|vaeljs-dbapi)(-|$)"))] | length == 0)
           ' "sbom/vjs-lite-${tag}.cdx.json" >/dev/null
 
           jq -e '(.spdxVersion | type == "string" and length > 0)' "sbom/vaeljs-${tag}.spdx.json" >/dev/null
@@ -827,14 +774,32 @@ jobs:
             dist/*.spdx.json
             dist/SHA256SUMS.txt
 
-      - name: Attest SPDX SBOM for release archives
-        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+      - name: Attest SPDX SBOM for all release archives
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: |
             dist/vjs-*.tar.gz
             dist/vjs-*.tar.zst
             dist/vjs-*.zip
           sbom-path: dist/vaeljs-${{ github.ref_name }}.spdx.json
+
+      - name: Attest CycloneDX SBOM for vjs archives
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/vjs-${{ github.ref_name }}-*.tar.gz
+            dist/vjs-${{ github.ref_name }}-*.tar.zst
+            dist/vjs-${{ github.ref_name }}-*.zip
+          sbom-path: dist/vjs-${{ github.ref_name }}.cdx.json
+
+      - name: Attest CycloneDX SBOM for vjs-lite archives
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/vjs-lite-${{ github.ref_name }}-*.tar.gz
+            dist/vjs-lite-${{ github.ref_name }}-*.tar.zst
+            dist/vjs-lite-${{ github.ref_name }}-*.zip
+          sbom-path: dist/vjs-lite-${{ github.ref_name }}.cdx.json
 
       - name: Upload combined release bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -911,11 +876,23 @@ jobs:
             exit 1
           fi
 
+          remote_tag_sha=$(git ls-remote origin "refs/tags/${tag}^{}" | awk '{print $1}')
+          if [ -z "${remote_tag_sha}" ]; then
+            remote_tag_sha=$(git ls-remote origin "refs/tags/${tag}" | awk '{print $1}')
+          fi
+          if [ "${remote_tag_sha}" != "${GITHUB_SHA}" ]; then
+            echo "ERROR: remote tag '${tag}' resolves to '${remote_tag_sha}', expected '${GITHUB_SHA}'." >&2
+            exit 1
+          fi
+
           gh release create "${tag}" "${assets[@]}" \
             --title "${tag}" \
             --notes-file "${notes_file}" \
+            --draft \
             --verify-tag \
             "${prerelease_args[@]}"
+
+          gh release edit "${tag}" --draft=false
 
           release_meta=$(gh release view "${tag}" --json isDraft,assets --jq '"\(.isDraft) \(.assets | length)"')
           read -r is_draft asset_count <<<"${release_meta}"

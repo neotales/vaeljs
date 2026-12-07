@@ -20,6 +20,7 @@ fn run_js(source: &str) {
 
 #[test]
 fn async_pbkdf2_and_bcrypt_hash_run_on_a_blocking_worker() {
+    let _guard = crate::lock_crypto_test();
     run_js(
         r#"
 import { bcryptHashAsync, pbkdf2Async } from "vael:crypto";
@@ -37,6 +38,7 @@ if (placement !== "2,2,2") throw new Error("bcrypt hash placement " + placement)
 
 #[test]
 fn async_bcrypt_verify_runs_on_a_blocking_worker() {
+    let _guard = crate::lock_crypto_test();
     run_js(
         r#"
 import { bcryptVerifyAsync } from "vael:crypto";
@@ -51,6 +53,7 @@ if (placement !== "2,0,2") throw new Error("bcrypt verify placement " + placemen
 
 #[test]
 fn malformed_bcrypt_hash_resolves_false_without_a_worker() {
+    let _guard = crate::lock_crypto_test();
     run_js(
         r#"
 import { bcryptVerifyAsync } from "vael:crypto";

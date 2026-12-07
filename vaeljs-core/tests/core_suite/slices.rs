@@ -1,5 +1,4 @@
 //! Integration tests for the `slices` built-in, driven through `Runtime`.
-#![cfg(feature = "vael-slices")]
 
 use std::fs;
 use std::path::PathBuf;

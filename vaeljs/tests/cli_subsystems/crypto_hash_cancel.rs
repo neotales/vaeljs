@@ -53,6 +53,7 @@ fn poll_entry(
 
 #[test]
 fn cancellation_keeps_the_reservation_until_the_worker_finishes() {
+    let _guard = crate::lock_crypto_test();
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");
     fs::write(
@@ -145,6 +146,7 @@ await hashAsync("sha256", new Uint8Array(1024 * 1024), "hex");
 /// four running jobs stay charged until the gate is released.
 #[test]
 fn dropping_an_unjoined_hash_resource_aborts_only_the_queued_job() {
+    let _guard = crate::lock_crypto_test();
     const JOBS: usize = 5;
     const PER_JOB: usize = 1024;
 
@@ -252,6 +254,7 @@ await new Promise(() => {});
 /// abort guard must release its reservation.
 #[test]
 fn dropping_runtime_pending_hash_join_futures_aborts_only_the_queued_job() {
+    let _guard = crate::lock_crypto_test();
     const JOBS: usize = 5;
     const PER_JOB: usize = 1024;
 

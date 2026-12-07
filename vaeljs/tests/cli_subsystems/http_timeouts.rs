@@ -1,5 +1,3 @@
-#![cfg(feature = "vael-http")]
-
 //! Slowloris header and slow-body 408 timeout tests using the `test-support`
 //! `op_vael_http_set_test_timeouts` hook.
 

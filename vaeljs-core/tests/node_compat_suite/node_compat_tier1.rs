@@ -1,5 +1,3 @@
-#![cfg(feature = "node-compat")]
-
 //! Comprehensive V8 integration tests for M7 Wave 2b — all 25 `node:*` modules,
 //! shipped module upgrades, Tokio-backed timers/watchers/async ops, handle table
 //! caps, `SharedArrayBuffer` rejection, and zero ambient `globalThis` leakage.
@@ -577,12 +575,19 @@ try {
     const watchDir = path.join(root, "watched");
     fs.mkdirSync(watchDir);
     const events = [];
+    let resolveWatch;
+    const watchSeen = new Promise((r) => { resolveWatch = r; });
     const watcher = fs.watch(watchDir, (ev, fname) => {
         events.push({ ev, fname });
+        if (ev === "rename" && fname === "new.txt") {
+            resolveWatch();
+        }
     });
-    await new Promise((r) => setTimeout(r, 80));
     fs.writeFileSync(path.join(watchDir, "new.txt"), "hello");
-    await new Promise((r) => setTimeout(r, 120));
+    const watchDeadline = Date.now() + 2000;
+    while (!events.some((e) => e.ev === "rename" && e.fname === "new.txt") && Date.now() < watchDeadline) {
+        await Promise.race([watchSeen, new Promise((r) => setTimeout(r, 10))]);
+    }
     watcher.close();
     assert.ok(events.some((e) => e.ev === "rename" && e.fname === "new.txt"));
 

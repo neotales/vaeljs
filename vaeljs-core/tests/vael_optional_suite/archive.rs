@@ -1,5 +1,4 @@
 //! V8 integration tests for `vael:archive`.
-#![cfg(feature = "vael-archive")]
 
 use std::fs;
 

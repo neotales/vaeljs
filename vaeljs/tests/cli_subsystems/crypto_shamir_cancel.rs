@@ -14,7 +14,6 @@ use std::fs;
 use std::future::Future;
 use std::future::poll_fn;
 use std::pin::Pin;
-use std::sync::Mutex;
 use std::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
@@ -24,10 +23,6 @@ use vaeljs_core::test_support::CancellationGate;
 use vaeljs_core::test_support::with_cancellation_gate;
 
 const WAIT_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// The test binary's counters and gate are process-global; keep the two tests
-/// from overlapping.
-static LOCK: Mutex<()> = Mutex::new(());
 
 /// Releases the gate on any exit path, including panic or an assertion failure.
 struct GateRelease(Option<std::sync::Arc<CancellationGate>>);
@@ -61,7 +56,7 @@ fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
 
 #[test]
 fn dropping_the_runtime_while_a_shamir_worker_runs_wipes_its_result() {
-    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = crate::lock_crypto_test();
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");
     fs::write(
@@ -147,7 +142,7 @@ await shamirSplitAsync(Uint8Array.of(1, 2, 3, 4), 2, 3);
 
 #[test]
 fn dropping_the_runtime_cancels_only_the_queued_shamir_job() {
-    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = crate::lock_crypto_test();
     const JOBS: usize = 5;
 
     let dir = tempfile::tempdir().expect("temp dir");

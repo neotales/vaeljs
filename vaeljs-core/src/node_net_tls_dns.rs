@@ -51,6 +51,7 @@ const MAX_DNS_PACKET_BYTES: usize = 4096;
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(not(windows))]
 const MAX_RESOLV_CONF_BYTES: usize = 16 * 1024;
 const MAX_PEM_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_PEM_CERTS: usize = 128;
@@ -2092,6 +2093,15 @@ pub(crate) async fn op_node_dns_lookup_service(
     Ok(DnsServiceEntry { hostname, service })
 }
 
+#[cfg(windows)]
+fn read_resolv_conf_servers() -> Vec<String> {
+    // Windows does not use `/etc/resolv.conf`; returning an empty list prevents
+    // `op_node_dns_udp_query` from dialing `127.0.0.1:53` and stalling for the
+    // full 5s DNS timeout when no local DNS resolver is running.
+    Vec::new()
+}
+
+#[cfg(not(windows))]
 fn read_resolv_conf_servers() -> Vec<String> {
     use std::io::Read as _;
     let Ok(file) = std::fs::File::open("/etc/resolv.conf") else {

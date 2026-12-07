@@ -3,14 +3,13 @@
 //! The fixture is shared verbatim with `vaeljs-lite-core/tests/chars.rs`. Both
 //! engines use the canonical `vael:chars` specifier as the import spelling and
 //! the registry key, so the two adapter tokens are the same value.
-#![cfg(feature = "vael-chars")]
 
 use std::fs;
 
 use vaeljs_core::Runtime;
 
 /// The same fixture the QuickJS runtime runs; see the file header for the tokens.
-const CONTRACT: &str = include_str!("../../vaeljs-builtins/tests/fixtures/chars_contract.js");
+const CONTRACT: &str = include_str!("../../../vaeljs-builtins/tests/fixtures/chars_contract.js");
 
 #[test]
 fn native_chars_exports_are_native_v8_functions() {

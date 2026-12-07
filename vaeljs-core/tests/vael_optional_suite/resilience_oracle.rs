@@ -1,5 +1,3 @@
-#![cfg(feature = "vael-resilience")]
-
 //! Rust-vs-JS differential oracle test suite comparing `neotales-retry` and
 //! `neotales-resilience` directly against live V8 execution of
 //! `vael:resilience` and `vael:resilience/http`.

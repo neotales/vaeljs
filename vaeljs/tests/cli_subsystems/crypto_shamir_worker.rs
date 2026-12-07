@@ -11,6 +11,7 @@ use vaeljs_core::Runtime;
 
 #[test]
 fn async_shamir_runs_on_a_blocking_worker_not_the_isolate_thread() {
+    let _guard = crate::lock_crypto_test();
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("main.js");
     fs::write(
