@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.9] - 2026-12-07
+
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.9` supersedes crates-only `v0.0.0-alpha.8` (which published 15/15 workspace crates to `crates.io` before `actions/attest@v4.2.2` rejected `cargo-cyclonedx@0.5.10` CycloneDX JSON missing `serialNumber` under `SOURCE_DATE_EPOCH`), delivering full matching 24-asset GitHub Release binaries, SLSA provenance + SPDX + both CycloneDX SBOM attestations, and 15/15 `crates.io` packages at `0.0.0-alpha.9`. No runtime or public API changes from `v0.0.0-alpha.8`.
+
+### Fixed
+
+- **CycloneDX SBOM Attestation & Schema Validation (`eng/generate-lite-sbom-ws.py`, `.github/workflows/release.yml`):**
+  - Added `eng/generate-lite-sbom-ws.py ensure-cdx-serial` to inject a deterministic RFC 4122 UUIDv5 `serialNumber` into both `vjs` and `vjs-lite` CycloneDX JSON SBOMs while preserving reproducible `SOURCE_DATE_EPOCH` timestamps.
+  - Added strict `jq` CycloneDX (`bomFormat`, `specVersion`, `serialNumber` UUID URN, component isolation) and SPDX (`spdxVersion`, `SPDXID`) schema assertions prior to SBOM attestation and GitHub Release publishing.
+
 ## [0.0.0-alpha.8] - 2026-12-07
 
 > **Alpha Pre-Release Notice:** `v0.0.0-alpha.8` expands `vjs` to **107 default built-in modules (`68 vael:*` + `39 node:*`; `110` with opt-in messaging)**, `vjs-lite` to **92 default built-in modules (`62 vael:*` + `30 node:*`)**, and `wasm32` to **32 `vael:*` modules** with `vael:env`, `vael:dotenv`, `vael:html`, pure-constant `vael:os`, uniform `vael:os/*` probes/facades, and 20 OS-native `vael:{win32,unix,linux,darwin,freebsd}/*` modules; introduces the `@neotales/types-vaeljs` ESM npm types package and OIDC publish workflow; achieves `0` open CodeQL/Dependabot alerts with `serde_json 1.0.157`; and lands CI/release Waves A–C speedups and hardening. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`.
@@ -296,7 +306,9 @@ Unpublished release tag superseded by [`0.0.0-alpha.3`](#000-alpha3---2026-12-03
 - Pre-release APIs across Rust crates and `vael:*` modules may change before `0.1.0` and `1.0.0`.
 - **Explicitly deferred beyond `0.0.0-alpha.0`:** crates.io publishing (`publish = false`), network DB drivers (Postgres, MySQL, MariaDB, and SQL Server remain feature-deferred), `vael:os/dirs`, `vael:fs/acl`, `vael:archive`, `vjs lsp`, and cute dragon mascot / logo assets.
 
-[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.7...HEAD
+[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.9...HEAD
+[0.0.0-alpha.9]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.8...v0.0.0-alpha.9
+[0.0.0-alpha.8]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.7...v0.0.0-alpha.8
 [0.0.0-alpha.7]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.6...v0.0.0-alpha.7
 [0.0.0-alpha.6]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.5...v0.0.0-alpha.6
 [0.0.0-alpha.5]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.4...v0.0.0-alpha.5
