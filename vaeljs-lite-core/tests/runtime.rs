@@ -110,6 +110,9 @@ fn expected_list() -> (String, usize) {
         entries.push(r#""vael:fs""#);
         entries.push(r#""vael:fs/acl""#);
     }
+    if cfg!(feature = "vael-html") {
+        entries.push(r#""vael:html""#);
+    }
     if cfg!(all(feature = "vael-linux", not(target_arch = "wasm32"))) {
         entries.push(r#""vael:linux/keyring""#);
         entries.push(r#""vael:linux/libsecret""#);

@@ -142,6 +142,8 @@ mod fs;
 #[cfg(feature = "vael-fs")]
 mod fs_acl;
 mod host_bridge;
+#[cfg(feature = "vael-html")]
+mod html;
 #[cfg(any(
     feature = "vael-archive",
     feature = "vael-crypto",
@@ -152,6 +154,7 @@ mod host_bridge;
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
+    feature = "vael-html",
     feature = "vael-os",
     feature = "vael-ssh",
     feature = "vael-template",

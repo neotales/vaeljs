@@ -1357,3 +1357,44 @@ for (const spec of ["vael:os/keyring", "vael:os/service"]) {
 "#)
     .expect("os facades absent");
 }
+
+#[test]
+#[cfg(feature = "vael-html")]
+fn html_is_present_when_its_feature_is_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (!list.includes("vael:html")) throw new Error("vael:html missing from list");
+if (list.includes("html")) throw new Error("bare html name listed");
+const reg = Vael.getBuiltInModule("vael:html");
+if (!reg || Object.getPrototypeOf(reg) !== null || !Object.isFrozen(reg)) {
+    throw new Error("vael:html must be frozen null-prototype");
+}
+if (Vael.getBuiltInModule("html") !== undefined) {
+    throw new Error("bare html accepted by registry");
+}
+const ns = await import("vael:html");
+if (ns === reg || "default" in ns || ns.parse !== reg.parse || ns.HtmlDocument !== reg.HtmlDocument) {
+    throw new Error("vael:html namespace/registry mismatch");
+}
+using doc = ns.parse("<p class='ok'>hello</p>");
+if (doc.querySelector("p.ok")?.textContent !== "hello") {
+    throw new Error("vael:html parse/querySelector failed");
+}
+"#)
+    .expect("html feature");
+}
+
+#[test]
+#[cfg(not(feature = "vael-html"))]
+fn html_is_absent_when_its_feature_is_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (list.includes("vael:html") || list.includes("html") || Vael.getBuiltInModule("vael:html") !== undefined) {
+    throw new Error("vael:html still present while disabled");
+}
+let imported = false;
+try { await import("vael:html"); imported = true; } catch {}
+if (imported) throw new Error("vael:html importable while disabled");
+"#)
+    .expect("html absent");
+}

@@ -663,8 +663,9 @@ mod darwin_backend {
             DarwinError::UnsupportedPlatform => ServiceError::UnsupportedPlatform,
             DarwinError::InvalidInput(m) => ServiceError::InvalidInput(m),
             DarwinError::NotFound => ServiceError::NotFound,
-            DarwinError::PermissionDenied(m) | DarwinError::InteractionRequired => {
-                ServiceError::PermissionDenied("launchd access denied")
+            DarwinError::PermissionDenied(m) => ServiceError::PermissionDenied(m),
+            DarwinError::InteractionRequired => {
+                ServiceError::PermissionDenied("macOS user interaction required")
             }
             DarwinError::LimitExceeded(_) => ServiceError::LimitExceeded,
             DarwinError::CommandFailed { exit_code, .. } => ServiceError::CommandFailed(exit_code),

@@ -743,3 +743,61 @@ assert(asyncCode === "VAEL_UNSUPPORTED_PLATFORM", `expected VAEL_UNSUPPORTED_PLA
         .run_virtual_file("/main.js")
         .expect("run_virtual_file");
 }
+
+#[cfg(all(feature = "virtual-fs", feature = "vael-html", feature = "vael-assert"))]
+#[test]
+fn virtual_fs_supports_vael_html_fully() {
+    use std::collections::BTreeMap;
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "/main.ts".to_owned(),
+        br#"
+import assert from "vael:assert";
+import { parse, parseFragment, HtmlDocument, HtmlElement, ClassList, HtmlError } from "vael:html";
+
+assert(Vael.getBuiltInModulesList().includes("vael:html"));
+const reg = Vael.getBuiltInModule("vael:html");
+assert(reg && reg.parse === parse);
+
+let disposedDoc: HtmlDocument | null = null;
+{
+    using doc = parse(
+        `<base href="/releases/"><main><table><tr><td class="ver">0.4.2 <span>latest</span></td><td><a class="dl" href="v0.4.2.tar.zst">dl</a></td></tr></table></main>`,
+        { baseUrl: "https://example.com/pkg/" },
+    );
+    disposedDoc = doc;
+    assert(doc instanceof HtmlDocument);
+    assert(doc.disposed === false);
+    assert(doc.baseURI === "https://example.com/releases/");
+    const td = doc.querySelector("td.ver")!;
+    assert(td instanceof HtmlElement);
+    assert(td.ownText.trim() === "0.4.2");
+    assert(td.classList instanceof ClassList);
+    assert([...td.classList].join(",") === "ver");
+    const link = doc.querySelector("a.dl")!;
+    assert(link.resolveUrl() === "https://example.com/releases/v0.4.2.tar.zst");
+}
+assert(disposedDoc !== null && disposedDoc.disposed === true);
+
+let errCode = "";
+try {
+    disposedDoc!.querySelector("a");
+} catch (err) {
+    assert(err instanceof HtmlError);
+    errCode = err.code;
+}
+assert(errCode === "VAEL_HTML_DISPOSED");
+
+using frag = parseFragment('<li class="row">1</li><li class="row">2</li>');
+assert(frag.querySelectorAll("li.row").length === 2);
+"#
+        .to_vec(),
+    );
+
+    let mut runtime =
+        Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files)).expect("runtime");
+    runtime
+        .run_virtual_file("/main.ts")
+        .expect("run_virtual_file");
+}

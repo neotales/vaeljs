@@ -387,6 +387,7 @@ mod tests {
             "vael:error",
             "vael:fmt",
             "vael:fs",
+            "vael:html",
             "vael:os",
             "vael:os/dirs",
             "vael:resilience",
@@ -1091,5 +1092,62 @@ console.log("wasm-darwin-plist-ok");
         }));
         assert_eq!(resp["ok"], true, "{resp}");
         assert_eq!(resp["stdout"], "wasm-darwin-plist-ok\n");
+    }
+
+    #[test]
+    fn html_scrapes_resolves_urls_and_disposes_in_playground() {
+        let resp = run_req(serde_json::json!({
+            "entry": "/main.ts",
+            "files": {
+                "/main.ts": r#"
+import assert from "vael:assert";
+import { parse, HtmlDocument, HtmlElement, HtmlError } from "vael:html";
+
+const info = { disposed: false };
+let captured: HtmlDocument | null = null;
+{
+    using doc = parse(
+        `<!DOCTYPE html>
+        <html>
+          <head><base href="/packages/vpack/" /></head>
+          <body>
+            <ul>
+              <li class="item"><div class="ver">0.4.2 <span>latest</span></div><a href="v0.4.2.tar.zst">dl</a></li>
+              <li class="item"><div class="ver">0.4.1 <span>old</span></div><a href="https://cdn.example.com/v0.4.1.tar.zst">dl</a></li>
+            </ul>
+          </body>
+        </html>`,
+        { baseUrl: "https://registry.vaeljs.dev/index.html" },
+    );
+    captured = doc;
+    assert(doc instanceof HtmlDocument);
+    const links = doc.querySelectorAll("li.item a");
+    assert(Array.isArray(links) && links.length === 2);
+    assert(links[0] instanceof HtmlElement);
+    assert(links[0].resolveUrl() === "https://registry.vaeljs.dev/packages/vpack/v0.4.2.tar.zst");
+    assert(links[1].resolveUrl() === "https://cdn.example.com/v0.4.1.tar.zst");
+
+    const vers = doc.querySelectorAll("li.item .ver");
+    assert(vers[0].ownText.trim() === "0.4.2");
+    assert(vers[1].ownText.trim() === "0.4.1");
+}
+info.disposed = captured!.disposed;
+assert(info.disposed === true);
+captured!.dispose(); // idempotent
+
+let code = "";
+try {
+    captured!.querySelector("a");
+} catch (err: any) {
+    assert(err instanceof HtmlError);
+    code = err.code;
+}
+assert(code === "VAEL_HTML_DISPOSED");
+console.log("wasm-html-ok");
+"#
+            }
+        }));
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["stdout"], "wasm-html-ok\n");
     }
 }

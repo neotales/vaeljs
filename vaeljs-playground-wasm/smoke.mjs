@@ -127,11 +127,16 @@ async function runSuite() {
     "vael:ansi",
     "vael:assert",
     "vael:crypto",
+    "vael:darwin/plist",
+    "vael:dotenv",
+    "vael:env",
     "vael:fmt",
     "vael:fs",
+    "vael:html",
     "vael:template",
     "vael:test",
     "vael:uuid",
+    "vael:win32/pe",
   ]) {
     assert.ok(info.modules.includes(modName), `missing module ${modName}`);
   }

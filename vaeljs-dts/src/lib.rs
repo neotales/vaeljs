@@ -10,13 +10,13 @@
 //! # Profiles
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
-//!   `console.{log,debug,info,warn,error}`, 70 `vael:*` built-in modules — 67 default
-//!   plus 3 opt-in messaging modules — and 39 `node:*` compatibility modules — 109
+//!   `console.{log,debug,info,warn,error}`, 71 `vael:*` built-in modules — 68 default
+//!   plus 3 opt-in messaging modules — and 39 `node:*` compatibility modules — 110
 //!   modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   61 `vael:*` built-in modules, and 30 `node:*` compatibility modules —
-//!   91 modules total).
+//!   62 `vael:*` built-in modules, and 30 `node:*` compatibility modules —
+//!   92 modules total).
 //!
 //! # Example
 //!
@@ -46,12 +46,12 @@ use std::path::{Component, Path, PathBuf};
 #[non_exhaustive]
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
-    /// methods, 70 `vael:*` built-ins — 67 default + 3 opt-in messaging — and
-    /// 39 `node:*` compatibility modules — 109 modules total).
+    /// methods, 71 `vael:*` built-ins — 68 default + 3 opt-in messaging — and
+    /// 39 `node:*` compatibility modules — 110 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 61 `vael:*` built-ins, and 30
-    /// `node:*` compatibility modules — 91 modules total).
+    /// `console.{log,debug,info,warn,error}`, 62 `vael:*` built-ins, and 30
+    /// `node:*` compatibility modules — 92 modules total).
     Lite,
 }
 
@@ -223,6 +223,7 @@ const VAEL_FREEBSD_JAILS_DTS: &str = include_str!("../types/vael/freebsd/jails.d
 const VAEL_FREEBSD_RC_DTS: &str = include_str!("../types/vael/freebsd/rc.d.ts");
 const VAEL_FS_DTS: &str = include_str!("../types/vael/fs.d.ts");
 const VAEL_FS_ACL_DTS: &str = include_str!("../types/vael/fs/acl.d.ts");
+const VAEL_HTML_DTS: &str = include_str!("../types/vael/html.d.ts");
 const VAEL_HTTP_DTS: &str = include_str!("../types/vael/http.d.ts");
 const VAEL_LINUX_KEYRING_DTS: &str = include_str!("../types/vael/linux/keyring.d.ts");
 const VAEL_LINUX_LIBSECRET_DTS: &str = include_str!("../types/vael/linux/libsecret.d.ts");
@@ -466,6 +467,11 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/fs/acl.d.ts",
         specifier: Some("vael:fs/acl"),
         content: VAEL_FS_ACL_DTS,
+    },
+    DtsFile {
+        path: "vael/html.d.ts",
+        specifier: Some("vael:html"),
+        content: VAEL_HTML_DTS,
     },
     DtsFile {
         path: "vael/http.d.ts",
@@ -999,6 +1005,11 @@ const LITE_FILES: &[DtsFile] = &[
         path: "vael/fs/acl.d.ts",
         specifier: Some("vael:fs/acl"),
         content: VAEL_FS_ACL_DTS,
+    },
+    DtsFile {
+        path: "vael/html.d.ts",
+        specifier: Some("vael:html"),
+        content: VAEL_HTML_DTS,
     },
     DtsFile {
         path: "vael/linux/keyring.d.ts",
@@ -1780,6 +1791,19 @@ const ENV_EXPORTS: ModuleExports = ModuleExports {
         "replacePath",
         "expand",
         "expandAsync",
+    ],
+    has_default: false,
+};
+
+const HTML_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:html",
+    exports: &[
+        "parse",
+        "parseFragment",
+        "HtmlDocument",
+        "HtmlElement",
+        "ClassList",
+        "HtmlError",
     ],
     has_default: false,
 };
@@ -3416,6 +3440,7 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     FREEBSD_RC_EXPORTS,
     FS_EXPORTS,
     FS_ACL_EXPORTS,
+    HTML_EXPORTS,
     HTTP_EXPORTS,
     LINUX_KEYRING_EXPORTS,
     LINUX_LIBSECRET_EXPORTS,
@@ -3523,6 +3548,7 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     FREEBSD_RC_EXPORTS,
     FS_EXPORTS,
     FS_ACL_EXPORTS,
+    HTML_EXPORTS,
     LINUX_KEYRING_EXPORTS,
     LINUX_LIBSECRET_EXPORTS,
     LINUX_MOUNTS_EXPORTS,

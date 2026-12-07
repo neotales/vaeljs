@@ -78,6 +78,7 @@ use rquickjs::{
         feature = "vael-exec",
         feature = "vael-fetch",
         feature = "vael-fs",
+        feature = "vael-html",
         feature = "vael-ssh",
         feature = "vael-win32",
         feature = "vael-win32-pe",
@@ -119,6 +120,7 @@ impl Drop for PropertyEnumGuard {
         feature = "vael-dotenv",
         feature = "vael-env",
         feature = "vael-fs",
+        feature = "vael-html",
         feature = "vael-os",
         feature = "vael-win32",
         feature = "vael-win32-pe",
@@ -159,6 +161,7 @@ pub(super) fn set_null_proto<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Resul
         feature = "vael-exec",
         feature = "vael-fetch",
         feature = "vael-fs",
+        feature = "vael-html",
         feature = "vael-os",
         feature = "vael-ssh",
         feature = "vael-win32",
@@ -282,6 +285,23 @@ pub(super) fn own_array_element<'js>(
         return Err(rquickjs::Error::Unknown);
     }
     own_data_property_by_atom(ctx, array.as_raw(), atom, accessor_msg)
+}
+
+/// Reads an own data property keyed by `key` from `object` without walking
+/// the prototype chain or invoking getters/proxy traps.
+#[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
+pub(super) fn own_data_property_by_value<'js>(
+    ctx: &Ctx<'js>,
+    object: qjs::JSValue,
+    key: &Value<'js>,
+    accessor_msg: &str,
+) -> Result<Option<Value<'js>>> {
+    let raw = ctx.as_raw().as_ptr();
+    let atom = unsafe { qjs::JS_ValueToAtom(raw, key.as_raw()) };
+    if atom == qjs::JS_ATOM_NULL {
+        return Err(rquickjs::Error::Unknown);
+    }
+    own_data_property_by_atom(ctx, object, atom, accessor_msg)
 }
 
 #[cfg(any(
@@ -740,6 +760,7 @@ pub(super) fn with_uint8_array_bytes_mut<'js, T>(
         feature = "vael-exec",
         feature = "vael-fetch",
         feature = "vael-fs",
+        feature = "vael-html",
         feature = "vael-ssh",
         feature = "vael-win32",
         feature = "vael-win32-pe",

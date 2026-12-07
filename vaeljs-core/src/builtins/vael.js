@@ -3720,6 +3720,7 @@
     // __VAEL_FETCH_IMPL__
     // __VAEL_FMT_IMPL__
     // __VAEL_FS_ACL_IMPL__
+    // __VAEL_HTML_IMPL__
     // __VAEL_TEMPLATE_IMPL__
     // __VAEL_UNIX_IMPL__
     // __VAEL_LINUX_IMPL__
@@ -3766,6 +3767,7 @@
         // __VAEL_FREEBSD_REGISTRY_ENTRIES__
         ["vael:fs", fs],
         ["vael:fs/acl", fsAcl],
+        // __VAEL_HTML_REGISTRY_ENTRY__
         // __VAEL_HTTP_REGISTRY_ENTRY__
         // __VAEL_LINUX_REGISTRY_ENTRIES__
         // __VAEL_NATS_REGISTRY_ENTRY__

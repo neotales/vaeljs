@@ -23,7 +23,7 @@ categories = ["compilers", "web-programming", "asynchronous"]
 # under `vael-slices`, so it is not embedded in a disabled binary. Features are
 # additive and unify across the dependency graph; this is surface selection,
 # not a sandbox.
-default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-http", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-slices", "vael-strings", "vael-template", "vael-unix", "vael-win32", "node-compat", "npm"]
+default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-slices", "vael-strings", "vael-template", "vael-unix", "vael-win32", "node-compat", "npm"]
 # The shared `vael:ansi` module backed by `vaeljs-builtins/ansi`.
 vael-ansi = ["vaeljs-builtins/ansi"]
 # The `vael:archive` hardened archive module (`tar`, `tar.gz`, `tar.zst`, `zip`)
@@ -61,6 +61,9 @@ vael-fetch = ["vaeljs-std/fetch", "dep:serde_json"]
 # `vael:fmt/strip-ansi-code`, `vael:fmt/bytes`, `vael:fmt/duration`) modules
 # backed by `vaeljs-builtins/fmt`.
 vael-fmt = ["vaeljs-builtins/fmt"]
+# The `vael:html` synchronous HTML5 parser, CSS selector query, and DOM
+# manipulation module backed by `vaeljs-std/html`. Opt-outable with `--no-default-features`.
+vael-html = ["vaeljs-std/html"]
 # The `vael:http` HTTP/1.1 server, router, static file, and cookie surface
 # backed by `vaeljs-std/http`, `hyper`, and `tokio`.
 vael-http = ["dep:http", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "vaeljs-std/http"]

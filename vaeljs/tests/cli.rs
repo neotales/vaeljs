@@ -1298,6 +1298,9 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
         expected_specifiers.extend(["vael:freebsd/jails", "vael:freebsd/rc"]);
     }
     expected_specifiers.extend(["vael:fs", "vael:fs/acl"]);
+    if cfg!(feature = "vael-html") {
+        expected_specifiers.push("vael:html");
+    }
     if cfg!(feature = "vael-http") {
         expected_specifiers.push("vael:http");
     }

@@ -51,6 +51,8 @@ fetch = [
 ]
 # Synchronous fail-closed filesystem and ACL/xattr core for `vael:fs` and `vael:fs/acl`.
 fs = ["dep:getrandom", "dep:libc", "dep:thiserror", "dep:windows-sys"]
+# Synchronous HTML5 parsing, CSS selector querying, and DOM manipulation core for `vael:html`.
+html = ["dep:dom_query", "dep:thiserror", "dep:url"]
 # Synchronous HTTP routing, static file resolution, cookie, and policy primitives for `vael:http`.
 http = ["dep:thiserror"]
 # Pure-Rust bounded XML and binary `bplist00` property list parser and serializer.
@@ -86,6 +88,7 @@ bcrypt = { workspace = true, optional = true }
 blake2 = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
 cbc = { workspace = true, optional = true }
+dom_query = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
@@ -180,6 +183,10 @@ required-features = ["fs"]
 [[test]]
 name = "fs_acl"
 required-features = ["fs"]
+
+[[test]]
+name = "html"
+required-features = ["html"]
 
 [[test]]
 name = "http"

@@ -1133,6 +1133,9 @@ fn vael_modules_help() -> String {
         modules.extend_from_slice(&["vael:freebsd/jails", "vael:freebsd/rc"]);
     }
     modules.extend_from_slice(&["vael:fs", "vael:fs/acl"]);
+    if cfg!(feature = "vael-html") {
+        modules.push("vael:html");
+    }
     if cfg!(feature = "vael-linux") {
         modules.extend_from_slice(&[
             "vael:linux/keyring",

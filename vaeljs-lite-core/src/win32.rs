@@ -30,6 +30,7 @@ use rquickjs::{
 use rquickjs::{
     Class, Constructor, JsLifetime, Persistent, TypedArray,
     class::{JsClass, Readable, Trace, Tracer},
+    function::This,
     qjs,
 };
 #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
@@ -70,7 +71,7 @@ use crate::native::{
     with_uint8_array_bytes_non_shared,
 };
 #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
-use crate::native::{make_coded_error, own_array_element};
+use crate::native::{make_coded_error, own_array_element, own_data_property_by_value};
 
 #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
@@ -1683,6 +1684,48 @@ mod host_modules {
         f(key)
     }
 
+    fn require_reg_key_receiver<'js>(
+        ctx: &Ctx<'js>,
+        this: &Value<'js>,
+        expected_id: u64,
+    ) -> Result<()> {
+        const MSG: &str = "RegistryKey method called on incompatible receiver";
+        if this.is_proxy() {
+            return Err(Exception::throw_type(ctx, MSG));
+        }
+        let Some(this_obj) = this.as_object() else {
+            return Err(Exception::throw_type(ctx, MSG));
+        };
+        let guard_sym = {
+            let state = ctx
+                .userdata::<crate::vael::VaelState>()
+                .ok_or(rquickjs::Error::Unknown)?;
+            let table = state.win32_reg_keys.borrow();
+            table
+                .guard_symbol
+                .as_ref()
+                .map(|p| p.clone().restore(ctx))
+                .transpose()?
+        };
+        let Some(guard_sym) = guard_sym else {
+            return Err(Exception::throw_type(ctx, MSG));
+        };
+        let Some(guard_val) = own_data_property_by_value(ctx, this_obj.as_raw(), &guard_sym, MSG)?
+        else {
+            return Err(Exception::throw_type(ctx, MSG));
+        };
+        let Some(guard_cls) = guard_val
+            .as_object()
+            .and_then(Class::<RegKeyGuard>::from_object)
+        else {
+            return Err(Exception::throw_type(ctx, MSG));
+        };
+        if guard_cls.borrow().id != expected_id {
+            return Err(Exception::throw_type(ctx, MSG));
+        }
+        Ok(())
+    }
+
     fn register_reg_key<'js>(ctx: &Ctx<'js>, key: RegistryKey) -> Result<Value<'js>> {
         let (inserted, dispose_sym, guard_sym) = {
             let state = ctx
@@ -1722,10 +1765,11 @@ mod host_modules {
         let close_slot = Arc::clone(&slot);
         let close_fn = Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, a: Rest<Value<'js>>| -> Result<()> {
+            move |ctx: Ctx<'js>, this: This<Value<'js>>, a: Rest<Value<'js>>| -> Result<()> {
                 if !a.0.is_empty() {
                     return Err(Exception::throw_type(&ctx, "close takes no arguments"));
                 }
+                require_reg_key_receiver(&ctx, &this.0, id)?;
                 if let Ok(mut guard) = close_slot.lock() {
                     let _ = guard.take();
                 }
@@ -1759,7 +1803,10 @@ mod host_modules {
             "getValue",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, a: Rest<Value<'js>>| -> Result<Value<'js>> {
+                move |ctx: Ctx<'js>,
+                      this: This<Value<'js>>,
+                      a: Rest<Value<'js>>|
+                      -> Result<Value<'js>> {
                     let slot = Arc::clone(&s);
                     catch_to_rejected_promise(&ctx, |ctx| {
                         if a.0.len() > 1 {
@@ -1768,6 +1815,7 @@ mod host_modules {
                                 "getValue takes at most 1 argument",
                             ));
                         }
+                        require_reg_key_receiver(ctx, &this.0, id)?;
                         let name = read_opt_str(
                             ctx,
                             a.0.first(),
@@ -1794,13 +1842,17 @@ mod host_modules {
             "getValueSync",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, a: Rest<Value<'js>>| -> Result<Value<'js>> {
+                move |ctx: Ctx<'js>,
+                      this: This<Value<'js>>,
+                      a: Rest<Value<'js>>|
+                      -> Result<Value<'js>> {
                     if a.0.len() > 1 {
                         return Err(Exception::throw_type(
                             &ctx,
                             "getValueSync takes at most 1 argument",
                         ));
                     }
+                    require_reg_key_receiver(&ctx, &this.0, id)?;
                     let name = read_opt_str(
                         &ctx,
                         a.0.first(),
@@ -1824,12 +1876,16 @@ mod host_modules {
             "setValue",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, a: Rest<Value<'js>>| -> Result<Value<'js>> {
+                move |ctx: Ctx<'js>,
+                      this: This<Value<'js>>,
+                      a: Rest<Value<'js>>|
+                      -> Result<Value<'js>> {
                     let slot = Arc::clone(&s);
                     catch_to_rejected_promise(&ctx, |ctx| {
                         if a.0.len() != 2 {
                             return Err(Exception::throw_type(ctx, "setValue takes 2 arguments"));
                         }
+                        require_reg_key_receiver(ctx, &this.0, id)?;
                         let name = read_opt_str(
                             ctx,
                             Some(&a.0[0]),
@@ -1854,13 +1910,14 @@ mod host_modules {
             "setValueSync",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, a: Rest<Value<'js>>| -> Result<()> {
+                move |ctx: Ctx<'js>, this: This<Value<'js>>, a: Rest<Value<'js>>| -> Result<()> {
                     if a.0.len() != 2 {
                         return Err(Exception::throw_type(
                             &ctx,
                             "setValueSync takes 2 arguments",
                         ));
                     }
+                    require_reg_key_receiver(&ctx, &this.0, id)?;
                     let name = read_opt_str(
                         &ctx,
                         Some(&a.0[0]),
@@ -1881,7 +1938,10 @@ mod host_modules {
             "deleteValue",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, a: Rest<Value<'js>>| -> Result<Value<'js>> {
+                move |ctx: Ctx<'js>,
+                      this: This<Value<'js>>,
+                      a: Rest<Value<'js>>|
+                      -> Result<Value<'js>> {
                     let slot = Arc::clone(&s);
                     catch_to_rejected_promise(&ctx, |ctx| {
                         if a.0.len() > 1 {
@@ -1890,6 +1950,7 @@ mod host_modules {
                                 "deleteValue takes at most 1 argument",
                             ));
                         }
+                        require_reg_key_receiver(ctx, &this.0, id)?;
                         let name = read_opt_str(
                             ctx,
                             a.0.first(),
@@ -1913,13 +1974,14 @@ mod host_modules {
             "deleteValueSync",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, a: Rest<Value<'js>>| -> Result<bool> {
+                move |ctx: Ctx<'js>, this: This<Value<'js>>, a: Rest<Value<'js>>| -> Result<bool> {
                     if a.0.len() > 1 {
                         return Err(Exception::throw_type(
                             &ctx,
                             "deleteValueSync takes at most 1 argument",
                         ));
                     }
+                    require_reg_key_receiver(&ctx, &this.0, id)?;
                     let name = read_opt_str(
                         &ctx,
                         a.0.first(),
@@ -1939,12 +2001,16 @@ mod host_modules {
             "listKeys",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, a: Rest<Value<'js>>| -> Result<Value<'js>> {
+                move |ctx: Ctx<'js>,
+                      this: This<Value<'js>>,
+                      a: Rest<Value<'js>>|
+                      -> Result<Value<'js>> {
                     let slot = Arc::clone(&s);
                     catch_to_rejected_promise(&ctx, |ctx| {
                         if !a.0.is_empty() {
                             return Err(Exception::throw_type(ctx, "listKeys takes no arguments"));
                         }
+                        require_reg_key_receiver(ctx, &this.0, id)?;
                         run_async(
                             ctx,
                             move || with_reg_slot(&slot, RegistryKey::list_keys),
@@ -1962,13 +2028,17 @@ mod host_modules {
             "listKeysSync",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, a: Rest<Value<'js>>| -> Result<Value<'js>> {
+                move |ctx: Ctx<'js>,
+                      this: This<Value<'js>>,
+                      a: Rest<Value<'js>>|
+                      -> Result<Value<'js>> {
                     if !a.0.is_empty() {
                         return Err(Exception::throw_type(
                             &ctx,
                             "listKeysSync takes no arguments",
                         ));
                     }
+                    require_reg_key_receiver(&ctx, &this.0, id)?;
                     let items = with_reg_slot(&s, RegistryKey::list_keys)
                         .map_err(|e| throw_win32_err(&ctx, &e))?;
                     strings_to_frozen_array(&ctx, &items)
@@ -1983,7 +2053,10 @@ mod host_modules {
             "listValues",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, a: Rest<Value<'js>>| -> Result<Value<'js>> {
+                move |ctx: Ctx<'js>,
+                      this: This<Value<'js>>,
+                      a: Rest<Value<'js>>|
+                      -> Result<Value<'js>> {
                     let slot = Arc::clone(&s);
                     catch_to_rejected_promise(&ctx, |ctx| {
                         if !a.0.is_empty() {
@@ -1992,6 +2065,7 @@ mod host_modules {
                                 "listValues takes no arguments",
                             ));
                         }
+                        require_reg_key_receiver(ctx, &this.0, id)?;
                         run_async(
                             ctx,
                             move || with_reg_slot(&slot, RegistryKey::list_values),
@@ -2009,13 +2083,17 @@ mod host_modules {
             "listValuesSync",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, a: Rest<Value<'js>>| -> Result<Value<'js>> {
+                move |ctx: Ctx<'js>,
+                      this: This<Value<'js>>,
+                      a: Rest<Value<'js>>|
+                      -> Result<Value<'js>> {
                     if !a.0.is_empty() {
                         return Err(Exception::throw_type(
                             &ctx,
                             "listValuesSync takes no arguments",
                         ));
                     }
+                    require_reg_key_receiver(&ctx, &this.0, id)?;
                     let items = with_reg_slot(&s, RegistryKey::list_values)
                         .map_err(|e| throw_win32_err(&ctx, &e))?;
                     named_reg_values_to_js(&ctx, &items)
@@ -2030,12 +2108,16 @@ mod host_modules {
             "stat",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, a: Rest<Value<'js>>| -> Result<Value<'js>> {
+                move |ctx: Ctx<'js>,
+                      this: This<Value<'js>>,
+                      a: Rest<Value<'js>>|
+                      -> Result<Value<'js>> {
                     let slot = Arc::clone(&s);
                     catch_to_rejected_promise(&ctx, |ctx| {
                         if !a.0.is_empty() {
                             return Err(Exception::throw_type(ctx, "stat takes no arguments"));
                         }
+                        require_reg_key_receiver(ctx, &this.0, id)?;
                         run_async(
                             ctx,
                             move || with_reg_slot(&slot, RegistryKey::stat),
@@ -2053,10 +2135,14 @@ mod host_modules {
             "statSync",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, a: Rest<Value<'js>>| -> Result<Value<'js>> {
+                move |ctx: Ctx<'js>,
+                      this: This<Value<'js>>,
+                      a: Rest<Value<'js>>|
+                      -> Result<Value<'js>> {
                     if !a.0.is_empty() {
                         return Err(Exception::throw_type(&ctx, "statSync takes no arguments"));
                     }
+                    require_reg_key_receiver(&ctx, &this.0, id)?;
                     let st = with_reg_slot(&s, RegistryKey::stat)
                         .map_err(|e| throw_win32_err(&ctx, &e))?;
                     key_stat_to_js(&ctx, &st)

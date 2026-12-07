@@ -70,6 +70,7 @@ bcrypt = { version = "0.19.3" }
 deno_ast = { version = "0.53.3", default-features = false, features = ["type_strip"] }
 deno_core = "0.413.0"
 deno_error = "0.7"
+dom_query = "0.30.0"
 # Engine-neutral Vael built-in source and metadata. Shared by the V8 and QuickJS
 # runtimes; it has no engine dependency. Each dependent selects modules through
 # its features.

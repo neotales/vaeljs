@@ -150,6 +150,27 @@ pub(super) struct VaelState {
     /// Frozen `vael:fs/acl` object, when `vael-fs` is enabled outside VFS mode.
     #[cfg(feature = "vael-fs")]
     pub(super) fs_acl: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:html` object, when `vael-html` is enabled.
+    #[cfg(feature = "vael-html")]
+    pub(super) html: Option<Persistent<Object<'static>>>,
+    /// Per-context bounded store of open HTML documents and node handles.
+    #[cfg(feature = "vael-html")]
+    pub(super) html_store: Rc<RefCell<vaeljs_std::html::HtmlStore>>,
+    /// Frozen `HtmlDocument.prototype`.
+    #[cfg(feature = "vael-html")]
+    pub(super) html_doc_proto: Option<Persistent<Object<'static>>>,
+    /// Frozen `HtmlElement.prototype`.
+    #[cfg(feature = "vael-html")]
+    pub(super) html_elem_proto: Option<Persistent<Object<'static>>>,
+    /// Frozen `ClassList.prototype`.
+    #[cfg(feature = "vael-html")]
+    pub(super) html_class_list_proto: Option<Persistent<Object<'static>>>,
+    /// Saved `(code, message) => new HtmlError(code, message)` factory.
+    #[cfg(feature = "vael-html")]
+    pub(super) html_error_factory: Option<Persistent<Function<'static>>>,
+    /// Saved `Array.prototype.values` intrinsic for `ClassList[Symbol.iterator]`.
+    #[cfg(feature = "vael-html")]
+    pub(super) html_array_values: Option<Persistent<Function<'static>>>,
     /// Shared virtual filesystem handle when `virtual-fs` is active.
     #[cfg(feature = "virtual-fs")]
     pub(super) virtual_fs: Option<Rc<RefCell<crate::virtual_fs::VirtualFs>>>,
@@ -537,6 +558,8 @@ pub(super) fn install<'js>(
     } else {
         None
     };
+    #[cfg(feature = "vael-html")]
+    let html_init = super::html::init(ctx)?;
     #[cfg(feature = "virtual-fs")]
     let virtual_fs_obj: Option<Object<'js>> = if in_virtual_fs {
         Some(super::virtual_fs::object(ctx)?)
@@ -831,6 +854,7 @@ pub(super) fn install<'js>(
             feature = "vael-fmt",
             feature = "vael-freebsd",
             feature = "vael-fs",
+            feature = "vael-html",
             feature = "vael-linux",
             feature = "vael-os",
             feature = "vael-os-facades",
@@ -976,6 +1000,11 @@ pub(super) fn install<'js>(
     #[cfg(feature = "vael-fs")]
     if fs_acl.is_some() {
         list.set(index, super::fs_acl::SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(feature = "vael-html")]
+    {
+        list.set(index, super::html::SPECIFIER)?;
         index += 1;
     }
     #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
@@ -1246,6 +1275,20 @@ pub(super) fn install<'js>(
         fs: fs.map(|fs| Persistent::save(ctx, fs)),
         #[cfg(feature = "vael-fs")]
         fs_acl: fs_acl.map(|fs_acl| Persistent::save(ctx, fs_acl)),
+        #[cfg(feature = "vael-html")]
+        html: Some(Persistent::save(ctx, html_init.module)),
+        #[cfg(feature = "vael-html")]
+        html_store: Rc::new(RefCell::new(vaeljs_std::html::HtmlStore::new())),
+        #[cfg(feature = "vael-html")]
+        html_doc_proto: Some(html_init.doc_proto),
+        #[cfg(feature = "vael-html")]
+        html_elem_proto: Some(html_init.elem_proto),
+        #[cfg(feature = "vael-html")]
+        html_class_list_proto: Some(html_init.class_list_proto),
+        #[cfg(feature = "vael-html")]
+        html_error_factory: Some(html_init.error_factory),
+        #[cfg(feature = "vael-html")]
+        html_array_values: Some(html_init.array_values),
         #[cfg(feature = "virtual-fs")]
         virtual_fs: virtual_fs.map(Rc::clone),
         #[cfg(feature = "virtual-fs")]
@@ -1930,6 +1973,13 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
         };
         return Ok(fs_acl.clone().restore(&ctx)?.into_value());
     }
+    #[cfg(feature = "vael-html")]
+    if name == super::html::SPECIFIER {
+        let Some(html) = state.html.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(html.clone().restore(&ctx)?.into_value());
+    }
     #[cfg(feature = "vael-os")]
     if name == super::os::SPECIFIER {
         let Some(os) = state.os.as_ref() else {
@@ -2312,6 +2362,8 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
     if !in_virtual_fs {
         specs.push(super::fs_acl::SPECIFIER);
     }
+    #[cfg(feature = "vael-html")]
+    specs.push(super::html::SPECIFIER);
     #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
     if !in_virtual_fs {
         specs.push(super::platform_os::linux::KEYRING_SPECIFIER);

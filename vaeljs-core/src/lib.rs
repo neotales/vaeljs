@@ -429,6 +429,8 @@ mod fetch;
 mod fs;
 mod fs_acl;
 mod host_bridge;
+#[cfg(feature = "vael-html")]
+mod html;
 #[cfg(feature = "vael-http")]
 mod http;
 // The transport-backed loader for the private JSR resolver. `Runtime::new` does

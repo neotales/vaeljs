@@ -28,7 +28,7 @@ categories = ["compilers", "web-programming"]
 # what the command advertises. Cargo features are additive and unify across the
 # dependency graph: a feature is present whenever any dependent enables it.
 # Selection is compile-time surface selection, not a sandbox.
-default = ["timers", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-console", "vael-crypto", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-fs", "vael-linux", "vael-os", "vael-os-facades", "vael-path", "vael-resilience", "vael-results", "vael-slices", "vael-ssh", "vael-strings", "vael-template", "vael-test", "vael-unix", "vael-uuid", "vael-win32", "node-compat", "typescript", "remote", "npm"]
+default = ["timers", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-console", "vael-crypto", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-fs", "vael-html", "vael-linux", "vael-os", "vael-os-facades", "vael-path", "vael-resilience", "vael-results", "vael-slices", "vael-ssh", "vael-strings", "vael-template", "vael-test", "vael-unix", "vael-uuid", "vael-win32", "node-compat", "typescript", "remote", "npm"]
 # Zero-Tokio native `TimerQueue` backing `vael:concurrency` (`sleep`, `timeout`)
 # and `vael:resilience` on non-`wasm32` targets.
 timers = []
@@ -96,6 +96,10 @@ vael-freebsd = ["dep:vaeljs-std", "vaeljs-std/freebsd"]
 # `vaeljs-std/fs` (and its fallible `getrandom` dependency); `--no-default-features`
 # keeps all of them out.
 vael-fs = ["dep:vaeljs-std", "vaeljs-std/fs"]
+# The shared `html` (`vael:html`) synchronous HTML5 parser, CSS selector query,
+# and DOM manipulation module backed by `vaeljs-std/html` (zero Tokio/C deps;
+# works on wasm32 and virtual-fs). `--no-default-features` keeps it out.
+vael-html = ["dep:vaeljs-std", "vaeljs-std/html"]
 # All 4 `vael:linux/*` modules backed by `vaeljs-std/linux` (zero Tokio; async
 # ops use `HostReactor`).
 vael-linux = ["dep:vaeljs-std", "vaeljs-std/linux", "dep:zeroize"]
@@ -254,6 +258,7 @@ required-features = [
     "vael-fmt",
     "vael-freebsd",
     "vael-fs",
+    "vael-html",
     "vael-linux",
     "vael-os",
     "vael-os-facades",

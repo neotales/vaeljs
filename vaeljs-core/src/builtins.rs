@@ -276,6 +276,16 @@ const FETCH_REGISTRY_TOKEN: &str = "// __VAEL_FETCH_REGISTRY_ENTRY__";
 #[cfg(feature = "vael-fetch")]
 const FETCH_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/fetch.js"), "\n)");
 
+/// The marker replaced with the `html` implementation source.
+const HTML_IMPL_TOKEN: &str = "// __VAEL_HTML_IMPL__";
+
+/// The marker replaced with the `html` registry entry.
+const HTML_REGISTRY_TOKEN: &str = "// __VAEL_HTML_REGISTRY_ENTRY__";
+
+/// The `vael:html` factory source, compiled in only when `vael-html` is enabled.
+#[cfg(feature = "vael-html")]
+const HTML_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/html.js"), "\n)");
+
 /// The marker replaced with the `http` implementation source.
 const HTTP_IMPL_TOKEN: &str = "// __VAEL_HTTP_IMPL__";
 
@@ -598,6 +608,18 @@ pub(crate) fn vael_shim() -> String {
     let shim = shim
         .replace(FETCH_IMPL_TOKEN, "")
         .replace(FETCH_REGISTRY_TOKEN, "");
+
+    #[cfg(feature = "vael-html")]
+    let shim = shim
+        .replace(
+            HTML_IMPL_TOKEN,
+            &format!("const htmlMod = (\n{HTML_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"),
+        )
+        .replace(HTML_REGISTRY_TOKEN, "[\"vael:html\", htmlMod],");
+    #[cfg(not(feature = "vael-html"))]
+    let shim = shim
+        .replace(HTML_IMPL_TOKEN, "")
+        .replace(HTML_REGISTRY_TOKEN, "");
 
     #[cfg(feature = "vael-http")]
     let shim = shim
@@ -1113,6 +1135,17 @@ pub(crate) const FETCH_SPECIFIER: &str = vaeljs_std::fetch::MODULE_SPECIFIER;
 #[cfg(feature = "vael-fetch")]
 const FETCH_MODULE: &str = include_str!("builtins/fetch.esm.js");
 
+/// The canonical module specifier for the `html` built-in.
+///
+/// Only `vael:html` resolves to this URL. With `vael-html` off, the specifier is
+/// absent from the name and source tables and the loader rejects it.
+#[cfg(feature = "vael-html")]
+pub(crate) const HTML_SPECIFIER: &str = vaeljs_std::html::MODULE_SPECIFIER;
+
+/// The ECMAScript module source served for [`HTML_SPECIFIER`].
+#[cfg(feature = "vael-html")]
+const HTML_MODULE: &str = include_str!("builtins/html.esm.js");
+
 /// The canonical module specifier for the `fmt` built-in.
 #[cfg(feature = "vael-fmt")]
 pub(crate) const FMT_SPECIFIER: &str = vaeljs_builtins::fmt::SPECIFIER;
@@ -1577,6 +1610,8 @@ const BUILTINS: &[(&str, &str)] = &[
     ("freebsd/rc", FREEBSD_RC_SPECIFIER),
     ("fs", FS_SPECIFIER),
     ("fs/acl", FS_ACL_SPECIFIER),
+    #[cfg(feature = "vael-html")]
+    ("html", HTML_SPECIFIER),
     #[cfg(feature = "vael-http")]
     ("http", HTTP_SPECIFIER),
     #[cfg(feature = "vael-linux")]
@@ -1738,6 +1773,8 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         FREEBSD_RC_SPECIFIER => Some(FREEBSD_RC_MODULE),
         FS_SPECIFIER => Some(FS_MODULE),
         FS_ACL_SPECIFIER => Some(FS_ACL_MODULE),
+        #[cfg(feature = "vael-html")]
+        HTML_SPECIFIER => Some(HTML_MODULE),
         #[cfg(feature = "vael-http")]
         HTTP_SPECIFIER => Some(HTTP_MODULE),
         #[cfg(feature = "vael-linux")]
@@ -1852,13 +1889,13 @@ mod tests {
         DOTENV_REGISTRY_TOKEN, ENV_IMPL_TOKEN, ENV_REGISTRY_TOKEN, ERROR_IMPL_TOKEN,
         ERROR_REGISTRY_TOKEN, EXEC_IMPL_TOKEN, EXEC_REGISTRY_TOKEN, FETCH_IMPL_TOKEN,
         FETCH_REGISTRY_TOKEN, FMT_IMPL_TOKEN, FMT_REGISTRY_TOKEN, FREEBSD_IMPL_TOKEN,
-        FREEBSD_REGISTRY_TOKEN, FS_ACL_IMPL_TOKEN, LINUX_IMPL_TOKEN, LINUX_REGISTRY_TOKEN,
-        NATIVE_ENTRIES_TOKEN, NATIVE_STRINGS_TOKEN, OS_FACADES_IMPL_TOKEN,
-        OS_FACADES_KEYRING_REGISTRY_TOKEN, OS_FACADES_SERVICE_REGISTRY_TOKEN, PATH_IMPL_TOKEN,
-        RESILIENCE_IMPL_TOKEN, RESILIENCE_REGISTRY_TOKEN, RESULTS_IMPL_TOKEN,
-        RESULTS_REGISTRY_TOKEN, SLICES_IMPL_TOKEN, SLICES_REGISTRY_TOKEN, TEMPLATE_IMPL_TOKEN,
-        TEMPLATE_REGISTRY_TOKEN, TEST_IMPL_TOKEN, UNIX_IMPL_TOKEN, UNIX_REGISTRY_TOKEN,
-        WIN32_IMPL_TOKEN, WIN32_REGISTRY_TOKEN,
+        FREEBSD_REGISTRY_TOKEN, FS_ACL_IMPL_TOKEN, HTML_IMPL_TOKEN, HTML_REGISTRY_TOKEN,
+        LINUX_IMPL_TOKEN, LINUX_REGISTRY_TOKEN, NATIVE_ENTRIES_TOKEN, NATIVE_STRINGS_TOKEN,
+        OS_FACADES_IMPL_TOKEN, OS_FACADES_KEYRING_REGISTRY_TOKEN,
+        OS_FACADES_SERVICE_REGISTRY_TOKEN, PATH_IMPL_TOKEN, RESILIENCE_IMPL_TOKEN,
+        RESILIENCE_REGISTRY_TOKEN, RESULTS_IMPL_TOKEN, RESULTS_REGISTRY_TOKEN, SLICES_IMPL_TOKEN,
+        SLICES_REGISTRY_TOKEN, TEMPLATE_IMPL_TOKEN, TEMPLATE_REGISTRY_TOKEN, TEST_IMPL_TOKEN,
+        UNIX_IMPL_TOKEN, UNIX_REGISTRY_TOKEN, WIN32_IMPL_TOKEN, WIN32_REGISTRY_TOKEN,
     };
     use deno_core::url::Url;
 
@@ -1959,6 +1996,8 @@ mod tests {
         assert!(!shim.contains(EXEC_REGISTRY_TOKEN));
         assert!(!shim.contains(FETCH_IMPL_TOKEN));
         assert!(!shim.contains(FETCH_REGISTRY_TOKEN));
+        assert!(!shim.contains(HTML_IMPL_TOKEN));
+        assert!(!shim.contains(HTML_REGISTRY_TOKEN));
         assert!(!shim.contains(TEMPLATE_IMPL_TOKEN));
         assert!(!shim.contains(TEMPLATE_REGISTRY_TOKEN));
         assert!(!shim.contains(UNIX_IMPL_TOKEN));

@@ -19,7 +19,7 @@ name = "vjs"
 path = "src/main.rs"
 
 [features]
-default = ["vael-ansi", "vael-archive", "vael-concurrency", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-http", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-template", "vael-unix", "vael-win32", "node-compat", "npm"]
+default = ["vael-ansi", "vael-archive", "vael-concurrency", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-template", "vael-unix", "vael-win32", "node-compat", "npm"]
 # Enables `vael:ansi` in `vaeljs-core`. Opt-outable with `--no-default-features`.
 vael-ansi = ["vaeljs-core/vael-ansi"]
 # Enables `vael:archive` in `vaeljs-core`. Opt-outable with `--no-default-features`.
@@ -46,6 +46,8 @@ vael-exec = ["vaeljs-core/vael-exec"]
 vael-fetch = ["vaeljs-core/vael-fetch"]
 # Enables `vael:fmt` in `vaeljs-core`. Opt-outable with `--no-default-features`.
 vael-fmt = ["vaeljs-core/vael-fmt"]
+# Enables `vael:html` in `vaeljs-core`. Opt-outable with `--no-default-features`.
+vael-html = ["vaeljs-core/vael-html"]
 # Enables `vael:http` in `vaeljs-core`. Opt-outable with `--no-default-features`.
 vael-http = ["vaeljs-core/vael-http"]
 # Opt-in messaging clients (`vael:redis`, `vael:nats`, `vael:amqp`) in `vaeljs-core`.

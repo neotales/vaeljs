@@ -231,6 +231,10 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
     if name == crate::fs_acl::SPECIFIER {
         return Some(crate::fs_acl::SPECIFIER);
     }
+    #[cfg(feature = "vael-html")]
+    if name == crate::html::SPECIFIER {
+        return Some(crate::html::SPECIFIER);
+    }
     #[cfg(feature = "vael-os")]
     if name == crate::os::SPECIFIER {
         return Some(crate::os::SPECIFIER);
@@ -1477,6 +1481,10 @@ impl Loader for FileLoader {
                 ));
             }
             return Module::declare_def::<crate::fs_acl::FsAclModule, _>(ctx.clone(), name);
+        }
+        #[cfg(feature = "vael-html")]
+        if name == crate::html::SPECIFIER {
+            return Module::declare_def::<crate::html::HtmlModule, _>(ctx.clone(), name);
         }
         #[cfg(feature = "vael-os")]
         if name == crate::os::SPECIFIER {

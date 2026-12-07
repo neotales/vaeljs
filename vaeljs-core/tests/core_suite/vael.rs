@@ -72,6 +72,9 @@ fn expected_specifiers() -> String {
         entries.extend(["vael:freebsd/jails", "vael:freebsd/rc"]);
     }
     entries.extend(["vael:fs", "vael:fs/acl"]);
+    if cfg!(feature = "vael-html") {
+        entries.push("vael:html");
+    }
     if cfg!(feature = "vael-http") {
         entries.push("vael:http");
     }

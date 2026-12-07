@@ -18,6 +18,7 @@
 //! * `fetch` -> [`fetch`] (`vael:fetch`)
 //! * `freebsd` -> [`freebsd`] (`vael:freebsd/jails`, `vael:freebsd/rc`)
 //! * `fs` -> [`fs`] (`vael:fs`, `vael:fs/acl`)
+//! * `html` -> [`html`] (`vael:html`)
 //! * `http` -> [`http`] (`vael:http`)
 //! * `linux` -> [`linux`] (`vael:linux/libsecret`, `vael:linux/keyring`, `vael:linux/systemd`, `vael:linux/mounts`)
 //! * `os` -> [`os`] (`vael:os`, `vael:os/dirs`)
@@ -66,6 +67,10 @@ pub mod freebsd;
 
 #[cfg(feature = "fs")]
 pub mod fs;
+
+#[cfg(feature = "html")]
+#[forbid(unsafe_code)]
+pub mod html;
 
 #[cfg(feature = "http")]
 #[forbid(unsafe_code)]

@@ -86,6 +86,15 @@ skip = [
   { name = "phf", version = "0.11.3" },
   { name = "phf_shared", version = "0.11.3" },
 
+  # dom_query 0.30.0 (cssparser/web_atoms/bit-set) vs deno_core / swc / yasna / neotales-tokio-postgres:
+  { name = "bit-set", version = "0.8.0" },
+  { name = "bit-vec", version = "0.8.0" },
+  { name = "bit-vec", version = "0.9.1" },
+  { name = "phf", version = "0.13.1" },
+  { name = "phf_shared", version = "0.13.1" },
+  { name = "phf_generator", version = "0.11.3" },
+  { name = "phf_macros", version = "0.11.3" },
+
   # PKI / TLS / platform splits:
   # ureq 2.12.1 compat shim re-exporting webpki-roots 1.0.12 (no duplicate root store).
   { name = "webpki-roots", version = "0.26.11" },

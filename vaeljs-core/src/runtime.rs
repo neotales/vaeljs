@@ -1053,6 +1053,8 @@ impl Runtime {
         extensions.push(crate::exec::vaeljs_exec::init());
         #[cfg(feature = "vael-fetch")]
         extensions.push(crate::fetch::vaeljs_fetch::init());
+        #[cfg(feature = "vael-html")]
+        extensions.push(crate::html::vaeljs_html::init());
         #[cfg(feature = "vael-http")]
         extensions.push(crate::http::vaeljs_http::init());
         #[cfg(feature = "vael-resilience")]

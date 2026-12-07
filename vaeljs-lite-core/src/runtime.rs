@@ -3053,6 +3053,10 @@ impl Drop for Runtime {
                 if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
                     state.win32_reg_keys.borrow_mut().clear();
                 }
+                #[cfg(feature = "vael-html")]
+                if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
+                    *state.html_store.borrow_mut() = vaeljs_std::html::HtmlStore::new();
+                }
                 let _ = ctx.remove_userdata::<crate::host_bridge::HostBridgeUserdata>();
                 let _ = ctx.remove_userdata::<crate::vael::VaelState>();
             });
