@@ -3325,7 +3325,6 @@
     // __VAEL_FS_ACL_IMPL__
     // __VAEL_TEMPLATE_IMPL__
 
-    const testCore = Deno.core;
     // __VAEL_TEST_IMPL__
     const testModule = testHarness.module;
     const testEnsureHandler = testHarness.ensureHandler;

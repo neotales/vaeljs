@@ -330,7 +330,7 @@ pub(crate) fn vael_shim() -> String {
         .replace(
             TEST_IMPL_TOKEN,
             &format!(
-                "const coreIsPromise = testCore.isPromise;\n    const coreCreateTimer = testCore.createTimer;\n    const coreCancelTimer = testCore.cancelTimer;\n    const testHarness = (\n{}\n)({{\n        isNativePromise: coreIsPromise,\n        observePromise: cryptoOps.op_vael_assert_observe_promise,\n        print: testCore.print,\n        createTimer: coreCreateTimer,\n        cancelTimer: coreCancelTimer,\n        setUnhandledRejectionHandler: testCore.setUnhandledPromiseRejectionHandler,\n        eventLoopHasMoreWork: testCore.eventLoopHasMoreWork,\n    }});",
+                "const testCore = Deno.core;\n    const coreIsPromise = testCore.isPromise;\n    const coreCreateTimer = testCore.createTimer;\n    const coreCancelTimer = testCore.cancelTimer;\n    const testHarness = (\n{}\n)({{\n        isNativePromise: coreIsPromise,\n        observePromise: cryptoOps.op_vael_assert_observe_promise,\n        print: testCore.print,\n        createTimer: coreCreateTimer,\n        cancelTimer: coreCancelTimer,\n        setUnhandledRejectionHandler: testCore.setUnhandledPromiseRejectionHandler,\n        eventLoopHasMoreWork: testCore.eventLoopHasMoreWork,\n    }});",
                 vaeljs_builtins::test::FACTORY_SOURCE,
             ),
         )
