@@ -1,5 +1,4 @@
-// codeql[js/useless-expression]
-(function installVaelFmt(host) {
+function installVaelFmt(host) {
     "use strict";
 
     const NativeError = Error;
@@ -1567,4 +1566,4 @@
     bundle["vael:fmt/duration"] = freeze(durationMod);
 
     return freeze(bundle);
-})
+}

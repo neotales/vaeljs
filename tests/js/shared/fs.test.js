@@ -455,7 +455,6 @@ test("argument count, type validation, options validation, and detached Uint8Arr
 
 test("resizable ArrayBuffer Uint8Array views handle grow, shrink, valid empty, and OOB", () => {
     withTempDir((dir) => {
-        // codeql[js/superfluous-trailing-arguments]
         const rab = new ArrayBuffer(4, { maxByteLength: 16 });
         const tracked = new Uint8Array(rab);
         tracked.set([10, 20, 30, 40]);

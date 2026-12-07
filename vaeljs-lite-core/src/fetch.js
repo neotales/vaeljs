@@ -1,5 +1,4 @@
-// codeql[js/useless-expression]
-(function createVaelFetch(host) {
+function createVaelFetch(host) {
     "use strict";
 
     const makeError = Error;
@@ -376,4 +375,4 @@
     defineOwn(mod, "fetch", fetch, true, false);
     defineOwn(mod, "fetchSync", fetchSync, true, false);
     return freeze(mod);
-})
+}

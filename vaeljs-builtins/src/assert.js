@@ -1,5 +1,4 @@
-// codeql[js/useless-expression]
-(function createVaelAssert(host) {
+function createVaelAssert(host) {
     "use strict";
 
     // `assert` is a small assertion surface inspired by Node's `assert/strict`
@@ -1436,4 +1435,4 @@
     defineField(assert, "doesNotReject", doesNotReject);
     freeze(assert);
     return assert;
-})
+}

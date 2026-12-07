@@ -29,7 +29,7 @@ pub const EXPORTS: &[&str] = &[
 
 /// Factory expression `(function createVaelAssert(host) { ... })` returning the
 /// frozen callable `assert` module object.
-pub const FACTORY_SOURCE: &str = include_str!("assert.js");
+pub const FACTORY_SOURCE: &str = concat!("(\n", include_str!("assert.js"), "\n)");
 
 /// ECMAScript module source re-exporting `Vael.getBuiltInModule("vael:assert")`.
 pub const ESM_SOURCE: &str = include_str!("assert.esm.js");

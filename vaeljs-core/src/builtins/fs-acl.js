@@ -1,6 +1,5 @@
 // The `vael:fs/acl` built-in module factory, evaluated inside `vael.js`.
-// codeql[js/useless-expression]
-(function createVaelFsAcl(deps) {
+function createVaelFsAcl(deps) {
     "use strict";
 
     const ops = deps.ops;
@@ -139,4 +138,4 @@
         setModeSync,
         setXattrSync,
     });
-})
+}

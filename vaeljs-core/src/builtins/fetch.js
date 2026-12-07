@@ -1,7 +1,6 @@
 // The `vael:fetch` built-in module factory, evaluated inside `vael.js` only when
 // the `vael-fetch` Cargo feature is enabled.
-// codeql[js/useless-expression]
-(function createVaelFetch(deps) {
+function createVaelFetch(deps) {
     "use strict";
 
     const ops = deps.ops;
@@ -371,4 +370,4 @@
         fetch,
         fetchSync,
     });
-})
+}

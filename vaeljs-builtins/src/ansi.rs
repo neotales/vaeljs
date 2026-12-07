@@ -116,7 +116,7 @@ pub const EXPORTS: &[&str] = &[
 
 /// Factory expression `(function installVaelAnsi(host) { ... })` returning the
 /// frozen `vael:ansi` module object.
-pub const INSTALLER_SOURCE: &str = include_str!("ansi.js");
+pub const INSTALLER_SOURCE: &str = concat!("(\n", include_str!("ansi.js"), "\n)");
 
 /// ECMAScript module source re-exporting `Vael.getBuiltInModule("vael:ansi")`.
 pub const ESM_SOURCE: &str = include_str!("ansi.esm.js");

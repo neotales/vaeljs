@@ -37,7 +37,7 @@ pub const EXPORTS: &[&str] = &[
 
 /// Factory expression `(function installVaelConcurrency(host) { ... })`
 /// returning the frozen `vael:concurrency` module object.
-pub const INSTALLER_SOURCE: &str = include_str!("concurrency.js");
+pub const INSTALLER_SOURCE: &str = concat!("(\n", include_str!("concurrency.js"), "\n)");
 
 /// ECMAScript module source re-exporting `Vael.getBuiltInModule("vael:concurrency")`.
 pub const ESM_SOURCE: &str = include_str!("concurrency.esm.js");

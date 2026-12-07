@@ -15,7 +15,7 @@ pub const EXPORTS: &[&str] = &["log", "debug", "info", "warn", "error", "default
 
 /// Factory expression `(function installVaelConsole(host) { ... })` installing
 /// the five formatted console methods onto `host.target`.
-pub const INSTALLER_SOURCE: &str = include_str!("console.js");
+pub const INSTALLER_SOURCE: &str = concat!("(\n", include_str!("console.js"), "\n)");
 
 /// ECMAScript module source re-exporting `Vael.getBuiltInModule("vael:console")`.
 pub const ESM_SOURCE: &str = include_str!("console.esm.js");

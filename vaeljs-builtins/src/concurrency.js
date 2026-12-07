@@ -1,5 +1,4 @@
-// codeql[js/useless-expression]
-(function installVaelConcurrency(host) {
+function installVaelConcurrency(host) {
     "use strict";
 
     const NativeError = Error;
@@ -2448,4 +2447,4 @@
     mod.sleep = freeze(sleep);
     mod.timeout = freeze(timeout);
     return freeze(mod);
-})
+}

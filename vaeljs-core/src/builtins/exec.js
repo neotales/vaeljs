@@ -1,7 +1,6 @@
 // The `vael:exec` built-in module factory, evaluated inside `vael.js` only when
 // the `vael-exec` Cargo feature is enabled.
-// codeql[js/useless-expression]
-(function createVaelExec(deps) {
+function createVaelExec(deps) {
     "use strict";
 
     const ops = deps.ops;
@@ -1453,4 +1452,4 @@
         whichAllSync,
         whichSync,
     });
-})
+}

@@ -69,26 +69,10 @@
 (() => {
     "use strict";
 
-    const MAX_CODE_POINT = 0x10ffff;
-    const SURROGATE_MIN = 0xd800;
-    const SURROGATE_MAX = 0xdfff;
-    const ASCII_MAX = 0x7f;
-    const LATIN1_MAX = 0xff;
-
     // Capture the built-ins used below so later replacements in the same realm
     // do not change classification. This is not isolation from code that
     // replaced them before this script ran, and it is not a sandbox.
-    const isInteger = Number.isInteger;
     const fromCharCode = String.fromCharCode;
-    const toWellFormed =
-        typeof String.prototype.toWellFormed === "function"
-            ? String.prototype.toWellFormed
-            : null;
-    // Capture `exec`, not `test`. `RegExp.prototype.test` looks up `this.exec`
-    // dynamically, so replacing `RegExp.prototype.exec` would change what the
-    // predicates answer or make them throw. The captured intrinsic does not
-    // consult that mutable property.
-    const regexpExec = Function.prototype.call.bind(RegExp.prototype.exec);
     const lowerCase = Function.prototype.call.bind(String.prototype.toLowerCase);
     // Look up modules through a bound intrinsic, not `modules.get`. A dynamic
     // property lookup would consult the mutable `Map.prototype.get`, letting
@@ -102,9 +86,6 @@
     const makeRangeError = RangeError;
     const defineProperty = Object.defineProperty;
     const freeze = Object.freeze;
-    const objectKeys = Object.keys;
-    const arrayIsArray = Array.isArray;
-    const arrayIncludes = Function.prototype.call.bind(Array.prototype.includes);
     // The stdio module builds and reads typed arrays without consulting mutable
     // globals or prototype methods. These captures are not isolation from code
     // that replaced them before this script ran.
@@ -137,10 +118,6 @@
     // evaluation means a later replacement does not change those modules. This
     // is not isolation from code that replaced an intrinsic before this script
     // ran, and it is not a sandbox.
-    const makeRegExp = RegExp;
-    const stringSlice = Function.prototype.call.bind(String.prototype.slice);
-    const setAdd = Function.prototype.call.bind(Set.prototype.add);
-    const setHas = Function.prototype.call.bind(Set.prototype.has);
     const mapSet = Function.prototype.call.bind(Map.prototype.set);
 
     // The host ops for `crypto` are captured now, before user code runs. Later
@@ -3335,9 +3312,6 @@
     // This block is evaluated inside the `vael.js` IIFE before user code. It is
     // wrapped in its own scope so its captured intrinsics do not collide with the
     // other built-in modules.
-    const pathOps = Deno.core.ops;
-    // Capture the op functions once before user code runs; replacing a
-    // property on `Deno.core.ops` later must not change what path calls.
     // __VAEL_PATH_IMPL__
 
     // __VAEL_ASSERT_IMPL__
@@ -3352,9 +3326,6 @@
     // __VAEL_TEMPLATE_IMPL__
 
     const testCore = Deno.core;
-    const coreIsPromise = testCore.isPromise;
-    const coreCreateTimer = testCore.createTimer;
-    const coreCancelTimer = testCore.cancelTimer;
     // __VAEL_TEST_IMPL__
     const testModule = testHarness.module;
     const testEnsureHandler = testHarness.ensureHandler;

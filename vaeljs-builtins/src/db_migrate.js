@@ -1,5 +1,4 @@
-// codeql[js/useless-expression]
-(function installVaelDbMigrate(host) {
+function installVaelDbMigrate(host) {
     "use strict";
 
     if (!host || typeof host !== "object") {
@@ -135,4 +134,4 @@
         reconcile,
         flatten,
     });
-})
+}

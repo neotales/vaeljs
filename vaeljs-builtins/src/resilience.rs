@@ -39,7 +39,7 @@ pub const HTTP_EXPORTS: &[&str] = &["mayRetryMethod", "retryAfter", "retryStatus
 /// Factory expression `(function installVaelResilience(host) { ... })`
 /// returning a frozen map from each `vael:resilience*` specifier to its
 /// frozen module object.
-pub const INSTALLER_SOURCE: &str = include_str!("resilience.js");
+pub const INSTALLER_SOURCE: &str = concat!("(\n", include_str!("resilience.js"), "\n)");
 
 /// ECMAScript module source re-exporting `Vael.getBuiltInModule("vael:resilience")`.
 pub const ESM_SOURCE: &str = include_str!("resilience.esm.js");

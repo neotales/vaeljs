@@ -1,7 +1,6 @@
 // The `vael:archive` built-in module factory, evaluated inside `vael.js` only
 // when the `vael-archive` Cargo feature is enabled.
-// codeql[js/useless-expression]
-(function createVaelArchive(deps) {
+function createVaelArchive(deps) {
     "use strict";
 
     const ops = deps.ops;
@@ -155,4 +154,4 @@
         readEntrySync,
         unpackBytesSync,
     });
-})
+}

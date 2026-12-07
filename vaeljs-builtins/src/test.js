@@ -1,5 +1,4 @@
-// codeql[js/useless-expression]
-(function createVaelTest(host) {
+function createVaelTest(host) {
     "use strict";
 
     // The `test` built-in module.
@@ -874,4 +873,4 @@
         module: testModule,
         ensureHandler: testEnsureHandler,
     };
-})
+}

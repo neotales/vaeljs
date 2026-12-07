@@ -1,5 +1,4 @@
-// codeql[js/useless-expression]
-(function installVaelConsole(host) {
+function installVaelConsole(host) {
     "use strict";
 
     // Shared `console` formatter and method installer for both V8 (`vaeljs`) and
@@ -105,4 +104,4 @@
     target.warn = writer(true);
     target.error = writer(true);
     return target;
-})
+}

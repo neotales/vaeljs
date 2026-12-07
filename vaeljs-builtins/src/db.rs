@@ -45,11 +45,11 @@ pub const MIGRATE_EXPORTS: &[&str] = &[
 
 /// Factory expression `(function installVaelDb(host) { ... })` returning the
 /// frozen `vael:db` module object.
-pub const INSTALLER_SOURCE: &str = include_str!("db.js");
+pub const INSTALLER_SOURCE: &str = concat!("(\n", include_str!("db.js"), "\n)");
 
 /// Factory expression `(function installVaelDbMigrate(host) { ... })`
 /// returning the frozen `vael:db/migrate` module object.
-pub const MIGRATE_INSTALLER_SOURCE: &str = include_str!("db_migrate.js");
+pub const MIGRATE_INSTALLER_SOURCE: &str = concat!("(\n", include_str!("db_migrate.js"), "\n)");
 
 /// ECMAScript module source re-exporting `Vael.getBuiltInModule("vael:db")`.
 pub const ESM_SOURCE: &str = include_str!("db.esm.js");

@@ -1,5 +1,4 @@
-// codeql[js/useless-expression]
-(function createVaelExec(host) {
+function createVaelExec(host) {
     "use strict";
 
     const makeError = Error;
@@ -1555,4 +1554,4 @@
     defineOwn(mod, "whichAllSync", whichAllSync, true, false);
     defineOwn(mod, "whichSync", whichSync, true, false);
     return freeze(mod);
-})
+}

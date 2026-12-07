@@ -475,7 +475,6 @@ test("cursor movement, erase/clear, scroll, alt-screen, line-wrap, title, hyperl
     assert.ok(!dirtyLink.includes("[31m"));
     assert.ok(!dirtyLink.includes("\n"));
     assert.ok(dirtyLink.includes("id=badid"));
-    // codeql[js/incomplete-url-substring-sanitization]
     assert.ok(dirtyLink.includes("https://example.com/path"));
 
     assert.strictEquals(syncOutputStart(), "\x1b[?2026h");

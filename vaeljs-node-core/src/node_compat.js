@@ -326,6 +326,10 @@
         return -1;
     }
 
+    function bufferDataView(buf) {
+        return new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    }
+
     class Buffer extends Uint8Array {
         static from(value, encodingOrOffset, length) {
             if (typeof value === "string") {
@@ -661,67 +665,67 @@
         }
         readUInt16BE(offset = 0) {
             checkBufferOffset(this, offset, 2);
-            return new DataView(this.buffer, this.byteOffset, this.byteLength).getUint16(offset, false);
+            return bufferDataView(this).getUint16(offset, false);
         }
         readUInt16LE(offset = 0) {
             checkBufferOffset(this, offset, 2);
-            return new DataView(this.buffer, this.byteOffset, this.byteLength).getUint16(offset, true);
+            return bufferDataView(this).getUint16(offset, true);
         }
         readInt16BE(offset = 0) {
             checkBufferOffset(this, offset, 2);
-            return new DataView(this.buffer, this.byteOffset, this.byteLength).getInt16(offset, false);
+            return bufferDataView(this).getInt16(offset, false);
         }
         readInt16LE(offset = 0) {
             checkBufferOffset(this, offset, 2);
-            return new DataView(this.buffer, this.byteOffset, this.byteLength).getInt16(offset, true);
+            return bufferDataView(this).getInt16(offset, true);
         }
         readUInt32BE(offset = 0) {
             checkBufferOffset(this, offset, 4);
-            return new DataView(this.buffer, this.byteOffset, this.byteLength).getUint32(offset, false);
+            return bufferDataView(this).getUint32(offset, false);
         }
         readUInt32LE(offset = 0) {
             checkBufferOffset(this, offset, 4);
-            return new DataView(this.buffer, this.byteOffset, this.byteLength).getUint32(offset, true);
+            return bufferDataView(this).getUint32(offset, true);
         }
         readInt32BE(offset = 0) {
             checkBufferOffset(this, offset, 4);
-            return new DataView(this.buffer, this.byteOffset, this.byteLength).getInt32(offset, false);
+            return bufferDataView(this).getInt32(offset, false);
         }
         readInt32LE(offset = 0) {
             checkBufferOffset(this, offset, 4);
-            return new DataView(this.buffer, this.byteOffset, this.byteLength).getInt32(offset, true);
+            return bufferDataView(this).getInt32(offset, true);
         }
         readBigUInt64BE(offset = 0) {
             checkBufferOffset(this, offset, 8);
-            return new DataView(this.buffer, this.byteOffset, this.byteLength).getBigUint64(offset, false);
+            return bufferDataView(this).getBigUint64(offset, false);
         }
         readBigUInt64LE(offset = 0) {
             checkBufferOffset(this, offset, 8);
-            return new DataView(this.buffer, this.byteOffset, this.byteLength).getBigUint64(offset, true);
+            return bufferDataView(this).getBigUint64(offset, true);
         }
         readBigInt64BE(offset = 0) {
             checkBufferOffset(this, offset, 8);
-            return new DataView(this.buffer, this.byteOffset, this.byteLength).getBigInt64(offset, false);
+            return bufferDataView(this).getBigInt64(offset, false);
         }
         readBigInt64LE(offset = 0) {
             checkBufferOffset(this, offset, 8);
-            return new DataView(this.buffer, this.byteOffset, this.byteLength).getBigInt64(offset, true);
+            return bufferDataView(this).getBigInt64(offset, true);
         }
         readFloatBE(offset = 0) {
             checkBufferOffset(this, offset, 4);
-            return new DataView(this.buffer, this.byteOffset, this.byteLength).getFloat32(offset, false);
+            return bufferDataView(this).getFloat32(offset, false);
         }
         readFloatLE(offset = 0) {
             checkBufferOffset(this, offset, 4);
-            return new DataView(this.buffer, this.byteOffset, this.byteLength).getFloat32(offset, true);
+            return bufferDataView(this).getFloat32(offset, true);
         }
         readDoubleBE(offset = 0) {
             checkBufferOffset(this, offset, 8);
-            return new DataView(this.buffer, this.byteOffset, this.byteLength).getFloat64(offset, false);
+            return bufferDataView(this).getFloat64(offset, false);
         }
         readDoubleLE(offset = 0) {
             checkBufferOffset(this, offset, 8);
-            return new DataView(this.buffer, this.byteOffset, this.byteLength).getFloat64(offset, true);
+            return bufferDataView(this).getFloat64(offset, true);
         }
 
         writeUInt8(value, offset = 0) {
@@ -739,93 +743,93 @@
         writeUInt16BE(value, offset = 0) {
             checkIntRange(value, 0, 65535);
             checkBufferOffset(this, offset, 2);
-            new DataView(this.buffer, this.byteOffset, this.byteLength).setUint16(offset, value, false);
+            bufferDataView(this).setUint16(offset, value, false);
             return offset + 2;
         }
         writeUInt16LE(value, offset = 0) {
             checkIntRange(value, 0, 65535);
             checkBufferOffset(this, offset, 2);
-            new DataView(this.buffer, this.byteOffset, this.byteLength).setUint16(offset, value, true);
+            bufferDataView(this).setUint16(offset, value, true);
             return offset + 2;
         }
         writeInt16BE(value, offset = 0) {
             checkIntRange(value, -32768, 32767);
             checkBufferOffset(this, offset, 2);
-            new DataView(this.buffer, this.byteOffset, this.byteLength).setInt16(offset, value, false);
+            bufferDataView(this).setInt16(offset, value, false);
             return offset + 2;
         }
         writeInt16LE(value, offset = 0) {
             checkIntRange(value, -32768, 32767);
             checkBufferOffset(this, offset, 2);
-            new DataView(this.buffer, this.byteOffset, this.byteLength).setInt16(offset, value, true);
+            bufferDataView(this).setInt16(offset, value, true);
             return offset + 2;
         }
         writeUInt32BE(value, offset = 0) {
             checkIntRange(value, 0, 4294967295);
             checkBufferOffset(this, offset, 4);
-            new DataView(this.buffer, this.byteOffset, this.byteLength).setUint32(offset, value, false);
+            bufferDataView(this).setUint32(offset, value, false);
             return offset + 4;
         }
         writeUInt32LE(value, offset = 0) {
             checkIntRange(value, 0, 4294967295);
             checkBufferOffset(this, offset, 4);
-            new DataView(this.buffer, this.byteOffset, this.byteLength).setUint32(offset, value, true);
+            bufferDataView(this).setUint32(offset, value, true);
             return offset + 4;
         }
         writeInt32BE(value, offset = 0) {
             checkIntRange(value, -2147483648, 2147483647);
             checkBufferOffset(this, offset, 4);
-            new DataView(this.buffer, this.byteOffset, this.byteLength).setInt32(offset, value, false);
+            bufferDataView(this).setInt32(offset, value, false);
             return offset + 4;
         }
         writeInt32LE(value, offset = 0) {
             checkIntRange(value, -2147483648, 2147483647);
             checkBufferOffset(this, offset, 4);
-            new DataView(this.buffer, this.byteOffset, this.byteLength).setInt32(offset, value, true);
+            bufferDataView(this).setInt32(offset, value, true);
             return offset + 4;
         }
         writeBigUInt64BE(value, offset = 0) {
             checkBigIntRange(value, 0n, 18446744073709551615n);
             checkBufferOffset(this, offset, 8);
-            new DataView(this.buffer, this.byteOffset, this.byteLength).setBigUint64(offset, value, false);
+            bufferDataView(this).setBigUint64(offset, value, false);
             return offset + 8;
         }
         writeBigUInt64LE(value, offset = 0) {
             checkBigIntRange(value, 0n, 18446744073709551615n);
             checkBufferOffset(this, offset, 8);
-            new DataView(this.buffer, this.byteOffset, this.byteLength).setBigUint64(offset, value, true);
+            bufferDataView(this).setBigUint64(offset, value, true);
             return offset + 8;
         }
         writeBigInt64BE(value, offset = 0) {
             checkBigIntRange(value, -9223372036854775808n, 9223372036854775807n);
             checkBufferOffset(this, offset, 8);
-            new DataView(this.buffer, this.byteOffset, this.byteLength).setBigInt64(offset, value, false);
+            bufferDataView(this).setBigInt64(offset, value, false);
             return offset + 8;
         }
         writeBigInt64LE(value, offset = 0) {
             checkBigIntRange(value, -9223372036854775808n, 9223372036854775807n);
             checkBufferOffset(this, offset, 8);
-            new DataView(this.buffer, this.byteOffset, this.byteLength).setBigInt64(offset, value, true);
+            bufferDataView(this).setBigInt64(offset, value, true);
             return offset + 8;
         }
         writeFloatBE(value, offset = 0) {
             checkBufferOffset(this, offset, 4);
-            new DataView(this.buffer, this.byteOffset, this.byteLength).setFloat32(offset, Number(value), false);
+            bufferDataView(this).setFloat32(offset, Number(value), false);
             return offset + 4;
         }
         writeFloatLE(value, offset = 0) {
             checkBufferOffset(this, offset, 4);
-            new DataView(this.buffer, this.byteOffset, this.byteLength).setFloat32(offset, Number(value), true);
+            bufferDataView(this).setFloat32(offset, Number(value), true);
             return offset + 4;
         }
         writeDoubleBE(value, offset = 0) {
             checkBufferOffset(this, offset, 8);
-            new DataView(this.buffer, this.byteOffset, this.byteLength).setFloat64(offset, Number(value), false);
+            bufferDataView(this).setFloat64(offset, Number(value), false);
             return offset + 8;
         }
         writeDoubleLE(value, offset = 0) {
             checkBufferOffset(this, offset, 8);
-            new DataView(this.buffer, this.byteOffset, this.byteLength).setFloat64(offset, Number(value), true);
+            bufferDataView(this).setFloat64(offset, Number(value), true);
             return offset + 8;
         }
 

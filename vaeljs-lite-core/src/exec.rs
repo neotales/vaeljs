@@ -76,7 +76,7 @@ pub(super) const EXPORTS: &[&str] = &[
     "whichSync",
 ];
 
-const FACTORY_SOURCE: &str = include_str!("exec.js");
+const FACTORY_SOURCE: &str = concat!("(\n", include_str!("exec.js"), "\n)");
 const MAX_ARRAY_LEN: usize = 16_384;
 const MAX_OPEN_LOCKS: usize = 1_024;
 const MAX_OPEN_CHILDREN: usize = 256;

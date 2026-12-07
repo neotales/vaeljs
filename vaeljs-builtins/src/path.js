@@ -1,5 +1,4 @@
-// codeql[js/useless-expression]
-(function createVaelPath(host) {
+function createVaelPath(host) {
     "use strict";
 
     const NativeTypeError = TypeError;
@@ -1072,4 +1071,4 @@
       DELIMITER: native.delimiter,
       SEPARATOR_PATTERN: hostWindows ? /[\\/]+/ : /\/+/,
     });
-})
+}

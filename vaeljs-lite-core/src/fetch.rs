@@ -43,7 +43,7 @@ pub(super) const EXPORTS: &[&str] = &[
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_OPEN_DOWNLOADS: usize = 64;
 
-const FACTORY_SOURCE: &str = include_str!("fetch.js");
+const FACTORY_SOURCE: &str = concat!("(\n", include_str!("fetch.js"), "\n)");
 const MAX_PAIR_COUNT: u32 = 4096;
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 const MAX_JSON_DEPTH: usize = 128;

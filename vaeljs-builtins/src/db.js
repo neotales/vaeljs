@@ -1,5 +1,4 @@
-// codeql[js/useless-expression]
-(function installVaelDb(host) {
+function installVaelDb(host) {
     "use strict";
 
     if (!host || typeof host !== "object") {
@@ -3007,4 +3006,4 @@
         update,
         deleteFrom,
     });
-})
+}

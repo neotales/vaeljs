@@ -31,7 +31,7 @@ pub const EXPORTS: &[&str] = &[
 
 /// Factory expression `(function installVaelError(host) { ... })` returning the
 /// frozen `vael:error` module object.
-pub const INSTALLER_SOURCE: &str = include_str!("error.js");
+pub const INSTALLER_SOURCE: &str = concat!("(\n", include_str!("error.js"), "\n)");
 
 /// ECMAScript module source re-exporting `Vael.getBuiltInModule("vael:error")`.
 pub const ESM_SOURCE: &str = include_str!("error.esm.js");

@@ -33,7 +33,7 @@ pub(super) const EXPORTS: &[&str] = &[
     "setXattrSync",
 ];
 
-const FACTORY_SOURCE: &str = include_str!("fs_acl.js");
+const FACTORY_SOURCE: &str = concat!("(\n", include_str!("fs_acl.js"), "\n)");
 const MAX_ACL_ENTRIES: usize = 4096;
 
 fn define_prop<'js>(

@@ -1,5 +1,4 @@
-// codeql[js/useless-expression]
-(function installVaelResilience(host) {
+function installVaelResilience(host) {
     "use strict";
 
     const NativeError = Error;
@@ -2875,4 +2874,4 @@
     bundle["vael:resilience/http"] = freeze(httpMod);
 
     return freeze(bundle);
-})
+}

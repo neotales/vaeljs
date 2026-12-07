@@ -36,7 +36,7 @@ pub const EXPORTS: &[&str] = &[
 
 /// Factory expression `(function createVaelPath(host) { ... })` returning the
 /// frozen `vael:path` module object.
-pub const FACTORY_SOURCE: &str = include_str!("path.js");
+pub const FACTORY_SOURCE: &str = concat!("(\n", include_str!("path.js"), "\n)");
 
 /// ECMAScript module source re-exporting `Vael.getBuiltInModule("vael:path")`.
 pub const ESM_SOURCE: &str = include_str!("path.esm.js");

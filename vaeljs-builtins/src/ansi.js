@@ -1,5 +1,4 @@
-// codeql[js/useless-expression]
-(function installVaelAnsi(host) {
+function installVaelAnsi(host) {
     "use strict";
 
     const NativeTypeError = TypeError;
@@ -1407,4 +1406,4 @@
     mod.yellow = freeze(yellow);
 
     return freeze(mod);
-})
+}

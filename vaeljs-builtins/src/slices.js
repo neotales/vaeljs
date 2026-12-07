@@ -1,5 +1,4 @@
-// codeql[js/useless-expression]
-(function createVaelSlices(host) {
+function createVaelSlices(host) {
     "use strict";
 
     const isInteger = Number.isInteger;
@@ -803,4 +802,4 @@
         readonlySlice,
         slice,
     });
-})
+}

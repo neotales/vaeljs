@@ -24,7 +24,7 @@ pub const EXPORTS: &[&str] = &[
 
 /// Factory expression `(function createVaelSlices(host) { ... })` returning the
 /// frozen `vael:slices` module object.
-pub const FACTORY_SOURCE: &str = include_str!("slices.js");
+pub const FACTORY_SOURCE: &str = concat!("(\n", include_str!("slices.js"), "\n)");
 
 /// ECMAScript module source re-exporting `Vael.getBuiltInModule("vael:slices")`.
 pub const ESM_SOURCE: &str = include_str!("slices.esm.js");

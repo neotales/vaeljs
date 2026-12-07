@@ -16,7 +16,7 @@ pub const EXPORTS: &[&str] = &["test", "run", "MAX_TESTS", "TestFailureError", "
 
 /// Factory expression `(function createVaelTest(host) { ... })` returning
 /// `{ module, ensureHandler }`.
-pub const FACTORY_SOURCE: &str = include_str!("test.js");
+pub const FACTORY_SOURCE: &str = concat!("(\n", include_str!("test.js"), "\n)");
 
 /// ECMAScript module source re-exporting `Vael.getBuiltInModule("vael:test")`.
 pub const ESM_SOURCE: &str = include_str!("test.esm.js");

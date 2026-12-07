@@ -1,5 +1,4 @@
-// codeql[js/useless-expression]
-(function createVaelFsAcl(host) {
+function createVaelFsAcl(host) {
     "use strict";
 
     const makeError = Error;
@@ -131,4 +130,4 @@
     defineOwn(mod, "setModeSync", setModeSync, true, false);
     defineOwn(mod, "setXattrSync", setXattrSync, true, false);
     return freeze(mod);
-});
+}

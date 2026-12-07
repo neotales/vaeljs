@@ -1,5 +1,4 @@
-// codeql[js/useless-expression]
-(function installVaelError(host) {
+function installVaelError(host) {
     "use strict";
 
     const NativeError = Error;
@@ -1080,4 +1079,4 @@
         matchErrorPartial,
         panic,
     });
-})
+}

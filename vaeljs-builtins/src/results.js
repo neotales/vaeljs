@@ -1,5 +1,4 @@
-// codeql[js/useless-expression]
-(function installVaelResults(host) {
+function installVaelResults(host) {
     "use strict";
 
     const NativeError = Error;
@@ -1702,4 +1701,4 @@
         tryCatch,
         tryCatchSync,
     });
-})
+}

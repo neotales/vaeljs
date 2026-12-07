@@ -1,5 +1,4 @@
-// codeql[js/useless-expression]
-(function createVaelArchive(host) {
+function createVaelArchive(host) {
     "use strict";
 
     const makeError = Error;
@@ -149,4 +148,4 @@
     defineOwn(mod, "readEntrySync", readEntrySync, true, false);
     defineOwn(mod, "unpackBytesSync", unpackBytesSync, true, false);
     return freeze(mod);
-});
+}

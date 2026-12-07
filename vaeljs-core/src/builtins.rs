@@ -181,13 +181,13 @@ const ARCHIVE_REGISTRY_TOKEN: &str = "// __VAEL_ARCHIVE_REGISTRY_ENTRY__";
 
 /// The `vael:archive` factory source, compiled in only when `vael-archive` is enabled.
 #[cfg(feature = "vael-archive")]
-const ARCHIVE_IMPL_SOURCE: &str = include_str!("builtins/archive.js");
+const ARCHIVE_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/archive.js"), "\n)");
 
 /// The marker replaced with the `fs/acl` implementation source.
 const FS_ACL_IMPL_TOKEN: &str = "// __VAEL_FS_ACL_IMPL__";
 
 /// The `vael:fs/acl` factory source.
-const FS_ACL_IMPL_SOURCE: &str = include_str!("builtins/fs-acl.js");
+const FS_ACL_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/fs-acl.js"), "\n)");
 
 /// The marker replaced with the `fmt` implementation source.
 const FMT_IMPL_TOKEN: &str = "// __VAEL_FMT_IMPL__";
@@ -228,7 +228,7 @@ const EXEC_REGISTRY_TOKEN: &str = "// __VAEL_EXEC_REGISTRY_ENTRY__";
 
 /// The `vael:exec` factory source, compiled in only when `vael-exec` is enabled.
 #[cfg(feature = "vael-exec")]
-const EXEC_IMPL_SOURCE: &str = include_str!("builtins/exec.js");
+const EXEC_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/exec.js"), "\n)");
 
 /// The marker replaced with the `fetch` implementation source.
 const FETCH_IMPL_TOKEN: &str = "// __VAEL_FETCH_IMPL__";
@@ -238,7 +238,7 @@ const FETCH_REGISTRY_TOKEN: &str = "// __VAEL_FETCH_REGISTRY_ENTRY__";
 
 /// The `vael:fetch` factory source, compiled in only when `vael-fetch` is enabled.
 #[cfg(feature = "vael-fetch")]
-const FETCH_IMPL_SOURCE: &str = include_str!("builtins/fetch.js");
+const FETCH_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/fetch.js"), "\n)");
 
 /// The marker replaced with the `http` implementation source.
 const HTTP_IMPL_TOKEN: &str = "// __VAEL_HTTP_IMPL__";
@@ -248,7 +248,7 @@ const HTTP_REGISTRY_TOKEN: &str = "// __VAEL_HTTP_REGISTRY_ENTRY__";
 
 /// The `vael:http` factory source, compiled in only when `vael-http` is enabled.
 #[cfg(feature = "vael-http")]
-const HTTP_IMPL_SOURCE: &str = include_str!("builtins/http.js");
+const HTTP_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/http.js"), "\n)");
 
 /// The marker replaced with the `template` implementation source.
 const TEMPLATE_IMPL_TOKEN: &str = "// __VAEL_TEMPLATE_IMPL__";
@@ -323,14 +323,14 @@ pub(crate) fn vael_shim() -> String {
         .replace(
             PATH_IMPL_TOKEN,
             &format!(
-                "const path = (\n{}\n)({{\n        isWindows: pathOps.op_vael_path_is_windows(),\n        readCwd: pathOps.op_vael_path_cwd,\n    }});",
+                "const pathOps = Deno.core.ops;\n    // Capture the op functions once before user code runs; replacing a\n    // property on `Deno.core.ops` later must not change what path calls.\n    const path = (\n{}\n)({{\n        isWindows: pathOps.op_vael_path_is_windows(),\n        readCwd: pathOps.op_vael_path_cwd,\n    }});",
                 vaeljs_builtins::path::FACTORY_SOURCE,
             ),
         )
         .replace(
             TEST_IMPL_TOKEN,
             &format!(
-                "const testHarness = (\n{}\n)({{\n        isNativePromise: coreIsPromise,\n        observePromise: cryptoOps.op_vael_assert_observe_promise,\n        print: testCore.print,\n        createTimer: coreCreateTimer,\n        cancelTimer: coreCancelTimer,\n        setUnhandledRejectionHandler: testCore.setUnhandledPromiseRejectionHandler,\n        eventLoopHasMoreWork: testCore.eventLoopHasMoreWork,\n    }});",
+                "const coreIsPromise = testCore.isPromise;\n    const coreCreateTimer = testCore.createTimer;\n    const coreCancelTimer = testCore.cancelTimer;\n    const testHarness = (\n{}\n)({{\n        isNativePromise: coreIsPromise,\n        observePromise: cryptoOps.op_vael_assert_observe_promise,\n        print: testCore.print,\n        createTimer: coreCreateTimer,\n        cancelTimer: coreCancelTimer,\n        setUnhandledRejectionHandler: testCore.setUnhandledPromiseRejectionHandler,\n        eventLoopHasMoreWork: testCore.eventLoopHasMoreWork,\n    }});",
                 vaeljs_builtins::test::FACTORY_SOURCE,
             ),
         )

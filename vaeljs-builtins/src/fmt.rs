@@ -68,7 +68,7 @@ pub const DURATION_EXPORTS: &[&str] = &["format"];
 
 /// Factory expression `(function installVaelFmt(host) { ... })` returning a
 /// frozen map from each `vael:fmt*` specifier to its frozen module object.
-pub const INSTALLER_SOURCE: &str = include_str!("fmt.js");
+pub const INSTALLER_SOURCE: &str = concat!("(\n", include_str!("fmt.js"), "\n)");
 
 /// ECMAScript module source re-exporting `Vael.getBuiltInModule("vael:fmt")`.
 pub const ESM_SOURCE: &str = include_str!("fmt.esm.js");

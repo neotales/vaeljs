@@ -49,7 +49,7 @@ pub(super) const EXPORTS: &[&str] = &[
     "unpackBytesSync",
 ];
 
-const FACTORY_SOURCE: &str = include_str!("archive.js");
+const FACTORY_SOURCE: &str = concat!("(\n", include_str!("archive.js"), "\n)");
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 
 fn define_prop<'js>(
