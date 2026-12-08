@@ -113,6 +113,10 @@ fn expected_list() -> (String, usize) {
     if cfg!(feature = "vael-html") {
         entries.push(r#""vael:html""#);
     }
+    // Registered only off wasm32, matching `vael.rs` list construction.
+    if cfg!(all(feature = "vael-keepass", not(target_arch = "wasm32"))) {
+        entries.push(r#""vael:keepass""#);
+    }
     if cfg!(all(feature = "vael-linux", not(target_arch = "wasm32"))) {
         entries.push(r#""vael:linux/keyring""#);
         entries.push(r#""vael:linux/libsecret""#);

@@ -437,7 +437,9 @@ function installSignalHandlers(onSignal) {
   ]) {
     process.once(signal, () => {
       try {
-        if (typeof onSignal === "function") onSignal(signal);
+        // The only caller passes a function, and it does not take the signal
+        // name. The exit status below already records which signal fired.
+        onSignal();
       } catch {
         // Reporting is best effort during shutdown.
       }
@@ -715,8 +717,15 @@ function aggregate(results, runtimeList) {
   return summary;
 }
 
-function escapeCell(value) {
-  return String(value).replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
+// Escape `\` before `|`. Doing the pipe first would let a following backslash
+// pass double-escape the inserted slash, and a raw `\` before `|` would
+// unescape the pipe. CR, LF, and CRLF are flattened so a cell cannot break the row.
+export function escapeCell(value) {
+  return String(value)
+    .replace(/\\/g, "\\\\")
+    .replace(/\|/g, "\\|")
+    .replace(/[\r\n]+/g, " ")
+    .trim();
 }
 
 function renderMarkdown(report) {

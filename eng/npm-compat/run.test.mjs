@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   buildScrubbedEnv,
   classifyFailure,
+  escapeCell,
   parseArgs,
   toNpmSpecifierSource,
   validateManifest,
@@ -126,6 +127,15 @@ test("parseArgs rejects a timeout above the 3600 second cap", () => {
   assert.throws(() => parseArgs(["--timeout=2147484"]), /3600/);
   assert.equal(parseArgs(["--timeout", "20"]).timeout, 20);
   assert.equal(parseArgs(["--timeout=3600"]).timeout, 3600);
+});
+
+test("escapeCell escapes backslash before pipe and flattens newlines", () => {
+  assert.equal(escapeCell("a|b"), "a\\|b");
+  assert.equal(escapeCell("a\\b"), "a\\\\b");
+  // A raw backslash must not unescape the following pipe.
+  assert.equal(escapeCell("a\\|b"), "a\\\\\\|b");
+  assert.equal(escapeCell("a\r\nb\rc\n"), "a b c");
+  assert.equal(escapeCell("  x  "), "x");
 });
 
 test("validateManifest enforces the 100-package count", () => {

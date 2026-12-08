@@ -401,8 +401,10 @@ fn save_file_is_0600_and_refuses_symlinks() {
     let dir = tempfile::tempdir().expect("temp dir");
     let destination = dir.path().join("vault.kdbx");
     let link = dir.path().join("link.kdbx");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&destination, &link).expect("symlink");
+    // Unix always creates the link. Windows returns false when the process
+    // lacks SeCreateSymbolicLinkPrivilege, so the rejection check is skipped
+    // instead of treating a missing link as an accepted destination.
+    let symlink_created = create_test_symlink(&destination, &link);
     let destination = destination.to_str().expect("path").to_owned();
     let link = link.to_str().expect("path").to_owned();
     let script = format!(
@@ -415,13 +417,16 @@ db.createEntry(root.uuid, {{ title: "file", password }});
 db.saveFileSync({destination}, {{ password }});
 const reopened = openFileSync({destination}, {{ password }});
 if (reopened.revealPassword(reopened.listEntries()[0].uuid) !== password) throw Error("file round trip");
-let unsafe = false;
-try {{ db.saveFileSync({link}, {{ password }}); }}
-catch (error) {{ if (error.code !== "VAEL_KEEPASS_UNSAFE_PATH") throw error; unsafe = true; }}
-if (!unsafe) throw Error("symlink destination accepted");
+if ({symlink_created}) {{
+    let unsafe = false;
+    try {{ db.saveFileSync({link}, {{ password }}); }}
+    catch (error) {{ if (error.code !== "VAEL_KEEPASS_UNSAFE_PATH") throw error; unsafe = true; }}
+    if (!unsafe) throw Error("symlink destination accepted");
+}}
 "#,
         destination = serde_json::to_string(&destination).expect("json"),
         link = serde_json::to_string(&link).expect("json"),
+        symlink_created = if symlink_created { "true" } else { "false" },
     );
     run_js(&script);
     #[cfg(unix)]
@@ -434,4 +439,30 @@ if (!unsafe) throw Error("symlink destination accepted");
             & 0o777;
         assert_eq!(mode, 0o600);
     }
+}
+
+/// Points `link` at `destination`.
+///
+/// Returns true when the symlink exists. Callers must skip the JS rejection
+/// assertion when this returns false, or a missing link is treated as accepted.
+#[cfg(unix)]
+fn create_test_symlink(destination: &std::path::Path, link: &std::path::Path) -> bool {
+    std::os::unix::fs::symlink(destination, link).expect("symlink");
+    true
+}
+
+#[cfg(windows)]
+fn create_test_symlink(destination: &std::path::Path, link: &std::path::Path) -> bool {
+    match std::os::windows::fs::symlink_file(destination, link) {
+        Ok(()) => true,
+        // ERROR_PRIVILEGE_NOT_HELD: no SeCreateSymbolicLinkPrivilege.
+        Err(err) if err.raw_os_error() == Some(1314) => false,
+        Err(err) => panic!("create symlink: {err}"),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn create_test_symlink(destination: &std::path::Path, link: &std::path::Path) -> bool {
+    let _ = (destination, link);
+    false
 }

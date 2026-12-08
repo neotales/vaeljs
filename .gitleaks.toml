@@ -9,6 +9,7 @@ condition = "AND"
 paths = [
   '''^(?:vaeljs|neojs)-core/src/age\.rs$''',
   '''^(?:vaeljs|neojs)-core/tests/age\.rs$''',
+  '''^(?:vaeljs|neojs)-core/tests/core_suite/age\.rs$''',
   '''^(?:vaeljs|neojs)/tests/cli\.rs$''',
 ]
 regexes = [
@@ -21,6 +22,7 @@ description = "Published C2SP/CCTV age test vector keys in vendored CCTV corpus 
 condition = "AND"
 paths = [
   '''^vaeljs-core/tests/age\.rs$''',
+  '''^vaeljs-core/tests/core_suite/age\.rs$''',
   '''^vaeljs-core/tests/fixtures/age_cctv/testdata/''',
 ]
 regexes = [
@@ -84,16 +86,43 @@ description = "NIST SP 800-38D AES-256-GCM Case 15 public test vector in crypto 
 condition = "AND"
 paths = [
   '''^(?:vaeljs|neojs)-(?:core/src/crypto|crypto-core/src/(?:envelope|lib))\.rs$''',
+  '''^vaeljs-std/src/crypto/(?:envelope|cipher)\.rs$''',
 ]
 regexes = [
   '''feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308''',
 ]
 
 [[allowlists]]
-description = "Synthetic SSH redaction canary in ssh-core integration tests"
+description = "Gitignored Cargo target directories. Not repository content; gitleaks --no-git walks them on a local build tree."
+paths = [
+  '''^target/''',
+  '''^vaeljs-playground-wasm/target/''',
+  '''^examples/embed-v8/target/''',
+  '''^examples/embed-lite-tokio/target/''',
+]
+
+[[allowlists]]
+description = "RFC 6238 / RFC 4226 public OTP test vector (Base32 of ASCII 12345678901234567890, including the truncated 1234567890 doc examples) in KeePass tests and declarations"
+condition = "AND"
+paths = [
+  '''^vaeljs-dts/types/vael/keepass\.d\.ts$''',
+  '''^vaeljs-core/tests/core_suite/keepass\.rs$''',
+  '''^vaeljs-lite-core/tests/keepass\.rs$''',
+  '''^vaeljs-std/tests/keepass\.rs$''',
+]
+regexes = [
+  '''GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ''',
+  '''GEZDGNBVGY3TQOJQ''',
+]
+
+[[allowlists]]
+description = "Synthetic SSH redaction canary in ssh integration tests"
 condition = "AND"
 paths = [
   '''^(?:vaeljs|neojs)-ssh-core/tests/ssh\.rs$''',
+  '''^(?:vaeljs|neojs)-std/tests/ssh\.rs$''',
+  '''^(?:vaeljs|neojs)-core/tests/core_suite/ssh\.rs$''',
+  '''^(?:vaeljs|neojs)-lite-core/tests/ssh\.rs$''',
 ]
 regexes = [
   '''UNIQUE-PASSPHRASE-2b8d41''',
@@ -104,6 +133,7 @@ description = "Synthetic .npmrc auth token test fixture in npm_loader tests"
 condition = "AND"
 paths = [
   '''^vaeljs-core/tests/npm_loader\.rs$''',
+  '''^vaeljs-core/tests/core_suite/npm_loader\.rs$''',
 ]
 regexes = [
   '''vael_priv_tok_42''',
