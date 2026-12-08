@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.11] - 2026-12-08
+
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.11` supersedes the partial `v0.0.0-alpha.10` crates.io publish (crates 1–11 published; crate #12 `vaeljs-lite-core` failed tarball verification on a cross-crate `include_str!`). The GitHub Release for `v0.0.0-alpha.10` was cancelled, so `v0.0.0-alpha.11` is the full binary + 15-crate release for `vael:keepass`, `.vjs` / `.vts`, post-quantum `vael:age` / `vael:ssh`, and all updated `neotales-*` dependencies. No public API changes from `v0.0.0-alpha.10`. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`.
+
+### Fixed
+
+- **Standalone `vaeljs-lite-core` Packaging (`vaeljs-std`, `vaeljs-core`, `vaeljs-lite-core`, `eng/package-preflight.py`):**
+  - Moved the shared `vael:keepass` JS facade into `vaeljs-std/src/keepass/facade.js` (`vaeljs_std::keepass::JS_FACADE`) so `vaeljs-lite-core` packages standalone without a cross-crate `include_str!`.
+  - Added a static cross-crate `include_str!` / `include_bytes!` escape guard to `eng/package-preflight.py`.
+
 ## [0.0.0-alpha.10] - 2026-12-08
 
 > **Alpha Pre-Release Notice:** `v0.0.0-alpha.10` expands `vjs` to **108 default built-in modules (`69 vael:*` + `39 node:*`; `111` with opt-in messaging)**, `vjs-lite` to **93 default built-in modules (`63 vael:*` + `30 node:*`)**, and keeps `wasm32` at **32 `vael:*` modules**. It adds `vael:keepass`, first-class `.vjs` / `.vts` extensions, and post-quantum upgrades to `vael:age` and `vael:ssh` (`neotales-age 0.0.0-alpha.6`, `neotales-ssh 0.0.0-alpha.5`, `neotales-x509 0.0.0-alpha.6`, `neotales-keepass 0.0.0-alpha.6`); upgrades `neotales-dbapi*` and `neotales-migration*` to `0.0.0-alpha.3` and `neotales-resilience` / `neotales-retry` to `0.0.0-alpha.2`; adds a manual top-100 npm compatibility CI workflow; and pauses the tag-triggered `@neotales/types-vaeljs` npm types workflow pending npm setup. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`.
@@ -347,7 +357,8 @@ Unpublished release tag superseded by [`0.0.0-alpha.3`](#000-alpha3---2026-12-03
 - Pre-release APIs across Rust crates and `vael:*` modules may change before `0.1.0` and `1.0.0`.
 - **Explicitly deferred beyond `0.0.0-alpha.0`:** crates.io publishing (`publish = false`), network DB drivers (Postgres, MySQL, MariaDB, and SQL Server remain feature-deferred), `vael:os/dirs`, `vael:fs/acl`, `vael:archive`, `vjs lsp`, and cute dragon mascot / logo assets.
 
-[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.10...HEAD
+[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.11...HEAD
+[0.0.0-alpha.11]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.10...v0.0.0-alpha.11
 [0.0.0-alpha.10]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.9...v0.0.0-alpha.10
 [0.0.0-alpha.9]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.8...v0.0.0-alpha.9
 [0.0.0-alpha.8]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.7...v0.0.0-alpha.8
