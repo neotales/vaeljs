@@ -1,0 +1,200 @@
+# Manual-only npm compatibility scorecard for vaeljs.
+#
+# Exercises a curated manifest of 100 real, well-known npm packages through the
+# `vjs` (V8) and `vjs-lite` (QuickJS) CLIs and writes a Markdown/JSON report.
+#
+# This workflow is intentionally dispatch-only: no push, pull_request, or
+# schedule triggers. It is exploratory unless `fail_on_failures` is enabled.
+#
+# All GitHub Actions are pinned to immutable 40-char commit SHAs (Node 24).
+# Strictly read-only (`contents: read`): packages are fetched into an ephemeral
+# temp directory and XDG cache, never into the repository.
+#
+# The harness scrubs the child environment (host tokens are dropped and
+# HOME/USERPROFILE are redirected to a throwaway workspace with no .npmrc).
+# That is isolation of configuration, not an OS sandbox: a package can still see
+# the host PATH and absolute filesystem paths. Run it on an ephemeral CI runner
+# or inside a container if you need a real boundary.
+
+name: npm Compatibility
+
+on:
+  workflow_dispatch:
+    inputs:
+      runtime:
+        description: Runtime to test
+        type: choice
+        options:
+          - both
+          - vjs
+          - vjs-lite
+        default: both
+      filter:
+        description: Comma-separated package names or categories (empty = all)
+        type: string
+        default: ""
+      limit:
+        description: Maximum number of packages to run
+        type: string
+        default: "100"
+      timeout_seconds:
+        description: Per-package execution timeout in seconds
+        type: string
+        default: "20"
+      fail_on_failures:
+        description: Fail the workflow when any package fails
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Must stay aligned with `workspace.package.rust-version` in Cargo.toml,
+  # `eng/size/toolchain`, and the other workflows.
+  RUST_TOOLCHAIN: "1.100.0"
+  # Matches publish-npm-types.yml; only used to run the zero-dependency harness.
+  NODE_VERSION: "26.13.0"
+
+jobs:
+  npm-compat:
+    name: npm Compatibility Scorecard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
+
+      - name: Install lld linker
+        run: |
+          set -euo pipefail
+          command -v ld.lld >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends lld)
+
+      - name: Setup pinned Node.js toolchain
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: npm-compat
+
+      - name: Resolve pinned v8 version from Cargo.lock
+        id: v8-version
+        run: |
+          set -euo pipefail
+          ver=$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="v8"))')
+          echo "version=${ver}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache librusty_v8 static archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/build/gn_out
+          key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
+
+      - name: Prune stale v8 build cache when gn_out archive is missing
+        run: bash eng/prune-stale-v8-cache.sh
+
+      - name: Unit-test npm compatibility harness helpers
+        run: node --test eng/npm-compat/run.test.mjs
+
+      - name: Validate manifest and smoke snippets (dry run)
+        run: node eng/npm-compat/run.mjs --dry-run
+
+      - name: Build requested vaeljs binaries
+        env:
+          RUNTIME: ${{ inputs.runtime }}
+        run: |
+          set -euo pipefail
+          built=()
+          if [ "${RUNTIME}" = "both" ] || [ "${RUNTIME}" = "vjs" ]; then
+            cargo build --locked -p vaeljs --bin vjs
+            built+=("target/debug/vjs")
+          fi
+          if [ "${RUNTIME}" = "both" ] || [ "${RUNTIME}" = "vjs-lite" ]; then
+            cargo build --locked -p vaeljs-lite --bin vjs-lite
+            built+=("target/debug/vjs-lite")
+          fi
+          if [ "${#built[@]}" -eq 0 ]; then
+            echo "ERROR: no binaries selected for runtime ${RUNTIME}" >&2
+            exit 1
+          fi
+          for bin in "${built[@]}"; do
+            if [ ! -x "${bin}" ]; then
+              echo "ERROR: expected executable ${bin}" >&2
+              exit 1
+            fi
+            echo "Built ${bin}"
+          done
+
+      - name: Run npm compatibility scorecard
+        env:
+          INPUT_RUNTIME: ${{ inputs.runtime }}
+          INPUT_FILTER: ${{ inputs.filter }}
+          INPUT_LIMIT: ${{ inputs.limit }}
+          INPUT_TIMEOUT_SECONDS: ${{ inputs.timeout_seconds }}
+          FAIL_ON_FAILURES: ${{ inputs.fail_on_failures }}
+        run: |
+          set -euo pipefail
+          report_dir="${RUNNER_TEMP}/npm-compat"
+          mkdir -p "${report_dir}"
+
+          args=(
+            --runtime "${INPUT_RUNTIME}"
+            --filter "${INPUT_FILTER}"
+            --limit "${INPUT_LIMIT}"
+            --timeout "${INPUT_TIMEOUT_SECONDS}"
+            --vjs "${GITHUB_WORKSPACE}/target/debug/vjs"
+            --lite "${GITHUB_WORKSPACE}/target/debug/vjs-lite"
+            --out-json "${report_dir}/report.json"
+            --out-md "${report_dir}/report.md"
+          )
+          if [ "${FAIL_ON_FAILURES}" = "true" ]; then
+            args+=(--fail-on-failures)
+          fi
+
+          node eng/npm-compat/run.mjs "${args[@]}"
+
+      - name: Write scorecard to job summary
+        if: always()
+        run: |
+          set -euo pipefail
+          report="${RUNNER_TEMP}/npm-compat/report.md"
+          if [ -f "${report}" ]; then
+            cat "${report}" >> "${GITHUB_STEP_SUMMARY}"
+          else
+            {
+              echo "## npm compatibility scorecard"
+              echo ""
+              echo "No scorecard was produced. Inspect the \`Run npm compatibility scorecard\` step."
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Upload JSON and Markdown reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-compat-report
+          path: |
+            ${{ runner.temp }}/npm-compat/report.json
+            ${{ runner.temp }}/npm-compat/report.md
+          if-no-files-found: warn
+          retention-days: 30

@@ -1,0 +1,707 @@
+[
+  {
+    "name": "lodash",
+    "category": "utilities",
+    "format": "cjs",
+    "smoke": "import _ from \"lodash\";\nif (_.chunk([1, 2, 3, 4], 2).length !== 2) throw new Error(\"lodash chunk mismatch\");"
+  },
+  {
+    "name": "underscore",
+    "category": "utilities",
+    "format": "dual",
+    "smoke": "import _ from \"underscore\";\nif (_.uniq([1, 1, 2]).length !== 2) throw new Error(\"underscore uniq mismatch\");"
+  },
+  {
+    "name": "es-toolkit",
+    "category": "utilities",
+    "format": "dual",
+    "smoke": "import { chunk, sum } from \"es-toolkit\";\nif (chunk([1, 2, 3, 4], 2).length !== 2 || sum([1, 2, 3]) !== 6) throw new Error(\"es-toolkit mismatch\");"
+  },
+  {
+    "name": "ramda",
+    "category": "utilities",
+    "format": "dual",
+    "smoke": "import * as R from \"ramda\";\nif (R.add(1, 2) !== 3 || R.map((x) => x * 2, [1, 2]).length !== 2) throw new Error(\"ramda mismatch\");"
+  },
+  {
+    "name": "ms",
+    "category": "utilities",
+    "format": "cjs",
+    "smoke": "import ms from \"ms\";\nif (ms(\"2 days\") !== 172800000 || ms(60000) !== \"1m\") throw new Error(\"ms mismatch\");"
+  },
+  {
+    "name": "uuid",
+    "category": "utilities",
+    "format": "esm",
+    "smoke": "import { v4 as uuidv4, validate } from \"uuid\";\nconst id = uuidv4();\nif (!validate(id) || id.length !== 36) throw new Error(\"uuid v4 invalid\");"
+  },
+  {
+    "name": "nanoid",
+    "category": "utilities",
+    "format": "esm",
+    "smoke": "import { nanoid } from \"nanoid\";\nconst id = nanoid(12);\nif (id.length !== 12) throw new Error(\"nanoid length mismatch\");"
+  },
+  {
+    "name": "dot-prop",
+    "category": "utilities",
+    "format": "esm",
+    "smoke": "import { getProperty, setProperty } from \"dot-prop\";\nconst obj = setProperty({}, \"a.b\", 1);\nif (getProperty(obj, \"a.b\") !== 1) throw new Error(\"dot-prop get/set mismatch\");"
+  },
+  {
+    "name": "deepmerge",
+    "category": "utilities",
+    "format": "cjs",
+    "smoke": "import deepmerge from \"deepmerge\";\nconst out = deepmerge({ a: 1, b: { c: 2 } }, { b: { d: 3 } });\nif (out.b.c !== 2 || out.b.d !== 3) throw new Error(\"deepmerge mismatch\");"
+  },
+  {
+    "name": "klona",
+    "category": "utilities",
+    "format": "dual",
+    "smoke": "import { klona } from \"klona\";\nconst src = { a: { b: 1 } };\nconst copy = klona(src);\nif (copy.a.b !== 1 || copy === src || copy.a === src.a) throw new Error(\"klona not a deep copy\");"
+  },
+  {
+    "name": "camelcase",
+    "category": "utilities",
+    "format": "esm",
+    "smoke": "import camelCase from \"camelcase\";\nif (camelCase(\"foo-bar_baz\") !== \"fooBarBaz\") throw new Error(\"camelcase mismatch\");"
+  },
+  {
+    "name": "slugify",
+    "category": "utilities",
+    "format": "cjs",
+    "smoke": "import slugify from \"slugify\";\nif (slugify(\"Hello World\", { lower: true }) !== \"hello-world\") throw new Error(\"slugify mismatch\");"
+  },
+  {
+    "name": "chalk",
+    "category": "cli-terminal",
+    "format": "esm",
+    "smoke": "import chalk from \"chalk\";\nif (!chalk.red(\"probe\").includes(\"probe\")) throw new Error(\"chalk output missing text\");"
+  },
+  {
+    "name": "picocolors",
+    "category": "cli-terminal",
+    "format": "cjs",
+    "smoke": "import pc from \"picocolors\";\nif (!pc.red(\"probe\").includes(\"probe\")) throw new Error(\"picocolors output missing text\");"
+  },
+  {
+    "name": "kleur",
+    "category": "cli-terminal",
+    "format": "dual",
+    "smoke": "import kleur from \"kleur\";\nif (!kleur.red(\"probe\").includes(\"probe\")) throw new Error(\"kleur output missing text\");"
+  },
+  {
+    "name": "commander",
+    "category": "cli-terminal",
+    "format": "esm",
+    "smoke": "import { Command } from \"commander\";\nconst program = new Command(\"probe\");\nprogram.option(\"-n, --name <name>\", \"name\");\nprogram.parse([\"node\", \"probe\", \"--name\", \"x\"]);\nif (program.opts().name !== \"x\") throw new Error(\"commander opts mismatch\");"
+  },
+  {
+    "name": "yargs",
+    "category": "cli-terminal",
+    "format": "esm",
+    "smoke": "import yargs from \"yargs\";\nconst parsed = yargs([\"--count\", \"2\"]).option(\"count\", { type: \"number\" }).parseSync();\nif (parsed.count !== 2) throw new Error(\"yargs parse mismatch\");"
+  },
+  {
+    "name": "minimist",
+    "category": "cli-terminal",
+    "format": "cjs",
+    "smoke": "import minimist from \"minimist\";\nif (minimist([\"--x\", \"1\", \"pos\"]).x !== 1) throw new Error(\"minimist mismatch\");"
+  },
+  {
+    "name": "ora",
+    "category": "cli-terminal",
+    "format": "esm",
+    "smoke": "import ora from \"ora\";\nconst spinner = ora(\"probe\");\nif (typeof spinner.start !== \"function\") throw new Error(\"ora spinner API missing\");"
+  },
+  {
+    "name": "boxen",
+    "category": "cli-terminal",
+    "format": "esm",
+    "smoke": "import boxen from \"boxen\";\nif (!boxen(\"hi\", { padding: 1 }).includes(\"hi\")) throw new Error(\"boxen output missing text\");"
+  },
+  {
+    "name": "strip-ansi",
+    "category": "cli-terminal",
+    "format": "esm",
+    "smoke": "import stripAnsi from \"strip-ansi\";\nif (stripAnsi(\"\\u001B[31mred\\u001B[39m\") !== \"red\") throw new Error(\"strip-ansi mismatch\");"
+  },
+  {
+    "name": "zod",
+    "category": "validation-schema",
+    "format": "dual",
+    "smoke": "import { z } from \"zod\";\nconst schema = z.object({ a: z.number() });\nif (schema.parse({ a: 1 }).a !== 1) throw new Error(\"zod parse mismatch\");"
+  },
+  {
+    "name": "yup",
+    "category": "validation-schema",
+    "format": "dual",
+    "smoke": "import { string } from \"yup\";\nif (string().required().validateSync(\"ok\") !== \"ok\") throw new Error(\"yup validate mismatch\");"
+  },
+  {
+    "name": "joi",
+    "category": "validation-schema",
+    "format": "cjs",
+    "smoke": "import Joi from \"joi\";\nconst result = Joi.string().validate(\"ok\");\nif (result.error || result.value !== \"ok\") throw new Error(\"joi validate mismatch\");"
+  },
+  {
+    "name": "ajv",
+    "category": "validation-schema",
+    "format": "cjs",
+    "smoke": "import Ajv from \"ajv\";\nconst ajv = new Ajv();\nconst validate = ajv.compile({ type: \"object\", required: [\"a\"], properties: { a: { type: \"number\" } } });\nif (!validate({ a: 1 })) throw new Error(\"ajv validation failed\");"
+  },
+  {
+    "name": "validator",
+    "category": "validation-schema",
+    "format": "cjs",
+    "smoke": "import validator from \"validator\";\nif (!validator.isEmail(\"user@example.com\") || validator.isEmail(\"nope\")) throw new Error(\"validator isEmail mismatch\");"
+  },
+  {
+    "name": "superstruct",
+    "category": "validation-schema",
+    "format": "dual",
+    "smoke": "import { assert, object, string } from \"superstruct\";\nassert({ name: \"probe\" }, object({ name: string() }));"
+  },
+  {
+    "name": "valibot",
+    "category": "validation-schema",
+    "format": "dual",
+    "smoke": "import * as v from \"valibot\";\nif (v.parse(v.string(), \"ok\") !== \"ok\") throw new Error(\"valibot parse mismatch\");"
+  },
+  {
+    "name": "axios",
+    "category": "http-url",
+    "format": "dual",
+    "smoke": "import axios from \"axios\";\nif (typeof axios.get !== \"function\" || typeof axios.create !== \"function\") throw new Error(\"axios API missing\");",
+    "expect_node_builtins": [
+      "node:http",
+      "node:https",
+      "node:stream",
+      "node:url",
+      "node:zlib",
+      "node:crypto"
+    ]
+  },
+  {
+    "name": "node-fetch",
+    "category": "http-url",
+    "format": "esm",
+    "smoke": "import fetch from \"node-fetch\";\nif (typeof fetch !== \"function\") throw new Error(\"node-fetch default export missing\");",
+    "expect_node_builtins": [
+      "node:http",
+      "node:https",
+      "node:stream",
+      "node:url",
+      "node:zlib"
+    ]
+  },
+  {
+    "name": "got",
+    "category": "http-url",
+    "format": "esm",
+    "smoke": "import got from \"got\";\nif (typeof got.get !== \"function\" || typeof got.extend !== \"function\") throw new Error(\"got API missing\");",
+    "expect_node_builtins": [
+      "node:http",
+      "node:https",
+      "node:stream",
+      "node:url",
+      "node:zlib"
+    ]
+  },
+  {
+    "name": "undici",
+    "category": "http-url",
+    "format": "cjs",
+    "smoke": "import { fetch, Agent, request } from \"undici\";\nif (typeof fetch !== \"function\" || typeof request !== \"function\") throw new Error(\"undici API missing\");",
+    "expect_node_builtins": [
+      "node:http",
+      "node:https",
+      "node:net",
+      "node:tls",
+      "node:stream",
+      "node:zlib"
+    ]
+  },
+  {
+    "name": "ky",
+    "category": "http-url",
+    "format": "esm",
+    "smoke": "import ky from \"ky\";\nif (typeof ky.get !== \"function\" || typeof ky.create !== \"function\") throw new Error(\"ky API missing\");"
+  },
+  {
+    "name": "query-string",
+    "category": "http-url",
+    "format": "esm",
+    "smoke": "import queryString from \"query-string\";\nif (queryString.stringify({ a: 1 }) !== \"a=1\") throw new Error(\"query-string stringify mismatch\");\nif (queryString.parse(\"a=1\").a !== \"1\") throw new Error(\"query-string parse mismatch\");"
+  },
+  {
+    "name": "path-to-regexp",
+    "category": "http-url",
+    "format": "esm",
+    "smoke": "import { match } from \"path-to-regexp\";\nconst result = match(\"/users/:id\")(\"/users/42\");\nif (!result || result.params.id !== \"42\") throw new Error(\"path-to-regexp match mismatch\");"
+  },
+  {
+    "name": "url-parse",
+    "category": "http-url",
+    "format": "cjs",
+    "smoke": "import Url from \"url-parse\";\nconst parsed = new Url(\"https://example.com/a?b=1\");\nif (parsed.pathname !== \"/a\") throw new Error(\"url-parse pathname mismatch\");"
+  },
+  {
+    "name": "yaml",
+    "category": "parsers",
+    "format": "cjs",
+    "smoke": "import { parse, stringify } from \"yaml\";\nif (parse(\"a: 1\").a !== 1) throw new Error(\"yaml parse mismatch\");\nif (!stringify({ a: 1 }).includes(\"a: 1\")) throw new Error(\"yaml stringify mismatch\");"
+  },
+  {
+    "name": "js-yaml",
+    "category": "parsers",
+    "format": "dual",
+    "smoke": "import { dump, load } from \"js-yaml\";\nif (load(\"a: 1\").a !== 1) throw new Error(\"js-yaml load mismatch\");\nif (!dump({ a: 1 }).includes(\"a: 1\")) throw new Error(\"js-yaml dump mismatch\");"
+  },
+  {
+    "name": "toml",
+    "category": "parsers",
+    "format": "cjs",
+    "smoke": "import toml from \"toml\";\nif (toml.parse(\"a = 1\").a !== 1) throw new Error(\"toml parse mismatch\");"
+  },
+  {
+    "name": "csv-parse",
+    "category": "parsers",
+    "format": "dual",
+    "smoke": "import { parse } from \"csv-parse/sync\";\nconst rows = parse(\"a,b\\n1,2\");\nif (rows[1][0] !== \"1\") throw new Error(\"csv-parse sync mismatch\");"
+  },
+  {
+    "name": "papaparse",
+    "category": "parsers",
+    "format": "cjs",
+    "smoke": "import Papa from \"papaparse\";\nif (Papa.parse(\"a,b\\n1,2\").data.length !== 2) throw new Error(\"papaparse data mismatch\");"
+  },
+  {
+    "name": "csv-stringify",
+    "category": "parsers",
+    "format": "dual",
+    "smoke": "import { stringify } from \"csv-stringify/sync\";\nif (stringify([[\"a\", \"b\"]]).trim() !== \"a,b\") throw new Error(\"csv-stringify sync mismatch\");"
+  },
+  {
+    "name": "marked",
+    "category": "parsers",
+    "format": "esm",
+    "smoke": "import { marked } from \"marked\";\nif (!marked(\"# hi\").includes(\"<h1\")) throw new Error(\"marked heading mismatch\");"
+  },
+  {
+    "name": "markdown-it",
+    "category": "parsers",
+    "format": "dual",
+    "smoke": "import MarkdownIt from \"markdown-it\";\nif (!new MarkdownIt().render(\"# hi\").includes(\"<h1\")) throw new Error(\"markdown-it heading mismatch\");"
+  },
+  {
+    "name": "cheerio",
+    "category": "parsers",
+    "format": "dual",
+    "smoke": "import * as cheerio from \"cheerio\";\nconst $ = cheerio.load(\"<h1>hi</h1>\");\nif ($(\"h1\").text() !== \"hi\") throw new Error(\"cheerio text mismatch\");"
+  },
+  {
+    "name": "htmlparser2",
+    "category": "parsers",
+    "format": "esm",
+    "smoke": "import { parseDocument } from \"htmlparser2\";\nconst doc = parseDocument(\"<h1>hi</h1>\");\nif (doc.children.length === 0) throw new Error(\"htmlparser2 produced no children\");"
+  },
+  {
+    "name": "parse5",
+    "category": "parsers",
+    "format": "esm",
+    "smoke": "import { parse } from \"parse5\";\nconst doc = parse(\"<h1>hi</h1>\");\nif (doc.childNodes.length === 0) throw new Error(\"parse5 produced no child nodes\");"
+  },
+  {
+    "name": "fast-xml-parser",
+    "category": "parsers",
+    "format": "dual",
+    "smoke": "import { XMLParser } from \"fast-xml-parser\";\nif (new XMLParser().parse(\"<a>1</a>\").a !== 1) throw new Error(\"fast-xml-parser mismatch\");"
+  },
+  {
+    "name": "dayjs",
+    "category": "dates",
+    "format": "cjs",
+    "smoke": "import dayjs from \"dayjs\";\nif (dayjs(\"2020-01-01\").year() !== 2020) throw new Error(\"dayjs year mismatch\");"
+  },
+  {
+    "name": "date-fns",
+    "category": "dates",
+    "format": "dual",
+    "smoke": "import { format, differenceInDays } from \"date-fns\";\nif (format(new Date(2020, 0, 1), \"yyyy\") !== \"2020\") throw new Error(\"date-fns format mismatch\");\nif (differenceInDays(new Date(2020, 0, 3), new Date(2020, 0, 1)) !== 2) throw new Error(\"date-fns diff mismatch\");"
+  },
+  {
+    "name": "moment",
+    "category": "dates",
+    "format": "cjs",
+    "smoke": "import moment from \"moment\";\nif (moment(\"2020-01-01\").year() !== 2020) throw new Error(\"moment year mismatch\");"
+  },
+  {
+    "name": "luxon",
+    "category": "dates",
+    "format": "dual",
+    "smoke": "import { DateTime } from \"luxon\";\nif (DateTime.fromISO(\"2020-01-01\").year !== 2020) throw new Error(\"luxon year mismatch\");"
+  },
+  {
+    "name": "crypto-js",
+    "category": "crypto-uuid-jwt",
+    "format": "cjs",
+    "smoke": "import CryptoJS from \"crypto-js\";\nif (CryptoJS.SHA256(\"x\").toString().length !== 64) throw new Error(\"crypto-js SHA256 mismatch\");",
+    "expect_node_builtins": [
+      "node:crypto"
+    ]
+  },
+  {
+    "name": "bcryptjs",
+    "category": "crypto-uuid-jwt",
+    "format": "dual",
+    "smoke": "import bcrypt from \"bcryptjs\";\nconst hash = bcrypt.hashSync(\"pw\", 4);\nif (!bcrypt.compareSync(\"pw\", hash)) throw new Error(\"bcryptjs compare mismatch\");",
+    "expect_node_builtins": [
+      "node:crypto"
+    ]
+  },
+  {
+    "name": "jsonwebtoken",
+    "category": "crypto-uuid-jwt",
+    "format": "cjs",
+    "smoke": "import jwt from \"jsonwebtoken\";\nconst token = jwt.sign({ a: 1 }, \"secret\");\nif (jwt.verify(token, \"secret\").a !== 1) throw new Error(\"jsonwebtoken roundtrip mismatch\");",
+    "expect_node_builtins": [
+      "node:crypto",
+      "node:buffer",
+      "node:util"
+    ]
+  },
+  {
+    "name": "jose",
+    "category": "crypto-uuid-jwt",
+    "format": "esm",
+    "smoke": "import { SignJWT, jwtVerify } from \"jose\";\nconst secret = new TextEncoder().encode(\"0123456789abcdef0123456789abcdef\");\nconst token = await new SignJWT({ a: 1 }).setProtectedHeader({ alg: \"HS256\" }).sign(secret);\nconst { payload } = await jwtVerify(token, secret);\nif (payload.a !== 1) throw new Error(\"jose roundtrip mismatch\");",
+    "expect_node_builtins": [
+      "node:crypto",
+      "node:buffer"
+    ]
+  },
+  {
+    "name": "tweetnacl",
+    "category": "crypto-uuid-jwt",
+    "format": "cjs",
+    "smoke": "import nacl from \"tweetnacl\";\nconst keyPair = nacl.sign.keyPair();\nif (keyPair.publicKey.length !== 32) throw new Error(\"tweetnacl key length mismatch\");",
+    "expect_node_builtins": [
+      "node:crypto"
+    ]
+  },
+  {
+    "name": "md5",
+    "category": "crypto-uuid-jwt",
+    "format": "cjs",
+    "smoke": "import md5 from \"md5\";\nif (md5(\"abc\") !== \"900150983cd24fb0d6963f7d28e17f72\") throw new Error(\"md5 mismatch\");"
+  },
+  {
+    "name": "hash-wasm",
+    "category": "crypto-uuid-jwt",
+    "format": "dual",
+    "smoke": "import { md5 } from \"hash-wasm\";\nconst digest = await md5(\"abc\");\nif (digest !== \"900150983cd24fb0d6963f7d28e17f72\") throw new Error(\"hash-wasm md5 mismatch\");",
+    "expect_node_builtins": [
+      "node:crypto"
+    ]
+  },
+  {
+    "name": "handlebars",
+    "category": "templating",
+    "format": "cjs",
+    "smoke": "import Handlebars from \"handlebars\";\nif (Handlebars.compile(\"Hi {{name}}\")({ name: \"A\" }) !== \"Hi A\") throw new Error(\"handlebars render mismatch\");"
+  },
+  {
+    "name": "mustache",
+    "category": "templating",
+    "format": "dual",
+    "smoke": "import Mustache from \"mustache\";\nif (Mustache.render(\"Hi {{name}}\", { name: \"A\" }) !== \"Hi A\") throw new Error(\"mustache render mismatch\");"
+  },
+  {
+    "name": "ejs",
+    "category": "templating",
+    "format": "dual",
+    "smoke": "import ejs from \"ejs\";\nif (ejs.render(\"Hi <%= name %>\", { name: \"A\" }) !== \"Hi A\") throw new Error(\"ejs render mismatch\");"
+  },
+  {
+    "name": "nunjucks",
+    "category": "templating",
+    "format": "cjs",
+    "smoke": "import nunjucks from \"nunjucks\";\nif (nunjucks.renderString(\"Hi {{ name }}\", { name: \"A\" }) !== \"Hi A\") throw new Error(\"nunjucks render mismatch\");"
+  },
+  {
+    "name": "winston",
+    "category": "logging",
+    "format": "cjs",
+    "smoke": "import winston from \"winston\";\nconst logger = winston.createLogger({ transports: [new winston.transports.Console({ silent: true })] });\nlogger.info(\"probe\");",
+    "expect_node_builtins": [
+      "node:fs",
+      "node:os",
+      "node:util",
+      "node:stream"
+    ]
+  },
+  {
+    "name": "pino",
+    "category": "logging",
+    "format": "cjs",
+    "smoke": "import pino from \"pino\";\nconst logger = pino({ enabled: false });\nlogger.info(\"probe\");",
+    "expect_node_builtins": [
+      "node:os",
+      "node:util",
+      "node:stream"
+    ]
+  },
+  {
+    "name": "debug",
+    "category": "logging",
+    "format": "cjs",
+    "smoke": "import debug from \"debug\";\nif (typeof debug(\"compat\") !== \"function\") throw new Error(\"debug factory mismatch\");",
+    "expect_node_builtins": [
+      "node:tty",
+      "node:util"
+    ]
+  },
+  {
+    "name": "consola",
+    "category": "logging",
+    "format": "dual",
+    "smoke": "import consola from \"consola\";\nconsola.level = -999;\nconsola.info(\"probe\");"
+  },
+  {
+    "name": "immer",
+    "category": "state-fp",
+    "format": "dual",
+    "smoke": "import { produce } from \"immer\";\nconst next = produce({ a: 1 }, (draft) => { draft.a = 2; });\nif (next.a !== 2) throw new Error(\"immer produce mismatch\");"
+  },
+  {
+    "name": "rxjs",
+    "category": "state-fp",
+    "format": "dual",
+    "smoke": "import { firstValueFrom, map, of } from \"rxjs\";\nconst value = await firstValueFrom(of(1).pipe(map((x) => x + 1)));\nif (value !== 2) throw new Error(\"rxjs pipeline mismatch\");"
+  },
+  {
+    "name": "fp-ts",
+    "category": "state-fp",
+    "format": "dual",
+    "smoke": "import * as O from \"fp-ts/lib/Option.js\";\nconst some = O.some(1);\nif (some._tag !== \"Some\" || O.toNullable(some) !== 1) throw new Error(\"fp-ts Option mismatch\");"
+  },
+  {
+    "name": "redux",
+    "category": "state-fp",
+    "format": "dual",
+    "smoke": "import { createStore } from \"redux\";\nconst store = createStore((state = 0, action) => (action.type === \"inc\" ? state + 1 : state));\nstore.dispatch({ type: \"inc\" });\nif (store.getState() !== 1) throw new Error(\"redux getState mismatch\");"
+  },
+  {
+    "name": "zustand",
+    "category": "state-fp",
+    "format": "dual",
+    "smoke": "import { createStore } from \"zustand/vanilla\";\nconst store = createStore(() => 0);\nif (store.getState() !== 0) throw new Error(\"zustand getState mismatch\");"
+  },
+  {
+    "name": "mathjs",
+    "category": "math-data",
+    "format": "dual",
+    "smoke": "import { evaluate } from \"mathjs\";\nif (evaluate(\"2 + 2\") !== 4) throw new Error(\"mathjs evaluate mismatch\");"
+  },
+  {
+    "name": "decimal.js",
+    "category": "math-data",
+    "format": "dual",
+    "smoke": "import Decimal from \"decimal.js\";\nif (new Decimal(0.1).plus(0.2).toNumber() !== 0.3) throw new Error(\"decimal.js sum mismatch\");"
+  },
+  {
+    "name": "bignumber.js",
+    "category": "math-data",
+    "format": "dual",
+    "smoke": "import BigNumber from \"bignumber.js\";\nif (new BigNumber(2).pow(10).toNumber() !== 1024) throw new Error(\"bignumber.js pow mismatch\");"
+  },
+  {
+    "name": "big.js",
+    "category": "math-data",
+    "format": "dual",
+    "smoke": "import Big from \"big.js\";\nif (new Big(0.1).plus(0.2).toString() !== \"0.3\") throw new Error(\"big.js sum mismatch\");"
+  },
+  {
+    "name": "simple-statistics",
+    "category": "math-data",
+    "format": "dual",
+    "smoke": "import * as ss from \"simple-statistics\";\nif (ss.mean([1, 2, 3]) !== 2) throw new Error(\"simple-statistics mean mismatch\");"
+  },
+  {
+    "name": "d3-array",
+    "category": "math-data",
+    "format": "esm",
+    "smoke": "import { max, mean } from \"d3-array\";\nif (max([1, 3, 2]) !== 3 || mean([2, 4]) !== 3) throw new Error(\"d3-array mismatch\");"
+  },
+  {
+    "name": "chai",
+    "category": "testing-assertion",
+    "format": "esm",
+    "smoke": "import { expect } from \"chai\";\nexpect(1 + 1).to.equal(2);"
+  },
+  {
+    "name": "sinon",
+    "category": "testing-assertion",
+    "format": "dual",
+    "smoke": "import sinon from \"sinon\";\nconst spy = sinon.spy();\nspy(1);\nif (!spy.calledWith(1)) throw new Error(\"sinon spy mismatch\");"
+  },
+  {
+    "name": "tiny-invariant",
+    "category": "testing-assertion",
+    "format": "dual",
+    "smoke": "import invariant from \"tiny-invariant\";\ninvariant(true, \"ok\");\nlet threw = false;\ntry { invariant(false, \"boom\"); } catch { threw = true; }\nif (!threw) throw new Error(\"tiny-invariant did not throw\");"
+  },
+  {
+    "name": "expect-type",
+    "category": "testing-assertion",
+    "format": "cjs",
+    "smoke": "import { expectTypeOf } from \"expect-type\";\nexpectTypeOf(1).toBeNumber();"
+  },
+  {
+    "name": "mocha",
+    "category": "testing-assertion",
+    "format": "esm",
+    "smoke": "import Mocha from \"mocha\";\nconst mocha = new Mocha();\nif (typeof mocha.addFile !== \"function\") throw new Error(\"mocha addFile missing\");",
+    "expect_node_builtins": [
+      "node:fs",
+      "node:path",
+      "node:util",
+      "node:events"
+    ]
+  },
+  {
+    "name": "express",
+    "category": "routing-web",
+    "format": "cjs",
+    "smoke": "import express from \"express\";\nconst app = express();\nif (typeof app.use !== \"function\" || typeof app.get !== \"function\") throw new Error(\"express API missing\");",
+    "expect_node_builtins": [
+      "node:http",
+      "node:stream",
+      "node:url",
+      "node:util",
+      "node:fs"
+    ]
+  },
+  {
+    "name": "koa",
+    "category": "routing-web",
+    "format": "dual",
+    "smoke": "import Koa from \"koa\";\nconst app = new Koa();\nif (typeof app.use !== \"function\") throw new Error(\"koa use missing\");",
+    "expect_node_builtins": [
+      "node:http",
+      "node:stream",
+      "node:util"
+    ]
+  },
+  {
+    "name": "fastify",
+    "category": "routing-web",
+    "format": "cjs",
+    "smoke": "import Fastify from \"fastify\";\nconst app = Fastify();\napp.get(\"/\", async () => ({ ok: true }));\nawait app.ready();\nawait app.close();",
+    "expect_node_builtins": [
+      "node:http",
+      "node:https",
+      "node:stream",
+      "node:url",
+      "node:util"
+    ]
+  },
+  {
+    "name": "cors",
+    "category": "routing-web",
+    "format": "cjs",
+    "smoke": "import cors from \"cors\";\nif (typeof cors !== \"function\") throw new Error(\"cors middleware missing\");"
+  },
+  {
+    "name": "cookie",
+    "category": "routing-web",
+    "format": "esm",
+    "smoke": "import { parseCookie, stringifyCookie } from \"cookie\";\nif (parseCookie(\"a=1\").a !== \"1\") throw new Error(\"cookie parse mismatch\");\nif (stringifyCookie({ a: \"1\" }) !== \"a=1\") throw new Error(\"cookie stringify mismatch\");"
+  },
+  {
+    "name": "cookie-parser",
+    "category": "routing-web",
+    "format": "cjs",
+    "smoke": "import cookieParser from \"cookie-parser\";\nif (typeof cookieParser !== \"function\") throw new Error(\"cookie-parser middleware missing\");"
+  },
+  {
+    "name": "pako",
+    "category": "compression-encoding",
+    "format": "dual",
+    "smoke": "import { deflate, inflate } from \"pako\";\nconst text = new TextDecoder().decode(inflate(deflate(new TextEncoder().encode(\"hello\"))));\nif (text !== \"hello\") throw new Error(\"pako roundtrip mismatch\");",
+    "expect_node_builtins": [
+      "node:zlib",
+      "node:buffer"
+    ]
+  },
+  {
+    "name": "fflate",
+    "category": "compression-encoding",
+    "format": "dual",
+    "smoke": "import { strFromU8, strToU8, unzlibSync, zlibSync } from \"fflate\";\nif (strFromU8(unzlibSync(zlibSync(strToU8(\"hi\")))) !== \"hi\") throw new Error(\"fflate roundtrip mismatch\");"
+  },
+  {
+    "name": "lz-string",
+    "category": "compression-encoding",
+    "format": "cjs",
+    "smoke": "import LZString from \"lz-string\";\nconst packed = LZString.compressToEncodedURIComponent(\"hi\");\nif (LZString.decompressFromEncodedURIComponent(packed) !== \"hi\") throw new Error(\"lz-string roundtrip mismatch\");"
+  },
+  {
+    "name": "he",
+    "category": "compression-encoding",
+    "format": "esm",
+    "smoke": "import { decode } from \"he\";\nif (decode(\"&amp;\") !== \"&\") throw new Error(\"he entity decode mismatch\");"
+  },
+  {
+    "name": "iconv-lite",
+    "category": "compression-encoding",
+    "format": "cjs",
+    "smoke": "import iconv from \"iconv-lite\";\nif (iconv.decode(iconv.encode(\"hi\", \"utf8\"), \"utf8\") !== \"hi\") throw new Error(\"iconv-lite roundtrip mismatch\");",
+    "expect_node_builtins": [
+      "node:buffer",
+      "node:string_decoder"
+    ]
+  },
+  {
+    "name": "acorn",
+    "category": "ast-tooling",
+    "format": "dual",
+    "smoke": "import * as acorn from \"acorn\";\nif (acorn.parse(\"const x = 1\", { ecmaVersion: 2022 }).body.length !== 1) throw new Error(\"acorn parse mismatch\");"
+  },
+  {
+    "name": "@babel/parser",
+    "category": "ast-tooling",
+    "format": "esm",
+    "smoke": "import { parse } from \"@babel/parser\";\nif (parse(\"const x = 1\").program.body.length !== 1) throw new Error(\"@babel/parser parse mismatch\");"
+  },
+  {
+    "name": "prettier",
+    "category": "ast-tooling",
+    "format": "dual",
+    "smoke": "import * as prettier from \"prettier\";\nconst out = await prettier.format(\"const x=1\", { parser: \"babel\" });\nif (out.trim() !== \"const x = 1;\") throw new Error(\"prettier output mismatch\");",
+    "expect_node_builtins": [
+      "node:fs",
+      "node:path",
+      "node:url",
+      "node:os"
+    ]
+  },
+  {
+    "name": "postcss",
+    "category": "ast-tooling",
+    "format": "dual",
+    "smoke": "import postcss from \"postcss\";\nif (postcss.parse(\"a{color:red}\").nodes.length !== 1) throw new Error(\"postcss parse mismatch\");"
+  },
+  {
+    "name": "terser",
+    "category": "ast-tooling",
+    "format": "dual",
+    "smoke": "import { minify } from \"terser\";\nconst result = await minify(\"function add(a, b) { return a + b; }\");\nif (!result.code) throw new Error(\"terser produced no code\");"
+  },
+  {
+    "name": "magic-string",
+    "category": "ast-tooling",
+    "format": "esm",
+    "smoke": "import MagicString from \"magic-string\";\nconst s = new MagicString(\"abc\");\ns.overwrite(0, 1, \"z\");\nif (s.toString() !== \"zbc\") throw new Error(\"magic-string overwrite mismatch\");"
+  }
+]

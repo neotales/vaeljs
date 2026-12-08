@@ -1,7 +1,8 @@
 # GitHub Actions Workflows
 
 All GitHub Actions referenced in `ci.yml`, `release.yml`, `publish-crates.yml`,
-`publish-npm-types.yml`, `security.yml`, and `nightly-smoke.yml`
+`publish-npm-types.yml`, `security.yml`, `nightly-smoke.yml`, and
+`npm-compat.yml`
 are pinned by immutable 40-character commit SHAs to Node 24 / composite releases
 (`actions/checkout` v7.0.1 with `persist-credentials: false`,
 `actions/setup-node` v7.2.0 at `8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce`,
@@ -391,6 +392,81 @@ temporary directories (`XDG_CACHE_HOME` isolated per run, cleaned up on exit):
 - **TLS / CAS / specifier regression**: If `vjs` or `vjs-lite` fails to resolve
   the pinned `npm:`, `jsr:`, or `https:`/`gh:`/`github:` targets under `--allow-remote`,
   inspect `vaeljs-remote` / `vaeljs-npm` HTTP client and cache handling.
+
+## `npm-compat.yml`
+
+Manual-only (`workflow_dispatch` only — no `push`, `pull_request`, or
+`schedule`) npm compatibility scorecard. Workflow-level permissions are
+strictly `contents: read`, `concurrency` never cancels in progress, and
+`CARGO_INCREMENTAL: "0"`/`RUST_TOOLCHAIN: "1.100.0"` match the other workflows.
+Uses pinned Rust `1.100.0`, Node `26.13.0` (`actions/setup-node` v7.2.0 with
+`package-manager-cache: false`), `Swatinem/rust-cache` (`key: npm-compat`), the
+`target/debug/build/gn_out` `librusty_v8` archive cache, and
+`eng/prune-stale-v8-cache.sh` exactly as non-release V8 jobs do in `ci.yml`.
+
+Inputs:
+- `runtime` (`both` | `vjs` | `vjs-lite`, default `both`)
+- `filter` (comma-separated package names or categories, default empty)
+- `limit` (default `100`)
+- `timeout_seconds` (per-package timeout, default `20`)
+- `fail_on_failures` (boolean, default `false` so exploratory runs always emit a
+  full report and stay green)
+
+Job:
+- **npm-compat (`ubuntu-24.04`, `timeout-minutes: 180`)**: installs Rust and
+  `lld`, runs `node --test eng/npm-compat/run.test.mjs` (helper unit tests), then
+  `node eng/npm-compat/run.mjs --dry-run` (validates the exact 100-entry
+  manifest, uniqueness, every `npm:` rewrite, and every smoke snippet), builds
+  only the requested binaries with
+  `cargo build --locked -p vaeljs --bin vjs` and/or
+  `-p vaeljs-lite --bin vjs-lite`, then executes `eng/npm-compat/run.mjs` over
+  each selected package in an isolated temporary workspace with a throwaway
+  `XDG_CACHE_HOME`. Every package is invoked as
+  `vjs --allow-remote --no-config <entry.mjs>` (there is no `run` subcommand)
+  with explicit `npm:<pkg>` specifiers. Captures exit code, duration, the
+  resolved version from the per-package `vael.lock`, and output tails,
+  classifies failures (`missing-node-builtin`, `cjs-unsupported`,
+  `missing-api`, `npm-resolve-error`, `timeout`, `runtime-error`), and
+  aggregates the top missing `node:*` builtins (expected vs surprise gaps) and
+  APIs. Reports are flushed after every row, so an interrupted or timed-out job
+  still leaves a partial scorecard. Writes the Markdown scorecard to
+  `$GITHUB_STEP_SUMMARY` and uploads `report.json` + `report.md` as the
+  `npm-compat-report` artifact (`if: always()`, `retention-days: 30`).
+
+Environment scrubbing: the child gets only an allowlist (`PATH`, OS
+temp/system essentials, locale), a throwaway `XDG_CACHE_HOME`, and `HOME` /
+`USERPROFILE` pointing at the per-package workspace (which has no `.npmrc`).
+Host tokens and CI secrets are dropped, and
+`NPM_CONFIG_USERCONFIG`/`npm_config_userconfig` are blanked. This is **not** an
+OS sandbox: a package can still execute from the inherited `PATH` and open
+absolute paths, so the workflow relies on the ephemeral runner and the
+throwaway workspace for the boundary.
+
+See [eng/npm-compat/README.md](../../eng/npm-compat/README.md) for local usage
+and `gh workflow run` examples.
+
+### Documented failure modes (`npm-compat.yml`)
+- **Live registry flake or rate limit**: npm installs run against the public
+  registry. Transient `ECONNRESET`/`429` responses appear as
+  `npm-resolve-error` in the scorecard. Re-run the workflow; the CAS cache is
+  throwaway, so a rerun refetches cleanly.
+- **Per-package timeout (`sleep`-like hang)**: the harness kills the whole
+  process group on POSIX (`-pid`) or uses `taskkill /T /F /PID` on Windows after
+  `timeout_seconds` and records `timeout` rather than hanging the job.
+  `SIGINT`/`SIGTERM` also flush the partial report and kill in-flight children.
+  Raise `timeout_seconds` (maximum `3600`) for a slow package.
+- **Strict-mode red run**: `fail_on_failures=true` intentionally exits `1`
+  when any package fails. The scorecard, job summary, and artifact are still
+  produced because the summary/upload steps use `if: always()`. Leave the input
+  `false` for exploratory runs.
+- **Manifest drift**: `--dry-run` fails closed unless the manifest has exactly
+  100 packages, names are unique, `format`/`category` are valid, every snippet
+  references its package and rewrites to an `npm:<name>` specifier, and every
+  snippet parses. It needs no network and no binaries.
+- **Missing binary**: `--runtime both` (or a stale build) requires both
+  `target/debug/vjs` and `target/debug/vjs-lite` (with `.exe` accepted on
+  Windows); the harness exits `2` with the missing path before running any
+  package.
 
 ## `.github/dependabot.yml`, `eng/generate-lite-sbom-ws.py`, & `eng/build-npm-types.py`
 
