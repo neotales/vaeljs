@@ -14,9 +14,10 @@
 name: Publish npm Types
 
 on:
-  push:
-    tags:
-      - "v*"
+  # Temporarily disabled while npm setup is sorted out; uncomment and run `gh workflow enable publish-npm-types.yml` when ready.
+  # push:
+  #   tags:
+  #     - "v*"
   workflow_dispatch:
 
 permissions:

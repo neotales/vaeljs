@@ -1,12 +1,12 @@
 # Releasing `vaeljs`
 
 This repository releases prebuilt multi-target CLI archives (via
-[`.github/workflows/release.yml`](.github/workflows/release.yml)), 15 workspace
+[`.github/workflows/release.yml`](.github/workflows/release.yml)) and 15 workspace
 crates to crates.io (via [`.github/workflows/publish-crates.yml`](.github/workflows/publish-crates.yml)
-and [`eng/publish-crates.sh`](eng/publish-crates.sh)), and the
-`@neotales/types-vaeljs` TypeScript declaration package to npm (via
-[`.github/workflows/publish-npm-types.yml`](.github/workflows/publish-npm-types.yml)
-and [`eng/build-npm-types.py`](eng/build-npm-types.py)).
+and [`eng/publish-crates.sh`](eng/publish-crates.sh)). The
+`@neotales/types-vaeljs` TypeScript declaration package is staged locally with
+[`eng/build-npm-types.py`](eng/build-npm-types.py); its automated npm deployment
+is paused while npm setup is finalised.
 
 ---
 
@@ -173,6 +173,11 @@ After verifying Trusted Publishing across all 15 crates:
 ---
 
 ## 4a. `@neotales/types-vaeljs` Bootstrap & npm Trusted Publisher Setup
+
+**Status: temporarily paused** — `push.tags` is commented out in
+`.github/workflows/publish-npm-types.yml` and the workflow is disabled in GitHub Actions
+(`gh workflow disable publish-npm-types.yml`), so `v*` tags do not auto-deploy npm types pending
+npm setup; re-enable both when ready.
 
 npmjs.com requires `@neotales/types-vaeljs` to exist before Trusted Publishing
 (OIDC) can be configured on the package. Perform the initial bootstrap once from

@@ -287,6 +287,10 @@ Jobs:
 
 ## `publish-npm-types.yml`
 
+**Status: temporarily paused** — tag-triggered npm types deployment is disabled pending npm setup:
+`push.tags` is commented out in `publish-npm-types.yml` and the workflow is disabled in GitHub
+Actions (`gh workflow disable publish-npm-types.yml`); only `workflow_dispatch` remains.
+
 Tag-driven (`v*`) npm Trusted Publishing (OIDC) workflow for
 `@neotales/types-vaeljs`. Workflow-level permissions are strictly
 `contents: read`; `workflow_dispatch` runs only the read-only `check` job
