@@ -147,6 +147,8 @@ interface VaelBuiltInModuleMap {
   "vael:fs/acl": typeof import("vael:fs/acl");
   /** Built-in `vael:html` module object. @since 0.0.0-alpha.8 */
   "vael:html": typeof import("vael:html");
+  /** Built-in `vael:keepass` module object. @since 0.0.0-alpha.10 */
+  "vael:keepass": typeof import("vael:keepass");
   /** Built-in `vael:linux/keyring` module object. @since 0.0.0-alpha.8 */
   "vael:linux/keyring": typeof import("vael:linux/keyring");
   /** Built-in `vael:linux/libsecret` module object. @since 0.0.0-alpha.8 */

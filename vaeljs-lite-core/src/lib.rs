@@ -144,6 +144,8 @@ mod fs_acl;
 mod host_bridge;
 #[cfg(feature = "vael-html")]
 mod html;
+#[cfg(all(feature = "vael-keepass", not(target_arch = "wasm32")))]
+mod keepass;
 #[cfg(any(
     feature = "vael-archive",
     feature = "vael-crypto",
@@ -155,6 +157,7 @@ mod html;
     feature = "vael-fetch",
     feature = "vael-fs",
     feature = "vael-html",
+    feature = "vael-keepass",
     feature = "vael-os",
     feature = "vael-ssh",
     feature = "vael-template",

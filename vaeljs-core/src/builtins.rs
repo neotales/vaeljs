@@ -199,6 +199,16 @@ const ARCHIVE_REGISTRY_TOKEN: &str = "// __VAEL_ARCHIVE_REGISTRY_ENTRY__";
 #[cfg(feature = "vael-archive")]
 const ARCHIVE_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/archive.js"), "\n)");
 
+/// The marker replaced with the `keepass` implementation source.
+const KEEPASS_IMPL_TOKEN: &str = "// __VAEL_KEEPASS_IMPL__";
+
+/// The marker replaced with the `keepass` registry entry.
+const KEEPASS_REGISTRY_TOKEN: &str = "// __VAEL_KEEPASS_REGISTRY_ENTRY__";
+
+/// The `vael:keepass` factory source, compiled in only when `vael-keepass` is enabled.
+#[cfg(feature = "vael-keepass")]
+const KEEPASS_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/keepass.js"), "\n)");
+
 /// The marker replaced with the `fs/acl` implementation source.
 const FS_ACL_IMPL_TOKEN: &str = "// __VAEL_FS_ACL_IMPL__";
 
@@ -469,6 +479,20 @@ pub(crate) fn vael_shim() -> String {
     let shim = shim
         .replace(ARCHIVE_IMPL_TOKEN, "")
         .replace(ARCHIVE_REGISTRY_TOKEN, "");
+
+    #[cfg(feature = "vael-keepass")]
+    let shim = shim
+        .replace(
+            KEEPASS_IMPL_TOKEN,
+            &format!(
+                "const keepass = ({KEEPASS_IMPL_SOURCE})({{ call: Deno.core.ops.op_vael_keepass_call, save: Deno.core.ops.op_vael_keepass_save, saveSync: Deno.core.ops.op_vael_keepass_save_sync, saveFile: Deno.core.ops.op_vael_keepass_save_file, saveFileSync: Deno.core.ops.op_vael_keepass_save_file_sync, open: Deno.core.ops.op_vael_keepass_open, openFile: Deno.core.ops.op_vael_keepass_open_file, revealAttachment: Deno.core.ops.op_vael_keepass_reveal_attachment }});"
+            ),
+        )
+        .replace(KEEPASS_REGISTRY_TOKEN, "[\"vael:keepass\", keepass],");
+    #[cfg(not(feature = "vael-keepass"))]
+    let shim = shim
+        .replace(KEEPASS_IMPL_TOKEN, "")
+        .replace(KEEPASS_REGISTRY_TOKEN, "");
 
     #[cfg(feature = "vael-ansi")]
     let shim = shim
@@ -960,6 +984,14 @@ pub(crate) const ARCHIVE_SPECIFIER: &str = vaeljs_std::archive::SPECIFIER;
 /// The ECMAScript module source served for [`ARCHIVE_SPECIFIER`].
 #[cfg(feature = "vael-archive")]
 const ARCHIVE_MODULE: &str = include_str!("builtins/archive.esm.js");
+
+/// The canonical module specifier for the `keepass` built-in.
+#[cfg(feature = "vael-keepass")]
+pub(crate) const KEEPASS_SPECIFIER: &str = vaeljs_std::keepass::SPECIFIER;
+
+/// The ECMAScript module source served for [`KEEPASS_SPECIFIER`].
+#[cfg(feature = "vael-keepass")]
+const KEEPASS_MODULE: &str = include_str!("builtins/keepass.esm.js");
 
 /// The canonical module specifier for the `assert` built-in.
 ///
@@ -1614,6 +1646,8 @@ const BUILTINS: &[(&str, &str)] = &[
     ("html", HTML_SPECIFIER),
     #[cfg(feature = "vael-http")]
     ("http", HTTP_SPECIFIER),
+    #[cfg(feature = "vael-keepass")]
+    ("keepass", KEEPASS_SPECIFIER),
     #[cfg(feature = "vael-linux")]
     ("linux/keyring", LINUX_KEYRING_SPECIFIER),
     #[cfg(feature = "vael-linux")]
@@ -1777,6 +1811,8 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         HTML_SPECIFIER => Some(HTML_MODULE),
         #[cfg(feature = "vael-http")]
         HTTP_SPECIFIER => Some(HTTP_MODULE),
+        #[cfg(feature = "vael-keepass")]
+        KEEPASS_SPECIFIER => Some(KEEPASS_MODULE),
         #[cfg(feature = "vael-linux")]
         LINUX_KEYRING_SPECIFIER => Some(LINUX_KEYRING_MODULE),
         #[cfg(feature = "vael-linux")]

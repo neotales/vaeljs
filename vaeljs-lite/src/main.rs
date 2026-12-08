@@ -1136,6 +1136,9 @@ fn vael_modules_help() -> String {
     if cfg!(feature = "vael-html") {
         modules.push("vael:html");
     }
+    if cfg!(feature = "vael-keepass") {
+        modules.push("vael:keepass");
+    }
     if cfg!(feature = "vael-linux") {
         modules.extend_from_slice(&[
             "vael:linux/keyring",

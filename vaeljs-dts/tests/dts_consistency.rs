@@ -62,6 +62,7 @@ const V8_SPECIFIERS: &[&str] = &[
     "vael:fs/acl",
     "vael:html",
     "vael:http",
+    "vael:keepass",
     "vael:linux/keyring",
     "vael:linux/libsecret",
     "vael:linux/mounts",
@@ -169,6 +170,7 @@ const LITE_SPECIFIERS: &[&str] = &[
     "vael:fs",
     "vael:fs/acl",
     "vael:html",
+    "vael:keepass",
     "vael:linux/keyring",
     "vael:linux/libsecret",
     "vael:linux/mounts",
@@ -407,7 +409,10 @@ fn assert_no_forbidden_globals(label: &str, source: &str, is_node_module: bool) 
         .replace(".fetch(", ".(")
         .replace(".setTimeout(", ".(")
         .replace("vael:fetch", "vael:")
-        .replace("./vael/fetch.d.ts", "./vael/.d.ts");
+        .replace("./vael/fetch.d.ts", "./vael/.d.ts")
+        // `verifyTotp`'s fourth parameter is named `window` (step skew), not
+        // the browser global. Strip that parameter before the identifier scan.
+        .replace(", window?: number", "");
 
     if label.ends_with("::vael/linux/keyring.d.ts") {
         sanitized = sanitized.replace("\"process\"", "\"\"");

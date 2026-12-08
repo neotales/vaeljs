@@ -44,7 +44,7 @@ Remote loading (`https:`, `gh:`, `github:`, `jsr:`, and network `npm:` fetches) 
 | **Rust `Vael.engine`** | `"vael"` | `"vael-lite"` |
 | **Erasable `.ts` / `.mts` / `.vts`** | Yes (`deno_ast`) | Yes (`deno_ast`, opt-outable) |
 | **Async I/O, Timers & Server** | Yes (Tokio + Hyper + `vael:http` / `vael:db` / `vael:cron`) | Zero-Tokio `HostReactor` + `WorkerPool` + native timers (`vael:{fetch,ssh,archive,crypto,exec}`, `vael:test { timeout }`, `node:{timers*,fs/promises,zlib,crypto,child_process}`; no `vael:http`/`cron` or default `vael:db`) |
-| **Built-in Modules** | 107 default (`68 vael:*` + `39 node:*`; +3 opt-in `vael:{redis,nats,amqp}`; 110 total) | 92 default (`62 vael:*` + `30 node:*`, opt-outable; +opt-in `vael:db` / `vael:db/migrate`) |
+| **Built-in Modules** | 108 default (`69 vael:*` + `39 node:*`; +3 opt-in `vael:{redis,nats,amqp}`; 111 total) | 93 default (`63 vael:*` + `30 node:*`, opt-outable; +opt-in `vael:db` / `vael:db/migrate`) |
 | **`npm:`, Remote & `vael.jsonc`** | Yes (`npm:`, `jsr:`, `gh:`/`github:`, `https:`, `vael.jsonc`; remote opt-in) | Yes (`npm:`, `jsr:`, `gh:`/`github:`, `https:`, `vael.jsonc`; blocking `ureq` + `rustls`, opt-outable) |
 | **Embedding Footprint** | Full V8 + Tokio + Hyper (`vaeljs-core`, native-only) | Small, zero-V8 / zero-Tokio / zero-Hyper default (`vaeljs-lite-core`), opt-in `tokio-reactor` / `vael-db*`, and `wasm32` support (`32 vael:*` modules) |
 
@@ -110,7 +110,7 @@ fn main() -> Result<(), vaeljs_lite_core::Error> {
 }
 ```
 
-Default `vaeljs-lite-core` features include zero-Tokio `HostReactor` + `timers`, `remote` (`ureq` + `rustls`), `npm`, `node-compat`, `typescript`, and `62` `vael:*` modules (`92` total with `30` `node:*`); opt out with `--no-default-features` or opt in to `tokio-reactor` / `vael-db`..`vael-db-all`. `vaeljs-playground-wasm` exposes `32` `vael:*` modules on `wasm32-unknown-unknown`. Unshipped standalone embedding examples live in [`examples/embed-v8/`](examples/embed-v8/README.md) (`vaeljs-core`) and `examples/embed-lite-tokio/` (`vaeljs-lite-core` + `tokio-reactor`/`vael-db-all`). See also the [VaelJS Lite Embedding Guide](https://vaeljs.com/guides/embedding-vaeljs-lite/).
+Default `vaeljs-lite-core` features include zero-Tokio `HostReactor` + `timers`, `remote` (`ureq` + `rustls`), `npm`, `node-compat`, `typescript`, and `63` `vael:*` modules (`93` total with `30` `node:*`); opt out with `--no-default-features` or opt in to `tokio-reactor` / `vael-db`..`vael-db-all`. `vaeljs-playground-wasm` exposes `32` `vael:*` modules on `wasm32-unknown-unknown`. Unshipped standalone embedding examples live in [`examples/embed-v8/`](examples/embed-v8/README.md) (`vaeljs-core`) and `examples/embed-lite-tokio/` (`vaeljs-lite-core` + `tokio-reactor`/`vael-db-all`). See also the [VaelJS Lite Embedding Guide](https://vaeljs.com/guides/embedding-vaeljs-lite/).
 
 ## Building & Testing from Source
 

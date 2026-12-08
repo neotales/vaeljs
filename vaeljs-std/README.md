@@ -129,7 +129,7 @@ fn run_remote_command(
 
 * **Zero engine or async runtime dependencies:** Carries zero JavaScript engine crates (`v8`, `deno_core`, `deno_ast`, `rquickjs`), zero `tokio`, and zero `hyper`.
 * **Fail-closed defaults:** Secret buffers use `Zeroizing` where applicable, error messages avoid echoing secrets or caller paths, and bounded readers/limits cap memory usage.
-* **`wasm32` portable subset:** The `crypto`, `darwin-plist`, `dotenv`, `env` (in-memory store, no command substitution), `html`, `os` (dirs/pure parsers), `template`, and `win32-pe` features compile cleanly without OS socket or process dependencies (used by `vaeljs-playground-wasm` via `vaeljs-lite-core`). Features that require host processes, sockets, OS services/keyrings/registries, or native filesystem descriptors (`archive`, `darwin`, `exec`, `fetch`, `freebsd`, `fs`, `linux`, `platform-facades`, `ssh`, `unix`, `win32`) target native Unix/Windows hosts.
+* **`wasm32` portable subset:** The `crypto`, `darwin-plist`, `dotenv`, `env` (in-memory store, no command substitution), `html`, `os` (dirs/pure parsers), `template`, and `win32-pe` features compile cleanly without OS socket or process dependencies (used by `vaeljs-playground-wasm` via `vaeljs-lite-core`). Features that require host processes, sockets, OS services/keyrings/registries, or native filesystem descriptors (`archive`, `darwin`, `exec`, `fetch`, `freebsd`, `fs`, `keepass`, `linux`, `platform-facades`, `ssh`, `unix`, `win32`) target native Unix/Windows hosts.
 
 ## Features
 
@@ -149,6 +149,7 @@ All module features are opt-in (`default = []`):
 | `fs` | No | `vaeljs_std::fs` | `vael:fs` and `vael:fs/acl` (fail-closed filesystem primitives, virtual FD table, ACL/xattr) |
 | `html` | No | `vaeljs_std::html` | `vael:html` (synchronous HTML5 parser, CSS selector queries, DOM manipulation; Wasm-compatible) |
 | `http` | No | `vaeljs_std::http` | `vael:http` (`Router`, static file containment, `SetCookie`/`parse_cookies`, header/body policies) |
+| `keepass` | No | `vaeljs_std::keepass` | `vael:keepass` (KDBX 4.1 read/write, Argon2id/AES-256/GZip recommended writes, redacted snapshots, OTP, merge; native only) |
 | `linux` | No | `vaeljs_std::linux` | `vael:linux/{keyring,libsecret,mounts,systemd}` (Linux kernel keyctl, Secret Service, mounts, systemd) |
 | `os` | No | `vaeljs_std::os` | `vael:os/{dirs,release,user,signals,sysinfo,proc}` (XDG/SpecialFolder dirs, release, user, signals, sysinfo, proc) |
 | `platform-facades` | No | `vaeljs_std::os_facades` | `vael:os/{keyring,service}` (cross-platform OS credential keyring and service facades) |

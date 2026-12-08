@@ -17,6 +17,7 @@
     feature = "vael-freebsd",
     feature = "vael-fs",
     feature = "vael-html",
+    feature = "vael-keepass",
     feature = "vael-linux",
     feature = "vael-os",
     feature = "vael-os-facades",

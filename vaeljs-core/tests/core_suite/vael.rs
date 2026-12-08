@@ -78,6 +78,9 @@ fn expected_specifiers() -> String {
     if cfg!(feature = "vael-http") {
         entries.push("vael:http");
     }
+    if cfg!(feature = "vael-keepass") {
+        entries.push("vael:keepass");
+    }
     if cfg!(feature = "vael-linux") {
         entries.extend([
             "vael:linux/keyring",

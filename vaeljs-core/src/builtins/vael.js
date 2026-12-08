@@ -3728,6 +3728,7 @@
     // __VAEL_ASSERT_IMPL__
     // __VAEL_ANSI_IMPL__
     // __VAEL_ARCHIVE_IMPL__
+    // __VAEL_KEEPASS_IMPL__
     // __VAEL_SLICES_IMPL__
     // __VAEL_DB_IMPL__
     // __VAEL_ENV_IMPL__
@@ -3785,6 +3786,7 @@
         ["vael:fs/acl", fsAcl],
         // __VAEL_HTML_REGISTRY_ENTRY__
         // __VAEL_HTTP_REGISTRY_ENTRY__
+        // __VAEL_KEEPASS_REGISTRY_ENTRY__
         // __VAEL_LINUX_REGISTRY_ENTRIES__
         // __VAEL_NATS_REGISTRY_ENTRY__
         ["vael:os", os],

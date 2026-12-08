@@ -23,12 +23,14 @@ categories = ["compilers", "web-programming", "asynchronous"]
 # under `vael-slices`, so it is not embedded in a disabled binary. Features are
 # additive and unify across the dependency graph; this is surface selection,
 # not a sandbox.
-default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-slices", "vael-strings", "vael-template", "vael-unix", "vael-win32", "node-compat", "npm"]
+default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-keepass", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-slices", "vael-strings", "vael-template", "vael-unix", "vael-win32", "node-compat", "npm"]
 # The shared `vael:ansi` module backed by `vaeljs-builtins/ansi`.
 vael-ansi = ["vaeljs-builtins/ansi"]
 # The `vael:archive` hardened archive module (`tar`, `tar.gz`, `tar.zst`, `zip`)
 # backed by `vaeljs-std/archive`. Opt-outable with `--no-default-features`.
 vael-archive = ["vaeljs-std/archive"]
+# The `vael:keepass` KDBX module backed by `vaeljs-std/keepass`.
+vael-keepass = ["vaeljs-std/keepass"]
 # The native `chars` binding and its canonical V8 registration. This enables
 # the shared `chars` module in `vaeljs-builtins`.
 vael-chars = ["vaeljs-builtins/chars"]

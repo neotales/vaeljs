@@ -195,6 +195,10 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
     if name == crate::archive::SPECIFIER {
         return Some(crate::archive::SPECIFIER);
     }
+    #[cfg(all(feature = "vael-keepass", not(target_arch = "wasm32")))]
+    if name == crate::keepass::SPECIFIER {
+        return Some(crate::keepass::SPECIFIER);
+    }
     #[cfg(feature = "vael-crypto")]
     if name == crate::crypto::SPECIFIER {
         return Some(crate::crypto::SPECIFIER);
@@ -1434,6 +1438,10 @@ impl Loader for FileLoader {
         #[cfg(feature = "vael-archive")]
         if name == crate::archive::SPECIFIER {
             return Module::declare_def::<crate::archive::ArchiveModule, _>(ctx.clone(), name);
+        }
+        #[cfg(all(feature = "vael-keepass", not(target_arch = "wasm32")))]
+        if name == crate::keepass::SPECIFIER {
+            return Module::declare_def::<crate::keepass::KeepassModule, _>(ctx.clone(), name);
         }
         #[cfg(feature = "vael-crypto")]
         if name == crate::crypto::SPECIFIER {

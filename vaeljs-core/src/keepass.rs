@@ -1,0 +1,2482 @@
+//! V8/`deno_core` host ops for `vael:keepass`.
+//!
+//! The document model, credential assembly, limits, redacted snapshots, and
+//! byte `open`/`save` live in [`vaeljs_std::keepass`]. This module parses V8
+//! arguments strictly (plain objects, no getters, no proxies, no symbol keys),
+//! keeps one handle table per isolate, offloads `open`/`save` to the blocking
+//! worker pool, and implements the native file helpers.
+//!
+//! Snapshots are returned as JSON strings produced by
+//! [`vaeljs_std::keepass::json`]. That keeps the redaction surface in one
+//! place and lets both engine bindings share it. Binary results (`save`,
+//! `revealAttachment`) are returned as `Uint8Array` values.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use deno_core::OpState;
+use deno_core::op2;
+use deno_core::v8;
+use deno_error::JsErrorBox;
+use vaeljs_std::keepass::json;
+use vaeljs_std::keepass::{
+    self, CredentialInput, DeleteMode, DeleteOptions, EntryInput, EntryPatch, FieldInput,
+    GroupInput, KeePassError, KeePassErrorCode, KeePassLimits, KeePassLimitsProfile, Limits,
+    ListOptions, MergeStrategyOption, OtpAlgorithmOption, OtpDigitsOption, OtpEncoderOption,
+    PathComparison, SaveOptions, SavePreset, SecretInput, TotpParams, Vault,
+};
+
+use vaeljs_std::keepass::{HotpParams, build_credentials};
+
+const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
+
+/// Maximum live decrypted vault handles retained per isolate.
+const MAX_OPEN_DATABASES: usize = 256;
+
+#[derive(Clone, Debug)]
+enum BindingError {
+    Type(String),
+    Keepass(KeePassError),
+    Internal,
+}
+
+impl From<KeePassError> for BindingError {
+    fn from(error: KeePassError) -> Self {
+        Self::Keepass(error)
+    }
+}
+
+fn type_error(message: impl Into<String>) -> BindingError {
+    BindingError::Type(message.into())
+}
+
+fn internal<E>(_error: E) -> BindingError {
+    BindingError::Internal
+}
+
+fn encode_error(error: &BindingError) -> String {
+    match error {
+        BindingError::Type(message) => json::type_error(message),
+        BindingError::Keepass(error) => json::error(error),
+        BindingError::Internal => json::error(&KeePassError::internal()),
+    }
+}
+
+#[derive(Default)]
+struct KeepassState {
+    next: u64,
+    handles: BTreeMap<u64, Arc<Mutex<Option<Vault>>>>,
+}
+
+impl KeepassState {
+    fn insert(&mut self, vault: Vault) -> Result<u64, BindingError> {
+        if self.handles.len() >= MAX_OPEN_DATABASES {
+            return Err(BindingError::Keepass(KeePassError::new(
+                KeePassErrorCode::Limit,
+                "too many open KDBX databases",
+            )));
+        }
+        let id = self.next.checked_add(1).ok_or(BindingError::Internal)?;
+        self.next = id;
+        self.handles.insert(id, Arc::new(Mutex::new(Some(vault))));
+        Ok(id)
+    }
+
+    fn get(&self, id: u64) -> Option<Arc<Mutex<Option<Vault>>>> {
+        self.handles.get(&id).cloned()
+    }
+
+    fn remove(&mut self, id: u64) -> Option<Arc<Mutex<Option<Vault>>>> {
+        self.handles.remove(&id)
+    }
+}
+
+#[derive(Clone)]
+struct KeepassStateHandle(Arc<Mutex<KeepassState>>);
+
+impl Default for KeepassStateHandle {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(KeepassState::default())))
+    }
+}
+
+fn state_handle(
+    state: &Rc<std::cell::RefCell<OpState>>,
+) -> Result<Arc<Mutex<KeepassState>>, BindingError> {
+    let borrowed = state.borrow();
+    borrowed
+        .try_borrow::<KeepassStateHandle>()
+        .map(|handle| Arc::clone(&handle.0))
+        .ok_or(BindingError::Internal)
+}
+
+fn with_vault<T>(
+    handles: &Arc<Mutex<KeepassState>>,
+    id: u64,
+    operation: impl FnOnce(&mut Vault) -> Result<T, BindingError>,
+) -> Result<T, BindingError> {
+    let vault = {
+        let table = handles.lock().map_err(internal)?;
+        table
+            .get(id)
+            .ok_or_else(|| BindingError::Keepass(KeePassError::closed()))?
+    };
+    let mut guard = vault.lock().map_err(internal)?;
+    let vault = guard
+        .as_mut()
+        .ok_or_else(|| BindingError::Keepass(KeePassError::closed()))?;
+    operation(vault)
+}
+
+fn with_vault_ref<T>(
+    handles: &Arc<Mutex<KeepassState>>,
+    id: u64,
+    operation: impl FnOnce(&Vault) -> Result<T, BindingError>,
+) -> Result<T, BindingError> {
+    let vault = {
+        let table = handles.lock().map_err(internal)?;
+        table
+            .get(id)
+            .ok_or_else(|| BindingError::Keepass(KeePassError::closed()))?
+    };
+    let guard = vault.lock().map_err(internal)?;
+    let vault = guard
+        .as_ref()
+        .ok_or_else(|| BindingError::Keepass(KeePassError::closed()))?;
+    operation(vault)
+}
+
+// ---------------------------------------------------------------------------
+// V8 argument parsing
+// ---------------------------------------------------------------------------
+
+fn arg<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    args: v8::Local<'s, v8::Array>,
+    index: u32,
+) -> Option<v8::Local<'s, v8::Value>> {
+    args.get_index(scope, index)
+}
+
+fn undefined_value<'s>(scope: &v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Value> {
+    v8::undefined(scope).into()
+}
+
+fn args_length(value: v8::Local<'_, v8::Value>) -> Result<v8::Local<'_, v8::Array>, BindingError> {
+    v8::Local::<v8::Array>::try_from(value).map_err(|_| type_error("arguments must be an array"))
+}
+
+fn string_value<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    message: &'static str,
+) -> Result<String, BindingError> {
+    let Ok(text) = v8::Local::<v8::String>::try_from(value) else {
+        return Err(type_error(message));
+    };
+    let text = text.to_rust_string_lossy(scope);
+    if text.contains('\0') {
+        return Err(type_error(message));
+    }
+    Ok(text)
+}
+
+fn optional_string<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    message: &'static str,
+) -> Result<Option<String>, BindingError> {
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    string_value(scope, value, message).map(Some)
+}
+
+fn number_value<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    message: &'static str,
+) -> Result<f64, BindingError> {
+    if !value.is_number() {
+        return Err(type_error(message));
+    }
+    value.number_value(scope).ok_or_else(|| type_error(message))
+}
+
+fn safe_integer<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    message: &'static str,
+) -> Result<u64, BindingError> {
+    let number = number_value(scope, value, message)?;
+    if !number.is_finite()
+        || number.trunc() != number
+        || number < 0.0
+        || number > MAX_SAFE_INTEGER_F64
+    {
+        return Err(type_error(message));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Ok(number as u64)
+}
+
+fn optional_safe_integer<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    message: &'static str,
+) -> Result<Option<u64>, BindingError> {
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    safe_integer(scope, value, message).map(Some)
+}
+
+fn boolean_value<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    message: &'static str,
+) -> Result<bool, BindingError> {
+    if !value.is_boolean() {
+        return Err(type_error(message));
+    }
+    Ok(value.boolean_value(scope))
+}
+
+fn bytes_value<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    message: &'static str,
+) -> Result<Vec<u8>, BindingError> {
+    let Ok(view) = v8::Local::<v8::Uint8Array>::try_from(value) else {
+        return Err(type_error(message));
+    };
+    let Some(buffer) = view.buffer(scope) else {
+        return Err(type_error("input is detached or out of bounds"));
+    };
+    if buffer.was_detached() {
+        return Err(type_error("input is detached or out of bounds"));
+    }
+    let store = buffer.get_backing_store();
+    if store.is_shared() {
+        return Err(type_error(
+            "SharedArrayBuffer-backed Uint8Array is not supported",
+        ));
+    }
+    if store.is_resizable_by_user_javascript() {
+        return Err(type_error(
+            "ResizableArrayBuffer-backed Uint8Array is not supported",
+        ));
+    }
+    let length = view.byte_length();
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| type_error("buffer allocation failed"))?;
+    bytes.resize(length, 0);
+    if view.copy_contents(&mut bytes) != length {
+        return Err(type_error("input is detached or out of bounds"));
+    }
+    Ok(bytes)
+}
+
+fn plain_object_prototype<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    message: &'static str,
+) -> Result<v8::Local<'s, v8::Value>, BindingError> {
+    v8::Object::new(scope)
+        .get_prototype(scope)
+        .ok_or_else(|| type_error(message))
+}
+
+fn own_descriptor_field<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+    name: &str,
+    message: &'static str,
+) -> Result<Option<v8::Local<'s, v8::Value>>, BindingError> {
+    let Some(key) = v8::String::new(scope, name) else {
+        return Err(type_error(message));
+    };
+    let key: v8::Local<'s, v8::Name> = key.into();
+    match object.has_own_property(scope, key) {
+        Some(true) => object
+            .get(scope, key.into())
+            .map(Some)
+            .ok_or_else(|| type_error(message)),
+        Some(false) => Ok(None),
+        None => Err(type_error(message)),
+    }
+}
+
+fn own_boolean(
+    scope: &v8::PinScope<'_, '_>,
+    object: v8::Local<'_, v8::Object>,
+    name: &str,
+    message: &'static str,
+) -> Result<bool, BindingError> {
+    let Some(value) = own_descriptor_field(scope, object, name, message)? else {
+        return Err(type_error(message));
+    };
+    if !value.is_boolean() {
+        return Err(type_error(message));
+    }
+    Ok(value.boolean_value(scope))
+}
+
+fn visit_plain_object_own<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    message: &'static str,
+    mut on_field: impl FnMut(
+        &v8::PinScope<'s, '_>,
+        &str,
+        v8::Local<'s, v8::Value>,
+    ) -> Result<(), BindingError>,
+) -> Result<(), BindingError> {
+    if !value.is_object() || value.is_proxy() || value.is_array() || value.is_function() {
+        return Err(type_error(message));
+    }
+    let object = v8::Local::<v8::Object>::try_from(value).map_err(|_| type_error(message))?;
+    let Some(prototype) = object.get_prototype(scope) else {
+        return Err(type_error(message));
+    };
+    if !prototype.is_null() && prototype != plain_object_prototype(scope, message)? {
+        return Err(type_error(message));
+    }
+    let args = v8::GetPropertyNamesArgs {
+        mode: v8::KeyCollectionMode::OwnOnly,
+        property_filter: v8::PropertyFilter::ALL_PROPERTIES,
+        index_filter: v8::IndexFilter::IncludeIndices,
+        key_conversion: v8::KeyConversionMode::ConvertToString,
+    };
+    let Some(names) = object.get_own_property_names(scope, args) else {
+        return Err(type_error(message));
+    };
+    for index in 0..names.length() {
+        let Some(name_value) = names.get_index(scope, index) else {
+            return Err(type_error(message));
+        };
+        if name_value.is_symbol() {
+            return Err(type_error("options must not contain symbol properties"));
+        }
+        let Ok(name) = v8::Local::<v8::Name>::try_from(name_value) else {
+            return Err(type_error(message));
+        };
+        let Some(descriptor_value) = object.get_own_property_descriptor(scope, name) else {
+            return Err(type_error(message));
+        };
+        let Ok(descriptor) = v8::Local::<v8::Object>::try_from(descriptor_value) else {
+            return Err(type_error(message));
+        };
+        if !own_boolean(scope, descriptor, "enumerable", message)? {
+            return Err(type_error(
+                "options must not contain non-enumerable properties",
+            ));
+        }
+        if own_descriptor_field(scope, descriptor, "get", message)?.is_some()
+            || own_descriptor_field(scope, descriptor, "set", message)?.is_some()
+        {
+            return Err(type_error("options must not contain accessor properties"));
+        }
+        let Ok(key_str) = v8::Local::<v8::String>::try_from(name_value) else {
+            return Err(type_error(message));
+        };
+        let key = key_str.to_rust_string_lossy(scope);
+        let Some(field_value) = own_descriptor_field(scope, descriptor, "value", message)? else {
+            return Err(type_error(message));
+        };
+        on_field(scope, &key, field_value)?;
+    }
+    Ok(())
+}
+
+fn parse_limits_object<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<KeePassLimits, BindingError> {
+    let mut limits = KeePassLimits::default();
+    visit_plain_object_own(
+        scope,
+        value,
+        "options.limits must be a plain object",
+        |scope, key, field| {
+            let message = "limits values must be non-negative safe integers";
+            match key {
+                "maxInputBytes" => {
+                    limits.max_input_bytes = optional_safe_integer(scope, field, message)?
+                }
+                "maxHeaderBytes" => {
+                    limits.max_header_bytes = optional_safe_integer(scope, field, message)?
+                }
+                "maxAesKdfRounds" => {
+                    limits.max_aes_kdf_rounds = optional_safe_integer(scope, field, message)?;
+                }
+                "maxArgon2MemoryKib" => {
+                    limits.max_argon2_memory_kib = optional_safe_integer(scope, field, message)?;
+                }
+                "maxArgon2Time" => {
+                    limits.max_argon2_time = optional_safe_integer(scope, field, message)?
+                }
+                "maxArgon2Lanes" => {
+                    limits.max_argon2_lanes = optional_safe_integer(scope, field, message)?;
+                }
+                "maxArgon2WorkKibPasses" => {
+                    limits.max_argon2_work_kib_passes =
+                        optional_safe_integer(scope, field, message)?;
+                }
+                "maxDecompressedBytes" => {
+                    limits.max_decompressed_bytes = optional_safe_integer(scope, field, message)?;
+                }
+                "maxBlocks" => limits.max_blocks = optional_safe_integer(scope, field, message)?,
+                "maxBlockBytes" => {
+                    limits.max_block_bytes = optional_safe_integer(scope, field, message)?
+                }
+                "maxXmlChars" => {
+                    limits.max_xml_chars = optional_safe_integer(scope, field, message)?
+                }
+                "maxXmlDepth" => {
+                    limits.max_xml_depth = optional_safe_integer(scope, field, message)?
+                }
+                "maxBinaryBytes" => {
+                    limits.max_binary_bytes = optional_safe_integer(scope, field, message)?;
+                }
+                "maxBinaryRecords" => {
+                    limits.max_binary_records = optional_safe_integer(scope, field, message)?;
+                }
+                "maxEntries" => limits.max_entries = optional_safe_integer(scope, field, message)?,
+                _ => return Err(type_error("unknown options.limits key")),
+            }
+            Ok(())
+        },
+    )?;
+    Ok(limits)
+}
+
+fn parse_limits<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<Limits, BindingError> {
+    if value.is_undefined() {
+        return Ok(Limits::standard());
+    }
+    let mut profile = KeePassLimitsProfile::Standard;
+    let mut overrides = KeePassLimits::default();
+    visit_plain_object_own(
+        scope,
+        value,
+        "options must be a plain object",
+        |scope, key, field| {
+            match key {
+                "profile" => {
+                    let text = string_value(scope, field, "options.profile must be a string")?;
+                    profile = KeePassLimitsProfile::parse(&text).ok_or_else(|| {
+                        type_error("options.profile must be \"standard\" or \"trusted\"")
+                    })?;
+                }
+                "limits" => overrides = parse_limits_object(scope, field)?,
+                _ => return Err(type_error("unknown option key")),
+            }
+            Ok(())
+        },
+    )?;
+    Ok(profile.limits().apply(&overrides)?)
+}
+
+fn parse_credentials<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    allow_key_path: bool,
+) -> Result<CredentialInput, BindingError> {
+    let mut input = CredentialInput::default();
+    let mut key_path: Option<String> = None;
+    visit_plain_object_own(
+        scope,
+        value,
+        "credentials must be a plain object",
+        |scope, key, field| {
+            match key {
+                "password" => {
+                    input.password = Some(string_value(
+                        scope,
+                        field,
+                        "credentials.password must be a string",
+                    )?);
+                }
+                "keyFile" => {
+                    input.key_file = Some(bytes_value(
+                        scope,
+                        field,
+                        "credentials.keyFile must be a Uint8Array",
+                    )?);
+                }
+                "keyFilePath" if allow_key_path => {
+                    key_path = Some(string_value(
+                        scope,
+                        field,
+                        "credentials.keyFilePath must be a string",
+                    )?);
+                }
+                "keyFilePath" => {
+                    return Err(type_error(
+                        "credentials.keyFilePath is accepted only by the file helpers",
+                    ));
+                }
+                _ => return Err(type_error("unknown credentials key")),
+            }
+            Ok(())
+        },
+    )?;
+    if key_path.is_some() && input.key_file.is_some() {
+        return Err(type_error(
+            "credentials.keyFile and credentials.keyFilePath are mutually exclusive",
+        ));
+    }
+    if let Some(path) = key_path {
+        input.key_file = Some(keepass::file::read_key_file(&path)?);
+    }
+    Ok(input)
+}
+
+fn parse_comparison<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<PathComparison, BindingError> {
+    if value.is_undefined() {
+        return Ok(PathComparison::AsciiCaseInsensitive);
+    }
+    let mut comparison = PathComparison::AsciiCaseInsensitive;
+    visit_plain_object_own(
+        scope,
+        value,
+        "query must be a plain object",
+        |scope, key, field| {
+            match key {
+                "comparison" => {
+                    let text = string_value(scope, field, "query.comparison must be a string")?;
+                    comparison = match text.as_str() {
+                        "ascii-case-insensitive" => PathComparison::AsciiCaseInsensitive,
+                        "ordinal" => PathComparison::Ordinal,
+                        _ => {
+                            return Err(type_error(
+                                "query.comparison must be \"ascii-case-insensitive\" or \"ordinal\"",
+                            ));
+                        }
+                    };
+                }
+                _ => return Err(type_error("unknown query key")),
+            }
+            Ok(())
+        },
+    )?;
+    Ok(comparison)
+}
+
+fn parse_list_options<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<ListOptions, BindingError> {
+    if value.is_undefined() {
+        return Ok(ListOptions {
+            group: None,
+            recursive: true,
+        });
+    }
+    let mut options = ListOptions {
+        group: None,
+        recursive: true,
+    };
+    visit_plain_object_own(
+        scope,
+        value,
+        "options must be a plain object",
+        |scope, key, field| {
+            match key {
+                "group" => {
+                    let text = string_value(scope, field, "options.group must be a string")?;
+                    options.group =
+                        Some(keepass::parse_uuid(&text).map_err(BindingError::Keepass)?);
+                }
+                "recursive" => {
+                    options.recursive =
+                        boolean_value(scope, field, "options.recursive must be a boolean")?;
+                }
+                _ => return Err(type_error("unknown option key")),
+            }
+            Ok(())
+        },
+    )?;
+    Ok(options)
+}
+
+fn parse_delete_options<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<DeleteOptions, BindingError> {
+    if value.is_undefined() {
+        return Ok(DeleteOptions::default());
+    }
+    let mut options = DeleteOptions::default();
+    visit_plain_object_own(
+        scope,
+        value,
+        "options must be a plain object",
+        |scope, key, field| {
+            match key {
+                "mode" => {
+                    let text = string_value(scope, field, "options.mode must be a string")?;
+                    options.mode = Some(match text.as_str() {
+                        "recycle" => DeleteMode::Recycle,
+                        "purge" => DeleteMode::Purge,
+                        _ => {
+                            return Err(type_error(
+                                "options.mode must be \"recycle\" or \"purge\"",
+                            ));
+                        }
+                    });
+                }
+                _ => return Err(type_error("unknown option key")),
+            }
+            Ok(())
+        },
+    )?;
+    Ok(options)
+}
+
+fn parse_group_input<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<GroupInput, BindingError> {
+    let mut input = GroupInput::default();
+    visit_plain_object_own(
+        scope,
+        value,
+        "input must be a plain object",
+        |scope, key, field| {
+            match key {
+                "name" => input.name = string_value(scope, field, "input.name must be a string")?,
+                "notes" => {
+                    input.notes = Some(string_value(scope, field, "input.notes must be a string")?);
+                }
+                "tags" => input.tags = Some(parse_string_array(scope, field, "input.tags")?),
+                "iconId" => {
+                    input.icon_id = Some(
+                        u32::try_from(safe_integer(scope, field, "input.iconId must be a u32")?)
+                            .map_err(|_| type_error("input.iconId must be a u32"))?,
+                    );
+                }
+                _ => return Err(type_error("unknown input key")),
+            }
+            Ok(())
+        },
+    )?;
+    Ok(input)
+}
+
+fn parse_string_array<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    message: &'static str,
+) -> Result<Vec<String>, BindingError> {
+    let array = v8::Local::<v8::Array>::try_from(value).map_err(|_| type_error(message))?;
+    let mut out = Vec::with_capacity(array.length() as usize);
+    for index in 0..array.length() {
+        let Some(item) = array.get_index(scope, index) else {
+            return Err(type_error(message));
+        };
+        out.push(string_value(scope, item, message)?);
+    }
+    Ok(out)
+}
+
+fn parse_field_inputs<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<Vec<FieldInput>, BindingError> {
+    let array = v8::Local::<v8::Array>::try_from(value)
+        .map_err(|_| type_error("input.fields must be an array"))?;
+    let mut fields = Vec::with_capacity(array.length() as usize);
+    for index in 0..array.length() {
+        let Some(item) = array.get_index(scope, index) else {
+            return Err(type_error("input.fields must be an array"));
+        };
+        let mut field = FieldInput {
+            key: String::new(),
+            value: String::new(),
+            protected: false,
+        };
+        visit_plain_object_own(
+            scope,
+            item,
+            "input.fields entries must be plain objects",
+            |scope, key, value| {
+                match key {
+                    "key" => field.key = string_value(scope, value, "field.key must be a string")?,
+                    "value" => {
+                        field.value = string_value(scope, value, "field.value must be a string")?
+                    }
+                    "protected" => {
+                        field.protected =
+                            boolean_value(scope, value, "field.protected must be a boolean")?;
+                    }
+                    _ => return Err(type_error("unknown field key")),
+                }
+                Ok(())
+            },
+        )?;
+        fields.push(field);
+    }
+    Ok(fields)
+}
+
+fn parse_expires<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    message: &'static str,
+) -> Result<Option<f64>, BindingError> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let number = number_value(scope, value, message)?;
+    if !number.is_finite() {
+        return Err(type_error(message));
+    }
+    Ok(Some(number))
+}
+
+fn parse_entry_input<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<EntryInput, BindingError> {
+    let mut input = EntryInput::default();
+    visit_plain_object_own(
+        scope,
+        value,
+        "input must be a plain object",
+        |scope, key, field| {
+            match key {
+                "title" => {
+                    input.title = string_value(scope, field, "input.title must be a string")?
+                }
+                "username" => {
+                    input.username =
+                        optional_string(scope, field, "input.username must be a string")?
+                }
+                "password" => {
+                    input.password =
+                        optional_string(scope, field, "input.password must be a string")?
+                }
+                "url" => input.url = optional_string(scope, field, "input.url must be a string")?,
+                "notes" => {
+                    input.notes = optional_string(scope, field, "input.notes must be a string")?
+                }
+                "tags" => {
+                    input.tags = Some(parse_string_array(
+                        scope,
+                        field,
+                        "input.tags must be an array of strings",
+                    )?)
+                }
+                "iconId" => {
+                    input.icon_id = Some(
+                        u32::try_from(safe_integer(scope, field, "input.iconId must be a u32")?)
+                            .map_err(|_| type_error("input.iconId must be a u32"))?,
+                    );
+                }
+                "expires" => {
+                    input.expires = Some(parse_expires(
+                        scope,
+                        field,
+                        "input.expires must be a number or null",
+                    )?)
+                }
+                "fields" => input.fields = parse_field_inputs(scope, field)?,
+                _ => return Err(type_error("unknown input key")),
+            }
+            Ok(())
+        },
+    )?;
+    Ok(input)
+}
+
+fn parse_entry_patch<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<EntryPatch, BindingError> {
+    let mut patch = EntryPatch::default();
+    visit_plain_object_own(
+        scope,
+        value,
+        "patch must be a plain object",
+        |scope, key, field| {
+            match key {
+                "title" => {
+                    patch.title = optional_string(scope, field, "patch.title must be a string")?
+                }
+                "username" => {
+                    patch.username =
+                        optional_string(scope, field, "patch.username must be a string")?
+                }
+                "password" => {
+                    patch.password =
+                        optional_string(scope, field, "patch.password must be a string")?
+                }
+                "url" => patch.url = optional_string(scope, field, "patch.url must be a string")?,
+                "notes" => {
+                    patch.notes = optional_string(scope, field, "patch.notes must be a string")?
+                }
+                "tags" => {
+                    patch.tags = Some(parse_string_array(
+                        scope,
+                        field,
+                        "patch.tags must be an array of strings",
+                    )?)
+                }
+                "iconId" => {
+                    patch.icon_id = Some(
+                        u32::try_from(safe_integer(scope, field, "patch.iconId must be a u32")?)
+                            .map_err(|_| type_error("patch.iconId must be a u32"))?,
+                    );
+                }
+                "expires" => {
+                    patch.expires = Some(parse_expires(
+                        scope,
+                        field,
+                        "patch.expires must be a number or null",
+                    )?)
+                }
+                _ => return Err(type_error("unknown patch key")),
+            }
+            Ok(())
+        },
+    )?;
+    Ok(patch)
+}
+
+fn parse_save_options<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<SaveOptions, BindingError> {
+    if value.is_undefined() {
+        return Ok(SaveOptions::default());
+    }
+    let mut options = SaveOptions::default();
+    visit_plain_object_own(
+        scope,
+        value,
+        "options must be a plain object",
+        |scope, key, field| {
+            match key {
+                "preset" => {
+                    let text = string_value(scope, field, "options.preset must be a string")?;
+                    options.preset = match text.as_str() {
+                        "preserve" => SavePreset::Preserve,
+                        "recommended" => SavePreset::Recommended,
+                        "compatible" => SavePreset::Compatible,
+                        _ => {
+                            return Err(type_error(
+                                "options.preset must be preserve, recommended, or compatible",
+                            ));
+                        }
+                    };
+                }
+                "cipher" => {
+                    let text = string_value(scope, field, "options.cipher must be a string")?;
+                    options.overrides.cipher = Some(match text.as_str() {
+                        "aes" => keepass::CrateOuterCipher::Aes,
+                        "chacha20" => keepass::CrateOuterCipher::ChaCha20,
+                        _ => {
+                            return Err(type_error(
+                                "options.cipher must be \"aes\" or \"chacha20\"",
+                            ));
+                        }
+                    });
+                }
+                "kdf" => {
+                    let text = string_value(scope, field, "options.kdf must be a string")?;
+                    options.overrides.kdf = Some(match text.as_str() {
+                        "argon2id" => keepass::CrateKdf::Argon2id,
+                        "argon2d" => keepass::CrateKdf::Argon2d,
+                        "aes" => keepass::CrateKdf::Aes,
+                        _ => {
+                            return Err(type_error(
+                                "options.kdf must be argon2id, argon2d, or aes",
+                            ));
+                        }
+                    });
+                }
+                "compression" => {
+                    let text = string_value(scope, field, "options.compression must be a string")?;
+                    options.overrides.compression = Some(match text.as_str() {
+                        "gzip" => keepass::CrateCompression::GZip,
+                        "none" => keepass::CrateCompression::None,
+                        _ => {
+                            return Err(type_error(
+                                "options.compression must be \"gzip\" or \"none\"",
+                            ));
+                        }
+                    });
+                }
+                "argon2MemoryKib" => {
+                    options.overrides.argon2_memory_kib = Some(
+                        u32::try_from(safe_integer(
+                            scope,
+                            field,
+                            "options.argon2MemoryKib must be a u32",
+                        )?)
+                        .map_err(|_| type_error("options.argon2MemoryKib must be a u32"))?,
+                    );
+                }
+                "argon2Time" => {
+                    options.overrides.argon2_time = Some(
+                        u32::try_from(safe_integer(
+                            scope,
+                            field,
+                            "options.argon2Time must be a u32",
+                        )?)
+                        .map_err(|_| type_error("options.argon2Time must be a u32"))?,
+                    );
+                }
+                "argon2Lanes" => {
+                    options.overrides.argon2_lanes = Some(
+                        u32::try_from(safe_integer(
+                            scope,
+                            field,
+                            "options.argon2Lanes must be a u32",
+                        )?)
+                        .map_err(|_| type_error("options.argon2Lanes must be a u32"))?,
+                    );
+                }
+                "aesKdfRounds" => {
+                    options.overrides.aes_kdf_rounds = optional_safe_integer(
+                        scope,
+                        field,
+                        "options.aesKdfRounds must be a safe integer",
+                    )?;
+                }
+                _ => return Err(type_error("unknown option key")),
+            }
+            Ok(())
+        },
+    )?;
+    Ok(options)
+}
+
+fn parse_otp_algorithm<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<OtpAlgorithmOption, BindingError> {
+    if value.is_undefined() {
+        return Ok(OtpAlgorithmOption::Sha1);
+    }
+    let text = string_value(scope, value, "secret algorithm must be a string")?;
+    Ok(match text.as_str() {
+        "SHA1" => OtpAlgorithmOption::Sha1,
+        "SHA256" => OtpAlgorithmOption::Sha256,
+        "SHA512" => OtpAlgorithmOption::Sha512,
+        _ => return Err(type_error("algorithm must be SHA1, SHA256, or SHA512")),
+    })
+}
+
+fn parse_otp_digits<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<OtpDigitsOption, BindingError> {
+    if value.is_undefined() {
+        return Ok(OtpDigitsOption::Six);
+    }
+    let digits = safe_integer(scope, value, "digits must be 5, 6, or 8")?;
+    OtpDigitsOption::from_count(u8::try_from(digits).unwrap_or(0))
+        .ok_or_else(|| type_error("digits must be 5, 6, or 8"))
+}
+
+fn parse_otp_encoder<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<OtpEncoderOption, BindingError> {
+    if value.is_undefined() {
+        return Ok(OtpEncoderOption::Standard);
+    }
+    let text = string_value(scope, value, "encoder must be a string")?;
+    match text.as_str() {
+        "standard" => Ok(OtpEncoderOption::Standard),
+        "steam" => Ok(OtpEncoderOption::Steam),
+        _ => Err(type_error("encoder must be \"standard\" or \"steam\"")),
+    }
+}
+
+fn parse_secret<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<SecretInput, BindingError> {
+    if value.is_string() {
+        Ok(SecretInput::Base32(string_value(
+            scope,
+            value,
+            "secret must be a string or Uint8Array",
+        )?))
+    } else if value.is_object() && !value.is_array() {
+        if v8::Local::<v8::Uint8Array>::try_from(value).is_ok() {
+            Ok(SecretInput::Bytes(bytes_value(
+                scope,
+                value,
+                "secret must be a string or Uint8Array",
+            )?))
+        } else {
+            Err(type_error("secret must be a string or Uint8Array"))
+        }
+    } else {
+        Err(type_error("secret must be a string or Uint8Array"))
+    }
+}
+
+struct ParsedTotp {
+    secret: SecretInput,
+    algorithm: OtpAlgorithmOption,
+    digits: OtpDigitsOption,
+    period: u64,
+    encoder: OtpEncoderOption,
+}
+
+fn parse_totp<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<ParsedTotp, BindingError> {
+    let mut parsed = ParsedTotp {
+        secret: SecretInput::Base32(String::new()),
+        algorithm: OtpAlgorithmOption::Sha1,
+        digits: OtpDigitsOption::Six,
+        period: 30,
+        encoder: OtpEncoderOption::Standard,
+    };
+    let mut seen_secret = false;
+    visit_plain_object_own(
+        scope,
+        value,
+        "params must be a plain object",
+        |scope, key, field| {
+            match key {
+                "secret" => {
+                    parsed.secret = parse_secret(scope, field)?;
+                    seen_secret = true;
+                }
+                "algorithm" => parsed.algorithm = parse_otp_algorithm(scope, field)?,
+                "digits" => parsed.digits = parse_otp_digits(scope, field)?,
+                "period" => {
+                    parsed.period =
+                        safe_integer(scope, field, "period must be a positive integer")?;
+                }
+                "encoder" => parsed.encoder = parse_otp_encoder(scope, field)?,
+                _ => return Err(type_error("unknown params key")),
+            }
+            Ok(())
+        },
+    )?;
+    if !seen_secret {
+        return Err(type_error("params.secret is required"));
+    }
+    Ok(parsed)
+}
+
+struct ParsedHotp {
+    secret: SecretInput,
+    algorithm: OtpAlgorithmOption,
+    digits: OtpDigitsOption,
+    counter: u64,
+}
+
+fn parse_hotp<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<ParsedHotp, BindingError> {
+    let mut parsed = ParsedHotp {
+        secret: SecretInput::Base32(String::new()),
+        algorithm: OtpAlgorithmOption::Sha1,
+        digits: OtpDigitsOption::Six,
+        counter: 0,
+    };
+    let mut seen_secret = false;
+    let mut seen_counter = false;
+    visit_plain_object_own(
+        scope,
+        value,
+        "params must be a plain object",
+        |scope, key, field| {
+            match key {
+                "secret" => {
+                    parsed.secret = parse_secret(scope, field)?;
+                    seen_secret = true;
+                }
+                "algorithm" => parsed.algorithm = parse_otp_algorithm(scope, field)?,
+                "digits" => parsed.digits = parse_otp_digits(scope, field)?,
+                "counter" => {
+                    parsed.counter = safe_integer(scope, field, "counter must be a safe integer")?;
+                    seen_counter = true;
+                }
+                _ => return Err(type_error("unknown params key")),
+            }
+            Ok(())
+        },
+    )?;
+    if !seen_secret {
+        return Err(type_error("params.secret is required"));
+    }
+    if !seen_counter {
+        return Err(type_error("params.counter is required"));
+    }
+    Ok(parsed)
+}
+
+fn totp_params(parsed: &ParsedTotp) -> TotpParams {
+    TotpParams {
+        secret: parsed.secret.clone(),
+        algorithm: parsed.algorithm,
+        digits: parsed.digits,
+        period: parsed.period,
+        encoder: parsed.encoder,
+    }
+}
+
+fn hotp_params(parsed: &ParsedHotp) -> HotpParams {
+    HotpParams {
+        secret: parsed.secret.clone(),
+        algorithm: parsed.algorithm,
+        digits: parsed.digits,
+        counter: parsed.counter,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Result helpers
+// ---------------------------------------------------------------------------
+
+fn handle_arg<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<u64, BindingError> {
+    safe_integer(scope, value, "handle must be a safe integer")
+}
+
+fn encode_find(value: Option<keepass::FindResult>) -> String {
+    match value {
+        Some(keepass::FindResult::Entry(entry)) => json::ok(&json::entry_info(&entry)),
+        Some(keepass::FindResult::Group(group)) => json::ok(&json::group_info(&group)),
+        None => json::ok("null"),
+    }
+}
+
+fn close_handle(handles: &Arc<Mutex<KeepassState>>, id: u64) -> Result<(), BindingError> {
+    let vault = {
+        let mut table = handles.lock().map_err(internal)?;
+        table.remove(id)
+    };
+    if let Some(vault) = vault {
+        let mut guard = vault.lock().map_err(internal)?;
+        if let Some(mut vault) = guard.take() {
+            use zeroize::Zeroize;
+            vault.db.zeroize();
+        }
+    }
+    Ok(())
+}
+
+fn method_result(
+    scope: &mut v8::PinScope<'_, '_>,
+    handles: &Arc<Mutex<KeepassState>>,
+    handle: u64,
+    method: &str,
+    args: v8::Local<'_, v8::Value>,
+) -> Result<String, BindingError> {
+    let array = args_length(args)?;
+    let length = array.length();
+    match method {
+        "entryCount" => with_vault_ref(handles, handle, |vault| {
+            let mut entries = 0usize;
+            vault.db.walk(|_| {}, |_| entries += 1);
+            Ok(json::ok(&entries.to_string()))
+        }),
+        "close" => {
+            close_handle(handles, handle)?;
+            Ok(json::ok_unit())
+        }
+        "meta" => with_vault_ref(handles, handle, |vault| {
+            Ok(json::ok(&json::database_meta(&vault.meta())))
+        }),
+        "rootGroup" => with_vault_ref(handles, handle, |vault| {
+            Ok(json::ok(&json::group_info(&vault.root_group())))
+        }),
+        "findEntryByPath" => with_vault_ref(handles, handle, |vault| {
+            if !(1..=2).contains(&length) {
+                return Err(type_error("findEntryByPath takes one or two arguments"));
+            }
+            let path = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "path must be a string",
+            )?;
+            let query = arg(scope, array, 1).unwrap_or_else(|| undefined_value(scope));
+            let comparison = parse_comparison(scope, query)?;
+            let entry = vault.find_entry_by_path(&path, comparison)?;
+            Ok(match entry {
+                Some(entry) => json::ok(&json::entry_info(&entry)),
+                None => json::ok("null"),
+            })
+        }),
+        "findGroupByPath" => with_vault_ref(handles, handle, |vault| {
+            if !(1..=2).contains(&length) {
+                return Err(type_error("findGroupByPath takes one or two arguments"));
+            }
+            let path = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "path must be a string",
+            )?;
+            let query = arg(scope, array, 1).unwrap_or_else(|| undefined_value(scope));
+            let comparison = parse_comparison(scope, query)?;
+            let group = vault.find_group_by_path(&path, comparison)?;
+            Ok(match group {
+                Some(group) => json::ok(&json::group_info(&group)),
+                None => json::ok("null"),
+            })
+        }),
+        "findByUuid" => with_vault_ref(handles, handle, |vault| {
+            if length != 1 {
+                return Err(type_error("findByUuid takes one argument"));
+            }
+            let uuid = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "uuid must be a string",
+            )?;
+            Ok(encode_find(vault.find_by_uuid(&uuid)?))
+        }),
+        "listEntries" => with_vault_ref(handles, handle, |vault| {
+            let options = parse_list_options(
+                scope,
+                arg(scope, array, 0).unwrap_or_else(|| undefined_value(scope)),
+            )?;
+            Ok(json::ok(&json::entry_list(&vault.list_entries(options)?)))
+        }),
+        "listGroups" => with_vault_ref(handles, handle, |vault| {
+            let options = parse_list_options(
+                scope,
+                arg(scope, array, 0).unwrap_or_else(|| undefined_value(scope)),
+            )?;
+            Ok(json::ok(&json::group_list(&vault.list_groups(options)?)))
+        }),
+        "search" => with_vault_ref(handles, handle, |vault| {
+            if !(1..=2).contains(&length) {
+                return Err(type_error("search takes one or two arguments"));
+            }
+            let query = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "query must be a string",
+            )?;
+            if let Some(options) = arg(scope, array, 1).filter(|value| !value.is_undefined()) {
+                visit_plain_object_own(
+                    scope,
+                    options,
+                    "query options must be a plain object",
+                    |_scope, key, _value| match key {
+                        "comparison" => Ok(()),
+                        _ => Err(type_error("unknown query option key")),
+                    },
+                )?;
+            }
+            Ok(json::ok(&json::search_hits(&vault.search(&query)?)))
+        }),
+        "createGroup" => with_vault(handles, handle, |vault| {
+            if length != 2 {
+                return Err(type_error("createGroup takes two arguments"));
+            }
+            let parent = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "parentUuid must be a string",
+            )?;
+            let input = parse_group_input(scope, arg(scope, array, 1).unwrap())?;
+            Ok(json::ok(&json::group_info(
+                &vault.create_group(&parent, &input)?,
+            )))
+        }),
+        "renameGroup" => with_vault(handles, handle, |vault| {
+            if length != 2 {
+                return Err(type_error("renameGroup takes two arguments"));
+            }
+            let uuid = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "uuid must be a string",
+            )?;
+            let name = string_value(
+                scope,
+                arg(scope, array, 1).unwrap(),
+                "name must be a string",
+            )?;
+            Ok(json::ok(&json::group_info(
+                &vault.rename_group(&uuid, &name)?,
+            )))
+        }),
+        "createEntry" => with_vault(handles, handle, |vault| {
+            if length != 2 {
+                return Err(type_error("createEntry takes two arguments"));
+            }
+            let group = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "groupUuid must be a string",
+            )?;
+            let input = parse_entry_input(scope, arg(scope, array, 1).unwrap())?;
+            Ok(json::ok(&json::entry_info(
+                &vault.create_entry(&group, &input)?,
+            )))
+        }),
+        "updateEntry" => with_vault(handles, handle, |vault| {
+            if length != 2 {
+                return Err(type_error("updateEntry takes two arguments"));
+            }
+            let uuid = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "uuid must be a string",
+            )?;
+            let patch = parse_entry_patch(scope, arg(scope, array, 1).unwrap())?;
+            Ok(json::ok(&json::entry_info(
+                &vault.update_entry(&uuid, &patch)?,
+            )))
+        }),
+        "setField" => with_vault(handles, handle, |vault| {
+            if length != 2 {
+                return Err(type_error("setField takes two arguments"));
+            }
+            let uuid = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "uuid must be a string",
+            )?;
+            let field_value = arg(scope, array, 1).unwrap();
+            let mut key = String::new();
+            let mut value = String::new();
+            let mut protected = false;
+            let mut seen_key = false;
+            let mut seen_value = false;
+            visit_plain_object_own(
+                scope,
+                field_value,
+                "field must be a plain object",
+                |scope, name, item| {
+                    match name {
+                        "key" => {
+                            key = string_value(scope, item, "field.key must be a string")?;
+                            seen_key = true;
+                        }
+                        "value" => {
+                            value = string_value(scope, item, "field.value must be a string")?;
+                            seen_value = true;
+                        }
+                        "protected" => {
+                            protected =
+                                boolean_value(scope, item, "field.protected must be a boolean")?;
+                        }
+                        _ => return Err(type_error("unknown field key")),
+                    }
+                    Ok(())
+                },
+            )?;
+            if !seen_key || !seen_value {
+                return Err(type_error("field.key and field.value are required"));
+            }
+            vault.set_field(&uuid, &key, &value, protected)?;
+            Ok(json::ok_unit())
+        }),
+        "removeField" => with_vault(handles, handle, |vault| {
+            if length != 2 {
+                return Err(type_error("removeField takes two arguments"));
+            }
+            let uuid = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "uuid must be a string",
+            )?;
+            let key = string_value(scope, arg(scope, array, 1).unwrap(), "key must be a string")?;
+            vault.remove_field(&uuid, &key)?;
+            Ok(json::ok_unit())
+        }),
+        "setAttachment" => with_vault(handles, handle, |vault| {
+            if !(3..=4).contains(&length) {
+                return Err(type_error("setAttachment takes three or four arguments"));
+            }
+            let uuid = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "uuid must be a string",
+            )?;
+            let name = string_value(
+                scope,
+                arg(scope, array, 1).unwrap(),
+                "name must be a string",
+            )?;
+            let data = bytes_value(
+                scope,
+                arg(scope, array, 2).unwrap(),
+                "data must be a Uint8Array",
+            )?;
+            let protected = match arg(scope, array, 3) {
+                Some(value) if !value.is_undefined() => {
+                    let mut protected = true;
+                    visit_plain_object_own(
+                        scope,
+                        value,
+                        "options must be a plain object",
+                        |scope, key, item| {
+                            match key {
+                                "protected" => {
+                                    protected = boolean_value(
+                                        scope,
+                                        item,
+                                        "options.protected must be a boolean",
+                                    )?;
+                                }
+                                _ => return Err(type_error("unknown option key")),
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    protected
+                }
+                _ => true,
+            };
+            vault.set_attachment(&uuid, &name, data, protected)?;
+            Ok(json::ok_unit())
+        }),
+        "removeAttachment" => with_vault(handles, handle, |vault| {
+            if length != 2 {
+                return Err(type_error("removeAttachment takes two arguments"));
+            }
+            let uuid = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "uuid must be a string",
+            )?;
+            let name = string_value(
+                scope,
+                arg(scope, array, 1).unwrap(),
+                "name must be a string",
+            )?;
+            vault.remove_attachment(&uuid, &name)?;
+            Ok(json::ok_unit())
+        }),
+        "revealPassword" => with_vault_ref(handles, handle, |vault| {
+            if length != 1 {
+                return Err(type_error("revealPassword takes one argument"));
+            }
+            let uuid = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "uuid must be a string",
+            )?;
+            Ok(json::ok_string(&vault.reveal_password(&uuid)?))
+        }),
+        "revealField" => with_vault_ref(handles, handle, |vault| {
+            if length != 2 {
+                return Err(type_error("revealField takes two arguments"));
+            }
+            let uuid = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "uuid must be a string",
+            )?;
+            let key = string_value(scope, arg(scope, array, 1).unwrap(), "key must be a string")?;
+            Ok(json::ok_string(&vault.reveal_field(&uuid, &key)?))
+        }),
+        "history" => with_vault_ref(handles, handle, |vault| {
+            if length != 1 {
+                return Err(type_error("history takes one argument"));
+            }
+            let uuid = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "uuid must be a string",
+            )?;
+            Ok(json::ok(&json::entry_list(&vault.history(&uuid)?)))
+        }),
+        "restoreHistory" => with_vault(handles, handle, |vault| {
+            if length != 2 {
+                return Err(type_error("restoreHistory takes two arguments"));
+            }
+            let uuid = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "uuid must be a string",
+            )?;
+            let index = usize::try_from(safe_integer(
+                scope,
+                arg(scope, array, 1).unwrap(),
+                "index must be a safe integer",
+            )?)
+            .map_err(|_| type_error("index must be a safe integer"))?;
+            Ok(json::ok(&json::entry_info(
+                &vault.restore_history(&uuid, index)?,
+            )))
+        }),
+        "totp" => with_vault_ref(handles, handle, |vault| {
+            if !(1..=2).contains(&length) {
+                return Err(type_error("totp takes one or two arguments"));
+            }
+            let uuid = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "uuid must be a string",
+            )?;
+            let timestamp = match arg(scope, array, 1) {
+                Some(value) if !value.is_undefined() => {
+                    safe_integer(scope, value, "timestamp must be a safe integer")?
+                }
+                _ => now_seconds(),
+            };
+            Ok(json::ok_string(&vault.totp(&uuid, timestamp)?))
+        }),
+        "setOtp" => with_vault(handles, handle, |vault| {
+            if length != 2 {
+                return Err(type_error("setOtp takes two arguments"));
+            }
+            let uuid = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "uuid must be a string",
+            )?;
+            let uri = string_value(scope, arg(scope, array, 1).unwrap(), "uri must be a string")?;
+            vault.set_otp(&uuid, &uri)?;
+            Ok(json::ok_unit())
+        }),
+        "setOtpParams" => with_vault(handles, handle, |vault| {
+            if length != 2 {
+                return Err(type_error("setOtpParams takes two arguments"));
+            }
+            let uuid = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "uuid must be a string",
+            )?;
+            set_otp_params(scope, vault, &uuid, arg(scope, array, 1).unwrap())?;
+            Ok(json::ok_unit())
+        }),
+        "clearOtp" => with_vault(handles, handle, |vault| {
+            if length != 1 {
+                return Err(type_error("clearOtp takes one argument"));
+            }
+            let uuid = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "uuid must be a string",
+            )?;
+            Ok(json::ok_bool(vault.clear_otp(&uuid)?))
+        }),
+        "move" => with_vault(handles, handle, |vault| {
+            if length != 2 {
+                return Err(type_error("move takes two arguments"));
+            }
+            let uuid = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "uuid must be a string",
+            )?;
+            let parent = string_value(
+                scope,
+                arg(scope, array, 1).unwrap(),
+                "newParentUuid must be a string",
+            )?;
+            vault.move_node(&uuid, &parent)?;
+            Ok(json::ok_unit())
+        }),
+        "deleteEntry" => with_vault(handles, handle, |vault| {
+            if !(1..=2).contains(&length) {
+                return Err(type_error("deleteEntry takes one or two arguments"));
+            }
+            let uuid = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "uuid must be a string",
+            )?;
+            let options = parse_delete_options(
+                scope,
+                arg(scope, array, 1).unwrap_or_else(|| undefined_value(scope)),
+            )?;
+            vault.delete_entry(&uuid, options)?;
+            Ok(json::ok_unit())
+        }),
+        "deleteGroup" => with_vault(handles, handle, |vault| {
+            if !(1..=2).contains(&length) {
+                return Err(type_error("deleteGroup takes one or two arguments"));
+            }
+            let uuid = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "uuid must be a string",
+            )?;
+            let options = parse_delete_options(
+                scope,
+                arg(scope, array, 1).unwrap_or_else(|| undefined_value(scope)),
+            )?;
+            vault.delete_group(&uuid, options)?;
+            Ok(json::ok_unit())
+        }),
+        "emptyRecycleBin" => with_vault(handles, handle, |vault| {
+            Ok(json::ok(&vault.empty_recycle_bin()?.to_string()))
+        }),
+        "merge" => {
+            if length != 2 {
+                return Err(type_error("merge takes two arguments"));
+            }
+            let other = safe_integer(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "other must be a Database",
+            )?;
+            let strategy = string_value(
+                scope,
+                arg(scope, array, 1).unwrap_or_else(|| undefined_value(scope)),
+                "strategy must be a string",
+            )?;
+            let strategy = match strategy.as_str() {
+                "keep-target" => MergeStrategyOption::KeepTarget,
+                "prefer-source" => MergeStrategyOption::PreferSource,
+                "newest" => MergeStrategyOption::Newest,
+                _ => {
+                    return Err(type_error(
+                        "strategy must be keep-target, prefer-source, or newest",
+                    ));
+                }
+            };
+            if other == handle {
+                return Ok(json::ok_unit());
+            }
+            let source = {
+                let table = handles.lock().map_err(internal)?;
+                table.get(other)
+            };
+            let Some(source) = source else {
+                return Err(BindingError::Keepass(KeePassError::closed()));
+            };
+            // Clone the source document under its lock, then merge without
+            // holding two vault locks across a fallible operation.
+            let snapshot = {
+                let guard = source.lock().map_err(internal)?;
+                guard
+                    .as_ref()
+                    .ok_or_else(|| BindingError::Keepass(KeePassError::closed()))?
+                    .snapshot()
+            };
+            with_vault(handles, handle, |vault| {
+                vault.merge(&snapshot, strategy)?;
+                Ok(json::ok_unit())
+            })
+        }
+        _ => Err(type_error("unknown KDBX method")),
+    }
+}
+
+fn set_otp_params(
+    scope: &mut v8::PinScope<'_, '_>,
+    vault: &mut Vault,
+    uuid: &str,
+    value: v8::Local<'_, v8::Value>,
+) -> Result<(), BindingError> {
+    let mut account = String::new();
+    let mut issuer: Option<String> = None;
+    let mut parsed = ParsedTotp {
+        secret: SecretInput::Base32(String::new()),
+        algorithm: OtpAlgorithmOption::Sha1,
+        digits: OtpDigitsOption::Six,
+        period: 30,
+        encoder: OtpEncoderOption::Standard,
+    };
+    let mut counter: Option<u64> = None;
+    let mut seen_secret = false;
+    visit_plain_object_own(
+        scope,
+        value,
+        "params must be a plain object",
+        |scope, key, field| {
+            match key {
+                "secret" => {
+                    parsed.secret = parse_secret(scope, field)?;
+                    seen_secret = true;
+                }
+                "algorithm" => parsed.algorithm = parse_otp_algorithm(scope, field)?,
+                "digits" => parsed.digits = parse_otp_digits(scope, field)?,
+                "period" => {
+                    parsed.period = safe_integer(scope, field, "period must be a positive integer")?
+                }
+                "encoder" => parsed.encoder = parse_otp_encoder(scope, field)?,
+                "counter" => {
+                    counter = Some(safe_integer(
+                        scope,
+                        field,
+                        "counter must be a safe integer",
+                    )?)
+                }
+                "account" => account = string_value(scope, field, "account must be a string")?,
+                "issuer" => {
+                    if field.is_null() {
+                        issuer = None;
+                    } else {
+                        issuer = Some(string_value(scope, field, "issuer must be a string")?);
+                    }
+                }
+                _ => return Err(type_error("unknown params key")),
+            }
+            Ok(())
+        },
+    )?;
+    if !seen_secret {
+        return Err(type_error("params.secret is required"));
+    }
+    let secret = match &parsed.secret {
+        SecretInput::Base32(text) => text.clone(),
+        SecretInput::Bytes(bytes) => keepass::encode_base32(bytes),
+    };
+    let kind = if counter.is_some() {
+        keepass::CrateOtpKind::Hotp
+    } else {
+        keepass::CrateOtpKind::Totp
+    };
+    let digits = match parsed.digits {
+        OtpDigitsOption::Five => keepass::CrateOtpDigits::Five,
+        OtpDigitsOption::Six => keepass::CrateOtpDigits::Six,
+        OtpDigitsOption::Eight => keepass::CrateOtpDigits::Eight,
+    };
+    let algorithm = match parsed.algorithm {
+        OtpAlgorithmOption::Sha1 => keepass::CrateOtpAlgorithm::Sha1,
+        OtpAlgorithmOption::Sha256 => keepass::CrateOtpAlgorithm::Sha256,
+        OtpAlgorithmOption::Sha512 => keepass::CrateOtpAlgorithm::Sha512,
+    };
+    let encoder = match parsed.encoder {
+        OtpEncoderOption::Standard => keepass::CrateOtpEncoder::Standard,
+        OtpEncoderOption::Steam => keepass::CrateOtpEncoder::Steam,
+    };
+    let params = keepass::otp_uri_params(
+        kind,
+        &account,
+        issuer.as_deref(),
+        &secret,
+        algorithm,
+        digits,
+        counter,
+        Some(parsed.period),
+        encoder,
+    );
+    vault.set_otp_params(uuid, params)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Module-level call dispatch
+// ---------------------------------------------------------------------------
+
+fn module_call(
+    scope: &mut v8::PinScope<'_, '_>,
+    handles: &Arc<Mutex<KeepassState>>,
+    method: &str,
+    args: v8::Local<'_, v8::Value>,
+) -> Result<String, BindingError> {
+    let array = args_length(args)?;
+    let length = array.length();
+    match method {
+        "create" => {
+            if length > 1 {
+                return Err(type_error("create takes zero or one argument"));
+            }
+            let mut limits = Limits::standard();
+            let mut name = None;
+            let mut description = None;
+            if let Some(value) = arg(scope, array, 0).filter(|value| !value.is_undefined()) {
+                let mut profile = KeePassLimitsProfile::Standard;
+                let mut overrides = KeePassLimits::default();
+                visit_plain_object_own(
+                    scope,
+                    value,
+                    "options must be a plain object",
+                    |scope, key, field| {
+                        match key {
+                            "profile" => {
+                                let text =
+                                    string_value(scope, field, "options.profile must be a string")?;
+                                profile = KeePassLimitsProfile::parse(&text).ok_or_else(|| {
+                                    type_error(
+                                        "options.profile must be \"standard\" or \"trusted\"",
+                                    )
+                                })?;
+                            }
+                            "limits" => overrides = parse_limits_object(scope, field)?,
+                            "name" => {
+                                name = Some(string_value(
+                                    scope,
+                                    field,
+                                    "options.name must be a string",
+                                )?)
+                            }
+                            "description" => {
+                                description = Some(string_value(
+                                    scope,
+                                    field,
+                                    "options.description must be a string",
+                                )?);
+                            }
+                            _ => return Err(type_error("unknown option key")),
+                        }
+                        Ok(())
+                    },
+                )?;
+                limits = profile.limits().apply(&overrides)?;
+            }
+            let vault = Vault::create(limits, name, description)?;
+            let id = {
+                let mut table = handles.lock().map_err(internal)?;
+                table.insert(vault)?
+            };
+            Ok(json::ok(&id.to_string()))
+        }
+        "open" => {
+            if !(2..=3).contains(&length) {
+                return Err(type_error("open takes two or three arguments"));
+            }
+            let bytes = bytes_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "bytes must be a Uint8Array",
+            )?;
+            let input = parse_credentials(scope, arg(scope, array, 1).unwrap(), false)?;
+            let limits = parse_limits(
+                scope,
+                arg(scope, array, 2).unwrap_or_else(|| undefined_value(scope)),
+            )?;
+            let mut credentials = build_credentials(&input)?;
+            let vault = Vault::open(&bytes, &mut credentials, limits)?;
+            let id = {
+                let mut table = handles.lock().map_err(internal)?;
+                table.insert(vault)?
+            };
+            Ok(json::ok(&id.to_string()))
+        }
+        "openFile" => {
+            if !(2..=3).contains(&length) {
+                return Err(type_error("openFile takes two or three arguments"));
+            }
+            let path = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "path must be a string",
+            )?;
+            let input = parse_credentials(scope, arg(scope, array, 1).unwrap(), true)?;
+            let limits = parse_limits(
+                scope,
+                arg(scope, array, 2).unwrap_or_else(|| undefined_value(scope)),
+            )?;
+            let bytes = keepass::file::read_vault(&path, limits.read.max_input_bytes)?;
+            let mut credentials = build_credentials(&input)?;
+            let vault = Vault::open(&bytes, &mut credentials, limits)?;
+            let id = {
+                let mut table = handles.lock().map_err(internal)?;
+                table.insert(vault)?
+            };
+            Ok(json::ok(&id.to_string()))
+        }
+        "parseOtpUri" => {
+            if length != 1 {
+                return Err(type_error("parseOtpUri takes one argument"));
+            }
+            let uri = string_value(scope, arg(scope, array, 0).unwrap(), "uri must be a string")?;
+            Ok(json::ok(&json::otp_config(&keepass::parse_otp_uri(&uri)?)))
+        }
+        "totp" => {
+            if !(1..=2).contains(&length) {
+                return Err(type_error("totp takes one or two arguments"));
+            }
+            let parsed = parse_totp(scope, arg(scope, array, 0).unwrap())?;
+            let timestamp = match arg(scope, array, 1) {
+                Some(value) if !value.is_undefined() => {
+                    safe_integer(scope, value, "timestamp must be a safe integer")?
+                }
+                _ => now_seconds(),
+            };
+            Ok(json::ok_string(&keepass::totp(
+                &totp_params(&parsed),
+                timestamp,
+            )?))
+        }
+        "hotp" => {
+            if length != 1 {
+                return Err(type_error("hotp takes one argument"));
+            }
+            let parsed = parse_hotp(scope, arg(scope, array, 0).unwrap())?;
+            Ok(json::ok_string(&keepass::hotp(&hotp_params(&parsed))?))
+        }
+        "verifyTotp" => {
+            if !(2..=4).contains(&length) {
+                return Err(type_error("verifyTotp takes two to four arguments"));
+            }
+            let code = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "code must be a string",
+            )?;
+            let parsed = parse_totp(scope, arg(scope, array, 1).unwrap())?;
+            let timestamp = match arg(scope, array, 2) {
+                Some(value) if !value.is_undefined() => {
+                    safe_integer(scope, value, "timestamp must be a safe integer")?
+                }
+                _ => now_seconds(),
+            };
+            let window = match arg(scope, array, 3) {
+                Some(value) if !value.is_undefined() => {
+                    safe_integer(scope, value, "window must be a safe integer")?
+                }
+                _ => 1,
+            };
+            if window > 5 {
+                return Err(type_error("window must be at most 5"));
+            }
+            Ok(json::ok_bool(keepass::verify_totp(
+                &code,
+                &totp_params(&parsed),
+                timestamp,
+                window,
+            )?))
+        }
+        "verifyHotp" => {
+            if !(2..=3).contains(&length) {
+                return Err(type_error("verifyHotp takes two or three arguments"));
+            }
+            let code = string_value(
+                scope,
+                arg(scope, array, 0).unwrap(),
+                "code must be a string",
+            )?;
+            let parsed = parse_hotp(scope, arg(scope, array, 1).unwrap())?;
+            let lookahead = match arg(scope, array, 2) {
+                Some(value) if !value.is_undefined() => {
+                    safe_integer(scope, value, "lookahead must be a safe integer")?
+                }
+                _ => 0,
+            };
+            if lookahead > 10 {
+                return Err(type_error("lookahead must be at most 10"));
+            }
+            Ok(json::ok_bool(keepass::verify_hotp(
+                &code,
+                &hotp_params(&parsed),
+                lookahead,
+            )?))
+        }
+        _ => Err(type_error("unknown KDBX module method")),
+    }
+}
+
+fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+// ---------------------------------------------------------------------------
+// Ops
+// ---------------------------------------------------------------------------
+
+#[op2]
+fn op_vael_keepass_call<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: Rc<std::cell::RefCell<OpState>>,
+    handle: v8::Local<'s, v8::Value>,
+    method: v8::Local<'s, v8::Value>,
+    args: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let result = (|| {
+        let handles = state_handle(&state)?;
+        let method = string_value(scope, method, "method must be a string")?;
+        let handle = handle_arg(scope, handle)?;
+        if handle == 0 {
+            module_call(scope, &handles, &method, args)
+        } else {
+            method_result(scope, &handles, handle, &method, args)
+        }
+    })();
+    let text = match result {
+        Ok(text) => text,
+        Err(error) => encode_error(&error),
+    };
+    v8::String::new(scope, &text).map_or_else(|| undefined_value(scope), |value| value.into())
+}
+
+#[op2]
+fn op_vael_keepass_save_sync<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: Rc<std::cell::RefCell<OpState>>,
+    handle: v8::Local<'s, v8::Value>,
+    credentials: v8::Local<'s, v8::Value>,
+    options: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let result = (|| {
+        let handles = state_handle(&state)?;
+        let handle = handle_arg(scope, handle)?;
+        let input = parse_credentials(scope, credentials, false)?;
+        let options = parse_save_options(scope, options)?;
+        let mut credentials = build_credentials(&input)?;
+        let bytes = with_vault(&handles, handle, |vault| {
+            Ok(vault.save(&mut credentials, &options)?)
+        })?;
+        Ok(bytes)
+    })();
+    bytes_outcome(scope, result)
+}
+
+#[op2]
+fn op_vael_keepass_reveal_attachment<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: Rc<std::cell::RefCell<OpState>>,
+    handle: v8::Local<'s, v8::Value>,
+    uuid: v8::Local<'s, v8::Value>,
+    name: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let result = (|| {
+        let handles = state_handle(&state)?;
+        let handle = handle_arg(scope, handle)?;
+        let uuid = string_value(scope, uuid, "uuid must be a string")?;
+        let name = string_value(scope, name, "name must be a string")?;
+        with_vault_ref(&handles, handle, |vault| {
+            Ok(vault.reveal_attachment(&uuid, &name)?)
+        })
+    })();
+    bytes_outcome(scope, result)
+}
+
+#[op2]
+fn op_vael_keepass_save_file_sync<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: Rc<std::cell::RefCell<OpState>>,
+    handle: v8::Local<'s, v8::Value>,
+    path: v8::Local<'s, v8::Value>,
+    credentials: v8::Local<'s, v8::Value>,
+    options: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let result = (|| {
+        let handles = state_handle(&state)?;
+        let handle = handle_arg(scope, handle)?;
+        let path = string_value(scope, path, "path must be a string")?;
+        let input = parse_credentials(scope, credentials, true)?;
+        let options = parse_save_options(scope, options)?;
+        let mut credentials = build_credentials(&input)?;
+        let bytes = with_vault(&handles, handle, |vault| {
+            Ok(vault.save(&mut credentials, &options)?)
+        })?;
+        keepass::file::write_vault(&path, &bytes)?;
+        Ok(())
+    })();
+    json_outcome(scope, result.map(|()| json::ok_unit()))
+}
+
+fn bytes_outcome<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    result: Result<Vec<u8>, BindingError>,
+) -> v8::Local<'s, v8::Value> {
+    match result {
+        Ok(bytes) => match bytes_to_v8(scope, bytes) {
+            Some(value) => ok_object(scope, value.into()),
+            None => failure_object(scope, &BindingError::Internal),
+        },
+        Err(error) => failure_object(scope, &error),
+    }
+}
+
+fn json_outcome<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    result: Result<String, BindingError>,
+) -> v8::Local<'s, v8::Value> {
+    match result {
+        Ok(text) => v8::String::new(scope, &text)
+            .map_or_else(|| undefined_value(scope), |value| value.into()),
+        Err(error) => failure_object(scope, &error),
+    }
+}
+
+fn response_object<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Object> {
+    let prototype = v8::null(scope);
+    v8::Object::with_prototype_and_properties(scope, prototype.into(), &[], &[])
+}
+
+fn set_property<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+    name: &str,
+    value: v8::Local<'s, v8::Value>,
+) {
+    if let Some(key) = v8::String::new(scope, name) {
+        object.create_data_property(scope, key.into(), value);
+    }
+}
+
+fn set_string<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+    name: &str,
+    value: &str,
+) {
+    if let Some(value) = v8::String::new(scope, value) {
+        set_property(scope, object, name, value.into());
+    }
+}
+
+fn set_number<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+    name: &str,
+    value: f64,
+) {
+    set_property(scope, object, name, v8::Number::new(scope, value).into());
+}
+
+fn ok_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let object = response_object(scope);
+    set_property(scope, object, "ok", v8::Boolean::new(scope, true).into());
+    set_property(scope, object, "value", value);
+    object.into()
+}
+
+fn failure_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    error: &BindingError,
+) -> v8::Local<'s, v8::Value> {
+    let object = response_object(scope);
+    set_property(scope, object, "ok", v8::Boolean::new(scope, false).into());
+    match error {
+        BindingError::Type(message) => {
+            set_string(scope, object, "name", "TypeError");
+            set_string(scope, object, "message", message);
+        }
+        BindingError::Keepass(error) => {
+            set_string(scope, object, "name", "KeePassError");
+            set_string(scope, object, "code", error.code().as_str());
+            set_string(scope, object, "message", error.message());
+            if let Some(detail) = error.limit() {
+                let limit = response_object(scope);
+                set_string(scope, limit, "parameter", detail.parameter.as_str());
+                match detail.actual {
+                    Some(actual) => set_number(scope, limit, "actual", actual as f64),
+                    None => set_string(scope, limit, "actual", "overflow"),
+                }
+                set_number(scope, limit, "maximum", detail.maximum as f64);
+                set_property(scope, object, "limit", limit.into());
+            }
+            if let Some(reason) = error.reason() {
+                set_string(scope, object, "reason", reason.as_str());
+            }
+        }
+        BindingError::Internal => {
+            let error = KeePassError::internal();
+            set_string(scope, object, "name", "KeePassError");
+            set_string(scope, object, "code", error.code().as_str());
+            set_string(scope, object, "message", error.message());
+        }
+    }
+    object.into()
+}
+
+fn bytes_to_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: Vec<u8>,
+) -> Option<v8::Local<'s, v8::Uint8Array>> {
+    let length = bytes.len();
+    if length == 0 {
+        let buffer = v8::ArrayBuffer::new(scope, 0);
+        return v8::Uint8Array::new(scope, buffer, 0, 0);
+    }
+    let store = v8::ArrayBuffer::new_backing_store_from_bytes(bytes.into_boxed_slice());
+    let store = store.make_shared();
+    let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+    v8::Uint8Array::new(scope, buffer, 0, length)
+}
+
+// ---------------------------------------------------------------------------
+// Async argument wrappers
+// ---------------------------------------------------------------------------
+
+struct BytesArg(Result<Vec<u8>, BindingError>);
+
+impl<'a> deno_core::FromV8<'a> for BytesArg {
+    type Error = JsErrorBox;
+
+    fn from_v8(
+        scope: &mut v8::PinScope<'a, '_>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(bytes_value(
+            scope,
+            value,
+            "bytes must be a Uint8Array",
+        )))
+    }
+}
+
+struct CredentialsArg(Result<CredentialInput, BindingError>);
+
+impl<'a> deno_core::FromV8<'a> for CredentialsArg {
+    type Error = JsErrorBox;
+
+    fn from_v8(
+        scope: &mut v8::PinScope<'a, '_>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(parse_credentials(scope, value, false)))
+    }
+}
+
+struct CredentialsFileArg(Result<CredentialInput, BindingError>);
+
+impl<'a> deno_core::FromV8<'a> for CredentialsFileArg {
+    type Error = JsErrorBox;
+
+    fn from_v8(
+        scope: &mut v8::PinScope<'a, '_>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(parse_credentials(scope, value, true)))
+    }
+}
+
+struct LimitsArg(Result<Limits, BindingError>);
+
+impl<'a> deno_core::FromV8<'a> for LimitsArg {
+    type Error = JsErrorBox;
+
+    fn from_v8(
+        scope: &mut v8::PinScope<'a, '_>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(parse_limits(scope, value)))
+    }
+}
+
+struct SaveOptionsArg(Result<SaveOptions, BindingError>);
+
+impl<'a> deno_core::FromV8<'a> for SaveOptionsArg {
+    type Error = JsErrorBox;
+
+    fn from_v8(
+        scope: &mut v8::PinScope<'a, '_>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(parse_save_options(scope, value)))
+    }
+}
+
+struct PathArg(Result<String, BindingError>);
+
+impl<'a> deno_core::FromV8<'a> for PathArg {
+    type Error = JsErrorBox;
+
+    fn from_v8(
+        scope: &mut v8::PinScope<'a, '_>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(string_value(scope, value, "path must be a string")))
+    }
+}
+
+struct HandleArg(Result<u64, BindingError>);
+
+impl<'a> deno_core::FromV8<'a> for HandleArg {
+    type Error = JsErrorBox;
+
+    fn from_v8(
+        scope: &mut v8::PinScope<'a, '_>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(handle_arg(scope, value)))
+    }
+}
+
+#[op2]
+async fn op_vael_keepass_open(
+    state: Rc<std::cell::RefCell<OpState>>,
+    #[scoped] bytes: BytesArg,
+    #[scoped] credentials: CredentialsArg,
+    #[scoped] limits: LimitsArg,
+) -> JsonOutcome {
+    let result = async {
+        let bytes = bytes.0?;
+        let input = credentials.0?;
+        let limits = limits.0?;
+        let handles = state_handle(&state)?;
+        let vault = tokio::task::spawn_blocking(move || {
+            let mut credentials = build_credentials(&input)?;
+            Vault::open(&bytes, &mut credentials, limits)
+        })
+        .await
+        .map_err(internal)??;
+        let id = {
+            let mut table = handles.lock().map_err(internal)?;
+            table.insert(vault)?
+        };
+        Ok::<String, BindingError>(json::ok(&id.to_string()))
+    }
+    .await;
+    JsonOutcome(result.unwrap_or_else(|error| encode_error(&error)))
+}
+
+#[op2]
+async fn op_vael_keepass_open_file(
+    state: Rc<std::cell::RefCell<OpState>>,
+    #[scoped] path: PathArg,
+    #[scoped] credentials: CredentialsFileArg,
+    #[scoped] limits: LimitsArg,
+) -> JsonOutcome {
+    let result = async {
+        let path = path.0?;
+        let input = credentials.0?;
+        let limits = limits.0?;
+        let handles = state_handle(&state)?;
+        let vault = tokio::task::spawn_blocking(move || {
+            let bytes = keepass::file::read_vault(&path, limits.read.max_input_bytes)?;
+            let mut credentials = build_credentials(&input)?;
+            Vault::open(&bytes, &mut credentials, limits)
+        })
+        .await
+        .map_err(internal)??;
+        let id = {
+            let mut table = handles.lock().map_err(internal)?;
+            table.insert(vault)?
+        };
+        Ok::<String, BindingError>(json::ok(&id.to_string()))
+    }
+    .await;
+    JsonOutcome(result.unwrap_or_else(|error| encode_error(&error)))
+}
+
+struct JsonOutcome(String);
+
+impl<'a> deno_core::ToV8<'a> for JsonOutcome {
+    type Error = JsErrorBox;
+
+    fn to_v8<'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, Self::Error> {
+        Ok(v8::String::new(scope, &self.0)
+            .map_or_else(|| undefined_value(scope), |value| value.into()))
+    }
+}
+
+struct SaveOutcome(Result<Vec<u8>, BindingError>);
+
+impl<'a> deno_core::ToV8<'a> for SaveOutcome {
+    type Error = JsErrorBox;
+
+    fn to_v8<'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, Self::Error> {
+        Ok(bytes_outcome(scope, self.0))
+    }
+}
+
+#[op2]
+async fn op_vael_keepass_save(
+    state: Rc<std::cell::RefCell<OpState>>,
+    #[scoped] handle: HandleArg,
+    #[scoped] credentials: CredentialsArg,
+    #[scoped] options: SaveOptionsArg,
+) -> SaveOutcome {
+    let result = async {
+        let handle = handle.0?;
+        let input = credentials.0?;
+        let options = options.0?;
+        let handles = state_handle(&state)?;
+        // Compact the live pool under the lock, then clone. The worker must not
+        // write the stale snapshot back over concurrent edits.
+        let snapshot = with_vault(&handles, handle, |vault| {
+            vault.prepare_snapshot()?;
+            Ok(vault.snapshot())
+        })?;
+        let outcome = tokio::task::spawn_blocking(move || {
+            let mut snapshot = snapshot;
+            let mut credentials = build_credentials(&input)?;
+            snapshot.save_with_result(&mut credentials, &options)
+        })
+        .await
+        .map_err(internal)??;
+        let (bytes, write_options) = outcome.into_parts();
+        if let Some(write_options) = write_options {
+            // Best effort: a concurrent close leaves the promise's bytes valid.
+            let _ = with_vault(&handles, handle, |vault| {
+                vault.store_write_options(write_options);
+                Ok(())
+            });
+        }
+        Ok::<Vec<u8>, BindingError>(bytes)
+    }
+    .await;
+    SaveOutcome(result)
+}
+
+#[op2]
+async fn op_vael_keepass_save_file(
+    state: Rc<std::cell::RefCell<OpState>>,
+    #[scoped] handle: HandleArg,
+    #[scoped] path: PathArg,
+    #[scoped] credentials: CredentialsFileArg,
+    #[scoped] options: SaveOptionsArg,
+) -> JsonOutcome {
+    let result = async {
+        let handle = handle.0?;
+        let path = path.0?;
+        let input = credentials.0?;
+        let options = options.0?;
+        let handles = state_handle(&state)?;
+        let snapshot = with_vault(&handles, handle, |vault| {
+            vault.prepare_snapshot()?;
+            Ok(vault.snapshot())
+        })?;
+        let outcome = tokio::task::spawn_blocking(move || {
+            let mut snapshot = snapshot;
+            let mut credentials = build_credentials(&input)?;
+            let outcome = snapshot.save_with_result(&mut credentials, &options)?;
+            keepass::file::write_vault(&path, outcome.bytes())?;
+            Ok::<_, BindingError>(outcome)
+        })
+        .await
+        .map_err(internal)??;
+        if let Some(write_options) = outcome.into_parts().1 {
+            let _ = with_vault(&handles, handle, |vault| {
+                vault.store_write_options(write_options);
+                Ok(())
+            });
+        }
+        Ok::<String, BindingError>(json::ok_unit())
+    }
+    .await;
+    JsonOutcome(result.unwrap_or_else(|error| encode_error(&error)))
+}
+
+deno_core::extension!(
+    vaeljs_keepass,
+    ops = [
+        op_vael_keepass_call,
+        op_vael_keepass_open,
+        op_vael_keepass_open_file,
+        op_vael_keepass_save_sync,
+        op_vael_keepass_save,
+        op_vael_keepass_save_file_sync,
+        op_vael_keepass_save_file,
+        op_vael_keepass_reveal_attachment,
+    ],
+    state = |state| {
+        state.put(KeepassStateHandle::default());
+    },
+    docs = "KeePass KDBX ops behind `Vael.getBuiltInModule(\"vael:keepass\")`."
+);

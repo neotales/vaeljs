@@ -37,6 +37,7 @@ mod crypto_shamir;
     feature = "vael-fetch",
     feature = "vael-fmt",
     feature = "vael-http",
+    feature = "vael-keepass",
     feature = "vael-resilience",
     feature = "vael-results",
     feature = "vael-slices",
@@ -59,6 +60,9 @@ mod github;
 #[cfg(feature = "test-support")]
 #[path = "core_suite/jsr.rs"]
 mod jsr;
+#[cfg(feature = "vael-keepass")]
+#[path = "core_suite/keepass.rs"]
+mod keepass;
 #[path = "core_suite/manifest.rs"]
 mod manifest;
 #[path = "core_suite/npm_loader.rs"]

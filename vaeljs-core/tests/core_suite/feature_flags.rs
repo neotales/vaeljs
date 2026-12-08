@@ -766,6 +766,67 @@ if (imported) throw new Error("vael:archive was importable while disabled");
 }
 
 #[test]
+#[cfg(feature = "vael-keepass")]
+fn keepass_is_present_when_its_feature_is_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (!list.includes("vael:keepass")) {
+    throw new Error(`keepass is missing from the list: ${JSON.stringify(list)}`);
+}
+if (list.includes("keepass")) {
+    throw new Error(`a bare keepass name is listed: ${JSON.stringify(list)}`);
+}
+const registry = Vael.getBuiltInModule("vael:keepass");
+if (registry === undefined || typeof registry !== "object" || !Object.isFrozen(registry)) {
+    throw new Error("the keepass registry object is missing or unfrozen");
+}
+if (Vael.getBuiltInModule("keepass") !== undefined) {
+    throw new Error("the registry accepted a bare keepass name");
+}
+const namespace = await import("vael:keepass");
+if (namespace === registry) {
+    throw new Error("the ES module namespace must be distinct from the registry object");
+}
+if ("default" in namespace) {
+    throw new Error("vael:keepass must not have a default export");
+}
+if (namespace.create !== registry.create || namespace.KeePassError !== registry.KeePassError) {
+    throw new Error("the namespace export is not the registry export");
+}
+const db = namespace.create({ name: "vault" });
+if (typeof db.meta().name !== "string") throw new Error("vael:keepass create/meta failed");
+db.close();
+"#)
+    .expect("keepass feature");
+}
+
+#[test]
+#[cfg(not(feature = "vael-keepass"))]
+fn keepass_is_absent_when_its_feature_is_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (list.includes("vael:keepass") || list.includes("keepass")) {
+    throw new Error(`keepass is still listed: ${JSON.stringify(list)}`);
+}
+if (Vael.getBuiltInModule("vael:keepass") !== undefined) {
+    throw new Error("the canonical keepass registry object is still present");
+}
+if (Vael.getBuiltInModule("keepass") !== undefined) {
+    throw new Error("a bare keepass name returned a module");
+}
+let imported = false;
+try {
+    await import("vael:keepass");
+    imported = true;
+} catch {
+    // Expected: the loader has no keepass entry.
+}
+if (imported) throw new Error("vael:keepass was importable while disabled");
+"#)
+    .expect("keepass absent");
+}
+
+#[test]
 #[cfg(feature = "vael-redis")]
 fn redis_is_present_when_its_feature_is_enabled() {
     run(r#"

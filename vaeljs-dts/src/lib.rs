@@ -10,13 +10,13 @@
 //! # Profiles
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
-//!   `console.{log,debug,info,warn,error}`, 71 `vael:*` built-in modules — 68 default
-//!   plus 3 opt-in messaging modules — and 39 `node:*` compatibility modules — 110
+//!   `console.{log,debug,info,warn,error}`, 72 `vael:*` built-in modules — 69 default
+//!   plus 3 opt-in messaging modules — and 39 `node:*` compatibility modules — 111
 //!   modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   62 `vael:*` built-in modules, and 30 `node:*` compatibility modules —
-//!   92 modules total).
+//!   63 `vael:*` built-in modules, and 30 `node:*` compatibility modules —
+//!   93 modules total).
 //!
 //! # Example
 //!
@@ -46,12 +46,12 @@ use std::path::{Component, Path, PathBuf};
 #[non_exhaustive]
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
-    /// methods, 71 `vael:*` built-ins — 68 default + 3 opt-in messaging — and
-    /// 39 `node:*` compatibility modules — 110 modules total).
+    /// methods, 72 `vael:*` built-ins — 69 default + 3 opt-in messaging — and
+    /// 39 `node:*` compatibility modules — 111 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 62 `vael:*` built-ins, and 30
-    /// `node:*` compatibility modules — 92 modules total).
+    /// `console.{log,debug,info,warn,error}`, 63 `vael:*` built-ins, and 30
+    /// `node:*` compatibility modules — 93 modules total).
     Lite,
 }
 
@@ -225,6 +225,7 @@ const VAEL_FS_DTS: &str = include_str!("../types/vael/fs.d.ts");
 const VAEL_FS_ACL_DTS: &str = include_str!("../types/vael/fs/acl.d.ts");
 const VAEL_HTML_DTS: &str = include_str!("../types/vael/html.d.ts");
 const VAEL_HTTP_DTS: &str = include_str!("../types/vael/http.d.ts");
+const VAEL_KEEPASS_DTS: &str = include_str!("../types/vael/keepass.d.ts");
 const VAEL_LINUX_KEYRING_DTS: &str = include_str!("../types/vael/linux/keyring.d.ts");
 const VAEL_LINUX_LIBSECRET_DTS: &str = include_str!("../types/vael/linux/libsecret.d.ts");
 const VAEL_LINUX_MOUNTS_DTS: &str = include_str!("../types/vael/linux/mounts.d.ts");
@@ -477,6 +478,11 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/http.d.ts",
         specifier: Some("vael:http"),
         content: VAEL_HTTP_DTS,
+    },
+    DtsFile {
+        path: "vael/keepass.d.ts",
+        specifier: Some("vael:keepass"),
+        content: VAEL_KEEPASS_DTS,
     },
     DtsFile {
         path: "vael/linux/keyring.d.ts",
@@ -1010,6 +1016,11 @@ const LITE_FILES: &[DtsFile] = &[
         path: "vael/html.d.ts",
         specifier: Some("vael:html"),
         content: VAEL_HTML_DTS,
+    },
+    DtsFile {
+        path: "vael/keepass.d.ts",
+        specifier: Some("vael:keepass"),
+        content: VAEL_KEEPASS_DTS,
     },
     DtsFile {
         path: "vael/linux/keyring.d.ts",
@@ -1878,6 +1889,25 @@ const HTTP_EXPORTS: ModuleExports = ModuleExports {
         "serve",
         "parseCookies",
         "formatSetCookie",
+    ],
+    has_default: false,
+};
+
+const KEEPASS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:keepass",
+    exports: &[
+        "KeePassError",
+        "create",
+        "open",
+        "openSync",
+        "openFile",
+        "openFileSync",
+        "parseOtpUri",
+        "totp",
+        "hotp",
+        "verifyTotp",
+        "verifyHotp",
+        "Database",
     ],
     has_default: false,
 };
@@ -3443,6 +3473,7 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     FS_ACL_EXPORTS,
     HTML_EXPORTS,
     HTTP_EXPORTS,
+    KEEPASS_EXPORTS,
     LINUX_KEYRING_EXPORTS,
     LINUX_LIBSECRET_EXPORTS,
     LINUX_MOUNTS_EXPORTS,
@@ -3550,6 +3581,7 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     FS_EXPORTS,
     FS_ACL_EXPORTS,
     HTML_EXPORTS,
+    KEEPASS_EXPORTS,
     LINUX_KEYRING_EXPORTS,
     LINUX_LIBSECRET_EXPORTS,
     LINUX_MOUNTS_EXPORTS,

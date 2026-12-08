@@ -1,0 +1,97 @@
+//! Engine-neutral synchronous KeePass KDBX core for `vael:keepass`.
+//!
+//! The document model, credential assembly, read-budget profiles, error
+//! mapping, path/uuid/OTP/merge/recycle/history handling, binary-pool
+//! compaction, and byte `open`/`save` live here. It has no JavaScript engine,
+//! no `tokio`, and no filesystem policy beyond the shared native file helpers.
+//!
+//! # Security contract
+//!
+//! * Passwords, protected fields, OTP seeds, and key-file bytes are never
+//!   snapshot fields. They cross the boundary only through an explicit reveal.
+//! * A new document saves with `KdbxWriteOptions::recommended()`: KDBX 4.1,
+//!   Argon2id, AES-256-CBC, GZip. The crate's `save_default` is never called.
+//! * An opened document preserves its captured writer settings unless the
+//!   caller passes an explicit preset.
+//! * The default read budget is tighter than `KdbxReadLimits::default()`; a
+//!   caller may only lower it.
+//! * `KdbxUuid::new_random`, `Group::new`, and `Entry::new` are never called.
+//!   Ids come from `getrandom`, and an entropy failure is `VAEL_KEEPASS_RANDOM`
+//!   instead of a panic.
+//! * A removed attachment is compacted out of `binary_pool` **and** the KDBX 3
+//!   `meta.legacy_binaries` fallback, because `KdbxFile::save` writes the pool
+//!   records and otherwise falls back to the stale legacy copies.
+//! * Vaults are zeroized on drop, including the off-thread save snapshot.
+
+mod credentials;
+mod database;
+mod error;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod file;
+pub mod json;
+mod limits;
+mod otp;
+mod uuid;
+
+pub use credentials::{CredentialInput, build_credentials};
+pub use database::{
+    AttachmentInfo, DatabaseMeta, DeleteMode, DeleteOptions, EntryInfo, EntryInput, EntryPatch,
+    FieldInfo, FieldInput, FindResult, GroupInfo, GroupInput, KeePassTimesInfo, ListOptions,
+    MergeStrategyOption, PathComparison, PlainField, ProtectedField, SaveOptions, SaveOverrides,
+    SavePreset, SaveResult, SearchHit, Vault,
+};
+pub use error::{
+    KeePassError, KeePassErrorCode, KeePassIoReason, KeePassLimitDetail, KeePassLimitParameter,
+};
+pub use limits::{
+    KeePassLimits, KeePassLimitsProfile, Limits, MAX_KEY_FILE_BYTES, MAX_PATH_BYTES,
+    MAX_QUERY_CHARS, MAX_SECRET_BYTES, MAX_SHORT_TEXT_BYTES,
+};
+pub use otp::{
+    HotpParams, OtpAlgorithmOption, OtpConfig, OtpDigitsOption, OtpEncoderOption, SecretInput,
+    TotpParams, encode_base32, hotp, parse_otp_uri, totp, verify_hotp, verify_totp,
+};
+pub use uuid::{format as format_uuid, parse as parse_uuid, random as random_uuid};
+
+use neotales_keepass::{OtpAlgorithm, OtpDigits, OtpEncoder, OtpKind, OtpUri, OtpUriParams};
+
+/// The canonical `vael:keepass` import specifier and module registry key.
+pub const SPECIFIER: &str = "vael:keepass";
+
+/// The named exports of the `vael:keepass` JavaScript module, in property order.
+pub const EXPORTS: &[&str] = &[
+    "KeePassError",
+    "create",
+    "open",
+    "openSync",
+    "openFile",
+    "openFileSync",
+    "parseOtpUri",
+    "totp",
+    "hotp",
+    "verifyTotp",
+    "verifyHotp",
+    "Database",
+];
+
+/// The `database::otp_uri_params` re-export used by both engine bindings.
+pub use database::{otp_uri_params, parse_otp};
+
+/// Re-exported OTP enum aliases for the bindings.
+pub type CrateOtpAlgorithm = OtpAlgorithm;
+/// Re-exported OTP digit enum alias for the bindings.
+pub type CrateOtpDigits = OtpDigits;
+/// Re-exported OTP encoder enum alias for the bindings.
+pub type CrateOtpEncoder = OtpEncoder;
+/// Re-exported OTP kind enum alias for the bindings.
+pub type CrateOtpKind = OtpKind;
+/// Re-exported parsed OTP URI type for the bindings.
+pub type CrateOtpUri = OtpUri;
+/// Re-exported OTP URI parameter type for the bindings.
+pub type CrateOtpUriParams<'a> = OtpUriParams<'a>;
+/// Re-exported outer cipher enum alias for the bindings.
+pub type CrateOuterCipher = neotales_keepass::KdbxOuterCipher;
+/// Re-exported KDF enum alias for the bindings.
+pub type CrateKdf = neotales_keepass::KdbxKdf;
+/// Re-exported compression enum alias for the bindings.
+pub type CrateCompression = neotales_keepass::KdbxCompression;

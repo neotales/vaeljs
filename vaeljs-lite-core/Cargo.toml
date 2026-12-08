@@ -28,7 +28,7 @@ categories = ["compilers", "web-programming"]
 # what the command advertises. Cargo features are additive and unify across the
 # dependency graph: a feature is present whenever any dependent enables it.
 # Selection is compile-time surface selection, not a sandbox.
-default = ["timers", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-console", "vael-crypto", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-fs", "vael-html", "vael-linux", "vael-os", "vael-os-facades", "vael-path", "vael-resilience", "vael-results", "vael-slices", "vael-ssh", "vael-strings", "vael-template", "vael-test", "vael-unix", "vael-uuid", "vael-win32", "node-compat", "typescript", "remote", "npm"]
+default = ["timers", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-console", "vael-crypto", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-fs", "vael-html", "vael-keepass", "vael-linux", "vael-os", "vael-os-facades", "vael-path", "vael-resilience", "vael-results", "vael-slices", "vael-ssh", "vael-strings", "vael-template", "vael-test", "vael-unix", "vael-uuid", "vael-win32", "node-compat", "typescript", "remote", "npm"]
 # Zero-Tokio native `TimerQueue` backing `vael:concurrency` (`sleep`, `timeout`)
 # and `vael:resilience` on non-`wasm32` targets.
 timers = []
@@ -40,6 +40,8 @@ vael-ansi = ["dep:vaeljs-builtins", "vaeljs-builtins/ansi"]
 # `vaeljs-std/archive` (zero Tokio/hyper/`tar` crate). `--no-default-features`
 # keeps it out.
 vael-archive = ["dep:vaeljs-std", "vaeljs-std/archive"]
+# The `vael:keepass` KDBX module backed by `vaeljs-std/keepass`.
+vael-keepass = ["dep:vaeljs-std", "vaeljs-std/keepass", "dep:zeroize"]
 # The shared `assert` module and its Promise observation host hooks. This
 # enables the optional `vaeljs-builtins` dependency and its `assert` module.
 vael-assert = ["dep:vaeljs-builtins", "vaeljs-builtins/assert"]

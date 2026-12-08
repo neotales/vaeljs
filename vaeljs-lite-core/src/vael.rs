@@ -33,6 +33,12 @@ pub(super) struct VaelState {
     /// The frozen public `vael:archive` object, when selected.
     #[cfg(feature = "vael-archive")]
     pub(super) archive: Option<Persistent<Object<'static>>>,
+    /// The frozen public `vael:keepass` object, when selected.
+    #[cfg(all(feature = "vael-keepass", not(target_arch = "wasm32")))]
+    pub(super) keepass: Option<Persistent<Object<'static>>>,
+    /// Per-context KeePass handle table.
+    #[cfg(all(feature = "vael-keepass", not(target_arch = "wasm32")))]
+    pub(super) keepass_state: RefCell<super::keepass::KeepassTable>,
     /// The frozen public `vael:assert` callable function, when selected.
     #[cfg(feature = "vael-assert")]
     pub(super) assert: Option<Persistent<Value<'static>>>,
@@ -88,6 +94,7 @@ pub(super) struct VaelState {
     /// Internal QuickJS class ID for `SharedArrayBuffer`, if available.
     #[cfg(any(
         feature = "vael-archive",
+        feature = "vael-keepass",
         feature = "vael-crypto",
         feature = "vael-darwin",
         feature = "vael-darwin-plist",
@@ -206,6 +213,7 @@ pub(super) struct VaelState {
     /// consulting mutable prototype properties.
     #[cfg(any(
         feature = "vael-archive",
+        feature = "vael-keepass",
         feature = "vael-crypto",
         feature = "vael-darwin",
         feature = "vael-darwin-plist",
@@ -447,6 +455,8 @@ pub(super) fn install<'js>(
     } else {
         None
     };
+    #[cfg(all(feature = "vael-keepass", not(target_arch = "wasm32")))]
+    let keepass: Option<Object<'js>> = Some(super::keepass::object(ctx)?);
     #[cfg(feature = "vael-assert")]
     let assert: Option<Value<'js>> = Some(build_assert(ctx)?);
     #[cfg(feature = "vael-chars")]
@@ -498,6 +508,7 @@ pub(super) fn install<'js>(
     let hash_proto: Option<Object<'js>> = Some(super::crypto::build_hash_proto(ctx)?);
     #[cfg(any(
         feature = "vael-archive",
+        feature = "vael-keepass",
         feature = "vael-crypto",
         feature = "vael-darwin",
         feature = "vael-darwin-plist",
@@ -568,6 +579,7 @@ pub(super) fn install<'js>(
     };
     #[cfg(any(
         feature = "vael-archive",
+        feature = "vael-keepass",
         feature = "vael-crypto",
         feature = "vael-darwin",
         feature = "vael-darwin-plist",
@@ -841,6 +853,7 @@ pub(super) fn install<'js>(
         not(any(
             feature = "vael-ansi",
             feature = "vael-archive",
+            feature = "vael-keepass",
             feature = "vael-assert",
             feature = "vael-chars",
             feature = "vael-concurrency",
@@ -1005,6 +1018,11 @@ pub(super) fn install<'js>(
     #[cfg(feature = "vael-html")]
     {
         list.set(index, super::html::SPECIFIER)?;
+        index += 1;
+    }
+    #[cfg(all(feature = "vael-keepass", not(target_arch = "wasm32")))]
+    if keepass.is_some() {
+        list.set(index, super::keepass::SPECIFIER)?;
         index += 1;
     }
     #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
@@ -1192,6 +1210,10 @@ pub(super) fn install<'js>(
         ansi: ansi.map(|ansi| Persistent::save(ctx, ansi)),
         #[cfg(feature = "vael-archive")]
         archive: archive.map(|archive| Persistent::save(ctx, archive)),
+        #[cfg(all(feature = "vael-keepass", not(target_arch = "wasm32")))]
+        keepass: keepass.map(|keepass| Persistent::save(ctx, keepass)),
+        #[cfg(all(feature = "vael-keepass", not(target_arch = "wasm32")))]
+        keepass_state: RefCell::new(super::keepass::KeepassTable::new()),
         #[cfg(feature = "vael-assert")]
         assert: assert.map(|value| Persistent::save(ctx, value)),
         #[cfg(feature = "vael-chars")]
@@ -1228,6 +1250,7 @@ pub(super) fn install<'js>(
         crypto_async_budget: std::sync::Arc::new(crate::crypto::CryptoAsyncBudget::default()),
         #[cfg(any(
             feature = "vael-archive",
+            feature = "vael-keepass",
             feature = "vael-crypto",
             feature = "vael-darwin",
             feature = "vael-darwin-plist",
@@ -1296,6 +1319,7 @@ pub(super) fn install<'js>(
         in_virtual_fs,
         #[cfg(any(
             feature = "vael-archive",
+            feature = "vael-keepass",
             feature = "vael-crypto",
             feature = "vael-darwin",
             feature = "vael-darwin-plist",
@@ -1855,6 +1879,13 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
         };
         return Ok(archive.clone().restore(&ctx)?.into_value());
     }
+    #[cfg(all(feature = "vael-keepass", not(target_arch = "wasm32")))]
+    if name == super::keepass::SPECIFIER {
+        let Some(keepass) = state.keepass.as_ref() else {
+            return Ok(Value::new_undefined(ctx.clone()));
+        };
+        return Ok(keepass.clone().restore(&ctx)?.into_value());
+    }
     #[cfg(feature = "vael-assert")]
     if name == vaeljs_builtins::assert::SPECIFIER {
         let Some(assert) = state.assert.as_ref() else {
@@ -2364,6 +2395,8 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
     }
     #[cfg(feature = "vael-html")]
     specs.push(super::html::SPECIFIER);
+    #[cfg(all(feature = "vael-keepass", not(target_arch = "wasm32")))]
+    specs.push(super::keepass::SPECIFIER);
     #[cfg(all(feature = "vael-linux", not(target_arch = "wasm32")))]
     if !in_virtual_fs {
         specs.push(super::platform_os::linux::KEYRING_SPECIFIER);
@@ -2449,6 +2482,7 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
     }
     #[cfg(not(any(
         feature = "vael-archive",
+        feature = "vael-keepass",
         feature = "vael-db",
         feature = "vael-exec",
         feature = "vael-fetch",

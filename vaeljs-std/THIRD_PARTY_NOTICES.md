@@ -85,3 +85,7 @@ The crate's runtime dependencies `aes-gcm`, `cbc`, `aes`, `cipher`, `sha2`,
 dual-licensed under MIT OR Apache-2.0; `bcrypt` is MIT licensed. This workspace
 uses the MIT terms. See the lockfile-pinned crate metadata for their full licence
 texts.
+
+## `vael:keepass`
+
+`vael:keepass` links `neotales-keepass` 0.0.0-alpha.6 (MIT, x0craft / Neotales) and the RustCrypto `argon2` crate, plus `quick-xml` (MIT). Their license terms are covered by the workspace notices; no additional license body is reproduced here.

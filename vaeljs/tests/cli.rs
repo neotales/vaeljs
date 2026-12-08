@@ -1307,6 +1307,9 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
     if cfg!(feature = "vael-http") {
         expected_specifiers.push("vael:http");
     }
+    if cfg!(feature = "vael-keepass") {
+        expected_specifiers.push("vael:keepass");
+    }
     if cfg!(feature = "vael-linux") {
         expected_specifiers.extend([
             "vael:linux/keyring",

@@ -1035,6 +1035,8 @@ impl Runtime {
         ];
         #[cfg(feature = "vael-archive")]
         extensions.push(crate::archive::vaeljs_archive::init());
+        #[cfg(feature = "vael-keepass")]
+        extensions.push(crate::keepass::vaeljs_keepass::init());
         #[cfg(feature = "vael-db")]
         extensions.push(vaeljs_db::init());
         #[cfg(feature = "vael-db")]

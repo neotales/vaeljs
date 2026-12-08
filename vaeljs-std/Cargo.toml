@@ -75,6 +75,8 @@ win32 = ["win32-pe", "dep:thiserror", "dep:windows-sys", "dep:zeroize"]
 os = ["dep:libc", "dep:thiserror", "dep:windows-sys", "win32-pe", "darwin-plist"]
 # Synchronous SSH command execution and SFTP core for `vael:ssh`.
 ssh = ["dep:neotales-ssh", "dep:thiserror", "dep:zeroize"]
+# Synchronous KeePass KDBX document core for `vael:keepass`.
+keepass = ["dep:getrandom", "dep:libc", "dep:neotales-keepass", "dep:thiserror", "dep:zeroize"]
 # Go `text/template` and deterministic Sprig core for `vael:template`.
 template = ["dep:neotales-gotmpl", "dep:neotales-sprig", "dep:serde_json", "dep:thiserror"]
 # Purely additive test-only fault injection hooks inside `crypto` and `ssh` when
@@ -97,6 +99,7 @@ neotales-dotenv = { workspace = true, optional = true }
 neotales-env = { workspace = true, optional = true }
 neotales-gotmpl = { workspace = true, optional = true }
 neotales-sprig = { workspace = true, optional = true }
+neotales-keepass = { workspace = true, optional = true }
 neotales-ssh = { workspace = true, optional = true }
 pbkdf2 = { workspace = true, optional = true }
 scrypt = { workspace = true, optional = true }
@@ -223,6 +226,10 @@ required-features = ["os"]
 [[test]]
 name = "os_user"
 required-features = ["os"]
+
+[[test]]
+name = "keepass"
+required-features = ["keepass"]
 
 [[test]]
 name = "ssh"

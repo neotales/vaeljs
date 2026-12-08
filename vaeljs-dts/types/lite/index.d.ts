@@ -25,6 +25,7 @@
 /// <reference path="./vael/fs.d.ts" />
 /// <reference path="./vael/fs/acl.d.ts" />
 /// <reference path="./vael/html.d.ts" />
+/// <reference path="./vael/keepass.d.ts" />
 /// <reference path="./vael/linux/keyring.d.ts" />
 /// <reference path="./vael/linux/libsecret.d.ts" />
 /// <reference path="./vael/linux/mounts.d.ts" />

@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`vael:keepass` built-in (`vaeljs-std`, `vaeljs-core`, `vaeljs-lite-core`, `vaeljs`, `vaeljs-lite`, `vaeljs-dts`):**
+  - Added a headless KDBX 4.1 document core in `vaeljs-std` behind feature `keepass`, wrapping `neotales-keepass = "=0.0.0-alpha.6"`. Bytes are the primary API; native file helpers use the same host filesystem authority as `vael:fs`.
+  - New databases write KDBX 4.1 with Argon2id, AES-256-CBC, and GZip (`KdbxWriteOptions::recommended()`); opened databases preserve their captured writer settings unless `preset: "recommended"` is passed. The crate's `save_default` is never called.
+  - Added a tightened `standard` read profile and the crate's `trusted` ceiling. Callers may only lower a profile.
+  - Passwords, protected fields, OTP seeds, and key-file material are never snapshot fields; `revealPassword`, `revealField`, and `revealAttachment` are the only reads. `close()` zeroizes the document.
+  - Added `vael:keepass` to `vaeljs-core` (V8) and `vaeljs-lite-core` (QuickJS native), enabled by default in `vjs` and `vjs-lite`, and absent on `wasm32` and from `vaeljs-playground-wasm`.
+  - Added TypeScript declarations, runtime drift coverage, CLI module-list updates, and crate/engine tests for round-trip, key files, wrong-password redaction, limits, attachments and pool compaction, recycle/purge, merge, OTP, symlink refusal, atomic `0o600` writes, and `close()` lifecycle.
 - **`.vjs` and `.vts` Module Extensions (`vaeljs-module-policy`, `vaeljs-manifest`, `vaeljs-core`, `vaeljs-lite-core`, `vaeljs-lsp`, `vaeljs-playground-wasm`):**
   - Added first-class support for `.vjs` (VaelJS ESM JavaScript) and `.vts` (VaelJS ESM erasable TypeScript) across V8 (`vjs`), QuickJS (`vjs-lite`), Wasm (`vaeljs-playground-wasm`), `vael.jsonc` `exports`/`imports` (`vaeljs-manifest`), `npm:`/package modules (`vaeljs-npm`, unconditionally ESM regardless of nearest `package.json` `"type"`), and `vjs lsp` (`vaeljs-lsp`), while rejecting `.d.vts` declaration files.
 - **Post-Quantum Support in `vael:age` (`neotales-age 0.0.0-alpha.6`, `vaeljs-core`, `vaeljs-dts`):**

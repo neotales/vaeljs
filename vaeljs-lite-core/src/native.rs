@@ -9,6 +9,7 @@ use std::mem::MaybeUninit;
 
 #[cfg(any(
     feature = "vael-archive",
+    feature = "vael-keepass",
     feature = "vael-crypto",
     feature = "vael-darwin",
     feature = "vael-darwin-plist",
@@ -21,6 +22,7 @@ use std::mem::MaybeUninit;
 use rquickjs::Array;
 #[cfg(any(
     feature = "vael-archive",
+    feature = "vael-keepass",
     feature = "vael-crypto",
     feature = "vael-darwin",
     feature = "vael-darwin-plist",
@@ -44,6 +46,7 @@ use rquickjs::Array;
 use rquickjs::Function;
 #[cfg(any(
     feature = "vael-archive",
+    feature = "vael-keepass",
     feature = "vael-crypto",
     feature = "vael-darwin",
     feature = "vael-darwin-plist",
@@ -72,6 +75,7 @@ use rquickjs::{
 #[cfg_attr(
     not(any(
         feature = "vael-archive",
+        feature = "vael-keepass",
         feature = "vael-crypto",
         feature = "vael-darwin",
         feature = "vael-darwin-plist",
@@ -115,6 +119,7 @@ impl Drop for PropertyEnumGuard {
 #[cfg_attr(
     not(any(
         feature = "vael-archive",
+        feature = "vael-keepass",
         feature = "vael-darwin",
         feature = "vael-darwin-plist",
         feature = "vael-dotenv",
@@ -153,6 +158,7 @@ pub(super) fn set_null_proto<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Resul
 #[cfg_attr(
     not(any(
         feature = "vael-archive",
+        feature = "vael-keepass",
         feature = "vael-crypto",
         feature = "vael-darwin",
         feature = "vael-darwin-plist",
@@ -195,6 +201,7 @@ pub(super) fn freeze_native<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Result
 #[cfg_attr(
     not(any(
         feature = "vael-archive",
+        feature = "vael-keepass",
         feature = "vael-crypto",
         feature = "vael-darwin",
         feature = "vael-darwin-plist",
@@ -264,6 +271,7 @@ pub(super) fn own_data_property<'js>(
 /// `Array.prototype` or invoking getters/proxy traps.
 #[cfg(any(
     feature = "vael-archive",
+    feature = "vael-keepass",
     feature = "vael-crypto",
     feature = "vael-darwin",
     feature = "vael-darwin-plist",
@@ -306,6 +314,7 @@ pub(super) fn own_data_property_by_value<'js>(
 
 #[cfg(any(
     feature = "vael-archive",
+    feature = "vael-keepass",
     feature = "vael-crypto",
     feature = "vael-darwin",
     feature = "vael-darwin-plist",
@@ -347,6 +356,7 @@ fn own_data_property_by_atom<'js>(
 /// Reads an own getter function from `object` without invoking user traps.
 #[cfg(any(
     feature = "vael-archive",
+    feature = "vael-keepass",
     feature = "vael-crypto",
     feature = "vael-darwin",
     feature = "vael-darwin-plist",
@@ -488,6 +498,7 @@ pub(super) fn throw_coded_error(
 /// slice is alive.
 #[cfg(any(
     feature = "vael-archive",
+    feature = "vael-keepass",
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
@@ -545,6 +556,7 @@ pub(super) fn with_uint8_array_bytes_non_shared<'js, T>(
 
 #[cfg(any(
     feature = "vael-archive",
+    feature = "vael-keepass",
     feature = "vael-crypto",
     feature = "vael-darwin",
     feature = "vael-darwin-plist",
@@ -576,6 +588,7 @@ struct ResolvedUint8Buffer<'js> {
 
 #[cfg(any(
     feature = "vael-archive",
+    feature = "vael-keepass",
     feature = "vael-crypto",
     feature = "vael-darwin",
     feature = "vael-darwin-plist",
@@ -684,6 +697,7 @@ fn resolve_uint8_array_buffer<'js>(
 /// executing JavaScript while the slice is alive.
 #[cfg(any(
     feature = "vael-archive",
+    feature = "vael-keepass",
     feature = "vael-crypto",
     feature = "vael-darwin",
     feature = "vael-darwin-plist",
@@ -754,6 +768,7 @@ pub(super) fn with_uint8_array_bytes_mut<'js, T>(
 #[cfg_attr(
     not(any(
         feature = "vael-archive",
+        feature = "vael-keepass",
         feature = "vael-crypto",
         feature = "vael-darwin",
         feature = "vael-darwin-plist",

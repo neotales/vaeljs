@@ -145,6 +145,10 @@ neotales-age = "=0.0.0-alpha.6"
 # alpha and its Rust API can change. It declares rust-version 1.100, the same
 # floor as this workspace.
 neotales-ssh = "=0.0.0-alpha.5"
+# Headless, bounded KeePass KDBX document codec. Pinned for the same reason as
+# the other neotales alpha crates: the wire format is stable, the Rust API is
+# not, so a bump is a review. It declares rust-version 1.100, the workspace floor.
+neotales-keepass = "=0.0.0-alpha.6"
 # Driver-neutral contract and pure-Rust providers, published from neotales/rs-db.
 # All are alpha releases of the same version, so they are pinned exactly.
 neotales-dbapi = "=0.0.0-alpha.3"
