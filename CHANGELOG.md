@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.10] - 2026-12-08
+
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.10` expands `vjs` to **108 default built-in modules (`69 vael:*` + `39 node:*`; `111` with opt-in messaging)**, `vjs-lite` to **93 default built-in modules (`63 vael:*` + `30 node:*`)**, and keeps `wasm32` at **32 `vael:*` modules**. It adds `vael:keepass`, first-class `.vjs` / `.vts` extensions, and post-quantum upgrades to `vael:age` and `vael:ssh` (`neotales-age 0.0.0-alpha.6`, `neotales-ssh 0.0.0-alpha.5`, `neotales-x509 0.0.0-alpha.6`, `neotales-keepass 0.0.0-alpha.6`); upgrades `neotales-dbapi*` and `neotales-migration*` to `0.0.0-alpha.3` and `neotales-resilience` / `neotales-retry` to `0.0.0-alpha.2`; adds a manual top-100 npm compatibility CI workflow; and pauses the tag-triggered `@neotales/types-vaeljs` npm types workflow pending npm setup. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`.
+
 ### Breaking Changes
 
 - **`vael:age` Post-Quantum Default (`neotales-age 0.0.0-alpha.6`, `vaeljs-core`, `vaeljs-dts`):**
@@ -27,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Flipped `generateIdentity()` default to post-quantum hybrid ML-KEM-768 + X25519 (`AGE-SECRET-KEY-PQ-1...` / `age1pq1...`), added optional `generateIdentity({ algorithm?: "mlkem768x25519" | "x25519" })`, raised `MAX_KEY_TEXT_BYTES` from `512` to `4096`, enabled `mlkem768x25519` alongside `X25519` in `identityToRecipient()`, `encrypt()`, and `decrypt()` (including all 17 C2SP/CCTV PQ hybrid test vectors), and added `inspect(ciphertext)` backed by `AgeFile::inspect_with_options`. `inspect()` parses the header without verifying its MAC (unauthenticated metadata, not a substitute for `decrypt()`); a lone `scrypt` passphrase stanza reports `postQuantumStatus: "yes"` because it follows age's recipient label classifier, even though `decrypt()` still rejects `scrypt` with `VAEL_AGE_FORMAT`. JS strings cannot be zeroized in V8 heap memory, and a low-order X25519 recipient raises `VAEL_AGE_RECIPIENT`.
 - **Post-Quantum Support in `vael:ssh` (`neotales-ssh 0.0.0-alpha.5`, `neotales-x509 0.0.0-alpha.6`, `vaeljs-std`, `vaeljs-dts`):**
   - Upgraded `neotales-ssh` (`0.0.0-alpha.3` → `0.0.0-alpha.5`, pulling `neotales-x509 0.0.0-alpha.6`), enabling RFC 10042 ML-KEM NIST hybrid key exchange (`mlkem1024nistp384-sha384`, `mlkem768nistp256-sha256`, alongside `mlkem768x25519-sha256`), OpenSSH 10.6+ composite PQ host keys (`ssh-mldsa44-ed25519`, `ssh-mldsa87-p384`), and algorithm-agnostic canonical wire-blob `hostKey` pinning (`MAX_HOST_KEY_BYTES` raised from `1024` to `16384`). During `knownHosts` negotiation, `neotales-ssh 0.0.0-alpha.5` prefers composite PQ host certificates (`ssh-mldsa44-ed25519-cert`, `ssh-mldsa87-p384-cert`) before raw keys, so a server advertising an untrusted composite host certificate fails closed even when a raw `ssh-ed25519` line is present in `knownHosts`.
+- **Manual Top-100 npm Compatibility CI (`.github/workflows/npm-compat.yml`, `eng/npm-compat/`):**
+  - Added a `workflow_dispatch`-only pipeline and zero-dependency harness that smoke-tests 100 curated npm packages on `vjs` and `vjs-lite`. It never blocks push, pull request, or release CI.
 
 ### Changed
 
@@ -34,6 +40,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Upgraded `neotales-dbapi`, `neotales-dbapi-{sqlite,postgres,mysql,mariadb,mssql}`, and `neotales-migration{,-sqlite,-postgres,-mysql,-mariadb,-mssql}` from `0.0.0-alpha.2` to `0.0.0-alpha.3`, with transitive `neotales-dbapi-tls`, `neotales-mysql-wire`, and `neotales-tokio-postgres` at `0.0.0-alpha.3`. The release is API-additive for this workspace (new `Executor` and `ToRow` traits, plus `OUTPUT INSERTED` for MSSQL `INSERT … RETURNING`).
   - Upgraded `neotales-resilience` and `neotales-retry` from `0.0.0-alpha.1` to `0.0.0-alpha.2` (additive GCRA rate-limiting API).
   - Refreshed safe patch/minor third-party lockfile entries to `ahash 0.8.16`, `block-buffer 0.12.2`, `crypto-bigint 0.7.12`, `ctutils 0.4.9`, `getrandom 0.4.4`, `hyper 1.13.1`, `memchr 2.8.4`, `ml-kem 0.3.5`, `par-core 2.1.0`, `r-efi 7.2.0`, `rustc-hash 2.1.4`, `schannel 0.1.31`, and `signal-hook-registry 1.4.9`, keeping `windows-sys 0.61.2` and introducing no new duplicate majors.
+- **npm Types Publish Paused (`.github/workflows/publish-npm-types.yml`):**
+  - Commented out `push.tags` so `v*` tags do not deploy `@neotales/types-vaeljs` until npm Trusted Publishing setup is finalised. `eng/build-npm-types.py` still stages the package locally.
+
+### Fixed
+
+- **CI & Security Hygiene (`vaeljs-lsp`, `vaeljs-lite`, `vaeljs-core`, `eng/npm-compat`, `.gitleaks.toml`):**
+  - Updated expected `vael:*` module counts after `vael:keepass`, fixed Windows symlink creation in the keepass suite when `SeCreateSymbolicLinkPrivilege` is absent, allowlisted the public RFC 6238/4226 OTP test vector, and cleared the open CodeQL alerts in the npm-compat scorecard writer.
 
 ## [0.0.0-alpha.9] - 2026-12-07
 
@@ -334,7 +347,8 @@ Unpublished release tag superseded by [`0.0.0-alpha.3`](#000-alpha3---2026-12-03
 - Pre-release APIs across Rust crates and `vael:*` modules may change before `0.1.0` and `1.0.0`.
 - **Explicitly deferred beyond `0.0.0-alpha.0`:** crates.io publishing (`publish = false`), network DB drivers (Postgres, MySQL, MariaDB, and SQL Server remain feature-deferred), `vael:os/dirs`, `vael:fs/acl`, `vael:archive`, `vjs lsp`, and cute dragon mascot / logo assets.
 
-[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.9...HEAD
+[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.10...HEAD
+[0.0.0-alpha.10]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.9...v0.0.0-alpha.10
 [0.0.0-alpha.9]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.8...v0.0.0-alpha.9
 [0.0.0-alpha.8]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.7...v0.0.0-alpha.8
 [0.0.0-alpha.7]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.6...v0.0.0-alpha.7
