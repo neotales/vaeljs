@@ -21,6 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Post-Quantum Support in `vael:ssh` (`neotales-ssh 0.0.0-alpha.5`, `neotales-x509 0.0.0-alpha.6`, `vaeljs-std`, `vaeljs-dts`):**
   - Upgraded `neotales-ssh` (`0.0.0-alpha.3` → `0.0.0-alpha.5`, pulling `neotales-x509 0.0.0-alpha.6`), enabling RFC 10042 ML-KEM NIST hybrid key exchange (`mlkem1024nistp384-sha384`, `mlkem768nistp256-sha256`, alongside `mlkem768x25519-sha256`), OpenSSH 10.6+ composite PQ host keys (`ssh-mldsa44-ed25519`, `ssh-mldsa87-p384`), and algorithm-agnostic canonical wire-blob `hostKey` pinning (`MAX_HOST_KEY_BYTES` raised from `1024` to `16384`). During `knownHosts` negotiation, `neotales-ssh 0.0.0-alpha.5` prefers composite PQ host certificates (`ssh-mldsa44-ed25519-cert`, `ssh-mldsa87-p384-cert`) before raw keys, so a server advertising an untrusted composite host certificate fails closed even when a raw `ssh-ed25519` line is present in `knownHosts`.
 
+### Changed
+
+- **DB & Resilience Dependency Stack (`Cargo.toml`, `Cargo.lock`, `examples/embed-v8/Cargo.lock`, `examples/embed-lite-tokio/Cargo.lock`):**
+  - Upgraded `neotales-dbapi`, `neotales-dbapi-{sqlite,postgres,mysql,mariadb,mssql}`, and `neotales-migration{,-sqlite,-postgres,-mysql,-mariadb,-mssql}` from `0.0.0-alpha.2` to `0.0.0-alpha.3`, with transitive `neotales-dbapi-tls`, `neotales-mysql-wire`, and `neotales-tokio-postgres` at `0.0.0-alpha.3`. The release is API-additive for this workspace (new `Executor` and `ToRow` traits, plus `OUTPUT INSERTED` for MSSQL `INSERT … RETURNING`).
+  - Upgraded `neotales-resilience` and `neotales-retry` from `0.0.0-alpha.1` to `0.0.0-alpha.2` (additive GCRA rate-limiting API).
+  - Refreshed safe patch/minor third-party lockfile entries to `ahash 0.8.16`, `block-buffer 0.12.2`, `crypto-bigint 0.7.12`, `ctutils 0.4.9`, `getrandom 0.4.4`, `hyper 1.13.1`, `memchr 2.8.4`, `ml-kem 0.3.5`, `par-core 2.1.0`, `r-efi 7.2.0`, `rustc-hash 2.1.4`, `schannel 0.1.31`, and `signal-hook-registry 1.4.9`, keeping `windows-sys 0.61.2` and introducing no new duplicate majors.
+
 ## [0.0.0-alpha.9] - 2026-12-07
 
 > **Alpha Pre-Release Notice:** `v0.0.0-alpha.9` supersedes crates-only `v0.0.0-alpha.8` (which published 15/15 workspace crates to `crates.io` before `actions/attest@v4.2.2` rejected `cargo-cyclonedx@0.5.10` CycloneDX JSON missing `serialNumber` under `SOURCE_DATE_EPOCH`), delivering full matching 24-asset GitHub Release binaries, SLSA provenance + SPDX + both CycloneDX SBOM attestations, and 15/15 `crates.io` packages at `0.0.0-alpha.9`. No runtime or public API changes from `v0.0.0-alpha.8`.
