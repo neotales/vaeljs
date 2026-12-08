@@ -178,4 +178,51 @@ mod tests {
             assert!(error.contains(expected), "{name}: {error}");
         }
     }
+
+    #[test]
+    fn strips_vts_erasable_typescript_and_reports_vts_diagnostics() {
+        let source = concat!(
+            "import type { Foo } from \"./never-loaded.d.vts\";\n",
+            "interface Box<T> { value: T }\n",
+            "const boxed: Box<number> = { value: 42 as number satisfies number };\n",
+            "export const total: number = boxed.value;\n",
+        );
+        let original_lines: Vec<&str> = source.lines().collect();
+        let stripped =
+            strip(&file_url("main.vts"), source.to_owned()).expect("strip erasable .vts");
+        let stripped_lines: Vec<&str> = stripped.lines().collect();
+
+        assert_eq!(stripped_lines.len(), original_lines.len());
+        assert!(
+            stripped_lines[0].trim().is_empty(),
+            "{:?}",
+            stripped_lines[0]
+        );
+        assert!(
+            stripped_lines[1].trim().is_empty(),
+            "{:?}",
+            stripped_lines[1]
+        );
+        let orig_col = original_lines[2].find("{ value:").expect("orig col");
+        let strip_col = stripped_lines[2].find("{ value:").expect("strip col");
+        assert_eq!(strip_col, orig_col);
+        assert!(stripped_lines[3].starts_with("export const total"));
+        assert!(!stripped_lines[3].contains(": number"));
+
+        let syntax_err = strip(&file_url("broken.vts"), "const value: = 1;\n".to_owned())
+            .expect_err(".vts syntax error");
+        assert!(syntax_err.contains("SyntaxError"), "{syntax_err}");
+        assert!(
+            syntax_err.contains("file:///work/broken.vts:1:"),
+            "{syntax_err}"
+        );
+
+        let enum_err = strip(&file_url("enum.vts"), "enum Color { Red }\n".to_owned())
+            .expect_err(".vts non-erasable enum");
+        assert!(
+            enum_err.contains("enum is not supported in strip-only mode"),
+            "{enum_err}"
+        );
+        assert!(enum_err.contains("file:///work/enum.vts:"), "{enum_err}");
+    }
 }

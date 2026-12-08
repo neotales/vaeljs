@@ -223,7 +223,7 @@ impl LoadedModule {
 /// execution ([`Runtime::load_file`], [`Runtime::load_source`],
 /// [`Runtime::call_function`], [`Runtime::call_export`]) keeps the VM open
 /// across arbitrary loads and callback invocations until the `Runtime` is
-/// dropped. `.ts` and `.mts` entry and imported files are type-stripped before
+/// dropped. `.ts`, `.mts`, and `.vts` entry and imported files are type-stripped before
 /// V8 sees them. The loader reads any path the process can read and, when
 /// remote loading is enabled, fetches `https:` URLs and resolves `jsr:`
 /// imports. It does not check permissions, so this type is not a sandbox.
@@ -1388,7 +1388,7 @@ impl Runtime {
     /// Runs an in-memory JavaScript or erasable TypeScript module once and
     /// blocks until its event loop drains.
     ///
-    /// `name` determines module format (`.ts` and `.mts` strip erasable
+    /// `name` determines module format (`.ts`, `.mts`, and `.vts` strip erasable
     /// TypeScript) and serves as the base for relative imports. Single-shot:
     /// shares the [`Error::RuntimeConsumed`] rule with [`Runtime::run_file`].
     /// Calling inside a Tokio runtime returns [`Error::BlockingInAsyncContext`];

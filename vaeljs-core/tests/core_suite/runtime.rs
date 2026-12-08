@@ -3558,3 +3558,180 @@ if (!nodeFsRejected) {
         .run_file(&main)
         .expect("built-in specifiers cannot be overridden");
 }
+
+#[test]
+fn runs_vjs_and_vts_modules_across_entry_session_source_and_tests() {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    write_module(
+        &dir,
+        "types.d.vts",
+        "export declare const neverLoaded: number;\n",
+    );
+    write_module(&dir, "helper.js", "export const fromJs = (n) => n + 1;\n");
+    write_module(
+        &dir,
+        "helper.ts",
+        "export const fromTs = (n: number): number => n * 2;\n",
+    );
+    write_module(
+        &dir,
+        "shared.vjs",
+        r#"
+import { fromJs } from "./helper.js";
+import { fromTs } from "./helper.ts";
+export function computeFromVjs(n) {
+    return fromTs(fromJs(n));
+}
+"#,
+    );
+    let vts_entry = write_module(
+        &dir,
+        "entry.vts",
+        r#"
+import type { Box } from "./types.d.vts";
+import { computeFromVjs } from "./shared.vjs";
+interface Input { value: number; }
+const input: Input = { value: 4 as number satisfies number };
+const dyn = await import("./shared.vjs");
+if (computeFromVjs(input.value) !== 10 || dyn.computeFromVjs(input.value) !== 10) {
+    throw new Error("cross-import .vts <-> .vjs <-> .ts <-> .js failed");
+}
+export function greet(name: string): string {
+    return `hi:${name}:${computeFromVjs(3)}`;
+}
+"#,
+    );
+    let vjs_entry = write_module(
+        &dir,
+        "entry.vjs",
+        r#"
+import { greet } from "./entry.vts";
+const dyn = await import("./helper.ts");
+if (greet("vael") !== "hi:vael:8" || dyn.fromTs(5) !== 10) {
+    throw new Error(".vjs cross-import failed");
+}
+"#,
+    );
+
+    // 1. run_file on .vts and .vjs entries
+    let mut rt_vts = Runtime::new().expect("runtime");
+    rt_vts.run_file(&vts_entry).expect("run_file .vts");
+
+    let mut rt_vjs = Runtime::new().expect("runtime");
+    rt_vjs.run_file(&vjs_entry).expect("run_file .vjs");
+
+    // 2. load_file + call_export on .vts and .vjs
+    let mut rt_session = Runtime::new().expect("runtime");
+    let loaded_vts = rt_session.load_file(&vts_entry).expect("load_file .vts");
+    let loaded_vjs = rt_session.load_file(&vjs_entry).expect("load_file .vjs");
+    let out = rt_session
+        .call_export(
+            &loaded_vts,
+            "greet",
+            vec![vaeljs_core::HostValue::String("session".to_owned())],
+        )
+        .expect("call_export on .vts");
+    assert_eq!(
+        out,
+        vaeljs_core::HostValue::String("hi:session:8".to_owned())
+    );
+    drop(loaded_vjs);
+
+    // 3. run_source with .vts and .vjs virtual names
+    let mut rt_src_vts = Runtime::new().expect("runtime");
+    rt_src_vts
+        .run_source(
+            "inline.vts",
+            "const n: number = 42 as number; if (n !== 42) throw new Error('vts');\n",
+        )
+        .expect("run_source .vts");
+
+    let mut rt_src_vjs = Runtime::new().expect("runtime");
+    rt_src_vjs
+        .run_source(
+            "inline.vjs",
+            "const n = 42; if (n !== 42) throw new Error('vjs');\n",
+        )
+        .expect("run_source .vjs");
+
+    // 4. run_tests on .vts and .vjs test files
+    let vts_test = write_module(
+        &dir,
+        "sample.test.vts",
+        r#"
+import test from "vael:test";
+import assert from "vael:assert";
+import { computeFromVjs } from "./shared.vjs";
+test("vts test", () => {
+    const val: number = computeFromVjs(2);
+    assert.equals(val, 6);
+});
+"#,
+    );
+    let mut rt_test_vts = Runtime::new().expect("runtime");
+    rt_test_vts.run_file(&vts_test).expect("load .test.vts");
+    let report = rt_test_vts.run_tests().expect("run_tests .vts");
+    assert!(report.all_passed(), "{report:?}");
+    assert_eq!(report.passed, 1);
+
+    let vjs_test = write_module(
+        &dir,
+        "sample.test.vjs",
+        r#"
+import test from "vael:test";
+import assert from "vael:assert";
+import { greet } from "./entry.vts";
+test("vjs test", () => {
+    assert.equals(greet("ok"), "hi:ok:8");
+});
+"#,
+    );
+    let mut rt_test_vjs = Runtime::new().expect("runtime");
+    rt_test_vjs.run_file(&vjs_test).expect("load .test.vjs");
+    let report = rt_test_vjs.run_tests().expect("run_tests .vjs");
+    assert!(report.all_passed(), "{report:?}");
+    assert_eq!(report.passed, 1);
+
+    // 5. Reject non-erasable TypeScript in .vts and reject .d.vts
+    let non_erasable = write_module(&dir, "bad.vts", "enum Color { Red }\n");
+    let mut rt_bad = Runtime::new().expect("runtime");
+    let err = rt_bad
+        .run_file(&non_erasable)
+        .expect_err("non-erasable .vts must fail");
+    assert!(
+        matches!(err, Error::TypeScript { ref reason, .. } if reason.contains("enum is not supported")),
+        "{err:?}"
+    );
+
+    let decl_vts = dir.path().join("types.d.vts");
+    let mut rt_decl = Runtime::new().expect("runtime");
+    let err = rt_decl.run_file(&decl_vts).expect_err(".d.vts must fail");
+    assert!(
+        matches!(err, Error::UnsupportedEntry { ref reason, .. } if reason.contains("declaration files")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn run_source_and_load_source_reject_declaration_files() {
+    for name in ["types.d.vts", "TYPES.D.VTS", "types.d.ts"] {
+        let mut rt_run = Runtime::new().expect("runtime");
+        let run_err = rt_run
+            .run_source(name, "export declare const x: number;\n")
+            .expect_err("run_source must reject declaration file");
+        assert!(
+            matches!(run_err, Error::UnsupportedEntry { ref reason, .. } if reason.contains("declaration files")),
+            "{name}: {run_err:?}"
+        );
+
+        let mut rt_load = Runtime::new().expect("runtime");
+        let load_err = rt_load
+            .load_source(name, "export declare const x: number;\n")
+            .expect_err("load_source must reject declaration file");
+        assert!(
+            matches!(load_err, Error::UnsupportedEntry { ref reason, .. } if reason.contains("declaration files")),
+            "{name}: {load_err:?}"
+        );
+    }
+}

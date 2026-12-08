@@ -22,7 +22,7 @@ cargo add vaeljs-core --no-default-features
 
 ## What you can do 🔧
 
-**Embed V8 and run a local `.ts` or `.js` module.** `Runtime::new` creates a single-use V8 isolate with its own Tokio drivers, strips erasable TypeScript via `vaeljs-module-policy`, and drains the event loop.
+**Embed V8 and run a local `.ts`/`.mts`/`.vts` or `.js`/`.mjs`/`.vjs` module.** `Runtime::new` creates a single-use V8 isolate with its own Tokio drivers, strips erasable TypeScript via `vaeljs-module-policy`, and drains the event loop.
 
 ```rust,no_run
 use vaeljs_core::Runtime;
@@ -196,7 +196,7 @@ fn main() -> Result<(), vaeljs_core::Error> {
 * **Native-only (not `wasm32`):** V8 (`deno_core`) and Tokio require native OS targets. For `wasm32-unknown-unknown`, use [`vaeljs-lite-core`](../vaeljs-lite-core/README.md) (see the [Wasm compatibility matrix](../EMBEDDING.md#5-explicit-wasm-wasm32-unknown-unknown-compatibility-matrix)).
 * **Not a sandbox:** Local and remote modules run with the host process's filesystem and network authority; `RemoteOptions` is not SSRF protection or a host allowlist.
 * **Memory limit caveats:** `with_memory_limit` bounds V8's managed JS heap (not Rust heap allocations inside host ops or Tokio buffers); a single monolithic JS allocation far larger than `limit + 4 MiB` can still hit V8's internal OOM handler.
-* **No non-erasable TypeScript, JSX, or type checking:** `enum`, `namespace`, parameter properties, `.tsx`, `.jsx`, `.cts`, `.cjs`, `.d.ts`, Wasm, and native addons are rejected.
+* **No non-erasable TypeScript, JSX, or type checking:** `enum`, `namespace`, parameter properties, `.tsx`, `.jsx`, `.cts`, `.cjs`, `.d.ts`/`.d.mts`/`.d.vts`/`.d.cts`, Wasm, and native addons are rejected.
 * **Single-shot vs session exclusivity:** Calling a second `run_*` entry (or mixing `run_*` with `load_*`) returns `Error::RuntimeConsumed`; cancelling `run_file_async` after preflight also consumes the runtime.
 
 ## Verification

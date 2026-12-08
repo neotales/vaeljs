@@ -2756,6 +2756,7 @@ fn detect_media_type(uri: &str, language_id: &str) -> Option<MediaType> {
     let lower_path = path_part.to_ascii_lowercase();
     if lower_path.ends_with(".d.ts")
         || lower_path.ends_with(".d.mts")
+        || lower_path.ends_with(".d.vts")
         || lower_path.ends_with(".d.cts")
     {
         return None;
@@ -2767,17 +2768,19 @@ fn detect_media_type(uri: &str, language_id: &str) -> Option<MediaType> {
         .as_deref()
     {
         Some("ts") => Some(MediaType::TypeScript),
-        Some("mts") => Some(MediaType::Mts),
+        Some("mts" | "vts") => Some(MediaType::Mts),
         Some("cts") => Some(MediaType::Cts),
         Some("js") => Some(MediaType::JavaScript),
-        Some("mjs") => Some(MediaType::Mjs),
+        Some("mjs" | "vjs") => Some(MediaType::Mjs),
         Some("cjs") => Some(MediaType::Cjs),
         Some("tsx") => Some(MediaType::Tsx),
         Some("jsx") => Some(MediaType::Jsx),
         Some(_) => None,
         None => match language_id {
             "typescript" | "typescriptreact" => Some(MediaType::TypeScript),
+            "vts" => Some(MediaType::Mts),
             "javascript" | "javascriptreact" => Some(MediaType::JavaScript),
+            "vjs" => Some(MediaType::Mjs),
             _ => None,
         },
     }
@@ -3331,7 +3334,10 @@ fn is_declaration_ext(path: &Path) -> bool {
         return false;
     };
     let lower = name.to_ascii_lowercase();
-    lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts")
+    lower.ends_with(".d.ts")
+        || lower.ends_with(".d.mts")
+        || lower.ends_with(".d.vts")
+        || lower.ends_with(".d.cts")
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {
@@ -3561,5 +3567,104 @@ mod tests {
         assert_eq!(result.imports.len(), 1);
         assert_eq!(result.imports[0].specifier, "vael:fs");
         assert!(result.bindings.contains_key("readTextFile"));
+    }
+
+    #[test]
+    fn detect_media_type_and_diagnostics_support_vjs_and_vts() {
+        assert_eq!(
+            detect_media_type("file:///work/main.vts", ""),
+            Some(MediaType::Mts)
+        );
+        assert_eq!(
+            detect_media_type("file:///work/MAIN.VTS", ""),
+            Some(MediaType::Mts)
+        );
+        assert_eq!(
+            detect_media_type("file:///work/main.vjs", ""),
+            Some(MediaType::Mjs)
+        );
+        assert_eq!(
+            detect_media_type("file:///work/MAIN.VJS", ""),
+            Some(MediaType::Mjs)
+        );
+        assert_eq!(detect_media_type("file:///work/types.d.vts", ""), None);
+        assert_eq!(detect_media_type("file:///work/TYPES.D.VTS", ""), None);
+        assert_eq!(detect_media_type("untitled:1", "vts"), Some(MediaType::Mts));
+        assert_eq!(detect_media_type("untitled:2", "vjs"), Some(MediaType::Mjs));
+        assert!(is_declaration_ext(Path::new("types.d.vts")));
+
+        // Valid .vts parses cleanly and strips without diagnostics.
+        let ok_vts = parse_and_extract_in_process(
+            "file:///work/ok.vts",
+            MediaType::Mts,
+            "import { helper } from \"./helper.vjs\";\nexport const x: number = helper(1);\n",
+        );
+        assert!(
+            ok_vts.syntax_diagnostics.is_empty(),
+            "{:?}",
+            ok_vts.syntax_diagnostics
+        );
+
+        // Non-erasable TS in .vts triggers `non-erasable-typescript`.
+        let enum_vts = parse_and_extract_in_process(
+            "file:///work/enum.vts",
+            MediaType::Mts,
+            "enum Color { Red }\n",
+        );
+        assert_eq!(enum_vts.syntax_diagnostics.len(), 1);
+        assert_eq!(
+            enum_vts.syntax_diagnostics[0].code.as_deref(),
+            Some("non-erasable-typescript")
+        );
+
+        // Syntax error in .vts reports diagnostic.
+        let bad_vts =
+            parse_and_extract_in_process("file:///work/bad.vts", MediaType::Mts, "const x: = 1;\n");
+        assert!(!bad_vts.syntax_diagnostics.is_empty());
+
+        // Valid .vjs parses cleanly without diagnostics.
+        let ok_vjs = parse_and_extract_in_process(
+            "file:///work/ok.vjs",
+            MediaType::Mjs,
+            "import { x } from \"./ok.vts\";\nexport const y = x + 1;\n",
+        );
+        assert!(
+            ok_vjs.syntax_diagnostics.is_empty(),
+            "{:?}",
+            ok_vjs.syntax_diagnostics
+        );
+
+        // Relative .vjs / .vts / type-only .d.vts imports produce no forbidden-module-extension.
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("helper.vjs"), "export const h = 1;\n").unwrap();
+        std::fs::write(dir.path().join("mod.vts"), "export const m: number = 2;\n").unwrap();
+        std::fs::write(
+            dir.path().join("types.d.vts"),
+            "export declare const t: number;\n",
+        )
+        .unwrap();
+        let entry_path = dir.path().join("entry.vts");
+        let entry_src = concat!(
+            "import { h } from \"./helper.vjs\";\n",
+            "import { m } from \"./mod.vts\";\n",
+            "import type { T } from \"./types.d.vts\";\n",
+            "export const total: number = h + m;\n",
+        );
+        std::fs::write(&entry_path, entry_src).unwrap();
+
+        let backend = VaelBuiltinBackend::new();
+        let entry_uri = Url::from_file_path(&entry_path).unwrap().to_string();
+        let root_buf = dir.path().to_path_buf();
+        let doc = DocumentContext {
+            uri: &entry_uri,
+            language_id: "vts",
+            text: entry_src,
+            workspace_roots: std::slice::from_ref(&root_buf),
+        };
+        let diags = backend.diagnostics(&doc);
+        assert!(
+            diags.is_empty(),
+            "unexpected diagnostics for .vjs/.vts imports: {diags:?}"
+        );
     }
 }

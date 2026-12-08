@@ -350,13 +350,13 @@
 //! fail with `VAEL_CRYPTO_NO_EXECUTOR`. Cancelling the future after preflight
 //! leaves the runtime consumed.
 //!
-//! Entry and imported `.ts` and `.mts` files run by erasing TypeScript syntax.
-//! Only the erasable subset is supported: constructs that need a transform, such
-//! as `enum`, `namespace`, and parameter properties, are rejected with a reason.
-//! There is no type checking, so a type error is not reported and the program
-//! runs with its runtime values. `.tsx`, `.jsx`, `.cts`, and declaration files
-//! are rejected by extension. Erased text is replaced by spaces, so V8 stack
-//! traces point at the original TypeScript line and column.
+//! Entry and imported `.ts`, `.mts`, and `.vts` files run by erasing TypeScript
+//! syntax. Only the erasable subset is supported: constructs that need a
+//! transform, such as `enum`, `namespace`, and parameter properties, are rejected
+//! with a reason. There is no type checking, so a type error is not reported
+//! and the program runs with its runtime values. `.tsx`, `.jsx`, `.cts`, and
+//! declaration files are rejected by extension. Erased text is replaced by
+//! spaces, so V8 stack traces point at the original TypeScript line and column.
 //!
 //! Module loading uses the process's filesystem authority and, when remote
 //! loading is enabled, its network authority. vaeljs is not a sandbox and offers

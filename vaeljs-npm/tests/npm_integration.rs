@@ -2417,3 +2417,108 @@ fn native_binary_exclusions_and_project_imports_nearest_package_type_and_symlink
         assert!(ProjectPackageResolver::discover(sym_pkg_dir.path()).is_err());
     }
 }
+
+#[test]
+fn package_vjs_and_vts_exports_allowed_under_commonjs_and_untyped_while_d_vts_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(tmp.path());
+    let mut reg = MockRegistry::new();
+
+    reg.publish_simple(
+        "cjs-vext",
+        "1.0.0",
+        true,
+        r#"{
+            "name": "cjs-vext",
+            "version": "1.0.0",
+            "type": "commonjs",
+            "exports": {
+                ".": "./index.vjs",
+                "./ts": "./mod.vts",
+                "./decl": "./types.d.vts"
+            }
+        }"#,
+        &[
+            ("index.vjs", "export const kind = 'vjs';\n"),
+            ("mod.vts", "export const kind: string = 'vts';\n"),
+            ("types.d.vts", "export declare const nope: number;\n"),
+        ],
+    );
+
+    reg.publish_simple(
+        "untyped-vext",
+        "1.0.0",
+        true,
+        r#"{
+            "name": "untyped-vext",
+            "version": "1.0.0",
+            "exports": {
+                ".": "./entry.vts",
+                "./helper": "./helper.vjs",
+                "./decl": "./types.d.vts"
+            }
+        }"#,
+        &[
+            ("entry.vts", "export const n: number = 1;\n"),
+            ("helper.vjs", "export const ok = true;\n"),
+            ("types.d.vts", "export declare const nope: number;\n"),
+        ],
+    );
+
+    let resolver = NpmGraphResolver::new(&reg, cas);
+    let specs = vec![
+        NpmSpecifier::parse("npm:cjs-vext@1.0.0").unwrap(),
+        NpmSpecifier::parse("npm:cjs-vext@1.0.0/ts").unwrap(),
+        NpmSpecifier::parse("npm:untyped-vext@1.0.0").unwrap(),
+        NpmSpecifier::parse("npm:untyped-vext@1.0.0/helper").unwrap(),
+    ];
+    let graph = resolver.resolve_specifiers(&specs).unwrap();
+
+    let cjs_vjs_url = graph.resolve_root_specifier(&specs[0]).unwrap();
+    let cjs_vjs = graph.load_module_verified(&cjs_vjs_url).unwrap();
+    assert_eq!(cjs_vjs.format, ModuleFormat::JavaScript);
+    assert_eq!(cjs_vjs.package_type, PackageType::CommonJs);
+    assert_eq!(cjs_vjs.bytes, b"export const kind = 'vjs';\n");
+
+    let cjs_vts_url = graph.resolve_root_specifier(&specs[1]).unwrap();
+    let cjs_vts = graph.load_module_verified(&cjs_vts_url).unwrap();
+    assert_eq!(cjs_vts.format, ModuleFormat::TypeScript);
+    assert_eq!(cjs_vts.package_type, PackageType::CommonJs);
+    assert_eq!(cjs_vts.bytes, b"export const kind: string = 'vts';\n");
+
+    let untyped_vts_url = graph.resolve_root_specifier(&specs[2]).unwrap();
+    let untyped_vts = graph.load_module_verified(&untyped_vts_url).unwrap();
+    assert_eq!(untyped_vts.format, ModuleFormat::TypeScript);
+    assert_eq!(untyped_vts.package_type, PackageType::Unspecified);
+
+    let untyped_vjs_url = graph.resolve_root_specifier(&specs[3]).unwrap();
+    let untyped_vjs = graph.load_module_verified(&untyped_vjs_url).unwrap();
+    assert_eq!(untyped_vjs.format, ModuleFormat::JavaScript);
+    assert_eq!(untyped_vjs.package_type, PackageType::Unspecified);
+
+    for decl_spec in ["npm:cjs-vext@1.0.0/decl", "npm:untyped-vext@1.0.0/decl"] {
+        let err = graph
+            .resolve_root_specifier(&NpmSpecifier::parse(decl_spec).unwrap())
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ResolverError::Exports(ExportsError::UnsupportedModuleFormat { ref reason, .. })
+                    if reason.contains("declaration files")
+            ),
+            "{decl_spec}: {err}"
+        );
+    }
+
+    let ref_err = graph
+        .resolve_from_npm_referrer(&cjs_vjs_url, "./types.d.vts")
+        .unwrap_err();
+    assert!(
+        matches!(
+            ref_err,
+            ResolverError::Exports(ExportsError::UnsupportedModuleFormat { ref reason, .. })
+                if reason.contains("declaration files")
+        ),
+        "{ref_err}"
+    );
+}

@@ -6,7 +6,7 @@ By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0cr
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/vaeljs)
 
-- **Erasable TypeScript out of the box:** Run `.ts`, `.mts`, `.js`, and `.mjs` directly without a build step (`enum`, `namespace`, and transforms are rejected; no type-checking).
+- **Erasable TypeScript out of the box:** Run `.ts`, `.mts`, `.vts`, `.js`, `.mjs`, and `.vjs` directly without a build step (`enum`, `namespace`, and transforms are rejected; no type-checking).
 - **Explicit `vael:*` standard library:** Canonical specifiers (`vael:http`, `vael:db`, `vael:template`, `vael:fs`, `vael:ssh`, `vael:crypto`, `vael:age`, `vael:cron`, `vael:env`, `vael:dotenv`, `vael:html`, `vael:test`, and platform `vael:os/*`, `vael:win32/*`, `vael:unix/*`, `vael:linux/*`, `vael:darwin/*`, `vael:freebsd/*`).
 - **Zero-`node_modules` `npm:`, remote & `vael.jsonc`:** Content-verified CAS cache, `vael.lock` v1, `.npmrc` scoped auth (`${ENV_VAR}`), `jsr:` / `gh:` / `https:` imports, `vael.jsonc` workspaces, and zero install scripts across both runtimes.
 - **Opt-outable `node:*` compatibility:** Core `node:*` modules (`39` in `vjs`, `30` in `vjs-lite`) enabled by default (`--no-node-compat` to disable).
@@ -42,7 +42,7 @@ Remote loading (`https:`, `gh:`, `github:`, `jsr:`, and network `npm:` fetches) 
 | --- | --- | --- |
 | **JS Engine** | V8 (`deno_core 0.413.0`) | QuickJS-NG (`rquickjs 0.15.0`) |
 | **Rust `Vael.engine`** | `"vael"` | `"vael-lite"` |
-| **Erasable `.ts` / `.mts`** | Yes (`deno_ast`) | Yes (`deno_ast`, opt-outable) |
+| **Erasable `.ts` / `.mts` / `.vts`** | Yes (`deno_ast`) | Yes (`deno_ast`, opt-outable) |
 | **Async I/O, Timers & Server** | Yes (Tokio + Hyper + `vael:http` / `vael:db` / `vael:cron`) | Zero-Tokio `HostReactor` + `WorkerPool` + native timers (`vael:{fetch,ssh,archive,crypto,exec}`, `vael:test { timeout }`, `node:{timers*,fs/promises,zlib,crypto,child_process}`; no `vael:http`/`cron` or default `vael:db`) |
 | **Built-in Modules** | 107 default (`68 vael:*` + `39 node:*`; +3 opt-in `vael:{redis,nats,amqp}`; 110 total) | 92 default (`62 vael:*` + `30 node:*`, opt-outable; +opt-in `vael:db` / `vael:db/migrate`) |
 | **`npm:`, Remote & `vael.jsonc`** | Yes (`npm:`, `jsr:`, `gh:`/`github:`, `https:`, `vael.jsonc`; remote opt-in) | Yes (`npm:`, `jsr:`, `gh:`/`github:`, `https:`, `vael.jsonc`; blocking `ureq` + `rustls`, opt-outable) |

@@ -754,6 +754,11 @@ fn rejects_jsx_commonjs_typescript_and_declarations() {
             "export declare const x: number;\n",
             "declaration files",
         ),
+        (
+            "types.d.vts",
+            "export declare const x: number;\n",
+            "declaration files",
+        ),
     ];
 
     for (name, source, expected) in cases {
@@ -1823,18 +1828,240 @@ if (!proxyErr) {
     throw new Error("Proxy options must throw TypeError");
 }
 
-if (!pe.isAvailable()) {
-    let code = null;
-    try {
-        await pe.verifySignature("dummy.exe");
-    } catch (err) {
-        code = err?.code;
+    if (!pe.isAvailable()) {
+        let code = null;
+        try {
+            await pe.verifySignature("dummy.exe");
+        } catch (err) {
+            code = err?.code;
+        }
+        if (code !== "VAEL_UNSUPPORTED_PLATFORM") {
+            throw new Error(`expected VAEL_UNSUPPORTED_PLATFORM from HostReactor async op, got ${code}`);
+        }
     }
-    if (code !== "VAEL_UNSUPPORTED_PLATFORM") {
-        throw new Error(`expected VAEL_UNSUPPORTED_PLATFORM from HostReactor async op, got ${code}`);
-    }
-}
-"#,
+    "#,
         )
         .expect("win32 runtime checks");
+}
+
+#[cfg(not(feature = "typescript"))]
+#[test]
+fn vts_rejected_and_vjs_accepted_when_typescript_feature_is_disabled() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let vts_entry = write(&dir, "entry.vts", "const value: number = 1;\n");
+    let vjs_entry = write(
+        &dir,
+        "entry.vjs",
+        "import { add } from './dep.vjs'; if (add(2, 3) !== 5) throw new Error('vjs');\n",
+    );
+    write(&dir, "dep.vjs", "export const add = (a, b) => a + b;\n");
+
+    let mut rt_vts = Runtime::new().expect("runtime");
+    let err = rt_vts.run_file(&vts_entry).expect_err(".vts must fail");
+    assert!(
+        matches!(err, Error::UnsupportedEntry { ref reason, .. } if reason.contains("TypeScript is not enabled in this build")),
+        "{err:?}"
+    );
+
+    let mut rt_src_vts = Runtime::new().expect("runtime");
+    let src_err = rt_src_vts
+        .run_source("inline.vts", "const x: number = 1;\n")
+        .expect_err("run_source .vts must fail");
+    assert!(
+        matches!(src_err, Error::UnsupportedEntry { ref reason, .. } if reason.contains("TypeScript is not enabled in this build")),
+        "{src_err:?}"
+    );
+
+    let mut rt_vjs = Runtime::new().expect("runtime");
+    rt_vjs
+        .run_file(&vjs_entry)
+        .expect(".vjs entry & import must succeed without typescript");
+
+    let mut rt_src_vjs = Runtime::new().expect("runtime");
+    rt_src_vjs
+        .run_source(
+            "inline.vjs",
+            "const x = 1; if (x !== 1) throw new Error('vjs');\n",
+        )
+        .expect("run_source .vjs must succeed without typescript");
+}
+
+#[cfg(feature = "typescript")]
+#[test]
+fn runs_vjs_and_vts_modules_across_entry_session_and_source() {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    write(&dir, "types.d.vts", "export declare const nope: number;\n");
+    write(&dir, "helper.js", "export const fromJs = (n) => n + 1;\n");
+    write(
+        &dir,
+        "helper.ts",
+        "export const fromTs = (n: number): number => n * 2;\n",
+    );
+    write(
+        &dir,
+        "shared.vjs",
+        r#"
+import { fromJs } from "./helper.js";
+import { fromTs } from "./helper.ts";
+export function computeFromVjs(n) {
+    return fromTs(fromJs(n));
+}
+"#,
+    );
+    let vts_entry = write(
+        &dir,
+        "entry.vts",
+        r#"
+import type { Box } from "./types.d.vts";
+import { computeFromVjs } from "./shared.vjs";
+interface Input { value: number; }
+const input: Input = { value: 4 as number satisfies number };
+const dyn = await import("./shared.vjs");
+if (computeFromVjs(input.value) !== 10 || dyn.computeFromVjs(input.value) !== 10) {
+    throw new Error("cross-import .vts <-> .vjs <-> .ts <-> .js failed");
+}
+export function greet(name: string): string {
+    return `hi:${name}:${computeFromVjs(3)}`;
+}
+"#,
+    );
+    let vjs_entry = write(
+        &dir,
+        "entry.vjs",
+        r#"
+import { greet } from "./entry.vts";
+const dyn = await import("./helper.ts");
+if (greet("vael") !== "hi:vael:8" || dyn.fromTs(5) !== 10) {
+    throw new Error(".vjs cross-import failed");
+}
+"#,
+    );
+
+    // 1. run_file on .vts and .vjs entries
+    let mut rt_vts = Runtime::new().expect("runtime");
+    rt_vts.run_file(&vts_entry).expect("run_file .vts");
+
+    let mut rt_vjs = Runtime::new().expect("runtime");
+    rt_vjs.run_file(&vjs_entry).expect("run_file .vjs");
+
+    // 2. load_file + call_export on .vts and .vjs
+    let mut rt_session = Runtime::new().expect("runtime");
+    let loaded_vts = rt_session.load_file(&vts_entry).expect("load_file .vts");
+    let loaded_vjs = rt_session.load_file(&vjs_entry).expect("load_file .vjs");
+    let out = rt_session
+        .call_export(
+            &loaded_vts,
+            "greet",
+            vec![vaeljs_lite_core::HostValue::String("session".to_owned())],
+        )
+        .expect("call_export on .vts");
+    assert_eq!(
+        out,
+        vaeljs_lite_core::HostValue::String("hi:session:8".to_owned())
+    );
+    drop(loaded_vjs);
+
+    // 3. run_source with .vts and .vjs virtual names (case-insensitive too)
+    let mut rt_src_vts = Runtime::new().expect("runtime");
+    rt_src_vts
+        .run_source(
+            "inline.VTS",
+            "const n: number = 42 as number; if (n !== 42) throw new Error('vts');\n",
+        )
+        .expect("run_source .VTS");
+
+    let mut rt_src_vjs = Runtime::new().expect("runtime");
+    rt_src_vjs
+        .run_source(
+            "inline.vjs",
+            "const n = 42; if (n !== 42) throw new Error('vjs');\n",
+        )
+        .expect("run_source .vjs");
+
+    // 4. Reject non-erasable TypeScript in .vts and reject .d.vts
+    let non_erasable = write(&dir, "bad.vts", "enum Color { Red }\n");
+    let mut rt_bad = Runtime::new().expect("runtime");
+    let err = rt_bad
+        .run_file(&non_erasable)
+        .expect_err("non-erasable .vts must fail");
+    assert!(
+        matches!(err, Error::TypeScript { ref reason, .. } if reason.contains("enum is not supported")),
+        "{err:?}"
+    );
+
+    let decl_vts = dir.path().join("types.d.vts");
+    let mut rt_decl = Runtime::new().expect("runtime");
+    let err = rt_decl.run_file(&decl_vts).expect_err(".d.vts must fail");
+    assert!(
+        matches!(err, Error::UnsupportedEntry { ref reason, .. } if reason.contains("declaration files")),
+        "{err:?}"
+    );
+}
+
+#[cfg(all(feature = "typescript", feature = "vael-test", feature = "vael-assert"))]
+#[test]
+fn run_tests_executes_vjs_and_vts_test_files() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(&dir, "math.vjs", "export const add = (a, b) => a + b;\n");
+    let vts_test = write(
+        &dir,
+        "sample.test.vts",
+        r#"
+import test from "vael:test";
+import assert from "vael:assert";
+import { add } from "./math.vjs";
+test("vts test", () => {
+    const sum: number = add(20, 22);
+    assert.equals(sum, 42);
+});
+"#,
+    );
+    let vjs_test = write(
+        &dir,
+        "sample.test.vjs",
+        r#"
+import test from "vael:test";
+import assert from "vael:assert";
+import { add } from "./math.vjs";
+test("vjs test", () => {
+    assert.equals(add(2, 3), 5);
+});
+"#,
+    );
+
+    let mut rt_vts = Runtime::new().expect("runtime");
+    rt_vts.run_file(&vts_test).expect("load .test.vts");
+    let report = rt_vts.run_tests().expect("run_tests .vts");
+    assert!(report.all_passed(), "{report:?}");
+    assert_eq!(report.passed, 1);
+
+    let mut rt_vjs = Runtime::new().expect("runtime");
+    rt_vjs.run_file(&vjs_test).expect("load .test.vjs");
+    let report = rt_vjs.run_tests().expect("run_tests .vjs");
+    assert!(report.all_passed(), "{report:?}");
+    assert_eq!(report.passed, 1);
+}
+
+#[test]
+fn run_source_and_load_source_reject_declaration_files() {
+    for name in ["types.d.vts", "TYPES.D.VTS", "types.d.ts"] {
+        let mut rt_run = Runtime::new().expect("runtime");
+        let run_err = rt_run
+            .run_source(name, "export declare const x: number;\n")
+            .expect_err("run_source must reject declaration file");
+        assert!(
+            matches!(run_err, Error::UnsupportedEntry { ref reason, .. } if reason.contains("declaration files")),
+            "{name}: {run_err:?}"
+        );
+
+        let mut rt_load = Runtime::new().expect("runtime");
+        let load_err = rt_load
+            .load_source(name, "export declare const x: number;\n")
+            .expect_err("load_source must reject declaration file");
+        assert!(
+            matches!(load_err, Error::UnsupportedEntry { ref reason, .. } if reason.contains("declaration files")),
+            "{name}: {load_err:?}"
+        );
+    }
 }

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`.vjs` and `.vts` Module Extensions (`vaeljs-module-policy`, `vaeljs-manifest`, `vaeljs-core`, `vaeljs-lite-core`, `vaeljs-lsp`, `vaeljs-playground-wasm`):**
+  - Added first-class support for `.vjs` (VaelJS ESM JavaScript) and `.vts` (VaelJS ESM erasable TypeScript) across V8 (`vjs`), QuickJS (`vjs-lite`), Wasm (`vaeljs-playground-wasm`), `vael.jsonc` `exports`/`imports` (`vaeljs-manifest`), `npm:`/package modules (`vaeljs-npm`, unconditionally ESM regardless of nearest `package.json` `"type"`), and `vjs lsp` (`vaeljs-lsp`), while rejecting `.d.vts` declaration files.
+
 ## [0.0.0-alpha.9] - 2026-12-07
 
 > **Alpha Pre-Release Notice:** `v0.0.0-alpha.9` supersedes crates-only `v0.0.0-alpha.8` (which published 15/15 workspace crates to `crates.io` before `actions/attest@v4.2.2` rejected `cargo-cyclonedx@0.5.10` CycloneDX JSON missing `serialNumber` under `SOURCE_DATE_EPOCH`), delivering full matching 24-asset GitHub Release binaries, SLSA provenance + SPDX + both CycloneDX SBOM attestations, and 15/15 `crates.io` packages at `0.0.0-alpha.9`. No runtime or public API changes from `v0.0.0-alpha.8`.

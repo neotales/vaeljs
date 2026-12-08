@@ -794,7 +794,7 @@ impl RuntimeOptions {
         self
     }
 
-    /// Bounds the maximum TypeScript source size (`.ts`/`.mts` files) accepted
+    /// Bounds the maximum TypeScript source size (`.ts`/`.mts`/`.vts` files) accepted
     /// by entry preflight and the module loader before invoking SWC type stripping.
     pub fn with_max_ts_file_bytes(mut self, bytes: usize) -> Self {
         self.max_ts_file_bytes = Some(bytes);
@@ -1134,8 +1134,8 @@ impl Runtime {
     /// `Workspace::load` when `workspaces` is non-empty), and passing
     /// `ImportResolver::from_manifest` or `ImportResolver::from_workspace`
     /// here. Local `imports` and workspace `@scope/pkg` references resolve to
-    /// local `.js`/`.mjs`/`.ts`/`.mts` modules (with `.ts`/`.mts` stripped when
-    /// the `typescript` feature is enabled); remote targets (`https:`, `gh:`,
+    /// local `.js`/`.mjs`/`.vjs`/`.ts`/`.mts`/`.vts` modules (with `.ts`/`.mts`/`.vts`
+    /// stripped when the `typescript` feature is enabled); remote targets (`https:`, `gh:`,
     /// `jsr:`) require [`Runtime::with_remote`] or [`RuntimeOptions::with_remote`].
     ///
     /// # Example
@@ -1794,7 +1794,7 @@ impl Runtime {
         if format == ModuleFormat::TypeScript {
             return Err(Error::UnsupportedEntry {
                 path: path.to_path_buf(),
-                reason: "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js or .mjs file"
+                reason: "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js, .mjs, or .vjs file"
                     .to_string(),
             });
         }
@@ -1864,7 +1864,7 @@ impl Runtime {
         if format == ModuleFormat::TypeScript {
             return Err(Error::UnsupportedEntry {
                 path: PathBuf::from(&normalized),
-                reason: "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js or .mjs file"
+                reason: "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js, .mjs, or .vjs file"
                     .to_string(),
             });
         }
@@ -1912,17 +1912,18 @@ impl Runtime {
                 ),
             });
         }
-        let is_ts = path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("ts") || ext.eq_ignore_ascii_case("mts"));
-        if !is_ts {
+        let format = module_format(path).map_err(|reason| Error::UnsupportedEntry {
+            path: path.to_path_buf(),
+            reason,
+        })?;
+        if format != ModuleFormat::TypeScript {
             return Ok(source.as_bytes().to_vec());
         }
         #[cfg(not(feature = "typescript"))]
         {
             Err(Error::UnsupportedEntry {
                 path: path.to_path_buf(),
-                reason: "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js or .mjs file"
+                reason: "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js, .mjs, or .vjs file"
                     .to_string(),
             })
         }

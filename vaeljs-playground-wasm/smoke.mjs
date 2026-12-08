@@ -143,7 +143,7 @@ async function runSuite() {
   console.log("0. playground_info ok:", info.modules.length, "modules");
 }
 
-// 1. Multi-file .ts import
+// 1. Multi-file .ts and .vts/.vjs import
 {
   const res = await runIsolated({
     entry: "main.ts",
@@ -155,7 +155,18 @@ async function runSuite() {
   assert.notEqual(res.trapped, true);
   assert.equal(res.ok, true, res.error);
   assert.equal(res.stdout, "Hello, Wasm!\n");
-  console.log("1. multi-file TypeScript import ok");
+
+  const vtsRes = await runIsolated({
+    entry: "/main.vts",
+    files: {
+      "/main.vts": `import { mul } from "./helper.vjs";\nconst out: number = mul(6, 7);\nconsole.log(out);`,
+      "/helper.vjs": `export const mul = (a, b) => a * b;`,
+    },
+  });
+  assert.notEqual(vtsRes.trapped, true);
+  assert.equal(vtsRes.ok, true, vtsRes.error);
+  assert.equal(vtsRes.stdout, "42\n");
+  console.log("1. multi-file TypeScript (.ts/.vts/.vjs) import ok");
 }
 
 // 2. vael:fmt + vael:ansi styled ANSI output (color: true)
@@ -337,11 +348,11 @@ test("fails", () => assert(false, "expected failure"));
   assert.equal(oomRes.ok, false);
   assert.ok(oomRes.error);
 
-  // Oversized .ts / .mts (> 64 KiB = 65536 bytes) rejected cleanly without trapping Wasm;
+  // Oversized .ts / .mts / .vts (> 64 KiB = 65536 bytes) rejected cleanly without trapping Wasm;
   // > 64 KiB .js still executes cleanly.
   const bigTs = "const x: number = 1;\n" + "// a\n".repeat(16500);
   assert.ok(bigTs.length > 65536);
-  for (const name of ["/big.ts", "/big.mts"]) {
+  for (const name of ["/big.ts", "/big.mts", "/big.vts"]) {
     const res = await runIsolated({ entry: name, files: { [name]: bigTs } });
     assert.notEqual(res.trapped, true, `${name} must not trap Wasm`);
     assert.equal(res.ok, false, name);

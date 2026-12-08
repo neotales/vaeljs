@@ -82,7 +82,7 @@ const RESERVED_FIELDS: &[(&str, &str)] = &[
 ///
 /// Only `name` is required. Every other field is omitted or empty when absent.
 /// `version` is an exact SemVer version, not a range. `exports` targets must be
-/// `./`-relative and end in `.ts`, `.mts`, `.js`, or `.mjs`; `.tsx`, `.jsx`,
+/// `./`-relative and end in `.ts`, `.mts`, `.vts`, `.js`, `.mjs`, or `.vjs`; `.tsx`, `.jsx`,
 /// `.cts`, `.cjs`, declarations, JSON, and Wasm targets are rejected.
 ///
 /// `include`, `exclude`, and `workspaces` accept relative patterns containing
@@ -539,9 +539,9 @@ impl fmt::Display for ExportKey {
 
 /// A validated export target: a `./`-relative TypeScript or JavaScript module.
 ///
-/// The target must end in `.ts`, `.mts`, `.js`, or `.mjs`. Conditional objects,
-/// null exclusions, wildcard targets, CommonJS, JSX/TSX, declarations, JSON, and
-/// Wasm are not accepted.
+/// The target must end in `.ts`, `.mts`, `.vts`, `.js`, `.mjs`, or `.vjs`.
+/// Conditional objects, null exclusions, wildcard targets, CommonJS, JSX/TSX,
+/// declarations, JSON, and Wasm are not accepted.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ExportTarget(String);
 
@@ -587,10 +587,13 @@ impl ExportTarget {
                     .extension()
                     .and_then(|extension| extension.to_str())
                     .map(|extension| extension.to_ascii_lowercase());
-                if !matches!(extension.as_deref(), Some("js" | "mjs" | "ts" | "mts")) {
+                if !matches!(
+                    extension.as_deref(),
+                    Some("js" | "mjs" | "vjs" | "ts" | "mts" | "vts")
+                ) {
                     return Err(invalid_field(
                         "exports",
-                        "an export target must end in .ts, .mts, .js, or .mjs",
+                        "an export target must end in .ts, .mts, .vts, .js, .mjs, or .vjs",
                     ));
                 }
             }

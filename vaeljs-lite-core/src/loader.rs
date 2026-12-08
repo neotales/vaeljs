@@ -1831,7 +1831,7 @@ impl Loader for FileLoader {
                     {
                         return Err(Error::new_loading_message(
                             display_specifier(name),
-                            "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js or .mjs file",
+                            "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js, .mjs, or .vjs file",
                         ));
                     }
                     #[cfg(feature = "typescript")]
@@ -1901,7 +1901,7 @@ impl Loader for FileLoader {
                     {
                         return Err(Error::new_loading_message(
                             name,
-                            "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js or .mjs file",
+                            "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js, .mjs, or .vjs file",
                         ));
                     }
                     #[cfg(feature = "typescript")]
@@ -1943,7 +1943,7 @@ impl Loader for FileLoader {
                 {
                     return Err(Error::new_loading_message(
                         name,
-                        "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js or .mjs file",
+                        "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js, .mjs, or .vjs file",
                     ));
                 }
                 #[cfg(feature = "typescript")]

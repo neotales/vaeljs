@@ -49,16 +49,16 @@ pub enum PackageType {
 }
 
 const JSX_REASON: &str =
-    "JSX and TSX are not implemented; use .ts or .mts, or transpile the JSX first";
-const CTS_REASON: &str = "CommonJS TypeScript (.cts) is not supported; use .ts or .mts instead";
-const DECLARATION_REASON: &str =
-    "declaration files (.d.ts, .d.mts, and .d.cts) describe types and contain no runnable code";
+    "JSX and TSX are not implemented; use .ts, .mts, or .vts, or transpile the JSX first";
+const CTS_REASON: &str =
+    "CommonJS TypeScript (.cts) is not supported; use .ts, .mts, or .vts instead";
+const DECLARATION_REASON: &str = "declaration files (.d.ts, .d.mts, .d.vts, and .d.cts) describe types and contain no runnable code";
 const COMMONJS_REASON: &str = "the .cjs extension is not supported; vaeljs runs ECMAScript modules";
 const PACKAGE_COMMONJS_REASON: &str = "CommonJS modules (.js without \"type\": \"module\") are not supported; vaeljs runs ECMAScript modules";
 const PACKAGE_EXPLICIT_COMMONJS_REASON: &str = "CommonJS modules (.js under \"type\": \"commonjs\") are not supported; vaeljs runs ECMAScript modules";
 const PACKAGE_TS_TYPE_REASON: &str =
     "TypeScript (.ts) inside a package requires \"type\": \"module\" in the nearest package.json";
-const PACKAGE_EXTENSIONLESS_REASON: &str = "extensionless files inside a package are not supported; use .mjs, .mts, or .js/.ts under \"type\": \"module\"";
+const PACKAGE_EXTENSIONLESS_REASON: &str = "extensionless files inside a package are not supported; use .mjs, .vjs, .mts, .vts, or .js/.ts under \"type\": \"module\"";
 const JSON_REASON: &str = "JSON modules are not implemented; only ECMAScript modules are loaded";
 const WASM_REASON: &str =
     "WebAssembly modules are not implemented; only ECMAScript modules are loaded";
@@ -66,11 +66,12 @@ const NATIVE_REASON: &str = "native addons are not implemented";
 
 /// Returns the format of a file, or why it is not an executable module.
 ///
-/// `.js` and `.mjs` are JavaScript. `.ts` and `.mts` are TypeScript and must be
-/// type-stripped by the calling runtime before evaluation. An absent extension
-/// is accepted and treated as JavaScript. Declaration files, JSX and TSX,
-/// CommonJS, JSON, WebAssembly, native addons, and unknown extensions are
-/// rejected with a reason. The check is by name only; the file is not opened.
+/// `.js`, `.mjs`, and `.vjs` are JavaScript. `.ts`, `.mts`, and `.vts` are
+/// TypeScript and must be type-stripped by the calling runtime before
+/// evaluation. An absent extension is accepted and treated as JavaScript.
+/// Declaration files, JSX and TSX, CommonJS, JSON, WebAssembly, native addons,
+/// and unknown extensions are rejected with a reason. The check is by name
+/// only; the file is not opened.
 ///
 /// A runtime that does not implement TypeScript must reject
 /// [`ModuleFormat::TypeScript`] explicitly rather than passing the source to an
@@ -88,8 +89,8 @@ pub fn module_format(path: &Path) -> Result<ModuleFormat, String> {
     };
 
     let reason = match extension.as_str() {
-        "js" | "mjs" => return Ok(ModuleFormat::JavaScript),
-        "ts" | "mts" => return Ok(ModuleFormat::TypeScript),
+        "js" | "mjs" | "vjs" => return Ok(ModuleFormat::JavaScript),
+        "ts" | "mts" | "vts" => return Ok(ModuleFormat::TypeScript),
         "tsx" | "jsx" => JSX_REASON,
         "cts" => CTS_REASON,
         "cjs" => COMMONJS_REASON,
@@ -98,7 +99,7 @@ pub fn module_format(path: &Path) -> Result<ModuleFormat, String> {
         "node" => NATIVE_REASON,
         other => {
             return Err(format!(
-                "unknown module extension `.{other}`; vaeljs loads ECMAScript modules (.js or .mjs) and erasable TypeScript (.ts or .mts)"
+                "unknown module extension `.{other}`; vaeljs loads ECMAScript modules (.js, .mjs, or .vjs) and erasable TypeScript (.ts, .mts, or .vts)"
             ));
         }
     };
@@ -109,15 +110,16 @@ pub fn module_format(path: &Path) -> Result<ModuleFormat, String> {
 /// declares `nearest_type`, or why it is not an executable module.
 ///
 /// Unlike [`module_format`], this applies strict package-boundary rules:
-/// - `.mjs` is always [`ModuleFormat::JavaScript`].
-/// - `.mts` is always [`ModuleFormat::TypeScript`].
+/// - `.mjs` and `.vjs` are always [`ModuleFormat::JavaScript`].
+/// - `.mts` and `.vts` are always [`ModuleFormat::TypeScript`].
 /// - `.js` is [`ModuleFormat::JavaScript`] only when `nearest_type` is
 ///   [`PackageType::Module`]; [`PackageType::CommonJs`] and
 ///   [`PackageType::Unspecified`] fail closed as unsupported CommonJS.
 /// - `.ts` is [`ModuleFormat::TypeScript`] only when `nearest_type` is
 ///   [`PackageType::Module`].
-/// - `.cjs`, `.cts`, `.d.ts`, `.d.mts`, `.d.cts`, `.tsx`, `.jsx`, `.json`,
-///   `.wasm`, `.node`, extensionless files, and unknown extensions fail closed.
+/// - `.cjs`, `.cts`, `.d.ts`, `.d.mts`, `.d.vts`, `.d.cts`, `.tsx`, `.jsx`,
+///   `.json`, `.wasm`, `.node`, extensionless files, and unknown extensions
+///   fail closed.
 pub fn package_module_format(
     path: &Path,
     nearest_type: PackageType,
@@ -134,8 +136,8 @@ pub fn package_module_format(
     };
 
     let reason = match extension.as_str() {
-        "mjs" => return Ok(ModuleFormat::JavaScript),
-        "mts" => return Ok(ModuleFormat::TypeScript),
+        "mjs" | "vjs" => return Ok(ModuleFormat::JavaScript),
+        "mts" | "vts" => return Ok(ModuleFormat::TypeScript),
         "js" => match nearest_type {
             PackageType::Module => return Ok(ModuleFormat::JavaScript),
             PackageType::CommonJs => PACKAGE_EXPLICIT_COMMONJS_REASON,
@@ -153,7 +155,7 @@ pub fn package_module_format(
         "node" => NATIVE_REASON,
         other => {
             return Err(format!(
-                "unknown module extension `.{other}`; vaeljs loads ECMAScript modules (.mjs, or .js under \"type\": \"module\") and erasable TypeScript (.mts, or .ts under \"type\": \"module\")"
+                "unknown module extension `.{other}`; vaeljs loads ECMAScript modules (.mjs, .vjs, or .js under \"type\": \"module\") and erasable TypeScript (.mts, .vts, or .ts under \"type\": \"module\")"
             ));
         }
     };
@@ -162,14 +164,17 @@ pub fn package_module_format(
 
 /// Returns whether a file name is a declaration file.
 ///
-/// `.d.ts`, `.d.mts`, and `.d.cts` are recognised for identity only; they
-/// contain no runnable code.
+/// `.d.ts`, `.d.mts`, `.d.vts`, and `.d.cts` are recognised for identity only;
+/// they contain no runnable code.
 fn is_declaration_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
     let lower = name.to_ascii_lowercase();
-    lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts")
+    lower.ends_with(".d.ts")
+        || lower.ends_with(".d.mts")
+        || lower.ends_with(".d.vts")
+        || lower.ends_with(".d.cts")
 }
 
 /// Returns whether a specifier is written as a filesystem path rather than a
@@ -207,6 +212,14 @@ mod tests {
             Ok(ModuleFormat::JavaScript)
         );
         assert_eq!(
+            module_format(Path::new("main.vjs")),
+            Ok(ModuleFormat::JavaScript)
+        );
+        assert_eq!(
+            module_format(Path::new("MAIN.VJS")),
+            Ok(ModuleFormat::JavaScript)
+        );
+        assert_eq!(
             module_format(Path::new("main")),
             Ok(ModuleFormat::JavaScript)
         );
@@ -222,6 +235,14 @@ mod tests {
             module_format(Path::new("main.MTS")),
             Ok(ModuleFormat::TypeScript)
         );
+        assert_eq!(
+            module_format(Path::new("main.vts")),
+            Ok(ModuleFormat::TypeScript)
+        );
+        assert_eq!(
+            module_format(Path::new("MAIN.VTS")),
+            Ok(ModuleFormat::TypeScript)
+        );
     }
 
     #[test]
@@ -230,6 +251,8 @@ mod tests {
             ("old.cjs", ".cjs extension is not supported"),
             ("view.tsx", "JSX and TSX are not implemented"),
             ("types.d.ts", "declaration files"),
+            ("types.d.vts", "declaration files"),
+            ("TYPES.D.VTS", "declaration files"),
             ("data.json", "JSON modules are not implemented"),
             ("module.wasm", "WebAssembly modules are not implemented"),
             ("addon.node", "native addons are not implemented"),
@@ -283,7 +306,23 @@ mod tests {
                 Ok(ModuleFormat::JavaScript)
             );
             assert_eq!(
+                package_module_format(Path::new("index.vjs"), pkg_type),
+                Ok(ModuleFormat::JavaScript)
+            );
+            assert_eq!(
+                package_module_format(Path::new("INDEX.VJS"), pkg_type),
+                Ok(ModuleFormat::JavaScript)
+            );
+            assert_eq!(
                 package_module_format(Path::new("INDEX.MTS"), pkg_type),
+                Ok(ModuleFormat::TypeScript)
+            );
+            assert_eq!(
+                package_module_format(Path::new("index.vts"), pkg_type),
+                Ok(ModuleFormat::TypeScript)
+            );
+            assert_eq!(
+                package_module_format(Path::new("INDEX.VTS"), pkg_type),
                 Ok(ModuleFormat::TypeScript)
             );
         }
@@ -312,6 +351,7 @@ mod tests {
             "mod.cts",
             "types.d.ts",
             "types.d.mts",
+            "types.d.vts",
             "types.d.cts",
             "view.tsx",
             "view.jsx",

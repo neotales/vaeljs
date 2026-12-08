@@ -32,6 +32,7 @@ fn is_typescript_source_path(path: &str) -> bool {
     let lower_name = file_name.to_ascii_lowercase();
     if lower_name.ends_with(".d.ts")
         || lower_name.ends_with(".d.mts")
+        || lower_name.ends_with(".d.vts")
         || lower_name.ends_with(".d.cts")
     {
         return false;
@@ -41,7 +42,7 @@ fn is_typescript_source_path(path: &str) -> bool {
             .and_then(|ext| ext.to_str())
             .map(str::to_ascii_lowercase)
             .as_deref(),
-        Some("ts" | "mts")
+        Some("ts" | "mts" | "vts")
     )
 }
 
@@ -1149,5 +1150,73 @@ console.log("wasm-html-ok");
         }));
         assert_eq!(resp["ok"], true, "{resp}");
         assert_eq!(resp["stdout"], "wasm-html-ok\n");
+    }
+
+    #[test]
+    fn runs_vjs_and_vts_modules_with_cross_imports_and_rejects_oversized_vts() {
+        // 1. .vts entry importing .vjs helper and .ts module
+        let vts_resp = run_req(serde_json::json!({
+            "entry": "/main.vts",
+            "files": {
+                "/main.vts": r#"
+import type { Ignored } from "./types.d.vts";
+import { mul } from "./helper.vjs";
+interface Input { a: number; b: number; }
+const input: Input = { a: 6, b: 7 };
+console.log(mul(input.a, input.b));
+"#,
+                "/helper.vjs": "export const mul = (a, b) => a * b;\n",
+                "/types.d.vts": "export declare const x: number;\n",
+            }
+        }));
+        assert_eq!(vts_resp["ok"], true, "{vts_resp}");
+        assert_eq!(vts_resp["stdout"], "42\n");
+
+        // 2. .vjs entry importing .vts helper
+        let vjs_resp = run_req(serde_json::json!({
+            "entry": "/main.vjs",
+            "files": {
+                "/main.vjs": r#"
+import { greet } from "./greet.vts";
+console.log(greet("wasm"));
+"#,
+                "/greet.vts": "export const greet = (name: string): string => `hi:${name}`;\n",
+            }
+        }));
+        assert_eq!(vjs_resp["ok"], true, "{vjs_resp}");
+        assert_eq!(vjs_resp["stdout"], "hi:wasm\n");
+
+        // 3. Oversized .vts (> 64 KiB) rejected cleanly; .d.vts is not treated as oversized TS source by preflight
+        //    and fails as a declaration file at runtime.
+        let big_vts = format!("const x: number = 1;\n{}", "// a\n".repeat(16_500));
+        assert!(big_vts.len() > MAX_PLAYGROUND_TS_FILE_BYTES);
+        let big_resp = run_req(serde_json::json!({
+            "entry": "/big.vts",
+            "files": { "/big.vts": big_vts }
+        }));
+        assert_eq!(big_resp["ok"], false, "{big_resp}");
+        assert!(
+            big_resp["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("65536")),
+            "{big_resp}"
+        );
+
+        assert!(is_typescript_source_path("/a.vts"));
+        assert!(is_typescript_source_path("/A.VTS"));
+        assert!(!is_typescript_source_path("/types.d.vts"));
+        assert!(!is_typescript_source_path("/a.vjs"));
+
+        let decl_resp = run_req(serde_json::json!({
+            "entry": "/types.d.vts",
+            "files": { "/types.d.vts": "export declare const x: number;\n" }
+        }));
+        assert_eq!(decl_resp["ok"], false, "{decl_resp}");
+        assert!(
+            decl_resp["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("declaration files")),
+            "{decl_resp}"
+        );
     }
 }

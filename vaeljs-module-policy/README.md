@@ -31,13 +31,24 @@ use vaeljs_module_policy::{
 };
 
 assert_eq!(module_format(Path::new("main.ts")), Ok(ModuleFormat::TypeScript));
+assert_eq!(module_format(Path::new("main.vts")), Ok(ModuleFormat::TypeScript));
 assert_eq!(module_format(Path::new("main.mjs")), Ok(ModuleFormat::JavaScript));
+assert_eq!(module_format(Path::new("main.vjs")), Ok(ModuleFormat::JavaScript));
 assert!(module_format(Path::new("legacy.cjs")).is_err());
 
-// Inside packages, .js and .ts require "type": "module" in nearest package.json.
+// Inside packages, .js and .ts require "type": "module" in nearest package.json,
+// while .mjs, .vjs, .mts, and .vts are always ESM.
 assert_eq!(
     package_module_format(Path::new("index.js"), PackageType::Module),
     Ok(ModuleFormat::JavaScript)
+);
+assert_eq!(
+    package_module_format(Path::new("index.vjs"), PackageType::Unspecified),
+    Ok(ModuleFormat::JavaScript)
+);
+assert_eq!(
+    package_module_format(Path::new("index.vts"), PackageType::Unspecified),
+    Ok(ModuleFormat::TypeScript)
 );
 assert!(package_module_format(Path::new("index.js"), PackageType::Unspecified).is_err());
 
@@ -101,7 +112,7 @@ assert!(!js.contains(": number"));
 ## Limitations
 
 * **Name-only classification:** `module_format` and `package_module_format` inspect file names only and do not open files. Extensionless files are treated as JavaScript at the top level (`module_format`) but rejected inside packages (`package_module_format`).
-* **Strict ESM only:** `.cjs`, `.cts`, `.d.ts`/`.d.mts`/`.d.cts`, `.tsx`/`.jsx`, `.json`, `.wasm`, and `.node` fail closed.
+* **Strict ESM only:** `.cjs`, `.cts`, `.d.ts`/`.d.mts`/`.d.vts`/`.d.cts`, `.tsx`/`.jsx`, `.json`, `.wasm`, and `.node` fail closed. `.js`/`.mjs`/`.vjs` (ECMAScript) and `.ts`/`.mts`/`.vts` (erasable TypeScript) are supported.
 * **Erasable TypeScript only (`typescript` feature):** Type stripping does not type-check and rejects non-erasable constructs (`enum`, `namespace`, parameter properties, `import = require(...)`, `export = ...`, angle-bracket assertions).
 
 ## Verification

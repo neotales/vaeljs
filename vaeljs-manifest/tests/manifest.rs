@@ -121,6 +121,53 @@ fn accepts_a_single_string_export() {
 }
 
 #[test]
+fn accepts_vjs_and_vts_in_exports_and_imports() {
+    let manifest = Manifest::parse(
+        r#"{
+            "name": "@scope/pkg",
+            "exports": {
+                ".": "./mod.vts",
+                "./js": "./mod.vjs"
+            },
+            "imports": {
+                "entry-ts": "./mod.vts",
+                "entry-js": "./mod.vjs"
+            }
+        }"#,
+    )
+    .expect("valid .vjs/.vts manifest");
+    let Exports::Map(map) = manifest.exports.expect("exports") else {
+        panic!("expected exports map");
+    };
+    assert_eq!(
+        map.get(&ExportKey::parse(".").unwrap()).unwrap().as_str(),
+        "./mod.vts"
+    );
+    assert_eq!(
+        map.get(&ExportKey::parse("./js").unwrap())
+            .unwrap()
+            .as_str(),
+        "./mod.vjs"
+    );
+    assert_eq!(
+        manifest
+            .imports
+            .get("entry-ts")
+            .map(|e| e.canonical())
+            .as_deref(),
+        Some("./mod.vts")
+    );
+    assert_eq!(
+        manifest
+            .imports
+            .get("entry-js")
+            .map(|e| e.canonical())
+            .as_deref(),
+        Some("./mod.vjs")
+    );
+}
+
+#[test]
 fn accepts_an_empty_optional_configuration() {
     let manifest = Manifest::parse(r#"{"name":"@scope/pkg"}"#).expect("valid");
     assert!(manifest.version.is_none());
@@ -296,6 +343,7 @@ fn rejects_unsupported_export_targets() {
         ("./mod.json", "JSON"),
         ("./mod.wasm", "WebAssembly"),
         ("./mod.d.ts", "declaration"),
+        ("./types.d.vts", "declaration"),
         ("../mod.ts", "start with `./`"),
         ("/mod.ts", "start with `./`"),
         ("./mod", "must end in"),

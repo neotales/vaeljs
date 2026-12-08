@@ -801,3 +801,66 @@ assert(frag.querySelectorAll("li.row").length === 2);
         .run_virtual_file("/main.ts")
         .expect("run_virtual_file");
 }
+
+#[cfg(all(feature = "virtual-fs", feature = "typescript"))]
+#[test]
+fn virtual_fs_runs_vjs_and_vts_modules_and_rejects_non_erasable_or_declarations() {
+    use std::collections::BTreeMap;
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "/app/entry.vts".to_owned(),
+        br#"
+import type { Never } from "./types.d.vts";
+import { mul } from "./util.vjs";
+interface Pair { a: number; b: number; }
+const p: Pair = { a: 6, b: 7 };
+const dyn = await import("./util.vjs");
+console.log(mul(p.a, p.b), dyn.mul(2, 3));
+"#
+        .to_vec(),
+    );
+    files.insert(
+        "/app/util.vjs".to_owned(),
+        b"export const mul = (a, b) => a * b;\n".to_vec(),
+    );
+    files.insert(
+        "/app/types.d.vts".to_owned(),
+        b"export declare const x: number;\n".to_vec(),
+    );
+    files.insert("/app/bad.vts".to_owned(), b"enum E { A }\n".to_vec());
+
+    let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let mut rt = Runtime::with_options(
+        RuntimeOptions::new()
+            .with_stdout(Arc::clone(&stdout))
+            .with_virtual_fs(files.clone()),
+    )
+    .expect("runtime");
+    rt.run_virtual_file("/app/entry.vts")
+        .expect("virtual-fs .vts -> .vjs");
+    assert_eq!(
+        String::from_utf8(stdout.lock().unwrap().clone()).unwrap(),
+        "42 6\n"
+    );
+
+    let mut rt_bad = Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files.clone()))
+        .expect("runtime");
+    let err = rt_bad
+        .run_virtual_file("/app/bad.vts")
+        .expect_err("non-erasable .vts must fail");
+    assert!(
+        matches!(err, vaeljs_lite_core::Error::TypeScript { ref reason, .. } if reason.contains("enum is not supported")),
+        "{err:?}"
+    );
+
+    let mut rt_decl =
+        Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files)).expect("runtime");
+    let err = rt_decl
+        .run_virtual_file("/app/types.d.vts")
+        .expect_err(".d.vts must fail");
+    assert!(
+        matches!(err, vaeljs_lite_core::Error::UnsupportedEntry { ref reason, .. } if reason.contains("declaration files")),
+        "{err:?}"
+    );
+}

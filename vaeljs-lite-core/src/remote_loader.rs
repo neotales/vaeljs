@@ -615,7 +615,7 @@ fn prepare_module_bytes(
             {
                 let _ = (diagnostic, bytes, max_ts_file_bytes);
                 Err(PrepareSourceError::FormatOrUtf8(
-                    "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js or .mjs file"
+                    "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js, .mjs, or .vjs file"
                         .to_owned(),
                 ))
             }

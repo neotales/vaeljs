@@ -1837,7 +1837,7 @@ Environment:
                       setting, and an invalid value is rejected at startup
 
 Modules are ECMAScript modules, and relative imports resolve from the importing
-file. .js, .mjs, .ts, and .mts run. TypeScript is stripped, not type checked:
+file. .js, .mjs, .vjs, .ts, .mts, and .vts run. TypeScript is stripped, not type checked:
 only erasable syntax is accepted (no enum, namespace, or other transforms), and
 .tsx, .jsx, .cts, and declaration files are rejected.
 

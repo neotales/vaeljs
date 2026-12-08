@@ -38,7 +38,7 @@
 //! than trimmed. The engine caches one instance per canonical URL. Built-in
 //! modules are never read from disk.
 //!
-//! A `.ts` or `.mts` module is read as text and type-stripped before V8 sees it
+//! A `.ts`, `.mts`, or `.vts` module is read as text and type-stripped before V8 sees it
 //! ([`crate::typescript`]). A file that cannot be reduced to ECMAScript fails
 //! with the stripper's reason, naming the module.
 //!

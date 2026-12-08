@@ -35,7 +35,7 @@ bun vaeljs-playground-wasm/smoke.mjs
 ## Exported Wasm API
 
 * `playground_info(): string` — returns JSON `{ engine, target, modules }`.
-* `run_playground(requestJson: string): string` — executes an entry module inside a bounded virtual filesystem (`16 MiB` default heap clamped to `1 MiB..=32 MiB`, `256 KiB` QuickJS VM stack, `5,000` default interrupt poll budget clamped to `10..=50,000`, `4 MiB` max request, `128` max files, `64 KiB` per-file `.ts`/`.mts` TypeScript ceiling, `512 KiB` per-stream stdout/stderr cap).
+* `run_playground(requestJson: string): string` — executes an entry module inside a bounded virtual filesystem (`16 MiB` default heap clamped to `1 MiB..=32 MiB`, `256 KiB` QuickJS VM stack, `5,000` default interrupt poll budget clamped to `10..=50,000`, `4 MiB` max request, `128` max files, `64 KiB` per-file `.ts`/`.mts`/`.vts` TypeScript ceiling, `512 KiB` per-stream stdout/stderr cap).
 
 ### Disposable Instance / Dedicated Web Worker Isolation Contract (Mandatory)
 
@@ -48,7 +48,7 @@ bun vaeljs-playground-wasm/smoke.mjs
    * Return `{ ok: false, error }` to the caller and instantiate a fresh Dedicated Web Worker / `WebAssembly.Instance` from the cached compiled `WebAssembly.Module` for the next run (sub-2ms instantiation).
 3. **4 MiB Wasm Shadow Stack & 64 KiB TypeScript Ceiling:**
    * `vaeljs-playground-wasm/.cargo/config.toml` and `vaeljs-playground-wasm/build.rs` link `wasm32-unknown-unknown` with `-zstack-size=4194304` (`4 MiB`), giving ample linear-memory stack headroom for QuickJS (`256 KiB` `set_max_stack_size`) and realistic TypeScript ASTs while keeping per-Worker memory light.
-   * `MAX_PLAYGROUND_TS_FILE_BYTES = 65_536` (`64 KiB`) bounds `.ts`/`.mts` parsing CPU/memory upfront in `run_playground` preflight and in `RuntimeOptions::with_max_ts_file_bytes` for runtime `vael:fs` dynamic imports, while `.js`/`.mjs` and data files retain the `1 MiB` per-file / `4 MiB` total VFS caps.
+   * `MAX_PLAYGROUND_TS_FILE_BYTES = 65_536` (`64 KiB`) bounds `.ts`/`.mts`/`.vts` parsing CPU/memory upfront in `run_playground` preflight and in `RuntimeOptions::with_max_ts_file_bytes` for runtime `vael:fs` dynamic imports, while `.js`/`.mjs`/`.vjs` and data files retain the `1 MiB` per-file / `4 MiB` total VFS caps.
 
 ### Request JSON
 

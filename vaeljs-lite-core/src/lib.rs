@@ -15,11 +15,11 @@
 //! # What works
 //!
 //! * [`Runtime::run_file`] / [`Runtime::run_file_async`] read an entry module
-//!   (`.js`, `.mjs`, extensionless, and `.ts`/`.mts` when the `typescript`
-//!   feature is enabled) and evaluate it.
+//!   (`.js`, `.mjs`, `.vjs`, extensionless, and `.ts`/`.mts`/`.vts` when the
+//!   `typescript` feature is enabled) and evaluate it.
 //! * [`Runtime::run_source`] / [`Runtime::run_source_async`] evaluate an
-//!   in-memory module (stripping erasable `.ts`/`.mts` when `typescript` is
-//!   enabled); their name is the identity and base for relative imports.
+//!   in-memory module (stripping erasable `.ts`/`.mts`/`.vts` when `typescript`
+//!   is enabled); their name is the identity and base for relative imports.
 //! * Multi-turn sessions via [`Runtime::load_file`], [`Runtime::load_source`],
 //!   [`Runtime::call_export`], [`Runtime::call_function`], and their `*_async`
 //!   counterparts preserve module state, captured [`JsFunctionHandle`]s, and
@@ -30,17 +30,17 @@
 //!   pass/fail/pending/unhandled/unsettled counts.
 //! * Relative imports, absolute paths, and `file:` URLs are resolved from the
 //!   importing module. Static imports and dynamic `import()` use the same loader.
-//! * Erasable TypeScript (`.ts` and `.mts`), enabled by default via the
-//!   `typescript` feature (and opt-outable with `--no-default-features`), strips
-//!   type annotations, interfaces, type aliases, generics, `as`/`satisfies`, and
-//!   `import type` via `vaeljs-module-policy` while preserving line and column
-//!   numbers for QuickJS stack traces. No type checking happens, and constructs
-//!   that need a transform (`enum`, `namespace`, parameter properties) are
-//!   rejected. `.tsx`, `.jsx`, `.cts`, and declaration files are rejected by
-//!   extension. When the `typescript` feature is disabled, `.ts` and `.mts` are
-//!   rejected with [`Error::UnsupportedEntry`] / a loader error stating
-//!   TypeScript is not enabled in the build, and `deno_ast` is absent from the
-//!   dependency graph.
+//! * Erasable TypeScript (`.ts`, `.mts`, and `.vts`), enabled by default via
+//!   the `typescript` feature (and opt-outable with `--no-default-features`),
+//!   strips type annotations, interfaces, type aliases, generics,
+//!   `as`/`satisfies`, and `import type` via `vaeljs-module-policy` while
+//!   preserving line and column numbers for QuickJS stack traces. No type
+//!   checking happens, and constructs that need a transform (`enum`,
+//!   `namespace`, parameter properties) are rejected. `.tsx`, `.jsx`, `.cts`,
+//!   and declaration files are rejected by extension. When the `typescript`
+//!   feature is disabled, `.ts`, `.mts`, and `.vts` are rejected with
+//!   [`Error::UnsupportedEntry`] / a loader error stating TypeScript is not
+//!   enabled in the build, and `deno_ast` is absent from the dependency graph.
 //! * With the opt-in `manifest` Cargo feature enabled, embedders can also
 //!   depend on `vaeljs-manifest`, build an `ImportResolver` via
 //!   `vaeljs_manifest::discover_manifest` (`ImportResolver::from_manifest` or
@@ -92,10 +92,10 @@
 //! The runtime is deliberately focused and does **not** claim parity with the
 //! entire `vaeljs` (V8) surface:
 //!
-//! * **No non-erasable TypeScript, JSX, or type checking.** Only erasable `.ts`
-//!   and `.mts` syntax is supported (and only when the `typescript` feature is
-//!   enabled). Transforms (`enum`, `namespace`, parameter properties), `.tsx`,
-//!   `.jsx`, `.cts`, and declaration files are rejected.
+//! * **No non-erasable TypeScript, JSX, or type checking.** Only erasable `.ts`,
+//!   `.mts`, and `.vts` syntax is supported (and only when the `typescript`
+//!   feature is enabled). Transforms (`enum`, `namespace`, parameter properties),
+//!   `.tsx`, `.jsx`, `.cts`, and declaration files are rejected.
 //! * **Zero-Tokio `HostReactor` (opt-in `tokio-reactor` for `vael:db*`).**
 //!   With `timers` enabled on native targets, `vael:concurrency`,
 //!   `vael:resilience`, `node:timers`, and `node:timers/promises` run on the
