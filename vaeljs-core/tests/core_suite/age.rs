@@ -35,16 +35,16 @@ fn run_js_error(source: &str) -> String {
 fn age_is_available_and_roundtrips_bytes() {
     run_js(
         r#"
-import { decrypt, encrypt, generateIdentity, identityToRecipient } from "vael:age";
+import { decrypt, encrypt, generateIdentity, identityToRecipient, inspect } from "vael:age";
 
 const registry = Vael.getBuiltInModule("vael:age");
 if (typeof registry !== "object" || registry === null) throw Error("missing registry module");
 if (Vael.getBuiltInModule("vael:age") !== registry) throw Error("registry lookup is not cached");
 if (!Object.isFrozen(registry)) throw Error("registry module is not frozen");
-for (const name of ["generateIdentity", "identityToRecipient", "encrypt", "decrypt"]) {
+for (const name of ["generateIdentity", "identityToRecipient", "encrypt", "decrypt", "inspect"]) {
     if (typeof registry[name] !== "function") throw Error(`${name} is not a function`);
 }
-for (const name of ["__vaelAgeEncrypt", "__vaelAgeDecrypt", "__vaelAgeGenerateIdentity"]) {
+for (const name of ["__vaelAgeEncrypt", "__vaelAgeDecrypt", "__vaelAgeGenerateIdentity", "__vaelAgeInspect"]) {
     if (name in globalThis) throw Error("global callback exposed");
 }
 if (typeof fs !== "undefined" || typeof env !== "undefined") throw Error("capability leaked");
@@ -54,10 +54,21 @@ if (typeof pair !== "object" || pair === null) throw Error("generateIdentity res
 if (typeof pair.identity !== "string" || typeof pair.recipient !== "string") {
     throw Error("generateIdentity result fields");
 }
-if (!pair.identity.startsWith("AGE-SECRET-KEY-1")) throw Error("identity prefix");
-if (!pair.recipient.startsWith("age1")) throw Error("recipient prefix");
+if (!pair.identity.startsWith("AGE-SECRET-KEY-PQ-1")) throw Error("PQ identity prefix");
+if (!pair.recipient.startsWith("age1pq1")) throw Error("PQ recipient prefix");
 if (identityToRecipient(pair.identity) !== pair.recipient) {
     throw Error("identity does not derive the returned recipient");
+}
+const explicitPq = generateIdentity({ algorithm: "mlkem768x25519" });
+if (!explicitPq.identity.startsWith("AGE-SECRET-KEY-PQ-1") || !explicitPq.recipient.startsWith("age1pq1")) {
+    throw Error("explicit PQ prefixes");
+}
+const xPair = generateIdentity({ algorithm: "x25519" });
+if (!xPair.identity.startsWith("AGE-SECRET-KEY-1") || !xPair.recipient.startsWith("age1") || xPair.recipient.startsWith("age1pq1")) {
+    throw Error("explicit x25519 prefixes");
+}
+if (identityToRecipient(xPair.identity) !== xPair.recipient) {
+    throw Error("x25519 identity does not derive the returned recipient");
 }
 const second = generateIdentity();
 if (second.identity === pair.identity) throw Error("identity repeated");
@@ -72,6 +83,25 @@ if (ciphertext.length < magic.length) throw Error("ciphertext is too short");
 for (let i = 0; i < magic.length; i++) {
     if (ciphertext[i] !== magic.charCodeAt(i)) throw Error("binary age magic at " + i);
 }
+
+const pqInfo = inspect(ciphertext);
+if (pqInfo.postQuantumStatus !== "yes" || pqInfo.isPostQuantum !== true) {
+    throw Error("expected PQ inspection result");
+}
+if (pqInfo.stanzaCount !== 1 || pqInfo.stanzaTypes.length !== 1 || pqInfo.stanzaTypes[0] !== "mlkem768x25519") {
+    throw Error("unexpected PQ stanza types: " + JSON.stringify(pqInfo));
+}
+
+const xCiphertext = encrypt(xPair.recipient, plaintext);
+const xInfo = inspect(xCiphertext);
+if (xInfo.postQuantumStatus !== "no" || xInfo.isPostQuantum !== false) {
+    throw Error("expected non-PQ inspection result");
+}
+if (xInfo.stanzaCount !== 1 || xInfo.stanzaTypes.length !== 1 || xInfo.stanzaTypes[0] !== "X25519") {
+    throw Error("unexpected X25519 stanza types: " + JSON.stringify(xInfo));
+}
+const xOut = decrypt(xPair.identity, xCiphertext);
+if (xOut.length !== plaintext.length || xOut[4] !== 255) throw Error("x25519 roundtrip");
 
 const returned = decrypt(pair.identity, ciphertext);
 if (!(returned instanceof Uint8Array)) throw Error("plaintext is not a Uint8Array");
@@ -112,8 +142,38 @@ function expectTypeError(fn, label) {
     throw Error(label + ": expected TypeError");
 }
 
-expectTypeError(() => registry.generateIdentity(undefined), "generateIdentity undefined");
+// Optional defaults still work.
+if (!registry.generateIdentity(undefined).identity.startsWith("AGE-SECRET-KEY-PQ-1")) {
+    throw Error("generateIdentity(undefined)");
+}
+if (!registry.generateIdentity({}).identity.startsWith("AGE-SECRET-KEY-PQ-1")) {
+    throw Error("generateIdentity({})");
+}
+if (!registry.generateIdentity({ algorithm: undefined }).identity.startsWith("AGE-SECRET-KEY-PQ-1")) {
+    throw Error("generateIdentity({ algorithm: undefined })");
+}
+
 expectTypeError(() => registry.generateIdentity(1), "generateIdentity number");
+expectTypeError(() => registry.generateIdentity(null), "generateIdentity null");
+expectTypeError(() => registry.generateIdentity([]), "generateIdentity array");
+expectTypeError(() => registry.generateIdentity("x25519"), "generateIdentity string");
+expectTypeError(() => registry.generateIdentity({}, {}), "generateIdentity extra arg");
+expectTypeError(() => registry.generateIdentity({ algorithm: "rsa" }), "generateIdentity unknown algorithm");
+expectTypeError(() => registry.generateIdentity({ algorithm: "X25519" }), "generateIdentity case");
+expectTypeError(() => registry.generateIdentity({ algorithm: 123 }), "generateIdentity numeric algorithm");
+expectTypeError(() => registry.generateIdentity({ unknown: true }), "generateIdentity unknown key");
+expectTypeError(
+    () => registry.generateIdentity(Object.create({ algorithm: "x25519" })),
+    "generateIdentity inherited prototype",
+);
+expectTypeError(
+    () => registry.generateIdentity(new Proxy({}, {})),
+    "generateIdentity proxy",
+);
+expectTypeError(
+    () => registry.generateIdentity({ get algorithm() { return "x25519"; } }),
+    "generateIdentity getter",
+);
 expectTypeError(() => registry.identityToRecipient(), "identityToRecipient missing");
 expectTypeError(() => registry.identityToRecipient(pair.identity, pair.identity), "identityToRecipient extra");
 expectTypeError(() => registry.identityToRecipient(null), "identityToRecipient null");
@@ -144,11 +204,18 @@ expectTypeError(() => registry.decrypt(pair.identity, ciphertext, undefined), "d
 expectTypeError(() => registry.decrypt(pair.identity, ciphertext, () => {}), "decrypt callback");
 expectTypeError(() => registry.decrypt(1, ciphertext), "decrypt non-string identity");
 expectTypeError(() => registry.decrypt(pair.identity, "ciphertext"), "decrypt string ciphertext");
+expectTypeError(() => registry.inspect(), "inspect missing");
+expectTypeError(() => registry.inspect(ciphertext, undefined), "inspect extra arg");
+expectTypeError(() => registry.inspect(1), "inspect number");
+expectTypeError(() => registry.inspect("ciphertext"), "inspect string");
+expectTypeError(() => registry.inspect([1, 2, 3]), "inspect array");
+expectTypeError(() => registry.inspect(new Proxy(new Uint8Array(1), {})), "inspect proxy");
 
 // The documented arities still work.
 if (registry.encrypt(pair.recipient, new Uint8Array()).length <= 22) throw Error("encrypt arity");
 if (registry.decrypt(pair.identity, ciphertext).length !== 1) throw Error("decrypt arity");
 if (registry.identityToRecipient(pair.identity) !== pair.recipient) throw Error("derive arity");
+if (registry.inspect(ciphertext).stanzaCount !== 1) throw Error("inspect arity");
 if ("default" in age) throw Error("age must not have a default export");
 "#,
     );
@@ -172,6 +239,7 @@ if (staticAge.encrypt !== registry.encrypt) throw Error("registry function diffe
 if (staticAge.decrypt !== registry.decrypt) throw Error("registry decrypt differs");
 if (staticAge.generateIdentity !== registry.generateIdentity) throw Error("registry generator differs");
 if (staticAge.identityToRecipient !== registry.identityToRecipient) throw Error("registry derive differs");
+if (staticAge.inspect !== registry.inspect) throw Error("registry inspect differs");
 if ("default" in staticAge) throw Error("age must not have a default export");
 if (import.meta.resolve("vael:age") !== "vael:age") throw Error("age did not resolve canonically");
 if (import.meta.resolve("VAEL:age") !== "vael:age") throw Error("scheme is not case-insensitive");
@@ -422,7 +490,7 @@ if (String(failure.message).includes(LOW_ORDER)) {
 fn age_respects_typed_array_views() {
     run_js(
         r#"
-import { decrypt, encrypt, generateIdentity } from "vael:age";
+import { decrypt, encrypt, generateIdentity, inspect } from "vael:age";
 const pair = generateIdentity();
 
 // A plaintext view that starts after a sentinel byte and excludes a trailing
@@ -439,6 +507,7 @@ const padded = new Uint8Array(ciphertext.length + 4);
 padded.set(ciphertext, 2);
 const ciphertextView = padded.subarray(2, 2 + ciphertext.length);
 if (decrypt(pair.identity, ciphertextView).length !== 3) throw Error("ciphertext view");
+if (inspect(ciphertextView).postQuantumStatus !== "yes") throw Error("inspect view");
 
 // A SharedArrayBuffer-backed view.
 const shared = new SharedArrayBuffer(8);
@@ -476,6 +545,7 @@ function detached(n) {
 for (const call of [
     () => encrypt(pair.recipient, detached(0)),
     () => decrypt(pair.identity, detached(0)),
+    () => inspect(detached(0)),
 ]) {
     try {
         call();
@@ -509,7 +579,7 @@ for (const fake of [
 fn age_rejects_inputs_above_the_documented_limits() {
     run_js(
         r#"
-import { decrypt, encrypt, generateIdentity } from "vael:age";
+import { decrypt, encrypt, generateIdentity, inspect } from "vael:age";
 const pair = generateIdentity();
 const MAX_PLAINTEXT = 8 * 1024 * 1024;
 const MAX_CIPHERTEXT = MAX_PLAINTEXT + 1024 * 1024;
@@ -526,17 +596,18 @@ function expectLimit(fn) {
 
 expectLimit(() => encrypt(pair.recipient, new Uint8Array(MAX_PLAINTEXT + 1)));
 expectLimit(() => decrypt(pair.identity, new Uint8Array(MAX_CIPHERTEXT + 1)));
+expectLimit(() => inspect(new Uint8Array(MAX_CIPHERTEXT + 1)));
 
-// A key text over 512 bytes is refused before parsing.
+// A key text over 4096 bytes is refused before parsing.
 let keyError;
 try {
-    Vael.getBuiltInModule("vael:age").identityToRecipient("A".repeat(513));
+    Vael.getBuiltInModule("vael:age").identityToRecipient("A".repeat(4097));
 } catch (error) {
     keyError = error;
 }
 if (keyError.code !== "VAEL_AGE_IDENTITY") throw Error("identity length code");
 try {
-    encrypt("A".repeat(513), new Uint8Array(1));
+    encrypt("A".repeat(4097), new Uint8Array(1));
 } catch (error) {
     if (error.code !== "VAEL_AGE_RECIPIENT") throw error;
 }
@@ -629,6 +700,7 @@ let generateCalls = 0;
 let deriveCalls = 0;
 let encryptCalls = 0;
 let decryptCalls = 0;
+let inspectCalls = 0;
 // The built-in registry and its ops are captured before user code runs, so
 // replacing either later must not change what the module calls.
 Deno.core.ops.op_vael_age_generate_identity = function () {
@@ -647,22 +719,28 @@ Deno.core.ops.op_vael_age_decrypt = function () {
     decryptCalls += 1;
     return { ok: true, value: new RealUint8Array(0) };
 };
+Deno.core.ops.op_vael_age_inspect = function () {
+    inspectCalls += 1;
+    return { ok: true, value: { postQuantumStatus: "no", isPostQuantum: false, stanzaTypes: [], stanzaCount: 0 } };
+};
 let fakeErrorCalled = false;
 let fakeTypeErrorCalled = false;
 globalThis.Uint8Array = function FakeUint8Array() {};
 globalThis.Error = function FakeError() { fakeErrorCalled = true; };
 globalThis.TypeError = function FakeTypeError() { fakeTypeErrorCalled = true; };
 
-const { decrypt, encrypt, generateIdentity, identityToRecipient } = await import("vael:age");
+const { decrypt, encrypt, generateIdentity, identityToRecipient, inspect } = await import("vael:age");
 const pair = generateIdentity();
-if (!pair.identity.startsWith("AGE-SECRET-KEY-1")) throw new RealError("generator result");
-if (!pair.recipient.startsWith("age1")) throw new RealError("recipient result");
+if (!pair.identity.startsWith("AGE-SECRET-KEY-PQ-1")) throw new RealError("generator result");
+if (!pair.recipient.startsWith("age1pq1")) throw new RealError("recipient result");
 if (identityToRecipient(pair.identity) !== pair.recipient) throw new RealError("derivation result");
 const plaintext = RealUint8Array.from([1, 2, 3]);
 const ciphertext = encrypt(pair.recipient, plaintext);
+const inspection = inspect(ciphertext);
+if (!inspection.isPostQuantum || inspection.postQuantumStatus !== "yes") throw new RealError("inspect result");
 const out = decrypt(pair.identity, ciphertext);
 if (out.length !== 3 || out[0] !== 1 || out[2] !== 3) throw new RealError("decrypt result");
-if (generateCalls || deriveCalls || encryptCalls || decryptCalls) {
+if (generateCalls || deriveCalls || encryptCalls || decryptCalls || inspectCalls) {
     throw new RealError("replaced op was called");
 }
 try {
@@ -753,11 +831,10 @@ fn age_missing_export_is_a_link_error() {
 /// Official C2SP/CCTV `age` test vector suite (`tests/fixtures/age_cctv/testdata/`).
 ///
 /// Accounts for every vector in the 147-file corpus against `vael:age`'s documented
-/// binary X25519 v1 contract:
-/// - 66 binary X25519 / header / HMAC / stanza / STREAM / version vectors (including
-///   `scrypt_and_x25519` and `hybrid_x25519_arg`, which include an X25519 identity) execute
-///   directly through `vael:age`'s `decrypt()` (`success` vectors verify SHA-256 against
-///   `payload`).
+/// binary `mlkem768x25519` + `X25519` v1 contract:
+/// - 83 binary `X25519` and `mlkem768x25519` / header / HMAC / stanza / STREAM / version
+///   vectors (66 X25519 + 17 hybrid PQ) execute directly through `vael:age`'s `decrypt()`
+///   (`success` vectors verify SHA-256 against `payload`).
 /// - 37 `armored: yes` vectors are asserted to fail with `VAEL_AGE_FORMAT` (`vael:age` is
 ///   binary-only and does not implement ASCII armor).
 /// - 3 oversize STREAM vectors (`stream_257_chunks`, `stream_257_chunks_full`,
@@ -765,9 +842,7 @@ fn age_missing_export_is_a_link_error() {
 ///   `vael:age` enforces `MAX_CIPHERTEXT_BYTES` (9 MiB) and `MAX_PLAINTEXT_BYTES` (8 MiB).
 /// - 24 pure binary `scrypt` passphrase vectors are excluded because `vael:age` has no
 ///   passphrase API (`armor_scrypt` is counted under `armored`, and `scrypt_and_x25519` is
-///   executed under `binary_x25519_executed`).
-/// - 17 pure binary `mlkem768x25519` hybrid PQ vectors are excluded because `vael:age` is
-///   X25519-only (`AGE-SECRET-KEY-PQ-1...` is asserted to fail with `VAEL_AGE_UNSUPPORTED`).
+///   executed under `binary_executed`).
 mod cctv {
     use std::collections::BTreeMap;
     use std::fs;
@@ -914,13 +989,15 @@ export { decrypt };
 
         for (vec, expected_codes) in cases.iter() {
             let b64 = STANDARD.encode(&vec.body);
-            let x25519_ids: Vec<&str> = vec
+            let supported_ids: Vec<&str> = vec
                 .identities
                 .iter()
-                .filter(|id| id.starts_with("AGE-SECRET-KEY-1"))
+                .filter(|id| {
+                    id.starts_with("AGE-SECRET-KEY-1") || id.starts_with("AGE-SECRET-KEY-PQ-1")
+                })
                 .map(String::as_str)
                 .collect();
-            let id_to_use = x25519_ids
+            let id_to_use = supported_ids
                 .first()
                 .copied()
                 .unwrap_or(FALLBACK_X25519_IDENTITY);
@@ -972,7 +1049,6 @@ export { decrypt };
         let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
         let mut binary_cases: Vec<(&CctvVector, &[&str])> = Vec::new();
         let mut armor_cases: Vec<(&CctvVector, &[&str])> = Vec::new();
-        let mut pq_only_vectors: Vec<&CctvVector> = Vec::new();
 
         const MAX_VAEL_CIPHERTEXT: usize = 9 * 1024 * 1024;
 
@@ -990,19 +1066,15 @@ export { decrypt };
                 // vael:age is binary-only and rejects ASCII armor before header parsing.
                 *counts.entry("armored_rejected_as_format").or_default() += 1;
                 armor_cases.push((vec, &["VAEL_AGE_FORMAT"]));
-            } else if !vec.passphrases.is_empty() && !has_x25519_id {
+            } else if !vec.passphrases.is_empty() && !has_x25519_id && !has_pq_id {
                 // Excluded: pure scrypt passphrase vectors (vael:age has no passphrase API).
                 *counts.entry("excluded_scrypt_passphrase").or_default() += 1;
-            } else if has_pq_id && !has_x25519_id {
-                // Excluded: ML-KEM-768+X25519 PQ hybrid vectors (vael:age is X25519-only).
-                *counts.entry("excluded_pq_hybrid").or_default() += 1;
-                pq_only_vectors.push(vec);
             } else if vec.body.len() > MAX_VAEL_CIPHERTEXT {
                 // vael:age enforces MAX_CIPHERTEXT_BYTES (9 MiB) before parsing.
                 *counts.entry("oversize_rejected_as_limit").or_default() += 1;
                 binary_cases.push((vec, &["VAEL_AGE_LIMIT"]));
             } else {
-                *counts.entry("binary_x25519_executed").or_default() += 1;
+                *counts.entry("binary_executed").or_default() += 1;
                 let expected: &[&str] = match vec.expect.as_str() {
                     "success" => &["OK"],
                     "no match" => &["VAEL_AGE_IDENTITY_MISMATCH"],
@@ -1018,46 +1090,67 @@ export { decrypt };
         // Verify exact accounting of all 147 CCTV vectors.
         let total: usize = counts.values().sum();
         assert_eq!(total, 147, "accounting mismatch: {counts:?}");
-        assert_eq!(counts.get("binary_x25519_executed").copied(), Some(66));
+        assert_eq!(counts.get("binary_executed").copied(), Some(83));
         assert_eq!(counts.get("armored_rejected_as_format").copied(), Some(37));
         assert_eq!(counts.get("excluded_scrypt_passphrase").copied(), Some(24));
-        assert_eq!(counts.get("excluded_pq_hybrid").copied(), Some(17));
         assert_eq!(counts.get("oversize_rejected_as_limit").copied(), Some(3));
 
         run_js_cases(&binary_cases);
         run_js_cases(&armor_cases);
 
-        // Verify PQ hybrid identities are explicitly rejected with VAEL_AGE_UNSUPPORTED.
-        let pq_dir = tempfile::tempdir().expect("temp dir");
-        fs::write(pq_dir.path().join("helpers.mjs"), JS_HELPERS).expect("write helpers");
-        let pq_id = pq_only_vectors
+        // Verify inspect() on a PQ hybrid vector and a mixed PQ+X25519 vector,
+        // and verify unsupported recipients (e.g. tagged P-256) fail with VAEL_AGE_UNSUPPORTED.
+        let hybrid_vec = vectors
             .iter()
-            .flat_map(|v| v.identities.iter())
-            .find(|id| id.starts_with("AGE-SECRET-KEY-PQ-1"))
-            .expect("at least one PQ identity");
-        let pq_body = STANDARD.encode(&pq_only_vectors[0].body);
-        let pq_main = pq_dir.path().join("main.mjs");
+            .find(|v| v.name == "hybrid")
+            .expect("hybrid CCTV vector");
+        let hybrid_and_x25519_vec = vectors
+            .iter()
+            .find(|v| v.name == "hybrid_and_x25519")
+            .expect("hybrid_and_x25519 CCTV vector");
+        let hybrid_b64 = STANDARD.encode(&hybrid_vec.body);
+        let mixed_b64 = STANDARD.encode(&hybrid_and_x25519_vec.body);
+        let inspect_dir = tempfile::tempdir().expect("temp dir");
+        fs::write(inspect_dir.path().join("helpers.mjs"), JS_HELPERS).expect("write helpers");
+        let inspect_main = inspect_dir.path().join("main.mjs");
         fs::write(
-            &pq_main,
+            &inspect_main,
             format!(
-                r#"import {{ decodeBase64, decrypt }} from "./helpers.mjs";
-const bytes = decodeBase64("{pq_body}");
-let code;
-try {{
-    decrypt("{pq_id}", bytes);
-}} catch (err) {{
-    code = err.code;
+                r#"import {{ encrypt, inspect }} from "vael:age";
+import {{ decodeBase64 }} from "./helpers.mjs";
+
+const hybridInfo = inspect(decodeBase64("{hybrid_b64}"));
+if (hybridInfo.postQuantumStatus !== "yes" || !hybridInfo.isPostQuantum) {{
+    throw new Error("expected PQ status for hybrid vector: " + JSON.stringify(hybridInfo));
 }}
-if (code !== "VAEL_AGE_UNSUPPORTED") {{
-    throw new Error("expected VAEL_AGE_UNSUPPORTED for PQ identity, got " + code);
+if (hybridInfo.stanzaCount !== 1 || hybridInfo.stanzaTypes[0] !== "mlkem768x25519") {{
+    throw new Error("unexpected hybrid stanzas: " + JSON.stringify(hybridInfo));
+}}
+
+const mixedInfo = inspect(decodeBase64("{mixed_b64}"));
+if (mixedInfo.postQuantumStatus !== "no" || mixedInfo.isPostQuantum) {{
+    throw new Error("expected non-PQ status for mixed vector: " + JSON.stringify(mixedInfo));
+}}
+if (mixedInfo.stanzaCount !== 2 || mixedInfo.stanzaTypes[0] !== "X25519" || mixedInfo.stanzaTypes[1] !== "mlkem768x25519") {{
+    throw new Error("unexpected mixed stanzas: " + JSON.stringify(mixedInfo));
+}}
+
+let unsupportedCode;
+try {{
+    encrypt("age1tag1qt8lw0ual6avlwmwatk888yqnmdamm7xfd0wak53ut6elz5c4swx2yqdj4e", new Uint8Array([1]));
+}} catch (err) {{
+    unsupportedCode = err.code;
+}}
+if (unsupportedCode !== "VAEL_AGE_UNSUPPORTED") {{
+    throw new Error("expected VAEL_AGE_UNSUPPORTED for tagged P-256 recipient, got " + unsupportedCode);
 }}
 "#
             ),
         )
-        .expect("write pq main");
+        .expect("write inspect main");
         Runtime::new()
             .expect("runtime")
-            .run_file(&pq_main)
-            .expect("PQ identity rejection");
+            .run_file(&inspect_main)
+            .expect("PQ inspect and unsupported recipient check");
     }
 }

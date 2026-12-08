@@ -140,11 +140,11 @@ sha2 = { version = "0.11.3", default-features = false, features = ["alloc"] }
 zeroize = "1.9.2"
 # Pinned to the reviewed alpha. The age v1 wire format is stable; the Rust API
 # is not, so a version bump is a deliberate review, not an automatic update.
-neotales-age = "=0.0.0-alpha.4"
+neotales-age = "=0.0.0-alpha.6"
 # Pinned for the same reason: SSH wire formats are stable, but this crate is an
 # alpha and its Rust API can change. It declares rust-version 1.100, the same
 # floor as this workspace.
-neotales-ssh = "=0.0.0-alpha.3"
+neotales-ssh = "=0.0.0-alpha.5"
 # Driver-neutral contract and pure-Rust providers, published from neotales/rs-db.
 # All are alpha releases of the same version, so they are pinned exactly.
 neotales-dbapi = "=0.0.0-alpha.2"

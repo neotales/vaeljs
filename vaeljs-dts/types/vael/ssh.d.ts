@@ -98,7 +98,14 @@ declare module "vael:ssh" {
    */
   export type SshHostTrustOptions =
     | {
-        /** Explicit SSH-format Ed25519 host public-key blob. @since 0.0.0-alpha.0 */
+        /**
+         * Explicit SSH-format host public-key wire blob (max 16 KiB; supports
+         * classical `ssh-ed25519`/`ssh-rsa`/`ecdsa-sha2-nistp*`, pure ML-DSA,
+         * and OpenSSH 10.6+ composite PQ `ssh-mldsa44-ed25519` /
+         * `ssh-mldsa87-p384` keys).
+         *
+         * @since 0.0.0-alpha.0
+         */
         hostKey: Uint8Array;
         /** Must be omitted when `hostKey` is provided. @since 0.0.0-alpha.0 */
         knownHosts?: undefined;
@@ -106,7 +113,17 @@ declare module "vael:ssh" {
     | {
         /** Must be omitted when `knownHosts` is provided. @since 0.0.0-alpha.0 */
         hostKey?: undefined;
-        /** In-memory `known_hosts` host-key records. @since 0.0.0-alpha.0 */
+        /**
+         * In-memory `known_hosts` host-key records.
+         *
+         * `neotales-ssh 0.0.0-alpha.5` prefers composite PQ host certificates
+         * (`ssh-mldsa44-ed25519-cert`, `ssh-mldsa87-p384-cert`) before raw keys
+         * during `knownHosts` negotiation. A server that advertises an
+         * untrusted composite host certificate therefore fails closed even when
+         * a matching raw `ssh-ed25519` line is present in `knownHosts`.
+         *
+         * @since 0.0.0-alpha.0
+         */
         knownHosts: string;
       };
 

@@ -7,10 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- **`vael:age` Post-Quantum Default (`neotales-age 0.0.0-alpha.6`, `vaeljs-core`, `vaeljs-dts`):**
+  - `generateIdentity()` with no arguments now defaults to post-quantum hybrid ML-KEM-768 + X25519, returning `AGE-SECRET-KEY-PQ-1...` / `age1pq1...` instead of the previous classical `AGE-SECRET-KEY-1...` / `age1...` pair. Ciphertext produced for the new default recipients cannot be decrypted by `age < 1.3` (or other decoders that do not implement the `mlkem768x25519` recipient). Pass `generateIdentity({ algorithm: "x25519" })` for the explicit legacy path (`AGE-SECRET-KEY-1...` / `age1...`).
+
 ### Added
 
 - **`.vjs` and `.vts` Module Extensions (`vaeljs-module-policy`, `vaeljs-manifest`, `vaeljs-core`, `vaeljs-lite-core`, `vaeljs-lsp`, `vaeljs-playground-wasm`):**
   - Added first-class support for `.vjs` (VaelJS ESM JavaScript) and `.vts` (VaelJS ESM erasable TypeScript) across V8 (`vjs`), QuickJS (`vjs-lite`), Wasm (`vaeljs-playground-wasm`), `vael.jsonc` `exports`/`imports` (`vaeljs-manifest`), `npm:`/package modules (`vaeljs-npm`, unconditionally ESM regardless of nearest `package.json` `"type"`), and `vjs lsp` (`vaeljs-lsp`), while rejecting `.d.vts` declaration files.
+- **Post-Quantum Support in `vael:age` (`neotales-age 0.0.0-alpha.6`, `vaeljs-core`, `vaeljs-dts`):**
+  - Flipped `generateIdentity()` default to post-quantum hybrid ML-KEM-768 + X25519 (`AGE-SECRET-KEY-PQ-1...` / `age1pq1...`), added optional `generateIdentity({ algorithm?: "mlkem768x25519" | "x25519" })`, raised `MAX_KEY_TEXT_BYTES` from `512` to `4096`, enabled `mlkem768x25519` alongside `X25519` in `identityToRecipient()`, `encrypt()`, and `decrypt()` (including all 17 C2SP/CCTV PQ hybrid test vectors), and added `inspect(ciphertext)` backed by `AgeFile::inspect_with_options`. `inspect()` parses the header without verifying its MAC (unauthenticated metadata, not a substitute for `decrypt()`); a lone `scrypt` passphrase stanza reports `postQuantumStatus: "yes"` because it follows age's recipient label classifier, even though `decrypt()` still rejects `scrypt` with `VAEL_AGE_FORMAT`. JS strings cannot be zeroized in V8 heap memory, and a low-order X25519 recipient raises `VAEL_AGE_RECIPIENT`.
+- **Post-Quantum Support in `vael:ssh` (`neotales-ssh 0.0.0-alpha.5`, `neotales-x509 0.0.0-alpha.6`, `vaeljs-std`, `vaeljs-dts`):**
+  - Upgraded `neotales-ssh` (`0.0.0-alpha.3` → `0.0.0-alpha.5`, pulling `neotales-x509 0.0.0-alpha.6`), enabling RFC 10042 ML-KEM NIST hybrid key exchange (`mlkem1024nistp384-sha384`, `mlkem768nistp256-sha256`, alongside `mlkem768x25519-sha256`), OpenSSH 10.6+ composite PQ host keys (`ssh-mldsa44-ed25519`, `ssh-mldsa87-p384`), and algorithm-agnostic canonical wire-blob `hostKey` pinning (`MAX_HOST_KEY_BYTES` raised from `1024` to `16384`). During `knownHosts` negotiation, `neotales-ssh 0.0.0-alpha.5` prefers composite PQ host certificates (`ssh-mldsa44-ed25519-cert`, `ssh-mldsa87-p384-cert`) before raw keys, so a server advertising an untrusted composite host certificate fails closed even when a raw `ssh-ed25519` line is present in `knownHosts`.
 
 ## [0.0.0-alpha.9] - 2026-12-07
 

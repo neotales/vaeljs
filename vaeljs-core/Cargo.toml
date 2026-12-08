@@ -122,6 +122,10 @@ npm = ["dep:vaeljs-npm"]
 test-support = ["vaeljs-remote/test-support", "vaeljs-std/test-support"]
 
 [dependencies]
+# Decodes the `mlkem768x25519` stanza `enc` argument for the low-order X25519
+# share pre-check in `age.rs`. It was already a dev-dependency; the capi check
+# needs it at runtime, and the lockfile already records this edge.
+base64.workspace = true
 deno_core.workspace = true
 deno_error.workspace = true
 getrandom.workspace = true
@@ -151,7 +155,6 @@ webpki-roots = { workspace = true, optional = true }
 zeroize.workspace = true
 
 [dev-dependencies]
-base64.workspace = true
 ed25519-dalek = { version = "3.0.0", features = ["pkcs8"] }
 flate2.workspace = true
 vaeljs-dts.workspace = true

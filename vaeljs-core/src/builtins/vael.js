@@ -19,7 +19,7 @@
 // pool; the hash and cipher families also have explicit incremental-object
 // disposal; `age` calls four private host ops that use the
 // `neotales-age` crate
-// for binary age v1 X25519 encryption; `stdio` calls four
+// for binary age v1 post-quantum hybrid and X25519 encryption; `stdio` calls four
 // private host ops that copy or encode bytes, copy a byte range out of a private
 // snapshot, and write to the current process's standard output and standard
 // error. `ssh` calls twenty-one private host ops that dial one host, verify an
@@ -171,6 +171,7 @@
     const opAgeIdentityToRecipient = ageOps.op_vael_age_identity_to_recipient;
     const opAgeEncrypt = ageOps.op_vael_age_encrypt;
     const opAgeDecrypt = ageOps.op_vael_age_decrypt;
+    const opAgeInspect = ageOps.op_vael_age_inspect;
 
     // The stdio host ops are captured for the same reason: replacing
     // `Deno.core.ops` later does not change what the classes call. They
@@ -1664,41 +1665,36 @@
     }
 
     /**
-     * Generate a new X25519 identity and its recipient.
+     * Generate a new age identity and its recipient.
      *
-     * The secret comes from the operating system CSPRNG through the
-     * `neotales-age` backend; an entropy failure throws rather than returning
-     * predictable bytes. The identity is `AGE-SECRET-KEY-1...` and the recipient
-     * is `age1...`, both in standard Bech32 text.
+     * Defaults to post-quantum hybrid ML-KEM-768 + X25519
+     * (`AGE-SECRET-KEY-PQ-1...` / `age1pq1...`). Pass `{ algorithm: "x25519" }`
+     * to generate a legacy X25519 key pair (`AGE-SECRET-KEY-1...` / `age1...`).
      *
-     * Keep the identity secret. This module stores no keys, does not derive or
-     * rotate them for the caller, and does not promise zeroization.
+     * Keep the identity secret. The returned strings are ordinary JavaScript
+     * strings held in the V8 heap, so they cannot be zeroized in place; this
+     * module stores no keys, does not derive or rotate them for the caller, and
+     * does not promise zeroization.
      *
+     * @param {{algorithm?: "mlkem768x25519" | "x25519"}} [options]
      * @returns {{identity: string, recipient: string}}
-     * @throws {TypeError} when any argument is supplied.
+     * @throws {TypeError} when `options` or `options.algorithm` is invalid or too many arguments are supplied.
      * @throws {Error} with `code` `VAEL_AGE_RANDOM` when the OS CSPRNG fails.
      */
-    function generateIdentity() {
-        if (arguments.length !== 0) {
-            throw new makeTypeError("generateIdentity takes no arguments");
+    function generateIdentity(options) {
+        if (arguments.length > 1) {
+            throw new makeTypeError("generateIdentity takes at most one argument");
         }
-        const response = opAgeGenerateIdentity();
+        const response = opAgeGenerateIdentity(options);
         if (!response.ok) unwrapAge(response);
         return { identity: response.identity, recipient: response.recipient };
     }
 
     /**
-     * Derive the X25519 recipient for an identity.
+     * Derive the Bech32 recipient for an `mlkem768x25519` or `X25519` identity.
      *
-     * Only standard age X25519 identities are accepted. A valid age key of
-     * another kind that parses within the 512-byte bound (for example a
-     * post-quantum identity) is rejected with `VAEL_AGE_UNSUPPORTED`, not
-     * re-interpreted. Text that is not an age identity at all, including SSH or
-     * passphrase text, is `VAEL_AGE_IDENTITY`. Leading and trailing whitespace
-     * is trimmed; the text is bounded to 512 bytes before parsing.
-     *
-     * @param {string} identity an `AGE-SECRET-KEY-1...` identity
-     * @returns {string} the matching `age1...` recipient
+     * @param {string} identity an `AGE-SECRET-KEY-PQ-1...` or `AGE-SECRET-KEY-1...` identity
+     * @returns {string} the matching `age1pq1...` or `age1...` recipient
      * @throws {TypeError} when the argument is not a string or the argument
      * count is not exactly one.
      * @throws {Error} with `code` `VAEL_AGE_IDENTITY`, `VAEL_AGE_UNSUPPORTED`, or
@@ -1715,24 +1711,18 @@
     }
 
     /**
-     * Encrypt bytes to one X25519 recipient as a binary age v1 file.
+     * Encrypt bytes to one `mlkem768x25519` or `X25519` recipient as a binary age v1 file.
      *
-     * The result is a standard binary age file, decryptable by the `age` or
-     * `rage` command-line tools. Inputs and output are `Uint8Array`s; the
-     * recipient is Bech32 text and is never interpreted as bytes. A recipient
-     * whose X25519 public key is a low-order point cannot produce a usable
-     * shared secret and is rejected with `VAEL_AGE_RECIPIENT`.
+     * A recipient whose X25519 public key is a low-order point cannot produce a
+     * usable shared secret and is rejected with `VAEL_AGE_RECIPIENT`.
      *
-     * Limits: `plaintext` is limited to 8 MiB and the ciphertext to 8 MiB plus
-     * 1 MiB for the header and per-chunk tags. A key or plaintext over the bound
-     * throws before copying or allocating. This is a vaeljs limit, not an age
-     * format limit.
+     * Security: the file key and payload nonce come from the operating system
+     * CSPRNG; an entropy failure throws `VAEL_AGE_RANDOM` rather than falling
+     * back. The plaintext and ciphertext are `Uint8Array`s in the V8 heap and
+     * cannot be zeroized in place; this module does not store keys or promise
+     * zeroization.
      *
-     * Security: the age crate draws the file key and payload nonce from the
-     * operating system CSPRNG. A failure throws `VAEL_AGE_RANDOM`; there is no
-     * weaker fallback. The module does not store keys or promise zeroization.
-     *
-     * @param {string} recipient an `age1...` X25519 recipient
+     * @param {string} recipient an `age1pq1...` or `age1...` recipient
      * @param {Uint8Array} plaintext
      * @returns {Uint8Array} a binary age v1 file
      * @throws {TypeError} when an argument has the wrong type or the argument
@@ -1752,19 +1742,14 @@
     }
 
     /**
-     * Verify and decrypt one binary age v1 file with one X25519 identity.
+     * Verify and decrypt one binary age v1 file with one `mlkem768x25519` or `X25519` identity.
      *
-     * The header MAC and every payload chunk tag are verified by the backend.
-     * No plaintext is returned when authentication fails, and a truncated or
-     * tampered file throws instead of returning partial bytes. Only the binary
-     * format is accepted; ASCII armor, passphrases, SSH keys, and other
-     * identity kinds are not implemented in this slice.
+     * The header MAC and every payload chunk tag are verified before any
+     * plaintext is returned. The recovered plaintext is a `Uint8Array` in the
+     * V8 heap and cannot be zeroized in place; this module does not store keys
+     * or promise zeroization.
      *
-     * Limits: the ciphertext is limited to 8 MiB + 1 MiB and the recovered
-     * plaintext to 8 MiB. The payload limit is enforced while chunks are
-     * authenticated, so an oversized result fails rather than buffering.
-     *
-     * @param {string} identity an `AGE-SECRET-KEY-1...` X25519 identity
+     * @param {string} identity an `AGE-SECRET-KEY-PQ-1...` or `AGE-SECRET-KEY-1...` identity
      * @param {Uint8Array} ciphertext a binary age v1 file
      * @returns {Uint8Array}
      * @throws {TypeError} when an argument has the wrong type or the argument
@@ -1783,6 +1768,36 @@
         return unwrapAge(opAgeDecrypt(identity, ciphertext));
     }
 
+    /**
+     * Inspect a binary age v1 file header without decrypting its payload.
+     *
+     * The header is parsed **without verifying its MAC**, so the result is
+     * unauthenticated metadata that an attacker can forge; it is not a
+     * substitute for `decrypt()`, which verifies the header MAC and every
+     * payload chunk tag. `postQuantumStatus` follows age's recipient label
+     * classifier, so a lone `scrypt` passphrase stanza reports `"yes"` even
+     * though `decrypt()` still rejects `scrypt` with `VAEL_AGE_FORMAT`.
+     *
+     * @param {Uint8Array} ciphertext a binary age v1 file
+     * @returns {{postQuantumStatus: "yes" | "no" | "unknown", isPostQuantum: boolean, stanzaTypes: string[], stanzaCount: number}}
+     * @throws {TypeError} when the argument is not a `Uint8Array` or the argument
+     * count is not exactly one.
+     * @throws {Error} with `code` `VAEL_AGE_FORMAT`, `VAEL_AGE_LIMIT`,
+     * `VAEL_AGE_DETACHED`, or `VAEL_AGE_INTERNAL`.
+     */
+    function ageInspect(ciphertext) {
+        if (arguments.length !== 1) {
+            throw new makeTypeError("inspect takes exactly one argument");
+        }
+        const value = unwrapAge(opAgeInspect(ciphertext));
+        return {
+            postQuantumStatus: value.postQuantumStatus,
+            isPostQuantum: value.isPostQuantum,
+            stanzaTypes: value.stanzaTypes,
+            stanzaCount: value.stanzaCount,
+        };
+    }
+
     // A frozen module object, like `chars` and `crypto`: the properties cannot
     // be replaced, but the function objects themselves are shared with imports.
     const age = Object.freeze({
@@ -1790,6 +1805,7 @@
         identityToRecipient,
         encrypt: ageEncrypt,
         decrypt: ageDecrypt,
+        inspect: ageInspect,
     });
 
     /**

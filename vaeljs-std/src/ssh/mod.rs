@@ -12,7 +12,7 @@
 //! # Security and resource contract
 //!
 //! * **Mandatory trust**: [`HostTrust`] requires exactly one of an explicit
-//!   SSH-format Ed25519 public-key blob ([`HostTrust::host_key`]) or an
+//!   SSH-format host public-key wire blob ([`HostTrust::host_key`]) or an
 //!   explicit `known_hosts` document ([`HostTrust::known_hosts`]). There is no
 //!   unknown-host mode, no trust-on-first-use, and no ambient
 //!   `~/.ssh/known_hosts` lookup.

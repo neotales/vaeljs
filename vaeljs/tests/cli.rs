@@ -806,17 +806,20 @@ fn age_builtin_roundtrips_and_rejects_a_wrong_file() {
     let file = project.write(
         "age.js",
         r#"
-import { decrypt, encrypt, generateIdentity, identityToRecipient } from "vael:age";
+import { decrypt, encrypt, generateIdentity, identityToRecipient, inspect } from "vael:age";
 const pair = generateIdentity();
 const plaintext = Uint8Array.from([0, 1, 2, 255, 128]);
 const ciphertext = encrypt(pair.recipient, plaintext);
+const info = inspect(ciphertext);
 const out = decrypt(pair.identity, ciphertext);
 let hex = "";
 for (const byte of out) hex += byte.toString(16).padStart(2, "0");
 console.log(
-    pair.identity.startsWith("AGE-SECRET-KEY-1"),
-    pair.recipient.startsWith("age1"),
+    pair.identity.startsWith("AGE-SECRET-KEY-PQ-1"),
+    pair.recipient.startsWith("age1pq1"),
     identityToRecipient(pair.identity) === pair.recipient,
+    info.isPostQuantum,
+    info.postQuantumStatus,
     hex,
     ciphertext[0] === 0x61,
     typeof Vael.getBuiltInModule("vael:age").generateKey,
@@ -840,7 +843,7 @@ try {
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(
         stdout(&output),
-        "true true true 000102ff80 true undefined\nTypeError false\nError VAEL_AGE_FORMAT\n"
+        "true true true true yes 000102ff80 true undefined\nTypeError false\nError VAEL_AGE_FORMAT\n"
     );
     assert_eq!(stderr(&output), "");
 }
@@ -851,7 +854,7 @@ fn a_local_module_named_age_is_not_shadowed() {
     project.write("age.js", "export const value = 7;\n");
     let file = project.write(
         "main.js",
-        "import { value } from \"./age.js\";\nimport { generateIdentity } from \"vael:age\";\nconsole.log(value, generateIdentity().identity.startsWith(\"AGE-SECRET-KEY-1\"));\n",
+        "import { value } from \"./age.js\";\nimport { generateIdentity } from \"vael:age\";\nconsole.log(value, generateIdentity().identity.startsWith(\"AGE-SECRET-KEY-PQ-1\"));\n",
     );
 
     let output = run_file(&file);

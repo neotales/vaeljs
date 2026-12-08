@@ -757,8 +757,30 @@ fn connect_validated(
 
     let config = ClientConfig::new();
     let mut transport = match options.trust {
-        TrustInner::Pin(pin) => {
-            config.connect(io, move |key| if *key == pin { Ok(()) } else { Err(()) })
+        TrustInner::Pin {
+            canonical_blob,
+            preferred_algorithms,
+        } => {
+            let mut kexinit = config.kexinit().clone();
+            for alg in preferred_algorithms.iter().rev() {
+                kexinit
+                    .server_host_key_algorithms
+                    .retain(|entry| entry != alg);
+                kexinit
+                    .server_host_key_algorithms
+                    .insert(0, (*alg).to_owned());
+            }
+            let config = ClientConfig::with_kexinit(kexinit);
+            config.connect_with_host_keys(io, move |key| {
+                let Ok(presented) = key.to_blob() else {
+                    return Err(());
+                };
+                if constant_time_eq(&presented, &canonical_blob) {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            })
         }
         TrustInner::KnownHosts(hosts) => {
             let now = SystemTime::now()
@@ -1029,6 +1051,17 @@ pub(crate) fn map_session_error(error: SessionError, deadline: Instant) -> SshEr
         }
         _ => SshError::Session,
     }
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 fn map_handshake_error(error: ClientHandshakeError, deadline: Instant) -> SshError {

@@ -1,11 +1,12 @@
-//! Synchronous binary age v1 encryption and decryption for `vael:age`.
+//! Synchronous binary age v1 encryption, decryption, and header inspection for `vael:age`.
 //!
-//! The age format, the X25519 recipient/identity handling, and the streaming
-//! payload are implemented by the Rust [`neotales_age`] crate, a direct
-//! implementation of age v1 (the same format as `age` and `rage`). This module
-//! defines the JavaScript-facing API, the X25519-only policy, the size bounds,
-//! the binary-only policy, and the error/code mapping. It is not a sandbox and
-//! it does not manage keys for the caller.
+//! The age format, the post-quantum hybrid ML-KEM-768 + X25519 and X25519
+//! recipient/identity handling, header inspection, and the streaming payload
+//! are implemented by the Rust [`neotales_age`] crate, a direct implementation
+//! of age v1 (the same format as `age` and `rage`). This module defines the
+//! JavaScript-facing API, the supported key-type policy (`mlkem768x25519` and
+//! `X25519`), the size bounds, the binary-only policy, and the error/code
+//! mapping. It is not a sandbox and it does not manage keys for the caller.
 //!
 //! # Backend decision
 //!
@@ -19,27 +20,33 @@
 //!
 //! # Interoperability
 //!
-//! [`encrypt`] returns a standard binary age v1 file encrypted to one X25519
-//! recipient. [`decrypt`] accepts standard binary age v1 files encrypted to
-//! X25519 recipients. ASCII armor, passphrase (scrypt) encryption, SSH keys,
-//! plugins, tagged HPKE recipients, and post-quantum recipients are **not**
-//! exposed, even though the backend can parse or produce some of them. A key
-//! that is valid age but not X25519, and that fits the key-text bound, is
-//! reported as [`AgeErrorCode::Unsupported`], never silently treated as an
-//! X25519 key. Key text above the bound is refused as an identity or recipient
-//! error before its kind is inspected. An armored file is reported as
-//! malformed. A standard `age` 1.3.2 command-line tool can decrypt output from
-//! this module, and this module decrypts its binary X25519 output; the tests
-//! include a fixture produced by that tool.
+//! [`encrypt`] returns a standard binary age v1 file encrypted to one
+//! ML-KEM-768 + X25519 (`age1pq1...`) or X25519 (`age1...`) recipient.
+//! [`decrypt`] accepts standard binary age v1 files encrypted to
+//! ML-KEM-768 + X25519 or X25519 recipients. [`inspect`] parses the header of
+//! a binary age v1 file without decrypting its payload and reports its stanza
+//! types and post-quantum status. ASCII armor, passphrase (scrypt) encryption,
+//! SSH keys, plugins, and tagged HPKE recipients (`p256tag*`,
+//! `mlkem768p256tag*`) are **not** exposed, even though the backend can parse
+//! or produce some of them. A key that is valid age but neither
+//! `mlkem768x25519` nor `X25519`, and that fits the key-text bound, is
+//! reported as [`AgeErrorCode::Unsupported`], never silently re-interpreted.
+//! Key text above the bound is refused as an identity or recipient error before
+//! its kind is inspected. An armored file is reported as malformed. A standard
+//! `age` 1.3.2 command-line tool can decrypt output from this module, and this
+//! module decrypts its binary X25519 and hybrid PQ output; the tests include
+//! fixtures produced by that tool and the C2SP/CCTV corpus.
 //!
 //! # Keys and memory
 //!
-//! [`generate_identity`] asks the backend for a new X25519 identity, which draws
-//! the secret from the operating system CSPRNG. The identity and recipient are
-//! returned as standard Bech32 text (`AGE-SECRET-KEY-1...` and `age1...`).
-//! [`identity_to_recipient`] derives the recipient from an identity. A
-//! caller-supplied identity or recipient is parsed, and only the X25519 kind is
-//! accepted.
+//! [`generate_identity`] asks the backend for a new post-quantum
+//! ML-KEM-768 + X25519 identity by default (`AGE-SECRET-KEY-PQ-1...` /
+//! `age1pq1...`), or a legacy X25519 identity (`AGE-SECRET-KEY-1...` /
+//! `age1...`) when explicitly requested via
+//! [`AgeGenerateAlgorithm::X25519`], drawing the secret from the operating
+//! system CSPRNG. [`identity_to_recipient`] derives the recipient from an
+//! identity. A caller-supplied identity or recipient is parsed, and only
+//! `mlkem768x25519` and `X25519` are accepted.
 //!
 //! This module does not promise zeroization. The identity string, plaintext,
 //! ciphertext, and intermediate key material are copied into Rust buffers and
@@ -107,12 +114,15 @@
 //! and one set of function objects. The module is available in every runtime;
 //! there is no secure-context or TLS gate.
 //!
-//! `generateIdentity()` takes no arguments and returns a fresh
-//! `{ identity, recipient }` object with two strings. `identityToRecipient()`
-//! takes one identity string and returns one recipient string. `encrypt()`
-//! takes a recipient string and a `Uint8Array` plaintext and returns a
-//! `Uint8Array` ciphertext. `decrypt()` takes an identity string and a
-//! `Uint8Array` ciphertext and returns a `Uint8Array` plaintext. Every function
+//! `generateIdentity(options?)` accepts an optional `{ algorithm }` object
+//! (defaulting to `"mlkem768x25519"`; `"x25519"` is also accepted) and returns
+//! a fresh `{ identity, recipient }` object with two strings.
+//! `identityToRecipient()` takes one identity string and returns one recipient
+//! string. `encrypt()` takes a recipient string and a `Uint8Array` plaintext
+//! and returns a `Uint8Array` ciphertext. `decrypt()` takes an identity string
+//! and a `Uint8Array` ciphertext and returns a `Uint8Array` plaintext.
+//! `inspect()` takes a `Uint8Array` ciphertext and returns header metadata
+//! without decrypting the payload. Every function
 //! is synchronous and returns no `Promise`; a call does its work on the thread
 //! that runs the realm, so a large payload blocks that thread until the call
 //! returns. There is no callback form and none is reserved; a later asynchronous
@@ -129,12 +139,12 @@
 //!
 //! # Scope
 //!
-//! This slice implements only [`generate_identity`],
-//! [`identity_to_recipient`], [`encrypt`], and [`decrypt`], for X25519 and
-//! binary age v1. It is not a general age command, a key store, a key
+//! This slice implements [`generate_identity`], [`identity_to_recipient`],
+//! [`encrypt`], [`decrypt`], and [`inspect`], for `mlkem768x25519`, `X25519`,
+//! and binary age v1. It is not a general age command, a key store, a key
 //! management system, or an age plugin host. It does not read or write files,
 //! does not provide ASCII armor, does not accept passphrases, SSH keys, plugins,
-//! tagged P-256 recipients, or post-quantum recipients, and is not a permission
+//! or tagged P-256 recipients, and is not a permission
 //! or isolation boundary. Asynchronous APIs are future work; nothing here wraps
 //! blocking work in an already-settled `Promise` to look async, because that
 //! would be a fake asynchronous API.
@@ -142,10 +152,12 @@
 use std::io::{self, Cursor, Write};
 use std::slice;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD_NO_PAD;
 use deno_core::op2;
 use deno_core::v8;
 use neotales_age::AgeError as AgeCrateError;
-use neotales_age::{AgeFile, AgeIdentity, AgeKey, AgeReadOptions, AgeRecipient};
+use neotales_age::{AgeFile, AgeIdentity, AgeKey, AgeReadOptions, AgeRecipient, PostQuantumStatus};
 
 /// Largest plaintext accepted by the public module.
 pub(crate) const MAX_PLAINTEXT_BYTES: usize = 8 * 1024 * 1024;
@@ -156,7 +168,7 @@ pub(crate) const MAX_PLAINTEXT_BYTES: usize = 8 * 1024 * 1024;
 /// external age file with a much larger header can exceed it.
 pub(crate) const MAX_CIPHERTEXT_BYTES: usize = MAX_PLAINTEXT_BYTES + 1024 * 1024;
 /// Longest identity or recipient text accepted, in UTF-8 bytes, before trimming.
-pub(crate) const MAX_KEY_TEXT_BYTES: usize = 512;
+pub(crate) const MAX_KEY_TEXT_BYTES: usize = 4096;
 /// Largest textual age header accepted, including the footer.
 pub(crate) const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// Largest number of recipient stanzas accepted in one header.
@@ -199,16 +211,16 @@ impl Default for AgeLimits {
 /// Stable machine-readable failure category.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AgeErrorCode {
-    /// An argument is not a string or a `Uint8Array`.
+    /// An argument has the wrong type, shape, or value.
     Type,
-    /// The identity text is not a valid age X25519 identity.
+    /// The identity text is not a valid age identity.
     Identity,
-    /// The recipient text is not a valid age X25519 recipient, or its X25519
+    /// The recipient text is not a valid age recipient, or its X25519
     /// public key is a low-order point.
     Recipient,
-    /// The key is valid age but not X25519 and fits the key-text bound. Other
-    /// unsupported formats have their own code; an armored file is
-    /// [`AgeErrorCode::Format`].
+    /// The key is valid age but not `mlkem768x25519` or `X25519` and fits the
+    /// key-text bound. Other unsupported formats have their own code; an
+    /// armored file is [`AgeErrorCode::Format`].
     Unsupported,
     /// The file is truncated, names an unknown format, or is otherwise
     /// malformed. Passphrase-encrypted files are reported here.
@@ -280,11 +292,11 @@ impl AgeError {
     /// A fixed message. It never contains input bytes.
     pub(crate) fn message(self) -> &'static str {
         match self.code {
-            AgeErrorCode::Type => "expected a string or a Uint8Array",
-            AgeErrorCode::Identity => "identity must be a valid age X25519 identity",
-            AgeErrorCode::Recipient => "recipient must be a valid age X25519 recipient",
+            AgeErrorCode::Type => "invalid argument type or option",
+            AgeErrorCode::Identity => "identity must be a valid age identity",
+            AgeErrorCode::Recipient => "recipient must be a valid age recipient",
             AgeErrorCode::Unsupported => {
-                "unsupported age key type or file format; this module supports X25519 and binary age v1 only"
+                "unsupported age key type or file format; this module supports mlkem768x25519, X25519, and binary age v1 only"
             }
             AgeErrorCode::Format => "malformed, truncated, or unsupported age file",
             AgeErrorCode::IdentityMismatch => "no supplied identity matches this age file",
@@ -340,7 +352,30 @@ impl Write for BoundedVec {
     }
 }
 
-/// Parse an X25519 identity, rejecting other valid age key kinds.
+/// Algorithm selection for [`generate_identity_with_algorithm`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum AgeGenerateAlgorithm {
+    /// Post-quantum hybrid ML-KEM-768 + X25519 (`age1pq1...` / `AGE-SECRET-KEY-PQ-1...`).
+    #[default]
+    MlKem768X25519,
+    /// Legacy classical X25519 (`age1...` / `AGE-SECRET-KEY-1...`).
+    X25519,
+}
+
+/// Metadata parsed from a binary age v1 header without decrypting the payload.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct AgeHeaderInspection {
+    pub(crate) post_quantum_status: &'static str,
+    pub(crate) is_post_quantum: bool,
+    pub(crate) stanza_types: Vec<String>,
+    pub(crate) stanza_count: usize,
+}
+
+fn is_supported_kind(kind: &str) -> bool {
+    matches!(kind, "mlkem768x25519" | "X25519")
+}
+
+/// Parse an `mlkem768x25519` or `X25519` identity, rejecting other valid age key kinds.
 ///
 /// `text` is trimmed at the ends. The length bound is checked before trimming so
 /// a huge padded string is refused before it is copied further.
@@ -350,35 +385,51 @@ fn parse_identity(text: &str) -> Result<AgeIdentity, AgeError> {
     }
     let identity = AgeIdentity::from_private_key(text.trim())
         .map_err(|_| AgeError::new(AgeErrorCode::Identity))?;
-    if identity.kind() != "X25519" {
+    if !is_supported_kind(identity.kind()) {
         return Err(AgeError::new(AgeErrorCode::Unsupported));
     }
     Ok(identity)
 }
 
-/// Parse an X25519 recipient, rejecting other valid age key kinds.
+/// Parse an `mlkem768x25519` or `X25519` recipient, rejecting other valid age key kinds.
 fn parse_recipient(text: &str) -> Result<AgeRecipient, AgeError> {
     if text.len() > MAX_KEY_TEXT_BYTES {
         return Err(AgeError::new(AgeErrorCode::Recipient));
     }
     let recipient = AgeRecipient::from_public_key(text.trim())
         .map_err(|_| AgeError::new(AgeErrorCode::Recipient))?;
-    if recipient.kind() != "X25519" {
+    if !is_supported_kind(recipient.kind()) {
         return Err(AgeError::new(AgeErrorCode::Unsupported));
     }
     Ok(recipient)
 }
 
-/// Generate a new X25519 identity and its recipient.
+/// Generate a new post-quantum ML-KEM-768 + X25519 identity and its recipient.
 ///
 /// The backend draws the secret from the operating system CSPRNG and returns
 /// [`neotales_age::AgeError::Random`] if it fails; it does not panic.
+#[allow(dead_code)]
 pub(crate) fn generate_identity() -> Result<(String, String), AgeError> {
-    let key = AgeKey::generate().map_err(map_random_error)?;
+    generate_identity_with_algorithm(AgeGenerateAlgorithm::default())
+}
+
+/// Generate a new identity and its recipient for the chosen algorithm.
+pub(crate) fn generate_identity_with_algorithm(
+    algorithm: AgeGenerateAlgorithm,
+) -> Result<(String, String), AgeError> {
+    let key = match algorithm {
+        AgeGenerateAlgorithm::MlKem768X25519 => AgeKey::generate(),
+        AgeGenerateAlgorithm::X25519 =>
+        {
+            #[allow(deprecated)]
+            AgeKey::generate_x25519()
+        }
+    }
+    .map_err(map_random_error)?;
     Ok((key.private_key, key.public_key))
 }
 
-/// Derive the X25519 recipient for an identity.
+/// Derive the recipient for an `mlkem768x25519` or `X25519` identity.
 pub(crate) fn identity_to_recipient(identity: &str) -> Result<String, AgeError> {
     let identity = parse_identity(identity)?;
     let recipient = identity
@@ -389,7 +440,7 @@ pub(crate) fn identity_to_recipient(identity: &str) -> Result<String, AgeError> 
         .map_err(|_| AgeError::new(AgeErrorCode::Internal))
 }
 
-/// Encrypt `plaintext` to one X25519 recipient as a binary age v1 file.
+/// Encrypt `plaintext` to one `mlkem768x25519` or `X25519` recipient as a binary age v1 file.
 ///
 /// Inputs are checked before allocation. The writer enforces
 /// [`AgeLimits::max_ciphertext`] while the backend streams the header and
@@ -431,6 +482,16 @@ pub(crate) fn decrypt(
         // but armor has a different expansion profile and is not promised here.
         return Err(AgeError::new(AgeErrorCode::Format));
     }
+    // Defense-in-depth for `neotales-age` 0.0.0-alpha.5. Its `mlkem768x25519`
+    // decapsulation delegates to `hpke`/`x-wing` 0.1.1, which does not reject a
+    // non-contributory X25519 share: a low-order `enc[1088..1120]` yields an
+    // all-zero X25519 shared secret instead of a header failure. age/C2SP
+    // requires the failure, so pre-screen the header bytes and report it as a
+    // format error before the backend sees the file. The backend still owns all
+    // remaining validation and authentication.
+    if header_has_low_order_mlkem768x25519_share(&ciphertext) {
+        return Err(AgeError::new(AgeErrorCode::Format));
+    }
     let options = AgeReadOptions {
         max_header_bytes: MAX_HEADER_BYTES,
         max_stanzas: MAX_STANZAS,
@@ -443,25 +504,179 @@ pub(crate) fn decrypt(
         // backend reports it as "no matching identity"; inspect the header so
         // the caller gets a format/unsupported signal rather than a misleading
         // identity mismatch.
-        Err(AgeCrateError::NoMatchingIdentity) if header_is_scrypt(&ciphertext) => {
+        Err(AgeCrateError::NoMatchingIdentity) if header_is_scrypt(&ciphertext, options) => {
             Err(AgeError::new(AgeErrorCode::Format))
         }
         Err(error) => Err(map_decrypt_error(error)),
     }
 }
 
+/// Inspect a binary age v1 header without decrypting the payload.
+pub(crate) fn inspect(
+    ciphertext: Vec<u8>,
+    limits: AgeLimits,
+) -> Result<AgeHeaderInspection, AgeError> {
+    if ciphertext.len() > limits.max_ciphertext {
+        return Err(AgeError::limit());
+    }
+    if !ciphertext.starts_with(BINARY_MAGIC) {
+        return Err(AgeError::new(AgeErrorCode::Format));
+    }
+    let options = AgeReadOptions {
+        max_header_bytes: MAX_HEADER_BYTES,
+        max_stanzas: MAX_STANZAS,
+        max_stanza_body_bytes: MAX_STANZA_BODY_BYTES,
+        max_payload_bytes: limits.max_plaintext,
+    };
+    let inspection =
+        AgeFile::inspect_with_options(&ciphertext, options).map_err(map_decrypt_error)?;
+    let (post_quantum_status, is_post_quantum) = match inspection.post_quantum {
+        PostQuantumStatus::Yes => ("yes", true),
+        PostQuantumStatus::No => ("no", false),
+        PostQuantumStatus::Unknown => ("unknown", false),
+    };
+    let stanza_count = inspection.stanza_types.len();
+    Ok(AgeHeaderInspection {
+        post_quantum_status,
+        is_post_quantum,
+        stanza_types: inspection.stanza_types,
+        stanza_count,
+    })
+}
+
 /// Whether the parsed header contains a scrypt stanza.
 ///
 /// Called only after an identity mismatch, so the extra header parse is not on
-/// the success path. A header that cannot be extracted is not reported as
+/// the success path. A header that cannot be inspected is not reported as
 /// scrypt; the original identity-mismatch result stands.
-fn header_is_scrypt(ciphertext: &[u8]) -> bool {
-    let Ok(header) = AgeFile::extract_header(ciphertext) else {
+fn header_is_scrypt(ciphertext: &[u8], options: AgeReadOptions) -> bool {
+    AgeFile::inspect_with_options(ciphertext, options)
+        .is_ok_and(|inspection| inspection.stanza_types.iter().any(|kind| kind == "scrypt"))
+}
+
+/// The seven Curve25519 u-coordinates of order dividing 8 that fit in 32 bytes.
+///
+/// X25519 clears bit 255 of its 32-byte input before it treats it as a field
+/// element (RFC 7748 §5), so `u[31] |= 0x80` is the same point as `u` with the
+/// bit clear. These are the canonical little-endian encodings (bit 255 clear) of
+/// the low-order points listed at <https://cr.yp.to/ecdh.html>; they are the same
+/// seven values as `curve25519_dalek::constants::X25519_LOW_ORDER_POINTS`.
+///
+/// The clamped X25519 scalar is a multiple of 8, and each of these points has
+/// order dividing 8, so multiplying by it yields the all-zero output. age forbids
+/// that for the X25519 share of an `mlkem768x25519` stanza, so a share equal to
+/// one of these (after masking bit 255) is a header failure.
+///
+/// The commonly cited twelve encodings are these five residues (`0`, `1`, the
+/// two order-8 points, and `p - 1`) plus their `p + x` duplicates. Because
+/// `p = 2^255 - 19`, `p + x < 2^255` only when `x < 19`, and the only low-order
+/// residues below 19 are `0` and `1`. So the complete set of 32-byte inputs that
+/// decode to a low-order point is exactly these seven: `0`, `1`, `A`, `B`,
+/// `p - 1`, `p`, and `p + 1`.
+const LOW_ORDER_X25519_SHARES: [[u8; 32]; 7] = [
+    // 0
+    [0x00; 32],
+    // 1
+    [
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ],
+    // 325606250916557431795983626356110631294008115727848805560023387167927233504
+    [
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
+        0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
+        0xb8, 0x00,
+    ],
+    // 39382357235489614581723060781553021112529911719440698176882885853963445705823
+    [
+        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef,
+        0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f,
+        0x11, 0x57,
+    ],
+    // p - 1 = 2^255 - 20
+    [
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+    // p = 2^255 - 19
+    [
+        0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+    // p + 1 = 2^255 - 18
+    [
+        0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+];
+
+/// Whether a 32-byte X25519 share is a Curve25519 low-order point.
+///
+/// Bit 255 is masked first, exactly as X25519 does before using the input as a
+/// field element, so the `u[31] |= 0x80` encodings of the same points are caught
+/// too. Every candidate is compared over all 32 bytes and the results are OR'd
+/// together with no early return; the shares are public header bytes, but a
+/// fixed-cost comparison is simple to reason about and cannot be shortcut by an
+/// unusual input.
+fn is_low_order_x25519_share(share: &[u8; 32]) -> bool {
+    let mut masked = *share;
+    masked[31] &= 0x7f;
+    let mut matched = 0u8;
+    for candidate in &LOW_ORDER_X25519_SHARES {
+        let mut diff = 0u8;
+        for (left, right) in masked.iter().zip(candidate.iter()) {
+            diff |= left ^ right;
+        }
+        // `diff == 0` iff this candidate matches; fold it into `matched` without
+        // an early exit.
+        matched |= u8::from(diff == 0);
+    }
+    matched != 0
+}
+
+/// Whether a binary age header carries an `mlkem768x25519` stanza whose trailing
+/// 32-byte X25519 share (`enc[1088..1120]`) is a low-order point.
+///
+/// `enc` for `mlkem768x25519` is 1120 bytes: a 1088-byte ML-KEM-768 ciphertext
+/// followed by the 32-byte X25519 ephemeral share (C2SP age). The header is
+/// scanned line by line up to [`MAX_HEADER_BYTES`]; the leading `---` MAC line
+/// ends the stanza region, so the binary payload is never inspected. A line that
+/// is not a well-formed `-> mlkem768x25519 <base64>` stanza, or whose `enc` is
+/// not 1120 bytes of unpadded standard base64, is left for the backend to
+/// reject: this scan only pre-filters the one disallowed public input and must
+/// not turn an unrelated malformed header into a different error.
+fn header_has_low_order_mlkem768x25519_share(ciphertext: &[u8]) -> bool {
+    let Some(header) = ciphertext.strip_prefix(BINARY_MAGIC) else {
         return false;
     };
-    header
-        .split(|byte| *byte == b'\n')
-        .any(|line| line == b"-> scrypt" || line.starts_with(b"-> scrypt "))
+    let scan = &header[..header.len().min(MAX_HEADER_BYTES)];
+    for line in scan.split(|&byte| byte == b'\n') {
+        if line.starts_with(b"---") {
+            break;
+        }
+        let Some(argument) = line.strip_prefix(b"-> mlkem768x25519 ") else {
+            continue;
+        };
+        let Ok(argument) = std::str::from_utf8(argument) else {
+            continue;
+        };
+        let Ok(enc) = STANDARD_NO_PAD.decode(argument) else {
+            continue;
+        };
+        if enc.len() != 1120 {
+            continue;
+        }
+        let mut share = [0u8; 32];
+        share.copy_from_slice(&enc[1088..1120]);
+        if is_low_order_x25519_share(&share) {
+            return true;
+        }
+    }
+    false
 }
 
 fn map_random_error(error: AgeCrateError) -> AgeError {
@@ -725,11 +940,184 @@ fn identity_outcome<'s>(
     object.into()
 }
 
+fn plain_object_prototype<'s>(
+    scope: &v8::PinScope<'s, '_>,
+) -> Result<v8::Local<'s, v8::Value>, AgeError> {
+    let key =
+        v8::String::new(scope, "Object").ok_or_else(|| AgeError::new(AgeErrorCode::Internal))?;
+    let global = scope.get_current_context().global(scope);
+    let constructor_value = global
+        .get(scope, key.into())
+        .ok_or_else(|| AgeError::new(AgeErrorCode::Type))?;
+    let constructor = v8::Local::<v8::Object>::try_from(constructor_value)
+        .map_err(|_| AgeError::new(AgeErrorCode::Type))?;
+    let prototype_key =
+        v8::String::new(scope, "prototype").ok_or_else(|| AgeError::new(AgeErrorCode::Internal))?;
+    constructor
+        .get(scope, prototype_key.into())
+        .ok_or_else(|| AgeError::new(AgeErrorCode::Type))
+}
+
+fn own_descriptor_field<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    descriptor: v8::Local<'s, v8::Object>,
+    name: &str,
+) -> Result<Option<v8::Local<'s, v8::Value>>, AgeError> {
+    let key = v8::String::new(scope, name).ok_or_else(|| AgeError::new(AgeErrorCode::Internal))?;
+    if descriptor.has_own_property(scope, key.into()) != Some(true) {
+        return Ok(None);
+    }
+    descriptor
+        .get(scope, key.into())
+        .map(Some)
+        .ok_or_else(|| AgeError::new(AgeErrorCode::Type))
+}
+
+fn own_descriptor_boolean(
+    scope: &v8::PinScope<'_, '_>,
+    descriptor: v8::Local<'_, v8::Object>,
+    name: &str,
+) -> Result<bool, AgeError> {
+    match own_descriptor_field(scope, descriptor, name)? {
+        Some(value) => Ok(value.is_true()),
+        None => Ok(false),
+    }
+}
+
+fn parse_generate_options<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Result<AgeGenerateAlgorithm, AgeError> {
+    if value.is_undefined() {
+        return Ok(AgeGenerateAlgorithm::default());
+    }
+    if !value.is_object() || value.is_proxy() || value.is_array() || value.is_function() {
+        return Err(AgeError::new(AgeErrorCode::Type));
+    }
+    let object =
+        v8::Local::<v8::Object>::try_from(value).map_err(|_| AgeError::new(AgeErrorCode::Type))?;
+    let Some(prototype) = object.get_prototype(scope) else {
+        return Err(AgeError::new(AgeErrorCode::Type));
+    };
+    if !prototype.is_null() && prototype != plain_object_prototype(scope)? {
+        return Err(AgeError::new(AgeErrorCode::Type));
+    }
+
+    let args = v8::GetPropertyNamesArgs {
+        mode: v8::KeyCollectionMode::OwnOnly,
+        property_filter: v8::PropertyFilter::ALL_PROPERTIES,
+        index_filter: v8::IndexFilter::IncludeIndices,
+        key_conversion: v8::KeyConversionMode::ConvertToString,
+    };
+    let Some(names) = object.get_own_property_names(scope, args) else {
+        return Err(AgeError::new(AgeErrorCode::Type));
+    };
+
+    let mut algorithm = AgeGenerateAlgorithm::default();
+    for index in 0..names.length() {
+        let Some(name_value) = names.get_index(scope, index) else {
+            return Err(AgeError::new(AgeErrorCode::Type));
+        };
+        if name_value.is_symbol() {
+            return Err(AgeError::new(AgeErrorCode::Type));
+        }
+        let Ok(name) = v8::Local::<v8::Name>::try_from(name_value) else {
+            return Err(AgeError::new(AgeErrorCode::Type));
+        };
+        let Some(descriptor_value) = object.get_own_property_descriptor(scope, name) else {
+            return Err(AgeError::new(AgeErrorCode::Type));
+        };
+        let Ok(descriptor) = v8::Local::<v8::Object>::try_from(descriptor_value) else {
+            return Err(AgeError::new(AgeErrorCode::Type));
+        };
+        if !own_descriptor_boolean(scope, descriptor, "enumerable")? {
+            return Err(AgeError::new(AgeErrorCode::Type));
+        }
+        if own_descriptor_field(scope, descriptor, "get")?.is_some()
+            || own_descriptor_field(scope, descriptor, "set")?.is_some()
+        {
+            return Err(AgeError::new(AgeErrorCode::Type));
+        }
+        let Ok(key_str) = v8::Local::<v8::String>::try_from(name_value) else {
+            return Err(AgeError::new(AgeErrorCode::Type));
+        };
+        let key = key_str.to_rust_string_lossy(scope);
+        if key != "algorithm" {
+            return Err(AgeError::new(AgeErrorCode::Type));
+        }
+        let Some(field_value) = own_descriptor_field(scope, descriptor, "value")? else {
+            return Err(AgeError::new(AgeErrorCode::Type));
+        };
+        if field_value.is_undefined() {
+            continue;
+        }
+        let Ok(alg_str) = v8::Local::<v8::String>::try_from(field_value) else {
+            return Err(AgeError::new(AgeErrorCode::Type));
+        };
+        if alg_str.utf8_length(scope) > 32 {
+            return Err(AgeError::new(AgeErrorCode::Type));
+        }
+        algorithm = match alg_str.to_rust_string_lossy(scope).as_str() {
+            "mlkem768x25519" => AgeGenerateAlgorithm::MlKem768X25519,
+            "x25519" => AgeGenerateAlgorithm::X25519,
+            _ => return Err(AgeError::new(AgeErrorCode::Type)),
+        };
+    }
+    Ok(algorithm)
+}
+
+/// Turn an age header inspection into `{ ok: true, value }` or a failure.
+fn inspection_outcome<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    result: Result<AgeHeaderInspection, AgeError>,
+) -> v8::Local<'s, v8::Value> {
+    let object = response(scope);
+    match result {
+        Ok(inspection) => {
+            let value = response(scope);
+            set_string(
+                scope,
+                value,
+                "postQuantumStatus",
+                inspection.post_quantum_status,
+            );
+            set(
+                scope,
+                value,
+                "isPostQuantum",
+                v8::Boolean::new(scope, inspection.is_post_quantum).into(),
+            );
+            let mut stanza_items = Vec::with_capacity(inspection.stanza_types.len());
+            for stanza_type in &inspection.stanza_types {
+                let Some(item) = v8::String::new(scope, stanza_type) else {
+                    set_failure(scope, object, AgeError::new(AgeErrorCode::Internal));
+                    return object.into();
+                };
+                stanza_items.push(item.into());
+            }
+            let stanzas = v8::Array::new_with_elements(scope, &stanza_items);
+            set(scope, value, "stanzaTypes", stanzas.into());
+            set(
+                scope,
+                value,
+                "stanzaCount",
+                v8::Number::new(scope, inspection.stanza_count as f64).into(),
+            );
+            set(scope, object, "ok", v8::Boolean::new(scope, true).into());
+            set(scope, object, "value", value.into());
+        }
+        Err(error) => set_failure(scope, object, error),
+    }
+    object.into()
+}
+
 #[op2]
 fn op_vael_age_generate_identity<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    options: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
-    identity_outcome(scope, generate_identity())
+    let result = parse_generate_options(scope, options).and_then(generate_identity_with_algorithm);
+    identity_outcome(scope, result)
 }
 
 #[op2]
@@ -780,15 +1168,33 @@ fn op_vael_age_decrypt<'s, 'i>(
     bytes_outcome(scope, result)
 }
 
+#[op2]
+fn op_vael_age_inspect<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    ciphertext: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let result = (|| {
+        let limits = AgeLimits::default();
+        let ciphertext = checked_view(scope, ciphertext)?;
+        if ciphertext.length > limits.max_ciphertext {
+            return Err(AgeError::limit());
+        }
+        let ciphertext = copy_view(&ciphertext)?;
+        inspect(ciphertext, limits)
+    })();
+    inspection_outcome(scope, result)
+}
+
 deno_core::extension!(
     vaeljs_age,
     ops = [
         op_vael_age_generate_identity,
         op_vael_age_identity_to_recipient,
         op_vael_age_encrypt,
-        op_vael_age_decrypt
+        op_vael_age_decrypt,
+        op_vael_age_inspect
     ],
-    docs = "Synchronous binary age v1 X25519 ops behind `Vael.getBuiltInModule(\"vael:age\")`."
+    docs = "Synchronous binary age v1 ops behind `Vael.getBuiltInModule(\"vael:age\")`."
 );
 
 #[cfg(test)]
@@ -852,13 +1258,36 @@ mod tests {
             identity_to_recipient(&first_identity).unwrap(),
             first_recipient
         );
-        assert!(first_identity.starts_with("AGE-SECRET-KEY-1"));
-        assert!(first_recipient.starts_with("age1"));
+        assert!(first_identity.starts_with("AGE-SECRET-KEY-PQ-1"));
+        assert!(first_recipient.starts_with("age1pq1"));
         let ciphertext = encrypt(&first_recipient, b"hello".to_vec(), default_limits()).unwrap();
         assert!(ciphertext.starts_with(BINARY_MAGIC));
+        let inspection = inspect(ciphertext.clone(), default_limits()).unwrap();
+        assert_eq!(inspection.post_quantum_status, "yes");
+        assert!(inspection.is_post_quantum);
+        assert_eq!(inspection.stanza_types, vec!["mlkem768x25519".to_owned()]);
+        assert_eq!(inspection.stanza_count, 1);
         assert_eq!(
             decrypt(&first_identity, ciphertext, default_limits()).unwrap(),
             b"hello"
+        );
+
+        let (x_identity, x_recipient) =
+            generate_identity_with_algorithm(AgeGenerateAlgorithm::X25519).unwrap();
+        assert!(x_identity.starts_with("AGE-SECRET-KEY-1"));
+        assert!(x_recipient.starts_with("age1"));
+        assert!(!x_recipient.starts_with("age1pq1"));
+        assert_eq!(identity_to_recipient(&x_identity).unwrap(), x_recipient);
+        let x_ciphertext =
+            encrypt(&x_recipient, b"hello-x25519".to_vec(), default_limits()).unwrap();
+        let x_inspection = inspect(x_ciphertext.clone(), default_limits()).unwrap();
+        assert_eq!(x_inspection.post_quantum_status, "no");
+        assert!(!x_inspection.is_post_quantum);
+        assert_eq!(x_inspection.stanza_types, vec!["X25519".to_owned()]);
+        assert_eq!(x_inspection.stanza_count, 1);
+        assert_eq!(
+            decrypt(&x_identity, x_ciphertext, default_limits()).unwrap(),
+            b"hello-x25519"
         );
     }
 
@@ -1049,7 +1478,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_and_non_x25519_keys_are_rejected() {
+    fn invalid_and_unsupported_keys_are_rejected() {
         for bad in [
             "",
             "not-a-key",
@@ -1074,34 +1503,28 @@ mod tests {
             AgeErrorCode::Identity
         );
 
-        // A valid post-quantum key pair is valid age, but this slice is
-        // X25519-only and must say so instead of parsing it as X25519. The
-        // hybrid identity text is inside the key-text bound and is reported as
-        // unsupported. The hybrid public key is longer than the key-text bound,
-        // so it is refused as recipient text before its kind can be inspected;
-        // either error is a refusal, never an X25519 interpretation.
+        // A valid post-quantum hybrid key pair is supported and roundtrips.
         let hybrid = AgeKey::generate_hybrid().unwrap();
+        assert!(hybrid.public_key.len() <= MAX_KEY_TEXT_BYTES);
         assert_eq!(
-            identity_to_recipient(&hybrid.private_key)
+            identity_to_recipient(&hybrid.private_key).unwrap(),
+            hybrid.public_key
+        );
+        let hybrid_ct = encrypt(&hybrid.public_key, b"pq".to_vec(), default_limits()).unwrap();
+        assert_eq!(
+            decrypt(&hybrid.private_key, hybrid_ct, default_limits()).unwrap(),
+            b"pq"
+        );
+
+        // Other valid age recipient kinds (e.g. tagged P-256) remain unsupported.
+        const TAGGED_RECIPIENT: &str =
+            "age1tag1qt8lw0ual6avlwmwatk888yqnmdamm7xfd0wak53ut6elz5c4swx2yqdj4e";
+        assert_eq!(
+            encrypt(TAGGED_RECIPIENT, b"x".to_vec(), default_limits())
                 .unwrap_err()
                 .code(),
             AgeErrorCode::Unsupported
         );
-        // `decrypt` parses the identity before the file, so a valid non-X25519
-        // identity is reported as unsupported even for an empty ciphertext.
-        assert_eq!(
-            decrypt(&hybrid.private_key, Vec::new(), default_limits())
-                .unwrap_err()
-                .code(),
-            AgeErrorCode::Unsupported
-        );
-        assert!(hybrid.public_key.len() > MAX_KEY_TEXT_BYTES);
-        assert!(matches!(
-            encrypt(&hybrid.public_key, b"x".to_vec(), default_limits())
-                .unwrap_err()
-                .code(),
-            AgeErrorCode::Recipient | AgeErrorCode::Unsupported
-        ));
     }
 
     #[test]
@@ -1112,12 +1535,11 @@ mod tests {
         // not as an internal failure.
         const LOW_ORDER_RECIPIENT: &str =
             "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq5cu47z";
-        assert_eq!(
-            AgeRecipient::from_x25519_bytes([0u8; 32])
-                .to_public_key()
-                .unwrap(),
-            LOW_ORDER_RECIPIENT
-        );
+        #[allow(deprecated)]
+        let low_order_encoded = AgeRecipient::from_x25519_bytes([0u8; 32])
+            .to_public_key()
+            .unwrap();
+        assert_eq!(low_order_encoded, LOW_ORDER_RECIPIENT);
         assert_eq!(
             encrypt(LOW_ORDER_RECIPIENT, b"x".to_vec(), default_limits())
                 .unwrap_err()
@@ -1133,11 +1555,124 @@ mod tests {
     }
 
     #[test]
+    fn low_order_x25519_shares_are_detected() {
+        // The seven canonical little-endian low-order points (bit 255 clear),
+        // independently transcribed from <https://cr.yp.to/ecdh.html>. Every
+        // X25519 scalar times one of these is the all-zero output; verified
+        // against the RFC 7748 ladder and matching
+        // `curve25519_dalek::constants::X25519_LOW_ORDER_POINTS`.
+        let points: [[u8; 32]; 7] = [
+            // 0
+            [0x00; 32],
+            // 1
+            [
+                0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00,
+            ],
+            // 325606250916557431795983626356110631294008115727848805560023387167927233504
+            [
+                0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+                0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+                0x5f, 0x49, 0xb8, 0x00,
+            ],
+            // 39382357235489614581723060781553021112529911719440698176882885853963445705823
+            [
+                0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83,
+                0xef, 0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd,
+                0xd0, 0x9f, 0x11, 0x57,
+            ],
+            // p - 1
+            [
+                0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0x7f,
+            ],
+            // p
+            [
+                0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0x7f,
+            ],
+            // p + 1
+            [
+                0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0x7f,
+            ],
+        ];
+        for point in points {
+            assert!(
+                is_low_order_x25519_share(&point),
+                "missed low-order point {point:02x?}"
+            );
+            // X25519 ignores bit 255, so the same point with the top bit set
+            // must be recognized too.
+            let mut high_bit = point;
+            high_bit[31] |= 0x80;
+            assert!(
+                is_low_order_x25519_share(&high_bit),
+                "missed high-bit low-order point {high_bit:02x?}"
+            );
+        }
+
+        // The `hybrid` CCTV vector's share is an ordinary point; it must not be
+        // mistaken for a low-order one.
+        let ordinary =
+            decode_hex("4c4885d32a6aafe6e9bdca973720952692fb3aec0f755c0f2fb29011b1433827");
+        let mut share = [0u8; 32];
+        share.copy_from_slice(&ordinary);
+        assert!(!is_low_order_x25519_share(&share));
+        let mut two = [0u8; 32];
+        two[0] = 0x02;
+        assert!(!is_low_order_x25519_share(&two));
+    }
+
+    #[test]
+    fn low_order_hybrid_share_is_a_header_failure() {
+        let low_order_enc = vec![0u8; 1120]; // trailing X25519 share is 0
+        let mut header = Vec::new();
+        header.extend_from_slice(BINARY_MAGIC);
+        header.extend_from_slice(b"-> mlkem768x25519 ");
+        header.extend_from_slice(STANDARD_NO_PAD.encode(&low_order_enc).as_bytes());
+        header.extend_from_slice(b"\n--- 0000\n");
+        assert!(header_has_low_order_mlkem768x25519_share(&header));
+
+        // A normal share in the same position is not rejected.
+        let mut ordinary_enc = vec![0u8; 1120];
+        ordinary_enc[1088..].copy_from_slice(&decode_hex(
+            "4c4885d32a6aafe6e9bdca973720952692fb3aec0f755c0f2fb29011b1433827",
+        ));
+        let mut ordinary_header = Vec::new();
+        ordinary_header.extend_from_slice(BINARY_MAGIC);
+        ordinary_header.extend_from_slice(b"-> mlkem768x25519 ");
+        ordinary_header.extend_from_slice(STANDARD_NO_PAD.encode(&ordinary_enc).as_bytes());
+        ordinary_header.extend_from_slice(b"\n--- 0000\n");
+        assert!(!header_has_low_order_mlkem768x25519_share(&ordinary_header));
+
+        // The payload after the `---` line is not header, even if it contains a
+        // stanza-shaped line with a low-order share.
+        let mut payload_trap = ordinary_header.clone();
+        payload_trap.extend_from_slice(b"-> mlkem768x25519 ");
+        payload_trap.extend_from_slice(STANDARD_NO_PAD.encode(&low_order_enc).as_bytes());
+        payload_trap.push(b'\n');
+        assert!(!header_has_low_order_mlkem768x25519_share(&payload_trap));
+
+        // A stanza whose `enc` is not 1120 bytes is left to the backend.
+        let mut short_header = Vec::new();
+        short_header.extend_from_slice(BINARY_MAGIC);
+        short_header.extend_from_slice(b"-> mlkem768x25519 ");
+        short_header.extend_from_slice(STANDARD_NO_PAD.encode([0u8; 1088]).as_bytes());
+        short_header.extend_from_slice(b"\n--- 0000\n");
+        assert!(!header_has_low_order_mlkem768x25519_share(&short_header));
+    }
+
+    #[test]
     fn small_limits_are_checked_at_the_boundary() {
         let (identity, recipient) = generate_identity().unwrap();
         let limits = AgeLimits {
             max_plaintext: 16,
-            max_ciphertext: 1024,
+            max_ciphertext: 4096,
         };
 
         let ciphertext = encrypt(&recipient, vec![0u8; 16], limits).unwrap();
@@ -1167,7 +1702,7 @@ mod tests {
                 ciphertext,
                 AgeLimits {
                     max_plaintext: 15,
-                    max_ciphertext: 1024,
+                    max_ciphertext: 4096,
                 }
             )
             .unwrap_err()

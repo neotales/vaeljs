@@ -74,11 +74,13 @@ pub const DEFAULT_SFTP_TIMEOUT_MS: u64 = 60_000;
 /// Largest accepted `sftpTimeoutMs`.
 pub const MAX_SFTP_TIMEOUT_MS: u64 = 600_000;
 
-/// Largest accepted host-key pin blob, in bytes.
+/// Largest accepted host-key pin blob, in bytes (16 KiB).
 ///
-/// An Ed25519 blob is 51 bytes. This bound covers the complete SSH string
-/// encoding without accepting an arbitrarily large buffer.
-pub const MAX_HOST_KEY_BYTES: usize = 1024;
+/// Covers classical keys (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-nistp*`),
+/// pure ML-DSA keys, and OpenSSH 10.6+ composite PQ host keys
+/// (`ssh-mldsa44-ed25519`, `ssh-mldsa87-p384`) without accepting an
+/// arbitrarily large buffer.
+pub const MAX_HOST_KEY_BYTES: usize = 16 * 1024;
 
 /// Largest accepted private-key input (DER or PEM), in bytes.
 pub const MAX_PRIVATE_KEY_BYTES: usize = private_key::MAX_PRIVATE_KEY_DER;
@@ -88,8 +90,81 @@ pub const MAX_OPEN_CONNECTIONS: usize = 1024;
 
 #[derive(Clone)]
 pub(crate) enum TrustInner {
-    Pin(Ed25519PublicKey),
+    Pin {
+        canonical_blob: Vec<u8>,
+        preferred_algorithms: &'static [&'static str],
+    },
     KnownHosts(KnownHosts),
+}
+
+fn parse_host_public_key_blob(blob: &[u8]) -> Result<(Vec<u8>, &'static [&'static str]), SshError> {
+    let mut reader = neotales_ssh::Reader::new(blob);
+    let algorithm = reader
+        .read_string_with_limit(64)
+        .map_err(|_| SshError::HostKey)?;
+    let algorithm = std::str::from_utf8(algorithm).map_err(|_| SshError::HostKey)?;
+    match algorithm {
+        "ssh-ed25519" => {
+            let key = Ed25519PublicKey::from_blob(blob).map_err(|_| SshError::HostKey)?;
+            let canonical = key.to_blob().map_err(|_| SshError::HostKey)?;
+            Ok((canonical, &["ssh-ed25519"]))
+        }
+        "ssh-rsa" => {
+            let key = neotales_ssh::rsa_hostkey::RsaPublicKey::from_blob(blob)
+                .map_err(|_| SshError::HostKey)?;
+            let canonical = key.to_blob().map_err(|_| SshError::HostKey)?;
+            Ok((canonical, &["rsa-sha2-512", "rsa-sha2-256"]))
+        }
+        "ecdsa-sha2-nistp256" => {
+            let key = neotales_ssh::ecdsa_hostkey::EcdsaPublicKey::from_blob(blob)
+                .map_err(|_| SshError::HostKey)?;
+            let canonical = key.to_blob().map_err(|_| SshError::HostKey)?;
+            Ok((canonical, &["ecdsa-sha2-nistp256"]))
+        }
+        "ecdsa-sha2-nistp384" => {
+            let key = neotales_ssh::ecdsa_hostkey::EcdsaP384PublicKey::from_blob(blob)
+                .map_err(|_| SshError::HostKey)?;
+            let canonical = key.to_blob().map_err(|_| SshError::HostKey)?;
+            Ok((canonical, &["ecdsa-sha2-nistp384"]))
+        }
+        "ecdsa-sha2-nistp521" => {
+            let key = neotales_ssh::ecdsa_hostkey::EcdsaP521PublicKey::from_blob(blob)
+                .map_err(|_| SshError::HostKey)?;
+            let canonical = key.to_blob().map_err(|_| SshError::HostKey)?;
+            Ok((canonical, &["ecdsa-sha2-nistp521"]))
+        }
+        "ssh-mldsa-44" => {
+            let key = neotales_ssh::mldsa_hostkey::MldsaPublicKey::from_blob(blob)
+                .map_err(|_| SshError::HostKey)?;
+            let canonical = key.to_blob().map_err(|_| SshError::HostKey)?;
+            Ok((canonical, &["ssh-mldsa-44"]))
+        }
+        "ssh-mldsa-65" => {
+            let key = neotales_ssh::mldsa_hostkey::MldsaPublicKey::from_blob(blob)
+                .map_err(|_| SshError::HostKey)?;
+            let canonical = key.to_blob().map_err(|_| SshError::HostKey)?;
+            Ok((canonical, &["ssh-mldsa-65"]))
+        }
+        "ssh-mldsa-87" => {
+            let key = neotales_ssh::mldsa_hostkey::MldsaPublicKey::from_blob(blob)
+                .map_err(|_| SshError::HostKey)?;
+            let canonical = key.to_blob().map_err(|_| SshError::HostKey)?;
+            Ok((canonical, &["ssh-mldsa-87"]))
+        }
+        "ssh-mldsa44-ed25519" => {
+            let key = neotales_ssh::composite_hostkey::CompositePublicKey::from_blob(blob)
+                .map_err(|_| SshError::HostKey)?;
+            let canonical = key.to_blob().map_err(|_| SshError::HostKey)?;
+            Ok((canonical, &["ssh-mldsa44-ed25519"]))
+        }
+        "ssh-mldsa87-p384" => {
+            let key = neotales_ssh::composite_hostkey::CompositePublicKey::from_blob(blob)
+                .map_err(|_| SshError::HostKey)?;
+            let canonical = key.to_blob().map_err(|_| SshError::HostKey)?;
+            Ok((canonical, &["ssh-mldsa87-p384"]))
+        }
+        _ => Err(SshError::HostKey),
+    }
 }
 
 /// Explicit server host-key trust policy.
@@ -103,19 +178,25 @@ pub struct HostTrust {
 }
 
 impl HostTrust {
-    /// Trusts exactly one SSH-format Ed25519 public-key blob
-    /// (`string "ssh-ed25519" || string key`).
+    /// Trusts exactly one SSH-format public-key wire blob
+    /// (`string alg || ...`), supporting classical (`ssh-ed25519`, `ssh-rsa`,
+    /// `ecdsa-sha2-nistp256/384/521`), pure ML-DSA (`ssh-mldsa-44/65/87`), and
+    /// OpenSSH 10.6+ composite PQ (`ssh-mldsa44-ed25519`,
+    /// `ssh-mldsa87-p384`) host keys.
     ///
     /// Fails with [`crate::ssh::SshErrorCode::Limit`] if `blob` exceeds
     /// [`MAX_HOST_KEY_BYTES`] or [`crate::ssh::SshErrorCode::HostKey`] if `blob` is
-    /// not a valid Ed25519 SSH key blob.
+    /// not a valid supported SSH host public-key blob.
     pub fn host_key(blob: &[u8]) -> Result<Self, SshError> {
         if blob.len() > MAX_HOST_KEY_BYTES {
             return Err(SshError::default_limit());
         }
-        let pin = Ed25519PublicKey::from_blob(blob).map_err(|_| SshError::HostKey)?;
+        let (canonical_blob, preferred_algorithms) = parse_host_public_key_blob(blob)?;
         Ok(Self {
-            inner: TrustInner::Pin(pin),
+            inner: TrustInner::Pin {
+                canonical_blob,
+                preferred_algorithms,
+            },
         })
     }
 
@@ -164,7 +245,7 @@ impl HostTrust {
 impl fmt::Debug for HostTrust {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.inner {
-            TrustInner::Pin(_) => f.write_str("HostTrust::HostKey(<ed25519>)"),
+            TrustInner::Pin { .. } => f.write_str("HostTrust::HostKey(<pinned>)"),
             TrustInner::KnownHosts(_) => f.write_str("HostTrust::KnownHosts(<parsed>)"),
         }
     }

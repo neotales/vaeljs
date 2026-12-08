@@ -696,3 +696,173 @@ fn connect_with_cancel_aborts_before_handshake_when_cancelled() {
     .expect("pre-cancelled connect must fail immediately");
     assert_eq!(err.code(), SshErrorCode::Closed);
 }
+
+#[test]
+fn pq_and_mldsa_host_key_pinning_accepts_large_blobs_and_rejects_oversize_or_mismatch() {
+    use neotales_ssh::composite_hostkey::{CompositeAlgorithm, CompositeSigner};
+    use neotales_ssh::mldsa_hostkey::{Algorithm as MldsaAlgorithm, MldsaSigner};
+    use vaeljs_std::ssh::MAX_HOST_KEY_BYTES;
+
+    assert_eq!(MAX_HOST_KEY_BYTES, 16 * 1024);
+
+    let oversize = vec![0u8; MAX_HOST_KEY_BYTES + 1];
+    assert_eq!(
+        HostTrust::host_key(&oversize).unwrap_err().code(),
+        SshErrorCode::Limit
+    );
+
+    let mut mldsa_seed = [0x11u8; 32];
+    let mut ed_seed = [0x22u8; 32];
+    let comp44_signer = CompositeSigner::from_mldsa44_ed25519_seeds(&mut mldsa_seed, &mut ed_seed);
+    let comp44_blob = comp44_signer.public_key_blob().expect("comp44 blob");
+    assert!(comp44_blob.len() > 1024);
+
+    let comp87_signer =
+        CompositeSigner::generate(CompositeAlgorithm::MlDsa87P384).expect("comp87 signer");
+    let comp87_blob = comp87_signer.public_key_blob().expect("comp87 blob");
+    assert!(comp87_blob.len() > 1024);
+
+    let mut pure_seed = [0x33u8; 32];
+    let mldsa44_signer = MldsaSigner::from_seed(MldsaAlgorithm::MlDsa44, &mut pure_seed);
+    let mldsa44_blob = mldsa44_signer.public_key().to_blob().expect("mldsa44 blob");
+    assert!(mldsa44_blob.len() > 1024);
+
+    // Helper to spawn a server offering a composite/ML-DSA host key in addition to Ed25519.
+    let spawn_server =
+        |configure: Box<dyn FnOnce(ServerConfig) -> ServerConfig + Send>| -> Fixture {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+            let port = listener.local_addr().expect("local address").port();
+            let (observed, observed_rx) = mpsc::channel();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_for_auth = Arc::clone(&attempts);
+            let handle = thread::spawn(move || {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+                let mut key_seed = [7u8; 32];
+                let config = configure(ServerConfig::new(Ed25519Signer::from_seed(&mut key_seed)));
+                let Ok(mut transport) = config.accept(stream) else {
+                    return;
+                };
+                let Ok(policy) = ServerAuthPolicy::new(4).map(|policy| {
+                    policy.with_password_verifier(move |candidate: &str| {
+                        attempts_for_auth.fetch_add(1, Ordering::SeqCst);
+                        candidate == TEST_PASSWORD
+                    })
+                }) else {
+                    return;
+                };
+                if authenticate_server(&mut transport, &policy).is_err() {
+                    return;
+                }
+                let mut sessions = ServerSessions::with_policy(transport, move |request| {
+                    if let SessionRequest::Exec { command } = request {
+                        let _ = observed.send(command.to_vec());
+                        SessionDecision::accept(0)
+                    } else {
+                        SessionDecision::reject()
+                    }
+                });
+                serve(&mut sessions, Reply::Fixed(b"pq-ok\n"));
+            });
+            Fixture {
+                port,
+                observed: observed_rx,
+                attempts,
+                handle,
+            }
+        };
+
+    // 1. Composite ssh-mldsa44-ed25519 pins and executes cleanly.
+    let fixture = spawn_server(Box::new(|cfg| cfg.with_composite_host_key(comp44_signer)));
+    let mut conn = connect(
+        ConnectOptions::new(
+            "127.0.0.1",
+            fixture.port,
+            "fixture",
+            AuthConfig::Password(Zeroizing::new(TEST_PASSWORD.to_owned())),
+            HostTrust::host_key(&comp44_blob).expect("comp44 pin"),
+        )
+        .with_connect_timeout(Duration::from_secs(5))
+        .with_exec_timeout(Duration::from_secs(5)),
+    )
+    .expect("comp44 connect");
+    let out = conn.exec(b"uname").expect("comp44 exec");
+    assert_eq!(out.stdout, b"pq-ok\n");
+    conn.close();
+    let (cmds, _) = fixture.finish();
+    assert_eq!(cmds, vec![b"uname".to_vec()]);
+
+    // 2. Composite ssh-mldsa87-p384 pins and executes cleanly.
+    let fixture = spawn_server(Box::new(|cfg| cfg.with_composite_host_key(comp87_signer)));
+    let mut conn = connect(
+        ConnectOptions::new(
+            "127.0.0.1",
+            fixture.port,
+            "fixture",
+            AuthConfig::Password(Zeroizing::new(TEST_PASSWORD.to_owned())),
+            HostTrust::host_key(&comp87_blob).expect("comp87 pin"),
+        )
+        .with_connect_timeout(Duration::from_secs(5))
+        .with_exec_timeout(Duration::from_secs(5)),
+    )
+    .expect("comp87 connect");
+    let out = conn.exec(b"id").expect("comp87 exec");
+    assert_eq!(out.stdout, b"pq-ok\n");
+    conn.close();
+    let (cmds, _) = fixture.finish();
+    assert_eq!(cmds, vec![b"id".to_vec()]);
+
+    // 3. Pure ML-DSA ssh-mldsa-44 pins and executes even when server also has Ed25519.
+    let fixture = spawn_server(Box::new(|cfg| cfg.with_mldsa_host_key(mldsa44_signer)));
+    let mut conn = connect(
+        ConnectOptions::new(
+            "127.0.0.1",
+            fixture.port,
+            "fixture",
+            AuthConfig::Password(Zeroizing::new(TEST_PASSWORD.to_owned())),
+            HostTrust::host_key(&mldsa44_blob).expect("mldsa44 pin"),
+        )
+        .with_connect_timeout(Duration::from_secs(5))
+        .with_exec_timeout(Duration::from_secs(5)),
+    )
+    .expect("mldsa44 connect");
+    let out = conn.exec(b"whoami").expect("mldsa44 exec");
+    assert_eq!(out.stdout, b"pq-ok\n");
+    conn.close();
+    let (cmds, _) = fixture.finish();
+    assert_eq!(cmds, vec![b"whoami".to_vec()]);
+
+    // 4. Mismatched composite PQ pin fails with VAEL_SSH_HOST_KEY before auth.
+    let mut wrong_mldsa_seed = [0x99u8; 32];
+    let mut wrong_ed_seed = [0x88u8; 32];
+    let wrong_comp_blob =
+        CompositeSigner::from_mldsa44_ed25519_seeds(&mut wrong_mldsa_seed, &mut wrong_ed_seed)
+            .public_key_blob()
+            .expect("wrong comp blob");
+    let fixture = spawn_server(Box::new(|cfg| {
+        let mut s1 = [0x11u8; 32];
+        let mut s2 = [0x22u8; 32];
+        cfg.with_composite_host_key(CompositeSigner::from_mldsa44_ed25519_seeds(
+            &mut s1, &mut s2,
+        ))
+    }));
+    let err = connect(
+        ConnectOptions::new(
+            "127.0.0.1",
+            fixture.port,
+            "fixture",
+            AuthConfig::Password(Zeroizing::new(TEST_PASSWORD.to_owned())),
+            HostTrust::host_key(&wrong_comp_blob).expect("wrong comp pin"),
+        )
+        .with_connect_timeout(Duration::from_secs(5)),
+    )
+    .err()
+    .expect("mismatched PQ pin must fail");
+    assert_eq!(err.code(), SshErrorCode::HostKey);
+    let (cmds, attempts) = fixture.finish();
+    assert!(cmds.is_empty());
+    assert_eq!(attempts, 0);
+}

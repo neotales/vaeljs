@@ -1350,6 +1350,7 @@ const AGE_EXPORTS: ModuleExports = ModuleExports {
         "identityToRecipient",
         "encrypt",
         "decrypt",
+        "inspect",
     ],
     has_default: false,
 };

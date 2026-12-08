@@ -2997,3 +2997,87 @@ await probe.close();
     sftp_server_handle.join().expect("sftp server thread");
     probe_handle.join().expect("probe server thread");
 }
+
+#[test]
+fn pq_composite_host_key_pinning_and_oversize_bound_work_in_v8() {
+    use neotales_ssh::composite_hostkey::CompositeSigner;
+
+    let mut mldsa_seed = [0x41u8; 32];
+    let mut ed_seed = [0x42u8; 32];
+    let signer = CompositeSigner::from_mldsa44_ed25519_seeds(&mut mldsa_seed, &mut ed_seed);
+    let pq_blob = signer.public_key_blob().expect("pq blob");
+    assert!(pq_blob.len() > 1024);
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+    let port = listener.local_addr().expect("local address").port();
+    let handle = thread::spawn(move || {
+        let Ok((stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+        let mut key_seed = [7u8; 32];
+        let config = ServerConfig::new(Ed25519Signer::from_seed(&mut key_seed))
+            .with_composite_host_key(signer);
+        let Ok(mut transport) = config.accept(stream) else {
+            return;
+        };
+        let Ok(policy) = ServerAuthPolicy::new(4)
+            .map(|policy| policy.with_password_verifier(|pw: &str| pw == TEST_PASSWORD))
+        else {
+            return;
+        };
+        if authenticate_server(&mut transport, &policy).is_err() {
+            return;
+        }
+        let mut sessions = ServerSessions::with_policy(transport, |request| {
+            if let SessionRequest::Exec { .. } = request {
+                SessionDecision::accept(0)
+            } else {
+                SessionDecision::reject()
+            }
+        });
+        serve(&mut sessions, Reply::Fixed(b"v8-pq\n"));
+    });
+
+    let blob_js = js_bytes(&pq_blob);
+    run_js(&format!(
+        r#"
+import {{ connect, connectSync }} from "vael:ssh";
+let limitErr = null;
+try {{
+    connectSync({{
+        host: "127.0.0.1",
+        port: 1,
+        username: "fixture",
+        password: {password},
+        hostKey: new Uint8Array(16385),
+    }});
+}} catch (err) {{
+    limitErr = err;
+}}
+if (!limitErr || limitErr.code !== "VAEL_SSH_LIMIT") {{
+    throw Error("expected VAEL_SSH_LIMIT for 16385B hostKey, got " + limitErr);
+}}
+
+await using conn = await connect({{
+    host: "127.0.0.1",
+    port: {port},
+    username: "fixture",
+    password: {password},
+    hostKey: {blob_js},
+    connectTimeoutMs: 5000,
+    execTimeoutMs: 5000,
+}});
+const res = await conn.exec("uname");
+const text = Array.from(res.stdout, (b) => String.fromCharCode(b)).join("");
+if (res.status !== 0 || text !== "v8-pq\n") {{
+    throw Error("unexpected PQ SSH exec result");
+}}
+"#,
+        port = port,
+        password = js_string(TEST_PASSWORD),
+        blob_js = blob_js,
+    ));
+    handle.join().expect("pq server thread");
+}

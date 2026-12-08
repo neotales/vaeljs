@@ -1,5 +1,6 @@
 /**
- * X25519 binary age v1 encryption, decryption, and keypair utilities.
+ * Post-quantum hybrid (`mlkem768x25519`) and classical (`X25519`) binary age v1
+ * encryption, decryption, header inspection, and keypair utilities.
  *
  * Available in the `vjs` (`vaeljs`) runtime only; absent in `vjs-lite`.
  * Supports single-recipient binary age v1 encryption and authenticated
@@ -7,37 +8,112 @@
  *
  * @example
  * ```ts
- * import { decrypt, encrypt, generateIdentity } from "vael:age";
+ * import { decrypt, encrypt, generateIdentity, inspect } from "vael:age";
  *
  * const { identity, recipient } = generateIdentity();
  * const plaintext = new Uint8Array([115, 101, 99, 114, 101, 116]);
  * const ciphertext = encrypt(recipient, plaintext);
+ * const header = inspect(ciphertext);
  * const recovered = decrypt(identity, ciphertext);
- * console.log(recovered.length === plaintext.length);
+ * console.log(header.isPostQuantum, recovered.length === plaintext.length);
  * ```
  *
  * @since 0.0.0-alpha.0
  */
 declare module "vael:age" {
   /**
-   * Generated X25519 age keypair in standard Bech32 text form.
+   * Key-generation algorithm accepted by {@link generateIdentity}.
+   *
+   * - `"mlkem768x25519"` (default): post-quantum hybrid ML-KEM-768 + X25519
+   *   (`AGE-SECRET-KEY-PQ-1...` / `age1pq1...`).
+   * - `"x25519"`: legacy classical X25519 (`AGE-SECRET-KEY-1...` / `age1...`).
+   *
+   * @since 0.0.0-alpha.10
+   */
+  export type AgeGenerateAlgorithm = "mlkem768x25519" | "x25519";
+
+  /**
+   * Options accepted by {@link generateIdentity}.
+   *
+   * @since 0.0.0-alpha.10
+   */
+  export interface AgeGenerateIdentityOptions {
+    /**
+     * Key-generation algorithm. Defaults to `"mlkem768x25519"`.
+     *
+     * @since 0.0.0-alpha.10
+     */
+    algorithm?: AgeGenerateAlgorithm;
+  }
+
+  /**
+   * Generated age keypair in standard Bech32 text form.
    *
    * @since 0.0.0-alpha.0
    */
   export interface AgeIdentity {
     /**
-     * Secret identity string (`AGE-SECRET-KEY-1...`). Keep confidential.
+     * Secret identity string (`AGE-SECRET-KEY-PQ-1...` or `AGE-SECRET-KEY-1...`). Keep confidential.
      *
      * @since 0.0.0-alpha.0
      */
     identity: string;
 
     /**
-     * Public recipient string (`age1...`).
+     * Public recipient string (`age1pq1...` or `age1...`).
      *
      * @since 0.0.0-alpha.0
      */
     recipient: string;
+  }
+
+  /**
+   * Post-quantum assessment of an age file header returned by {@link inspect}.
+   *
+   * @since 0.0.0-alpha.10
+   */
+  export type AgePostQuantumStatus = "yes" | "no" | "unknown";
+
+  /**
+   * Metadata parsed from a binary age v1 file header without decrypting the payload.
+   *
+   * @since 0.0.0-alpha.10
+   */
+  export interface AgeHeaderInspection {
+    /**
+     * Whether every non-grease recipient stanza uses a known post-quantum construction.
+     *
+     * This value comes from the same label classifier used by age: a header
+     * whose only non-grease stanza is a `scrypt` passphrase stanza reports
+     * `"yes"`, because `scrypt` is not a classical public-key construction.
+     * `decrypt()` nevertheless rejects `scrypt` with `VAEL_AGE_FORMAT`; treat
+     * `"yes"` as "no classical public-key recipient was seen", not as proof
+     * that this module can decrypt the file.
+     *
+     * @since 0.0.0-alpha.10
+     */
+    postQuantumStatus: AgePostQuantumStatus;
+
+    /**
+     * Convenience boolean (`true` iff `postQuantumStatus === "yes"`).
+     *
+     * @since 0.0.0-alpha.10
+     */
+    isPostQuantum: boolean;
+
+    /**
+     * Recipient stanza types in header order.
+     *
+     * @since 0.0.0-alpha.10
+     */
+    stanzaTypes: string[];
+
+    /**
+     * Total number of recipient stanzas (`stanzaTypes.length`).
+     *
+     * @since 0.0.0-alpha.10
+     */
+    stanzaCount: number;
   }
 
   /**
@@ -58,32 +134,45 @@ declare module "vael:age" {
     | "VAEL_AGE_INTERNAL";
 
   /**
-   * Generate a new X25519 identity and its matching recipient using the OS CSPRNG.
+   * Generate a new age identity and its matching recipient using the OS CSPRNG.
    *
-   * @returns A `{ identity, recipient }` pair (`AGE-SECRET-KEY-1...` / `age1...`).
-   * @throws {TypeError} when any argument is supplied.
+   * Defaults to post-quantum hybrid ML-KEM-768 + X25519
+   * (`AGE-SECRET-KEY-PQ-1...` / `age1pq1...`). Pass `{ algorithm: "x25519" }`
+   * to generate a legacy X25519 keypair (`AGE-SECRET-KEY-1...` / `age1...`).
+   *
+   * Keep the identity secret. The returned strings are ordinary JavaScript
+   * strings held in the V8 heap, so they cannot be zeroized in place; the
+   * module stores no keys, does not derive or rotate them for the caller, and
+   * does not promise zeroization.
+   *
+   * @param options Optional key-generation options (`{ algorithm?: "mlkem768x25519" | "x25519" }`).
+   * @returns A `{ identity, recipient }` pair.
+   * @throws {TypeError} when `options` or `options.algorithm` is invalid or extra arguments are supplied.
    * @throws {Error} with `code = "VAEL_AGE_RANDOM"` when the OS CSPRNG fails.
    * @example
    * ```ts
    * import { generateIdentity } from "vael:age";
    *
-   * const keypair = generateIdentity();
-   * console.log(keypair.recipient.startsWith("age1"));
+   * const pq = generateIdentity();
+   * const legacy = generateIdentity({ algorithm: "x25519" });
+   * console.log(
+   *   pq.recipient.startsWith("age1pq1"),
+   *   legacy.recipient.startsWith("age1") && !legacy.recipient.startsWith("age1pq1"),
+   * );
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function generateIdentity(): AgeIdentity;
+  export function generateIdentity(options?: AgeGenerateIdentityOptions): AgeIdentity;
 
   /**
-   * Derive the Bech32 X25519 `age1...` recipient for an `AGE-SECRET-KEY-1...`
-   * identity.
+   * Derive the Bech32 recipient (`age1pq1...` or `age1...`) for an
+   * `AGE-SECRET-KEY-PQ-1...` or `AGE-SECRET-KEY-1...` identity.
    *
-   * Leading and trailing whitespace is trimmed; input is bounded to 512 bytes.
-   * Non-X25519 identities (such as post-quantum keys) fail with
-   * `VAEL_AGE_UNSUPPORTED`.
+   * Leading and trailing whitespace is trimmed; input is bounded to 4096 bytes.
+   * Other age identity types fail with `VAEL_AGE_UNSUPPORTED`.
    *
-   * @param identity Bech32 X25519 identity string (max 512 bytes).
-   * @returns The corresponding `age1...` Bech32 public recipient string.
+   * @param identity Bech32 `mlkem768x25519` or `X25519` identity string (max 4096 bytes).
+   * @returns The corresponding `age1pq1...` or `age1...` Bech32 public recipient string.
    * @throws {TypeError} when `identity` is not a string or arity is wrong.
    * @throws {Error} with `code` `"VAEL_AGE_IDENTITY"`, `"VAEL_AGE_UNSUPPORTED"`, or `"VAEL_AGE_INTERNAL"`.
    * @example
@@ -98,14 +187,23 @@ declare module "vael:age" {
   export function identityToRecipient(identity: string): string;
 
   /**
-   * Synchronously encrypt `plaintext` to one X25519 `recipient` as a binary
-   * age v1 file.
+   * Synchronously encrypt `plaintext` to one `mlkem768x25519` (`age1pq1...`)
+   * or `X25519` (`age1...`) `recipient` as a binary age v1 file.
    *
-   * Limits: `plaintext` is at most 8 MiB (`8_388_608` bytes) and ciphertext at
-   * most 9 MiB (`9_437_184` bytes). ASCII armor, passphrases, and SSH keys are
-   * not supported.
+   * Limits: `plaintext` is at most 8 MiB (`8_388_608` bytes), ciphertext at
+   * most 9 MiB (`9_437_184` bytes), and recipient text at most 4096 bytes.
+   * ASCII armor, passphrases, tagged recipients, and SSH keys are not supported.
    *
-   * @param recipient Bech32 X25519 recipient string (`age1...`).
+   * A recipient whose X25519 public key is a low-order point cannot produce a
+   * usable shared secret and is rejected with `VAEL_AGE_RECIPIENT`.
+   *
+   * Security: the backend draws the file key and payload nonce from the
+   * operating system CSPRNG and throws `VAEL_AGE_RANDOM` on failure with no
+   * weaker fallback. The plaintext and ciphertext are `Uint8Array`s in the V8
+   * heap and cannot be zeroized in place; the module does not store keys or
+   * promise zeroization.
+   *
+   * @param recipient Bech32 `mlkem768x25519` (`age1pq1...`) or `X25519` (`age1...`) recipient string.
    * @param plaintext Attached `Uint8Array` of at most 8 MiB.
    * @returns Binary age v1 ciphertext bytes.
    * @throws {TypeError} when an argument has the wrong type or arity is wrong.
@@ -124,14 +222,17 @@ declare module "vael:age" {
   export function encrypt(recipient: string, plaintext: Uint8Array): Uint8Array;
 
   /**
-   * Synchronously verify and decrypt a binary age v1 file using one X25519
-   * `identity`.
+   * Synchronously verify and decrypt a binary age v1 file using one
+   * `mlkem768x25519` or `X25519` `identity`.
    *
    * Authenticates the header MAC and every payload chunk tag before returning
-   * plaintext. Limits: `ciphertext` is at most 9 MiB and recovered plaintext
-   * at most 8 MiB.
+   * plaintext. Limits: `ciphertext` is at most 9 MiB, recovered plaintext
+   * at most 8 MiB, and identity text at most 4096 bytes.
    *
-   * @param identity Bech32 X25519 identity string (`AGE-SECRET-KEY-1...`).
+   * The recovered plaintext is a `Uint8Array` in the V8 heap and cannot be
+   * zeroized in place; the module does not store keys or promise zeroization.
+   *
+   * @param identity Bech32 `AGE-SECRET-KEY-PQ-1...` or `AGE-SECRET-KEY-1...` identity string.
    * @param ciphertext Attached `Uint8Array` containing a binary age v1 file.
    * @returns Authenticated plaintext bytes.
    * @throws {TypeError} when an argument has the wrong type or arity is wrong.
@@ -150,4 +251,37 @@ declare module "vael:age" {
    * @since 0.0.0-alpha.0
    */
   export function decrypt(identity: string, ciphertext: Uint8Array): Uint8Array;
+
+  /**
+   * Synchronously inspect the header of a binary age v1 file without decrypting
+   * its payload.
+   *
+   * `inspect()` parses the header **without verifying the header MAC**. Its
+   * result is unauthenticated metadata that an attacker can forge; it is not a
+   * substitute for `decrypt()`, which verifies the header MAC and every payload
+   * chunk tag. The `postQuantumStatus` label follows age's recipient label
+   * classifier, so a lone `scrypt` passphrase stanza reports `"yes"` even
+   * though `decrypt()` still rejects `scrypt` with `VAEL_AGE_FORMAT`.
+   *
+   * Rejects ASCII armor and malformed headers with `"VAEL_AGE_FORMAT"`, and
+   * enforces the module's ciphertext (9 MiB), header (64 KiB), stanza count
+   * (1024), and stanza body (64 KiB) limits with `"VAEL_AGE_LIMIT"`.
+   *
+   * @param ciphertext Attached `Uint8Array` containing a binary age v1 file.
+   * @returns Parsed header stanza types and post-quantum status.
+   * @throws {TypeError} when `ciphertext` is not a `Uint8Array` or arity is wrong.
+   * @throws {Error} with `code` `"VAEL_AGE_FORMAT"`, `"VAEL_AGE_LIMIT"`,
+   * `"VAEL_AGE_DETACHED"`, or `"VAEL_AGE_INTERNAL"`.
+   * @example
+   * ```ts
+   * import { encrypt, generateIdentity, inspect } from "vael:age";
+   *
+   * const { recipient } = generateIdentity();
+   * const sealed = encrypt(recipient, new Uint8Array([1, 2, 3]));
+   * const info = inspect(sealed);
+   * console.log(info.postQuantumStatus, info.stanzaTypes);
+   * ```
+   * @since 0.0.0-alpha.10
+   */
+  export function inspect(ciphertext: Uint8Array): AgeHeaderInspection;
 }
