@@ -199,15 +199,14 @@ const ARCHIVE_REGISTRY_TOKEN: &str = "// __VAEL_ARCHIVE_REGISTRY_ENTRY__";
 #[cfg(feature = "vael-archive")]
 const ARCHIVE_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/archive.js"), "\n)");
 
-/// The marker replaced with the `keepass` implementation source.
+/// The marker replaced with [`vaeljs_std::keepass::JS_FACADE`] when `vael-keepass` is enabled.
+///
+/// The facade lives in `vaeljs-std` so this crate does not `include_str!` a
+/// file outside its package root.
 const KEEPASS_IMPL_TOKEN: &str = "// __VAEL_KEEPASS_IMPL__";
 
 /// The marker replaced with the `keepass` registry entry.
 const KEEPASS_REGISTRY_TOKEN: &str = "// __VAEL_KEEPASS_REGISTRY_ENTRY__";
-
-/// The `vael:keepass` factory source, compiled in only when `vael-keepass` is enabled.
-#[cfg(feature = "vael-keepass")]
-const KEEPASS_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/keepass.js"), "\n)");
 
 /// The marker replaced with the `fs/acl` implementation source.
 const FS_ACL_IMPL_TOKEN: &str = "// __VAEL_FS_ACL_IMPL__";
@@ -485,7 +484,8 @@ pub(crate) fn vael_shim() -> String {
         .replace(
             KEEPASS_IMPL_TOKEN,
             &format!(
-                "const keepass = ({KEEPASS_IMPL_SOURCE})({{ call: Deno.core.ops.op_vael_keepass_call, save: Deno.core.ops.op_vael_keepass_save, saveSync: Deno.core.ops.op_vael_keepass_save_sync, saveFile: Deno.core.ops.op_vael_keepass_save_file, saveFileSync: Deno.core.ops.op_vael_keepass_save_file_sync, open: Deno.core.ops.op_vael_keepass_open, openFile: Deno.core.ops.op_vael_keepass_open_file, revealAttachment: Deno.core.ops.op_vael_keepass_reveal_attachment }});"
+                "const keepass = ((\n{}\n))({{ call: Deno.core.ops.op_vael_keepass_call, save: Deno.core.ops.op_vael_keepass_save, saveSync: Deno.core.ops.op_vael_keepass_save_sync, saveFile: Deno.core.ops.op_vael_keepass_save_file, saveFileSync: Deno.core.ops.op_vael_keepass_save_file_sync, open: Deno.core.ops.op_vael_keepass_open, openFile: Deno.core.ops.op_vael_keepass_open_file, revealAttachment: Deno.core.ops.op_vael_keepass_reveal_attachment }});",
+                vaeljs_std::keepass::JS_FACADE
             ),
         )
         .replace(KEEPASS_REGISTRY_TOKEN, "[\"vael:keepass\", keepass],");

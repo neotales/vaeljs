@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Preflight ordering, failure classification, and rate-limit parsing for vaeljs crates.io publishing."""
+"""Preflight ordering, include-path containment, failure classification, and rate-limit parsing for vaeljs crates.io publishing."""
 
 from __future__ import annotations
 
@@ -358,6 +358,293 @@ def parse_rate_limit(
     return best_wait
 
 
+# Literal include_str!("...") / include_bytes!("...") and the raw-string forms.
+# Non-literal arguments (concat!, consts) are not resolved here; every call in
+# this workspace is a string literal, which is the form cargo package embeds.
+INCLUDE_NORMAL_RE = re.compile(
+    r"""include_(str|bytes)!\s*\(\s*"((?:[^"\\]|\\.)*)"\s*\)"""
+)
+INCLUDE_RAW_RE = re.compile(
+    r"""include_(str|bytes)!\s*\(\s*r(#*)"(.*?)"\2\s*\)""",
+    re.DOTALL,
+)
+_RUST_SIMPLE_ESCAPES: dict[str, str] = {
+    "\\": "\\",
+    '"': '"',
+    "'": "'",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "0": "\0",
+}
+
+
+def unescape_rust_string(literal: str) -> str:
+    """Decode a basic Rust string literal body (no surrounding quotes)."""
+    out: list[str] = []
+    i = 0
+    while i < len(literal):
+        ch = literal[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= len(literal):
+            raise ValueError("trailing backslash")
+        nxt = literal[i + 1]
+        mapped = _RUST_SIMPLE_ESCAPES.get(nxt)
+        if mapped is not None:
+            out.append(mapped)
+            i += 2
+            continue
+        if nxt == "u" and i + 2 < len(literal) and literal[i + 2] == "{":
+            end = literal.find("}", i + 3)
+            if end == -1:
+                raise ValueError("unterminated unicode escape")
+            hexpart = literal[i + 3 : end]
+            if not hexpart or any(c not in "0123456789abcdefABCDEF" for c in hexpart):
+                raise ValueError(f"invalid unicode escape \\u{{{hexpart}}}")
+            out.append(chr(int(hexpart, 16)))
+            i = end + 1
+            continue
+        raise ValueError(f"unknown escape \\{nxt}")
+    return "".join(out)
+
+
+def iter_crate_rust_sources(crate_dir: pathlib.Path) -> list[pathlib.Path]:
+    """Every `.rs` file under `src/` plus `build.rs`, if present.
+
+    Symlinked directories are not descended into, so a link out of the crate
+    cannot hide an include or pull in another crate's sources.
+    """
+    files: list[pathlib.Path] = []
+    src = crate_dir / "src"
+    if src.is_dir():
+        for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+            current = pathlib.Path(dirpath)
+            dirnames[:] = [name for name in dirnames if not (current / name).is_symlink()]
+            for name in filenames:
+                if name.endswith(".rs"):
+                    files.append(current / name)
+    build_rs = crate_dir / "build.rs"
+    if build_rs.is_file():
+        files.append(build_rs)
+    files.sort()
+    return files
+
+
+def check_crate_include_paths(crate_dir: pathlib.Path) -> list[str]:
+    """Fail if an `include_str!` / `include_bytes!` literal leaves this crate or is missing.
+
+    Paths are resolved from the `.rs` file's parent, then checked with
+    `resolved.is_relative_to(crate_dir)`. `../../data/...` from `src/chars/`
+    stays inside the crate; `../../other-crate/...` does not. A missing target
+    fails even when the path does not escape, because `cargo package`
+    verification cannot read it either.
+    """
+    crate_root = crate_dir.resolve()
+    errors: list[str] = []
+    for rs_path in iter_crate_rust_sources(crate_dir):
+        text = rs_path.read_text(encoding="utf-8", errors="replace")
+        rel_rs = rs_path.relative_to(crate_dir)
+        found: list[tuple[int, str, str, bool]] = []
+        for match in INCLUDE_NORMAL_RE.finditer(text):
+            found.append((match.start(), match.group(1), match.group(2), False))
+        for match in INCLUDE_RAW_RE.finditer(text):
+            found.append((match.start(), match.group(1), match.group(3), True))
+        found.sort(key=lambda item: item[0])
+        for start, kind, raw, is_raw in found:
+            line = text.count("\n", 0, start) + 1
+            shown = f'include_{kind}!({("r" if is_raw else "")}"{raw}")'
+            if is_raw:
+                literal = raw
+            else:
+                try:
+                    literal = unescape_rust_string(raw)
+                except ValueError as exc:
+                    errors.append(f"{rel_rs}:{line}: {shown} is not a valid Rust string ({exc})")
+                    continue
+            resolved = (rs_path.parent / literal).resolve()
+            if not resolved.is_relative_to(crate_root):
+                errors.append(
+                    f"{rel_rs}:{line}: {shown} resolves to {resolved}, "
+                    f"which escapes crate root {crate_root}"
+                )
+                continue
+            if not resolved.is_file():
+                why = "is not a file" if resolved.exists() else "does not exist"
+                errors.append(f"{rel_rs}:{line}: {shown} resolves to {resolved}, which {why}")
+    return errors
+
+
+def publishable_crate_dirs(root: pathlib.Path) -> tuple[dict[str, pathlib.Path], list[str]]:
+    """Map each of the 15 publishable crates to its package directory."""
+    cmd = [
+        "cargo",
+        "metadata",
+        "--offline",
+        "--no-deps",
+        "--format-version",
+        "1",
+        "--manifest-path",
+        str(root / "Cargo.toml"),
+    ]
+    try:
+        proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError as exc:
+        stderr = (exc.stderr or "").strip()
+        return {}, [f"cargo metadata --offline failed (exit {exc.returncode}): {stderr}"]
+
+    meta: dict[str, Any] = json.loads(proc.stdout)
+    ws_ids = set(meta.get("workspace_members", []))
+    dirs: dict[str, pathlib.Path] = {}
+    for pkg in meta.get("packages", []):
+        if pkg.get("id") not in ws_ids:
+            continue
+        name = pkg.get("name")
+        if name not in PACKAGE_SET:
+            continue
+        manifest = pkg.get("manifest_path")
+        if not isinstance(manifest, str) or not manifest:
+            return {}, [f"{name}: cargo metadata missing manifest_path"]
+        dirs[name] = pathlib.Path(manifest).parent
+    missing = [name for name in PACKAGES if name not in dirs]
+    if missing:
+        return dirs, [f"cargo metadata missing publishable crate dirs: {missing}"]
+    return dirs, []
+
+
+def check_workspace_include_paths(root: pathlib.Path) -> list[str]:
+    """Run the include-path check on every publishable crate."""
+    dirs, lookup_errors = publishable_crate_dirs(root)
+    if lookup_errors:
+        return lookup_errors
+    errors: list[str] = []
+    for name in PACKAGES:
+        crate_dir = dirs[name]
+        for err in check_crate_include_paths(crate_dir):
+            errors.append(f"{name}: {err}")
+    return errors
+
+
+def run_include_path_preflight(root: pathlib.Path) -> int:
+    """Static include-path check for all 15 crates. Runs before `cargo publish --dry-run`."""
+    dirs, lookup_errors = publishable_crate_dirs(root)
+    if lookup_errors:
+        print("ERROR: include path check could not locate crates:", file=sys.stderr)
+        for err in lookup_errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    failures = 0
+    for idx, name in enumerate(PACKAGES, start=1):
+        errors = check_crate_include_paths(dirs[name])
+        if errors:
+            failures += 1
+            print(f"[{idx:2d}/{len(PACKAGES)}] {name}: FAIL (include path)", file=sys.stderr)
+            for err in errors:
+                print(f"  - {err}", file=sys.stderr)
+        else:
+            print(f"[{idx:2d}/{len(PACKAGES)}] {name}: PASS (include paths)")
+    if failures:
+        print(
+            f"ERROR: include path check failed for {failures} crate(s)",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def assert_include_path_fixtures() -> None:
+    """Positive and negative fixtures for the include-path check.
+
+    The positive layout mirrors `vaeljs-builtins/src/chars/case_map_test.rs`:
+    `../../data/unicode/...` from `src/chars/` stays inside the crate. The
+    negative layout mirrors the `vaeljs-lite-core` publish failure:
+    `../../vaeljs-core/...` from `src/` leaves the crate even when the target
+    exists in the workspace.
+    """
+    with tempfile.TemporaryDirectory(prefix="vaeljs-preflight-includes-") as tmp:
+        root = pathlib.Path(tmp)
+
+        crate = root / "vaeljs-builtins"
+        data = crate / "data" / "unicode" / "UnicodeData-16.0.0.txt"
+        data.parent.mkdir(parents=True)
+        data.write_text("unicode\n", encoding="utf-8")
+        chars = crate / "src" / "chars"
+        chars.mkdir(parents=True)
+        (chars / "case_map_test.rs").write_text(
+            'const UNICODEDATA_ARTIFACT: &[u8] = include_bytes!("../../data/unicode/UnicodeData-16.0.0.txt");\n',
+            encoding="utf-8",
+        )
+        (crate / "README.md").write_text("readme\n", encoding="utf-8")
+        (crate / "src" / "facade.js").write_text("function create() {}\n", encoding="utf-8")
+        (crate / "src" / "lib.rs").write_text(
+            '#[doc = include_str!("../README.md")]\n'
+            'const FACADE: &str = include_str!("facade.js");\n',
+            encoding="utf-8",
+        )
+        assert check_crate_include_paths(crate) == [], check_crate_include_paths(crate)
+
+        # Walking out and back still names a file inside the crate.
+        (crate / "src" / "roundtrip.rs").write_text(
+            'const FACADE: &str = include_str!("../../vaeljs-builtins/src/facade.js");\n',
+            encoding="utf-8",
+        )
+        assert check_crate_include_paths(crate) == [], check_crate_include_paths(crate)
+
+        lite = root / "vaeljs-lite-core"
+        (lite / "src").mkdir(parents=True)
+        outside = root / "vaeljs-core" / "src" / "builtins"
+        outside.mkdir(parents=True)
+        (outside / "keepass.js").write_text("function createVaelKeepass() {}\n", encoding="utf-8")
+        (lite / "src" / "keepass.rs").write_text(
+            'const FACTORY_SOURCE: &str = include_str!("../../vaeljs-core/src/builtins/keepass.js");\n',
+            encoding="utf-8",
+        )
+        escape_errors = check_crate_include_paths(lite)
+        assert escape_errors and "escapes crate root" in escape_errors[0], escape_errors
+        assert "keepass.rs" in escape_errors[0], escape_errors
+
+        missing = root / "missing-crate"
+        (missing / "src").mkdir(parents=True)
+        (missing / "src" / "lib.rs").write_text(
+            'const MISSING: &str = include_str!("nope.js");\n'
+            'const SPACED: &[u8] = include_bytes!( "missing.bin" );\n',
+            encoding="utf-8",
+        )
+        missing_errors = check_crate_include_paths(missing)
+        assert len(missing_errors) == 2, missing_errors
+        assert all("does not exist" in err for err in missing_errors), missing_errors
+
+        (root / "outside.txt").write_text("x\n", encoding="utf-8")
+        (missing / "build.rs").write_text(
+            'const OUTSIDE: &str = include_str!("../outside.txt");\n',
+            encoding="utf-8",
+        )
+        build_errors = check_crate_include_paths(missing)
+        assert any("build.rs" in err and "escapes crate root" in err for err in build_errors), build_errors
+
+        raw = root / "raw-crate"
+        (raw / "src").mkdir(parents=True)
+        (root / "escape.js").write_text("nope\n", encoding="utf-8")
+        (raw / "src" / "lib.rs").write_text(
+            'const RAW: &str = include_str!(r"../../escape.js");\n',
+            encoding="utf-8",
+        )
+        raw_errors = check_crate_include_paths(raw)
+        assert raw_errors and "escapes crate root" in raw_errors[0], raw_errors
+
+        escaped_name = root / "escaped-name"
+        (escaped_name / "src").mkdir(parents=True)
+        (escaped_name / "src" / 'a"b.js').write_text("ok\n", encoding="utf-8")
+        (escaped_name / "src" / "lib.rs").write_text(
+            'const NAMED: &str = include_str!("a\\"b.js");\n',
+            encoding="utf-8",
+        )
+        assert check_crate_include_paths(escaped_name) == [], check_crate_include_paths(escaped_name)
+
+
 def cargo_env_for_workspace(root: pathlib.Path) -> dict[str, str]:
     env = os.environ.copy()
     cache_archive = root / "target" / "librusty_v8_cache.a"
@@ -366,13 +653,22 @@ def cargo_env_for_workspace(root: pathlib.Path) -> dict[str, str]:
     return env
 
 
-def run_dry_run_preflight(root: pathlib.Path) -> int:
+def run_dry_run_preflight(root: pathlib.Path, *, skip_dry_run: bool = False) -> int:
     order_errors = check_order(root)
     if order_errors:
         print("ERROR: topological order check failed:", file=sys.stderr)
         for err in order_errors:
             print(f"  - {err}", file=sys.stderr)
         return 1
+
+    if run_include_path_preflight(root) != 0:
+        return 1
+
+    if skip_dry_run:
+        print(
+            f"package-preflight: PASS (include paths ok for {len(PACKAGES)} crates; dry-run skipped)"
+        )
+        return 0
 
     workspace_version = load_workspace_version(root)
     cargo_env = cargo_env_for_workspace(root)
@@ -697,7 +993,20 @@ def run_self_test(real_root: pathlib.Path) -> int:
             f"expected transient_network CLI output, got {t_buf.getvalue()!r}"
         )
 
-    print("package-preflight.py self-test: PASS (order + 17 classify + 14 rate-limit + CLI checks)")
+    # 5. include_str!/include_bytes! must stay inside each publishing crate.
+    assert_include_path_fixtures()
+    include_errors = check_workspace_include_paths(real_root)
+    assert not include_errors, f"real workspace include paths escaped: {include_errors}"
+    builtins_errors = check_crate_include_paths(real_root / "vaeljs-builtins")
+    assert not builtins_errors, (
+        "vaeljs-builtins include paths must stay inside the crate "
+        f"(src/chars/case_map_test.rs ../../data/unicode is in-crate): {builtins_errors}"
+    )
+
+    print(
+        "package-preflight.py self-test: PASS "
+        "(order + 17 classify + 14 rate-limit + include-path + CLI checks)"
+    )
     return 0
 
 
@@ -719,6 +1028,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Fallback sleep seconds for bare 429 without timestamp (default: --min-wait).",
     )
     parser.add_argument("--self-test", action="store_true", help="Run offline unit tests.")
+    parser.add_argument(
+        "--skip-dry-run",
+        action="store_true",
+        help="Run order and include-path checks, but skip cargo publish --dry-run.",
+    )
     parser.add_argument("--root", type=pathlib.Path, default=None, help="Override repository root path.")
     args = parser.parse_args(argv)
 
@@ -766,7 +1080,7 @@ def main(argv: list[str] | None = None) -> int:
         print(wait_secs)
         return 0
 
-    return run_dry_run_preflight(root)
+    return run_dry_run_preflight(root, skip_dry_run=args.skip_dry_run)
 
 
 if __name__ == "__main__":

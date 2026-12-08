@@ -2,7 +2,7 @@
 //!
 //! The document model, credential assembly, limits, redaction, and byte
 //! `open`/`save` live in [`vaeljs_std::keepass`]. This module reuses the shared
-//! JavaScript facade (`vaeljs-core/src/builtins/keepass.js`), validates every
+//! JavaScript facade ([`vaeljs_std::keepass::JS_FACADE`]), validates every
 //! argument again with QuickJS property descriptors, and offloads `open` and
 //! `save` to the `HostReactor` worker pool. File helpers throw
 //! `VAEL_KEEPASS_UNSUPPORTED` in `virtual-fs` mode.
@@ -44,11 +44,12 @@ pub(super) const EXPORTS: &[&str] = &[
     "Database",
 ];
 
-const FACTORY_SOURCE: &str = concat!(
-    "(\n",
-    include_str!("../../vaeljs-core/src/builtins/keepass.js"),
-    "\n)"
-);
+fn factory_source() -> String {
+    // `concat!` only accepts literals. The shared facade is a `&str`, so the
+    // expression parentheses are added here. The bytes match the previous
+    // `concat!("(\n", include_str!(...), "\n)")` wrapping.
+    format!("(\n{}\n)", vaeljs_std::keepass::JS_FACADE)
+}
 
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 
@@ -2081,7 +2082,7 @@ fn host_save_file<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'j
 
 /// Creates the frozen public registry object for `vael:keepass`.
 pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
-    let factory: Function<'js> = ctx.eval(FACTORY_SOURCE)?;
+    let factory: Function<'js> = ctx.eval(factory_source())?;
     let host = Object::new(ctx.clone())?;
     set_null_proto(ctx, &host)?;
     host.set(

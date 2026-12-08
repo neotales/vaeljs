@@ -1,7 +1,8 @@
 // The `keepass` built-in module as seen by `import ... from "vael:keepass"`.
 //
-// The implementation lives in `vael.js` (spliced from `builtins/keepass.js`
-// when the `vael-keepass` feature is enabled) and calls private host ops
+// The implementation lives in `vael.js` (spliced from
+// `vaeljs_std::keepass::JS_FACADE` when the `vael-keepass` feature is enabled)
+// and calls private host ops
 // registered by `vaeljs-core/src/keepass.rs`. This file only re-exports the
 // public values so every named export shares identity with
 // `Vael.getBuiltInModule("vael:keepass")`.

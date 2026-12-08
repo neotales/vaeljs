@@ -55,6 +55,18 @@ pub use uuid::{format as format_uuid, parse as parse_uuid, random as random_uuid
 
 use neotales_keepass::{OtpAlgorithm, OtpDigits, OtpEncoder, OtpKind, OtpUri, OtpUriParams};
 
+/// Shared JavaScript facade for `vael:keepass`.
+///
+/// V8 (`vaeljs-core`) and QuickJS (`vaeljs-lite-core`) both embed this source.
+/// It lives in this crate so each binding reads [`JS_FACADE`] instead of a
+/// cross-crate `include_str!`. A relative include that leaves the publishing
+/// crate's root is not in the `.crate` tarball, and `cargo package`
+/// verification fails with `couldn't read`.
+///
+/// The text is the `createVaelKeepass` function declaration. Bindings
+/// parenthesize it (`(\n` … `\n)`) before evaluating it as an expression.
+pub const JS_FACADE: &str = include_str!("facade.js");
+
 /// The canonical `vael:keepass` import specifier and module registry key.
 pub const SPECIFIER: &str = "vael:keepass";
 
