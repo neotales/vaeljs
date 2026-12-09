@@ -64,7 +64,8 @@ use vaeljs_node_core::helpers::{
 };
 use vaeljs_node_core::os::{
     arch as os_arch, available_parallelism, cpus_count, dev_null, endianness, eol, homedir,
-    hostname, machine, os_type, platform as os_platform, release as os_release, tmpdir,
+    hostname, machine, network_interfaces as os_network_interfaces, os_type,
+    platform as os_platform, release as os_release, tmpdir, user_info as os_user_info,
 };
 use vaeljs_node_core::path::{
     ParsedPath, Style, basename, delimiter, dirname, extname, format, is_absolute, join,
@@ -132,6 +133,8 @@ const OS_EXPORTS: &[&str] = &[
     "release",
     "devNull",
     "constants",
+    "userInfo",
+    "networkInterfaces",
 ];
 
 const PROCESS_EXPORTS: &[&str] = &[
@@ -268,7 +271,16 @@ const BUFFER_EXPORTS: &[&str] = &[
     "isAscii",
     "constants",
 ];
-const URL_EXPORTS: &[&str] = &["fileURLToPath", "pathToFileURL", "URL", "URLSearchParams"];
+const URL_EXPORTS: &[&str] = &[
+    "fileURLToPath",
+    "pathToFileURL",
+    "URL",
+    "URLSearchParams",
+    "parse",
+    "format",
+    "resolve",
+    "Url",
+];
 const CRYPTO_EXPORTS: &[&str] = &[
     "randomBytes",
     "randomUUID",
@@ -322,6 +334,8 @@ const UTIL_EXPORTS: &[&str] = &[
     "TextEncoder",
     "TextDecoder",
     "isDeepStrictEqual",
+    "debuglog",
+    "debug",
     "types",
 ];
 const UTIL_TYPES_EXPORTS: &[&str] = &[
@@ -1006,6 +1020,37 @@ fn host_os_release() -> String {
 
 fn host_os_dev_null() -> &'static str {
     dev_null()
+}
+
+fn host_os_user_info<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
+    let info = os_user_info().map_err(|err| throw_core_error(&ctx, err))?;
+    let obj = Object::new(ctx)?;
+    // `f64` is exact for every `u32`. Casting here keeps ids above `i32::MAX`
+    // as JS numbers instead of saturating at `2147483647`.
+    obj.set("uid", info.uid as f64)?;
+    obj.set("gid", info.gid as f64)?;
+    obj.set("username", info.username)?;
+    obj.set("homedir", info.homedir)?;
+    obj.set("shell", info.shell)?;
+    Ok(obj)
+}
+
+fn host_os_network_interfaces<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
+    let rows = os_network_interfaces().map_err(|err| throw_core_error(&ctx, err))?;
+    let out = Array::new(ctx.clone())?;
+    for (idx, row) in rows.into_iter().enumerate() {
+        let obj = Object::new(ctx.clone())?;
+        obj.set("name", row.name)?;
+        obj.set("address", row.address)?;
+        obj.set("netmask", row.netmask)?;
+        obj.set("family", row.family)?;
+        obj.set("mac", row.mac)?;
+        obj.set("internal", row.internal)?;
+        obj.set("cidr", row.cidr)?;
+        obj.set("scopeId", row.scope_id)?;
+        out.set(idx, obj)?;
+    }
+    Ok(out)
 }
 
 fn host_process_info<'js>(
@@ -4571,6 +4616,11 @@ pub(super) fn install<'js>(
     )?;
     host.set("osRelease", Function::new(ctx.clone(), host_os_release)?)?;
     host.set("osDevNull", Function::new(ctx.clone(), host_os_dev_null)?)?;
+    host.set("osUserInfo", Function::new(ctx.clone(), host_os_user_info)?)?;
+    host.set(
+        "osNetworkInterfaces",
+        Function::new(ctx.clone(), host_os_network_interfaces)?,
+    )?;
 
     let info_stdout = stdout.clone();
     let info_stderr = stderr.clone();

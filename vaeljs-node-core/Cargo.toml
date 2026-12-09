@@ -18,7 +18,7 @@ base64.workspace = true
 brotli.workspace = true
 crc32fast.workspace = true
 flate2.workspace = true
-vaeljs-std = { workspace = true, features = ["crypto", "fs"] }
+vaeljs-std = { workspace = true, features = ["crypto", "fs", "os"] }
 thiserror.workspace = true
 url.workspace = true
 

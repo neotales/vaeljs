@@ -245,6 +245,313 @@ if ({is_unix}) {{
 }
 
 #[test]
+fn v8_node_net_socket_eof_matches_node_half_close() {
+    let script = r#"
+import assert from "node:assert/strict";
+import net from "node:net";
+import timers from "node:timers";
+
+function wait(ms) {
+    return new Promise((resolve) => {
+        timers.setTimeout(resolve, ms);
+    });
+}
+
+function withTimeout(promise, ms, label) {
+    return new Promise((resolve, reject) => {
+        const timer = timers.setTimeout(() => reject(new Error(label)), ms);
+        promise.then(
+            (value) => {
+                timers.clearTimeout(timer);
+                resolve(value);
+            },
+            (err) => {
+                timers.clearTimeout(timer);
+                reject(err);
+            },
+        );
+    });
+}
+
+function track(socket) {
+    const rec = { ends: 0, finishes: 0, closes: 0 };
+    socket.on("end", () => {
+        rec.ends += 1;
+    });
+    socket.on("finish", () => {
+        rec.finishes += 1;
+    });
+    socket.on("close", () => {
+        rec.closes += 1;
+    });
+    return rec;
+}
+
+function listen(opts, onConnection) {
+    return new Promise((resolve, reject) => {
+        const server = net.createServer(opts, onConnection);
+        server.on("error", reject);
+        server.listen(0, "127.0.0.1", () => resolve(server));
+    });
+}
+
+async function closeServer(server) {
+    if (server.listening) {
+        await new Promise((resolve) => server.close(resolve));
+    }
+}
+
+// 1. Empty EOF, readableFlowing === null, allowHalfOpen false.
+// Listeners attached in the connect callback (same turn as connect, before
+// the read promise observes FIN) must still see end/finish/close once.
+{
+    const server = await listen({}, (sock) => {
+        sock.end();
+    });
+    try {
+        const result = await withTimeout(new Promise((resolve, reject) => {
+            const c = net.connect({ host: "127.0.0.1", port: server.address().port });
+            const rec = track(c);
+            c.on("error", reject);
+            c.on("connect", () => {
+                assert.equal(c.readableFlowing, null);
+                assert.equal(typeof c.read, "function");
+                assert.equal(typeof c.resume, "function");
+            });
+            c.on("close", () => {
+                resolve({
+                    rec,
+                    writableEnded: c.writableEnded,
+                    destroyed: c.destroyed,
+                    readableEnded: c.readableEnded,
+                });
+            });
+        }), 2000, "empty EOF did not close");
+        assert.equal(result.rec.ends, 1);
+        assert.equal(result.rec.finishes, 1);
+        assert.equal(result.rec.closes, 1);
+        assert.equal(result.writableEnded, true);
+        assert.equal(result.destroyed, true);
+        assert.equal(result.readableEnded, true);
+    } finally {
+        await closeServer(server);
+    }
+}
+
+// 2. Empty EOF, allowHalfOpen true: end, but do not finish or close.
+{
+    const server = await listen({}, (sock) => {
+        sock.end();
+    });
+    try {
+        const c = net.connect({
+            host: "127.0.0.1",
+            port: server.address().port,
+            allowHalfOpen: true,
+        });
+        const rec = track(c);
+        await withTimeout(new Promise((resolve, reject) => {
+            c.on("error", reject);
+            c.on("end", () => resolve());
+        }), 2000, "allowHalfOpen EOF did not end");
+        await wait(50);
+        assert.equal(rec.ends, 1);
+        assert.equal(rec.finishes, 0);
+        assert.equal(rec.closes, 0);
+        assert.equal(c.writableEnded, false);
+        assert.equal(c.destroyed, false);
+        assert.equal(c.readableEnded, true);
+        c.destroy();
+        await withTimeout(new Promise((resolve) => c.on("close", resolve)), 2000, "half-open destroy did not close");
+        assert.equal(rec.ends, 1);
+    } finally {
+        await closeServer(server);
+    }
+}
+
+// 3a. Explicit pause, no `readable` listener: defer end until read().
+{
+    let markFinished;
+    const serverFinished = new Promise((resolve) => {
+        markFinished = resolve;
+    });
+    const server = await listen({}, (sock) => {
+        sock.on("finish", () => markFinished());
+        sock.end();
+    });
+    try {
+        const c = net.connect({ host: "127.0.0.1", port: server.address().port });
+        c.pause();
+        const rec = track(c);
+        await withTimeout(new Promise((resolve, reject) => {
+            c.on("error", reject);
+            c.on("connect", () => resolve());
+        }), 2000, "paused EOF did not connect");
+        await withTimeout(serverFinished, 2000, "paused EOF server did not finish");
+        await wait(50);
+        assert.equal(c.readableFlowing, false);
+        assert.equal(c.listenerCount("readable"), 0);
+        assert.equal(rec.ends, 0);
+        assert.equal(rec.finishes, 0);
+        assert.equal(rec.closes, 0);
+        assert.equal(c.destroyed, false);
+        assert.equal(c.readableEnded, false);
+        assert.equal(c.writableEnded, false);
+        assert.equal(c.read(), null);
+        await withTimeout(new Promise((resolve, reject) => {
+            c.on("error", reject);
+            c.on("close", () => resolve());
+        }), 2000, "paused EOF did not close after read()");
+        assert.equal(rec.ends, 1);
+        assert.equal(rec.finishes, 1);
+        assert.equal(rec.closes, 1);
+        assert.equal(c.writableEnded, true);
+        assert.equal(c.destroyed, true);
+        assert.equal(c.readableEnded, true);
+        c.read();
+        c.resume();
+        await wait(20);
+        assert.equal(rec.ends, 1);
+    } finally {
+        await closeServer(server);
+    }
+}
+
+// 3b. Explicit pause, no `readable` listener: resume() also ends once.
+{
+    let markFinished;
+    const serverFinished = new Promise((resolve) => {
+        markFinished = resolve;
+    });
+    const server = await listen({}, (sock) => {
+        sock.on("finish", () => markFinished());
+        sock.end();
+    });
+    try {
+        const c = net.connect({ host: "127.0.0.1", port: server.address().port });
+        c.pause();
+        const rec = track(c);
+        await withTimeout(new Promise((resolve, reject) => {
+            c.on("error", reject);
+            c.on("connect", () => resolve());
+        }), 2000, "paused resume EOF did not connect");
+        await withTimeout(serverFinished, 2000, "paused resume EOF server did not finish");
+        await wait(50);
+        assert.equal(rec.ends, 0);
+        assert.equal(rec.finishes, 0);
+        assert.equal(rec.closes, 0);
+        assert.equal(c.destroyed, false);
+        c.resume();
+        await withTimeout(new Promise((resolve, reject) => {
+            c.on("error", reject);
+            c.on("close", () => resolve());
+        }), 2000, "paused EOF did not close after resume()");
+        assert.equal(rec.ends, 1);
+        assert.equal(rec.finishes, 1);
+        assert.equal(rec.closes, 1);
+        assert.equal(c.writableEnded, true);
+        assert.equal(c.destroyed, true);
+        assert.equal(c.readableEnded, true);
+        c.read();
+        c.resume();
+        await wait(20);
+        assert.equal(rec.ends, 1);
+    } finally {
+        await closeServer(server);
+    }
+}
+
+// 3c. Explicit pause WITH a `readable` listener: inside the listener `end`
+// has not fired; after it returns, end/finish/close happen without read().
+{
+    const server = await listen({}, (sock) => {
+        sock.end();
+    });
+    try {
+        const c = net.connect({ host: "127.0.0.1", port: server.address().port });
+        c.pause();
+        const rec = track(c);
+        let insideEnds = -1;
+        await withTimeout(new Promise((resolve, reject) => {
+            c.on("error", reject);
+            c.on("readable", () => {
+                insideEnds = rec.ends;
+                resolve();
+            });
+        }), 2000, "paused EOF did not become readable");
+        assert.equal(insideEnds, 0);
+        assert.equal(c.readableFlowing, false);
+        assert.equal(rec.ends, 1);
+        assert.equal(c.readableEnded, true);
+        if (rec.closes === 0) {
+            await withTimeout(new Promise((resolve, reject) => {
+                c.on("error", reject);
+                c.on("close", () => resolve());
+            }), 2000, "paused readable EOF did not close");
+        }
+        assert.equal(rec.ends, 1);
+        assert.equal(rec.finishes, 1);
+        assert.equal(rec.closes, 1);
+        assert.equal(c.writableEnded, true);
+        assert.equal(c.destroyed, true);
+        assert.equal(c.readableEnded, true);
+        c.read();
+        c.resume();
+        await wait(20);
+        assert.equal(rec.ends, 1);
+    } finally {
+        await closeServer(server);
+    }
+}
+
+// 4. Data + EOF, flowing === null, waits until the buffer is drained.
+{
+    const server = await listen({}, (sock) => {
+        sock.end("hi");
+    });
+    try {
+        const c = net.connect({ host: "127.0.0.1", port: server.address().port });
+        const rec = track(c);
+        const started = Date.now();
+        while (c.readableLength === 0) {
+            if (Date.now() - started > 2000) {
+                throw new Error("data + EOF did not buffer");
+            }
+            await wait(10);
+        }
+        await wait(50);
+        assert.equal(c.readableFlowing, null);
+        assert.equal(c.readableLength > 0, true);
+        assert.equal(rec.ends, 0);
+        assert.equal(rec.finishes, 0);
+        assert.equal(rec.closes, 0);
+        assert.equal(c.destroyed, false);
+        assert.equal(c.readableEnded, false);
+        const chunk = c.read();
+        assert.equal(chunk.toString("utf8"), "hi");
+        await withTimeout(new Promise((resolve, reject) => {
+            c.on("error", reject);
+            c.on("close", resolve);
+        }), 2000, "data + EOF did not close after drain");
+        assert.equal(rec.ends, 1);
+        assert.equal(rec.finishes, 1);
+        assert.equal(rec.closes, 1);
+        assert.equal(c.writableEnded, true);
+        assert.equal(c.destroyed, true);
+        assert.equal(c.readableEnded, true);
+        c.read();
+        await wait(20);
+        assert.equal(rec.ends, 1);
+    } finally {
+        await closeServer(server);
+    }
+}
+"#;
+
+    assert_eq!(run_js(script).expect("net socket eof"), None);
+}
+
+#[test]
 fn v8_node_tls_loopback_fail_closed_and_custom_ca() {
     let (cert_pem, key_pem) = generate_localhost_cert();
     let cert_js = serde_json::to_string(&cert_pem).expect("cert json");
@@ -559,6 +866,239 @@ res.emitDestroy();
 "#;
 
     assert_eq!(run_js(script).expect("async_hooks test"), None);
+}
+
+#[test]
+fn v8_node_async_hooks_als_propagates_across_http_net_and_microtask() {
+    let script = r#"
+import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
+import http from "node:http";
+import net from "node:net";
+import { PassThrough } from "node:stream";
+import process from "node:process";
+
+const als = new AsyncLocalStorage();
+
+const micro = await new Promise((resolve, reject) => {
+    als.run({ id: "micro" }, () => {
+        const stream = new PassThrough();
+        stream.on("error", () => {});
+        stream.on("close", () => resolve(als.getStore()?.id ?? "missing"));
+        stream.destroy();
+        process.nextTick(() => {
+            if (stream.closed) return;
+            reject(new Error("close was not scheduled"));
+        });
+    });
+});
+assert.equal(micro, "micro");
+
+await new Promise((resolve, reject) => {
+    const server = http.createServer((_req, res) => {
+        res.writeHead(200, { "content-length": "2" });
+        res.end("ok");
+    });
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+        const { port } = server.address();
+        als.run({ id: "http" }, () => {
+            const req = http.get({ hostname: "127.0.0.1", port, path: "/" }, (res) => {
+                const chunks = [];
+                res.on("data", (chunk) => chunks.push(chunk));
+                res.on("end", () => {
+                    try {
+                        assert.equal(als.getStore()?.id, "http");
+                        server.close(() => resolve());
+                    } catch (err) {
+                        server.close(() => reject(err));
+                    }
+                });
+            });
+            req.on("error", reject);
+        });
+    });
+});
+
+await new Promise((resolve, reject) => {
+    const server = net.createServer((socket) => {
+        socket.end("ok");
+    });
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+        const addr = server.address();
+        als.run({ id: "net" }, () => {
+            const client = net.connect({ host: "127.0.0.1", port: addr.port }, () => {
+                try {
+                    assert.equal(als.getStore()?.id, "net");
+                    client.end();
+                } catch (err) {
+                    client.destroy();
+                    server.close(() => reject(err));
+                }
+            });
+            // `socket.end("ok")` buffers a chunk. Paused mode will not emit
+            // `end`/`close` until that chunk is consumed (same as Node).
+            let received = "";
+            client.on("data", (chunk) => {
+                try {
+                    assert.equal(als.getStore()?.id, "net");
+                    received += chunk.toString("utf8");
+                } catch (err) {
+                    client.destroy();
+                    server.close(() => reject(err));
+                }
+            });
+            client.on("end", () => {
+                try {
+                    assert.equal(als.getStore()?.id, "net");
+                    assert.equal(received, "ok");
+                } catch (err) {
+                    client.destroy();
+                    server.close(() => reject(err));
+                }
+            });
+            client.on("close", () => {
+                try {
+                    assert.equal(als.getStore()?.id, "net");
+                    assert.equal(received, "ok");
+                    server.close(() => resolve());
+                } catch (err) {
+                    server.close(() => reject(err));
+                }
+            });
+            client.on("error", reject);
+        });
+    });
+});
+"#;
+
+    assert_eq!(run_js(script).expect("als http/net/microtask test"), None);
+}
+
+#[test]
+fn v8_node_http_als_propagation_and_net_als_propagation_enter_with_does_not_leak() {
+    let script = r#"
+import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
+import http from "node:http";
+import net from "node:net";
+
+const als = new AsyncLocalStorage();
+
+function onceNet(port) {
+    return new Promise((resolve, reject) => {
+        const client = net.connect({ host: "127.0.0.1", port }, () => {
+            client.end();
+        });
+        let received = "";
+        client.on("data", (chunk) => {
+            received += chunk.toString("utf8");
+        });
+        client.on("error", reject);
+        client.on("end", () => {
+            try {
+                assert.equal(received, "ok");
+            } catch (err) {
+                client.destroy();
+                reject(err);
+            }
+        });
+        client.on("close", () => {
+            try {
+                assert.equal(received, "ok");
+                resolve();
+            } catch (err) {
+                reject(err);
+            }
+        });
+    });
+}
+
+function onceHttp(port) {
+    return new Promise((resolve, reject) => {
+        const req = http.get({ hostname: "127.0.0.1", port, path: "/", agent: false }, (res) => {
+            res.on("data", () => {});
+            res.on("end", () => resolve());
+            res.on("error", reject);
+        });
+        req.on("error", reject);
+    });
+}
+
+await new Promise((resolve, reject) => {
+    const seen = [];
+    const server = net.createServer();
+    server.on("connection", (socket) => {
+        seen.push(als.getStore()?.leaked === true);
+        als.enterWith({ leaked: true });
+        socket.end("ok");
+    });
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+        const port = server.address().port;
+        onceNet(port).then(() => onceNet(port)).then(() => {
+            try {
+                assert.deepEqual(seen, [false, false]);
+                server.close(() => resolve());
+            } catch (err) {
+                server.close(() => reject(err));
+            }
+        }, (err) => server.close(() => reject(err)));
+    });
+});
+
+await new Promise((resolve, reject) => {
+    const seen = [];
+    const server = http.createServer((_req, res) => {
+        seen.push(als.getStore()?.leaked === true);
+        als.enterWith({ leaked: true });
+        res.writeHead(200, { "content-length": "2" });
+        res.end("ok");
+    });
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+        const port = server.address().port;
+        onceHttp(port).then(() => onceHttp(port)).then(() => {
+            try {
+                assert.deepEqual(seen, [false, false]);
+                server.close(() => resolve());
+            } catch (err) {
+                server.close(() => reject(err));
+            }
+        }, (err) => server.close(() => reject(err)));
+    });
+});
+
+await new Promise((resolve, reject) => {
+    const seen = [];
+    let server;
+    als.run({ id: "create" }, () => {
+        server = http.createServer((_req, res) => {
+            seen.push(als.getStore()?.id ?? "none");
+            res.writeHead(200, { "content-length": "2" });
+            res.end("ok");
+        });
+    });
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+        const port = server.address().port;
+        onceHttp(port).then(() => {
+            try {
+                assert.deepEqual(seen, ["none"]);
+                server.close(() => resolve());
+            } catch (err) {
+                server.close(() => reject(err));
+            }
+        }, (err) => server.close(() => reject(err)));
+    });
+});
+"#;
+
+    assert_eq!(
+        run_js(script).expect("als enterWith must not leak across accepts"),
+        None
+    );
 }
 
 #[test]

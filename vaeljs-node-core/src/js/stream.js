@@ -4,7 +4,7 @@
     const kReadableState = Symbol("kReadableState");
     const kWritableState = Symbol("kWritableState");
 
-    class Stream extends EventEmitter {
+    class StreamImpl extends EventEmitter {
         pipe(dest, options) {
             const src = this;
             const endOnFinish = !options || options.end !== false;
@@ -65,6 +65,10 @@
             return dest;
         }
     }
+
+    const Stream = installLegacyCallable("Stream", StreamImpl, (self) => {
+        EventEmitter.call(self);
+    });
 
     function destroyStreamCommon(stream, error, destroyImpl) {
         const rs = stream[kReadableState];
@@ -146,15 +150,29 @@
         }
     }
 
+    function duplexReadyToDestroy(stream, rs) {
+        // Own properties only: tests pollute Object.prototype._writableState.
+        const ws = ownOpt(stream, "_writableState");
+        if (!ws || rs.destroyed || ws.destroyed) return !ws && rs.endEmitted && rs.autoDestroy;
+        if (ownOpt(stream, "allowHalfOpen") === false) return rs.ended && ws.finished;
+        return rs.endEmitted && ws.finished && (rs.autoDestroy || ws.autoDestroy);
+    }
+
+    function maybeDestroyAfterShutdown(stream, rs) {
+        if (!rs || rs.destroyed || stream.destroyed) return;
+        if (duplexReadyToDestroy(stream, rs)) stream.destroy();
+    }
+
     function emitReadableEnd(stream, rs) {
         if (rs.endEmitted || rs.destroyed) return;
         rs.endEmitted = true;
         rs.flowing = false;
         stream.emit("end");
         const ws = ownOpt(stream, "_writableState");
-        if (rs.autoDestroy && !rs.destroyed && (!ws || ws.finished)) {
-            stream.destroy();
+        if (ws && ownOpt(stream, "allowHalfOpen") === false && !ws.ending && !ws.finished && !ws.destroyed) {
+            stream.end();
         }
+        maybeDestroyAfterShutdown(stream, rs);
     }
 
     function drainReadable(stream, rs) {
@@ -184,7 +202,7 @@
         }
     }
 
-    class Readable extends Stream {
+    class ReadableImpl extends Stream {
         constructor(options) {
             super();
             initReadableState(this, options);
@@ -239,9 +257,41 @@
             if (chunk === null) {
                 if (!rs.ended) {
                     rs.ended = true;
-                    if (rs.flowing === true && rs.buffer.length === 0) {
-                        scheduleMicrotask(() => emitReadableEnd(this, rs));
-                    } else if (rs.flowing !== true) {
+                    // Node 26.14 emits `end` on empty EOF while flowing, and also when a
+                    // `readable` listener is present (after that listener returns). Paused
+                    // mode and `flowing === null` with no `readable` listener wait for
+                    // `read()` or `resume()`. Unread bytes still drain first.
+                    if (rs.buffer.length === 0) {
+                        if (rs.flowing === true) {
+                            // Next tick, so listeners attached after end()/push(null)
+                            // still observe `end`. Destroy below does not wait for that.
+                            scheduleMicrotask(() => {
+                                if (rs.endEmitted || rs.destroyed) return;
+                                emitReadableEnd(this, rs);
+                            });
+                        } else {
+                            // Count listeners in the microtask so one attached after
+                            // push(null) but before this turn yields still counts.
+                            // `end` is synchronous after `readable` returns: an `await`
+                            // on `readable` must already see `ends === 1`. A later
+                            // microtask would lose that race. No listener must not emit
+                            // `end` here — net.js auto-reads `flowing === null`.
+                            scheduleMicrotask(() => {
+                                if (rs.endEmitted || rs.destroyed) return;
+                                const hadReadable = this.listenerCount("readable") > 0;
+                                if (!hadReadable) return;
+                                this.emit("readable");
+                                if (!rs.endEmitted && !rs.destroyed && rs.buffer.length === 0) {
+                                    emitReadableEnd(this, rs);
+                                }
+                            });
+                        }
+                        // Destroy only if the writable side is already finished. This does
+                        // not end() the writable side, and it does not destroy before that.
+                        maybeDestroyAfterShutdown(this, rs);
+                    } else if (rs.flowing === true) {
+                        scheduleMicrotask(() => drainReadable(this, rs));
+                    } else {
                         scheduleMicrotask(() => this.emit("readable"));
                     }
                 }
@@ -303,7 +353,7 @@
             }
             if (rs.buffer.length === 0) {
                 if (rs.ended && !rs.endEmitted) {
-                    scheduleMicrotask(() => emitReadableEnd(this, rs));
+                    emitReadableEnd(this, rs);
                 }
                 return null;
             }
@@ -345,6 +395,10 @@
                 rs.flowing = true;
                 rs.paused = false;
                 if (fromResume) this.emit("resume");
+                if (rs.ended && rs.buffer.length === 0 && !rs.endEmitted) {
+                    emitReadableEnd(this, rs);
+                    return;
+                }
                 scheduleMicrotask(() => {
                     drainReadable(this, rs);
                     if (!rs.ended && !rs.destroyed) {
@@ -352,6 +406,8 @@
                         drainReadable(this, rs);
                     }
                 });
+            } else if (rs.ended && rs.buffer.length === 0 && !rs.endEmitted) {
+                emitReadableEnd(this, rs);
             } else if (rs.buffer.length > 0 && (this.listenerCount("data") > 0 || rs.resumed)) {
                 scheduleMicrotask(() => {
                     drainReadable(this, rs);
@@ -574,6 +630,11 @@
         }
     }
 
+    const Readable = installLegacyCallable("Readable", ReadableImpl, (self, args) => {
+        Stream.call(self);
+        initReadableState(self, args[0]);
+    });
+
     function initWritableState(stream, options, skipSignal = false) {
         const opts = options && typeof options === "object" ? options : {};
         stream._writableState = {
@@ -629,10 +690,9 @@
                         while (ws.finishCallbacks.length > 0) {
                             ws.finishCallbacks.shift()();
                         }
-                        const rs = stream[kReadableState];
-                        if (ws.autoDestroy && !ws.destroyed && (!rs || rs.endEmitted)) {
-                            stream.destroy();
-                        }
+                        const rs = ownOpt(stream, kReadableState) || stream[kReadableState];
+                        if (rs && hasOwn(stream, kReadableState)) maybeDestroyAfterShutdown(stream, rs);
+                        else if (ws.autoDestroy && !ws.destroyed) stream.destroy();
                     }
                 };
                 if (typeof stream._final === "function") {
@@ -668,7 +728,7 @@
         }
     }
 
-    class Writable extends Stream {
+    class WritableImpl extends Stream {
         constructor(options) {
             super();
             initWritableState(this, options);
@@ -833,7 +893,12 @@
         }
     }
 
-    class Duplex extends Readable {
+    const Writable = installLegacyCallable("Writable", WritableImpl, (self, args) => {
+        Stream.call(self);
+        initWritableState(self, args[0]);
+    });
+
+    class DuplexImpl extends Readable {
         constructor(options) {
             super(options);
             const opts = options && typeof options === "object" ? options : {};
@@ -902,6 +967,15 @@
             return d;
         }
     }
+
+    const Duplex = installLegacyCallable("Duplex", DuplexImpl, (self, args) => {
+        const options = args[0];
+        Readable.call(self, options);
+        const opts = options && typeof options === "object" ? options : {};
+        self.allowHalfOpen = opts.allowHalfOpen !== false;
+        initWritableState(self, opts, true);
+    });
+
     // Copy writableLength getter cleanly onto Duplex.prototype.
     objectDefineProperty(
         Duplex.prototype,
@@ -909,55 +983,64 @@
         getOwnPropertyDescriptor(Writable.prototype, "writableLength"),
     );
 
-    class Transform extends Duplex {
+    function initTransformHooks(stream, options) {
+        const opts = options && typeof options === "object" ? options : {};
+        if (typeof opts.transform === "function") {
+            stream._transform = opts.transform;
+        }
+        if (typeof opts.flush === "function") {
+            stream._flush = opts.flush;
+        }
+        stream._write = (chunk, encoding, callback) => {
+            let called = false;
+            const afterTransform = (err, data) => {
+                if (called) {
+                    const multiErr = makeNodeError(makeError, "ERR_MULTIPLE_CALLBACK", "Callback called multiple times");
+                    stream.emit("error", multiErr);
+                    return;
+                }
+                called = true;
+                if (data !== undefined) stream.push(data);
+                callback(err);
+            };
+            stream._transform(chunk, encoding, afterTransform);
+        };
+        stream._final = (callback) => {
+            let called = false;
+            const afterFlush = (err, data) => {
+                if (called) {
+                    const multiErr = makeNodeError(makeError, "ERR_MULTIPLE_CALLBACK", "Callback called multiple times");
+                    stream.emit("error", multiErr);
+                    return;
+                }
+                called = true;
+                if (data !== undefined) stream.push(data);
+                if (!err) stream.push(null);
+                callback(err);
+            };
+            if (typeof stream._flush === "function") {
+                stream._flush(afterFlush);
+            } else {
+                afterFlush();
+            }
+        };
+    }
+
+    class TransformImpl extends Duplex {
         constructor(options) {
             super(options);
-            const opts = options && typeof options === "object" ? options : {};
-            if (typeof opts.transform === "function") {
-                this._transform = opts.transform;
-            }
-            if (typeof opts.flush === "function") {
-                this._flush = opts.flush;
-            }
-            this._write = (chunk, encoding, callback) => {
-                let called = false;
-                const afterTransform = (err, data) => {
-                    if (called) {
-                        const multiErr = makeNodeError(makeError, "ERR_MULTIPLE_CALLBACK", "Callback called multiple times");
-                        this.emit("error", multiErr);
-                        return;
-                    }
-                    called = true;
-                    if (data !== undefined) this.push(data);
-                    callback(err);
-                };
-                this._transform(chunk, encoding, afterTransform);
-            };
-            this._final = (callback) => {
-                let called = false;
-                const afterFlush = (err, data) => {
-                    if (called) {
-                        const multiErr = makeNodeError(makeError, "ERR_MULTIPLE_CALLBACK", "Callback called multiple times");
-                        this.emit("error", multiErr);
-                        return;
-                    }
-                    called = true;
-                    if (data !== undefined) this.push(data);
-                    if (!err) this.push(null);
-                    callback(err);
-                };
-                if (typeof this._flush === "function") {
-                    this._flush(afterFlush);
-                } else {
-                    afterFlush();
-                }
-            };
+            initTransformHooks(this, options);
         }
 
         _transform(chunk, _encoding, callback) {
             callback(null, chunk);
         }
     }
+
+    const Transform = installLegacyCallable("Transform", TransformImpl, (self, args) => {
+        Duplex.call(self, args[0]);
+        initTransformHooks(self, args[0]);
+    });
 
     class PassThrough extends Transform {}
 

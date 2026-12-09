@@ -884,6 +884,30 @@ declare module "node:buffer" {
     new (array: ArrayLike<number> | ArrayBuffer | SharedArrayBuffer): Buffer;
     /** Create a `Buffer` view over an `ArrayBuffer` or `SharedArrayBuffer`. @since 0.0.0-alpha.0 */
     new (buffer: ArrayBuffer | SharedArrayBuffer, byteOffset?: number, length?: number): Buffer;
+    /**
+     * Allocate or decode a `Buffer` without `new`.
+     *
+     * Available in both `vjs` and `vjs-lite`, including `wasm32`. Legacy
+     * `Buffer(string)`, `Buffer(size)`, `Buffer(array)`, and `Buffer(uint8Array)`
+     * calls return a real `Buffer` instance.
+     *
+     * @param value Size, string, array, typed array, or `ArrayBuffer`.
+     * @param encodingOrOffset Encoding for strings, or byte offset for array buffers.
+     * @param length Byte length when viewing an `ArrayBuffer`.
+     * @returns A `Buffer` that is also a `Uint8Array`.
+     * @throws {TypeError} when `value` is not a supported Buffer argument.
+     * @throws {RangeError} when a numeric size is negative or not an integer.
+     * @example
+     * ```ts
+     * import { Buffer } from "node:buffer";
+     *
+     * const text = Buffer("hi");
+     * const sized = Buffer(4);
+     * console.log(text.toString(), sized.length);
+     * ```
+     * @since 0.0.0-alpha.11
+     */
+    (value: string | number | ArrayLike<number> | ArrayBuffer | Uint8Array, encodingOrOffset?: string | number, length?: number): Buffer;
     /** Prototype object shared by all `Buffer` instances. @since 0.0.0-alpha.0 */
     readonly prototype: Buffer;
     /**

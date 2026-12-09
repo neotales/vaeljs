@@ -245,8 +245,9 @@
 
         class Socket extends Duplex {
             constructor(options) {
-                super(options);
                 const opts = options && typeof options === "object" ? options : {};
+                // Node `net.Socket` defaults `allowHalfOpen` to false.
+                super({ allowHalfOpen: false, ...opts });
                 this._socketId = ownOpt(opts, "_socketId") ?? null;
                 this.connecting = false;
                 this.pending = this._socketId === null;
@@ -309,7 +310,7 @@
 
             connect(portOrOpts, hostOrCb, maybeCb) {
                 const { options, cb } = normalizeNetConnectArgs(portOrOpts, hostOrCb, maybeCb);
-                if (cb) this.once("connect", cb);
+                if (cb) this.once("connect", bindAsyncContinuation(cb));
                 this.connecting = true;
                 this.pending = false;
 
@@ -346,7 +347,7 @@
                 };
 
                 if (typeof options.path === "string" && options.path.length > 0) {
-                    host.netUnixConnect(options.path).then(onConnected, onFailed);
+                    host.netUnixConnect(options.path).then(bindAsyncContinuation(onConnected), bindAsyncContinuation(onFailed));
                 } else {
                     const port = Number(options.port);
                     if (!numberIsInteger(port) || port < 1 || port > 65535) {
@@ -361,7 +362,7 @@
                         autoSelectFamilyAttemptTimeout:
                             options.autoSelectFamilyAttemptTimeout ?? defaultAutoSelectFamilyAttemptTimeout,
                     };
-                    host.netTcpConnect(hostName, port, connectOpts).then(onConnected, onFailed);
+                    host.netTcpConnect(hostName, port, connectOpts).then(bindAsyncContinuation(onConnected), bindAsyncContinuation(onFailed));
                 }
                 return this;
             }
@@ -385,6 +386,20 @@
                             if (chunk === null) {
                                 this._readingLoopActive = false;
                                 this.push(null);
+                                // Empty EOF on an unpaused socket (flowing === null, nothing
+                                // buffered) must end the readable side. Defer read() so
+                                // listeners attached in this turn — including from the
+                                // `readable` microtask push(null) just queued — still observe
+                                // `end`/`finish`/`close`. An explicit pause or buffered bytes
+                                // wait for read()/resume(). Re-check so a pause in between
+                                // does not force `end`, and so `end` cannot fire twice.
+                                if (this.readableFlowing === null && this.readableLength === 0) {
+                                    scheduleMicrotask(() => {
+                                        if (!this.destroyed && this.readableFlowing === null && this.readableLength === 0) {
+                                            this.read();
+                                        }
+                                    });
+                                }
                                 return;
                             }
                             if (chunk.length > 0) {
@@ -597,6 +612,8 @@
                     opts = options;
                 }
                 if (typeof listener === "function") {
+                    // Do not snapshot ALS at createServer time. The accept continuation
+                    // carries the store into emit("connection").
                     this.on("connection", listener);
                 }
                 this._allowHalfOpen = ownOpt(opts, "allowHalfOpen") === true;
@@ -633,11 +650,11 @@
                 };
 
                 if (parsed.path !== undefined) {
-                    host.netUnixListen(parsed.path, parsed.backlog).then(onListening, onError);
+                    host.netUnixListen(parsed.path, parsed.backlog).then(bindAsyncContinuation(onListening), bindAsyncContinuation(onError));
                 } else {
                     const bindHost = parsed.host ?? "0.0.0.0";
                     host.netTcpListen(bindHost, parsed.port, parsed.backlog, { ipv6Only: parsed.ipv6Only })
-                        .then(onListening, onError);
+                        .then(bindAsyncContinuation(onListening), bindAsyncContinuation(onError));
                 }
                 return this;
             }
@@ -645,7 +662,7 @@
             _acceptLoop() {
                 if (this._serverId === null || this._closing) return;
                 host.netServerAccept(this._serverId).then(
-                    (socketId) => {
+                    bindAsyncContinuation((socketId) => {
                         if (socketId === null || this._closing) {
                             this._maybeEmitClose();
                             return;
@@ -669,18 +686,24 @@
                             this._connections.delete(sock);
                             this._maybeEmitClose();
                         });
+                        // Schedule the next accept inside the pre-emit snapshot. An
+                        // unwrapped connection listener that calls als.enterWith() must
+                        // not stain the promise created for the following connection.
+                        const continueAccept = bindAsyncContinuation(() => {
+                            this._acceptLoop();
+                        });
+                        continueAccept();
                         this.emit("connection", sock);
                         if (!this._pauseOnConnect) {
                             sock._startReadLoop();
                         }
-                        this._acceptLoop();
-                    },
-                    (err) => {
+                    }),
+                    bindAsyncContinuation((err) => {
                         if (!this._closing) {
                             this.emit("error", err);
                         }
                         this._maybeEmitClose();
-                    },
+                    }),
                 );
             }
 

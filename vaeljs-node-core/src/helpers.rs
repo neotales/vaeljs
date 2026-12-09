@@ -81,6 +81,8 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
     "\n",
     include_str!("js/querystring.js"),
     "\n",
+    include_str!("js/url.js"),
+    "\n",
     include_str!("js/string_decoder.js"),
     "\n",
     include_str!("js/stream.js"),

@@ -464,9 +464,160 @@ const fn map_machine(rust_arch: &'static str, little_endian: bool) -> &'static s
     }
 }
 
+/// Widens a POSIX id to the numeric field of [`UserInfo`].
+///
+/// `None` (Windows, or a platform with no POSIX id) becomes `-1`. A present
+/// `u32` is converted with [`i64::from`] so ids above [`i32::MAX`] stay exact
+/// instead of saturating at `i32::MAX`.
+fn posix_id_to_js(id: Option<u32>) -> i64 {
+    id.map_or(-1, i64::from)
+}
+
+/// Current user record returned by [`user_info`], matching `os.userInfo()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserInfo {
+    /// Numeric user id, or `-1` when the platform has no POSIX uid.
+    ///
+    /// Unix ids are the full `u32` widened to `i64`, including values above
+    /// `i32::MAX`.
+    pub uid: i64,
+    /// Numeric primary group id, or `-1` when the platform has no POSIX gid.
+    ///
+    /// Unix ids are the full `u32` widened to `i64`, including values above
+    /// `i32::MAX`.
+    pub gid: i64,
+    /// Login or account name.
+    pub username: String,
+    /// Home directory path.
+    pub homedir: String,
+    /// Login shell path, or `None` when the platform does not provide one.
+    pub shell: Option<String>,
+}
+
+/// One address on a network interface, matching a `os.networkInterfaces()` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkInterface {
+    /// Interface name such as `"lo"` or `"eth0"`.
+    pub name: String,
+    /// Formatted IP address.
+    pub address: String,
+    /// Formatted subnet mask.
+    pub netmask: String,
+    /// `"IPv4"` or `"IPv6"`.
+    pub family: &'static str,
+    /// Lowercase colon-separated MAC address.
+    pub mac: String,
+    /// `true` for loopback interfaces.
+    pub internal: bool,
+    /// CIDR notation when a prefix is known.
+    pub cidr: Option<String>,
+    /// IPv6 scope id, or `None` for IPv4.
+    pub scope_id: Option<u32>,
+}
+
+/// Returns the current user, matching Node.js `os.userInfo()`.
+///
+/// On `wasm32` this returns [`NodeCoreError::Unavailable`]. Callers map that to
+/// `ERR_UNSUPPORTED`. The implementation delegates to `vaeljs-std`'s safe
+/// `vael:os/user` helper and does not use `unsafe`.
+///
+/// # Errors
+///
+/// Returns [`NodeCoreError::Unavailable`] when the platform cannot identify the
+/// current user or this target is `wasm32`.
+pub fn user_info() -> Result<UserInfo, NodeCoreError> {
+    #[cfg(any(target_arch = "wasm32", not(any(unix, target_os = "windows"))))]
+    {
+        Err(NodeCoreError::Unavailable {
+            reason: "os.userInfo is not supported on this platform",
+        })
+    }
+    #[cfg(all(not(target_arch = "wasm32"), any(unix, target_os = "windows")))]
+    {
+        let user = vaeljs_std::os::current_user().map_err(|_| NodeCoreError::Unavailable {
+            reason: "current user information is unavailable",
+        })?;
+        let homedir = match user.home_dir.filter(|dir| !dir.is_empty()) {
+            Some(dir) => dir,
+            None => homedir()
+                .ok()
+                .and_then(|path| path.into_os_string().into_string().ok())
+                .filter(|dir| !dir.is_empty())
+                .ok_or(NodeCoreError::Unavailable {
+                    reason: "current user home directory is unavailable",
+                })?,
+        };
+        if user.username.is_empty() {
+            return Err(NodeCoreError::Unavailable {
+                reason: "current user name is unavailable",
+            });
+        }
+        Ok(UserInfo {
+            uid: posix_id_to_js(user.uid),
+            gid: posix_id_to_js(user.gid),
+            username: user.username,
+            homedir,
+            shell: user.shell.filter(|shell| !shell.is_empty()),
+        })
+    }
+}
+
+/// Returns network interface addresses, matching Node.js `os.networkInterfaces()`.
+///
+/// On `wasm32` this returns [`NodeCoreError::Unavailable`]. The implementation
+/// delegates to `vaeljs-std`'s safe `vael:os/sysinfo` helper and does not use
+/// `unsafe` in this crate.
+///
+/// # Errors
+///
+/// Returns [`NodeCoreError::Unavailable`] when interface enumeration fails or
+/// this target is `wasm32`.
+pub fn network_interfaces() -> Result<Vec<NetworkInterface>, NodeCoreError> {
+    #[cfg(any(target_arch = "wasm32", not(any(unix, target_os = "windows"))))]
+    {
+        Err(NodeCoreError::Unavailable {
+            reason: "os.networkInterfaces is not supported on this platform",
+        })
+    }
+    #[cfg(all(not(target_arch = "wasm32"), any(unix, target_os = "windows")))]
+    {
+        let map = vaeljs_std::os::network_interfaces().map_err(|_| NodeCoreError::Unavailable {
+            reason: "network interface enumeration is unavailable",
+        })?;
+        let mut out = Vec::new();
+        for (name, infos) in map {
+            for info in infos {
+                out.push(NetworkInterface {
+                    name: name.clone(),
+                    address: info.address,
+                    netmask: info.netmask,
+                    family: info.family.as_str(),
+                    mac: info.mac,
+                    internal: info.internal,
+                    cidr: info.cidr,
+                    scope_id: info.scope_id,
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn posix_ids_above_i32_max_map_to_i64_without_saturation() {
+        assert_eq!(posix_id_to_js(None), -1);
+        assert_eq!(posix_id_to_js(Some(0)), 0);
+        assert_eq!(posix_id_to_js(Some(i32::MAX as u32)), i64::from(i32::MAX));
+        let above = u32::MAX - 1;
+        assert!(above > i32::MAX as u32);
+        assert_eq!(posix_id_to_js(Some(above)), i64::from(above));
+        assert_ne!(posix_id_to_js(Some(above)), i64::from(i32::MAX));
+        assert_eq!(posix_id_to_js(Some(u32::MAX)), i64::from(u32::MAX));
+    }
 
     #[test]
     fn maps_node_platform_and_arch_conventions() {
@@ -506,5 +657,22 @@ mod tests {
         } else {
             assert_eq!(dev_null(), "/dev/null");
         }
+    }
+
+    #[test]
+    fn user_info_and_network_interfaces_are_available_off_wasm() {
+        if cfg!(any(
+            target_arch = "wasm32",
+            not(any(unix, target_os = "windows"))
+        )) {
+            assert!(user_info().is_err());
+            assert!(network_interfaces().is_err());
+            return;
+        }
+        let user = user_info().expect("user info");
+        assert!(!user.username.is_empty());
+        assert!(!user.homedir.is_empty());
+        let ifaces = network_interfaces().expect("network interfaces");
+        assert!(ifaces.iter().any(|iface| !iface.address.is_empty()));
     }
 }

@@ -60,7 +60,8 @@ use vaeljs_node_core::helpers::{
 };
 use vaeljs_node_core::os::{
     arch as os_arch, available_parallelism, cpus_count, dev_null, endianness, eol, homedir,
-    hostname, machine, os_type, platform as os_platform, release as os_release, tmpdir,
+    hostname, machine, network_interfaces as os_network_interfaces, os_type,
+    platform as os_platform, release as os_release, tmpdir, user_info as os_user_info,
 };
 use vaeljs_node_core::path::{
     ParsedPath, Style, basename, delimiter, dirname, extname, format, is_absolute, join,
@@ -949,6 +950,64 @@ fn op_node_os_release() -> String {
 #[string]
 fn op_node_os_dev_null() -> &'static str {
     dev_null()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OsUserInfoDto {
+    /// POSIX uid as `i64`. `serde_v8` emits a JS number for values inside the
+    /// safe-integer range, so `u32::MAX - 1` stays exact rather than `i32::MAX`.
+    uid: i64,
+    /// POSIX gid as `i64`. Same number encoding as `uid`.
+    gid: i64,
+    username: String,
+    homedir: String,
+    shell: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OsNetworkInterfaceDto {
+    name: String,
+    address: String,
+    netmask: String,
+    family: String,
+    mac: String,
+    internal: bool,
+    cidr: Option<String>,
+    scope_id: Option<u32>,
+}
+
+#[op2]
+#[serde]
+fn op_node_os_user_info() -> Result<OsUserInfoDto, NodeOpError> {
+    let info = os_user_info().map_err(NodeOpError::from_core)?;
+    Ok(OsUserInfoDto {
+        uid: info.uid,
+        gid: info.gid,
+        username: info.username,
+        homedir: info.homedir,
+        shell: info.shell,
+    })
+}
+
+#[op2]
+#[serde]
+fn op_node_os_network_interfaces() -> Result<Vec<OsNetworkInterfaceDto>, NodeOpError> {
+    let rows = os_network_interfaces().map_err(NodeOpError::from_core)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| OsNetworkInterfaceDto {
+            name: row.name,
+            address: row.address,
+            netmask: row.netmask,
+            family: row.family.to_owned(),
+            mac: row.mac,
+            internal: row.internal,
+            cidr: row.cidr,
+            scope_id: row.scope_id,
+        })
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -3412,6 +3471,8 @@ deno_core::extension!(
         op_node_os_available_parallelism,
         op_node_os_release,
         op_node_os_dev_null,
+        op_node_os_user_info,
+        op_node_os_network_interfaces,
         op_node_process_info,
         op_node_process_exec_path,
         op_node_process_write_stdout,
@@ -3639,6 +3700,8 @@ const OS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("release"),
     ascii_str!("devNull"),
     ascii_str!("constants"),
+    ascii_str!("userInfo"),
+    ascii_str!("networkInterfaces"),
 ];
 
 const PROCESS_EXPORTS: &[FastStaticString] = &[
@@ -3774,6 +3837,10 @@ const URL_EXPORTS: &[FastStaticString] = &[
     ascii_str!("pathToFileURL"),
     ascii_str!("URL"),
     ascii_str!("URLSearchParams"),
+    ascii_str!("parse"),
+    ascii_str!("format"),
+    ascii_str!("resolve"),
+    ascii_str!("Url"),
 ];
 
 const CRYPTO_EXPORTS: &[FastStaticString] = &[
@@ -3827,6 +3894,8 @@ const UTIL_EXPORTS: &[FastStaticString] = &[
     ascii_str!("TextEncoder"),
     ascii_str!("TextDecoder"),
     ascii_str!("isDeepStrictEqual"),
+    ascii_str!("debuglog"),
+    ascii_str!("debug"),
     ascii_str!("types"),
 ];
 
@@ -4473,6 +4542,8 @@ fn build_v8_node_bootstrap() -> String {
         osAvailableParallelism: ops.op_node_os_available_parallelism,
         osRelease: ops.op_node_os_release,
         osDevNull: ops.op_node_os_dev_null,
+        osUserInfo: ops.op_node_os_user_info,
+        osNetworkInterfaces: ops.op_node_os_network_interfaces,
         processInfo: ops.op_node_process_info,
         processExecPath: ops.op_node_process_exec_path,
         processWriteStdout: ops.op_node_process_write_stdout,
