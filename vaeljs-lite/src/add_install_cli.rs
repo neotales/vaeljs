@@ -89,7 +89,7 @@ Options:
   --offline            use only vael.lock and the cache
   -h, --help           show this help
 
-`jsr:` and `github:` are not implemented yet.
+`jsr:` is not implemented yet. `github:` and `gh:` install public packages.
 Lifecycle scripts are never executed. Nothing creates node_modules.
 
 Docs: https://vaeljs.com/cli/commands/
@@ -378,7 +378,12 @@ fn execute_add(args: &AddArgs) -> Result<vaeljs_npm::InstallReport, vaeljs_npm::
     } else {
         Some(registry.as_ref())
     };
-    vaeljs_npm::add_packages(
+    let github = if args.offline {
+        None
+    } else {
+        Some(build_github_client())
+    };
+    vaeljs_npm::add_packages_with_github(
         &vaeljs_npm::AddOptions {
             cwd,
             config: match &args.config {
@@ -393,6 +398,7 @@ fn execute_add(args: &AddArgs) -> Result<vaeljs_npm::InstallReport, vaeljs_npm::
             cache_root,
         },
         registry,
+        github.as_ref(),
     )
 }
 
@@ -410,7 +416,12 @@ fn execute_install(
     } else {
         Some(build_registry(&cwd).map_err(vaeljs_npm::InstallFailure::Runtime)?)
     };
-    vaeljs_npm::install_project(
+    let github = if offline {
+        None
+    } else {
+        Some(build_github_client())
+    };
+    vaeljs_npm::install_project_with_github(
         &vaeljs_npm::InstallOptions {
             cwd,
             config: match &args.config {
@@ -422,6 +433,7 @@ fn execute_install(
             cache_root,
         },
         registry.as_ref().map(|registry| registry.as_ref()),
+        github.as_ref(),
     )
 }
 
@@ -464,4 +476,10 @@ fn build_registry(
     Ok(Box::new(
         vaeljs_npm::RemoteNpmRegistry::with_client_and_npmrc(origin, client, npmrc, false),
     ))
+}
+
+#[cfg(feature = "npm")]
+fn build_github_client() -> vaeljs_npm::RemoteGithubClient {
+    let client = vaeljs_remote::RemoteClient::new(vaeljs_remote::RemoteOptions::new());
+    vaeljs_npm::RemoteGithubClient::with_client(&client)
 }

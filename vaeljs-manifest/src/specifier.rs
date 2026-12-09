@@ -83,6 +83,8 @@ pub enum SpecifierKind {
     Jsr,
     /// A `gh:` specifier, normalized to a GitHub raw HTTPS URL.
     Gh,
+    /// A package-form `github:` / `gh:` coordinate, stored as `github:owner/repo[@ref]`.
+    GithubPackage,
     /// A `node:` built-in or subpath.
     Node,
     /// A bare specifier such as `react`.
@@ -124,6 +126,8 @@ pub enum NormalizedSpecifier {
     Jsr(JsrSpecifier),
     /// A GitHub coordinate and its raw HTTPS URL.
     Gh(GhSpecifier),
+    /// A package-form GitHub coordinate. The canonical spelling is `github:`.
+    GithubPackage(GithubPackageSpecifier),
     /// A `node:` specifier, preserved after validation.
     Node(String),
     /// A bare specifier, preserved after validation.
@@ -140,6 +144,7 @@ impl NormalizedSpecifier {
             Self::Npm(_) => SpecifierKind::Npm,
             Self::Jsr(_) => SpecifierKind::Jsr,
             Self::Gh(_) => SpecifierKind::Gh,
+            Self::GithubPackage(_) => SpecifierKind::GithubPackage,
             Self::Node(_) => SpecifierKind::Node,
             Self::Bare(_) => SpecifierKind::Bare,
         }
@@ -156,15 +161,18 @@ impl NormalizedSpecifier {
             Self::Npm(specifier) => specifier.canonical(),
             Self::Jsr(specifier) => specifier.canonical(),
             Self::Gh(specifier) => specifier.url.clone(),
+            Self::GithubPackage(specifier) => specifier.canonical().to_owned(),
         }
     }
 
     /// Returns the transport status for this specifier.
     pub fn support(&self) -> Support {
         match self {
-            Self::Path(_) | Self::FileUrl(_) | Self::Https(_) | Self::Gh(_) => {
-                Support::NormalizedOnly
-            }
+            Self::Path(_)
+            | Self::FileUrl(_)
+            | Self::Https(_)
+            | Self::Gh(_)
+            | Self::GithubPackage(_) => Support::NormalizedOnly,
             Self::Npm(_) => Support::Unsupported(NPM_REASON),
             Self::Jsr(_) => Support::Unsupported(JSR_REASON),
             Self::Node(_) => Support::Unsupported(NODE_REASON),
@@ -318,6 +326,149 @@ impl fmt::Display for GhSpecifier {
     }
 }
 
+/// A package-form GitHub coordinate: `github:owner/repo` or `github:owner/repo@ref`.
+///
+/// This is not a file specifier. [`crate::normalize_specifier`] stores the
+/// canonical `github:` spelling and does not rewrite it to a raw URL. File-form
+/// `github:owner/repo@ref/path` and legacy `gh:owner/repo/path/@ref` stay on
+/// [`GhSpecifier`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GithubPackageSpecifier {
+    owner: String,
+    repo: String,
+    requested_ref: Option<String>,
+    canonical: String,
+}
+
+impl GithubPackageSpecifier {
+    /// Parses a package-form `github:` or `gh:` specifier.
+    ///
+    /// `gh:` is accepted and stored as `github:`. File-form specifiers, empty
+    /// segments, `..`, and whitespace are rejected. The file-form grammar is
+    /// not relaxed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidSpecifier`] when the text is not a package-form
+    /// GitHub coordinate.
+    pub fn parse(raw: &str) -> Result<Self, Error> {
+        validate_input(raw)?;
+        let rest = raw
+            .strip_prefix("github:")
+            .or_else(|| raw.strip_prefix("gh:"))
+            .ok_or_else(|| {
+                invalid("a GitHub package specifier must start with `github:` or `gh:`")
+            })?;
+        if !is_github_package_shape(rest) {
+            return Err(invalid(
+                "a GitHub package specifier must be `github:owner/repo` or `github:owner/repo@ref` with no file path",
+            ));
+        }
+        let (head, requested_ref) = match rest.split_once('@') {
+            Some((head, reference)) => {
+                if reference.is_empty() || reference.contains('/') {
+                    return Err(invalid(
+                        "a GitHub package reference must be one non-empty segment with no `/`",
+                    ));
+                }
+                (head, Some(reference))
+            }
+            None => (rest, None),
+        };
+        let Some((owner, repo)) = head.split_once('/') else {
+            return Err(invalid("a GitHub package specifier must name `owner/repo`"));
+        };
+        if head.matches('/').count() != 1 || owner.is_empty() || repo.is_empty() {
+            return Err(invalid(
+                "a GitHub package specifier must name exactly `owner/repo`",
+            ));
+        }
+        validate_gh_owner(owner)?;
+        validate_gh_repo(repo)?;
+        if let Some(reference) = requested_ref {
+            validate_gh_reference(reference)?;
+        }
+        let canonical = match requested_ref {
+            Some(reference) => format!("github:{owner}/{repo}@{reference}"),
+            None => format!("github:{owner}/{repo}"),
+        };
+        Ok(Self {
+            owner: owner.to_owned(),
+            repo: repo.to_owned(),
+            requested_ref: requested_ref.map(str::to_owned),
+            canonical,
+        })
+    }
+
+    /// Returns whether `raw` has package shape (`owner/repo` or `owner/repo@ref`).
+    ///
+    /// File-form specifiers return false so callers can keep the raw-file parser.
+    pub fn is_package_form(raw: &str) -> bool {
+        let Some(rest) = raw
+            .strip_prefix("github:")
+            .or_else(|| raw.strip_prefix("gh:"))
+        else {
+            return false;
+        };
+        is_github_package_shape(rest)
+    }
+
+    /// Returns the repository owner.
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// Returns the repository name.
+    pub fn repo(&self) -> &str {
+        &self.repo
+    }
+
+    /// Returns the requested ref, or `None` when the user omitted `@ref`.
+    pub fn requested_ref(&self) -> Option<&str> {
+        self.requested_ref.as_deref()
+    }
+
+    /// Returns `owner/repo` or `owner/repo@ref`, the lockfile specifier key.
+    pub fn lock_key(&self) -> String {
+        match &self.requested_ref {
+            Some(reference) => format!("{}/{}@{reference}", self.owner, self.repo),
+            None => format!("{}/{}", self.owner, self.repo),
+        }
+    }
+
+    /// Returns the canonical `github:owner/repo[@ref]` spelling.
+    pub fn canonical(&self) -> &str {
+        &self.canonical
+    }
+}
+
+impl fmt::Display for GithubPackageSpecifier {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.canonical)
+    }
+}
+
+/// Package shape is `owner/repo` or `owner/repo@ref` with no extra `/`.
+fn is_github_package_shape(rest: &str) -> bool {
+    if rest.is_empty() || rest.contains("//") || rest.contains('\\') {
+        return false;
+    }
+    let (head, tail) = match rest.split_once('@') {
+        Some((head, tail)) => {
+            if tail.is_empty() || tail.contains('/') {
+                return false;
+            }
+            (head, Some(tail))
+        }
+        None => (rest, None),
+    };
+    let _ = tail;
+    let mut parts = head.split('/');
+    let owner = parts.next().unwrap_or("");
+    let repo = parts.next().unwrap_or("");
+    !owner.is_empty() && !repo.is_empty() && parts.next().is_none()
+}
+
 /// Parses and canonicalizes one import specifier.
 ///
 /// The accepted grammar is documented on the module. Scheme names are matched
@@ -350,10 +501,14 @@ fn normalize_specifier_with_mode(
 ) -> Result<NormalizedSpecifier, Error> {
     validate_input(raw)?;
 
-    if let Some(rest) = raw.strip_prefix("gh:") {
-        return parse_gh(rest, allow_prefix_slash);
-    }
-    if let Some(rest) = raw.strip_prefix("github:") {
+    if raw.starts_with("gh:") || raw.starts_with("github:") {
+        if GithubPackageSpecifier::is_package_form(raw) {
+            return GithubPackageSpecifier::parse(raw).map(NormalizedSpecifier::GithubPackage);
+        }
+        let rest = raw
+            .strip_prefix("gh:")
+            .or_else(|| raw.strip_prefix("github:"))
+            .unwrap_or(raw);
         return parse_gh(rest, allow_prefix_slash);
     }
     if let Some(rest) = raw.strip_prefix("npm:") {

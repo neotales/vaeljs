@@ -57,6 +57,9 @@ mod fs_acl;
 #[cfg(feature = "test-support")]
 #[path = "core_suite/github.rs"]
 mod github;
+#[cfg(feature = "npm")]
+#[path = "core_suite/github_pkg.rs"]
+mod github_pkg;
 #[cfg(feature = "test-support")]
 #[path = "core_suite/jsr.rs"]
 mod jsr;

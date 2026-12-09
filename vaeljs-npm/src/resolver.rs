@@ -3328,6 +3328,66 @@ fn load_locked_package<R: NpmRegistry + ?Sized>(
     Ok(Some(instance_id))
 }
 
+/// Loads one locked npm package key from `lockfile` and `cas` without network.
+///
+/// `pkg_key` is a top-level `packages` key (`name@version` or a peer-context
+/// key). The returned graph contains the package so a later `npm://` load can
+/// verify the same CAS bytes. `subpath` is an export subpath without a leading
+/// `./`.
+pub fn load_locked_npm_package(
+    lockfile: &Lockfile,
+    cas: &CasStore,
+    pkg_key: &str,
+    subpath: Option<&str>,
+    registry_origin: &str,
+) -> Result<(ResolvedNpmGraph, Url), ResolverError> {
+    let name = package_name_from_lock_key(pkg_key)?;
+    let mut graph = ResolvedNpmGraph::new(registry_origin, cas.clone())?;
+    let limits = NpmLimits::default();
+    let ingestor = TarballIngestor::new(cas.clone(), limits);
+    let platform = TargetPlatform::current();
+    let mut visited_keys = BTreeMap::new();
+    let registry_host = graph.registry_host.clone();
+    let registry: Option<&dyn NpmRegistry> = None;
+    let mut ctx = LockedContext {
+        lockfile,
+        cas,
+        ingestor: &ingestor,
+        registry,
+        registry_origin,
+        registry_host: &registry_host,
+        npmrc: None,
+        registry_origin_overridden: false,
+        offline: true,
+        limits,
+        platform: &platform,
+        visited_keys: &mut visited_keys,
+        graph: &mut graph,
+    };
+    let instance_id = load_locked_package(&name, pkg_key, false, &mut ctx)?.ok_or_else(|| {
+        ResolverError::UnresolvedTarget {
+            reason: format!("locked package `{pkg_key}` is not available offline"),
+        }
+    })?;
+    let url = graph.resolve_instance_entry(&instance_id, subpath)?;
+    Ok((graph, url))
+}
+
+fn package_name_from_lock_key(pkg_key: &str) -> Result<PackageName, ResolverError> {
+    let base = pkg_key
+        .split_once('~')
+        .map(|(head, _)| head)
+        .unwrap_or(pkg_key);
+    let name = base.rsplit_once('@').map(|(name, _)| name).ok_or_else(|| {
+        ResolverError::UnresolvedTarget {
+            reason: "invalid locked npm package key".to_owned(),
+        }
+    })?;
+    PackageName::parse(name).map_err(|err| ResolverError::UnresolvedTarget {
+        reason: err.to_string(),
+    })
+}
+
 fn extract_lock_ctx(
     name: &PackageName,
     version: &str,

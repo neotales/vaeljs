@@ -12,12 +12,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use vaeljs_manifest::{
-    Manifest, NormalizedSpecifier, PackageName as ManifestPackageName, discover_manifest,
-    edit_string_member,
+    GithubPackageSpecifier, Manifest, NormalizedSpecifier, PackageName as ManifestPackageName,
+    discover_manifest, edit_string_member,
 };
 
 use crate::cas::{CasStore, read_bounded_regular_file, sha256_hex};
-use crate::lockfile::{LOCKFILE_NAME, LOCKFILE_VERSION_V2, Lockfile, MAX_LOCKFILE_BYTES};
+use crate::github_install::{GithubPackageClient, prepare_github_package, read_locked_github_file};
+use crate::lockfile::{
+    LOCKFILE_NAME, LOCKFILE_VERSION_V2, LockedFile, LockedGithubPackage, Lockfile,
+    MAX_LOCKFILE_BYTES,
+};
 use crate::package_json::{MAX_PACKAGE_JSON_BYTES, PackageJson, TargetPlatform};
 use crate::resolver::{
     NpmGraphResolver, NpmRegistry, NpmRootRequest, ResolvedNpmGraph, ResolverError,
@@ -133,6 +137,22 @@ pub fn add_packages<R: NpmRegistry + ?Sized>(
     options: &AddOptions,
     registry: Option<&R>,
 ) -> Result<InstallReport, InstallFailure> {
+    add_packages_with_github(options, registry, None::<&dyn GithubPackageClient>)
+}
+
+/// Adds packages, using `github` for package-form `github:` / `gh:` specifiers.
+///
+/// `github` may be `None` when every GitHub specifier is already pinned and
+/// `options.offline` is set. File-form GitHub specifiers are still rejected.
+pub fn add_packages_with_github<R, G>(
+    options: &AddOptions,
+    registry: Option<&R>,
+    github: Option<&G>,
+) -> Result<InstallReport, InstallFailure>
+where
+    R: NpmRegistry + ?Sized,
+    G: GithubPackageClient + ?Sized,
+{
     if options.specifiers.is_empty() {
         return Err(usage("`add` requires at least one package specifier"));
     }
@@ -144,27 +164,36 @@ pub fn add_packages<R: NpmRegistry + ?Sized>(
     let project_dir = target_dir(&target)?;
     let cas = CasStore::new(&options.cache_root);
     let resolved = resolve_npm_adds(&parsed, &target, options, registry, &cas)?;
-    reject_key_collisions(&resolved)?;
-    reject_existing_keys(&target, &resolved, options.dev)?;
+    let github_adds = resolve_github_adds(&parsed, &target, options, github, &cas)?;
+    reject_key_collisions(&resolved, &github_adds)?;
+    reject_existing_keys(&target, &resolved, &github_adds, options.dev)?;
 
     // Fetch and publish CAS objects before the advisory lock. The snapshots are
     // the bytes a concurrent writer must not have changed by the time we write.
     let lock_path = project_dir.join(LOCKFILE_NAME);
     let (mut lockfile, lock_bytes) = read_lock_snapshot(&lock_path)?;
-    let graph = resolve_graph(&resolved, options.offline, registry, &cas, &mut lockfile)?;
+    let graph = resolve_graph(
+        &resolved,
+        &github_adds,
+        options.offline,
+        registry,
+        &cas,
+        &mut lockfile,
+    )?;
+    record_github_adds(&mut lockfile, &github_adds)?;
     let _lock = acquire_project_lock(&options.cache_root, &project_dir)?;
     ensure_unchanged(&lock_path, lock_bytes.as_deref())?;
     ensure_unchanged(manifest_path(&target), manifest_snapshot(&target))?;
     lockfile.version = LOCKFILE_VERSION_V2;
-    let warnings = audit_warnings(&graph);
-    let stdout = added_lines(&resolved, &target);
+    let warnings = audit_warnings(&graph, &github_adds);
+    let stdout = added_lines(&resolved, &github_adds, &target);
     let lock_json = lockfile
         .to_json_pretty()
         .map_err(|err| InstallFailure::Runtime(err.to_string()))?;
     if lock_json.as_bytes() != lock_bytes.as_deref().unwrap_or(&[]) {
         write_if_unchanged(&lock_path, lock_bytes.as_deref(), &lock_json)?;
     }
-    write_manifest(&target, &resolved, options.dev)?;
+    write_manifest(&target, &resolved, &github_adds, options.dev)?;
     Ok(InstallReport {
         stdout,
         stderr: warnings,
@@ -173,17 +202,34 @@ pub fn add_packages<R: NpmRegistry + ?Sized>(
 
 /// Installs the npm dependencies already declared by the manifest.
 ///
-/// The manifest is never written. `jsr:` and `github:` imports fail before
-/// `vael.lock` is replaced. Fetch and CAS ingest finish before the project
-/// advisory lock is taken; a concurrent lockfile or manifest write aborts
-/// before `vael.lock` is replaced. `--frozen-lockfile` and `--offline` do not
-/// write the lockfile.
+/// The manifest is never written. `jsr:` imports fail before `vael.lock` is
+/// replaced. File-form `github:` / `gh:` imports are skipped. Fetch and CAS
+/// ingest finish before the project advisory lock is taken; a concurrent
+/// lockfile or manifest write aborts before `vael.lock` is replaced.
+/// `--frozen-lockfile` and `--offline` do not write the lockfile.
 pub fn install_project<R: NpmRegistry + ?Sized>(
     options: &InstallOptions,
     registry: Option<&R>,
 ) -> Result<InstallReport, InstallFailure> {
+    install_project_with_github(options, registry, None::<&dyn GithubPackageClient>)
+}
+
+/// Installs declared dependencies, using `github` for package-form GitHub imports.
+///
+/// File-form `github:` / `gh:` imports are skipped. They are not package pins.
+/// A missing pin under `--frozen-lockfile` or `--offline` is an error. A
+/// non-frozen install prints a line when a GitHub SHA changes.
+pub fn install_project_with_github<R, G>(
+    options: &InstallOptions,
+    registry: Option<&R>,
+    github: Option<&G>,
+) -> Result<InstallReport, InstallFailure>
+where
+    R: NpmRegistry + ?Sized,
+    G: GithubPackageClient + ?Sized,
+{
     let loaded = load_install_inputs(options)?;
-    if loaded.requests.is_empty() {
+    if loaded.requests.is_empty() && loaded.github.is_empty() {
         return Err(usage(
             "nothing to install; run vjs add or create vael.jsonc",
         ));
@@ -194,19 +240,46 @@ pub fn install_project<R: NpmRegistry + ?Sized>(
     let frozen = options.frozen_lockfile;
     let offline = options.offline || frozen;
     let registry = if offline { None } else { registry };
-    let (graph, modified) = resolve_requests_with_lockfile(
-        &loaded.requests,
-        &mut lockfile,
-        &cas,
-        registry,
-        registry_origin_of(registry),
-        frozen,
-        offline,
-        NpmLimits::default(),
-        &TargetPlatform::current(),
-    )
-    .map_err(|err| map_resolve_error(err, frozen))?;
-    let warnings = audit_warnings(&graph);
+    let mut github_adds =
+        install_github_imports(&loaded.github, &mut lockfile, &cas, github, offline, frozen)?;
+    let mut requests = loaded.requests.clone();
+    for add in &github_adds {
+        for (name, range) in &add.npm_dependencies {
+            let package =
+                PackageName::parse(name).map_err(|err| InstallFailure::Runtime(err.to_string()))?;
+            let constraint = VersionConstraint::parse(range)
+                .map_err(|err| InstallFailure::Runtime(err.to_string()))?;
+            requests.push(NpmRootRequest {
+                name: package,
+                constraint,
+                optional: false,
+            });
+        }
+    }
+    let (graph, modified) = if requests.is_empty() {
+        (
+            ResolvedNpmGraph::new(registry_origin_of(registry), cas.clone())
+                .map_err(|err| InstallFailure::Runtime(err.to_string()))?,
+            false,
+        )
+    } else {
+        resolve_requests_with_lockfile(
+            &requests,
+            &mut lockfile,
+            &cas,
+            registry,
+            registry_origin_of(registry),
+            frozen,
+            offline,
+            NpmLimits::default(),
+            &TargetPlatform::current(),
+        )
+        .map_err(|err| map_resolve_error(err, frozen))?
+    };
+    fill_github_npm_keys(&mut github_adds, &lockfile)?;
+    record_github_adds(&mut lockfile, &github_adds)?;
+    let warnings = audit_warnings(&graph, &github_adds);
+    let stdout = github_update_lines(&github_adds);
     let _lock = acquire_project_lock(&options.cache_root, &loaded.project_dir)?;
     if !frozen && !options.offline {
         ensure_unchanged(&lock_path, lock_bytes.as_deref())?;
@@ -224,7 +297,7 @@ pub fn install_project<R: NpmRegistry + ?Sized>(
         }
         let version_upgrade = lockfile.version != LOCKFILE_VERSION_V2;
         lockfile.version = LOCKFILE_VERSION_V2;
-        if modified || version_upgrade {
+        if modified || version_upgrade || !github_adds.is_empty() {
             let json = lockfile
                 .to_json_pretty()
                 .map_err(|err| InstallFailure::Runtime(err.to_string()))?;
@@ -232,7 +305,7 @@ pub fn install_project<R: NpmRegistry + ?Sized>(
         }
     }
     Ok(InstallReport {
-        stdout: String::new(),
+        stdout,
         stderr: warnings,
     })
 }
@@ -240,6 +313,7 @@ pub fn install_project<R: NpmRegistry + ?Sized>(
 struct InstallInputs {
     project_dir: PathBuf,
     requests: Vec<NpmRootRequest>,
+    github: Vec<GithubPackageSpecifier>,
     /// `vael.jsonc` bytes read before fetch, when that file exists.
     vael_text: Option<String>,
     /// `package.json` bytes read before fetch, when that file exists.
@@ -249,6 +323,7 @@ struct InstallInputs {
 fn load_install_inputs(options: &InstallOptions) -> Result<InstallInputs, InstallFailure> {
     let (project_dir, vael_text, package_text) = locate_install_files(options)?;
     let mut vael_requests: Vec<(String, String, String)> = Vec::new();
+    let mut github = Vec::new();
     if let Some(text) = &vael_text {
         let manifest = Manifest::parse(text).map_err(|err| usage(err.to_string()))?;
         for (key, spec) in manifest.imports.iter() {
@@ -264,7 +339,12 @@ fn load_install_inputs(options: &InstallOptions) -> Result<InstallInputs, Instal
                     return Err(usage("`jsr:` install is not implemented"));
                 }
                 NormalizedSpecifier::Gh(_) => {
-                    return Err(usage("`github:` install is not implemented"));
+                    // File-form `gh:` / `github:` stays a raw URL. install does
+                    // not pin it and does not fail the rest of the manifest.
+                }
+                NormalizedSpecifier::GithubPackage(package) => {
+                    let _ = key;
+                    github.push(package.clone());
                 }
                 _ => {}
             }
@@ -323,6 +403,7 @@ fn load_install_inputs(options: &InstallOptions) -> Result<InstallInputs, Instal
     Ok(InstallInputs {
         project_dir,
         requests,
+        github,
         vael_text,
         package_text,
     })
@@ -423,9 +504,24 @@ enum AddKind {
         name: PackageName,
         explicit: Option<String>,
     },
+    Github(GithubPackageSpecifier),
     NotImplemented {
         scheme: &'static str,
     },
+}
+
+struct GithubAdd {
+    import_key: String,
+    stored_value: String,
+    commit: String,
+    previous_commit: Option<String>,
+    prepared_files: std::collections::BTreeMap<String, LockedFile>,
+    prepared_exports: std::collections::BTreeMap<String, String>,
+    archive_sha256: String,
+    requested_ref: Option<String>,
+    npm_dependencies: Vec<(String, String)>,
+    lock_key: String,
+    ignored_scripts: Vec<String>,
 }
 
 fn parse_add_specifiers(specifiers: &[String]) -> Result<Vec<ParsedAdd>, InstallFailure> {
@@ -465,7 +561,8 @@ fn parse_one_specifier(raw: &str) -> Result<AddKind, InstallFailure> {
         if github_is_file(rest) {
             return Err(file_specifier());
         }
-        return Ok(AddKind::NotImplemented { scheme: "github:" });
+        let package = GithubPackageSpecifier::parse(raw).map_err(|err| usage(err.to_string()))?;
+        return Ok(AddKind::Github(package));
     }
     Err(usage("add does not accept this scheme"))
 }
@@ -522,18 +619,28 @@ fn file_specifier() -> InstallFailure {
     usage("add a package, then import the subpath; this specifier names a file")
 }
 
+fn package_json_remote_scheme() -> InstallFailure {
+    usage(
+        "jsr: and github: dependencies require vael.jsonc imports.\nThis directory has package.json and no vael.jsonc.\nvjs add will not create vael.jsonc beside package.json, and will not write\njsr: or github: into package.json. Create vael.jsonc, then re-run add.",
+    )
+}
+
 fn reject_unimplemented(
     parsed: &[ParsedAdd],
     target: &ManifestTarget,
 ) -> Result<(), InstallFailure> {
     for item in parsed {
-        if let AddKind::NotImplemented { scheme } = &item.kind {
-            if matches!(target, ManifestTarget::PackageJson { .. }) {
-                return Err(usage(
-                    "jsr: and github: dependencies require vael.jsonc imports.\nThis directory has package.json and no vael.jsonc.\nvjs add will not create vael.jsonc beside package.json, and will not write\njsr: or github: into package.json. Create vael.jsonc, then re-run add.",
-                ));
+        match &item.kind {
+            AddKind::Github(_)
+            | AddKind::NotImplemented {
+                scheme: "jsr:" | "github:",
+            } if matches!(target, ManifestTarget::PackageJson { .. }) => {
+                return Err(package_json_remote_scheme());
             }
-            return Err(usage(format!("`{scheme}` add is not implemented")));
+            AddKind::NotImplemented { scheme } => {
+                return Err(usage(format!("`{scheme}` add is not implemented")));
+            }
+            AddKind::Github(_) | AddKind::Npm { .. } => {}
         }
     }
     Ok(())
@@ -775,6 +882,7 @@ fn offline_resolved_version(
 
 fn resolve_graph<R: NpmRegistry + ?Sized>(
     adds: &[NpmAdd],
+    github: &[GithubAdd],
     offline: bool,
     registry: Option<&R>,
     cas: &CasStore,
@@ -794,6 +902,23 @@ fn resolve_graph<R: NpmRegistry + ?Sized>(
             constraint,
             optional: false,
         });
+    }
+    for add in github {
+        for (name, range) in &add.npm_dependencies {
+            let package =
+                PackageName::parse(name).map_err(|err| InstallFailure::Runtime(err.to_string()))?;
+            let constraint = VersionConstraint::parse(range)
+                .map_err(|err| InstallFailure::Runtime(err.to_string()))?;
+            requests.push(NpmRootRequest {
+                name: package,
+                constraint,
+                optional: false,
+            });
+        }
+    }
+    if requests.is_empty() {
+        return ResolvedNpmGraph::new(registry_origin_of(registry), cas.clone())
+            .map_err(|err| InstallFailure::Runtime(err.to_string()));
     }
     if offline {
         let (graph, _) = resolve_requests_with_lockfile(
@@ -841,9 +966,19 @@ fn rewrite_omitted_specifiers(lockfile: &mut Lockfile, adds: &[NpmAdd]) {
     }
 }
 
-fn reject_key_collisions(adds: &[NpmAdd]) -> Result<(), InstallFailure> {
+fn reject_key_collisions(adds: &[NpmAdd], github: &[GithubAdd]) -> Result<(), InstallFailure> {
     let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
     for add in adds {
+        if let Some(previous) = seen.insert(add.import_key.as_str(), add.stored_value.as_str())
+            && previous != add.stored_value
+        {
+            return Err(usage(format!(
+                "import key `{}` was requested twice with different targets",
+                add.import_key
+            )));
+        }
+    }
+    for add in github {
         if let Some(previous) = seen.insert(add.import_key.as_str(), add.stored_value.as_str())
             && previous != add.stored_value
         {
@@ -859,12 +994,24 @@ fn reject_key_collisions(adds: &[NpmAdd]) -> Result<(), InstallFailure> {
 fn reject_existing_keys(
     target: &ManifestTarget,
     adds: &[NpmAdd],
+    github: &[GithubAdd],
     dev: bool,
 ) -> Result<(), InstallFailure> {
     match target {
         ManifestTarget::Vael { text, .. } => {
             let manifest = Manifest::parse(text).map_err(|err| usage(err.to_string()))?;
             for add in adds {
+                if let Some(existing) = manifest.imports.get(&add.import_key) {
+                    let current = existing.canonical();
+                    if current != add.stored_value {
+                        return Err(usage(format!(
+                            "import key `{}` already maps to `{current}`; refusing to replace it",
+                            add.import_key
+                        )));
+                    }
+                }
+            }
+            for add in github {
                 if let Some(existing) = manifest.imports.get(&add.import_key) {
                     let current = existing.canonical();
                     if current != add.stored_value {
@@ -915,17 +1062,28 @@ fn reject_existing_keys(
 fn write_manifest(
     target: &ManifestTarget,
     adds: &[NpmAdd],
+    github: &[GithubAdd],
     dev: bool,
 ) -> Result<(), InstallFailure> {
     match target {
         ManifestTarget::CreateVael { path, name } => {
-            let body = render_created_manifest(name, adds);
+            let body = render_created_manifest(name, adds, github);
             Manifest::parse(&body).map_err(|err| usage(err.to_string()))?;
             write_if_unchanged(path, None, &body)
         }
         ManifestTarget::Vael { path, text } => {
             let mut current = text.clone();
             for add in adds {
+                current = edit_string_member(
+                    &current,
+                    &["imports"],
+                    &add.import_key,
+                    &add.stored_value,
+                    true,
+                )
+                .map_err(|err| usage(err.to_string()))?;
+            }
+            for add in github {
                 current = edit_string_member(
                     &current,
                     &["imports"],
@@ -966,25 +1124,41 @@ fn write_manifest(
     }
 }
 
-fn render_created_manifest(name: &str, adds: &[NpmAdd]) -> String {
+fn render_created_manifest(name: &str, adds: &[NpmAdd], github: &[GithubAdd]) -> String {
     let name = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_owned());
     let mut imports = String::new();
     let mut seen = BTreeMap::<&str, &NpmAdd>::new();
     for add in adds {
         seen.entry(add.import_key.as_str()).or_insert(add);
     }
-    for (index, add) in seen.values().enumerate() {
+    let mut github_seen = BTreeMap::<&str, &GithubAdd>::new();
+    for add in github {
+        github_seen.entry(add.import_key.as_str()).or_insert(add);
+    }
+    let mut index = 0;
+    for add in seen.values() {
         if index > 0 {
             imports.push_str(",\n");
         }
         let key = serde_json::to_string(&add.import_key).unwrap_or_else(|_| "\"\"".to_owned());
         let value = serde_json::to_string(&add.stored_value).unwrap_or_else(|_| "\"\"".to_owned());
         imports.push_str(&format!("    {key}: {value}"));
+        index += 1;
     }
+    for add in github_seen.values() {
+        if index > 0 {
+            imports.push_str(",\n");
+        }
+        let key = serde_json::to_string(&add.import_key).unwrap_or_else(|_| "\"\"".to_owned());
+        let value = serde_json::to_string(&add.stored_value).unwrap_or_else(|_| "\"\"".to_owned());
+        imports.push_str(&format!("    {key}: {value}"));
+        index += 1;
+    }
+    let _ = index;
     format!("{{\n  \"name\": {name},\n  \"imports\": {{\n{imports}\n  }}\n}}\n")
 }
 
-fn added_lines(adds: &[NpmAdd], target: &ManifestTarget) -> String {
+fn added_lines(adds: &[NpmAdd], github: &[GithubAdd], target: &ManifestTarget) -> String {
     let mut lines = Vec::new();
     let mut seen = BTreeMap::<&str, ()>::new();
     for add in adds {
@@ -1002,6 +1176,15 @@ fn added_lines(adds: &[NpmAdd], target: &ManifestTarget) -> String {
             add.stored_value, add.resolved
         ));
     }
+    for add in github {
+        if seen.insert(add.import_key.as_str(), ()).is_some() {
+            continue;
+        }
+        lines.push(format!(
+            "added {} -> {} ({})",
+            add.import_key, add.stored_value, add.commit
+        ));
+    }
     let mut out = lines.join("\n");
     if !out.is_empty() {
         out.push('\n');
@@ -1009,7 +1192,7 @@ fn added_lines(adds: &[NpmAdd], target: &ManifestTarget) -> String {
     out
 }
 
-fn audit_warnings(graph: &ResolvedNpmGraph) -> String {
+fn audit_warnings(graph: &ResolvedNpmGraph, github: &[GithubAdd]) -> String {
     let mut lines = Vec::new();
     for audit in graph.script_audits() {
         if audit.ignored_scripts.is_empty() {
@@ -1020,6 +1203,16 @@ fn audit_warnings(graph: &ResolvedNpmGraph) -> String {
             audit.package_name,
             audit.version,
             audit.ignored_scripts.join(", ")
+        ));
+    }
+    for add in github {
+        if add.ignored_scripts.is_empty() {
+            continue;
+        }
+        lines.push(format!(
+            "ignored lifecycle scripts in {}: {}",
+            github_script_label(add),
+            add.ignored_scripts.join(", ")
         ));
     }
     lines.sort();
@@ -1298,6 +1491,339 @@ fn validate_import_key(key: &str) -> Result<(), InstallFailure> {
 
 fn usage(message: impl Into<String>) -> InstallFailure {
     InstallFailure::Usage(message.into())
+}
+
+fn resolve_github_adds<G: GithubPackageClient + ?Sized>(
+    parsed: &[ParsedAdd],
+    target: &ManifestTarget,
+    options: &AddOptions,
+    github: Option<&G>,
+    cas: &CasStore,
+) -> Result<Vec<GithubAdd>, InstallFailure> {
+    let mut out = Vec::new();
+    for item in parsed {
+        let AddKind::Github(spec) = &item.kind else {
+            continue;
+        };
+        if matches!(target, ManifestTarget::PackageJson { .. }) {
+            return Err(package_json_remote_scheme());
+        }
+        let project_dir = target_dir(target)?;
+        let lock_path = project_dir.join(LOCKFILE_NAME);
+        let (lockfile, _) = read_lock_snapshot(&lock_path)?;
+        let prepared = if options.offline {
+            offline_github(spec, &lockfile, cas)?
+        } else {
+            let client = github.ok_or_else(|| {
+                InstallFailure::Runtime(
+                    "github package install requires a GitHub client".to_owned(),
+                )
+            })?;
+            let fetched = client
+                .fetch_package(spec.owner(), spec.repo(), spec.requested_ref())
+                .map_err(InstallFailure::Runtime)?;
+            prepare_github_package(
+                cas,
+                spec.owner(),
+                spec.repo(),
+                &fetched,
+                &NpmLimits::default(),
+            )
+            .map_err(InstallFailure::Runtime)?
+        };
+        let import_key = match &options.name {
+            Some(name) => {
+                validate_import_key(name)?;
+                name.clone()
+            }
+            None => prepared.import_name.clone().ok_or_else(|| {
+                usage("`--name` is required; the GitHub package has no usable import key")
+            })?,
+        };
+        let previous = lockfile
+            .github
+            .specifiers
+            .get(&spec.lock_key())
+            .and_then(|key| key.rsplit_once('@'))
+            .map(|(_, sha)| sha.to_owned());
+        out.push(GithubAdd {
+            import_key,
+            stored_value: spec.canonical().to_owned(),
+            commit: prepared.locked.commit.clone(),
+            previous_commit: previous,
+            prepared_files: prepared.locked.files.clone(),
+            prepared_exports: prepared.locked.exports.clone(),
+            archive_sha256: prepared.locked.archive_sha256.clone(),
+            requested_ref: prepared.locked.requested_ref.clone(),
+            npm_dependencies: prepared.npm_dependencies.clone(),
+            lock_key: spec.lock_key(),
+            ignored_scripts: prepared.ignored_scripts.clone(),
+        });
+    }
+    Ok(out)
+}
+
+fn offline_github(
+    spec: &GithubPackageSpecifier,
+    lockfile: &Lockfile,
+    cas: &CasStore,
+) -> Result<crate::github_install::PreparedGithubPackage, InstallFailure> {
+    let pkg_key = lockfile
+        .github
+        .specifiers
+        .get(&spec.lock_key())
+        .ok_or_else(|| {
+            InstallFailure::Runtime(format!(
+                "offline github resolution failed: `{}` is not in vael.lock and --offline disables network fetches",
+                spec.canonical()
+            ))
+        })?;
+    let locked = lockfile.github.packages.get(pkg_key).ok_or_else(|| {
+        InstallFailure::Runtime(format!("github package `{pkg_key}` is not in vael.lock"))
+    })?;
+    for (path, file) in &locked.files {
+        read_locked_github_file(
+            cas,
+            lockfile,
+            &crate::github_pkg_url(spec.owner(), spec.repo(), &locked.commit, path)
+                .map_err(InstallFailure::Runtime)?,
+        )
+        .map_err(|_| {
+            InstallFailure::Runtime(format!(
+                "offline github resolution failed: `{path}` is not in the CAS"
+            ))
+        })?;
+        let _ = file;
+    }
+    let ignored_scripts = locked_github_scripts(cas, lockfile, spec, locked)?;
+    Ok(crate::github_install::PreparedGithubPackage {
+        import_name: None,
+        locked: locked.clone(),
+        npm_dependencies: locked
+            .dependencies
+            .npm
+            .iter()
+            .filter_map(|(name, key)| {
+                let version = key.split('@').next_back()?;
+                Some((name.clone(), version.to_owned()))
+            })
+            .collect(),
+        ignored_scripts,
+    })
+}
+
+fn locked_github_scripts(
+    cas: &CasStore,
+    lockfile: &Lockfile,
+    spec: &GithubPackageSpecifier,
+    locked: &LockedGithubPackage,
+) -> Result<Vec<String>, InstallFailure> {
+    let Some(file) = locked.files.get("package.json") else {
+        return Ok(Vec::new());
+    };
+    let url = crate::github_pkg_url(spec.owner(), spec.repo(), &locked.commit, "package.json")
+        .map_err(InstallFailure::Runtime)?;
+    let bytes = read_locked_github_file(cas, lockfile, &url).map_err(InstallFailure::Runtime)?;
+    let _ = file;
+    Ok(PackageJson::parse_bytes(&bytes)
+        .map(|pkg| pkg.ignored_lifecycle_scripts())
+        .unwrap_or_default())
+}
+
+fn install_github_imports<G: GithubPackageClient + ?Sized>(
+    specs: &[GithubPackageSpecifier],
+    lockfile: &mut Lockfile,
+    cas: &CasStore,
+    github: Option<&G>,
+    offline: bool,
+    frozen: bool,
+) -> Result<Vec<GithubAdd>, InstallFailure> {
+    let mut out = Vec::new();
+    for spec in specs {
+        let existing = lockfile
+            .github
+            .specifiers
+            .get(&spec.lock_key())
+            .and_then(|key| lockfile.github.packages.get(key))
+            .cloned();
+        if offline || frozen {
+            let Some(locked) = existing else {
+                let reason = format!("`{}` is not in vael.lock", spec.canonical());
+                return Err(if frozen {
+                    InstallFailure::Runtime(format!("frozen lockfile violation: {reason}"))
+                } else {
+                    InstallFailure::Runtime(format!(
+                        "offline github resolution failed: {reason} and --offline disables network fetches"
+                    ))
+                });
+            };
+            for path in locked.files.keys() {
+                let url = crate::github_pkg_url(spec.owner(), spec.repo(), &locked.commit, path)
+                    .map_err(InstallFailure::Runtime)?;
+                read_locked_github_file(cas, lockfile, &url).map_err(|err| {
+                    if frozen {
+                        InstallFailure::Runtime(format!("frozen lockfile violation: {err}"))
+                    } else {
+                        InstallFailure::Runtime(err)
+                    }
+                })?;
+            }
+            out.push(github_add_from_locked(
+                spec,
+                &locked,
+                None,
+                locked_github_scripts(cas, lockfile, spec, &locked)?,
+            ));
+            continue;
+        }
+        let client = github.ok_or_else(|| {
+            InstallFailure::Runtime("github package install requires a GitHub client".to_owned())
+        })?;
+        let fetched = client
+            .fetch_package(spec.owner(), spec.repo(), spec.requested_ref())
+            .map_err(InstallFailure::Runtime)?;
+        let prepared = prepare_github_package(
+            cas,
+            spec.owner(),
+            spec.repo(),
+            &fetched,
+            &NpmLimits::default(),
+        )
+        .map_err(InstallFailure::Runtime)?;
+        let previous = existing.as_ref().map(|pkg| pkg.commit.clone());
+        out.push(GithubAdd {
+            import_key: spec.lock_key(),
+            stored_value: spec.canonical().to_owned(),
+            commit: prepared.locked.commit.clone(),
+            previous_commit: previous,
+            prepared_files: prepared.locked.files,
+            prepared_exports: prepared.locked.exports,
+            archive_sha256: prepared.locked.archive_sha256,
+            requested_ref: prepared.locked.requested_ref,
+            npm_dependencies: prepared.npm_dependencies,
+            lock_key: spec.lock_key(),
+            ignored_scripts: prepared.ignored_scripts,
+        });
+    }
+    Ok(out)
+}
+
+fn github_add_from_locked(
+    spec: &GithubPackageSpecifier,
+    locked: &LockedGithubPackage,
+    npm: Option<Vec<(String, String)>>,
+    ignored_scripts: Vec<String>,
+) -> GithubAdd {
+    GithubAdd {
+        import_key: spec.lock_key(),
+        stored_value: spec.canonical().to_owned(),
+        commit: locked.commit.clone(),
+        previous_commit: Some(locked.commit.clone()),
+        prepared_files: locked.files.clone(),
+        prepared_exports: locked.exports.clone(),
+        archive_sha256: locked.archive_sha256.clone(),
+        requested_ref: locked.requested_ref.clone(),
+        npm_dependencies: npm.unwrap_or_else(|| {
+            locked
+                .dependencies
+                .npm
+                .iter()
+                .filter_map(|(name, key)| {
+                    key.rsplit_once('@')
+                        .map(|(_, version)| (name.clone(), version.to_owned()))
+                })
+                .collect()
+        }),
+        lock_key: spec.lock_key(),
+        ignored_scripts,
+    }
+}
+
+fn github_script_label(add: &GithubAdd) -> String {
+    let owner_repo = add
+        .lock_key
+        .split_once('@')
+        .map(|(head, _)| head)
+        .unwrap_or(add.lock_key.as_str());
+    format!("{owner_repo}@{}", add.commit)
+}
+
+fn fill_github_npm_keys(adds: &mut [GithubAdd], lockfile: &Lockfile) -> Result<(), InstallFailure> {
+    for add in adds {
+        let mut npm = std::collections::BTreeMap::new();
+        for (name, range) in &add.npm_dependencies {
+            let spec_key = format!("{name}@{range}");
+            let pkg_key = lockfile.specifiers.get(&spec_key).cloned().ok_or_else(|| {
+                InstallFailure::Runtime(format!(
+                    "npm dependency `{spec_key}` of `{}` was not pinned",
+                    add.stored_value
+                ))
+            })?;
+            npm.insert(name.clone(), pkg_key);
+        }
+        add.npm_dependencies = npm.into_iter().collect();
+    }
+    Ok(())
+}
+
+fn record_github_adds(lockfile: &mut Lockfile, adds: &[GithubAdd]) -> Result<(), InstallFailure> {
+    for add in adds {
+        let owner_repo = add
+            .lock_key
+            .split_once('@')
+            .map(|(head, _)| head)
+            .unwrap_or(add.lock_key.as_str());
+        let pkg_key = format!("{owner_repo}@{}", add.commit);
+        let mut dependencies = crate::lockfile::LockedEcosystemDependencies::default();
+        for (name, range) in &add.npm_dependencies {
+            let spec_key = format!("{name}@{range}");
+            if let Some(pkg) = lockfile.specifiers.get(&spec_key) {
+                dependencies.npm.insert(name.clone(), pkg.clone());
+            } else if lockfile.packages.contains_key(range) {
+                dependencies.npm.insert(name.clone(), range.clone());
+            }
+        }
+        lockfile
+            .github
+            .specifiers
+            .insert(add.lock_key.clone(), pkg_key.clone());
+        lockfile.github.packages.insert(
+            pkg_key,
+            LockedGithubPackage {
+                commit: add.commit.clone(),
+                requested_ref: add.requested_ref.clone(),
+                archive_sha256: add.archive_sha256.clone(),
+                exports: add.prepared_exports.clone(),
+                files: add.prepared_files.clone(),
+                dependencies,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn github_update_lines(adds: &[GithubAdd]) -> String {
+    let mut lines = Vec::new();
+    for add in adds {
+        match &add.previous_commit {
+            Some(previous) if previous != &add.commit => {
+                lines.push(format!(
+                    "updated {} -> {} (was {previous})",
+                    add.stored_value, add.commit
+                ));
+            }
+            None => lines.push(format!(
+                "added {} -> {} ({})",
+                add.lock_key, add.stored_value, add.commit
+            )),
+            Some(_) => {}
+        }
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
 }
 
 #[cfg(all(test, unix))]

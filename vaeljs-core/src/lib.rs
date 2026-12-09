@@ -439,6 +439,8 @@ mod keepass;
 // not install it, so a public `jsr:` import requires the remote-loading opt-in.
 // The engine-neutral JSR core, remote transport, cache, and GitHub parser live
 // in `vaeljs-remote`.
+#[cfg(feature = "npm")]
+mod github_pkg_loader;
 mod jsr_loader;
 mod loader;
 #[cfg(any(feature = "vael-redis", feature = "vael-nats", feature = "vael-amqp"))]

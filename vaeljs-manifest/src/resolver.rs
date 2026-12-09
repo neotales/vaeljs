@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
-use crate::specifier::{MAX_SUBPATH_BYTES, is_windows_drive_path, validate_module_path};
+use crate::specifier::{
+    GithubPackageSpecifier, MAX_SUBPATH_BYTES, is_windows_drive_path, validate_module_path,
+};
 use crate::{
     DiscoveredManifest, Error, ExportKey, Exports, ImportMap, NormalizedSpecifier, PackageName,
     Workspace, normalize_specifier,
@@ -179,6 +181,57 @@ impl ImportResolver {
         Ok(ResolvedImport::Unmapped)
     }
 
+    /// Splits `specifier` into a package-form GitHub import and an optional subpath.
+    ///
+    /// Exact keys win. Otherwise the longest import key `K` such that
+    /// `specifier` is `K/<sub>` and `K` maps to a package-form `github:` target
+    /// is used. File-form GitHub targets are not claimed.
+    pub fn github_package_import(
+        &self,
+        specifier: &str,
+    ) -> Option<(GithubPackageSpecifier, Option<String>)> {
+        fn lookup<'a>(
+            imports: &'a ImportMap,
+            specifier: &str,
+        ) -> Option<(&'a NormalizedSpecifier, Option<String>)> {
+            if let Some(target) = imports.get(specifier) {
+                return Some((target, None));
+            }
+            let mut best: Option<(&str, &NormalizedSpecifier, String)> = None;
+            for (key, target) in imports.iter() {
+                if key.ends_with('/') {
+                    continue;
+                }
+                let Some(rest) = specifier.strip_prefix(key) else {
+                    continue;
+                };
+                let Some(sub) = rest.strip_prefix('/') else {
+                    continue;
+                };
+                if sub.is_empty() {
+                    continue;
+                }
+                let replace = match &best {
+                    None => true,
+                    Some((current, _, _)) => key.len() > current.len(),
+                };
+                if replace {
+                    best = Some((key, target, sub.to_owned()));
+                }
+            }
+            best.map(|(_, target, sub)| (target, Some(sub)))
+        }
+        let (target, sub) = if let Some(active) = &self.active {
+            lookup(&active.imports, specifier).or_else(|| lookup(&self.root.imports, specifier))
+        } else {
+            lookup(&self.root.imports, specifier)
+        }?;
+        let NormalizedSpecifier::GithubPackage(package) = target else {
+            return None;
+        };
+        Some((package.clone(), sub))
+    }
+
     fn resolve_workspace_package(&self, specifier: &str) -> Result<Option<ResolvedImport>, Error> {
         if !specifier.starts_with('@') {
             return Ok(None);
@@ -336,6 +389,9 @@ fn resolve_prefix_target(
         NormalizedSpecifier::Https(_) | NormalizedSpecifier::Bare(_) => {
             unreachable!("https and bare targets are handled before matching")
         }
+        NormalizedSpecifier::GithubPackage(_) => Err(Error::InvalidSpecifier {
+            reason: "a package-form github import cannot be a prefix map".to_owned(),
+        }),
     }
 }
 
