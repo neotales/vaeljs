@@ -134,7 +134,8 @@ console.log(typeof Vael.getBuiltInModule("vael:win32/shortcut"));
             8
         } else {
             usize::from(cfg!(feature = "vael-win32-pe"))
-        };
+        }
+        + 2 * usize::from(cfg!(feature = "vael-db"));
     let expected_ansi = if cfg!(feature = "vael-ansi") {
         "object"
     } else {

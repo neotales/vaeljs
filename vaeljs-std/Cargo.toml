@@ -116,6 +116,9 @@ zstd = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
+# Stay on 0.61.x. tokio, mio, socket2, and deno_core still use 0.61.2; 0.62+
+# would add another windows-sys version and fail deny.toml multiple-versions.
+# Dependabot ignores >= 0.62.0 for the same reason.
 windows-sys = { version = "0.61.2", optional = true, features = [
     "Wdk_System_SystemServices",
     "Win32_Foundation",
