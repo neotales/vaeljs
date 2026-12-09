@@ -192,6 +192,10 @@ pub(crate) struct NpmLoader {
     projects: RefCell<BTreeMap<PathBuf, Option<ProjectPackageResolver>>>,
     lockfiles: RefCell<BTreeMap<PathBuf, LockfileSlot>>,
     npmrcs: RefCell<BTreeMap<PathBuf, NpmrcConfig>>,
+    /// Project directory whose `vael.lock` pinned a JSR package for this runtime.
+    jsr_lock_dir: RefCell<Option<PathBuf>>,
+    /// Canonical JSR URLs resolved from that lockfile. Load uses the CAS for these.
+    locked_jsr_urls: RefCell<BTreeSet<String>>,
 }
 
 impl NpmLoader {
@@ -216,6 +220,8 @@ impl NpmLoader {
             projects: RefCell::new(BTreeMap::new()),
             lockfiles: RefCell::new(BTreeMap::new()),
             npmrcs: RefCell::new(BTreeMap::new()),
+            jsr_lock_dir: RefCell::new(None),
+            locked_jsr_urls: RefCell::new(BTreeSet::new()),
         }
     }
 
@@ -463,6 +469,55 @@ impl NpmLoader {
             .map_err(|err| err.to_string())
     }
 
+    pub(crate) fn cas_for_jsr(&self) -> Result<CasStore, String> {
+        self.cas_store()
+    }
+
+    /// Reads `vael.lock` for a file referrer, remembering the directory so a
+    /// later `jsr.io` referrer can reuse it. `--no-npm` does not disable this.
+    ///
+    /// A `vael.jsonc` workspace member reads the root lockfile via
+    /// [`workspace_lock_dir`], not a nearer member file and not an ancestor
+    /// outside that workspace.
+    pub(crate) fn lockfile_for_jsr(&self, referrer: &str) -> Result<Option<Lockfile>, String> {
+        if let Ok(dir) = file_referrer_dir(referrer)
+            && let Some((found, lockfile)) = jsr_lock_near(&dir)?
+        {
+            *self.jsr_lock_dir.borrow_mut() = Some(found);
+            return Ok(Some(lockfile));
+        }
+        if let Some(dir) = self.jsr_lock_dir.borrow().clone() {
+            return Ok(vaeljs_npm::read_lockfile_near(&dir)?.map(|(_, lock)| lock));
+        }
+        if let Some(dir) = &self.manifest_root
+            && let Some((found, lockfile)) = vaeljs_npm::read_lockfile_near(dir)?
+        {
+            *self.jsr_lock_dir.borrow_mut() = Some(found);
+            return Ok(Some(lockfile));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn remember_locked_jsr(&self, url: &str) {
+        self.locked_jsr_urls.borrow_mut().insert(url.to_owned());
+    }
+
+    pub(crate) fn is_locked_jsr_url(&self, url: &str) -> bool {
+        self.locked_jsr_urls.borrow().contains(url)
+    }
+
+    pub(crate) fn jsr_project_dir(&self) -> Option<PathBuf> {
+        self.jsr_lock_dir.borrow().clone()
+    }
+
+    pub(crate) fn npm_offline(&self) -> bool {
+        self.options.offline
+    }
+
+    pub(crate) fn npm_frozen(&self) -> bool {
+        self.options.frozen_lockfile
+    }
+
     fn cas_store(&self) -> Result<CasStore, String> {
         let root = self.cas_root.as_deref().ok_or_else(|| {
             "no CAS cache directory is configured; set XDG_CACHE_HOME, HOME, or NpmOptions::with_cache_dir"
@@ -693,6 +748,32 @@ impl NpmLoader {
             None => *graph_slot = Some(sub_graph),
         }
         Ok(())
+    }
+}
+
+/// Workspace root lock when `start` is inside a `vael.jsonc` workspace.
+///
+/// A missing root lock is absence, not a walk into a lock outside the
+/// workspace. Standalone directories keep [`vaeljs_npm::read_lockfile_near`].
+fn jsr_lock_near(start: &Path) -> Result<Option<(PathBuf, Lockfile)>, String> {
+    match workspace_lock_dir(start).map_err(|err| err.to_string())? {
+        Some(root) => read_regular_lock(&root),
+        None => vaeljs_npm::read_lockfile_near(start),
+    }
+}
+
+fn read_regular_lock(dir: &Path) -> Result<Option<(PathBuf, Lockfile)>, String> {
+    let path = dir.join(LOCKFILE_NAME);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err("refusing to read a symlinked vael.lock".to_owned())
+        }
+        Ok(_) => {
+            let lockfile = Lockfile::read_from_path(&path).map_err(|err| err.to_string())?;
+            Ok(Some((dir.to_path_buf(), lockfile)))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.to_string()),
     }
 }
 

@@ -42,6 +42,8 @@
 pub mod cas;
 pub mod exports;
 pub mod install;
+pub mod jsr_install;
+pub mod jsr_lock;
 pub mod lockfile;
 pub mod npmrc;
 pub mod package_json;
@@ -59,7 +61,16 @@ pub use exports::{
     REQUIRE_CONDITIONS, ResolveMode, ResolvedNpmTarget, ResolvedPackageFile,
 };
 pub use install::{
-    AddOptions, InstallFailure, InstallOptions, InstallReport, add_packages, install_project,
+    AddOptions, InstallFailure, InstallOptions, InstallReport, add_packages, add_packages_with_jsr,
+    install_project, install_project_with_jsr,
+};
+pub use jsr_install::{
+    JsrFetchError, JsrRegistry, JsrRequest, JsrResolveOutput, PendingNpmLink, RemoteJsrRegistry,
+    ResolvedJsrAdd, link_npm_dependencies, resolve_jsr_graph,
+};
+pub use jsr_lock::{
+    LockedJsrError, LockedJsrImport, LockedJsrModule, MISSING_PIN_MESSAGE, is_jsr_module_url,
+    load_locked_url, read_lockfile_near, resolve_locked_import, resolve_locked_specifier,
 };
 pub use lockfile::{
     LOCKFILE_NAME, LOCKFILE_VERSION, LOCKFILE_VERSION_V1, LOCKFILE_VERSION_V2,

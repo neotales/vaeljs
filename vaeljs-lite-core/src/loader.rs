@@ -651,13 +651,17 @@ impl FileResolver {
     }
 
     fn resolve_jsr_target(&self, base: &str, name: &str, jsr_spec: &str) -> Result<String> {
+        #[cfg(feature = "npm")]
+        if let Some(resolved) = self.try_locked_jsr(base, name, jsr_spec)? {
+            return Ok(resolved);
+        }
         #[cfg(not(feature = "remote"))]
         {
             let _ = jsr_spec;
             Err(Error::new_resolving_message(
                 display_referrer(base),
                 display_specifier(name),
-                "remote module loading is not enabled in this build",
+                "not in vael.lock; run vjs install or pass --allow-remote. jsr: modules require remote module loading",
             ))
         }
         #[cfg(feature = "remote")]
@@ -666,7 +670,7 @@ impl FileResolver {
                 return Err(Error::new_resolving_message(
                     display_referrer(base),
                     display_specifier(name),
-                    "jsr: modules require remote module loading; create the Runtime with Runtime::with_remote (vjs-lite --allow-remote) to enable them",
+                    "not in vael.lock; run vjs install or pass --allow-remote. jsr: modules require remote module loading",
                 ));
             };
             remote.resolve_jsr(jsr_spec).map_err(|reason| {
@@ -676,6 +680,75 @@ impl FileResolver {
                     format!("cannot resolve `{}`: {reason}", display_specifier(jsr_spec)),
                 )
             })
+        }
+    }
+
+    #[cfg(feature = "npm")]
+    fn try_locked_jsr(&self, base: &str, name: &str, jsr_spec: &str) -> Result<Option<String>> {
+        let lockfile = self.npm.lockfile_for_jsr(base).map_err(|reason| {
+            Error::new_resolving_message(display_referrer(base), display_specifier(name), reason)
+        })?;
+        let Some(lockfile) = lockfile else {
+            return Ok(None);
+        };
+        match vaeljs_npm::resolve_locked_specifier(&lockfile, jsr_spec) {
+            Ok(module) => {
+                self.npm.remember_locked_jsr(&module.canonical_url);
+                Ok(Some(module.canonical_url))
+            }
+            Err(vaeljs_npm::LockedJsrError::MissingPin) => Ok(None),
+            Err(error) => Err(Error::new_resolving_message(
+                display_referrer(base),
+                display_specifier(name),
+                error.to_string(),
+            )),
+        }
+    }
+
+    #[cfg(feature = "npm")]
+    fn try_locked_jsr_child(&self, base: &str, name: &str) -> Result<Option<String>> {
+        let lockfile = self.npm.lockfile_for_jsr(base).map_err(|reason| {
+            Error::new_resolving_message(display_referrer(base), display_specifier(name), reason)
+        })?;
+        let Some(lockfile) = lockfile else {
+            return Ok(None);
+        };
+        match vaeljs_npm::resolve_locked_import(&lockfile, base, name) {
+            Ok(vaeljs_npm::LockedJsrImport::Jsr(module)) => {
+                self.npm.remember_locked_jsr(&module.canonical_url);
+                Ok(Some(module.canonical_url))
+            }
+            Ok(vaeljs_npm::LockedJsrImport::Npm(npm_spec)) => {
+                if !self.npm.is_enabled() {
+                    return Err(Error::new_resolving_message(
+                        display_referrer(base),
+                        display_specifier(name),
+                        "npm module resolution is disabled (--no-npm)",
+                    ));
+                }
+                let Some(dir) = self.npm.jsr_project_dir() else {
+                    return Ok(None);
+                };
+                let anchor = Url::from_file_path(dir.join("vael.jsonc"))
+                    .unwrap_or_else(|_| Url::parse("file:///vael.jsonc").expect("static file URL"));
+                self.npm
+                    .resolve_npm_specifier(&npm_spec, anchor.as_str())
+                    .map(|url| Some(url.to_string()))
+                    .map_err(|reason| {
+                        Error::new_resolving_message(
+                            display_referrer(base),
+                            display_specifier(name),
+                            reason,
+                        )
+                    })
+            }
+            Ok(vaeljs_npm::LockedJsrImport::Node) => Ok(None),
+            Err(vaeljs_npm::LockedJsrError::MissingPin) => Ok(None),
+            Err(error) => Err(Error::new_resolving_message(
+                display_referrer(base),
+                display_specifier(name),
+                error.to_string(),
+            )),
         }
     }
 
@@ -1175,11 +1248,26 @@ impl Resolver for FileResolver {
         }
 
         // 6. Remote `https:` / JSR referrers never consult local filesystem paths.
+        #[cfg(all(feature = "npm", feature = "remote"))]
+        if self.remote.is_none()
+            && vaeljs_npm::is_jsr_module_url(base)
+            && let Some(resolved) = self.try_locked_jsr_child(base, name)?
+        {
+            return Ok(resolved);
+        }
         #[cfg(feature = "remote")]
         if let Ok(base_url) = Url::parse(base)
             && !is_windows_drive_path(base)
             && base_url.scheme() == "https"
         {
+            #[cfg(feature = "npm")]
+            if self.remote.is_none() && vaeljs_npm::is_jsr_module_url(base) {
+                return Err(Error::new_resolving_message(
+                    display_referrer(base),
+                    display_specifier(name),
+                    "not in vael.lock; run vjs install or pass --allow-remote. jsr: modules require remote module loading",
+                ));
+            }
             return self.resolve_from_remote(base, name, &base_url);
         }
 
@@ -1402,6 +1490,56 @@ fn redact_parsed_url(url: &Url) -> String {
     sanitized.set_query(None);
     sanitized.set_fragment(None);
     sanitized.to_string()
+}
+
+#[cfg(feature = "npm")]
+fn load_locked_jsr_bytes(npm: &NpmLoader, name: &str) -> Result<Option<Vec<u8>>> {
+    let Some(lockfile) = npm
+        .lockfile_for_jsr(name)
+        .map_err(|reason| Error::new_loading_message(display_specifier(name), reason))?
+    else {
+        return Ok(None);
+    };
+    let cas = npm
+        .cas_for_jsr()
+        .map_err(|reason| Error::new_loading_message(display_specifier(name), reason))?;
+    let bytes = vaeljs_npm::load_locked_url(&lockfile, &cas, name)
+        .map_err(|error| Error::new_loading_message(display_specifier(name), error.to_string()))?;
+    let path = Url::parse(name)
+        .ok()
+        .map(|url| url.path().to_owned())
+        .unwrap_or_else(|| name.to_owned());
+    let format = module_format(Path::new(&path))
+        .map_err(|reason| Error::new_loading_message(display_specifier(name), reason))?;
+    let source = match format {
+        ModuleFormat::JavaScript => bytes,
+        ModuleFormat::TypeScript => {
+            #[cfg(not(feature = "typescript"))]
+            {
+                let _ = bytes;
+                return Err(Error::new_loading_message(
+                    display_specifier(name),
+                    "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js, .mjs, or .vjs file",
+                ));
+            }
+            #[cfg(feature = "typescript")]
+            {
+                let code = String::from_utf8(bytes).map_err(|_| {
+                    Error::new_loading_message(
+                        display_specifier(name),
+                        "the TypeScript file is not valid UTF-8",
+                    )
+                })?;
+                let url = Url::parse(name).map_err(|error| {
+                    Error::new_loading_message(display_specifier(name), error.to_string())
+                })?;
+                vaeljs_module_policy::typescript::strip(&url, code)
+                    .map(|stripped| stripped.into_bytes())
+                    .map_err(|reason| Error::new_loading_message(display_specifier(name), reason))?
+            }
+        }
+    };
+    Ok(Some(source))
 }
 
 /// Reads and declares an ECMAScript or erasable TypeScript module for QuickJS.
@@ -2038,6 +2176,14 @@ impl Loader for FileLoader {
         }
 
         // Verified JSR modules and ordinary `https:` remote modules.
+        #[cfg(all(feature = "npm", feature = "remote"))]
+        if self.npm.is_locked_jsr_url(name)
+            && let Some(bytes) = load_locked_jsr_bytes(&self.npm, name)?
+        {
+            let module = Module::declare(ctx.clone(), name, bytes)?;
+            set_import_meta_url(&module, name)?;
+            return Ok(module);
+        }
         #[cfg(feature = "remote")]
         if !is_windows_drive_path(name)
             && let Ok(url) = Url::parse(name)

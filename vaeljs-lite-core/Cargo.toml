@@ -284,6 +284,10 @@ required-features = [
 ]
 
 [[test]]
+name = "jsr_lock_manifest"
+required-features = ["manifest", "npm"]
+
+[[test]]
 name = "manifest"
 required-features = ["manifest"]
 

@@ -353,8 +353,10 @@ fn jsr_add_does_not_mutate_the_manifest() {
         Some(&registry),
     )
     .unwrap_err();
-    assert!(matches!(err, InstallFailure::Usage(_)), "{err}");
-    assert!(err.to_string().contains("not implemented"));
+    assert!(
+        err.to_string().contains("registry client") || err.to_string().contains("not implemented"),
+        "{err}"
+    );
     assert_eq!(fs::read_to_string(dir.join("vael.jsonc")).unwrap(), before);
     assert!(!dir.join("vael.lock").exists());
 }

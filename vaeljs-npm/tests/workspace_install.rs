@@ -14,10 +14,12 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use sha2::{Digest, Sha512};
 use vaeljs_npm::{
-    AddOptions, InstallOptions, LOCKFILE_NAME, Lockfile, NpmRegistry, PackageName, Packument,
-    PackumentDist, PackumentVersion, ResolverError, add_packages, install_project, sha256_hex,
+    AddOptions, InstallOptions, JsrFetchError, JsrRegistry, LOCKFILE_NAME, Lockfile, NpmRegistry,
+    PackageName, Packument, PackumentDist, PackumentVersion, ResolverError, add_packages,
+    add_packages_with_jsr, install_project, install_project_with_jsr, sha256_hex,
     workspace_lock_dir,
 };
+use vaeljs_remote::jsr::{PackageId, PackageVersion};
 
 struct MockRegistry {
     origin: String,
@@ -531,13 +533,13 @@ fn sibling_members_share_the_workspace_root_advisory_lock() {
 }
 
 #[test]
-fn jsr_in_a_member_still_fails_before_a_lockfile_write() {
+fn github_in_a_member_fails_before_a_lockfile_write() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("ws");
     write_manifest(&root, r#"{"name":"@app/root","workspaces":["packages/*"]}"#);
     write_manifest(
         &root.join("packages/a"),
-        r#"{"name":"@app/a","imports":{"std":"jsr:@std/assert@1.0.0"}}"#,
+        r#"{"name":"@app/a","imports":{"widget":"github:owner/repo@v1.2.3/src/mod.ts"}}"#,
     );
     let cache = tmp.path().join("cache");
     let err = install_project(
@@ -545,13 +547,230 @@ fn jsr_in_a_member_still_fails_before_a_lockfile_write() {
         None::<&MockRegistry>,
     )
     .unwrap_err();
+    assert!(err.is_usage(), "{err}");
     assert!(
         err.to_string()
-            .contains("`jsr:` install is not implemented"),
+            .contains("`github:` install is not implemented"),
         "{err}"
     );
     assert!(!root.join(LOCKFILE_NAME).exists());
     assert!(!root.join("packages/a").join(LOCKFILE_NAME).exists());
+
+    let err = add_packages(
+        &add_opts(
+            &root.join("packages/a"),
+            &cache,
+            None,
+            &["github:owner/repo@v1.2.3"],
+        ),
+        None::<&MockRegistry>,
+    )
+    .unwrap_err();
+    assert!(err.is_usage(), "{err}");
+    assert!(
+        err.to_string().contains("`github:` add is not implemented"),
+        "{err}"
+    );
+    assert!(!root.join(LOCKFILE_NAME).exists());
+    assert!(!root.join("packages/a").join(LOCKFILE_NAME).exists());
+}
+
+/// One-file JSR package with `moduleGraph2`. No npm edges.
+struct JsrDocs {
+    bodies: BTreeMap<String, Vec<u8>>,
+}
+
+impl JsrDocs {
+    fn tiny() -> Self {
+        let body = "export const value = 1;\n";
+        let digest = sha256_hex(body.as_bytes());
+        let version = format!(
+            r#"{{"manifest":{{"/mod.ts":{{"size":{},"checksum":"sha256-{digest}"}}}},"exports":{{".":"./mod.ts"}},"moduleGraph2":{{"/mod.ts":{{}}}}}}"#,
+            body.len()
+        );
+        let mut bodies = BTreeMap::new();
+        bodies.insert(
+            "meta:@std/assert".to_owned(),
+            br#"{"scope":"std","name":"assert","versions":{"1.0.13":{}}}"#.to_vec(),
+        );
+        bodies.insert("ver:@std/assert@1.0.13".to_owned(), version.into_bytes());
+        bodies.insert(
+            "file:@std/assert@1.0.13/mod.ts".to_owned(),
+            body.as_bytes().to_vec(),
+        );
+        Self { bodies }
+    }
+
+    fn get(&self, key: &str) -> Result<Vec<u8>, JsrFetchError> {
+        self.bodies.get(key).cloned().ok_or(JsrFetchError::NotFound)
+    }
+}
+
+impl JsrRegistry for JsrDocs {
+    fn package_metadata(&self, package: &PackageId) -> Result<Vec<u8>, JsrFetchError> {
+        self.get(&format!("meta:{package}"))
+    }
+
+    fn version_metadata(&self, package: &PackageVersion) -> Result<Vec<u8>, JsrFetchError> {
+        self.get(&format!("ver:{package}"))
+    }
+
+    fn file(&self, package: &PackageVersion, path: &str) -> Result<Vec<u8>, JsrFetchError> {
+        self.get(&format!("file:{package}{path}"))
+    }
+}
+
+#[test]
+fn jsr_in_a_member_resolves_into_the_root_lockfile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("ws");
+    write_manifest(
+        &root,
+        r#"{
+  "name": "@app/root",
+  "workspaces": ["packages/*"],
+  "imports": { "pad-root": "npm:left-pad@1.2.3" }
+}
+"#,
+    );
+    write_manifest(
+        &root.join("packages/a"),
+        r#"{"name":"@app/a","imports":{"std":"jsr:@std/assert@1.0.13"}}"#,
+    );
+    write_manifest(
+        &root.join("packages/b"),
+        r#"{"name":"@app/b","imports":{"pad-b":"npm:left-pad@1.3.0"}}"#,
+    );
+    let cache = tmp.path().join("cache");
+    let mut registry = MockRegistry::new();
+    registry.publish("left-pad", "1.2.3");
+    registry.publish("left-pad", "1.3.0");
+    let docs = JsrDocs::tiny();
+
+    install_project_with_jsr(
+        &install_opts(&root.join("packages/a"), &cache, None),
+        Some(&registry),
+        Some(&docs),
+    )
+    .unwrap();
+    assert_one_root_lock(&root);
+    let lock = Lockfile::read_from_path(&root.join(LOCKFILE_NAME)).unwrap();
+    assert_eq!(lock.version, vaeljs_npm::LOCKFILE_VERSION_V2);
+    assert_eq!(
+        lock.jsr
+            .specifiers
+            .get("@std/assert@1.0.13")
+            .map(String::as_str),
+        Some("@std/assert@1.0.13"),
+        "{:?}",
+        lock.jsr.specifiers
+    );
+    assert!(
+        lock.jsr.packages.contains_key("@std/assert@1.0.13"),
+        "{:?}",
+        lock.jsr.packages.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        lock.specifiers.contains_key("left-pad@1.2.3"),
+        "root npm import missing: {:?}",
+        lock.specifiers
+    );
+    assert!(
+        lock.specifiers.contains_key("left-pad@1.3.0"),
+        "sibling npm import missing: {:?}",
+        lock.specifiers
+    );
+}
+
+#[test]
+fn add_jsr_in_a_member_edits_that_manifest_and_the_root_lockfile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("ws");
+    write_manifest(&root, r#"{"name":"@app/root","workspaces":["packages/*"]}"#);
+    let member_before = "{\n  // keep-member-a\n  \"name\": \"@app/a\"\n}\n";
+    write_manifest(&root.join("packages/a"), member_before);
+    write_manifest(&root.join("packages/b"), r#"{"name":"@app/b"}"#);
+    let cache = tmp.path().join("cache");
+    let mut registry = MockRegistry::new();
+    registry.publish("left-pad", "1.2.3");
+    let docs = JsrDocs::tiny();
+
+    let npm = add_packages(
+        &add_opts(
+            &root.join("packages/b"),
+            &cache,
+            None,
+            &["npm:left-pad@1.2.3"],
+        ),
+        Some(&registry),
+    )
+    .unwrap();
+    assert!(npm.stdout.contains("left-pad"), "{}", npm.stdout);
+
+    let report = add_packages_with_jsr(
+        &add_opts(
+            &root.join("packages/a"),
+            &cache,
+            None,
+            &["jsr:@std/assert@1.0.13"],
+        ),
+        Some(&registry),
+        Some(&docs),
+    )
+    .unwrap();
+    assert!(
+        report
+            .stdout
+            .contains("added @std/assert -> jsr:@std/assert@1.0.13"),
+        "{}",
+        report.stdout
+    );
+    let member = fs::read_to_string(root.join("packages/a/vael.jsonc")).unwrap();
+    assert!(member.contains("keep-member-a"), "{member}");
+    assert!(
+        member.contains("\"@std/assert\": \"jsr:@std/assert@1.0.13\""),
+        "{member}"
+    );
+    assert_one_root_lock(&root);
+    let lock = Lockfile::read_from_path(&root.join(LOCKFILE_NAME)).unwrap();
+    assert!(
+        lock.jsr.specifiers.contains_key("@std/assert@1.0.13"),
+        "{:?}",
+        lock.jsr.specifiers
+    );
+    assert!(
+        lock.specifiers.contains_key("left-pad@1.2.3"),
+        "jsr add dropped the sibling npm pin: {:?}",
+        lock.specifiers
+    );
+}
+
+#[test]
+fn non_member_jsr_add_does_not_use_the_parent_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("ws");
+    let (manifest, package_json) = seed_workspace_root(&root);
+    let neighbor = root.join("neighbor");
+    write_manifest(&neighbor, r#"{"name":"@app/neighbor"}"#);
+    let cache = tmp.path().join("cache");
+    let registry = MockRegistry::new();
+    let docs = JsrDocs::tiny();
+    let added = add_packages_with_jsr(
+        &add_opts(&neighbor, &cache, None, &["jsr:@std/assert@1.0.13"]),
+        Some(&registry),
+        Some(&docs),
+    )
+    .unwrap();
+    assert!(added.stdout.contains("@std/assert"), "{}", added.stdout);
+    assert_parent_isolated(&root, &manifest, &package_json, &registry);
+    assert!(neighbor.join(LOCKFILE_NAME).is_file());
+    assert!(!root.join("packages/a").join(LOCKFILE_NAME).exists());
+    let lock = Lockfile::read_from_path(&neighbor.join(LOCKFILE_NAME)).unwrap();
+    assert!(
+        lock.jsr.specifiers.contains_key("@std/assert@1.0.13"),
+        "{:?}",
+        lock.jsr.specifiers
+    );
 }
 
 fn seed_workspace_root(root: &Path) -> (String, String) {
