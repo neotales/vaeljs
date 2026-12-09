@@ -76,13 +76,18 @@
         }
     }
 
-    class EventEmitter {
+    function initEventEmitter(self, options) {
+        self[kEvents] = new Map();
+        self[kMaxListeners] = undefined;
+        self[kCaptureRejections] = options && typeof options === "object" && options.captureRejections !== undefined
+            ? Boolean(options.captureRejections)
+            : captureRejectionsValue;
+        return self;
+    }
+
+    class EventEmitterImpl {
         constructor(options) {
-            this[kEvents] = new Map();
-            this[kMaxListeners] = undefined;
-            this[kCaptureRejections] = options && typeof options === "object" && options.captureRejections !== undefined
-                ? Boolean(options.captureRejections)
-                : captureRejectionsValue;
+            initEventEmitter(this, options);
         }
 
         setMaxListeners(n) {
@@ -239,6 +244,10 @@
             return events ? Array.from(events.keys()) : [];
         }
     }
+
+    const EventEmitter = installLegacyCallable("EventEmitter", EventEmitterImpl, (self, args) => {
+        initEventEmitter(self, args[0]);
+    });
 
     function makeAbortError(signal) {
         if (signal && signal.reason !== undefined) {

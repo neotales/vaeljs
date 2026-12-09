@@ -1190,6 +1190,99 @@
         }
     }
 
+    const MAX_NODE_DEBUG_CHARS = 4096;
+    const MAX_NODE_DEBUG_PARTS = 256;
+    const MAX_NODE_DEBUG_PART_CHARS = 256;
+
+    function isDebugSeparator(code) {
+        return code === 44 || code <= 32;
+    }
+
+    // Linear `*` glob: split on `*` (consecutive stars collapse to empty segments),
+    // match the prefix, scan middle segments forward with `indexOf`, then the suffix.
+    // No `RegExp` — a pattern of many `*` must stay O(n + m), not catastrophic backtracking.
+    function debugGlobMatches(pattern, text) {
+        const segments = pattern.split("*");
+        if (segments.length === 1) return pattern === text;
+        const prefix = segments[0];
+        const suffix = segments[segments.length - 1];
+        if (text.length < prefix.length + suffix.length) return false;
+        if (prefix.length > 0 && !text.startsWith(prefix)) return false;
+        if (suffix.length > 0 && !text.endsWith(suffix)) return false;
+        let pos = prefix.length;
+        const endLimit = text.length - suffix.length;
+        for (let i = 1; i < segments.length - 1; i++) {
+            const seg = segments[i];
+            if (seg.length === 0) continue;
+            const idx = text.indexOf(seg, pos);
+            if (idx < 0 || idx + seg.length > endLimit) return false;
+            pos = idx + seg.length;
+        }
+        return pos <= endLimit;
+    }
+
+    function debugSectionEnabled(section) {
+        const raw = processMod.env && processMod.env.NODE_DEBUG;
+        if (typeof raw !== "string" || raw.length === 0) return false;
+        const source = raw.length > MAX_NODE_DEBUG_CHARS ? raw.slice(0, MAX_NODE_DEBUG_CHARS) : raw;
+        const parts = [];
+        let start = 0;
+        for (let i = 0; i <= source.length && parts.length < MAX_NODE_DEBUG_PARTS; i++) {
+            const atEnd = i === source.length;
+            if (atEnd || isDebugSeparator(source.charCodeAt(i))) {
+                const partLen = i - start;
+                if (partLen > 0 && partLen <= MAX_NODE_DEBUG_PART_CHARS) {
+                    parts.push(source.slice(start, i).toUpperCase());
+                }
+                start = i + 1;
+            }
+        }
+        if (parts.length === 0) return false;
+        const target = String(section).toUpperCase();
+        for (let i = 0; i < parts.length; i++) {
+            if (debugGlobMatches(parts[i], target)) return true;
+        }
+        return false;
+    }
+
+    function debuglogFn(section, callback) {
+        if (typeof section !== "string") {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "section" argument must be of type string.${formatArgTypeReceived(section)}`,
+            );
+        }
+        let initialized = false;
+        let enabled = false;
+        function init() {
+            if (initialized) return;
+            initialized = true;
+            enabled = debugSectionEnabled(section);
+        }
+        function debug(...args) {
+            init();
+            if (typeof callback === "function") {
+                const cb = callback;
+                callback = undefined;
+                cb(debug);
+            }
+            if (!enabled) return;
+            const msg = formatFn(...args);
+            const line = `${section.toUpperCase()} ${processMod.pid}: ${msg}\n`;
+            processMod.stderr.write(line);
+        }
+        objectDefineProperty(debug, "enabled", {
+            enumerable: true,
+            configurable: true,
+            get() {
+                init();
+                return enabled;
+            },
+        });
+        return debug;
+    }
+
     const utilMod = Object.freeze({
         format: formatFn,
         formatWithOptions,
@@ -1204,5 +1297,7 @@
         TextEncoder,
         TextDecoder,
         isDeepStrictEqual,
+        debuglog: debuglogFn,
+        debug: debuglogFn,
         types: utilTypesMod,
     });

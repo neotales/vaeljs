@@ -15,6 +15,8 @@
  * @since 0.0.0-alpha.0
  */
 declare module "node:os" {
+  import { Buffer } from "node:buffer";
+
   /**
    * CPU core descriptor returned in the array from `cpus()`.
    *
@@ -256,6 +258,150 @@ declare module "node:os" {
   export const constants: OsConstants;
 
   /**
+   * User identity returned by {@link userInfo}.
+   *
+   * On `vjs` and `vjs-lite` native targets this is the real process user.
+   * `wasm32` throws instead of returning this object.
+   *
+   * `T` is `string` by default and `Buffer` when `encoding` is `"buffer"`.
+   *
+   * @since 0.0.0-alpha.11
+   */
+  export interface UserInfo<T extends string | Buffer = string> {
+    /** Numeric uid, or `-1` when the platform has none. @since 0.0.0-alpha.11 */
+    uid: number;
+    /** Numeric gid, or `-1` when the platform has none. @since 0.0.0-alpha.11 */
+    gid: number;
+    /** Account name. @since 0.0.0-alpha.11 */
+    username: T;
+    /** Home directory. @since 0.0.0-alpha.11 */
+    homedir: T;
+    /** Login shell, or `null` when unavailable. @since 0.0.0-alpha.11 */
+    shell: T | null;
+  }
+
+  /**
+   * Encoding selector for {@link userInfo}.
+   *
+   * @since 0.0.0-alpha.11
+   */
+  export interface UserInfoOptions {
+    /** `"utf8"` returns strings. `"buffer"` returns `Buffer`s. @since 0.0.0-alpha.11 */
+    encoding?: "utf8" | "buffer";
+  }
+
+  /**
+   * One address record from {@link networkInterfaces}.
+   *
+   * @since 0.0.0-alpha.11
+   */
+  export interface NetworkInterfaceInfo {
+    /** IP address string. @since 0.0.0-alpha.11 */
+    address: string;
+    /** Subnet mask string. @since 0.0.0-alpha.11 */
+    netmask: string;
+    /** `"IPv4"` or `"IPv6"`. @since 0.0.0-alpha.11 */
+    family: "IPv4" | "IPv6";
+    /** Lowercase MAC address. @since 0.0.0-alpha.11 */
+    mac: string;
+    /** `true` for loopback interfaces. @since 0.0.0-alpha.11 */
+    internal: boolean;
+    /** CIDR notation, or `null` when unavailable. @since 0.0.0-alpha.11 */
+    cidr: string | null;
+    /** IPv6 scope id. Absent for IPv4. @since 0.0.0-alpha.11 */
+    scopeid?: number;
+  }
+
+  /**
+   * Return the current user's uid, gid, username, home directory, and shell.
+   *
+   * Available in both `vjs` and `vjs-lite` on Linux, macOS, and Windows.
+   * `wasm32` throws `ERR_UNSUPPORTED`.
+   *
+   * @returns User identity with string fields.
+   * @throws {Error} with `code = "ERR_UNSUPPORTED"` on `wasm32` or when the host cannot identify the user.
+   * @example
+   * ```ts
+   * import { userInfo } from "node:os";
+   *
+   * const user = userInfo();
+   * console.log(user.username, user.homedir);
+   * const buffered = userInfo({ encoding: "buffer" });
+   * console.log(buffered.username.length);
+   * ```
+   * @since 0.0.0-alpha.11
+   */
+  export function userInfo(): UserInfo<string>;
+  /**
+   * Return string user fields. Omitted `encoding` defaults to `"utf8"`.
+   *
+   * @param options Encoding selector. `"utf8"` and omitted both return strings.
+   * @returns User identity with string fields.
+   * @throws {TypeError} with `code = "ERR_INVALID_ARG_TYPE"` when `options` is not an object.
+   * @example
+   * ```ts
+   * import { userInfo } from "node:os";
+   *
+   * console.log(userInfo({ encoding: "utf8" }).username);
+   * ```
+   * @since 0.0.0-alpha.11
+   */
+  export function userInfo(options: { encoding?: "utf8" }): UserInfo<string>;
+  /**
+   * Return `Buffer` user fields.
+   *
+   * @param options Encoding selector with `encoding` set to `"buffer"`.
+   * @returns User identity whose string fields are `Buffer`s.
+   * @throws {TypeError} with `code = "ERR_INVALID_ARG_VALUE"` when `encoding` is not `"utf8"` or `"buffer"`.
+   * @example
+   * ```ts
+   * import { userInfo } from "node:os";
+   *
+   * console.log(userInfo({ encoding: "buffer" }).homedir.length);
+   * ```
+   * @since 0.0.0-alpha.11
+   */
+  export function userInfo(options: { encoding: "buffer" }): UserInfo<Buffer>;
+  /**
+   * Return user fields as strings or `Buffer`s depending on `encoding`.
+   *
+   * @param options Optional encoding selector.
+   * @returns User identity. String fields are `Buffer`s when `encoding` is `"buffer"`.
+   * @throws {TypeError} with `code = "ERR_INVALID_ARG_TYPE"` when `options` is not an object.
+   * @throws {TypeError} with `code = "ERR_INVALID_ARG_VALUE"` when `encoding` is not `"utf8"` or `"buffer"`.
+   * @throws {Error} with `code = "ERR_UNSUPPORTED"` on `wasm32` or when the host cannot identify the user.
+   * @example
+   * ```ts
+   * import { userInfo } from "node:os";
+   *
+   * const user = userInfo({ encoding: "utf8" });
+   * console.log(user.uid, user.gid);
+   * ```
+   * @since 0.0.0-alpha.11
+   */
+  export function userInfo(options?: UserInfoOptions): UserInfo<string | Buffer>;
+
+  /**
+   * Return a map of network interface name to address records.
+   *
+   * Available in both `vjs` and `vjs-lite` on Linux, macOS, and Windows.
+   * `wasm32` throws `ERR_UNSUPPORTED`.
+   *
+   * @returns Interface name to address list. The map has a null prototype.
+   * @throws {Error} with `code = "ERR_UNSUPPORTED"` on `wasm32` or when enumeration fails.
+   * @example
+   * ```ts
+   * import { networkInterfaces } from "node:os";
+   *
+   * const ifaces = networkInterfaces();
+   * const first = Object.values(ifaces)[0];
+   * console.log(first?.[0]?.address);
+   * ```
+   * @since 0.0.0-alpha.11
+   */
+  export function networkInterfaces(): Record<string, NetworkInterfaceInfo[]>;
+
+  /**
    * Default export mirroring `node:os` named exports.
    *
    * @since 0.0.0-alpha.0
@@ -289,6 +435,10 @@ declare module "node:os" {
     readonly devNull: typeof devNull;
     /** Operating system constants. @since 0.0.0-alpha.2 */
     readonly constants: OsConstants;
+    /** Return the current user identity. @since 0.0.0-alpha.11 */
+    userInfo: typeof userInfo;
+    /** Return network interface addresses. @since 0.0.0-alpha.11 */
+    networkInterfaces: typeof networkInterfaces;
   };
   /**
    * Default export object providing all `node:os` functions and `EOL`.

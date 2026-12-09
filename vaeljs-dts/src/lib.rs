@@ -3082,6 +3082,8 @@ const NODE_OS_EXPORTS: ModuleExports = ModuleExports {
         "release",
         "devNull",
         "constants",
+        "userInfo",
+        "networkInterfaces",
     ],
     has_default: true,
 };
@@ -3363,7 +3365,16 @@ const NODE_TTY_LITE_EXPORTS: ModuleExports = ModuleExports {
 
 const NODE_URL_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:url",
-    exports: &["fileURLToPath", "pathToFileURL", "URL", "URLSearchParams"],
+    exports: &[
+        "fileURLToPath",
+        "pathToFileURL",
+        "URL",
+        "URLSearchParams",
+        "parse",
+        "format",
+        "resolve",
+        "Url",
+    ],
     has_default: true,
 };
 
@@ -3383,6 +3394,8 @@ const NODE_UTIL_EXPORTS: ModuleExports = ModuleExports {
         "TextEncoder",
         "TextDecoder",
         "isDeepStrictEqual",
+        "debuglog",
+        "debug",
         "types",
     ],
     has_default: true,
