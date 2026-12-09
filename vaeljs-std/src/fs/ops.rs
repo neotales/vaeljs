@@ -2,12 +2,12 @@ use std::borrow::Cow;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::fs::error::{FsError, map_getrandom_error, map_io_error};
 use crate::fs::types::{
     AtomicWriteOptions, CopyOptions, CpOptions, DirEntry, FileInfo, MkdirOptions, ReadOptions,
-    RemoveOptions, SymlinkKind, WriteOptions,
+    RecursiveDirEntry, RemoveOptions, SymlinkKind, WriteOptions,
 };
 
 const MAX_PREALLOC_BYTES: usize = 1024 * 1024;
@@ -27,6 +27,10 @@ pub const R_OK: u32 = 4;
 pub const MAX_CP_DEPTH: usize = 64;
 /// Maximum total entries copied by a single [`cp`] call.
 pub const MAX_CP_ENTRIES: usize = 100_000;
+/// Maximum directory descent depth permitted by [`read_dir_recursive`].
+pub const MAX_READDIR_DEPTH: usize = 64;
+/// Maximum entries returned by a single [`read_dir_recursive`] call.
+pub const MAX_READDIR_ENTRIES: usize = 65_536;
 
 /// RAII guard that removes a newly created temporary or partial destination file
 /// on drop unless disarmed after commit.
@@ -873,12 +877,51 @@ pub fn lstat(path: impl AsRef<Path>) -> Result<FileInfo, FsError> {
     Ok(file_info_from_metadata(&meta))
 }
 
+/// Classifies a directory entry without following links.
+///
+/// On Windows, `is_symlink_or_reparse` treats directory junctions and other
+/// reparse points as links so recursive walks never descend into them. The
+/// metadata read is `symlink_metadata`, matching `cp`, and does not follow the
+/// reparse point.
+fn dir_entry_from_std(entry: fs::DirEntry) -> Result<DirEntry, FsError> {
+    let name = entry
+        .file_name()
+        .into_string()
+        .map_err(|_| FsError::InvalidUtf8 {
+            reason: "directory entry name is not valid UTF-8",
+        })?;
+    let file_type = entry.file_type().map_err(map_io_error)?;
+    let is_link = dir_entry_is_link(&entry, &file_type)?;
+    Ok(DirEntry {
+        name,
+        is_file: !is_link && file_type.is_file(),
+        is_directory: !is_link && file_type.is_dir(),
+        is_symlink: is_link,
+    })
+}
+
+fn dir_entry_is_link(entry: &fs::DirEntry, file_type: &fs::FileType) -> Result<bool, FsError> {
+    #[cfg(windows)]
+    {
+        let _ = file_type;
+        let meta = fs::symlink_metadata(entry.path()).map_err(map_io_error)?;
+        Ok(is_symlink_or_reparse(&meta))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = entry;
+        Ok(file_type.is_symlink())
+    }
+}
+
 /// Lists direct entries in the directory at `path`, sorted deterministically by
 /// [`DirEntry::name`].
 ///
-/// Does not include `.` or `..` and does not follow symbolic links. Fails
-/// closed with [`crate::fs::FsErrorCode::InvalidUtf8`] if any entry name is not
-/// valid UTF-8.
+/// Does not include `.` or `..` and does not follow symbolic links. On Windows,
+/// directory junctions and other reparse points are classified as symbolic links
+/// (not directories) via [`is_symlink_or_reparse`], so callers do not treat them
+/// as descendable directories. Fails closed with
+/// [`crate::fs::FsErrorCode::InvalidUtf8`] if any entry name is not valid UTF-8.
 ///
 /// # Example
 ///
@@ -904,24 +947,302 @@ pub fn read_dir(path: impl AsRef<Path>) -> Result<Vec<DirEntry>, FsError> {
     let mut entries = Vec::new();
 
     for item in iter {
-        let entry = item.map_err(map_io_error)?;
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| FsError::InvalidUtf8 {
-                reason: "directory entry name is not valid UTF-8",
-            })?;
-        let file_type = entry.file_type().map_err(map_io_error)?;
-        entries.push(DirEntry {
-            name,
-            is_file: file_type.is_file(),
-            is_directory: file_type.is_dir(),
-            is_symlink: file_type.is_symlink(),
-        });
+        entries.push(dir_entry_from_std(item.map_err(map_io_error)?)?);
     }
 
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(entries)
+}
+
+fn path_to_utf8(path: &Path) -> Result<String, FsError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or(FsError::InvalidUtf8 {
+            reason: "path is not valid UTF-8",
+        })
+}
+
+/// Rewrites `/` to the platform separator on Windows so a root supplied as
+/// `foo/bar` cannot later join into mixed `foo/bar\sub`.
+fn normalize_separators(path: &str) -> Cow<'_, str> {
+    #[cfg(windows)]
+    {
+        if path.contains('/') {
+            Cow::Owned(path.replace('/', "\\"))
+        } else {
+            Cow::Borrowed(path)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Cow::Borrowed(path)
+    }
+}
+
+fn join_platform(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        return name.to_owned();
+    }
+    let parent = normalize_separators(parent);
+    let needs_sep = !parent.ends_with('/') && !(cfg!(windows) && parent.ends_with('\\'));
+    let mut out = String::with_capacity(parent.len() + usize::from(needs_sep) + name.len());
+    out.push_str(&parent);
+    if needs_sep {
+        out.push(std::path::MAIN_SEPARATOR);
+    }
+    out.push_str(name);
+    out
+}
+
+fn system_time_from_unix_secs(secs: f64) -> Result<SystemTime, FsError> {
+    if !secs.is_finite() {
+        return Err(FsError::InvalidArgument {
+            reason: "timestamp must be a finite number of Unix seconds",
+        });
+    }
+    // Well inside `SystemTime` on Unix and Windows, and rejects infinities already.
+    const MAX_SECS: f64 = 1e11;
+    if secs.abs() > MAX_SECS {
+        return Err(FsError::InvalidArgument {
+            reason: "timestamp is outside the representable range",
+        });
+    }
+    let negative = secs < 0.0;
+    let abs = secs.abs();
+    let mut whole = abs.trunc() as u64;
+    let mut nanos = (abs.fract() * 1_000_000_000.0).round() as u32;
+    if nanos >= 1_000_000_000 {
+        nanos -= 1_000_000_000;
+        whole = whole.saturating_add(1);
+    }
+    let duration = Duration::new(whole, nanos);
+    let time = if negative {
+        UNIX_EPOCH.checked_sub(duration)
+    } else {
+        UNIX_EPOCH.checked_add(duration)
+    };
+    time.ok_or(FsError::InvalidArgument {
+        reason: "timestamp is outside the representable range",
+    })
+}
+
+fn open_for_utimes(path: &Path) -> Result<File, FsError> {
+    match OpenOptions::new().write(true).open(path) {
+        Ok(file) => Ok(file),
+        Err(err) => {
+            // Windows `File::set_times` needs `FILE_WRITE_ATTRIBUTES`, which
+            // `write(true)` grants for regular files. Directories and read-only
+            // files often refuse that open. A read-only open still lets Unix
+            // `futimens` succeed for entries the process owns. Windows
+            // directories still fail: opening them needs
+            // `FILE_FLAG_BACKUP_SEMANTICS`, which std does not expose without
+            // unsafe.
+            let retry = err.kind() == io::ErrorKind::PermissionDenied
+                || err.kind() == io::ErrorKind::IsADirectory
+                || fs::symlink_metadata(path)
+                    .is_ok_and(|meta| meta.is_dir() || meta.permissions().readonly());
+            if retry && let Ok(file) = OpenOptions::new().read(true).open(path) {
+                return Ok(file);
+            }
+            Err(map_open_file_error(path, err))
+        }
+    }
+}
+
+/// Sets the access and modification times of `path`, following symbolic links.
+///
+/// `atime_secs` and `mtime_secs` are Unix timestamps in seconds. Fractional
+/// seconds and pre-epoch (negative) timestamps are accepted. Non-finite values
+/// fail with [`crate::fs::FsErrorCode::InvalidArgument`].
+///
+/// Regular files are opened with [`OpenOptions::write`] so Windows receives
+/// `FILE_WRITE_ATTRIBUTES`. Directories fall back to a read-only open. That
+/// succeeds on Unix for directories the process owns. On Windows, directory
+/// timestamps may fail with [`crate::fs::FsErrorCode::PermissionDenied`]
+/// because `std` cannot set `FILE_FLAG_BACKUP_SEMANTICS` without `unsafe`.
+///
+/// # Example
+///
+/// ```
+/// use vaeljs_std::fs::{WriteOptions, stat, utimes, write_file};
+///
+/// let dir = tempfile::tempdir().unwrap();
+/// let path = dir.path().join("stamp.txt");
+/// write_file(&path, b"x", WriteOptions::default()).unwrap();
+/// utimes(&path, 1_700_000_000.0, 1_700_000_000.0).unwrap();
+/// let info = stat(&path).unwrap();
+/// assert!(info.modified_ms.unwrap() >= 1_699_999_000_000);
+/// ```
+pub fn utimes(path: impl AsRef<Path>, atime_secs: f64, mtime_secs: f64) -> Result<(), FsError> {
+    let path = path.as_ref();
+    validate_path(path)?;
+    let atime = system_time_from_unix_secs(atime_secs)?;
+    let mtime = system_time_from_unix_secs(mtime_secs)?;
+    let file = open_for_utimes(path)?;
+    let times = fs::FileTimes::new().set_accessed(atime).set_modified(mtime);
+    file.set_times(times).map_err(map_io_error)
+}
+
+struct ReadDirBudget {
+    max_depth: usize,
+    remaining: usize,
+}
+
+fn push_recursive_entry(
+    out: &mut Vec<RecursiveDirEntry>,
+    entry: &DirEntry,
+    parent_path: &str,
+    rel_parent: &str,
+    budget: &mut ReadDirBudget,
+) -> Result<(), FsError> {
+    if budget.remaining == 0 {
+        return Err(FsError::InvalidArgument {
+            reason: "readdir recursive exceeded maximum entry count",
+        });
+    }
+    budget.remaining -= 1;
+    out.push(RecursiveDirEntry {
+        name: entry.name.clone(),
+        relative_path: join_platform(rel_parent, &entry.name),
+        parent_path: parent_path.to_owned(),
+        is_file: entry.is_file,
+        is_directory: entry.is_directory,
+        is_symlink: entry.is_symlink,
+    });
+    Ok(())
+}
+
+/// Reads one directory without first materializing an unbounded listing.
+///
+/// The iterator is consumed one entry at a time. As soon as another entry would
+/// exceed `remaining`, the walk fails and the extra name is dropped. A directory
+/// that fits is sorted before it is returned so emission order stays lexical.
+fn read_dir_bounded(dir: &Path, remaining: usize) -> Result<Vec<DirEntry>, FsError> {
+    let iter = fs::read_dir(dir).map_err(map_io_error)?;
+    let mut entries = Vec::new();
+    for item in iter {
+        if entries.len() >= remaining {
+            return Err(FsError::InvalidArgument {
+                reason: "readdir recursive exceeded maximum entry count",
+            });
+        }
+        entries.push(dir_entry_from_std(item.map_err(map_io_error)?)?);
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(entries)
+}
+
+fn walk_dir_recursive(
+    dir: &Path,
+    parent_display: &str,
+    rel_parent: &str,
+    depth: usize,
+    budget: &mut ReadDirBudget,
+    out: &mut Vec<RecursiveDirEntry>,
+) -> Result<(), FsError> {
+    if depth > budget.max_depth {
+        return Err(FsError::InvalidArgument {
+            reason: "readdir recursive exceeded maximum directory depth",
+        });
+    }
+    let entries = read_dir_bounded(dir, budget.remaining)?;
+    for entry in entries {
+        let relative_path = join_platform(rel_parent, &entry.name);
+        push_recursive_entry(out, &entry, parent_display, rel_parent, budget)?;
+        // Never follow directory symlinks or Windows junctions. `is_symlink` is
+        // set from `is_symlink_or_reparse`, so a junction cannot be descended.
+        if entry.is_directory && !entry.is_symlink {
+            let child = dir.join(&entry.name);
+            let child_parent = join_platform(parent_display, &entry.name);
+            walk_dir_recursive(
+                &child,
+                &child_parent,
+                &relative_path,
+                depth + 1,
+                budget,
+                out,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Lists `path` and its subdirectories in sorted lexical order.
+///
+/// Each directory's entries are emitted before that directory is descended
+/// into (pre-order). Directory symbolic links and Windows junctions are included
+/// but never followed, so cycles cannot loop. Fails with
+/// [`crate::fs::FsErrorCode::InvalidArgument`] if the walk would exceed
+/// [`MAX_READDIR_DEPTH`] or [`MAX_READDIR_ENTRIES`]. Relative paths and
+/// `parent_path` use the platform separator, including when `path` was supplied
+/// with `/` on Windows.
+///
+/// # Example
+///
+/// ```
+/// use vaeljs_std::fs::{MkdirOptions, WriteOptions, mkdir, read_dir_recursive, write_file};
+///
+/// let dir = tempfile::tempdir().unwrap();
+/// let sub = dir.path().join("sub");
+/// mkdir(&sub, MkdirOptions::default()).unwrap();
+/// write_file(sub.join("b.txt"), b"", WriteOptions::default()).unwrap();
+/// write_file(dir.path().join("a.txt"), b"", WriteOptions::default()).unwrap();
+///
+/// let entries = read_dir_recursive(dir.path()).unwrap();
+/// let rel: Vec<&str> = entries.iter().map(|e| e.relative_path.as_str()).collect();
+/// let nested = format!("sub{}b.txt", std::path::MAIN_SEPARATOR);
+/// assert_eq!(rel, ["a.txt", "sub", nested.as_str()]);
+/// ```
+pub fn read_dir_recursive(path: impl AsRef<Path>) -> Result<Vec<RecursiveDirEntry>, FsError> {
+    read_dir_recursive_with_limits(path, MAX_READDIR_DEPTH, MAX_READDIR_ENTRIES)
+}
+
+/// Lists `path` with explicit descent and entry caps.
+///
+/// `max_depth` is the deepest descent permitted below `path`. The listing of
+/// `path` itself is depth 0; entering a child is depth 1. `max_entries` is the
+/// maximum number of entries returned. Each directory is read incrementally and
+/// rejected as soon as another entry would exceed the remaining budget, before
+/// that directory is fully materialized. A directory that fits is then sorted by
+/// name. Directory symbolic links and Windows junctions are listed and never
+/// descended into. `parent_path` uses the platform separator.
+///
+/// [`read_dir_recursive`] calls this with [`MAX_READDIR_DEPTH`] and
+/// [`MAX_READDIR_ENTRIES`].
+///
+/// # Example
+///
+/// ```
+/// use vaeljs_std::fs::{
+///     FsErrorCode, MkdirOptions, WriteOptions, mkdir, read_dir_recursive_with_limits, write_file,
+/// };
+///
+/// let dir = tempfile::tempdir().unwrap();
+/// write_file(dir.path().join("a.txt"), b"", WriteOptions::default()).unwrap();
+/// write_file(dir.path().join("b.txt"), b"", WriteOptions::default()).unwrap();
+/// mkdir(dir.path().join("sub"), MkdirOptions::default()).unwrap();
+///
+/// let entries = read_dir_recursive_with_limits(dir.path(), 2, 8).unwrap();
+/// assert_eq!(entries.len(), 3);
+///
+/// let err = read_dir_recursive_with_limits(dir.path(), 2, 1).unwrap_err();
+/// assert_eq!(err.code(), FsErrorCode::InvalidArgument);
+/// ```
+pub fn read_dir_recursive_with_limits(
+    path: impl AsRef<Path>,
+    max_depth: usize,
+    max_entries: usize,
+) -> Result<Vec<RecursiveDirEntry>, FsError> {
+    let path = path.as_ref();
+    validate_path(path)?;
+    let root = normalize_separators(&path_to_utf8(path)?).into_owned();
+    let mut out = Vec::new();
+    let mut budget = ReadDirBudget {
+        max_depth,
+        remaining: max_entries,
+    };
+    walk_dir_recursive(path, &root, "", 0, &mut budget, &mut out)?;
+    Ok(out)
 }
 
 /// Creates a directory at `path`.
@@ -1873,5 +2194,21 @@ mod tests {
         );
         assert_eq!(fs::read(&dir_link).unwrap(), b"replaced");
         assert_eq!(fs::read(&target_keep).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn join_platform_does_not_mix_separators() {
+        let joined = join_platform("foo/bar", "sub");
+        if cfg!(windows) {
+            assert_eq!(joined, "foo\\bar\\sub");
+            assert!(!joined.contains('/'));
+        } else {
+            assert_eq!(joined, "foo/bar/sub");
+        }
+        assert_eq!(
+            join_platform("", "only"),
+            "only",
+            "an empty parent must not gain a separator"
+        );
     }
 }

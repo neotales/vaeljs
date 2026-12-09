@@ -51,8 +51,8 @@ use vaeljs_node_core::crypto::scrypt::{
 use vaeljs_node_core::fs::{
     CopyOptions, CpOptions, FdTable, FsErrorCode, MkdirOptions, ReadOptions, RemoveOptions,
     SymlinkKind, WriteOptions, access, chmod, copy_file, cp, exists, lstat, mkdir,
-    parse_open_flags, read_dir, read_file, readlink, realpath, remove, rename, stat, symlink,
-    truncate, write_file,
+    parse_open_flags, read_dir, read_dir_recursive, read_file, readlink, realpath, remove, rename,
+    stat, symlink, truncate, utimes, write_file,
 };
 use vaeljs_node_core::helpers::{
     DEFAULT_MAX_FS_READ_BYTES, fs_error_code_str, mkdtemp, node_error_code_str, random_uuid,
@@ -653,6 +653,17 @@ impl From<vaeljs_node_core::fs::FileInfo> for StatDto {
 #[serde(rename_all = "camelCase")]
 struct DirEntryDto {
     name: String,
+    parent_path: String,
+    is_file: bool,
+    is_directory: bool,
+    is_symbolic_link: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecursiveDirEntryDto {
+    name: String,
+    relative_path: String,
     parent_path: String,
     is_file: bool,
     is_directory: bool,
@@ -1287,6 +1298,21 @@ fn map_readdir_entries(path: &str) -> Result<Vec<DirEntryDto>, NodeOpError> {
         .collect())
 }
 
+fn map_readdir_recursive(path: &str) -> Result<Vec<RecursiveDirEntryDto>, NodeOpError> {
+    let entries = read_dir_recursive(path).map_err(NodeOpError::from_fs)?;
+    Ok(entries
+        .into_iter()
+        .map(|e| RecursiveDirEntryDto {
+            name: e.name,
+            relative_path: e.relative_path,
+            parent_path: e.parent_path,
+            is_file: e.is_file,
+            is_directory: e.is_directory,
+            is_symbolic_link: e.is_symlink,
+        })
+        .collect())
+}
+
 #[op2]
 #[buffer]
 fn op_node_fs_read_file_sync(#[string] path: String) -> Result<Vec<u8>, NodeOpError> {
@@ -1335,6 +1361,23 @@ fn op_node_fs_stat_sync(#[string] path: String, follow: bool) -> Result<StatDto,
 #[serde]
 fn op_node_fs_readdir_sync(#[string] path: String) -> Result<Vec<DirEntryDto>, NodeOpError> {
     map_readdir_entries(&path)
+}
+
+#[op2]
+#[serde]
+fn op_node_fs_readdir_recursive_sync(
+    #[string] path: String,
+) -> Result<Vec<RecursiveDirEntryDto>, NodeOpError> {
+    map_readdir_recursive(&path)
+}
+
+#[op2(fast)]
+fn op_node_fs_utimes_sync(
+    #[string] path: String,
+    atime: f64,
+    mtime: f64,
+) -> Result<(), NodeOpError> {
+    utimes(path, atime, mtime).map_err(NodeOpError::from_fs)
 }
 
 #[op2(fast)]
@@ -1646,6 +1689,23 @@ async fn op_node_fs_stat_async(
 #[serde]
 async fn op_node_fs_readdir_async(#[string] path: String) -> Result<Vec<DirEntryDto>, NodeOpError> {
     run_blocking(move || map_readdir_entries(&path)).await
+}
+
+#[op2]
+#[serde]
+async fn op_node_fs_readdir_recursive_async(
+    #[string] path: String,
+) -> Result<Vec<RecursiveDirEntryDto>, NodeOpError> {
+    run_blocking(move || map_readdir_recursive(&path)).await
+}
+
+#[op2]
+async fn op_node_fs_utimes_async(
+    #[string] path: String,
+    atime: f64,
+    mtime: f64,
+) -> Result<(), NodeOpError> {
+    run_blocking(move || utimes(path, atime, mtime).map_err(NodeOpError::from_fs)).await
 }
 
 #[op2]
@@ -3252,6 +3312,8 @@ deno_core::extension!(
         op_node_fs_exists_sync,
         op_node_fs_stat_sync,
         op_node_fs_readdir_sync,
+        op_node_fs_readdir_recursive_sync,
+        op_node_fs_utimes_sync,
         op_node_fs_mkdir_sync,
         op_node_fs_rm_sync,
         op_node_fs_unlink_sync,
@@ -3276,6 +3338,8 @@ deno_core::extension!(
         op_node_fs_write_file_async,
         op_node_fs_stat_async,
         op_node_fs_readdir_async,
+        op_node_fs_readdir_recursive_async,
+        op_node_fs_utimes_async,
         op_node_fs_mkdir_async,
         op_node_fs_rm_async,
         op_node_fs_unlink_async,
@@ -3481,6 +3545,7 @@ const FS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("statSync"),
     ascii_str!("lstatSync"),
     ascii_str!("readdirSync"),
+    ascii_str!("utimesSync"),
     ascii_str!("mkdirSync"),
     ascii_str!("rmSync"),
     ascii_str!("unlinkSync"),
@@ -3506,6 +3571,21 @@ const FS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("watch"),
     ascii_str!("constants"),
     ascii_str!("promises"),
+    ascii_str!("readFile"),
+    ascii_str!("writeFile"),
+    ascii_str!("appendFile"),
+    ascii_str!("stat"),
+    ascii_str!("lstat"),
+    ascii_str!("mkdir"),
+    ascii_str!("readdir"),
+    ascii_str!("access"),
+    ascii_str!("mkdtemp"),
+    ascii_str!("rm"),
+    ascii_str!("unlink"),
+    ascii_str!("rename"),
+    ascii_str!("copyFile"),
+    ascii_str!("realpath"),
+    ascii_str!("utimes"),
 ];
 
 const FS_PROMISES_EXPORTS: &[FastStaticString] = &[
@@ -3531,6 +3611,7 @@ const FS_PROMISES_EXPORTS: &[FastStaticString] = &[
     ascii_str!("truncate"),
     ascii_str!("watch"),
     ascii_str!("constants"),
+    ascii_str!("utimes"),
 ];
 
 const CHILD_PROCESS_EXPORTS: &[FastStaticString] = &[
@@ -4275,6 +4356,8 @@ fn build_v8_node_bootstrap() -> String {
         fsExistsSync: ops.op_node_fs_exists_sync,
         fsStatSync: ops.op_node_fs_stat_sync,
         fsReaddirSync: ops.op_node_fs_readdir_sync,
+        fsReaddirRecursiveSync: ops.op_node_fs_readdir_recursive_sync,
+        fsUtimesSync: ops.op_node_fs_utimes_sync,
         fsMkdirSync: ops.op_node_fs_mkdir_sync,
         fsRmSync: ops.op_node_fs_rm_sync,
         fsUnlinkSync: ops.op_node_fs_unlink_sync,
@@ -4299,6 +4382,8 @@ fn build_v8_node_bootstrap() -> String {
         fsWriteFileAsync: (path, data, append) => ops.op_node_fs_write_file_async(path, rejectSab(data), append),
         fsStatAsync: ops.op_node_fs_stat_async,
         fsReaddirAsync: ops.op_node_fs_readdir_async,
+        fsReaddirRecursiveAsync: ops.op_node_fs_readdir_recursive_async,
+        fsUtimesAsync: ops.op_node_fs_utimes_async,
         fsMkdirAsync: ops.op_node_fs_mkdir_async,
         fsRmAsync: ops.op_node_fs_rm_async,
         fsUnlinkAsync: ops.op_node_fs_unlink_async,

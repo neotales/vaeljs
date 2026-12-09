@@ -19,6 +19,14 @@
 //!   error, and respects `overwrite: false` without clobbering existing entries.
 //! * [`read_dir`] sorts entries deterministically by [`DirEntry::name`] and
 //!   fails closed with [`FsErrorCode::InvalidUtf8`] on non-UTF-8 names.
+//! * [`read_dir_recursive`] walks subdirectories in sorted lexical order, never
+//!   follows directory symbolic links or Windows junctions, checks the entry cap
+//!   before materializing a directory, and fails closed past
+//!   [`MAX_READDIR_DEPTH`] or [`MAX_READDIR_ENTRIES`].
+//! * [`utimes`] sets access and modification times via [`std::fs::File::set_times`].
+//!   Regular files are opened for write so Windows receives `FILE_WRITE_ATTRIBUTES`.
+//!   Directories fall back to a read-only open, which works on Unix for owned
+//!   directories and may fail on Windows (no `FILE_FLAG_BACKUP_SEMANTICS`).
 //!
 //! # Example
 //!
@@ -52,13 +60,14 @@ pub use fd::{
     O_RDWR, O_TRUNC, O_WRONLY, parse_open_flags,
 };
 pub use ops::{
-    F_OK, MAX_CP_DEPTH, MAX_CP_ENTRIES, R_OK, W_OK, X_OK, access, chmod, copy_file, cp, exists,
-    lstat, mkdir, read_dir, read_file, read_text_file, readlink, realpath, remove, rename, stat,
-    symlink, truncate, write_file, write_file_atomic, write_text_file,
+    F_OK, MAX_CP_DEPTH, MAX_CP_ENTRIES, MAX_READDIR_DEPTH, MAX_READDIR_ENTRIES, R_OK, W_OK, X_OK,
+    access, chmod, copy_file, cp, exists, lstat, mkdir, read_dir, read_dir_recursive,
+    read_dir_recursive_with_limits, read_file, read_text_file, readlink, realpath, remove, rename,
+    stat, symlink, truncate, utimes, write_file, write_file_atomic, write_text_file,
 };
 pub use types::{
     AtomicWriteOptions, CopyOptions, CpOptions, DirEntry, FileInfo, FsStat, MkdirOptions,
-    ReadOptions, RemoveOptions, SymlinkKind, WriteOptions,
+    ReadOptions, RecursiveDirEntry, RemoveOptions, SymlinkKind, WriteOptions,
 };
 
 /// The canonical `vael:fs` import specifier and module registry key.

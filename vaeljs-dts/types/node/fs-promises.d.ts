@@ -24,11 +24,34 @@ declare module "node:fs/promises" {
    */
   export type TextEncoding = "utf8" | "utf-8" | "hex" | "base64" | "base64url" | "latin1" | "ascii";
   /**
-   * Filesystem path string or `file://` URL-like object.
+   * Filesystem path string, UTF-8 `Uint8Array` / `Buffer`, or `file://` URL-like object.
+   *
+   * `SharedArrayBuffer` views and non-`Uint8Array` views throw `TypeError` with
+   * `code` `"ERR_INVALID_ARG_TYPE"`. A `Uint8Array` / `Buffer` that is not valid
+   * UTF-8, or that contains a NUL byte, throws `TypeError` with `code`
+   * `"ERR_INVALID_ARG_VALUE"`. Empty paths and string paths containing a NUL
+   * byte throw `Error` with `code` `"EINVAL"`. Available on `vjs` and native
+   * `vjs-lite`. Not available on `wasm32`.
    *
    * @since 0.0.0-alpha.0
    */
-  export type PathInput = string | { readonly href: string; readonly protocol: string };
+  export type PathInput = string | Uint8Array | { readonly href: string; readonly protocol: string };
+  /**
+   * Alias of {@link PathInput}.
+   *
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   *
+   * @since 0.0.0-alpha.12
+   */
+  export type PathLike = PathInput;
+  /**
+   * Timestamp accepted by `utimes`: a `Date`, finite Unix seconds, or a numeric string.
+   *
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   *
+   * @since 0.0.0-alpha.12
+   */
+  export type TimeLike = Date | number | string;
 
   /**
    * File metadata returned by `stat` and `lstat`.
@@ -203,7 +226,12 @@ declare module "node:fs/promises" {
    */
   export interface Dirent {
     /**
-     * Entry filename relative to the directory passed to `readdir`.
+     * Basename of this directory entry.
+     *
+     * Always the entry basename, never a relative path. With
+     * `{ recursive: true, withFileTypes: true }`, the containing directory is
+     * {@link Dirent.parentPath}. String-mode `{ recursive: true }` returns
+     * relative paths instead of `Dirent` objects.
      *
      * @since 0.0.0-alpha.0
      */
@@ -211,9 +239,20 @@ declare module "node:fs/promises" {
     /**
      * Path to the parent directory containing this entry.
      *
+     * With `{ recursive: true, withFileTypes: true }`, this is the directory that
+     * contains the entry. Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+     *
      * @since 0.0.0-alpha.2
      */
     readonly parentPath: string;
+    /**
+     * Legacy alias of {@link Dirent.parentPath}, matching Node 22.
+     *
+     * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+     *
+     * @since 0.0.0-alpha.12
+     */
+    readonly path: string;
     /**
      * Return `true` if the entry is a regular file.
      *
@@ -771,7 +810,7 @@ declare module "node:fs/promises" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function readdir(path: PathInput, options?: { withFileTypes?: false }): Promise<string[]>;
+  export function readdir(path: PathInput, options?: { withFileTypes?: false; recursive?: boolean }): Promise<string[]>;
   /**
    * Asynchronously read directory entries as `Dirent` objects.
    *
@@ -782,7 +821,7 @@ declare module "node:fs/promises" {
    * @throws {Error} with `code` `"ENOENT"`, `"ENOTDIR"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
    * @since 0.0.0-alpha.0
    */
-  export function readdir(path: PathInput, options: { withFileTypes: true }): Promise<Dirent[]>;
+  export function readdir(path: PathInput, options: { withFileTypes: true; recursive?: boolean }): Promise<Dirent[]>;
   /**
    * Asynchronously create a directory at `path`.
    *
@@ -1077,6 +1116,30 @@ declare module "node:fs/promises" {
    *
    * @since 0.0.0-alpha.0
    */
+  /**
+   * Change the access and modification times of `path`, following symbolic links.
+   *
+   * Regular files work on Linux, macOS, and Windows. Directory timestamps may throw
+   * `"EACCES"` on Windows. Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   *
+   * @param path File path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param atime Access time as a `Date`, finite Unix seconds, or numeric string.
+   * @param mtime Modification time in the same forms as `atime`.
+   * @returns Promise resolving when the timestamps are updated.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` for an invalid path or time type.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` for `NaN` or non-finite times.
+   * @throws {Error} with `code` `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * @example
+   * ```ts
+   * import { stat, utimes, writeFile } from "node:fs/promises";
+   *
+   * await writeFile("/tmp/vael-utimes.txt", "t");
+   * await utimes("/tmp/vael-utimes.txt", new Date(), "1700000000");
+   * console.log((await stat("/tmp/vael-utimes.txt")).mtimeMs);
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function utimes(path: PathInput, atime: TimeLike, mtime: TimeLike): Promise<void>;
   export const constants: FsConstants;
 
   /**
@@ -1127,6 +1190,8 @@ declare module "node:fs/promises" {
     truncate: typeof truncate;
     /** Asynchronously watch for file changes. @since 0.0.0-alpha.2 */
     watch: typeof watch;
+    /** Change file access and modification times. @since 0.0.0-alpha.12 */
+    utimes: typeof utimes;
     /** Filesystem access and copy mode constants. @since 0.0.0-alpha.0 */
     readonly constants: FsConstants;
   };

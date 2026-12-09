@@ -55,8 +55,8 @@ use vaeljs_node_core::crypto::scrypt::{
 use vaeljs_node_core::fs::{
     CopyOptions, CpOptions, DirEntry, FdTable, FileInfo, FsError, FsErrorCode, MkdirOptions,
     ReadOptions, RemoveOptions, SymlinkKind, WriteOptions, access, chmod, copy_file, cp, exists,
-    lstat, mkdir, parse_open_flags, read_dir, read_file, readlink, realpath, remove, rename, stat,
-    symlink, truncate, write_file,
+    lstat, mkdir, parse_open_flags, read_dir, read_dir_recursive, read_file, readlink, realpath,
+    remove, rename, stat, symlink, truncate, utimes, write_file,
 };
 use vaeljs_node_core::helpers::{
     DEFAULT_MAX_FS_READ_BYTES, fs_error_code_str, mkdtemp, node_error_code_str, random_uuid,
@@ -174,6 +174,7 @@ const FS_EXPORTS: &[&str] = &[
     "statSync",
     "lstatSync",
     "readdirSync",
+    "utimesSync",
     "mkdirSync",
     "rmSync",
     "unlinkSync",
@@ -203,6 +204,21 @@ const FS_EXPORTS: &[&str] = &[
     "constants",
     #[cfg(not(target_arch = "wasm32"))]
     "promises",
+    "readFile",
+    "writeFile",
+    "appendFile",
+    "stat",
+    "lstat",
+    "mkdir",
+    "readdir",
+    "access",
+    "mkdtemp",
+    "rm",
+    "unlink",
+    "rename",
+    "copyFile",
+    "realpath",
+    "utimes",
 ];
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -229,6 +245,7 @@ const FS_PROMISES_EXPORTS: &[&str] = &[
     "truncate",
     "watch",
     "constants",
+    "utimes",
 ];
 
 const CHILD_PROCESS_EXPORTS: &[&str] = &[
@@ -1213,6 +1230,33 @@ fn host_fs_stat_sync<'js>(ctx: Ctx<'js>, path: String, follow: bool) -> Result<O
 fn host_fs_readdir_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<Array<'js>> {
     let entries = read_dir(&path).map_err(|e| throw_fs_error(&ctx, e))?;
     dir_entries_to_js(&ctx, entries, &path)
+}
+
+fn recursive_entries_to_js<'js>(
+    ctx: &Ctx<'js>,
+    entries: Vec<vaeljs_node_core::fs::RecursiveDirEntry>,
+) -> Result<Array<'js>> {
+    let arr = Array::new(ctx.clone())?;
+    for (idx, entry) in entries.into_iter().enumerate() {
+        let item = Object::new(ctx.clone())?;
+        item.set("name", entry.name)?;
+        item.set("relativePath", entry.relative_path)?;
+        item.set("parentPath", entry.parent_path)?;
+        item.set("isFile", entry.is_file)?;
+        item.set("isDirectory", entry.is_directory)?;
+        item.set("isSymbolicLink", entry.is_symlink)?;
+        arr.set(idx, item)?;
+    }
+    Ok(arr)
+}
+
+fn host_fs_readdir_recursive_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<Array<'js>> {
+    let entries = read_dir_recursive(&path).map_err(|e| throw_fs_error(&ctx, e))?;
+    recursive_entries_to_js(&ctx, entries)
+}
+
+fn host_fs_utimes_sync(ctx: Ctx<'_>, path: String, atime: f64, mtime: f64) -> Result<()> {
+    utimes(path, atime, mtime).map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn host_fs_mkdir_sync(ctx: Ctx<'_>, path: String, recursive: bool) -> Result<()> {
@@ -2479,6 +2523,46 @@ fn host_fs_readdir_async<'js>(
             Ok((entries, path)) => Ok(crate::reactor::JsOutcome::Resolve(
                 dir_entries_to_js(ctx, entries, &path)?.into_value(),
             )),
+            Err(err) => fs_error_outcome(ctx, err),
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_readdir_recursive_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+) -> Result<Value<'js>> {
+    spawn_node_async(
+        &ctx,
+        reactor,
+        move || read_dir_recursive(path),
+        |ctx, res| match res {
+            Ok(entries) => Ok(crate::reactor::JsOutcome::Resolve(
+                recursive_entries_to_js(ctx, entries)?.into_value(),
+            )),
+            Err(err) => fs_error_outcome(ctx, err),
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_utimes_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+    atime: f64,
+    mtime: f64,
+) -> Result<Value<'js>> {
+    spawn_node_async(
+        &ctx,
+        reactor,
+        move || utimes(path, atime, mtime),
+        |ctx, res| match res {
+            Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                ctx.clone(),
+            ))),
             Err(err) => fs_error_outcome(ctx, err),
         },
     )
@@ -4492,6 +4576,14 @@ pub(super) fn install<'js>(
         Function::new(ctx.clone(), host_fs_readdir_sync)?,
     )?;
     host.set(
+        "fsReaddirRecursiveSync",
+        Function::new(ctx.clone(), host_fs_readdir_recursive_sync)?,
+    )?;
+    host.set(
+        "fsUtimesSync",
+        Function::new(ctx.clone(), host_fs_utimes_sync)?,
+    )?;
+    host.set(
         "fsMkdirSync",
         Function::new(ctx.clone(), host_fs_mkdir_sync)?,
     )?;
@@ -4709,6 +4801,15 @@ pub(super) fn install<'js>(
         bind_reactor!("fsReaddirAsync", |ctx, r, path: String| {
             host_fs_readdir_async(ctx, r, path)
         });
+        bind_reactor!("fsReaddirRecursiveAsync", |ctx, r, path: String| {
+            host_fs_readdir_recursive_async(ctx, r, path)
+        });
+        bind_reactor!(
+            "fsUtimesAsync",
+            |ctx, r, path: String, atime: f64, mtime: f64| {
+                host_fs_utimes_async(ctx, r, path, atime, mtime)
+            }
+        );
         bind_reactor!("fsMkdirAsync", |ctx, r, path: String, recursive: bool| {
             host_fs_mkdir_async(ctx, r, path, recursive)
         });

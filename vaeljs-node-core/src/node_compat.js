@@ -1544,11 +1544,103 @@
     // -------------------------------------------------------------------------
     // node:child_process
     // -------------------------------------------------------------------------
+    function isSharedArrayBuffer(value) {
+        if (sabByteLengthOf === null || value === null || typeof value !== "object") return false;
+        try {
+            sabByteLengthOf(value);
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    function isUint8ArrayPath(value) {
+        if (value instanceof makeUint8Array) return true;
+        try {
+            return taTagOf(value) === "Uint8Array";
+        } catch {
+            return false;
+        }
+    }
+
+    function rejectNulPath(path) {
+        if (typeof path === "string" && path.indexOf("\0") !== -1) {
+            throw makeNodeError(makeError, "EINVAL", "path must not contain a NUL byte");
+        }
+    }
+
     function toFsPath(pathLike) {
+        if (typeof pathLike === "string") {
+            rejectNulPath(pathLike);
+            return pathLike;
+        }
         if (pathLike instanceof URL) {
             return host.urlFileToPath(pathLike.href);
         }
-        return assertString(pathLike, "path");
+        if (isUint8ArrayPath(pathLike)) {
+            let backing = null;
+            try {
+                backing = taBufferOf(pathLike);
+            } catch {
+                backing = null;
+            }
+            if (backing !== null && isSharedArrayBuffer(backing)) {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    "The \"path\" argument must not be a SharedArrayBuffer view",
+                );
+            }
+            // Fail closed before encode. `bufferEncode` replaces invalid UTF-8
+            // with U+FFFD, and a C-string encode could also stop at NUL.
+            if (!host.bufferIsUtf8(pathLike)) {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_VALUE",
+                    "path buffer contains invalid UTF-8 bytes",
+                );
+            }
+            const byteLength = pathLike.byteLength;
+            for (let i = 0; i < byteLength; i++) {
+                if (pathLike[i] === 0) {
+                    throw makeNodeError(
+                        makeTypeError,
+                        "ERR_INVALID_ARG_VALUE",
+                        "path must not contain a NUL byte",
+                    );
+                }
+            }
+            const decoded = host.bufferEncode(pathLike, "utf8");
+            if (typeof decoded !== "string") {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    "The \"path\" argument must be a string, URL, Buffer, or Uint8Array",
+                );
+            }
+            rejectNulPath(decoded);
+            return decoded;
+        }
+        if (pathLike !== null && typeof pathLike === "object") {
+            let tag;
+            try {
+                tag = taTagOf(pathLike);
+            } catch {
+                tag = undefined;
+            }
+            if (tag !== undefined) {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    "The \"path\" argument must be a string, URL, Buffer, or Uint8Array",
+                );
+            }
+        }
+        throw makeNodeError(
+            makeTypeError,
+            "ERR_INVALID_ARG_TYPE",
+            "The \"path\" argument must be a string, URL, Buffer, or Uint8Array",
+        );
     }
 
     function parseChildArgs(file, argsOrOpts, maybeOpts) {
@@ -2016,6 +2108,8 @@
         constructor(raw, parentPath) {
             this.name = raw.name;
             this.parentPath = raw.parentPath ?? parentPath;
+            // Node 22 aliases `dirent.path` to `parentPath`.
+            this.path = this.parentPath;
             this._isFile = Boolean(raw.isFile);
             this._isDirectory = Boolean(raw.isDirectory);
             this._isSymbolicLink = Boolean(raw.isSymbolicLink);
@@ -2023,6 +2117,56 @@
         isFile() { return this._isFile; }
         isDirectory() { return this._isDirectory; }
         isSymbolicLink() { return this._isSymbolicLink; }
+    }
+
+    function readdirFlags(options) {
+        const obj = options && typeof options === "object" ? options : null;
+        return {
+            withFileTypes: Boolean(obj && ownOpt(obj, "withFileTypes")),
+            recursive: Boolean(obj && ownOpt(obj, "recursive")),
+        };
+    }
+
+    function mapReaddirEntries(entries, resolved, flags) {
+        if (flags.recursive) {
+            return flags.withFileTypes
+                ? entries.map((e) => new Dirent(e, e.parentPath ?? resolved))
+                : entries.map((e) => e.relativePath);
+        }
+        return flags.withFileTypes
+            ? entries.map((e) => new Dirent(e, resolved))
+            : entries.map((e) => e.name);
+    }
+
+    function parseTimeLike(value, name) {
+        if (value instanceof Date) {
+            const ms = value.getTime();
+            if (!numberIsFinite(ms)) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `${name} must be a valid Date`);
+            }
+            return ms / 1000;
+        }
+        if (typeof value === "number") {
+            if (!numberIsFinite(value)) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `${name} must be a finite number`);
+            }
+            return value;
+        }
+        if (typeof value === "string") {
+            if (value.length === 0) {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `${name} must be a numeric string`);
+            }
+            const parsed = Number(value);
+            if (!numberIsFinite(parsed)) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `${name} must be a finite numeric string`);
+            }
+            return parsed;
+        }
+        throw makeNodeError(
+            makeTypeError,
+            "ERR_INVALID_ARG_TYPE",
+            `${name} must be a Date, finite number, or numeric string`,
+        );
     }
 
     const fsConstants = Object.freeze({
@@ -2207,9 +2351,14 @@
         },
         readdirSync(path, options) {
             const resolved = toFsPath(path);
-            const withFileTypes = Boolean(options && typeof options === "object" && ownOpt(options, "withFileTypes"));
-            const entries = host.fsReaddirSync(resolved);
-            return withFileTypes ? entries.map((e) => new Dirent(e, resolved)) : entries.map((e) => e.name);
+            const flags = readdirFlags(options);
+            const entries = flags.recursive
+                ? host.fsReaddirRecursiveSync(resolved)
+                : host.fsReaddirSync(resolved);
+            return mapReaddirEntries(entries, resolved, flags);
+        },
+        utimesSync(path, atime, mtime) {
+            host.fsUtimesSync(toFsPath(path), parseTimeLike(atime, "atime"), parseTimeLike(mtime, "mtime"));
         },
         mkdirSync(path, options) {
             const recursive = Boolean(options && typeof options === "object" && ownOpt(options, "recursive"));
@@ -2557,9 +2706,18 @@
             },
             async readdir(path, options) {
                 const resolved = toFsPath(path);
-                const withFileTypes = Boolean(options && typeof options === "object" && ownOpt(options, "withFileTypes"));
-                const entries = await host.fsReaddirAsync(resolved);
-                return withFileTypes ? entries.map((e) => new Dirent(e, resolved)) : entries.map((e) => e.name);
+                const flags = readdirFlags(options);
+                const entries = flags.recursive
+                    ? await host.fsReaddirRecursiveAsync(resolved)
+                    : await host.fsReaddirAsync(resolved);
+                return mapReaddirEntries(entries, resolved, flags);
+            },
+            async utimes(path, atime, mtime) {
+                await host.fsUtimesAsync(
+                    toFsPath(path),
+                    parseTimeLike(atime, "atime"),
+                    parseTimeLike(mtime, "mtime"),
+                );
             },
             async mkdir(path, options) {
                 const recursive = Boolean(options && typeof options === "object" && ownOpt(options, "recursive"));
@@ -3087,6 +3245,236 @@
             return new Ctor(filename, options, listener);
         };
     }
+
+    function requireFsCallback(callback) {
+        if (typeof callback !== "function") {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                "The \"callback\" argument must be of type function",
+            );
+        }
+    }
+
+    function deliverFsCallback(callback, passValue, err, value, failed) {
+        if (failed) callback(err);
+        else if (passValue) callback(null, value);
+        else callback(null);
+    }
+
+    function dispatchFsCallback(callback, passValue, syncFn, promiseFn) {
+        requireFsCallback(callback);
+        // Invoke `callback` outside any fs try/catch and outside the fs promise's
+        // rejection handler. A throw inside the user callback must surface once
+        // and must never be caught and delivered again as an fs error.
+        // `scheduleMicrotask` prefers `queueMicrotask`, so a throw is an uncaught
+        // exception in that job, not a rejection of the fs promise. The
+        // `Promise.resolve().then` fallback is a separate promise: its rejection
+        // does not re-enter this handler, so `callback` still runs at most once.
+        if (hasFsPromises) {
+            let promise;
+            try {
+                promise = promiseFn();
+            } catch (err) {
+                scheduleMicrotask(() => callback(err));
+                return;
+            }
+            promise.then(
+                (val) => {
+                    scheduleMicrotask(() => {
+                        if (passValue) callback(null, val);
+                        else callback(null);
+                    });
+                },
+                (err) => {
+                    scheduleMicrotask(() => callback(err));
+                },
+            );
+            return;
+        }
+        scheduleMicrotask(() => {
+            let value;
+            let err;
+            let failed = false;
+            try {
+                value = syncFn();
+            } catch (caught) {
+                failed = true;
+                err = caught;
+            }
+            deliverFsCallback(callback, passValue, err, value, failed);
+        });
+    }
+
+    function shiftOptional(middle, callback) {
+        if (typeof middle === "function") {
+            return { middle: undefined, callback: middle };
+        }
+        return { middle, callback };
+    }
+
+    function resolveCallbackPath(callback, path) {
+        requireFsCallback(callback);
+        return toFsPath(path);
+    }
+
+    fsSyncFields.readFile = function readFile(path, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        dispatchFsCallback(
+            shifted.callback,
+            true,
+            () => fsSyncFields.readFileSync(resolved, shifted.middle),
+            () => fsPromisesMod.readFile(resolved, shifted.middle),
+        );
+    };
+    fsSyncFields.writeFile = function writeFile(path, data, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        dispatchFsCallback(
+            shifted.callback,
+            false,
+            () => fsSyncFields.writeFileSync(resolved, data, shifted.middle),
+            () => fsPromisesMod.writeFile(resolved, data, shifted.middle),
+        );
+    };
+    fsSyncFields.appendFile = function appendFile(path, data, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        dispatchFsCallback(
+            shifted.callback,
+            false,
+            () => fsSyncFields.appendFileSync(resolved, data, shifted.middle),
+            () => fsPromisesMod.appendFile(resolved, data, shifted.middle),
+        );
+    };
+    fsSyncFields.stat = function stat(path, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        dispatchFsCallback(
+            shifted.callback,
+            true,
+            () => fsSyncFields.statSync(resolved),
+            () => fsPromisesMod.stat(resolved),
+        );
+    };
+    fsSyncFields.lstat = function lstat(path, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        dispatchFsCallback(
+            shifted.callback,
+            true,
+            () => fsSyncFields.lstatSync(resolved),
+            () => fsPromisesMod.lstat(resolved),
+        );
+    };
+    fsSyncFields.mkdir = function mkdir(path, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        // `mkdirSync` returns undefined, so success is `callback(null)` with
+        // `arguments.length === 1` even when `recursive` is true.
+        dispatchFsCallback(
+            shifted.callback,
+            false,
+            () => fsSyncFields.mkdirSync(resolved, shifted.middle),
+            () => fsPromisesMod.mkdir(resolved, shifted.middle),
+        );
+    };
+    fsSyncFields.readdir = function readdir(path, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        dispatchFsCallback(
+            shifted.callback,
+            true,
+            () => fsSyncFields.readdirSync(resolved, shifted.middle),
+            () => fsPromisesMod.readdir(resolved, shifted.middle),
+        );
+    };
+    fsSyncFields.access = function access(path, mode, callback) {
+        const shifted = shiftOptional(mode, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        dispatchFsCallback(
+            shifted.callback,
+            false,
+            () => fsSyncFields.accessSync(resolved, shifted.middle),
+            () => fsPromisesMod.access(resolved, shifted.middle),
+        );
+    };
+    fsSyncFields.mkdtemp = function mkdtemp(prefix, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        requireFsCallback(shifted.callback);
+        const resolved = assertString(prefix, "prefix");
+        dispatchFsCallback(
+            shifted.callback,
+            true,
+            () => fsSyncFields.mkdtempSync(resolved),
+            () => fsPromisesMod.mkdtemp(resolved),
+        );
+    };
+    fsSyncFields.rm = function rm(path, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        dispatchFsCallback(
+            shifted.callback,
+            false,
+            () => fsSyncFields.rmSync(resolved, shifted.middle),
+            () => fsPromisesMod.rm(resolved, shifted.middle),
+        );
+    };
+    fsSyncFields.unlink = function unlink(path, callback) {
+        const resolved = resolveCallbackPath(callback, path);
+        dispatchFsCallback(
+            callback,
+            false,
+            () => fsSyncFields.unlinkSync(resolved),
+            () => fsPromisesMod.unlink(resolved),
+        );
+    };
+    fsSyncFields.rename = function rename(oldPath, newPath, callback) {
+        requireFsCallback(callback);
+        const resolvedOld = toFsPath(oldPath);
+        const resolvedNew = toFsPath(newPath);
+        dispatchFsCallback(
+            callback,
+            false,
+            () => fsSyncFields.renameSync(resolvedOld, resolvedNew),
+            () => fsPromisesMod.rename(resolvedOld, resolvedNew),
+        );
+    };
+    fsSyncFields.copyFile = function copyFile(src, dest, mode, callback) {
+        const shifted = shiftOptional(mode, callback);
+        requireFsCallback(shifted.callback);
+        const resolvedSrc = toFsPath(src);
+        const resolvedDest = toFsPath(dest);
+        dispatchFsCallback(
+            shifted.callback,
+            false,
+            () => fsSyncFields.copyFileSync(resolvedSrc, resolvedDest, shifted.middle ?? 0),
+            () => fsPromisesMod.copyFile(resolvedSrc, resolvedDest, shifted.middle ?? 0),
+        );
+    };
+    fsSyncFields.realpath = function realpath(path, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        dispatchFsCallback(
+            shifted.callback,
+            true,
+            () => fsSyncFields.realpathSync(resolved),
+            () => fsPromisesMod.realpath(resolved),
+        );
+    };
+    fsSyncFields.utimes = function utimes(path, atime, mtime, callback) {
+        requireFsCallback(callback);
+        const atimeSec = parseTimeLike(atime, "atime");
+        const mtimeSec = parseTimeLike(mtime, "mtime");
+        const resolved = toFsPath(path);
+        dispatchFsCallback(
+            callback,
+            false,
+            () => host.fsUtimesSync(resolved, atimeSec, mtimeSec),
+            () => host.fsUtimesAsync(resolved, atimeSec, mtimeSec),
+        );
+    };
 
     const fsMod = Object.freeze(fsSyncFields);
 
