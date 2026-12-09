@@ -178,6 +178,7 @@ fn accepts_an_empty_optional_configuration() {
     assert!(manifest.exclude.is_empty());
     assert!(manifest.imports.is_empty());
     assert!(manifest.workspaces.is_empty());
+    assert!(manifest.tasks.is_empty());
 }
 
 #[test]

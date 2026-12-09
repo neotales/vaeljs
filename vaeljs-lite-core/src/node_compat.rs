@@ -38,7 +38,7 @@ use vaeljs_node_core::buffer::{
     is_utf8 as buf_is_utf8, try_encode as buf_try_encode,
 };
 use vaeljs_node_core::child_process::{
-    DEFAULT_MAX_BUFFER, MAX_MAX_BUFFER, SpawnOptions, SpawnOutput, spawn_sync,
+    DEFAULT_MAX_BUFFER, MAX_MAX_BUFFER, SpawnOptions, SpawnOutput, StdioMode, spawn_sync,
 };
 use vaeljs_node_core::crypto::Zeroizing;
 use vaeljs_node_core::crypto::cipher::{
@@ -55,8 +55,8 @@ use vaeljs_node_core::crypto::scrypt::{
 use vaeljs_node_core::fs::{
     CopyOptions, CpOptions, DirEntry, FdTable, FileInfo, FsError, FsErrorCode, MkdirOptions,
     ReadOptions, RemoveOptions, SymlinkKind, WriteOptions, access, chmod, copy_file, cp, exists,
-    lstat, mkdir, parse_open_flags, read_dir, read_file, readlink, realpath, remove, rename, stat,
-    symlink, truncate, write_file,
+    lstat, mkdir, parse_open_flags, read_dir, read_dir_recursive, read_file, readlink, realpath,
+    remove, rename, stat, symlink, truncate, utimes, write_file,
 };
 use vaeljs_node_core::helpers::{
     DEFAULT_MAX_FS_READ_BYTES, fs_error_code_str, mkdtemp, node_error_code_str, random_uuid,
@@ -64,7 +64,8 @@ use vaeljs_node_core::helpers::{
 };
 use vaeljs_node_core::os::{
     arch as os_arch, available_parallelism, cpus_count, dev_null, endianness, eol, homedir,
-    hostname, machine, os_type, platform as os_platform, release as os_release, tmpdir,
+    hostname, machine, network_interfaces as os_network_interfaces, os_type,
+    platform as os_platform, release as os_release, tmpdir, user_info as os_user_info,
 };
 use vaeljs_node_core::path::{
     ParsedPath, Style, basename, delimiter, dirname, extname, format, is_absolute, join,
@@ -78,9 +79,10 @@ use vaeljs_node_core::url::{
     ParsedUrl, UrlComponent, file_url_to_path, parse_url, path_to_file_url, update_url,
 };
 use vaeljs_node_core::zlib::{
-    crc32 as zlib_crc32, deflate as zlib_deflate, deflate_raw as zlib_deflate_raw,
-    gunzip as zlib_gunzip, gzip as zlib_gzip, inflate as zlib_inflate,
-    inflate_raw as zlib_inflate_raw, unzip as zlib_unzip,
+    ZlibStreamKind, ZlibStreamOptions, ZlibStreamTable, brotli_compress as zlib_brotli_compress,
+    brotli_decompress as zlib_brotli_decompress, crc32 as zlib_crc32, deflate as zlib_deflate,
+    deflate_raw as zlib_deflate_raw, gunzip as zlib_gunzip, gzip as zlib_gzip,
+    inflate as zlib_inflate, inflate_raw as zlib_inflate_raw, unzip as zlib_unzip,
 };
 use vaeljs_node_core::{NodeCoreError, NodeCoreErrorCode};
 
@@ -131,6 +133,8 @@ const OS_EXPORTS: &[&str] = &[
     "release",
     "devNull",
     "constants",
+    "userInfo",
+    "networkInterfaces",
 ];
 
 const PROCESS_EXPORTS: &[&str] = &[
@@ -163,6 +167,7 @@ const PROCESS_EXPORTS: &[&str] = &[
     "removeAllListeners",
     "listeners",
     "listenerCount",
+    "getBuiltinModule",
 ];
 
 const FS_EXPORTS: &[&str] = &[
@@ -173,6 +178,7 @@ const FS_EXPORTS: &[&str] = &[
     "statSync",
     "lstatSync",
     "readdirSync",
+    "utimesSync",
     "mkdirSync",
     "rmSync",
     "unlinkSync",
@@ -202,6 +208,21 @@ const FS_EXPORTS: &[&str] = &[
     "constants",
     #[cfg(not(target_arch = "wasm32"))]
     "promises",
+    "readFile",
+    "writeFile",
+    "appendFile",
+    "stat",
+    "lstat",
+    "mkdir",
+    "readdir",
+    "access",
+    "mkdtemp",
+    "rm",
+    "unlink",
+    "rename",
+    "copyFile",
+    "realpath",
+    "utimes",
 ];
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -228,6 +249,7 @@ const FS_PROMISES_EXPORTS: &[&str] = &[
     "truncate",
     "watch",
     "constants",
+    "utimes",
 ];
 
 const CHILD_PROCESS_EXPORTS: &[&str] = &[
@@ -235,6 +257,10 @@ const CHILD_PROCESS_EXPORTS: &[&str] = &[
     "execFileSync",
     #[cfg(not(target_arch = "wasm32"))]
     "execFile",
+    #[cfg(not(target_arch = "wasm32"))]
+    "spawn",
+    #[cfg(not(target_arch = "wasm32"))]
+    "ChildProcess",
 ];
 const BUFFER_EXPORTS: &[&str] = &[
     "Buffer",
@@ -245,7 +271,16 @@ const BUFFER_EXPORTS: &[&str] = &[
     "isAscii",
     "constants",
 ];
-const URL_EXPORTS: &[&str] = &["fileURLToPath", "pathToFileURL", "URL", "URLSearchParams"];
+const URL_EXPORTS: &[&str] = &[
+    "fileURLToPath",
+    "pathToFileURL",
+    "URL",
+    "URLSearchParams",
+    "parse",
+    "format",
+    "resolve",
+    "Url",
+];
 const CRYPTO_EXPORTS: &[&str] = &[
     "randomBytes",
     "randomUUID",
@@ -299,6 +334,8 @@ const UTIL_EXPORTS: &[&str] = &[
     "TextEncoder",
     "TextDecoder",
     "isDeepStrictEqual",
+    "debuglog",
+    "debug",
     "types",
 ];
 const UTIL_TYPES_EXPORTS: &[&str] = &[
@@ -440,6 +477,16 @@ const ZLIB_EXPORTS: &[&str] = &[
     "createInflateRaw",
     #[cfg(not(target_arch = "wasm32"))]
     "createUnzip",
+    "brotliCompressSync",
+    "brotliDecompressSync",
+    #[cfg(not(target_arch = "wasm32"))]
+    "brotliCompress",
+    #[cfg(not(target_arch = "wasm32"))]
+    "brotliDecompress",
+    #[cfg(not(target_arch = "wasm32"))]
+    "createBrotliCompress",
+    #[cfg(not(target_arch = "wasm32"))]
+    "createBrotliDecompress",
     "constants",
     "codes",
 ];
@@ -543,6 +590,7 @@ pub(super) struct NodeCompatState {
     pub(super) fd_table: Arc<Mutex<FdTable>>,
     pub(super) digest_table: RefCell<DigestTable>,
     pub(super) cipher_table: RefCell<CipherTable>,
+    pub(super) zlib_streams: RefCell<ZlibStreamTable>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) pending_read_targets:
         RefCell<HashMap<crate::reactor::OpId, Persistent<Value<'static>>>>,
@@ -550,6 +598,11 @@ pub(super) struct NodeCompatState {
     pub(super) crypto_async_budget: Arc<NodeCryptoAsyncBudget>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) open_watchers: Arc<AtomicUsize>,
+    /// Keeps the streaming child table alive for the context lifetime so `Drop`
+    /// can kill and reap children after host closures are released.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(dead_code)]
+    pub(super) child_table: Arc<Mutex<crate::node_child_spawn::LiteChildTable>>,
 }
 
 unsafe impl<'js> JsLifetime<'js> for NodeCompatState {
@@ -969,6 +1022,37 @@ fn host_os_dev_null() -> &'static str {
     dev_null()
 }
 
+fn host_os_user_info<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
+    let info = os_user_info().map_err(|err| throw_core_error(&ctx, err))?;
+    let obj = Object::new(ctx)?;
+    // `f64` is exact for every `u32`. Casting here keeps ids above `i32::MAX`
+    // as JS numbers instead of saturating at `2147483647`.
+    obj.set("uid", info.uid as f64)?;
+    obj.set("gid", info.gid as f64)?;
+    obj.set("username", info.username)?;
+    obj.set("homedir", info.homedir)?;
+    obj.set("shell", info.shell)?;
+    Ok(obj)
+}
+
+fn host_os_network_interfaces<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
+    let rows = os_network_interfaces().map_err(|err| throw_core_error(&ctx, err))?;
+    let out = Array::new(ctx.clone())?;
+    for (idx, row) in rows.into_iter().enumerate() {
+        let obj = Object::new(ctx.clone())?;
+        obj.set("name", row.name)?;
+        obj.set("address", row.address)?;
+        obj.set("netmask", row.netmask)?;
+        obj.set("family", row.family)?;
+        obj.set("mac", row.mac)?;
+        obj.set("internal", row.internal)?;
+        obj.set("cidr", row.cidr)?;
+        obj.set("scopeId", row.scope_id)?;
+        out.set(idx, obj)?;
+    }
+    Ok(out)
+}
+
 fn host_process_info<'js>(
     ctx: Ctx<'js>,
     stdout: Option<&crate::runtime::StdoutSink>,
@@ -1203,6 +1287,33 @@ fn host_fs_stat_sync<'js>(ctx: Ctx<'js>, path: String, follow: bool) -> Result<O
 fn host_fs_readdir_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<Array<'js>> {
     let entries = read_dir(&path).map_err(|e| throw_fs_error(&ctx, e))?;
     dir_entries_to_js(&ctx, entries, &path)
+}
+
+fn recursive_entries_to_js<'js>(
+    ctx: &Ctx<'js>,
+    entries: Vec<vaeljs_node_core::fs::RecursiveDirEntry>,
+) -> Result<Array<'js>> {
+    let arr = Array::new(ctx.clone())?;
+    for (idx, entry) in entries.into_iter().enumerate() {
+        let item = Object::new(ctx.clone())?;
+        item.set("name", entry.name)?;
+        item.set("relativePath", entry.relative_path)?;
+        item.set("parentPath", entry.parent_path)?;
+        item.set("isFile", entry.is_file)?;
+        item.set("isDirectory", entry.is_directory)?;
+        item.set("isSymbolicLink", entry.is_symlink)?;
+        arr.set(idx, item)?;
+    }
+    Ok(arr)
+}
+
+fn host_fs_readdir_recursive_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<Array<'js>> {
+    let entries = read_dir_recursive(&path).map_err(|e| throw_fs_error(&ctx, e))?;
+    recursive_entries_to_js(&ctx, entries)
+}
+
+fn host_fs_utimes_sync(ctx: Ctx<'_>, path: String, atime: f64, mtime: f64) -> Result<()> {
+    utimes(path, atime, mtime).map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn host_fs_mkdir_sync(ctx: Ctx<'_>, path: String, recursive: bool) -> Result<()> {
@@ -1481,6 +1592,18 @@ fn host_fs_cp_sync<'js>(
     cp(src, dest, &cp_opts).map_err(|e| throw_fs_error(&ctx, e))
 }
 
+fn read_stdio_mode<'js>(ctx: &Ctx<'js>, opts_obj: &Object<'js>, key: &str) -> Result<StdioMode> {
+    let val: Value<'js> = opts_obj.get(key)?;
+    if val.is_undefined() || val.is_null() {
+        return Ok(StdioMode::Pipe);
+    }
+    let Some(text) = val.as_string() else {
+        return Err(Exception::throw_type(ctx, "stdio mode must be a string"));
+    };
+    let mode = text.to_string()?;
+    StdioMode::parse(&mode).ok_or_else(|| Exception::throw_type(ctx, "unsupported stdio mode"))
+}
+
 fn parse_spawn_options<'js>(
     ctx: &Ctx<'js>,
     args: Array<'js>,
@@ -1550,6 +1673,16 @@ fn parse_spawn_options<'js>(
         spawn_opts.clear_env = true;
         spawn_opts.env = Some(pairs);
     }
+
+    let clear_val: Value<'js> = opts_obj.get("clearEnv")?;
+    if let Some(flag) = clear_val.as_bool()
+        && flag
+    {
+        spawn_opts.clear_env = true;
+    }
+    spawn_opts.stdin_mode = read_stdio_mode(ctx, &opts_obj, "stdinMode")?;
+    spawn_opts.stdout_mode = read_stdio_mode(ctx, &opts_obj, "stdoutMode")?;
+    spawn_opts.stderr_mode = read_stdio_mode(ctx, &opts_obj, "stderrMode")?;
 
     let input_val: Value<'js> = opts_obj.get("input")?;
     if !input_val.is_undefined() && !input_val.is_null() {
@@ -2156,6 +2289,121 @@ fn host_zlib_crc32<'js>(ctx: Ctx<'js>, data: Value<'js>, init: Opt<Value<'js>>) 
     })
 }
 
+fn parse_zlib_opt_u32<'js>(
+    ctx: &Ctx<'js>,
+    arg: Opt<Value<'js>>,
+    name: &str,
+) -> Result<Option<u32>> {
+    match arg.0 {
+        None => Ok(None),
+        Some(v) if v.is_undefined() || v.is_null() => Ok(None),
+        Some(v) => {
+            let num = v
+                .as_number()
+                .ok_or_else(|| Exception::throw_type(ctx, &format!("{name} must be a number")))?;
+            let raw = parse_non_neg_u64(ctx, num, name)?;
+            Ok(Some(u32::try_from(raw).unwrap_or(u32::MAX)))
+        }
+    }
+}
+
+fn zlib_stream_opts_from_js<'js>(
+    ctx: &Ctx<'js>,
+    level: Opt<Value<'js>>,
+    quality: Opt<Value<'js>>,
+    lgwin: Opt<Value<'js>>,
+    max_output: Opt<Value<'js>>,
+) -> Result<ZlibStreamOptions> {
+    Ok(ZlibStreamOptions {
+        level: parse_zlib_opt_u32(ctx, level, "level")?,
+        quality: parse_zlib_opt_u32(ctx, quality, "quality")?,
+        lgwin: parse_zlib_opt_u32(ctx, lgwin, "lgwin")?,
+        max_output: parse_zlib_max_output(ctx, max_output)?,
+    })
+}
+
+fn with_zlib_table<'js, T>(
+    ctx: &Ctx<'js>,
+    f: impl FnOnce(&mut ZlibStreamTable) -> std::result::Result<T, NodeCoreError>,
+) -> Result<T> {
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let mut table = state.zlib_streams.borrow_mut();
+    f(&mut table).map_err(|err| throw_core_error(ctx, err))
+}
+
+fn host_zlib_brotli_compress_sync<'js>(
+    ctx: Ctx<'js>,
+    data: Value<'js>,
+    quality: Opt<Value<'js>>,
+    lgwin: Opt<Value<'js>>,
+) -> Result<TypedArray<'js, u8>> {
+    let quality = parse_zlib_opt_u32(&ctx, quality, "quality")?;
+    let lgwin = parse_zlib_opt_u32(&ctx, lgwin, "lgwin")?;
+    let out = with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
+        zlib_brotli_compress(slice, quality, lgwin).map_err(|err| throw_core_error(&ctx, err))
+    })?;
+    TypedArray::<u8>::new(ctx, out)
+}
+
+fn host_zlib_brotli_decompress_sync<'js>(
+    ctx: Ctx<'js>,
+    data: Value<'js>,
+    arg: Opt<Value<'js>>,
+) -> Result<TypedArray<'js, u8>> {
+    let max_output = parse_zlib_max_output(&ctx, arg)?;
+    let out = with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
+        zlib_brotli_decompress(slice, max_output).map_err(|err| throw_core_error(&ctx, err))
+    })?;
+    TypedArray::<u8>::new(ctx, out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_zlib_stream_create<'js>(
+    ctx: Ctx<'js>,
+    kind: String,
+    level: Opt<Value<'js>>,
+    quality: Opt<Value<'js>>,
+    lgwin: Opt<Value<'js>>,
+    max_output: Opt<Value<'js>>,
+) -> Result<u32> {
+    let parsed = ZlibStreamKind::parse(&kind).map_err(|err| throw_core_error(&ctx, err))?;
+    let opts = zlib_stream_opts_from_js(&ctx, level, quality, lgwin, max_output)?;
+    with_zlib_table(&ctx, |table| table.create(parsed, opts))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_zlib_stream_write<'js>(
+    ctx: Ctx<'js>,
+    id: u32,
+    data: Value<'js>,
+) -> Result<TypedArray<'js, u8>> {
+    let bytes = read_bytes(&ctx, &data, "expected Uint8Array")?;
+    let out = with_zlib_table(&ctx, |table| table.write(id, &bytes))?;
+    TypedArray::<u8>::new(ctx, out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_zlib_stream_finish<'js>(ctx: Ctx<'js>, id: u32) -> Result<TypedArray<'js, u8>> {
+    let out = with_zlib_table(&ctx, |table| table.finish(id))?;
+    TypedArray::<u8>::new(ctx, out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_zlib_stream_flush<'js>(ctx: Ctx<'js>, id: u32) -> Result<TypedArray<'js, u8>> {
+    let out = with_zlib_table(&ctx, |table| table.flush(id))?;
+    TypedArray::<u8>::new(ctx, out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_zlib_stream_destroy(ctx: Ctx<'_>, id: u32) -> Result<()> {
+    with_zlib_table(&ctx, |table| {
+        table.destroy(id);
+        Ok(())
+    })
+}
+
 fn host_util_is_proxy(value: Value<'_>) -> bool {
     value.is_proxy()
 }
@@ -2447,6 +2695,46 @@ fn host_fs_readdir_async<'js>(
             Ok((entries, path)) => Ok(crate::reactor::JsOutcome::Resolve(
                 dir_entries_to_js(ctx, entries, &path)?.into_value(),
             )),
+            Err(err) => fs_error_outcome(ctx, err),
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_readdir_recursive_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+) -> Result<Value<'js>> {
+    spawn_node_async(
+        &ctx,
+        reactor,
+        move || read_dir_recursive(path),
+        |ctx, res| match res {
+            Ok(entries) => Ok(crate::reactor::JsOutcome::Resolve(
+                recursive_entries_to_js(ctx, entries)?.into_value(),
+            )),
+            Err(err) => fs_error_outcome(ctx, err),
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_fs_utimes_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+    atime: f64,
+    mtime: f64,
+) -> Result<Value<'js>> {
+    spawn_node_async(
+        &ctx,
+        reactor,
+        move || utimes(path, atime, mtime),
+        |ctx, res| match res {
+            Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
+                ctx.clone(),
+            ))),
             Err(err) => fs_error_outcome(ctx, err),
         },
     )
@@ -3478,6 +3766,338 @@ fn host_fs_watch_unref(reactor: &Rc<RefCell<crate::reactor::HostReactor>>, id: f
 }
 
 // ---------------------------------------------------------------------------
+// node:child_process streaming spawn
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_arch = "wasm32"))]
+fn child_id_from_f64(id: f64) -> Option<u32> {
+    if !id.is_finite() || id < 1.0 {
+        return None;
+    }
+    let truncated = id as u64;
+    u32::try_from(truncated).ok()
+}
+
+/// Register a stdout/stderr pull that the reader thread completes directly.
+///
+/// The host worker pool is not used. A buffered chunk is posted immediately;
+/// otherwise the reader thread enqueues the completion when bytes, EOF, or
+/// overflow arrive.
+#[cfg(not(target_arch = "wasm32"))]
+fn post_child_read<'js>(
+    ctx: &Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    child: &Arc<crate::node_child_spawn::LiveChild>,
+    which: u8,
+) -> Result<Value<'js>> {
+    let mut reactor_ref = reactor.borrow_mut();
+    let completions = reactor_ref.completions_handle();
+    let (op_id, promise) =
+        reactor_ref.create_promise(ctx, crate::node_child_spawn::is_unref(child), None)?;
+    crate::node_child_spawn::note_op(child, op_id);
+    drop(reactor_ref);
+    let poster_completions = Arc::clone(&completions);
+    let poster = Box::new(move |chunk| {
+        poster_completions.push_resolve(op_id, Box::new(move |ctx| read_chunk_to_js(ctx, chunk)));
+    });
+    if let crate::node_child_spawn::ArmRead::Ready(chunk) =
+        crate::node_child_spawn::arm_read(child, which, poster)
+    {
+        completions.push_resolve(op_id, Box::new(move |ctx| read_chunk_to_js(ctx, chunk)));
+    }
+    Ok(promise.into_value())
+}
+
+/// Register an exit wait that the waiter thread completes directly.
+#[cfg(not(target_arch = "wasm32"))]
+fn post_child_wait<'js>(
+    ctx: &Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    child: &Arc<crate::node_child_spawn::LiveChild>,
+) -> Result<Value<'js>> {
+    let mut reactor_ref = reactor.borrow_mut();
+    let completions = reactor_ref.completions_handle();
+    let (op_id, promise) =
+        reactor_ref.create_promise(ctx, crate::node_child_spawn::is_unref(child), None)?;
+    crate::node_child_spawn::note_op(child, op_id);
+    drop(reactor_ref);
+    let poster_completions = Arc::clone(&completions);
+    let poster = Box::new(move |waited| {
+        poster_completions.push_resolve(op_id, Box::new(move |ctx| wait_result_to_js(ctx, waited)));
+    });
+    if let Some(waited) = crate::node_child_spawn::arm_wait(child, poster) {
+        completions.push_resolve(op_id, Box::new(move |ctx| wait_result_to_js(ctx, waited)));
+    }
+    Ok(promise.into_value())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_child_worker<'js, T: Send + 'static>(
+    ctx: &Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    child: &Arc<crate::node_child_spawn::LiveChild>,
+    work: impl FnOnce() -> T + Send + 'static,
+    to_js: impl for<'a> FnOnce(&Ctx<'a>, T) -> Result<crate::reactor::JsOutcome<'a>> + Send + 'static,
+) -> Result<Value<'js>> {
+    let mut reactor_ref = reactor.borrow_mut();
+    let completions = reactor_ref.completions_handle();
+    let (op_id, promise) =
+        reactor_ref.create_promise(ctx, crate::node_child_spawn::is_unref(child), None)?;
+    crate::node_child_spawn::note_op(child, op_id);
+    let job = Box::new(move || {
+        let output = work();
+        completions.push_resolve(op_id, Box::new(move |ctx| to_js(ctx, output)));
+    });
+    if let Err(err) = reactor_ref.spawn_worker(job) {
+        let _ = reactor_ref.cancel_op(op_id);
+        let msg = match err {
+            crate::reactor::WorkerDispatchError::QueueFull => {
+                "too many pending asynchronous operations"
+            }
+            crate::reactor::WorkerDispatchError::Closed => "runtime is shutting down",
+        };
+        let val = make_error_value(ctx, None, Some("EAGAIN"), msg)?;
+        return rejected_promise(ctx, val);
+    }
+    Ok(promise.into_value())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_chunk_to_js<'js>(
+    ctx: &Ctx<'js>,
+    chunk: crate::node_child_spawn::ReadChunk,
+) -> Result<crate::reactor::JsOutcome<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    match chunk.bytes {
+        Some(bytes) => obj.set("chunk", TypedArray::<u8>::new(ctx.clone(), bytes)?)?,
+        None => obj.set("chunk", Value::new_null(ctx.clone()))?,
+    }
+    obj.set("overflow", chunk.overflow)?;
+    Ok(crate::reactor::JsOutcome::Resolve(obj.into_value()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_result_to_js<'js>(
+    ctx: &Ctx<'js>,
+    waited: crate::node_child_spawn::WaitResult,
+) -> Result<crate::reactor::JsOutcome<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    match waited.status {
+        Some(code) => obj.set("status", code)?,
+        None => obj.set("status", Value::new_null(ctx.clone()))?,
+    }
+    match waited.signal {
+        Some(sig) => obj.set("signal", sig)?,
+        None => obj.set("signal", Value::new_null(ctx.clone()))?,
+    }
+    match waited.error_code {
+        Some(code) => obj.set("errorCode", code)?,
+        None => obj.set("errorCode", Value::new_null(ctx.clone()))?,
+    }
+    match waited.error_message {
+        Some(message) => obj.set("errorMessage", message)?,
+        None => obj.set("errorMessage", Value::new_null(ctx.clone()))?,
+    }
+    Ok(crate::reactor::JsOutcome::Resolve(obj.into_value()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_child_spawn<'js>(
+    ctx: Ctx<'js>,
+    table: &Arc<Mutex<crate::node_child_spawn::LiteChildTable>>,
+    command: String,
+    args: Array<'js>,
+    opts_obj: Object<'js>,
+) -> Result<Object<'js>> {
+    let (args_vec, spawn_opts) = parse_spawn_options(&ctx, args, opts_obj)?;
+    let started = {
+        let mut guard = table.lock().unwrap_or_else(|err| err.into_inner());
+        guard.start(&command, &args_vec, &spawn_opts)
+    };
+    let obj = Object::new(ctx.clone())?;
+    match started {
+        Ok(handle) => {
+            obj.set("id", handle.id)?;
+            obj.set("pid", handle.pid)?;
+            obj.set("errorCode", Value::new_null(ctx.clone()))?;
+            obj.set("errorMessage", Value::new_null(ctx.clone()))?;
+        }
+        Err(crate::node_child_spawn::SpawnStartError::Validation(err)) => {
+            return Err(throw_core_error(&ctx, err));
+        }
+        Err(crate::node_child_spawn::SpawnStartError::Failed { code, message }) => {
+            obj.set("id", 0)?;
+            obj.set("pid", 0)?;
+            obj.set("errorCode", code)?;
+            obj.set("errorMessage", message)?;
+        }
+    }
+    Ok(obj)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_child_read<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    table: &Arc<Mutex<crate::node_child_spawn::LiteChildTable>>,
+    id: f64,
+    which: f64,
+) -> Result<Value<'js>> {
+    let Some(child_id) = child_id_from_f64(id) else {
+        return rejected_promise(
+            &ctx,
+            make_error_value(&ctx, None, Some("ECHILD"), "child process is not running")?,
+        );
+    };
+    let which_u8 = u8::try_from(which as u64).unwrap_or(0);
+    let child = table
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(child_id);
+    let Some(child) = child else {
+        let obj = Object::new(ctx.clone())?;
+        obj.set("chunk", Value::new_null(ctx.clone()))?;
+        obj.set("overflow", false)?;
+        let (promise, resolve, _) = Promise::new(&ctx)?;
+        let _ = resolve.call::<_, Value<'js>>((obj,))?;
+        return Ok(promise.into_value());
+    };
+    post_child_read(&ctx, reactor, &child, which_u8)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_child_stdin_write<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    table: &Arc<Mutex<crate::node_child_spawn::LiteChildTable>>,
+    id: f64,
+    data: Value<'js>,
+) -> Result<Value<'js>> {
+    let Some(child_id) = child_id_from_f64(id) else {
+        return rejected_promise(
+            &ctx,
+            make_error_value(&ctx, None, Some("EPIPE"), "child stdin is closed")?,
+        );
+    };
+    let bytes = read_bytes(&ctx, &data, "stdin chunk must be a Uint8Array")?;
+    let child = table
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(child_id);
+    let Some(child) = child else {
+        return rejected_promise(
+            &ctx,
+            make_error_value(&ctx, None, Some("EPIPE"), "child stdin is closed")?,
+        );
+    };
+    let worker = Arc::clone(&child);
+    spawn_child_worker(
+        &ctx,
+        reactor,
+        &child,
+        move || crate::node_child_spawn::write_stdin(&worker, &bytes),
+        |ctx, res| match res {
+            Ok(n) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_int(
+                ctx.clone(),
+                i32::try_from(n).unwrap_or(i32::MAX),
+            ))),
+            Err(_) => {
+                let val =
+                    make_error_value(ctx, None, Some("EPIPE"), "failed to write child stdin")?;
+                Ok(crate::reactor::JsOutcome::Reject(val))
+            }
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_child_stdin_close(table: &Arc<Mutex<crate::node_child_spawn::LiteChildTable>>, id: f64) {
+    let Some(child_id) = child_id_from_f64(id) else {
+        return;
+    };
+    if let Some(child) = table
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(child_id)
+    {
+        crate::node_child_spawn::close_stdin(&child);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_child_wait<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    table: &Arc<Mutex<crate::node_child_spawn::LiteChildTable>>,
+    id: f64,
+) -> Result<Value<'js>> {
+    let Some(child_id) = child_id_from_f64(id) else {
+        return rejected_promise(
+            &ctx,
+            make_error_value(&ctx, None, Some("ECHILD"), "child process is not running")?,
+        );
+    };
+    let child = table
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(child_id);
+    let Some(child) = child else {
+        return rejected_promise(
+            &ctx,
+            make_error_value(&ctx, None, Some("ECHILD"), "child process is not running")?,
+        );
+    };
+    post_child_wait(&ctx, reactor, &child)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_child_kill(table: &Arc<Mutex<crate::node_child_spawn::LiteChildTable>>, id: f64) -> bool {
+    let Some(child_id) = child_id_from_f64(id) else {
+        return false;
+    };
+    table
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .kill(child_id)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_child_release(table: &Arc<Mutex<crate::node_child_spawn::LiteChildTable>>, id: f64) {
+    let Some(child_id) = child_id_from_f64(id) else {
+        return;
+    };
+    table
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .release(child_id);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_child_set_ref(
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    table: &Arc<Mutex<crate::node_child_spawn::LiteChildTable>>,
+    id: f64,
+    unref: bool,
+) {
+    let Some(child_id) = child_id_from_f64(id) else {
+        return;
+    };
+    let child = table
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(child_id);
+    let Some(child) = child else {
+        return;
+    };
+    crate::node_child_spawn::set_unref(&child, unref);
+    let ids = crate::node_child_spawn::op_ids(&child);
+    let mut reactor_ref = reactor.borrow_mut();
+    for op_id in ids {
+        reactor_ref.set_op_unref(op_id, unref);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // node:child_process.execFile async host binding
 // ---------------------------------------------------------------------------
 
@@ -3928,7 +4548,12 @@ pub(super) fn install<'js>(
     stdout: Option<crate::runtime::StdoutSink>,
     stderr: Option<crate::runtime::StdoutSink>,
     force_tty: Option<bool>,
+    enable_cjs: bool,
 ) -> Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let child_table = Arc::new(Mutex::new(
+        crate::node_child_spawn::LiteChildTable::default(),
+    ));
     let host = Object::new(ctx.clone())?;
     host.set("isV8", false)?;
     host.set(
@@ -3991,6 +4616,11 @@ pub(super) fn install<'js>(
     )?;
     host.set("osRelease", Function::new(ctx.clone(), host_os_release)?)?;
     host.set("osDevNull", Function::new(ctx.clone(), host_os_dev_null)?)?;
+    host.set("osUserInfo", Function::new(ctx.clone(), host_os_user_info)?)?;
+    host.set(
+        "osNetworkInterfaces",
+        Function::new(ctx.clone(), host_os_network_interfaces)?,
+    )?;
 
     let info_stdout = stdout.clone();
     let info_stderr = stderr.clone();
@@ -4121,6 +4751,14 @@ pub(super) fn install<'js>(
     host.set(
         "fsReaddirSync",
         Function::new(ctx.clone(), host_fs_readdir_sync)?,
+    )?;
+    host.set(
+        "fsReaddirRecursiveSync",
+        Function::new(ctx.clone(), host_fs_readdir_recursive_sync)?,
+    )?;
+    host.set(
+        "fsUtimesSync",
+        Function::new(ctx.clone(), host_fs_utimes_sync)?,
     )?;
     host.set(
         "fsMkdirSync",
@@ -4298,6 +4936,14 @@ pub(super) fn install<'js>(
         Function::new(ctx.clone(), host_zlib_unzip_sync)?,
     )?;
     host.set("zlibCrc32", Function::new(ctx.clone(), host_zlib_crc32)?)?;
+    host.set(
+        "zlibBrotliCompressSync",
+        Function::new(ctx.clone(), host_zlib_brotli_compress_sync)?,
+    )?;
+    host.set(
+        "zlibBrotliDecompressSync",
+        Function::new(ctx.clone(), host_zlib_brotli_decompress_sync)?,
+    )?;
 
     host.set(
         "utilIsProxy",
@@ -4340,6 +4986,15 @@ pub(super) fn install<'js>(
         bind_reactor!("fsReaddirAsync", |ctx, r, path: String| {
             host_fs_readdir_async(ctx, r, path)
         });
+        bind_reactor!("fsReaddirRecursiveAsync", |ctx, r, path: String| {
+            host_fs_readdir_recursive_async(ctx, r, path)
+        });
+        bind_reactor!(
+            "fsUtimesAsync",
+            |ctx, r, path: String, atime: f64, mtime: f64| {
+                host_fs_utimes_async(ctx, r, path, atime, mtime)
+            }
+        );
         bind_reactor!("fsMkdirAsync", |ctx, r, path: String, recursive: bool| {
             host_fs_mkdir_async(ctx, r, path, recursive)
         });
@@ -4464,6 +5119,81 @@ pub(super) fn install<'js>(
                 host_child_exec_file_async(ctx, r, command, args, opts_obj)
             }
         );
+        {
+            let table = Arc::clone(&child_table);
+            host.set(
+                "childSpawn",
+                Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'js>,
+                          command: String,
+                          args: Array<'js>,
+                          opts_obj: Object<'js>| {
+                        host_child_spawn(ctx, &table, command, args, opts_obj)
+                    },
+                )?,
+            )?;
+            let table = Arc::clone(&child_table);
+            let reactor_read = Rc::clone(reactor);
+            host.set(
+                "childRead",
+                Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: f64, which: f64| {
+                    host_child_read(ctx, &reactor_read, &table, id, which)
+                })?,
+            )?;
+            let table = Arc::clone(&child_table);
+            let reactor_write = Rc::clone(reactor);
+            host.set(
+                "childStdinWrite",
+                Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'js>, id: f64, data: Value<'js>| {
+                        host_child_stdin_write(ctx, &reactor_write, &table, id, data)
+                    },
+                )?,
+            )?;
+            let table = Arc::clone(&child_table);
+            host.set(
+                "childStdinClose",
+                Function::new(ctx.clone(), move |id: f64| {
+                    host_child_stdin_close(&table, id)
+                })?,
+            )?;
+            let table = Arc::clone(&child_table);
+            let reactor_wait = Rc::clone(reactor);
+            host.set(
+                "childWait",
+                Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: f64| {
+                    host_child_wait(ctx, &reactor_wait, &table, id)
+                })?,
+            )?;
+            let table = Arc::clone(&child_table);
+            host.set(
+                "childKill",
+                Function::new(ctx.clone(), move |id: f64| host_child_kill(&table, id))?,
+            )?;
+            let table = Arc::clone(&child_table);
+            host.set(
+                "childRelease",
+                Function::new(ctx.clone(), move |id: f64| host_child_release(&table, id))?,
+            )?;
+            let table = Arc::clone(&child_table);
+            let reactor_ref = Rc::clone(reactor);
+            host.set(
+                "childRef",
+                Function::new(ctx.clone(), move |id: f64| {
+                    host_child_set_ref(&reactor_ref, &table, id, false)
+                })?,
+            )?;
+            let table = Arc::clone(&child_table);
+            let reactor_unref = Rc::clone(reactor);
+            host.set(
+                "childUnref",
+                Function::new(ctx.clone(), move |id: f64| {
+                    host_child_set_ref(&reactor_unref, &table, id, true)
+                })?,
+            )?;
+        }
 
         bind_reactor!(
             "cryptoPbkdf2Async",
@@ -4538,6 +5268,53 @@ pub(super) fn install<'js>(
                 zlib_decompress_async(ctx, r, data, arg, zlib_unzip)
             }
         );
+        bind_reactor!(
+            "zlibBrotliCompressAsync",
+            |ctx, r, data: Value<'js>, quality: Opt<Value<'js>>, lgwin: Opt<Value<'js>>| {
+                catch_to_rejected_promise(&ctx, |ctx| {
+                    let quality = parse_zlib_opt_u32(ctx, quality, "quality")?;
+                    let lgwin = parse_zlib_opt_u32(ctx, lgwin, "lgwin")?;
+                    let bytes = read_bytes(ctx, &data, "expected Uint8Array")?;
+                    spawn_node_async(
+                        ctx,
+                        r,
+                        move || zlib_brotli_compress(&bytes, quality, lgwin),
+                        |ctx, res| match res {
+                            Ok(out) => Ok(crate::reactor::JsOutcome::Resolve(
+                                TypedArray::<u8>::new(ctx.clone(), out)?.into_value(),
+                            )),
+                            Err(err) => core_error_outcome(ctx, err),
+                        },
+                    )
+                })
+            }
+        );
+        bind_reactor!(
+            "zlibBrotliDecompressAsync",
+            |ctx, r, data: Value<'js>, arg: Opt<Value<'js>>| {
+                zlib_decompress_async(ctx, r, data, arg, zlib_brotli_decompress)
+            }
+        );
+        host.set(
+            "zlibStreamCreate",
+            Function::new(ctx.clone(), host_zlib_stream_create)?,
+        )?;
+        host.set(
+            "zlibStreamWrite",
+            Function::new(ctx.clone(), host_zlib_stream_write)?,
+        )?;
+        host.set(
+            "zlibStreamFinish",
+            Function::new(ctx.clone(), host_zlib_stream_finish)?,
+        )?;
+        host.set(
+            "zlibStreamFlush",
+            Function::new(ctx.clone(), host_zlib_stream_flush)?,
+        )?;
+        host.set(
+            "zlibStreamDestroy",
+            Function::new(ctx.clone(), host_zlib_stream_destroy)?,
+        )?;
 
         #[cfg(feature = "timers")]
         {
@@ -4574,9 +5351,24 @@ pub(super) fn install<'js>(
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    if enable_cjs {
+        host.set(
+            "createRequire",
+            Function::new(ctx.clone(), cjs_create_require)?,
+        )?;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = enable_cjs;
+
     let factory_src = format!("({})", vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE);
     let factory: Function<'js> = ctx.eval(factory_src)?;
     let root: Object<'js> = factory.call((host,))?;
+    let freeze: Function = ctx.eval(
+        "(obj) => { if (obj && typeof Object.freeze === \"function\" && !Object.isFrozen(obj)) Object.freeze(obj); }",
+    )?;
+    let module_obj: Object = root.get("node:module")?;
+    let _: Value = freeze.call((module_obj,))?;
 
     let get_mod = |key: &str| -> Result<Persistent<Object<'static>>> {
         let obj: Object<'js> = root.get(key)?;
@@ -4625,15 +5417,38 @@ pub(super) fn install<'js>(
         fd_table: Arc::new(Mutex::new(FdTable::new())),
         digest_table: RefCell::new(DigestTable::default()),
         cipher_table: RefCell::new(CipherTable::new(CipherLimits::default(), cipher_budget)),
+        zlib_streams: RefCell::new(ZlibStreamTable::default()),
         #[cfg(not(target_arch = "wasm32"))]
         pending_read_targets: RefCell::new(HashMap::new()),
         #[cfg(not(target_arch = "wasm32"))]
         crypto_async_budget: Arc::new(NodeCryptoAsyncBudget::default()),
         #[cfg(not(target_arch = "wasm32"))]
         open_watchers: Arc::new(AtomicUsize::new(0)),
+        #[cfg(not(target_arch = "wasm32"))]
+        child_table: Arc::clone(&child_table),
     };
     let _ = ctx.store_userdata(state);
     Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cjs_create_require<'js>(ctx: Ctx<'js>, filename: Value<'js>) -> Result<Value<'js>> {
+    let state = ctx
+        .userdata::<crate::npm_cjs::NpmCjsRuntime>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let runtime = state.object.clone().restore(&ctx)?;
+    let func: Function = runtime.get("createRequireForParent")?;
+    func.call((filename,))
+}
+
+/// Returns `process.getBuiltinModule` after [`install`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn process_get_builtin<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let process = state.process.clone().restore(ctx)?;
+    process.get("getBuiltinModule")
 }
 
 fn export_module<'js>(

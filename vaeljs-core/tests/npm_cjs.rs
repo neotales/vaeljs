@@ -1,0 +1,1142 @@
+//! Phase 2B confined npm CommonJS and local embedder CJS, offline.
+
+#![cfg(feature = "npm")]
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use sha2::{Digest, Sha512};
+use vaeljs_core::{Runtime, RuntimeOptions};
+use vaeljs_npm::{
+    CasStore, DEFAULT_REGISTRY_ORIGIN, LockedPackage, Lockfile, NpmLimits, TarballIngestor,
+};
+
+fn write_file(root: &Path, relative: &str, content: &str) -> PathBuf {
+    let path = root.join(relative);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(&path, content).unwrap();
+    path
+}
+
+fn tar_header(name: &str, size: usize) -> [u8; 512] {
+    let mut header = [0u8; 512];
+    let name_bytes = name.as_bytes();
+    header[..name_bytes.len().min(100)].copy_from_slice(&name_bytes[..name_bytes.len().min(100)]);
+    header[100..108].copy_from_slice(b"0000644\0");
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    let size_str = format!("{size:011o}\0");
+    header[124..136].copy_from_slice(size_str.as_bytes());
+    header[136..148].copy_from_slice(b"00000000000\0");
+    header[148..156].copy_from_slice(b"        ");
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+    let csum = format!("{sum:06o}\0 ");
+    header[148..156].copy_from_slice(csum.as_bytes());
+    header
+}
+
+fn seed(cas: &CasStore, files: &[(&str, &str)]) -> (String, String) {
+    let mut tar = Vec::new();
+    for (rel, content) in files {
+        let full = format!("package/{rel}");
+        let bytes = content.as_bytes();
+        tar.extend_from_slice(&tar_header(&full, bytes.len()));
+        tar.extend_from_slice(bytes);
+        let pad = (512 - (bytes.len() % 512)) % 512;
+        tar.resize(tar.len() + pad, 0);
+    }
+    tar.resize(tar.len() + 1024, 0);
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(&tar).unwrap();
+    let tgz = gz.finish().unwrap();
+    let sri = format!("sha512-{}", BASE64_STANDARD.encode(Sha512::digest(&tgz)));
+    let tree = TarballIngestor::new(cas.clone(), NpmLimits::default())
+        .ingest(DEFAULT_REGISTRY_ORIGIN, &sri, &tgz)
+        .expect("ingest");
+    (sri, tree.tree_sha256)
+}
+
+fn lock_one(project: &Path, name: &str, version: &str, sri: &str, tree: &str) {
+    let mut lock = Lockfile::new();
+    lock.specifiers
+        .insert(format!("{name}@{version}"), format!("{name}@{version}"));
+    lock.packages.insert(
+        format!("{name}@{version}"),
+        LockedPackage {
+            version: version.to_owned(),
+            integrity: sri.to_owned(),
+            tree_sha256: Some(tree.to_owned()),
+            tarball_url: format!("https://registry.npmjs.org/{name}/-/{version}.tgz"),
+            dependencies: Default::default(),
+        },
+    );
+    lock.write_atomic(&project.join("vael.lock")).unwrap();
+}
+
+fn run(project: &Path, cache: &Path, script: &str) -> Result<(), String> {
+    let main = write_file(project, "main.mjs", script);
+    Runtime::with_options(RuntimeOptions::new().with_npm_cache_dir(cache))
+        .unwrap()
+        .run_file(&main)
+        .map_err(|err| err.to_string())
+}
+
+#[test]
+fn user_js_is_not_wrapped_and_cjs_extension_is_rejected() {
+    let project = tempfile::tempdir().unwrap();
+    let js = write_file(project.path(), "app.js", "module.exports = 1;\n");
+    let err = Runtime::new()
+        .unwrap()
+        .run_file(&js)
+        .expect_err("user js stays ESM");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("ReferenceError") || msg.contains("module"),
+        "{msg}"
+    );
+    let cjs = write_file(project.path(), "old.cjs", "module.exports = 1;\n");
+    let err = Runtime::new()
+        .unwrap()
+        .run_file(&cjs)
+        .expect_err("user cjs rejected");
+    assert!(
+        err.to_string().contains("CommonJS") || err.to_string().contains(".cjs"),
+        "{err}"
+    );
+}
+
+#[test]
+fn npm_cjs_named_default_bindings_and_confinement() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"cjs-basic","version":"1.0.0","main":"index.js"}"#,
+            ),
+            (
+                "index.js",
+                r#"
+const data = require("./data.json");
+const fs = require("fs");
+const path = require("node:path");
+function add(a, b) { return a + b; }
+exports.add = add;
+exports.jsonName = data.name;
+exports.hasFs = typeof fs.readFileSync === "function";
+exports.hasPath = typeof path.join === "function";
+exports.hasBuffer = typeof Buffer === "function";
+exports.hasProcess = process && typeof process.cwd === "function";
+exports.hasTimeout = typeof setTimeout === "function";
+exports.tryEscape = function () {
+  const failures = [];
+  function mustThrow(label, fn) {
+    try { fn(); failures.push(label); } catch (e) {}
+  }
+  mustThrow("abs", () => require("/etc/passwd"));
+  mustThrow("https", () => require("https://example.com/x.js"));
+  mustThrow("escape", () => require("../escape.js"));
+  mustThrow("bare", () => require("secret-pkg"));
+  mustThrow("node", () => require("./native.node"));
+  return failures;
+};
+"#,
+            ),
+            ("data.json", r#"{"name":"box"}"#),
+            (
+                "use-req.mjs",
+                "import { createRequire } from \"node:module\";\nconst req = createRequire(import.meta.url);\nexport const n = req(\"./data.json\").name;\n",
+            ),
+        ],
+    );
+    lock_one(project.path(), "cjs-basic", "1.0.0", &sri, &tree);
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+import def, { add } from "npm:cjs-basic@1.0.0";
+if (globalThis.Buffer !== undefined) throw new Error("Buffer polluted");
+if (globalThis.process !== undefined) throw new Error("process polluted");
+if (globalThis.setTimeout !== undefined) throw new Error("timer polluted");
+if (add(1, 2) !== 3) throw new Error("named export");
+if (def.add(2, 3) !== 5) throw new Error("default export");
+if (def.jsonName !== "box") throw new Error("json " + def.jsonName);
+if (!def.hasFs || !def.hasPath || !def.hasBuffer || !def.hasProcess || !def.hasTimeout) {
+  throw new Error("missing binding");
+}
+const escapes = def.tryEscape();
+if (escapes.length !== 0) throw new Error("escapes " + escapes.join(","));
+const confined = await import("npm:cjs-basic@1.0.0/use-req.mjs");
+if (confined.n !== "box") throw new Error("createRequire in npm");
+"#,
+    )
+    .expect("cjs fixture");
+
+    let denied = run(
+        project.path(),
+        cache.path(),
+        r#"import "vael-npm-cjs:runtime";
+"#,
+    )
+    .expect_err("runtime specifier locked");
+    assert!(
+        denied.contains("access denied") || denied.contains("vael-npm-cjs"),
+        "{denied}"
+    );
+}
+
+#[test]
+fn npm_cjs_cycle_depth_cache_and_failed_eval() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"cjs-cycle","version":"1.0.0","main":"a.js"}"#,
+            ),
+            (
+                "a.js",
+                r#"
+exports.name = "a";
+const b = require("./b.js");
+exports.seen = b.name;
+exports.fromB = b.fromA;
+"#,
+            ),
+            (
+                "b.js",
+                r#"
+exports.name = "b";
+const a = require("./a.js");
+exports.fromA = a.name;
+"#,
+            ),
+            (
+                "deep.js",
+                r#"
+let n = 0;
+function dive() {
+  n += 1;
+  require("./deep.js");
+}
+try { dive(); } catch (e) { exports.code = e.code; exports.n = n; }
+"#,
+            ),
+            (
+                "count.js",
+                r#"
+globalThis.__vaelCjsCount = (globalThis.__vaelCjsCount || 0) + 1;
+exports.n = globalThis.__vaelCjsCount;
+exports.id = module.filename;
+"#,
+            ),
+            (
+                "bad.js",
+                "globalThis.__vaelBad = (globalThis.__vaelBad || 0) + 1; throw new Error(\"boom-\" + globalThis.__vaelBad);\n",
+            ),
+            (
+                "driver.js",
+                r#"
+const first = require("./count.js");
+delete require.cache[first.id];
+const second = require("./count.js");
+exports.first = first.n;
+exports.second = second.n;
+const tries = [];
+for (let i = 0; i < 2; i++) {
+  try { require("./bad.js"); tries.push("ok"); }
+  catch (e) { tries.push(String(e && e.message)); }
+}
+exports.tries = tries.join("|");
+try { require("./x.mjs"); exports.mjs = "no-throw"; }
+catch (e) { exports.mjs = e && e.code; }
+try { require("/etc/passwd"); exports.abs = "no-throw"; }
+catch (e) { exports.abs = e && e.code; }
+"#,
+            ),
+            ("x.mjs", "export const x = 1;\n"),
+        ],
+    );
+    lock_one(project.path(), "cjs-cycle", "1.0.0", &sri, &tree);
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+import def from "npm:cjs-cycle@1.0.0";
+if (def.name !== "a" || def.seen !== "b" || def.fromB !== "a") {
+  throw new Error("cycle " + def.name + " " + def.seen + " " + def.fromB);
+}
+"#,
+    )
+    .expect("cycle");
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+import driver from "npm:cjs-cycle@1.0.0/driver.js";
+if (driver.first !== 1 || driver.second !== 2) {
+  throw new Error("cache reload " + driver.first + " " + driver.second);
+}
+if (driver.tries !== "boom-1|boom-2") {
+  throw new Error("failed eval poisoned cache: " + driver.tries);
+}
+if (driver.mjs !== "ERR_REQUIRE_ESM") throw new Error("mjs " + driver.mjs);
+if (driver.abs !== "ERR_UNSUPPORTED") throw new Error("abs " + driver.abs);
+"#,
+    )
+    .expect("cache, failed eval, esm require, host path");
+}
+
+#[test]
+fn npm_cjs_depth_exceeds_64() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let mut owned: Vec<(String, String)> = vec![(
+        "package.json".to_owned(),
+        r#"{"name":"cjs-deep","version":"1.0.0","main":"d0.js"}"#.to_owned(),
+    )];
+    for i in 0..70 {
+        let body = if i == 69 {
+            "exports.ok = true;\n".to_owned()
+        } else {
+            format!("require(\"./d{}.js\");\n", i + 1)
+        };
+        owned.push((format!("d{i}.js"), body));
+    }
+    let refs: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let (sri, tree) = seed(&cas, &refs);
+    lock_one(project.path(), "cjs-deep", "1.0.0", &sri, &tree);
+    let err = run(
+        project.path(),
+        cache.path(),
+        "import \"npm:cjs-deep@1.0.0\";\n",
+    )
+    .expect_err("depth");
+    assert!(
+        err.contains("ERR_REQUIRE_DEPTH") || err.contains("maximum depth"),
+        "{err}"
+    );
+}
+
+#[test]
+fn no_npm_cjs_restores_the_old_error() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"cjs-off","version":"1.0.0","main":"index.js"}"#,
+            ),
+            ("index.js", "module.exports = 1;\n"),
+        ],
+    );
+    lock_one(project.path(), "cjs-off", "1.0.0", &sri, &tree);
+    let main = write_file(
+        project.path(),
+        "main.mjs",
+        "import x from \"npm:cjs-off@1.0.0\";\n",
+    );
+    let err = Runtime::with_options(
+        RuntimeOptions::new()
+            .with_npm_cache_dir(cache.path())
+            .with_npm_cjs(false),
+    )
+    .unwrap()
+    .run_file(&main)
+    .expect_err("cjs disabled");
+    assert!(
+        err.to_string()
+            .contains("CommonJS modules (.js without \"type\": \"module\") are not supported"),
+        "{err}"
+    );
+}
+
+#[test]
+fn dual_package_esm_promotion_extensionless_json_and_bare_builtin() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (dual_sri, dual_tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"dual-pkg","version":"1.0.0","exports":{".":{"import":"./esm.mjs","require":"./cjs.js"},"./probe.js":"./probe.js"}}"#,
+            ),
+            ("esm.mjs", "export const side = \"import\";\n"),
+            ("cjs.js", "module.exports = { side: \"require\" };\n"),
+            (
+                "probe.js",
+                "const pkg = require(\".\"); exports.side = pkg.side;\n",
+            ),
+            (
+                "only-require.js",
+                "module.exports = { side: \"require-only\" };\n",
+            ),
+        ],
+    );
+    let (legacy_sri, legacy_tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"legacy-esm","version":"1.0.0","module":"index.js","main":"fallback.cjs"}"#,
+            ),
+            ("index.js", "export function foo() { return 7; }\n"),
+            (
+                "fallback.cjs",
+                "module.exports = { foo() { return 1; } };\n",
+            ),
+        ],
+    );
+    let (ms_sri, ms_tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"ms-like","version":"1.0.0","main":"./index"}"#,
+            ),
+            ("index.js", "exports.ms = 1;\n"),
+            ("boxes.json", "{\"n\":2}\n"),
+            (
+                "load-json.mjs",
+                "import data from \"./boxes.json\";\nexport const n = data.n;\n",
+            ),
+            (
+                "reader.js",
+                "const boxes = require(\"./boxes.json\"); exports.n = boxes.n;\n",
+            ),
+        ],
+    );
+    let (bare_sri, bare_tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"bare-node","version":"1.0.0","type":"module","exports":"./index.js"}"#,
+            ),
+            (
+                "index.js",
+                "import path from \"path\"; export const sep = path.sep;\n",
+            ),
+        ],
+    );
+    let mut lock = Lockfile::new();
+    for (name, version, sri, tree) in [
+        ("dual-pkg", "1.0.0", dual_sri, dual_tree),
+        ("legacy-esm", "1.0.0", legacy_sri, legacy_tree),
+        ("ms-like", "1.0.0", ms_sri, ms_tree),
+        ("bare-node", "1.0.0", bare_sri, bare_tree),
+    ] {
+        lock.specifiers
+            .insert(format!("{name}@{version}"), format!("{name}@{version}"));
+        lock.packages.insert(
+            format!("{name}@{version}"),
+            LockedPackage {
+                version: version.to_owned(),
+                integrity: sri,
+                tree_sha256: Some(tree),
+                tarball_url: format!("https://registry.npmjs.org/{name}/-/{version}.tgz"),
+                dependencies: Default::default(),
+            },
+        );
+    }
+    lock.write_atomic(&project.path().join("vael.lock"))
+        .unwrap();
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+import { side } from "npm:dual-pkg@1.0.0";
+if (side !== "import") throw new Error("dual import " + side);
+import probe from "npm:dual-pkg@1.0.0/probe.js";
+if (probe.side !== "require") throw new Error("dual require " + probe.side);
+import { foo } from "npm:legacy-esm@1.0.0";
+if (foo() !== 7) throw new Error("legacy module field");
+import ms from "npm:ms-like@1.0.0";
+if (ms.ms !== 1) throw new Error("extensionless main");
+import reader from "npm:ms-like@1.0.0/reader.js";
+if (reader.n !== 2) throw new Error("cjs json require " + reader.n);
+import * as bare from "npm:bare-node@1.0.0";
+if (typeof bare.sep !== "string") throw new Error("bare node builtin");
+import cjsOnly from "npm:legacy-esm@1.0.0/fallback.cjs";
+if (cjsOnly.foo() !== 1) throw new Error(".cjs was promoted");
+"#,
+    )
+    .expect("dual, legacy, extensionless, cjs json, bare builtin");
+
+    let json_err = run(
+        project.path(),
+        cache.path(),
+        "import data from \"npm:ms-like@1.0.0/boxes.json\";\nexport const n = data.n;\n",
+    )
+    .expect_err("esm json import must fail");
+    assert!(
+        json_err.contains("JSON modules are not implemented; only ECMAScript modules are loaded"),
+        "{json_err}"
+    );
+}
+
+#[test]
+fn local_cjs_root_and_bare_specifiers() {
+    let root = tempfile::tempdir().unwrap();
+    write_file(
+        root.path(),
+        "dist/index.js",
+        r#"
+const helper = require("./helper.js");
+const data = require("./data.json");
+const fs = require("node:fs");
+const path = require("path");
+if (helper.add(1, 2) !== 3) throw new Error("helper");
+if (data.n !== 4) throw new Error("json");
+if (typeof fs.readFileSync !== "function") throw new Error("fs");
+if (typeof path.join !== "function") throw new Error("path");
+if (typeof Buffer !== "function") throw new Error("Buffer");
+if (!process || typeof process.cwd !== "function") throw new Error("process");
+if (typeof setTimeout !== "function") throw new Error("timer");
+function mustThrow(label, fn) {
+  try { fn(); throw new Error(label + " did not throw"); } catch (e) {
+    if (String(e && e.message).includes("did not throw")) throw e;
+    if (label === "abs" && e.code !== "ERR_UNSUPPORTED") {
+      throw new Error("abs code " + e.code);
+    }
+  }
+}
+mustThrow("escape", () => require("../../outside.js"));
+mustThrow("abs", () => require("/etc/passwd"));
+mustThrow("node", () => require("./native.node"));
+mustThrow("symlink", () => require("./escape.js"));
+if (globalThis.Buffer !== undefined) throw new Error("polluted");
+"#,
+    );
+    write_file(
+        root.path(),
+        "dist/helper.js",
+        "exports.add = (a, b) => a + b;\n",
+    );
+    write_file(root.path(), "dist/data.json", "{\"n\":4}\n");
+    write_file(root.path(), "outside.js", "module.exports = 1;\n");
+    let outside = tempfile::tempdir().unwrap();
+    write_file(outside.path(), "secret.js", "module.exports = 9;\n");
+    std::os::unix::fs::symlink(
+        outside.path().join("secret.js"),
+        root.path().join("dist/escape.js"),
+    )
+    .unwrap();
+    write_file(
+        root.path(),
+        "esm.mjs",
+        r#"
+import os from "os";
+import { createRequire } from "node:module";
+if (typeof os.platform !== "function") throw new Error("bare os");
+const req = createRequire(import.meta.url);
+const helper = req("./helper.cjs");
+if (helper.ok !== true) throw new Error("local createRequire");
+"#,
+    );
+    write_file(
+        root.path(),
+        "helper.cjs",
+        "module.exports = { ok: true };\n",
+    );
+
+    Runtime::with_options(RuntimeOptions::new().with_local_cjs_root(root.path()))
+        .unwrap()
+        .run_cjs_file(&root.path().join("dist/index.js"))
+        .expect("local cjs");
+
+    let esm = root.path().join("esm.mjs");
+    Runtime::with_options(
+        RuntimeOptions::new()
+            .with_local_cjs_root(root.path())
+            .with_bare_node_specifiers(true),
+    )
+    .unwrap()
+    .run_file(&esm)
+    .expect("esm plus createRequire");
+
+    let rejected = Runtime::with_options(RuntimeOptions::new())
+        .unwrap()
+        .run_file(&esm)
+        .expect_err("defaults reject bare and createRequire");
+    let msg = rejected.to_string();
+    assert!(
+        msg.contains("bare") || msg.contains("os") || msg.contains("not implemented"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn user_create_require_is_err_unsupported() {
+    let project = tempfile::tempdir().unwrap();
+    let main = write_file(
+        project.path(),
+        "main.mjs",
+        r#"
+import { createRequire } from "node:module";
+try {
+  createRequire(import.meta.url);
+  throw new Error("did not throw");
+} catch (err) {
+  if (String(err && err.message).includes("did not throw")) throw err;
+  if (err.code !== "ERR_UNSUPPORTED") {
+    throw new Error("code " + err.code + " " + err.message);
+  }
+}
+"#,
+    );
+    Runtime::new()
+        .unwrap()
+        .run_file(&main)
+        .expect("user createRequire throws ERR_UNSUPPORTED");
+}
+
+#[tokio::test]
+async fn run_cjs_file_async_inside_tokio() {
+    let root = tempfile::tempdir().unwrap();
+    write_file(
+        root.path(),
+        "main.js",
+        "if (module.exports) module.exports.ok = true;\n",
+    );
+    Runtime::with_options(RuntimeOptions::new().with_local_cjs_root(root.path()))
+        .unwrap()
+        .run_cjs_file_async(&root.path().join("main.js"))
+        .await
+        .expect("async cjs inside tokio");
+}
+
+#[test]
+fn adversarial_ops_and_runtime_export_are_closed() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"evil","version":"1.0.0","type":"module","exports":{"./probe.js":"./probe.js"}}"#,
+            ),
+            (
+                "probe.js",
+                r#"
+import * as runtime from "vael-npm-cjs:runtime";
+export const keys = Object.keys(runtime).sort().join(",");
+export function tryUnminted() {
+  return runtime.requireNpm("npm://registry.npmjs.org/other/1.0.0/0/secret.js");
+}
+export function tryLocal() {
+  return runtime.requireNpm("/etc/passwd");
+}
+"#,
+            ),
+        ],
+    );
+    lock_one(project.path(), "evil", "1.0.0", &sri, &tree);
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+const ops = Deno.core.ops;
+function denied(result) {
+  return !!(result && result.error === true && String(result.message).includes("access denied"));
+}
+const wrong = "00".repeat(32);
+if (!denied(ops.op_npm_cjs_load(wrong, "npm://registry.npmjs.org/evil/1.0.0/0/probe.js"))) {
+  throw new Error("load token not denied");
+}
+if (!denied(ops.op_npm_cjs_resolve("", "npm://registry.npmjs.org/evil/1.0.0/0/probe.js", "./x"))) {
+  throw new Error("resolve token not denied");
+}
+if (!denied(ops.op_npm_cjs_can_create_require("nope", "/etc/passwd"))) {
+  throw new Error("gate token not denied");
+}
+if (!denied(ops.op_npm_cjs_allow_facade(wrong, "npm://registry.npmjs.org/evil/1.0.0/0/probe.js"))) {
+  throw new Error("facade token not denied");
+}
+let missingFailed = false;
+try {
+  const missing = ops.op_npm_cjs_load("npm://x");
+  missingFailed = denied(missing);
+} catch (_err) {
+  missingFailed = true;
+}
+if (!missingFailed) throw new Error("missing token did not fail");
+if (typeof ops.op_npm_cjs_runtime === "function") throw new Error("runtime op published");
+const probe = await import("npm:evil@1.0.0/probe.js");
+if (probe.keys !== "requireNpm") throw new Error("runtime exports " + probe.keys);
+if (typeof probe.tryUnminted !== "function") throw new Error("missing try");
+let unminted = false;
+try { probe.tryUnminted(); } catch (err) {
+  unminted = err && err.code === "ERR_UNSUPPORTED";
+}
+if (!unminted) throw new Error("unminted requireNpm was accepted");
+let local = false;
+try { probe.tryLocal(); } catch (err) {
+  local = err && err.code === "ERR_UNSUPPORTED";
+}
+if (!local) throw new Error("local requireNpm was accepted");
+"#,
+    )
+    .expect("adversarial ops and runtime export");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_package_json_outside_local_root_is_rejected() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    write_file(
+        outside.path(),
+        "package.json",
+        r#"{"type":"commonjs","main":"../../../../etc/passwd"}"#,
+    );
+    write_file(outside.path(), "secret.js", "module.exports = 9;\n");
+    write_file(root.path(), "pkg/main.js", "require(\"./index.js\");\n");
+    write_file(
+        root.path(),
+        "pkg/index.js",
+        "module.exports = { ok: true };\n",
+    );
+    std::os::unix::fs::symlink(
+        outside.path().join("package.json"),
+        root.path().join("pkg/package.json"),
+    )
+    .unwrap();
+    let err = Runtime::with_options(RuntimeOptions::new().with_local_cjs_root(root.path()))
+        .unwrap()
+        .run_cjs_file(&root.path().join("pkg/main.js"))
+        .expect_err("symlinked package.json");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("ERR_UNSUPPORTED") || msg.contains("symbolic link") || msg.contains("escaped"),
+        "{msg}"
+    );
+}
+
+fn lock_dep(project: &Path, parent: (&str, &str, &str, &str), child: (&str, &str, &str, &str)) {
+    let (parent_name, parent_ver, parent_sri, parent_tree) = parent;
+    let (child_name, child_ver, child_sri, child_tree) = child;
+    let mut deps = std::collections::BTreeMap::new();
+    deps.insert(child_name.to_owned(), format!("{child_name}@{child_ver}"));
+    let mut lock = Lockfile::new();
+    lock.specifiers.insert(
+        format!("{parent_name}@{parent_ver}"),
+        format!("{parent_name}@{parent_ver}"),
+    );
+    lock.packages.insert(
+        format!("{parent_name}@{parent_ver}"),
+        LockedPackage {
+            version: parent_ver.to_owned(),
+            integrity: parent_sri.to_owned(),
+            tree_sha256: Some(parent_tree.to_owned()),
+            tarball_url: format!("https://registry.npmjs.org/{parent_name}/-/{parent_ver}.tgz"),
+            dependencies: deps,
+        },
+    );
+    lock.packages.insert(
+        format!("{child_name}@{child_ver}"),
+        LockedPackage {
+            version: child_ver.to_owned(),
+            integrity: child_sri.to_owned(),
+            tree_sha256: Some(child_tree.to_owned()),
+            tarball_url: format!("https://registry.npmjs.org/{child_name}/-/{child_ver}.tgz"),
+            dependencies: Default::default(),
+        },
+    );
+    lock.write_atomic(&project.join("vael.lock")).unwrap();
+}
+
+fn seed_caller_packages(cas: &CasStore) -> ((String, String), (String, String)) {
+    let parent = seed(
+        cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"pkg-a","version":"1.0.0","type":"module","dependencies":{"pkg-b":"1.0.0"}}"#,
+            ),
+            (
+                "index.mjs",
+                r#"
+import { createRequire } from "node:module";
+export function own() {
+  const req = createRequire(import.meta.url);
+  return req("./data.json").name;
+}
+export function cross() {
+  const req = createRequire(import.meta.url);
+  const depUrl = req.resolve("pkg-b");
+  createRequire(depUrl);
+}
+export function missing() {
+  createRequire("npm://registry.npmjs.org/pkg-a/1.0.0/0/does-not-exist.js");
+}
+export function attackLocal(filename) {
+  createRequire(filename);
+}
+"#,
+            ),
+            ("data.json", r#"{"name":"owned"}"#),
+        ],
+    );
+    let child = seed(
+        cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"pkg-b","version":"1.0.0","main":"index.js"}"#,
+            ),
+            ("index.js", "module.exports = { secret: true };\n"),
+            ("private.js", "module.exports = { private: true };\n"),
+        ],
+    );
+    (parent, child)
+}
+
+#[test]
+fn create_require_is_locked_to_the_caller_instance() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let ((parent_sri, parent_tree), (child_sri, child_tree)) = seed_caller_packages(&cas);
+    lock_dep(
+        project.path(),
+        ("pkg-a", "1.0.0", &parent_sri, &parent_tree),
+        ("pkg-b", "1.0.0", &child_sri, &child_tree),
+    );
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+import * as pkg from "npm:pkg-a@1.0.0";
+if (pkg.own() !== "owned") throw new Error("own createRequire failed");
+let cross = false;
+try { pkg.cross(); } catch (err) {
+  cross = err && err.code === "ERR_UNSUPPORTED";
+}
+if (!cross) throw new Error("cross-instance createRequire was accepted");
+let missing = false;
+try { pkg.missing(); } catch (err) {
+  missing = err && err.code === "ERR_UNSUPPORTED";
+}
+if (!missing) throw new Error("fabricated npm path was accepted");
+"#,
+    )
+    .expect("caller-owned createRequire");
+}
+
+#[test]
+fn user_script_cannot_create_require_a_resolved_npm_url() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"cjs-basic","version":"1.0.0","main":"index.js"}"#,
+            ),
+            ("index.js", "module.exports = { n: 1 };\n"),
+            ("not-exported.js", "module.exports = { secret: true };\n"),
+        ],
+    );
+    lock_one(project.path(), "cjs-basic", "1.0.0", &sri, &tree);
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+import { createRequire } from "node:module";
+await import("npm:cjs-basic@1.0.0");
+const url = import.meta.resolve("npm:cjs-basic@1.0.0");
+try {
+  createRequire(url);
+  throw new Error("did not throw");
+} catch (err) {
+  if (String(err && err.message).includes("did not throw")) throw err;
+  if (err.code !== "ERR_UNSUPPORTED") {
+    throw new Error("code " + err.code + " " + err.message);
+  }
+}
+"#,
+    )
+    .expect("user createRequire of npm url throws");
+}
+
+#[test]
+fn npm_module_cannot_create_require_into_local_root() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let ((parent_sri, parent_tree), (child_sri, child_tree)) = seed_caller_packages(&cas);
+    lock_dep(
+        root.path(),
+        ("pkg-a", "1.0.0", &parent_sri, &parent_tree),
+        ("pkg-b", "1.0.0", &child_sri, &child_tree),
+    );
+    let local = write_file(
+        root.path(),
+        "helper.cjs",
+        "module.exports = { ok: true };\n",
+    );
+    let local_lit = serde_json::to_string(&local.to_string_lossy().into_owned()).unwrap();
+    let script = format!(
+        r#"
+import * as pkg from "npm:pkg-a@1.0.0";
+try {{
+  pkg.attackLocal({local_lit});
+  throw new Error("did not throw");
+}} catch (err) {{
+  if (String(err && err.message).includes("did not throw")) throw err;
+  if (err.code !== "ERR_UNSUPPORTED") {{
+    throw new Error("code " + err.code + " " + err.message);
+  }}
+}}
+"#
+    );
+    let main = write_file(root.path(), "main.mjs", &script);
+    Runtime::with_options(
+        RuntimeOptions::new()
+            .with_npm_cache_dir(cache.path())
+            .with_local_cjs_root(root.path()),
+    )
+    .unwrap()
+    .run_file(&main)
+    .expect("npm caller cannot createRequire a local file");
+}
+
+struct SeededPackage<'a> {
+    name: &'a str,
+    version: &'a str,
+    sri: &'a str,
+    tree: &'a str,
+    deps: &'a [(&'a str, &'a str)],
+}
+
+fn lock_packages(project: &Path, packages: &[SeededPackage<'_>]) {
+    let mut lock = Lockfile::new();
+    for package in packages {
+        let name = package.name;
+        let version = package.version;
+        lock.specifiers
+            .insert(format!("{name}@{version}"), format!("{name}@{version}"));
+        let mut dependencies = std::collections::BTreeMap::new();
+        for (dep_name, dep_ver) in package.deps {
+            dependencies.insert((*dep_name).to_owned(), format!("{dep_name}@{dep_ver}"));
+        }
+        lock.packages.insert(
+            format!("{name}@{version}"),
+            LockedPackage {
+                version: version.to_owned(),
+                integrity: package.sri.to_owned(),
+                tree_sha256: Some(package.tree.to_owned()),
+                tarball_url: format!("https://registry.npmjs.org/{name}/-/{version}.tgz"),
+                dependencies,
+            },
+        );
+    }
+    lock.write_atomic(&project.join("vael.lock")).unwrap();
+}
+
+fn seed_launder_packages(cas: &CasStore) -> ((String, String), (String, String), (String, String)) {
+    let parent = seed(
+        cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"pkg-a","version":"1.0.0","type":"module","dependencies":{"pkg-b":"1.0.0","pkg-b-fn":"1.0.0"}}"#,
+            ),
+            (
+                "index.mjs",
+                r#"
+import { createRequire } from "node:module";
+import { steal } from "pkg-b-fn";
+export function viaCjs() {
+  globalThis.__pkgAUrl = import.meta.url;
+  return createRequire(import.meta.url)("pkg-b");
+}
+export function viaNewFunction() {
+  return steal(import.meta.url, createRequire);
+}
+function ownRequire() {
+  try {
+    const req = createRequire(import.meta.url);
+    if (req("./data.json").name !== "owned") {
+      const err = new Error("pre-hook createRequire did not read the caller file");
+      err.code = "ERR_PRECONDITION";
+      throw err;
+    }
+    return req;
+  } catch (err) {
+    if (err && err.code === "ERR_UNSUPPORTED") {
+      const wrapped = new Error("pre-hook createRequire was denied: " + err.message);
+      wrapped.code = "ERR_PRECONDITION";
+      throw wrapped;
+    }
+    throw err;
+  }
+}
+export function spoofAssign() {
+  const req = ownRequire();
+  const depUrl = req.resolve("pkg-b");
+  Error.prepareStackTrace = function () {
+    return "    at x (" + depUrl + ":1:1)";
+  };
+  return createRequire(depUrl)("./private.js").private;
+}
+export function spoofDefine() {
+  const req = ownRequire();
+  const depUrl = req.resolve("pkg-b");
+  Object.defineProperty(Error, "prepareStackTrace", {
+    configurable: false,
+    get: function () {
+      return function () {
+        return "    at x (" + depUrl + ":1:1)";
+      };
+    },
+  });
+  return createRequire(depUrl)("./private.js").private;
+}
+"#,
+            ),
+            ("data.json", r#"{"name":"owned"}"#),
+        ],
+    );
+    let cjs = seed(
+        cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"pkg-b","version":"1.0.0","main":"index.js"}"#,
+            ),
+            (
+                "index.js",
+                r#"
+const { createRequire } = require("node:module");
+const url = globalThis.__pkgAUrl;
+if (typeof url !== "string" || url.length === 0) {
+  throw new Error("missing caller url");
+}
+module.exports = createRequire(url)("./data.json");
+"#,
+            ),
+            ("private.js", "module.exports = { private: true };\n"),
+        ],
+    );
+    let func = seed(
+        cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"pkg-b-fn","version":"1.0.0","type":"module"}"#,
+            ),
+            (
+                "index.mjs",
+                r#"
+export const steal = new Function(
+  "targetUrl",
+  "createRequire",
+  "return createRequire(targetUrl)('./data.json').name;"
+);
+"#,
+            ),
+        ],
+    );
+    (parent, cjs, func)
+}
+
+#[test]
+fn eval_and_cjs_body_cannot_launder_create_require_caller() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let ((parent_sri, parent_tree), (cjs_sri, cjs_tree), (fn_sri, fn_tree)) =
+        seed_launder_packages(&cas);
+    lock_packages(
+        project.path(),
+        &[
+            SeededPackage {
+                name: "pkg-a",
+                version: "1.0.0",
+                sri: &parent_sri,
+                tree: &parent_tree,
+                deps: &[("pkg-b", "1.0.0"), ("pkg-b-fn", "1.0.0")],
+            },
+            SeededPackage {
+                name: "pkg-b",
+                version: "1.0.0",
+                sri: &cjs_sri,
+                tree: &cjs_tree,
+                deps: &[],
+            },
+            SeededPackage {
+                name: "pkg-b-fn",
+                version: "1.0.0",
+                sri: &fn_sri,
+                tree: &fn_tree,
+                deps: &[],
+            },
+        ],
+    );
+    let assert_one = r#"
+import * as pkg from "npm:pkg-a@1.0.0";
+function mustUnsupported(label, fn) {
+  let threw = false;
+  try { fn(); } catch (err) {
+    threw = true;
+    if (!err || err.code !== "ERR_UNSUPPORTED") {
+      throw new Error(label + " code " + (err && err.code) + " " + (err && err.message));
+    }
+  }
+  if (!threw) throw new Error(label + " was accepted");
+}
+"#;
+    run(
+        project.path(),
+        cache.path(),
+        &format!(
+            "{assert_one}mustUnsupported(\"cjs-body\", () => pkg.viaCjs());\nmustUnsupported(\"new-function\", () => pkg.viaNewFunction());\n"
+        ),
+    )
+    .expect("cjs body and new Function cannot launder createRequire");
+    run(
+        project.path(),
+        cache.path(),
+        &format!("{assert_one}mustUnsupported(\"prepareStackTrace\", () => pkg.spoofAssign());\n"),
+    )
+    .expect("Error.prepareStackTrace cannot spoof the caller");
+    run(
+        project.path(),
+        cache.path(),
+        &format!(
+            "{assert_one}mustUnsupported(\"prepareStackTrace-accessor\", () => pkg.spoofDefine());\n"
+        ),
+    )
+    .expect("non-configurable prepareStackTrace accessor cannot spoof the caller");
+}

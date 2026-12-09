@@ -1696,11 +1696,8 @@ fn help_describes_the_exit_codes_the_cli_uses() {
 
     assert_eq!(help.status.code(), Some(0));
     let text = stdout(&help);
-    assert!(
-        text.contains("1  the module or a test failed, or a test file registered no tests"),
-        "{text}"
-    );
-    assert!(text.contains("2  vjs could not start"), "{text}");
+    assert!(text.contains("https://vaeljs.com/cli/commands/"), "{text}");
+    assert!(text.lines().count() < 45, "{}", text.lines().count());
 }
 
 #[test]
@@ -1751,10 +1748,8 @@ fn refuses_a_jsr_import_and_exits_1() {
     );
 }
 
-/// Golden help text. The default help is deliberately short: details live in
-/// the README, and every option named here is one the current dev parser
-/// accepts. Runtime behavior for those options is covered by the remote and
-/// test-command regressions below.
+/// Golden help text. The default help is one screen: details live at the docs
+/// URL, and every option named here is one the current parser accepts.
 #[test]
 fn prints_the_compact_help() {
     let help = run_args(&["--help"]);
@@ -1777,121 +1772,73 @@ fn prints_the_compact_help() {
 
 fn expected_help() -> String {
     #[cfg(feature = "npm")]
-    let npm_options = "\
-  --allow-remote   allow https:, gh:, and github: entry and imports, and
-                   jsr:/npm: network fetches; off by default
-  --no-allow-remote
-                   force remote loading off, overriding VAELJS_ALLOW_REMOTE
-  --no-npm         disable npm: and package.json module resolution
-  --frozen-lockfile
-                   refuse npm resolutions not pinned in vael.lock
-  --offline        refuse network fetches; serve npm packages strictly from CAS";
+    let remote_options = concat!(
+        "  --allow-remote       allow https:, gh:, github:, jsr:, and npm: fetches\n",
+        "  --no-allow-remote    force remote loading off, overriding VAELJS_ALLOW_REMOTE\n",
+        "  --no-npm             disable npm: and package.json module resolution\n",
+        "  --no-npm-cjs         keep npm: ESM loading but reject CommonJS package files\n",
+        "  --frozen-lockfile    refuse npm resolutions not pinned in vael.lock\n",
+        "  --offline            refuse network fetches; serve npm packages from the cache\n",
+    );
     #[cfg(not(feature = "npm"))]
-    let npm_options = "\
-  --allow-remote   allow https:, gh:, and github: entry and imports, and
-                   jsr: imports; off by default
-  --no-allow-remote
-                   force remote loading off, overriding VAELJS_ALLOW_REMOTE";
+    let remote_options = concat!(
+        "  --allow-remote       allow https:, gh:, github:, and jsr: loads\n",
+        "  --no-allow-remote    force remote loading off, overriding VAELJS_ALLOW_REMOTE\n",
+    );
+    #[cfg(feature = "vael-db")]
+    let db_line = "  db migrate <subcommand> — manage SQL migrations\n";
+    #[cfg(not(feature = "vael-db"))]
+    let db_line = "";
 
     #[cfg(feature = "npm")]
-    let npm_summary = "\
-user cache. JSR metadata and files use the same HTTPS limits and cache. `npm:`
-specifiers, `package.json` dependencies/`#imports`, and `vael.lock` resolve
-without `node_modules` or install scripts via the verified CAS cache
-(offline by default; use `--allow-remote` to fetch missing packages,
-`--frozen-lockfile` to require `vael.lock`, `--offline` to forbid network, or
-`--no-npm` to disable). Local modules discover";
+    let add_install_lines = concat!(
+        "  add <specifier>... — add a package and update vael.lock\n",
+        "  install — cache declared dependencies (does not prune)\n",
+    );
     #[cfg(not(feature = "npm"))]
-    let npm_summary = "\
-user cache. JSR metadata and files use the same HTTPS limits and cache. npm:
-is not implemented (npm support was disabled at compile time). Local modules discover";
+    let add_install_lines = "";
 
-    #[cfg(feature = "vael-db")]
-    let db_usage = "\n  vjs db migrate <subcommand>   manage SQL database migrations";
-    #[cfg(not(feature = "vael-db"))]
-    let db_usage = "";
+    #[cfg(feature = "vael-env")]
+    let eval_example =
+        "vjs MY_VAR=test -e \"import { get } from 'vael:env'; console.log(get('MY_VAR'));\"";
+    #[cfg(not(feature = "vael-env"))]
+    let eval_example = "vjs -e \"console.log(1 + 1);\"";
 
     format!(
         "\
-vaeljs {}
-Run an ECMAScript module or erasable TypeScript file, or run test files.
+vaeljs {version}
+Run an ECMAScript module, erasable TypeScript, or inline code.
 
 Usage:
-  vjs <file>                    run one module
-  vjs --allow-remote <file-or-url>
-  vjs --no-allow-remote <file>
-  vjs test <file-or-glob>...    run test files
-  vjs test --allow-remote <file-or-glob>...
-  vjs test --no-allow-remote <file-or-glob>...
-  vjs --allow-remote test <file-or-glob>...
-  vjs types [--profile <v8|lite>] [--out-dir <dir>]
-                                  emit TypeScript declarations (.d.ts)
-  vjs lsp [--stdio]             start the Language Server Protocol server{db_usage}
+  vjs [KEY=VALUE...] [options] <file|url>
+  vjs [KEY=VALUE...] [options] -e <code>
+  vjs [KEY=VALUE...] <subcommand> [options]
 
+Subcommands:
+{add_install_lines}  test <file-or-glob>... — run test files
+  types [--profile <v8|lite>] [--out-dir <dir>] — emit .d.ts declarations
+  tasks [name] [args...] — list or run vael.jsonc tasks
+  lsp [--stdio] — start the Language Server Protocol server
+{db_line}
 Options:
-{npm_options}
-  --no-node-compat disable built-in `node:*` compatibility modules
-  --config <path>  use an explicit vael.jsonc manifest instead of discovery
-  --no-config      disable vael.jsonc and project .npmrc discovery
-  -h, --help       show this help; alone, after `test`, or after `--allow-remote`
-  -V, --version    show the version; alone, or after `--allow-remote`
-  --               end option parsing, for a file or pattern beginning with `-`
+  -e, --eval <code>    evaluate code instead of a file
+{remote_options}  --no-node-compat     disable built-in node:* compatibility modules
+  --config <path>      use an explicit vael.jsonc manifest
+  --no-config          disable vael.jsonc discovery
+  -h, --help           show this help
+  -V, --version        show the version
+  --                   end option parsing
 
-Environment:
-  VAELJS_ALLOW_REMOTE  1 or true enables remote loading, 0 or false keeps it off
-                      (case-insensitive); an explicit flag overrides a valid
-                      setting, and an invalid value is rejected at startup
+Examples:
+  vjs ./app.vts
+  vjs MY_VAR=test ./script.vjs
+  {eval_example}
+  vjs test \"tests/**/*.test.vts\"
+  vjs types --out-dir ./types
 
-Modules are ECMAScript modules, and relative imports resolve from the importing
-file. .js, .mjs, .vjs, .ts, .mts, and .vts run. TypeScript is stripped, not type checked:
-only erasable syntax is accepted (no enum, namespace, or other transforms), and
-.tsx, .jsx, .cts, and declaration files are rejected.
-
-The age, assert, chars, console, cron, crypto, db, fs, os, path,
-slices, ssh, stdio, strings, test, and uuid built-in modules are implemented,
-including the uuid/v4 and uuid/v7 subpaths. Import one by its canonical `vael:`
-specifier, such as `vael:age` and `vael:test`; a bare name is not a built-in
-module. `Vael.getBuiltInModule` takes the same canonical specifier, such as
-`Vael.getBuiltInModule(\"vael:test\")`; the README lists every specifier.
-Supported `node:*` compatibility modules (`node:assert`, `node:assert/strict`,
-`node:async_hooks`, `node:buffer`, `node:child_process`, `node:console`,
-`node:crypto`, `node:diagnostics_channel`, `node:dns`, `node:dns/promises`,
-`node:events`, `node:fs`, `node:fs/promises`, `node:http`, `node:https`,
-`node:module`, `node:net`, `node:os`, `node:path`, `node:path/posix`,
-`node:path/win32`, `node:perf_hooks`, `node:process`, `node:querystring`,
-`node:readline`, `node:readline/promises`, `node:stream`,
-`node:stream/consumers`, `node:stream/promises`, `node:stream/web`,
-`node:string_decoder`, `node:timers`, `node:timers/promises`, `node:tls`,
-`node:tty`, `node:url`, `node:util`, `node:util/types`, `node:zlib`)
-are available by canonical `node:` specifier unless `--no-node-compat` is passed.
-
-Remote loading is disabled by default. `--allow-remote` enables an https:,
-gh:, or github: entry, absolute https: imports, and
-jsr:@scope/name[@version][/subpath] imports from the public JSR registry;
-`--no-allow-remote` forces it off. Either flag may appear before the module, or
-before or after `test`. A gh:/github: specifier becomes a
-raw.githubusercontent.com https: URL. It is not SSRF protection, not a host
-allowlist, and not a sandbox. Downloads are cached under `vaeljs/packages` in the
-{npm_summary}
-`vael.jsonc` upward for `imports` and `workspaces` unless `--config` or
-`--no-config` is passed.
-
-`vjs test` expands each argument as an existing file or a case-sensitive
-shell-style glob. Files are sorted, deduplicated, and each runs in a fresh
-runtime. There is no default discovery, and a file that registers no tests fails.
-Remote loading follows the flag or setting for every selected file.
-Unsupported `node:` specifiers (such as `node:test`) are rejected.
-
-Exit codes:
-  0  the module finished, or every test file passed
-  1  the module or a test failed, or a test file registered no tests
-  2  vjs could not start: bad arguments, an invalid or missing manifest,
-     an unreadable or unsupported entry file, or a test file or glob that could
-     not be expanded
-
-Docs: https://github.com/neotales/vaeljs#readme
+Docs: https://vaeljs.com/cli/commands/
 ",
-        env!("CARGO_PKG_VERSION")
+        version = env!("CARGO_PKG_VERSION"),
     )
 }
 
@@ -1905,20 +1852,16 @@ fn help_documents_allow_remote_for_modules_and_both_test_positions() {
         assert_eq!(output.status.code(), Some(0), "{args:?}");
         let text = stdout(&output);
 
-        assert!(text.contains("vjs --allow-remote <file-or-url>"), "{text}");
+        assert!(text.contains("--allow-remote"), "{text}");
+        assert!(text.contains("--no-allow-remote"), "{text}");
         assert!(
-            text.contains("vjs test --allow-remote <file-or-glob>..."),
+            text.contains("force remote loading off, overriding VAELJS_ALLOW_REMOTE"),
             "{text}"
         );
         assert!(
-            text.contains("vjs --allow-remote test <file-or-glob>..."),
+            text.contains("vjs [KEY=VALUE...] [options] <file|url>"),
             "{text}"
         );
-        assert!(
-            text.contains("--allow-remote   allow https:, gh:, and github: entry and imports"),
-            "{text}"
-        );
-        assert!(text.contains("disabled by default"), "{text}");
     }
 }
 
@@ -1930,14 +1873,12 @@ fn help_lists_uuid_and_points_at_the_readme_for_every_specifier() {
     assert_eq!(help.status.code(), Some(0));
     let text = stdout(&help);
 
-    for expected in [
-        "uuid built-in modules are implemented",
-        "uuid/v4 and uuid/v7 subpaths",
-        "Vael.getBuiltInModule(\"vael:test\")",
-        "README lists every specifier",
-    ] {
-        assert!(text.contains(expected), "missing {expected:?}: {text}");
-    }
+    assert!(text.contains("https://vaeljs.com/cli/commands/"), "{text}");
+    assert!(
+        !text.contains("uuid/v4"),
+        "module list should live in the docs, not --help: {text}"
+    );
+    assert!(!text.contains("node:zlib"), "{text}");
 }
 
 #[test]
@@ -2185,12 +2126,9 @@ fn help_documents_remote_loading_without_promising_isolation() {
     assert!(text.contains("--allow-remote"), "{text}");
     assert!(text.contains("--no-allow-remote"), "{text}");
     assert!(text.contains("VAELJS_ALLOW_REMOTE"), "{text}");
-    assert!(text.contains("overrides a valid"), "{text}");
-    assert!(text.contains("invalid value is rejected"), "{text}");
-    assert!(text.contains("disabled by default"), "{text}");
-    assert!(text.contains("not SSRF"), "{text}");
-    assert!(text.contains("not a sandbox"), "{text}");
-    assert!(text.contains("vaeljs/packages"), "{text}");
+    assert!(!text.contains("SSRF"), "{text}");
+    assert!(!text.contains("sandbox"), "{text}");
+    assert!(text.contains("https://vaeljs.com/cli/commands/"), "{text}");
 }
 
 #[test]
@@ -4625,7 +4563,8 @@ mod npm_cli_tests {
     use sha2::{Digest, Sha512};
     use std::collections::BTreeMap;
     use vaeljs_npm::{
-        CasStore, DEFAULT_REGISTRY_ORIGIN, LockedPackage, Lockfile, NpmLimits, TarballIngestor,
+        CasStore, DEFAULT_REGISTRY_ORIGIN, LOCKFILE_VERSION_V2, LockedEcosystemDependencies,
+        LockedFile, LockedJsrPackage, LockedPackage, Lockfile, NpmLimits, TarballIngestor,
     };
 
     fn tar_header(name: &str, typeflag: u8, size: usize) -> [u8; 512] {
@@ -5198,6 +5137,46 @@ test("ancestor vael.jsonc npm exact and prefix subpath", async () => {
 
         // 4. Pre-seed remote cache in `XDG_CACHE_HOME` and verify `--allow-remote`
         // executes all 4 schemes from ancestor `vael.jsonc` in both `vjs` and `vjs test`.
+        // `--allow-remote --offline` loads a pinned import-map `jsr:` target from
+        // vael.lock and the CAS. The gate checks above still see an unpinned
+        // `jsr:` import and must fail without `--allow-remote`.
+        lock.version = LOCKFILE_VERSION_V2;
+        let mod_stored = cas.write_verified(jsr_mod_bytes).unwrap();
+        let sub_stored = cas.write_verified(jsr_sub_bytes).unwrap();
+        let mut jsr_files = BTreeMap::new();
+        jsr_files.insert(
+            "/mod.ts".to_owned(),
+            LockedFile {
+                size: mod_stored.size,
+                sha256: mod_stored.sha256,
+            },
+        );
+        jsr_files.insert(
+            "/sub.ts".to_owned(),
+            LockedFile {
+                size: sub_stored.size,
+                sha256: sub_stored.sha256,
+            },
+        );
+        let mut jsr_exports = BTreeMap::new();
+        jsr_exports.insert(".".to_owned(), "./mod.ts".to_owned());
+        jsr_exports.insert("./sub".to_owned(), "./sub.ts".to_owned());
+        lock.jsr.packages.insert(
+            "@demo/pkg@1.0.0".to_owned(),
+            LockedJsrPackage {
+                version: "1.0.0".to_owned(),
+                meta_sha256: sha256_hex(b"@demo/pkg meta"),
+                version_meta_sha256: sha256_hex(b"@demo/pkg@1.0.0 meta"),
+                exports: jsr_exports,
+                files: jsr_files,
+                dependencies: LockedEcosystemDependencies::default(),
+            },
+        );
+        lock.jsr
+            .specifiers
+            .insert("@demo/pkg@^1.0.0".to_owned(), "@demo/pkg@1.0.0".to_owned());
+        lock.write_atomic(&project.path("vael.lock")).unwrap();
+
         let seed_script = project.write(
             "apps/nested/sub/seed_all_schemes.ts",
             r#"
@@ -5325,6 +5304,430 @@ test("ancestor vael.jsonc all four external schemes", () => {
             stdout(&cli_all_test)
         );
     }
+    fn hello_lock(sri: &str, tree: &str) -> Lockfile {
+        let mut lock = Lockfile::new();
+        lock.specifiers
+            .insert("hello-vael@1.0.0".to_owned(), "hello-vael@1.0.0".to_owned());
+        lock.packages.insert(
+            "hello-vael@1.0.0".to_owned(),
+            LockedPackage {
+                version: "1.0.0".to_owned(),
+                integrity: sri.to_owned(),
+                tree_sha256: Some(tree.to_owned()),
+                tarball_url: "https://registry.npmjs.org/hello-vael/-/hello-vael-1.0.0.tgz"
+                    .to_owned(),
+                dependencies: BTreeMap::new(),
+            },
+        );
+        lock
+    }
+
+    fn npm_cmd(dir: &Path, cache: &str, home: &str) -> Command {
+        let mut command = vaeljs_command();
+        command
+            .current_dir(dir)
+            .env("XDG_CACHE_HOME", cache)
+            .env("HOME", home)
+            .env_remove("VAEL_NPM_REGISTRY")
+            .env_remove("VAELJS_ALLOW_REMOTE");
+        command
+    }
+
+    #[test]
+    fn add_and_install_offline_edit_manifests_and_run_from_cas_without_allow_remote() {
+        let xdg_cache = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let cas = CasStore::new(xdg_cache.path().join("vaeljs").join("packages"));
+        let (sri, tree) = seed_package(
+            &cas,
+            r#"{"name":"hello-vael","version":"1.0.0","type":"module","exports":"./index.mjs","scripts":{"install":"touch proof","preinstall":"echo no"}}"#,
+            &[("index.mjs", "export const value = 7;\n")],
+        );
+        let lock = hello_lock(&sri, &tree);
+        let cache_str = xdg_cache.path().to_str().unwrap();
+        let home_str = home.path().to_str().unwrap();
+
+        let project = Project::new();
+        let work = project.path("demo");
+        fs::create_dir_all(&work).unwrap();
+        lock.write_atomic(&work.join("vael.lock")).unwrap();
+
+        let added = npm_cmd(&work, cache_str, home_str)
+            .args([
+                "add",
+                "--offline",
+                "--package-name",
+                "@app/demo",
+                "npm:hello-vael@1.0.0",
+            ])
+            .output()
+            .expect("spawn add");
+        assert_eq!(added.status.code(), Some(0), "stderr: {}", stderr(&added));
+        assert!(stdout(&added).contains("added hello-vael -> npm:hello-vael@1.0.0 (1.0.0)"));
+        assert!(stderr(&added).contains("ignored lifecycle scripts in hello-vael@1.0.0"));
+        assert!(stderr(&added).contains("install"));
+        assert!(stderr(&added).contains("preinstall"));
+        assert!(!stderr(&added).contains("touch proof"));
+        let manifest = fs::read_to_string(work.join("vael.jsonc")).unwrap();
+        assert!(manifest.contains("\"name\": \"@app/demo\""));
+        assert!(manifest.contains("\"hello-vael\": \"npm:hello-vael@1.0.0\""));
+        let written = Lockfile::read_from_path(&work.join("vael.lock")).unwrap();
+        assert_eq!(written.version, vaeljs_npm::LOCKFILE_VERSION_V2);
+        assert!(!work.join("node_modules").exists());
+        assert!(!work.join("proof").exists());
+
+        let lock_after_add = fs::read(work.join("vael.lock")).unwrap();
+        let installed = npm_cmd(&work, cache_str, home_str)
+            .args(["install", "--offline"])
+            .output()
+            .expect("spawn install --offline");
+        assert_eq!(
+            installed.status.code(),
+            Some(0),
+            "stderr: {}",
+            stderr(&installed)
+        );
+        assert_eq!(fs::read(work.join("vael.lock")).unwrap(), lock_after_add);
+
+        let frozen = npm_cmd(&work, cache_str, home_str)
+            .args(["install", "--frozen-lockfile"])
+            .output()
+            .expect("spawn install --frozen-lockfile");
+        assert_eq!(frozen.status.code(), Some(0), "stderr: {}", stderr(&frozen));
+        assert_eq!(fs::read(work.join("vael.lock")).unwrap(), lock_after_add);
+
+        project.write(
+            "demo/app.vjs",
+            "import { value } from \"hello-vael\";\nif (value !== 7) throw new Error(\"bad\");\nconsole.log(\"offline-ok\");\n",
+        );
+        let ran = npm_cmd(&work, cache_str, home_str)
+            .arg("app.vjs")
+            .output()
+            .expect("spawn run");
+        assert_eq!(ran.status.code(), Some(0), "stderr: {}", stderr(&ran));
+        assert_eq!(stdout(&ran), "offline-ok\n");
+
+        let pkg_dir = project.path("pkg");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("package.json"),
+            "{\n  \"name\": \"cli-app\",\n  \"license\": \"MIT\"\n}\n",
+        )
+        .unwrap();
+        lock.write_atomic(&pkg_dir.join("vael.lock")).unwrap();
+        let pkg_added = npm_cmd(&pkg_dir, cache_str, home_str)
+            .args(["add", "--offline", "--dev", "npm:hello-vael@1.0.0"])
+            .output()
+            .expect("spawn package.json add");
+        assert_eq!(
+            pkg_added.status.code(),
+            Some(0),
+            "stderr: {}",
+            stderr(&pkg_added)
+        );
+        assert!(stdout(&pkg_added).contains("added hello-vael -> 1.0.0 (1.0.0)"));
+        let package_json = fs::read_to_string(pkg_dir.join("package.json")).unwrap();
+        assert!(package_json.contains("\"license\": \"MIT\""));
+        assert!(package_json.contains("\"devDependencies\""));
+        assert!(package_json.contains("\"hello-vael\": \"1.0.0\""));
+        assert!(!pkg_dir.join("vael.jsonc").exists());
+        assert_eq!(
+            Lockfile::read_from_path(&pkg_dir.join("vael.lock"))
+                .unwrap()
+                .version,
+            vaeljs_npm::LOCKFILE_VERSION_V2
+        );
+
+        let both = project.path("both");
+        fs::create_dir_all(&both).unwrap();
+        let package_before = "{\"name\":\"pkg\",\"license\":\"MIT\"}\n";
+        fs::write(
+            both.join("vael.jsonc"),
+            "{\n  \"name\": \"@app/demo\",\n  \"db\": { \"driver\": \"sqlite\" }\n}\n",
+        )
+        .unwrap();
+        fs::write(both.join("package.json"), package_before).unwrap();
+        lock.write_atomic(&both.join("vael.lock")).unwrap();
+        let preferred = npm_cmd(&both, cache_str, home_str)
+            .args(["add", "--offline", "npm:hello-vael@1.0.0"])
+            .output()
+            .expect("spawn precedence add");
+        assert_eq!(
+            preferred.status.code(),
+            Some(0),
+            "stderr: {}",
+            stderr(&preferred)
+        );
+        let preferred_manifest = fs::read_to_string(both.join("vael.jsonc")).unwrap();
+        assert!(preferred_manifest.contains("\"db\": { \"driver\": \"sqlite\" }"));
+        assert!(preferred_manifest.contains("\"hello-vael\": \"npm:hello-vael@1.0.0\""));
+        assert_eq!(
+            fs::read_to_string(both.join("package.json")).unwrap(),
+            package_before
+        );
+
+        let help = run_args(&["add", "--help"]);
+        assert_eq!(help.status.code(), Some(0), "{}", stderr(&help));
+        assert!(stdout(&help).contains("add"));
+        assert!(
+            stdout(&help).contains(
+                "Inside a vael.jsonc workspace, a single vael.lock lives beside the workspace root manifest."
+            )
+        );
+        let install_help = run_args(&["install", "--help"]);
+        assert_eq!(install_help.status.code(), Some(0));
+        assert!(stdout(&install_help).contains("does not prune"));
+        assert!(
+            stdout(&install_help).contains(
+                "Inside a vael.jsonc workspace, a single vael.lock lives beside the workspace root manifest."
+            )
+        );
+
+        let missing = npm_cmd(&work, cache_str, home_str)
+            .arg("add")
+            .output()
+            .expect("spawn add without specifier");
+        assert_eq!(missing.status.code(), Some(2), "{}", stderr(&missing));
+        assert!(stderr(&missing).contains("at least one package specifier"));
+
+        let frozen_add = npm_cmd(&work, cache_str, home_str)
+            .args(["add", "--frozen-lockfile", "npm:hello-vael@1.0.0"])
+            .output()
+            .expect("spawn add --frozen-lockfile");
+        assert_eq!(frozen_add.status.code(), Some(2), "{}", stderr(&frozen_add));
+        assert!(stderr(&frozen_add).contains("--frozen-lockfile"));
+
+        let unknown = npm_cmd(&work, cache_str, home_str)
+            .args(["add", "--nope", "npm:hello-vael@1.0.0"])
+            .output()
+            .expect("spawn add --nope");
+        assert_eq!(unknown.status.code(), Some(2), "{}", stderr(&unknown));
+        assert!(stderr(&unknown).contains("unknown option"));
+
+        let bad = npm_cmd(&work, cache_str, home_str)
+            .args(["install", "npm:foo"])
+            .output()
+            .expect("spawn install positional");
+        assert_eq!(bad.status.code(), Some(2), "{}", stderr(&bad));
+        assert!(stderr(&bad).contains("`install` takes no package arguments."));
+    }
+
+    #[test]
+    fn workspace_member_install_add_and_run_use_the_root_lockfile_offline() {
+        let xdg_cache = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let cas = CasStore::new(xdg_cache.path().join("vaeljs").join("packages"));
+        let (hello_sri, hello_tree) = seed_package(
+            &cas,
+            r#"{"name":"hello-vael","version":"1.0.0","type":"module","exports":"./index.mjs"}"#,
+            &[("index.mjs", "export const value = 7;\n")],
+        );
+        let (other_sri, other_tree) = seed_package(
+            &cas,
+            r#"{"name":"other-vael","version":"2.0.0","type":"module","exports":"./index.mjs"}"#,
+            &[("index.mjs", "export const value = 9;\n")],
+        );
+        let mut lock = Lockfile::new();
+        for (name, version, sri, tree) in [
+            (
+                "hello-vael",
+                "1.0.0",
+                hello_sri.as_str(),
+                hello_tree.as_str(),
+            ),
+            (
+                "other-vael",
+                "2.0.0",
+                other_sri.as_str(),
+                other_tree.as_str(),
+            ),
+        ] {
+            let spec = format!("{name}@{version}");
+            lock.specifiers.insert(spec.clone(), spec.clone());
+            lock.packages.insert(
+                spec,
+                LockedPackage {
+                    version: version.to_owned(),
+                    integrity: sri.to_owned(),
+                    tree_sha256: Some(tree.to_owned()),
+                    tarball_url: format!(
+                        "https://registry.npmjs.org/{name}/-/{name}-{version}.tgz"
+                    ),
+                    dependencies: BTreeMap::new(),
+                },
+            );
+        }
+        let cache_str = xdg_cache.path().to_str().unwrap();
+        let home_str = home.path().to_str().unwrap();
+        let project = Project::new();
+        let root = project.path("ws");
+        fs::create_dir_all(root.join("packages/a")).unwrap();
+        fs::create_dir_all(root.join("packages/b")).unwrap();
+        fs::write(
+            root.join("vael.jsonc"),
+            "{\n  \"name\": \"@app/root\",\n  \"workspaces\": [\"packages/*\"]\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("packages/a/vael.jsonc"),
+            "{\n  \"name\": \"@app/a\",\n  \"imports\": {\n    \"hello-vael\": \"npm:hello-vael@1.0.0\"\n  }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("packages/a/package.json"),
+            "{\"name\":\"a\",\"private\":true}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("packages/b/vael.jsonc"),
+            "{\n  // keep-member-b\n  \"name\": \"@app/b\"\n}\n",
+        )
+        .unwrap();
+        lock.write_atomic(&root.join("vael.lock")).unwrap();
+
+        let member_a = root.join("packages/a");
+        let installed = npm_cmd(&member_a, cache_str, home_str)
+            .args(["install", "--offline"])
+            .output()
+            .expect("spawn workspace install");
+        assert_eq!(
+            installed.status.code(),
+            Some(0),
+            "stderr: {}",
+            stderr(&installed)
+        );
+        assert!(root.join("vael.lock").is_file());
+        assert!(!member_a.join("vael.lock").exists());
+        assert!(!root.join("packages/b/vael.lock").exists());
+        let written = Lockfile::read_from_path(&root.join("vael.lock")).unwrap();
+        assert!(written.specifiers.contains_key("hello-vael@1.0.0"));
+        assert!(written.specifiers.contains_key("other-vael@2.0.0"));
+
+        let configured = npm_cmd(&root, cache_str, home_str)
+            .args(["install", "--offline", "--config", "packages/a/vael.jsonc"])
+            .output()
+            .expect("spawn install --config");
+        assert_eq!(
+            configured.status.code(),
+            Some(0),
+            "stderr: {}",
+            stderr(&configured)
+        );
+        assert!(!member_a.join("vael.lock").exists());
+
+        let member_b = root.join("packages/b");
+        let added = npm_cmd(&member_b, cache_str, home_str)
+            .args(["add", "--offline", "npm:other-vael@2.0.0"])
+            .output()
+            .expect("spawn member add");
+        assert_eq!(added.status.code(), Some(0), "stderr: {}", stderr(&added));
+        assert!(stdout(&added).contains("added other-vael -> npm:other-vael@2.0.0"));
+        let member_manifest = fs::read_to_string(member_b.join("vael.jsonc")).unwrap();
+        assert!(
+            member_manifest.contains("keep-member-b"),
+            "{member_manifest}"
+        );
+        assert!(
+            member_manifest.contains("\"other-vael\": \"npm:other-vael@2.0.0\""),
+            "{member_manifest}"
+        );
+        assert!(!member_b.join("vael.lock").exists());
+        assert!(root.join("vael.lock").is_file());
+        assert_eq!(
+            Lockfile::read_from_path(&root.join("vael.lock"))
+                .unwrap()
+                .version,
+            vaeljs_npm::LOCKFILE_VERSION_V2
+        );
+        fs::write(
+            member_b.join("package.json"),
+            "{\"name\":\"b\",\"private\":true}\n",
+        )
+        .unwrap();
+        fs::write(
+            member_b.join("app.vjs"),
+            "import { value } from \"other-vael\";\nif (value !== 9) throw new Error(\"bad\");\nconsole.log(\"workspace-ok\");\n",
+        )
+        .unwrap();
+        let ran = npm_cmd(&member_b, cache_str, home_str)
+            .arg("app.vjs")
+            .output()
+            .expect("spawn member script");
+        assert_eq!(ran.status.code(), Some(0), "stderr: {}", stderr(&ran));
+        assert_eq!(stdout(&ran), "workspace-ok\n");
+        assert!(!member_b.join("vael.lock").exists());
+        assert!(!member_b.join("node_modules").exists());
+    }
+
+    #[test]
+    fn install_config_rejects_non_manifests_and_missing_files_before_workspace_install() {
+        let xdg_cache = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let cache_str = xdg_cache.path().to_str().unwrap();
+        let home_str = home.path().to_str().unwrap();
+        let project = Project::new();
+        let root = project.path("ws");
+        fs::create_dir_all(root.join("packages/a")).unwrap();
+        fs::create_dir_all(root.join("neighbor")).unwrap();
+        fs::write(
+            root.join("vael.jsonc"),
+            "{\n  \"name\": \"@app/root\",\n  \"workspaces\": [\"packages/*\"]\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("packages/a/vael.jsonc"),
+            "{\n  \"name\": \"@app/a\"\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("package.json"),
+            "{\"name\":\"root\",\"dependencies\":{\"root-pad\":\"1.0.0\"}}\n",
+        )
+        .unwrap();
+        fs::write(root.join("not-a-manifest.txt"), "nope\n").unwrap();
+        fs::write(root.join("packages/a/notes.txt"), "notes\n").unwrap();
+
+        let check = |args: &[&str], needle: &str| {
+            let output = npm_cmd(&root, cache_str, home_str)
+                .args(args)
+                .output()
+                .expect("spawn install --config");
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "{args:?}: {}",
+                stderr(&output)
+            );
+            assert!(
+                stderr(&output).contains(needle),
+                "{args:?}: {}",
+                stderr(&output)
+            );
+            assert!(
+                !stderr(&output).contains("manifest path has no parent directory"),
+                "{args:?}: {}",
+                stderr(&output)
+            );
+            assert!(!root.join("vael.lock").exists(), "{args:?}");
+            assert!(!root.join("packages/a").join("vael.lock").exists());
+        };
+        check(
+            &["install", "--offline", "--config", "./not-a-manifest.txt"],
+            "`--config` must name vael.jsonc or package.json",
+        );
+        check(
+            &["install", "--offline", "--config", "packages/a/notes.txt"],
+            "`--config` must name vael.jsonc or package.json",
+        );
+        check(
+            &["install", "--offline", "--config", "neighbor/vael.jsonc"],
+            "could not read the manifest: file not found",
+        );
+        check(
+            &["install", "--config", "not-a-manifest.txt"],
+            "`--config` must name vael.jsonc or package.json",
+        );
+    }
 }
 
 #[cfg(not(feature = "npm"))]
@@ -5354,6 +5757,19 @@ fn npm_cli_rejects_npm_when_compiled_without_npm_feature() {
             stderr(&flag_out)
         );
     }
+
+    let help = run_args(&["--help"]);
+    assert_eq!(help.status.code(), Some(0), "{}", stderr(&help));
+    let text = stdout(&help);
+    assert_eq!(text, expected_help());
+    assert!(
+        !text.contains("add <specifier>"),
+        "slim help must omit add without the npm feature: {text}"
+    );
+    assert!(
+        !text.contains("install —"),
+        "slim help must omit install without the npm feature: {text}"
+    );
 }
 
 #[test]
@@ -5632,14 +6048,10 @@ fn help_and_usage_use_symlink_program_name() {
             stderr(&output)
         );
         let text = stdout(&output);
-        assert!(text.contains("  my-vjs <file>"), "{args:?}: {text}");
+        assert!(text.contains("  my-vjs [KEY=VALUE...]"), "{args:?}: {text}");
+        assert!(text.contains("my-vjs test "), "{args:?}: {text}");
         assert!(
-            text.contains("  my-vjs test <file-or-glob>..."),
-            "{args:?}: {text}"
-        );
-        assert!(text.contains("`my-vjs test`"), "{args:?}: {text}");
-        assert!(
-            text.contains("  2  my-vjs could not start:"),
+            text.contains("https://vaeljs.com/cli/commands/"),
             "{args:?}: {text}"
         );
         assert!(!text.contains("  vjs "), "{args:?}: {text}");
@@ -5770,7 +6182,7 @@ fn cli_lsp_stdio_subprocess_roundtrips_lsp_protocol() {
         .output()
         .expect("run vjs --help");
     assert_eq!(main_help.status.code(), Some(0));
-    assert!(stdout(&main_help).contains("vjs lsp [--stdio]"));
+    assert!(stdout(&main_help).contains("lsp [--stdio]"));
 
     let bad_flag = vaeljs_command()
         .args(["lsp", "--unknown-flag"])
@@ -6336,4 +6748,747 @@ fn cli_lsp_parse_worker_stdio_roundtrips_and_rejects_bad_flags() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(output.stderr.is_empty());
+}
+
+fn run_in(dir: &Path, args: &[&str]) -> Output {
+    vaeljs_command()
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("spawn vaeljs")
+}
+
+#[test]
+fn eval_runs_esm_typescript_and_top_level_await() {
+    let project = Project::new();
+    let dir = project.dir.path();
+
+    let js = run_in(dir, &["-e", "console.log(1 + 1);"]);
+    assert_eq!(js.status.code(), Some(0), "{}", stderr(&js));
+    assert_eq!(stdout(&js), "2\n");
+
+    let ts = run_in(dir, &["--eval", "const n: number = 42; console.log(n);"]);
+    assert_eq!(ts.status.code(), Some(0), "{}", stderr(&ts));
+    assert_eq!(stdout(&ts), "42\n");
+
+    let equals = run_in(dir, &["--eval=console.log('eq')"]);
+    assert_eq!(equals.status.code(), Some(0), "{}", stderr(&equals));
+    assert_eq!(stdout(&equals), "eq\n");
+
+    let awaited = run_in(
+        dir,
+        &["-e", "const n = await Promise.resolve(7); console.log(n);"],
+    );
+    assert_eq!(awaited.status.code(), Some(0), "{}", stderr(&awaited));
+    assert_eq!(stdout(&awaited), "7\n");
+}
+
+#[test]
+fn eval_anchors_relative_imports_and_import_meta_to_cwd() {
+    let project = Project::new();
+    project.write("helper.vjs", "export const value = 7;\n");
+    let output = run_in(
+        project.dir.path(),
+        &[
+            "-e",
+            "import { value } from './helper.vjs'; console.log(value); console.log(import.meta.url);",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.starts_with("7\n"), "{text}");
+    assert!(text.contains("[eval].vts"), "{text}");
+    let cwd = project.dir.path().canonicalize().expect("cwd");
+    let rendered = cwd.display().to_string().replace('\\', "/");
+    assert!(text.contains(&rendered), "{text} cwd={rendered}");
+}
+
+#[test]
+fn eval_discovers_manifest_and_honors_flags_on_either_side() {
+    let project = Project::new();
+    project.write(
+        "vael.jsonc",
+        r#"{ "name": "@demo/app", "imports": { "greet": "./greet.js" } }"#,
+    );
+    project.write("greet.js", "export const greet = 'hi';\n");
+    let code = "import { greet } from 'greet'; console.log(greet);";
+
+    let found = run_in(project.dir.path(), &["-e", code]);
+    assert_eq!(found.status.code(), Some(0), "{}", stderr(&found));
+    assert_eq!(stdout(&found), "hi\n");
+
+    for args in [
+        ["--no-config", "-e", code].as_slice(),
+        ["-e", code, "--no-config"].as_slice(),
+    ] {
+        let disabled = run_in(project.dir.path(), args);
+        assert_ne!(disabled.status.code(), Some(0), "{args:?}");
+        assert!(
+            stderr(&disabled).contains("greet"),
+            "{args:?}: {}",
+            stderr(&disabled)
+        );
+    }
+
+    #[cfg(feature = "node-compat")]
+    {
+        for args in [
+            ["--no-node-compat", "-e", "import 'node:path';"].as_slice(),
+            ["-e", "import 'node:path';", "--no-node-compat"].as_slice(),
+        ] {
+            let disabled = run_in(project.dir.path(), args);
+            assert_eq!(
+                disabled.status.code(),
+                Some(1),
+                "{args:?}: {}",
+                stderr(&disabled)
+            );
+            assert!(
+                stderr(&disabled).contains("Node.js built-in"),
+                "{args:?}: {}",
+                stderr(&disabled)
+            );
+        }
+
+        let exited = run_in(
+            project.dir.path(),
+            &["-e", "import process from 'node:process'; process.exit(3);"],
+        );
+        assert_eq!(exited.status.code(), Some(3), "{}", stderr(&exited));
+    }
+
+    #[cfg(feature = "npm")]
+    {
+        project.write(
+            "package.json",
+            r##"{ "name": "local-app", "type": "module", "imports": { "#msg": "./msg.js" } }"##,
+        );
+        project.write("msg.js", "export const msg = 'pkg';\n");
+        let pkg = run_in(
+            project.dir.path(),
+            &["-e", "import { msg } from '#msg'; console.log(msg);"],
+        );
+        assert_eq!(pkg.status.code(), Some(0), "{}", stderr(&pkg));
+        assert_eq!(stdout(&pkg), "pkg\n");
+    }
+}
+
+#[test]
+fn eval_rejects_missing_duplicate_file_and_subcommand() {
+    for args in [
+        ["-e"].as_slice(),
+        ["--eval"].as_slice(),
+        ["-e", "1", "foo.js"].as_slice(),
+        ["-e", "1", "test", "a.js"].as_slice(),
+        ["-e", "1", "types"].as_slice(),
+        ["-e", "1", "lsp"].as_slice(),
+        ["-e", "1", "--eval", "2"].as_slice(),
+    ] {
+        let output = run_args(args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
+fn inline_env_reaches_vael_env_process_and_a_child() {
+    let project = Project::new();
+    let code = r#"
+import { get } from "vael:env";
+import process from "node:process";
+import { spawnSync } from "node:child_process";
+if (get("MY_VAR") !== "from-inline") process.exit(2);
+if (process.env.MY_VAR !== "from-inline") process.exit(3);
+const child = spawnSync(process.execPath, ["-e", "import { get } from 'vael:env'; import process from 'node:process'; if (get('MY_VAR') !== 'from-inline' || process.env.MY_VAR !== 'from-inline') process.exit(4);"], { encoding: "utf8" });
+if (child.error) {
+  console.error(String(child.error));
+  process.exit(6);
+}
+if (child.status !== 0) {
+  console.error(child.stderr || "");
+  process.exit(child.status ?? 5);
+}
+console.log("child-ok");
+"#;
+    let output = run_in(project.dir.path(), &["MY_VAR=from-inline", "-e", code]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "child-ok\n");
+
+    let values = run_in(
+        project.dir.path(),
+        &[
+            "FOO=1",
+            "FOO=a=b=c",
+            "BAR=hello world",
+            "BAZ=",
+            "-e",
+            "import { get } from 'vael:env'; console.log(JSON.stringify(get('FOO'))); console.log(JSON.stringify(get('BAR'))); console.log(JSON.stringify(get('BAZ')));",
+        ],
+    );
+    assert_eq!(values.status.code(), Some(0), "{}", stderr(&values));
+    assert_eq!(stdout(&values), "\"a=b=c\"\n\"hello world\"\n\"\"\n");
+
+    project.write(
+        "env.test.js",
+        "import test from \"vael:test\";\nimport { get } from \"vael:env\";\ntest(\"sees inline env\", () => { if (get(\"A\") !== \"1\" || get(\"B\") !== \"2\") throw new Error(\"missing\"); });\n",
+    );
+    let test_file = project.path("env.test.js");
+    let test_out = vaeljs_command()
+        .current_dir(project.dir.path())
+        .args(["A=1", "B=2", "test", test_file.to_str().unwrap()])
+        .output()
+        .expect("spawn vaeljs");
+    assert_eq!(test_out.status.code(), Some(0), "{}", stderr(&test_out));
+    assert!(
+        stdout(&test_out).contains("ok 1 - sees inline env"),
+        "{}",
+        stdout(&test_out)
+    );
+}
+
+#[test]
+fn inline_env_overrides_allow_remote_before_resolution() {
+    let enabled = vaeljs_command()
+        .env_remove("VAELJS_ALLOW_REMOTE")
+        .args(["VAELJS_ALLOW_REMOTE=1", "gh:acme/widgets@v1"])
+        .output()
+        .expect("spawn vaeljs");
+    assert_eq!(enabled.status.code(), Some(2));
+    let enabled_err = stderr(&enabled);
+    assert!(
+        enabled_err.contains("GitHub specifier is invalid"),
+        "{enabled_err}"
+    );
+    assert!(!enabled_err.contains("disabled"), "{enabled_err}");
+
+    let overridden = vaeljs_command()
+        .env("VAELJS_ALLOW_REMOTE", "1")
+        .args(["VAELJS_ALLOW_REMOTE=0", "gh:acme/widgets@v1"])
+        .output()
+        .expect("spawn vaeljs");
+    assert_eq!(overridden.status.code(), Some(2));
+    assert!(
+        stderr(&overridden).contains("remote module loading is disabled"),
+        "{}",
+        stderr(&overridden)
+    );
+}
+
+#[test]
+fn inline_env_does_not_capture_path_like_arguments() {
+    let project = Project::new();
+    project.write("a=b.vjs", "console.log('file');\n");
+    project.write("123=x.vjs", "console.log('digits');\n");
+
+    let dotted = run_in(project.dir.path(), &["./a=b.vjs"]);
+    assert_eq!(dotted.status.code(), Some(0), "{}", stderr(&dotted));
+    assert_eq!(stdout(&dotted), "file\n");
+
+    let digits = run_in(project.dir.path(), &["123=x.vjs"]);
+    assert_eq!(digits.status.code(), Some(0), "{}", stderr(&digits));
+    assert_eq!(stdout(&digits), "digits\n");
+}
+
+#[test]
+fn help_is_concise_and_documents_eval_and_inline_env() {
+    let help = run_args(&["--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let text = stdout(&help);
+    assert!(text.lines().count() < 45, "{}", text.lines().count());
+    for expected in [
+        "-e, --eval <code>",
+        "KEY=VALUE",
+        "https://vaeljs.com/cli/commands/",
+        "Examples:",
+        "vjs ./app.vts",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?}: {text}");
+    }
+    #[cfg(feature = "npm")]
+    {
+        assert!(text.contains("add <specifier>... — add a package and update vael.lock"));
+        assert!(text.contains("install — cache declared dependencies (does not prune)"));
+    }
+    #[cfg(not(feature = "npm"))]
+    {
+        assert!(!text.contains("add <specifier>"), "{text}");
+        assert!(!text.contains("install —"), "{text}");
+    }
+    // The eval example must be the one this build actually prints. `vael:env`
+    // is absent when that feature is disabled, matching `expected_help()`.
+    #[cfg(feature = "vael-env")]
+    assert!(
+        text.contains(
+            "vjs MY_VAR=test -e \"import { get } from 'vael:env'; console.log(get('MY_VAR'));\""
+        ),
+        "missing vael:env eval example: {text}"
+    );
+    #[cfg(not(feature = "vael-env"))]
+    {
+        assert!(
+            text.contains("vjs -e \"console.log(1 + 1);\""),
+            "missing plain eval example: {text}"
+        );
+        assert!(!text.contains("vael:env"), "{text}");
+    }
+
+    let with_env = run_args(&["FOO=1", "--help"]);
+    assert_eq!(with_env.status.code(), Some(0), "{}", stderr(&with_env));
+    assert_eq!(stdout(&with_env), text);
+}
+
+/// A secret in a leading `KEY=VALUE` must not change a `db --json` usage error
+/// from the JSON envelope back to plain text, and must not be echoed.
+#[test]
+#[cfg(feature = "vael-db")]
+fn db_json_usage_error_does_not_echo_leading_inline_secret() {
+    let secret = "secret-should-not-leak";
+    let assignment = format!("PGPASSWORD={secret}");
+    let output = run_args(&[
+        &assignment,
+        "db",
+        "migrate",
+        "status",
+        "--json",
+        "--unknown-flag",
+    ]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stdout(&output).trim().is_empty(),
+        "stdout: {}",
+        stdout(&output)
+    );
+    let err = stderr(&output);
+    assert!(!err.contains(secret), "{err}");
+    assert!(!stdout(&output).contains(secret), "{}", stdout(&output));
+    assert!(!err.contains("Try '"), "{err}");
+    let value: serde_json::Value =
+        serde_json::from_str(err.trim()).expect("usage error must be JSON");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["code"], "usage");
+    let message = value["error"].as_str().expect("error string");
+    assert!(message.contains("unknown option"), "{message}");
+    assert!(!message.contains(secret), "{message}");
+}
+
+fn write_tasks(dir: &Path, tasks: &str) {
+    fs::write(
+        dir.join("vael.jsonc"),
+        format!(r#"{{"name":"@scope/pkg","tasks":{tasks}}}"#),
+    )
+    .expect("write manifest");
+}
+
+fn run_tasks(dir: &Path, args: &[&str]) -> Output {
+    vaeljs_command()
+        .current_dir(dir)
+        .env_remove("VAEL_BIN")
+        .env_remove("VAEL_TASK_MARKER")
+        .args(args)
+        .output()
+        .expect("spawn vaeljs")
+}
+
+#[test]
+fn tasks_list_is_sorted_sanitized_and_hides_commands() {
+    let project = Project::new();
+    let dir = project.dir.path();
+    write_tasks(
+        dir,
+        r#"{
+            "zeta": "echo secret-command-zeta",
+            "alpha": {"command":"echo secret-command-alpha","description":"line\nbreak\ttab"},
+            "mid": {"command":"echo secret-command-mid","description":"plain"}
+        }"#,
+    );
+
+    let listed = run_tasks(dir, &["tasks"]);
+    assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
+    assert_eq!(stdout(&listed), "alpha\tline break tab\nmid\tplain\nzeta\n");
+    assert!(
+        !stdout(&listed).contains("secret-command"),
+        "{}",
+        stdout(&listed)
+    );
+    assert!(
+        !stderr(&listed).contains("secret-command"),
+        "{}",
+        stderr(&listed)
+    );
+
+    let secret = run_tasks(dir, &["SECRET=leak", "tasks"]);
+    assert_eq!(secret.status.code(), Some(0), "{}", stderr(&secret));
+    assert!(!stdout(&secret).contains("leak"), "{}", stdout(&secret));
+    assert!(!stderr(&secret).contains("leak"), "{}", stderr(&secret));
+
+    let help = run_tasks(dir, &["SECRET=leak", "tasks", "--help"]);
+    assert_eq!(help.status.code(), Some(0), "{}", stderr(&help));
+    assert!(stdout(&help).contains("Usage:"), "{}", stdout(&help));
+    assert!(!stdout(&help).contains("leak"), "{}", stdout(&help));
+    assert!(!stderr(&help).contains("leak"), "{}", stderr(&help));
+    assert!(!stdout(&help).contains("alpha"), "{}", stdout(&help));
+}
+
+#[test]
+fn tasks_list_distinguishes_an_empty_map_from_a_missing_manifest() {
+    let empty = Project::new();
+    write_tasks(empty.dir.path(), "{}");
+    let listed = run_tasks(empty.dir.path(), &["tasks"]);
+    assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
+    assert_eq!(stdout(&listed), "");
+
+    let missing = Project::new();
+    let none = run_tasks(missing.dir.path(), &["tasks"]);
+    assert_eq!(none.status.code(), Some(2));
+    assert!(
+        stderr(&none).contains("no vael.jsonc found"),
+        "{}",
+        stderr(&none)
+    );
+
+    let disabled = run_tasks(empty.dir.path(), &["tasks", "--no-config"]);
+    assert_eq!(disabled.status.code(), Some(2));
+    assert!(
+        stderr(&disabled).contains("--no-config"),
+        "{}",
+        stderr(&disabled)
+    );
+}
+
+#[test]
+fn task_shorthand_loses_to_files_builtins_and_no_config() {
+    let project = Project::new();
+    let dir = project.dir.path();
+    write_tasks(
+        dir,
+        r#"{
+            "build": "echo TASK",
+            "test": "echo TASK-TEST",
+            "plain": "echo TASK-PLAIN",
+            "dirtask": "echo TASK-DIR"
+        }"#,
+    );
+    project.write("build.vjs", "console.log('file-ext');\n");
+    project.write("plain", "console.log('plain-file');\n");
+    project.write("test", "console.log('file-test');\n");
+    fs::create_dir(dir.join("dirtask")).expect("directory");
+
+    let by_ext = run_tasks(dir, &["build.vjs"]);
+    assert_eq!(stdout(&by_ext), "file-ext\n", "{}", stderr(&by_ext));
+    let dotted = run_tasks(dir, &["./build.vjs"]);
+    assert_eq!(stdout(&dotted), "file-ext\n", "{}", stderr(&dotted));
+    #[cfg(feature = "vael-env")]
+    {
+        project.write(
+            "env-file.vjs",
+            "import { get } from 'vael:env'; console.log(get('ENV'));\n",
+        );
+        let with_env = run_tasks(dir, &["ENV=prod", "./env-file.vjs"]);
+        assert_eq!(with_env.status.code(), Some(0), "{}", stderr(&with_env));
+        assert_eq!(stdout(&with_env), "prod\n");
+    }
+    #[cfg(not(feature = "vael-env"))]
+    {
+        let with_env = run_tasks(dir, &["ENV=prod", "./build.vjs"]);
+        assert_eq!(with_env.status.code(), Some(0), "{}", stderr(&with_env));
+        assert_eq!(stdout(&with_env), "file-ext\n");
+    }
+
+    let shorthand = run_tasks(dir, &["build"]);
+    assert_eq!(shorthand.status.code(), Some(0), "{}", stderr(&shorthand));
+    assert_eq!(stdout(&shorthand), "TASK\n");
+
+    let file_wins = run_tasks(dir, &["plain"]);
+    assert_eq!(file_wins.status.code(), Some(0), "{}", stderr(&file_wins));
+    assert_eq!(stdout(&file_wins), "plain-file\n");
+    let tasks_still = run_tasks(dir, &["tasks", "plain"]);
+    assert_eq!(
+        stdout(&tasks_still),
+        "TASK-PLAIN\n",
+        "{}",
+        stderr(&tasks_still)
+    );
+
+    let dir_keeps_task = run_tasks(dir, &["dirtask"]);
+    assert_eq!(
+        stdout(&dir_keeps_task),
+        "TASK-DIR\n",
+        "{}",
+        stderr(&dir_keeps_task)
+    );
+
+    let builtin = run_tasks(dir, &["test"]);
+    assert_eq!(builtin.status.code(), Some(2));
+    assert!(
+        stderr(&builtin).contains("no test files"),
+        "{}",
+        stderr(&builtin)
+    );
+    assert!(!stdout(&builtin).contains("TASK"), "{}", stdout(&builtin));
+    let task_test = run_tasks(dir, &["tasks", "test"]);
+    assert_eq!(stdout(&task_test), "TASK-TEST\n", "{}", stderr(&task_test));
+    let forced_file = run_tasks(dir, &["--", "test"]);
+    assert_eq!(
+        forced_file.status.code(),
+        Some(0),
+        "{}",
+        stderr(&forced_file)
+    );
+    assert_eq!(stdout(&forced_file), "file-test\n");
+
+    let no_config = run_tasks(dir, &["--no-config", "build"]);
+    assert_eq!(no_config.status.code(), Some(2), "{}", stderr(&no_config));
+    assert!(
+        !stdout(&no_config).contains("TASK"),
+        "{}",
+        stdout(&no_config)
+    );
+
+    let add = run_tasks(dir, &["add"]);
+    assert_eq!(add.status.code(), Some(2));
+    #[cfg(feature = "npm")]
+    assert!(
+        stderr(&add).contains("`add` requires at least one package specifier"),
+        "{}",
+        stderr(&add)
+    );
+    #[cfg(not(feature = "npm"))]
+    assert!(
+        stderr(&add).contains("built with the `npm` feature"),
+        "{}",
+        stderr(&add)
+    );
+    let install = run_tasks(dir, &["install"]);
+    assert_eq!(install.status.code(), Some(2));
+    assert!(
+        !stdout(&install).contains("TASK"),
+        "install must not run the task shorthand\n{}",
+        stdout(&install)
+    );
+
+    let rejected = run_tasks(dir, &["--no-node-compat", "build"]);
+    assert_eq!(rejected.status.code(), Some(2), "{}", stderr(&rejected));
+    assert!(
+        stderr(&rejected).contains("does not accept"),
+        "{}",
+        stderr(&rejected)
+    );
+    assert!(!stdout(&rejected).contains("TASK"), "{}", stdout(&rejected));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_to_a_regular_file_beats_task_shorthand() {
+    let project = Project::new();
+    let dir = project.dir.path();
+    write_tasks(dir, r#"{"build":"echo TASK"}"#);
+    project.write("real.vjs", "console.log('sym-file');\n");
+    std::os::unix::fs::symlink(dir.join("real.vjs"), dir.join("build")).expect("symlink");
+
+    let shorthand = run_tasks(dir, &["build"]);
+    assert_eq!(shorthand.status.code(), Some(0), "{}", stderr(&shorthand));
+    assert_eq!(stdout(&shorthand), "sym-file\n");
+    let forced = run_tasks(dir, &["tasks", "build"]);
+    assert_eq!(stdout(&forced), "TASK\n", "{}", stderr(&forced));
+}
+
+#[test]
+fn tasks_run_script_features_dependencies_and_exit_codes() {
+    let project = Project::new();
+    let dir = project.dir.path();
+    write_tasks(
+        dir,
+        r#"{
+            "pipe": "FOO=bar echo \"$FOO\" | cat && echo ok || echo bad",
+            "fail": "false && echo ok || echo bad",
+            "code7": "exit 7",
+            "code2": "exit 2",
+            "dep": "echo dep:$VAEL_TASK_MARKER",
+            "build": {"command":"echo build:$1:$VAEL_TASK_MARKER","dependencies":["dep"]},
+            "bad": "exit 7",
+            "after": {"command":"echo after > ran.txt","dependencies":["bad"]},
+            "loop": {"command":"echo ran > cycled.txt","dependencies":["loop"]},
+            "gone": {"command":"echo ran > missing.txt","dependencies":["missing"]}
+        }"#,
+    );
+
+    let pipe = run_tasks(dir, &["pipe"]);
+    assert_eq!(pipe.status.code(), Some(0), "{}", stderr(&pipe));
+    assert_eq!(stdout(&pipe), "bar\nok\n");
+
+    let fail = run_tasks(dir, &["fail"]);
+    assert_eq!(fail.status.code(), Some(0), "{}", stderr(&fail));
+    assert_eq!(stdout(&fail), "bad\n");
+    assert!(!stdout(&fail).contains("ok"), "{}", stdout(&fail));
+
+    assert_eq!(run_tasks(dir, &["code7"]).status.code(), Some(7));
+    let code2 = run_tasks(dir, &["code2"]);
+    assert_eq!(code2.status.code(), Some(2));
+    assert!(
+        !stderr(&code2).contains("failed to start"),
+        "{}",
+        stderr(&code2)
+    );
+
+    let args = run_tasks(dir, &["build", "--watch"]);
+    assert_eq!(args.status.code(), Some(0), "{}", stderr(&args));
+    assert_eq!(stdout(&args), "dep:\nbuild:--watch:\n");
+
+    for argv in [
+        ["VAEL_TASK_MARKER=prod", "build", "--watch"].as_slice(),
+        ["VAEL_TASK_MARKER=prod", "tasks", "build", "--watch"].as_slice(),
+        ["tasks", "VAEL_TASK_MARKER=prod", "build", "--watch"].as_slice(),
+    ] {
+        let output = run_tasks(dir, argv);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{argv:?} {}",
+            stderr(&output)
+        );
+        assert_eq!(
+            stdout(&output),
+            "dep:prod\nbuild:--watch:prod\n",
+            "{argv:?}"
+        );
+    }
+
+    let stopped = run_tasks(dir, &["after"]);
+    assert_eq!(stopped.status.code(), Some(7), "{}", stderr(&stopped));
+    assert!(
+        !dir.join("ran.txt").exists(),
+        "dependency failure must not continue"
+    );
+
+    let cycle = run_tasks(dir, &["loop"]);
+    assert_eq!(cycle.status.code(), Some(2), "{}", stderr(&cycle));
+    assert!(
+        stderr(&cycle).contains("task dependency cycle"),
+        "{}",
+        stderr(&cycle)
+    );
+    assert!(!dir.join("cycled.txt").exists());
+
+    let missing = run_tasks(dir, &["gone"]);
+    assert_eq!(missing.status.code(), Some(2), "{}", stderr(&missing));
+    assert!(
+        stderr(&missing).contains("depends on missing task"),
+        "{}",
+        stderr(&missing)
+    );
+    assert!(!dir.join("missing.txt").exists());
+
+    let absent = run_tasks(dir, &["tasks", "nope"]);
+    assert_eq!(absent.status.code(), Some(2));
+    assert!(
+        stderr(&absent).contains("no task 'nope'"),
+        "{}",
+        stderr(&absent)
+    );
+}
+
+#[test]
+fn task_templates_stay_literal_and_cwd_stays_inside_the_manifest() {
+    let project = Project::new();
+    let dir = project.dir.path();
+    fs::create_dir(dir.join("sub")).expect("subdir");
+    write_tasks(
+        dir,
+        r#"{
+            "tmpl": "echo '{{ index .args 0 }}' \"$1\"",
+            "inside": {"command":"echo ran > marker.txt","cwd":"sub"}
+        }"#,
+    );
+
+    let rendered = run_tasks(dir, &["tmpl", "$(echo pwned)"]);
+    assert_eq!(rendered.status.code(), Some(0), "{}", stderr(&rendered));
+    let text = stdout(&rendered);
+    assert!(text.contains("{{"), "{text}");
+    assert!(text.contains("$(echo pwned)"), "{text}");
+    assert!(!text.lines().any(|line| line == "pwned"), "{text}");
+
+    let inside = run_tasks(dir, &["inside"]);
+    assert_eq!(inside.status.code(), Some(0), "{}", stderr(&inside));
+    assert!(dir.join("sub/marker.txt").is_file());
+    assert!(!dir.join("marker.txt").exists());
+
+    let outside = tempfile::tempdir().expect("outside");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.path(), dir.join("link")).expect("symlink");
+        write_tasks(
+            dir,
+            r#"{"escape":{"command":"echo ran > leaked.txt","cwd":"link"}}"#,
+        );
+        let escaped = run_tasks(dir, &["escape"]);
+        assert_eq!(escaped.status.code(), Some(2), "{}", stderr(&escaped));
+        assert!(
+            stderr(&escaped).contains("task cwd"),
+            "{}",
+            stderr(&escaped)
+        );
+        assert!(!outside.path().join("leaked.txt").exists());
+    }
+}
+
+#[test]
+fn explicit_config_and_a_member_manifest_do_not_inherit_tasks() {
+    let project = Project::new();
+    let root = project.dir.path();
+    fs::create_dir(root.join("child")).expect("child");
+    fs::create_dir(root.join("member")).expect("member");
+    fs::write(
+        root.join("vael.jsonc"),
+        r#"{"name":"@scope/root","workspaces":["member"],"tasks":{"root":"echo from-root > marker.txt","build":"echo from-config > marker.txt"}}"#,
+    )
+    .expect("root manifest");
+    fs::write(
+        root.join("member/vael.jsonc"),
+        r#"{"name":"@scope/member","tasks":{"member":"echo from-member"}}"#,
+    )
+    .expect("member manifest");
+
+    let configured = run_tasks(&root.join("child"), &["--config", "../vael.jsonc", "build"]);
+    assert_eq!(configured.status.code(), Some(0), "{}", stderr(&configured));
+    assert!(root.join("marker.txt").is_file());
+    assert!(!root.join("child/marker.txt").exists());
+
+    let member = run_tasks(&root.join("member"), &["member"]);
+    assert_eq!(stdout(&member), "from-member\n", "{}", stderr(&member));
+    let not_root = run_tasks(&root.join("member"), &["root"]);
+    assert_ne!(not_root.status.code(), Some(0));
+    assert!(
+        !stdout(&not_root).contains("from-root"),
+        "{}",
+        stdout(&not_root)
+    );
+}
+
+#[test]
+fn a_task_can_invoke_vjs_when_its_directory_is_not_on_path() {
+    let project = Project::new();
+    let dir = project.dir.path();
+    write_tasks(dir, r#"{"build":"vjs -e \"console.log('from-task')\""}"#);
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_vjs"));
+    let bin_dir = bin.parent().expect("bin dir");
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let filtered: Vec<PathBuf> = std::env::split_paths(&inherited)
+        .filter(|entry| entry != bin_dir)
+        .collect();
+    let path = std::env::join_paths(&filtered).expect("path");
+
+    let output = vaeljs_command()
+        .current_dir(dir)
+        .env_remove("VAEL_BIN")
+        .env("PATH", &path)
+        .args(["build"])
+        .output()
+        .expect("spawn vaeljs");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "from-task\n");
 }

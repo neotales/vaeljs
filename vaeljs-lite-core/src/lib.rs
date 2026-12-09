@@ -117,6 +117,8 @@
 //! These are current limitations, not planned API contracts. Check the tests
 //! and the crate-level documentation for the surface that exists today.
 
+#[cfg(feature = "npm")]
+mod github_pkg_loader;
 mod loader;
 mod reactor;
 mod runtime;
@@ -176,8 +178,12 @@ mod keepass;
     )
 ))]
 mod native;
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+mod node_child_spawn;
 #[cfg(feature = "node-compat")]
 mod node_compat;
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+mod npm_cjs;
 #[cfg(feature = "npm")]
 mod npm_loader;
 #[cfg(feature = "vael-os")]

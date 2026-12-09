@@ -303,6 +303,12 @@ impl From<CoreMigrationError> for MigrateError {
             CoreMigrationError::IdentifierCollision => {
                 Self::invalid("two identifier bindings resolve to the same target identifier")
             }
+            CoreMigrationError::InvalidSchema => {
+                Self::invalid("schema migration definition is invalid")
+            }
+            CoreMigrationError::UnsupportedSchema => {
+                Self::invalid("schema migration uses a feature this dialect does not support")
+            }
         }
     }
 }

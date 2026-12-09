@@ -25,11 +25,43 @@ declare module "node:fs" {
    */
   export type TextEncoding = "utf8" | "utf-8" | "hex" | "base64" | "base64url" | "latin1" | "ascii";
   /**
-   * Filesystem path string or `file://` URL-like object.
+   * Filesystem path string, UTF-8 `Uint8Array` / `Buffer`, or `file://` URL-like object.
+   *
+   * `Buffer` from `node:buffer` is a `Uint8Array` subclass and is accepted.
+   * `SharedArrayBuffer` views and non-`Uint8Array` typed-array views throw
+   * `TypeError` with `code` `"ERR_INVALID_ARG_TYPE"`. A `Uint8Array` / `Buffer`
+   * that is not valid UTF-8, or that contains a NUL byte, throws `TypeError`
+   * with `code` `"ERR_INVALID_ARG_VALUE"`. Empty paths and string paths
+   * containing a NUL byte throw `Error` with `code` `"EINVAL"`.
+   *
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
    *
    * @since 0.0.0-alpha.0
    */
-  export type PathInput = string | { readonly href: string; readonly protocol: string };
+  export type PathInput = string | Uint8Array | { readonly href: string; readonly protocol: string };
+  /**
+   * Alias of {@link PathInput}. Accepts a string, `Uint8Array` / `Buffer`, or `file://` URL.
+   *
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   *
+   * @since 0.0.0-alpha.12
+   */
+  export type PathLike = PathInput;
+  /**
+   * Timestamp accepted by `utimes` / `utimesSync`: a `Date`, a finite Unix-seconds
+   * number (fractional seconds allowed), or a numeric string.
+   *
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   *
+   * @since 0.0.0-alpha.12
+   */
+  export type TimeLike = Date | number | string;
+  /**
+   * Node-style callback invoked with an error or a result.
+   *
+   * @since 0.0.0-alpha.12
+   */
+  export type FsCallback<T = undefined> = (err: Error | null, result?: T) => void;
 
   /**
    * File metadata returned by `statSync`, `lstatSync`, `stat`, and `lstat`.
@@ -197,7 +229,12 @@ declare module "node:fs" {
    */
   export interface Dirent {
     /**
-     * Entry filename relative to the directory passed to `readdirSync` / `readdir`.
+     * Basename of this directory entry.
+     *
+     * Always the entry basename, never a relative path. With
+     * `{ recursive: true, withFileTypes: true }`, the containing directory is
+     * {@link Dirent.parentPath}. String-mode `{ recursive: true }` returns
+     * relative paths instead of `Dirent` objects.
      *
      * @since 0.0.0-alpha.0
      */
@@ -205,9 +242,21 @@ declare module "node:fs" {
     /**
      * Path to the parent directory containing this entry.
      *
+     * When `readdir` / `readdirSync` is called with `{ recursive: true, withFileTypes: true }`,
+     * this is the directory that contains the entry (not the entry's relative path).
+     * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+     *
      * @since 0.0.0-alpha.2
      */
     readonly parentPath: string;
+    /**
+     * Legacy alias of {@link Dirent.parentPath}, matching Node 22.
+     *
+     * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+     *
+     * @since 0.0.0-alpha.12
+     */
+    readonly path: string;
     /**
      * Return `true` if the entry is a regular file.
      *
@@ -1175,7 +1224,7 @@ declare module "node:fs" {
      * ```
      * @since 0.0.0-alpha.0
      */
-    readdir(path: PathInput, options?: { withFileTypes?: false }): Promise<string[]>;
+    readdir(path: PathInput, options?: { withFileTypes?: false; recursive?: boolean }): Promise<string[]>;
     /**
      * Asynchronously read directory entries as `Dirent` objects.
      *
@@ -1186,7 +1235,7 @@ declare module "node:fs" {
      * @throws {Error} with `code` `"ENOENT"`, `"ENOTDIR"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
      * @since 0.0.0-alpha.0
      */
-    readdir(path: PathInput, options: { withFileTypes: true }): Promise<Dirent[]>;
+    readdir(path: PathInput, options: { withFileTypes: true; recursive?: boolean }): Promise<Dirent[]>;
     /**
      * Asynchronously create a directory at `path`.
      *
@@ -1434,6 +1483,28 @@ declare module "node:fs" {
      * @since 0.0.0-alpha.0
      */
     readonly constants: FsConstants;
+    /**
+     * Change the access and modification times of `path`, following symbolic links.
+     *
+     * @param path File path, `Uint8Array` / `Buffer`, or `file://` URL.
+     * @param atime Access time as a `Date`, Unix seconds, or numeric string.
+     * @param mtime Modification time as a `Date`, Unix seconds, or numeric string.
+     * @returns Promise resolving when the timestamps are updated.
+     * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` for an invalid path or time type.
+     * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` for `NaN` or non-finite times.
+     * @throws {Error} with `code` `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+     * Directory timestamps may throw `"EACCES"` on Windows.
+     * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+     * @example
+     * ```ts
+     * import { promises } from "node:fs";
+     *
+     * await promises.writeFile("/tmp/vael-utimes.txt", "t");
+     * await promises.utimes("/tmp/vael-utimes.txt", new Date(), new Date());
+     * ```
+     * @since 0.0.0-alpha.12
+     */
+    utimes(path: PathInput, atime: TimeLike, mtime: TimeLike): Promise<void>;
   }
 
   /**
@@ -1561,8 +1632,10 @@ declare module "node:fs" {
    * Synchronously read directory entry names.
    *
    * @param path Directory path or `file://` URL.
-   * @param options Optional `{ withFileTypes?: false }`.
-   * @returns Array of entry names inside `path`.
+   * @param options Optional `{ withFileTypes?: false, recursive?: boolean }`.
+   * `recursive: true` returns relative paths using the platform separator and never follows directory symlinks.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @returns Array of entry names, or relative paths when `recursive` is true.
    * @throws {TypeError} when `path` has an invalid type.
    * @throws {Error} with `code` `"ENOENT"`, `"ENOTDIR"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
    * @example
@@ -1581,18 +1654,28 @@ declare module "node:fs" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function readdirSync(path: PathInput, options?: { withFileTypes?: false }): string[];
+  export function readdirSync(path: PathInput, options?: { withFileTypes?: false; recursive?: boolean }): string[];
   /**
    * Synchronously read directory entries as `Dirent` objects.
    *
    * @param path Directory path or `file://` URL.
-   * @param options `{ withFileTypes: true }`.
+   * @param options `{ withFileTypes: true, recursive?: boolean }`.
+   * With `recursive: true`, `Dirent.name` is the basename and `parentPath` / `path` is the containing directory.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
    * @returns Array of `Dirent` objects inside `path`.
    * @throws {TypeError} when `path` has an invalid type.
    * @throws {Error} with `code` `"ENOENT"`, `"ENOTDIR"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * @example
+   * ```ts
+   * import { readdirSync } from "node:fs";
+   *
+   * const dirents = readdirSync("/tmp", { recursive: true, withFileTypes: true });
+   * const file = dirents.find((entry) => entry.isFile());
+   * console.log(file && file.name, file && file.parentPath);
+   * ```
    * @since 0.0.0-alpha.0
    */
-  export function readdirSync(path: PathInput, options: { withFileTypes: true }): Dirent[];
+  export function readdirSync(path: PathInput, options: { withFileTypes: true; recursive?: boolean }): Dirent[];
   /**
    * Synchronously create a directory at `path`.
    *
@@ -2091,6 +2174,618 @@ declare module "node:fs" {
    */
   export function watch(filename: PathInput, listener: WatchListener): FSWatcher;
   /**
+   * Synchronously change access and modification times of `path`, following symbolic links.
+   *
+   * Regular files work on Linux, macOS, and Windows. Directory timestamps may throw
+   * `"EACCES"` on Windows because `File::set_times` needs `FILE_WRITE_ATTRIBUTES`
+   * and std cannot open a directory with `FILE_FLAG_BACKUP_SEMANTICS` without unsafe code.
+   *
+   * @param path File path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param atime Access time as a `Date`, finite Unix seconds (fractions allowed), or numeric string.
+   * @param mtime Modification time in the same forms as `atime`. Negative timestamps are pre-epoch.
+   * @returns Nothing.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `path` or a time has an invalid type.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when a time is `NaN` or non-finite.
+   * @throws {Error} with `code` `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { statSync, utimesSync, writeFileSync } from "node:fs";
+   *
+   * writeFileSync("/tmp/vael-stamp.txt", "x");
+   * utimesSync("/tmp/vael-stamp.txt", 1_700_000_000, "1700000000");
+   * console.log(statSync("/tmp/vael-stamp.txt").mtimeMs);
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function utimesSync(path: PathInput, atime: TimeLike, mtime: TimeLike): void;
+  /**
+   * Asynchronously read a file and invoke `callback(err, data)`.
+   *
+   * Missing `callback` throws synchronously. I/O errors, including `"ENOENT"`, are passed to `callback`.
+   * `util.promisify(readFile)` works. On `vjs` and native `vjs-lite` the call delegates to `fs.promises`.
+   * A sync-only build schedules the sync counterpart on a microtask. Not available on `wasm32`.
+   *
+   * @param path File path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param options Encoding string or options object. Omit to receive a `Buffer`.
+   * @param callback Node-style callback.
+   * @returns Nothing. The result is delivered to `callback`.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is missing or not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"EACCES"`, `"EISDIR"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { readFile, writeFileSync } from "node:fs";
+   *
+   * writeFileSync("/tmp/vael-cb.txt", "hi");
+   * readFile("/tmp/vael-cb.txt", "utf8", (err, text) => {
+   *   console.log(err, text);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function readFile(path: PathInput, callback: FsCallback<Uint8Array>): void;
+  /**
+   * Asynchronously read a file with options and invoke `callback(err, data)`.
+   *
+   * @param path File path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param options Encoding or options object.
+   * @param callback Node-style callback.
+   * @returns Nothing. The result is delivered to `callback`.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { readFile } from "node:fs";
+   *
+   * readFile("/tmp/vael-cb.txt", { encoding: "utf8" }, (err, text) => {
+   *   console.log(err, text);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function readFile(path: PathInput, options: TextEncoding | { encoding?: TextEncoding | null }, callback: FsCallback<string | Uint8Array>): void;
+  /**
+   * Asynchronously write a file and invoke `callback(err)`.
+   *
+   * @param path Destination path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param data String or byte view to write.
+   * @param callback Node-style callback. Called as `callback(null)` on success.
+   * @returns Nothing.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"EACCES"`, `"EISDIR"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { writeFile } from "node:fs";
+   *
+   * writeFile("/tmp/vael-out.txt", "hello", (err) => {
+   *   console.log(err);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function writeFile(path: PathInput, data: string | Uint8Array, callback: FsCallback): void;
+  /**
+   * Asynchronously write a file with options and invoke `callback(err)`.
+   *
+   * @param path Destination path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param data String or byte view to write.
+   * @param options Encoding or options object.
+   * @param callback Node-style callback.
+   * @returns Nothing.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { writeFile } from "node:fs";
+   *
+   * writeFile("/tmp/vael-out.txt", "hello", "utf8", (err) => {
+   *   console.log(err);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function writeFile(path: PathInput, data: string | Uint8Array, options: TextEncoding | { encoding?: TextEncoding | null }, callback: FsCallback): void;
+  /**
+   * Asynchronously append to a file and invoke `callback(err)`.
+   *
+   * @param path Destination path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param data String or byte view to append.
+   * @param callback Node-style callback. Called as `callback(null)` on success.
+   * @returns Nothing.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"EACCES"`, `"EISDIR"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { appendFile } from "node:fs";
+   *
+   * appendFile("/tmp/vael-log.txt", "line\n", (err) => {
+   *   console.log(err);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function appendFile(path: PathInput, data: string | Uint8Array, callback: FsCallback): void;
+  /**
+   * Asynchronously append to a file with options and invoke `callback(err)`.
+   *
+   * @param path Destination path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param data String or byte view to append.
+   * @param options Encoding or options object.
+   * @param callback Node-style callback.
+   * @returns Nothing.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { appendFile } from "node:fs";
+   *
+   * appendFile("/tmp/vael-log.txt", "line\n", "utf8", (err) => {
+   *   console.log(err);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function appendFile(path: PathInput, data: string | Uint8Array, options: TextEncoding | { encoding?: TextEncoding | null }, callback: FsCallback): void;
+  /**
+   * Asynchronously stat `path` and invoke `callback(err, stats)`.
+   *
+   * @param path Path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param callback Node-style callback.
+   * @returns Nothing. `Stats` is delivered to `callback`.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { stat } from "node:fs";
+   *
+   * stat("/tmp", (err, info) => {
+   *   console.log(err, info && info.isDirectory());
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function stat(path: PathInput, callback: FsCallback<Stats>): void;
+  /**
+   * Asynchronously stat `path` with unused options and invoke `callback(err, stats)`.
+   *
+   * @param path Path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param options Reserved options object. `bigint` is not supported.
+   * @param callback Node-style callback.
+   * @returns Nothing.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { stat } from "node:fs";
+   *
+   * stat("/tmp", {}, (err, info) => {
+   *   console.log(err, info && info.size);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function stat(path: PathInput, options: object, callback: FsCallback<Stats>): void;
+  /**
+   * Asynchronously lstat `path` and invoke `callback(err, stats)`.
+   *
+   * @param path Path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param callback Node-style callback.
+   * @returns Nothing. `Stats` is delivered to `callback`.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { lstat } from "node:fs";
+   *
+   * lstat("/tmp", (err, info) => {
+   *   console.log(err, info && info.isSymbolicLink());
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function lstat(path: PathInput, callback: FsCallback<Stats>): void;
+  /**
+   * Asynchronously lstat `path` with unused options and invoke `callback(err, stats)`.
+   *
+   * @param path Path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param options Reserved options object.
+   * @param callback Node-style callback.
+   * @returns Nothing.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { lstat } from "node:fs";
+   *
+   * lstat("/tmp", {}, (err, info) => {
+   *   console.log(err, info && info.isDirectory());
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function lstat(path: PathInput, options: object, callback: FsCallback<Stats>): void;
+  /**
+   * Asynchronously create a directory and invoke `callback(err)`.
+   *
+   * Success calls `callback(null)` with `arguments.length === 1`. No created path is passed.
+   *
+   * @param path Directory path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param callback Node-style callback. Invoked as `(err: Error | null) => void`.
+   * @returns Nothing.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function, or when `path` has an invalid type. Path type errors throw synchronously.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_VALUE"` when a buffer path is not valid UTF-8 or contains a NUL byte. Throws synchronously.
+   * @throws {Error} asynchronously via `callback` with `code` `"EEXIST"`, `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { mkdir } from "node:fs";
+   *
+   * mkdir("/tmp/vael-cb-dir", (err) => {
+   *   console.log(err);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function mkdir(path: PathInput, callback: (err: Error | null) => void): void;
+  /**
+   * Asynchronously create a directory with options and invoke `callback(err)`.
+   *
+   * Success calls `callback(null)` with `arguments.length === 1`, including when
+   * `recursive` is true. Unlike Node, a created path is not passed, because
+   * `mkdirSync` returns `undefined`.
+   *
+   * @param path Directory path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param options Set `recursive: true` to create parents.
+   * @param callback Node-style callback. Invoked as `(err: Error | null) => void`.
+   * @returns Nothing.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function, or when `path` has an invalid type. Path type errors throw synchronously.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_VALUE"` when a buffer path is not valid UTF-8 or contains a NUL byte. Throws synchronously.
+   * @throws {Error} asynchronously via `callback` with `code` `"EEXIST"`, `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { mkdir } from "node:fs";
+   *
+   * mkdir("/tmp/vael-cb-dir/nested", { recursive: true }, (err) => {
+   *   console.log(err);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function mkdir(path: PathInput, options: { recursive?: boolean }, callback: (err: Error | null) => void): void;
+  /**
+   * Asynchronously read a directory and invoke `callback(err, names)`.
+   *
+   * `{ recursive: true }` returns relative paths using the platform separator and does not follow directory symlinks.
+   *
+   * @param path Directory path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param callback Node-style callback.
+   * @returns Nothing. Names or relative paths are delivered to `callback`.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"ENOTDIR"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { readdir } from "node:fs";
+   *
+   * readdir("/tmp", (err, names) => {
+   *   console.log(err, names && names.length);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function readdir(path: PathInput, callback: FsCallback<string[]>): void;
+  /**
+   * Asynchronously read a directory with options and invoke `callback(err, entries)`.
+   *
+   * @param path Directory path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param options `{ recursive?: boolean, withFileTypes?: boolean }`.
+   * @param callback Node-style callback.
+   * @returns Nothing.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"ENOTDIR"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { readdir } from "node:fs";
+   *
+   * readdir("/tmp", { recursive: true }, (err, names) => {
+   *   console.log(err, names);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function readdir(path: PathInput, options: { recursive?: boolean; withFileTypes?: boolean }, callback: FsCallback<string[] | Dirent[]>): void;
+  /**
+   * Asynchronously test access and invoke `callback(err)`.
+   *
+   * @param path Path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param callback Node-style callback. Called as `callback(null)` on success.
+   * @returns Nothing.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { access } from "node:fs";
+   *
+   * access("/tmp", (err) => {
+   *   console.log(err);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function access(path: PathInput, callback: FsCallback): void;
+  /**
+   * Asynchronously test access with a mode and invoke `callback(err)`.
+   *
+   * @param path Path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param mode Access mode bitmask (`constants.F_OK`, `R_OK`, `W_OK`, `X_OK`).
+   * @param callback Node-style callback.
+   * @returns Nothing.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { access, constants } from "node:fs";
+   *
+   * access("/tmp", constants.R_OK, (err) => {
+   *   console.log(err);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function access(path: PathInput, mode: number, callback: FsCallback): void;
+  /**
+   * Asynchronously create a unique temporary directory and invoke `callback(err, dir)`.
+   *
+   * @param prefix Path prefix ending where the random suffix should be appended.
+   * @param callback Node-style callback.
+   * @returns Nothing. The created directory path is delivered to `callback`.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { mkdtemp } from "node:fs";
+   * import { tmpdir } from "node:os";
+   * import { join } from "node:path";
+   *
+   * mkdtemp(join(tmpdir(), "vael-"), (err, dir) => {
+   *   console.log(err, dir);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function mkdtemp(prefix: string, callback: FsCallback<string>): void;
+  /**
+   * Asynchronously create a unique temporary directory with unused options and invoke `callback(err, dir)`.
+   *
+   * @param prefix Path prefix.
+   * @param options Reserved options object. Encoding other than utf8 is not applied.
+   * @param callback Node-style callback.
+   * @returns Nothing.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { mkdtemp } from "node:fs";
+   * import { tmpdir } from "node:os";
+   * import { join } from "node:path";
+   *
+   * mkdtemp(join(tmpdir(), "vael-"), {}, (err, dir) => {
+   *   console.log(err, dir);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function mkdtemp(prefix: string, options: object, callback: FsCallback<string>): void;
+  /**
+   * Asynchronously remove a file or directory tree and invoke `callback(err)`.
+   *
+   * @param path Target path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param callback Node-style callback. Called as `callback(null)` on success.
+   * @returns Nothing.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"EISDIR"`, `"ENOTEMPTY"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { rm } from "node:fs";
+   *
+   * rm("/tmp/vael-cb-dir", (err) => {
+   *   console.log(err);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function rm(path: PathInput, callback: FsCallback): void;
+  /**
+   * Asynchronously remove a path with options and invoke `callback(err)`.
+   *
+   * @param path Target path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param options `recursive` removes trees. `force` ignores `"ENOENT"`.
+   * @param callback Node-style callback.
+   * @returns Nothing.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"ENOTEMPTY"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { rm } from "node:fs";
+   *
+   * rm("/tmp/vael-cb-dir", { recursive: true, force: true }, (err) => {
+   *   console.log(err);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function rm(path: PathInput, options: { recursive?: boolean; force?: boolean }, callback: FsCallback): void;
+  /**
+   * Asynchronously unlink a file or symlink and invoke `callback(err)`.
+   *
+   * @param path File or symlink path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param callback Node-style callback. Called as `callback(null)` on success.
+   * @returns Nothing.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"EISDIR"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { unlink, writeFileSync } from "node:fs";
+   *
+   * writeFileSync("/tmp/vael-unlink.txt", "x");
+   * unlink("/tmp/vael-unlink.txt", (err) => {
+   *   console.log(err);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function unlink(path: PathInput, callback: FsCallback): void;
+  /**
+   * Asynchronously rename a path and invoke `callback(err)`.
+   *
+   * @param oldPath Existing path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param newPath Destination path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param callback Node-style callback. Called as `callback(null)` on success.
+   * @returns Nothing.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { rename, writeFileSync } from "node:fs";
+   *
+   * writeFileSync("/tmp/vael-old.txt", "x");
+   * rename("/tmp/vael-old.txt", "/tmp/vael-new.txt", (err) => {
+   *   console.log(err);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function rename(oldPath: PathInput, newPath: PathInput, callback: FsCallback): void;
+  /**
+   * Asynchronously copy a file and invoke `callback(err)`.
+   *
+   * @param src Source path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param dest Destination path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param callback Node-style callback. Called as `callback(null)` on success.
+   * @returns Nothing.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"EEXIST"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { copyFile, writeFileSync } from "node:fs";
+   *
+   * writeFileSync("/tmp/vael-src.txt", "x");
+   * copyFile("/tmp/vael-src.txt", "/tmp/vael-dst.txt", (err) => {
+   *   console.log(err);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function copyFile(src: PathInput, dest: PathInput, callback: FsCallback): void;
+  /**
+   * Asynchronously copy a file with a mode and invoke `callback(err)`.
+   *
+   * @param src Source path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param dest Destination path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param mode Optional bitmask. `constants.COPYFILE_EXCL` fails with `"EEXIST"` if `dest` exists.
+   * @param callback Node-style callback.
+   * @returns Nothing.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"EEXIST"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { constants, copyFile } from "node:fs";
+   *
+   * copyFile("/tmp/vael-src.txt", "/tmp/vael-dst.txt", constants.COPYFILE_EXCL, (err) => {
+   *   console.log(err);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function copyFile(src: PathInput, dest: PathInput, mode: number, callback: FsCallback): void;
+  /**
+   * Asynchronously resolve a canonical path and invoke `callback(err, resolved)`.
+   *
+   * @param path Path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param callback Node-style callback.
+   * @returns Nothing. The canonical path is delivered to `callback`.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { realpath } from "node:fs";
+   *
+   * realpath("/tmp", (err, resolved) => {
+   *   console.log(err, resolved);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function realpath(path: PathInput, callback: FsCallback<string>): void;
+  /**
+   * Asynchronously resolve a canonical path with unused options and invoke `callback(err, resolved)`.
+   *
+   * @param path Path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param options Reserved options object.
+   * @param callback Node-style callback.
+   * @returns Nothing.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { realpath } from "node:fs";
+   *
+   * realpath("/tmp", {}, (err, resolved) => {
+   *   console.log(err, resolved);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function realpath(path: PathInput, options: object, callback: FsCallback<string>): void;
+  /**
+   * Asynchronously change access and modification times and invoke `callback(err)`.
+   *
+   * @param path File path, `Uint8Array` / `Buffer`, or `file://` URL.
+   * @param atime Access time as a `Date`, Unix seconds, or numeric string.
+   * @param mtime Modification time in the same forms as `atime`.
+   * @param callback Node-style callback. Called as `callback(null)` on success.
+   * @returns Nothing.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is missing or a time has an invalid type.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when a time is `NaN` or non-finite.
+   * @throws {Error} asynchronously via `callback` with `code` `"ENOENT"`, `"EACCES"`, `"EINVAL"`, or `"EIO"`.
+   * Directory timestamps may fail with `"EACCES"` on Windows. Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { utimes, writeFileSync } from "node:fs";
+   *
+   * writeFileSync("/tmp/vael-utimes.txt", "x");
+   * utimes("/tmp/vael-utimes.txt", new Date(), 1_700_000_000, (err) => {
+   *   console.log(err);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function utimes(path: PathInput, atime: TimeLike, mtime: TimeLike, callback: FsCallback): void;
+  /**
    * Filesystem access and copy mode constants.
    *
    * @since 0.0.0-alpha.0
@@ -2169,6 +2864,38 @@ declare module "node:fs" {
     createWriteStream: typeof createWriteStream;
     /** Watch a file or directory for changes. @since 0.0.0-alpha.2 */
     watch: typeof watch;
+    /** Synchronously change file timestamps. @since 0.0.0-alpha.12 */
+    utimesSync: typeof utimesSync;
+    /** Callback form of `readFile`. @since 0.0.0-alpha.12 */
+    readFile: typeof readFile;
+    /** Callback form of `writeFile`. @since 0.0.0-alpha.12 */
+    writeFile: typeof writeFile;
+    /** Callback form of `appendFile`. @since 0.0.0-alpha.12 */
+    appendFile: typeof appendFile;
+    /** Callback form of `stat`. @since 0.0.0-alpha.12 */
+    stat: typeof stat;
+    /** Callback form of `lstat`. @since 0.0.0-alpha.12 */
+    lstat: typeof lstat;
+    /** Callback form of `mkdir`. @since 0.0.0-alpha.12 */
+    mkdir: typeof mkdir;
+    /** Callback form of `readdir`. @since 0.0.0-alpha.12 */
+    readdir: typeof readdir;
+    /** Callback form of `access`. @since 0.0.0-alpha.12 */
+    access: typeof access;
+    /** Callback form of `mkdtemp`. @since 0.0.0-alpha.12 */
+    mkdtemp: typeof mkdtemp;
+    /** Callback form of `rm`. @since 0.0.0-alpha.12 */
+    rm: typeof rm;
+    /** Callback form of `unlink`. @since 0.0.0-alpha.12 */
+    unlink: typeof unlink;
+    /** Callback form of `rename`. @since 0.0.0-alpha.12 */
+    rename: typeof rename;
+    /** Callback form of `copyFile`. @since 0.0.0-alpha.12 */
+    copyFile: typeof copyFile;
+    /** Callback form of `realpath`. @since 0.0.0-alpha.12 */
+    realpath: typeof realpath;
+    /** Callback form of `utimes`. @since 0.0.0-alpha.12 */
+    utimes: typeof utimes;
     /** Filesystem access and copy mode constants. @since 0.0.0-alpha.0 */
     readonly constants: FsConstants;
     /** Promise-based filesystem API (`node:fs/promises`). @since 0.0.0-alpha.0 */

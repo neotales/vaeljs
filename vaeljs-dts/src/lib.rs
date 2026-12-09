@@ -2707,7 +2707,13 @@ const NODE_BUFFER_EXPORTS: ModuleExports = ModuleExports {
 
 const NODE_CHILD_PROCESS_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:child_process",
-    exports: &["spawnSync", "execFileSync", "execFile"],
+    exports: &[
+        "spawnSync",
+        "execFileSync",
+        "execFile",
+        "spawn",
+        "ChildProcess",
+    ],
     has_default: true,
 };
 
@@ -2916,6 +2922,7 @@ const NODE_FS_EXPORTS: ModuleExports = ModuleExports {
         "statSync",
         "lstatSync",
         "readdirSync",
+        "utimesSync",
         "mkdirSync",
         "rmSync",
         "unlinkSync",
@@ -2941,6 +2948,21 @@ const NODE_FS_EXPORTS: ModuleExports = ModuleExports {
         "watch",
         "constants",
         "promises",
+        "readFile",
+        "writeFile",
+        "appendFile",
+        "stat",
+        "lstat",
+        "mkdir",
+        "readdir",
+        "access",
+        "mkdtemp",
+        "rm",
+        "unlink",
+        "rename",
+        "copyFile",
+        "realpath",
+        "utimes",
     ],
     has_default: true,
 };
@@ -2970,6 +2992,7 @@ const NODE_FS_PROMISES_EXPORTS: ModuleExports = ModuleExports {
         "truncate",
         "watch",
         "constants",
+        "utimes",
     ],
     has_default: true,
 };
@@ -3059,6 +3082,8 @@ const NODE_OS_EXPORTS: ModuleExports = ModuleExports {
         "release",
         "devNull",
         "constants",
+        "userInfo",
+        "networkInterfaces",
     ],
     has_default: true,
 };
@@ -3191,6 +3216,7 @@ const NODE_PROCESS_EXPORTS: ModuleExports = ModuleExports {
         "removeAllListeners",
         "listeners",
         "listenerCount",
+        "getBuiltinModule",
     ],
     has_default: true,
 };
@@ -3339,7 +3365,16 @@ const NODE_TTY_LITE_EXPORTS: ModuleExports = ModuleExports {
 
 const NODE_URL_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:url",
-    exports: &["fileURLToPath", "pathToFileURL", "URL", "URLSearchParams"],
+    exports: &[
+        "fileURLToPath",
+        "pathToFileURL",
+        "URL",
+        "URLSearchParams",
+        "parse",
+        "format",
+        "resolve",
+        "Url",
+    ],
     has_default: true,
 };
 
@@ -3359,6 +3394,8 @@ const NODE_UTIL_EXPORTS: ModuleExports = ModuleExports {
         "TextEncoder",
         "TextDecoder",
         "isDeepStrictEqual",
+        "debuglog",
+        "debug",
         "types",
     ],
     has_default: true,
@@ -3434,6 +3471,12 @@ const NODE_ZLIB_EXPORTS: ModuleExports = ModuleExports {
         "createDeflateRaw",
         "createInflateRaw",
         "createUnzip",
+        "brotliCompressSync",
+        "brotliDecompressSync",
+        "brotliCompress",
+        "brotliDecompress",
+        "createBrotliCompress",
+        "createBrotliDecompress",
         "constants",
         "codes",
     ],

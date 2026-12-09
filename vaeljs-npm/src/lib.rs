@@ -17,9 +17,13 @@
 //! - **Zero auto-install scripts:** Lifecycle hooks (`preinstall`, `install`,
 //!   `postinstall`, etc.) are audited into [`ScriptAudit`] and never executed;
 //!   native `.node`/`.dll`/`.so`/`.dylib` binaries are excluded from CAS.
-//! - **Strict ESM only:** Active conditions are fixed to `["import", "default"]`
-//!   in manifest key order, and every loaded file is checked via
-//!   [`vaeljs_module_policy::package_module_format`].
+//! - **ESM by default:** [`exports::ACTIVE_CONDITIONS`] stay `["import", "default"]`
+//!   in manifest key order. [`ResolveMode::EsmOnly`] still classifies every file
+//!   with [`vaeljs_module_policy::package_module_format`]. Confined CommonJS is a
+//!   separate [`ResolveMode`] and never reads the host filesystem. On
+//!   `CjsRequire`, bare Node built-in names take precedence over a declared
+//!   dependency of the same name (Node and spec §4.2). On `npm://` ESM `import`,
+//!   declared package dependencies take precedence over bare Node names.
 //!
 //! # Example
 //!
@@ -37,6 +41,10 @@
 
 pub mod cas;
 pub mod exports;
+pub mod github_install;
+pub mod install;
+pub mod jsr_install;
+pub mod jsr_lock;
 pub mod lockfile;
 pub mod npmrc;
 pub mod package_json;
@@ -44,15 +52,39 @@ pub mod resolver;
 pub mod semver;
 pub mod specifier;
 pub mod tarball;
+pub(crate) mod workspace_install;
 
 pub use semver as npm_semver;
 
 pub use cas::{CasDigest, CasError, CasStore, sha256_hex};
 pub use exports::{
-    ACTIVE_CONDITIONS, ExportsError, ExportsResolver, PackageImportTarget, ResolvedPackageFile,
+    ACTIVE_CONDITIONS, ExportsError, ExportsResolver, NpmImportTarget, PackageImportTarget,
+    REQUIRE_CONDITIONS, ResolveMode, ResolvedNpmTarget, ResolvedPackageFile,
+};
+pub use github_install::{
+    FetchedGithubPackage, GithubArchiveIngestor, GithubPackageClient, GithubPkgImport,
+    ParsedGithubPkgUrl, PreparedGithubPackage, RemoteGithubClient, classify_github_pkg_import,
+    github_pkg_url, is_import_key, parse_github_pkg_url, prepare_github_package,
+    read_locked_github_file, resolve_github_package_for_runtime, resolve_github_pkg_relative,
+    resolve_locked_github_import, scan_static_specifiers,
+};
+pub use install::{
+    AddOptions, InstallFailure, InstallOptions, InstallReport, add_packages,
+    add_packages_with_clients, add_packages_with_github, add_packages_with_jsr, install_project,
+    install_project_with_clients, install_project_with_github, install_project_with_jsr,
+};
+pub use jsr_install::{
+    JsrFetchError, JsrRegistry, JsrRequest, JsrResolveOutput, PendingNpmLink, RemoteJsrRegistry,
+    ResolvedJsrAdd, link_npm_dependencies, resolve_jsr_graph,
+};
+pub use jsr_lock::{
+    LockedJsrError, LockedJsrImport, LockedJsrModule, MISSING_PIN_MESSAGE, is_jsr_module_url,
+    load_locked_url, read_lockfile_near, resolve_locked_import, resolve_locked_specifier,
 };
 pub use lockfile::{
-    LOCKFILE_NAME, LOCKFILE_VERSION, LockedPackage, Lockfile, LockfileError, MAX_LOCKFILE_BYTES,
+    LOCKFILE_NAME, LOCKFILE_VERSION, LOCKFILE_VERSION_V1, LOCKFILE_VERSION_V2,
+    LockedEcosystemDependencies, LockedFile, LockedGithubPackage, LockedGithubSection,
+    LockedJsrPackage, LockedJsrSection, LockedPackage, Lockfile, LockfileError, MAX_LOCKFILE_BYTES,
 };
 pub use npmrc::{MAX_NPMRC_BYTES, NpmrcConfig, NpmrcError, RedactedSecret, RegistryAuth};
 pub use package_json::{
@@ -60,10 +92,11 @@ pub use package_json::{
     PeerDependencyMeta, ScriptAudit, TargetPlatform,
 };
 pub use resolver::{
-    DEFAULT_REGISTRY_ORIGIN, LoadedNpmModule, MAX_DISCOVERY_DEPTH, NpmGraphResolver,
-    NpmReferrerResolution, NpmRegistry, NpmRootRequest, Packument, PackumentDist, PackumentVersion,
-    ProjectPackageResolver, ProjectResolution, RemoteNpmRegistry, ResolvedNpmGraph,
-    ResolvedNpmPackage, ResolverError, resolve_requests_with_lockfile,
+    DEFAULT_REGISTRY_ORIGIN, LoadedNpmModule, MAX_DISCOVERY_DEPTH, NpmCjsTarget, NpmGraphResolver,
+    NpmReferrerResolution, NpmRegistry, NpmResolveOutcome, NpmResolvedFile, NpmRootRequest,
+    Packument, PackumentDist, PackumentVersion, ProjectPackageResolver, ProjectResolution,
+    RemoteNpmRegistry, ResolvedNpmGraph, ResolvedNpmPackage, ResolverError,
+    load_locked_npm_package, resolve_requests_with_lockfile,
     resolve_requests_with_lockfile_and_npmrc,
 };
 pub use semver::{
@@ -76,6 +109,8 @@ pub use specifier::{
     split_bare_package_specifier,
 };
 pub use tarball::{NpmLimits, PackageTree, TarballError, TarballIngestor, TreeFileEntry};
+pub use vaeljs_manifest::GithubPackageSpecifier;
+pub use workspace_install::workspace_lock_dir;
 
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]

@@ -62,7 +62,13 @@
         return builtinModuleSet.has(bare);
     }
 
-    function createRequireFn(_filename) {
+    function createRequireFn(filename) {
+        // Phase 2B sets host.createRequire to the confined require factory.
+        // Without that hook, user scripts and --no-npm-cjs builds keep the
+        // historical ERR_UNSUPPORTED throw.
+        if (typeof host.createRequire === "function") {
+            return host.createRequire(filename);
+        }
         throw makeNodeError(
             makeError,
             "ERR_UNSUPPORTED",
@@ -172,10 +178,12 @@
         return undefined;
     }
 
-    const moduleMod = Object.freeze({
+    // Not frozen here. The engine patches `createRequire` when confined
+    // CommonJS is installed, then freezes the object before user code runs.
+    const moduleMod = {
         builtinModules: builtinModulesFrozen,
         createRequire: createRequireFn,
         findPackageJSON: findPackageJSONFn,
         isBuiltin: isBuiltinFn,
         syncBuiltinESMExports: syncBuiltinESMExportsFn,
-    });
+    };

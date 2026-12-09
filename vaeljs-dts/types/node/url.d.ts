@@ -478,6 +478,211 @@ declare module "node:url" {
   export function pathToFileURL(path: string): URL;
 
   /**
+   * Legacy `url.Url` object produced by {@link parse}.
+   *
+   * Available in both `vjs` and `vjs-lite`, including `wasm32`.
+   *
+   * @since 0.0.0-alpha.11
+   */
+  export interface UrlObject {
+    /** Scheme including the trailing colon, or `null`. @since 0.0.0-alpha.11 */
+    protocol: string | null;
+    /** `true` when the URL has a `//` authority, otherwise `null`. @since 0.0.0-alpha.11 */
+    slashes: boolean | null;
+    /** `user:password` authority, or `null`. @since 0.0.0-alpha.11 */
+    auth: string | null;
+    /** Hostname and optional port, or `null`. @since 0.0.0-alpha.11 */
+    host: string | null;
+    /** Port string, or `null`. @since 0.0.0-alpha.11 */
+    port: string | null;
+    /** Hostname without port, or `null`. @since 0.0.0-alpha.11 */
+    hostname: string | null;
+    /** Fragment including `#`, or `null`. @since 0.0.0-alpha.11 */
+    hash: string | null;
+    /** Query including `?`, or `null`. @since 0.0.0-alpha.11 */
+    search: string | null;
+    /** Query string or null-prototype object when `parseQueryString` is set. @since 0.0.0-alpha.11 */
+    query: string | null | Record<string, string | string[]>;
+    /** Pathname, or `null`. @since 0.0.0-alpha.11 */
+    pathname: string | null;
+    /** `pathname` plus `search`, or `null`. @since 0.0.0-alpha.11 */
+    path: string | null;
+    /** Serialized URL. @since 0.0.0-alpha.11 */
+    href: string | null;
+  }
+
+  /**
+   * Legacy Node.js `Url` constructor.
+   *
+   * Available in both `vjs` and `vjs-lite`, including `wasm32`. Calling
+   * `Url()` without `new` is not supported; use {@link parse}.
+   *
+   * @example
+   * ```ts
+   * import { Url, parse } from "node:url";
+   *
+   * const parsed = parse("https://example.com/a");
+   * console.log(parsed instanceof Url);
+   * ```
+   *
+   * @since 0.0.0-alpha.11
+   */
+  export class Url implements UrlObject {
+    /**
+     * Create an empty legacy URL object. The constructor does not throw.
+     *
+     * @example
+     * ```ts
+     * import { Url } from "node:url";
+     *
+     * const empty = new Url();
+     * console.log(empty.protocol, empty.href);
+     * ```
+     * @since 0.0.0-alpha.11
+     */
+    constructor();
+    /** @since 0.0.0-alpha.11 */
+    protocol: string | null;
+    /** @since 0.0.0-alpha.11 */
+    slashes: boolean | null;
+    /** @since 0.0.0-alpha.11 */
+    auth: string | null;
+    /** @since 0.0.0-alpha.11 */
+    host: string | null;
+    /** @since 0.0.0-alpha.11 */
+    port: string | null;
+    /** @since 0.0.0-alpha.11 */
+    hostname: string | null;
+    /** @since 0.0.0-alpha.11 */
+    hash: string | null;
+    /** @since 0.0.0-alpha.11 */
+    search: string | null;
+    /** @since 0.0.0-alpha.11 */
+    query: string | null | Record<string, string | string[]>;
+    /** @since 0.0.0-alpha.11 */
+    pathname: string | null;
+    /** @since 0.0.0-alpha.11 */
+    path: string | null;
+    /** @since 0.0.0-alpha.11 */
+    href: string | null;
+    /**
+     * Parse `urlString` into this object.
+     *
+     * @param urlString URL string to parse.
+     * @param parseQueryString When true, `query` is a null-prototype object.
+     * @param slashesDenoteHost Treat `//host/path` as an authority when true.
+     * @returns This `Url` instance.
+     * @throws {TypeError} with `code = "ERR_INVALID_ARG_TYPE"` when `urlString` is not a string.
+     * @example
+     * ```ts
+     * import { Url } from "node:url";
+     *
+     * const parsed = new Url().parse("/a/b?x=1#h");
+     * console.log(parsed.pathname, parsed.query, parsed.hash);
+     * ```
+     * @since 0.0.0-alpha.11
+     */
+    parse(urlString: string, parseQueryString?: boolean, slashesDenoteHost?: boolean): this;
+    /**
+     * Serialize this legacy URL.
+     *
+     * @returns Serialized URL string.
+     * @throws {TypeError} when this object cannot be serialized.
+     * @example
+     * ```ts
+     * import { parse } from "node:url";
+     *
+     * console.log(parse("http://example.com/a").format());
+     * ```
+     * @since 0.0.0-alpha.11
+     */
+    format(): string;
+    /**
+     * Resolve `relative` against this URL.
+     *
+     * @param relative Relative or absolute URL string.
+     * @returns Resolved URL string.
+     * @throws {TypeError} with `code = "ERR_INVALID_ARG_TYPE"` when `relative` is not a string.
+     * @example
+     * ```ts
+     * import { parse } from "node:url";
+     *
+     * console.log(parse("http://example.com/a/b").resolve("c"));
+     * ```
+     * @since 0.0.0-alpha.11
+     */
+    resolve(relative: string): string;
+  }
+
+  /**
+   * Parse a URL with the legacy Node.js `url.parse` algorithm.
+   *
+   * Available in both `vjs` and `vjs-lite`, including `wasm32`. This is the
+   * legacy function, distinct from `URL.parse`.
+   *
+   * @param urlString URL string to parse.
+   * @param parseQueryString When true, `query` is a null-prototype object.
+   * @param slashesDenoteHost Treat protocol-relative `//host/path` as an authority.
+   * @returns Legacy {@link Url} object.
+   * @throws {TypeError} with `code = "ERR_INVALID_ARG_TYPE"` when `urlString` is not a string.
+   * @throws {RangeError} with `code = "ERR_OUT_OF_RANGE"` when `urlString` exceeds 64 KiB.
+   * @example
+   * ```ts
+   * import { parse } from "node:url";
+   *
+   * const relative = parse("/a/b?x=1#h");
+   * console.log(relative.pathname, relative.search, relative.hash);
+   * const hostRelative = parse("//example.com/path", false, true);
+   * console.log(hostRelative.hostname, hostRelative.pathname);
+   * ```
+   * @since 0.0.0-alpha.11
+   */
+  export function parse(urlString: string, parseQueryString?: boolean, slashesDenoteHost?: boolean): Url;
+
+  /**
+   * Serialize a WHATWG `URL` or a legacy URL object.
+   *
+   * Available in both `vjs` and `vjs-lite`, including `wasm32`. Only own
+   * properties of a legacy object are read.
+   *
+   * @param urlObject WHATWG `URL` or legacy URL object.
+   * @param options Optional WHATWG formatting flags.
+   * @returns Serialized URL string.
+   * @throws {TypeError} with `code = "ERR_INVALID_ARG_TYPE"` when `urlObject` is not a string or object.
+   * @example
+   * ```ts
+   * import { URL, format, parse } from "node:url";
+   *
+   * console.log(format(parse("http://example.com/a?x=1")));
+   * console.log(format(new URL("https://example.com/docs")));
+   * ```
+   * @since 0.0.0-alpha.11
+   */
+  export function format(
+    urlObject: URL | Url | Partial<UrlObject> | string,
+    options?: { auth?: boolean; fragment?: boolean; search?: boolean },
+  ): string;
+
+  /**
+   * Resolve `to` against `from` using legacy Node.js URL resolution.
+   *
+   * Available in both `vjs` and `vjs-lite`, including `wasm32`.
+   *
+   * @param from Base URL string.
+   * @param to Relative or absolute URL string.
+   * @returns Resolved URL string.
+   * @throws {TypeError} with `code = "ERR_INVALID_ARG_TYPE"` when `from` or `to` is not a string.
+   * @example
+   * ```ts
+   * import { resolve } from "node:url";
+   *
+   * console.log(resolve("http://example.com/a/b", "../c"));
+   * ```
+   * @since 0.0.0-alpha.11
+   */
+  export function resolve(from: string, to: string): string;
+
+  /**
    * Default export mirroring `node:url` named exports.
    *
    * @since 0.0.0-alpha.0
@@ -491,9 +696,17 @@ declare module "node:url" {
     URL: typeof URL;
     /** Mutable URL query string parameter collection class. @since 0.0.0-alpha.0 */
     URLSearchParams: typeof URLSearchParams;
+    /** Legacy URL parser. @since 0.0.0-alpha.11 */
+    parse: typeof parse;
+    /** Legacy and WHATWG URL serializer. @since 0.0.0-alpha.11 */
+    format: typeof format;
+    /** Legacy URL resolver. @since 0.0.0-alpha.11 */
+    resolve: typeof resolve;
+    /** Legacy `Url` constructor. @since 0.0.0-alpha.11 */
+    Url: typeof Url;
   };
   /**
-   * Default export object providing `{ fileURLToPath, pathToFileURL, URL, URLSearchParams }`.
+   * Default export object providing `{ fileURLToPath, pathToFileURL, URL, URLSearchParams, parse, format, resolve, Url }`.
    *
    * @since 0.0.0-alpha.0
    */

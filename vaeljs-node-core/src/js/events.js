@@ -76,13 +76,18 @@
         }
     }
 
-    class EventEmitter {
+    function initEventEmitter(self, options) {
+        self[kEvents] = new Map();
+        self[kMaxListeners] = undefined;
+        self[kCaptureRejections] = options && typeof options === "object" && options.captureRejections !== undefined
+            ? Boolean(options.captureRejections)
+            : captureRejectionsValue;
+        return self;
+    }
+
+    class EventEmitterImpl {
         constructor(options) {
-            this[kEvents] = new Map();
-            this[kMaxListeners] = undefined;
-            this[kCaptureRejections] = options && typeof options === "object" && options.captureRejections !== undefined
-                ? Boolean(options.captureRejections)
-                : captureRejectionsValue;
+            initEventEmitter(this, options);
         }
 
         setMaxListeners(n) {
@@ -239,6 +244,10 @@
             return events ? Array.from(events.keys()) : [];
         }
     }
+
+    const EventEmitter = installLegacyCallable("EventEmitter", EventEmitterImpl, (self, args) => {
+        initEventEmitter(self, args[0]);
+    });
 
     function makeAbortError(signal) {
         if (signal && signal.reason !== undefined) {
@@ -600,6 +609,27 @@
             };
         },
     });
+
+    // Effective `process.env` entries: host entries minus deletions, plus overrides.
+    // Called later by `parseChildArgs` so child processes see the same map reads and keys do.
+    function snapshotProcessEnv() {
+        const entries = [];
+        const seen = new Set();
+        const hostEntries = host.processEnvEntries();
+        for (let i = 0; i < hostEntries.length; i++) {
+            const pair = hostEntries[i];
+            const key = pair[0];
+            if (typeof key !== "string" || envDeleted.has(key)) continue;
+            const value = envOverrides.has(key) ? envOverrides.get(key) : pair[1];
+            entries.push([key, String(value)]);
+            seen.add(key);
+        }
+        for (const key of envOverrides.keys()) {
+            if (seen.has(key) || envDeleted.has(key)) continue;
+            entries.push([key, String(envOverrides.get(key))]);
+        }
+        return entries;
+    }
 
     function hrtime(prev) {
         let nanos = BigInt(host.processHrtimeNanos());

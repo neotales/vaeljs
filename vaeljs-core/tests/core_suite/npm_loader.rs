@@ -528,10 +528,14 @@ if (calc(10) !== 25) throw new Error("transitive npm calc failed");
             "cjs.js",
             r#"import x from "npm:cjs-only@^1.0.0"; console.log(x);"#,
         );
-        let err = Runtime::with_options(RuntimeOptions::new().with_npm_cache_dir(cache.path()))
-            .unwrap()
-            .run_file(&cjs_main)
-            .expect_err("CJS-only package must fail cleanly");
+        let err = Runtime::with_options(
+            RuntimeOptions::new()
+                .with_npm_cache_dir(cache.path())
+                .with_npm_cjs(false),
+        )
+        .unwrap()
+        .run_file(&cjs_main)
+        .expect_err("CJS-only package must fail cleanly when --no-npm-cjs");
         assert!(err.to_string().contains("CommonJS"), "{err}");
     }
 

@@ -44,8 +44,10 @@
 //! # Metadata and integrity
 //!
 //! Package metadata (`meta.json`) supplies published versions and yank state.
-//! Version metadata (`<version>_meta.json`) supplies the file manifest and
-//! normalized exports. The document has no package or version field, so it
+//! Version metadata (`<version>_meta.json`) supplies the file manifest,
+//! normalized exports, and optional `moduleGraph2`. A missing graph stays
+//! `None` so a single-file load can still parse the document; install refuses
+//! that absence. The document has no package or version field, so it
 //! cannot prove its own identity. [`VersionMetadata::parse`] therefore takes
 //! the [`PackageVersion`] the caller fetched it for and stores that binding;
 //! [`resolve_module`] rejects metadata whose binding does not match the version
@@ -70,6 +72,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use semver::{Version, VersionReq};
+
+pub use semver::Version as SemVerVersion;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -223,6 +227,26 @@ pub struct RemoteRegistry {
     remote: RemoteClient,
 }
 
+/// One registry document plus the exact bytes that were hashed.
+///
+/// The digest is SHA-256 of `bytes`, 64 lowercase hex. Callers that pin
+/// `metaSha256` or `versionMetaSha256` use this so the lockfile records the
+/// response that was parsed, without a second fetch.
+#[derive(Clone, Debug)]
+pub struct FetchedMetadata<T> {
+    /// Parsed document.
+    pub metadata: T,
+    /// Exact response body. Valid UTF-8; the parsed text is these bytes.
+    pub bytes: Vec<u8>,
+    /// SHA-256 of `bytes`, 64 lowercase hexadecimal characters.
+    pub sha256: String,
+}
+
+/// Lowercase hex SHA-256 of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    encode_hex(Sha256::digest(bytes).as_slice())
+}
+
 impl RemoteRegistry {
     /// Creates a registry over an existing remote client.
     ///
@@ -230,6 +254,27 @@ impl RemoteRegistry {
     /// deadline limits and its user-profile cache.
     pub fn new(remote: RemoteClient) -> Self {
         Self { remote }
+    }
+
+    /// Fetches `meta.json` once and returns the parsed document and its digest.
+    pub fn fetch_package_metadata(
+        &self,
+        package: &PackageId,
+    ) -> Result<FetchedMetadata<PackageMetadata>, RegistryError> {
+        let subject = package.to_string();
+        let bytes = self.fetch(package_metadata_url(package)?)?;
+        fetched_package(bytes, package, &subject)
+    }
+
+    /// Fetches `<version>_meta.json` once and returns the parsed document and
+    /// its digest.
+    pub fn fetch_version_metadata(
+        &self,
+        package: &PackageVersion,
+    ) -> Result<FetchedMetadata<VersionMetadata>, RegistryError> {
+        let subject = package.to_string();
+        let bytes = self.fetch(version_metadata_url(package)?)?;
+        fetched_version(bytes, package, &subject)
     }
 
     /// Fetches one registry document and returns its body.
@@ -386,6 +431,50 @@ fn registry_url(text: String, action: &str, subject: &str) -> Result<Url, Regist
 fn decode_text(bytes: Vec<u8>, action: &str, subject: &str) -> Result<String, RegistryError> {
     String::from_utf8(bytes).map_err(|_| {
         RegistryError::Unavailable(format!("the {action} for `{subject}` is not valid UTF-8"))
+    })
+}
+
+fn fetched_package(
+    bytes: Vec<u8>,
+    package: &PackageId,
+    subject: &str,
+) -> Result<FetchedMetadata<PackageMetadata>, RegistryError> {
+    let sha256 = sha256_hex(&bytes);
+    let text = decode_text(bytes.clone(), "package metadata", subject)?;
+    let metadata = PackageMetadata::parse(&text).map_err(|error| {
+        RegistryError::Unavailable(format!(
+            "the package metadata for `{subject}` is invalid: {error}"
+        ))
+    })?;
+    if metadata.package != *package {
+        return Err(RegistryError::Unavailable(format!(
+            "the registry returned metadata for `{}` when `{subject}` was requested",
+            metadata.package
+        )));
+    }
+    Ok(FetchedMetadata {
+        metadata,
+        bytes,
+        sha256,
+    })
+}
+
+fn fetched_version(
+    bytes: Vec<u8>,
+    package: &PackageVersion,
+    subject: &str,
+) -> Result<FetchedMetadata<VersionMetadata>, RegistryError> {
+    let sha256 = sha256_hex(&bytes);
+    let text = decode_text(bytes.clone(), "version metadata", subject)?;
+    let metadata = VersionMetadata::parse(&text, package.clone()).map_err(|error| {
+        RegistryError::Unavailable(format!(
+            "the version metadata for `{subject}` is invalid: {error}"
+        ))
+    })?;
+    Ok(FetchedMetadata {
+        metadata,
+        bytes,
+        sha256,
     })
 }
 
@@ -1026,6 +1115,30 @@ pub struct VersionMetadata {
     package_version: PackageVersion,
     manifest: BTreeMap<String, ManifestEntry>,
     exports: Option<BTreeMap<String, String>>,
+    /// `None` when the document omitted `moduleGraph2`. An empty object is
+    /// `Some` with no nodes, which is not the same as a missing graph.
+    module_graph2: Option<BTreeMap<String, ModuleGraphNode>>,
+}
+
+/// One `moduleGraph2` node. An empty registry object has no dependencies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleGraphNode {
+    /// Edges from this manifest path. Absent in the document means empty.
+    pub dependencies: Vec<ModuleGraphEdge>,
+}
+
+/// One `moduleGraph2` edge. `specifierRange` is ignored.
+///
+/// `dependency_type` is the JSON `type` field (`static`, `dynamic`, …).
+/// Install follows only `static` edges whose `specifier` is a string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleGraphEdge {
+    /// JSON `type`.
+    pub dependency_type: String,
+    /// JSON `kind`, when present (`import`, `export`, …).
+    pub kind: Option<String>,
+    /// Import specifier, when the registry emitted a string.
+    pub specifier: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1039,6 +1152,25 @@ struct RawVersionMetadata {
     manifest: BTreeMap<String, RawManifestEntry>,
     #[serde(default)]
     exports: Option<RawExports>,
+    #[serde(default)]
+    #[serde(rename = "moduleGraph2")]
+    module_graph2: Option<BTreeMap<String, RawModuleGraphNode>>,
+}
+
+#[derive(Deserialize)]
+struct RawModuleGraphNode {
+    #[serde(default)]
+    dependencies: Vec<RawModuleGraphEdge>,
+}
+
+#[derive(Deserialize)]
+struct RawModuleGraphEdge {
+    #[serde(rename = "type")]
+    dependency_type: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    specifier: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1154,16 +1286,46 @@ impl VersionMetadata {
             }
         };
 
+        let module_graph2 = match raw.module_graph2 {
+            None => None,
+            Some(nodes) => Some(parse_module_graph2(nodes)?),
+        };
+
         Ok(Self {
             package_version,
             manifest,
             exports,
+            module_graph2,
         })
     }
 
     /// Returns the package version this metadata was parsed for.
     pub fn package_version(&self) -> &PackageVersion {
         &self.package_version
+    }
+
+    /// Returns the normalized export map, when the document listed one.
+    pub fn exports(&self) -> Option<&BTreeMap<String, String>> {
+        self.exports.as_ref()
+    }
+
+    /// Returns `moduleGraph2` when the document included the field.
+    ///
+    /// `None` means the field was absent. Install must fail closed on `None`.
+    /// An empty object is `Some` and is not treated as missing.
+    pub fn module_graph2(&self) -> Option<&BTreeMap<String, ModuleGraphNode>> {
+        self.module_graph2.as_ref()
+    }
+
+    /// Returns the manifest SHA-256 as 64 lowercase hex, without the `sha256-`
+    /// prefix stored in the registry document.
+    pub fn file_sha256_hex(&self, path: &str) -> Result<String, Error> {
+        validate_manifest_path(path).map_err(Error::Manifest)?;
+        let entry = self
+            .manifest
+            .get(path)
+            .ok_or_else(|| Error::Manifest(format!("`{path}` is not listed in the manifest")))?;
+        Ok(encode_hex(&entry.checksum))
     }
 
     /// Resolves an export key to its manifest entry.
@@ -1321,6 +1483,99 @@ pub fn resolve_module(
         yanked: selected.yanked,
         target,
     })
+}
+
+fn parse_module_graph2(
+    nodes: BTreeMap<String, RawModuleGraphNode>,
+) -> Result<BTreeMap<String, ModuleGraphNode>, Error> {
+    if nodes.len() > MAX_MANIFEST_ENTRIES {
+        return Err(Error::Metadata(format!(
+            "moduleGraph2 lists {} files, over the {MAX_MANIFEST_ENTRIES}-file limit",
+            nodes.len()
+        )));
+    }
+    let mut graph = BTreeMap::new();
+    let mut edges = 0usize;
+    for (path, node) in nodes {
+        validate_manifest_path(&path).map_err(Error::Metadata)?;
+        const MAX_EDGES_PER_NODE: usize = 1_024;
+        const MAX_GRAPH_EDGES: usize = MAX_MANIFEST_ENTRIES * 8;
+        if node.dependencies.len() > MAX_EDGES_PER_NODE {
+            return Err(Error::Metadata(format!(
+                "moduleGraph2 node `{path}` lists {} edges, over the {MAX_EDGES_PER_NODE}-edge limit",
+                node.dependencies.len()
+            )));
+        }
+        edges = edges.saturating_add(node.dependencies.len());
+        if edges > MAX_GRAPH_EDGES {
+            return Err(Error::Metadata(format!(
+                "moduleGraph2 lists more than {MAX_GRAPH_EDGES} edges"
+            )));
+        }
+        let dependencies = node
+            .dependencies
+            .into_iter()
+            .map(|edge| ModuleGraphEdge {
+                dependency_type: edge.dependency_type.unwrap_or_default(),
+                kind: edge.kind,
+                specifier: edge.specifier,
+            })
+            .collect();
+        graph.insert(path, ModuleGraphNode { dependencies });
+    }
+    Ok(graph)
+}
+
+/// Resolves a relative specifier against a manifest path.
+///
+/// `current` is a leading-`/` manifest path. `specifier` is `./…` or `../…`.
+/// The result is a leading-`/` path that does not escape the package root.
+/// The caller checks that the path is listed in the manifest.
+pub fn resolve_relative_manifest_path(current: &str, specifier: &str) -> Result<String, String> {
+    validate_manifest_path(current)?;
+    if specifier.starts_with('/') {
+        validate_manifest_path(specifier)?;
+        return Ok(specifier.to_owned());
+    }
+    if !(specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || specifier == "."
+        || specifier == "..")
+    {
+        return Err("the specifier is not a relative manifest path".to_owned());
+    }
+    if specifier
+        .chars()
+        .any(|character| matches!(character, '%' | '\\' | '?' | '#') || character.is_control())
+    {
+        return Err("the relative specifier contains a character that is not accepted".to_owned());
+    }
+    let dir = current.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+    let mut stack: Vec<&str> = if dir.is_empty() {
+        Vec::new()
+    } else {
+        dir.trim_start_matches('/')
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .collect()
+    };
+    for segment in specifier.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if stack.pop().is_none() {
+                    return Err("the relative import leaves the package".to_owned());
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        return Err("the relative import names no file".to_owned());
+    }
+    let path = format!("/{}", stack.join("/"));
+    validate_manifest_path(&path)?;
+    Ok(path)
 }
 
 fn validate_scope(scope: &str) -> Result<(), String> {

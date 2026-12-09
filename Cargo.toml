@@ -68,7 +68,13 @@ cbc = { version = "0.2.1", default-features = false, features = ["block-padding"
 # reviewed `sha2` version.
 bcrypt = { version = "0.19.3" }
 deno_ast = { version = "0.53.3", default-features = false, features = ["type_strip"] }
+# Stay on 0.413.0. `deno_core` 0.414.0 depends on `deno_v8` 0.6.0, which requires
+# `v8` 158.0.0. This workspace's `RUSTY_V8_ARCHIVE` is the 150.4.0
+# `librusty_v8` archive used by `deno_v8` 0.5.0. Moving V8 would miss that
+# cache and risk a second `v8` version under `deny.toml` `multiple-versions = "deny"`.
 deno_core = "0.413.0"
+# Floor stays 0.7. `deno_core` 0.413.0 exact-pins `deno_error` 0.7.1, so
+# 0.7.2/0.7.3 cannot be selected without a duplicate version.
 deno_error = "0.7"
 dom_query = "0.30.0"
 # Engine-neutral Vael built-in source and metadata. Shared by the V8 and QuickJS
@@ -104,8 +110,10 @@ vaeljs-remote = { version = "=0.0.0-alpha.11", path = "vaeljs-remote" }
 # (`archive`, `crypto`, `exec`, `fetch`, `fs`, `http`, `os`, `ssh`, `template`).
 vaeljs-std = { version = "=0.0.0-alpha.11", path = "vaeljs-std", default-features = false }
 base64 = "0.23.1"
-crc32fast = "1.5.5"
+crc32fast = "1.5.6"
 flate2 = "1.1.11"
+# Pure-Rust Brotli (no C/`-sys`). `std` enables `CompressorWriter` / `DecompressorWriter`.
+brotli = { version = "9.1.5", default-features = false, features = ["std"] }
 indexmap = { version = "2.14.2", features = ["serde"] }
 libc = "0.2.191"
 # Shell-style test-file expansion for `vjs test`. The crate is already in the
@@ -151,18 +159,18 @@ neotales-ssh = "=0.0.0-alpha.5"
 neotales-keepass = "=0.0.0-alpha.6"
 # Driver-neutral contract and pure-Rust providers, published from neotales/rs-db.
 # All are alpha releases of the same version, so they are pinned exactly.
-neotales-dbapi = "=0.0.0-alpha.3"
-neotales-dbapi-sqlite = "=0.0.0-alpha.3"
-neotales-dbapi-postgres = "=0.0.0-alpha.3"
-neotales-dbapi-mysql = "=0.0.0-alpha.3"
-neotales-dbapi-mariadb = "=0.0.0-alpha.3"
-neotales-dbapi-mssql = "=0.0.0-alpha.3"
-neotales-migration = "=0.0.0-alpha.3"
-neotales-migration-sqlite = "=0.0.0-alpha.3"
-neotales-migration-postgres = "=0.0.0-alpha.3"
-neotales-migration-mysql = "=0.0.0-alpha.3"
-neotales-migration-mariadb = "=0.0.0-alpha.3"
-neotales-migration-mssql = "=0.0.0-alpha.3"
+neotales-dbapi = "=0.0.0-alpha.4"
+neotales-dbapi-sqlite = "=0.0.0-alpha.4"
+neotales-dbapi-postgres = "=0.0.0-alpha.4"
+neotales-dbapi-mysql = "=0.0.0-alpha.4"
+neotales-dbapi-mariadb = "=0.0.0-alpha.4"
+neotales-dbapi-mssql = "=0.0.0-alpha.4"
+neotales-migration = "=0.0.0-alpha.4"
+neotales-migration-sqlite = "=0.0.0-alpha.4"
+neotales-migration-postgres = "=0.0.0-alpha.4"
+neotales-migration-mysql = "=0.0.0-alpha.4"
+neotales-migration-mariadb = "=0.0.0-alpha.4"
+neotales-migration-mssql = "=0.0.0-alpha.4"
 # Pure Go text/template engine and deterministic Sprig helper library. Both are
 # alpha releases with unstable Rust APIs, so they are pinned exactly.
 neotales-gotmpl = "=0.0.0-alpha.1"
@@ -172,8 +180,14 @@ neotales-sprig = "=0.0.0-alpha.1"
 # Pure environment and dotenv primitives used by `vael:env` and `vael:dotenv`.
 neotales-dotenv = "=0.0.0-alpha.1"
 neotales-env = "=0.0.0-alpha.1"
+# Script runner for `vjs tasks`. Exact pins so a later alpha cannot ride in on
+# the published caret requirements of `neotales-exec-script`.
+neotales-exec-script = "=0.0.0-alpha.6"
+neotales-exec = "=0.0.0-alpha.6"
+neotales-args = "=0.0.0-alpha.1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net", "sync", "signal"] }
+# Stay on the 0.23 line. `0.24.0-dev.*` is a prerelease, not a compatible bump.
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1.16.0"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
@@ -184,11 +198,14 @@ tempfile = "3"
 # CSPRNG fails, so `vael:uuid` feeds its own fallible `getrandom` bytes to
 # `uuid::Builder` instead and never takes that path. The `v4` and `v7` features
 # are therefore deliberately not enabled. This is the version already present
-# in the lockfile through `deno_ast`, so adding it does not pull a second major.
-uuid = { version = "1.26.1", default-features = false, features = ["std"] }
+# in the lockfile through `deno_ast`, so this floor stays on the 1.x line and
+# does not pull a second major. 1.29.3 is the latest 1.x release.
+uuid = { version = "1.29.3", default-features = false, features = ["std"] }
 # HTTPS module loading. `ureq` is a blocking client over `rustls`; only the
 # `tls` feature is enabled, so it uses the bundled `webpki-roots` store and no
 # native certificate store, decompression, cookie jar, or environment proxy.
+# Stay on 2.12.1. ureq 3.x is a breaking client rewrite; `vaeljs-remote` and
+# `vaeljs-std` fetch are not being rewritten in this dependency bump.
 ureq = { version = "2.12.1", default-features = false, features = ["tls"] }
 url = "2"
 # Unicode General_Category lookup for `vaeljs-builtins::chars`. The crate ships

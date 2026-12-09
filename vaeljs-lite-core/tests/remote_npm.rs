@@ -874,6 +874,7 @@ if (
             let br1 = Arc::clone(&bad_routes);
             let cjs_err = Runtime::with_options_and_transport(
                 RuntimeOptions::new()
+                    .with_npm_cjs(false)
                     .with_remote(RemoteOptions::new().with_cache_dir(cache.path())),
                 move |url, _, _, _| {
                     br1.get(url)

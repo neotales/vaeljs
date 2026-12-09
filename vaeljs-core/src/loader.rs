@@ -73,6 +73,8 @@ use crate::npm_loader::{NpmLoader, NpmOptions, NpmReferrerAction};
 use crate::typescript;
 #[cfg(feature = "npm")]
 use std::path::PathBuf;
+#[cfg(feature = "npm")]
+use vaeljs_manifest::GithubPackageSpecifier;
 use vaeljs_manifest::{ImportResolver, NormalizedSpecifier, ResolvedImport};
 use vaeljs_module_policy::host::HostModule;
 use vaeljs_remote::RemoteClient;
@@ -217,8 +219,9 @@ pub(crate) struct FileModuleLoader {
     remote: Option<RemoteClient>,
     import_resolver: Option<ImportResolver>,
     #[cfg(feature = "npm")]
-    npm: NpmLoader,
+    npm: std::rc::Rc<NpmLoader>,
     node_compat: bool,
+    bare_node_specifiers: bool,
     host_modules: HostModuleTable,
     /// A remote entry module prepared before loading starts.
     ///
@@ -227,6 +230,8 @@ pub(crate) struct FileModuleLoader {
     /// source to the module map, which registers the module under its final
     /// URL and aliases the requested URL to it.
     entry: RefCell<Option<PreparedEntry>>,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    cjs_minted: RefCell<Option<Rc<RefCell<std::collections::HashSet<String>>>>>,
     /// Observes the requested and final URLs of a remote module before it is
     /// registered.
     ///
@@ -256,18 +261,21 @@ impl FileModuleLoader {
     ) -> Self {
         Self {
             #[cfg(feature = "npm")]
-            npm: NpmLoader::new(
+            npm: std::rc::Rc::new(NpmLoader::new(
                 NpmOptions::default(),
                 remote.clone(),
                 None,
                 import_resolver.as_ref().map(|r| r.root_dir().to_path_buf()),
-            ),
+            )),
             remote,
             import_resolver,
             node_compat: true,
+            bare_node_specifiers: false,
             host_modules: HostModuleTable::default(),
             entry: RefCell::new(None),
             final_url_observer: RefCell::new(None),
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            cjs_minted: RefCell::new(None),
         }
     }
 
@@ -280,22 +288,56 @@ impl FileModuleLoader {
         npm_options: NpmOptions,
     ) -> Self {
         let manifest_root = import_resolver.as_ref().map(|r| r.root_dir().to_path_buf());
-        let npm = NpmLoader::new(npm_options, remote.clone(), remote_cache_dir, manifest_root);
+        let npm = std::rc::Rc::new(NpmLoader::new(
+            npm_options,
+            remote.clone(),
+            remote_cache_dir,
+            manifest_root,
+        ));
         Self {
             remote,
             import_resolver,
             npm,
             node_compat: true,
+            bare_node_specifiers: false,
             host_modules: HostModuleTable::default(),
             entry: RefCell::new(None),
             final_url_observer: RefCell::new(None),
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            cjs_minted: RefCell::new(None),
         }
+    }
+
+    /// Records CJS facade URLs minted by this isolate's loader.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    pub(crate) fn set_cjs_minted(&self, minted: Rc<RefCell<std::collections::HashSet<String>>>) {
+        *self.cjs_minted.borrow_mut() = Some(minted);
     }
 
     /// Configures whether canonical `node:*` compatibility modules resolve.
     pub(crate) fn with_node_compat(mut self, enabled: bool) -> Self {
         self.node_compat = enabled;
         self
+    }
+
+    /// Allows local `file:` modules to resolve bare Node builtin names.
+    pub(crate) fn with_bare_node_specifiers(mut self, enabled: bool) -> Self {
+        self.bare_node_specifiers = enabled;
+        self
+    }
+
+    /// Enables or disables CommonJS facades for `npm:` loads.
+    #[cfg(feature = "npm")]
+    pub(crate) fn set_npm_cjs(&mut self, enabled: bool) {
+        if let Some(npm) = std::rc::Rc::get_mut(&mut self.npm) {
+            npm.set_npm_cjs(enabled);
+        }
+    }
+
+    /// Shared npm loader handle for the CommonJS host.
+    #[cfg(feature = "npm")]
+    pub(crate) fn npm_handle(&self) -> std::rc::Rc<NpmLoader> {
+        std::rc::Rc::clone(&self.npm)
     }
 
     /// Attaches validated embedder [`HostModule`]s to this loader.
@@ -342,6 +384,205 @@ impl FileModuleLoader {
                 referrer,
             ))),
         }
+    }
+
+    /// Resolves a pinned `jsr:` specifier from `vael.lock` without a remote client.
+    #[cfg(feature = "npm")]
+    fn resolve_locked_jsr_root(&self, specifier: &str, referrer: &str) -> ModuleResolveResponse {
+        let lockfile = match self.npm.lockfile_for_jsr(referrer) {
+            Ok(lockfile) => lockfile,
+            Err(reason) => {
+                return Err(JsErrorBox::generic(with_referrer(
+                    format!(
+                        "cannot resolve `{}`: {reason}",
+                        display_specifier(specifier)
+                    ),
+                    referrer,
+                )));
+            }
+        };
+        let Some(lockfile) = lockfile else {
+            return Err(missing_pin_error(specifier, referrer));
+        };
+        match vaeljs_npm::resolve_locked_specifier(&lockfile, specifier) {
+            Ok(module) => self.finish_locked_jsr(&module, referrer),
+            Err(vaeljs_npm::LockedJsrError::MissingPin) => {
+                Err(missing_pin_error(specifier, referrer))
+            }
+            Err(error) => Err(JsErrorBox::generic(with_referrer(
+                format!("cannot resolve `{}`: {error}", display_specifier(specifier)),
+                referrer,
+            ))),
+        }
+    }
+
+    /// Resolves an import from a locked JSR module without a remote client.
+    #[cfg(feature = "npm")]
+    fn resolve_locked_jsr_child(&self, specifier: &str, referrer: &str) -> ModuleResolveResponse {
+        let lockfile = match self.npm.lockfile_for_jsr(referrer) {
+            Ok(Some(lockfile)) => lockfile,
+            Ok(None) => return Err(missing_pin_error(specifier, referrer)),
+            Err(reason) => {
+                return Err(JsErrorBox::generic(with_referrer(
+                    format!(
+                        "cannot resolve `{}`: {reason}",
+                        display_specifier(specifier)
+                    ),
+                    referrer,
+                )));
+            }
+        };
+        match vaeljs_npm::resolve_locked_import(&lockfile, referrer, specifier) {
+            Ok(vaeljs_npm::LockedJsrImport::Jsr(module)) => {
+                self.finish_locked_jsr(&module, referrer)
+            }
+            Ok(vaeljs_npm::LockedJsrImport::Npm(npm_spec)) => {
+                if !self.npm.is_enabled() {
+                    return Err(JsErrorBox::generic(with_referrer(
+                        format!(
+                            "cannot resolve `{}`: npm module resolution is disabled (--no-npm)",
+                            display_specifier(&npm_spec)
+                        ),
+                        referrer,
+                    )));
+                }
+                let Some(dir) = self.npm.jsr_project_dir() else {
+                    return Err(missing_pin_error(&npm_spec, referrer));
+                };
+                let anchor = dir.join("vael.jsonc");
+                let file_referrer = Url::from_file_path(&anchor).unwrap_or_else(|_| {
+                    Url::from_file_path(dir.join("package.json")).unwrap_or_else(|_| {
+                        Url::parse("file:///vael.jsonc").expect("static file URL")
+                    })
+                });
+                self.resolve_npm(&npm_spec, file_referrer.as_str())
+            }
+            Ok(vaeljs_npm::LockedJsrImport::Node) => Err(JsErrorBox::generic(with_referrer(
+                format!(
+                    "cannot resolve `{}`: {}",
+                    display_specifier(specifier),
+                    self.node_unsupported_reason()
+                ),
+                referrer,
+            ))),
+            Err(vaeljs_npm::LockedJsrError::MissingPin) => {
+                Err(missing_pin_error(specifier, referrer))
+            }
+            Err(error) => Err(JsErrorBox::generic(with_referrer(
+                format!("cannot resolve `{}`: {error}", display_specifier(specifier)),
+                referrer,
+            ))),
+        }
+    }
+
+    #[cfg(feature = "npm")]
+    fn finish_locked_jsr(
+        &self,
+        module: &vaeljs_npm::LockedJsrModule,
+        referrer: &str,
+    ) -> ModuleResolveResponse {
+        self.npm.remember_locked_jsr(&module.canonical_url);
+        Url::parse(&module.canonical_url).map_err(|error| {
+            JsErrorBox::generic(with_referrer(
+                format!("cannot resolve `{}`: {error}", module.canonical_url),
+                referrer,
+            ))
+        })
+    }
+
+    /// Loads a canonical JSR URL from the CAS when this runtime resolved it as locked.
+    #[cfg(feature = "npm")]
+    fn load_locked_jsr(&self, url: &Url) -> ModuleLoadResponse {
+        let display = display_url(url);
+        let loaded = (|| -> Result<Vec<u8>, String> {
+            let lockfile = self
+                .npm
+                .lockfile_for_jsr(url.as_str())?
+                .ok_or_else(missing_jsr_pin_message)?;
+            let cas = self.npm.cas_for_jsr()?;
+            vaeljs_npm::load_locked_url(&lockfile, &cas, url.as_str())
+                .map_err(|error| error.to_string())
+        })();
+        let bytes = match loaded {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                    "cannot load {display}: {reason}"
+                ))));
+            }
+        };
+        let format = match module_format(Path::new(url.path())) {
+            Ok(format) => format,
+            Err(reason) => {
+                return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                    "cannot load {display}: {reason}"
+                ))));
+            }
+        };
+        let code = match format {
+            ModuleFormat::JavaScript => ModuleSourceCode::Bytes(bytes.into_boxed_slice().into()),
+            ModuleFormat::TypeScript => {
+                let text = match String::from_utf8(bytes) {
+                    Ok(text) => text,
+                    Err(_) => {
+                        return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                            "cannot load {display}: the TypeScript file is not valid UTF-8"
+                        ))));
+                    }
+                };
+                match typescript::strip(url, text) {
+                    Ok(stripped) => ModuleSourceCode::String(stripped.into()),
+                    Err(reason) => {
+                        return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                            "cannot load {display}: {reason}"
+                        ))));
+                    }
+                }
+            }
+        };
+        ModuleLoadResponse::Sync(Ok(ModuleSource::new(
+            ModuleType::JavaScript,
+            code,
+            url,
+            None,
+        )))
+    }
+
+    /// Returns verified CAS bytes for a pinned JSR URL, if a pin exists.
+    ///
+    /// `Ok(None)` means there is no pin. Integrity and absence errors are `Err`
+    /// so a remote-on caller can refetch once instead of accepting the disk bytes.
+    #[cfg(feature = "npm")]
+    pub(crate) fn locked_jsr_bytes(&self, url: &Url) -> Result<Option<Vec<u8>>, String> {
+        let Some(lockfile) = self.npm.lockfile_for_jsr(url.as_str())? else {
+            return Ok(None);
+        };
+        let cas = self.npm.cas_for_jsr()?;
+        match vaeljs_npm::load_locked_url(&lockfile, &cas, url.as_str()) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(vaeljs_npm::LockedJsrError::MissingPin) => Ok(None),
+            Err(vaeljs_npm::LockedJsrError::Other(reason))
+                if reason.contains("not in the locked file map") =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    #[cfg(feature = "npm")]
+    pub(crate) fn jsr_refetch_allowed(&self) -> bool {
+        self.remote.is_some() && !self.npm.npm_offline() && !self.npm.npm_frozen()
+    }
+
+    /// Returns whether a configured remote client must not be used for JSR.
+    ///
+    /// A runtime with `--allow-remote` plus `--offline` or `--frozen-lockfile`
+    /// has a remote client and must fail closed. Unit tests inject a registry
+    /// without a remote client; those still resolve through that registry.
+    #[cfg(feature = "npm")]
+    pub(crate) fn jsr_network_blocked(&self) -> bool {
+        self.remote.is_some() && !self.jsr_refetch_allowed()
     }
 
     /// Consults `import_resolver` for a local `file:` referrer.
@@ -400,6 +641,20 @@ impl FileModuleLoader {
                         referrer,
                     )))),
                 },
+                NormalizedSpecifier::GithubPackage(package) => {
+                    #[cfg(feature = "npm")]
+                    {
+                        Some(self.resolve_github_package(&package, None, referrer))
+                    }
+                    #[cfg(not(feature = "npm"))]
+                    {
+                        let _ = package;
+                        Some(Err(JsErrorBox::generic(with_referrer(
+                            "github package loading requires the npm feature".to_owned(),
+                            referrer,
+                        ))))
+                    }
+                }
                 NormalizedSpecifier::Gh(gh) => match Url::parse(&gh.canonical()) {
                     Ok(url) => Some(self.resolve_https(url)),
                     Err(error) => Some(Err(JsErrorBox::generic(with_referrer(
@@ -408,13 +663,18 @@ impl FileModuleLoader {
                     )))),
                 },
                 NormalizedSpecifier::Jsr(jsr) => {
+                    #[cfg(feature = "npm")]
+                    if self.remote.is_none() {
+                        return Some(self.resolve_locked_jsr_root(&jsr.canonical(), referrer));
+                    }
                     let reason = self
                         .unsupported_specifier(&jsr.canonical(), referrer)
                         .unwrap_or_else(|| {
                             with_referrer(
                                 format!(
-                                    "cannot resolve `{}`: jsr: modules require remote module loading",
-                                    jsr.canonical()
+                                    "cannot resolve `{}`: {}",
+                                    jsr.canonical(),
+                                    missing_jsr_pin_message()
                                 ),
                                 referrer,
                             )
@@ -603,6 +863,25 @@ impl FileModuleLoader {
                 referrer,
             ))
         })?;
+        #[cfg(feature = "node-compat")]
+        if self.node_compat
+            && is_bare_node_candidate(specifier)
+            && is_known_bare_node_module(specifier)
+            && let Ok(false) = self.npm.referrer_declares_package(&referrer_url, specifier)
+        {
+            let node_spec = format!("node:{specifier}");
+            if let Some(canonical) = crate::node_compat::resolve_specifier(&node_spec) {
+                return builtin_url(canonical);
+            }
+            return Err(JsErrorBox::generic(with_referrer(
+                format!(
+                    "cannot resolve `{}`: {}",
+                    display_specifier(&node_spec),
+                    self.node_unsupported_reason()
+                ),
+                referrer,
+            )));
+        }
         match self.npm.resolve_from_npm_referrer(&referrer_url, specifier) {
             Ok(NpmReferrerAction::ResolvedUrl(url)) => Ok(url),
             Ok(NpmReferrerAction::DelegateVaelBuiltin(canonical_or_spec)) => {
@@ -674,6 +953,21 @@ impl ModuleLoader for FileModuleLoader {
     ) -> ModuleResolveResponse {
         // 0. Internal `vael-host-native:*` modules: strictly locked to their
         // owning `HostModule` wrapper referrer.
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        if specifier == crate::npm_cjs::RUNTIME_SPECIFIER
+            || specifier.eq_ignore_ascii_case(crate::npm_cjs::RUNTIME_SPECIFIER)
+        {
+            if crate::npm_cjs::runtime_referrer_allowed(referrer) {
+                return dynamic_builtin_url(crate::npm_cjs::RUNTIME_SPECIFIER);
+            }
+            return Err(JsErrorBox::generic(with_referrer(
+                format!(
+                    "access denied for `{}`: internal CommonJS runtime may only be imported from npm: packages",
+                    display_specifier(specifier)
+                ),
+                referrer,
+            )));
+        }
         if is_native_host_scheme_ci(specifier) {
             if let Some(entry) = self.host_modules.find_native(specifier)
                 && referrer == entry.specifier
@@ -729,6 +1023,16 @@ impl ModuleLoader for FileModuleLoader {
         if is_npm_referrer(referrer) {
             return self.resolve_from_npm_referrer(specifier, referrer);
         }
+        #[cfg(feature = "npm")]
+        if is_github_pkg_referrer(referrer) {
+            return self.resolve_from_github_pkg(specifier, referrer);
+        }
+        if is_user_github_pkg(specifier) {
+            return Err(JsErrorBox::generic(with_referrer(
+                "github-pkg: URLs are internal and cannot be imported".to_owned(),
+                referrer,
+            )));
+        }
 
         // 2b. Non-override embedder `HostModule`s (checked before `vael.jsonc`
         // and `package.json` so manifests cannot shadow host modules).
@@ -776,6 +1080,44 @@ impl ModuleLoader for FileModuleLoader {
             }
         }
 
+        // 5b. Opt-in bare Node builtins for local `file:` modules (Phase 2b).
+        #[cfg(feature = "node-compat")]
+        if self.bare_node_specifiers
+            && self.node_compat
+            && is_file_referrer(referrer)
+            && vaeljs_node_core::canonical::is_known_bare_node_module(specifier)
+        {
+            let node_spec = format!("node:{specifier}");
+            if let Some(canonical) = crate::node_compat::resolve_specifier(&node_spec) {
+                return builtin_url(canonical);
+            }
+            return Err(JsErrorBox::generic(with_referrer(
+                format!(
+                    "cannot resolve `{}`: {}",
+                    display_specifier(&node_spec),
+                    self.node_unsupported_reason()
+                ),
+                referrer,
+            )));
+        }
+
+        #[cfg(feature = "npm")]
+        if GithubPackageSpecifier::is_package_form(specifier) {
+            return match GithubPackageSpecifier::parse(specifier) {
+                Ok(package) => self.resolve_github_package(&package, None, referrer),
+                Err(error) => Err(JsErrorBox::generic(with_referrer(
+                    error.to_string(),
+                    referrer,
+                ))),
+            };
+        }
+        #[cfg(feature = "npm")]
+        if let Some(resolver) = &self.import_resolver
+            && let Some((package, subpath)) = resolver.github_package_import(specifier)
+        {
+            return self.resolve_github_package(&package, subpath.as_deref(), referrer);
+        }
+
         // 6. `gh:` / `github:` / `https:` / local files.
         // `gh:` and `github:` are not a transport of their own: they name one
         // credential-free raw HTTPS URL. Resolving them here, before the
@@ -794,6 +1136,10 @@ impl ModuleLoader for FileModuleLoader {
         if let Ok(base) = Url::parse(referrer)
             && base.scheme() == "https"
         {
+            #[cfg(feature = "npm")]
+            if self.remote.is_none() && vaeljs_npm::is_jsr_module_url(referrer) {
+                return self.resolve_locked_jsr_child(specifier, referrer);
+            }
             if self.remote.is_none() {
                 return Err(JsErrorBox::generic(
                     "remote module loading is disabled; create the Runtime with remote loading enabled"
@@ -801,6 +1147,10 @@ impl ModuleLoader for FileModuleLoader {
                 ));
             }
             return self.resolve_from_remote(specifier, referrer, &base);
+        }
+        #[cfg(feature = "npm")]
+        if self.remote.is_none() && specifier.starts_with("jsr:") {
+            return self.resolve_locked_jsr_root(specifier, referrer);
         }
 
         if let Ok(url) = Url::parse(specifier) {
@@ -828,9 +1178,34 @@ impl ModuleLoader for FileModuleLoader {
         options: ModuleLoadOptions,
     ) -> ModuleLoadResponse {
         let display = display_url(module_specifier);
-        if let Some(reason) = unsupported_module_type(&options.requested_module_type) {
+        #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+        let allow_npm_json = self.npm.npm_cjs()
+            && module_specifier.scheme() == "npm"
+            && matches!(options.requested_module_type, RequestedModuleType::Json);
+        #[cfg(not(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32"))))]
+        let allow_npm_json = false;
+        if !allow_npm_json
+            && let Some(reason) = unsupported_module_type(&options.requested_module_type)
+        {
             return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
                 "cannot load {display}: {reason}"
+            ))));
+        }
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        if module_specifier.as_str() == crate::npm_cjs::RUNTIME_SPECIFIER {
+            let referrer_ok = maybe_referrer.is_some_and(|referrer| {
+                crate::npm_cjs::runtime_referrer_allowed(referrer.specifier.as_str())
+            });
+            if referrer_ok {
+                return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
+                    ModuleType::JavaScript,
+                    ModuleSourceCode::String(crate::npm_cjs::runtime_module_source().into()),
+                    module_specifier,
+                    None,
+                )));
+            }
+            return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                "cannot load {display}: access denied for internal CommonJS runtime"
             ))));
         }
         if is_native_host_scheme_ci(module_specifier.as_str()) {
@@ -883,7 +1258,15 @@ impl ModuleLoader for FileModuleLoader {
         if module_specifier.scheme() == "npm" {
             return self.load_npm(module_specifier);
         }
+        #[cfg(feature = "npm")]
+        if module_specifier.scheme() == "github-pkg" {
+            return self.load_github_pkg(module_specifier);
+        }
         if module_specifier.scheme() == "https" {
+            #[cfg(feature = "npm")]
+            if self.remote.is_none() && self.npm.is_locked_jsr_url(module_specifier.as_str()) {
+                return self.load_locked_jsr(module_specifier);
+            }
             if let Some(entry) = self.take_entry(module_specifier) {
                 if let Err(reason) = self.observe_final_url(module_specifier, &entry.found) {
                     return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
@@ -1018,8 +1401,143 @@ impl FileModuleLoader {
     }
 
     #[cfg(feature = "npm")]
+    fn resolve_github_package(
+        &self,
+        package: &GithubPackageSpecifier,
+        subpath: Option<&str>,
+        referrer: &str,
+    ) -> ModuleResolveResponse {
+        let manifest_root = self.npm.manifest_root();
+        let allow_fetch = self.remote.is_some() && self.npm.github_fetch_allowed();
+        match crate::github_pkg_loader::resolve_package(
+            package,
+            subpath,
+            manifest_root,
+            referrer,
+            self.npm.cache_root(),
+            self.remote.as_ref(),
+            allow_fetch,
+        ) {
+            Ok(url) => Ok(url),
+            Err(reason) => Err(JsErrorBox::generic(with_referrer(
+                format!(
+                    "cannot resolve `{}`: {reason}",
+                    display_specifier(package.canonical())
+                ),
+                referrer,
+            ))),
+        }
+    }
+
+    #[cfg(feature = "npm")]
+    fn resolve_from_github_pkg(&self, specifier: &str, referrer: &str) -> ModuleResolveResponse {
+        if is_user_github_pkg(specifier) {
+            return Err(JsErrorBox::generic(with_referrer(
+                "a GitHub package import cannot leave the locked package".to_owned(),
+                referrer,
+            )));
+        }
+        let classified = match crate::github_pkg_loader::classify_import(
+            specifier,
+            referrer,
+            self.npm.manifest_root(),
+        ) {
+            Ok(classified) => classified,
+            Err(reason) => return Err(JsErrorBox::generic(with_referrer(reason, referrer))),
+        };
+        match classified {
+            vaeljs_npm::GithubPkgImport::Relative(raw) => Url::parse(&raw)
+                .map_err(|err| JsErrorBox::generic(with_referrer(err.to_string(), referrer))),
+            vaeljs_npm::GithubPkgImport::Node(node_spec) => {
+                #[cfg(feature = "node-compat")]
+                if self.node_compat
+                    && let Some(canonical) = crate::node_compat::resolve_specifier(&node_spec)
+                {
+                    return builtin_url(canonical);
+                }
+                Err(JsErrorBox::generic(with_referrer(
+                    format!(
+                        "cannot resolve `{}`: {}",
+                        display_specifier(&node_spec),
+                        self.node_unsupported_reason()
+                    ),
+                    referrer,
+                )))
+            }
+            vaeljs_npm::GithubPkgImport::Npm {
+                package_key,
+                subpath,
+            } => {
+                let Some(lock_dir) = self.npm.manifest_root() else {
+                    return Err(JsErrorBox::generic(with_referrer(
+                        "a GitHub package import cannot leave the locked package".to_owned(),
+                        referrer,
+                    )));
+                };
+                self.npm
+                    .resolve_pinned_npm_key(&package_key, subpath.as_deref(), lock_dir)
+                    .map_err(|reason| JsErrorBox::generic(with_referrer(reason, referrer)))
+            }
+        }
+    }
+
+    #[cfg(feature = "npm")]
+    fn load_github_pkg(&self, module_specifier: &Url) -> ModuleLoadResponse {
+        let display = display_url(module_specifier);
+        let Some(cache_root) = self.npm.cache_root() else {
+            return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                "cannot load {display}: no CAS cache directory is configured"
+            ))));
+        };
+        let loaded = match crate::github_pkg_loader::load_verified(
+            module_specifier,
+            cache_root,
+            self.npm.manifest_root(),
+        ) {
+            Ok(loaded) => loaded,
+            Err(reason) => {
+                return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                    "cannot load {display}: {reason}"
+                ))));
+            }
+        };
+        let (bytes, format) = loaded;
+        let source = match format {
+            ModuleFormat::JavaScript => ModuleSourceCode::Bytes(bytes.into_boxed_slice().into()),
+            ModuleFormat::TypeScript => {
+                let code = match String::from_utf8(bytes) {
+                    Ok(code) => code,
+                    Err(_) => {
+                        return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                            "cannot load {display}: the module is not valid UTF-8"
+                        ))));
+                    }
+                };
+                match typescript::strip(module_specifier, code) {
+                    Ok(stripped) => ModuleSourceCode::String(stripped.into()),
+                    Err(reason) => {
+                        return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                            "cannot load {display}: {reason}"
+                        ))));
+                    }
+                }
+            }
+        };
+        ModuleLoadResponse::Sync(Ok(ModuleSource::new(
+            ModuleType::JavaScript,
+            source,
+            module_specifier,
+            None,
+        )))
+    }
+
+    #[cfg(feature = "npm")]
     fn load_npm(&self, module_specifier: &Url) -> ModuleLoadResponse {
         let display = display_url(module_specifier);
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        if self.npm.npm_cjs() {
+            return self.load_npm_cjs(module_specifier);
+        }
         let loaded = match self.npm.load_module(module_specifier) {
             Ok(loaded) => loaded,
             Err(reason) => {
@@ -1034,6 +1552,65 @@ impl FileModuleLoader {
             }
             ModuleFormat::TypeScript => {
                 let code = match String::from_utf8(loaded.bytes) {
+                    Ok(code) => code,
+                    Err(_) => {
+                        return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                            "cannot load {display}: the module is not valid UTF-8"
+                        ))));
+                    }
+                };
+                match typescript::strip(module_specifier, code) {
+                    Ok(stripped) => ModuleSourceCode::String(stripped.into()),
+                    Err(reason) => {
+                        return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                            "cannot load {display}: {reason}"
+                        ))));
+                    }
+                }
+            }
+        };
+        ModuleLoadResponse::Sync(Ok(ModuleSource::new(
+            ModuleType::JavaScript,
+            source,
+            module_specifier,
+            None,
+        )))
+    }
+
+    #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+    fn load_npm_cjs(&self, module_specifier: &Url) -> ModuleLoadResponse {
+        let display = display_url(module_specifier);
+        let (file, bytes) = match self.npm.load_classified(module_specifier) {
+            Ok(loaded) => loaded,
+            Err(reason) => {
+                return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                    "cannot load {display}: {reason}"
+                ))));
+            }
+        };
+        let prepared =
+            match crate::npm_cjs::source_for_kind(module_specifier.as_str(), bytes, &file) {
+                Ok(prepared) => prepared,
+                Err(reason) => {
+                    return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                        "cannot load {display}: {reason}"
+                    ))));
+                }
+            };
+        let source = match prepared {
+            crate::npm_cjs::NpmBytes::JavaScript(bytes) => {
+                ModuleSourceCode::Bytes(bytes.into_boxed_slice().into())
+            }
+            crate::npm_cjs::NpmBytes::Facade(code) => {
+                if let Some(minted) = self.cjs_minted.borrow().as_ref() {
+                    minted
+                        .borrow_mut()
+                        .insert(module_specifier.as_str().to_owned());
+                }
+                ModuleSourceCode::String(code.into())
+            }
+            crate::npm_cjs::NpmBytes::TypeScript(bytes) => {
+                let code = match String::from_utf8(bytes) {
                     Ok(code) => code,
                     Err(_) => {
                         return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
@@ -1171,7 +1748,9 @@ impl FileModuleLoader {
                         builtins::implemented_specifiers()
                     )
                 } else if builtins::resolve_name(name).is_some() {
-                    format!("the specifier must be exactly `vael:{name}`, with no query or fragment")
+                    format!(
+                        "the specifier must be exactly `vael:{name}`, with no query or fragment"
+                    )
                 } else {
                     format!(
                         "vael module `{name}` is not implemented; vaeljs implements {}",
@@ -1191,10 +1770,7 @@ impl FileModuleLoader {
                     "npm: modules are not implemented".to_string()
                 }
             }
-            "jsr" => {
-                "jsr: modules require remote module loading; create the Runtime with Runtime::with_remote (vjs --allow-remote) to enable them"
-                    .to_string()
-            }
+            "jsr" => missing_jsr_pin_message(),
             "http" => "only https: module URLs are supported, not http:".to_string(),
             "https" => {
                 "remote module loading is disabled; create the Runtime with Runtime::with_remote"
@@ -1227,6 +1803,17 @@ fn is_npm_referrer(referrer: &str) -> bool {
     Url::parse(referrer).is_ok_and(|url| url.scheme() == "npm")
 }
 
+#[cfg(feature = "npm")]
+fn is_github_pkg_referrer(referrer: &str) -> bool {
+    Url::parse(referrer).is_ok_and(|url| url.scheme() == "github-pkg")
+}
+
+fn is_user_github_pkg(specifier: &str) -> bool {
+    specifier
+        .get(..11)
+        .is_some_and(|head| head.eq_ignore_ascii_case("github-pkg:"))
+}
+
 /// Returns whether `specifier` begins with `node:` (ASCII case-insensitive).
 fn is_node_scheme_ci(specifier: &str) -> bool {
     specifier
@@ -1235,6 +1822,19 @@ fn is_node_scheme_ci(specifier: &str) -> bool {
 }
 
 /// Returns whether `specifier` begins with `npm:` (ASCII case-insensitive).
+#[cfg(all(feature = "npm", feature = "node-compat"))]
+fn is_bare_node_candidate(specifier: &str) -> bool {
+    !specifier.is_empty()
+        && !specifier.starts_with('.')
+        && !specifier.starts_with('/')
+        && !specifier.starts_with('#')
+        && !specifier.contains(':')
+        && !specifier.contains('\\')
+}
+
+#[cfg(all(feature = "npm", feature = "node-compat"))]
+use vaeljs_node_core::canonical::is_known_bare_node_module;
+
 fn is_npm_scheme_ci(specifier: &str) -> bool {
     specifier
         .get(..4)
@@ -1273,6 +1873,23 @@ fn display_referrer(referrer: &str) -> String {
         Ok(url) => display_url(&url),
         Err(_) => "<referrer>".to_string(),
     }
+}
+
+fn missing_jsr_pin_message() -> String {
+    "not in vael.lock; run vjs install or pass --allow-remote. jsr: modules require remote module loading"
+        .to_owned()
+}
+
+#[cfg(feature = "npm")]
+fn missing_pin_error(specifier: &str, referrer: &str) -> JsErrorBox {
+    JsErrorBox::generic(with_referrer(
+        format!(
+            "cannot resolve `{}`: {}",
+            display_specifier(specifier),
+            missing_jsr_pin_message()
+        ),
+        referrer,
+    ))
 }
 
 fn with_referrer(message: String, referrer: &str) -> String {

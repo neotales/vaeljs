@@ -187,3 +187,25 @@ pub struct DirEntry {
     /// Whether the entry is a symbolic link.
     pub is_symlink: bool,
 }
+
+/// One entry from [`crate::fs::read_dir_recursive`].
+///
+/// `name` is the basename. `relative_path` is relative to the walk root and
+/// uses the platform separator. `parent_path` is the directory that contains
+/// the entry, also using the platform separator. Directory symbolic links and
+/// Windows junctions are listed but never descended into.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecursiveDirEntry {
+    /// Basename of the entry, never a relative path.
+    pub name: String,
+    /// Path relative to the walk root, using [`std::path::MAIN_SEPARATOR`].
+    pub relative_path: String,
+    /// Directory containing this entry.
+    pub parent_path: String,
+    /// Whether the entry is a regular file (does not follow symlinks).
+    pub is_file: bool,
+    /// Whether the entry is a directory (does not follow symlinks).
+    pub is_directory: bool,
+    /// Whether the entry is a symbolic link.
+    pub is_symlink: bool,
+}

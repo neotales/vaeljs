@@ -80,11 +80,44 @@
     }
 
     function scheduleMicrotask(fn) {
+        const wrapped = wrapAsyncCallback ? wrapAsyncCallback(fn) : fn;
         if (typeof queueMicrotask === "function") {
-            queueMicrotask(fn);
+            queueMicrotask(wrapped);
         } else {
-            Promise.resolve().then(fn);
+            Promise.resolve().then(wrapped);
         }
+    }
+
+    function bindAsyncContinuation(fn) {
+        if (typeof fn !== "function") return fn;
+        return wrapAsyncCallback ? wrapAsyncCallback(fn) : fn;
+    }
+
+    function installLegacyCallable(name, Impl, initCall) {
+        function callable(...args) {
+            if (new.target) {
+                const target = new.target === callable ? Impl : new.target;
+                return Reflect.construct(Impl, args, target);
+            }
+            const self = this !== undefined && this !== null && (typeof this === "object" || typeof this === "function")
+                ? this
+                : objectCreate(callable.prototype);
+            initCall(self, args);
+            return self;
+        }
+        objectDefineProperty(callable, "name", {
+            value: name,
+            configurable: true,
+        });
+        Object.setPrototypeOf(callable, Impl);
+        callable.prototype = Impl.prototype;
+        objectDefineProperty(Impl.prototype, "constructor", {
+            value: callable,
+            writable: true,
+            configurable: true,
+            enumerable: false,
+        });
+        return callable;
     }
 
     function isRealArrayBuffer(val) {
@@ -103,6 +136,22 @@
             }
             return false;
         }
+    }
+
+    function indexedByteLength(value) {
+        if (value === null || typeof value !== "object" || arrayIsArray(value)) return -1;
+        const len = value.length;
+        if (typeof len !== "number" || !Number.isFinite(len) || len < 0) return -1;
+        return mathTrunc(len);
+    }
+
+    function copyIndexedBytes(value, len) {
+        const out = new makeUint8Array(len);
+        for (let i = 0; i < len; i++) {
+            const n = Number(value[i]);
+            out[i] = n & 0xff;
+        }
+        return out;
     }
 
     function readViewSlice(value) {
@@ -330,7 +379,56 @@
         return new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     }
 
-    class Buffer extends Uint8Array {
+    class BufferImpl extends Uint8Array {
+        constructor(arg, encodingOrOffset, length) {
+            if (typeof arg === "number") {
+                super(arg);
+                return;
+            }
+            if (typeof arg === "string") {
+                const enc = normalizeEncoding(encodingOrOffset === undefined ? "utf8" : encodingOrOffset, "utf8");
+                const bytes = host.bufferDecode(arg, enc);
+                super(taBufferOf(bytes), taByteOffsetOf(bytes), taByteLengthOf(bytes));
+                return;
+            }
+            if (isRealArrayBuffer(arg)) {
+                if (length === undefined) {
+                    if (encodingOrOffset === undefined) super(arg);
+                    else super(arg, encodingOrOffset);
+                } else {
+                    super(arg, encodingOrOffset, length);
+                }
+                return;
+            }
+            const view = readViewSlice(arg);
+            if (view !== null) {
+                const copy = new makeUint8Array(taByteLengthOf(view));
+                typedArraySet(copy, view);
+                super(taBufferOf(copy));
+                return;
+            }
+            if (arrayIsArray(arg)) {
+                const arr = makeUint8Array.from(arg);
+                super(taBufferOf(arr));
+                return;
+            }
+            const indexedLen = indexedByteLength(arg);
+            if (indexedLen >= 0) {
+                const bytes = copyIndexedBytes(arg, indexedLen);
+                super(taBufferOf(bytes));
+                return;
+            }
+            if (arg !== null && typeof arg === "object" && typeof arg[Symbol.iterator] === "function") {
+                const arr = makeUint8Array.from(arg);
+                super(taBufferOf(arr));
+                return;
+            }
+            if (arg === undefined) {
+                throw new makeTypeError("The first argument must be of type number or string or an instance of Buffer or ArrayBuffer");
+            }
+            throw new makeTypeError("The first argument must be of type string, Buffer, ArrayBuffer, Array, or Array-like Object");
+        }
+
         static from(value, encodingOrOffset, length) {
             if (typeof value === "string") {
                 const enc = normalizeEncoding(encodingOrOffset, "utf8");
@@ -915,29 +1013,48 @@
         );
     }
 
-    Buffer.prototype.indexOf = function indexOf(value, byteOffset, encoding) {
+    BufferImpl.prototype.indexOf = function indexOf(value, byteOffset, encoding) {
         return bufferSearch(this, value, byteOffset, encoding, 1);
     };
 
-    Buffer.prototype.lastIndexOf = function lastIndexOf(value, byteOffset, encoding) {
+    BufferImpl.prototype.lastIndexOf = function lastIndexOf(value, byteOffset, encoding) {
         return bufferSearch(this, value, byteOffset, encoding, -1);
     };
 
     // Lowercase Uint aliases on Buffer.prototype for Node 22 parity.
-    Buffer.prototype.readUint8 = Buffer.prototype.readUInt8;
-    Buffer.prototype.readUint16BE = Buffer.prototype.readUInt16BE;
-    Buffer.prototype.readUint16LE = Buffer.prototype.readUInt16LE;
-    Buffer.prototype.readUint32BE = Buffer.prototype.readUInt32BE;
-    Buffer.prototype.readUint32LE = Buffer.prototype.readUInt32LE;
-    Buffer.prototype.readBigUint64BE = Buffer.prototype.readBigUInt64BE;
-    Buffer.prototype.readBigUint64LE = Buffer.prototype.readBigUInt64LE;
-    Buffer.prototype.writeUint8 = Buffer.prototype.writeUInt8;
-    Buffer.prototype.writeUint16BE = Buffer.prototype.writeUInt16BE;
-    Buffer.prototype.writeUint16LE = Buffer.prototype.writeUInt16LE;
-    Buffer.prototype.writeUint32BE = Buffer.prototype.writeUInt32BE;
-    Buffer.prototype.writeUint32LE = Buffer.prototype.writeUInt32LE;
-    Buffer.prototype.writeBigUint64BE = Buffer.prototype.writeBigUInt64BE;
-    Buffer.prototype.writeBigUint64LE = Buffer.prototype.writeBigUInt64LE;
+    BufferImpl.prototype.readUint8 = BufferImpl.prototype.readUInt8;
+    BufferImpl.prototype.readUint16BE = BufferImpl.prototype.readUInt16BE;
+    BufferImpl.prototype.readUint16LE = BufferImpl.prototype.readUInt16LE;
+    BufferImpl.prototype.readUint32BE = BufferImpl.prototype.readUInt32BE;
+    BufferImpl.prototype.readUint32LE = BufferImpl.prototype.readUInt32LE;
+    BufferImpl.prototype.readBigUint64BE = BufferImpl.prototype.readBigUInt64BE;
+    BufferImpl.prototype.readBigUint64LE = BufferImpl.prototype.readBigUInt64LE;
+    BufferImpl.prototype.writeUint8 = BufferImpl.prototype.writeUInt8;
+    BufferImpl.prototype.writeUint16BE = BufferImpl.prototype.writeUInt16BE;
+    BufferImpl.prototype.writeUint16LE = BufferImpl.prototype.writeUInt16LE;
+    BufferImpl.prototype.writeUint32BE = BufferImpl.prototype.writeUInt32BE;
+    BufferImpl.prototype.writeUint32LE = BufferImpl.prototype.writeUInt32LE;
+    BufferImpl.prototype.writeBigUint64BE = BufferImpl.prototype.writeBigUInt64BE;
+    BufferImpl.prototype.writeBigUint64LE = BufferImpl.prototype.writeBigUInt64LE;
+
+    function Buffer(arg, encodingOrOffset, length) {
+        const args = [arg];
+        if (encodingOrOffset !== undefined) args.push(encodingOrOffset);
+        if (length !== undefined) args.push(length);
+        if (new.target) {
+            const target = new.target === Buffer ? BufferImpl : new.target;
+            return Reflect.construct(BufferImpl, args, target);
+        }
+        return Reflect.construct(BufferImpl, args, BufferImpl);
+    }
+    Object.setPrototypeOf(Buffer, BufferImpl);
+    Buffer.prototype = BufferImpl.prototype;
+    objectDefineProperty(BufferImpl.prototype, "constructor", {
+        value: Buffer,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+    });
 
     function toBuffer(u8) {
         if (u8 instanceof Buffer) return u8;
@@ -1346,12 +1463,12 @@
         return new URL(urlStr);
     }
 
-    const urlMod = Object.freeze({
+    const urlMod = {
         fileURLToPath,
         pathToFileURL,
         URL,
         URLSearchParams,
-    });
+    };
 
     // -------------------------------------------------------------------------
     // node:path, node:path/posix, node:path/win32
@@ -1520,6 +1637,94 @@
         }),
     });
 
+    function unsupportedOs(name) {
+        throw makeNodeError(makeError, "ERR_UNSUPPORTED", `os.${name} is not supported on this platform`);
+    }
+
+    function readOsUserInfo(options) {
+        if (options !== undefined && (options === null || typeof options !== "object")) {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "options" argument must be of type object.${formatArgTypeReceived(options)}`,
+            );
+        }
+        let encoding = "utf8";
+        if (options) {
+            const requested = ownOpt(options, "encoding");
+            if (requested !== undefined) encoding = requested;
+        }
+        if (encoding !== "utf8" && encoding !== "buffer") {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_VALUE",
+                'The "encoding" argument must be one of: utf8, buffer',
+            );
+        }
+        if (typeof host.osUserInfo !== "function") unsupportedOs("userInfo");
+        let info;
+        try {
+            info = host.osUserInfo();
+        } catch (err) {
+            const code = err && ownOpt(err, "code");
+            if (code === "ERR_UNAVAILABLE" || code === "ERR_UNSUPPORTED") unsupportedOs("userInfo");
+            throw err;
+        }
+        if (!info || typeof info !== "object") unsupportedOs("userInfo");
+        const username = String(info.username);
+        const homedirValue = String(info.homedir);
+        const shell = info.shell === undefined || info.shell === null ? null : String(info.shell);
+        if (encoding === "buffer") {
+            return {
+                uid: Number(info.uid),
+                gid: Number(info.gid),
+                username: Buffer.from(username),
+                homedir: Buffer.from(homedirValue),
+                shell: shell === null ? null : Buffer.from(shell),
+            };
+        }
+        return {
+            uid: Number(info.uid),
+            gid: Number(info.gid),
+            username,
+            homedir: homedirValue,
+            shell,
+        };
+    }
+
+    function readNetworkInterfaces() {
+        if (typeof host.osNetworkInterfaces !== "function") unsupportedOs("networkInterfaces");
+        let rows;
+        try {
+            rows = host.osNetworkInterfaces();
+        } catch (err) {
+            const code = err && ownOpt(err, "code");
+            if (code === "ERR_UNAVAILABLE" || code === "ERR_UNSUPPORTED") unsupportedOs("networkInterfaces");
+            throw err;
+        }
+        if (!arrayIsArray(rows)) unsupportedOs("networkInterfaces");
+        const out = objectCreate(null);
+        for (let i = 0; i < rows.length; i++) {
+            const row = rows[i];
+            if (!row || typeof row !== "object") continue;
+            const name = String(row.name);
+            if (!out[name]) out[name] = [];
+            const entry = {
+                address: String(row.address),
+                netmask: String(row.netmask),
+                family: String(row.family),
+                mac: String(row.mac),
+                internal: Boolean(row.internal),
+                cidr: row.cidr === undefined || row.cidr === null ? null : String(row.cidr),
+            };
+            if (row.scopeId !== undefined && row.scopeId !== null) {
+                entry.scopeid = Number(row.scopeId);
+            }
+            out[name].push(entry);
+        }
+        return out;
+    }
+
     const osMod = Object.freeze({
         platform: () => osMeta.platform,
         arch: () => osMeta.arch,
@@ -1539,16 +1744,110 @@
         release: () => host.osRelease(),
         devNull: host.osDevNull(),
         constants: osConstants,
+        userInfo: readOsUserInfo,
+        networkInterfaces: readNetworkInterfaces,
     });
 
     // -------------------------------------------------------------------------
     // node:child_process
     // -------------------------------------------------------------------------
+    function isSharedArrayBuffer(value) {
+        if (sabByteLengthOf === null || value === null || typeof value !== "object") return false;
+        try {
+            sabByteLengthOf(value);
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    function isUint8ArrayPath(value) {
+        if (value instanceof makeUint8Array) return true;
+        try {
+            return taTagOf(value) === "Uint8Array";
+        } catch {
+            return false;
+        }
+    }
+
+    function rejectNulPath(path) {
+        if (typeof path === "string" && path.indexOf("\0") !== -1) {
+            throw makeNodeError(makeError, "EINVAL", "path must not contain a NUL byte");
+        }
+    }
+
     function toFsPath(pathLike) {
+        if (typeof pathLike === "string") {
+            rejectNulPath(pathLike);
+            return pathLike;
+        }
         if (pathLike instanceof URL) {
             return host.urlFileToPath(pathLike.href);
         }
-        return assertString(pathLike, "path");
+        if (isUint8ArrayPath(pathLike)) {
+            let backing = null;
+            try {
+                backing = taBufferOf(pathLike);
+            } catch {
+                backing = null;
+            }
+            if (backing !== null && isSharedArrayBuffer(backing)) {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    "The \"path\" argument must not be a SharedArrayBuffer view",
+                );
+            }
+            // Fail closed before encode. `bufferEncode` replaces invalid UTF-8
+            // with U+FFFD, and a C-string encode could also stop at NUL.
+            if (!host.bufferIsUtf8(pathLike)) {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_VALUE",
+                    "path buffer contains invalid UTF-8 bytes",
+                );
+            }
+            const byteLength = pathLike.byteLength;
+            for (let i = 0; i < byteLength; i++) {
+                if (pathLike[i] === 0) {
+                    throw makeNodeError(
+                        makeTypeError,
+                        "ERR_INVALID_ARG_VALUE",
+                        "path must not contain a NUL byte",
+                    );
+                }
+            }
+            const decoded = host.bufferEncode(pathLike, "utf8");
+            if (typeof decoded !== "string") {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    "The \"path\" argument must be a string, URL, Buffer, or Uint8Array",
+                );
+            }
+            rejectNulPath(decoded);
+            return decoded;
+        }
+        if (pathLike !== null && typeof pathLike === "object") {
+            let tag;
+            try {
+                tag = taTagOf(pathLike);
+            } catch {
+                tag = undefined;
+            }
+            if (tag !== undefined) {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    "The \"path\" argument must be a string, URL, Buffer, or Uint8Array",
+                );
+            }
+        }
+        throw makeNodeError(
+            makeTypeError,
+            "ERR_INVALID_ARG_TYPE",
+            "The \"path\" argument must be a string, URL, Buffer, or Uint8Array",
+        );
     }
 
     function parseChildArgs(file, argsOrOpts, maybeOpts) {
@@ -1585,12 +1884,14 @@
             defineDataProp(err, "code", "ERR_UNSUPPORTED");
             throw err;
         }
+        const stdio = parseStdioOption(options);
         let cwd;
         const rawCwd = ownOpt(options, "cwd");
         if (rawCwd !== undefined) {
             cwd = toFsPath(rawCwd);
         }
         let env;
+        let clearEnv = false;
         const rawEnv = ownOpt(options, "env");
         if (rawEnv !== undefined) {
             if (rawEnv === null || typeof rawEnv !== "object") {
@@ -1609,6 +1910,11 @@
                     env[envIdx++] = [String(key), String(val)];
                 }
             }
+            // Explicit `options.env` replaces the environment. Do not overlay overrides.
+            clearEnv = true;
+        } else {
+            env = snapshotProcessEnv();
+            clearEnv = true;
         }
         let input;
         const rawInput = ownOpt(options, "input");
@@ -1646,15 +1952,61 @@
         const nativeOpts = objectCreate(null);
         nativeOpts.cwd = cwd;
         nativeOpts.env = env;
+        nativeOpts.clearEnv = clearEnv;
         nativeOpts.input = input;
         nativeOpts.timeoutMs = timeoutMs;
         nativeOpts.maxBuffer = maxBuffer;
+        nativeOpts.stdinMode = stdio[0];
+        nativeOpts.stdoutMode = stdio[1];
+        nativeOpts.stderrMode = stdio[2];
         return {
             command,
             args,
             nativeOpts,
             encoding,
+            stdio,
         };
+    }
+
+    function unsupportedChild(message) {
+        const err = new makeError(message);
+        defineDataProp(err, "code", "ERR_UNSUPPORTED");
+        throw err;
+    }
+
+    function parseStdioSlot(value) {
+        if (value === null || value === undefined) return "pipe";
+        if (typeof value === "number" || (typeof value === "object" && value !== null)) {
+            unsupportedChild("numeric file descriptors and stream objects are not supported for stdio");
+        }
+        if (typeof value !== "string") {
+            unsupportedChild("stdio must be 'pipe', 'inherit', 'ignore', or a 3-element array");
+        }
+        if (value === "pipe" || value === "inherit" || value === "ignore") return value;
+        if (value === "ipc" || value === "overlapped") {
+            unsupportedChild(`stdio mode '${value}' is not supported`);
+        }
+        unsupportedChild(`stdio mode '${value}' is not supported`);
+    }
+
+    function parseStdioOption(options) {
+        const raw = ownOpt(options, "stdio");
+        if (raw === undefined) return ["pipe", "pipe", "pipe"];
+        if (typeof raw === "string") {
+            const mode = parseStdioSlot(raw);
+            return [mode, mode, mode];
+        }
+        if (arrayIsArray(raw)) {
+            if (raw.length > 3) {
+                unsupportedChild("stdio arrays longer than 3 are not supported");
+            }
+            const out = ["pipe", "pipe", "pipe"];
+            for (let i = 0; i < raw.length && i < 3; i++) {
+                out[i] = parseStdioSlot(raw[i]);
+            }
+            return out;
+        }
+        unsupportedChild("stdio must be 'pipe', 'inherit', 'ignore', or a 3-element array");
     }
 
     function decodeStdio(bytes, encoding) {
@@ -1686,8 +2038,8 @@
         spawnSync(command, argsOrOpts, maybeOpts) {
             const parsed = parseChildArgs(command, argsOrOpts, maybeOpts);
             const res = host.childSpawnSync(parsed.command, parsed.args, parsed.nativeOpts);
-            const stdout = decodeStdio(res.stdout, parsed.encoding);
-            const stderr = decodeStdio(res.stderr, parsed.encoding);
+            const stdout = parsed.stdio[1] === "pipe" ? decodeStdio(res.stdout, parsed.encoding) : null;
+            const stderr = parsed.stdio[2] === "pipe" ? decodeStdio(res.stderr, parsed.encoding) : null;
             let error;
             if (res.errorCode || res.timedOut) {
                 error = formatChildError(res, stdout, stderr);
@@ -1704,8 +2056,8 @@
         execFileSync(file, argsOrOpts, maybeOpts) {
             const parsed = parseChildArgs(file, argsOrOpts, maybeOpts);
             const res = host.childSpawnSync(parsed.command, parsed.args, parsed.nativeOpts);
-            const stdout = decodeStdio(res.stdout, parsed.encoding);
-            const stderr = decodeStdio(res.stderr, parsed.encoding);
+            const stdout = parsed.stdio[1] === "pipe" ? decodeStdio(res.stdout, parsed.encoding) : null;
+            const stderr = parsed.stdio[2] === "pipe" ? decodeStdio(res.stderr, parsed.encoding) : null;
             if (res.errorCode || res.timedOut || res.status !== 0) {
                 throw formatChildError(res, stdout, stderr);
             }
@@ -1731,8 +2083,8 @@
             const parsed = parseChildArgs(file, argsOrOpts, maybeOpts);
             const promise = host.childExecFileAsync(parsed.command, parsed.args, parsed.nativeOpts)
                 .then((res) => {
-                    const stdout = decodeStdio(res.stdout, parsed.encoding);
-                    const stderr = decodeStdio(res.stderr, parsed.encoding);
+                    const stdout = parsed.stdio[1] === "pipe" ? decodeStdio(res.stdout, parsed.encoding) : null;
+                    const stderr = parsed.stdio[2] === "pipe" ? decodeStdio(res.stderr, parsed.encoding) : null;
                     if (res.errorCode || res.timedOut || res.status !== 0) {
                         throw formatChildError(res, stdout, stderr);
                     }
@@ -1749,7 +2101,7 @@
         };
     }
 
-    const childProcessMod = Object.freeze(childSyncFields);
+    const childProcessMod = childSyncFields;
 
     // -------------------------------------------------------------------------
     // node:fs & node:fs/promises
@@ -1963,6 +2315,8 @@
         constructor(raw, parentPath) {
             this.name = raw.name;
             this.parentPath = raw.parentPath ?? parentPath;
+            // Node 22 aliases `dirent.path` to `parentPath`.
+            this.path = this.parentPath;
             this._isFile = Boolean(raw.isFile);
             this._isDirectory = Boolean(raw.isDirectory);
             this._isSymbolicLink = Boolean(raw.isSymbolicLink);
@@ -1970,6 +2324,56 @@
         isFile() { return this._isFile; }
         isDirectory() { return this._isDirectory; }
         isSymbolicLink() { return this._isSymbolicLink; }
+    }
+
+    function readdirFlags(options) {
+        const obj = options && typeof options === "object" ? options : null;
+        return {
+            withFileTypes: Boolean(obj && ownOpt(obj, "withFileTypes")),
+            recursive: Boolean(obj && ownOpt(obj, "recursive")),
+        };
+    }
+
+    function mapReaddirEntries(entries, resolved, flags) {
+        if (flags.recursive) {
+            return flags.withFileTypes
+                ? entries.map((e) => new Dirent(e, e.parentPath ?? resolved))
+                : entries.map((e) => e.relativePath);
+        }
+        return flags.withFileTypes
+            ? entries.map((e) => new Dirent(e, resolved))
+            : entries.map((e) => e.name);
+    }
+
+    function parseTimeLike(value, name) {
+        if (value instanceof Date) {
+            const ms = value.getTime();
+            if (!numberIsFinite(ms)) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `${name} must be a valid Date`);
+            }
+            return ms / 1000;
+        }
+        if (typeof value === "number") {
+            if (!numberIsFinite(value)) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `${name} must be a finite number`);
+            }
+            return value;
+        }
+        if (typeof value === "string") {
+            if (value.length === 0) {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `${name} must be a numeric string`);
+            }
+            const parsed = Number(value);
+            if (!numberIsFinite(parsed)) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `${name} must be a finite numeric string`);
+            }
+            return parsed;
+        }
+        throw makeNodeError(
+            makeTypeError,
+            "ERR_INVALID_ARG_TYPE",
+            `${name} must be a Date, finite number, or numeric string`,
+        );
     }
 
     const fsConstants = Object.freeze({
@@ -2154,9 +2558,14 @@
         },
         readdirSync(path, options) {
             const resolved = toFsPath(path);
-            const withFileTypes = Boolean(options && typeof options === "object" && ownOpt(options, "withFileTypes"));
-            const entries = host.fsReaddirSync(resolved);
-            return withFileTypes ? entries.map((e) => new Dirent(e, resolved)) : entries.map((e) => e.name);
+            const flags = readdirFlags(options);
+            const entries = flags.recursive
+                ? host.fsReaddirRecursiveSync(resolved)
+                : host.fsReaddirSync(resolved);
+            return mapReaddirEntries(entries, resolved, flags);
+        },
+        utimesSync(path, atime, mtime) {
+            host.fsUtimesSync(toFsPath(path), parseTimeLike(atime, "atime"), parseTimeLike(mtime, "mtime"));
         },
         mkdirSync(path, options) {
             const recursive = Boolean(options && typeof options === "object" && ownOpt(options, "recursive"));
@@ -2504,9 +2913,18 @@
             },
             async readdir(path, options) {
                 const resolved = toFsPath(path);
-                const withFileTypes = Boolean(options && typeof options === "object" && ownOpt(options, "withFileTypes"));
-                const entries = await host.fsReaddirAsync(resolved);
-                return withFileTypes ? entries.map((e) => new Dirent(e, resolved)) : entries.map((e) => e.name);
+                const flags = readdirFlags(options);
+                const entries = flags.recursive
+                    ? await host.fsReaddirRecursiveAsync(resolved)
+                    : await host.fsReaddirAsync(resolved);
+                return mapReaddirEntries(entries, resolved, flags);
+            },
+            async utimes(path, atime, mtime) {
+                await host.fsUtimesAsync(
+                    toFsPath(path),
+                    parseTimeLike(atime, "atime"),
+                    parseTimeLike(mtime, "mtime"),
+                );
             },
             async mkdir(path, options) {
                 const recursive = Boolean(options && typeof options === "object" && ownOpt(options, "recursive"));
@@ -3034,6 +3452,236 @@
             return new Ctor(filename, options, listener);
         };
     }
+
+    function requireFsCallback(callback) {
+        if (typeof callback !== "function") {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                "The \"callback\" argument must be of type function",
+            );
+        }
+    }
+
+    function deliverFsCallback(callback, passValue, err, value, failed) {
+        if (failed) callback(err);
+        else if (passValue) callback(null, value);
+        else callback(null);
+    }
+
+    function dispatchFsCallback(callback, passValue, syncFn, promiseFn) {
+        requireFsCallback(callback);
+        // Invoke `callback` outside any fs try/catch and outside the fs promise's
+        // rejection handler. A throw inside the user callback must surface once
+        // and must never be caught and delivered again as an fs error.
+        // `scheduleMicrotask` prefers `queueMicrotask`, so a throw is an uncaught
+        // exception in that job, not a rejection of the fs promise. The
+        // `Promise.resolve().then` fallback is a separate promise: its rejection
+        // does not re-enter this handler, so `callback` still runs at most once.
+        if (hasFsPromises) {
+            let promise;
+            try {
+                promise = promiseFn();
+            } catch (err) {
+                scheduleMicrotask(() => callback(err));
+                return;
+            }
+            promise.then(
+                (val) => {
+                    scheduleMicrotask(() => {
+                        if (passValue) callback(null, val);
+                        else callback(null);
+                    });
+                },
+                (err) => {
+                    scheduleMicrotask(() => callback(err));
+                },
+            );
+            return;
+        }
+        scheduleMicrotask(() => {
+            let value;
+            let err;
+            let failed = false;
+            try {
+                value = syncFn();
+            } catch (caught) {
+                failed = true;
+                err = caught;
+            }
+            deliverFsCallback(callback, passValue, err, value, failed);
+        });
+    }
+
+    function shiftOptional(middle, callback) {
+        if (typeof middle === "function") {
+            return { middle: undefined, callback: middle };
+        }
+        return { middle, callback };
+    }
+
+    function resolveCallbackPath(callback, path) {
+        requireFsCallback(callback);
+        return toFsPath(path);
+    }
+
+    fsSyncFields.readFile = function readFile(path, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        dispatchFsCallback(
+            shifted.callback,
+            true,
+            () => fsSyncFields.readFileSync(resolved, shifted.middle),
+            () => fsPromisesMod.readFile(resolved, shifted.middle),
+        );
+    };
+    fsSyncFields.writeFile = function writeFile(path, data, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        dispatchFsCallback(
+            shifted.callback,
+            false,
+            () => fsSyncFields.writeFileSync(resolved, data, shifted.middle),
+            () => fsPromisesMod.writeFile(resolved, data, shifted.middle),
+        );
+    };
+    fsSyncFields.appendFile = function appendFile(path, data, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        dispatchFsCallback(
+            shifted.callback,
+            false,
+            () => fsSyncFields.appendFileSync(resolved, data, shifted.middle),
+            () => fsPromisesMod.appendFile(resolved, data, shifted.middle),
+        );
+    };
+    fsSyncFields.stat = function stat(path, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        dispatchFsCallback(
+            shifted.callback,
+            true,
+            () => fsSyncFields.statSync(resolved),
+            () => fsPromisesMod.stat(resolved),
+        );
+    };
+    fsSyncFields.lstat = function lstat(path, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        dispatchFsCallback(
+            shifted.callback,
+            true,
+            () => fsSyncFields.lstatSync(resolved),
+            () => fsPromisesMod.lstat(resolved),
+        );
+    };
+    fsSyncFields.mkdir = function mkdir(path, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        // `mkdirSync` returns undefined, so success is `callback(null)` with
+        // `arguments.length === 1` even when `recursive` is true.
+        dispatchFsCallback(
+            shifted.callback,
+            false,
+            () => fsSyncFields.mkdirSync(resolved, shifted.middle),
+            () => fsPromisesMod.mkdir(resolved, shifted.middle),
+        );
+    };
+    fsSyncFields.readdir = function readdir(path, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        dispatchFsCallback(
+            shifted.callback,
+            true,
+            () => fsSyncFields.readdirSync(resolved, shifted.middle),
+            () => fsPromisesMod.readdir(resolved, shifted.middle),
+        );
+    };
+    fsSyncFields.access = function access(path, mode, callback) {
+        const shifted = shiftOptional(mode, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        dispatchFsCallback(
+            shifted.callback,
+            false,
+            () => fsSyncFields.accessSync(resolved, shifted.middle),
+            () => fsPromisesMod.access(resolved, shifted.middle),
+        );
+    };
+    fsSyncFields.mkdtemp = function mkdtemp(prefix, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        requireFsCallback(shifted.callback);
+        const resolved = assertString(prefix, "prefix");
+        dispatchFsCallback(
+            shifted.callback,
+            true,
+            () => fsSyncFields.mkdtempSync(resolved),
+            () => fsPromisesMod.mkdtemp(resolved),
+        );
+    };
+    fsSyncFields.rm = function rm(path, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        dispatchFsCallback(
+            shifted.callback,
+            false,
+            () => fsSyncFields.rmSync(resolved, shifted.middle),
+            () => fsPromisesMod.rm(resolved, shifted.middle),
+        );
+    };
+    fsSyncFields.unlink = function unlink(path, callback) {
+        const resolved = resolveCallbackPath(callback, path);
+        dispatchFsCallback(
+            callback,
+            false,
+            () => fsSyncFields.unlinkSync(resolved),
+            () => fsPromisesMod.unlink(resolved),
+        );
+    };
+    fsSyncFields.rename = function rename(oldPath, newPath, callback) {
+        requireFsCallback(callback);
+        const resolvedOld = toFsPath(oldPath);
+        const resolvedNew = toFsPath(newPath);
+        dispatchFsCallback(
+            callback,
+            false,
+            () => fsSyncFields.renameSync(resolvedOld, resolvedNew),
+            () => fsPromisesMod.rename(resolvedOld, resolvedNew),
+        );
+    };
+    fsSyncFields.copyFile = function copyFile(src, dest, mode, callback) {
+        const shifted = shiftOptional(mode, callback);
+        requireFsCallback(shifted.callback);
+        const resolvedSrc = toFsPath(src);
+        const resolvedDest = toFsPath(dest);
+        dispatchFsCallback(
+            shifted.callback,
+            false,
+            () => fsSyncFields.copyFileSync(resolvedSrc, resolvedDest, shifted.middle ?? 0),
+            () => fsPromisesMod.copyFile(resolvedSrc, resolvedDest, shifted.middle ?? 0),
+        );
+    };
+    fsSyncFields.realpath = function realpath(path, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        dispatchFsCallback(
+            shifted.callback,
+            true,
+            () => fsSyncFields.realpathSync(resolved),
+            () => fsPromisesMod.realpath(resolved),
+        );
+    };
+    fsSyncFields.utimes = function utimes(path, atime, mtime, callback) {
+        requireFsCallback(callback);
+        const atimeSec = parseTimeLike(atime, "atime");
+        const mtimeSec = parseTimeLike(mtime, "mtime");
+        const resolved = toFsPath(path);
+        dispatchFsCallback(
+            callback,
+            false,
+            () => host.fsUtimesSync(resolved, atimeSec, mtimeSec),
+            () => host.fsUtimesAsync(resolved, atimeSec, mtimeSec),
+        );
+    };
 
     const fsMod = Object.freeze(fsSyncFields);
 

@@ -31,11 +31,13 @@ declare module "node:module" {
      * ```ts
      * import { createRequire } from "node:module";
      *
+     * const req = createRequire("npm://registry.npmjs.org/left-pad/1.3.0/0/index.js");
+     * console.log(req.resolve("./index.js"));
+     *
      * try {
-     *   const req = createRequire(import.meta.url);
-     *   console.log(req.resolve("./config.json"));
+     *   createRequire(import.meta.url);
      * } catch (err) {
-     *   console.error((err as NodeJS.ErrnoException).code); // "ERR_UNSUPPORTED" in VaelJS
+     *   console.error((err as { code?: string }).code); // "ERR_UNSUPPORTED"
      * }
      * ```
      * @since 0.0.0-alpha.2
@@ -62,34 +64,42 @@ declare module "node:module" {
   }
 
   /**
-   * CommonJS stub loader returned by `createRequire()`.
+   * Confined CommonJS loader returned by `createRequire()`.
    *
-   * VaelJS is ESM-only (Zero-CJS): invoking the returned function or `.resolve()`
-   * throws `TypeError` with `code = "ERR_UNSUPPORTED"`.
+   * On `vjs` and `vjs-lite` the function resolves only inside the `npm://`
+   * package or opted-in `local_cjs_root` that `createRequire` was anchored to.
+   * A user script never receives this object: `createRequire` throws first.
+   * `wasm32` does not return it.
    *
    * @since 0.0.0-alpha.2
    */
   export interface NodeRequire {
     /**
-     * Always throws `ERR_UNSUPPORTED` because CommonJS loading is not supported in VaelJS.
+     * Load a confined CommonJS or JSON module.
      *
-     * @param id Module specifier or path.
-     * @throws {TypeError} with `code = "ERR_UNSUPPORTED"`.
+     * @param id Relative specifier, `node:` builtin, or path inside the anchor.
+     * @throws {Error} `ERR_UNSUPPORTED` for host paths, undeclared packages, `.node` addons, and unshipped builtins.
+     * @throws {Error} `ERR_REQUIRE_ESM` for ECMAScript targets.
+     * @throws {Error} `ERR_INVALID_ARG_TYPE` when `id` is not a string.
      * @example
      * ```ts
      * import type { NodeRequire } from "node:module";
      *
-     * function tryRequire(req: NodeRequire, id: string): void {
-     *   req(id); // Always throws ERR_UNSUPPORTED in VaelJS
+     * function tryRequire(req: NodeRequire, id: string): unknown {
+     *   return req(id);
      * }
      * ```
      * @since 0.0.0-alpha.2
      */
-    (id: string): never;
-    /** Module path resolver (throws `ERR_UNSUPPORTED` when invoked). @since 0.0.0-alpha.2 */
+    (id: string): any;
+    /** Module path resolver. @since 0.0.0-alpha.2 */
     resolve: RequireResolve;
-    /** Empty read-only placeholder cache map. @since 0.0.0-alpha.2 */
-    readonly cache: Record<string, unknown>;
+    /**
+     * Confined module cache. Deleting a cache entry drops it so the next load
+     * evaluates that module again. `cache` is writable.
+     * @since 0.0.0-alpha.2
+     */
+    cache: Record<string, unknown>;
     /** Empty read-only extension handler map. @since 0.0.0-alpha.2 */
     readonly extensions: Record<string, unknown>;
     /** Always `undefined` (ESM runtime). @since 0.0.0-alpha.2 */
@@ -104,14 +114,28 @@ declare module "node:module" {
   export const builtinModules: readonly string[];
 
   /**
-   * Unsupported CommonJS loader stub (Zero-CJS).
+   * Confined CommonJS loader factory.
    *
-   * VaelJS is strictly ESM-only without CommonJS loading: calling `createRequire()`
-   * always throws an `Error` with `code = "ERR_UNSUPPORTED"`.
+   * User scripts stay strict ESM. `createRequire(filename)` returns a confined
+   * loader only when `filename` is an `npm://` URL already in the resolved
+   * npm graph (unless `--no-npm-cjs`) or a `file://` URL / path inside an
+   * embedder's opted-in `local_cjs_root`. Every other filename throws.
    *
-   * @param filename File path or `file://` URL used as the resolution anchor.
-   * @returns Never returns.
-   * @throws {Error} Always throws with `code = "ERR_UNSUPPORTED"`.
+   * - `vjs` and `vjs-lite`: works for in-graph `npm://` URLs and opted-in local
+   *   roots. A normal user `file:` script throws `ERR_UNSUPPORTED`.
+   * - `wasm32`: throws `ERR_UNSUPPORTED`. Wasm does not enable `node-compat`
+   *   or CommonJS.
+   * - `--no-npm-cjs` with no `local_cjs_root`: throws `ERR_UNSUPPORTED`.
+   *
+   * The returned loader cannot read host files outside its package or root,
+   * cannot load `.node` addons, and does not install `Buffer`, `process`, or
+   * timers on `globalThis`.
+   *
+   * @param filename `npm://` URL, `file://` URL, or path used as the resolution anchor.
+   * @returns A confined CommonJS loader.
+   * @throws {Error} `ERR_UNSUPPORTED` when `filename` is a normal user script, a path outside `local_cjs_root`, an unshipped builtin, or CommonJS is unavailable (`wasm32`, `--no-npm-cjs`, or no `node-compat`).
+   * @throws {Error} `ERR_REQUIRE_ESM` when the confined loader targets an ECMAScript module.
+   * @throws {Error} `ERR_INVALID_ARG_TYPE` when `filename` is not a string or URL.
    * @example
    * ```ts
    * import { createRequire } from "node:module";
@@ -124,7 +148,7 @@ declare module "node:module" {
    * ```
    * @since 0.0.0-alpha.2
    */
-  export function createRequire(filename: string | import("node:url").URL): never;
+  export function createRequire(filename: string | import("node:url").URL): NodeRequire;
 
   /**
    * Locate the nearest `package.json` file starting from `specifier`.

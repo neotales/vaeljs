@@ -59,9 +59,9 @@ vael-win32 = ["vaeljs-lite-core/vael-win32"]
 # Enables `node:*` compatibility modules in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 node-compat = ["vaeljs-lite-core/node-compat"]
 # Enables `https:`, `gh:`/`github:`, and `jsr:` remote module loading in `vaeljs-lite-core`.
-remote = ["vaeljs-lite-core/remote"]
+remote = ["vaeljs-lite-core/remote", "dep:vaeljs-remote"]
 # Enables `npm:`, `package.json`, and `vael.lock` resolution in `vaeljs-lite-core`.
-npm = ["vaeljs-lite-core/npm", "remote"]
+npm = ["vaeljs-lite-core/npm", "remote", "dep:vaeljs-npm"]
 # Opt-in Tokio async host reactor in `vaeljs-lite-core`. Off by default.
 tokio-reactor = ["vaeljs-lite-core/tokio-reactor"]
 # Opt-in `vael:db` (SQLite) in `vaeljs-lite-core`. Off by default.
@@ -104,8 +104,18 @@ vaeljs-lite-core = { workspace = true, default-features = false, features = [
 ] }
 vaeljs-dts.workspace = true
 vaeljs-manifest.workspace = true
+vaeljs-npm = { workspace = true, optional = true, default-features = false }
+vaeljs-remote = { workspace = true, optional = true }
 # Deterministic shell-style expansion for `vjs-lite test`.
 vaeljs-module-policy = { workspace = true, features = ["test-glob"] }
+# Process-environment writes for inline `KEY=VALUE` arguments. Safe wrapper; no Tokio.
+neotales-env.workspace = true
+# Task commands. Not used by the manifest crate or the embeddable runtime.
+# `exec` and `args` are direct so the workspace exact pins constrain the
+# caret requirements published by `neotales-exec-script`.
+neotales-exec-script.workspace = true
+neotales-exec.workspace = true
+neotales-args.workspace = true
 
 [dev-dependencies]
 base64.workspace = true

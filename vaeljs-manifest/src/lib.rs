@@ -49,6 +49,7 @@
 //! | Bounded upward discovery ([`discover_manifest`]) | Implemented |
 //! | Deterministic workspace expansion ([`Workspace`]) | Implemented |
 //! | Import-map & workspace resolution ([`ImportResolver`]) | Implemented (wired into V8 and QuickJS runtimes) |
+//! | `tasks` schema and [`TaskMap::schedule`] | Implemented; this crate does not spawn |
 //! | `include` / `exclude` matching | Not implemented |
 //! | npm, JSR, and Node loading by this crate | Not implemented |
 //! | GitHub loading | Implemented by the V8 runtime, not this crate |
@@ -61,16 +62,19 @@
 //! [`ImportResolver`] read only bounded local manifest metadata.
 
 mod discovery;
+mod edit;
 mod error;
 pub mod jsonc;
 mod manifest;
 mod resolver;
 mod specifier;
+mod tasks;
 mod workspace;
 
 pub use discovery::DiscoveredManifest;
 pub use discovery::MAX_DISCOVERY_DEPTH;
 pub use discovery::discover_manifest;
+pub use edit::edit_string_member;
 pub use error::Error;
 pub use manifest::DbConfig;
 pub use manifest::DbDriver;
@@ -87,6 +91,7 @@ pub use manifest::Pattern;
 pub use resolver::ImportResolver;
 pub use resolver::ResolvedImport;
 pub use specifier::GhSpecifier;
+pub use specifier::GithubPackageSpecifier;
 pub use specifier::JsrSpecifier;
 pub use specifier::MAX_SPECIFIER_BYTES;
 pub use specifier::NormalizedSpecifier;
@@ -94,6 +99,15 @@ pub use specifier::NpmSpecifier;
 pub use specifier::SpecifierKind;
 pub use specifier::Support;
 pub use specifier::normalize_specifier;
+pub use tasks::MAX_TASK_COMMAND_BYTES;
+pub use tasks::MAX_TASK_CWD_BYTES;
+pub use tasks::MAX_TASK_DEPENDENCIES;
+pub use tasks::MAX_TASK_DESCRIPTION_BYTES;
+pub use tasks::MAX_TASK_NAME_BYTES;
+pub use tasks::MAX_TASKS;
+pub use tasks::TaskDefinition;
+pub use tasks::TaskMap;
+pub use tasks::TaskName;
 pub use workspace::MAX_WORKSPACE_GLOB_ENTRIES;
 pub use workspace::MAX_WORKSPACE_MEMBERS;
 pub use workspace::Workspace;

@@ -37,13 +37,16 @@ pub mod github;
 pub mod jsr;
 pub mod remote;
 
-pub use github::github_url;
+pub use github::{
+    GithubArchive, GithubError, fetch_github_package, github_url, resolve_github_commit,
+    validate_github_archive_redirect,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use remote::TestRemoteResponse;
 pub use remote::{
-    Cache, DEFAULT_MAX_REDIRECTS, FetchedModule, OfflineModule, Redactions, RemoteClient,
-    RemoteError, RemoteOptions, RemoteRequest, RemoteResponse, RemoteTransport, diagnostic_url,
-    display_url, validate_url,
+    Cache, DEFAULT_MAX_REDIRECTS, FetchedModule, OfflineModule, RawHttpResponse, Redactions,
+    RemoteClient, RemoteError, RemoteOptions, RemoteRequest, RemoteResponse, RemoteTransport,
+    diagnostic_url, display_url, validate_url,
 };
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]

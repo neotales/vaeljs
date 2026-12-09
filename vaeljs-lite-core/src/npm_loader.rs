@@ -18,10 +18,11 @@ use url::Url;
 use vaeljs_module_policy::is_path_specifier;
 use vaeljs_npm::{
     CasStore, DEFAULT_REGISTRY_ORIGIN, ExportsResolver, LOCKFILE_NAME, LoadedNpmModule, Lockfile,
-    MAX_DISCOVERY_DEPTH, NpmLimits, NpmReferrerResolution, NpmRootRequest, NpmSpecifier,
-    NpmrcConfig, PackageName, ProjectPackageResolver, ProjectResolution, RemoteNpmRegistry,
-    ResolvedNpmGraph, ResolverError, TargetPlatform, VersionConstraint,
-    resolve_requests_with_lockfile_and_npmrc, split_bare_package_specifier,
+    MAX_DISCOVERY_DEPTH, NpmCjsTarget, NpmLimits, NpmReferrerResolution, NpmResolveOutcome,
+    NpmResolvedFile, NpmRootRequest, NpmSpecifier, NpmrcConfig, PackageName,
+    ProjectPackageResolver, ProjectResolution, RemoteNpmRegistry, ResolvedNpmGraph, ResolverError,
+    TargetPlatform, VersionConstraint, resolve_requests_with_lockfile_and_npmrc,
+    split_bare_package_specifier, workspace_lock_dir,
 };
 use vaeljs_remote::{RemoteClient, RemoteOptions};
 
@@ -194,10 +195,13 @@ pub(crate) struct NpmLoader {
     remote: Option<RemoteClient>,
     cas_root: Option<PathBuf>,
     manifest_root: Option<PathBuf>,
+    npm_cjs: bool,
     graph: RefCell<Option<ResolvedNpmGraph>>,
     projects: RefCell<BTreeMap<PathBuf, Option<ProjectPackageResolver>>>,
     lockfiles: RefCell<BTreeMap<PathBuf, LockfileSlot>>,
     npmrcs: RefCell<BTreeMap<PathBuf, NpmrcConfig>>,
+    jsr_lock_dir: RefCell<Option<PathBuf>>,
+    locked_jsr_urls: RefCell<BTreeSet<String>>,
 }
 
 impl NpmLoader {
@@ -217,15 +221,88 @@ impl NpmLoader {
             remote,
             cas_root,
             manifest_root,
+            npm_cjs: true,
             graph: RefCell::new(None),
             projects: RefCell::new(BTreeMap::new()),
             lockfiles: RefCell::new(BTreeMap::new()),
             npmrcs: RefCell::new(BTreeMap::new()),
+            jsr_lock_dir: RefCell::new(None),
+            locked_jsr_urls: RefCell::new(BTreeSet::new()),
         }
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
         self.options.enabled
+    }
+
+    /// CAS root used for locked packages. GitHub packages use this even when
+    /// `--no-npm` has disabled `npm:` resolution.
+    pub(crate) fn cache_root(&self) -> Option<&Path> {
+        self.cas_root.as_deref()
+    }
+
+    /// Directory of the configured manifest, when the runtime has one.
+    pub(crate) fn manifest_root(&self) -> Option<&Path> {
+        self.manifest_root.as_deref()
+    }
+
+    /// Whether a missing GitHub pin may be fetched. Frozen and offline stay closed.
+    pub(crate) fn github_fetch_allowed(&self) -> bool {
+        !self.options.frozen_lockfile && !self.options.offline
+    }
+
+    /// Loads a locked npm package key into the graph and returns its `npm://` URL.
+    ///
+    /// Used by a `github-pkg://` module whose `dependencies.npm` pins `pkg_key`.
+    /// The load is from `vael.lock` and the CAS. It does not contact a registry.
+    pub(crate) fn resolve_pinned_npm_key(
+        &self,
+        pkg_key: &str,
+        subpath: Option<&str>,
+        lock_dir: &Path,
+    ) -> Result<Url, String> {
+        if !self.options.enabled {
+            return Err("npm module resolution is disabled (--no-npm)".to_owned());
+        }
+        let cas = self.cas_store()?;
+        let _ = self.ensure_lockfile_slot(lock_dir, Some(lock_dir))?;
+        let lockfiles = self.lockfiles.borrow();
+        let slot = lockfiles
+            .get(lock_dir)
+            .ok_or_else(|| "internal error: missing lockfile slot".to_owned())?;
+        if let Some(url) = self
+            .graph
+            .borrow()
+            .as_ref()
+            .and_then(|graph| pinned_instance_url(graph, pkg_key, subpath))
+        {
+            return Ok(url);
+        }
+        let (sub_graph, url) = vaeljs_npm::load_locked_npm_package(
+            &slot.lockfile,
+            &cas,
+            pkg_key,
+            subpath,
+            self.options.registry_origin.as_str(),
+        )
+        .map_err(|err| err.to_string())?;
+        drop(lockfiles);
+        let mut graph_slot = self.graph.borrow_mut();
+        match graph_slot.as_mut() {
+            Some(existing) => existing.merge(sub_graph),
+            None => *graph_slot = Some(sub_graph),
+        }
+        Ok(url)
+    }
+
+    /// Enables or disables CommonJS facades inside `npm:` (`--no-npm-cjs`).
+    pub(crate) fn set_npm_cjs(&mut self, enabled: bool) {
+        self.npm_cjs = enabled;
+    }
+
+    /// Returns whether CommonJS facades are enabled for this loader.
+    pub(crate) fn npm_cjs(&self) -> bool {
+        self.npm_cjs
     }
 
     /// Resolves an explicit `npm:...` specifier from a local referrer.
@@ -251,7 +328,7 @@ impl NpmLoader {
             .as_ref()
             .ok_or_else(|| "internal error: npm graph not initialized".to_owned())?;
         graph
-            .resolve_root_specifier(&spec)
+            .resolve_root_specifier_with_cjs(&spec, self.npm_cjs)
             .map_err(|err| err.to_string())
     }
 
@@ -335,7 +412,7 @@ impl NpmLoader {
             .as_ref()
             .ok_or_else(|| "internal error: npm graph not initialized".to_owned())?;
         match project
-            .resolve_specifier(specifier, graph)
+            .resolve_specifier_with_cjs(specifier, graph, self.npm_cjs)
             .map_err(|err| err.to_string())?
         {
             ProjectResolution::NotIntercepted => Ok(None),
@@ -358,6 +435,16 @@ impl NpmLoader {
         let graph = graph_borrow
             .as_ref()
             .ok_or_else(|| format!("npm module `{referrer}` is not in the resolved graph"))?;
+        if self.npm_cjs {
+            return match graph
+                .resolve_from_npm_referrer_with_cjs(referrer, specifier, true)
+                .map_err(|err| err.to_string())?
+            {
+                NpmResolveOutcome::NpmModule(file) => Ok(NpmReferrerAction::ResolvedUrl(file.url)),
+                NpmResolveOutcome::VaelBuiltin(s) => Ok(NpmReferrerAction::DelegateVaelBuiltin(s)),
+                NpmResolveOutcome::NodeBuiltin(s) => Ok(NpmReferrerAction::DelegateNodeBuiltin(s)),
+            };
+        }
         match graph
             .resolve_from_npm_referrer(referrer, specifier)
             .map_err(|err| err.to_string())?
@@ -366,6 +453,60 @@ impl NpmLoader {
             NpmReferrerResolution::VaelBuiltin(s) => Ok(NpmReferrerAction::DelegateVaelBuiltin(s)),
             NpmReferrerResolution::NodeBuiltin(s) => Ok(NpmReferrerAction::DelegateNodeBuiltin(s)),
         }
+    }
+
+    /// Whether the referrer package declares `specifier`'s package name.
+    pub(crate) fn referrer_declares_package(
+        &self,
+        referrer: &Url,
+        specifier: &str,
+    ) -> Result<bool, String> {
+        let graph_borrow = self.graph.borrow();
+        let graph = graph_borrow
+            .as_ref()
+            .ok_or_else(|| format!("npm module `{referrer}` is not in the resolved graph"))?;
+        graph
+            .referrer_declares_package(referrer, specifier)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Whether `caller` and `filename` are the same instance and `filename` is a real tree file.
+    pub(crate) fn caller_owns_instance_file(&self, caller: &Url, filename: &Url) -> bool {
+        self.graph
+            .borrow()
+            .as_ref()
+            .is_some_and(|graph| graph.caller_owns_instance_file(caller, filename))
+    }
+
+    /// Classifies and reads verified bytes for a CJS-capable `npm://` URL.
+    pub(crate) fn load_classified(&self, url: &Url) -> Result<(NpmResolvedFile, Vec<u8>), String> {
+        if !self.options.enabled {
+            return Err("npm module loading is disabled (--no-npm)".to_owned());
+        }
+        let graph_borrow = self.graph.borrow();
+        let graph = graph_borrow
+            .as_ref()
+            .ok_or_else(|| format!("npm module `{url}` is not in the resolved graph"))?;
+        let file = graph.classify_url(url).map_err(|err| err.to_string())?;
+        let bytes = graph.read_url_bytes(url).map_err(|err| err.to_string())?;
+        Ok((file, bytes))
+    }
+
+    /// Confined `require()` resolution for an `npm://` parent.
+    pub(crate) fn resolve_cjs_specifier(
+        &self,
+        parent: &Url,
+        specifier: &str,
+        is_bare_node_builtin: impl Fn(&str) -> bool,
+    ) -> Result<NpmCjsTarget, vaeljs_npm::ResolverError> {
+        let graph_borrow = self.graph.borrow();
+        let graph =
+            graph_borrow
+                .as_ref()
+                .ok_or_else(|| vaeljs_npm::ResolverError::UnresolvedTarget {
+                    reason: format!("npm module `{parent}` is not in the resolved graph"),
+                })?;
+        graph.resolve_cjs_specifier_with_builtins(parent, specifier, is_bare_node_builtin)
     }
 
     /// Loads and content-verifies a virtual `npm://` module from [`CasStore`].
@@ -380,6 +521,57 @@ impl NpmLoader {
         graph
             .load_module_verified(url)
             .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn cas_for_jsr(&self) -> Result<CasStore, String> {
+        self.cas_store()
+    }
+
+    /// Reads `vael.lock` for a file referrer, remembering the directory so a
+    /// later `jsr.io` referrer can reuse it. `--no-npm` does not disable this.
+    ///
+    /// A `vael.jsonc` workspace member reads the root lockfile via
+    /// [`workspace_lock_dir`], not a nearer member file and not an ancestor
+    /// outside that workspace.
+    pub(crate) fn lockfile_for_jsr(&self, referrer: &str) -> Result<Option<Lockfile>, String> {
+        let file_dir = if let Ok(url) = url::Url::parse(referrer)
+            && url.scheme() == "file"
+            && let Ok(path) = url.to_file_path()
+        {
+            path.parent().map(Path::to_path_buf)
+        } else if referrer.starts_with('/') || referrer.starts_with('.') {
+            Path::new(referrer).parent().map(Path::to_path_buf)
+        } else {
+            None
+        };
+        if let Some(dir) = file_dir
+            && let Some((found, lockfile)) = jsr_lock_near(&dir)?
+        {
+            *self.jsr_lock_dir.borrow_mut() = Some(found);
+            return Ok(Some(lockfile));
+        }
+        if let Some(dir) = self.jsr_lock_dir.borrow().clone() {
+            return Ok(vaeljs_npm::read_lockfile_near(&dir)?.map(|(_, lock)| lock));
+        }
+        if let Some(dir) = &self.manifest_root
+            && let Some((found, lockfile)) = vaeljs_npm::read_lockfile_near(dir)?
+        {
+            *self.jsr_lock_dir.borrow_mut() = Some(found);
+            return Ok(Some(lockfile));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn remember_locked_jsr(&self, url: &str) {
+        self.locked_jsr_urls.borrow_mut().insert(url.to_owned());
+    }
+
+    pub(crate) fn is_locked_jsr_url(&self, url: &str) -> bool {
+        self.locked_jsr_urls.borrow().contains(url)
+    }
+
+    pub(crate) fn jsr_project_dir(&self) -> Option<PathBuf> {
+        self.jsr_lock_dir.borrow().clone()
     }
 
     fn cas_store(&self) -> Result<CasStore, String> {
@@ -411,7 +603,12 @@ impl NpmLoader {
         referrer_dir: &Path,
         project_dir: Option<&Path>,
     ) -> Result<PathBuf, String> {
-        let (lock_dir, persist_on_change) = if let Some(dir) = project_dir {
+        let workspace_root = workspace_lock_dir(referrer_dir).map_err(|err| err.to_string())?;
+        let (lock_dir, persist_on_change) = if let Some(dir) = workspace_root {
+            // A vael.jsonc workspace owns one lockfile at the root, even when a
+            // member directory has its own package.json.
+            (dir, true)
+        } else if let Some(dir) = project_dir {
             (dir.to_path_buf(), true)
         } else if let Some(dir) = &self.manifest_root {
             (dir.clone(), true)
@@ -608,6 +805,48 @@ impl NpmLoader {
         }
         Ok(())
     }
+}
+
+/// Workspace root lock when `start` is inside a `vael.jsonc` workspace.
+///
+/// A missing root lock is absence, not a walk into a lock outside the
+/// workspace. Standalone directories keep [`vaeljs_npm::read_lockfile_near`].
+fn jsr_lock_near(start: &Path) -> Result<Option<(PathBuf, Lockfile)>, String> {
+    match workspace_lock_dir(start).map_err(|err| err.to_string())? {
+        Some(root) => read_regular_lock(&root),
+        None => vaeljs_npm::read_lockfile_near(start),
+    }
+}
+
+fn read_regular_lock(dir: &Path) -> Result<Option<(PathBuf, Lockfile)>, String> {
+    let path = dir.join(LOCKFILE_NAME);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err("refusing to read a symlinked vael.lock".to_owned())
+        }
+        Ok(_) => {
+            let lockfile = Lockfile::read_from_path(&path).map_err(|err| err.to_string())?;
+            Ok(Some((dir.to_path_buf(), lockfile)))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn pinned_instance_url(
+    graph: &ResolvedNpmGraph,
+    pkg_key: &str,
+    subpath: Option<&str>,
+) -> Option<Url> {
+    let instance_id = graph.instances().iter().find_map(|(id, pkg)| {
+        let key = if pkg.ctx == "0" {
+            format!("{}@{}", pkg.name, pkg.version)
+        } else {
+            format!("{}@{}~{}", pkg.name, pkg.version, pkg.ctx)
+        };
+        (key == pkg_key).then(|| id.clone())
+    })?;
+    graph.resolve_instance_entry(&instance_id, subpath).ok()
 }
 
 fn local_referrer_dir(referrer: &str) -> Result<PathBuf, String> {

@@ -71,7 +71,6 @@ const RESERVED_FIELDS: &[(&str, &str)] = &[
         "importMap",
         "use `imports`; import-map application is not implemented",
     ),
-    ("tasks", "task execution is not implemented"),
     ("compilerOptions", "compiler options are not implemented"),
     ("lint", "lint configuration is not implemented"),
     ("fmt", "format configuration is not implemented"),
@@ -121,6 +120,8 @@ pub struct Manifest {
     pub workspaces: Vec<Pattern>,
     /// Optional non-secret database and migration metadata.
     pub db: Option<DbConfig>,
+    /// Task definitions. Empty when `tasks` is omitted. Not executed here.
+    pub tasks: crate::TaskMap,
 }
 
 impl Manifest {
@@ -162,6 +163,7 @@ impl Manifest {
         let mut imports = ImportMap::default();
         let mut workspaces = Vec::new();
         let mut db = None;
+        let mut tasks = crate::TaskMap::default();
 
         for (key, value) in &object {
             match key.as_str() {
@@ -175,6 +177,7 @@ impl Manifest {
                 "imports" => imports = parse_imports(value)?,
                 "workspaces" => workspaces = parse_patterns(value, "workspaces")?,
                 "db" => db = Some(parse_db(value)?),
+                "tasks" => tasks = crate::tasks::parse_tasks(value)?,
                 other => {
                     let position = positions
                         .get(other)
@@ -197,6 +200,7 @@ impl Manifest {
             imports,
             workspaces,
             db,
+            tasks,
         })
     }
 

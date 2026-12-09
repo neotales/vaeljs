@@ -22,11 +22,16 @@
 
 use std::path::Path;
 
+pub mod cjs_exports;
 pub mod host;
 #[cfg(feature = "test-glob")]
 pub mod test_glob;
 #[cfg(feature = "typescript")]
 pub mod typescript;
+
+#[cfg(feature = "cjs-exports")]
+pub use cjs_exports::{extract_cjs_named_exports, looks_like_esm_syntax};
+pub use cjs_exports::{js_string_literal, render_cjs_facade, render_json_facade};
 
 /// How a file would be executed, decided by its name alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +165,67 @@ pub fn package_module_format(
         }
     };
     Err(reason.to_string())
+}
+
+/// How an `npm:` package file is loaded when confined CommonJS is enabled.
+///
+/// [`package_module_format`] stays the ESM contract. Callers that want CJS or
+/// JSON inside a virtual `npm://` package call this function instead.
+/// `--no-npm-cjs` keeps calling [`package_module_format`], so those error
+/// strings stay stable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NpmLoadKind {
+    /// ECMAScript or erasable TypeScript. Do not wrap.
+    Esm(ModuleFormat),
+    /// CommonJS. The loader emits a facade and evaluates the wrapper.
+    CommonJs,
+    /// JSON. The loader emits a JSON facade. Not an ESM import under
+    /// [`package_module_format`].
+    Json,
+}
+
+/// Classifies a file inside an `npm:` package for the confined CommonJS loader.
+///
+/// Extension rules match [`package_module_format`], including the same error
+/// strings for `.node`, `.cts`, `.tsx`, `.jsx`, `.wasm`, declaration files,
+/// extensionless paths, and unknown extensions. `.cjs` and `.json` are
+/// accepted here, and `.js` without `"type": "module"` is [`NpmLoadKind::CommonJs`]
+/// rather than an error. `.mjs` inside a CommonJS package stays ESM.
+pub fn npm_load_kind(path: &Path, nearest_type: PackageType) -> Result<NpmLoadKind, String> {
+    if is_declaration_file(path) {
+        return Err(DECLARATION_REASON.to_string());
+    }
+    let Some(extension) = path.extension() else {
+        return Err(PACKAGE_EXTENSIONLESS_REASON.to_string());
+    };
+    let extension = match extension.to_str() {
+        Some(extension) => extension.to_ascii_lowercase(),
+        None => return Err("the file extension is not valid UTF-8".to_string()),
+    };
+
+    match extension.as_str() {
+        "mjs" | "vjs" => Ok(NpmLoadKind::Esm(ModuleFormat::JavaScript)),
+        "mts" | "vts" => Ok(NpmLoadKind::Esm(ModuleFormat::TypeScript)),
+        "js" => match nearest_type {
+            PackageType::Module => Ok(NpmLoadKind::Esm(ModuleFormat::JavaScript)),
+            PackageType::CommonJs | PackageType::Unspecified => Ok(NpmLoadKind::CommonJs),
+        },
+        "ts" => match nearest_type {
+            PackageType::Module => Ok(NpmLoadKind::Esm(ModuleFormat::TypeScript)),
+            PackageType::CommonJs | PackageType::Unspecified => {
+                Err(PACKAGE_TS_TYPE_REASON.to_string())
+            }
+        },
+        "cjs" => Ok(NpmLoadKind::CommonJs),
+        "json" => Ok(NpmLoadKind::Json),
+        "tsx" | "jsx" => Err(JSX_REASON.to_string()),
+        "cts" => Err(CTS_REASON.to_string()),
+        "wasm" => Err(WASM_REASON.to_string()),
+        "node" => Err(NATIVE_REASON.to_string()),
+        other => Err(format!(
+            "unknown module extension `.{other}`; vaeljs loads ECMAScript modules (.mjs, .vjs, or .js under \"type\": \"module\") and erasable TypeScript (.mts, .vts, or .ts under \"type\": \"module\")"
+        )),
+    }
 }
 
 /// Returns whether a file name is a declaration file.
@@ -369,6 +435,85 @@ mod tests {
                 assert!(
                     package_module_format(Path::new(rejected), pkg_type).is_err(),
                     "`{rejected}` should be rejected under {pkg_type:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn npm_load_kind_accepts_cjs_and_json_without_loosening_esm_errors() {
+        for pkg_type in [
+            PackageType::Module,
+            PackageType::CommonJs,
+            PackageType::Unspecified,
+        ] {
+            assert_eq!(
+                npm_load_kind(Path::new("index.mjs"), pkg_type),
+                Ok(NpmLoadKind::Esm(ModuleFormat::JavaScript))
+            );
+            assert_eq!(
+                npm_load_kind(Path::new("INDEX.VJS"), pkg_type),
+                Ok(NpmLoadKind::Esm(ModuleFormat::JavaScript))
+            );
+            assert_eq!(
+                npm_load_kind(Path::new("index.mts"), pkg_type),
+                Ok(NpmLoadKind::Esm(ModuleFormat::TypeScript))
+            );
+            assert_eq!(
+                npm_load_kind(Path::new("INDEX.VTS"), pkg_type),
+                Ok(NpmLoadKind::Esm(ModuleFormat::TypeScript))
+            );
+            assert_eq!(
+                npm_load_kind(Path::new("mod.CJS"), pkg_type),
+                Ok(NpmLoadKind::CommonJs)
+            );
+            assert_eq!(
+                npm_load_kind(Path::new("data.JSON"), pkg_type),
+                Ok(NpmLoadKind::Json)
+            );
+        }
+
+        assert_eq!(
+            npm_load_kind(Path::new("index.js"), PackageType::Module),
+            Ok(NpmLoadKind::Esm(ModuleFormat::JavaScript))
+        );
+        assert_eq!(
+            npm_load_kind(Path::new("index.ts"), PackageType::Module),
+            Ok(NpmLoadKind::Esm(ModuleFormat::TypeScript))
+        );
+        for pkg_type in [PackageType::CommonJs, PackageType::Unspecified] {
+            assert_eq!(
+                npm_load_kind(Path::new("index.js"), pkg_type),
+                Ok(NpmLoadKind::CommonJs)
+            );
+            assert_eq!(
+                npm_load_kind(Path::new("index.ts"), pkg_type).unwrap_err(),
+                package_module_format(Path::new("index.ts"), pkg_type).unwrap_err()
+            );
+        }
+
+        for rejected in [
+            "mod.cts",
+            "types.d.ts",
+            "types.d.mts",
+            "types.d.vts",
+            "types.d.cts",
+            "view.tsx",
+            "view.jsx",
+            "mod.wasm",
+            "native.node",
+            "noext",
+            "readme.md",
+        ] {
+            for pkg_type in [
+                PackageType::Module,
+                PackageType::CommonJs,
+                PackageType::Unspecified,
+            ] {
+                assert_eq!(
+                    npm_load_kind(Path::new(rejected), pkg_type).unwrap_err(),
+                    package_module_format(Path::new(rejected), pkg_type).unwrap_err(),
+                    "`{rejected}` under {pkg_type:?}"
                 );
             }
         }

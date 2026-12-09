@@ -57,9 +57,15 @@ mod fs_acl;
 #[cfg(feature = "test-support")]
 #[path = "core_suite/github.rs"]
 mod github;
+#[cfg(feature = "npm")]
+#[path = "core_suite/github_pkg.rs"]
+mod github_pkg;
 #[cfg(feature = "test-support")]
 #[path = "core_suite/jsr.rs"]
 mod jsr;
+#[cfg(feature = "npm")]
+#[path = "core_suite/jsr_lock.rs"]
+mod jsr_lock;
 #[cfg(feature = "vael-keepass")]
 #[path = "core_suite/keepass.rs"]
 mod keepass;

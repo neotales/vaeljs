@@ -876,7 +876,7 @@
                     this.setHeader("Host", isDefaultPort ? this.host : `${this.host}:${this.port}`);
                 }
                 if (cb) {
-                    this.once("response", cb);
+                    this.once("response", bindAsyncContinuation(cb));
                 }
 
                 const AgentCtor = cfg.agentCtor || Agent;
@@ -1355,6 +1355,8 @@
                 this.requestTimeout = 300000;
                 this.maxHeadersCount = null;
                 if (typeof listener === "function") {
+                    // Do not freeze a createServer-time ALS snapshot. request listeners
+                    // run in the accept/data continuation that emits "request".
                     this.on("request", listener);
                 }
                 this.on("connection", (socket) => {

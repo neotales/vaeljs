@@ -57,15 +57,15 @@ fn main() -> Result<(), vaeljs_node_core::NodeCoreError> {
 
 * **`buffer`**: Bounded encoding/decoding (`utf8`, `hex`, `base64`, `base64url`, `latin1`, `ascii`, `utf16le`) plus `is_utf8` / `is_ascii`.
 * **`canonical`**: Authoritative specifier lists (`SUPPORTED_NODE_MODULES`, `SUPPORTED_LITE_NODE_MODULES`) and bare-name guard (`is_known_bare_node_module`) so bare names like `"fs"` are never silently aliased to `vael:*`.
-* **`child_process`**: Shell-free `spawn_sync` with concurrent bounded pipe draining and timeout reaping.
+* **`child_process`**: Shell-free `spawn_sync` with concurrent bounded pipe draining and timeout reaping, plus the shared streaming `spawn` factory (`stdio` `"pipe"`, `"ignore"`, and `"inherit"`). Omitting `options.env` forwards a snapshot of `process.env`, including runtime overrides and deletions; providing `env` replaces that snapshot completely.
 * **`crypto` / `fs`**: Direct re-exports of `vaeljs_std::crypto` and `vaeljs_std::fs`.
 * **`net`**: Strict IPv4/IPv6 parsing, CIDR/`BlockList` containment helpers, and bounded RFC 1035 DNS wire-format query/response codecs.
-* **`os` / `path` / `process` / `tty` / `url` / `zlib`**: Bounded host metadata, POSIX/Win32 lexical paths (`matches_glob`, `to_namespaced_path`), `exec_path`/env/stdio/monotonic clock, `isatty`, hardened `file:` URL handling, and synchronous gzip/deflate/unzip + `crc32`.
-* **`NODE_COMPAT_FACTORY_SOURCE`**: Shared strict-ESM module factory embedded by both runtimes with zero `globalThis` leakage.
+* **`os` / `path` / `process` / `tty` / `url` / `zlib`**: Bounded host metadata, POSIX/Win32 lexical paths (`matches_glob`, `to_namespaced_path`), `exec_path`, env snapshot, `getBuiltinModule`, stdio, monotonic clock, `isatty`, hardened `file:` URL handling, and gzip/deflate/unzip/Brotli plus incremental streams and `crc32`.
+* **`NODE_COMPAT_FACTORY_SOURCE`**: Shared strict-ESM module factory embedded by both runtimes with zero `globalThis` leakage. Streaming `spawn` stdio, `process.env` snapshot forwarding, and `process.getBuiltinModule` live in this factory; the host adapters live in `vaeljs-core` and `vaeljs-lite-core`.
 
 ## Limitations
 
-* **Synchronous primitives only:** Async Tier 1 (`node:fs/promises`, `node:timers`, `node:timers/promises`) and V8-only Tier 2 (`node:net`, `node:tls`, `node:http`, `node:https`, `node:dns`, `node:dns/promises`, `node:readline`, `node:readline/promises`, `node:async_hooks`) event-loop and Tokio/TLS adapters live in `vaeljs-core`, not in this crate.
+* **Synchronous Rust primitives:** Async Tier 1 (`node:fs/promises`, `node:timers`, `node:timers/promises`), streaming `spawn` host adapters, and V8-only Tier 2 (`node:net`, `node:tls`, `node:http`, `node:https`, `node:dns`, `node:dns/promises`, `node:readline`, `node:readline/promises`, `node:async_hooks`) event-loop and Tokio/TLS adapters live in `vaeljs-core` and `vaeljs-lite-core`, not in this crate.
 * **Bounded inputs and outputs:** Path lengths (`MAX_SINGLE_PATH_BYTES`, `MAX_AGGREGATE_PATH_BYTES`), buffer encode/decode sizes, and zlib output/expansion ratios enforce hard ceilings and return `NodeCoreError`.
 
 ## Verification

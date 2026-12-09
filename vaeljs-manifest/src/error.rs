@@ -140,4 +140,27 @@ pub enum Error {
         /// The offending `db` field name.
         field: &'static str,
     },
+    /// A requested task, or one of its dependencies, is not in the task map.
+    ///
+    /// `task` is the name that declared the dependency, or the requested name
+    /// when that name itself is absent. `missing` is the name that was not found.
+    #[error("task '{task}' depends on missing task '{missing}'")]
+    TaskMissingDependency {
+        /// The task that needed `missing`, or the requested name when it is absent.
+        task: String,
+        /// The task name that is not in the map.
+        missing: String,
+    },
+    /// Task dependencies form a cycle.
+    ///
+    /// `cycle` is in stack order and includes the repeated name at both ends.
+    #[error("task dependency cycle: {}", format_task_cycle(.cycle))]
+    TaskCycle {
+        /// Task names from the start of the cycle through the repeated name.
+        cycle: Vec<String>,
+    },
+}
+
+fn format_task_cycle(cycle: &[String]) -> String {
+    cycle.join(" -> ")
 }

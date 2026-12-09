@@ -35,7 +35,7 @@ use vaeljs_node_core::buffer::{
     is_utf8 as buf_is_utf8, try_encode as buf_try_encode,
 };
 use vaeljs_node_core::child_process::{
-    DEFAULT_MAX_BUFFER, MAX_MAX_BUFFER, SpawnOptions, spawn_sync,
+    DEFAULT_MAX_BUFFER, MAX_MAX_BUFFER, SpawnOptions, StdioMode, spawn_sync,
 };
 use vaeljs_node_core::crypto::cipher::{
     CipherBudget, CipherDirection, CipherError, CipherErrorCode, CipherLimits, CipherTable,
@@ -51,8 +51,8 @@ use vaeljs_node_core::crypto::scrypt::{
 use vaeljs_node_core::fs::{
     CopyOptions, CpOptions, FdTable, FsErrorCode, MkdirOptions, ReadOptions, RemoveOptions,
     SymlinkKind, WriteOptions, access, chmod, copy_file, cp, exists, lstat, mkdir,
-    parse_open_flags, read_dir, read_file, readlink, realpath, remove, rename, stat, symlink,
-    truncate, write_file,
+    parse_open_flags, read_dir, read_dir_recursive, read_file, readlink, realpath, remove, rename,
+    stat, symlink, truncate, utimes, write_file,
 };
 use vaeljs_node_core::helpers::{
     DEFAULT_MAX_FS_READ_BYTES, fs_error_code_str, mkdtemp, node_error_code_str, random_uuid,
@@ -60,7 +60,8 @@ use vaeljs_node_core::helpers::{
 };
 use vaeljs_node_core::os::{
     arch as os_arch, available_parallelism, cpus_count, dev_null, endianness, eol, homedir,
-    hostname, machine, os_type, platform as os_platform, release as os_release, tmpdir,
+    hostname, machine, network_interfaces as os_network_interfaces, os_type,
+    platform as os_platform, release as os_release, tmpdir, user_info as os_user_info,
 };
 use vaeljs_node_core::path::{
     ParsedPath, Style, basename, delimiter, dirname, extname, format, is_absolute, join,
@@ -73,9 +74,10 @@ use vaeljs_node_core::url::{
     UrlComponent, file_url_to_path, parse_url, path_to_file_url, update_url,
 };
 use vaeljs_node_core::zlib::{
-    crc32 as zlib_crc32, deflate as zlib_deflate, deflate_raw as zlib_deflate_raw,
-    gunzip as zlib_gunzip, gzip as zlib_gzip, inflate as zlib_inflate,
-    inflate_raw as zlib_inflate_raw, unzip as zlib_unzip,
+    ZlibStreamKind, ZlibStreamOptions, ZlibStreamTable, brotli_compress as zlib_brotli_compress,
+    brotli_decompress as zlib_brotli_decompress, crc32 as zlib_crc32, deflate as zlib_deflate,
+    deflate_raw as zlib_deflate_raw, gunzip as zlib_gunzip, gzip as zlib_gzip,
+    inflate as zlib_inflate, inflate_raw as zlib_inflate_raw, unzip as zlib_unzip,
 };
 use vaeljs_node_core::{NodeCoreError, NodeCoreErrorCode};
 use zeroize::Zeroizing;
@@ -659,6 +661,17 @@ struct DirEntryDto {
     is_symbolic_link: bool,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecursiveDirEntryDto {
+    name: String,
+    relative_path: String,
+    parent_path: String,
+    is_file: bool,
+    is_directory: bool,
+    is_symbolic_link: bool,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct CpOptsDto {
@@ -695,6 +708,10 @@ struct SpawnOptsDto {
     env: Option<Vec<(String, String)>>,
     timeout_ms: Option<u64>,
     max_buffer: Option<usize>,
+    clear_env: bool,
+    stdin_mode: Option<String>,
+    stdout_mode: Option<String>,
+    stderr_mode: Option<String>,
 }
 
 fn read_v8_bytes<'s, 'i>(
@@ -933,6 +950,64 @@ fn op_node_os_release() -> String {
 #[string]
 fn op_node_os_dev_null() -> &'static str {
     dev_null()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OsUserInfoDto {
+    /// POSIX uid as `i64`. `serde_v8` emits a JS number for values inside the
+    /// safe-integer range, so `u32::MAX - 1` stays exact rather than `i32::MAX`.
+    uid: i64,
+    /// POSIX gid as `i64`. Same number encoding as `uid`.
+    gid: i64,
+    username: String,
+    homedir: String,
+    shell: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OsNetworkInterfaceDto {
+    name: String,
+    address: String,
+    netmask: String,
+    family: String,
+    mac: String,
+    internal: bool,
+    cidr: Option<String>,
+    scope_id: Option<u32>,
+}
+
+#[op2]
+#[serde]
+fn op_node_os_user_info() -> Result<OsUserInfoDto, NodeOpError> {
+    let info = os_user_info().map_err(NodeOpError::from_core)?;
+    Ok(OsUserInfoDto {
+        uid: info.uid,
+        gid: info.gid,
+        username: info.username,
+        homedir: info.homedir,
+        shell: info.shell,
+    })
+}
+
+#[op2]
+#[serde]
+fn op_node_os_network_interfaces() -> Result<Vec<OsNetworkInterfaceDto>, NodeOpError> {
+    let rows = os_network_interfaces().map_err(NodeOpError::from_core)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| OsNetworkInterfaceDto {
+            name: row.name,
+            address: row.address,
+            netmask: row.netmask,
+            family: row.family.to_owned(),
+            mac: row.mac,
+            internal: row.internal,
+            cidr: row.cidr,
+            scope_id: row.scope_id,
+        })
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -1283,6 +1358,21 @@ fn map_readdir_entries(path: &str) -> Result<Vec<DirEntryDto>, NodeOpError> {
         .collect())
 }
 
+fn map_readdir_recursive(path: &str) -> Result<Vec<RecursiveDirEntryDto>, NodeOpError> {
+    let entries = read_dir_recursive(path).map_err(NodeOpError::from_fs)?;
+    Ok(entries
+        .into_iter()
+        .map(|e| RecursiveDirEntryDto {
+            name: e.name,
+            relative_path: e.relative_path,
+            parent_path: e.parent_path,
+            is_file: e.is_file,
+            is_directory: e.is_directory,
+            is_symbolic_link: e.is_symlink,
+        })
+        .collect())
+}
+
 #[op2]
 #[buffer]
 fn op_node_fs_read_file_sync(#[string] path: String) -> Result<Vec<u8>, NodeOpError> {
@@ -1331,6 +1421,23 @@ fn op_node_fs_stat_sync(#[string] path: String, follow: bool) -> Result<StatDto,
 #[serde]
 fn op_node_fs_readdir_sync(#[string] path: String) -> Result<Vec<DirEntryDto>, NodeOpError> {
     map_readdir_entries(&path)
+}
+
+#[op2]
+#[serde]
+fn op_node_fs_readdir_recursive_sync(
+    #[string] path: String,
+) -> Result<Vec<RecursiveDirEntryDto>, NodeOpError> {
+    map_readdir_recursive(&path)
+}
+
+#[op2(fast)]
+fn op_node_fs_utimes_sync(
+    #[string] path: String,
+    atime: f64,
+    mtime: f64,
+) -> Result<(), NodeOpError> {
+    utimes(path, atime, mtime).map_err(NodeOpError::from_fs)
 }
 
 #[op2(fast)]
@@ -1642,6 +1749,23 @@ async fn op_node_fs_stat_async(
 #[serde]
 async fn op_node_fs_readdir_async(#[string] path: String) -> Result<Vec<DirEntryDto>, NodeOpError> {
     run_blocking(move || map_readdir_entries(&path)).await
+}
+
+#[op2]
+#[serde]
+async fn op_node_fs_readdir_recursive_async(
+    #[string] path: String,
+) -> Result<Vec<RecursiveDirEntryDto>, NodeOpError> {
+    run_blocking(move || map_readdir_recursive(&path)).await
+}
+
+#[op2]
+async fn op_node_fs_utimes_async(
+    #[string] path: String,
+    atime: f64,
+    mtime: f64,
+) -> Result<(), NodeOpError> {
+    run_blocking(move || utimes(path, atime, mtime).map_err(NodeOpError::from_fs)).await
 }
 
 #[op2]
@@ -2162,15 +2286,22 @@ fn op_node_fs_watch_close(state: &mut OpState, #[smi] id: u32) {
 // child_process ops
 // ---------------------------------------------------------------------------
 
+fn parse_stdio_mode(raw: Option<&str>) -> StdioMode {
+    raw.and_then(StdioMode::parse).unwrap_or(StdioMode::Pipe)
+}
+
 fn build_spawn_options(dto: SpawnOptsDto, stdin: Option<Vec<u8>>) -> SpawnOptions {
-    let has_env = dto.env.is_some();
+    let clear_env = dto.clear_env || dto.env.is_some();
     SpawnOptions {
         cwd: dto.cwd.map(PathBuf::from),
         env: dto.env,
-        clear_env: has_env,
+        clear_env,
         stdin,
         timeout_ms: dto.timeout_ms,
         max_buffer: dto.max_buffer.unwrap_or(DEFAULT_MAX_BUFFER),
+        stdin_mode: parse_stdio_mode(dto.stdin_mode.as_deref()),
+        stdout_mode: parse_stdio_mode(dto.stdout_mode.as_deref()),
+        stderr_mode: parse_stdio_mode(dto.stderr_mode.as_deref()),
     }
 }
 
@@ -2276,6 +2407,180 @@ async fn op_node_child_exec_file_async(
     let stdin = if has_input { Some(input) } else { None };
     let spawn_opts = build_spawn_options(opts, stdin);
     run_blocking(move || spawn_impl(&command, &args, &spawn_opts)).await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChildSpawnHandleDto {
+    id: u32,
+    pid: u32,
+    error_code: Option<&'static str>,
+    error_message: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChildReadDto {
+    chunk: Option<deno_core::ToJsBuffer>,
+    overflow: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChildWaitDto {
+    status: Option<i32>,
+    signal: Option<String>,
+    error_code: Option<&'static str>,
+    error_message: Option<String>,
+}
+
+#[op2]
+#[serde]
+fn op_node_child_spawn(
+    state: &mut OpState,
+    #[string] command: String,
+    #[serde] args: Vec<String>,
+    #[serde] opts: SpawnOptsDto,
+) -> Result<ChildSpawnHandleDto, NodeOpError> {
+    validate_child_limits(&args, &opts)?;
+    let spawn_opts = build_spawn_options(opts, None);
+    match state
+        .borrow_mut::<crate::node_child_spawn::NodeChildTable>()
+        .start(&command, &args, &spawn_opts)
+    {
+        Ok(started) => Ok(ChildSpawnHandleDto {
+            id: started.id,
+            pid: started.pid,
+            error_code: None,
+            error_message: None,
+        }),
+        Err(crate::node_child_spawn::SpawnStartError::Validation(err)) => {
+            Err(NodeOpError::from_core(err))
+        }
+        Err(crate::node_child_spawn::SpawnStartError::Failed { code, message }) => {
+            Ok(ChildSpawnHandleDto {
+                id: 0,
+                pid: 0,
+                error_code: Some(code),
+                error_message: Some(message),
+            })
+        }
+    }
+}
+
+#[op2]
+#[serde]
+async fn op_node_child_read(
+    state: Rc<RefCell<OpState>>,
+    #[smi] id: u32,
+    #[smi] which: u32,
+) -> Result<ChildReadDto, NodeOpError> {
+    let child = {
+        let state = state.borrow();
+        state
+            .borrow::<crate::node_child_spawn::NodeChildTable>()
+            .get(id)
+    };
+    let Some(child) = child else {
+        return Ok(ChildReadDto {
+            chunk: None,
+            overflow: false,
+        });
+    };
+    let which = u8::try_from(which).unwrap_or(0);
+    let read = crate::node_child_spawn::read_child(&child, which).await;
+    Ok(ChildReadDto {
+        chunk: read.bytes.map(Into::into),
+        overflow: read.overflow,
+    })
+}
+
+#[op2]
+async fn op_node_child_stdin_write(
+    state: Rc<RefCell<OpState>>,
+    #[smi] id: u32,
+    #[buffer(copy)] bytes: Vec<u8>,
+) -> Result<u32, NodeOpError> {
+    let child = {
+        let state = state.borrow();
+        state
+            .borrow::<crate::node_child_spawn::NodeChildTable>()
+            .get(id)
+    };
+    let Some(child) = child else {
+        return Err(NodeOpError::new(
+            "Error",
+            Some("EPIPE"),
+            "child stdin is closed",
+        ));
+    };
+    let written = crate::node_child_spawn::write_stdin(&child, &bytes)
+        .await
+        .map_err(|_| NodeOpError::new("Error", Some("EPIPE"), "failed to write child stdin"))?;
+    u32::try_from(written)
+        .map_err(|_| NodeOpError::new("RangeError", Some("ERR_OUT_OF_RANGE"), "write too large"))
+}
+
+#[op2]
+async fn op_node_child_stdin_close(
+    state: Rc<RefCell<OpState>>,
+    #[smi] id: u32,
+) -> Result<(), NodeOpError> {
+    let child = {
+        let state = state.borrow();
+        state
+            .borrow::<crate::node_child_spawn::NodeChildTable>()
+            .get(id)
+    };
+    if let Some(child) = child {
+        crate::node_child_spawn::close_stdin(&child)
+            .await
+            .map_err(|_| NodeOpError::new("Error", Some("EPIPE"), "failed to close child stdin"))?;
+    }
+    Ok(())
+}
+
+#[op2]
+#[serde]
+async fn op_node_child_wait(
+    state: Rc<RefCell<OpState>>,
+    #[smi] id: u32,
+) -> Result<ChildWaitDto, NodeOpError> {
+    let child = {
+        let state = state.borrow();
+        state
+            .borrow::<crate::node_child_spawn::NodeChildTable>()
+            .get(id)
+    };
+    let Some(child) = child else {
+        return Ok(ChildWaitDto {
+            status: None,
+            signal: None,
+            error_code: Some("ECHILD"),
+            error_message: Some("child process is not running".to_owned()),
+        });
+    };
+    let waited = crate::node_child_spawn::wait_child(&child).await;
+    Ok(ChildWaitDto {
+        status: waited.status,
+        signal: waited.signal,
+        error_code: waited.error_code,
+        error_message: waited.error_message,
+    })
+}
+
+#[op2(fast)]
+fn op_node_child_kill(state: &mut OpState, #[smi] id: u32) -> bool {
+    state
+        .borrow_mut::<crate::node_child_spawn::NodeChildTable>()
+        .kill(id)
+}
+
+#[op2(fast)]
+fn op_node_child_release(state: &mut OpState, #[smi] id: u32) {
+    state
+        .borrow_mut::<crate::node_child_spawn::NodeChildTable>()
+        .release(id);
 }
 
 // ---------------------------------------------------------------------------
@@ -2963,6 +3268,132 @@ async fn op_node_zlib_unzip_async(
     run_blocking(move || zlib_unzip(&bytes, max_output).map_err(NodeOpError::from_core)).await
 }
 
+fn zlib_stream_opts(
+    level: Option<f64>,
+    quality: Option<f64>,
+    lgwin: Option<f64>,
+    max_output: Option<f64>,
+) -> Result<ZlibStreamOptions, NodeOpError> {
+    Ok(ZlibStreamOptions {
+        level: parse_opt_nonneg_u32(level, "level")?,
+        quality: parse_opt_nonneg_u32(quality, "quality")?,
+        lgwin: parse_opt_nonneg_u32(lgwin, "lgwin")?,
+        max_output: parse_opt_nonneg_usize(max_output, "maxOutputLength")?,
+    })
+}
+
+#[op2]
+#[buffer]
+fn op_node_zlib_brotli_compress_sync<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    data: v8::Local<'s, v8::Value>,
+    quality: Option<f64>,
+    lgwin: Option<f64>,
+) -> Result<Vec<u8>, NodeOpError> {
+    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let quality = parse_opt_nonneg_u32(quality, "quality")?;
+    let lgwin = parse_opt_nonneg_u32(lgwin, "lgwin")?;
+    zlib_brotli_compress(&bytes, quality, lgwin).map_err(NodeOpError::from_core)
+}
+
+#[op2]
+#[buffer]
+fn op_node_zlib_brotli_decompress_sync<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    data: v8::Local<'s, v8::Value>,
+    max_output: Option<f64>,
+) -> Result<Vec<u8>, NodeOpError> {
+    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
+    zlib_brotli_decompress(&bytes, max_output).map_err(NodeOpError::from_core)
+}
+
+#[op2]
+#[buffer]
+async fn op_node_zlib_brotli_compress_async(
+    #[buffer(copy)] bytes: Vec<u8>,
+    quality: Option<f64>,
+    lgwin: Option<f64>,
+) -> Result<Vec<u8>, NodeOpError> {
+    let quality = parse_opt_nonneg_u32(quality, "quality")?;
+    let lgwin = parse_opt_nonneg_u32(lgwin, "lgwin")?;
+    run_blocking(move || {
+        zlib_brotli_compress(&bytes, quality, lgwin).map_err(NodeOpError::from_core)
+    })
+    .await
+}
+
+#[op2]
+#[buffer]
+async fn op_node_zlib_brotli_decompress_async(
+    #[buffer(copy)] bytes: Vec<u8>,
+    max_output: Option<f64>,
+) -> Result<Vec<u8>, NodeOpError> {
+    let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
+    run_blocking(move || zlib_brotli_decompress(&bytes, max_output).map_err(NodeOpError::from_core))
+        .await
+}
+
+#[op2]
+fn op_node_zlib_stream_create(
+    state: &mut OpState,
+    #[string] kind: String,
+    level: Option<f64>,
+    quality: Option<f64>,
+    lgwin: Option<f64>,
+    max_output: Option<f64>,
+) -> Result<u32, NodeOpError> {
+    let kind = ZlibStreamKind::parse(&kind).map_err(NodeOpError::from_core)?;
+    let opts = zlib_stream_opts(level, quality, lgwin, max_output)?;
+    state
+        .borrow_mut::<ZlibStreamTable>()
+        .create(kind, opts)
+        .map_err(NodeOpError::from_core)
+}
+
+#[op2]
+#[buffer]
+fn op_node_zlib_stream_write<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    handle: f64,
+    data: v8::Local<'s, v8::Value>,
+) -> Result<Vec<u8>, NodeOpError> {
+    let id = parse_nonneg_u32(handle, "handle")?;
+    let bytes = read_v8_bytes(scope, data, "chunk must be a TypedArray or DataView")?;
+    state
+        .borrow_mut::<ZlibStreamTable>()
+        .write(id, &bytes)
+        .map_err(NodeOpError::from_core)
+}
+
+#[op2]
+#[buffer]
+fn op_node_zlib_stream_finish(state: &mut OpState, handle: f64) -> Result<Vec<u8>, NodeOpError> {
+    let id = parse_nonneg_u32(handle, "handle")?;
+    state
+        .borrow_mut::<ZlibStreamTable>()
+        .finish(id)
+        .map_err(NodeOpError::from_core)
+}
+
+#[op2]
+#[buffer]
+fn op_node_zlib_stream_flush(state: &mut OpState, handle: f64) -> Result<Vec<u8>, NodeOpError> {
+    let id = parse_nonneg_u32(handle, "handle")?;
+    state
+        .borrow_mut::<ZlibStreamTable>()
+        .flush(id)
+        .map_err(NodeOpError::from_core)
+}
+
+#[op2(fast)]
+fn op_node_zlib_stream_destroy(state: &mut OpState, handle: f64) -> Result<(), NodeOpError> {
+    let id = parse_nonneg_u32(handle, "handle")?;
+    state.borrow_mut::<ZlibStreamTable>().destroy(id);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // timers ops (Tokio-backed, V8 only)
 // ---------------------------------------------------------------------------
@@ -3040,6 +3471,8 @@ deno_core::extension!(
         op_node_os_available_parallelism,
         op_node_os_release,
         op_node_os_dev_null,
+        op_node_os_user_info,
+        op_node_os_network_interfaces,
         op_node_process_info,
         op_node_process_exec_path,
         op_node_process_write_stdout,
@@ -3067,6 +3500,8 @@ deno_core::extension!(
         op_node_fs_exists_sync,
         op_node_fs_stat_sync,
         op_node_fs_readdir_sync,
+        op_node_fs_readdir_recursive_sync,
+        op_node_fs_utimes_sync,
         op_node_fs_mkdir_sync,
         op_node_fs_rm_sync,
         op_node_fs_unlink_sync,
@@ -3091,6 +3526,8 @@ deno_core::extension!(
         op_node_fs_write_file_async,
         op_node_fs_stat_async,
         op_node_fs_readdir_async,
+        op_node_fs_readdir_recursive_async,
+        op_node_fs_utimes_async,
         op_node_fs_mkdir_async,
         op_node_fs_rm_async,
         op_node_fs_unlink_async,
@@ -3118,6 +3555,13 @@ deno_core::extension!(
         op_node_fs_watch_close,
         op_node_child_spawn_sync,
         op_node_child_exec_file_async,
+        op_node_child_spawn,
+        op_node_child_read,
+        op_node_child_stdin_write,
+        op_node_child_stdin_close,
+        op_node_child_wait,
+        op_node_child_kill,
+        op_node_child_release,
         op_node_crypto_random_bytes,
         op_node_crypto_random_bytes_async,
         op_node_crypto_random_uuid,
@@ -3155,6 +3599,15 @@ deno_core::extension!(
         op_node_zlib_deflate_raw_async,
         op_node_zlib_inflate_raw_async,
         op_node_zlib_unzip_async,
+        op_node_zlib_brotli_compress_sync,
+        op_node_zlib_brotli_decompress_sync,
+        op_node_zlib_brotli_compress_async,
+        op_node_zlib_brotli_decompress_async,
+        op_node_zlib_stream_create,
+        op_node_zlib_stream_write,
+        op_node_zlib_stream_finish,
+        op_node_zlib_stream_flush,
+        op_node_zlib_stream_destroy,
         op_node_timer_create,
         op_node_timer_wait,
         op_node_timer_cancel,
@@ -3196,6 +3649,10 @@ deno_core::extension!(
         op_node_dns_lookup_service,
         op_node_dns_get_servers,
         op_node_dns_udp_query,
+        crate::npm_cjs::op_npm_cjs_resolve,
+        crate::npm_cjs::op_npm_cjs_load,
+        crate::npm_cjs::op_npm_cjs_can_create_require,
+        crate::npm_cjs::op_npm_cjs_allow_facade,
     ],
     state = |state| {
         state.put(NodeFdTable::default());
@@ -3203,6 +3660,8 @@ deno_core::extension!(
         state.put(NodeTimerTable::default());
         state.put(NodeWatcherTable::default());
         state.put(NodeNetState::default());
+        state.put(crate::node_child_spawn::NodeChildTable::default());
+        state.put(ZlibStreamTable::default());
     },
     docs = "Private host ops for Node.js compatibility modules (`node:*`)."
 );
@@ -3241,6 +3700,8 @@ const OS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("release"),
     ascii_str!("devNull"),
     ascii_str!("constants"),
+    ascii_str!("userInfo"),
+    ascii_str!("networkInterfaces"),
 ];
 
 const PROCESS_EXPORTS: &[FastStaticString] = &[
@@ -3273,6 +3734,7 @@ const PROCESS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("removeAllListeners"),
     ascii_str!("listeners"),
     ascii_str!("listenerCount"),
+    ascii_str!("getBuiltinModule"),
 ];
 
 const FS_EXPORTS: &[FastStaticString] = &[
@@ -3283,6 +3745,7 @@ const FS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("statSync"),
     ascii_str!("lstatSync"),
     ascii_str!("readdirSync"),
+    ascii_str!("utimesSync"),
     ascii_str!("mkdirSync"),
     ascii_str!("rmSync"),
     ascii_str!("unlinkSync"),
@@ -3308,6 +3771,21 @@ const FS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("watch"),
     ascii_str!("constants"),
     ascii_str!("promises"),
+    ascii_str!("readFile"),
+    ascii_str!("writeFile"),
+    ascii_str!("appendFile"),
+    ascii_str!("stat"),
+    ascii_str!("lstat"),
+    ascii_str!("mkdir"),
+    ascii_str!("readdir"),
+    ascii_str!("access"),
+    ascii_str!("mkdtemp"),
+    ascii_str!("rm"),
+    ascii_str!("unlink"),
+    ascii_str!("rename"),
+    ascii_str!("copyFile"),
+    ascii_str!("realpath"),
+    ascii_str!("utimes"),
 ];
 
 const FS_PROMISES_EXPORTS: &[FastStaticString] = &[
@@ -3333,12 +3811,15 @@ const FS_PROMISES_EXPORTS: &[FastStaticString] = &[
     ascii_str!("truncate"),
     ascii_str!("watch"),
     ascii_str!("constants"),
+    ascii_str!("utimes"),
 ];
 
 const CHILD_PROCESS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("spawnSync"),
     ascii_str!("execFileSync"),
     ascii_str!("execFile"),
+    ascii_str!("spawn"),
+    ascii_str!("ChildProcess"),
 ];
 
 const BUFFER_EXPORTS: &[FastStaticString] = &[
@@ -3356,6 +3837,10 @@ const URL_EXPORTS: &[FastStaticString] = &[
     ascii_str!("pathToFileURL"),
     ascii_str!("URL"),
     ascii_str!("URLSearchParams"),
+    ascii_str!("parse"),
+    ascii_str!("format"),
+    ascii_str!("resolve"),
+    ascii_str!("Url"),
 ];
 
 const CRYPTO_EXPORTS: &[FastStaticString] = &[
@@ -3409,6 +3894,8 @@ const UTIL_EXPORTS: &[FastStaticString] = &[
     ascii_str!("TextEncoder"),
     ascii_str!("TextDecoder"),
     ascii_str!("isDeepStrictEqual"),
+    ascii_str!("debuglog"),
+    ascii_str!("debug"),
     ascii_str!("types"),
 ];
 
@@ -3569,6 +4056,12 @@ const ZLIB_EXPORTS: &[FastStaticString] = &[
     ascii_str!("createDeflateRaw"),
     ascii_str!("createInflateRaw"),
     ascii_str!("createUnzip"),
+    ascii_str!("brotliCompressSync"),
+    ascii_str!("brotliDecompressSync"),
+    ascii_str!("brotliCompress"),
+    ascii_str!("brotliDecompress"),
+    ascii_str!("createBrotliCompress"),
+    ascii_str!("createBrotliDecompress"),
     ascii_str!("constants"),
     ascii_str!("codes"),
 ];
@@ -4003,6 +4496,23 @@ fn build_v8_node_bootstrap() -> String {
         if (out.key !== undefined && out.key !== null) out.key = toPemString(out.key);
         return out;
     }};
+    const childRefStates = new Map();
+    function childRefState(id) {{
+        let entry = childRefStates.get(id);
+        if (!entry) {{
+            entry = {{ hasRef: true, pending: new Set() }};
+            childRefStates.set(id, entry);
+        }}
+        return entry;
+    }}
+    function trackChildPromise(id, promise) {{
+        const entry = childRefState(id);
+        entry.pending.add(promise);
+        if (!entry.hasRef) unrefOpPromise(promise);
+        const drop = () => entry.pending.delete(promise);
+        promise.then(drop, drop);
+        return promise;
+    }}
     let hostNetHelpers;
     let hostServerHelpers;
 
@@ -4032,6 +4542,8 @@ fn build_v8_node_bootstrap() -> String {
         osAvailableParallelism: ops.op_node_os_available_parallelism,
         osRelease: ops.op_node_os_release,
         osDevNull: ops.op_node_os_dev_null,
+        osUserInfo: ops.op_node_os_user_info,
+        osNetworkInterfaces: ops.op_node_os_network_interfaces,
         processInfo: ops.op_node_process_info,
         processExecPath: ops.op_node_process_exec_path,
         processWriteStdout: ops.op_node_process_write_stdout,
@@ -4058,6 +4570,8 @@ fn build_v8_node_bootstrap() -> String {
         fsExistsSync: ops.op_node_fs_exists_sync,
         fsStatSync: ops.op_node_fs_stat_sync,
         fsReaddirSync: ops.op_node_fs_readdir_sync,
+        fsReaddirRecursiveSync: ops.op_node_fs_readdir_recursive_sync,
+        fsUtimesSync: ops.op_node_fs_utimes_sync,
         fsMkdirSync: ops.op_node_fs_mkdir_sync,
         fsRmSync: ops.op_node_fs_rm_sync,
         fsUnlinkSync: ops.op_node_fs_unlink_sync,
@@ -4082,6 +4596,8 @@ fn build_v8_node_bootstrap() -> String {
         fsWriteFileAsync: (path, data, append) => ops.op_node_fs_write_file_async(path, rejectSab(data), append),
         fsStatAsync: ops.op_node_fs_stat_async,
         fsReaddirAsync: ops.op_node_fs_readdir_async,
+        fsReaddirRecursiveAsync: ops.op_node_fs_readdir_recursive_async,
+        fsUtimesAsync: ops.op_node_fs_utimes_async,
         fsMkdirAsync: ops.op_node_fs_mkdir_async,
         fsRmAsync: ops.op_node_fs_rm_async,
         fsUnlinkAsync: ops.op_node_fs_unlink_async,
@@ -4117,6 +4633,34 @@ fn build_v8_node_bootstrap() -> String {
         fsWatchRef,
         fsWatchUnref,
         childSpawnSync: (cmd, args, opts) => ops.op_node_child_spawn_sync(cmd, args, opts, opts?.input),
+        childSpawn: (cmd, args, opts) => ops.op_node_child_spawn(cmd, args, opts),
+        childRead: (id, which) => {{
+            const p = ops.op_node_child_read(id, which);
+            trackChildPromise(id, p);
+            return p;
+        }},
+        childStdinWrite: (id, bytes) => ops.op_node_child_stdin_write(id, rejectSab(bytes)),
+        childStdinClose: (id) => ops.op_node_child_stdin_close(id),
+        childWait: (id) => {{
+            const p = ops.op_node_child_wait(id);
+            trackChildPromise(id, p);
+            return p;
+        }},
+        childKill: (id) => ops.op_node_child_kill(id),
+        childRelease: (id) => {{
+            childRefStates.delete(id);
+            ops.op_node_child_release(id);
+        }},
+        childRef: (id) => {{
+            const entry = childRefState(id);
+            entry.hasRef = true;
+            for (const p of entry.pending) refOpPromise(p);
+        }},
+        childUnref: (id) => {{
+            const entry = childRefState(id);
+            entry.hasRef = false;
+            for (const p of entry.pending) unrefOpPromise(p);
+        }},
         childExecFileAsync: (cmd, args, opts) => {{
             const input = opts?.input;
             return (input !== undefined && input !== null)
@@ -4163,6 +4707,15 @@ fn build_v8_node_bootstrap() -> String {
         zlibDeflateRawAsync: (b, arg) => ops.op_node_zlib_deflate_raw_async(rejectSab(b), arg),
         zlibInflateRawAsync: (b, arg) => ops.op_node_zlib_inflate_raw_async(rejectSab(b), arg),
         zlibUnzipAsync: (b, arg) => ops.op_node_zlib_unzip_async(rejectSab(b), arg),
+        zlibBrotliCompressSync: (b, quality, lgwin) => ops.op_node_zlib_brotli_compress_sync(b, quality, lgwin),
+        zlibBrotliDecompressSync: (b, maxOut) => ops.op_node_zlib_brotli_decompress_sync(b, maxOut),
+        zlibBrotliCompressAsync: (b, quality, lgwin) => ops.op_node_zlib_brotli_compress_async(rejectSab(b), quality, lgwin),
+        zlibBrotliDecompressAsync: (b, maxOut) => ops.op_node_zlib_brotli_decompress_async(rejectSab(b), maxOut),
+        zlibStreamCreate: (kind, level, quality, lgwin, maxOut) => ops.op_node_zlib_stream_create(kind, level, quality, lgwin, maxOut),
+        zlibStreamWrite: (id, chunk) => ops.op_node_zlib_stream_write(id, chunk),
+        zlibStreamFinish: (id) => ops.op_node_zlib_stream_finish(id),
+        zlibStreamFlush: (id) => ops.op_node_zlib_stream_flush(id),
+        zlibStreamDestroy: (id) => ops.op_node_zlib_stream_destroy(id),
         timerSchedule: (delayMs, isRepeat, cb) => startTimer(delayMs, Boolean(isRepeat), false, cb),
         timerImmediate: (cb) => startTimer(0, false, true, cb),
         timerCancel,
@@ -4312,17 +4865,35 @@ fn build_v8_node_bootstrap() -> String {
                 null,
             );
         }},
+        {cjs_hook}
     }};
     return ({factory})(host);
 }})();
 "#,
-        factory = vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE
+        factory = vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE,
+        cjs_hook = ""
     )
 }
 
 /// Temporary global carrying the constructed `node:*` module map during
 /// [`install`]. Always deleted before `install` returns.
-const NODE_BOOTSTRAP_GLOBAL: &str = "__vaelNativeNodeModules";
+pub(crate) const NODE_BOOTSTRAP_GLOBAL: &str = "__vaelNativeNodeModules";
+
+fn freeze_node_module(js: &mut JsRuntime) -> Result<(), String> {
+    js.execute_script(
+        "<vaeljs:freeze-node-module>",
+        format!(
+            r#"(function () {{
+  const root = globalThis.{NODE_BOOTSTRAP_GLOBAL};
+  const moduleObj = root && root["node:module"];
+  if (moduleObj && !Object.isFrozen(moduleObj)) Object.freeze(moduleObj);
+  return true;
+}})()"#
+        ),
+    )
+    .map(|_| ())
+    .map_err(|err| err.to_string())
+}
 
 /// Removes [`NODE_BOOTSTRAP_GLOBAL`] from `globalThis`.
 fn remove_node_bootstrap_global(js: &mut JsRuntime) -> Result<(), String> {
@@ -4345,6 +4916,7 @@ fn remove_node_bootstrap_global(js: &mut JsRuntime) -> Result<(), String> {
 pub(crate) fn install(
     js: &mut JsRuntime,
     exit_state: Rc<RefCell<ProcessExitState>>,
+    enable_cjs: bool,
 ) -> Result<(), String> {
     js.op_state().borrow_mut().put(exit_state);
     let modules_val = js
@@ -4358,8 +4930,32 @@ pub(crate) fn install(
         v8::scope!(let scope, js.v8_isolate());
         let context_local = v8::Local::new(scope, context);
         let scope = &mut v8::ContextScope::new(scope, context_local);
+        let root_val = v8::Local::new(scope, modules_val.clone());
+        let global = scope.get_current_context().global(scope);
+        let bootstrap_key = v8::String::new(scope, NODE_BOOTSTRAP_GLOBAL)
+            .ok_or_else(|| "cannot allocate node compat bootstrap key".to_owned())?;
+        global
+            .set(scope, bootstrap_key.into(), root_val)
+            .ok_or_else(|| "cannot install node compat bootstrap global".to_owned())?;
+    }
 
-        let root_val = v8::Local::new(scope, modules_val);
+    if enable_cjs {
+        crate::npm_cjs::install_runtime(js)?;
+    } else {
+        freeze_node_module(js)?;
+    }
+
+    {
+        let context = js.main_context();
+        v8::scope!(let scope, js.v8_isolate());
+        let context_local = v8::Local::new(scope, context);
+        let scope = &mut v8::ContextScope::new(scope, context_local);
+        let global = scope.get_current_context().global(scope);
+        let bootstrap_key = v8::String::new(scope, NODE_BOOTSTRAP_GLOBAL)
+            .ok_or_else(|| "cannot allocate node compat bootstrap key".to_owned())?;
+        let root_val = global
+            .get(scope, bootstrap_key.into())
+            .ok_or_else(|| "missing node compat bootstrap global".to_owned())?;
         let root_obj = v8::Local::<v8::Object>::try_from(root_val)
             .map_err(|_| "node compat bootstrap did not return an object".to_owned())?;
 
@@ -4390,13 +4986,6 @@ pub(crate) fn install(
                 crate::runtime::build_esm_facade(&global_expr, &names, true),
             ));
         }
-
-        let global = scope.get_current_context().global(scope);
-        let bootstrap_key = v8::String::new(scope, NODE_BOOTSTRAP_GLOBAL)
-            .ok_or_else(|| "cannot allocate node compat bootstrap key".to_owned())?;
-        global
-            .set(scope, bootstrap_key.into(), root_val)
-            .ok_or_else(|| "cannot install node compat bootstrap global".to_owned())?;
     }
 
     let register_result = (|| -> Result<(), String> {

@@ -17,8 +17,8 @@
 //! * [`url`]: Hardened `file:` URL to local path conversion and formatting.
 //! * [`buffer`]: Bounded encoding and decoding for `utf8`, `hex`, `base64`,
 //!   `base64url`, `latin1`, `ascii`, and `utf16le`.
-//! * [`zlib`]: Bounded synchronous gzip/deflate/deflate-raw/unzip compression and
-//!   IEEE CRC-32 checksums (`crc32`).
+//! * [`zlib`]: Bounded gzip/deflate/deflate-raw/unzip/Brotli compression, incremental
+//!   streams, and IEEE CRC-32 checksums (`crc32`).
 //! * [`tty`]: Standard I/O terminal detection (`isatty`).
 //! * [`net`]: Strict IPv4/IPv6 parsing, CIDR/`BlockList` containment helpers, and
 //!   bounded RFC 1035 DNS wire-format query/response codecs.
@@ -49,6 +49,9 @@
 pub mod buffer;
 pub mod canonical;
 pub mod child_process;
+pub mod cjs_caller;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cjs_local;
 pub mod error;
 pub mod helpers;
 pub mod net;
@@ -60,7 +63,10 @@ pub mod url;
 pub mod zlib;
 
 pub use error::{NodeCoreError, NodeCoreErrorCode};
-pub use helpers::NODE_COMPAT_FACTORY_SOURCE;
+pub use helpers::{
+    NODE_COMPAT_FACTORY_SOURCE, NPM_CJS_RUNNER_SPECIFIER, NPM_CJS_RUNTIME_SOURCE,
+    NPM_CJS_RUNTIME_SPECIFIER,
+};
 pub use vaeljs_std::crypto;
 pub use vaeljs_std::fs;
 

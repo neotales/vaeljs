@@ -1,0 +1,453 @@
+//! `tasks` listing and execution for top-level shorthand and the `tasks` subcommand.
+//!
+//! `vaeljs-manifest` owns the schema and [`TaskMap::schedule`]. This module
+//! selects the manifest, checks that every task cwd stays inside that
+//! directory, and runs the schedule with [`Runner::run`]. Templates stay off
+//! so a forwarded argument is never parsed as script source.
+
+#![forbid(unsafe_code)]
+
+use std::ffi::{OsStr, OsString};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use neotales_exec_script::Runner;
+use vaeljs_manifest::{Manifest, TaskMap, TaskName, discover_manifest};
+
+use crate::{AllowRemote, ConfigChoice, NpmFlags, inline_env_assignment, startup_failure};
+
+/// Parsed `tasks` arguments, before they become a [`crate::Command`].
+pub(crate) enum ParsedTasks {
+    /// `tasks -h` / `tasks --help`. Does not load a manifest or change the environment.
+    Help,
+    /// `tasks` with no name. Does not change the process environment.
+    List {
+        /// Manifest selection. `--no-config` is rejected when the list runs.
+        config: ConfigChoice,
+    },
+    /// `tasks <name> [args...]`, or a top-level shorthand that resolved to a task.
+    Run {
+        /// Task name. Echoing it is safe: it is an identifier or the user's token.
+        name: String,
+        /// Arguments forwarded as `$1`, `$2`, ... to the requested task only.
+        args: Vec<String>,
+        /// Manifest selection already accepted by the top-level parser.
+        config: ConfigChoice,
+        /// Inline `KEY=VALUE` pairs. Applied with [`Runner::env`], not `set_var`.
+        env: Vec<(String, String)>,
+    },
+}
+
+/// Help text for `tasks -h` / `tasks --help`.
+pub(crate) fn tasks_help(prog_name: &str) -> String {
+    format!(
+        "\
+{prog_name} tasks
+List or run tasks from vael.jsonc.
+
+Usage:
+  {prog_name} tasks
+  {prog_name} tasks <name> [args...]
+  {prog_name} [KEY=VALUE...] <name> [args...]
+
+Options:
+  --config <path>      use an explicit vael.jsonc manifest
+  --no-config          disable vael.jsonc discovery
+  -h, --help           show this help
+
+A reserved subcommand name runs only as `{prog_name} tasks <name>`.
+Arguments after the name are `$1`, `$2`, ... on that task only.
+
+Docs: https://vaeljs.com/cli/commands/
+"
+    )
+}
+
+/// Parses arguments that follow the `tasks` subcommand.
+///
+/// `--config` and `--no-config` are accepted before the name. Inline
+/// `KEY=VALUE` pairs are accepted in that same gap, immediately before the
+/// name. Everything after the name is a forwarded argument, including `--`.
+/// Help does not reject unrelated runtime flags and does not apply assignments.
+pub(crate) fn parse_tasks_args(
+    args: &[OsString],
+    mut config: ConfigChoice,
+    mut env: Vec<(String, String)>,
+    allow_remote: AllowRemote,
+    npm: NpmFlags,
+    node_compat: bool,
+) -> Result<ParsedTasks, String> {
+    let mut index = 0;
+    let mut assignments_started = false;
+    while let Some(arg) = args.get(index) {
+        let Some(value) = arg.to_str() else {
+            return Err("task names must be valid UTF-8".to_string());
+        };
+        if !assignments_started && matches!(value, "-h" | "--help") {
+            if index + 1 != args.len() {
+                return Err(format!("unknown option `{value}`"));
+            }
+            return Ok(ParsedTasks::Help);
+        }
+        if !assignments_started && value == "--no-config" {
+            config.set_disabled()?;
+            index += 1;
+            continue;
+        }
+        if !assignments_started && value == "--config" {
+            let path = args
+                .get(index + 1)
+                .ok_or_else(|| "`--config` requires a path".to_string())?;
+            if path.is_empty() {
+                return Err("`--config` requires a non-empty path".to_string());
+            }
+            config.set_explicit(PathBuf::from(path))?;
+            index += 2;
+            continue;
+        }
+        if !assignments_started && let Some(path) = value.strip_prefix("--config=") {
+            if path.is_empty() {
+                return Err("`--config` requires a non-empty path".to_string());
+            }
+            config.set_explicit(PathBuf::from(path))?;
+            index += 1;
+            continue;
+        }
+        if !assignments_started && value.starts_with('-') {
+            return Err(format!("unknown option `{value}`"));
+        }
+        if let Some(assignment) = inline_env_assignment(value)? {
+            env.push(assignment);
+            assignments_started = true;
+            index += 1;
+            continue;
+        }
+        reject_task_runtime_flags(allow_remote, npm, node_compat)?;
+        let forwarded = forward_task_args(&args[index + 1..])?;
+        return Ok(ParsedTasks::Run {
+            name: value.to_owned(),
+            args: forwarded,
+            config,
+            env,
+        });
+    }
+    if assignments_started {
+        return Err("KEY=VALUE requires a task name".to_string());
+    }
+    reject_task_runtime_flags(allow_remote, npm, node_compat)?;
+    Ok(ParsedTasks::List { config })
+}
+
+/// Rejects runtime flags that do not change how a task runs.
+pub(crate) fn reject_task_runtime_flags(
+    allow_remote: AllowRemote,
+    npm: NpmFlags,
+    node_compat: bool,
+) -> Result<(), String> {
+    if allow_remote != AllowRemote::Unspecified || !node_compat || npm != NpmFlags::default() {
+        return Err(
+            "`tasks` does not accept `--allow-remote`, `--no-allow-remote`, `--no-node-compat`, `--no-npm`, `--no-npm-cjs`, `--frozen-lockfile`, or `--offline`"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Converts forwarded task arguments to UTF-8 without echoing a bad value.
+pub(crate) fn forward_task_args(args: &[OsString]) -> Result<Vec<String>, String> {
+    args.iter()
+        .map(|arg| {
+            arg.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "task arguments must be valid UTF-8".to_string())
+        })
+        .collect()
+}
+
+/// Whether `name` is a task in the selected manifest.
+///
+/// `--no-config` is `Ok(false)` and does not read a file. A missing discovered
+/// manifest is `Ok(false)`. A malformed manifest, or an explicit `--config`
+/// that cannot be read, is an error so shorthand does not hide a bad file.
+pub(crate) fn task_defined(name: &str, config: &ConfigChoice) -> Result<bool, String> {
+    match config {
+        ConfigChoice::Disabled => Ok(false),
+        ConfigChoice::Auto => {
+            let found = discover_from_cwd()?;
+            Ok(found.is_some_and(|selected| selected.tasks.get(name).is_some()))
+        }
+        ConfigChoice::Explicit(path) => {
+            let selected = load_explicit(path)?;
+            Ok(selected.tasks.get(name).is_some())
+        }
+    }
+}
+
+/// Prints tasks from the selected manifest and exits 0, or exits 2 when no
+/// manifest can be loaded. Does not change the process environment.
+pub(crate) fn list_tasks(prog_name: &str, config: &ConfigChoice) -> ExitCode {
+    let selected = match load_selected(config) {
+        Ok(selected) => selected,
+        Err(message) => return startup_failure(prog_name, &message),
+    };
+    let mut text = String::new();
+    for (name, definition) in selected.tasks.iter() {
+        text.push_str(&list_line(name.as_str(), definition.description.as_deref()));
+        text.push('\n');
+    }
+    if let Err(message) = write_stdout(&text) {
+        return startup_failure(prog_name, &message);
+    }
+    ExitCode::SUCCESS
+}
+
+/// Runs `name` and its dependencies. CLI assignments are runner environment,
+/// not process environment. A non-zero dependency stops the schedule.
+pub(crate) fn run_tasks(
+    prog_name: &str,
+    config: &ConfigChoice,
+    name: &str,
+    args: &[String],
+    env: &[(String, String)],
+) -> ExitCode {
+    let selected = match load_selected(config) {
+        Ok(selected) => selected,
+        Err(message) => return startup_failure(prog_name, &message),
+    };
+    if selected.tasks.get(name).is_none() {
+        return startup_failure(prog_name, &format!("no task '{name}'"));
+    }
+    let schedule = match selected.tasks.schedule(name) {
+        Ok(schedule) => schedule,
+        Err(error) => return startup_failure(prog_name, &error.to_string()),
+    };
+    let cwds = match resolve_cwds(&selected.dir, &selected.tasks, &schedule) {
+        Ok(cwds) => cwds,
+        Err(message) => return startup_failure(prog_name, &message),
+    };
+    let invocation = invocation_env();
+    for (task_name, cwd) in schedule.iter().zip(cwds.iter()) {
+        let Some(definition) = selected.tasks.get(task_name.as_str()) else {
+            return startup_failure(prog_name, &format!("no task '{task_name}'"));
+        };
+        let task_args = if task_name.as_str() == name {
+            args
+        } else {
+            &[]
+        };
+        match run_one(&definition.command, cwd, env, &invocation, task_args) {
+            Ok(0) => {}
+            Ok(code) => return map_script_code(prog_name, task_name.as_str(), code),
+            Err(error) => {
+                return startup_failure(
+                    prog_name,
+                    &format!("task '{task_name}' failed to start: {error}"),
+                );
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+struct SelectedTasks {
+    dir: PathBuf,
+    tasks: TaskMap,
+}
+
+fn load_selected(config: &ConfigChoice) -> Result<SelectedTasks, String> {
+    match config {
+        ConfigChoice::Disabled => Err("`--no-config` disables vael.jsonc discovery".to_string()),
+        ConfigChoice::Explicit(path) => load_explicit(path),
+        ConfigChoice::Auto => discover_from_cwd()?.ok_or_else(|| "no vael.jsonc found".to_string()),
+    }
+}
+
+fn discover_from_cwd() -> Result<Option<SelectedTasks>, String> {
+    let cwd =
+        std::env::current_dir().map_err(|_| "cannot resolve the working directory".to_string())?;
+    let discovered =
+        discover_manifest(&cwd, None).map_err(|error| format!("cannot load manifest: {error}"))?;
+    Ok(discovered.map(|discovered| SelectedTasks {
+        dir: discovered.dir,
+        tasks: discovered.manifest.tasks,
+    }))
+}
+
+fn load_explicit(path: &Path) -> Result<SelectedTasks, String> {
+    let manifest =
+        Manifest::from_path(path).map_err(|error| format!("cannot load manifest: {error}"))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let dir = std::fs::canonicalize(parent)
+        .map_err(|_| "cannot resolve the manifest directory".to_string())?;
+    Ok(SelectedTasks {
+        dir,
+        tasks: manifest.tasks,
+    })
+}
+
+fn resolve_cwds(
+    manifest_dir: &Path,
+    tasks: &TaskMap,
+    schedule: &[TaskName],
+) -> Result<Vec<PathBuf>, String> {
+    let root = std::fs::canonicalize(manifest_dir)
+        .map_err(|_| "cannot resolve the manifest directory".to_string())?;
+    let mut cwds = Vec::with_capacity(schedule.len());
+    for name in schedule {
+        let Some(definition) = tasks.get(name.as_str()) else {
+            return Err(format!("no task '{name}'"));
+        };
+        let cwd = match &definition.cwd {
+            None => root.clone(),
+            Some(relative) => resolve_explicit_cwd(&root, relative)?,
+        };
+        cwds.push(cwd);
+    }
+    Ok(cwds)
+}
+
+fn resolve_explicit_cwd(root: &Path, relative: &str) -> Result<PathBuf, String> {
+    let joined = root.join(relative);
+    let symlink_meta = std::fs::symlink_metadata(&joined)
+        .map_err(|_| "task cwd is not a directory inside the manifest directory".to_string())?;
+    let is_dir = if symlink_meta.file_type().is_symlink() {
+        std::fs::metadata(&joined).is_ok_and(|meta| meta.is_dir())
+    } else {
+        symlink_meta.is_dir()
+    };
+    if !is_dir {
+        return Err("task cwd is not a directory inside the manifest directory".to_string());
+    }
+    let canonical = std::fs::canonicalize(&joined)
+        .map_err(|_| "task cwd escapes the manifest directory".to_string())?;
+    if !canonical.starts_with(root) || canonical == root {
+        return Err("task cwd escapes the manifest directory".to_string());
+    }
+    Ok(canonical)
+}
+
+struct InvocationEnv {
+    path: Option<String>,
+    vael_bin: Option<String>,
+}
+
+fn invocation_env() -> InvocationEnv {
+    match std::env::var_os("VAEL_BIN") {
+        Some(value) if !value.is_empty() && !os_contains_nul(&value) => InvocationEnv {
+            path: prepended_path(Path::new(&value)),
+            vael_bin: None,
+        },
+        Some(value) if os_contains_nul(&value) => InvocationEnv {
+            path: None,
+            vael_bin: None,
+        },
+        _ => match std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        {
+            Some(dir) if !dir.as_os_str().is_empty() => InvocationEnv {
+                path: prepended_path(&dir),
+                vael_bin: dir.to_str().map(str::to_owned),
+            },
+            _ => InvocationEnv {
+                path: None,
+                vael_bin: None,
+            },
+        },
+    }
+}
+
+fn prepended_path(dir: &Path) -> Option<String> {
+    let existing = std::env::var_os("PATH");
+    let mut entries: Vec<PathBuf> = existing
+        .as_deref()
+        .map(|value| std::env::split_paths(value).collect())
+        .unwrap_or_default();
+    if entries.first().is_none_or(|first| first != dir) {
+        entries.insert(0, dir.to_path_buf());
+    }
+    std::env::join_paths(&entries)
+        .ok()
+        .and_then(|joined| joined.into_string().ok())
+}
+
+fn os_contains_nul(value: &OsStr) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        value.as_bytes().contains(&0)
+    }
+    #[cfg(not(unix))]
+    {
+        value.to_str().is_some_and(|text| text.contains('\0'))
+    }
+}
+
+fn run_one(
+    command: &str,
+    cwd: &Path,
+    env: &[(String, String)],
+    invocation: &InvocationEnv,
+    args: &[String],
+) -> Result<i32, neotales_exec_script::Error> {
+    let mut runner = Runner::new()
+        .current_dir(cwd)
+        .templates(false)
+        .fail_fast(true);
+    for (key, value) in env {
+        runner = runner.env(key, value);
+    }
+    if let Some(path) = &invocation.path {
+        runner = runner.env("PATH", path);
+    }
+    if let Some(bin) = &invocation.vael_bin {
+        runner = runner.env("VAEL_BIN", bin);
+    }
+    if !args.is_empty() {
+        runner = runner.args(args.iter().cloned());
+    }
+    // `run` inherits stdio. `output` would capture and must not be used.
+    runner.run(command).map(|script| script.code)
+}
+
+fn map_script_code(prog_name: &str, name: &str, code: i32) -> ExitCode {
+    if (1..=255).contains(&code) {
+        return ExitCode::from(code as u8);
+    }
+    eprintln!("{prog_name}: task '{name}' exited with code {code}");
+    ExitCode::from(1)
+}
+
+fn list_line(name: &str, description: Option<&str>) -> String {
+    let Some(description) = description else {
+        return name.to_owned();
+    };
+    let sanitized: String = description
+        .chars()
+        .map(|character| match character {
+            '\t' | '\n' | '\r' => ' ',
+            other => other,
+        })
+        .collect();
+    if sanitized.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name}\t{sanitized}")
+    }
+}
+
+fn write_stdout(text: &str) -> Result<(), String> {
+    let mut stdout = std::io::stdout().lock();
+    match stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(format!("cannot write tasks to stdout: {error}")),
+    }
+}

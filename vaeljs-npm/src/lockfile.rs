@@ -1,10 +1,10 @@
-//! Deterministic `vael.lock` v1 lockfile parsing, atomic persistence, and
-//! integrity verification.
+//! Deterministic `vael.lock` v1 and v2 lockfile parsing, atomic persistence,
+//! and integrity verification.
 //!
-//! `vael.lock` v1 pins requested npm specifiers (`"pkg@^1.0.0" -> "pkg@1.0.0"`)
-//! and resolved package records (`version`, `integrity`, optional `treeSha256`,
-//! `tarballUrl`, and `dependencies`) using sorted `BTreeMap` collections so
-//! serialization is canonical and deterministic.
+//! npm pins stay at the top level (`specifiers`, `packages`) so a v1 document
+//! is a v2 document with the sibling sections absent. Version 2 may add `jsr`
+//! and `github`. A v1 reader rejects those keys; this reader accepts versions
+//! 1 and 2 and rejects every other version and every unknown field.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -26,8 +26,17 @@ use crate::tarball::parse_sha512_sri;
 /// Canonical lockfile filename.
 pub const LOCKFILE_NAME: &str = "vael.lock";
 
-/// Supported `vael.lock` format version (`1`).
-pub const LOCKFILE_VERSION: u32 = 1;
+/// `vael.lock` schema version 1. npm fields only; `jsr` and `github` are unknown.
+pub const LOCKFILE_VERSION_V1: u32 = 1;
+
+/// `vael.lock` schema version 2. npm fields plus optional `jsr` and `github`.
+pub const LOCKFILE_VERSION_V2: u32 = 2;
+
+/// Default schema version for a newly constructed, not-yet-rewritten lockfile.
+///
+/// `add` and `install` set [`LOCKFILE_VERSION_V2`] before they write. A runtime
+/// persist of an untouched v1 file keeps this value.
+pub const LOCKFILE_VERSION: u32 = LOCKFILE_VERSION_V1;
 
 /// Maximum byte size accepted when reading or parsing `vael.lock` (16 MiB).
 pub const MAX_LOCKFILE_BYTES: usize = 16 * 1024 * 1024;
@@ -46,8 +55,8 @@ pub enum LockfileError {
     #[error("invalid vael.lock: {reason}")]
     InvalidJson { reason: String },
 
-    /// Lockfile `"version"` was not [`LOCKFILE_VERSION`].
-    #[error("unsupported vael.lock version {version} (expected {LOCKFILE_VERSION})")]
+    /// Lockfile `"version"` was not 1 or 2.
+    #[error("unsupported vael.lock version {version} (expected 1 or 2)")]
     UnsupportedVersion { version: u32 },
 
     /// Referenced package key was absent from `packages`.
@@ -154,16 +163,444 @@ impl<'de> Deserialize<'de> for LockedPackage {
     }
 }
 
-/// Deterministic `vael.lock` v1 lockfile.
+/// One file pinned by size and SHA-256 inside a JSR or GitHub package.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LockedFile {
+    /// Uncompressed byte length.
+    pub size: u64,
+    /// Lowercase SHA-256 hex digest of the file bytes.
+    pub sha256: String,
+}
+
+impl<'de> Deserialize<'de> for LockedFile {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct FileVisitor;
+
+        impl<'de> Visitor<'de> for FileVisitor {
+            type Value = LockedFile;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a locked file object with size and sha256")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut seen = BTreeSet::new();
+                let mut size = None;
+                let mut sha256 = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(de::Error::custom(format!("duplicate key `{key}`")));
+                    }
+                    match key.as_str() {
+                        "size" => size = Some(map.next_value()?),
+                        "sha256" => sha256 = Some(map.next_value()?),
+                        other => {
+                            return Err(de::Error::custom(format!(
+                                "unknown field `{other}` in locked file"
+                            )));
+                        }
+                    }
+                }
+                Ok(LockedFile {
+                    size: size.ok_or_else(|| de::Error::missing_field("size"))?,
+                    sha256: sha256.ok_or_else(|| de::Error::missing_field("sha256"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(FileVisitor)
+    }
+}
+
+/// Transitive JSR and npm edges of one locked JSR or GitHub package.
+///
+/// npm targets are keys in the top-level `packages` map, not nested copies.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct LockedEcosystemDependencies {
+    /// JSR package name -> JSR package key.
+    #[serde(default)]
+    pub jsr: BTreeMap<String, String>,
+    /// npm package name -> npm package key.
+    #[serde(default)]
+    pub npm: BTreeMap<String, String>,
+}
+
+impl<'de> Deserialize<'de> for LockedEcosystemDependencies {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct DepVisitor;
+
+        impl<'de> Visitor<'de> for DepVisitor {
+            type Value = LockedEcosystemDependencies;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a dependencies object with jsr and npm maps")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut seen = BTreeSet::new();
+                let mut jsr = None;
+                let mut npm = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(de::Error::custom(format!("duplicate key `{key}`")));
+                    }
+                    match key.as_str() {
+                        "jsr" => jsr = Some(map.next_value::<NoDupStringMap>()?.0),
+                        "npm" => npm = Some(map.next_value::<NoDupStringMap>()?.0),
+                        other => {
+                            return Err(de::Error::custom(format!(
+                                "unknown field `{other}` in dependencies"
+                            )));
+                        }
+                    }
+                }
+                Ok(LockedEcosystemDependencies {
+                    jsr: jsr.unwrap_or_default(),
+                    npm: npm.unwrap_or_default(),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(DepVisitor)
+    }
+}
+
+/// One pinned JSR package. Integrity is per-file SHA-256, not tarball SRI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LockedJsrPackage {
+    /// Exact resolved version.
+    pub version: String,
+    /// SHA-256 hex of the package `meta.json` bytes.
+    pub meta_sha256: String,
+    /// SHA-256 hex of the `<version>_meta.json` bytes.
+    pub version_meta_sha256: String,
+    /// Export map (`"."` -> `"./mod.ts"`).
+    #[serde(default)]
+    pub exports: BTreeMap<String, String>,
+    /// Reachable files, keyed by manifest path.
+    #[serde(default)]
+    pub files: BTreeMap<String, LockedFile>,
+    /// Transitive package keys.
+    #[serde(default)]
+    pub dependencies: LockedEcosystemDependencies,
+}
+
+impl<'de> Deserialize<'de> for LockedJsrPackage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct PkgVisitor;
+
+        impl<'de> Visitor<'de> for PkgVisitor {
+            type Value = LockedJsrPackage;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a locked JSR package object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut seen = BTreeSet::new();
+                let mut version = None;
+                let mut meta_sha256 = None;
+                let mut version_meta_sha256 = None;
+                let mut exports = None;
+                let mut files = None;
+                let mut dependencies = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(de::Error::custom(format!(
+                            "duplicate key `{key}` in locked JSR package"
+                        )));
+                    }
+                    match key.as_str() {
+                        "version" => version = Some(map.next_value()?),
+                        "metaSha256" => meta_sha256 = Some(map.next_value()?),
+                        "versionMetaSha256" => version_meta_sha256 = Some(map.next_value()?),
+                        "exports" => exports = Some(map.next_value::<NoDupStringMap>()?.0),
+                        "files" => files = Some(map.next_value::<NoDupFilesMap>()?.0),
+                        "dependencies" => dependencies = Some(map.next_value()?),
+                        other => {
+                            return Err(de::Error::custom(format!(
+                                "unknown field `{other}` in locked JSR package"
+                            )));
+                        }
+                    }
+                }
+                Ok(LockedJsrPackage {
+                    version: version.ok_or_else(|| de::Error::missing_field("version"))?,
+                    meta_sha256: meta_sha256
+                        .ok_or_else(|| de::Error::missing_field("metaSha256"))?,
+                    version_meta_sha256: version_meta_sha256
+                        .ok_or_else(|| de::Error::missing_field("versionMetaSha256"))?,
+                    exports: exports.unwrap_or_default(),
+                    files: files.unwrap_or_default(),
+                    dependencies: dependencies.unwrap_or_default(),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(PkgVisitor)
+    }
+}
+
+/// Optional `jsr` sibling of a version-2 lockfile.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct LockedJsrSection {
+    /// Requested specifier -> JSR package key.
+    #[serde(default)]
+    pub specifiers: BTreeMap<String, String>,
+    /// JSR package key -> pinned package.
+    #[serde(default)]
+    pub packages: BTreeMap<String, LockedJsrPackage>,
+}
+
+impl LockedJsrSection {
+    /// Returns true when both maps are empty and the section should be omitted.
+    pub fn is_empty(&self) -> bool {
+        self.specifiers.is_empty() && self.packages.is_empty()
+    }
+}
+
+impl<'de> Deserialize<'de> for LockedJsrSection {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct SectionVisitor;
+
+        impl<'de> Visitor<'de> for SectionVisitor {
+            type Value = LockedJsrSection;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a jsr lockfile section")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut seen = BTreeSet::new();
+                let mut specifiers = None;
+                let mut packages = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(de::Error::custom(format!(
+                            "duplicate key `{key}` in jsr section"
+                        )));
+                    }
+                    match key.as_str() {
+                        "specifiers" => specifiers = Some(map.next_value::<NoDupStringMap>()?.0),
+                        "packages" => packages = Some(map.next_value::<NoDupJsrPackagesMap>()?.0),
+                        other => {
+                            return Err(de::Error::custom(format!(
+                                "unknown field `{other}` in jsr section"
+                            )));
+                        }
+                    }
+                }
+                Ok(LockedJsrSection {
+                    specifiers: specifiers.unwrap_or_default(),
+                    packages: packages.unwrap_or_default(),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(SectionVisitor)
+    }
+}
+
+/// One pinned GitHub package. The pin is a 40-character commit SHA.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LockedGithubPackage {
+    /// 40-character lowercase commit SHA. Must match the package key.
+    pub commit: String,
+    /// Ref the user typed. Omitted when the request had no `@ref`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_ref: Option<String>,
+    /// SHA-256 hex of the compressed archive bytes.
+    pub archive_sha256: String,
+    /// Export map.
+    #[serde(default)]
+    pub exports: BTreeMap<String, String>,
+    /// Pinned files, keyed by relative path.
+    #[serde(default)]
+    pub files: BTreeMap<String, LockedFile>,
+    /// Transitive package keys.
+    #[serde(default)]
+    pub dependencies: LockedEcosystemDependencies,
+}
+
+impl<'de> Deserialize<'de> for LockedGithubPackage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct PkgVisitor;
+
+        impl<'de> Visitor<'de> for PkgVisitor {
+            type Value = LockedGithubPackage;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a locked GitHub package object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut seen = BTreeSet::new();
+                let mut commit = None;
+                let mut requested_ref = None;
+                let mut archive_sha256 = None;
+                let mut exports = None;
+                let mut files = None;
+                let mut dependencies = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(de::Error::custom(format!(
+                            "duplicate key `{key}` in locked GitHub package"
+                        )));
+                    }
+                    match key.as_str() {
+                        "commit" => commit = Some(map.next_value()?),
+                        "requestedRef" => requested_ref = Some(map.next_value()?),
+                        "archiveSha256" => archive_sha256 = Some(map.next_value()?),
+                        "exports" => exports = Some(map.next_value::<NoDupStringMap>()?.0),
+                        "files" => files = Some(map.next_value::<NoDupFilesMap>()?.0),
+                        "dependencies" => dependencies = Some(map.next_value()?),
+                        other => {
+                            return Err(de::Error::custom(format!(
+                                "unknown field `{other}` in locked GitHub package"
+                            )));
+                        }
+                    }
+                }
+                Ok(LockedGithubPackage {
+                    commit: commit.ok_or_else(|| de::Error::missing_field("commit"))?,
+                    requested_ref,
+                    archive_sha256: archive_sha256
+                        .ok_or_else(|| de::Error::missing_field("archiveSha256"))?,
+                    exports: exports.unwrap_or_default(),
+                    files: files.unwrap_or_default(),
+                    dependencies: dependencies.unwrap_or_default(),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(PkgVisitor)
+    }
+}
+
+/// Optional `github` sibling of a version-2 lockfile.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct LockedGithubSection {
+    /// Requested `owner/repo[@ref]` -> `owner/repo@<40 sha>` package key.
+    #[serde(default)]
+    pub specifiers: BTreeMap<String, String>,
+    /// GitHub package key -> pinned package.
+    #[serde(default)]
+    pub packages: BTreeMap<String, LockedGithubPackage>,
+}
+
+impl LockedGithubSection {
+    /// Returns true when both maps are empty and the section should be omitted.
+    pub fn is_empty(&self) -> bool {
+        self.specifiers.is_empty() && self.packages.is_empty()
+    }
+}
+
+impl<'de> Deserialize<'de> for LockedGithubSection {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct SectionVisitor;
+
+        impl<'de> Visitor<'de> for SectionVisitor {
+            type Value = LockedGithubSection;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a github lockfile section")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut seen = BTreeSet::new();
+                let mut specifiers = None;
+                let mut packages = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(de::Error::custom(format!(
+                            "duplicate key `{key}` in github section"
+                        )));
+                    }
+                    match key.as_str() {
+                        "specifiers" => specifiers = Some(map.next_value::<NoDupStringMap>()?.0),
+                        "packages" => {
+                            packages = Some(map.next_value::<NoDupGithubPackagesMap>()?.0);
+                        }
+                        other => {
+                            return Err(de::Error::custom(format!(
+                                "unknown field `{other}` in github section"
+                            )));
+                        }
+                    }
+                }
+                Ok(LockedGithubSection {
+                    specifiers: specifiers.unwrap_or_default(),
+                    packages: packages.unwrap_or_default(),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(SectionVisitor)
+    }
+}
+
+fn section_is_empty_jsr(section: &LockedJsrSection) -> bool {
+    section.is_empty()
+}
+
+fn section_is_empty_github(section: &LockedGithubSection) -> bool {
+    section.is_empty()
+}
+
+/// Deterministic `vael.lock` v1 or v2 lockfile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Lockfile {
-    /// Lockfile schema version (must be `1`).
+    /// Schema version. `1` or `2`. Writers emit the value stored here.
     pub version: u32,
     /// Map of `"<name>@<constraint>"` -> `"<name>@<version>"` package key.
     pub specifiers: BTreeMap<String, String>,
-    /// Map of package key (`"<name>@<version>"`) -> pinned package metadata.
+    /// Map of package key (`"<name>@<version>"`) -> pinned npm package metadata.
     pub packages: BTreeMap<String, LockedPackage>,
+    /// JSR pins. Omitted on write when empty. Absent on v1.
+    #[serde(default, skip_serializing_if = "section_is_empty_jsr")]
+    pub jsr: LockedJsrSection,
+    /// GitHub package pins. Omitted on write when empty. Absent on v1.
+    #[serde(default, skip_serializing_if = "section_is_empty_github")]
+    pub github: LockedGithubSection,
 }
 
 impl Default for Lockfile {
@@ -179,14 +616,18 @@ impl Lockfile {
             version: LOCKFILE_VERSION,
             specifiers: BTreeMap::new(),
             packages: BTreeMap::new(),
+            jsr: LockedJsrSection::default(),
+            github: LockedGithubSection::default(),
         }
     }
 
-    /// Parses and validates a `vael.lock` v1 JSON document.
+    /// Parses and validates a `vael.lock` v1 or v2 JSON document.
     ///
     /// Rejects payloads over [`MAX_LOCKFILE_BYTES`], duplicate JSON keys,
-    /// unsupported `version` values, and packages with empty `version` or
-    /// `integrity`.
+    /// versions other than 1 or 2, and packages with empty `version` or
+    /// `integrity`. Version 1 rejects `jsr`, `github`, and every other unknown
+    /// field. Version 2 accepts those two siblings and still rejects unknown
+    /// fields inside them.
     pub fn parse(json: &str) -> Result<Self, LockfileError> {
         if json.len() > MAX_LOCKFILE_BYTES {
             return Err(LockfileError::TooLarge { size: json.len() });
@@ -200,8 +641,18 @@ impl Lockfile {
                 reason: "missing required `version` field".to_owned(),
             });
         };
-        if version != LOCKFILE_VERSION {
+        if version != LOCKFILE_VERSION_V1 && version != LOCKFILE_VERSION_V2 {
             return Err(LockfileError::UnsupportedVersion { version });
+        }
+        if version == LOCKFILE_VERSION_V1 && raw.saw_jsr {
+            return Err(LockfileError::InvalidJson {
+                reason: "unknown field `jsr` in vael.lock".to_owned(),
+            });
+        }
+        if version == LOCKFILE_VERSION_V1 && raw.saw_github {
+            return Err(LockfileError::InvalidJson {
+                reason: "unknown field `github` in vael.lock".to_owned(),
+            });
         }
         for (spec_key, pkg_key) in &raw.specifiers {
             if spec_key.trim().is_empty() || pkg_key.trim().is_empty() {
@@ -248,11 +699,19 @@ impl Lockfile {
                 }
             }
         }
+        let jsr = raw.jsr.unwrap_or_default();
+        let github = raw.github.unwrap_or_default();
+        if version == LOCKFILE_VERSION_V2 {
+            validate_jsr_section(&jsr)?;
+            validate_github_section(&github)?;
+        }
 
         Ok(Self {
             version,
             specifiers: raw.specifiers,
             packages: raw.packages,
+            jsr,
+            github,
         })
     }
 
@@ -524,6 +983,10 @@ struct RawLockfile {
     version: Option<u32>,
     specifiers: BTreeMap<String, String>,
     packages: BTreeMap<String, LockedPackage>,
+    jsr: Option<LockedJsrSection>,
+    github: Option<LockedGithubSection>,
+    saw_jsr: bool,
+    saw_github: bool,
 }
 
 impl<'de> Deserialize<'de> for RawLockfile {
@@ -559,6 +1022,14 @@ impl<'de> Deserialize<'de> for RawLockfile {
                         }
                         "packages" => {
                             out.packages = map.next_value::<NoDupPackagesMap>()?.0;
+                        }
+                        "jsr" => {
+                            out.saw_jsr = true;
+                            out.jsr = Some(map.next_value()?);
+                        }
+                        "github" => {
+                            out.saw_github = true;
+                            out.github = Some(map.next_value()?);
                         }
                         other => {
                             return Err(de::Error::custom(format!(
@@ -639,6 +1110,222 @@ impl<'de> Deserialize<'de> for NoDupPackagesMap {
         }
         deserializer.deserialize_map(V)
     }
+}
+
+struct NoDupFilesMap(BTreeMap<String, LockedFile>);
+
+impl<'de> Deserialize<'de> for NoDupFilesMap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = NoDupFilesMap;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a files map")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = BTreeMap::new();
+                while let Some(k) = map.next_key::<String>()? {
+                    if out.contains_key(&k) {
+                        return Err(de::Error::custom(format!("duplicate key `{k}`")));
+                    }
+                    out.insert(k, map.next_value()?);
+                }
+                Ok(NoDupFilesMap(out))
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+struct NoDupJsrPackagesMap(BTreeMap<String, LockedJsrPackage>);
+
+impl<'de> Deserialize<'de> for NoDupJsrPackagesMap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = NoDupJsrPackagesMap;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a jsr packages map")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = BTreeMap::new();
+                while let Some(k) = map.next_key::<String>()? {
+                    if out.contains_key(&k) {
+                        return Err(de::Error::custom(format!(
+                            "duplicate package key `{k}` in jsr section"
+                        )));
+                    }
+                    out.insert(k, map.next_value()?);
+                }
+                Ok(NoDupJsrPackagesMap(out))
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+struct NoDupGithubPackagesMap(BTreeMap<String, LockedGithubPackage>);
+
+impl<'de> Deserialize<'de> for NoDupGithubPackagesMap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = NoDupGithubPackagesMap;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a github packages map")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = BTreeMap::new();
+                while let Some(k) = map.next_key::<String>()? {
+                    if out.contains_key(&k) {
+                        return Err(de::Error::custom(format!(
+                            "duplicate package key `{k}` in github section"
+                        )));
+                    }
+                    out.insert(k, map.next_value()?);
+                }
+                Ok(NoDupGithubPackagesMap(out))
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+fn validate_jsr_section(section: &LockedJsrSection) -> Result<(), LockfileError> {
+    for (spec_key, pkg_key) in &section.specifiers {
+        if spec_key.trim().is_empty() || pkg_key.trim().is_empty() {
+            return Err(LockfileError::InvalidJson {
+                reason: "jsr specifiers entries must have non-empty keys and targets".to_owned(),
+            });
+        }
+    }
+    for (pkg_key, pkg) in &section.packages {
+        if pkg_key.trim().is_empty() {
+            return Err(LockfileError::InvalidJson {
+                reason: "jsr package keys must be non-empty".to_owned(),
+            });
+        }
+        if pkg.version.trim().is_empty() {
+            return Err(LockfileError::InvalidJson {
+                reason: format!("jsr package `{pkg_key}` has an empty version"),
+            });
+        }
+        NpmVersion::parse(&pkg.version).map_err(|err| LockfileError::InvalidJson {
+            reason: format!(
+                "jsr package `{pkg_key}` has invalid SemVer version `{}`: {err}",
+                pkg.version
+            ),
+        })?;
+        require_sha256(&pkg.meta_sha256, "metaSha256", pkg_key)?;
+        require_sha256(&pkg.version_meta_sha256, "versionMetaSha256", pkg_key)?;
+        validate_file_map(&pkg.files, pkg_key)?;
+        validate_ecosystem_deps(&pkg.dependencies, pkg_key)?;
+    }
+    Ok(())
+}
+
+fn validate_github_section(section: &LockedGithubSection) -> Result<(), LockfileError> {
+    for (spec_key, pkg_key) in &section.specifiers {
+        if spec_key.trim().is_empty() || pkg_key.trim().is_empty() {
+            return Err(LockfileError::InvalidJson {
+                reason: "github specifiers entries must have non-empty keys and targets".to_owned(),
+            });
+        }
+    }
+    for (pkg_key, pkg) in &section.packages {
+        if pkg_key.trim().is_empty() {
+            return Err(LockfileError::InvalidJson {
+                reason: "github package keys must be non-empty".to_owned(),
+            });
+        }
+        if !is_lower_hex(&pkg.commit, 40) {
+            return Err(LockfileError::InvalidIntegrity {
+                pkg_key: pkg_key.clone(),
+                reason: "commit must be 40 lowercase hex characters".to_owned(),
+            });
+        }
+        let key_sha = pkg_key.rsplit_once('@').map(|(_, sha)| sha).unwrap_or("");
+        if key_sha != pkg.commit {
+            return Err(LockfileError::InvalidIntegrity {
+                pkg_key: pkg_key.clone(),
+                reason: "commit does not match the package key SHA".to_owned(),
+            });
+        }
+        if pkg
+            .requested_ref
+            .as_deref()
+            .is_some_and(|value| value.is_empty() || value.contains('/'))
+        {
+            return Err(LockfileError::InvalidJson {
+                reason: format!("github package `{pkg_key}` has an invalid requestedRef"),
+            });
+        }
+        require_sha256(&pkg.archive_sha256, "archiveSha256", pkg_key)?;
+        validate_file_map(&pkg.files, pkg_key)?;
+        validate_ecosystem_deps(&pkg.dependencies, pkg_key)?;
+    }
+    Ok(())
+}
+
+fn require_sha256(digest: &str, field: &str, pkg_key: &str) -> Result<(), LockfileError> {
+    validate_sha256_hex(digest).map_err(|err| LockfileError::InvalidIntegrity {
+        pkg_key: pkg_key.to_owned(),
+        reason: format!("{field} is not 64 lowercase hex: {err}"),
+    })
+}
+
+fn validate_file_map(
+    files: &BTreeMap<String, LockedFile>,
+    pkg_key: &str,
+) -> Result<(), LockfileError> {
+    for (path, file) in files {
+        if path.is_empty() {
+            return Err(LockfileError::InvalidJson {
+                reason: format!("package `{pkg_key}` has an empty file path"),
+            });
+        }
+        require_sha256(&file.sha256, "sha256", pkg_key)?;
+    }
+    Ok(())
+}
+
+fn validate_ecosystem_deps(
+    deps: &LockedEcosystemDependencies,
+    pkg_key: &str,
+) -> Result<(), LockfileError> {
+    for (name, target) in deps.jsr.iter().chain(deps.npm.iter()) {
+        if name.trim().is_empty() || target.trim().is_empty() {
+            return Err(LockfileError::InvalidJson {
+                reason: format!("package `{pkg_key}` contains an empty dependency key or target"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn is_lower_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
 #[cfg(test)]
@@ -731,9 +1418,25 @@ mod tests {
             Lockfile::parse(r#"{"version":0,"specifiers":{},"packages":{}}"#),
             Err(LockfileError::UnsupportedVersion { version: 0 })
         ));
+        assert!(
+            Lockfile::parse(r#"{"version":2,"specifiers":{},"packages":{}}"#).is_ok(),
+            "version 2 with empty siblings is a valid lockfile"
+        );
         assert!(matches!(
-            Lockfile::parse(r#"{"version":2,"specifiers":{},"packages":{}}"#),
-            Err(LockfileError::UnsupportedVersion { version: 2 })
+            Lockfile::parse(r#"{"version":3,"specifiers":{},"packages":{}}"#),
+            Err(LockfileError::UnsupportedVersion { version: 3 })
+        ));
+        assert!(matches!(
+            Lockfile::parse(
+                r#"{"version":1,"specifiers":{},"packages":{},"jsr":{"specifiers":{},"packages":{}}}"#
+            ),
+            Err(LockfileError::InvalidJson { .. })
+        ));
+        assert!(matches!(
+            Lockfile::parse(
+                r#"{"version":1,"specifiers":{},"packages":{},"github":{"specifiers":{},"packages":{}}}"#
+            ),
+            Err(LockfileError::InvalidJson { .. })
         ));
         assert!(matches!(
             Lockfile::parse(r#"{"version":1,"unknown":true}"#),
@@ -933,5 +1636,165 @@ mod tests {
             lock.verify_integrity("weak@1.0.0", "sha1-deadbeef"),
             Err(LockfileError::InvalidIntegrity { .. })
         ));
+    }
+
+    fn sample_sha() -> String {
+        "ab".repeat(32)
+    }
+
+    fn sample_commit() -> String {
+        "0123456789abcdef0123456789abcdef01234567".to_owned()
+    }
+
+    fn sample_v2() -> Lockfile {
+        let commit = sample_commit();
+        let mut lock = Lockfile::new();
+        lock.version = LOCKFILE_VERSION_V2;
+        lock.specifiers
+            .insert("lodash@^4.17.21".to_owned(), "lodash@4.17.21".to_owned());
+        lock.packages.insert(
+            "lodash@4.17.21".to_owned(),
+            LockedPackage {
+                version: "4.17.21".to_owned(),
+                integrity: format!("sha256-{}", sample_sha()),
+                tree_sha256: Some(sample_sha()),
+                tarball_url: "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz".to_owned(),
+                dependencies: BTreeMap::new(),
+            },
+        );
+        lock.jsr.specifiers.insert(
+            "@std/assert@^1.0.0".to_owned(),
+            "@std/assert@1.0.13".to_owned(),
+        );
+        lock.jsr.packages.insert(
+            "@std/assert@1.0.13".to_owned(),
+            LockedJsrPackage {
+                version: "1.0.13".to_owned(),
+                meta_sha256: sample_sha(),
+                version_meta_sha256: "cd".repeat(32),
+                exports: BTreeMap::from([(".".to_owned(), "./mod.ts".to_owned())]),
+                files: BTreeMap::from([(
+                    "/mod.ts".to_owned(),
+                    LockedFile {
+                        size: 1459,
+                        sha256: "ef".repeat(32),
+                    },
+                )]),
+                dependencies: LockedEcosystemDependencies {
+                    jsr: BTreeMap::from([(
+                        "@std/internal".to_owned(),
+                        "@std/internal@1.0.6".to_owned(),
+                    )]),
+                    npm: BTreeMap::new(),
+                },
+            },
+        );
+        lock.github.specifiers.insert(
+            "owner/repo@v1.2.3".to_owned(),
+            format!("owner/repo@{commit}"),
+        );
+        lock.github.packages.insert(
+            format!("owner/repo@{commit}"),
+            LockedGithubPackage {
+                commit,
+                requested_ref: Some("v1.2.3".to_owned()),
+                archive_sha256: sample_sha(),
+                exports: BTreeMap::from([(".".to_owned(), "./mod.ts".to_owned())]),
+                files: BTreeMap::from([(
+                    "mod.ts".to_owned(),
+                    LockedFile {
+                        size: 100,
+                        sha256: "11".repeat(32),
+                    },
+                )]),
+                dependencies: LockedEcosystemDependencies::default(),
+            },
+        );
+        lock
+    }
+
+    #[test]
+    fn v1_round_trip_stays_v1_and_omits_empty_siblings() {
+        let lock = Lockfile::new();
+        let json = lock.to_json_pretty().unwrap();
+        assert!(json.contains("\"version\": 1"));
+        assert!(!json.contains("\"jsr\""));
+        assert!(!json.contains("\"github\""));
+        let parsed = Lockfile::parse(&json).unwrap();
+        assert_eq!(parsed.version, LOCKFILE_VERSION_V1);
+        assert!(parsed.jsr.is_empty());
+        assert!(parsed.github.is_empty());
+        assert_eq!(parsed.to_json_pretty().unwrap(), json);
+    }
+
+    #[test]
+    fn v2_with_jsr_and_github_round_trips() {
+        let lock = sample_v2();
+        let json = lock.to_json_pretty().unwrap();
+        assert!(json.contains("\"version\": 2"));
+        assert!(json.contains("\"jsr\""));
+        assert!(json.contains("\"github\""));
+        assert!(json.find("\"packages\"").unwrap() < json.find("\"jsr\"").unwrap());
+        assert!(json.find("\"jsr\"").unwrap() < json.find("\"github\"").unwrap());
+        let parsed = Lockfile::parse(&json).unwrap();
+        assert_eq!(parsed, lock);
+        assert_eq!(parsed.to_json_pretty().unwrap(), json);
+    }
+
+    #[test]
+    fn v2_rejects_unknown_field_duplicate_key_and_bad_sha() {
+        let commit = sample_commit();
+        assert!(matches!(
+            Lockfile::parse(r#"{"version":2,"specifiers":{},"packages":{},"extra":1}"#),
+            Err(LockfileError::InvalidJson { .. })
+        ));
+        assert!(matches!(
+            Lockfile::parse(
+                r#"{"version":2,"jsr":{"specifiers":{},"packages":{},"nope":1},"specifiers":{},"packages":{}}"#
+            ),
+            Err(LockfileError::InvalidJson { .. })
+        ));
+        let dup = format!(
+            r#"{{"version":2,"specifiers":{{}},"packages":{{}},"github":{{"specifiers":{{}},"packages":{{"owner/repo@{commit}":{{"commit":"{commit}","commit":"{commit}","archiveSha256":"{}"}}}}}}}}"#,
+            sample_sha()
+        );
+        assert!(matches!(
+            Lockfile::parse(&dup),
+            Err(LockfileError::InvalidJson { .. })
+        ));
+        let bad_sha = format!(
+            r#"{{"version":2,"specifiers":{{}},"packages":{{}},"jsr":{{"specifiers":{{}},"packages":{{"@std/assert@1.0.13":{{"version":"1.0.13","metaSha256":"DEAD","versionMetaSha256":"{}"}}}}}}}}"#,
+            sample_sha()
+        );
+        assert!(matches!(
+            Lockfile::parse(&bad_sha),
+            Err(LockfileError::InvalidIntegrity { .. })
+        ));
+        let bad_commit = format!(
+            r#"{{"version":2,"specifiers":{{}},"packages":{{}},"github":{{"specifiers":{{}},"packages":{{"owner/repo@{commit}":{{"commit":"{}","archiveSha256":"{}"}}}}}}}}"#,
+            "a".repeat(40),
+            sample_sha()
+        );
+        assert!(matches!(
+            Lockfile::parse(&bad_commit),
+            Err(LockfileError::InvalidIntegrity { .. })
+        ));
+    }
+
+    #[test]
+    fn record_graph_on_v2_preserves_jsr_github_and_version() {
+        let mut lock = sample_v2();
+        let before_jsr = lock.jsr.clone();
+        let before_github = lock.github.clone();
+        let tmp = tempfile::tempdir().unwrap();
+        let graph = crate::resolver::ResolvedNpmGraph::new(
+            "https://registry.npmjs.org",
+            crate::cas::CasStore::new(tmp.path()),
+        )
+        .unwrap();
+        assert!(!lock.record_graph(&graph));
+        assert_eq!(lock.version, LOCKFILE_VERSION_V2);
+        assert_eq!(lock.jsr, before_jsr);
+        assert_eq!(lock.github, before_github);
     }
 }

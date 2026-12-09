@@ -81,9 +81,13 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
     "\n",
     include_str!("js/querystring.js"),
     "\n",
+    include_str!("js/url.js"),
+    "\n",
     include_str!("js/string_decoder.js"),
     "\n",
     include_str!("js/stream.js"),
+    "\n",
+    include_str!("js/child_process.js"),
     "\n",
     include_str!("js/stream_web.js"),
     "\n",
@@ -167,10 +171,56 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
         result["node:readline/promises"] = readlinePromisesMod;
         result["node:async_hooks"] = asyncHooksMod;
     }
+    function getBuiltinModule(specifier) {
+        if (typeof specifier !== "string") return undefined;
+        const key = specifier.startsWith("node:") ? specifier : "node:" + specifier;
+        if (!Object.prototype.hasOwnProperty.call(result, key)) return undefined;
+        return result[key];
+    }
+    processMod.getBuiltinModule = getBuiltinModule;
     return result;
 }
 "#,
 );
+
+/// Shared CommonJS runtime evaluated by both engines for confined `npm:`
+/// `require()` and the Phase 2b local entrypoint.
+///
+/// This is not part of [`NODE_COMPAT_FACTORY_SOURCE`]. The factory stays free
+/// of `globalThis`. This script receives `globalThis` only as the `global`
+/// parameter of the wrapper and does not install `Buffer`, `process`, or
+/// timers on it.
+///
+/// # Host contract
+///
+/// The factory is `(cjsHost, getBuiltinModule) => runtime`.
+///
+/// - `cjsHost.resolveCjs(parentId, specifier)` returns
+///   `{ kind: "builtin" | "cjs" | "json", id, dirname? }`.
+///   `builtin.id` is canonical `node:...`. Unshipped builtins and
+///   `ERR_REQUIRE_ESM` are thrown by the host (or, for a builtin the predicate
+///   accepted but this isolate did not ship, by this script as `ERR_UNSUPPORTED`).
+/// - `cjsHost.loadCjsSource(id)` returns a UTF-8 string. The Rust side caps
+///   the read at 16 MiB.
+/// - `cjsHost.canCreateRequire(filename, engineStack)` returns
+///   `{ allowed, parentId?, dirname? }`. `allowed: false` means this caller
+///   cannot `require` that filename. `engineStack` is the boot-captured
+///   intrinsic stack string. V8 ignores it and reads the native stack.
+/// - `getBuiltinModule` is `process.getBuiltinModule`. Missing modules yield
+///   `undefined`; the wrapper then passes `undefined` for that binding.
+pub const NPM_CJS_RUNTIME_SOURCE: &str = include_str!("js/npm_cjs.js");
+
+/// Locked internal specifier for the shared CommonJS runtime.
+///
+/// Resolvable only from an `npm://` referrer. It is not a `vael:` builtin and
+/// must not appear in `module.builtinModules`. The module exports `requireNpm`
+/// only. `run_cjs_file` calls the isolate runtime object directly and does not
+/// import this specifier.
+pub const NPM_CJS_RUNTIME_SPECIFIER: &str = "vael-npm-cjs:runtime";
+
+/// Former internal referrer. Not an allowlist. Kept so existing embeds that
+/// name the constant still compile; the runtime no longer accepts it.
+pub const NPM_CJS_RUNNER_SPECIFIER: &str = "vael-npm-cjs:runner";
 
 /// Default maximum file size read by `node:fs` `readFileSync` / `promises.readFile` (`64 MiB`).
 pub const DEFAULT_MAX_FS_READ_BYTES: u64 = 64 * 1024 * 1024;
@@ -357,6 +407,16 @@ mod tests {
         assert!(src.starts_with("(host) =>"));
         assert!(src.ends_with('}'));
         assert!(!src.contains("globalThis"));
+        assert!(!NPM_CJS_RUNTIME_SOURCE.trim().is_empty());
+        assert!(NPM_CJS_RUNTIME_SOURCE.contains("requireNpm"));
+        assert!(NPM_CJS_RUNTIME_SOURCE.contains("allowFacade"));
+        assert!(!NPM_CJS_RUNTIME_SOURCE.contains("requireNpmJson"));
+        assert!(NPM_CJS_RUNTIME_SOURCE.contains("createRequireForParent"));
+        assert!(NPM_CJS_RUNTIME_SOURCE.contains("runLocalCjsFile"));
+        assert!(NPM_CJS_RUNTIME_SOURCE.contains("MAX_REQUIRE_DEPTH = 64"));
+        assert!(!NPM_CJS_RUNTIME_SOURCE.contains("globalThis.Buffer"));
+        assert!(!NPM_CJS_RUNTIME_SOURCE.contains("globalThis.process"));
+        assert!(!NPM_CJS_RUNTIME_SOURCE.contains("globalThis.setTimeout"));
         for specifier in crate::canonical::SUPPORTED_NODE_MODULES {
             assert!(
                 src.contains(&format!("\"{specifier}\"")),

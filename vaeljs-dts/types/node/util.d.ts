@@ -1116,6 +1116,79 @@ declare module "node:util" {
   export function isDeepStrictEqual(val1: unknown, val2: unknown): boolean;
 
   /**
+   * Debug logger created by {@link debuglog}.
+   *
+   * @since 0.0.0-alpha.11
+   */
+  export interface DebugLogger {
+    /**
+     * Write a formatted debug line when this section is enabled.
+     *
+     * @param args Format string and substitution values, passed to `format`.
+     * @throws {TypeError} when formatting the message fails.
+     * @example
+     * ```ts
+     * import { debuglog } from "node:util";
+     *
+     * const log = debuglog("http");
+     * log("request %s", "ok");
+     * ```
+     * @since 0.0.0-alpha.11
+     */
+    (...args: unknown[]): void;
+    /**
+     * Whether `NODE_DEBUG` enables this section.
+     *
+     * @since 0.0.0-alpha.11
+     */
+    enabled: boolean;
+  }
+
+  /**
+   * Create a `NODE_DEBUG` logger for `section`.
+   *
+   * Available in both `vjs` and `vjs-lite`, including `wasm32`. `NODE_DEBUG`
+   * is a comma- or whitespace-separated, case-insensitive list of section names
+   * with `*` glob support. Enabled loggers write `<SECTION> <pid>: ` plus the
+   * formatted message to stderr.
+   *
+   * @param section Debug section name such as `"http"` or `"net"`.
+   * @param callback Optional function invoked once, on the first log call, with the logger.
+   * @returns Logger function with an `enabled` property.
+   * @throws {TypeError} with `code = "ERR_INVALID_ARG_TYPE"` when `section` is not a string.
+   * @example
+   * ```ts
+   * import { debuglog } from "node:util";
+   *
+   * const log = debuglog("http");
+   * console.log(log.enabled);
+   * log("status %s", "ok");
+   * ```
+   * @since 0.0.0-alpha.11
+   */
+  export function debuglog(section: string, callback?: (logger: DebugLogger) => void): DebugLogger;
+
+  /**
+   * Alias of {@link debuglog}.
+   *
+   * Available in both `vjs` and `vjs-lite`, including `wasm32`.
+   *
+   * @param section Debug section name.
+   * @param callback Optional function invoked once on the first log call.
+   * @returns Logger function with an `enabled` property.
+   * @throws {TypeError} with `code = "ERR_INVALID_ARG_TYPE"` when `section` is not a string.
+   * @example
+   * ```ts
+   * import { debug } from "node:util";
+   *
+   * const log = debug("net");
+   * console.log(typeof log, log.enabled);
+   * ```
+   * @since 0.0.0-alpha.11
+   */
+  export function debug(section: string, callback?: (logger: DebugLogger) => void): DebugLogger;
+
+  /**
    * Runtime type-checking predicates (`node:util/types`).
    *
    * @since 0.0.0-alpha.2
@@ -1154,6 +1227,10 @@ declare module "node:util" {
     TextDecoder: typeof TextDecoder;
     /** Deep strict equality check. @since 0.0.0-alpha.2 */
     isDeepStrictEqual: typeof isDeepStrictEqual;
+    /** Create a `NODE_DEBUG` logger. @since 0.0.0-alpha.11 */
+    debuglog: typeof debuglog;
+    /** Alias of `debuglog`. @since 0.0.0-alpha.11 */
+    debug: typeof debug;
     /** Runtime type-checking predicates (`node:util/types`). @since 0.0.0-alpha.2 */
     readonly types: UtilTypes;
   };

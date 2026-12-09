@@ -1,8 +1,9 @@
 /**
  * Node-compatible synchronous, callback, and streaming zlib compression (`node:zlib`).
  *
- * Available in both `vjs` and native `vjs-lite` runtimes (synchronous,
- * callback, and streaming APIs; not available on `wasm32`). Enabled by
+ * Synchronous APIs, including `brotliCompressSync` and `brotliDecompressSync`,
+ * are available in `vjs` and `vjs-lite`, including `wasm32`. Callback and
+ * streaming APIs are native-only (not available on `wasm32`). Enabled by
  * default unless `--no-node-compat` is passed.
  *
  * @example
@@ -59,7 +60,12 @@ declare module "node:zlib" {
   export type CompressCallback = (error: Error | null, result: Uint8Array) => void;
 
   /**
-   * Streaming transform interface returned by `createGzip`, `createGunzip`, and siblings.
+   * Incremental transform returned by `createGzip`, `createGunzip`, `createBrotliCompress`, and siblings.
+   *
+   * Each `write()` feeds the live Rust codec and may emit `'data'` before `end()`.
+   * Cumulative input and output default to 64 MiB (hard output max 128 MiB). Output
+   * that expands more than 1000x after 1 MiB fails closed. At most 256 streams may
+   * be open per isolate. Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
    *
    * @since 0.0.0-alpha.2
    */
@@ -174,8 +180,26 @@ declare module "node:zlib" {
     /** Write final chunk and finish the stream. @since 0.0.0-alpha.2 */
     end(chunk: InputType, callback?: () => void): this;
     /**
-     * Flush pending output from the zlib stream.
+     * Flush pending codec output.
      *
+     * `kind` defaults to `constants.Z_SYNC_FLUSH` for zlib streams and
+     * `constants.BROTLI_OPERATION_FLUSH` for Brotli streams when omitted or when
+     * the first argument is `callback`. Accepted kinds are `Z_NO_FLUSH`,
+     * `Z_PARTIAL_FLUSH`, `Z_SYNC_FLUSH`, `Z_FULL_FLUSH`, `Z_FINISH`, `Z_BLOCK`,
+     * and the Brotli operation constants. Every accepted kind performs the same
+     * sync flush of bytes already buffered in the codec; distinct zlib flush
+     * modes are not implemented.
+     *
+     * Flushed bytes are pushed as `'data'` before `callback` runs. `callback` is
+     * invoked asynchronously with no arguments on success, and is not re-invoked
+     * if it throws. A destroyed, ended, or failed stream passes an error to
+     * `callback` when one was given, otherwise emits `'error'`.
+     *
+     * @param kind Flush constant, or the callback when `kind` is omitted.
+     * @param callback Invoked asynchronously after the flush. Receives an error when the stream is closed or the flush fails.
+     * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `kind` is not a number or `callback` is not a function.
+     * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `kind` is not an accepted flush constant.
+     * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
      * @example
      * ```ts
      * import { constants, createGzip } from "node:zlib";
@@ -184,9 +208,20 @@ declare module "node:zlib" {
      * gzip.write("chunk");
      * gzip.flush(constants.Z_SYNC_FLUSH, () => console.log("synced"));
      * ```
+     * @example
+     * ```ts
+     * import { createBrotliCompress } from "node:zlib";
+     *
+     * const brotli = createBrotliCompress();
+     * brotli.write("chunk");
+     * brotli.flush(() => console.log("flushed"));
+     * ```
      * @since 0.0.0-alpha.2
      */
-    flush(kind?: number | (() => void), callback?: () => void): void;
+    flush(
+      kind?: number | ((error?: Error | null) => void),
+      callback?: (error?: Error | null) => void,
+    ): void;
     /**
      * Close and release the underlying zlib state.
      *
@@ -293,6 +328,60 @@ declare module "node:zlib" {
     readonly Z_MIN_LEVEL: number;
     /** Maximum compression level (`9`). @since 0.0.0-alpha.2 */
     readonly Z_MAX_LEVEL: number;
+    /** Brotli process operation (`0`). @since 0.0.0-alpha.12 */
+    readonly BROTLI_OPERATION_PROCESS: number;
+    /** Brotli flush operation (`1`). @since 0.0.0-alpha.12 */
+    readonly BROTLI_OPERATION_FLUSH: number;
+    /** Brotli finish operation (`2`). @since 0.0.0-alpha.12 */
+    readonly BROTLI_OPERATION_FINISH: number;
+    /** Brotli emit-metadata operation (`3`). @since 0.0.0-alpha.12 */
+    readonly BROTLI_OPERATION_EMIT_METADATA: number;
+    /** Brotli mode parameter id (`0`). @since 0.0.0-alpha.12 */
+    readonly BROTLI_PARAM_MODE: number;
+    /** Generic Brotli mode (`0`). @since 0.0.0-alpha.12 */
+    readonly BROTLI_MODE_GENERIC: number;
+    /** Text Brotli mode (`1`). @since 0.0.0-alpha.12 */
+    readonly BROTLI_MODE_TEXT: number;
+    /** Font Brotli mode (`2`). @since 0.0.0-alpha.12 */
+    readonly BROTLI_MODE_FONT: number;
+    /** Brotli quality parameter id (`1`). @since 0.0.0-alpha.12 */
+    readonly BROTLI_PARAM_QUALITY: number;
+    /** Minimum Brotli quality (`0`). @since 0.0.0-alpha.12 */
+    readonly BROTLI_MIN_QUALITY: number;
+    /** Maximum Brotli quality (`11`). @since 0.0.0-alpha.12 */
+    readonly BROTLI_MAX_QUALITY: number;
+    /** Default Brotli quality (`11`). @since 0.0.0-alpha.12 */
+    readonly BROTLI_DEFAULT_QUALITY: number;
+    /** Brotli lgwin parameter id (`2`). @since 0.0.0-alpha.12 */
+    readonly BROTLI_PARAM_LGWIN: number;
+    /** Minimum Brotli lgwin (`10`). @since 0.0.0-alpha.12 */
+    readonly BROTLI_MIN_WINDOW_BITS: number;
+    /** Maximum Brotli lgwin (`24`). @since 0.0.0-alpha.12 */
+    readonly BROTLI_MAX_WINDOW_BITS: number;
+    /** Default Brotli lgwin (`22`). @since 0.0.0-alpha.12 */
+    readonly BROTLI_DEFAULT_WINDOW: number;
+    /** Brotli size-hint parameter id (`5`). @since 0.0.0-alpha.12 */
+    readonly BROTLI_PARAM_SIZE_HINT: number;
+  }
+
+  /**
+   * Options for Brotli compress and decompress helpers.
+   *
+   * `params` is read with own-property checks. Only `BROTLI_PARAM_QUALITY` (`0..=11`)
+   * and `BROTLI_PARAM_LGWIN` (`10..=24`) are applied. Other Brotli parameters are ignored.
+   *
+   * @since 0.0.0-alpha.12
+   */
+  export interface BrotliOptions {
+    /**
+     * Brotli parameter map. Use `constants.BROTLI_PARAM_QUALITY` and `constants.BROTLI_PARAM_LGWIN` as keys.
+     * @since 0.0.0-alpha.12
+     */
+    params?: Record<number, number>;
+    /** Return `{ buffer, engine }` metadata when `true` on sync calls. @since 0.0.0-alpha.12 */
+    info?: boolean;
+    /** Maximum decompressed output bytes (default 64 MiB, hard max 128 MiB). @since 0.0.0-alpha.12 */
+    maxOutputLength?: number;
   }
 
   /**
@@ -679,10 +768,16 @@ declare module "node:zlib" {
   export function unzip(buf: InputType, options: ZlibOptions, callback: CompressCallback): void;
 
   /**
-   * Create a streaming gzip compression transform stream.
+   * Create an incremental gzip compression transform.
    *
-   * @param options Optional compression options.
-   * @returns Gzip `ZlibStream` transform.
+   * Writes emit compressed bytes before `end()`, including the gzip header on the first chunk.
+   * Cumulative input is capped at 64 MiB. At most 256 streams may be open per isolate.
+   *
+   * @param options Optional compression options (`level`, `maxOutputLength`).
+   * @returns Incremental gzip `ZlibStream`.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `level` is outside `-1` or `0..=9`.
+   * @throws {Error} with `code` `"EINVAL"` when 256 streams are already open.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
    * @example
    * ```ts
    * import { createGzip } from "node:zlib";
@@ -695,10 +790,17 @@ declare module "node:zlib" {
    */
   export function createGzip(options?: ZlibOptions): ZlibStream;
   /**
-   * Create a streaming gzip decompression transform stream.
+   * Create an incremental gzip decompression transform.
    *
-   * @param options Optional decompression options.
-   * @returns Gunzip `ZlibStream` transform.
+   * Compressed chunks emit plaintext before `end()`. Gzip headers are rejected above 64 KiB.
+   * Output defaults to 64 MiB and fails closed above a 1000x expansion after 1 MiB.
+   *
+   * @param options Optional decompression options (`maxOutputLength`).
+   * @returns Incremental gunzip `ZlibStream`.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `maxOutputLength` is not a non-negative integer.
+   * @throws {Error} with `code` `"EINVAL"` for a corrupt gzip stream or when 256 streams are open.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when output or the compression ratio exceeds the cap.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
    * @example
    * ```ts
    * import { createGunzip, gzipSync } from "node:zlib";
@@ -713,8 +815,14 @@ declare module "node:zlib" {
   /**
    * Create a streaming zlib deflate compression transform stream.
    *
-   * @param options Optional compression options.
-   * @returns Deflate `ZlibStream` transform.
+   * Writes emit compressed bytes before `end()`. Cumulative input is capped at 64 MiB.
+   * At most 256 streams may be open per isolate.
+   *
+   * @param options Optional compression options (`level`, `maxOutputLength`).
+   * @returns Incremental deflate `ZlibStream`.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `level` is outside `-1` or `0..=9`.
+   * @throws {Error} with `code` `"EINVAL"` when 256 streams are already open.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
    * @example
    * ```ts
    * import { createDeflate } from "node:zlib";
@@ -729,8 +837,15 @@ declare module "node:zlib" {
   /**
    * Create a streaming zlib inflate decompression transform stream.
    *
-   * @param options Optional decompression options.
-   * @returns Inflate `ZlibStream` transform.
+   * Compressed chunks emit plaintext before `end()`. Output defaults to 64 MiB and
+   * fails closed above a 1000x expansion after 1 MiB.
+   *
+   * @param options Optional decompression options (`maxOutputLength`).
+   * @returns Incremental inflate `ZlibStream`.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `maxOutputLength` is not a non-negative integer.
+   * @throws {Error} with `code` `"EINVAL"` for a corrupt deflate stream or when 256 streams are open.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when output or the compression ratio exceeds the cap.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
    * @example
    * ```ts
    * import { createInflate, deflateSync } from "node:zlib";
@@ -745,8 +860,14 @@ declare module "node:zlib" {
   /**
    * Create a streaming raw deflate compression transform stream.
    *
-   * @param options Optional compression options.
-   * @returns Raw deflate `ZlibStream` transform.
+   * Writes emit compressed bytes before `end()`. Cumulative input is capped at 64 MiB.
+   * At most 256 streams may be open per isolate.
+   *
+   * @param options Optional compression options (`level`, `maxOutputLength`).
+   * @returns Incremental raw deflate `ZlibStream`.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `level` is outside `-1` or `0..=9`.
+   * @throws {Error} with `code` `"EINVAL"` when 256 streams are already open.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
    * @example
    * ```ts
    * import { createDeflateRaw } from "node:zlib";
@@ -761,8 +882,15 @@ declare module "node:zlib" {
   /**
    * Create a streaming raw inflate decompression transform stream.
    *
-   * @param options Optional decompression options.
-   * @returns Raw inflate `ZlibStream` transform.
+   * Compressed chunks emit plaintext before `end()`. Output defaults to 64 MiB and
+   * fails closed above a 1000x expansion after 1 MiB.
+   *
+   * @param options Optional decompression options (`maxOutputLength`).
+   * @returns Incremental raw inflate `ZlibStream`.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `maxOutputLength` is not a non-negative integer.
+   * @throws {Error} with `code` `"EINVAL"` for a corrupt raw deflate stream or when 256 streams are open.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when output or the compression ratio exceeds the cap.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
    * @example
    * ```ts
    * import { createInflateRaw, deflateRawSync } from "node:zlib";
@@ -777,8 +905,15 @@ declare module "node:zlib" {
   /**
    * Create a streaming auto-detecting gzip/deflate decompression transform stream.
    *
-   * @param options Optional decompression options.
-   * @returns Unzip `ZlibStream` transform.
+   * Gzip and zlib headers may arrive split across chunks, including a 1-byte first
+   * chunk. Output defaults to 64 MiB and fails closed above a 1000x expansion after 1 MiB.
+   *
+   * @param options Optional decompression options (`maxOutputLength`).
+   * @returns Incremental unzip `ZlibStream`.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `maxOutputLength` is not a non-negative integer.
+   * @throws {Error} with `code` `"EINVAL"` for a corrupt gzip or deflate stream, or when 256 streams are open.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when output or the compression ratio exceeds the cap.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
    * @example
    * ```ts
    * import { createUnzip, gzipSync } from "node:zlib";
@@ -790,6 +925,183 @@ declare module "node:zlib" {
    * @since 0.0.0-alpha.2
    */
   export function createUnzip(options?: ZlibOptions): ZlibStream;
+
+  /**
+   * Synchronously compress `buf` with Brotli.
+   *
+   * Quality defaults to `11` (default, best ratio) and lgwin to `22`.
+   *
+   * @param buf Input data.
+   * @param options Optional Brotli parameters. `params[BROTLI_PARAM_QUALITY]` is `0..=11`.
+   * @returns Brotli-compressed `Buffer` (`Uint8Array` subclass).
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `options` or `params` is not an object.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when quality is outside `0..=11` or lgwin is outside `10..=24`.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `buf` exceeds 64 MiB.
+   * Available on `vjs` and `vjs-lite`, including `wasm32`. Callback and streaming APIs are native-only (not available on `wasm32`).
+   * @example
+   * ```ts
+   * import { brotliCompressSync, brotliDecompressSync, constants } from "node:zlib";
+   *
+   * const compressed = brotliCompressSync("hello brotli", {
+   *   params: { [constants.BROTLI_PARAM_QUALITY]: 4 },
+   * });
+   * console.log(new TextDecoder().decode(brotliDecompressSync(compressed)));
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function brotliCompressSync(buf: InputType, options?: BrotliOptions): Uint8Array;
+  /**
+   * Synchronously decompress Brotli data in `buf`.
+   *
+   * Output defaults to 64 MiB, hard-capped at 128 MiB, and fails closed above a 1000x expansion after 1 MiB.
+   *
+   * @param buf Brotli-compressed input.
+   * @param options Optional `maxOutputLength`.
+   * @returns Decompressed `Buffer` (`Uint8Array` subclass).
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `options` is not an object.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `maxOutputLength` is not a non-negative integer.
+   * @throws {Error} with `code` `"EINVAL"` when `buf` is truncated or not Brotli.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when input, output, or the expansion ratio exceeds the cap.
+   * Available on `vjs` and `vjs-lite`, including `wasm32`. Callback and streaming APIs are native-only (not available on `wasm32`).
+   * @example
+   * ```ts
+   * import { brotliCompressSync, brotliDecompressSync } from "node:zlib";
+   *
+   * const raw = brotliDecompressSync(brotliCompressSync("hello"), { maxOutputLength: 1024 });
+   * console.log(new TextDecoder().decode(raw));
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function brotliDecompressSync(buf: InputType, options?: BrotliOptions): Uint8Array;
+  /**
+   * Asynchronously compress `buf` with Brotli and invoke `callback`.
+   *
+   * A throwing callback is invoked once. `util.promisify(brotliCompress)` works.
+   *
+   * @param buf Input data.
+   * @param callback Callback receiving `(err, result)`.
+   * @returns Nothing. The result is delivered to `callback`.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"EINVAL"` or `"ERR_OUT_OF_RANGE"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { brotliCompress } from "node:zlib";
+   *
+   * brotliCompress("hello", (err, result) => {
+   *   if (!err) console.log(result.byteLength);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function brotliCompress(buf: InputType, callback: CompressCallback): void;
+  /**
+   * Asynchronously compress `buf` with Brotli options and invoke `callback`.
+   *
+   * @param buf Input data.
+   * @param options Brotli parameters.
+   * @param callback Callback receiving `(err, result)`.
+   * @returns Nothing. The result is delivered to `callback`.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when quality or lgwin is out of range.
+   * @throws {Error} asynchronously via `callback` with `code` `"ERR_OUT_OF_RANGE"`.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { brotliCompress, constants } from "node:zlib";
+   *
+   * brotliCompress("hello", { params: { [constants.BROTLI_PARAM_QUALITY]: 4 } }, (err, result) => {
+   *   if (!err) console.log(result.byteLength);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function brotliCompress(buf: InputType, options: BrotliOptions, callback: CompressCallback): void;
+  /**
+   * Asynchronously decompress Brotli data and invoke `callback`.
+   *
+   * @param buf Brotli-compressed input.
+   * @param callback Callback receiving `(err, result)`.
+   * @returns Nothing. The result is delivered to `callback`.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {Error} asynchronously via `callback` with `code` `"EINVAL"` for malformed Brotli.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { brotliCompressSync, brotliDecompress } from "node:zlib";
+   *
+   * brotliDecompress(brotliCompressSync("hello"), (err, result) => {
+   *   if (!err) console.log(new TextDecoder().decode(result));
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function brotliDecompress(buf: InputType, callback: CompressCallback): void;
+  /**
+   * Asynchronously decompress Brotli data using `options` and invoke `callback`.
+   *
+   * @param buf Brotli-compressed input.
+   * @param options Decompression options, including `maxOutputLength`.
+   * @param callback Callback receiving `(err, result)`.
+   * @returns Nothing. The result is delivered to `callback`.
+   * @throws {TypeError} with `code` `"ERR_INVALID_ARG_TYPE"` when `callback` is not a function.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `maxOutputLength` is not a non-negative integer.
+   * @throws {Error} asynchronously via `callback` with `code` `"ERR_OUT_OF_RANGE"` when output exceeds the cap.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { brotliCompressSync, brotliDecompress } from "node:zlib";
+   *
+   * brotliDecompress(brotliCompressSync("hello"), { maxOutputLength: 64 }, (err, result) => {
+   *   if (!err) console.log(result.byteLength);
+   * });
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function brotliDecompress(buf: InputType, options: BrotliOptions, callback: CompressCallback): void;
+  /**
+   * Create an incremental Brotli compression transform.
+   *
+   * Large writes emit compressed bytes before `end()`. At most 256 streams may be open per isolate.
+   *
+   * @param options Optional Brotli parameters.
+   * @returns Incremental Brotli compress `ZlibStream`.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when quality or lgwin is out of range.
+   * @throws {Error} with `code` `"EINVAL"` when 256 streams are already open.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { createBrotliCompress } from "node:zlib";
+   *
+   * const brotli = createBrotliCompress();
+   * brotli.on("data", (chunk) => console.log(chunk.byteLength));
+   * brotli.end("streaming brotli");
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function createBrotliCompress(options?: BrotliOptions): ZlibStream;
+  /**
+   * Create an incremental Brotli decompression transform.
+   *
+   * Compressed chunks emit plaintext before `end()`. Output defaults to 64 MiB with a 1000x ratio guard.
+   *
+   * @param options Optional `maxOutputLength`.
+   * @returns Incremental Brotli decompress `ZlibStream`.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when `maxOutputLength` is not a non-negative integer.
+   * @throws {Error} with `code` `"EINVAL"` for a corrupt Brotli stream.
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when output or the expansion ratio exceeds the cap.
+   * Available on `vjs` and native `vjs-lite`. Not available on `wasm32`.
+   * @example
+   * ```ts
+   * import { brotliCompressSync, createBrotliDecompress } from "node:zlib";
+   *
+   * const brotli = createBrotliDecompress();
+   * brotli.on("data", (chunk) => console.log(new TextDecoder().decode(chunk)));
+   * brotli.end(brotliCompressSync("hello"));
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function createBrotliDecompress(options?: BrotliOptions): ZlibStream;
 
   /**
    * Zlib numeric constants.
@@ -855,6 +1167,18 @@ declare module "node:zlib" {
     createInflateRaw: typeof createInflateRaw;
     /** Create an unzip transform stream. @since 0.0.0-alpha.2 */
     createUnzip: typeof createUnzip;
+    /** Synchronously Brotli-compress data. @since 0.0.0-alpha.12 */
+    brotliCompressSync: typeof brotliCompressSync;
+    /** Synchronously Brotli-decompress data. @since 0.0.0-alpha.12 */
+    brotliDecompressSync: typeof brotliDecompressSync;
+    /** Asynchronously Brotli-compress data. @since 0.0.0-alpha.12 */
+    brotliCompress: typeof brotliCompress;
+    /** Asynchronously Brotli-decompress data. @since 0.0.0-alpha.12 */
+    brotliDecompress: typeof brotliDecompress;
+    /** Create a Brotli compress transform. @since 0.0.0-alpha.12 */
+    createBrotliCompress: typeof createBrotliCompress;
+    /** Create a Brotli decompress transform. @since 0.0.0-alpha.12 */
+    createBrotliDecompress: typeof createBrotliDecompress;
     /** Zlib numeric constants. @since 0.0.0-alpha.2 */
     readonly constants: ZlibConstants;
     /** Bidirectional zlib status code map. @since 0.0.0-alpha.2 */
