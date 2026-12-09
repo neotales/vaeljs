@@ -41,6 +41,7 @@
 
 pub mod cas;
 pub mod exports;
+pub mod install;
 pub mod lockfile;
 pub mod npmrc;
 pub mod package_json;
@@ -56,8 +57,13 @@ pub use exports::{
     ACTIVE_CONDITIONS, ExportsError, ExportsResolver, NpmImportTarget, PackageImportTarget,
     REQUIRE_CONDITIONS, ResolveMode, ResolvedNpmTarget, ResolvedPackageFile,
 };
+pub use install::{
+    AddOptions, InstallFailure, InstallOptions, InstallReport, add_packages, install_project,
+};
 pub use lockfile::{
-    LOCKFILE_NAME, LOCKFILE_VERSION, LockedPackage, Lockfile, LockfileError, MAX_LOCKFILE_BYTES,
+    LOCKFILE_NAME, LOCKFILE_VERSION, LOCKFILE_VERSION_V1, LOCKFILE_VERSION_V2,
+    LockedEcosystemDependencies, LockedFile, LockedGithubPackage, LockedGithubSection,
+    LockedJsrPackage, LockedJsrSection, LockedPackage, Lockfile, LockfileError, MAX_LOCKFILE_BYTES,
 };
 pub use npmrc::{MAX_NPMRC_BYTES, NpmrcConfig, NpmrcError, RedactedSecret, RegistryAuth};
 pub use package_json::{

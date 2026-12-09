@@ -62,6 +62,7 @@
 //! [`ImportResolver`] read only bounded local manifest metadata.
 
 mod discovery;
+mod edit;
 mod error;
 pub mod jsonc;
 mod manifest;
@@ -73,6 +74,7 @@ mod workspace;
 pub use discovery::DiscoveredManifest;
 pub use discovery::MAX_DISCOVERY_DEPTH;
 pub use discovery::discover_manifest;
+pub use edit::edit_string_member;
 pub use error::Error;
 pub use manifest::DbConfig;
 pub use manifest::DbDriver;

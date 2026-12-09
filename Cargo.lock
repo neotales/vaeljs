@@ -5051,6 +5051,7 @@ dependencies = [
  "vaeljs-manifest",
  "vaeljs-module-policy",
  "vaeljs-npm",
+ "vaeljs-remote",
  "zeroize",
 ]
 
@@ -5150,6 +5151,7 @@ dependencies = [
  "vaeljs-manifest",
  "vaeljs-module-policy",
  "vaeljs-npm",
+ "vaeljs-remote",
 ]
 
 [[package]]

@@ -78,7 +78,7 @@ vael-win32 = ["vaeljs-core/vael-win32"]
 # Enables `node:*` compatibility modules in `vaeljs-core`. Opt-outable with `--no-default-features`.
 node-compat = ["vaeljs-core/node-compat"]
 # Opt-outable `npm:` and `package.json` CAS-backed module resolution.
-npm = ["vaeljs-core/npm"]
+npm = ["vaeljs-core/npm", "dep:vaeljs-npm", "dep:vaeljs-remote"]
 
 [dependencies]
 serde_json = { workspace = true, optional = true }
@@ -88,6 +88,8 @@ vaeljs-dbapi = { workspace = true, optional = true }
 vaeljs-dts.workspace = true
 vaeljs-lsp.workspace = true
 vaeljs-manifest.workspace = true
+vaeljs-npm = { workspace = true, optional = true, default-features = false }
+vaeljs-remote = { workspace = true, optional = true }
 # Deterministic shell-style expansion for `vjs test`.
 vaeljs-module-policy = { workspace = true, features = ["test-glob"] }
 # Process-environment writes for inline `KEY=VALUE` arguments. Safe wrapper; no Tokio.

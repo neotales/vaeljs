@@ -1790,6 +1790,14 @@ fn expected_help() -> String {
     #[cfg(not(feature = "vael-db"))]
     let db_line = "";
 
+    #[cfg(feature = "npm")]
+    let add_install_lines = concat!(
+        "  add <specifier>... — add a package and update vael.lock\n",
+        "  install — cache declared dependencies (does not prune)\n",
+    );
+    #[cfg(not(feature = "npm"))]
+    let add_install_lines = "";
+
     #[cfg(feature = "vael-env")]
     let eval_example =
         "vjs MY_VAR=test -e \"import { get } from 'vael:env'; console.log(get('MY_VAR'));\"";
@@ -1807,7 +1815,7 @@ Usage:
   vjs [KEY=VALUE...] <subcommand> [options]
 
 Subcommands:
-  test <file-or-glob>... — run test files
+{add_install_lines}  test <file-or-glob>... — run test files
   types [--profile <v8|lite>] [--out-dir <dir>] — emit .d.ts declarations
   tasks [name] [args...] — list or run vael.jsonc tasks
   lsp [--stdio] — start the Language Server Protocol server
@@ -5255,6 +5263,203 @@ test("ancestor vael.jsonc all four external schemes", () => {
             stdout(&cli_all_test)
         );
     }
+    fn hello_lock(sri: &str, tree: &str) -> Lockfile {
+        let mut lock = Lockfile::new();
+        lock.specifiers
+            .insert("hello-vael@1.0.0".to_owned(), "hello-vael@1.0.0".to_owned());
+        lock.packages.insert(
+            "hello-vael@1.0.0".to_owned(),
+            LockedPackage {
+                version: "1.0.0".to_owned(),
+                integrity: sri.to_owned(),
+                tree_sha256: Some(tree.to_owned()),
+                tarball_url: "https://registry.npmjs.org/hello-vael/-/hello-vael-1.0.0.tgz"
+                    .to_owned(),
+                dependencies: BTreeMap::new(),
+            },
+        );
+        lock
+    }
+
+    fn npm_cmd(dir: &Path, cache: &str, home: &str) -> Command {
+        let mut command = vaeljs_command();
+        command
+            .current_dir(dir)
+            .env("XDG_CACHE_HOME", cache)
+            .env("HOME", home)
+            .env_remove("VAEL_NPM_REGISTRY")
+            .env_remove("VAELJS_ALLOW_REMOTE");
+        command
+    }
+
+    #[test]
+    fn add_and_install_offline_edit_manifests_and_run_from_cas_without_allow_remote() {
+        let xdg_cache = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let cas = CasStore::new(xdg_cache.path().join("vaeljs").join("packages"));
+        let (sri, tree) = seed_package(
+            &cas,
+            r#"{"name":"hello-vael","version":"1.0.0","type":"module","exports":"./index.mjs","scripts":{"install":"touch proof","preinstall":"echo no"}}"#,
+            &[("index.mjs", "export const value = 7;\n")],
+        );
+        let lock = hello_lock(&sri, &tree);
+        let cache_str = xdg_cache.path().to_str().unwrap();
+        let home_str = home.path().to_str().unwrap();
+
+        let project = Project::new();
+        let work = project.path("demo");
+        fs::create_dir_all(&work).unwrap();
+        lock.write_atomic(&work.join("vael.lock")).unwrap();
+
+        let added = npm_cmd(&work, cache_str, home_str)
+            .args([
+                "add",
+                "--offline",
+                "--package-name",
+                "@app/demo",
+                "npm:hello-vael@1.0.0",
+            ])
+            .output()
+            .expect("spawn add");
+        assert_eq!(added.status.code(), Some(0), "stderr: {}", stderr(&added));
+        assert!(stdout(&added).contains("added hello-vael -> npm:hello-vael@1.0.0 (1.0.0)"));
+        assert!(stderr(&added).contains("ignored lifecycle scripts in hello-vael@1.0.0"));
+        assert!(stderr(&added).contains("install"));
+        assert!(stderr(&added).contains("preinstall"));
+        assert!(!stderr(&added).contains("touch proof"));
+        let manifest = fs::read_to_string(work.join("vael.jsonc")).unwrap();
+        assert!(manifest.contains("\"name\": \"@app/demo\""));
+        assert!(manifest.contains("\"hello-vael\": \"npm:hello-vael@1.0.0\""));
+        let written = Lockfile::read_from_path(&work.join("vael.lock")).unwrap();
+        assert_eq!(written.version, vaeljs_npm::LOCKFILE_VERSION_V2);
+        assert!(!work.join("node_modules").exists());
+        assert!(!work.join("proof").exists());
+
+        let lock_after_add = fs::read(work.join("vael.lock")).unwrap();
+        let installed = npm_cmd(&work, cache_str, home_str)
+            .args(["install", "--offline"])
+            .output()
+            .expect("spawn install --offline");
+        assert_eq!(
+            installed.status.code(),
+            Some(0),
+            "stderr: {}",
+            stderr(&installed)
+        );
+        assert_eq!(fs::read(work.join("vael.lock")).unwrap(), lock_after_add);
+
+        let frozen = npm_cmd(&work, cache_str, home_str)
+            .args(["install", "--frozen-lockfile"])
+            .output()
+            .expect("spawn install --frozen-lockfile");
+        assert_eq!(frozen.status.code(), Some(0), "stderr: {}", stderr(&frozen));
+        assert_eq!(fs::read(work.join("vael.lock")).unwrap(), lock_after_add);
+
+        project.write(
+            "demo/app.vjs",
+            "import { value } from \"hello-vael\";\nif (value !== 7) throw new Error(\"bad\");\nconsole.log(\"offline-ok\");\n",
+        );
+        let ran = npm_cmd(&work, cache_str, home_str)
+            .arg("app.vjs")
+            .output()
+            .expect("spawn run");
+        assert_eq!(ran.status.code(), Some(0), "stderr: {}", stderr(&ran));
+        assert_eq!(stdout(&ran), "offline-ok\n");
+
+        let pkg_dir = project.path("pkg");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("package.json"),
+            "{\n  \"name\": \"cli-app\",\n  \"license\": \"MIT\"\n}\n",
+        )
+        .unwrap();
+        lock.write_atomic(&pkg_dir.join("vael.lock")).unwrap();
+        let pkg_added = npm_cmd(&pkg_dir, cache_str, home_str)
+            .args(["add", "--offline", "--dev", "npm:hello-vael@1.0.0"])
+            .output()
+            .expect("spawn package.json add");
+        assert_eq!(
+            pkg_added.status.code(),
+            Some(0),
+            "stderr: {}",
+            stderr(&pkg_added)
+        );
+        assert!(stdout(&pkg_added).contains("added hello-vael -> 1.0.0 (1.0.0)"));
+        let package_json = fs::read_to_string(pkg_dir.join("package.json")).unwrap();
+        assert!(package_json.contains("\"license\": \"MIT\""));
+        assert!(package_json.contains("\"devDependencies\""));
+        assert!(package_json.contains("\"hello-vael\": \"1.0.0\""));
+        assert!(!pkg_dir.join("vael.jsonc").exists());
+        assert_eq!(
+            Lockfile::read_from_path(&pkg_dir.join("vael.lock"))
+                .unwrap()
+                .version,
+            vaeljs_npm::LOCKFILE_VERSION_V2
+        );
+
+        let both = project.path("both");
+        fs::create_dir_all(&both).unwrap();
+        let package_before = "{\"name\":\"pkg\",\"license\":\"MIT\"}\n";
+        fs::write(
+            both.join("vael.jsonc"),
+            "{\n  \"name\": \"@app/demo\",\n  \"db\": { \"driver\": \"sqlite\" }\n}\n",
+        )
+        .unwrap();
+        fs::write(both.join("package.json"), package_before).unwrap();
+        lock.write_atomic(&both.join("vael.lock")).unwrap();
+        let preferred = npm_cmd(&both, cache_str, home_str)
+            .args(["add", "--offline", "npm:hello-vael@1.0.0"])
+            .output()
+            .expect("spawn precedence add");
+        assert_eq!(
+            preferred.status.code(),
+            Some(0),
+            "stderr: {}",
+            stderr(&preferred)
+        );
+        let preferred_manifest = fs::read_to_string(both.join("vael.jsonc")).unwrap();
+        assert!(preferred_manifest.contains("\"db\": { \"driver\": \"sqlite\" }"));
+        assert!(preferred_manifest.contains("\"hello-vael\": \"npm:hello-vael@1.0.0\""));
+        assert_eq!(
+            fs::read_to_string(both.join("package.json")).unwrap(),
+            package_before
+        );
+
+        let help = run_args(&["add", "--help"]);
+        assert_eq!(help.status.code(), Some(0), "{}", stderr(&help));
+        assert!(stdout(&help).contains("add"));
+        let install_help = run_args(&["install", "--help"]);
+        assert_eq!(install_help.status.code(), Some(0));
+        assert!(stdout(&install_help).contains("does not prune"));
+
+        let missing = npm_cmd(&work, cache_str, home_str)
+            .arg("add")
+            .output()
+            .expect("spawn add without specifier");
+        assert_eq!(missing.status.code(), Some(2), "{}", stderr(&missing));
+        assert!(stderr(&missing).contains("at least one package specifier"));
+
+        let frozen_add = npm_cmd(&work, cache_str, home_str)
+            .args(["add", "--frozen-lockfile", "npm:hello-vael@1.0.0"])
+            .output()
+            .expect("spawn add --frozen-lockfile");
+        assert_eq!(frozen_add.status.code(), Some(2), "{}", stderr(&frozen_add));
+        assert!(stderr(&frozen_add).contains("--frozen-lockfile"));
+
+        let unknown = npm_cmd(&work, cache_str, home_str)
+            .args(["add", "--nope", "npm:hello-vael@1.0.0"])
+            .output()
+            .expect("spawn add --nope");
+        assert_eq!(unknown.status.code(), Some(2), "{}", stderr(&unknown));
+        assert!(stderr(&unknown).contains("unknown option"));
+
+        let bad = npm_cmd(&work, cache_str, home_str)
+            .args(["install", "npm:foo"])
+            .output()
+            .expect("spawn install positional");
+        assert_eq!(bad.status.code(), Some(2), "{}", stderr(&bad));
+        assert!(stderr(&bad).contains("`install` takes no package arguments."));
+    }
 }
 
 #[cfg(not(feature = "npm"))]
@@ -5284,6 +5489,19 @@ fn npm_cli_rejects_npm_when_compiled_without_npm_feature() {
             stderr(&flag_out)
         );
     }
+
+    let help = run_args(&["--help"]);
+    assert_eq!(help.status.code(), Some(0), "{}", stderr(&help));
+    let text = stdout(&help);
+    assert_eq!(text, expected_help());
+    assert!(
+        !text.contains("add <specifier>"),
+        "slim help must omit add without the npm feature: {text}"
+    );
+    assert!(
+        !text.contains("install —"),
+        "slim help must omit install without the npm feature: {text}"
+    );
 }
 
 #[test]
@@ -6523,6 +6741,16 @@ fn help_is_concise_and_documents_eval_and_inline_env() {
     ] {
         assert!(text.contains(expected), "missing {expected:?}: {text}");
     }
+    #[cfg(feature = "npm")]
+    {
+        assert!(text.contains("add <specifier>... — add a package and update vael.lock"));
+        assert!(text.contains("install — cache declared dependencies (does not prune)"));
+    }
+    #[cfg(not(feature = "npm"))]
+    {
+        assert!(!text.contains("add <specifier>"), "{text}");
+        assert!(!text.contains("install —"), "{text}");
+    }
     // The eval example must be the one this build actually prints. `vael:env`
     // is absent when that feature is disabled, matching `expected_help()`.
     #[cfg(feature = "vael-env")]
@@ -6755,17 +6983,24 @@ fn task_shorthand_loses_to_files_builtins_and_no_config() {
 
     let add = run_tasks(dir, &["add"]);
     assert_eq!(add.status.code(), Some(2));
+    #[cfg(feature = "npm")]
     assert!(
-        stderr(&add).contains("`add` is not implemented"),
+        stderr(&add).contains("`add` requires at least one package specifier"),
+        "{}",
+        stderr(&add)
+    );
+    #[cfg(not(feature = "npm"))]
+    assert!(
+        stderr(&add).contains("built with the `npm` feature"),
         "{}",
         stderr(&add)
     );
     let install = run_tasks(dir, &["install"]);
     assert_eq!(install.status.code(), Some(2));
     assert!(
-        stderr(&install).contains("`install` is not implemented"),
-        "{}",
-        stderr(&install)
+        !stdout(&install).contains("TASK"),
+        "install must not run the task shorthand\n{}",
+        stdout(&install)
     );
 
     let rejected = run_tasks(dir, &["--no-node-compat", "build"]);

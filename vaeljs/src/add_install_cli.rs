@@ -1,0 +1,467 @@
+//! `add` and `install` argument parsing and dispatch for `vjs`.
+//!
+//! The npm orchestrator lives in `vaeljs-npm`. This module only parses argv,
+//! builds the registry client, and prints. Production fetches use
+//! `RemoteNpmRegistry::with_client_and_npmrc` and the HTTPS-only `RemoteClient`.
+//! `VAELJS_ALLOW_REMOTE` is ignored: network is allowed unless `--offline` or
+//! `--frozen-lockfile` is set.
+
+#![forbid(unsafe_code)]
+
+#[cfg(feature = "npm")]
+use std::ffi::OsString;
+#[cfg(feature = "npm")]
+use std::path::PathBuf;
+#[cfg(feature = "npm")]
+use std::process::ExitCode;
+
+#[cfg(feature = "npm")]
+use crate::ConfigChoice;
+#[cfg(feature = "npm")]
+use crate::EXIT_RUNTIME_FAILURE;
+#[cfg(feature = "npm")]
+use crate::NpmFlags;
+#[cfg(feature = "npm")]
+use crate::startup_failure;
+
+/// Parsed `add` arguments.
+#[cfg(feature = "npm")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AddArgs {
+    /// Manifest selection. `--no-config` is rejected.
+    pub config: ConfigChoice,
+    /// Resolve only from `vael.lock` and the CAS.
+    pub offline: bool,
+    /// Write `package.json` `devDependencies`.
+    pub dev: bool,
+    /// Import-map key override.
+    pub name: Option<String>,
+    /// Package name used only when creating `vael.jsonc`.
+    pub package_name: Option<String>,
+    /// Package specifiers, in order.
+    pub specifiers: Vec<String>,
+}
+
+/// Parsed `install` arguments. Positionals are rejected before this is built.
+#[cfg(feature = "npm")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct InstallArgs {
+    /// Manifest selection.
+    pub config: ConfigChoice,
+    /// Do not use the network and do not write `vael.lock`.
+    pub offline: bool,
+    /// Refuse missing pins and do not write `vael.lock`.
+    pub frozen_lockfile: bool,
+}
+
+/// Flags that may appear before the `add` subcommand.
+#[derive(Default)]
+pub(crate) struct AddPrefix {
+    /// `--dev` / `-D` seen before the subcommand.
+    pub dev: bool,
+    /// `--name` seen before the subcommand.
+    pub name: Option<String>,
+    /// `--package-name` seen before the subcommand.
+    pub package_name: Option<String>,
+}
+
+impl AddPrefix {
+    pub(crate) fn is_set(&self) -> bool {
+        self.dev || self.name.is_some() || self.package_name.is_some()
+    }
+}
+
+/// Help text for `add -h` / `add --help`.
+pub(crate) fn add_help(prog_name: &str) -> String {
+    format!(
+        "\
+{prog_name} add
+Add packages to the manifest and pin them in vael.lock.
+
+Usage:
+  {prog_name} add [options] <specifier>...
+
+Options:
+  --config <path>      edit this vael.jsonc or package.json
+  --name <key>         import-map key (vael.jsonc only)
+  --package-name <n>   package name when creating vael.jsonc
+  --dev, -D            write package.json devDependencies
+  --offline            use only vael.lock and the cache
+  -h, --help           show this help
+
+`jsr:` and `github:` are not implemented yet.
+Lifecycle scripts are never executed. Nothing creates node_modules.
+
+Docs: https://vaeljs.com/cli/commands/
+"
+    )
+}
+
+/// Help text for `install -h` / `install --help`.
+pub(crate) fn install_help(prog_name: &str) -> String {
+    format!(
+        "\
+{prog_name} install
+Cache the dependencies the manifest already declares.
+
+Usage:
+  {prog_name} install [options]
+
+Options:
+  --config <path>      read this vael.jsonc or package.json
+  --frozen-lockfile    fail if vael.lock does not already pin every dependency
+  --offline            use only vael.lock and the cache
+  -h, --help           show this help
+
+`install` takes no package arguments. Use `{prog_name} add` to add one.
+`install` does not prune vael.lock and does not write the manifest.
+Lifecycle scripts are never executed. Nothing creates node_modules.
+
+Docs: https://vaeljs.com/cli/commands/
+"
+    )
+}
+
+/// Parses arguments after the `add` subcommand.
+#[cfg(feature = "npm")]
+pub(crate) fn parse_add_args(
+    args: &[OsString],
+    mut config: ConfigChoice,
+    npm: NpmFlags,
+    prefix: AddPrefix,
+) -> Result<AddArgs, String> {
+    if npm.frozen_lockfile {
+        return Err(
+            "`add` updates vael.lock; --frozen-lockfile is only valid on install".to_owned(),
+        );
+    }
+    if matches!(config, ConfigChoice::Disabled) {
+        return Err("`add` requires a manifest target".to_owned());
+    }
+    let mut dev = prefix.dev;
+    let mut name = prefix.name;
+    let mut package_name = prefix.package_name;
+    let mut offline = npm.offline;
+    let mut specifiers = Vec::new();
+    let mut after_double_dash = false;
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        let Some(value) = arg.to_str() else {
+            return Err("add arguments must be valid UTF-8".to_owned());
+        };
+        if !after_double_dash && value == "--" {
+            after_double_dash = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && matches!(value, "--allow-remote" | "--no-allow-remote") {
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && value == "--offline" {
+            offline = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && matches!(value, "--dev" | "-D") {
+            dev = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && value == "--frozen-lockfile" {
+            return Err(
+                "`add` updates vael.lock; --frozen-lockfile is only valid on install".to_owned(),
+            );
+        }
+        if !after_double_dash && value == "--no-config" {
+            return Err("`add` requires a manifest target".to_owned());
+        }
+        if !after_double_dash && value == "--no-npm" {
+            return Err("`add` cannot be combined with `--no-npm`".to_owned());
+        }
+        if !after_double_dash && value == "--config" {
+            let path = args
+                .get(index + 1)
+                .ok_or_else(|| "`--config` requires a path".to_owned())?;
+            config.set_explicit(PathBuf::from(path))?;
+            index += 2;
+            continue;
+        }
+        if !after_double_dash && let Some(path) = value.strip_prefix("--config=") {
+            if path.is_empty() {
+                return Err("`--config` requires a non-empty path".to_owned());
+            }
+            config.set_explicit(PathBuf::from(path))?;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && value == "--name" {
+            let key = args
+                .get(index + 1)
+                .and_then(|arg| arg.to_str())
+                .ok_or_else(|| "`--name` requires an import key".to_owned())?;
+            if name.is_some() {
+                return Err("`--name` cannot be specified more than once".to_owned());
+            }
+            name = Some(key.to_owned());
+            index += 2;
+            continue;
+        }
+        if !after_double_dash && let Some(key) = value.strip_prefix("--name=") {
+            if name.is_some() {
+                return Err("`--name` cannot be specified more than once".to_owned());
+            }
+            name = Some(key.to_owned());
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && value == "--package-name" {
+            let pkg = args
+                .get(index + 1)
+                .and_then(|arg| arg.to_str())
+                .ok_or_else(|| "`--package-name` requires `@scope/name`".to_owned())?;
+            if package_name.is_some() {
+                return Err("`--package-name` cannot be specified more than once".to_owned());
+            }
+            package_name = Some(pkg.to_owned());
+            index += 2;
+            continue;
+        }
+        if !after_double_dash && let Some(pkg) = value.strip_prefix("--package-name=") {
+            if package_name.is_some() {
+                return Err("`--package-name` cannot be specified more than once".to_owned());
+            }
+            package_name = Some(pkg.to_owned());
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && value.starts_with('-') {
+            return Err(format!("unknown option `{value}`"));
+        }
+        specifiers.push(value.to_owned());
+        index += 1;
+    }
+    if specifiers.is_empty() {
+        return Err("`add` requires at least one package specifier".to_owned());
+    }
+    Ok(AddArgs {
+        config,
+        offline,
+        dev,
+        name,
+        package_name,
+        specifiers,
+    })
+}
+
+/// Parses arguments after the `install` subcommand.
+///
+/// A positional is the spec diagnostic, not a feature error.
+#[cfg(feature = "npm")]
+pub(crate) fn parse_install_args(
+    args: &[OsString],
+    mut config: ConfigChoice,
+    mut offline: bool,
+    mut frozen_lockfile: bool,
+) -> Result<InstallArgs, String> {
+    let mut after_double_dash = false;
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        let Some(value) = arg.to_str() else {
+            return Err(install_positionals());
+        };
+        if !after_double_dash && value == "--" {
+            after_double_dash = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && matches!(value, "--allow-remote" | "--no-allow-remote") {
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && value == "--offline" {
+            offline = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && value == "--frozen-lockfile" {
+            frozen_lockfile = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && value == "--no-config" {
+            config.set_disabled()?;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && value == "--config" {
+            let path = args
+                .get(index + 1)
+                .ok_or_else(|| "`--config` requires a path".to_owned())?;
+            config.set_explicit(PathBuf::from(path))?;
+            index += 2;
+            continue;
+        }
+        if !after_double_dash && let Some(path) = value.strip_prefix("--config=") {
+            if path.is_empty() {
+                return Err("`--config` requires a non-empty path".to_owned());
+            }
+            config.set_explicit(PathBuf::from(path))?;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && value == "--no-npm" {
+            return Err("`install` cannot be combined with `--no-npm`".to_owned());
+        }
+        if !after_double_dash && value.starts_with('-') {
+            return Err(format!("unknown option `{value}`"));
+        }
+        return Err(install_positionals());
+    }
+    Ok(InstallArgs {
+        config,
+        offline,
+        frozen_lockfile,
+    })
+}
+
+/// The diagnostic for `install <specifier>`.
+pub(crate) fn install_positionals() -> String {
+    "`install` takes no package arguments.\nTo add a dependency, use `vjs add <specifier>`.\nTo cache what the manifest already declares, use `vjs install`."
+        .to_owned()
+}
+
+/// Runs `add` and prints the report.
+#[cfg(feature = "npm")]
+pub(crate) fn run_add(prog_name: &str, args: &AddArgs) -> ExitCode {
+    match execute_add(args) {
+        Ok(report) => print_report(&report),
+        Err(err) => fail(prog_name, err),
+    }
+}
+
+/// Runs `install` and prints warnings.
+#[cfg(feature = "npm")]
+pub(crate) fn run_install(prog_name: &str, args: &InstallArgs) -> ExitCode {
+    match execute_install(args) {
+        Ok(report) => print_report(&report),
+        Err(err) => fail(prog_name, err),
+    }
+}
+
+#[cfg(feature = "npm")]
+fn print_report(report: &vaeljs_npm::InstallReport) -> ExitCode {
+    print!("{}", report.stdout);
+    eprint!("{}", report.stderr);
+    ExitCode::SUCCESS
+}
+
+#[cfg(feature = "npm")]
+fn fail(prog_name: &str, err: vaeljs_npm::InstallFailure) -> ExitCode {
+    if err.is_usage() {
+        startup_failure(prog_name, &err.to_string())
+    } else {
+        eprintln!("{prog_name}: {err}");
+        ExitCode::from(EXIT_RUNTIME_FAILURE)
+    }
+}
+
+#[cfg(feature = "npm")]
+fn execute_add(args: &AddArgs) -> Result<vaeljs_npm::InstallReport, vaeljs_npm::InstallFailure> {
+    let cwd = std::env::current_dir().map_err(|_| {
+        vaeljs_npm::InstallFailure::Usage("could not resolve the working directory".to_owned())
+    })?;
+    let cache_root = package_cache_dir().map_err(vaeljs_npm::InstallFailure::Runtime)?;
+    let registry = build_registry(&cwd).map_err(vaeljs_npm::InstallFailure::Runtime)?;
+    let registry = if args.offline {
+        None
+    } else {
+        Some(registry.as_ref())
+    };
+    vaeljs_npm::add_packages(
+        &vaeljs_npm::AddOptions {
+            cwd,
+            config: match &args.config {
+                ConfigChoice::Explicit(path) => Some(path.clone()),
+                ConfigChoice::Auto | ConfigChoice::Disabled => None,
+            },
+            name: args.name.clone(),
+            package_name: args.package_name.clone(),
+            dev: args.dev,
+            offline: args.offline,
+            specifiers: args.specifiers.clone(),
+            cache_root,
+        },
+        registry,
+    )
+}
+
+#[cfg(feature = "npm")]
+fn execute_install(
+    args: &InstallArgs,
+) -> Result<vaeljs_npm::InstallReport, vaeljs_npm::InstallFailure> {
+    let cwd = std::env::current_dir().map_err(|_| {
+        vaeljs_npm::InstallFailure::Usage("could not resolve the working directory".to_owned())
+    })?;
+    let cache_root = package_cache_dir().map_err(vaeljs_npm::InstallFailure::Runtime)?;
+    let offline = args.offline || args.frozen_lockfile;
+    let registry = if offline {
+        None
+    } else {
+        Some(build_registry(&cwd).map_err(vaeljs_npm::InstallFailure::Runtime)?)
+    };
+    vaeljs_npm::install_project(
+        &vaeljs_npm::InstallOptions {
+            cwd,
+            config: match &args.config {
+                ConfigChoice::Explicit(path) => Some(path.clone()),
+                ConfigChoice::Auto | ConfigChoice::Disabled => None,
+            },
+            frozen_lockfile: args.frozen_lockfile,
+            offline: args.offline,
+            cache_root,
+        },
+        registry.as_ref().map(|registry| registry.as_ref()),
+    )
+}
+
+#[cfg(feature = "npm")]
+fn package_cache_dir() -> Result<PathBuf, String> {
+    if let Some(cache_home) = std::env::var_os("XDG_CACHE_HOME") {
+        let path = PathBuf::from(&cache_home);
+        if path.is_absolute() {
+            return Ok(path.join("vaeljs").join("packages"));
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .ok_or_else(|| {
+            "no CAS cache directory is configured; set XDG_CACHE_HOME or HOME".to_owned()
+        })?;
+    Ok(PathBuf::from(home)
+        .join(".cache")
+        .join("vaeljs")
+        .join("packages"))
+}
+
+#[cfg(feature = "npm")]
+fn build_registry(
+    project_dir: &std::path::Path,
+) -> Result<Box<dyn vaeljs_npm::NpmRegistry>, String> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let npmrc = vaeljs_npm::NpmrcConfig::load_for_project(project_dir, home.as_deref(), &|name| {
+        std::env::var(name).ok()
+    })
+    .map_err(|err| err.to_string())?;
+    let origin = if npmrc.has_explicit_default_registry() {
+        npmrc.default_registry_origin().to_owned()
+    } else {
+        vaeljs_npm::DEFAULT_REGISTRY_ORIGIN.to_owned()
+    };
+    let client = vaeljs_remote::RemoteClient::new(vaeljs_remote::RemoteOptions::new());
+    Ok(Box::new(
+        vaeljs_npm::RemoteNpmRegistry::with_client_and_npmrc(origin, client, npmrc, false),
+    ))
+}

@@ -16,6 +16,7 @@ use vaeljs_manifest::{
     DiscoveredManifest, MAX_DISCOVERY_DEPTH, Manifest, Workspace, discover_manifest,
 };
 
+mod add_install_cli;
 mod tasks_cli;
 
 /// Default program name shown when `argv[0]` is missing or unusable.
@@ -124,6 +125,18 @@ fn main() -> ExitCode {
             config,
             env,
         } => tasks_cli::run_tasks(&prog_name, &config, &name, &args, &env),
+        Command::AddHelp => {
+            print!("{}", add_install_cli::add_help(&prog_name));
+            ExitCode::SUCCESS
+        }
+        Command::InstallHelp => {
+            print!("{}", add_install_cli::install_help(&prog_name));
+            ExitCode::SUCCESS
+        }
+        #[cfg(feature = "npm")]
+        Command::Add(args) => add_install_cli::run_add(&prog_name, &args),
+        #[cfg(feature = "npm")]
+        Command::Install(args) => add_install_cli::run_install(&prog_name, &args),
     }
 }
 
@@ -195,6 +208,16 @@ enum Command {
         /// Inline `KEY=VALUE` pairs passed to every scheduled task via the runner.
         env: Vec<(String, String)>,
     },
+    /// `add -h` / `add --help`.
+    AddHelp,
+    /// `install -h` / `install --help`.
+    InstallHelp,
+    /// Add packages and update `vael.lock`.
+    #[cfg(feature = "npm")]
+    Add(add_install_cli::AddArgs),
+    /// Cache declared dependencies into `vael.lock`.
+    #[cfg(feature = "npm")]
+    Install(add_install_cli::InstallArgs),
     Help,
     Version,
 }
@@ -425,6 +448,7 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
     let mut node_compat = true;
     let mut eval: Option<String> = None;
     let mut env: Vec<(String, String)> = Vec::new();
+    let mut add_prefix = add_install_cli::AddPrefix::default();
     let mut index = 0;
     while let Some(argument) = args.get(index) {
         match argument.to_str() {
@@ -492,6 +516,46 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
             }
             Some("--no-config") => {
                 config.set_disabled()?;
+                index += 1;
+            }
+            Some("--dev" | "-D") => {
+                add_prefix.dev = true;
+                index += 1;
+            }
+            Some("--name") => {
+                let value = args
+                    .get(index + 1)
+                    .and_then(|arg| arg.to_str())
+                    .ok_or_else(|| "`--name` requires an import key".to_string())?;
+                if add_prefix.name.is_some() {
+                    return Err("`--name` cannot be specified more than once".to_string());
+                }
+                add_prefix.name = Some(value.to_string());
+                index += 2;
+            }
+            Some(value) if value.starts_with("--name=") => {
+                if add_prefix.name.is_some() {
+                    return Err("`--name` cannot be specified more than once".to_string());
+                }
+                add_prefix.name = Some(value["--name=".len()..].to_string());
+                index += 1;
+            }
+            Some("--package-name") => {
+                let value = args
+                    .get(index + 1)
+                    .and_then(|arg| arg.to_str())
+                    .ok_or_else(|| "`--package-name` requires `@scope/name`".to_string())?;
+                if add_prefix.package_name.is_some() {
+                    return Err("`--package-name` cannot be specified more than once".to_string());
+                }
+                add_prefix.package_name = Some(value.to_string());
+                index += 2;
+            }
+            Some(value) if value.starts_with("--package-name=") => {
+                if add_prefix.package_name.is_some() {
+                    return Err("`--package-name` cannot be specified more than once".to_string());
+                }
+                add_prefix.package_name = Some(value["--package-name=".len()..].to_string());
                 index += 1;
             }
             Some("--no-node-compat") => {
@@ -571,6 +635,11 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
     };
 
     if let Some(option) = first.to_str() {
+        if add_prefix.is_set() && option != "add" {
+            return Err(
+                "`--dev`, `--name`, and `--package-name` are only valid on add".to_string(),
+            );
+        }
         match option {
             "-h" | "--help" if rest.len() == 1 => return Ok(Command::Help),
             "-V" | "--version" if rest.len() == 1 => return Ok(Command::Version),
@@ -632,12 +701,57 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
             }
             "lsp" => return Err("`lsp` is not available in vjs-lite".to_string()),
             "db" => return Err("`db` is not available in vjs-lite".to_string()),
-            "add" => return Err("`add` is not implemented".to_string()),
-            "install" => return Err("`install` is not implemented".to_string()),
+            "add" => {
+                if rest.len() == 2 && matches!(rest[1].to_str(), Some("-h" | "--help")) {
+                    return Ok(Command::AddHelp);
+                }
+                #[cfg(not(all(feature = "remote", feature = "npm")))]
+                {
+                    let _ = (config, npm, add_prefix);
+                    return Err("`add` requires vjs-lite built with the remote feature".to_string());
+                }
+                #[cfg(all(feature = "remote", feature = "npm"))]
+                {
+                    return add_install_cli::parse_add_args(&rest[1..], config, npm, add_prefix)
+                        .map(Command::Add);
+                }
+            }
+            "install" => {
+                if rest.len() == 2 && matches!(rest[1].to_str(), Some("-h" | "--help")) {
+                    return Ok(Command::InstallHelp);
+                }
+                if rest.len() > 1
+                    && rest[1..]
+                        .iter()
+                        .any(|arg| arg.to_str().is_none_or(|value| !value.starts_with('-')))
+                {
+                    return Err(add_install_cli::install_positionals());
+                }
+                #[cfg(not(all(feature = "remote", feature = "npm")))]
+                {
+                    let _ = (config, npm);
+                    return Err(
+                        "`install` requires vjs-lite built with the remote feature".to_string()
+                    );
+                }
+                #[cfg(all(feature = "remote", feature = "npm"))]
+                {
+                    return add_install_cli::parse_install_args(
+                        &rest[1..],
+                        config,
+                        npm.offline,
+                        npm.frozen_lockfile,
+                    )
+                    .map(Command::Install);
+                }
+            }
             _ => {}
         }
     }
 
+    if add_prefix.is_set() {
+        return Err("`--dev`, `--name`, and `--package-name` are only valid on add".to_string());
+    }
     finish_positional(first, rest, allow_remote, config, npm, node_compat, env)
 }
 
@@ -1513,6 +1627,14 @@ fn help(prog_name: &str) -> String {
     #[cfg(not(feature = "remote"))]
     let input_placeholder = "<file>";
 
+    #[cfg(all(feature = "remote", feature = "npm"))]
+    let add_install_lines = concat!(
+        "  add <specifier>... — add a package and update vael.lock\n",
+        "  install — cache declared dependencies (does not prune)\n",
+    );
+    #[cfg(not(all(feature = "remote", feature = "npm")))]
+    let add_install_lines = "";
+
     // The eval example must be runnable on this build. `vael:env` is absent when
     // that feature is disabled.
     #[cfg(feature = "vael-env")]
@@ -1533,7 +1655,7 @@ Usage:
   {prog_name} [KEY=VALUE...] <subcommand> [options]
 
 Subcommands:
-  test <file-or-glob>... — run test files
+{add_install_lines}  test <file-or-glob>... — run test files
   types [--profile <lite|v8>] [--out-dir <dir>] — emit .d.ts declarations
   tasks [name] [args...] — list or run vael.jsonc tasks
 
@@ -2153,13 +2275,19 @@ mod tests {
             parse_args(args(&["tasks", "ENV=prod"])).unwrap_err(),
             "KEY=VALUE requires a task name"
         );
+        #[cfg(all(feature = "remote", feature = "npm"))]
         assert_eq!(
             parse_args(args(&["add"])).unwrap_err(),
-            "`add` is not implemented"
+            "`add` requires at least one package specifier"
+        );
+        #[cfg(not(all(feature = "remote", feature = "npm")))]
+        assert_eq!(
+            parse_args(args(&["add"])).unwrap_err(),
+            "`add` requires vjs-lite built with the remote feature"
         );
         assert_eq!(
-            parse_args(args(&["install"])).unwrap_err(),
-            "`install` is not implemented"
+            parse_args(args(&["install", "npm:foo"])).unwrap_err(),
+            super::add_install_cli::install_positionals()
         );
         assert_eq!(
             parse_args(args(&["lsp"])).unwrap_err(),
