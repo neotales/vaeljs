@@ -1809,6 +1809,7 @@ Usage:
 Subcommands:
   test <file-or-glob>... — run test files
   types [--profile <v8|lite>] [--out-dir <dir>] — emit .d.ts declarations
+  tasks [name] [args...] — list or run vael.jsonc tasks
   lsp [--stdio] — start the Language Server Protocol server
 {db_line}
 Options:
@@ -6577,4 +6578,414 @@ fn db_json_usage_error_does_not_echo_leading_inline_secret() {
     let message = value["error"].as_str().expect("error string");
     assert!(message.contains("unknown option"), "{message}");
     assert!(!message.contains(secret), "{message}");
+}
+
+fn write_tasks(dir: &Path, tasks: &str) {
+    fs::write(
+        dir.join("vael.jsonc"),
+        format!(r#"{{"name":"@scope/pkg","tasks":{tasks}}}"#),
+    )
+    .expect("write manifest");
+}
+
+fn run_tasks(dir: &Path, args: &[&str]) -> Output {
+    vaeljs_command()
+        .current_dir(dir)
+        .env_remove("VAEL_BIN")
+        .env_remove("VAEL_TASK_MARKER")
+        .args(args)
+        .output()
+        .expect("spawn vaeljs")
+}
+
+#[test]
+fn tasks_list_is_sorted_sanitized_and_hides_commands() {
+    let project = Project::new();
+    let dir = project.dir.path();
+    write_tasks(
+        dir,
+        r#"{
+            "zeta": "echo secret-command-zeta",
+            "alpha": {"command":"echo secret-command-alpha","description":"line\nbreak\ttab"},
+            "mid": {"command":"echo secret-command-mid","description":"plain"}
+        }"#,
+    );
+
+    let listed = run_tasks(dir, &["tasks"]);
+    assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
+    assert_eq!(stdout(&listed), "alpha\tline break tab\nmid\tplain\nzeta\n");
+    assert!(
+        !stdout(&listed).contains("secret-command"),
+        "{}",
+        stdout(&listed)
+    );
+    assert!(
+        !stderr(&listed).contains("secret-command"),
+        "{}",
+        stderr(&listed)
+    );
+
+    let secret = run_tasks(dir, &["SECRET=leak", "tasks"]);
+    assert_eq!(secret.status.code(), Some(0), "{}", stderr(&secret));
+    assert!(!stdout(&secret).contains("leak"), "{}", stdout(&secret));
+    assert!(!stderr(&secret).contains("leak"), "{}", stderr(&secret));
+
+    let help = run_tasks(dir, &["SECRET=leak", "tasks", "--help"]);
+    assert_eq!(help.status.code(), Some(0), "{}", stderr(&help));
+    assert!(stdout(&help).contains("Usage:"), "{}", stdout(&help));
+    assert!(!stdout(&help).contains("leak"), "{}", stdout(&help));
+    assert!(!stderr(&help).contains("leak"), "{}", stderr(&help));
+    assert!(!stdout(&help).contains("alpha"), "{}", stdout(&help));
+}
+
+#[test]
+fn tasks_list_distinguishes_an_empty_map_from_a_missing_manifest() {
+    let empty = Project::new();
+    write_tasks(empty.dir.path(), "{}");
+    let listed = run_tasks(empty.dir.path(), &["tasks"]);
+    assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
+    assert_eq!(stdout(&listed), "");
+
+    let missing = Project::new();
+    let none = run_tasks(missing.dir.path(), &["tasks"]);
+    assert_eq!(none.status.code(), Some(2));
+    assert!(
+        stderr(&none).contains("no vael.jsonc found"),
+        "{}",
+        stderr(&none)
+    );
+
+    let disabled = run_tasks(empty.dir.path(), &["tasks", "--no-config"]);
+    assert_eq!(disabled.status.code(), Some(2));
+    assert!(
+        stderr(&disabled).contains("--no-config"),
+        "{}",
+        stderr(&disabled)
+    );
+}
+
+#[test]
+fn task_shorthand_loses_to_files_builtins_and_no_config() {
+    let project = Project::new();
+    let dir = project.dir.path();
+    write_tasks(
+        dir,
+        r#"{
+            "build": "echo TASK",
+            "test": "echo TASK-TEST",
+            "plain": "echo TASK-PLAIN",
+            "dirtask": "echo TASK-DIR"
+        }"#,
+    );
+    project.write("build.vjs", "console.log('file-ext');\n");
+    project.write("plain", "console.log('plain-file');\n");
+    project.write("test", "console.log('file-test');\n");
+    fs::create_dir(dir.join("dirtask")).expect("directory");
+
+    let by_ext = run_tasks(dir, &["build.vjs"]);
+    assert_eq!(stdout(&by_ext), "file-ext\n", "{}", stderr(&by_ext));
+    let dotted = run_tasks(dir, &["./build.vjs"]);
+    assert_eq!(stdout(&dotted), "file-ext\n", "{}", stderr(&dotted));
+    #[cfg(feature = "vael-env")]
+    {
+        project.write(
+            "env-file.vjs",
+            "import { get } from 'vael:env'; console.log(get('ENV'));\n",
+        );
+        let with_env = run_tasks(dir, &["ENV=prod", "./env-file.vjs"]);
+        assert_eq!(with_env.status.code(), Some(0), "{}", stderr(&with_env));
+        assert_eq!(stdout(&with_env), "prod\n");
+    }
+    #[cfg(not(feature = "vael-env"))]
+    {
+        let with_env = run_tasks(dir, &["ENV=prod", "./build.vjs"]);
+        assert_eq!(with_env.status.code(), Some(0), "{}", stderr(&with_env));
+        assert_eq!(stdout(&with_env), "file-ext\n");
+    }
+
+    let shorthand = run_tasks(dir, &["build"]);
+    assert_eq!(shorthand.status.code(), Some(0), "{}", stderr(&shorthand));
+    assert_eq!(stdout(&shorthand), "TASK\n");
+
+    let file_wins = run_tasks(dir, &["plain"]);
+    assert_eq!(file_wins.status.code(), Some(0), "{}", stderr(&file_wins));
+    assert_eq!(stdout(&file_wins), "plain-file\n");
+    let tasks_still = run_tasks(dir, &["tasks", "plain"]);
+    assert_eq!(
+        stdout(&tasks_still),
+        "TASK-PLAIN\n",
+        "{}",
+        stderr(&tasks_still)
+    );
+
+    let dir_keeps_task = run_tasks(dir, &["dirtask"]);
+    assert_eq!(
+        stdout(&dir_keeps_task),
+        "TASK-DIR\n",
+        "{}",
+        stderr(&dir_keeps_task)
+    );
+
+    let builtin = run_tasks(dir, &["test"]);
+    assert_eq!(builtin.status.code(), Some(2));
+    assert!(
+        stderr(&builtin).contains("no test files"),
+        "{}",
+        stderr(&builtin)
+    );
+    assert!(!stdout(&builtin).contains("TASK"), "{}", stdout(&builtin));
+    let task_test = run_tasks(dir, &["tasks", "test"]);
+    assert_eq!(stdout(&task_test), "TASK-TEST\n", "{}", stderr(&task_test));
+    let forced_file = run_tasks(dir, &["--", "test"]);
+    assert_eq!(
+        forced_file.status.code(),
+        Some(0),
+        "{}",
+        stderr(&forced_file)
+    );
+    assert_eq!(stdout(&forced_file), "file-test\n");
+
+    let no_config = run_tasks(dir, &["--no-config", "build"]);
+    assert_eq!(no_config.status.code(), Some(2), "{}", stderr(&no_config));
+    assert!(
+        !stdout(&no_config).contains("TASK"),
+        "{}",
+        stdout(&no_config)
+    );
+
+    let add = run_tasks(dir, &["add"]);
+    assert_eq!(add.status.code(), Some(2));
+    assert!(
+        stderr(&add).contains("`add` is not implemented"),
+        "{}",
+        stderr(&add)
+    );
+    let install = run_tasks(dir, &["install"]);
+    assert_eq!(install.status.code(), Some(2));
+    assert!(
+        stderr(&install).contains("`install` is not implemented"),
+        "{}",
+        stderr(&install)
+    );
+
+    let rejected = run_tasks(dir, &["--no-node-compat", "build"]);
+    assert_eq!(rejected.status.code(), Some(2), "{}", stderr(&rejected));
+    assert!(
+        stderr(&rejected).contains("does not accept"),
+        "{}",
+        stderr(&rejected)
+    );
+    assert!(!stdout(&rejected).contains("TASK"), "{}", stdout(&rejected));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_to_a_regular_file_beats_task_shorthand() {
+    let project = Project::new();
+    let dir = project.dir.path();
+    write_tasks(dir, r#"{"build":"echo TASK"}"#);
+    project.write("real.vjs", "console.log('sym-file');\n");
+    std::os::unix::fs::symlink(dir.join("real.vjs"), dir.join("build")).expect("symlink");
+
+    let shorthand = run_tasks(dir, &["build"]);
+    assert_eq!(shorthand.status.code(), Some(0), "{}", stderr(&shorthand));
+    assert_eq!(stdout(&shorthand), "sym-file\n");
+    let forced = run_tasks(dir, &["tasks", "build"]);
+    assert_eq!(stdout(&forced), "TASK\n", "{}", stderr(&forced));
+}
+
+#[test]
+fn tasks_run_script_features_dependencies_and_exit_codes() {
+    let project = Project::new();
+    let dir = project.dir.path();
+    write_tasks(
+        dir,
+        r#"{
+            "pipe": "FOO=bar echo \"$FOO\" | cat && echo ok || echo bad",
+            "fail": "false && echo ok || echo bad",
+            "code7": "exit 7",
+            "code2": "exit 2",
+            "dep": "echo dep:$VAEL_TASK_MARKER",
+            "build": {"command":"echo build:$1:$VAEL_TASK_MARKER","dependencies":["dep"]},
+            "bad": "exit 7",
+            "after": {"command":"echo after > ran.txt","dependencies":["bad"]},
+            "loop": {"command":"echo ran > cycled.txt","dependencies":["loop"]},
+            "gone": {"command":"echo ran > missing.txt","dependencies":["missing"]}
+        }"#,
+    );
+
+    let pipe = run_tasks(dir, &["pipe"]);
+    assert_eq!(pipe.status.code(), Some(0), "{}", stderr(&pipe));
+    assert_eq!(stdout(&pipe), "bar\nok\n");
+
+    let fail = run_tasks(dir, &["fail"]);
+    assert_eq!(fail.status.code(), Some(0), "{}", stderr(&fail));
+    assert_eq!(stdout(&fail), "bad\n");
+    assert!(!stdout(&fail).contains("ok"), "{}", stdout(&fail));
+
+    assert_eq!(run_tasks(dir, &["code7"]).status.code(), Some(7));
+    let code2 = run_tasks(dir, &["code2"]);
+    assert_eq!(code2.status.code(), Some(2));
+    assert!(
+        !stderr(&code2).contains("failed to start"),
+        "{}",
+        stderr(&code2)
+    );
+
+    let args = run_tasks(dir, &["build", "--watch"]);
+    assert_eq!(args.status.code(), Some(0), "{}", stderr(&args));
+    assert_eq!(stdout(&args), "dep:\nbuild:--watch:\n");
+
+    for argv in [
+        ["VAEL_TASK_MARKER=prod", "build", "--watch"].as_slice(),
+        ["VAEL_TASK_MARKER=prod", "tasks", "build", "--watch"].as_slice(),
+        ["tasks", "VAEL_TASK_MARKER=prod", "build", "--watch"].as_slice(),
+    ] {
+        let output = run_tasks(dir, argv);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{argv:?} {}",
+            stderr(&output)
+        );
+        assert_eq!(
+            stdout(&output),
+            "dep:prod\nbuild:--watch:prod\n",
+            "{argv:?}"
+        );
+    }
+
+    let stopped = run_tasks(dir, &["after"]);
+    assert_eq!(stopped.status.code(), Some(7), "{}", stderr(&stopped));
+    assert!(
+        !dir.join("ran.txt").exists(),
+        "dependency failure must not continue"
+    );
+
+    let cycle = run_tasks(dir, &["loop"]);
+    assert_eq!(cycle.status.code(), Some(2), "{}", stderr(&cycle));
+    assert!(
+        stderr(&cycle).contains("task dependency cycle"),
+        "{}",
+        stderr(&cycle)
+    );
+    assert!(!dir.join("cycled.txt").exists());
+
+    let missing = run_tasks(dir, &["gone"]);
+    assert_eq!(missing.status.code(), Some(2), "{}", stderr(&missing));
+    assert!(
+        stderr(&missing).contains("depends on missing task"),
+        "{}",
+        stderr(&missing)
+    );
+    assert!(!dir.join("missing.txt").exists());
+
+    let absent = run_tasks(dir, &["tasks", "nope"]);
+    assert_eq!(absent.status.code(), Some(2));
+    assert!(
+        stderr(&absent).contains("no task 'nope'"),
+        "{}",
+        stderr(&absent)
+    );
+}
+
+#[test]
+fn task_templates_stay_literal_and_cwd_stays_inside_the_manifest() {
+    let project = Project::new();
+    let dir = project.dir.path();
+    fs::create_dir(dir.join("sub")).expect("subdir");
+    write_tasks(
+        dir,
+        r#"{
+            "tmpl": "echo '{{ index .args 0 }}' \"$1\"",
+            "inside": {"command":"echo ran > marker.txt","cwd":"sub"}
+        }"#,
+    );
+
+    let rendered = run_tasks(dir, &["tmpl", "$(echo pwned)"]);
+    assert_eq!(rendered.status.code(), Some(0), "{}", stderr(&rendered));
+    let text = stdout(&rendered);
+    assert!(text.contains("{{"), "{text}");
+    assert!(text.contains("$(echo pwned)"), "{text}");
+    assert!(!text.lines().any(|line| line == "pwned"), "{text}");
+
+    let inside = run_tasks(dir, &["inside"]);
+    assert_eq!(inside.status.code(), Some(0), "{}", stderr(&inside));
+    assert!(dir.join("sub/marker.txt").is_file());
+    assert!(!dir.join("marker.txt").exists());
+
+    let outside = tempfile::tempdir().expect("outside");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.path(), dir.join("link")).expect("symlink");
+        write_tasks(
+            dir,
+            r#"{"escape":{"command":"echo ran > leaked.txt","cwd":"link"}}"#,
+        );
+        let escaped = run_tasks(dir, &["escape"]);
+        assert_eq!(escaped.status.code(), Some(2), "{}", stderr(&escaped));
+        assert!(
+            stderr(&escaped).contains("task cwd"),
+            "{}",
+            stderr(&escaped)
+        );
+        assert!(!outside.path().join("leaked.txt").exists());
+    }
+}
+
+#[test]
+fn explicit_config_and_a_member_manifest_do_not_inherit_tasks() {
+    let project = Project::new();
+    let root = project.dir.path();
+    fs::create_dir(root.join("child")).expect("child");
+    fs::create_dir(root.join("member")).expect("member");
+    fs::write(
+        root.join("vael.jsonc"),
+        r#"{"name":"@scope/root","workspaces":["member"],"tasks":{"root":"echo from-root > marker.txt","build":"echo from-config > marker.txt"}}"#,
+    )
+    .expect("root manifest");
+    fs::write(
+        root.join("member/vael.jsonc"),
+        r#"{"name":"@scope/member","tasks":{"member":"echo from-member"}}"#,
+    )
+    .expect("member manifest");
+
+    let configured = run_tasks(&root.join("child"), &["--config", "../vael.jsonc", "build"]);
+    assert_eq!(configured.status.code(), Some(0), "{}", stderr(&configured));
+    assert!(root.join("marker.txt").is_file());
+    assert!(!root.join("child/marker.txt").exists());
+
+    let member = run_tasks(&root.join("member"), &["member"]);
+    assert_eq!(stdout(&member), "from-member\n", "{}", stderr(&member));
+    let not_root = run_tasks(&root.join("member"), &["root"]);
+    assert_ne!(not_root.status.code(), Some(0));
+    assert!(
+        !stdout(&not_root).contains("from-root"),
+        "{}",
+        stdout(&not_root)
+    );
+}
+
+#[test]
+fn a_task_can_invoke_vjs_when_its_directory_is_not_on_path() {
+    let project = Project::new();
+    let dir = project.dir.path();
+    write_tasks(dir, r#"{"build":"vjs -e \"console.log('from-task')\""}"#);
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_vjs"));
+    let bin_dir = bin.parent().expect("bin dir");
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let filtered: Vec<PathBuf> = std::env::split_paths(&inherited)
+        .filter(|entry| entry != bin_dir)
+        .collect();
+    let path = std::env::join_paths(&filtered).expect("path");
+
+    let output = vaeljs_command()
+        .current_dir(dir)
+        .env_remove("VAEL_BIN")
+        .env("PATH", &path)
+        .args(["build"])
+        .output()
+        .expect("spawn vaeljs");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "from-task\n");
 }

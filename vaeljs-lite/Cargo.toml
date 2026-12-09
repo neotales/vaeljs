@@ -108,6 +108,12 @@ vaeljs-manifest.workspace = true
 vaeljs-module-policy = { workspace = true, features = ["test-glob"] }
 # Process-environment writes for inline `KEY=VALUE` arguments. Safe wrapper; no Tokio.
 neotales-env.workspace = true
+# Task commands. Not used by the manifest crate or the embeddable runtime.
+# `exec` and `args` are direct so the workspace exact pins constrain the
+# caret requirements published by `neotales-exec-script`.
+neotales-exec-script.workspace = true
+neotales-exec.workspace = true
+neotales-args.workspace = true
 
 [dev-dependencies]
 base64.workspace = true

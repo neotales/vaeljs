@@ -21,6 +21,7 @@ use vaeljs_manifest::{
 
 #[cfg(feature = "vael-db")]
 mod db_cli;
+mod tasks_cli;
 
 /// Default program name shown when `argv[0]` is missing or unusable.
 const DEFAULT_PROG_NAME: &str = "vjs";
@@ -150,6 +151,17 @@ fn main() -> ExitCode {
             print!("{}", lsp_help(&prog_name));
             ExitCode::SUCCESS
         }
+        Command::TasksHelp => {
+            print!("{}", tasks_cli::tasks_help(&prog_name));
+            ExitCode::SUCCESS
+        }
+        Command::TasksList { config } => tasks_cli::list_tasks(&prog_name, &config),
+        Command::TasksRun {
+            name,
+            args,
+            config,
+            env,
+        } => tasks_cli::run_tasks(&prog_name, &config, &name, &args, &env),
         #[cfg(feature = "vael-db")]
         Command::Db { command, env } => {
             // Help pages are not executing commands and must not mutate the environment.
@@ -325,6 +337,24 @@ enum Command {
         env: Vec<(String, String)>,
     },
     LspHelp,
+    /// `tasks -h` / `tasks --help`. Does not mutate the environment.
+    TasksHelp,
+    /// `tasks` with no name. Does not mutate the environment.
+    TasksList {
+        /// Manifest selection.
+        config: ConfigChoice,
+    },
+    /// A task run, from `tasks <name>` or top-level shorthand.
+    TasksRun {
+        /// Task name.
+        name: String,
+        /// Arguments forwarded as `$1`, `$2`, ... to the requested task only.
+        args: Vec<String>,
+        /// Manifest selection.
+        config: ConfigChoice,
+        /// Inline `KEY=VALUE` pairs passed to every scheduled task via the runner.
+        env: Vec<(String, String)>,
+    },
     #[cfg(feature = "vael-db")]
     Db {
         command: db_cli::DbCommand,
@@ -750,6 +780,19 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
                 }
                 return parse_types_args(&rest[1..]);
             }
+            "tasks" => {
+                return tasks_cli::parse_tasks_args(
+                    &rest[1..],
+                    config,
+                    env,
+                    allow_remote,
+                    npm,
+                    node_compat,
+                )
+                .map(tasks_command);
+            }
+            "add" => return Err("`add` is not implemented".to_string()),
+            "install" => return Err("`install` is not implemented".to_string()),
             "lsp" => {
                 if allow_remote != AllowRemote::Unspecified {
                     return Err(
@@ -795,20 +838,132 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
         }
     }
 
+    finish_positional(first, rest, allow_remote, config, npm, node_compat, env)
+}
+
+fn tasks_command(parsed: tasks_cli::ParsedTasks) -> Command {
+    match parsed {
+        tasks_cli::ParsedTasks::Help => Command::TasksHelp,
+        tasks_cli::ParsedTasks::List { config } => Command::TasksList { config },
+        tasks_cli::ParsedTasks::Run {
+            name,
+            args,
+            config,
+            env,
+        } => Command::TasksRun {
+            name,
+            args,
+            config,
+            env,
+        },
+    }
+}
+
+/// Classifies a positional token as a file or a task shorthand.
+///
+/// Reserved words, `--`, help, version, and eval are handled before this.
+/// A syntactic file or an existing regular file never consults tasks. A
+/// directory does not steal a task. `--no-config` skips task lookup.
+fn finish_positional(
+    first: &OsString,
+    rest: &[OsString],
+    allow_remote: AllowRemote,
+    config: ConfigChoice,
+    npm: NpmFlags,
+    node_compat: bool,
+    env: Vec<(String, String)>,
+) -> Result<Command, String> {
+    let too_many = || format!("expected one input file, got {}", rest.len());
+    let Some(text) = first.to_str() else {
+        if rest.len() > 1 {
+            return Err(too_many());
+        }
+        return Ok(file_command(
+            first,
+            allow_remote,
+            config,
+            npm,
+            node_compat,
+            env,
+        ));
+    };
+    if text.starts_with('-') {
+        if rest.len() > 1 {
+            return Err(too_many());
+        }
+        return Err(format!("unknown option `{text}`"));
+    }
+    if is_syntactic_file(text, first) || is_regular_file(first) {
+        if rest.len() > 1 {
+            return Err(too_many());
+        }
+        return Ok(file_command(
+            first,
+            allow_remote,
+            config,
+            npm,
+            node_compat,
+            env,
+        ));
+    }
+    if !matches!(config, ConfigChoice::Disabled) && tasks_cli::task_defined(text, &config)? {
+        tasks_cli::reject_task_runtime_flags(allow_remote, npm, node_compat)?;
+        let args = tasks_cli::forward_task_args(&rest[1..])?;
+        return Ok(Command::TasksRun {
+            name: text.to_owned(),
+            args,
+            config,
+            env,
+        });
+    }
     if rest.len() > 1 {
-        return Err(format!("expected one input file, got {}", rest.len()));
+        return Err(too_many());
     }
-    if first.to_str().is_some_and(|arg| arg.starts_with('-')) {
-        return Err(format!("unknown option `{}`", first.to_string_lossy()));
-    }
-    Ok(Command::Run {
-        input: classify_input(first),
+    Ok(file_command(
+        first,
         allow_remote,
         config,
         npm,
         node_compat,
         env,
-    })
+    ))
+}
+
+fn file_command(
+    input: &OsString,
+    allow_remote: AllowRemote,
+    config: ConfigChoice,
+    npm: NpmFlags,
+    node_compat: bool,
+    env: Vec<(String, String)>,
+) -> Command {
+    Command::Run {
+        input: classify_input(input),
+        allow_remote,
+        config,
+        npm,
+        node_compat,
+        env,
+    }
+}
+
+fn is_syntactic_file(text: &str, raw: &OsString) -> bool {
+    if matches!(classify_input(raw), Input::Url(_)) {
+        return true;
+    }
+    text.contains('/')
+        || text.contains('\\')
+        || text.starts_with('.')
+        || text.ends_with(".js")
+        || text.ends_with(".mjs")
+        || text.ends_with(".vjs")
+        || text.ends_with(".ts")
+        || text.ends_with(".mts")
+        || text.ends_with(".vts")
+}
+
+fn is_regular_file(token: &OsStr) -> bool {
+    std::fs::metadata(token).is_ok_and(|meta| meta.is_file())
 }
 
 /// Parses `vjs test <file-or-glob>...`.
@@ -1794,6 +1949,7 @@ Usage:
 Subcommands:
   test <file-or-glob>... — run test files
   types [--profile <v8|lite>] [--out-dir <dir>] — emit .d.ts declarations
+  tasks [name] [args...] — list or run vael.jsonc tasks
   lsp [--stdio] — start the Language Server Protocol server
 {db_line}
 Options:
@@ -2812,6 +2968,7 @@ mod tests {
             "vjs ./app.vts",
             "vjs MY_VAR=test ./script.vjs",
             "vjs test \"tests/**/*.test.vts\"",
+            "tasks [name] [args...]",
         ] {
             assert!(text.contains(expected), "missing {expected:?}: {text}");
         }
@@ -2830,5 +2987,60 @@ mod tests {
         let renamed = super::help("my-vjs");
         assert!(renamed.contains("my-vjs [KEY=VALUE...]"));
         assert!(!renamed.contains("  vjs "));
+    }
+
+    #[test]
+    fn tasks_subcommand_parses_without_loading_a_manifest() {
+        assert_eq!(
+            parse_args(args(&["tasks"])),
+            Ok(Command::TasksList {
+                config: ConfigChoice::Auto,
+            })
+        );
+        assert_eq!(
+            parse_args(args(&["FOO=secret", "tasks", "-h"])),
+            Ok(Command::TasksHelp)
+        );
+        assert_eq!(
+            parse_args(args(&["tasks", "--help"])),
+            Ok(Command::TasksHelp)
+        );
+        assert_eq!(
+            parse_args(args(&["ENV=prod", "tasks", "build", "--watch"])),
+            Ok(Command::TasksRun {
+                name: "build".to_string(),
+                args: vec!["--watch".to_string()],
+                config: ConfigChoice::Auto,
+                env: vec![("ENV".to_string(), "prod".to_string())],
+            })
+        );
+        assert_eq!(
+            parse_args(args(&[
+                "tasks",
+                "--config",
+                "vael.jsonc",
+                "ENV=prod",
+                "build",
+                "extra",
+            ])),
+            Ok(Command::TasksRun {
+                name: "build".to_string(),
+                args: vec!["extra".to_string()],
+                config: ConfigChoice::Explicit(PathBuf::from("vael.jsonc")),
+                env: vec![("ENV".to_string(), "prod".to_string())],
+            })
+        );
+        assert_eq!(
+            parse_args(args(&["tasks", "ENV=prod"])).unwrap_err(),
+            "KEY=VALUE requires a task name"
+        );
+        assert_eq!(
+            parse_args(args(&["add"])).unwrap_err(),
+            "`add` is not implemented"
+        );
+        assert_eq!(
+            parse_args(args(&["install", "pkg"])).unwrap_err(),
+            "`install` is not implemented"
+        );
     }
 }
