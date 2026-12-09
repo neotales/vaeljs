@@ -2,13 +2,17 @@
 .SYNOPSIS
   Install vjs and/or vjs-lite from GitHub Releases.
 .DESCRIPTION
-  Downloads the Windows zip over HTTPS (TLS 1.2 or newer), verifies it against
-  SHA256SUMS.txt, calls Unblock-File on the verified archive, then installs the
-  binary and calls Unblock-File on that executable. Does not use Expand-Archive.
-  Refuses reparse points under the install directory. User Path is updated in
-  HKCU\Environment without expanding or rewriting %VAR% entries. A successful
-  Path write broadcasts WM_SETTINGCHANGE so Explorer and new terminals see it
-  without a logoff. That broadcast is best-effort and cannot fail the install.
+  Windows (PowerShell 5.1 and PowerShell 7+) downloads the zip over HTTPS
+  (TLS 1.2 or newer), verifies it against SHA256SUMS.txt, calls Unblock-File
+  on the verified archive, then installs the binary and calls Unblock-File on
+  that executable. Linux and macOS (PowerShell 7+) download the .tar.gz the
+  same way and do not call Unblock-File or edit shell profiles. Does not use
+  Expand-Archive. Zip expansion and the bytes written to disk share one 256 MiB
+  cap. Refuses reparse points and symlinks under the extract directory before
+  install. On Windows, user Path is updated in HKCU\Environment without expanding or
+  rewriting %VAR% entries. A successful Path write broadcasts WM_SETTINGCHANGE
+  so Explorer and new terminals see it without a logoff. That broadcast is
+  best-effort and cannot fail the install.
 #>
 [CmdletBinding()]
 param(
@@ -47,8 +51,8 @@ $MaxLatestBytes = 128
 $MaxSumsBytes = 1048576
 $MaxArchiveBytes = 209715200
 $MaxEntries = 2000
-$MaxEntryBytes = 256MB
-$MaxExpandBytes = 512MB
+# 256 MiB. Declared zip sizes and bytes written to disk share this cap.
+$MaxExtractedBytes = 268435456
 $OnWindows = $false
 $script:IwrSslProtocol = $null
 
@@ -56,9 +60,11 @@ function Write-Usage {
   Write-Host @'
 Usage: install.ps1 [options]
 
-Install vjs, vjs-lite, or both from GitHub Releases into <InstallDir>\bin.
-Downloads use HTTPS and TLS 1.2 or newer. Each zip is verified against
-SHA256SUMS.txt before Unblock-File and before extraction.
+Install vjs, vjs-lite, or both from GitHub Releases into <InstallDir>/bin.
+Windows: PowerShell 5.1 and PowerShell 7+. Linux and macOS: PowerShell 7+.
+Downloads use HTTPS and TLS 1.2 or newer. Each archive is verified against
+SHA256SUMS.txt before extraction. On Windows, Unblock-File runs only after
+that match. On Linux and macOS, shell profiles are never modified.
 
 Options:
   -Version <tag>            Release tag (v0.0.0-alpha.11 or 0.0.0-alpha.11)
@@ -77,7 +83,7 @@ Examples:
   & ([scriptblock]::Create((irm https://vaeljs.com/install.ps1))) -Lite
   & ([scriptblock]::Create((irm https://vaeljs.com/install.ps1))) -All -Version v0.0.0-alpha.11
 
-Linux / macOS:
+Linux / macOS shell (also Windows Git Bash):
   curl -fsSL https://vaeljs.com/install.sh | bash
 '@
 }
@@ -242,20 +248,456 @@ function Get-LatestTag {
 }
 
 function Get-WindowsArch {
-  $riType = [Type]::GetType('System.Runtime.InteropServices.RuntimeInformation')
-  if ($null -ne $riType) {
-    $name = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
-    if ($name -eq 'X64') { return 'amd64' }
-    if ($name -eq 'Arm64') { return 'arm64' }
+  # Older .NET Framework builds lack RuntimeInformation. A missing type falls
+  # through to the process environment, which sees WOW64 via ARCHITEW6432.
+  $name = $null
+  try {
+    $riType = [Type]::GetType('System.Runtime.InteropServices.RuntimeInformation')
+    if ($null -ne $riType) {
+      $name = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+    }
+  } catch {
+    $name = $null
+  }
+  if ($name -eq 'X64') { return 'amd64' }
+  if ($name -eq 'Arm64') { return 'arm64' }
+  if (-not [string]::IsNullOrEmpty($name) -and $name -ne 'X86' -and $name -ne 'Arm') {
     throw "unsupported architecture: $name. Supported: windows-amd64, windows-arm64."
   }
   $pa = $env:PROCESSOR_ARCHITECTURE
   if (-not [string]::IsNullOrEmpty($env:PROCESSOR_ARCHITEW6432)) {
     $pa = $env:PROCESSOR_ARCHITEW6432
   }
-  if ($pa -eq 'AMD64') { return 'amd64' }
-  if ($pa -eq 'ARM64') { return 'arm64' }
+  if ($pa -eq 'AMD64' -or $pa -eq 'x86_64') { return 'amd64' }
+  if ($pa -eq 'ARM64' -or $pa -eq 'aarch64') { return 'arm64' }
   throw "unsupported architecture: $pa. Supported: windows-amd64, windows-arm64."
+}
+
+function Get-NativeCommand {
+  param([Parameter(Mandatory = $true)][string]$Name)
+  $cmd = @(Get-Command -CommandType Application -Name $Name -ErrorAction SilentlyContinue) | Select-Object -First 1
+  if ($null -eq $cmd) { return $null }
+  return $cmd
+}
+
+function Invoke-NativeTool {
+  param(
+    [Parameter(Mandatory = $true)][string]$Name,
+    [Parameter(Mandatory = $true)][string[]]$ArgumentList
+  )
+  $cmd = Get-NativeCommand -Name $Name
+  if ($null -eq $cmd) { throw "$Name is required" }
+  & $cmd.Source @ArgumentList
+  if ($LASTEXITCODE -ne 0) {
+    throw "$Name failed with exit $LASTEXITCODE"
+  }
+}
+
+function Get-UnixOsSlug {
+  # Never read $IsLinux / $IsMacOS bare: they do not exist in Windows PowerShell 5.1.
+  $isLinuxVar = Get-Variable -Name IsLinux -ErrorAction SilentlyContinue
+  if ($null -ne $isLinuxVar -and $isLinuxVar.Value) { return 'linux' }
+  $isMacVar = Get-Variable -Name IsMacOS -ErrorAction SilentlyContinue
+  if ($null -ne $isMacVar -and $isMacVar.Value) { return 'macos' }
+  $unameS = ''
+  $unameCmd = Get-NativeCommand -Name 'uname'
+  if ($null -ne $unameCmd) {
+    try {
+      $unameS = (& $unameCmd.Source -s | Out-String).Trim()
+    } catch {
+      $unameS = ''
+    }
+  }
+  if ($unameS -eq 'Linux') { return 'linux' }
+  if ($unameS -eq 'Darwin') { return 'macos' }
+  throw 'unsupported operating system. Supported: Windows, Linux, and macOS.'
+}
+
+function Get-UnixArch {
+  param([Parameter(Mandatory = $true)][string]$OsSlug)
+  $arch = $null
+  try {
+    $riType = [Type]::GetType('System.Runtime.InteropServices.RuntimeInformation')
+    if ($null -ne $riType) {
+      $name = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+      if ($name -eq 'X64') { $arch = 'amd64' }
+      elseif ($name -eq 'Arm64') { $arch = 'arm64' }
+    }
+  } catch {
+    $arch = $null
+  }
+  if ([string]::IsNullOrEmpty($arch)) {
+    $unameCmd = Get-NativeCommand -Name 'uname'
+    if ($null -eq $unameCmd) {
+      throw 'unsupported architecture. Supported: amd64, arm64.'
+    }
+    $unameM = (& $unameCmd.Source -m | Out-String).Trim()
+    if ($unameM -eq 'x86_64' -or $unameM -eq 'amd64') {
+      $arch = 'amd64'
+    } elseif ($unameM -eq 'aarch64' -or $unameM -eq 'arm64') {
+      $arch = 'arm64'
+    }
+  }
+  if ([string]::IsNullOrEmpty($arch)) {
+    throw 'unsupported architecture. Supported: amd64, arm64.'
+  }
+  if ($OsSlug -eq 'macos' -and $arch -eq 'amd64') {
+    $translated = '0'
+    $sysctl = Get-NativeCommand -Name 'sysctl'
+    if ($null -ne $sysctl) {
+      try {
+        $translated = (& $sysctl.Source -n 'sysctl.proc_translated' | Out-String).Trim()
+      } catch {
+        $translated = '0'
+      }
+    }
+    if ($translated -eq '1') { $arch = 'arm64' }
+  }
+  return $arch
+}
+
+function Test-TarEntryRejected {
+  param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Entry)
+  if ($Entry.Length -gt 256) { return $true }
+  if ($Entry.StartsWith('/')) { return $true }
+  if ($Entry.StartsWith('\')) { return $true }
+  if ($Entry.Contains('\')) { return $true }
+  if ($Entry.Contains('..')) { return $true }
+  if ($Entry.StartsWith('.')) { return $true }
+  return $false
+}
+
+function Test-TarVerboseMonth {
+  param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Token)
+  foreach ($month in @('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')) {
+    if ([string]::Equals($Token, $month, [StringComparison]::Ordinal)) {
+      return $true
+    }
+  }
+  return $false
+}
+
+function Test-TarVerboseDay {
+  param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Token)
+  return $Token -cmatch '^([1-9]|[0-2][0-9]|3[01])$'
+}
+
+function Test-TarVerboseTimeOrYear {
+  param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Token)
+  return $Token -cmatch '^([0-2][0-9]:[0-5][0-9]|[12][0-9]{3})$'
+}
+
+function Test-TarVerboseClock {
+  param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Token)
+  return $Token -cmatch '^[0-2][0-9]:[0-5][0-9](:[0-5][0-9])?$'
+}
+
+function Test-TarVerboseHardLink {
+  param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Line)
+  if ($Line.Contains(' link to ') -or $Line.Contains(' -> ')) {
+    return $true
+  }
+  return $false
+}
+
+function Test-TarVerboseUint {
+  param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Token)
+  return $Token -cmatch '^[0-9]+$'
+}
+
+# Date at a fixed tar -tv column. ISO needs a clock. Month form needs a day
+# and a time or year. Owner and group are never passed to this check.
+function Test-TarVerboseDateAt {
+  param(
+    [Parameter(Mandatory = $true)][string[]]$Tokens,
+    [Parameter(Mandatory = $true)][int]$Index
+  )
+  if ($Index -lt 0 -or $Index -ge $Tokens.Count) { return $false }
+  $date = [string]$Tokens[$Index]
+  $next1 = ''
+  $next2 = ''
+  if (($Index + 1) -lt $Tokens.Count) { $next1 = [string]$Tokens[$Index + 1] }
+  if (($Index + 2) -lt $Tokens.Count) { $next2 = [string]$Tokens[$Index + 2] }
+  if ($date -cmatch '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' -and (Test-TarVerboseClock -Token $next1)) {
+    return $true
+  }
+  if ((Test-TarVerboseMonth -Token $date) -and (Test-TarVerboseDay -Token $next1) -and (Test-TarVerboseTimeOrYear -Token $next2)) {
+    return $true
+  }
+  return $false
+}
+
+# Size is a fixed column, not the integer before the first date-shaped token.
+# GNU tar: field[1] contains '/'; size is field[2]; date is field[3].
+# bsdtar: field[1] is an unsigned link count; owner and group are fields 2 and
+# 3 and are never dates; size is field[4]; date is field[5].
+# A line that matches neither layout fails closed.
+function Get-TarMemberSize {
+  param(
+    [Parameter(Mandatory = $true)][string]$Line
+  )
+  $trimmed = $Line.TrimStart().TrimEnd("`r")
+  if (Test-TarVerboseHardLink -Line $trimmed) {
+    throw 'refusing archive: cannot read member size'
+  }
+  $tokens = @($trimmed -split '\s+' | Where-Object { -not [string]::IsNullOrEmpty($_) })
+  if ($tokens.Count -lt 2) {
+    throw 'refusing archive: cannot read member size'
+  }
+  $field1 = [string]$tokens[1]
+  $size = ''
+  $dateIndex = -1
+  if ($field1.Contains('/')) {
+    if ($tokens.Count -lt 4) { throw 'refusing archive: cannot read member size' }
+    $size = [string]$tokens[2]
+    $dateIndex = 3
+  } elseif (Test-TarVerboseUint -Token $field1) {
+    if ($tokens.Count -lt 6) { throw 'refusing archive: cannot read member size' }
+    $size = [string]$tokens[4]
+    $dateIndex = 5
+  } else {
+    throw 'refusing archive: cannot read member size'
+  }
+  if (-not (Test-TarVerboseUint -Token $size) -or $size.Length -gt 12) {
+    throw 'refusing archive: cannot read member size'
+  }
+  if (-not (Test-TarVerboseDateAt -Tokens @($tokens) -Index $dateIndex)) {
+    throw 'refusing archive: cannot read member size'
+  }
+  return [int64]$size
+}
+
+# Pre-extract gate for one tar -tv line. GNU tar marks a hardlink with mode
+# "h"; bsdtar keeps mode "-" and appends " link to ".
+function Assert-TarVerboseMember {
+  param([Parameter(Mandatory = $true)][string]$Line)
+  $trimmed = $Line.TrimStart().TrimEnd("`r")
+  if ($trimmed.Length -lt 1) { throw 'refusing archive: cannot list member types' }
+  if (Test-TarVerboseHardLink -Line $trimmed) {
+    throw 'refusing archive member that is not a regular file or directory'
+  }
+  $modeType = $trimmed.Substring(0, 1)
+  if ($modeType -eq 'l') {
+    throw 'refusing archive that contains a symlink'
+  }
+  if ($modeType -ne '-' -and $modeType -ne 'd') {
+    throw 'refusing archive member that is not a regular file or directory'
+  }
+  $size = Get-TarMemberSize -Line $trimmed
+  if ($size -lt 0 -or $size -gt $MaxExtractedBytes) {
+    throw 'archive member exceeds the size limit'
+  }
+  return $size
+}
+
+function Assert-TarMembers {
+  param(
+    [Parameter(Mandatory = $true)][string]$ArchivePath,
+    [Parameter(Mandatory = $true)][string]$BinName
+  )
+  $tar = Get-NativeCommand -Name 'tar'
+  if ($null -eq $tar) { throw 'tar is required' }
+  $namesRaw = & $tar.Source -tzf $ArchivePath
+  if ($LASTEXITCODE -ne 0) { throw 'refusing archive: cannot list members' }
+  $verboseRaw = & $tar.Source -tvzf $ArchivePath
+  if ($LASTEXITCODE -ne 0) { throw 'refusing archive: cannot list member types' }
+
+  $names = New-Object System.Collections.Generic.List[string]
+  foreach ($raw in @($namesRaw)) {
+    if ($null -eq $raw) { continue }
+    $line = ([string]$raw).TrimEnd("`r")
+    if ($line.Length -eq 0) { continue }
+    [void]$names.Add($line)
+  }
+  $verbose = New-Object System.Collections.Generic.List[string]
+  foreach ($raw in @($verboseRaw)) {
+    if ($null -eq $raw) { continue }
+    $line = ([string]$raw).TrimEnd("`r")
+    if ($line.Length -eq 0) { continue }
+    [void]$verbose.Add($line)
+  }
+  if ($names.Count -ne $verbose.Count) {
+    throw 'refusing archive: member listing mismatch'
+  }
+  if ($names.Count -lt 1 -or $names.Count -gt $MaxEntries) {
+    throw 'refusing archive: too many entries or an overlong name'
+  }
+  $total = [int64]0
+  $sawBin = 0
+  $sawLicense = 0
+  $sawTypes = 0
+  $i = 0
+  while ($i -lt $names.Count) {
+    $entry = $names[$i]
+    $vline = $verbose[$i]
+    $size = Assert-TarVerboseMember -Line $vline
+    $total += $size
+    if ($total -gt $MaxExtractedBytes) {
+      throw 'archive expands beyond the size limit'
+    }
+    if (Test-TarEntryRejected -Entry $entry) {
+      throw 'refusing archive entry'
+    }
+    $normalized = $entry.TrimEnd('/')
+    if ($normalized -eq $BinName) {
+      $sawBin = 1
+    } elseif ($normalized -eq 'LICENSE.md') {
+      $sawLicense = 1
+    } elseif ($normalized -eq 'types' -or $normalized.StartsWith('types/')) {
+      $sawTypes = 1
+    } else {
+      $safe = [regex]::Replace($normalized, '[^A-Za-z0-9._/-]', '')
+      throw "unexpected archive entry: $safe"
+    }
+    $i++
+  }
+  if ($sawBin -ne 1 -or $sawLicense -ne 1 -or $sawTypes -ne 1) {
+    throw 'archive is missing the binary, LICENSE.md, or types/'
+  }
+}
+
+function Expand-VerifiedTar {
+  param(
+    [Parameter(Mandatory = $true)][string]$ArchivePath,
+    [Parameter(Mandatory = $true)][string]$ExtractDir
+  )
+  $tar = Get-NativeCommand -Name 'tar'
+  if ($null -eq $tar) { throw 'tar is required' }
+  New-Item -ItemType Directory -Force -Path $ExtractDir | Out-Null
+  $versionText = & $tar.Source --version
+  if ($LASTEXITCODE -ne 0) { throw 'tar --version failed' }
+  $gnu = $false
+  foreach ($line in @($versionText)) {
+    if (([string]$line) -match 'GNU tar') { $gnu = $true }
+  }
+  if ($gnu) {
+    & $tar.Source --no-same-owner --no-same-permissions -xzf $ArchivePath -C $ExtractDir
+  } else {
+    & $tar.Source -xzf $ArchivePath -C $ExtractDir
+  }
+  if ($LASTEXITCODE -ne 0) { throw 'failed to extract archive' }
+}
+
+function Assert-UnixExtractSafe {
+  param([Parameter(Mandatory = $true)][string]$ExtractDir)
+  $find = Get-NativeCommand -Name 'find'
+  if ($null -eq $find) { throw 'find is required' }
+  $links = & $find.Source $ExtractDir -type l -print
+  if ($LASTEXITCODE -ne 0) { throw 'cannot scan extract directory' }
+  foreach ($link in @($links)) {
+    if (-not [string]::IsNullOrEmpty([string]$link)) {
+      throw 'refusing archive that contains a symlink'
+    }
+  }
+  $total = [int64]0
+  $files = & $find.Source $ExtractDir -type f -print
+  if ($LASTEXITCODE -ne 0) { throw 'cannot scan extract directory' }
+  foreach ($file in @($files)) {
+    if ([string]::IsNullOrEmpty([string]$file)) { continue }
+    $item = Get-Item -LiteralPath ([string]$file) -Force
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+      throw 'refusing archive that contains a symlink'
+    }
+    $total += [int64]$item.Length
+    if ($total -gt $MaxExtractedBytes) {
+      throw 'archive expands beyond the size limit'
+    }
+  }
+}
+
+function Install-UnixPayload {
+  param(
+    [Parameter(Mandatory = $true)][string]$ExtractDir,
+    [Parameter(Mandatory = $true)][string]$BinName,
+    [Parameter(Mandatory = $true)][string]$DestinationRoot
+  )
+  $src = Join-Path $ExtractDir $BinName
+  if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+    throw 'archive binary is not a regular file'
+  }
+  $srcItem = Get-Item -LiteralPath $src -Force
+  if ($srcItem.PSIsContainer -or $srcItem.Length -le 0) {
+    throw 'archive binary is not a regular file'
+  }
+  if (($srcItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+    throw 'archive binary is not a regular file'
+  }
+  $binDir = Join-Path $DestinationRoot 'bin'
+  Assert-AncestorChainSafe -LiteralPath $binDir
+  New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+  $dest = Join-Path $binDir $BinName
+  Assert-AncestorChainSafe -LiteralPath $dest
+  if (Test-Path -LiteralPath $dest) {
+    $existing = Get-Item -LiteralPath $dest -Force
+    $reparse = ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0
+    if ($existing.PSIsContainer -or $reparse) {
+      throw 'refusing to replace a non-file at the install path'
+    }
+  }
+  $tmp = Join-Path $binDir ('.' + $BinName + '.new.' + [guid]::NewGuid().ToString('n'))
+  try {
+    Copy-Item -LiteralPath $src -Destination $tmp -Force
+    Invoke-NativeTool -Name 'chmod' -ArgumentList @('0755', $tmp)
+    Invoke-NativeTool -Name 'mv' -ArgumentList @('-f', $tmp, $dest)
+  } catch {
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+    throw
+  }
+  if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) {
+    throw 'installed binary is missing'
+  }
+
+  $typesSrc = Join-Path $ExtractDir 'types'
+  if (-not (Test-Path -LiteralPath $typesSrc -PathType Container)) {
+    throw 'types/ is missing'
+  }
+  $typesRoot = Join-Path $DestinationRoot 'types'
+  Assert-AncestorChainSafe -LiteralPath $typesRoot
+  New-Item -ItemType Directory -Force -Path $typesRoot | Out-Null
+  $typesDest = Join-Path $typesRoot $BinName
+  Assert-AncestorChainSafe -LiteralPath $typesDest
+  if (Test-Path -LiteralPath $typesDest) {
+    Assert-TreeHasNoReparsePoint -LiteralPath $typesDest
+    Remove-Item -LiteralPath $typesDest -Recurse -Force
+  }
+  Copy-TreeSafe -Source $typesSrc -Destination $typesDest
+
+  $licenseSrc = Join-Path $ExtractDir 'LICENSE.md'
+  if (-not (Test-Path -LiteralPath $licenseSrc -PathType Leaf)) {
+    throw 'LICENSE.md is missing'
+  }
+  $licenseDest = Join-Path $DestinationRoot 'LICENSE.md'
+  Assert-AncestorChainSafe -LiteralPath $licenseDest
+  if (Test-Path -LiteralPath $licenseDest) {
+    Assert-NotReparsePoint -LiteralPath $licenseDest
+  }
+  $licenseTmp = Join-Path $DestinationRoot ('.LICENSE.md.new.' + [guid]::NewGuid().ToString('n'))
+  try {
+    Copy-Item -LiteralPath $licenseSrc -Destination $licenseTmp -Force
+    Invoke-NativeTool -Name 'mv' -ArgumentList @('-f', $licenseTmp, $licenseDest)
+  } catch {
+    if (Test-Path -LiteralPath $licenseTmp) { Remove-Item -LiteralPath $licenseTmp -Force }
+    throw
+  }
+  return $dest
+}
+
+function Test-UnixPathHas {
+  param([Parameter(Mandatory = $true)][string]$Dir)
+  $pathValue = $env:PATH
+  if ([string]::IsNullOrEmpty($pathValue)) { return $false }
+  $sep = [IO.Path]::DirectorySeparatorChar
+  $full = [IO.Path]::GetFullPath($Dir).TrimEnd($sep)
+  foreach ($part in $pathValue.Split([char[]]@(':'), [StringSplitOptions]::None)) {
+    if ([string]::IsNullOrEmpty($part)) { continue }
+    try {
+      $other = [IO.Path]::GetFullPath($part).TrimEnd($sep)
+    } catch {
+      continue
+    }
+    if ([string]::Equals($other, $full, [StringComparison]::Ordinal)) { return $true }
+  }
+  return $false
 }
 
 function Get-ExpectedHash {
@@ -366,11 +808,11 @@ function Expand-VerifiedZip {
         if ($normalized -eq 'types' -or $normalized.StartsWith('types/')) { $sawTypes = 1 }
         continue
       }
-      if ($entry.Length -lt 0 -or $entry.Length -gt $MaxEntryBytes) {
+      if ($entry.Length -lt 0 -or $entry.Length -gt $MaxExtractedBytes) {
         throw 'zip entry exceeds the size limit'
       }
       $total += [int64]$entry.Length
-      if ($total -gt $MaxExpandBytes) { throw 'zip expands beyond the size limit' }
+      if ($total -gt $MaxExtractedBytes) { throw 'zip expands beyond the size limit' }
       $parent = Split-Path -Parent $dest
       if (-not (Test-Path -LiteralPath $parent)) {
         New-Item -ItemType Directory -Force -Path $parent | Out-Null
@@ -383,8 +825,53 @@ function Expand-VerifiedZip {
   } finally {
     $zip.Dispose()
   }
+  # Declared Length is not the bytes that landed. Recount the tree, and refuse
+  # a reparse point or symlink, before the caller installs it.
+  Assert-ExtractedPayload -ExtractDir $ExtractDir
   if ($sawBin -ne 1 -or $sawLicense -ne 1 -or $sawTypes -ne 1) {
     throw 'archive is missing the binary, LICENSE.md, or types/'
+  }
+}
+
+function Test-ReparseOrSymlink {
+  param([Parameter(Mandatory = $true)]$Item)
+  if (($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+    return $true
+  }
+  $linkProp = $Item.PSObject.Properties['LinkType']
+  if ($null -ne $linkProp -and -not [string]::IsNullOrEmpty([string]$linkProp.Value)) {
+    return $true
+  }
+  return $false
+}
+
+function Assert-ExtractedPayload {
+  param([Parameter(Mandatory = $true)][string]$ExtractDir)
+  if (-not (Test-Path -LiteralPath $ExtractDir)) {
+    throw 'extract directory is missing'
+  }
+  $rootItem = Get-Item -LiteralPath $ExtractDir -Force
+  if (Test-ReparseOrSymlink -Item $rootItem) {
+    throw 'refusing a reparse point in the archive'
+  }
+  $total = [int64]0
+  $pending = New-Object System.Collections.Generic.Queue[string]
+  $pending.Enqueue($rootItem.FullName)
+  while ($pending.Count -gt 0) {
+    $current = $pending.Dequeue()
+    foreach ($child in @(Get-ChildItem -LiteralPath $current -Force)) {
+      if (Test-ReparseOrSymlink -Item $child) {
+        throw 'refusing a reparse point in the archive'
+      }
+      if ($child.PSIsContainer) {
+        $pending.Enqueue($child.FullName)
+      } else {
+        $total += [int64]$child.Length
+        if ($total -gt $MaxExtractedBytes) {
+          throw 'archive expands beyond the size limit'
+        }
+      }
+    }
   }
 }
 
@@ -642,7 +1129,8 @@ function Add-UserPathEntry {
 }
 
 function Resolve-SelectedBin {
-  $binExplicit = $PSBoundParameters.ContainsKey('Bin')
+  param([switch]$BinExplicit)
+  # $PSBoundParameters inside a function is the function's, not the script's.
   if ($Lite -and $All) { throw 'pass only one of -Lite or -All' }
   if ($Lite -and $binExplicit) { throw 'pass only one of -Bin or -Lite' }
   if ($All -and $binExplicit) { throw 'pass only one of -Bin or -All' }
@@ -659,7 +1147,9 @@ function Resolve-SelectedBin {
 
 function Resolve-InstallRoot {
   $destRoot = $null
-  if ($PSBoundParameters.ContainsKey('InstallDir') -and -not [string]::IsNullOrWhiteSpace($InstallDir)) {
+  # Do not consult $PSBoundParameters here: inside a function it is not the script's.
+  # An omitted -InstallDir is an empty string, so a non-empty value is explicit.
+  if (-not [string]::IsNullOrWhiteSpace($InstallDir)) {
     $destRoot = $InstallDir
   } elseif (-not [string]::IsNullOrWhiteSpace($env:VAEL_INSTALL_DIR)) {
     $destRoot = $env:VAEL_INSTALL_DIR
@@ -686,16 +1176,25 @@ function Resolve-InstallRoot {
   return $full
 }
 
+# Dot-sourcing defines the functions and returns. -File, iex, and a scriptblock
+# invocation are not ".", so they run the installer.
+if ($MyInvocation.InvocationName -eq '.') {
+  return
+}
+
 if ($PSVersionTable.PSVersion.Major -lt 5 -or ($PSVersionTable.PSVersion.Major -eq 5 -and $PSVersionTable.PSVersion.Minor -lt 1)) {
   throw 'PowerShell 5.1 or newer is required'
 }
+
+# Windows PowerShell 5.1 needs this assembly for ZipFile. PowerShell 7+ accepts it too.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 if ($Help) {
   Write-Usage
   return
 }
 
-$selectedBin = Resolve-SelectedBin
+$selectedBin = Resolve-SelectedBin -BinExplicit:$($PSBoundParameters.ContainsKey('Bin'))
 $explicitTag = $null
 if ($PSBoundParameters.ContainsKey('Version')) {
   if ([string]::IsNullOrWhiteSpace($Version)) { throw 'version is empty' }
@@ -705,16 +1204,24 @@ if ($PSBoundParameters.ContainsKey('Version')) {
 }
 
 $OnWindows = Test-OnWindows
-if (-not $OnWindows) {
-  throw 'install.ps1 targets Windows. On Linux or macOS: curl -fsSL https://vaeljs.com/install.sh | bash'
+if (-not $OnWindows -and $PSVersionTable.PSVersion.Major -lt 7) {
+  throw 'Linux and macOS require PowerShell 7 or newer'
 }
+$osSlug = 'windows'
+$arch = $null
+if ($OnWindows) {
+  $arch = Get-WindowsArch
+} else {
+  $osSlug = Get-UnixOsSlug
+  $arch = Get-UnixArch -OsSlug $osSlug
+}
+$target = '{0}-{1}' -f $osSlug, $arch
 
 $skipPath = $false
 if ($NoModifyPath -or $env:VAEL_NO_MODIFY_PATH -eq '1') { $skipPath = $true }
 
 Enable-Tls12
 $installRoot = Resolve-InstallRoot
-$arch = Get-WindowsArch
 $tempRoot = $null
 try {
   $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('vaeljs-install-' + [guid]::NewGuid().ToString('n'))
@@ -728,7 +1235,7 @@ try {
   if ([string]::IsNullOrEmpty($tag)) {
     $tag = Get-LatestTag -TempRoot $tempRoot -ScriptDir $scriptDir
   }
-  Write-Host "vaeljs: installing $selectedBin $tag (windows-$arch) into $installRoot"
+  Write-Host "vaeljs: installing $selectedBin $tag ($target) into $installRoot"
 
   $sumsPath = Join-Path $tempRoot 'SHA256SUMS.txt'
   $sumsUrl = '{0}/{1}/SHA256SUMS.txt' -f $ReleaseBase, $tag
@@ -743,7 +1250,11 @@ try {
   }
   $installed = @()
   foreach ($binName in $names) {
-    $archiveName = '{0}-{1}-windows-{2}.zip' -f $binName, $tag, $arch
+    if ($OnWindows) {
+      $archiveName = '{0}-{1}-windows-{2}.zip' -f $binName, $tag, $arch
+    } else {
+      $archiveName = '{0}-{1}-{2}.tar.gz' -f $binName, $tag, $target
+    }
     $archivePath = Join-Path $tempRoot $archiveName
     $archiveUrl = '{0}/{1}/{2}' -f $ReleaseBase, $tag, $archiveName
     Write-Host "vaeljs: downloading $archiveName"
@@ -753,11 +1264,18 @@ try {
     if ($expected.Length -ne 64 -or $actual.Length -ne 64 -or -not [string]::Equals($actual, $expected, [StringComparison]::Ordinal)) {
       throw "SHA-256 mismatch for $archiveName"
     }
-    # Checksum matched. Clear Mark-of-the-Web before extraction.
-    Unblock-VerifiedFile -LiteralPath $archivePath
     $extractDir = Join-Path $tempRoot ('extract-' + $binName)
-    Expand-VerifiedZip -ArchivePath $archivePath -ExtractDir $extractDir -BinName $binName
-    $exe = Install-ExtractedTree -ExtractDir $extractDir -BinName $binName -DestinationRoot $installRoot
+    if ($OnWindows) {
+      # Checksum matched. Clear Mark-of-the-Web before extraction. Windows only.
+      Unblock-VerifiedFile -LiteralPath $archivePath
+      Expand-VerifiedZip -ArchivePath $archivePath -ExtractDir $extractDir -BinName $binName
+      $exe = Install-ExtractedTree -ExtractDir $extractDir -BinName $binName -DestinationRoot $installRoot
+    } else {
+      Assert-TarMembers -ArchivePath $archivePath -BinName $binName
+      Expand-VerifiedTar -ArchivePath $archivePath -ExtractDir $extractDir
+      Assert-UnixExtractSafe -ExtractDir $extractDir
+      $exe = Install-UnixPayload -ExtractDir $extractDir -BinName $binName -DestinationRoot $installRoot
+    }
     $installed += $exe
   }
 
@@ -779,9 +1297,15 @@ try {
   $binDir = Join-Path $installRoot 'bin'
   if ($skipPath) {
     Write-Host "vaeljs: -NoModifyPath set. Add this directory to Path if it is missing: $binDir"
-  } else {
+  } elseif ($OnWindows) {
     Add-UserPathEntry -Entry $binDir
     Write-Host "vaeljs: user Path includes $binDir"
+  } elseif (-not (Test-UnixPathHas -Dir $binDir)) {
+    Write-Host ''
+    Write-Host ($binDir + ' is not on PATH. Shell profiles were not modified. Add it with:')
+    Write-Host ''
+    Write-Host ('  export PATH="{0}:$PATH"' -f $binDir)
+    Write-Host ''
   }
 } finally {
   if (-not [string]::IsNullOrEmpty($tempRoot) -and (Test-Path -LiteralPath $tempRoot)) {

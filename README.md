@@ -14,7 +14,7 @@ By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0cr
 
 ## Install
 
-Linux and macOS (HTTPS, TLS 1.2+, SHA-256 checked against `SHA256SUMS.txt` before extract):
+Linux, macOS, and Windows Git Bash, MSYS2, and Cygwin (`install.sh`; HTTPS, TLS 1.2+, SHA-256 checked against `SHA256SUMS.txt` before extract; shell profiles are never modified):
 
 ```sh
 curl -fsSL https://vaeljs.com/install.sh | bash
@@ -22,13 +22,13 @@ curl -fsSL https://vaeljs.com/install.sh | bash -s -- --lite
 curl -fsSL https://vaeljs.com/install.sh | bash -s -- --all --version v0.0.0-alpha.11
 ```
 
-Windows PowerShell 5.1 or PowerShell 7+ (the installer calls `Unblock-File` only after the checksum matches):
+Windows PowerShell 5.1 or PowerShell 7+, and PowerShell 7+ on Linux or macOS (`install.ps1`). On Windows, `Unblock-File` runs only after the checksum matches. On Linux and macOS, `install.ps1` does not edit shell profiles.
 
 ```powershell
 irm https://vaeljs.com/install.ps1 | iex
 ```
 
-Binaries land in `~/.vael/bin`. The shell script does not edit shell profiles. `install.ps1` adds `%USERPROFILE%\.vael\bin` to the user `Path` unless `-NoModifyPath` or `VAEL_NO_MODIFY_PATH=1` is set. See [Installation](https://vaeljs.com/getting-started/installation/) for flags, manual checksums, and building from source. When no version is passed, the installers read `https://raw.githubusercontent.com/neotales/vaeljs/dev/latest.txt` first and fall back to `https://vaeljs.com/latest.txt`. Update `latest.txt` only after that tag's release assets are live ([`RELEASE.md`](RELEASE.md)).
+Binaries land in `~/.vael/bin`. `install.sh` does not edit shell profiles. On Windows, `install.ps1` adds the resolved `bin` directory to the current user's `Path` unless `-NoModifyPath` or `VAEL_NO_MODIFY_PATH=1` is set: `%USERPROFILE%\.vael\bin` expanded to an absolute path, or `<InstallDir>\bin` when `-InstallDir` or `VAEL_INSTALL_DIR` is set. It does not modify the system `Path` or rewrite unexpanded `%VAR%` entries. See [Installation](https://vaeljs.com/getting-started/installation/) for flags, manual checksums, and building from source. When no version is passed, the installers read `https://raw.githubusercontent.com/neotales/vaeljs/dev/latest.txt` first and fall back to `https://vaeljs.com/latest.txt`. Update `latest.txt` only after that tag's release assets are live ([`RELEASE.md`](RELEASE.md)).
 
 ## Quick Start
 

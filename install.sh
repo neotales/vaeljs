@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
 # Install vjs and/or vjs-lite from GitHub Releases.
 #
-# Downloads are HTTPS and TLS 1.2 or newer. SHA256SUMS.txt is checked before
-# extraction. Symlinks and other non-regular members are rejected before
-# extract. The script never edits shell profiles.
+# Linux and macOS use the universal .tar.gz assets. Windows Git Bash, MSYS2,
+# and Cygwin use the .zip assets. Downloads are HTTPS and TLS 1.2 or newer.
+# SHA256SUMS.txt is checked before extraction and before any Unblock-File.
+# Symlinks, hardlinks, and other non-regular members are rejected before
+# extract. tar -tv size is a fixed column: GNU tar after owner/group, bsdtar
+# after the link count, owner, and group. The date in that column must be a
+# real timestamp. Owner and group are never read as dates. The script never
+# edits shell profiles. Bash 3.2 or newer (macOS /bin/bash): no bash 4 syntax.
 #
 #   curl -fsSL https://vaeljs.com/install.sh | bash
 #   curl -fsSL https://vaeljs.com/install.sh | bash -s -- --lite
 #   curl -fsSL https://vaeljs.com/install.sh | bash -s -- --all --version v0.0.0-alpha.11
 #
-# Archives are the universal .tar.gz assets (no zstd dependency).
+# Windows PowerShell (5.1+, or 7+ on Linux and macOS):
+#   irm https://vaeljs.com/install.ps1 | iex
 
 set -euo pipefail
 set -f
@@ -38,6 +44,9 @@ SAW_BIN=0
 SAW_LITE=0
 SAW_ALL=0
 TARGET=""
+ARCHIVE_EXT="tar.gz"
+BIN_SUFFIX=""
+IS_WINDOWS=0
 TMP_DIR=""
 SCRIPT_DIR=""
 PARTIAL_FILES=()
@@ -57,6 +66,8 @@ usage() {
 Usage: install.sh [options]
 
 Install vjs, vjs-lite, or both from GitHub Releases into <install-dir>/bin.
+Runs on Linux, macOS, and Windows Git Bash / MSYS2 / Cygwin (bash 3.2 or newer).
+Linux and macOS install .tar.gz archives. Windows shells install .zip archives.
 Downloads use HTTPS and TLS 1.2 or newer. Each archive is verified against
 SHA256SUMS.txt before it is extracted. Shell profiles are never modified.
 
@@ -81,7 +92,7 @@ Examples:
   curl -fsSL https://vaeljs.com/install.sh | bash -s -- --lite
   curl -fsSL https://vaeljs.com/install.sh | bash -s -- --all --version v0.0.0-alpha.11
 
-Windows (PowerShell 5.1 or newer):
+Windows PowerShell 5.1 or newer, and PowerShell 7+ on Linux or macOS:
   irm https://vaeljs.com/install.ps1 | iex
 EOF
 }
@@ -156,7 +167,8 @@ download() {
   local dest="$2"
   local max_bytes="$3"
   local max_time="${4:-300}"
-  local size
+  local size cap wget_status head_status had_errexit
+  local -a pipe_status=()
   rm -f -- "${dest}"
   assert_https_url "${url}" || return 1
   if command -v curl >/dev/null 2>&1; then
@@ -167,13 +179,36 @@ download() {
       return 1
     fi
   elif command -v wget >/dev/null 2>&1; then
-    if ! wget --https-only --secure-protocol=TLSv1_2 --timeout="${max_time}" \
-      --max-redirect=5 -q -O "${dest}" "${url}"; then
+    # curl is absent. wget has no --max-filesize, so cap the body in the
+    # pipe: head -c closes after max_bytes+1 and wget stops on SIGPIPE
+    # instead of writing an unbounded file. pipefail would treat that
+    # SIGPIPE (141) as failure even when the cap worked, so read PIPESTATUS
+    # in one assignment. A short body is wget 0 and head 0; anything else,
+    # including a body over the cap, is rejected below.
+    command -v head >/dev/null 2>&1 || die "head is required to cap wget downloads"
+    cap=$((max_bytes + 1))
+    had_errexit=0
+    case $- in
+      *e*) had_errexit=1 ;;
+    esac
+    set +e
+    wget --https-only --secure-protocol=TLSv1_2 --timeout="${max_time}" \
+      --max-redirect=5 -qO- "${url}" | head -c "${cap}" > "${dest}"
+    pipe_status=("${PIPESTATUS[@]}")
+    if [[ "${had_errexit}" -eq 1 ]]; then
+      set -e
+    fi
+    wget_status="${pipe_status[0]:-1}"
+    head_status="${pipe_status[1]:-1}"
+    if [[ "${wget_status}" -ne 0 || "${head_status}" -ne 0 ]]; then
       rm -f -- "${dest}"
       return 1
     fi
   else
     die "curl or wget is required"
+  fi
+  if [[ ! -f "${dest}" ]]; then
+    return 1
   fi
   size=$(wc -c < "${dest}" | tr -d '[:space:]')
   if [[ ! "${size}" =~ ^[0-9]+$ ]] || [[ "${size}" -eq 0 ]] || [[ "${size}" -gt "${max_bytes}" ]]; then
@@ -295,34 +330,80 @@ verify_sha256() {
   return 0
 }
 
+# PROCESSOR_ARCHITEW6432 first, so a 32-bit Git Bash on 64-bit Windows does not
+# follow uname -m. Empty or unrecognized values fall through to uname -m.
+detect_windows_arch() {
+  local raw lower uname_m
+  raw="${PROCESSOR_ARCHITEW6432:-${PROCESSOR_ARCHITECTURE:-}}"
+  if [[ -n "${raw}" ]]; then
+    lower=$(printf '%s' "${raw}" | tr '[:upper:]' '[:lower:]')
+    case "${lower}" in
+      amd64|x86_64)
+        printf '%s' 'amd64'
+        return 0
+        ;;
+      arm64|aarch64)
+        printf '%s' 'arm64'
+        return 0
+        ;;
+    esac
+  fi
+  uname_m=$(uname -m | tr '[:upper:]' '[:lower:]')
+  case "${uname_m}" in
+    x86_64|amd64)
+      printf '%s' 'amd64'
+      return 0
+      ;;
+    aarch64|arm64)
+      printf '%s' 'arm64'
+      return 0
+      ;;
+  esac
+  return 1
+}
+
 detect_target() {
   local uname_s uname_m os_slug arch_slug translated
   uname_s=$(uname -s)
   uname_m=$(uname -m)
+  ARCHIVE_EXT="tar.gz"
+  BIN_SUFFIX=""
+  IS_WINDOWS=0
   case "${uname_s}" in
     Linux) os_slug="linux" ;;
     Darwin) os_slug="macos" ;;
-    MINGW*|MSYS*|CYGWIN*|Windows_NT)
-      die "Windows detected. Run this in PowerShell instead: irm https://vaeljs.com/install.ps1 | iex"
+    MINGW*|MSYS*|CYGWIN*)
+      os_slug="windows"
+      ARCHIVE_EXT="zip"
+      BIN_SUFFIX=".exe"
+      IS_WINDOWS=1
+      ;;
+    Windows_NT)
+      die "Windows shell is not Git Bash, MSYS2, or Cygwin. Run install.sh from Git Bash, or use install.ps1."
       ;;
     *)
-      die "unsupported operating system. Supported: Linux, macOS. Windows: irm https://vaeljs.com/install.ps1 | iex"
+      die "unsupported operating system: ${uname_s}. Supported: Linux, macOS, and Windows Git Bash, MSYS2, or Cygwin."
       ;;
   esac
-  case "${uname_m}" in
-    x86_64|amd64) arch_slug="amd64" ;;
-    aarch64|arm64) arch_slug="arm64" ;;
-    *)
-      die "unsupported architecture: ${uname_m}. Supported: x86_64, arm64."
-      ;;
-  esac
-  if [[ "${os_slug}" == "macos" && "${arch_slug}" == "amd64" ]]; then
-    translated="0"
-    if command -v sysctl >/dev/null 2>&1; then
-      translated=$(sysctl -n sysctl.proc_translated 2>/dev/null || printf '0')
-    fi
-    if [[ "${translated}" == "1" ]]; then
-      arch_slug="arm64"
+  if [[ "${IS_WINDOWS}" -eq 1 ]]; then
+    arch_slug=$(detect_windows_arch) || die "unsupported Windows architecture (${PROCESSOR_ARCHITEW6432:-${PROCESSOR_ARCHITECTURE:-${uname_m}}}). Supported: windows-amd64, windows-arm64."
+  else
+    case "${uname_m}" in
+      x86_64|amd64) arch_slug="amd64" ;;
+      aarch64|arm64) arch_slug="arm64" ;;
+      *)
+        die "unsupported architecture: ${uname_m}. Supported: x86_64, arm64."
+        ;;
+    esac
+    if [[ "${os_slug}" == "macos" && "${arch_slug}" == "amd64" ]]; then
+      translated="0"
+      if command -v sysctl >/dev/null 2>&1; then
+        translated=$(sysctl -n sysctl.proc_translated 2>/dev/null || printf '0')
+      fi
+      translated=${translated%$'\r'}
+      if [[ "${translated}" == "1" ]]; then
+        arch_slug="arm64"
+      fi
     fi
   fi
   TARGET="${os_slug}-${arch_slug}"
@@ -354,28 +435,182 @@ on_path() {
   return 1
 }
 
+# Date-column checks for tar -tv and tar -tvz. A month name is a date only
+# with a day and a time or year after it. An ISO date counts only when a
+# clock follows it. Callers pass the layout's date column, never owner/group.
+tar_verbose_is_month() {
+  case "$1" in
+    Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+tar_verbose_is_day() {
+  case "$1" in
+    [1-9]|[0-2][0-9]|3[01]) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+tar_verbose_is_time_or_year() {
+  case "$1" in
+    [0-2][0-9]:[0-5][0-9]|[12][0-9][0-9][0-9]) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+tar_verbose_is_clock() {
+  case "$1" in
+    [0-2][0-9]:[0-5][0-9]|[0-2][0-9]:[0-5][0-9]:[0-5][0-9]) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+tar_verbose_is_iso_date() {
+  case "$1" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+tar_verbose_is_uint() {
+  case "$1" in
+    ''|*[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+# $1 is the date token at the layout's date column. $2 and $3 are the tokens
+# after it (empty when the line ends). ISO needs a clock. Month form needs a
+# day and a time or year. Either form is a tar -tv date.
+tar_verbose_date_follows() {
+  local date="$1"
+  local next1="${2:-}"
+  local next2="${3:-}"
+  if tar_verbose_is_iso_date "${date}" && tar_verbose_is_clock "${next1}"; then
+    return 0
+  fi
+  if tar_verbose_is_month "${date}" && tar_verbose_is_day "${next1}" && tar_verbose_is_time_or_year "${next2}"; then
+    return 0
+  fi
+  return 1
+}
+
+# Print the unsigned size from a fixed column. Do not scan for the first date:
+# a date-shaped owner or group must not steal the size.
+#   GNU tar:  field[1] contains '/'; size is field[2]; date is field[3]
+#   bsdtar:   field[1] is an unsigned link count; owner and group are fields
+#             2 and 3 and are never dates; size is field[4]; date is field[5]
+# A line that matches neither layout fails closed.
 member_size_from_verbose() {
   local line="$1"
-  local token prev=""
+  local token size="" date="" next1="" next2=""
+  local -a tokens=()
+  local n=0
   line="${line#"${line%%[![:space:]]*}"}"
+  line=${line%$'\r'}
+  [[ -n "${line}" ]] || return 1
+  case "${line}" in
+    *" link to "*|*" -> "*) return 1 ;;
+  esac
   for token in ${line}; do
-    case "${token}" in
-      [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)
-        [[ "${prev}" =~ ^[0-9]+$ ]] || return 1
-        printf '%s' "${prev}"
-        return 0
-        ;;
-    esac
-    prev="${token}"
+    tokens[${#tokens[@]}]="${token}"
   done
+  n=${#tokens[@]}
+  [[ "${n}" -ge 2 ]] || return 1
+  token="${tokens[1]}"
+  if [[ "${token}" == */* ]]; then
+    # GNU tar. field[2] is the size. field[3] is the date. Do not read field[1].
+    [[ "${n}" -ge 4 ]] || return 1
+    size="${tokens[2]}"
+    tar_verbose_is_uint "${size}" || return 1
+    date="${tokens[3]}"
+    if [[ "${n}" -ge 5 ]]; then
+      next1="${tokens[4]}"
+    fi
+    if [[ "${n}" -ge 6 ]]; then
+      next2="${tokens[5]}"
+    fi
+    tar_verbose_date_follows "${date}" "${next1}" "${next2}" || return 1
+    printf '%s' "${size}"
+    return 0
+  fi
+  if tar_verbose_is_uint "${token}"; then
+    # bsdtar. field[2] and field[3] are owner and group. Never treat them as dates.
+    [[ "${n}" -ge 6 ]] || return 1
+    size="${tokens[4]}"
+    tar_verbose_is_uint "${size}" || return 1
+    date="${tokens[5]}"
+    if [[ "${n}" -ge 7 ]]; then
+      next1="${tokens[6]}"
+    fi
+    if [[ "${n}" -ge 8 ]]; then
+      next2="${tokens[7]}"
+    fi
+    tar_verbose_date_follows "${date}" "${next1}" "${next2}" || return 1
+    printf '%s' "${size}"
+    return 0
+  fi
   return 1
+}
+
+# Pre-extract gate for one tar -tv line. Prints the normalized size, or
+# rejects a hardlink, a non-regular member, an unreadable size, or a member
+# over the 256 MiB cap. GNU tar marks a hardlink with mode "h"; bsdtar keeps
+# mode "-" and appends " link to ".
+accept_tar_verbose_member() {
+  local line="$1"
+  local trimmed mode_type size
+  trimmed="${line#"${line%%[![:space:]]*}"}"
+  trimmed=${trimmed%$'\r'}
+  if [[ -z "${trimmed}" ]]; then
+    printf '%s\n' 'refusing archive: cannot list member types' >&2
+    return 1
+  fi
+  case "${trimmed}" in
+    *" link to "*|*" -> "*)
+      printf '%s\n' 'refusing archive member that is not a regular file or directory' >&2
+      return 1
+      ;;
+  esac
+  mode_type="${trimmed:0:1}"
+  case "${mode_type}" in
+    -|d) ;;
+    l)
+      printf '%s\n' 'refusing archive that contains a symlink' >&2
+      return 1
+      ;;
+    *)
+      printf '%s\n' 'refusing archive member that is not a regular file or directory' >&2
+      return 1
+      ;;
+  esac
+  size=$(member_size_from_verbose "${trimmed}") || {
+    printf '%s\n' 'refusing archive: cannot read member size' >&2
+    return 1
+  }
+  size=$(normalize_decimal "${size}")
+  if [[ ! "${size}" =~ ^[0-9]+$ ]] || [[ ${#size} -gt 12 ]] || [[ "${size}" -gt ${MAX_EXTRACTED_BYTES} ]]; then
+    printf '%s\n' 'archive member exceeds the size limit' >&2
+    return 1
+  fi
+  printf '%s' "${size}"
+}
+
+# Strip leading zeros so bash arithmetic does not treat the value as octal.
+normalize_decimal() {
+  local n="$1"
+  while [[ "${n}" == 0* && ${#n} -gt 1 ]]; do
+    n="${n#0}"
+  done
+  printf '%s' "${n}"
 }
 
 assert_archive_members() {
   local archive="$1"
   local bin="$2"
   local list="$3"
-  local entry normalized safe verbose_line trimmed mode_type size
+  local entry normalized safe verbose_line size
   local bin_count=0 license_count=0 types_count=0 entry_count=0
   local verbose_count=0 total_bytes=0
   local verbose="${list}.verbose"
@@ -391,23 +626,7 @@ assert_archive_members() {
       printf '%s\n' 'refusing archive: too many entries or an overlong name' >&2
       return 1
     fi
-    trimmed="${verbose_line#"${verbose_line%%[![:space:]]*}"}"
-    mode_type="${trimmed:0:1}"
-    case "${mode_type}" in
-      -|d) ;;
-      *)
-        printf '%s\n' 'refusing archive member that is not a regular file or directory' >&2
-        return 1
-        ;;
-    esac
-    size=$(member_size_from_verbose "${trimmed}") || {
-      printf '%s\n' 'refusing archive: cannot read member size' >&2
-      return 1
-    }
-    if [[ ! "${size}" =~ ^[0-9]+$ ]] || [[ ${#size} -gt 12 ]] || [[ "${size}" -gt ${MAX_EXTRACTED_BYTES} ]]; then
-      printf '%s\n' 'archive member exceeds the size limit' >&2
-      return 1
-    fi
+    size=$(accept_tar_verbose_member "${verbose_line}") || return 1
     total_bytes=$((total_bytes + size))
     if [[ "${total_bytes}" -gt ${MAX_EXTRACTED_BYTES} ]]; then
       printf '%s\n' 'archive expands beyond the size limit' >&2
@@ -457,6 +676,275 @@ assert_archive_members() {
   return 0
 }
 
+# Return 0 when a zip member name must be rejected before extract.
+# Backslash is a separator. A leading backslash, a drive/ADS colon, or a
+# ".." component is an escape. A normal "types\\index.d.ts" is not.
+zip_name_is_unsafe() {
+  local name="$1"
+  local normalized part rest
+  [[ -n "${name}" ]] || return 0
+  if [[ ${#name} -gt 256 ]]; then
+    return 0
+  fi
+  case "${name}" in
+    *[[:cntrl:]]*) return 0 ;;
+  esac
+  case "${name}" in
+    /*|\\*) return 0 ;;
+  esac
+  case "${name}" in
+    *:*) return 0 ;;
+  esac
+  normalized=$(printf '%s' "${name}" | tr '\\' '/')
+  rest="${normalized%/}"
+  [[ -n "${rest}" ]] || return 0
+  while [[ -n "${rest}" ]]; do
+    case "${rest}" in
+      */*)
+        part="${rest%%/*}"
+        rest="${rest#*/}"
+        ;;
+      *)
+        part="${rest}"
+        rest=""
+        ;;
+    esac
+    case "${part}" in
+      ""|.|..) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+zip_name_kind() {
+  local bin="$1"
+  local name="$2"
+  local normalized
+  normalized=$(printf '%s' "${name}" | tr '\\' '/')
+  normalized=${normalized%/}
+  case "${normalized}" in
+    "${bin}.exe")
+      printf '%s' 'bin'
+      ;;
+    LICENSE.md)
+      printf '%s' 'license'
+      ;;
+    types|types/*)
+      printf '%s' 'types'
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# unzip -Z1 names, unzip -l sizes, unzip -Z types. Same order, or refuse.
+assert_zip_members_unzip() {
+  local archive="$1"
+  local bin="$2"
+  local list="$3"
+  local names_file="${list}.names"
+  local types_file="${list}.types"
+  local sizes_file="${list}.sizes"
+  local zipinfo="${list}.zipinfo"
+  local ziplist="${list}.ziplist"
+  local line mode size name kind safe
+  local -a names=() types=() size_vals=() size_names=()
+  local count=0 i=0 bin_count=0 license_count=0 types_count=0 total_bytes=0
+  local size_re='^[[:space:]]*([0-9]+)[[:space:]]+[^[:space:]]+[[:space:]]+[0-9][0-9]:[0-9][0-9][[:space:]]+(.*)$'
+
+  if ! unzip -Z1 "${archive}" > "${names_file}"; then
+    printf '%s\n' 'refusing archive: cannot list zip members' >&2
+    return 1
+  fi
+  if ! unzip -Z "${archive}" > "${zipinfo}"; then
+    printf '%s\n' 'refusing archive: cannot list zip member types' >&2
+    return 1
+  fi
+  if ! unzip -l "${archive}" > "${ziplist}"; then
+    printf '%s\n' 'refusing archive: cannot list zip member sizes' >&2
+    return 1
+  fi
+
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line=${line%$'\r'}
+    [[ -z "${line}" ]] && continue
+    names+=("${line}")
+  done < "${names_file}"
+
+  : > "${types_file}"
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line=${line%$'\r'}
+    [[ -z "${line}" ]] && continue
+    mode="${line:0:1}"
+    case "${mode}" in
+      -|d|l|'?'|b|c|p|s) ;;
+      *) continue ;;
+    esac
+    if [[ ! "${line}" =~ [[:space:]][0-9][0-9]:[0-9][0-9][[:space:]] ]]; then
+      continue
+    fi
+    printf '%s\n' "${mode}" >> "${types_file}"
+  done < "${zipinfo}"
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line=${line%$'\r'}
+    [[ -z "${line}" ]] && continue
+    types+=("${line}")
+  done < "${types_file}"
+
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line=${line%$'\r'}
+    if [[ "${line}" =~ ${size_re} ]]; then
+      size_vals+=("${BASH_REMATCH[1]}")
+      size_names+=("${BASH_REMATCH[2]}")
+    fi
+  done < "${ziplist}"
+
+  count=${#names[@]}
+  if [[ "${count}" -lt 1 || "${count}" -gt ${MAX_ARCHIVE_ENTRIES} ]]; then
+    printf '%s\n' 'refusing archive: too many entries or an overlong name' >&2
+    return 1
+  fi
+  if [[ "${count}" -ne ${#types[@]} || "${count}" -ne ${#size_vals[@]} || "${count}" -ne ${#size_names[@]} ]]; then
+    printf '%s\n' 'refusing archive: member listing mismatch' >&2
+    return 1
+  fi
+
+  i=0
+  while [[ "${i}" -lt "${count}" ]]; do
+    name="${names[$i]}"
+    mode="${types[$i]}"
+    size="${size_vals[$i]}"
+    if [[ "${name}" != "${size_names[$i]}" ]]; then
+      printf '%s\n' 'refusing archive: member listing mismatch' >&2
+      return 1
+    fi
+    case "${mode}" in
+      -|d|'?') ;;
+      l)
+        printf '%s\n' 'refusing archive that contains a symlink' >&2
+        return 1
+        ;;
+      *)
+        printf '%s\n' 'refusing archive member that is not a regular file or directory' >&2
+        return 1
+        ;;
+    esac
+    if zip_name_is_unsafe "${name}"; then
+      printf '%s\n' 'refusing archive entry' >&2
+      return 1
+    fi
+    size=$(normalize_decimal "${size}")
+    if [[ ! "${size}" =~ ^[0-9]+$ ]] || [[ ${#size} -gt 12 ]] || [[ "${size}" -gt ${MAX_EXTRACTED_BYTES} ]]; then
+      printf '%s\n' 'archive member exceeds the size limit' >&2
+      return 1
+    fi
+    total_bytes=$((total_bytes + size))
+    if [[ "${total_bytes}" -gt ${MAX_EXTRACTED_BYTES} ]]; then
+      printf '%s\n' 'archive expands beyond the size limit' >&2
+      return 1
+    fi
+    if ! kind=$(zip_name_kind "${bin}" "${name}"); then
+      safe=$(printf '%s' "${name}" | tr '\\' '/' | tr -cd 'A-Za-z0-9._/+-')
+      printf 'unexpected archive entry: %s\n' "${safe}" >&2
+      return 1
+    fi
+    case "${kind}" in
+      bin) bin_count=$((bin_count + 1)) ;;
+      license) license_count=$((license_count + 1)) ;;
+      types) types_count=$((types_count + 1)) ;;
+      *)
+        printf '%s\n' 'refusing archive entry' >&2
+        return 1
+        ;;
+    esac
+    i=$((i + 1))
+  done
+  if [[ "${bin_count}" -ne 1 || "${license_count}" -ne 1 || "${types_count}" -lt 1 ]]; then
+    printf '%s\n' 'archive is missing the binary, LICENSE.md, or types/' >&2
+    return 1
+  fi
+  cp -- "${names_file}" "${list}"
+  return 0
+}
+
+# bsdtar (Windows tar.exe, Git Bash) can list a zip. GNU tar cannot.
+assert_zip_members_tar() {
+  local archive="$1"
+  local bin="$2"
+  local list="$3"
+  local verbose="${list}.verbose"
+  local entry safe verbose_line size kind
+  local bin_count=0 license_count=0 types_count=0 entry_count=0
+  local verbose_count=0 total_bytes=0
+  if ! tar -tf "${archive}" > "${list}" 2>/dev/null; then
+    printf '%s\n' 'refusing archive: cannot list zip members (need unzip, or tar with zip support)' >&2
+    return 1
+  fi
+  if ! tar -tvf "${archive}" > "${verbose}" 2>/dev/null; then
+    printf '%s\n' 'refusing archive: cannot list zip member types' >&2
+    return 1
+  fi
+  while IFS= read -r verbose_line || [[ -n "${verbose_line}" ]]; do
+    [[ -z "${verbose_line}" ]] && continue
+    verbose_count=$((verbose_count + 1))
+    if [[ "${verbose_count}" -gt ${MAX_ARCHIVE_ENTRIES} ]]; then
+      printf '%s\n' 'refusing archive: too many entries or an overlong name' >&2
+      return 1
+    fi
+    size=$(accept_tar_verbose_member "${verbose_line}") || return 1
+    total_bytes=$((total_bytes + size))
+    if [[ "${total_bytes}" -gt ${MAX_EXTRACTED_BYTES} ]]; then
+      printf '%s\n' 'archive expands beyond the size limit' >&2
+      return 1
+    fi
+  done < "${verbose}"
+  while IFS= read -r entry || [[ -n "${entry}" ]]; do
+    entry=${entry%$'\r'}
+    [[ -z "${entry}" ]] && continue
+    entry_count=$((entry_count + 1))
+    if [[ "${entry_count}" -gt ${MAX_ARCHIVE_ENTRIES} || ${#entry} -gt 256 ]]; then
+      printf '%s\n' 'refusing archive: too many entries or an overlong name' >&2
+      return 1
+    fi
+    if zip_name_is_unsafe "${entry}"; then
+      printf '%s\n' 'refusing archive entry' >&2
+      return 1
+    fi
+    if ! kind=$(zip_name_kind "${bin}" "${entry}"); then
+      safe=$(printf '%s' "${entry}" | tr '\\' '/' | tr -cd 'A-Za-z0-9._/+-')
+      printf 'unexpected archive entry: %s\n' "${safe}" >&2
+      return 1
+    fi
+    case "${kind}" in
+      bin) bin_count=$((bin_count + 1)) ;;
+      license) license_count=$((license_count + 1)) ;;
+      types) types_count=$((types_count + 1)) ;;
+    esac
+  done < "${list}"
+  if [[ "${verbose_count}" -ne "${entry_count}" ]]; then
+    printf '%s\n' 'refusing archive: member listing mismatch' >&2
+    return 1
+  fi
+  if [[ "${bin_count}" -ne 1 || "${license_count}" -ne 1 || "${types_count}" -lt 1 ]]; then
+    printf '%s\n' 'archive is missing the binary, LICENSE.md, or types/' >&2
+    return 1
+  fi
+  return 0
+}
+
+assert_zip_members() {
+  local archive="$1"
+  local bin="$2"
+  local list="$3"
+  if command -v unzip >/dev/null 2>&1; then
+    assert_zip_members_unzip "${archive}" "${bin}" "${list}" || return 1
+    return 0
+  fi
+  assert_zip_members_tar "${archive}" "${bin}" "${list}" || return 1
+  return 0
+}
+
 assert_extracted_bytes() {
   local dest="$1"
   local total=0 size file scan
@@ -469,6 +957,7 @@ assert_extracted_bytes() {
       printf '%s\n' 'archive expands beyond the size limit' >&2
       return 1
     fi
+    size=$(normalize_decimal "${size}")
     total=$((total + size))
     if [[ "${total}" -gt ${MAX_EXTRACTED_BYTES} ]]; then
       printf '%s\n' 'archive expands beyond the size limit' >&2
@@ -492,6 +981,19 @@ extract_archive() {
   fi
 }
 
+extract_zip() {
+  local archive="$1"
+  local dest="$2"
+  mkdir -p -- "${dest}"
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -q -o -d "${dest}" "${archive}" || return 1
+    return 0
+  fi
+  # Windows 10+ tar.exe and Git Bash bsdtar read zip. GNU tar does not.
+  tar -xf "${archive}" -C "${dest}" || return 1
+  return 0
+}
+
 reject_symlinks() {
   local dest="$1"
   local link
@@ -500,6 +1002,33 @@ reject_symlinks() {
     printf '%s\n' 'refusing archive that contains a symlink' >&2
     return 1
   fi
+  return 0
+}
+
+assert_extract_contained() {
+  local dest="$1"
+  local dest_real file file_dir file_real scan
+  [[ -n "${TMP_DIR}" && -d "${dest}" ]] || return 1
+  dest_real=$(cd -- "${dest}" && pwd -P) || return 1
+  scan="${TMP_DIR}/extract-paths"
+  find "${dest}" -print0 > "${scan}" || return 1
+  while IFS= read -r -d '' file; do
+    [[ "${file}" == "${dest}" ]] && continue
+    if [[ -L "${file}" ]]; then
+      printf '%s\n' 'refusing archive that contains a symlink' >&2
+      return 1
+    fi
+    file_dir=$(cd -- "$(dirname -- "${file}")" && pwd -P) || return 1
+    file_real="${file_dir}/$(basename -- "${file}")"
+    case "${file_real}" in
+      "${dest_real}/"*) ;;
+      *)
+        printf '%s\n' 'extracted path escapes the destination' >&2
+        return 1
+        ;;
+    esac
+  done < "${scan}"
+  rm -f -- "${scan}"
   return 0
 }
 
@@ -545,6 +1074,31 @@ clear_quarantine() {
   fi
 }
 
+# Best-effort. Called only after SHA-256 has matched. A missing powershell
+# host, or Unblock-File failing, must not fail the install.
+unblock_windows_file() {
+  local file="$1"
+  local win_path ps
+  [[ "${IS_WINDOWS}" -eq 1 ]] || return 0
+  [[ -f "${file}" && ! -L "${file}" ]] || return 0
+  win_path="${file}"
+  if command -v cygpath >/dev/null 2>&1; then
+    win_path=$(cygpath -w -- "${file}" 2>/dev/null) || return 0
+  fi
+  if command -v powershell.exe >/dev/null 2>&1; then
+    ps=$(command -v powershell.exe)
+  elif command -v pwsh.exe >/dev/null 2>&1; then
+    ps=$(command -v pwsh.exe)
+  elif command -v pwsh >/dev/null 2>&1; then
+    ps=$(command -v pwsh)
+  else
+    return 0
+  fi
+  VAEL_UNBLOCK_PATH="${win_path}" "${ps}" -NoProfile -NonInteractive -Command \
+    'Unblock-File -LiteralPath $env:VAEL_UNBLOCK_PATH' >/dev/null 2>&1 || true
+  return 0
+}
+
 install_types() {
   local src="$1"
   local dest="$2"
@@ -565,34 +1119,47 @@ install_types() {
 
 install_one() {
   local bin="$1"
-  local archive_name="${bin}-${VERSION}-${TARGET}.tar.gz"
+  local archive_name="${bin}-${VERSION}-${TARGET}.${ARCHIVE_EXT}"
   local archive_path="${TMP_DIR}/${archive_name}"
   local extract_dir="${TMP_DIR}/extract-${bin}"
   local list="${TMP_DIR}/list-${bin}.txt"
-  local expected src exe dest_types
+  local expected src exe dest_types bin_file
   local url="${RELEASE_BASE}/${VERSION}/${archive_name}"
 
+  bin_file="${bin}${BIN_SUFFIX}"
   log "downloading ${archive_name}"
   download "${url}" "${archive_path}" "${MAX_ARCHIVE_BYTES}" 300 || die "failed to download ${archive_name}"
   expected=$(lookup_hash "${TMP_DIR}/SHA256SUMS.txt" "${archive_name}") || die "checksum entry rejected for ${archive_name}"
   verify_sha256 "${archive_path}" "${expected}" || die "refusing to extract ${archive_name}"
-  clear_quarantine "${archive_path}"
-  assert_archive_members "${archive_path}" "${bin}" "${list}" || die "refusing to extract ${archive_name}"
-  extract_archive "${archive_path}" "${extract_dir}" || die "failed to extract ${archive_name}"
+  if [[ "${IS_WINDOWS}" -eq 1 ]]; then
+    unblock_windows_file "${archive_path}"
+    assert_zip_members "${archive_path}" "${bin}" "${list}" || die "refusing to extract ${archive_name}"
+    extract_zip "${archive_path}" "${extract_dir}" || die "failed to extract ${archive_name}"
+  else
+    clear_quarantine "${archive_path}"
+    assert_archive_members "${archive_path}" "${bin}" "${list}" || die "refusing to extract ${archive_name}"
+    extract_archive "${archive_path}" "${extract_dir}" || die "failed to extract ${archive_name}"
+  fi
   reject_symlinks "${extract_dir}" || die "refusing to install ${archive_name}"
   assert_extracted_bytes "${extract_dir}" || die "refusing to install ${archive_name}"
+  assert_extract_contained "${extract_dir}" || die "refusing to install ${archive_name}"
 
-  src="${extract_dir}/${bin}"
-  [[ -f "${src}" && ! -L "${src}" && -s "${src}" ]] || die "archive binary is not a regular file: ${bin}"
+  src="${extract_dir}/${bin_file}"
+  [[ -f "${src}" && ! -L "${src}" && -s "${src}" ]] || die "archive binary is not a regular file: ${bin_file}"
   assert_inside "${extract_dir}" "${src}" || die "binary path escapes the extract directory"
   [[ -f "${extract_dir}/LICENSE.md" && ! -L "${extract_dir}/LICENSE.md" ]] || die "LICENSE.md is missing"
   [[ -d "${extract_dir}/types" && ! -L "${extract_dir}/types" ]] || die "types/ is missing"
 
   mkdir -p -- "${INSTALL_DIR}/bin" "${INSTALL_DIR}/types"
-  exe="${INSTALL_DIR}/bin/${bin}"
+  exe="${INSTALL_DIR}/bin/${bin_file}"
   atomic_install "${src}" "${exe}" 0755 || die "failed to install ${exe}"
-  clear_quarantine "${exe}"
-  [[ -f "${exe}" && ! -L "${exe}" && -x "${exe}" ]] || die "installed binary is not executable: ${exe}"
+  if [[ "${IS_WINDOWS}" -eq 1 ]]; then
+    unblock_windows_file "${exe}"
+    [[ -f "${exe}" && ! -L "${exe}" && -s "${exe}" ]] || die "installed binary is not a regular file: ${exe}"
+  else
+    clear_quarantine "${exe}"
+    [[ -f "${exe}" && ! -L "${exe}" && -x "${exe}" ]] || die "installed binary is not executable: ${exe}"
+  fi
 
   dest_types="${INSTALL_DIR}/types/${bin}"
   install_types "${extract_dir}/types" "${dest_types}" || die "failed to install types for ${bin}"
@@ -601,9 +1168,13 @@ install_one() {
 
 smoke_check() {
   local bin="$1"
-  local exe="${INSTALL_DIR}/bin/${bin}"
+  local exe="${INSTALL_DIR}/bin/${bin}${BIN_SUFFIX}"
   local out bare
-  [[ -f "${exe}" && ! -L "${exe}" && -x "${exe}" ]] || die "installed binary is missing: ${exe}"
+  if [[ "${IS_WINDOWS}" -eq 1 ]]; then
+    [[ -f "${exe}" && ! -L "${exe}" && -s "${exe}" ]] || die "installed binary is missing: ${exe}"
+  else
+    [[ -f "${exe}" && ! -L "${exe}" && -x "${exe}" ]] || die "installed binary is missing: ${exe}"
+  fi
   out=$("${exe}" --version) || die "${bin} --version failed"
   out=${out%$'\r'}
   bare=${VERSION#v}
@@ -615,11 +1186,27 @@ smoke_check() {
 
 print_path_hint() {
   local bin_dir="${INSTALL_DIR}/bin"
+  local win_dir=""
   if on_path "${bin_dir}"; then
     return 0
   fi
   if [[ "${NO_MODIFY_PATH}" -eq 1 ]]; then
     log "${bin_dir} is not on PATH (--no-modify-path; shell profiles were not modified)"
+    return 0
+  fi
+  if [[ "${IS_WINDOWS}" -eq 1 ]]; then
+    printf '\n%s is not on PATH. Shell profiles were not modified.\n\n' "${bin_dir}"
+    printf 'Git Bash, MSYS2, or Cygwin:\n\n'
+    printf '  export PATH=%q:"$PATH"\n\n' "${bin_dir}"
+    if command -v cygpath >/dev/null 2>&1; then
+      win_dir=$(cygpath -w -- "${bin_dir}" 2>/dev/null || printf '')
+    fi
+    if [[ -n "${win_dir}" ]]; then
+      printf 'Windows user Path was not modified. For cmd.exe or PowerShell, add:\n\n'
+      printf '  %s\n\n' "${win_dir}"
+    else
+      printf 'Windows user Path was not modified. For cmd.exe or PowerShell, add the install bin directory to the user Path.\n\n'
+    fi
     return 0
   fi
   printf '\n%s is not on PATH. Shell profiles were not modified. Add it with:\n\n' "${bin_dir}"
