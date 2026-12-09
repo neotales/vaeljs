@@ -245,6 +245,43 @@ runs only the read-only `check` job and **never publishes**.
 
 ---
 
+## 5a. Update `latest.txt` after assets are live
+
+`install.sh` and `install.ps1` do not call the GitHub Releases API. When no
+version is passed, they read a one-line tag from:
+
+1. `https://raw.githubusercontent.com/neotales/vaeljs/dev/latest.txt`
+2. `https://vaeljs.com/latest.txt` if that fetch fails
+
+Both files must be the same bytes: `vX.Y.Z\n` (the annotated tag, including the
+leading `v`). Update them only after `release.yml` has published the GitHub
+Release and these assets answer over HTTPS:
+
+- `SHA256SUMS.txt`
+- `vjs-<tag>-<target>.tar.gz` / `.zip` and `vjs-lite-<tag>-<target>.tar.gz` / `.zip`
+
+Order:
+
+1. Confirm the release page lists the archives and `SHA256SUMS.txt`.
+2. Write that tag to `latest.txt` in this repository and commit it on `dev`.
+   This is a follow-up commit, not part of the release tag — the tag is cut
+   before the assets exist.
+3. Write the same bytes to `vaeljs-site/public/latest.txt` and deploy the site.
+4. Keep `install.sh` and `install.ps1` byte-identical between this repository
+   root and `vaeljs-site/public/`. They do not change on every release.
+
+A checkout of this repository can still install before those URLs are updated:
+when `install.sh` is executed as a file (not via `curl | bash`) and both remote
+pointers fail, it reads `latest.txt` beside the script. Piped installs never
+use that fallback.
+
+Failure mode: if `latest.txt` moves before the assets exist, the one-liner
+resolves a tag whose download fails and exits non-zero without extracting.
+If it is left on an older tag, new installs keep getting the previous release
+until both pointers move.
+
+---
+
 ## 6. Idempotent Partial-Run Recovery
 
 `eng/publish-crates.sh` is safe to re-run at any point:
@@ -296,3 +333,5 @@ runs only the read-only `check` job and **never publishes**.
 | Non-retryable `cargo publish` failure | Compile error, tarball verification error, or external dep error | Aborts immediately with exit `1`; fix the crate on `dev`/`main` and cut a new patch release |
 | npm OIDC / Trusted Publisher failure | `npm publish --provenance` fails with 401/403/404 | Verify package bootstrap and Trusted Publisher (`neotales/vaeljs`, `publish-npm-types.yml`, `environment: production`) on npmjs.com |
 | npm tarball content drift | `eng/build-npm-types.py check-registry` exits `1` with SHA-256 diff | Never republish over an existing version; cut a new patch or prerelease tag |
+| `latest.txt` ahead of assets | `install.sh` / `install.ps1` resolve a tag whose `SHA256SUMS.txt` or archive 404s and exit non-zero before extract | Point both `latest.txt` files back at the last tag whose assets are downloadable, or wait until `release.yml` finishes and then move the pointers |
+| `latest.txt` left behind | One-liner installs the previous tag | After assets are live, write the new tag to `latest.txt` and `vaeljs-site/public/latest.txt` |
