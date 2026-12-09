@@ -5,6 +5,12 @@
 //! duplicate keys in parsed objects, detects lifecycle scripts for
 //! [`ScriptAudit`] without ever executing them, and rejects non-empty
 //! `bundledDependencies` / `bundleDependencies`.
+//!
+//! Optional entrypoint strings (`"main"`, `"module"`, `"types"`, `"typings"`)
+//! treat JSON `false` and `null` as absent and reject every other non-string.
+//! `"exports"` and `"imports"` follow Node: only `null` is a blocked subpath,
+//! and a boolean target fails closed. `"browser"` is not an entrypoint; both
+//! `false` and `{ "./file.js": false }` are ignored.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -254,9 +260,20 @@ pub struct PackageJson {
     /// `"imports"` field (`#...`) preserving JSON key insertion order.
     pub imports: Option<IndexMap<String, ExportsField>>,
     /// `"main"` fallback path.
+    ///
+    /// Missing, JSON `null`, and JSON `false` are absent. `""` and the string
+    /// `"false"` are kept. `true`, numbers, arrays, and objects are rejected.
     pub main: Option<String>,
-    /// `"module"` ESM fallback path.
+    /// `"module"` ESM fallback path. Same absence rules as [`Self::main`].
     pub module: Option<String>,
+    /// `"types"` declaration path, when it is a string. Same absence rules as [`Self::main`].
+    ///
+    /// Not used for runtime resolution.
+    pub types: Option<String>,
+    /// `"typings"` declaration path, when it is a string. Same absence rules as [`Self::types`].
+    ///
+    /// Not used for runtime resolution.
+    pub typings: Option<String>,
     /// `"dependencies"` map.
     pub dependencies: BTreeMap<String, String>,
     /// `"devDependencies"` map (used only by root project `package.json`, never published deps).
@@ -326,6 +343,8 @@ impl PackageJson {
             imports: raw.imports,
             main: raw.main,
             module: raw.module,
+            types: raw.types,
+            typings: raw.typings,
             dependencies: raw.dependencies,
             dev_dependencies: raw.dev_dependencies,
             optional_dependencies: raw.optional_dependencies,
@@ -415,6 +434,75 @@ fn has_non_empty_bundled(field: &Option<BundledDepsField>) -> bool {
     }
 }
 
+/// Deserializes a package.json string field that published tarballs sometimes
+/// set to JSON `false` or `null` (for example `"main": false`).
+///
+/// A string is preserved, including `""` and `"false"`. `null` and `false` are
+/// absent. `true`, numbers, arrays, and objects are rejected.
+///
+/// Do not use this for `"exports"` or `"imports"`. Node's `resolvePackageTarget`
+/// returns a blocked subpath only for `target === null`; a boolean target is
+/// `ERR_INVALID_PACKAGE_TARGET`.
+fn deserialize_optional_string_or_false<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct StringOrFalse;
+
+    impl Visitor<'_> for StringOrFalse {
+        type Value = Option<String>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a string, null, or false")
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            if value {
+                Err(E::invalid_value(de::Unexpected::Bool(true), &self))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(Some(value.to_owned()))
+        }
+
+        fn visit_borrowed_str<E>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(Some(value.to_owned()))
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+            Ok(Some(value))
+        }
+    }
+
+    deserializer.deserialize_any(StringOrFalse)
+}
+
+/// Newtype so [`deserialize_optional_string_or_false`] can be selected by `MapAccess::next_value`.
+struct OptionalStringOrFalse(Option<String>);
+
+impl<'de> Deserialize<'de> for OptionalStringOrFalse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserialize_optional_string_or_false(deserializer).map(Self)
+    }
+}
+
 #[derive(Default)]
 struct RawPackageJson {
     name: Option<String>,
@@ -424,6 +512,8 @@ struct RawPackageJson {
     imports: Option<IndexMap<String, ExportsField>>,
     main: Option<String>,
     module: Option<String>,
+    types: Option<String>,
+    typings: Option<String>,
     dependencies: BTreeMap<String, String>,
     dev_dependencies: BTreeMap<String, String>,
     optional_dependencies: BTreeMap<String, String>,
@@ -472,8 +562,10 @@ impl<'de> Deserialize<'de> for RawPackageJson {
                         "imports" => {
                             out.imports = map.next_value::<Option<NoDupIndexMap>>()?.map(|m| m.0);
                         }
-                        "main" => out.main = map.next_value()?,
-                        "module" => out.module = map.next_value()?,
+                        "main" => out.main = map.next_value::<OptionalStringOrFalse>()?.0,
+                        "module" => out.module = map.next_value::<OptionalStringOrFalse>()?.0,
+                        "types" => out.types = map.next_value::<OptionalStringOrFalse>()?.0,
+                        "typings" => out.typings = map.next_value::<OptionalStringOrFalse>()?.0,
                         "dependencies" => {
                             out.dependencies = map.next_value::<NoDupStringMap>()?.0;
                         }
@@ -498,6 +590,10 @@ impl<'de> Deserialize<'de> for RawPackageJson {
                         "gypfile" => out.gypfile = map.next_value()?,
                         "bundledDependencies" => out.bundled_dependencies = map.next_value()?,
                         "bundleDependencies" => out.bundle_dependencies = map.next_value()?,
+                        // Unknown keys, including `"browser"` (`false` or a path map
+                        // whose values may be `false`) and `"jsnext:main"`, are
+                        // ignored. They are not entrypoints. Do not parse `"browser"`
+                        // with the string helper: the object form is legal.
                         _ => {
                             let _ = map.next_value::<de::IgnoredAny>()?;
                         }
@@ -678,5 +774,253 @@ mod tests {
         ));
         assert!(!linux_x64.matches(Some(&["!linux".to_owned()]), None, None));
         assert!(!linux_x64.matches(None, None, Some(&["musl".to_owned()])));
+    }
+
+    // Unit test category: published entrypoint strings may be JSON false.
+    #[test]
+    fn false_entrypoint_strings_are_absent_and_real_strings_are_kept() {
+        let absent = PackageJson::parse_str(
+            r#"{
+                "main": false,
+                "module": false,
+                "types": false,
+                "typings": false
+            }"#,
+        )
+        .unwrap();
+        assert!(absent.main.is_none());
+        assert!(absent.module.is_none());
+        assert!(absent.types.is_none());
+        assert!(absent.typings.is_none());
+
+        let nulled =
+            PackageJson::parse_str(r#"{"main":null,"module":null,"types":null,"typings":null}"#)
+                .unwrap();
+        assert!(nulled.main.is_none());
+        assert!(nulled.module.is_none());
+        assert!(nulled.types.is_none());
+        assert!(nulled.typings.is_none());
+
+        let kept = PackageJson::parse_str(
+            r#"{
+                "main": "./dist/node/axios.cjs",
+                "module": "",
+                "types": "false",
+                "typings": "./index.d.ts"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(kept.main.as_deref(), Some("./dist/node/axios.cjs"));
+        assert_eq!(kept.module.as_deref(), Some(""));
+        assert_eq!(kept.types.as_deref(), Some("false"));
+        assert_eq!(kept.typings.as_deref(), Some("./index.d.ts"));
+
+        let audited = PackageJson::parse_str(
+            r#"{"main":false,"scripts":{"install":"node-gyp rebuild","test":"node test.js"}}"#,
+        )
+        .unwrap();
+        assert!(audited.main.is_none());
+        assert_eq!(audited.ignored_lifecycle_scripts(), vec!["install"]);
+        assert_eq!(
+            audited.scripts.get("test").map(String::as_str),
+            Some("node test.js")
+        );
+        assert!(PackageJson::parse_str(r#"{"main":false,"main":"./a.js"}"#).is_err());
+    }
+
+    // Unit test category: browser field is ignored, including false map values.
+    #[test]
+    fn browser_false_and_browser_map_false_parse() {
+        let disabled = PackageJson::parse_str(
+            r#"{"name":"node-only","browser":false,"jsnext:main":false,"module":false}"#,
+        )
+        .unwrap();
+        assert_eq!(disabled.name.as_deref(), Some("node-only"));
+        assert!(disabled.module.is_none());
+        assert!(disabled.main.is_none());
+
+        let mapped = PackageJson::parse_str(
+            r#"{
+                "name": "mapped",
+                "browser": {
+                    "./node.js": false,
+                    "./lib/fs.js": "./browser/fs.js"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(mapped.name.as_deref(), Some("mapped"));
+        assert!(mapped.main.is_none());
+    }
+
+    // Unit test category: realistic published manifests that mix string entries and false.
+    #[test]
+    fn axios_and_express_like_manifests_parse() {
+        let axios_like = PackageJson::parse_str(
+            r#"{
+                "name": "axios",
+                "version": "1.7.9",
+                "description": "Promise based HTTP client for the browser and node.js",
+                "main": "./dist/node/axios.cjs",
+                "module": "./index.js",
+                "types": "./index.d.ts",
+                "typings": "./index.d.ts",
+                "type": "module",
+                "sideEffects": false,
+                "browser": {
+                    "./lib/adapters/http.js": "./lib/helpers/null.js",
+                    "./lib/platform/node/classes/FormData.js": false
+                },
+                "exports": {
+                    ".": {
+                        "browser": {
+                            "require": "./dist/browser/axios.cjs",
+                            "default": "./index.js"
+                        },
+                        "default": {
+                            "require": "./dist/node/axios.cjs",
+                            "default": "./index.js"
+                        }
+                    },
+                    "./package.json": "./package.json"
+                },
+                "dependencies": {
+                    "follow-redirects": "^1.15.6",
+                    "form-data": "^4.0.0",
+                    "proxy-from-env": "^1.1.0"
+                },
+                "scripts": {
+                    "test": "mocha",
+                    "prepublishOnly": "npm run test:build:version"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(axios_like.main.as_deref(), Some("./dist/node/axios.cjs"));
+        assert_eq!(axios_like.module.as_deref(), Some("./index.js"));
+        assert_eq!(axios_like.types.as_deref(), Some("./index.d.ts"));
+        assert_eq!(axios_like.typings.as_deref(), Some("./index.d.ts"));
+        assert_eq!(axios_like.package_type, PackageType::Module);
+        assert_eq!(
+            axios_like
+                .dependencies
+                .get("follow-redirects")
+                .map(String::as_str),
+            Some("^1.15.6")
+        );
+        assert_eq!(
+            axios_like.ignored_lifecycle_scripts(),
+            vec!["prepublishOnly"]
+        );
+        let Some(ExportsField::Object(top)) = &axios_like.exports else {
+            panic!("expected exports object");
+        };
+        let Some(ExportsField::Object(dot)) = top.get(".") else {
+            panic!("expected `.` exports object");
+        };
+        let keys: Vec<&str> = dot.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["browser", "default"]);
+        assert!(matches!(dot.get("browser"), Some(ExportsField::Object(_))));
+
+        let express_like = PackageJson::parse_str(
+            r#"{
+                "name": "express",
+                "version": "4.21.2",
+                "license": "MIT",
+                "main": false,
+                "dependencies": {
+                    "debug": "2.6.9",
+                    "qs": "6.13.0",
+                    "send": "0.19.0"
+                },
+                "devDependencies": {
+                    "mocha": "10.2.0",
+                    "supertest": "6.3.0"
+                },
+                "engines": { "node": ">= 0.10.0" },
+                "files": ["LICENSE", "index.js", "lib/"],
+                "scripts": {
+                    "test": "mocha",
+                    "postinstall": "node scripts/never-run.js"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(express_like.main.is_none());
+        assert!(express_like.module.is_none());
+        assert!(express_like.types.is_none());
+        assert_eq!(
+            express_like.dependencies.get("debug").map(String::as_str),
+            Some("2.6.9")
+        );
+        assert_eq!(
+            express_like
+                .dev_dependencies
+                .get("mocha")
+                .map(String::as_str),
+            Some("10.2.0")
+        );
+        assert_eq!(
+            express_like.ignored_lifecycle_scripts(),
+            vec!["postinstall"]
+        );
+        assert!(!express_like.gypfile);
+    }
+
+    // Unit test category: non-string entrypoints and identity fields fail closed.
+    #[test]
+    fn invalid_entrypoint_and_unrelated_false_values_fail_closed() {
+        let rejected = [
+            r#"{"main":true}"#,
+            r#"{"main":42}"#,
+            r#"{"main":1.5}"#,
+            r#"{"main":{}}"#,
+            r#"{"main":[]}"#,
+            r#"{"module":true}"#,
+            r#"{"module":[]}"#,
+            r#"{"types":true}"#,
+            r#"{"types":{}}"#,
+            r#"{"typings":42}"#,
+            r#"{"typings":[]}"#,
+            r#"{"name":false}"#,
+            r#"{"version":false}"#,
+            r#"{"type":false}"#,
+            r#"{"type":true}"#,
+            r#"{"exports":false}"#,
+            r#"{"exports":true}"#,
+            r#"{"exports":{".":false}}"#,
+            r#"{"exports":{"./hidden":true}}"#,
+            r##"{"imports":{"#x":false}}"##,
+            r#"{"imports":false}"#,
+            r#"{"dependencies":{"express":false}}"#,
+            r#"{"peerDependencies":{"react":false}}"#,
+            r#"{"optionalDependencies":{"fsevents":null}}"#,
+            r#"{"scripts":{"postinstall":false}}"#,
+            r#"{"scripts":{"test":null}}"#,
+            r#"{"os":false}"#,
+            r#"{"gypfile":"false"}"#,
+        ];
+        for bad in rejected {
+            assert!(
+                matches!(
+                    PackageJson::parse_str(bad),
+                    Err(PackageJsonError::InvalidJson { .. })
+                ),
+                "expected fail-closed parse for {bad}"
+            );
+        }
+
+        let blocked = PackageJson::parse_str(r#"{"exports":{".":null,"./hidden":null}}"#).unwrap();
+        let Some(ExportsField::Object(map)) = &blocked.exports else {
+            panic!("expected exports object");
+        };
+        assert_eq!(map.get("."), Some(&ExportsField::Null));
+        assert_eq!(map.get("./hidden"), Some(&ExportsField::Null));
+        assert!(
+            PackageJson::parse_str(r#"{"exports":null}"#)
+                .unwrap()
+                .exports
+                .is_none()
+        );
     }
 }
