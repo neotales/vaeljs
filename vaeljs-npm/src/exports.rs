@@ -7,17 +7,87 @@
 use std::path::Path;
 
 use indexmap::IndexMap;
-use vaeljs_module_policy::{ModuleFormat, PackageType, package_module_format};
+use vaeljs_module_policy::{ModuleFormat, NpmLoadKind, PackageType, package_module_format};
 
 use crate::cas::{CasError, CasStore, read_bounded_regular_file};
 use crate::package_json::{ExportsField, MAX_PACKAGE_JSON_BYTES, PackageJson, PackageJsonError};
 use crate::specifier::{
     PackageName, SpecifierError, split_bare_package_specifier, validate_subpath,
 };
+
+#[path = "cjs_mode.rs"]
+mod cjs_mode;
 use crate::tarball::PackageTree;
 
-/// Fixed active export/import conditions supported by `vaeljs`.
+/// Fixed active export/import conditions supported by `vaeljs` ESM resolution.
+///
+/// Do not prepend `"node"`. [`ResolveMode::EsmWithCjs`] retries
+/// `["require", "default"]` only when this set misses. [`ResolveMode::CjsRequire`]
+/// never consults `"import"`.
 pub const ACTIVE_CONDITIONS: &[&str] = &["import", "default"];
+
+/// Conditions used by [`ResolveMode::CjsRequire`], and as the miss-only
+/// fallback of [`ResolveMode::EsmWithCjs`]. Never includes `"import"`.
+pub const REQUIRE_CONDITIONS: &[&str] = &["require", "default"];
+
+/// Which condition set and extension probe a package-file resolution uses.
+///
+/// [`ResolveMode::EsmOnly`] is the historical ESM path (`--no-npm-cjs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolveMode {
+    /// ESM `import` / `export ... from` with CJS disabled.
+    ///
+    /// Conditions are [`ACTIVE_CONDITIONS`]. Files are classified with
+    /// [`package_module_format`]. No extension probe.
+    EsmOnly,
+    /// ESM `import` / `export ... from` with confined CJS enabled.
+    ///
+    /// Tries [`ACTIVE_CONDITIONS`] first. Only if that misses (no condition
+    /// matched — an explicit `null` does not fall through) retries
+    /// [`REQUIRE_CONDITIONS`]. Legacy `main` / `module` paths are extension-
+    /// probed inside the package tree. Relative `import "./foo"` stays exact.
+    /// The result may be [`NpmLoadKind::Esm`], [`NpmLoadKind::CommonJs`], or
+    /// [`NpmLoadKind::Json`].
+    EsmWithCjs,
+    /// CJS `require()`.
+    ///
+    /// Conditions are [`REQUIRE_CONDITIONS`] only. Relative, subpath, and
+    /// legacy `main` targets are extension-probed inside the package tree.
+    /// An ESM target fails with [`ExportsError::RequireEsm`].
+    CjsRequire,
+}
+
+/// A package file resolved for either the ESM or confined-CJS loader.
+///
+/// `sha256` and `size` come from the in-memory [`crate::tarball::PackageTree`].
+/// The graph layer turns `rel_path` into an `npm://` URL. `is_cjs_extension`
+/// is true only for `.cjs`, so Phase 2B applies `looks_like_esm_syntax` only
+/// when `load_kind` is [`NpmLoadKind::CommonJs`] and this flag is false (a
+/// `.js` file). Never run that check on `.cjs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedNpmTarget {
+    /// Normalized package-relative path (no leading `./` or `/`).
+    pub rel_path: String,
+    /// How the loader should treat the file.
+    pub load_kind: NpmLoadKind,
+    /// Nearest `package.json` `"type"` governing this file.
+    pub package_type: PackageType,
+    /// True when the extension is `.cjs` (case-insensitive).
+    pub is_cjs_extension: bool,
+    /// CAS SHA-256 of the file bytes.
+    pub sha256: String,
+    /// Exact byte length recorded in the package tree.
+    pub size: u64,
+}
+
+impl ResolvedNpmTarget {
+    /// Whether Phase 2B may promote this CommonJS `.js` file to ESM after
+    /// `looks_like_esm_syntax`. Never true for `.cjs`.
+    #[must_use]
+    pub fn allows_esm_syntax_promotion(&self) -> bool {
+        matches!(self.load_kind, NpmLoadKind::CommonJs) && !self.is_cjs_extension
+    }
+}
 
 /// Failure returned when resolving `exports`, `#imports`, `main`, or module format.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -66,6 +136,16 @@ pub enum ExportsError {
     /// Invalid nested `package.json` encountered during nearest-type lookup.
     #[error("invalid nested package.json: {0}")]
     PackageJson(#[from] PackageJsonError),
+
+    /// `require()` resolved a file that is ECMAScript. Node's require-of-ESM
+    /// is not implemented. The message always contains `ERR_REQUIRE_ESM`.
+    #[error("cannot require() ECMAScript module `{path}` in package `{package}`: ERR_REQUIRE_ESM")]
+    RequireEsm {
+        /// Package that contained the ESM file.
+        package: String,
+        /// Package-relative path that was ESM.
+        path: String,
+    },
 }
 
 /// Resolved internal file inside a package `.tree`.
@@ -222,6 +302,77 @@ impl ExportsResolver {
     ) -> Result<ResolvedPackageFile, ExportsError> {
         classify_tree_file(tree, cas, pkg_name, rel_path)
     }
+
+    /// Resolves a package entry the same way as [`Self::resolve_package_entry`],
+    /// but under `mode`.
+    ///
+    /// [`ResolveMode::EsmOnly`] calls [`Self::resolve_package_entry`] and only
+    /// adds tree metadata, so `--no-npm-cjs` keeps the historical errors.
+    pub fn resolve_package_target(
+        tree: &PackageTree,
+        cas: &CasStore,
+        pkg_json: &PackageJson,
+        pkg_name: &str,
+        subpath: Option<&str>,
+        mode: ResolveMode,
+    ) -> Result<ResolvedNpmTarget, ExportsError> {
+        if mode == ResolveMode::EsmOnly {
+            let file = Self::resolve_package_entry(tree, cas, pkg_json, pkg_name, subpath)?;
+            return target_from_esm_file(tree, pkg_name, file);
+        }
+        cjs_mode::resolve_package_target(tree, cas, pkg_json, pkg_name, subpath, mode)
+    }
+
+    /// Classifies `rel_path` inside `tree`.
+    ///
+    /// `probe` is ignored for [`ResolveMode::EsmOnly`] (always exact). For
+    /// [`ResolveMode::EsmWithCjs`], callers pass `probe = false` for relative
+    /// imports and `probe = true` only for a legacy `main` that was not an
+    /// exact tree key. [`ResolveMode::CjsRequire`] probes relative, subpath,
+    /// and legacy-main targets.
+    pub fn classify_npm_path(
+        tree: &PackageTree,
+        cas: &CasStore,
+        pkg_name: &str,
+        rel_path: &str,
+        mode: ResolveMode,
+        probe: bool,
+    ) -> Result<ResolvedNpmTarget, ExportsError> {
+        if mode == ResolveMode::EsmOnly {
+            let file = Self::classify_file(tree, cas, pkg_name, rel_path)?;
+            return target_from_esm_file(tree, pkg_name, file);
+        }
+        cjs_mode::classify_npm_path(tree, cas, pkg_name, rel_path, mode, probe)
+    }
+
+    /// Resolves a `#...` import under `mode`.
+    ///
+    /// [`ResolveMode::EsmOnly`] is not used here; callers keep
+    /// [`Self::resolve_package_import`] for the historical ESM path.
+    pub fn resolve_package_import_target(
+        tree: &PackageTree,
+        cas: &CasStore,
+        pkg_json: &PackageJson,
+        pkg_name: &str,
+        specifier: &str,
+        mode: ResolveMode,
+    ) -> Result<NpmImportTarget, ExportsError> {
+        cjs_mode::resolve_package_import_target(tree, cas, pkg_json, pkg_name, specifier, mode)
+    }
+}
+
+/// `#imports` target classified for a confined CJS resolve mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NpmImportTarget {
+    /// Internal file inside the same package tree.
+    Internal(ResolvedNpmTarget),
+    /// Declared external package (`dep` or `dep/sub`).
+    External {
+        /// External package name.
+        name: PackageName,
+        /// Optional exported subpath.
+        subpath: Option<String>,
+    },
 }
 
 fn resolve_import_impl(
@@ -488,10 +639,45 @@ fn resolve_map_lookup(
     match_key: &str,
     require_dot_slash_target: bool,
 ) -> Result<Option<String>, ExportsError> {
+    resolve_map_lookup_with(
+        map,
+        pkg_name,
+        match_key,
+        require_dot_slash_target,
+        ACTIVE_CONDITIONS,
+    )
+}
+
+fn resolve_map_lookup_with(
+    map: &IndexMap<String, ExportsField>,
+    pkg_name: &str,
+    match_key: &str,
+    require_dot_slash_target: bool,
+    conditions: &[&str],
+) -> Result<Option<String>, ExportsError> {
+    match resolve_map_lookup_outcome(
+        map,
+        pkg_name,
+        match_key,
+        require_dot_slash_target,
+        conditions,
+    )? {
+        TargetOutcome::Found(found) => Ok(Some(found)),
+        TargetOutcome::ExplicitNull | TargetOutcome::NoMatch => Ok(None),
+    }
+}
+
+fn resolve_map_lookup_outcome(
+    map: &IndexMap<String, ExportsField>,
+    pkg_name: &str,
+    match_key: &str,
+    require_dot_slash_target: bool,
+    conditions: &[&str],
+) -> Result<TargetOutcome, ExportsError> {
     if !match_key.contains('*')
         && let Some(exact) = map.get(match_key)
     {
-        return resolve_target(exact, pkg_name, None, require_dot_slash_target);
+        return resolve_target_outcome(exact, pkg_name, None, require_dot_slash_target, conditions);
     }
 
     let mut best: Option<(&str, &str, &ExportsField, &str)> = None;
@@ -535,14 +721,15 @@ fn resolve_map_lookup(
                 reason: "wildcard match contains traversal or `node_modules`".to_owned(),
             });
         }
-        return resolve_target(
+        return resolve_target_outcome(
             target_field,
             pkg_name,
             Some(submatch),
             require_dot_slash_target,
+            conditions,
         );
     }
-    Ok(None)
+    Ok(TargetOutcome::NoMatch)
 }
 
 enum TargetOutcome {
@@ -557,7 +744,13 @@ fn resolve_target(
     pattern_match: Option<&str>,
     require_dot_slash: bool,
 ) -> Result<Option<String>, ExportsError> {
-    match resolve_target_outcome(target, pkg_name, pattern_match, require_dot_slash)? {
+    match resolve_target_outcome(
+        target,
+        pkg_name,
+        pattern_match,
+        require_dot_slash,
+        ACTIVE_CONDITIONS,
+    )? {
         TargetOutcome::Found(s) => Ok(Some(s)),
         TargetOutcome::ExplicitNull | TargetOutcome::NoMatch => Ok(None),
     }
@@ -568,6 +761,7 @@ fn resolve_target_outcome(
     pkg_name: &str,
     pattern_match: Option<&str>,
     require_dot_slash: bool,
+    conditions: &[&str],
 ) -> Result<TargetOutcome, ExportsError> {
     match target {
         ExportsField::Null => Ok(TargetOutcome::ExplicitNull),
@@ -587,7 +781,13 @@ fn resolve_target_outcome(
         }
         ExportsField::Array(items) => {
             for item in items {
-                match resolve_target_outcome(item, pkg_name, pattern_match, require_dot_slash) {
+                match resolve_target_outcome(
+                    item,
+                    pkg_name,
+                    pattern_match,
+                    require_dot_slash,
+                    conditions,
+                ) {
                     Ok(TargetOutcome::Found(found)) => return Ok(TargetOutcome::Found(found)),
                     Ok(TargetOutcome::ExplicitNull | TargetOutcome::NoMatch)
                     | Err(ExportsError::InvalidTarget { .. }) => continue,
@@ -599,12 +799,13 @@ fn resolve_target_outcome(
         ExportsField::Object(conds) => {
             // Preserve exact JSON manifest key insertion order.
             for (cond, sub_target) in conds {
-                if ACTIVE_CONDITIONS.contains(&cond.as_str()) {
+                if conditions.contains(&cond.as_str()) {
                     match resolve_target_outcome(
                         sub_target,
                         pkg_name,
                         pattern_match,
                         require_dot_slash,
+                        conditions,
                     )? {
                         TargetOutcome::Found(found) => return Ok(TargetOutcome::Found(found)),
                         TargetOutcome::ExplicitNull => return Ok(TargetOutcome::ExplicitNull),
@@ -658,6 +859,27 @@ fn resolve_legacy_fallback(
     })
 }
 
+fn target_from_esm_file(
+    tree: &PackageTree,
+    pkg_name: &str,
+    file: ResolvedPackageFile,
+) -> Result<ResolvedNpmTarget, ExportsError> {
+    let entry = tree
+        .get_file(&file.rel_path)
+        .ok_or_else(|| ExportsError::MissingTargetFile {
+            package: pkg_name.to_owned(),
+            target: file.rel_path.clone(),
+        })?;
+    Ok(ResolvedNpmTarget {
+        is_cjs_extension: cjs_mode::is_cjs_extension(&file.rel_path),
+        rel_path: file.rel_path,
+        load_kind: NpmLoadKind::Esm(file.format),
+        package_type: file.package_type,
+        sha256: entry.sha256.clone(),
+        size: entry.size,
+    })
+}
+
 fn normalize_target_rel(
     pkg_name: &str,
     full_target: &str,
@@ -668,4 +890,278 @@ fn normalize_target_rel(
         target: full_target.to_owned(),
         reason: err.to_string(),
     })
+}
+
+#[cfg(test)]
+mod cjs_tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::cas::CasStore;
+    use crate::tarball::{PackageTree, TreeFileEntry};
+
+    struct Store {
+        _tmp: tempfile::TempDir,
+        cas: CasStore,
+        tree: PackageTree,
+    }
+
+    impl Store {
+        fn new(files: &[(&str, &str)]) -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let cas = CasStore::new(tmp.path());
+            let mut map = BTreeMap::new();
+            for (path, body) in files {
+                let digest = cas.write_verified(body.as_bytes()).unwrap();
+                map.insert(
+                    (*path).to_owned(),
+                    TreeFileEntry {
+                        sha256: digest.sha256,
+                        size: digest.size,
+                    },
+                );
+            }
+            Self {
+                _tmp: tmp,
+                cas,
+                tree: PackageTree {
+                    version: 1,
+                    integrity: "sha512-test".to_owned(),
+                    files: map,
+                    skipped_native: Vec::new(),
+                    has_binding_gyp: false,
+                    tree_sha256: String::new(),
+                },
+            }
+        }
+    }
+
+    fn pkg(json: &str) -> PackageJson {
+        PackageJson::parse_str(json).unwrap()
+    }
+
+    fn resolve(
+        store: &Store,
+        json: &PackageJson,
+        subpath: Option<&str>,
+        mode: ResolveMode,
+    ) -> Result<ResolvedNpmTarget, ExportsError> {
+        ExportsResolver::resolve_package_target(
+            &store.tree,
+            &store.cas,
+            json,
+            "demo",
+            subpath,
+            mode,
+        )
+    }
+
+    #[test]
+    fn esm_only_still_rejects_cjs_and_extensionless_main() {
+        let store = Store::new(&[
+            ("package.json", r#"{"type":"commonjs"}"#),
+            ("index.js", "module.exports = 1;\n"),
+            ("index.cjs", "module.exports = 1;\n"),
+        ]);
+        let json = pkg(r#"{"name":"demo","main":"./index"}"#);
+        assert!(matches!(
+            resolve(&store, &json, None, ResolveMode::EsmOnly),
+            Err(ExportsError::MissingTargetFile { .. })
+        ));
+        let exact = pkg(r#"{"name":"demo","main":"./index.cjs"}"#);
+        assert!(matches!(
+            resolve(&store, &exact, None, ResolveMode::EsmOnly),
+            Err(ExportsError::UnsupportedModuleFormat { .. })
+        ));
+    }
+
+    #[test]
+    fn dual_package_and_require_only_fallback() {
+        let store = Store::new(&[
+            ("package.json", r#"{"type":"commonjs"}"#),
+            ("esm/index.mjs", "export const esm = 1;\n"),
+            ("cjs/index.cjs", "exports.cjs = 1;\n"),
+            ("only.cjs", "exports.only = 1;\n"),
+        ]);
+        let dual = pkg(
+            r#"{"name":"demo","exports":{".":{"import":"./esm/index.mjs","require":"./cjs/index.cjs"}}}"#,
+        );
+        let esm = resolve(&store, &dual, None, ResolveMode::EsmWithCjs).unwrap();
+        assert_eq!(esm.rel_path, "esm/index.mjs");
+        assert_eq!(
+            esm.load_kind,
+            vaeljs_module_policy::NpmLoadKind::Esm(ModuleFormat::JavaScript)
+        );
+        assert!(!esm.allows_esm_syntax_promotion());
+        let cjs = resolve(&store, &dual, None, ResolveMode::CjsRequire).unwrap();
+        assert_eq!(cjs.rel_path, "cjs/index.cjs");
+        assert!(cjs.is_cjs_extension);
+        assert!(!cjs.allows_esm_syntax_promotion());
+
+        let require_only = pkg(r#"{"name":"demo","exports":{".":{"require":"./only.cjs"}}}"#);
+        assert!(matches!(
+            ExportsResolver::resolve_package_entry(
+                &store.tree,
+                &store.cas,
+                &require_only,
+                "demo",
+                None
+            ),
+            Err(ExportsError::PackagePathNotExported { .. })
+        ));
+        let fallen = resolve(&store, &require_only, None, ResolveMode::EsmWithCjs).unwrap();
+        assert_eq!(fallen.rel_path, "only.cjs");
+        assert!(matches!(
+            resolve(&store, &require_only, None, ResolveMode::CjsRequire),
+            Ok(target) if target.rel_path == "only.cjs"
+        ));
+    }
+
+    #[test]
+    fn explicit_import_null_does_not_fall_back_to_require() {
+        let store = Store::new(&[("index.cjs", "exports.x = 1;\n")]);
+        let json = pkg(r#"{"exports":{".":{"import":null,"require":"./index.cjs"}}}"#);
+        assert!(matches!(
+            resolve(&store, &json, None, ResolveMode::EsmWithCjs),
+            Err(ExportsError::PackagePathNotExported { .. })
+        ));
+        assert_eq!(
+            resolve(&store, &json, None, ResolveMode::CjsRequire)
+                .unwrap()
+                .rel_path,
+            "index.cjs"
+        );
+    }
+
+    #[test]
+    fn extensionless_main_is_probed_only_when_cjs_enabled() {
+        let store = Store::new(&[
+            ("package.json", r#"{"name":"ms"}"#),
+            ("index.js", "module.exports = 1;\n"),
+        ]);
+        let json = pkg(r#"{"name":"ms","main":"./index"}"#);
+        let esm = resolve(&store, &json, None, ResolveMode::EsmWithCjs).unwrap();
+        assert_eq!(esm.rel_path, "index.js");
+        assert!(esm.allows_esm_syntax_promotion());
+        assert_eq!(esm.load_kind, vaeljs_module_policy::NpmLoadKind::CommonJs);
+        assert_eq!(
+            resolve(&store, &json, None, ResolveMode::CjsRequire)
+                .unwrap()
+                .rel_path,
+            "index.js"
+        );
+    }
+
+    #[test]
+    fn require_of_esm_is_err_require_esm_and_node_is_rejected() {
+        let mut store = Store::new(&[
+            ("package.json", r#"{"type":"module"}"#),
+            ("index.mjs", "export const x = 1;\n"),
+            ("mod.js", "export const y = 1;\n"),
+            ("addon.node", "not-a-real-addon"),
+        ]);
+        store.tree.skipped_native.push("addon.node".to_owned());
+        let mjs = pkg(r#"{"name":"demo","exports":"./index.mjs"}"#);
+        let err = resolve(&store, &mjs, None, ResolveMode::CjsRequire).unwrap_err();
+        assert!(err.to_string().contains("ERR_REQUIRE_ESM"), "{err}");
+        let typed = pkg(r#"{"name":"demo","exports":"./mod.js"}"#);
+        let typed_err = resolve(&store, &typed, None, ResolveMode::CjsRequire).unwrap_err();
+        assert!(
+            typed_err.to_string().contains("ERR_REQUIRE_ESM"),
+            "{typed_err}"
+        );
+        let native = pkg(r#"{"name":"demo","exports":"./addon.node"}"#);
+        assert!(matches!(
+            resolve(&store, &native, None, ResolveMode::CjsRequire),
+            Err(ExportsError::ExcludedNativeBinary { .. })
+        ));
+        assert!(matches!(
+            ExportsResolver::classify_npm_path(
+                &store.tree,
+                &store.cas,
+                "demo",
+                "missing.node",
+                ResolveMode::CjsRequire,
+                true
+            ),
+            Err(ExportsError::ExcludedNativeBinary { .. })
+        ));
+    }
+
+    #[test]
+    fn subdirectory_package_type_and_directory_main_probe() {
+        let store = Store::new(&[
+            ("package.json", r#"{"type":"commonjs"}"#),
+            ("dist/esm/package.json", r#"{"type":"module"}"#),
+            ("dist/esm/index.js", "export const esm = 1;\n"),
+            ("dist/cjs/package.json", r#"{"type":"commonjs"}"#),
+            ("dist/cjs/index.js", "exports.cjs = 1;\n"),
+            ("lib/package.json", r#"{"main":"./entry"}"#),
+            ("lib/entry.js", "exports.entry = 1;\n"),
+        ]);
+        let json = pkg(r#"{"name":"demo"}"#);
+        let esm_err = ExportsResolver::classify_npm_path(
+            &store.tree,
+            &store.cas,
+            "demo",
+            "dist/esm/index.js",
+            ResolveMode::CjsRequire,
+            true,
+        )
+        .unwrap_err();
+        assert!(esm_err.to_string().contains("ERR_REQUIRE_ESM"), "{esm_err}");
+        let cjs = ExportsResolver::classify_npm_path(
+            &store.tree,
+            &store.cas,
+            "demo",
+            "dist/cjs/index.js",
+            ResolveMode::CjsRequire,
+            true,
+        )
+        .unwrap();
+        assert_eq!(cjs.package_type, PackageType::CommonJs);
+        assert!(cjs.allows_esm_syntax_promotion());
+        let probed = ExportsResolver::classify_npm_path(
+            &store.tree,
+            &store.cas,
+            "demo",
+            "lib",
+            ResolveMode::CjsRequire,
+            true,
+        )
+        .unwrap();
+        assert_eq!(probed.rel_path, "lib/entry.js");
+        assert!(
+            ExportsResolver::classify_npm_path(
+                &store.tree,
+                &store.cas,
+                "demo",
+                "lib",
+                ResolveMode::EsmWithCjs,
+                false
+            )
+            .is_err(),
+            "EsmWithCjs relative import must not probe"
+        );
+        let _ = json;
+    }
+
+    #[test]
+    fn json_load_kind_and_cjs_subpath_probe() {
+        let store = Store::new(&[
+            ("data.json", "{\"ok\":true}\n"),
+            ("util.js", "exports.u = 1;\n"),
+        ]);
+        let json = pkg(r#"{"name":"demo","exports":"./data.json"}"#);
+        let loaded = resolve(&store, &json, None, ResolveMode::EsmWithCjs).unwrap();
+        assert_eq!(loaded.load_kind, vaeljs_module_policy::NpmLoadKind::Json);
+        let no_exports = pkg(r#"{"name":"demo"}"#);
+        let util = resolve(&store, &no_exports, Some("util"), ResolveMode::CjsRequire).unwrap();
+        assert_eq!(util.rel_path, "util.js");
+        assert!(matches!(
+            resolve(&store, &no_exports, Some("util"), ResolveMode::EsmWithCjs),
+            Err(ExportsError::MissingTargetFile { .. }
+                | ExportsError::UnsupportedModuleFormat { .. })
+        ));
+    }
 }

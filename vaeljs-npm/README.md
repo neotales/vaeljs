@@ -78,7 +78,7 @@ fn main() -> Result<(), vaeljs_npm::CasError> {
 * **Zero `node_modules`:** Packages never materialize onto the workspace or host filesystem by package name. Resolved modules receive peer-context-isolated virtual URLs of the form `npm://<registry_host>/<pkg>/<version>/<ctx>/<rel_path>`.
 * **Content-verified CAS execution:** Extracted files live in `cas/sha256/<aa>/<bb>/<digest>` (`0444` on Unix), indexed by canonical `.tree` manifests (`npm/<origin>/trees/sha512-<hex>.tree`). Every read opens with `O_NOFOLLOW` on Unix (and `FILE_FLAG_OPEN_REPARSE_POINT` plus `FILE_ATTRIBUTE_REPARSE_POINT` checks on Windows), verifies `fstat` regular-file metadata and exact byte length, verifies SHA-256 in memory, and returns owned `Vec<u8>`.
 * **Zero auto-install scripts & native addons:** Lifecycle hooks (`preinstall`, `install`, `postinstall`, `prepare`, etc.) are audited into `ScriptAudit` and never executed. Native binaries (`.node`, `.dll`, `.so`, `.so.<version>`, `.dylib`, `.exe`, `.wasm`) are excluded from CAS.
-* **Strict ESM only:** `exports` and `#imports` preserve JSON manifest key insertion order with active conditions fixed to `["import", "default"]`. Every module file is classified via `vaeljs_module_policy::package_module_format` using the nearest `package.json` `"type"` inside `.tree`.
+* **ESM by default, confined CJS opt-in at resolve time:** `exports` and `#imports` preserve JSON manifest key insertion order. The historical path (`ResolveMode::EsmOnly`, `--no-npm-cjs`) keeps active conditions `["import", "default"]` and classifies every file via `vaeljs_module_policy::package_module_format`. `ResolveMode::EsmWithCjs` / `CjsRequire` classify with `npm_load_kind` and probe extensions only inside the package `.tree` (never the host filesystem).
 * **Project `package.json` bare imports:** `ProjectPackageResolver` maps declared `dependencies`, `optionalDependencies`, `#imports`, and package self-reference into `npm:` graph roots or local project files without `node_modules` and without intercepting `vael:` or `node:` built-ins.
 
 ### Modules
@@ -100,9 +100,9 @@ fn main() -> Result<(), vaeljs_npm::CasError> {
 
 ## Limitations
 
-* **Strict ESM only:** CommonJS `.js` files (without `"type": "module"`), `.cjs`, `.node`, `.dll`, `.so`, `.dylib`, `.exe`, `.wasm`, and non-empty `bundledDependencies` / `bundleDependencies` fail closed.
+* **ESM path unchanged:** `ResolveMode::EsmOnly` still rejects CommonJS `.js` files (without `"type": "module"`), `.cjs`, `.json`, `.node`, `.dll`, `.so`, `.dylib`, `.exe`, `.wasm`, and non-empty `bundledDependencies` / `bundleDependencies`. Confined CJS is `ResolveMode::EsmWithCjs` or `CjsRequire` and still rejects `.node` and host paths.
 * **No lifecycle script execution:** Packages that rely on `install`/`postinstall` codegen or native compilation will not execute hooks (`ScriptAudit` records ignored hooks).
-* **Active conditions fixed:** Only `["import", "default"]` conditions are matched in `exports` and `#imports`.
+* **Conditions:** `EsmOnly` matches only `["import", "default"]`. `EsmWithCjs` retries `["require", "default"]` only when that set misses. `CjsRequire` never matches `"import"`. `"node"` is not an active condition.
 
 ## Verification
 

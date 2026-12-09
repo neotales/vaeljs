@@ -108,11 +108,12 @@ assert!(!js.contains(": number"));
 | --- | --- | --- |
 | `test-glob` | No | `vaeljs_module_policy::test_glob::expand` deterministic case-sensitive test-file globbing (`glob`) |
 | `typescript` | No | `vaeljs_module_policy::typescript::strip` erasable TypeScript stripping preserving line/column positions (`deno_ast`, `url`) |
+| `cjs-exports` | No | `extract_cjs_named_exports` / `looks_like_esm_syntax` via `deno_ast::parse_script` / `parse_module`. Facade rendering does not need this feature |
 
 ## Limitations
 
 * **Name-only classification:** `module_format` and `package_module_format` inspect file names only and do not open files. Extensionless files are treated as JavaScript at the top level (`module_format`) but rejected inside packages (`package_module_format`).
-* **Strict ESM only:** `.cjs`, `.cts`, `.d.ts`/`.d.mts`/`.d.vts`/`.d.cts`, `.tsx`/`.jsx`, `.json`, `.wasm`, and `.node` fail closed. `.js`/`.mjs`/`.vjs` (ECMAScript) and `.ts`/`.mts`/`.vts` (erasable TypeScript) are supported.
+* **Strict ESM contract:** `module_format` and `package_module_format` still reject `.cjs`, `.cts`, `.d.ts`/`.d.mts`/`.d.vts`/`.d.cts`, `.tsx`/`.jsx`, `.json`, `.wasm`, and `.node`. `npm_load_kind` is the separate `npm:` classifier that accepts confined `.cjs`, `.json`, and untyped `.js`.
 * **Erasable TypeScript only (`typescript` feature):** Type stripping does not type-check and rejects non-erasable constructs (`enum`, `namespace`, parameter properties, `import = require(...)`, `export = ...`, angle-bracket assertions).
 
 ## Verification

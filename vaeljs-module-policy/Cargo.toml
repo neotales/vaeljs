@@ -21,6 +21,10 @@ test-glob = ["dep:glob"]
 # Erasable TypeScript stripping shared by `vaeljs-core` (V8) and `vaeljs-lite-core`
 # (QuickJS). Off by default so default `vaeljs-module-policy` has zero dependencies.
 typescript = ["dep:deno_ast", "dep:url"]
+# Static CommonJS named-export walk shared by the V8 and QuickJS loaders.
+# Off by default so `vaeljs-module-policy` still has zero dependencies.
+# Rendering facades does not require this feature.
+cjs-exports = ["dep:deno_ast"]
 
 [dependencies]
 deno_ast = { workspace = true, optional = true }

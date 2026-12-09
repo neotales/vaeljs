@@ -60,7 +60,7 @@ pub mod url;
 pub mod zlib;
 
 pub use error::{NodeCoreError, NodeCoreErrorCode};
-pub use helpers::NODE_COMPAT_FACTORY_SOURCE;
+pub use helpers::{NODE_COMPAT_FACTORY_SOURCE, NPM_CJS_RUNTIME_SOURCE};
 pub use vaeljs_std::crypto;
 pub use vaeljs_std::fs;
 

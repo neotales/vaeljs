@@ -181,6 +181,32 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
 "#,
 );
 
+/// Shared CommonJS runtime evaluated by both engines for confined `npm:`
+/// `require()` and the Phase 2b local entrypoint.
+///
+/// This is not part of [`NODE_COMPAT_FACTORY_SOURCE`]. The factory stays free
+/// of `globalThis`. This script receives `globalThis` only as the `global`
+/// parameter of the wrapper and does not install `Buffer`, `process`, or
+/// timers on it.
+///
+/// # Host contract
+///
+/// The factory is `(cjsHost, getBuiltinModule) => runtime`.
+///
+/// - `cjsHost.resolveCjs(parentId, specifier)` returns
+///   `{ kind: "builtin" | "cjs" | "json", id, dirname? }`.
+///   `builtin.id` is canonical `node:...`. Unshipped builtins and
+///   `ERR_REQUIRE_ESM` are thrown by the host (or, for a builtin the predicate
+///   accepted but this isolate did not ship, by this script as `ERR_UNSUPPORTED`).
+/// - `cjsHost.loadCjsSource(id)` returns a UTF-8 string. The Rust side caps
+///   the read at 16 MiB.
+/// - `cjsHost.canCreateRequire(filename)` returns
+///   `{ allowed, parentId?, dirname? }`. `allowed: false` means user scripts
+///   cannot `require`.
+/// - `getBuiltinModule` is `process.getBuiltinModule`. Missing modules yield
+///   `undefined`; the wrapper then passes `undefined` for that binding.
+pub const NPM_CJS_RUNTIME_SOURCE: &str = include_str!("js/npm_cjs.js");
+
 /// Default maximum file size read by `node:fs` `readFileSync` / `promises.readFile` (`64 MiB`).
 pub const DEFAULT_MAX_FS_READ_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -366,6 +392,15 @@ mod tests {
         assert!(src.starts_with("(host) =>"));
         assert!(src.ends_with('}'));
         assert!(!src.contains("globalThis"));
+        assert!(!NPM_CJS_RUNTIME_SOURCE.trim().is_empty());
+        assert!(NPM_CJS_RUNTIME_SOURCE.contains("requireNpm"));
+        assert!(NPM_CJS_RUNTIME_SOURCE.contains("requireNpmJson"));
+        assert!(NPM_CJS_RUNTIME_SOURCE.contains("createRequireForParent"));
+        assert!(NPM_CJS_RUNTIME_SOURCE.contains("runLocalCjsFile"));
+        assert!(NPM_CJS_RUNTIME_SOURCE.contains("MAX_REQUIRE_DEPTH = 64"));
+        assert!(!NPM_CJS_RUNTIME_SOURCE.contains("globalThis.Buffer"));
+        assert!(!NPM_CJS_RUNTIME_SOURCE.contains("globalThis.process"));
+        assert!(!NPM_CJS_RUNTIME_SOURCE.contains("globalThis.setTimeout"));
         for specifier in crate::canonical::SUPPORTED_NODE_MODULES {
             assert!(
                 src.contains(&format!("\"{specifier}\"")),

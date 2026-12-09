@@ -8,10 +8,13 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use url::Url;
-use vaeljs_module_policy::{ModuleFormat, PackageType, package_module_format};
+use vaeljs_module_policy::{ModuleFormat, NpmLoadKind, PackageType, package_module_format};
 
 use crate::cas::{CasError, CasStore, read_bounded_regular_file, sha256_hex};
-use crate::exports::{ExportsError, ExportsResolver, nearest_project_package_type};
+use crate::exports::{
+    ExportsError, ExportsResolver, NpmImportTarget, ResolveMode, ResolvedNpmTarget,
+    nearest_project_package_type,
+};
 use crate::lockfile::{LockedPackage, Lockfile, LockfileError};
 use crate::npmrc::{NpmrcConfig, NpmrcError};
 use crate::package_json::{
@@ -20,8 +23,8 @@ use crate::package_json::{
 };
 use crate::semver::{NpmRange, NpmVersion, SemverError, VersionConstraint};
 use crate::specifier::{
-    NpmSpecifier, PackageName, SpecifierError, build_virtual_url, parse_virtual_url,
-    split_bare_package_specifier, validate_subpath,
+    NpmSpecifier, PackageName, ParsedVirtualUrl, SpecifierError, build_virtual_url,
+    has_windows_drive_prefix, parse_virtual_url, split_bare_package_specifier, validate_subpath,
 };
 use crate::tarball::{NpmLimits, PackageTree, TarballError, TarballIngestor, parse_sha512_sri};
 
@@ -578,6 +581,65 @@ pub struct LoadedNpmModule {
     pub package_type: PackageType,
 }
 
+/// Verified `npm://` file plus the load kind the engine loader should use.
+///
+/// Phase 2B: call [`NpmResolvedFile::allows_esm_syntax_promotion`] before
+/// `looks_like_esm_syntax`. That is true only for CommonJS `.js`, never `.cjs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NpmResolvedFile {
+    /// Canonical virtual `npm://` URL.
+    pub url: Url,
+    /// Normalized package-relative path.
+    pub rel_path: String,
+    /// CAS SHA-256 of the file bytes.
+    pub sha256: String,
+    /// Exact byte length recorded in the package tree.
+    pub size: u64,
+    /// ESM, CommonJS, or JSON.
+    pub load_kind: NpmLoadKind,
+    /// Nearest `package.json` `"type"`.
+    pub package_type: PackageType,
+    /// True when the extension is `.cjs`. Loaders must not syntax-promote these.
+    pub is_cjs_extension: bool,
+}
+
+impl NpmResolvedFile {
+    /// Whether Phase 2B may run `looks_like_esm_syntax` on this file.
+    #[must_use]
+    pub fn allows_esm_syntax_promotion(&self) -> bool {
+        matches!(self.load_kind, NpmLoadKind::CommonJs) && !self.is_cjs_extension
+    }
+}
+
+/// Outcome of [`ResolvedNpmGraph::resolve_from_npm_referrer_with_cjs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NpmResolveOutcome {
+    /// Resolved to a file inside the npm graph.
+    NpmModule(NpmResolvedFile),
+    /// Canonical `vael:*` built-in. Never intercepted.
+    VaelBuiltin(String),
+    /// Canonical `node:*` built-in. The loader checks whether it is shipped.
+    NodeBuiltin(String),
+}
+
+/// Outcome of [`ResolvedNpmGraph::resolve_cjs_specifier`].
+///
+/// Bare Node built-ins (`"fs"`, `"fs/promises"`) are not known here:
+/// `vaeljs-npm` does not depend on `vaeljs-node-core`. Phase 2B must call
+/// [`ResolvedNpmGraph::resolve_cjs_specifier_with_builtins`] with
+/// `vaeljs_node_core::canonical::is_known_bare_node_module`, or check that
+/// predicate before calling [`ResolvedNpmGraph::resolve_cjs_specifier`].
+/// `node:`-prefixed specifiers are returned as [`NpmCjsTarget::NodeBuiltin`]
+/// without a shipped-module check; the host throws `ERR_UNSUPPORTED` for
+/// unshipped names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NpmCjsTarget {
+    /// Confined package file.
+    File(NpmResolvedFile),
+    /// Canonical `node:` specifier. `id` always starts with `node:`.
+    NodeBuiltin(String),
+}
+
 /// Outcome of resolving an import specifier from inside an `npm://` referrer module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NpmReferrerResolution {
@@ -866,6 +928,115 @@ impl ResolvedNpmGraph {
         Ok(NpmReferrerResolution::NpmUrl(url))
     }
 
+    /// Resolves `specifier` from an `npm://` referrer.
+    ///
+    /// `allow_cjs == false` is [`Self::resolve_from_npm_referrer`] plus file
+    /// metadata (`--no-npm-cjs`). `allow_cjs == true` uses
+    /// [`ResolveMode::EsmWithCjs`]: `import`/`default`, then `require`/`default`
+    /// only on a condition miss, legacy-`main` extension probe, and
+    /// [`npm_load_kind`](vaeljs_module_policy::npm_load_kind). Relative
+    /// `import "./foo"` stays exact.
+    pub fn resolve_from_npm_referrer_with_cjs(
+        &self,
+        referrer: &Url,
+        specifier: &str,
+        allow_cjs: bool,
+    ) -> Result<NpmResolveOutcome, ResolverError> {
+        if !allow_cjs {
+            return match self.resolve_from_npm_referrer(referrer, specifier)? {
+                NpmReferrerResolution::NpmUrl(url) => {
+                    Ok(NpmResolveOutcome::NpmModule(self.file_for_url(&url)?))
+                }
+                NpmReferrerResolution::VaelBuiltin(spec) => {
+                    Ok(NpmResolveOutcome::VaelBuiltin(spec))
+                }
+                NpmReferrerResolution::NodeBuiltin(spec) => {
+                    Ok(NpmResolveOutcome::NodeBuiltin(spec))
+                }
+            };
+        }
+        self.resolve_npm_referrer_allowing_cjs(referrer, specifier)
+    }
+
+    /// Confined `require()` from `parent`, which must be an `npm://` URL in
+    /// this graph.
+    ///
+    /// Does not treat bare names as Node built-ins. See
+    /// [`Self::resolve_cjs_specifier_with_builtins`].
+    pub fn resolve_cjs_specifier(
+        &self,
+        parent: &Url,
+        specifier: &str,
+    ) -> Result<NpmCjsTarget, ResolverError> {
+        self.resolve_cjs_specifier_with_builtins(parent, specifier, |_| false)
+    }
+
+    /// [`Self::resolve_cjs_specifier`], plus a caller-supplied bare-builtin
+    /// predicate.
+    ///
+    /// Phase 2B passes `vaeljs_node_core::canonical::is_known_bare_node_module`.
+    /// A `true` result becomes `node:<specifier>`. The predicate is not
+    /// consulted for `node:`-prefixed specifiers; those are returned as-is
+    /// with a canonical `node:` scheme. Unshipped names throw in the host,
+    /// not here.
+    pub fn resolve_cjs_specifier_with_builtins(
+        &self,
+        parent: &Url,
+        specifier: &str,
+        is_bare_node_builtin: impl Fn(&str) -> bool,
+    ) -> Result<NpmCjsTarget, ResolverError> {
+        if let Some(reason) = cjs_specifier_refusal(specifier) {
+            return Err(ResolverError::DisallowedImport {
+                referrer: parent.to_string(),
+                specifier: specifier.to_owned(),
+                reason: reason.to_owned(),
+            });
+        }
+        if has_scheme_prefix_ci(specifier, "node:") {
+            let Some(id) = canonical_node_specifier(specifier) else {
+                return Err(ResolverError::DisallowedImport {
+                    referrer: parent.to_string(),
+                    specifier: specifier.to_owned(),
+                    reason: "invalid node: specifier".to_owned(),
+                });
+            };
+            return Ok(NpmCjsTarget::NodeBuiltin(id));
+        }
+        if is_refused_cjs_scheme(specifier) {
+            return Err(ResolverError::DisallowedImport {
+                referrer: parent.to_string(),
+                specifier: specifier.to_owned(),
+                reason: "scheme is not allowed from confined require()".to_owned(),
+            });
+        }
+
+        let parsed_ref =
+            parse_virtual_url(parent).map_err(|err| ResolverError::DisallowedImport {
+                referrer: parent.to_string(),
+                specifier: specifier.to_owned(),
+                reason: err.to_string(),
+            })?;
+        let ref_pkg = self.package_for_identity(&parsed_ref)?;
+
+        if has_scheme_prefix_ci(specifier, "npm://") {
+            return self.resolve_cjs_virtual_url(parent, &parsed_ref, ref_pkg, specifier);
+        }
+        if specifier.starts_with("./")
+            || specifier.starts_with("../")
+            || specifier == "."
+            || specifier == ".."
+        {
+            return self.resolve_cjs_relative(parent, &parsed_ref, ref_pkg, specifier);
+        }
+        if specifier.starts_with('#') {
+            return self.resolve_cjs_hash_import(parent, ref_pkg, specifier);
+        }
+        if is_bare_node_builtin(specifier) {
+            return Ok(NpmCjsTarget::NodeBuiltin(format!("node:{specifier}")));
+        }
+        self.resolve_cjs_bare(parent, ref_pkg, specifier)
+    }
+
     /// Reads and content-verifies a resolved virtual `npm://` URL directly from
     /// [`CasStore`], returning owned bytes and strict ESM classification.
     pub fn load_module_verified(&self, url: &Url) -> Result<LoadedNpmModule, ResolverError> {
@@ -916,6 +1087,429 @@ impl ResolvedNpmGraph {
             package_type: classified.package_type,
         })
     }
+
+    fn resolve_npm_referrer_allowing_cjs(
+        &self,
+        referrer: &Url,
+        specifier: &str,
+    ) -> Result<NpmResolveOutcome, ResolverError> {
+        if has_scheme_prefix_ci(specifier, "vael:") {
+            return Ok(NpmResolveOutcome::VaelBuiltin(specifier.to_owned()));
+        }
+        if has_scheme_prefix_ci(specifier, "node:") {
+            return Ok(NpmResolveOutcome::NodeBuiltin(specifier.to_owned()));
+        }
+        let parsed_ref = parse_virtual_url(referrer)?;
+        let ref_pkg = self.package_for_identity(&parsed_ref)?;
+
+        if specifier.starts_with("./") || specifier.starts_with("../") {
+            let joined =
+                referrer
+                    .join(specifier)
+                    .map_err(|err| ResolverError::DisallowedImport {
+                        referrer: referrer.to_string(),
+                        specifier: specifier.to_owned(),
+                        reason: err.to_string(),
+                    })?;
+            let parsed_target =
+                parse_virtual_url(&joined).map_err(|err| ResolverError::DisallowedImport {
+                    referrer: referrer.to_string(),
+                    specifier: specifier.to_owned(),
+                    reason: err.to_string(),
+                })?;
+            if !parsed_ref.same_instance(&parsed_target) {
+                return Err(ResolverError::DisallowedImport {
+                    referrer: referrer.to_string(),
+                    specifier: specifier.to_owned(),
+                    reason: "relative import escaped package root".to_owned(),
+                });
+            }
+            let target = ExportsResolver::classify_npm_path(
+                &ref_pkg.tree,
+                &self.cas,
+                ref_pkg.name.as_str(),
+                &parsed_target.rel_path,
+                ResolveMode::EsmWithCjs,
+                false,
+            )?;
+            return Ok(NpmResolveOutcome::NpmModule(file_from_target(
+                ref_pkg, target,
+            )?));
+        }
+
+        if specifier.starts_with("npm://") {
+            let target_url =
+                Url::parse(specifier).map_err(|err| ResolverError::DisallowedImport {
+                    referrer: referrer.to_string(),
+                    specifier: specifier.to_owned(),
+                    reason: err.to_string(),
+                })?;
+            let parsed_target = parse_virtual_url(&target_url)?;
+            if !parsed_ref.same_instance(&parsed_target) {
+                return Err(ResolverError::DisallowedImport {
+                    referrer: referrer.to_string(),
+                    specifier: specifier.to_owned(),
+                    reason: "cross-package `npm://` URL imports are forbidden".to_owned(),
+                });
+            }
+            let target = ExportsResolver::classify_npm_path(
+                &ref_pkg.tree,
+                &self.cas,
+                ref_pkg.name.as_str(),
+                &parsed_target.rel_path,
+                ResolveMode::EsmWithCjs,
+                false,
+            )?;
+            return Ok(NpmResolveOutcome::NpmModule(file_from_target(
+                ref_pkg, target,
+            )?));
+        }
+
+        if specifier.starts_with('#') {
+            return self.resolve_hash_import(referrer, ref_pkg, specifier, ResolveMode::EsmWithCjs);
+        }
+
+        if specifier.starts_with('/') || specifier.contains(':') || specifier.contains('\\') {
+            return Err(ResolverError::DisallowedImport {
+                referrer: referrer.to_string(),
+                specifier: specifier.to_owned(),
+                reason: "scheme or absolute path is not allowed inside npm: packages".to_owned(),
+            });
+        }
+
+        let (dep_name, subpath) = split_bare_package_specifier(specifier)?;
+        if dep_name == ref_pkg.name && ref_pkg.package_json.exports.is_some() {
+            let file = self.resolve_instance_file(
+                &ref_pkg.instance_id,
+                subpath.as_deref(),
+                ResolveMode::EsmWithCjs,
+            )?;
+            return Ok(NpmResolveOutcome::NpmModule(file));
+        }
+        let target_id = ref_pkg.resolve_declared_dep(&dep_name).ok_or_else(|| {
+            ResolverError::DisallowedImport {
+                referrer: referrer.to_string(),
+                specifier: specifier.to_owned(),
+                reason: format!(
+                    "package `{dep_name}` is not declared in dependencies, optionalDependencies, or peerDependencies of `{}`",
+                    ref_pkg.name
+                ),
+            }
+        })?;
+        Ok(NpmResolveOutcome::NpmModule(self.resolve_instance_file(
+            target_id,
+            subpath.as_deref(),
+            ResolveMode::EsmWithCjs,
+        )?))
+    }
+
+    fn resolve_cjs_virtual_url(
+        &self,
+        parent: &Url,
+        parsed_ref: &ParsedVirtualUrl,
+        ref_pkg: &ResolvedNpmPackage,
+        specifier: &str,
+    ) -> Result<NpmCjsTarget, ResolverError> {
+        let target_url = Url::parse(specifier).map_err(|err| ResolverError::DisallowedImport {
+            referrer: parent.to_string(),
+            specifier: specifier.to_owned(),
+            reason: err.to_string(),
+        })?;
+        let parsed_target =
+            parse_virtual_url(&target_url).map_err(|err| ResolverError::DisallowedImport {
+                referrer: parent.to_string(),
+                specifier: specifier.to_owned(),
+                reason: err.to_string(),
+            })?;
+        if !parsed_ref.same_instance(&parsed_target) {
+            return Err(ResolverError::DisallowedImport {
+                referrer: parent.to_string(),
+                specifier: specifier.to_owned(),
+                reason: "cross-package `npm://` URL imports are forbidden".to_owned(),
+            });
+        }
+        let target = ExportsResolver::classify_npm_path(
+            &ref_pkg.tree,
+            &self.cas,
+            ref_pkg.name.as_str(),
+            &parsed_target.rel_path,
+            ResolveMode::CjsRequire,
+            true,
+        )?;
+        Ok(NpmCjsTarget::File(file_from_target(ref_pkg, target)?))
+    }
+
+    fn resolve_cjs_relative(
+        &self,
+        parent: &Url,
+        parsed_ref: &ParsedVirtualUrl,
+        ref_pkg: &ResolvedNpmPackage,
+        specifier: &str,
+    ) -> Result<NpmCjsTarget, ResolverError> {
+        let joined = parent
+            .join(specifier)
+            .map_err(|err| ResolverError::DisallowedImport {
+                referrer: parent.to_string(),
+                specifier: specifier.to_owned(),
+                reason: err.to_string(),
+            })?;
+        let parsed_target =
+            parse_virtual_url(&joined).map_err(|err| ResolverError::DisallowedImport {
+                referrer: parent.to_string(),
+                specifier: specifier.to_owned(),
+                reason: err.to_string(),
+            })?;
+        if !parsed_ref.same_instance(&parsed_target) {
+            return Err(ResolverError::DisallowedImport {
+                referrer: parent.to_string(),
+                specifier: specifier.to_owned(),
+                reason: "relative import escaped package root".to_owned(),
+            });
+        }
+        let target = ExportsResolver::classify_npm_path(
+            &ref_pkg.tree,
+            &self.cas,
+            ref_pkg.name.as_str(),
+            &parsed_target.rel_path,
+            ResolveMode::CjsRequire,
+            true,
+        )?;
+        Ok(NpmCjsTarget::File(file_from_target(ref_pkg, target)?))
+    }
+
+    fn resolve_cjs_hash_import(
+        &self,
+        parent: &Url,
+        ref_pkg: &ResolvedNpmPackage,
+        specifier: &str,
+    ) -> Result<NpmCjsTarget, ResolverError> {
+        match self.hash_import_target(parent, ref_pkg, specifier, ResolveMode::CjsRequire)? {
+            HashImport::File(file) => Ok(NpmCjsTarget::File(file)),
+            HashImport::External(file) => Ok(NpmCjsTarget::File(file)),
+        }
+    }
+
+    fn resolve_cjs_bare(
+        &self,
+        parent: &Url,
+        ref_pkg: &ResolvedNpmPackage,
+        specifier: &str,
+    ) -> Result<NpmCjsTarget, ResolverError> {
+        let (dep_name, subpath) = split_bare_package_specifier(specifier).map_err(|err| {
+            ResolverError::DisallowedImport {
+                referrer: parent.to_string(),
+                specifier: specifier.to_owned(),
+                reason: err.to_string(),
+            }
+        })?;
+        if dep_name == ref_pkg.name && ref_pkg.package_json.exports.is_some() {
+            return Ok(NpmCjsTarget::File(self.resolve_instance_file(
+                &ref_pkg.instance_id,
+                subpath.as_deref(),
+                ResolveMode::CjsRequire,
+            )?));
+        }
+        let target_id = ref_pkg.resolve_declared_dep(&dep_name).ok_or_else(|| {
+            ResolverError::DisallowedImport {
+                referrer: parent.to_string(),
+                specifier: specifier.to_owned(),
+                reason: format!(
+                    "package `{dep_name}` is not declared in dependencies, optionalDependencies, or peerDependencies of `{}`",
+                    ref_pkg.name
+                ),
+            }
+        })?;
+        Ok(NpmCjsTarget::File(self.resolve_instance_file(
+            target_id,
+            subpath.as_deref(),
+            ResolveMode::CjsRequire,
+        )?))
+    }
+
+    fn resolve_hash_import(
+        &self,
+        referrer: &Url,
+        ref_pkg: &ResolvedNpmPackage,
+        specifier: &str,
+        mode: ResolveMode,
+    ) -> Result<NpmResolveOutcome, ResolverError> {
+        match self.hash_import_target(referrer, ref_pkg, specifier, mode)? {
+            HashImport::File(file) | HashImport::External(file) => {
+                Ok(NpmResolveOutcome::NpmModule(file))
+            }
+        }
+    }
+
+    fn hash_import_target(
+        &self,
+        referrer: &Url,
+        ref_pkg: &ResolvedNpmPackage,
+        specifier: &str,
+        mode: ResolveMode,
+    ) -> Result<HashImport, ResolverError> {
+        let resolved = ExportsResolver::resolve_package_import_target(
+            &ref_pkg.tree,
+            &self.cas,
+            &ref_pkg.package_json,
+            ref_pkg.name.as_str(),
+            specifier,
+            mode,
+        )?;
+        match resolved {
+            NpmImportTarget::Internal(target) => {
+                Ok(HashImport::File(file_from_target(ref_pkg, target)?))
+            }
+            NpmImportTarget::External { name, subpath } => {
+                let target_id = ref_pkg.resolve_declared_dep(&name).ok_or_else(|| {
+                    ResolverError::DisallowedImport {
+                        referrer: referrer.to_string(),
+                        specifier: specifier.to_owned(),
+                        reason: format!(
+                            "external `#imports` target `{name}` was omitted or unresolved"
+                        ),
+                    }
+                })?;
+                Ok(HashImport::External(self.resolve_instance_file(
+                    target_id,
+                    subpath.as_deref(),
+                    mode,
+                )?))
+            }
+        }
+    }
+
+    fn resolve_instance_file(
+        &self,
+        instance_id: &str,
+        subpath: Option<&str>,
+        mode: ResolveMode,
+    ) -> Result<NpmResolvedFile, ResolverError> {
+        let pkg =
+            self.instances
+                .get(instance_id)
+                .ok_or_else(|| ResolverError::UnresolvedTarget {
+                    reason: format!("unknown package instance `{instance_id}`"),
+                })?;
+        let target = ExportsResolver::resolve_package_target(
+            &pkg.tree,
+            &self.cas,
+            &pkg.package_json,
+            pkg.name.as_str(),
+            subpath,
+            mode,
+        )?;
+        file_from_target(pkg, target)
+    }
+
+    fn package_for_identity(
+        &self,
+        parsed: &ParsedVirtualUrl,
+    ) -> Result<&ResolvedNpmPackage, ResolverError> {
+        let instance_id = self
+            .by_url_identity
+            .get(&(
+                parsed.registry_host.clone(),
+                parsed.name.clone(),
+                parsed.version.clone(),
+                parsed.ctx.clone(),
+            ))
+            .ok_or_else(|| ResolverError::UnresolvedTarget {
+                reason: format!(
+                    "referrer `npm://{}/{}/{}/{}/{}` is not in resolved graph",
+                    parsed.registry_host, parsed.name, parsed.version, parsed.ctx, parsed.rel_path
+                ),
+            })?;
+        Ok(&self.instances[instance_id])
+    }
+
+    #[cfg(test)]
+    fn insert_test_instance(&mut self, pkg: ResolvedNpmPackage) {
+        self.by_url_identity.insert(
+            (
+                pkg.registry_host.clone(),
+                pkg.name.clone(),
+                pkg.version.clone(),
+                pkg.ctx.clone(),
+            ),
+            pkg.instance_id.clone(),
+        );
+        self.instances.insert(pkg.instance_id.clone(), pkg);
+    }
+
+    fn file_for_url(&self, url: &Url) -> Result<NpmResolvedFile, ResolverError> {
+        let parsed = parse_virtual_url(url)?;
+        let pkg = self.package_for_identity(&parsed)?;
+        let target = ExportsResolver::classify_npm_path(
+            &pkg.tree,
+            &self.cas,
+            pkg.name.as_str(),
+            &parsed.rel_path,
+            ResolveMode::EsmOnly,
+            false,
+        )?;
+        file_from_target(pkg, target)
+    }
+}
+
+enum HashImport {
+    File(NpmResolvedFile),
+    External(NpmResolvedFile),
+}
+
+fn file_from_target(
+    pkg: &ResolvedNpmPackage,
+    target: ResolvedNpmTarget,
+) -> Result<NpmResolvedFile, ResolverError> {
+    Ok(NpmResolvedFile {
+        url: pkg.virtual_url(&target.rel_path)?,
+        rel_path: target.rel_path,
+        sha256: target.sha256,
+        size: target.size,
+        load_kind: target.load_kind,
+        package_type: target.package_type,
+        is_cjs_extension: target.is_cjs_extension,
+    })
+}
+
+fn cjs_specifier_refusal(specifier: &str) -> Option<&'static str> {
+    if specifier.is_empty() {
+        return Some("empty specifier is not allowed from confined require()");
+    }
+    if specifier.contains('\0') {
+        return Some("NUL byte is not allowed from confined require()");
+    }
+    if specifier.contains('\\') {
+        return Some("backslash is not allowed from confined require()");
+    }
+    if specifier.starts_with("//") {
+        return Some("UNC path is not allowed from confined require()");
+    }
+    if specifier.starts_with('/') || has_windows_drive_prefix(specifier) {
+        return Some("absolute path is not allowed from confined require()");
+    }
+    None
+}
+
+fn canonical_node_specifier(specifier: &str) -> Option<String> {
+    if !has_scheme_prefix_ci(specifier, "node:") {
+        return None;
+    }
+    let rest = &specifier["node:".len()..];
+    if rest.is_empty() || rest.contains('\0') || rest.contains('\\') {
+        return None;
+    }
+    Some(format!("node:{rest}"))
+}
+
+fn is_refused_cjs_scheme(specifier: &str) -> bool {
+    if has_scheme_prefix_ci(specifier, "npm://") {
+        return false;
+    }
+    // `node:` is handled before this check. Every other scheme, including
+    // `file:`, `http:`, `https:`, `gh:`, `github:`, `jsr:`, `data:`, `blob:`,
+    // `vael:`, and `vael-*`, is refused. A colon in a bare package name is
+    // already illegal, so this does not reject a valid dependency.
+    specifier.contains(':')
 }
 
 /// Engine-neutral peer-context-isolated npm dependency graph resolver.
@@ -2531,4 +3125,236 @@ fn has_scheme_prefix_ci(specifier: &str, prefix_lower: &str) -> bool {
     specifier
         .get(..prefix_lower.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix_lower))
+}
+
+#[cfg(test)]
+mod cjs_graph_tests {
+    use std::collections::BTreeMap;
+
+    use url::Url;
+
+    use super::*;
+    use crate::package_json::PackageJson;
+    use crate::specifier::PackageName;
+    use crate::tarball::{PackageTree, TreeFileEntry};
+
+    struct GraphFix {
+        _tmp: tempfile::TempDir,
+        graph: ResolvedNpmGraph,
+    }
+
+    impl GraphFix {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let cas = CasStore::new(tmp.path());
+            let graph = ResolvedNpmGraph::new("https://registry.npmjs.org", cas).unwrap();
+            Self { _tmp: tmp, graph }
+        }
+
+        fn add(&mut self, name: &str, json: &str, files: &[(&str, &str)], deps: &[(&str, &str)]) {
+            let mut map = BTreeMap::new();
+            for (path, body) in files {
+                let digest = self.graph.cas.write_verified(body.as_bytes()).unwrap();
+                map.insert(
+                    (*path).to_owned(),
+                    TreeFileEntry {
+                        sha256: digest.sha256,
+                        size: digest.size,
+                    },
+                );
+            }
+            let package_json = PackageJson::parse_str(json).unwrap();
+            let pkg_name = PackageName::parse(name).unwrap();
+            let mut dependencies = BTreeMap::new();
+            for (dep, instance) in deps {
+                dependencies.insert(PackageName::parse(dep).unwrap(), (*instance).to_owned());
+            }
+            let instance_id = format!("{name}@1.0.0~0");
+            self.graph.insert_test_instance(ResolvedNpmPackage {
+                instance_id: instance_id.clone(),
+                registry_host: "registry.npmjs.org".to_owned(),
+                registry_origin: "https://registry.npmjs.org".to_owned(),
+                name: pkg_name,
+                version: "1.0.0".to_owned(),
+                ctx: "0".to_owned(),
+                tarball_url: "https://example.invalid/pkg.tgz".to_owned(),
+                integrity: "sha512-test".to_owned(),
+                tree_sha256: String::new(),
+                tree: PackageTree {
+                    version: 1,
+                    integrity: "sha512-test".to_owned(),
+                    files: map,
+                    skipped_native: Vec::new(),
+                    has_binding_gyp: false,
+                    tree_sha256: String::new(),
+                },
+                package_json: package_json.clone(),
+                dependencies,
+                optional_dependencies: BTreeMap::new(),
+                peer_dependencies: BTreeMap::new(),
+                script_audit: package_json.build_script_audit(name, "1.0.0", false, Vec::new()),
+            });
+        }
+    }
+
+    fn parent(rel: &str) -> Url {
+        build_virtual_url(
+            "registry.npmjs.org",
+            &PackageName::parse("parent").unwrap(),
+            "1.0.0",
+            "0",
+            rel,
+        )
+        .unwrap()
+    }
+
+    fn file_of(target: NpmCjsTarget) -> NpmResolvedFile {
+        match target {
+            NpmCjsTarget::File(file) => file,
+            NpmCjsTarget::NodeBuiltin(id) => panic!("expected file, got builtin {id}"),
+        }
+    }
+
+    #[test]
+    fn confined_require_probes_deps_and_virtual_dirname() {
+        let mut fix = GraphFix::new();
+        fix.add(
+            "ms",
+            r#"{"name":"ms","main":"./index"}"#,
+            &[("index.js", "module.exports = 1;\n")],
+            &[],
+        );
+        fix.add(
+            "parent",
+            r#"{"name":"parent","dependencies":{"ms":"1.0.0"}}"#,
+            &[
+                ("index.js", "module.exports = require('ms');\n"),
+                ("lib/x.js", "exports.x = 1;\n"),
+                ("lib/data.json", "{\"ok\":true}\n"),
+            ],
+            &[("ms", "ms@1.0.0~0")],
+        );
+        let referrer = parent("index.js");
+        let ms = file_of(fix.graph.resolve_cjs_specifier(&referrer, "ms").unwrap());
+        assert_eq!(ms.rel_path, "index.js");
+        assert!(ms.url.as_str().contains("/ms/1.0.0/0/index.js"));
+        assert!(ms.allows_esm_syntax_promotion());
+
+        let joined = file_of(
+            fix.graph
+                .resolve_cjs_specifier(&referrer, "npm://registry.npmjs.org/parent/1.0.0/0/lib/x")
+                .unwrap(),
+        );
+        assert_eq!(joined.rel_path, "lib/x.js");
+        let json = file_of(
+            fix.graph
+                .resolve_cjs_specifier(&referrer, "./lib/data.json")
+                .unwrap(),
+        );
+        assert_eq!(json.load_kind, NpmLoadKind::Json);
+
+        let builtin = fix
+            .graph
+            .resolve_cjs_specifier_with_builtins(&referrer, "fs", |name| name == "fs")
+            .unwrap();
+        assert!(matches!(builtin, NpmCjsTarget::NodeBuiltin(id) if id == "node:fs"));
+        let prefixed = fix
+            .graph
+            .resolve_cjs_specifier(&referrer, "NODE:path")
+            .unwrap();
+        assert!(matches!(prefixed, NpmCjsTarget::NodeBuiltin(id) if id == "node:path"));
+    }
+
+    #[test]
+    fn confined_require_refuses_escape_and_undeclared() {
+        let mut fix = GraphFix::new();
+        fix.add(
+            "parent",
+            r#"{"name":"parent","exports":"./index.js"}"#,
+            &[
+                ("index.js", "module.exports = 1;\n"),
+                ("addon.node", "nope"),
+            ],
+            &[],
+        );
+        let referrer = parent("index.js");
+        let cases = [
+            ("", "empty"),
+            ("a\0b", "NUL"),
+            ("/etc/passwd", "absolute"),
+            ("C:\\Windows\\system32", "backslash"),
+            ("C:/Windows", "absolute"),
+            ("//server/share", "UNC"),
+            ("\\\\server\\share", "backslash"),
+            ("file:///etc/passwd", "scheme"),
+            ("FILE:///etc/passwd", "scheme"),
+            ("http://example", "scheme"),
+            ("https://example", "scheme"),
+            ("gh:owner/repo", "scheme"),
+            ("github:owner/repo", "scheme"),
+            ("jsr:@scope/pkg", "scheme"),
+            ("data:text/plain,hi", "scheme"),
+            ("blob:https://example/id", "scheme"),
+            ("vael:fs", "scheme"),
+            ("vael-host-native:x", "scheme"),
+            ("not-declared", "not declared"),
+            ("./addon.node", "native"),
+            (
+                "npm://registry.npmjs.org/other/1.0.0/0/index.js",
+                "cross-package",
+            ),
+            ("../../../../other/1.0.0/0/index.js", "escaped"),
+        ];
+        for (specifier, needle) in cases {
+            let err = fix
+                .graph
+                .resolve_cjs_specifier(&referrer, specifier)
+                .expect_err(specifier);
+            let message = err.to_string().to_ascii_lowercase();
+            assert!(
+                message.contains(&needle.to_ascii_lowercase()),
+                "{specifier} => {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn esm_with_cjs_does_not_probe_relative_imports() {
+        let mut fix = GraphFix::new();
+        fix.add(
+            "parent",
+            r#"{"name":"parent","type":"commonjs"}"#,
+            &[
+                ("package.json", r#"{"type":"commonjs"}"#),
+                ("index.js", "module.exports = 1;\n"),
+                ("foo.js", "exports.foo = 1;\n"),
+            ],
+            &[],
+        );
+        let referrer = parent("index.js");
+        assert!(
+            fix.graph
+                .resolve_from_npm_referrer_with_cjs(&referrer, "./foo", true)
+                .is_err()
+        );
+        let exact = fix
+            .graph
+            .resolve_from_npm_referrer_with_cjs(&referrer, "./foo.js", true)
+            .unwrap();
+        match exact {
+            NpmResolveOutcome::NpmModule(file) => {
+                assert_eq!(file.rel_path, "foo.js");
+                assert!(file.allows_esm_syntax_promotion());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let strict = fix
+            .graph
+            .resolve_from_npm_referrer_with_cjs(&referrer, "./foo.js", false)
+            .unwrap_err();
+        assert!(
+            strict.to_string().contains("CommonJS") || strict.to_string().contains("unsupported"),
+            "{strict}"
+        );
+    }
 }

@@ -17,9 +17,10 @@
 //! - **Zero auto-install scripts:** Lifecycle hooks (`preinstall`, `install`,
 //!   `postinstall`, etc.) are audited into [`ScriptAudit`] and never executed;
 //!   native `.node`/`.dll`/`.so`/`.dylib` binaries are excluded from CAS.
-//! - **Strict ESM only:** Active conditions are fixed to `["import", "default"]`
-//!   in manifest key order, and every loaded file is checked via
-//!   [`vaeljs_module_policy::package_module_format`].
+//! - **ESM by default:** [`exports::ACTIVE_CONDITIONS`] stay `["import", "default"]`
+//!   in manifest key order. [`ResolveMode::EsmOnly`] still classifies every file
+//!   with [`vaeljs_module_policy::package_module_format`]. Confined CommonJS is a
+//!   separate [`ResolveMode`] and never reads the host filesystem.
 //!
 //! # Example
 //!
@@ -49,7 +50,8 @@ pub use semver as npm_semver;
 
 pub use cas::{CasDigest, CasError, CasStore, sha256_hex};
 pub use exports::{
-    ACTIVE_CONDITIONS, ExportsError, ExportsResolver, PackageImportTarget, ResolvedPackageFile,
+    ACTIVE_CONDITIONS, ExportsError, ExportsResolver, NpmImportTarget, PackageImportTarget,
+    REQUIRE_CONDITIONS, ResolveMode, ResolvedNpmTarget, ResolvedPackageFile,
 };
 pub use lockfile::{
     LOCKFILE_NAME, LOCKFILE_VERSION, LockedPackage, Lockfile, LockfileError, MAX_LOCKFILE_BYTES,
@@ -60,11 +62,11 @@ pub use package_json::{
     PeerDependencyMeta, ScriptAudit, TargetPlatform,
 };
 pub use resolver::{
-    DEFAULT_REGISTRY_ORIGIN, LoadedNpmModule, MAX_DISCOVERY_DEPTH, NpmGraphResolver,
-    NpmReferrerResolution, NpmRegistry, NpmRootRequest, Packument, PackumentDist, PackumentVersion,
-    ProjectPackageResolver, ProjectResolution, RemoteNpmRegistry, ResolvedNpmGraph,
-    ResolvedNpmPackage, ResolverError, resolve_requests_with_lockfile,
-    resolve_requests_with_lockfile_and_npmrc,
+    DEFAULT_REGISTRY_ORIGIN, LoadedNpmModule, MAX_DISCOVERY_DEPTH, NpmCjsTarget, NpmGraphResolver,
+    NpmReferrerResolution, NpmRegistry, NpmResolveOutcome, NpmResolvedFile, NpmRootRequest,
+    Packument, PackumentDist, PackumentVersion, ProjectPackageResolver, ProjectResolution,
+    RemoteNpmRegistry, ResolvedNpmGraph, ResolvedNpmPackage, ResolverError,
+    resolve_requests_with_lockfile, resolve_requests_with_lockfile_and_npmrc,
 };
 pub use semver::{
     MAX_COMPARATORS_PER_CLAUSE, MAX_CONSTRAINT_BYTES, MAX_OR_CLAUSES, NpmRange, NpmVersion,
