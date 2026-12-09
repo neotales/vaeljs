@@ -41,6 +41,7 @@
 
 pub mod cas;
 pub mod exports;
+pub mod github_install;
 pub mod install;
 pub mod jsr_install;
 pub mod jsr_lock;
@@ -60,9 +61,17 @@ pub use exports::{
     ACTIVE_CONDITIONS, ExportsError, ExportsResolver, NpmImportTarget, PackageImportTarget,
     REQUIRE_CONDITIONS, ResolveMode, ResolvedNpmTarget, ResolvedPackageFile,
 };
+pub use github_install::{
+    FetchedGithubPackage, GithubArchiveIngestor, GithubPackageClient, GithubPkgImport,
+    ParsedGithubPkgUrl, PreparedGithubPackage, RemoteGithubClient, classify_github_pkg_import,
+    github_pkg_url, is_import_key, parse_github_pkg_url, prepare_github_package,
+    read_locked_github_file, resolve_github_package_for_runtime, resolve_github_pkg_relative,
+    resolve_locked_github_import, scan_static_specifiers,
+};
 pub use install::{
-    AddOptions, InstallFailure, InstallOptions, InstallReport, add_packages, add_packages_with_jsr,
-    install_project, install_project_with_jsr,
+    AddOptions, InstallFailure, InstallOptions, InstallReport, add_packages,
+    add_packages_with_clients, add_packages_with_github, add_packages_with_jsr, install_project,
+    install_project_with_clients, install_project_with_github, install_project_with_jsr,
 };
 pub use jsr_install::{
     JsrFetchError, JsrRegistry, JsrRequest, JsrResolveOutput, PendingNpmLink, RemoteJsrRegistry,
@@ -87,7 +96,8 @@ pub use resolver::{
     NpmReferrerResolution, NpmRegistry, NpmResolveOutcome, NpmResolvedFile, NpmRootRequest,
     Packument, PackumentDist, PackumentVersion, ProjectPackageResolver, ProjectResolution,
     RemoteNpmRegistry, ResolvedNpmGraph, ResolvedNpmPackage, ResolverError,
-    resolve_requests_with_lockfile, resolve_requests_with_lockfile_and_npmrc,
+    load_locked_npm_package, resolve_requests_with_lockfile,
+    resolve_requests_with_lockfile_and_npmrc,
 };
 pub use semver::{
     MAX_COMPARATORS_PER_CLAUSE, MAX_CONSTRAINT_BYTES, MAX_OR_CLAUSES, NpmRange, NpmVersion,
@@ -99,6 +109,7 @@ pub use specifier::{
     split_bare_package_specifier,
 };
 pub use tarball::{NpmLimits, PackageTree, TarballError, TarballIngestor, TreeFileEntry};
+pub use vaeljs_manifest::GithubPackageSpecifier;
 pub use workspace_install::workspace_lock_dir;
 
 #[cfg(doctest)]

@@ -581,6 +581,21 @@ impl FileResolver {
                 NormalizedSpecifier::Https(https_url) => {
                     self.resolve_https_target(base, name, &https_url).map(Some)
                 }
+                NormalizedSpecifier::GithubPackage(package) => {
+                    #[cfg(feature = "npm")]
+                    {
+                        self.resolve_github_package(base, &package, None).map(Some)
+                    }
+                    #[cfg(not(feature = "npm"))]
+                    {
+                        let _ = package;
+                        Err(Error::new_resolving_message(
+                            display_referrer(base),
+                            display_specifier(name),
+                            "github package loading requires the npm feature",
+                        ))
+                    }
+                }
                 NormalizedSpecifier::Gh(gh) => self
                     .resolve_https_target(base, name, &gh.canonical())
                     .map(Some),
@@ -847,6 +862,88 @@ impl FileResolver {
                 display_specifier(name),
                 reason,
             )),
+        }
+    }
+
+    #[cfg(feature = "npm")]
+    fn resolve_github_package(
+        &self,
+        base: &str,
+        package: &vaeljs_npm::GithubPackageSpecifier,
+        subpath: Option<&str>,
+    ) -> Result<String> {
+        let allow_fetch = self.remote.as_ref().is_some() && self.npm.github_fetch_allowed();
+        let client = self.remote.as_ref().map(|remote| remote.client());
+        crate::github_pkg_loader::resolve_package(
+            package,
+            subpath,
+            self.npm.manifest_root(),
+            base,
+            self.npm.cache_root(),
+            client,
+            allow_fetch,
+        )
+        .map(|url| url.to_string())
+        .map_err(|reason| {
+            Error::new_resolving_message(display_referrer(base), package.canonical(), reason)
+        })
+    }
+
+    #[cfg(feature = "npm")]
+    fn resolve_from_github_pkg(&self, base: &str, name: &str) -> Result<String> {
+        if is_user_github_pkg(name) {
+            return Err(Error::new_resolving_message(
+                display_referrer(base),
+                display_specifier(name),
+                "a GitHub package import cannot leave the locked package",
+            ));
+        }
+        let classified =
+            crate::github_pkg_loader::classify_import(name, base, self.npm.manifest_root())
+                .map_err(|reason| {
+                    Error::new_resolving_message(
+                        display_referrer(base),
+                        display_specifier(name),
+                        reason,
+                    )
+                })?;
+        match classified {
+            vaeljs_npm::GithubPkgImport::Relative(raw) => Ok(raw),
+            vaeljs_npm::GithubPkgImport::Node(node_spec) => {
+                #[cfg(feature = "node-compat")]
+                if self.node_compat
+                    && let Some(canonical) = crate::node_compat::resolve_specifier(&node_spec)
+                {
+                    return Ok(canonical.to_owned());
+                }
+                Err(Error::new_resolving_message(
+                    display_referrer(base),
+                    display_specifier(&node_spec),
+                    node_unsupported_reason(self.node_compat),
+                ))
+            }
+            vaeljs_npm::GithubPkgImport::Npm {
+                package_key,
+                subpath,
+            } => {
+                let Some(lock_dir) = self.npm.manifest_root() else {
+                    return Err(Error::new_resolving_message(
+                        display_referrer(base),
+                        display_specifier(name),
+                        "a GitHub package import cannot leave the locked package",
+                    ));
+                };
+                self.npm
+                    .resolve_pinned_npm_key(&package_key, subpath.as_deref(), lock_dir)
+                    .map(|url| url.to_string())
+                    .map_err(|reason| {
+                        Error::new_resolving_message(
+                            display_referrer(base),
+                            display_specifier(name),
+                            reason,
+                        )
+                    })
+            }
         }
     }
 
@@ -1143,6 +1240,17 @@ impl Resolver for FileResolver {
         if is_npm_referrer(base) {
             return self.resolve_from_npm_referrer(base, name);
         }
+        #[cfg(feature = "npm")]
+        if is_github_pkg_referrer(base) {
+            return self.resolve_from_github_pkg(base, name);
+        }
+        if is_user_github_pkg(name) {
+            return Err(Error::new_resolving_message(
+                display_referrer(base),
+                display_specifier(name),
+                "github-pkg: URLs are internal and cannot be imported",
+            ));
+        }
 
         // 3. `jsr:` specifiers and verified JSR graph referrers.
         #[cfg(feature = "remote")]
@@ -1224,6 +1332,24 @@ impl Resolver for FileResolver {
                     }
                 }
             }
+        }
+
+        #[cfg(all(feature = "npm", feature = "manifest"))]
+        if vaeljs_manifest::GithubPackageSpecifier::is_package_form(name) {
+            return match vaeljs_manifest::GithubPackageSpecifier::parse(name) {
+                Ok(package) => self.resolve_github_package(base, &package, None),
+                Err(error) => Err(Error::new_resolving_message(
+                    display_referrer(base),
+                    display_specifier(name),
+                    error.to_string(),
+                )),
+            };
+        }
+        #[cfg(all(feature = "npm", feature = "manifest"))]
+        if let Some(resolver) = &self.import_resolver
+            && let Some((package, subpath)) = resolver.github_package_import(name)
+        {
+            return self.resolve_github_package(base, &package, subpath.as_deref());
         }
 
         // 5. `gh:` / `github:` (available from both local and remote/JSR referrers).
@@ -1427,6 +1553,18 @@ fn is_bare_node_candidate(specifier: &str) -> bool {
 #[cfg(feature = "npm")]
 fn is_npm_referrer(referrer: &str) -> bool {
     !is_windows_drive_path(referrer) && Url::parse(referrer).is_ok_and(|url| url.scheme() == "npm")
+}
+
+#[cfg(feature = "npm")]
+fn is_github_pkg_referrer(referrer: &str) -> bool {
+    !is_windows_drive_path(referrer)
+        && Url::parse(referrer).is_ok_and(|url| url.scheme() == "github-pkg")
+}
+
+fn is_user_github_pkg(specifier: &str) -> bool {
+    specifier
+        .get(..11)
+        .is_some_and(|head| head.eq_ignore_ascii_case("github-pkg:"))
 }
 
 fn is_local_file_referrer(referrer: &str) -> bool {
@@ -1657,6 +1795,53 @@ fn check_ts_file_size(name: &str, bytes: &[u8], limit: Option<usize>) -> Result<
         ));
     }
     Ok(())
+}
+
+impl FileLoader {
+    #[cfg(feature = "npm")]
+    fn load_github_pkg<'js>(&self, ctx: &Ctx<'js>, name: &str) -> Result<Module<'js, Declared>> {
+        let url = Url::parse(name).map_err(|error| {
+            Error::new_loading_message(display_specifier(name), error.to_string())
+        })?;
+        let Some(cache_root) = self.npm.cache_root() else {
+            return Err(Error::new_loading_message(
+                display_specifier(name),
+                "no CAS cache directory is configured",
+            ));
+        };
+        let (bytes, format) =
+            crate::github_pkg_loader::load_verified(&url, cache_root, self.npm.manifest_root())
+                .map_err(|reason| Error::new_loading_message(display_specifier(name), reason))?;
+        let source = match format {
+            ModuleFormat::JavaScript => bytes,
+            ModuleFormat::TypeScript => {
+                #[cfg(not(feature = "typescript"))]
+                {
+                    return Err(Error::new_loading_message(
+                        display_specifier(name),
+                        "TypeScript is not enabled in this build",
+                    ));
+                }
+                #[cfg(feature = "typescript")]
+                {
+                    let code = String::from_utf8(bytes).map_err(|_| {
+                        Error::new_loading_message(
+                            display_specifier(name),
+                            "the TypeScript file is not valid UTF-8",
+                        )
+                    })?;
+                    vaeljs_module_policy::typescript::strip(&url, code)
+                        .map_err(|reason| {
+                            Error::new_loading_message(display_specifier(name), reason)
+                        })?
+                        .into_bytes()
+                }
+            }
+        };
+        let module = Module::declare(ctx.clone(), name, source)?;
+        set_import_meta_url(&module, name)?;
+        Ok(module)
+    }
 }
 
 impl Loader for FileLoader {
@@ -2127,6 +2312,11 @@ impl Loader for FileLoader {
                 ));
             }
             return Module::declare_def::<crate::npm_cjs::CjsRuntimeModule, _>(ctx.clone(), name);
+        }
+
+        #[cfg(feature = "npm")]
+        if is_github_pkg_referrer(name) {
+            return self.load_github_pkg(ctx, name);
         }
 
         // Virtual `npm://` modules from verified CAS storage.

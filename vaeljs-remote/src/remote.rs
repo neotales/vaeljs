@@ -486,6 +486,17 @@ pub struct OfflineModule {
     pub final_url: Url,
 }
 
+/// One completed HTTP response whose body has already been read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawHttpResponse {
+    /// The HTTP status code.
+    pub status: u16,
+    /// The `Location` header, when present.
+    pub location: Option<String>,
+    /// The response body, bounded by the caller's byte cap.
+    pub body: Vec<u8>,
+}
+
 /// One HTTP response, with an unread body.
 pub struct RemoteResponse {
     /// The HTTP status code.
@@ -529,6 +540,21 @@ pub trait RemoteTransport: Send + Sync {
     /// An HTTP error status is returned as a response, not as an error, so the
     /// caller can report it uniformly.
     fn get(&self, request: &RemoteRequest<'_>) -> Result<RemoteResponse, String>;
+
+    /// Like [`Self::get`], also setting `headers`.
+    ///
+    /// `Authorization` must not be supplied here. Callers that need registry
+    /// auth use [`RemoteRequest::authorization`]. The default ignores extra
+    /// headers so existing test transports keep working; the production
+    /// transport sends them.
+    fn get_with_headers(
+        &self,
+        request: &RemoteRequest<'_>,
+        headers: &[(&str, &str)],
+    ) -> Result<RemoteResponse, String> {
+        let _ = headers;
+        self.get(request)
+    }
 }
 
 /// The aggregate limits shared by all clones of one client.
@@ -792,6 +818,72 @@ impl RemoteClient {
     /// spend the graph budget.
     pub fn fetch_entry(&self, requested: &Url) -> Result<FetchedModule, RemoteError> {
         self.fetch_impl(requested, true, None, None)
+    }
+
+    /// Performs one HTTPS GET and does not follow redirects.
+    ///
+    /// `headers` are sent as-is except `Authorization`, which is refused.
+    /// [`RemoteRequest::authorization`] is never set. `http:` URLs fail closed.
+    /// The body is bounded by `max_bytes`.
+    pub fn get_once(
+        &self,
+        url: &Url,
+        headers: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<RawHttpResponse, RemoteError> {
+        validate_url(url)?;
+        if headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        {
+            return Err(RemoteError::RequestFailed {
+                url: display_url(url),
+                reason: "refusing an Authorization header".to_owned(),
+            });
+        }
+        self.budget.charge_request(&self.options)?;
+        let response = self
+            .transport
+            .get_with_headers(
+                &RemoteRequest {
+                    url,
+                    timeout: self.options.timeout,
+                    if_none_match: None,
+                    if_modified_since: None,
+                    authorization: None,
+                },
+                headers,
+            )
+            .map_err(|reason| RemoteError::RequestFailed {
+                url: display_url(url),
+                reason,
+            })?;
+        let mut reader = response.body;
+        let mut body = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = reader
+                .read(&mut chunk)
+                .map_err(|_| RemoteError::RequestFailed {
+                    url: display_url(url),
+                    reason: "failed to read the response body".to_owned(),
+                })?;
+            if n == 0 {
+                break;
+            }
+            if body.len().saturating_add(n) > max_bytes {
+                return Err(RemoteError::RequestFailed {
+                    url: display_url(url),
+                    reason: format!("response body exceeds the {max_bytes}-byte limit"),
+                });
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        Ok(RawHttpResponse {
+            status: response.status,
+            location: response.location,
+            body,
+        })
     }
 
     /// Fetches a module body, following checked redirects and using the cache.
@@ -2829,6 +2921,69 @@ impl RemoteTransport for UreqTransport {
             Ok(response) => response,
             // A 4xx or 5xx response still carries a status, headers, and a
             // body. Treat it as a response so the policy reports it uniformly.
+            Err(ureq::Error::Status(_, response)) => response,
+            Err(error) => return Err(ureq_error_reason(error)),
+        };
+        let status = response.status();
+        let location = response.header("location").map(str::to_owned);
+        let declared_length = response
+            .header("content-length")
+            .and_then(|value| value.parse().ok());
+        let etag = response.header("etag").map(str::to_owned);
+        let last_modified = response.header("last-modified").map(str::to_owned);
+        let cache_control = response.header("cache-control").map(str::to_owned);
+        let date = response.header("date").map(str::to_owned);
+        let age = response.header("age").map(str::to_owned);
+        Ok(RemoteResponse {
+            status,
+            location,
+            declared_length,
+            etag,
+            last_modified,
+            cache_control,
+            date,
+            age,
+            body: response.into_reader(),
+        })
+    }
+
+    fn get_with_headers(
+        &self,
+        request: &RemoteRequest<'_>,
+        headers: &[(&str, &str)],
+    ) -> Result<RemoteResponse, String> {
+        if !self.allow_private_ips {
+            let blocked_literal = match request.url.host() {
+                Some(url::Host::Ipv4(v4)) => is_disallowed_ip(IpAddr::V4(v4)),
+                Some(url::Host::Ipv6(v6)) => is_disallowed_ip(IpAddr::V6(v6)),
+                _ => false,
+            };
+            if blocked_literal {
+                return Err("connection to private or non-public IP address refused".to_owned());
+            }
+        }
+        let mut call = self
+            .agent
+            .get(request.url.as_str())
+            .timeout(request.timeout);
+        if let Some(etag) = request.if_none_match {
+            call = call.set("If-None-Match", etag);
+        }
+        if let Some(last_modified) = request.if_modified_since {
+            call = call.set("If-Modified-Since", last_modified);
+        }
+        // Registry auth stays on RemoteRequest. Extra headers cannot inject it.
+        if let Some(authorization) = request.authorization {
+            call = call.set("Authorization", authorization);
+        }
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case("authorization") {
+                return Err("refusing an Authorization header on this request".to_owned());
+            }
+            call = call.set(name, value);
+        }
+        let response = match call.call() {
+            Ok(response) => response,
             Err(ureq::Error::Status(_, response)) => response,
             Err(error) => return Err(ureq_error_reason(error)),
         };

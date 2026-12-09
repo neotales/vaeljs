@@ -235,6 +235,66 @@ impl NpmLoader {
         self.options.enabled
     }
 
+    /// CAS root used for locked packages. GitHub packages use this even when
+    /// `--no-npm` has disabled `npm:` resolution.
+    pub(crate) fn cache_root(&self) -> Option<&Path> {
+        self.cas_root.as_deref()
+    }
+
+    /// Directory of the configured manifest, when the runtime has one.
+    pub(crate) fn manifest_root(&self) -> Option<&Path> {
+        self.manifest_root.as_deref()
+    }
+
+    /// Whether a missing GitHub pin may be fetched. Frozen and offline stay closed.
+    pub(crate) fn github_fetch_allowed(&self) -> bool {
+        !self.options.frozen_lockfile && !self.options.offline
+    }
+
+    /// Loads a locked npm package key into the graph and returns its `npm://` URL.
+    ///
+    /// Used by a `github-pkg://` module whose `dependencies.npm` pins `pkg_key`.
+    /// The load is from `vael.lock` and the CAS. It does not contact a registry.
+    pub(crate) fn resolve_pinned_npm_key(
+        &self,
+        pkg_key: &str,
+        subpath: Option<&str>,
+        lock_dir: &Path,
+    ) -> Result<Url, String> {
+        if !self.options.enabled {
+            return Err("npm module resolution is disabled (--no-npm)".to_owned());
+        }
+        let cas = self.cas_store()?;
+        let _ = self.ensure_lockfile_slot(lock_dir, Some(lock_dir))?;
+        let lockfiles = self.lockfiles.borrow();
+        let slot = lockfiles
+            .get(lock_dir)
+            .ok_or_else(|| "internal error: missing lockfile slot".to_owned())?;
+        if let Some(url) = self
+            .graph
+            .borrow()
+            .as_ref()
+            .and_then(|graph| pinned_instance_url(graph, pkg_key, subpath))
+        {
+            return Ok(url);
+        }
+        let (sub_graph, url) = vaeljs_npm::load_locked_npm_package(
+            &slot.lockfile,
+            &cas,
+            pkg_key,
+            subpath,
+            self.options.registry_origin.as_str(),
+        )
+        .map_err(|err| err.to_string())?;
+        drop(lockfiles);
+        let mut graph_slot = self.graph.borrow_mut();
+        match graph_slot.as_mut() {
+            Some(existing) => existing.merge(sub_graph),
+            None => *graph_slot = Some(sub_graph),
+        }
+        Ok(url)
+    }
+
     /// Enables or disables CommonJS facades inside `npm:` (`--no-npm-cjs`).
     pub(crate) fn set_npm_cjs(&mut self, enabled: bool) {
         self.npm_cjs = enabled;
@@ -771,6 +831,22 @@ fn read_regular_lock(dir: &Path) -> Result<Option<(PathBuf, Lockfile)>, String> 
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.to_string()),
     }
+}
+
+fn pinned_instance_url(
+    graph: &ResolvedNpmGraph,
+    pkg_key: &str,
+    subpath: Option<&str>,
+) -> Option<Url> {
+    let instance_id = graph.instances().iter().find_map(|(id, pkg)| {
+        let key = if pkg.ctx == "0" {
+            format!("{}@{}", pkg.name, pkg.version)
+        } else {
+            format!("{}@{}~{}", pkg.name, pkg.version, pkg.ctx)
+        };
+        (key == pkg_key).then(|| id.clone())
+    })?;
+    graph.resolve_instance_entry(&instance_id, subpath).ok()
 }
 
 fn local_referrer_dir(referrer: &str) -> Result<PathBuf, String> {

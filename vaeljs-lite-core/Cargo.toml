@@ -173,7 +173,7 @@ remote = ["dep:vaeljs-remote"]
 # Opt-outable `npm:`, `package.json`, and `vael.lock` CAS-backed module
 # resolution. Enables `remote` and `vaeljs-npm/network` for online registry
 # fetches when `--allow-remote` / `RemoteOptions` is provided.
-npm = ["dep:vaeljs-npm", "remote", "vaeljs-npm/network", "cjs-exports"]
+npm = ["dep:vaeljs-npm", "remote", "manifest", "vaeljs-npm/network", "cjs-exports"]
 # Erasable TypeScript (`.ts` and `.mts`) stripping shared with `vaeljs-core`
 # through `vaeljs-module-policy/typescript` (`deno_ast`). `--no-default-features`
 # keeps `deno_ast` and its parser dependencies out of minimal builds.

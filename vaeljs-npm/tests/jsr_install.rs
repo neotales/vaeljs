@@ -605,12 +605,12 @@ fn github_install_still_fails_closed() {
     fs::create_dir(&dir).unwrap();
     fs::write(
         dir.join("vael.jsonc"),
-        "{\n  \"name\": \"@app/demo\",\n  \"imports\": {\n    \"widget\": \"github:owner/repo@v1.2.3/src/mod.ts\"\n  }\n}\n",
+        "{\n  \"name\": \"@app/demo\",\n  \"imports\": {\n    \"widget\": \"github:owner/repo@v1.2.3\"\n  }\n}\n",
     )
     .unwrap();
     let err = install_project_with_jsr(
         &InstallOptions {
-            cwd: dir,
+            cwd: dir.clone(),
             config: None,
             frozen_lockfile: false,
             offline: false,
@@ -622,9 +622,31 @@ fn github_install_still_fails_closed() {
     .unwrap_err();
     assert!(
         err.to_string()
-            .contains("`github:` install is not implemented"),
+            .contains("github package install requires a GitHub client"),
         "{err}"
     );
+    assert!(!dir.join("vael.lock").exists());
+
+    let invalid = root.path().join("bad");
+    fs::create_dir(&invalid).unwrap();
+    fs::write(
+        invalid.join("vael.jsonc"),
+        "{\n  \"name\": \"@app/demo\",\n  \"imports\": {\n    \"widget\": \"github:not a package\"\n  }\n}\n",
+    )
+    .unwrap();
+    let err = install_project_with_jsr(
+        &InstallOptions {
+            cwd: invalid.clone(),
+            config: None,
+            frozen_lockfile: false,
+            offline: false,
+            cache_root: root.path().join("cache"),
+        },
+        Some(&NpmMock::new()),
+        Some(&Docs::new()),
+    )
+    .unwrap_err();
+    assert!(!invalid.join("vael.lock").exists(), "{err}");
 }
 
 fn build_tgz(pkg_json: &str, files: &[(&str, &str)]) -> (Vec<u8>, String) {

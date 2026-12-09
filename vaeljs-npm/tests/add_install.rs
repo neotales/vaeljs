@@ -15,7 +15,7 @@ use sha2::{Digest, Sha512};
 use vaeljs_npm::{
     AddOptions, InstallFailure, InstallOptions, LOCKFILE_VERSION_V2, Lockfile, NpmRegistry,
     PackageName, Packument, PackumentDist, PackumentVersion, ResolverError, add_packages,
-    install_project, sha256_hex,
+    add_packages_with_github, install_project, install_project_with_github, sha256_hex,
 };
 
 struct MockRegistry {
@@ -495,20 +495,13 @@ fn range_request_pins_the_highest_matching_version() {
 }
 
 #[test]
-fn github_install_fails_closed_before_writing_vael_lock() {
-    let sentinel = "{\"version\":1,\"specifiers\":{},\"packages\":{}}\n";
-    let github_only = r#"{
-  "name": "@app/demo",
-  "imports": {
-    "widget": "github:owner/repo@v1.2.3/src/mod.ts"
-  }
-}
-"#;
-    let mixed = r#"{
+fn install_skips_file_form_github_and_installs_npm_and_package_form() {
+    let manifest = r#"{
   "name": "@app/demo",
   "imports": {
     "left-pad": "npm:left-pad@1.2.3",
-    "widget": "github:owner/repo@v1.2.3/src/mod.ts"
+    "widget": "github:acme/widgets@v1",
+    "raw": "gh:acme/widgets@v1/mod.ts"
   }
 }
 "#;
@@ -519,40 +512,201 @@ fn github_install_fails_closed_before_writing_vael_lock() {
         r#"{"name":"left-pad","version":"1.2.3","type":"module","exports":"./index.js"}"#,
         &[("index.js", "export const value = 1;\n")],
     );
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("app");
+    fs::create_dir(&dir).unwrap();
+    let cache = root.path().join("cache");
+    fs::write(dir.join("vael.jsonc"), manifest).unwrap();
+    let client = StaticGithub {
+        fetched: github_archive(&[
+            (
+                "vael.jsonc",
+                r#"{"name":"@acme/widgets","exports":"./mod.ts"}"#,
+            ),
+            ("mod.ts", "export const value = 1;\n"),
+        ]),
+    };
+    let report = install_project_with_github(
+        &InstallOptions {
+            cwd: dir.clone(),
+            config: None,
+            frozen_lockfile: false,
+            offline: false,
+            cache_root: cache,
+        },
+        Some(&registry),
+        Some(&client),
+    )
+    .expect("file-form gh: is skipped");
+    let _ = report;
+    let lock = Lockfile::read_from_path(&dir.join("vael.lock")).unwrap();
+    assert!(lock.packages.contains_key("left-pad@1.2.3"));
+    assert_eq!(
+        lock.github
+            .specifiers
+            .get("acme/widgets@v1")
+            .map(String::as_str),
+        Some("acme/widgets@0123456789abcdef0123456789abcdef01234567")
+    );
+    assert_eq!(lock.github.specifiers.len(), 1, "file-form wrote a pin");
+    assert!(
+        !lock
+            .github
+            .specifiers
+            .keys()
+            .any(|key| key.contains("mod.ts")),
+        "file-form specifier was pinned"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("vael.jsonc")).unwrap(),
+        manifest
+    );
+}
 
-    for (label, manifest) in [("github-only", github_only), ("mixed", mixed)] {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("app");
-        fs::create_dir(&dir).unwrap();
-        let cache = root.path().join("cache");
-        fs::write(dir.join("vael.jsonc"), manifest).unwrap();
-        fs::write(dir.join("vael.lock"), sentinel).unwrap();
-        let err = install_project(
-            &InstallOptions {
-                cwd: dir.clone(),
-                config: None,
-                frozen_lockfile: false,
-                offline: false,
-                cache_root: cache,
-            },
-            Some(&registry),
-        )
-        .unwrap_err();
-        assert!(matches!(err, InstallFailure::Usage(_)), "{label}: {err}");
-        assert!(
-            err.to_string()
-                .contains("`github:` install is not implemented"),
-            "{label}: {err}"
-        );
-        assert_eq!(
-            fs::read_to_string(dir.join("vael.lock")).unwrap(),
-            sentinel,
-            "{label} wrote vael.lock"
-        );
-        assert_eq!(
-            fs::read_to_string(dir.join("vael.jsonc")).unwrap(),
-            manifest,
-            "{label} wrote the manifest"
-        );
+struct StaticGithub {
+    fetched: vaeljs_npm::FetchedGithubPackage,
+}
+
+impl vaeljs_npm::GithubPackageClient for StaticGithub {
+    fn fetch_package(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _requested_ref: Option<&str>,
+    ) -> Result<vaeljs_npm::FetchedGithubPackage, String> {
+        Ok(self.fetched.clone())
     }
+}
+
+fn github_archive(files: &[(&str, &str)]) -> vaeljs_npm::FetchedGithubPackage {
+    let mut tar = Vec::new();
+    for (rel, body) in files {
+        let name = format!("repo/{rel}");
+        let bytes = body.as_bytes();
+        tar.extend_from_slice(&tar_header(&name, b'0', bytes.len()));
+        tar.extend_from_slice(bytes);
+        let pad = (512 - (bytes.len() % 512)) % 512;
+        tar.resize(tar.len() + pad, 0);
+    }
+    tar.resize(tar.len() + 1024, 0);
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(&tar).unwrap();
+    let compressed = gz.finish().unwrap();
+    vaeljs_npm::FetchedGithubPackage {
+        commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        requested_ref: Some("v1".to_owned()),
+        archive_sha256: sha256_hex(&compressed),
+        compressed,
+    }
+}
+
+#[test]
+fn add_rejects_file_form_github_and_package_json_target() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("app");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("package.json"), "{\"name\":\"pkg\"}\n").unwrap();
+    let err = add_packages(
+        &add_opts(
+            &dir,
+            &root.path().join("cache"),
+            &["github:acme/widgets@v1"],
+        ),
+        Some(&MockRegistry::new()),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("jsr: and github: dependencies require vael.jsonc imports"),
+        "{err}"
+    );
+    let file_err = add_packages(
+        &add_opts(
+            &dir,
+            &root.path().join("cache"),
+            &["gh:acme/widgets@v1/mod.ts"],
+        ),
+        Some(&MockRegistry::new()),
+    )
+    .unwrap_err();
+    assert!(
+        file_err.to_string().contains("this specifier names a file"),
+        "{file_err}"
+    );
+}
+
+#[test]
+fn add_pins_a_github_package_from_a_mock_client() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("demo");
+    fs::create_dir(&dir).unwrap();
+    let cache = root.path().join("cache");
+    let client = StaticGithub {
+        fetched: github_archive(&[
+            (
+                "vael.jsonc",
+                r#"{"name":"@acme/widgets","exports":"./mod.ts"}"#,
+            ),
+            ("mod.ts", "export const value = 1;\n"),
+        ]),
+    };
+    let report = vaeljs_npm::add_packages_with_github(
+        &add_opts(&dir, &cache, &["gh:acme/widgets@v1"]),
+        Some(&MockRegistry::new()),
+        Some(&client),
+    )
+    .unwrap();
+    assert!(
+        report
+            .stdout
+            .contains("0123456789abcdef0123456789abcdef01234567"),
+        "{}",
+        report.stdout
+    );
+    let text = fs::read_to_string(dir.join("vael.jsonc")).unwrap();
+    assert!(text.contains("github:acme/widgets@v1"), "{text}");
+    let lock = Lockfile::read_from_path(&dir.join("vael.lock")).unwrap();
+    assert_eq!(lock.version, LOCKFILE_VERSION_V2);
+    assert!(
+        lock.github
+            .packages
+            .contains_key("acme/widgets@0123456789abcdef0123456789abcdef01234567")
+    );
+}
+
+#[test]
+fn add_reports_ignored_github_lifecycle_scripts_by_name() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("demo");
+    fs::create_dir(&dir).unwrap();
+    let cache = root.path().join("cache");
+    let client = StaticGithub {
+        fetched: github_archive(&[
+            (
+                "vael.jsonc",
+                r#"{"name":"@acme/widgets","exports":"./mod.ts"}"#,
+            ),
+            (
+                "package.json",
+                r#"{"name":"widgets","scripts":{"install":"touch proof","prepare":"echo secret-body"}}"#,
+            ),
+            ("mod.ts", "export const value = 1;\n"),
+        ]),
+    };
+    let report = add_packages_with_github(
+        &add_opts(&dir, &cache, &["github:acme/widgets@v1"]),
+        Some(&MockRegistry::new()),
+        Some(&client),
+    )
+    .unwrap();
+    let stderr = report.stderr;
+    assert!(
+        stderr.contains(
+            "ignored lifecycle scripts in acme/widgets@0123456789abcdef0123456789abcdef01234567: install, prepare"
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("touch"), "{stderr}");
+    assert!(!stderr.contains("secret-body"), "{stderr}");
+    assert!(!dir.join("proof").exists());
 }

@@ -539,7 +539,7 @@ fn github_in_a_member_fails_before_a_lockfile_write() {
     write_manifest(&root, r#"{"name":"@app/root","workspaces":["packages/*"]}"#);
     write_manifest(
         &root.join("packages/a"),
-        r#"{"name":"@app/a","imports":{"widget":"github:owner/repo@v1.2.3/src/mod.ts"}}"#,
+        r#"{"name":"@app/a","imports":{"widget":"github:owner/repo@v1.2.3"}}"#,
     );
     let cache = tmp.path().join("cache");
     let err = install_project(
@@ -547,10 +547,9 @@ fn github_in_a_member_fails_before_a_lockfile_write() {
         None::<&MockRegistry>,
     )
     .unwrap_err();
-    assert!(err.is_usage(), "{err}");
     assert!(
         err.to_string()
-            .contains("`github:` install is not implemented"),
+            .contains("github package install requires a GitHub client"),
         "{err}"
     );
     assert!(!root.join(LOCKFILE_NAME).exists());
@@ -566,13 +565,62 @@ fn github_in_a_member_fails_before_a_lockfile_write() {
         None::<&MockRegistry>,
     )
     .unwrap_err();
-    assert!(err.is_usage(), "{err}");
     assert!(
-        err.to_string().contains("`github:` add is not implemented"),
+        err.to_string()
+            .contains("github package install requires a GitHub client"),
         "{err}"
     );
     assert!(!root.join(LOCKFILE_NAME).exists());
     assert!(!root.join("packages/a").join(LOCKFILE_NAME).exists());
+
+    let invalid = tmp.path().join("bad");
+    write_manifest(&invalid, r#"{"name":"@app/bad"}"#);
+    let err = add_packages(
+        &add_opts(&invalid, &cache, None, &["github:not a package"]),
+        None::<&MockRegistry>,
+    )
+    .unwrap_err();
+    assert!(!invalid.join(LOCKFILE_NAME).exists(), "{err}");
+}
+
+#[test]
+fn workspace_member_github_package_writes_the_root_lockfile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("ws");
+    write_manifest(&root, r#"{"name":"@app/root","workspaces":["packages/*"]}"#);
+    write_manifest(&root.join("packages/a"), r#"{"name":"@app/a"}"#);
+    let cache = tmp.path().join("cache");
+    let client = StaticGithub {
+        fetched: github_archive(&[
+            (
+                "vael.jsonc",
+                r#"{"name":"@acme/widgets","exports":"./mod.ts"}"#,
+            ),
+            ("mod.ts", "export const value = 1;\n"),
+        ]),
+    };
+    vaeljs_npm::add_packages_with_github(
+        &add_opts(
+            &root.join("packages/a"),
+            &cache,
+            None,
+            &["github:acme/widgets@v1"],
+        ),
+        Some(&MockRegistry::new()),
+        Some(&client),
+    )
+    .unwrap();
+    assert!(root.join(LOCKFILE_NAME).is_file());
+    assert!(!root.join("packages/a").join(LOCKFILE_NAME).exists());
+    let lock = Lockfile::read_from_path(&root.join(LOCKFILE_NAME)).unwrap();
+    assert!(
+        lock.github
+            .packages
+            .contains_key("acme/widgets@0123456789abcdef0123456789abcdef01234567"),
+        "{lock:?}"
+    );
+    let member = fs::read_to_string(root.join("packages/a").join("vael.jsonc")).unwrap();
+    assert!(member.contains("github:acme/widgets@v1"), "{member}");
 }
 
 /// One-file JSR package with `moduleGraph2`. No npm edges.
@@ -1040,5 +1088,42 @@ fn install_config_is_validated_before_workspace_classification() {
             "{config:?}: {message}"
         );
         assert_parent_isolated(&root, &manifest, &package_json, &registry);
+    }
+}
+
+struct StaticGithub {
+    fetched: vaeljs_npm::FetchedGithubPackage,
+}
+
+impl vaeljs_npm::GithubPackageClient for StaticGithub {
+    fn fetch_package(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _requested_ref: Option<&str>,
+    ) -> Result<vaeljs_npm::FetchedGithubPackage, String> {
+        Ok(self.fetched.clone())
+    }
+}
+
+fn github_archive(files: &[(&str, &str)]) -> vaeljs_npm::FetchedGithubPackage {
+    let mut tar = Vec::new();
+    for (rel, body) in files {
+        let name = format!("repo/{rel}");
+        let bytes = body.as_bytes();
+        tar.extend_from_slice(&tar_header(&name, bytes.len()));
+        tar.extend_from_slice(bytes);
+        let pad = (512 - (bytes.len() % 512)) % 512;
+        tar.resize(tar.len() + pad, 0);
+    }
+    tar.resize(tar.len() + 1024, 0);
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(&tar).unwrap();
+    let compressed = gz.finish().unwrap();
+    vaeljs_npm::FetchedGithubPackage {
+        commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        requested_ref: Some("v1".to_owned()),
+        archive_sha256: sha256_hex(&compressed),
+        compressed,
     }
 }

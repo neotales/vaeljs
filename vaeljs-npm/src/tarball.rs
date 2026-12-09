@@ -139,6 +139,11 @@ pub enum TarballError {
     #[error("tarball does not contain a root package.json")]
     MissingPackageJson,
 
+    /// A GitHub archive contained a native binary. npm ingestion skips these;
+    /// GitHub extraction rejects them.
+    #[error("GitHub archive contains native binary `{path}`")]
+    NativeBinary { path: String },
+
     /// Root `package.json` failed bounded parsing.
     #[error("invalid root package.json in tarball: {0}")]
     PackageJson(#[from] PackageJsonError),
@@ -229,6 +234,38 @@ impl PackageTree {
         tree.tree_sha256 = tree_sha256;
         Ok(Some(tree))
     }
+}
+
+/// Extracts a gzip-compressed tar in memory, stripping one top-level directory.
+///
+/// This does not check an npm SRI digest. Callers that have a `sha512` integrity
+/// must use [`TarballIngestor`] instead. The bounds and rejection list match
+/// that ingestor: symlinks, hardlinks, `..`, absolute paths, `node_modules`
+/// segments, duplicate paths, and native binaries (`.node`, `.dll`, `.so`,
+/// `.dylib`, and the same detector's `.exe` / `.wasm` / versioned `.so.N`)
+/// fail the extraction. [`TarballIngestor`] still omits native binaries instead
+/// of failing, so npm archives keep their existing exclusion behavior.
+pub(crate) fn extract_archive_files(
+    compressed: &[u8],
+    limits: &NpmLimits,
+) -> Result<BTreeMap<String, Vec<u8>>, TarballError> {
+    if compressed.len() > limits.max_tarball_compressed_bytes {
+        return Err(TarballError::CompressedLimitExceeded {
+            size: compressed.len(),
+            limit: limits.max_tarball_compressed_bytes,
+        });
+    }
+    let gz = GzDecoder::new(compressed);
+    let mut reader = BoundedReader::new(gz, limits.max_tarball_uncompressed_bytes);
+    let parsed = read_tar_entries(&mut reader, limits)?;
+    let mut files = BTreeMap::new();
+    for (rel_path, bytes) in parsed {
+        if is_native_binary_path(&rel_path) {
+            return Err(TarballError::NativeBinary { path: rel_path });
+        }
+        files.insert(rel_path, bytes);
+    }
+    Ok(files)
 }
 
 /// Verified tarball ingestor writing extracted regular files into [`CasStore`]

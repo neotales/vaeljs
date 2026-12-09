@@ -37,6 +37,7 @@ const RESERVED_HOST_SCHEMES: &[&str] = &[
     "jsr",
     "gh",
     "github",
+    "github-pkg",
     "node",
     "vael-host-native",
 ];
@@ -859,7 +860,7 @@ pub enum HostModuleValidationError {
         reason: String,
     },
     /// The module specifier uses a reserved scheme (`file:`, `http:`, `https:`,
-    /// `data:`, `blob:`, `npm:`, `jsr:`, `gh:`, `github:`, `node:`, or
+    /// `data:`, `blob:`, `npm:`, `jsr:`, `gh:`, `github:`, `github-pkg:`, `node:`, or
     /// `vael-host-native:`).
     ReservedScheme {
         /// The offending module specifier.
@@ -958,7 +959,7 @@ impl std::error::Error for HostModuleValidationError {}
 ///   whitespace.
 ///
 /// Rejects `"vael-host-native:*"`, `"file:"`, `"http:"`, `"https:"`, `"data:"`,
-/// `"blob:"`, `"npm:"`, `"jsr:"`, `"gh:"`, `"github:"`, and `"node:"`.
+/// `"blob:"`, `"npm:"`, `"jsr:"`, `"gh:"`, `"github:"`, `"github-pkg:"`, and `"node:"`.
 pub fn validate_host_specifier(specifier: &str) -> Result<(), HostModuleValidationError> {
     let invalid = |reason: &str| HostModuleValidationError::InvalidSpecifier {
         specifier: specifier.to_string(),
@@ -1598,6 +1599,7 @@ mod tests {
             "jsr:@std/path",
             "gh:owner/repo",
             "github:owner/repo",
+            "github-pkg:owner/repo",
             "node:fs",
         ] {
             let err = validate_host_specifier(reserved).expect_err(reserved);

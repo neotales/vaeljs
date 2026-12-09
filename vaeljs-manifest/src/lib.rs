@@ -91,6 +91,7 @@ pub use manifest::Pattern;
 pub use resolver::ImportResolver;
 pub use resolver::ResolvedImport;
 pub use specifier::GhSpecifier;
+pub use specifier::GithubPackageSpecifier;
 pub use specifier::JsrSpecifier;
 pub use specifier::MAX_SPECIFIER_BYTES;
 pub use specifier::NormalizedSpecifier;

@@ -89,7 +89,7 @@ Options:
   --offline            use only vael.lock and the cache
   -h, --help           show this help
 
-`github:` is not implemented yet. `jsr:` is pinned in vael.lock.
+`jsr:` is pinned in vael.lock. `github:` and `gh:` install public packages.
 Lifecycle scripts are never executed. Nothing creates node_modules.
 Inside a vael.jsonc workspace, a single vael.lock lives beside the workspace root manifest.
 
@@ -403,15 +403,16 @@ fn execute_add(args: &AddArgs) -> Result<vaeljs_npm::InstallReport, vaeljs_npm::
     })?;
     let cache_root = package_cache_dir().map_err(vaeljs_npm::InstallFailure::Runtime)?;
     let built = build_clients(&cwd).map_err(vaeljs_npm::InstallFailure::Runtime)?;
-    let (registry, jsr) = if args.offline {
-        (None, None)
+    let (registry, jsr, github) = if args.offline {
+        (None, None, None)
     } else {
         (
             Some(built.npm.as_ref()),
             Some(&built.jsr as &dyn vaeljs_npm::JsrRegistry),
+            Some(&built.github),
         )
     };
-    vaeljs_npm::add_packages_with_jsr(
+    vaeljs_npm::add_packages_with_clients(
         &vaeljs_npm::AddOptions {
             cwd,
             config: match &args.config {
@@ -427,6 +428,7 @@ fn execute_add(args: &AddArgs) -> Result<vaeljs_npm::InstallReport, vaeljs_npm::
         },
         registry,
         jsr,
+        github,
     )
 }
 
@@ -444,7 +446,7 @@ fn execute_install(
     } else {
         Some(build_clients(&cwd).map_err(vaeljs_npm::InstallFailure::Runtime)?)
     };
-    vaeljs_npm::install_project_with_jsr(
+    vaeljs_npm::install_project_with_clients(
         &vaeljs_npm::InstallOptions {
             cwd,
             config: match &args.config {
@@ -459,6 +461,7 @@ fn execute_install(
         built
             .as_ref()
             .map(|built| &built.jsr as &dyn vaeljs_npm::JsrRegistry),
+        built.as_ref().map(|built| &built.github),
     )
 }
 
@@ -485,6 +488,7 @@ fn package_cache_dir() -> Result<PathBuf, String> {
 struct BuiltClients {
     npm: Box<dyn vaeljs_npm::NpmRegistry>,
     jsr: vaeljs_npm::RemoteJsrRegistry,
+    github: vaeljs_npm::RemoteGithubClient,
 }
 
 #[cfg(feature = "npm")]
@@ -503,8 +507,9 @@ fn build_clients(project_dir: &std::path::Path) -> Result<BuiltClients, String> 
     };
     let client = vaeljs_remote::RemoteClient::new(vaeljs_remote::RemoteOptions::new());
     let jsr = vaeljs_npm::RemoteJsrRegistry::with_client(&client);
+    let github = vaeljs_npm::RemoteGithubClient::with_client(&client);
     let npm = Box::new(vaeljs_npm::RemoteNpmRegistry::with_client_and_npmrc(
         origin, client, npmrc, false,
     ));
-    Ok(BuiltClients { npm, jsr })
+    Ok(BuiltClients { npm, jsr, github })
 }

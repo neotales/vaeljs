@@ -17,6 +17,23 @@ fn canonical(input: &str) -> String {
 }
 
 #[test]
+fn package_form_github_is_stored_as_github_not_a_raw_url() {
+    let omitted = normalize_specifier("github:acme/widgets").expect("package");
+    assert_eq!(omitted.canonical(), "github:acme/widgets");
+    let aliased = normalize_specifier("gh:acme/widgets@v1").expect("alias");
+    assert_eq!(aliased.canonical(), "github:acme/widgets@v1");
+    assert!(normalize_specifier("github:acme/widgets@v1/mod.ts").is_ok());
+    assert_ne!(
+        normalize_specifier("github:acme/widgets@v1/mod.ts")
+            .unwrap()
+            .canonical(),
+        "github:acme/widgets@v1"
+    );
+    assert!(normalize_specifier("github:acme/widgets@/mod.ts").is_err());
+    assert!(normalize_specifier("gh:acme/widgets/mod.ts/@v1").is_ok());
+}
+
+#[test]
 fn normalizes_gh_to_a_raw_url() {
     let specifier =
         normalize_specifier("gh:owner/repo/src/mod.ts/@v1.2.3").expect("valid gh specifier");
@@ -87,8 +104,6 @@ fn a_new_form_reference_is_one_segment_and_the_path_may_contain_at() {
 #[test]
 fn rejects_malformed_new_gh_and_github_forms() {
     for input in [
-        "gh:owner/repo",
-        "gh:owner/repo@v1",
         "gh:owner/repo@v1/",
         "gh:owner/repo@/mod.ts",
         "gh:owner/repo@@v1/mod.ts",
@@ -103,7 +118,6 @@ fn rejects_malformed_new_gh_and_github_forms() {
         "gh:owner/repo@v1/a\\b.ts",
         "gh:owner/repo@..hidden/mod.ts",
         "gh:owner/repo@v1/.mod.ts/../x.ts",
-        "github:owner/repo@v1",
         "github:owner/repo@v1/../x.ts",
         "github:-owner/repo@v1/mod.ts",
         "github:owner/.git@v1/mod.ts",

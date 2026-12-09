@@ -117,6 +117,8 @@
 //! These are current limitations, not planned API contracts. Check the tests
 //! and the crate-level documentation for the surface that exists today.
 
+#[cfg(feature = "npm")]
+mod github_pkg_loader;
 mod loader;
 mod reactor;
 mod runtime;
