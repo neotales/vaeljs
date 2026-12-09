@@ -60,7 +60,7 @@ fn main() -> Result<(), vaeljs_node_core::NodeCoreError> {
 * **`child_process`**: Shell-free `spawn_sync` with concurrent bounded pipe draining and timeout reaping, plus the shared streaming `spawn` factory (`stdio` `"pipe"`, `"ignore"`, and `"inherit"`). Omitting `options.env` forwards a snapshot of `process.env`, including runtime overrides and deletions; providing `env` replaces that snapshot completely.
 * **`crypto` / `fs`**: Direct re-exports of `vaeljs_std::crypto` and `vaeljs_std::fs`.
 * **`net`**: Strict IPv4/IPv6 parsing, CIDR/`BlockList` containment helpers, and bounded RFC 1035 DNS wire-format query/response codecs.
-* **`os` / `path` / `process` / `tty` / `url` / `zlib`**: Bounded host metadata, POSIX/Win32 lexical paths (`matches_glob`, `to_namespaced_path`), `exec_path`, env snapshot, `getBuiltinModule`, stdio, monotonic clock, `isatty`, hardened `file:` URL handling, and synchronous gzip/deflate/unzip + `crc32`.
+* **`os` / `path` / `process` / `tty` / `url` / `zlib`**: Bounded host metadata, POSIX/Win32 lexical paths (`matches_glob`, `to_namespaced_path`), `exec_path`, env snapshot, `getBuiltinModule`, stdio, monotonic clock, `isatty`, hardened `file:` URL handling, and gzip/deflate/unzip/Brotli plus incremental streams and `crc32`.
 * **`NODE_COMPAT_FACTORY_SOURCE`**: Shared strict-ESM module factory embedded by both runtimes with zero `globalThis` leakage. Streaming `spawn` stdio, `process.env` snapshot forwarding, and `process.getBuiltinModule` live in this factory; the host adapters live in `vaeljs-core` and `vaeljs-lite-core`.
 
 ## Limitations

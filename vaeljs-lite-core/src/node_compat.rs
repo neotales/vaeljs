@@ -78,9 +78,10 @@ use vaeljs_node_core::url::{
     ParsedUrl, UrlComponent, file_url_to_path, parse_url, path_to_file_url, update_url,
 };
 use vaeljs_node_core::zlib::{
-    crc32 as zlib_crc32, deflate as zlib_deflate, deflate_raw as zlib_deflate_raw,
-    gunzip as zlib_gunzip, gzip as zlib_gzip, inflate as zlib_inflate,
-    inflate_raw as zlib_inflate_raw, unzip as zlib_unzip,
+    ZlibStreamKind, ZlibStreamOptions, ZlibStreamTable, brotli_compress as zlib_brotli_compress,
+    brotli_decompress as zlib_brotli_decompress, crc32 as zlib_crc32, deflate as zlib_deflate,
+    deflate_raw as zlib_deflate_raw, gunzip as zlib_gunzip, gzip as zlib_gzip,
+    inflate as zlib_inflate, inflate_raw as zlib_inflate_raw, unzip as zlib_unzip,
 };
 use vaeljs_node_core::{NodeCoreError, NodeCoreErrorCode};
 
@@ -462,6 +463,16 @@ const ZLIB_EXPORTS: &[&str] = &[
     "createInflateRaw",
     #[cfg(not(target_arch = "wasm32"))]
     "createUnzip",
+    "brotliCompressSync",
+    "brotliDecompressSync",
+    #[cfg(not(target_arch = "wasm32"))]
+    "brotliCompress",
+    #[cfg(not(target_arch = "wasm32"))]
+    "brotliDecompress",
+    #[cfg(not(target_arch = "wasm32"))]
+    "createBrotliCompress",
+    #[cfg(not(target_arch = "wasm32"))]
+    "createBrotliDecompress",
     "constants",
     "codes",
 ];
@@ -565,6 +576,7 @@ pub(super) struct NodeCompatState {
     pub(super) fd_table: Arc<Mutex<FdTable>>,
     pub(super) digest_table: RefCell<DigestTable>,
     pub(super) cipher_table: RefCell<CipherTable>,
+    pub(super) zlib_streams: RefCell<ZlibStreamTable>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) pending_read_targets:
         RefCell<HashMap<crate::reactor::OpId, Persistent<Value<'static>>>>,
@@ -2229,6 +2241,121 @@ fn host_zlib_crc32<'js>(ctx: Ctx<'js>, data: Value<'js>, init: Opt<Value<'js>>) 
     .transpose()?;
     with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
         Ok(f64::from(zlib_crc32(slice, seed)))
+    })
+}
+
+fn parse_zlib_opt_u32<'js>(
+    ctx: &Ctx<'js>,
+    arg: Opt<Value<'js>>,
+    name: &str,
+) -> Result<Option<u32>> {
+    match arg.0 {
+        None => Ok(None),
+        Some(v) if v.is_undefined() || v.is_null() => Ok(None),
+        Some(v) => {
+            let num = v
+                .as_number()
+                .ok_or_else(|| Exception::throw_type(ctx, &format!("{name} must be a number")))?;
+            let raw = parse_non_neg_u64(ctx, num, name)?;
+            Ok(Some(u32::try_from(raw).unwrap_or(u32::MAX)))
+        }
+    }
+}
+
+fn zlib_stream_opts_from_js<'js>(
+    ctx: &Ctx<'js>,
+    level: Opt<Value<'js>>,
+    quality: Opt<Value<'js>>,
+    lgwin: Opt<Value<'js>>,
+    max_output: Opt<Value<'js>>,
+) -> Result<ZlibStreamOptions> {
+    Ok(ZlibStreamOptions {
+        level: parse_zlib_opt_u32(ctx, level, "level")?,
+        quality: parse_zlib_opt_u32(ctx, quality, "quality")?,
+        lgwin: parse_zlib_opt_u32(ctx, lgwin, "lgwin")?,
+        max_output: parse_zlib_max_output(ctx, max_output)?,
+    })
+}
+
+fn with_zlib_table<'js, T>(
+    ctx: &Ctx<'js>,
+    f: impl FnOnce(&mut ZlibStreamTable) -> std::result::Result<T, NodeCoreError>,
+) -> Result<T> {
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let mut table = state.zlib_streams.borrow_mut();
+    f(&mut table).map_err(|err| throw_core_error(ctx, err))
+}
+
+fn host_zlib_brotli_compress_sync<'js>(
+    ctx: Ctx<'js>,
+    data: Value<'js>,
+    quality: Opt<Value<'js>>,
+    lgwin: Opt<Value<'js>>,
+) -> Result<TypedArray<'js, u8>> {
+    let quality = parse_zlib_opt_u32(&ctx, quality, "quality")?;
+    let lgwin = parse_zlib_opt_u32(&ctx, lgwin, "lgwin")?;
+    let out = with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
+        zlib_brotli_compress(slice, quality, lgwin).map_err(|err| throw_core_error(&ctx, err))
+    })?;
+    TypedArray::<u8>::new(ctx, out)
+}
+
+fn host_zlib_brotli_decompress_sync<'js>(
+    ctx: Ctx<'js>,
+    data: Value<'js>,
+    arg: Opt<Value<'js>>,
+) -> Result<TypedArray<'js, u8>> {
+    let max_output = parse_zlib_max_output(&ctx, arg)?;
+    let out = with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
+        zlib_brotli_decompress(slice, max_output).map_err(|err| throw_core_error(&ctx, err))
+    })?;
+    TypedArray::<u8>::new(ctx, out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_zlib_stream_create<'js>(
+    ctx: Ctx<'js>,
+    kind: String,
+    level: Opt<Value<'js>>,
+    quality: Opt<Value<'js>>,
+    lgwin: Opt<Value<'js>>,
+    max_output: Opt<Value<'js>>,
+) -> Result<u32> {
+    let parsed = ZlibStreamKind::parse(&kind).map_err(|err| throw_core_error(&ctx, err))?;
+    let opts = zlib_stream_opts_from_js(&ctx, level, quality, lgwin, max_output)?;
+    with_zlib_table(&ctx, |table| table.create(parsed, opts))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_zlib_stream_write<'js>(
+    ctx: Ctx<'js>,
+    id: u32,
+    data: Value<'js>,
+) -> Result<TypedArray<'js, u8>> {
+    let bytes = read_bytes(&ctx, &data, "expected Uint8Array")?;
+    let out = with_zlib_table(&ctx, |table| table.write(id, &bytes))?;
+    TypedArray::<u8>::new(ctx, out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_zlib_stream_finish<'js>(ctx: Ctx<'js>, id: u32) -> Result<TypedArray<'js, u8>> {
+    let out = with_zlib_table(&ctx, |table| table.finish(id))?;
+    TypedArray::<u8>::new(ctx, out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_zlib_stream_flush<'js>(ctx: Ctx<'js>, id: u32) -> Result<TypedArray<'js, u8>> {
+    let out = with_zlib_table(&ctx, |table| table.flush(id))?;
+    TypedArray::<u8>::new(ctx, out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_zlib_stream_destroy(ctx: Ctx<'_>, id: u32) -> Result<()> {
+    with_zlib_table(&ctx, |table| {
+        table.destroy(id);
+        Ok(())
     })
 }
 
@@ -4759,6 +4886,14 @@ pub(super) fn install<'js>(
         Function::new(ctx.clone(), host_zlib_unzip_sync)?,
     )?;
     host.set("zlibCrc32", Function::new(ctx.clone(), host_zlib_crc32)?)?;
+    host.set(
+        "zlibBrotliCompressSync",
+        Function::new(ctx.clone(), host_zlib_brotli_compress_sync)?,
+    )?;
+    host.set(
+        "zlibBrotliDecompressSync",
+        Function::new(ctx.clone(), host_zlib_brotli_decompress_sync)?,
+    )?;
 
     host.set(
         "utilIsProxy",
@@ -5083,6 +5218,53 @@ pub(super) fn install<'js>(
                 zlib_decompress_async(ctx, r, data, arg, zlib_unzip)
             }
         );
+        bind_reactor!(
+            "zlibBrotliCompressAsync",
+            |ctx, r, data: Value<'js>, quality: Opt<Value<'js>>, lgwin: Opt<Value<'js>>| {
+                catch_to_rejected_promise(&ctx, |ctx| {
+                    let quality = parse_zlib_opt_u32(ctx, quality, "quality")?;
+                    let lgwin = parse_zlib_opt_u32(ctx, lgwin, "lgwin")?;
+                    let bytes = read_bytes(ctx, &data, "expected Uint8Array")?;
+                    spawn_node_async(
+                        ctx,
+                        r,
+                        move || zlib_brotli_compress(&bytes, quality, lgwin),
+                        |ctx, res| match res {
+                            Ok(out) => Ok(crate::reactor::JsOutcome::Resolve(
+                                TypedArray::<u8>::new(ctx.clone(), out)?.into_value(),
+                            )),
+                            Err(err) => core_error_outcome(ctx, err),
+                        },
+                    )
+                })
+            }
+        );
+        bind_reactor!(
+            "zlibBrotliDecompressAsync",
+            |ctx, r, data: Value<'js>, arg: Opt<Value<'js>>| {
+                zlib_decompress_async(ctx, r, data, arg, zlib_brotli_decompress)
+            }
+        );
+        host.set(
+            "zlibStreamCreate",
+            Function::new(ctx.clone(), host_zlib_stream_create)?,
+        )?;
+        host.set(
+            "zlibStreamWrite",
+            Function::new(ctx.clone(), host_zlib_stream_write)?,
+        )?;
+        host.set(
+            "zlibStreamFinish",
+            Function::new(ctx.clone(), host_zlib_stream_finish)?,
+        )?;
+        host.set(
+            "zlibStreamFlush",
+            Function::new(ctx.clone(), host_zlib_stream_flush)?,
+        )?;
+        host.set(
+            "zlibStreamDestroy",
+            Function::new(ctx.clone(), host_zlib_stream_destroy)?,
+        )?;
 
         #[cfg(feature = "timers")]
         {
@@ -5185,6 +5367,7 @@ pub(super) fn install<'js>(
         fd_table: Arc::new(Mutex::new(FdTable::new())),
         digest_table: RefCell::new(DigestTable::default()),
         cipher_table: RefCell::new(CipherTable::new(CipherLimits::default(), cipher_budget)),
+        zlib_streams: RefCell::new(ZlibStreamTable::default()),
         #[cfg(not(target_arch = "wasm32"))]
         pending_read_targets: RefCell::new(HashMap::new()),
         #[cfg(not(target_arch = "wasm32"))]

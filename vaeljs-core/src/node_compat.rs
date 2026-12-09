@@ -73,9 +73,10 @@ use vaeljs_node_core::url::{
     UrlComponent, file_url_to_path, parse_url, path_to_file_url, update_url,
 };
 use vaeljs_node_core::zlib::{
-    crc32 as zlib_crc32, deflate as zlib_deflate, deflate_raw as zlib_deflate_raw,
-    gunzip as zlib_gunzip, gzip as zlib_gzip, inflate as zlib_inflate,
-    inflate_raw as zlib_inflate_raw, unzip as zlib_unzip,
+    ZlibStreamKind, ZlibStreamOptions, ZlibStreamTable, brotli_compress as zlib_brotli_compress,
+    brotli_decompress as zlib_brotli_decompress, crc32 as zlib_crc32, deflate as zlib_deflate,
+    deflate_raw as zlib_deflate_raw, gunzip as zlib_gunzip, gzip as zlib_gzip,
+    inflate as zlib_inflate, inflate_raw as zlib_inflate_raw, unzip as zlib_unzip,
 };
 use vaeljs_node_core::{NodeCoreError, NodeCoreErrorCode};
 use zeroize::Zeroizing;
@@ -3208,6 +3209,132 @@ async fn op_node_zlib_unzip_async(
     run_blocking(move || zlib_unzip(&bytes, max_output).map_err(NodeOpError::from_core)).await
 }
 
+fn zlib_stream_opts(
+    level: Option<f64>,
+    quality: Option<f64>,
+    lgwin: Option<f64>,
+    max_output: Option<f64>,
+) -> Result<ZlibStreamOptions, NodeOpError> {
+    Ok(ZlibStreamOptions {
+        level: parse_opt_nonneg_u32(level, "level")?,
+        quality: parse_opt_nonneg_u32(quality, "quality")?,
+        lgwin: parse_opt_nonneg_u32(lgwin, "lgwin")?,
+        max_output: parse_opt_nonneg_usize(max_output, "maxOutputLength")?,
+    })
+}
+
+#[op2]
+#[buffer]
+fn op_node_zlib_brotli_compress_sync<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    data: v8::Local<'s, v8::Value>,
+    quality: Option<f64>,
+    lgwin: Option<f64>,
+) -> Result<Vec<u8>, NodeOpError> {
+    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let quality = parse_opt_nonneg_u32(quality, "quality")?;
+    let lgwin = parse_opt_nonneg_u32(lgwin, "lgwin")?;
+    zlib_brotli_compress(&bytes, quality, lgwin).map_err(NodeOpError::from_core)
+}
+
+#[op2]
+#[buffer]
+fn op_node_zlib_brotli_decompress_sync<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    data: v8::Local<'s, v8::Value>,
+    max_output: Option<f64>,
+) -> Result<Vec<u8>, NodeOpError> {
+    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
+    zlib_brotli_decompress(&bytes, max_output).map_err(NodeOpError::from_core)
+}
+
+#[op2]
+#[buffer]
+async fn op_node_zlib_brotli_compress_async(
+    #[buffer(copy)] bytes: Vec<u8>,
+    quality: Option<f64>,
+    lgwin: Option<f64>,
+) -> Result<Vec<u8>, NodeOpError> {
+    let quality = parse_opt_nonneg_u32(quality, "quality")?;
+    let lgwin = parse_opt_nonneg_u32(lgwin, "lgwin")?;
+    run_blocking(move || {
+        zlib_brotli_compress(&bytes, quality, lgwin).map_err(NodeOpError::from_core)
+    })
+    .await
+}
+
+#[op2]
+#[buffer]
+async fn op_node_zlib_brotli_decompress_async(
+    #[buffer(copy)] bytes: Vec<u8>,
+    max_output: Option<f64>,
+) -> Result<Vec<u8>, NodeOpError> {
+    let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
+    run_blocking(move || zlib_brotli_decompress(&bytes, max_output).map_err(NodeOpError::from_core))
+        .await
+}
+
+#[op2]
+fn op_node_zlib_stream_create(
+    state: &mut OpState,
+    #[string] kind: String,
+    level: Option<f64>,
+    quality: Option<f64>,
+    lgwin: Option<f64>,
+    max_output: Option<f64>,
+) -> Result<u32, NodeOpError> {
+    let kind = ZlibStreamKind::parse(&kind).map_err(NodeOpError::from_core)?;
+    let opts = zlib_stream_opts(level, quality, lgwin, max_output)?;
+    state
+        .borrow_mut::<ZlibStreamTable>()
+        .create(kind, opts)
+        .map_err(NodeOpError::from_core)
+}
+
+#[op2]
+#[buffer]
+fn op_node_zlib_stream_write<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    handle: f64,
+    data: v8::Local<'s, v8::Value>,
+) -> Result<Vec<u8>, NodeOpError> {
+    let id = parse_nonneg_u32(handle, "handle")?;
+    let bytes = read_v8_bytes(scope, data, "chunk must be a TypedArray or DataView")?;
+    state
+        .borrow_mut::<ZlibStreamTable>()
+        .write(id, &bytes)
+        .map_err(NodeOpError::from_core)
+}
+
+#[op2]
+#[buffer]
+fn op_node_zlib_stream_finish(state: &mut OpState, handle: f64) -> Result<Vec<u8>, NodeOpError> {
+    let id = parse_nonneg_u32(handle, "handle")?;
+    state
+        .borrow_mut::<ZlibStreamTable>()
+        .finish(id)
+        .map_err(NodeOpError::from_core)
+}
+
+#[op2]
+#[buffer]
+fn op_node_zlib_stream_flush(state: &mut OpState, handle: f64) -> Result<Vec<u8>, NodeOpError> {
+    let id = parse_nonneg_u32(handle, "handle")?;
+    state
+        .borrow_mut::<ZlibStreamTable>()
+        .flush(id)
+        .map_err(NodeOpError::from_core)
+}
+
+#[op2(fast)]
+fn op_node_zlib_stream_destroy(state: &mut OpState, handle: f64) -> Result<(), NodeOpError> {
+    let id = parse_nonneg_u32(handle, "handle")?;
+    state.borrow_mut::<ZlibStreamTable>().destroy(id);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // timers ops (Tokio-backed, V8 only)
 // ---------------------------------------------------------------------------
@@ -3411,6 +3538,15 @@ deno_core::extension!(
         op_node_zlib_deflate_raw_async,
         op_node_zlib_inflate_raw_async,
         op_node_zlib_unzip_async,
+        op_node_zlib_brotli_compress_sync,
+        op_node_zlib_brotli_decompress_sync,
+        op_node_zlib_brotli_compress_async,
+        op_node_zlib_brotli_decompress_async,
+        op_node_zlib_stream_create,
+        op_node_zlib_stream_write,
+        op_node_zlib_stream_finish,
+        op_node_zlib_stream_flush,
+        op_node_zlib_stream_destroy,
         op_node_timer_create,
         op_node_timer_wait,
         op_node_timer_cancel,
@@ -3464,6 +3600,7 @@ deno_core::extension!(
         state.put(NodeWatcherTable::default());
         state.put(NodeNetState::default());
         state.put(crate::node_child_spawn::NodeChildTable::default());
+        state.put(ZlibStreamTable::default());
     },
     docs = "Private host ops for Node.js compatibility modules (`node:*`)."
 );
@@ -3850,6 +3987,12 @@ const ZLIB_EXPORTS: &[FastStaticString] = &[
     ascii_str!("createDeflateRaw"),
     ascii_str!("createInflateRaw"),
     ascii_str!("createUnzip"),
+    ascii_str!("brotliCompressSync"),
+    ascii_str!("brotliDecompressSync"),
+    ascii_str!("brotliCompress"),
+    ascii_str!("brotliDecompress"),
+    ascii_str!("createBrotliCompress"),
+    ascii_str!("createBrotliDecompress"),
     ascii_str!("constants"),
     ascii_str!("codes"),
 ];
@@ -4493,6 +4636,15 @@ fn build_v8_node_bootstrap() -> String {
         zlibDeflateRawAsync: (b, arg) => ops.op_node_zlib_deflate_raw_async(rejectSab(b), arg),
         zlibInflateRawAsync: (b, arg) => ops.op_node_zlib_inflate_raw_async(rejectSab(b), arg),
         zlibUnzipAsync: (b, arg) => ops.op_node_zlib_unzip_async(rejectSab(b), arg),
+        zlibBrotliCompressSync: (b, quality, lgwin) => ops.op_node_zlib_brotli_compress_sync(b, quality, lgwin),
+        zlibBrotliDecompressSync: (b, maxOut) => ops.op_node_zlib_brotli_decompress_sync(b, maxOut),
+        zlibBrotliCompressAsync: (b, quality, lgwin) => ops.op_node_zlib_brotli_compress_async(rejectSab(b), quality, lgwin),
+        zlibBrotliDecompressAsync: (b, maxOut) => ops.op_node_zlib_brotli_decompress_async(rejectSab(b), maxOut),
+        zlibStreamCreate: (kind, level, quality, lgwin, maxOut) => ops.op_node_zlib_stream_create(kind, level, quality, lgwin, maxOut),
+        zlibStreamWrite: (id, chunk) => ops.op_node_zlib_stream_write(id, chunk),
+        zlibStreamFinish: (id) => ops.op_node_zlib_stream_finish(id),
+        zlibStreamFlush: (id) => ops.op_node_zlib_stream_flush(id),
+        zlibStreamDestroy: (id) => ops.op_node_zlib_stream_destroy(id),
         timerSchedule: (delayMs, isRepeat, cb) => startTimer(delayMs, Boolean(isRepeat), false, cb),
         timerImmediate: (cb) => startTimer(0, false, true, cb),
         timerCancel,

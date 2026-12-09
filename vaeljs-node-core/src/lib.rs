@@ -17,8 +17,8 @@
 //! * [`url`]: Hardened `file:` URL to local path conversion and formatting.
 //! * [`buffer`]: Bounded encoding and decoding for `utf8`, `hex`, `base64`,
 //!   `base64url`, `latin1`, `ascii`, and `utf16le`.
-//! * [`zlib`]: Bounded synchronous gzip/deflate/deflate-raw/unzip compression and
-//!   IEEE CRC-32 checksums (`crc32`).
+//! * [`zlib`]: Bounded gzip/deflate/deflate-raw/unzip/Brotli compression, incremental
+//!   streams, and IEEE CRC-32 checksums (`crc32`).
 //! * [`tty`]: Standard I/O terminal detection (`isatty`).
 //! * [`net`]: Strict IPv4/IPv6 parsing, CIDR/`BlockList` containment helpers, and
 //!   bounded RFC 1035 DNS wire-format query/response codecs.
