@@ -4971,6 +4971,7 @@ version = "0.0.0-alpha.11"
 dependencies = [
  "base64 0.23.1",
  "flate2",
+ "neotales-env",
  "neotales-ssh",
  "serde_json",
  "sha2",
@@ -5072,6 +5073,7 @@ version = "0.0.0-alpha.11"
 dependencies = [
  "base64 0.23.1",
  "flate2",
+ "neotales-env",
  "sha2",
  "tempfile",
  "vaeljs-dts",

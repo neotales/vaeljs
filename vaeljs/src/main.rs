@@ -84,27 +84,39 @@ fn main() -> ExitCode {
             config,
             npm,
             node_compat,
-        } => match resolve_allow_remote(allow_remote) {
-            Ok(allow_remote) => run(&prog_name, input, allow_remote, &config, npm, node_compat),
-            Err(message) => startup_failure(&prog_name, &message),
-        },
+            env,
+        } => {
+            if let Err(message) = apply_inline_env(&env) {
+                return startup_failure(&prog_name, &message);
+            }
+            match resolve_allow_remote(allow_remote) {
+                Ok(allow_remote) => run(&prog_name, input, allow_remote, &config, npm, node_compat),
+                Err(message) => startup_failure(&prog_name, &message),
+            }
+        }
         Command::Test {
             patterns,
             allow_remote,
             config,
             npm,
             node_compat,
-        } => match resolve_allow_remote(allow_remote) {
-            Ok(allow_remote) => run_tests(
-                &prog_name,
-                &patterns,
-                allow_remote,
-                &config,
-                npm,
-                node_compat,
-            ),
-            Err(message) => startup_failure(&prog_name, &message),
-        },
+            env,
+        } => {
+            if let Err(message) = apply_inline_env(&env) {
+                return startup_failure(&prog_name, &message);
+            }
+            match resolve_allow_remote(allow_remote) {
+                Ok(allow_remote) => run_tests(
+                    &prog_name,
+                    &patterns,
+                    allow_remote,
+                    &config,
+                    npm,
+                    node_compat,
+                ),
+                Err(message) => startup_failure(&prog_name, &message),
+            }
+        }
         Command::Types { profile, out_dir } => run_types(&prog_name, profile, out_dir.as_deref()),
         Command::TypesHelp => {
             print!("{}", types_help(&prog_name));
@@ -115,20 +127,43 @@ fn main() -> ExitCode {
             node_compat,
             config,
             project,
-        } => run_lsp(
-            &prog_name,
-            profile,
-            node_compat,
-            &config,
-            project.as_deref(),
-        ),
-        Command::LspParseWorker => run_lsp_parse_worker(&prog_name),
+            env,
+        } => {
+            if let Err(message) = apply_inline_env(&env) {
+                return startup_failure(&prog_name, &message);
+            }
+            run_lsp(
+                &prog_name,
+                profile,
+                node_compat,
+                &config,
+                project.as_deref(),
+            )
+        }
+        Command::LspParseWorker { env } => {
+            if let Err(message) = apply_inline_env(&env) {
+                return startup_failure(&prog_name, &message);
+            }
+            run_lsp_parse_worker(&prog_name)
+        }
         Command::LspHelp => {
             print!("{}", lsp_help(&prog_name));
             ExitCode::SUCCESS
         }
         #[cfg(feature = "vael-db")]
-        Command::Db(cmd) => db_cli::run_db_command(&prog_name, cmd),
+        Command::Db { command, env } => {
+            // Help pages are not executing commands and must not mutate the environment.
+            if !matches!(
+                command,
+                db_cli::DbCommand::DbHelp
+                    | db_cli::DbCommand::MigrateHelp
+                    | db_cli::DbCommand::SubcommandHelp(_)
+            ) && let Err(message) = apply_inline_env(&env)
+            {
+                return startup_failure(&prog_name, &message);
+            }
+            db_cli::run_db_command(&prog_name, command)
+        }
     }
 }
 
@@ -158,25 +193,79 @@ fn startup_parse_failure(prog_name: &str, raw_args: &[OsString], message: &str) 
     startup_failure(prog_name, message)
 }
 
+/// Whether a failed parse of `raw_args` should emit the `db` JSON usage envelope.
+///
+/// Leading inline `KEY=VALUE` assignments are skipped with the same `KEY=` rule
+/// as argument parsing, including a valid `KEY=` prefix whose value contains NUL
+/// or non-UTF-8 bytes. Global options that take a separate value (`--config`,
+/// `-e`, `--eval`) are skipped together with that value, so a path cannot be
+/// mistaken for the command name. The check never echoes argument text.
 #[cfg(feature = "vael-db")]
 fn db_args_want_json(raw_args: &[OsString]) -> bool {
     let mut seen_db = false;
     let mut seen_json = false;
-    for arg in raw_args {
-        if let Some(s) = arg.to_str() {
-            if !seen_db && !s.starts_with('-') {
-                if s == "db" {
-                    seen_db = true;
-                } else {
-                    return false;
+    let mut index = 0;
+    while index < raw_args.len() {
+        let arg = &raw_args[index];
+        if !seen_db {
+            if let Some(text) = arg.to_str()
+                && global_option_takes_value(text)
+            {
+                index += 1;
+                if index < raw_args.len() {
+                    index += 1;
                 }
+                continue;
             }
-            if s == "--json" {
-                seen_json = true;
+            if is_leading_inline_env(arg) {
+                index += 1;
+                continue;
             }
+            if let Some(text) = arg.to_str() {
+                if text == "--json" {
+                    seen_json = true;
+                }
+                if !text.starts_with('-') {
+                    if text == "db" {
+                        seen_db = true;
+                    } else {
+                        return false;
+                    }
+                }
+            } else {
+                return false;
+            }
+        } else if arg.to_str() == Some("--json") {
+            seen_json = true;
         }
+        index += 1;
     }
     seen_db && seen_json
+}
+
+/// True when `text` is a global option whose next argument is a value, not a command.
+#[cfg(feature = "vael-db")]
+fn global_option_takes_value(text: &str) -> bool {
+    matches!(text, "--config" | "-e" | "--eval")
+}
+
+/// True when `arg` is an inline `KEY=VALUE` the top-level parser would consume.
+///
+/// A NUL or non-UTF-8 value still matches. Parsing recognizes the `KEY=` prefix
+/// before it rejects the value, so a secret there must not change whether a
+/// later `db --json` parse error is JSON.
+#[cfg(feature = "vael-db")]
+fn is_leading_inline_env(arg: &OsStr) -> bool {
+    if let Some(text) = arg.to_str() {
+        if text.starts_with('-') {
+            return false;
+        }
+        let Some((key, _)) = text.split_once('=') else {
+            return false;
+        };
+        return is_env_key(key);
+    }
+    os_arg_has_env_key_prefix(arg)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +295,8 @@ enum Command {
         config: ConfigChoice,
         npm: NpmFlags,
         node_compat: bool,
+        /// Inline `KEY=VALUE` assignments, in order. The last write of a key wins.
+        env: Vec<(String, String)>,
     },
     Test {
         patterns: Vec<String>,
@@ -213,6 +304,8 @@ enum Command {
         config: ConfigChoice,
         npm: NpmFlags,
         node_compat: bool,
+        /// Inline `KEY=VALUE` assignments, in order. The last write of a key wins.
+        env: Vec<(String, String)>,
     },
     Types {
         profile: Profile,
@@ -224,11 +317,20 @@ enum Command {
         node_compat: bool,
         config: ConfigChoice,
         project: Option<PathBuf>,
+        /// Inline `KEY=VALUE` assignments, in order. The last write of a key wins.
+        env: Vec<(String, String)>,
     },
-    LspParseWorker,
+    LspParseWorker {
+        /// Inline `KEY=VALUE` assignments, in order. The last write of a key wins.
+        env: Vec<(String, String)>,
+    },
     LspHelp,
     #[cfg(feature = "vael-db")]
-    Db(db_cli::DbCommand),
+    Db {
+        command: db_cli::DbCommand,
+        /// Inline `KEY=VALUE` assignments, in order. The last write of a key wins.
+        env: Vec<(String, String)>,
+    },
     Help,
     Version,
 }
@@ -337,6 +439,125 @@ fn boolean_env_error(name: &str) -> String {
 enum Input {
     Path(PathBuf),
     Url(String),
+    /// In-memory source from `-e` / `--eval`.
+    Eval(String),
+}
+
+/// Applies inline `KEY=VALUE` assignments before any environment is read.
+///
+/// Must run on the main thread, before [`resolve_allow_remote`] and before a
+/// [`Runtime`] is built, so `VAELJS_ALLOW_REMOTE`, `vael:env`, `node:process`,
+/// and child processes all observe the same values. The last assignment of a
+/// repeated key wins because writes happen in order. Errors name the key and
+/// never echo the value.
+fn apply_inline_env(assignments: &[(String, String)]) -> Result<(), String> {
+    for (key, value) in assignments {
+        neotales_env::set_var(key, value).map_err(|error| match error {
+            neotales_env::EnvError::NulValue => {
+                "environment variable values must not contain NUL bytes".to_string()
+            }
+            other => format!("cannot set environment variable `{key}`: {other}"),
+        })?;
+    }
+    Ok(())
+}
+
+/// Module identity for `-e` / `--eval`.
+///
+/// The `.vts` suffix selects erasable TypeScript stripping, so plain JavaScript
+/// and type annotations both run. Anchoring the name to the working directory
+/// makes relative imports, `import.meta.url`, and `vael.jsonc` / `package.json`
+/// discovery resolve there. A missing working directory falls back to a
+/// relative name.
+fn eval_source_path() -> PathBuf {
+    std::env::current_dir()
+        .map(|dir| dir.join("[eval].vts"))
+        .unwrap_or_else(|_| PathBuf::from("[eval].vts"))
+}
+
+/// Returns whether `key` is an ASCII environment name: `[A-Za-z_][A-Za-z0-9_]*`.
+fn is_env_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    match bytes.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == b'_' => {}
+        _ => return false,
+    }
+    bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// Parses one inline `KEY=VALUE` argument.
+///
+/// Returns `Ok(None)` when `text` is not an assignment, so a path, URL, flag, or
+/// subcommand keeps its existing meaning. A NUL in the value is rejected
+/// without echoing the value.
+fn inline_env_assignment(text: &str) -> Result<Option<(String, String)>, String> {
+    if text.starts_with('-') {
+        return Ok(None);
+    }
+    let Some((key, value)) = text.split_once('=') else {
+        return Ok(None);
+    };
+    if !is_env_key(key) {
+        return Ok(None);
+    }
+    if value.contains('\0') {
+        return Err("environment variable values must not contain NUL bytes".to_string());
+    }
+    Ok(Some((key.to_string(), value.to_string())))
+}
+
+/// Raw bytes of `arg`, stopping at the first non-ASCII unit on Windows.
+fn os_arg_bytes(arg: &OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        arg.as_bytes().to_vec()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        arg.encode_wide()
+            .take_while(|unit| *unit <= 0x7f)
+            .map(|unit| unit as u8)
+            .collect()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        arg.to_str()
+            .map(|text| text.as_bytes().to_vec())
+            .unwrap_or_default()
+    }
+}
+
+/// True when a non-UTF-8 argument has a valid ASCII `KEY=` prefix.
+fn os_arg_has_env_key_prefix(arg: &OsStr) -> bool {
+    let bytes = os_arg_bytes(arg);
+    let Some(eq) = bytes.iter().position(|byte| *byte == b'=') else {
+        return false;
+    };
+    let key = &bytes[..eq];
+    if key.is_empty() {
+        return false;
+    }
+    let first = key[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    key[1..]
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+}
+
+fn os_arg_starts_with(arg: &OsStr, prefix: &str) -> bool {
+    os_arg_bytes(arg).starts_with(prefix.as_bytes())
+}
+
+fn set_eval(slot: &mut Option<String>, code: String) -> Result<(), String> {
+    if slot.is_some() {
+        return Err("`-e`/`--eval` cannot be specified more than once".to_string());
+    }
+    *slot = Some(code);
+    Ok(())
 }
 
 fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
@@ -345,6 +566,8 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
     #[cfg_attr(not(feature = "npm"), allow(unused_mut))]
     let mut npm = NpmFlags::default();
     let mut node_compat = true;
+    let mut eval: Option<String> = None;
+    let mut env: Vec<(String, String)> = Vec::new();
     let mut index = 0;
     while let Some(argument) = args.get(index) {
         match argument.to_str() {
@@ -425,10 +648,55 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
                 config.set_explicit(PathBuf::from(path))?;
                 index += 1;
             }
-            _ => break,
+            Some("-e" | "--eval") => {
+                let raw = args
+                    .get(index + 1)
+                    .ok_or_else(|| "`-e`/`--eval` requires code".to_string())?;
+                let code = raw
+                    .to_str()
+                    .ok_or_else(|| "--eval code must be valid UTF-8".to_string())?;
+                set_eval(&mut eval, code.to_string())?;
+                index += 2;
+            }
+            Some(value) if value.starts_with("--eval=") => {
+                set_eval(&mut eval, value["--eval=".len()..].to_string())?;
+                index += 1;
+            }
+            Some(value) => {
+                if eval.is_none()
+                    && let Some(assignment) = inline_env_assignment(value)?
+                {
+                    env.push(assignment);
+                    index += 1;
+                    continue;
+                }
+                break;
+            }
+            None => {
+                if os_arg_starts_with(argument, "--eval=") {
+                    return Err("--eval code must be valid UTF-8".to_string());
+                }
+                if eval.is_none() && os_arg_has_env_key_prefix(argument) {
+                    return Err("environment variable values must be valid UTF-8".to_string());
+                }
+                break;
+            }
         }
     }
     let rest = &args[index..];
+    if eval.is_some() && !rest.is_empty() {
+        return Err("`-e`/`--eval` cannot be combined with a file, URL, or subcommand".to_string());
+    }
+    if let Some(code) = eval {
+        return Ok(Command::Run {
+            input: Input::Eval(code),
+            allow_remote,
+            config,
+            npm,
+            node_compat,
+            env,
+        });
+    }
     let Some(first) = rest.first() else {
         return Err("no input file".to_string());
     };
@@ -447,10 +715,24 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
                     config,
                     npm,
                     node_compat,
+                    env,
                 });
             }
-            "test" => return parse_test_args(&rest[1..], allow_remote, config, npm, node_compat),
+            "test" => {
+                return parse_test_args(&rest[1..], allow_remote, config, npm, node_compat, env);
+            }
             "types" => {
+                // `types --help` is a help page, like `test --help`: leading
+                // assignments and global flags must not reject it or mutate the
+                // environment.
+                if rest.len() == 2 && matches!(rest[1].to_str(), Some("-h" | "--help")) {
+                    return Ok(Command::TypesHelp);
+                }
+                if !env.is_empty() {
+                    return Err(
+                        "`types` does not accept inline environment assignments".to_string()
+                    );
+                }
                 if allow_remote != AllowRemote::Unspecified
                     || config != ConfigChoice::Auto
                     || !node_compat
@@ -480,7 +762,7 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
                             .to_string(),
                     );
                 }
-                return parse_lsp_args(&rest[1..], config, node_compat);
+                return parse_lsp_args(&rest[1..], config, node_compat, env);
             }
             "db" => {
                 if allow_remote != AllowRemote::Unspecified {
@@ -499,14 +781,15 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
                 }
                 #[cfg(not(feature = "vael-db"))]
                 {
-                    let _ = config;
+                    let _ = (config, env);
                     return Err(
                         "`db` commands require `vaeljs` built with the `vael-db` feature"
                             .to_string(),
                     );
                 }
                 #[cfg(feature = "vael-db")]
-                return db_cli::parse_db_args(&rest[1..], config).map(Command::Db);
+                return db_cli::parse_db_args(&rest[1..], config)
+                    .map(|command| Command::Db { command, env });
             }
             _ => {}
         }
@@ -524,6 +807,7 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
         config,
         npm,
         node_compat,
+        env,
     })
 }
 
@@ -542,6 +826,7 @@ fn parse_test_args(
     mut config: ConfigChoice,
     #[cfg_attr(not(feature = "npm"), allow(unused_mut))] mut npm: NpmFlags,
     mut node_compat: bool,
+    env: Vec<(String, String)>,
 ) -> Result<Command, String> {
     if args.len() == 1 && matches!(args[0].to_str(), Some("-h" | "--help")) {
         return Ok(Command::Help);
@@ -656,6 +941,7 @@ fn parse_test_args(
         config,
         npm,
         node_compat,
+        env,
     })
 }
 
@@ -737,6 +1023,7 @@ fn parse_lsp_args(
     args: &[OsString],
     mut config: ConfigChoice,
     mut node_compat: bool,
+    env: Vec<(String, String)>,
 ) -> Result<Command, String> {
     if args.len() == 1 && matches!(args[0].to_str(), Some("-h" | "--help")) {
         return Ok(Command::LspHelp);
@@ -859,7 +1146,7 @@ fn parse_lsp_args(
         {
             return Err("`--parse-worker` cannot be combined with other `lsp` options".to_string());
         }
-        return Ok(Command::LspParseWorker);
+        return Ok(Command::LspParseWorker { env });
     }
 
     Ok(Command::Lsp {
@@ -867,6 +1154,7 @@ fn parse_lsp_args(
         node_compat,
         config,
         project,
+        env,
     })
 }
 
@@ -1066,11 +1354,18 @@ fn run(
             return ExitCode::from(EXIT_STARTUP_FAILURE);
         }
     };
+    let eval_path = matches!(input, Input::Eval(_)).then(eval_source_path);
     let resolver = match (&loaded, &input) {
         (Some(loaded), Input::Path(path)) => loaded.resolver_for_entry(Some(path)),
         (Some(loaded), Input::Url(_)) => loaded.resolver_for_entry(None),
+        (Some(loaded), Input::Eval(_)) => loaded.resolver_for_entry(eval_path.as_deref()),
         (None, Input::Path(path)) => discover_resolver_for_entry(path),
         (None, Input::Url(_)) => Ok(None),
+        (None, Input::Eval(_)) => discover_resolver_for_entry(
+            eval_path
+                .as_deref()
+                .expect("eval input always has a source path"),
+        ),
     };
     let resolver = match resolver {
         Ok(resolver) => resolver,
@@ -1097,6 +1392,14 @@ fn run(
     let result = match &input {
         Input::Path(path) => runtime.run_file(path),
         Input::Url(url) => runtime.run_url(url),
+        Input::Eval(code) => {
+            let eval_path = eval_path.unwrap_or_else(eval_source_path);
+            let Some(name) = eval_path.to_str() else {
+                eprintln!("{prog_name}: eval module name must be valid UTF-8");
+                return ExitCode::from(EXIT_STARTUP_FAILURE);
+            };
+            runtime.run_source(name, code)
+        }
     };
     match result {
         Ok(()) => match runtime.exit_code() {
@@ -1409,6 +1712,8 @@ Options:
   --no-config          disable vael.jsonc manifest discovery
   --no-node-compat     disable built-in `node:*` compatibility modules
   -h, --help           show this help
+
+Docs: https://vaeljs.com/cli/commands/
 ",
         env!("CARGO_PKG_VERSION")
     )
@@ -1432,6 +1737,8 @@ Examples:
   {prog_name} types > vjs.d.ts
   {prog_name} types --profile lite > vjs-lite.d.ts
   {prog_name} types --out-dir ./types
+
+Docs: https://vaeljs.com/cli/commands/
 ",
         env!("CARGO_PKG_VERSION")
     )
@@ -1439,130 +1746,75 @@ Examples:
 
 /// The default `--help` text, shared by `<prog_name> --help` and `<prog_name> test --help`.
 ///
-/// This stays short on purpose: the built-in module surfaces, remote limits,
-/// unsupported features, and test-runner limits are documented in the README,
-/// which the last line points at. The options and every remote-flag placement
-/// must stay in step with the current dev parser.
+/// Kept to one screen. Module lists and remote limits live at the docs URL.
+/// Every option named here is one the parser accepts. The `-e` example uses
+/// `vael:env` only when that feature is enabled; otherwise it is a plain
+/// `console.log` so the sample still runs.
 fn help(prog_name: &str) -> String {
+    // `concat!` keeps the leading spaces. A `\` line continuation would drop them.
     #[cfg(feature = "npm")]
-    let npm_options = "\
-  --allow-remote   allow https:, gh:, and github: entry and imports, and
-                   jsr:/npm: network fetches; off by default
-  --no-allow-remote
-                   force remote loading off, overriding VAELJS_ALLOW_REMOTE
-  --no-npm         disable npm: and package.json module resolution
-  --no-npm-cjs     keep npm: ESM loading but reject CommonJS package files
-  --frozen-lockfile
-                   refuse npm resolutions not pinned in vael.lock
-  --offline        refuse network fetches; serve npm packages strictly from CAS";
+    let remote_options = concat!(
+        "  --allow-remote       allow https:, gh:, github:, jsr:, and npm: fetches\n",
+        "  --no-allow-remote    force remote loading off, overriding VAELJS_ALLOW_REMOTE\n",
+        "  --no-npm             disable npm: and package.json module resolution\n",
+        "  --no-npm-cjs         keep npm: ESM loading but reject CommonJS package files\n",
+        "  --frozen-lockfile    refuse npm resolutions not pinned in vael.lock\n",
+        "  --offline            refuse network fetches; serve npm packages from the cache\n",
+    );
     #[cfg(not(feature = "npm"))]
-    let npm_options = "\
-  --allow-remote   allow https:, gh:, and github: entry and imports, and
-                   jsr: imports; off by default
-  --no-allow-remote
-                   force remote loading off, overriding VAELJS_ALLOW_REMOTE";
-
-    #[cfg(feature = "npm")]
-    let npm_summary = "\
-user cache. JSR metadata and files use the same HTTPS limits and cache. `npm:`
-specifiers, `package.json` dependencies/`#imports`, and `vael.lock` resolve
-without `node_modules` or install scripts via the verified CAS cache
-(offline by default; use `--allow-remote` to fetch missing packages,
-`--frozen-lockfile` to require `vael.lock`, `--offline` to forbid network, or
-`--no-npm` to disable, or `--no-npm-cjs` to keep ESM packages and reject
-CommonJS files). Local modules discover";
-    #[cfg(not(feature = "npm"))]
-    let npm_summary = "\
-user cache. JSR metadata and files use the same HTTPS limits and cache. npm:
-is not implemented (npm support was disabled at compile time). Local modules discover";
+    let remote_options = concat!(
+        "  --allow-remote       allow https:, gh:, github:, and jsr: loads\n",
+        "  --no-allow-remote    force remote loading off, overriding VAELJS_ALLOW_REMOTE\n",
+    );
 
     #[cfg(feature = "vael-db")]
-    let db_usage =
-        format!("\n  {prog_name} db migrate <subcommand>   manage SQL database migrations");
+    let db_line = "  db migrate <subcommand> — manage SQL migrations\n";
     #[cfg(not(feature = "vael-db"))]
-    let db_usage = String::new();
+    let db_line = "";
+
+    // The eval example must be runnable on this build. `vael:env` is absent when
+    // that feature is disabled.
+    #[cfg(feature = "vael-env")]
+    let eval_example = format!(
+        "{prog_name} MY_VAR=test -e \"import {{ get }} from 'vael:env'; console.log(get('MY_VAR'));\""
+    );
+    #[cfg(not(feature = "vael-env"))]
+    let eval_example = format!("{prog_name} -e \"console.log(1 + 1);\"");
 
     format!(
         "\
-vaeljs {}
-Run an ECMAScript module or erasable TypeScript file, or run test files.
+vaeljs {version}
+Run an ECMAScript module, erasable TypeScript, or inline code.
 
 Usage:
-  {prog_name} <file>                    run one module
-  {prog_name} --allow-remote <file-or-url>
-  {prog_name} --no-allow-remote <file>
-  {prog_name} test <file-or-glob>...    run test files
-  {prog_name} test --allow-remote <file-or-glob>...
-  {prog_name} test --no-allow-remote <file-or-glob>...
-  {prog_name} --allow-remote test <file-or-glob>...
-  {prog_name} types [--profile <v8|lite>] [--out-dir <dir>]
-                                  emit TypeScript declarations (.d.ts)
-  {prog_name} lsp [--stdio]             start the Language Server Protocol server{db_usage}
+  {prog_name} [KEY=VALUE...] [options] <file|url>
+  {prog_name} [KEY=VALUE...] [options] -e <code>
+  {prog_name} [KEY=VALUE...] <subcommand> [options]
 
+Subcommands:
+  test <file-or-glob>... — run test files
+  types [--profile <v8|lite>] [--out-dir <dir>] — emit .d.ts declarations
+  lsp [--stdio] — start the Language Server Protocol server
+{db_line}
 Options:
-{npm_options}
-  --no-node-compat disable built-in `node:*` compatibility modules
-  --config <path>  use an explicit vael.jsonc manifest instead of discovery
-  --no-config      disable vael.jsonc and project .npmrc discovery
-  -h, --help       show this help; alone, after `test`, or after `--allow-remote`
-  -V, --version    show the version; alone, or after `--allow-remote`
-  --               end option parsing, for a file or pattern beginning with `-`
+  -e, --eval <code>    evaluate code instead of a file
+{remote_options}  --no-node-compat     disable built-in node:* compatibility modules
+  --config <path>      use an explicit vael.jsonc manifest
+  --no-config          disable vael.jsonc discovery
+  -h, --help           show this help
+  -V, --version        show the version
+  --                   end option parsing
 
-Environment:
-  VAELJS_ALLOW_REMOTE  1 or true enables remote loading, 0 or false keeps it off
-                      (case-insensitive); an explicit flag overrides a valid
-                      setting, and an invalid value is rejected at startup
+Examples:
+  {prog_name} ./app.vts
+  {prog_name} MY_VAR=test ./script.vjs
+  {eval_example}
+  {prog_name} test \"tests/**/*.test.vts\"
+  {prog_name} types --out-dir ./types
 
-Modules are ECMAScript modules, and relative imports resolve from the importing
-file. .js, .mjs, .vjs, .ts, .mts, and .vts run. TypeScript is stripped, not type checked:
-only erasable syntax is accepted (no enum, namespace, or other transforms), and
-.tsx, .jsx, .cts, and declaration files are rejected.
-
-The age, assert, chars, console, cron, crypto, db, fs, os, path,
-slices, ssh, stdio, strings, test, and uuid built-in modules are implemented,
-including the uuid/v4 and uuid/v7 subpaths. Import one by its canonical `vael:`
-specifier, such as `vael:age` and `vael:test`; a bare name is not a built-in
-module. `Vael.getBuiltInModule` takes the same canonical specifier, such as
-`Vael.getBuiltInModule(\"vael:test\")`; the README lists every specifier.
-Supported `node:*` compatibility modules (`node:assert`, `node:assert/strict`,
-`node:async_hooks`, `node:buffer`, `node:child_process`, `node:console`,
-`node:crypto`, `node:diagnostics_channel`, `node:dns`, `node:dns/promises`,
-`node:events`, `node:fs`, `node:fs/promises`, `node:http`, `node:https`,
-`node:module`, `node:net`, `node:os`, `node:path`, `node:path/posix`,
-`node:path/win32`, `node:perf_hooks`, `node:process`, `node:querystring`,
-`node:readline`, `node:readline/promises`, `node:stream`,
-`node:stream/consumers`, `node:stream/promises`, `node:stream/web`,
-`node:string_decoder`, `node:timers`, `node:timers/promises`, `node:tls`,
-`node:tty`, `node:url`, `node:util`, `node:util/types`, `node:zlib`)
-are available by canonical `node:` specifier unless `--no-node-compat` is passed.
-
-Remote loading is disabled by default. `--allow-remote` enables an https:,
-gh:, or github: entry, absolute https: imports, and
-jsr:@scope/name[@version][/subpath] imports from the public JSR registry;
-`--no-allow-remote` forces it off. Either flag may appear before the module, or
-before or after `test`. A gh:/github: specifier becomes a
-raw.githubusercontent.com https: URL. It is not SSRF protection, not a host
-allowlist, and not a sandbox. Downloads are cached under `vaeljs/packages` in the
-{npm_summary}
-`vael.jsonc` upward for `imports` and `workspaces` unless `--config` or
-`--no-config` is passed.
-
-`{prog_name} test` expands each argument as an existing file or a case-sensitive
-shell-style glob. Files are sorted, deduplicated, and each runs in a fresh
-runtime. There is no default discovery, and a file that registers no tests fails.
-Remote loading follows the flag or setting for every selected file.
-Unsupported `node:` specifiers (such as `node:test`) are rejected.
-
-Exit codes:
-  0  the module finished, or every test file passed
-  1  the module or a test failed, or a test file registered no tests
-  2  {prog_name} could not start: bad arguments, an invalid or missing manifest,
-     an unreadable or unsupported entry file, or a test file or glob that could
-     not be expanded
-
-Docs: https://github.com/neotales/vaeljs#readme
+Docs: https://vaeljs.com/cli/commands/
 ",
-        env!("CARGO_PKG_VERSION")
+        version = env!("CARGO_PKG_VERSION"),
     )
 }
 
@@ -1596,6 +1848,7 @@ mod tests {
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
                 node_compat: true,
+                env: vec![],
             })
         );
     }
@@ -1610,6 +1863,7 @@ mod tests {
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
                 node_compat: true,
+                env: vec![],
             })
         );
     }
@@ -1628,6 +1882,7 @@ mod tests {
                     config: ConfigChoice::Auto,
                     npm: NpmFlags::default(),
                     node_compat: true,
+                    env: vec![],
                 })
             );
         }
@@ -1643,6 +1898,7 @@ mod tests {
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
                 node_compat: true,
+                env: vec![],
             })
         );
     }
@@ -1660,6 +1916,7 @@ mod tests {
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
                 node_compat: true,
+                env: vec![],
             })
         );
     }
@@ -1695,6 +1952,7 @@ mod tests {
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
                 node_compat: true,
+                env: vec![],
             })
         );
     }
@@ -1720,6 +1978,7 @@ mod tests {
                     npm_cjs: true,
                 },
                 node_compat: true,
+                env: vec![],
             })
         );
         assert_eq!(
@@ -1740,6 +1999,7 @@ mod tests {
                     npm_cjs: true,
                 },
                 node_compat: true,
+                env: vec![],
             })
         );
         assert_eq!(
@@ -1780,6 +2040,7 @@ mod tests {
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
                 node_compat: false,
+                env: vec![],
             })
         );
         for values in [
@@ -1794,6 +2055,7 @@ mod tests {
                     config: ConfigChoice::Auto,
                     npm: NpmFlags::default(),
                     node_compat: false,
+                    env: vec![],
                 })
             );
         }
@@ -1816,6 +2078,7 @@ mod tests {
                 config: ConfigChoice::Explicit(PathBuf::from("custom.jsonc")),
                 npm: NpmFlags::default(),
                 node_compat: true,
+                env: vec![],
             })
         );
         assert_eq!(
@@ -1826,6 +2089,7 @@ mod tests {
                 config: ConfigChoice::Explicit(PathBuf::from("custom.jsonc")),
                 npm: NpmFlags::default(),
                 node_compat: true,
+                env: vec![],
             })
         );
         assert_eq!(
@@ -1836,6 +2100,7 @@ mod tests {
                 config: ConfigChoice::Disabled,
                 npm: NpmFlags::default(),
                 node_compat: true,
+                env: vec![],
             })
         );
         assert_eq!(
@@ -1954,12 +2219,46 @@ mod tests {
     }
 
     #[test]
+    fn types_help_ignores_leading_env_and_flags() {
+        for values in [
+            ["types", "--help"].as_slice(),
+            ["types", "-h"].as_slice(),
+            ["FOO=1", "types", "--help"].as_slice(),
+            ["FOO=1", "BAR=", "types", "-h"].as_slice(),
+            ["--allow-remote", "types", "--help"].as_slice(),
+            ["--no-node-compat", "types", "-h"].as_slice(),
+            ["--config", "vael.jsonc", "types", "--help"].as_slice(),
+            ["FOO=1", "--no-config", "types", "-h"].as_slice(),
+            ["--no-allow-remote", "FOO=1", "types", "--help"].as_slice(),
+        ] {
+            assert_eq!(
+                parse_args(args(values)),
+                Ok(Command::TypesHelp),
+                "{values:?}"
+            );
+        }
+        assert_eq!(
+            parse_args(args(&["FOO=1", "test", "--help"])),
+            Ok(Command::Help)
+        );
+        assert_eq!(
+            parse_args(args(&["--allow-remote", "test", "-h"])),
+            Ok(Command::Help)
+        );
+        assert_eq!(
+            parse_args(args(&["FOO=1", "types"])),
+            Err("`types` does not accept inline environment assignments".to_string())
+        );
+    }
+
+    #[test]
     fn lsp_command_parses_stdio_help_and_rejects_unknown_flags() {
         assert_eq!(
             parse_args(args(&["lsp"])),
             Ok(Command::Lsp {
                 profile: Profile::V8,
                 node_compat: true,
+                env: vec![],
                 config: ConfigChoice::Auto,
                 project: None,
             })
@@ -1978,6 +2277,7 @@ mod tests {
             Ok(Command::Lsp {
                 profile: Profile::Lite,
                 node_compat: false,
+                env: vec![],
                 config: ConfigChoice::Disabled,
                 project: Some(PathBuf::from("./app")),
             })
@@ -1993,6 +2293,7 @@ mod tests {
             Ok(Command::Lsp {
                 profile: Profile::V8,
                 node_compat: false,
+                env: vec![],
                 config: ConfigChoice::Explicit(PathBuf::from("vael.jsonc")),
                 project: Some(PathBuf::from("./ws")),
             })
@@ -2017,7 +2318,7 @@ mod tests {
         );
         assert_eq!(
             parse_args(args(&["lsp", "--parse-worker"])),
-            Ok(Command::LspParseWorker)
+            Ok(Command::LspParseWorker { env: vec![] })
         );
         assert_eq!(
             parse_args(args(&["lsp", "--parse-worker", "--parse-worker"])),
@@ -2103,7 +2404,10 @@ mod tests {
         {
             assert_eq!(
                 parse_args(args(&["db", "--help"])),
-                Ok(Command::Db(super::db_cli::DbCommand::DbHelp))
+                Ok(Command::Db {
+                    command: super::db_cli::DbCommand::DbHelp,
+                    env: vec![]
+                })
             );
             assert_eq!(
                 parse_args(args(&[
@@ -2113,33 +2417,418 @@ mod tests {
                     "migrate",
                     "status"
                 ])),
-                Ok(Command::Db(super::db_cli::DbCommand::Migrate(Box::new(
-                    super::db_cli::MigrateRequest::Status {
-                        common: super::db_cli::CommonCliOptions {
-                            config: ConfigChoice::Explicit(PathBuf::from("custom.jsonc")),
-                            url: None,
-                            driver: None,
-                            host: None,
-                            port: None,
-                            database: None,
-                            user: None,
-                            password: None,
-                            tls: None,
-                            tls_mode: None,
-                            ca_file: None,
-                            dir: None,
-                            table: None,
-                            schema: None,
-                            module: None,
-                            lock_timeout_ms: None,
-                            baseline_version: None,
-                            managed_objects: None,
-                            bindings: std::collections::BTreeMap::new(),
-                        },
-                        json: false,
-                    }
-                ))))
+                Ok(Command::Db {
+                    command: super::db_cli::DbCommand::Migrate(Box::new(
+                        super::db_cli::MigrateRequest::Status {
+                            common: super::db_cli::CommonCliOptions {
+                                config: ConfigChoice::Explicit(PathBuf::from("custom.jsonc")),
+                                url: None,
+                                driver: None,
+                                host: None,
+                                port: None,
+                                database: None,
+                                user: None,
+                                password: None,
+                                tls: None,
+                                tls_mode: None,
+                                ca_file: None,
+                                dir: None,
+                                table: None,
+                                schema: None,
+                                module: None,
+                                lock_timeout_ms: None,
+                                baseline_version: None,
+                                managed_objects: None,
+                                bindings: std::collections::BTreeMap::new(),
+                            },
+                            json: false,
+                        }
+                    )),
+                    env: vec![]
+                })
             );
         }
+    }
+
+    fn env_pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn eval_flag_parses_forms_and_keeps_flags_on_either_side() {
+        assert_eq!(
+            parse_args(args(&["-e", "console.log(1)"])),
+            Ok(Command::Run {
+                input: super::Input::Eval("console.log(1)".to_string()),
+                allow_remote: AllowRemote::Unspecified,
+                config: ConfigChoice::Auto,
+                npm: NpmFlags::default(),
+                node_compat: true,
+                env: vec![],
+            })
+        );
+        assert_eq!(
+            parse_args(args(&["--eval", "const n: number = 1"])),
+            Ok(Command::Run {
+                input: super::Input::Eval("const n: number = 1".to_string()),
+                allow_remote: AllowRemote::Unspecified,
+                config: ConfigChoice::Auto,
+                npm: NpmFlags::default(),
+                node_compat: true,
+                env: vec![],
+            })
+        );
+        assert_eq!(
+            parse_args(args(&[
+                "--no-node-compat",
+                "--eval=console.log(1)",
+                "--no-config"
+            ])),
+            Ok(Command::Run {
+                input: super::Input::Eval("console.log(1)".to_string()),
+                allow_remote: AllowRemote::Unspecified,
+                config: ConfigChoice::Disabled,
+                npm: NpmFlags::default(),
+                node_compat: false,
+                env: vec![],
+            })
+        );
+        assert_eq!(
+            parse_args(args(&["-e", "console.log(1)", "--no-node-compat"])),
+            Ok(Command::Run {
+                input: super::Input::Eval("console.log(1)".to_string()),
+                allow_remote: AllowRemote::Unspecified,
+                config: ConfigChoice::Auto,
+                npm: NpmFlags::default(),
+                node_compat: false,
+                env: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn eval_flag_rejects_missing_duplicate_and_combined_arguments() {
+        assert_eq!(
+            parse_args(args(&["-e"])),
+            Err("`-e`/`--eval` requires code".to_string())
+        );
+        assert_eq!(
+            parse_args(args(&["--eval"])),
+            Err("`-e`/`--eval` requires code".to_string())
+        );
+        assert_eq!(
+            parse_args(args(&["-e", "1", "--eval", "2"])),
+            Err("`-e`/`--eval` cannot be specified more than once".to_string())
+        );
+        assert_eq!(
+            parse_args(args(&["--eval=1", "-e", "2"])),
+            Err("`-e`/`--eval` cannot be specified more than once".to_string())
+        );
+        for values in [
+            ["-e", "1", "foo.js"].as_slice(),
+            ["-e", "1", "test", "a.js"].as_slice(),
+            ["-e", "1", "types"].as_slice(),
+            ["-e", "1", "lsp"].as_slice(),
+            ["--eval", "1", "db"].as_slice(),
+        ] {
+            assert_eq!(
+                parse_args(args(values)),
+                Err("`-e`/`--eval` cannot be combined with a file, URL, or subcommand".to_string()),
+                "{values:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_env_parses_before_target_eval_and_subcommand() {
+        assert_eq!(
+            parse_args(args(&["MY_VAR=test", "./script.vjs"])),
+            Ok(Command::Run {
+                input: super::Input::Path("./script.vjs".into()),
+                allow_remote: AllowRemote::Unspecified,
+                config: ConfigChoice::Auto,
+                npm: NpmFlags::default(),
+                node_compat: true,
+                env: env_pairs(&[("MY_VAR", "test")]),
+            })
+        );
+        assert_eq!(
+            parse_args(args(&[
+                "MY_VAR=hello",
+                "--no-config",
+                "-e",
+                "console.log(1)"
+            ])),
+            Ok(Command::Run {
+                input: super::Input::Eval("console.log(1)".to_string()),
+                allow_remote: AllowRemote::Unspecified,
+                config: ConfigChoice::Disabled,
+                npm: NpmFlags::default(),
+                node_compat: true,
+                env: env_pairs(&[("MY_VAR", "hello")]),
+            })
+        );
+        assert_eq!(
+            parse_args(args(&["--no-config", "MY_VAR=hello", "-e", "1"])),
+            Ok(Command::Run {
+                input: super::Input::Eval("1".to_string()),
+                allow_remote: AllowRemote::Unspecified,
+                config: ConfigChoice::Disabled,
+                npm: NpmFlags::default(),
+                node_compat: true,
+                env: env_pairs(&[("MY_VAR", "hello")]),
+            })
+        );
+        assert_eq!(
+            parse_args(args(&["A=1", "B=2", "test", "./a.test.js"])),
+            Ok(Command::Test {
+                patterns: vec!["./a.test.js".to_string()],
+                allow_remote: AllowRemote::Unspecified,
+                config: ConfigChoice::Auto,
+                npm: NpmFlags::default(),
+                node_compat: true,
+                env: env_pairs(&[("A", "1"), ("B", "2")]),
+            })
+        );
+        assert_eq!(
+            parse_args(args(&["FOO=1", "FOO=2", "FOO=a=b=c", "main.js"])),
+            Ok(Command::Run {
+                input: super::Input::Path("main.js".into()),
+                allow_remote: AllowRemote::Unspecified,
+                config: ConfigChoice::Auto,
+                npm: NpmFlags::default(),
+                node_compat: true,
+                env: env_pairs(&[("FOO", "1"), ("FOO", "2"), ("FOO", "a=b=c")]),
+            })
+        );
+        assert_eq!(
+            parse_args(args(&["FOO=", "--", "main.js"])),
+            Ok(Command::Run {
+                input: super::Input::Path("main.js".into()),
+                allow_remote: AllowRemote::Unspecified,
+                config: ConfigChoice::Auto,
+                npm: NpmFlags::default(),
+                node_compat: true,
+                env: env_pairs(&[("FOO", "")]),
+            })
+        );
+        assert_eq!(parse_args(args(&["FOO=1", "--help"])), Ok(Command::Help));
+        assert_eq!(parse_args(args(&["FOO=1", "-V"])), Ok(Command::Version));
+        assert_eq!(
+            parse_args(args(&["FOO=1", "types"])),
+            Err("`types` does not accept inline environment assignments".to_string())
+        );
+    }
+
+    #[test]
+    fn inline_env_does_not_swallow_paths_urls_or_flags() {
+        for value in [
+            "./a=b.vjs",
+            "/tmp/a=b.js",
+            r"C:\a=b.ts",
+            "https://x.test/?a=b",
+            "1A=val",
+            "=val",
+            "a-b=val",
+            "123=x.vjs",
+        ] {
+            let parsed = parse_args(args(&[value])).unwrap_or_else(|err| panic!("{value}: {err}"));
+            let Command::Run { input, env, .. } = parsed else {
+                panic!("{value} parsed as {parsed:?}");
+            };
+            assert!(env.is_empty(), "{value} was treated as an env assignment");
+            match value {
+                "https://x.test/?a=b" => {
+                    assert_eq!(input, super::Input::Url(value.to_string()));
+                }
+                _ => assert_eq!(input, super::Input::Path(PathBuf::from(value))),
+            }
+        }
+        assert_eq!(
+            parse_args(args(&["--config=custom.jsonc", "main.js"])),
+            Ok(Command::Run {
+                input: super::Input::Path("main.js".into()),
+                allow_remote: AllowRemote::Unspecified,
+                config: ConfigChoice::Explicit(PathBuf::from("custom.jsonc")),
+                npm: NpmFlags::default(),
+                node_compat: true,
+                env: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn inline_env_rejects_nul_without_echoing_the_value() {
+        let secret = "super-secret-value";
+        let mut raw = OsString::from("FOO=");
+        raw.push(secret);
+        raw.push("\0tail");
+        let error = parse_args(vec![raw, OsString::from("main.js")]).unwrap_err();
+        assert_eq!(
+            error,
+            "environment variable values must not contain NUL bytes"
+        );
+        assert!(!error.contains(secret));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inline_env_rejects_non_utf8_values_and_keeps_other_non_utf8_paths() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let mut assigned = b"FOO=".to_vec();
+        assigned.push(0xff);
+        let error = parse_args(vec![OsString::from_vec(assigned)]).unwrap_err();
+        assert_eq!(error, "environment variable values must be valid UTF-8");
+
+        let path = OsString::from_vec(vec![0xff, b'=', b'x']);
+        assert_eq!(
+            parse_args(vec![path.clone()]),
+            Ok(Command::Run {
+                input: super::Input::Path(PathBuf::from(path)),
+                allow_remote: AllowRemote::Unspecified,
+                config: ConfigChoice::Auto,
+                npm: NpmFlags::default(),
+                node_compat: true,
+                env: vec![],
+            })
+        );
+    }
+
+    #[cfg(feature = "vael-db")]
+    #[test]
+    fn db_json_usage_skips_leading_env_and_global_option_values() {
+        assert!(super::db_args_want_json(&args(&[
+            "PGPASSWORD=secret-should-not-leak",
+            "db",
+            "migrate",
+            "status",
+            "--json",
+            "--unknown-flag",
+        ])));
+        assert!(super::db_args_want_json(&args(&[
+            "--config",
+            "custom.jsonc",
+            "PGPASSWORD=secret-should-not-leak",
+            "db",
+            "migrate",
+            "status",
+            "--json",
+            "--bad-flag",
+        ])));
+        assert!(super::db_args_want_json(&args(&[
+            "-e",
+            "console.log(1)",
+            "--config",
+            "vael.jsonc",
+            "db",
+            "--json",
+        ])));
+        assert!(!super::db_args_want_json(&args(&[
+            "PGPASSWORD=secret-should-not-leak",
+            "main.js",
+            "--json",
+        ])));
+        assert!(!super::db_args_want_json(&args(&[
+            "db",
+            "migrate",
+            "status",
+            "--unknown-flag",
+        ])));
+        // The value of `--config` is not the command, and is not `--json`.
+        assert!(!super::db_args_want_json(&args(&[
+            "--config", "--json", "db", "migrate", "status",
+        ])));
+        assert!(!super::db_args_want_json(&args(&[
+            "123=x.vjs",
+            "db",
+            "--json",
+        ])));
+
+        let mut nul = OsString::from("PGPASSWORD=");
+        nul.push("secret-should-not-leak");
+        nul.push("\0tail");
+        assert!(super::db_args_want_json(&[
+            nul,
+            OsString::from("db"),
+            OsString::from("migrate"),
+            OsString::from("status"),
+            OsString::from("--json"),
+            OsString::from("--unknown-flag"),
+        ]));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+
+            let mut assigned = b"PGPASSWORD=".to_vec();
+            assigned.extend_from_slice(b"secret-should-not-leak");
+            assigned.push(0xff);
+            assert!(super::db_args_want_json(&[
+                OsString::from_vec(assigned),
+                OsString::from("db"),
+                OsString::from("--json"),
+                OsString::from("--unknown-flag"),
+            ]));
+
+            let path = OsString::from_vec(vec![0xff, b'=', b'x']);
+            assert!(!super::db_args_want_json(&[
+                path,
+                OsString::from("db"),
+                OsString::from("--json"),
+            ]));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn eval_rejects_non_utf8_code() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let error = parse_args(vec![
+            OsString::from("-e"),
+            OsString::from_vec(vec![0xff, 0xfe]),
+        ])
+        .unwrap_err();
+        assert_eq!(error, "--eval code must be valid UTF-8");
+
+        let mut equals = b"--eval=".to_vec();
+        equals.push(0xff);
+        let error = parse_args(vec![OsString::from_vec(equals)]).unwrap_err();
+        assert_eq!(error, "--eval code must be valid UTF-8");
+    }
+
+    #[test]
+    fn help_is_short_and_names_eval_env_and_docs() {
+        let text = super::help("vjs");
+        assert!(text.lines().count() < 45, "{}", text.lines().count());
+        for expected in [
+            "-e, --eval <code>",
+            "KEY=VALUE",
+            "https://vaeljs.com/cli/commands/",
+            "vjs ./app.vts",
+            "vjs MY_VAR=test ./script.vjs",
+            "vjs test \"tests/**/*.test.vts\"",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?}: {text}");
+        }
+        #[cfg(feature = "vael-env")]
+        assert!(
+            text.contains(
+                "vjs MY_VAR=test -e \"import { get } from 'vael:env'; console.log(get('MY_VAR'));\""
+            ),
+            "{text}"
+        );
+        #[cfg(not(feature = "vael-env"))]
+        {
+            assert!(text.contains("vjs -e \"console.log(1 + 1);\""), "{text}");
+            assert!(!text.contains("vael:env"), "{text}");
+        }
+        let renamed = super::help("my-vjs");
+        assert!(renamed.contains("my-vjs [KEY=VALUE...]"));
+        assert!(!renamed.contains("  vjs "));
     }
 }

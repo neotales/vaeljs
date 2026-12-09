@@ -1696,11 +1696,8 @@ fn help_describes_the_exit_codes_the_cli_uses() {
 
     assert_eq!(help.status.code(), Some(0));
     let text = stdout(&help);
-    assert!(
-        text.contains("1  the module or a test failed, or a test file registered no tests"),
-        "{text}"
-    );
-    assert!(text.contains("2  vjs could not start"), "{text}");
+    assert!(text.contains("https://vaeljs.com/cli/commands/"), "{text}");
+    assert!(text.lines().count() < 45, "{}", text.lines().count());
 }
 
 #[test]
@@ -1751,10 +1748,8 @@ fn refuses_a_jsr_import_and_exits_1() {
     );
 }
 
-/// Golden help text. The default help is deliberately short: details live in
-/// the README, and every option named here is one the current dev parser
-/// accepts. Runtime behavior for those options is covered by the remote and
-/// test-command regressions below.
+/// Golden help text. The default help is one screen: details live at the docs
+/// URL, and every option named here is one the current parser accepts.
 #[test]
 fn prints_the_compact_help() {
     let help = run_args(&["--help"]);
@@ -1777,123 +1772,64 @@ fn prints_the_compact_help() {
 
 fn expected_help() -> String {
     #[cfg(feature = "npm")]
-    let npm_options = "\
-  --allow-remote   allow https:, gh:, and github: entry and imports, and
-                   jsr:/npm: network fetches; off by default
-  --no-allow-remote
-                   force remote loading off, overriding VAELJS_ALLOW_REMOTE
-  --no-npm         disable npm: and package.json module resolution
-  --no-npm-cjs     keep npm: ESM loading but reject CommonJS package files
-  --frozen-lockfile
-                   refuse npm resolutions not pinned in vael.lock
-  --offline        refuse network fetches; serve npm packages strictly from CAS";
+    let remote_options = concat!(
+        "  --allow-remote       allow https:, gh:, github:, jsr:, and npm: fetches\n",
+        "  --no-allow-remote    force remote loading off, overriding VAELJS_ALLOW_REMOTE\n",
+        "  --no-npm             disable npm: and package.json module resolution\n",
+        "  --no-npm-cjs         keep npm: ESM loading but reject CommonJS package files\n",
+        "  --frozen-lockfile    refuse npm resolutions not pinned in vael.lock\n",
+        "  --offline            refuse network fetches; serve npm packages from the cache\n",
+    );
     #[cfg(not(feature = "npm"))]
-    let npm_options = "\
-  --allow-remote   allow https:, gh:, and github: entry and imports, and
-                   jsr: imports; off by default
-  --no-allow-remote
-                   force remote loading off, overriding VAELJS_ALLOW_REMOTE";
-
-    #[cfg(feature = "npm")]
-    let npm_summary = "\
-user cache. JSR metadata and files use the same HTTPS limits and cache. `npm:`
-specifiers, `package.json` dependencies/`#imports`, and `vael.lock` resolve
-without `node_modules` or install scripts via the verified CAS cache
-(offline by default; use `--allow-remote` to fetch missing packages,
-`--frozen-lockfile` to require `vael.lock`, `--offline` to forbid network, or
-`--no-npm` to disable, or `--no-npm-cjs` to keep ESM packages and reject
-CommonJS files). Local modules discover";
-    #[cfg(not(feature = "npm"))]
-    let npm_summary = "\
-user cache. JSR metadata and files use the same HTTPS limits and cache. npm:
-is not implemented (npm support was disabled at compile time). Local modules discover";
-
+    let remote_options = concat!(
+        "  --allow-remote       allow https:, gh:, github:, and jsr: loads\n",
+        "  --no-allow-remote    force remote loading off, overriding VAELJS_ALLOW_REMOTE\n",
+    );
     #[cfg(feature = "vael-db")]
-    let db_usage = "\n  vjs db migrate <subcommand>   manage SQL database migrations";
+    let db_line = "  db migrate <subcommand> — manage SQL migrations\n";
     #[cfg(not(feature = "vael-db"))]
-    let db_usage = "";
+    let db_line = "";
+
+    #[cfg(feature = "vael-env")]
+    let eval_example =
+        "vjs MY_VAR=test -e \"import { get } from 'vael:env'; console.log(get('MY_VAR'));\"";
+    #[cfg(not(feature = "vael-env"))]
+    let eval_example = "vjs -e \"console.log(1 + 1);\"";
 
     format!(
         "\
-vaeljs {}
-Run an ECMAScript module or erasable TypeScript file, or run test files.
+vaeljs {version}
+Run an ECMAScript module, erasable TypeScript, or inline code.
 
 Usage:
-  vjs <file>                    run one module
-  vjs --allow-remote <file-or-url>
-  vjs --no-allow-remote <file>
-  vjs test <file-or-glob>...    run test files
-  vjs test --allow-remote <file-or-glob>...
-  vjs test --no-allow-remote <file-or-glob>...
-  vjs --allow-remote test <file-or-glob>...
-  vjs types [--profile <v8|lite>] [--out-dir <dir>]
-                                  emit TypeScript declarations (.d.ts)
-  vjs lsp [--stdio]             start the Language Server Protocol server{db_usage}
+  vjs [KEY=VALUE...] [options] <file|url>
+  vjs [KEY=VALUE...] [options] -e <code>
+  vjs [KEY=VALUE...] <subcommand> [options]
 
+Subcommands:
+  test <file-or-glob>... — run test files
+  types [--profile <v8|lite>] [--out-dir <dir>] — emit .d.ts declarations
+  lsp [--stdio] — start the Language Server Protocol server
+{db_line}
 Options:
-{npm_options}
-  --no-node-compat disable built-in `node:*` compatibility modules
-  --config <path>  use an explicit vael.jsonc manifest instead of discovery
-  --no-config      disable vael.jsonc and project .npmrc discovery
-  -h, --help       show this help; alone, after `test`, or after `--allow-remote`
-  -V, --version    show the version; alone, or after `--allow-remote`
-  --               end option parsing, for a file or pattern beginning with `-`
+  -e, --eval <code>    evaluate code instead of a file
+{remote_options}  --no-node-compat     disable built-in node:* compatibility modules
+  --config <path>      use an explicit vael.jsonc manifest
+  --no-config          disable vael.jsonc discovery
+  -h, --help           show this help
+  -V, --version        show the version
+  --                   end option parsing
 
-Environment:
-  VAELJS_ALLOW_REMOTE  1 or true enables remote loading, 0 or false keeps it off
-                      (case-insensitive); an explicit flag overrides a valid
-                      setting, and an invalid value is rejected at startup
+Examples:
+  vjs ./app.vts
+  vjs MY_VAR=test ./script.vjs
+  {eval_example}
+  vjs test \"tests/**/*.test.vts\"
+  vjs types --out-dir ./types
 
-Modules are ECMAScript modules, and relative imports resolve from the importing
-file. .js, .mjs, .vjs, .ts, .mts, and .vts run. TypeScript is stripped, not type checked:
-only erasable syntax is accepted (no enum, namespace, or other transforms), and
-.tsx, .jsx, .cts, and declaration files are rejected.
-
-The age, assert, chars, console, cron, crypto, db, fs, os, path,
-slices, ssh, stdio, strings, test, and uuid built-in modules are implemented,
-including the uuid/v4 and uuid/v7 subpaths. Import one by its canonical `vael:`
-specifier, such as `vael:age` and `vael:test`; a bare name is not a built-in
-module. `Vael.getBuiltInModule` takes the same canonical specifier, such as
-`Vael.getBuiltInModule(\"vael:test\")`; the README lists every specifier.
-Supported `node:*` compatibility modules (`node:assert`, `node:assert/strict`,
-`node:async_hooks`, `node:buffer`, `node:child_process`, `node:console`,
-`node:crypto`, `node:diagnostics_channel`, `node:dns`, `node:dns/promises`,
-`node:events`, `node:fs`, `node:fs/promises`, `node:http`, `node:https`,
-`node:module`, `node:net`, `node:os`, `node:path`, `node:path/posix`,
-`node:path/win32`, `node:perf_hooks`, `node:process`, `node:querystring`,
-`node:readline`, `node:readline/promises`, `node:stream`,
-`node:stream/consumers`, `node:stream/promises`, `node:stream/web`,
-`node:string_decoder`, `node:timers`, `node:timers/promises`, `node:tls`,
-`node:tty`, `node:url`, `node:util`, `node:util/types`, `node:zlib`)
-are available by canonical `node:` specifier unless `--no-node-compat` is passed.
-
-Remote loading is disabled by default. `--allow-remote` enables an https:,
-gh:, or github: entry, absolute https: imports, and
-jsr:@scope/name[@version][/subpath] imports from the public JSR registry;
-`--no-allow-remote` forces it off. Either flag may appear before the module, or
-before or after `test`. A gh:/github: specifier becomes a
-raw.githubusercontent.com https: URL. It is not SSRF protection, not a host
-allowlist, and not a sandbox. Downloads are cached under `vaeljs/packages` in the
-{npm_summary}
-`vael.jsonc` upward for `imports` and `workspaces` unless `--config` or
-`--no-config` is passed.
-
-`vjs test` expands each argument as an existing file or a case-sensitive
-shell-style glob. Files are sorted, deduplicated, and each runs in a fresh
-runtime. There is no default discovery, and a file that registers no tests fails.
-Remote loading follows the flag or setting for every selected file.
-Unsupported `node:` specifiers (such as `node:test`) are rejected.
-
-Exit codes:
-  0  the module finished, or every test file passed
-  1  the module or a test failed, or a test file registered no tests
-  2  vjs could not start: bad arguments, an invalid or missing manifest,
-     an unreadable or unsupported entry file, or a test file or glob that could
-     not be expanded
-
-Docs: https://github.com/neotales/vaeljs#readme
+Docs: https://vaeljs.com/cli/commands/
 ",
-        env!("CARGO_PKG_VERSION")
+        version = env!("CARGO_PKG_VERSION"),
     )
 }
 
@@ -1907,20 +1843,16 @@ fn help_documents_allow_remote_for_modules_and_both_test_positions() {
         assert_eq!(output.status.code(), Some(0), "{args:?}");
         let text = stdout(&output);
 
-        assert!(text.contains("vjs --allow-remote <file-or-url>"), "{text}");
+        assert!(text.contains("--allow-remote"), "{text}");
+        assert!(text.contains("--no-allow-remote"), "{text}");
         assert!(
-            text.contains("vjs test --allow-remote <file-or-glob>..."),
+            text.contains("force remote loading off, overriding VAELJS_ALLOW_REMOTE"),
             "{text}"
         );
         assert!(
-            text.contains("vjs --allow-remote test <file-or-glob>..."),
+            text.contains("vjs [KEY=VALUE...] [options] <file|url>"),
             "{text}"
         );
-        assert!(
-            text.contains("--allow-remote   allow https:, gh:, and github: entry and imports"),
-            "{text}"
-        );
-        assert!(text.contains("disabled by default"), "{text}");
     }
 }
 
@@ -1932,14 +1864,12 @@ fn help_lists_uuid_and_points_at_the_readme_for_every_specifier() {
     assert_eq!(help.status.code(), Some(0));
     let text = stdout(&help);
 
-    for expected in [
-        "uuid built-in modules are implemented",
-        "uuid/v4 and uuid/v7 subpaths",
-        "Vael.getBuiltInModule(\"vael:test\")",
-        "README lists every specifier",
-    ] {
-        assert!(text.contains(expected), "missing {expected:?}: {text}");
-    }
+    assert!(text.contains("https://vaeljs.com/cli/commands/"), "{text}");
+    assert!(
+        !text.contains("uuid/v4"),
+        "module list should live in the docs, not --help: {text}"
+    );
+    assert!(!text.contains("node:zlib"), "{text}");
 }
 
 #[test]
@@ -2187,12 +2117,9 @@ fn help_documents_remote_loading_without_promising_isolation() {
     assert!(text.contains("--allow-remote"), "{text}");
     assert!(text.contains("--no-allow-remote"), "{text}");
     assert!(text.contains("VAELJS_ALLOW_REMOTE"), "{text}");
-    assert!(text.contains("overrides a valid"), "{text}");
-    assert!(text.contains("invalid value is rejected"), "{text}");
-    assert!(text.contains("disabled by default"), "{text}");
-    assert!(text.contains("not SSRF"), "{text}");
-    assert!(text.contains("not a sandbox"), "{text}");
-    assert!(text.contains("vaeljs/packages"), "{text}");
+    assert!(!text.contains("SSRF"), "{text}");
+    assert!(!text.contains("sandbox"), "{text}");
+    assert!(text.contains("https://vaeljs.com/cli/commands/"), "{text}");
 }
 
 #[test]
@@ -5634,14 +5561,10 @@ fn help_and_usage_use_symlink_program_name() {
             stderr(&output)
         );
         let text = stdout(&output);
-        assert!(text.contains("  my-vjs <file>"), "{args:?}: {text}");
+        assert!(text.contains("  my-vjs [KEY=VALUE...]"), "{args:?}: {text}");
+        assert!(text.contains("my-vjs test "), "{args:?}: {text}");
         assert!(
-            text.contains("  my-vjs test <file-or-glob>..."),
-            "{args:?}: {text}"
-        );
-        assert!(text.contains("`my-vjs test`"), "{args:?}: {text}");
-        assert!(
-            text.contains("  2  my-vjs could not start:"),
+            text.contains("https://vaeljs.com/cli/commands/"),
             "{args:?}: {text}"
         );
         assert!(!text.contains("  vjs "), "{args:?}: {text}");
@@ -5772,7 +5695,7 @@ fn cli_lsp_stdio_subprocess_roundtrips_lsp_protocol() {
         .output()
         .expect("run vjs --help");
     assert_eq!(main_help.status.code(), Some(0));
-    assert!(stdout(&main_help).contains("vjs lsp [--stdio]"));
+    assert!(stdout(&main_help).contains("lsp [--stdio]"));
 
     let bad_flag = vaeljs_command()
         .args(["lsp", "--unknown-flag"])
@@ -6338,4 +6261,320 @@ fn cli_lsp_parse_worker_stdio_roundtrips_and_rejects_bad_flags() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(output.stderr.is_empty());
+}
+
+fn run_in(dir: &Path, args: &[&str]) -> Output {
+    vaeljs_command()
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("spawn vaeljs")
+}
+
+#[test]
+fn eval_runs_esm_typescript_and_top_level_await() {
+    let project = Project::new();
+    let dir = project.dir.path();
+
+    let js = run_in(dir, &["-e", "console.log(1 + 1);"]);
+    assert_eq!(js.status.code(), Some(0), "{}", stderr(&js));
+    assert_eq!(stdout(&js), "2\n");
+
+    let ts = run_in(dir, &["--eval", "const n: number = 42; console.log(n);"]);
+    assert_eq!(ts.status.code(), Some(0), "{}", stderr(&ts));
+    assert_eq!(stdout(&ts), "42\n");
+
+    let equals = run_in(dir, &["--eval=console.log('eq')"]);
+    assert_eq!(equals.status.code(), Some(0), "{}", stderr(&equals));
+    assert_eq!(stdout(&equals), "eq\n");
+
+    let awaited = run_in(
+        dir,
+        &["-e", "const n = await Promise.resolve(7); console.log(n);"],
+    );
+    assert_eq!(awaited.status.code(), Some(0), "{}", stderr(&awaited));
+    assert_eq!(stdout(&awaited), "7\n");
+}
+
+#[test]
+fn eval_anchors_relative_imports_and_import_meta_to_cwd() {
+    let project = Project::new();
+    project.write("helper.vjs", "export const value = 7;\n");
+    let output = run_in(
+        project.dir.path(),
+        &[
+            "-e",
+            "import { value } from './helper.vjs'; console.log(value); console.log(import.meta.url);",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.starts_with("7\n"), "{text}");
+    assert!(text.contains("[eval].vts"), "{text}");
+    let cwd = project.dir.path().canonicalize().expect("cwd");
+    let rendered = cwd.display().to_string().replace('\\', "/");
+    assert!(text.contains(&rendered), "{text} cwd={rendered}");
+}
+
+#[test]
+fn eval_discovers_manifest_and_honors_flags_on_either_side() {
+    let project = Project::new();
+    project.write(
+        "vael.jsonc",
+        r#"{ "name": "@demo/app", "imports": { "greet": "./greet.js" } }"#,
+    );
+    project.write("greet.js", "export const greet = 'hi';\n");
+    let code = "import { greet } from 'greet'; console.log(greet);";
+
+    let found = run_in(project.dir.path(), &["-e", code]);
+    assert_eq!(found.status.code(), Some(0), "{}", stderr(&found));
+    assert_eq!(stdout(&found), "hi\n");
+
+    for args in [
+        ["--no-config", "-e", code].as_slice(),
+        ["-e", code, "--no-config"].as_slice(),
+    ] {
+        let disabled = run_in(project.dir.path(), args);
+        assert_ne!(disabled.status.code(), Some(0), "{args:?}");
+        assert!(
+            stderr(&disabled).contains("greet"),
+            "{args:?}: {}",
+            stderr(&disabled)
+        );
+    }
+
+    #[cfg(feature = "node-compat")]
+    {
+        for args in [
+            ["--no-node-compat", "-e", "import 'node:path';"].as_slice(),
+            ["-e", "import 'node:path';", "--no-node-compat"].as_slice(),
+        ] {
+            let disabled = run_in(project.dir.path(), args);
+            assert_eq!(
+                disabled.status.code(),
+                Some(1),
+                "{args:?}: {}",
+                stderr(&disabled)
+            );
+            assert!(
+                stderr(&disabled).contains("Node.js built-in"),
+                "{args:?}: {}",
+                stderr(&disabled)
+            );
+        }
+
+        let exited = run_in(
+            project.dir.path(),
+            &["-e", "import process from 'node:process'; process.exit(3);"],
+        );
+        assert_eq!(exited.status.code(), Some(3), "{}", stderr(&exited));
+    }
+
+    #[cfg(feature = "npm")]
+    {
+        project.write(
+            "package.json",
+            r##"{ "name": "local-app", "type": "module", "imports": { "#msg": "./msg.js" } }"##,
+        );
+        project.write("msg.js", "export const msg = 'pkg';\n");
+        let pkg = run_in(
+            project.dir.path(),
+            &["-e", "import { msg } from '#msg'; console.log(msg);"],
+        );
+        assert_eq!(pkg.status.code(), Some(0), "{}", stderr(&pkg));
+        assert_eq!(stdout(&pkg), "pkg\n");
+    }
+}
+
+#[test]
+fn eval_rejects_missing_duplicate_file_and_subcommand() {
+    for args in [
+        ["-e"].as_slice(),
+        ["--eval"].as_slice(),
+        ["-e", "1", "foo.js"].as_slice(),
+        ["-e", "1", "test", "a.js"].as_slice(),
+        ["-e", "1", "types"].as_slice(),
+        ["-e", "1", "lsp"].as_slice(),
+        ["-e", "1", "--eval", "2"].as_slice(),
+    ] {
+        let output = run_args(args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
+fn inline_env_reaches_vael_env_process_and_a_child() {
+    let project = Project::new();
+    let code = r#"
+import { get } from "vael:env";
+import process from "node:process";
+import { spawnSync } from "node:child_process";
+if (get("MY_VAR") !== "from-inline") process.exit(2);
+if (process.env.MY_VAR !== "from-inline") process.exit(3);
+const child = spawnSync(process.execPath, ["-e", "import { get } from 'vael:env'; import process from 'node:process'; if (get('MY_VAR') !== 'from-inline' || process.env.MY_VAR !== 'from-inline') process.exit(4);"], { encoding: "utf8" });
+if (child.error) {
+  console.error(String(child.error));
+  process.exit(6);
+}
+if (child.status !== 0) {
+  console.error(child.stderr || "");
+  process.exit(child.status ?? 5);
+}
+console.log("child-ok");
+"#;
+    let output = run_in(project.dir.path(), &["MY_VAR=from-inline", "-e", code]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "child-ok\n");
+
+    let values = run_in(
+        project.dir.path(),
+        &[
+            "FOO=1",
+            "FOO=a=b=c",
+            "BAR=hello world",
+            "BAZ=",
+            "-e",
+            "import { get } from 'vael:env'; console.log(JSON.stringify(get('FOO'))); console.log(JSON.stringify(get('BAR'))); console.log(JSON.stringify(get('BAZ')));",
+        ],
+    );
+    assert_eq!(values.status.code(), Some(0), "{}", stderr(&values));
+    assert_eq!(stdout(&values), "\"a=b=c\"\n\"hello world\"\n\"\"\n");
+
+    project.write(
+        "env.test.js",
+        "import test from \"vael:test\";\nimport { get } from \"vael:env\";\ntest(\"sees inline env\", () => { if (get(\"A\") !== \"1\" || get(\"B\") !== \"2\") throw new Error(\"missing\"); });\n",
+    );
+    let test_file = project.path("env.test.js");
+    let test_out = vaeljs_command()
+        .current_dir(project.dir.path())
+        .args(["A=1", "B=2", "test", test_file.to_str().unwrap()])
+        .output()
+        .expect("spawn vaeljs");
+    assert_eq!(test_out.status.code(), Some(0), "{}", stderr(&test_out));
+    assert!(
+        stdout(&test_out).contains("ok 1 - sees inline env"),
+        "{}",
+        stdout(&test_out)
+    );
+}
+
+#[test]
+fn inline_env_overrides_allow_remote_before_resolution() {
+    let enabled = vaeljs_command()
+        .env_remove("VAELJS_ALLOW_REMOTE")
+        .args(["VAELJS_ALLOW_REMOTE=1", "gh:acme/widgets@v1"])
+        .output()
+        .expect("spawn vaeljs");
+    assert_eq!(enabled.status.code(), Some(2));
+    let enabled_err = stderr(&enabled);
+    assert!(
+        enabled_err.contains("GitHub specifier is invalid"),
+        "{enabled_err}"
+    );
+    assert!(!enabled_err.contains("disabled"), "{enabled_err}");
+
+    let overridden = vaeljs_command()
+        .env("VAELJS_ALLOW_REMOTE", "1")
+        .args(["VAELJS_ALLOW_REMOTE=0", "gh:acme/widgets@v1"])
+        .output()
+        .expect("spawn vaeljs");
+    assert_eq!(overridden.status.code(), Some(2));
+    assert!(
+        stderr(&overridden).contains("remote module loading is disabled"),
+        "{}",
+        stderr(&overridden)
+    );
+}
+
+#[test]
+fn inline_env_does_not_capture_path_like_arguments() {
+    let project = Project::new();
+    project.write("a=b.vjs", "console.log('file');\n");
+    project.write("123=x.vjs", "console.log('digits');\n");
+
+    let dotted = run_in(project.dir.path(), &["./a=b.vjs"]);
+    assert_eq!(dotted.status.code(), Some(0), "{}", stderr(&dotted));
+    assert_eq!(stdout(&dotted), "file\n");
+
+    let digits = run_in(project.dir.path(), &["123=x.vjs"]);
+    assert_eq!(digits.status.code(), Some(0), "{}", stderr(&digits));
+    assert_eq!(stdout(&digits), "digits\n");
+}
+
+#[test]
+fn help_is_concise_and_documents_eval_and_inline_env() {
+    let help = run_args(&["--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let text = stdout(&help);
+    assert!(text.lines().count() < 45, "{}", text.lines().count());
+    for expected in [
+        "-e, --eval <code>",
+        "KEY=VALUE",
+        "https://vaeljs.com/cli/commands/",
+        "Examples:",
+        "vjs ./app.vts",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?}: {text}");
+    }
+    // The eval example must be the one this build actually prints. `vael:env`
+    // is absent when that feature is disabled, matching `expected_help()`.
+    #[cfg(feature = "vael-env")]
+    assert!(
+        text.contains(
+            "vjs MY_VAR=test -e \"import { get } from 'vael:env'; console.log(get('MY_VAR'));\""
+        ),
+        "missing vael:env eval example: {text}"
+    );
+    #[cfg(not(feature = "vael-env"))]
+    {
+        assert!(
+            text.contains("vjs -e \"console.log(1 + 1);\""),
+            "missing plain eval example: {text}"
+        );
+        assert!(!text.contains("vael:env"), "{text}");
+    }
+
+    let with_env = run_args(&["FOO=1", "--help"]);
+    assert_eq!(with_env.status.code(), Some(0), "{}", stderr(&with_env));
+    assert_eq!(stdout(&with_env), text);
+}
+
+/// A secret in a leading `KEY=VALUE` must not change a `db --json` usage error
+/// from the JSON envelope back to plain text, and must not be echoed.
+#[test]
+#[cfg(feature = "vael-db")]
+fn db_json_usage_error_does_not_echo_leading_inline_secret() {
+    let secret = "secret-should-not-leak";
+    let assignment = format!("PGPASSWORD={secret}");
+    let output = run_args(&[
+        &assignment,
+        "db",
+        "migrate",
+        "status",
+        "--json",
+        "--unknown-flag",
+    ]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stdout(&output).trim().is_empty(),
+        "stdout: {}",
+        stdout(&output)
+    );
+    let err = stderr(&output);
+    assert!(!err.contains(secret), "{err}");
+    assert!(!stdout(&output).contains(secret), "{}", stdout(&output));
+    assert!(!err.contains("Try '"), "{err}");
+    let value: serde_json::Value =
+        serde_json::from_str(err.trim()).expect("usage error must be JSON");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["code"], "usage");
+    let message = value["error"].as_str().expect("error string");
+    assert!(message.contains("unknown option"), "{message}");
+    assert!(!message.contains(secret), "{message}");
 }

@@ -1111,14 +1111,10 @@ fn help_and_usage_use_symlink_program_name() {
             stderr(&output)
         );
         let text = stdout(&output);
-        assert!(text.contains("  my-vjs <file>"), "{args:?}: {text}");
+        assert!(text.contains("  my-vjs [KEY=VALUE...]"), "{args:?}: {text}");
+        assert!(text.contains("my-vjs test "), "{args:?}: {text}");
         assert!(
-            text.contains("  my-vjs test <file-or-glob>..."),
-            "{args:?}: {text}"
-        );
-        assert!(text.contains("`my-vjs test`"), "{args:?}: {text}");
-        assert!(
-            text.contains("  2  my-vjs could not start:"),
+            text.contains("https://vaeljs.com/cli/commands/"),
             "{args:?}: {text}"
         );
         assert!(!text.contains("  vjs-lite "), "{args:?}: {text}");
@@ -1900,4 +1896,240 @@ console.log(`${typeof rel.id}:${tempDir().length > 0}:${unpacked[0].path}:${type
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stdout(&out), "string:true:hi.txt:string:32\n");
     assert_eq!(stderr(&out), "");
+}
+
+fn run_in(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vjs-lite"));
+    command.current_dir(dir).env_remove("VAELJS_ALLOW_REMOTE");
+    command.args(args);
+    command.output().expect("run vaeljs-lite")
+}
+
+#[test]
+fn eval_runs_esm_typescript_and_top_level_await() {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    let js = run_in(dir.path(), &["-e", "console.log(1 + 1);"]);
+    assert_eq!(js.status.code(), Some(0), "{}", stderr(&js));
+    assert_eq!(stdout(&js), "2\n");
+
+    let ts = run_in(
+        dir.path(),
+        &["--eval", "const n: number = 42; console.log(n);"],
+    );
+    assert_eq!(ts.status.code(), Some(0), "{}", stderr(&ts));
+    assert_eq!(stdout(&ts), "42\n");
+
+    let equals = run_in(dir.path(), &["--eval=console.log('eq')"]);
+    assert_eq!(equals.status.code(), Some(0), "{}", stderr(&equals));
+    assert_eq!(stdout(&equals), "eq\n");
+
+    let awaited = run_in(
+        dir.path(),
+        &["-e", "const n = await Promise.resolve(7); console.log(n);"],
+    );
+    assert_eq!(awaited.status.code(), Some(0), "{}", stderr(&awaited));
+    assert_eq!(stdout(&awaited), "7\n");
+}
+
+#[test]
+fn eval_anchors_relative_imports_and_import_meta_to_cwd() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(&dir, "helper.vjs", "export const value = 7;\n");
+    let output = run_in(
+        dir.path(),
+        &[
+            "-e",
+            "import { value } from './helper.vjs'; console.log(value); console.log(import.meta.url);",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.starts_with("7\n"), "{text}");
+    assert!(text.contains("[eval].vts"), "{text}");
+}
+
+#[test]
+fn eval_discovers_manifest_and_honors_flags_on_either_side() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(
+        &dir,
+        "vael.jsonc",
+        r#"{ "name": "@demo/app", "imports": { "greet": "./greet.js" } }"#,
+    );
+    write(&dir, "greet.js", "export const greet = 'hi';\n");
+    let code = "import { greet } from 'greet'; console.log(greet);";
+
+    let found = run_in(dir.path(), &["-e", code]);
+    assert_eq!(found.status.code(), Some(0), "{}", stderr(&found));
+    assert_eq!(stdout(&found), "hi\n");
+
+    for args in [
+        ["--no-config", "-e", code].as_slice(),
+        ["-e", code, "--no-config"].as_slice(),
+    ] {
+        let disabled = run_in(dir.path(), args);
+        assert_ne!(
+            disabled.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            stderr(&disabled)
+        );
+    }
+
+    #[cfg(feature = "node-compat")]
+    {
+        for args in [
+            ["--no-node-compat", "-e", "import 'node:path';"].as_slice(),
+            ["-e", "import 'node:path';", "--no-node-compat"].as_slice(),
+        ] {
+            let disabled = run_in(dir.path(), args);
+            assert_ne!(
+                disabled.status.code(),
+                Some(0),
+                "{args:?}: {}",
+                stderr(&disabled)
+            );
+        }
+    }
+}
+
+#[test]
+fn eval_rejects_missing_duplicate_file_and_subcommand() {
+    for args in [
+        ["-e"].as_slice(),
+        ["--eval"].as_slice(),
+        ["-e", "1", "foo.js"].as_slice(),
+        ["-e", "1", "test", "a.js"].as_slice(),
+        ["-e", "1", "types"].as_slice(),
+        ["-e", "1", "--eval", "2"].as_slice(),
+    ] {
+        let output = run_in(std::path::Path::new("."), args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+#[cfg(all(feature = "vael-env", feature = "node-compat"))]
+fn inline_env_reaches_vael_env_process_and_a_child() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let code = r#"
+import { get } from "vael:env";
+import process from "node:process";
+import { spawnSync } from "node:child_process";
+if (get("MY_VAR") !== "from-inline") process.exit(2);
+if (process.env.MY_VAR !== "from-inline") process.exit(3);
+const child = spawnSync(process.execPath, ["-e", "import { get } from 'vael:env'; import process from 'node:process'; if (get('MY_VAR') !== 'from-inline' || process.env.MY_VAR !== 'from-inline') process.exit(4);"], { encoding: "utf8" });
+if (child.error) {
+  console.error(String(child.error));
+  process.exit(6);
+}
+if (child.status !== 0) {
+  console.error(child.stderr || "");
+  process.exit(child.status ?? 5);
+}
+console.log("child-ok");
+"#;
+    let output = run_in(dir.path(), &["MY_VAR=from-inline", "-e", code]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "child-ok\n");
+
+    let values = run_in(
+        dir.path(),
+        &[
+            "FOO=1",
+            "FOO=a=b=c",
+            "BAR=hello world",
+            "BAZ=",
+            "-e",
+            "import { get } from 'vael:env'; console.log(JSON.stringify(get('FOO'))); console.log(JSON.stringify(get('BAR'))); console.log(JSON.stringify(get('BAZ')));",
+        ],
+    );
+    assert_eq!(values.status.code(), Some(0), "{}", stderr(&values));
+    assert_eq!(stdout(&values), "\"a=b=c\"\n\"hello world\"\n\"\"\n");
+
+    write(
+        &dir,
+        "env.test.js",
+        "import test from \"vael:test\";\nimport { get } from \"vael:env\";\ntest(\"sees inline env\", () => { if (get(\"A\") !== \"1\" || get(\"B\") !== \"2\") throw new Error(\"missing\"); });\n",
+    );
+    let test_file = dir.path().join("env.test.js");
+    let test_out = Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
+        .current_dir(dir.path())
+        .env_remove("VAELJS_ALLOW_REMOTE")
+        .args(["A=1", "B=2", "test", test_file.to_str().unwrap()])
+        .output()
+        .expect("run vaeljs-lite");
+    assert_eq!(test_out.status.code(), Some(0), "{}", stderr(&test_out));
+    assert!(
+        stdout(&test_out).contains("ok 1 - sees inline env"),
+        "{}",
+        stdout(&test_out)
+    );
+}
+
+#[test]
+#[cfg(feature = "remote")]
+fn inline_env_overrides_allow_remote_before_resolution() {
+    let enabled = Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
+        .env_remove("VAELJS_ALLOW_REMOTE")
+        .args(["VAELJS_ALLOW_REMOTE=1", "gh:acme/widgets@v1"])
+        .output()
+        .expect("run vaeljs-lite");
+    assert_eq!(enabled.status.code(), Some(2));
+    let enabled_err = stderr(&enabled);
+    assert!(
+        enabled_err.contains("GitHub specifier is invalid") || enabled_err.contains("invalid"),
+        "{enabled_err}"
+    );
+    assert!(!enabled_err.contains("disabled"), "{enabled_err}");
+
+    let overridden = Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
+        .env("VAELJS_ALLOW_REMOTE", "1")
+        .args(["VAELJS_ALLOW_REMOTE=0", "gh:acme/widgets@v1"])
+        .output()
+        .expect("run vaeljs-lite");
+    assert_eq!(overridden.status.code(), Some(2));
+    assert!(
+        stderr(&overridden).contains("disabled"),
+        "{}",
+        stderr(&overridden)
+    );
+}
+
+#[test]
+fn inline_env_does_not_capture_path_like_arguments() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(&dir, "a=b.vjs", "console.log('file');\n");
+    write(&dir, "123=x.vjs", "console.log('digits');\n");
+
+    let dotted = run_in(dir.path(), &["./a=b.vjs"]);
+    assert_eq!(dotted.status.code(), Some(0), "{}", stderr(&dotted));
+    assert_eq!(stdout(&dotted), "file\n");
+
+    let digits = run_in(dir.path(), &["123=x.vjs"]);
+    assert_eq!(digits.status.code(), Some(0), "{}", stderr(&digits));
+    assert_eq!(stdout(&digits), "digits\n");
+}
+
+#[test]
+fn help_is_concise_and_documents_eval_and_inline_env() {
+    let help = run(&[std::ffi::OsStr::new("--help")]);
+    assert!(help.status.success());
+    let text = stdout(&help);
+    assert!(text.lines().count() < 45, "{}", text.lines().count());
+    for expected in [
+        "-e, --eval <code>",
+        "KEY=VALUE",
+        "https://vaeljs.com/cli/commands/",
+        "Examples:",
+        "vjs-lite ./app.vts",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?}: {text}");
+    }
 }

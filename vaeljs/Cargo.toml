@@ -90,6 +90,8 @@ vaeljs-lsp.workspace = true
 vaeljs-manifest.workspace = true
 # Deterministic shell-style expansion for `vjs test`.
 vaeljs-module-policy = { workspace = true, features = ["test-glob"] }
+# Process-environment writes for inline `KEY=VALUE` arguments. Safe wrapper; no Tokio.
+neotales-env.workspace = true
 zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
