@@ -49,6 +49,7 @@ pub mod resolver;
 pub mod semver;
 pub mod specifier;
 pub mod tarball;
+pub(crate) mod workspace_install;
 
 pub use semver as npm_semver;
 
@@ -87,6 +88,7 @@ pub use specifier::{
     split_bare_package_specifier,
 };
 pub use tarball::{NpmLimits, PackageTree, TarballError, TarballIngestor, TreeFileEntry};
+pub use workspace_install::workspace_lock_dir;
 
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]

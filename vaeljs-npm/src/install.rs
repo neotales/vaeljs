@@ -4,6 +4,12 @@
 //! then writes `vael.lock` version 2 and, for `add` only, the manifest. It does
 //! not execute lifecycle scripts, create `node_modules`, or construct an HTTP
 //! client. Callers pass an [`NpmRegistry`], including an in-memory mock.
+//!
+//! A `vael.jsonc` workspace keeps one `vael.lock` beside the root manifest.
+//! `install` collects npm imports from the root and every member. A directory
+//! that is not the root and not inside a declared member is not part of that
+//! workspace, even when it sits under the root. `package.json` `"workspaces"`
+//! is not read.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -12,8 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use vaeljs_manifest::{
-    Manifest, NormalizedSpecifier, PackageName as ManifestPackageName, discover_manifest,
-    edit_string_member,
+    DiscoveredManifest, Manifest, NormalizedSpecifier, PackageName as ManifestPackageName,
+    discover_manifest, edit_string_member,
 };
 
 use crate::cas::{CasStore, read_bounded_regular_file, sha256_hex};
@@ -26,6 +32,7 @@ use crate::resolver::{
 use crate::semver::{NpmVersion, VersionConstraint};
 use crate::specifier::{NpmSpecifier, PackageName};
 use crate::tarball::NpmLimits;
+use crate::workspace_install::{LockHome, classify_lock_home};
 
 const MANIFEST_FILE: &str = "vael.jsonc";
 const PACKAGE_JSON: &str = "package.json";
@@ -129,6 +136,10 @@ enum ManifestTarget {
 /// `jsr:` and `github:` fail before either file is replaced. A failure of any
 /// specifier leaves both files unchanged. Lifecycle scripts are audited and
 /// never executed. `registry` may be `None` when `options.offline` is set.
+///
+/// Inside a `vael.jsonc` workspace the manifest edit stays on the member (or
+/// the file `--config` names) and `vael.lock` is written only beside the
+/// workspace root. The advisory lock is that root directory.
 pub fn add_packages<R: NpmRegistry + ?Sized>(
     options: &AddOptions,
     registry: Option<&R>,
@@ -141,18 +152,19 @@ pub fn add_packages<R: NpmRegistry + ?Sized>(
     reject_unimplemented(&parsed, &target)?;
     reject_target_flags(options, &target)?;
 
-    let project_dir = target_dir(&target)?;
+    let edit_dir = target_dir(&target)?;
+    let lock_dir = lock_directory(&edit_dir)?;
     let cas = CasStore::new(&options.cache_root);
-    let resolved = resolve_npm_adds(&parsed, &target, options, registry, &cas)?;
+    let resolved = resolve_npm_adds(&parsed, &target, options, registry, &cas, &lock_dir)?;
     reject_key_collisions(&resolved)?;
     reject_existing_keys(&target, &resolved, options.dev)?;
 
     // Fetch and publish CAS objects before the advisory lock. The snapshots are
     // the bytes a concurrent writer must not have changed by the time we write.
-    let lock_path = project_dir.join(LOCKFILE_NAME);
+    let lock_path = lock_dir.join(LOCKFILE_NAME);
     let (mut lockfile, lock_bytes) = read_lock_snapshot(&lock_path)?;
     let graph = resolve_graph(&resolved, options.offline, registry, &cas, &mut lockfile)?;
-    let _lock = acquire_project_lock(&options.cache_root, &project_dir)?;
+    let _lock = acquire_project_lock(&options.cache_root, &lock_dir)?;
     ensure_unchanged(&lock_path, lock_bytes.as_deref())?;
     ensure_unchanged(manifest_path(&target), manifest_snapshot(&target))?;
     lockfile.version = LOCKFILE_VERSION_V2;
@@ -178,6 +190,11 @@ pub fn add_packages<R: NpmRegistry + ?Sized>(
 /// advisory lock is taken; a concurrent lockfile or manifest write aborts
 /// before `vael.lock` is replaced. `--frozen-lockfile` and `--offline` do not
 /// write the lockfile.
+///
+/// When the target is a `vael.jsonc` workspace root or member, imports from the
+/// root and every member are installed into the single root `vael.lock`.
+/// `package.json` dependencies are read only from that root. `package.json`
+/// `"workspaces"` is not expanded.
 pub fn install_project<R: NpmRegistry + ?Sized>(
     options: &InstallOptions,
     registry: Option<&R>,
@@ -189,7 +206,7 @@ pub fn install_project<R: NpmRegistry + ?Sized>(
         ));
     }
     let cas = CasStore::new(&options.cache_root);
-    let lock_path = loaded.project_dir.join(LOCKFILE_NAME);
+    let lock_path = loaded.lock_dir.join(LOCKFILE_NAME);
     let (mut lockfile, lock_bytes) = read_lock_snapshot(&lock_path)?;
     let frozen = options.frozen_lockfile;
     let offline = options.offline || frozen;
@@ -207,20 +224,14 @@ pub fn install_project<R: NpmRegistry + ?Sized>(
     )
     .map_err(|err| map_resolve_error(err, frozen))?;
     let warnings = audit_warnings(&graph);
-    let _lock = acquire_project_lock(&options.cache_root, &loaded.project_dir)?;
+    let _lock = acquire_project_lock(&options.cache_root, &loaded.lock_dir)?;
     if !frozen && !options.offline {
         ensure_unchanged(&lock_path, lock_bytes.as_deref())?;
-        if let Some(text) = &loaded.vael_text {
-            ensure_unchanged(
-                &loaded.project_dir.join(MANIFEST_FILE),
-                Some(text.as_bytes()),
-            )?;
+        for (path, text) in &loaded.vael_files {
+            ensure_unchanged(path, Some(text.as_bytes()))?;
         }
-        if let Some(text) = &loaded.package_text {
-            ensure_unchanged(
-                &loaded.project_dir.join(PACKAGE_JSON),
-                Some(text.as_bytes()),
-            )?;
+        if let Some((path, text)) = &loaded.package_file {
+            ensure_unchanged(path, Some(text.as_bytes()))?;
         }
         let version_upgrade = lockfile.version != LOCKFILE_VERSION_V2;
         lockfile.version = LOCKFILE_VERSION_V2;
@@ -238,23 +249,33 @@ pub fn install_project<R: NpmRegistry + ?Sized>(
 }
 
 struct InstallInputs {
-    project_dir: PathBuf,
+    lock_dir: PathBuf,
     requests: Vec<NpmRootRequest>,
-    /// `vael.jsonc` bytes read before fetch, when that file exists.
-    vael_text: Option<String>,
-    /// `package.json` bytes read before fetch, when that file exists.
-    package_text: Option<String>,
+    /// `vael.jsonc` bytes read before fetch. A workspace includes the root and
+    /// every member.
+    vael_files: Vec<(PathBuf, String)>,
+    /// `package.json` bytes read before fetch, when that file is in scope.
+    package_file: Option<(PathBuf, String)>,
+}
+
+struct InstallLayout {
+    lock_dir: PathBuf,
+    vael_paths: Vec<PathBuf>,
+    package_json: Option<PathBuf>,
 }
 
 fn load_install_inputs(options: &InstallOptions) -> Result<InstallInputs, InstallFailure> {
-    let (project_dir, vael_text, package_text) = locate_install_files(options)?;
-    let mut vael_requests: Vec<(String, String, String)> = Vec::new();
-    if let Some(text) = &vael_text {
-        let manifest = Manifest::parse(text).map_err(|err| usage(err.to_string()))?;
+    let layout = resolve_install_layout(options)?;
+    let mut vael_requests: Vec<(PathBuf, String, String, String)> = Vec::new();
+    let mut vael_files = Vec::with_capacity(layout.vael_paths.len());
+    for path in &layout.vael_paths {
+        let text = read_text(path, true)?;
+        let manifest = Manifest::parse(&text).map_err(|err| usage(err.to_string()))?;
         for (key, spec) in manifest.imports.iter() {
             match spec {
                 NormalizedSpecifier::Npm(npm) => {
                     vael_requests.push((
+                        path.clone(),
                         key.to_owned(),
                         npm.name().to_owned(),
                         npm.version().to_owned(),
@@ -269,27 +290,38 @@ fn load_install_inputs(options: &InstallOptions) -> Result<InstallInputs, Instal
                 _ => {}
             }
         }
+        vael_files.push((path.clone(), text));
     }
     let mut package_requests: Vec<(String, String, bool)> = Vec::new();
-    if let Some(text) = &package_text {
-        let pkg = PackageJson::parse_str(text).map_err(|err| usage(err.to_string()))?;
+    let package_file = if let Some(path) = &layout.package_json {
+        let text = read_text(path, false)?;
+        let pkg = PackageJson::parse_str(&text).map_err(|err| usage(err.to_string()))?;
         push_package_deps(&mut package_requests, &pkg.dependencies, false)?;
         push_package_deps(&mut package_requests, &pkg.dev_dependencies, false)?;
         push_package_deps(&mut package_requests, &pkg.optional_dependencies, true)?;
-    }
-    for (key, vael_name, vael_range) in &vael_requests {
+        Some((path.clone(), text))
+    } else {
+        None
+    };
+    let package_path = package_file.as_ref().map(|(path, _)| path.clone());
+    for (manifest_path, key, vael_name, vael_range) in &vael_requests {
         if let Some((_, pkg_range, _)) = package_requests.iter().find(|(name, _, _)| name == key) {
             let same = vael_name == key && vael_range == pkg_range;
             if !same {
+                let vael_display = manifest_path.display();
+                let package_display = package_path
+                    .as_deref()
+                    .unwrap_or(Path::new("package.json"))
+                    .display();
                 return Err(usage(format!(
-                    "import key `{key}` maps to `npm:{vael_name}@{vael_range}` in vael.jsonc and `{pkg_range}` in package.json"
+                    "import key `{key}` maps to `npm:{vael_name}@{vael_range}` in `{vael_display}` and `{pkg_range}` in `{package_display}`"
                 )));
             }
         }
     }
     let mut requests = Vec::new();
     let mut seen = BTreeMap::<String, String>::new();
-    for (key, name, range) in &vael_requests {
+    for (_manifest_path, key, name, range) in &vael_requests {
         let package = PackageName::parse(name).map_err(|err| usage(err.to_string()))?;
         let constraint = VersionConstraint::parse(range).map_err(|err| usage(err.to_string()))?;
         let id = format!("{package}@{}", constraint);
@@ -321,10 +353,90 @@ fn load_install_inputs(options: &InstallOptions) -> Result<InstallInputs, Instal
         });
     }
     Ok(InstallInputs {
-        project_dir,
+        lock_dir: layout.lock_dir,
         requests,
-        vael_text,
-        package_text,
+        vael_files,
+        package_file,
+    })
+}
+
+fn resolve_install_layout(options: &InstallOptions) -> Result<InstallLayout, InstallFailure> {
+    if let Some(config) = &options.config {
+        return layout_for_explicit_config(config);
+    }
+    match classify_lock_home(&options.cwd).map_err(|err| usage(err.to_string()))? {
+        LockHome::Workspace {
+            root_dir,
+            root_manifest,
+            member_manifests,
+        } => Ok(workspace_layout(root_dir, root_manifest, member_manifests)),
+        LockHome::Standalone => standalone_install_layout(options),
+    }
+}
+
+/// Validates `--config` before workspace classification.
+///
+/// A bad name or a missing, non-regular, or symlinked file is
+/// [`InstallFailure::Usage`] and writes nothing. The workspace root lockfile is
+/// used only when the validated file is the workspace root manifest or a
+/// declared member manifest.
+fn layout_for_explicit_config(config: &Path) -> Result<InstallLayout, InstallFailure> {
+    let kind = file_kind(config)?;
+    read_text(config, kind == ManifestKind::Vael)?;
+    let dir = parent_dir(config)?;
+    if kind == ManifestKind::Vael
+        && let LockHome::Workspace {
+            root_dir,
+            root_manifest,
+            member_manifests,
+        } = classify_lock_home(&dir).map_err(|err| usage(err.to_string()))?
+    {
+        let canonical =
+            fs::canonicalize(config).map_err(|_| usage("could not read the manifest"))?;
+        if canonical == root_manifest || member_manifests.iter().any(|path| path == &canonical) {
+            return Ok(workspace_layout(root_dir, root_manifest, member_manifests));
+        }
+    }
+    standalone_config_layout(config, kind, &dir)
+}
+
+fn workspace_layout(
+    root_dir: PathBuf,
+    root_manifest: PathBuf,
+    member_manifests: Vec<PathBuf>,
+) -> InstallLayout {
+    let package = root_dir.join(PACKAGE_JSON);
+    let mut vael_paths = Vec::with_capacity(1 + member_manifests.len());
+    vael_paths.push(root_manifest);
+    vael_paths.extend(member_manifests);
+    InstallLayout {
+        lock_dir: root_dir,
+        vael_paths,
+        package_json: package.is_file().then_some(package),
+    }
+}
+
+fn standalone_config_layout(
+    config: &Path,
+    kind: ManifestKind,
+    dir: &Path,
+) -> Result<InstallLayout, InstallFailure> {
+    let (vael, package) = match kind {
+        ManifestKind::Vael => {
+            let sibling = dir.join(PACKAGE_JSON);
+            let package = sibling.is_file().then_some(sibling);
+            (Some(config.to_path_buf()), package)
+        }
+        ManifestKind::PackageJson => {
+            let sibling = dir.join(MANIFEST_FILE);
+            let vael = sibling.is_file().then_some(sibling);
+            (vael, Some(config.to_path_buf()))
+        }
+    };
+    Ok(InstallLayout {
+        lock_dir: dir.to_path_buf(),
+        vael_paths: vael.into_iter().collect(),
+        package_json: package,
     })
 }
 
@@ -348,52 +460,32 @@ fn push_package_deps(
     Ok(())
 }
 
-fn locate_install_files(
-    options: &InstallOptions,
-) -> Result<(PathBuf, Option<String>, Option<String>), InstallFailure> {
-    if let Some(config) = &options.config {
-        let kind = file_kind(config)?;
-        let text = read_text(config, kind == ManifestKind::Vael)?;
-        let dir = parent_dir(config)?;
-        let (vael, package) = match kind {
-            ManifestKind::Vael => {
-                let sibling = dir.join(PACKAGE_JSON);
-                let package = if sibling.is_file() {
-                    Some(read_text(&sibling, false)?)
-                } else {
-                    None
-                };
-                (Some(text), package)
-            }
-            ManifestKind::PackageJson => {
-                let sibling = dir.join(MANIFEST_FILE);
-                let vael = if sibling.is_file() {
-                    Some(read_text(&sibling, true)?)
-                } else {
-                    None
-                };
-                (vael, Some(text))
-            }
-        };
-        return Ok((dir, vael, package));
-    }
+fn standalone_install_layout(options: &InstallOptions) -> Result<InstallLayout, InstallFailure> {
     if let Some(found) =
         discover_manifest(&options.cwd, None).map_err(|err| usage(err.to_string()))?
     {
-        let dir = found.dir.clone();
-        let text = read_text(&found.path, true)?;
-        let sibling = dir.join(PACKAGE_JSON);
-        let package = if sibling.is_file() {
-            Some(read_text(&sibling, false)?)
-        } else {
-            None
-        };
-        return Ok((dir, Some(text), package));
+        // An ancestor that declares `workspaces` is not this directory's
+        // manifest: classification already returned [`LockHome::Standalone`].
+        // Adopting it would install the parent workspace into the parent
+        // lockfile. A nearer manifest with no `workspaces` is a normal
+        // single-package project, including a non-member under a workspace root.
+        if found.manifest.workspaces.is_empty() {
+            let sibling = found.dir.join(PACKAGE_JSON);
+            let package = sibling.is_file().then_some(sibling);
+            return Ok(InstallLayout {
+                lock_dir: found.dir,
+                vael_paths: vec![found.path],
+                package_json: package,
+            });
+        }
     }
     let package_path = options.cwd.join(PACKAGE_JSON);
     if package_path.is_file() {
-        let text = read_text(&package_path, false)?;
-        return Ok((options.cwd.clone(), None, Some(text)));
+        return Ok(InstallLayout {
+            lock_dir: options.cwd.clone(),
+            vael_paths: Vec::new(),
+            package_json: Some(package_path),
+        });
     }
     Err(usage(
         "nothing to install; run vjs add or create vael.jsonc",
@@ -580,6 +672,7 @@ fn select_add_target(options: &AddOptions) -> Result<ManifestTarget, InstallFail
     }
     if let Some(found) =
         discover_manifest(&options.cwd, None).map_err(|err| usage(err.to_string()))?
+        && discovered_manifest_owns_dir(&options.cwd, &found)?
     {
         let text = read_text(&found.path, true)?;
         return Ok(ManifestTarget::Vael {
@@ -646,11 +739,47 @@ fn target_dir(target: &ManifestTarget) -> Result<PathBuf, InstallFailure> {
     parent_dir(path)
 }
 
+/// Directory that owns `vael.lock` and the project advisory lock.
+///
+/// A `vael.jsonc` workspace root or member uses the workspace root so two
+/// sibling members serialize on one lock file. Anything else keeps `dir`.
+fn lock_directory(dir: &Path) -> Result<PathBuf, InstallFailure> {
+    match classify_lock_home(dir).map_err(|err| usage(err.to_string()))? {
+        LockHome::Workspace { root_dir, .. } => Ok(root_dir),
+        LockHome::Standalone => Ok(dir.to_path_buf()),
+    }
+}
+
+/// Parent directory of a manifest path.
+///
+/// A bare relative filename (`vael.jsonc`) has an empty parent and lives in the
+/// process working directory. That is not an exit-1 runtime failure. A path
+/// with no parent at all, such as a filesystem root, is a usage error.
 fn parent_dir(path: &Path) -> Result<PathBuf, InstallFailure> {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .ok_or_else(|| InstallFailure::Runtime("manifest path has no parent directory".to_owned()))
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => Ok(parent.to_path_buf()),
+        Some(_) => Ok(PathBuf::from(".")),
+        None => Err(usage("manifest path has no parent directory")),
+    }
+}
+
+/// Whether `add` should edit `found` rather than a manifest in `start_dir`.
+///
+/// A nearest `vael.jsonc` that does not declare `workspaces` is the project
+/// manifest, including a non-member under a workspace root. A manifest that
+/// declares `workspaces` is adopted only when `start_dir` is that workspace's
+/// root or lies inside a declared member.
+fn discovered_manifest_owns_dir(
+    start_dir: &Path,
+    found: &DiscoveredManifest,
+) -> Result<bool, InstallFailure> {
+    if found.manifest.workspaces.is_empty() {
+        return Ok(true);
+    }
+    match classify_lock_home(start_dir).map_err(|err| usage(err.to_string()))? {
+        LockHome::Workspace { root_manifest, .. } => Ok(root_manifest == found.path),
+        LockHome::Standalone => Ok(false),
+    }
 }
 
 fn resolve_npm_adds<R: NpmRegistry + ?Sized>(
@@ -659,6 +788,7 @@ fn resolve_npm_adds<R: NpmRegistry + ?Sized>(
     options: &AddOptions,
     registry: Option<&R>,
     cas: &CasStore,
+    lock_dir: &Path,
 ) -> Result<Vec<NpmAdd>, InstallFailure> {
     let mut out = Vec::new();
     for item in parsed {
@@ -680,7 +810,7 @@ fn resolve_npm_adds<R: NpmRegistry + ?Sized>(
             };
             let constraint = VersionConstraint::parse(token)
                 .map_err(|err| InstallFailure::Runtime(err.to_string()))?;
-            let resolved = offline_resolved_version(name, &constraint, &target_dir(target)?, cas)?;
+            let resolved = offline_resolved_version(name, &constraint, lock_dir, cas)?;
             let stored_token = token.clone();
             let stored_value = stored_value(target, name, &stored_token);
             out.push(NpmAdd {
@@ -1272,15 +1402,19 @@ fn read_text(path: &Path, jsonc: bool) -> Result<String, InstallFailure> {
     } else {
         MAX_PACKAGE_JSON_BYTES
     };
-    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err(InstallFailure::Usage(
-            "refusing to read a symlink manifest".to_owned(),
-        ));
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(usage("refusing to read a symlink manifest"));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(usage("could not read the manifest: file not found"));
+        }
+        Ok(_) => {}
+        Err(_) => return Err(usage("could not read the manifest")),
     }
     let bytes = read_bounded_regular_file(path, None, limit)
-        .map_err(|_| InstallFailure::Usage("could not read the manifest".to_owned()))?;
-    String::from_utf8(bytes)
-        .map_err(|_| InstallFailure::Usage("the manifest is not valid UTF-8".to_owned()))
+        .map_err(|_| usage("could not read the manifest"))?;
+    String::from_utf8(bytes).map_err(|_| usage("the manifest is not valid UTF-8"))
 }
 
 fn validate_import_key(key: &str) -> Result<(), InstallFailure> {
