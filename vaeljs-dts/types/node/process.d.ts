@@ -105,6 +105,28 @@ declare module "node:process" {
    */
   export const env: Record<string, string | undefined>;
   /**
+   * Return the already-built module object for a shipped `node:*` builtin.
+   *
+   * `specifier` is normalized with a `node:` prefix when missing. Non-string
+   * arguments, prototype keys (`"toString"`, `"__proto__"`, `"constructor"`),
+   * and unshipped names (`"vm"`, `"node:vm"`) return `undefined` and never throw.
+   * `node:async_hooks` is the module on `vjs` and `undefined` on `vjs-lite`.
+   * `wasm32` does not install `node:process`.
+   *
+   * @param specifier Builtin name, with or without a `node:` prefix.
+   * @returns The shipped module object, or `undefined` when it is not in the active engine's map.
+   * @example
+   * ```ts
+   * import { getBuiltinModule } from "node:process";
+   *
+   * const fs = getBuiltinModule("fs");
+   * const missing = getBuiltinModule("vm");
+   * console.log(typeof fs, missing);
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function getBuiltinModule(specifier: string): object | undefined;
+  /**
    * Terminate the process synchronously with `code`.
    *
    * Uses `process.exitCode` (default `0`) when `code` is `undefined`. Never returns.

@@ -38,7 +38,7 @@ use vaeljs_node_core::buffer::{
     is_utf8 as buf_is_utf8, try_encode as buf_try_encode,
 };
 use vaeljs_node_core::child_process::{
-    DEFAULT_MAX_BUFFER, MAX_MAX_BUFFER, SpawnOptions, SpawnOutput, spawn_sync,
+    DEFAULT_MAX_BUFFER, MAX_MAX_BUFFER, SpawnOptions, SpawnOutput, StdioMode, spawn_sync,
 };
 use vaeljs_node_core::crypto::Zeroizing;
 use vaeljs_node_core::crypto::cipher::{
@@ -163,6 +163,7 @@ const PROCESS_EXPORTS: &[&str] = &[
     "removeAllListeners",
     "listeners",
     "listenerCount",
+    "getBuiltinModule",
 ];
 
 const FS_EXPORTS: &[&str] = &[
@@ -235,6 +236,10 @@ const CHILD_PROCESS_EXPORTS: &[&str] = &[
     "execFileSync",
     #[cfg(not(target_arch = "wasm32"))]
     "execFile",
+    #[cfg(not(target_arch = "wasm32"))]
+    "spawn",
+    #[cfg(not(target_arch = "wasm32"))]
+    "ChildProcess",
 ];
 const BUFFER_EXPORTS: &[&str] = &[
     "Buffer",
@@ -550,6 +555,11 @@ pub(super) struct NodeCompatState {
     pub(super) crypto_async_budget: Arc<NodeCryptoAsyncBudget>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) open_watchers: Arc<AtomicUsize>,
+    /// Keeps the streaming child table alive for the context lifetime so `Drop`
+    /// can kill and reap children after host closures are released.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(dead_code)]
+    pub(super) child_table: Arc<Mutex<crate::node_child_spawn::LiteChildTable>>,
 }
 
 unsafe impl<'js> JsLifetime<'js> for NodeCompatState {
@@ -1481,6 +1491,18 @@ fn host_fs_cp_sync<'js>(
     cp(src, dest, &cp_opts).map_err(|e| throw_fs_error(&ctx, e))
 }
 
+fn read_stdio_mode<'js>(ctx: &Ctx<'js>, opts_obj: &Object<'js>, key: &str) -> Result<StdioMode> {
+    let val: Value<'js> = opts_obj.get(key)?;
+    if val.is_undefined() || val.is_null() {
+        return Ok(StdioMode::Pipe);
+    }
+    let Some(text) = val.as_string() else {
+        return Err(Exception::throw_type(ctx, "stdio mode must be a string"));
+    };
+    let mode = text.to_string()?;
+    StdioMode::parse(&mode).ok_or_else(|| Exception::throw_type(ctx, "unsupported stdio mode"))
+}
+
 fn parse_spawn_options<'js>(
     ctx: &Ctx<'js>,
     args: Array<'js>,
@@ -1550,6 +1572,16 @@ fn parse_spawn_options<'js>(
         spawn_opts.clear_env = true;
         spawn_opts.env = Some(pairs);
     }
+
+    let clear_val: Value<'js> = opts_obj.get("clearEnv")?;
+    if let Some(flag) = clear_val.as_bool()
+        && flag
+    {
+        spawn_opts.clear_env = true;
+    }
+    spawn_opts.stdin_mode = read_stdio_mode(ctx, &opts_obj, "stdinMode")?;
+    spawn_opts.stdout_mode = read_stdio_mode(ctx, &opts_obj, "stdoutMode")?;
+    spawn_opts.stderr_mode = read_stdio_mode(ctx, &opts_obj, "stderrMode")?;
 
     let input_val: Value<'js> = opts_obj.get("input")?;
     if !input_val.is_undefined() && !input_val.is_null() {
@@ -3478,6 +3510,338 @@ fn host_fs_watch_unref(reactor: &Rc<RefCell<crate::reactor::HostReactor>>, id: f
 }
 
 // ---------------------------------------------------------------------------
+// node:child_process streaming spawn
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_arch = "wasm32"))]
+fn child_id_from_f64(id: f64) -> Option<u32> {
+    if !id.is_finite() || id < 1.0 {
+        return None;
+    }
+    let truncated = id as u64;
+    u32::try_from(truncated).ok()
+}
+
+/// Register a stdout/stderr pull that the reader thread completes directly.
+///
+/// The host worker pool is not used. A buffered chunk is posted immediately;
+/// otherwise the reader thread enqueues the completion when bytes, EOF, or
+/// overflow arrive.
+#[cfg(not(target_arch = "wasm32"))]
+fn post_child_read<'js>(
+    ctx: &Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    child: &Arc<crate::node_child_spawn::LiveChild>,
+    which: u8,
+) -> Result<Value<'js>> {
+    let mut reactor_ref = reactor.borrow_mut();
+    let completions = reactor_ref.completions_handle();
+    let (op_id, promise) =
+        reactor_ref.create_promise(ctx, crate::node_child_spawn::is_unref(child), None)?;
+    crate::node_child_spawn::note_op(child, op_id);
+    drop(reactor_ref);
+    let poster_completions = Arc::clone(&completions);
+    let poster = Box::new(move |chunk| {
+        poster_completions.push_resolve(op_id, Box::new(move |ctx| read_chunk_to_js(ctx, chunk)));
+    });
+    if let crate::node_child_spawn::ArmRead::Ready(chunk) =
+        crate::node_child_spawn::arm_read(child, which, poster)
+    {
+        completions.push_resolve(op_id, Box::new(move |ctx| read_chunk_to_js(ctx, chunk)));
+    }
+    Ok(promise.into_value())
+}
+
+/// Register an exit wait that the waiter thread completes directly.
+#[cfg(not(target_arch = "wasm32"))]
+fn post_child_wait<'js>(
+    ctx: &Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    child: &Arc<crate::node_child_spawn::LiveChild>,
+) -> Result<Value<'js>> {
+    let mut reactor_ref = reactor.borrow_mut();
+    let completions = reactor_ref.completions_handle();
+    let (op_id, promise) =
+        reactor_ref.create_promise(ctx, crate::node_child_spawn::is_unref(child), None)?;
+    crate::node_child_spawn::note_op(child, op_id);
+    drop(reactor_ref);
+    let poster_completions = Arc::clone(&completions);
+    let poster = Box::new(move |waited| {
+        poster_completions.push_resolve(op_id, Box::new(move |ctx| wait_result_to_js(ctx, waited)));
+    });
+    if let Some(waited) = crate::node_child_spawn::arm_wait(child, poster) {
+        completions.push_resolve(op_id, Box::new(move |ctx| wait_result_to_js(ctx, waited)));
+    }
+    Ok(promise.into_value())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_child_worker<'js, T: Send + 'static>(
+    ctx: &Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    child: &Arc<crate::node_child_spawn::LiveChild>,
+    work: impl FnOnce() -> T + Send + 'static,
+    to_js: impl for<'a> FnOnce(&Ctx<'a>, T) -> Result<crate::reactor::JsOutcome<'a>> + Send + 'static,
+) -> Result<Value<'js>> {
+    let mut reactor_ref = reactor.borrow_mut();
+    let completions = reactor_ref.completions_handle();
+    let (op_id, promise) =
+        reactor_ref.create_promise(ctx, crate::node_child_spawn::is_unref(child), None)?;
+    crate::node_child_spawn::note_op(child, op_id);
+    let job = Box::new(move || {
+        let output = work();
+        completions.push_resolve(op_id, Box::new(move |ctx| to_js(ctx, output)));
+    });
+    if let Err(err) = reactor_ref.spawn_worker(job) {
+        let _ = reactor_ref.cancel_op(op_id);
+        let msg = match err {
+            crate::reactor::WorkerDispatchError::QueueFull => {
+                "too many pending asynchronous operations"
+            }
+            crate::reactor::WorkerDispatchError::Closed => "runtime is shutting down",
+        };
+        let val = make_error_value(ctx, None, Some("EAGAIN"), msg)?;
+        return rejected_promise(ctx, val);
+    }
+    Ok(promise.into_value())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_chunk_to_js<'js>(
+    ctx: &Ctx<'js>,
+    chunk: crate::node_child_spawn::ReadChunk,
+) -> Result<crate::reactor::JsOutcome<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    match chunk.bytes {
+        Some(bytes) => obj.set("chunk", TypedArray::<u8>::new(ctx.clone(), bytes)?)?,
+        None => obj.set("chunk", Value::new_null(ctx.clone()))?,
+    }
+    obj.set("overflow", chunk.overflow)?;
+    Ok(crate::reactor::JsOutcome::Resolve(obj.into_value()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_result_to_js<'js>(
+    ctx: &Ctx<'js>,
+    waited: crate::node_child_spawn::WaitResult,
+) -> Result<crate::reactor::JsOutcome<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    match waited.status {
+        Some(code) => obj.set("status", code)?,
+        None => obj.set("status", Value::new_null(ctx.clone()))?,
+    }
+    match waited.signal {
+        Some(sig) => obj.set("signal", sig)?,
+        None => obj.set("signal", Value::new_null(ctx.clone()))?,
+    }
+    match waited.error_code {
+        Some(code) => obj.set("errorCode", code)?,
+        None => obj.set("errorCode", Value::new_null(ctx.clone()))?,
+    }
+    match waited.error_message {
+        Some(message) => obj.set("errorMessage", message)?,
+        None => obj.set("errorMessage", Value::new_null(ctx.clone()))?,
+    }
+    Ok(crate::reactor::JsOutcome::Resolve(obj.into_value()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_child_spawn<'js>(
+    ctx: Ctx<'js>,
+    table: &Arc<Mutex<crate::node_child_spawn::LiteChildTable>>,
+    command: String,
+    args: Array<'js>,
+    opts_obj: Object<'js>,
+) -> Result<Object<'js>> {
+    let (args_vec, spawn_opts) = parse_spawn_options(&ctx, args, opts_obj)?;
+    let started = {
+        let mut guard = table.lock().unwrap_or_else(|err| err.into_inner());
+        guard.start(&command, &args_vec, &spawn_opts)
+    };
+    let obj = Object::new(ctx.clone())?;
+    match started {
+        Ok(handle) => {
+            obj.set("id", handle.id)?;
+            obj.set("pid", handle.pid)?;
+            obj.set("errorCode", Value::new_null(ctx.clone()))?;
+            obj.set("errorMessage", Value::new_null(ctx.clone()))?;
+        }
+        Err(crate::node_child_spawn::SpawnStartError::Validation(err)) => {
+            return Err(throw_core_error(&ctx, err));
+        }
+        Err(crate::node_child_spawn::SpawnStartError::Failed { code, message }) => {
+            obj.set("id", 0)?;
+            obj.set("pid", 0)?;
+            obj.set("errorCode", code)?;
+            obj.set("errorMessage", message)?;
+        }
+    }
+    Ok(obj)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_child_read<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    table: &Arc<Mutex<crate::node_child_spawn::LiteChildTable>>,
+    id: f64,
+    which: f64,
+) -> Result<Value<'js>> {
+    let Some(child_id) = child_id_from_f64(id) else {
+        return rejected_promise(
+            &ctx,
+            make_error_value(&ctx, None, Some("ECHILD"), "child process is not running")?,
+        );
+    };
+    let which_u8 = u8::try_from(which as u64).unwrap_or(0);
+    let child = table
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(child_id);
+    let Some(child) = child else {
+        let obj = Object::new(ctx.clone())?;
+        obj.set("chunk", Value::new_null(ctx.clone()))?;
+        obj.set("overflow", false)?;
+        let (promise, resolve, _) = Promise::new(&ctx)?;
+        let _ = resolve.call::<_, Value<'js>>((obj,))?;
+        return Ok(promise.into_value());
+    };
+    post_child_read(&ctx, reactor, &child, which_u8)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_child_stdin_write<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    table: &Arc<Mutex<crate::node_child_spawn::LiteChildTable>>,
+    id: f64,
+    data: Value<'js>,
+) -> Result<Value<'js>> {
+    let Some(child_id) = child_id_from_f64(id) else {
+        return rejected_promise(
+            &ctx,
+            make_error_value(&ctx, None, Some("EPIPE"), "child stdin is closed")?,
+        );
+    };
+    let bytes = read_bytes(&ctx, &data, "stdin chunk must be a Uint8Array")?;
+    let child = table
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(child_id);
+    let Some(child) = child else {
+        return rejected_promise(
+            &ctx,
+            make_error_value(&ctx, None, Some("EPIPE"), "child stdin is closed")?,
+        );
+    };
+    let worker = Arc::clone(&child);
+    spawn_child_worker(
+        &ctx,
+        reactor,
+        &child,
+        move || crate::node_child_spawn::write_stdin(&worker, &bytes),
+        |ctx, res| match res {
+            Ok(n) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_int(
+                ctx.clone(),
+                i32::try_from(n).unwrap_or(i32::MAX),
+            ))),
+            Err(_) => {
+                let val =
+                    make_error_value(ctx, None, Some("EPIPE"), "failed to write child stdin")?;
+                Ok(crate::reactor::JsOutcome::Reject(val))
+            }
+        },
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_child_stdin_close(table: &Arc<Mutex<crate::node_child_spawn::LiteChildTable>>, id: f64) {
+    let Some(child_id) = child_id_from_f64(id) else {
+        return;
+    };
+    if let Some(child) = table
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(child_id)
+    {
+        crate::node_child_spawn::close_stdin(&child);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_child_wait<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    table: &Arc<Mutex<crate::node_child_spawn::LiteChildTable>>,
+    id: f64,
+) -> Result<Value<'js>> {
+    let Some(child_id) = child_id_from_f64(id) else {
+        return rejected_promise(
+            &ctx,
+            make_error_value(&ctx, None, Some("ECHILD"), "child process is not running")?,
+        );
+    };
+    let child = table
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(child_id);
+    let Some(child) = child else {
+        return rejected_promise(
+            &ctx,
+            make_error_value(&ctx, None, Some("ECHILD"), "child process is not running")?,
+        );
+    };
+    post_child_wait(&ctx, reactor, &child)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_child_kill(table: &Arc<Mutex<crate::node_child_spawn::LiteChildTable>>, id: f64) -> bool {
+    let Some(child_id) = child_id_from_f64(id) else {
+        return false;
+    };
+    table
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .kill(child_id)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_child_release(table: &Arc<Mutex<crate::node_child_spawn::LiteChildTable>>, id: f64) {
+    let Some(child_id) = child_id_from_f64(id) else {
+        return;
+    };
+    table
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .release(child_id);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_child_set_ref(
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    table: &Arc<Mutex<crate::node_child_spawn::LiteChildTable>>,
+    id: f64,
+    unref: bool,
+) {
+    let Some(child_id) = child_id_from_f64(id) else {
+        return;
+    };
+    let child = table
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(child_id);
+    let Some(child) = child else {
+        return;
+    };
+    crate::node_child_spawn::set_unref(&child, unref);
+    let ids = crate::node_child_spawn::op_ids(&child);
+    let mut reactor_ref = reactor.borrow_mut();
+    for op_id in ids {
+        reactor_ref.set_op_unref(op_id, unref);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // node:child_process.execFile async host binding
 // ---------------------------------------------------------------------------
 
@@ -3929,6 +4293,10 @@ pub(super) fn install<'js>(
     stderr: Option<crate::runtime::StdoutSink>,
     force_tty: Option<bool>,
 ) -> Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let child_table = Arc::new(Mutex::new(
+        crate::node_child_spawn::LiteChildTable::default(),
+    ));
     let host = Object::new(ctx.clone())?;
     host.set("isV8", false)?;
     host.set(
@@ -4464,6 +4832,81 @@ pub(super) fn install<'js>(
                 host_child_exec_file_async(ctx, r, command, args, opts_obj)
             }
         );
+        {
+            let table = Arc::clone(&child_table);
+            host.set(
+                "childSpawn",
+                Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'js>,
+                          command: String,
+                          args: Array<'js>,
+                          opts_obj: Object<'js>| {
+                        host_child_spawn(ctx, &table, command, args, opts_obj)
+                    },
+                )?,
+            )?;
+            let table = Arc::clone(&child_table);
+            let reactor_read = Rc::clone(reactor);
+            host.set(
+                "childRead",
+                Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: f64, which: f64| {
+                    host_child_read(ctx, &reactor_read, &table, id, which)
+                })?,
+            )?;
+            let table = Arc::clone(&child_table);
+            let reactor_write = Rc::clone(reactor);
+            host.set(
+                "childStdinWrite",
+                Function::new(
+                    ctx.clone(),
+                    move |ctx: Ctx<'js>, id: f64, data: Value<'js>| {
+                        host_child_stdin_write(ctx, &reactor_write, &table, id, data)
+                    },
+                )?,
+            )?;
+            let table = Arc::clone(&child_table);
+            host.set(
+                "childStdinClose",
+                Function::new(ctx.clone(), move |id: f64| {
+                    host_child_stdin_close(&table, id)
+                })?,
+            )?;
+            let table = Arc::clone(&child_table);
+            let reactor_wait = Rc::clone(reactor);
+            host.set(
+                "childWait",
+                Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: f64| {
+                    host_child_wait(ctx, &reactor_wait, &table, id)
+                })?,
+            )?;
+            let table = Arc::clone(&child_table);
+            host.set(
+                "childKill",
+                Function::new(ctx.clone(), move |id: f64| host_child_kill(&table, id))?,
+            )?;
+            let table = Arc::clone(&child_table);
+            host.set(
+                "childRelease",
+                Function::new(ctx.clone(), move |id: f64| host_child_release(&table, id))?,
+            )?;
+            let table = Arc::clone(&child_table);
+            let reactor_ref = Rc::clone(reactor);
+            host.set(
+                "childRef",
+                Function::new(ctx.clone(), move |id: f64| {
+                    host_child_set_ref(&reactor_ref, &table, id, false)
+                })?,
+            )?;
+            let table = Arc::clone(&child_table);
+            let reactor_unref = Rc::clone(reactor);
+            host.set(
+                "childUnref",
+                Function::new(ctx.clone(), move |id: f64| {
+                    host_child_set_ref(&reactor_unref, &table, id, true)
+                })?,
+            )?;
+        }
 
         bind_reactor!(
             "cryptoPbkdf2Async",
@@ -4631,6 +5074,8 @@ pub(super) fn install<'js>(
         crypto_async_budget: Arc::new(NodeCryptoAsyncBudget::default()),
         #[cfg(not(target_arch = "wasm32"))]
         open_watchers: Arc::new(AtomicUsize::new(0)),
+        #[cfg(not(target_arch = "wasm32"))]
+        child_table: Arc::clone(&child_table),
     };
     let _ = ctx.store_userdata(state);
     Ok(())

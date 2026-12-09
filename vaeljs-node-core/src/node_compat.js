@@ -1585,12 +1585,14 @@
             defineDataProp(err, "code", "ERR_UNSUPPORTED");
             throw err;
         }
+        const stdio = parseStdioOption(options);
         let cwd;
         const rawCwd = ownOpt(options, "cwd");
         if (rawCwd !== undefined) {
             cwd = toFsPath(rawCwd);
         }
         let env;
+        let clearEnv = false;
         const rawEnv = ownOpt(options, "env");
         if (rawEnv !== undefined) {
             if (rawEnv === null || typeof rawEnv !== "object") {
@@ -1609,6 +1611,11 @@
                     env[envIdx++] = [String(key), String(val)];
                 }
             }
+            // Explicit `options.env` replaces the environment. Do not overlay overrides.
+            clearEnv = true;
+        } else {
+            env = snapshotProcessEnv();
+            clearEnv = true;
         }
         let input;
         const rawInput = ownOpt(options, "input");
@@ -1646,15 +1653,61 @@
         const nativeOpts = objectCreate(null);
         nativeOpts.cwd = cwd;
         nativeOpts.env = env;
+        nativeOpts.clearEnv = clearEnv;
         nativeOpts.input = input;
         nativeOpts.timeoutMs = timeoutMs;
         nativeOpts.maxBuffer = maxBuffer;
+        nativeOpts.stdinMode = stdio[0];
+        nativeOpts.stdoutMode = stdio[1];
+        nativeOpts.stderrMode = stdio[2];
         return {
             command,
             args,
             nativeOpts,
             encoding,
+            stdio,
         };
+    }
+
+    function unsupportedChild(message) {
+        const err = new makeError(message);
+        defineDataProp(err, "code", "ERR_UNSUPPORTED");
+        throw err;
+    }
+
+    function parseStdioSlot(value) {
+        if (value === null || value === undefined) return "pipe";
+        if (typeof value === "number" || (typeof value === "object" && value !== null)) {
+            unsupportedChild("numeric file descriptors and stream objects are not supported for stdio");
+        }
+        if (typeof value !== "string") {
+            unsupportedChild("stdio must be 'pipe', 'inherit', 'ignore', or a 3-element array");
+        }
+        if (value === "pipe" || value === "inherit" || value === "ignore") return value;
+        if (value === "ipc" || value === "overlapped") {
+            unsupportedChild(`stdio mode '${value}' is not supported`);
+        }
+        unsupportedChild(`stdio mode '${value}' is not supported`);
+    }
+
+    function parseStdioOption(options) {
+        const raw = ownOpt(options, "stdio");
+        if (raw === undefined) return ["pipe", "pipe", "pipe"];
+        if (typeof raw === "string") {
+            const mode = parseStdioSlot(raw);
+            return [mode, mode, mode];
+        }
+        if (arrayIsArray(raw)) {
+            if (raw.length > 3) {
+                unsupportedChild("stdio arrays longer than 3 are not supported");
+            }
+            const out = ["pipe", "pipe", "pipe"];
+            for (let i = 0; i < raw.length && i < 3; i++) {
+                out[i] = parseStdioSlot(raw[i]);
+            }
+            return out;
+        }
+        unsupportedChild("stdio must be 'pipe', 'inherit', 'ignore', or a 3-element array");
     }
 
     function decodeStdio(bytes, encoding) {
@@ -1686,8 +1739,8 @@
         spawnSync(command, argsOrOpts, maybeOpts) {
             const parsed = parseChildArgs(command, argsOrOpts, maybeOpts);
             const res = host.childSpawnSync(parsed.command, parsed.args, parsed.nativeOpts);
-            const stdout = decodeStdio(res.stdout, parsed.encoding);
-            const stderr = decodeStdio(res.stderr, parsed.encoding);
+            const stdout = parsed.stdio[1] === "pipe" ? decodeStdio(res.stdout, parsed.encoding) : null;
+            const stderr = parsed.stdio[2] === "pipe" ? decodeStdio(res.stderr, parsed.encoding) : null;
             let error;
             if (res.errorCode || res.timedOut) {
                 error = formatChildError(res, stdout, stderr);
@@ -1704,8 +1757,8 @@
         execFileSync(file, argsOrOpts, maybeOpts) {
             const parsed = parseChildArgs(file, argsOrOpts, maybeOpts);
             const res = host.childSpawnSync(parsed.command, parsed.args, parsed.nativeOpts);
-            const stdout = decodeStdio(res.stdout, parsed.encoding);
-            const stderr = decodeStdio(res.stderr, parsed.encoding);
+            const stdout = parsed.stdio[1] === "pipe" ? decodeStdio(res.stdout, parsed.encoding) : null;
+            const stderr = parsed.stdio[2] === "pipe" ? decodeStdio(res.stderr, parsed.encoding) : null;
             if (res.errorCode || res.timedOut || res.status !== 0) {
                 throw formatChildError(res, stdout, stderr);
             }
@@ -1731,8 +1784,8 @@
             const parsed = parseChildArgs(file, argsOrOpts, maybeOpts);
             const promise = host.childExecFileAsync(parsed.command, parsed.args, parsed.nativeOpts)
                 .then((res) => {
-                    const stdout = decodeStdio(res.stdout, parsed.encoding);
-                    const stderr = decodeStdio(res.stderr, parsed.encoding);
+                    const stdout = parsed.stdio[1] === "pipe" ? decodeStdio(res.stdout, parsed.encoding) : null;
+                    const stderr = parsed.stdio[2] === "pipe" ? decodeStdio(res.stderr, parsed.encoding) : null;
                     if (res.errorCode || res.timedOut || res.status !== 0) {
                         throw formatChildError(res, stdout, stderr);
                     }
@@ -1749,7 +1802,7 @@
         };
     }
 
-    const childProcessMod = Object.freeze(childSyncFields);
+    const childProcessMod = childSyncFields;
 
     // -------------------------------------------------------------------------
     // node:fs & node:fs/promises

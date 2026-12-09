@@ -29,6 +29,67 @@ pub const DEFAULT_MAX_BUFFER: usize = 10 * 1024 * 1024;
 /// Hard upper bound accepted for [`SpawnOptions::max_buffer`] (`64 MiB`).
 pub const MAX_MAX_BUFFER: usize = 64 * 1024 * 1024;
 
+/// Maximum simultaneously active streaming children per isolate.
+pub const MAX_STREAMING_CHILDREN: usize = 256;
+
+/// How one of a child's standard streams is connected.
+///
+/// [`StdioMode::Pipe`] is the default so existing [`spawn_sync`] callers keep
+/// capturing output. `inherit` is the parent's stdio and is not captured.
+/// `ignore` discards the stream. Streaming `spawn` pipes are capped at
+/// [`DEFAULT_MAX_BUFFER`] unless the mode is [`StdioMode::Inherit`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StdioMode {
+    /// Capture (sync) or stream (async) the pipe.
+    #[default]
+    Pipe,
+    /// Share the parent's corresponding stream. Not captured.
+    Inherit,
+    /// Discard the stream. Not captured.
+    Ignore,
+}
+
+impl StdioMode {
+    /// Parses a Node `stdio` token (`"pipe"`, `"inherit"`, or `"ignore"`).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use vaeljs_node_core::child_process::StdioMode;
+    ///
+    /// assert_eq!(StdioMode::parse("ignore"), Some(StdioMode::Ignore));
+    /// assert_eq!(StdioMode::parse("ipc"), None);
+    /// ```
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pipe" => Some(Self::Pipe),
+            "inherit" => Some(Self::Inherit),
+            "ignore" => Some(Self::Ignore),
+            _ => None,
+        }
+    }
+
+    /// Converts this mode into a [`std::process::Stdio`] value.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::process::Stdio;
+    /// use vaeljs_node_core::child_process::StdioMode;
+    ///
+    /// let _stdio: Stdio = StdioMode::Ignore.to_std();
+    /// ```
+    #[must_use]
+    pub fn to_std(self) -> Stdio {
+        match self {
+            Self::Pipe => Stdio::piped(),
+            Self::Inherit => Stdio::inherit(),
+            Self::Ignore => Stdio::null(),
+        }
+    }
+}
+
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(75);
 #[cfg(unix)]
 const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -48,6 +109,12 @@ pub struct SpawnOptions {
     pub timeout_ms: Option<u64>,
     /// Maximum bytes retained per output stream (`stdout` and `stderr`).
     pub max_buffer: usize,
+    /// How the child's standard input is connected. Defaults to [`StdioMode::Pipe`].
+    pub stdin_mode: StdioMode,
+    /// How the child's standard output is connected. Defaults to [`StdioMode::Pipe`].
+    pub stdout_mode: StdioMode,
+    /// How the child's standard error is connected. Defaults to [`StdioMode::Pipe`].
+    pub stderr_mode: StdioMode,
 }
 
 impl Default for SpawnOptions {
@@ -59,6 +126,9 @@ impl Default for SpawnOptions {
             stdin: None,
             timeout_ms: None,
             max_buffer: DEFAULT_MAX_BUFFER,
+            stdin_mode: StdioMode::Pipe,
+            stdout_mode: StdioMode::Pipe,
+            stderr_mode: StdioMode::Pipe,
         }
     }
 }
@@ -128,23 +198,39 @@ pub fn spawn_sync(
         use std::os::fd::OwnedFd;
         use std::os::unix::net::UnixStream;
 
-        let stdin_pair = if opts.stdin.is_some() {
+        let stdin_pair = if opts.stdin.is_some() && opts.stdin_mode == StdioMode::Pipe {
             let (parent_in, child_in) =
                 UnixStream::pair().map_err(|err| map_io_error("create stdin pipe", err))?;
             cmd.stdin(Stdio::from(OwnedFd::from(child_in)));
             Some(parent_in)
         } else {
-            cmd.stdin(Stdio::null());
+            cmd.stdin(if opts.stdin_mode == StdioMode::Inherit {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            });
             None
         };
 
-        let (parent_out, child_out) =
-            UnixStream::pair().map_err(|err| map_io_error("create stdout pipe", err))?;
-        cmd.stdout(Stdio::from(OwnedFd::from(child_out)));
+        let parent_out = if opts.stdout_mode == StdioMode::Pipe {
+            let (parent_out, child_out) =
+                UnixStream::pair().map_err(|err| map_io_error("create stdout pipe", err))?;
+            cmd.stdout(Stdio::from(OwnedFd::from(child_out)));
+            Some(parent_out)
+        } else {
+            cmd.stdout(opts.stdout_mode.to_std());
+            None
+        };
 
-        let (parent_err, child_err) =
-            UnixStream::pair().map_err(|err| map_io_error("create stderr pipe", err))?;
-        cmd.stderr(Stdio::from(OwnedFd::from(child_err)));
+        let parent_err = if opts.stderr_mode == StdioMode::Pipe {
+            let (parent_err, child_err) =
+                UnixStream::pair().map_err(|err| map_io_error("create stderr pipe", err))?;
+            cmd.stderr(Stdio::from(OwnedFd::from(child_err)));
+            Some(parent_err)
+        } else {
+            cmd.stderr(opts.stderr_mode.to_std());
+            None
+        };
 
         let child = cmd
             .spawn()
@@ -155,36 +241,35 @@ pub fn spawn_sync(
         let stdin_handle = stdin_pair
             .zip(opts.stdin.as_deref())
             .map(|(pipe, data)| spawn_unix_writer(pipe, data.to_vec(), Arc::clone(&stdin_cancel)));
-        let stdout_handle = spawn_unix_reader(
-            parent_out,
-            max_buf,
-            Arc::clone(&truncated),
-            Arc::clone(&cancel),
-        );
-        let stderr_handle = spawn_unix_reader(
-            parent_err,
-            max_buf,
-            Arc::clone(&truncated),
-            Arc::clone(&cancel),
-        );
+        let stdout_handle = parent_out.map(|stream| {
+            spawn_unix_reader(stream, max_buf, Arc::clone(&truncated), Arc::clone(&cancel))
+        });
+        let stderr_handle = parent_err.map(|stream| {
+            spawn_unix_reader(stream, max_buf, Arc::clone(&truncated), Arc::clone(&cancel))
+        });
 
-        (
-            child,
-            stdin_handle,
-            Some(stdout_handle),
-            Some(stderr_handle),
-        )
+        (child, stdin_handle, stdout_handle, stderr_handle)
     };
 
     #[cfg(not(unix))]
     let (mut child, stdin_handle, stdout_handle, stderr_handle) = {
-        if opts.stdin.is_some() {
+        if opts.stdin.is_some() && opts.stdin_mode == StdioMode::Pipe {
             cmd.stdin(Stdio::piped());
+        } else if opts.stdin_mode == StdioMode::Inherit {
+            cmd.stdin(Stdio::inherit());
         } else {
             cmd.stdin(Stdio::null());
         }
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
+        cmd.stdout(if opts.stdout_mode == StdioMode::Pipe {
+            Stdio::piped()
+        } else {
+            opts.stdout_mode.to_std()
+        });
+        cmd.stderr(if opts.stderr_mode == StdioMode::Pipe {
+            Stdio::piped()
+        } else {
+            opts.stderr_mode.to_std()
+        });
 
         let mut child = cmd
             .spawn()
@@ -198,10 +283,20 @@ pub fn spawn_sync(
         let stdin_handle = stdin_pipe
             .zip(opts.stdin.as_deref())
             .map(|(pipe, data)| spawn_writer(pipe, data.to_vec(), Arc::clone(&stdin_cancel)));
-        let stdout_handle = stdout_pipe
-            .map(|pipe| spawn_reader(pipe, max_buf, Arc::clone(&truncated), Arc::clone(&cancel)));
-        let stderr_handle = stderr_pipe
-            .map(|pipe| spawn_reader(pipe, max_buf, Arc::clone(&truncated), Arc::clone(&cancel)));
+        let stdout_handle = if opts.stdout_mode == StdioMode::Pipe {
+            stdout_pipe.map(|pipe| {
+                spawn_reader(pipe, max_buf, Arc::clone(&truncated), Arc::clone(&cancel))
+            })
+        } else {
+            None
+        };
+        let stderr_handle = if opts.stderr_mode == StdioMode::Pipe {
+            stderr_pipe.map(|pipe| {
+                spawn_reader(pipe, max_buf, Arc::clone(&truncated), Arc::clone(&cancel))
+            })
+        } else {
+            None
+        };
         (child, stdin_handle, stdout_handle, stderr_handle)
     };
 
@@ -300,7 +395,21 @@ pub fn spawn_sync(
     })
 }
 
-fn validate_spawn_inputs(
+/// Rejects empty or NUL-containing program names, arguments, working directories,
+/// and environment keys before a child is spawned.
+///
+/// Also rejects [`SpawnOptions::max_buffer`] above [`MAX_MAX_BUFFER`] and a
+/// `timeout_ms` that overflows the monotonic clock.
+///
+/// # Example
+///
+/// ```
+/// use vaeljs_node_core::child_process::{SpawnOptions, validate_spawn_inputs};
+///
+/// assert!(validate_spawn_inputs("echo", &[], &SpawnOptions::default()).is_ok());
+/// assert!(validate_spawn_inputs("", &[], &SpawnOptions::default()).is_err());
+/// ```
+pub fn validate_spawn_inputs(
     program: &str,
     args: &[String],
     opts: &SpawnOptions,
@@ -425,7 +534,26 @@ fn resolve_bare_program_in_path(
     None
 }
 
-fn resolve_program_for_spawn(program: &str, opts: &SpawnOptions) -> Result<PathBuf, NodeCoreError> {
+/// Resolves `program` for spawning.
+///
+/// On Windows, a bare name is looked up in absolute `PATH` entries. When
+/// [`SpawnOptions::clear_env`] is set, `PATH` and `PATHEXT` come only from
+/// [`SpawnOptions::env`] and are not inherited from the host. On other
+/// platforms the name is returned unchanged so the operating system performs
+/// `PATH` lookup.
+///
+/// # Example
+///
+/// ```
+/// use vaeljs_node_core::child_process::{SpawnOptions, resolve_program_for_spawn};
+///
+/// let resolved = resolve_program_for_spawn("./echo", &SpawnOptions::default()).unwrap();
+/// assert!(resolved.ends_with("echo"));
+/// ```
+pub fn resolve_program_for_spawn(
+    program: &str,
+    opts: &SpawnOptions,
+) -> Result<PathBuf, NodeCoreError> {
     #[cfg(windows)]
     {
         if !is_bare_program_name(program) {
@@ -773,15 +901,42 @@ fn wait_with_timeout(child: &mut Child, timeout_ms: Option<u64>) -> io::Result<(
     }
 }
 
+/// Returns the POSIX signal name when `status` was a signal termination.
+///
+/// Always `None` on non-Unix targets. [`std::process::Child::kill`] is
+/// `SIGKILL` on Unix, so a killed child reports `"SIGKILL"` here.
+///
+/// # Example
+///
+/// ```
+/// use vaeljs_node_core::child_process::extract_signal;
+///
+/// fn _uses(status: &std::process::ExitStatus) {
+///     let _ = extract_signal(status);
+/// }
+/// ```
 #[cfg(unix)]
-fn extract_signal(status: &ExitStatus) -> Option<String> {
+pub fn extract_signal(status: &ExitStatus) -> Option<String> {
     use std::os::unix::process::ExitStatusExt as _;
 
     status.signal().map(signal_name)
 }
 
+/// Returns the POSIX signal name when `status` was a signal termination.
+///
+/// Always `None` on non-Unix targets.
+///
+/// # Example
+///
+/// ```
+/// use vaeljs_node_core::child_process::extract_signal;
+///
+/// fn _uses(status: &std::process::ExitStatus) {
+///     let _ = extract_signal(status);
+/// }
+/// ```
 #[cfg(not(unix))]
-fn extract_signal(_status: &ExitStatus) -> Option<String> {
+pub fn extract_signal(_status: &ExitStatus) -> Option<String> {
     None
 }
 
@@ -958,5 +1113,29 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn stdio_mode_parse_rejects_ipc_and_defaults_to_pipe() {
+        assert_eq!(StdioMode::parse("pipe"), Some(StdioMode::Pipe));
+        assert_eq!(StdioMode::parse("inherit"), Some(StdioMode::Inherit));
+        assert_eq!(StdioMode::parse("ignore"), Some(StdioMode::Ignore));
+        assert_eq!(StdioMode::parse("ipc"), None);
+        assert_eq!(StdioMode::default(), StdioMode::Pipe);
+        assert_eq!(SpawnOptions::default().stdout_mode, StdioMode::Pipe);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ignore_stdio_does_not_capture_output() {
+        let opts = SpawnOptions {
+            stdout_mode: StdioMode::Ignore,
+            stderr_mode: StdioMode::Ignore,
+            ..SpawnOptions::default()
+        };
+        let out = spawn_sync("true", &[], &opts).expect("true should spawn");
+        assert_eq!(out.status, Some(0));
+        assert!(out.stdout.is_empty());
+        assert!(out.stderr.is_empty());
     }
 }

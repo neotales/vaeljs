@@ -35,7 +35,7 @@ use vaeljs_node_core::buffer::{
     is_utf8 as buf_is_utf8, try_encode as buf_try_encode,
 };
 use vaeljs_node_core::child_process::{
-    DEFAULT_MAX_BUFFER, MAX_MAX_BUFFER, SpawnOptions, spawn_sync,
+    DEFAULT_MAX_BUFFER, MAX_MAX_BUFFER, SpawnOptions, StdioMode, spawn_sync,
 };
 use vaeljs_node_core::crypto::cipher::{
     CipherBudget, CipherDirection, CipherError, CipherErrorCode, CipherLimits, CipherTable,
@@ -695,6 +695,10 @@ struct SpawnOptsDto {
     env: Option<Vec<(String, String)>>,
     timeout_ms: Option<u64>,
     max_buffer: Option<usize>,
+    clear_env: bool,
+    stdin_mode: Option<String>,
+    stdout_mode: Option<String>,
+    stderr_mode: Option<String>,
 }
 
 fn read_v8_bytes<'s, 'i>(
@@ -2162,15 +2166,22 @@ fn op_node_fs_watch_close(state: &mut OpState, #[smi] id: u32) {
 // child_process ops
 // ---------------------------------------------------------------------------
 
+fn parse_stdio_mode(raw: Option<&str>) -> StdioMode {
+    raw.and_then(StdioMode::parse).unwrap_or(StdioMode::Pipe)
+}
+
 fn build_spawn_options(dto: SpawnOptsDto, stdin: Option<Vec<u8>>) -> SpawnOptions {
-    let has_env = dto.env.is_some();
+    let clear_env = dto.clear_env || dto.env.is_some();
     SpawnOptions {
         cwd: dto.cwd.map(PathBuf::from),
         env: dto.env,
-        clear_env: has_env,
+        clear_env,
         stdin,
         timeout_ms: dto.timeout_ms,
         max_buffer: dto.max_buffer.unwrap_or(DEFAULT_MAX_BUFFER),
+        stdin_mode: parse_stdio_mode(dto.stdin_mode.as_deref()),
+        stdout_mode: parse_stdio_mode(dto.stdout_mode.as_deref()),
+        stderr_mode: parse_stdio_mode(dto.stderr_mode.as_deref()),
     }
 }
 
@@ -2276,6 +2287,180 @@ async fn op_node_child_exec_file_async(
     let stdin = if has_input { Some(input) } else { None };
     let spawn_opts = build_spawn_options(opts, stdin);
     run_blocking(move || spawn_impl(&command, &args, &spawn_opts)).await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChildSpawnHandleDto {
+    id: u32,
+    pid: u32,
+    error_code: Option<&'static str>,
+    error_message: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChildReadDto {
+    chunk: Option<deno_core::ToJsBuffer>,
+    overflow: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChildWaitDto {
+    status: Option<i32>,
+    signal: Option<String>,
+    error_code: Option<&'static str>,
+    error_message: Option<String>,
+}
+
+#[op2]
+#[serde]
+fn op_node_child_spawn(
+    state: &mut OpState,
+    #[string] command: String,
+    #[serde] args: Vec<String>,
+    #[serde] opts: SpawnOptsDto,
+) -> Result<ChildSpawnHandleDto, NodeOpError> {
+    validate_child_limits(&args, &opts)?;
+    let spawn_opts = build_spawn_options(opts, None);
+    match state
+        .borrow_mut::<crate::node_child_spawn::NodeChildTable>()
+        .start(&command, &args, &spawn_opts)
+    {
+        Ok(started) => Ok(ChildSpawnHandleDto {
+            id: started.id,
+            pid: started.pid,
+            error_code: None,
+            error_message: None,
+        }),
+        Err(crate::node_child_spawn::SpawnStartError::Validation(err)) => {
+            Err(NodeOpError::from_core(err))
+        }
+        Err(crate::node_child_spawn::SpawnStartError::Failed { code, message }) => {
+            Ok(ChildSpawnHandleDto {
+                id: 0,
+                pid: 0,
+                error_code: Some(code),
+                error_message: Some(message),
+            })
+        }
+    }
+}
+
+#[op2]
+#[serde]
+async fn op_node_child_read(
+    state: Rc<RefCell<OpState>>,
+    #[smi] id: u32,
+    #[smi] which: u32,
+) -> Result<ChildReadDto, NodeOpError> {
+    let child = {
+        let state = state.borrow();
+        state
+            .borrow::<crate::node_child_spawn::NodeChildTable>()
+            .get(id)
+    };
+    let Some(child) = child else {
+        return Ok(ChildReadDto {
+            chunk: None,
+            overflow: false,
+        });
+    };
+    let which = u8::try_from(which).unwrap_or(0);
+    let read = crate::node_child_spawn::read_child(&child, which).await;
+    Ok(ChildReadDto {
+        chunk: read.bytes.map(Into::into),
+        overflow: read.overflow,
+    })
+}
+
+#[op2]
+async fn op_node_child_stdin_write(
+    state: Rc<RefCell<OpState>>,
+    #[smi] id: u32,
+    #[buffer(copy)] bytes: Vec<u8>,
+) -> Result<u32, NodeOpError> {
+    let child = {
+        let state = state.borrow();
+        state
+            .borrow::<crate::node_child_spawn::NodeChildTable>()
+            .get(id)
+    };
+    let Some(child) = child else {
+        return Err(NodeOpError::new(
+            "Error",
+            Some("EPIPE"),
+            "child stdin is closed",
+        ));
+    };
+    let written = crate::node_child_spawn::write_stdin(&child, &bytes)
+        .await
+        .map_err(|_| NodeOpError::new("Error", Some("EPIPE"), "failed to write child stdin"))?;
+    u32::try_from(written)
+        .map_err(|_| NodeOpError::new("RangeError", Some("ERR_OUT_OF_RANGE"), "write too large"))
+}
+
+#[op2]
+async fn op_node_child_stdin_close(
+    state: Rc<RefCell<OpState>>,
+    #[smi] id: u32,
+) -> Result<(), NodeOpError> {
+    let child = {
+        let state = state.borrow();
+        state
+            .borrow::<crate::node_child_spawn::NodeChildTable>()
+            .get(id)
+    };
+    if let Some(child) = child {
+        crate::node_child_spawn::close_stdin(&child)
+            .await
+            .map_err(|_| NodeOpError::new("Error", Some("EPIPE"), "failed to close child stdin"))?;
+    }
+    Ok(())
+}
+
+#[op2]
+#[serde]
+async fn op_node_child_wait(
+    state: Rc<RefCell<OpState>>,
+    #[smi] id: u32,
+) -> Result<ChildWaitDto, NodeOpError> {
+    let child = {
+        let state = state.borrow();
+        state
+            .borrow::<crate::node_child_spawn::NodeChildTable>()
+            .get(id)
+    };
+    let Some(child) = child else {
+        return Ok(ChildWaitDto {
+            status: None,
+            signal: None,
+            error_code: Some("ECHILD"),
+            error_message: Some("child process is not running".to_owned()),
+        });
+    };
+    let waited = crate::node_child_spawn::wait_child(&child).await;
+    Ok(ChildWaitDto {
+        status: waited.status,
+        signal: waited.signal,
+        error_code: waited.error_code,
+        error_message: waited.error_message,
+    })
+}
+
+#[op2(fast)]
+fn op_node_child_kill(state: &mut OpState, #[smi] id: u32) -> bool {
+    state
+        .borrow_mut::<crate::node_child_spawn::NodeChildTable>()
+        .kill(id)
+}
+
+#[op2(fast)]
+fn op_node_child_release(state: &mut OpState, #[smi] id: u32) {
+    state
+        .borrow_mut::<crate::node_child_spawn::NodeChildTable>()
+        .release(id);
 }
 
 // ---------------------------------------------------------------------------
@@ -3118,6 +3303,13 @@ deno_core::extension!(
         op_node_fs_watch_close,
         op_node_child_spawn_sync,
         op_node_child_exec_file_async,
+        op_node_child_spawn,
+        op_node_child_read,
+        op_node_child_stdin_write,
+        op_node_child_stdin_close,
+        op_node_child_wait,
+        op_node_child_kill,
+        op_node_child_release,
         op_node_crypto_random_bytes,
         op_node_crypto_random_bytes_async,
         op_node_crypto_random_uuid,
@@ -3203,6 +3395,7 @@ deno_core::extension!(
         state.put(NodeTimerTable::default());
         state.put(NodeWatcherTable::default());
         state.put(NodeNetState::default());
+        state.put(crate::node_child_spawn::NodeChildTable::default());
     },
     docs = "Private host ops for Node.js compatibility modules (`node:*`)."
 );
@@ -3273,6 +3466,7 @@ const PROCESS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("removeAllListeners"),
     ascii_str!("listeners"),
     ascii_str!("listenerCount"),
+    ascii_str!("getBuiltinModule"),
 ];
 
 const FS_EXPORTS: &[FastStaticString] = &[
@@ -3339,6 +3533,8 @@ const CHILD_PROCESS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("spawnSync"),
     ascii_str!("execFileSync"),
     ascii_str!("execFile"),
+    ascii_str!("spawn"),
+    ascii_str!("ChildProcess"),
 ];
 
 const BUFFER_EXPORTS: &[FastStaticString] = &[
@@ -4003,6 +4199,23 @@ fn build_v8_node_bootstrap() -> String {
         if (out.key !== undefined && out.key !== null) out.key = toPemString(out.key);
         return out;
     }};
+    const childRefStates = new Map();
+    function childRefState(id) {{
+        let entry = childRefStates.get(id);
+        if (!entry) {{
+            entry = {{ hasRef: true, pending: new Set() }};
+            childRefStates.set(id, entry);
+        }}
+        return entry;
+    }}
+    function trackChildPromise(id, promise) {{
+        const entry = childRefState(id);
+        entry.pending.add(promise);
+        if (!entry.hasRef) unrefOpPromise(promise);
+        const drop = () => entry.pending.delete(promise);
+        promise.then(drop, drop);
+        return promise;
+    }}
     let hostNetHelpers;
     let hostServerHelpers;
 
@@ -4117,6 +4330,34 @@ fn build_v8_node_bootstrap() -> String {
         fsWatchRef,
         fsWatchUnref,
         childSpawnSync: (cmd, args, opts) => ops.op_node_child_spawn_sync(cmd, args, opts, opts?.input),
+        childSpawn: (cmd, args, opts) => ops.op_node_child_spawn(cmd, args, opts),
+        childRead: (id, which) => {{
+            const p = ops.op_node_child_read(id, which);
+            trackChildPromise(id, p);
+            return p;
+        }},
+        childStdinWrite: (id, bytes) => ops.op_node_child_stdin_write(id, rejectSab(bytes)),
+        childStdinClose: (id) => ops.op_node_child_stdin_close(id),
+        childWait: (id) => {{
+            const p = ops.op_node_child_wait(id);
+            trackChildPromise(id, p);
+            return p;
+        }},
+        childKill: (id) => ops.op_node_child_kill(id),
+        childRelease: (id) => {{
+            childRefStates.delete(id);
+            ops.op_node_child_release(id);
+        }},
+        childRef: (id) => {{
+            const entry = childRefState(id);
+            entry.hasRef = true;
+            for (const p of entry.pending) refOpPromise(p);
+        }},
+        childUnref: (id) => {{
+            const entry = childRefState(id);
+            entry.hasRef = false;
+            for (const p of entry.pending) unrefOpPromise(p);
+        }},
         childExecFileAsync: (cmd, args, opts) => {{
             const input = opts?.input;
             return (input !== undefined && input !== null)

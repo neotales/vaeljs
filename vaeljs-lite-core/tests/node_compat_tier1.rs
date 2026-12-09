@@ -1158,3 +1158,44 @@ export function ping() {
     );
     assert_eq!(rt.exit_code(), Some(37));
 }
+
+#[test]
+fn lite_spawn_env_stdio_and_get_builtin_module() {
+    run(
+        r#"
+import { getBuiltinModule } from "node:process";
+import process from "node:process";
+import { spawn } from "node:child_process";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+if (getBuiltinModule("fs") === undefined) throw new Error("fs missing");
+if (getBuiltinModule("node:fs") !== getBuiltinModule("fs")) throw new Error("prefix mismatch");
+if (getBuiltinModule("vm") !== undefined) throw new Error("vm should miss");
+if (getBuiltinModule("node:vm") !== undefined) throw new Error("node:vm should miss");
+if (getBuiltinModule("toString") !== undefined) throw new Error("toString leaked");
+if (getBuiltinModule("__proto__") !== undefined) throw new Error("proto leaked");
+if (getBuiltinModule("node:async_hooks") !== undefined) throw new Error("async_hooks should miss on lite");
+
+const dir = mkdtempSync(join(tmpdir(), "vaeljs-lite-spawn-"));
+const file = join(dir, "ok.js");
+writeFileSync(file, "import { exit } from 'node:process'; exit(0);\n");
+try {
+    let ipc;
+    try { spawn(process.execPath, [file], { stdio: "ipc" }); }
+    catch (err) { ipc = err; }
+    if (!ipc || ipc.code !== "ERR_UNSUPPORTED") throw new Error("ipc should throw");
+    const code = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [file], { stdio: "ignore" });
+        child.on("error", reject);
+        child.on("exit", resolve);
+    });
+    if (code !== 0) throw new Error("spawn exit " + code);
+} finally {
+    rmSync(dir, { recursive: true, force: true });
+}
+"#,
+    )
+    .expect("lite spawn and getBuiltinModule");
+}

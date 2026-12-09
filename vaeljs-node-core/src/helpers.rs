@@ -85,6 +85,8 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
     "\n",
     include_str!("js/stream.js"),
     "\n",
+    include_str!("js/child_process.js"),
+    "\n",
     include_str!("js/stream_web.js"),
     "\n",
     include_str!("js/timers.js"),
@@ -167,6 +169,13 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
         result["node:readline/promises"] = readlinePromisesMod;
         result["node:async_hooks"] = asyncHooksMod;
     }
+    function getBuiltinModule(specifier) {
+        if (typeof specifier !== "string") return undefined;
+        const key = specifier.startsWith("node:") ? specifier : "node:" + specifier;
+        if (!Object.prototype.hasOwnProperty.call(result, key)) return undefined;
+        return result[key];
+    }
+    processMod.getBuiltinModule = getBuiltinModule;
     return result;
 }
 "#,

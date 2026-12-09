@@ -601,6 +601,27 @@
         },
     });
 
+    // Effective `process.env` entries: host entries minus deletions, plus overrides.
+    // Called later by `parseChildArgs` so child processes see the same map reads and keys do.
+    function snapshotProcessEnv() {
+        const entries = [];
+        const seen = new Set();
+        const hostEntries = host.processEnvEntries();
+        for (let i = 0; i < hostEntries.length; i++) {
+            const pair = hostEntries[i];
+            const key = pair[0];
+            if (typeof key !== "string" || envDeleted.has(key)) continue;
+            const value = envOverrides.has(key) ? envOverrides.get(key) : pair[1];
+            entries.push([key, String(value)]);
+            seen.add(key);
+        }
+        for (const key of envOverrides.keys()) {
+            if (seen.has(key) || envDeleted.has(key)) continue;
+            entries.push([key, String(envOverrides.get(key))]);
+        }
+        return entries;
+    }
+
     function hrtime(prev) {
         let nanos = BigInt(host.processHrtimeNanos());
         if (prev !== undefined) {

@@ -2707,7 +2707,13 @@ const NODE_BUFFER_EXPORTS: ModuleExports = ModuleExports {
 
 const NODE_CHILD_PROCESS_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:child_process",
-    exports: &["spawnSync", "execFileSync", "execFile"],
+    exports: &[
+        "spawnSync",
+        "execFileSync",
+        "execFile",
+        "spawn",
+        "ChildProcess",
+    ],
     has_default: true,
 };
 
@@ -3191,6 +3197,7 @@ const NODE_PROCESS_EXPORTS: ModuleExports = ModuleExports {
         "removeAllListeners",
         "listeners",
         "listenerCount",
+        "getBuiltinModule",
     ],
     has_default: true,
 };

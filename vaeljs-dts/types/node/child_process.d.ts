@@ -2,7 +2,7 @@
  * Node-compatible synchronous and async child process execution without a shell.
  *
  * Available in both `vjs` and native `vjs-lite` runtimes (including async
- * `execFile`, `spawnSync`, and `execFileSync`; not available on `wasm32`).
+ * `spawn`, `execFile`, `spawnSync`, and `execFileSync`; not available on `wasm32`).
  * Enabled by default unless `--no-node-compat` is passed.
  *
  * For safety, executables are invoked directly without spawning a shell;
@@ -42,9 +42,11 @@ declare module "node:child_process" {
      */
     cwd?: string;
     /**
-     * Environment key/value map applied to the child process (max 4096 entries).
+     * Environment key/value map for the child process (max 4096 entries).
      *
-     * When provided, replaces the inherited environment with the specified entries.
+     * Omitting `env` forwards a snapshot of `process.env`, including runtime
+     * overrides and deletions made before the call. Providing `env` replaces
+     * that snapshot completely; parent overrides are not merged in.
      *
      * @since 0.0.0-alpha.0
      */
@@ -73,14 +75,43 @@ declare module "node:child_process" {
      * @since 0.0.0-alpha.0
      */
     maxBuffer?: number;
+    /**
+     * Standard-stream wiring. A string applies to stdin, stdout, and stderr.
+     * A 3-element array is `[stdin, stdout, stderr]`. `null` and `undefined`
+     * slots mean `"pipe"`.
+     *
+     * `"ipc"`, `"overlapped"`, numeric file descriptors, stream objects, and
+     * arrays longer than 3 throw `ERR_UNSUPPORTED`.
+     *
+     * Piped `spawn` streams are capped at `maxBuffer` (default 10 MiB, hard max
+     * 64 MiB) on both `vjs` and `vjs-lite`. `"inherit"` is uncapped because it
+     * is the parent's stdio. Not available on `wasm32`.
+     *
+     * @since 0.0.0-alpha.12
+     */
+    stdio?: StdioOption | readonly [StdioSlot?, StdioSlot?, StdioSlot?];
   }
+
+  /**
+   * One `stdio` mode accepted by `spawn` and the synchronous helpers.
+   *
+   * @since 0.0.0-alpha.12
+   */
+  export type StdioOption = "pipe" | "inherit" | "ignore";
+
+  /**
+   * One slot of a 3-element `stdio` array. `null` and `undefined` mean `"pipe"`.
+   *
+   * @since 0.0.0-alpha.12
+   */
+  export type StdioSlot = StdioOption | null | undefined;
 
   /**
    * Result returned by `spawnSync`.
    *
    * @since 0.0.0-alpha.0
    */
-  export interface SpawnSyncReturns<T = Uint8Array | string> {
+  export interface SpawnSyncReturns<T = Uint8Array | string | null> {
     /**
      * Process exit code, or `null` if terminated by a signal or spawn failed.
      *
@@ -94,13 +125,18 @@ declare module "node:child_process" {
      */
     signal: string | null;
     /**
-     * Captured standard output (decoded string or `Buffer` bytes depending on `options.encoding`).
+     * Captured standard output, or `null` when that stdio slot is not `"pipe"`
+     * (`"ignore"` or `"inherit"`, including a non-pipe slot in a 3-element array).
+     *
+     * Decoded string or `Buffer` bytes depending on `options.encoding` when the slot is `"pipe"`.
      *
      * @since 0.0.0-alpha.0
      */
     stdout: T;
     /**
-     * Captured standard error (decoded string or `Buffer` bytes depending on `options.encoding`).
+     * Captured standard error, or `null` when that stdio slot is not `"pipe"`.
+     *
+     * Decoded string or `Buffer` bytes depending on `options.encoding` when the slot is `"pipe"`.
      *
      * @since 0.0.0-alpha.0
      */
@@ -119,6 +155,43 @@ declare module "node:child_process" {
     timedOut: boolean;
   }
 
+  /**
+   * Synchronously spawn `command` when every stdio slot is `"ignore"` or `"inherit"`.
+   *
+   * `stdout` and `stderr` are `null` because those slots are not pipes. A mixed
+   * 3-element array can still return `null` for the non-pipe slot; see
+   * `SpawnSyncReturns`.
+   *
+   * @param command Executable name or path.
+   * @param args Argument list passed to `command`.
+   * @param options Execution options whose `stdio` is `"ignore"` or `"inherit"`.
+   * @returns Captured status with `stdout` and `stderr` set to `null`.
+   * @example
+   * ```ts
+   * import { spawnSync } from "node:child_process";
+   *
+   * const res = spawnSync("echo", ["hidden"], { stdio: "ignore", encoding: "utf8" });
+   * console.log(res.status, res.stdout, res.stderr);
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function spawnSync(
+    command: string,
+    args: readonly string[] | undefined,
+    options: ChildProcessOptions & { stdio: "ignore" | "inherit" },
+  ): SpawnSyncReturns<null>;
+  /**
+   * Synchronously spawn `command` with non-pipe `stdio` and no explicit args array.
+   *
+   * @param command Executable name or path.
+   * @param options Execution options whose `stdio` is `"ignore"` or `"inherit"`.
+   * @returns Captured status with `stdout` and `stderr` set to `null`.
+   * @since 0.0.0-alpha.12
+   */
+  export function spawnSync(
+    command: string,
+    options: ChildProcessOptions & { stdio: "ignore" | "inherit" },
+  ): SpawnSyncReturns<null>;
   /**
    * Synchronously spawn `command` returning raw `Uint8Array` stdout/stderr.
    *
@@ -351,6 +424,351 @@ declare module "node:child_process" {
   ): void;
 
   /**
+   * Streaming child handle returned by `spawn`.
+   *
+   * Extends `EventEmitter`. `.kill()` is SIGKILL on Unix (`Child::kill`), not
+   * Node's default SIGTERM. Piped stdout and stderr are capped (default 10 MiB);
+   * exceeding the cap emits `'error'` with `ERR_CHILD_PROCESS_STDIO_MAXBUFFER`
+   * and kills the child. Available on `vjs` and native `vjs-lite`, not `wasm32`.
+   *
+   * @since 0.0.0-alpha.12
+   */
+  export class ChildProcess {
+    /**
+     * Create a child handle. User code should call `spawn` instead.
+     *
+     * @param file Executable path recorded as `spawnfile`.
+     * @param args Arguments recorded in `spawnargs`.
+     * @example
+     * ```ts
+     * import { spawn } from "node:child_process";
+     * import process from "node:process";
+     *
+     * const child = spawn(process.execPath, ["script.js"], { stdio: "ignore" });
+     * child.on("exit", (code) => console.log(code));
+     * ```
+     * @since 0.0.0-alpha.12
+     */
+    constructor(file: string, args: readonly string[]);
+    /** OS process id after a successful spawn, otherwise `undefined`. @since 0.0.0-alpha.12 */
+    pid: number | undefined;
+    /** Writable stdin when stdio is `"pipe"`, otherwise `null`. @since 0.0.0-alpha.12 */
+    stdin: import("node:stream").Writable | null;
+    /** Readable stdout when stdio is `"pipe"`, otherwise `null`. @since 0.0.0-alpha.12 */
+    stdout: import("node:stream").Readable | null;
+    /** Readable stderr when stdio is `"pipe"`, otherwise `null`. @since 0.0.0-alpha.12 */
+    stderr: import("node:stream").Readable | null;
+    /** `[stdin, stdout, stderr]`. @since 0.0.0-alpha.12 */
+    stdio: [
+      import("node:stream").Writable | null,
+      import("node:stream").Readable | null,
+      import("node:stream").Readable | null,
+    ];
+    /** `true` after a successful `.kill()`. @since 0.0.0-alpha.12 */
+    killed: boolean;
+    /** Exit code, or `null` when signaled or not yet exited. @since 0.0.0-alpha.12 */
+    exitCode: number | null;
+    /** Signal name such as `"SIGKILL"`, or `null`. @since 0.0.0-alpha.12 */
+    signalCode: string | null;
+    /** Executable path passed to `spawn`. @since 0.0.0-alpha.12 */
+    spawnfile: string;
+    /** `[spawnfile, ...args]`. @since 0.0.0-alpha.12 */
+    spawnargs: string[];
+    /**
+     * Terminate the child.
+     *
+     * Unix sends `SIGKILL` (`Child::kill`), not Node's default `SIGTERM`. Windows
+     * calls `TerminateProcess`. The `signal` argument is accepted and ignored.
+     * After a successful kill, `signalCode` is `"SIGKILL"` on Unix and `null` on
+     * Windows.
+     *
+     * @param signal Ignored. VaelJS always uses Unix `SIGKILL` / Windows `TerminateProcess`.
+     * @returns `true` when a kill was requested, otherwise `false`.
+     * @example
+     * ```ts
+     * import { spawn } from "node:child_process";
+     * import process from "node:process";
+     *
+     * const child = spawn(process.execPath, ["sleep.js"], { stdio: "ignore" });
+     * const killed = child.kill();
+     * console.log(killed, child.killed);
+     * ```
+     * @since 0.0.0-alpha.12
+     */
+    kill(signal?: string): boolean;
+    /**
+     * Keep the event loop alive while this child is running.
+     *
+     * @example
+     * ```ts
+     * import { spawn } from "node:child_process";
+     * import process from "node:process";
+     *
+     * const child = spawn(process.execPath, ["script.js"], { stdio: "ignore" });
+     * child.ref();
+     * ```
+     * @since 0.0.0-alpha.12
+     */
+    ref(): void;
+    /**
+     * Allow the event loop to exit while this child is still running.
+     *
+     * @example
+     * ```ts
+     * import { spawn } from "node:child_process";
+     * import process from "node:process";
+     *
+     * const child = spawn(process.execPath, ["script.js"], { stdio: "ignore" });
+     * child.unref();
+     * ```
+     * @since 0.0.0-alpha.12
+     */
+    unref(): void;
+    /**
+     * Register a listener for `'spawn'`, `'exit'`, `'close'`, `'error'`, or any other event.
+     *
+     * `'exit'` and `'close'` receive `(code, signal)`. `'error'` receives an `Error`.
+     * `'close'` fires only after piped stdio has emitted `'end'`.
+     *
+     * @example
+     * ```ts
+     * import { spawn } from "node:child_process";
+     * import process from "node:process";
+     *
+     * const child = spawn(process.execPath, ["script.js"], { stdio: "ignore" });
+     * child.on("spawn", () => console.log(child.pid));
+     * child.on("exit", (code, signal) => console.log(code, signal));
+     * child.on("close", (code, signal) => console.log(code, signal));
+     * child.on("error", (err) => console.error(err));
+     * ```
+     * @since 0.0.0-alpha.12
+     */
+    on(event: "spawn", listener: () => void): this;
+    /** Register a listener for `'exit'`. @since 0.0.0-alpha.12 */
+    on(event: "exit", listener: (code: number | null, signal: string | null) => void): this;
+    /** Register a listener for `'close'`. @since 0.0.0-alpha.12 */
+    on(event: "close", listener: (code: number | null, signal: string | null) => void): this;
+    /** Register a listener for `'error'`. @since 0.0.0-alpha.12 */
+    on(event: "error", listener: (err: Error) => void): this;
+    /** Register a listener for any event name. @since 0.0.0-alpha.12 */
+    on(event: string | symbol, listener: (...args: any[]) => void): this;
+    /**
+     * Register a one-time listener for `'spawn'`, `'exit'`, `'close'`, `'error'`, or any other event.
+     *
+     * @example
+     * ```ts
+     * import { spawn } from "node:child_process";
+     * import process from "node:process";
+     *
+     * const child = spawn(process.execPath, ["script.js"], { stdio: "ignore" });
+     * child.once("close", (code, signal) => console.log(code, signal));
+     * ```
+     * @since 0.0.0-alpha.12
+     */
+    once(event: "spawn", listener: () => void): this;
+    /** Register a one-time `'exit'` listener. @since 0.0.0-alpha.12 */
+    once(event: "exit", listener: (code: number | null, signal: string | null) => void): this;
+    /** Register a one-time `'close'` listener. @since 0.0.0-alpha.12 */
+    once(event: "close", listener: (code: number | null, signal: string | null) => void): this;
+    /** Register a one-time `'error'` listener. @since 0.0.0-alpha.12 */
+    once(event: "error", listener: (err: Error) => void): this;
+    /** Register a one-time listener for any event name. @since 0.0.0-alpha.12 */
+    once(event: string | symbol, listener: (...args: any[]) => void): this;
+    /**
+     * Remove a listener for `'spawn'`, `'exit'`, `'close'`, `'error'`, or any other event.
+     *
+     * @example
+     * ```ts
+     * import { spawn } from "node:child_process";
+     * import process from "node:process";
+     *
+     * const child = spawn(process.execPath, ["script.js"], { stdio: "ignore" });
+     * const onExit = (code: number | null, signal: string | null) => console.log(code, signal);
+     * child.on("exit", onExit).off("exit", onExit);
+     * ```
+     * @since 0.0.0-alpha.12
+     */
+    off(event: "spawn", listener: () => void): this;
+    /** Remove an `'exit'` listener. @since 0.0.0-alpha.12 */
+    off(event: "exit", listener: (code: number | null, signal: string | null) => void): this;
+    /** Remove a `'close'` listener. @since 0.0.0-alpha.12 */
+    off(event: "close", listener: (code: number | null, signal: string | null) => void): this;
+    /** Remove an `'error'` listener. @since 0.0.0-alpha.12 */
+    off(event: "error", listener: (err: Error) => void): this;
+    /** Remove a listener for any event name. @since 0.0.0-alpha.12 */
+    off(event: string | symbol, listener: (...args: any[]) => void): this;
+    /**
+     * Register a listener. Alias of `on`.
+     *
+     * @example
+     * ```ts
+     * import { spawn } from "node:child_process";
+     * import process from "node:process";
+     *
+     * const child = spawn(process.execPath, ["script.js"], { stdio: "ignore" });
+     * child.addListener("spawn", () => console.log("spawned"));
+     * ```
+     * @since 0.0.0-alpha.12
+     */
+    addListener(event: "spawn", listener: () => void): this;
+    /** Register an `'exit'` listener. @since 0.0.0-alpha.12 */
+    addListener(event: "exit", listener: (code: number | null, signal: string | null) => void): this;
+    /** Register a `'close'` listener. @since 0.0.0-alpha.12 */
+    addListener(event: "close", listener: (code: number | null, signal: string | null) => void): this;
+    /** Register an `'error'` listener. @since 0.0.0-alpha.12 */
+    addListener(event: "error", listener: (err: Error) => void): this;
+    /** Register a listener for any event name. @since 0.0.0-alpha.12 */
+    addListener(event: string | symbol, listener: (...args: any[]) => void): this;
+    /**
+     * Remove a listener. Alias of `off`.
+     *
+     * @example
+     * ```ts
+     * import { spawn } from "node:child_process";
+     * import process from "node:process";
+     *
+     * const child = spawn(process.execPath, ["script.js"], { stdio: "ignore" });
+     * const onError = (err: Error) => console.error(err);
+     * child.addListener("error", onError).removeListener("error", onError);
+     * ```
+     * @since 0.0.0-alpha.12
+     */
+    removeListener(event: "spawn", listener: () => void): this;
+    /** Remove an `'exit'` listener. @since 0.0.0-alpha.12 */
+    removeListener(event: "exit", listener: (code: number | null, signal: string | null) => void): this;
+    /** Remove a `'close'` listener. @since 0.0.0-alpha.12 */
+    removeListener(event: "close", listener: (code: number | null, signal: string | null) => void): this;
+    /** Remove an `'error'` listener. @since 0.0.0-alpha.12 */
+    removeListener(event: "error", listener: (err: Error) => void): this;
+    /** Remove a listener for any event name. @since 0.0.0-alpha.12 */
+    removeListener(event: string | symbol, listener: (...args: any[]) => void): this;
+    /**
+     * Remove every listener, or every listener for one event.
+     *
+     * @example
+     * ```ts
+     * import { spawn } from "node:child_process";
+     * import process from "node:process";
+     *
+     * const child = spawn(process.execPath, ["script.js"], { stdio: "ignore" });
+     * child.on("exit", () => {});
+     * child.removeAllListeners("exit");
+     * ```
+     * @since 0.0.0-alpha.12
+     */
+    removeAllListeners(event?: "spawn" | "exit" | "close" | "error" | string | symbol): this;
+    /**
+     * Synchronously emit `'spawn'`, `'exit'`, `'close'`, `'error'`, or any other event.
+     *
+     * @example
+     * ```ts
+     * import { ChildProcess } from "node:child_process";
+     *
+     * const child = new ChildProcess("echo", ["hi"]);
+     * child.on("error", (err) => console.error(err.message));
+     * child.emit("error", new Error("spawn failed"));
+     * ```
+     * @since 0.0.0-alpha.12
+     */
+    emit(event: "spawn"): boolean;
+    /** Emit `'exit'`. @since 0.0.0-alpha.12 */
+    emit(event: "exit", code: number | null, signal: string | null): boolean;
+    /** Emit `'close'`. @since 0.0.0-alpha.12 */
+    emit(event: "close", code: number | null, signal: string | null): boolean;
+    /** Emit `'error'`. @since 0.0.0-alpha.12 */
+    emit(event: "error", err: Error): boolean;
+    /** Emit any event name. @since 0.0.0-alpha.12 */
+    emit(event: string | symbol, ...args: any[]): boolean;
+    /**
+     * Return listeners registered for an event.
+     *
+     * @example
+     * ```ts
+     * import { spawn } from "node:child_process";
+     * import process from "node:process";
+     *
+     * const child = spawn(process.execPath, ["script.js"], { stdio: "ignore" });
+     * child.on("close", () => {});
+     * console.log(child.listeners("close").length);
+     * ```
+     * @since 0.0.0-alpha.12
+     */
+    listeners(event: "spawn" | "exit" | "close" | "error" | string | symbol): Array<(...args: any[]) => void>;
+    /**
+     * Return how many listeners are registered for an event.
+     *
+     * @example
+     * ```ts
+     * import { spawn } from "node:child_process";
+     * import process from "node:process";
+     *
+     * const child = spawn(process.execPath, ["script.js"], { stdio: "ignore" });
+     * child.on("error", () => {});
+     * console.log(child.listenerCount("error"));
+     * ```
+     * @since 0.0.0-alpha.12
+     */
+    listenerCount(event: "spawn" | "exit" | "close" | "error" | string | symbol): number;
+  }
+
+  /**
+   * Spawn `command` without a shell and return a streaming `ChildProcess`.
+   *
+   * Invalid `shell`, `stdio`, or argument types throw synchronously
+   * (`ERR_UNSUPPORTED` for shell and unsupported stdio). A missing executable
+   * does not throw: the returned child emits `'error'` asynchronously with
+   * `code = "ENOENT"`. `'close'` fires only after the process has exited and
+   * every piped stdio stream has ended, including when `maxBuffer` is exceeded.
+   *
+   * At most 256 child processes may be active at once. A further `spawn` does
+   * not throw: the returned child emits `'error'` with `code = "EMFILE"`.
+   *
+   * `options.timeout`, when set, kills the child when the deadline elapses
+   * (Unix `SIGKILL`, Windows `TerminateProcess`). `.kill()` is the same signal.
+   * Piped streams are capped at `maxBuffer` (default 10 MiB). `"inherit"` is
+   * uncapped. Available on `vjs` and native `vjs-lite`, not on `wasm32`.
+   *
+   * @param command Executable name or path.
+   * @param args Argument list, or options when the second argument is an object.
+   * @param options Spawn options, including `stdio` and `env`.
+   * @returns A `ChildProcess` handle. Listen for `'spawn'`, `'error'`, `'exit'`, and `'close'`.
+   * @throws {TypeError} synchronously when arguments or options have invalid types.
+   * @throws {RangeError} synchronously when `args`/`env` limits are exceeded or `timeout`/`maxBuffer` is invalid.
+   * @throws {Error} synchronously with `code = "ERR_UNSUPPORTED"` when `shell` is truthy, `stdio` is `"ipc"` or `"overlapped"`, the array is longer than 3, or a slot is a numeric fd or stream object.
+   * @example
+   * ```ts
+   * import { spawn } from "node:child_process";
+   * import process from "node:process";
+   *
+   * const child = spawn(process.execPath, ["script.js"], {
+   *   stdio: "inherit",
+   *   env: { ...process.env, FOO: "1" },
+   * });
+   * child.on("exit", (code) => console.log(code));
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function spawn(command: string, args?: readonly string[], options?: ChildProcessOptions): ChildProcess;
+  /**
+   * Spawn `command` with options and no explicit args array.
+   *
+   * @param command Executable name or path.
+   * @param options Spawn options.
+   * @returns A streaming `ChildProcess`.
+   * @throws {TypeError} synchronously when `options` is not an object.
+   * @throws {Error} synchronously with `code = "ERR_UNSUPPORTED"` when `shell` or `stdio` is unsupported.
+   * @example
+   * ```ts
+   * import { spawn } from "node:child_process";
+   *
+   * const child = spawn("echo", { stdio: "ignore" });
+   * child.on("exit", (code) => console.log(code));
+   * ```
+   * @since 0.0.0-alpha.12
+   */
+  export function spawn(command: string, options?: ChildProcessOptions): ChildProcess;
+
+  /**
    * Default export mirroring `node:child_process` named exports.
    *
    * @since 0.0.0-alpha.0
@@ -362,6 +780,10 @@ declare module "node:child_process" {
     execFileSync: typeof execFileSync;
     /** Asynchronously execute a file and return stdout/stderr. @since 0.0.0-alpha.0 */
     execFile: typeof execFile;
+    /** Streaming spawn. @since 0.0.0-alpha.12 */
+    spawn: typeof spawn;
+    /** Streaming child class. @since 0.0.0-alpha.12 */
+    ChildProcess: typeof ChildProcess;
   };
   /**
    * Default export object providing `{ spawnSync, execFileSync, execFile }`.

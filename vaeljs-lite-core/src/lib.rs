@@ -176,6 +176,8 @@ mod keepass;
     )
 ))]
 mod native;
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+mod node_child_spawn;
 #[cfg(feature = "node-compat")]
 mod node_compat;
 #[cfg(feature = "npm")]
