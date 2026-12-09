@@ -1158,10 +1158,63 @@ mod cjs_tests {
         let no_exports = pkg(r#"{"name":"demo"}"#);
         let util = resolve(&store, &no_exports, Some("util"), ResolveMode::CjsRequire).unwrap();
         assert_eq!(util.rel_path, "util.js");
-        assert!(matches!(
-            resolve(&store, &no_exports, Some("util"), ResolveMode::EsmWithCjs),
-            Err(ExportsError::MissingTargetFile { .. }
-                | ExportsError::UnsupportedModuleFormat { .. })
-        ));
+        let esm_util = resolve(&store, &no_exports, Some("util"), ResolveMode::EsmWithCjs).unwrap();
+        assert_eq!(esm_util.rel_path, "util.js");
+    }
+
+    #[test]
+    fn esm_with_cjs_legacy_subpath_probes_and_relative_stays_exact() {
+        let store = Store::new(&[
+            ("lib.js", "exports.lib = 1;\n"),
+            ("other.cjs", "module.exports = { cjs: true };\n"),
+            ("dir/package.json", r#"{"main":"./entry.js"}"#),
+            ("dir/entry.js", "exports.entry = 1;\n"),
+            ("idx/index.js", "exports.idx = 1;\n"),
+            ("cjsdir/index.cjs", "module.exports = { cjsdir: true };\n"),
+            ("exact.js", "exports.exact = 1;\n"),
+        ]);
+        let no_exports = pkg(r#"{"name":"demo"}"#);
+        assert_eq!(
+            resolve(&store, &no_exports, Some("lib"), ResolveMode::EsmWithCjs)
+                .unwrap()
+                .rel_path,
+            "lib.js"
+        );
+        assert_eq!(
+            resolve(&store, &no_exports, Some("other"), ResolveMode::EsmWithCjs)
+                .unwrap()
+                .rel_path,
+            "other.cjs"
+        );
+        assert_eq!(
+            resolve(&store, &no_exports, Some("dir"), ResolveMode::EsmWithCjs)
+                .unwrap()
+                .rel_path,
+            "dir/entry.js"
+        );
+        assert_eq!(
+            resolve(&store, &no_exports, Some("idx"), ResolveMode::EsmWithCjs)
+                .unwrap()
+                .rel_path,
+            "idx/index.js"
+        );
+        assert_eq!(
+            resolve(&store, &no_exports, Some("cjsdir"), ResolveMode::EsmWithCjs)
+                .unwrap()
+                .rel_path,
+            "cjsdir/index.cjs"
+        );
+        assert!(
+            ExportsResolver::classify_npm_path(
+                &store.tree,
+                &store.cas,
+                "demo",
+                "exact",
+                ResolveMode::EsmWithCjs,
+                false,
+            )
+            .is_err(),
+            "relative import ./foo must stay exact and must not probe"
+        );
     }
 }

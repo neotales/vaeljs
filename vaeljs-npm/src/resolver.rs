@@ -748,6 +748,137 @@ impl ResolvedNpmGraph {
         self.resolve_instance_entry(instance_id, spec.subpath())
     }
 
+    /// [`Self::resolve_root_specifier`] when `allow_cjs` is false.
+    ///
+    /// When `allow_cjs` is true, the entry is resolved with
+    /// [`ResolveMode::EsmWithCjs`] so a CommonJS or JSON entry can be returned
+    /// as a virtual URL. The historical ESM method is unchanged.
+    pub fn resolve_root_specifier_with_cjs(
+        &self,
+        spec: &NpmSpecifier,
+        allow_cjs: bool,
+    ) -> Result<Url, ResolverError> {
+        if !allow_cjs {
+            return self.resolve_root_specifier(spec);
+        }
+        let constraint = spec.effective_constraint_str();
+        let instance_id = self
+            .root_instance_id(spec.name(), constraint)
+            .ok_or_else(|| ResolverError::UnresolvedTarget {
+                reason: format!("root `{}` not present in resolved graph", spec.canonical()),
+            })?;
+        self.resolve_instance_entry_with_cjs(instance_id, spec.subpath(), true)
+    }
+
+    /// [`Self::resolve_instance_entry`] when `allow_cjs` is false.
+    ///
+    /// When `allow_cjs` is true, uses [`ResolveMode::EsmWithCjs`].
+    pub fn resolve_instance_entry_with_cjs(
+        &self,
+        instance_id: &str,
+        subpath: Option<&str>,
+        allow_cjs: bool,
+    ) -> Result<Url, ResolverError> {
+        if !allow_cjs {
+            return self.resolve_instance_entry(instance_id, subpath);
+        }
+        Ok(self
+            .resolve_instance_file(instance_id, subpath, ResolveMode::EsmWithCjs)?
+            .url)
+    }
+
+    /// Returns whether `specifier`'s package name is declared by the referrer's
+    /// `dependencies`, `optionalDependencies`, or `peerDependencies`.
+    ///
+    /// A declared name wins over a bare Node builtin alias even when the
+    /// dependency was not resolved to an instance. Non-bare specifiers return
+    /// `Ok(false)`.
+    pub fn referrer_declares_package(
+        &self,
+        referrer: &Url,
+        specifier: &str,
+    ) -> Result<bool, ResolverError> {
+        let parsed = parse_virtual_url(referrer)?;
+        let pkg = self.package_for_identity(&parsed)?;
+        let Ok((name, _)) = split_bare_package_specifier(specifier) else {
+            return Ok(false);
+        };
+        let key = name.as_str();
+        Ok(pkg.package_json.dependencies.contains_key(key)
+            || pkg.package_json.optional_dependencies.contains_key(key)
+            || pkg.package_json.peer_dependencies.contains_key(key))
+    }
+
+    /// Returns whether `url` names a package instance in this graph.
+    #[must_use]
+    pub fn contains_instance_url(&self, url: &Url) -> bool {
+        let Ok(parsed) = parse_virtual_url(url) else {
+            return false;
+        };
+        self.by_url_identity.contains_key(&(
+            parsed.registry_host,
+            parsed.name,
+            parsed.version,
+            parsed.ctx,
+        ))
+    }
+
+    /// Returns whether `caller` may `createRequire(filename)`.
+    ///
+    /// Both URLs must parse as the same package instance, and `filename`'s
+    /// relative path must be an exact file in that instance's [`PackageTree`].
+    /// A path that only shares the instance id, or a file in another instance,
+    /// is not owned.
+    #[must_use]
+    pub fn caller_owns_instance_file(&self, caller: &Url, filename: &Url) -> bool {
+        let Ok(caller_parsed) = parse_virtual_url(caller) else {
+            return false;
+        };
+        let Ok(file_parsed) = parse_virtual_url(filename) else {
+            return false;
+        };
+        if !caller_parsed.same_instance(&file_parsed) {
+            return false;
+        }
+        let Ok(pkg) = self.package_for_identity(&file_parsed) else {
+            return false;
+        };
+        pkg.tree.get_file(&file_parsed.rel_path).is_some()
+    }
+
+    /// Classifies an already-resolved `npm://` URL, including CommonJS and JSON.
+    ///
+    /// This does not use [`package_module_format`](vaeljs_module_policy::package_module_format).
+    /// `--no-npm-cjs` callers keep [`Self::load_module_verified`].
+    pub fn classify_url(&self, url: &Url) -> Result<NpmResolvedFile, ResolverError> {
+        let parsed = parse_virtual_url(url)?;
+        let pkg = self.package_for_identity(&parsed)?;
+        let _verified_tree = PackageTree::load_verified(
+            self.cas.cache_root(),
+            &pkg.registry_origin,
+            &pkg.integrity,
+            Some(&pkg.tree_sha256),
+        )?
+        .ok_or_else(|| ResolverError::UnresolvedTarget {
+            reason: format!("missing .tree manifest for `{}`", pkg.instance_id),
+        })?;
+        let target = ExportsResolver::classify_npm_path(
+            &pkg.tree,
+            &self.cas,
+            pkg.name.as_str(),
+            &parsed.rel_path,
+            ResolveMode::EsmWithCjs,
+            false,
+        )?;
+        file_from_target(pkg, target)
+    }
+
+    /// Reads verified CAS bytes for `url` without requiring an ESM classification.
+    pub fn read_url_bytes(&self, url: &Url) -> Result<Vec<u8>, ResolverError> {
+        let file = self.classify_url(url)?;
+        Ok(self.cas.read_verified(&file.sha256, file.size)?)
+    }
+
     /// Resolves a package `instance_id` and optional `subpath` to a virtual `npm://` URL.
     pub fn resolve_instance_entry(
         &self,
@@ -974,11 +1105,21 @@ impl ResolvedNpmGraph {
     /// [`Self::resolve_cjs_specifier`], plus a caller-supplied bare-builtin
     /// predicate.
     ///
+    /// **Precedence.** On `CjsRequire` (this method), a bare Node built-in name
+    /// wins over a declared package dependency of the same name. That matches
+    /// Node and spec §4.2: `require("fs")` is `node:fs` even when `fs` is also
+    /// listed in `dependencies`. On `npm://` ESM `import` (see
+    /// [`Self::resolve_from_npm_referrer`] and
+    /// [`Self::resolve_from_npm_referrer_with_cjs`]), declared package
+    /// dependencies win over bare Node names. `import "fs"` loads the declared
+    /// `fs` package; only an explicit `node:fs` specifier is a built-in. That
+    /// matches the npm package graph, not Node's CJS require algorithm.
+    ///
     /// Phase 2B passes `vaeljs_node_core::canonical::is_known_bare_node_module`.
     /// A `true` result becomes `node:<specifier>`. The predicate is not
     /// consulted for `node:`-prefixed specifiers; those are returned as-is
     /// with a canonical `node:` scheme. Unshipped names throw in the host,
-    /// not here.
+    /// not here. The predicate is not consulted by the ESM import path.
     pub fn resolve_cjs_specifier_with_builtins(
         &self,
         parent: &Url,
@@ -1021,11 +1162,17 @@ impl ResolvedNpmGraph {
         if has_scheme_prefix_ci(specifier, "npm://") {
             return self.resolve_cjs_virtual_url(parent, &parsed_ref, ref_pkg, specifier);
         }
-        if specifier.starts_with("./")
-            || specifier.starts_with("../")
-            || specifier == "."
-            || specifier == ".."
-        {
+        // `require(".")` is the package entry (exports `"."` / `main`), not a
+        // relative join onto the current file. `require("..")` stays a relative
+        // escape and fails containment.
+        if specifier == "." {
+            return Ok(NpmCjsTarget::File(self.resolve_instance_file(
+                &ref_pkg.instance_id,
+                None,
+                ResolveMode::CjsRequire,
+            )?));
+        }
+        if specifier.starts_with("./") || specifier.starts_with("../") || specifier == ".." {
             return self.resolve_cjs_relative(parent, &parsed_ref, ref_pkg, specifier);
         }
         if specifier.starts_with('#') {
@@ -2453,6 +2600,55 @@ impl ProjectPackageResolver {
         self.resolve_declared_npm(&pkg_name, subpath.as_deref(), graph)
     }
 
+    /// [`Self::resolve_specifier`] when `allow_cjs` is false.
+    ///
+    /// When `allow_cjs` is true, declared npm dependencies resolve with
+    /// [`ResolveMode::EsmWithCjs`]. Local project files stay on
+    /// [`package_module_format`](vaeljs_module_policy::package_module_format).
+    pub fn resolve_specifier_with_cjs(
+        &self,
+        specifier: &str,
+        graph: &ResolvedNpmGraph,
+        allow_cjs: bool,
+    ) -> Result<ProjectResolution, ResolverError> {
+        if !allow_cjs {
+            return self.resolve_specifier(specifier, graph);
+        }
+        if has_scheme_prefix_ci(specifier, "vael:")
+            || has_scheme_prefix_ci(specifier, "node:")
+            || specifier.starts_with("./")
+            || specifier.starts_with("../")
+            || specifier.starts_with('/')
+            || specifier.contains(':')
+        {
+            return Ok(ProjectResolution::NotIntercepted);
+        }
+        let proj_name = self.package_json.name.as_deref().unwrap_or("<project>");
+        if specifier.starts_with('#') {
+            let resolved = ExportsResolver::resolve_project_import(
+                &self.package_json,
+                &self.root_dir,
+                proj_name,
+                specifier,
+            )?;
+            return match resolved {
+                crate::exports::PackageImportTarget::InternalFile(file) => {
+                    self.resolve_local_rel(&file.rel_path)
+                }
+                crate::exports::PackageImportTarget::ExternalPackage { name, subpath } => {
+                    self.resolve_declared_npm_with_cjs(&name, subpath.as_deref(), graph)
+                }
+            };
+        }
+        let (pkg_name, subpath) = split_bare_package_specifier(specifier)?;
+        if self.package_json.name.as_deref() == Some(pkg_name.as_str())
+            && self.package_json.exports.is_some()
+        {
+            return self.resolve_specifier(specifier, graph);
+        }
+        self.resolve_declared_npm_with_cjs(&pkg_name, subpath.as_deref(), graph)
+    }
+
     /// Resolves local-only project targets (`#imports` internal files and
     /// package self-references) without consulting a [`ResolvedNpmGraph`] or
     /// requiring a [`CasStore`].
@@ -2591,6 +2787,42 @@ impl ProjectPackageResolver {
                 reason: format!("project dependency `{name}@{constraint}` missing from graph"),
             })?;
         let url = graph.resolve_instance_entry(instance_id, subpath)?;
+        Ok(ProjectResolution::NpmModule(url))
+    }
+
+    fn resolve_declared_npm_with_cjs(
+        &self,
+        name: &PackageName,
+        subpath: Option<&str>,
+        graph: &ResolvedNpmGraph,
+    ) -> Result<ProjectResolution, ResolverError> {
+        let range_str = self
+            .package_json
+            .dependencies
+            .get(name.as_str())
+            .or_else(|| self.package_json.optional_dependencies.get(name.as_str()))
+            .or_else(|| self.package_json.dev_dependencies.get(name.as_str()))
+            .ok_or_else(|| ResolverError::DisallowedImport {
+                referrer: self
+                    .package_json
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| "<project>".to_owned()),
+                specifier: match subpath {
+                    Some(s) => format!("{name}/{s}"),
+                    None => name.to_string(),
+                },
+                reason: format!(
+                    "package `{name}` is not declared in project package.json dependencies"
+                ),
+            })?;
+        let constraint = VersionConstraint::parse(range_str)?;
+        let instance_id = graph
+            .root_instance_id(name, &constraint.to_string())
+            .ok_or_else(|| ResolverError::UnresolvedTarget {
+                reason: format!("project dependency `{name}@{constraint}` missing from graph"),
+            })?;
+        let url = graph.resolve_instance_entry_with_cjs(instance_id, subpath, true)?;
         Ok(ProjectResolution::NpmModule(url))
     }
 }
@@ -3263,6 +3495,46 @@ mod cjs_graph_tests {
             .resolve_cjs_specifier(&referrer, "NODE:path")
             .unwrap();
         assert!(matches!(prefixed, NpmCjsTarget::NodeBuiltin(id) if id == "node:path"));
+    }
+
+    #[test]
+    fn cjs_require_prefers_node_builtin_and_esm_import_prefers_declared_package() {
+        let mut fix = GraphFix::new();
+        fix.add(
+            "fs",
+            r#"{"name":"fs","main":"index.js"}"#,
+            &[("index.js", "module.exports = { fromPackage: true };\n")],
+            &[],
+        );
+        fix.add(
+            "parent",
+            r#"{"name":"parent","dependencies":{"fs":"1.0.0"}}"#,
+            &[("index.js", "module.exports = 1;\n")],
+            &[("fs", "fs@1.0.0~0")],
+        );
+        let referrer = parent("index.js");
+        let required = fix
+            .graph
+            .resolve_cjs_specifier_with_builtins(&referrer, "fs", |name| name == "fs")
+            .unwrap();
+        assert!(
+            matches!(required, NpmCjsTarget::NodeBuiltin(id) if id == "node:fs"),
+            "CjsRequire must prefer the Node built-in over a declared package"
+        );
+        let imported = fix
+            .graph
+            .resolve_from_npm_referrer_with_cjs(&referrer, "fs", true)
+            .unwrap();
+        match imported {
+            NpmResolveOutcome::NpmModule(file) => {
+                assert!(
+                    file.url.as_str().contains("/fs/1.0.0/"),
+                    "ESM import must prefer the declared package, got {}",
+                    file.url
+                );
+            }
+            other => panic!("expected declared package, got {other:?}"),
+        }
     }
 
     #[test]

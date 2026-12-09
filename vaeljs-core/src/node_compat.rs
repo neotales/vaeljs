@@ -3388,6 +3388,10 @@ deno_core::extension!(
         op_node_dns_lookup_service,
         op_node_dns_get_servers,
         op_node_dns_udp_query,
+        crate::npm_cjs::op_npm_cjs_resolve,
+        crate::npm_cjs::op_npm_cjs_load,
+        crate::npm_cjs::op_npm_cjs_can_create_require,
+        crate::npm_cjs::op_npm_cjs_allow_facade,
     ],
     state = |state| {
         state.put(NodeFdTable::default());
@@ -4553,17 +4557,35 @@ fn build_v8_node_bootstrap() -> String {
                 null,
             );
         }},
+        {cjs_hook}
     }};
     return ({factory})(host);
 }})();
 "#,
-        factory = vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE
+        factory = vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE,
+        cjs_hook = ""
     )
 }
 
 /// Temporary global carrying the constructed `node:*` module map during
 /// [`install`]. Always deleted before `install` returns.
-const NODE_BOOTSTRAP_GLOBAL: &str = "__vaelNativeNodeModules";
+pub(crate) const NODE_BOOTSTRAP_GLOBAL: &str = "__vaelNativeNodeModules";
+
+fn freeze_node_module(js: &mut JsRuntime) -> Result<(), String> {
+    js.execute_script(
+        "<vaeljs:freeze-node-module>",
+        format!(
+            r#"(function () {{
+  const root = globalThis.{NODE_BOOTSTRAP_GLOBAL};
+  const moduleObj = root && root["node:module"];
+  if (moduleObj && !Object.isFrozen(moduleObj)) Object.freeze(moduleObj);
+  return true;
+}})()"#
+        ),
+    )
+    .map(|_| ())
+    .map_err(|err| err.to_string())
+}
 
 /// Removes [`NODE_BOOTSTRAP_GLOBAL`] from `globalThis`.
 fn remove_node_bootstrap_global(js: &mut JsRuntime) -> Result<(), String> {
@@ -4586,6 +4608,7 @@ fn remove_node_bootstrap_global(js: &mut JsRuntime) -> Result<(), String> {
 pub(crate) fn install(
     js: &mut JsRuntime,
     exit_state: Rc<RefCell<ProcessExitState>>,
+    enable_cjs: bool,
 ) -> Result<(), String> {
     js.op_state().borrow_mut().put(exit_state);
     let modules_val = js
@@ -4599,8 +4622,32 @@ pub(crate) fn install(
         v8::scope!(let scope, js.v8_isolate());
         let context_local = v8::Local::new(scope, context);
         let scope = &mut v8::ContextScope::new(scope, context_local);
+        let root_val = v8::Local::new(scope, modules_val.clone());
+        let global = scope.get_current_context().global(scope);
+        let bootstrap_key = v8::String::new(scope, NODE_BOOTSTRAP_GLOBAL)
+            .ok_or_else(|| "cannot allocate node compat bootstrap key".to_owned())?;
+        global
+            .set(scope, bootstrap_key.into(), root_val)
+            .ok_or_else(|| "cannot install node compat bootstrap global".to_owned())?;
+    }
 
-        let root_val = v8::Local::new(scope, modules_val);
+    if enable_cjs {
+        crate::npm_cjs::install_runtime(js)?;
+    } else {
+        freeze_node_module(js)?;
+    }
+
+    {
+        let context = js.main_context();
+        v8::scope!(let scope, js.v8_isolate());
+        let context_local = v8::Local::new(scope, context);
+        let scope = &mut v8::ContextScope::new(scope, context_local);
+        let global = scope.get_current_context().global(scope);
+        let bootstrap_key = v8::String::new(scope, NODE_BOOTSTRAP_GLOBAL)
+            .ok_or_else(|| "cannot allocate node compat bootstrap key".to_owned())?;
+        let root_val = global
+            .get(scope, bootstrap_key.into())
+            .ok_or_else(|| "missing node compat bootstrap global".to_owned())?;
         let root_obj = v8::Local::<v8::Object>::try_from(root_val)
             .map_err(|_| "node compat bootstrap did not return an object".to_owned())?;
 
@@ -4631,13 +4678,6 @@ pub(crate) fn install(
                 crate::runtime::build_esm_facade(&global_expr, &names, true),
             ));
         }
-
-        let global = scope.get_current_context().global(scope);
-        let bootstrap_key = v8::String::new(scope, NODE_BOOTSTRAP_GLOBAL)
-            .ok_or_else(|| "cannot allocate node compat bootstrap key".to_owned())?;
-        global
-            .set(scope, bootstrap_key.into(), root_val)
-            .ok_or_else(|| "cannot install node compat bootstrap global".to_owned())?;
     }
 
     let register_result = (|| -> Result<(), String> {

@@ -289,9 +289,16 @@ fn resolve_legacy_for_mode(
             target: sub.to_owned(),
             reason: err.to_string(),
         })?;
+        // Legacy package subpaths (no `"exports"`) probe on both `require` and
+        // `EsmWithCjs` (`import "npm:pkg/lib"` -> `lib.js`, `lib.cjs`,
+        // `lib/package.json`, `lib/index.js`, `lib/index.cjs`). Relative
+        // `import "./foo"` stays exact: callers pass `probe = false` to
+        // [`classify_npm_path`].
         return match mode {
-            ResolveMode::CjsRequire => require_probed(tree, cas, pkg_name, &clean, mode),
-            ResolveMode::EsmOnly | ResolveMode::EsmWithCjs => Ok(clean),
+            ResolveMode::CjsRequire | ResolveMode::EsmWithCjs => {
+                require_probed(tree, cas, pkg_name, &clean, mode)
+            }
+            ResolveMode::EsmOnly => Ok(clean),
         };
     }
 

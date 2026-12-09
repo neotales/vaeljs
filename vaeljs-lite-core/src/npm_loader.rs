@@ -18,10 +18,11 @@ use url::Url;
 use vaeljs_module_policy::is_path_specifier;
 use vaeljs_npm::{
     CasStore, DEFAULT_REGISTRY_ORIGIN, ExportsResolver, LOCKFILE_NAME, LoadedNpmModule, Lockfile,
-    MAX_DISCOVERY_DEPTH, NpmLimits, NpmReferrerResolution, NpmRootRequest, NpmSpecifier,
-    NpmrcConfig, PackageName, ProjectPackageResolver, ProjectResolution, RemoteNpmRegistry,
-    ResolvedNpmGraph, ResolverError, TargetPlatform, VersionConstraint,
-    resolve_requests_with_lockfile_and_npmrc, split_bare_package_specifier,
+    MAX_DISCOVERY_DEPTH, NpmCjsTarget, NpmLimits, NpmReferrerResolution, NpmResolveOutcome,
+    NpmResolvedFile, NpmRootRequest, NpmSpecifier, NpmrcConfig, PackageName,
+    ProjectPackageResolver, ProjectResolution, RemoteNpmRegistry, ResolvedNpmGraph, ResolverError,
+    TargetPlatform, VersionConstraint, resolve_requests_with_lockfile_and_npmrc,
+    split_bare_package_specifier,
 };
 use vaeljs_remote::{RemoteClient, RemoteOptions};
 
@@ -194,6 +195,7 @@ pub(crate) struct NpmLoader {
     remote: Option<RemoteClient>,
     cas_root: Option<PathBuf>,
     manifest_root: Option<PathBuf>,
+    npm_cjs: bool,
     graph: RefCell<Option<ResolvedNpmGraph>>,
     projects: RefCell<BTreeMap<PathBuf, Option<ProjectPackageResolver>>>,
     lockfiles: RefCell<BTreeMap<PathBuf, LockfileSlot>>,
@@ -217,6 +219,7 @@ impl NpmLoader {
             remote,
             cas_root,
             manifest_root,
+            npm_cjs: true,
             graph: RefCell::new(None),
             projects: RefCell::new(BTreeMap::new()),
             lockfiles: RefCell::new(BTreeMap::new()),
@@ -226,6 +229,16 @@ impl NpmLoader {
 
     pub(crate) fn is_enabled(&self) -> bool {
         self.options.enabled
+    }
+
+    /// Enables or disables CommonJS facades inside `npm:` (`--no-npm-cjs`).
+    pub(crate) fn set_npm_cjs(&mut self, enabled: bool) {
+        self.npm_cjs = enabled;
+    }
+
+    /// Returns whether CommonJS facades are enabled for this loader.
+    pub(crate) fn npm_cjs(&self) -> bool {
+        self.npm_cjs
     }
 
     /// Resolves an explicit `npm:...` specifier from a local referrer.
@@ -251,7 +264,7 @@ impl NpmLoader {
             .as_ref()
             .ok_or_else(|| "internal error: npm graph not initialized".to_owned())?;
         graph
-            .resolve_root_specifier(&spec)
+            .resolve_root_specifier_with_cjs(&spec, self.npm_cjs)
             .map_err(|err| err.to_string())
     }
 
@@ -335,7 +348,7 @@ impl NpmLoader {
             .as_ref()
             .ok_or_else(|| "internal error: npm graph not initialized".to_owned())?;
         match project
-            .resolve_specifier(specifier, graph)
+            .resolve_specifier_with_cjs(specifier, graph, self.npm_cjs)
             .map_err(|err| err.to_string())?
         {
             ProjectResolution::NotIntercepted => Ok(None),
@@ -358,6 +371,16 @@ impl NpmLoader {
         let graph = graph_borrow
             .as_ref()
             .ok_or_else(|| format!("npm module `{referrer}` is not in the resolved graph"))?;
+        if self.npm_cjs {
+            return match graph
+                .resolve_from_npm_referrer_with_cjs(referrer, specifier, true)
+                .map_err(|err| err.to_string())?
+            {
+                NpmResolveOutcome::NpmModule(file) => Ok(NpmReferrerAction::ResolvedUrl(file.url)),
+                NpmResolveOutcome::VaelBuiltin(s) => Ok(NpmReferrerAction::DelegateVaelBuiltin(s)),
+                NpmResolveOutcome::NodeBuiltin(s) => Ok(NpmReferrerAction::DelegateNodeBuiltin(s)),
+            };
+        }
         match graph
             .resolve_from_npm_referrer(referrer, specifier)
             .map_err(|err| err.to_string())?
@@ -366,6 +389,60 @@ impl NpmLoader {
             NpmReferrerResolution::VaelBuiltin(s) => Ok(NpmReferrerAction::DelegateVaelBuiltin(s)),
             NpmReferrerResolution::NodeBuiltin(s) => Ok(NpmReferrerAction::DelegateNodeBuiltin(s)),
         }
+    }
+
+    /// Whether the referrer package declares `specifier`'s package name.
+    pub(crate) fn referrer_declares_package(
+        &self,
+        referrer: &Url,
+        specifier: &str,
+    ) -> Result<bool, String> {
+        let graph_borrow = self.graph.borrow();
+        let graph = graph_borrow
+            .as_ref()
+            .ok_or_else(|| format!("npm module `{referrer}` is not in the resolved graph"))?;
+        graph
+            .referrer_declares_package(referrer, specifier)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Whether `caller` and `filename` are the same instance and `filename` is a real tree file.
+    pub(crate) fn caller_owns_instance_file(&self, caller: &Url, filename: &Url) -> bool {
+        self.graph
+            .borrow()
+            .as_ref()
+            .is_some_and(|graph| graph.caller_owns_instance_file(caller, filename))
+    }
+
+    /// Classifies and reads verified bytes for a CJS-capable `npm://` URL.
+    pub(crate) fn load_classified(&self, url: &Url) -> Result<(NpmResolvedFile, Vec<u8>), String> {
+        if !self.options.enabled {
+            return Err("npm module loading is disabled (--no-npm)".to_owned());
+        }
+        let graph_borrow = self.graph.borrow();
+        let graph = graph_borrow
+            .as_ref()
+            .ok_or_else(|| format!("npm module `{url}` is not in the resolved graph"))?;
+        let file = graph.classify_url(url).map_err(|err| err.to_string())?;
+        let bytes = graph.read_url_bytes(url).map_err(|err| err.to_string())?;
+        Ok((file, bytes))
+    }
+
+    /// Confined `require()` resolution for an `npm://` parent.
+    pub(crate) fn resolve_cjs_specifier(
+        &self,
+        parent: &Url,
+        specifier: &str,
+        is_bare_node_builtin: impl Fn(&str) -> bool,
+    ) -> Result<NpmCjsTarget, vaeljs_npm::ResolverError> {
+        let graph_borrow = self.graph.borrow();
+        let graph =
+            graph_borrow
+                .as_ref()
+                .ok_or_else(|| vaeljs_npm::ResolverError::UnresolvedTarget {
+                    reason: format!("npm module `{parent}` is not in the resolved graph"),
+                })?;
+        graph.resolve_cjs_specifier_with_builtins(parent, specifier, is_bare_node_builtin)
     }
 
     /// Loads and content-verifies a virtual `npm://` module from [`CasStore`].

@@ -100,6 +100,37 @@ pub fn js_string_literal(value: &str) -> String {
     out
 }
 
+#[cfg(feature = "cjs-exports")]
+const MAX_CJS_EXPORT_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(feature = "cjs-exports")]
+const MAX_CJS_EXPORT_NESTING: usize = 256;
+
+/// Cheap linear bound before `deno_ast` parses package bytes.
+///
+/// A deeply nested source can overflow the native stack inside the parser.
+/// Exceeding the source-size or nesting cap returns the safe default (no named
+/// exports, not ESM) instead of parsing.
+#[cfg(feature = "cjs-exports")]
+fn export_parse_within_limits(source: &str) -> bool {
+    if source.len() > MAX_CJS_EXPORT_SOURCE_BYTES {
+        return false;
+    }
+    let mut depth = 0usize;
+    for byte in source.bytes() {
+        match byte {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                if depth > MAX_CJS_EXPORT_NESTING {
+                    return false;
+                }
+            }
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    true
+}
+
 fn is_reserved_word(name: &str) -> bool {
     matches!(
         name,
@@ -149,6 +180,8 @@ fn is_reserved_word(name: &str) -> bool {
             | "private"
             | "protected"
             | "public"
+            | "eval"
+            | "arguments"
     )
 }
 
@@ -216,6 +249,9 @@ mod lex {
     /// A parse failure returns an empty list; evaluation still reports the
     /// syntax error.
     pub fn extract_cjs_named_exports(source: &str) -> Vec<String> {
+        if !super::export_parse_within_limits(source) {
+            return Vec::new();
+        }
         let cleaned = strip_bom_and_shebang(source);
         let wrapped = format!(
             "(function(exports, require, module, __filename, __dirname) {{\n{cleaned}\n}});"
@@ -256,6 +292,9 @@ mod lex {
     /// `fflate/esm/browser.js`). Never call this for `.cjs`, and never for
     /// `CjsRequire`. A parse failure returns `false`.
     pub fn looks_like_esm_syntax(source: &str) -> bool {
+        if !super::export_parse_within_limits(source) {
+            return false;
+        }
         let cleaned = strip_bom_and_shebang(source);
         let Ok(specifier) = deno_ast::ModuleSpecifier::parse("file:///vaeljs-cjs-exports.js")
         else {
@@ -628,5 +667,21 @@ mod tests {
         assert!(looks_like_esm_syntax(
             "\u{feff}#!/usr/bin/env node\nexport const cli = 1;\n"
         ));
+    }
+
+    #[cfg(feature = "cjs-exports")]
+    #[test]
+    fn extract_drops_eval_and_arguments() {
+        let names =
+            extract_cjs_named_exports("exports.eval = 1; exports.arguments = 2; exports.ok = 3;\n");
+        assert_eq!(names, vec!["ok".to_owned()]);
+    }
+
+    #[cfg(feature = "cjs-exports")]
+    #[test]
+    fn deeply_nested_source_does_not_parse() {
+        let nested = format!("{}{}", "(".repeat(1000), ")".repeat(1000));
+        assert!(extract_cjs_named_exports(&nested).is_empty());
+        assert!(!looks_like_esm_syntax(&nested));
     }
 }

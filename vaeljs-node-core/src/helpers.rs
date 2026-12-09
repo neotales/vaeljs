@@ -200,12 +200,25 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
 ///   accepted but this isolate did not ship, by this script as `ERR_UNSUPPORTED`).
 /// - `cjsHost.loadCjsSource(id)` returns a UTF-8 string. The Rust side caps
 ///   the read at 16 MiB.
-/// - `cjsHost.canCreateRequire(filename)` returns
-///   `{ allowed, parentId?, dirname? }`. `allowed: false` means user scripts
-///   cannot `require`.
+/// - `cjsHost.canCreateRequire(filename, engineStack)` returns
+///   `{ allowed, parentId?, dirname? }`. `allowed: false` means this caller
+///   cannot `require` that filename. `engineStack` is the boot-captured
+///   intrinsic stack string. V8 ignores it and reads the native stack.
 /// - `getBuiltinModule` is `process.getBuiltinModule`. Missing modules yield
 ///   `undefined`; the wrapper then passes `undefined` for that binding.
 pub const NPM_CJS_RUNTIME_SOURCE: &str = include_str!("js/npm_cjs.js");
+
+/// Locked internal specifier for the shared CommonJS runtime.
+///
+/// Resolvable only from an `npm://` referrer. It is not a `vael:` builtin and
+/// must not appear in `module.builtinModules`. The module exports `requireNpm`
+/// only. `run_cjs_file` calls the isolate runtime object directly and does not
+/// import this specifier.
+pub const NPM_CJS_RUNTIME_SPECIFIER: &str = "vael-npm-cjs:runtime";
+
+/// Former internal referrer. Not an allowlist. Kept so existing embeds that
+/// name the constant still compile; the runtime no longer accepts it.
+pub const NPM_CJS_RUNNER_SPECIFIER: &str = "vael-npm-cjs:runner";
 
 /// Default maximum file size read by `node:fs` `readFileSync` / `promises.readFile` (`64 MiB`).
 pub const DEFAULT_MAX_FS_READ_BYTES: u64 = 64 * 1024 * 1024;
@@ -394,7 +407,8 @@ mod tests {
         assert!(!src.contains("globalThis"));
         assert!(!NPM_CJS_RUNTIME_SOURCE.trim().is_empty());
         assert!(NPM_CJS_RUNTIME_SOURCE.contains("requireNpm"));
-        assert!(NPM_CJS_RUNTIME_SOURCE.contains("requireNpmJson"));
+        assert!(NPM_CJS_RUNTIME_SOURCE.contains("allowFacade"));
+        assert!(!NPM_CJS_RUNTIME_SOURCE.contains("requireNpmJson"));
         assert!(NPM_CJS_RUNTIME_SOURCE.contains("createRequireForParent"));
         assert!(NPM_CJS_RUNTIME_SOURCE.contains("runLocalCjsFile"));
         assert!(NPM_CJS_RUNTIME_SOURCE.contains("MAX_REQUIRE_DEPTH = 64"));

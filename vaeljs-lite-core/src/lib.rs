@@ -180,6 +180,8 @@ mod native;
 mod node_child_spawn;
 #[cfg(feature = "node-compat")]
 mod node_compat;
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+mod npm_cjs;
 #[cfg(feature = "npm")]
 mod npm_loader;
 #[cfg(feature = "vael-os")]

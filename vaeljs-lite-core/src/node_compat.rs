@@ -4292,6 +4292,7 @@ pub(super) fn install<'js>(
     stdout: Option<crate::runtime::StdoutSink>,
     stderr: Option<crate::runtime::StdoutSink>,
     force_tty: Option<bool>,
+    enable_cjs: bool,
 ) -> Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
     let child_table = Arc::new(Mutex::new(
@@ -5017,9 +5018,24 @@ pub(super) fn install<'js>(
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    if enable_cjs {
+        host.set(
+            "createRequire",
+            Function::new(ctx.clone(), cjs_create_require)?,
+        )?;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = enable_cjs;
+
     let factory_src = format!("({})", vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE);
     let factory: Function<'js> = ctx.eval(factory_src)?;
     let root: Object<'js> = factory.call((host,))?;
+    let freeze: Function = ctx.eval(
+        "(obj) => { if (obj && typeof Object.freeze === \"function\" && !Object.isFrozen(obj)) Object.freeze(obj); }",
+    )?;
+    let module_obj: Object = root.get("node:module")?;
+    let _: Value = freeze.call((module_obj,))?;
 
     let get_mod = |key: &str| -> Result<Persistent<Object<'static>>> {
         let obj: Object<'js> = root.get(key)?;
@@ -5079,6 +5095,26 @@ pub(super) fn install<'js>(
     };
     let _ = ctx.store_userdata(state);
     Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cjs_create_require<'js>(ctx: Ctx<'js>, filename: Value<'js>) -> Result<Value<'js>> {
+    let state = ctx
+        .userdata::<crate::npm_cjs::NpmCjsRuntime>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let runtime = state.object.clone().restore(&ctx)?;
+    let func: Function = runtime.get("createRequireForParent")?;
+    func.call((filename,))
+}
+
+/// Returns `process.getBuiltinModule` after [`install`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn process_get_builtin<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let process = state.process.clone().restore(ctx)?;
+    process.get("getBuiltinModule")
 }
 
 fn export_module<'js>(

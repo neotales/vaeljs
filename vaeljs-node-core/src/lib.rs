@@ -49,6 +49,9 @@
 pub mod buffer;
 pub mod canonical;
 pub mod child_process;
+pub mod cjs_caller;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cjs_local;
 pub mod error;
 pub mod helpers;
 pub mod net;
@@ -60,7 +63,10 @@ pub mod url;
 pub mod zlib;
 
 pub use error::{NodeCoreError, NodeCoreErrorCode};
-pub use helpers::{NODE_COMPAT_FACTORY_SOURCE, NPM_CJS_RUNTIME_SOURCE};
+pub use helpers::{
+    NODE_COMPAT_FACTORY_SOURCE, NPM_CJS_RUNNER_SPECIFIER, NPM_CJS_RUNTIME_SOURCE,
+    NPM_CJS_RUNTIME_SPECIFIER,
+};
 pub use vaeljs_std::crypto;
 pub use vaeljs_std::fs;
 

@@ -217,8 +217,9 @@ pub(crate) struct FileModuleLoader {
     remote: Option<RemoteClient>,
     import_resolver: Option<ImportResolver>,
     #[cfg(feature = "npm")]
-    npm: NpmLoader,
+    npm: std::rc::Rc<NpmLoader>,
     node_compat: bool,
+    bare_node_specifiers: bool,
     host_modules: HostModuleTable,
     /// A remote entry module prepared before loading starts.
     ///
@@ -227,6 +228,8 @@ pub(crate) struct FileModuleLoader {
     /// source to the module map, which registers the module under its final
     /// URL and aliases the requested URL to it.
     entry: RefCell<Option<PreparedEntry>>,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    cjs_minted: RefCell<Option<Rc<RefCell<std::collections::HashSet<String>>>>>,
     /// Observes the requested and final URLs of a remote module before it is
     /// registered.
     ///
@@ -256,18 +259,21 @@ impl FileModuleLoader {
     ) -> Self {
         Self {
             #[cfg(feature = "npm")]
-            npm: NpmLoader::new(
+            npm: std::rc::Rc::new(NpmLoader::new(
                 NpmOptions::default(),
                 remote.clone(),
                 None,
                 import_resolver.as_ref().map(|r| r.root_dir().to_path_buf()),
-            ),
+            )),
             remote,
             import_resolver,
             node_compat: true,
+            bare_node_specifiers: false,
             host_modules: HostModuleTable::default(),
             entry: RefCell::new(None),
             final_url_observer: RefCell::new(None),
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            cjs_minted: RefCell::new(None),
         }
     }
 
@@ -280,22 +286,56 @@ impl FileModuleLoader {
         npm_options: NpmOptions,
     ) -> Self {
         let manifest_root = import_resolver.as_ref().map(|r| r.root_dir().to_path_buf());
-        let npm = NpmLoader::new(npm_options, remote.clone(), remote_cache_dir, manifest_root);
+        let npm = std::rc::Rc::new(NpmLoader::new(
+            npm_options,
+            remote.clone(),
+            remote_cache_dir,
+            manifest_root,
+        ));
         Self {
             remote,
             import_resolver,
             npm,
             node_compat: true,
+            bare_node_specifiers: false,
             host_modules: HostModuleTable::default(),
             entry: RefCell::new(None),
             final_url_observer: RefCell::new(None),
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            cjs_minted: RefCell::new(None),
         }
+    }
+
+    /// Records CJS facade URLs minted by this isolate's loader.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    pub(crate) fn set_cjs_minted(&self, minted: Rc<RefCell<std::collections::HashSet<String>>>) {
+        *self.cjs_minted.borrow_mut() = Some(minted);
     }
 
     /// Configures whether canonical `node:*` compatibility modules resolve.
     pub(crate) fn with_node_compat(mut self, enabled: bool) -> Self {
         self.node_compat = enabled;
         self
+    }
+
+    /// Allows local `file:` modules to resolve bare Node builtin names.
+    pub(crate) fn with_bare_node_specifiers(mut self, enabled: bool) -> Self {
+        self.bare_node_specifiers = enabled;
+        self
+    }
+
+    /// Enables or disables CommonJS facades for `npm:` loads.
+    #[cfg(feature = "npm")]
+    pub(crate) fn set_npm_cjs(&mut self, enabled: bool) {
+        if let Some(npm) = std::rc::Rc::get_mut(&mut self.npm) {
+            npm.set_npm_cjs(enabled);
+        }
+    }
+
+    /// Shared npm loader handle for the CommonJS host.
+    #[cfg(feature = "npm")]
+    pub(crate) fn npm_handle(&self) -> std::rc::Rc<NpmLoader> {
+        std::rc::Rc::clone(&self.npm)
     }
 
     /// Attaches validated embedder [`HostModule`]s to this loader.
@@ -603,6 +643,25 @@ impl FileModuleLoader {
                 referrer,
             ))
         })?;
+        #[cfg(feature = "node-compat")]
+        if self.node_compat
+            && is_bare_node_candidate(specifier)
+            && is_known_bare_node_module(specifier)
+            && let Ok(false) = self.npm.referrer_declares_package(&referrer_url, specifier)
+        {
+            let node_spec = format!("node:{specifier}");
+            if let Some(canonical) = crate::node_compat::resolve_specifier(&node_spec) {
+                return builtin_url(canonical);
+            }
+            return Err(JsErrorBox::generic(with_referrer(
+                format!(
+                    "cannot resolve `{}`: {}",
+                    display_specifier(&node_spec),
+                    self.node_unsupported_reason()
+                ),
+                referrer,
+            )));
+        }
         match self.npm.resolve_from_npm_referrer(&referrer_url, specifier) {
             Ok(NpmReferrerAction::ResolvedUrl(url)) => Ok(url),
             Ok(NpmReferrerAction::DelegateVaelBuiltin(canonical_or_spec)) => {
@@ -674,6 +733,21 @@ impl ModuleLoader for FileModuleLoader {
     ) -> ModuleResolveResponse {
         // 0. Internal `vael-host-native:*` modules: strictly locked to their
         // owning `HostModule` wrapper referrer.
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        if specifier == crate::npm_cjs::RUNTIME_SPECIFIER
+            || specifier.eq_ignore_ascii_case(crate::npm_cjs::RUNTIME_SPECIFIER)
+        {
+            if crate::npm_cjs::runtime_referrer_allowed(referrer) {
+                return dynamic_builtin_url(crate::npm_cjs::RUNTIME_SPECIFIER);
+            }
+            return Err(JsErrorBox::generic(with_referrer(
+                format!(
+                    "access denied for `{}`: internal CommonJS runtime may only be imported from npm: packages",
+                    display_specifier(specifier)
+                ),
+                referrer,
+            )));
+        }
         if is_native_host_scheme_ci(specifier) {
             if let Some(entry) = self.host_modules.find_native(specifier)
                 && referrer == entry.specifier
@@ -776,6 +850,27 @@ impl ModuleLoader for FileModuleLoader {
             }
         }
 
+        // 5b. Opt-in bare Node builtins for local `file:` modules (Phase 2b).
+        #[cfg(feature = "node-compat")]
+        if self.bare_node_specifiers
+            && self.node_compat
+            && is_file_referrer(referrer)
+            && vaeljs_node_core::canonical::is_known_bare_node_module(specifier)
+        {
+            let node_spec = format!("node:{specifier}");
+            if let Some(canonical) = crate::node_compat::resolve_specifier(&node_spec) {
+                return builtin_url(canonical);
+            }
+            return Err(JsErrorBox::generic(with_referrer(
+                format!(
+                    "cannot resolve `{}`: {}",
+                    display_specifier(&node_spec),
+                    self.node_unsupported_reason()
+                ),
+                referrer,
+            )));
+        }
+
         // 6. `gh:` / `github:` / `https:` / local files.
         // `gh:` and `github:` are not a transport of their own: they name one
         // credential-free raw HTTPS URL. Resolving them here, before the
@@ -828,9 +923,34 @@ impl ModuleLoader for FileModuleLoader {
         options: ModuleLoadOptions,
     ) -> ModuleLoadResponse {
         let display = display_url(module_specifier);
-        if let Some(reason) = unsupported_module_type(&options.requested_module_type) {
+        #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+        let allow_npm_json = self.npm.npm_cjs()
+            && module_specifier.scheme() == "npm"
+            && matches!(options.requested_module_type, RequestedModuleType::Json);
+        #[cfg(not(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32"))))]
+        let allow_npm_json = false;
+        if !allow_npm_json
+            && let Some(reason) = unsupported_module_type(&options.requested_module_type)
+        {
             return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
                 "cannot load {display}: {reason}"
+            ))));
+        }
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        if module_specifier.as_str() == crate::npm_cjs::RUNTIME_SPECIFIER {
+            let referrer_ok = maybe_referrer.is_some_and(|referrer| {
+                crate::npm_cjs::runtime_referrer_allowed(referrer.specifier.as_str())
+            });
+            if referrer_ok {
+                return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
+                    ModuleType::JavaScript,
+                    ModuleSourceCode::String(crate::npm_cjs::runtime_module_source().into()),
+                    module_specifier,
+                    None,
+                )));
+            }
+            return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                "cannot load {display}: access denied for internal CommonJS runtime"
             ))));
         }
         if is_native_host_scheme_ci(module_specifier.as_str()) {
@@ -1020,6 +1140,10 @@ impl FileModuleLoader {
     #[cfg(feature = "npm")]
     fn load_npm(&self, module_specifier: &Url) -> ModuleLoadResponse {
         let display = display_url(module_specifier);
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        if self.npm.npm_cjs() {
+            return self.load_npm_cjs(module_specifier);
+        }
         let loaded = match self.npm.load_module(module_specifier) {
             Ok(loaded) => loaded,
             Err(reason) => {
@@ -1034,6 +1158,65 @@ impl FileModuleLoader {
             }
             ModuleFormat::TypeScript => {
                 let code = match String::from_utf8(loaded.bytes) {
+                    Ok(code) => code,
+                    Err(_) => {
+                        return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                            "cannot load {display}: the module is not valid UTF-8"
+                        ))));
+                    }
+                };
+                match typescript::strip(module_specifier, code) {
+                    Ok(stripped) => ModuleSourceCode::String(stripped.into()),
+                    Err(reason) => {
+                        return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                            "cannot load {display}: {reason}"
+                        ))));
+                    }
+                }
+            }
+        };
+        ModuleLoadResponse::Sync(Ok(ModuleSource::new(
+            ModuleType::JavaScript,
+            source,
+            module_specifier,
+            None,
+        )))
+    }
+
+    #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+    fn load_npm_cjs(&self, module_specifier: &Url) -> ModuleLoadResponse {
+        let display = display_url(module_specifier);
+        let (file, bytes) = match self.npm.load_classified(module_specifier) {
+            Ok(loaded) => loaded,
+            Err(reason) => {
+                return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                    "cannot load {display}: {reason}"
+                ))));
+            }
+        };
+        let prepared =
+            match crate::npm_cjs::source_for_kind(module_specifier.as_str(), bytes, &file) {
+                Ok(prepared) => prepared,
+                Err(reason) => {
+                    return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                        "cannot load {display}: {reason}"
+                    ))));
+                }
+            };
+        let source = match prepared {
+            crate::npm_cjs::NpmBytes::JavaScript(bytes) => {
+                ModuleSourceCode::Bytes(bytes.into_boxed_slice().into())
+            }
+            crate::npm_cjs::NpmBytes::Facade(code) => {
+                if let Some(minted) = self.cjs_minted.borrow().as_ref() {
+                    minted
+                        .borrow_mut()
+                        .insert(module_specifier.as_str().to_owned());
+                }
+                ModuleSourceCode::String(code.into())
+            }
+            crate::npm_cjs::NpmBytes::TypeScript(bytes) => {
+                let code = match String::from_utf8(bytes) {
                     Ok(code) => code,
                     Err(_) => {
                         return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
@@ -1235,6 +1418,19 @@ fn is_node_scheme_ci(specifier: &str) -> bool {
 }
 
 /// Returns whether `specifier` begins with `npm:` (ASCII case-insensitive).
+#[cfg(all(feature = "npm", feature = "node-compat"))]
+fn is_bare_node_candidate(specifier: &str) -> bool {
+    !specifier.is_empty()
+        && !specifier.starts_with('.')
+        && !specifier.starts_with('/')
+        && !specifier.starts_with('#')
+        && !specifier.contains(':')
+        && !specifier.contains('\\')
+}
+
+#[cfg(all(feature = "npm", feature = "node-compat"))]
+use vaeljs_node_core::canonical::is_known_bare_node_module;
+
 fn is_npm_scheme_ci(specifier: &str) -> bool {
     specifier
         .get(..4)

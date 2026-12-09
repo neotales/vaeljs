@@ -2,7 +2,10 @@
 //! shared `vael:`/`node:` built-ins, optional `vael.jsonc` import maps,
 //! optional `https:`/`gh:`/`jsr:` remote modules, and optional `npm:` packages.
 
-#[cfg(feature = "virtual-fs")]
+#[cfg(any(
+    feature = "virtual-fs",
+    all(feature = "node-compat", not(target_arch = "wasm32"))
+))]
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -497,7 +500,10 @@ pub(super) struct FileResolver {
     #[cfg(feature = "virtual-fs")]
     virtual_fs: Option<Rc<RefCell<crate::virtual_fs::VirtualFs>>>,
     node_compat: bool,
+    bare_node_specifiers: bool,
     host_modules: HostModuleTable,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    cjs_runtime_referrer: Rc<RefCell<Option<String>>>,
 }
 
 impl FileResolver {
@@ -521,8 +527,21 @@ impl FileResolver {
             #[cfg(feature = "virtual-fs")]
             virtual_fs,
             node_compat,
+            bare_node_specifiers: false,
             host_modules,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            cjs_runtime_referrer: Rc::new(RefCell::new(None)),
         }
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    pub(super) fn set_cjs_runtime_referrer(&mut self, referrer: Rc<RefCell<Option<String>>>) {
+        self.cjs_runtime_referrer = referrer;
+    }
+
+    pub(super) fn with_bare_node_specifiers(mut self, enabled: bool) -> Self {
+        self.bare_node_specifiers = enabled;
+        self
     }
 
     #[cfg(feature = "manifest")]
@@ -701,6 +720,22 @@ impl FileResolver {
                 error.to_string(),
             )
         })?;
+        #[cfg(feature = "node-compat")]
+        if self.node_compat
+            && is_bare_node_candidate(name)
+            && vaeljs_node_core::canonical::is_known_bare_node_module(name)
+            && let Ok(false) = self.npm.referrer_declares_package(&referrer_url, name)
+        {
+            let node_spec = format!("node:{name}");
+            if let Some(canonical) = crate::node_compat::resolve_specifier(&node_spec) {
+                return Ok(canonical.to_owned());
+            }
+            return Err(Error::new_resolving_message(
+                display_referrer(base),
+                display_specifier(name),
+                node_unsupported_reason(self.node_compat),
+            ));
+        }
         match self.npm.resolve_from_npm_referrer(&referrer_url, name) {
             Ok(NpmReferrerAction::ResolvedUrl(url)) => Ok(url.to_string()),
             Ok(NpmReferrerAction::DelegateVaelBuiltin(spec)) => {
@@ -797,7 +832,36 @@ impl Resolver for FileResolver {
         name: &str,
         attributes: Option<ImportAttributes<'js>>,
     ) -> Result<String> {
-        reject_attributes(base, name, attributes)?;
+        #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+        let allow_json_attr = attributes
+            .as_ref()
+            .is_some_and(|attrs| attrs.get_type().ok().flatten().as_deref() == Some("json"))
+            && is_npm_referrer(base)
+            && self.npm.npm_cjs();
+        #[cfg(not(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32"))))]
+        let allow_json_attr = false;
+        if !allow_json_attr {
+            reject_attributes(base, name, attributes)?;
+        }
+
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        if name == crate::npm_cjs::RUNTIME_SPECIFIER
+            || name.eq_ignore_ascii_case(crate::npm_cjs::RUNTIME_SPECIFIER)
+        {
+            if crate::npm_cjs::runtime_referrer_allowed(base) {
+                *self.cjs_runtime_referrer.borrow_mut() = Some(base.to_owned());
+                return Ok(crate::npm_cjs::RUNTIME_SPECIFIER.to_owned());
+            }
+            *self.cjs_runtime_referrer.borrow_mut() = None;
+            return Err(Error::new_resolving_message(
+                display_referrer(base),
+                display_specifier(name),
+                format!(
+                    "access denied for `{}`: internal CommonJS runtime may only be imported from npm: packages",
+                    display_specifier(name)
+                ),
+            ));
+        }
 
         // 0a. Referrer-locked internal `vael-host-native:*` modules.
         if is_scheme_ci(name, "vael-host-native") {
@@ -982,6 +1046,23 @@ impl Resolver for FileResolver {
                 ));
             }
             return Ok(resolved);
+        }
+
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        if self.bare_node_specifiers
+            && self.node_compat
+            && is_local_file_referrer(base)
+            && vaeljs_node_core::canonical::is_known_bare_node_module(name)
+        {
+            let node_spec = format!("node:{name}");
+            if let Some(canonical) = crate::node_compat::resolve_specifier(&node_spec) {
+                return Ok(canonical.to_owned());
+            }
+            return Err(Error::new_resolving_message(
+                display_referrer(base),
+                display_specifier(name),
+                node_unsupported_reason(self.node_compat),
+            ));
         }
 
         // 2. Virtual `npm://` referrers stay strictly inside their CAS graph.
@@ -1244,6 +1325,17 @@ fn is_remote_relative_path(specifier: &str) -> bool {
     specifier.starts_with('/') || specifier.starts_with("./") || specifier.starts_with("../")
 }
 
+#[cfg(all(feature = "npm", feature = "node-compat"))]
+fn is_bare_node_candidate(specifier: &str) -> bool {
+    !specifier.is_empty()
+        && !specifier.starts_with('.')
+        && !specifier.starts_with('/')
+        && !specifier.starts_with('#')
+        && !specifier.contains(':')
+        && !specifier.contains('\\')
+        && !is_windows_drive_path(specifier)
+}
+
 #[cfg(feature = "npm")]
 fn is_npm_referrer(referrer: &str) -> bool {
     !is_windows_drive_path(referrer) && Url::parse(referrer).is_ok_and(|url| url.scheme() == "npm")
@@ -1325,6 +1417,8 @@ pub(super) struct FileLoader {
     #[cfg_attr(not(feature = "typescript"), allow(dead_code))]
     max_ts_file_bytes: Option<usize>,
     host_modules: HostModuleTable,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    cjs_runtime_referrer: Rc<RefCell<Option<String>>>,
 }
 
 impl FileLoader {
@@ -1348,7 +1442,66 @@ impl FileLoader {
             node_compat,
             max_ts_file_bytes,
             host_modules,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            cjs_runtime_referrer: Rc::new(RefCell::new(None)),
         }
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    pub(super) fn set_cjs_runtime_referrer(&mut self, referrer: Rc<RefCell<Option<String>>>) {
+        self.cjs_runtime_referrer = referrer;
+    }
+
+    #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+    fn load_npm_cjs<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        url: &Url,
+    ) -> Result<Module<'js, Declared>> {
+        let (file, bytes) = self
+            .npm
+            .load_classified(url)
+            .map_err(|reason| Error::new_loading_message(display_specifier(name), reason))?;
+        let prepared = crate::npm_cjs::source_for_kind(name, bytes, &file)
+            .map_err(|reason| Error::new_loading_message(display_specifier(name), reason))?;
+        let source = match prepared {
+            crate::npm_cjs::NpmBytes::JavaScript(bytes) => bytes,
+            crate::npm_cjs::NpmBytes::Facade(code) => {
+                if let Some(state) = ctx.userdata::<crate::npm_cjs::NpmCjsRuntime>() {
+                    state.policy.mint_facade(name);
+                }
+                code.into_bytes()
+            }
+            crate::npm_cjs::NpmBytes::TypeScript(bytes) => {
+                #[cfg(not(feature = "typescript"))]
+                {
+                    let _ = bytes;
+                    return Err(Error::new_loading_message(
+                        display_specifier(name),
+                        "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js, .mjs, or .vjs file",
+                    ));
+                }
+                #[cfg(feature = "typescript")]
+                {
+                    check_ts_file_size(name, &bytes, self.max_ts_file_bytes)?;
+                    let code = String::from_utf8(bytes).map_err(|_| {
+                        Error::new_loading_message(
+                            display_specifier(name),
+                            "the TypeScript file is not valid UTF-8",
+                        )
+                    })?;
+                    vaeljs_module_policy::typescript::strip(url, code)
+                        .map_err(|reason| {
+                            Error::new_loading_message(display_specifier(name), reason)
+                        })?
+                        .into_bytes()
+                }
+            }
+        };
+        let module = Module::declare(ctx.clone(), name, source)?;
+        set_import_meta_url(&module, name)?;
+        Ok(module)
     }
 }
 
@@ -1822,12 +1975,32 @@ impl Loader for FileLoader {
             return Module::declare(ctx.clone(), name, entry.wrapper_source.as_str());
         }
 
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        if name == crate::npm_cjs::RUNTIME_SPECIFIER {
+            let referrer = self
+                .cjs_runtime_referrer
+                .borrow()
+                .clone()
+                .unwrap_or_default();
+            if !crate::npm_cjs::runtime_referrer_allowed(&referrer) {
+                return Err(Error::new_loading_message(
+                    display_specifier(name),
+                    "access denied for internal CommonJS runtime",
+                ));
+            }
+            return Module::declare_def::<crate::npm_cjs::CjsRuntimeModule, _>(ctx.clone(), name);
+        }
+
         // Virtual `npm://` modules from verified CAS storage.
         #[cfg(feature = "npm")]
         if is_npm_referrer(name) {
             let url = Url::parse(name).map_err(|error| {
                 Error::new_loading_message(display_specifier(name), error.to_string())
             })?;
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            if self.npm.npm_cjs() {
+                return self.load_npm_cjs(ctx, name, &url);
+            }
             let loaded = self
                 .npm
                 .load_module(&url)

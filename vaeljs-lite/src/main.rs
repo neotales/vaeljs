@@ -113,6 +113,7 @@ struct NpmFlags {
     enabled: bool,
     frozen_lockfile: bool,
     offline: bool,
+    npm_cjs: bool,
 }
 
 impl Default for NpmFlags {
@@ -121,6 +122,7 @@ impl Default for NpmFlags {
             enabled: true,
             frozen_lockfile: false,
             offline: false,
+            npm_cjs: true,
         }
     }
 }
@@ -285,6 +287,18 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
                     index += 1;
                 }
             }
+            Some("--no-npm-cjs") => {
+                #[cfg(not(feature = "npm"))]
+                return Err(
+                    "`--no-npm-cjs` requires `vaeljs-lite` built with the `npm` feature"
+                        .to_string(),
+                );
+                #[cfg(feature = "npm")]
+                {
+                    npm.npm_cjs = false;
+                    index += 1;
+                }
+            }
             Some("--frozen-lockfile") => {
                 #[cfg(not(feature = "npm"))]
                 return Err(
@@ -437,6 +451,18 @@ fn parse_test_args(
             allow_remote.choose(AllowRemote::Disabled)?;
             index += 1;
             continue;
+        }
+        if !after_double_dash && value == "--no-npm-cjs" {
+            #[cfg(not(feature = "npm"))]
+            return Err(
+                "`--no-npm-cjs` requires `vaeljs-lite` built with the `npm` feature".to_string(),
+            );
+            #[cfg(feature = "npm")]
+            {
+                npm.npm_cjs = false;
+                index += 1;
+                continue;
+            }
         }
         if !after_double_dash && value == "--no-npm" {
             #[cfg(not(feature = "npm"))]
@@ -797,7 +823,7 @@ fn create_runtime(
             .with_frozen_lockfile(npm.frozen_lockfile)
             .with_offline(npm.offline)
             .with_discover_project_npmrc(discover_project_npmrc);
-        options = options.with_npm(npm_options);
+        options = options.with_npm(npm_options).with_npm_cjs(npm.npm_cjs);
     }
     #[cfg(not(feature = "npm"))]
     let _ = (npm, discover_project_npmrc);
@@ -1205,6 +1231,7 @@ fn help(prog_name: &str) -> String {
   --no-allow-remote
                    force remote loading off, overriding VAELJS_ALLOW_REMOTE
   --no-npm         disable npm: and package.json module resolution
+  --no-npm-cjs     keep npm: ESM loading but reject CommonJS package files
   --frozen-lockfile
                    refuse npm resolutions not pinned in vael.lock
   --offline        refuse network fetches; serve npm packages strictly from CAS";
@@ -1227,7 +1254,8 @@ in the user cache. `npm:` specifiers, `package.json` dependencies/`#imports`,
 and `vael.lock` resolve without `node_modules` or install scripts via the
 verified CAS cache (offline by default; use `--allow-remote` to fetch missing
 packages, `--frozen-lockfile` to require `vael.lock`, `--offline` to forbid
-network, or `--no-npm` to disable). Local modules discover `vael.jsonc` upward
+network, `--no-npm` to disable, or `--no-npm-cjs` to keep ESM packages and
+reject CommonJS files). Local modules discover `vael.jsonc` upward
 for `imports` and `workspaces` unless `--config` or `--no-config` is passed.";
     #[cfg(all(feature = "remote", not(feature = "npm")))]
     let remote_npm_summary = "\
@@ -1491,6 +1519,7 @@ mod tests {
                     enabled: false,
                     frozen_lockfile: true,
                     offline: true,
+                    npm_cjs: true,
                 },
                 node_compat: true,
             })
@@ -1510,6 +1539,7 @@ mod tests {
                     enabled: true,
                     frozen_lockfile: true,
                     offline: true,
+                    npm_cjs: true,
                 },
                 node_compat: true,
             })

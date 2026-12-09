@@ -178,10 +178,12 @@
         return undefined;
     }
 
-    const moduleMod = Object.freeze({
+    // Not frozen here. The engine patches `createRequire` when confined
+    // CommonJS is installed, then freezes the object before user code runs.
+    const moduleMod = {
         builtinModules: builtinModulesFrozen,
         createRequire: createRequireFn,
         findPackageJSON: findPackageJSONFn,
         isBuiltin: isBuiltinFn,
         syncBuiltinESMExports: syncBuiltinESMExportsFn,
-    });
+    };

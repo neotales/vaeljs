@@ -327,6 +327,11 @@ pub struct RuntimeOptions {
     #[cfg(feature = "npm")]
     npm: NpmOptions,
     node_compat: bool,
+    #[cfg(feature = "npm")]
+    npm_cjs: bool,
+    bare_node_specifiers: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    local_cjs_root: Option<std::path::PathBuf>,
     host_modules: Vec<HostModule>,
     marshal_limits: HostMarshalLimits,
     stdout: Option<OutputSink>,
@@ -343,6 +348,11 @@ impl Default for RuntimeOptions {
             #[cfg(feature = "npm")]
             npm: NpmOptions::default(),
             node_compat: true,
+            #[cfg(feature = "npm")]
+            npm_cjs: true,
+            bare_node_specifiers: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            local_cjs_root: None,
             host_modules: Vec::new(),
             marshal_limits: HostMarshalLimits::default(),
             stdout: None,
@@ -417,6 +427,40 @@ impl RuntimeOptions {
     /// Has no effect when compiled without the `node-compat` Cargo feature.
     pub fn with_node_compat(mut self, enabled: bool) -> Self {
         self.node_compat = enabled;
+        self
+    }
+
+    /// Enables or disables CommonJS evaluation inside `npm:`.
+    ///
+    /// Defaults to `true` when the `npm` feature is enabled. `false` restores
+    /// the historical ESM-only package errors. This does not allow user-script
+    /// CommonJS.
+    #[cfg(feature = "npm")]
+    #[must_use]
+    pub fn with_npm_cjs(mut self, enabled: bool) -> Self {
+        self.npm_cjs = enabled;
+        self
+    }
+
+    /// When `true` and `node-compat` is enabled, local `file:` modules may
+    /// resolve bare shipped Node builtin names such as `"fs"` to `node:fs`.
+    ///
+    /// Defaults to `false`. This is the Phase 2b embedder hook for bundled
+    /// GitHub Actions, not a CLI default.
+    #[must_use]
+    pub fn with_bare_node_specifiers(mut self, enabled: bool) -> Self {
+        self.bare_node_specifiers = enabled;
+        self
+    }
+
+    /// Opts in to confined local CommonJS execution strictly inside `dir`.
+    ///
+    /// Defaults to `None`. User scripts stay ESM. `run_cjs_file` and
+    /// `createRequire` for paths inside `dir` use the shared CommonJS runtime.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn with_local_cjs_root(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.local_cjs_root = Some(dir.into());
         self
     }
 
@@ -723,6 +767,11 @@ impl Runtime {
             #[cfg(feature = "npm")]
             options.npm,
             options.node_compat,
+            #[cfg(feature = "npm")]
+            options.npm_cjs,
+            options.bare_node_specifiers,
+            #[cfg(not(target_arch = "wasm32"))]
+            options.local_cjs_root,
             host_config,
         )
     }
@@ -857,6 +906,11 @@ impl Runtime {
             #[cfg(feature = "npm")]
             options.npm,
             options.node_compat,
+            #[cfg(feature = "npm")]
+            options.npm_cjs,
+            options.bare_node_specifiers,
+            #[cfg(not(target_arch = "wasm32"))]
+            options.local_cjs_root,
             host_config,
         )
     }
@@ -898,6 +952,15 @@ impl Runtime {
             None,
             None,
             true,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            Rc::new(
+                crate::npm_cjs::NpmCjsPolicy::new(
+                    #[cfg(feature = "npm")]
+                    None,
+                    None,
+                )
+                .map_err(Error::NativeBuiltins)?,
+            ),
             HostRuntimeConfig::default(),
         )
     }
@@ -918,29 +981,58 @@ impl Runtime {
         import_resolver: Option<ImportResolver>,
         #[cfg(feature = "npm")] npm_options: NpmOptions,
         node_compat: bool,
+        #[cfg(feature = "npm")] npm_cjs: bool,
+        bare_node_specifiers: bool,
+        #[cfg(not(target_arch = "wasm32"))] local_cjs_root: Option<std::path::PathBuf>,
         host_config: HostRuntimeConfig,
     ) -> Result<Self, Error> {
         let host_table = HostModuleTable::from_modules(&host_config.host_modules);
         #[cfg(feature = "npm")]
-        let files = Rc::new(
-            FileModuleLoader::with_npm(
+        let files = {
+            let mut loader = FileModuleLoader::with_npm(
                 remote.clone(),
                 remote_cache_dir,
                 import_resolver,
                 npm_options,
             )
             .with_node_compat(node_compat)
-            .with_host_modules(host_table),
-        );
+            .with_host_modules(host_table)
+            .with_bare_node_specifiers(bare_node_specifiers && node_compat);
+            loader.set_npm_cjs(npm_cjs && node_compat);
+            Rc::new(loader)
+        };
         #[cfg(not(feature = "npm"))]
         let files = {
             let _ = remote_cache_dir;
             Rc::new(
                 FileModuleLoader::new(remote.clone(), import_resolver)
                     .with_node_compat(node_compat)
-                    .with_host_modules(host_table),
+                    .with_host_modules(host_table)
+                    .with_bare_node_specifiers(bare_node_specifiers && node_compat),
             )
         };
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let cjs_policy = {
+            #[cfg(feature = "npm")]
+            let npm = Some(files.npm_handle());
+            #[cfg(not(feature = "npm"))]
+            let _ = node_compat;
+            let policy = Rc::new(
+                crate::npm_cjs::NpmCjsPolicy::new(
+                    #[cfg(feature = "npm")]
+                    npm,
+                    local_cjs_root,
+                )
+                .map_err(Error::NativeBuiltins)?,
+            );
+            #[cfg(feature = "npm")]
+            files.set_cjs_minted(policy.minted_handle());
+            policy
+        };
+        #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
+        let _ = bare_node_specifiers;
+        #[cfg(all(not(feature = "npm"), not(target_arch = "wasm32")))]
+        let _ = local_cjs_root;
         let module_loader: Rc<dyn deno_core::ModuleLoader> = match remote.clone() {
             Some(remote_client) => Rc::new(JsrModuleLoader::new(
                 Rc::new(RemoteRegistry::new(remote_client)),
@@ -956,11 +1048,14 @@ impl Runtime {
             Some(files),
             remote,
             node_compat,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            cjs_policy,
             host_config,
         )
     }
 
     /// Builds the runtimes, isolate, extensions, and shims.
+    #[allow(clippy::too_many_arguments)]
     fn assemble(
         console: String,
         builtins: String,
@@ -968,6 +1063,9 @@ impl Runtime {
         loader: Option<Rc<FileModuleLoader>>,
         remote: Option<RemoteClient>,
         node_compat: bool,
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))] cjs_policy: Rc<
+            crate::npm_cjs::NpmCjsPolicy,
+        >,
         host_config: HostRuntimeConfig,
     ) -> Result<Self, Error> {
         let mut driver_builder = tokio::runtime::Builder::new_multi_thread();
@@ -1142,6 +1240,8 @@ impl Runtime {
                 host_config.marshal_limits,
             ));
             state.put(callbacks.clone());
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            state.put(Rc::clone(&cjs_policy));
         }
         js.v8_isolate().set_slot(callbacks);
         if host_config.memory_limit.is_some() {
@@ -1191,7 +1291,12 @@ impl Runtime {
             host_reg_result?;
             #[cfg(feature = "node-compat")]
             if node_compat {
-                crate::node_compat::install(js, exit_state).map_err(Error::NativeBuiltins)?;
+                #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+                let enable_cjs = cjs_should_install(&cjs_policy);
+                #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
+                let enable_cjs = false;
+                crate::node_compat::install(js, exit_state, enable_cjs)
+                    .map_err(Error::NativeBuiltins)?;
             }
             Ok(())
         })();
@@ -1263,6 +1368,80 @@ impl Runtime {
             .block_on(run_entry(js, lifecycle, path.as_ref()))
             .map_err(|error| redact_error(error, redactions.as_ref()));
         handle_unit_run_result(js, exit_state, oom_flag, res)
+    }
+
+    /// Executes a local CommonJS file inside the opted-in `local_cjs_root`.
+    ///
+    /// The file must canonicalize strictly inside that root. Relative `require`,
+    /// JSON, and shipped `node:` builtins stay confined. This does not wrap user
+    /// ESM entrypoints and does not install `Buffer` or `process` on `globalThis`.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    pub fn run_cjs_file(&mut self, path: &Path) -> Result<(), Error> {
+        self.check_ready_for_single_shot()?;
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(Error::BlockingInAsyncContext);
+        }
+        self.run_cjs_file_inner(path)
+    }
+
+    /// Asynchronous counterpart of [`Runtime::run_cjs_file`].
+    ///
+    /// Does not call the blocking entrypoint, so it can run inside an active
+    /// Tokio runtime. Containment is checked before the runtime is consumed.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    pub async fn run_cjs_file_async(&mut self, path: &Path) -> Result<(), Error> {
+        self.check_ready_for_single_shot()?;
+        self.run_cjs_file_inner(path)
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    fn run_cjs_file_inner(&mut self, path: &Path) -> Result<(), Error> {
+        let path_buf = path.to_path_buf();
+        self.validate_local_cjs_entry(&path_buf)?;
+        self.lifecycle = LifecycleState::SingleShotConsumed;
+        let js = self.js.as_mut().expect("the isolate is present until Drop");
+        crate::npm_cjs::call_run_local_cjs_file(js, &path_buf.to_string_lossy()).map_err(|reason| {
+            Error::UnsupportedEntry {
+                path: path_buf,
+                reason,
+            }
+        })
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    fn validate_local_cjs_entry(&self, path: &Path) -> Result<(), Error> {
+        let js = self.js.as_ref().expect("the isolate is present until Drop");
+        let state = js.op_state();
+        let state = state.borrow();
+        let Some(policy) = state.try_borrow::<Rc<crate::npm_cjs::NpmCjsPolicy>>() else {
+            return Err(Error::UnsupportedEntry {
+                path: path.to_path_buf(),
+                reason: "local CommonJS is not enabled".to_owned(),
+            });
+        };
+        let Some(root) = policy.local_root.as_ref() else {
+            return Err(Error::UnsupportedEntry {
+                path: path.to_path_buf(),
+                reason: "local CommonJS is not enabled".to_owned(),
+            });
+        };
+        let open = vaeljs_node_core::cjs_local::LocalCjsRoot::open(root).map_err(|err| {
+            Error::UnsupportedEntry {
+                path: path.to_path_buf(),
+                reason: err.message,
+            }
+        })?;
+        match open.gate(&path.to_string_lossy()) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(Error::UnsupportedEntry {
+                path: path.to_path_buf(),
+                reason: "require() path escaped the confined local CommonJS root".to_owned(),
+            }),
+            Err(err) => Err(Error::UnsupportedEntry {
+                path: path.to_path_buf(),
+                reason: err.message,
+            }),
+        }
     }
 
     /// Runs one remote entry module to completion and blocks until it finishes.
@@ -2293,6 +2472,15 @@ fn prepare_url_entry(remote: &RemoteClient, url: &str) -> Result<PreparedEntry, 
         found: fetched.final_url,
         code: source,
     })
+}
+
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+fn cjs_should_install(policy: &crate::npm_cjs::NpmCjsPolicy) -> bool {
+    #[cfg(feature = "npm")]
+    let npm_cjs = policy.npm.as_ref().is_some_and(|npm| npm.npm_cjs());
+    #[cfg(not(feature = "npm"))]
+    let npm_cjs = false;
+    policy.local_root.is_some() || npm_cjs
 }
 
 #[cfg(test)]

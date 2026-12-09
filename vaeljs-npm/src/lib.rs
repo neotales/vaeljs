@@ -20,7 +20,10 @@
 //! - **ESM by default:** [`exports::ACTIVE_CONDITIONS`] stay `["import", "default"]`
 //!   in manifest key order. [`ResolveMode::EsmOnly`] still classifies every file
 //!   with [`vaeljs_module_policy::package_module_format`]. Confined CommonJS is a
-//!   separate [`ResolveMode`] and never reads the host filesystem.
+//!   separate [`ResolveMode`] and never reads the host filesystem. On
+//!   `CjsRequire`, bare Node built-in names take precedence over a declared
+//!   dependency of the same name (Node and spec §4.2). On `npm://` ESM `import`,
+//!   declared package dependencies take precedence over bare Node names.
 //!
 //! # Example
 //!

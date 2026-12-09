@@ -1783,6 +1783,7 @@ fn expected_help() -> String {
   --no-allow-remote
                    force remote loading off, overriding VAELJS_ALLOW_REMOTE
   --no-npm         disable npm: and package.json module resolution
+  --no-npm-cjs     keep npm: ESM loading but reject CommonJS package files
   --frozen-lockfile
                    refuse npm resolutions not pinned in vael.lock
   --offline        refuse network fetches; serve npm packages strictly from CAS";
@@ -1800,7 +1801,8 @@ specifiers, `package.json` dependencies/`#imports`, and `vael.lock` resolve
 without `node_modules` or install scripts via the verified CAS cache
 (offline by default; use `--allow-remote` to fetch missing packages,
 `--frozen-lockfile` to require `vael.lock`, `--offline` to forbid network, or
-`--no-npm` to disable). Local modules discover";
+`--no-npm` to disable, or `--no-npm-cjs` to keep ESM packages and reject
+CommonJS files). Local modules discover";
     #[cfg(not(feature = "npm"))]
     let npm_summary = "\
 user cache. JSR metadata and files use the same HTTPS limits and cache. npm:

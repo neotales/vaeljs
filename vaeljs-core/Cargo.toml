@@ -118,7 +118,10 @@ node-compat = [
     "dep:webpki-roots",
 ]
 # Opt-outable `npm:` and `package.json` CAS-backed module resolution.
-npm = ["dep:vaeljs-npm"]
+npm = ["dep:vaeljs-npm", "cjs-exports"]
+# Static CommonJS named-export walk. Facade rendering does not need it, so
+# `--no-default-features` still compiles with default-only facades.
+cjs-exports = ["vaeljs-module-policy/cjs-exports"]
 # Test-only fault injection for the peer-close reply branch. Never enabled by a
 # normal build; `vaeljs` enables it only for its own dev/test targets.
 test-support = ["vaeljs-remote/test-support", "vaeljs-std/test-support"]

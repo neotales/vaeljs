@@ -662,6 +662,11 @@ pub struct RuntimeOptions {
     #[cfg(feature = "npm")]
     npm: NpmOptions,
     node_compat: bool,
+    #[cfg(feature = "npm")]
+    npm_cjs: bool,
+    bare_node_specifiers: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    local_cjs_root: Option<PathBuf>,
     stdout: Option<StdoutSink>,
     stderr: Option<StdoutSink>,
     memory_limit: Option<usize>,
@@ -701,6 +706,11 @@ impl RuntimeOptions {
             #[cfg(feature = "npm")]
             npm: NpmOptions::default(),
             node_compat: true,
+            #[cfg(feature = "npm")]
+            npm_cjs: true,
+            bare_node_specifiers: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            local_cjs_root: None,
             stdout: None,
             stderr: None,
             memory_limit: None,
@@ -827,6 +837,35 @@ impl RuntimeOptions {
     /// the `node-compat` Cargo feature is compiled in.
     pub fn with_node_compat(mut self, enabled: bool) -> Self {
         self.node_compat = enabled;
+        self
+    }
+
+    /// Enables or disables CommonJS evaluation inside `npm:`.
+    ///
+    /// Defaults to `true` when the `npm` feature is enabled. This does not allow
+    /// user-script CommonJS.
+    #[cfg(feature = "npm")]
+    #[must_use]
+    pub fn with_npm_cjs(mut self, enabled: bool) -> Self {
+        self.npm_cjs = enabled;
+        self
+    }
+
+    /// When `true` and `node-compat` is enabled, local modules may resolve bare
+    /// shipped Node builtin names such as `"fs"` to `node:fs`.
+    ///
+    /// Defaults to `false`. This is the Phase 2b embedder hook.
+    #[must_use]
+    pub fn with_bare_node_specifiers(mut self, enabled: bool) -> Self {
+        self.bare_node_specifiers = enabled;
+        self
+    }
+
+    /// Opts in to confined local CommonJS execution strictly inside `dir`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn with_local_cjs_root(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.local_cjs_root = Some(dir.into());
         self
     }
 
@@ -1192,6 +1231,11 @@ impl Runtime {
             #[cfg(feature = "npm")]
             options.npm,
             options.node_compat,
+            #[cfg(feature = "npm")]
+            options.npm_cjs,
+            options.bare_node_specifiers,
+            #[cfg(not(target_arch = "wasm32"))]
+            options.local_cjs_root,
             options.stdout,
             options.stderr,
             options.memory_limit,
@@ -1326,6 +1370,11 @@ impl Runtime {
             #[cfg(feature = "npm")]
             options.npm,
             options.node_compat,
+            #[cfg(feature = "npm")]
+            options.npm_cjs,
+            options.bare_node_specifiers,
+            #[cfg(not(target_arch = "wasm32"))]
+            options.local_cjs_root,
             options.stdout,
             options.stderr,
             options.memory_limit,
@@ -1362,6 +1411,9 @@ impl Runtime {
         #[cfg(feature = "remote")] remote_cache_dir: Option<PathBuf>,
         #[cfg(feature = "npm")] npm_options: NpmOptions,
         node_compat: bool,
+        #[cfg(feature = "npm")] npm_cjs: bool,
+        bare_node_specifiers: bool,
+        #[cfg(not(target_arch = "wasm32"))] local_cjs_root: Option<PathBuf>,
         stdout: Option<StdoutSink>,
         stderr: Option<StdoutSink>,
         memory_limit: Option<usize>,
@@ -1404,17 +1456,32 @@ impl Runtime {
                 .map(|resolver| resolver.root_dir().to_path_buf());
             #[cfg(not(feature = "manifest"))]
             let manifest_root = None;
-            Rc::new(NpmLoader::new(
-                npm_options,
-                remote_client,
-                remote_cache_dir,
-                manifest_root,
-            ))
+            let mut loader =
+                NpmLoader::new(npm_options, remote_client, remote_cache_dir, manifest_root);
+            loader.set_npm_cjs(npm_cjs && node_compat);
+            Rc::new(loader)
         };
         #[cfg(all(feature = "remote", not(feature = "npm")))]
         let _ = remote_cache_dir;
 
-        let resolver = FileResolver::new(
+        #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+        let npm_for_cjs = Rc::clone(&npm);
+        #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
+        let _ = local_cjs_root;
+        #[cfg(all(
+            not(feature = "npm"),
+            feature = "node-compat",
+            not(target_arch = "wasm32")
+        ))]
+        let _ = local_cjs_root;
+
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let cjs_runtime_referrer = Rc::new(RefCell::new(None));
+        #[cfg_attr(
+            not(all(feature = "node-compat", not(target_arch = "wasm32"))),
+            allow(unused_mut)
+        )]
+        let mut resolver = FileResolver::new(
             #[cfg(feature = "manifest")]
             import_resolver,
             #[cfg(feature = "remote")]
@@ -1425,8 +1492,15 @@ impl Runtime {
             virtual_fs.as_ref().map(Rc::clone),
             node_compat,
             host_table.clone(),
-        );
-        let loader = FileLoader::new(
+        )
+        .with_bare_node_specifiers(bare_node_specifiers && node_compat);
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        resolver.set_cjs_runtime_referrer(Rc::clone(&cjs_runtime_referrer));
+        #[cfg_attr(
+            not(all(feature = "node-compat", not(target_arch = "wasm32"))),
+            allow(unused_mut)
+        )]
+        let mut loader = FileLoader::new(
             #[cfg(feature = "remote")]
             remote.as_ref().map(Rc::clone),
             #[cfg(feature = "npm")]
@@ -1437,6 +1511,8 @@ impl Runtime {
             max_ts_file_bytes,
             host_table.clone(),
         );
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        loader.set_cjs_runtime_referrer(cjs_runtime_referrer);
 
         let oom_flag = Arc::new(AtomicBool::new(false));
         let runtime = if let Some(limit) = memory_limit {
@@ -1572,7 +1648,55 @@ impl Runtime {
                         stdout.clone(),
                         stderr.clone(),
                         force_tty,
+                        {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                local_cjs_root.is_some() || {
+                                    #[cfg(feature = "npm")]
+                                    {
+                                        npm_for_cjs.npm_cjs()
+                                    }
+                                    #[cfg(not(feature = "npm"))]
+                                    {
+                                        false
+                                    }
+                                }
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                false
+                            }
+                        },
                     )?;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        #[cfg(feature = "npm")]
+                        let npm_handle = Some(Rc::clone(&npm_for_cjs));
+                        #[cfg(not(feature = "npm"))]
+                        let npm_handle: Option<Rc<()>> = None;
+                        let _ = &npm_handle;
+                        let policy = Rc::new(crate::npm_cjs::NpmCjsPolicy::new(
+                            #[cfg(feature = "npm")]
+                            npm_handle.clone(),
+                            local_cjs_root.clone(),
+                        ));
+                        #[cfg(feature = "npm")]
+                        let enable_cjs = local_cjs_root.is_some() || npm_for_cjs.npm_cjs();
+                        #[cfg(not(feature = "npm"))]
+                        let enable_cjs = local_cjs_root.is_some();
+                        if enable_cjs {
+                            let get_builtin: Function =
+                                crate::node_compat::process_get_builtin(&ctx)?;
+                            let runtime =
+                                crate::npm_cjs::instantiate(&ctx, Rc::clone(&policy), get_builtin)?;
+                            ctx.store_userdata(crate::npm_cjs::NpmCjsRuntime {
+                                object: Persistent::save(&ctx, runtime),
+                                policy: Rc::clone(&policy),
+                            })
+                            .map_err(|_| rquickjs::Error::Unknown)?;
+                            let _ = policy;
+                        }
+                    }
                 }
                 #[cfg(not(feature = "node-compat"))]
                 let _ = node_compat;
@@ -1947,6 +2071,67 @@ impl Runtime {
     /// Calling inside an active Tokio runtime (when `tokio-reactor` is enabled)
     /// returns [`Error::BlockingInAsyncContext`]; use [`Runtime::run_file_async`]
     /// there.
+    /// Executes a local CommonJS file inside the opted-in `local_cjs_root`.
+    ///
+    /// The file must canonicalize strictly inside that root. This does not wrap
+    /// user ESM entrypoints and does not install `Buffer` or `process` on
+    /// `globalThis`.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    pub fn run_cjs_file(&mut self, path: &Path) -> Result<(), Error> {
+        self.check_ready_for_single_shot()?;
+        self.check_not_in_tokio()?;
+        let path = path.to_path_buf();
+        self.validate_local_cjs_entry(&path)?;
+        self.lifecycle = LifecycleState::SingleShotConsumed;
+        let context = self.context.as_ref().expect("the context is present");
+        let result = context.with(|ctx| -> rquickjs::Result<()> {
+            let state = ctx
+                .userdata::<crate::npm_cjs::NpmCjsRuntime>()
+                .ok_or(rquickjs::Error::Unknown)?;
+            let runtime = state.object.clone().restore(&ctx)?;
+            let func: Function = runtime.get("runLocalCjsFile")?;
+            let _: Value = func.call((path.to_string_lossy().into_owned(),))?;
+            Ok(())
+        });
+        result.map_err(|error| Error::UnsupportedEntry {
+            path,
+            reason: error.to_string(),
+        })
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    fn validate_local_cjs_entry(&self, path: &Path) -> Result<(), Error> {
+        let context = self.context.as_ref().expect("the context is present");
+        let gate = context.with(|ctx| -> Result<bool, String> {
+            let state = ctx
+                .userdata::<crate::npm_cjs::NpmCjsRuntime>()
+                .ok_or_else(|| "local CommonJS is not enabled".to_owned())?;
+            let Some(root) = state.policy.local_root.as_ref() else {
+                return Err("local CommonJS is not enabled".to_owned());
+            };
+            let open =
+                vaeljs_node_core::cjs_local::LocalCjsRoot::open(root).map_err(|err| err.message)?;
+            match open.gate(&path.to_string_lossy()) {
+                Ok(Some(_)) => Ok(true),
+                Ok(None) => {
+                    Err("require() path escaped the confined local CommonJS root".to_owned())
+                }
+                Err(err) => Err(err.message),
+            }
+        });
+        match gate {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Error::UnsupportedEntry {
+                path: path.to_path_buf(),
+                reason: "require() path escaped the confined local CommonJS root".to_owned(),
+            }),
+            Err(reason) => Err(Error::UnsupportedEntry {
+                path: path.to_path_buf(),
+                reason,
+            }),
+        }
+    }
+
     pub fn run_file(&mut self, path: impl AsRef<Path>) -> Result<(), Error> {
         self.check_ready_for_single_shot()?;
         self.check_not_in_tokio()?;
