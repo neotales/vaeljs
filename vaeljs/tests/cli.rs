@@ -4563,7 +4563,8 @@ mod npm_cli_tests {
     use sha2::{Digest, Sha512};
     use std::collections::BTreeMap;
     use vaeljs_npm::{
-        CasStore, DEFAULT_REGISTRY_ORIGIN, LockedPackage, Lockfile, NpmLimits, TarballIngestor,
+        CasStore, DEFAULT_REGISTRY_ORIGIN, LOCKFILE_VERSION_V2, LockedEcosystemDependencies,
+        LockedFile, LockedJsrPackage, LockedPackage, Lockfile, NpmLimits, TarballIngestor,
     };
 
     fn tar_header(name: &str, typeflag: u8, size: usize) -> [u8; 512] {
@@ -5136,6 +5137,46 @@ test("ancestor vael.jsonc npm exact and prefix subpath", async () => {
 
         // 4. Pre-seed remote cache in `XDG_CACHE_HOME` and verify `--allow-remote`
         // executes all 4 schemes from ancestor `vael.jsonc` in both `vjs` and `vjs test`.
+        // `--allow-remote --offline` loads a pinned import-map `jsr:` target from
+        // vael.lock and the CAS. The gate checks above still see an unpinned
+        // `jsr:` import and must fail without `--allow-remote`.
+        lock.version = LOCKFILE_VERSION_V2;
+        let mod_stored = cas.write_verified(jsr_mod_bytes).unwrap();
+        let sub_stored = cas.write_verified(jsr_sub_bytes).unwrap();
+        let mut jsr_files = BTreeMap::new();
+        jsr_files.insert(
+            "/mod.ts".to_owned(),
+            LockedFile {
+                size: mod_stored.size,
+                sha256: mod_stored.sha256,
+            },
+        );
+        jsr_files.insert(
+            "/sub.ts".to_owned(),
+            LockedFile {
+                size: sub_stored.size,
+                sha256: sub_stored.sha256,
+            },
+        );
+        let mut jsr_exports = BTreeMap::new();
+        jsr_exports.insert(".".to_owned(), "./mod.ts".to_owned());
+        jsr_exports.insert("./sub".to_owned(), "./sub.ts".to_owned());
+        lock.jsr.packages.insert(
+            "@demo/pkg@1.0.0".to_owned(),
+            LockedJsrPackage {
+                version: "1.0.0".to_owned(),
+                meta_sha256: sha256_hex(b"@demo/pkg meta"),
+                version_meta_sha256: sha256_hex(b"@demo/pkg@1.0.0 meta"),
+                exports: jsr_exports,
+                files: jsr_files,
+                dependencies: LockedEcosystemDependencies::default(),
+            },
+        );
+        lock.jsr
+            .specifiers
+            .insert("@demo/pkg@^1.0.0".to_owned(), "@demo/pkg@1.0.0".to_owned());
+        lock.write_atomic(&project.path("vael.lock")).unwrap();
+
         let seed_script = project.write(
             "apps/nested/sub/seed_all_schemes.ts",
             r#"

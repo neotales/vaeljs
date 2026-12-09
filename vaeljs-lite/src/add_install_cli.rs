@@ -89,7 +89,7 @@ Options:
   --offline            use only vael.lock and the cache
   -h, --help           show this help
 
-`jsr:` and `github:` are not implemented yet.
+`github:` is not implemented yet. `jsr:` is pinned in vael.lock.
 Lifecycle scripts are never executed. Nothing creates node_modules.
 
 Docs: https://vaeljs.com/cli/commands/
@@ -372,13 +372,12 @@ fn execute_add(args: &AddArgs) -> Result<vaeljs_npm::InstallReport, vaeljs_npm::
         vaeljs_npm::InstallFailure::Usage("could not resolve the working directory".to_owned())
     })?;
     let cache_root = package_cache_dir().map_err(vaeljs_npm::InstallFailure::Runtime)?;
-    let registry = build_registry(&cwd).map_err(vaeljs_npm::InstallFailure::Runtime)?;
-    let registry = if args.offline {
+    let built = if args.offline {
         None
     } else {
-        Some(registry.as_ref())
+        Some(build_clients(&cwd).map_err(vaeljs_npm::InstallFailure::Runtime)?)
     };
-    vaeljs_npm::add_packages(
+    vaeljs_npm::add_packages_with_jsr(
         &vaeljs_npm::AddOptions {
             cwd,
             config: match &args.config {
@@ -392,7 +391,10 @@ fn execute_add(args: &AddArgs) -> Result<vaeljs_npm::InstallReport, vaeljs_npm::
             specifiers: args.specifiers.clone(),
             cache_root,
         },
-        registry,
+        built.as_ref().map(|built| built.npm.as_ref()),
+        built
+            .as_ref()
+            .map(|built| &built.jsr as &dyn vaeljs_npm::JsrRegistry),
     )
 }
 
@@ -405,12 +407,12 @@ fn execute_install(
     })?;
     let cache_root = package_cache_dir().map_err(vaeljs_npm::InstallFailure::Runtime)?;
     let offline = args.offline || args.frozen_lockfile;
-    let registry = if offline {
+    let built = if offline {
         None
     } else {
-        Some(build_registry(&cwd).map_err(vaeljs_npm::InstallFailure::Runtime)?)
+        Some(build_clients(&cwd).map_err(vaeljs_npm::InstallFailure::Runtime)?)
     };
-    vaeljs_npm::install_project(
+    vaeljs_npm::install_project_with_jsr(
         &vaeljs_npm::InstallOptions {
             cwd,
             config: match &args.config {
@@ -421,7 +423,10 @@ fn execute_install(
             offline: args.offline,
             cache_root,
         },
-        registry.as_ref().map(|registry| registry.as_ref()),
+        built.as_ref().map(|built| built.npm.as_ref()),
+        built
+            .as_ref()
+            .map(|built| &built.jsr as &dyn vaeljs_npm::JsrRegistry),
     )
 }
 
@@ -445,9 +450,13 @@ fn package_cache_dir() -> Result<PathBuf, String> {
 }
 
 #[cfg(feature = "npm")]
-fn build_registry(
-    project_dir: &std::path::Path,
-) -> Result<Box<dyn vaeljs_npm::NpmRegistry>, String> {
+struct BuiltClients {
+    npm: Box<dyn vaeljs_npm::NpmRegistry>,
+    jsr: vaeljs_npm::RemoteJsrRegistry,
+}
+
+#[cfg(feature = "npm")]
+fn build_clients(project_dir: &std::path::Path) -> Result<BuiltClients, String> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
@@ -461,7 +470,9 @@ fn build_registry(
         vaeljs_npm::DEFAULT_REGISTRY_ORIGIN.to_owned()
     };
     let client = vaeljs_remote::RemoteClient::new(vaeljs_remote::RemoteOptions::new());
-    Ok(Box::new(
-        vaeljs_npm::RemoteNpmRegistry::with_client_and_npmrc(origin, client, npmrc, false),
-    ))
+    let jsr = vaeljs_npm::RemoteJsrRegistry::with_client(&client);
+    let npm = Box::new(vaeljs_npm::RemoteNpmRegistry::with_client_and_npmrc(
+        origin, client, npmrc, false,
+    ));
+    Ok(BuiltClients { npm, jsr })
 }

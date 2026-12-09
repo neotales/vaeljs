@@ -1,9 +1,10 @@
-//! `add` and `install` for `npm:` packages.
+//! `add` and `install` for `npm:` and `jsr:` packages.
 //!
 //! The orchestrator resolves, verifies, and publishes into the existing CAS,
 //! then writes `vael.lock` version 2 and, for `add` only, the manifest. It does
 //! not execute lifecycle scripts, create `node_modules`, or construct an HTTP
-//! client. Callers pass an [`NpmRegistry`], including an in-memory mock.
+//! client. Callers pass an [`NpmRegistry`] and, for `jsr:`, a [`JsrRegistry`],
+//! including in-memory mocks. `github:` stays unimplemented.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -15,9 +16,15 @@ use vaeljs_manifest::{
     Manifest, NormalizedSpecifier, PackageName as ManifestPackageName, discover_manifest,
     edit_string_member,
 };
+use vaeljs_remote::jsr::{PackageId as JsrPackageId, Specifier as JsrSpecifier};
 
 use crate::cas::{CasStore, read_bounded_regular_file, sha256_hex};
-use crate::lockfile::{LOCKFILE_NAME, LOCKFILE_VERSION_V2, Lockfile, MAX_LOCKFILE_BYTES};
+use crate::jsr_install::{
+    JsrInstallError, JsrRegistry, JsrRequest, link_npm_dependencies, resolve_jsr_graph,
+};
+use crate::lockfile::{
+    LOCKFILE_NAME, LOCKFILE_VERSION_V1, LOCKFILE_VERSION_V2, Lockfile, MAX_LOCKFILE_BYTES,
+};
 use crate::package_json::{MAX_PACKAGE_JSON_BYTES, PackageJson, TargetPlatform};
 use crate::resolver::{
     NpmGraphResolver, NpmRegistry, NpmRootRequest, ResolvedNpmGraph, ResolverError,
@@ -123,15 +130,29 @@ enum ManifestTarget {
 
 /// Adds `npm:` packages and writes `vael.lock` version 2 before the manifest.
 ///
-/// Fetch and CAS ingest finish before the project advisory lock is taken. After
-/// the lock, `vael.lock` and the manifest are re-read and compared with the
-/// pre-fetch bytes; a concurrent write aborts before either file is replaced.
-/// `jsr:` and `github:` fail before either file is replaced. A failure of any
-/// specifier leaves both files unchanged. Lifecycle scripts are audited and
-/// never executed. `registry` may be `None` when `options.offline` is set.
+/// `jsr:` requests fail because this entry point has no JSR registry. Use
+/// [`add_packages_with_jsr`] to install them. `github:` fails before either
+/// file is replaced.
 pub fn add_packages<R: NpmRegistry + ?Sized>(
     options: &AddOptions,
     registry: Option<&R>,
+) -> Result<InstallReport, InstallFailure> {
+    add_packages_with_jsr(options, registry, None)
+}
+
+/// Adds `npm:` and `jsr:` packages and writes `vael.lock` version 2 before the
+/// manifest.
+///
+/// Fetch and CAS ingest finish before the project advisory lock is taken. After
+/// the lock, `vael.lock` and the manifest are re-read and compared with the
+/// pre-fetch bytes; a concurrent write aborts before either file is replaced.
+/// `github:` fails before either file is replaced. A failure of any specifier
+/// leaves both files unchanged. Lifecycle scripts are audited and never
+/// executed. `registry` and `jsr` may be `None` when `options.offline` is set.
+pub fn add_packages_with_jsr<R: NpmRegistry + ?Sized>(
+    options: &AddOptions,
+    registry: Option<&R>,
+    jsr: Option<&dyn JsrRegistry>,
 ) -> Result<InstallReport, InstallFailure> {
     if options.specifiers.is_empty() {
         return Err(usage("`add` requires at least one package specifier"));
@@ -152,19 +173,22 @@ pub fn add_packages<R: NpmRegistry + ?Sized>(
     let lock_path = project_dir.join(LOCKFILE_NAME);
     let (mut lockfile, lock_bytes) = read_lock_snapshot(&lock_path)?;
     let graph = resolve_graph(&resolved, options.offline, registry, &cas, &mut lockfile)?;
+    let jsr_added = resolve_add_jsr(&parsed, options, jsr, &cas, &mut lockfile, registry)?;
+    reject_jsr_collisions(&resolved, &jsr_added)?;
+    reject_existing_jsr_keys(&target, &jsr_added)?;
     let _lock = acquire_project_lock(&options.cache_root, &project_dir)?;
     ensure_unchanged(&lock_path, lock_bytes.as_deref())?;
     ensure_unchanged(manifest_path(&target), manifest_snapshot(&target))?;
     lockfile.version = LOCKFILE_VERSION_V2;
     let warnings = audit_warnings(&graph);
-    let stdout = added_lines(&resolved, &target);
+    let stdout = added_lines(&resolved, &jsr_added, &target);
     let lock_json = lockfile
         .to_json_pretty()
         .map_err(|err| InstallFailure::Runtime(err.to_string()))?;
     if lock_json.as_bytes() != lock_bytes.as_deref().unwrap_or(&[]) {
         write_if_unchanged(&lock_path, lock_bytes.as_deref(), &lock_json)?;
     }
-    write_manifest(&target, &resolved, options.dev)?;
+    write_manifest(&target, &resolved, &jsr_added, options.dev)?;
     Ok(InstallReport {
         stdout,
         stderr: warnings,
@@ -173,17 +197,31 @@ pub fn add_packages<R: NpmRegistry + ?Sized>(
 
 /// Installs the npm dependencies already declared by the manifest.
 ///
-/// The manifest is never written. `jsr:` and `github:` imports fail before
-/// `vael.lock` is replaced. Fetch and CAS ingest finish before the project
-/// advisory lock is taken; a concurrent lockfile or manifest write aborts
-/// before `vael.lock` is replaced. `--frozen-lockfile` and `--offline` do not
-/// write the lockfile.
+/// `jsr:` imports fail because this entry point has no JSR registry. Use
+/// [`install_project_with_jsr`]. `github:` imports fail before `vael.lock` is
+/// replaced.
 pub fn install_project<R: NpmRegistry + ?Sized>(
     options: &InstallOptions,
     registry: Option<&R>,
 ) -> Result<InstallReport, InstallFailure> {
+    install_project_with_jsr(options, registry, None)
+}
+
+/// Installs npm and JSR dependencies already declared by the manifest.
+///
+/// The manifest is never written. `github:` imports fail before `vael.lock` is
+/// replaced. Fetch and CAS ingest finish before the project advisory lock is
+/// taken; a concurrent lockfile or manifest write aborts before `vael.lock` is
+/// replaced. `--frozen-lockfile` and `--offline` do not write the lockfile. A
+/// v1 lockfile plus a `jsr:` import fails a frozen install. A non-frozen
+/// install upgrades the file to version 2.
+pub fn install_project_with_jsr<R: NpmRegistry + ?Sized>(
+    options: &InstallOptions,
+    registry: Option<&R>,
+    jsr: Option<&dyn JsrRegistry>,
+) -> Result<InstallReport, InstallFailure> {
     let loaded = load_install_inputs(options)?;
-    if loaded.requests.is_empty() {
+    if loaded.requests.is_empty() && loaded.jsr.is_empty() {
         return Err(usage(
             "nothing to install; run vjs add or create vael.jsonc",
         ));
@@ -193,20 +231,40 @@ pub fn install_project<R: NpmRegistry + ?Sized>(
     let (mut lockfile, lock_bytes) = read_lock_snapshot(&lock_path)?;
     let frozen = options.frozen_lockfile;
     let offline = options.offline || frozen;
+    if frozen && !loaded.jsr.is_empty() && lockfile.version == LOCKFILE_VERSION_V1 {
+        return Err(InstallFailure::Runtime(
+            "frozen lockfile violation: jsr: import is not pinned in vael.lock".to_owned(),
+        ));
+    }
     let registry = if offline { None } else { registry };
-    let (graph, modified) = resolve_requests_with_lockfile(
-        &loaded.requests,
-        &mut lockfile,
+    let jsr = if offline { None } else { jsr };
+    let (modified, warnings) = if loaded.requests.is_empty() {
+        (false, String::new())
+    } else {
+        let (graph, npm_modified) = resolve_requests_with_lockfile(
+            &loaded.requests,
+            &mut lockfile,
+            &cas,
+            registry,
+            registry_origin_of(registry),
+            frozen,
+            offline,
+            NpmLimits::default(),
+            &TargetPlatform::current(),
+        )
+        .map_err(|err| map_resolve_error(err, frozen))?;
+        (npm_modified, audit_warnings(&graph))
+    };
+    let jsr_modified = resolve_install_jsr(
+        &loaded.jsr,
+        jsr,
         &cas,
+        &mut lockfile,
         registry,
-        registry_origin_of(registry),
-        frozen,
         offline,
-        NpmLimits::default(),
-        &TargetPlatform::current(),
+        frozen,
     )
-    .map_err(|err| map_resolve_error(err, frozen))?;
-    let warnings = audit_warnings(&graph);
+    .map_err(|err| map_jsr_error(err, frozen))?;
     let _lock = acquire_project_lock(&options.cache_root, &loaded.project_dir)?;
     if !frozen && !options.offline {
         ensure_unchanged(&lock_path, lock_bytes.as_deref())?;
@@ -224,7 +282,7 @@ pub fn install_project<R: NpmRegistry + ?Sized>(
         }
         let version_upgrade = lockfile.version != LOCKFILE_VERSION_V2;
         lockfile.version = LOCKFILE_VERSION_V2;
-        if modified || version_upgrade {
+        if modified || jsr_modified || version_upgrade {
             let json = lockfile
                 .to_json_pretty()
                 .map_err(|err| InstallFailure::Runtime(err.to_string()))?;
@@ -240,6 +298,7 @@ pub fn install_project<R: NpmRegistry + ?Sized>(
 struct InstallInputs {
     project_dir: PathBuf,
     requests: Vec<NpmRootRequest>,
+    jsr: Vec<JsrRequest>,
     /// `vael.jsonc` bytes read before fetch, when that file exists.
     vael_text: Option<String>,
     /// `package.json` bytes read before fetch, when that file exists.
@@ -249,8 +308,16 @@ struct InstallInputs {
 fn load_install_inputs(options: &InstallOptions) -> Result<InstallInputs, InstallFailure> {
     let (project_dir, vael_text, package_text) = locate_install_files(options)?;
     let mut vael_requests: Vec<(String, String, String)> = Vec::new();
+    let mut jsr_requests = Vec::new();
     if let Some(text) = &vael_text {
         let manifest = Manifest::parse(text).map_err(|err| usage(err.to_string()))?;
+        if manifest
+            .imports
+            .iter()
+            .any(|(_, spec)| matches!(spec, NormalizedSpecifier::Gh(_)))
+        {
+            return Err(usage("`github:` install is not implemented"));
+        }
         for (key, spec) in manifest.imports.iter() {
             match spec {
                 NormalizedSpecifier::Npm(npm) => {
@@ -260,8 +327,15 @@ fn load_install_inputs(options: &InstallOptions) -> Result<InstallInputs, Instal
                         npm.version().to_owned(),
                     ));
                 }
-                NormalizedSpecifier::Jsr(_) => {
-                    return Err(usage("`jsr:` install is not implemented"));
+                NormalizedSpecifier::Jsr(jsr) => {
+                    let parsed = JsrSpecifier::parse(&jsr.canonical())
+                        .map_err(|err| usage(err.to_string()))?;
+                    let explicit = parsed.constraint.raw.clone().ok_or_else(|| {
+                        usage(format!(
+                            "import key `{key}` maps to a jsr: specifier with no version"
+                        ))
+                    })?;
+                    jsr_requests.push((key.to_owned(), jsr.canonical(), parsed.package, explicit));
                 }
                 NormalizedSpecifier::Gh(_) => {
                     return Err(usage("`github:` install is not implemented"));
@@ -285,6 +359,13 @@ fn load_install_inputs(options: &InstallOptions) -> Result<InstallInputs, Instal
                     "import key `{key}` maps to `npm:{vael_name}@{vael_range}` in vael.jsonc and `{pkg_range}` in package.json"
                 )));
             }
+        }
+    }
+    for (key, canonical, _, _) in &jsr_requests {
+        if let Some((_, pkg_range, _)) = package_requests.iter().find(|(name, _, _)| name == key) {
+            return Err(usage(format!(
+                "import key `{key}` maps to `{canonical}` in vael.jsonc and `{pkg_range}` in package.json"
+            )));
         }
     }
     let mut requests = Vec::new();
@@ -320,9 +401,17 @@ fn load_install_inputs(options: &InstallOptions) -> Result<InstallInputs, Instal
             optional: *optional,
         });
     }
+    let jsr = jsr_requests
+        .into_iter()
+        .map(|(_, _, package, explicit)| JsrRequest {
+            package,
+            explicit: Some(explicit),
+        })
+        .collect();
     Ok(InstallInputs {
         project_dir,
         requests,
+        jsr,
         vael_text,
         package_text,
     })
@@ -423,6 +512,10 @@ enum AddKind {
         name: PackageName,
         explicit: Option<String>,
     },
+    Jsr {
+        package: JsrPackageId,
+        explicit: Option<String>,
+    },
     NotImplemented {
         scheme: &'static str,
     },
@@ -456,7 +549,14 @@ fn parse_one_specifier(raw: &str) -> Result<AddKind, InstallFailure> {
         if jsr_is_file(rest) {
             return Err(file_specifier());
         }
-        return Ok(AddKind::NotImplemented { scheme: "jsr:" });
+        let spec = JsrSpecifier::parse(raw).map_err(|err| usage(err.to_string()))?;
+        if spec.subpath.is_some() {
+            return Err(file_specifier());
+        }
+        return Ok(AddKind::Jsr {
+            package: spec.package,
+            explicit: spec.constraint.raw,
+        });
     }
     if let Some(rest) = raw
         .strip_prefix("github:")
@@ -527,13 +627,18 @@ fn reject_unimplemented(
     target: &ManifestTarget,
 ) -> Result<(), InstallFailure> {
     for item in parsed {
-        if let AddKind::NotImplemented { scheme } = &item.kind {
-            if matches!(target, ManifestTarget::PackageJson { .. }) {
+        match &item.kind {
+            AddKind::Jsr { .. } | AddKind::NotImplemented { .. }
+                if matches!(target, ManifestTarget::PackageJson { .. }) =>
+            {
                 return Err(usage(
                     "jsr: and github: dependencies require vael.jsonc imports.\nThis directory has package.json and no vael.jsonc.\nvjs add will not create vael.jsonc beside package.json, and will not write\njsr: or github: into package.json. Create vael.jsonc, then re-run add.",
                 ));
             }
-            return Err(usage(format!("`{scheme}` add is not implemented")));
+            AddKind::NotImplemented { scheme } => {
+                return Err(usage(format!("`{scheme}` add is not implemented")));
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -915,17 +1020,28 @@ fn reject_existing_keys(
 fn write_manifest(
     target: &ManifestTarget,
     adds: &[NpmAdd],
+    jsr: &[crate::jsr_install::ResolvedJsrAdd],
     dev: bool,
 ) -> Result<(), InstallFailure> {
     match target {
         ManifestTarget::CreateVael { path, name } => {
-            let body = render_created_manifest(name, adds);
+            let body = render_created_manifest(name, adds, jsr);
             Manifest::parse(&body).map_err(|err| usage(err.to_string()))?;
             write_if_unchanged(path, None, &body)
         }
         ManifestTarget::Vael { path, text } => {
             let mut current = text.clone();
             for add in adds {
+                current = edit_string_member(
+                    &current,
+                    &["imports"],
+                    &add.import_key,
+                    &add.stored_value,
+                    true,
+                )
+                .map_err(|err| usage(err.to_string()))?;
+            }
+            for add in jsr {
                 current = edit_string_member(
                     &current,
                     &["imports"],
@@ -966,25 +1082,41 @@ fn write_manifest(
     }
 }
 
-fn render_created_manifest(name: &str, adds: &[NpmAdd]) -> String {
+fn render_created_manifest(
+    name: &str,
+    adds: &[NpmAdd],
+    jsr: &[crate::jsr_install::ResolvedJsrAdd],
+) -> String {
     let name = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_owned());
-    let mut imports = String::new();
-    let mut seen = BTreeMap::<&str, &NpmAdd>::new();
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    let mut seen = BTreeMap::<&str, ()>::new();
     for add in adds {
-        seen.entry(add.import_key.as_str()).or_insert(add);
+        if seen.insert(add.import_key.as_str(), ()).is_none() {
+            pairs.push((add.import_key.as_str(), add.stored_value.as_str()));
+        }
     }
-    for (index, add) in seen.values().enumerate() {
+    for add in jsr {
+        if seen.insert(add.import_key.as_str(), ()).is_none() {
+            pairs.push((add.import_key.as_str(), add.stored_value.as_str()));
+        }
+    }
+    let mut imports = String::new();
+    for (index, (key, value)) in pairs.iter().enumerate() {
         if index > 0 {
             imports.push_str(",\n");
         }
-        let key = serde_json::to_string(&add.import_key).unwrap_or_else(|_| "\"\"".to_owned());
-        let value = serde_json::to_string(&add.stored_value).unwrap_or_else(|_| "\"\"".to_owned());
+        let key = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_owned());
+        let value = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned());
         imports.push_str(&format!("    {key}: {value}"));
     }
     format!("{{\n  \"name\": {name},\n  \"imports\": {{\n{imports}\n  }}\n}}\n")
 }
 
-fn added_lines(adds: &[NpmAdd], target: &ManifestTarget) -> String {
+fn added_lines(
+    adds: &[NpmAdd],
+    jsr: &[crate::jsr_install::ResolvedJsrAdd],
+    target: &ManifestTarget,
+) -> String {
     let mut lines = Vec::new();
     let mut seen = BTreeMap::<&str, ()>::new();
     for add in adds {
@@ -1000,6 +1132,15 @@ fn added_lines(adds: &[NpmAdd], target: &ManifestTarget) -> String {
         lines.push(format!(
             "added {label} -> {} ({})",
             add.stored_value, add.resolved
+        ));
+    }
+    for add in jsr {
+        if seen.insert(add.import_key.as_str(), ()).is_some() {
+            continue;
+        }
+        lines.push(format!(
+            "added {} -> {} ({})",
+            add.import_key, add.stored_value, add.resolved_version
         ));
     }
     let mut out = lines.join("\n");
@@ -1035,6 +1176,156 @@ fn registry_origin_of<R: NpmRegistry + ?Sized>(registry: Option<&R>) -> &str {
     registry
         .map(NpmRegistry::registry_origin)
         .unwrap_or(crate::resolver::DEFAULT_REGISTRY_ORIGIN)
+}
+
+fn resolve_add_jsr<R: NpmRegistry + ?Sized>(
+    parsed: &[ParsedAdd],
+    options: &AddOptions,
+    jsr: Option<&dyn JsrRegistry>,
+    cas: &CasStore,
+    lockfile: &mut Lockfile,
+    npm: Option<&R>,
+) -> Result<Vec<crate::jsr_install::ResolvedJsrAdd>, InstallFailure> {
+    let mut requests = Vec::new();
+    for item in parsed {
+        if let AddKind::Jsr { package, explicit } = &item.kind {
+            requests.push(JsrRequest {
+                package: package.clone(),
+                explicit: explicit.clone(),
+            });
+        }
+    }
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let output = resolve_jsr_graph(&requests, lockfile, cas, jsr, options.offline)
+        .map_err(|err| map_jsr_error(err, false))?;
+    if !output.npm_requests.is_empty() {
+        resolve_npm_requests(
+            &output.npm_requests,
+            options.offline,
+            npm,
+            cas,
+            lockfile,
+            false,
+        )?;
+        link_npm_dependencies(lockfile, &output.npm_links)
+            .map_err(|err| InstallFailure::Runtime(err.to_string()))?;
+    }
+    let mut added = output.added;
+    if let Some(name) = &options.name {
+        validate_import_key(name)?;
+        for add in &mut added {
+            add.import_key = name.clone();
+        }
+    }
+    Ok(added)
+}
+
+fn resolve_install_jsr<R: NpmRegistry + ?Sized>(
+    requests: &[JsrRequest],
+    jsr: Option<&dyn JsrRegistry>,
+    cas: &CasStore,
+    lockfile: &mut Lockfile,
+    npm: Option<&R>,
+    offline: bool,
+    frozen: bool,
+) -> Result<bool, JsrInstallError> {
+    if requests.is_empty() {
+        return Ok(false);
+    }
+    let before = lockfile
+        .to_json_pretty()
+        .map_err(|err| JsrInstallError::Other(err.to_string()))?;
+    let output = resolve_jsr_graph(requests, lockfile, cas, jsr, offline)?;
+    if !output.npm_requests.is_empty() {
+        resolve_npm_requests(&output.npm_requests, offline, npm, cas, lockfile, frozen)
+            .map_err(|err| JsrInstallError::Other(err.to_string()))?;
+        link_npm_dependencies(lockfile, &output.npm_links)?;
+    }
+    let after = lockfile
+        .to_json_pretty()
+        .map_err(|err| JsrInstallError::Other(err.to_string()))?;
+    Ok(before != after)
+}
+
+fn resolve_npm_requests<R: NpmRegistry + ?Sized>(
+    requests: &[crate::resolver::NpmRootRequest],
+    offline: bool,
+    registry: Option<&R>,
+    cas: &CasStore,
+    lockfile: &mut Lockfile,
+    frozen: bool,
+) -> Result<(), InstallFailure> {
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let registry = if offline { None } else { registry };
+    resolve_requests_with_lockfile(
+        requests,
+        lockfile,
+        cas,
+        registry,
+        registry_origin_of(registry),
+        frozen,
+        offline,
+        NpmLimits::default(),
+        &TargetPlatform::current(),
+    )
+    .map_err(|err| map_resolve_error(err, frozen))?;
+    Ok(())
+}
+
+fn reject_jsr_collisions(
+    npm: &[NpmAdd],
+    jsr: &[crate::jsr_install::ResolvedJsrAdd],
+) -> Result<(), InstallFailure> {
+    let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
+    for add in npm {
+        seen.insert(add.import_key.as_str(), add.stored_value.as_str());
+    }
+    for add in jsr {
+        if let Some(previous) = seen.insert(add.import_key.as_str(), add.stored_value.as_str())
+            && previous != add.stored_value
+        {
+            return Err(usage(format!(
+                "import key `{}` was requested twice with different targets",
+                add.import_key
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn reject_existing_jsr_keys(
+    target: &ManifestTarget,
+    jsr: &[crate::jsr_install::ResolvedJsrAdd],
+) -> Result<(), InstallFailure> {
+    let ManifestTarget::Vael { text, .. } = target else {
+        return Ok(());
+    };
+    let manifest = Manifest::parse(text).map_err(|err| usage(err.to_string()))?;
+    for add in jsr {
+        if let Some(existing) = manifest.imports.get(&add.import_key) {
+            let current = existing.canonical();
+            if current != add.stored_value {
+                return Err(usage(format!(
+                    "import key `{}` already maps to `{current}`; refusing to replace it",
+                    add.import_key
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn map_jsr_error(err: JsrInstallError, frozen: bool) -> InstallFailure {
+    let message = err.to_string();
+    if frozen && !message.starts_with("frozen lockfile violation:") {
+        InstallFailure::Runtime(format!("frozen lockfile violation: {message}"))
+    } else {
+        InstallFailure::Runtime(message)
+    }
 }
 
 fn map_resolve_error(err: ResolverError, frozen: bool) -> InstallFailure {

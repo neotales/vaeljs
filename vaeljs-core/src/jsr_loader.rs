@@ -519,6 +519,17 @@ impl JsrModuleLoader {
         };
         let format = module_format(Path::new(module.path.as_str()))
             .map_err(|reason| self.load_failure(url, referrer, reason))?;
+        // `--offline` and `--frozen-lockfile` must not contact the registry, even
+        // when remote loading is enabled. A missing pin or a tampered CAS blob
+        // fails closed instead of refetching. A loader with no remote client
+        // still uses its injected registry.
+        #[cfg(feature = "npm")]
+        if self.files.jsr_network_blocked() {
+            let bytes = self.locked_or_refetch(url, referrer)?.ok_or_else(|| {
+                self.load_failure(url, referrer, vaeljs_npm::MISSING_PIN_MESSAGE.to_owned())
+            })?;
+            return self.finish_jsr_source(url, referrer, format, bytes);
+        }
         let metadata = self
             .version_metadata(&module.id)
             .map_err(|failure| failure.at(referrer))?;
@@ -537,6 +548,10 @@ impl JsrModuleLoader {
         }
         self.reserve(url.as_str(), declared)
             .map_err(|failure| failure.at(referrer))?;
+        #[cfg(feature = "npm")]
+        if let Some(bytes) = self.locked_or_refetch(url, referrer)? {
+            return self.finish_jsr_source(url, referrer, format, bytes);
+        }
         let bytes = self
             .registry
             .file(&module.id, &module.path)
@@ -551,6 +566,20 @@ impl JsrModuleLoader {
             .verify_file(&module.path, &bytes)
             .map_err(|error| self.load_failure(url, referrer, error.to_string()))?;
 
+        self.finish_jsr_source(url, referrer, format, bytes)
+    }
+
+    fn load_failure(&self, url: &Url, referrer: &str, reason: String) -> LoadFailure {
+        LoadFailure::new(format!("cannot load {url}: {reason}")).at(referrer)
+    }
+
+    fn finish_jsr_source(
+        &self,
+        url: &Url,
+        referrer: &str,
+        format: ModuleFormat,
+        bytes: Vec<u8>,
+    ) -> Result<ModuleSource, LoadFailure> {
         let code = match format {
             ModuleFormat::JavaScript => ModuleSourceCode::Bytes(bytes.into_boxed_slice().into()),
             ModuleFormat::TypeScript => {
@@ -569,8 +598,48 @@ impl JsrModuleLoader {
         Ok(ModuleSource::new(ModuleType::JavaScript, code, url, None))
     }
 
-    fn load_failure(&self, url: &Url, referrer: &str, reason: String) -> LoadFailure {
-        LoadFailure::new(format!("cannot load {url}: {reason}")).at(referrer)
+    #[cfg(feature = "npm")]
+    fn try_locked_root(
+        &self,
+        specifier: &str,
+        referrer: &str,
+        pend: bool,
+    ) -> Result<Option<Url>, JsErrorBox> {
+        let lockfile = self
+            .files
+            .npm_handle()
+            .lockfile_for_jsr(referrer)
+            .map_err(|reason| resolve_error(specifier, referrer, reason))?;
+        let Some(lockfile) = lockfile else {
+            return Ok(None);
+        };
+        match vaeljs_npm::resolve_locked_specifier(&lockfile, specifier) {
+            Ok(module) => {
+                self.files
+                    .npm_handle()
+                    .remember_locked_jsr(&module.canonical_url);
+                let url = Url::parse(&module.canonical_url)
+                    .map_err(|error| resolve_error(specifier, referrer, error.to_string()))?;
+                if pend {
+                    self.pend(&url);
+                }
+                Ok(Some(url))
+            }
+            Err(vaeljs_npm::LockedJsrError::MissingPin) => Ok(None),
+            Err(error) => Err(resolve_error(specifier, referrer, error.to_string())),
+        }
+    }
+
+    #[cfg(feature = "npm")]
+    fn locked_or_refetch(&self, url: &Url, referrer: &str) -> Result<Option<Vec<u8>>, LoadFailure> {
+        match self.files.locked_jsr_bytes(url) {
+            Ok(bytes) => Ok(bytes),
+            Err(reason) if self.files.jsr_refetch_allowed() => {
+                let _ = reason;
+                Ok(None)
+            }
+            Err(reason) => Err(self.load_failure(url, referrer, reason)),
+        }
     }
 }
 
@@ -594,9 +663,7 @@ impl JsrModuleLoader {
             return self.files.resolve(specifier, referrer, kind);
         }
         if has_scheme_prefix_ci(specifier, "jsr:") {
-            return self
-                .resolve_jsr_url(specifier, pend)
-                .map_err(|reason| resolve_error(specifier, referrer, reason));
+            return self.resolve_locked_or_registry(specifier, referrer, pend);
         }
         // Only a successfully verified JSR module classifies its relative
         // imports as JSR. A pending resolution, or a failed one, does not: an
@@ -620,9 +687,7 @@ impl JsrModuleLoader {
         } else {
             match self.files.resolve_jsr_from_manifest(specifier, referrer) {
                 Ok(Some(jsr_specifier)) => {
-                    return self
-                        .resolve_jsr_url(&jsr_specifier, pend)
-                        .map_err(|reason| resolve_error(&jsr_specifier, referrer, reason));
+                    return self.resolve_locked_or_registry(&jsr_specifier, referrer, pend);
                 }
                 Ok(None) => {}
                 Err(error) => return Err(error),
@@ -633,6 +698,34 @@ impl JsrModuleLoader {
         } else {
             self.files.import_meta_resolve(specifier, referrer)
         }
+    }
+
+    /// Resolves a `jsr:` specifier from `vael.lock` before any registry fetch.
+    ///
+    /// Import-map targets and direct `jsr:` specifiers share this path. When
+    /// refetch is not allowed, a missing pin fails closed and the registry is
+    /// not contacted.
+    fn resolve_locked_or_registry(
+        &self,
+        specifier: &str,
+        referrer: &str,
+        pend: bool,
+    ) -> ModuleResolveResponse {
+        #[cfg(feature = "npm")]
+        {
+            if let Some(url) = self.try_locked_root(specifier, referrer, pend)? {
+                return Ok(url);
+            }
+            if self.files.jsr_network_blocked() {
+                return Err(resolve_error(
+                    specifier,
+                    referrer,
+                    vaeljs_npm::MISSING_PIN_MESSAGE.to_owned(),
+                ));
+            }
+        }
+        self.resolve_jsr_url(specifier, pend)
+            .map_err(|reason| resolve_error(specifier, referrer, reason))
     }
 }
 

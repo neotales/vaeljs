@@ -200,6 +200,8 @@ pub(crate) struct NpmLoader {
     projects: RefCell<BTreeMap<PathBuf, Option<ProjectPackageResolver>>>,
     lockfiles: RefCell<BTreeMap<PathBuf, LockfileSlot>>,
     npmrcs: RefCell<BTreeMap<PathBuf, NpmrcConfig>>,
+    jsr_lock_dir: RefCell<Option<PathBuf>>,
+    locked_jsr_urls: RefCell<BTreeSet<String>>,
 }
 
 impl NpmLoader {
@@ -224,6 +226,8 @@ impl NpmLoader {
             projects: RefCell::new(BTreeMap::new()),
             lockfiles: RefCell::new(BTreeMap::new()),
             npmrcs: RefCell::new(BTreeMap::new()),
+            jsr_lock_dir: RefCell::new(None),
+            locked_jsr_urls: RefCell::new(BTreeSet::new()),
         }
     }
 
@@ -457,6 +461,51 @@ impl NpmLoader {
         graph
             .load_module_verified(url)
             .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn cas_for_jsr(&self) -> Result<CasStore, String> {
+        self.cas_store()
+    }
+
+    pub(crate) fn lockfile_for_jsr(&self, referrer: &str) -> Result<Option<Lockfile>, String> {
+        let file_dir = if let Ok(url) = url::Url::parse(referrer)
+            && url.scheme() == "file"
+            && let Ok(path) = url.to_file_path()
+        {
+            path.parent().map(Path::to_path_buf)
+        } else if referrer.starts_with('/') || referrer.starts_with('.') {
+            Path::new(referrer).parent().map(Path::to_path_buf)
+        } else {
+            None
+        };
+        if let Some(dir) = file_dir
+            && let Some((found, lockfile)) = vaeljs_npm::read_lockfile_near(&dir)?
+        {
+            *self.jsr_lock_dir.borrow_mut() = Some(found);
+            return Ok(Some(lockfile));
+        }
+        if let Some(dir) = self.jsr_lock_dir.borrow().clone() {
+            return Ok(vaeljs_npm::read_lockfile_near(&dir)?.map(|(_, lock)| lock));
+        }
+        if let Some(dir) = &self.manifest_root
+            && let Some((found, lockfile)) = vaeljs_npm::read_lockfile_near(dir)?
+        {
+            *self.jsr_lock_dir.borrow_mut() = Some(found);
+            return Ok(Some(lockfile));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn remember_locked_jsr(&self, url: &str) {
+        self.locked_jsr_urls.borrow_mut().insert(url.to_owned());
+    }
+
+    pub(crate) fn is_locked_jsr_url(&self, url: &str) -> bool {
+        self.locked_jsr_urls.borrow().contains(url)
+    }
+
+    pub(crate) fn jsr_project_dir(&self) -> Option<PathBuf> {
+        self.jsr_lock_dir.borrow().clone()
     }
 
     fn cas_store(&self) -> Result<CasStore, String> {

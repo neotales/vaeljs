@@ -384,6 +384,205 @@ impl FileModuleLoader {
         }
     }
 
+    /// Resolves a pinned `jsr:` specifier from `vael.lock` without a remote client.
+    #[cfg(feature = "npm")]
+    fn resolve_locked_jsr_root(&self, specifier: &str, referrer: &str) -> ModuleResolveResponse {
+        let lockfile = match self.npm.lockfile_for_jsr(referrer) {
+            Ok(lockfile) => lockfile,
+            Err(reason) => {
+                return Err(JsErrorBox::generic(with_referrer(
+                    format!(
+                        "cannot resolve `{}`: {reason}",
+                        display_specifier(specifier)
+                    ),
+                    referrer,
+                )));
+            }
+        };
+        let Some(lockfile) = lockfile else {
+            return Err(missing_pin_error(specifier, referrer));
+        };
+        match vaeljs_npm::resolve_locked_specifier(&lockfile, specifier) {
+            Ok(module) => self.finish_locked_jsr(&module, referrer),
+            Err(vaeljs_npm::LockedJsrError::MissingPin) => {
+                Err(missing_pin_error(specifier, referrer))
+            }
+            Err(error) => Err(JsErrorBox::generic(with_referrer(
+                format!("cannot resolve `{}`: {error}", display_specifier(specifier)),
+                referrer,
+            ))),
+        }
+    }
+
+    /// Resolves an import from a locked JSR module without a remote client.
+    #[cfg(feature = "npm")]
+    fn resolve_locked_jsr_child(&self, specifier: &str, referrer: &str) -> ModuleResolveResponse {
+        let lockfile = match self.npm.lockfile_for_jsr(referrer) {
+            Ok(Some(lockfile)) => lockfile,
+            Ok(None) => return Err(missing_pin_error(specifier, referrer)),
+            Err(reason) => {
+                return Err(JsErrorBox::generic(with_referrer(
+                    format!(
+                        "cannot resolve `{}`: {reason}",
+                        display_specifier(specifier)
+                    ),
+                    referrer,
+                )));
+            }
+        };
+        match vaeljs_npm::resolve_locked_import(&lockfile, referrer, specifier) {
+            Ok(vaeljs_npm::LockedJsrImport::Jsr(module)) => {
+                self.finish_locked_jsr(&module, referrer)
+            }
+            Ok(vaeljs_npm::LockedJsrImport::Npm(npm_spec)) => {
+                if !self.npm.is_enabled() {
+                    return Err(JsErrorBox::generic(with_referrer(
+                        format!(
+                            "cannot resolve `{}`: npm module resolution is disabled (--no-npm)",
+                            display_specifier(&npm_spec)
+                        ),
+                        referrer,
+                    )));
+                }
+                let Some(dir) = self.npm.jsr_project_dir() else {
+                    return Err(missing_pin_error(&npm_spec, referrer));
+                };
+                let anchor = dir.join("vael.jsonc");
+                let file_referrer = Url::from_file_path(&anchor).unwrap_or_else(|_| {
+                    Url::from_file_path(dir.join("package.json")).unwrap_or_else(|_| {
+                        Url::parse("file:///vael.jsonc").expect("static file URL")
+                    })
+                });
+                self.resolve_npm(&npm_spec, file_referrer.as_str())
+            }
+            Ok(vaeljs_npm::LockedJsrImport::Node) => Err(JsErrorBox::generic(with_referrer(
+                format!(
+                    "cannot resolve `{}`: {}",
+                    display_specifier(specifier),
+                    self.node_unsupported_reason()
+                ),
+                referrer,
+            ))),
+            Err(vaeljs_npm::LockedJsrError::MissingPin) => {
+                Err(missing_pin_error(specifier, referrer))
+            }
+            Err(error) => Err(JsErrorBox::generic(with_referrer(
+                format!("cannot resolve `{}`: {error}", display_specifier(specifier)),
+                referrer,
+            ))),
+        }
+    }
+
+    #[cfg(feature = "npm")]
+    fn finish_locked_jsr(
+        &self,
+        module: &vaeljs_npm::LockedJsrModule,
+        referrer: &str,
+    ) -> ModuleResolveResponse {
+        self.npm.remember_locked_jsr(&module.canonical_url);
+        Url::parse(&module.canonical_url).map_err(|error| {
+            JsErrorBox::generic(with_referrer(
+                format!("cannot resolve `{}`: {error}", module.canonical_url),
+                referrer,
+            ))
+        })
+    }
+
+    /// Loads a canonical JSR URL from the CAS when this runtime resolved it as locked.
+    #[cfg(feature = "npm")]
+    fn load_locked_jsr(&self, url: &Url) -> ModuleLoadResponse {
+        let display = display_url(url);
+        let loaded = (|| -> Result<Vec<u8>, String> {
+            let lockfile = self
+                .npm
+                .lockfile_for_jsr(url.as_str())?
+                .ok_or_else(missing_jsr_pin_message)?;
+            let cas = self.npm.cas_for_jsr()?;
+            vaeljs_npm::load_locked_url(&lockfile, &cas, url.as_str())
+                .map_err(|error| error.to_string())
+        })();
+        let bytes = match loaded {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                    "cannot load {display}: {reason}"
+                ))));
+            }
+        };
+        let format = match module_format(Path::new(url.path())) {
+            Ok(format) => format,
+            Err(reason) => {
+                return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                    "cannot load {display}: {reason}"
+                ))));
+            }
+        };
+        let code = match format {
+            ModuleFormat::JavaScript => ModuleSourceCode::Bytes(bytes.into_boxed_slice().into()),
+            ModuleFormat::TypeScript => {
+                let text = match String::from_utf8(bytes) {
+                    Ok(text) => text,
+                    Err(_) => {
+                        return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                            "cannot load {display}: the TypeScript file is not valid UTF-8"
+                        ))));
+                    }
+                };
+                match typescript::strip(url, text) {
+                    Ok(stripped) => ModuleSourceCode::String(stripped.into()),
+                    Err(reason) => {
+                        return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                            "cannot load {display}: {reason}"
+                        ))));
+                    }
+                }
+            }
+        };
+        ModuleLoadResponse::Sync(Ok(ModuleSource::new(
+            ModuleType::JavaScript,
+            code,
+            url,
+            None,
+        )))
+    }
+
+    /// Returns verified CAS bytes for a pinned JSR URL, if a pin exists.
+    ///
+    /// `Ok(None)` means there is no pin. Integrity and absence errors are `Err`
+    /// so a remote-on caller can refetch once instead of accepting the disk bytes.
+    #[cfg(feature = "npm")]
+    pub(crate) fn locked_jsr_bytes(&self, url: &Url) -> Result<Option<Vec<u8>>, String> {
+        let Some(lockfile) = self.npm.lockfile_for_jsr(url.as_str())? else {
+            return Ok(None);
+        };
+        let cas = self.npm.cas_for_jsr()?;
+        match vaeljs_npm::load_locked_url(&lockfile, &cas, url.as_str()) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(vaeljs_npm::LockedJsrError::MissingPin) => Ok(None),
+            Err(vaeljs_npm::LockedJsrError::Other(reason))
+                if reason.contains("not in the locked file map") =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    #[cfg(feature = "npm")]
+    pub(crate) fn jsr_refetch_allowed(&self) -> bool {
+        self.remote.is_some() && !self.npm.npm_offline() && !self.npm.npm_frozen()
+    }
+
+    /// Returns whether a configured remote client must not be used for JSR.
+    ///
+    /// A runtime with `--allow-remote` plus `--offline` or `--frozen-lockfile`
+    /// has a remote client and must fail closed. Unit tests inject a registry
+    /// without a remote client; those still resolve through that registry.
+    #[cfg(feature = "npm")]
+    pub(crate) fn jsr_network_blocked(&self) -> bool {
+        self.remote.is_some() && !self.jsr_refetch_allowed()
+    }
+
     /// Consults `import_resolver` for a local `file:` referrer.
     ///
     /// Remote (`https:`) and non-`file:` referrers never consult the project's
@@ -448,13 +647,18 @@ impl FileModuleLoader {
                     )))),
                 },
                 NormalizedSpecifier::Jsr(jsr) => {
+                    #[cfg(feature = "npm")]
+                    if self.remote.is_none() {
+                        return Some(self.resolve_locked_jsr_root(&jsr.canonical(), referrer));
+                    }
                     let reason = self
                         .unsupported_specifier(&jsr.canonical(), referrer)
                         .unwrap_or_else(|| {
                             with_referrer(
                                 format!(
-                                    "cannot resolve `{}`: jsr: modules require remote module loading",
-                                    jsr.canonical()
+                                    "cannot resolve `{}`: {}",
+                                    jsr.canonical(),
+                                    missing_jsr_pin_message()
                                 ),
                                 referrer,
                             )
@@ -889,6 +1093,10 @@ impl ModuleLoader for FileModuleLoader {
         if let Ok(base) = Url::parse(referrer)
             && base.scheme() == "https"
         {
+            #[cfg(feature = "npm")]
+            if self.remote.is_none() && vaeljs_npm::is_jsr_module_url(referrer) {
+                return self.resolve_locked_jsr_child(specifier, referrer);
+            }
             if self.remote.is_none() {
                 return Err(JsErrorBox::generic(
                     "remote module loading is disabled; create the Runtime with remote loading enabled"
@@ -896,6 +1104,10 @@ impl ModuleLoader for FileModuleLoader {
                 ));
             }
             return self.resolve_from_remote(specifier, referrer, &base);
+        }
+        #[cfg(feature = "npm")]
+        if self.remote.is_none() && specifier.starts_with("jsr:") {
+            return self.resolve_locked_jsr_root(specifier, referrer);
         }
 
         if let Ok(url) = Url::parse(specifier) {
@@ -1004,6 +1216,10 @@ impl ModuleLoader for FileModuleLoader {
             return self.load_npm(module_specifier);
         }
         if module_specifier.scheme() == "https" {
+            #[cfg(feature = "npm")]
+            if self.remote.is_none() && self.npm.is_locked_jsr_url(module_specifier.as_str()) {
+                return self.load_locked_jsr(module_specifier);
+            }
             if let Some(entry) = self.take_entry(module_specifier) {
                 if let Err(reason) = self.observe_final_url(module_specifier, &entry.found) {
                     return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
@@ -1354,7 +1570,9 @@ impl FileModuleLoader {
                         builtins::implemented_specifiers()
                     )
                 } else if builtins::resolve_name(name).is_some() {
-                    format!("the specifier must be exactly `vael:{name}`, with no query or fragment")
+                    format!(
+                        "the specifier must be exactly `vael:{name}`, with no query or fragment"
+                    )
                 } else {
                     format!(
                         "vael module `{name}` is not implemented; vaeljs implements {}",
@@ -1374,10 +1592,7 @@ impl FileModuleLoader {
                     "npm: modules are not implemented".to_string()
                 }
             }
-            "jsr" => {
-                "jsr: modules require remote module loading; create the Runtime with Runtime::with_remote (vjs --allow-remote) to enable them"
-                    .to_string()
-            }
+            "jsr" => missing_jsr_pin_message(),
             "http" => "only https: module URLs are supported, not http:".to_string(),
             "https" => {
                 "remote module loading is disabled; create the Runtime with Runtime::with_remote"
@@ -1469,6 +1684,23 @@ fn display_referrer(referrer: &str) -> String {
         Ok(url) => display_url(&url),
         Err(_) => "<referrer>".to_string(),
     }
+}
+
+fn missing_jsr_pin_message() -> String {
+    "not in vael.lock; run vjs install or pass --allow-remote. jsr: modules require remote module loading"
+        .to_owned()
+}
+
+#[cfg(feature = "npm")]
+fn missing_pin_error(specifier: &str, referrer: &str) -> JsErrorBox {
+    JsErrorBox::generic(with_referrer(
+        format!(
+            "cannot resolve `{}`: {}",
+            display_specifier(specifier),
+            missing_jsr_pin_message()
+        ),
+        referrer,
+    ))
 }
 
 fn with_referrer(message: String, referrer: &str) -> String {
