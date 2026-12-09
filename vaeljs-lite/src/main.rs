@@ -720,11 +720,7 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
                 if rest.len() == 2 && matches!(rest[1].to_str(), Some("-h" | "--help")) {
                     return Ok(Command::InstallHelp);
                 }
-                if rest.len() > 1
-                    && rest[1..]
-                        .iter()
-                        .any(|arg| arg.to_str().is_none_or(|value| !value.starts_with('-')))
-                {
+                if add_install_cli::install_has_positional(&rest[1..]) {
                     return Err(add_install_cli::install_positionals());
                 }
                 #[cfg(not(all(feature = "remote", feature = "npm")))]

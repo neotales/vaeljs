@@ -5428,9 +5428,19 @@ test("ancestor vael.jsonc all four external schemes", () => {
         let help = run_args(&["add", "--help"]);
         assert_eq!(help.status.code(), Some(0), "{}", stderr(&help));
         assert!(stdout(&help).contains("add"));
+        assert!(
+            stdout(&help).contains(
+                "Inside a vael.jsonc workspace, a single vael.lock lives beside the workspace root manifest."
+            )
+        );
         let install_help = run_args(&["install", "--help"]);
         assert_eq!(install_help.status.code(), Some(0));
         assert!(stdout(&install_help).contains("does not prune"));
+        assert!(
+            stdout(&install_help).contains(
+                "Inside a vael.jsonc workspace, a single vael.lock lives beside the workspace root manifest."
+            )
+        );
 
         let missing = npm_cmd(&work, cache_str, home_str)
             .arg("add")
@@ -5459,6 +5469,223 @@ test("ancestor vael.jsonc all four external schemes", () => {
             .expect("spawn install positional");
         assert_eq!(bad.status.code(), Some(2), "{}", stderr(&bad));
         assert!(stderr(&bad).contains("`install` takes no package arguments."));
+    }
+
+    #[test]
+    fn workspace_member_install_add_and_run_use_the_root_lockfile_offline() {
+        let xdg_cache = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let cas = CasStore::new(xdg_cache.path().join("vaeljs").join("packages"));
+        let (hello_sri, hello_tree) = seed_package(
+            &cas,
+            r#"{"name":"hello-vael","version":"1.0.0","type":"module","exports":"./index.mjs"}"#,
+            &[("index.mjs", "export const value = 7;\n")],
+        );
+        let (other_sri, other_tree) = seed_package(
+            &cas,
+            r#"{"name":"other-vael","version":"2.0.0","type":"module","exports":"./index.mjs"}"#,
+            &[("index.mjs", "export const value = 9;\n")],
+        );
+        let mut lock = Lockfile::new();
+        for (name, version, sri, tree) in [
+            (
+                "hello-vael",
+                "1.0.0",
+                hello_sri.as_str(),
+                hello_tree.as_str(),
+            ),
+            (
+                "other-vael",
+                "2.0.0",
+                other_sri.as_str(),
+                other_tree.as_str(),
+            ),
+        ] {
+            let spec = format!("{name}@{version}");
+            lock.specifiers.insert(spec.clone(), spec.clone());
+            lock.packages.insert(
+                spec,
+                LockedPackage {
+                    version: version.to_owned(),
+                    integrity: sri.to_owned(),
+                    tree_sha256: Some(tree.to_owned()),
+                    tarball_url: format!(
+                        "https://registry.npmjs.org/{name}/-/{name}-{version}.tgz"
+                    ),
+                    dependencies: BTreeMap::new(),
+                },
+            );
+        }
+        let cache_str = xdg_cache.path().to_str().unwrap();
+        let home_str = home.path().to_str().unwrap();
+        let project = Project::new();
+        let root = project.path("ws");
+        fs::create_dir_all(root.join("packages/a")).unwrap();
+        fs::create_dir_all(root.join("packages/b")).unwrap();
+        fs::write(
+            root.join("vael.jsonc"),
+            "{\n  \"name\": \"@app/root\",\n  \"workspaces\": [\"packages/*\"]\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("packages/a/vael.jsonc"),
+            "{\n  \"name\": \"@app/a\",\n  \"imports\": {\n    \"hello-vael\": \"npm:hello-vael@1.0.0\"\n  }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("packages/a/package.json"),
+            "{\"name\":\"a\",\"private\":true}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("packages/b/vael.jsonc"),
+            "{\n  // keep-member-b\n  \"name\": \"@app/b\"\n}\n",
+        )
+        .unwrap();
+        lock.write_atomic(&root.join("vael.lock")).unwrap();
+
+        let member_a = root.join("packages/a");
+        let installed = npm_cmd(&member_a, cache_str, home_str)
+            .args(["install", "--offline"])
+            .output()
+            .expect("spawn workspace install");
+        assert_eq!(
+            installed.status.code(),
+            Some(0),
+            "stderr: {}",
+            stderr(&installed)
+        );
+        assert!(root.join("vael.lock").is_file());
+        assert!(!member_a.join("vael.lock").exists());
+        assert!(!root.join("packages/b/vael.lock").exists());
+        let written = Lockfile::read_from_path(&root.join("vael.lock")).unwrap();
+        assert!(written.specifiers.contains_key("hello-vael@1.0.0"));
+        assert!(written.specifiers.contains_key("other-vael@2.0.0"));
+
+        let configured = npm_cmd(&root, cache_str, home_str)
+            .args(["install", "--offline", "--config", "packages/a/vael.jsonc"])
+            .output()
+            .expect("spawn install --config");
+        assert_eq!(
+            configured.status.code(),
+            Some(0),
+            "stderr: {}",
+            stderr(&configured)
+        );
+        assert!(!member_a.join("vael.lock").exists());
+
+        let member_b = root.join("packages/b");
+        let added = npm_cmd(&member_b, cache_str, home_str)
+            .args(["add", "--offline", "npm:other-vael@2.0.0"])
+            .output()
+            .expect("spawn member add");
+        assert_eq!(added.status.code(), Some(0), "stderr: {}", stderr(&added));
+        assert!(stdout(&added).contains("added other-vael -> npm:other-vael@2.0.0"));
+        let member_manifest = fs::read_to_string(member_b.join("vael.jsonc")).unwrap();
+        assert!(
+            member_manifest.contains("keep-member-b"),
+            "{member_manifest}"
+        );
+        assert!(
+            member_manifest.contains("\"other-vael\": \"npm:other-vael@2.0.0\""),
+            "{member_manifest}"
+        );
+        assert!(!member_b.join("vael.lock").exists());
+        assert!(root.join("vael.lock").is_file());
+        assert_eq!(
+            Lockfile::read_from_path(&root.join("vael.lock"))
+                .unwrap()
+                .version,
+            vaeljs_npm::LOCKFILE_VERSION_V2
+        );
+        fs::write(
+            member_b.join("package.json"),
+            "{\"name\":\"b\",\"private\":true}\n",
+        )
+        .unwrap();
+        fs::write(
+            member_b.join("app.vjs"),
+            "import { value } from \"other-vael\";\nif (value !== 9) throw new Error(\"bad\");\nconsole.log(\"workspace-ok\");\n",
+        )
+        .unwrap();
+        let ran = npm_cmd(&member_b, cache_str, home_str)
+            .arg("app.vjs")
+            .output()
+            .expect("spawn member script");
+        assert_eq!(ran.status.code(), Some(0), "stderr: {}", stderr(&ran));
+        assert_eq!(stdout(&ran), "workspace-ok\n");
+        assert!(!member_b.join("vael.lock").exists());
+        assert!(!member_b.join("node_modules").exists());
+    }
+
+    #[test]
+    fn install_config_rejects_non_manifests_and_missing_files_before_workspace_install() {
+        let xdg_cache = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let cache_str = xdg_cache.path().to_str().unwrap();
+        let home_str = home.path().to_str().unwrap();
+        let project = Project::new();
+        let root = project.path("ws");
+        fs::create_dir_all(root.join("packages/a")).unwrap();
+        fs::create_dir_all(root.join("neighbor")).unwrap();
+        fs::write(
+            root.join("vael.jsonc"),
+            "{\n  \"name\": \"@app/root\",\n  \"workspaces\": [\"packages/*\"]\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("packages/a/vael.jsonc"),
+            "{\n  \"name\": \"@app/a\"\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("package.json"),
+            "{\"name\":\"root\",\"dependencies\":{\"root-pad\":\"1.0.0\"}}\n",
+        )
+        .unwrap();
+        fs::write(root.join("not-a-manifest.txt"), "nope\n").unwrap();
+        fs::write(root.join("packages/a/notes.txt"), "notes\n").unwrap();
+
+        let check = |args: &[&str], needle: &str| {
+            let output = npm_cmd(&root, cache_str, home_str)
+                .args(args)
+                .output()
+                .expect("spawn install --config");
+            assert_eq!(
+                output.status.code(),
+                Some(2),
+                "{args:?}: {}",
+                stderr(&output)
+            );
+            assert!(
+                stderr(&output).contains(needle),
+                "{args:?}: {}",
+                stderr(&output)
+            );
+            assert!(
+                !stderr(&output).contains("manifest path has no parent directory"),
+                "{args:?}: {}",
+                stderr(&output)
+            );
+            assert!(!root.join("vael.lock").exists(), "{args:?}");
+            assert!(!root.join("packages/a").join("vael.lock").exists());
+        };
+        check(
+            &["install", "--offline", "--config", "./not-a-manifest.txt"],
+            "`--config` must name vael.jsonc or package.json",
+        );
+        check(
+            &["install", "--offline", "--config", "packages/a/notes.txt"],
+            "`--config` must name vael.jsonc or package.json",
+        );
+        check(
+            &["install", "--offline", "--config", "neighbor/vael.jsonc"],
+            "could not read the manifest: file not found",
+        );
+        check(
+            &["install", "--config", "not-a-manifest.txt"],
+            "`--config` must name vael.jsonc or package.json",
+        );
     }
 }
 

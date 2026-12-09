@@ -91,6 +91,7 @@ Options:
 
 `jsr:` and `github:` are not implemented yet.
 Lifecycle scripts are never executed. Nothing creates node_modules.
+Inside a vael.jsonc workspace, a single vael.lock lives beside the workspace root manifest.
 
 Docs: https://vaeljs.com/cli/commands/
 "
@@ -116,6 +117,7 @@ Options:
 `install` takes no package arguments. Use `{prog_name} add` to add one.
 `install` does not prune vael.lock and does not write the manifest.
 Lifecycle scripts are never executed. Nothing creates node_modules.
+Inside a vael.jsonc workspace, a single vael.lock lives beside the workspace root manifest.
 
 Docs: https://vaeljs.com/cli/commands/
 "
@@ -329,6 +331,34 @@ pub(crate) fn parse_install_args(
 pub(crate) fn install_positionals() -> String {
     "`install` takes no package arguments.\nTo add a dependency, use `vjs-lite add <specifier>`.\nTo cache what the manifest already declares, use `vjs-lite install`."
         .to_owned()
+}
+
+/// True when `install` argv contains a package argument.
+///
+/// `--config <path>` is a flag value. The path does not start with `-`, so a
+/// dash-only scan would reject a valid install before the flag parser runs.
+pub(crate) fn install_has_positional(args: &[std::ffi::OsString]) -> bool {
+    let mut index = 0;
+    let mut after_double_dash = false;
+    while index < args.len() {
+        let Some(value) = args[index].to_str() else {
+            return true;
+        };
+        if !after_double_dash && value == "--" {
+            after_double_dash = true;
+            index += 1;
+            continue;
+        }
+        if after_double_dash || !value.starts_with('-') {
+            return true;
+        }
+        if value == "--config" {
+            index += 2;
+            continue;
+        }
+        index += 1;
+    }
+    false
 }
 
 /// Runs `add` and prints the report.

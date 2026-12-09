@@ -22,7 +22,7 @@ use vaeljs_npm::{
     NpmResolvedFile, NpmRootRequest, NpmSpecifier, NpmrcConfig, PackageName,
     ProjectPackageResolver, ProjectResolution, RemoteNpmRegistry, ResolvedNpmGraph, ResolverError,
     TargetPlatform, VersionConstraint, resolve_requests_with_lockfile_and_npmrc,
-    split_bare_package_specifier,
+    split_bare_package_specifier, workspace_lock_dir,
 };
 use vaeljs_remote::{RemoteClient, RemoteOptions};
 
@@ -488,7 +488,12 @@ impl NpmLoader {
         referrer_dir: &Path,
         project_dir: Option<&Path>,
     ) -> Result<PathBuf, String> {
-        let (lock_dir, persist_on_change) = if let Some(dir) = project_dir {
+        let workspace_root = workspace_lock_dir(referrer_dir).map_err(|err| err.to_string())?;
+        let (lock_dir, persist_on_change) = if let Some(dir) = workspace_root {
+            // A vael.jsonc workspace owns one lockfile at the root, even when a
+            // member directory has its own package.json.
+            (dir, true)
+        } else if let Some(dir) = project_dir {
             (dir.to_path_buf(), true)
         } else if let Some(dir) = &self.manifest_root {
             (dir.clone(), true)
