@@ -12,6 +12,24 @@ By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0cr
 - **Opt-outable `node:*` compatibility:** Core `node:*` modules (`39` in `vjs`, `30` in `vjs-lite`) enabled by default (`--no-node-compat` to disable).
 - **Go-style frameworkless web apps:** Immutable `(req, ctx) => Response` handlers over `vael:http` `ServeMux`, SQLite via `vael:db`, and XSS-safe `vael:template`.
 
+## Install
+
+Linux and macOS (HTTPS, TLS 1.2+, SHA-256 checked against `SHA256SUMS.txt` before extract):
+
+```sh
+curl -fsSL https://vaeljs.com/install.sh | bash
+curl -fsSL https://vaeljs.com/install.sh | bash -s -- --lite
+curl -fsSL https://vaeljs.com/install.sh | bash -s -- --all --version v0.0.0-alpha.11
+```
+
+Windows PowerShell 5.1 or PowerShell 7+ (the installer calls `Unblock-File` only after the checksum matches):
+
+```powershell
+irm https://vaeljs.com/install.ps1 | iex
+```
+
+Binaries land in `~/.vael/bin`. The shell script does not edit shell profiles. `install.ps1` adds `%USERPROFILE%\.vael\bin` to the user `Path` unless `-NoModifyPath` or `VAEL_NO_MODIFY_PATH=1` is set. See [Installation](https://vaeljs.com/getting-started/installation/) for flags, manual checksums, and building from source. When no version is passed, the installers read `https://raw.githubusercontent.com/neotales/vaeljs/dev/latest.txt` first and fall back to `https://vaeljs.com/latest.txt`. Update `latest.txt` only after that tag's release assets are live ([`RELEASE.md`](RELEASE.md)).
+
 ## Quick Start
 
 Run a TypeScript or JavaScript module, run tests, generate `.d.ts` declarations, or launch the Go-style web app prototype:
