@@ -333,7 +333,8 @@
 //! `dependencies`/`devDependencies`/`#imports`, and `vael.lock` v1 via `CasStore`
 //! without `node_modules` or install scripts. CommonJS (`.cjs` and
 //! `.cts` files), remote imports unless [`Runtime::with_remote`] enabled them,
-//! module type attributes, and a permission system are not implemented. See the
+//! and a permission system are not implemented. `with { type: "json" | "text" | "bytes" }`
+//! is implemented. See the
 //! repository README for the full list of limits.
 //!
 //! A [`Runtime`] owns two Tokio runtimes: a multi-thread driver with one worker
@@ -433,6 +434,7 @@ mod host_bridge;
 mod html;
 #[cfg(feature = "vael-http")]
 mod http;
+mod import_with;
 #[cfg(feature = "vael-keepass")]
 mod keepass;
 // The transport-backed loader for the private JSR resolver. `Runtime::new` does

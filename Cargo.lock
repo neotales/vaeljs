@@ -5285,6 +5285,7 @@ dependencies = [
  "ureq",
  "url",
  "vaeljs-manifest",
+ "vaeljs-module-policy",
 ]
 
 [[package]]

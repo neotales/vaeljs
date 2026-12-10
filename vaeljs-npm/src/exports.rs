@@ -46,8 +46,8 @@ pub enum ResolveMode {
     /// matched — an explicit `null` does not fall through) retries
     /// [`REQUIRE_CONDITIONS`]. Legacy `main` / `module` paths are extension-
     /// probed inside the package tree. Relative `import "./foo"` stays exact.
-    /// The result may be [`NpmLoadKind::Esm`], [`NpmLoadKind::CommonJs`], or
-    /// [`NpmLoadKind::Json`].
+    /// The result may be [`NpmLoadKind::Esm`], [`NpmLoadKind::CommonJs`],
+    /// [`NpmLoadKind::Json`], or [`NpmLoadKind::Asset`].
     EsmWithCjs,
     /// CJS `require()`.
     ///
@@ -301,6 +301,39 @@ impl ExportsResolver {
         rel_path: &str,
     ) -> Result<ResolvedPackageFile, ExportsError> {
         classify_tree_file(tree, cas, pkg_name, rel_path)
+    }
+
+    /// Returns `rel_path` when it is an import-attribute asset that exists in
+    /// `tree` and is not a skipped native binary.
+    ///
+    /// `Ok(None)` means the path is not an attribute asset (an executable
+    /// extension, a declaration file, a native addon, and the other names
+    /// [`vaeljs_module_policy::import_attr::is_import_attribute_asset`]
+    /// rejects). The caller keeps the ordinary ESM or CommonJS classifier so
+    /// those errors stay at resolve time. A missing asset file is `Err`.
+    /// `.wasm` is an asset; an untyped import of it still fails at
+    /// classification.
+    pub fn existing_attribute_asset(
+        tree: &PackageTree,
+        pkg_name: &str,
+        rel_path: &str,
+    ) -> Result<Option<String>, ExportsError> {
+        if !vaeljs_module_policy::import_attr::is_import_attribute_asset(Path::new(rel_path)) {
+            return Ok(None);
+        }
+        if tree.is_skipped_native(rel_path) {
+            return Err(ExportsError::ExcludedNativeBinary {
+                package: pkg_name.to_owned(),
+                target: rel_path.to_owned(),
+            });
+        }
+        if tree.get_file(rel_path).is_none() {
+            return Err(ExportsError::MissingTargetFile {
+                package: pkg_name.to_owned(),
+                target: rel_path.to_owned(),
+            });
+        }
+        Ok(Some(rel_path.to_owned()))
     }
 
     /// Resolves a package entry the same way as [`Self::resolve_package_entry`],

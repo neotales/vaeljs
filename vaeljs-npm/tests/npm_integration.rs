@@ -1778,6 +1778,7 @@ fn npmrc_scoped_routing_auth_env_redirect_stripping_and_offline_replay() {
                     cache_control: Some("max-age=60".to_owned()),
                     date: None,
                     age: None,
+                    content_type: None,
                     body: Box::new(std::io::Cursor::new(body.clone())),
                 })
             } else {
@@ -1790,6 +1791,7 @@ fn npmrc_scoped_routing_auth_env_redirect_stripping_and_offline_replay() {
                     cache_control: None,
                     date: None,
                     age: None,
+                    content_type: None,
                     body: Box::new(std::io::Cursor::new(b"not found".to_vec())),
                 })
             }
@@ -2033,6 +2035,7 @@ fn npmrc_scoped_routing_auth_env_redirect_stripping_and_offline_replay() {
                         cache_control: None,
                         date: None,
                         age: None,
+                        content_type: None,
                         body: Box::new(std::io::Cursor::new(Vec::new())),
                     })
                 } else {
@@ -2045,6 +2048,7 @@ fn npmrc_scoped_routing_auth_env_redirect_stripping_and_offline_replay() {
                         cache_control: None,
                         date: None,
                         age: None,
+                        content_type: None,
                         body: Box::new(std::io::Cursor::new(b"tgz".to_vec())),
                     })
                 }
@@ -2324,12 +2328,19 @@ fn native_binary_exclusions_and_project_imports_nearest_package_type_and_symlink
         "bin/addon.dll",
         "bin/libbar.dylib",
         "bin/libfoo.so.1.2.3",
-        "bin/mod.wasm",
         "bin/tool.exe",
     ] {
         assert!(tree.is_skipped_native(skipped), "missing {skipped}");
         assert!(tree.get_file(skipped).is_none(), "stored {skipped}");
     }
+    assert!(
+        !tree.is_skipped_native("bin/mod.wasm"),
+        ".wasm must be stored so import attributes can read it"
+    );
+    assert!(
+        tree.get_file("bin/mod.wasm").is_some(),
+        "missing wasm asset"
+    );
 
     // `#imports` targeting a subdirectory with `"type": "commonjs"` must fail closed
     // even when root `package.json` has `"type": "module"`.

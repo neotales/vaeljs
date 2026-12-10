@@ -340,6 +340,7 @@ impl RemoteState {
         }
 
         let fetched = self.client.fetch(url).map_err(|error| error.to_string())?;
+        refuse_json_script(&fetched.final_url, fetched.content_type.as_deref())?;
         let source = prepare_https_source(&fetched.final_url, fetched.body, self.max_ts_file_bytes)
             .map_err(|err| err.into_message())?;
         self.observe_final_url(url, &fetched.final_url)?;
@@ -372,6 +373,7 @@ impl RemoteState {
     pub(crate) fn load_https_direct(&self, url: &Url) -> Result<Vec<u8>, String> {
         validate_url(url).map_err(|error| error.to_string())?;
         let fetched = self.client.fetch(url).map_err(|error| error.to_string())?;
+        refuse_json_script(&fetched.final_url, fetched.content_type.as_deref())?;
         let source = prepare_https_source(&fetched.final_url, fetched.body, self.max_ts_file_bytes)
             .map_err(|err| err.into_message())?;
         self.observe_final_url(url, &fetched.final_url)?;
@@ -589,6 +591,15 @@ impl PrepareSourceError {
             Self::TypeScript(msg) => msg,
         }
     }
+}
+
+fn refuse_json_script(url: &Url, content_type: Option<&str>) -> Result<(), String> {
+    vaeljs_module_policy::import_attr::refuse_json_as_javascript(content_type)
+        .map_err(|error| error.message)?;
+    if vaeljs_module_policy::import_attr::is_json_path(url.path()) {
+        return Err(vaeljs_module_policy::import_attr::missing_json_attribute().message);
+    }
+    Ok(())
 }
 
 fn prepare_https_source(

@@ -500,7 +500,12 @@ impl JsrModuleLoader {
 
     /// Loads one resolved JSR graph module after verifying it against the
     /// version manifest.
-    fn load_jsr(&self, url: &Url, referrer: &str) -> Result<ModuleSource, LoadFailure> {
+    fn load_jsr(
+        &self,
+        url: &Url,
+        referrer: &str,
+        requested: &deno_core::RequestedModuleType,
+    ) -> Result<ModuleSource, LoadFailure> {
         if self.is_ordinary_loaded(url) {
             return Err(self.load_failure(
                 url,
@@ -517,8 +522,27 @@ impl JsrModuleLoader {
                 "the resolved JSR module URL is not a canonical registry module".to_owned(),
             ));
         };
-        let format = module_format(Path::new(module.path.as_str()))
-            .map_err(|reason| self.load_failure(url, referrer, reason))?;
+        let typed = match crate::import_with::requested_attr(requested) {
+            crate::import_with::RequestedAttr::Typed(kind) => Some(kind),
+            crate::import_with::RequestedAttr::None => None,
+            crate::import_with::RequestedAttr::Unsupported(kind) => {
+                return Err(self.load_failure(
+                    url,
+                    referrer,
+                    crate::import_with::unsupported_type_reason(&kind),
+                ));
+            }
+        };
+        let format = if typed.is_some() {
+            ModuleFormat::JavaScript
+        } else {
+            if let Err(reason) = crate::import_with::refuse_untyped_json(module.path.as_str(), None)
+            {
+                return Err(self.load_failure(url, referrer, reason));
+            }
+            module_format(Path::new(module.path.as_str()))
+                .map_err(|reason| self.load_failure(url, referrer, reason))?
+        };
         // `--offline` and `--frozen-lockfile` must not contact the registry, even
         // when remote loading is enabled. A missing pin or a tampered CAS blob
         // fails closed instead of refetching. A loader with no remote client
@@ -528,7 +552,7 @@ impl JsrModuleLoader {
             let bytes = self.locked_or_refetch(url, referrer)?.ok_or_else(|| {
                 self.load_failure(url, referrer, vaeljs_npm::MISSING_PIN_MESSAGE.to_owned())
             })?;
-            return self.finish_jsr_source(url, referrer, format, bytes);
+            return self.finish_jsr_source(url, referrer, format, bytes, requested);
         }
         let metadata = self
             .version_metadata(&module.id)
@@ -550,7 +574,7 @@ impl JsrModuleLoader {
             .map_err(|failure| failure.at(referrer))?;
         #[cfg(feature = "npm")]
         if let Some(bytes) = self.locked_or_refetch(url, referrer)? {
-            return self.finish_jsr_source(url, referrer, format, bytes);
+            return self.finish_jsr_source(url, referrer, format, bytes, requested);
         }
         let bytes = self
             .registry
@@ -566,7 +590,7 @@ impl JsrModuleLoader {
             .verify_file(&module.path, &bytes)
             .map_err(|error| self.load_failure(url, referrer, error.to_string()))?;
 
-        self.finish_jsr_source(url, referrer, format, bytes)
+        self.finish_jsr_source(url, referrer, format, bytes, requested)
     }
 
     fn load_failure(&self, url: &Url, referrer: &str, reason: String) -> LoadFailure {
@@ -579,7 +603,14 @@ impl JsrModuleLoader {
         referrer: &str,
         format: ModuleFormat,
         bytes: Vec<u8>,
+        requested: &deno_core::RequestedModuleType,
     ) -> Result<ModuleSource, LoadFailure> {
+        if let crate::import_with::RequestedAttr::Typed(kind) =
+            crate::import_with::requested_attr(requested)
+        {
+            return crate::import_with::attribute_module_source(url, kind, bytes, None, url.path())
+                .map_err(|reason| self.load_failure(url, referrer, reason));
+        }
         let code = match format {
             ModuleFormat::JavaScript => ModuleSourceCode::Bytes(bytes.into_boxed_slice().into()),
             ModuleFormat::TypeScript => {
@@ -758,7 +789,7 @@ impl ModuleLoader for JsrModuleLoader {
             .map(|referrer| referrer.specifier.as_str())
             .unwrap_or("");
         if self.is_jsr_candidate(module_specifier) {
-            return match self.load_jsr(module_specifier, referrer) {
+            return match self.load_jsr(module_specifier, referrer, &options.requested_module_type) {
                 Ok(source) => {
                     self.mark_jsr_loaded(module_specifier);
                     ModuleLoadResponse::Sync(Ok(source))

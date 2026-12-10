@@ -394,7 +394,8 @@ fn rejects_import_attributes_for_files_and_builtins() {
             .expect_err("import attributes must be rejected");
         let message = error.to_string();
         assert!(
-            message.contains("module type attributes are not implemented"),
+            message.contains("ERR_IMPORT_ATTRIBUTE_UNSUPPORTED")
+                || message.contains("ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE"),
             "{name}: {message}"
         );
         assert!(

@@ -607,6 +607,7 @@ mod package_resolution_tests {
                 cache_control: None,
                 date: None,
                 age: None,
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(route.3.clone().into_bytes())),
             })
         }

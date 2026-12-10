@@ -17,7 +17,7 @@
 //! The type is not `Send` and must be used from the thread that created it.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -1204,6 +1204,7 @@ impl Runtime {
                 module_loader: Some(module_loader),
                 extensions,
                 create_params,
+                validate_import_attributes_cb: Some(Box::new(validate_import_attributes)),
                 ..Default::default()
             })
         };
@@ -2233,6 +2234,57 @@ async fn run_tests(js: &mut JsRuntime) -> Result<TestReport, Error> {
         .await
         .map_err(Error::Core)?;
     read_test_report(js, value)
+}
+
+/// Rejects unknown import-attribute keys and unsupported `type` values.
+///
+/// `deno_core` strips attributes down to `RequestedModuleType` before the
+/// loader runs, so an extra key such as `extra` is only visible here. Throwing
+/// aborts the import instead of ignoring the key. A failed string allocation
+/// still throws, so the callback never returns success.
+fn validate_import_attributes(
+    scope: &mut v8::PinScope,
+    attributes: &HashMap<String, String>,
+    context: &deno_core::ImportAttributesContext,
+) {
+    let pairs = attributes
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()));
+    let checked = vaeljs_module_policy::import_attr::validate_attributes(pairs).and_then(|kind| {
+        if let Some(kind) = kind {
+            vaeljs_module_policy::import_attr::reject_builtin_attribute(&context.specifier, kind)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = checked {
+        let message = format!("{}{}", error.message, context.format_location());
+        throw_import_attribute_exception(scope, &message);
+    }
+}
+
+const ATTRIBUTE_EXCEPTION_FALLBACK: &[u8] =
+    b"ERR_IMPORT_ATTRIBUTE_UNSUPPORTED: invalid import attribute";
+
+fn throw_import_attribute_exception(scope: &mut v8::PinScope, message: &str) {
+    let text = v8::String::new(scope, message).or_else(|| {
+        v8::String::new_from_one_byte(
+            scope,
+            ATTRIBUTE_EXCEPTION_FALLBACK,
+            v8::NewStringType::Normal,
+        )
+        .or_else(|| {
+            v8::String::new(
+                scope,
+                "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED: invalid import attribute",
+            )
+        })
+    });
+    if let Some(text) = text {
+        let exception = v8::Exception::type_error(scope, text);
+        scope.throw_exception(exception);
+    } else {
+        scope.throw_exception(v8::undefined(scope).into());
+    }
 }
 
 /// Reads the primitives from the null-prototype summary object.

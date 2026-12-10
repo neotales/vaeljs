@@ -1525,6 +1525,7 @@ mod tests {
                     cache_control: None,
                     date: None,
                     age: None,
+                    content_type: None,
                     body: Box::new(std::io::Cursor::new(body)),
                 })
             }

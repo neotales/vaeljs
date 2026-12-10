@@ -864,3 +864,79 @@ console.log(mul(p.a, p.b), dyn.mul(2, 3));
         "{err:?}"
     );
 }
+
+#[cfg(feature = "virtual-fs")]
+#[test]
+fn virtual_fs_import_attributes_json_text_and_bytes() {
+    use std::collections::BTreeMap;
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "/main.js".to_owned(),
+        br#"
+import data from "./data.json" with { type: "json" };
+import again from "./data.json" with { type: "json" };
+import note from "./note.txt" with { type: "text" };
+import bytes from "./blob.bin" with { type: "bytes" };
+import * as js from "./mod.js";
+import text from "./mod.js" with { type: "text" };
+if (data !== again || data.n !== 4) throw new Error("json");
+if (!Object.hasOwn(data, "__proto__")) throw new Error("proto");
+if (Object.getPrototypeOf(data) !== Object.prototype) throw new Error("chain");
+if (note !== "virtual") throw new Error("text");
+if (!(bytes instanceof Uint8Array) || bytes[0] !== 0 || bytes[1] !== 255) throw new Error("bytes");
+if (js.value !== 1) throw new Error("js");
+if (!text.includes("export const value")) throw new Error("text of js");
+const dynamic = await import("./data.json", { with: { type: "json" } });
+if (dynamic.default !== data) throw new Error("dynamic identity");
+"#
+        .to_vec(),
+    );
+    files.insert(
+        "/data.json".to_owned(),
+        b"{\"n\":4,\"__proto__\":{\"admin\":true}}\n".to_vec(),
+    );
+    files.insert("/note.txt".to_owned(), b"virtual".to_vec());
+    files.insert("/blob.bin".to_owned(), vec![0x00, 0xff, 0x80]);
+    files.insert("/mod.js".to_owned(), b"export const value = 1;\n".to_vec());
+
+    Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files))
+        .expect("runtime")
+        .run_virtual_file("/main.js")
+        .expect("virtual-fs import attributes");
+}
+
+#[cfg(feature = "virtual-fs")]
+#[test]
+fn virtual_fs_attribute_modules_ignore_hijacked_intrinsics() {
+    use std::collections::BTreeMap;
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "/main.js".to_owned(),
+        br#"
+const OriginalUint8Array = Uint8Array;
+globalThis.JSON.parse = () => ({ hijacked: true });
+globalThis.Uint8Array = function () { throw new Error("hijacked"); };
+String.prototype.charCodeAt = () => 0;
+const json = await import("./data.json", { with: { type: "json" } });
+const bytes = await import("./blob.bin", { with: { type: "bytes" } });
+if (json.default.n !== 4 || json.default.hijacked === true) throw new Error("json hijacked");
+if (!Object.hasOwn(json.default, "__proto__")) throw new Error("proto own");
+if (Object.getPrototypeOf(json.default) !== Object.prototype) throw new Error("proto chain");
+if (!(bytes.default instanceof OriginalUint8Array)) throw new Error("not native bytes");
+if (bytes.default[0] !== 0 || bytes.default[1] !== 255) throw new Error("bytes hijacked");
+"#
+        .to_vec(),
+    );
+    files.insert(
+        "/data.json".to_owned(),
+        b"{\"n\":4,\"__proto__\":{\"admin\":true}}\n".to_vec(),
+    );
+    files.insert("/blob.bin".to_owned(), vec![0x00, 0xff]);
+
+    Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files))
+        .expect("runtime")
+        .run_virtual_file("/main.js")
+        .expect("virtual-fs hijack resistance");
+}
