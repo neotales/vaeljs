@@ -10,8 +10,10 @@
 // so `const { Buffer } = require("node:buffer")` is a legal shadow.
 //
 // cjsHost.resolveCjs(parentId, specifier) ->
-//   { kind: "builtin" | "cjs" | "json", id: string, dirname?: string }
-//   Throws ERR_REQUIRE_ESM or ERR_UNSUPPORTED. For "builtin", id is "node:...".
+//   { kind: "builtin" | "cjs" | "json" | "esm", id: string, dirname?: string }
+//   "esm" is a sync confined npm: module. requireEsm(id) returns its namespace.
+//   ERR_REQUIRE_ASYNC_MODULE if that graph has top-level await. For "builtin",
+//   id is "node:...".
 // cjsHost.loadCjsSource(id) -> string   (UTF-8, capped at 16 MiB on the Rust side)
 // cjsHost.canCreateRequire(filename, engineStack) ->
 //   { allowed: boolean, parentId?: string, dirname?: string }
@@ -21,6 +23,9 @@
 //   echoes it. A null stack fails closed before the host is asked. V8 ignores
 //   the string and reads the native stack. A script-supplied URL is not
 //   permission.
+// cjsHost.requireEsm(id) -> module namespace object
+//   Sync require() of an npm:// ESM file. Throws ERR_REQUIRE_ASYNC_MODULE when
+//   the module or a transitive ESM dependency has top-level await.
 // cjsHost.allowFacade(url) ->
 //   { allowed: boolean, dirname?: string }
 //   True only for an npm:// URL this isolate's loader minted as a CJS facade.
@@ -345,6 +350,9 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             if (resolved.kind === "cjs") {
                 return loadCjs(resolved.id, resolved.dirname, parentModule);
             }
+            if (resolved.kind === "esm") {
+                return loadEsm(resolved.id);
+            }
             throw makeError("ERR_INVALID_ARG_VALUE", "cjsHost.resolveCjs returned unknown kind");
         }
 
@@ -386,6 +394,56 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             paths: [],
         });
         return parsed;
+    }
+
+    function namespaceValue(ns) {
+        if (ns != null && typeof ns === "object" && Object.hasOwn(ns, "module.exports")) {
+            return ns["module.exports"];
+        }
+        return ns;
+    }
+
+    function loadEsm(id) {
+        const cached = cache.get(id);
+        if (cached) {
+            if (cached.evaluating) {
+                throw makeError(
+                    "ERR_REQUIRE_CYCLE",
+                    "cannot require() ECMAScript module `" + id + "` while it is evaluating",
+                );
+            }
+            return namespaceValue(cached.ns);
+        }
+        if (typeof cjsHost.requireEsm !== "function") {
+            throw makeError(
+                "ERR_REQUIRE_ESM",
+                "cannot require() an ECMAScript module: ERR_REQUIRE_ESM",
+            );
+        }
+        const entry = {
+            exports: undefined,
+            ns: null,
+            evaluating: true,
+            id: id,
+            filename: id,
+            path: dirnameOf(id),
+            loaded: false,
+            children: [],
+            paths: [],
+        };
+        cache.set(id, entry);
+        try {
+            const ns = cjsHost.requireEsm(id);
+            entry.ns = ns;
+            entry.evaluating = false;
+            entry.loaded = true;
+            const value = namespaceValue(ns);
+            entry.exports = value;
+            return value;
+        } catch (err) {
+            cache.delete(id);
+            throw err;
+        }
     }
 
     function loadCjs(id, dirname, parentModule) {

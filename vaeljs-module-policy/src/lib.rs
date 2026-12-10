@@ -23,6 +23,8 @@
 use std::path::Path;
 
 pub mod cjs_exports;
+#[cfg(feature = "cjs-exports")]
+pub mod esm_static;
 pub mod host;
 pub mod import_attr;
 #[cfg(feature = "test-glob")]
@@ -31,8 +33,13 @@ pub mod test_glob;
 pub mod typescript;
 
 #[cfg(feature = "cjs-exports")]
-pub use cjs_exports::{extract_cjs_named_exports, looks_like_esm_syntax};
+pub use cjs_exports::{
+    CjsExportScan, extract_cjs_named_exports, looks_like_esm_syntax, named_exports_following,
+    scan_cjs_exports,
+};
 pub use cjs_exports::{js_string_literal, render_cjs_facade, render_json_facade};
+#[cfg(feature = "cjs-exports")]
+pub use esm_static::{EsmStaticEdge, EsmStaticScan, scan_esm_static};
 
 /// How a file would be executed, decided by its name alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

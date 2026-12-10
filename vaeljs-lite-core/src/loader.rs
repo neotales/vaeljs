@@ -88,7 +88,7 @@ fn attribute_resolve_error(base: &str, name: &str, message: String) -> Error {
 }
 
 /// Sets `import.meta.url` on a newly declared QuickJS module.
-pub(super) fn set_import_meta_url(
+pub(crate) fn set_import_meta_url(
     module: &Module<'_, Declared>,
     meta_url: &str,
 ) -> rquickjs::Result<()> {
@@ -1029,20 +1029,39 @@ impl FileResolver {
 }
 
 impl Resolver for FileResolver {
+    // Without `node-compat`, `ctx` is only forwarded to the attribute re-entry.
+    #[allow(clippy::only_used_in_recursion)]
     fn resolve<'js>(
         &mut self,
-        _ctx: &Ctx<'js>,
+        ctx: &Ctx<'js>,
         base: &str,
         name: &str,
         attributes: Option<ImportAttributes<'js>>,
     ) -> Result<String> {
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        if let Some(state) = ctx.userdata::<crate::npm_cjs::NpmCjsRuntime>() {
+            let scope = &state.policy.require_esm;
+            // Only the root `Module::import` of the URL prepare armed. A child
+            // `import "npm://other-instance/..."` must not skip the referrer check.
+            if scope.accepts_import_root(name) {
+                return Ok(name.to_owned());
+            }
+            if scope.confines(base) && is_refused_require_esm_specifier(name) {
+                return Err(Error::new_resolving_message(
+                    display_referrer(base),
+                    display_specifier(name),
+                    format!("require(esm) cannot load `{}`", display_specifier(name)),
+                ));
+            }
+        }
+
         vaeljs_module_policy::import_attr::reject_forged_typed_name(name)
             .map_err(|error| attribute_resolve_error(base, name, error.message))?;
         let kind = classify_import_attributes(base, name, attributes.as_ref())?;
         if let Some(kind) = kind {
             vaeljs_module_policy::import_attr::reject_builtin_attribute(name, kind)
                 .map_err(|error| attribute_resolve_error(base, name, error.message))?;
-            let resolved = self.resolve(_ctx, base, name, None)?;
+            let resolved = self.resolve(ctx, base, name, None)?;
             vaeljs_module_policy::import_attr::reject_builtin_attribute(&resolved, kind)
                 .map_err(|error| attribute_resolve_error(base, name, error.message))?;
             return Ok(vaeljs_module_policy::import_attr::typed_module_name(
@@ -1274,7 +1293,14 @@ impl Resolver for FileResolver {
         // 2. Virtual `npm://` referrers stay strictly inside their CAS graph.
         #[cfg(feature = "npm")]
         if is_npm_referrer(base) {
-            return self.resolve_from_npm_referrer(base, name);
+            let resolved = self.resolve_from_npm_referrer(base, name)?;
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            if let Some(state) = ctx.userdata::<crate::npm_cjs::NpmCjsRuntime>()
+                && state.policy.require_esm.confines(base)
+            {
+                state.policy.require_esm.note(&resolved);
+            }
+            return Ok(resolved);
         }
         #[cfg(feature = "npm")]
         if is_github_pkg_referrer(base) {
@@ -1612,6 +1638,17 @@ fn is_bare_node_candidate(specifier: &str) -> bool {
         && !is_windows_drive_path(specifier)
 }
 
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+fn is_refused_require_esm_specifier(specifier: &str) -> bool {
+    let scheme = specifier.split_once(':').map(|(scheme, _)| scheme);
+    scheme.is_some_and(|scheme| {
+        scheme.eq_ignore_ascii_case("vael")
+            || scheme.eq_ignore_ascii_case("file")
+            || scheme.eq_ignore_ascii_case("https")
+            || scheme.eq_ignore_ascii_case("http")
+    })
+}
+
 #[cfg(feature = "npm")]
 fn is_npm_referrer(referrer: &str) -> bool {
     !is_windows_drive_path(referrer) && Url::parse(referrer).is_ok_and(|url| url.scheme() == "npm")
@@ -1898,7 +1935,9 @@ impl FileLoader {
             .npm
             .load_classified(url)
             .map_err(|reason| Error::new_loading_message(display_specifier(name), reason))?;
-        let prepared = crate::npm_cjs::source_for_kind(name, bytes, &file)
+        let mut follow =
+            |parent: &str, spec: &str| crate::npm_cjs::cjs_reexport_child(&self.npm, parent, spec);
+        let prepared = crate::npm_cjs::source_for_kind(name, bytes, &file, &mut follow)
             .map_err(|reason| Error::new_loading_message(display_specifier(name), reason))?;
         let source = match prepared {
             crate::npm_cjs::NpmBytes::JavaScript(bytes) => bytes,

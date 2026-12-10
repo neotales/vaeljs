@@ -222,7 +222,10 @@ mod lex {
     use deno_ast::ParseParams;
     use deno_ast::parse_module;
     use deno_ast::parse_script;
+    use std::collections::BTreeMap;
+
     use deno_ast::swc::ast::AssignTarget;
+    use deno_ast::swc::ast::CallExpr;
     use deno_ast::swc::ast::Callee;
     use deno_ast::swc::ast::Decl;
     use deno_ast::swc::ast::Expr;
@@ -232,6 +235,7 @@ mod lex {
     use deno_ast::swc::ast::ModuleDecl;
     use deno_ast::swc::ast::ModuleItem;
     use deno_ast::swc::ast::ObjectLit;
+    use deno_ast::swc::ast::Pat;
     use deno_ast::swc::ast::Program;
     use deno_ast::swc::ast::Prop;
     use deno_ast::swc::ast::PropName;
@@ -241,16 +245,38 @@ mod lex {
 
     use super::{is_facade_export_name, strip_bom_and_shebang};
 
+    /// Static names plus relative star-reexport specifiers from one CJS file.
+    pub struct CjsExportScan {
+        /// Facade-safe names assigned in this file, sorted.
+        pub names: Vec<String>,
+        /// Relative `require()` targets of `__exportStar` / `__export` /
+        /// `Object.assign(exports, require(...))`, in source order.
+        pub reexports: Vec<String>,
+    }
+
     /// Collects static top-level CommonJS export names.
     ///
     /// The source is wrapped as a function so `return` is legal, then parsed
     /// with `deno_ast::parse_script`. Only the wrapper function's statement
-    /// list is walked. Nested functions, arrows, and methods are not entered.
+    /// list is walked, plus the body of a UMD factory whose parameter is
+    /// named `exports`. Nested functions, arrows, and methods are not entered.
     /// A parse failure returns an empty list; evaluation still reports the
     /// syntax error.
     pub fn extract_cjs_named_exports(source: &str) -> Vec<String> {
+        scan_cjs_exports(source).names
+    }
+
+    /// Like [`extract_cjs_named_exports`], and also records relative re-exports.
+    ///
+    /// Re-export specifiers are not resolved here. The loader follows them
+    /// inside the same package, with a depth and file cap.
+    pub fn scan_cjs_exports(source: &str) -> CjsExportScan {
+        let empty = CjsExportScan {
+            names: Vec::new(),
+            reexports: Vec::new(),
+        };
         if !super::export_parse_within_limits(source) {
-            return Vec::new();
+            return empty;
         }
         let cleaned = strip_bom_and_shebang(source);
         let wrapped = format!(
@@ -258,7 +284,7 @@ mod lex {
         );
         let Ok(specifier) = deno_ast::ModuleSpecifier::parse("file:///vaeljs-cjs-exports.js")
         else {
-            return Vec::new();
+            return empty;
         };
         let Ok(parsed) = parse_script(ParseParams {
             specifier,
@@ -268,18 +294,73 @@ mod lex {
             scope_analysis: false,
             maybe_syntax: None,
         }) else {
-            return Vec::new();
+            return empty;
         };
         let program = parsed.program();
         let Program::Script(script) = program.as_ref() else {
-            return Vec::new();
+            return empty;
         };
         let Some(stmts) = wrapper_stmts(script) else {
-            return Vec::new();
+            return empty;
         };
         let mut names = BTreeSet::new();
+        let mut reexports = Vec::new();
+        let mut seen_reexports = BTreeSet::new();
+        let mut aliases = std::collections::BTreeMap::new();
         for stmt in stmts {
-            collect_stmt(stmt, &mut names);
+            collect_stmt(
+                stmt,
+                &mut names,
+                &mut reexports,
+                &mut seen_reexports,
+                &mut aliases,
+            );
+        }
+        CjsExportScan {
+            names: names.into_iter().collect(),
+            reexports,
+        }
+    }
+
+    /// Maximum re-export chain depth followed by [`named_exports_following`].
+    pub const CJS_REEXPORT_MAX_DEPTH: usize = 16;
+    /// Maximum files visited by [`named_exports_following`], including the root.
+    pub const CJS_REEXPORT_MAX_FILES: usize = 64;
+
+    /// Names from `root_source` plus relative CJS re-exports `load_child` can open.
+    ///
+    /// `load_child(parent_key, specifier)` returns the child key and UTF-8 source.
+    /// A miss, a cycle, or either cap stops that branch. The walk does not fail
+    /// the caller: a file that does not parse contributes no names.
+    pub fn named_exports_following(
+        root_key: &str,
+        root_source: &str,
+        mut load_child: impl FnMut(&str, &str) -> Option<(String, String)>,
+    ) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        seen.insert(root_key.to_owned());
+        let mut files = 1usize;
+        let mut stack = vec![(root_key.to_owned(), root_source.to_owned(), 0usize)];
+        while let Some((key, source, depth)) = stack.pop() {
+            let scan = scan_cjs_exports(&source);
+            names.extend(scan.names);
+            if depth >= CJS_REEXPORT_MAX_DEPTH || files >= CJS_REEXPORT_MAX_FILES {
+                continue;
+            }
+            for spec in scan.reexports {
+                let Some((child_key, child_source)) = load_child(&key, &spec) else {
+                    continue;
+                };
+                if !seen.insert(child_key.clone()) {
+                    continue;
+                }
+                files += 1;
+                if files > CJS_REEXPORT_MAX_FILES {
+                    break;
+                }
+                stack.push((child_key, child_source, depth + 1));
+            }
         }
         names.into_iter().collect()
     }
@@ -350,13 +431,34 @@ mod lex {
         }
     }
 
-    fn collect_stmt(stmt: &Stmt, names: &mut BTreeSet<String>) {
+    fn collect_stmt(
+        stmt: &Stmt,
+        names: &mut BTreeSet<String>,
+        reexports: &mut Vec<String>,
+        seen_reexports: &mut BTreeSet<String>,
+        aliases: &mut BTreeMap<String, String>,
+    ) {
         match stmt {
-            Stmt::Expr(expr_stmt) => collect_expr(expr_stmt.expr.as_ref(), names),
+            Stmt::Expr(expr_stmt) => {
+                collect_expr(
+                    expr_stmt.expr.as_ref(),
+                    names,
+                    reexports,
+                    seen_reexports,
+                    aliases,
+                );
+            }
             Stmt::Decl(Decl::Var(var)) => {
                 for declarator in &var.decls {
                     if let Some(init) = &declarator.init {
-                        collect_expr(init.as_ref(), names);
+                        if let (Some(binding), Some(spec)) = (
+                            binding_ident(&declarator.name),
+                            require_specifier(init.as_ref()),
+                        ) && is_relative_reexport(spec)
+                        {
+                            aliases.insert(binding, spec.to_owned());
+                        }
+                        collect_expr(init.as_ref(), names, reexports, seen_reexports, aliases);
                     }
                 }
             }
@@ -364,21 +466,54 @@ mod lex {
         }
     }
 
-    fn collect_expr(expr: &Expr, names: &mut BTreeSet<String>) {
+    fn collect_expr(
+        expr: &Expr,
+        names: &mut BTreeSet<String>,
+        reexports: &mut Vec<String>,
+        seen_reexports: &mut BTreeSet<String>,
+        aliases: &mut BTreeMap<String, String>,
+    ) {
         match unwrap_paren(expr) {
             Expr::Seq(seq) => {
                 for item in &seq.exprs {
-                    collect_expr(item.as_ref(), names);
+                    collect_expr(item.as_ref(), names, reexports, seen_reexports, aliases);
                 }
             }
-            Expr::Unary(unary) => collect_expr(unary.arg.as_ref(), names),
+            Expr::Unary(unary) => {
+                collect_expr(
+                    unary.arg.as_ref(),
+                    names,
+                    reexports,
+                    seen_reexports,
+                    aliases,
+                );
+            }
             Expr::Assign(assign) => {
                 collect_assignment(&assign.left, assign.right.as_ref(), names);
-                collect_expr(assign.right.as_ref(), names);
+                collect_expr(
+                    assign.right.as_ref(),
+                    names,
+                    reexports,
+                    seen_reexports,
+                    aliases,
+                );
             }
-            Expr::Call(call) => collect_define_property(call, names),
+            Expr::Call(call) => collect_call(call, names, reexports, seen_reexports, aliases),
             _ => {}
         }
+    }
+
+    fn collect_call(
+        call: &CallExpr,
+        names: &mut BTreeSet<String>,
+        reexports: &mut Vec<String>,
+        seen_reexports: &mut BTreeSet<String>,
+        aliases: &mut BTreeMap<String, String>,
+    ) {
+        collect_define_property(call, names);
+        collect_define_properties(call, names);
+        collect_assign_or_export_helper(call, names, reexports, seen_reexports, aliases);
+        walk_umd_factory(call, names, reexports, seen_reexports);
     }
 
     fn collect_assignment(target: &AssignTarget, right: &Expr, names: &mut BTreeSet<String>) {
@@ -515,6 +650,319 @@ mod lex {
         }
     }
 
+    fn collect_define_properties(call: &CallExpr, names: &mut BTreeSet<String>) {
+        let Some(target) = exports_method_target(call, "Object", "defineProperties") else {
+            return;
+        };
+        let Some(desc) = call.args.get(1) else {
+            return;
+        };
+        if target.spread.is_some()
+            || desc.spread.is_some()
+            || !is_exports_target(target.expr.as_ref())
+        {
+            return;
+        }
+        let Expr::Object(object) = unwrap_paren(desc.expr.as_ref()) else {
+            return;
+        };
+        collect_object_keys(object, names);
+    }
+
+    fn collect_assign_or_export_helper(
+        call: &CallExpr,
+        names: &mut BTreeSet<String>,
+        reexports: &mut Vec<String>,
+        seen_reexports: &mut BTreeSet<String>,
+        aliases: &BTreeMap<String, String>,
+    ) {
+        let Callee::Expr(callee) = &call.callee else {
+            return;
+        };
+        let callee = unwrap_paren(callee.as_ref());
+        if is_member_call(callee, "Object", "assign") {
+            let Some(target) = call.args.first() else {
+                return;
+            };
+            if target.spread.is_some() || !is_exports_target(target.expr.as_ref()) {
+                return;
+            }
+            for arg in call.args.iter().skip(1) {
+                if arg.spread.is_some() {
+                    continue;
+                }
+                note_require_reexport(arg.expr.as_ref(), reexports, seen_reexports, aliases);
+                if let Expr::Object(object) = unwrap_paren(arg.expr.as_ref()) {
+                    collect_object_keys(object, names);
+                }
+            }
+            return;
+        }
+        let Some(helper) = helper_name(callee) else {
+            return;
+        };
+        if helper != "__exportStar" && helper != "__export" {
+            return;
+        }
+        let Some(first) = call.args.first() else {
+            return;
+        };
+        if first.spread.is_some() {
+            return;
+        }
+        if is_exports_target(first.expr.as_ref()) {
+            if let Some(second) = call.args.get(1)
+                && second.spread.is_none()
+                && let Expr::Object(object) = unwrap_paren(second.expr.as_ref())
+            {
+                collect_object_keys(object, names);
+            }
+            return;
+        }
+        note_require_reexport(first.expr.as_ref(), reexports, seen_reexports, aliases);
+    }
+
+    /// Walks a UMD factory whose parameter is named `exports`.
+    ///
+    /// `(function (global, factory) { factory(exports) })(this, function (exports) { ... })`
+    /// and `(function (exports) { exports.md5 = md5 })(module.exports)` both hide
+    /// the assignments inside a function the top-level walk would otherwise skip.
+    fn walk_umd_factory(
+        call: &CallExpr,
+        names: &mut BTreeSet<String>,
+        reexports: &mut Vec<String>,
+        seen_reexports: &mut BTreeSet<String>,
+    ) {
+        let Callee::Expr(callee) = &call.callee else {
+            return;
+        };
+        let callee = unwrap_paren(callee.as_ref());
+        if !matches!(callee, Expr::Fn(_)) {
+            return;
+        }
+        if let Some(body) = fn_exports_body(callee)
+            && call
+                .args
+                .iter()
+                .any(|arg| arg.spread.is_none() && is_exports_target(arg.expr.as_ref()))
+        {
+            walk_body(body, names, reexports, seen_reexports);
+        }
+        for (index, arg) in call.args.iter().enumerate() {
+            if arg.spread.is_some() {
+                continue;
+            }
+            let Some(body) = fn_exports_body(unwrap_paren(arg.expr.as_ref())) else {
+                continue;
+            };
+            // An argument factory is an export site only when this call passes
+            // `exports` into it, or the callee body invokes that parameter with
+            // `exports` / `module.exports`. A bare
+            // `(function () {})(function (exports) { exports.notExported = 1 })`
+            // is not an export.
+            if callee_invokes_arg_with_exports(callee, index) {
+                walk_body(body, names, reexports, seen_reexports);
+            }
+        }
+    }
+
+    fn callee_invokes_arg_with_exports(callee: &Expr, index: usize) -> bool {
+        let Expr::Fn(fn_expr) = unwrap_paren(callee) else {
+            return false;
+        };
+        let Some(param) = fn_expr.function.params.get(index) else {
+            return false;
+        };
+        let Pat::Ident(ident) = &param.pat else {
+            return false;
+        };
+        let Some(body) = &fn_expr.function.body else {
+            return false;
+        };
+        stmts_call_with_exports(&body.stmts, ident.id.sym.as_str())
+    }
+
+    fn stmts_call_with_exports(stmts: &[Stmt], name: &str) -> bool {
+        stmts.iter().any(|stmt| stmt_calls_with_exports(stmt, name))
+    }
+
+    fn stmt_calls_with_exports(stmt: &Stmt, name: &str) -> bool {
+        match stmt {
+            Stmt::Expr(expr) => expr_calls_with_exports(expr.expr.as_ref(), name),
+            Stmt::Block(block) => stmts_call_with_exports(&block.stmts, name),
+            Stmt::If(stmt) => {
+                expr_calls_with_exports(&stmt.test, name)
+                    || stmt_calls_with_exports(&stmt.cons, name)
+                    || stmt
+                        .alt
+                        .as_ref()
+                        .is_some_and(|alt| stmt_calls_with_exports(alt, name))
+            }
+            Stmt::Return(stmt) => stmt
+                .arg
+                .as_ref()
+                .is_some_and(|arg| expr_calls_with_exports(arg, name)),
+            _ => false,
+        }
+    }
+
+    fn expr_calls_with_exports(expr: &Expr, name: &str) -> bool {
+        match unwrap_paren(expr) {
+            Expr::Call(call) => {
+                call_passes_exports(call, name)
+                    || call
+                        .args
+                        .iter()
+                        .any(|arg| expr_calls_with_exports(arg.expr.as_ref(), name))
+            }
+            Expr::Cond(cond) => {
+                expr_calls_with_exports(&cond.test, name)
+                    || expr_calls_with_exports(&cond.cons, name)
+                    || expr_calls_with_exports(&cond.alt, name)
+            }
+            Expr::Bin(bin) => {
+                expr_calls_with_exports(&bin.left, name)
+                    || expr_calls_with_exports(&bin.right, name)
+            }
+            Expr::Seq(seq) => seq
+                .exprs
+                .iter()
+                .any(|item| expr_calls_with_exports(item, name)),
+            Expr::Unary(unary) => expr_calls_with_exports(&unary.arg, name),
+            Expr::Assign(assign) => expr_calls_with_exports(&assign.right, name),
+            Expr::Paren(paren) => expr_calls_with_exports(&paren.expr, name),
+            _ => false,
+        }
+    }
+
+    fn call_passes_exports(call: &CallExpr, name: &str) -> bool {
+        let Callee::Expr(callee) = &call.callee else {
+            return false;
+        };
+        if !is_ident(unwrap_paren(callee.as_ref()), name) {
+            return false;
+        }
+        call.args
+            .iter()
+            .any(|arg| arg.spread.is_none() && is_exports_target(arg.expr.as_ref()))
+    }
+
+    fn walk_body(
+        stmts: &[Stmt],
+        names: &mut BTreeSet<String>,
+        reexports: &mut Vec<String>,
+        seen_reexports: &mut BTreeSet<String>,
+    ) {
+        let mut aliases = BTreeMap::new();
+        for stmt in stmts {
+            collect_stmt(stmt, names, reexports, seen_reexports, &mut aliases);
+        }
+    }
+
+    fn fn_exports_body(expr: &Expr) -> Option<&[Stmt]> {
+        let Expr::Fn(fn_expr) = unwrap_paren(expr) else {
+            return None;
+        };
+        let has_exports = fn_expr.function.params.iter().any(
+            |param| matches!(&param.pat, Pat::Ident(ident) if ident.id.sym.as_str() == "exports"),
+        );
+        if !has_exports {
+            return None;
+        }
+        fn_expr
+            .function
+            .body
+            .as_ref()
+            .map(|body| body.stmts.as_slice())
+    }
+
+    fn exports_method_target<'a>(
+        call: &'a CallExpr,
+        object: &str,
+        method: &str,
+    ) -> Option<&'a deno_ast::swc::ast::ExprOrSpread> {
+        let Callee::Expr(callee) = &call.callee else {
+            return None;
+        };
+        if !is_member_call(unwrap_paren(callee.as_ref()), object, method) {
+            return None;
+        }
+        call.args.first()
+    }
+
+    fn is_member_call(expr: &Expr, object: &str, method: &str) -> bool {
+        let Expr::Member(member) = unwrap_paren(expr) else {
+            return false;
+        };
+        is_ident(member.obj.as_ref(), object) && member_name(&member.prop) == Some(method)
+    }
+
+    fn helper_name(expr: &Expr) -> Option<&str> {
+        match unwrap_paren(expr) {
+            Expr::Ident(ident) => Some(ident.sym.as_str()),
+            Expr::Member(member) => member_name(&member.prop),
+            _ => None,
+        }
+    }
+
+    fn note_require_reexport(
+        expr: &Expr,
+        reexports: &mut Vec<String>,
+        seen: &mut BTreeSet<String>,
+        aliases: &BTreeMap<String, String>,
+    ) {
+        let spec = require_specifier(expr).or_else(|| {
+            let Expr::Ident(ident) = unwrap_paren(expr) else {
+                return None;
+            };
+            aliases.get(ident.sym.as_str()).map(String::as_str)
+        });
+        let Some(spec) = spec else {
+            return;
+        };
+        if is_relative_reexport(spec) && seen.insert(spec.to_owned()) {
+            reexports.push(spec.to_owned());
+        }
+    }
+
+    fn require_specifier(expr: &Expr) -> Option<&str> {
+        let Expr::Call(call) = unwrap_paren(expr) else {
+            return None;
+        };
+        let Callee::Expr(callee) = &call.callee else {
+            return None;
+        };
+        if !is_ident(unwrap_paren(callee.as_ref()), "require") {
+            return None;
+        }
+        let arg = call.args.first()?;
+        if arg.spread.is_some() {
+            return None;
+        }
+        let Expr::Lit(Lit::Str(text)) = unwrap_paren(arg.expr.as_ref()) else {
+            return None;
+        };
+        text.value.as_str()
+    }
+
+    fn is_relative_reexport(spec: &str) -> bool {
+        if spec.is_empty() || spec.contains('\0') || spec.contains('\\') || spec.contains("://") {
+            return false;
+        }
+        spec.starts_with("./") || spec.starts_with("../")
+    }
+
+    fn is_exports_target(expr: &Expr) -> bool {
+        is_exports_ident(expr) || is_module_exports_expr(expr)
+    }
+
+    fn binding_ident(pat: &Pat) -> Option<String> {
+        match pat {
+            Pat::Ident(ident) => Some(ident.id.sym.to_string()),
+            _ => None,
+        }
+    }
+
     fn consider(names: &mut BTreeSet<String>, key: &str) {
         if is_facade_export_name(key) {
             names.insert(key.to_owned());
@@ -531,7 +979,10 @@ mod lex {
 }
 
 #[cfg(feature = "cjs-exports")]
-pub use lex::{extract_cjs_named_exports, looks_like_esm_syntax};
+pub use lex::{
+    CJS_REEXPORT_MAX_DEPTH, CJS_REEXPORT_MAX_FILES, CjsExportScan, extract_cjs_named_exports,
+    looks_like_esm_syntax, named_exports_following, scan_cjs_exports,
+};
 
 #[cfg(test)]
 mod tests {
@@ -675,6 +1126,177 @@ mod tests {
         let names =
             extract_cjs_named_exports("exports.eval = 1; exports.arguments = 2; exports.ok = 3;\n");
         assert_eq!(names, vec!["ok".to_owned()]);
+    }
+
+    #[cfg(feature = "cjs-exports")]
+    #[test]
+    fn extract_typescript_export_star_records_relative_reexports() {
+        let source = r#"
+            "use strict";
+            var __exportStar = function (m, exports) {};
+            __exportStar(require("./types"), exports);
+            var parse_1 = require("./parse");
+            __exportStar(parse_1, exports);
+            __export(require("../sibling.js"));
+            __export(require("bare-pkg"));
+            __export(require("/etc/passwd"));
+        "#;
+        let scan = scan_cjs_exports(source);
+        assert_eq!(
+            scan.reexports,
+            vec![
+                "./types".to_owned(),
+                "./parse".to_owned(),
+                "../sibling.js".to_owned(),
+            ]
+        );
+        assert!(scan.names.is_empty());
+    }
+
+    #[cfg(feature = "cjs-exports")]
+    #[test]
+    fn extract_esbuild_export_helper_and_define_properties() {
+        let source = r#"
+            var __export = (target, all) => {
+                for (var name in all) Object.defineProperty(target, name, { get: all[name] });
+            };
+            __export(exports, {
+                assert: () => assert,
+                "create": () => create,
+                default: () => def,
+            });
+            Object.defineProperties(module.exports, {
+                md5: { enumerable: true, get: function () { return md5; } },
+                sha1: { value: 1 },
+            });
+            Object.assign(exports, require("./extra.js"), { pad: 1 });
+        "#;
+        let scan = scan_cjs_exports(source);
+        assert_eq!(
+            scan.names,
+            vec![
+                "assert".to_owned(),
+                "create".to_owned(),
+                "md5".to_owned(),
+                "pad".to_owned(),
+                "sha1".to_owned(),
+            ]
+        );
+        assert_eq!(scan.reexports, vec!["./extra.js".to_owned()]);
+    }
+
+    #[cfg(feature = "cjs-exports")]
+    #[test]
+    fn extract_umd_factory_exports_parameter() {
+        let source = r#"
+            (function (global, factory) {
+                typeof exports === "object" && typeof module !== "undefined" ? factory(exports) :
+                typeof define === "function" && define.amd ? define(["exports"], factory) :
+                (factory(global.hashwasm = {}));
+            })(this, (function (exports) {
+                "use strict";
+                function hidden() { exports.nested = 1; }
+                exports.md5 = function () { exports.inner = 1; };
+                exports.sha256 = sha256;
+                module.exports.assert = assert;
+            }));
+        "#;
+        assert_eq!(
+            extract_cjs_named_exports(source),
+            vec!["assert".to_owned(), "md5".to_owned(), "sha256".to_owned()]
+        );
+    }
+
+    #[cfg(feature = "cjs-exports")]
+    #[test]
+    fn following_reexports_honors_depth_file_and_cycle_caps() {
+        let names = named_exports_following(
+            "d0.js",
+            "exports.d0 = 1;\n__exportStar(require(\"./d1.js\"), exports);\n",
+            |parent, spec| {
+                let parent_depth = parent
+                    .strip_prefix('d')
+                    .and_then(|rest| rest.strip_suffix(".js"))
+                    .and_then(|rest| rest.parse::<usize>().ok())?;
+                let child = format!("./d{}.js", parent_depth + 1);
+                if spec != child || parent_depth >= 17 {
+                    return None;
+                }
+                let next = parent_depth + 1;
+                let source = if next == 17 {
+                    "exports.d17 = 1;\n".to_owned()
+                } else {
+                    format!(
+                        "exports.d{next} = 1;\n__exportStar(require(\"./d{}.js\"), exports);\n",
+                        next + 1
+                    )
+                };
+                Some((format!("d{next}.js"), source))
+            },
+        );
+        assert!(names.contains(&"d0".to_owned()), "{names:?}");
+        assert!(names.contains(&"d16".to_owned()), "{names:?}");
+        assert!(!names.contains(&"d17".to_owned()), "{names:?}");
+
+        let mut wide = String::from("exports.root = 1;\n");
+        for index in 0..64 {
+            wide.push_str(&format!(
+                "__exportStar(require(\"./c{index}.js\"), exports);\n"
+            ));
+        }
+        let wide_names = named_exports_following("root.js", &wide, |_parent, spec| {
+            let index = spec.strip_prefix("./c")?.strip_suffix(".js")?;
+            Some((format!("c{index}.js"), format!("exports.c{index} = 1;\n")))
+        });
+        assert!(wide_names.contains(&"c62".to_owned()), "{wide_names:?}");
+        assert!(
+            !wide_names.contains(&"c63".to_owned()),
+            "file 65 must be omitted: {wide_names:?}"
+        );
+
+        let mut calls = 0usize;
+        let cycle = named_exports_following(
+            "a.js",
+            "exports.fromA = 1;\n__exportStar(require(\"./b.js\"), exports);\n",
+            |parent, spec| {
+                calls += 1;
+                if parent == "a.js" && spec == "./b.js" {
+                    return Some((
+                        "b.js".to_owned(),
+                        "exports.fromB = 1;\n__exportStar(require(\"./a.js\"), exports);\n"
+                            .to_owned(),
+                    ));
+                }
+                // Returning a.js again is what makes `!seen.insert` run. `None`
+                // here never reaches the cycle guard.
+                if parent == "b.js" && spec == "./a.js" {
+                    return Some((
+                        "a.js".to_owned(),
+                        "exports.fromA = 1;\n__exportStar(require(\"./b.js\"), exports);\n"
+                            .to_owned(),
+                    ));
+                }
+                None
+            },
+        );
+        assert!(
+            calls < 8,
+            "cycle must stop at the seen-set, not the file cap: {calls} loader calls"
+        );
+        assert!(cycle.contains(&"fromA".to_owned()), "{cycle:?}");
+        assert!(cycle.contains(&"fromB".to_owned()), "{cycle:?}");
+        assert_eq!(cycle.len(), 2, "{cycle:?}");
+    }
+
+    #[cfg(feature = "cjs-exports")]
+    #[test]
+    fn umd_argument_without_an_exports_invocation_is_not_an_export() {
+        let source = "(function () {})(function (exports) { exports.notExported = 1; });\n";
+        assert!(
+            extract_cjs_named_exports(source).is_empty(),
+            "{:?}",
+            extract_cjs_named_exports(source)
+        );
     }
 
     #[cfg(feature = "cjs-exports")]

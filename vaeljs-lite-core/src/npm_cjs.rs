@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use rquickjs::function::Opt;
-use rquickjs::{Ctx, Function, JsLifetime, Object, Persistent, Value};
+use rquickjs::{Ctx, FromJs, Function, JsLifetime, Object, Persistent, Value};
 use vaeljs_node_core::canonical::is_known_bare_node_module;
 use vaeljs_node_core::{NPM_CJS_RUNTIME_SOURCE, NPM_CJS_RUNTIME_SPECIFIER};
 
@@ -23,6 +23,64 @@ use crate::npm_loader::NpmLoader;
 
 pub(crate) const RUNTIME_SPECIFIER: &str = NPM_CJS_RUNTIME_SPECIFIER;
 
+#[cfg(feature = "npm")]
+const REQUIRE_ESM_MAX_FILES: usize = 64;
+
+/// Confinement for one `require(esm)` load.
+///
+/// `active_root` is the one canonical `npm://` URL `Module::import` may
+/// short-circuit. The guard clears it when evaluation returns, including on
+/// panic. `confined_urls` stays so a later dynamic `import("vael:*")` from a
+/// noted module still fails closed. A child `import "npm://other-instance/..."`
+/// is not the root and must go through `resolve_from_npm_referrer`.
+pub(crate) struct RequireEsmScope {
+    confined_urls: RefCell<HashSet<String>>,
+    active_root: RefCell<Option<String>>,
+}
+
+impl RequireEsmScope {
+    fn new() -> Self {
+        Self {
+            confined_urls: RefCell::new(HashSet::new()),
+            active_root: RefCell::new(None),
+        }
+    }
+
+    pub(crate) fn confines(&self, referrer: &str) -> bool {
+        referrer.starts_with("npm://") && self.confined_urls.borrow().contains(referrer)
+    }
+
+    pub(crate) fn note(&self, url: &str) {
+        if url.starts_with("npm://") {
+            self.confined_urls.borrow_mut().insert(url.to_owned());
+        }
+    }
+
+    /// True only for the `npm://` URL `prepare_require_esm` is loading.
+    pub(crate) fn accepts_import_root(&self, name: &str) -> bool {
+        self.active_root.borrow().as_deref() == Some(name)
+    }
+
+    #[cfg(feature = "npm")]
+    fn activate(&self, root: &str) -> RequireEsmActiveGuard<'_> {
+        *self.active_root.borrow_mut() = Some(root.to_owned());
+        RequireEsmActiveGuard { scope: self }
+    }
+}
+
+/// Clears the active require(esm) root even if evaluation panics.
+#[cfg(feature = "npm")]
+struct RequireEsmActiveGuard<'a> {
+    scope: &'a RequireEsmScope,
+}
+
+#[cfg(feature = "npm")]
+impl Drop for RequireEsmActiveGuard<'_> {
+    fn drop(&mut self) {
+        *self.scope.active_root.borrow_mut() = None;
+    }
+}
+
 pub(crate) struct NpmCjsPolicy {
     #[cfg(feature = "npm")]
     pub(crate) npm: Option<Rc<NpmLoader>>,
@@ -30,6 +88,7 @@ pub(crate) struct NpmCjsPolicy {
     local_open: RefCell<Option<vaeljs_node_core::cjs_local::LocalCjsRoot>>,
     minted_facades: RefCell<HashSet<String>>,
     authorized: RefCell<HashSet<String>>,
+    pub(crate) require_esm: RequireEsmScope,
 }
 
 impl NpmCjsPolicy {
@@ -44,6 +103,7 @@ impl NpmCjsPolicy {
             local_open: RefCell::new(None),
             minted_facades: RefCell::new(HashSet::new()),
             authorized: RefCell::new(HashSet::new()),
+            require_esm: RequireEsmScope::new(),
         }
     }
 
@@ -180,9 +240,20 @@ fn resolve_host(
                 code: "ERR_INVALID_ARG_VALUE",
                 message: err.to_string(),
             })?;
-            let target = npm
-                .resolve_cjs_specifier(&parent_url, specifier, is_known_bare_node_module)
-                .map_err(map_resolver_error)?;
+            let target = match npm.resolve_cjs_specifier(
+                &parent_url,
+                specifier,
+                is_known_bare_node_module,
+            ) {
+                Ok(target) => target,
+                Err(vaeljs_npm::ResolverError::Exports(vaeljs_npm::ExportsError::RequireEsm {
+                    path,
+                    ..
+                })) => {
+                    return esm_require_resolved(policy, parent, &path);
+                }
+                Err(err) => return Err(map_resolver_error(err)),
+            };
             return match target {
                 NpmCjsTarget::NodeBuiltin(id) => builtin_resolved(id),
                 NpmCjsTarget::File(file) => {
@@ -233,6 +304,34 @@ fn builtin_resolved(id: String) -> Result<Resolved, HostError> {
     } else {
         Err(unsupported_builtin(&id))
     }
+}
+
+#[cfg(feature = "npm")]
+fn esm_require_resolved(
+    policy: &NpmCjsPolicy,
+    parent: &str,
+    rel_path: &str,
+) -> Result<Resolved, HostError> {
+    let parent_url = url::Url::parse(parent).map_err(|err| HostError {
+        code: "ERR_INVALID_ARG_VALUE",
+        message: err.to_string(),
+    })?;
+    let mut parsed =
+        vaeljs_npm::specifier::parse_virtual_url(&parent_url).map_err(|err| HostError {
+            code: "ERR_INVALID_ARG_VALUE",
+            message: err.to_string(),
+        })?;
+    parsed.rel_path = rel_path.to_owned();
+    let target = parsed.to_url().map_err(|err| HostError {
+        code: "ERR_INVALID_ARG_VALUE",
+        message: err.to_string(),
+    })?;
+    policy.authorize(target.as_str());
+    Ok(Resolved {
+        kind: "esm".to_owned(),
+        id: target.to_string(),
+        dirname: Some(npm_dirname(target.as_str())),
+    })
 }
 
 #[cfg(feature = "npm")]
@@ -364,6 +463,8 @@ pub(crate) fn can_create<'js>(
     caller: Option<&str>,
 ) -> rquickjs::Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
+    let owned = vaeljs_node_core::url::confined_npm_filename(filename);
+    let filename = owned.as_deref().unwrap_or(filename);
     if filename.starts_with("npm://") {
         #[cfg(feature = "npm")]
         let allowed = npm_caller_owns_file(policy, filename, caller);
@@ -463,6 +564,14 @@ pub(crate) fn instantiate<'js>(
             allow_facade_object(&ctx, &policy_facade, &url)
         })?,
     )?;
+    let policy_esm = Rc::clone(&policy);
+    host.set(
+        "requireEsm",
+        Function::new(ctx.clone(), move |ctx, id: String| {
+            require_esm_value(&ctx, &policy_esm, &id)
+                .map_err(|err| throw_coded(&ctx, err.code, &err.message))
+        })?,
+    )?;
     host.set(
         "canCreateRequire",
         Function::new(
@@ -487,6 +596,186 @@ pub(crate) fn instantiate<'js>(
     factory.call((host, get_builtin))
 }
 
+fn require_esm_value<'js>(
+    ctx: &Ctx<'js>,
+    policy: &NpmCjsPolicy,
+    id: &str,
+) -> Result<Value<'js>, HostError> {
+    #[cfg(not(feature = "npm"))]
+    {
+        let _ = (ctx, policy, id);
+        return Err(HostError {
+            code: "ERR_REQUIRE_ESM",
+            message: "cannot require() an ECMAScript module: ERR_REQUIRE_ESM".to_owned(),
+        });
+    }
+    #[cfg(feature = "npm")]
+    {
+        require_esm_npm(ctx, policy, id)
+    }
+}
+
+#[cfg(feature = "npm")]
+fn require_esm_npm<'js>(
+    ctx: &Ctx<'js>,
+    policy: &NpmCjsPolicy,
+    id: &str,
+) -> Result<Value<'js>, HostError> {
+    if !id.starts_with("npm://") || !policy.npm_cjs_enabled() {
+        return Err(HostError {
+            code: "ERR_REQUIRE_ESM",
+            message: format!("cannot require() ECMAScript module `{id}`: ERR_REQUIRE_ESM"),
+        });
+    }
+    let Some(npm) = &policy.npm else {
+        return Err(HostError {
+            code: "ERR_UNSUPPORTED",
+            message: "npm: CommonJS is not enabled in this build".to_owned(),
+        });
+    };
+    prepare_require_esm_graph(policy, npm, id)?;
+    let _guard = policy.require_esm.activate(id);
+    // `Module::import` resolves through the runtime loader. An already loaded
+    // `npm://` name is the module a static `import` evaluated, so side effects
+    // run once and the namespace object is the same one.
+    let promise = rquickjs::Module::import(ctx, id).map_err(|err| HostError {
+        code: "ERR_REQUIRE_ESM",
+        message: format!("cannot require() ECMAScript module `{id}`: {err}"),
+    })?;
+    match promise.finish::<Object>() {
+        Ok(namespace) => Ok(namespace.into()),
+        Err(rquickjs::Error::WouldBlock) => Err(async_module_error(id)),
+        Err(err) => Err(host_error_from_catch(ctx, id, &err)),
+    }
+}
+
+#[cfg(feature = "npm")]
+fn prepare_require_esm_graph(
+    policy: &NpmCjsPolicy,
+    npm: &NpmLoader,
+    id: &str,
+) -> Result<(), HostError> {
+    let mut seen = HashSet::new();
+    let mut stack = vec![id.to_owned()];
+    while let Some(current) = stack.pop() {
+        if !seen.insert(current.clone()) {
+            continue;
+        }
+        if seen.len() > REQUIRE_ESM_MAX_FILES {
+            return Err(HostError {
+                code: "ERR_REQUIRE_ESM",
+                message: "require(esm) exceeded the confined module graph cap".to_owned(),
+            });
+        }
+        let url = url::Url::parse(&current).map_err(|err| HostError {
+            code: "ERR_INVALID_ARG_VALUE",
+            message: err.to_string(),
+        })?;
+        let (file, bytes) = npm.load_classified(&url).map_err(|message| HostError {
+            code: "ERR_MODULE_NOT_FOUND",
+            message,
+        })?;
+        policy.require_esm.note(&current);
+        if !matches!(file.load_kind, NpmLoadKind::Esm(_)) {
+            if current == id {
+                return Err(HostError {
+                    code: "ERR_REQUIRE_ESM",
+                    message: format!("cannot require() `{id}`: ERR_REQUIRE_ESM"),
+                });
+            }
+            continue;
+        }
+        let source = String::from_utf8(bytes).map_err(|_| HostError {
+            code: "ERR_UNSUPPORTED",
+            message: "npm: ECMAScript file is not valid UTF-8".to_owned(),
+        })?;
+        let scan = vaeljs_module_policy::scan_esm_static(&current, &source).map_err(|message| {
+            HostError {
+                code: "ERR_REQUIRE_ESM",
+                message,
+            }
+        })?;
+        if scan.top_level_await {
+            return Err(async_module_error(&current));
+        }
+        for edge in scan.edges {
+            if let Err(err) = vaeljs_module_policy::import_attr::validate_attributes(
+                edge.attributes
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            ) {
+                return Err(HostError {
+                    code: err.code(),
+                    message: err.to_string(),
+                });
+            }
+            let resolved = npm
+                .resolve_from_npm_referrer(&url, &edge.specifier)
+                .map_err(|message| HostError {
+                    code: "ERR_MODULE_NOT_FOUND",
+                    message,
+                })?;
+            match resolved {
+                crate::npm_loader::NpmReferrerAction::ResolvedUrl(next) => {
+                    policy.require_esm.note(next.as_str());
+                    stack.push(next.to_string());
+                }
+                crate::npm_loader::NpmReferrerAction::DelegateNodeBuiltin(_) => {}
+                crate::npm_loader::NpmReferrerAction::DelegateVaelBuiltin(builtin) => {
+                    return Err(HostError {
+                        code: "ERR_UNSUPPORTED",
+                        message: format!("require(esm) cannot load `{builtin}`"),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "npm")]
+fn async_module_error(id: &str) -> HostError {
+    HostError {
+        code: "ERR_REQUIRE_ASYNC_MODULE",
+        message: format!(
+            "cannot require() ECMAScript module `{id}` because it contains top-level await: ERR_REQUIRE_ASYNC_MODULE"
+        ),
+    }
+}
+
+#[cfg(feature = "npm")]
+fn host_error_from_catch(ctx: &Ctx<'_>, id: &str, err: &rquickjs::Error) -> HostError {
+    let caught = ctx.catch();
+    let (code, detail) = if let Ok(object) = Object::from_js(ctx, caught) {
+        let code = object.get::<_, String>("code").ok();
+        let message = object.get::<_, String>("message").unwrap_or_default();
+        (code, message)
+    } else {
+        (None, String::new())
+    };
+    let detail = if detail.is_empty() {
+        err.to_string()
+    } else {
+        detail
+    };
+    let code = match code.as_deref() {
+        Some("ERR_REQUIRE_CYCLE") => "ERR_REQUIRE_CYCLE",
+        Some("ERR_REQUIRE_ASYNC_MODULE") => "ERR_REQUIRE_ASYNC_MODULE",
+        Some("ERR_UNSUPPORTED") => "ERR_UNSUPPORTED",
+        Some("ERR_IMPORT_ATTRIBUTE_UNSUPPORTED") => "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED",
+        Some("ERR_IMPORT_ATTRIBUTE_MISSING") => "ERR_IMPORT_ATTRIBUTE_MISSING",
+        Some("ERR_MODULE_NOT_FOUND") => "ERR_MODULE_NOT_FOUND",
+        _ if detail.contains("ERR_REQUIRE_ASYNC_MODULE") || detail.contains("top-level await") => {
+            "ERR_REQUIRE_ASYNC_MODULE"
+        }
+        _ => "ERR_REQUIRE_ESM",
+    };
+    HostError {
+        code,
+        message: format!("cannot require() ECMAScript module `{id}`: {detail}"),
+    }
+}
+
 pub(crate) fn throw_coded<'js>(ctx: &Ctx<'js>, code: &str, message: &str) -> rquickjs::Error {
     let script = format!(
         "(function(code, message) {{ const err = new Error(message); err.code = code; throw err; }})({}, {})",
@@ -507,10 +796,14 @@ pub(crate) enum NpmBytes {
 }
 
 #[cfg(feature = "npm")]
+type CjsReexportFollow<'a> = &'a mut dyn FnMut(&str, &str) -> Option<(String, String)>;
+
+#[cfg(feature = "npm")]
 pub(crate) fn source_for_kind(
     url: &str,
     bytes: Vec<u8>,
     file: &NpmResolvedFile,
+    follow: CjsReexportFollow<'_>,
 ) -> Result<NpmBytes, String> {
     match &file.load_kind {
         NpmLoadKind::Esm(vaeljs_module_policy::ModuleFormat::JavaScript) => {
@@ -529,7 +822,7 @@ pub(crate) fn source_for_kind(
             }
             Ok(NpmBytes::Facade(vaeljs_module_policy::render_cjs_facade(
                 url,
-                &named_exports(&source),
+                &named_exports(url, &source, follow),
             )))
         }
     }
@@ -545,13 +838,38 @@ fn looks_like_esm(_source: &str) -> bool {
     false
 }
 
+/// Loads one relative CJS re-export inside the same package, or `None` on a miss.
+#[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+pub(crate) fn cjs_reexport_child(
+    npm: &crate::npm_loader::NpmLoader,
+    parent: &str,
+    spec: &str,
+) -> Option<(String, String)> {
+    if !(spec.starts_with("./") || spec.starts_with("../")) {
+        return None;
+    }
+    let parent_url = url::Url::parse(parent).ok()?;
+    let target = npm
+        .resolve_cjs_specifier(&parent_url, spec, |_| false)
+        .ok()?;
+    let NpmCjsTarget::File(file) = target else {
+        return None;
+    };
+    if !matches!(file.load_kind, NpmLoadKind::CommonJs) {
+        return None;
+    }
+    let (_loaded, bytes) = npm.load_classified(&file.url).ok()?;
+    let source = String::from_utf8(bytes).ok()?;
+    Some((file.url.to_string(), source))
+}
+
 #[cfg(all(feature = "npm", feature = "cjs-exports"))]
-fn named_exports(source: &str) -> Vec<String> {
-    vaeljs_module_policy::extract_cjs_named_exports(source)
+fn named_exports(url: &str, source: &str, follow: CjsReexportFollow<'_>) -> Vec<String> {
+    vaeljs_module_policy::named_exports_following(url, source, follow)
 }
 
 #[cfg(all(feature = "npm", not(feature = "cjs-exports")))]
-fn named_exports(_source: &str) -> Vec<String> {
+fn named_exports(_url: &str, _source: &str, _follow: CjsReexportFollow<'_>) -> Vec<String> {
     Vec::new()
 }
 

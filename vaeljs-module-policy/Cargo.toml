@@ -23,10 +23,13 @@ test-glob = ["dep:glob"]
 typescript = ["dep:deno_ast", "dep:url"]
 # Static CommonJS named-export walk shared by the V8 and QuickJS loaders.
 # Off by default so `vaeljs-module-policy` still has zero dependencies.
-# Rendering facades does not require this feature.
-cjs-exports = ["dep:deno_ast"]
+# Rendering facades does not require this feature. The await walk uses
+# `swc_ecma_visit` (already in the graph). deno_ast's `visit` feature
+# exact-pins `swc_visit` 2.0.1 and conflicts with the locked 2.0.2.
+cjs-exports = ["dep:deno_ast", "dep:swc_ecma_visit"]
 
 [dependencies]
 deno_ast = { workspace = true, optional = true }
+swc_ecma_visit = { version = "=18.0.1", optional = true }
 glob = { workspace = true, optional = true }
 url = { workspace = true, optional = true }

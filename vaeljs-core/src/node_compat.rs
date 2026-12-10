@@ -3653,6 +3653,8 @@ deno_core::extension!(
         crate::npm_cjs::op_npm_cjs_load,
         crate::npm_cjs::op_npm_cjs_can_create_require,
         crate::npm_cjs::op_npm_cjs_allow_facade,
+        crate::npm_cjs::op_npm_cjs_prepare_require_esm,
+        crate::npm_cjs::op_npm_cjs_finish_require_esm,
     ],
     state = |state| {
         state.put(NodeFdTable::default());

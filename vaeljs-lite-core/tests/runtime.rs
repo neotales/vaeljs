@@ -2048,6 +2048,69 @@ test("vjs test", () => {
 }
 
 #[test]
+fn depd_prepare_stack_trace_receives_call_sites() {
+    let mut runtime = Runtime::new().expect("runtime");
+    runtime
+        .run_source(
+            "depd-stack.js",
+            r#"
+Error.prepareStackTrace = function (_err, stack) { return stack; };
+function callSiteLocation() {
+  const err = new Error();
+  const stack = err.stack;
+  if (!Array.isArray(stack)) throw new Error("stack is not an array: " + typeof stack);
+  const site = stack[0];
+  if (typeof site.isEval !== "function") throw new Error("isEval missing");
+  if (typeof site.getFileName !== "function") throw new Error("getFileName missing");
+  if (typeof site.getLineNumber !== "function") throw new Error("getLineNumber missing");
+  if (typeof site.getColumnNumber !== "function") throw new Error("getColumnNumber missing");
+  if (site.isEval() !== false && site.isEval() !== true) throw new Error("isEval not boolean");
+  if (typeof site.getLineNumber() !== "number") throw new Error("line " + site.getLineNumber());
+  if (String(site.getFileName()).indexOf("depd-stack") === -1) {
+    throw new Error("file " + site.getFileName());
+  }
+}
+callSiteLocation();
+Error.prepareStackTrace = undefined;
+const plain = new Error("plain").stack;
+if (typeof plain !== "string" || plain.indexOf("depd-stack") === -1) {
+  throw new Error("plain stack regressed: " + typeof plain);
+}
+"#,
+        )
+        .expect("depd prepareStackTrace");
+}
+
+#[test]
+fn prepare_stack_trace_accessor_cannot_recurse() {
+    let mut runtime = Runtime::new().expect("runtime");
+    runtime
+        .run_source(
+            "stack-reentry.js",
+            r#"
+let depth = 0;
+Object.defineProperty(Error, "prepareStackTrace", {
+  configurable: true,
+  get() {
+    depth += 1;
+    if (depth > 4) throw new Error("prepareStackTrace accessor recursed");
+    const inner = new Error("inner");
+    const stack = inner.stack;
+    return function () { return stack; };
+  }
+});
+const outer = new Error("outer");
+const stack = outer.stack;
+if (depth > 4) throw new Error("recursed " + depth);
+if (typeof stack !== "string" && typeof stack !== "function" && stack == null) {
+  throw new Error("stack missing");
+}
+"#,
+        )
+        .expect("prepareStackTrace accessor does not recurse");
+}
+
+#[test]
 fn run_source_and_load_source_reject_declaration_files() {
     for name in ["types.d.vts", "TYPES.D.VTS", "types.d.ts"] {
         let mut rt_run = Runtime::new().expect("runtime");

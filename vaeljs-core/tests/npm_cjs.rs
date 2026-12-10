@@ -264,8 +264,8 @@ for (let i = 0; i < 2; i++) {
   catch (e) { tries.push(String(e && e.message)); }
 }
 exports.tries = tries.join("|");
-try { require("./x.mjs"); exports.mjs = "no-throw"; }
-catch (e) { exports.mjs = e && e.code; }
+const mjs = require("./x.mjs");
+exports.mjs = mjs && mjs.x;
 try { require("/etc/passwd"); exports.abs = "no-throw"; }
 catch (e) { exports.abs = e && e.code; }
 "#,
@@ -296,7 +296,7 @@ if (driver.first !== 1 || driver.second !== 2) {
 if (driver.tries !== "boom-1|boom-2") {
   throw new Error("failed eval poisoned cache: " + driver.tries);
 }
-if (driver.mjs !== "ERR_REQUIRE_ESM") throw new Error("mjs " + driver.mjs);
+if (driver.mjs !== 1) throw new Error("mjs " + driver.mjs);
 if (driver.abs !== "ERR_UNSUPPORTED") throw new Error("abs " + driver.abs);
 "#,
     )
@@ -1297,4 +1297,344 @@ if (!s.copied.hasIsBuffer || !s.copied.hasFrom || !s.copied.hasAlloc || !s.copie
 "#,
     )
     .expect("cjs shape");
+}
+
+#[test]
+fn cjs_named_exports_follow_helpers_umd_and_reexports() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"cjs-synth","version":"1.0.0","main":"index.js"}"#,
+            ),
+            (
+                "index.js",
+                r#"
+"use strict";
+function __exportStar(m, exports) {
+  for (const key of Object.keys(m)) exports[key] = m[key];
+}
+__exportStar(require("./types"), exports);
+(function (global, factory) {
+  factory(exports);
+})(this, function (exports) {
+  exports.md5 = function () { return "md5"; };
+  exports.assert = function (value) { return value === true; };
+});
+"#,
+            ),
+            ("types.js", "exports.AttributeAction = \"eq\";\n"),
+        ],
+    );
+    lock_one(project.path(), "cjs-synth", "1.0.0", &sri, &tree);
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+import { AttributeAction, assert, md5 } from "npm:cjs-synth@1.0.0";
+if (AttributeAction !== "eq") throw new Error("reexport " + AttributeAction);
+if (assert(true) !== true) throw new Error("umd assert");
+if (md5() !== "md5") throw new Error("umd md5");
+"#,
+    )
+    .expect("synthesized named exports");
+}
+
+#[test]
+fn require_esm_create_require_and_npm_file_url() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"req-esm","version":"1.0.0","type":"module","main":"driver.cjs"}"#,
+            ),
+            (
+                "driver.cjs",
+                r#"
+const sync = require("./sync.js");
+exports.joined = sync.joined;
+exports.dep = sync.value;
+try {
+  require("./async.js");
+  exports.asyncCode = "accepted";
+} catch (err) {
+  exports.asyncCode = err && err.code;
+}
+"#,
+            ),
+            (
+                "sync.js",
+                "import { join } from \"node:path\";\nimport { dep } from \"./dep.js\";\nexport const joined = join(\"a\", \"b\");\nexport const value = dep;\n",
+            ),
+            ("dep.js", "export const dep = 7;\n"),
+            (
+                "async.js",
+                "await Promise.resolve(1);\nexport const x = 1;\n",
+            ),
+            ("data.json", r#"{"name":"box"}"#),
+            (
+                "shim.mjs",
+                r#"
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { dirname } from "node:path";
+const req = createRequire(import.meta.url);
+const virtual = fileURLToPath(import.meta.url);
+const fromPath = createRequire(virtual);
+export const fromUrl = req("./data.json").name;
+export const fromVirtual = fromPath("./data.json").name;
+export const dir = dirname(virtual);
+export function badScheme() {
+  try {
+    fileURLToPath("https://example.com/a");
+    return "accepted";
+  } catch (err) {
+    return String((err && err.code) || "") + " " + String(err && err.message);
+  }
+}
+"#,
+            ),
+        ],
+    );
+    lock_one(project.path(), "req-esm", "1.0.0", &sri, &tree);
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+import driver from "npm:req-esm@1.0.0";
+import * as shim from "npm:req-esm@1.0.0/shim.mjs";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+if (driver.joined !== "a/b") throw new Error("node import " + driver.joined);
+if (driver.dep !== 7) throw new Error("transitive " + driver.dep);
+if (driver.asyncCode !== "ERR_REQUIRE_ASYNC_MODULE") throw new Error("async " + driver.asyncCode);
+if (shim.fromUrl !== "box" || shim.fromVirtual !== "box") {
+  throw new Error("createRequire " + shim.fromUrl + " " + shim.fromVirtual);
+}
+if (!shim.dir.includes("/__vael_npm__/")) throw new Error("virtual dir " + shim.dir);
+const scheme = shim.badScheme();
+if (!scheme.includes("ERR_INVALID_URL_SCHEME")) throw new Error("scheme " + scheme);
+let userDenied = false;
+try { createRequire(import.meta.url); } catch (err) {
+  userDenied = err && err.code === "ERR_UNSUPPORTED";
+}
+if (!userDenied) throw new Error("user createRequire was accepted");
+let httpsDenied = false;
+try { fileURLToPath("https://example.com/a"); } catch (err) {
+  httpsDenied = String(err && err.message).includes("ERR_INVALID_URL_SCHEME")
+    || err.code === "ERR_INVALID_URL_SCHEME"
+    || err.code === "ERR_INVALID_URL";
+}
+if (!httpsDenied) throw new Error("user https fileURLToPath was accepted");
+"#,
+    )
+    .expect("require(esm), createRequire, fileURLToPath");
+}
+
+#[test]
+fn require_esm_shares_module_cache_and_fails_closed() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"interop","version":"1.0.0","type":"module","main":"driver.cjs"}"#,
+            ),
+            (
+                "counter.mjs",
+                "globalThis.__loads = (globalThis.__loads || 0) + 1;\nexport let value = 1;\nexport function bump() { value += 1; return value; }\n",
+            ),
+            (
+                "other.mjs",
+                "globalThis.__otherLoads = (globalThis.__otherLoads || 0) + 1;\nexport let value = 3;\nexport function bump() { value += 1; return value; }\n",
+            ),
+            (
+                "gate.cjs",
+                "const other = require(\"./other.mjs\");\nexports.value = function () { return other.value; };\nexports.bump = function () { return other.bump(); };\n",
+            ),
+            (
+                "driver.cjs",
+                r#"
+const counter = require("./counter.mjs");
+exports.get = function () { return counter.value; };
+exports.bump = function () { return counter.bump(); };
+function codeOf(file) {
+  try {
+    const value = require(file);
+    return { code: "accepted", value: value };
+  } catch (err) {
+    return { code: err && err.code, message: String(err && err.message) };
+  }
+}
+exports.self = codeOf("./self.mjs");
+exports.loop = codeOf("./loop.cjs");
+exports.json = codeOf("./data.mjs");
+exports.css = codeOf("./css.mjs");
+exports.vael = codeOf("./payload.mjs");
+exports.asyncDirect = codeOf("./async.js");
+exports.asyncTemplate = codeOf("./tmpl.mjs");
+exports.asyncTransitive = codeOf("./sync.mjs");
+exports.typed = codeOf("./typed.mts");
+exports.boom = codeOf("./boom.mjs");
+exports.liveFirst = require("./live.mjs").n;
+globalThis.__replaceLive({ n: 9 });
+exports.liveSecond = require("./live.mjs").n;
+exports.dynLoad = require("./dyn.mjs").load;
+exports.asyncMember = codeOf("./member.mjs");
+exports.cross = codeOf("./cross.mjs");
+exports.ops = codeOf("./ops.mjs");
+"#,
+            ),
+            (
+                "self.mjs",
+                "import { createRequire } from \"node:module\";\ncreateRequire(import.meta.url)(\"./self.mjs\");\nexport const ok = 1;\n",
+            ),
+            (
+                "loop.cjs",
+                "exports.phase = \"partial\";\nconst esm = require(\"./loop.mjs\");\nexports.fromEsm = esm.back && esm.back.phase;\nexports.phase = \"done\";\n",
+            ),
+            (
+                "loop.mjs",
+                "import { createRequire } from \"node:module\";\nexport const back = createRequire(import.meta.url)(\"./loop.cjs\");\n",
+            ),
+            ("box.json", r#"{"name":"boxed"}"#),
+            (
+                "data.mjs",
+                "import data from \"./box.json\" with { type: \"json\" };\nexport const name = data.name;\n",
+            ),
+            ("style.js", "export const rule = 1;\n"),
+            (
+                "css.mjs",
+                "import sheet from \"./style.js\" with { type: \"css\" };\nexport const rule = sheet;\n",
+            ),
+            ("payload.mjs", "import \"vael:fs\";\nexport const x = 1;\n"),
+            (
+                "dyn.mjs",
+                "export function load() { return import(\"vael:fs\"); }\n",
+            ),
+            (
+                "async.js",
+                "globalThis.__asyncBefore = 1;\nawait Promise.resolve(1);\nglobalThis.__asyncAfter = 1;\nexport const x = 1;\n",
+            ),
+            (
+                "tmpl.mjs",
+                "globalThis.__tmplBefore = 1;\nexport const x = `${await 1}`;\nglobalThis.__tmplAfter = 1;\n",
+            ),
+            (
+                "async-child.mjs",
+                "globalThis.__childBefore = 1;\nawait 1;\nglobalThis.__childAfter = 1;\nexport const a = 1;\n",
+            ),
+            (
+                "sync.mjs",
+                "import \"./async-child.mjs\";\nglobalThis.__syncRan = 1;\nexport const ok = 1;\n",
+            ),
+            (
+                "typed.mts",
+                "export const n: number = 4;\nexport const value = n;\n",
+            ),
+            (
+                "boom.mjs",
+                "throw new Error(\"boom-cause\");\nexport const x = 1;\n",
+            ),
+            (
+                "live.mjs",
+                "let current = { n: 1 };\nexport { current as \"module.exports\" };\nglobalThis.__replaceLive = function (next) { current = next; };\n",
+            ),
+            (
+                "member.mjs",
+                "globalThis.__memberBefore = 1;\nconst obj = {};\nconst k = \"x\";\nobj[await k] = 1;\nglobalThis.__memberAfter = 1;\nexport const x = 1;\n",
+            ),
+            (
+                "cross.mjs",
+                "globalThis.__crossBefore = 1;\nimport \"npm://registry.npmjs.org/other-pkg/9.9.9/0/index.js\";\nglobalThis.__crossAfter = 1;\nexport const x = 1;\n",
+            ),
+            (
+                "ops.mjs",
+                "const ops = globalThis.Deno && globalThis.Deno.core && globalThis.Deno.core.ops;\nexport const syncType = typeof (ops && ops.op_import_sync);\nexport const sourceType = typeof (ops && ops.op_import_sync_with_source);\n",
+            ),
+        ],
+    );
+    lock_one(project.path(), "interop", "1.0.0", &sri, &tree);
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+import gate from "npm:interop@1.0.0/gate.cjs";
+import * as other from "npm:interop@1.0.0/other.mjs";
+import * as counter from "npm:interop@1.0.0/counter.mjs";
+import driver from "npm:interop@1.0.0";
+if (globalThis.__otherLoads !== 1) throw new Error("require-then-import loads " + globalThis.__otherLoads);
+if (globalThis.__loads !== 1) throw new Error("import-then-require loads " + globalThis.__loads);
+other.bump();
+if (gate.value() !== other.value) throw new Error("require-first live " + gate.value() + " " + other.value);
+counter.bump();
+if (driver.get() !== counter.value) throw new Error("import-first live " + driver.get() + " " + counter.value);
+if (driver.self.code !== "ERR_REQUIRE_CYCLE") throw new Error("self " + JSON.stringify(driver.self));
+const loopOk = driver.loop.code === "accepted" && driver.loop.value && driver.loop.value.fromEsm === "partial";
+const loopCycle = driver.loop.code === "ERR_REQUIRE_CYCLE";
+if (!loopOk && !loopCycle) throw new Error("loop " + JSON.stringify(driver.loop));
+if (driver.json.code !== "accepted" || driver.json.value.name !== "boxed") {
+  throw new Error("json " + JSON.stringify(driver.json));
+}
+if (driver.css.code === "accepted") throw new Error("css was accepted");
+if (!String(driver.css.code).includes("ERR_IMPORT_ATTRIBUTE") && !String(driver.css.message).includes("ERR_IMPORT_ATTRIBUTE")) {
+  throw new Error("css " + JSON.stringify(driver.css));
+}
+if (driver.vael.code === "accepted" || !String(driver.vael.message + driver.vael.code).includes("vael")) {
+  throw new Error("vael " + JSON.stringify(driver.vael));
+}
+let dynRefused = false;
+try {
+  await driver.dynLoad();
+} catch (err) {
+  dynRefused = String((err && err.message) || err).includes("vael") || String(err && err.code).includes("ERR_");
+}
+if (!dynRefused) throw new Error("dynamic vael:fs was accepted");
+for (const name of ["asyncDirect", "asyncTemplate", "asyncTransitive", "asyncMember"]) {
+  if (driver[name].code !== "ERR_REQUIRE_ASYNC_MODULE") throw new Error(name + " " + JSON.stringify(driver[name]));
+}
+if (driver.cross.code === "accepted" || !String(driver.cross.message).includes("cross-package")) {
+  throw new Error("cross " + JSON.stringify(driver.cross));
+}
+if (driver.ops.code !== "accepted" || driver.ops.value.syncType !== "undefined" || driver.ops.value.sourceType !== "undefined") {
+  throw new Error("ops " + JSON.stringify(driver.ops));
+}
+await Promise.resolve();
+await Promise.resolve();
+if (globalThis.__asyncBefore || globalThis.__asyncAfter || globalThis.__tmplBefore || globalThis.__tmplAfter || globalThis.__childBefore || globalThis.__childAfter || globalThis.__syncRan || globalThis.__memberBefore || globalThis.__memberAfter || globalThis.__crossBefore || globalThis.__crossAfter) {
+  throw new Error("async side effect ran " + JSON.stringify({
+    before: globalThis.__asyncBefore,
+    after: globalThis.__asyncAfter,
+    tmplBefore: globalThis.__tmplBefore,
+    tmplAfter: globalThis.__tmplAfter,
+    childBefore: globalThis.__childBefore,
+    childAfter: globalThis.__childAfter,
+    sync: globalThis.__syncRan,
+    memberBefore: globalThis.__memberBefore,
+    memberAfter: globalThis.__memberAfter,
+    crossBefore: globalThis.__crossBefore,
+    crossAfter: globalThis.__crossAfter,
+  }));
+}
+if (driver.typed.code !== "accepted" || driver.typed.value.value !== 4) {
+  throw new Error("typed " + JSON.stringify(driver.typed));
+}
+if (!String(driver.boom.message).includes("boom-cause")) throw new Error("boom " + JSON.stringify(driver.boom));
+if (driver.liveFirst !== 1 || driver.liveSecond !== 9) {
+  throw new Error("live module.exports " + driver.liveFirst + " " + driver.liveSecond);
+}
+"#,
+    )
+    .expect("require(esm) cache coherence and fail-closed graph");
 }

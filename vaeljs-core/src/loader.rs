@@ -231,6 +231,9 @@ pub(crate) struct FileModuleLoader {
     entry: RefCell<Option<PreparedEntry>>,
     #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
     cjs_minted: RefCell<Option<Rc<RefCell<std::collections::HashSet<String>>>>>,
+    /// `require(esm)` referrers. `vael:*` from these URLs fails closed.
+    #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+    require_esm: RefCell<Option<Rc<crate::npm_cjs::RequireEsmScope>>>,
     /// Observes the requested and final URLs of a remote module before it is
     /// registered.
     ///
@@ -275,6 +278,8 @@ impl FileModuleLoader {
             final_url_observer: RefCell::new(None),
             #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
             cjs_minted: RefCell::new(None),
+            #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+            require_esm: RefCell::new(None),
         }
     }
 
@@ -304,6 +309,8 @@ impl FileModuleLoader {
             final_url_observer: RefCell::new(None),
             #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
             cjs_minted: RefCell::new(None),
+            #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+            require_esm: RefCell::new(None),
         }
     }
 
@@ -311,6 +318,37 @@ impl FileModuleLoader {
     #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
     pub(crate) fn set_cjs_minted(&self, minted: Rc<RefCell<std::collections::HashSet<String>>>) {
         *self.cjs_minted.borrow_mut() = Some(minted);
+    }
+
+    /// Shares the isolate's `require(esm)` confinement set with this loader.
+    #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+    pub(crate) fn set_require_esm(&self, scope: Rc<crate::npm_cjs::RequireEsmScope>) {
+        *self.require_esm.borrow_mut() = Some(scope);
+    }
+
+    #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+    fn require_esm_scope(&self) -> Option<Rc<crate::npm_cjs::RequireEsmScope>> {
+        self.require_esm.borrow().clone()
+    }
+
+    #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+    fn referrer_is_require_esm(&self, referrer: &str) -> bool {
+        self.require_esm_scope()
+            .is_some_and(|scope| scope.confines(referrer))
+    }
+
+    #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+    fn refuse_require_esm_specifier(&self, referrer: &str, specifier: &str) -> bool {
+        self.referrer_is_require_esm(referrer) && is_refused_require_esm_specifier(specifier)
+    }
+
+    #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+    fn note_require_esm_child(&self, referrer: &str, resolved: &str) {
+        if let Some(scope) = self.require_esm_scope()
+            && scope.confines(referrer)
+        {
+            scope.note(resolved);
+        }
     }
 
     /// Configures whether canonical `node:*` compatibility modules resolve.
@@ -894,6 +932,13 @@ impl FileModuleLoader {
         match self.npm.resolve_from_npm_referrer(&referrer_url, specifier) {
             Ok(NpmReferrerAction::ResolvedUrl(url)) => Ok(url),
             Ok(NpmReferrerAction::DelegateVaelBuiltin(canonical_or_spec)) => {
+                #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+                if self.referrer_is_require_esm(referrer) {
+                    return Err(JsErrorBox::generic(with_referrer(
+                        format!("require(esm) cannot load `{canonical_or_spec}`"),
+                        referrer,
+                    )));
+                }
                 if let Some(entry) = self
                     .host_modules
                     .find_by_specifier(&canonical_or_spec, Some(true))
@@ -997,6 +1042,47 @@ impl ModuleLoader for FileModuleLoader {
             return dynamic_builtin_url(&entry.specifier);
         }
 
+        // `op_import_sync` resolves its root with referrer `"."`. Accept only
+        // the one `npm://` URL `prepare_require_esm` armed. Any other specifier
+        // on that referrer is refused, so `op_import_sync("vael:fs")` and
+        // `op_import_sync("npm://other-instance/...")` cannot skip the npm
+        // referrer resolver. Child imports keep their parent URL as referrer
+        // and go through `resolve_from_npm_referrer`.
+        #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+        if let Some(scope) = self.require_esm_scope() {
+            match scope.root_resolve(referrer, specifier) {
+                crate::npm_cjs::RequireEsmRootResolve::Accept => {
+                    return Url::parse(specifier).map_err(|error| {
+                        JsErrorBox::generic(with_referrer(error.to_string(), referrer))
+                    });
+                }
+                crate::npm_cjs::RequireEsmRootResolve::Refuse => {
+                    return Err(JsErrorBox::generic(with_referrer(
+                        format!(
+                            "require(esm) cannot load `{}`",
+                            display_specifier(specifier)
+                        ),
+                        referrer,
+                    )));
+                }
+                crate::npm_cjs::RequireEsmRootResolve::Pass => {}
+            }
+        }
+
+        // `require(esm)` must not gain `vael:*`, `file:`, or `http(s):` even
+        // when the specifier is resolved before the npm referrer branch, and
+        // even when the import is dynamic and runs after `require()` returns.
+        #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+        if self.refuse_require_esm_specifier(referrer, specifier) {
+            return Err(JsErrorBox::generic(with_referrer(
+                format!(
+                    "require(esm) cannot load `{}`",
+                    display_specifier(specifier)
+                ),
+                referrer,
+            )));
+        }
+
         // 1. `vael:*` built-ins (always canonical, never hijacked).
         if let Some(canonical) = builtins::resolve(specifier) {
             return builtin_url(canonical);
@@ -1030,7 +1116,12 @@ impl ModuleLoader for FileModuleLoader {
         // strictly inside the package's verified CAS tree & declared dependencies.
         #[cfg(feature = "npm")]
         if is_npm_referrer(referrer) {
-            return self.resolve_from_npm_referrer(specifier, referrer);
+            let resolved = self.resolve_from_npm_referrer(specifier, referrer);
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            if let Ok(url) = &resolved {
+                self.note_require_esm_child(referrer, url.as_str());
+            }
+            return resolved;
         }
         #[cfg(feature = "npm")]
         if is_github_pkg_referrer(referrer) {
@@ -1839,15 +1930,21 @@ impl FileModuleLoader {
                 ))));
             }
         };
-        let prepared =
-            match crate::npm_cjs::source_for_kind(module_specifier.as_str(), bytes, &file) {
-                Ok(prepared) => prepared,
-                Err(reason) => {
-                    return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
-                        "cannot load {display}: {reason}"
-                    ))));
-                }
-            };
+        let mut follow =
+            |parent: &str, spec: &str| crate::npm_cjs::cjs_reexport_child(&self.npm, parent, spec);
+        let prepared = match crate::npm_cjs::source_for_kind(
+            module_specifier.as_str(),
+            bytes,
+            &file,
+            &mut follow,
+        ) {
+            Ok(prepared) => prepared,
+            Err(reason) => {
+                return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                    "cannot load {display}: {reason}"
+                ))));
+            }
+        };
         let source = match prepared {
             crate::npm_cjs::NpmBytes::JavaScript(bytes) => {
                 ModuleSourceCode::Bytes(bytes.into_boxed_slice().into())
@@ -2046,6 +2143,19 @@ impl FileModuleLoader {
 /// Returns whether `referrer` is a local `file:` URL.
 fn is_file_referrer(referrer: &str) -> bool {
     Url::parse(referrer).is_ok_and(|url| url.scheme() == "file")
+}
+
+/// `vael:*`, `file:`, and `http(s):` are outside a `require(esm)` graph.
+#[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+fn is_refused_require_esm_specifier(specifier: &str) -> bool {
+    let scheme = specifier.split_once(':').map(|(scheme, _)| scheme);
+    scheme.is_some_and(|scheme| {
+        scheme.eq_ignore_ascii_case("vael")
+            || scheme.eq_ignore_ascii_case("file")
+            || scheme.eq_ignore_ascii_case("https")
+            || scheme.eq_ignore_ascii_case("http")
+    }) || builtins::resolve(specifier).is_some()
+        || case_insensitive_builtin(specifier).is_some()
 }
 
 /// Returns whether `referrer` is a resolved virtual `npm://` URL.

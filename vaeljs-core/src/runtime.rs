@@ -1055,6 +1055,8 @@ impl Runtime {
             );
             #[cfg(feature = "npm")]
             files.set_cjs_minted(policy.minted_handle());
+            #[cfg(feature = "npm")]
+            files.set_require_esm(policy.require_esm_scope());
             policy
         };
         #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]

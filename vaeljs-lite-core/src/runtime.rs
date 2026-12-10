@@ -1731,6 +1731,7 @@ impl Runtime {
                 }
                 #[cfg(not(feature = "node-compat"))]
                 let _ = node_compat;
+                install_prepare_stack_trace(&ctx)?;
                 callbacks.init_intrinsics(&ctx)?;
                 ctx.store_userdata(crate::host_bridge::HostBridgeUserdata {
                     plugins: host_plugins,
@@ -3433,6 +3434,127 @@ fn read_test_report(ctx: &Ctx<'_>, value: Value<'_>) -> Result<TestReport, Error
         failures: lines,
     })
 }
+
+/// Installs a V8-compatible `Error.prepareStackTrace` / `CallSite` shim.
+///
+/// QuickJS ignores `Error.prepareStackTrace`, so packages such as `depd` see a
+/// string stack and crash on `stack[1].isEval()`. The getter returns the
+/// original string unless that property is a function. No extra globals are
+/// installed. The confined `createRequire` caller walk captures the intrinsic
+/// getter before this replacement, so a later hook still fails closed there.
+fn install_prepare_stack_trace(ctx: &rquickjs::Ctx<'_>) -> rquickjs::Result<()> {
+    ctx.eval::<(), _>(PREPARE_STACK_TRACE_SHIM)?;
+    Ok(())
+}
+
+const PREPARE_STACK_TRACE_SHIM: &str = r#"(function () {
+  var desc = Object.getOwnPropertyDescriptor(Error.prototype, "stack");
+  if (!desc || typeof desc.get !== "function") return;
+  var original = desc.get;
+  var preparing = false;
+  function isDigits(text) {
+    if (!text || text.length === 0) return false;
+    for (var i = 0; i < text.length; i++) {
+      var code = text.charCodeAt(i);
+      if (code < 48 || code > 57) return false;
+    }
+    return true;
+  }
+  function splitLineCol(location) {
+    var file = location;
+    var line = 0;
+    var column = 0;
+    var colSep = file.lastIndexOf(":");
+    if (colSep > 0 && isDigits(file.slice(colSep + 1))) {
+      column = +file.slice(colSep + 1);
+      file = file.slice(0, colSep);
+      var lineSep = file.lastIndexOf(":");
+      if (lineSep > 1 && file.charAt(lineSep - 1) !== "/" && isDigits(file.slice(lineSep + 1))) {
+        line = +file.slice(lineSep + 1);
+        file = file.slice(0, lineSep);
+      }
+    }
+    return { file: file, line: line, column: column, location: location };
+  }
+  function makeSite(rest) {
+    var fn = "";
+    var loc = rest;
+    var open = rest.lastIndexOf("(");
+    var close = rest.lastIndexOf(")");
+    if (open !== -1 && close > open) {
+      fn = rest.slice(0, open).trim();
+      loc = rest.slice(open + 1, close).trim();
+    }
+    var parts = splitLineCol(loc);
+    var file = parts.file;
+    var evalFrame = file === "<input>" || file === "<eval>" || file === "eval" || file === "<anonymous>";
+    var native = file === "native" || file === "<native>" || fn === "native";
+    return {
+      getFileName: function () { return file || null; },
+      getScriptNameOrSourceURL: function () { return file || null; },
+      getLineNumber: function () { return parts.line || null; },
+      getColumnNumber: function () { return parts.column || null; },
+      getFunctionName: function () { return fn || null; },
+      getTypeName: function () { return null; },
+      getMethodName: function () { return null; },
+      getThis: function () { return undefined; },
+      getFunction: function () { return undefined; },
+      getEvalOrigin: function () { return evalFrame ? file : undefined; },
+      isToplevel: function () { return !fn; },
+      isEval: function () { return evalFrame; },
+      isNative: function () { return native; },
+      isConstructor: function () { return false; },
+      isAsync: function () { return false; },
+      isPromiseAll: function () { return false; },
+      getPromiseIndex: function () { return null; },
+      toString: function () { return "at " + (fn ? fn + " (" + loc + ")" : loc); }
+    };
+  }
+  function parseSites(stack) {
+    if (typeof stack !== "string") return [];
+    var lines = stack.split("\n");
+    var sites = [];
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].replace(/^\s+/, "");
+      if (line.indexOf("at ") !== 0) continue;
+      sites.push(makeSite(line.slice(3).replace(/^\s+/, "")));
+    }
+    return sites;
+  }
+  function stackGet() {
+    if (preparing) return original.call(this);
+    preparing = true;
+    var raw;
+    try {
+      raw = original.call(this);
+      var hook = Error.prepareStackTrace;
+      if (typeof hook !== "function") return raw;
+      return hook.call(Error, this, parseSites(typeof raw === "string" ? raw : ""));
+    } catch (err) {
+      return raw === undefined ? original.call(this) : raw;
+    } finally {
+      preparing = false;
+    }
+  }
+  Object.defineProperty(Error.prototype, "stack", {
+    configurable: true,
+    enumerable: false,
+    get: stackGet
+  });
+  if (typeof Error.captureStackTrace !== "function") {
+    Error.captureStackTrace = function captureStackTrace(target) {
+      if (target == null || (typeof target !== "object" && typeof target !== "function")) return;
+      var err = new Error();
+      var value = stackGet.call(err);
+      Object.defineProperty(target, "stack", {
+        configurable: true,
+        enumerable: false,
+        writable: true,
+        value: value
+      });
+    };
+  }
+})();"#;
 
 /// Returns whether QuickJS has at least one queued job.
 ///

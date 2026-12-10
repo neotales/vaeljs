@@ -269,11 +269,21 @@ pub fn update_url(
     Ok(to_parsed_url(&parsed))
 }
 
+/// POSIX prefix of the virtual path [`file_url_to_path`] returns for a confined
+/// `npm://` package URL. Not a real filesystem root. `createRequire` maps it
+/// back to the canonical `npm://` URL.
+pub const VAEL_NPM_VIRTUAL_ROOT: &str = "/__vael_npm__";
+
 /// Converts a `file:` URL string into a local [`PathBuf`].
+///
+/// A canonical confined `npm://` package URL is the one exception: it becomes
+/// the virtual POSIX path [`npm_url_to_virtual_path`] so `fileURLToPath(import.meta.url)`
+/// inside an `npm:` module has a deterministic directory. `http:`, `https:`,
+/// `ftp:`, `vael:`, and every other scheme still fail.
 ///
 /// Rejects:
 /// * empty strings, strings exceeding [`MAX_URL_BYTES`], or strings with NUL (`\0` / `%00`)
-/// * non-`file:` URLs
+/// * non-`file:` URLs, other than a canonical `npm://` package URL
 /// * non-local hosts on POSIX (anything other than empty or `"localhost"`)
 /// * percent-encoded path separators (`%2f`, `%2F`, `%5c`, `%5C`) in the URL path
 ///
@@ -314,9 +324,12 @@ pub fn file_url_to_path(url_str: &str) -> Result<PathBuf, NodeCoreError> {
         reason: "malformed URL",
     })?;
 
+    if parsed.scheme() == "npm" {
+        return npm_url_to_virtual_path(url_str);
+    }
     if parsed.scheme() != "file" {
         return Err(NodeCoreError::InvalidUrl {
-            reason: "URL scheme must be 'file:'",
+            reason: "URL scheme must be 'file:' (ERR_INVALID_URL_SCHEME)",
         });
     }
 
@@ -418,6 +431,198 @@ pub fn path_to_file_url(path: impl AsRef<Path>) -> Result<String, NodeCoreError>
     Ok(url.into())
 }
 
+/// Virtual POSIX path for a canonical `npm://` package URL.
+///
+/// `npm://registry.npmjs.org/pkg/1.0.0/0/lib/index.js` becomes
+/// `/__vael_npm__/registry.npmjs.org/pkg/1.0.0/0/lib/index.js`. Scoped names
+/// keep the `@scope` segment. The host must be a registry hostname or IP, with
+/// an optional port. `.`, `..`, control characters, and a path that still
+/// contains `..` or `.` after the join are rejected.
+pub fn npm_url_to_virtual_path(url_str: &str) -> Result<PathBuf, NodeCoreError> {
+    let canonical = canonical_npm_url(url_str)?;
+    let parsed = Url::parse(&canonical).map_err(|_| NodeCoreError::InvalidUrl {
+        reason: "malformed npm URL",
+    })?;
+    let host = parsed.host_str().ok_or(NodeCoreError::InvalidUrl {
+        reason: "npm URL is missing a registry host",
+    })?;
+    let path = parsed.path().trim_start_matches('/');
+    let joined = PathBuf::from(format!("{VAEL_NPM_VIRTUAL_ROOT}/{host}/{path}"));
+    if joined.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return Err(NodeCoreError::InvalidUrl {
+            reason: "npm URL path escapes the confined virtual root",
+        });
+    }
+    Ok(joined)
+}
+
+/// Maps a `createRequire` filename back to a canonical `npm://` URL.
+///
+/// Accepts an `npm://` URL or the virtual path from [`npm_url_to_virtual_path`].
+/// Anything else, including `file:` URLs and real filesystem paths, returns
+/// `None` so the caller keeps its existing fail-closed check.
+#[must_use]
+pub fn confined_npm_filename(filename: &str) -> Option<String> {
+    let trimmed = filename.trim();
+    if trimmed.starts_with("npm://") {
+        return canonical_npm_url(trimmed).ok();
+    }
+    virtual_path_to_npm_url(trimmed).ok()
+}
+
+fn virtual_path_to_npm_url(path: &str) -> Result<String, NodeCoreError> {
+    let forward = path.replace('\\', "/");
+    let rest = forward
+        .strip_prefix(VAEL_NPM_VIRTUAL_ROOT)
+        .ok_or(NodeCoreError::InvalidUrl {
+            reason: "path is not a confined npm virtual path",
+        })?;
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    if rest.is_empty() {
+        return Err(NodeCoreError::InvalidUrl {
+            reason: "confined npm virtual path is missing a package",
+        });
+    }
+    canonical_npm_url(&format!("npm://{rest}"))
+}
+
+fn canonical_npm_url(url_str: &str) -> Result<String, NodeCoreError> {
+    if url_str.is_empty()
+        || url_str.len() > MAX_URL_BYTES
+        || url_str.chars().any(|ch| ch == '\0' || ch.is_control())
+    {
+        return Err(NodeCoreError::InvalidUrl {
+            reason: "npm URL is empty, too long, or contains a control character",
+        });
+    }
+    let parsed = Url::parse(url_str).map_err(|_| NodeCoreError::InvalidUrl {
+        reason: "malformed npm URL",
+    })?;
+    validate_npm_package_url(&parsed)?;
+    Ok(parsed.to_string())
+}
+
+/// Structural check for a confined `npm://` package URL. No npm-crate dependency.
+fn validate_npm_package_url(url: &Url) -> Result<(), NodeCoreError> {
+    if url.scheme() != "npm" {
+        return Err(NodeCoreError::InvalidUrl {
+            reason: "URL scheme must be 'file:' (ERR_INVALID_URL_SCHEME)",
+        });
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(NodeCoreError::InvalidUrl {
+            reason: "npm URL must not contain credentials",
+        });
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(NodeCoreError::InvalidUrl {
+            reason: "npm URL must not contain a query or fragment",
+        });
+    }
+    validate_npm_registry_host(url)?;
+    let segments: Vec<&str> = url
+        .path_segments()
+        .ok_or(NodeCoreError::InvalidUrl {
+            reason: "npm URL has no path",
+        })?
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let file_start = if segments.first().is_some_and(|seg| seg.starts_with('@')) {
+        4
+    } else {
+        3
+    };
+    if segments.len() <= file_start {
+        return Err(NodeCoreError::InvalidUrl {
+            reason: "npm URL is not a canonical package file URL",
+        });
+    }
+    let ctx = segments[file_start - 1];
+    if !is_ctx_token(ctx) {
+        return Err(NodeCoreError::InvalidUrl {
+            reason: "npm URL has an invalid package context",
+        });
+    }
+    for segment in &segments {
+        if *segment == "."
+            || *segment == ".."
+            || segment
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+            || segment.contains('%')
+            || segment.contains('\\')
+            || segment.contains('/')
+            || segment.eq_ignore_ascii_case("node_modules")
+        {
+            return Err(NodeCoreError::InvalidUrl {
+                reason: "npm URL path is not canonical",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_npm_registry_host(url: &Url) -> Result<(), NodeCoreError> {
+    let host = url.host_str().ok_or(NodeCoreError::InvalidUrl {
+        reason: "npm URL is missing a registry host",
+    })?;
+    if host.is_empty()
+        || host == "."
+        || host == ".."
+        || host.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(ch, '/' | '\\' | '%' | '\0' | '@' | '?' | '#' | '[' | ']')
+        })
+    {
+        return Err(NodeCoreError::InvalidUrl {
+            reason: "npm URL host is not a registry hostname",
+        });
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(_)) | Some(url::Host::Ipv6(_)) => Ok(()),
+        Some(url::Host::Domain(domain)) if is_registry_hostname(domain) => Ok(()),
+        _ => Err(NodeCoreError::InvalidUrl {
+            reason: "npm URL host is not a registry hostname",
+        }),
+    }
+}
+
+/// LDH hostname: labels of ASCII letters, digits, and hyphens, no empty label.
+fn is_registry_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        let bytes = label.as_bytes();
+        !bytes.is_empty()
+            && bytes.len() <= 63
+            && !bytes.first().is_some_and(|byte| *byte == b'-')
+            && !bytes.last().is_some_and(|byte| *byte == b'-')
+            && bytes
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+    })
+}
+
+fn is_ctx_token(ctx: &str) -> bool {
+    if ctx == "0" {
+        return true;
+    }
+    let Some(hex) = ctx.strip_prefix('p') else {
+        return false;
+    };
+    hex.len() == 32
+        && hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
 fn is_bare_drive_url_path(raw_path: &str) -> bool {
     let bytes = raw_path.as_bytes();
     if bytes.len() < 3 || bytes[0] != b'/' || !bytes[1].is_ascii_alphabetic() {
@@ -458,6 +663,63 @@ fn contains_disallowed_percent_escape(raw_path: &str) -> bool {
 mod tests {
     use super::*;
     use crate::error::NodeCoreErrorCode;
+
+    #[test]
+    fn npm_package_url_is_a_virtual_posix_path_and_other_schemes_stay_rejected() {
+        let url = "npm://registry.npmjs.org/yargs/18.2.1/0/lib/platform-shims/esm.mjs";
+        let path = file_url_to_path(url).unwrap();
+        assert_eq!(
+            path,
+            PathBuf::from(
+                "/__vael_npm__/registry.npmjs.org/yargs/18.2.1/0/lib/platform-shims/esm.mjs"
+            )
+        );
+        assert_eq!(
+            confined_npm_filename(path.to_str().unwrap()).as_deref(),
+            Some(url)
+        );
+        assert_eq!(confined_npm_filename(url).as_deref(), Some(url));
+        assert!(confined_npm_filename("file:///tmp/x.js").is_none());
+        assert!(confined_npm_filename("/tmp/x.js").is_none());
+        assert!(file_url_to_path("npm://registry.npmjs.org/pkg/1.0.0/0/../escape.js").is_err());
+        assert!(file_url_to_path("npm://registry.npmjs.org:443/pkg/1.0.0/0/index.js").is_ok());
+        for scheme in [
+            "https://example.com/a",
+            "http://example.com/a",
+            "ftp://example.com/a",
+            "vael:assert",
+        ] {
+            let err = file_url_to_path(scheme).unwrap_err();
+            assert_eq!(err.code(), NodeCoreErrorCode::InvalidUrl, "{scheme}");
+            assert!(
+                err.to_string().contains("ERR_INVALID_URL_SCHEME"),
+                "{scheme}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn npm_url_rejects_dot_hosts_and_control_characters() {
+        for url in [
+            "npm://../etc/passwd/0/shadow",
+            "npm://../../etc/passwd/0/shadow",
+            "npm://./pkg/1.0.0/0/index.js",
+            "npm://registry.npmjs.org/pkg/1.0.0/0/ind\u{0001}ex.js",
+            "npm://registry.npmjs.org/pkg/1.0.0/0/ind\u{001f}ex.js",
+            "npm://registry.npmjs.org/pkg/1.0.0/0/ind\u{007f}ex.js",
+            "npm://reg\u{0001}istry.npmjs.org/pkg/1.0.0/0/index.js",
+            "npm://registry npmjs.org/pkg/1.0.0/0/index.js",
+        ] {
+            assert!(
+                file_url_to_path(url).is_err(),
+                "fileURLToPath accepted {url:?}"
+            );
+            assert!(
+                confined_npm_filename(url).is_none(),
+                "confined filename accepted {url:?}"
+            );
+        }
+    }
 
     #[test]
     fn rejects_non_file_schemes_and_encoded_separators() {
