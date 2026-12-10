@@ -3,6 +3,10 @@
 //! Extension probes are string suffixes on a path that already passed
 //! `validate_subpath`, looked up with [`PackageTree::get_file`]. This module
 //! never calls `std::fs`.
+//!
+//! [`ResolveMode::CjsRequireEsm`] classifies one file. An ESM classification is
+//! only a candidate: the runtime host must still scan the static graph for
+//! top-level await and enforce its file cap before evaluating it synchronously.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -143,7 +147,7 @@ pub(super) fn resolve_package_import_target(
 
     if let Some(rel) = target.strip_prefix("./") {
         let clean = normalize_target_rel(pkg_name, &target, rel)?;
-        let probe = mode == ResolveMode::CjsRequire;
+        let probe = matches!(mode, ResolveMode::CjsRequire | ResolveMode::CjsRequireEsm);
         let resolved = classify_npm_path(tree, cas, pkg_name, &clean, mode, probe)?;
         return Ok(NpmImportTarget::Internal(resolved));
     }
@@ -204,7 +208,7 @@ fn resolve_exports_for_mode(
 
 fn primary_conditions(mode: ResolveMode) -> &'static [&'static str] {
     match mode {
-        ResolveMode::CjsRequire => REQUIRE_CONDITIONS,
+        ResolveMode::CjsRequire | ResolveMode::CjsRequireEsm => REQUIRE_CONDITIONS,
         ResolveMode::EsmOnly => ACTIVE_CONDITIONS,
         ResolveMode::EsmWithCjs => NODE_IMPORT_CONDITIONS,
     }
@@ -317,7 +321,7 @@ fn resolve_legacy_for_mode(
         // `import "./foo"` stays exact: callers pass `probe = false` to
         // [`classify_npm_path`].
         return match mode {
-            ResolveMode::CjsRequire | ResolveMode::EsmWithCjs => {
+            ResolveMode::CjsRequire | ResolveMode::CjsRequireEsm | ResolveMode::EsmWithCjs => {
                 require_probed(tree, cas, pkg_name, &clean, mode)
             }
             ResolveMode::EsmOnly => Ok(clean),
@@ -325,7 +329,7 @@ fn resolve_legacy_for_mode(
     }
 
     match mode {
-        ResolveMode::CjsRequire => {
+        ResolveMode::CjsRequire | ResolveMode::CjsRequireEsm => {
             if let Some(main) = &pkg_json.main
                 && let Some(clean) = legacy_rel(pkg_name, main)?
             {
@@ -553,7 +557,7 @@ fn probe_path(
 
 fn nested_entry(pkg_json: &PackageJson, mode: ResolveMode) -> Option<&str> {
     match mode {
-        ResolveMode::CjsRequire => pkg_json.main.as_deref(),
+        ResolveMode::CjsRequire | ResolveMode::CjsRequireEsm => pkg_json.main.as_deref(),
         ResolveMode::EsmWithCjs => pkg_json.main.as_deref().or(pkg_json.module.as_deref()),
         ResolveMode::EsmOnly => None,
     }

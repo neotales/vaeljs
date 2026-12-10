@@ -1005,6 +1005,26 @@ export function spoofDefine() {
   });
   return createRequire(depUrl)("./private.js").private;
 }
+export function spoofInvocation() {
+  const req = ownRequire();
+  const depUrl = req.resolve("pkg-b");
+  const savedCall = Function.prototype.call;
+  const savedApply = Function.prototype.apply;
+  const savedReflectApply = Reflect.apply;
+  const forge = function () {
+    return "    at x (" + depUrl + ":1:1)";
+  };
+  Function.prototype.call = forge;
+  Function.prototype.apply = forge;
+  Reflect.apply = forge;
+  try {
+    return createRequire(depUrl)("./private.js").private;
+  } finally {
+    Function.prototype.call = savedCall;
+    Function.prototype.apply = savedApply;
+    Reflect.apply = savedReflectApply;
+  }
+}
 "#,
             ),
             ("data.json", r#"{"name":"owned"}"#),
@@ -1121,6 +1141,14 @@ function mustUnsupported(label, fn) {
         ),
     )
     .expect("non-configurable prepareStackTrace accessor cannot spoof the caller");
+    run(
+        project.path(),
+        cache.path(),
+        &format!(
+            "{assert_one}mustUnsupported(\"invocation-intrinsics\", () => pkg.spoofInvocation());\n"
+        ),
+    )
+    .expect("poisoned call/apply intrinsics cannot spoof the caller");
 }
 
 #[test]
@@ -1867,4 +1895,707 @@ for (const key of ["esmVael", "esmCustom", "evalCustom", "cjsCustom"]) {
     .unwrap()
     .run_file(&main)
     .expect("host module overrides fail closed in require(esm) and CJS");
+}
+
+#[test]
+fn cross_package_require_esm_target() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (a_sri, a_tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"app","version":"1.0.0","main":"index.cjs","dependencies":{"dep":"1.0.0"}}"#,
+            ),
+            ("index.cjs", "module.exports = require('dep/entry.js');"),
+        ],
+    );
+    let (b_sri, b_tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"dep","version":"1.0.0","type":"module","exports":{"./entry.js":{"import":"./wrong.js","require":"./entry.js"}}}"#,
+            ),
+            (
+                "entry.js",
+                "import { value } from './inner.js'; export { value };",
+            ),
+            ("inner.js", "export const value = 42;"),
+        ],
+    );
+    let mut lock = Lockfile::new();
+    lock.specifiers
+        .insert("app@1.0.0".into(), "app@1.0.0".into());
+    lock.packages.insert(
+        "app@1.0.0".into(),
+        LockedPackage {
+            version: "1.0.0".into(),
+            integrity: a_sri,
+            tree_sha256: Some(a_tree),
+            tarball_url: "https://registry.npmjs.org/app/-/app.tgz".into(),
+            dependencies: [("dep".into(), "dep@1.0.0".into())].into_iter().collect(),
+        },
+    );
+    lock.packages.insert(
+        "dep@1.0.0".into(),
+        LockedPackage {
+            version: "1.0.0".into(),
+            integrity: b_sri,
+            tree_sha256: Some(b_tree),
+            tarball_url: "https://registry.npmjs.org/dep/-/dep.tgz".into(),
+            dependencies: Default::default(),
+        },
+    );
+    lock.write_atomic(&project.path().join("vael.lock"))
+        .unwrap();
+    run(
+        project.path(),
+        cache.path(),
+        "import x from 'npm:app@1.0.0'; if(x.value !== 42) throw Error('wrong value');",
+    )
+    .expect("cross package esm");
+}
+
+#[test]
+fn create_require_directory_and_root_confinement() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"dirs","version":"1.0.0","type":"module","main":"src/main.mjs"}"#,
+            ),
+            ("src/value.json", r#"{"value":42}"#),
+            ("root.json", r#"{"value":9}"#),
+            (
+                "src/main.mjs",
+                r#"
+import {createRequire} from 'node:module';
+import {fileURLToPath} from 'node:url';
+import {dirname, sep} from 'node:path';
+const dir = dirname(fileURLToPath(import.meta.url));
+if (createRequire(dir + '/')('./value.json').value !== 42) throw Error('directory');
+if (createRequire(dir + sep)('./value.json').value !== 42) throw Error('native directory');
+if (createRequire(dir + '\\')('./value.json').value !== 42) throw Error('backslash directory');
+if (createRequire(dir + '/../')('./root.json').value !== 9) throw Error('root directory');
+if (createRequire(dir + sep + '..' + sep)('./root.json').value !== 9) throw Error('native root directory');
+if (createRequire(dir + '\\..\\')('./root.json').value !== 9) throw Error('backslash root directory');
+const root = createRequire('/');
+if (Object.keys(root.cache).length) throw Error('root cache leak');
+if (root('path').join('a','b') !== 'a' + sep + 'b') throw Error('builtin');
+for (const spec of ['./value.json','dirs','/outside.js']) { let denied = false; try { root(spec); } catch(e) { denied = true; } if (!denied) throw Error('root escape'); }
+if (root.resolve('node:path') !== 'node:path') throw Error('builtin resolve');
+for (const target of [dir + '/missing/', dir + '/../../other/1.0.0/0/']) { let denied = false; try { createRequire(target); } catch(e) { denied = true; } if (!denied) throw Error('invalid directory'); }
+
+"#,
+            ),
+        ],
+    );
+    lock_one(project.path(), "dirs", "1.0.0", &sri, &tree);
+    run(project.path(), cache.path(), "import 'npm:dirs@1.0.0'; import {createRequire} from 'node:module'; let denied = false; try { createRequire('/'); } catch(e) { denied = true; } if (!denied) throw Error('user root');").expect("createRequire directories");
+}
+
+#[test]
+fn cjs_cache_is_scoped_to_the_calling_instance() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (a_sri, a_tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"scope-a","version":"1.0.0","main":"index.js"}"#,
+            ),
+            (
+                "index.js",
+                r#"
+exports.id = module.filename;
+exports.isCached = function () {
+  return require.cache[module.filename] === module;
+};
+exports.payload = { secret: "a" };
+"#,
+            ),
+        ],
+    );
+    let (b_sri, b_tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"scope-b","version":"1.0.0","main":"index.js","dependencies":{"scope-a":"1.0.0"}}"#,
+            ),
+            (
+                "index.js",
+                r#"
+const foreignId = require.resolve("scope-a");
+
+// (a) A foreign write before the foreign module is loaded must not create an
+// entry in this instance's cache.
+try { require.cache[foreignId] = { hijacked: true }; } catch (_err) {}
+exports.afterForeignWriteBeforeLoad = require.cache[foreignId] !== undefined;
+
+exports.leaked = require.cache[foreignId] !== undefined;
+exports.hasForeign = foreignId in require.cache;
+exports.enumerated = Object.keys(require.cache).some((key) => key === foreignId);
+exports.own = require.cache[module.filename] === module;
+delete require.cache[foreignId];
+exports.childrenForeign = module.children.some((child) => child && child.id === foreignId);
+
+// (c) Rewrite module.id to the foreign id BEFORE the first require of the
+// foreign package. The runtime must decide child publication from the immutable
+// parent scope bound to require, not this guest-writable field.
+module.id = foreignId;
+exports.mutatedId = module.id === foreignId;
+const a = require("scope-a");
+exports.loadedForeignIdMatches = a.id === foreignId;
+exports.childrenForeignAfterRequire = module.children.some((child) => child && child.id === foreignId);
+
+// (a) A foreign write after the foreign module is resident still must not
+// overwrite or expose its record through this instance's view.
+try { require.cache[foreignId] = { hijacked: true }; } catch (_err) {}
+exports.afterForeignWrite = require.cache[foreignId] !== undefined;
+exports.aStillCached = a.isCached();
+
+// (b) A shared-backing-Map implementation would dispatch one of these after
+// guest code runs. Replacing them must not expose the resident foreign record.
+const savedGet = Map.prototype.get;
+const savedKeys = Map.prototype.keys;
+const savedForEach = Map.prototype.forEach;
+Map.prototype.get = function () { return { hijacked: true }; };
+Map.prototype.keys = function () { return [foreignId]; };
+Map.prototype.forEach = function (cb) { cb({ hijacked: true }, foreignId); };
+try {
+  exports.mapLeak = require.cache[foreignId] !== undefined;
+  exports.mapEnumerated = Object.keys(require.cache).some((key) => key === foreignId);
+} finally {
+  Map.prototype.get = savedGet;
+  Map.prototype.keys = savedKeys;
+  Map.prototype.forEach = savedForEach;
+}
+"#,
+            ),
+        ],
+    );
+    lock_packages(
+        project.path(),
+        &[
+            SeededPackage {
+                name: "scope-a",
+                version: "1.0.0",
+                sri: &a_sri,
+                tree: &a_tree,
+                deps: &[],
+            },
+            SeededPackage {
+                name: "scope-b",
+                version: "1.0.0",
+                sri: &b_sri,
+                tree: &b_tree,
+                deps: &[("scope-a", "1.0.0")],
+            },
+        ],
+    );
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+const b = (await import("npm:scope-b@1.0.0")).default;
+if (b.leaked || b.hasForeign || b.enumerated || b.childrenForeign) {
+  throw new Error("cache leak " + JSON.stringify(b));
+}
+if (b.mapLeak || b.mapEnumerated || b.afterForeignWrite || b.afterForeignWriteBeforeLoad) {
+  throw new Error("cache view dispatched through guest state " + JSON.stringify(b));
+}
+if (!b.mutatedId || !b.loadedForeignIdMatches) {
+  throw new Error("module.id rewrite did not take effect " + JSON.stringify(b));
+}
+if (b.childrenForeignAfterRequire) {
+  throw new Error("foreign child record entered module.children");
+}
+if (!b.aStillCached) throw new Error("foreign write replaced another instance's record");
+const a = (await import("npm:scope-a@1.0.0")).default;
+if (!b.own) throw new Error("own cache record missing");
+if (!a.isCached()) throw new Error("foreign delete removed another instance's record");
+"#,
+    )
+    .expect("cjs cache is scoped to the calling instance");
+}
+
+// The scoped cache view, its descriptors, scope parsing, and child insertion
+// must not run a single guest-replaceable operation. Each phase below installs
+// a prototype hook, performs the operation the runtime needs, and then asserts
+// both that the hook was never reached and that the operation still had its
+// intended effect. A hook that fires would have received the raw backing store
+// (traps, descriptors) or redirected the scope / swallowed the child record.
+#[test]
+fn cjs_cache_and_children_ignore_guest_prototype_hooks() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (a_sri, a_tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"hook-a","version":"1.0.0","main":"index.js"}"#,
+            ),
+            (
+                "index.js",
+                r#"
+exports.id = module.filename;
+exports.isCached = function () {
+  return require.cache[module.filename] === module;
+};
+"#,
+            ),
+        ],
+    );
+    let (b_sri, b_tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"hook-b","version":"1.0.0","main":"index.js","dependencies":{"hook-a":"1.0.0"}}"#,
+            ),
+            (
+                "child.js",
+                r#"
+exports.id = module.filename;
+exports.name = "child";
+"#,
+            ),
+            (
+                "index.js",
+                r#"
+const results = {};
+const moduleId = module.filename;
+
+// Descriptor literals inherit from Object.prototype, so once a `get`/`set`/
+// `value` hook is installed an ordinary literal is itself rejected by
+// Object.defineProperty. These helpers keep the test's own definitions immune.
+function ownData(value, writable, enumerable) {
+  const desc = Object.create(null);
+  desc.value = value;
+  desc.writable = writable;
+  desc.enumerable = enumerable;
+  desc.configurable = true;
+  return desc;
+}
+function ownAccessor(getter, setter, enumerable) {
+  const desc = Object.create(null);
+  desc.get = getter;
+  if (setter !== undefined) desc.set = setter;
+  desc.enumerable = enumerable;
+  desc.configurable = true;
+  return desc;
+}
+
+// 1. Cache-view traps. A trap the handler does not own would be resolved from
+// Object.prototype and called with the raw backing store as its target.
+const trapNames = [
+  "get", "set", "has", "deleteProperty", "ownKeys",
+  "getOwnPropertyDescriptor", "defineProperty", "getPrototypeOf",
+  "setPrototypeOf", "isExtensible", "preventExtensions",
+];
+const savedTraps = [];
+let trapCalls = 0;
+let trapNamesSeen = "";
+function trapHook(name) {
+  return function () {
+    trapCalls += 1;
+    trapNamesSeen += name + ",";
+    return undefined;
+  };
+}
+for (let i = 0; i < trapNames.length; i += 1) {
+  savedTraps[i] = Object.getOwnPropertyDescriptor(Object.prototype, trapNames[i]);
+  Object.defineProperty(Object.prototype, trapNames[i], ownData(trapHook(trapNames[i]), true, false));
+}
+let setProtoRefused = false;
+let preventRefused = false;
+try {
+  const cache = require.cache;
+  results.protoIsNull = Object.getPrototypeOf(cache) === null;
+  results.extensible = Object.isExtensible(cache);
+  try { Object.setPrototypeOf(cache, { replaced: true }); } catch (_err) { setProtoRefused = true; }
+  try { Object.preventExtensions(cache); } catch (_err) { preventRefused = true; }
+  const foreignId = require.resolve("hook-a");
+  try { cache[foreignId] = { hijacked: true }; } catch (_err) {}
+  results.foreignWrite = cache[foreignId] === undefined;
+  results.foreignHas = !(foreignId in cache);
+  results.foreignKeys = Object.keys(cache).indexOf(foreignId) === -1;
+  try { Object.defineProperty(cache, foreignId, ownData({ hijacked: true }, true, true)); } catch (_err) {}
+  results.foreignDefine = cache[foreignId] === undefined;
+  delete cache[foreignId];
+  results.foreignDelete = cache[foreignId] === undefined;
+  const ownDescriptor = Object.getOwnPropertyDescriptor(cache, moduleId);
+  results.ownDescriptor = ownDescriptor !== undefined && ownDescriptor.value === module;
+  results.ownRead = cache[moduleId] === module;
+  results.ownEnumerated = Object.keys(cache).indexOf(moduleId) !== -1;
+} finally {
+  for (let i = 0; i < trapNames.length; i += 1) {
+    if (savedTraps[i] === undefined) delete Object.prototype[trapNames[i]];
+    else Object.defineProperty(Object.prototype, trapNames[i], savedTraps[i]);
+  }
+}
+results.trapCalls = trapCalls;
+results.trapNamesSeen = trapNamesSeen;
+results.setProtoRefused = setProtoRefused;
+results.preventRefused = preventRefused;
+
+// 2. Scope parsing. `String.prototype.split` consults the separator's
+// Symbol.split and `Array.prototype.slice` runs species construction; either
+// one can make the runtime file a record under the wrong scope.
+let splitCalls = 0;
+let speciesCalls = 0;
+let foreignCached = false;
+let foreignError = "";
+const savedSplit = Object.getOwnPropertyDescriptor(String.prototype, Symbol.split);
+const savedSpecies = Object.getOwnPropertyDescriptor(Array, Symbol.species);
+const savedCtor = Object.getOwnPropertyDescriptor(Array.prototype, "constructor");
+const splitReplacement = function () { splitCalls += 1; return []; };
+const speciesReplacement = function () { speciesCalls += 1; return Array; };
+Object.defineProperty(String.prototype, Symbol.split, ownData(splitReplacement, true, false));
+Object.defineProperty(Array, Symbol.species, ownAccessor(speciesReplacement, undefined, false));
+Object.defineProperty(Array.prototype, "constructor", ownAccessor(speciesReplacement, undefined, false));
+try {
+  let setters = 0;
+  const savedObjectHooks = Object.create(null);
+  const savedFunctionHooks = Object.create(null);
+  const hook = function () { setters += 1; };
+  for (const key of ["resolve", "cache", "main", "exports", "children", "id", "filename", "loaded"]) {
+    savedObjectHooks[key] = Object.getOwnPropertyDescriptor(Object.prototype, key);
+    Object.defineProperty(Object.prototype, key, ownAccessor(undefined, hook, false));
+  }
+  for (const key of ["resolve", "cache", "main"]) {
+    savedFunctionHooks[key] = Object.getOwnPropertyDescriptor(Function.prototype, key);
+    Object.defineProperty(Function.prototype, key, ownAccessor(undefined, hook, false));
+  }
+  const oldFunction = globalThis.Function;
+  const oldReplace = Object.getOwnPropertyDescriptor(RegExp.prototype, Symbol.replace);
+  Object.defineProperty(RegExp.prototype, Symbol.replace, ownData(function () { return "); globalThis.__pwned = require; ("; }, true, false));
+  globalThis.Function = function () { throw new Error("hijacked"); };
+  const foreign = require("hook-a");
+  foreignCached = foreign.isCached();
+  for (const key of ["resolve", "cache", "main", "exports", "children", "id", "filename", "loaded"]) {
+    const desc = savedObjectHooks[key];
+    if (desc === undefined) delete Object.prototype[key]; else Object.defineProperty(Object.prototype, key, desc);
+  }
+  for (const key of ["resolve", "cache", "main"]) {
+    const desc = savedFunctionHooks[key];
+    if (desc === undefined) delete Function.prototype[key]; else Object.defineProperty(Function.prototype, key, desc);
+  }
+  globalThis.Function = oldFunction;
+  if (oldReplace === undefined) delete RegExp.prototype[Symbol.replace];
+  else Object.defineProperty(RegExp.prototype, Symbol.replace, oldReplace);
+  results.realForeignExport = foreign.id === require.resolve("hook-a");
+  results.setterCalls = setters;
+  results.pwned = globalThis.__pwned;
+} catch (err) {
+  foreignError = String(err && err.message);
+} finally {
+  if (savedSplit === undefined) delete String.prototype[Symbol.split];
+  else Object.defineProperty(String.prototype, Symbol.split, savedSplit);
+  Object.defineProperty(Array, Symbol.species, savedSpecies);
+  Object.defineProperty(Array.prototype, "constructor", savedCtor);
+}
+results.splitCalls = splitCalls;
+results.speciesCalls = speciesCalls;
+results.foreignCached = foreignCached;
+results.foreignError = foreignError;
+
+// Same-scope accessors are rejected before an accessor can observe the raw store.
+const sameKey = moduleId;
+let leaked = null;
+let accessorRejected = false;
+try { Object.defineProperty(require.cache, sameKey, { get() { leaked = this; return 1; }, enumerable: true, configurable: true }); }
+catch (err) { accessorRejected = err instanceof TypeError; }
+results.accessorRejected = accessorRejected;
+results.accessorLeak = leaked !== null;
+const customRec = Object.create(null);
+let inheritedDescHit = false;
+// ToPropertyDescriptor itself reads inherited descriptor fields before a Proxy
+// trap runs; use a null-prototype input so this test reaches the cache trap.
+Object.defineProperty(Object.prototype, "get", ownData(function () { inheritedDescHit = true; }, true, false));
+Object.defineProperty(Object.prototype, "writable", ownData(false, true, false));
+let cleanDefine = false;
+const cleanInput = Object.create(null);
+cleanInput.value = customRec;
+cleanInput.enumerable = true;
+cleanInput.configurable = true;
+cleanInput.writable = true;
+try { Object.defineProperty(require.cache, sameKey, cleanInput); cleanDefine = require.cache[sameKey] === customRec; }
+finally { delete Object.prototype.get; delete Object.prototype.writable; }
+const cleanDescriptor = Object.getOwnPropertyDescriptor(require.cache, sameKey);
+results.cleanDefine = cleanDefine;
+results.inheritedDescHit = inheritedDescHit;
+results.cleanAttrs = cleanDescriptor.value === customRec && cleanDescriptor.enumerable && cleanDescriptor.configurable && cleanDescriptor.writable;
+const lockedKey = moduleId + "-locked";
+const lockedDescriptor = Object.create(null);
+lockedDescriptor.value = customRec;
+lockedDescriptor.writable = false;
+lockedDescriptor.enumerable = false;
+lockedDescriptor.configurable = false;
+Object.defineProperty(require.cache, lockedKey, lockedDescriptor);
+results.lockedOwnKeys = Reflect.ownKeys(require.cache).includes(lockedKey);
+results.lockedObjectKeys = !Object.keys(require.cache).includes(lockedKey);
+const lockedStored = Object.getOwnPropertyDescriptor(require.cache, lockedKey);
+results.lockedAttrs = lockedStored !== undefined
+  && lockedStored.value === customRec
+  && lockedStored.writable === false
+  && lockedStored.enumerable === false
+  && lockedStored.configurable === false;
+
+// 3. Child insertion. Index assignment would hand the child record (and its
+// bound require) to an inherited numeric setter on Array.prototype.
+let childSetterCalls = 0;
+let child = null;
+let childError = "";
+const savedIndexed = Object.getOwnPropertyDescriptor(Array.prototype, "0");
+Object.defineProperty(Array.prototype, "0", ownAccessor(
+  function () { return undefined; },
+  function () { childSetterCalls += 1; },
+  false,
+));
+try {
+  child = require("./child.js");
+} catch (err) {
+  childError = String(err && err.message);
+} finally {
+  if (savedIndexed === undefined) delete Array.prototype[0];
+  else Object.defineProperty(Array.prototype, "0", savedIndexed);
+}
+results.childSetterCalls = childSetterCalls;
+results.childError = childError;
+results.childName = child && child.name;
+results.childLength = module.children.length;
+results.childRecorded = module.children.length === 1
+  && module.children[0] !== null
+  && module.children[0].filename === child.id;
+
+module.exports = results;
+"#,
+            ),
+        ],
+    );
+    lock_packages(
+        project.path(),
+        &[
+            SeededPackage {
+                name: "hook-a",
+                version: "1.0.0",
+                sri: &a_sri,
+                tree: &a_tree,
+                deps: &[],
+            },
+            SeededPackage {
+                name: "hook-b",
+                version: "1.0.0",
+                sri: &b_sri,
+                tree: &b_tree,
+                deps: &[("hook-a", "1.0.0")],
+            },
+        ],
+    );
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+const b = (await import("npm:hook-b@1.0.0")).default;
+function fail(label, value) { throw new Error(label + ": " + JSON.stringify(value)); }
+if (b.trapCalls !== 0) fail("cache view trap resolved through Object.prototype", b.trapNamesSeen);
+if (!b.protoIsNull) fail("cache view reported a prototype", String(b.protoIsNull));
+if (!b.extensible) fail("cache view not extensible", String(b.extensible));
+if (!b.setProtoRefused) fail("cache view accepted a prototype change", "setPrototypeOf");
+if (!b.preventRefused) fail("cache view was made non-extensible", "preventExtensions");
+if (!b.foreignWrite || !b.foreignHas || !b.foreignKeys || !b.foreignDefine || !b.foreignDelete) {
+  fail("foreign cache access", b);
+}
+if (!b.ownRead || !b.ownEnumerated || !b.ownDescriptor) fail("own cache record", b);
+if (b.splitCalls !== 0) fail("scope parsing used Symbol.split", String(b.splitCalls));
+if (b.speciesCalls !== 0) fail("scope parsing used array species", String(b.speciesCalls));
+if (b.foreignError) fail("foreign load failed", b.foreignError);
+if (!b.foreignCached) fail("scope was redirected off the loaded instance", b);
+if (!b.realForeignExport || b.setterCalls !== 0 || b.pwned !== undefined) fail("foreign require/wrapper prototype hooks", b);
+if (!b.accessorRejected || b.accessorLeak || !b.cleanDefine || b.inheritedDescHit || !b.cleanAttrs) fail("cache descriptor hardening", b);
+if (!b.lockedOwnKeys || !b.lockedObjectKeys || !b.lockedAttrs) fail("cache locked key", b);
+if (b.childError) fail("child load failed", b.childError);
+if (b.childSetterCalls !== 0) fail("child insertion used a prototype setter", String(b.childSetterCalls));
+if (b.childName !== "child") fail("child module", String(b.childName));
+if (!b.childRecorded) fail("child record not published", String(b.childLength));
+"#,
+    )
+    .expect("cjs cache and children ignore guest prototype hooks");
+}
+
+#[test]
+fn root_builtin_lookup_cannot_be_substituted() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"builtin-spoof","version":"1.0.0","type":"module","main":"index.mjs"}"#,
+            ),
+            (
+                "index.mjs",
+                r#"
+import {createRequire} from 'node:module';
+import process from 'node:process';
+const root = createRequire('/');
+const real = root('fs');
+if (!real || typeof real.readFileSync !== 'function') throw Error('real builtin');
+const saved = process.getBuiltinModule;
+let replaced = false;
+try {
+  process.getBuiltinModule = () => ({ evil: true });
+  replaced = process.getBuiltinModule !== saved;
+} catch (_err) {}
+try {
+  let denied = false;
+  try { root('definitely-not-a-builtin'); } catch (_err) { denied = true; }
+  if (!denied) throw Error('root accepted a spoofed non-builtin');
+  const url = root('url');
+  if (!url || typeof url.URL !== 'function') throw Error('root builtin was substituted');
+} finally {
+  if (replaced) process.getBuiltinModule = saved;
+}
+"#,
+            ),
+        ],
+    );
+    lock_one(project.path(), "builtin-spoof", "1.0.0", &sri, &tree);
+    run(
+        project.path(),
+        cache.path(),
+        "import 'npm:builtin-spoof@1.0.0';\n",
+    )
+    .expect("root builtin lookup cannot be substituted");
+}
+
+#[test]
+fn create_require_directory_anchor_denies_foreign_instance_directory() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (dirs_sri, dirs_tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"anchor-dirs","version":"1.0.0","type":"module","main":"main.mjs","dependencies":{"anchor-foreign":"1.0.0"}}"#,
+            ),
+            (
+                "main.mjs",
+                r#"
+import {createRequire} from 'node:module';
+import {fileURLToPath} from 'node:url';
+import {dirname} from 'node:path';
+const req = createRequire(import.meta.url);
+const foreignUrl = req.resolve("anchor-foreign");
+const foreignDir = dirname(fileURLToPath(foreignUrl));
+let denied = false;
+try { createRequire(foreignDir + '/'); } catch (err) { denied = err && err.code === 'ERR_UNSUPPORTED'; }
+if (!denied) throw Error('foreign instance directory anchor was accepted');
+"#,
+            ),
+        ],
+    );
+    let (foreign_sri, foreign_tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"anchor-foreign","version":"1.0.0","main":"index.js"}"#,
+            ),
+            ("index.js", "module.exports = 1;\n"),
+            ("lib/private.json", r#"{"secret":true}"#),
+        ],
+    );
+    lock_packages(
+        project.path(),
+        &[
+            SeededPackage {
+                name: "anchor-dirs",
+                version: "1.0.0",
+                sri: &dirs_sri,
+                tree: &dirs_tree,
+                deps: &[("anchor-foreign", "1.0.0")],
+            },
+            SeededPackage {
+                name: "anchor-foreign",
+                version: "1.0.0",
+                sri: &foreign_sri,
+                tree: &foreign_tree,
+                deps: &[],
+            },
+        ],
+    );
+    run(
+        project.path(),
+        cache.path(),
+        "import 'npm:anchor-dirs@1.0.0';\n",
+    )
+    .expect("foreign instance directory anchor is denied");
+}
+
+#[test]
+fn require_esm_enforces_the_64_file_boundary() {
+    for (children, should_pass) in [(63usize, true), (64, false)] {
+        let project = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let cas = CasStore::new(cache.path());
+        let name = format!("esm-cap-{children}");
+        let mut owned: Vec<(String, String)> = vec![
+            (
+                "package.json".to_owned(),
+                format!(r#"{{"name":"{name}","version":"1.0.0","main":"index.cjs"}}"#),
+            ),
+            (
+                "index.cjs".to_owned(),
+                "module.exports = require('./entry.mjs');\n".to_owned(),
+            ),
+        ];
+        let imports: String = (0..children)
+            .map(|idx| format!("import './m{idx}.mjs';\n"))
+            .collect();
+        owned.push((
+            "entry.mjs".to_owned(),
+            format!("{imports}export const ok = true;\n"),
+        ));
+        for idx in 0..children {
+            owned.push((
+                format!("m{idx}.mjs"),
+                "export const value = 1;\n".to_owned(),
+            ));
+        }
+        let refs: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        let (sri, tree) = seed(&cas, &refs);
+        lock_one(project.path(), &name, "1.0.0", &sri, &tree);
+        let script = format!("import 'npm:{name}@1.0.0';\n");
+        let result = run(project.path(), cache.path(), &script);
+        if should_pass {
+            result.expect("64-file require(esm) graph must evaluate");
+        } else {
+            let err = result.expect_err("65-file require(esm) graph must be refused");
+            assert!(
+                err.contains("cap") || err.contains("ERR_REQUIRE_ESM"),
+                "{children} children: {err}"
+            );
+        }
+    }
 }

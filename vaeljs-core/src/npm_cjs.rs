@@ -336,12 +336,6 @@ fn resolve_host(
                 is_known_bare_node_module,
             ) {
                 Ok(target) => target,
-                Err(vaeljs_npm::ResolverError::Exports(vaeljs_npm::ExportsError::RequireEsm {
-                    path,
-                    ..
-                })) => {
-                    return esm_require_dto(policy, parent, &path);
-                }
                 Err(err) => return Err(map_resolver_error(err)),
             };
             return match target {
@@ -420,40 +414,6 @@ fn resolve_host(
 }
 
 #[cfg(feature = "npm")]
-fn esm_require_dto(
-    policy: &NpmCjsPolicy,
-    parent: &str,
-    rel_path: &str,
-) -> Result<CjsOpDto, CjsHostError> {
-    let parent_url = Url::parse(parent).map_err(|err| CjsHostError {
-        code: "ERR_INVALID_ARG_VALUE",
-        message: err.to_string(),
-    })?;
-    let mut parsed =
-        vaeljs_npm::specifier::parse_virtual_url(&parent_url).map_err(|err| CjsHostError {
-            code: "ERR_INVALID_ARG_VALUE",
-            message: err.to_string(),
-        })?;
-    parsed.rel_path = rel_path.to_owned();
-    let url = parsed.to_url().map_err(|err| CjsHostError {
-        code: "ERR_INVALID_ARG_VALUE",
-        message: err.to_string(),
-    })?;
-    policy.authorize(url.as_str());
-    Ok(CjsOpDto {
-        kind: Some("esm".to_owned()),
-        id: Some(url.to_string()),
-        dirname: Some(npm_dirname(&url)),
-        error: false,
-        code: None,
-        message: None,
-        source: None,
-        allowed: false,
-        parent_id: None,
-    })
-}
-
-#[cfg(feature = "npm")]
 fn file_dto(file: NpmResolvedFile) -> Result<CjsOpDto, CjsHostError> {
     let kind = match file.load_kind {
         NpmLoadKind::Json => "json",
@@ -468,15 +428,7 @@ fn file_dto(file: NpmResolvedFile) -> Result<CjsOpDto, CjsHostError> {
                 ),
             });
         }
-        NpmLoadKind::Esm(_) => {
-            return Err(CjsHostError {
-                code: "ERR_REQUIRE_ESM",
-                message: format!(
-                    "cannot require() ECMAScript module `{}`: ERR_REQUIRE_ESM",
-                    file.url
-                ),
-            });
-        }
+        NpmLoadKind::Esm(_) => "esm",
     };
     Ok(CjsOpDto {
         kind: Some(kind.to_owned()),
@@ -566,8 +518,31 @@ fn load_host(policy: &NpmCjsPolicy, id: &str) -> Result<String, CjsHostError> {
 }
 
 fn can_create(policy: &NpmCjsPolicy, filename: &str, caller: Option<&str>) -> CjsOpDto {
-    let owned = vaeljs_node_core::url::confined_npm_filename(filename);
-    let filename = owned.as_deref().unwrap_or(filename);
+    #[cfg(feature = "npm")]
+    if filename == "/"
+        && caller.is_some_and(|caller| npm_caller_owns_file(policy, caller, Some(caller)))
+    {
+        return CjsOpDto {
+            kind: None,
+            id: None,
+            dirname: Some("/".to_owned()),
+            error: false,
+            code: None,
+            message: None,
+            source: None,
+            allowed: true,
+            parent_id: Some("/".to_owned()),
+        };
+    }
+    let owned = match vaeljs_node_core::url::confined_npm_filename(filename) {
+        Ok(Some(owned)) => owned,
+        // Not npm input at all: keep the raw text for the local-root check.
+        Ok(None) => filename.to_owned(),
+        // Looks like npm input but is malformed: fail closed rather than
+        // re-parsing the raw text as a local path or URL.
+        Err(_) => return denied_create(),
+    };
+    let filename = owned.as_str();
     if filename.starts_with("npm://") {
         #[cfg(feature = "npm")]
         let allowed = npm_caller_owns_file(policy, filename, caller);
@@ -969,6 +944,13 @@ pub(crate) fn runtime_bootstrap_source() -> String {
   const root = globalThis.__vaelNativeNodeModules;
   const processMod = root["node:process"];
   const ops = Deno.core.ops;
+  // Capture the native builtin lookup once, before user code. The factory and
+  // `runtime.getBuiltinModule` must not re-read `process.getBuiltinModule` on
+  // every call: a guest mutation could otherwise authorize a non-builtin for
+  // the root require() or substitute a value another caller sees.
+  const builtinLookup = processMod.getBuiltinModule;
+  const reflectApply = Reflect.apply;
+  const getBuiltin = (id) => reflectApply(builtinLookup, processMod, [id]);
   // Captured before deletion. User and npm code must not be able to call
   // `Deno.core.ops.op_import_sync("vael:fs")` or `op_import_sync_with_source`.
   const opImportSync = ops.op_import_sync;
@@ -1025,8 +1007,8 @@ pub(crate) fn runtime_bootstrap_source() -> String {
     allowFacade(url) {{
       return ops.op_npm_cjs_allow_facade(capabilityToken, url);
     }},
-  }}, (id) => processMod.getBuiltinModule(id));
-  runtime.getBuiltinModule = (id) => processMod.getBuiltinModule(id);
+  }}, getBuiltin);
+  runtime.getBuiltinModule = getBuiltin;
   return runtime;
 }})"#,
         factory = NPM_CJS_RUNTIME_SOURCE

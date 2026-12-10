@@ -9,7 +9,14 @@
 //! - Parses tar headers strictly in memory with zero disk unpack (`ustar`,
 //!   `PAX` `x`/`g`, and GNU `L` longnames), rejecting symlinks, hardlinks,
 //!   devices, FIFOs, sparse entries, traversal (`..`), backslashes, absolute
-//!   paths, non-uniform top-level directories, and duplicate paths.
+//!   paths, and non-uniform top-level directories.
+//! - Deduplicates duplicate normalized paths only when both entries are
+//!   regular files with byte-identical content (for example GNU tar's
+//!   `package/./dist/index.js` and `package/dist/index.js`). Differing bytes,
+//!   duplicate directories, duplicate native binaries, and file/directory
+//!   collisions fail closed with [`TarballError::DuplicatePath`]. Entry-count,
+//!   aggregate-byte, and per-file caps are charged per archive entry, so a
+//!   deduplicated copy still counts against them.
 //! - Skips nested `node_modules/` members without storing them in CAS or the
 //!   package file map, and before the per-file size cap. They stay
 //!   unresolvable. Entry count and aggregate uncompressed bytes still apply.
@@ -19,7 +26,8 @@
 //!   `skipped_native`. Aggregate uncompressed and entry-count limits still apply.
 //! - Collapses a single `.` path segment (`package/./dist/index.js`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry as BTreeEntry;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -132,7 +140,9 @@ pub enum TarballError {
     #[error("disallowed tar entry type `{typeflag}` at `{path}`")]
     UnsupportedEntryType { path: String, typeflag: char },
 
-    /// Two entries resolved to the same normalized package-relative path.
+    /// Two entries resolved to the same normalized package-relative path with
+    /// differing bytes, or a non-file path collision (directory, native
+    /// binary, or a file/directory mix).
     #[error("duplicate path `{path}` in tarball")]
     DuplicatePath { path: String },
 
@@ -245,10 +255,11 @@ impl PackageTree {
 ///
 /// This does not check an npm SRI digest. Callers that have a `sha512` integrity
 /// must use [`TarballIngestor`] instead. The bounds and rejection list match
-/// that ingestor: symlinks, hardlinks, `..`, absolute paths, duplicate paths,
-/// and native binaries (`.node`, `.dll`, `.so`, `.dylib`, `.exe`, and versioned
-/// `.so.N`) fail the extraction. Nested `node_modules/` members are omitted and
-/// never returned. `.wasm` is an import-attribute asset, not a skipped native
+/// that ingestor: symlinks, hardlinks, `..`, absolute paths, non-file duplicate
+/// paths, and native binaries (`.node`, `.dll`, `.so`, `.dylib`, `.exe`, and
+/// versioned `.so.N`) fail the extraction, while byte-identical duplicate
+/// regular files are collapsed into one entry. Nested `node_modules/` members
+/// are omitted and never returned. `.wasm` is an import-attribute asset, not a skipped native
 /// binary. [`TarballIngestor`] still omits native binaries instead of failing,
 /// so npm archives keep their existing exclusion behavior.
 pub(crate) fn extract_archive_files(
@@ -558,15 +569,29 @@ struct ParsedTar {
     skipped_native: Vec<String>,
 }
 
+/// First archive entry observed at a normalized package-relative path.
+///
+/// Only regular files may be deduplicated (and only when their bytes match).
+/// Directories and skipped native binaries are tracked so any collision with
+/// them fails closed instead of letting a later entry shadow the first.
+enum SeenEntry {
+    /// Regular file stored in `ParsedTar::files` at this index.
+    File { index: usize, mode: u64 },
+    /// Directory entry (never stored in the tree).
+    Directory,
+    /// Native binary omitted from CAS and recorded in `skipped_native`.
+    SkippedNative,
+}
+
 /// Strict bounded POSIX/ustar/PAX tar reader operating purely in memory.
 fn read_tar_entries<R: Read>(
     reader: &mut BoundedReader<R>,
     limits: &NpmLimits,
 ) -> Result<ParsedTar, TarballError> {
     let mut header = [0u8; 512];
-    let mut entries = Vec::new();
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     let mut skipped_native = Vec::new();
-    let mut seen_paths = BTreeSet::new();
+    let mut seen: BTreeMap<String, SeenEntry> = BTreeMap::new();
     let mut top_dir: Option<String> = None;
     let mut entry_count = 0usize;
 
@@ -600,6 +625,10 @@ fn read_tar_entries<R: Read>(
 
         verify_tar_checksum(&header)?;
         let header_size = parse_tar_size(&header[124..136])?;
+        let header_mode =
+            parse_octal(&header[100..108]).ok_or_else(|| TarballError::MalformedTar {
+                reason: "invalid tar mode field".to_owned(),
+            })?;
         let typeflag = header[156];
 
         match typeflag {
@@ -681,11 +710,10 @@ fn read_tar_entries<R: Read>(
         // Skip them before the per-file cap so a vendored `node_modules/**/*.node`
         // over 16 MiB does not fail the package it was meant to ignore. Entry
         // count was already charged. Aggregate uncompressed bytes still count.
-        // `Ok(None)` from the normalizer is a directory or a `node_modules`
-        // member. Directories with a non-zero size were rejected above, so a
-        // non-directory `None` is a skipped `node_modules` member.
+        // `Ok(None)` from the normalizer is a nested `node_modules` member;
+        // regular files and directories both carry a normalized path.
         let skip_node_modules = rel_opt.is_none() && !is_dir;
-        let native = rel_opt.as_deref().is_some_and(is_native_binary_path);
+        let native = !is_dir && rel_opt.as_deref().is_some_and(is_native_binary_path);
         if !native && !skip_node_modules && size_usize > limits.max_file_bytes {
             return Err(TarballError::FileLimitExceeded {
                 path: raw_path,
@@ -700,6 +728,21 @@ fn read_tar_entries<R: Read>(
         }
 
         let pad = (512 - (size_usize % 512)) % 512;
+
+        if is_dir {
+            // Directory entries were rejected above unless size is zero, so
+            // nothing remains to read. Track the normalized path so a later
+            // file at the same path fails closed rather than shadowing it.
+            if let Some(dir_path) = rel_opt
+                && seen
+                    .insert(dir_path.clone(), SeenEntry::Directory)
+                    .is_some()
+            {
+                return Err(TarballError::DuplicatePath { path: dir_path });
+            }
+            continue;
+        }
+
         if native || skip_node_modules {
             if size_usize > 0 {
                 reader.skip_exact_bounded(size_usize)?;
@@ -708,7 +751,12 @@ fn read_tar_entries<R: Read>(
                 reader.skip_exact_bounded(pad)?;
             }
             if native && let Some(rel_path) = rel_opt {
-                if !seen_paths.insert(rel_path.clone()) {
+                // Two native entries at one path still fail closed: they are
+                // never stored or compared, so byte identity is unprovable.
+                if seen
+                    .insert(rel_path.clone(), SeenEntry::SkippedNative)
+                    .is_some()
+                {
                     return Err(TarballError::DuplicatePath { path: rel_path });
                 }
                 skipped_native.push(rel_path);
@@ -727,10 +775,26 @@ fn read_tar_entries<R: Read>(
         }
 
         if let Some(rel_path) = rel_opt {
-            if !seen_paths.insert(rel_path.clone()) {
-                return Err(TarballError::DuplicatePath { path: rel_path });
+            match seen.entry(rel_path.clone()) {
+                BTreeEntry::Occupied(occupied) => match occupied.get() {
+                    // Byte- and mode-identical duplicate regular files are
+                    // safe to collapse: keep the first stored copy and drop
+                    // this one. Differing bytes or modes fail closed.
+                    SeenEntry::File { index, mode }
+                        if *mode == header_mode && entries[*index].1 == payload => {}
+                    // Differing bytes (tar shadowing), a differing mode, and
+                    // any non-file collision fail closed.
+                    _ => return Err(TarballError::DuplicatePath { path: rel_path }),
+                },
+                BTreeEntry::Vacant(vacant) => {
+                    let index = entries.len();
+                    entries.push((rel_path, payload));
+                    vacant.insert(SeenEntry::File {
+                        index,
+                        mode: header_mode,
+                    });
+                }
             }
-            entries.push((rel_path, payload));
         }
     }
 
@@ -979,15 +1043,18 @@ fn normalize_tar_entry_path(
         _ => {}
     }
 
-    if is_dir || skip_node_modules {
+    if skip_node_modules {
         return Ok(None);
     }
-    if segments.len() < 2 {
+    if !is_dir && segments.len() < 2 {
         return Err(TarballError::UnsafeEntryPath {
             path: raw.to_owned(),
             reason: "file entry must live under the top-level package directory".to_owned(),
         });
     }
+    // Directories are returned too (the package root collapses to `""`) so
+    // duplicate-path tracking can reject a file/directory collision. The `""`
+    // key cannot collide with a file, which always has at least two segments.
     Ok(Some(segments[1..].join("/")))
 }
 
@@ -1066,18 +1133,30 @@ mod tests {
     }
 
     fn append_tar_file(tar: &mut Vec<u8>, name: &str, bytes: &[u8]) {
+        append_tar_entry(tar, name, b'0', bytes);
+    }
+
+    fn append_tar_file_mode(tar: &mut Vec<u8>, name: &str, mode: u32, bytes: &[u8]) {
+        append_tar_entry_mode(tar, name, b'0', mode, bytes);
+    }
+
+    fn append_tar_entry(tar: &mut Vec<u8>, name: &str, typeflag: u8, bytes: &[u8]) {
+        append_tar_entry_mode(tar, name, typeflag, 0o644, bytes);
+    }
+
+    fn append_tar_entry_mode(tar: &mut Vec<u8>, name: &str, typeflag: u8, mode: u32, bytes: &[u8]) {
         let mut header = [0u8; 512];
         let name_bytes = name.as_bytes();
         header[..name_bytes.len().min(100)]
             .copy_from_slice(&name_bytes[..name_bytes.len().min(100)]);
-        header[100..108].copy_from_slice(b"0000644\0");
+        header[100..108].copy_from_slice(format!("{mode:07o}\0").as_bytes());
         header[108..116].copy_from_slice(b"0000000\0");
         header[116..124].copy_from_slice(b"0000000\0");
         let size = format!("{:011o}\0", bytes.len());
         header[124..136].copy_from_slice(size.as_bytes());
         header[136..148].copy_from_slice(b"00000000000\0");
         header[148..156].copy_from_slice(b"        ");
-        header[156] = b'0';
+        header[156] = typeflag;
         header[257..263].copy_from_slice(b"ustar\0");
         header[263..265].copy_from_slice(b"00");
         let mut sum = 0u32;
@@ -1090,5 +1169,266 @@ mod tests {
         tar.extend_from_slice(bytes);
         let pad = (512 - (bytes.len() % 512)) % 512;
         tar.resize(tar.len() + pad, 0);
+    }
+
+    fn gzip_tar(tar: &[u8]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write as _;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(tar).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn finish_tar(tar: &mut Vec<u8>) {
+        tar.resize(tar.len() + 1024, 0);
+    }
+
+    // Reproduction of https-proxy-agent@7.0.6 / agent-base@7.1.4: GNU tar
+    // records both `package/./dist/index.js` and `package/dist/index.js` with
+    // identical bytes, which normalize to the same package-relative path.
+    #[test]
+    fn dedups_byte_identical_duplicate_files_after_path_normalization() {
+        let body = b"export const value = 1;\n";
+        let mut tar = Vec::new();
+        append_tar_file(
+            &mut tar,
+            "package/package.json",
+            br#"{"name":"dup","version":"1.0.0"}"#,
+        );
+        append_tar_file(&mut tar, "package/./dist/index.js", body);
+        append_tar_file(&mut tar, "package/dist/index.js", body);
+        finish_tar(&mut tar);
+
+        let files = extract_archive_files(&gzip_tar(&tar), &NpmLimits::default())
+            .expect("byte-identical duplicates must be deduplicated");
+        assert_eq!(files.len(), 2, "duplicate must collapse to one tree entry");
+        assert_eq!(
+            files.get("dist/index.js").map(Vec::as_slice),
+            Some(body.as_slice())
+        );
+    }
+
+    #[test]
+    fn ingestor_publishes_one_tree_entry_for_identical_duplicates() {
+        let body = b"export const value = 1;\n";
+        let mut tar = Vec::new();
+        append_tar_file(
+            &mut tar,
+            "package/package.json",
+            br#"{"name":"dup","version":"1.0.0"}"#,
+        );
+        append_tar_file(&mut tar, "package/./dist/index.js", body);
+        append_tar_file(&mut tar, "package/dist/index.js", body);
+        finish_tar(&mut tar);
+
+        let tgz = gzip_tar(&tar);
+        let sri = format!("sha512-{}", BASE64_STANDARD.encode(Sha512::digest(&tgz)));
+        let dir = tempfile::tempdir().unwrap();
+        let ingestor = TarballIngestor::new(CasStore::new(dir.path()), NpmLimits::default());
+        let tree = ingestor
+            .ingest("https://registry.npmjs.org", &sri, &tgz)
+            .expect("ingest must deduplicate byte-identical files");
+
+        assert_eq!(tree.files.len(), 2);
+        let entry = tree.get_file("dist/index.js").unwrap();
+        assert_eq!(entry.size, body.len() as u64);
+        assert_eq!(entry.sha256, sha256_hex(body));
+        assert!(tree.skipped_native.is_empty());
+
+        let loaded =
+            PackageTree::load_verified(dir.path(), "https://registry.npmjs.org", &sri, None)
+                .unwrap()
+                .unwrap();
+        assert_eq!(loaded.files, tree.files);
+    }
+
+    #[test]
+    fn rejects_normalized_duplicate_files_with_different_bytes() {
+        let mut tar = Vec::new();
+        append_tar_file(
+            &mut tar,
+            "package/package.json",
+            br#"{"name":"dup","version":"1.0.0"}"#,
+        );
+        append_tar_file(&mut tar, "package/./dist/index.js", b"export const a = 1;");
+        append_tar_file(&mut tar, "package/dist/index.js", b"export const a = 2;");
+        finish_tar(&mut tar);
+
+        match extract_archive_files(&gzip_tar(&tar), &NpmLimits::default()) {
+            Err(TarballError::DuplicatePath { path }) => assert_eq!(path, "dist/index.js"),
+            other => panic!("differing duplicate bytes must fail closed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_files_with_different_modes() {
+        let body = b"export const value = 1;\n";
+        let mut tar = Vec::new();
+        append_tar_file(
+            &mut tar,
+            "package/package.json",
+            br#"{"name":"dup","version":"1.0.0"}"#,
+        );
+        append_tar_file_mode(&mut tar, "package/dist/index.js", 0o644, body);
+        append_tar_file_mode(&mut tar, "package/dist/index.js", 0o755, body);
+        finish_tar(&mut tar);
+
+        match extract_archive_files(&gzip_tar(&tar), &NpmLimits::default()) {
+            Err(TarballError::DuplicatePath { path }) => assert_eq!(path, "dist/index.js"),
+            other => panic!("same bytes with differing modes must fail closed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dedups_duplicate_files_with_matching_modes() {
+        let body = b"export const value = 1;\n";
+        let mut tar = Vec::new();
+        append_tar_file(
+            &mut tar,
+            "package/package.json",
+            br#"{"name":"dup","version":"1.0.0"}"#,
+        );
+        append_tar_file_mode(&mut tar, "package/dist/index.js", 0o755, body);
+        append_tar_file_mode(&mut tar, "package/dist/index.js", 0o755, body);
+        finish_tar(&mut tar);
+
+        let files = extract_archive_files(&gzip_tar(&tar), &NpmLimits::default())
+            .expect("same bytes and mode must be deduplicated");
+        assert_eq!(files.len(), 2);
+        assert_eq!(
+            files.get("dist/index.js").map(Vec::as_slice),
+            Some(body.as_slice())
+        );
+    }
+
+    #[test]
+    fn rejects_non_file_path_collisions_fail_closed() {
+        // A regular file cannot replace an earlier directory entry at the same
+        // normalized path, a directory cannot replace an earlier file, and two
+        // directory entries at one path are still a duplicate.
+        let name_for = |typeflag: u8| {
+            if typeflag == b'5' {
+                "package/dist/"
+            } else {
+                "package/dist"
+            }
+        };
+        let body_for = |typeflag: u8| -> &[u8] { if typeflag == b'5' { b"" } else { b"content" } };
+        for (first_type, second_type) in [(b'5', b'0'), (b'0', b'5'), (b'5', b'5')] {
+            let mut tar = Vec::new();
+            append_tar_file(
+                &mut tar,
+                "package/package.json",
+                br#"{"name":"collide","version":"1.0.0"}"#,
+            );
+            append_tar_entry(
+                &mut tar,
+                name_for(first_type),
+                first_type,
+                body_for(first_type),
+            );
+            append_tar_entry(
+                &mut tar,
+                name_for(second_type),
+                second_type,
+                body_for(second_type),
+            );
+            finish_tar(&mut tar);
+
+            match extract_archive_files(&gzip_tar(&tar), &NpmLimits::default()) {
+                Err(TarballError::DuplicatePath { path }) => assert_eq!(path, "dist"),
+                other => panic!(
+                    "non-file collision {first_type:?}/{second_type:?} must fail closed, got {other:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_native_binary_entries_fail_closed() {
+        let mut tar = Vec::new();
+        append_tar_file(
+            &mut tar,
+            "package/package.json",
+            br#"{"name":"native","version":"1.0.0"}"#,
+        );
+        append_tar_file(&mut tar, "package/build/addon.node", b"same-bytes");
+        append_tar_file(&mut tar, "package/./build/addon.node", b"same-bytes");
+        finish_tar(&mut tar);
+
+        match extract_archive_files(&gzip_tar(&tar), &NpmLimits::default()) {
+            Err(TarballError::DuplicatePath { path }) => assert_eq!(path, "build/addon.node"),
+            other => panic!("duplicate native entries must fail closed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn duplicate_files_still_charge_entry_and_per_file_caps() {
+        let body = vec![b'x'; 64];
+        let manifest = br#"{"name":"caps","version":"1.0.0"}"#;
+        let mut tar = Vec::new();
+        append_tar_file(&mut tar, "package/package.json", manifest);
+        append_tar_file(&mut tar, "package/./index.js", &body);
+        append_tar_file(&mut tar, "package/index.js", &body);
+        finish_tar(&mut tar);
+
+        let count_limits = NpmLimits {
+            max_tarball_files: 2,
+            ..NpmLimits::default()
+        };
+        match extract_archive_files(&gzip_tar(&tar), &count_limits) {
+            Err(TarballError::EntryCountLimitExceeded { limit }) => assert_eq!(limit, 2),
+            other => panic!("duplicates must still charge the entry-count cap, got {other:?}"),
+        }
+
+        let file_limits = NpmLimits {
+            max_file_bytes: 40,
+            ..NpmLimits::default()
+        };
+        match extract_archive_files(&gzip_tar(&tar), &file_limits) {
+            Err(TarballError::FileLimitExceeded { path, limit, .. }) => {
+                assert_eq!(path, "package/./index.js");
+                assert_eq!(limit, 40);
+            }
+            other => panic!("duplicates must still charge the per-file cap, got {other:?}"),
+        }
+
+        // Aggregate uncompressed bytes count the duplicate too. Use a payload
+        // that dominates the metadata so the chosen limit admits the complete
+        // single-copy archive (including both EOF blocks) and the failure below
+        // can only come from charging the second, byte-identical copy.
+        let big_body = vec![b'y'; 4096];
+        let pad = |len: usize| (512 - (len % 512)) % 512;
+        let manifest_block = 512 + manifest.len() + pad(manifest.len());
+        let file_block = 512 + big_body.len() + pad(big_body.len());
+        let eof_blocks = 1024;
+        let byte_limit = manifest_block + file_block + eof_blocks;
+
+        let mut single = Vec::new();
+        append_tar_file(&mut single, "package/package.json", manifest);
+        append_tar_file(&mut single, "package/index.js", &big_body);
+        finish_tar(&mut single);
+        let byte_limits = NpmLimits {
+            max_tarball_uncompressed_bytes: byte_limit,
+            ..NpmLimits::default()
+        };
+        extract_archive_files(&gzip_tar(&single), &byte_limits)
+            .expect("one copy of the file must fit under the aggregate limit");
+
+        let mut duplicated = Vec::new();
+        append_tar_file(&mut duplicated, "package/package.json", manifest);
+        append_tar_file(&mut duplicated, "package/./index.js", &big_body);
+        append_tar_file(&mut duplicated, "package/index.js", &big_body);
+        finish_tar(&mut duplicated);
+        match extract_archive_files(&gzip_tar(&duplicated), &byte_limits) {
+            Err(TarballError::UncompressedLimitExceeded { limit }) => {
+                assert_eq!(limit, byte_limit);
+            }
+            other => panic!(
+                "the identical second copy must exceed the same aggregate limit, got {other:?}"
+            ),
+        }
     }
 }

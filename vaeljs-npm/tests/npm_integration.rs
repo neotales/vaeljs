@@ -454,6 +454,131 @@ fn resolves_scoped_unscoped_ranges_dist_tags_cycles_and_multi_version_isolation(
 }
 
 #[test]
+fn alias_peers_use_the_bound_sibling_not_another_alias() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(tmp.path());
+    let mut reg = MockRegistry::new();
+    for version in ["1.0.0", "2.0.0"] {
+        reg.publish_simple(
+            "lib",
+            version,
+            true,
+            &format!(r#"{{"name":"lib","version":"{version}","type":"module","main":"index.js"}}"#),
+            &[("index.js", "export default 1;")],
+        );
+    }
+    reg.publish_simple(
+        "plugin", "1.0.0", true,
+        r#"{"name":"plugin","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"a-old":"npm:lib@^1.0.0","z-new":"npm:lib@^2.0.0"}}"#,
+        &[("index.js", "export default 1;")],
+    );
+    reg.publish_simple(
+        "app", "1.0.0", true,
+        r#"{"name":"app","version":"1.0.0","type":"module","main":"index.js","dependencies":{"a-old":"npm:lib@1.0.0","z-new":"npm:lib@2.0.0","plugin":"1.0.0"}}"#,
+        &[("index.js", "export default 1;")],
+    );
+    let resolver = NpmGraphResolver::new(&reg, cas);
+    let app = NpmSpecifier::parse("npm:app@1.0.0").unwrap();
+    let graph = resolver
+        .resolve_specifiers(std::slice::from_ref(&app))
+        .unwrap();
+    let app_url = graph.resolve_root_specifier(&app).unwrap();
+    let NpmReferrerResolution::NpmUrl(plugin) =
+        graph.resolve_from_npm_referrer(&app_url, "plugin").unwrap()
+    else {
+        panic!("plugin")
+    };
+    for (specifier, version) in [("a-old", "1.0.0"), ("z-new", "2.0.0")] {
+        let NpmReferrerResolution::NpmUrl(peer) =
+            graph.resolve_from_npm_referrer(&plugin, specifier).unwrap()
+        else {
+            panic!("peer")
+        };
+        assert!(
+            peer.as_str().contains(&format!("/lib/{version}/")),
+            "{peer}"
+        );
+    }
+}
+
+#[test]
+fn alias_peer_rejects_wrong_named_binding_instead_of_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(tmp.path());
+    let mut reg = MockRegistry::new();
+    for name in ["lib", "other"] {
+        reg.publish_simple(
+            name,
+            "1.0.0",
+            true,
+            &format!(r#"{{"name":"{name}","version":"1.0.0","main":"index.js"}}"#),
+            &[("index.js", "module.exports = 1;")],
+        );
+    }
+    reg.publish_simple(
+        "plugin", "1.0.0", true,
+        r#"{"name":"plugin","version":"1.0.0","main":"index.js","peerDependencies":{"alias":"npm:lib@^1.0.0"}}"#,
+        &[("index.js", "module.exports = 1;")],
+    );
+    reg.publish_simple(
+        "app", "1.0.0", true,
+        r#"{"name":"app","version":"1.0.0","main":"index.js","dependencies":{"alias":"npm:other@1.0.0","lib":"1.0.0","plugin":"1.0.0"}}"#,
+        &[("index.js", "module.exports = 1;")],
+    );
+    let resolver = NpmGraphResolver::new(&reg, cas);
+    let err = match resolver.resolve_specifiers(&[NpmSpecifier::parse("npm:app@1.0.0").unwrap()]) {
+        Ok(_) => panic!("wrong alias target must fail"),
+        Err(err) => err,
+    };
+    assert!(err.to_string().contains("different package"), "{err}");
+}
+
+#[test]
+fn alias_peer_resolves_target_and_optional_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(tmp.path());
+    let mut reg = MockRegistry::new();
+    reg.publish_simple(
+        "typescript",
+        "7.1.0-beta",
+        true,
+        r#"{"name":"typescript","version":"7.1.0-beta","type":"module","main":"index.js"}"#,
+        &[("index.js", "export default 1;")],
+    );
+    reg.publish_simple(
+        "plugin", "1.0.0", true,
+        r#"{"name":"plugin","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"@typescript/native":"npm:typescript@>=7.1.0-dev.20261009.1 || >=7.1.0-beta <7.1.0-dev"},"peerDependenciesMeta":{"@typescript/native":{"optional":true}}}"#,
+        &[("index.js", "export default 1;")],
+    );
+    reg.publish_simple(
+        "app", "1.0.0", true,
+        r#"{"name":"app","version":"1.0.0","type":"module","main":"index.js","dependencies":{"plugin":"1.0.0","typescript":"7.1.0-beta"}}"#,
+        &[("index.js", "export default 1;")],
+    );
+    let resolver = NpmGraphResolver::new(&reg, cas);
+    let app = NpmSpecifier::parse("npm:app@1.0.0").unwrap();
+    let graph = resolver
+        .resolve_specifiers(std::slice::from_ref(&app))
+        .unwrap();
+    let app_url = graph.resolve_root_specifier(&app).unwrap();
+    let NpmReferrerResolution::NpmUrl(plugin) =
+        graph.resolve_from_npm_referrer(&app_url, "plugin").unwrap()
+    else {
+        panic!("plugin");
+    };
+    let NpmReferrerResolution::NpmUrl(peer) = graph
+        .resolve_from_npm_referrer(&plugin, "@typescript/native")
+        .unwrap()
+    else {
+        panic!("peer");
+    };
+    assert!(peer.as_str().contains("/typescript/7.1.0-beta/"));
+    resolver
+        .resolve_specifiers(&[NpmSpecifier::parse("npm:plugin@1.0.0").unwrap()])
+        .unwrap();
+}
+
+#[test]
 fn peer_context_isolation_produces_distinct_urls_and_handles_sibling_order() {
     let tmp = tempfile::tempdir().unwrap();
     let cas = CasStore::new(tmp.path());
@@ -3139,4 +3264,231 @@ fn oversized_native_is_skipped_and_dot_segments_collapse() {
         ingestor.ingest(origin, &slip_sri, &slip),
         Err(TarballError::UnsafeEntryPath { .. })
     ));
+}
+
+#[test]
+fn empty_peer_ranges_bind_present_siblings_and_omit_absent_optional_peers() {
+    use vaeljs_npm::{
+        DEFAULT_REGISTRY_ORIGIN, Lockfile, NpmRootRequest, resolve_requests_with_lockfile,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(tmp.path());
+    let mut reg = MockRegistry::new();
+    reg.publish_simple(
+        "host",
+        "1.0.0",
+        true,
+        r#"{"name":"host","version":"1.0.0","type":"module","main":"index.js"}"#,
+        &[("index.js", "export default 1;")],
+    );
+    reg.publish_simple(
+        "empty-peer",
+        "1.0.0",
+        true,
+        r#"{"name":"empty-peer","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"host":""}}"#,
+        &[("index.js", "export default 1;")],
+    );
+    reg.publish_simple(
+        "empty-optional-peer",
+        "1.0.0",
+        true,
+        r#"{"name":"empty-optional-peer","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"host":""},"peerDependenciesMeta":{"host":{"optional":true}}}"#,
+        &[("index.js", "export default 1;")],
+    );
+    reg.publish_simple(
+        "empty-peer-app",
+        "1.0.0",
+        true,
+        r#"{"name":"empty-peer-app","version":"1.0.0","type":"module","main":"index.js","dependencies":{"host":"1.0.0","empty-peer":"1.0.0"}}"#,
+        &[("index.js", "export default 1;")],
+    );
+    reg.publish_simple(
+        "empty-optional-app",
+        "1.0.0",
+        true,
+        r#"{"name":"empty-optional-app","version":"1.0.0","type":"module","main":"index.js","dependencies":{"empty-optional-peer":"1.0.0"}}"#,
+        &[("index.js", "export default 1;")],
+    );
+
+    let resolver = NpmGraphResolver::new(&reg, cas.clone());
+    let required_app = NpmSpecifier::parse("npm:empty-peer-app@1.0.0").unwrap();
+    let graph = resolver
+        .resolve_specifiers(std::slice::from_ref(&required_app))
+        .expect("empty required peer range with a present sibling");
+    let app_url = graph.resolve_root_specifier(&required_app).unwrap();
+    let NpmReferrerResolution::NpmUrl(plugin) = graph
+        .resolve_from_npm_referrer(&app_url, "empty-peer")
+        .unwrap()
+    else {
+        panic!("plugin")
+    };
+    let NpmReferrerResolution::NpmUrl(host) =
+        graph.resolve_from_npm_referrer(&plugin, "host").unwrap()
+    else {
+        panic!("peer")
+    };
+    assert!(host.as_str().contains("/host/1.0.0/"), "{host}");
+
+    let optional_app = NpmSpecifier::parse("npm:empty-optional-app@1.0.0").unwrap();
+    let optional_graph = resolver
+        .resolve_specifiers(std::slice::from_ref(&optional_app))
+        .expect("absent optional peer with an empty range");
+    let optional_app_url = optional_graph
+        .resolve_root_specifier(&optional_app)
+        .unwrap();
+    let NpmReferrerResolution::NpmUrl(optional_plugin) = optional_graph
+        .resolve_from_npm_referrer(&optional_app_url, "empty-optional-peer")
+        .unwrap()
+    else {
+        panic!("plugin")
+    };
+    let instance = optional_graph
+        .instances()
+        .values()
+        .find(|pkg| pkg.name.as_str() == "empty-optional-peer")
+        .unwrap();
+    assert!(
+        instance
+            .peer_dependencies
+            .get(&PackageName::parse("host").unwrap())
+            .is_some_and(Option::is_none),
+        "optional empty-range peer must bind absent, not fetch"
+    );
+    assert!(
+        optional_plugin
+            .as_str()
+            .contains("/empty-optional-peer/1.0.0/")
+    );
+
+    // Frozen reload: record each fresh graph separately and reload it offline
+    // in frozen mode. Keeping the locks separate keeps the required sibling
+    // visible to the required reload while proving the optional graph's absent
+    // peer stays absent. The locked-edge parser and peer-order preparation must
+    // reproduce both outcomes without consulting a registry.
+    let mut required_lock = Lockfile::new();
+    assert!(
+        required_lock.record_graph(&graph),
+        "required empty-peer graph"
+    );
+
+    let required_request = NpmRootRequest::from_specifier(&required_app).unwrap();
+    let (reloaded, _) = resolve_requests_with_lockfile(
+        std::slice::from_ref(&required_request),
+        &mut required_lock,
+        &cas,
+        None::<&MockRegistry>,
+        DEFAULT_REGISTRY_ORIGIN,
+        true,
+        true,
+        NpmLimits::default(),
+        &TargetPlatform::current(),
+    )
+    .expect("frozen reload binds the required empty-range peer");
+    let reloaded_app = reloaded.resolve_root_specifier(&required_app).unwrap();
+    let NpmReferrerResolution::NpmUrl(reloaded_plugin) = reloaded
+        .resolve_from_npm_referrer(&reloaded_app, "empty-peer")
+        .unwrap()
+    else {
+        panic!("frozen plugin")
+    };
+    let NpmReferrerResolution::NpmUrl(reloaded_host) = reloaded
+        .resolve_from_npm_referrer(&reloaded_plugin, "host")
+        .unwrap()
+    else {
+        panic!("frozen peer")
+    };
+    assert!(
+        reloaded_host.as_str().contains("/host/1.0.0/"),
+        "{reloaded_host}"
+    );
+
+    let mut optional_lock = Lockfile::new();
+    assert!(
+        optional_lock.record_graph(&optional_graph),
+        "optional empty-peer graph"
+    );
+    let optional_request = NpmRootRequest::from_specifier(&optional_app).unwrap();
+    let (reloaded_optional, _) = resolve_requests_with_lockfile(
+        std::slice::from_ref(&optional_request),
+        &mut optional_lock,
+        &cas,
+        None::<&MockRegistry>,
+        DEFAULT_REGISTRY_ORIGIN,
+        true,
+        true,
+        NpmLimits::default(),
+        &TargetPlatform::current(),
+    )
+    .expect("frozen reload keeps the absent optional empty-range peer absent");
+    let reloaded_optional_app = reloaded_optional
+        .resolve_root_specifier(&optional_app)
+        .unwrap();
+    let NpmReferrerResolution::NpmUrl(reloaded_optional_plugin) = reloaded_optional
+        .resolve_from_npm_referrer(&reloaded_optional_app, "empty-optional-peer")
+        .unwrap()
+    else {
+        panic!("frozen optional plugin")
+    };
+    let reloaded_instance = reloaded_optional
+        .instances()
+        .values()
+        .find(|pkg| pkg.name.as_str() == "empty-optional-peer")
+        .unwrap();
+    assert!(
+        reloaded_instance
+            .peer_dependencies
+            .get(&PackageName::parse("host").unwrap())
+            .is_none_or(Option::is_none),
+        "frozen reload must not fetch the absent optional peer"
+    );
+    assert!(
+        reloaded_optional
+            .resolve_from_npm_referrer(&reloaded_optional_plugin, "host")
+            .is_err(),
+        "the absent optional peer must not become resolvable on frozen reload"
+    );
+    assert!(
+        reloaded_optional_plugin
+            .as_str()
+            .contains("/empty-optional-peer/1.0.0/")
+    );
+}
+
+#[test]
+fn peer_alias_to_a_dist_tag_is_rejected_on_install() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(tmp.path());
+    let mut reg = MockRegistry::new();
+    reg.publish_simple(
+        "lib",
+        "1.0.0",
+        true,
+        r#"{"name":"lib","version":"1.0.0","type":"module","main":"index.js"}"#,
+        &[("index.js", "export default 1;")],
+    );
+    reg.publish_simple(
+        "dist-peer-plugin",
+        "1.0.0",
+        true,
+        r#"{"name":"dist-peer-plugin","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"alias":"npm:lib@latest"}}"#,
+        &[("index.js", "export default 1;")],
+    );
+    reg.publish_simple(
+        "dist-peer-app",
+        "1.0.0",
+        true,
+        r#"{"name":"dist-peer-app","version":"1.0.0","type":"module","main":"index.js","dependencies":{"alias":"npm:lib@1.0.0","dist-peer-plugin":"1.0.0"}}"#,
+        &[("index.js", "export default 1;")],
+    );
+    let resolver = NpmGraphResolver::new(&reg, cas);
+    let app = NpmSpecifier::parse("npm:dist-peer-app@1.0.0").unwrap();
+    let err = match resolver.resolve_specifiers(std::slice::from_ref(&app)) {
+        Ok(_) => panic!("a peer alias to a dist-tag must fail on install"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("SemVer range") || err.to_string().contains("dist-tag"),
+        "{err}"
+    );
 }
