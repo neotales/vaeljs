@@ -366,13 +366,11 @@ where
     let mut requests = loaded.requests.clone();
     for add in &github_adds {
         for (name, range) in &add.npm_dependencies {
-            let package =
-                PackageName::parse(name).map_err(|err| InstallFailure::Runtime(err.to_string()))?;
-            let constraint = VersionConstraint::parse(range)
+            let spec = crate::resolver::parse_dependency_spec(name, range)
                 .map_err(|err| InstallFailure::Runtime(err.to_string()))?;
             requests.push(NpmRootRequest {
-                name: package,
-                constraint,
+                name: spec.fetch_name,
+                constraint: spec.constraint,
                 optional: false,
             });
         }
@@ -580,16 +578,16 @@ fn load_install_inputs(options: &InstallOptions) -> Result<InstallInputs, Instal
         });
     }
     for (name, range, optional) in &package_requests {
-        let package = PackageName::parse(name).map_err(|err| usage(err.to_string()))?;
-        let constraint = VersionConstraint::parse(range).map_err(|err| usage(err.to_string()))?;
-        let id = format!("{package}@{constraint}");
+        let spec = crate::resolver::parse_dependency_spec(name, range)
+            .map_err(|err| usage(err.to_string()))?;
+        let id = format!("{}@{}", spec.fetch_name, spec.constraint);
         if seen.contains_key(&id) {
             continue;
         }
         seen.insert(id, range.clone());
         requests.push(NpmRootRequest {
-            name: package,
-            constraint,
+            name: spec.fetch_name,
+            constraint: spec.constraint,
             optional: *optional,
         });
     }
@@ -689,22 +687,30 @@ fn standalone_config_layout(
     })
 }
 
+/// Appends `deps` to `out` as `(name, range, optional)`.
+///
+/// A later `optionalDependencies` pass (`optional == true`) replaces an
+/// existing entry, including a different range. npm's optional map overrides
+/// `dependencies`; the optional flag and range both win. A required pass keeps
+/// the first range and errors when another required map names the same key
+/// with a different range.
 fn push_package_deps(
     out: &mut Vec<(String, String, bool)>,
     deps: &BTreeMap<String, String>,
     optional: bool,
 ) -> Result<(), InstallFailure> {
     for (name, range) in deps {
-        if let Some((existing, _, _)) = out.iter().find(|(n, _, _)| n == name) {
-            let _ = existing;
-            if out.iter().any(|(n, r, _)| n == name && r != range) {
+        if let Some(index) = out.iter().position(|(n, _, _)| n == name) {
+            if optional {
+                out[index] = (name.clone(), range.clone(), true);
+            } else if out[index].1 != *range {
                 return Err(usage(format!(
                     "package.json key `{name}` was requested twice with different targets"
                 )));
             }
-            continue;
+        } else {
+            out.push((name.clone(), range.clone(), optional));
         }
-        out.push((name.clone(), range.clone(), optional));
     }
     Ok(())
 }
@@ -1216,13 +1222,11 @@ fn resolve_graph<R: NpmRegistry + ?Sized>(
     }
     for add in github {
         for (name, range) in &add.npm_dependencies {
-            let package =
-                PackageName::parse(name).map_err(|err| InstallFailure::Runtime(err.to_string()))?;
-            let constraint = VersionConstraint::parse(range)
+            let spec = crate::resolver::parse_dependency_spec(name, range)
                 .map_err(|err| InstallFailure::Runtime(err.to_string()))?;
             requests.push(NpmRootRequest {
-                name: package,
-                constraint,
+                name: spec.fetch_name,
+                constraint: spec.constraint,
                 optional: false,
             });
         }
@@ -2263,18 +2267,38 @@ fn fill_github_npm_keys(adds: &mut [GithubAdd], lockfile: &Lockfile) -> Result<(
     for add in adds {
         let mut npm = BTreeMap::new();
         for (name, range) in &add.npm_dependencies {
-            let spec_key = format!("{name}@{range}");
-            let pkg_key = lockfile.specifiers.get(&spec_key).cloned().ok_or_else(|| {
+            let (bind_name, pkg_key) = github_npm_pin(name, range, lockfile).ok_or_else(|| {
                 InstallFailure::Runtime(format!(
-                    "npm dependency `{spec_key}` of `{}` was not pinned",
+                    "npm dependency `{name}@{range}` of `{}` was not pinned",
                     add.stored_value
                 ))
             })?;
-            npm.insert(name.clone(), pkg_key);
+            npm.insert(bind_name, pkg_key);
         }
         add.npm_dependencies = npm.into_iter().collect();
     }
     Ok(())
+}
+
+/// Resolves a GitHub npm dependency to the lockfile package key the resolver
+/// recorded.
+///
+/// `npm:react-is@^18.3.1` is fetched as `react-is` and pinned under
+/// `react-is@^18.3.1`, not under the alias object key. The returned bind name
+/// is the object key (`react-is-18`), which is what `dependencies.npm` stores.
+/// After [`fill_github_npm_keys`] the second field is already a package key;
+/// that form is accepted so a later record does not look the pin up twice.
+fn github_npm_pin(name: &str, range: &str, lockfile: &Lockfile) -> Option<(String, String)> {
+    if let Ok(spec) = crate::resolver::parse_dependency_spec(name, range) {
+        let spec_key = format!("{}@{}", spec.fetch_name, spec.constraint);
+        if let Some(pkg_key) = lockfile.specifiers.get(&spec_key) {
+            return Some((spec.bind_name.to_string(), pkg_key.clone()));
+        }
+    }
+    if lockfile.packages.contains_key(range) {
+        return Some((name.to_owned(), range.to_owned()));
+    }
+    None
 }
 
 fn record_github_adds(lockfile: &mut Lockfile, adds: &[GithubAdd]) -> Result<(), InstallFailure> {
@@ -2287,11 +2311,8 @@ fn record_github_adds(lockfile: &mut Lockfile, adds: &[GithubAdd]) -> Result<(),
         let pkg_key = format!("{owner_repo}@{}", add.commit);
         let mut dependencies = crate::lockfile::LockedEcosystemDependencies::default();
         for (name, range) in &add.npm_dependencies {
-            let spec_key = format!("{name}@{range}");
-            if let Some(pkg) = lockfile.specifiers.get(&spec_key) {
-                dependencies.npm.insert(name.clone(), pkg.clone());
-            } else if lockfile.packages.contains_key(range) {
-                dependencies.npm.insert(name.clone(), range.clone());
+            if let Some((bind_name, pkg_key)) = github_npm_pin(name, range, lockfile) {
+                dependencies.npm.insert(bind_name, pkg_key);
             }
         }
         lockfile

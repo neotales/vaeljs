@@ -46,7 +46,12 @@ pub struct PreparedGithubPackage {
     /// Lockfile package object. `dependencies.npm` targets are filled by the caller
     /// after npm resolution.
     pub locked: LockedGithubPackage,
-    /// `npm:` dependencies declared by reachable files, as `name` + range token.
+    /// `npm:` dependencies declared by reachable files or by root
+    /// `package.json` `dependencies`, as bind name + spec token.
+    ///
+    /// An `npm:` alias keeps the object key as the bind name and the raw
+    /// `npm:real@range` value as the spec. Install looks the pin up under the
+    /// fetched package, not the alias key.
     pub npm_dependencies: Vec<(String, String)>,
     /// Lifecycle hook names declared by `package.json`. Names only, never bodies.
     pub ignored_scripts: Vec<String>,
@@ -130,9 +135,9 @@ impl GithubArchiveIngestor {
 
     /// Extracts `compressed`, stripping the single top-level directory.
     ///
-    /// Symlinks, hardlinks, traversal, absolute paths, `node_modules` segments,
-    /// duplicate paths, and native binaries are rejected. No lifecycle script
-    /// is read as a command.
+    /// Symlinks, hardlinks, traversal, absolute paths, duplicate paths, and
+    /// native binaries are rejected. Nested `node_modules` members are omitted
+    /// and never published. No lifecycle script is read as a command.
     pub fn extract(&self, compressed: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, TarballError> {
         extract_archive_files(compressed, &self.limits)
     }
@@ -201,7 +206,7 @@ pub fn prepare_github_package(
             files: published,
             dependencies: LockedEcosystemDependencies::default(),
         },
-        npm_dependencies: reachable.npm,
+        npm_dependencies: manifest_npm_dependencies(&files, reachable.npm),
         ignored_scripts: ignored_scripts_in(files.get("package.json").map(Vec::as_slice)),
     })
 }
@@ -272,6 +277,31 @@ fn gate_extracted(
         exports: map,
         roots: vec![strip_dot_slash(&entry)],
     })
+}
+
+/// Adds root `package.json` `dependencies` that the import scan did not already
+/// record. Alias specs stay `(bind name, raw npm: spec)` so install can look
+/// the pin up under the fetched package.
+fn manifest_npm_dependencies(
+    files: &BTreeMap<String, Vec<u8>>,
+    mut npm: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let Some(bytes) = files.get("package.json") else {
+        return npm;
+    };
+    let Ok(pkg) = PackageJson::parse_bytes(bytes) else {
+        return npm;
+    };
+    let mut seen: BTreeSet<String> = npm
+        .iter()
+        .map(|(name, range)| format!("{name}\0{range}"))
+        .collect();
+    for (name, range) in &pkg.dependencies {
+        if seen.insert(format!("{name}\0{range}")) {
+            npm.push((name.clone(), range.clone()));
+        }
+    }
+    npm
 }
 
 fn not_a_package(owner: &str, repo: &str) -> String {

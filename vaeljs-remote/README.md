@@ -89,7 +89,7 @@ fn main() -> Result<(), vaeljs_remote::jsr::Error> {
 
 ### Cache layout and transport hardening
 
-* Entries live in `$XDG_CACHE_HOME/vaeljs/packages` (when absolute) or `$HOME/.cache/vaeljs/packages` (`%USERPROFILE%\.cache\vaeljs\packages` on Windows), keyed by the SHA-256 of the canonical credential-free URL without its fragment (preserving query strings).
+* Entries live in `$XDG_CACHE_HOME/vaeljs/packages` (when absolute) or `$HOME/.cache/vaeljs/packages` (`%USERPROFILE%\.cache\vaeljs\packages` on Windows), keyed by the SHA-256 of the canonical credential-free URL without its fragment (preserving query strings). A request that sets `RemoteRequest.accept` uses a separate key, so a different `Accept` cannot reuse that body. `None` keeps the URL-only key.
 * `Cache::load_offline` takes no write locks, ignores `max-age` expiry, verifies exact length and SHA-256 checksums, fails closed on corrupt `.tomb` tombstones or corrupt/oversized entries, and follows `.redir` pointers up to `DEFAULT_MAX_REDIRECTS` (5) hops while rejecting redirect loops.
 * `Cache-Control: no-store` on a `200`, `304`, or `3xx` hop suppresses caching and tombstones stale records so offline reads do not resurrect `no-store` content.
 * Live HTTPS transport (`UreqTransport` + `SsrfGuardResolver`) blocks private, loopback, link-local, multicast, and metadata IP literals and DNS answers by default (`allow_private_ips = false`), bounds blocking DNS resolution (capped at `min(timeout, 10s)`), disables redirects and environment proxies, and keeps no idle connection pool.
@@ -106,6 +106,7 @@ fn main() -> Result<(), vaeljs_remote::jsr::Error> {
 * **Local cache verification is not a cryptographic authentication boundary:** Checksums detect corruption, torn writes, and lost-update races; an attacker who can rewrite both cached metadata and body files in the user's cache directory can keep checksums consistent.
 * **HTTPS-only:** `http:`, `file:`, `data:`, and `blob:` URLs and URLs carrying embedded userinfo are rejected.
 * **No dist-tags on `jsr:`:** `jsr:` requires SemVer versions or requirements (`latest` is rejected).
+* **`RemoteRequest` is `#[non_exhaustive]`:** `accept` is an optional `Accept` header. `None` sends no header and keeps the historical URL-only cache key. `Some` is sent on the first GET and on conditional revalidation of that same representation, and is never served for a different `Accept`, including none. `fetch`, `fetch_with_authorization`, and `fetch_with_scoped_authorization` still pass `None`. Use `fetch_with_accept` for `application/vnd.npm.install-v1+json`, and do not set `accept` on tarball URLs. Downstream crates should not construct the struct with a literal.
 
 ## Verification
 

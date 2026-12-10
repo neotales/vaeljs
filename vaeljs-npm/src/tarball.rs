@@ -9,10 +9,15 @@
 //! - Parses tar headers strictly in memory with zero disk unpack (`ustar`,
 //!   `PAX` `x`/`g`, and GNU `L` longnames), rejecting symlinks, hardlinks,
 //!   devices, FIFOs, sparse entries, traversal (`..`), backslashes, absolute
-//!   paths, `node_modules/` segments, non-uniform top-level directories, and
-//!   duplicate paths.
-//! - Excludes native binaries (`.node`, `.dll`, `.so`, `.dylib`) from CAS and
-//!   records them in `skipped_native` for audit reporting.
+//!   paths, non-uniform top-level directories, and duplicate paths.
+//! - Skips nested `node_modules/` members without storing them in CAS or the
+//!   package file map, and before the per-file size cap. They stay
+//!   unresolvable. Entry count and aggregate uncompressed bytes still apply.
+//!   `..`, symlinks, absolute paths, and tar bombs are still rejected.
+//! - Excludes native binaries (`.node`, `.dll`, `.so`, `.dylib`, versioned
+//!   `.so.N`) from CAS before the per-file size cap and records them in
+//!   `skipped_native`. Aggregate uncompressed and entry-count limits still apply.
+//! - Collapses a single `.` path segment (`package/./dist/index.js`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -26,7 +31,7 @@ use sha2::{Digest, Sha512};
 
 use crate::cas::{
     CasError, CasStore, atomic_write_file, hex_lower, read_bounded_regular_file,
-    read_verified_file, sha256_hex,
+    read_verified_file, sha256_hex, sync_parent_dir,
 };
 use crate::package_json::{MAX_PACKAGE_JSON_BYTES, PackageJson, PackageJsonError};
 
@@ -119,7 +124,7 @@ pub enum TarballError {
     #[error("malformed tar archive: {reason}")]
     MalformedTar { reason: String },
 
-    /// Entry path failed traversal, encoding, character, or `node_modules` checks.
+    /// Entry path failed traversal, encoding, or character checks.
     #[error("unsafe tarball path `{path}`: {reason}")]
     UnsafeEntryPath { path: String, reason: String },
 
@@ -240,12 +245,12 @@ impl PackageTree {
 ///
 /// This does not check an npm SRI digest. Callers that have a `sha512` integrity
 /// must use [`TarballIngestor`] instead. The bounds and rejection list match
-/// that ingestor: symlinks, hardlinks, `..`, absolute paths, `node_modules`
-/// segments, duplicate paths, and native binaries (`.node`, `.dll`, `.so`,
-/// `.dylib`, `.exe`, and versioned `.so.N`) fail the extraction. `.wasm` is an
-/// import-attribute asset, not a skipped native binary. [`TarballIngestor`]
-/// still omits native binaries instead of failing, so npm archives keep their
-/// existing exclusion behavior.
+/// that ingestor: symlinks, hardlinks, `..`, absolute paths, duplicate paths,
+/// and native binaries (`.node`, `.dll`, `.so`, `.dylib`, `.exe`, and versioned
+/// `.so.N`) fail the extraction. Nested `node_modules/` members are omitted and
+/// never returned. `.wasm` is an import-attribute asset, not a skipped native
+/// binary. [`TarballIngestor`] still omits native binaries instead of failing,
+/// so npm archives keep their existing exclusion behavior.
 pub(crate) fn extract_archive_files(
     compressed: &[u8],
     limits: &NpmLimits,
@@ -259,8 +264,11 @@ pub(crate) fn extract_archive_files(
     let gz = GzDecoder::new(compressed);
     let mut reader = BoundedReader::new(gz, limits.max_tarball_uncompressed_bytes);
     let parsed = read_tar_entries(&mut reader, limits)?;
+    if let Some(path) = parsed.skipped_native.into_iter().next() {
+        return Err(TarballError::NativeBinary { path });
+    }
     let mut files = BTreeMap::new();
-    for (rel_path, bytes) in parsed {
+    for (rel_path, bytes) in parsed.files {
         if is_native_binary_path(&rel_path) {
             return Err(TarballError::NativeBinary { path: rel_path });
         }
@@ -327,11 +335,11 @@ impl TarballIngestor {
         let parsed = read_tar_entries(&mut reader, &self.limits)?;
 
         let mut files = BTreeMap::new();
-        let mut skipped_native = Vec::new();
+        let mut skipped_native = parsed.skipped_native;
         let mut has_package_json = false;
         let mut has_binding_gyp = false;
 
-        for (rel_path, bytes) in parsed {
+        for (rel_path, bytes) in parsed.files {
             if rel_path == "package.json" {
                 // Validate root package.json immediately during ingestion.
                 let _ = PackageJson::parse_bytes(&bytes)?;
@@ -344,7 +352,9 @@ impl TarballIngestor {
                 skipped_native.push(rel_path);
                 continue;
             }
-            let digest = self.cas.write_verified(&bytes)?;
+            // Member blobs are content-addressed. Skip per-file fsync; the
+            // `.tree` commit below is the durability point.
+            let digest = self.cas.write_verified_deferred(&bytes)?;
             files.insert(
                 rel_path,
                 TreeFileEntry {
@@ -387,7 +397,7 @@ impl TarballIngestor {
                 self.limits.max_tarball_compressed_bytes,
             )?;
         } else {
-            atomic_write_file(&self.cas.tmp_dir(), &tgz_target, tgz_bytes, 0o444)?;
+            atomic_write_file(&self.cas.tmp_dir(), &tgz_target, tgz_bytes, 0o444, true)?;
         }
         let tree_target = tree_path(self.cas.cache_root(), registry_origin, &sha512_hex);
         if tree_target.exists() {
@@ -398,7 +408,11 @@ impl TarballIngestor {
                 16 * 1024 * 1024,
             )?;
         } else {
-            atomic_write_file(&self.cas.tmp_dir(), &tree_target, &tree_bytes, 0o444)?;
+            // `.tree` bytes are fsynced inside `atomic_write_file` before the
+            // rename. Parent-directory sync is best-effort and must not fail
+            // the ingest after that rename has published the manifest.
+            atomic_write_file(&self.cas.tmp_dir(), &tree_target, &tree_bytes, 0o444, true)?;
+            sync_parent_dir(&tree_target)?;
         }
 
         Ok(tree)
@@ -539,13 +553,19 @@ impl<R: Read> BoundedReader<R> {
     }
 }
 
+struct ParsedTar {
+    files: Vec<(String, Vec<u8>)>,
+    skipped_native: Vec<String>,
+}
+
 /// Strict bounded POSIX/ustar/PAX tar reader operating purely in memory.
 fn read_tar_entries<R: Read>(
     reader: &mut BoundedReader<R>,
     limits: &NpmLimits,
-) -> Result<Vec<(String, Vec<u8>)>, TarballError> {
+) -> Result<ParsedTar, TarballError> {
     let mut header = [0u8; 512];
     let mut entries = Vec::new();
+    let mut skipped_native = Vec::new();
     let mut seen_paths = BTreeSet::new();
     let mut top_dir: Option<String> = None;
     let mut entry_count = 0usize;
@@ -649,12 +669,24 @@ fn read_tar_entries<R: Read>(
         let rel_opt =
             normalize_tar_entry_path(&raw_path, is_dir, limits.max_path_bytes, &mut top_dir)?;
 
-        let size_usize = usize::try_from(size).map_err(|_| TarballError::FileLimitExceeded {
-            path: raw_path.clone(),
-            size: usize::MAX,
-            limit: limits.max_file_bytes,
-        })?;
-        if size_usize > limits.max_file_bytes {
+        let size_usize = match usize::try_from(size) {
+            Ok(size) => size,
+            Err(_) => {
+                return Err(TarballError::UncompressedLimitExceeded {
+                    limit: limits.max_tarball_uncompressed_bytes,
+                });
+            }
+        };
+        // Native binaries and nested `node_modules/` members are never stored.
+        // Skip them before the per-file cap so a vendored `node_modules/**/*.node`
+        // over 16 MiB does not fail the package it was meant to ignore. Entry
+        // count was already charged. Aggregate uncompressed bytes still count.
+        // `Ok(None)` from the normalizer is a directory or a `node_modules`
+        // member. Directories with a non-zero size were rejected above, so a
+        // non-directory `None` is a skipped `node_modules` member.
+        let skip_node_modules = rel_opt.is_none() && !is_dir;
+        let native = rel_opt.as_deref().is_some_and(is_native_binary_path);
+        if !native && !skip_node_modules && size_usize > limits.max_file_bytes {
             return Err(TarballError::FileLimitExceeded {
                 path: raw_path,
                 size: size_usize,
@@ -667,13 +699,29 @@ fn read_tar_entries<R: Read>(
             });
         }
 
+        let pad = (512 - (size_usize % 512)) % 512;
+        if native || skip_node_modules {
+            if size_usize > 0 {
+                reader.skip_exact_bounded(size_usize)?;
+            }
+            if pad > 0 {
+                reader.skip_exact_bounded(pad)?;
+            }
+            if native && let Some(rel_path) = rel_opt {
+                if !seen_paths.insert(rel_path.clone()) {
+                    return Err(TarballError::DuplicatePath { path: rel_path });
+                }
+                skipped_native.push(rel_path);
+            }
+            continue;
+        }
+
         let mut payload = vec![0u8; size_usize];
         if size_usize > 0 && !reader.read_exact_bounded(&mut payload)? {
             return Err(TarballError::MalformedTar {
                 reason: format!("unexpected EOF reading `{raw_path}`"),
             });
         }
-        let pad = (512 - (size_usize % 512)) % 512;
         if pad > 0 {
             reader.skip_exact_bounded(pad)?;
         }
@@ -686,7 +734,10 @@ fn read_tar_entries<R: Read>(
         }
     }
 
-    Ok(entries)
+    Ok(ParsedTar {
+        files: entries,
+        skipped_native,
+    })
 }
 
 fn verify_tar_checksum(header: &[u8; 512]) -> Result<(), TarballError> {
@@ -876,12 +927,22 @@ fn normalize_tar_entry_path(
         raw
     };
 
-    let segments: Vec<&str> = trimmed.split('/').collect();
-    for seg in &segments {
-        if seg.is_empty() || *seg == "." || *seg == ".." {
+    let mut segments = Vec::new();
+    let mut skip_node_modules = false;
+    for seg in trimmed.split('/') {
+        if seg.is_empty() {
             return Err(TarballError::UnsafeEntryPath {
                 path: raw.to_owned(),
-                reason: "path contains empty, `.`, or `..` segment".to_owned(),
+                reason: "path contains an empty segment".to_owned(),
+            });
+        }
+        if seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(TarballError::UnsafeEntryPath {
+                path: raw.to_owned(),
+                reason: "path contains a `..` segment".to_owned(),
             });
         }
         if crate::specifier::has_windows_drive_prefix(seg) {
@@ -891,11 +952,17 @@ fn normalize_tar_entry_path(
             });
         }
         if seg.eq_ignore_ascii_case("node_modules") {
-            return Err(TarballError::UnsafeEntryPath {
-                path: raw.to_owned(),
-                reason: "`node_modules` path segment is forbidden".to_owned(),
-            });
+            // Omit the member. Do not store it and do not make it resolvable.
+            // `..` and absolute paths were already rejected above.
+            skip_node_modules = true;
         }
+        segments.push(seg);
+    }
+    if segments.is_empty() {
+        return Err(TarballError::UnsafeEntryPath {
+            path: raw.to_owned(),
+            reason: "path collapsed to empty".to_owned(),
+        });
     }
 
     let first = segments[0];
@@ -912,7 +979,7 @@ fn normalize_tar_entry_path(
         _ => {}
     }
 
-    if is_dir {
+    if is_dir || skip_node_modules {
         return Ok(None);
     }
     if segments.len() < 2 {
@@ -959,5 +1026,69 @@ mod tests {
             ".wasm is an import-attribute asset, not a skipped native binary"
         );
         assert!(is_native_binary_path("addon.node"));
+    }
+
+    #[test]
+    fn oversized_node_modules_member_is_skipped_before_the_per_file_cap() {
+        let limits = NpmLimits {
+            max_file_bytes: 32,
+            max_tarball_uncompressed_bytes: 64 * 1024,
+            ..NpmLimits::default()
+        };
+        let huge = vec![b'N'; 64];
+        let mut tar = Vec::new();
+        append_tar_file(
+            &mut tar,
+            "package/package.json",
+            br#"{"name":"pkg","version":"1.0.0"}"#,
+        );
+        append_tar_file(&mut tar, "package/index.js", b"module.exports = 1;\n");
+        append_tar_file(&mut tar, "package/node_modules/native/binding.node", &huge);
+        tar.resize(tar.len() + 1024, 0);
+
+        let mut reader = BoundedReader::new(
+            std::io::Cursor::new(tar),
+            limits.max_tarball_uncompressed_bytes,
+        );
+        let parsed = read_tar_entries(&mut reader, &limits).expect("skipped node_modules member");
+        assert!(
+            parsed.files.iter().any(|(path, _)| path == "index.js"),
+            "package files must still be ingested"
+        );
+        assert!(
+            parsed
+                .files
+                .iter()
+                .all(|(path, _)| !path.contains("node_modules")),
+            "node_modules member must not be stored"
+        );
+        assert!(parsed.skipped_native.is_empty());
+    }
+
+    fn append_tar_file(tar: &mut Vec<u8>, name: &str, bytes: &[u8]) {
+        let mut header = [0u8; 512];
+        let name_bytes = name.as_bytes();
+        header[..name_bytes.len().min(100)]
+            .copy_from_slice(&name_bytes[..name_bytes.len().min(100)]);
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size = format!("{:011o}\0", bytes.len());
+        header[124..136].copy_from_slice(size.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].copy_from_slice(b"        ");
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let mut sum = 0u32;
+        for byte in &header {
+            sum += u32::from(*byte);
+        }
+        let checksum = format!("{sum:06o}\0 ");
+        header[148..156].copy_from_slice(checksum.as_bytes());
+        tar.extend_from_slice(&header);
+        tar.extend_from_slice(bytes);
+        let pad = (512 - (bytes.len() % 512)) % 512;
+        tar.resize(tar.len() + pad, 0);
     }
 }
