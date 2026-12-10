@@ -1249,9 +1249,9 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "digest 0.11.3",
@@ -5031,7 +5031,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.12"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -5058,7 +5058,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-builtins"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.12"
 dependencies = [
  "getrandom 0.4.4",
  "sha2",
@@ -5068,7 +5068,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-core"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.12"
 dependencies = [
  "base64 0.23.1",
  "deno_core",
@@ -5110,7 +5110,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-dbapi"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.12"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-mariadb",
@@ -5133,11 +5133,11 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-dts"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.12"
 
 [[package]]
 name = "vaeljs-lite"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.12"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -5157,7 +5157,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-lite-core"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.12"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -5183,7 +5183,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-lsp"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.12"
 dependencies = [
  "deno_ast",
  "serde",
@@ -5199,7 +5199,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-manifest"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.12"
 dependencies = [
  "glob",
  "semver",
@@ -5212,7 +5212,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-messaging-core"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.12"
 dependencies = [
  "getrandom 0.4.4",
  "rustls",
@@ -5228,7 +5228,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-module-policy"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.12"
 dependencies = [
  "deno_ast",
  "glob",
@@ -5237,7 +5237,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-node-core"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.12"
 dependencies = [
  "base64 0.23.1",
  "brotli",
@@ -5251,7 +5251,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-npm"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.12"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -5271,7 +5271,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-remote"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.12"
 dependencies = [
  "httpdate",
  "rcgen",
@@ -5289,7 +5289,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-std"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.12"
 dependencies = [
  "aes",
  "aes-gcm",

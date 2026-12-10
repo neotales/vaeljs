@@ -482,32 +482,32 @@ declare module "node:url" {
    *
    * Available in both `vjs` and `vjs-lite`, including `wasm32`.
    *
-   * @since 0.0.0-alpha.11
+   * @since 0.0.0-alpha.12
    */
   export interface UrlObject {
-    /** Scheme including the trailing colon, or `null`. @since 0.0.0-alpha.11 */
+    /** Scheme including the trailing colon, or `null`. @since 0.0.0-alpha.12 */
     protocol: string | null;
-    /** `true` when the URL has a `//` authority, otherwise `null`. @since 0.0.0-alpha.11 */
+    /** `true` when the URL has a `//` authority, otherwise `null`. @since 0.0.0-alpha.12 */
     slashes: boolean | null;
-    /** `user:password` authority, or `null`. @since 0.0.0-alpha.11 */
+    /** `user:password` authority, or `null`. @since 0.0.0-alpha.12 */
     auth: string | null;
-    /** Hostname and optional port, or `null`. @since 0.0.0-alpha.11 */
+    /** Hostname and optional port, or `null`. @since 0.0.0-alpha.12 */
     host: string | null;
-    /** Port string, or `null`. @since 0.0.0-alpha.11 */
+    /** Port string, or `null`. @since 0.0.0-alpha.12 */
     port: string | null;
-    /** Hostname without port, or `null`. @since 0.0.0-alpha.11 */
+    /** Hostname without port, or `null`. @since 0.0.0-alpha.12 */
     hostname: string | null;
-    /** Fragment including `#`, or `null`. @since 0.0.0-alpha.11 */
+    /** Fragment including `#`, or `null`. @since 0.0.0-alpha.12 */
     hash: string | null;
-    /** Query including `?`, or `null`. @since 0.0.0-alpha.11 */
+    /** Query including `?`, or `null`. @since 0.0.0-alpha.12 */
     search: string | null;
-    /** Query string or null-prototype object when `parseQueryString` is set. @since 0.0.0-alpha.11 */
+    /** Query string or null-prototype object when `parseQueryString` is set. @since 0.0.0-alpha.12 */
     query: string | null | Record<string, string | string[]>;
-    /** Pathname, or `null`. @since 0.0.0-alpha.11 */
+    /** Pathname, or `null`. @since 0.0.0-alpha.12 */
     pathname: string | null;
-    /** `pathname` plus `search`, or `null`. @since 0.0.0-alpha.11 */
+    /** `pathname` plus `search`, or `null`. @since 0.0.0-alpha.12 */
     path: string | null;
-    /** Serialized URL. @since 0.0.0-alpha.11 */
+    /** Serialized URL. @since 0.0.0-alpha.12 */
     href: string | null;
   }
 
@@ -525,7 +525,7 @@ declare module "node:url" {
    * console.log(parsed instanceof Url);
    * ```
    *
-   * @since 0.0.0-alpha.11
+   * @since 0.0.0-alpha.12
    */
   export class Url implements UrlObject {
     /**
@@ -538,32 +538,32 @@ declare module "node:url" {
      * const empty = new Url();
      * console.log(empty.protocol, empty.href);
      * ```
-     * @since 0.0.0-alpha.11
+     * @since 0.0.0-alpha.12
      */
     constructor();
-    /** @since 0.0.0-alpha.11 */
+    /** @since 0.0.0-alpha.12 */
     protocol: string | null;
-    /** @since 0.0.0-alpha.11 */
+    /** @since 0.0.0-alpha.12 */
     slashes: boolean | null;
-    /** @since 0.0.0-alpha.11 */
+    /** @since 0.0.0-alpha.12 */
     auth: string | null;
-    /** @since 0.0.0-alpha.11 */
+    /** @since 0.0.0-alpha.12 */
     host: string | null;
-    /** @since 0.0.0-alpha.11 */
+    /** @since 0.0.0-alpha.12 */
     port: string | null;
-    /** @since 0.0.0-alpha.11 */
+    /** @since 0.0.0-alpha.12 */
     hostname: string | null;
-    /** @since 0.0.0-alpha.11 */
+    /** @since 0.0.0-alpha.12 */
     hash: string | null;
-    /** @since 0.0.0-alpha.11 */
+    /** @since 0.0.0-alpha.12 */
     search: string | null;
-    /** @since 0.0.0-alpha.11 */
+    /** @since 0.0.0-alpha.12 */
     query: string | null | Record<string, string | string[]>;
-    /** @since 0.0.0-alpha.11 */
+    /** @since 0.0.0-alpha.12 */
     pathname: string | null;
-    /** @since 0.0.0-alpha.11 */
+    /** @since 0.0.0-alpha.12 */
     path: string | null;
-    /** @since 0.0.0-alpha.11 */
+    /** @since 0.0.0-alpha.12 */
     href: string | null;
     /**
      * Parse `urlString` into this object.
@@ -580,7 +580,7 @@ declare module "node:url" {
      * const parsed = new Url().parse("/a/b?x=1#h");
      * console.log(parsed.pathname, parsed.query, parsed.hash);
      * ```
-     * @since 0.0.0-alpha.11
+     * @since 0.0.0-alpha.12
      */
     parse(urlString: string, parseQueryString?: boolean, slashesDenoteHost?: boolean): this;
     /**
@@ -594,7 +594,7 @@ declare module "node:url" {
      *
      * console.log(parse("http://example.com/a").format());
      * ```
-     * @since 0.0.0-alpha.11
+     * @since 0.0.0-alpha.12
      */
     format(): string;
     /**
@@ -609,7 +609,7 @@ declare module "node:url" {
      *
      * console.log(parse("http://example.com/a/b").resolve("c"));
      * ```
-     * @since 0.0.0-alpha.11
+     * @since 0.0.0-alpha.12
      */
     resolve(relative: string): string;
   }
@@ -635,7 +635,7 @@ declare module "node:url" {
    * const hostRelative = parse("//example.com/path", false, true);
    * console.log(hostRelative.hostname, hostRelative.pathname);
    * ```
-   * @since 0.0.0-alpha.11
+   * @since 0.0.0-alpha.12
    */
   export function parse(urlString: string, parseQueryString?: boolean, slashesDenoteHost?: boolean): Url;
 
@@ -656,7 +656,7 @@ declare module "node:url" {
    * console.log(format(parse("http://example.com/a?x=1")));
    * console.log(format(new URL("https://example.com/docs")));
    * ```
-   * @since 0.0.0-alpha.11
+   * @since 0.0.0-alpha.12
    */
   export function format(
     urlObject: URL | Url | Partial<UrlObject> | string,
@@ -678,7 +678,7 @@ declare module "node:url" {
    *
    * console.log(resolve("http://example.com/a/b", "../c"));
    * ```
-   * @since 0.0.0-alpha.11
+   * @since 0.0.0-alpha.12
    */
   export function resolve(from: string, to: string): string;
 
@@ -696,13 +696,13 @@ declare module "node:url" {
     URL: typeof URL;
     /** Mutable URL query string parameter collection class. @since 0.0.0-alpha.0 */
     URLSearchParams: typeof URLSearchParams;
-    /** Legacy URL parser. @since 0.0.0-alpha.11 */
+    /** Legacy URL parser. @since 0.0.0-alpha.12 */
     parse: typeof parse;
-    /** Legacy and WHATWG URL serializer. @since 0.0.0-alpha.11 */
+    /** Legacy and WHATWG URL serializer. @since 0.0.0-alpha.12 */
     format: typeof format;
-    /** Legacy URL resolver. @since 0.0.0-alpha.11 */
+    /** Legacy URL resolver. @since 0.0.0-alpha.12 */
     resolve: typeof resolve;
-    /** Legacy `Url` constructor. @since 0.0.0-alpha.11 */
+    /** Legacy `Url` constructor. @since 0.0.0-alpha.12 */
     Url: typeof Url;
   };
   /**

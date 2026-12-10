@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.12] - 2026-12-09
+
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.12` adds confined `npm:` CommonJS, `vjs add` / `vjs install` with `vael.lock` v2 (`npm:`, `jsr:`, `github:`/`gh:`), Deno-style `vael.jsonc` tasks, cross-platform installers, and a `node:*` compatibility expansion (Phases 1–3C) on both `vjs` and `vjs-lite`. No public API removals. `npm:` CommonJS is on by default and rejected again with `--no-npm-cjs`. Existing npm-only `vael.lock` v1 files still load; `add` and `install` write v2. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`. `latest.txt` stays on `v0.0.0-alpha.11` until this tag's GitHub Release assets are live.
+
+### Added
+
+- **Confined `npm:` CommonJS (`vaeljs-module-policy`, `vaeljs-npm`, `vaeljs-node-core`, `vaeljs-core`, `vaeljs-lite-core`, `vaeljs`, `vaeljs-lite`):**
+  - Added a CJS load kind, `deno_ast` export lexer, confined CJS resolver, and shared `npm_cjs.js` runtime across `vjs` and `vjs-lite`.
+  - Opt-in local bundled CJS and bare-builtin embedder hooks (`vaelflow`). `--no-npm-cjs` keeps `npm:` ESM loading and rejects CommonJS package files.
+- **`node:*` Compatibility, Phases 1–3C (`vaeljs-node-core`, `vaeljs-core`, `vaeljs-lite-core`, `vaeljs-dts`):**
+  - Streaming `node:child_process.spawn` / `stdio`, `process.env` forwarding, and `process.getBuiltinModule`.
+  - 15 callback `node:fs` APIs, `Buffer` paths, `utimes`, and recursive `readdir` on V8 and QuickJS.
+  - Incremental streaming `node:zlib`, `flush`, and pure-Rust `brotli 9.1.5` on V8 and QuickJS.
+  - Legacy `node:url` (`parse` / `format` / `resolve` / `Url`), linear ReDoS-free `node:util.debuglog` / `debug`, `Stream` / `util.inherits`, and Node 26 empty-EOF `readable`-listener parity.
+  - Callable `Buffer(...)`, `node:os` `userInfo` / `networkInterfaces`, and V8 `AsyncLocalStorage` propagation across `http` / `net` / `scheduleMicrotask`.
+- **`vjs add` / `vjs install` and `vael.lock` v2 (`vaeljs-npm`, `vaeljs-manifest`, `vaeljs-remote`, `vaeljs-core`, `vaeljs-lite`, `vaeljs`, `vaeljs-lite`):**
+  - `npm:` install plus `jsr:` `moduleGraph2` with an offline CAS loader.
+  - `github:` / `gh:` package gate: root `vael.jsonc` `exports`, or `package.json` `engines.vaeljs` / `engines.vjs`, a 40-character commit SHA, `codeload.github.com`-only redirects, `GithubArchiveIngestor`, and an offline `github-pkg://` loader. Arbitrary Node repositories are not installed.
+  - `vael.jsonc` workspaces share one root `vael.lock`. `vael.jsonc` edits use a surgical comment-preserving JSONC editor.
+  - Zero `node_modules`. Zero lifecycle scripts executed.
+- **Deno-style Tasks (`vaeljs-manifest`, `vaeljs`, `vaeljs-lite`):**
+  - `vael.jsonc` `"tasks"`, `vjs tasks` / `vjs-lite tasks`, and top-level shorthand (`vjs build`, `vjs test:all`) via `neotales-exec-script = "=0.0.0-alpha.6"`. An existing file is never treated as a task.
+- **CLI Ergonomics (`vaeljs`, `vaeljs-lite`):**
+  - `-e` / `--eval`, inline `KEY=VALUE` environment variables, and concise `--help` linking `https://vaeljs.com/cli/commands/`.
+- **Cross-platform Installers (`install.sh`, `install.ps1`, `eng/install/guards.test.sh`):**
+  - `install.sh` on Linux, macOS bash 3.2+, and Windows Git Bash / MSYS2 / Cygwin.
+  - `install.ps1` on Windows PowerShell 5.1 / 7+ (post-SHA-256 `Unblock-File`) and Linux / macOS `pwsh` 7+.
+  - Added `latest.txt` (still `v0.0.0-alpha.11` until `v0.0.0-alpha.12` release assets are live) and `eng/install/guards.test.sh`.
+
+### Changed
+
+- **Dependency Upgrades (`Cargo.toml`, `Cargo.lock`, `examples/embed-v8/Cargo.lock`, `examples/embed-lite-tokio/Cargo.lock`):**
+  - Upgraded all 12 `neotales-dbapi*` / `neotales-migration*` crates to `=0.0.0-alpha.4`.
+  - Upgraded `neotales-exec` and `neotales-exec-script` to `=0.0.0-alpha.6`.
+  - Refreshed unpinned workspace and standalone lockfiles.
+- **`vael.lock` Writes (`vaeljs-npm`):**
+  - `vjs add` and `vjs install` write schema v2. npm-only v1 files still load. A runtime persist of an untouched v1 file keeps v1.
+
+### Fixed
+
+- **`package.json` Entrypoint Fields (`vaeljs-npm`):**
+  - Optional string entrypoint fields may be boolean `false` without failing the package parse.
+
 ### Removed
 
 - **Automated `@neotales/types-vaeljs` npm Deployment (`.github/workflows/publish-npm-types.yml`):**
@@ -362,7 +405,8 @@ Unpublished release tag superseded by [`0.0.0-alpha.3`](#000-alpha3---2026-12-03
 - Pre-release APIs across Rust crates and `vael:*` modules may change before `0.1.0` and `1.0.0`.
 - **Explicitly deferred beyond `0.0.0-alpha.0`:** crates.io publishing (`publish = false`), network DB drivers (Postgres, MySQL, MariaDB, and SQL Server remain feature-deferred), `vael:os/dirs`, `vael:fs/acl`, `vael:archive`, `vjs lsp`, and cute dragon mascot / logo assets.
 
-[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.11...HEAD
+[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.12...HEAD
+[0.0.0-alpha.12]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.11...v0.0.0-alpha.12
 [0.0.0-alpha.11]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.10...v0.0.0-alpha.11
 [0.0.0-alpha.10]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.9...v0.0.0-alpha.10
 [0.0.0-alpha.9]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.8...v0.0.0-alpha.9

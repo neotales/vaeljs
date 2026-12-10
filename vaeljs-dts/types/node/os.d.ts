@@ -265,50 +265,50 @@ declare module "node:os" {
    *
    * `T` is `string` by default and `Buffer` when `encoding` is `"buffer"`.
    *
-   * @since 0.0.0-alpha.11
+   * @since 0.0.0-alpha.12
    */
   export interface UserInfo<T extends string | Buffer = string> {
-    /** Numeric uid, or `-1` when the platform has none. @since 0.0.0-alpha.11 */
+    /** Numeric uid, or `-1` when the platform has none. @since 0.0.0-alpha.12 */
     uid: number;
-    /** Numeric gid, or `-1` when the platform has none. @since 0.0.0-alpha.11 */
+    /** Numeric gid, or `-1` when the platform has none. @since 0.0.0-alpha.12 */
     gid: number;
-    /** Account name. @since 0.0.0-alpha.11 */
+    /** Account name. @since 0.0.0-alpha.12 */
     username: T;
-    /** Home directory. @since 0.0.0-alpha.11 */
+    /** Home directory. @since 0.0.0-alpha.12 */
     homedir: T;
-    /** Login shell, or `null` when unavailable. @since 0.0.0-alpha.11 */
+    /** Login shell, or `null` when unavailable. @since 0.0.0-alpha.12 */
     shell: T | null;
   }
 
   /**
    * Encoding selector for {@link userInfo}.
    *
-   * @since 0.0.0-alpha.11
+   * @since 0.0.0-alpha.12
    */
   export interface UserInfoOptions {
-    /** `"utf8"` returns strings. `"buffer"` returns `Buffer`s. @since 0.0.0-alpha.11 */
+    /** `"utf8"` returns strings. `"buffer"` returns `Buffer`s. @since 0.0.0-alpha.12 */
     encoding?: "utf8" | "buffer";
   }
 
   /**
    * One address record from {@link networkInterfaces}.
    *
-   * @since 0.0.0-alpha.11
+   * @since 0.0.0-alpha.12
    */
   export interface NetworkInterfaceInfo {
-    /** IP address string. @since 0.0.0-alpha.11 */
+    /** IP address string. @since 0.0.0-alpha.12 */
     address: string;
-    /** Subnet mask string. @since 0.0.0-alpha.11 */
+    /** Subnet mask string. @since 0.0.0-alpha.12 */
     netmask: string;
-    /** `"IPv4"` or `"IPv6"`. @since 0.0.0-alpha.11 */
+    /** `"IPv4"` or `"IPv6"`. @since 0.0.0-alpha.12 */
     family: "IPv4" | "IPv6";
-    /** Lowercase MAC address. @since 0.0.0-alpha.11 */
+    /** Lowercase MAC address. @since 0.0.0-alpha.12 */
     mac: string;
-    /** `true` for loopback interfaces. @since 0.0.0-alpha.11 */
+    /** `true` for loopback interfaces. @since 0.0.0-alpha.12 */
     internal: boolean;
-    /** CIDR notation, or `null` when unavailable. @since 0.0.0-alpha.11 */
+    /** CIDR notation, or `null` when unavailable. @since 0.0.0-alpha.12 */
     cidr: string | null;
-    /** IPv6 scope id. Absent for IPv4. @since 0.0.0-alpha.11 */
+    /** IPv6 scope id. Absent for IPv4. @since 0.0.0-alpha.12 */
     scopeid?: number;
   }
 
@@ -329,7 +329,7 @@ declare module "node:os" {
    * const buffered = userInfo({ encoding: "buffer" });
    * console.log(buffered.username.length);
    * ```
-   * @since 0.0.0-alpha.11
+   * @since 0.0.0-alpha.12
    */
   export function userInfo(): UserInfo<string>;
   /**
@@ -344,7 +344,7 @@ declare module "node:os" {
    *
    * console.log(userInfo({ encoding: "utf8" }).username);
    * ```
-   * @since 0.0.0-alpha.11
+   * @since 0.0.0-alpha.12
    */
   export function userInfo(options: { encoding?: "utf8" }): UserInfo<string>;
   /**
@@ -359,7 +359,7 @@ declare module "node:os" {
    *
    * console.log(userInfo({ encoding: "buffer" }).homedir.length);
    * ```
-   * @since 0.0.0-alpha.11
+   * @since 0.0.0-alpha.12
    */
   export function userInfo(options: { encoding: "buffer" }): UserInfo<Buffer>;
   /**
@@ -377,7 +377,7 @@ declare module "node:os" {
    * const user = userInfo({ encoding: "utf8" });
    * console.log(user.uid, user.gid);
    * ```
-   * @since 0.0.0-alpha.11
+   * @since 0.0.0-alpha.12
    */
   export function userInfo(options?: UserInfoOptions): UserInfo<string | Buffer>;
 
@@ -397,7 +397,7 @@ declare module "node:os" {
    * const first = Object.values(ifaces)[0];
    * console.log(first?.[0]?.address);
    * ```
-   * @since 0.0.0-alpha.11
+   * @since 0.0.0-alpha.12
    */
   export function networkInterfaces(): Record<string, NetworkInterfaceInfo[]>;
 
@@ -435,9 +435,9 @@ declare module "node:os" {
     readonly devNull: typeof devNull;
     /** Operating system constants. @since 0.0.0-alpha.2 */
     readonly constants: OsConstants;
-    /** Return the current user identity. @since 0.0.0-alpha.11 */
+    /** Return the current user identity. @since 0.0.0-alpha.12 */
     userInfo: typeof userInfo;
-    /** Return network interface addresses. @since 0.0.0-alpha.11 */
+    /** Return network interface addresses. @since 0.0.0-alpha.12 */
     networkInterfaces: typeof networkInterfaces;
   };
   /**

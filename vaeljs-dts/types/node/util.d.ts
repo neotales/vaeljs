@@ -1118,7 +1118,7 @@ declare module "node:util" {
   /**
    * Debug logger created by {@link debuglog}.
    *
-   * @since 0.0.0-alpha.11
+   * @since 0.0.0-alpha.12
    */
   export interface DebugLogger {
     /**
@@ -1133,13 +1133,13 @@ declare module "node:util" {
      * const log = debuglog("http");
      * log("request %s", "ok");
      * ```
-     * @since 0.0.0-alpha.11
+     * @since 0.0.0-alpha.12
      */
     (...args: unknown[]): void;
     /**
      * Whether `NODE_DEBUG` enables this section.
      *
-     * @since 0.0.0-alpha.11
+     * @since 0.0.0-alpha.12
      */
     enabled: boolean;
   }
@@ -1164,7 +1164,7 @@ declare module "node:util" {
    * console.log(log.enabled);
    * log("status %s", "ok");
    * ```
-   * @since 0.0.0-alpha.11
+   * @since 0.0.0-alpha.12
    */
   export function debuglog(section: string, callback?: (logger: DebugLogger) => void): DebugLogger;
 
@@ -1184,7 +1184,7 @@ declare module "node:util" {
    * const log = debug("net");
    * console.log(typeof log, log.enabled);
    * ```
-   * @since 0.0.0-alpha.11
+   * @since 0.0.0-alpha.12
    */
   export function debug(section: string, callback?: (logger: DebugLogger) => void): DebugLogger;
 
@@ -1227,9 +1227,9 @@ declare module "node:util" {
     TextDecoder: typeof TextDecoder;
     /** Deep strict equality check. @since 0.0.0-alpha.2 */
     isDeepStrictEqual: typeof isDeepStrictEqual;
-    /** Create a `NODE_DEBUG` logger. @since 0.0.0-alpha.11 */
+    /** Create a `NODE_DEBUG` logger. @since 0.0.0-alpha.12 */
     debuglog: typeof debuglog;
-    /** Alias of `debuglog`. @since 0.0.0-alpha.11 */
+    /** Alias of `debuglog`. @since 0.0.0-alpha.12 */
     debug: typeof debug;
     /** Runtime type-checking predicates (`node:util/types`). @since 0.0.0-alpha.2 */
     readonly types: UtilTypes;

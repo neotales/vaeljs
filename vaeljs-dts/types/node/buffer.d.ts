@@ -905,7 +905,7 @@ declare module "node:buffer" {
      * const sized = Buffer(4);
      * console.log(text.toString(), sized.length);
      * ```
-     * @since 0.0.0-alpha.11
+     * @since 0.0.0-alpha.12
      */
     (value: string | number | ArrayLike<number> | ArrayBuffer | Uint8Array, encodingOrOffset?: string | number, length?: number): Buffer;
     /** Prototype object shared by all `Buffer` instances. @since 0.0.0-alpha.0 */

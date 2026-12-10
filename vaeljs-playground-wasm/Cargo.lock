@@ -2284,7 +2284,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-builtins"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.12"
 dependencies = [
  "getrandom",
  "unicode-general-category",
@@ -2293,7 +2293,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-lite-core"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.12"
 dependencies = [
  "rquickjs",
  "serde_json",
@@ -2306,7 +2306,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-module-policy"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.12"
 dependencies = [
  "deno_ast",
  "url",
@@ -2314,7 +2314,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-playground-wasm"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.12"
 dependencies = [
  "getrandom",
  "js-sys",
@@ -2326,7 +2326,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-std"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.12"
 dependencies = [
  "aes",
  "aes-gcm",

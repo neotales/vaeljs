@@ -1372,7 +1372,7 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.contains(">=0.0.0"), "{err}");
-        assert!(err.contains("0.0.0-alpha.11"), "{err}");
+        assert!(err.contains(env!("CARGO_PKG_VERSION")), "{err}");
     }
 
     #[test]
