@@ -7,13 +7,17 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use neotales_exec_script::Runner;
-use vaeljs_manifest::{Manifest, TaskMap, TaskName, discover_manifest};
+use vaeljs_manifest::{
+    MAX_DISCOVERY_DEPTH, MAX_TASK_COMMAND_BYTES, Manifest, TaskMap, TaskName, discover_manifest,
+    read_regular_utf8,
+};
 
 use crate::{AllowRemote, ConfigChoice, NpmFlags, inline_env_assignment, startup_failure};
 
@@ -44,7 +48,7 @@ pub(crate) fn tasks_help(prog_name: &str) -> String {
     format!(
         "\
 {prog_name} tasks
-List or run tasks from vael.jsonc.
+List or run tasks from vael.jsonc, vael.json, or package.json.
 
 Usage:
   {prog_name} tasks
@@ -52,8 +56,8 @@ Usage:
   {prog_name} [KEY=VALUE...] <name> [args...]
 
 Options:
-  --config <path>      use an explicit vael.jsonc manifest
-  --no-config          disable vael.jsonc discovery
+  --config <path>      use an explicit vael.jsonc or vael.json
+  --no-config          disable manifest and script discovery
   -h, --help           show this help
 
 A reserved subcommand name runs only as `{prog_name} tasks <name>`.
@@ -181,11 +185,11 @@ pub(crate) fn task_defined(name: &str, config: &ConfigChoice) -> Result<bool, St
         ConfigChoice::Disabled => Ok(false),
         ConfigChoice::Auto => {
             let found = discover_from_cwd()?;
-            Ok(found.is_some_and(|selected| selected.tasks.get(name).is_some()))
+            Ok(found.is_some_and(|selected| selected.has(name)))
         }
         ConfigChoice::Explicit(path) => {
             let selected = load_explicit(path)?;
-            Ok(selected.tasks.get(name).is_some())
+            Ok(selected.has(name))
         }
     }
 }
@@ -197,9 +201,21 @@ pub(crate) fn list_tasks(prog_name: &str, config: &ConfigChoice) -> ExitCode {
         Ok(selected) => selected,
         Err(message) => return startup_failure(prog_name, &message),
     };
-    let mut text = String::new();
+    let mut lines = BTreeMap::new();
     for (name, definition) in selected.tasks.iter() {
-        text.push_str(&list_line(name.as_str(), definition.description.as_deref()));
+        lines.insert(
+            name.as_str().to_owned(),
+            list_line(name.as_str(), definition.description.as_deref()),
+        );
+    }
+    for name in selected.scripts.keys() {
+        lines
+            .entry(name.clone())
+            .or_insert_with(|| format!("{name}\tfrom package.json"));
+    }
+    let mut text = String::new();
+    for line in lines.values() {
+        text.push_str(line);
         text.push('\n');
     }
     if let Err(message) = write_stdout(&text) {
@@ -222,7 +238,7 @@ pub(crate) fn run_tasks(
         Err(message) => return startup_failure(prog_name, &message),
     };
     if selected.tasks.get(name).is_none() {
-        return startup_failure(prog_name, &format!("no task '{name}'"));
+        return run_package_script(prog_name, &selected, name, args, env);
     }
     let schedule = match selected.tasks.schedule(name) {
         Ok(schedule) => schedule,
@@ -256,16 +272,31 @@ pub(crate) fn run_tasks(
     ExitCode::SUCCESS
 }
 
+struct PackageScript {
+    command: String,
+    dir: PathBuf,
+}
+
 struct SelectedTasks {
     dir: PathBuf,
     tasks: TaskMap,
+    scripts: BTreeMap<String, PackageScript>,
+}
+
+impl SelectedTasks {
+    fn has(&self, name: &str) -> bool {
+        self.tasks.get(name).is_some() || self.scripts.contains_key(name)
+    }
 }
 
 fn load_selected(config: &ConfigChoice) -> Result<SelectedTasks, String> {
     match config {
-        ConfigChoice::Disabled => Err("`--no-config` disables vael.jsonc discovery".to_string()),
+        ConfigChoice::Disabled => {
+            Err("`--no-config` disables vael.jsonc and vael.json discovery".to_string())
+        }
         ConfigChoice::Explicit(path) => load_explicit(path),
-        ConfigChoice::Auto => discover_from_cwd()?.ok_or_else(|| "no vael.jsonc found".to_string()),
+        ConfigChoice::Auto => discover_from_cwd()?
+            .ok_or_else(|| "no vael.jsonc found and no vael.json found".to_string()),
     }
 }
 
@@ -274,13 +305,29 @@ fn discover_from_cwd() -> Result<Option<SelectedTasks>, String> {
         std::env::current_dir().map_err(|_| "cannot resolve the working directory".to_string())?;
     let discovered =
         discover_manifest(&cwd, None).map_err(|error| format!("cannot load manifest: {error}"))?;
-    Ok(discovered.map(|discovered| SelectedTasks {
-        dir: discovered.dir,
-        tasks: discovered.manifest.tasks,
-    }))
+    let scripts = discover_package_scripts(&cwd)?;
+    match discovered {
+        Some(discovered) => Ok(Some(SelectedTasks {
+            scripts: without_task_names(&discovered.manifest.tasks, scripts),
+            dir: discovered.dir,
+            tasks: discovered.manifest.tasks,
+        })),
+        None if scripts.is_empty() => Ok(None),
+        None => {
+            let Some(dir) = scripts.values().next().map(|script| script.dir.clone()) else {
+                return Ok(None);
+            };
+            Ok(Some(SelectedTasks {
+                dir,
+                tasks: TaskMap::default(),
+                scripts,
+            }))
+        }
+    }
 }
 
 fn load_explicit(path: &Path) -> Result<SelectedTasks, String> {
+    crate::require_manifest_file_name(path)?;
     let manifest =
         Manifest::from_path(path).map_err(|error| format!("cannot load manifest: {error}"))?;
     let parent = path
@@ -289,7 +336,11 @@ fn load_explicit(path: &Path) -> Result<SelectedTasks, String> {
         .unwrap_or_else(|| Path::new("."));
     let dir = std::fs::canonicalize(parent)
         .map_err(|_| "cannot resolve the manifest directory".to_string())?;
+    // The explicit file is the vael task source. A sibling package.json can
+    // still supply names that file does not define.
+    let scripts = read_package_scripts_if_present(&dir.join("package.json"), &dir)?;
     Ok(SelectedTasks {
+        scripts: without_task_names(&manifest.tasks, scripts),
         dir,
         tasks: manifest.tasks,
     })
@@ -426,6 +477,168 @@ fn map_script_code(prog_name: &str, name: &str, code: i32) -> ExitCode {
     }
     eprintln!("{prog_name}: task '{name}' exited with code {code}");
     ExitCode::from(1)
+}
+
+fn run_package_script(
+    prog_name: &str,
+    selected: &SelectedTasks,
+    name: &str,
+    args: &[String],
+    env: &[(String, String)],
+) -> ExitCode {
+    let Some(script) = selected.scripts.get(name) else {
+        return startup_failure(prog_name, &format!("no task '{name}'"));
+    };
+    match run_one(&script.command, &script.dir, env, &invocation_env(), args) {
+        Ok(0) => ExitCode::SUCCESS,
+        Ok(code) => map_script_code(prog_name, name, code),
+        Err(error) => startup_failure(
+            prog_name,
+            &format!("task '{name}' failed to start: {error}"),
+        ),
+    }
+}
+
+fn without_task_names(
+    tasks: &TaskMap,
+    mut scripts: BTreeMap<String, PackageScript>,
+) -> BTreeMap<String, PackageScript> {
+    scripts.retain(|name, _| tasks.get(name).is_none());
+    scripts
+}
+
+/// Maximum bytes accepted from one `package.json` before script extraction.
+const MAX_PACKAGE_JSON_BYTES: usize = 1024 * 1024;
+const MAX_PACKAGE_SCRIPTS: usize = 256;
+const MAX_SCRIPT_NAME_BYTES: usize = 256;
+const PACKAGE_JSON_NOT_REGULAR: &str = "package.json is not a regular file";
+const PACKAGE_JSON_UNREADABLE: &str = "cannot read package.json";
+const PACKAGE_JSON_INVALID_JSON: &str = "package.json is not valid JSON";
+const PACKAGE_JSON_SCRIPTS_TYPE: &str = "package.json scripts field is invalid";
+const PACKAGE_JSON_SCRIPTS_INVALID: &str = "package.json scripts are invalid";
+
+fn package_json_too_large() -> String {
+    format!("package.json is over the {MAX_PACKAGE_JSON_BYTES}-byte (1 MiB) limit")
+}
+
+fn package_json_read_error(error: std::io::Error) -> String {
+    match error.kind() {
+        ErrorKind::FileTooLarge => package_json_too_large(),
+        ErrorKind::InvalidInput => PACKAGE_JSON_NOT_REGULAR.to_string(),
+        _ => PACKAGE_JSON_UNREADABLE.to_string(),
+    }
+}
+
+/// Walks upward from `start` for the nearest `package.json` `"scripts"` map.
+///
+/// An absent file is an empty map. A present file that is a symlink, a
+/// directory, not strict JSON, or over the size cap fails closed and is not
+/// replaced by a parent. Lifecycle hook names are included; nothing here runs them.
+fn discover_package_scripts(start: &Path) -> Result<BTreeMap<String, PackageScript>, String> {
+    let mut current = std::fs::canonicalize(start)
+        .map_err(|_| "cannot resolve the working directory".to_string())?;
+    let mut visited = HashSet::new();
+    for _ in 0..MAX_DISCOVERY_DEPTH {
+        if !visited.insert(current.clone()) {
+            break;
+        }
+        let candidate = current.join("package.json");
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(PACKAGE_JSON_NOT_REGULAR.to_string());
+            }
+            Ok(_) => return read_package_scripts(&candidate, &current),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Err(PACKAGE_JSON_UNREADABLE.to_string()),
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent == current {
+            break;
+        }
+        current = parent.to_path_buf();
+    }
+    Ok(BTreeMap::new())
+}
+
+fn read_package_scripts_if_present(
+    path: &Path,
+    dir: &Path,
+) -> Result<BTreeMap<String, PackageScript>, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            Err(PACKAGE_JSON_NOT_REGULAR.to_string())
+        }
+        Ok(_) => read_package_scripts(path, dir),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(_) => Err(PACKAGE_JSON_UNREADABLE.to_string()),
+    }
+}
+
+fn read_package_scripts(
+    path: &Path,
+    dir: &Path,
+) -> Result<BTreeMap<String, PackageScript>, String> {
+    let text = read_regular_utf8(path, MAX_PACKAGE_JSON_BYTES).map_err(package_json_read_error)?;
+    parse_package_scripts(&text, dir)
+}
+
+fn parse_package_scripts(
+    text: &str,
+    dir: &Path,
+) -> Result<BTreeMap<String, PackageScript>, String> {
+    // npm `package.json` is strict JSON. Comments and trailing commas are not scripts.
+    let value = serde_json::from_str::<serde_json::Value>(text)
+        .map_err(|_| PACKAGE_JSON_INVALID_JSON.to_string())?;
+    let Some(root) = value.as_object() else {
+        return Err(PACKAGE_JSON_INVALID_JSON.to_string());
+    };
+    let Some(scripts) = root.get("scripts") else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(scripts) = scripts.as_object() else {
+        return Err(PACKAGE_JSON_SCRIPTS_TYPE.to_string());
+    };
+    if scripts.len() > MAX_PACKAGE_SCRIPTS {
+        return Err(PACKAGE_JSON_SCRIPTS_INVALID.to_string());
+    }
+    let mut out = BTreeMap::new();
+    for (name, value) in scripts {
+        let Some(command) = value.as_str() else {
+            return Err(PACKAGE_JSON_SCRIPTS_TYPE.to_string());
+        };
+        if !valid_script_name(name) || !valid_script_command(command) {
+            return Err(PACKAGE_JSON_SCRIPTS_INVALID.to_string());
+        }
+        out.insert(
+            name.clone(),
+            PackageScript {
+                command: command.to_owned(),
+                dir: dir.to_path_buf(),
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn valid_script_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_SCRIPT_NAME_BYTES
+        && !name.starts_with('-')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+}
+
+fn valid_script_command(command: &str) -> bool {
+    !command.trim().is_empty()
+        && command.len() <= MAX_TASK_COMMAND_BYTES
+        && !command
+            .chars()
+            .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
 }
 
 fn list_line(name: &str, description: Option<&str>) -> String {

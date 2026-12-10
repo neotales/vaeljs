@@ -31,6 +31,9 @@ use crate::tarball::{NpmLimits, PackageTree, TarballError, TarballIngestor, pars
 /// Default public npm registry origin.
 pub const DEFAULT_REGISTRY_ORIGIN: &str = "https://registry.npmjs.org";
 
+/// npm abbreviated packument media type. Sent only on packument GETs.
+const NPM_ABBREVIATED_PACKUMENT_ACCEPT: &str = "application/vnd.npm.install-v1+json";
+
 /// Maximum directory depth walked upward when discovering a project `package.json`.
 pub const MAX_DISCOVERY_DEPTH: usize = 64;
 
@@ -434,19 +437,30 @@ impl NpmRegistry for RemoteNpmRegistry {
         let matched = self.npmrc.auth_with_scope_for_url(&url)?;
         let auth_header = matched.map(|(auth, _)| auth.authorization_header_value());
         let matched_prefix = matched.map(|(_, prefix)| prefix);
-        let fetched = match (auth_header.as_deref(), matched_prefix) {
-            (Some(header), Some(prefix)) => {
-                self.client
-                    .fetch_with_scoped_authorization(&url, Some(header.as_str()), &|next| {
-                        NpmrcConfig::path_prefix_matches(prefix, next)
-                    })
+        let accept = Some(NPM_ABBREVIATED_PACKUMENT_ACCEPT);
+        let authorization = auth_header.as_deref().map(|header| header.as_str());
+        let fetched =
+            fetch_packument_response(&self.client, &url, authorization, matched_prefix, accept);
+        // Older registries reject the abbreviated media type with 406. Retry
+        // once without `Accept` so a full packument can still be parsed.
+        let fetched = match fetched {
+            Err(vaeljs_remote::RemoteError::HttpStatus { status: 406, .. }) => {
+                fetch_packument_response(&self.client, &url, authorization, matched_prefix, None)
             }
-            _ => self.client.fetch_with_authorization(&url, None),
+            other => other,
         }
         .map_err(|err| ResolverError::Registry {
             package: package_name.to_string(),
             reason: err.to_string(),
         })?;
+        if let Some(content_type) = fetched.content_type.as_deref()
+            && let Some(reported) = unexpected_packument_content_type(content_type)
+        {
+            return Err(ResolverError::Registry {
+                package: package_name.to_string(),
+                reason: format!("unexpected packument content-type `{reported}`"),
+            });
+        }
         Packument::parse_bytes(&fetched.body, self.limits.max_packument_bytes)
     }
 
@@ -474,6 +488,54 @@ impl NpmRegistry for RemoteNpmRegistry {
         })?;
         Ok(fetched.body)
     }
+}
+
+fn fetch_packument_response(
+    client: &vaeljs_remote::RemoteClient,
+    url: &Url,
+    authorization: Option<&str>,
+    scope_prefix: Option<&str>,
+    accept: Option<&str>,
+) -> Result<vaeljs_remote::FetchedModule, vaeljs_remote::RemoteError> {
+    match (authorization, scope_prefix) {
+        (Some(header), Some(prefix)) => client.fetch_with_scoped_accept(
+            url,
+            Some(header),
+            &|next| NpmrcConfig::path_prefix_matches(prefix, next),
+            accept,
+        ),
+        _ => client.fetch_with_accept(url, None, accept),
+    }
+}
+
+/// Returns a log-safe content-type when a packument body is not JSON.
+///
+/// Absent `Content-Type` is accepted. `application/json`, `*+json`, and the
+/// abbreviated npm media type are accepted, including parameters such as
+/// `charset`. Anything else is named in the error after control characters
+/// are replaced, so a hostile header cannot break the log line.
+fn unexpected_packument_content_type(content_type: &str) -> Option<String> {
+    let media = content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim();
+    let normalized = media.to_ascii_lowercase();
+    if normalized == NPM_ABBREVIATED_PACKUMENT_ACCEPT
+        || normalized == "application/json"
+        || normalized.ends_with("+json")
+    {
+        return None;
+    }
+    let mut reported = String::new();
+    for ch in content_type.chars().take(128) {
+        if ch.is_control() {
+            reported.push(' ');
+        } else {
+            reported.push(ch);
+        }
+    }
+    Some(reported)
 }
 
 fn redact_tarball_url_str(raw: &str) -> String {
@@ -1173,9 +1235,10 @@ impl ResolvedNpmGraph {
         if has_scheme_prefix_ci(specifier, "npm://") {
             return self.resolve_cjs_virtual_url(parent, &parsed_ref, ref_pkg, specifier);
         }
-        // `require(".")` is the package entry (exports `"."` / `main`), not a
-        // relative join onto the current file. `require("..")` stays a relative
-        // escape and fails containment.
+        // `require(".")` is the package entry (exports `"."` / `main`), matching
+        // the confined-CJS contract used by dual-package probes. `require("./")`,
+        // `require("./sub/")`, and `require("..")` are directory indexes. A URL
+        // join of `./` produces an empty segment that `validate_subpath` rejects.
         if specifier == "." {
             return Ok(NpmCjsTarget::File(self.resolve_instance_file(
                 &ref_pkg.instance_id,
@@ -1183,7 +1246,10 @@ impl ResolvedNpmGraph {
                 ResolveMode::CjsRequire,
             )?));
         }
-        if specifier.starts_with("./") || specifier.starts_with("../") || specifier == ".." {
+        if is_cjs_directory_specifier(specifier) {
+            return self.resolve_cjs_directory(parent, &parsed_ref, ref_pkg, specifier);
+        }
+        if specifier.starts_with("./") || specifier.starts_with("../") {
             return self.resolve_cjs_relative(parent, &parsed_ref, ref_pkg, specifier);
         }
         if specifier.starts_with('#') {
@@ -1443,6 +1509,37 @@ impl ResolvedNpmGraph {
             &self.cas,
             ref_pkg.name.as_str(),
             &parsed_target.rel_path,
+            ResolveMode::CjsRequire,
+            true,
+        )?;
+        Ok(NpmCjsTarget::File(file_from_target(ref_pkg, target)?))
+    }
+
+    /// Resolves `require(".")`, `require("..")`, `require("./")`, and
+    /// `require("./sub/")` to `<dir>/index.{js,mjs,cjs,json}` inside the package.
+    fn resolve_cjs_directory(
+        &self,
+        parent: &Url,
+        parsed_ref: &ParsedVirtualUrl,
+        ref_pkg: &ResolvedNpmPackage,
+        specifier: &str,
+    ) -> Result<NpmCjsTarget, ResolverError> {
+        let parent_dir = match parsed_ref.rel_path.rsplit_once('/') {
+            Some((dir, _)) => dir,
+            None => "",
+        };
+        let rel = join_cjs_directory(parent_dir, specifier).map_err(|reason| {
+            ResolverError::DisallowedImport {
+                referrer: parent.to_string(),
+                specifier: specifier.to_owned(),
+                reason,
+            }
+        })?;
+        let target = ExportsResolver::classify_npm_path(
+            &ref_pkg.tree,
+            &self.cas,
+            ref_pkg.name.as_str(),
+            &rel,
             ResolveMode::CjsRequire,
             true,
         )?;
@@ -1731,6 +1828,47 @@ fn file_from_target(
     })
 }
 
+fn is_cjs_directory_specifier(specifier: &str) -> bool {
+    specifier == ".."
+        || ((specifier.starts_with("./") || specifier.starts_with("../"))
+            && specifier.ends_with('/'))
+}
+
+/// Joins `specifier` onto the directory of the requiring file.
+///
+/// `..` that leaves the package root is rejected. `.` segments and a trailing
+/// slash collapse. The result may be empty, which probes the package index.
+fn join_cjs_directory(parent_dir: &str, specifier: &str) -> Result<String, String> {
+    let mut parts: Vec<&str> = if parent_dir.is_empty() {
+        Vec::new()
+    } else {
+        parent_dir
+            .split('/')
+            .filter(|seg| !seg.is_empty())
+            .collect()
+    };
+    let body = specifier.trim_end_matches('/');
+    for segment in body.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            if parts.pop().is_none() {
+                return Err("relative import escaped package root".to_owned());
+            }
+            continue;
+        }
+        if segment.eq_ignore_ascii_case("node_modules")
+            || segment.contains('\\')
+            || segment.contains('\0')
+        {
+            return Err("relative directory import is not allowed".to_owned());
+        }
+        parts.push(segment);
+    }
+    Ok(parts.join("/"))
+}
+
 fn cjs_specifier_refusal(specifier: &str) -> Option<&'static str> {
     if specifier.is_empty() {
         return Some("empty specifier is not allowed from confined require()");
@@ -1858,8 +1996,59 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
         let mut prepared = Vec::with_capacity(requests.len());
 
         for req in requests {
-            let (meta, _) = state.select_version(&req.name, &req.constraint)?;
-            let art = state.load_artifact(&req.name, &meta)?;
+            // Packument `os` / `cpu` / `libc` is checked before `load_artifact`
+            // so a foreign root never fetches a tarball or charges the graph
+            // budget. Optional roots omit select and download failures the same
+            // way `prepare_child` does. Required roots stay fail-closed, and
+            // they fail before the download.
+            let meta = match state.select_version(&req.name, &req.constraint) {
+                Ok((meta, _)) => meta,
+                Err(err) => {
+                    if req.optional {
+                        prepared.push(PreparedRoot {
+                            request: req.clone(),
+                            artifact_key: None,
+                            pass: 0,
+                        });
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
+            if !self.platform.matches(
+                meta.os.as_deref(),
+                meta.cpu.as_deref(),
+                meta.libc.as_deref(),
+            ) {
+                if req.optional {
+                    prepared.push(PreparedRoot {
+                        request: req.clone(),
+                        artifact_key: None,
+                        pass: 0,
+                    });
+                    continue;
+                }
+                return Err(ResolverError::UnsupportedPlatform {
+                    package: req.name.to_string(),
+                    version: meta.version,
+                    os: self.platform.os.clone(),
+                    cpu: self.platform.cpu.clone(),
+                });
+            }
+            let art = match state.load_artifact(&req.name, &meta) {
+                Ok(art) => art,
+                Err(err) => {
+                    if req.optional {
+                        prepared.push(PreparedRoot {
+                            request: req.clone(),
+                            artifact_key: None,
+                            pass: 0,
+                        });
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
             if !self.platform.matches(
                 art.package_json.os.as_deref(),
                 art.package_json.cpu.as_deref(),
@@ -2004,6 +2193,24 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
     }
 }
 
+#[derive(Clone)]
+struct ChildPrep {
+    bind_name: PackageName,
+    fetch_name: PackageName,
+    art_key: Option<String>,
+    is_optional: bool,
+    peer_names: BTreeSet<PackageName>,
+}
+
+impl HasPeerNames for ChildPrep {
+    fn pkg_name(&self) -> &PackageName {
+        &self.fetch_name
+    }
+    fn peers(&self) -> &BTreeSet<PackageName> {
+        &self.peer_names
+    }
+}
+
 struct LoadedArtifact {
     registry_origin: String,
     registry_host: String,
@@ -2064,6 +2271,98 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
         let pack = self.get_packument(name)?;
         let (meta, parsed) = pack.select_version(name, constraint)?;
         Ok((meta.clone(), parsed))
+    }
+
+    /// Selects and, when required, downloads one child dependency.
+    ///
+    /// Optional dependencies whose packument `os` / `cpu` / `libc` does not
+    /// match the host are omitted before `load_artifact`, so a foreign
+    /// platform tarball is never fetched and never charges the graph budget.
+    /// A later download or ingest failure of an optional dependency is also an
+    /// omission. Required dependencies stay fail-closed.
+    fn prepare_child(
+        &mut self,
+        key: &str,
+        spec: &str,
+        is_optional: bool,
+    ) -> Result<ChildPrep, ResolverError> {
+        let parsed = parse_dependency_spec(key, spec)?;
+        let bind_name = parsed.bind_name.clone();
+        let fetch_name = parsed.fetch_name.clone();
+        let omitted = ChildPrep {
+            bind_name: bind_name.clone(),
+            fetch_name: fetch_name.clone(),
+            art_key: None,
+            is_optional: true,
+            peer_names: BTreeSet::new(),
+        };
+        let meta = match self.select_version(&parsed.fetch_name, &parsed.constraint) {
+            Ok((meta, _)) => meta,
+            Err(err) => {
+                if is_optional {
+                    return Ok(omitted.clone());
+                }
+                self.active_stack.pop();
+                return Err(err);
+            }
+        };
+        let platform = self.resolver.platform.clone();
+        if !platform.matches(
+            meta.os.as_deref(),
+            meta.cpu.as_deref(),
+            meta.libc.as_deref(),
+        ) {
+            if is_optional {
+                return Ok(omitted.clone());
+            }
+            self.active_stack.pop();
+            return Err(ResolverError::UnsupportedPlatform {
+                package: parsed.fetch_name.to_string(),
+                version: meta.version,
+                os: platform.os,
+                cpu: platform.cpu,
+            });
+        }
+        let art = match self.load_artifact(&parsed.fetch_name, &meta) {
+            Ok(art) => art,
+            Err(err) => {
+                if is_optional {
+                    return Ok(omitted.clone());
+                }
+                self.active_stack.pop();
+                return Err(err);
+            }
+        };
+        if !platform.matches(
+            art.package_json.os.as_deref(),
+            art.package_json.cpu.as_deref(),
+            art.package_json.libc.as_deref(),
+        ) {
+            if is_optional {
+                return Ok(omitted.clone());
+            }
+            self.active_stack.pop();
+            return Err(ResolverError::UnsupportedPlatform {
+                package: parsed.fetch_name.to_string(),
+                version: meta.version.clone(),
+                os: platform.os,
+                cpu: platform.cpu,
+            });
+        }
+        let peer_names = art
+            .package_json
+            .peer_dependencies
+            .keys()
+            .map(|name| PackageName::parse(name))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        let art_key = format!("{}@{}", parsed.fetch_name, meta.version);
+        Ok(ChildPrep {
+            bind_name: parsed.bind_name,
+            fetch_name: parsed.fetch_name,
+            art_key: Some(art_key),
+            is_optional,
+            peer_names,
+        })
     }
 
     fn load_artifact(
@@ -2245,106 +2544,19 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
 
         // Pre-prepare all dependencies & optionalDependencies so siblings with peers
         // are ordered after siblings they peer-depend on regardless of alphabetical order.
-        struct ChildPrep {
-            name: PackageName,
-            art_key: Option<String>,
-            is_optional: bool,
-            peer_names: BTreeSet<PackageName>,
-        }
-        impl HasPeerNames for ChildPrep {
-            fn pkg_name(&self) -> &PackageName {
-                &self.name
-            }
-            fn peers(&self) -> &BTreeSet<PackageName> {
-                &self.peer_names
-            }
-        }
         let mut children = Vec::new();
 
+        // npm: a name in `optionalDependencies` overrides the same name in
+        // `dependencies`. Resolve it once, as optional, using the optional range.
         for (dep_str, range_str) in &package_json.dependencies {
-            let dep_name = PackageName::parse(dep_str)?;
-            let constraint = VersionConstraint::parse(range_str)?;
-            let (meta, _) = self.select_version(&dep_name, &constraint)?;
-            let platform = self.resolver.platform.clone();
-            let art = self.load_artifact(&dep_name, &meta)?;
-            if !platform.matches(
-                art.package_json.os.as_deref(),
-                art.package_json.cpu.as_deref(),
-                art.package_json.libc.as_deref(),
-            ) {
-                self.active_stack.pop();
-                return Err(ResolverError::UnsupportedPlatform {
-                    package: dep_name.to_string(),
-                    version: meta.version,
-                    os: platform.os,
-                    cpu: platform.cpu,
-                });
+            if package_json.optional_dependencies.contains_key(dep_str) {
+                continue;
             }
-            let peer_names = art
-                .package_json
-                .peer_dependencies
-                .keys()
-                .map(|s| PackageName::parse(s))
-                .collect::<Result<BTreeSet<_>, _>>()?;
-            let key = format!("{dep_name}@{}", meta.version);
-            children.push(ChildPrep {
-                name: dep_name,
-                art_key: Some(key),
-                is_optional: false,
-                peer_names,
-            });
+            children.push(self.prepare_child(dep_str, range_str, false)?);
         }
 
         for (dep_str, range_str) in &package_json.optional_dependencies {
-            if package_json.dependencies.contains_key(dep_str) {
-                continue;
-            }
-            let dep_name = PackageName::parse(dep_str)?;
-            let constraint = VersionConstraint::parse(range_str)?;
-            let meta = match self.select_version(&dep_name, &constraint) {
-                Ok((m, _)) => m,
-                Err(ResolverError::NoMatchingVersion { .. }) => {
-                    children.push(ChildPrep {
-                        name: dep_name,
-                        art_key: None,
-                        is_optional: true,
-                        peer_names: BTreeSet::new(),
-                    });
-                    continue;
-                }
-                Err(e) => {
-                    self.active_stack.pop();
-                    return Err(e);
-                }
-            };
-            let platform = self.resolver.platform.clone();
-            let art = self.load_artifact(&dep_name, &meta)?;
-            if !platform.matches(
-                art.package_json.os.as_deref(),
-                art.package_json.cpu.as_deref(),
-                art.package_json.libc.as_deref(),
-            ) {
-                children.push(ChildPrep {
-                    name: dep_name,
-                    art_key: None,
-                    is_optional: true,
-                    peer_names: BTreeSet::new(),
-                });
-                continue;
-            }
-            let peer_names = art
-                .package_json
-                .peer_dependencies
-                .keys()
-                .map(|s| PackageName::parse(s))
-                .collect::<Result<BTreeSet<_>, _>>()?;
-            let key = format!("{dep_name}@{}", meta.version);
-            children.push(ChildPrep {
-                name: dep_name,
-                art_key: Some(key),
-                is_optional: true,
-                peer_names,
-            });
+            children.push(self.prepare_child(dep_str, range_str, true)?);
         }
 
         // Order children so packages without peer dependencies (or not peering on siblings)
@@ -2360,17 +2572,20 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
             let child = &children[idx];
             match &child.art_key {
                 None => {
-                    resolved_opt_deps.insert(child.name.clone(), None);
+                    resolved_opt_deps.insert(child.bind_name.clone(), None);
                 }
                 Some(key) => {
-                    let child_res = self.resolve_artifact_node(&child.name, key, &child_peer_scope);
+                    let fetch_name = child.fetch_name.clone();
+                    let bind_name = child.bind_name.clone();
+                    let is_optional = child.is_optional;
+                    let child_res = self.resolve_artifact_node(&fetch_name, key, &child_peer_scope);
                     match child_res {
                         Ok(child_id) => {
-                            child_peer_scope.insert(child.name.clone(), child_id);
-                            if child.is_optional {
-                                resolved_opt_deps.insert(child.name.clone(), Some(child_id));
+                            child_peer_scope.insert(fetch_name, child_id);
+                            if is_optional {
+                                resolved_opt_deps.insert(bind_name, Some(child_id));
                             } else {
-                                resolved_deps.insert(child.name.clone(), child_id);
+                                resolved_deps.insert(bind_name, child_id);
                             }
                         }
                         Err(e) => {
@@ -2612,20 +2827,29 @@ impl ProjectPackageResolver {
     /// Lifecycle `scripts` are never executed.
     pub fn root_requests(&self) -> Result<Vec<NpmRootRequest>, ResolverError> {
         let mut requests = Vec::new();
+        // A name listed in both maps is optional. npm copies
+        // `optionalDependencies` into `dependencies`; the optional entry wins
+        // and is not also enqueued as required.
         for (name_str, range_str) in &self.package_json.dependencies {
+            if self
+                .package_json
+                .optional_dependencies
+                .contains_key(name_str)
+            {
+                continue;
+            }
+            let spec = parse_dependency_spec(name_str, range_str)?;
             requests.push(NpmRootRequest {
-                name: PackageName::parse(name_str)?,
-                constraint: VersionConstraint::parse(range_str)?,
+                name: spec.fetch_name,
+                constraint: spec.constraint,
                 optional: false,
             });
         }
         for (name_str, range_str) in &self.package_json.optional_dependencies {
-            if self.package_json.dependencies.contains_key(name_str) {
-                continue;
-            }
+            let spec = parse_dependency_spec(name_str, range_str)?;
             requests.push(NpmRootRequest {
-                name: PackageName::parse(name_str)?,
-                constraint: VersionConstraint::parse(range_str)?,
+                name: spec.fetch_name,
+                constraint: spec.constraint,
                 optional: true,
             });
         }
@@ -2638,9 +2862,10 @@ impl ProjectPackageResolver {
             {
                 continue;
             }
+            let spec = parse_dependency_spec(name_str, range_str)?;
             requests.push(NpmRootRequest {
-                name: PackageName::parse(name_str)?,
-                constraint: VersionConstraint::parse(range_str)?,
+                name: spec.fetch_name,
+                constraint: spec.constraint,
                 optional: false,
             });
         }
@@ -2650,11 +2875,13 @@ impl ProjectPackageResolver {
     /// Returns `(range_str, optional)` if `name` is declared in `dependencies`,
     /// `optionalDependencies`, or `devDependencies` of this project `package.json`.
     pub fn dependency_constraint(&self, name: &PackageName) -> Option<(&str, bool)> {
-        if let Some(range) = self.package_json.dependencies.get(name.as_str()) {
-            return Some((range.as_str(), false));
-        }
+        // `optionalDependencies` overrides `dependencies` for the same name,
+        // including the range the optional entry declares.
         if let Some(range) = self.package_json.optional_dependencies.get(name.as_str()) {
             return Some((range.as_str(), true));
+        }
+        if let Some(range) = self.package_json.dependencies.get(name.as_str()) {
+            return Some((range.as_str(), false));
         }
         if let Some(range) = self.package_json.dev_dependencies.get(name.as_str()) {
             return Some((range.as_str(), false));
@@ -2893,11 +3120,14 @@ impl ProjectPackageResolver {
                     "package `{name}` is not declared in project package.json dependencies"
                 ),
             })?;
-        let constraint = VersionConstraint::parse(range_str)?;
+        let spec = parse_dependency_spec(name.as_str(), range_str)?;
         let instance_id = graph
-            .root_instance_id(name, &constraint.to_string())
+            .root_instance_id(&spec.fetch_name, &spec.constraint.to_string())
             .ok_or_else(|| ResolverError::UnresolvedTarget {
-                reason: format!("project dependency `{name}@{constraint}` missing from graph"),
+                reason: format!(
+                    "project dependency `{}@{}` missing from graph",
+                    spec.fetch_name, spec.constraint
+                ),
             })?;
         let url = graph.resolve_instance_entry(instance_id, subpath)?;
         Ok(ProjectResolution::NpmModule(url))
@@ -2929,11 +3159,14 @@ impl ProjectPackageResolver {
                     "package `{name}` is not declared in project package.json dependencies"
                 ),
             })?;
-        let constraint = VersionConstraint::parse(range_str)?;
+        let spec = parse_dependency_spec(name.as_str(), range_str)?;
         let instance_id = graph
-            .root_instance_id(name, &constraint.to_string())
+            .root_instance_id(&spec.fetch_name, &spec.constraint.to_string())
             .ok_or_else(|| ResolverError::UnresolvedTarget {
-                reason: format!("project dependency `{name}@{constraint}` missing from graph"),
+                reason: format!(
+                    "project dependency `{}@{}` missing from graph",
+                    spec.fetch_name, spec.constraint
+                ),
             })?;
         let url = graph.resolve_instance_entry_with_cjs(instance_id, subpath, true)?;
         Ok(ProjectResolution::NpmModule(url))
@@ -3320,6 +3553,11 @@ fn load_locked_package<R: NpmRegistry + ?Sized>(
     }
 
     for dep_name in package_json.dependencies.keys() {
+        // Dual-listed optionals are optional. A lockfile from another OS may
+        // omit the edge; that is not a missing required dependency.
+        if package_json.optional_dependencies.contains_key(dep_name) {
+            continue;
+        }
         if !locked.dependencies.contains_key(dep_name) {
             return Err(ResolverError::FrozenLockfile {
                 reason: format!(
@@ -3359,13 +3597,17 @@ fn load_locked_package<R: NpmRegistry + ?Sized>(
                 ),
             });
         }
+        // Optional range wins, matching `dependency_constraint` and install.
+        // A dual-listed pin selected from `optionalDependencies` must satisfy
+        // that range on frozen reload, not the `dependencies` range.
         let declared_range = package_json
-            .dependencies
+            .optional_dependencies
             .get(dep_name_str)
-            .or_else(|| package_json.optional_dependencies.get(dep_name_str))
+            .or_else(|| package_json.dependencies.get(dep_name_str))
             .or_else(|| package_json.peer_dependencies.get(dep_name_str))
             .expect("checked by is_declared_dependency");
-        let declared_constraint = VersionConstraint::parse(declared_range)?;
+        let declared_spec = parse_dependency_spec(dep_name_str, declared_range)?;
+        let declared_constraint = declared_spec.constraint;
         let child_locked = ctx.lockfile.packages.get(dep_pkg_key).ok_or_else(|| {
             LockfileError::PackageNotFound {
                 pkg_key: dep_pkg_key.clone(),
@@ -3382,23 +3624,31 @@ fn load_locked_package<R: NpmRegistry + ?Sized>(
             });
         }
 
-        let dep_name = PackageName::parse(dep_name_str)?;
+        let real_name = package_name_from_lock_key(dep_pkg_key)?;
+        if real_name != declared_spec.fetch_name {
+            return Err(ResolverError::FrozenLockfile {
+                reason: format!(
+                    "locked dependency `{dep_pkg_key}` of `{pkg_key}` does not match alias target `{}`",
+                    declared_spec.fetch_name
+                ),
+            });
+        }
+        let bind_name = declared_spec.bind_name;
+        // Optional wins when the name is in both maps, so a frozen reload
+        // treats a dual-listed optional as optional if another OS omitted it.
         let is_opt = package_json
             .optional_dependencies
-            .contains_key(dep_name_str)
-            && !package_json.dependencies.contains_key(dep_name_str);
+            .contains_key(dep_name_str);
         let is_peer = package_json.peer_dependencies.contains_key(dep_name_str)
             && !package_json.dependencies.contains_key(dep_name_str)
-            && !package_json
-                .optional_dependencies
-                .contains_key(dep_name_str);
-        let child_id = load_locked_package(&dep_name, dep_pkg_key, is_opt, ctx)?;
+            && !is_opt;
+        let child_id = load_locked_package(&real_name, dep_pkg_key, is_opt, ctx)?;
         if is_opt {
-            opt_deps.insert(dep_name, child_id);
+            opt_deps.insert(bind_name, child_id);
         } else if is_peer {
-            peer_deps.insert(dep_name, child_id);
+            peer_deps.insert(bind_name, child_id);
         } else if let Some(id) = child_id {
-            deps.insert(dep_name, id);
+            deps.insert(bind_name, id);
         }
     }
 
@@ -3484,6 +3734,92 @@ pub fn load_locked_npm_package(
     })?;
     let url = graph.resolve_instance_entry(&instance_id, subpath)?;
     Ok((graph, url))
+}
+
+/// A `package.json` dependency, including an `npm:` alias.
+pub(crate) struct DependencySpec {
+    /// Name used by `require` / `import` (the object key).
+    pub(crate) bind_name: PackageName,
+    /// Registry package to fetch. Equals `bind_name` unless this is an alias.
+    pub(crate) fetch_name: PackageName,
+    pub(crate) constraint: VersionConstraint,
+}
+
+/// Parses `key` + `spec` from `dependencies` or `optionalDependencies`.
+///
+/// `npm:react-is@^18.3.1` and `npm:@scope/bar@1.2.3` fetch the target package
+/// and bind it under `key`. A malformed `npm:` spec fails closed.
+pub(crate) fn parse_dependency_spec(
+    key: &str,
+    spec: &str,
+) -> Result<DependencySpec, ResolverError> {
+    let bind_name = PackageName::parse(key)?;
+    if let Some(rest) = spec.strip_prefix("npm:") {
+        let (fetch_name, constraint) = parse_npm_alias_target(rest, spec)?;
+        return Ok(DependencySpec {
+            bind_name,
+            fetch_name,
+            constraint,
+        });
+    }
+    let constraint = VersionConstraint::parse(spec)?;
+    Ok(DependencySpec {
+        fetch_name: bind_name.clone(),
+        bind_name,
+        constraint,
+    })
+}
+
+fn parse_npm_alias_target(
+    rest: &str,
+    original: &str,
+) -> Result<(PackageName, VersionConstraint), ResolverError> {
+    if rest.is_empty()
+        || rest.starts_with('/')
+        || rest.contains([' ', '\t', '\n', '\r', '\\', '%', '?', '#'])
+    {
+        return Err(alias_error(original, "malformed npm: alias"));
+    }
+    let (name_str, range_str) = if let Some(after_scope) = rest.strip_prefix('@') {
+        let Some((scope, remainder)) = after_scope.split_once('/') else {
+            return Err(alias_error(
+                original,
+                "scoped alias must be `@scope/name@version`",
+            ));
+        };
+        let Some((name, range)) = remainder.split_once('@') else {
+            return Err(alias_error(original, "npm: alias is missing `@version`"));
+        };
+        if scope.is_empty() || name.is_empty() || name.contains('/') {
+            return Err(alias_error(original, "malformed scoped npm: alias"));
+        }
+        let name_len = 1 + scope.len() + 1 + name.len();
+        (&rest[..name_len], range)
+    } else {
+        let Some((name, range)) = rest.split_once('@') else {
+            return Err(alias_error(original, "npm: alias is missing `@version`"));
+        };
+        if name.is_empty() || name.contains('/') {
+            return Err(alias_error(original, "malformed npm: alias"));
+        }
+        (name, range)
+    };
+    if range_str.is_empty() || range_str.contains('/') {
+        return Err(alias_error(
+            original,
+            "npm: alias range is empty or contains a subpath",
+        ));
+    }
+    let fetch_name = PackageName::parse(name_str)?;
+    let constraint = VersionConstraint::parse(range_str)?;
+    Ok((fetch_name, constraint))
+}
+
+fn alias_error(spec: &str, reason: &str) -> ResolverError {
+    ResolverError::Semver(SemverError::InvalidRange {
+        range: spec.to_owned(),
+        reason: reason.to_owned(),
+    })
 }
 
 fn package_name_from_lock_key(pkg_key: &str) -> Result<PackageName, ResolverError> {
@@ -3621,6 +3957,31 @@ mod cjs_graph_tests {
     }
 
     #[test]
+    fn npm_alias_specs_accept_scoped_targets_and_reject_malformed() {
+        let alias = parse_dependency_spec("react-is-18", "npm:react-is@^18.3.1").unwrap();
+        assert_eq!(alias.bind_name.as_str(), "react-is-18");
+        assert_eq!(alias.fetch_name.as_str(), "react-is");
+        assert_eq!(alias.constraint.to_string(), "^18.3.1");
+        let scoped = parse_dependency_spec("foo", "npm:@scope/bar@1.2.3").unwrap();
+        assert_eq!(scoped.fetch_name.as_str(), "@scope/bar");
+        assert_eq!(scoped.constraint.to_string(), "1.2.3");
+        for bad in [
+            "npm:",
+            "npm:react-is",
+            "npm:@scope/bar",
+            "npm:react-is@",
+            "npm:react-is@1.0.0/extra",
+            "npm:NotAName@1.0.0",
+            "npm://evil@1.0.0",
+        ] {
+            assert!(
+                parse_dependency_spec("foo", bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn confined_require_probes_deps_and_virtual_dirname() {
         let mut fix = GraphFix::new();
         fix.add(
@@ -3657,6 +4018,63 @@ mod cjs_graph_tests {
                 .unwrap(),
         );
         assert_eq!(json.load_kind, NpmLoadKind::Json);
+
+        fix.graph
+            .instances
+            .get_mut("parent@1.0.0~0")
+            .unwrap()
+            .tree
+            .files
+            .insert("lib/index.js".to_owned(), {
+                let digest = fix.graph.cas.write_verified(b"exports.idx = 1;\n").unwrap();
+                TreeFileEntry {
+                    sha256: digest.sha256,
+                    size: digest.size,
+                }
+            });
+        let nested = parent("adapters/process.env.js");
+        // The file itself is not in the tree; directory resolution uses its directory.
+        fix.graph
+            .instances
+            .get_mut("parent@1.0.0~0")
+            .unwrap()
+            .tree
+            .files
+            .insert("adapters/process.env.js".to_owned(), {
+                let digest = fix.graph.cas.write_verified(b"exports.env = 1;\n").unwrap();
+                TreeFileEntry {
+                    sha256: digest.sha256,
+                    size: digest.size,
+                }
+            });
+        fix.graph
+            .instances
+            .get_mut("parent@1.0.0~0")
+            .unwrap()
+            .tree
+            .files
+            .insert("adapters/index.js".to_owned(), {
+                let digest = fix
+                    .graph
+                    .cas
+                    .write_verified(b"exports.diag = 1;\n")
+                    .unwrap();
+                TreeFileEntry {
+                    sha256: digest.sha256,
+                    size: digest.size,
+                }
+            });
+        let dot_slash = file_of(fix.graph.resolve_cjs_specifier(&nested, "./").unwrap());
+        assert_eq!(dot_slash.rel_path, "adapters/index.js");
+        let dot = file_of(fix.graph.resolve_cjs_specifier(&nested, ".").unwrap());
+        assert_eq!(dot.rel_path, "index.js");
+        let parent_index = file_of(fix.graph.resolve_cjs_specifier(&nested, "..").unwrap());
+        assert_eq!(parent_index.rel_path, "index.js");
+        assert!(
+            fix.graph
+                .resolve_cjs_specifier(&referrer, "../../escape")
+                .is_err()
+        );
 
         let builtin = fix
             .graph

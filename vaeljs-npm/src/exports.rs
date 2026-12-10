@@ -1010,6 +1010,45 @@ mod cjs_tests {
     }
 
     #[test]
+    fn cjs_directory_main_empty_main_and_export_target_probe_index() {
+        let store = Store::new(&[
+            ("package.json", r#"{"type":"commonjs"}"#),
+            ("lib/index.js", "exports.lib = 1;\n"),
+            ("index.js", "exports.root = 1;\n"),
+        ]);
+        let lib_main = pkg(r#"{"name":"optionator","main":"./lib/"}"#);
+        assert_eq!(
+            resolve(&store, &lib_main, None, ResolveMode::CjsRequire)
+                .unwrap()
+                .rel_path,
+            "lib/index.js"
+        );
+        let bare_main = pkg(r#"{"name":"prelude-ls","main":"lib/"}"#);
+        assert_eq!(
+            resolve(&store, &bare_main, None, ResolveMode::CjsRequire)
+                .unwrap()
+                .rel_path,
+            "lib/index.js"
+        );
+        let empty_main = pkg(r#"{"name":"csstype","main":""}"#);
+        assert_eq!(
+            resolve(&store, &empty_main, None, ResolveMode::CjsRequire)
+                .unwrap()
+                .rel_path,
+            "index.js"
+        );
+        let export_dir = pkg(r#"{"name":"demo","exports":{".":"./lib/"}}"#);
+        assert_eq!(
+            resolve(&store, &export_dir, None, ResolveMode::CjsRequire)
+                .unwrap()
+                .rel_path,
+            "lib/index.js"
+        );
+        let traversal = pkg(r#"{"name":"demo","main":"lib/../secret"}"#);
+        assert!(resolve(&store, &traversal, None, ResolveMode::CjsRequire).is_err());
+    }
+
+    #[test]
     fn esm_only_still_rejects_cjs_and_extensionless_main() {
         let store = Store::new(&[
             ("package.json", r#"{"type":"commonjs"}"#),

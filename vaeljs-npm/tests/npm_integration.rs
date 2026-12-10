@@ -897,15 +897,41 @@ fn tarball_security_rejects_bad_sri_sha1_traversal_links_node_modules_bombs_and_
         Err(TarballError::UnsupportedEntryType { .. })
     ));
 
-    // 6. `node_modules/` segment rejection
-    let (nm_tgz, nm_sri) = build_tgz(&[TarEntrySpec::file(
-        "package/node_modules/nested/index.js",
-        b"1".to_vec(),
-    )]);
-    assert!(matches!(
-        ingestor.ingest(origin, &nm_sri, &nm_tgz),
-        Err(TarballError::UnsafeEntryPath { .. })
-    ));
+    // 6. Nested `node_modules/` is omitted: not stored in CAS, not in the file map.
+    //    `..` is still rejected (asserted above).
+    let evil = b"module.exports = 'must-not-be-stored';\n";
+    let (nm_tgz, nm_sri) = build_tgz(&[
+        TarEntrySpec::file(
+            "package/package.json",
+            br#"{"name":"nm","version":"1.0.0"}"#.to_vec(),
+        ),
+        TarEntrySpec::file("package/index.js", b"module.exports = 1;\n".to_vec()),
+        TarEntrySpec::file(
+            "package/test/fixtures/eval/node_modules/14-files.js",
+            evil.to_vec(),
+        ),
+        TarEntrySpec::file(
+            "package/dist/node_modules/undici/lib/llhttp/.gitkeep",
+            b"keep".to_vec(),
+        ),
+    ]);
+    let nm_tree = ingestor.ingest(origin, &nm_sri, &nm_tgz).unwrap();
+    assert!(nm_tree.get_file("index.js").is_some());
+    assert!(
+        nm_tree
+            .get_file("test/fixtures/eval/node_modules/14-files.js")
+            .is_none()
+    );
+    assert!(
+        nm_tree
+            .get_file("dist/node_modules/undici/lib/llhttp/.gitkeep")
+            .is_none()
+    );
+    let evil_digest = vaeljs_npm::sha256_hex(evil);
+    assert!(
+        !cas.blob_path(&evil_digest).unwrap().exists(),
+        "node_modules member must not be written to CAS"
+    );
 
     // 7. Duplicate path rejection
     let (dup_tgz, dup_sri) = build_tgz(&[
@@ -2532,4 +2558,585 @@ fn package_vjs_and_vts_exports_allowed_under_commonjs_and_untyped_while_d_vts_re
         ),
         "{ref_err}"
     );
+}
+
+#[test]
+fn packument_fetch_sends_abbreviated_accept_and_tarball_does_not() {
+    use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
+
+    use vaeljs_npm::RemoteNpmRegistry;
+    use vaeljs_remote::{
+        RemoteClient, RemoteOptions, RemoteRequest, RemoteResponse, RemoteTransport,
+    };
+
+    #[derive(Default)]
+    struct Rec {
+        seen: Mutex<Vec<(String, Option<String>)>>,
+    }
+    impl RemoteTransport for Rec {
+        fn get(&self, request: &RemoteRequest<'_>) -> Result<RemoteResponse, String> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((request.url.to_string(), request.accept.map(str::to_owned)));
+            let body = if request.url.path().ends_with(".tgz") {
+                b"tarball-bytes".to_vec()
+            } else {
+                br#"{"name":"pkg","dist-tags":{"latest":"1.0.0"},"versions":{}}"#.to_vec()
+            };
+            Ok(RemoteResponse {
+                status: 200,
+                location: None,
+                declared_length: Some(body.len() as u64),
+                etag: Some("\"pack\"".to_owned()),
+                last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".to_owned()),
+                cache_control: Some("no-store".to_owned()),
+                date: None,
+                age: None,
+                content_type: None,
+                body: Box::new(Cursor::new(body)),
+            })
+        }
+    }
+    let rec = Arc::new(Rec::default());
+    let client = RemoteClient::with_transport(RemoteOptions::new().without_cache(), rec.clone());
+    let registry = RemoteNpmRegistry::with_client("https://registry.npmjs.org", client);
+    let name = PackageName::parse("pkg").unwrap();
+    registry.fetch_packument(&name).unwrap();
+    registry
+        .fetch_tarball("https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz", "sha512-x")
+        .unwrap();
+    let seen = rec.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(
+        seen[0].1.as_deref(),
+        Some("application/vnd.npm.install-v1+json")
+    );
+    assert!(seen[0].0.contains("/pkg"));
+    assert!(
+        seen[1].1.is_none(),
+        "tarball fetch must not send Accept: {:?}",
+        seen[1]
+    );
+    assert!(seen[1].0.ends_with(".tgz"));
+}
+
+#[test]
+fn packument_406_retries_without_accept_and_unexpected_content_type_fails() {
+    use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
+
+    use vaeljs_npm::RemoteNpmRegistry;
+    use vaeljs_remote::{
+        RemoteClient, RemoteOptions, RemoteRequest, RemoteResponse, RemoteTransport,
+    };
+
+    struct ScriptedReply {
+        status: u16,
+        content_type: Option<String>,
+        body: Vec<u8>,
+    }
+    struct Script {
+        responses: Mutex<Vec<ScriptedReply>>,
+        seen: Mutex<Vec<Option<String>>>,
+    }
+    impl RemoteTransport for Script {
+        fn get(&self, request: &RemoteRequest<'_>) -> Result<RemoteResponse, String> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(request.accept.map(str::to_owned));
+            let reply = self.responses.lock().unwrap().remove(0);
+            Ok(RemoteResponse {
+                status: reply.status,
+                location: None,
+                declared_length: Some(reply.body.len() as u64),
+                etag: None,
+                last_modified: None,
+                cache_control: Some("no-store".to_owned()),
+                date: None,
+                age: None,
+                content_type: reply.content_type,
+                body: Box::new(Cursor::new(reply.body)),
+            })
+        }
+    }
+
+    let packument = br#"{"name":"pkg","dist-tags":{"latest":"1.0.0"},"versions":{}}"#.to_vec();
+    let script = Arc::new(Script {
+        responses: Mutex::new(vec![
+            ScriptedReply {
+                status: 406,
+                content_type: Some("application/json".to_owned()),
+                body: Vec::new(),
+            },
+            ScriptedReply {
+                status: 200,
+                content_type: Some("application/json; charset=utf-8".to_owned()),
+                body: packument,
+            },
+        ]),
+        seen: Mutex::new(Vec::new()),
+    });
+    let client = RemoteClient::with_transport(RemoteOptions::new().without_cache(), script.clone());
+    let registry = RemoteNpmRegistry::with_client("https://registry.npmjs.org", client);
+    registry
+        .fetch_packument(&PackageName::parse("pkg").unwrap())
+        .expect("406 retries without Accept");
+    let seen = script.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(
+        seen[0].as_deref(),
+        Some("application/vnd.npm.install-v1+json")
+    );
+    assert!(seen[1].is_none(), "retry must omit Accept");
+    drop(seen);
+
+    let bad = Arc::new(Script {
+        responses: Mutex::new(vec![ScriptedReply {
+            status: 200,
+            content_type: Some("text/html".to_owned()),
+            body: b"<html>nope</html>".to_vec(),
+        }]),
+        seen: Mutex::new(Vec::new()),
+    });
+    let client = RemoteClient::with_transport(RemoteOptions::new().without_cache(), bad);
+    let registry = RemoteNpmRegistry::with_client("https://registry.npmjs.org", client);
+    let err = registry
+        .fetch_packument(&PackageName::parse("pkg").unwrap())
+        .unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("unexpected packument content-type"), "{text}");
+    assert!(text.contains("text/html"), "{text}");
+}
+
+#[test]
+fn optional_foreign_platform_is_not_fetched_and_download_failure_is_omitted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(tmp.path());
+    let mut reg = MockRegistry::new();
+    reg.publish_simple(
+        "@esbuild/linux-riscv64",
+        "0.28.2",
+        true,
+        r#"{"name":"@esbuild/linux-riscv64","version":"0.28.2","os":["linux"],"cpu":["riscv64"],"main":"index.js"}"#,
+        &[("index.js", "module.exports = 1;\n")],
+    );
+    reg.publish_simple(
+        "missing-opt",
+        "1.0.0",
+        true,
+        r#"{"name":"missing-opt","version":"1.0.0","main":"index.js"}"#,
+        &[("index.js", "module.exports = 1;\n")],
+    );
+    reg.publish_simple(
+        "esbuild",
+        "0.28.2",
+        true,
+        r#"{"name":"esbuild","version":"0.28.2","main":"index.js","optionalDependencies":{"@esbuild/linux-riscv64":"0.28.2","missing-opt":"1.0.0"}}"#,
+        &[("index.js", "module.exports = 1;\n")],
+    );
+    reg.publish_simple(
+        "needs-win",
+        "1.0.0",
+        true,
+        r#"{"name":"needs-win","version":"1.0.0","main":"index.js","dependencies":{"@esbuild/linux-riscv64":"0.28.2"}}"#,
+        &[("index.js", "module.exports = 1;\n")],
+    );
+
+    struct PanicOnForeign {
+        inner: MockRegistry,
+    }
+    impl NpmRegistry for PanicOnForeign {
+        fn registry_origin(&self) -> &str {
+            self.inner.registry_origin()
+        }
+        fn fetch_packument(&self, package_name: &PackageName) -> Result<Packument, ResolverError> {
+            self.inner.fetch_packument(package_name)
+        }
+        fn fetch_tarball(
+            &self,
+            tarball_url: &str,
+            integrity: &str,
+        ) -> Result<Vec<u8>, ResolverError> {
+            if tarball_url.contains("linux-riscv64") {
+                panic!("foreign optional tarball was fetched: {tarball_url}");
+            }
+            if tarball_url.contains("missing-opt") {
+                return Err(ResolverError::Registry {
+                    package: "missing-opt".to_owned(),
+                    reason: "404 tarball not found".to_owned(),
+                });
+            }
+            self.inner.fetch_tarball(tarball_url, integrity)
+        }
+    }
+    let wrapped = PanicOnForeign { inner: reg };
+    let resolver = NpmGraphResolver::new(&wrapped, cas).with_platform(TargetPlatform {
+        os: "linux".to_owned(),
+        cpu: "x64".to_owned(),
+        libc: Some("glibc".to_owned()),
+    });
+    let spec = NpmSpecifier::parse("npm:esbuild@0.28.2").unwrap();
+    let graph = resolver.resolve_specifiers(&[spec]).unwrap();
+    let inst = graph.instances().get("esbuild@0.28.2~0").unwrap();
+    assert_eq!(
+        inst.optional_dependencies
+            .get(&PackageName::parse("@esbuild/linux-riscv64").unwrap()),
+        Some(&None)
+    );
+    assert_eq!(
+        inst.optional_dependencies
+            .get(&PackageName::parse("missing-opt").unwrap()),
+        Some(&None)
+    );
+    let required = NpmSpecifier::parse("npm:needs-win@1.0.0").unwrap();
+    let err = resolver.resolve_specifiers(&[required]).unwrap_err();
+    assert!(
+        matches!(err, ResolverError::UnsupportedPlatform { .. }),
+        "required foreign dep must stay fail-closed, got {err}"
+    );
+}
+
+#[test]
+fn dual_listed_optional_foreign_platform_is_not_fetched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(tmp.path());
+    let mut reg = MockRegistry::new();
+    reg.publish_simple(
+        "@esbuild/linux-riscv64",
+        "0.28.2",
+        true,
+        r#"{"name":"@esbuild/linux-riscv64","version":"0.28.2","os":["linux"],"cpu":["riscv64"],"main":"index.js"}"#,
+        &[("index.js", "module.exports = 1;\n")],
+    );
+    reg.publish_simple(
+        "dual-opt",
+        "1.0.0",
+        true,
+        r#"{"name":"dual-opt","version":"1.0.0","main":"index.js","dependencies":{"@esbuild/linux-riscv64":"0.28.2","kept":"1.0.0"},"optionalDependencies":{"@esbuild/linux-riscv64":"0.28.2"}}"#,
+        &[("index.js", "module.exports = 1;\n")],
+    );
+    reg.publish_simple(
+        "kept",
+        "1.0.0",
+        true,
+        r#"{"name":"kept","version":"1.0.0","main":"index.js"}"#,
+        &[("index.js", "module.exports = 2;\n")],
+    );
+
+    struct PanicOnForeign {
+        inner: MockRegistry,
+    }
+    impl NpmRegistry for PanicOnForeign {
+        fn registry_origin(&self) -> &str {
+            self.inner.registry_origin()
+        }
+        fn fetch_packument(&self, package_name: &PackageName) -> Result<Packument, ResolverError> {
+            self.inner.fetch_packument(package_name)
+        }
+        fn fetch_tarball(
+            &self,
+            tarball_url: &str,
+            integrity: &str,
+        ) -> Result<Vec<u8>, ResolverError> {
+            if tarball_url.contains("linux-riscv64") {
+                panic!("dual-listed foreign optional tarball was fetched: {tarball_url}");
+            }
+            self.inner.fetch_tarball(tarball_url, integrity)
+        }
+    }
+    let wrapped = PanicOnForeign { inner: reg };
+    let resolver = NpmGraphResolver::new(&wrapped, cas).with_platform(TargetPlatform {
+        os: "linux".to_owned(),
+        cpu: "x64".to_owned(),
+        libc: Some("glibc".to_owned()),
+    });
+    let spec = NpmSpecifier::parse("npm:dual-opt@1.0.0").unwrap();
+    let graph = resolver.resolve_specifiers(&[spec]).unwrap();
+    let inst = graph.instances().get("dual-opt@1.0.0~0").unwrap();
+    let foreign = PackageName::parse("@esbuild/linux-riscv64").unwrap();
+    assert_eq!(inst.optional_dependencies.get(&foreign), Some(&None));
+    assert!(
+        !inst.dependencies.contains_key(&foreign),
+        "optional must override the required edge"
+    );
+    assert!(
+        inst.dependencies
+            .contains_key(&PackageName::parse("kept").unwrap())
+    );
+}
+
+#[test]
+fn frozen_reload_uses_optional_range_when_dual_listed_ranges_differ() {
+    use vaeljs_npm::{
+        DEFAULT_REGISTRY_ORIGIN, Lockfile, NpmRange, NpmRootRequest, NpmVersion, VersionConstraint,
+        resolve_requests_with_lockfile,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(tmp.path());
+    let mut reg = MockRegistry::new();
+    reg.publish_simple(
+        "leaf",
+        "1.0.0",
+        false,
+        r#"{"name":"leaf","version":"1.0.0","main":"index.js"}"#,
+        &[("index.js", "module.exports = 1;\n")],
+    );
+    reg.publish_simple(
+        "leaf",
+        "2.0.0",
+        true,
+        r#"{"name":"leaf","version":"2.0.0","main":"index.js"}"#,
+        &[("index.js", "module.exports = 2;\n")],
+    );
+    reg.publish_simple(
+        "dual-range",
+        "1.0.0",
+        true,
+        r#"{"name":"dual-range","version":"1.0.0","main":"index.js","dependencies":{"leaf":"1.0.0"},"optionalDependencies":{"leaf":"2.0.0"}}"#,
+        &[("index.js", "module.exports = 0;\n")],
+    );
+    let dep_range = NpmRange::parse("1.0.0").unwrap();
+    let optional_version = NpmVersion::parse("2.0.0").unwrap();
+    assert!(
+        !dep_range.matches(&optional_version),
+        "the locked optional version must fall outside the dependencies range"
+    );
+
+    let resolver = NpmGraphResolver::new(&reg, cas.clone());
+    let spec = NpmSpecifier::parse("npm:dual-range@1.0.0").unwrap();
+    let graph = resolver.resolve_specifiers(&[spec]).unwrap();
+    let parent = graph.instances().get("dual-range@1.0.0~0").unwrap();
+    let leaf = PackageName::parse("leaf").unwrap();
+    assert_eq!(
+        parent
+            .optional_dependencies
+            .get(&leaf)
+            .map(Option::as_deref),
+        Some(Some("leaf@2.0.0~0"))
+    );
+    assert!(
+        !parent.dependencies.contains_key(&leaf),
+        "optional range must override the required edge"
+    );
+
+    let mut lock = Lockfile::new();
+    assert!(lock.record_graph(&graph));
+    assert_eq!(
+        lock.packages["dual-range@1.0.0"]
+            .dependencies
+            .get("leaf")
+            .map(String::as_str),
+        Some("leaf@2.0.0")
+    );
+    assert!(
+        !lock.packages.contains_key("leaf@1.0.0"),
+        "dependencies range must not have been selected"
+    );
+
+    let (reloaded, modified) = resolve_requests_with_lockfile(
+        &[NpmRootRequest {
+            name: PackageName::parse("dual-range").unwrap(),
+            constraint: VersionConstraint::parse("1.0.0").unwrap(),
+            optional: false,
+        }],
+        &mut lock,
+        &cas,
+        Some(&reg),
+        DEFAULT_REGISTRY_ORIGIN,
+        true,
+        true,
+        NpmLimits::default(),
+        &TargetPlatform::current(),
+    )
+    .expect("frozen reload must accept the optional range this resolver pinned");
+    assert!(!modified);
+    let again = reloaded.instances().get("dual-range@1.0.0~0").unwrap();
+    assert_eq!(
+        again.optional_dependencies.get(&leaf).map(Option::as_deref),
+        Some(Some("leaf@2.0.0~0"))
+    );
+}
+
+#[test]
+fn optional_root_foreign_platform_is_omitted_before_download() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use vaeljs_npm::{NpmRootRequest, VersionConstraint};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(tmp.path());
+    let mut reg = MockRegistry::new();
+    reg.publish_simple(
+        "@esbuild/linux-riscv64",
+        "0.28.2",
+        true,
+        r#"{"name":"@esbuild/linux-riscv64","version":"0.28.2","os":["linux"],"cpu":["riscv64"],"main":"index.js"}"#,
+        &[("index.js", "module.exports = 1;\n")],
+    );
+    struct Counting {
+        inner: MockRegistry,
+        tarballs: AtomicUsize,
+    }
+    impl NpmRegistry for Counting {
+        fn registry_origin(&self) -> &str {
+            self.inner.registry_origin()
+        }
+        fn fetch_packument(&self, package_name: &PackageName) -> Result<Packument, ResolverError> {
+            self.inner.fetch_packument(package_name)
+        }
+        fn fetch_tarball(
+            &self,
+            tarball_url: &str,
+            integrity: &str,
+        ) -> Result<Vec<u8>, ResolverError> {
+            self.tarballs.fetch_add(1, Ordering::SeqCst);
+            self.inner.fetch_tarball(tarball_url, integrity)
+        }
+    }
+    let wrapped = Counting {
+        inner: reg,
+        tarballs: AtomicUsize::new(0),
+    };
+    let resolver = NpmGraphResolver::new(&wrapped, cas).with_platform(TargetPlatform {
+        os: "linux".to_owned(),
+        cpu: "x64".to_owned(),
+        libc: Some("glibc".to_owned()),
+    });
+    let name = PackageName::parse("@esbuild/linux-riscv64").unwrap();
+    let constraint = VersionConstraint::parse("0.28.2").unwrap();
+    let graph = resolver
+        .resolve_requests(&[NpmRootRequest {
+            name: name.clone(),
+            constraint: constraint.clone(),
+            optional: true,
+        }])
+        .unwrap();
+    assert_eq!(wrapped.tarballs.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        graph.roots().get(&(name.clone(), constraint.to_string())),
+        Some(&None)
+    );
+    let err = resolver
+        .resolve_requests(&[NpmRootRequest {
+            name,
+            constraint,
+            optional: false,
+        }])
+        .unwrap_err();
+    assert!(
+        matches!(err, ResolverError::UnsupportedPlatform { .. }),
+        "required foreign root must fail before download, got {err}"
+    );
+    assert_eq!(
+        wrapped.tarballs.load(Ordering::SeqCst),
+        0,
+        "required foreign root must not fetch a tarball"
+    );
+}
+
+#[test]
+fn npm_alias_dependencies_bind_the_real_package_under_the_alias_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(tmp.path());
+    let mut reg = MockRegistry::new();
+    reg.publish_simple(
+        "react-is",
+        "18.3.1",
+        true,
+        r#"{"name":"react-is","version":"18.3.1","main":"index.js"}"#,
+        &[(
+            "index.js",
+            "module.exports = { isValidElementType: true };\n",
+        )],
+    );
+    reg.publish_simple(
+        "@scope/bar",
+        "1.2.3",
+        true,
+        r#"{"name":"@scope/bar","version":"1.2.3","main":"index.js"}"#,
+        &[("index.js", "module.exports = 2;\n")],
+    );
+    reg.publish_simple(
+        "pretty-format",
+        "30.5.1",
+        true,
+        r#"{"name":"pretty-format","version":"30.5.1","main":"index.js","dependencies":{"react-is-18":"npm:react-is@^18.3.1","scoped-alias":"npm:@scope/bar@1.2.3"}}"#,
+        &[("index.js", "module.exports = require('react-is-18');\n")],
+    );
+    reg.publish_simple(
+        "bad-alias",
+        "1.0.0",
+        true,
+        r#"{"name":"bad-alias","version":"1.0.0","main":"index.js","dependencies":{"foo":"npm:NotAName@1.0.0"}}"#,
+        &[("index.js", "module.exports = 1;\n")],
+    );
+    let resolver = NpmGraphResolver::new(&reg, cas);
+    let spec = NpmSpecifier::parse("npm:pretty-format@30.5.1").unwrap();
+    let graph = resolver.resolve_specifiers(&[spec]).unwrap();
+    let inst = graph.instances().get("pretty-format@30.5.1~0").unwrap();
+    let react = inst
+        .dependencies
+        .get(&PackageName::parse("react-is-18").unwrap())
+        .unwrap();
+    assert!(react.starts_with("react-is@18.3.1"), "{react}");
+    let scoped = inst
+        .dependencies
+        .get(&PackageName::parse("scoped-alias").unwrap())
+        .unwrap();
+    assert!(scoped.starts_with("@scope/bar@1.2.3"), "{scoped}");
+    let bad = NpmSpecifier::parse("npm:bad-alias@1.0.0").unwrap();
+    assert!(resolver.resolve_specifiers(&[bad]).is_err());
+}
+
+#[test]
+fn oversized_native_is_skipped_and_dot_segments_collapse() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(tmp.path());
+    let limits = NpmLimits {
+        max_file_bytes: 60,
+        ..NpmLimits::default()
+    };
+    let ingestor = TarballIngestor::new(cas.clone(), limits);
+    let origin = "https://registry.npmjs.org";
+    let native = vec![b'N'; 64];
+    let (tgz, sri) = build_tgz(&[
+        TarEntrySpec::file(
+            "package/package.json",
+            br#"{"name":"rolldown","version":"1.0.0","main":"index.js"}"#,
+        ),
+        TarEntrySpec::file("package/index.js", b"module.exports = 1;\n"),
+        TarEntrySpec::file("package/rolldown-binding.android-arm64.node", native),
+        TarEntrySpec::file("package/./dist/index.js", b"module.exports = 2;\n"),
+    ]);
+    let tree = ingestor.ingest(origin, &sri, &tgz).unwrap();
+    assert!(tree.is_skipped_native("rolldown-binding.android-arm64.node"));
+    assert!(
+        tree.get_file("rolldown-binding.android-arm64.node")
+            .is_none()
+    );
+    assert!(tree.get_file("dist/index.js").is_some());
+    assert!(tree.get_file("index.js").is_some());
+
+    let js = vec![b'J'; 80];
+    let (too_big, too_big_sri) = build_tgz(&[
+        TarEntrySpec::file(
+            "package/package.json",
+            br#"{"name":"big","version":"1.0.0"}"#,
+        ),
+        TarEntrySpec::file("package/lib/tsc", js),
+    ]);
+    assert!(matches!(
+        ingestor.ingest(origin, &too_big_sri, &too_big),
+        Err(TarballError::FileLimitExceeded { .. })
+    ));
+
+    let (slip, slip_sri) = build_tgz(&[TarEntrySpec::file("package/../evil.js", b"no".to_vec())]);
+    assert!(matches!(
+        ingestor.ingest(origin, &slip_sri, &slip),
+        Err(TarballError::UnsafeEntryPath { .. })
+    ));
 }

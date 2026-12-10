@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 
 use glob::MatchOptions;
 
-use crate::{Error, Exports, MANIFEST_FILE_NAME, Manifest, PackageName};
+use crate::discovery::manifest_in_dir;
+use crate::{Error, Exports, Manifest, PackageName};
 
 /// Maximum number of workspace members accepted by [`Workspace::load`].
 pub const MAX_WORKSPACE_MEMBERS: usize = 256;
@@ -109,14 +110,9 @@ impl Workspace {
         let mut member_order = Vec::with_capacity(member_dirs.len());
 
         for member_dir in member_dirs {
-            let manifest_path = member_dir.join(MANIFEST_FILE_NAME);
-            match std::fs::symlink_metadata(&manifest_path) {
-                Ok(_) => {}
-                Err(err) if err.kind() == ErrorKind::NotFound => {
-                    return Err(Error::MissingMemberManifest);
-                }
-                Err(source) => return Err(Error::Io { source }),
-            }
+            let Some(manifest_path) = manifest_in_dir(&member_dir)? else {
+                return Err(Error::MissingMemberManifest);
+            };
 
             let canonical_manifest = canonicalize_contained(&manifest_path, &root_dir)?;
             let manifest = Manifest::from_path(&canonical_manifest)?;

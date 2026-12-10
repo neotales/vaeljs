@@ -9,6 +9,7 @@
         "buffer",
         "child_process",
         "console",
+        "constants",
         "crypto",
         "diagnostics_channel",
         "events",
@@ -30,6 +31,7 @@
         "url",
         "util",
         "util/types",
+        "v8",
         "zlib",
     ];
     if (hasFsPromises) {

@@ -806,35 +806,33 @@ async function expectDbError(fn, expectedCode, label) {
     return err;
 }
 
-// 1. AST depth > 128 rejected
-let deepAst = { kind: "col", column: "id" };
-for (let i = 0; i < 135; i++) {
-    deepAst = { kind: "not", expr: deepAst };
-}
-const rawToSql = Deno.core.ops.op_vael_db_query_to_sql;
-const deepOutcome = rawToSql("sqlite", {
-    kind: "select",
-    items: [{ kind: "star" }],
-    from: "secrets",
-    where: deepAst,
-}, []);
-if (deepOutcome.ok || deepOutcome.code !== "INVALID_PARAM" || deepOutcome.reason !== "ExpressionTooDeep") {
-    throw new Error(`expected ExpressionTooDeep on deep AST, got ${JSON.stringify(deepOutcome)}`);
+if (typeof globalThis.Deno !== "undefined") {
+    throw new Error("Deno leaked into user code");
 }
 
-// 2. AST node count > 4096 rejected
-const manyItems = [];
-for (let i = 0; i < 4100; i++) {
-    manyItems.push({ kind: "col", column: "id" });
-}
-const wideOutcome = rawToSql("sqlite", {
-    kind: "select",
-    items: manyItems,
-    from: "secrets",
-}, []);
-if (wideOutcome.ok || wideOutcome.code !== "INVALID_PARAM") {
-    throw new Error(`expected INVALID_PARAM on >4096 AST nodes, got ${JSON.stringify(wideOutcome)}`);
-}
+// 1. AST depth > 128 rejected through the public builder. User code cannot
+// reach the compile op directly after `globalThis.Deno` is hidden.
+await expectDbError(
+    () => {
+        db.from("secrets").where((eb) => {
+            let expr = eb.eq("id", 1);
+            for (let i = 0; i < 140; i++) expr = eb.not(expr);
+            return expr;
+        }).toSql("sqlite");
+    },
+    "INVALID_PARAM",
+    "deep where",
+);
+
+// 2. AST node count > 4096 rejected through the public builder.
+const manyCols = new Array(4100).fill("id");
+await expectDbError(
+    () => {
+        db.from("secrets").select(manyCols).toSql("sqlite");
+    },
+    "INVALID_PARAM",
+    "wide select",
+);
 
 // 3. MAX_DB_PARAMS (> 4096) rejected
 const tooManyIds = new Array(4097).fill(1);
@@ -863,16 +861,27 @@ const proxyRow = new Proxy({ id: 2, secret_col: "x" }, {
 await expectDbError(() => db.insertInto("secrets").values(proxyRow).toSql(), "INVALID_PARAM", "proxy in values()");
 if (trapCalled) throw new Error("proxy trap was invoked in values()");
 
-const rawProxyAst = new Proxy({ kind: "select", items: [{ kind: "star" }], from: "secrets" }, {
+trapCalled = false;
+const proxyTable = new Proxy({ name: "secrets" }, {
     get() {
+        trapCalled = true;
+        return "secrets";
+    },
+    getOwnPropertyDescriptor() {
         trapCalled = true;
         return undefined;
     },
+    ownKeys() {
+        trapCalled = true;
+        return ["name"];
+    },
 });
-const proxyAstOutcome = rawToSql("sqlite", rawProxyAst, []);
-if (proxyAstOutcome.ok || proxyAstOutcome.code !== "INVALID_PARAM" || trapCalled) {
-    throw new Error("proxy AST was not rejected without invoking traps");
-}
+await expectDbError(
+    () => { db.from(proxyTable).select("id").toSql("sqlite"); },
+    "INVALID_PARAM",
+    "proxy table ref",
+);
+if (trapCalled) throw new Error("proxy trap was invoked for a table ref");
 
 let getterCalled = false;
 const objWithGetter = {};

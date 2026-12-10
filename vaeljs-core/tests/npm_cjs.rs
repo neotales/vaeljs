@@ -668,32 +668,9 @@ export function tryLocal() {
         project.path(),
         cache.path(),
         r#"
-const ops = Deno.core.ops;
-function denied(result) {
-  return !!(result && result.error === true && String(result.message).includes("access denied"));
+if (typeof globalThis.Deno !== "undefined") {
+  throw new Error("Deno leaked into user code");
 }
-const wrong = "00".repeat(32);
-if (!denied(ops.op_npm_cjs_load(wrong, "npm://registry.npmjs.org/evil/1.0.0/0/probe.js"))) {
-  throw new Error("load token not denied");
-}
-if (!denied(ops.op_npm_cjs_resolve("", "npm://registry.npmjs.org/evil/1.0.0/0/probe.js", "./x"))) {
-  throw new Error("resolve token not denied");
-}
-if (!denied(ops.op_npm_cjs_can_create_require("nope", "/etc/passwd"))) {
-  throw new Error("gate token not denied");
-}
-if (!denied(ops.op_npm_cjs_allow_facade(wrong, "npm://registry.npmjs.org/evil/1.0.0/0/probe.js"))) {
-  throw new Error("facade token not denied");
-}
-let missingFailed = false;
-try {
-  const missing = ops.op_npm_cjs_load("npm://x");
-  missingFailed = denied(missing);
-} catch (_err) {
-  missingFailed = true;
-}
-if (!missingFailed) throw new Error("missing token did not fail");
-if (typeof ops.op_npm_cjs_runtime === "function") throw new Error("runtime op published");
 const probe = await import("npm:evil@1.0.0/probe.js");
 if (probe.keys !== "requireNpm") throw new Error("runtime exports " + probe.keys);
 if (typeof probe.tryUnminted !== "function") throw new Error("missing try");

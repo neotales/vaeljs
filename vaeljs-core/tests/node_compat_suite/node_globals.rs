@@ -26,6 +26,7 @@ const ABSENT: &[&str] = &[
     "global",
     "performance",
     "ReadableStream",
+    "structuredClone",
 ];
 
 fn assert_absent(source_prefix: &str) -> String {
@@ -66,6 +67,22 @@ if (signal.aborted !== false) throw new Error("aborted immediately");
         "AbortSignal.timeout(60000) took {:?}",
         start.elapsed()
     );
+}
+
+#[test]
+fn deno_namespace_is_hidden_from_user_code() {
+    let script = r#"
+import process from "node:process";
+if (typeof globalThis.Deno !== "undefined") throw new Error("Deno leaked");
+const argv = globalThis.Deno ? globalThis.Deno.args : process.argv;
+if (!Array.isArray(argv)) throw new Error("argv is not an array");
+function hasFlag(flag, args = globalThis.Deno ? globalThis.Deno.args : process.argv) {
+  return args.indexOf(flag);
+}
+if (typeof hasFlag("no-color") !== "number") throw new Error("hasFlag");
+"#;
+    run(RuntimeOptions::new(), script).expect("default hides Deno");
+    run(RuntimeOptions::new().with_node_globals(true), script).expect("node-globals hides Deno");
 }
 
 #[test]

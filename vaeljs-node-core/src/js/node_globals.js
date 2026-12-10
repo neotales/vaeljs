@@ -955,4 +955,422 @@ function installNodeGlobals(nodeModules) {
     defineGlobal("EventTarget", EventTarget, false);
     defineGlobal("AbortSignal", AbortSignal, false);
     defineGlobal("AbortController", AbortController, false);
+
+    const STRUCTURED_CLONE_MAX_DEPTH = 100;
+    const STRUCTURED_CLONE_MAX_NODES = 65536;
+    const STRUCTURED_CLONE_MAX_BYTES = 64 * 1024 * 1024;
+    // Capture primordials at install time so a later monkey-patch of
+    // Map/Set.forEach, Object.keys, or ArrayBuffer.transfer cannot hijack cloning.
+    const mapForEach = Function.prototype.call.bind(Map.prototype.forEach);
+    const setForEach = Function.prototype.call.bind(Set.prototype.forEach);
+    const objectKeys = Object.keys;
+    const reflectOwnKeys = Reflect.ownKeys;
+    const defineProperty = Object.defineProperty;
+    const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+    const arrayBufferTransfer = typeof ArrayBuffer === "function"
+        && typeof ArrayBuffer.prototype.transfer === "function"
+        ? Function.prototype.call.bind(ArrayBuffer.prototype.transfer)
+        : null;
+    const TYPED_ARRAY_CTORS = [
+        "Int8Array",
+        "Uint8Array",
+        "Uint8ClampedArray",
+        "Int16Array",
+        "Uint16Array",
+        "Int32Array",
+        "Uint32Array",
+        "Float32Array",
+        "Float64Array",
+        "BigInt64Array",
+        "BigUint64Array",
+    ];
+
+    function dataCloneError(message) {
+        const err = new DomExceptionCtor(message, "DataCloneError");
+        if (typeof err.code !== "number") {
+            try {
+                Object.defineProperty(err, "code", { value: 25, configurable: true });
+            } catch (_ignored) {
+                err.code = 25;
+            }
+        }
+        return err;
+    }
+
+    function isTypedArrayView(value) {
+        if (value === null || typeof value !== "object") return false;
+        const tag = Object.prototype.toString.call(value);
+        for (let i = 0; i < TYPED_ARRAY_CTORS.length; i++) {
+            if (tag === "[object " + TYPED_ARRAY_CTORS[i] + "]") return true;
+        }
+        return false;
+    }
+
+    function chargeNode(budget) {
+        budget.nodes += 1;
+        if (budget.nodes > STRUCTURED_CLONE_MAX_NODES) {
+            throw dataCloneError("structuredClone exceeded maximum object count");
+        }
+    }
+
+    function chargeBytes(budget, n) {
+        const size = typeof n === "number" && n > 0 ? n : 0;
+        budget.bytes += size;
+        if (budget.bytes > STRUCTURED_CLONE_MAX_BYTES) {
+            throw new RangeError("structuredClone exceeded maximum cloned size");
+        }
+    }
+
+    function isDetachedBuffer(buf) {
+        if (buf && buf.detached === true) return true;
+        try {
+            new Uint8Array(buf, 0, 0);
+            return false;
+        } catch (_err) {
+            return true;
+        }
+    }
+
+    function defineData(target, key, value) {
+        defineProperty(target, key, {
+            value: value,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+        });
+    }
+
+    function cloneBufferView(value) {
+        const Ctor = value.constructor;
+        const copy = new Uint8Array(value.byteLength);
+        copy.set(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+        if (typeof Ctor === "function") {
+            try {
+                return new Ctor(copy.buffer, copy.byteOffset, value.length);
+            } catch (_ignored) {
+                return new Uint8Array(copy);
+            }
+        }
+        return new Uint8Array(copy);
+    }
+
+    function makePlaceholder(kind, source, extra) {
+        const placeholder = Object.create(null);
+        placeholder.kind = kind;
+        placeholder.source = source;
+        if (extra) {
+            placeholder.ctor = extra.ctor;
+            placeholder.offset = extra.offset;
+            placeholder.length = extra.length;
+        }
+        return placeholder;
+    }
+
+    function structuredCloneValue(value, seen, depth, transferSet, placeholders, budget) {
+        if (depth > STRUCTURED_CLONE_MAX_DEPTH) {
+            throw dataCloneError("structuredClone exceeded maximum depth");
+        }
+        if (value === null || value === undefined) return value;
+        const t = typeof value;
+        if (t === "boolean" || t === "number" || t === "string" || t === "bigint") return value;
+        if (t === "function" || t === "symbol") {
+            throw dataCloneError("structuredClone cannot clone " + t);
+        }
+        if (t !== "object") {
+            throw dataCloneError("structuredClone cannot clone " + t);
+        }
+        if (seen.has(value)) return seen.get(value);
+
+        if (typeof ArrayBuffer === "function" && value instanceof ArrayBuffer) {
+            chargeNode(budget);
+            chargeBytes(budget, value.byteLength);
+            if (transferSet.has(value)) {
+                const placeholder = makePlaceholder("buffer", value);
+                placeholders.add(placeholder);
+                seen.set(value, placeholder);
+                return placeholder;
+            }
+            const copy = value.slice(0);
+            seen.set(value, copy);
+            return copy;
+        }
+        if (typeof SharedArrayBuffer === "function" && value instanceof SharedArrayBuffer) {
+            throw dataCloneError("SharedArrayBuffer cannot be cloned");
+        }
+        if (value instanceof Date) {
+            chargeNode(budget);
+            const copy = new Date(value.getTime());
+            seen.set(value, copy);
+            return copy;
+        }
+        if (value instanceof RegExp) {
+            chargeNode(budget);
+            const copy = new RegExp(value.source, value.flags);
+            copy.lastIndex = value.lastIndex;
+            seen.set(value, copy);
+            return copy;
+        }
+        if (typeof Blob === "function" && value instanceof Blob) {
+            chargeNode(budget);
+            chargeBytes(budget, value.size);
+            const copy = value.slice(0, value.size, value.type);
+            seen.set(value, copy);
+            return copy;
+        }
+        if (typeof DomExceptionCtor === "function" && value instanceof DomExceptionCtor) {
+            chargeNode(budget);
+            const copy = new DomExceptionCtor(value.message, value.name);
+            seen.set(value, copy);
+            return copy;
+        }
+        if (value instanceof Error) {
+            chargeNode(budget);
+            const copy = new value.constructor(value.message);
+            copy.name = value.name;
+            if (value.code !== undefined) copy.code = value.code;
+            seen.set(value, copy);
+            return copy;
+        }
+        if (typeof DataView === "function" && value instanceof DataView) {
+            chargeNode(budget);
+            chargeBytes(budget, value.byteLength);
+            if (transferSet.has(value.buffer)) {
+                const placeholder = makePlaceholder("dataview", value.buffer, {
+                    offset: value.byteOffset,
+                    length: value.byteLength,
+                });
+                placeholders.add(placeholder);
+                seen.set(value, placeholder);
+                return placeholder;
+            }
+            const bytes = new Uint8Array(value.byteLength);
+            bytes.set(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+            const copy = new DataView(bytes.buffer);
+            seen.set(value, copy);
+            return copy;
+        }
+        const bufferCtor = globalThis.Buffer;
+        if (typeof bufferCtor === "function" && value instanceof bufferCtor) {
+            chargeNode(budget);
+            chargeBytes(budget, value.byteLength);
+            if (value.buffer && transferSet.has(value.buffer)) {
+                const placeholder = makePlaceholder("buffer-view", value.buffer, {
+                    ctor: bufferCtor,
+                    offset: value.byteOffset,
+                    length: value.length,
+                });
+                placeholders.add(placeholder);
+                seen.set(value, placeholder);
+                return placeholder;
+            }
+            const copy = bufferCtor.from(value);
+            seen.set(value, copy);
+            return copy;
+        }
+        if (isTypedArrayView(value)) {
+            chargeNode(budget);
+            chargeBytes(budget, value.byteLength);
+            if (value.buffer && transferSet.has(value.buffer)) {
+                const placeholder = makePlaceholder("typed", value.buffer, {
+                    ctor: value.constructor,
+                    offset: value.byteOffset,
+                    length: value.length,
+                });
+                placeholders.add(placeholder);
+                seen.set(value, placeholder);
+                return placeholder;
+            }
+            const copy = cloneBufferView(value);
+            seen.set(value, copy);
+            return copy;
+        }
+        if (value instanceof Map) {
+            chargeNode(budget);
+            const copy = new Map();
+            seen.set(value, copy);
+            mapForEach(value, (entryValue, entryKey) => {
+                copy.set(
+                    structuredCloneValue(entryKey, seen, depth + 1, transferSet, placeholders, budget),
+                    structuredCloneValue(entryValue, seen, depth + 1, transferSet, placeholders, budget),
+                );
+            });
+            return copy;
+        }
+        if (value instanceof Set) {
+            chargeNode(budget);
+            const copy = new Set();
+            seen.set(value, copy);
+            setForEach(value, (entry) => {
+                copy.add(structuredCloneValue(entry, seen, depth + 1, transferSet, placeholders, budget));
+            });
+            return copy;
+        }
+        if (typeof WeakMap === "function" && value instanceof WeakMap) {
+            throw dataCloneError("WeakMap cannot be cloned");
+        }
+        if (typeof WeakSet === "function" && value instanceof WeakSet) {
+            throw dataCloneError("WeakSet cannot be cloned");
+        }
+        if (Array.isArray(value)) {
+            chargeNode(budget);
+            const copy = new Array(value.length);
+            seen.set(value, copy);
+            for (let i = 0; i < value.length; i++) {
+                if (i in value) {
+                    copy[i] = structuredCloneValue(value[i], seen, depth + 1, transferSet, placeholders, budget);
+                }
+            }
+            return copy;
+        }
+        const proto = Object.getPrototypeOf(value);
+        if (proto !== Object.prototype && proto !== null) {
+            throw dataCloneError("structuredClone cannot clone this object");
+        }
+        chargeNode(budget);
+        const copy = {};
+        seen.set(value, copy);
+        // Own enumerable "__proto__" must stay a data property. Assignment would
+        // invoke Object.prototype's setter and change the clone's prototype.
+        // Enumerate with the captured Reflect.ownKeys so a replaced Object.keys
+        // cannot hide or inject keys.
+        const own = reflectOwnKeys(value);
+        for (let i = 0; i < own.length; i++) {
+            const key = own[i];
+            if (typeof key !== "string") continue;
+            const desc = getOwnPropertyDescriptor(value, key);
+            if (!desc || desc.enumerable === false) continue;
+            defineData(
+                copy,
+                key,
+                structuredCloneValue(value[key], seen, depth + 1, transferSet, placeholders, budget),
+            );
+        }
+        return copy;
+    }
+
+    function validateTransferList(options) {
+        const transferSet = new Set();
+        if (options === undefined || options === null) return transferSet;
+        if (typeof options !== "object") {
+            throw new TypeError("options must be an object");
+        }
+        if (!hasOwn.call(options, "transfer") || options.transfer === undefined) return transferSet;
+        const list = options.transfer;
+        if (list === null || typeof list[Symbol.iterator] !== "function") {
+            throw dataCloneError("options.transfer must be an iterable of ArrayBuffer");
+        }
+        let sawItem = false;
+        for (const item of list) {
+            sawItem = true;
+            if (!arrayBufferTransfer) {
+                throw dataCloneError("ArrayBuffer.prototype.transfer is not available");
+            }
+            if (typeof ArrayBuffer !== "function" || !(item instanceof ArrayBuffer)) {
+                throw dataCloneError("options.transfer contains a non-ArrayBuffer");
+            }
+            if (isDetachedBuffer(item)) {
+                throw dataCloneError("options.transfer contains a detached ArrayBuffer");
+            }
+            if (transferSet.has(item)) {
+                throw dataCloneError("options.transfer contains a duplicate ArrayBuffer");
+            }
+            transferSet.add(item);
+        }
+        if (sawItem && !arrayBufferTransfer) {
+            throw dataCloneError("ArrayBuffer.prototype.transfer is not available");
+        }
+        return transferSet;
+    }
+
+    function materializePlaceholder(placeholder, moved) {
+        if (placeholder.kind === "buffer") return moved;
+        if (placeholder.kind === "dataview") {
+            return new DataView(moved, placeholder.offset, placeholder.length);
+        }
+        const Ctor = placeholder.ctor;
+        if (typeof Ctor === "function") {
+            try {
+                return new Ctor(moved, placeholder.offset, placeholder.length);
+            } catch (_ignored) {
+                if (placeholder.kind === "buffer-view" && typeof Ctor.from === "function") {
+                    return Ctor.from(new Uint8Array(moved, placeholder.offset, placeholder.length));
+                }
+            }
+        }
+        return new Uint8Array(moved, placeholder.offset, placeholder.length);
+    }
+
+    function rewritePlaceholders(value, placeholders, movedBySource, seen) {
+        if (value === null || value === undefined || typeof value !== "object") return value;
+        if (placeholders.has(value)) {
+            const moved = movedBySource.get(value.source);
+            return materializePlaceholder(value, moved);
+        }
+        if (seen.has(value)) return value;
+        seen.add(value);
+        if (value instanceof Map) {
+            const entries = [];
+            mapForEach(value, (entryValue, entryKey) => {
+                entries.push([entryKey, entryValue]);
+            });
+            value.clear();
+            for (let i = 0; i < entries.length; i++) {
+                value.set(
+                    rewritePlaceholders(entries[i][0], placeholders, movedBySource, seen),
+                    rewritePlaceholders(entries[i][1], placeholders, movedBySource, seen),
+                );
+            }
+            return value;
+        }
+        if (value instanceof Set) {
+            const entries = [];
+            setForEach(value, (entry) => {
+                entries.push(entry);
+            });
+            value.clear();
+            for (let i = 0; i < entries.length; i++) {
+                value.add(rewritePlaceholders(entries[i], placeholders, movedBySource, seen));
+            }
+            return value;
+        }
+        if (Array.isArray(value)) {
+            for (let i = 0; i < value.length; i++) {
+                if (i in value) {
+                    value[i] = rewritePlaceholders(value[i], placeholders, movedBySource, seen);
+                }
+            }
+            return value;
+        }
+        if (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) {
+            const keys = objectKeys(value);
+            for (let i = 0; i < keys.length; i++) {
+                const key = keys[i];
+                const desc = getOwnPropertyDescriptor(value, key);
+                if (!desc || !hasOwn.call(desc, "value")) continue;
+                defineData(value, key, rewritePlaceholders(desc.value, placeholders, movedBySource, seen));
+            }
+        }
+        return value;
+    }
+
+    function commitTransfers(transferSet, placeholders, cloned) {
+        const movedBySource = new Map();
+        transferSet.forEach((buf) => {
+            movedBySource.set(buf, arrayBufferTransfer(buf));
+        });
+        return rewritePlaceholders(cloned, placeholders, movedBySource, new Set());
+    }
+
+    function structuredClone(value, options) {
+        // Validate the transfer list first. Detach only after the clone succeeds,
+        // so a DataCloneError leaves every source buffer intact.
+        const transferSet = validateTransferList(options);
+        const placeholders = new Set();
+        const budget = { nodes: 0, bytes: 0 };
+        const cloned = structuredCloneValue(value, new Map(), 0, transferSet, placeholders, budget);
+        if (transferSet.size === 0) return cloned;
+        return commitTransfers(transferSet, placeholders, cloned);
+    }
+
+    defineGlobal("structuredClone", structuredClone, true);
 }

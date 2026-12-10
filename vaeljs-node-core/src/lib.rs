@@ -17,12 +17,12 @@
 //! * [`url`]: Hardened `file:` URL to local path conversion and formatting.
 //! * [`buffer`]: Bounded encoding and decoding for `utf8`, `hex`, `base64`,
 //!   `base64url`, `latin1`, `ascii`, and `utf16le`.
-//! * [`zlib`]: Bounded gzip/deflate/deflate-raw/unzip/Brotli compression, incremental
+//! * [`zlib`]: Bounded gzip/deflate/deflate-raw/unzip/Brotli/Zstd compression, incremental
 //!   streams, and IEEE CRC-32 checksums (`crc32`).
 //! * [`tty`]: Standard I/O terminal detection (`isatty`).
 //! * [`net`]: Strict IPv4/IPv6 parsing, CIDR/`BlockList` containment helpers, and
 //!   bounded RFC 1035 DNS wire-format query/response codecs.
-//! * [`canonical`]: Supported `node:*` module lists (39 V8 / 30 Lite) and bare-name guard.
+//! * [`canonical`]: Supported `node:*` module lists (41 V8 / 32 Lite) and bare-name guard.
 //! * [`fs`] and [`crypto`]: Direct re-exports of [`vaeljs_std::fs`] and
 //!   [`vaeljs_std::crypto`] for `node:fs`, `node:fs/promises`, and `node:crypto`.
 //!

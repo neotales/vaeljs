@@ -32,7 +32,7 @@ strictEqual(typeof timersPromisesMod.setTimeout, "function");
     let timers_dyn = if cfg!(feature = "timers") {
         r#"
 all.push("node:timers", "node:timers/promises");
-strictEqual(all.length, 30);
+strictEqual(all.length, 32);
 "#
     } else {
         r#"
@@ -138,6 +138,8 @@ const all = [
 ];
 // Note: node:console also imports cleanly via dynamic import
 all.push("node:console");
+all.push("node:constants");
+all.push("node:v8");
 {timers_dyn}
 for (const spec of all) {{
     const ns = await import(spec);

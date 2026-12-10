@@ -13,7 +13,8 @@ use vaeljs_lite_core::NpmOptions;
 use vaeljs_lite_core::RemoteOptions;
 use vaeljs_lite_core::{Error, ImportResolver, Runtime, RuntimeOptions, TestReport};
 use vaeljs_manifest::{
-    DiscoveredManifest, MAX_DISCOVERY_DEPTH, Manifest, Workspace, discover_manifest,
+    DiscoveredManifest, MANIFEST_FILE_NAMES, MAX_DISCOVERY_DEPTH, Manifest, Workspace,
+    discover_manifest,
 };
 
 mod add_install_cli;
@@ -1313,7 +1314,21 @@ impl LoadedConfig {
     }
 }
 
+/// Rejects `--config` names other than `vael.jsonc` and `vael.json`.
+///
+/// The path is not included in the error. `package.json` stays legal only for
+/// `add` and `install`.
+pub(crate) fn require_manifest_file_name(path: &Path) -> Result<(), String> {
+    let name = path.file_name().and_then(|name| name.to_str());
+    if name.is_some_and(|name| MANIFEST_FILE_NAMES.contains(&name)) {
+        Ok(())
+    } else {
+        Err("`--config` must name vael.jsonc or vael.json".to_string())
+    }
+}
+
 fn load_explicit_config(path: &Path) -> Result<LoadedConfig, String> {
+    require_manifest_file_name(path)?;
     let manifest = Manifest::from_path(path)
         .map_err(|err| format!("cannot load manifest `{}`: {err}", path.display()))?;
     let canonical = std::fs::canonicalize(path)
@@ -1810,15 +1825,15 @@ Usage:
 Subcommands:
 {add_install_lines}  test <file-or-glob>... — run test files
   types [--profile <lite|v8>] [--out-dir <dir>] — emit .d.ts declarations
-  tasks [name] [args...] — list or run vael.jsonc tasks
+  tasks [name] [args...] — list or run project tasks
 
 Options:
   -e, --eval <code>    evaluate code instead of a file
 {remote_options}  --no-node-compat     disable built-in node:* compatibility modules
   --node-globals       install Node.js globals on globalThis (default: off)
   --no-node-globals    force Node.js globals off, overriding VAELJS_NODE_GLOBALS
-  --config <path>      use an explicit vael.jsonc manifest
-  --no-config          disable vael.jsonc discovery
+  --config <path>      use an explicit vael.jsonc or vael.json
+  --no-config          disable vael.jsonc and vael.json discovery
   -h, --help           show this help
   -V, --version        show the version
   --                   end option parsing

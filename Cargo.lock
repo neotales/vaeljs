@@ -5145,6 +5145,7 @@ dependencies = [
  "neotales-env",
  "neotales-exec",
  "neotales-exec-script",
+ "serde_json",
  "sha2",
  "tempfile",
  "vaeljs-dts",
@@ -5248,6 +5249,7 @@ dependencies = [
  "thiserror",
  "url",
  "vaeljs-std",
+ "zstd",
 ]
 
 [[package]]

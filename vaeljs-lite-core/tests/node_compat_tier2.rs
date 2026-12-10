@@ -134,6 +134,8 @@ const supported = [
     "node:buffer",
     "node:child_process",
     "node:console",
+    "node:constants",
+    "node:v8",
     "node:crypto",
     "node:diagnostics_channel",
     "node:events",
@@ -320,11 +322,11 @@ fn node_module_exports_and_find_package_json() {
     let expected_pkg = escape_js_str(&pkg_json);
     let entry_str = escape_js_str(&entry_file);
 
-    let expected_builtin_count = if cfg!(feature = "timers") { 30 } else { 28 };
+    let expected_builtin_count = if cfg!(feature = "timers") { 32 } else { 30 };
     let expected_builtins = if cfg!(feature = "timers") {
-        r#"["fs", "fs/promises", "path", "console", "diagnostics_channel", "perf_hooks", "timers", "timers/promises", "tty", "module"]"#
+        r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "timers", "timers/promises", "tty", "module", "v8"]"#
     } else {
-        r#"["fs", "fs/promises", "path", "console", "diagnostics_channel", "perf_hooks", "tty", "module"]"#
+        r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "tty", "module", "v8"]"#
     };
     let rejected_timers = if cfg!(feature = "timers") {
         ""

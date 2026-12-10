@@ -384,6 +384,65 @@ declare module "node:async_hooks" {
   export function triggerAsyncId(): number;
 
   /**
+   * Callbacks accepted by `createHook`.
+   *
+   */
+  export interface HookCallbacks {
+    init?: (asyncId: number, type: string, triggerAsyncId: number, resource: object) => void;
+    before?: (asyncId: number) => void;
+    after?: (asyncId: number) => void;
+    destroy?: (asyncId: number) => void;
+    promiseResolve?: (asyncId: number) => void;
+  }
+
+  /**
+   * Hook handle returned by `createHook`.
+   *
+   */
+  export interface AsyncHook {
+    /**
+     * Enable the hook.
+     *
+     * @returns This hook, for chaining.
+     * @example
+     * ```ts
+     * import { createHook } from "node:async_hooks";
+     *
+     * const hook = createHook({ init() {} }).enable();
+     * hook.disable();
+     * ```
+     */
+    enable(): this;
+    /**
+     * Disable the hook.
+     *
+     * @returns This hook, for chaining.
+     * @example
+     * ```ts
+     * import { createHook } from "node:async_hooks";
+     *
+     * createHook({ destroy() {} }).enable().disable();
+     * ```
+     */
+    disable(): this;
+  }
+
+  /**
+   * Create an async hook. Lifecycle callbacks are validated and then no-ops.
+   *
+   * @param callbacks Hook callbacks. Each present field must be a function.
+   * @returns Hook with `enable()` and `disable()`.
+   * @example
+   * ```ts
+   * import { createHook } from "node:async_hooks";
+   *
+   * const hook = createHook({ init() {}, destroy() {} });
+   * hook.enable().disable();
+   * ```
+   */
+  export function createHook(callbacks: HookCallbacks): AsyncHook;
+
+  /**
    * Default export mirroring `node:async_hooks` named exports.
    *
    * @since 0.0.0-alpha.2
@@ -397,6 +456,8 @@ declare module "node:async_hooks" {
     executionAsyncId: typeof executionAsyncId;
     /** Return triggering async ID. @since 0.0.0-alpha.2 */
     triggerAsyncId: typeof triggerAsyncId;
+    /** Create an async hook. */
+    createHook: typeof createHook;
   };
   /**
    * Default export object providing the `node:async_hooks` API.

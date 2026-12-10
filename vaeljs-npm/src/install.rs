@@ -20,8 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use vaeljs_manifest::{
-    DiscoveredManifest, GithubPackageSpecifier, Manifest, NormalizedSpecifier,
-    PackageName as ManifestPackageName, discover_manifest, edit_string_member,
+    DiscoveredManifest, GithubPackageSpecifier, MANIFEST_FILE_NAME, MANIFEST_FILE_NAMES,
+    MANIFEST_JSON_FILE_NAME, Manifest, NormalizedSpecifier, PackageName as ManifestPackageName,
+    discover_manifest, edit_string_member,
 };
 use vaeljs_remote::jsr::{PackageId as JsrPackageId, Specifier as JsrSpecifier};
 
@@ -44,8 +45,10 @@ use crate::specifier::{NpmSpecifier, PackageName};
 use crate::tarball::NpmLimits;
 use crate::workspace_install::{LockHome, classify_lock_home};
 
-const MANIFEST_FILE: &str = "vael.jsonc";
 const PACKAGE_JSON: &str = "package.json";
+/// Same nofollow refusal [`vaeljs_manifest::discover_manifest`] surfaces.
+const MANIFEST_NOT_REGULAR: &str =
+    "could not read the manifest: manifest path is not a regular file";
 
 static WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -80,9 +83,10 @@ impl InstallFailure {
 pub struct AddOptions {
     /// Directory the command was run from.
     pub cwd: PathBuf,
-    /// Explicit `--config` path. Must be named `vael.jsonc` or `package.json`.
+    /// Explicit `--config` path. Must be named `vael.jsonc`, `vael.json`, or `package.json`.
     pub config: Option<PathBuf>,
-    /// Import-map key override. Valid only for `vael.jsonc`.
+    /// Import-map key override. Valid for `vael.jsonc` and `vael.json`.
+    /// Rejected for `package.json`.
     pub name: Option<String>,
     /// Package name used only when creating `vael.jsonc`.
     pub package_name: Option<String>,
@@ -100,7 +104,7 @@ pub struct AddOptions {
 pub struct InstallOptions {
     /// Directory the command was run from.
     pub cwd: PathBuf,
-    /// Explicit `--config` path.
+    /// Explicit `--config` path. Must be named `vael.jsonc`, `vael.json`, or `package.json`.
     pub config: Option<PathBuf>,
     /// Refuse missing pins and do not write `vael.lock`.
     pub frozen_lockfile: bool,
@@ -362,13 +366,11 @@ where
     let mut requests = loaded.requests.clone();
     for add in &github_adds {
         for (name, range) in &add.npm_dependencies {
-            let package =
-                PackageName::parse(name).map_err(|err| InstallFailure::Runtime(err.to_string()))?;
-            let constraint = VersionConstraint::parse(range)
+            let spec = crate::resolver::parse_dependency_spec(name, range)
                 .map_err(|err| InstallFailure::Runtime(err.to_string()))?;
             requests.push(NpmRootRequest {
-                name: package,
-                constraint,
+                name: spec.fetch_name,
+                constraint: spec.constraint,
                 optional: false,
             });
         }
@@ -576,16 +578,16 @@ fn load_install_inputs(options: &InstallOptions) -> Result<InstallInputs, Instal
         });
     }
     for (name, range, optional) in &package_requests {
-        let package = PackageName::parse(name).map_err(|err| usage(err.to_string()))?;
-        let constraint = VersionConstraint::parse(range).map_err(|err| usage(err.to_string()))?;
-        let id = format!("{package}@{constraint}");
+        let spec = crate::resolver::parse_dependency_spec(name, range)
+            .map_err(|err| usage(err.to_string()))?;
+        let id = format!("{}@{}", spec.fetch_name, spec.constraint);
         if seen.contains_key(&id) {
             continue;
         }
         seen.insert(id, range.clone());
         requests.push(NpmRootRequest {
-            name: package,
-            constraint,
+            name: spec.fetch_name,
+            constraint: spec.constraint,
             optional: *optional,
         });
     }
@@ -674,8 +676,7 @@ fn standalone_config_layout(
             (Some(config.to_path_buf()), package)
         }
         ManifestKind::PackageJson => {
-            let sibling = dir.join(MANIFEST_FILE);
-            let vael = sibling.is_file().then_some(sibling);
+            let vael = existing_vael_manifest(dir)?;
             (vael, Some(config.to_path_buf()))
         }
     };
@@ -686,22 +687,30 @@ fn standalone_config_layout(
     })
 }
 
+/// Appends `deps` to `out` as `(name, range, optional)`.
+///
+/// A later `optionalDependencies` pass (`optional == true`) replaces an
+/// existing entry, including a different range. npm's optional map overrides
+/// `dependencies`; the optional flag and range both win. A required pass keeps
+/// the first range and errors when another required map names the same key
+/// with a different range.
 fn push_package_deps(
     out: &mut Vec<(String, String, bool)>,
     deps: &BTreeMap<String, String>,
     optional: bool,
 ) -> Result<(), InstallFailure> {
     for (name, range) in deps {
-        if let Some((existing, _, _)) = out.iter().find(|(n, _, _)| n == name) {
-            let _ = existing;
-            if out.iter().any(|(n, r, _)| n == name && r != range) {
+        if let Some(index) = out.iter().position(|(n, _, _)| n == name) {
+            if optional {
+                out[index] = (name.clone(), range.clone(), true);
+            } else if out[index].1 != *range {
                 return Err(usage(format!(
                     "package.json key `{name}` was requested twice with different targets"
                 )));
             }
-            continue;
+        } else {
+            out.push((name.clone(), range.clone(), optional));
         }
-        out.push((name.clone(), range.clone(), optional));
     }
     Ok(())
 }
@@ -746,10 +755,35 @@ enum ManifestKind {
 
 fn file_kind(path: &Path) -> Result<ManifestKind, InstallFailure> {
     match path.file_name().and_then(|name| name.to_str()) {
-        Some(MANIFEST_FILE) => Ok(ManifestKind::Vael),
+        Some(name) if MANIFEST_FILE_NAMES.contains(&name) => Ok(ManifestKind::Vael),
         Some(PACKAGE_JSON) => Ok(ManifestKind::PackageJson),
-        _ => Err(usage("`--config` must name vael.jsonc or package.json")),
+        _ => Err(usage(
+            "`--config` must name vael.jsonc, vael.json, or package.json",
+        )),
     }
+}
+
+/// A regular `vael.jsonc`, or `vael.json` when `vael.jsonc` is absent.
+///
+/// A present name that is not a regular file fails closed with the same
+/// nofollow error discovery uses. It is not replaced by the other filename.
+/// Symlinks are not followed. `vael.jsonc` wins when both names are regular files.
+fn existing_vael_manifest(dir: &Path) -> Result<Option<PathBuf>, InstallFailure> {
+    for name in MANIFEST_FILE_NAMES {
+        let path = dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => return Ok(Some(path)),
+            Ok(_) => return Err(usage(MANIFEST_NOT_REGULAR)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(usage("could not read the manifest")),
+        }
+    }
+    Ok(None)
+}
+
+/// `vael.json` edits must stay valid JSON. Comments are preserved only in `vael.jsonc`.
+fn manifest_allows_comments(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str()) != Some(MANIFEST_JSON_FILE_NAME)
 }
 
 struct ParsedAdd {
@@ -957,7 +991,7 @@ fn select_add_target(options: &AddOptions) -> Result<ManifestTarget, InstallFail
         default_package_name(&options.cwd)?
     };
     Ok(ManifestTarget::CreateVael {
-        path: options.cwd.join(MANIFEST_FILE),
+        path: options.cwd.join(MANIFEST_FILE_NAME),
         name,
     })
 }
@@ -1188,13 +1222,11 @@ fn resolve_graph<R: NpmRegistry + ?Sized>(
     }
     for add in github {
         for (name, range) in &add.npm_dependencies {
-            let package =
-                PackageName::parse(name).map_err(|err| InstallFailure::Runtime(err.to_string()))?;
-            let constraint = VersionConstraint::parse(range)
+            let spec = crate::resolver::parse_dependency_spec(name, range)
                 .map_err(|err| InstallFailure::Runtime(err.to_string()))?;
             requests.push(NpmRootRequest {
-                name: package,
-                constraint,
+                name: spec.fetch_name,
+                constraint: spec.constraint,
                 optional: false,
             });
         }
@@ -1356,6 +1388,7 @@ fn write_manifest(
             write_if_unchanged(path, None, &body)
         }
         ManifestTarget::Vael { path, text } => {
+            let allow_comments = manifest_allows_comments(path);
             let mut current = text.clone();
             for add in adds {
                 current = edit_string_member(
@@ -1363,7 +1396,7 @@ fn write_manifest(
                     &["imports"],
                     &add.import_key,
                     &add.stored_value,
-                    true,
+                    allow_comments,
                 )
                 .map_err(|err| usage(err.to_string()))?;
             }
@@ -1373,7 +1406,7 @@ fn write_manifest(
                     &["imports"],
                     &add.import_key,
                     &add.stored_value,
-                    true,
+                    allow_comments,
                 )
                 .map_err(|err| usage(err.to_string()))?;
             }
@@ -1383,7 +1416,7 @@ fn write_manifest(
                     &["imports"],
                     &add.import_key,
                     &add.stored_value,
-                    true,
+                    allow_comments,
                 )
                 .map_err(|err| usage(err.to_string()))?;
             }
@@ -2234,18 +2267,38 @@ fn fill_github_npm_keys(adds: &mut [GithubAdd], lockfile: &Lockfile) -> Result<(
     for add in adds {
         let mut npm = BTreeMap::new();
         for (name, range) in &add.npm_dependencies {
-            let spec_key = format!("{name}@{range}");
-            let pkg_key = lockfile.specifiers.get(&spec_key).cloned().ok_or_else(|| {
+            let (bind_name, pkg_key) = github_npm_pin(name, range, lockfile).ok_or_else(|| {
                 InstallFailure::Runtime(format!(
-                    "npm dependency `{spec_key}` of `{}` was not pinned",
+                    "npm dependency `{name}@{range}` of `{}` was not pinned",
                     add.stored_value
                 ))
             })?;
-            npm.insert(name.clone(), pkg_key);
+            npm.insert(bind_name, pkg_key);
         }
         add.npm_dependencies = npm.into_iter().collect();
     }
     Ok(())
+}
+
+/// Resolves a GitHub npm dependency to the lockfile package key the resolver
+/// recorded.
+///
+/// `npm:react-is@^18.3.1` is fetched as `react-is` and pinned under
+/// `react-is@^18.3.1`, not under the alias object key. The returned bind name
+/// is the object key (`react-is-18`), which is what `dependencies.npm` stores.
+/// After [`fill_github_npm_keys`] the second field is already a package key;
+/// that form is accepted so a later record does not look the pin up twice.
+fn github_npm_pin(name: &str, range: &str, lockfile: &Lockfile) -> Option<(String, String)> {
+    if let Ok(spec) = crate::resolver::parse_dependency_spec(name, range) {
+        let spec_key = format!("{}@{}", spec.fetch_name, spec.constraint);
+        if let Some(pkg_key) = lockfile.specifiers.get(&spec_key) {
+            return Some((spec.bind_name.to_string(), pkg_key.clone()));
+        }
+    }
+    if lockfile.packages.contains_key(range) {
+        return Some((name.to_owned(), range.to_owned()));
+    }
+    None
 }
 
 fn record_github_adds(lockfile: &mut Lockfile, adds: &[GithubAdd]) -> Result<(), InstallFailure> {
@@ -2258,11 +2311,8 @@ fn record_github_adds(lockfile: &mut Lockfile, adds: &[GithubAdd]) -> Result<(),
         let pkg_key = format!("{owner_repo}@{}", add.commit);
         let mut dependencies = crate::lockfile::LockedEcosystemDependencies::default();
         for (name, range) in &add.npm_dependencies {
-            let spec_key = format!("{name}@{range}");
-            if let Some(pkg) = lockfile.specifiers.get(&spec_key) {
-                dependencies.npm.insert(name.clone(), pkg.clone());
-            } else if lockfile.packages.contains_key(range) {
-                dependencies.npm.insert(name.clone(), range.clone());
+            if let Some((bind_name, pkg_key)) = github_npm_pin(name, range, lockfile) {
+                dependencies.npm.insert(bind_name, pkg_key);
             }
         }
         lockfile

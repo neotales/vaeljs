@@ -1,6 +1,6 @@
 //! Workspace-root lockfile location for `add` and `install`.
 //!
-//! A `vael.jsonc` workspace has one `vael.lock`, beside the root manifest.
+//! A `vael.jsonc` or `vael.json` workspace has one `vael.lock`, beside the root manifest.
 //! Member directories never get their own. Discovery uses [`Workspace::load`],
 //! so the existing member cap, glob-entry cap, and symlink refusal still apply.
 //! `package.json` `"workspaces"` is not read and is not a second workspace.
@@ -19,12 +19,12 @@ pub(crate) enum LockHome {
     Workspace {
         /// Canonical directory of the workspace root manifest.
         root_dir: PathBuf,
-        /// Canonical path of the root `vael.jsonc`.
+        /// Canonical path of the root `vael.jsonc` or `vael.json`.
         root_manifest: PathBuf,
         /// Canonical member `vael.jsonc` paths, in [`Workspace::members`] order.
         member_manifests: Vec<PathBuf>,
     },
-    /// No `vael.jsonc` workspace owns this directory.
+    /// No `vael.jsonc` or `vael.json` workspace owns this directory.
     ///
     /// Callers keep the single-manifest layout. This is also the result when
     /// the only workspace signal is `package.json` `"workspaces"`, which this
@@ -78,7 +78,7 @@ fn start_uses_workspace_lock(start_dir: &Path, workspace: &Workspace) -> Result<
 
 /// Returns the workspace root that owns `vael.lock`, if `start_dir` is inside one.
 ///
-/// `Ok(None)` means there is no `vael.jsonc` workspace. Callers keep their
+/// `Ok(None)` means there is no `vael.jsonc` or `vael.json` workspace. Callers keep their
 /// existing lockfile search. A missing `start_dir` is `Ok(None)` so a referrer
 /// that cannot be canonicalized does not become a workspace error. A workspace
 /// that fails [`Workspace::load`] is `Err` and must not be bypassed.

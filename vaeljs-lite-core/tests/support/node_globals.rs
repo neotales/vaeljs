@@ -26,6 +26,7 @@ const ABSENT: &[&str] = &[
     "global",
     "performance",
     "ReadableStream",
+    "structuredClone",
 ];
 
 fn assert_absent(source_prefix: &str) -> String {

@@ -83,6 +83,7 @@ use vaeljs_node_core::zlib::{
     brotli_decompress as zlib_brotli_decompress, crc32 as zlib_crc32, deflate as zlib_deflate,
     deflate_raw as zlib_deflate_raw, gunzip as zlib_gunzip, gzip as zlib_gzip,
     inflate as zlib_inflate, inflate_raw as zlib_inflate_raw, unzip as zlib_unzip,
+    zstd_compress as zlib_zstd_compress, zstd_decompress as zlib_zstd_decompress,
 };
 use vaeljs_node_core::{NodeCoreError, NodeCoreErrorCode};
 
@@ -181,6 +182,8 @@ const FS_EXPORTS: &[&str] = &[
     "utimesSync",
     "mkdirSync",
     "rmSync",
+    "rmdirSync",
+    "Dirent",
     "unlinkSync",
     "renameSync",
     "copyFileSync",
@@ -218,6 +221,7 @@ const FS_EXPORTS: &[&str] = &[
     "access",
     "mkdtemp",
     "rm",
+    "rmdir",
     "unlink",
     "rename",
     "copyFile",
@@ -235,6 +239,7 @@ const FS_PROMISES_EXPORTS: &[&str] = &[
     "readdir",
     "mkdir",
     "rm",
+    "rmdir",
     "unlink",
     "rename",
     "copyFile",
@@ -306,6 +311,16 @@ const CRYPTO_EXPORTS: &[&str] = &[
     "getHashes",
     "webcrypto",
     "constants",
+    "KeyObject",
+    "createSecretKey",
+    "createPrivateKey",
+    "createPublicKey",
+    "createSign",
+    "createVerify",
+    "sign",
+    "verify",
+    "publicEncrypt",
+    "privateDecrypt",
 ];
 const EVENTS_EXPORTS: &[&str] = &[
     "defaultMaxListeners",
@@ -487,8 +502,122 @@ const ZLIB_EXPORTS: &[&str] = &[
     "createBrotliCompress",
     #[cfg(not(target_arch = "wasm32"))]
     "createBrotliDecompress",
+    "zstdCompressSync",
+    "zstdDecompressSync",
+    #[cfg(not(target_arch = "wasm32"))]
+    "zstdCompress",
+    #[cfg(not(target_arch = "wasm32"))]
+    "zstdDecompress",
+    #[cfg(not(target_arch = "wasm32"))]
+    "createZstdCompress",
+    #[cfg(not(target_arch = "wasm32"))]
+    "createZstdDecompress",
     "constants",
     "codes",
+];
+const CONSTANTS_EXPORTS: &[&str] = &[
+    "UV_UDP_REUSEADDR",
+    "SIGHUP",
+    "SIGINT",
+    "SIGQUIT",
+    "SIGILL",
+    "SIGTRAP",
+    "SIGABRT",
+    "SIGBUS",
+    "SIGFPE",
+    "SIGKILL",
+    "SIGUSR1",
+    "SIGSEGV",
+    "SIGUSR2",
+    "SIGPIPE",
+    "SIGALRM",
+    "SIGTERM",
+    "SIGCHLD",
+    "SIGCONT",
+    "SIGSTOP",
+    "SIGTSTP",
+    "EPERM",
+    "ENOENT",
+    "ESRCH",
+    "EINTR",
+    "EIO",
+    "ENXIO",
+    "E2BIG",
+    "ENOEXEC",
+    "EBADF",
+    "ECHILD",
+    "EAGAIN",
+    "ENOMEM",
+    "EACCES",
+    "EFAULT",
+    "EBUSY",
+    "EEXIST",
+    "EXDEV",
+    "ENODEV",
+    "ENOTDIR",
+    "EISDIR",
+    "EINVAL",
+    "ENFILE",
+    "EMFILE",
+    "ENOTTY",
+    "EFBIG",
+    "ENOSPC",
+    "ESPIPE",
+    "EROFS",
+    "EPIPE",
+    "ERANGE",
+    "ENOSYS",
+    "ENOTEMPTY",
+    "ELOOP",
+    "ETIMEDOUT",
+    "ECONNREFUSED",
+    "PRIORITY_LOW",
+    "PRIORITY_BELOW_NORMAL",
+    "PRIORITY_NORMAL",
+    "PRIORITY_ABOVE_NORMAL",
+    "PRIORITY_HIGH",
+    "PRIORITY_HIGHEST",
+    "RTLD_LAZY",
+    "RTLD_NOW",
+    "RTLD_GLOBAL",
+    "RTLD_LOCAL",
+    "F_OK",
+    "R_OK",
+    "W_OK",
+    "X_OK",
+    "COPYFILE_EXCL",
+    "COPYFILE_FICLONE",
+    "COPYFILE_FICLONE_FORCE",
+    "OPENSSL_VERSION_NUMBER",
+    "SSL_OP_ALL",
+    "SSL_OP_NO_SSLv2",
+    "SSL_OP_NO_SSLv3",
+    "SSL_OP_NO_TLSv1",
+    "SSL_OP_NO_TLSv1_1",
+    "SSL_OP_NO_TLSv1_2",
+    "SSL_OP_NO_TLSv1_3",
+    "RSA_PKCS1_PADDING",
+    "RSA_PKCS1_OAEP_PADDING",
+    "RSA_PKCS1_PSS_PADDING",
+    "POINT_CONVERSION_COMPRESSED",
+    "POINT_CONVERSION_UNCOMPRESSED",
+    "defaultCoreCipherList",
+    "defaultCipherList",
+];
+const V8_NODE_EXPORTS: &[&str] = &[
+    "startupSnapshot",
+    "Serializer",
+    "Deserializer",
+    "cachedDataVersionTag",
+    "getHeapStatistics",
+    "getHeapSpaceStatistics",
+    "getHeapCodeStatistics",
+    "getHeapSnapshot",
+    "setFlagsFromString",
+    "takeCoverage",
+    "stopCoverage",
+    "serialize",
+    "deserialize",
 ];
 #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
 const TIMERS_EXPORTS: &[&str] = &[
@@ -587,6 +716,8 @@ pub(super) struct NodeCompatState {
     pub(super) tty: Persistent<Object<'static>>,
     pub(super) module: Persistent<Object<'static>>,
     pub(super) console: Persistent<Object<'static>>,
+    pub(super) constants: Persistent<Object<'static>>,
+    pub(super) v8: Persistent<Object<'static>>,
     pub(super) fd_table: Arc<Mutex<FdTable>>,
     pub(super) digest_table: RefCell<DigestTable>,
     pub(super) cipher_table: RefCell<CipherTable>,
@@ -2355,6 +2486,33 @@ fn host_zlib_brotli_decompress_sync<'js>(
     let max_output = parse_zlib_max_output(&ctx, arg)?;
     let out = with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
         zlib_brotli_decompress(slice, max_output).map_err(|err| throw_core_error(&ctx, err))
+    })?;
+    TypedArray::<u8>::new(ctx, out)
+}
+
+fn host_zlib_zstd_compress_sync<'js>(
+    ctx: Ctx<'js>,
+    data: Value<'js>,
+    level: Opt<Value<'js>>,
+) -> Result<TypedArray<'js, u8>> {
+    let level = parse_zlib_opt_u32(&ctx, level, "level")?;
+    let out = with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
+        zlib_zstd_compress(slice, level).map_err(|err| throw_core_error(&ctx, err))
+    })?;
+    TypedArray::<u8>::new(ctx, out)
+}
+
+fn host_zlib_zstd_decompress_sync<'js>(
+    ctx: Ctx<'js>,
+    data: Value<'js>,
+    max_output: Opt<Value<'js>>,
+    window_log_max: Opt<Value<'js>>,
+) -> Result<TypedArray<'js, u8>> {
+    let max_output = parse_zlib_max_output(&ctx, max_output)?;
+    let window_log_max = parse_zlib_opt_u32(&ctx, window_log_max, "windowLogMax")?;
+    let out = with_uint8_array_bytes_non_shared(&ctx, &data, "expected Uint8Array", |slice| {
+        zlib_zstd_decompress(slice, max_output, window_log_max)
+            .map_err(|err| throw_core_error(&ctx, err))
     })?;
     TypedArray::<u8>::new(ctx, out)
 }
@@ -4944,6 +5102,14 @@ pub(super) fn install<'js>(
         "zlibBrotliDecompressSync",
         Function::new(ctx.clone(), host_zlib_brotli_decompress_sync)?,
     )?;
+    host.set(
+        "zlibZstdCompressSync",
+        Function::new(ctx.clone(), host_zlib_zstd_compress_sync)?,
+    )?;
+    host.set(
+        "zlibZstdDecompressSync",
+        Function::new(ctx.clone(), host_zlib_zstd_decompress_sync)?,
+    )?;
 
     host.set(
         "utilIsProxy",
@@ -5295,6 +5461,50 @@ pub(super) fn install<'js>(
                 zlib_decompress_async(ctx, r, data, arg, zlib_brotli_decompress)
             }
         );
+        bind_reactor!(
+            "zlibZstdCompressAsync",
+            |ctx, r, data: Value<'js>, level: Opt<Value<'js>>| {
+                catch_to_rejected_promise(&ctx, |ctx| {
+                    let level = parse_zlib_opt_u32(ctx, level, "level")?;
+                    let bytes = read_bytes(ctx, &data, "expected Uint8Array")?;
+                    spawn_node_async(
+                        ctx,
+                        r,
+                        move || zlib_zstd_compress(&bytes, level),
+                        |ctx, res| match res {
+                            Ok(out) => Ok(crate::reactor::JsOutcome::Resolve(
+                                TypedArray::<u8>::new(ctx.clone(), out)?.into_value(),
+                            )),
+                            Err(err) => core_error_outcome(ctx, err),
+                        },
+                    )
+                })
+            }
+        );
+        bind_reactor!("zlibZstdDecompressAsync", |ctx,
+                                                  r,
+                                                  data: Value<'js>,
+                                                  max_output: Opt<Value<'js>>,
+                                                  window_log_max: Opt<
+            Value<'js>,
+        >| {
+            catch_to_rejected_promise(&ctx, |ctx| {
+                let max_output = parse_zlib_max_output(ctx, max_output)?;
+                let window_log_max = parse_zlib_opt_u32(ctx, window_log_max, "windowLogMax")?;
+                let bytes = read_bytes(ctx, &data, "expected Uint8Array")?;
+                spawn_node_async(
+                    ctx,
+                    r,
+                    move || zlib_zstd_decompress(&bytes, max_output, window_log_max),
+                    |ctx, res| match res {
+                        Ok(out) => Ok(crate::reactor::JsOutcome::Resolve(
+                            TypedArray::<u8>::new(ctx.clone(), out)?.into_value(),
+                        )),
+                        Err(err) => core_error_outcome(ctx, err),
+                    },
+                )
+            })
+        });
         host.set(
             "zlibStreamCreate",
             Function::new(ctx.clone(), host_zlib_stream_create)?,
@@ -5414,6 +5624,8 @@ pub(super) fn install<'js>(
         tty: get_mod("node:tty")?,
         module: get_mod("node:module")?,
         console: get_mod("node:console")?,
+        constants: get_mod("node:constants")?,
+        v8: get_mod("node:v8")?,
         fd_table: Arc::new(Mutex::new(FdTable::new())),
         digest_table: RefCell::new(DigestTable::default()),
         cipher_table: RefCell::new(CipherTable::new(CipherLimits::default(), cipher_budget)),
@@ -5582,6 +5794,8 @@ node_module_def!(NodePerfHooksModule, PERF_HOOKS_EXPORTS, perf_hooks);
 node_module_def!(NodeTtyModule, TTY_EXPORTS, tty);
 node_module_def!(NodeModuleModule, MODULE_EXPORTS, module);
 node_module_def!(NodeConsoleModule, CONSOLE_EXPORTS, console);
+node_module_def!(NodeConstantsModule, CONSTANTS_EXPORTS, constants);
+node_module_def!(NodeV8Module, V8_NODE_EXPORTS, v8);
 
 pub(super) fn declare_module<'js>(
     ctx: &Ctx<'js>,
@@ -5640,6 +5854,8 @@ pub(super) fn declare_module<'js>(
         "node:tty" => Module::declare_def::<NodeTtyModule, _>(ctx.clone(), canonical),
         "node:module" => Module::declare_def::<NodeModuleModule, _>(ctx.clone(), canonical),
         "node:console" => Module::declare_def::<NodeConsoleModule, _>(ctx.clone(), canonical),
+        "node:constants" => Module::declare_def::<NodeConstantsModule, _>(ctx.clone(), canonical),
+        "node:v8" => Module::declare_def::<NodeV8Module, _>(ctx.clone(), canonical),
         _ => Err(rquickjs::Error::new_loading_message(
             canonical,
             "Node.js built-in module is not implemented",

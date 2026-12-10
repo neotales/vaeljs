@@ -123,6 +123,10 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
     "\n",
     include_str!("js/readline.js"),
     "\n",
+    include_str!("js/constants.js"),
+    "\n",
+    include_str!("js/v8.js"),
+    "\n",
     r#"
     const result = {
         "node:path": pathMod,
@@ -152,6 +156,8 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
         "node:tty": ttyMod,
         "node:module": moduleMod,
         "node:console": consoleMod,
+        "node:constants": constantsMod,
+        "node:v8": v8Mod,
     };
     if (hasFsPromises) {
         result["node:fs/promises"] = fsPromisesMod;
@@ -680,6 +686,7 @@ mod tests {
                 &[
                     "AsyncLocalStorage",
                     "AsyncResource",
+                    "createHook",
                     "executionAsyncId",
                     "triggerAsyncId",
                 ],

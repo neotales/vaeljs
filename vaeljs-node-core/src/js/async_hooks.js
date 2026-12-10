@@ -224,6 +224,30 @@
             }
         }
 
+        const ASYNC_HOOK_NAMES = ["init", "before", "after", "destroy", "promiseResolve"];
+
+        function createHook(callbacks) {
+            if (callbacks === null || callbacks === undefined || typeof callbacks !== "object" || arrayIsArray(callbacks)) {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "callbacks must be an object");
+            }
+            for (let i = 0; i < ASYNC_HOOK_NAMES.length; i++) {
+                const name = ASYNC_HOOK_NAMES[i];
+                if (!hasOwn(callbacks, name)) continue;
+                if (typeof callbacks[name] !== "function") {
+                    throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", name + " must be a function");
+                }
+            }
+            const hook = {
+                enable() {
+                    return hook;
+                },
+                disable() {
+                    return hook;
+                },
+            };
+            return hook;
+        }
+
         asyncHooksMod = Object.freeze({
             AsyncLocalStorage,
             AsyncResource,
@@ -233,5 +257,6 @@
             triggerAsyncId() {
                 return currentTriggerAsyncId;
             },
+            createHook,
         });
     }

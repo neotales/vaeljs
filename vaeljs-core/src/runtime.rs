@@ -1338,6 +1338,11 @@ impl Runtime {
             }
             #[cfg(not(feature = "node-compat"))]
             let _ = node_globals;
+            // `deno_core` and the builtin scripts close over `Deno.core` during
+            // install. User and npm code must not see a truthy `globalThis.Deno`
+            // without `args` — `supports-color` / `chalk` take that branch and
+            // crash on `argv.indexOf`.
+            hide_deno_namespace(js)?;
             Ok(())
         })();
         if oom_flag.load(Ordering::Acquire) {
@@ -2181,6 +2186,32 @@ fn remove_host_module_hook(js: &mut JsRuntime) {
     if let Some(hook_key) = v8::String::new(scope, "__vaelRegisterHostModule") {
         let _ = global.delete(scope, hook_key.into());
     }
+}
+
+/// Deletes `globalThis.Deno` after bootstrap has captured `Deno.core`.
+///
+/// `deno_core`'s `00_infra.js`, `01_core.js`, and `02_timers.js` close over
+/// `Deno.core` before this runs, and vael builtins capture `Deno.core.ops` the
+/// same way. Event-loop polling and dynamic `import()` keep those closures, so
+/// removing the global does not break `poll_event_loop`.
+fn hide_deno_namespace(js: &mut JsRuntime) -> Result<(), Error> {
+    js.execute_script(
+        "<vaeljs:hide-deno>",
+        r#"(function hideDenoNamespace() {
+  const desc = Object.getOwnPropertyDescriptor(globalThis, "Deno");
+  if (desc === undefined) return true;
+  if (desc.configurable === false) {
+    throw new Error("cannot hide globalThis.Deno");
+  }
+  delete globalThis.Deno;
+  if (typeof globalThis.Deno !== "undefined") {
+    throw new Error("globalThis.Deno is still visible");
+  }
+  return true;
+})()"#,
+    )
+    .map(|_| ())
+    .map_err(|error| Error::Core(error.into()))
 }
 
 /// Loads, evaluates, and runs one entry module on an existing isolate.

@@ -696,33 +696,8 @@ fn age_globals_cannot_intercept_before_or_after_import() {
 const RealUint8Array = Uint8Array;
 const RealError = Error;
 const RealTypeError = TypeError;
-let generateCalls = 0;
-let deriveCalls = 0;
-let encryptCalls = 0;
-let decryptCalls = 0;
-let inspectCalls = 0;
-// The built-in registry and its ops are captured before user code runs, so
-// replacing either later must not change what the module calls.
-Deno.core.ops.op_vael_age_generate_identity = function () {
-    generateCalls += 1;
-    return { ok: true, identity: "x", recipient: "y" };
-};
-Deno.core.ops.op_vael_age_identity_to_recipient = function () {
-    deriveCalls += 1;
-    return { ok: true, value: "y" };
-};
-Deno.core.ops.op_vael_age_encrypt = function () {
-    encryptCalls += 1;
-    return { ok: true, value: new RealUint8Array(1) };
-};
-Deno.core.ops.op_vael_age_decrypt = function () {
-    decryptCalls += 1;
-    return { ok: true, value: new RealUint8Array(0) };
-};
-Deno.core.ops.op_vael_age_inspect = function () {
-    inspectCalls += 1;
-    return { ok: true, value: { postQuantumStatus: "no", isPostQuantum: false, stanzaTypes: [], stanzaCount: 0 } };
-};
+// The built-in registry captures ops before user code runs, then hides Deno.
+if (typeof globalThis.Deno !== "undefined") throw new RealError("Deno leaked into user code");
 let fakeErrorCalled = false;
 let fakeTypeErrorCalled = false;
 globalThis.Uint8Array = function FakeUint8Array() {};
@@ -740,9 +715,6 @@ const inspection = inspect(ciphertext);
 if (!inspection.isPostQuantum || inspection.postQuantumStatus !== "yes") throw new RealError("inspect result");
 const out = decrypt(pair.identity, ciphertext);
 if (out.length !== 3 || out[0] !== 1 || out[2] !== 3) throw new RealError("decrypt result");
-if (generateCalls || deriveCalls || encryptCalls || decryptCalls || inspectCalls) {
-    throw new RealError("replaced op was called");
-}
 try {
     decrypt(pair.identity, new RealUint8Array(0));
     throw new RealError("unexpected success");

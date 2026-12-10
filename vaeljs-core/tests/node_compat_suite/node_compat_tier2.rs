@@ -1190,7 +1190,7 @@ assert.equal(await qPromise, "answer-42");
 rlp.close();
 
 // node:module
-assert.equal(nodeModule.builtinModules.length, 39);
+assert.equal(nodeModule.builtinModules.length, 41);
 assert.equal(nodeModule.isBuiltin("node:net"), true);
 assert.equal(nodeModule.isBuiltin("net"), true);
 assert.equal(nodeModule.isBuiltin("vael:fs"), false);
