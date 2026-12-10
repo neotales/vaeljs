@@ -857,6 +857,22 @@ declare module "node:fs/promises" {
    */
   export function rm(path: PathInput, options?: { recursive?: boolean; force?: boolean }): Promise<void>;
   /**
+   * Remove a directory.
+   *
+   * @param path Directory to remove.
+   * @param options Recursive and retry options. `retryDelay` waits on a timer between attempts when `node:timers` is available, and does not busy-spin the isolate.
+   * @returns Promise that settles when the directory is removed.
+   * @example
+   * ```ts
+   * import { mkdirSync } from "node:fs";
+   * import { rmdir } from "node:fs/promises";
+   *
+   * mkdirSync("/tmp/vael-rmdir-p");
+   * await rmdir("/tmp/vael-rmdir-p");
+   * ```
+   */
+  export function rmdir(path: PathInput, options?: { recursive?: boolean; maxRetries?: number; retryDelay?: number }): Promise<void>;
+  /**
    * Asynchronously remove a file or symbolic link at `path`.
    *
    * @param path File or symlink path or `file://` URL.

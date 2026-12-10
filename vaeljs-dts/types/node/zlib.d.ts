@@ -50,6 +50,8 @@ declare module "node:zlib" {
     info?: boolean;
     /** Maximum decompressed output bytes allowed (protects against zip bombs). @since 0.0.0-alpha.2 */
     maxOutputLength?: number;
+    /** Codec parameter map keyed by `constants.ZSTD_*` or Brotli parameter ids. */
+    params?: Record<number, number>;
   }
 
   /**
@@ -324,6 +326,114 @@ declare module "node:zlib" {
     readonly Z_MAX_MEMLEVEL: number;
     /** Default compression level (`-1`). @since 0.0.0-alpha.2 */
     readonly Z_DEFAULT_LEVEL: number;
+    /** Default Zstd compression level (`3`). */
+    readonly ZSTD_CLEVEL_DEFAULT: number;
+    /** Zstd compression-level parameter id (`100`). */
+    readonly ZSTD_c_compressionLevel: number;
+    /** Zstd lgwin-log parameter id (`101`). */
+    readonly ZSTD_c_windowLog: number;
+    /** Zstd hash-log parameter id (`102`). */
+    readonly ZSTD_c_hashLog: number;
+    /** Zstd chain-log parameter id (`103`). */
+    readonly ZSTD_c_chainLog: number;
+    /** Zstd search-log parameter id (`104`). */
+    readonly ZSTD_c_searchLog: number;
+    /** Zstd minimum-match parameter id (`105`). */
+    readonly ZSTD_c_minMatch: number;
+    /** Zstd target-length parameter id (`106`). */
+    readonly ZSTD_c_targetLength: number;
+    /** Zstd strategy parameter id (`107`). */
+    readonly ZSTD_c_strategy: number;
+    /** Zstd long-distance matching parameter id (`160`). */
+    readonly ZSTD_c_enableLongDistanceMatching: number;
+    /** Zstd LDM hash-log parameter id (`161`). */
+    readonly ZSTD_c_ldmHashLog: number;
+    /** Zstd LDM minimum-match parameter id (`162`). */
+    readonly ZSTD_c_ldmMinMatch: number;
+    /** Zstd LDM bucket-size parameter id (`163`). */
+    readonly ZSTD_c_ldmBucketSizeLog: number;
+    /** Zstd LDM hash-rate parameter id (`164`). */
+    readonly ZSTD_c_ldmHashRateLog: number;
+    /** Zstd content-size flag parameter id (`200`). */
+    readonly ZSTD_c_contentSizeFlag: number;
+    /** Zstd checksum flag parameter id (`201`). */
+    readonly ZSTD_c_checksumFlag: number;
+    /** Zstd dictionary-id flag parameter id (`202`). */
+    readonly ZSTD_c_dictIDFlag: number;
+    /** Zstd worker-count parameter id (`400`). */
+    readonly ZSTD_c_nbWorkers: number;
+    /** Zstd job-size parameter id (`401`). */
+    readonly ZSTD_c_jobSize: number;
+    /** Zstd overlap-log parameter id (`402`). */
+    readonly ZSTD_c_overlapLog: number;
+    /** Zstd maximum lgwin-log parameter id (`100`). */
+    readonly ZSTD_d_windowLogMax: number;
+    /** Zstd fast strategy (`1`). */
+    readonly ZSTD_fast: number;
+    /** Zstd double-fast strategy (`2`). */
+    readonly ZSTD_dfast: number;
+    /** Zstd greedy strategy (`3`). */
+    readonly ZSTD_greedy: number;
+    /** Zstd lazy strategy (`4`). */
+    readonly ZSTD_lazy: number;
+    /** Zstd lazy2 strategy (`5`). */
+    readonly ZSTD_lazy2: number;
+    /** Zstd btlazy2 strategy (`6`). */
+    readonly ZSTD_btlazy2: number;
+    /** Zstd btopt strategy (`7`). */
+    readonly ZSTD_btopt: number;
+    /** Zstd btultra strategy (`8`). */
+    readonly ZSTD_btultra: number;
+    /** Zstd btultra2 strategy (`9`). */
+    readonly ZSTD_btultra2: number;
+    /** Zstd success code (`0`). */
+    readonly ZSTD_error_no_error: number;
+    /** Zstd generic error (`1`). */
+    readonly ZSTD_error_GENERIC: number;
+    /** Zstd unknown-prefix error (`10`). */
+    readonly ZSTD_error_prefix_unknown: number;
+    /** Zstd unsupported-version error (`12`). */
+    readonly ZSTD_error_version_unsupported: number;
+    /** Zstd unsupported frame parameter (`14`). */
+    readonly ZSTD_error_frameParameter_unsupported: number;
+    /** Zstd lgwin-too-large error (`16`). */
+    readonly ZSTD_error_frameParameter_windowTooLarge: number;
+    /** Zstd corruption error (`20`). */
+    readonly ZSTD_error_corruption_detected: number;
+    /** Zstd checksum error (`22`). */
+    readonly ZSTD_error_checksum_wrong: number;
+    /** Zstd corrupted dictionary (`30`). */
+    readonly ZSTD_error_dictionary_corrupted: number;
+    /** Zstd wrong dictionary (`32`). */
+    readonly ZSTD_error_dictionary_wrong: number;
+    /** Zstd dictionary creation failure (`34`). */
+    readonly ZSTD_error_dictionaryCreation_failed: number;
+    /** Zstd unsupported parameter (`40`). */
+    readonly ZSTD_error_parameter_unsupported: number;
+    /** Zstd parameter out of bounds (`42`). */
+    readonly ZSTD_error_parameter_outOfBound: number;
+    /** Zstd table log too large (`44`). */
+    readonly ZSTD_error_tableLog_tooLarge: number;
+    /** Zstd max symbol too large (`46`). */
+    readonly ZSTD_error_maxSymbolValue_tooLarge: number;
+    /** Zstd max symbol too small (`48`). */
+    readonly ZSTD_error_maxSymbolValue_tooSmall: number;
+    /** Zstd wrong stage (`60`). */
+    readonly ZSTD_error_stage_wrong: number;
+    /** Zstd missing init (`62`). */
+    readonly ZSTD_error_init_missing: number;
+    /** Zstd allocation failure (`64`). */
+    readonly ZSTD_error_memory_allocation: number;
+    /** Zstd workspace too small (`66`). */
+    readonly ZSTD_error_workSpace_tooSmall: number;
+    /** Zstd destination too small (`70`). */
+    readonly ZSTD_error_dstSize_tooSmall: number;
+    /** Zstd source size wrong (`72`). */
+    readonly ZSTD_error_srcSize_wrong: number;
+    /** Zstd destination full (`80`). */
+    readonly ZSTD_error_noForwardProgress_destFull: number;
+    /** Zstd input empty (`82`). */
+    readonly ZSTD_error_noForwardProgress_inputEmpty: number;
     /** Minimum compression level (`-1`). @since 0.0.0-alpha.2 */
     readonly Z_MIN_LEVEL: number;
     /** Maximum compression level (`9`). @since 0.0.0-alpha.2 */
@@ -1111,6 +1221,113 @@ declare module "node:zlib" {
   export const constants: ZlibConstants;
 
   /**
+   * Synchronously compress `buf` with Zstandard.
+   * @param buf Bytes or UTF-8 string to compress.
+   * @param options Optional level and `info`.
+   * @returns Compressed bytes.
+   * @example
+   * ```ts
+   * import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
+   * const packed = zstdCompressSync("vaeljs");
+   * console.log(new TextDecoder().decode(zstdDecompressSync(packed)));
+   * ```
+   */
+  export function zstdCompressSync(buf: InputType, options?: ZlibOptions): Uint8Array;
+  /**
+   * Synchronously decompress Zstandard `buf`.
+   *
+   * `params[ZSTD_d_windowLogMax]` is rejected with `ERR_OUT_OF_RANGE` when
+   * `2^log` exceeds `maxOutputLength` or the log exceeds 27. A frame whose
+   * log exceeds that cap fails closed before the decoder allocates it.
+   *
+   * @param buf Compressed bytes.
+   * @param options Optional lgwin log and output cap.
+   * @returns Decompressed bytes.
+   * @example
+   * ```ts
+   * import { constants, zstdCompressSync, zstdDecompressSync } from "node:zlib";
+   * const plain = zstdDecompressSync(zstdCompressSync("vaeljs"), { params: { [constants.ZSTD_d_windowLogMax]: 23 } });
+   * console.log(plain.byteLength);
+   * ```
+   */
+  export function zstdDecompressSync(buf: InputType, options?: ZlibOptions): Uint8Array;
+  /**
+   * Asynchronously compress `buf` with Zstandard.
+   * @param buf Bytes or UTF-8 string to compress.
+   * @param callback Completion callback.
+   * @example
+   * ```ts
+   * import { zstdCompress } from "node:zlib";
+   * zstdCompress("vaeljs", (err, out) => { if (!err) console.log(out.byteLength); });
+   * ```
+   */
+  export function zstdCompress(buf: InputType, callback: CompressCallback): void;
+  /**
+   * Asynchronously compress `buf` with Zstandard and options.
+   * @param buf Bytes or UTF-8 string to compress.
+   * @param options Optional compression level.
+   * @param callback Completion callback.
+   * @example
+   * ```ts
+   * import { constants, zstdCompress } from "node:zlib";
+   * zstdCompress("vaeljs", { params: { [constants.ZSTD_c_compressionLevel]: 3 } }, (err, out) => { if (!err) console.log(out.byteLength); });
+   * ```
+   */
+  export function zstdCompress(buf: InputType, options: ZlibOptions, callback: CompressCallback): void;
+  /**
+   * Asynchronously decompress Zstandard `buf`.
+   * @param buf Compressed bytes.
+   * @param callback Completion callback.
+   * @example
+   * ```ts
+   * import { zstdCompressSync, zstdDecompress } from "node:zlib";
+   * zstdDecompress(zstdCompressSync("vaeljs"), (err, out) => { if (!err) console.log(new TextDecoder().decode(out)); });
+   * ```
+   */
+  export function zstdDecompress(buf: InputType, callback: CompressCallback): void;
+  /**
+   * Asynchronously decompress Zstandard `buf` with options.
+   * @param buf Compressed bytes.
+   * @param options Optional lgwin log and output cap.
+   * @param callback Completion callback.
+   * @example
+   * ```ts
+   * import { constants, zstdCompressSync, zstdDecompress } from "node:zlib";
+   * zstdDecompress(zstdCompressSync("vaeljs"), { params: { [constants.ZSTD_d_windowLogMax]: 23 } }, (err, out) => { if (!err) console.log(out.byteLength); });
+   * ```
+   */
+  export function zstdDecompress(buf: InputType, options: ZlibOptions, callback: CompressCallback): void;
+  /**
+   * Create a Zstandard compress transform.
+   * @param options Optional compression level.
+   * @returns Incremental Zstd compress stream.
+   * @example
+   * ```ts
+   * import { createZstdCompress } from "node:zlib";
+   * const stream = createZstdCompress();
+   * stream.end("vaeljs");
+   * ```
+   */
+  export function createZstdCompress(options?: ZlibOptions): ZlibStream;
+  /**
+   * Create a Zstandard decompress transform.
+   *
+   * `windowLogMax` is capped by `maxOutputLength` before any compressed byte
+   * is written. A payload that expands past that cap errors. An explicit log
+   * whose byte size exceeds the cap is rejected with `ERR_OUT_OF_RANGE`.
+   *
+   * @param options Optional `params[ZSTD_d_windowLogMax]` and `maxOutputLength`.
+   * @returns Incremental Zstd decompress stream.
+   * @example
+   * ```ts
+   * import { constants, createZstdDecompress, zstdCompressSync } from "node:zlib";
+   * const stream = createZstdDecompress({ params: { [constants.ZSTD_d_windowLogMax]: 23 } });
+   * stream.end(zstdCompressSync("vaeljs"));
+   * ```
+   */
+  export function createZstdDecompress(options?: ZlibOptions): ZlibStream;
+
+  /**
    * Bidirectional zlib status code map (`Z_OK` -> `0`, `"0"` -> `"Z_OK"`, etc.).
    *
    * @since 0.0.0-alpha.2
@@ -1183,6 +1400,18 @@ declare module "node:zlib" {
     readonly constants: ZlibConstants;
     /** Bidirectional zlib status code map. @since 0.0.0-alpha.2 */
     readonly codes: Readonly<Record<string, number | string>>;
+    /** Synchronously Zstd-compress data. */
+    zstdCompressSync: typeof zstdCompressSync;
+    /** Synchronously Zstd-decompress data. */
+    zstdDecompressSync: typeof zstdDecompressSync;
+    /** Asynchronously Zstd-compress data. */
+    zstdCompress: typeof zstdCompress;
+    /** Asynchronously Zstd-decompress data. */
+    zstdDecompress: typeof zstdDecompress;
+    /** Create a Zstd compress transform. */
+    createZstdCompress: typeof createZstdCompress;
+    /** Create a Zstd decompress transform. */
+    createZstdDecompress: typeof createZstdDecompress;
   };
   /**
    * Default export object providing all `node:zlib` functions, stream factories, and constants.

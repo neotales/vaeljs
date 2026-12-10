@@ -767,7 +767,7 @@ declare module "node:crypto" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function createHmac(algorithm: string, key: BinaryLike): Hmac;
+  export function createHmac(algorithm: string, key: BinaryLike | KeyObject): Hmac;
   /**
    * Synchronously derive a key using PBKDF2-HMAC.
    *
@@ -1207,6 +1207,180 @@ declare module "node:crypto" {
    * @since 0.0.0-alpha.2
    */
   export const constants: CryptoConstants;
+
+  /**
+   * Node `KeyObject` (`secret`, `private`, or `public`).
+   *
+   */
+  export class KeyObject {
+    /** `"secret"`, `"private"`, or `"public"`. */
+    readonly type: "secret" | "private" | "public";
+    /** Asymmetric algorithm name, or `undefined` for secret keys. */
+    readonly asymmetricKeyType?: string;
+    /** Asymmetric details when known. */
+    readonly asymmetricKeyDetails?: object;
+    /** Secret key size in bytes, or `undefined` for asymmetric keys. */
+    readonly symmetricKeySize?: number;
+    /**
+     * Export key material.
+     *
+     * @param options Optional encoding or format.
+     * @returns Secret bytes, or PEM text for asymmetric keys.
+     * @example
+     * ```ts
+     * import { createSecretKey } from "node:crypto";
+     *
+     * const key = createSecretKey(new Uint8Array([1, 2, 3, 4]));
+     * console.log(key.export().byteLength);
+     * ```
+     */
+    export(options?: { encoding?: string; format?: string }): Uint8Array | string;
+    /**
+     * Compare this key with `other`.
+     *
+     * @param other Another `KeyObject`.
+     * @returns `true` when type and material match.
+     * @example
+     * ```ts
+     * import { createSecretKey } from "node:crypto";
+     *
+     * const key = createSecretKey(new Uint8Array([1, 2, 3, 4]));
+     * console.log(key.equals(key));
+     * ```
+     */
+    equals(other: KeyObject): boolean;
+  }
+  /**
+   * Create a secret `KeyObject`.
+   *
+   * @param key Raw key bytes, or a string when `encoding` is set.
+   * @param encoding Encoding used when `key` is a string.
+   * @returns Secret key.
+   * @example
+   * ```ts
+   * import { createHmac, createSecretKey } from "node:crypto";
+   *
+   * const key = createSecretKey(new Uint8Array([1, 2, 3, 4]));
+   * console.log(createHmac("sha256", key).update("payload").digest("hex"));
+   * ```
+   */
+  export function createSecretKey(key: Uint8Array | string, encoding?: string): KeyObject;
+  /**
+   * Create a private `KeyObject` from PEM.
+   *
+   * @param key PEM string, bytes, or `{ key }`.
+   * @returns Private key.
+   * @example
+   * ```ts
+   * import { createPrivateKey } from "node:crypto";
+   *
+   * const pem = "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n";
+   * console.log(createPrivateKey(pem).type);
+   * ```
+   */
+  export function createPrivateKey(key: string | Uint8Array | { key: string | Uint8Array }): KeyObject;
+  /**
+   * Create a public `KeyObject` from a public PEM or public `KeyObject`.
+   *
+   * Deriving a public key from a private `KeyObject` or a private PEM throws
+   * `ERR_NOT_IMPLEMENTED`. The private bytes are not relabeled as public and
+   * are not included in the error message.
+   *
+   * @param key Public PEM string, bytes, `{ key }`, or a public `KeyObject`.
+   * @returns Public key.
+   * @throws {Error} with `code` `"ERR_NOT_IMPLEMENTED"` when `key` is private.
+   * @example
+   * ```ts
+   * import { createPublicKey } from "node:crypto";
+   *
+   * const pem = "-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----\n";
+   * console.log(createPublicKey(pem).type);
+   * ```
+   */
+  export function createPublicKey(key: string | Uint8Array | KeyObject | { key: string | Uint8Array }): KeyObject;
+  /**
+   * Create a signer. Asymmetric `sign()` throws `ERR_NOT_IMPLEMENTED` after accepting a `KeyObject`.
+   *
+   * @param algorithm Digest name.
+   * @returns Signer with `update` and `sign`.
+   * @example
+   * ```ts
+   * import { createSign } from "node:crypto";
+   *
+   * const signer = createSign("SHA256");
+   * signer.update("payload");
+   * ```
+   */
+  export function createSign(algorithm: string): { update(data: Uint8Array | string, encoding?: string): unknown; sign(key: unknown, encoding?: string): Uint8Array };
+  /**
+   * Create a verifier. Asymmetric `verify()` throws `ERR_NOT_IMPLEMENTED` after accepting a `KeyObject`.
+   *
+   * @param algorithm Digest name.
+   * @returns Verifier with `update` and `verify`.
+   * @example
+   * ```ts
+   * import { createVerify } from "node:crypto";
+   *
+   * const verifier = createVerify("SHA256");
+   * verifier.update("payload");
+   * ```
+   */
+  export function createVerify(algorithm: string): { update(data: Uint8Array | string, encoding?: string): unknown; verify(key: unknown, signature: Uint8Array | string, encoding?: string): boolean };
+  /**
+   * One-shot sign. Throws `ERR_NOT_IMPLEMENTED` after accepting `key`.
+   *
+   * @param algorithm Digest name.
+   * @param data Payload.
+   * @param key Key material or `KeyObject`.
+   * @example
+   * ```ts
+   * import { createSecretKey } from "node:crypto";
+   *
+   * console.log(createSecretKey(new Uint8Array([1, 2, 3, 4])).type);
+   * ```
+   */
+  export function sign(algorithm: string, data: Uint8Array | string, key: unknown): Uint8Array;
+  /**
+   * One-shot verify. Throws `ERR_NOT_IMPLEMENTED` after accepting `key`.
+   *
+   * @param algorithm Digest name.
+   * @param data Payload.
+   * @param key Key material or `KeyObject`.
+   * @param signature Signature bytes.
+   * @example
+   * ```ts
+   * import { createSecretKey } from "node:crypto";
+   *
+   * console.log(createSecretKey(new Uint8Array([1, 2, 3, 4])).symmetricKeySize);
+   * ```
+   */
+  export function verify(algorithm: string, data: Uint8Array | string, key: unknown, signature: Uint8Array | string): boolean;
+  /**
+   * Public-key encrypt. Throws `ERR_NOT_IMPLEMENTED` after accepting `key`.
+   *
+   * @param key Public key.
+   * @param buffer Plaintext.
+   * @example
+   * ```ts
+   * import { createSecretKey } from "node:crypto";
+   *
+   * console.log(createSecretKey(new Uint8Array([9])).type === "secret");
+   * ```
+   */
+  export function publicEncrypt(key: unknown, buffer: Uint8Array): Uint8Array;
+  /**
+   * Private-key decrypt. Throws `ERR_NOT_IMPLEMENTED` after accepting `key`.
+   *
+   * @param key Private key.
+   * @param buffer Ciphertext.
+   * @example
+   * ```ts
+   * import { createSecretKey } from "node:crypto";
+   *
+   * console.log(createSecretKey(new Uint8Array([9])).equals(createSecretKey(new Uint8Array([9]))));
+   * ```
+   */
+  export function privateDecrypt(key: unknown, buffer: Uint8Array): Uint8Array;
 
   /**
    * Default export mirroring `node:crypto` named exports.

@@ -787,8 +787,7 @@ fn output_redirection_and_force_tty_across_subsystems() {
         process.stderr.write("node-err\n");
 
         if (
-            !Deno.core.ops.op_vael_ansi_is_stdout_tty()
-            || typeof isColorEnabled() !== "boolean"
+            typeof isColorEnabled() !== "boolean"
             || !process.stdout.isTTY
             || !tty.isatty(1)
             || !tty.isatty(2)
@@ -820,7 +819,7 @@ fn output_redirection_and_force_tty_across_subsystems() {
             "non_tty.js",
             r#"
             import tty from "node:tty";
-            if (Deno.core.ops.op_vael_ansi_is_stdout_tty() || tty.isatty(1)) {
+            if (tty.isatty(1)) {
                 throw new Error("redirected stdout should default to non-TTY");
             }
             "#,

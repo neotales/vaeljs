@@ -227,7 +227,19 @@ declare module "node:fs" {
    *
    * @since 0.0.0-alpha.0
    */
-  export interface Dirent {
+  export class Dirent {
+    /**
+     * Construct a directory entry. User code normally receives these from `readdir`.
+     *
+     * @example
+     * ```ts
+     * import { Dirent, readdirSync } from "node:fs";
+     *
+     * class Named extends Dirent {}
+     * console.log(readdirSync("/tmp", { withFileTypes: true })[0] instanceof Dirent);
+     * ```
+     */
+    constructor();
     /**
      * Basename of this directory entry.
      *
@@ -1709,6 +1721,21 @@ declare module "node:fs" {
    */
   export function rmSync(path: PathInput, options?: { recursive?: boolean; force?: boolean }): void;
   /**
+   * Synchronously remove a directory.
+   *
+   * @param path Directory to remove.
+   * @param options `recursive` removes a tree. `maxRetries` applies only when `recursive` is true. Sync `retryDelay` is not a sleep: retries run immediately and do not busy-spin the isolate.
+   * @throws {Error} with `code` `"ENOENT"`, `"ENOTDIR"`, or `"ENOTEMPTY"`.
+   * @example
+   * ```ts
+   * import { mkdirSync, rmdirSync } from "node:fs";
+   *
+   * mkdirSync("/tmp/vael-rmdir");
+   * rmdirSync("/tmp/vael-rmdir");
+   * ```
+   */
+  export function rmdirSync(path: PathInput, options?: { recursive?: boolean; maxRetries?: number; retryDelay?: number }): void;
+  /**
    * Synchronously remove a file or symbolic link at `path`.
    *
    * @param path File or symlink path or `file://` URL.
@@ -2797,6 +2824,39 @@ declare module "node:fs" {
    * @since 0.0.0-alpha.0
    */
   export const promises: FsPromises;
+  /**
+   * Asynchronously remove a directory.
+   *
+   * @param path Directory to remove.
+   * @param callback Completion callback.
+   * @example
+   * ```ts
+   * import { mkdirSync, rmdir } from "node:fs";
+   *
+   * mkdirSync("/tmp/vael-rmdir-cb");
+   * rmdir("/tmp/vael-rmdir-cb", (err) => {
+   *   if (err) console.error(err.code);
+   * });
+   * ```
+   */
+  export function rmdir(path: PathInput, callback: FsCallback): void;
+  /**
+   * Asynchronously remove a directory with options.
+   *
+   * @param path Directory to remove.
+   * @param options Recursive and retry options.
+   * @param callback Completion callback.
+   * @example
+   * ```ts
+   * import { mkdirSync, rmdir } from "node:fs";
+   *
+   * mkdirSync("/tmp/vael-rmdir-opt");
+   * rmdir("/tmp/vael-rmdir-opt", { recursive: true }, (err) => {
+   *   if (err) console.error(err.code);
+   * });
+   * ```
+   */
+  export function rmdir(path: PathInput, options: { recursive?: boolean; maxRetries?: number; retryDelay?: number }, callback: FsCallback): void;
 
   /**
    * Default export mirroring `node:fs` named exports.

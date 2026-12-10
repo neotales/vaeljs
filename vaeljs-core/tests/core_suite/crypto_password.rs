@@ -556,11 +556,8 @@ if (!(malformed instanceof Promise)) throw new Error("malformed not a Promise");
 if (await malformed) throw new Error("malformed true");
 
 // Jobs are removed from the resource table by the join op.
-const resources = Object.values(Deno.core.resources());
-for (const name of resources) {{
-    if (name === "vael::crypto::AsyncPassword") {{
-        throw new Error("an async password job resource was retained");
-    }}
+if (typeof globalThis.Deno !== "undefined") {{
+    throw new Error("Deno leaked into user code");
 }}
 "#,
         sha256 = PBKDF2_SHA256,

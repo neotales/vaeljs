@@ -3168,8 +3168,9 @@ fn test_built_in_reports_unsettled_detached_timer() {
         "main.js",
         r#"
 import test from "vael:test";
+import { setTimeout } from "node:timers";
 test("leaves a long timer", () => {
-    Deno.core.createTimer(() => {}, 60_000, undefined, false, true, false);
+    setTimeout(() => {}, 60_000);
 });
 "#,
     );
@@ -3192,9 +3193,12 @@ test("leaves a long timer", () => {
     );
 }
 
-/// A short detached timer that rejects is drained inside the bounded settle
+/// A short detached timer rejection is drained inside the bounded settle
 /// window and reported as an unhandled rejection, not silently lost and not
 /// mislabeled as unsettled.
+///
+/// The timer is not kept alive by the test. `node:timers` holds a ref'd op
+/// across the callback rejection so settle observes it before returning.
 #[test]
 fn test_built_in_drains_short_detached_rejection() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -3203,15 +3207,9 @@ fn test_built_in_drains_short_detached_rejection() {
         "main.js",
         r#"
 import test from "vael:test";
+import { setTimeout } from "node:timers";
 test("late rejection", () => {
-    Deno.core.createTimer(
-        () => { Promise.reject(new Error("late rejection")); },
-        10,
-        undefined,
-        false,
-        true,
-        false,
-    );
+    setTimeout(() => { throw new Error("late rejection"); }, 10);
 });
 "#,
     );
@@ -3418,6 +3416,7 @@ try {
         "node:http", "node:https", "node:dns", "node:dns/promises", "node:tty",
         "node:readline", "node:readline/promises", "node:async_hooks",
         "node:diagnostics_channel", "node:perf_hooks", "node:module", "node:console",
+        "node:constants", "node:v8",
     ];
     for (const spec of allNodeSpecs) {
         const ns = await import(spec);
@@ -3446,7 +3445,7 @@ try {
     let mut runtime = Runtime::new().expect("runtime");
     runtime
         .run_file(&file)
-        .expect("all 39 node:* modules preserve identity and tamper-resistance");
+        .expect("all 41 node:* modules preserve identity and tamper-resistance");
 }
 
 #[test]

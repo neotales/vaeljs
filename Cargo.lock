@@ -5248,6 +5248,7 @@ dependencies = [
  "thiserror",
  "url",
  "vaeljs-std",
+ "zstd",
 ]
 
 [[package]]

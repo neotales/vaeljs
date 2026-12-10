@@ -563,7 +563,15 @@ function createVaelTest(host) {
         }
         for (let round = 0; round < TEST_SETTLE_ROUNDS; round += 1) {
             await testDrain();
-            if (!testEventLoopHasMoreWork()) return true;
+            if (!testEventLoopHasMoreWork()) {
+                // A node:timers callback runs as a microtask of an async op.
+                // That op can leave the pending set before the callback's
+                // rejection is queued. One more turn lets dispatch_rejections
+                // record it before this verdict is treated as idle.
+                await testDrain();
+                if (typeof testFlushUnhandled === "function") testFlushUnhandled();
+                if (!testEventLoopHasMoreWork()) return true;
+            }
         }
         return false;
     }

@@ -1,6 +1,6 @@
 //! Bounded compression, decompression, and CRC-32 backing `node:zlib`.
 //!
-//! Uses `flate2`, `crc32fast`, and pure-Rust `brotli` (`#![forbid(unsafe_code)]`)
+//! Uses `flate2`, `crc32fast`, pure-Rust `brotli`, and `zstd` (`#![forbid(unsafe_code)]`)
 //! with explicit input/output size limits, a compression-ratio bomb check, and
 //! a bounded RFC 1952 gzip header parser so malformed or adversarial inputs
 //! fail closed without unbounded allocations. One-shot helpers and
@@ -20,6 +20,7 @@ use flate2::write::{
     DeflateDecoder as WriteDeflateDecoder, DeflateEncoder, GzDecoder, GzEncoder,
     ZlibDecoder as WriteZlibDecoder, ZlibEncoder,
 };
+use zstd::stream::write::{Decoder as ZstdDecoder, Encoder as ZstdEncoder};
 
 use crate::error::NodeCoreError;
 
@@ -511,6 +512,139 @@ pub fn brotli_decompress(
     }
 }
 
+/// Node `ZSTD_CLEVEL_DEFAULT`.
+pub const ZSTD_DEFAULT_LEVEL: i32 = 3;
+
+/// Minimum accepted Zstd compression level passed through the host (`0` selects the default).
+pub const ZSTD_MIN_LEVEL: i32 = 0;
+
+/// Maximum accepted Zstd compression level.
+pub const ZSTD_MAX_LEVEL: i32 = 22;
+
+/// Default streaming window log (`ZSTD_WINDOWLOG_LIMIT_DEFAULT`).
+pub const ZSTD_DEFAULT_WINDOW_LOG: u32 = 27;
+
+/// Smallest `windowLogMax` zstd will accept.
+const ZSTD_MIN_WINDOW_LOG: u32 = 10;
+
+/// Largest window log this host will allocate (`2^27` = 128 MiB).
+///
+/// A caller log above this, or whose window exceeds `maxOutputLength`, is
+/// rejected. The decoder is never configured with a larger log, so a frame
+/// whose window exceeds the output cap fails closed before the window is
+/// allocated.
+const ZSTD_HOST_MAX_WINDOW_LOG: u32 = 27;
+
+fn floor_log2_usize(n: usize) -> u32 {
+    if n == 0 {
+        return 0;
+    }
+    usize::BITS - 1 - n.leading_zeros()
+}
+
+/// Window log the decoder may allocate for `max_output`.
+///
+/// At least [`ZSTD_MIN_WINDOW_LOG`] when the output cap is below 1 KiB, and
+/// never above [`ZSTD_HOST_MAX_WINDOW_LOG`] or `floor(log2(max_output))`.
+fn max_log_for_output(max_output: usize) -> u32 {
+    if max_output < 1024 {
+        return ZSTD_MIN_WINDOW_LOG;
+    }
+    floor_log2_usize(max_output).clamp(ZSTD_MIN_WINDOW_LOG, ZSTD_HOST_MAX_WINDOW_LOG)
+}
+
+/// Resolves the decoder `windowLogMax` before any zstd window is allocated.
+///
+/// An explicit caller log whose window (`1 << log`) exceeds `max_output`, or
+/// that exceeds [`ZSTD_HOST_MAX_WINDOW_LOG`], is rejected. Otherwise the
+/// decoder is capped at `min(requested_or_default, max_log_for_output)`.
+fn resolve_zstd_window_log(
+    requested: Option<u32>,
+    max_output: usize,
+) -> Result<u32, NodeCoreError> {
+    let cap = max_log_for_output(max_output);
+    match requested {
+        None => Ok(cap.min(ZSTD_DEFAULT_WINDOW_LOG)),
+        Some(bits) if !(ZSTD_MIN_WINDOW_LOG..=31).contains(&bits) => {
+            Err(NodeCoreError::InvalidInput {
+                reason: "zstd windowLogMax must be in 10..=31",
+            })
+        }
+        Some(bits) => {
+            let window = 1u64.checked_shl(bits).unwrap_or(u64::MAX);
+            let exceeds_output = window > u64::try_from(max_output).unwrap_or(u64::MAX);
+            let exceeds_host = bits > ZSTD_HOST_MAX_WINDOW_LOG;
+            if exceeds_output || exceeds_host {
+                return Err(NodeCoreError::InputTooLarge {
+                    limit: max_output,
+                    actual: Some(usize::try_from(window).unwrap_or(usize::MAX)),
+                });
+            }
+            Ok(bits.min(cap))
+        }
+    }
+}
+
+fn parse_zstd_level(level: Option<u32>) -> Result<i32, NodeCoreError> {
+    match level {
+        None => Ok(ZSTD_DEFAULT_LEVEL),
+        Some(0) => Ok(ZSTD_DEFAULT_LEVEL),
+        Some(raw) => {
+            let signed = i32::try_from(raw).unwrap_or(i32::MAX);
+            if (1..=ZSTD_MAX_LEVEL).contains(&signed) {
+                Ok(signed)
+            } else {
+                Err(NodeCoreError::InvalidInput {
+                    reason: "zstd compression level is out of range",
+                })
+            }
+        }
+    }
+}
+
+/// Compresses `input` with Zstandard.
+///
+/// `level` defaults to [`ZSTD_DEFAULT_LEVEL`]. Values outside
+/// [`ZSTD_MIN_LEVEL`]`..=`[`ZSTD_MAX_LEVEL`] are rejected. Output is capped by
+/// the same input limit as gzip.
+pub fn zstd_compress(input: &[u8], level: Option<u32>) -> Result<Vec<u8>, NodeCoreError> {
+    validate_input_len(input)?;
+    let level = parse_zstd_level(level)?;
+    zstd::stream::encode_all(input, level).map_err(map_codec_error)
+}
+
+/// Decompresses Zstandard `input` with the same output and compression-bomb limits as [`gunzip`].
+///
+/// `window_log_max` is `ZSTD_d_windowLogMax`. It is clamped to
+/// `min(requested, floor(log2(max_output)))` and never above 27 before the
+/// decoder is created. An explicit log whose window exceeds `max_output` is
+/// rejected. A frame whose window exceeds that cap fails closed when the
+/// header is read, before an unbounded window is allocated.
+pub fn zstd_decompress(
+    input: &[u8],
+    max_output: Option<usize>,
+    window_log_max: Option<u32>,
+) -> Result<Vec<u8>, NodeCoreError> {
+    validate_input_len(input)?;
+    let max_out = resolve_max_output(max_output)?;
+    if input.is_empty() {
+        return Err(NodeCoreError::InvalidInput {
+            reason: "unexpected end of zstd input",
+        });
+    }
+    let window = resolve_zstd_window_log(window_log_max, max_out)?;
+    let mut decoder =
+        ZstdDecoder::new(BoundedOut::new(input.len(), max_out)).map_err(map_codec_error)?;
+    // Set the cap before any write. zstd allocates the window when the frame
+    // header is read, and refuses a frame whose log exceeds this value.
+    decoder.window_log_max(window).map_err(map_codec_error)?;
+    for slice in input.chunks(STREAM_FEED_SLICE_BYTES) {
+        decoder.write_all(slice).map_err(map_codec_error)?;
+    }
+    let mut sink = decoder.finish().map_err(map_codec_error)?;
+    Ok(sink.take_buf())
+}
+
 /// Codec selected by [`ZlibStream::new`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ZlibStreamKind {
@@ -532,6 +666,10 @@ pub enum ZlibStreamKind {
     BrotliCompress,
     /// Brotli decompress.
     BrotliDecompress,
+    /// Zstandard compress.
+    ZstdCompress,
+    /// Zstandard decompress.
+    ZstdDecompress,
 }
 
 impl ZlibStreamKind {
@@ -547,6 +685,8 @@ impl ZlibStreamKind {
             "unzip" => Ok(Self::Unzip),
             "brotliCompress" => Ok(Self::BrotliCompress),
             "brotliDecompress" => Ok(Self::BrotliDecompress),
+            "zstdCompress" => Ok(Self::ZstdCompress),
+            "zstdDecompress" => Ok(Self::ZstdDecompress),
             _ => Err(NodeCoreError::InvalidInput {
                 reason: "unknown zlib stream kind",
             }),
@@ -556,7 +696,11 @@ impl ZlibStreamKind {
     fn is_encoder(self) -> bool {
         matches!(
             self,
-            Self::Gzip | Self::Deflate | Self::DeflateRaw | Self::BrotliCompress
+            Self::Gzip
+                | Self::Deflate
+                | Self::DeflateRaw
+                | Self::BrotliCompress
+                | Self::ZstdCompress
         )
     }
 }
@@ -572,7 +716,8 @@ pub struct ZlibStreamOptions {
     pub level: Option<u32>,
     /// Brotli quality, `None` or `Some(0..=11)`.
     pub quality: Option<u32>,
-    /// Brotli `lgwin`, `None` or `Some(10..=24)`.
+    /// Brotli `lgwin`, `None` or `Some(10..=24)`. Also the Zstd `windowLogMax`
+    /// for [`ZlibStreamKind::ZstdDecompress`].
     pub lgwin: Option<u32>,
     /// Cumulative output ceiling. Values above [`HARD_MAX_OUTPUT_BYTES`] are rejected.
     pub max_output: Option<usize>,
@@ -606,6 +751,8 @@ enum Engine {
     Unzip(Box<UnzipStream>),
     BrotliCompress(Box<CompressorWriter<BoundedOut>>),
     BrotliDecompress(Box<DecompressorWriter<BoundedOut>>),
+    ZstdCompress(Box<ZstdEncoder<'static, BoundedOut>>),
+    ZstdDecompress(Box<ZstdDecoder<'static, BoundedOut>>),
 }
 
 struct GunzipStream {
@@ -1090,6 +1237,18 @@ impl HasBoundedOut for DecompressorWriter<BoundedOut> {
     }
 }
 
+impl HasBoundedOut for ZstdEncoder<'static, BoundedOut> {
+    fn bounded_mut(&mut self) -> &mut BoundedOut {
+        self.get_mut()
+    }
+}
+
+impl HasBoundedOut for ZstdDecoder<'static, BoundedOut> {
+    fn bounded_mut(&mut self) -> &mut BoundedOut {
+        self.get_mut()
+    }
+}
+
 trait FinishToBounded {
     fn finish_bounded(self) -> io::Result<BoundedOut>;
 }
@@ -1174,6 +1333,18 @@ impl ZlibStream {
             ZlibStreamKind::BrotliDecompress => Engine::BrotliDecompress(Box::new(
                 DecompressorWriter::new(sink, BROTLI_IO_BUFFER_BYTES),
             )),
+            ZlibStreamKind::ZstdCompress => {
+                let level = parse_zstd_level(opts.level)?;
+                Engine::ZstdCompress(Box::new(
+                    ZstdEncoder::new(sink, level).map_err(map_codec_error)?,
+                ))
+            }
+            ZlibStreamKind::ZstdDecompress => {
+                let window = resolve_zstd_window_log(opts.lgwin, max_output)?;
+                let mut decoder = ZstdDecoder::new(sink).map_err(map_codec_error)?;
+                decoder.window_log_max(window).map_err(map_codec_error)?;
+                Engine::ZstdDecompress(Box::new(decoder))
+            }
         };
         Ok(Self {
             kind,
@@ -1233,6 +1404,7 @@ impl ZlibStream {
             Engine::Deflate(enc) => feed_slices(enc.as_mut(), chunk, total_in),
             Engine::DeflateRaw(enc) => feed_slices(enc.as_mut(), chunk, total_in),
             Engine::BrotliCompress(enc) => feed_slices(enc.as_mut(), chunk, total_in),
+            Engine::ZstdCompress(enc) => feed_slices(enc.as_mut(), chunk, total_in),
             _ => Err(NodeCoreError::InvalidInput {
                 reason: "zlib stream in invalid state",
             }),
@@ -1246,6 +1418,7 @@ impl ZlibStream {
             Engine::Deflate(enc) => flush_writer(enc.as_mut(), total_in),
             Engine::DeflateRaw(enc) => flush_writer(enc.as_mut(), total_in),
             Engine::BrotliCompress(enc) => flush_writer(enc.as_mut(), total_in),
+            Engine::ZstdCompress(enc) => flush_writer(enc.as_mut(), total_in),
             _ => Ok(Vec::new()),
         }
     }
@@ -1260,6 +1433,7 @@ impl ZlibStream {
                 Engine::InflateRaw(dec) => feed_slices(dec.as_mut(), slice, self.total_in)?,
                 Engine::Unzip(dec) => dec.push(slice, self.total_in, self.max_output)?,
                 Engine::BrotliDecompress(dec) => feed_slices(dec.as_mut(), slice, self.total_in)?,
+                Engine::ZstdDecompress(dec) => feed_slices(dec.as_mut(), slice, self.total_in)?,
                 _ => {
                     return Err(NodeCoreError::InvalidInput {
                         reason: "zlib stream in invalid state",
@@ -1304,6 +1478,7 @@ impl ZlibStream {
             Engine::InflateRaw(dec) => flush_writer(dec.as_mut(), total_in),
             Engine::Unzip(dec) => dec.flush(total_in),
             Engine::BrotliDecompress(dec) => flush_writer(dec.as_mut(), total_in),
+            Engine::ZstdDecompress(dec) => flush_writer(dec.as_mut(), total_in),
             _ => Ok(Vec::new()),
         }
     }
@@ -1323,6 +1498,10 @@ impl ZlibStream {
                 let mut sink = enc.finish().map_err(map_codec_error)?;
                 Ok(sink.take_buf())
             }
+            Engine::ZstdCompress(enc) => {
+                let mut sink = enc.finish().map_err(map_codec_error)?;
+                Ok(sink.take_buf())
+            }
             Engine::Gunzip(dec) => dec.finish(),
             Engine::Inflate(dec) => finish_decoder(*dec),
             Engine::InflateRaw(dec) => finish_decoder(*dec),
@@ -1336,6 +1515,10 @@ impl ZlibStream {
                         reason: "unexpected end of brotli input",
                     }),
                 }
+            }
+            Engine::ZstdDecompress(dec) => {
+                let mut sink = dec.finish().map_err(map_codec_error)?;
+                Ok(sink.take_buf())
             }
         }
     }
@@ -1717,6 +1900,73 @@ mod tests {
         assert_eq!(
             brotli_decompress(b"not-brotli", None).unwrap_err().code(),
             NodeCoreErrorCode::InvalidInput
+        );
+    }
+
+    #[test]
+    fn zstd_one_shot_and_stream_round_trip() {
+        let payload = b"vaeljs zstd one-shot payload".repeat(8);
+        let compressed = zstd_compress(&payload, Some(3)).unwrap();
+        assert_eq!(
+            zstd_decompress(&compressed, None, Some(23)).unwrap(),
+            payload
+        );
+        assert_eq!(
+            zstd_decompress(b"not-zstd", None, None).unwrap_err().code(),
+            NodeCoreErrorCode::InvalidInput
+        );
+        let opts = ZlibStreamOptions {
+            level: Some(3),
+            lgwin: Some(23),
+            ..ZlibStreamOptions::default()
+        };
+        let mut enc = ZlibStream::new(ZlibStreamKind::ZstdCompress, opts).unwrap();
+        let mut out = enc.push_chunk(&payload).unwrap();
+        out.extend(enc.finish().unwrap());
+        let mut dec = ZlibStream::new(ZlibStreamKind::ZstdDecompress, opts).unwrap();
+        let mut plain = dec.push_chunk(&out).unwrap();
+        plain.extend(dec.finish().unwrap());
+        assert_eq!(plain, payload);
+    }
+
+    #[test]
+    fn zstd_window_log_above_output_cap_is_rejected_before_decode() {
+        let err = zstd_decompress(b"not-used", Some(1024), Some(31)).unwrap_err();
+        assert_eq!(err.code(), NodeCoreErrorCode::InputTooLarge);
+        let stream_err = match ZlibStream::new(
+            ZlibStreamKind::ZstdDecompress,
+            ZlibStreamOptions {
+                lgwin: Some(31),
+                max_output: Some(1024),
+                ..ZlibStreamOptions::default()
+            },
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("windowLogMax 31 must be rejected before decoder allocation"),
+        };
+        assert_eq!(stream_err.code(), NodeCoreErrorCode::InputTooLarge);
+
+        let payload = vec![b'a'; 4096];
+        let compressed = zstd_compress(&payload, Some(1)).unwrap();
+        let mut dec = ZlibStream::new(
+            ZlibStreamKind::ZstdDecompress,
+            ZlibStreamOptions {
+                max_output: Some(1024),
+                ..ZlibStreamOptions::default()
+            },
+        )
+        .unwrap();
+        let pushed = dec.push_chunk(&compressed);
+        let err = match pushed {
+            Err(err) => err,
+            Ok(_) => dec.finish().expect_err("expanding zstd payload must fail"),
+        };
+        assert!(
+            matches!(
+                err.code(),
+                NodeCoreErrorCode::InputTooLarge | NodeCoreErrorCode::InvalidInput
+            ),
+            "streaming zstd maxOutputLength must fail closed, got {err:?}"
         );
     }
 

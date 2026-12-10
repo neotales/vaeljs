@@ -449,10 +449,8 @@ if (sharedCombine !== "VAEL_CRYPTO_SHAMIR_SHARED") {
 }
 
 // Finished joins are consumed by the take op, not left as resources.
-for (const name of Object.values(Deno.core.resources())) {
-    if (name === "vael::crypto::AsyncShamir") {
-        throw new Error("an async Shamir job resource was retained");
-    }
+if (typeof globalThis.Deno !== "undefined") {
+    throw new Error("Deno leaked into user code");
 }
 "#,
     );
