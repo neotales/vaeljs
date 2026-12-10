@@ -45,6 +45,20 @@
       "vjs": "pass",
       "vjsLite": "pass"
     },
+    "wpt_webcrypto.test.js": {
+      "module": "wpt:WebCryptoAPI",
+      "mode": "vael-test",
+      "flags": ["--node-globals"],
+      "vjs": "pass",
+      "vjsLite": "pass"
+    },
+    "wpt_structured_clone.test.js": {
+      "module": "wpt:structured-clone",
+      "mode": "vael-test",
+      "flags": ["--node-globals"],
+      "vjs": "pass",
+      "vjsLite": "pass"
+    },
     "policy_divergences.test.js": {
       "module": "policy",
       "mode": "vael-test",
@@ -58,8 +72,21 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "vjsExpectedError": "cannot resolve `node:test`",
+      "vjsLiteExpectedError": "Error resolving module 'node:test'",
       "category": "unsupported-module",
       "reason": "Depends on node:test (Not Planned; use vael:test)"
+    },
+    "parallel/test-async-hooks-enable-disable.mjs": {
+      "module": "node:async_hooks",
+      "mode": "adapted-esm",
+      "flags": ["--node-globals"],
+      "vjs": "pass",
+      "vjsLite": "skip",
+      "vjsLiteExpectedError": "Error resolving module 'node:async_hooks'",
+      "category": "unsupported-module",
+      "reason": "Release binary alpha.12 does not implement node:async_hooks in the VaelJS Lite runtime",
+      "todo": "TODO(post-wave2-build): promote vjsLite to pass once a fresh dev binary is built (async_hooks landed on dev 7bc932e)"
     },
     "parallel/test-buffer-compare.mjs": {
       "module": "node:buffer",
@@ -84,8 +111,24 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "vjsExpectedError": "invalid encoded data: latin1 input contains code point above U+00FF",
+      "vjsLiteExpectedError": "Conversion from string failed: invalid utf-8 sequence",
       "category": "policy-divergence",
       "reason": "VaelJS strict-encoding intentionally rejects code points > U+00FF in latin1 (test asserts silent truncation)"
+    },
+    "parallel/test-buffer-isencoding.mjs": {
+      "module": "node:buffer",
+      "mode": "adapted-esm",
+      "flags": ["--node-globals"],
+      "vjs": "pass",
+      "vjsLite": "pass"
+    },
+    "parallel/test-buffer-slice.mjs": {
+      "module": "node:buffer",
+      "mode": "adapted-esm",
+      "flags": ["--node-globals"],
+      "vjs": "pass",
+      "vjsLite": "pass"
     },
     "parallel/test-buffer-swap.mjs": {
       "module": "node:buffer",
@@ -98,6 +141,7 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "expectedError": "Digest method not supported",
       "category": "policy-divergence",
       "reason": "VaelJS intentionally rejects MD5/SHA-1 (also uses SHAKE XOF and fs.createReadStream)"
     },
@@ -106,6 +150,8 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "vjsExpectedError": "does not provide an export named 'kMaxLength'",
+      "vjsLiteExpectedError": "Could not find export 'kMaxLength'",
       "category": "missing-api",
       "reason": "Uses crypto.createSecretKey (KeyObject) and node:buffer kMaxLength"
     },
@@ -114,6 +160,8 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "vjsExpectedError": "cannot resolve `internal/event_target`",
+      "vjsLiteExpectedError": "Error resolving module 'internal/event_target'",
       "category": "unsupported-module",
       "reason": "Requires --expose-internals (internal/event_target)"
     },
@@ -122,6 +170,8 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "vjsExpectedError": "cannot resolve `internal/test/binding`",
+      "vjsLiteExpectedError": "Error resolving module 'internal/test/binding'",
       "category": "unsupported-module",
       "reason": "Requires --expose-internals (internal/test/binding)"
     },
@@ -130,6 +180,7 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "expectedError": "prefix must be a string",
       "category": "missing-api",
       "reason": "Depends on callback fs.mkdtemp and process warning events (common.expectWarning)"
     },
@@ -138,14 +189,25 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "vjsExpectedError": "cannot resolve `node:worker_threads`",
+      "vjsLiteExpectedError": "Error resolving module 'node:worker_threads'",
       "category": "unsupported-module",
       "reason": "Imports node:worker_threads (Not Planned) and unvendored fixtures"
+    },
+    "parallel/test-fs-rmdir-type-check.mjs": {
+      "module": "node:fs",
+      "mode": "adapted-esm",
+      "flags": ["--node-globals"],
+      "vjs": "pass",
+      "vjsLite": "pass"
     },
     "parallel/test-os-eol.mjs": {
       "module": "node:os",
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "vjsExpectedError": "Cannot redefine property: EOL",
+      "vjsLiteExpectedError": "property is not configurable",
       "category": "policy-divergence",
       "reason": "VaelJS freezes module export objects; test attempts Object.defineProperties(os, { EOL: ... })"
     },
@@ -154,6 +216,7 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "expectedError": "'.js' strictEqual ''",
       "category": "policy-divergence",
       "reason": "VaelJS path.basename preserves full filename when suffix equals basename"
     },
@@ -180,6 +243,7 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "expectedError": "path.win32.join(\"./upload\",\"/../C:/Windows\")",
       "category": "missing-api",
       "reason": "Win32 join edge-case assertions diverge from vaeljs-node-core path.win32"
     },
@@ -188,6 +252,7 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "expectedError": "'C:\\\\Windows' strictEqual",
       "category": "missing-api",
       "reason": "Win32 normalize edge-case assertion diverges from vaeljs-node-core path.win32"
     },
@@ -196,6 +261,7 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "expectedError": "another_path",
       "category": "missing-api",
       "reason": "Win32 path.format separator edge case diverges from vaeljs-node-core path.win32"
     },
@@ -204,6 +270,7 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "expectedError": "path.win32.relative",
       "category": "missing-api",
       "reason": "Win32 UNC share relative path edge cases diverge from vaeljs-node-core path.win32"
     },
@@ -212,14 +279,28 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "expectedError": "Win32 resolve requires an absolute base",
       "category": "policy-divergence",
       "reason": "VaelJS path.win32.resolve intentionally rejects relative Win32 drive bases without an absolute drive/share root"
+    },
+    "parallel/test-process-features.mjs": {
+      "module": "node:process",
+      "mode": "adapted-esm",
+      "flags": ["--node-globals"],
+      "vjs": "skip",
+      "vjsLite": "skip",
+      "expectedError": "Cannot convert undefined or null to object",
+      "category": "missing-api",
+      "reason": "Release binary alpha.12 does not expose process.features (landed with the W2-B Node quick wins on dev 7bc932e)",
+      "todo": "TODO(post-wave2-build): promote vjs and vjsLite to pass once a fresh dev binary is built"
     },
     "parallel/test-querystring.mjs": {
       "module": "node:querystring",
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "vjsExpectedError": "cannot resolve `node:vm`",
+      "vjsLiteExpectedError": "Error resolving module 'node:vm'",
       "category": "unsupported-module",
       "reason": "Imports node:vm (Not Planned)"
     },
@@ -227,9 +308,7 @@
       "module": "node:stream",
       "mode": "adapted-esm",
       "vjs": "pass",
-      "vjsLite": "skip",
-      "category": "engine-scope",
-      "reason": "Passes on V8; imports node:timers which is V8-only (intentionally omitted in Lite)"
+      "vjsLite": "pass"
     },
     "parallel/test-stream-readable-ended.mjs": {
       "module": "node:stream",
@@ -260,14 +339,39 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "vjsExpectedError": "cannot resolve `node:test`",
+      "vjsLiteExpectedError": "Error resolving module 'node:test'",
       "category": "unsupported-module",
       "reason": "Depends on node:test (Not Planned); node:timers/promises is also V8-only (omitted in Lite)"
+    },
+    "parallel/test-timers-clearImmediate.mjs": {
+      "module": "node:timers",
+      "mode": "adapted-esm",
+      "flags": ["--node-globals"],
+      "vjs": "pass",
+      "vjsLite": "pass"
+    },
+    "parallel/test-timers-immediate.mjs": {
+      "module": "node:timers",
+      "mode": "adapted-esm",
+      "flags": ["--node-globals"],
+      "vjs": "pass",
+      "vjsLite": "pass"
+    },
+    "parallel/test-timers-zero-timeout.mjs": {
+      "module": "node:timers",
+      "mode": "adapted-esm",
+      "flags": ["--node-globals"],
+      "vjs": "pass",
+      "vjsLite": "pass"
     },
     "parallel/test-url-format.mjs": {
       "module": "node:url",
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "vjsExpectedError": "cannot resolve `node:test`",
+      "vjsLiteExpectedError": "Error resolving module 'node:test'",
       "category": "unsupported-module",
       "reason": "Depends on node:test (Not Planned) and legacy url.format"
     },
@@ -276,6 +380,7 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "expectedError": "Missing expected exception.",
       "category": "missing-api",
       "reason": "Depends on legacy url.parse"
     },
@@ -284,22 +389,41 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "expectedError": "0 strictEqual 1",
       "category": "missing-api",
       "reason": "Depends on child_process uncaughtException fixtures and util.callbackify length/name metadata"
+    },
+    "parallel/test-util-deprecate.mjs": {
+      "module": "node:util",
+      "mode": "adapted-esm",
+      "flags": ["--node-globals"],
+      "vjs": "pass",
+      "vjsLite": "pass"
     },
     "parallel/test-util-format.mjs": {
       "module": "node:util",
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "vjsExpectedError": "Cannot destructure property 'numericSeparator'",
+      "vjsLiteExpectedError": "Cannot convert undefined or null to object",
       "category": "missing-api",
       "reason": "Depends on util.inspect.defaultOptions (numericSeparator) and full util.inspect parity"
+    },
+    "parallel/test-util-isDeepStrictEqual.mjs": {
+      "module": "node:util",
+      "mode": "adapted-esm",
+      "flags": ["--node-globals"],
+      "vjs": "pass",
+      "vjsLite": "pass"
     },
     "parallel/test-util-promisify.mjs": {
       "module": "node:util",
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "vjsExpectedError": "cannot resolve `node:vm`",
+      "vjsLiteExpectedError": "Error resolving module 'node:vm'",
       "category": "unsupported-module",
       "reason": "Requires --expose-internals (internal/util) and node:vm (Not Planned)"
     },
@@ -308,8 +432,24 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
+      "vjsExpectedError": "cannot resolve `node:vm`",
+      "vjsLiteExpectedError": "Error resolving module 'node:vm'",
       "category": "unsupported-module",
       "reason": "Requires --expose-internals (internal/test/binding) and node:vm (Not Planned)"
+    },
+    "parallel/test-zlib-brotli-from-string.mjs": {
+      "module": "node:zlib",
+      "mode": "adapted-esm",
+      "flags": ["--node-globals"],
+      "vjs": "pass",
+      "vjsLite": "pass"
+    },
+    "parallel/test-zlib-close-after-write.mjs": {
+      "module": "node:zlib",
+      "mode": "adapted-esm",
+      "flags": ["--node-globals"],
+      "vjs": "pass",
+      "vjsLite": "pass"
     },
     "parallel/test-zlib-const.mjs": {
       "module": "node:zlib",
@@ -322,6 +462,31 @@
       "mode": "adapted-esm",
       "vjs": "pass",
       "vjsLite": "pass"
+    },
+    "parallel/test-zlib-empty-buffer.mjs": {
+      "module": "node:zlib",
+      "mode": "adapted-esm",
+      "flags": ["--node-globals"],
+      "vjs": "pass",
+      "vjsLite": "pass"
+    },
+    "parallel/test-zlib-from-string.mjs": {
+      "module": "node:zlib",
+      "mode": "adapted-esm",
+      "flags": ["--node-globals"],
+      "vjs": "pass",
+      "vjsLite": "pass"
+    }
+    ,
+    "unicode_segmenter.test.js": {
+      "module": "Intl.Segmenter",
+      "mode": "vael-test",
+      "vjs": "pass",
+      "vjsLite": "skip",
+      "vjsLiteExpectedError": "ReferenceError: Intl is not defined",
+      "category": "engine-scope",
+      "reason": "Release binary alpha.12 Lite runtime does not provide Intl.Segmenter",
+      "todo": "TODO(post-wave2-build): promote vjsLite to pass once a fresh dev binary is built (Intl.Segmenter landed on dev 7bc932e)"
     }
   }
 }
