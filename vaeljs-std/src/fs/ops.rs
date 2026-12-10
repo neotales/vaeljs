@@ -10,7 +10,10 @@ use crate::fs::types::{
     RecursiveDirEntry, RemoveOptions, SymlinkKind, WriteOptions,
 };
 
-const MAX_PREALLOC_BYTES: usize = 1024 * 1024;
+// Upper bound on the bytes preallocated from a file's metadata length. Large
+// enough that a 32 MiB read fits in one allocation, small enough that a huge
+// or sparse file cannot turn a small read into an out-of-memory event.
+const MAX_PREALLOC_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TEMP_ATTEMPTS: usize = 16;
 const TEMP_RANDOM_BYTES: usize = 16;
 
@@ -482,6 +485,9 @@ pub fn read_file(path: impl AsRef<Path>, options: ReadOptions) -> Result<Vec<u8>
             usize::try_from(meta.len().min(max_bytes))
                 .unwrap_or(0)
                 .min(MAX_PREALLOC_BYTES)
+                // One spare byte lets the final EOF probe read 0 bytes without
+                // growing the buffer (`std::fs::read` uses the same technique).
+                .saturating_add(1)
         } else {
             0
         };
@@ -504,6 +510,9 @@ pub fn read_file(path: impl AsRef<Path>, options: ReadOptions) -> Result<Vec<u8>
             usize::try_from(meta.len())
                 .unwrap_or(0)
                 .min(MAX_PREALLOC_BYTES)
+                // One spare byte lets the final EOF probe read 0 bytes without
+                // growing the buffer (`std::fs::read` uses the same technique).
+                .saturating_add(1)
         } else {
             0
         };
@@ -2210,5 +2219,40 @@ mod tests {
             "only",
             "an empty parent must not gain a separator"
         );
+    }
+
+    #[test]
+    fn read_file_reads_large_files_exactly_and_enforces_max_bytes() {
+        // Unit test (critical hot path): the preallocation decision is internal
+        // capacity behaviour, so the only observable contract is exact bytes
+        // and the `max_bytes` boundary. A 2 MiB file exceeds the old 1 MiB
+        // preallocation cap, exercising the growth path this change removes.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.bin");
+        let len = 2 * 1024 * 1024 + 7;
+        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        fs::write(&path, &data).unwrap();
+
+        let bytes = read_file(&path, ReadOptions::default()).unwrap();
+        assert_eq!(bytes, data);
+
+        // Exactly `len` bytes is allowed; one byte less must fail.
+        let exact = read_file(
+            &path,
+            ReadOptions {
+                max_bytes: Some(len as u64),
+            },
+        )
+        .unwrap();
+        assert_eq!(exact, data);
+
+        let over = read_file(
+            &path,
+            ReadOptions {
+                max_bytes: Some(len as u64 - 1),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(over.code(), FsErrorCode::TooLarge);
     }
 }

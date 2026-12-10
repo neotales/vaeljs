@@ -1223,6 +1223,7 @@ fn http_smuggling_and_res_resume_and_proto_security() {
     let script = r#"
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
+import { EventEmitter } from "node:events";
 import http from "node:http";
 import net from "node:net";
 
@@ -1254,6 +1255,29 @@ async function sendRaw(rawReq) {
         sock.on("error", reject);
     });
 }
+
+// Deliver the request one byte at a time so the CRLFCRLF boundary crosses
+// several data events, rather than relying on a single socket packet.
+const fragmentedResp = await new Promise((resolve, reject) => {
+    const sock = net.connect(port, "127.0.0.1");
+    const chunks = [];
+    const request = Buffer.from("GET / HTTP/1.1\r\nHost: localhost\r\nX-Fragmented: \t value \t\r\nConnection: close\r\n\r\n");
+    sock.on("connect", () => {
+        sock.setNoDelay(true);
+        for (const byte of request) sock.write(Buffer.from([byte]));
+    });
+    sock.on("data", (chunk) => chunks.push(chunk));
+    sock.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    sock.on("error", reject);
+});
+assert.ok(fragmentedResp.startsWith("HTTP/1.1 200 "));
+assert.equal(receivedHeaders["x-fragmented"], "value");
+
+// An over-cap header is rejected before it can be parsed or dispatched.
+const oversizedResp = await sendRaw(
+    `GET / HTTP/1.1\r\nHost: localhost\r\nX-Oversized: ${"a".repeat(100_000)}\r\n\r\n`,
+);
+assert.ok(oversizedResp.startsWith("HTTP/1.1 431 "));
 
 // TE + CL -> 400 Bad Request + connection closed
 const teClResp = await sendRaw(
@@ -1309,6 +1333,284 @@ http.globalAgent.destroy();
 await new Promise((r) => server.close(r));
 "#;
     assert_eq!(run_js(script).expect("http security test"), None);
+}
+
+#[test]
+fn http_header_fragmentation_and_write_coalescing() {
+    let script = r#"
+import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
+import { EventEmitter } from "node:events";
+import http from "node:http";
+import net from "node:net";
+import timers from "node:timers";
+
+const sleep = (ms) => new Promise((resolve) => timers.setTimeout(resolve, ms));
+
+function splitHead(raw) {
+    const idx = raw.indexOf("\r\n\r\n");
+    assert.ok(idx > 0, "response must contain a header terminator");
+    const headLines = raw.subarray(0, idx).toString("latin1").split("\r\n");
+    const statusLine = headLines.shift();
+    const headers = Object.create(null);
+    for (const line of headLines) {
+        const colon = line.indexOf(":");
+        headers[line.slice(0, colon).toLowerCase()] = line.slice(colon + 1).trim();
+    }
+    return { statusLine, headers, body: raw.subarray(idx + 4) };
+}
+
+function decodeChunked(body) {
+    const parts = [];
+    let pos = 0;
+    for (;;) {
+        const lineEnd = body.indexOf("\r\n", pos);
+        assert.ok(lineEnd >= 0, "chunk size line must be present");
+        const size = parseInt(body.subarray(pos, lineEnd).toString("latin1"), 16);
+        assert.ok(Number.isInteger(size) && size >= 0, "chunk size must be valid hex");
+        pos = lineEnd + 2;
+        if (size === 0) {
+            assert.equal(body.subarray(pos, pos + 2).toString("latin1"), "\r\n", "chunked terminator");
+            pos += 2;
+            break;
+        }
+        parts.push(body.subarray(pos, pos + size));
+        pos += size;
+        assert.equal(body.subarray(pos, pos + 2).toString("latin1"), "\r\n", "chunk trailing CRLF");
+        pos += 2;
+    }
+    assert.equal(pos, body.length, "no bytes may follow the chunked terminator");
+    return Buffer.concat(parts);
+}
+
+function writeChunk(sock, chunk) {
+    return new Promise((resolve, reject) => {
+        try {
+            sock.write(chunk, (err) => (err ? reject(err) : resolve()));
+        } catch (err) {
+            reject(err);
+        }
+    });
+}
+
+// Drives a raw HTTP/1.1 exchange. `splitTerminator` delivers the final four
+// bytes (`\r\n\r\n`) one at a time with a gap, so the terminator must be
+// recognised across four separate data events. `sliceBytes` delivers the
+// whole payload in fixed slices to exercise multi-chunk accumulation.
+function exchange(port, payload, options = {}) {
+    const { splitTerminator = false, sliceBytes = 0, limitBytes = 0 } = options;
+    return new Promise((resolve) => {
+        const sock = net.connect(port, "127.0.0.1");
+        const chunks = [];
+        let settled = false;
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            resolve(Buffer.concat(chunks));
+        };
+        sock.setNoDelay(true);
+        sock.on("data", (d) => chunks.push(d));
+        sock.on("end", finish);
+        sock.on("close", finish);
+        sock.on("error", () => {});
+        sock.on("connect", async () => {
+            const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, "latin1");
+            try {
+                if (splitTerminator) {
+                    const prefixLen = buf.length - 4;
+                    await writeChunk(sock, buf.subarray(0, prefixLen));
+                    for (let i = prefixLen; i < buf.length; i++) {
+                        await sleep(2);
+                        await writeChunk(sock, buf.subarray(i, i + 1));
+                    }
+                } else if (sliceBytes > 0) {
+                    const stop = limitBytes > 0 ? Math.min(limitBytes, buf.length) : buf.length;
+                    for (let i = 0; i < stop; i += sliceBytes) {
+                        await writeChunk(sock, buf.subarray(i, i + sliceBytes));
+                    }
+                } else {
+                    await writeChunk(sock, limitBytes > 0 ? buf.subarray(0, limitBytes) : buf);
+                }
+                // Deliberately do not half-close: `Connection: close` makes the
+                // server end the socket after the response, and ending our side
+                // early can close the server socket before it writes.
+            } catch {
+                // An oversized header makes the server close mid-write.
+            }
+        });
+    });
+}
+
+const bigValue = "b".repeat(8000);
+let seenBig = null;
+const server = http.createServer((req, res) => {
+    if (req.url === "/coalesce-cl") {
+        res.writeHead(200, { "content-length": "5" });
+        res.end("hello");
+        return;
+    }
+    if (req.url === "/coalesce-chunked") {
+        res.write("ab");
+        res.end("cd");
+        return;
+    }
+    if (req.url === "/coalesce-flush") {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.flushHeaders();
+        res.write("x");
+        res.end("y");
+        return;
+    }
+    if (req.url === "/head") {
+        res.writeHead(200);
+        res.end("must-not-be-written-for-head");
+        return;
+    }
+    if (req.url === "/no-content") {
+        res.writeHead(204);
+        res.end("must-not-be-written-for-204");
+        return;
+    }
+    if (req.url === "/big") {
+        seenBig = String(req.headers["x-big"] || "");
+        res.writeHead(200, { "content-length": "2" });
+        res.end("ok");
+        return;
+    }
+    res.writeHead(200, { "content-length": "4" });
+    res.end("root");
+});
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+const port = server.address().port;
+const get = (path) => `GET ${path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`;
+
+// 1. Server request terminator split across four separate data events.
+const splitRaw = await exchange(port, get("/split"), { splitTerminator: true });
+const split = splitHead(splitRaw);
+assert.ok(split.statusLine.startsWith("HTTP/1.1 200 "), "split request terminator parsed");
+assert.equal(split.body.toString("latin1"), "root");
+
+// 2. Under-cap large request header accumulated across 64-byte chunks.
+const bigReq = `GET /big HTTP/1.1\r\nHost: localhost\r\nX-Big: ${bigValue}\r\nConnection: close\r\n\r\n`;
+const bigRaw = await exchange(port, Buffer.from(bigReq, "latin1"), { sliceBytes: 64 });
+const big = splitHead(bigRaw);
+assert.ok(big.statusLine.startsWith("HTTP/1.1 200 "), "multi-chunk request header parsed");
+assert.equal(seenBig, bigValue);
+
+// 3. Over-cap request header in 64-byte chunks is still rejected with 431.
+// Only the first bytes past the cap are sent so the server's 431 reply is not
+// lost to a reset caused by a large unread receive queue.
+const overReq = `GET / HTTP/1.1\r\nHost: localhost\r\nX-Over: ${"a".repeat(40000)}\r\nConnection: close\r\n\r\n`;
+const overRaw = await exchange(port, Buffer.from(overReq, "latin1"), { sliceBytes: 64, limitBytes: 17000 });
+assert.ok(overRaw.toString("latin1").startsWith("HTTP/1.1 431 "), "over-cap request header rejected");
+
+// 4. res.end(body) with an explicit Content-Length is one valid write.
+const cl = splitHead(await exchange(port, get("/coalesce-cl")));
+assert.ok(cl.statusLine.startsWith("HTTP/1.1 200 "));
+assert.equal(cl.headers["content-length"], "5");
+assert.equal(cl.body.toString("latin1"), "hello");
+
+// 5. res.write + res.end with default chunked framing stays wire-valid.
+const ck = splitHead(await exchange(port, get("/coalesce-chunked")));
+assert.ok(ck.statusLine.startsWith("HTTP/1.1 200 "));
+assert.equal(String(ck.headers["transfer-encoding"]).toLowerCase(), "chunked");
+assert.equal(decodeChunked(ck.body).toString("latin1"), "abcd");
+
+// 6. flushHeaders() before write/end keeps the head and body ordered.
+const flush = splitHead(await exchange(port, get("/coalesce-flush")));
+assert.ok(flush.statusLine.startsWith("HTTP/1.1 200 "));
+assert.equal(decodeChunked(flush.body).toString("latin1"), "xy");
+
+// 7. HEAD sends no body and no chunked terminator.
+const head = splitHead(await exchange(port, "HEAD /head HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+assert.ok(head.statusLine.startsWith("HTTP/1.1 200 "));
+assert.equal(head.body.length, 0);
+assert.equal(head.headers["transfer-encoding"], undefined);
+
+// 8. 204 sends no body and no framing headers.
+const noContent = splitHead(await exchange(port, get("/no-content")));
+assert.ok(noContent.statusLine.startsWith("HTTP/1.1 204 "));
+assert.equal(noContent.body.length, 0);
+assert.equal(noContent.headers["transfer-encoding"], undefined);
+
+// 9. Client response terminator split across four separate data events.
+const fragServer = net.createServer((sock) => {
+    sock.on("error", () => {});
+    sock.once("data", async () => {
+        sock.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close");
+        for (const ch of ["\r", "\n", "\r", "\n"]) {
+            await sleep(2);
+            sock.write(ch);
+        }
+        sock.write("ok");
+        sock.end();
+    });
+});
+await new Promise((r) => fragServer.listen(0, "127.0.0.1", r));
+const fragBody = await new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port: fragServer.address().port, path: "/" }, (res) => {
+        const chunks = [];
+        res.on("data", (d) => chunks.push(d));
+        res.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    });
+    req.on("error", reject);
+    req.end();
+});
+assert.equal(fragBody, "ok");
+await new Promise((r) => fragServer.close(r));
+
+// 10. Client multi-chunk response header under the cap parses exactly.
+const bigHeaderValue = "c".repeat(8000);
+const bigHeaderServer = net.createServer((sock) => {
+    sock.on("error", () => {});
+    sock.once("data", () => {
+        const buf = Buffer.from(
+            `HTTP/1.1 200 OK\r\nX-Big: ${bigHeaderValue}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok`,
+            "latin1",
+        );
+        for (let i = 0; i < buf.length; i += 64) sock.write(buf.subarray(i, i + 64));
+        sock.end();
+    });
+});
+await new Promise((r) => bigHeaderServer.listen(0, "127.0.0.1", r));
+const bigHeaderResult = await new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port: bigHeaderServer.address().port, path: "/" }, (res) => {
+        resolve({ value: String(res.headers["x-big"] || ""), status: res.statusCode });
+        res.resume();
+    });
+    req.on("error", reject);
+    req.end();
+});
+assert.equal(bigHeaderResult.status, 200);
+assert.equal(bigHeaderResult.value, bigHeaderValue);
+await new Promise((r) => bigHeaderServer.close(r));
+
+// 11. Over-cap client response header still fails with HPE_HEADER_OVERFLOW.
+const overflowServer = net.createServer((sock) => {
+    sock.on("error", () => {});
+    sock.once("data", () => {
+        const buf = Buffer.from(`HTTP/1.1 200 OK\r\nX-Giant: ${"g".repeat(40000)}\r\n\r\n`, "latin1");
+        for (let i = 0; i < buf.length; i += 64) sock.write(buf.subarray(i, i + 64));
+    });
+});
+await new Promise((r) => overflowServer.listen(0, "127.0.0.1", r));
+const overflowResult = await new Promise((resolve) => {
+    const req = http.request({ host: "127.0.0.1", port: overflowServer.address().port, path: "/" }, () => {
+        resolve("unexpected-response");
+    });
+    req.on("error", (err) => resolve(err.code || err.message));
+    req.end();
+});
+assert.equal(overflowResult, "HPE_HEADER_OVERFLOW");
+await new Promise((r) => overflowServer.close(r));
+
+http.globalAgent.destroy();
+await new Promise((r) => server.close(r));
+"#;
+    assert_eq!(
+        run_js(script).expect("http fragmentation/coalescing test"),
+        None
+    );
 }
 
 #[test]
@@ -4121,4 +4423,728 @@ assert.equal(request.destroyed, true);
         server.shutdown();
         assert_eq!(result.expect("http2 close-then-destroy test"), None);
     }
+}
+
+#[test]
+fn http_perf_pass1_security_and_compat_regressions() {
+    let script = r#"
+import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
+import { EventEmitter } from "node:events";
+import http from "node:http";
+import net from "node:net";
+
+const big = Buffer.alloc(16 * 1024 * 1024, 0x41);
+const server = http.createServer((req, res) => {
+    if (req.url === "/recover") {
+        try { res.end("bad", "bogus-encoding-xyz"); } catch {}
+        res.write("a"); res.write("b"); res.end(); return;
+    }
+    if (req.url === "/large-cl") {
+        const chunks = [];
+        req.on("data", c => chunks.push(c));
+        req.on("end", () => {
+            const uploaded = Buffer.concat(chunks);
+            assert.equal(uploaded.length, big.length);
+            assert.equal(uploaded.equals(big), true);
+            res.writeHead(200, { "content-length": uploaded.length });
+            res.end(uploaded);
+        });
+        return;
+    }
+    if (req.url === "/large-chunk") {
+        const chunks = [];
+        req.on("data", c => chunks.push(c));
+        req.on("end", () => {
+            const uploaded = Buffer.concat(chunks);
+            assert.equal(uploaded.length, big.length);
+            assert.equal(uploaded.equals(big), true);
+            res.end(uploaded);
+        });
+        return;
+    }
+    if (req.url === "/echo") { const chunks = []; req.on("data", c => chunks.push(c)); req.on("end", () => res.end(Buffer.concat(chunks))); return; }
+    if (req.url === "/bad-end") { const chunks = []; req.on("data", c => chunks.push(c)); req.on("end", () => res.end(Buffer.concat(chunks))); return; }
+    res.end("hello");
+});
+await new Promise(r => server.listen(0, "127.0.0.1", r));
+const port = server.address().port;
+function rawExchange(request) {
+    return new Promise((resolve, reject) => {
+        const s = net.connect(port, "127.0.0.1"); const parts = [];
+        s.on("data", d => parts.push(d)); s.on("end", () => resolve(Buffer.concat(parts))); s.on("error", reject);
+        s.on("connect", () => s.write(request));
+    });
+}
+function parse(raw) {
+    const i = raw.indexOf("\r\n\r\n"); assert.ok(i >= 0);
+    return { head: raw.subarray(0, i).toString(), body: raw.subarray(i + 4) };
+}
+function chunkedBody(raw) {
+    const { body } = parse(raw); let p = 0; const chunks = [];
+    while (true) { const e = body.indexOf("\r\n", p); assert.ok(e >= 0); const n = parseInt(body.subarray(p, e).toString(), 16); p = e + 2;
+        if (!n) { assert.equal(body.subarray(p).toString(), "\r\n"); p += 2; assert.equal(p, body.length); break; }
+        chunks.push(body.subarray(p, p + n)); p += n + 2;
+    }
+    return Buffer.concat(chunks);
+}
+// a: two requests on one keep-alive socket; one exact terminator per response.
+const keep = await rawExchange("GET / HTTP/1.1\r\nHost: localhost\r\n\r\nGET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+const wire = keep.toString("latin1");
+assert.equal((wire.match(/0\r\n\r\n/g) || []).length, 2);
+assert.equal((wire.match(/5\r\nhello\r\n0\r\n\r\n/g) || []).length, 2);
+assert.equal((wire.match(/HTTP\/1\.1 200/g) || []).length, 2);
+// b: invalid end encoding leaves both server and client request usable.
+const recovered = chunkedBody(await rawExchange("GET /recover HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+assert.equal(recovered.toString(), "ab");
+const badClient = await new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port, path: "/bad-end", method: "POST" }, res => { const a=[]; res.on("data", x=>a.push(x)); res.on("end",()=>resolve(Buffer.concat(a).toString())); });
+    req.on("error", reject); try { req.end("bad", "bogus-encoding-xyz"); } catch { req.write("a"); req.write("b"); req.end(); }
+});
+assert.equal(badClient, "ab");
+// c: exact 16 MiB uploads and downloads in both framing modes.
+async function request(path, opts = {}, body) {
+    return await new Promise((resolve, reject) => { const req = http.request({host:"127.0.0.1", port, path, ...opts}, res => { let n=0; res.on("data", c=>n+=c.length); res.on("end",()=>resolve(n)); }); req.on("error",reject); if (body) req.end(body); else req.end(); });
+}
+assert.equal(await request("/large-cl", {method:"POST", headers:{"content-length":big.length}}, big), big.length);
+assert.equal(await request("/large-chunk", {method:"POST", headers:{"transfer-encoding":"chunked"}}, big), big.length);
+assert.equal(await request("/echo", {method:"POST"}, big), big.length);
+// d: one write containing valid short headers plus a 24 KiB body; client parses same.
+const body24 = Buffer.alloc(24576, 0x42);
+const rawPost = Buffer.concat([Buffer.from("POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 24576\r\nConnection: close\r\n\r\n"), body24]);
+const rawEcho = await rawExchange(rawPost); const echo = parse(rawEcho); assert.match(echo.head, /^HTTP\/1\.1 200/); assert.deepEqual(chunkedBody(rawEcho), body24);
+const shortServer = net.createServer(s => { s.once("data", () => s.write(Buffer.concat([Buffer.from("HTTP/1.1 200 OK\r\nContent-Length: 24576\r\nConnection: close\r\n\r\n"), body24]), () => s.end())); });
+await new Promise(r => shortServer.listen(0, "127.0.0.1", r));
+const clientBody = await new Promise((resolve,reject)=>{const q=http.get({host:"127.0.0.1",port:shortServer.address().port},r=>{let n=0;r.on("data",c=>n+=c.length);r.on("end",()=>resolve(n));});q.on("error",reject);});
+assert.equal(clientBody,24576); await new Promise(r=>shortServer.close(r));
+// e: noDelay connect options and mutation while socket read is active.
+for (const noDelay of [false,true]) {
+    const echoServer = net.createServer(s => s.pipe(s)); await new Promise(r=>echoServer.listen(0,"127.0.0.1",r));
+    const sock = new net.Socket(); const echoed = new Promise((resolve,reject)=>{sock.on("data",d=>resolve(d.toString()));sock.on("error",reject);});
+    await new Promise((resolve,reject)=>sock.connect({host:"127.0.0.1",port:echoServer.address().port,noDelay},resolve));
+    sock.write("ok"); sock.setNoDelay(!noDelay); assert.equal(await echoed,"ok"); sock.destroy(); await new Promise(r=>echoServer.close(r));
+}
+http.globalAgent.destroy(); await new Promise(r=>server.close(r));
+"#;
+    assert_eq!(
+        run_js(script).expect("HTTP perf pass 1 regression test"),
+        None
+    );
+}
+
+#[test]
+fn http_perf_pass2_framing_pipeline_and_cap_regressions() {
+    let script = r#"
+import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
+import { EventEmitter } from "node:events";
+import http from "node:http";
+import net from "node:net";
+import timers from "node:timers";
+
+const sleep = (ms) => new Promise((resolve) => timers.setTimeout(resolve, ms));
+const buf70k = Buffer.alloc(70 * 1024, 0x4b);
+const body24 = Buffer.alloc(24 * 1024, 0x52);
+let slowSawPaused = false;
+
+function decodeChunkedAt(body, start = 0) {
+    const parts = [];
+    let pos = start;
+    while (true) {
+        const lineEnd = body.indexOf("\r\n", pos);
+        if (lineEnd < 0) return null;
+        const size = parseInt(body.subarray(pos, lineEnd).toString("latin1"), 16);
+        assert.ok(Number.isInteger(size) && size >= 0, "valid chunk size");
+        pos = lineEnd + 2;
+        if (size === 0) {
+            if (body.length < pos + 2) return null;
+            assert.equal(body.subarray(pos, pos + 2).toString("latin1"), "\r\n", "chunked terminator");
+            pos += 2;
+            return { decoded: Buffer.concat(parts), nextOffset: pos };
+        }
+        if (body.length < pos + size + 2) return null;
+        parts.push(body.subarray(pos, pos + size));
+        pos += size;
+        assert.equal(body.subarray(pos, pos + 2).toString("latin1"), "\r\n", "chunk CRLF");
+        pos += 2;
+    }
+}
+
+function parseAllResponses(raw) {
+    const out = [];
+    let pos = 0;
+    while (pos < raw.length) {
+        const headEnd = raw.indexOf("\r\n\r\n", pos);
+        assert.ok(headEnd >= 0, "response head terminator");
+        const headText = raw.subarray(pos, headEnd).toString("latin1");
+        const lines = headText.split("\r\n");
+        const statusLine = lines.shift();
+        const headers = Object.create(null);
+        for (const line of lines) {
+            const colon = line.indexOf(":");
+            headers[line.slice(0, colon).toLowerCase()] = line.slice(colon + 1).trim();
+        }
+        pos = headEnd + 4;
+        if (String(headers["transfer-encoding"] || "").toLowerCase().includes("chunked")) {
+            const res = decodeChunkedAt(raw, pos);
+            assert.ok(res !== null, "complete chunked response");
+            pos = res.nextOffset;
+            out.push({ statusLine, headers, body: res.decoded });
+        } else if (headers["content-length"] !== undefined) {
+            const len = Number(headers["content-length"]);
+            assert.ok(pos + len <= raw.length, "complete CL response");
+            out.push({ statusLine, headers, body: raw.subarray(pos, pos + len) });
+            pos += len;
+        } else {
+            out.push({ statusLine, headers, body: raw.subarray(pos) });
+            pos = raw.length;
+        }
+    }
+    return out;
+}
+
+const server = http.createServer((req, res) => {
+    if (req.url === "/chunk70k") {
+        res.end(buf70k);
+        return;
+    }
+    if (req.url === "/empty-huge-end-arg") {
+        res.setHeader("x-huge", "h".repeat(66 * 1024));
+        res.end("");
+        return;
+    }
+    if (req.url === "/empty-huge-final") {
+        res.setHeader("Transfer-Encoding", "chunked");
+        res.setHeader("x-huge", "h".repeat(66 * 1024));
+        res.end();
+        return;
+    }
+    if (req.url === "/slow") {
+        timers.setTimeout(() => {
+            if (typeof req.socket.isPaused === "function" && req.socket.isPaused()) {
+                slowSawPaused = true;
+            }
+            if (res.socket && !res.socket.destroyed) {
+                res.end("slow");
+            }
+        }, 30);
+        return;
+    }
+    if (req.url === "/one") {
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+            timers.setTimeout(() => {
+                res.end(`one:${Buffer.concat(chunks).toString("latin1")}`);
+            }, 20);
+        });
+        return;
+    }
+    if (req.url === "/two" || req.url === "/three") {
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+            res.end(`${req.url.slice(1)}:${Buffer.concat(chunks).toString("latin1")}`);
+        });
+        return;
+    }
+    if (req.url === "/echo") {
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => res.end(Buffer.concat(chunks)));
+        return;
+    }
+    res.end("ok");
+});
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+const port = server.address().port;
+
+// 1. Server chunked res.end(70 KiB) on keep-alive socket: single 0\r\n\r\n + clean second request.
+await new Promise((resolve, reject) => {
+    const sock = net.connect(port, "127.0.0.1");
+    let buf = Buffer.alloc(0);
+    let stage = 1;
+    sock.on("error", reject);
+    sock.on("connect", () => {
+        sock.write("GET /chunk70k HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    });
+    sock.on("data", async (d) => {
+        buf = Buffer.concat([buf, d]);
+        if (stage === 1) {
+            const hEnd = buf.indexOf("\r\n\r\n");
+            if (hEnd < 0) return;
+            const res1 = decodeChunkedAt(buf, hEnd + 4);
+            if (!res1) return;
+            assert.equal(res1.decoded.equals(buf70k), true, "70 KiB server chunked body mismatch");
+            assert.equal(res1.nextOffset, buf.length, "no duplicate terminator after 70 KiB response");
+            stage = 2;
+            await sleep(10);
+            assert.equal(res1.nextOffset, buf.length, "no delayed trailing bytes after 70 KiB response");
+            buf = Buffer.alloc(0);
+            sock.write("GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        }
+    });
+    sock.on("end", () => {
+        try {
+            assert.equal(stage, 2);
+            const resps = parseAllResponses(buf);
+            assert.equal(resps.length, 1);
+            assert.match(resps[0].statusLine, /^HTTP\/1\.1 200/);
+            assert.equal(resps[0].body.toString("latin1"), "ok");
+            resolve();
+        } catch (err) {
+            reject(err);
+        }
+    });
+});
+
+// 2. Client chunked req.end(70 KiB) on keep-alive socket: single 0\r\n\r\n + clean second request.
+{
+    let seenRequests = 0;
+    const rawWireServer = net.createServer((sock) => {
+        sock.on("error", () => {});
+        let buf = Buffer.alloc(0);
+        let stage = 1;
+        sock.on("data", async (d) => {
+            buf = Buffer.concat([buf, d]);
+            if (stage === 1) {
+                const hEnd = buf.indexOf("\r\n\r\n");
+                if (hEnd < 0) return;
+                const reqHead = buf.subarray(0, hEnd).toString("latin1");
+                assert.match(reqHead, /^POST \/up1 HTTP\/1\.1/);
+                const parsed = decodeChunkedAt(buf, hEnd + 4);
+                if (!parsed) return;
+                assert.equal(parsed.decoded.equals(buf70k), true, "70 KiB client chunked body mismatch");
+                assert.equal(parsed.nextOffset, buf.length, "no duplicate terminator on client 70 KiB request");
+                stage = 2;
+                seenRequests += 1;
+                await sleep(10);
+                assert.equal(parsed.nextOffset, buf.length, "no delayed trailing bytes on client 70 KiB request");
+                buf = Buffer.alloc(0);
+                sock.write("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok1");
+            } else if (stage === 2) {
+                const hEnd = buf.indexOf("\r\n\r\n");
+                if (hEnd < 0) return;
+                const reqHead = buf.subarray(0, hEnd).toString("latin1");
+                assert.match(reqHead, /^POST \/up2 HTTP\/1\.1/, "second request on reused socket starts cleanly");
+                const parsed = decodeChunkedAt(buf, hEnd + 4);
+                if (!parsed) return;
+                assert.equal(parsed.decoded.toString("latin1"), "ok2");
+                assert.equal(parsed.nextOffset, buf.length);
+                stage = 3;
+                seenRequests += 1;
+                sock.end("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok2");
+            }
+        });
+    });
+    await new Promise((r) => rawWireServer.listen(0, "127.0.0.1", r));
+    const wirePort = rawWireServer.address().port;
+    const kaAgent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+    const doPost = (path, payload) => new Promise((resolve, reject) => {
+        const req = http.request({
+            host: "127.0.0.1",
+            port: wirePort,
+            path,
+            method: "POST",
+            agent: kaAgent,
+            headers: { "transfer-encoding": "chunked" },
+        }, (res) => {
+            const parts = [];
+            res.on("data", (c) => parts.push(c));
+            res.on("end", () => resolve({ reused: req.reusedSocket, body: Buffer.concat(parts).toString("latin1") }));
+        });
+        req.on("error", reject);
+        req.end(payload);
+    });
+    const r1 = await doPost("/up1", buf70k);
+    assert.equal(r1.reused, false);
+    assert.equal(r1.body, "ok1");
+    const r2 = await doPost("/up2", "ok2");
+    assert.equal(r2.reused, true);
+    assert.equal(r2.body, "ok2");
+    assert.equal(seenRequests, 2);
+    kaAgent.destroy();
+    await new Promise((r) => rawWireServer.close(r));
+}
+
+// 3. Empty chunked responses and requests with > 64 KiB head fall back cleanly without socket.write(null).
+for (const path of ["/empty-huge-end-arg", "/empty-huge-final"]) {
+    const raw = await new Promise((resolve, reject) => {
+        const s = net.connect(port, "127.0.0.1");
+        const parts = [];
+        s.on("data", (d) => parts.push(d));
+        s.on("end", () => resolve(Buffer.concat(parts)));
+        s.on("error", reject);
+        s.on("connect", () => s.write(`GET ${path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`));
+    });
+    const parsed = parseAllResponses(raw);
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0].headers["x-huge"].length, 66 * 1024);
+    assert.equal(parsed[0].body.length, 0);
+    if (path === "/empty-huge-final") {
+        const headEnd = raw.indexOf("\r\n\r\n");
+        assert.ok(headEnd >= 0);
+        assert.match(raw.subarray(0, headEnd).toString("latin1"), /transfer-encoding:\s*chunked/i);
+        assert.equal(raw.subarray(raw.length - 5).toString("latin1"), "0\r\n\r\n");
+    }
+}
+for (const useArg of [true, false]) {
+    const rawClientServer = net.createServer((sock) => {
+        sock.on("error", () => {});
+        let buf = Buffer.alloc(0);
+        sock.on("data", (d) => {
+            buf = Buffer.concat([buf, d]);
+            const hEnd = buf.indexOf("\r\n\r\n");
+            if (hEnd < 0) return;
+            const dec = decodeChunkedAt(buf, hEnd + 4);
+            if (!dec) return;
+            assert.equal(dec.decoded.length, 0);
+            assert.equal(dec.nextOffset, buf.length);
+            assert.ok(buf.subarray(0, hEnd).toString("latin1").includes("x-huge:"));
+            sock.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        });
+    });
+    await new Promise((r) => rawClientServer.listen(0, "127.0.0.1", r));
+    const resp = await new Promise((resolve, reject) => {
+        const req = http.request({
+            host: "127.0.0.1",
+            port: rawClientServer.address().port,
+            path: "/empty-huge-client",
+            method: "POST",
+            headers: { "transfer-encoding": "chunked", "x-huge": "h".repeat(66 * 1024) },
+        }, (res) => {
+            const parts = [];
+            res.on("data", (c) => parts.push(c));
+            res.on("end", () => resolve(Buffer.concat(parts).toString("latin1")));
+        });
+        req.on("error", reject);
+        if (useArg) req.end("");
+        else req.end();
+    });
+    assert.equal(resp, "ok");
+    await new Promise((r) => rawClientServer.close(r));
+}
+
+// 4. Delayed first response while subsequent pipelined requests arrive across separate data events.
+{
+    const raw = await new Promise((resolve, reject) => {
+        const s = net.connect(port, "127.0.0.1");
+        const parts = [];
+        s.setNoDelay(true);
+        s.on("data", (d) => parts.push(d));
+        s.on("end", () => resolve(Buffer.concat(parts)));
+        s.on("error", reject);
+        s.on("connect", async () => {
+            s.write("POST /one HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\np1");
+            await sleep(3);
+            s.write("POST /two HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\np2");
+            await sleep(3);
+            s.write("POST /three HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\np3");
+        });
+    });
+    const resps = parseAllResponses(raw);
+    assert.equal(resps.length, 3);
+    assert.equal(resps[0].body.toString("latin1"), "one:p1");
+    assert.equal(resps[1].body.toString("latin1"), "two:p2");
+    assert.equal(resps[2].body.toString("latin1"), "three:p3");
+}
+// Fragmented /two header + /three arriving while /one is delayed (exercises scratch + pendingChunks path).
+{
+    const raw = await new Promise((resolve, reject) => {
+        const s = net.connect(port, "127.0.0.1");
+        const parts = [];
+        s.setNoDelay(true);
+        s.on("data", (d) => parts.push(d));
+        s.on("end", () => resolve(Buffer.concat(parts)));
+        s.on("error", reject);
+        s.on("connect", async () => {
+            s.write("GET /one HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            await sleep(2);
+            s.write("POST /two HTTP/1.1\r\nHost: localhost\r\n");
+            await sleep(2);
+            s.write("Content-Length: 2\r\n\r\np2POST /three HTTP/1.1\r\nHost: localhost\r\n");
+            await sleep(2);
+            s.write("Content-Length: 2\r\nConnection: close\r\n\r\np3");
+        });
+    });
+    const resps = parseAllResponses(raw);
+    assert.equal(resps.length, 3);
+    assert.equal(resps[0].body.toString("latin1"), "one:");
+    assert.equal(resps[1].body.toString("latin1"), "two:p2");
+    assert.equal(resps[2].body.toString("latin1"), "three:p3");
+}
+
+// 5. Pipelined second request carrying short header + 24 KiB body in ONE leftover chunk succeeds (not 431).
+{
+    const req1 = Buffer.from("GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n", "latin1");
+    const req2 = Buffer.concat([
+        Buffer.from(`POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body24.length}\r\nConnection: close\r\n\r\n`, "latin1"),
+        body24,
+    ]);
+    const combined = Buffer.concat([req1, req2]);
+    const raw = await new Promise((resolve, reject) => {
+        const s = net.connect(port, "127.0.0.1");
+        const parts = [];
+        s.on("data", (d) => parts.push(d));
+        s.on("end", () => resolve(Buffer.concat(parts)));
+        s.on("error", reject);
+        s.on("connect", () => s.write(combined));
+    });
+    const resps = parseAllResponses(raw);
+    assert.equal(resps.length, 2);
+    assert.equal(resps[0].body.toString("latin1"), "ok");
+    assert.equal(resps[1].body.equals(body24), true);
+}
+
+// 6. Exact header-cap boundary (16384 inclusive including \r\n\r\n) on server, client, and pipelined leftover.
+function makeSizedReq(totalHeadBytes, close = true) {
+    const prefix = `GET /ok HTTP/1.1\r\nHost: localhost\r\n${close ? "Connection: close\r\n" : ""}X-Pad: `;
+    const suffix = "\r\n\r\n";
+    const padLen = totalHeadBytes - prefix.length - suffix.length;
+    assert.ok(padLen > 0);
+    return Buffer.from(`${prefix}${"p".repeat(padLen)}${suffix}`, "latin1");
+}
+function sendRawBuffers(buffers) {
+    return new Promise((resolve, reject) => {
+        const s = net.connect(port, "127.0.0.1");
+        const parts = [];
+        s.setNoDelay(true);
+        s.on("data", (d) => parts.push(d));
+        s.on("end", () => resolve(Buffer.concat(parts)));
+        s.on("error", () => resolve(Buffer.concat(parts)));
+        s.on("connect", async () => {
+            try {
+                for (let i = 0; i < buffers.length; i++) {
+                    if (i > 0) await sleep(2);
+                    await new Promise((res, rej) => s.write(buffers[i], (err) => (err ? rej(err) : res())));
+                }
+            } catch {
+                // 431 closes the socket mid-write if overflowing.
+            }
+        });
+    });
+}
+// Server single-chunk and split-delimiter at cap (16384) and cap+1 (16385).
+{
+    const reqExact = makeSizedReq(16384);
+    const reqOver = makeSizedReq(16385);
+    assert.match((await sendRawBuffers([reqExact])).toString("latin1"), /^HTTP\/1\.1 200/);
+    assert.match(
+        (await sendRawBuffers([
+            reqExact.subarray(0, 16380),
+            reqExact.subarray(16380, 16381),
+            reqExact.subarray(16381, 16382),
+            reqExact.subarray(16382, 16383),
+            reqExact.subarray(16383, 16384),
+        ])).toString("latin1"),
+        /^HTTP\/1\.1 200/,
+    );
+    assert.match((await sendRawBuffers([reqOver])).toString("latin1"), /^HTTP\/1\.1 431/);
+    assert.match(
+        (await sendRawBuffers([
+            reqOver.subarray(0, 16381),
+            reqOver.subarray(16381, 16382),
+            reqOver.subarray(16382, 16383),
+            reqOver.subarray(16383, 16384),
+            reqOver.subarray(16384, 16385),
+        ])).toString("latin1"),
+        /^HTTP\/1\.1 431/,
+    );
+    // Pipelined second request at cap (16384) and cap+1 (16385).
+    const first = Buffer.from("GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n", "latin1");
+    const pipeExact = parseAllResponses(await sendRawBuffers([Buffer.concat([first, reqExact])]));
+    assert.equal(pipeExact.length, 2);
+    assert.match(pipeExact[0].statusLine, /^HTTP\/1\.1 200/);
+    assert.match(pipeExact[1].statusLine, /^HTTP\/1\.1 200/);
+    const pipeOver = parseAllResponses(await sendRawBuffers([Buffer.concat([first, reqOver])]));
+    assert.equal(pipeOver.length, 2);
+    assert.match(pipeOver[0].statusLine, /^HTTP\/1\.1 200/);
+    assert.match(pipeOver[1].statusLine, /^HTTP\/1\.1 431/);
+}
+// Client single-chunk and split-delimiter at cap (16384) and cap+1 (16385).
+function makeSizedRespHead(totalHeadBytes, bodyLen) {
+    const prefix = `HTTP/1.1 200 OK\r\nContent-Length: ${bodyLen}\r\nConnection: close\r\nX-Pad: `;
+    const suffix = "\r\n\r\n";
+    const padLen = totalHeadBytes - prefix.length - suffix.length;
+    assert.ok(padLen > 0);
+    return Buffer.from(`${prefix}${"p".repeat(padLen)}${suffix}`, "latin1");
+}
+for (const [totalHeadBytes, splitDelimiter, expectOk] of [
+    [16384, false, true],
+    [16384, true, true],
+    [16385, false, false],
+    [16385, true, false],
+]) {
+    const headBuf = makeSizedRespHead(totalHeadBytes, 2);
+    const capServer = net.createServer((sock) => {
+        sock.on("error", () => {});
+        sock.once("data", async () => {
+            if (!splitDelimiter) {
+                sock.end(Buffer.concat([headBuf, Buffer.from("ok", "latin1")]));
+            } else {
+                const bodyStart = headBuf.length - 4;
+                sock.write(headBuf.subarray(0, bodyStart));
+                for (let i = bodyStart; i < headBuf.length; i++) {
+                    await sleep(2);
+                    if (!sock.destroyed) sock.write(headBuf.subarray(i, i + 1));
+                }
+                if (!sock.destroyed) sock.end("ok");
+            }
+        });
+    });
+    await new Promise((r) => capServer.listen(0, "127.0.0.1", r));
+    const outcome = await new Promise((resolve) => {
+        const req = http.get({ host: "127.0.0.1", port: capServer.address().port, path: "/" }, (res) => {
+            const parts = [];
+            res.on("data", (c) => parts.push(c));
+            res.on("end", () => resolve({ ok: true, status: res.statusCode, body: Buffer.concat(parts).toString("latin1") }));
+        });
+        req.on("error", (err) => resolve({ ok: false, code: err.code }));
+    });
+    if (expectOk) {
+        assert.deepEqual(outcome, { ok: true, status: 200, body: "ok" });
+    } else {
+        assert.deepEqual(outcome, { ok: false, code: "HPE_HEADER_OVERFLOW" });
+    }
+    await new Promise((r) => capServer.close(r));
+}
+
+// 7. Pending-pipeline backpressure (> 1.2 MiB streamed while /slow delays),
+// 512 KiB bodies (fresh & pipelined), and controlled close on pending overflow.
+{
+    const padReqPrefix = "GET /ok HTTP/1.1\r\nHost: localhost\r\nX-Pad: ";
+    const padReqSuffix = "\r\n\r\n";
+    const req1k = Buffer.from(`${padReqPrefix}${"q".repeat(1024 - padReqPrefix.length - padReqSuffix.length)}${padReqSuffix}`, "latin1");
+    assert.equal(req1k.length, 1024);
+    const count = 1280; // 1.25 MiB of pipelined requests after /slow
+    const chunks = [Buffer.from("GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n", "latin1")];
+    for (let i = 0; i < count - 1; i++) chunks.push(req1k);
+    chunks.push(Buffer.from("GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "latin1"));
+    const payload = Buffer.concat(chunks);
+    assert.ok(payload.length > 1.2 * 1024 * 1024);
+
+    slowSawPaused = false;
+    const raw = await new Promise((resolve, reject) => {
+        const s = net.connect(port, "127.0.0.1");
+        const parts = [];
+        s.on("data", (d) => parts.push(d));
+        s.on("end", () => resolve(Buffer.concat(parts)));
+        s.on("error", reject);
+        s.on("connect", () => s.write(payload));
+    });
+    assert.equal(slowSawPaused, true, "server socket must pause while /slow delays and next head is buffered");
+    const resps = parseAllResponses(raw);
+    assert.equal(resps.length, count + 1);
+    assert.equal(resps[0].body.toString("latin1"), "slow");
+    for (let i = 1; i <= count; i++) {
+        assert.equal(resps[i].body.toString("latin1"), "ok");
+    }
+}
+{
+    const body512 = Buffer.alloc(512 * 1024, 0x5a);
+    const post512 = Buffer.concat([
+        Buffer.from(`POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body512.length}\r\nConnection: close\r\n\r\n`, "latin1"),
+        body512,
+    ]);
+    const fresh = parseAllResponses(await sendRawBuffers([post512]));
+    assert.equal(fresh.length, 1);
+    assert.equal(fresh[0].body.equals(body512), true);
+
+    const pipe = parseAllResponses(await sendRawBuffers([
+        Buffer.concat([Buffer.from("GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n", "latin1"), post512]),
+    ]));
+    assert.equal(pipe.length, 2);
+    assert.equal(pipe[0].body.toString("latin1"), "ok");
+    assert.equal(pipe[1].body.equals(body512), true);
+}
+for (const mode of ["bytes", "chunks"]) {
+    class MockSocket extends EventEmitter {
+        constructor() {
+            super();
+            this.writable = true;
+            this.destroyed = false;
+            this.paused = false;
+        }
+        setNoDelay() {}
+        pause() { this.paused = true; }
+        resume() { this.paused = false; }
+        write(_d, cb) { if (typeof cb === "function") cb(); return true; }
+        end(_d, cb) { if (typeof cb === "function") cb(); }
+        destroy() { this.destroyed = true; this.writable = false; }
+    }
+    const mockSock = new MockSocket();
+    server.emit("connection", mockSock);
+    mockSock.emit("data", Buffer.from("GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n", "latin1"));
+    assert.equal(mockSock.destroyed, false);
+    mockSock.emit("data", Buffer.from("GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n", "latin1"));
+    assert.equal(mockSock.destroyed, false);
+    if (mode === "bytes") {
+        const bodyLen = 65536 - "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65473\r\n\r\n".length;
+        const reqHead = `POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${bodyLen}\r\n\r\n`;
+        const chunk64k = Buffer.concat([Buffer.from(reqHead, "latin1"), Buffer.alloc(bodyLen, 0x62)]);
+        assert.equal(chunk64k.length, 65536);
+        for (let i = 0; i < 16; i++) {
+            mockSock.emit("data", chunk64k);
+        }
+        assert.equal(mockSock.destroyed, false, "pending-pipeline bytes must allow exactly 1 MiB");
+        mockSock.emit("data", Buffer.from("x", "latin1"));
+    } else {
+        const tiny = Buffer.from("GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n", "latin1");
+        for (let i = 0; i < 256; i++) {
+            mockSock.emit("data", tiny);
+        }
+        assert.equal(mockSock.destroyed, false, "pending-pipeline chunks must allow exactly 256 chunks");
+        mockSock.emit("data", tiny);
+    }
+    assert.equal(mockSock.destroyed, true, `pending-pipeline ${mode} overflow must destroy socket`);
+    await sleep(40);
+}
+{
+    class CoalescingClientSocket extends EventEmitter {
+        constructor() {
+            super();
+            this.writable = true;
+            this.readable = true;
+            this.destroyed = false;
+        }
+        setNoDelay() {}
+        setTimeout() {}
+        write(_d, cb) { if (typeof cb === "function") cb(); return true; }
+        end(_d, cb) { if (typeof cb === "function") cb(); }
+        destroy() { this.destroyed = true; this.writable = false; }
+    }
+    const expected1200k = Buffer.alloc(1_200_000, 0x5a);
+    const coalesced = Buffer.concat([
+        Buffer.from("HTTP/1.1 200 OK\r\nContent-Length: 1200000\r\nConnection: close\r\n\r\n", "latin1"),
+        expected1200k,
+    ]);
+    const agent = new http.Agent();
+    agent.createConnection = () => {
+        const sock = new CoalescingClientSocket();
+        timers.setTimeout(() => {
+            sock.emit("data", coalesced);
+        }, 0);
+        return sock;
+    };
+    const received = await new Promise((resolve, reject) => {
+        const req = http.get({ host: "localhost", port: 80, path: "/coalesced", agent }, (res) => {
+            const chunks = [];
+            res.on("data", (c) => chunks.push(c));
+            res.on("end", () => resolve(Buffer.concat(chunks)));
+            res.on("error", reject);
+        });
+        req.on("error", reject);
+    });
+    assert.equal(received.length, expected1200k.length, "client coalescing transport must not truncate >1 MiB single-chunk response");
+    assert.equal(received.equals(expected1200k), true);
+    agent.destroy();
+}
+
+http.globalAgent.destroy();
+await new Promise((r) => server.close(r));
+"#;
+    assert_eq!(
+        run_js(script).expect("HTTP perf pass 2 framing/pipeline/cap regression test"),
+        None
+    );
 }

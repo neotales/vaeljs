@@ -264,7 +264,7 @@
                 this._readingLoopActive = false;
                 this._readingPaused = false;
                 this._connectWaiters = [];
-                this._noDelay = Boolean(ownOpt(opts, "noDelay"));
+                this._noDelay = ownOpt(opts, "noDelay");
                 this._keepAlive = Boolean(ownOpt(opts, "keepAlive"));
                 this._keepAliveInitialDelay = Number(ownOpt(opts, "keepAliveInitialDelay") || 0);
 
@@ -310,6 +310,8 @@
 
             connect(portOrOpts, hostOrCb, maybeCb) {
                 const { options, cb } = normalizeNetConnectArgs(portOrOpts, hostOrCb, maybeCb);
+                const requestedNoDelay = ownOpt(options, "noDelay");
+                if (requestedNoDelay !== undefined) this._noDelay = requestedNoDelay;
                 if (cb) this.once("connect", bindAsyncContinuation(cb));
                 this.connecting = true;
                 this.pending = false;
@@ -322,8 +324,8 @@
                     this._socketId = socketId;
                     this.connecting = false;
                     this._refreshAddresses();
-                    if (this._noDelay) {
-                        host.netSocketSetNoDelay(socketId, true);
+                    if (this._noDelay !== undefined) {
+                        host.netSocketSetNoDelay(socketId, Boolean(this._noDelay));
                     }
                     if (this._keepAlive) {
                         host.netSocketSetKeepAlive(socketId, true, this._keepAliveInitialDelay);
@@ -618,7 +620,7 @@
                 }
                 this._allowHalfOpen = ownOpt(opts, "allowHalfOpen") === true;
                 this._pauseOnConnect = Boolean(ownOpt(opts, "pauseOnConnect"));
-                this._noDelay = Boolean(ownOpt(opts, "noDelay"));
+                this._noDelay = ownOpt(opts, "noDelay");
                 this._keepAlive = Boolean(ownOpt(opts, "keepAlive"));
                 this._keepAliveInitialDelay = Number(ownOpt(opts, "keepAliveInitialDelay") || 0);
                 this._serverId = null;
@@ -679,7 +681,7 @@
                             keepAlive: this._keepAlive,
                             keepAliveInitialDelay: this._keepAliveInitialDelay,
                         });
-                        if (this._noDelay) sock.setNoDelay(true);
+                        if (this._noDelay !== undefined) sock.setNoDelay(Boolean(this._noDelay));
                         if (this._keepAlive) sock.setKeepAlive(true, this._keepAliveInitialDelay);
                         this._connections.add(sock);
                         sock.once("close", () => {

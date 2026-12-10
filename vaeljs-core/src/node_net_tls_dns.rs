@@ -107,6 +107,7 @@ struct NetSocketEntry {
 
 struct TcpSocketCtrl {
     nodelay: bool,
+    nodelay_pending: bool,
     keepalive: bool,
     keepalive_delay_ms: u64,
 }
@@ -466,6 +467,8 @@ pub(crate) struct NetListenOpts {
 }
 
 fn insert_tcp_socket(inner: &Arc<NetInner>, stream: TcpStream) -> Result<u32, NetOpError> {
+    // Match `node:net`: Nagle's algorithm remains enabled unless requested.
+    let _ = stream.set_nodelay(false);
     let addr = tcp_socket_addr_info(&stream);
     let (r, w) = stream.into_split();
     let (cancel, _) = watch::channel(false);
@@ -475,6 +478,7 @@ fn insert_tcp_socket(inner: &Arc<NetInner>, stream: TcpStream) -> Result<u32, Ne
         writer: Arc::new(AsyncMutex::new(Some(NetWriteHalf::Tcp(w)))),
         tcp_ctrl: Some(Arc::new(StdMutex::new(TcpSocketCtrl {
             nodelay: false,
+            nodelay_pending: false,
             keepalive: false,
             keepalive_delay_ms: 0,
         }))),
@@ -490,6 +494,38 @@ fn insert_tcp_socket(inner: &Arc<NetInner>, stream: TcpStream) -> Result<u32, Ne
     }
     map.insert(id, entry);
     Ok(id)
+}
+
+fn apply_pending_nodelay(entry: &NetSocketEntry, stream: &TcpStream) {
+    let Some(ctrl) = &entry.tcp_ctrl else { return };
+    let Ok(mut ctrl) = ctrl.lock() else { return };
+    if !ctrl.nodelay_pending {
+        return;
+    }
+    let _ = stream.set_nodelay(ctrl.nodelay);
+    ctrl.nodelay_pending = false;
+}
+
+fn set_tcp_socket_nodelay(entry: &NetSocketEntry, nodelay: bool) {
+    let Some(ref ctrl) = entry.tcp_ctrl else {
+        return;
+    };
+    let Ok(mut c) = ctrl.lock() else { return };
+    c.nodelay = nodelay;
+    let mut applied = false;
+    if let Ok(guard) = entry.reader.try_lock()
+        && let Some(NetReadHalf::Tcp(ref r)) = *guard
+    {
+        let _ = r.as_ref().set_nodelay(nodelay);
+        applied = true;
+    }
+    if let Ok(guard) = entry.writer.try_lock()
+        && let Some(NetWriteHalf::Tcp(ref w)) = *guard
+    {
+        let _ = w.as_ref().set_nodelay(nodelay);
+        applied = true;
+    }
+    c.nodelay_pending = !applied;
 }
 
 fn check_table_cap<T>(
@@ -622,7 +658,10 @@ pub(crate) async fn op_node_net_socket_read(
         return Ok(ReadBytesOutcome::Eof);
     };
     match half {
-        NetReadHalf::Tcp(r) => read_with_cancel(r, &mut rx).await,
+        NetReadHalf::Tcp(r) => {
+            apply_pending_nodelay(&entry, r.as_ref());
+            read_with_cancel(r, &mut rx).await
+        }
         #[cfg(unix)]
         NetReadHalf::Unix(r) => read_with_cancel(r, &mut rx).await,
     }
@@ -659,7 +698,10 @@ pub(crate) async fn op_node_net_socket_write(
         ));
     };
     match half {
-        NetWriteHalf::Tcp(w) => write_all_stream(w, &bytes).await,
+        NetWriteHalf::Tcp(w) => {
+            apply_pending_nodelay(&entry, w.as_ref());
+            write_all_stream(w, &bytes).await
+        }
         #[cfg(unix)]
         NetWriteHalf::Unix(w) => write_all_stream(w, &bytes).await,
     }
@@ -715,16 +757,7 @@ pub(crate) fn op_node_net_socket_set_nodelay(state: &mut OpState, socket_id: u32
         .ok()
         .and_then(|m| m.get(&socket_id).cloned());
     if let Some(entry) = entry {
-        if let Some(ref ctrl) = entry.tcp_ctrl
-            && let Ok(mut c) = ctrl.lock()
-        {
-            c.nodelay = nodelay;
-        }
-        if let Ok(guard) = entry.reader.try_lock()
-            && let Some(NetReadHalf::Tcp(ref r)) = *guard
-        {
-            let _ = r.as_ref().set_nodelay(nodelay);
-        }
+        set_tcp_socket_nodelay(&entry, nodelay);
     }
 }
 
@@ -2448,4 +2481,66 @@ pub(crate) async fn op_node_dns_udp_query(
     }
 
     Err(last_err.unwrap_or_else(|| node_err("ECONNREFUSED", "no reachable DNS servers")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tcp_set_nodelay_applies_while_reader_is_parked() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let inner = Arc::new(NetInner::default());
+        let id = insert_tcp_socket(&inner, stream).unwrap();
+        let entry = inner.sockets.lock().unwrap().get(&id).unwrap().clone();
+        let reader = entry.reader.lock().await;
+        for value in [true, false, true] {
+            set_tcp_socket_nodelay(&entry, value);
+            let Some(NetReadHalf::Tcp(reader_tcp)) = reader.as_ref() else {
+                panic!("expected TCP reader");
+            };
+            assert_eq!(reader_tcp.as_ref().nodelay().unwrap(), value);
+        }
+        drop(reader);
+        drop(peer);
+    }
+
+    #[tokio::test]
+    async fn tcp_set_nodelay_replays_after_simultaneous_locks() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let inner = Arc::new(NetInner::default());
+        let id = insert_tcp_socket(&inner, stream).unwrap();
+        let entry = inner.sockets.lock().unwrap().get(&id).unwrap().clone();
+        let reader = entry.reader.lock().await;
+        let writer = entry.writer.lock().await;
+
+        set_tcp_socket_nodelay(&entry, true);
+        {
+            let ctrl = entry.tcp_ctrl.as_ref().unwrap().lock().unwrap();
+            assert!(ctrl.nodelay_pending);
+        }
+        let Some(NetReadHalf::Tcp(r)) = reader.as_ref() else {
+            panic!("expected TCP reader");
+        };
+        assert!(!r.as_ref().nodelay().unwrap());
+
+        drop(writer);
+        apply_pending_nodelay(&entry, r.as_ref());
+        assert!(r.as_ref().nodelay().unwrap());
+        {
+            let ctrl = entry.tcp_ctrl.as_ref().unwrap().lock().unwrap();
+            assert!(!ctrl.nodelay_pending);
+        }
+
+        drop(reader);
+        drop(peer);
+    }
 }
