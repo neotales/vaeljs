@@ -3536,7 +3536,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-builtins"
-version = "0.0.0-alpha.12"
+version = "0.0.0-alpha.13"
 dependencies = [
  "getrandom 0.4.4",
  "unicode-general-category",
@@ -3545,7 +3545,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-dbapi"
-version = "0.0.0-alpha.12"
+version = "0.0.0-alpha.13"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-sqlite",
@@ -3566,7 +3566,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-lite-core"
-version = "0.0.0-alpha.12"
+version = "0.0.0-alpha.13"
 dependencies = [
  "rquickjs",
  "serde_json",
@@ -3586,7 +3586,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-manifest"
-version = "0.0.0-alpha.12"
+version = "0.0.0-alpha.13"
 dependencies = [
  "glob",
  "semver",
@@ -3598,15 +3598,16 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-module-policy"
-version = "0.0.0-alpha.12"
+version = "0.0.0-alpha.13"
 dependencies = [
  "deno_ast",
+ "swc_ecma_visit",
  "url",
 ]
 
 [[package]]
 name = "vaeljs-node-core"
-version = "0.0.0-alpha.12"
+version = "0.0.0-alpha.13"
 dependencies = [
  "base64 0.23.1",
  "brotli",
@@ -3615,11 +3616,12 @@ dependencies = [
  "thiserror",
  "url",
  "vaeljs-std",
+ "zstd",
 ]
 
 [[package]]
 name = "vaeljs-npm"
-version = "0.0.0-alpha.12"
+version = "0.0.0-alpha.13"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -3638,7 +3640,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-remote"
-version = "0.0.0-alpha.12"
+version = "0.0.0-alpha.13"
 dependencies = [
  "httpdate",
  "semver",
@@ -3653,7 +3655,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-std"
-version = "0.0.0-alpha.12"
+version = "0.0.0-alpha.13"
 dependencies = [
  "aes",
  "aes-gcm",

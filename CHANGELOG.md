@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.13] - 2026-12-10
+
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.13` adds opt-in `--node-globals`, ES2025/TC39 `import ... with { type: "json" | "text" | "bytes" }` across V8 and QuickJS, hidden `globalThis.Deno` / `globalThis.__bootstrap` on V8, expanded `node:*` APIs (41 `node:*` modules on `vjs`, 32 on `vjs-lite`), CJS/ESM interop with confined synchronous `require(esm)`, `vaeljs-remote` / `vaeljs-npm` resolution and caching optimizations, and `vael.json` / `package.json` CLI UX improvements. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`. `latest.txt` stays on `v0.0.0-alpha.12` until this tag's GitHub Release assets are live.
+
+### Added
+
+- **Opt-In Node.js Globals (`vaeljs-node-core`, `vaeljs-core`, `vaeljs-lite-core`, `vaeljs`, `vaeljs-lite`):**
+  - Added `--node-globals` / `VAELJS_NODE_GLOBALS` / `RuntimeOptions::with_node_globals` (default OFF), exposing 39 Node-compatible globals including a hardened `structuredClone`.
+- **ES2025 / TC39 Import Attributes (`vaeljs-module-policy`, `vaeljs-core`, `vaeljs-lite-core`, `vaeljs-npm`, `vaeljs-remote`):**
+  - Added `import ... with { type: "json" | "text" | "bytes" }` across both V8 (`vjs`) and QuickJS (`vjs-lite`) for local, `npm:`, remote/locked, and `virtual-fs` modules.
+- **Expanded `node:*` APIs (`vaeljs-node-core`, `vaeljs-core`, `vaeljs-lite-core`, `vaeljs-dts`):**
+  - Added `node:constants`, `node:v8`, Zstd support in `node:zlib`, `crypto.KeyObject` / `create*Key`, `fs.Dirent` / `fs.rmdir`, and V8 `async_hooks.createHook` (41 V8 / 32 Lite `node:*` modules).
+- **CJS/ESM Interop (`vaeljs-module-policy`, `vaeljs-node-core`, `vaeljs-core`, `vaeljs-lite-core`):**
+  - Added confined synchronous `require(esm)` on V8 and QuickJS, `fileURLToPath("npm://...")` plus confined `createRequire(import.meta.url)`, and a QuickJS `Error.prepareStackTrace` / `CallSite` shim.
+- **CLI & Manifest UX (`vaeljs-manifest`, `vaeljs`, `vaeljs-lite`):**
+  - Added `vael.json` alongside `vael.jsonc` auto-discovery and strict `--config` allow-listing, strict `package.json` `"scripts"` fallback for task execution, and bare package names in `vjs add` defaulting to `npm:`.
+
+### Changed
+
+- **V8 Host Global Hardening (`vaeljs-core`):**
+  - Completely hid V8 `globalThis.Deno` and `globalThis.__bootstrap` and scrubbed internal ops across all runtime modes.
+- **CJS Wrapper & Module Resolution (`vaeljs-module-policy`, `vaeljs-node-core`, `vaeljs-npm`, `vaeljs-core`, `vaeljs-lite-core`):**
+  - Switched CJS execution to an outer-closure wrapper, exposed callable `require('events'|'stream'|'assert')` shapes and enumerable `Buffer` statics, respected Node `NODE_IMPORT_CONDITIONS`, and upgraded CJS static named-export synthesis.
+- **`vaeljs-remote` & `vaeljs-npm` Tier-1 Performance & Resolution:**
+  - Enabled abbreviated npm packuments (`Accept: application/vnd.npm.install-v1+json`), pre-download `optionalDependencies` platform filtering, trailing-slash / directory-index / tar `./` normalization, native-binary and nested `node_modules/` skips before the 16 MiB cap, `npm:` alias protocol dependencies, and batched CAS durability.
+
+### Fixed
+
+- **Build & Feature Matrix (`vaeljs-core`, `vaeljs-lite-core`):**
+  - Cleaned up solo `node-compat` `#[cfg]` gates and QuickJS `--no-default-features` `prepareStackTrace` compilation.
+
 ## [0.0.0-alpha.12] - 2026-12-09
 
 > **Alpha Pre-Release Notice:** `v0.0.0-alpha.12` adds confined `npm:` CommonJS, `vjs add` / `vjs install` with `vael.lock` v2 (`npm:`, `jsr:`, `github:`/`gh:`), Deno-style `vael.jsonc` tasks, cross-platform installers, and a `node:*` compatibility expansion (Phases 1–3C) on both `vjs` and `vjs-lite`. No public API removals. `npm:` CommonJS is on by default and rejected again with `--no-npm-cjs`. Existing npm-only `vael.lock` v1 files still load; `add` and `install` write v2. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`. Hosted `latest.txt` names `v0.0.0-alpha.12`.
@@ -405,7 +436,8 @@ Unpublished release tag superseded by [`0.0.0-alpha.3`](#000-alpha3---2026-12-03
 - Pre-release APIs across Rust crates and `vael:*` modules may change before `0.1.0` and `1.0.0`.
 - **Explicitly deferred beyond `0.0.0-alpha.0`:** crates.io publishing (`publish = false`), network DB drivers (Postgres, MySQL, MariaDB, and SQL Server remain feature-deferred), `vael:os/dirs`, `vael:fs/acl`, `vael:archive`, `vjs lsp`, and cute dragon mascot / logo assets.
 
-[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.12...HEAD
+[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.13...HEAD
+[0.0.0-alpha.13]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.12...v0.0.0-alpha.13
 [0.0.0-alpha.12]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.11...v0.0.0-alpha.12
 [0.0.0-alpha.11]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.10...v0.0.0-alpha.11
 [0.0.0-alpha.10]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.9...v0.0.0-alpha.10
