@@ -28,12 +28,10 @@ test("process.getBuiltinModule returns shipped modules and soft-misses the rest"
     assert.strictEquals(getBuiltinModule("constructor"), undefined);
     assert.strictEquals(getBuiltinModule(1), undefined);
     const hooks = getBuiltinModule("node:async_hooks");
-    const isV8 = typeof process.versions.v8 === "string";
-    if (isV8) {
-        assert.strictEquals(typeof hooks, "object");
-    } else {
-        assert.strictEquals(hooks, undefined);
-    }
+    assert.strictEquals(typeof hooks, "object");
+    assert.strictEquals(typeof hooks.createHook, "function");
+    assert.strictEquals(typeof getBuiltinModule("node:readline"), "object");
+    assert.strictEquals(typeof getBuiltinModule("node:readline/promises"), "object");
 });
 
 test("spawn forwards process.env overrides when options.env is omitted", async () => {

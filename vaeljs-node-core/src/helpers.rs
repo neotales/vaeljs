@@ -166,6 +166,9 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
         result["node:timers"] = timersMod;
         result["node:timers/promises"] = timersPromisesMod;
     }
+    result["node:readline"] = readlineMod;
+    result["node:readline/promises"] = readlinePromisesMod;
+    result["node:async_hooks"] = asyncHooksMod;
     if (isV8) {
         result["node:net"] = netMod;
         result["node:tls"] = tlsMod;
@@ -173,9 +176,6 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
         result["node:https"] = httpsMod;
         result["node:dns"] = dnsMod;
         result["node:dns/promises"] = dnsPromisesMod;
-        result["node:readline"] = readlineMod;
-        result["node:readline/promises"] = readlinePromisesMod;
-        result["node:async_hooks"] = asyncHooksMod;
     }
     function getBuiltinModule(specifier) {
         if (typeof specifier !== "string") return undefined;

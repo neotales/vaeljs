@@ -19,7 +19,9 @@ name = "vjs-lite"
 path = "src/main.rs"
 
 [features]
-default = ["vael-ansi", "vael-archive", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-keepass", "vael-linux", "vael-os-facades", "vael-template", "vael-unix", "vael-win32", "node-compat", "remote", "npm"]
+default = ["intl-segmenter", "vael-ansi", "vael-archive", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-keepass", "vael-linux", "vael-os-facades", "vael-template", "vael-unix", "vael-win32", "node-compat", "remote", "npm"]
+# Enables pure-Rust `Intl.Segmenter` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
+intl-segmenter = ["vaeljs-lite-core/intl-segmenter"]
 # Enables `vael:ansi` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 vael-ansi = ["vaeljs-lite-core/vael-ansi"]
 # Enables `vael:archive` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.

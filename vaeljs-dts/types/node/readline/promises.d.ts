@@ -2,8 +2,7 @@
  * Node-compatible promise-based readline interface and buffered cursor helper
  * (`node:readline/promises`).
  *
- * Available in `vjs` only (not available in `vjs-lite`). Enabled by default
- * unless `--no-node-compat` is passed.
+ * Available in `vjs` and `vjs-lite` when Node compatibility is enabled.
  *
  * @example
  * ```ts

@@ -4,6 +4,37 @@
     const kReadableState = Symbol("kReadableState");
     const kWritableState = Symbol("kWritableState");
 
+    // Default high-water marks used by every stream constructed without an
+    // explicit `highWaterMark`. Node exposes getters/setters for them
+    // (`stream.getDefaultHighWaterMark` / `setDefaultHighWaterMark`) so
+    // libraries such as `execa` can tune the default before constructing
+    // streams.
+    let defaultHighWaterMarkBytes = 16384;
+    let defaultHighWaterMarkObjectMode = 16;
+
+    function getDefaultHighWaterMark(objectMode) {
+        return Boolean(objectMode) ? defaultHighWaterMarkObjectMode : defaultHighWaterMarkBytes;
+    }
+
+    function setDefaultHighWaterMark(objectMode, value) {
+        if (typeof value !== "number") {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                "The \"value\" argument must be of type number",
+            );
+        }
+        if (!numberIsInteger(value) || value < 0) {
+            throw makeNodeError(
+                makeRangeError,
+                "ERR_OUT_OF_RANGE",
+                "The value of \"value\" is out of range. It must be an integer",
+            );
+        }
+        if (objectMode) defaultHighWaterMarkObjectMode = value;
+        else defaultHighWaterMarkBytes = value;
+    }
+
     class StreamImpl extends EventEmitter {
         pipe(dest, options) {
             const src = this;
@@ -121,9 +152,13 @@
 
     function initReadableState(stream, options) {
         const opts = options && typeof options === "object" ? options : {};
+        const objectMode = Boolean(opts.objectMode || opts.readableObjectMode);
         stream[kReadableState] = {
-            objectMode: Boolean(opts.objectMode || opts.readableObjectMode),
-            highWaterMark: opts.readableHighWaterMark ?? opts.highWaterMark ?? 16384,
+            objectMode,
+            highWaterMark:
+                opts.readableHighWaterMark
+                ?? opts.highWaterMark
+                ?? (objectMode ? defaultHighWaterMarkObjectMode : defaultHighWaterMarkBytes),
             encoding: opts.encoding ? normalizeEncoding(opts.encoding) : null,
             emitClose: opts.emitClose !== false,
             autoDestroy: opts.autoDestroy !== false,
@@ -637,9 +672,13 @@
 
     function initWritableState(stream, options, skipSignal = false) {
         const opts = options && typeof options === "object" ? options : {};
+        const objectMode = Boolean(opts.objectMode || opts.writableObjectMode);
         stream._writableState = {
-            objectMode: Boolean(opts.objectMode || opts.writableObjectMode),
-            highWaterMark: opts.writableHighWaterMark ?? opts.highWaterMark ?? 16384,
+            objectMode,
+            highWaterMark:
+                opts.writableHighWaterMark
+                ?? opts.highWaterMark
+                ?? (objectMode ? defaultHighWaterMarkObjectMode : defaultHighWaterMarkBytes),
             decodeStrings: opts.decodeStrings !== false,
             defaultEncoding: opts.defaultEncoding || "utf8",
             emitClose: opts.emitClose !== false,
@@ -1366,6 +1405,8 @@
     Stream.isErrored = isErroredFn;
     Stream.isReadable = isReadableFn;
     Stream.isWritable = isWritableFn;
+    Stream.getDefaultHighWaterMark = getDefaultHighWaterMark;
+    Stream.setDefaultHighWaterMark = setDefaultHighWaterMark;
     Stream.promises = streamPromisesMod;
     Stream.consumers = streamConsumersMod;
 
@@ -1383,6 +1424,8 @@
         isErrored: isErroredFn,
         isReadable: isReadableFn,
         isWritable: isWritableFn,
+        getDefaultHighWaterMark,
+        setDefaultHighWaterMark,
         promises: streamPromisesMod,
         consumers: streamConsumersMod,
     });

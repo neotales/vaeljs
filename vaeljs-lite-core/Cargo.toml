@@ -28,7 +28,12 @@ categories = ["compilers", "web-programming"]
 # what the command advertises. Cargo features are additive and unify across the
 # dependency graph: a feature is present whenever any dependent enables it.
 # Selection is compile-time surface selection, not a sandbox.
-default = ["timers", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-console", "vael-crypto", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-fs", "vael-html", "vael-keepass", "vael-linux", "vael-os", "vael-os-facades", "vael-path", "vael-resilience", "vael-results", "vael-slices", "vael-ssh", "vael-strings", "vael-template", "vael-test", "vael-unix", "vael-uuid", "vael-win32", "node-compat", "typescript", "remote", "npm"]
+default = ["timers", "intl-segmenter", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-console", "vael-crypto", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-fs", "vael-html", "vael-keepass", "vael-linux", "vael-os", "vael-os-facades", "vael-path", "vael-resilience", "vael-results", "vael-slices", "vael-ssh", "vael-strings", "vael-template", "vael-test", "vael-unix", "vael-uuid", "vael-win32", "node-compat", "typescript", "remote", "npm"]
+# Pure-Rust `Intl.Segmenter` (UAX #29 grapheme/word/sentence boundaries) on
+# `globalThis.Intl`. No ICU/CLDR data and no C dependency; works on `wasm32`.
+# `--no-default-features` leaves `Intl` untouched (QuickJS has no built-in
+# `Intl`, so no global is installed at all).
+intl-segmenter = ["dep:unicode-segmentation"]
 # Zero-Tokio native `TimerQueue` backing `vael:concurrency` (`sleep`, `timeout`)
 # and `vael:resilience` on non-`wasm32` targets.
 timers = []
@@ -156,13 +161,13 @@ vael-win32-pe = ["dep:vaeljs-std", "vaeljs-std/win32-pe"]
 # All 8 `vael:win32/*` modules backed by `vaeljs-std/win32` (zero Tokio; async
 # wrappers use `HostReactor`).
 vael-win32 = ["vael-win32-pe", "dep:vaeljs-std", "vaeljs-std/win32", "dep:zeroize"]
-# Node.js compatibility modules (30 sync and `HostReactor`-backed async `node:*`
+# Node.js compatibility modules (35 sync and `HostReactor`-backed async `node:*`
 # specifiers, including `node:fs/promises`, `node:timers`,
-# `node:timers/promises`, async `node:zlib`, async `node:crypto`, and
-# `node:child_process.execFile`; excludes V8-only network/readline/async_hooks
-# modules `node:async_hooks`, `node:dns`, `node:dns/promises`, `node:http`,
-# `node:https`, `node:net`, `node:readline`, `node:readline/promises`, and
-# `node:tls`). Enables `vaeljs-node-core` (`--no-default-features` keeps it out).
+# `node:timers/promises`, async `node:zlib`, async `node:crypto`,
+# `node:child_process.execFile`, `node:readline`, `node:readline/promises`, and
+# `node:async_hooks`; excludes V8-only networking modules `node:dns`,
+# `node:dns/promises`, `node:http`, `node:https`, `node:net`, and `node:tls`).
+# Enables `vaeljs-node-core` (`--no-default-features` keeps it out).
 node-compat = ["dep:vaeljs-node-core"]
 # `vael.jsonc` `ImportResolver` integration for local `imports` and workspace
 # packages. Opt-in so `--no-default-features` stays free of manifest/glob deps.
@@ -221,6 +226,7 @@ vaeljs-std = { workspace = true, optional = true }
 rquickjs = { version = "=0.15.0", default-features = false, features = ["loader", "std"] }
 serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
+unicode-segmentation = { workspace = true, optional = true }
 url.workspace = true
 zeroize = { workspace = true, optional = true }
 

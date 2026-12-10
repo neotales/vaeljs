@@ -181,6 +181,60 @@ declare module "node:process" {
    */
   export const versions: Readonly<Record<string, string>>;
   /**
+   * Runtime capability flags mirroring Node's `process.features`.
+   *
+   * `require_module` is always `true` because confined synchronous
+   * ESM-from-CJS loading is supported on both engines. The TLS flags are
+   * `true` on `vjs` only, where the native TLS backend exists.
+   *
+   * @example
+   * ```ts
+   * import process from "node:process";
+   *
+   * if (process.features.tls) {
+   *   console.log("TLS transport is available");
+   * }
+   * ```
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export interface ProcessFeatures {
+    /** Whether the inspector is available. @since 0.0.0-alpha.14 */
+    readonly inspector: boolean;
+    /** Whether this is a debug build. @since 0.0.0-alpha.14 */
+    readonly debug: boolean;
+    /** Whether libuv is used. @since 0.0.0-alpha.14 */
+    readonly uv: boolean;
+    /** Whether IPv6 is supported. @since 0.0.0-alpha.14 */
+    readonly ipv6: boolean;
+    /** Whether TLS ALPN is supported. @since 0.0.0-alpha.14 */
+    readonly tls_alpn: boolean;
+    /** Whether TLS SNI is supported. @since 0.0.0-alpha.14 */
+    readonly tls_sni: boolean;
+    /** Whether TLS OCSP is supported. @since 0.0.0-alpha.14 */
+    readonly tls_ocsp: boolean;
+    /** Whether TLS is supported. @since 0.0.0-alpha.14 */
+    readonly tls: boolean;
+    /** Whether OpenSSL is BoringSSL. @since 0.0.0-alpha.14 */
+    readonly openssl_is_boringssl: boolean;
+    /** Whether built-ins are cached. @since 0.0.0-alpha.14 */
+    readonly cached_builtins: boolean;
+    /** Whether synchronous ESM-from-CJS loading is supported. @since 0.0.0-alpha.14 */
+    readonly require_module: boolean;
+    /** Whether DTLS is supported. @since 0.0.0-alpha.14 */
+    readonly dtls: boolean;
+    /** Whether QUIC is supported. @since 0.0.0-alpha.14 */
+    readonly quic: boolean;
+    /** Erasable TypeScript mode. @since 0.0.0-alpha.14 */
+    readonly typescript: "strip";
+  }
+  /**
+   * Frozen runtime capability flags (`process.features`).
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export const features: Readonly<ProcessFeatures>;
+  /**
    * Standard input stream interface exposed as `process.stdin`.
    *
    * @since 0.0.0-alpha.2
@@ -418,6 +472,8 @@ declare module "node:process" {
     readonly version: typeof version;
     /** Runtime component version map. @since 0.0.0-alpha.0 */
     readonly versions: typeof versions;
+    /** Frozen runtime capability flags. @since 0.0.0-alpha.14 */
+    readonly features: typeof features;
     /** High-resolution timer function with `.bigint()`. @since 0.0.0-alpha.0 */
     readonly hrtime: typeof hrtime;
     /** Standard input stream. @since 0.0.0-alpha.2 */

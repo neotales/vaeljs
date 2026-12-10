@@ -1,10 +1,12 @@
     // -------------------------------------------------------------------------
-    // node:readline & node:readline/promises (V8 only)
+    // node:readline & node:readline/promises (V8 + QuickJS)
     // -------------------------------------------------------------------------
     let readlineMod = null;
     let readlinePromisesMod = null;
 
-    if (isV8) {
+    {
+        // Only EventEmitter, Buffer, Stream, and `process.stdin`/`stdout` are
+        // used, so both engines share this implementation.
         const keypressStreams = new WeakSet();
 
         function clearLineFn(stream, dir, callback) {

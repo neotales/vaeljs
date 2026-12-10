@@ -40,16 +40,14 @@
     if (hasTimers) {
         builtinModuleList.push("timers", "timers/promises");
     }
+    builtinModuleList.push("async_hooks", "readline", "readline/promises");
     if (isV8) {
         builtinModuleList.push(
-            "async_hooks",
             "dns",
             "dns/promises",
             "http",
             "https",
             "net",
-            "readline",
-            "readline/promises",
             "tls",
         );
     }
