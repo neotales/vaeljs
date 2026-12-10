@@ -555,8 +555,10 @@ import { side } from "npm:dual-pkg@1.0.0";
 if (side !== "import") throw new Error("dual import " + side);
 import probe from "npm:dual-pkg@1.0.0/probe.js";
 if (probe.side !== "require") throw new Error("dual require " + probe.side);
-import { foo } from "npm:legacy-esm@1.0.0";
-if (foo() !== 7) throw new Error("legacy module field");
+import legacy from "npm:legacy-esm@1.0.0";
+if (!legacy || typeof legacy.foo !== "function" || legacy.foo() !== 1) {
+  throw new Error("main must beat bundler module when CJS is enabled");
+}
 import ms from "npm:ms-like@1.0.0";
 if (ms.ms !== 1) throw new Error("extensionless main");
 import reader from "npm:ms-like@1.0.0/reader.js";
@@ -1147,4 +1149,157 @@ function mustUnsupported(label, fn) {
         ),
     )
     .expect("non-configurable prepareStackTrace accessor cannot spoof the caller");
+}
+
+#[test]
+fn cjs_wrapper_shadow_events_stream_and_enumerable_buffer() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"cjs-shape","version":"1.0.0","main":"index.js"}"#,
+            ),
+            (
+                "index.js",
+                r#"
+const shadow = require("./shadow.js");
+const plain = require("./plain.js");
+const events = require("./events.js");
+const streams = require("./streams.js");
+const copied = require("./copy-buffer.js");
+exports.shadow = shadow;
+exports.plain = plain;
+exports.events = events;
+exports.streams = streams;
+exports.copied = copied;
+"#,
+            ),
+            (
+                "shadow.js",
+                r#"
+const { Buffer } = require("node:buffer");
+const process = require("node:process");
+const { setTimeout } = require("node:timers");
+exports.bufferFn = typeof Buffer === "function" && typeof Buffer.isBuffer === "function";
+exports.processFn = typeof process.cwd === "function";
+exports.timerFn = typeof setTimeout === "function";
+exports.globalOk = global === globalThis;
+exports.hi = Buffer.isBuffer(Buffer.from("hi"));
+"#,
+            ),
+            (
+                "plain.js",
+                r#"
+exports.same = Buffer === require("node:buffer").Buffer;
+exports.isBuffer = Buffer.isBuffer(Buffer.from("ok"));
+exports.processFn = typeof process.cwd === "function";
+exports.timerFn = typeof setTimeout === "function";
+exports.globalOk = global === globalThis;
+const bufferMod = require("buffer");
+exports.bufferNs = bufferMod !== bufferMod.Buffer && typeof bufferMod.Buffer === "function";
+const util = require("util");
+exports.utilNs = typeof util.inherits === "function" && typeof util !== "function";
+exports.pathNs = typeof require("path").join === "function";
+const assert = require("assert");
+const assertStrict = require("assert/strict");
+exports.assertFn = typeof assert === "function" && typeof assert.strictEqual === "function" && typeof assert.deepStrictEqual === "function" && typeof assert.throws === "function";
+exports.assertStrictFn = typeof assertStrict === "function" && typeof assertStrict.strictEqual === "function";
+"#,
+            ),
+            (
+                "events.js",
+                r#"
+const EventEmitter = require("events");
+const nodeEvents = require("node:events");
+const names = ["EventEmitter", "once", "on", "getEventListeners", "setMaxListeners", "addAbortListener", "listenerCount", "errorMonitor", "captureRejectionSymbol", "captureRejections", "defaultMaxListeners"];
+exports.missing = names.filter((name) => EventEmitter[name] === undefined).join(",");
+exports.callable = typeof EventEmitter === "function";
+exports.same = EventEmitter === nodeEvents;
+exports.self = EventEmitter.EventEmitter === EventEmitter;
+class Foo extends EventEmitter {}
+const foo = new Foo();
+let heard = false;
+foo.on("ping", () => { heard = true; });
+foo.emit("ping");
+exports.heard = heard;
+"#,
+            ),
+            (
+                "streams.js",
+                r#"
+const Stream = require("stream");
+const nodeStream = require("node:stream");
+const util = require("util");
+const names = ["Stream", "Readable", "Writable", "Duplex", "Transform", "PassThrough", "pipeline", "finished", "compose", "addAbortSignal", "isErrored", "isReadable", "isWritable", "promises", "consumers"];
+exports.missing = names.filter((name) => Stream[name] === undefined).join(",");
+exports.callable = typeof Stream === "function";
+exports.same = Stream === nodeStream;
+function Sub() { Stream.call(this); }
+util.inherits(Sub, Stream);
+const sub = new Sub();
+exports.inherits = sub instanceof Stream && typeof sub.on === "function";
+"#,
+            ),
+            (
+                "copy-buffer.js",
+                r#"
+const Buffer = require("node:buffer").Buffer;
+const copied = {};
+for (const key in Buffer) {
+  if (!Object.prototype.hasOwnProperty.call(Buffer, key)) continue;
+  if (typeof Buffer[key] === "function" || typeof Buffer[key] === "number") {
+    copied[key] = Buffer[key];
+  }
+}
+exports.hasIsBuffer = typeof copied.isBuffer === "function" && copied.isBuffer(Buffer.from("hi"));
+exports.hasFrom = typeof copied.from === "function";
+exports.hasAlloc = typeof copied.alloc === "function";
+exports.hasConcat = typeof copied.concat === "function";
+exports.poolSize = copied.poolSize;
+"#,
+            ),
+        ],
+    );
+    lock_one(project.path(), "cjs-shape", "1.0.0", &sri, &tree);
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+import { EventEmitter } from "node:events";
+import { Readable } from "node:stream";
+import { strictEqual } from "node:assert";
+import shape from "npm:cjs-shape@1.0.0";
+if (typeof EventEmitter !== "function") throw new Error("esm EventEmitter");
+if (typeof Readable !== "function") throw new Error("esm Readable");
+if (typeof strictEqual !== "function") throw new Error("esm assert");
+if (globalThis.Buffer !== undefined) throw new Error("Buffer leaked");
+if (globalThis.process !== undefined) throw new Error("process leaked");
+if (globalThis.setTimeout !== undefined) throw new Error("timer leaked");
+if (globalThis.EventEmitter !== undefined) throw new Error("EventEmitter leaked");
+const s = shape;
+if (!s.shadow.bufferFn || !s.shadow.processFn || !s.shadow.timerFn || !s.shadow.globalOk || !s.shadow.hi) {
+  throw new Error("shadow " + JSON.stringify(s.shadow));
+}
+if (!s.plain.same || !s.plain.isBuffer || !s.plain.processFn || !s.plain.timerFn || !s.plain.globalOk) {
+  throw new Error("plain " + JSON.stringify(s.plain));
+}
+if (!s.plain.bufferNs || !s.plain.utilNs || !s.plain.pathNs || !s.plain.assertFn || !s.plain.assertStrictFn) {
+  throw new Error("namespaces " + JSON.stringify(s.plain));
+}
+if (!s.events.callable || !s.events.same || !s.events.self || !s.events.heard || s.events.missing) {
+  throw new Error("events " + JSON.stringify(s.events));
+}
+if (!s.streams.callable || !s.streams.same || !s.streams.inherits || s.streams.missing) {
+  throw new Error("streams " + JSON.stringify(s.streams));
+}
+if (!s.copied.hasIsBuffer || !s.copied.hasFrom || !s.copied.hasAlloc || !s.copied.hasConcat || s.copied.poolSize !== 8192) {
+  throw new Error("copy " + JSON.stringify(s.copied));
+}
+"#,
+    )
+    .expect("cjs shape");
 }

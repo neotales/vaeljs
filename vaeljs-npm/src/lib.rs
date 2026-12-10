@@ -18,8 +18,11 @@
 //!   `postinstall`, etc.) are audited into [`ScriptAudit`] and never executed;
 //!   native `.node`/`.dll`/`.so`/`.dylib` binaries are excluded from CAS.
 //! - **ESM by default:** [`exports::ACTIVE_CONDITIONS`] stay `["import", "default"]`
-//!   in manifest key order. [`ResolveMode::EsmOnly`] still classifies every file
-//!   with [`vaeljs_module_policy::package_module_format`]. Confined CommonJS is a
+//!   in manifest key order (`--no-npm-cjs` does not consult `"node"`). Confined
+//!   CJS import uses [`exports::NODE_IMPORT_CONDITIONS`] (`["node", "import",
+//!   "default"]`) and prefers `"main"` over the bundler `"module"` field.
+//!   [`ResolveMode::EsmOnly`] still classifies every file with
+//!   [`vaeljs_module_policy::package_module_format`]. Confined CommonJS is a
 //!   separate [`ResolveMode`] and never reads the host filesystem. On
 //!   `CjsRequire`, bare Node built-in names take precedence over a declared
 //!   dependency of the same name (Node and spec §4.2). On `npm://` ESM `import`,
@@ -58,8 +61,8 @@ pub use semver as npm_semver;
 
 pub use cas::{CasDigest, CasError, CasStore, sha256_hex};
 pub use exports::{
-    ACTIVE_CONDITIONS, ExportsError, ExportsResolver, NpmImportTarget, PackageImportTarget,
-    REQUIRE_CONDITIONS, ResolveMode, ResolvedNpmTarget, ResolvedPackageFile,
+    ACTIVE_CONDITIONS, ExportsError, ExportsResolver, NODE_IMPORT_CONDITIONS, NpmImportTarget,
+    PackageImportTarget, REQUIRE_CONDITIONS, ResolveMode, ResolvedNpmTarget, ResolvedPackageFile,
 };
 pub use github_install::{
     FetchedGithubPackage, GithubArchiveIngestor, GithubPackageClient, GithubPkgImport,

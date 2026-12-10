@@ -45,6 +45,7 @@ const EXPECTED_PACKAGE_COUNT = 100;
 // setTimeout stores its delay in a signed 32-bit integer.
 const MAX_TIMER_MS = 2_147_483_647;
 const MAX_TIMEOUT_SECONDS = 3600;
+const DEFAULT_TIMEOUT_SECONDS = 60;
 
 // The tested package executes arbitrary code. Give it only the environment a
 // runtime needs: never inherit host tokens, registry credentials, or CI secrets.
@@ -74,7 +75,8 @@ Options:
   --runtime <mode>          both | vjs | vjs-lite (default: both)
   --filter <csv>            Comma-separated package names or categories (default: all)
   --limit <n>               Maximum number of packages to run (default: 100)
-  --timeout <sec>           Per-package timeout in seconds (default: 20, maximum: ${MAX_TIMEOUT_SECONDS})
+  --timeout <sec>           Per-package timeout in seconds (default: ${DEFAULT_TIMEOUT_SECONDS}, maximum: ${MAX_TIMEOUT_SECONDS})
+  --node-globals            Forward --node-globals to vjs / vjs-lite (default: off)
   --packages <path>         Manifest path (default: eng/npm-compat/packages.json)
   --out-json <path>         Write the JSON report to this path
   --out-md <path>           Write the Markdown scorecard to this path (else stdout)
@@ -102,12 +104,20 @@ function parseTimeout(value) {
   return parsed;
 }
 
+export function cliArgs(entryFile, nodeGlobals) {
+  const args = ["--allow-remote", "--no-config"];
+  if (nodeGlobals) args.push("--node-globals");
+  args.push(entryFile);
+  return args;
+}
+
 export function parseArgs(argv) {
   const options = {
     runtime: "both",
     filter: "",
     limit: "100",
-    timeout: 20,
+    timeout: DEFAULT_TIMEOUT_SECONDS,
+    nodeGlobals: false,
     manifest: DEFAULT_MANIFEST,
     outJson: null,
     outMd: null,
@@ -133,6 +143,7 @@ export function parseArgs(argv) {
     "--dry-run",
     "--fail-on-failures",
     "--keep-temp",
+    "--node-globals",
     "-h",
     "--help",
   ]);
@@ -150,6 +161,7 @@ export function parseArgs(argv) {
       if (token === "--dry-run") options.dryRun = true;
       if (token === "--fail-on-failures") options.failOnFailures = true;
       if (token === "--keep-temp") options.keepTemp = true;
+      if (token === "--node-globals") options.nodeGlobals = true;
       continue;
     }
     if (!takesValue.has(token)) {
@@ -739,7 +751,8 @@ function renderMarkdown(report) {
     `Manifest: \`${metadata.manifest}\` (${metadata.manifestCount}/${metadata.expectedManifestCount} packages) · ` +
       `Runtimes: ${metadata.runtimes.join(", ")} · ` +
       `Filter: ${metadata.filter ? `\`${metadata.filter}\`` : "none"} · ` +
-      `Limit: ${metadata.limit} · Timeout: ${metadata.timeoutSeconds}s`,
+      `Limit: ${metadata.limit} · Timeout: ${metadata.timeoutSeconds}s · ` +
+      `node-globals: ${metadata.nodeGlobals ? "on" : "off"}`,
   );
   lines.push("");
   lines.push("## Overall");
@@ -971,6 +984,7 @@ async function main() {
         filter: options.filter,
         limit,
         timeoutSeconds,
+        nodeGlobals: options.nodeGlobals === true,
         mode: "live",
       },
       summary,
@@ -1018,7 +1032,7 @@ async function main() {
         writeFileSync(entryFile, `${source.trimEnd()}\n`, "utf8");
 
         const started = Date.now();
-        const outcome = await runProcess(bin, ["--allow-remote", "--no-config", entryFile], {
+        const outcome = await runProcess(bin, cliArgs(entryFile, options.nodeGlobals), {
           cwd: workspace,
           env: buildScrubbedEnv(process.env, { workspace, cacheDir }),
           timeoutMs: timeoutSeconds * 1000,

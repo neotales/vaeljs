@@ -200,9 +200,11 @@ pub const NODE_GLOBALS_INSTALL_SOURCE: &str = include_str!("js/node_globals.js")
 /// `require()` and the Phase 2b local entrypoint.
 ///
 /// This is not part of [`NODE_COMPAT_FACTORY_SOURCE`]. The factory stays free
-/// of `globalThis`. This script receives `globalThis` only as the `global`
-/// parameter of the wrapper and does not install `Buffer`, `process`, or
-/// timers on it.
+/// of `globalThis`. Injected `Buffer`, `process`, `global`, and timers are
+/// formal parameters of an outer factory. The module function's formal
+/// parameters are only `exports`, `require`, `module`, `__filename`, and
+/// `__dirname`, so a package may redeclare those names with `const`. This
+/// script does not install them on `globalThis`.
 ///
 /// # Host contract
 ///
@@ -430,6 +432,36 @@ mod tests {
         assert!(!NPM_CJS_RUNTIME_SOURCE.contains("globalThis.Buffer"));
         assert!(!NPM_CJS_RUNTIME_SOURCE.contains("globalThis.process"));
         assert!(!NPM_CJS_RUNTIME_SOURCE.contains("globalThis.setTimeout"));
+        assert!(
+            NPM_CJS_RUNTIME_SOURCE
+                .contains("return function (exports, require, module, __filename, __dirname)")
+        );
+        assert!(NPM_CJS_RUNTIME_SOURCE.contains("//# sourceURL="));
+        assert!(
+            !NPM_CJS_RUNTIME_SOURCE.contains("\"__dirname\",\n            \"Buffer\""),
+            "Buffer must not be a formal parameter of the module function"
+        );
+        let buffer_src = include_str!("node_compat.js");
+        for name in [
+            "poolSize",
+            "from",
+            "alloc",
+            "allocUnsafe",
+            "allocUnsafeSlow",
+            "concat",
+            "isBuffer",
+            "isEncoding",
+            "byteLength",
+            "compare",
+            "copyBytesFrom",
+        ] {
+            assert!(
+                buffer_src.contains(&format!("defineEnumerableData(Buffer, \"{name}\"")),
+                "Buffer.{name} must be an own enumerable data property"
+            );
+        }
+        assert!(buffer_src.contains("enumerable: true"));
+        assert!(buffer_src.contains("writable: true"));
         for specifier in crate::canonical::SUPPORTED_NODE_MODULES {
             assert!(
                 src.contains(&format!("\"{specifier}\"")),

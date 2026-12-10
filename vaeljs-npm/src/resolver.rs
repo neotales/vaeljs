@@ -1063,8 +1063,9 @@ impl ResolvedNpmGraph {
     ///
     /// `allow_cjs == false` is [`Self::resolve_from_npm_referrer`] plus file
     /// metadata (`--no-npm-cjs`). `allow_cjs == true` uses
-    /// [`ResolveMode::EsmWithCjs`]: `import`/`default`, then `require`/`default`
-    /// only on a condition miss, legacy-`main` extension probe, and
+    /// [`ResolveMode::EsmWithCjs`]: `node`/`import`/`default`, then
+    /// `node`/`require`/`default` only on a condition miss, `"main"` over
+    /// bundler `"module"`, legacy-`main` extension probe, and
     /// [`npm_load_kind`](vaeljs_module_policy::npm_load_kind). Relative
     /// `import "./foo"` stays exact.
     pub fn resolve_from_npm_referrer_with_cjs(
