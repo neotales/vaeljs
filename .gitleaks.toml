@@ -197,6 +197,19 @@ regexes = [
 ]
 
 [[allowlists]]
+description = "Synthetic dummy PEM literals used by node:crypto redaction tests and their declaration docs"
+condition = "AND"
+paths = [
+  '''^tests/js/shared/node_compat_tier1_fixes\.test\.js$''',
+  '''^vaeljs-dts/types/node/crypto\.d\.ts$''',
+]
+regexTarget = "match"
+regexes = [
+  '''-----BEGIN PRIVATE KEY-----(?:\n|\\n)SECRET-PEM-BYTES-DO-NOT-LEAK(?:\n|\\n)-----END PRIVATE KEY-----''',
+  '''-----BEGIN PRIVATE KEY-----(?:\n|\\n)MIIB(?:\n|\\n)-----END PRIVATE KEY-----''',
+]
+
+[[allowlists]]
 description = "V8 built-in op references in vaeljs-core JS wrappers (for example ops.op_vael_win32_registry_key_close)"
 condition = "AND"
 paths = [

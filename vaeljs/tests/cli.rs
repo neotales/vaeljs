@@ -3845,6 +3845,12 @@ test("never settles", () => new Promise(() => {}), { timeout: 20 });
 /// A refed timer left by a test is discoverable event-loop work. The settle
 /// window is bounded, the run is reported unsettled, and the runtime is
 /// dropped without waiting for the timer.
+///
+/// The timer surface is feature-gated: `node:timers` needs `node-compat` and
+/// `vael:concurrency` needs `vael-concurrency`, so a `--no-default-features`
+/// build exposes no way to leave refed event-loop work. Keep the test to the
+/// builds where a detached timer is expressible.
+#[cfg(feature = "node-compat")]
 #[test]
 fn test_command_fails_unsettled_detached_timer_without_hanging() {
     let project = Project::new();

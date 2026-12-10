@@ -1418,7 +1418,8 @@ import driver from "npm:req-esm@1.0.0";
 import * as shim from "npm:req-esm@1.0.0/shim.mjs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-if (driver.joined !== "a/b") throw new Error("node import " + driver.joined);
+import { sep } from "node:path";
+if (driver.joined !== ["a", "b"].join(sep)) throw new Error("node import " + driver.joined);
 if (driver.dep !== 7) throw new Error("transitive " + driver.dep);
 if (driver.asyncCode !== "ERR_REQUIRE_ASYNC_MODULE") throw new Error("async " + driver.asyncCode);
 if (shim.fromUrl !== "box" || shim.fromVirtual !== "box") {

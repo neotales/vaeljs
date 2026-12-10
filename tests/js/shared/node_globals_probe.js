@@ -1,3 +1,22 @@
+// The Lite runtime can be built without the `timers` feature. Its harness opts
+// out by setting this flag before evaluating the probe. Every other runtime is
+// expected to install the timer globals.
+const timersAvailable = globalThis.__vaelNodeGlobalsTimers !== false;
+const TIMER_NAMES = [
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    "clearInterval",
+    "setImmediate",
+    "clearImmediate",
+];
+if (!timersAvailable) {
+    for (const name of TIMER_NAMES) {
+        if (globalThis[name] !== undefined) {
+            throw new Error(`globalThis.${name} must be undefined without timers`);
+        }
+    }
+}
 const NAMES = [
     "global",
     "process",
@@ -5,12 +24,7 @@ const NAMES = [
     "Blob",
     "atob",
     "btoa",
-    "setTimeout",
-    "clearTimeout",
-    "setInterval",
-    "clearInterval",
-    "setImmediate",
-    "clearImmediate",
+    ...(timersAvailable ? TIMER_NAMES : []),
     "URL",
     "URLSearchParams",
     "TextEncoder",
@@ -54,7 +68,7 @@ const processNs = await import("node:process");
 const urlNs = await import("node:url");
 const utilNs = await import("node:util");
 const cryptoNs = await import("node:crypto");
-const timersNs = await import("node:timers");
+const timersNs = timersAvailable ? await import("node:timers") : undefined;
 const perfNs = await import("node:perf_hooks");
 const webNs = await import("node:stream/web");
 
@@ -73,12 +87,14 @@ if (typeof globalThis.crypto.randomUUID !== "function") throw new Error("crypto.
 if (globalThis.crypto.subtle === undefined || globalThis.crypto.subtle === null) {
     throw new Error("crypto.subtle");
 }
-if (globalThis.setTimeout !== timersNs.setTimeout) throw new Error("setTimeout identity");
-if (globalThis.clearTimeout !== timersNs.clearTimeout) throw new Error("clearTimeout identity");
-if (globalThis.setInterval !== timersNs.setInterval) throw new Error("setInterval identity");
-if (globalThis.clearInterval !== timersNs.clearInterval) throw new Error("clearInterval identity");
-if (globalThis.setImmediate !== timersNs.setImmediate) throw new Error("setImmediate identity");
-if (globalThis.clearImmediate !== timersNs.clearImmediate) throw new Error("clearImmediate identity");
+if (timersAvailable) {
+    if (globalThis.setTimeout !== timersNs.setTimeout) throw new Error("setTimeout identity");
+    if (globalThis.clearTimeout !== timersNs.clearTimeout) throw new Error("clearTimeout identity");
+    if (globalThis.setInterval !== timersNs.setInterval) throw new Error("setInterval identity");
+    if (globalThis.clearInterval !== timersNs.clearInterval) throw new Error("clearInterval identity");
+    if (globalThis.setImmediate !== timersNs.setImmediate) throw new Error("setImmediate identity");
+    if (globalThis.clearImmediate !== timersNs.clearImmediate) throw new Error("clearImmediate identity");
+}
 if (globalThis.performance !== perfNs.performance) throw new Error("performance identity");
 if (globalThis.PerformanceEntry !== perfNs.PerformanceEntry) throw new Error("PerformanceEntry identity");
 if (globalThis.ReadableStream !== webNs.ReadableStream) throw new Error("ReadableStream identity");
@@ -232,15 +248,25 @@ const pending = new AbortController();
 const anySignal = AbortSignal.any([pending.signal, already]);
 if (!anySignal.aborted || anySignal.reason !== "nope") throw new Error("AbortSignal.any");
 
-const timed = AbortSignal.timeout(15);
-await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("timeout did not abort")), 2000);
-    timed.addEventListener("abort", () => {
-        clearTimeout(timer);
-        resolve();
+if (!timersAvailable) {
+    let timeoutThrew = false;
+    try {
+        AbortSignal.timeout(15);
+    } catch (err) {
+        timeoutThrew = err instanceof TypeError;
+    }
+    if (!timeoutThrew) throw new Error("AbortSignal.timeout must require timers");
+} else {
+    const timed = AbortSignal.timeout(15);
+    await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("timeout did not abort")), 2000);
+        timed.addEventListener("abort", () => {
+            clearTimeout(timer);
+            resolve();
+        });
     });
-});
-if (!timed.aborted || timed.reason.name !== "TimeoutError") throw new Error("AbortSignal.timeout");
+    if (!timed.aborted || timed.reason.name !== "TimeoutError") throw new Error("AbortSignal.timeout");
+}
 
 const { addAbortListener, once } = await import("node:events");
 const interop = new AbortController();
