@@ -87,17 +87,7 @@ test("createSecretKey works with createHmac", () => {
     assert.strictEquals(tag.length, 64);
 });
 
-test("async_hooks.createHook is chainable on V8 and absent on Lite", async () => {
-    if (Vael.engine === "vael-lite") {
-        let rejected = false;
-        try {
-            await import("node:async_hooks");
-        } catch (_err) {
-            rejected = true;
-        }
-        assert.strictEquals(rejected, true);
-        return;
-    }
+test("async_hooks.createHook is chainable on both engines", async () => {
     const { createHook } = await import("node:async_hooks");
     const hook = createHook({ init() {} });
     assert.strictEquals(typeof hook.enable, "function");

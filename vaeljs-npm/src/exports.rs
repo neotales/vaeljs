@@ -73,6 +73,17 @@ pub enum ResolveMode {
     /// legacy `main` targets are extension-probed inside the package tree.
     /// An ESM target fails with [`ExportsError::RequireEsm`].
     CjsRequire,
+    /// Require conditions and probing, returning ESM candidate files to the host.
+    ///
+    /// Same conditions and probing as [`ResolveMode::CjsRequire`], but an ESM
+    /// target is returned as [`NpmLoadKind::Esm`] instead of
+    /// [`ExportsError::RequireEsm`]. This classifies a single file; it does not
+    /// certify that the module's transitive graph can be evaluated
+    /// synchronously. The runtime host must pre-scan the static ESM graph,
+    /// reject transitive top-level await (`ERR_REQUIRE_ASYNC_MODULE`), and
+    /// enforce the confined file cap before it evaluates anything. Treat the
+    /// result as a candidate, not a safe synchronous graph.
+    CjsRequireEsm,
 }
 
 /// A package file resolved for either the ESM or confined-CJS loader.

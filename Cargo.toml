@@ -191,6 +191,10 @@ neotales-exec = "=0.0.0-alpha.6"
 neotales-args = "=0.0.0-alpha.1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net", "sync", "signal"] }
+# Pure-Rust UAX #29 grapheme/word/sentence segmentation for QuickJS
+# `Intl.Segmenter`. MIT OR Apache-2.0, no transitive dependencies, `no_std`
+# compatible, and safe on `wasm32`.
+unicode-segmentation = "1.14.0"
 # Stay on the 0.23 line. `0.24.0-dev.*` is a prerelease, not a compatible bump.
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1.16.0"

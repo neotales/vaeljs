@@ -3160,6 +3160,8 @@ if (!first || !second) throw new Error(`repeated run: ${first}/${second}`);
 
 /// A refed timer left by a test is reported as unsettled after the bounded
 /// settle window, and `run_tests` returns instead of waiting for it.
+// Imports `node:timers`, which needs `node-compat` (otherwise `globalThis.Deno` is hidden).
+#[cfg(feature = "node-compat")]
 #[test]
 fn test_built_in_reports_unsettled_detached_timer() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -3199,6 +3201,8 @@ test("leaves a long timer", () => {
 ///
 /// The timer is not kept alive by the test. `node:timers` holds a ref'd op
 /// across the callback rejection so settle observes it before returning.
+// Imports `node:timers`, which needs `node-compat` (otherwise `globalThis.Deno` is hidden).
+#[cfg(feature = "node-compat")]
 #[test]
 fn test_built_in_drains_short_detached_rejection() {
     let dir = tempfile::tempdir().expect("temp dir");

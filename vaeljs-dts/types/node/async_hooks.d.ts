@@ -2,18 +2,24 @@
  * Node-compatible async context propagation (`AsyncLocalStorage`, `AsyncResource`,
  * `executionAsyncId`, `triggerAsyncId`) (`node:async_hooks`).
  *
- * Available in `vjs` only (not available in `vjs-lite`). Enabled by default
- * unless `--no-node-compat` is passed.
+ * Available in `vjs` and `vjs-lite` when Node compatibility is enabled.
+ * On Lite, context propagation is supported through patched promise `.then()`,
+ * timers, and explicit callback/resource wrappers; QuickJS does not expose the
+ * continuation hook needed to guarantee propagation across native `async`/`await`.
+ * `createHook()` validates callbacks but is a no-op observer on both engines.
  *
  * @example
  * ```ts
  * import { AsyncLocalStorage } from "node:async_hooks";
  *
  * const storage = new AsyncLocalStorage<{ requestId: string }>();
- * const result = await storage.run({ requestId: "req-1" }, async () => {
- *   return storage.getStore()?.requestId;
+ * storage.run({ requestId: "req-1" }, () => {
+ *   // The store is restored for the continuation; this form works on both
+ *   // V8 and Lite.
+ *   Promise.resolve().then(() => {
+ *     console.log(storage.getStore()?.requestId); // "req-1"
+ *   });
  * });
- * console.log(result);
  * ```
  *
  * @since 0.0.0-alpha.2
@@ -101,8 +107,9 @@ declare module "node:async_hooks" {
     getStore(): T | undefined;
 
     /**
-     * Run `callback` synchronously with `store` bound for all async operations
-     * initiated within its dynamic extent.
+     * Run `callback` with `store` bound. On Lite, native `async`/`await`
+     * continuation propagation is not guaranteed; use explicit bound callbacks
+     * or promise `.then()`/supported timers for context-sensitive work.
      *
      * @param store Context store value.
      * @param callback Function to invoke inside the store context.
@@ -113,11 +120,21 @@ declare module "node:async_hooks" {
      * import { AsyncLocalStorage } from "node:async_hooks";
      *
      * const als = new AsyncLocalStorage<{ traceId: string }>();
-     * const out = await als.run({ traceId: "t-100" }, async () => {
-     *   await Promise.resolve();
-     *   return als.getStore()?.traceId;
+     * als.run({ traceId: "t-100" }, () => {
+     *   Promise.resolve().then(() => {
+     *     console.log(als.getStore()?.traceId); // "t-100"
+     *   });
      * });
-     * console.log(out);
+     * ```
+     * @example
+     * ```ts
+     * import { AsyncLocalStorage } from "node:async_hooks";
+     *
+     * const als = new AsyncLocalStorage<{ traceId: string }>();
+     * als.run({ traceId: "t-100" }, () => {
+     *   const read = AsyncLocalStorage.bind(() => als.getStore()?.traceId);
+     *   read();
+     * });
      * ```
      * @example
      * ```ts

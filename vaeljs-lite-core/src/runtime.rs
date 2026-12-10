@@ -1731,6 +1731,8 @@ impl Runtime {
                 }
                 #[cfg(not(feature = "node-compat"))]
                 let _ = node_compat;
+                #[cfg(feature = "intl-segmenter")]
+                crate::intl_segmenter::install(&ctx)?;
                 install_prepare_stack_trace(&ctx)?;
                 callbacks.init_intrinsics(&ctx)?;
                 ctx.store_userdata(crate::host_bridge::HostBridgeUserdata {
@@ -3547,18 +3549,72 @@ const PREPARE_STACK_TRACE_SHIM: &str = r#"(function () {
     enumerable: false,
     get: stackGet
   });
-  if (typeof Error.captureStackTrace !== "function") {
-    Error.captureStackTrace = function captureStackTrace(target) {
-      if (target == null || (typeof target !== "object" && typeof target !== "function")) return;
+  // QuickJS-NG already provides a native `Error.captureStackTrace(target,
+  // constructorOpt)`, but it writes the raw string stack directly and ignores
+  // `Error.prepareStackTrace`. `depd` (via `express`, `http-errors`, `send`,
+  // `serve-static`, and `body-parser`) reads `obj.stack[1].getFileName()`.
+  // Wrap the native implementation unconditionally: capture with the native
+  // constructorOpt trimming, then expose a lazy, overwritable getter that runs
+  // the current `Error.prepareStackTrace` hook on first access.
+  var nativeCapture = typeof Error.captureStackTrace === "function" ? Error.captureStackTrace : null;
+  function captureStackTrace(target, constructorOpt) {
+    if (target === null || (typeof target !== "object" && typeof target !== "function")) {
+      throw new TypeError("The target object must be an object or function");
+    }
+    var raw;
+    if (nativeCapture) {
+      var helper = {};
+      try {
+        nativeCapture.call(Error, helper, constructorOpt || captureStackTrace);
+      } catch (_err) {
+        helper = null;
+      }
+      if (helper && typeof helper.stack === "string") raw = helper.stack;
+    }
+    if (raw === undefined) {
       var err = new Error();
-      var value = stackGet.call(err);
-      Object.defineProperty(target, "stack", {
-        configurable: true,
-        enumerable: false,
-        writable: true,
-        value: value
-      });
-    };
+      raw = original.call(err);
+    }
+    if (typeof raw !== "string") raw = "";
+    var computed;
+    var hasComputed = false;
+    function compute() {
+      if (hasComputed) return computed;
+      if (preparing) return raw;
+      preparing = true;
+      try {
+        var hook = Error.prepareStackTrace;
+        computed = typeof hook === "function" ? hook.call(Error, target, parseSites(raw)) : raw;
+      } catch (_err) {
+        computed = raw;
+      } finally {
+        preparing = false;
+        hasComputed = true;
+      }
+      return computed;
+    }
+    Object.defineProperty(target, "stack", {
+      configurable: true,
+      enumerable: false,
+      get: compute,
+      set: function (value) {
+        Object.defineProperty(target, "stack", {
+          configurable: true,
+          enumerable: false,
+          writable: true,
+          value: value
+        });
+      }
+    });
+  }
+  try {
+    Object.defineProperty(Error, "captureStackTrace", {
+      configurable: true,
+      writable: true,
+      value: captureStackTrace
+    });
+  } catch (_err) {
+    Error.captureStackTrace = captureStackTrace;
   }
 })();"#;
 

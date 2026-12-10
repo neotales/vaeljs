@@ -208,9 +208,12 @@ test("node:module builtinModules, isBuiltin, findPackageJSON, and createRequire"
     }
 
     if (Vael.engine === "vael-lite") {
-        vaelAssert.strictEquals(builtinModules.length, 32);
+        vaelAssert.strictEquals(builtinModules.length, 35);
         vaelAssert.strictEquals(isBuiltin("node:http"), false);
         vaelAssert.strictEquals(isBuiltin("node:net"), false);
+        vaelAssert.strictEquals(isBuiltin("node:async_hooks"), true);
+        vaelAssert.strictEquals(isBuiltin("node:readline"), true);
+        vaelAssert.strictEquals(isBuiltin("node:readline/promises"), true);
     } else {
         vaelAssert.strictEquals(builtinModules.length, 42);
         vaelAssert.strictEquals(isBuiltin("node:http"), true);

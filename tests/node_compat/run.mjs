@@ -94,6 +94,7 @@ function parseCliArgs(argv, env) {
         jsonOut: env.NODE_COMPAT_JSON || null,
         filter: env.NODE_COMPAT_FILTER || null,
         verifyLock: env.NODE_COMPAT_VERIFY_LOCK !== "0",
+        strictSkips: env.NODE_COMPAT_STRICT_SKIPS === "1",
     };
 
     for (let i = 0; i < argv.length; i++) {
@@ -230,46 +231,98 @@ function isEnabledOnHost(entry, osKey) {
     return true;
 }
 
+/**
+ * Return the declared diagnostic substring for a skipped test on one engine.
+ * `vjsExpectedError` / `vjsLiteExpectedError` override the shared
+ * `expectedError` when the two engines fail differently.
+ *
+ * @param {object} entry Manifest entry.
+ * @param {"vjs"|"vjsLite"} statusKey Engine status key.
+ * @returns {string|null} Expected diagnostic substring, or `null` when absent.
+ */
+function declaredExpectedError(entry, statusKey) {
+    const engineKey = statusKey === "vjs" ? "vjsExpectedError" : "vjsLiteExpectedError";
+    const value = entry[engineKey] ?? entry.expectedError;
+    return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+/**
+ * Fail fast when a declared skip has no expected diagnostic to audit against.
+ * Strict-skip mode relies on this contract, so the manifest is checked even in
+ * ordinary runs.
+ *
+ * @param {object} manifest Parsed manifest.
+ */
+function validateSkipExpectations(manifest) {
+    const problems = [];
+    for (const [key, entry] of Object.entries(manifest.tests ?? {})) {
+        for (const statusKey of ["vjs", "vjsLite"]) {
+            if ((entry[statusKey] ?? "skip") !== "skip") continue;
+            if (declaredExpectedError(entry, statusKey) === null) {
+                problems.push(`${key}: ${statusKey} skip is missing expectedError`);
+            }
+        }
+    }
+    if (problems.length > 0) {
+        throw new Error(`skip expectation validation failed:\n  - ${problems.join("\n  - ")}`);
+    }
+}
+
 function runSingleTest(binPath, testKey, entry) {
     const absTestPath = resolveTestPath(testKey);
     if (!exists(absTestPath)) {
-        return { status: "failed", reason: `test file not found: ${absTestPath}` };
+        return { status: "failed", infrastructure: true, reason: `test file not found: ${absTestPath}` };
     }
 
-    const cwd = join(osTmpdir(), `vael-compat-cwd-${v4()}`);
-    mkdir(cwd, { recursive: true });
+    const root = join(process.env.TMPDIR || osTmpdir(), `vael-compat-${v4()}`);
+    const cwd = join(root, "cwd");
+
+    let result;
     try {
-        const args = entry.mode === "vael-test" ? ["test", absTestPath] : [absTestPath];
-        const out = execSync([binPath, ...args], {
-            cwd,
-            timeoutMs: TEST_TIMEOUT_MS,
-        });
-        if (out.timedOut) {
-            return { status: "failed", reason: `timed out after ${TEST_TIMEOUT_MS}ms` };
+        mkdir(cwd, { recursive: true });
+        const args = [...(entry.flags ?? []), ...(entry.mode === "vael-test" ? ["test", absTestPath] : [absTestPath])];
+        let out;
+        try {
+            out = execSync([binPath, ...args], {
+                cwd,
+                env: { ...process.env, TMPDIR: root, VAEL_COMPAT_TMPDIR: root },
+                timeoutMs: TEST_TIMEOUT_MS,
+            });
+        } catch (error) {
+            result = {
+                status: "failed",
+                infrastructure: true,
+                reason: `failed to start test process: ${error?.message ?? error}`,
+            };
         }
-        if (!out.success) {
-            const stderr = out.errorText().trim();
-            const stdout = out.text().trim();
-            const detail = stderr || stdout || `exit code ${out.code}`;
-            return { status: "failed", reason: `exit code ${out.code}: ${detail}` };
-        }
-        if (entry.mode !== "vael-test") {
-            const lines = out.text().split(/\r?\n/);
-            const skipLine = lines.find((line) => line.startsWith("SKIP: "));
-            if (skipLine) {
-                return { status: "skipped", reason: skipLine.slice("SKIP: ".length) };
+
+        if (result === undefined) {
+            if (out.timedOut) {
+                result = { status: "failed", infrastructure: true, reason: `timed out after ${TEST_TIMEOUT_MS}ms` };
+            } else if (!out.success) {
+                const stderr = out.errorText().trim();
+                const stdout = out.text().trim();
+                const detail = stderr || stdout || `exit code ${out.code}`;
+                result = { status: "failed", reason: `exit code ${out.code}: ${detail}` };
+            } else if (entry.mode !== "vael-test") {
+                const skipLine = out.text().split(/\r?\n/).find((line) => line.startsWith("SKIP: "));
+                if (skipLine) {
+                    result = { status: "skipped", reason: skipLine.slice("SKIP: ".length) };
+                }
             }
         }
-        return { status: "passed", reason: null };
+
+        if (result === undefined) {
+            result = { status: "passed", reason: null };
+        }
     } finally {
-        if (exists(cwd)) {
-            try {
-                remove(cwd, { recursive: true });
-            } catch {
-                // Preserve original test result even if cleanup fails.
-            }
+        try {
+            remove(root, { recursive: true });
+        } catch (error) {
+            console.error(`[WARN] failed to remove per-test temp root ${root}: ${error?.message ?? error}`);
         }
     }
+    return result;
 }
 
 function makeEngineSummary() {
@@ -278,6 +331,8 @@ function makeEngineSummary() {
         passed: 0,
         skipped: 0,
         failed: 0,
+        expectedSkipFailed: 0,
+        staleSkips: 0,
         failures: [],
         modules: {},
     };
@@ -285,13 +340,22 @@ function makeEngineSummary() {
 
 function ensureModuleBucket(summary, modName) {
     if (!(modName in summary.modules)) {
-        summary.modules[modName] = { total: 0, passed: 0, skipped: 0, failed: 0 };
+        summary.modules[modName] = {
+            total: 0,
+            passed: 0,
+            skipped: 0,
+            failed: 0,
+            expectedSkipFailed: 0,
+            staleSkips: 0,
+        };
     }
     return summary.modules[modName];
 }
 
-function runEngineSuite(engineLabel, statusKey, binPath, entries, osKey) {
+function runEngineSuite(engineLabel, statusKey, binPath, entries, osKey, strictSkips = false) {
     const summary = makeEngineSummary();
+    let executedDeclaredSkips = 0;
+
     for (const [key, entry] of entries) {
         const modName = entry.module || "unknown";
         const bucket = ensureModuleBucket(summary, modName);
@@ -299,13 +363,69 @@ function runEngineSuite(engineLabel, statusKey, binPath, entries, osKey) {
         bucket.total++;
 
         const expected = entry[statusKey] ?? "skip";
-        if (!isEnabledOnHost(entry, osKey) || expected === "skip") {
+        if (!isEnabledOnHost(entry, osKey) || (expected === "skip" && !strictSkips)) {
             summary.skipped++;
             bucket.skipped++;
             continue;
         }
 
         const result = runSingleTest(binPath, key, entry);
+
+        if (expected === "skip" && strictSkips) {
+            executedDeclaredSkips++;
+            if (result.status === "passed") {
+                summary.staleSkips++;
+                summary.failed++;
+                bucket.staleSkips++;
+                bucket.failed++;
+                summary.failures.push({ test: key, module: modName, error: "declared skip unexpectedly passed" });
+                console.error(`[STALE SKIP] (${engineLabel}) ${key}: declared skip unexpectedly passed`);
+            } else if (result.infrastructure) {
+                summary.failed++;
+                bucket.failed++;
+                summary.failures.push({ test: key, module: modName, error: result.reason });
+                console.error(`[FAIL] (${engineLabel}) ${key}: infrastructure error: ${result.reason}`);
+            } else if (result.status === "skipped") {
+                // A runtime skip does not prove the declared skip still fails.
+                summary.failed++;
+                bucket.failed++;
+                summary.failures.push({
+                    test: key,
+                    module: modName,
+                    error: `declared skip self-skipped at runtime: ${result.reason}`,
+                });
+                console.error(`[FAIL] (${engineLabel}) ${key}: declared skip self-skipped at runtime: ${result.reason}`);
+            } else {
+                const expectedError = declaredExpectedError(entry, statusKey);
+                if (expectedError === null) {
+                    summary.failed++;
+                    bucket.failed++;
+                    summary.failures.push({
+                        test: key,
+                        module: modName,
+                        error: "declared skip failed without an expectedError diagnostic",
+                    });
+                    console.error(`[FAIL] (${engineLabel}) ${key}: declared skip failed without expectedError`);
+                } else if (!String(result.reason ?? "").includes(expectedError)) {
+                    summary.failed++;
+                    bucket.failed++;
+                    summary.failures.push({
+                        test: key,
+                        module: modName,
+                        error: `unexpected failure: ${result.reason} (expected diagnostic ${JSON.stringify(expectedError)})`,
+                    });
+                    console.error(
+                        `[FAIL] (${engineLabel}) ${key}: unexpected failure: ${result.reason} ` +
+                            `(expected diagnostic ${JSON.stringify(expectedError)})`,
+                    );
+                } else {
+                    summary.expectedSkipFailed++;
+                    bucket.expectedSkipFailed++;
+                }
+            }
+            continue;
+        }
+
         if (result.status === "passed") {
             summary.passed++;
             bucket.passed++;
@@ -319,6 +439,27 @@ function runEngineSuite(engineLabel, statusKey, binPath, entries, osKey) {
             console.error(`[FAIL] (${engineLabel}) ${key}: ${result.reason}`);
         }
     }
+
+    if (strictSkips) {
+        if (executedDeclaredSkips === 0) {
+            summary.failed++;
+            summary.failures.push({
+                test: "<strict-skips>",
+                module: "audit",
+                error: "no declared skips were executed (non-vacuity check)",
+            });
+            console.error(`[FAIL] (${engineLabel}) strict-skip audit executed zero declared skips`);
+        } else if (summary.expectedSkipFailed === 0) {
+            summary.failed++;
+            summary.failures.push({
+                test: "<strict-skips>",
+                module: "audit",
+                error: "no declared skip failed as expected (non-vacuity check)",
+            });
+            console.error(`[FAIL] (${engineLabel}) strict-skip audit observed zero expected failures`);
+        }
+    }
+
     return summary;
 }
 
@@ -333,6 +474,7 @@ function sortObjectKeys(obj) {
 function main() {
     const opts = parseCliArgs(process.argv, process.env);
     const manifest = JSON.parse(stripJsoncComments(readTextFile(MANIFEST_PATH)));
+    validateSkipExpectations(manifest);
     const osKey = hostOsKey();
 
     let lockVerifiedCount = 0;
@@ -354,7 +496,7 @@ function main() {
     let anyFailure = false;
 
     if (opts.vjsBin) {
-        const vjsSummary = runEngineSuite("vjs", "vjs", resolve(opts.vjsBin), filteredEntries, osKey);
+        const vjsSummary = runEngineSuite("vjs", "vjs", resolve(opts.vjsBin), filteredEntries, osKey, opts.strictSkips);
         vjsSummary.modules = sortObjectKeys(vjsSummary.modules);
         engines.vjs = vjsSummary;
         if (vjsSummary.failed > 0) anyFailure = true;
@@ -366,6 +508,7 @@ function main() {
             resolve(opts.liteBin),
             filteredEntries,
             osKey,
+            opts.strictSkips,
         );
         liteSummary.modules = sortObjectKeys(liteSummary.modules);
         engines["vjs-lite"] = liteSummary;
@@ -382,10 +525,14 @@ function main() {
 
     for (const [label, s] of Object.entries(engines)) {
         console.log(
-            `[${label}] total=${s.total} passed=${s.passed} skipped=${s.skipped} failed=${s.failed}`,
+            `[${label}] total=${s.total} passed=${s.passed} skipped=${s.skipped} failed=${s.failed} ` +
+                `expectedSkipFailed=${s.expectedSkipFailed} staleSkips=${s.staleSkips}`,
         );
         for (const [mod, m] of Object.entries(s.modules)) {
-            console.log(`  ${mod}: passed=${m.passed} skipped=${m.skipped} failed=${m.failed} (total=${m.total})`);
+            console.log(
+                `  ${mod}: passed=${m.passed} skipped=${m.skipped} failed=${m.failed} ` +
+                    `expectedSkipFailed=${m.expectedSkipFailed} staleSkips=${m.staleSkips} (total=${m.total})`,
+            );
         }
     }
 

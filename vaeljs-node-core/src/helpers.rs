@@ -179,6 +179,9 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
         result["node:timers"] = timersMod;
         result["node:timers/promises"] = timersPromisesMod;
     }
+    result["node:readline"] = readlineMod;
+    result["node:readline/promises"] = readlinePromisesMod;
+    result["node:async_hooks"] = asyncHooksMod;
     if (isV8) {
         result["node:net"] = netMod;
         result["node:tls"] = tlsMod;
@@ -189,14 +192,21 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
         }
         result["node:dns"] = dnsMod;
         result["node:dns/promises"] = dnsPromisesMod;
-        result["node:readline"] = readlineMod;
-        result["node:readline/promises"] = readlinePromisesMod;
-        result["node:async_hooks"] = asyncHooksMod;
     }
+    // Captured before any guest code can replace them. The public
+    // `process.getBuiltinModule` is the authorization table for the root
+    // `require`; a late `Object.prototype.hasOwnProperty.call` or a mutable
+    // `String.prototype.startsWith` could otherwise let guest state widen or
+    // substitute the lookup.
+    const hasOwnIntrinsic = Object.hasOwn;
+    const startsWithIntrinsic = String.prototype.startsWith;
+    const reflectApplyIntrinsic = Reflect.apply;
     function getBuiltinModule(specifier) {
         if (typeof specifier !== "string") return undefined;
-        const key = specifier.startsWith("node:") ? specifier : "node:" + specifier;
-        if (!Object.prototype.hasOwnProperty.call(result, key)) return undefined;
+        const key = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"])
+            ? specifier
+            : "node:" + specifier;
+        if (!reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [result, key])) return undefined;
         return result[key];
     }
     processMod.getBuiltinModule = getBuiltinModule;

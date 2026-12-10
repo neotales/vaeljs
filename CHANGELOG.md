@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.0.0-alpha.13] - 2026-12-10
 
-> **Alpha Pre-Release Notice:** `v0.0.0-alpha.13` adds opt-in `--node-globals`, ES2025/TC39 `import ... with { type: "json" | "text" | "bytes" }` across V8 and QuickJS, hidden `globalThis.Deno` / `globalThis.__bootstrap` on V8, expanded `node:*` APIs (41 `node:*` modules on `vjs`, 32 on `vjs-lite`), CJS/ESM interop with confined synchronous `require(esm)`, `vaeljs-remote` / `vaeljs-npm` resolution and caching optimizations, and `vael.json` / `package.json` CLI UX improvements. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`. `latest.txt` stays on `v0.0.0-alpha.12` until this tag's GitHub Release assets are live.
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.13` adds opt-in `--node-globals`, ES2025/TC39 `import ... with { type: "json" | "text" | "bytes" }` across V8 and QuickJS, hidden `globalThis.Deno` / `globalThis.__bootstrap` on V8, expanded `node:*` APIs (41 `node:*` modules on `vjs`, 32 on `vjs-lite`), CJS/ESM interop with confined synchronous `require(esm)`, `vaeljs-remote` / `vaeljs-npm` resolution and caching optimizations, and `vael.json` / `package.json` CLI UX improvements. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`. `latest.txt` names `v0.0.0-alpha.13`.
 
 ### Added
 

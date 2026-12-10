@@ -5,6 +5,7 @@
 vaeljs-builtins/data/unicode/*.txt -text
 tests/node_compat/wpt/** -text
 tests/node_compat/upstream/** -text
+tests/node_compat/vendor/** -text
 tests/node_compat/UPSTREAM.lock -text
 
 # Windows scripts require CRLF.

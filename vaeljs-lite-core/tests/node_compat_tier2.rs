@@ -18,7 +18,7 @@ fn escape_js_str(path: &Path) -> String {
 }
 
 #[test]
-fn all_30_lite_modules_import_and_rejects_v8_only_tier2_and_globals() {
+fn all_35_lite_modules_import_and_rejects_v8_only_tier2_and_globals() {
     let timers_supported = if cfg!(feature = "timers") {
         r#"    "node:timers",
     "node:timers/promises","#
@@ -127,10 +127,11 @@ for (const key of [
     strictEqual(globalThis[key], undefined, `globalThis.${key} must be undefined`);
 }
 
-// Dynamic import of all Lite-supported node:* modules (30 with `timers`, 28 without)
+// Dynamic import of all Lite-supported node:* modules (35 with `timers`, 33 without)
 const supported = [
     "node:assert",
     "node:assert/strict",
+    "node:async_hooks",
     "node:buffer",
     "node:child_process",
     "node:console",
@@ -149,6 +150,8 @@ const supported = [
     "node:perf_hooks",
     "node:process",
     "node:querystring",
+    "node:readline",
+    "node:readline/promises",
     "node:stream",
     "node:stream/consumers",
     "node:stream/promises",
@@ -177,9 +180,6 @@ for (const v8Only of [
     "node:https",
     "node:dns",
     "node:dns/promises",
-    "node:readline",
-    "node:readline/promises",
-    "node:async_hooks",
 __TIMERS_REJECTED__
 ]) {
     let loaded = false;
@@ -323,11 +323,11 @@ fn node_module_exports_and_find_package_json() {
     let expected_pkg = escape_js_str(&pkg_json);
     let entry_str = escape_js_str(&entry_file);
 
-    let expected_builtin_count = if cfg!(feature = "timers") { 32 } else { 30 };
+    let expected_builtin_count = if cfg!(feature = "timers") { 35 } else { 33 };
     let expected_builtins = if cfg!(feature = "timers") {
-        r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "timers", "timers/promises", "tty", "module", "v8"]"#
+        r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "async_hooks", "readline", "readline/promises", "timers", "timers/promises", "tty", "module", "v8"]"#
     } else {
-        r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "tty", "module", "v8"]"#
+        r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "async_hooks", "readline", "readline/promises", "tty", "module", "v8"]"#
     };
     let rejected_timers = if cfg!(feature = "timers") {
         ""
@@ -350,7 +350,7 @@ strictEqual(builtinModules.length, {expected_builtin_count});
 for (const expected of {expected_builtins}) {{
     ok(builtinModules.includes(expected), `missing ${{expected}}`);
 }}
-for (const v8Only of ["http", "https", "net", "tls", "dns", "readline", "async_hooks"{rejected_timers}]) {{
+for (const v8Only of ["http", "https", "net", "tls", "dns"{rejected_timers}]) {{
     strictEqual(builtinModules.includes(v8Only), false, `Lite must not list ${{v8Only}}`);
 }}
 

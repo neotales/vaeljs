@@ -15,8 +15,8 @@
 //!   modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   63 `vael:*` built-in modules, and 30 `node:*` compatibility modules —
-//!   93 modules total).
+//!   63 `vael:*` built-in modules, and 35 `node:*` compatibility modules —
+//!   98 modules total).
 //!
 //! # Example
 //!
@@ -50,8 +50,8 @@ pub enum Profile {
     /// 42 `node:*` compatibility modules — 114 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 63 `vael:*` built-ins, and 30
-    /// `node:*` compatibility modules — 93 modules total).
+    /// `console.{log,debug,info,warn,error}`, 63 `vael:*` built-ins, and 35
+    /// `node:*` compatibility modules — 98 modules total).
     Lite,
 }
 
@@ -1231,6 +1231,11 @@ const LITE_FILES: &[DtsFile] = &[
         content: NODE_ASSERT_STRICT_DTS,
     },
     DtsFile {
+        path: "node/async_hooks.d.ts",
+        specifier: Some("node:async_hooks"),
+        content: NODE_ASYNC_HOOKS_DTS,
+    },
+    DtsFile {
         path: "node/buffer.d.ts",
         specifier: Some("node:buffer"),
         content: NODE_BUFFER_DTS,
@@ -1314,6 +1319,16 @@ const LITE_FILES: &[DtsFile] = &[
         path: "node/querystring.d.ts",
         specifier: Some("node:querystring"),
         content: NODE_QUERYSTRING_DTS,
+    },
+    DtsFile {
+        path: "node/readline.d.ts",
+        specifier: Some("node:readline"),
+        content: NODE_READLINE_DTS,
+    },
+    DtsFile {
+        path: "node/readline/promises.d.ts",
+        specifier: Some("node:readline/promises"),
+        content: NODE_READLINE_PROMISES_DTS,
     },
     DtsFile {
         path: "node/stream.d.ts",
@@ -3361,6 +3376,7 @@ const NODE_PROCESS_EXPORTS: ModuleExports = ModuleExports {
         "pid",
         "version",
         "versions",
+        "features",
         "hrtime",
         "stdin",
         "stdout",
@@ -3434,6 +3450,8 @@ const NODE_STREAM_EXPORTS: ModuleExports = ModuleExports {
         "isErrored",
         "isReadable",
         "isWritable",
+        "getDefaultHighWaterMark",
+        "setDefaultHighWaterMark",
         "promises",
         "consumers",
     ],
@@ -3660,12 +3678,24 @@ const NODE_ZLIB_EXPORTS: ModuleExports = ModuleExports {
         "brotliDecompress",
         "createBrotliCompress",
         "createBrotliDecompress",
+        "Deflate",
+        "Inflate",
+        "Gzip",
+        "Gunzip",
+        "DeflateRaw",
+        "InflateRaw",
+        "Unzip",
+        "BrotliCompress",
+        "BrotliDecompress",
+        "ZstdCompress",
+        "ZstdDecompress",
         "zstdCompressSync",
         "zstdDecompressSync",
         "zstdCompress",
         "zstdDecompress",
         "createZstdCompress",
         "createZstdDecompress",
+        "Z_MIN_CHUNK",
         "constants",
         "codes",
     ],
@@ -3855,6 +3885,7 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     WIN32_SHORTCUT_EXPORTS,
     NODE_ASSERT_EXPORTS,
     NODE_ASSERT_STRICT_EXPORTS,
+    NODE_ASYNC_HOOKS_EXPORTS,
     NODE_BUFFER_EXPORTS,
     NODE_CHILD_PROCESS_EXPORTS,
     NODE_CONSOLE_EXPORTS,
@@ -3872,6 +3903,8 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_PERF_HOOKS_LITE_EXPORTS,
     NODE_PROCESS_EXPORTS,
     NODE_QUERYSTRING_EXPORTS,
+    NODE_READLINE_EXPORTS,
+    NODE_READLINE_PROMISES_EXPORTS,
     NODE_STREAM_EXPORTS,
     NODE_STREAM_CONSUMERS_EXPORTS,
     NODE_STREAM_PROMISES_EXPORTS,

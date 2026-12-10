@@ -27,6 +27,16 @@ export const isDumbTerminal = process.env.TERM === "dumb";
 export const hasCrypto = typeof crypto.createHash === "function";
 export const hasIntl = typeof Intl === "object" && Intl !== null;
 export const enoughTestMem = true;
+export const localhostIPv4 = "127.0.0.1";
+export const localhostIPv6 = "::1";
+export const PIPE = process.platform === "win32" ? "\\\\.\\pipe\\vael-node-compat" : "/tmp/vael-node-compat.sock";
+export const hasIPv4 = true;
+export const hasIPv6 = true;
+export const isFreeBSD = hostPlatform === "freebsd";
+export const isAIX = hostPlatform === "aix";
+export const isSunOS = hostPlatform === "sunos";
+export const escapePOSIXShell = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
+export const skipIf = (condition, message) => { if (condition) skip(message); };
 
 const mustCallChecks = [];
 let hasExitHook = false;
@@ -330,36 +340,47 @@ export function invalidArgTypeHelper(input) {
 }
 
 /**
- * Yield TypedArray and DataView views sharing `buf.buffer` for buffer tests.
+ * Yield TypedArray and DataView views sharing `buf.buffer`, matching Node's
+ * `test/common/index.js` `getArrayBufferViews` helper.
  *
  * @param {Uint8Array} buf Source buffer/view.
  * @returns {ArrayBufferView[]} Array of views over the same bytes.
  */
 export function getArrayBufferViews(buf) {
     const { buffer, byteOffset, byteLength } = buf;
-    const views = [
-        new Uint8Array(buffer, byteOffset, byteLength),
-        new Int8Array(buffer, byteOffset, byteLength),
-        new Uint8ClampedArray(buffer, byteOffset, byteLength),
-        new DataView(buffer, byteOffset, byteLength),
+    const out = [];
+    const arrayBufferViews = [
+        Int8Array,
+        Uint8Array,
+        Uint8ClampedArray,
+        Int16Array,
+        Uint16Array,
+        Int32Array,
+        Uint32Array,
+        Float32Array,
+        Float64Array,
+        BigInt64Array,
+        BigUint64Array,
+        DataView,
     ];
-    if (byteLength % 2 === 0 && byteOffset % 2 === 0) {
-        views.push(
-            new Uint16Array(buffer, byteOffset, byteLength / 2),
-            new Int16Array(buffer, byteOffset, byteLength / 2),
-        );
+    for (const type of arrayBufferViews) {
+        const { BYTES_PER_ELEMENT = 1 } = type;
+        if (byteLength % BYTES_PER_ELEMENT === 0) {
+            out.push(new type(buffer, byteOffset, byteLength / BYTES_PER_ELEMENT));
+        }
     }
-    if (byteLength % 4 === 0 && byteOffset % 4 === 0) {
-        views.push(
-            new Uint32Array(buffer, byteOffset, byteLength / 4),
-            new Int32Array(buffer, byteOffset, byteLength / 4),
-            new Float32Array(buffer, byteOffset, byteLength / 4),
-        );
-    }
-    if (byteLength % 8 === 0 && byteOffset % 8 === 0) {
-        views.push(new Float64Array(buffer, byteOffset, byteLength / 8));
-    }
-    return views;
+    return out;
+}
+
+/**
+ * Expand a buffer/view into every compatible view plus its underlying
+ * `ArrayBuffer`, matching Node's `test/common/index.js` `getBufferSources`.
+ *
+ * @param {Uint8Array} buf Source buffer/view.
+ * @returns {Array<ArrayBufferView | ArrayBuffer>} Views and the backing buffer.
+ */
+export function getBufferSources(buf) {
+    return [...getArrayBufferViews(buf), new Uint8Array(buf).buffer];
 }
 
 /**
@@ -417,9 +438,14 @@ export function canCreateSymLink() {
 
 let activeTmpDir = null;
 
+/** Base directory for shim-created temporary files, contained by the runner. */
+function tempRoot() {
+    return process.env.VAEL_COMPAT_TMPDIR || process.env.TMPDIR || os.tmpdir();
+}
+
 function ensureTmpDir() {
     if (activeTmpDir === null) {
-        activeTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vael-node-compat-"));
+        activeTmpDir = fs.mkdtempSync(path.join(tempRoot(), "vael-node-compat-"));
     } else if (!fs.existsSync(activeTmpDir)) {
         fs.mkdirSync(activeTmpDir, { recursive: true });
     }
@@ -437,7 +463,7 @@ export const tmpdir = {
         if (activeTmpDir !== null && fs.existsSync(activeTmpDir)) {
             fs.rmSync(activeTmpDir, { recursive: true, force: true });
         }
-        activeTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vael-node-compat-"));
+        activeTmpDir = fs.mkdtempSync(path.join(tempRoot(), "vael-node-compat-"));
         return activeTmpDir;
     },
     resolve(...paths) {

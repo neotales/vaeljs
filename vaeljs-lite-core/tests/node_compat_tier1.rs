@@ -18,7 +18,7 @@ fn escape_js_str(path: &Path) -> String {
 }
 
 #[test]
-fn all_30_lite_modules_import_and_rejects_v8_only_and_globals() {
+fn all_35_lite_modules_import_and_rejects_v8_only_and_globals() {
     let timers_imports = if cfg!(feature = "timers") {
         r#"
 import timersMod from "node:timers";
@@ -32,7 +32,7 @@ strictEqual(typeof timersPromisesMod.setTimeout, "function");
     let timers_dyn = if cfg!(feature = "timers") {
         r#"
 all.push("node:timers", "node:timers/promises");
-strictEqual(all.length, 32);
+strictEqual(all.length, 35);
 "#
     } else {
         r#"
@@ -44,7 +44,7 @@ for (const disabledTimer of ["node:timers", "node:timers/promises"]) {
     } catch {}
     strictEqual(loaded, false, `${disabledTimer} must be rejected without timers feature`);
 }
-strictEqual(all.length, 30);
+strictEqual(all.length, 33);
 "#
     };
     let script = format!(
@@ -54,7 +54,10 @@ import assertStrictDefault from "node:assert/strict";
 import bufferMod from "node:buffer";
 import childMod from "node:child_process";
 import cryptoMod from "node:crypto";
+import asyncHooksMod from "node:async_hooks";
 import EventEmitter, {{ once as eventsOnce }} from "node:events";
+import readlineMod from "node:readline";
+import readlinePromisesMod from "node:readline/promises";
 import fsMod from "node:fs";
 import fsPromisesMod from "node:fs/promises";
 import osMod from "node:os";
@@ -81,7 +84,10 @@ strictEqual(typeof childMod.spawnSync, "function");
 strictEqual(typeof childMod.execFile, "function");
 strictEqual(typeof fsPromisesMod.readFile, "function");
 strictEqual(typeof cryptoMod.createCipheriv, "function");
+strictEqual(typeof asyncHooksMod.AsyncLocalStorage, "function");
 strictEqual(typeof EventEmitter, "function");
+strictEqual(typeof readlineMod.createInterface, "function");
+strictEqual(typeof readlinePromisesMod.createInterface, "function");
 strictEqual(typeof eventsOnce, "function");
 strictEqual(typeof fsMod.openSync, "function");
 strictEqual(typeof osMod.availableParallelism, "function");
@@ -110,6 +116,7 @@ for (const key of ["process", "Buffer", "URL", "setTimeout", "ReadableStream", "
 const all = [
     "node:assert",
     "node:assert/strict",
+    "node:async_hooks",
     "node:buffer",
     "node:child_process",
     "node:crypto",
@@ -125,6 +132,8 @@ const all = [
     "node:perf_hooks",
     "node:process",
     "node:querystring",
+    "node:readline",
+    "node:readline/promises",
     "node:stream",
     "node:stream/consumers",
     "node:stream/promises",
@@ -303,7 +312,7 @@ assert.strictEqual(sd.end(), "");
 fn tier1_node_streams_and_zlib_sync() {
     run(r#"
 import assert from "node:assert/strict";
-import Stream, { Readable, Writable, Transform, PassThrough, pipeline, finished } from "node:stream";
+import Stream, { Readable, Writable, Transform, PassThrough, pipeline, finished, getDefaultHighWaterMark, setDefaultHighWaterMark } from "node:stream";
 import { pipeline as pipelineAsync, finished as finishedAsync } from "node:stream/promises";
 import zlib from "node:zlib";
 
@@ -349,6 +358,12 @@ finStream.end("bye");
 await finP;
 assert.strictEqual(typeof Stream, "function");
 assert.strictEqual(typeof finished, "function");
+assert.strictEqual(Stream.getDefaultHighWaterMark, getDefaultHighWaterMark);
+assert.strictEqual(Stream.setDefaultHighWaterMark, setDefaultHighWaterMark);
+assert.strictEqual(Stream.getDefaultHighWaterMark(false), 16384);
+Stream.setDefaultHighWaterMark(false, 24);
+assert.strictEqual(getDefaultHighWaterMark(false), 24);
+Stream.setDefaultHighWaterMark(false, 16384);
 
 // node:zlib (sync only)
 const payload = "vaeljs zlib tier 1 payload ".repeat(10);
@@ -1178,7 +1193,9 @@ if (getBuiltinModule("vm") !== undefined) throw new Error("vm should miss");
 if (getBuiltinModule("node:vm") !== undefined) throw new Error("node:vm should miss");
 if (getBuiltinModule("toString") !== undefined) throw new Error("toString leaked");
 if (getBuiltinModule("__proto__") !== undefined) throw new Error("proto leaked");
-if (getBuiltinModule("node:async_hooks") !== undefined) throw new Error("async_hooks should miss on lite");
+if (getBuiltinModule("node:async_hooks") === undefined) throw new Error("async_hooks missing on lite");
+if (getBuiltinModule("node:readline") === undefined) throw new Error("readline missing on lite");
+if (getBuiltinModule("node:readline/promises") === undefined) throw new Error("readline/promises missing on lite");
 
 const dir = mkdtempSync(join(tmpdir(), "vaeljs-lite-spawn-"));
 const file = join(dir, "ok.js");

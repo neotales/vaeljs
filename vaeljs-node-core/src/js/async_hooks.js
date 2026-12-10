@@ -1,9 +1,12 @@
     // -------------------------------------------------------------------------
-    // node:async_hooks (V8 only)
+    // node:async_hooks (V8 + QuickJS)
     // -------------------------------------------------------------------------
     let asyncHooksMod = null;
 
-    if (isV8) {
+    {
+        // QuickJS has no native `host.asyncContextHook`; the fallback below
+        // wraps `Promise.prototype.then` and `process.nextTick`/`node:timers`
+        // callbacks in pure JavaScript, so the module works on both engines.
         let currentAsyncContext = new Map();
         let currentExecutionAsyncId = 1;
         let currentTriggerAsyncId = 0;

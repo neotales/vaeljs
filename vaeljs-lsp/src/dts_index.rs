@@ -702,7 +702,7 @@ mod tests {
     fn indexes_lite_profile_modules() {
         let index = DtsIndex::build(Profile::Lite);
         assert_eq!(index.vael_specifiers().count(), 63);
-        assert_eq!(index.node_specifiers().count(), 32);
+        assert_eq!(index.node_specifiers().count(), 35);
         assert!(index.module("vael:fs").is_some());
         assert!(index.module("vael:keepass").is_some());
         assert!(index.module("vael:html").is_some());
