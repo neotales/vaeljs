@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.0.0-alpha.12] - 2026-12-09
 
-> **Alpha Pre-Release Notice:** `v0.0.0-alpha.12` adds confined `npm:` CommonJS, `vjs add` / `vjs install` with `vael.lock` v2 (`npm:`, `jsr:`, `github:`/`gh:`), Deno-style `vael.jsonc` tasks, cross-platform installers, and a `node:*` compatibility expansion (Phases 1–3C) on both `vjs` and `vjs-lite`. No public API removals. `npm:` CommonJS is on by default and rejected again with `--no-npm-cjs`. Existing npm-only `vael.lock` v1 files still load; `add` and `install` write v2. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`. `latest.txt` stays on `v0.0.0-alpha.11` until this tag's GitHub Release assets are live.
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.12` adds confined `npm:` CommonJS, `vjs add` / `vjs install` with `vael.lock` v2 (`npm:`, `jsr:`, `github:`/`gh:`), Deno-style `vael.jsonc` tasks, cross-platform installers, and a `node:*` compatibility expansion (Phases 1–3C) on both `vjs` and `vjs-lite`. No public API removals. `npm:` CommonJS is on by default and rejected again with `--no-npm-cjs`. Existing npm-only `vael.lock` v1 files still load; `add` and `install` write v2. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`. Hosted `latest.txt` names `v0.0.0-alpha.12`.
 
 ### Added
 
@@ -34,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Cross-platform Installers (`install.sh`, `install.ps1`, `eng/install/guards.test.sh`):**
   - `install.sh` on Linux, macOS bash 3.2+, and Windows Git Bash / MSYS2 / Cygwin.
   - `install.ps1` on Windows PowerShell 5.1 / 7+ (post-SHA-256 `Unblock-File`) and Linux / macOS `pwsh` 7+.
-  - Added `latest.txt` (still `v0.0.0-alpha.11` until `v0.0.0-alpha.12` release assets are live) and `eng/install/guards.test.sh`.
+  - Added `latest.txt` (`v0.0.0-alpha.12`) and `eng/install/guards.test.sh`.
 
 ### Changed
 
