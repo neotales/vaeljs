@@ -258,6 +258,14 @@
         MAX_STRING_LENGTH: 536870888,
     });
 
+    function bufferSizeOutOfRange(size) {
+        return makeNodeError(
+            makeRangeError,
+            "ERR_OUT_OF_RANGE",
+            `The value of "size" is out of range. It must be >= 0 and <= ${BUFFER_CONSTANTS.MAX_LENGTH}. Received ${size}`,
+        );
+    }
+
     function checkBufferOffset(buf, offset, byteLen) {
         if (typeof offset !== "number" || !numberIsInteger(offset)) {
             throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"offset\" argument must be of type number");
@@ -457,8 +465,12 @@
         }
 
         static alloc(size, fill, encoding) {
+            // Throw before `new Buffer(size)`: construction is the allocator.
             if (!numberIsInteger(size) || size < 0) {
                 throw new makeRangeError("Buffer size must be a non-negative integer");
+            }
+            if (size > BUFFER_CONSTANTS.MAX_LENGTH) {
+                throw bufferSizeOutOfRange(size);
             }
             const buf = new Buffer(size);
             if (fill !== undefined && size > 0) {
@@ -468,10 +480,19 @@
         }
 
         static allocUnsafe(size) {
+            // Throw before `new Buffer(size)`: construction is the allocator.
+            // `allocUnsafeSlow` calls this, so it inherits the same cap.
             if (!numberIsInteger(size) || size < 0) {
                 throw new makeRangeError("Buffer size must be a non-negative integer");
             }
+            if (size > BUFFER_CONSTANTS.MAX_LENGTH) {
+                throw bufferSizeOutOfRange(size);
+            }
             return new Buffer(size);
+        }
+
+        static allocUnsafeSlow(size) {
+            return BufferImpl.allocUnsafe(size);
         }
 
         static concat(list, totalLength) {
@@ -1055,6 +1076,29 @@
         configurable: true,
         enumerable: false,
     });
+
+    // Class statics are non-enumerable. Node assigns these, so safer-buffer's
+    // `for...in` + `hasOwnProperty` copy (iconv-lite) can see them. Own data
+    // properties on the callable, not inherited class statics.
+    function defineEnumerableData(target, key, value) {
+        objectDefineProperty(target, key, {
+            value,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+        });
+    }
+    defineEnumerableData(Buffer, "poolSize", 8 * 1024);
+    defineEnumerableData(Buffer, "from", BufferImpl.from);
+    defineEnumerableData(Buffer, "alloc", BufferImpl.alloc);
+    defineEnumerableData(Buffer, "allocUnsafe", BufferImpl.allocUnsafe);
+    defineEnumerableData(Buffer, "allocUnsafeSlow", BufferImpl.allocUnsafeSlow);
+    defineEnumerableData(Buffer, "concat", BufferImpl.concat);
+    defineEnumerableData(Buffer, "isBuffer", BufferImpl.isBuffer);
+    defineEnumerableData(Buffer, "isEncoding", BufferImpl.isEncoding);
+    defineEnumerableData(Buffer, "byteLength", BufferImpl.byteLength);
+    defineEnumerableData(Buffer, "compare", BufferImpl.compare);
+    defineEnumerableData(Buffer, "copyBytesFrom", BufferImpl.copyBytesFrom);
 
     function toBuffer(u8) {
         if (u8 instanceof Buffer) return u8;

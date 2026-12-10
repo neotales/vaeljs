@@ -1,8 +1,9 @@
 //! Package `"exports"`, `"imports"` (`#...`), self-reference, restricted
 //! `"main"` fallback, and nearest-`package.json` ESM classification.
 //!
-//! Active conditions are fixed to `["import", "default"]` only, preserving
-//! exact JSON object key insertion order from `package.json`.
+//! `--no-npm-cjs` conditions stay `["import", "default"]` and ignore `"node"`.
+//! Confined CJS treats `"node"` as an active condition. Priority is JSON key
+//! insertion order from `package.json`, not the order of the condition array.
 
 use std::path::Path;
 
@@ -19,16 +20,32 @@ use crate::specifier::{
 mod cjs_mode;
 use crate::tarball::PackageTree;
 
-/// Fixed active export/import conditions supported by `vaeljs` ESM resolution.
+/// Export/import conditions for [`ResolveMode::EsmOnly`] (`--no-npm-cjs`).
 ///
-/// Do not prepend `"node"`. [`ResolveMode::EsmWithCjs`] retries
-/// `["require", "default"]` only when this set misses. [`ResolveMode::CjsRequire`]
-/// never consults `"import"`.
+/// Does not include `"node"`. Confined CJS import uses
+/// [`NODE_IMPORT_CONDITIONS`] instead, and retries [`REQUIRE_CONDITIONS`] only
+/// when that set misses. [`ResolveMode::CjsRequire`] never consults `"import"`.
 pub const ACTIVE_CONDITIONS: &[&str] = &["import", "default"];
+
+/// Node's import condition set, used by [`ResolveMode::EsmWithCjs`].
+///
+/// This slice is an active-condition membership set, not a priority order.
+/// Manifest JSON key order decides which matching key wins, matching Node.js
+/// `PACKAGE_TARGET_RESOLVE` (the first key that is `"default"` or in this set).
+/// Array order does not. `"require"` is not a member, so `"import"` still beats
+/// `"require"`, and a nested `"node": { "import", "require" }` object resolves
+/// `"import"`. A package such as rxjs (`"node"` then `"default"`, no
+/// `"import"`) selects the Node entry only because `"node"` is the first key
+/// that is in this set. [`ResolveMode::EsmOnly`] does not use this set.
+pub const NODE_IMPORT_CONDITIONS: &[&str] = &["node", "import", "default"];
 
 /// Conditions used by [`ResolveMode::CjsRequire`], and as the miss-only
 /// fallback of [`ResolveMode::EsmWithCjs`]. Never includes `"import"`.
-pub const REQUIRE_CONDITIONS: &[&str] = &["require", "default"];
+///
+/// `"node"` matches Node's `require()` condition set, so a `"node"` key that
+/// appears before `"default"` wins, and a nested `"node"."require"` target is
+/// visible on the fallback pass.
+pub const REQUIRE_CONDITIONS: &[&str] = &["node", "require", "default"];
 
 /// Which condition set and extension probe a package-file resolution uses.
 ///
@@ -42,11 +59,12 @@ pub enum ResolveMode {
     EsmOnly,
     /// ESM `import` / `export ... from` with confined CJS enabled.
     ///
-    /// Tries [`ACTIVE_CONDITIONS`] first. Only if that misses (no condition
+    /// Tries [`NODE_IMPORT_CONDITIONS`] first. Only if that misses (no condition
     /// matched — an explicit `null` does not fall through) retries
-    /// [`REQUIRE_CONDITIONS`]. Legacy `main` / `module` paths are extension-
-    /// probed inside the package tree. Relative `import "./foo"` stays exact.
-    /// The result may be [`NpmLoadKind::Esm`], [`NpmLoadKind::CommonJs`], or
+    /// [`REQUIRE_CONDITIONS`]. When `"exports"` is absent, `"main"` wins over
+    /// the bundler `"module"` field. Legacy paths are extension-probed inside
+    /// the package tree. Relative `import "./foo"` stays exact. The result may
+    /// be [`NpmLoadKind::Esm`], [`NpmLoadKind::CommonJs`], or
     /// [`NpmLoadKind::Json`].
     EsmWithCjs,
     /// CJS `require()`.
@@ -833,6 +851,8 @@ fn resolve_legacy_fallback(
         return Ok(clean);
     }
 
+    // `--no-npm-cjs` only. Node ignores `"module"`. Confined CJS prefers
+    // `"main"` in `cjs_mode::resolve_legacy_for_mode`.
     if let Some(module_entry) = &pkg_json.module {
         let stripped = module_entry
             .strip_prefix("./")
@@ -1215,6 +1235,187 @@ mod cjs_tests {
             )
             .is_err(),
             "relative import ./foo must stay exact and must not probe"
+        );
+    }
+
+    #[test]
+    fn cjs_enabled_prefers_main_over_bundler_module() {
+        let store = Store::new(&[
+            ("lib/commonjs/index.js", "exports.side = \"main\";\n"),
+            ("lib/es/index.js", "export * from \"./types\";\n"),
+            ("bundler.mjs", "export const side = \"module\";\n"),
+            ("node-main.js", "exports.side = \"main\";\n"),
+            ("only-module.mjs", "export const side = \"module-only\";\n"),
+        ]);
+        let css_what =
+            pkg(r#"{"name":"css-what","main":"lib/commonjs/index.js","module":"lib/es/index.js"}"#);
+        let imported = resolve(&store, &css_what, None, ResolveMode::EsmWithCjs).unwrap();
+        assert_eq!(imported.rel_path, "lib/commonjs/index.js");
+        assert_eq!(
+            imported.load_kind,
+            vaeljs_module_policy::NpmLoadKind::CommonJs
+        );
+        assert_eq!(
+            resolve(&store, &css_what, None, ResolveMode::CjsRequire)
+                .unwrap()
+                .rel_path,
+            "lib/commonjs/index.js"
+        );
+
+        let both = pkg(r#"{"name":"demo","module":"./bundler.mjs","main":"./node-main.js"}"#);
+        assert_eq!(
+            ExportsResolver::resolve_package_entry(&store.tree, &store.cas, &both, "demo", None)
+                .unwrap()
+                .rel_path,
+            "bundler.mjs",
+            "--no-npm-cjs still prefers the bundler module field"
+        );
+        assert_eq!(
+            resolve(&store, &both, None, ResolveMode::EsmWithCjs)
+                .unwrap()
+                .rel_path,
+            "node-main.js"
+        );
+
+        let module_only = pkg(r#"{"name":"demo","module":"./only-module.mjs"}"#);
+        assert_eq!(
+            resolve(&store, &module_only, None, ResolveMode::EsmWithCjs)
+                .unwrap()
+                .rel_path,
+            "only-module.mjs"
+        );
+    }
+
+    #[test]
+    fn node_condition_selects_rxjs_and_keeps_import_over_require() {
+        let store = Store::new(&[
+            ("dist/cjs/index.js", "exports.rxjs = 1;\n"),
+            ("dist/esm5/index.js", "export const Observable = 1;\n"),
+            ("dist/cjs/index.mjs", "export const side = \"node\";\n"),
+            ("dist/esm5/index.mjs", "export const side = \"default\";\n"),
+            ("esm.mjs", "export const side = \"import\";\n"),
+            ("cjs.js", "exports.side = \"require\";\n"),
+            ("node-esm.mjs", "export const side = \"node-import\";\n"),
+            ("node-cjs.js", "exports.side = \"node-require\";\n"),
+            ("default.mjs", "export const side = \"default\";\n"),
+        ]);
+        let rxjs = pkg(
+            r#"{"name":"rxjs","exports":{".":{"node":"./dist/cjs/index.js","es2015":"./dist/esm5/index.js","default":"./dist/esm5/index.js","require":"./dist/cjs/index.js"}}}"#,
+        );
+        let imported = resolve(&store, &rxjs, None, ResolveMode::EsmWithCjs).unwrap();
+        assert_eq!(imported.rel_path, "dist/cjs/index.js");
+        assert_eq!(
+            imported.load_kind,
+            vaeljs_module_policy::NpmLoadKind::CommonJs
+        );
+        assert_eq!(
+            resolve(&store, &rxjs, None, ResolveMode::CjsRequire)
+                .unwrap()
+                .rel_path,
+            "dist/cjs/index.js"
+        );
+
+        let rxjs_esm = pkg(
+            r#"{"name":"rxjs","type":"module","exports":{".":{"node":"./dist/cjs/index.mjs","default":"./dist/esm5/index.mjs"}}}"#,
+        );
+        assert_eq!(
+            ExportsResolver::resolve_package_entry(
+                &store.tree,
+                &store.cas,
+                &rxjs_esm,
+                "rxjs",
+                None
+            )
+            .unwrap()
+            .rel_path,
+            "dist/esm5/index.mjs",
+            "--no-npm-cjs must not consult node"
+        );
+        assert_eq!(
+            resolve(&store, &rxjs_esm, None, ResolveMode::EsmWithCjs)
+                .unwrap()
+                .rel_path,
+            "dist/cjs/index.mjs"
+        );
+
+        let dual = pkg(
+            r#"{"name":"dual-pkg","exports":{".":{"import":"./esm.mjs","require":"./cjs.js"}}}"#,
+        );
+        assert_eq!(
+            resolve(&store, &dual, None, ResolveMode::EsmWithCjs)
+                .unwrap()
+                .rel_path,
+            "esm.mjs"
+        );
+        assert_eq!(
+            resolve(&store, &dual, None, ResolveMode::CjsRequire)
+                .unwrap()
+                .rel_path,
+            "cjs.js"
+        );
+
+        let nested = pkg(
+            r#"{"name":"nested","exports":{".":{"node":{"import":"./node-esm.mjs","require":"./node-cjs.js"},"default":"./default.mjs"}}}"#,
+        );
+        assert_eq!(
+            resolve(&store, &nested, None, ResolveMode::EsmWithCjs)
+                .unwrap()
+                .rel_path,
+            "node-esm.mjs"
+        );
+        assert_eq!(
+            resolve(&store, &nested, None, ResolveMode::CjsRequire)
+                .unwrap()
+                .rel_path,
+            "node-cjs.js"
+        );
+        assert_eq!(
+            ExportsResolver::resolve_package_entry(
+                &store.tree,
+                &store.cas,
+                &nested,
+                "nested",
+                None
+            )
+            .unwrap()
+            .rel_path,
+            "default.mjs"
+        );
+    }
+
+    #[test]
+    fn esm_with_cjs_import_key_before_node_selects_import() {
+        let store = Store::new(&[
+            ("esm.mjs", "export const side = \"import\";\n"),
+            ("cjs-only.cjs", "exports.side = \"node\";\n"),
+        ]);
+        let json = pkg(
+            r#"{"name":"key-order","exports":{".":{"import":"./esm.mjs","node":"./cjs-only.cjs"}}}"#,
+        );
+        assert_eq!(
+            resolve(&store, &json, None, ResolveMode::EsmWithCjs)
+                .unwrap()
+                .rel_path,
+            "esm.mjs",
+            "key order selects ./esm.mjs; condition-array order would select ./cjs-only.cjs"
+        );
+    }
+
+    #[test]
+    fn esm_with_cjs_node_key_before_import_selects_node() {
+        let store = Store::new(&[
+            ("esm.mjs", "export const side = \"import\";\n"),
+            ("cjs-only.cjs", "exports.side = \"node\";\n"),
+        ]);
+        let json = pkg(
+            r#"{"name":"key-order","exports":{".":{"node":"./cjs-only.cjs","import":"./esm.mjs"}}}"#,
+        );
+        assert_eq!(
+            resolve(&store, &json, None, ResolveMode::EsmWithCjs)
+                .unwrap()
+                .rel_path,
+            "cjs-only.cjs",
+            "key order selects ./cjs-only.cjs when node is the first matching key"
         );
     }
 }

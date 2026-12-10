@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   buildScrubbedEnv,
   classifyFailure,
+  cliArgs,
   escapeCell,
   parseArgs,
   toNpmSpecifierSource,
@@ -120,6 +121,27 @@ test("buildScrubbedEnv isolates HOME and strips secrets", () => {
   assert.equal(env.LANG, hostEnv.LANG);
   assert.equal("GITHUB_TOKEN" in env, false);
   assert.equal("NPM_TOKEN" in env, false);
+});
+
+test("parseArgs defaults to 60s and leaves node-globals off", () => {
+  const options = parseArgs([]);
+  assert.equal(options.timeout, 60);
+  assert.equal(options.nodeGlobals, false);
+  assert.equal(parseArgs(["--node-globals"]).nodeGlobals, true);
+});
+
+test("cliArgs forwards --node-globals only when requested", () => {
+  assert.deepEqual(cliArgs("/tmp/entry.mjs", false), [
+    "--allow-remote",
+    "--no-config",
+    "/tmp/entry.mjs",
+  ]);
+  assert.deepEqual(cliArgs("/tmp/entry.mjs", true), [
+    "--allow-remote",
+    "--no-config",
+    "--node-globals",
+    "/tmp/entry.mjs",
+  ]);
 });
 
 test("parseArgs rejects a timeout above the 3600 second cap", () => {

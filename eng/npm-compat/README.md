@@ -112,7 +112,8 @@ node eng/npm-compat/run.mjs --runtime vjs --fail-on-failures
 | `--runtime <mode>` | `both` | `both`, `vjs`, or `vjs-lite` |
 | `--filter <csv>` | empty | Package names and/or categories; empty means all |
 | `--limit <n>` | `100` | Maximum packages after filtering |
-| `--timeout <sec>` | `20` | Per-package wall-clock timeout (maximum `3600`) |
+| `--timeout <sec>` | `60` | Per-package wall-clock timeout (maximum `3600`) |
+| `--node-globals` | off | Forward `--node-globals` to `vjs` / `vjs-lite` (default off) |
 | `--packages <path>` | `eng/npm-compat/packages.json` | Alternate 100-entry manifest |
 | `--out-json <path>` | none | Write the JSON report |
 | `--out-md <path>` | none | Write the Markdown scorecard (else stdout) |

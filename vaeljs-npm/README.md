@@ -102,7 +102,7 @@ fn main() -> Result<(), vaeljs_npm::CasError> {
 
 * **ESM path unchanged:** `ResolveMode::EsmOnly` still rejects CommonJS `.js` files (without `"type": "module"`), `.cjs`, `.json`, `.node`, `.dll`, `.so`, `.dylib`, `.exe`, `.wasm`, and non-empty `bundledDependencies` / `bundleDependencies`. Confined CJS is `ResolveMode::EsmWithCjs` or `CjsRequire` and still rejects `.node` and host paths.
 * **No lifecycle script execution:** Packages that rely on `install`/`postinstall` codegen or native compilation will not execute hooks (`ScriptAudit` records ignored hooks).
-* **Conditions:** `EsmOnly` matches only `["import", "default"]`. `EsmWithCjs` retries `["require", "default"]` only when that set misses. `CjsRequire` never matches `"import"`. `"node"` is not an active condition.
+* **Conditions:** Priority is manifest JSON key order, matching Node.js `PACKAGE_TARGET_RESOLVE`, not the order of the condition array. The array is an active-condition membership set. `--no-npm-cjs` (`ResolveMode::EsmOnly`) uses `ACTIVE_CONDITIONS = ["import", "default"]`: it still ignores `"node"` and still prefers `"module"` over `"main"`. `EsmWithCjs` uses `NODE_IMPORT_CONDITIONS = ["node", "import", "default"]`, and retries `REQUIRE_CONDITIONS` only when that set misses (an explicit `null` does not fall through). `CjsRequire` uses `REQUIRE_CONDITIONS = ["node", "require", "default"]` and never matches `"import"`. CJS-enabled resolution prefers `"main"` over the bundler `"module"` field.
 
 ## Verification
 

@@ -3,8 +3,11 @@
 // Factory: function createNpmCjsRuntime(cjsHost, getBuiltinModule)
 //
 // Rust resolves and confines. This script evaluates. It does not assign
-// Buffer, process, or timers onto globalThis. globalThis is passed only as
-// the wrapper's `global` parameter, because published CJS stashes state there.
+// Buffer, process, or timers onto globalThis. Those bindings, plus `global`
+// (globalThis, because published CJS stashes state there), are formal
+// parameters of an outer factory. The compiled module function has only
+// Node's five parameters — exports, require, module, __filename, __dirname —
+// so `const { Buffer } = require("node:buffer")` is a legal shadow.
 //
 // cjsHost.resolveCjs(parentId, specifier) ->
 //   { kind: "builtin" | "cjs" | "json", id: string, dirname?: string }
@@ -205,10 +208,30 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         return text;
     }
 
+    // Node's require("events") / require("stream") is the callable constructor,
+    // with the named exports already attached. ESM import keeps the namespace
+    // object from getBuiltinModule. require("assert") is already that callable
+    // (or its `.default` when the namespace shape is used). require("buffer"),
+    // require("util"), require("fs"), and require("path") stay namespace objects.
+    function cjsBuiltinValue(id, ns) {
+        if (ns == null) return ns;
+        if (id === "node:events") {
+            const ctor = ns.EventEmitter;
+            if (typeof ctor === "function") return ctor;
+        } else if (id === "node:stream") {
+            const ctor = ns.Stream;
+            if (typeof ctor === "function") return ctor;
+        } else if (id === "node:assert" || id === "node:assert/strict") {
+            if (typeof ns === "function") return ns;
+            if (typeof ns.default === "function") return ns.default;
+        }
+        return ns;
+    }
+
     function builtinModule(id) {
         if (typeof getBuiltinModule !== "function") return undefined;
         try {
-            return getBuiltinModule(id);
+            return cjsBuiltinValue(id, getBuiltinModule(id));
         } catch (_err) {
             return undefined;
         }
@@ -233,11 +256,6 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     function compile(id, body) {
         const sourceUrl = String(id).replace(/[\r\n\u2028\u2029]/g, "");
         return new Function(
-            "exports",
-            "require",
-            "module",
-            "__filename",
-            "__dirname",
             "Buffer",
             "process",
             "global",
@@ -247,7 +265,27 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             "clearInterval",
             "setImmediate",
             "clearImmediate",
-            '"use strict";\n' + body + "\n//# sourceURL=" + sourceUrl,
+            "return function (exports, require, module, __filename, __dirname) {\n" +
+                '"use strict";\n' +
+                body +
+                "\n//# sourceURL=" +
+                sourceUrl +
+                "\n};",
+        );
+    }
+
+    function instantiate(factory) {
+        const bindings = wrapperBindings();
+        return factory(
+            bindings.Buffer,
+            bindings.process,
+            bindings.globalObj,
+            bindings.setTimeout,
+            bindings.clearTimeout,
+            bindings.setInterval,
+            bindings.clearInterval,
+            bindings.setImmediate,
+            bindings.clearImmediate,
         );
     }
 
@@ -383,25 +421,12 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             if (typeof source !== "string") {
                 throw makeError("ERR_INVALID_ARG_TYPE", "cjsHost.loadCjsSource must return a string");
             }
-            const fn = compile(id, stripBomAndShebang(source));
-            const bindings = wrapperBindings();
-            fn.call(
-                entry.exports,
-                entry.exports,
-                childRequire,
-                entry,
-                id,
-                dir,
-                bindings.Buffer,
-                bindings.process,
-                bindings.globalObj,
-                bindings.setTimeout,
-                bindings.clearTimeout,
-                bindings.setInterval,
-                bindings.clearInterval,
-                bindings.setImmediate,
-                bindings.clearImmediate,
-            );
+            const factory = compile(id, stripBomAndShebang(source));
+            const fn = instantiate(factory);
+            if (typeof fn !== "function") {
+                throw makeError("ERR_INVALID_ARG_TYPE", "CJS wrapper did not compile");
+            }
+            fn.call(entry.exports, entry.exports, childRequire, entry, id, dir);
             entry.loaded = true;
             return entry.exports;
         } catch (err) {

@@ -10,9 +10,9 @@ use std::path::Path;
 use vaeljs_module_policy::{NpmLoadKind, npm_load_kind};
 
 use super::{
-    ACTIVE_CONDITIONS, ExportsError, ExportsField, NpmImportTarget, PackageJson,
-    REQUIRE_CONDITIONS, ResolveMode, ResolvedNpmTarget, TargetOutcome, normalize_target_rel,
-    resolve_map_lookup_outcome, resolve_target_outcome,
+    ACTIVE_CONDITIONS, ExportsError, ExportsField, NODE_IMPORT_CONDITIONS, NpmImportTarget,
+    PackageJson, REQUIRE_CONDITIONS, ResolveMode, ResolvedNpmTarget, TargetOutcome,
+    normalize_target_rel, resolve_map_lookup_outcome, resolve_target_outcome,
 };
 use crate::cas::CasStore;
 use crate::specifier::{has_windows_drive_prefix, split_bare_package_specifier, validate_subpath};
@@ -92,10 +92,7 @@ pub(super) fn resolve_package_import_target(
             reason: format!("invalid imports key `{bad_key}`: keys must start with `#`"),
         });
     }
-    let primary = match mode {
-        ResolveMode::CjsRequire => REQUIRE_CONDITIONS,
-        ResolveMode::EsmOnly | ResolveMode::EsmWithCjs => ACTIVE_CONDITIONS,
-    };
+    let primary = primary_conditions(mode);
     let target = match resolve_map_lookup_outcome(imports_map, pkg_name, specifier, false, primary)?
     {
         TargetOutcome::Found(found) => found,
@@ -174,10 +171,7 @@ fn resolve_exports_for_mode(
     subpath: Option<&str>,
     mode: ResolveMode,
 ) -> Result<String, ExportsError> {
-    let primary = match mode {
-        ResolveMode::CjsRequire => REQUIRE_CONDITIONS,
-        ResolveMode::EsmOnly | ResolveMode::EsmWithCjs => ACTIVE_CONDITIONS,
-    };
+    let primary = primary_conditions(mode);
     match lookup_exports(exports, pkg_name, subpath, primary)? {
         ExportHit::Found(path) => Ok(path),
         ExportHit::Blocked => Err(not_exported(pkg_name, subpath)),
@@ -191,6 +185,14 @@ fn resolve_exports_for_mode(
                 Err(not_exported(pkg_name, subpath))
             }
         }
+    }
+}
+
+fn primary_conditions(mode: ResolveMode) -> &'static [&'static str] {
+    match mode {
+        ResolveMode::CjsRequire => REQUIRE_CONDITIONS,
+        ResolveMode::EsmOnly => ACTIVE_CONDITIONS,
+        ResolveMode::EsmWithCjs => NODE_IMPORT_CONDITIONS,
     }
 }
 
@@ -311,12 +313,15 @@ fn resolve_legacy_for_mode(
             first_existing(tree, pkg_name, &["index.js", "index.json", "index.cjs"])
         }
         ResolveMode::EsmWithCjs => {
-            if let Some(module_entry) = &pkg_json.module {
-                let clean = legacy_rel(pkg_name, module_entry)?;
-                return probe_legacy_entry(tree, cas, pkg_name, &clean, mode);
-            }
+            // Node ignores the bundler `"module"` field. Prefer `"main"` when
+            // it is present (css-what). `"module"` remains only when `"main"`
+            // is absent, so a module-only package still has an entry.
             if let Some(main) = &pkg_json.main {
                 let clean = legacy_rel(pkg_name, main)?;
+                return probe_legacy_entry(tree, cas, pkg_name, &clean, mode);
+            }
+            if let Some(module_entry) = &pkg_json.module {
+                let clean = legacy_rel(pkg_name, module_entry)?;
                 return probe_legacy_entry(tree, cas, pkg_name, &clean, mode);
             }
             if tree.get_file("index.mjs").is_some() {
@@ -464,7 +469,7 @@ fn probe_path(
 fn nested_entry(pkg_json: &PackageJson, mode: ResolveMode) -> Option<&str> {
     match mode {
         ResolveMode::CjsRequire => pkg_json.main.as_deref(),
-        ResolveMode::EsmWithCjs => pkg_json.module.as_deref().or(pkg_json.main.as_deref()),
+        ResolveMode::EsmWithCjs => pkg_json.main.as_deref().or(pkg_json.module.as_deref()),
         ResolveMode::EsmOnly => None,
     }
 }
