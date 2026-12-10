@@ -344,18 +344,18 @@ impl FileModuleLoader {
 
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     fn is_confined_eval_or_cjs_referrer(&self, referrer: &str) -> bool {
-        if referrer == "<vaeljs:npm-cjs>" {
-            return true;
+        #[cfg(not(feature = "npm"))]
+        {
+            referrer == "<vaeljs:npm-cjs>"
         }
         #[cfg(feature = "npm")]
-        if self
-            .require_esm_scope()
-            .is_some_and(|scope| scope.has_confined())
-            && is_untrusted_eval_referrer(referrer)
         {
-            return true;
+            referrer == "<vaeljs:npm-cjs>"
+                || (self
+                    .require_esm_scope()
+                    .is_some_and(|scope| scope.has_confined())
+                    && is_untrusted_eval_referrer(referrer))
         }
-        false
     }
 
     /// Whether `JsrModuleLoader` must delegate to `FileModuleLoader` before

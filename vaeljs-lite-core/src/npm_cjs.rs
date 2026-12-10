@@ -8,8 +8,10 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+#[cfg(feature = "npm")]
+use rquickjs::FromJs;
 use rquickjs::function::Opt;
-use rquickjs::{Ctx, FromJs, Function, JsLifetime, Object, Persistent, Value};
+use rquickjs::{Ctx, Function, JsLifetime, Object, Persistent, Value};
 use vaeljs_node_core::canonical::is_known_bare_node_module;
 use vaeljs_node_core::{NPM_CJS_RUNTIME_SOURCE, NPM_CJS_RUNTIME_SPECIFIER};
 
@@ -52,6 +54,7 @@ impl RequireEsmScope {
         referrer.starts_with("npm://") && self.confined_urls.borrow().contains(referrer)
     }
 
+    #[cfg(feature = "npm")]
     pub(crate) fn note(&self, url: &str) {
         if url.starts_with("npm://") {
             self.confined_urls.borrow_mut().insert(url.to_owned());
@@ -626,10 +629,10 @@ fn require_esm_value<'js>(
     #[cfg(not(feature = "npm"))]
     {
         let _ = (ctx, policy, id);
-        return Err(HostError {
+        Err(HostError {
             code: "ERR_REQUIRE_ESM",
             message: "cannot require() an ECMAScript module: ERR_REQUIRE_ESM".to_owned(),
-        });
+        })
     }
     #[cfg(feature = "npm")]
     {

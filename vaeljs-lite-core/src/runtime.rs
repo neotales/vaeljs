@@ -3448,6 +3448,12 @@ fn install_prepare_stack_trace(ctx: &rquickjs::Ctx<'_>) -> rquickjs::Result<()> 
 }
 
 const PREPARE_STACK_TRACE_SHIM: &str = r#"(function () {
+  var prepDesc = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+  if (prepDesc && prepDesc.configurable) {
+    try {
+      delete Error.prepareStackTrace;
+    } catch (_err) {}
+  }
   var desc = Object.getOwnPropertyDescriptor(Error.prototype, "stack");
   if (!desc || typeof desc.get !== "function") return;
   var original = desc.get;

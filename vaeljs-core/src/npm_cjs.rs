@@ -39,12 +39,14 @@ const RUNTIME_OBJECT_GLOBAL: &str = "__vaelCjsRuntimeObject";
 /// is still refused after `require()` returns. It is not a second resolver:
 /// a child `import "npm://other-instance/..."` is not this root.
 pub(crate) struct RequireEsmScope {
+    #[cfg(feature = "npm")]
     confined_urls: RefCell<HashSet<String>>,
     active_root: RefCell<Option<String>>,
     npm_cjs_loaded: std::cell::Cell<bool>,
 }
 
 /// How `op_import_sync`'s root resolve (referrer `"."`) should treat `specifier`.
+#[cfg(feature = "npm")]
 pub(crate) enum RequireEsmRootResolve {
     /// Not the synchronous require(esm) root resolve. Use the normal resolver.
     Pass,
@@ -78,6 +80,7 @@ impl RequireEsmActiveGuard {
 impl RequireEsmScope {
     fn new() -> Self {
         Self {
+            #[cfg(feature = "npm")]
             confined_urls: RefCell::new(HashSet::new()),
             active_root: RefCell::new(None),
             npm_cjs_loaded: std::cell::Cell::new(false),
@@ -88,10 +91,12 @@ impl RequireEsmScope {
     ///
     /// Only URLs noted by prepare (and children resolved from those referrers)
     /// are confined. The active flag does not confine every `npm://` string.
+    #[cfg(feature = "npm")]
     pub(crate) fn confines(&self, referrer: &str) -> bool {
         referrer.starts_with("npm://") && self.confined_urls.borrow().contains(referrer)
     }
 
+    #[cfg(feature = "npm")]
     pub(crate) fn note(&self, url: &str) {
         if url.starts_with("npm://") {
             self.confined_urls.borrow_mut().insert(url.to_owned());
@@ -102,6 +107,7 @@ impl RequireEsmScope {
         self.npm_cjs_loaded.set(true);
     }
 
+    #[cfg(feature = "npm")]
     pub(crate) fn has_confined(&self) -> bool {
         self.npm_cjs_loaded.get()
             || self.active_root.borrow().is_some()
@@ -109,11 +115,13 @@ impl RequireEsmScope {
     }
 
     /// Whether `referrer` is the `"."` root resolve while `active_root` is armed.
+    #[cfg(feature = "npm")]
     pub(crate) fn is_active_root_referrer(&self, referrer: &str) -> bool {
         referrer == "." && self.active_root.borrow().is_some()
     }
 
     /// Root `op_import_sync` resolve. Only the prepared URL is accepted.
+    #[cfg(feature = "npm")]
     pub(crate) fn root_resolve(&self, referrer: &str, specifier: &str) -> RequireEsmRootResolve {
         if referrer != "." {
             return RequireEsmRootResolve::Pass;
@@ -180,6 +188,7 @@ impl NpmCjsPolicy {
     }
 
     /// Shared confinement set for `require(esm)` referrers.
+    #[cfg(feature = "npm")]
     pub(crate) fn require_esm_scope(&self) -> Rc<RequireEsmScope> {
         Rc::clone(&self.require_esm)
     }
@@ -1049,6 +1058,7 @@ fn runtime_bootstrap_script(token: &str) -> String {
     format!("{}({token_literal})", runtime_bootstrap_source())
 }
 
+#[cfg(feature = "npm")]
 const REQUIRE_ESM_MAX_FILES: usize = 64;
 
 #[op2]
@@ -1104,10 +1114,10 @@ fn prepare_require_esm(policy: &NpmCjsPolicy, id: &str) -> Result<(), CjsHostErr
     #[cfg(not(feature = "npm"))]
     {
         let _ = (policy, id);
-        return Err(CjsHostError {
+        Err(CjsHostError {
             code: "ERR_REQUIRE_ESM",
             message: "cannot require() an ECMAScript module: ERR_REQUIRE_ESM".to_owned(),
-        });
+        })
     }
     #[cfg(feature = "npm")]
     {
