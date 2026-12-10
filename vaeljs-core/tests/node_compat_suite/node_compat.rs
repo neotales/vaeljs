@@ -284,12 +284,26 @@ try {
     if (fs.readFileSync(syncFile, "utf8") !== "ABCDEF") {
         throw new Error("fs.writeFileSync RAB mismatch");
     }
+    const syncBytes = fs.readFileSync(syncFile);
+    if (
+        !Buffer.isBuffer(syncBytes) || !(syncBytes instanceof Buffer) || !(syncBytes instanceof Uint8Array) ||
+        syncBytes.toString("utf8") !== "ABCDEF"
+    ) {
+        throw new Error("fs.readFileSync must return an exact Buffer");
+    }
 
     const asyncFile = path.join(root, "async.bin");
     await fsp.writeFile(asyncFile, view);
     await fsp.appendFile(asyncFile, view.subarray(0, 2));
     if (await fsp.readFile(asyncFile, "utf8") !== "ABCDEFAB") {
         throw new Error("fs.promises write/append RAB mismatch");
+    }
+    const asyncBytes = await fsp.readFile(asyncFile);
+    if (
+        !Buffer.isBuffer(asyncBytes) || !(asyncBytes instanceof Buffer) || !(asyncBytes instanceof Uint8Array) ||
+        asyncBytes.toString("utf8") !== "ABCDEFAB"
+    ) {
+        throw new Error("fs.promises.readFile must return an exact Buffer");
     }
 
     const syncSpawn = spawnSync("sh", ["-c", "cat"], { input: view, encoding: "utf8" });
