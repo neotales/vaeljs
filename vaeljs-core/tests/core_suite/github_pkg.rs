@@ -300,10 +300,10 @@ fn locked_github_package_imports_node_and_pinned_npm_offline() {
         project.path(),
         cache.path(),
         r#"
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { value } from "npm:left-pad@1.0.0";
 const joined = join("a", "b");
-if (joined !== "a/b") throw new Error("node:path " + joined);
+if (joined !== "a" + sep + "b") throw new Error("node:path " + joined);
 if (value !== 3) throw new Error("npm " + value);
 export const ok = true;
 "#,

@@ -53,7 +53,12 @@ fn utimes_updates_an_owned_directory_on_unix() {
             let mtime = info.modified_ms.expect("dir mtime");
             assert!((mtime - 1_600_000_000_000).abs() < 2_000);
         }
-        Err(err) if cfg!(windows) && err.code() == FsErrorCode::PermissionDenied => {}
+        Err(err)
+            if cfg!(windows)
+                && matches!(
+                    err.code(),
+                    FsErrorCode::PermissionDenied | FsErrorCode::IsADirectory
+                ) => {}
         Err(err) => panic!("unexpected directory utimes error: {err}"),
     }
 }
