@@ -3413,7 +3413,7 @@ try {
         "node:assert/strict", "node:timers", "node:timers/promises", "node:stream",
         "node:stream/promises", "node:stream/web", "node:stream/consumers",
         "node:string_decoder", "node:querystring", "node:zlib", "node:net", "node:tls",
-        "node:http", "node:https", "node:dns", "node:dns/promises", "node:tty",
+        "node:http", "node:http2", "node:https", "node:dns", "node:dns/promises", "node:tty",
         "node:readline", "node:readline/promises", "node:async_hooks",
         "node:diagnostics_channel", "node:perf_hooks", "node:module", "node:console",
         "node:constants", "node:v8",

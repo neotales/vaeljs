@@ -149,7 +149,7 @@ for (const spec of all) {{
 }}
 
 // V8-only modules must be rejected on Lite
-for (const v8Only of ["node:net", "node:http", "node:https"]) {{
+for (const v8Only of ["node:net", "node:http", "node:http2", "node:https"]) {{
     let loaded = false;
     try {{
         await import(v8Only);
@@ -163,7 +163,7 @@ for (const v8Only of ["node:net", "node:http", "node:https"]) {{
     );
     run(&script).expect("all supported modules and rejections");
 
-    for v8_only in ["node:net", "node:http", "node:https"] {
+    for v8_only in ["node:net", "node:http", "node:http2", "node:https"] {
         let mut rt = Runtime::new().expect("runtime");
         let err = rt
             .run_source("v8_only_static.js", &format!("import '{v8_only}';\n"))

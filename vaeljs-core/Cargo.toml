@@ -23,7 +23,7 @@ categories = ["compilers", "web-programming", "asynchronous"]
 # under `vael-slices`, so it is not embedded in a disabled binary. Features are
 # additive and unify across the dependency graph; this is surface selection,
 # not a sandbox.
-default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-keepass", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-slices", "vael-strings", "vael-template", "vael-unix", "vael-win32", "node-compat", "npm"]
+default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-keepass", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-slices", "vael-strings", "vael-template", "vael-unix", "vael-win32", "node-compat", "node-http2", "npm"]
 # The shared `vael:ansi` module backed by `vaeljs-builtins/ansi`.
 vael-ansi = ["vaeljs-builtins/ansi"]
 # The `vael:archive` hardened archive module (`tar`, `tar.gz`, `tar.zst`, `zip`)
@@ -105,7 +105,7 @@ vael-unix = ["vaeljs-std/unix"]
 # The 8 `vael:win32/*` host integration and PE metadata modules backed by
 # `vaeljs-std/win32`. Opt-outable with `--no-default-features`.
 vael-win32 = ["vaeljs-std/win32"]
-# Node.js compatibility modules (39 `node:*` specifiers). Enabled by default;
+# Node.js compatibility modules (`node:*` specifiers). Enabled by default;
 # opt-outable at compile time via `--no-default-features` and at runtime via
 # `RuntimeOptions::with_node_compat(false)`.
 node-compat = [
@@ -117,6 +117,10 @@ node-compat = [
     "dep:tokio-rustls",
     "dep:webpki-roots",
 ]
+# Optional pure-Rust HTTP/2 client backing `node:http2`. It requires
+# `node-compat` (the JS module is registered only there) and is absent from
+# wasm builds. Default builds enable it; `--no-default-features` omits it.
+node-http2 = ["node-compat", "dep:bytes", "dep:h2", "dep:http", "dep:url"]
 # Opt-outable `npm:` and `package.json` CAS-backed module resolution.
 npm = ["dep:vaeljs-npm", "cjs-exports"]
 # Static CommonJS named-export walk. Facade rendering does not need it, so
@@ -131,9 +135,11 @@ test-support = ["vaeljs-remote/test-support", "vaeljs-std/test-support"]
 # share pre-check in `age.rs`. It was already a dev-dependency; the capi check
 # needs it at runtime, and the lockfile already records this edge.
 base64.workspace = true
+bytes = { workspace = true, optional = true }
 deno_core.workspace = true
 deno_error.workspace = true
 getrandom.workspace = true
+h2 = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
@@ -156,6 +162,7 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["process", "io-util"] }
 tokio-rustls = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 zeroize.workspace = true
 

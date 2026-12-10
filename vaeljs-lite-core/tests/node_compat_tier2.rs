@@ -173,6 +173,7 @@ for (const v8Only of [
     "node:net",
     "node:tls",
     "node:http",
+    "node:http2",
     "node:https",
     "node:dns",
     "node:dns/promises",

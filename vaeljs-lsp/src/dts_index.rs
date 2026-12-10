@@ -645,8 +645,8 @@ mod tests {
         let vael_count = index.vael_specifiers().count();
         let node_count = index.node_specifiers().count();
         assert_eq!(vael_count, 72, "expected 72 V8 vael:* modules");
-        assert_eq!(node_count, 41, "expected 41 V8 node:* modules");
-        assert_eq!(index.modules().len(), 113);
+        assert_eq!(node_count, 42, "expected 42 V8 node:* modules");
+        assert_eq!(index.modules().len(), 114);
 
         for expected in expected_exports(Profile::V8) {
             let mod_doc = index

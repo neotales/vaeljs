@@ -226,6 +226,18 @@ impl NetOpError {
             message: message.into(),
         }
     }
+
+    /// Stable Node-style error code, reused by callers that wrap TLS setup.
+    #[cfg(feature = "node-http2")]
+    pub(crate) fn code(&self) -> &'static str {
+        self.code
+    }
+
+    /// Human-readable message, preserved when wrapping TLS setup failures.
+    #[cfg(feature = "node-http2")]
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
 }
 
 impl std::fmt::Display for NetOpError {
@@ -987,15 +999,15 @@ impl ServerCertVerifier for InsecureNoVerify {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(untagged)]
-enum PemOrArray {
+pub(crate) enum PemOrArray {
     Single(String),
     Many(Vec<String>),
 }
 
 impl PemOrArray {
-    fn into_vec(self) -> Vec<String> {
+    pub(crate) fn into_vec(self) -> Vec<String> {
         match self {
             Self::Single(s) => vec![s],
             Self::Many(v) => v,
@@ -1003,25 +1015,25 @@ impl PemOrArray {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TlsConnectOpts {
     #[serde(default)]
-    servername: Option<String>,
+    pub(crate) servername: Option<String>,
     #[serde(default)]
-    reject_unauthorized: Option<bool>,
+    pub(crate) reject_unauthorized: Option<bool>,
     #[serde(default)]
-    ca: Option<PemOrArray>,
+    pub(crate) ca: Option<PemOrArray>,
     #[serde(default)]
-    cert: Option<PemOrArray>,
+    pub(crate) cert: Option<PemOrArray>,
     #[serde(default)]
-    key: Option<String>,
+    pub(crate) key: Option<String>,
     #[serde(default, rename = "ALPNProtocols")]
-    alpn_protocols: Option<Vec<String>>,
+    pub(crate) alpn_protocols: Option<Vec<String>>,
     #[serde(default)]
-    min_version: Option<String>,
+    pub(crate) min_version: Option<String>,
     #[serde(default)]
-    max_version: Option<String>,
+    pub(crate) max_version: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1073,6 +1085,30 @@ fn parse_pem_certs(pems: &[String]) -> Result<Vec<CertificateDer<'static>>, NetO
     Ok(certs)
 }
 
+fn validate_pem_list(pems: &[String]) -> Result<(), NetOpError> {
+    let total = pems
+        .iter()
+        .try_fold(0usize, |total, pem| total.checked_add(pem.len()))
+        .ok_or_else(|| node_err("ERR_OUT_OF_RANGE", "PEM input exceeds 1 MiB limit"))?;
+    if total > MAX_PEM_INPUT_BYTES {
+        return Err(node_err(
+            "ERR_OUT_OF_RANGE",
+            "PEM input exceeds 1 MiB limit",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_pem_option(pems: &PemOrArray) -> Result<Vec<CertificateDer<'static>>, NetOpError> {
+    match pems {
+        PemOrArray::Single(pem) => parse_pem_certs(std::slice::from_ref(pem)),
+        PemOrArray::Many(pems) => {
+            validate_pem_list(pems)?;
+            parse_pem_certs(pems)
+        }
+    }
+}
+
 fn select_protocol_versions(
     min_v: Option<&str>,
     max_v: Option<&str>,
@@ -1100,7 +1136,9 @@ fn select_protocol_versions(
     }
 }
 
-fn build_tls_client_config(opts: &TlsConnectOpts) -> Result<Arc<rustls::ClientConfig>, NetOpError> {
+pub(crate) fn build_tls_client_config(
+    opts: &TlsConnectOpts,
+) -> Result<Arc<rustls::ClientConfig>, NetOpError> {
     let versions =
         select_protocol_versions(opts.min_version.as_deref(), opts.max_version.as_deref())?;
     // Deliberately use the pure-Rust `ring` provider (`rustls 0.23.48` deprecated it in favor of `aws-lc-rs`).
@@ -1128,10 +1166,7 @@ fn build_tls_client_config(opts: &TlsConnectOpts) -> Result<Arc<rustls::ClientCo
                     "PEM key input exceeds 1 MiB limit",
                 ));
             }
-            let certs = parse_pem_certs(&match cert_pems {
-                PemOrArray::Single(s) => vec![s.clone()],
-                PemOrArray::Many(v) => v.clone(),
-            })?;
+            let certs = parse_pem_option(cert_pems)?;
             let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
                 .map_err(|_| node_err("ERR_OSSL_EVP_BAD_DECRYPT", "Invalid client private key"))?;
             cfg.with_client_auth_cert(certs, key)
@@ -1142,11 +1177,7 @@ fn build_tls_client_config(opts: &TlsConnectOpts) -> Result<Arc<rustls::ClientCo
     } else {
         let mut roots = rustls::RootCertStore::empty();
         if let Some(ref ca) = opts.ca {
-            let ca_list = match ca {
-                PemOrArray::Single(s) => vec![s.clone()],
-                PemOrArray::Many(v) => v.clone(),
-            };
-            for cert in parse_pem_certs(&ca_list)? {
+            for cert in parse_pem_option(ca)? {
                 roots
                     .add(cert)
                     .map_err(|_| node_err("ERR_TLS_CERT_ALTNAME_INVALID", "Invalid CA cert"))?;
@@ -1162,10 +1193,7 @@ fn build_tls_client_config(opts: &TlsConnectOpts) -> Result<Arc<rustls::ClientCo
                     "PEM key input exceeds 1 MiB limit",
                 ));
             }
-            let certs = parse_pem_certs(&match cert_pems {
-                PemOrArray::Single(s) => vec![s.clone()],
-                PemOrArray::Many(v) => v.clone(),
-            })?;
+            let certs = parse_pem_option(cert_pems)?;
             let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
                 .map_err(|_| node_err("ERR_OSSL_EVP_BAD_DECRYPT", "Invalid client private key"))?;
             cfg.with_client_auth_cert(certs, key)

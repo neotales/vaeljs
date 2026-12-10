@@ -300,7 +300,7 @@ fn canonical_supported_and_bare_node_modules() {
     assert!(!is_known_bare_node_module("./fs"));
     assert!(!is_known_bare_node_module("lodash"));
 
-    assert_eq!(SUPPORTED_NODE_MODULES.len(), 41);
+    assert_eq!(SUPPORTED_NODE_MODULES.len(), 42);
     assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 32);
     for spec in [
         "node:diagnostics_channel",

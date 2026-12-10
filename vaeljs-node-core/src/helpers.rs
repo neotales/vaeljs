@@ -73,6 +73,17 @@ use crate::error::{NodeCoreError, NodeCoreErrorCode, map_io_error};
 /// - `host.dnsLookupService(address: string, port: number) -> Promise<{ hostname: string, service: string }>`: Reverse host/service lookup.
 /// - `host.dnsUdpQuery(hostname: string, rrtype: string, servers?: string[]) -> Promise<Array<any>>`: Wire DNS query backed by [`crate::net::build_dns_query`] and [`crate::net::parse_dns_response`].
 /// - `host.dnsGetServers?() -> string[]`: Optional host DNS server list.
+///
+/// ## V8-Only HTTP/2 (`node:http2`, optional `node-http2` backend)
+/// - `host.http2Connect(authority: string, options: object) -> Promise<{ id, authority, scheme, encrypted, alpnProtocol?, protocol?, remoteAddress?, remotePort?, localAddress?, localPort? }>`: Opens h2c or TLS, requires the peer to negotiate `h2`, and normalizes PEM buffers before the native call.
+/// - `host.http2SessionNext(sessionId: number) -> Promise<object | null>`: Yields `goaway`, `error`, or `close` session events; `null` ends the pump.
+/// - `host.http2SessionPing(sessionId: number) -> Promise<number>`: Sends an opaque PING and resolves the round-trip milliseconds.
+/// - `host.http2SessionClose(sessionId: number) -> Promise<void>` / `host.http2SessionDestroy(sessionId: number) -> Promise<void>`: Gracefully drain or immediately tear down a session.
+/// - `host.http2Request(sessionId: number, headers: [string, string][], sensitive: string[], endStream: boolean) -> Promise<number>`: Sends validated request headers and resolves the HTTP/2 stream id.
+/// - `host.http2StreamNext(sessionId: number, streamId: number) -> Promise<object>`: Yields `headers`, `response`, `data`, `trailers`, `end`, `reset`, or `error`; a discarded stream rejects with `ERR_HTTP2_STREAM_CANCEL` instead of looking like clean EOF.
+/// - `host.http2StreamWrite(sessionId: number, streamId: number, data: Uint8Array) -> Promise<number>` / `host.http2StreamEnd` / `host.http2StreamClose(sessionId, streamId, code)`: Bounded request-body and RST_STREAM controls. Write budget is reserved before the native copy.
+/// - `host.http2StreamConsume(sessionId: number, streamId: number, bytes: number) -> Promise<void>`: Releases HTTP/2 receive credit only after JS consumes data.
+/// - `host.http2StreamRelease(sessionId: number, streamId: number) -> Promise<void>`: Drops consume/finished bookkeeping for a terminal stream.
 pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
     "(host) => {\n",
     include_str!("node_compat.js"),
@@ -118,6 +129,8 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
     include_str!("js/http.js"),
     "\n",
     include_str!("js/https.js"),
+    "\n",
+    include_str!("js/http2.js"),
     "\n",
     include_str!("js/dns.js"),
     "\n",
@@ -171,6 +184,9 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
         result["node:tls"] = tlsMod;
         result["node:http"] = httpMod;
         result["node:https"] = httpsMod;
+        if (http2Mod !== null) {
+            result["node:http2"] = http2Mod;
+        }
         result["node:dns"] = dnsMod;
         result["node:dns/promises"] = dnsPromisesMod;
         result["node:readline"] = readlineMod;

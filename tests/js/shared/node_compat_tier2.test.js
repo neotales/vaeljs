@@ -212,8 +212,9 @@ test("node:module builtinModules, isBuiltin, findPackageJSON, and createRequire"
         vaelAssert.strictEquals(isBuiltin("node:http"), false);
         vaelAssert.strictEquals(isBuiltin("node:net"), false);
     } else {
-        vaelAssert.strictEquals(builtinModules.length, 41);
+        vaelAssert.strictEquals(builtinModules.length, 42);
         vaelAssert.strictEquals(isBuiltin("node:http"), true);
+        vaelAssert.strictEquals(isBuiltin("node:http2"), true);
         vaelAssert.strictEquals(isBuiltin("node:net"), true);
     }
 

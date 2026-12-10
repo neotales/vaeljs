@@ -40,6 +40,7 @@ pub const SUPPORTED_NODE_MODULES: &[&str] = &[
     "node:tls",
     "node:http",
     "node:https",
+    "node:http2",
     "node:dns",
     "node:dns/promises",
     "node:readline",
@@ -254,7 +255,7 @@ mod tests {
 
     #[test]
     fn lite_supported_list_matches_v8_minus_v8_only_modules() {
-        assert_eq!(SUPPORTED_NODE_MODULES.len(), 41);
+        assert_eq!(SUPPORTED_NODE_MODULES.len(), 42);
         assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 32);
         let v8_only = [
             "node:net",

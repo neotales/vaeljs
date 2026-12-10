@@ -98,7 +98,7 @@ console.log(res.status, res.json());
 
 `vaeljs` (`vjs`) is the V8-backed command-line runtime wrapping [`vaeljs-core`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-core/README.md), [`vaeljs-dbapi`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-dbapi/README.md) (`vjs db migrate`), [`vaeljs-lsp`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-lsp/README.md) (`vjs lsp`), and [`vaeljs-dts`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-dts/README.md) (`vjs types`).
 
-* **Built-in modules:** 108 default modules (`69 vael:*` specifiers including subpaths + `39 node:*` compatibility modules), plus 3 opt-in messaging modules (`vael:redis`, `vael:nats`, `vael:amqp`) for 111 total (`72 vael:*` + `39 node:*`). Canonical `vael:`/`node:` specifiers are never shadowed by `vael.jsonc` or `package.json`.
+* **Built-in modules:** 111 default modules (`69 vael:*` specifiers including subpaths + `42 node:*` compatibility modules), plus 3 opt-in messaging modules (`vael:redis`, `vael:nats`, `vael:amqp`) for 114 total (`72 vael:*` + `42 node:*`). Canonical `vael:`/`node:` specifiers are never shadowed by `vael.jsonc` or `package.json`.
 * **Manifest & workspaces:** Discovers `vael.jsonc` upward for `imports`, `workspaces`, and `db` migration config (`--config <path>` or `--no-config` to override).
 * **Offline-first remote & npm:** Remote loading (`https:`, `gh:`/`github:`, `jsr:`, and network `npm:` fetches) is disabled by default; pass `--allow-remote` or set `VAELJS_ALLOW_REMOTE=1` (`--no-allow-remote` overrides). `npm:` and `package.json` resolve via the verified CAS cache and `vael.lock` v1 without `node_modules` or install scripts (`--no-npm`, `--frozen-lockfile`, `--offline`).
 * **Exit codes:** `0` on clean exit or all tests passing, `1` on module/test failure (or if a test file registers no tests), and `2` on startup, argument, manifest, or glob errors.
@@ -137,7 +137,8 @@ console.log(res.status, res.json());
 | `vael-template` | Yes | `vael:template` Go `text/template` + Sprig helpers. |
 | `vael-unix` | Yes | All 3 `vael:unix/*` POSIX modules (`rlimit`, `signals`, `user`). |
 | `vael-win32` | Yes | All 8 `vael:win32/*` Windows host modules and `win32/pe`. |
-| `node-compat` | Yes | 39 `node:*` compatibility modules (`--no-node-compat` to disable at runtime). Node globals stay off unless `--node-globals` or `VAELJS_NODE_GLOBALS` is set; `--no-node-globals` overrides the env var, and `--no-node-compat` suppresses it. |
+| `node-compat` | Yes | Core `node:*` compatibility modules except `node:http2` (`--no-node-compat` to disable at runtime); add `node-http2` for HTTP/2. Node globals stay off unless `--node-globals` or `VAELJS_NODE_GLOBALS` is set; `--no-node-globals` overrides the env var, and `--no-node-compat` suppresses it. |
+| `node-http2` | Yes | Pure-Rust HTTP/2 client for `node:http2`; implies `node-compat`, but `node-compat` alone does not enable it. Server constructors fail closed in Phase 1. |
 | `npm` | Yes | `npm:`, `package.json`, and `vael.lock` CAS resolution. |
 
 ## Limitations

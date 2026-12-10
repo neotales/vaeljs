@@ -52,6 +52,9 @@
             "readline/promises",
             "tls",
         );
+        if (typeof host.http2Connect === "function") {
+            builtinModuleList.push("http2");
+        }
     }
     builtinModuleList.sort();
 
