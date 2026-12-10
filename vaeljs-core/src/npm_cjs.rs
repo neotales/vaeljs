@@ -41,6 +41,7 @@ const RUNTIME_OBJECT_GLOBAL: &str = "__vaelCjsRuntimeObject";
 pub(crate) struct RequireEsmScope {
     confined_urls: RefCell<HashSet<String>>,
     active_root: RefCell<Option<String>>,
+    npm_cjs_loaded: std::cell::Cell<bool>,
 }
 
 /// How `op_import_sync`'s root resolve (referrer `"."`) should treat `specifier`.
@@ -79,6 +80,7 @@ impl RequireEsmScope {
         Self {
             confined_urls: RefCell::new(HashSet::new()),
             active_root: RefCell::new(None),
+            npm_cjs_loaded: std::cell::Cell::new(false),
         }
     }
 
@@ -94,6 +96,21 @@ impl RequireEsmScope {
         if url.starts_with("npm://") {
             self.confined_urls.borrow_mut().insert(url.to_owned());
         }
+    }
+
+    pub(crate) fn note_npm_cjs_loaded(&self) {
+        self.npm_cjs_loaded.set(true);
+    }
+
+    pub(crate) fn has_confined(&self) -> bool {
+        self.npm_cjs_loaded.get()
+            || self.active_root.borrow().is_some()
+            || !self.confined_urls.borrow().is_empty()
+    }
+
+    /// Whether `referrer` is the `"."` root resolve while `active_root` is armed.
+    pub(crate) fn is_active_root_referrer(&self, referrer: &str) -> bool {
+        referrer == "." && self.active_root.borrow().is_some()
     }
 
     /// Root `op_import_sync` resolve. Only the prepared URL is accepted.
@@ -520,6 +537,7 @@ fn load_host(policy: &NpmCjsPolicy, id: &str) -> Result<String, CjsHostError> {
                 code: "ERR_MODULE_NOT_FOUND",
                 message,
             })?;
+            policy.require_esm.note_npm_cjs_loaded();
             return String::from_utf8(bytes).map_err(|_| CjsHostError {
                 code: "ERR_UNSUPPORTED",
                 message: "npm: CommonJS file is not valid UTF-8".to_owned(),
@@ -794,6 +812,7 @@ fn allow_facade(policy: &NpmCjsPolicy, url: &str) -> CjsOpDto {
         && policy.npm_cjs_enabled()
         && policy.minted_facades.borrow().contains(url);
     if allowed {
+        policy.require_esm.note_npm_cjs_loaded();
         CjsOpDto {
             kind: None,
             id: None,
@@ -944,8 +963,13 @@ pub(crate) fn runtime_bootstrap_source() -> String {
   // Captured before deletion. User and npm code must not be able to call
   // `Deno.core.ops.op_import_sync("vael:fs")` or `op_import_sync_with_source`.
   const opImportSync = ops.op_import_sync;
-  delete ops.op_import_sync;
-  delete ops.op_import_sync_with_source;
+  for (const name of ["op_import_sync", "op_import_sync_with_source"]) {{
+    if (name in ops) {{
+      if (delete ops[name] !== true || typeof ops[name] !== "undefined" || name in ops) {{
+        throw new Error(`cannot delete Deno.core.ops.${{name}}`);
+      }}
+    }}
+  }}
   const factory = {factory};
   function throwCoded(result) {{
     if (result && result.error === true) {{
@@ -967,7 +991,7 @@ pub(crate) fn runtime_bootstrap_source() -> String {
         if (err && typeof err === "object") {{
           const text = String(err.message || err);
           if (!err.code || err.code === "ERR_REQUIRE_ESM") {{
-            if (/while it is evaluating/.test(text) || /in a cycle/i.test(text)) err.code = "ERR_REQUIRE_CYCLE";
+            if (/while it is evaluating/.test(text) || /Cannot require\(\) ES Module .* in a cycle/i.test(text)) err.code = "ERR_REQUIRE_CYCLE";
             else if (/top-level await|ERR_REQUIRE_ASYNC_MODULE/i.test(text)) {{
               err.code = "ERR_REQUIRE_ASYNC_MODULE";
             }} else if (!err.code) err.code = "ERR_REQUIRE_ESM";

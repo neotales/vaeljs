@@ -161,7 +161,7 @@ const running = [];
 for (let index = 0; index < 4; index += 1) {
     running.push(hashAsync("sha256", new Uint8Array(1024), "hex"));
 }
-const raw = Deno.core.ops.op_vael_crypto_async_submit(
+const raw = globalThis.__vaelTestSupport.op_vael_crypto_async_submit(
     "sha256",
     0,
     undefined,

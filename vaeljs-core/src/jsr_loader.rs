@@ -688,10 +688,18 @@ impl JsrModuleLoader {
         kind: ResolutionKind,
         pend: bool,
     ) -> ModuleResolveResponse {
-        // Virtual `npm://` referrers enforce their own strict CAS package boundary
-        // (including forbidding `jsr:`, `https:`, and `file:` imports).
-        if Url::parse(referrer).is_ok_and(|url| url.scheme() == "npm") {
-            return self.files.resolve(specifier, referrer, kind);
+        // Virtual `npm://` referrers, confined CJS (`<vaeljs:npm-cjs>`), active
+        // `require(esm)` root resolves, and untrusted `eval`/`new Function`
+        // referrers in a confined graph enforce their own strict boundary before
+        // any `jsr:` resolution is attempted.
+        if Url::parse(referrer).is_ok_and(|url| url.scheme() == "npm")
+            || self.files.delegates_before_jsr(referrer)
+        {
+            return if pend {
+                self.files.resolve(specifier, referrer, kind)
+            } else {
+                self.files.import_meta_resolve(specifier, referrer)
+            };
         }
         if has_scheme_prefix_ci(specifier, "jsr:") {
             return self.resolve_locked_or_registry(specifier, referrer, pend);

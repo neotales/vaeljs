@@ -337,6 +337,50 @@ impl FileModuleLoader {
             .is_some_and(|scope| scope.confines(referrer))
     }
 
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    fn is_allowed_node_builtin_specifier(&self, specifier: &str) -> bool {
+        self.node_compat && crate::node_compat::resolve_specifier(specifier).is_some()
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    fn is_confined_eval_or_cjs_referrer(&self, referrer: &str) -> bool {
+        if referrer == "<vaeljs:npm-cjs>" {
+            return true;
+        }
+        #[cfg(feature = "npm")]
+        if self
+            .require_esm_scope()
+            .is_some_and(|scope| scope.has_confined())
+            && is_untrusted_eval_referrer(referrer)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Whether `JsrModuleLoader` must delegate to `FileModuleLoader` before
+    /// matching `jsr:` specifiers (for confined CJS, active `require(esm)`
+    /// root resolves, and untrusted `eval`/`new Function` referrers in a
+    /// confined graph).
+    pub(crate) fn delegates_before_jsr(&self, referrer: &str) -> bool {
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        {
+            if self.is_confined_eval_or_cjs_referrer(referrer) {
+                return true;
+            }
+            #[cfg(feature = "npm")]
+            if self
+                .require_esm_scope()
+                .is_some_and(|scope| scope.is_active_root_referrer(referrer))
+            {
+                return true;
+            }
+        }
+        #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
+        let _ = referrer;
+        false
+    }
+
     #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
     fn refuse_require_esm_specifier(&self, referrer: &str, specifier: &str) -> bool {
         self.referrer_is_require_esm(referrer) && is_refused_require_esm_specifier(specifier)
@@ -1037,11 +1081,6 @@ impl ModuleLoader for FileModuleLoader {
             )));
         }
 
-        // 0b. Opt-in `HostModule` built-in overrides (checked before built-ins).
-        if let Some(entry) = self.host_modules.find_by_specifier(specifier, Some(true)) {
-            return dynamic_builtin_url(&entry.specifier);
-        }
-
         // `op_import_sync` resolves its root with referrer `"."`. Accept only
         // the one `npm://` URL `prepare_require_esm` armed. Any other specifier
         // on that referrer is refused, so `op_import_sync("vael:fs")` and
@@ -1069,6 +1108,23 @@ impl ModuleLoader for FileModuleLoader {
             }
         }
 
+        // Untrusted `eval`/`new Function` dynamic imports after any `require(esm)` or
+        // `npm://` CJS load, and imports from `<vaeljs:npm-cjs>`, may load only
+        // `node:*` builtins (when `node-compat` is enabled). Checked before
+        // `host_modules` overrides so host overrides cannot be reached either.
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        if self.is_confined_eval_or_cjs_referrer(referrer)
+            && !self.is_allowed_node_builtin_specifier(specifier)
+        {
+            return Err(JsErrorBox::generic(with_referrer(
+                format!(
+                    "require(esm) cannot load `{}`",
+                    display_specifier(specifier)
+                ),
+                referrer,
+            )));
+        }
+
         // `require(esm)` must not gain `vael:*`, `file:`, or `http(s):` even
         // when the specifier is resolved before the npm referrer branch, and
         // even when the import is dynamic and runs after `require()` returns.
@@ -1081,6 +1137,23 @@ impl ModuleLoader for FileModuleLoader {
                 ),
                 referrer,
             )));
+        }
+
+        // 0b. Opt-in `HostModule` built-in overrides (checked before built-ins).
+        if let Some(entry) = self.host_modules.find_by_specifier(specifier, Some(true)) {
+            #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+            if self.referrer_is_require_esm(referrer)
+                && !self.is_allowed_node_builtin_specifier(specifier)
+            {
+                return Err(JsErrorBox::generic(with_referrer(
+                    format!(
+                        "require(esm) cannot load `{}`",
+                        display_specifier(specifier)
+                    ),
+                    referrer,
+                )));
+            }
+            return dynamic_builtin_url(&entry.specifier);
         }
 
         // 1. `vael:*` built-ins (always canonical, never hijacked).
@@ -2143,6 +2216,12 @@ impl FileModuleLoader {
 /// Returns whether `referrer` is a local `file:` URL.
 fn is_file_referrer(referrer: &str) -> bool {
     Url::parse(referrer).is_ok_and(|url| url.scheme() == "file")
+}
+
+#[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+fn is_untrusted_eval_referrer(referrer: &str) -> bool {
+    matches!(referrer, "" | "undefined" | "<input>" | "eval_script")
+        || referrer.starts_with("<vaeljs:")
 }
 
 /// `vael:*`, `file:`, and `http(s):` are outside a `require(esm)` graph.

@@ -272,7 +272,7 @@ const running = [];
 for (let index = 0; index < 4; index += 1) {
     running.push(pbkdf2Async("sha256", new Uint8Array(1024), "salt", 1, 16));
 }
-const raw = Deno.core.ops.op_vael_crypto_pbkdf2_async_submit(
+const raw = globalThis.__vaelTestSupport.op_vael_crypto_pbkdf2_async_submit(
     "sha256",
     new Uint8Array(1024),
     "salt",

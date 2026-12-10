@@ -52,8 +52,9 @@ use crate::db_migrate::vaeljs_db_migrate;
 use crate::fs::vaeljs_fs;
 use crate::fs_acl::vaeljs_fs_acl;
 use crate::host_bridge::{
-    HostIoSinks, HostPluginRegistry, OutputSink, SharedHostCallbackRegistry, host_value_to_v8,
-    io_override_extension, poll_sync_module_future, v8_to_host_value, vaeljs_host_plugin,
+    HostIoSinks, HostPluginRegistry, OutputSink, SharedHostCallbackRegistry,
+    generate_native_module_source, host_value_to_v8, io_override_extension,
+    poll_sync_module_future, v8_to_host_value, vaeljs_host_plugin,
 };
 use crate::jsr_loader::JsrModuleLoader;
 use crate::jsr_loader::Limits as JsrLimits;
@@ -2132,11 +2133,18 @@ impl Drop for Runtime {
     }
 }
 
-/// Pre-loads and registers all `vael:*` embedder [`HostModule`]s into the
-/// `Vael` built-in registry so `Vael.getBuiltInModule` and
-/// `Vael.getBuiltInModulesList` match ESM `import`s.
+/// Pre-loads every [`HostModule`]'s internal `"vael-host-native:*"` module
+/// before `hide_deno_namespace` removes `globalThis.Deno`, and registers all
+/// `vael:*` embedder [`HostModule`]s into the `Vael` built-in registry so
+/// `Vael.getBuiltInModule` and `Vael.getBuiltInModulesList` match ESM `import`s.
 fn install_vael_host_modules(js: &mut JsRuntime, modules: &[HostModule]) -> Result<(), Error> {
-    for module in modules {
+    for (idx, module) in modules.iter().enumerate() {
+        let module_id = u32::try_from(idx).expect("host module count fits u32");
+        let native_specifier = module.native_specifier();
+        let native_source = generate_native_module_source(module_id, module);
+        js.lazy_load_es_module_with_code(native_specifier, native_source)
+            .map_err(Error::Core)?;
+
         if !module.specifier().starts_with("vael:") {
             continue;
         }
@@ -2188,30 +2196,88 @@ fn remove_host_module_hook(js: &mut JsRuntime) {
     }
 }
 
-/// Deletes `globalThis.Deno` after bootstrap has captured `Deno.core`.
+/// Deletes `globalThis.Deno` and `globalThis.__bootstrap` after bootstrap has
+/// captured `Deno.core`, and scrubs dangerous ops from `Deno.core.ops`.
 ///
 /// `deno_core`'s `00_infra.js`, `01_core.js`, and `02_timers.js` close over
 /// `Deno.core` before this runs, and vael builtins capture `Deno.core.ops` the
 /// same way. Event-loop polling and dynamic `import()` keep those closures, so
-/// removing the global does not break `poll_event_loop`.
+/// removing the globals does not break `poll_event_loop`.
 fn hide_deno_namespace(js: &mut JsRuntime) -> Result<(), Error> {
-    js.execute_script(
-        "<vaeljs:hide-deno>",
-        r#"(function hideDenoNamespace() {
-  const desc = Object.getOwnPropertyDescriptor(globalThis, "Deno");
-  if (desc === undefined) return true;
-  if (desc.configurable === false) {
-    throw new Error("cannot hide globalThis.Deno");
+    #[cfg(feature = "test-support")]
+    const TEST_SUPPORT_STASH: &str = r#"
+  if (core && ops) {
+    const support = Object.create(null);
+    for (const name of [
+      "op_vael_cron_test_advance",
+      "op_vael_http_set_test_timeouts",
+      "op_vael_crypto_test_worker_placement",
+      "op_vael_crypto_test_password_placement",
+      "op_vael_crypto_test_shamir_placement",
+      "op_vael_crypto_async_submit",
+      "op_vael_crypto_pbkdf2_async_submit",
+    ]) {
+      if (typeof ops[name] === "function") {
+        support[name] = ops[name];
+      }
+    }
+    if (typeof core.createTimer === "function") {
+      support.createTimer = core.createTimer.bind(core);
+    }
+    Object.freeze(support);
+    Object.defineProperty(globalThis, "__vaelTestSupport", {
+      value: support,
+      enumerable: false,
+      writable: false,
+      configurable: false,
+    });
   }
-  delete globalThis.Deno;
-  if (typeof globalThis.Deno !== "undefined") {
-    throw new Error("globalThis.Deno is still visible");
-  }
+"#;
+    #[cfg(not(feature = "test-support"))]
+    const TEST_SUPPORT_STASH: &str = "";
+
+    let script = format!(
+        r#""use strict";
+(function hideDenoNamespace() {{
+  const deno = globalThis.Deno;
+  const core = deno && deno.core;
+  const ops = core && core.ops;
+  if (ops) {{
+    for (const name of [
+      "op_import_sync",
+      "op_import_sync_with_source",
+      "op_eval_context",
+      "op_compile_function",
+    ]) {{
+      if (name in ops) {{
+        if (delete ops[name] !== true || typeof ops[name] !== "undefined" || name in ops) {{
+          throw new Error("cannot scrub Deno.core.ops." + name);
+        }}
+      }}
+    }}
+  }}
+  {TEST_SUPPORT_STASH}
+  for (const key of ["Deno", "__bootstrap"]) {{
+    const desc = Object.getOwnPropertyDescriptor(globalThis, key);
+    if (desc !== undefined && desc.configurable === false) {{
+      throw new Error("cannot hide globalThis." + key);
+    }}
+    if (key in globalThis) {{
+      if (delete globalThis[key] !== true) {{
+        throw new Error("cannot delete globalThis." + key);
+      }}
+    }}
+    if (typeof globalThis[key] !== "undefined" || key in globalThis) {{
+      throw new Error("globalThis." + key + " is still visible");
+    }}
+  }}
   return true;
-})()"#,
-    )
-    .map(|_| ())
-    .map_err(|error| Error::Core(error.into()))
+}})()"#
+    );
+
+    js.execute_script("<vaeljs:hide-deno>", script)
+        .map(|_| ())
+        .map_err(|error| Error::Core(error.into()))
 }
 
 /// Loads, evaluates, and runs one entry module on an existing isolate.

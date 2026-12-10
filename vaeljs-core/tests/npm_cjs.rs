@@ -11,7 +11,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use sha2::{Digest, Sha512};
-use vaeljs_core::{Runtime, RuntimeOptions};
+use vaeljs_core::{HostModule, HostValue, RemoteOptions, Runtime, RuntimeOptions};
 use vaeljs_npm::{
     CasStore, DEFAULT_REGISTRY_ORIGIN, LockedPackage, Lockfile, NpmLimits, TarballIngestor,
 };
@@ -1614,4 +1614,257 @@ if (driver.liveFirst !== 1 || driver.liveSecond !== 9) {
 "#,
     )
     .expect("require(esm) cache coherence and fail-closed graph");
+}
+
+#[test]
+fn deno_and_bootstrap_globals_hidden_across_runtime_modes() {
+    let project = tempfile::tempdir().unwrap();
+    let script = r#"
+for (const key of ["Deno", "__bootstrap"]) {
+  if (typeof globalThis[key] !== "undefined" || key in globalThis) {
+    throw new Error(key + " leaked on globalThis");
+  }
+}
+"#;
+    let main = write_file(project.path(), "main.mjs", script);
+    Runtime::with_options(RuntimeOptions::new())
+        .unwrap()
+        .run_file(&main)
+        .expect("default mode");
+    Runtime::with_options(RuntimeOptions::new().with_npm_cjs(false))
+        .unwrap()
+        .run_file(&main)
+        .expect("npm_cjs(false) mode");
+    Runtime::with_options(RuntimeOptions::new().with_node_compat(false))
+        .unwrap()
+        .run_file(&main)
+        .expect("node_compat(false) mode");
+}
+
+#[cfg(not(feature = "test-support"))]
+#[test]
+fn test_support_global_is_absent_without_feature() {
+    let project = tempfile::tempdir().unwrap();
+    let main = write_file(
+        project.path(),
+        "main.mjs",
+        r#"
+if (typeof globalThis.__vaelTestSupport !== "undefined" || "__vaelTestSupport" in globalThis) {
+  throw new Error("__vaelTestSupport leaked without test-support feature");
+}
+"#,
+    );
+    Runtime::with_options(RuntimeOptions::new())
+        .unwrap()
+        .run_file(&main)
+        .expect("no test support global");
+}
+
+#[test]
+fn require_esm_eval_and_new_function_dynamic_import_fail_closed() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"eval-escape","version":"1.0.0","type":"module","main":"driver.cjs"}"#,
+            ),
+            (
+                "driver.cjs",
+                r#"
+const mod = require("./mod.mjs");
+exports.results = mod.results;
+"#,
+            ),
+            (
+                "mod.mjs",
+                r#"
+function settle(p) {
+  return p.then(() => "accepted", (e) => "rejected:" + String((e && e.message) || e));
+}
+export const results = {
+  evalVael: settle(Promise.resolve("import('vael:fs')").then(eval)),
+  fnVael: settle(Promise.resolve("return import('vael:fs')").then(Function).then((f) => f())),
+  evalFile: settle(Promise.resolve("import('file:///etc/passwd')").then(eval)),
+  evalHttps: settle(Promise.resolve("import('https://example.com/x.js')").then(eval)),
+  evalNpm: settle(Promise.resolve("import('npm:eval-escape@1.0.0')").then(eval)),
+  evalRel: settle(Promise.resolve("import('./mod.mjs')").then(eval)),
+  evalNode: Promise.resolve("import('node:path')").then(eval).then((m) => "ok:" + typeof m.join, (e) => "rejected:" + String((e && e.message) || e)),
+};
+"#,
+            ),
+        ],
+    );
+    lock_one(project.path(), "eval-escape", "1.0.0", &sri, &tree);
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+import driver from "npm:eval-escape@1.0.0";
+for (const key of [
+  "evalVael",
+  "fnVael",
+  "evalFile",
+  "evalHttps",
+  "evalNpm",
+  "evalRel",
+]) {
+  const res = await driver.results[key];
+  if (!res.startsWith("rejected:")) {
+    throw new Error(key + " was not rejected: " + res);
+  }
+}
+const nodeRes = await driver.results.evalNode;
+if (nodeRes !== "ok:function") {
+  throw new Error("evalNode node builtin failed: " + nodeRes);
+}
+"#,
+    )
+    .expect("eval and Function dynamic imports fail closed in require(esm)");
+}
+
+#[test]
+fn require_esm_and_cjs_fail_closed_before_jsr_resolution_with_remote_enabled() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"jsr-escape","version":"1.0.0","type":"module","main":"driver.cjs"}"#,
+            ),
+            (
+                "driver.cjs",
+                r#"
+const mod = require("./mod.mjs");
+function settle(p) {
+  return p.then(() => "accepted", (e) => "rejected:" + String((e && e.message) || e));
+}
+exports.results = {
+  evalJsr: mod.results.evalJsr,
+  fnJsr: mod.results.fnJsr,
+  esmJsr: mod.results.esmJsr,
+  cjsJsr: settle(import("jsr:@std/assert")),
+};
+"#,
+            ),
+            (
+                "mod.mjs",
+                r#"
+function settle(p) {
+  return p.then(() => "accepted", (e) => "rejected:" + String((e && e.message) || e));
+}
+export const results = {
+  evalJsr: settle(Promise.resolve("import('jsr:@std/assert')").then(eval)),
+  fnJsr: settle(Promise.resolve("return import('jsr:@std/assert')").then(Function).then((f) => f())),
+  esmJsr: settle(import("jsr:@std/assert")),
+};
+"#,
+            ),
+        ],
+    );
+    lock_one(project.path(), "jsr-escape", "1.0.0", &sri, &tree);
+    let main = write_file(
+        project.path(),
+        "main.mjs",
+        r#"
+import driver from "npm:jsr-escape@1.0.0";
+for (const key of ["evalJsr", "fnJsr", "cjsJsr"]) {
+  const res = await driver.results[key];
+  if (!res.startsWith("rejected:") || !res.includes("require(esm) cannot load")) {
+    throw new Error(key + " did not fail closed at confinement boundary: " + res);
+  }
+}
+const esmRes = await driver.results.esmJsr;
+if (!esmRes.startsWith("rejected:") || esmRes.includes("vael.lock")) {
+  throw new Error("esmJsr did not fail closed before JSR resolution: " + esmRes);
+}
+"#,
+    );
+    Runtime::with_options(
+        RuntimeOptions::new()
+            .with_npm_cache_dir(cache.path())
+            .with_remote(RemoteOptions::new().without_cache()),
+    )
+    .unwrap()
+    .run_file(&main)
+    .expect("JSR imports from CJS and require(esm) fail closed before JSR resolution");
+}
+
+#[test]
+fn require_esm_refuses_host_module_overrides() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"host-override-escape","version":"1.0.0","type":"module","main":"driver.cjs"}"#,
+            ),
+            (
+                "driver.cjs",
+                r#"
+const mod = require("./mod.mjs");
+function settle(p) {
+  return p.then(() => "accepted", (e) => "rejected:" + String((e && e.message) || e));
+}
+exports.results = {
+  esmVael: mod.results.esmVael,
+  esmCustom: mod.results.esmCustom,
+  evalCustom: mod.results.evalCustom,
+  cjsCustom: settle(import("hearth:inventory")),
+};
+"#,
+            ),
+            (
+                "mod.mjs",
+                r#"
+function settle(p) {
+  return p.then(() => "accepted", (e) => "rejected:" + String((e && e.message) || e));
+}
+export const results = {
+  esmVael: settle(import("vael:cron")),
+  esmCustom: settle(import("hearth:inventory")),
+  evalCustom: settle(Promise.resolve("import('hearth:inventory')").then(eval)),
+};
+"#,
+            ),
+        ],
+    );
+    lock_one(project.path(), "host-override-escape", "1.0.0", &sri, &tree);
+    let main = write_file(
+        project.path(),
+        "main.mjs",
+        r#"
+import driver from "npm:host-override-escape@1.0.0";
+for (const key of ["esmVael", "esmCustom", "evalCustom", "cjsCustom"]) {
+  const res = await driver.results[key];
+  if (!res.startsWith("rejected:") || !res.includes("require(esm) cannot load")) {
+    throw new Error(key + " was not rejected by require(esm) confinement: " + res);
+  }
+}
+"#,
+    );
+    let cron_override = HostModule::new("vael:cron")
+        .allow_override_builtin(true)
+        .with_sync_fn("schedule", |_ctx, _args| Ok(HostValue::Undefined));
+    let custom_override = HostModule::new("hearth:inventory")
+        .allow_override_builtin(true)
+        .with_sync_fn("lookup", |_ctx, _args| Ok(HostValue::Undefined));
+    Runtime::with_options(
+        RuntimeOptions::new()
+            .with_npm_cache_dir(cache.path())
+            .with_host_module(cron_override)
+            .with_host_module(custom_override),
+    )
+    .unwrap()
+    .run_file(&main)
+    .expect("host module overrides fail closed in require(esm) and CJS");
 }

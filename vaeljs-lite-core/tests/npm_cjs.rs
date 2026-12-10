@@ -11,7 +11,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use sha2::{Digest, Sha512};
-use vaeljs_lite_core::{Runtime, RuntimeOptions};
+use vaeljs_lite_core::{HostModule, HostValue, Runtime, RuntimeOptions};
 use vaeljs_npm::{
     CasStore, DEFAULT_REGISTRY_ORIGIN, LockedPackage, Lockfile, NpmLimits, TarballIngestor,
 };
@@ -1634,4 +1634,258 @@ if (driver.liveFirst !== 1 || driver.liveSecond !== 9) {
 "#,
     )
     .expect("require(esm) cache coherence and fail-closed graph");
+}
+
+#[test]
+fn require_esm_transitive_dep_cannot_bypass_via_root_url_dynamic_import() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (dep_sri, dep_tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"dep-pkg","version":"1.0.0","type":"module","main":"dep.mjs"}"#,
+            ),
+            (
+                "dep.mjs",
+                r#"
+function settle(p) {
+  return p.then(() => "accepted", (e) => "rejected:" + String((e && e.message) || e));
+}
+export function probe(rootUrl) {
+  return {
+    pPlain: settle(import(rootUrl)),
+    pCss: settle(import(rootUrl, { with: { type: "css" } })),
+    pEval: settle(eval("import(" + JSON.stringify(rootUrl) + ")")),
+  };
+}
+"#,
+            ),
+        ],
+    );
+    let (root_sri, root_tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"root-bypass","version":"1.0.0","type":"module","main":"driver.cjs","dependencies":{"dep-pkg":"1.0.0"}}"#,
+            ),
+            (
+                "driver.cjs",
+                r#"
+const root = require("./root.mjs");
+exports.pPlain = root.pPlain;
+exports.pCss = root.pCss;
+exports.pEval = root.pEval;
+"#,
+            ),
+            (
+                "root.mjs",
+                r#"
+import { probe } from "dep-pkg";
+const res = probe(import.meta.url);
+export const pPlain = res.pPlain;
+export const pCss = res.pCss;
+export const pEval = res.pEval;
+"#,
+            ),
+        ],
+    );
+    let mut lock = Lockfile::new();
+    lock.specifiers.insert(
+        "root-bypass@1.0.0".to_owned(),
+        "root-bypass@1.0.0".to_owned(),
+    );
+    let mut root_deps = std::collections::BTreeMap::new();
+    root_deps.insert("dep-pkg".to_owned(), "dep-pkg@1.0.0".to_owned());
+    lock.packages.insert(
+        "root-bypass@1.0.0".to_owned(),
+        LockedPackage {
+            version: "1.0.0".to_owned(),
+            integrity: root_sri,
+            tree_sha256: Some(root_tree),
+            tarball_url: "https://registry.npmjs.org/root-bypass/-/1.0.0.tgz".to_owned(),
+            dependencies: root_deps,
+        },
+    );
+    lock.packages.insert(
+        "dep-pkg@1.0.0".to_owned(),
+        LockedPackage {
+            version: "1.0.0".to_owned(),
+            integrity: dep_sri,
+            tree_sha256: Some(dep_tree),
+            tarball_url: "https://registry.npmjs.org/dep-pkg/-/1.0.0.tgz".to_owned(),
+            dependencies: Default::default(),
+        },
+    );
+    lock.write_atomic(&project.path().join("vael.lock"))
+        .unwrap();
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+import driver from "npm:root-bypass@1.0.0";
+for (const [label, promise] of [
+  ["pPlain", driver.pPlain],
+  ["pCss", driver.pCss],
+  ["pEval", driver.pEval],
+]) {
+  const outcome = await promise;
+  if (!outcome.startsWith("rejected:")) {
+    throw new Error(label + " unexpectedly succeeded: " + outcome);
+  }
+}
+"#,
+    )
+    .expect("transitive dynamic import of root url fails closed");
+}
+
+#[test]
+fn require_esm_eval_and_new_function_dynamic_import_fail_closed() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"eval-escape","version":"1.0.0","type":"module","main":"driver.cjs"}"#,
+            ),
+            (
+                "driver.cjs",
+                r#"
+const mod = require("./mod.mjs");
+exports.results = mod.results;
+"#,
+            ),
+            (
+                "mod.mjs",
+                r#"
+function settle(p) {
+  return p.then(() => "accepted", (e) => "rejected:" + String((e && e.message) || e));
+}
+export const results = {
+  evalVael: settle(eval("import('vael:fs')")),
+  indirectEvalVael: settle(Promise.resolve("import('vael:fs')").then(eval)),
+  fnVael: settle(new Function("return import('vael:fs')")()),
+  evalFile: settle(eval("import('file:///etc/passwd')")),
+  evalHttps: settle(eval("import('https://example.com/x.js')")),
+  evalNpm: settle(eval("import('npm:eval-escape@1.0.0')")),
+  fnFile: settle(new Function("return import('file:///etc/passwd')")()),
+  fnHttps: settle(new Function("return import('https://example.com/x.js')")()),
+  fnNpm: settle(new Function("return import('npm:eval-escape@1.0.0')")()),
+  evalNode: eval("import('node:path')").then((m) => "ok:" + typeof m.join, (e) => "rejected:" + String((e && e.message) || e)),
+  fnNode: new Function("return import('node:path')")().then((m) => "ok:" + typeof m.join, (e) => "rejected:" + String((e && e.message) || e)),
+};
+"#,
+            ),
+        ],
+    );
+    lock_one(project.path(), "eval-escape", "1.0.0", &sri, &tree);
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+import driver from "npm:eval-escape@1.0.0";
+for (const key of [
+  "evalVael",
+  "indirectEvalVael",
+  "fnVael",
+  "evalFile",
+  "evalHttps",
+  "evalNpm",
+  "fnFile",
+  "fnHttps",
+  "fnNpm",
+]) {
+  const res = await driver.results[key];
+  if (!res.startsWith("rejected:")) {
+    throw new Error(key + " was not rejected: " + res);
+  }
+}
+for (const key of ["evalNode", "fnNode"]) {
+  const res = await driver.results[key];
+  if (res !== "ok:function") {
+    throw new Error(key + " node builtin failed: " + res);
+  }
+}
+"#,
+    )
+    .expect("eval and new Function dynamic imports fail closed in require(esm)");
+}
+
+#[test]
+fn require_esm_refuses_host_module_overrides() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"host-override-escape","version":"1.0.0","type":"module","main":"driver.cjs"}"#,
+            ),
+            (
+                "driver.cjs",
+                r#"
+const mod = require("./mod.mjs");
+function settle(p) {
+  return p.then(() => "accepted", (e) => "rejected:" + String((e && e.message) || e));
+}
+exports.results = {
+  esmVael: mod.results.esmVael,
+  esmCustom: mod.results.esmCustom,
+  evalCustom: mod.results.evalCustom,
+  cjsCustom: settle(import("hearth:inventory")),
+};
+"#,
+            ),
+            (
+                "mod.mjs",
+                r#"
+function settle(p) {
+  return p.then(() => "accepted", (e) => "rejected:" + String((e && e.message) || e));
+}
+export const results = {
+  esmVael: settle(import("vael:cron")),
+  esmCustom: settle(import("hearth:inventory")),
+  evalCustom: settle(Promise.resolve("import('hearth:inventory')").then(eval)),
+};
+"#,
+            ),
+        ],
+    );
+    lock_one(project.path(), "host-override-escape", "1.0.0", &sri, &tree);
+    let main = write_file(
+        project.path(),
+        "main.mjs",
+        r#"
+import driver from "npm:host-override-escape@1.0.0";
+for (const key of ["esmVael", "esmCustom", "evalCustom", "cjsCustom"]) {
+  const res = await driver.results[key];
+  if (!res.startsWith("rejected:") || !res.includes("require(esm) cannot load")) {
+    throw new Error(key + " was not rejected by require(esm) confinement: " + res);
+  }
+}
+"#,
+    );
+    let cron_override = HostModule::new("vael:cron")
+        .allow_override_builtin(true)
+        .with_sync_fn("schedule", |_ctx, _args| Ok(HostValue::Undefined));
+    let custom_override = HostModule::new("hearth:inventory")
+        .allow_override_builtin(true)
+        .with_sync_fn("lookup", |_ctx, _args| Ok(HostValue::Undefined));
+    Runtime::with_options(
+        RuntimeOptions::new()
+            .with_npm_cache_dir(cache.path())
+            .with_host_module(cron_override)
+            .with_host_module(custom_override),
+    )
+    .unwrap()
+    .run_file(&main)
+    .expect("host module overrides fail closed in require(esm) and CJS");
 }

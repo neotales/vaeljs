@@ -21,11 +21,11 @@ import { shamirCombineAsync, shamirSplitAsync } from "vael:crypto";
 
 const secret = Uint8Array.of(1, 2, 3, 4);
 const shares = await shamirSplitAsync(secret, 3, 5);
-let placement = Deno.core.ops.op_vael_crypto_test_shamir_placement();
+let placement = globalThis.__vaelTestSupport.op_vael_crypto_test_shamir_placement();
 if (placement !== "2,2") throw new Error("split placement " + placement);
 
 const recovered = await shamirCombineAsync([shares[0], shares[2], shares[4]], 3);
-placement = Deno.core.ops.op_vael_crypto_test_shamir_placement();
+placement = globalThis.__vaelTestSupport.op_vael_crypto_test_shamir_placement();
 if (placement !== "2,2") throw new Error("combine placement " + placement);
 if (recovered.length !== 4) throw new Error("combine length");
 for (let index = 0; index < recovered.length; index += 1) {

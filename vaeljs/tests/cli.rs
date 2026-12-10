@@ -3852,8 +3852,9 @@ fn test_command_fails_unsettled_detached_timer_without_hanging() {
         "detached.test.js",
         r#"
 import test from "vael:test";
+import { setTimeout } from "node:timers";
 test("leaves a long timer", () => {
-    Deno.core.createTimer(() => {}, 60_000, undefined, false, true, false);
+    setTimeout(() => {}, 60_000);
 });
 "#,
     );

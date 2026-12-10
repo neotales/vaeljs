@@ -85,7 +85,7 @@ fn live_server_times_out_slowloris_partial_headers_and_slow_body_with_408() {
 import { writeTextFile } from "vael:fs";
 import { createRouter, serve, text } from "vael:http";
 
-const timeoutRes = Deno.core.ops.op_vael_http_set_test_timeouts(150, 150);
+const timeoutRes = globalThis.__vaelTestSupport.op_vael_http_set_test_timeouts(150, 150);
 if (!timeoutRes || timeoutRes.ok !== true) {
     throw new Error("failed to configure test timeouts");
 }

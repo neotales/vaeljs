@@ -13,6 +13,7 @@
  * console.log(v8.getHeapStatistics().used_heap_size);
  * ```
  *
+ * @since 0.0.0-alpha.13
  */
 declare module "node:v8" {
   /** Heap counters returned by `getHeapStatistics()`. */

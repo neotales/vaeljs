@@ -11,6 +11,7 @@
  * console.log(constants.ENOENT, constants.SIGHUP, constants.F_OK);
  * ```
  *
+ * @since 0.0.0-alpha.13
  */
 declare module "node:constants" {
   export const UV_UDP_REUSEADDR: number;

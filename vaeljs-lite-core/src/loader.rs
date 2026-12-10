@@ -833,8 +833,13 @@ impl FileResolver {
         }
     }
 
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    fn is_allowed_node_builtin_specifier(&self, specifier: &str) -> bool {
+        self.node_compat && crate::node_compat::resolve_specifier(specifier).is_some()
+    }
+
     #[cfg(feature = "npm")]
-    fn resolve_from_npm_referrer(&self, base: &str, name: &str) -> Result<String> {
+    fn resolve_from_npm_referrer(&self, base: &str, name: &str, confined: bool) -> Result<String> {
         let referrer_url = Url::parse(base).map_err(|error| {
             Error::new_resolving_message(
                 display_referrer(base),
@@ -861,6 +866,13 @@ impl FileResolver {
         match self.npm.resolve_from_npm_referrer(&referrer_url, name) {
             Ok(NpmReferrerAction::ResolvedUrl(url)) => Ok(url.to_string()),
             Ok(NpmReferrerAction::DelegateVaelBuiltin(spec)) => {
+                if confined {
+                    return Err(Error::new_resolving_message(
+                        display_referrer(base),
+                        display_specifier(name),
+                        format!("require(esm) cannot load `{}`", display_specifier(&spec)),
+                    ));
+                }
                 if let Some(entry) = self.host_modules.find_by_specifier(&spec, Some(true)) {
                     return Ok(entry.specifier.clone());
                 }
@@ -1042,9 +1054,22 @@ impl Resolver for FileResolver {
         if let Some(state) = ctx.userdata::<crate::npm_cjs::NpmCjsRuntime>() {
             let scope = &state.policy.require_esm;
             // Only the root `Module::import` of the URL prepare armed. A child
-            // `import "npm://other-instance/..."` must not skip the referrer check.
-            if scope.accepts_import_root(name) {
+            // `import "npm://other-instance/..."` or `import(root, { with: ... })`
+            // must not skip the referrer check or attribute validation.
+            if matches!(base, "eval_script" | "")
+                && attributes.is_none()
+                && scope.take_import_root(name)
+            {
                 return Ok(name.to_owned());
+            }
+            let confined_eval = base == "<vaeljs:npm-cjs>"
+                || (scope.has_confined() && is_untrusted_eval_referrer(base));
+            if confined_eval && !self.is_allowed_node_builtin_specifier(name) {
+                return Err(Error::new_resolving_message(
+                    display_referrer(base),
+                    display_specifier(name),
+                    format!("require(esm) cannot load `{}`", display_specifier(name)),
+                ));
             }
             if scope.confines(base) && is_refused_require_esm_specifier(name) {
                 return Err(Error::new_resolving_message(
@@ -1110,6 +1135,17 @@ impl Resolver for FileResolver {
 
         // 0b. Opt-in `HostModule` built-in overrides (checked before built-ins & virtual-fs).
         if let Some(entry) = self.host_modules.find_by_specifier(name, Some(true)) {
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            if let Some(state) = ctx.userdata::<crate::npm_cjs::NpmCjsRuntime>()
+                && state.policy.require_esm.confines(base)
+                && !self.is_allowed_node_builtin_specifier(name)
+            {
+                return Err(Error::new_resolving_message(
+                    display_referrer(base),
+                    display_specifier(name),
+                    format!("require(esm) cannot load `{}`", display_specifier(name)),
+                ));
+            }
             return Ok(entry.specifier.clone());
         }
 
@@ -1293,7 +1329,13 @@ impl Resolver for FileResolver {
         // 2. Virtual `npm://` referrers stay strictly inside their CAS graph.
         #[cfg(feature = "npm")]
         if is_npm_referrer(base) {
-            let resolved = self.resolve_from_npm_referrer(base, name)?;
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            let confined = ctx
+                .userdata::<crate::npm_cjs::NpmCjsRuntime>()
+                .is_some_and(|state| state.policy.require_esm.confines(base));
+            #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
+            let confined = false;
+            let resolved = self.resolve_from_npm_referrer(base, name, confined)?;
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             if let Some(state) = ctx.userdata::<crate::npm_cjs::NpmCjsRuntime>()
                 && state.policy.require_esm.confines(base)
@@ -1636,6 +1678,11 @@ fn is_bare_node_candidate(specifier: &str) -> bool {
         && !specifier.contains(':')
         && !specifier.contains('\\')
         && !is_windows_drive_path(specifier)
+}
+
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+fn is_untrusted_eval_referrer(referrer: &str) -> bool {
+    matches!(referrer, "" | "<input>" | "eval_script") || referrer.starts_with("<vaeljs:")
 }
 
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]

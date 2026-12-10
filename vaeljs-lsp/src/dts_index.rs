@@ -645,8 +645,8 @@ mod tests {
         let vael_count = index.vael_specifiers().count();
         let node_count = index.node_specifiers().count();
         assert_eq!(vael_count, 72, "expected 72 V8 vael:* modules");
-        assert_eq!(node_count, 39, "expected 39 V8 node:* modules");
-        assert_eq!(index.modules().len(), 111);
+        assert_eq!(node_count, 41, "expected 41 V8 node:* modules");
+        assert_eq!(index.modules().len(), 113);
 
         for expected in expected_exports(Profile::V8) {
             let mod_doc = index
@@ -681,6 +681,8 @@ mod tests {
         for canonical in vaeljs_node_core::canonical::SUPPORTED_NODE_MODULES {
             assert!(node_set.contains(canonical), "missing {canonical}");
         }
+        assert!(index.module("node:constants").is_some());
+        assert!(index.module("node:v8").is_some());
     }
 
     #[test]
@@ -700,7 +702,7 @@ mod tests {
     fn indexes_lite_profile_modules() {
         let index = DtsIndex::build(Profile::Lite);
         assert_eq!(index.vael_specifiers().count(), 63);
-        assert_eq!(index.node_specifiers().count(), 30);
+        assert_eq!(index.node_specifiers().count(), 32);
         assert!(index.module("vael:fs").is_some());
         assert!(index.module("vael:keepass").is_some());
         assert!(index.module("vael:html").is_some());
@@ -714,6 +716,8 @@ mod tests {
         assert!(index.module("node:fs/promises").is_some());
         assert!(index.module("node:timers").is_some());
         assert!(index.module("node:timers/promises").is_some());
+        assert!(index.module("node:constants").is_some());
+        assert!(index.module("node:v8").is_some());
     }
 
     #[test]

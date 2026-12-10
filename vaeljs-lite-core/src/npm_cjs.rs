@@ -36,6 +36,7 @@ const REQUIRE_ESM_MAX_FILES: usize = 64;
 pub(crate) struct RequireEsmScope {
     confined_urls: RefCell<HashSet<String>>,
     active_root: RefCell<Option<String>>,
+    npm_cjs_loaded: std::cell::Cell<bool>,
 }
 
 impl RequireEsmScope {
@@ -43,6 +44,7 @@ impl RequireEsmScope {
         Self {
             confined_urls: RefCell::new(HashSet::new()),
             active_root: RefCell::new(None),
+            npm_cjs_loaded: std::cell::Cell::new(false),
         }
     }
 
@@ -56,9 +58,25 @@ impl RequireEsmScope {
         }
     }
 
-    /// True only for the `npm://` URL `prepare_require_esm` is loading.
-    pub(crate) fn accepts_import_root(&self, name: &str) -> bool {
-        self.active_root.borrow().as_deref() == Some(name)
+    pub(crate) fn note_npm_cjs_loaded(&self) {
+        self.npm_cjs_loaded.set(true);
+    }
+
+    pub(crate) fn has_confined(&self) -> bool {
+        self.npm_cjs_loaded.get()
+            || self.active_root.borrow().is_some()
+            || !self.confined_urls.borrow().is_empty()
+    }
+
+    /// Consumes and returns true only for the `npm://` URL `require_esm_npm` is importing.
+    pub(crate) fn take_import_root(&self, name: &str) -> bool {
+        let mut active = self.active_root.borrow_mut();
+        if active.as_deref() == Some(name) {
+            active.take();
+            true
+        } else {
+            false
+        }
     }
 
     #[cfg(feature = "npm")]
@@ -421,6 +439,7 @@ fn load_source(policy: &NpmCjsPolicy, id: &str) -> Result<String, HostError> {
                 code: "ERR_MODULE_NOT_FOUND",
                 message,
             })?;
+            policy.require_esm.note_npm_cjs_loaded();
             return String::from_utf8(bytes).map_err(|_| HostError {
                 code: "ERR_UNSUPPORTED",
                 message: "npm: CommonJS file is not valid UTF-8".to_owned(),
@@ -449,6 +468,9 @@ fn allow_facade_object<'js>(
 ) -> rquickjs::Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
     let allowed = policy.facade_allowed(url);
+    if allowed {
+        policy.require_esm.note_npm_cjs_loaded();
+    }
     obj.set("allowed", allowed)?;
     if allowed {
         obj.set("dirname", npm_dirname(url))?;
@@ -634,11 +656,13 @@ fn require_esm_npm<'js>(
         });
     };
     prepare_require_esm_graph(policy, npm, id)?;
-    let _guard = policy.require_esm.activate(id);
+    let guard = policy.require_esm.activate(id);
     // `Module::import` resolves through the runtime loader. An already loaded
     // `npm://` name is the module a static `import` evaluated, so side effects
     // run once and the namespace object is the same one.
-    let promise = rquickjs::Module::import(ctx, id).map_err(|err| HostError {
+    let promise_result = rquickjs::Module::import(ctx, id);
+    drop(guard);
+    let promise = promise_result.map_err(|err| HostError {
         code: "ERR_REQUIRE_ESM",
         message: format!("cannot require() ECMAScript module `{id}`: {err}"),
     })?;

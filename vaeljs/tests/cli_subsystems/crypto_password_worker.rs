@@ -26,11 +26,11 @@ fn async_pbkdf2_and_bcrypt_hash_run_on_a_blocking_worker() {
 import { bcryptHashAsync, pbkdf2Async } from "vael:crypto";
 
 await pbkdf2Async("sha256", "passwd", "salt", 1, 16);
-let placement = Deno.core.ops.op_vael_crypto_test_password_placement();
+let placement = globalThis.__vaelTestSupport.op_vael_crypto_test_password_placement();
 if (placement !== "2,2,0") throw new Error("pbkdf2 placement " + placement);
 
 await bcryptHashAsync("password", 4);
-placement = Deno.core.ops.op_vael_crypto_test_password_placement();
+placement = globalThis.__vaelTestSupport.op_vael_crypto_test_password_placement();
 if (placement !== "2,2,2") throw new Error("bcrypt hash placement " + placement);
 "#,
     );
@@ -45,7 +45,7 @@ import { bcryptVerifyAsync } from "vael:crypto";
 
 const hash = "$2b$10$XajjQvNhvvRt5GSeFk1xFeyqRrsxkhBkUiQeg0dt.wU1qD4aFDcga";
 if (!(await bcryptVerifyAsync("allmine", hash))) throw new Error("verify false");
-const placement = Deno.core.ops.op_vael_crypto_test_password_placement();
+const placement = globalThis.__vaelTestSupport.op_vael_crypto_test_password_placement();
 if (placement !== "2,0,2") throw new Error("bcrypt verify placement " + placement);
 "#,
     );
@@ -67,7 +67,7 @@ if (await bcryptVerifyAsync("allmine",
     "$2b$31$XajjQvNhvvRt5GSeFk1xFeyqRrsxkhBkUiQeg0dt.wU1qD4aFDcga")) {
     throw new Error("over-cost hash verified");
 }
-const placement = Deno.core.ops.op_vael_crypto_test_password_placement();
+const placement = globalThis.__vaelTestSupport.op_vael_crypto_test_password_placement();
 if (placement !== "0,0,0") throw new Error("unexpected worker placement " + placement);
 "#,
     );

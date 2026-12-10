@@ -60,9 +60,9 @@ fn run_with_clock_at(source: &str, start_ms: f64) {
 
 /// The event-loop turn helper and assertions shared by every module.
 const PRELUDE: &str = r#"
-const advance = Deno.core.ops.op_vael_cron_test_advance;
+const advance = globalThis.__vaelTestSupport.op_vael_cron_test_advance;
 function turn() {
-    return new Promise((resolve) => Deno.core.createTimer(resolve, 1));
+    return new Promise((resolve) => globalThis.__vaelTestSupport.createTimer(resolve, 1));
 }
 async function until(label, predicate) {
     for (let index = 0; index < 400; index += 1) {

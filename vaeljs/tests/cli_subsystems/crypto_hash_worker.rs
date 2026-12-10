@@ -21,11 +21,11 @@ fn async_hash_runs_on_a_blocking_worker_not_the_isolate_thread() {
 import { hmacAsync, hashAsync } from "vael:crypto";
 
 await hashAsync("sha256", "abc", "hex");
-let placement = Deno.core.ops.op_vael_crypto_test_worker_placement();
+let placement = globalThis.__vaelTestSupport.op_vael_crypto_test_worker_placement();
 if (placement !== "2,2,0") throw new Error("hash placement " + placement);
 
 await hmacAsync("sha512", "Jefe", "what do ya want for nothing?", "hex");
-placement = Deno.core.ops.op_vael_crypto_test_worker_placement();
+placement = globalThis.__vaelTestSupport.op_vael_crypto_test_worker_placement();
 if (placement !== "2,2,2") throw new Error("hmac placement " + placement);
 "#,
     )
